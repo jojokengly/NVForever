@@ -4,30 +4,30 @@ use bevy::ecs::system::RunSystemOnce;
 use fnv_ui::MemSource;
 
 #[test]
-fn clipped_mod_row_reads_text_height_without_resizing_vanilla() {
-    check_clipped_mod_row(Clipping::On);
+fn mod_row_and_injected_heading_read_text_height_without_resizing_vanilla() {
+    check_mod_row(RowMode::Auto);
 }
 
 #[test]
-fn measured_row_height_refreshes_after_clipping_resumes() {
-    check_clipped_mod_row(Clipping::Toggle);
+fn measured_row_height_refreshes_when_clips_changes() {
+    check_mod_row(RowMode::ToggleClips);
 }
 
 #[test]
-fn same_height_external_write_during_clip_off_preserves_authored_height() {
-    check_clipped_mod_row(Clipping::ToggleWithExternalHeight);
+fn same_height_external_write_preserves_authored_height() {
+    check_mod_row(RowMode::ExternalHeight);
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Clipping {
-    On,
-    Toggle,
-    ToggleWithExternalHeight,
+enum RowMode {
+    Auto,
+    ToggleClips,
+    ExternalHeight,
 }
 
-fn check_clipped_mod_row(clipping: Clipping) {
-    let toggle_clipping = clipping != Clipping::On;
-    let external_height = clipping == Clipping::ToggleWithExternalHeight;
+fn check_mod_row(mode: RowMode) {
+    let toggle_clipping = mode != RowMode::Auto;
+    let external_height = mode == RowMode::ExternalHeight;
     let files = OwnedFontFiles::new(&[
         ("glow_monofonto_large.fnt", synthetic_fnt("Glow_Monofonto_Large")),
         ("Glow_Monofonto_Large.Tex", synthetic_tex(4, 2, [255, 255, 255, 255])),
@@ -68,10 +68,12 @@ fn check_clipped_mod_row(clipping: Clipping) {
     world.run_system_once(move |mut kit: FontKit| {
         kit.write_widths(&mut ui);
         ui.update();
-        assert_eq!(ui.get_float("HUDMainMenu/Frame/Heading/height"), None);
-        assert_eq!(ui.get_float("HUDMainMenu/Frame/Heading/y"), Some(0.0));
         let first = ui.get_float(&format!("{label}/height")).unwrap();
         assert!(first > 0.0);
+        // Bare `<clips>` on an injected HUD overlay does not crop its children (#5471),
+        // so the heading publishes its measured height and centres itself on the top border.
+        assert_eq!(ui.get_float("HUDMainMenu/Frame/Heading/height"), Some(first));
+        assert_eq!(ui.get_float("HUDMainMenu/Frame/Heading/y"), Some(-first / 2.0));
         assert_eq!(ui.get_float(&format!("{row}/height")), Some(first + 10.0));
         assert_eq!(ui.get_float("HUDMainMenu/Vanilla/height"), None);
         assert_eq!(ui.get_float("HUDMainMenu/Row/Authored/height"), Some(15.0));
@@ -93,8 +95,6 @@ fn check_clipped_mod_row(clipping: Clipping) {
         kit.write_widths(&mut ui);
         ui.update();
         if toggle_clipping {
-            assert_eq!(ui.get_float(&format!("{label}/height")), Some(first));
-            assert_eq!(ui.get_float(&format!("{row}/height")), Some(first + 10.0));
             ui.set_float(&clips, clips_on);
             ui.update();
             kit.write_widths(&mut ui);

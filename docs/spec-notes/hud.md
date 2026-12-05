@@ -1418,19 +1418,19 @@ the hand-built HUD (the default) keeps:
   the_default_font_stands_higher_and_font_9_takes_font_7s_line,
   every_font_has_its_own_line_and_pitch, a_texts_height_is_its_tallest_glyph_and_a_pitch_a_line,
   a_text_tiles_font_trait_sets_the_line_it_is_drawn_on}`.
-- [design, #5471 and #5803] Publish measured height for auto-sized text in a clipped
-  runtime template row and for injected text when no ancestor clips.
-  The row can size its own clip, and injected overlays can lay out dependent text
-  and frames. If an ancestor later enables clipping, clear the injected text's
-  engine-owned height so it cannot move the heading across the clip boundary.
-  Preserve script-owned height and measure again when no ancestor clips and height
-  is absent. After scripts settle their traits, reconcile injected sizing before
-  drawing and settle again only if the reconciliation changes a trait. Keep authored dimensions and publish zero for explicitly empty
-  auto-sized text. Scope measurements
-  to the current HUD. A row keeps its measured height while clipping is disabled and
-  refreshes it when clipping resumes if its inputs changed. Each engine-owned
-  dimension follows its last trait write serial. An explicit write takes ownership
-  even when the numeric value stays the same.
+- [design, #5471 and #5803] Publish measured height for all auto-sized mod-added
+  HUD text (loose UIO-included prefabs, runtime injected XML, and runtime templates,
+  matched via `Ui::mod_tile_drawn(id, None)`) while keeping vanilla file text
+  on its existing width-only path. On HUD mod overlays (`tiles::layout::layout_hud_overlay`),
+  bare `<clips> 1 </clips>` opts a tile into an enclosing `<clipwindow>` rather than
+  cropping its own children (`pipboy.md` "List-row `<clips>`", `menu-xml.md` §3.1.2 / §11),
+  so overhanging headings (`y = -height / 2 + offset`), backdrops, and bottom key prompts
+  remain unclipped and sibling list containers read measured header/weight heights cleanly.
+  After scripts settle their traits, reconcile mod HUD text sizing before drawing and
+  evaluate dependent expressions only if sizing changed. Keep authored dimensions and
+  publish zero for explicitly empty auto-sized text. Scope measurements to the current HUD.
+  Each engine-owned dimension follows its last trait write serial: an explicit script write
+  takes ownership even when the numeric value stays the same.
 - Tests: `hud::{the_last_action_point_tick_stands_clear_of_the_upright,
   the_compass_keeps_the_heading_at_the_triangle, the_pieces_stand_inside_their_brackets}`,
   `compass_strip::{the_window_fades_out_at_its_right_end,

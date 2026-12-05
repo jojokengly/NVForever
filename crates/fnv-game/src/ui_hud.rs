@@ -411,10 +411,11 @@ pub const MEASURED_MARK: &str = "_NVFMeasured";
 
 /// The HUD's text tiles that mods add and that read their own size: every `text` under
 /// HUDMainMenu not in [`measured_texts`] whose file gives no `width` of its own (or whose
-/// width the engine wrote before, [`MEASURED_MARK`]), plus injected and template
-/// text candidates for height. The renderer checks their current parent clipping
-/// and trait ownership. The original measures every text
-/// tile [hypothesis, menu-xml.md §3.1.2]; the vanilla pieces keep their own path (#4493).
+/// width the engine wrote before, [`MEASURED_MARK`]), plus mod-added HUD text candidates
+/// (runtime `Injected`/`Template` tiles and loose UIO-included prefabs via
+/// `Ui::mod_tile_drawn(id, None)`) for height. The renderer checks trait ownership.
+/// The original measures every text tile [hypothesis, menu-xml.md §3.1.2]; the vanilla
+/// pieces keep their own path (#4493).
 pub fn unmeasured_texts(ui: &Ui) -> Vec<fnv_ui::TileId> {
     let candidates = WidthCandidates::new(ui);
     let known: Vec<_> = candidates.measured(ui).collect();
@@ -423,7 +424,7 @@ pub fn unmeasured_texts(ui: &Ui) -> Vec<fnv_ui::TileId> {
         !known.contains(&id)
             && (tile.get("width").is_none()
                 || tile.get(MEASURED_MARK).is_some()
-                || matches!(tile.origin, fnv_ui::Origin::Injected | fnv_ui::Origin::Template))
+                || ui.mod_tile_drawn(id, None))
     }).collect()
 }
 

@@ -40,7 +40,7 @@ use bevy::image::CompressedImageFormatSupport;
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 use fnv_font::Font;
-use fnv_ui::{Origin, TileId, Ui, Value};
+use fnv_ui::{TileId, Ui, Value};
 use nvf_assets::GameData;
 use std::{borrow::Cow, collections::{BTreeMap, HashMap, HashSet}};
 
@@ -291,7 +291,6 @@ struct ModTextMeasurement {
     wrap: f64,
     width_write: Option<fnv_ui::TraitWriteSerial>,
     height_write: Option<fnv_ui::TraitWriteSerial>,
-    height_dirty: bool,
 }
 
 #[derive(SystemParam)]
@@ -555,7 +554,9 @@ impl FontKit<'_> {
                     Value::Str(s) => roles.contains(&s.as_str()),
                     other => roles.contains(&other.text().as_str()),
                 }));
-            if !notice && (t.get("width").is_none() || t.get(fnv_game::ui_hud::MEASURED_MARK).is_some()) {
+            if !notice && !ui.mod_tile_drawn(tile, None)
+                && (t.get("width").is_none() || t.get(fnv_game::ui_hud::MEASURED_MARK).is_some())
+            {
                 self.write_hud_width(ui, tile, true);
             }
         }
@@ -569,7 +570,7 @@ impl FontKit<'_> {
         dirty.clear();
         self.fonts.width_dirty = dirty;
         if ui.menu(HUD_MENU).is_some_and(|menu| ui.has_mod_added_tiles(menu)) {
-            self.write_mod_widths(ui, false);
+            self.write_mod_widths(ui);
         }
         self.fonts.mod_widths_last_gen = Some(self.widths_key(ui));
         self.fonts.width_cursor = Some(ui.width_tile_cursor());
@@ -582,7 +583,7 @@ impl FontKit<'_> {
         (ui.instance_id(), ui.shape(), ui.value_gen(), self.fonts.faces.len())
     }
 
-    /// Settle scripted traits before checking injected HUD sizing for this draw.
+    /// Settle scripted traits before checking mod HUD text sizing for this draw.
     pub(crate) fn settle_after_scripts(&mut self, ui: &mut Ui) {
         ui.update();
         if self.fonts.mod_widths_last_gen == Some(self.widths_key(ui))
@@ -591,13 +592,14 @@ impl FontKit<'_> {
             return;
         }
         let generation = ui.value_gen();
-        self.write_mod_widths(ui, true);
+        self.write_mod_widths(ui);
         if ui.value_gen() != generation {
             ui.update_values();
         }
+        self.fonts.mod_widths_last_gen = Some(self.widths_key(ui));
     }
 
-    fn write_mod_widths(&mut self, ui: &mut Ui, injected_only: bool) {
+    fn write_mod_widths(&mut self, ui: &mut Ui) {
         let instance_id = ui.instance_id();
         let shape = ui.shape();
         let tiles = match self.fonts.unmeasured_cache.as_ref() {
@@ -614,36 +616,22 @@ impl FontKit<'_> {
         };
         for tile in tiles {
             let t = ui.tile(tile);
-            if injected_only && t.origin != Origin::Injected {
-                continue;
-            }
             let Some(string) = t.get("string").map(Value::text) else { continue };
             let font = t.get("font").map_or(0.0, Value::num);
             let wrap = t.get("wrapwidth").map_or(0.0, Value::num);
-            // A clipped template row reads its label's height. An injected heading
-            // can use its own height to move across a clip border.
-            let clips = |parent| fnv_ui::input::clips_children(ui.tile(parent));
-            let measures_height = match t.origin {
-                Origin::Template => t.parent.is_some_and(clips),
-                Origin::Injected => !std::iter::successors(t.parent, |&parent| ui.tile(parent).parent).any(clips),
-                _ => false,
-            };
+            // Publish measured height for all auto-sized mod-added HUD text
+            // (loose UIO-included prefabs, runtime injected XML, and runtime
+            // templates) while keeping vanilla file text on its width-only path (#5471, #5803).
+            let measures_height = ui.mod_tile_drawn(tile, None);
             let previous = self.fonts.mod_widths.get(&tile)
                 .filter(|m| m.ui_instance == instance_id);
             let width_write = previous.and_then(|m| m.width_write)
                 .filter(|serial| ui.trait_write_serial(tile, "width") == Some(*serial));
-            let mut height_write = previous.and_then(|m| m.height_write)
+            let height_write = previous.and_then(|m| m.height_write)
                 .filter(|serial| ui.trait_write_serial(tile, "height") == Some(*serial));
             let inputs_changed = previous.is_none_or(|m| m.string != string || m.font != font || m.wrap != wrap);
             let write_width = t.get("width").is_none() || (width_write.is_some() && inputs_changed);
-            let height_dirty = previous.is_some_and(|m| m.height_dirty) || inputs_changed;
-            let write_height = measures_height && (t.get("height").is_none() || (height_write.is_some() && height_dirty));
-            // Only injected text reverts to an absent height when clipping starts.
-            // Check ownership before removal so even an equal script write survives.
-            if t.origin == Origin::Injected && !measures_height && height_write.is_some() {
-                ui.remove_trait(tile, "height");
-                height_write = None;
-            }
+            let write_height = measures_height && (t.get("height").is_none() || (height_write.is_some() && inputs_changed));
             if !write_width && !write_height {
                 continue;
             }
@@ -661,8 +649,6 @@ impl FontKit<'_> {
             } else {
                 width_write
             };
-            // A row keeps its height while clipping is off. An explicit write
-            // takes ownership even when it leaves the numeric value unchanged.
             let height_write = if write_height {
                 ui.set_trait(tile, "height", Value::Num(height));
                 ui.trait_write_serial(tile, "height")
@@ -676,7 +662,6 @@ impl FontKit<'_> {
                 wrap,
                 width_write,
                 height_write,
-                height_dirty: !write_height && height_write.is_some() && height_dirty,
             });
         }
     }
@@ -3502,9 +3487,23 @@ mod tests {
         assert_eq!(roots, 2);
         let names: Vec<_> = drawn.iter().map(|p| ui.tile(p.tile).name.as_str()).collect();
         assert_eq!(names, ["Back", "Clip", "Zero", "Front"]);
-        assert_eq!(drawn[3].clip, Some(TileRect { left: 0.0, top: 0.0, width: 40.0, height: 40.0 }));
+        // On HUD mod overlays, bare `<clips>` does not crop children to the tile's own box (#5471).
+        assert_eq!(drawn[3].clip, None);
         assert_eq!(drawn[1].clip, None);
         assert_eq!(drawn[2].look, Look::Text { string: "x".into(), font: 1, wrap: None, alignment: Alignment::Left, scale: 1.0 });
+
+        // An active `<clipwindow>` on a HUD overlay crops its `<clips>` descendants to the window.
+        let clip_rect = ui.find_tile("HUDMainMenu/Clip").unwrap();
+        let front = ui.find_tile("HUDMainMenu/Clip/Front").unwrap();
+        ui.set_trait(clip_rect, "clipwindow", Value::Num(1.0));
+        ui.set_trait(clip_rect, fnv_ui::input::CLIP_WINDOW_BY_CLIPS, Value::Num(1.0));
+        ui.set_trait(front, "clips", Value::Num(1.0));
+        ui.update();
+        let (drawn, _) = pieces(&ui, menu, &plain, Select::Mods { vanilla: None, by_locus: false }, false);
+        let front_piece = drawn.iter().find(|p| p.tile == front).unwrap();
+        let back_piece = drawn.iter().find(|p| ui.tile(p.tile).name == "Back").unwrap();
+        assert_eq!(front_piece.clip, Some(TileRect { left: 0.0, top: 0.0, width: 40.0, height: 40.0 }));
+        assert_eq!(back_piece.clip, None);
     }
 
     #[test]

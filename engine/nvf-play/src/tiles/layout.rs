@@ -201,6 +201,18 @@ enum Locus {
 }
 
 #[derive(Clone, Copy)]
+enum ClipMode {
+    /// Legacy clipping used by non-HUD-overlay menus: `clips` or a marked `clipwindow`
+    /// crops children to the tile's own rectangle.
+    Legacy,
+    /// HUD mod overlay clipping (#5471): only an active `clipwindow` crops descendants;
+    /// bare `<clips> 1 </clips>` opts the tile into an ancestor window instead of
+    /// cropping its own children (e.g. Quick Loot's root rect with overhanging heading,
+    /// backdrop, and bottom key prompts).
+    ClipWindowOnly,
+}
+
+#[derive(Clone, Copy)]
 struct Context {
     rect: Rect,
     depth: f64,
@@ -214,11 +226,12 @@ struct Context {
     window: Option<Rect>,
     t15: bool,
     locus: Locus,
+    clip_mode: ClipMode,
 }
 
 impl Default for Context {
     fn default() -> Self {
-        Self { rect: Rect::default(), depth: 0.0, alpha: 255.0, visible: true, clip: None, clip_above: None, window: None, t15: false, locus: Locus::Additive }
+        Self { rect: Rect::default(), depth: 0.0, alpha: 255.0, visible: true, clip: None, clip_above: None, window: None, t15: false, locus: Locus::Additive, clip_mode: ClipMode::Legacy }
     }
 }
 
@@ -355,6 +368,7 @@ fn place(tile: &Tile, kind: &Kind, parent: Context, measure: &Measure<'_>) -> Co
         window: parent.window,
         t15: parent.t15,
         locus: parent.locus,
+        clip_mode: parent.clip_mode,
     }
 }
 
@@ -366,7 +380,16 @@ fn children_context(tile: &Tile, mut context: Context, above: Context) -> Contex
         context.window = Some(context.clip.map_or(context.rect, |clip| clip.intersect(context.rect)));
     }
     // `clips`, or a `clipwindow` its menu turned on: the same rule as under the pointer.
-    if fnv_ui::input::clips_children(tile) {
+    // On HUD mod overlays (`ClipMode::ClipWindowOnly`), bare `clips` opts into an enclosing
+    // `clipwindow` rather than cropping the tile's own children (#5471).
+    let clips_self = match context.clip_mode {
+        ClipMode::Legacy => fnv_ui::input::clips_children(tile),
+        ClipMode::ClipWindowOnly => {
+            tile.get("clipwindow").is_some_and(Value::truthy)
+                && tile.get(fnv_ui::input::CLIP_WINDOW_ON).is_some_and(Value::truthy)
+        }
+    };
+    if clips_self {
         context.clip = Some(context.clip.map_or(context.rect, |clip| clip.intersect(context.rect)));
     }
     // A mark only a menu's model writes (`fnv_ui::input::NO_ORIGIN`), the same under the pointer.
@@ -416,8 +439,11 @@ pub fn layout_by_locus_visible(ui: &Ui, root: TileId, measure: &Measure<'_>, t15
 
 /// [design] The HUD mod overlay keeps additive placement unless a tile explicitly
 /// turns off its locus. Its children then use the same origin as that tile.
+/// Bare `clips` opts a tile into an enclosing `clipwindow` instead of cropping its own
+/// children (`ClipMode::ClipWindowOnly`, #5471; `pipboy.md` "List-row `<clips>`",
+/// `menu-xml.md` §3.1.2 / §11).
 pub(super) fn layout_hud_overlay(ui: &Ui, root: TileId, measure: &Measure<'_>, t15: bool) -> Vec<DrawItem> {
-    layout_in(ui, root, measure, Context { t15, locus: Locus::ExplicitFalse, ..Default::default() }, true)
+    layout_in(ui, root, measure, Context { t15, locus: Locus::ExplicitFalse, clip_mode: ClipMode::ClipWindowOnly, ..Default::default() }, true)
 }
 
 /// [design] Lay out an isolated live subtree rooted at `root` without inheriting ancestor

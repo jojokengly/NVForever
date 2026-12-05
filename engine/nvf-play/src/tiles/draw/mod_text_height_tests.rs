@@ -138,26 +138,145 @@ fn same_value_writes_relinquish_both_injected_dimensions() {
 }
 
 #[test]
-fn injected_heading_inherits_clipping_through_a_wrapper() {
+fn injected_heading_and_weight_under_bare_clips_measure_height_without_clipping_overlay() {
     let (mut ui, source) = hud();
     assert!(ui.inject_text(&source, HUD_MENU, r#"
-        <rect name="Clip"><clips>&true;</clips>
-            <rect name="Wrapper"><text name="Heading"><string>ABC</string><font>1</font>
-                <y><copy src="me()" trait="height"/><div>-2</div></y>
-            </text></rect>
+        <rect name="Loot">
+            <x>100</x><y>200</y><width>350</width><height>120</height>
+            <locus>&true;</locus><clips>&true;</clips>
+            <_indent>8</_indent>
+            <rect name="Headline"><locus>&true;</locus>
+                <text name="Title"><string>Refrigerator</string><font>1</font>
+                    <y><copy>0</copy><sub src="me()" trait="height"/><mul>0.5</mul></y>
+                </text>
+            </rect>
+            <text name="Weight"><string>0/200</string><font>1</font>
+                <y><copy src="parent()" trait="_indent"/></y>
+            </text>
+            <rect name="List"><locus>&true;</locus>
+                <y>
+                    <copy src="parent()" trait="_indent"/>
+                    <add>
+                        <copy src="parent()" trait="_indent"/>
+                        <div>2</div>
+                        <add src="sibling(Weight)" trait="height"/>
+                    </add>
+                </y>
+            </rect>
+            <rect name="KeyHint"><locus>&true;</locus><y>128</y>
+                <text name="Button"><string>Take</string><font>1</font></text>
+            </rect>
         </rect>
+        <template name="item_row">
+            <rect name="Item0"><locus>&true;</locus><clips>&true;</clips>
+                <width>334</width>
+                <height><copy src="child(Label)" trait="height"/><add>10</add></height>
+                <text name="Label"><string>Dirty Water</string><font>1</font></text>
+                <rect name="Meter">
+                    <height><copy src="child(Dummy)" trait="height"/><add>10</add><div>2.5</div></height>
+                    <text name="Dummy"><string>ABCDEFG</string><font>1</font><visible>0</visible></text>
+                </rect>
+            </rect>
+        </template>
     "#));
+    ui.add_from_template(&source, "HUDMainMenu/Loot/List", "item_row", None).unwrap();
     ui.update();
-    with_fonts(|kit| kit.write_widths(&mut ui));
-    ui.update();
-    let heading = "Clip/Wrapper/Heading";
-    assert_eq!(dimension(&ui, heading, "width"), Some(30.0));
-    assert_eq!(dimension(&ui, heading, "height"), None);
-    assert_eq!(dimension(&ui, heading, "y"), Some(0.0));
+    with_fonts(|kit| kit.settle_after_scripts(&mut ui));
+
+    // Title height is measured and centers it on the top border (y = -10).
+    assert_eq!(dimension(&ui, "Loot/Headline/Title", "height"), Some(20.0));
+    assert_eq!(dimension(&ui, "Loot/Headline/Title", "y"), Some(-10.0));
+    // Weight height is measured and pushes the item list clear below the header & weight line.
+    assert_eq!(dimension(&ui, "Loot/Weight", "height"), Some(20.0));
+    assert_eq!(dimension(&ui, "Loot/List", "y"), Some(32.0));
+    // Both direct row label and nested template dummy text measure height.
+    assert_eq!(dimension(&ui, "Loot/List/Item0/Label", "height"), Some(20.0));
+    assert_eq!(dimension(&ui, "Loot/List/Item0", "height"), Some(30.0));
+    assert_eq!(dimension(&ui, "Loot/List/Item0/Meter", "height"), Some(12.0));
+
+    // HUD overlay layout does NOT crop children to bare `<clips>` rects, so the overhanging
+    // title above y=0 and the key hint below height=120 both stay unclipped.
+    let loot = ui.find_tile("HUDMainMenu/Loot").unwrap();
+    let items = super::layout::layout_hud_overlay(&ui, loot, &|_, _, _| (10.0, 20.0), false);
+    let find = |name: &str| items.iter().find(|i| ui.tile(i.tile).name == name).unwrap();
+    assert_eq!(find("Title").clip, None);
+    assert_eq!(find("Title").rect.top, 190.0);
+    assert_eq!(find("Weight").clip, None);
+    assert_eq!(find("Weight").rect.top, 208.0);
+    assert_eq!(find("Item0").rect.top, 232.0);
+    assert!(find("Item0").rect.top >= find("Weight").rect.top + find("Weight").rect.height);
+    assert_eq!(find("Button").clip, None);
+    assert_eq!(find("Button").rect.top, 328.0);
 }
 
 #[test]
-fn post_script_settle_reconciles_injected_heading_before_draw() {
+fn uio_included_hud_prefab_publishes_heading_and_weight_heights_without_resizing_vanilla() {
+    let source = MemSource::default()
+        .with(
+            r"menus\main\hud_main_menu.xml",
+            r#"<menu name="HUDMainMenu"><text name="Vanilla"><string>Stock</string><font>1</font></text></menu>"#,
+        )
+        .with_loose(
+            r"menus\prefabs\loot\loot.xml",
+            r#"<rect name="Loot">
+                <x>100</x><y>200</y><width>350</width><height>120</height>
+                <locus>&true;</locus><clips>&true;</clips>
+                <_indent>8</_indent>
+                <rect name="Headline"><locus>&true;</locus>
+                    <text name="Title"><string>Refrigerator</string><font>1</font>
+                        <y><copy>0</copy><sub src="me()" trait="height"/><mul>0.5</mul></y>
+                    </text>
+                </rect>
+                <text name="Weight"><string>0/200</string><font>1</font>
+                    <y><copy src="parent()" trait="_indent"/></y>
+                </text>
+                <rect name="List"><locus>&true;</locus>
+                    <y>
+                        <copy src="parent()" trait="_indent"/>
+                        <add>
+                            <copy src="parent()" trait="_indent"/>
+                            <div>2</div>
+                            <add src="sibling(Weight)" trait="height"/>
+                        </add>
+                    </y>
+                </rect>
+                <rect name="KeyHint"><locus>&true;</locus><y>128</y>
+                    <text name="Button"><string>Take</string><font>1</font></text>
+                </rect>
+            </rect>"#,
+        )
+        .with("uio/public/loot.txt", "loot\\loot.xml::hudmainmenu\ntrue");
+    let mut ui = Ui::new();
+    ui.configure_uio(&source, |_| true);
+    ui.load_menu(&source, r"menus\main\hud_main_menu.xml").unwrap();
+    ui.update();
+
+    let title = ui.find_tile("HUDMainMenu/Loot/Headline/Title").unwrap();
+    assert!(matches!(ui.tile(title).origin, fnv_ui::Origin::File { loose: true, .. }));
+    assert!(ui.mod_tile_drawn(title, None));
+    assert!(!ui.mod_tile_drawn(ui.find_tile("HUDMainMenu/Vanilla").unwrap(), None));
+
+    with_fonts(|kit| {
+        kit.write_widths(&mut ui);
+        ui.update();
+    });
+    assert_eq!(dimension(&ui, "Loot/Headline/Title", "height"), Some(20.0));
+    assert_eq!(dimension(&ui, "Loot/Headline/Title", "y"), Some(-10.0));
+    assert_eq!(dimension(&ui, "Loot/Weight", "height"), Some(20.0));
+    assert_eq!(dimension(&ui, "Loot/List", "y"), Some(32.0));
+    assert_eq!(dimension(&ui, "Vanilla", "height"), None);
+
+    let loot = ui.find_tile("HUDMainMenu/Loot").unwrap();
+    let items = super::layout::layout_hud_overlay(&ui, loot, &|_, _, _| (10.0, 20.0), false);
+    let find = |name: &str| items.iter().find(|i| ui.tile(i.tile).name == name).unwrap();
+    assert_eq!(find("Title").clip, None);
+    assert_eq!(find("Title").rect.top, 190.0);
+    assert_eq!(find("Button").clip, None);
+    assert_eq!(find("Button").rect.top, 328.0);
+}
+
+#[test]
+fn post_script_settle_preserves_script_owned_heights_and_is_idempotent() {
     let (mut ui, source) = hud();
     assert!(ui.inject_text(&source, HUD_MENU, r#"
         <rect name="Clip"><_clip>0</_clip><clips><copy src="me()" trait="_clip"/></clips><rect name="Wrapper">
@@ -175,11 +294,8 @@ fn post_script_settle_reconciles_injected_heading_before_draw() {
     ];
     with_fonts(|kit| {
         ui.update();
-        // Pre-script write, then script mutations, then the production settle used before draw.
         kit.write_widths(&mut ui);
         assert_eq!(dimension(&ui, heading, "height"), Some(20.0));
-        let auto = ui.find_tile("HUDMainMenu/Clip/Wrapper/Auto").unwrap();
-        let engine_serial = ui.trait_write_serial(auto, "height").unwrap();
         let script_writes = scripted.map(|(tile, value)| {
             let before = ui.trait_write_serial(tile, "height").unwrap();
             assert_eq!(ui.tile(tile).get("height").map(Value::num), Some(20.0));
@@ -190,20 +306,18 @@ fn post_script_settle_reconciles_injected_heading_before_draw() {
             (tile, value, after)
         });
 
-        for (clips, height, y) in [(1.0, None, 0.0), (0.0, Some(20.0), -10.0)] {
+        for clips in [1.0, 0.0] {
             assert!(ui.set_counted("HUDMainMenu/Clip/_clip", fnv_ui::Count::FromFirst, Value::Num(clips)));
             kit.settle_after_scripts(&mut ui);
             assert_eq!(dimension(&ui, heading, "width"), Some(30.0));
-            assert_eq!(dimension(&ui, heading, "height"), height);
-            assert_eq!(dimension(&ui, heading, "y"), Some(y));
+            assert_eq!(dimension(&ui, heading, "height"), Some(20.0));
+            assert_eq!(dimension(&ui, heading, "y"), Some(-10.0));
             for (tile, value, serial) in script_writes {
                 assert_eq!(ui.tile(tile).get("height").map(Value::num), Some(value));
                 assert_eq!(ui.trait_write_serial(tile, "height"), Some(serial));
             }
-            // The next frame's pre-script write still sees the current clipping state.
             kit.write_widths(&mut ui);
         }
-        assert_ne!(ui.trait_write_serial(auto, "height"), Some(engine_serial));
         let writes = ui.trait_write_counts();
         kit.settle_after_scripts(&mut ui);
         assert_eq!(ui.trait_write_counts(), writes);
