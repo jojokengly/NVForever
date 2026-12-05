@@ -6,6 +6,7 @@
 name = "Русский"
 
 [words]
+"Battery: 30 FPS at 33% (SGSR 2 Ultra Performance). Balanced: 30 FPS at 50% (SGSR 2 Performance). Quality: 60 FPS at native resolution (100%). Menus stay at display resolution." = "Battery — 30 FPS при 33% (SGSR 2 Ultra Performance). Баланс — 30 FPS при 50% (SGSR 2 Performance). Качество — 60 FPS при родном разрешении (100%). Меню сохраняют разрешение экрана."
 # Load Game: original save import
 "Import original game save" = "Импорт сохранения оригинала"
 "Browse for save file..." = "Выбрать файл сохранения..."

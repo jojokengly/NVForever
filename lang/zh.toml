@@ -5,6 +5,7 @@
 name = "简体中文"
 
 [words]
+"Battery: 30 FPS at 33% (SGSR 2 Ultra Performance). Balanced: 30 FPS at 50% (SGSR 2 Performance). Quality: 60 FPS at native resolution (100%). Menus stay at display resolution." = "Battery 为 30 FPS、33% 分辨率（SGSR 2 Ultra Performance）。均衡为 30 FPS、50% 分辨率（SGSR 2 Performance）。画质为 60 FPS、原生分辨率（100%）。菜单仍以显示分辨率呈现。"
 # Load Game: original save import
 "Import original game save" = "导入原版游戏存档"
 "Browse for save file..." = "浏览存档文件..."

@@ -6,6 +6,7 @@
 name = "Français"
 
 [words]
+"Battery: 30 FPS at 33% (SGSR 2 Ultra Performance). Balanced: 30 FPS at 50% (SGSR 2 Performance). Quality: 60 FPS at native resolution (100%). Menus stay at display resolution." = "Battery à 30 FPS et 33 % (SGSR 2 Ultra Performance). Équilibré à 30 FPS et 50 % (SGSR 2 Performance). Qualité à 60 FPS en résolution native (100 %). Les menus restent à la résolution de l’écran."
 # Load Game: original save import
 "Import original game save" = "Importer une sauvegarde originale"
 "Browse for save file..." = "Choisir un fichier..."

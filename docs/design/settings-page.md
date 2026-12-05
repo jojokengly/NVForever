@@ -315,8 +315,7 @@ keyboard/controller navigation and row identity use the existing page implementa
 | Lockpicking | Touch scheme and scale |
 | Interface size | Existing menu/UI scale and canonical health/AP/compass sizes |
 
-Preset, FPS, resolution and opt-in thermal response stay in **Display > Mobile
-performance**. The preset changes the frame limit and render resolution, not Graphics.
+Android groups Preset, FPS, resolution and opt-in thermal response under **Mobile > Mobile performance**. [design] Battery sets 30 FPS at 33% with SGSR 2 Ultra Performance. Balanced sets 30 FPS at 50% with SGSR 2 Performance. Quality sets 60 FPS at native resolution (100%).
 
 The four Android-specific controller rows are in **Controls > Controller**. The four
 shared controller rows keep their **Controls > Input** and **Controls > Aim Assist**

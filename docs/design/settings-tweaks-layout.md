@@ -7,6 +7,8 @@ default [design: owner 2026-11-15]. This note lists where every Tweaks row goes,
 #1892, so its rows fall into place when it lands (`resolve_layout` skips a key that is not
 registered).
 
+The Android performance presets are under [Mobile > Mobile performance](android-performance.md).
+
 **Source**: the 560 rows #1892 registers (`tweak-<key>`) at its head 25bc53a28
 [documented: `engine/nvf-play/src/tweaks.rs`, `TweaksPlugin::build`, its `switch!`,
 `weightless!`, `part!`, `amount!`, `sound_list!` and plain `Setting` rows]; the labels are

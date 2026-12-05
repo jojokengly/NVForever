@@ -686,7 +686,14 @@ pub fn session_now(fsr_supported: bool, sgsr2_supported: bool, metalfx: Option<U
 pub fn follow_request(mut commands: Commands, graphics: Res<crate::graphics::Graphics>, fsr: Option<Res<crate::fsr::FsrSupport>>, port: Option<Res<crate::fsr::FsrPortSupport>>, sgsr2: Option<Res<sgsr2::Support>>, metalfx: Option<Res<crate::fsr::MetalFxSupport>>, status: Option<ResMut<UpscalerStatus>>, thermal: Option<Res<crate::mobile_performance::ThermalRuntime>>) {
     let pipeline = fsr.as_deref().is_some_and(|s| s.0);
     let session = session_now(pipeline && port.as_deref().is_none_or(|p| p.0), sgsr2.is_some_and(|s| s.0), crate::fsr::metalfx_unavailable(pipeline, metalfx.as_deref()));
-    let requested = thermal.as_deref().map_or(graphics.upscaler, |t| t.render_request(graphics.upscaler, fsr.as_deref().is_some_and(|s| s.0)));
+    let supported = match graphics.upscaler {
+        UpscalerChoice::Fsr(_) => session.fsr.is_none(),
+        UpscalerChoice::Sgsr2(_) => session.sgsr2.is_none(),
+        _ => false,
+    };
+    let requested = thermal.as_deref().map_or(graphics.upscaler, |t| {
+        t.render_request(graphics.upscaler, supported)
+    });
     match status {
         None => {
             let mut made = UpscalerStatus::new(session);
