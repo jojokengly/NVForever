@@ -262,8 +262,8 @@ fn main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
     let aabb_half_extents = mesh_culling_data[input_index].aabb_half_extents.xyz;
 
     // Initialize the AABB and the maximum NDC depth.
-    // Direct clip-space projection handles both standard perspective cameras (bit-exact
-    // with view-space max depth) and oblique near clip planes such as planar water reflections.
+    // Direct clip-space projection with a conservative reverse-Z upper bound handles both
+    // standard perspective cameras and oblique near clip planes such as planar water reflections.
     let infinity = bitcast<f32>(0x7f800000u);
     let neg_infinity = bitcast<f32>(0xff800000u);
     var aabb = vec4(infinity, infinity, neg_infinity, neg_infinity);
@@ -298,9 +298,8 @@ fn main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
         if (clip_pos.w <= 0.0 || clip_pos.z >= clip_pos.w) {
             crosses_near = true;
         } else {
-            let inv_w = 1.0 / clip_pos.w;
-            let ndc_xy = clip_pos.xy * inv_w;
-            let ndc_z = clip_pos.z * inv_w;
+            let ndc_xy = clip_pos.xy / clip_pos.w;
+            let ndc_z = clip_pos.z / clip_pos.w;
             let uv_pos = saturate(ndc_to_uv(ndc_xy));
 
             // Update the AABB and maximum NDC depth.
@@ -313,6 +312,14 @@ fn main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
     // An OBB crossing the near plane has `max_depth_ndc = 1.0` and cannot be occluded
     // in reverse-Z, so skip the depth pyramid lookup and cull test.
     if (!crosses_near) {
+        // [design] Allow 2.5 ULP for WGSL f32 division and another 0.5 ULP for
+        // the rounded reference depth. Below a power of two the spacing can be
+        // half as large, so use six adjacent f32 steps toward the near plane.
+        if (max_depth_ndc >= 0.0) {
+            let z_bits = select(0u, bitcast<u32>(max_depth_ndc), max_depth_ndc > 0.0);
+            max_depth_ndc = min(bitcast<f32>(z_bits + 6u), 1.0);
+        }
+
         let aabb_pixel_size = occlusion_culling::get_aabb_size_in_pixels(aabb, depth_pyramid);
         let occluder_depth_ndc =
             occlusion_culling::get_occluder_depth(aabb, aabb_pixel_size, depth_pyramid);

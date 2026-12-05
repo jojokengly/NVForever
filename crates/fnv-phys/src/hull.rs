@@ -34,7 +34,6 @@ use rapier3d::parry::shape::{
     ConvexPolyhedron, FeatureId, PackedFeatureId, PolygonalFeature, PolygonalFeatureMap, Shape, ShapeType, SharedShape, SubShapeId, SupportMap,
     TypedShape,
 };
-use std::sync::Arc;
 
 /// Whether hulls are built as [`Hull`]: `NVF_PHYS_HULL_FACES=0` builds parry's plain hull
 /// (a test aid for comparing, read once).
@@ -48,11 +47,19 @@ pub fn enabled() -> bool {
 /// Degenerate points yield `None`.
 pub fn convex_hull(points: &[Vector]) -> Option<SharedShape> {
     let poly = ConvexPolyhedron::from_convex_hull(points)?;
-    Some(if enabled() && (poly.points().len() >= MIN_HULL_SUPPORT_VERTICES || has_wide_faces(&poly)) {
-        SharedShape(Arc::new(Hull::new(poly)))
+    Some(shared_hull(poly, enabled()))
+}
+
+fn shared_hull(poly: ConvexPolyhedron, optimize: bool) -> SharedShape {
+    if optimize && should_wrap_hull(poly.points().len(), || has_wide_faces(&poly)) {
+        SharedShape::new(Hull::new(poly))
     } else {
-        SharedShape(Arc::new(poly))
-    })
+        SharedShape::new(poly)
+    }
+}
+
+fn should_wrap_hull(vertex_count: usize, has_wide_faces: impl FnOnce() -> bool) -> bool {
+    vertex_count <= MAX_HULL_SUPPORT_VERTICES && (vertex_count >= MIN_HULL_SUPPORT_VERTICES || has_wide_faces())
 }
 
 fn has_wide_faces(poly: &ConvexPolyhedron) -> bool {
@@ -78,7 +85,6 @@ struct FaceQuads {
 pub struct Hull {
     geometry: HullGeometry,
     local_aabb: Aabb,
-    ray_aabb: Aabb,
     /// By face: `None` for a face of four corners or fewer. Empty if all faces are small.
     quads: Vec<Option<FaceQuads>>,
 }
@@ -108,14 +114,14 @@ impl Hull {
         };
         let local_aabb = poly.compute_local_aabb();
         let support = HullSupport::new(&poly, local_aabb);
-        Hull { geometry: HullGeometry::Polyhedron { poly, support }, local_aabb, ray_aabb: ray_bounds(local_aabb), quads }
+        Hull { geometry: HullGeometry::Polyhedron { poly, support }, local_aabb, quads }
     }
 
     /// Wrap a character shape so collision diagnostics can still draw its polygon.
     /// The taper supplies the original bounds and contact features.
     pub(crate) fn tapered(shape: TaperedCylinder) -> Self {
         let local_aabb = shape.compute_local_aabb();
-        Self { geometry: HullGeometry::Tapered(shape), local_aabb, ray_aabb: ray_bounds(local_aabb), quads: Vec::new() }
+        Self { geometry: HullGeometry::Tapered(shape), local_aabb, quads: Vec::new() }
     }
 
     /// The hull's polygon, also used for wireframe diagnostics.
@@ -217,12 +223,14 @@ struct HullSupport {
 
 // [design] Keep small hulls on the linear scan and bound local plateau work.
 const MIN_HULL_SUPPORT_VERTICES: usize = 17;
-const MAX_SUPPORT_PLATEAU: usize = 64;
+// Each vertex index must fit in u16, including the last vertex at index u16::MAX.
+const MAX_HULL_SUPPORT_VERTICES: usize = u16::MAX as usize + 1;
+const MAX_SUPPORT_PLATEAU: usize = 24;
 
 impl HullSupport {
     fn new(poly: &ConvexPolyhedron, aabb: Aabb) -> Option<Self> {
         let points = poly.points();
-        if !(MIN_HULL_SUPPORT_VERTICES..=usize::from(u16::MAX) + 1).contains(&points.len()) {
+        if !(MIN_HULL_SUPPORT_VERTICES..=MAX_HULL_SUPPORT_VERTICES).contains(&points.len()) {
             return None;
         }
         let seeds = std::array::from_fn(|i| {
@@ -248,14 +256,17 @@ impl HullSupport {
 
     fn point(&self, points: &[Vector], dir: Vector) -> Option<Vector> {
         let largest = dir.abs().max_element();
-        // Bound dot-product rounding for both vertices. At a unique maximum,
-        // the second-best vertex is adjacent along an improving edge.
-        let rounding = 8.0 * f32::EPSILON;
-        let tolerance = (self.max_abs * rounding).dot(dir.abs()).max(f32::MIN_POSITIVE);
-        // Leave room for finite dot products and their difference.
-        if largest == 0.0 || !dir.is_finite() || tolerance >= f32::MAX * (rounding * 0.5) {
+        if largest == 0.0 || !dir.is_finite() {
             return None;
         }
+        // Bound both vertices' dot-product rounding. Calculate the product bound
+        // before scaling it so tiny coordinates cannot underflow prematurely.
+        // Leave room for the dot products and their difference.
+        let bound = self.max_abs.dot(dir.abs());
+        if !bound.is_finite() || bound >= f32::MAX * 0.5 {
+            return None;
+        }
+        let tolerance = (bound * (8.0 * f32::EPSILON)).max(f32::MIN_POSITIVE);
         let sector = |v: f32| if v.abs() < largest * 0.5 { 1 } else if v < 0.0 { 0 } else { 2 };
         let seed = 9 * sector(dir.x) + 3 * sector(dir.y) + sector(dir.z);
         let mut at = usize::from(self.seeds[seed - usize::from(seed > 13)]);
@@ -294,8 +305,9 @@ impl HullSupport {
             for &next in &self.neighbors[self.offsets[vertex]..self.offsets[vertex + 1]] {
                 let index = usize::from(next);
                 let dot = points[index].dot(dir);
-                // Keep the floor fixed at the first local maximum so a slightly lower
-                // vertex can still connect it to another candidate through rounding ties.
+                // In exact arithmetic every vertex has a non-decreasing path to
+                // the maximizing face. Paths from candidates that round to at least
+                // `value` stay within the rounding tolerance of that fixed floor.
                 if value - dot > tolerance || queue[..len].contains(&next) {
                     continue;
                 }
@@ -325,18 +337,18 @@ impl SupportMap for Hull {
 
 impl PolygonalFeatureMap for Hull {
     fn local_support_feature(&self, dir: Vector, out: &mut PolygonalFeature) {
-        match &self.geometry {
-            HullGeometry::Tapered(shape) => shape.local_support_feature(dir, out),
-            HullGeometry::Polyhedron { poly, .. } if self.quads.is_empty() => poly.local_support_feature(dir, out),
-            HullGeometry::Polyhedron { .. } => self.feature(dir, None, out),
+        if self.quads.is_empty() {
+            self.polyhedron().local_support_feature(dir, out);
+        } else {
+            self.feature(dir, None, out);
         }
     }
 
     fn local_support_feature_toward(&self, dir: Vector, hint: Vector, out: &mut PolygonalFeature) {
-        match &self.geometry {
-            HullGeometry::Tapered(shape) => shape.local_support_feature_toward(dir, hint, out),
-            HullGeometry::Polyhedron { poly, .. } if self.quads.is_empty() => poly.local_support_feature_toward(dir, hint, out),
-            HullGeometry::Polyhedron { .. } => self.feature(dir, Some(hint), out),
+        if self.quads.is_empty() {
+            self.polyhedron().local_support_feature_toward(dir, hint, out);
+        } else {
+            self.feature(dir, Some(hint), out);
         }
     }
 
@@ -345,16 +357,8 @@ impl PolygonalFeatureMap for Hull {
     }
 }
 
-/// Keep grazing rays within the GJK ray test's scaled tolerance.
-pub(crate) fn ray_bounds(aabb: Aabb) -> Aabb {
-    let extent = aabb.mins.abs().max(aabb.maxs.abs()).length().max(1.0);
-    let slop = Vector::splat(2.0 * rapier3d::parry::query::gjk::eps_tol() * extent);
-    Aabb::new(aabb.mins - slop, aabb.maxs + slop)
-}
-
 impl RayCast for Hull {
     fn cast_local_ray_and_get_normal(&self, ray: &Ray, max_time_of_impact: Real, solid: bool) -> Option<RayIntersection> {
-        self.ray_aabb.cast_local_ray(ray, max_time_of_impact, true)?;
         self.polyhedron().cast_local_ray_and_get_normal(ray, max_time_of_impact, solid)
     }
 }
@@ -410,7 +414,13 @@ impl Shape for Hull {
     }
 
     fn as_typed_shape(&self) -> TypedShape<'_> {
-        TypedShape::Custom(self)
+        match &self.geometry {
+            // A support-only wrapper has the exact geometry of its inner polyhedron.
+            // Expose that view so Rapier can build its CCD proxy, including as a
+            // compound child. The wrapper itself keeps its custom ShapeType.
+            HullGeometry::Polyhedron { poly, support: Some(_) } if self.quads.is_empty() => poly.as_typed_shape(),
+            _ => TypedShape::Custom(self),
+        }
     }
 
     fn ccd_thickness(&self) -> Real {
@@ -440,6 +450,7 @@ impl Shape for Hull {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     /// A slab `w` by `d` and `h` thick whose top and bottom are `n`-gons (a round table top
     /// when `n` is large; corners on the ellipse through the slab's corners otherwise).
@@ -543,6 +554,99 @@ mod tests {
         assert_eq!(support.point(poly.points(), Vector::Z), None, "an oversized plateau falls back");
         let expected = poly.local_support_point(Vector::Z);
         assert_eq!(Hull::new(poly).local_support_point(Vector::Z), expected);
+    }
+
+    #[test]
+    fn indexed_support_uses_parry_for_small_hulls_and_invalid_directions() {
+        let small = ConvexPolyhedron::from_convex_hull(&slab(8, 2.0, 1.0, 0.25)).unwrap();
+        assert_eq!(small.points().len(), MIN_HULL_SUPPORT_VERTICES - 1);
+        assert!(HullSupport::new(&small, small.compute_local_aabb()).is_none());
+        let small = Hull::new(small);
+        assert_eq!(small.local_support_point(Vector::Z), small.polyhedron().local_support_point(Vector::Z));
+
+        let mut points = slab(16, 2.0, 1.0, 0.0);
+        points.push(Vector::Z);
+        let poly = ConvexPolyhedron::from_convex_hull(&points).unwrap();
+        assert_eq!(poly.points().len(), MIN_HULL_SUPPORT_VERTICES);
+        let support = HullSupport::new(&poly, poly.compute_local_aabb()).unwrap();
+        assert_eq!(support.point(poly.points(), -Vector::Z), Some(poly.local_support_point(-Vector::Z)));
+        let hull = Hull::new(poly);
+        for dir in [Vector::ZERO, Vector::new(f32::NAN, 1.0, 0.0), Vector::splat(f32::INFINITY), Vector::splat(f32::MAX)] {
+            assert_eq!(support.point(hull.polyhedron().points(), dir), None);
+            assert_eq!(hull.local_support_point(dir), hull.polyhedron().local_support_point(dir));
+        }
+    }
+
+    #[test]
+    fn hull_wrapping_respects_index_capacity() {
+        assert!(!should_wrap_hull(16, || false));
+        assert!(should_wrap_hull(16, || true));
+        assert!(should_wrap_hull(17, || false));
+        assert!(should_wrap_hull(65_536, || false));
+        assert!(!should_wrap_hull(65_537, || false));
+        assert!(!should_wrap_hull(65_537, || true));
+    }
+
+    #[test]
+    fn indexed_hull_preserves_moving_compound_ccd() {
+        use rapier3d::parry::query::sweep_toi::ToiProxy;
+        use rapier3d::prelude::*;
+
+        fn step_past_wall(hull: SharedShape, include_bystander: bool, ccd_substeps: usize) -> Real {
+            let mut world = PhysicsWorld::new();
+            world.gravity = Vector::ZERO;
+            world.integration_parameters.max_ccd_substeps = ccd_substeps;
+            world.insert_collider(ColliderBuilder::cuboid(0.05, 1.0, 1.0), None);
+
+            let mut children = vec![(Pose::translation(0.75, 0.25, 0.0), hull)];
+            if include_bystander {
+                // The ball has a valid proxy but passes beside the wall.
+                children.push((Pose::translation(0.0, 3.0, 0.0), SharedShape::ball(0.25)));
+            }
+            let body = world.insert_body(
+                RigidBodyBuilder::dynamic()
+                    .translation(Vector::new(-3.0, 0.0, 0.0))
+                    .linvel(Vector::new(4.0 / world.integration_parameters.dt, 0.0, 0.0))
+                    .ccd_enabled(true),
+            );
+            world.insert_collider(ColliderBuilder::compound(children), Some(body));
+            world.step();
+            world.bodies[body].translation().x
+        }
+
+        // A 17-vertex bipyramid with triangular faces. This was a plain polyhedron
+        // before indexed support became available for hulls without wide faces.
+        let mut points = slab(MIN_HULL_SUPPORT_VERTICES - 2, 0.5, 0.5, 0.0);
+        points.extend([Vector::Z * 0.5, -Vector::Z * 0.5]);
+        let poly = ConvexPolyhedron::from_convex_hull(&points).unwrap();
+        assert_eq!(poly.points().len(), MIN_HULL_SUPPORT_VERTICES);
+        assert!(!has_wide_faces(&poly));
+
+        let plain = shared_hull(poly.clone(), false);
+        assert!(plain.as_convex_polyhedron().is_some());
+        let indexed = shared_hull(poly.clone(), true);
+        let hull = indexed.as_shape::<Hull>().expect("the production constructor wrapped the hull");
+        let HullGeometry::Polyhedron { support: Some(_), .. } = &hull.geometry else {
+            panic!("the wrapped hull must have indexed support");
+        };
+
+        for include_bystander in [false, true] {
+            let without_ccd = step_past_wall(plain.clone(), include_bystander, 0);
+            assert!(without_ccd > 0.9, "without CCD, the hull must tunnel through the wall: {without_ccd}");
+
+            let baseline = step_past_wall(plain.clone(), include_bystander, 1);
+            assert!((-2.0..-1.0).contains(&baseline), "plain hull must stop just before the wall: {baseline}");
+            let actual = step_past_wall(indexed.clone(), include_bystander, 1);
+            assert!(
+                (actual - baseline).abs() < 1.0e-5,
+                "CCD stop position: wrapped={actual}, plain={baseline}, bystander={include_bystander}"
+            );
+        }
+
+        let proxy = ToiProxy::from_shape(indexed.as_ref()).expect("indexed hull has a CCD proxy");
+        assert_eq!(proxy.points(), poly.points());
+        assert_eq!(proxy.radius, 0.0);
+        assert!(indexed.as_convex_polyhedron().is_none(), "the wrapper keeps its actual concrete type");
     }
 
     #[test]

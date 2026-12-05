@@ -1824,13 +1824,8 @@ impl PlayerBody {
         }
         Self {
             body: Some(Body {
-<<<<<<< HEAD
                 worn: Vec::new(), biped_models: Default::default(), look: None, change: fnv_actor::Change::default(),
-                female: false, scale: 1.0, third: rig(third, View::Third),
-=======
-                worn: Vec::new(), look: None, change: fnv_actor::Change::default(),
                 first_person_body: false, female: false, scale: 1.0, third: rig(third, View::Third),
->>>>>>> refs/pr-playtest-20261204/4176
                 first: first.map(|r| rig(r, View::First)),
                 first_addons: Vec::new(),
             }),
@@ -1845,11 +1840,7 @@ impl PlayerBody {
         commands: &mut Commands, parent: Entity, world: &ActorWorld, ctx: &mut ActorCtx,
         worn: &[FormId], look: Option<&fnv_actor::Look>,
     ) -> Result<Self, String> {
-<<<<<<< HEAD
-        Ok(Self { body: Some(build(commands, parent, world, ctx, worn, look, Default::default())?), ..Self::default() })
-=======
-        Ok(Self { body: Some(build(commands,parent,world,ctx,worn,look,false)?), ..Self::default() })
->>>>>>> refs/pr-playtest-20261204/4176
+        Ok(Self { body: Some(build(commands, parent, world, ctx, worn, look, Default::default(), false)?), ..Self::default() })
     }
 
     /// The clips heard (`anim_sounds.rs`): the animator of the rig in view (the
@@ -2380,12 +2371,8 @@ fn ensure_body(
     let change = world.change(FormId::PLAYER_REF.0);
     let look_changed = state.body.as_ref().is_some_and(|b| b.look != look || b.change != change);
     let look_due = look_changed && real.elapsed_secs() - *last_look >= LOOK_REBUILD;
-<<<<<<< HEAD
-    if state.body.as_ref().is_none_or(|b| b.worn != worn || b.biped_models != biped_models) || look_due || force_body {
-=======
     let fp_body = state.first_person_body;
-    if state.body.as_ref().is_none_or(|b| b.worn != worn || b.first_person_body != fp_body) || look_due || force_body {
->>>>>>> refs/pr-playtest-20261204/4176
+    if state.body.as_ref().is_none_or(|b| b.worn != worn || b.biped_models != biped_models || b.first_person_body != fp_body) || look_due || force_body {
         if look_due {
             *last_look = real.elapsed_secs();
             debug!("player body: the look changed; rebuilt");
@@ -2402,11 +2389,7 @@ fn ensure_body(
             }
         }
         let mut ctx = ActorCtx { cache: &mut parts, models: &mut models };
-<<<<<<< HEAD
-        match build(&mut commands, world_root, &world, &mut ctx, &worn, look.as_ref(), biped_models) {
-=======
-        match build(&mut commands, world_root, &world, &mut ctx, &worn, look.as_ref(), fp_body) {
->>>>>>> refs/pr-playtest-20261204/4176
+        match build(&mut commands, world_root, &world, &mut ctx, &worn, look.as_ref(), biped_models, fp_body) {
             Ok(mut b) => {
                 // The new body goes on with the old one's clips and pose: no T-pose while
                 // its clips would fade in [owner 2026-10-17: "a few frames where the model
@@ -2637,14 +2620,9 @@ fn weapon_zero_shapes_warning(view: View, path: &str, shapes: usize) -> Option<S
 /// The least time between two body rebuilds for a changed look, seconds.
 const LOOK_REBUILD: f32 = 0.1;
 
-<<<<<<< HEAD
-fn build(commands: &mut Commands, parent: Entity, world: &ActorWorld, ctx: &mut ActorCtx, worn: &[FormId], look: Option<&fnv_actor::Look>, biped_models: fnv_actor::resolve::BipedModels) -> Result<Body, String> {
+fn build(commands: &mut Commands, parent: Entity, world: &ActorWorld, ctx: &mut ActorCtx, worn: &[FormId], look: Option<&fnv_actor::Look>, biped_models: fnv_actor::resolve::BipedModels, first_person_body: bool) -> Result<Body, String> {
     let resolve = |worn: &[FormId]| world.resolve_as_with_biped_models(FormId::PLAYER_BASE.0, FormId::PLAYER_REF.0, Some(worn), look, &biped_models);
     let a = resolve(worn)?;
-=======
-fn build(commands: &mut Commands, parent: Entity, world: &ActorWorld, ctx: &mut ActorCtx, worn: &[FormId], look: Option<&fnv_actor::Look>, first_person_body: bool) -> Result<Body, String> {
-    let a = world.resolve_as(FormId::PLAYER_BASE.0, FormId::PLAYER_REF.0, Some(worn), look)?;
->>>>>>> refs/pr-playtest-20261204/4176
     // The armour pieces drawn (an addon in the Backpack slot is left out while a weapon
     // with Hide Backpack is held).
     let mut drawn: Vec<String> = Vec::new();
@@ -2681,10 +2659,7 @@ fn build(commands: &mut Commands, parent: Entity, world: &ActorWorld, ctx: &mut 
             .map(|x| world.actors.armors.get(&x).and_then(|x| x.edid.clone()).unwrap_or_else(|| x.to_string()))
             .collect()
     });
-<<<<<<< HEAD
-    Ok(Body { worn: worn.to_vec(), biped_models, look: look.cloned(), change: world.change(FormId::PLAYER_REF.0), female: a.female, scale, third, first, first_addons })
-=======
-    Ok(Body { worn: worn.to_vec(), look: look.cloned(), change: world.change(FormId::PLAYER_REF.0), first_person_body, female: a.female, scale, third, first, first_addons })
+    Ok(Body { worn: worn.to_vec(), biped_models, look: look.cloned(), change: world.change(FormId::PLAYER_REF.0), first_person_body, female: a.female, scale, third, first, first_addons })
 }
 
 /// Select how an upper-body part's first-person arms are found (`by name`, `by partition`,
@@ -2846,7 +2821,6 @@ fn prepare_third_person_upper_body(
         }
     }
     (arm_shapes, extra_arm_part)
->>>>>>> refs/pr-playtest-20261204/4176
 }
 
 fn mixed_arm_shape(name: &str, partitions: &[Partition]) -> bool {

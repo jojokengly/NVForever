@@ -392,6 +392,7 @@ impl FontKit<'_> {
 
     /// Each face read so far in the sharp font too ([`TileFonts::sharp`]).
     fn ensure_sharp(&mut self) {
+        self.fonts.sharp.retain(|number, _| self.fonts.faces.contains_key(number));
         let numbers: Vec<u8> = self.fonts.faces.keys().filter(|n| !self.fonts.sharp.contains_key(n)).copied().collect();
         for n in numbers {
             let path = face_slot_path(n, self.fonts.extra.as_ref()).to_string();
