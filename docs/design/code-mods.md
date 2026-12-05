@@ -769,6 +769,18 @@ also serves the visual tier.
   drop the instance and load it again; storage survives, in-memory state does not).
 - The settings page gets a Code mods tab: on/off per mod, permissions, `config.toml` keys.
 
+[design, M2] A component can export the optional `on-game-loaded` and `on-tick`
+callbacks from the `code-mod-with-lifecycle` world. The first sees the restored
+save after every eligible mod has initialized. The second runs in load order
+after the script VM's frame. M3's `code-mod-gameplay` world provides typed
+events and hooks, config access, and the UI bridge.
+
+[design, M2] The dev folder augments the installed set and takes precedence for
+its own ID. Only that dev package may be reloaded. A rejected component keeps the
+previous instance live if preparation failed. If its new instance fails to
+initialize, the mod becomes faulted with its saved storage and RNG available for
+another reload. The console lists time from the last completed script frame.
+
 ## 11. Versioning
 
 - The WIT package is semver. During `0.x`, a mod's `api = "0.1"` loads only on a `0.1.*`

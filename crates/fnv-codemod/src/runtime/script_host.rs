@@ -1,4 +1,4 @@
-use super::Data;
+use super::{Data, InstanceIdentity};
 use crate::{Manifest, Package, Runtime};
 use anyhow::{ensure, Result};
 use fnv_vfs::Vfs;
@@ -13,7 +13,7 @@ const BUNDLED: &[u8] = include_bytes!("../../assets/script_host.wasm");
 type ScriptFiles = [(String, Vec<u8>)];
 
 pub(super) struct GuestStart<'a> {
-    pub instance_id: u64,
+    pub(super) identity: InstanceIdentity,
     pub scripts: Option<&'a ScriptFiles>,
     pub check_only: bool,
 }

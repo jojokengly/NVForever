@@ -257,6 +257,7 @@ impl Host {
         vfs: Option<&fnv_vfs::Vfs>,
         game: &mut Game<'_>,
     ) -> anyhow::Result<()> {
+        self.purge_faulted_boxes(Some(game));
         let ini = crate::config::overrides(home);
         let source = super::script_host::PackageSource::read(package, vfs)?;
         self.load_impl(
@@ -264,12 +265,16 @@ impl Host {
             source.borrow(),
             Some(game),
             State::from_package(package, &ini)?,
+            false,
             |engine| super::TICKERS.acquire(engine),
-        )
+        )?;
+        self.config_home = Some(home.to_owned());
+        Ok(())
     }
 
     /// Refreshes effective settings in load order and notifies guests in key order.
     pub fn reload_config(&mut self, home: &Path, mut game: Option<&mut Game<'_>>) {
+        self.purge_faulted_boxes(game.as_deref_mut());
         let ini = crate::config::overrides(home);
         for index in 0..self.mods.len() {
             let module = &mut self.mods[index];

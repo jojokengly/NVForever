@@ -805,6 +805,8 @@ struct SaveMenu<'w> {
     cfg: Res<'w, crate::save::SaveConfig>,
     saves: MessageWriter<'w, crate::save::SaveRequest>,
     loads: MessageWriter<'w, crate::save::LoadRequest>,
+    script: Option<Res<'w, crate::script::ScriptState>>,
+    code_mods: Option<Res<'w, crate::codemods::Launch>>,
     status: ResMut<'w, PauseStatus>,
     motion: Option<Res<'w, AccumulatedMouseMotion>>,
     scroll: Option<Res<'w, AccumulatedMouseScroll>>,
@@ -1705,6 +1707,7 @@ struct Drawn {
     mod_window: bool,
     /// The load page's thumbnail: the row it is of and whether there is one.
     thumb: Option<(usize, bool)>,
+    load_codemod_warnings: Vec<String>,
     /// The Controls tab's values, in `GAME_CONTROLS`' order, on the device in use.
     controls: Vec<String>,
     /// Why each control's row is greyed now, in `GAME_CONTROLS`' order
@@ -3202,8 +3205,22 @@ fn load_page(root: &mut ChildSpawnerCommands, d: &Drawn, look: &PauseLook, list:
         return;
     }
     let frame = from_right(RIGHT + COLUMN + LOAD_WIDTH - THUMB_DRAWN.x - 10.0, DETAILS_TOP - THUMB_DRAWN.y - 10.0, THUMB_DRAWN.x, THUMB_DRAWN.y);
+    if !d.load_codemod_warnings.is_empty() {
+        root.spawn((frame, BackgroundColor(Color::BLACK.with_alpha(0.8)))).with_children(|t| {
+            sm_text(t, &f.small, "Code mod warnings", 10.0, 25.0, color(Shade::Bright));
+            let lines: Vec<_> = d.load_codemod_warnings.iter()
+                .flat_map(|warning| note_wrapped(&f.small.font, warning, THUMB_DRAWN.x - 20.0))
+                .collect();
+            let shown = lines.len().min(7);
+            for (i, line) in lines.iter().take(shown).enumerate() {
+                crate::interface::set_line(t, &f.small, line, 10.0, 52.0 + i as f32 * 25.0, color(Shade::Bright));
+            }
+            if lines.len() > shown {
+                sm_text(t, &f.small, "More code mod warnings in the log after loading", 10.0, 227.0, color(Shade::Dim));
+            }
+        });
     // The import status uses the thumbnail's space until the player moves on.
-    if let Some(status) = list.import.status.as_ref().filter(|_| d.delete_ask.is_none()) {
+    } else if let Some(status) = list.import.status.as_ref().filter(|_| d.delete_ask.is_none()) {
         status.draw_in_thumbnail(root, &f.small, frame);
     } else if !list.saves.is_empty() {
         if let Some(img) = list.thumb.as_ref().filter(|(t, _)| *t == selected && d.thumb.is_some_and(|t| t.1)).and_then(|(_, h)| h.clone()) {
@@ -5513,7 +5530,13 @@ fn choose(
             } else if (keys.any_just_pressed([KeyCode::Enter, KeyCode::NumpadEnter, KeyCode::Space]) || act("pick")) && *selected < rows {
                 pick = Some(*selected);
             }
-            if let Some((path, _)) = pick.and_then(|i| menu.list.saves.get(i)) {
+            if let Some((i, (path, header))) = pick.and_then(|i| menu.list.saves.get(i).map(|save| (i, save))) {
+                let warnings = crate::codemods::load_menu_warnings(menu.script.as_deref(), menu.code_mods.as_deref(), header);
+                if !warnings.is_empty() && !view.drawn.as_ref().is_some_and(|drawn|
+                    drawn.page == (Page::Load { selected: i }) && drawn.load_codemod_warnings == warnings
+                ) {
+                    return;
+                }
                 info!("pause menu: load {}", path.display());
                 commands.queue(reset_resume);
                 LOAD_PAGE_BACK.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -6015,7 +6038,15 @@ fn drawn_now(world: &mut World) -> Drawn {
     // rows or a mod's page).
     let report_shown = main.is_none() && matches!(page, Page::Main | Page::Settings { .. }) && world.get_resource::<ReportEntry>().is_some_and(|r| r.shown);
     let view = world.resource::<PauseView>();
-    let thumb = world.resource::<LoadList>().thumb.as_ref().map(|(i, h)| (*i, h.is_some()));
+    let list = world.resource::<LoadList>();
+    let thumb = list.thumb.as_ref().map(|(i, h)| (*i, h.is_some()));
+    let load_codemod_warnings = if let Page::Load { selected } = page {
+        list.saves.get(selected).map_or_else(Vec::new, |(_, header)| {
+            crate::codemods::load_menu_warnings(world.get_resource(), world.get_resource(), header)
+        })
+    } else {
+        Vec::new()
+    };
     Drawn {
         page,
         entries: lines,
@@ -6041,6 +6072,7 @@ fn drawn_now(world: &mut World) -> Drawn {
                 .collect()
         }),
         thumb,
+        load_codemod_warnings,
         controls: world.get_resource::<crate::bindings::Bindings>().map(|b| b.all().map(|(c, _)| b.text_on(c)).collect()).unwrap_or_default(),
         controls_greyed: crate::bindings::GAME_CONTROLS.iter().map(|(c, _, _)| crate::stance::binding_greyed(world, *c)).collect(),
         controls_warn: world.get_resource::<crate::bindings::Bindings>().map(|b| crate::bindings::GAME_CONTROLS.iter().map(|(c, _, _)| crate::bindings::overlap_note(b, *c)).collect()).unwrap_or_default(),
@@ -7747,6 +7779,39 @@ mod tests {
         assert!(details.iter().any(|t| t == "Courier, level 1"), "{details:?}");
         // The stand-in font keeps the spaces between words (#2298).
         assert!(all.iter().any(|t| t.0 == "No picture"), "{all:?}");
+    }
+
+    #[test]
+    fn load_menu_surfaces_missing_and_older_code_mods_before_loading() {
+        use crate::codemods::tests::{fixture, open_dev};
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = fnv_install::EngineHome::new(dir.path());
+        let (_, launch) = open_dev(&home, &fixture("", "", ""));
+        let mut app = settings_app(&[], Page::Load { selected: 0 });
+        app.insert_resource(launch);
+        let mut header = SaveHeader::new(SaveKind::Manual);
+        header.codemods = vec![("absent".into(), "1.2.0".into()), ("hello".into(), "0.2.0".into())];
+        app.world_mut().resource_mut::<LoadList>().saves.extend([
+            (PathBuf::from("with-mods.nvfsave"), header),
+            (PathBuf::from("old-save.nvfsave"), SaveHeader::new(SaveKind::Manual)),
+        ]);
+        app.update();
+
+        let world = app.world_mut();
+        let drawn = world.resource::<PauseView>().drawn.as_ref().unwrap();
+        assert_eq!(drawn.load_codemod_warnings, [
+            "codemod[absent]: save used 1.2.0, but the mod is missing or inactive",
+            "codemod[hello]: save used 0.2.0, but loaded version 0.1.0 is older",
+        ]);
+        let mut texts = world.query::<&Text>();
+        let text = texts.iter(world).map(|text| text.0.as_str()).collect::<Vec<_>>().join(" ");
+        assert!(text.contains("Code mod warnings"));
+        assert!(text.contains("codemod[absent]") && text.contains("codemod[hello]"), "{text}");
+
+        *world.resource_mut::<Page>() = Page::Load { selected: 1 };
+        app.update();
+        assert!(app.world().resource::<PauseView>().drawn.as_ref().unwrap().load_codemod_warnings.is_empty());
     }
 
     #[derive(Resource, Default)]

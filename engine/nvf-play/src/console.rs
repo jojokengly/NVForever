@@ -1748,6 +1748,11 @@ fn run_line(rt: &mut Runtime, call: &ConsoleCall) -> Result<ConsoleReply, String
     {
         return compiled(&mut rt.game, call, selected);
     }
+    if on_name.is_none() {
+        if let Some(lines) = crate::codemods::console_command(rt, &func, args) {
+            return Ok(ConsoleReply { lines, ..Default::default() });
+        }
+    }
     if let Some(n) = &on_name {
         if rt.game.has_console_local(n) {
             if let Some((name, run)) = fnv_game::functions::console::lookup_word(&rt.game.data.table, &func) {
@@ -1816,6 +1821,9 @@ fn run_line(rt: &mut Runtime, call: &ConsoleCall) -> Result<ConsoleReply, String
         let requests = std::mem::take(&mut g.console_requests);
         let lines = r.map_err(|e| format!("{name}: {e}"))?;
         return Ok(ConsoleReply { lines, requests, ..Default::default() });
+    }
+    if let Some(result) = rt.codemods.as_deref().and_then(|mods| mods.call(g, &func, args, on)) {
+        return result.map(|line| ConsoleReply { lines: vec![line], ..Default::default() });
     }
     // Decide before calling any host function so a runtime failure never retries a side effect.
     let use_compiler = fnv_game::functions::console::call_has_expression(g, line, &func, args)

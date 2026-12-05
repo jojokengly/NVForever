@@ -39,6 +39,7 @@ pub mod combat;
 pub mod compass;
 pub mod compass_strip;
 pub mod clipboard;
+pub mod codemods;
 pub mod console;
 pub mod soft_keyboard;
 pub mod editor;
