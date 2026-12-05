@@ -1,6 +1,8 @@
 use crate::cache::Cache;
+use crate::capabilities::{self, ImportRule};
+use crate::modifiers::{InstanceGeneration, OwnerScope, SessionEpoch, TierKind};
 use crate::{
-    CacheTrust, Discovery, Manifest, Package, Plan, Runtime, API_VERSION, MAX_COMPONENT_BYTES,
+    ApiVersion, CacheTrust, Discovery, Manifest, Package, Plan, Runtime, MAX_COMPONENT_BYTES,
 };
 use anyhow::{bail, ensure, Context, Result};
 use fnv_game::{
@@ -30,9 +32,15 @@ mod bridge;
 mod epoch;
 mod extensions;
 mod gameplay;
+mod ownership;
 mod persistence;
 mod script_host;
+mod v02;
 use bridge::{Bridge, GuestCall};
+pub use ownership::{
+    NullScopeAdapter, RecordingScopeAdapter, RetireReason, ScopeAdapter, ScopeError, ScopeEvent,
+    ScopeState, ScopeTarget,
+};
 pub use bridge::{ErrorCode, GuestError};
 pub use persistence::MAX_STORAGE_BYTES;
 mod visual;
@@ -185,6 +193,9 @@ impl ResourceLimiter for Limits {
         if !self.total.reserve(growth) {
             if let Some(visual) = self.reclaim.as_ref().and_then(Weak::upgrade) {
                 let displaced = visual.lock().unwrap().take();
+                if let Some(tier) = &displaced {
+                    tier.store.data().scope.retire(RetireReason::VisualEviction);
+                }
                 drop(displaced);
             }
             if !self.total.reserve(growth) {
@@ -240,6 +251,8 @@ struct Data {
     storage: BTreeMap<String, Vec<u8>>,
     extensions: extensions::State,
     in_hook: bool,
+    api: ApiVersion,
+    scope: ownership::TierScope,
 }
 
 impl types::Host for Data {}
@@ -309,7 +322,7 @@ impl codemod::Host for Data {
         self.loaded.read().unwrap().get(&id).cloned()
     }
     fn api_version(&mut self) -> String {
-        API_VERSION.into()
+        self.api.as_str().into()
     }
 }
 
@@ -336,32 +349,20 @@ fn engine() -> Result<&'static Engine> {
         .map_err(|e| anyhow::anyhow!("{e:#}"))
 }
 
-fn permission(interface: &str, function: Option<&str>) -> Option<&'static str> {
-    match interface {
-        "forms" => Some("game.read"),
-        "refs" | "actors" | "inventory" | "quests" | "globals" => match function {
-            Some(
-                "move-to" | "set-position" | "enable" | "disable" | "place-at" | "set-av"
-                | "mod-av" | "damage-av" | "restore-av" | "equip" | "unequip" | "kill"
-                | "start-combat" | "add" | "remove" | "set-stage" | "set-variable" | "start"
-                | "stop" | "set",
-            ) => Some("game.write"),
-            _ => Some("game.read"),
-        },
-        "script" => Some(if function == Some("call") {
-            "game.write"
-        } else {
-            "script.functions"
-        }),
-        "events" => Some("events"),
-        "hooks" => Some("hooks"),
-        "storage" => Some("save"),
-        "config" => Some("config"),
-        "ui" => Some("ui"),
-        "visual-bones" | "visual-tick" => Some("visual.bones"),
-        "nif-data" => Some("visual.nif-data"),
-        "world-query" => Some("visual.world"),
-        _ => None,
+/// A linked, export-checked component for one manifest API version.
+/// Each variant comes from its own linker; the 0.1 legacy void
+/// `storage.remove` shim exists only on the `V01` path.
+enum Prepared {
+    V01(CodeModHostPre<Data>),
+    V02(v02::CodeModHostV02Pre<Data>),
+}
+
+impl Prepared {
+    fn instance_pre(&self) -> &wasmtime::component::InstancePre<Data> {
+        match self {
+            Self::V01(pre) => pre.instance_pre(),
+            Self::V02(pre) => pre.instance_pre(),
+        }
     }
 }
 
@@ -376,6 +377,7 @@ pub struct Host {
     config_home: Option<PathBuf>,
     engine: &'static Engine,
     linker: Linker<Data>,
+    linker_v02: Linker<Data>,
     cache: Option<Cache>,
     loaded: Loaded,
     save_seed: u64,
@@ -390,6 +392,9 @@ pub struct Host {
     visual_start: usize,
     ticker: Option<TickerLease<'static>>,
     visual_host: Option<Arc<dyn VisualHost>>,
+    scope: ownership::SharedScope,
+    session: SessionEpoch,
+    generations: BTreeMap<String, InstanceGeneration>,
 }
 
 /// Owns the host borrow while a store runs. The active frame always ends
@@ -422,7 +427,17 @@ struct GameplayStore<'a> {
 impl Drop for GameplayStore<'_> {
     fn drop(&mut self) {
         if let Some(tier) = self.tier.take() {
+            // Gameplay retirement retires both of the generation's scopes.
+            tier.store.data().scope.retire(RetireReason::GameplayTrap);
             let host = &mut self.frame.host;
+            if let Some(visual) = host.mods[self.index]
+                .visual
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+            {
+                visual.store.data().scope.retire(RetireReason::GameplayTrap);
+            }
             host.pending_box_purges.push(InstanceIdentity {
                 index: self.index,
                 id: tier.store.data().instance_id,
@@ -506,6 +521,9 @@ impl Host {
         let mut linker = Linker::new(engine);
         CodeModHost::add_to_linker::<_, HasSelf<_>>(&mut linker, |data| data)?;
         wasi::link(&mut linker)?;
+        let mut linker_v02 = Linker::new(engine);
+        v02::CodeModHostV02::add_to_linker::<_, HasSelf<_>>(&mut linker_v02, |data| data)?;
+        wasi::link(&mut linker_v02)?;
         let cache = cache_trust.and_then(|trust| match Cache::open(trust) {
             Ok(cache) => Some(cache),
             Err(e) => {
@@ -517,6 +535,7 @@ impl Host {
             config_home: None,
             engine,
             linker,
+            linker_v02,
             cache,
             save_seed,
             start_time,
@@ -531,7 +550,21 @@ impl Host {
             visual_start: 0,
             ticker: None,
             visual_host: None,
+            scope: Arc::default(),
+            session: SessionEpoch::FIRST,
+            generations: BTreeMap::new(),
         })
+    }
+
+    /// Install the API 0.2 scope adapter before loading any guest instances.
+    /// The default keeps layers and handles in the host's in-memory registries.
+    pub fn set_scope_adapter(&mut self, adapter: Box<dyn ScopeAdapter>) -> Result<()> {
+        ensure!(
+            self.mods.is_empty(),
+            "attach the scope adapter before loading code mods"
+        );
+        ownership::lock(&self.scope).set_adapter(adapter);
+        Ok(())
     }
 
     /// Install the render adapter before loading any guest instances.
@@ -548,7 +581,8 @@ impl Host {
         &self,
         manifest: &Manifest,
         source: script_host::Source<'_>,
-    ) -> Result<(CodeModHostPre<Data>, ComponentInfo)> {
+    ) -> Result<(Prepared, ComponentInfo)> {
+        let api = manifest.api_version()?;
         let bytes = source.component();
         ensure!(
             bytes.len() <= MAX_COMPONENT_BYTES,
@@ -556,7 +590,9 @@ impl Host {
         );
         let (component, cache_hit) = match &self.cache {
             Some(cache) => cache.compile(self.engine, bytes)?,
-            None if source.scripts().is_some() => (script_host::component(self.engine)?, false),
+            None if source.scripts().is_some() => {
+                (script_host::component(self.engine, api)?, false)
+            }
             None => (Component::new(self.engine, bytes)?, false),
         };
         let ty = component.component_type();
@@ -572,13 +608,12 @@ impl Host {
                 .context("NVForever import has no API version")?;
             let version = Version::parse(version)?;
             ensure!(
-                (version.major, version.minor) == (0, 1) && version.pre.is_empty(),
-                "{name} is incompatible with code-mod API {API_VERSION}"
+                version.pre.is_empty(),
+                "{name} is incompatible with code-mod API {api}"
             );
-            if matches!(
-                interface,
-                "types" | "log" | "game-time" | "random" | "codemod"
-            ) {
+            if capabilities::import_rule(api, (version.major, version.minor), interface)?
+                == ImportRule::Ungated
+            {
                 continue;
             }
             let (functions, type_only): (Vec<_>, _) = match item.ty {
@@ -615,7 +650,7 @@ impl Host {
                 .map(|f| f.as_deref())
                 .chain((functions.is_empty() && !type_only).then_some(None))
             {
-                if let Some(permission) = permission(interface, function) {
+                if let Some(permission) = capabilities::import_permission(interface, function) {
                     // The bundled interpreter imports APIs for every script mod.
                     // Every exposed operation still checks this store's permissions.
                     ensure!(
@@ -624,27 +659,6 @@ impl Host {
                     );
                 }
             }
-            ensure!(
-                matches!(
-                    interface,
-                    "forms"
-                        | "refs"
-                        | "actors"
-                        | "inventory"
-                        | "quests"
-                        | "globals"
-                        | "script"
-                        | "storage"
-                        | "events"
-                        | "hooks"
-                        | "config"
-                        | "ui"
-                        | "visual-bones"
-                        | "nif-data"
-                        | "world-query"
-                ),
-                "interface {interface} is unavailable in code-mod API {API_VERSION}"
-            );
         }
         let mut exports = Vec::new();
         for (name, item) in ty.exports(self.engine) {
@@ -659,26 +673,43 @@ impl Host {
             }
             exports.push(name.to_owned());
         }
-        let pre = if legacy_remove {
-            // M2a guests imported remove without a result. Keep that ABI for
-            // those guests and enforce the same permission and stage checks.
-            let mut linker = self.linker.clone();
-            linker.allow_shadowing(true);
-            linker.instance("nvforever:api/storage@0.1.0")?.func_wrap(
-                "remove",
-                |mut store: wasmtime::StoreContextMut<'_, Data>, (key,): (String,)| {
-                    storage::Host::remove(store.data_mut(), key)?.map_err(gameplay::trap)
-                },
-            )?;
-            linker.instantiate_pre(&component)
-        } else {
-            self.linker.instantiate_pre(&component)
-        }
-        .map_err(|e| e.context("link component imports"))?;
         // Check required lifecycle signatures without executing the component
         // or its core start functions during `fnvtool codemod check`.
-        let pre = CodeModHostPre::new(pre)
-            .map_err(|e| e.context("validate code-mod lifecycle exports"))?;
+        let pre = match api {
+            ApiVersion::V01 => {
+                let pre = if legacy_remove {
+                    // M2a guests imported remove without a result. Keep that ABI for
+                    // those 0.1 guests and enforce the same permission and stage checks.
+                    let mut linker = self.linker.clone();
+                    linker.allow_shadowing(true);
+                    linker.instance("nvforever:api/storage@0.1.0")?.func_wrap(
+                        "remove",
+                        |mut store: wasmtime::StoreContextMut<'_, Data>, (key,): (String,)| {
+                            storage::Host::remove(store.data_mut(), key)?
+                                .map_err(gameplay::trap)
+                        },
+                    )?;
+                    linker.instantiate_pre(&component)
+                } else {
+                    self.linker.instantiate_pre(&component)
+                }
+                .map_err(|e| e.context("link component imports"))?;
+                Prepared::V01(
+                    CodeModHostPre::new(pre)
+                        .map_err(|e| e.context("validate code-mod lifecycle exports"))?,
+                )
+            }
+            ApiVersion::V02 => {
+                let pre = self
+                    .linker_v02
+                    .instantiate_pre(&component)
+                    .map_err(|e| e.context("link component imports"))?;
+                Prepared::V02(
+                    v02::CodeModHostV02Pre::new(pre)
+                        .map_err(|e| e.context("validate code-mod lifecycle exports"))?,
+                )
+            }
+        };
         Ok((
             pre,
             ComponentInfo {
@@ -714,6 +745,7 @@ impl Host {
                     },
                     scripts: Some(scripts),
                     check_only: true,
+                    generation: InstanceGeneration(1),
                 },
             )?;
         }
@@ -862,9 +894,14 @@ impl Host {
         );
         let (pre, info) = self.prepare(manifest, source)?;
         let instance_id = next_instance_id()?;
+        let generation = self.generations.get(id).map_or(InstanceGeneration(1), |g| {
+            InstanceGeneration(g.0.saturating_add(1))
+        });
+        self.generations.insert(id.clone(), generation);
         if let Some(index) = existing {
             let module = &mut self.mods[index];
             if let Some(tier) = module.gameplay.take() {
+                tier.store.data().scope.retire(RetireReason::Reload);
                 self.saved.insert(
                     id.clone(),
                     persistence::snapshot_tier(&module.version, &tier),
@@ -873,7 +910,11 @@ impl Host {
                     game.code_mod_purge_boxes(tier.store.data().instance_id);
                 }
             }
-            *module.visual.lock().unwrap() = None;
+            let old_visual = module.visual.lock().unwrap().take();
+            if let Some(tier) = &old_visual {
+                tier.store.data().scope.retire(RetireReason::Reload);
+            }
+            drop(old_visual);
             self.loaded.write().unwrap().remove(id);
             self.registry.remove_mod(index);
         }
@@ -904,6 +945,7 @@ impl Host {
                     },
                     scripts: source.scripts(),
                     check_only: false,
+                    generation,
                 },
             )
         });
@@ -943,6 +985,7 @@ impl Host {
                         },
                         scripts: None,
                         check_only: false,
+                        generation,
                     },
                 )
             };
@@ -972,7 +1015,7 @@ impl Host {
 
     fn instantiate(
         &mut self,
-        pre: &CodeModHostPre<Data>,
+        pre: &Prepared,
         manifest: &Manifest,
         limits: Limits,
         mut game: Option<&mut Game<'_>>,
@@ -1007,6 +1050,20 @@ impl Host {
             self.engine,
             Data {
                 id: id.clone(),
+                api: manifest.api_version()?,
+                scope: ownership::TierScope::new(
+                    Arc::clone(&self.scope),
+                    OwnerScope::new(
+                        self.session,
+                        id.as_str(),
+                        start.generation,
+                        if visual {
+                            TierKind::Visual
+                        } else {
+                            TierKind::Gameplay
+                        },
+                    ),
+                ),
                 time: self.time,
                 wasi,
                 visual_log,
@@ -1070,6 +1127,7 @@ impl Host {
             .map(|f| f.typed::<(), ()>(&store))
             .transpose()?;
         store.data_mut().init = true;
+        store.data().scope.begin();
         let outcome = {
             let frame = CallFrame::new(self, mod_index);
             bridge.drive(frame.host, game, async {
@@ -1100,6 +1158,10 @@ impl Host {
             on_hook.is_some() || store.data().extensions.hooks == 0,
             "guest registered hooks without an on-hook export"
         );
+        // Init succeeded: publish its staged scope changes. A store dropped
+        // from here on without an explicit reason is a host-drop backstop.
+        store.data().scope.commit();
+        store.data_mut().scope.reason = ownership::RetireReason::Dropped;
         Ok(Tier {
             store,
             bindings,
@@ -1266,6 +1328,9 @@ impl Host {
             let _ = self.lifecycle_call(&id, game.as_deref_mut(), GuestCall::Shutdown);
         }
         self.saved = self.snapshot();
+        for module in &self.mods {
+            module.retire(RetireReason::Shutdown);
+        }
         self.mods.clear();
         self.registry = Registry::default();
         self.ticker = None;
@@ -1425,9 +1490,12 @@ impl Host {
             ensure!(budget != 0, "gameplay frame fuel exhausted");
             let bridge = tier.store.data().bridge.clone();
             tier.store.data_mut().in_hook = matches!(call, GuestCall::Hook(..));
+            tier.store.data().scope.begin();
             let result = bridge.drive(running.frame.host, game.as_deref_mut(), call.run(tier));
             tier.store.data_mut().in_hook = false;
-            Ok(result?)
+            let result = result?;
+            tier.store.data().scope.commit();
+            Ok(result)
         });
         let used = budget - tier.store.get_fuel()?;
         let module = &mut running.frame.host.mods[index];
@@ -1485,13 +1553,19 @@ impl Host {
                 break;
             }
             tier.set_time(self.time);
+            tier.store.data().scope.begin();
             let result = {
                 let _epoch = ticker.enter();
                 contain_host_panic(|| Ok(tier.call_visual(dt, VISUAL_EPOCHS)?))
             };
-            if let Err(e) = result {
-                tracing::error!("codemod[{}]: visual tier stopped: {e:?}", module.id);
-                *visual = None;
+            match result {
+                Ok(()) => tier.store.data().scope.commit(),
+                Err(e) => {
+                    tracing::error!("codemod[{}]: visual tier stopped: {e:?}", module.id);
+                    // Rolls back the staged call, then retires the visual scope only.
+                    tier.store.data().scope.retire(RetireReason::VisualFault);
+                    *visual = None;
+                }
             }
         }
     }
@@ -1546,6 +1620,21 @@ struct RunningMod {
     frame_time: Duration,
     last_frame_time: Duration,
 }
+
+impl RunningMod {
+    /// Retire both scopes of the live generation without dropping the stores.
+    fn retire(&self, reason: RetireReason) {
+        if let Some(tier) = &self.gameplay {
+            tier.store.data().scope.retire(reason);
+        }
+        if let Some(tier) = self.visual.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            tier.store.data().scope.retire(reason);
+        }
+    }
+}
+
+#[cfg(test)]
+mod v02_tests;
 
 #[cfg(test)]
 mod tests;

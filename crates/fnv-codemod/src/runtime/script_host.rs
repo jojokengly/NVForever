@@ -1,5 +1,6 @@
 use super::{Data, InstanceIdentity};
-use crate::{Manifest, Package, Runtime};
+use crate::modifiers::InstanceGeneration;
+use crate::{ApiVersion, Manifest, Package, Runtime};
 use anyhow::{ensure, Result};
 use fnv_vfs::Vfs;
 use std::sync::OnceLock;
@@ -10,31 +11,37 @@ use wasmtime::{
 
 // Built from guests/codemod-script-host. The bytes never come from a mod package.
 const BUNDLED: &[u8] = include_bytes!("../../assets/script_host.wasm");
+// Built from crates/fnv-codemod/script-host-v02 for `api = "0.2"` script mods.
+const BUNDLED_V02: &[u8] = include_bytes!("../../assets/script_host_v02.wasm");
 type ScriptFiles = [(String, Vec<u8>)];
 
 pub(super) struct GuestStart<'a> {
     pub(super) identity: InstanceIdentity,
     pub scripts: Option<&'a ScriptFiles>,
     pub check_only: bool,
+    pub generation: InstanceGeneration,
 }
 
 pub(super) enum PackageSource {
     Wasm(Vec<u8>),
-    ScriptHost(Vec<(String, Vec<u8>)>),
+    ScriptHost(Vec<(String, Vec<u8>)>, ApiVersion),
 }
 
 impl PackageSource {
     pub(super) fn read(package: &Package, vfs: Option<&Vfs>) -> Result<Self> {
         match package.manifest.runtime {
             Runtime::Wasm => Ok(Self::Wasm(package.read_bytes(vfs)?)),
-            Runtime::ScriptHost => Ok(Self::ScriptHost(package.scripts()?)),
+            Runtime::ScriptHost => Ok(Self::ScriptHost(
+                package.scripts()?,
+                package.manifest.api_version()?,
+            )),
         }
     }
 
     pub(super) fn borrow(&self) -> Source<'_> {
         match self {
             Self::Wasm(bytes) => Source::Wasm(bytes),
-            Self::ScriptHost(scripts) => Source::ScriptHost(scripts),
+            Self::ScriptHost(scripts, api) => Source::ScriptHost(scripts, *api),
         }
     }
 }
@@ -42,7 +49,7 @@ impl PackageSource {
 #[derive(Clone, Copy)]
 pub(super) enum Source<'a> {
     Wasm(&'a [u8]),
-    ScriptHost(&'a ScriptFiles),
+    ScriptHost(&'a ScriptFiles, ApiVersion),
 }
 
 impl<'a> Source<'a> {
@@ -57,26 +64,41 @@ impl<'a> Source<'a> {
     pub(super) fn component(self) -> &'a [u8] {
         match self {
             Self::Wasm(bytes) => bytes,
-            Self::ScriptHost(_) => BUNDLED,
+            Self::ScriptHost(_, api) => bundled(api),
         }
     }
 
     pub(super) fn scripts(self) -> Option<&'a ScriptFiles> {
         match self {
             Self::Wasm(_) => None,
-            Self::ScriptHost(files) => Some(files),
+            Self::ScriptHost(files, _) => Some(files),
         }
     }
 }
 
-pub(super) fn component(engine: &Engine) -> Result<Component> {
-    // The untrusted bytes path never uses this cache. All Hosts share one Engine.
-    static COMPONENT: OnceLock<Result<Component, wasmtime::Error>> = OnceLock::new();
-    COMPONENT
-        .get_or_init(|| Component::new(engine, BUNDLED))
+/// The trusted interpreter bytes for a script-host manifest's API version.
+pub(super) fn bundled(api: ApiVersion) -> &'static [u8] {
+    match api {
+        ApiVersion::V01 => BUNDLED,
+        ApiVersion::V02 => BUNDLED_V02,
+    }
+}
+
+type Cell = OnceLock<Result<Component, wasmtime::Error>>;
+
+pub(super) fn component(engine: &Engine, api: ApiVersion) -> Result<Component> {
+    // The untrusted bytes path never uses these cells. All Hosts share one
+    // Engine; each bundled API version has its own compiled component.
+    static V01: Cell = OnceLock::new();
+    static V02: Cell = OnceLock::new();
+    let cell = match api {
+        ApiVersion::V01 => &V01,
+        ApiVersion::V02 => &V02,
+    };
+    cell.get_or_init(|| Component::new(engine, bundled(api)))
         .as_ref()
         .cloned()
-        .map_err(|e| anyhow::anyhow!("compile bundled script host: {e:#}"))
+        .map_err(|e| anyhow::anyhow!("compile bundled script host {api}: {e:#}"))
 }
 
 pub(super) async fn prepare(

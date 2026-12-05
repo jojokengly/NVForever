@@ -5,6 +5,8 @@
 mod hook;
 pub use hook::*;
 
+pub mod v02;
+
 #[doc(hidden)]
 #[allow(
     clippy::too_many_arguments,

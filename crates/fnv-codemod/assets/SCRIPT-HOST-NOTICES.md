@@ -1,6 +1,11 @@
 # Bundled Lua component notices
 
-The bundled component is built from [the Script Host guest](../../../guests/codemod-script-host/). The Cargo lockfile identifies its build dependencies. This file records the notices for the guest dependencies linked for wasm32-wasip2.
+The bundled Lua components are built from:
+
+- `script_host.wasm` (`api = "0.1"`): [the 0.1 Script Host guest](../../../guests/codemod-script-host/)
+- `script_host_v02.wasm` (`api = "0.2"`): [the 0.2 Script Host guest](../script-host-v02/)
+
+Both guests pin the exact same third-party dependency set (including `piccolo 0.3.3` and `wit-bindgen 0.64.0`); each package's `Cargo.lock` identifies its build dependencies. This file records the notices for the guest dependencies linked for `wasm32-wasip2`.
 
 sptr 0.3.2 is available under Apache-2.0. The [Apache-2.0 text](../../nvforever-codemod/LICENSE-APACHE) accompanies the SDK.
 

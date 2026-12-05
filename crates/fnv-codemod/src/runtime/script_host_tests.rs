@@ -304,6 +304,49 @@ fn sdk_wit_matches_host_api() {
 }
 
 #[test]
+fn script_host_v02_check_loads_and_preserves_01_lua_behavior() {
+    let temp = tempfile::tempdir().unwrap();
+    let manifest_v02 = HELLO
+        .replace("api = \"0.1\"", "api = \"0.2\"")
+        .replace(
+            "\"save\"",
+            "\"save\", \"weather.write\", \"vfx.draw\"",
+        );
+    let lua = format!(
+        "{LUA}\nfunction on_config_changed(key)\n\
+         local changed, err = mod_scope.clear_layer(key)\n\
+         assert(err == nil and changed == false)\n\
+         end\n"
+    );
+    let pkg = package(temp.path(), &manifest_v02, &lua);
+    let info = host().check(&pkg).unwrap();
+    assert!(info
+        .imports
+        .iter()
+        .any(|import| import == "nvforever:api/mod-scope@0.2.0"));
+
+    let fixture = WorldFixture::combat();
+    let mut game = fixture.game();
+    let runtime = Arc::new(Mutex::new(host()));
+    runtime
+        .lock()
+        .unwrap()
+        .load_package_in_game(&pkg, temp.path(), None, &mut game)
+        .unwrap();
+    Host::attach_to_game(Arc::clone(&runtime), &mut game);
+    add(&mut game, "HelloScript_Add");
+    assert_eq!(
+        runtime.lock().unwrap().snapshot()["hello-script"].storage["calls"],
+        b"1"
+    );
+    runtime
+        .lock()
+        .unwrap()
+        .config_changed_in_game("hello-script", "absent-layer", &mut game)
+        .unwrap();
+}
+
+#[test]
 #[ignore = "run after building the Rust SDK Wasm test fixture"]
 fn compiled_rust_sdk_template_handles_game_events_and_vm_calls() {
     let wasm = fs::read(std::env::var_os("NVF_RUST_SDK_COMPONENT").expect("SDK fixture component"))

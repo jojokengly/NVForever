@@ -5,7 +5,11 @@ use serde::Deserialize;
 use std::collections::BTreeSet;
 use std::path::{Component, Path};
 
+/// The original code-mod API spelling. Kept for 0.1 source compatibility;
+/// [`ApiVersion`] names every supported version.
 pub const API_VERSION: &str = "0.1";
+/// Every manifest `api` spelling this host accepts, oldest first.
+pub const API_VERSIONS: &[&str] = &["0.1", "0.2"];
 pub const MAX_SCRIPT_FILES: usize = 32;
 pub const MAX_SCRIPT_BYTES: usize = 128 * 1024;
 pub const MAX_TOTAL_SCRIPT_BYTES: usize = 512 * 1024;
@@ -18,22 +22,41 @@ pub enum Runtime {
     ScriptHost,
 }
 
+/// The code-mod API a manifest selects with `api = "0.1"` or `api = "0.2"`.
+/// Package `version` is independent of this contract version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ApiVersion {
+    V01,
+    V02,
+}
+
+impl ApiVersion {
+    /// Parse an exact manifest spelling.
+    pub fn parse(api: &str) -> Result<Self> {
+        match api {
+            "0.1" => Ok(Self::V01),
+            "0.2" => Ok(Self::V02),
+            _ => bail!("unsupported code-mod API {api}"),
+        }
+    }
+
+    /// The manifest spelling, also returned by `codemod.api-version()`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::V01 => "0.1",
+            Self::V02 => "0.2",
+        }
+    }
+}
+
+impl std::fmt::Display for ApiVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 const DEFAULT_MEMORY_MB: u32 = 32;
 const MAX_MEMORY_MB: u32 = 256;
-
-const PERMISSIONS: &[&str] = &[
-    "game.read",
-    "game.write",
-    "events",
-    "script.functions",
-    "hooks",
-    "save",
-    "config",
-    "ui",
-    "visual.bones",
-    "visual.nif-data",
-    "visual.world",
-];
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
@@ -116,6 +139,12 @@ fn relative_file(name: &str, extension: &str) -> bool {
 }
 
 impl Manifest {
+    /// The selected code-mod API. Fails for spellings other than `0.1`/`0.2`,
+    /// so callers holding a hand-built manifest see the same error as `parse`.
+    pub fn api_version(&self) -> Result<ApiVersion> {
+        ApiVersion::parse(&self.api)
+    }
+
     pub fn read(folder: &Path) -> Result<Self> {
         let folder = folder.canonicalize()?;
         let path = folder.join("codemod.toml").canonicalize()?;
@@ -131,11 +160,7 @@ impl Manifest {
     pub fn parse(toml: &str) -> Result<Self> {
         let manifest: Self = toml::from_str(toml)?;
         validate_id(&manifest.id)?;
-        ensure!(
-            manifest.api == API_VERSION,
-            "unsupported code-mod API {}",
-            manifest.api
-        );
+        let api = manifest.api_version()?;
         for (key, value) in [
             ("name", &manifest.name),
             ("license", &manifest.license),
@@ -199,9 +224,7 @@ impl Manifest {
             }
         }
         for permission in &manifest.permissions {
-            if !PERMISSIONS.contains(&permission.as_str()) {
-                bail!("unknown permission {permission:?}");
-            }
+            crate::capabilities::validate_permission(api, permission)?;
         }
         for id in manifest
             .load

@@ -804,6 +804,15 @@ another reload. The console lists time from the last completed script frame.
   engine. From `1.0`, a mod built for `1.n` loads on any `1.m` with `m >= n`. Additions
   (new functions, new event kinds, new hooks) are minor releases. Changing or removing
   anything is a major release.
+- **Deliberate `0.1` + `0.2` compatibility window [design].** The host accepts both
+  `api = "0.1"` and `api = "0.2"` for `runtime = "wasm"` and `runtime = "script-host"`.
+  `0.1` stays frozen byte for byte (`schemas/codemod/wit/world.wit`, the SDK's `wit/`,
+  `guests/codemod-script-host/` and `assets/script_host.wasm`) and keeps its own linker,
+  preflight policy and legacy `storage.remove` shim. `0.2` is a separate package root
+  (`schemas/codemod/wit-v02/`) that includes the `0.1` worlds unchanged, with its own linker
+  and bundled Lua component. Neither version falls back to the other at load. See
+  [code-mods-0.2.md](code-mods-0.2.md) for the `0.2` contract, capabilities, layered
+  modifiers, owned handles and the `runtime_forms_v1` save envelope.
 - `variant` and `enum` additions break older guests' bindings in the Component Model, so
   events and hooks are delivered only to mods whose API version knows them. The host keeps
   one binding per supported minor version [hypothesis: to confirm how wasmtime's bindgen
