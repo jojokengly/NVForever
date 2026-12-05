@@ -545,12 +545,13 @@ fn occlusion(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
         shared0 = slice_geom(dir0, n, v, nv);
         shared1 = slice_geom(vec2(-dir0.y, dir0.x), n, v, nv);
     }
-    let open = 1.0 - ao.params.y * (1.0 - gtao_visibility(
+    let vis = gtao_visibility(
         half, c, centre, n, p_len, v, nv, on_screen, size, inv_size, inv_proj, max_px,
         pyr, slices, static_shift, half_turn, half_offset, share_two_slices, shared0, shared1,
-    ));
-    // Never NaN nor outside 0..1 (comparisons with NaN are false).
-    let safe = select(1.0, clamp(open, 0.0, 1.0), open >= 0.0);
+    );
+    let open = 1.0 - ao.params.y * (1.0 - vis);
+    // Never NaN nor outside 0..1 (comparisons with NaN are false; negative open clamps to 0).
+    let safe = select(1.0, clamp(open, 0.0, 1.0), vis >= 0.0);
     let local_ao = mix(1.0, safe, fade);
     if ao.up_view.w <= 0.001 && ao.sun_view.w <= 0.001 {
         return texel(local_ao, dist);
