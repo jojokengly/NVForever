@@ -141,7 +141,7 @@ pub fn describe(sim: &SimState, index: &fnv_world::WorldIndex, form_id: u32) -> 
         return None;
     }
     let id = FormId(form_id);
-    let base = sim.forms.get(sim.base_of(form_id)?)?;
+    let base = sim.world.activation_base(sim.base_of(form_id)?)?;
     let name = sim.name(base.id)?.to_string();
     let state = sim.world.peek(id);
     let placed = sim.refs.get(id);
@@ -355,7 +355,7 @@ struct PickCandidate {
 impl PickCandidate {
     fn resolve(sim: &SimState, id: u32) -> Self {
         let base = sim.base_of(id);
-        let kind = match base.and_then(|base| sim.forms.get(base)).map(|form| &form.data) {
+        let kind = match base.and_then(|base| sim.world.activation_base(base)).map(|form| &form.data) {
             Some(BaseData::Furniture) => PickKind::Furniture,
             Some(BaseData::Container(_)) => PickKind::Container,
             Some(BaseData::Activator) => PickKind::Activator,
