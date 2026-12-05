@@ -3265,6 +3265,7 @@ mod tests {
 
     impl crate::model::ModelSink for ActorGlowAssets {
         fn data(&self) -> &crate::data::GameData { unreachable!("the fixture provides the decoded NIF") }
+        fn reload_texture(&mut self, _: &(String, crate::texture::TextureUsage)) -> Option<Handle<Image>> { None }
         fn mesh(&mut self, _: Mesh) -> Handle<Mesh> { Handle::default() }
         fn material(&mut self, material: NifMaterial) -> Handle<NifMaterial> { self.materials.add(material) }
         fn bindposes(&mut self, _: bevy::mesh::skinning::SkinnedMeshInverseBindposes) -> Handle<bevy::mesh::skinning::SkinnedMeshInverseBindposes> {

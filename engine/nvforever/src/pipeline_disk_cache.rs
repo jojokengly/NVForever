@@ -1080,6 +1080,8 @@ mod tests {
             writing: None,
             driver_saved_asked: Arc::default(),
             driver_saved: Arc::default(),
+            warming: None,
+            screen_done: false,
         }).add_systems(Last, (note_screen_end, save_when_quiet).chain());
 
         app.update();
@@ -1130,6 +1132,8 @@ mod tests {
             writing: None,
             driver_saved_asked: Arc::default(),
             driver_saved: Arc::default(),
+            warming: None,
+            screen_done: false,
         }).add_systems(Last, save_when_quiet);
 
         app.update();

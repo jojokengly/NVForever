@@ -138,6 +138,7 @@ impl WorldFixture {
                     cant_be_taken: false,
                     modulates_voice: false,
                     weapon_traits: None,
+                    auto_worth: None,
                 }),
             ),
         ] {

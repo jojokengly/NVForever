@@ -1298,7 +1298,7 @@ fn shared_indices_place_lines_among_their_quests_own_lines_in_stored_order() {
                 seen.insert(pick);
             }
         }
-        assert_eq!(seen, pool.iter().copied().map(FormId).collect());
+        assert_eq!(seen, pool.iter().copied().map(FormId).collect::<std::collections::BTreeSet<_>>());
     }
 }
 

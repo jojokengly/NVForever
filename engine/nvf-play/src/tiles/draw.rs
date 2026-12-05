@@ -4481,6 +4481,7 @@ mod tests {
             tex: None,
             turn: None,
             crop: None,
+            head: false,
         };
         let mut images = Assets::<Image>::default();
         let mut kept = HashMap::new();
@@ -4528,6 +4529,7 @@ mod tests {
             tex: None,
             turn: None,
             crop: None,
+            head: false,
         };
         let mut images = Assets::<Image>::default();
         let mut kept = HashMap::new();

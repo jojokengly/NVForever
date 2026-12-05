@@ -4961,7 +4961,7 @@ mod tests {
                 assert_eq!(fine_words, words, "folds={folds} q{q}: the table entry at the 4 x 4 surface's width");
                 assert_eq!(((words[0] >> 8) & 15, (words[0] >> 12) & 15, words[0] & 2 != 0), (folded_count as u32, drawn.len() as u32, folds), "folds={folds} q{q}: table counts");
                 let quad = &reference.quads[q as usize];
-                let base = if folds { quad.folded.as_ref().unwrap() } else { quad.base.as_ref().unwrap() };
+                let base = if folds { &quad.folded.as_ref().unwrap().0 } else { &quad.base.as_ref().unwrap().0 };
                 let attr = |name, i: u32| -> Vec3 { match base.attribute(name) {
                     Some(VertexAttributeValues::Float32x3(v)) => Vec3::from_array(v[i as usize]),
                     Some(VertexAttributeValues::Float32x4(v)) => Vec3::new(v[i as usize][0], v[i as usize][1], v[i as usize][2]),
@@ -4976,8 +4976,10 @@ mod tests {
                         let Some(VertexAttributeValues::Float32x4(col)) = base.attribute(Mesh::ATTRIBUTE_COLOR) else { panic!() };
                         let Some(VertexAttributeValues::Float32x4(tan)) = base.attribute(Mesh::ATTRIBUTE_TANGENT) else { panic!() };
                         [col[i][3], f32x2(Mesh::ATTRIBUTE_UV_1)[0], f32x2(Mesh::ATTRIBUTE_UV_1)[1], tan[i][3].abs() - 1.0, f32x2(Mesh::ATTRIBUTE_UV_0)[0], f32x2(Mesh::ATTRIBUTE_UV_0)[1]][k]
+                    } else if let Some((_, alphas)) = quad.first_alphas.iter().find(|(idx, _)| *idx == drawn[k].0) {
+                        alphas[i]
                     } else {
-                        let Some(VertexAttributeValues::Float32x4(col)) = quad.layers[&drawn[k].0].attribute(Mesh::ATTRIBUTE_COLOR) else { panic!() };
+                        let Some(VertexAttributeValues::Float32x4(col)) = quad.overflow_layers[&drawn[k].0].0.attribute(Mesh::ATTRIBUTE_COLOR) else { panic!() };
                         col[i][3]
                     }
                 };

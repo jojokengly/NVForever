@@ -662,7 +662,7 @@ pub struct Agent {
     pub activity: Activity,
     /// The package the actor was last seen with.
     pub(crate) package: Option<FormId>,
-    pub(crate) goal: Option<Goal>,
+    pub goal: Option<Goal>,
     /// Index of the patrol point being walked to.
     pub(crate) route_at: usize,
     pub(crate) trip_started: f64,

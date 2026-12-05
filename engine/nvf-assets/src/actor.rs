@@ -2585,7 +2585,7 @@ mod tests {
             by_name: [(DEFAULT_RIGID_BONE.to_string(), 1)].into_iter().collect(),
             bbx_half_width: None,
         };
-        let uses = |meshes| PartUse { part: part.clone(), materials: vec![Handle::default()], layers: Vec::new(), meshes, hidden_shapes: Vec::new(), by_ancestor: false, no_shadow: false };
+        let uses = |meshes| PartUse { part: part.clone(), materials: vec![Handle::default()], layers: Vec::new(), meshes, hidden_shapes: Vec::new(), hidden_indices: Vec::new(), allow_partial_skin: false, by_ancestor: false, no_shadow: false };
         let candidate_z = |uses: PartUse| {
             let mut world = World::new();
             let mut queue = bevy::ecs::world::CommandQueue::default();

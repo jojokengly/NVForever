@@ -1263,7 +1263,7 @@ mod talk_tests {
     fn normal_talk_completes_when_the_menu_opens() {
         let mut p = Pilot::new(Vec::new(), None, false);
         p.phase = Phase::Wait { until: 5.0 };
-        let greeted = talk_activation(ByHand::Talk, "speaker").unwrap();
+        let greeted = talk_activation(ByHand::Talk(None), "speaker").unwrap();
         assert_eq!(finish_talk(&mut p, "speaker", Some("greeting"), greeted, false), None);
         assert!(p.observations.is_empty());
         assert_eq!(finish_talk(&mut p, "speaker", Some("greeting"), greeted, true), Some(None));

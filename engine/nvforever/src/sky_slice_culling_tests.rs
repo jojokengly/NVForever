@@ -255,8 +255,7 @@ fn prepare_sun_slice_hulls_culls_inline_without_marking_out_of_slice_visible() {
         VisibleMeshEntities { entities: vec![outside_caster] },
     ]);
 
-    let mut light_vis = ViewVisibility::HIDDEN;
-    light_vis.set_visible();
+    let light_vis = ViewVisibility::VISIBLE;
     let config = CascadeShadowConfig { bounds: vec![100.0, 400.0], overlap_proportion: 0.2, minimum_distance: 5.0 };
     let sun = world.spawn((
         Sun,

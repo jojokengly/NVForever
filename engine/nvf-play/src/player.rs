@@ -2301,10 +2301,11 @@ mod tests {
             let dt = oracle.world.params.dt;
             let mut oracle_falls = crate::falls::Falls::default();
             let mut app = App::new();
-            app.insert_resource(fixture(n)).init_resource::<crate::falls::Falls>().add_message::<crate::falls::Fell>();
+            app.insert_resource(fixture(n)).init_resource::<crate::falls::Falls>().add_message::<crate::falls::Fell>().add_message::<jump_event::JumpStarted>();
             let movement = app.world_mut().register_system(move |
                 mut phys: ResMut<crate::phys::PhysState>, mut falls: ResMut<crate::falls::Falls>,
-                mut fell: MessageWriter<crate::falls::Fell>, mut frame: Local<usize>, mut scratch: Local<MoveScratch>,
+                mut fell: MessageWriter<crate::falls::Fell>, mut jump_events: jump_event::JumpEvents,
+                mut frame: Local<usize>, mut scratch: Local<MoveScratch>,
             | {
                 let crate::phys::PhysState { world, npcs, .. } = &mut *phys;
                 for (i, body) in npcs.values_mut().enumerate() {
@@ -2312,7 +2313,7 @@ mod tests {
                     body.velocity = velocity(i, *frame);
                 }
                 scratch.reset(npcs);
-                move_npcs(world, npcs, &scratch.walking, Some(&mut falls), &mut fell, dt);
+                move_npcs(world, npcs, &scratch.walking, Some(&mut falls), &mut fell, dt, &mut jump_events);
                 world.step();
                 *frame += 1;
             });
@@ -2334,7 +2335,7 @@ mod tests {
                     let (to, from) = (body.ch.feet, body.prev_feet);
                     body.lift.step(to[2] - from[2], (to[0] - from[0]).hypot(to[1] - from[1]),
                         footing && crate::phys::step_lift::footing(&body.ch), dt);
-                    if let Some(height) = oracle_falls.step(id, from[2], &step) {
+                    if let Some((height, _)) = oracle_falls.step(id, from[2], &step, dt) {
                         expected_falls.push((FormId(id), height, step.feet));
                     }
                 }

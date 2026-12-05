@@ -4869,7 +4869,7 @@ mod start_clock_tests;
 pub(crate) mod tests {
     pub(crate) fn with_test_walker(world: &crate::world::WorldData, game: &fnv_game::Game<'_>, actor: fnv_sim::FormId) -> super::Residents {
         use super::{Clock, Residents};
-        let mut residents = Residents::build(world, &[], Clock { hour: 12.0, days_passed: 1.0, rate: 0.0 }, 100.0, true).unwrap();
+        let mut residents = Residents::build(world, &[], Clock { hour: Some(12.0), days_passed: Some(1.0), rate: 0.0 }, 100.0, true).unwrap();
         residents.core.ai.add(game, actor).unwrap();
         residents
     }
@@ -5192,7 +5192,7 @@ pub(crate) mod tests {
             actor, through: None, line: None, choices: vec![], topic_list: false,
             lines: 0, then: None, ending: false,
         });
-        let mut residents = Residents::build(&empty_world_data(), &[], Clock { hour: 12.0, days_passed: 0.0, rate: 0.0 }, 100.0, true).unwrap();
+        let mut residents = Residents::build(&empty_world_data(), &[], Clock { hour: Some(12.0), days_passed: Some(0.0), rate: 0.0 }, 100.0, true).unwrap();
         residents.core.add_resident(actor, OTHER.0, false, 1.0, feet, actor.to_string(), false);
         residents.core.ai.add(&game, actor).unwrap();
         let before = residents.core.ai.agents[&actor].walker.heading;
@@ -5519,10 +5519,9 @@ pub(crate) mod tests {
         let exterior = Space::World(world.world);
         let mut refs = fnv_sim::RefTable::default();
         for actor in [leader, crossing, behind, far, following] {
-            refs.refs.insert(
-                actor,
-                placed_ref(actor, *b"ACHR", OTHER, loaded, false, None),
-            );
+            let mut p = crate::outfits::tests::placed_ref(actor.0, *b"ACHR");
+            p.cell = Some(loaded);
+            refs.refs.insert(actor, p);
         }
         let game = game(fnv_sim::World::new(
             Box::leak(Box::new(actor_forms(Vec::new()))),
@@ -5557,8 +5556,8 @@ pub(crate) mod tests {
             &world,
             &[],
             Clock {
-                hour: 12.0,
-                days_passed: 1.0,
+                hour: Some(12.0),
+                days_passed: Some(1.0),
                 rate: 0.0,
             },
             100.0,

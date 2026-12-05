@@ -1118,8 +1118,8 @@ mod tests {
         assert_eq!(gpu, Some((1024, 1000)));
         assert_eq!(gpu_for_pressure(gpu, true), gpu);
         assert_eq!(gpu_for_pressure(gpu, false), None);
-        assert!(!pressed(false, &[(ram_share((8000, 1000), None), RAM_PRESSURE)]));
-        assert!(pressed(false, &[(ram_share((8000, 700), None), RAM_PRESSURE)]));
+        assert!(Pressure::Normal.next(None, Some(ram_share((8000, 1000), None))) < Pressure::High);
+        assert!(Pressure::Normal.next(None, Some(ram_share((8000, 700), None))) >= Pressure::High);
     }
 
     #[test]

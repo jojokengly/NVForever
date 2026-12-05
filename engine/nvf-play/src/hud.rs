@@ -2144,11 +2144,12 @@ mod tests {
     #[test]
     fn the_labels_keep_their_places_when_the_letters_change() {
         let spawned_in = Places::new(&plain_font(36.0, 21.0));
+        let (hp_s, ap_s, cnd_s) = (hp(), ap(), cnd());
         let labels = [
-            (HudLabel::at(HP, spawned_in.hp_label, UPPER_BASE), HP),
-            (HudLabel { end: Some((AP_LABEL_END, AP)), ..HudLabel::at(AP, spawned_in.ap_label, UPPER_BASE) }, AP),
-            (HudLabel { end: Some((spawned_in.cnd_x - CND_LABEL_GAP, CND)), ..HudLabel::at(CND, spawned_in.cnd_label, LOWER_BASE) }, CND),
-            (HudLabel { end: Some((spawned_in.cnd_x - CND_LABEL_GAP, CND)), ..HudLabel::at(ARM, spawned_in.cnd_label, LOWER_BASE) }, ARM),
+            (HudLabel::at(hp_s, spawned_in.hp_label, UPPER_BASE), hp_s),
+            (HudLabel { end: Some((AP_LABEL_END, ap_s)), ..HudLabel::at(ap_s, spawned_in.ap_label, UPPER_BASE) }, ap_s),
+            (HudLabel { end: Some((spawned_in.cnd_x - CND_LABEL_GAP, cnd_s)), ..HudLabel::at(cnd_s, spawned_in.cnd_label, LOWER_BASE) }, cnd_s),
+            (HudLabel { end: Some((spawned_in.cnd_x - CND_LABEL_GAP, cnd_s)), ..HudLabel::at(ARM, spawned_in.cnd_label, LOWER_BASE) }, ARM),
         ];
         for drawn_in in [font(), plain_font(36.0, 21.0), plain_font(52.0, 9.0)] {
             let upstream = Places::new(&drawn_in);

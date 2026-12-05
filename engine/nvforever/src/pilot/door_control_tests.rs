@@ -190,7 +190,7 @@ fn disabled_distant_unrelated_and_other_world_links_are_ignored() {
 
 fn with_panel(pod: [f32; 3], feet: [f32; 3], mesh: Option<fnv_nav::record::NavMeshRecord>, solid_floor: bool, check: impl FnOnce(&mut Pilot, &mut Walk, &mut Hands<'_, '_>)) {
     with_control(fixture_at(false, false, pod, false), feet, mesh, solid_floor, |pilot, route, hands| {
-        assert!(try_beside(pilot, &mut route.poked, &mut route.side, &mut route.errand, hands, DOOR, feet, route.target));
+        assert!(try_beside(pilot, &mut route.poked, &mut route.side, &mut route.errand, hands, DOOR, feet, route.target, &[]));
         check(pilot, route, hands);
     });
 }
@@ -256,7 +256,7 @@ fn with_control(mut script: ScriptState, feet: [f32; 3], mesh: Option<fnv_nav::r
         nav: Some(&nav), world: &world, doors: &nvf_play::doors::Doors::default(), in_menu: false,
         wait_menu: &nvf_play::wait::WaitMenu::default(), wait_open: &mut wait_open, wait_input: &mut wait_input,
         terminal: &nvf_play::terminal::TerminalScreen::default(), terminal_input: &mut terminal_input,
-        travel: &mut travel, activated: &mut activated, object_hits: None, dt: 1.0 / 60.0,
+        travel: &mut travel, activated: &mut activated, combat: None, object_hits: None, dt: 1.0 / 60.0,
     };
     let mut pilot = Pilot::new(vec![], None, false);
     let mut route = walk_to(Place { space, pos: [4000.0, 0.0, 0.0] }, Some(FormId(DOOR)), NEAR_TARGET, pilot.now, feet);
@@ -343,7 +343,7 @@ fn a_scripted_actor_can_be_reached_through_its_own_hit_volume() {
         assert!(matches!(hit.owner, Owner::Actor { form_id: ACTOR, .. }));
         assert!(switch_in_reach(hands, selected.0, selected.2));
         assert!(!switch_in_reach(hands, FormId(POD), selected.2));
-        assert!(try_beside(pilot, &mut route.poked, &mut route.side, &mut route.errand, hands, DOOR, feet, route.target));
+        assert!(try_beside(pilot, &mut route.poked, &mut route.side, &mut route.errand, hands, DOOR, feet, route.target, &[]));
         assert!(route.side.is_none(), "the selected actor's collider must not force a detour");
     });
 }
@@ -416,7 +416,7 @@ fn an_invalid_activate_parent_does_not_hide_a_reachable_linked_pod() {
             hands.game(|g| g.world.get(FormId(PARENT)).unwrap().cell = cell).unwrap();
             assert!(switch_in_reach(hands, FormId(PARENT), [4400.0, 0.0, 0.0]));
             assert!(switch_in_reach(hands, FormId(POD), POD_POS));
-            assert!(try_beside(pilot, &mut route.poked, &mut route.side, &mut route.errand, hands, DOOR, feet, route.target));
+            assert!(try_beside(pilot, &mut route.poked, &mut route.side, &mut route.errand, hands, DOOR, feet, route.target, &[]));
             assert_eq!(route.poked, [(POD, DOOR)]);
             assert!(route.side.is_none());
             assert_eq!(door_state(hands), (false, true));
@@ -434,7 +434,7 @@ fn an_invalid_activate_parent_alone_cannot_activate() {
                 g.world.set_enabled(FormId(POD), false).unwrap();
             }).unwrap();
             assert!(switch_in_reach(hands, FormId(PARENT), feet));
-            assert!(!try_beside(pilot, &mut route.poked, &mut route.side, &mut route.errand, hands, DOOR, feet, route.target));
+            assert!(!try_beside(pilot, &mut route.poked, &mut route.side, &mut route.errand, hands, DOOR, feet, route.target, &[]));
             assert!(route.poked.is_empty());
             assert!(route.side.is_none());
             assert_eq!(door_state(hands), (true, false));

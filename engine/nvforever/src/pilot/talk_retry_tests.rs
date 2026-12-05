@@ -172,12 +172,13 @@ fn with_talk_hands(scripted: bool, goodbye: bool, test: impl FnOnce(&mut Hands<'
         terminal_input: &mut terminal_input,
         travel: &mut travel,
         activated: &mut activated,
+        combat: None,
         object_hits: None,
         dt: 0.0,
     };
     let mut pilot = Pilot::new(vec![], None, false);
     pilot.actions.push(Action::Talk { actor: "TalkRef".into(), topic: None, label: None });
-    pilot.phase = Phase::Aim(Aim { target: NPC, height: 0, since: 0.0, had: None });
+    pilot.phase = Phase::Aim(Aim { target: NPC, candidate: 0, since: 0.0, had: None });
     test(&mut hands, &mut pilot);
 }
 

@@ -5683,7 +5683,7 @@ mod tests {
         let mut first = uses.clone();
         let (source, kept) = prepare_first_person_upper_body(&mut first, true, &PreparedSkeleton::default(), &mut meshes);
         assert_eq!((source, kept), (ArmsSource::ByName, 1));
-        let first_person = part_mesh(&first, 0, &meshes);
+        let first_person = part_mesh(&first, 0);
         assert_eq!(first_person.indices().unwrap().iter().collect::<Vec<_>>(), [0, 1, 2, 3, 4, 5]);
         assert_eq!(body_arm_shapes(&mut uses, &mut meshes, Some(Show::Arms), false), [true]);
         assert_eq!(body_arm_shapes(&mut uses, &mut meshes, Some(Show::Arms), true), [false, true]);
@@ -6620,7 +6620,7 @@ mod tests {
         assert_eq!(source, ArmsSource::ByWeights);
         assert_eq!(kept, 1);
         assert!(fp_use.hidden_indices.is_empty());
-        let fp_mesh = meshes.get(fp_use.meshes[0].as_ref().expect("arm mesh handle")).expect("arm mesh");
+        let fp_mesh = meshes.get(&fp_use.meshes[0].as_ref().expect("arm mesh handle").0).expect("arm mesh");
         assert_eq!(mesh_indices_u32(fp_mesh), vec![3, 4, 5]);
 
         // Third-person rig with `--first-person-body` OFF: no mesh split and no extra draws.
@@ -6663,8 +6663,8 @@ mod tests {
         assert!(arm_shapes.is_empty());
         assert_eq!(tp_uses.len(), 2, "companion arm PartUse created for mixed shape");
         assert_eq!(extra_arm_part, vec![false, true]);
-        let torso_mesh = meshes.get(tp_uses[0].meshes[0].as_ref().expect("torso handle")).expect("torso mesh");
-        let arm_mesh = meshes.get(tp_uses[1].meshes[0].as_ref().expect("arm handle")).expect("arm mesh");
+        let torso_mesh = meshes.get(&tp_uses[0].meshes[0].as_ref().expect("torso handle").0).expect("torso mesh");
+        let arm_mesh = meshes.get(&tp_uses[1].meshes[0].as_ref().expect("arm handle").0).expect("arm mesh");
         assert_eq!(mesh_indices_u32(torso_mesh), vec![0, 1, 2]);
         assert_eq!(mesh_indices_u32(arm_mesh), vec![3, 4, 5]);
 
@@ -6696,11 +6696,12 @@ mod tests {
             Partition { body_part: 3, cap: false, indices: vec![0, 1, 2] },
             Partition { body_part: 0, cap: false, indices: vec![3, 4, 5] },
         ]);
+        let effective_cpu = Arc::new(effective.clone());
         let part = PartUse {
             part: Arc::new(PreparedPart { shapes: vec![shape], ..Default::default() }),
             materials: Vec::new(),
             layers: Vec::new(),
-            meshes: vec![Some(meshes.add(effective))],
+            meshes: vec![Some((meshes.add(effective), effective_cpu))],
             hidden_shapes: Vec::new(),
             hidden_indices: Vec::new(),
             allow_partial_skin: false,

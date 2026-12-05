@@ -1876,7 +1876,8 @@ mod tests {
         fn run(reuse: bool) -> Vec<Vec<(Transform, Tick)>> {
             ComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
             let mut world = World::new();
-            world.insert_resource(Time::<()>::default()).init_resource::<ActorAnimCost>();
+            world.insert_resource(Time::<()>::default());
+            world.init_resource::<ActorAnimCost>();
             let bones: Vec<_> = (0..10).map(|_| world.spawn(Transform::IDENTITY).id()).collect();
             let actors: Vec<_> = (0..DRIVE_CHUNK * 2 + 1).map(|i| {
                 let player = BlendPlayer::new(vec![bones[i / 2]], Arc::new(vec![Transform::IDENTITY]));

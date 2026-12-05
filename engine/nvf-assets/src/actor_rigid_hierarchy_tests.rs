@@ -28,6 +28,8 @@ fn rigid_shape(
         ancestors,
         own,
         geometry_index: 0,
+        inverse_binds: None,
+        smp: None,
     }
 }
 
@@ -93,6 +95,8 @@ fn pipboy_rigid_hierarchy_keeps_root_and_children_aligned_under_scripted_reset()
         meshes: Vec::new(),
         layers: Vec::new(),
         hidden_shapes: Vec::new(),
+        hidden_indices: Vec::new(),
+        allow_partial_skin: false,
         by_ancestor: false,
         no_shadow: false,
     };

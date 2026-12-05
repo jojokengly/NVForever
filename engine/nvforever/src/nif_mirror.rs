@@ -2298,7 +2298,7 @@ mod tests {
                 );
             } else {
                 mirror_game_impl(
-                    game, rigs, visuals, parents, nodes.p0(), None,
+                    game, rigs, visuals, parents, nodes.set.p0(), None,
                     Some(&mut removed), commands, &mut memory, materials, shapes, extra, dropped, None,
                 );
             }
@@ -2344,7 +2344,7 @@ mod tests {
                 sequences: Vec::new(), max_emitters: 0, grow_time: 0.0, fade_time: 0.0,
                 base_scale: 1.0, system_scale: 1.0, color: None, color_keys: None, rotation: None,
                 gravity: Vec::new(), drag: Vec::new(), bombs: Vec::new(), colliders: Vec::new(),
-                strip: None, subtextures: None, mover: None, alpha_keys: None, soft: 0.0,
+                strip: None, subtextures: Vec::new(), mover: None, alpha_keys: None, soft: 0.0,
             };
             crate::particles::seed_test_system(
                 &mut particles, owner, REFS[1], false, "authored.nif", def, Handle::default(), entity,

@@ -415,7 +415,8 @@ fn actor_cell_buckets_match_full_scan_as_cells_and_presence_change() {
     check(&mut g, spawned, false);
     g.world.get(spawned).unwrap().cell = Some(CELL_B);
     check(&mut g, spawned, false);
-    g.loaded_cells = BTreeSet::from([CELL_B]);
+    g.loaded_cells.clear();
+    g.loaded_cells.insert(CELL_B);
     check(&mut g, spawned, true);
     g.world.set_enabled(spawned, false).unwrap();
     check(&mut g, spawned, false);
@@ -426,14 +427,16 @@ fn actor_cell_buckets_match_full_scan_as_cells_and_presence_change() {
     g.world.set_deleted(spawned, false).unwrap();
     check(&mut g, spawned, true);
 
-    g.loaded_cells = BTreeSet::from([CELL_A]);
+    g.loaded_cells.clear();
+    g.loaded_cells.insert(CELL_A);
     g.world.get(ACTOR_B).unwrap().cell = Some(CELL_A);
     check(&mut g, ACTOR_B, false);
     g.extra.entry(ACTOR_B).or_default().current_package = Some(PKG);
     check(&mut g, ACTOR_B, true);
     g.world.get(ACTOR_B).unwrap().cell = Some(CELL_B);
     check(&mut g, ACTOR_B, false);
-    g.loaded_cells = BTreeSet::from([CELL_B]);
+    g.loaded_cells.clear();
+    g.loaded_cells.insert(CELL_B);
     check(&mut g, ACTOR_B, true);
     g.extra.get_mut(&ACTOR_B).unwrap().current_package = None;
     check(&mut g, ACTOR_B, true);

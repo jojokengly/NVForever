@@ -1337,6 +1337,8 @@ mod tests {
             raised: 0.0,
             refreshed: 0.0,
             expires: 30.0,
+            quick_drop: false,
+            hidden_since: None,
         });
 
         let mut phys = crate::phys::PhysState::default();

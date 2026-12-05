@@ -1239,7 +1239,7 @@ mod tests {
             app.world_mut().run_system_once(drive_actors).unwrap();
             assert_pose(&app, entity, SEAT);
             let touched = app.world_mut().resource_mut::<SimState>().world.take_touched_refs();
-            assert_eq!(touched, [ACTOR].into());
+            assert_eq!(touched, std::collections::BTreeSet::from([ACTOR]));
 
             app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_millis(16));
             app.world_mut().clear_trackers();

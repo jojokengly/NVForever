@@ -3776,7 +3776,7 @@ mod placed_presence_tests {
                 armor_class: ArmorClass::default(), power_armor: false, armor_dr: None, armor_dt: None,
                 weapon_damage: None, weight_mods: [0.0; 3], drawable: false, not_for_npcs: false,
                 thrown: false, quest_item: false, icon: None, placed_count: None, teaches: None,
-                cant_be_taken: false, modulates_voice: false, weapon_traits: None,
+                cant_be_taken: false, modulates_voice: false, weapon_traits: None, auto_worth: None,
             }),
         });
         let alias = FormId(0xff00_0002);
@@ -3891,6 +3891,7 @@ mod placed_presence_tests {
                 cant_be_taken: false,
                 modulates_voice: false,
                 weapon_traits: None,
+                auto_worth: None,
             }),
         };
         let mut forms = FormStore::default();
