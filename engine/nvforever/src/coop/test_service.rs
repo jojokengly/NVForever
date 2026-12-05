@@ -9,7 +9,6 @@
 //!   window joins it from this process (with the host's password, if any) through the
 //!   service, its checks and its encrypted session, as a second game would, with a key of
 //!   its own.
-<<<<<<< HEAD
 //! - `NVF_COOP_TEST_GUEST_AT=<worldspace FormID>:<x>:<y>:<z>[:<yaw degrees>]`: the test guest
 //!   stands there outdoors (its state is sent), so the host has another player to draw, to
 //!   find on the maps and to travel to; without it the guest sends no state.
@@ -17,11 +16,9 @@
 //! - `NVF_COOP_TEST_GUEST_RELOAD=<seconds>`: that long after it was let in, the test guest
 //!   restarts and joins again with the same key (a guest's load restarts its game): the host
 //!   must let it back in without asking again.
-=======
 //! - `NVF_COOP_TEST_GUEST_WALK=<x>:<y>:<z>:<radius>:<seconds>`: once let in, the guest walks a
 //!   circle of that radius round (x, y, z) in a lap of that many seconds, so its stand-in
 //!   moves in the host's world (a check of what holds a view while the world goes on).
->>>>>>> refs/pr-playtest-20261204/5374
 //!
 //! Log: `co-op: test aid NVF_COOP_SIGNAL=local: the matchmaking service runs in this game at
 //! <url>`, `co-op test guest: <name> welcomed as player <n>[ again]`, `co-op test guest: <name> restarts, as a guest's load does`, `co-op test guest: <name>

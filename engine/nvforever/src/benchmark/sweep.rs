@@ -791,15 +791,20 @@ fn upscaler_reach(world: &World, name: &str) -> Option<String> {
     let session = match world.get_resource::<UpscalerStatus>() {
         Some(status) => status.session,
         // A support not decided yet counts as there: the plan does not claim what it cannot see.
-        None => crate::upscaler::session_now(
-            world.get_resource::<crate::fsr::FsrSupport>().is_none_or(|s| s.0),
-            world.get_resource::<crate::upscaler::sgsr2::Support>().is_none_or(|s| s.0),
-        ),
+        None => {
+            let fsr_ok = world.get_resource::<crate::fsr::FsrSupport>().is_none_or(|s| s.0);
+            crate::upscaler::session_now(
+                fsr_ok,
+                world.get_resource::<crate::upscaler::sgsr2::Support>().is_none_or(|s| s.0),
+                crate::fsr::metalfx_unavailable(fsr_ok, world.get_resource::<crate::fsr::MetalFxSupport>()),
+            )
+        }
     };
     match crate::settings::upscaler_named(name)? {
         Upscaler::Off => None,
         Upscaler::Fsr => session.fsr.map(|why| why.words().to_owned()),
         Upscaler::Sgsr2 => session.sgsr2.map(|why| why.words().to_owned()),
+        Upscaler::MetalFx => session.metalfx.map(|why| why.words().to_owned()),
         Upscaler::Dlss => match session.dlss {
             DlssState::Ready => None,
             DlssState::Unavailable(why) => Some(why.words().to_owned()),

@@ -715,7 +715,7 @@ fn open_page(
             }
         }
         info!("drink coop: the stake page opens at the bottle {:08X}: {} caps, {}", a.bottle, funds, if coop_on { format!("{} other player(s) in the session", session.len()) } else { format!("{} NPC(s) to drink with", npcs.len()) });
-        page.0 = Some(Page { bottle: a.bottle, stake: Stake::new(true, funds), coop: coop_on, npcs, wish: None });
+        page.0 = Some(Page { bottle: a.bottle, stake: Stake::new(true, funds, []), coop: coop_on, npcs, wish: None });
         coop.in_menu = true;
         next.set(PlayState::Menu);
     }
@@ -1484,7 +1484,7 @@ mod tests {
 
     #[test]
     fn the_stake_starts_at_nothing_and_is_bounded_by_the_purse() {
-        let mut p = Page { bottle: BOTTLE, stake: Stake::new(true, 200), coop: false, npcs: vec![(1, "A".into())], wish: None };
+        let mut p = Page { bottle: BOTTLE, stake: Stake::new(true, 200, []), coop: false, npcs: vec![(1, "A".into())], wish: None };
         assert_eq!(p.stake.mine, 0);
         p.stake.raise();
         assert_eq!(p.stake.mine, 20, "a tenth of 200");
