@@ -2910,3 +2910,10 @@ name = "简体中文"
 "Waiting for the others to answer: {a} of {n}." = "正在等待其他人回应：{a}/{n}。"
 # [design; engine/nvf-play/src/extra_games.rs, lobby.rs] The Extra co-op games row (the Lobby page): games NVForever adds that the original does not have. {state} is filled in.
 "Extra co-op games: games NVForever adds that the original does not have (arm wrestling, drinking, Caravan against a player). Off until you choose." = "额外合作游戏:NVForever 新增、原版没有的游戏(掰手腕、拼酒、与玩家对战的卡拉万)。在你选择之前保持关闭。"
+# [design, #5015] ANR download action and acknowledgment.
+"Download Apex Neural Rendering…" = "下载 Apex Neural Rendering…"
+"Downloading Apex Neural Rendering…" = "正在下载 Apex Neural Rendering…"
+"Apex Neural Rendering files installed" = "Apex Neural Rendering 文件已安装"
+"Apex Neural Rendering download failed. Retry…" = "Apex Neural Rendering 下载失败。重试…"
+"Download Apex Neural Rendering?" = "下载 Apex Neural Rendering？"
+"Download the FG V.B20 beta binaries and model files from Apex Compute's GitHub release? Apex Compute has published no open-source license for these files. This download only installs the files. NVForever cannot use them for frame generation yet." = "是否从 Apex Compute 在 GitHub 上发布的 FG V.B20 测试版下载二进制文件和模型文件？Apex Compute 尚未为这些文件发布开源许可证。下载只会安装文件。NVForever 目前还无法用它们生成帧。"

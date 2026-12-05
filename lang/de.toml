@@ -2920,3 +2920,10 @@ name = "Deutsch"
 "Waiting for the others to answer: {a} of {n}." = "Warte auf die Antworten der anderen: {a} von {n}."
 # [design; engine/nvf-play/src/extra_games.rs, lobby.rs] The Extra co-op games row (the Lobby page): games NVForever adds that the original does not have. {state} is filled in.
 "Extra co-op games: games NVForever adds that the original does not have (arm wrestling, drinking, Caravan against a player). Off until you choose." = "Zusätzliche Koop-Spiele: Spiele, die NVForever hinzufügt und die es im Original nicht gibt (Armdrücken, Trinken, Caravan gegen einen Spieler). Aus, bis du sie wählst."
+# [design, #5015] ANR download action and acknowledgment.
+"Download Apex Neural Rendering…" = "Apex Neural Rendering herunterladen…"
+"Downloading Apex Neural Rendering…" = "Apex Neural Rendering wird heruntergeladen…"
+"Apex Neural Rendering files installed" = "Dateien für Apex Neural Rendering installiert"
+"Apex Neural Rendering download failed. Retry…" = "Download von Apex Neural Rendering fehlgeschlagen. Erneut versuchen…"
+"Download Apex Neural Rendering?" = "Apex Neural Rendering herunterladen?"
+"Download the FG V.B20 beta binaries and model files from Apex Compute's GitHub release? Apex Compute has published no open-source license for these files. This download only installs the files. NVForever cannot use them for frame generation yet." = "Die Binär- und Modelldateien der Beta FG V.B20 aus der GitHub-Veröffentlichung von Apex Compute herunterladen? Apex Compute hat für diese Dateien keine Open-Source-Lizenz veröffentlicht. Der Download installiert nur die Dateien. NVForever kann sie noch nicht zur Frame-Generierung verwenden."

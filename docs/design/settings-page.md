@@ -30,6 +30,12 @@ one is broken. Read §1–§4 for how the page works.
    latency; Graphics holds what the picture shows (the quality preset, shadows, lighting,
    water, view distance, textures and terrain, world and animation, then Advanced: §2a).
    No Graphics row or preset touches a Display row.
+   latency; Graphics holds what the picture shows (shadows, lighting and effects, water,
+   detail and distance). No Graphics row or preset touches a Display row.
+   The Windows ANR downloader is an action on Display › Frame Generation and Latency ›
+   Frame generation. It follows the row's placement, keeps its saved value, and uses
+   a separate acknowledgment before downloading. The action is hidden with
+   `--no-default-network`. The number of registered rows stays the same.
 3. **NVF Features** holds only what the owner named (`NVF_FEATURES_KEYS`: Advanced Movement,
    Grass Fires, Quick Loot, Light Campfires: owner 2026-11-28, #4885; Poker tables and Pip-Boy glance:
    owner 2026-11-27). A bigger gameplay
