@@ -216,7 +216,26 @@ impl Game<'_> {
     /// Read the same established animation clock/offset as GetAnimCurrentTime,
     /// without changing it while the renderer samples the requested pose.
     pub fn script_sequence_time(&self, actor: FormId, path: &str) -> f64 {
-        self.script_sequence_time_for(actor, path, actor == FormId::PLAYER_REF && self.senses.first_person)
+        self.script_sequence_time_for(actor, path, self.sequence_view(actor, path))
+    }
+
+    /// The model a lookup without a view reads a script-played sequence on: the
+    /// player's current one, else the other one when only it has played the sequence
+    /// [hypothesis: radical! (#5922) plays its entry clip with ActivateAnim on the
+    /// third-person skeleton (`bIsFirstperson` 0) and then asks IsAnimSequencePlaying
+    /// and GetAnimCurrentTime, which take no view, whatever the camera; the pages do not
+    /// say which skeleton they read. Observer check 5922-radical-opcodes-and-start, Q4].
+    pub(crate) fn sequence_view(&self, actor: FormId, path: &str) -> bool {
+        let current = actor == FormId::PLAYER_REF && self.senses.first_person;
+        if actor != FormId::PLAYER_REF {
+            return current;
+        }
+        let norm = path.replace('/', "\\").to_ascii_lowercase();
+        // A sequence stopped on the current model is that model's answer (0); only one
+        // the current model never played is looked for on the other.
+        let has = |first: bool| self.anim_paths.sequences.contains_key(&(actor, first, norm.clone()));
+        let live = |first: bool| self.anim_paths.sequences.get(&(actor, first, norm.clone())).is_some_and(|s| s.stopped.is_none());
+        if !has(current) && live(!current) { !current } else { current }
     }
 
     pub(crate) fn script_sequence_clock(&self, actor: FormId, first: bool) -> f64 {
@@ -414,7 +433,8 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
         }
         "isanimsequenceplaying" => {
             let path = text(args, 0);
-            XVal::Num(f64::from(u8::from(g.playing_sequences(a).iter().any(|p| same(p, &path)))))
+            let first = g.sequence_view(a, &path);
+            XVal::Num(f64::from(u8::from(g.playing_sequences_for(a, first).iter().any(|p| same(p, &path)))))
         }
         // Eight slots, the body's clip first [observed: an array of 8, [0] filled].
         "getplayinganimsequencepaths" => {

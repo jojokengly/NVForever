@@ -77,6 +77,16 @@ are known by name only; no memory layout of the original is used (extender-compa
   or nothing, the three as an array [observed: JIP 57.3 returns an array].
 - Name lookups: exact first, then without regard to case [observed: InsertNode took a
   lower-case target].
+- What InsertNode and AttachModel add reads in the script's next statement and in every
+  frame after, before the engine has drawn it (#5922): AttachModel puts the model's
+  nodes (named with its `*suffix*`) into the mirror at once, from the file's node tree the
+  engine reads beforehand (`SceneMirror::wanted_models`: the load order's literal
+  AttachModel models, `GameData::attached_models`, and any other from its first use); an
+  inserted node a tree told before the engine drew it left out is put back at the start
+  of the next tick (`Game::insert_runtime_nodes`, before the main-loop callbacks), not
+  asked of the engine twice [observed: radical!'s RadicalIdleEnter and
+  RadicalLiveHeading read both and stop when they are missing; design: the original has
+  them drawn by then].
 
 ## Not built yet
 

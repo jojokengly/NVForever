@@ -43,6 +43,7 @@ impl Plugin for NifMirrorPlugin {
             (
                 crate::camera_overlay::sync,
                 crate::nif_attachments::produce,
+                attach_model_nodes,
                 mirror,
             )
                 .chain()
@@ -253,6 +254,33 @@ fn file_tree(data: &GameData, model: &str) -> Vec<FileNode> {
         stack.extend(o.children.iter().rev().map(|&c| (c, Some(at))));
     }
     out
+}
+
+/// The node trees of the model files AttachModel attaches, read for the scene mirror
+/// (`SceneMirror::wanted_models`), so a script reads an attached model's nodes in the
+/// statement after its AttachModel (#5922): names, parents and local transforms as the
+/// file holds them, a few files a frame.
+fn attach_model_nodes(mut script: Option<ResMut<ScriptState>>, data: Option<Res<GameData>>) {
+    let (Some(rt), Some(data)) = (script.as_deref_mut().and_then(|s| s.rt.as_mut()), data) else { return };
+    for model in rt.game.scene.wanted_models().into_iter().take(4) {
+        let nodes = file_tree(&data, &model)
+            .into_iter()
+            .map(|f| {
+                let (z, y, x) = f.rotation.to_euler(EulerRot::ZYX);
+                SceneNode {
+                    name: f.name,
+                    parent: f.parent,
+                    translation: f.translation.to_array(),
+                    rotation: [x.to_degrees(), y.to_degrees(), z.to_degrees()],
+                    scale: f.scale,
+                    flags: 0,
+                    material: None,
+                    info: None,
+                }
+            })
+            .collect();
+        rt.game.scene.set_model_nodes(&model, nodes);
+    }
 }
 
 /// A shape's alpha (flags, threshold) and stencil (flags, reference, mask) properties.

@@ -1313,6 +1313,8 @@ pub struct GameData {
     nif_block_scripts: OnceLock<bool>,
     /// [`GameData::story_reads`], found the first time it is asked.
     story_reads: OnceLock<crate::coop::StoryReads>,
+    /// [`GameData::attached_models`], found the first time it is asked.
+    attached_models: OnceLock<Vec<String>>,
 }
 
 /// An idle animation (IDLE) as far as playing it goes: the file it names and how often
@@ -2224,6 +2226,7 @@ impl GameData {
             source_units: Vec::new(),
             nif_block_scripts: OnceLock::new(),
             story_reads: OnceLock::new(),
+            attached_models: OnceLock::new(),
         };
         // Decode every unit once.
         let mut all_units: Vec<ScriptUnit> = Vec::new();
@@ -2233,8 +2236,12 @@ impl GameData {
         let unit_count = all_units.len();
         let compiled: Vec<Compiled> = all_units
             .into_par_iter()
-            .map(|unit| {
-                let dec = decode(&unit.bytes, &d.table);
+            .map(|mut unit| {
+                // A unit with no source text runs from its bytes, the extender's own
+                // statements read too (route 1, #5922); one with source keeps the vanilla
+                // reading, and `source_compile` builds what it cannot run from the source.
+                let dec = if unit.source.is_none() { fnv_script::decode_ext(&unit.bytes, &d.table) } else { decode(&unit.bytes, &d.table) };
+                dec.report.type_variables(&mut unit.variables);
                 let raw = dec.report.raw_total();
                 Compiled::new(unit, dec.program, raw)
             })
@@ -2648,6 +2655,26 @@ impl GameData {
     /// first time it is asked.
     pub fn story_reads(&self) -> &crate::coop::StoryReads {
         self.story_reads.get_or_init(|| crate::coop::story_reads(self))
+    }
+
+    /// The model files the load order's scripts attach with AttachModel by a literal
+    /// argument (`crate::nif_blocks::attach_model_literals`), for the engine to read
+    /// before the first attachment, so a script reads the model's nodes in the
+    /// statement after it (#5922). Searched once, when the load order uses NIF block
+    /// functions at all.
+    pub fn attached_models(&self) -> &[String] {
+        self.attached_models.get_or_init(|| {
+            if !self.scripts_use_nif_blocks() {
+                return Vec::new();
+            }
+            let mut out = Vec::new();
+            for c in &self.units {
+                crate::nif_blocks::attach_model_literals(&self.table, &c.program, &mut out);
+            }
+            out.sort();
+            out.dedup();
+            out
+        })
     }
 
     /// The SCPT a base form or quest runs, if it is a compiled script.

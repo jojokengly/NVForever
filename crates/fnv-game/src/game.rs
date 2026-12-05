@@ -1981,6 +1981,10 @@ pub struct Game<'a> {
     pub anim_folders: crate::nvse_anim_folders::AnimFolders,
     /// kNVSE's animation clock, weights, text keys and blends (`crate::nvse_knvse`).
     pub knvse: crate::nvse_knvse::KnvseState,
+    /// xNVSE's per-actor foot IK switch (`crate::nvse_fik`).
+    pub foot_ik: crate::nvse_fik::FootIkSwitch,
+    /// radical!'s own commands' state (`crate::radical_cmds`, #5922).
+    pub radical_cmds: crate::radical_cmds::RadicalCmds,
     /// JIP PP LN's runtime node lists and ground requests (`crate::nvse_jippp`).
     pub jippp: crate::nvse_jippp::JipppState,
     /// vheyes-nvse's moon, stamps and 3D rebuilds (`crate::nvse_vheyes`).
@@ -3516,12 +3520,20 @@ impl<'a> Game<'a> {
             anim_paths: Default::default(),
             anim_folders: crate::nvse_anim_folders::AnimFolders::with_seed(cfg.seed),
             knvse: Default::default(),
+            foot_ik: Default::default(),
+            radical_cmds: Default::default(),
             jippp: Default::default(),
             vheyes: Default::default(),
             small: Default::default(),
             // Created references' trees are told from the first frame when the load
             // order's scripts use NIF block functions (docs/design/nif-blocks.md, #5247).
-            scene: crate::nif_blocks::SceneMirror::for_load_order(data.scripts_use_nif_blocks()),
+            scene: {
+                let mut scene = crate::nif_blocks::SceneMirror::for_load_order(data.scripts_use_nif_blocks());
+                for m in data.attached_models() {
+                    scene.want_model(m);
+                }
+                scene
+            },
             input: Default::default(),
             event_names: Vec::new(),
             loaded_seen: BTreeSet::new(),
@@ -5886,6 +5898,11 @@ impl<'a> Game<'a> {
         self.sync_knvse_ini();
         self.temp_refs.clear();
         self.sync_player_level();
+        // InsertNode's nodes in models drawn since (`crate::nvse_jippp`), and those a
+        // tree the engine told before drawing them left out, before every per-frame
+        // handler that reads or moves them, the main-loop callbacks first (radical!'s
+        // RadicalLoop reads its inserted node the frame after inserting it, #5922).
+        self.insert_runtime_nodes();
         // JIP's SetGameMainLoopCallback functions due this frame (task J6), then xNVSE's
         // delayed calls.
         self.run_main_loop();
@@ -5909,9 +5926,6 @@ impl<'a> Game<'a> {
         let (dt, frame) = (self.cfg.frame_seconds, self.frame);
         self.gaps.sounds.tick(dt, frame);
         self.projectiles_tick(dt as f32);
-        // InsertNode's nodes in models drawn since (`crate::nvse_jippp`), before the
-        // per-frame handlers that move them.
-        self.insert_runtime_nodes();
         self.jg_event(crate::nvse_jip3::JgEvent::RenderUpdate, None);
         self.hud_tick();
         self.lu3_tick();
@@ -10186,6 +10200,10 @@ impl Host for Exec<'_, '_> {
         let unit = self.unit.key();
         self.game.console_out.push(format!("Script error in {unit}: {text}"));
         self.game.emit(EventKind::ScriptError { unit, error: text.to_string() });
+    }
+
+    fn plugin_version(&mut self, name: &str) -> Option<f64> {
+        crate::radical::plugin_version(self.game, name)
     }
 
     fn plugin_asked(&mut self, function: &str, name: &str, answer: f64) {

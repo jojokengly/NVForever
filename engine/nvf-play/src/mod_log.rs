@@ -47,6 +47,23 @@ fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
+/// Per mod, how many of its scripts ship compiled bytes and no source text, and so run
+/// from the bytes, the extender's own statements read too (route 1, #5922).
+pub fn bytes_lines(load_order: &[String], units: impl Iterator<Item = String>) -> Vec<String> {
+    let mut per: BTreeMap<String, usize> = BTreeMap::new();
+    for key in units {
+        *per.entry(split(&key).0.to_ascii_lowercase()).or_default() += 1;
+    }
+    load_order
+        .iter()
+        .filter(|p| is_mod(p))
+        .filter_map(|p| {
+            let n = per.get(&p.to_ascii_lowercase()).copied().filter(|&n| n > 0)?;
+            Some(format!("{p}: {} no source text: run from the compiled bytes", plural(n, "script has", "scripts have")))
+        })
+        .collect()
+}
+
 /// The lines at the start. `units`: every script unit's key and whether it holds bytes
 /// the decoder could not read; `source`: what the source compile made of the units it
 /// picked (`GameData::source_units`).
@@ -222,6 +239,10 @@ pub fn start(game: &mut fnv_game::Game<'_>) -> ModLog {
     for line in load_lines(&data.load_order, keys.iter().map(|(k, unread)| (k.as_str(), *unread)), &data.source_units) {
         info!("mods: {line}");
     }
+    let bytes_only = data.units.iter().filter(|c| c.unit.has_scda && c.unit.source.is_none()).map(|c| c.key());
+    for line in bytes_lines(&data.load_order, bytes_only) {
+        info!("mods: {line}");
+    }
     ModLog::default()
 }
 
@@ -378,6 +399,13 @@ mod tests {
             unknown_functions: functions.iter().map(|s| s.to_string()).collect(),
             unknown_enums: enums.iter().map(|s| s.to_string()).collect(),
         }
+    }
+
+    #[test]
+    fn mods_whose_scripts_ship_no_source_say_so() {
+        let order: Vec<String> = ["FalloutNV.esm", "Radical.esp", "B.esp"].iter().map(|s| s.to_string()).collect();
+        let keys = ["FalloutNV.esm|script 1", "Radical.esp|script 2", "Radical.esp|script 3"].map(String::from);
+        assert_eq!(bytes_lines(&order, keys.into_iter()), ["Radical.esp: 2 scripts have no source text: run from the compiled bytes"]);
     }
 
     #[test]

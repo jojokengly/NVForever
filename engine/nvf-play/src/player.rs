@@ -79,6 +79,24 @@ pub fn look_input_on(cursor: &Query<&CursorOptions, With<PrimaryWindow>>, withou
 #[derive(Resource, Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct NoClip(pub bool);
 
+/// The yaw (radians, as [`Player::heading`]) a script asked the player's movement input
+/// to be turned by instead of the heading, without turning the body or the camera:
+/// radical!'s SkateTestSetTravelHeading (`fnv_game::radical_cmds`, #5922). Copied from
+/// the game each frame by [`sync_travel_heading`].
+#[derive(Resource, Debug, Clone, Copy, Default, PartialEq)]
+pub struct TravelHeading(pub Option<f32>);
+
+/// `step`'s Stewie's Tweaks settings, the player's control state and the travel heading.
+type StepSteering<'w> = (Option<Res<'w, crate::tweaks::TweakSettings>>, Option<ResMut<'w, PlayerControl>>, Option<Res<'w, TravelHeading>>);
+
+/// [`TravelHeading`] from the game state.
+pub fn sync_travel_heading(script: Option<Res<crate::script::ScriptState>>, mut travel: ResMut<TravelHeading>) {
+    let want = script.as_deref().and_then(|s| s.rt.as_ref()).and_then(|rt| rt.game.radical_cmds.travel_heading).map(|deg| (deg as f32).to_radians());
+    if travel.0 != want {
+        travel.0 = want;
+    }
+}
+
 /// The player's pose in game space.
 #[derive(Resource, Debug, Clone, Copy)]
 pub struct Player {
@@ -420,6 +438,7 @@ pub struct PlayerPlugin;
 impl Plugin for PlayerPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<MoveIntent>()
+            .init_resource::<TravelHeading>()
             .init_resource::<SneakBoundingBox>()
             .add_message::<crate::rumble::Landed>()
             .init_resource::<Controls>()
@@ -453,7 +472,7 @@ impl Plugin for PlayerPlugin {
             .configure_sets(Update, BodySet.in_set(PlaySet::Physics).after(log_status).before(crate::control::place_camera))
             .add_systems(
                 Update,
-                (place_initial, interior_net, crate::phys::piles_pass_their_corpses, sync_sneak_bounding_box, step, crate::phys::settle_created, sync_sim, log_status)
+                (place_initial, interior_net, crate::phys::piles_pass_their_corpses, sync_sneak_bounding_box, sync_travel_heading, step, crate::phys::settle_created, sync_sim, log_status)
                     .chain()
                     .in_set(PlaySet::Physics)
                     .after(crate::phys::PhysSystems),
@@ -1618,8 +1637,11 @@ fn step(
     (mut seat, mut landed): (ResMut<crate::furniture::PlayerSeat>, MessageWriter<crate::rumble::Landed>),
     (mut blocks, noclip, mut inertia): (Option<ResMut<crate::blocking::ActorBlocks>>, Res<NoClip>, ResMut<crate::inertia::MovementInertia>),
     (mut falls, mut fell, mut lunge): (Option<ResMut<crate::falls::Falls>>, MessageWriter<crate::falls::Fell>, ResMut<Lunge>),
-    (tweaks, mut control): (Option<Res<crate::tweaks::TweakSettings>>, Option<ResMut<PlayerControl>>),
+    (tweaks, mut control, travel): StepSteering,
 ) {
+    // The yaw the movement input is turned by: a script's travel heading, else the
+    // player's own (`TravelHeading`).
+    let move_heading = travel.as_deref().and_then(|t| t.0).unwrap_or(player.heading);
     if *state.get() != PlayState::Playing {
         // No time reaches the stepper while not playing, so nothing steps; its remainder is
         // kept, and with it the share of a step everything is drawn at (`draw_alpha`), so
@@ -1796,14 +1818,14 @@ fn step(
                 _ => k,
             };
             let move_speeds = effective_speeds(*speeds, toddler.as_deref().copied().unwrap_or_default());
-            let [x, y] = velocity(&intent, player.heading, move_speeds);
+            let [x, y] = velocity(&intent, move_heading, move_speeds);
             let gait = if intent.walk { k } else { k * run_pace };
             let key = [x * gait, y * gait];
             // Sprint: from the gait's velocity to a multiple of the run's, all of the paces
             // above with it, by its eased share, walking or running (`crate::sprint`).
             let sprint = sprinting.0.as_deref().zip(sprinting.1.as_deref()).map_or((0.0, 1.0), |(s, t)| (s.sprint_share, t.speed));
             let key = if sprint.0 > 0.0 {
-                let [rx, ry] = velocity(&MoveIntent { walk: false, ..*intent }, player.heading, move_speeds);
+                let [rx, ry] = velocity(&MoveIntent { walk: false, ..*intent }, move_heading, move_speeds);
                 let run = k * run_pace;
                 crate::sprint::sprint_velocity(key, [rx * run, ry * run], sprint.0, sprint.1)
             } else {

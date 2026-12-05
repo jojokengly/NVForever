@@ -26,7 +26,7 @@ u16 is a calling-reference prefix (script-functions.md §3.2).
 | 0x153E | `continue` | empty | [observed: case 09] |
 | 0x153F | `break` | empty | [observed: case 09] |
 | 0x1541 | `Print <expr>` | `01`, u16 length, expression | [observed: cases 07–09] |
-| 0x1545 | `Call …` as a statement | `01`, u16 length, expression (the callee), then the arguments | [observed: cases 18, 19] |
+| 0x1545 | `Call …` as a statement | `01`, u16 length, expression (the callee), then u8 count and the arguments, each u16 length (counting itself) and an expression | [observed: cases 18, 19; probe ExtUdfCaller, `call(udf 1 2)`] |
 | 0x1546 | `SetFunctionValue <expr>` | `01`, u16 length, expression | [observed: cases 15, 17] |
 | 0x154D / 0x154E | emitted right after `Begin _GameMode` / right before its `End` | empty | [observed: case 23] |
 
@@ -44,6 +44,9 @@ u16 is a calling-reference prefix (script-functions.md §3.2).
   0x154D/0x154E pair [observed: case 23].
 - An inline declaration (`let int iCount := 10`, `int iOther = 10`) adds the variable to
   the script's variable list; the statement is an ordinary 0x1539 [observed: case 14].
+
+Any other statement opcode from 0x1000 up is a function call, its arguments in one of
+the two styles of §3.1 [observed: probe plugin, radical!'s 82 scripts].
 
 ## 2. Functions seen as calls
 
@@ -65,15 +68,20 @@ A binary postfix (reverse Polish) stream, unlike the base game's ASCII expressio
 
 | Byte | Token | Layout | Evidence |
 |---|---|---|---|
-| 0x56 `V` | variable | type byte, u16 0, u16 variable index | [observed: all] |
+| 0x56 `V` | variable | type byte, u16 reference (0: the script's own variable), u16 variable index | [observed: all] |
+| 0x47 `G` | global | u16 reference-list index | [hypothesis: by the base game's `G`; not met] |
 | 0x42 `B` | small integer literal | one byte | [observed: cases 01–09, 13, 16, 17] |
+| 0x49 `I` | integer literal | two bytes | [observed: radical! reads through with this width; signed is a hypothesis] |
+| 0x4C `L` | integer literal | four bytes | [observed: as `I`] |
+| 0x5A `Z` | number literal | f64 | [observed: ExtProbeExpr01, `0.5`-style literals] |
 | 0x52 `R` | reference-list entry | u16 index into the script's references | [observed: cases 10, 11, 13, 16] |
 | 0x53 `S` | string literal | u16 length, the characters | [observed: cases 10, 12] |
 | 0x58 `X` | function call | u16 calling reference (0 none), u16 opcode, u16 parameter bytes, parameters | [observed: cases 06, 10, 12, 13, 16, 20] |
 | 0x46 `F` | lambda | u32 length, then a complete compiled script (§4) | [observed: cases 18, 19] |
 
-The variable token's type byte: **01 number, 02 string, 03 array, 04 ref** [observed:
-cases 12 (string), 10 and 13 (array), 11 (ref), the int cases]. Floats: not covered.
+The variable token's type byte: **00 float, 01 int, 02 string, 03 array, 04 ref**
+[observed: cases 12 (string), 10 and 13 (array), 11 (ref), the int cases; ExtProbeExpr01's
+`float fF` (float)].
 
 Operators, one byte each [observed]:
 
@@ -88,6 +96,29 @@ Operators, one byte each [observed]:
 |  |  |  | 1e | `/=` | 04 |
 |  |  |  | 20 | `-=` | 04, 05 |
 
+More operators, from the expression probes and radical! [observed: probe ExtProbeExpr*,
+ExtProbeArrays*, ExtProbeStrings*]: `03` slice `:`, `04` `==`, `0a` `|`, `0b` `&`, `0c`
+`<<`, `0d` `>>`, `0f` `-`, `10` `*`, `11` `/`, `12` `%`, `13` `^`, `14` unary `-`, `21`
+`#`, `22` unbox `*`, `25` box `&`. **`05`, `08`, `09`** appear in radical! only (no source):
+[hypothesis: `!=`, `>=`, `<=`, the order of the wiki's NVSE Expressions table, which `04`
+`==`, `06` `>`, `07` `<` follow]. Not met: `->`, `::`, `^=`, `|=`, `&=`, `%=`.
+
+### 3.1 Call arguments
+
+An `X` token's u16 length counts itself [observed: every call]. The arguments come in one
+of two styles, by function [observed]:
+
+- **expression-style**: u8 count, then each argument as u16 length (counting itself) and an
+  extender expression (`Ar_List`, `Print`, `let`'s own `01 …`);
+- **vanilla-style**: the base game's parameter block (u16 count, tagged values, strings,
+  actor-value codes, axes), where any parameter may be an inline expression (§5)
+  (`GetFormFromMod "Radical.esp" "000834"`, the JIP auxiliary-variable functions, base-game
+  functions such as `GetDead`).
+
+Which functions use which is not listed anywhere [hypothesis: the extender's
+expression-aware functions take the first]; the reader tries the catalogue's guess first
+and takes the reading that uses every byte.
+
 What the order shows:
 - `iA || iB && iC` → `V V V 02 01`: **`&&` binds tighter than `||`** [observed: case 21].
 - `iA := iB := 2` → `V V B 00 00`: **`:=` is right-associative** [observed: case 02].
@@ -98,14 +129,15 @@ What the order shows:
 
 - `Begin Function {…}` is event code **0x000D** [observed: cases 15, 17, and inside the
   lambdas of 18 and 19]. Its parameter bytes: `01 02 01 00 01 02 00 01 00` for `{a, b}`
-  and `01 00 00` for `{ }` [observed: cases 15, 17]; [hypothesis: `01`, a parameter
-  count, then per parameter a u16 variable index and a type byte].
+  and `01 00 00` for `{ }` [observed: cases 15, 17]: `01`, u8 parameter count, per
+  parameter a u16 variable index and the `V` type byte, then `00` [observed: every probe
+  user function, `{iN}` is `01 01 01 00 01 00`].
 - **A lambda is a whole script inside the expression**: `F`, u32 length, then
   ScriptName, a Begin Function block (event 0x0D) with the body, and End, all in the
   ordinary statement framing [observed: case 18, 37 bytes]. `let rCallback := (begin
   function {} … end)` is then `V(ref) F… 00` [observed: case 18]; the one-line form
-  `{p} => expr` compiles the same way, its expression becoming a `let` inside the
-  embedded script [observed: case 19].
+  `{p} => expr` compiles the same way, its expression becoming a SetFunctionValue
+  (0x1546) inside the embedded script [observed: case 19].
 
 ## 5. Inline expressions as base-game arguments
 
@@ -166,10 +198,16 @@ or full-mod execution result.
   be treated as string by default") [observed: loops probes 05, 06 before the form list
   existed].
 
-## 8. Open
+## 8. Reading it (route 1)
 
-Float literals (`B` only covers small integers here); the meaning of the `01` prefix and
-of `while`'s jump; other operators (`-`, `*`, `/`, `%`, `^`, `==`, `!=`, `<=`, `>=`, bit
-operators, `::`, `->`, `#`, unary `-`, box/unbox); more user-function parameter lists.
-The expression probes' compiled scripts in the same plugin cover most of these and can be
-read the same way.
+`fnv_script::decode_ext` reads all of the above into the tree the compiler makes from
+the source (extender-compat.md §5.2, #5922); the engine uses it for units with no source
+text. `fnvtool script compile` reads the shipped bytes the same way: over the probe
+plugin, 69 of the 78 units whose compiled text differed now read the same, and the rest
+differ in spelling only (`(-1)` against `-1`) or in vanilla lines. radical!'s 82 scripts
+read with no undecoded piece.
+
+## 9. Open
+
+The meaning of the `01` prefix and of `while`'s jump; operators `05`/`08`/`09` (§3); the
+operators not met; which functions take expression-style arguments (§3.1).

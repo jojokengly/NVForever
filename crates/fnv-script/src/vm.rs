@@ -17,7 +17,7 @@ mod anh;
 mod itr;
 mod jip;
 mod quat;
-pub use jip::{JIP_NAMES, JIP_VERSION};
+pub use jip::{JIP_NAMES, JIP_VERSION, UNOBSERVED_VERSION};
 
 /// A script value. Numbers are kept as `f64` [observed: float variables keep
 /// 16777217, 0.1 and 3000000000.5 exactly, so they are not single precision;
@@ -236,6 +236,11 @@ pub trait Host {
     /// `"yUI"` reported at `140.0` only when yUI/ySI files exist in Data, leaving unmodded
     /// vanilla sessions unchanged) [design].
     fn dynamic_plugin_version(&self, _name: &str) -> Option<f64> {
+        None
+    }
+    /// The version of a plugin the host stands in for that [`jip::PLUGINS`] does not
+    /// list, by its registered name; `None` when the host has none by that name.
+    fn plugin_version(&mut self, _name: &str) -> Option<f64> {
         None
     }
     /// A script error worth the console's attention: a call that crashes the original
@@ -3367,7 +3372,8 @@ impl Vm<'_, '_> {
                     .iter()
                     .find(|(name, _)| name.eq_ignore_ascii_case(&p))
                     .map(|(_, v)| *v)
-                    .or_else(|| self.host.dynamic_plugin_version(&p));
+                    .or_else(|| self.host.dynamic_plugin_version(&p))
+                    .or_else(|| self.host.plugin_version(&p));
                 let answer = match (n, found) {
                     ("isplugininstalled", f) => f64::from(u8::from(f.is_some())),
                     (_, Some(v)) => v,

@@ -180,12 +180,18 @@ impl<'a> Game<'a> {
             }
             self.sr.exit_ran = true;
         }
+        // radical! starts after a new game and each load (`crate::radical`).
+        let mut runs = Vec::new();
+        if matches!(m, Moment::NewGame | Moment::Load) {
+            if let Some(result) = self.start_radical() {
+                runs.push(SrRun { path: format!("{} start: {}", crate::radical::ESP, crate::radical::INIT), result });
+            }
+        }
         self.sr_list();
         if !self.sr_has_files_for(m) {
-            return Vec::new();
+            return runs;
         }
         self.sr.running = Some(m);
-        let mut runs = Vec::new();
         let mut i = 0;
         loop {
             let listed = self.sr.files.as_ref().map_or(0, Vec::len);
