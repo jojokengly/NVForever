@@ -2313,6 +2313,8 @@ pub struct Game<'a> {
     /// What scripts asked of the Pip-Boy and the character-creation menus, and to end
     /// the game (`functions::ui`), for the engine to take. Not part of the saved state.
     pub ui: crate::functions::ui::UiRequests,
+    /// Stable and mounted horse snapshots for the running game session [design].
+    pub drivables_horses: crate::drivables_horses::DrivablesHorses,
     /// What console commands asked of the engine (`functions::console`), for it to take.
     pub console_requests: Vec<crate::functions::console::ConsoleRequest>,
     /// The faces `MFG` set, by actor (`functions::console::FaceMfg`), for the engine's
@@ -3343,6 +3345,7 @@ struct LambdaDef<'a> {
 }
 
 /// What lasts for the session across a load ([`Game::take_session`]).
+#[derive(Default)]
 pub struct Session {
     drivables_lifecycle: crate::drivables_lifecycle::DrivablesLifecycle,
     handlers: Vec<Handler>,
@@ -3354,6 +3357,7 @@ pub struct Session {
     main_loop_registrars: std::collections::HashMap<u64, std::sync::Arc<crate::jip_provenance::Registrar>>,
     jip_seq: u64,
     restarted_seen: BTreeSet<String>,
+    drivables_horses: crate::drivables_horses::DrivablesHorses,
     handler_seq: u64,
     /// ppNVSE's instance and item-mod handlers, and the instances to deconstruct.
     pp: crate::nvse_pp::PpSession,
@@ -3707,6 +3711,7 @@ impl<'a> Game<'a> {
             weather: crate::weather::WeatherState::cold_start(data),
             drivables_lifecycle: Default::default(),
             ui: Default::default(),
+            drivables_horses: Default::default(),
             console_requests: Vec::new(),
             mfg: Default::default(),
             crimes: Default::default(),
@@ -5556,6 +5561,7 @@ impl<'a> Game<'a> {
     pub fn take_session(&mut self) -> Session {
         self.invalidate_actor_effect_inputs();
         self.damage_stage_state.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).world = None;
+        let mut session = Session::default();
         let handlers = self
             .handlers
             .iter()
@@ -5579,6 +5585,7 @@ impl<'a> Game<'a> {
             .collect();
         let (main_loop_registrars, jip_seq) = self.jip.take_main_loop_registrars(&main_loop);
         let pp = self.pp_take_session();
+        session.drivables_horses = std::mem::take(&mut self.drivables_horses);
         let sr_registered = self.sr.take_registered();
         let package_overrides: std::collections::HashMap<FormId, crate::package::PackageDef> = self
             .package_overrides
@@ -5609,7 +5616,7 @@ impl<'a> Game<'a> {
                 None
             })
             .collect();
-        Session { drivables_lifecycle: std::mem::take(&mut self.drivables_lifecycle), handlers, main_loop, main_loop_registrars, jip_seq, restarted_seen: std::mem::take(&mut self.restarted_seen), handler_seq: self.handler_seq, pp, itr_kept: std::mem::take(&mut self.other.itr.kept), sr_registered, jip_kept: std::mem::take(&mut self.jip.kept), dialogue_edits: self.dialogue_edits.for_session(), save_files: std::mem::take(&mut self.save_files), kept_calls: self.take_kept_calls(), list_edits: std::mem::take(&mut self.list_edits), owner_ranks: std::mem::take(&mut self.other.owner_ranks), destruction: std::mem::take(&mut self.other.jip6.destruction), perk_edits: std::mem::take(&mut self.lu3.perk_edits), ref_radius: std::mem::take(&mut self.other.lutana.ref_radius), radiation: std::mem::take(&mut self.showoff.radiation), terminal_password_notes: std::mem::take(&mut self.terminals.password_notes), package_overrides, zone_changes: std::mem::take(&mut self.other.zone_changes), object_effect_overrides, weapon_crit_damage_overrides, drivables_status: std::mem::take(&mut self.drivables_status) }
+        Session { drivables_lifecycle: std::mem::take(&mut self.drivables_lifecycle), handlers, main_loop, main_loop_registrars, jip_seq, restarted_seen: std::mem::take(&mut self.restarted_seen), handler_seq: self.handler_seq, pp, itr_kept: std::mem::take(&mut self.other.itr.kept), sr_registered, jip_kept: std::mem::take(&mut self.jip.kept), dialogue_edits: self.dialogue_edits.for_session(), save_files: std::mem::take(&mut self.save_files), kept_calls: self.take_kept_calls(), list_edits: std::mem::take(&mut self.list_edits), owner_ranks: std::mem::take(&mut self.other.owner_ranks), destruction: std::mem::take(&mut self.other.jip6.destruction), perk_edits: std::mem::take(&mut self.lu3.perk_edits), ref_radius: std::mem::take(&mut self.other.lutana.ref_radius), radiation: std::mem::take(&mut self.showoff.radiation), terminal_password_notes: std::mem::take(&mut self.terminals.password_notes), package_overrides, zone_changes: std::mem::take(&mut self.other.zone_changes), object_effect_overrides, weapon_crit_damage_overrides, drivables_status: std::mem::take(&mut self.drivables_status), ..session }
     }
 
     /// Take over what lasts for the session ([`Game::take_session`]).
@@ -5622,6 +5629,7 @@ impl<'a> Game<'a> {
         self.restarted_seen = s.restarted_seen;
         self.handler_seq = s.handler_seq;
         self.pp_put_session(s.pp);
+        self.drivables_horses = s.drivables_horses.for_world(&self.world);
         self.other.itr.kept = s.itr_kept;
         self.sr.put_registered(s.sr_registered);
         self.jip.kept = s.jip_kept;
