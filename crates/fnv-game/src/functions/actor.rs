@@ -1191,7 +1191,7 @@ fn keeps<'a>(g: &'a Game) -> impl Iterator<Item = &'a FactionKeep> {
 }
 
 /// Whether `id` (or its uncloned original) is an actor base form (`NPC_` / `CREA` / player).
-fn is_actor_base(g: &Game, id: FormId) -> bool {
+pub(crate) fn is_actor_base(g: &Game, id: FormId) -> bool {
     let orig = g.unclone(id);
     orig == FormId::PLAYER_BASE || g.data.actors.contains_key(&orig)
 }
