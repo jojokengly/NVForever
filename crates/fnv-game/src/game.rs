@@ -2328,6 +2328,7 @@ pub struct Game<'a> {
     /// Current vehicle and occupant snapshots for Drivables queries.
     pub drivables_status: crate::drivables_state::DrivablesState,
     pub world: World<'a>,
+    pub drivables_encounters: crate::drivables_encounters::DrivablesEncounters,
     pub cfg: GameConfig,
     pub quests: BTreeMap<FormId, QuestState>,
     pub instances: BTreeMap<InstKey, Instance>,
@@ -3400,6 +3401,7 @@ pub struct Session {
     zone_changes: std::collections::HashMap<FormId, crate::nvse_anh::ZoneChange>,
     /// Phase 2 read-only Drivables vehicle snapshots, carried across world changes.
     drivables_status: crate::drivables_state::DrivablesState,
+    drivables_encounters: crate::drivables_encounters::DrivablesEncounters,
     /// Session `SetObjectEffect` (`EITM/`) overrides on loaded base forms (0 = cleared).
     object_effect_overrides: std::collections::HashMap<FormId, FormId>,
     /// Session `SetWeaponCritDamage` (`CRDT/critical_damage`) overrides on loaded base forms.
@@ -3717,6 +3719,7 @@ impl<'a> Game<'a> {
             console_requests: Vec::new(),
             mfg: Default::default(),
             crimes: Default::default(),
+            drivables_encounters: Default::default(),
             pickpocket: Default::default(),
             drivables_status: Default::default(),
             world,
@@ -5598,6 +5601,7 @@ impl<'a> Game<'a> {
             .map(|(&id, &def)| (id, def.clone()))
             .collect();
         self.package_overrides.retain(|id, _| !self.data.package_defs.contains_key(id));
+        session.drivables_encounters = std::mem::take(&mut self.drivables_encounters);
         let object_effect_overrides = self
             .field_overrides
             .iter()
@@ -5648,6 +5652,7 @@ impl<'a> Game<'a> {
         self.other.lutana.ref_radius = s.ref_radius;
         self.showoff.radiation = s.radiation;
         self.terminals.password_notes = s.terminal_password_notes;
+        self.drivables_encounters = s.drivables_encounters.for_world(&self.world);
         for (id, def) in s.package_overrides {
             self.change_package(id, |d| *d = def);
         }

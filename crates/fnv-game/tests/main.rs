@@ -113,6 +113,7 @@ mod lutana3;
 mod magic_archetypes;
 mod man_on_fire;
 mod npc_doors;
+mod drivables_encounters;
 mod null_call_context;
 mod itr_frenzy;
 mod nvse_itr2;
