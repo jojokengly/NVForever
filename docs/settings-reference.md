@@ -834,7 +834,8 @@ table in `crates/nvf-settings-layout/src/lib.rs`, which the launcher follows too
 
 - On the page: What a frame took on the main thread, the render thread (its wait for the
   window in brackets) and the GPU. The GPU part needs this row on at the start.
-- In full: What a frame took on the main thread (the game's own work), on the render thread
+- In full: What a frame took on the main thread (the game's own work and the handoff to the
+  render thread, the wait marked extract in brackets), on the render thread
   (preparing the picture, including the wait for the window's next image, shown in brackets:
   with vertical sync that wait is the display's time, not work) and on the graphics card
   (the render passes it times, from GPU timestamps), each the mean over half a second. A
