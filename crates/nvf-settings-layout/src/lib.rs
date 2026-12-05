@@ -180,7 +180,7 @@ pub const SECTIONS: &[Section] = &[
     section("Display", Some("Screen"), &["monitor", "resolution", "hdr-output", "borderless", "split-layout"]),
     section("Display", Some("Frame Rate"), &["display-sync", "frame-cap", "physics-rate"]),
     section("Display", Some("Upscaling and Anti-Aliasing"), &["upscaler", "upscaler-quality", "dlss-model", "fsr-library", "anti-aliasing", "sharpen"]),
-    section("Display", Some("Frame Generation and Latency"), &["frame-generation", "frame-generation-frames", "latency-reduction"]),
+    section("Display", Some("Frame Generation and Latency"), &["frame-generation", "frame-generation-frames", "latency-reduction", "deferred-present"]),
     section("Display", Some("Interface"), &["language", "menu-font", "sneak-gauges", "caravan-tips", "dynamic-crosshair", "crosshair-style", "location-load-screens", "ui-scale", "menu-scale"]),
     section("Display", Some("Colours"), &["hud-colour", "hud-red", "hud-green", "hud-blue", "pipboy-colour", "pipboy-red", "pipboy-green", "pipboy-blue"]),
     section(
@@ -1152,6 +1152,9 @@ pub const NEEDS: &[(&str, &str, &str)] = &[
     ("touch-pipboy-dismiss-travel-v1", "touch-pipboy-dismiss-side-v2", "Needs Pip-Boy downward dismissal."),
     ("lockpick-touch-hints", "lockpick-touch", "Needs Touch lockpicking."),
     ("lockpick-touch-size", "lockpick-touch", "Needs Touch lockpicking."),
+    // Latency reduction's markers describe the render thread's own present, which the
+    // deferred presenter takes over (deferred_present.rs).
+    ("deferred-present", "latency-reduction", "Not with Latency reduction."),
 ];
 
 /// The Controls tab's rows that are shown only while the input device is a controller
@@ -1219,6 +1222,10 @@ pub const NEEDS_CHOICE: &[(&str, &str, &[&str], &str)] = &[
     // `TerrainLayersKey`), so the row greys while it is on (the game's page also says so by
     // its own rule, nvforever settings.rs `parallax_status`).
     ("terrain-parallax", "terrain-anti-tiling", &["Off"], "Not with Terrain anti-tiling."),
+    // The presenter cannot run with frame generation (its presenter owns the stand-ins) or
+    // latency reduction (whose markers describe the render thread's own present);
+    // deferred_present.rs keeps both off whatever the row says.
+    ("deferred-present", "frame-generation", &["FSR 3.1", "DLSS"], "Not with frame generation."),
 ];
 
 /// What a row needs of another row to apply: `parent` on (a switch on, a list past its first

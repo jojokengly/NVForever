@@ -659,6 +659,21 @@ table in `crates/nvf-settings-layout/src/lib.rs`, which the launcher follows too
 - Command-line switches: `--latency-reduction`
 - Registered in `engine/nvforever/src/settings.rs`
 
+### `deferred-present`: Deferred present (experimental)
+
+- On the page: On: a thread of its own hands each finished frame to the window, so the renderer
+  does not wait for a free image. Up to one frame of delay.
+- In full: The window is drawn into a spare image of its own, and a thread of its own copies
+  that image into the window and shows it, so the render thread no longer waits for a free
+  window image between frames: 304 to 318 frames a second in the strip with the graphics
+  card's work unchanged, and 152 to 264 in Goodsprings, on the reference machine at 1080p.
+  The copy is bit for bit, so the picture is unchanged. The trade is up to one frame more
+  input delay. It is off while Frame generation or Latency reduction is on, and its rows
+  grey then. Desktop only. Not in the original.
+- Command-line switches: none (`NVF_TEST_DEFERRED_PRESENT` is a test aid)
+- More: docs/spec-notes/deferred-present.md
+- Registered in `engine/nvforever/src/settings.rs`, `engine/nvforever/src/deferred_present.rs`
+
 ## Display › Interface
 
 ### `language`: Language

@@ -471,6 +471,7 @@ mod shared_table_tests {
         ("frame-generation-frames", "Graphics"),
         ("anti-aliasing", "Graphics"),
         ("latency-reduction", "Graphics"),
+        ("deferred-present", "Graphics"),
         ("shadow-filter", "Graphics"),
         ("shadow-resolution", "Graphics"),
         ("ambient-occlusion", "Graphics"),

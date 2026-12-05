@@ -1535,6 +1535,23 @@ fn register_graphics_rows(app: &mut App, frame_generation: bool) {
         },
     );
     nvf_play::settings::set_disabled_status(app, "latency-reduction", |w| (!crate::anti_lag::available(w)).then_some("Not on this GPU"));
+    // Deferred present (deferred_present.rs, Neon plan item 5), on by default [design: the
+    // owner, 2026-12-03]; greyed while frame generation or latency reduction owns the present
+    // (nvf-settings-layout `NEEDS_CHOICE`/`NEEDS`), and off for those whatever the row says.
+    #[cfg(not(target_os = "android"))]
+    add_setting(
+        app,
+        Setting {
+            key: DEFERRED_PRESENT_KEY,
+            group: GROUP_GRAPHICS,
+            label: "Deferred present (experimental)",
+            note: DEFERRED_PRESENT_NOTE,
+            switches: "",
+            get: |w| w.get_resource::<crate::deferred_present::DeferredPresent>().is_none_or(|present| present.on),
+            set: |w, on| w.get_resource_or_init::<crate::deferred_present::DeferredPresent>().on = on,
+            slider: None,
+        },
+    );
     // Ambient occlusion: a list of its three choices like Sun shadows' [design, #3075:
     // \"AO's row to match ALC shadows' Off/Performance/Quality"]; the INI's older
     // on/off (1/0, true/false, on/off, yes/no) still loads, as Quality and Off.
@@ -2567,6 +2584,14 @@ pub(crate) const FRAME_GENERATION_NOTE: &str = "Frames made between the real one
 /// The Frame generation row's command-line switch: a test run that gives it keeps the row at
 /// the command line's choice over the INI.
 pub(crate) const FRAME_GENERATION_SWITCHES: &str = "--frame-generation";
+
+/// The Deferred present row (`deferred_present.rs`), on by default [design: the owner,
+/// 2026-12-03]: a thread of its own hands the finished frame to the window. Desktop only (the
+/// Android loading screen presents the window itself and would not draw while it is deferred).
+#[cfg(not(target_os = "android"))]
+pub(crate) const DEFERRED_PRESENT_KEY: &str = "deferred-present";
+#[cfg(not(target_os = "android"))]
+pub(crate) const DEFERRED_PRESENT_NOTE: &str = "On: a thread of its own hands each finished frame to the window, so the renderer does not wait for a free image. Up to one frame of delay.";
 
 /// The Generated frames row (#2317): DLSS Frame Generation's frames per real frame
 /// (`frame_gen::DlssgFrames`), dimmed unless DLSS is the Frame generation choice; 3x and 4x only
@@ -3735,6 +3760,24 @@ dlss-model=Preset K
             let s = settings.list()[settings.index(row).unwrap()];
             assert!(nvf_play::settings::note_switches(s.switches).contains(&"--graphics-only"), "{name} sets {row}, whose switches ({:?}) do not name --graphics-only", s.switches);
         }
+    }
+
+    /// The Deferred present row: on at the start (the owner's default), a switch of its
+    /// resource, and its note within the page's limit [design: the owner, 2026-12-03].
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn deferred_present_is_on_by_default_and_switches_its_resource() {
+        let _offer_probe = crate::dlss_download::TestOfferProbe::new(Some(false));
+        let mut app = rows_app();
+        let i = row(&app, DEFERRED_PRESENT_KEY);
+        let s = app.world().resource::<Settings>().list()[i];
+        assert_eq!((s.group, s.label, s.switches), (GROUP_GRAPHICS, "Deferred present (experimental)", ""));
+        assert!(DEFERRED_PRESENT_NOTE.chars().count() <= 200);
+        assert!((s.get)(app.world()), "on at the start");
+        (s.set)(app.world_mut(), false);
+        assert!(!app.world().resource::<crate::deferred_present::DeferredPresent>().on);
+        (s.set)(app.world_mut(), true);
+        assert!((s.get)(app.world()));
     }
 
     /// #3032 stage 3: the Volumetric light switch is off in a vanilla start and switches
