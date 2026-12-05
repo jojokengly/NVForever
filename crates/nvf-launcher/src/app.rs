@@ -6603,7 +6603,7 @@ mod tests {
         // Where reports are turned on: the Settings page's Gameplay tab, its Bug Reports rows.
         let layout = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../nvf-settings-layout/src/lib.rs")).unwrap();
         assert!(layout.contains("section(\"Gameplay\", Some(\"Bug Reports\"), &[\"send-reports\""));
-        assert!(layout.contains("section(\"Graphics\", Some(\"Quality\"), &[\"quality\"])"));
+        assert!(layout.contains("section(\"Graphics\", Some(\"Quality\"), &[\"look\", \"quality\"])"));
         assert!(BENCH_UPLOAD_OFF.contains("Settings › Gameplay › Bug Reports"));
         // The box shows with `[Reports] Send=1` only.
         assert!(reports_on("[Reports]\nSend=1\n") && !reports_on("[Reports]\nSend=0\n") && !reports_on("") && !reports_on("[Settings]\nSend=1\n"));

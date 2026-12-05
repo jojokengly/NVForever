@@ -935,6 +935,7 @@ pub(crate) fn read_ini_in_benchmark() {
 /// "Stored settings"). Every other row of those two tabs it registers and reads.
 pub(crate) const BENCHMARK_ABSENT: &[(&str, &str)] = &[
     ("quality", "it reads the rows it covers and sets none at the start; its Steam Deck first start writes the INI"),
+    ("look", "it reads the effect rows and sets none at the start"),
     ("head-tracking", "actors' animation, not the picture"),
     ("foot-ik", "actors' animation, not the picture"),
     ("sky-clock", "a benchmark's clock stands still"),
@@ -1049,6 +1050,25 @@ fn register_benchmark_rows(app: &mut App) {
     register_distances(app);
     register_graphics_rows(app, false);
     register_pipeline_waits(app);
+}
+
+/// For quality.rs's Look preset tests (#5806): an app with the explorer's resources and the
+/// rows a benchmark registers (the picture, distance and Graphics rows: the Quality row's rows
+/// and every effect row), as `benchmark_tests::explorer_app` builds it.
+#[cfg(test)]
+pub(crate) fn look_test_app() -> App {
+    let args = <Args as clap::Parser>::try_parse_from(crate::with_default_mode(vec!["nvforever".to_string()])).unwrap();
+    let mut app = App::new();
+    app.insert_resource(DrawDistances::new(&args))
+        .insert_resource(GrassConfig { enabled: true, fade_start: 0.0, fade_range: 0.0, light: (1.0, 1.0), generate: Default::default() })
+        .insert_resource(args)
+        .insert_resource(Graphics::preset(graphics::Preset::Vanilla))
+        .insert_resource(graphics::MsaaSetting(Msaa::Sample4))
+        .insert_resource(crate::anti_lag::LatencyReduction { on: false, by_frame_generation: false })
+        .insert_resource(SkyState::default())
+        .init_resource::<crate::shadow_rate::PerformanceShadows>();
+    register_benchmark_rows(&mut app);
+    app
 }
 
 /// The rows a benchmark run read ([`benchmark_reads`]) as the INI keeps them now, for its

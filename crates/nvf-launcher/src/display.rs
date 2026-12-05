@@ -167,11 +167,12 @@ pub(crate) fn common_choices(key: &str) -> Option<Vec<Choice>> {
 }
 
 /// Rows whose value the game works out from the rows under them (quality.rs): the Quality
-/// preset (the Enhanced effects row went with the settings menu overhaul, #2803). Choosing one
-/// in the game rewrites those rows (a preset from the game folder's preset files); the INI's
-/// word alone does nothing, so the launcher shows it only.
+/// preset and the Look preset (#5806; the Enhanced effects row went with the settings menu
+/// overhaul, #2803). Choosing one in the game rewrites those rows (a preset from the game
+/// folder's preset files, or a look's effect rows); the INI's word alone does nothing, so the
+/// launcher shows it only.
 pub fn read_only(key: &str) -> bool {
-    key == "quality"
+    matches!(key, "quality" | "look")
 }
 
 /// The game's name for display `i` of the left-to-right order (`monitor_label`).

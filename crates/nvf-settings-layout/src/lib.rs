@@ -300,7 +300,8 @@ pub const SECTIONS: &[Section] = &[
             "controls:bind:Screenshot",
         ],
     ),
-    section("Graphics", Some("Quality"), &["quality"]),
+    // The Look preset (#5806) first: which look, then the Quality preset over the distances.
+    section("Graphics", Some("Quality"), &["look", "quality"]),
     // Shadow resolution sizes the flashlight's maps too, so it needs no Sun shadows (no NEEDS
     // line) (#2843).
     section("Graphics", Some("Shadows"), &["sun-shadows", "shadow-filter", "shadow-resolution", "shadow-distance", "fine-shadows", "cloud-shadows", "terrain-shadows", "screen-space-shadows", "light-shadows"]),

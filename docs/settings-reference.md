@@ -1141,11 +1141,28 @@ below cover them all.
 
 ## Graphics › Quality
 
+### `look`: Look preset
+
+- On the page: NVForever's effects: Vanilla turns all off (the original's look), Enhanced
+  turns its set on. Quality settings don't change it. Custom: a mix.
+- In full: The in-game form of `--graphics vanilla|enhanced` [design: #5806]. Taking a look
+  sets every effect row whose value the look decides to that look's value, each as a change
+  on the page would: Vanilla turns every addition of NVForever off; Enhanced turns the
+  enhanced effects on (Ambient occlusion at Quality, the 7 x 7 full-detail ring) and keeps
+  the additions that are off in both looks off. It never sets a Quality row (Light glow and
+  Mirrored reflections stay the Quality preset's), Anti-aliasing, Shadow filtering, the
+  upscaler or frame generation, so Look and Quality are two picks. Rows that apply at the
+  next start (Physical lighting, Subsurface scattering, Authored materials) still do, as
+  their notes say; a row greyed out takes no change and is not asked. Custom: the effect
+  rows match neither look; it is offered only then. Kept as `look=` in NVForever.ini; the
+  stored name sets nothing at the start (the effect rows are kept on their own).
+- More: docs/spec-notes/quality-presets.md
+- Registered in `engine/nvforever/src/quality.rs`
+
 ### `quality`: Quality preset
 
-- On the page: Sets the rows the quality presets cover to the game folder's low.ini to
-  VeryHigh.ini, and Smooth terrain (Off at Low and Medium). Steam Deck: High, no sun shadows
-  or smoothing. Custom: none match.
+- On the page: The game's own presets, low.ini to VeryHigh.ini. Smooth terrain off at Low,
+  Medium, Steam Deck (High, no sun shadows). Effects don't change it.
 - In full: Sets the rows the original's quality presets cover to the values of the game
   folder's low.ini, medium.ini, high.ini or VeryHigh.ini: Sun shadows, Shadow filtering,
   Light glow, Mirrored reflections and the object, actor, item, shadow and grass

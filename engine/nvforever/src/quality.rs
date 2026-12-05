@@ -14,6 +14,16 @@
 //!   owner 2026-11-15, the menu overhaul: "no need to have it twice"]; the effects keep
 //!   their own rows. The quality rows and the effects never overlap (a quality row is the
 //!   same in both looks, `enhanced_keys`), so a preset never touches an effect.
+//! - **Look preset** (#5806): Vanilla or Enhanced, the in-game form of `--graphics`. Taking
+//!   one sets every effect row the look decides ([`LOOK_KEYS`]) to the value it has in
+//!   `Graphics::preset` of that look, each through the row's own setter, so Vanilla turns
+//!   every addition of NVForever off and Enhanced is exactly the enhanced set [design: #5806,
+//!   the user's choice of every effect row over `enhanced_keys` alone]. It reads Vanilla or
+//!   Enhanced while every such row (not greyed) holds that look's value, else Custom, offered
+//!   only while read, like the Quality row's. It never sets a Quality row ([`MAPPED`]: Light
+//!   glow and Mirrored reflections stay the Quality row's), nor anti-aliasing, the shadow
+//!   filter, the upscaler or frame generation, so Look and Quality are two separate picks.
+//!   Kept as `look=` and, like `quality=`, the stored name sets nothing at the start.
 //!
 //! **Read at run time, never written.** The values come from the player's install each run
 //! (`fnv_install::GameInstall::open(--data)`'s root folder, matched without case); nothing
@@ -35,7 +45,6 @@
 //! [design: #1966 point 4].
 
 use crate::graphics;
-#[cfg(test)]
 use crate::graphics::{Graphics, Preset as Look};
 use crate::Args;
 use bevy::prelude::*;
@@ -476,6 +485,195 @@ fn load_quality(_world: &mut World, text: &str) -> bool {
     PRESETS.iter().any(|(label, _)| label.eq_ignore_ascii_case(t)) || t.eq_ignore_ascii_case(STEAM_DECK) || t.eq_ignore_ascii_case(CUSTOM)
 }
 
+/// The settings key of the Look preset row (#5806).
+pub const LOOK_KEY: &str = "look";
+
+/// The Look preset row's choices: the names it shows (our own words [design]) and the look
+/// each stands for (`--graphics`).
+pub const LOOKS: [(&str, Look); 2] = [("Vanilla", Look::Vanilla), ("Enhanced", Look::Enhanced)];
+
+/// The rows the Look preset row sets and reads, by settings key: every effect row whose value
+/// `Graphics::preset` decides, the additions off in both looks and the switches on in both
+/// included, so a look taken is that look whole [design: #5806]. Not here: the Quality row's
+/// rows ([`MAPPED`]: Light glow and Mirrored reflections are among them), and the rows of
+/// `LOOK_LEFT`'s names (a test's list).
+pub const LOOK_KEYS: [&str; 30] = [
+    "ambient-occlusion",
+    "fine-shadows",
+    "cloud-shadows",
+    "terrain-shadows",
+    "bloom",
+    "eye-adaptation",
+    "neon-glow",
+    "sharpen",
+    "anisotropic",
+    graphics::AUTHORED_MATERIALS_KEY,
+    graphics::AUTHORED_REFLECTIONS_KEY,
+    "terrain-height-blend",
+    "terrain-anti-tiling",
+    "terrain-parallax",
+    "light-shafts",
+    "heat-haze",
+    "desert-haze",
+    "volumetric-light",
+    "aerial-perspective",
+    "night-sky-detail",
+    "physical-pbr",
+    "subsurface-scattering",
+    "ssgi",
+    "distant-lights",
+    "water-reflections",
+    "water-effects",
+    "mesh-terrain-blend",
+    "full-detail",
+    "distant-objects",
+    "volumetric-clouds",
+];
+
+/// The names of `graphics::KEYS` the Look preset row leaves to their own rows: anti-aliasing's
+/// choices (a Display row, the same in both looks) and the shadow filter's (the same in both
+/// looks, and a Quality row's) [design: #5806]. Every other name of `graphics::KEYS` sets a
+/// row of [`LOOK_KEYS`] (a test says so, so a new effect is not left out unseen).
+#[cfg(test)]
+pub const LOOK_LEFT: [&str; 5] = ["fxaa", "smaa", "taa", "shadow-filter-hardware", "shadow-filter-temporal"];
+
+/// What a row of [`LOOK_KEYS`] holds: a switch on or off, or a list's choice by name.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Held {
+    Switch(bool),
+    Choice(String),
+}
+
+/// Each look's values for the rows of [`LOOK_KEYS`] registered this run, by the look's name
+/// ([`LOOKS`]): what each row shows under `Graphics::preset` of that look, read once at the
+/// registration through the rows' own getters.
+#[derive(Resource, Clone, Default)]
+pub struct LookTargets(pub Vec<(&'static str, Vec<(&'static str, Held)>)>);
+
+/// What row `i` holds in `world` (a slider: nothing; none is in [`LOOK_KEYS`]).
+fn held(world: &World, settings: &Settings, i: usize) -> Option<Held> {
+    if let Some(c) = settings.choices(i) {
+        return Some(Held::Choice((c.chosen)(world)));
+    }
+    let s = settings.list()[i];
+    s.slider.is_none().then(|| Held::Switch((s.get)(world)))
+}
+
+/// What row `key` holds now; `None` when it is not registered.
+fn held_now(world: &World, key: &str) -> Option<Held> {
+    let settings = world.get_resource::<Settings>()?;
+    held(world, settings, settings.index(key)?)
+}
+
+/// The looks' values ([`LookTargets`]): each row's getter asked in a world holding only that
+/// look's `Graphics` (the rows of [`LOOK_KEYS`] read nothing else).
+pub fn look_targets(settings: &Settings) -> LookTargets {
+    LookTargets(
+        LOOKS
+            .iter()
+            .map(|(name, look)| {
+                let mut scratch = World::new();
+                scratch.insert_resource(Graphics::preset(*look));
+                let rows = LOOK_KEYS.iter().filter_map(|k| Some((*k, held(&scratch, settings, settings.index(k)?)?))).collect();
+                (*name, rows)
+            })
+            .collect(),
+    )
+}
+
+/// What the Look preset row reads: the first look whose rows (those registered and not
+/// greyed now) all hold its values, else [`CUSTOM`]. A greyed row is not asked, as the
+/// Quality row asks none (#3357): it takes no edit, so a look could not set it (Longer sun
+/// shadows while Sun shadows are off, for one).
+pub fn look_reading(world: &World) -> &'static str {
+    let (Some(settings), Some(t)) = (world.get_resource::<Settings>(), world.get_resource::<LookTargets>()) else { return CUSTOM };
+    t.0.iter()
+        .find(|(_, rows)| {
+            let mut asked = 0;
+            let all = rows.iter().all(|(k, want)| {
+                let Some(i) = settings.index(k) else { return true };
+                if settings.disabled_status(world, i).is_some() {
+                    return true;
+                }
+                asked += 1;
+                held(world, settings, i).as_ref() == Some(want)
+            });
+            all && asked > 0
+        })
+        .map_or(CUSTOM, |(name, _)| name)
+}
+
+fn look_names(world: &World) -> Vec<String> {
+    let mut names: Vec<String> = LOOKS.iter().map(|(n, _)| n.to_string()).collect();
+    if look_reading(world) == CUSTOM {
+        names.push(CUSTOM.to_string());
+    }
+    names
+}
+
+fn look_chosen(world: &World) -> String {
+    look_reading(world).to_string()
+}
+
+/// Take look `name`: each row of [`LOOK_KEYS`] set to the look's value through
+/// `nvf_play::settings` as a change on the page would (logged `settings: <key> <value>`, kept
+/// in the INI, a renderer row's pipelines waited for on resume), the rows that need another
+/// (`NEEDS`: Subsurface scattering needs Physical lighting) first and twice over, as a preset
+/// does ([`apply_preset`]). False: not a look offered (Custom is read, not taken).
+pub fn pick_look(world: &mut World, name: &str) -> bool {
+    let Some(targets) = world.get_resource::<LookTargets>() else { return false };
+    let Some((label, mut rows)) = targets.0.iter().find(|(n, _)| n.eq_ignore_ascii_case(name.trim())).cloned() else { return false };
+    rows.sort_by_key(|(k, _)| !nvf_play::settings_layout::NEEDS.iter().any(|(child, _, _)| child == k));
+    let before: Vec<Option<Held>> = rows.iter().map(|(k, _)| held_now(world, k)).collect();
+    for _ in 0..2 {
+        for (key, want) in &rows {
+            let Some(i) = world.resource::<Settings>().index(key) else { continue };
+            match want {
+                Held::Choice(n) => {
+                    settings::pick(world, i, n);
+                }
+                Held::Switch(on) => {
+                    if (world.resource::<Settings>().list()[i].get)(world) != *on {
+                        settings::flip(world, i);
+                    }
+                }
+            }
+        }
+    }
+    let changed = rows.iter().zip(&before).filter(|((k, _), b)| held_now(world, k) != **b).count();
+    info!("look preset: {label}: {changed} row(s) changed");
+    true
+}
+
+/// A stored name: one the row can read is taken as it is and sets nothing (the effect rows
+/// are kept on their own and are the truth, so the command line still wins row by row).
+fn load_look(_world: &mut World, text: &str) -> bool {
+    let t = text.trim();
+    LOOKS.iter().any(|(n, _)| n.eq_ignore_ascii_case(t)) || t.eq_ignore_ascii_case(CUSTOM)
+}
+
+/// Register the Look preset row (`group`: the Graphics rows' group), after the effect rows
+/// it sets, whose values in each look it reads now ([`look_targets`]).
+pub fn register_look(app: &mut App, group: &'static str) {
+    app.init_resource::<Settings>();
+    let targets = look_targets(app.world().resource::<Settings>());
+    app.insert_resource(targets);
+    add_choice_list(
+        app,
+        Setting {
+            key: LOOK_KEY,
+            group,
+            label: "Look preset",
+            note: "NVForever's effects: Vanilla turns all off (the original's look), Enhanced turns its set on. Quality settings don't change it. Custom: a mix.",
+            switches: "",
+            get: |_| false,
+            set: |_, _| {},
+            slider: None,
+        },
+        ChoiceList { names: look_names, chosen: look_chosen, pick: pick_look, save: look_chosen, load: load_look, ask_keep: false },
+    );
+}
+
 /// The switches `--graphics enhanced` turns on and `vanilla` leaves off, by settings key
 /// (`graphics::KEYS` that are switches and differ between the two looks).
 #[cfg(test)]
@@ -631,18 +829,24 @@ fn presets_dir(args: &Args) -> PathBuf {
     fnv_install::GameInstall::open(data).map(|g| g.root).unwrap_or_else(|_| data.parent().unwrap_or(data).to_path_buf())
 }
 
-/// What the Quality row reads, last logged.
+/// What the Quality row and the Look preset row read, last logged.
 #[derive(Resource, Default)]
-struct LastReading(Option<&'static str>);
+struct LastReading(Option<&'static str>, Option<&'static str>);
 
 /// Log what the rows read when it changes (at the start, then while the pause menu is
-/// open): `quality presets: the Quality row reads Custom`.
+/// open): `quality presets: the Quality row reads Custom`, `look preset: the Look preset row
+/// reads Vanilla`.
 fn log_reading(world: &mut World) {
     let quality = world.contains_resource::<QualityPresets>().then(|| quality_reading(world));
+    let look = world.contains_resource::<LookTargets>().then(|| look_reading(world));
     let mut last = world.get_resource_or_insert_with(LastReading::default);
     if let Some(q) = quality.filter(|q| last.0 != Some(*q)) {
         last.0 = Some(q);
         info!("quality presets: the Quality row reads {q}");
+    }
+    if let Some(l) = look.filter(|l| last.1 != Some(*l)) {
+        last.1 = Some(l);
+        info!("look preset: the Look preset row reads {l}");
     }
 }
 
@@ -650,10 +854,11 @@ fn paused(p: Option<Res<nvf_play::pause::Paused>>) -> bool {
     p.is_some_and(|p| p.0)
 }
 
-/// Register, when the install has its preset files, the Quality row (`group`: the Graphics
-/// rows' group), after the rows it sets so the start can tell what it reads. The Enhanced
-/// effects row that set the effect rows at once is gone: the owner, 2026-11-15, "no need to
-/// have it twice" (the menu overhaul); each effect keeps its own row.
+/// Register the Look preset row ([`register_look`]) and, when the install has its preset
+/// files, the Quality row (`group`: the Graphics rows' group), after the rows they set so the
+/// start can tell what they read. The Enhanced effects row that set the effect rows at once is
+/// gone: the owner, 2026-11-15, "no need to have it twice" (the menu overhaul); each effect
+/// keeps its own row.
 pub fn register(app: &mut App, group: &'static str) {
     app.add_systems(PostStartup, log_reading.after(settings::apply_stored).after(deck_first_start));
     let first_aid = std::env::var(STEAM_DECK_ENV).is_ok_and(|v| v.trim() == "first");
@@ -663,6 +868,8 @@ pub fn register(app: &mut App, group: &'static str) {
     app.insert_resource(SteamDeck(steam_deck(), first_aid));
     app.add_systems(PostStartup, deck_first_start.after(settings::apply_stored).before(nvf_play::settings::fix_smooth_terrain));
     app.add_systems(Update, log_reading.run_if(paused));
+    // The Look preset row whatever preset files there are: it sets the effect rows (#5806).
+    register_look(app, group);
     let dir = presets_dir(app.world().resource::<Args>());
     let (files, missing) = read_files(&dir);
     if files.is_empty() {
@@ -686,7 +893,7 @@ pub fn register(app: &mut App, group: &'static str) {
             key: QUALITY_KEY,
             group,
             label: "Quality preset",
-            note: "Sets the rows the quality presets cover to the game folder's low.ini to VeryHigh.ini, and Smooth terrain (Off at Low and Medium). Steam Deck: High, no sun shadows or smoothing. Custom: none match.",
+            note: "The game's own presets, low.ini to VeryHigh.ini. Smooth terrain off at Low, Medium, Steam Deck (High, no sun shadows). Effects don't change it.",
             switches: "",
             get: |_| false,
             set: |_, _| {},
@@ -1159,5 +1366,145 @@ mod tests {
         assert!(!load_quality(w, "Ultra"));
         assert_eq!(w.resource::<Rows>().parts, [1.0; 5], "a stored name sets no row: they are kept on their own");
         assert_eq!(quality_chosen(w), "Very High");
+    }
+
+    /// #5806: every name of `graphics::KEYS` sets a row of the Look preset or is left by name
+    /// (so a new effect is not left out unseen); no Look row is a Quality row; every effect
+    /// that differs between the looks is a Look row.
+    #[test]
+    fn the_look_rows_are_every_effect_but_the_named_ones_and_no_quality_row() {
+        for name in graphics::KEYS {
+            let covered = LOOK_KEYS.iter().any(|k| name == *k || name.starts_with(&format!("{k}-")));
+            let left = LOOK_LEFT.contains(&name);
+            assert!(covered != left, "{name}: a Look row's {covered}, left by name {left}");
+        }
+        for k in LOOK_KEYS {
+            assert!(!MAPPED.iter().any(|m| m.row == k), "{k} is a Quality row");
+        }
+        for k in enhanced_keys() {
+            assert!(LOOK_KEYS.contains(&k), "{k} differs between the looks");
+        }
+    }
+
+    /// The Graphics rows of a benchmark (the Quality row's rows and every effect row) with
+    /// the Look preset row over them, from the vanilla look.
+    fn look_app() -> App {
+        let mut app = crate::settings::look_test_app();
+        register_look(&mut app, "Graphics");
+        app
+    }
+
+    /// Every row's text as the INI keeps it, but the Look preset row's own.
+    fn texts(w: &World) -> Vec<(&'static str, String)> {
+        settings::texts_now(w).into_iter().filter(|(k, _)| *k != LOOK_KEY).collect()
+    }
+
+    fn greyed(w: &World, key: &str) -> bool {
+        let s = w.resource::<Settings>();
+        s.disabled_status(w, s.index(key).unwrap()).is_some()
+    }
+
+    fn look_of(w: &World, name: &str) -> Vec<(&'static str, Held)> {
+        w.resource::<LookTargets>().0.iter().find(|(n, _)| *n == name).unwrap().1.clone()
+    }
+
+    /// #5806: Enhanced from a vanilla start sets the rows that differ between the looks to
+    /// `Graphics::preset(Enhanced)`'s values and no other row (no Quality row); Vanilla sets
+    /// every row back.
+    #[test]
+    fn taking_a_look_sets_its_effect_rows_and_leaves_the_quality_rows() {
+        let _offer_probe = crate::dlss_download::TestOfferProbe::new(Some(false));
+        let mut app = look_app();
+        let w = app.world_mut();
+        assert_eq!(look_reading(w), "Vanilla", "the vanilla start reads Vanilla");
+        assert_eq!(look_names(w), ["Vanilla", "Enhanced"], "Custom is offered only while it is read");
+        let enhanced = look_of(w, "Enhanced");
+        assert_eq!(enhanced.iter().map(|(k, _)| *k).collect::<Vec<_>>(), LOOK_KEYS, "every Look row is registered and has its value");
+        assert!(enhanced.contains(&("ambient-occlusion", Held::Choice("Quality".into()))), "AO on at the preset's level");
+        let before = texts(w);
+        let row = w.resource::<Settings>().index(LOOK_KEY).unwrap();
+        assert!(settings::pick(w, row, "Enhanced"));
+        let after = texts(w);
+        let mut changed: Vec<&str> = before.iter().zip(&after).filter(|(a, b)| a != b).map(|(a, _)| a.0).collect();
+        changed.sort_unstable();
+        // The switches that differ (enhanced_keys) and the full-detail ring (7 x 7 in
+        // Enhanced, a list), but a row greyed now, which takes no edit.
+        let mut want: Vec<&str> = enhanced_keys().into_iter().chain(["full-detail"]).filter(|k| !greyed(w, k)).collect();
+        want.sort_unstable();
+        assert_eq!(changed, want, "only the rows that differ between the looks change");
+        for m in MAPPED {
+            assert!(!changed.contains(&m.row), "{}: a Quality row is not set", m.row);
+        }
+        let (mut g, mut on) = (*w.resource::<Graphics>(), Graphics::preset(Look::Enhanced));
+        for k in enhanced_keys().into_iter().filter(|k| !greyed(w, k)) {
+            assert_eq!(g.switch(k).map(|b| *b), on.switch(k).map(|b| *b), "{k}: the enhanced value");
+        }
+        for (k, v) in &enhanced {
+            if !greyed(w, k) {
+                assert_eq!(held_now(w, k).as_ref(), Some(v), "{k}");
+            }
+        }
+        assert_eq!(look_reading(w), "Enhanced");
+        assert!(settings::pick(w, row, "vanilla"), "a name in any case");
+        assert_eq!(texts(w), before, "Vanilla sets every row back");
+        assert_eq!(look_reading(w), "Vanilla");
+    }
+
+    /// #5806: one effect row changed reads Custom, offered as the one chosen and not taken;
+    /// changed back, the look again. A Quality row changed does not change the reading.
+    #[test]
+    fn the_look_reads_custom_after_one_change_and_the_look_after_it_is_undone() {
+        let _offer_probe = crate::dlss_download::TestOfferProbe::new(Some(false));
+        let mut app = look_app();
+        let w = app.world_mut();
+        let row = w.resource::<Settings>().index(LOOK_KEY).unwrap();
+        assert!(settings::pick(w, row, "Enhanced"));
+        let bloom = w.resource::<Settings>().index("bloom").unwrap();
+        assert_eq!(settings::flip(w, bloom), Some(false));
+        assert_eq!(look_reading(w), CUSTOM);
+        assert_eq!(look_names(w), ["Vanilla", "Enhanced", "Custom"]);
+        assert!(!settings::pick(w, row, CUSTOM), "Custom is read, not taken");
+        assert_eq!(settings::flip(w, bloom), Some(true));
+        assert_eq!(look_reading(w), "Enhanced");
+        // An addition off in both looks, turned on: Custom too.
+        let haze = w.resource::<Settings>().index("heat-haze").unwrap();
+        settings::flip(w, haze);
+        assert_eq!(look_reading(w), CUSTOM);
+        settings::flip(w, haze);
+        assert_eq!(look_reading(w), "Enhanced");
+        // Mirrored reflections is the Quality row's: the look does not ask it.
+        let mirror = w.resource::<Settings>().index("water-mirror").unwrap();
+        settings::flip(w, mirror);
+        assert_eq!(look_reading(w), "Enhanced");
+    }
+
+    /// #5806: a stored `look=` sets nothing at the start: the rows are kept on their own and
+    /// are the truth, so a test run's command line still wins row by row as before (#1382).
+    #[test]
+    fn a_stored_look_sets_nothing_at_the_start() {
+        let _offer_probe = crate::dlss_download::TestOfferProbe::new(Some(false));
+        let dir = std::env::temp_dir().join(format!("nvf-look-{}", std::process::id()));
+        let path = dir.join("NVForever.ini");
+        for (ini, reads, changed) in [("look=Enhanced\n", "Vanilla", vec![]), ("look=Enhanced\nbloom=1\n", CUSTOM, vec!["bloom"]), ("look=Custom\n", "Vanilla", vec![])] {
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(&path, format!("[Settings]\n{ini}")).unwrap();
+            let mut app = look_app();
+            app.insert_resource(settings::SettingsFile(Some(path.clone()))).init_resource::<settings::StoreAttempts>();
+            let w = app.world_mut();
+            let before = texts(w);
+            settings::apply_stored(w);
+            let now: Vec<&str> = before.iter().zip(&texts(w)).filter(|(a, b)| a != b).map(|(a, _)| a.0).collect();
+            assert_eq!(now, changed, "{ini:?}: only the effect rows the INI names");
+            assert_eq!(look_reading(w), reads, "{ini:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut app = look_app();
+        let w = app.world_mut();
+        for t in ["Vanilla", "enhanced", "Custom"] {
+            assert!(load_look(w, t), "{t}");
+        }
+        assert!(!load_look(w, "Ultra"));
+        assert_eq!(look_reading(w), "Vanilla", "a stored name sets no row");
     }
 }

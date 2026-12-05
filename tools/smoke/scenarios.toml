@@ -15392,6 +15392,33 @@ order = [["settings: quality Low", "quality presets: the Quality row reads Low",
 forbid = [{ text = "settings: quality Medium", label = "Medium is not taken" }]
 
 [[scenario]]
+name = "settings-look-preset"
+source = "#5806: the Graphics tab's Look preset row, first under Quality: Enhanced sets the effect rows to --graphics enhanced's values, each logged; one of them changed reads Custom, changed back Enhanced; Vanilla sets them back (engine/nvforever/src/quality.rs, docs/spec-notes/quality-presets.md)"
+note = "a home of its own, left in the vanilla look at the end, so the next run starts from Vanilla; the look's row count depends on which rows are greyed, so it is matched loosely"
+areas = ["settings", "renderer"]
+paths = ["engine/nvforever/src/quality.rs", "engine/nvforever/src/settings.rs", "engine/nvforever/src/graphics.rs", "crates/nvf-settings-layout/src/lib.rs"]
+env = { NVFOREVER_HOME = "look-preset-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "10:19", NVF_PLAY_TEST_SETTINGS = "11:layout,11.5:look=Vanilla,12:look=Enhanced,14:bloom,15:bloom,16:look=Vanilla" }
+args = ["--cell", "GSDocMitchellHouse", "--play", "--no-voice", "--no-messages"]
+run_seconds = 21
+expect = [
+  { text = "settings layout: look -> Graphics > Quality", label = "the Look preset row under the Quality heading" },
+]
+order = [[
+  { text = "settings: bloom on", label = "Enhanced turns Bloom on through its own row" },
+  { re = 'look preset: Enhanced: [1-9][0-9]* row\(s\) changed', label = "the rows that differ between the looks change" },
+  "settings: look Enhanced",
+  "look preset: the Look preset row reads Enhanced",
+  "settings: bloom off",
+  { text = "look preset: the Look preset row reads Custom", label = "one effect row changed: Custom" },
+  "settings: bloom on",
+  { text = "look preset: the Look preset row reads Enhanced", label = "changed back: Enhanced again" },
+  "settings: bloom off",
+  "settings: look Vanilla",
+  "look preset: the Look preset row reads Vanilla",
+]]
+forbid = [{ re = 'settings: (sun-shadows|shadow-filter|glow|water-mirror|object-distance|actor-distance|item-distance|shadow-distance|grass-distance|quality) ', label = "the look sets no Quality row" }]
+
+[[scenario]]
 name = "controller-write"
 source = "owner 2026-10-16: keyboard and mouse or a controller by a setting under Controls, the controller's defaults the game's (docs/design/controller.md); the first half of a round trip (controller-read starts in the same home), run them together"
 areas = ["main-menu", "save"]

@@ -113,6 +113,9 @@ A key that is in neither list is logged as not known and left unused.
 
 ## The Enhanced effects row [design: #1966]
 
+Removed with the menu overhaul (#2804, owner 2026-11-15: "no need to have it twice"); kept
+here for its history. The Look preset row below took its place in another form (#5806).
+
 Under Graphics > Picture, its first row: `On` sets every switch `--graphics enhanced` turns
 on and `vanilla` leaves off (ambient occlusion, longer sun shadows, bloom, sharpening,
 anisotropic filtering 16x, sun shafts, screen-space water reflections; taken from
@@ -126,16 +129,51 @@ a test run given `--shadow-distance` keeps Longer sun shadows as the command lin
 even with `enhanced=On` stored [design: #1966 review]. The note names no command-line
 switch, so the INI read never reports one overridden.
 
+## The Look preset row [design: #5806]
+
+Under Graphics > Quality, its first row, above the Quality preset: the in-game form of
+`--graphics vanilla|enhanced`. Its words are NVForever's own (`Look preset`, `Vanilla`,
+`Enhanced`, `Custom`); no data file names the looks.
+
+- **Taking a look** sets every effect row whose value `graphics::Graphics::preset` decides
+  (`quality.rs` `LOOK_KEYS`) to that look's value, each through the row's own setter, as a
+  change on the page would. Every such row, not only the ones that differ between the two
+  looks: Vanilla turns every addition of NVForever off, and Enhanced is exactly the enhanced
+  set with the additions that are off in both looks off [design: the user's choice on
+  #5806]. Ambient occlusion takes the look's level (Quality) when on. The rows that need
+  another (Subsurface scattering needs Physical lighting) are set first and the list twice
+  over, as a preset is.
+- **Not touched**: the Quality preset's rows (`MAPPED`, so Light glow and Mirrored
+  reflections stay the Quality row's), Anti-aliasing, Shadow filtering, the upscaler, the
+  DLSS model and frame generation (`quality.rs` `LOOK_LEFT` names the `--graphics-only`
+  names left out; a test fails when a new name of `graphics::KEYS` is in neither list). So
+  Look and Quality are two picks: Look = Vanilla with Quality = High is the original's High.
+- **What it reads**: Vanilla or Enhanced while every one of those rows that is not greyed
+  out holds that look's value, else Custom, offered only while it is read (it is read, not
+  taken). A greyed row takes no change, so it is not asked, as the Quality row asks none
+  (#3357): Longer sun shadows while Sun shadows are off, for one.
+- **Kept in `NVForever.ini`** as the name it reads (`look=Custom`). The stored name sets
+  nothing at the start: the effect rows are kept on their own and read with their own
+  command-line precedence (#1382), so `--graphics` and `--graphics-only` runs behave as
+  before. The row names no command-line switch. The launcher shows it read-only.
+- **Defaults unchanged**: nothing changes until the player takes a look; a new install
+  starts in `graphics::PLAY_DEFAULT` (vanilla), and the row then reads Vanilla.
+- Rows that apply at the next start (Physical lighting, Subsurface scattering, Authored
+  materials and their reflections) keep their notes saying so.
+
 ## Test aid and log
 
 - `NVF_PLAY_TEST_QUALITY_PRESETS=<folder>` reads the preset files from that folder instead
   of the game folder.
 - `quality presets: Low, Medium, High, Very High from <folder>; 9 key(s) set rows, 32 not
   used` at the start; `quality presets: <name> from <folder>: <n> row(s) set` when one is
-  taken; `quality presets: the Quality row reads <name>` and `… the Enhanced effects row
-  reads <name>` at the start and whenever it changes while the pause menu is open.
+  taken; `quality presets: the Quality row reads <name>` at the start and whenever it
+  changes while the pause menu is open.
+- The Look preset row: `look preset: <name>: <n> row(s) changed` when one is taken, and
+  `look preset: the Look preset row reads <name>` at the start and whenever it changes while
+  the pause menu is open; it is registered whether or not the preset files are there.
 - Smoke: `settings-quality-presets`, `settings-quality-presets-missing`,
-  `settings-quality-presets-part`, `settings-enhanced-effects`.
+  `settings-quality-presets-part`, `settings-look-preset`.
 - A benchmark applies them too (`--benchmark-quality`, [design: #5085]): the same rows set
   the same way, read from the same folder, a row given on its command line kept;
   docs/design/benchmark-mode.md, "Quality presets". Smoke: `benchmark-quality-low`,
