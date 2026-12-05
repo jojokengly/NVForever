@@ -1533,6 +1533,7 @@ dependencies = [
  "fnv-bsa",
  "fnv-esm",
  "fnv-install",
+ "fnv-nav",
  "fnv-save",
  "fnv-script",
  "fnv-sim",
