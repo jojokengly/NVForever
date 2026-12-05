@@ -458,7 +458,7 @@ with JIP on a footlocker; interface units; parts a to g, with their shots in the
   Non-tile elements such as nested templates are skipped. The existing
   writer sets the marker's `visible` trait for equipped items and loaded ammo. A rect's
   nested image follows that visibility and the row text uses the authored padding. BarterMenu
-  requires an `image` because it sets the marker's `filename` directly.
+  requires an `image` because it sets the marker's `filename` directly. This describes the historical image-only rule. See [VUI+ BarterMenu row markers](#vui-bartermenu-row-markers) for the current `rect` and `image` admission rule.
 
 What the tile path does with these, and where it differs:
 
@@ -921,3 +921,9 @@ unchanged, and physical-phone acceptance remains open.
 **[documented]** The deployed plain-text NVSE scripts for Barter Categories Icons 0.1.8 register the BarterMenu open handler in `gr_BarterCategories.txt`. `BarterCategories/UnloadDefaultComponents.txt` unloads both filter arrows in each pane, and `InjectCategories.txt` injects each icon strip. `ChangeCategory.txt` uses `BM_ItemsTitle` as its category command target. [Barter Categories Icons 0.1.8](https://www.nexusmods.com/newvegas/mods/87508)
 
 **[design]** Tiled BarterMenu admits a tree with any of its four filter arrows absent. Authored arrows retain their click bindings. The titles, list and scroll controls, purses, card, and Accept and Exit remain required.
+
+### VUI+ BarterMenu row markers
+
+**[documented]** Deployed VUI+ 9.48 `menus/barter_menu.xml:714-715,757-766` declares numeric row defaults of 0 for `_IsEquipped` and `_IsBarterSelected`. The marker rect is visible when either trait is true. Its `_hollow` copies `_IsBarterSelected`, and `menus/prefabs/VUI+/square.xml` selects the nested square image from that value. The authored text position and wrap width use the rect's `_SquarePadding`.
+
+**[design]** Tiled BarterMenu accepts an image or rect as the first live direct child named `BM_list_template_ItemMarker`. The rect's visibility follows the equipped or offered state, and the row receives both numeric traits so the prefab supplies the correct square and the authored padding. For an offered item, including one that is also equipped, the prefab sets `_hollow` to 1 and selects the nested `square.dds` texture. The authored hollow image is 6.872 interface units wide and currently appears as a thin, one-pixel-wide stroke in the 1080p live capture. The stock image still receives the same visibility and filename writes.
