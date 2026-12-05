@@ -191,6 +191,17 @@ the bullet and note the ruling in the spec it links to.
   Search], for every fight. #4990 itself (Securitrons dropping the order after 1.6 s) needs
   the order to survive short gaps only. Recommendation: the order ends with the finished
   searches, and survives everything shorter; then the two tests of 36771e3f5 change.
+- **The default gun crosshair: a big cross of bars, or the original's arrows (#5369).**
+  [observed: `engine/nvf-play/src/reticle.rs`] With a gun or a thrown weapon drawn, the
+  crosshair is by default NVForever's own: Dynamic crosshair on and Crosshair style
+  Cross (the Display rows on the Interface tab). That is four bars from
+  `interface\hud\target_{top,bottom,left,right}.dds`, each drawn 32 by 8 interface units
+  (about 36 by 9 pixels at 1080p). The original shows the plain `glow_crosshair.dds`
+  arrows in play [documented: `hudtemplates.xml`]. A player found ours "too big and
+  thick" (0.8.1). Choices, none built: (a) keep Cross as the default but draw the bars
+  at half size; (b) make Arrows (the original's picture, parting with the spread) the
+  default style; (c) turn Dynamic crosshair off by default; with any of them, (d) a
+  crosshair size row on the Interface tab. Until you rule, nothing changes.
 
 ## Tier 2: movement and controls feel
 
