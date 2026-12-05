@@ -70,6 +70,7 @@ use fnv_game::functions::console::{ConsoleCtx, ConsoleRequest};
 use fnv_phys::{layers, Filter, Owner};
 use fnv_script::vm::Value;
 use fnv_sim::FormId;
+use std::collections::VecDeque;
 
 /// Lines kept in the scrollback.
 const SCROLLBACK: usize = 400;
@@ -84,6 +85,19 @@ const HELP_FUNCTIONS: usize = 25;
 /// Most records `help` lists; the rest are counted.
 const HELP_RECORDS: usize = 200;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommandOrigin {
+    Typed,
+    Batch,
+    Programmatic,
+}
+
+impl CommandOrigin {
+    fn submitted(self) -> bool {
+        matches!(self, Self::Typed | Self::Batch)
+    }
+}
+
 /// A line for the script frame to run (`crate::script::run_scripts`).
 #[derive(Debug, Clone)]
 pub struct ConsoleCall {
@@ -92,6 +106,13 @@ pub struct ConsoleCall {
     pub selected: Option<u32>,
     /// The Pip-Boy's active quest (`sqt`, `movetoqt`).
     pub active_quest: Option<u32>,
+    origin: CommandOrigin,
+}
+
+impl ConsoleCall {
+    pub(crate) fn programmatic(line: String, selected: Option<u32>) -> Self {
+        Self { line, selected, active_quest: None, origin: CommandOrigin::Programmatic }
+    }
 }
 
 /// What the script frame answers to a [`ConsoleCall`].
@@ -117,6 +138,8 @@ pub struct Console {
     pub open_asked: bool,
     input: String,
     history: Vec<String>,
+    runs: VecDeque<(String, CommandOrigin)>,
+    batches: usize,
     /// The history line being shown (Up/Down), counted from the newest.
     recall: Option<usize>,
     lines: Vec<String>,
@@ -478,6 +501,7 @@ fn toggle(
     mut commands: Commands,
     roots: Query<Entity, With<ConsoleRoot>>,
     free_cam: Res<crate::free_cam::FreeCam>,
+    (mut script, mut sim): (Option<ResMut<ScriptState>>, Option<ResMut<SimState>>),
     (tweaks, bindings, mouse): (Option<Res<crate::tweaks::TweakSettings>>, Option<Res<crate::bindings::Bindings>>, crate::pad::ActionButtons<MouseButton>),
 ) {
     let keys = keys.snapshot();
@@ -490,7 +514,7 @@ fn toggle(
         let world = *state.get() == PlayState::Playing || (free_cam.holds_world() && *state.get() == PlayState::Menu);
         let free = world && active.0.is_none() && !loading.active();
         if free && (pressed || by_aid || c.open_asked) {
-            c.open = true;
+            set_console_open(&mut c, true, script.as_deref_mut(), sim.as_deref_mut());
             c.open_asked = false;
             // Already `Menu` under the free camera: no change of state, which would close it.
             NextState::set_if_different(&mut *next, PlayState::Menu);
@@ -500,12 +524,27 @@ fn toggle(
         return;
     }
     if pressed || keys.just_pressed(KeyCode::Escape) {
-        close(&mut c, &mut next, &mut commands, &roots);
+        close(&mut c, &mut next, &mut commands, &roots, (script.as_deref_mut(), sim.as_deref_mut()));
     }
 }
 
-fn close(c: &mut Console, next: &mut NextState<PlayState>, commands: &mut Commands, roots: &Query<Entity, With<ConsoleRoot>>) {
-    c.open = false;
+fn set_console_open(c: &mut Console, open: bool, script: Option<&mut ScriptState>, sim: Option<&mut SimState>) {
+    if c.open == open {
+        return;
+    }
+    c.open = open;
+    if !open {
+        c.runs.clear();
+        c.batches = 0;
+    }
+    let (key, event) = if open { ("itr:onconsoleopen", "ITR:OnConsoleOpen") } else { ("itr:onconsoleclose", "ITR:OnConsoleClose") };
+    if let (Some(rt), Some(sim)) = (script.and_then(|s| s.rt.as_mut()).filter(|rt| rt.game.handled(key)), sim) {
+        crate::script::with_world(rt, sim, |rt| rt.game.dispatch_event(event, Vec::new(), None));
+    }
+}
+
+fn close(c: &mut Console, next: &mut NextState<PlayState>, commands: &mut Commands, roots: &Query<Entity, With<ConsoleRoot>>, (script, sim): (Option<&mut ScriptState>, Option<&mut SimState>)) {
+    set_console_open(c, false, script, sim);
     c.input.clear();
     c.recall = None;
     next.set(PlayState::Playing);
@@ -525,9 +564,9 @@ fn script_lines(mut c: ResMut<Console>, mut script: Option<ResMut<crate::script:
     }
 }
 
-fn close_on_exit(mut c: ResMut<Console>, mut commands: Commands, roots: Query<Entity, With<ConsoleRoot>>) {
+fn close_on_exit(mut c: ResMut<Console>, mut commands: Commands, roots: Query<Entity, With<ConsoleRoot>>, mut script: Option<ResMut<ScriptState>>, mut sim: Option<ResMut<SimState>>) {
     if c.open {
-        c.open = false;
+        set_console_open(&mut c, false, script.as_deref_mut(), sim.as_deref_mut());
         info!("console: closed by a change of state");
     }
     for e in &roots {
@@ -542,7 +581,7 @@ fn typing(
     mut aid: ResMut<ConsoleAid>,
     mut c: ResMut<Console>,
     mut script: Option<ResMut<ScriptState>>,
-    sim: Res<SimState>,
+    mut sim: ResMut<SimState>,
     mut travel: MessageWriter<crate::loading::TravelRequest>,
     mut next: ResMut<NextState<PlayState>>,
     mut commands: Commands,
@@ -561,7 +600,7 @@ fn typing(
     for l in std::mem::take(&mut save_log.0) {
         c.print(l);
     }
-    let mut submit: Vec<String> = Vec::new();
+    let mut submit = Vec::new();
     let mut wheel_steps = 0i32;
     // A world aid (`crate::pause::WorldAidClock`): with NVF_PLAY_AIDS_FROM_SCRIPTS it
     // waits for the scripts, which most lines need.
@@ -570,7 +609,7 @@ fn typing(
     // selected its reference when that frame was slow).
     let now = time.world_secs();
     let answering = script.as_deref().is_some_and(|st| !st.console.is_empty() || !st.console_out.is_empty());
-    if !answering && aid.0.first().is_some_and(|(t, _)| now.is_some_and(|now| *t <= now)) {
+    if !answering && c.runs.is_empty() && aid.0.first().is_some_and(|(t, _)| now.is_some_and(|now| *t <= now)) {
         let (t, line) = aid.0.remove(0);
         let late = now.map_or(0.0, |now| now - t);
         if late > 0.1 {
@@ -578,7 +617,7 @@ fn typing(
         } else {
             info!("test aid NVF_PLAY_TEST_CONSOLE: {line}");
         }
-        submit.push(line);
+        submit.push((line, CommandOrigin::Programmatic));
     }
     for k in typed.iter().filter(|k| k.state.is_pressed()) {
         // The key that opens and closes the console types nothing.
@@ -594,7 +633,7 @@ fn typing(
             continue;
         }
         match &k.logical_key {
-            Key::Enter => submit.push(std::mem::take(&mut c.input)),
+            Key::Enter => submit.push((std::mem::take(&mut c.input), CommandOrigin::Typed)),
             Key::Backspace => {
                 c.input.pop();
             }
@@ -623,8 +662,7 @@ fn typing(
         }
     }
     // Each line once in the history, then its statements one by one.
-    let mut runs: std::collections::VecDeque<String> = std::collections::VecDeque::new();
-    for line in submit {
+    for (line, origin) in submit {
         let line = line.trim().to_string();
         if line.is_empty() {
             continue;
@@ -640,10 +678,14 @@ fn typing(
         if parts.len() > 1 {
             info!("console: {} statements on the line", parts.len());
         }
-        runs.extend(parts);
+        c.runs.extend(parts.into_iter().map(|part| (part, origin)));
     }
-    let mut batches = 0;
-    while let Some(line) = runs.pop_front() {
+    // A script reply can change the selected reference, close the console, or print
+    // to it. Let the script frame and replies finish before starting the next line.
+    if answering {
+        return;
+    }
+    while let Some((line, origin)) = c.runs.pop_front() {
         c.print(format!("> {line}"));
         let (head, rest) = line.split_once(char::is_whitespace).map_or((line.as_str(), ""), |(h, r)| (h, r.trim()));
         let lower = head.to_ascii_lowercase();
@@ -658,6 +700,15 @@ fn typing(
             _ => None,
         };
         let name = if rest.is_empty() { "home".to_string() } else { rest.to_ascii_lowercase() };
+        // Script-frame lines dispatch in run_call, immediately before execution.
+        // Dispatch here only for the words handled by the overlay itself.
+        if let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut())
+            .filter(|rt| origin.submitted() && rt.game.handled("itr:onconsolecommand") && overlay_command(&lower, c.homes_on))
+        {
+            crate::script::with_world(rt, &mut sim, |rt| {
+                fnv_game::functions::console::itr_console_command(&mut rt.game, &line, c.selected.map(FormId), false);
+            });
+        }
         match lower.as_str() {
             "cls" | "clear" | "clr" => c.lines.clear(),
             // Joint progression's debug words (`fnv_game::coop_joint`, coop-shared-progress.md §3.2).
@@ -767,7 +818,7 @@ fn typing(
                 }
             }
             "close" => {
-                close(&mut c, &mut next, &mut commands, &roots);
+                close(&mut c, &mut next, &mut commands, &roots, (script.as_deref_mut(), Some(&mut sim)));
                 return;
             }
             // `editor save [<name>]`: the moved references into a plugin (the target when
@@ -800,21 +851,17 @@ fn typing(
             "editor" => {
                 editor.asked = true;
                 c.print(if editor.on { "Leaving editor mode" } else { "Editor mode: type editor in the console again to leave" });
-                close(&mut c, &mut next, &mut commands, &roots);
+                close(&mut c, &mut next, &mut commands, &roots, (script.as_deref_mut(), Some(&mut sim)));
                 return;
             }
             // `bat <file>`: the file's lines run next, in order, as if typed.
             "bat" => {
-                batches += 1;
-                let found = if batches > MAX_BATCHES { Err(format!("bat: more than {MAX_BATCHES} batch files on one line")) } else { batch_lines(rest, &batch_roots(data.as_deref())) };
+                c.batches += 1;
+                let found = if c.batches > MAX_BATCHES { Err(format!("bat: more than {MAX_BATCHES} batch files on one line")) } else { batch_lines(rest, &batch_roots(data.as_deref())) };
                 match found {
                     Ok((path, lines)) => {
                         c.print(format!("Running {} ({} lines)", path.display(), lines.len()));
-                        for l in lines.iter().rev() {
-                            for st in statements(l).into_iter().rev() {
-                                runs.push_front(st);
-                            }
-                        }
+                        prepend_batch(&mut c.runs, &lines, origin);
                     }
                     Err(e) => c.print(e),
                 }
@@ -880,7 +927,7 @@ fn typing(
                 Some(casino) => {
                     c.print(format!("Opening the poker table at {}", casino.title()));
                     poker.write(crate::poker::OpenPoker { casino, table: None });
-                    close(&mut c, &mut next, &mut commands, &roots);
+                    close(&mut c, &mut next, &mut commands, &roots, (script.as_deref_mut(), Some(&mut sim)));
                     return;
                 }
                 None => c.print("poker [t|g|u|l|b]: The Tops, Gomorrah, Ultra-Luxe, Lucky 38 or a plain deck"),
@@ -912,17 +959,45 @@ fn typing(
             _ => match script.as_deref_mut() {
                 Some(st) if st.rt.is_some() => {
                     let active_quest = pipboy.as_ref().and_then(|p| p.active_quest(st.rt.as_ref().map(|rt| &rt.game)));
-                    st.console.push(ConsoleCall { line, selected: c.selected, active_quest });
+                    st.console.push(ConsoleCall { line, selected: c.selected, active_quest, origin });
+                    break;
                 }
                 _ => c.print("Scripts are not running: only cls, tgm and coc work"),
             },
         }
+    }
+    if c.runs.is_empty() {
+        c.batches = 0;
     }
     // Clicks asked by the aid go to [`click`] through the console's queue.
     if !clicks.is_empty() || wheel_steps != 0 {
         commands.insert_resource(AidClicks(std::mem::take(&mut *clicks), wheel_steps));
     }
 }
+
+fn overlay_command(word: &str, homes_on: bool) -> bool {
+    match word {
+        "sethome" | "delhome" | "home" | "back" => homes_on,
+        "cls" | "clear" | "clr" | "coop.presence" | "coop.ledger" | "rbat" | "setconsoleouputfile"
+        | "scof" | "help" | "close" | "editor" | "bat" | "save" | "load" | "saves" | "tcg"
+        | "togglecollisiongeometry" | "click" | "wheel" | "poker" | "coc" | "cow" | "centeronworld"
+        | "coe" | "centeronexterior" => true,
+        _ => false,
+    }
+}
+
+fn prepend_batch(runs: &mut VecDeque<(String, CommandOrigin)>, lines: &[String], caller: CommandOrigin) {
+    let origin = if caller.submitted() { CommandOrigin::Batch } else { CommandOrigin::Programmatic };
+    for line in lines.iter().rev() {
+        for statement in statements(line).into_iter().rev() {
+            runs.push_front((statement, origin));
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "console/itr_console_tests.rs"]
+mod itr_console_tests;
 
 /// Clicks the test aid asked for, as window fractions, and wheel steps (up positive).
 #[derive(Resource)]
@@ -933,7 +1008,7 @@ struct AidClicks(Vec<Vec2>, i32);
 fn replies(
     mut c: ResMut<Console>,
     script: Option<ResMut<ScriptState>>,
-    sim: Res<SimState>,
+    mut sim: ResMut<SimState>,
     play: Res<PlayWorld>,
     (mut travel, mut saves, mut loads, save_cfg, mut exit): (
         MessageWriter<crate::loading::TravelRequest>,
@@ -1006,7 +1081,7 @@ fn replies(
                 // typed into its console].
                 ConsoleRequest::CloseMenus => {
                     if c.open {
-                        close(&mut c, &mut next, &mut commands, &roots);
+                        close(&mut c, &mut next, &mut commands, &roots, (Some(&mut st), Some(&mut sim)));
                     }
                 }
                 ConsoleRequest::Save(name) => match fnv_save::check_manual_name(&name) {
@@ -1029,7 +1104,7 @@ fn replies(
                     Some(p) => {
                         p.0 = Some(level);
                         if c.open {
-                            close(&mut c, &mut next, &mut commands, &roots);
+                            close(&mut c, &mut next, &mut commands, &roots, (Some(&mut st), Some(&mut sim)));
                         }
                     }
                     None => c.print("No lockpicking in this run"),
@@ -1626,6 +1701,9 @@ fn form(rt: &Runtime, s: &str) -> Result<FormId, String> {
 
 /// Run one console line in the script frame.
 pub(crate) fn run_call(rt: &mut Runtime, call: &ConsoleCall) -> ConsoleReply {
+    if call.origin.submitted() {
+        fnv_game::functions::console::itr_console_command(&mut rt.game, &call.line, call.selected.map(FormId), true);
+    }
     match run_line(rt, call) {
         Ok(r) => r,
         Err(e) => ConsoleReply { lines: vec![e], ..Default::default() },
@@ -1952,7 +2030,7 @@ mod tests {
         let mut st = ScriptState::over_no_plugins();
         let rt = st.rt.as_mut().unwrap();
         let call = |rt: &mut Runtime, line: &str| {
-            run_call(rt, &ConsoleCall { line: line.into(), selected: None, active_quest: None }).lines
+            run_call(rt, &ConsoleCall::programmatic(line.into(), None)).lines
         };
 
         assert_eq!(call(rt, "int x"), ["int x >> ran"]);

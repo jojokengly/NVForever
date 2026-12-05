@@ -257,6 +257,36 @@ Neither `itr-nvse.dll` nor any C++ source code was consulted for this change.
 | CenterOnCellAlt `cell` (COCA) | CenterOnCell; 0 when the cell is not found [hypothesis]; the main menu's new session is the engine's |
 | ToggleAllPrimitives (TAP) | the switch for the engine's markers (follow-up); returns 0 as the console toggles [hypothesis] |
 
+### Console lifecycle events
+
+Sources: [Nexus Mods #96922](https://www.nexusmods.com/newvegas/mods/96922),
+[ITR:OnConsoleOpen](https://geckwiki.com/index.php?title=ITR:OnConsoleOpen),
+[ITR:OnConsoleClose](https://geckwiki.com/index.php?title=ITR:OnConsoleClose),
+and [ITR:OnConsoleCommand](https://geckwiki.com/index.php?title=ITR:OnConsoleCommand).
+No itr-nvse.dll or C++ source code was consulted for these events.
+
+- [documented] The [Nexus Mods #96922 changelog, v1.1.0](https://www.nexusmods.com/newvegas/mods/96922?tab=logs)
+  lists the command event as running “whenever a user enters a given console command.”
+- [observed, operator report] `tools/capture/jip-probes/itr230.steps.json`, 2026-12-04, Fallout: New Vegas 1.4.0.525 (`0x040020D0`), xNVSE 6.4.9 (`0x06040090`), ITR NVSE 2.3.0 (`20300`), in GSProspectorSaloonInterior:
+  registration returned 1.0 for Open, Close, and Command. Programmatic
+  RunScriptLine/ConsoleStep executions produced zero Command callbacks.
+  [PR #5742](https://github.com/LootJunkieAzza/NVForever/pull/5742/files) includes the [registration steps](https://github.com/LootJunkieAzza/NVForever/blob/a175c2456/tools/capture/jip-probes/itr230.steps.json#L711-L726) and [programmatic counter steps](https://github.com/LootJunkieAzza/NVForever/blob/a175c2456/tools/capture/jip-probes/itr230.steps.json#L649-L670).
+- [hypothesis] Open and Close have no arguments and follow the overlay's
+  actual visibility edges, including closure caused by a state change.
+- [hypothesis] Deliver Command before each submitted console statement runs,
+  including overlay commands, the batch invocation and the statements loaded
+  from that batch. Preserve the submitted statement text after the existing
+  console trimming and splitting. Empty statements emit nothing. A submitted
+  command can still fail after dispatch.
+- [design] Wait for each queued script-frame command and its reply before starting
+  the next console statement. A mixed batch's overlay callbacks see script
+  commands that ran on earlier lines.
+- [hypothesis] Send the ASCII-lowercase command word with a calling-reference
+  prefix removed, the full statement, and the explicit reference, selected
+  reference when unprefixed, or reference zero when unavailable. A dotted
+  overlay command name remains whole. All three events are global, without
+  an implicit calling reference.
+
 ## 12. Follow-ups for the engine
 
 The navmesh answerer (`nav_ask::with_nav` around the script tick, as `ray::with_caster`),
