@@ -40719,6 +40719,26 @@ forbid = [
 ]
 
 [[scenario]]
+name = "coop-online-guest-reload-rejoins"
+source = "[design] docs/design/coop-networking.md section 15.2 (join approval): a guest whose load restarts its game comes back with the same key; the host that let it in does not ask again (owner report 2026-12-04: reloading a save as a guest drops the guest from the lobby)"
+note = "Hosts a lobby with the matchmaking service in the game (NVF_COOP_SIGNAL=local) and a test guest with no window. The host lets the guest in once (the last Let In is at 19 s). The guest restarts 12 s after it was let in, as a guest's load does, and joins the same lobby with the same key: the host must let it straight back in, with no second ask and no one to answer it"
+areas = ["coop"]
+paths = ["engine/nvf-coop/src/**", "engine/nvforever/src/coop/test_service.rs", "engine/nvforever/src/coop/connect.rs"]
+env = { NVF_PLAY_TEST_COOP = "on", NVF_COOP_HOST = "27996", NVF_COOP_SIGNAL = "local", NVF_COOP_TEST_GUEST = "SmokeGuest", NVF_COOP_TEST_GUEST_RELOAD = "12", NVF_PLAY_TEST_LOBBY = "10:admit,13:admit,16:admit,19:admit" }
+args = ["--cell", "GSDocMitchellHouse", "--play", "--no-voice"]
+run_seconds = 60
+expect = [
+  { re = 'co-op: hosting on UDP port 27996 \(encrypted', label = "the lobby opens" },
+  { re = 'co-op test guest: SmokeGuest welcomed as player 2$', label = "the guest joins the first time" },
+  { text = "co-op test guest: SmokeGuest restarts, as a guest's load does", label = "the guest's game restarts" },
+  { text = "let in again, the host let this game in before", label = "the host lets the same key straight back in, no second ask" },
+  { text = "co-op test guest: SmokeGuest welcomed as player 2 again", label = "the guest is in the lobby again after the restart" },
+]
+forbid = [
+  { text = "panicked", label = "no panic" },
+  { text = "co-op test guest: SmokeGuest failed to join", label = "the guest is not refused" },
+]
+[[scenario]]
 name = "coop-browse-location-outdoors"
 source = "[design] docs/design/coop-lobby-browser.md (the Browse table's Location column): a host outdoors lists the place as the Pip-Boy names it, Goodsprings's map region (#5002 test 5: a host in Goodsprings listed none)"
 note = "Hosts a public lobby outdoors in Goodsprings with the matchmaking service in the game (NVF_COOP_SIGNAL=local); the listing's place is logged when it changes, and the Browse tab lists the lobby"

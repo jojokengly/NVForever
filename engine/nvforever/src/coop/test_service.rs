@@ -13,8 +13,12 @@
 //!   stands there outdoors (its state is sent), so the host has another player to draw, to
 //!   find on the maps and to travel to; without it the guest sends no state.
 //!
+//! - `NVF_COOP_TEST_GUEST_RELOAD=<seconds>`: that long after it was let in, the test guest
+//!   restarts and joins again with the same key (a guest's load restarts its game): the host
+//!   must let it back in without asking again.
+//!
 //! Log: `co-op: test aid NVF_COOP_SIGNAL=local: the matchmaking service runs in this game at
-//! <url>`, `co-op test guest: <name> welcomed as player <n>`, `co-op test guest: <name>
+//! <url>`, `co-op test guest: <name> welcomed as player <n>[ again]`, `co-op test guest: <name> restarts, as a guest's load does`, `co-op test guest: <name>
 //! failed to join: <why>`.
 
 use std::sync::OnceLock;
@@ -42,6 +46,9 @@ fn guest_state(spec: &str) -> Option<nvf_coop::net::PlayerState> {
     let yaw = n().unwrap_or(0.0).to_radians();
     Some(nvf_coop::net::PlayerState::at(nvf_coop::net::Place::Exterior(world), feet, yaw))
 }
+/// `NVF_COOP_TEST_GUEST_RELOAD=<seconds>`: the test guest restarts that long after it was let in
+/// and joins again with the same key, as a guest whose load restarts its game does.
+const RELOAD_ENV: &str = "NVF_COOP_TEST_GUEST_RELOAD";
 /// How long the test guest tries to get in; once in, it stays for the rest of the run.
 const GUEST_TRIES_FOR: Duration = Duration::from_secs(60);
 static LOCAL: OnceLock<Option<nvf_signal_server::Server>> = OnceLock::new();
@@ -85,50 +92,63 @@ pub(super) fn join_as_test_guest(code: &str, password: &str, load_order: &str) {
     };
     let Some(code) = nvf_signal::code::Code::parse(code) else { return };
     let (password, load_order) = (password.to_string(), load_order.to_string());
+    let reload_after = std::env::var(RELOAD_ENV).ok().and_then(|v| v.trim().parse::<u64>().ok()).map(Duration::from_secs);
     let spawned = std::thread::Builder::new().name("coop-test-guest".into()).spawn(move || {
         let me = Identity::generate();
         let token = stack::token_of(&me.public());
-        let (st, control) = match Stack::join_online(&service, code, &name, &load_order, &password, me) {
-            Ok(s) => s,
-            Err(e) => {
-                warn!("co-op test guest: cannot open a socket: {e}");
-                return;
-            }
-        };
-        let admission = st.admission();
-        let mut guest = Session::join_on(Box::new(st), Box::new(admission), &[stack::ONLINE_HOST], 0, &name, token);
-        let start = Instant::now();
-        let mut welcomed: Option<Instant> = None;
+        // A reload (`NVF_COOP_TEST_GUEST_RELOAD`): the game starts again after a while, as a
+        // guest's load does, and joins the same lobby with the same key.
+        let rounds = if reload_after.is_some() { 2 } else { 1 };
         let at = std::env::var(AT_ENV).ok().and_then(|v| guest_state(&v));
-        loop {
-            let now = Instant::now();
-            if let Some(state) = at {
-                guest.set_state(state);
-            }
-            guest.tick(now);
-            guest.take_events();
-            for e in control.events() {
-                if let OnlineEvent::Failed(why) = e {
-                    match welcomed {
-                        // The host's lobby closing at the end of the run.
-                        Some(_) => info!("co-op test guest: {name} is out: {why}"),
-                        None => warn!("co-op test guest: {name} failed to join: {why}"),
+        for round in 0..rounds {
+            let (st, control) = match Stack::join_online(&service, code, &name, &load_order, &password, me.clone()) {
+                Ok(s) => s,
+                Err(e) => {
+                    warn!("co-op test guest: cannot open a socket: {e}");
+                    return;
+                }
+            };
+            let admission = st.admission();
+            let mut guest = Session::join_on(Box::new(st), Box::new(admission), &[stack::ONLINE_HOST], 0, &name, token);
+            let start = Instant::now();
+            let mut welcomed: Option<Instant> = None;
+            loop {
+                let now = Instant::now();
+                if let Some(state) = at {
+                    guest.set_state(state);
+                }
+                guest.tick(now);
+                guest.take_events();
+                for e in control.events() {
+                    if let OnlineEvent::Failed(why) = e {
+                        match welcomed {
+                            // The host's lobby closing at the end of the run.
+                            Some(_) => info!("co-op test guest: {name} is out: {why}"),
+                            None => warn!("co-op test guest: {name} failed to join: {why}"),
+                        }
+                        return;
                     }
-                    return;
                 }
+                match (welcomed, guest.id()) {
+                    (None, Some(id)) => {
+                        let again = if round > 0 { " again" } else { "" };
+                        info!("co-op test guest: {name} welcomed as player {}{again}", id + 1);
+                        welcomed = Some(now);
+                    }
+                    (None, None) if now - start >= GUEST_TRIES_FOR => {
+                        warn!("co-op test guest: {name} was not let in within {} s", GUEST_TRIES_FOR.as_secs());
+                        return;
+                    }
+                    (Some(at), _) if round == 0 && reload_after.is_some_and(|r| now - at >= r) => {
+                        info!("co-op test guest: {name} restarts, as a guest's load does");
+                        break;
+                    }
+                    _ => {}
+                }
+                std::thread::sleep(Duration::from_millis(10));
             }
-            match (welcomed, guest.id()) {
-                (None, Some(id)) => {
-                    info!("co-op test guest: {name} welcomed as player {}", id + 1);
-                    welcomed = Some(now);
-                }
-                (None, None) if now - start >= GUEST_TRIES_FOR => {
-                    warn!("co-op test guest: {name} was not let in within {} s", GUEST_TRIES_FOR.as_secs());
-                    return;
-                }
-                _ => {}
-            }
-            std::thread::sleep(Duration::from_millis(10));
+            // The game ends without a goodbye to the host; the service is told it left.
+            drop(guest);
         }
     });
     if let Err(e) = spawned {

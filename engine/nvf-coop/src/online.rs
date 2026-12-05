@@ -233,6 +233,10 @@ pub struct Online {
     relays: Relays,
     /// Keys the host banned ([`Online::ban`]).
     banned: Vec<[u8; 32]>,
+    /// Keys the host let in while this lobby lasts: the same game coming back (a guest's
+    /// load restarts it) is not asked about again. A Kick or a Ban forgets the key
+    /// ([`Online::forget`]).
+    admitted: Vec<[u8; 32]>,
     /// A failure was told already: the socket's close after it says nothing more.
     failed: bool,
     /// The host's lobby password (sent hashed once the code is known), and the listing last
@@ -321,7 +325,7 @@ impl Online {
         if birthday_only {
             log::info!("co-op: online: test aid: plain checks off ({BIRTHDAY_ONLY_ENV}); only the birthday punch can find a path");
         }
-        Self { service: service.into(), io, side, locals, gather: None, gathered: false, found, events: Vec::new(), reopen_at: None, portmap, no_stun: false, nat: report::Nat::Unknown, my_key: None, go_at: None, relays: Relays::default(), banned: Vec::new(), failed: false, host_password: String::new(), listing_sent: None, join_hash: None, socket_asks: Vec::new(), sends_from: Vec::new(), birthday_only, relay_behind_nat }
+        Self { service: service.into(), io, side, locals, gather: None, gathered: false, found, events: Vec::new(), reopen_at: None, portmap, no_stun: false, nat: report::Nat::Unknown, my_key: None, go_at: None, relays: Relays::default(), banned: Vec::new(), admitted: Vec::new(), failed: false, host_password: String::new(), listing_sent: None, join_hash: None, socket_asks: Vec::new(), sends_from: Vec::new(), birthday_only, relay_behind_nat }
     }
 
     /// The host key the service gave a guest: the only key its Noise session may have.
@@ -589,9 +593,17 @@ impl Online {
                             }
                             // Join approval: the host is asked, unless it turned that off. The
                             // game's own link still turns a full lobby away.
-                            if !crate::prefs::ask_before_join() {
+                            let known = self.admitted.contains(&key);
+                            if known || !crate::prefs::ask_before_join() {
                                 c.accept(peer);
-                                self.events.push(OnlineEvent::Note(format!("{name} (guest {peer}) asks to join: let in")));
+                                if known {
+                                    self.events.push(OnlineEvent::Note(format!("{name} (guest {peer}) asks to join: let in again, the host let this game in before")));
+                                } else {
+                                    self.events.push(OnlineEvent::Note(format!("{name} (guest {peer}) asks to join: let in")));
+                                }
+                                if !self.admitted.contains(&key) {
+                                    self.admitted.push(key);
+                                }
                                 let remotes = hosted_pair(&mut self.events, self.my_key, Some(key), hosted::Side::Host, candidates);
                                 peers.insert(peer, Peer { key, remotes, agent: None });
                             } else {
@@ -863,6 +875,9 @@ impl Online {
             let Some(a) = asking.remove(&peer) else { return };
             if yes {
                 c.accept(peer);
+                if !self.admitted.contains(&a.key) {
+                    self.admitted.push(a.key);
+                }
                 let remotes = hosted_pair(&mut self.events, self.my_key, Some(a.key), hosted::Side::Host, a.candidates);
                 peers.insert(peer, Peer { key: a.key, remotes, agent: None });
                 self.events.push(OnlineEvent::Note(format!("{} (guest {peer}): let in", a.name)));
@@ -1008,9 +1023,15 @@ impl Online {
 
     /// The host banned `key`: its later asks to join are turned away at once.
     pub fn ban(&mut self, key: [u8; 32]) {
+        self.forget(key);
         if !self.banned.contains(&key) {
             self.banned.push(key);
         }
+    }
+
+    /// The host kicked the player with `key`: it is asked about again if it comes back.
+    pub fn forget(&mut self, key: [u8; 32]) {
+        self.admitted.retain(|k| *k != key);
     }
 
     /// This game stopped relaying for `peer` (it went quiet): its checks end.
@@ -1582,5 +1603,62 @@ mod tests {
         assert_eq!(answer, Some((from, probe(KIND_ANSWER, 1, 42))));
         o.session_made(&unhex32(&key).unwrap());
         assert_eq!(o.on_probe(&probe(KIND_PROBE, 1, 43), from, None, now), None, "checks over once the guest's session is made");
+    }
+
+    /// A guest's load restarts its game and it asks to join again with the same key: the
+    /// host let it in before, so it is not asked about again (a kick forgets it).
+    #[test]
+    fn a_game_let_in_before_is_not_asked_about_again() {
+        let mut o = Online::new("http://127.0.0.1:1", None, Side::Host { client: Some(HostClient::new("s")), peers: HashMap::new(), asking: HashMap::new(), secret: Some("s".into()), code: None }, vec!["192.168.1.2:47960".parse().unwrap()]);
+        let now = Instant::now();
+        let key = "cd".repeat(32);
+        let join = |peer: u32| format!(r#"{{"type":"join","peer":{peer},"name":"G","key":"{key}","candidates":[{{"kind":"host","addr":"192.168.1.3:50000"}}]}}"#);
+        o.on_text(&join(1), now);
+        assert!(o.take_events().contains(&OnlineEvent::JoinAsk { peer: 1, name: "G (cdcd)".into() }), "the first time it is asked");
+        o.admit(1, true);
+        o.take_events();
+        // The guest's game restarted: a new service peer, the same key.
+        o.on_text(&join(2), now);
+        let ev = o.take_events();
+        assert!(!ev.iter().any(|e| matches!(e, OnlineEvent::JoinAsk { .. })), "not asked again: {ev:?}");
+        assert!(ev.iter().any(|e| matches!(e, OnlineEvent::Note(n) if n.contains("let in again"))), "{ev:?}");
+        // A kick forgets it: asked again.
+        o.forget(unhex32(&key).unwrap());
+        o.on_text(&join(3), now);
+        assert!(o.take_events().contains(&OnlineEvent::JoinAsk { peer: 3, name: "G (cdcd)".into() }));
+        // Turned down, it was never let in: asked again.
+        o.admit(3, false);
+        o.take_events();
+        o.on_text(&join(4), now);
+        assert!(o.take_events().contains(&OnlineEvent::JoinAsk { peer: 4, name: "G (cdcd)".into() }));
+    }
+
+    /// Only the key counts: the name and the service's peer number do not, a ban forgets the
+    /// key, and a new lobby (a new `Online`) starts with nobody let in.
+    #[test]
+    fn a_known_game_is_known_by_its_key_alone_and_only_in_its_lobby() {
+        let host = || Online::new("http://127.0.0.1:1", None, Side::Host { client: Some(HostClient::new("s")), peers: HashMap::new(), asking: HashMap::new(), secret: Some("s".into()), code: None }, vec!["192.168.1.2:47960".parse().unwrap()]);
+        let now = Instant::now();
+        let (key, other) = ("ef".repeat(32), "12".repeat(32));
+        let join = |peer: u32, name: &str, key: &str| format!(r#"{{"type":"join","peer":{peer},"name":"{name}","key":"{key}","candidates":[]}}"#);
+        let asked = |o: &mut Online| o.take_events().iter().any(|e| matches!(e, OnlineEvent::JoinAsk { .. }));
+        let mut o = host();
+        o.on_text(&join(1, "G", &key), now);
+        assert!(asked(&mut o));
+        o.admit(1, true);
+        o.take_events();
+        // Another game under the same name is asked; the same key under another name is not.
+        o.on_text(&join(2, "G", &other), now);
+        assert!(asked(&mut o), "the name proves nothing");
+        o.on_text(&join(3, "Renamed", &key), now);
+        assert!(!asked(&mut o), "the key is what is known");
+        // A ban forgets the key and turns it away.
+        o.ban(unhex32(&key).unwrap());
+        o.on_text(&join(4, "G", &key), now);
+        assert!(!asked(&mut o), "banned: turned away, not asked");
+        // A new lobby knows nobody.
+        let mut fresh = host();
+        fresh.on_text(&join(1, "G", &key), now);
+        assert!(asked(&mut fresh), "a new lobby asks again");
     }
 }

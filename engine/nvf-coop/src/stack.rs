@@ -132,6 +132,7 @@ impl Path {
 enum Ask {
     Admit(PeerNo, bool),
     Ban([u8; 32]),
+    Forget([u8; 32]),
     Listing { public: bool, title: String, place: String, friendly_fire: bool },
 }
 
@@ -225,6 +226,13 @@ impl Admission for KeyAdmission {
             s.asks.push(Ask::Ban(key));
         }
         true
+    }
+
+    fn kicked(&mut self, at: SocketAddr) {
+        let mut s = lock(&self.shared);
+        if let Some(key) = s.keys.get(&at).copied() {
+            s.asks.push(Ask::Forget(key));
+        }
     }
 }
 
@@ -373,6 +381,7 @@ impl Inner {
             match a {
                 Ask::Admit(peer, yes) => o.admit(peer, yes),
                 Ask::Ban(key) => o.ban(key),
+                Ask::Forget(key) => o.forget(key),
                 Ask::Listing { public, title, place, friendly_fire } => o.set_listing(public, &title, &place, friendly_fire),
             }
         }

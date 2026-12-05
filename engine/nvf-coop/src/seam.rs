@@ -60,6 +60,10 @@ pub trait Admission: Send {
         let _ = at;
         false
     }
+    /// Host: the player at `at` was kicked: a later ask to join is asked about again.
+    fn kicked(&mut self, at: SocketAddr) {
+        let _ = at;
+    }
 }
 
 /// What the host does with a Hello ([`Admission::admits_from`]).
