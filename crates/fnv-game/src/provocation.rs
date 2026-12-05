@@ -650,12 +650,13 @@ impl Game<'_> {
     /// escort holds a grudge and is alarmed at the attacker's position, as an assisting
     /// ally is. Returns how many joined.
     pub fn escorts_assist(&mut self) -> usize {
+        self.extra.refresh_index();
         let escorts: Vec<(FormId, FormId)> = self
             .extra
-            .iter()
-            .filter_map(|(id, e)| {
-                let def = self.package_def(&e.current_package?)?;
-                CHARGE_PACKAGES.contains(&def.ty).then_some((*id, def))
+            .packaged_actors()
+            .filter_map(|(id, package)| {
+                let def = self.package_def(&package)?;
+                CHARGE_PACKAGES.contains(&def.ty).then_some((id, def))
             })
             .filter_map(|(id, def)| self.package_target(id, def).map(|t| (id, t)))
             .filter(|(id, charge)| id != charge)

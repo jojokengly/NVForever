@@ -206,6 +206,13 @@ fn medium_resolve(in: FullscreenVertexOutput) -> ResolveOutput {
     let tiles = (size + vec2<u32>(side - 1u)) / vec2<u32>(side);
     let texel = vec2<u32>(in.position.xy);
     let tile = texel / vec2<u32>(side);
+    let own_d = textureLoad(trace_distance, vec2<i32>(tile), 0).r;
+    if own_d < -1.5 {
+        // Tile was Hi-Z occluded in `medium_trace_tiles_refined`; bypass reconstruction and
+        // mark temporal history invalid (`aux.y = -1.0`) for instant disocclusion wake-up.
+        let empty = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+        return ResolveOutput(empty, empty, vec2<f32>(-1.0, -1.0));
+    }
     let phase = u32(resolve.grid.z);
     let fresh = all(texel == side * tile + medium_corner(tile, size, phase, side));
     let own = textureLoad(trace_light, vec2<i32>(tile), 0);
@@ -220,7 +227,7 @@ fn medium_resolve(in: FullscreenVertexOutput) -> ResolveOutput {
     var rays = array<vec4<f32>, 9>(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0));
     var ray_w = array<f32, 9>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
     var ray_count = 0u;
-    var near_d = textureLoad(trace_distance, vec2<i32>(tile), 0).r;
+    var near_d = own_d;
     let own_cast = vec2<i32>(side * tile + medium_corner(tile, size, phase, side));
     var near_sq = dot(vec2<f32>(own_cast - vec2<i32>(texel)), vec2<f32>(own_cast - vec2<i32>(texel)));
     let last = vec2<i32>(tiles) - 1;
@@ -228,6 +235,15 @@ fn medium_resolve(in: FullscreenVertexOutput) -> ResolveOutput {
         for (var dx = -1; dx <= 1; dx++) {
             let at = vec2<i32>(tile) + vec2<i32>(dx, dy);
             let t = clamp(at, vec2<i32>(0), last);
+            let td = textureLoad(trace_distance, t, 0).r;
+            if td < -1.5 {
+                // Neighbor tile was Hi-Z occluded (`OCCLUDED_DISTANCE = -2.0`):
+                // exclude it from min/max clamp box, weighted fill, and parallax distance.
+                rays[ray_count] = vec4<f32>(0.0);
+                ray_w[ray_count] = 0.0;
+                ray_count += 1u;
+                continue;
+            }
             let s = textureLoad(trace_light, t, 0);
             lo = min(lo, s);
             hi = max(hi, s);
@@ -240,7 +256,7 @@ fn medium_resolve(in: FullscreenVertexOutput) -> ResolveOutput {
             ray_count += 1u;
             if sq < near_sq {
                 near_sq = sq;
-                near_d = textureLoad(trace_distance, t, 0).r;
+                near_d = td;
             }
         }
     }
@@ -283,46 +299,67 @@ fn medium_resolve(in: FullscreenVertexOutput) -> ResolveOutput {
     var moved = 0.0;
     var motion = 0.0;
     if valid {
-        var h = textureSampleLevel(history_light, history_sampler, prev_uv, 0.0);
         let at = min(vec2<i32>(prev_uv * fsize), vec2<i32>(size) - 1);
-        let a = textureLoad(history_aux, at, 0).rg;
-        motion = length((prev_uv - uv) * fsize);
-        let fraction = fract(prev_uv * fsize - 0.5);
-        if resolve.clamp_mode.z >= 1.0 && motion > 0.02 {
-            h = medium_history_cubic(prev_uv, fsize, fraction, h, lo, hi);
-        }
-        // The rays' spread from the deviations (no cancellation: nine equal rays give a band of
-        // no width, to rounding), under the mean's weights: the band is not one over a tile.
-        var spread = vec4<f32>(0.0);
-        for (var i = 0u; i < 9u; i++) {
-            let d = rays[i] - mean;
-            spread += ray_w[i] * d * d;
-        }
-        let sd = sqrt(spread / weight_sum);
-        let ramp = smoothstep(resolve.params.y, resolve.params.z, motion);
-        hist = medium_clip(h, lo, hi, mean, sd, ramp, resolve.clamp_mode);
-        moved = length(hist - h);
-        // Last frame's distance in this frame's camera's terms: the point on
-        // the history texel's own ray (last frame's camera) at its distance, moved by the
-        // camera's displacement, measured from here. Clamped to empty sky, it is empty again.
-        hist_d = medium_carried_distance(resolve.prev_world_from_clip, (vec2<f32>(at) + 0.5) / fsize, a.x, resolve.delta.xyz);
-        if hist.a >= EMPTY_T {
-            hist_d = -1.0;
-        }
-        // The nearest texel's count, as the distance (the least count of the bilinear
-        // taps spread low counts in a turn and raised the grain; design document, known limits).
-        let packed = max(a.y, 0.0);
-        hist_count = floor(packed / AGE_SPAN);
-        hist_age = packed - hist_count * AGE_SPAN;
-        if resolve.clamp_mode.z >= 2.0 && motion > 0.02 {
-            // The sum of squared bilinear weights is one at a texel centre, half on an edge
-            // midpoint and a quarter between four centres. Limit the number of independent
-            // casts we credit to the transported value. As the view stops, new exact casts
-            // increase that count again through the normal running mean.
-            let energy = vec2<f32>(1.0) - 2.0 * fraction * (vec2<f32>(1.0) - fraction);
-            let loss = 1.0 - energy.x * energy.y;
-            let support = max(2.0, floor(1.0 / max(loss, 1.0 / COUNT_CAP)));
-            hist_count = min(hist_count, support);
+        let bi0 = clamp(vec2<i32>(floor(prev_uv * fsize - 0.5)), vec2<i32>(0), vec2<i32>(size) - 1);
+        let bi1 = min(bi0 + vec2<i32>(1), vec2<i32>(size) - 1);
+        let a00 = textureLoad(history_aux, bi0, 0).rg;
+        let a10 = textureLoad(history_aux, vec2<i32>(bi1.x, bi0.y), 0).rg;
+        let a01 = textureLoad(history_aux, vec2<i32>(bi0.x, bi1.y), 0).rg;
+        let a11 = textureLoad(history_aux, bi1, 0).rg;
+        let ax0 = select(a00, a10, at.x == bi1.x);
+        let ax1 = select(a01, a11, at.x == bi1.x);
+        let a = select(ax0, ax1, at.y == bi1.y);
+        let hist_occluded = a00.y < 0.0 || a10.y < 0.0 || a01.y < 0.0 || a11.y < 0.0;
+        if hist_occluded {
+            valid = false;
+        } else {
+            var h = textureSampleLevel(history_light, history_sampler, prev_uv, 0.0);
+            motion = length((prev_uv - uv) * fsize);
+            let fraction = fract(prev_uv * fsize - 0.5);
+            if resolve.clamp_mode.z >= 1.0 && motion > 0.02 {
+                h = medium_history_cubic(prev_uv, fsize, fraction, h, lo, hi);
+            }
+            let ramp = smoothstep(resolve.params.y, resolve.params.z, motion);
+            let clamp_id = u32(resolve.clamp_mode.x);
+            if clamp_id == 2u || (clamp_id == 3u && ramp <= 0.0) {
+                hist = h;
+            } else {
+                var sd = vec4<f32>(0.0);
+                if clamp_id == 1u || clamp_id == 3u {
+                    // The rays' spread from the deviations (no cancellation: nine equal rays give a band of
+                    // no width, to rounding), under the mean's weights: the band is not one over a tile.
+                    var spread = vec4<f32>(0.0);
+                    for (var i = 0u; i < 9u; i++) {
+                        let d = rays[i] - mean;
+                        spread += ray_w[i] * d * d;
+                    }
+                    sd = sqrt(spread / weight_sum);
+                }
+                hist = medium_clip(h, lo, hi, mean, sd, ramp, resolve.clamp_mode);
+            }
+            moved = length(hist - h);
+            // Last frame's distance in this frame's camera's terms: the point on
+            // the history texel's own ray (last frame's camera) at its distance, moved by the
+            // camera's displacement, measured from here. Clamped to empty sky, it is empty again.
+            hist_d = medium_carried_distance(resolve.prev_world_from_clip, (vec2<f32>(at) + 0.5) / fsize, a.x, resolve.delta.xyz);
+            if hist.a >= EMPTY_T {
+                hist_d = -1.0;
+            }
+            // The nearest texel's count, as the distance (the least count of the bilinear
+            // taps spread low counts in a turn and raised the grain; design document, known limits).
+            let packed = max(a.y, 0.0);
+            hist_count = floor(packed / AGE_SPAN);
+            hist_age = packed - hist_count * AGE_SPAN;
+            if resolve.clamp_mode.z >= 2.0 && motion > 0.02 {
+                // The sum of squared bilinear weights is one at a texel centre, half on an edge
+                // midpoint and a quarter between four centres. Limit the number of independent
+                // casts we credit to the transported value. As the view stops, new exact casts
+                // increase that count again through the normal running mean.
+                let energy = vec2<f32>(1.0) - 2.0 * fraction * (vec2<f32>(1.0) - fraction);
+                let loss = 1.0 - energy.x * energy.y;
+                let support = max(2.0, floor(1.0 / max(loss, 1.0 / COUNT_CAP)));
+                hist_count = min(hist_count, support);
+            }
         }
     }
 

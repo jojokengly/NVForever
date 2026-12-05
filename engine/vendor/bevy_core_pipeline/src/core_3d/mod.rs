@@ -32,7 +32,7 @@ pub const DEPTH_PREPASS_TEXTURE_SUPPORTED: bool = true;
 
 use core::ops::Range;
 
-use bevy_camera::{Camera, Camera3d, Camera3dDepthLoadOp};
+use bevy_camera::{Camera, Camera3d, Camera3dDepthLoadOp, NormalizedRenderTarget};
 use bevy_diagnostic::FrameCount;
 use bevy_render::{
     batching::gpu_preprocessing::{GpuPreprocessingMode, GpuPreprocessingSupport},
@@ -193,18 +193,23 @@ pub struct Opaque3d {
 ///
 /// A batch set is a set of batches that can be multi-drawn together, if
 /// multi-draw is in use.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct Opaque3dBatchSetKey {
-    /// The identifier of the render pipeline.
-    pub pipeline: CachedRenderPipelineId,
-
     /// The function used to draw.
     pub draw_function: DrawFunctionId,
+
+    /// Identifies the material allocator/layout group so slabs from different
+    /// material types with overlapping `material_bind_group_index` stay
+    /// partitioned when sorting slab-major.
+    pub material_layout_group: u32,
 
     /// The ID of a bind group specific to the material instance.
     ///
     /// In the case of PBR, this is the `MaterialBindGroupIndex`.
     pub material_bind_group_index: Option<u32>,
+
+    /// The identifier of the render pipeline.
+    pub pipeline: CachedRenderPipelineId,
 
     /// The IDs of the slabs of GPU memory in the mesh allocator that contain
     /// the mesh data.
@@ -217,6 +222,46 @@ pub struct Opaque3dBatchSetKey {
     /// Index of the slab that the lightmap resides in, if a lightmap is
     /// present.
     pub lightmap_slab: Option<NonMaxU32>,
+}
+
+impl Ord for Opaque3dBatchSetKey {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+        // Keep `@group(3)` slab `(layout_group & 0x3fff_ffff, bind_group_index)`
+        // contiguous above `@group(2)`/`@group(4)` `hier_bits` (`layout_group >> 30`)
+        // and mesh slabs so switching between skinned/unskinned/blend draws on the
+        // same bindless material slab never allows another material type to evict
+        // `@group(3)` and trigger redundant `wgpu_core` bind-group re-validation.
+        (
+            self.draw_function,
+            self.material_layout_group & 0x3fff_ffff,
+            self.material_bind_group_index,
+            self.material_layout_group >> 30,
+            self.slabs.metadata_slab_id,
+            self.slabs.morph_target_slab_id,
+            self.lightmap_slab,
+            self.pipeline,
+            self.slabs.vertex_slab_id,
+            self.slabs.index_slab_id,
+        )
+            .cmp(&(
+                other.draw_function,
+                other.material_layout_group & 0x3fff_ffff,
+                other.material_bind_group_index,
+                other.material_layout_group >> 30,
+                other.slabs.metadata_slab_id,
+                other.slabs.morph_target_slab_id,
+                other.lightmap_slab,
+                other.pipeline,
+                other.slabs.vertex_slab_id,
+                other.slabs.index_slab_id,
+            ))
+    }
+}
+
+impl PartialOrd for Opaque3dBatchSetKey {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 impl PhaseItemBatchSetKey for Opaque3dBatchSetKey {
@@ -238,6 +283,8 @@ pub struct Opaque3dBinKey {
 }
 
 impl PhaseItem for Opaque3d {
+    const PHASE_SLOT: Option<usize> = Some(0);
+
     #[inline]
     fn entity(&self) -> Entity {
         self.representative_entity.0
@@ -269,6 +316,18 @@ impl PhaseItem for Opaque3d {
 
     fn batch_range_and_extra_index_mut(&mut self) -> (&mut Range<u32>, &mut PhaseItemExtraIndex) {
         (&mut self.batch_range, &mut self.extra_index)
+    }
+
+    #[inline]
+    fn cached_material_bind_group(
+        &self,
+    ) -> Option<(u32, bevy_render::material_bind_groups::MaterialBindGroupIndex)> {
+        let group = self.batch_set_key.material_layout_group & 0x3fff_ffff;
+        let idx = self.batch_set_key.material_bind_group_index?;
+        (group != 0).then_some((
+            group,
+            bevy_render::material_bind_groups::MaterialBindGroupIndex(idx),
+        ))
     }
 }
 
@@ -315,6 +374,8 @@ pub struct AlphaMask3d {
 }
 
 impl PhaseItem for AlphaMask3d {
+    const PHASE_SLOT: Option<usize> = Some(1);
+
     #[inline]
     fn entity(&self) -> Entity {
         self.representative_entity.0
@@ -347,6 +408,18 @@ impl PhaseItem for AlphaMask3d {
     #[inline]
     fn batch_range_and_extra_index_mut(&mut self) -> (&mut Range<u32>, &mut PhaseItemExtraIndex) {
         (&mut self.batch_range, &mut self.extra_index)
+    }
+
+    #[inline]
+    fn cached_material_bind_group(
+        &self,
+    ) -> Option<(u32, bevy_render::material_bind_groups::MaterialBindGroupIndex)> {
+        let group = self.batch_set_key.material_layout_group & 0x3fff_ffff;
+        let idx = self.batch_set_key.material_bind_group_index?;
+        (group != 0).then_some((
+            group,
+            bevy_render::material_bind_groups::MaterialBindGroupIndex(idx),
+        ))
     }
 }
 
@@ -393,6 +466,8 @@ pub struct Transparent3d {
 }
 
 impl PhaseItem for Transparent3d {
+    const PHASE_SLOT: Option<usize> = Some(2);
+
     #[inline]
     fn entity(&self) -> Entity {
         self.entity.0
@@ -439,7 +514,7 @@ impl SortedPhaseItem for Transparent3d {
 
     #[inline]
     fn sort(items: &mut IndexMap<(Entity, MainEntity), Transparent3d, EntityHash>) {
-        items.sort_by_key(|_, item| item.sort_key());
+        items.sort_by_key(|_, item| (item.sort_key(), item.draw_function, item.pipeline));
     }
 
     fn recalculate_sort_keys(
@@ -675,8 +750,11 @@ pub fn prepare_core_3d_depth_textures(
         &Camera3d,
         &Msaa,
     )>,
+    mut render_target_usage: Local<HashMap<Option<NormalizedRenderTarget>, TextureUsages>>,
+    mut textures: Local<HashMap<(Option<NormalizedRenderTarget>, Msaa), CachedTexture>>,
 ) {
-    let mut render_target_usage = <HashMap<_, _>>::default();
+    render_target_usage.clear();
+    textures.clear();
     for (_, camera, depth_prepass, camera_3d, _msaa) in &views_3d {
         // Default usage required to write to the depth texture
         let mut usage: TextureUsages = camera_3d.depth_texture_usages.into();
@@ -690,17 +768,16 @@ pub fn prepare_core_3d_depth_textures(
             .or_insert_with(|| usage);
     }
 
-    let mut textures = <HashMap<_, _>>::default();
     for (entity, camera, _, camera_3d, msaa) in &views_3d {
         let Some(physical_target_size) = camera.physical_target_size else {
             continue;
         };
 
         let cached_texture = textures
-            .entry((camera.target.clone(), msaa))
+            .entry((camera.target.clone(), *msaa))
             .or_insert_with(|| {
                 let usage = *render_target_usage
-                    .get(&camera.target.clone())
+                    .get(&camera.target)
                     .expect("The depth texture usage should already exist for this target");
 
                 let descriptor = TextureDescriptor {
@@ -728,6 +805,8 @@ pub fn prepare_core_3d_depth_textures(
             None,
         ));
     }
+    render_target_usage.clear();
+    textures.clear();
 }
 
 /// Sets the `TEXTURE_BINDING` flag on the depth texture if necessary for
@@ -764,6 +843,29 @@ pub fn check_msaa(mut deferred_views: Query<&mut Msaa, (With<Camera>, With<Defer
     }
 }
 
+#[derive(Default)]
+pub struct PrepassTextureScratch {
+    depth_textures1: HashMap<Option<NormalizedRenderTarget>, CachedTexture>,
+    depth_textures2: HashMap<Option<NormalizedRenderTarget>, CachedTexture>,
+    normal_textures: HashMap<Option<NormalizedRenderTarget>, CachedTexture>,
+    deferred_textures1: HashMap<Option<NormalizedRenderTarget>, CachedTexture>,
+    deferred_textures2: HashMap<Option<NormalizedRenderTarget>, CachedTexture>,
+    deferred_lighting_id_textures: HashMap<Option<NormalizedRenderTarget>, CachedTexture>,
+    motion_vectors_textures: HashMap<Option<NormalizedRenderTarget>, CachedTexture>,
+}
+
+impl PrepassTextureScratch {
+    fn clear(&mut self) {
+        self.depth_textures1.clear();
+        self.depth_textures2.clear();
+        self.normal_textures.clear();
+        self.deferred_textures1.clear();
+        self.deferred_textures2.clear();
+        self.deferred_lighting_id_textures.clear();
+        self.motion_vectors_textures.clear();
+    }
+}
+
 // Prepares the textures used by the prepass
 pub fn prepare_prepass_textures(
     mut commands: Commands,
@@ -787,19 +889,23 @@ pub fn prepare_prepass_textures(
         Has<DepthPrepassDoubleBuffer>,
         Has<DeferredPrepassDoubleBuffer>,
     )>,
+    mut scratch: Local<PrepassTextureScratch>,
 ) {
     let motion_vector_storage_binding = render_adapter
         .get_texture_format_features(MOTION_VECTOR_PREPASS_FORMAT)
         .allowed_usages
         .contains(TextureUsages::STORAGE_BINDING);
 
-    let mut depth_textures1 = <HashMap<_, _>>::default();
-    let mut depth_textures2 = <HashMap<_, _>>::default();
-    let mut normal_textures = <HashMap<_, _>>::default();
-    let mut deferred_textures1: HashMap<_, _> = <HashMap<_, _>>::default();
-    let mut deferred_textures2: HashMap<_, _> = <HashMap<_, _>>::default();
-    let mut deferred_lighting_id_textures = <HashMap<_, _>>::default();
-    let mut motion_vectors_textures = <HashMap<_, _>>::default();
+    scratch.clear();
+    let PrepassTextureScratch {
+        depth_textures1,
+        depth_textures2,
+        normal_textures,
+        deferred_textures1,
+        deferred_textures2,
+        deferred_lighting_id_textures,
+        motion_vectors_textures,
+    } = &mut *scratch;
     for (
         entity,
         camera,
@@ -1008,6 +1114,7 @@ pub fn prepare_prepass_textures(
             size,
         });
     }
+    scratch.clear();
 }
 
 fn package_double_buffered_texture(
@@ -1050,5 +1157,98 @@ fn package_double_buffered_depth_texture(
         }
         (Some(t1), Some(t2)) => Some(DepthStencilAttachment::new(t2, Some(t1), Some(0.0), None)),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod batch_set_key_tests {
+    use super::*;
+    use bevy_render::mesh::allocator::MeshSlabId;
+
+    fn slab(id: u32) -> MeshSlabId {
+        let mut s = MeshSlabId::default();
+        s.id = NonMaxU32::new(id).unwrap();
+        s
+    }
+
+    fn key(layout_group: u32, mat_group: Option<u32>, meta: u32, pipeline: usize) -> Opaque3dBatchSetKey {
+        Opaque3dBatchSetKey {
+            draw_function: DrawFunctionId(1),
+            material_layout_group: layout_group,
+            material_bind_group_index: mat_group,
+            pipeline: CachedRenderPipelineId::new(pipeline),
+            slabs: MeshSlabs {
+                vertex_slab_id: slab(0),
+                index_slab_id: Some(slab(1)),
+                metadata_slab_id: Some(slab(meta)),
+                morph_target_slab_id: None,
+            },
+            lightmap_slab: None,
+        }
+    }
+
+    #[test]
+    fn opaque_batch_set_key_groups_metadata_slab_above_pipeline() {
+        let mut keys = [
+            key(1, Some(0), 2, 1),
+            key(1, Some(0), 1, 9),
+            key(1, Some(0), 2, 3),
+            key(1, Some(0), 1, 2),
+        ];
+        keys.sort();
+        let meta_order: Vec<u32> = keys
+            .iter()
+            .map(|k| k.slabs.metadata_slab_id.unwrap().id.get())
+            .collect();
+        assert_eq!(meta_order, vec![1, 1, 2, 2]);
+        assert_eq!(keys[0].pipeline.id(), 2);
+        assert_eq!(keys[1].pipeline.id(), 9);
+        assert_eq!(keys[2].pipeline.id(), 1);
+        assert_eq!(keys[3].pipeline.id(), 3);
+        for a in &keys {
+            for b in &keys {
+                assert_eq!(a == b, a.cmp(b) == core::cmp::Ordering::Equal);
+            }
+        }
+    }
+
+    #[test]
+    fn opaque_batch_set_key_groups_slab_above_hier_bits() {
+        let h0 = 0u32 << 30;
+        let h1 = 1u32 << 30;
+        let h2 = 2u32 << 30;
+        let mut keys = [
+            key(h0 | 2, Some(0), 1, 1),
+            key(h2 | 1, Some(0), 1, 2),
+            key(h1 | 1, Some(0), 1, 3),
+            key(h0 | 1, Some(0), 1, 4),
+            key(h0 | 1, Some(1), 1, 5),
+        ];
+        keys.sort();
+        let order: Vec<(u32, Option<u32>, u32)> = keys
+            .iter()
+            .map(|k| {
+                (
+                    k.material_layout_group & 0x3fff_ffff,
+                    k.material_bind_group_index,
+                    k.material_layout_group >> 30,
+                )
+            })
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                (1, Some(0), 0),
+                (1, Some(0), 1),
+                (1, Some(0), 2),
+                (1, Some(1), 0),
+                (2, Some(0), 0),
+            ]
+        );
+        for a in &keys {
+            for b in &keys {
+                assert_eq!(a == b, a.cmp(b) == core::cmp::Ordering::Equal);
+            }
+        }
     }
 }

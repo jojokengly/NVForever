@@ -208,6 +208,9 @@ pub struct TerrainCache {
     /// 4 × 4 near's quadrant levels (#2676, `crate::terrain_lod`); `None` unless the run
     /// chose it (made when its first cell spawns).
     pub lod: Option<crate::terrain_lod::TerrainLod>,
+    /// Whether the grass-fire burn map currently holds any burned/burning patch
+    /// (`crate::grass::burn_map_active`); seeds newly built folded materials.
+    burn_active: bool,
 }
 
 impl TerrainCache {
@@ -290,7 +293,8 @@ const SURFACE_BAKE_SHADER: Handle<Shader> = uuid_handle!("6da97f8c-732c-4697-b34
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone, Default)]
 #[data(50, TerrainLayersUniform, binding_array(101))]
 #[cfg_attr(any(target_os = "macos", target_os = "ios"), bindless(index_table(range(50..71), binding(100))))]
-#[cfg_attr(not(any(target_os = "macos", target_os = "ios")), bindless(limit(512), index_table(range(50..71), binding(100))))]
+#[cfg_attr(target_os = "android", bindless(limit(2048), index_table(range(50..71), binding(100))))]
+#[cfg_attr(not(any(target_os = "macos", target_os = "ios", target_os = "android")), bindless(limit(16384), index_table(range(50..71), binding(100))))]
 #[bind_group_data(TerrainLayersKey)]
 pub struct TerrainLayers {
     /// [design] Dedicated unlit surface capture of a folded base, terrain_surface.rs
@@ -323,6 +327,13 @@ pub struct TerrainLayers {
     /// diffuse's alpha (module notes, "Heights from
     /// a diffuse's alpha"); none while the switch is off ([`sync_alpha_heights`]).
     pub alpha_heights: u32,
+    /// Bit `k` (`0..6`) set when layer `k`'s normal map is a two-component format
+    /// (`Bc5RgUnorm` or `Rg8Unorm`), packed into `counts.y` at [`TWO_COMP_NORMAL_BITS_SHIFT`].
+    pub two_comp_normals: u32,
+    /// Whether any grass-fire burn patch is currently active ([`crate::grass::burn_map_active`]);
+    /// gates `TerrainLayersUniform.counts.z` so `terrain.wesl` skips bindless `GrassBurn` loads
+    /// while zero fires exist.
+    pub burn_active: bool,
     #[texture(51)]
     pub diffuse0: Option<Handle<Image>>,
     #[texture(52)]
@@ -469,6 +480,9 @@ pub struct TerrainLayersUniform {
 /// Where the height-map bits start in `counts.y` ([`TerrainLayersUniform`]).
 pub const HEIGHT_BITS_SHIFT: u32 = 8;
 
+/// Where the per-layer two-component normal-map bits start in `counts.y` ([`TerrainLayersUniform`]).
+pub const TWO_COMP_NORMAL_BITS_SHIFT: u32 = 16;
+
 /// The most layers of the terrain parallax march's linear search, on a surface seen edge-on
 /// (one straight down), before the relief search ([`PARALLAX_RELIEF_STEPS`]) [design, #3322
 /// round 2: Bevy's default count. At 8, at the ground pack's depth 0.08 and a view 20 degrees
@@ -587,16 +601,17 @@ pub const FEATURE_PARALLAX: u32 = 4;
 impl From<&TerrainLayers> for TerrainLayersUniform {
     fn from(l: &TerrainLayers) -> Self {
         let normals = [&l.normal0, &l.normal1, &l.normal2, &l.normal3, &l.normal4, &l.normal5];
-        let bits = normals.iter().enumerate().filter(|(_, n)| n.is_some()).fold(0u32, |b, (i, _)| b | 1 << i);
+        let normal_bits = normals.iter().enumerate().filter(|(_, n)| n.is_some()).fold(0u32, |b, (i, _)| b | 1 << i);
         let most = if l.tile > 0.0 { FOLDED_LAYERS } else { FOLDED_LAYERS_WITH_UV };
         let key = TerrainLayersKey::from(l);
         let features = if l.height_blend { FEATURE_HEIGHT_BLEND } else { 0 } | if key.anti_tiling { FEATURE_ANTI_TILING } else { 0 } | if key.parallax { FEATURE_PARALLAX } else { 0 };
         let repeat = if nvf_assets::terrain_sampling::repeat_valid(l.texture_repeat) { l.texture_repeat } else { 0.0 };
-        let bits = bits | l.height_bits() << HEIGHT_BITS_SHIFT;
+        let two_comp = (l.two_comp_normals & normal_bits) << TWO_COMP_NORMAL_BITS_SHIFT;
+        let bits = normal_bits | l.height_bits() << HEIGHT_BITS_SHIFT | two_comp;
         let parallax = Vec4::new(l.parallax_scale(), PARALLAX_LAYERS, PARALLAX_FADE.0, PARALLAX_FADE.1);
         let d = l.layer_depths();
         TerrainLayersUniform {
-            counts: UVec4::new(l.count.min(most as u32), bits, u32::from(l.burn.is_some()), features),
+            counts: UVec4::new(l.count.min(most as u32), bits, u32::from(l.burn.is_some() && l.burn_active), features),
             tile: Vec4::new(l.tile.max(0.0), repeat, 0.0, 0.0),
             height: height_blend_params().uniform(),
             parallax,
@@ -712,8 +727,38 @@ impl Plugin for TerrainPlugin {
 fn add_switch_systems(app: &mut App) {
     app.init_resource::<ParallaxEdits>()
         .init_resource::<AlphaHeightSync>()
-        .add_systems(PostUpdate, (sync_height_blend, (sync_anti_tiling, sync_parallax, alpha_heights_system()).chain()).before(bevy::asset::AssetEventSystems))
+        .add_systems(PostUpdate, (sync_height_blend, (sync_anti_tiling, sync_parallax, alpha_heights_system()).chain(), sync_terrain_burn).before(bevy::asset::AssetEventSystems))
         .add_systems(Last, (|mut edits: ResMut<ParallaxEdits>| edits.0.clear(), release_terrain_materials));
+}
+
+/// Sync `TerrainLayers::burn_active` across folded terrain materials only when
+/// [`crate::grass::burn_map_active`] flips (or new folded materials appear), so
+/// `terrain.wesl` skips its 4 bindless `GrassBurn` texture loads while zero fires exist.
+pub fn sync_terrain_burn(
+    fires: Option<Res<nvf_play::grass_fire::GrassFires>>,
+    mut materials: ResMut<Assets<TerrainMaterial>>,
+    mut cache: Option<ResMut<TerrainCache>>,
+    mut last: Local<Option<(bool, usize)>>,
+) {
+    let want = crate::grass::burn_map_active(fires.as_deref());
+    let count = materials.len();
+    if *last == Some((want, count)) {
+        return;
+    }
+    *last = Some((want, count));
+    if let Some(cache) = cache.as_deref_mut() {
+        cache.burn_active = want;
+    }
+    let stale: Vec<AssetId<TerrainMaterial>> = materials
+        .iter()
+        .filter(|(_, m)| m.extension.burn.is_some() && m.extension.burn_active != want)
+        .map(|(id, _)| id)
+        .collect();
+    for id in stale {
+        if let Some(mut m) = materials.get_mut(id) {
+            m.extension.burn_active = want;
+        }
+    }
 }
 
 /// The folded materials [`sync_parallax`] edited this frame, one count per edit. The mesh
@@ -1308,9 +1353,21 @@ impl TerrainCtx<'_, '_, '_> {
         let alphas: Vec<Option<HeightMap>> = layers.iter().take(FOLDED_LAYERS).map(|l| self.alpha_height(l)).collect();
         let base_alpha = tex.as_deref().and_then(|t| self.alpha_height(t));
         let mut textures = Vec::with_capacity(layers.len());
-        for l in layers {
+        let mut two_comp_normals = 0u32;
+        for (k, l) in layers.iter().enumerate() {
             let diffuse = self.image(l, true)?;
             let normal = self.tm.cache.normals.get(l).cloned().and_then(|n| self.normal(&n));
+            if k < FOLDED_LAYERS
+                && normal.as_ref().and_then(|h| self.assets.images.get(h)).is_some_and(|img| {
+                    matches!(
+                        img.texture_descriptor.format,
+                        bevy::render::render_resource::TextureFormat::Bc5RgUnorm
+                            | bevy::render::render_resource::TextureFormat::Rg8Unorm
+                    )
+                })
+            {
+                two_comp_normals |= 1u32 << k;
+            }
             textures.push((diffuse, normal));
         }
         let mut textures = textures.into_iter();
@@ -1345,8 +1402,9 @@ impl TerrainCtx<'_, '_, '_> {
         let anti_tiling = anti_tiling_wanted(self.tm.graphics.as_deref());
         let texture_repeat = self.tm.settings.tile;
         let parallax = parallax_wanted(self.tm.graphics.as_deref());
+        let burn_active = self.tm.cache.burn_active;
         let extension = TerrainLayers {
-            count: layers.len() as u32, tile, height_blend, anti_tiling, texture_repeat, parallax, parallax_depths, base_depth, alpha_heights,
+            count: layers.len() as u32, tile, height_blend, anti_tiling, texture_repeat, parallax, parallax_depths, base_depth, alpha_heights, two_comp_normals, burn_active,
             diffuse0, normal0, diffuse1, normal1, diffuse2, normal2, diffuse3, normal3, diffuse4, normal4, diffuse5, normal5, burn,
             height0, height1, height2, height3, height4, height5, height_base, ..default()
         };
@@ -1447,6 +1505,13 @@ fn srgb_to_linear(c: u8) -> f32 {
     }
 }
 
+/// 256-entry lookup table for [`srgb_to_linear`], bit-identical for every `u8` with zero
+/// `powf(2.4)` calls per terrain vertex.
+fn srgb_to_linear_lut() -> &'static [f32; 256] {
+    static LUT: OnceLock<[f32; 256]> = OnceLock::new();
+    LUT.get_or_init(|| std::array::from_fn(|b| srgb_to_linear(b as u8)))
+}
+
 /// Sign (w) of the terrain's vertex tangents: the one Bevy's tangent generator gives a mesh
 /// whose texture coordinates grow with x and y (checked in the tests), so the normal maps
 /// are read in the same frame as on NIF shapes. With `flip_normal_map_y`, red tilts the
@@ -1503,84 +1568,204 @@ fn drawn_sub(surface: &Surface, draw: QuadrantDraw) -> usize {
     surface.sub() / surface.draw_step(draw)
 }
 
+/// Shared vertex attributes and precomputed [`Aabb`] of one drawn terrain quadrant,
+/// computed once per quadrant so folded, overflow, and lazy fallback meshes never repeat
+/// vertex/normal/tangent/UV/colour generation or Main-thread `MeshAabb::get_aabb` scans.
+struct SharedQuadGrid {
+    qs: usize,
+    pos: Vec<[f32; 3]>,
+    nor: Vec<[f32; 3]>,
+    uv: Vec<[f32; 2]>,
+    tan: Vec<[f32; 4]>,
+    rgb: Vec<[f32; 3]>,
+    aabb: bevy::camera::primitives::Aabb,
+}
+
+impl SharedQuadGrid {
+    fn build(land: &Land, surface: &Surface, q: u8, draw: QuadrantDraw, cell_origin: Vec2, tile: f32) -> Self {
+        let (sub, side) = (surface.sub(), surface.side());
+        let grid = surface.drawn_quadrant(q, draw);
+        let qs = grid.side;
+        let n = qs * qs;
+        let (mut pos, mut nor, mut uv, mut rgb) = (
+            Vec::with_capacity(n),
+            Vec::with_capacity(n),
+            Vec::with_capacity(n),
+            Vec::with_capacity(n),
+        );
+        let mut tan = Vec::with_capacity(n);
+        let lut = srgb_to_linear_lut();
+        // Smoothed: the vertex colours in linear light at the LAND vertices, interpolated below.
+        let linear: Option<Vec<[f32; 3]>> = if sub > 1 {
+            land.colors
+                .as_ref()
+                .map(|v| v.iter().map(|c| [lut[c[0] as usize], lut[c[1] as usize], lut[c[2] as usize]]).collect())
+        } else {
+            None
+        };
+        let mut min = bevy::math::Vec3A::splat(f32::MAX);
+        let mut max = bevy::math::Vec3A::splat(f32::MIN);
+        for r in 0..qs {
+            for c in 0..qs {
+                let (gr, gc) = grid.surface_vertex(r, c);
+                let i = gr * side + gc;
+                let v = r * qs + c;
+                let p = grid.positions[v];
+                let pa = bevy::math::Vec3A::from_array(p);
+                min = min.min(pa);
+                max = max.max(pa);
+                let (x, y) = (p[0], p[1]);
+                pos.push(p);
+                let normal = match &grid.normals {
+                    Some(nm) => Vec3::from_array(nm[v]).normalize_or(Vec3::Z),
+                    // As stored the surface is the LAND grid: vertex i is LAND vertex i.
+                    None => land
+                        .normals
+                        .as_ref()
+                        .map(|v| Vec3::new(v[i][0] as f32, v[i][1] as f32, v[i][2] as f32).normalize_or(Vec3::Z))
+                        .unwrap_or(Vec3::Z),
+                };
+                nor.push(normal.to_array());
+                // East (the direction of +u) laid into the surface.
+                let east = (Vec3::X - normal * normal.x).normalize_or(Vec3::X);
+                tan.push([east.x, east.y, east.z, TANGENT_SIGN]);
+                let (wx, wy) = (cell_origin.x + x, cell_origin.y + y);
+                uv.push([wx / tile, wy / tile]);
+                let colour = match &linear {
+                    Some(lin) => stored_weights(gr, gc, sub, SIDE).iter().fold([0.0; 3], |acc, &(k, w)| {
+                        [acc[0] + w * lin[k][0], acc[1] + w * lin[k][1], acc[2] + w * lin[k][2]]
+                    }),
+                    None => land
+                        .colors
+                        .as_ref()
+                        .map_or([1.0; 3], |v| {
+                            let b = v[i];
+                            [lut[b[0] as usize], lut[b[1] as usize], lut[b[2] as usize]]
+                        }),
+                };
+                rgb.push(colour);
+            }
+        }
+        let aabb = if n > 0 {
+            bevy::camera::primitives::Aabb::from_min_max(Vec3::from(min), Vec3::from(max))
+        } else {
+            bevy::camera::primitives::Aabb::default()
+        };
+        Self { qs, pos, nor, uv, tan, rgb, aabb }
+    }
+
+    fn build_indices(&self, alpha: Option<&[f32]>) -> Vec<u32> {
+        let qs = self.qs;
+        let mut idx = Vec::with_capacity((qs - 1) * (qs - 1) * 6);
+        // A layer keeps only the triangles it paints: one whose three corners have opacity 0
+        // blends to exactly what lies under it (its alpha is 0 across the triangle), so it
+        // is left out [engineering choice: the same picture; most layers paint patches, and
+        // drawing them over whole quadrants cost about a millisecond of blended terrain a
+        // frame outdoors at 1440p, docs/design/frame-rate-audit.md, terrain texture layers,
+        // #1886].
+        let paints = |t: [u32; 3]| alpha.is_none_or(|a| t.iter().any(|&v| a[v as usize] > 0.0));
+        for r in 0..qs - 1 {
+            for c in 0..qs - 1 {
+                let i = (r * qs + c) as u32;
+                let (e, nn, ne) = (i + 1, i + qs as u32, i + qs as u32 + 1);
+                // Counter-clockwise seen from above (+z), as the collision's triangles
+                // (`Surface::triangles`).
+                for t in [[i, e, ne], [i, ne, nn]] {
+                    if paints(t) {
+                        idx.extend_from_slice(&t);
+                    }
+                }
+            }
+        }
+        idx
+    }
+
+    fn build_mesh(&self, alpha: Option<&[f32]>) -> Option<(Mesh, bevy::camera::primitives::Aabb)> {
+        let idx = self.build_indices(alpha);
+        if idx.is_empty() {
+            return None;
+        }
+        let col: Vec<[f32; 4]> = match alpha {
+            Some(a) => self.rgb.iter().zip(a.iter()).map(|(c, &al)| [c[0], c[1], c[2], al]).collect(),
+            None => self.rgb.iter().map(|c| [c[0], c[1], c[2], 1.0]).collect(),
+        };
+        let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, self.pos.clone());
+        mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, self.nor.clone());
+        mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, self.uv.clone());
+        mesh.insert_attribute(Mesh::ATTRIBUTE_TANGENT, self.tan.clone());
+        mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, col);
+        mesh.insert_indices(Indices::U32(idx));
+        Some((mesh, self.aabb))
+    }
+
+    fn build_mesh_consuming(self, alpha: Option<&[f32]>) -> Option<(Mesh, bevy::camera::primitives::Aabb)> {
+        let idx = self.build_indices(alpha);
+        if idx.is_empty() {
+            return None;
+        }
+        let col: Vec<[f32; 4]> = match alpha {
+            Some(a) => self.rgb.iter().zip(a.iter()).map(|(c, &al)| [c[0], c[1], c[2], al]).collect(),
+            None => self.rgb.iter().map(|c| [c[0], c[1], c[2], 1.0]).collect(),
+        };
+        let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, self.pos);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, self.nor);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, self.uv);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_TANGENT, self.tan);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, col);
+        mesh.insert_indices(Indices::U32(idx));
+        Some((mesh, self.aabb))
+    }
+
+    fn build_folded(&self, alphas: &[&[f32]], tile: f32) -> Option<(Mesh, bevy::camera::primitives::Aabb)> {
+        let idx = self.build_indices(None);
+        if idx.is_empty() {
+            return None;
+        }
+        let n = self.qs * self.qs;
+        let at = |k: usize, v: usize| alphas.get(k).map_or(0.0, |a| a[v]);
+        let col: Vec<[f32; 4]> = self
+            .rgb
+            .iter()
+            .enumerate()
+            .map(|(v, c)| [c[0], c[1], c[2], at(0, v)])
+            .collect();
+        let uv_b: Vec<[f32; 2]> = (0..n).map(|v| [at(1, v), at(2, v)]).collect();
+        let tan: Vec<[f32; 4]> = self
+            .tan
+            .iter()
+            .enumerate()
+            .map(|(v, t)| [t[0], t[1], t[2], TANGENT_SIGN * (1.0 + at(3, v))])
+            .collect();
+        let uv_0: Vec<[f32; 2]> = if folded_layers(tile) == FOLDED_LAYERS {
+            (0..n).map(|v| [at(4, v), at(5, v)]).collect()
+        } else {
+            self.uv.clone()
+        };
+        let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, self.pos.clone());
+        mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, self.nor.clone());
+        mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uv_0);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_UV_1, uv_b);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_TANGENT, tan);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, col);
+        mesh.insert_indices(Indices::U32(idx));
+        Some((mesh, self.aabb))
+    }
+}
+
 /// [`quadrant_mesh`] drawn as `draw` says (`fnv_world::land_surface::QuadrantDraw`, #2676):
 /// every surface vertex or every other one, with its coarse sides on the straight
 /// segments of a coarser neighbour. `alpha` is on the drawn vertices ([`refine_quad`] by
 /// [`drawn_sub`]). The colours and opacities are the stored triangles' at each drawn
 /// vertex either way (a coarse side's moved vertices keep theirs: the stored triangles are
 /// linear along a quadrant's side, so they are what the neighbour interpolates there).
+#[cfg(test)]
 fn quadrant_mesh_drawn(land: &Land, surface: &Surface, q: u8, draw: QuadrantDraw, alpha: Option<&[f32]>, cell_origin: Vec2, tile: f32) -> Option<Mesh> {
-    let (sub, side) = (surface.sub(), surface.side());
-    let grid = surface.drawn_quadrant(q, draw);
-    let qs = grid.side;
-    let n = qs * qs;
-    let (mut pos, mut nor, mut uv, mut col) = (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
-    let mut tan = Vec::with_capacity(n);
-    // Smoothed: the vertex colours in linear light at the LAND vertices, interpolated below.
-    let linear: Option<Vec<[f32; 3]>> = if sub > 1 { land.colors.as_ref().map(|v| v.iter().map(|c| c.map(srgb_to_linear)).collect()) } else { None };
-    for r in 0..qs {
-        for c in 0..qs {
-            let (gr, gc) = grid.surface_vertex(r, c);
-            let i = gr * side + gc;
-            let v = r * qs + c;
-            let p = grid.positions[v];
-            let (x, y) = (p[0], p[1]);
-            pos.push(p);
-            let normal = match &grid.normals {
-                Some(nm) => Vec3::from_array(nm[v]).normalize_or(Vec3::Z),
-                // As stored the surface is the LAND grid: vertex i is LAND vertex i.
-                None => land
-                    .normals
-                    .as_ref()
-                    .map(|v| Vec3::new(v[i][0] as f32, v[i][1] as f32, v[i][2] as f32).normalize_or(Vec3::Z))
-                    .unwrap_or(Vec3::Z),
-            };
-            nor.push(normal.to_array());
-            // East (the direction of +u) laid into the surface.
-            let east = (Vec3::X - normal * normal.x).normalize_or(Vec3::X);
-            tan.push([east.x, east.y, east.z, TANGENT_SIGN]);
-            let (wx, wy) = (cell_origin.x + x, cell_origin.y + y);
-            uv.push([wx / tile, wy / tile]);
-            let rgb = match &linear {
-                Some(lin) => stored_weights(gr, gc, sub, SIDE).iter().fold([0.0; 3], |acc, &(k, w)| [acc[0] + w * lin[k][0], acc[1] + w * lin[k][1], acc[2] + w * lin[k][2]]),
-                None => land.colors.as_ref().map_or([1.0; 3], |v| v[i].map(srgb_to_linear)),
-            };
-            let a = alpha.map_or(1.0, |a| a[v]);
-            col.push([rgb[0], rgb[1], rgb[2], a]);
-        }
-    }
-    let mut idx = Vec::with_capacity((qs - 1) * (qs - 1) * 6);
-    // A layer keeps only the triangles it paints: one whose three corners have opacity 0
-    // blends to exactly what lies under it (its alpha is 0 across the triangle), so it
-    // is left out [engineering choice: the same picture; most layers paint patches, and
-    // drawing them over whole quadrants cost about a millisecond of blended terrain a
-    // frame outdoors at 1440p, docs/design/frame-rate-audit.md, terrain texture layers,
-    // #1886].
-    let paints = |t: [u32; 3]| alpha.is_none_or(|a| t.iter().any(|&v| a[v as usize] > 0.0));
-    for r in 0..qs - 1 {
-        for c in 0..qs - 1 {
-            let i = (r * qs + c) as u32;
-            let (e, nn, ne) = (i + 1, i + qs as u32, i + qs as u32 + 1);
-            // Counter-clockwise seen from above (+z), as the collision's triangles
-            // (`Surface::triangles`).
-            for t in [[i, e, ne], [i, ne, nn]] {
-                if paints(t) {
-                    idx.extend_from_slice(&t);
-                }
-            }
-        }
-    }
-    if idx.is_empty() {
-        return None;
-    }
-    let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD);
-    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, pos);
-    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, nor);
-    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uv);
-    mesh.insert_attribute(Mesh::ATTRIBUTE_TANGENT, tan);
-    mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, col);
-    mesh.insert_indices(Indices::U32(idx));
-    Some(mesh)
+    SharedQuadGrid::build(land, surface, q, draw, cell_origin, tile)
+        .build_mesh_consuming(alpha)
+        .map(|(mesh, _)| mesh)
 }
 
 /// The neighbouring cells' grid squares, in the order [`stitch_layers`] takes their
@@ -1630,26 +1815,11 @@ fn folded_mesh(land: &Land, surface: &Surface, q: u8, alphas: &[&[f32]], cell_or
 }
 
 /// [`folded_mesh`] drawn as `draw` says ([`quadrant_mesh_drawn`]).
+#[cfg(test)]
 fn folded_mesh_drawn(land: &Land, surface: &Surface, q: u8, draw: QuadrantDraw, alphas: &[&[f32]], cell_origin: Vec2, tile: f32) -> Option<Mesh> {
-    use bevy::mesh::VertexAttributeValues;
-    let mut mesh = quadrant_mesh_drawn(land, surface, q, draw, None, cell_origin, tile)?;
-    let at = |k: usize, v: usize| alphas.get(k).map_or(0.0, |a| a[v]);
-    let n = quad_side(drawn_sub(surface, draw)).pow(2);
-    if let Some(VertexAttributeValues::Float32x4(col)) = mesh.attribute_mut(Mesh::ATTRIBUTE_COLOR) {
-        for (v, c) in col.iter_mut().enumerate() {
-            c[3] = at(0, v);
-        }
-    }
-    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_1, (0..n).map(|v| [at(1, v), at(2, v)]).collect::<Vec<_>>());
-    if let Some(VertexAttributeValues::Float32x4(tan)) = mesh.attribute_mut(Mesh::ATTRIBUTE_TANGENT) {
-        for (v, t) in tan.iter_mut().enumerate() {
-            t[3] = TANGENT_SIGN * (1.0 + at(3, v));
-        }
-    }
-    if folded_layers(tile) == FOLDED_LAYERS {
-        mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, (0..n).map(|v| [at(4, v), at(5, v)]).collect::<Vec<_>>());
-    }
-    Some(mesh)
+    SharedQuadGrid::build(land, surface, q, draw, cell_origin, tile)
+        .build_folded(alphas, tile)
+        .map(|(mesh, _)| mesh)
 }
 
 /// A layer's opacity over the 17 × 17 grid.
@@ -1742,34 +1912,54 @@ fn quadrant_layers(layers: &[Layer], q: u8) -> Vec<(usize, &Layer)> {
     layers
 }
 
-/// One quadrant's meshes as drawn ([`build_quadrant`]): its base, the blended mesh of each
-/// drawn layer (by its index in the cell's drawn layers) and its base with its first
-/// [`folded_layers`] layers folded in ([`folded_mesh`]; none for a quadrant without layers).
+/// One quadrant's meshes as drawn ([`build_quadrant`]): its folded base (when the quadrant
+/// has painted layers), overflow blended layers past [`folded_layers`], and the shared grid
+/// so the unfolded base + first layers can be materialized lazily only if folding is off or
+/// a folded layer texture is missing on disk.
 #[derive(Default)]
 pub struct QuadMeshes {
-    base: Option<Mesh>,
-    layers: HashMap<usize, Mesh>,
-    folded: Option<Mesh>,
+    grid: Option<SharedQuadGrid>,
+    base: Option<(Mesh, bevy::camera::primitives::Aabb)>,
+    first_alphas: Vec<(usize, Vec<f32>)>,
+    overflow_layers: HashMap<usize, (Mesh, bevy::camera::primitives::Aabb)>,
+    folded: Option<(Mesh, bevy::camera::primitives::Aabb)>,
 }
 
 /// Build quadrant `q`'s meshes over `surface` as `draw` says (on a worker thread: when a
 /// cell is read ahead, or when 4 × 4 near redraws a quadrant at another level,
 /// `crate::terrain_lod`).
 pub fn build_quadrant(land: &Land, surface: &Surface, layers: &[Layer], q: u8, draw: QuadrantDraw, origin: Vec2, tile: f32) -> QuadMeshes {
-    let mut out = QuadMeshes { base: quadrant_mesh_drawn(land, surface, q, draw, None, origin, tile), ..default() };
+    let grid = SharedQuadGrid::build(land, surface, q, draw, origin, tile);
     let quad = quadrant_layers(layers, q);
+    if quad.is_empty() {
+        return QuadMeshes {
+            base: grid.build_mesh_consuming(None),
+            ..default()
+        };
+    }
     let sub = drawn_sub(surface, draw);
-    let alphas: Vec<Vec<f32>> = quad.iter().map(|(_, l)| refine_quad(&alpha_grid(l), sub)).collect();
-    for ((i, _), alpha) in quad.iter().zip(&alphas) {
-        if let Some(mesh) = quadrant_mesh_drawn(land, surface, q, draw, Some(alpha), origin, tile) {
-            out.layers.insert(*i, mesh);
+    let most = folded_layers(tile);
+    let alphas: Vec<(usize, Vec<f32>)> = quad.iter().map(|&(i, l)| (i, refine_quad(&alpha_grid(l), sub))).collect();
+    let folded = {
+        let first: Vec<&[f32]> = alphas.iter().take(most).map(|(_, a)| a.as_slice()).collect();
+        grid.build_folded(&first, tile)
+    };
+    let mut overflow_layers = HashMap::new();
+    let mut first_alphas = Vec::with_capacity(alphas.len().min(most));
+    for (rank, (i, alpha)) in alphas.into_iter().enumerate() {
+        if rank < most {
+            first_alphas.push((i, alpha));
+        } else if let Some(mesh) = grid.build_mesh(Some(&alpha)) {
+            overflow_layers.insert(i, mesh);
         }
     }
-    if !alphas.is_empty() {
-        let first: Vec<&[f32]> = alphas.iter().take(folded_layers(tile)).map(Vec::as_slice).collect();
-        out.folded = folded_mesh_drawn(land, surface, q, draw, &first, origin, tile);
+    QuadMeshes {
+        grid: Some(grid),
+        base: None,
+        first_alphas,
+        overflow_layers,
+        folded,
     }
-    out
 }
 
 /// A cell's landscape, read and its quadrant meshes built (on a worker thread when it is
@@ -2158,13 +2348,13 @@ struct NearDraw<'a, 'w, 's> {
 }
 
 impl NearDraw<'_, '_, '_> {
-    fn spawn(&mut self, tm: &mut TerrainCtx, out: &mut SpawnedQuadrant, q: u8, mesh: Mesh, mat: MeshMaterialAny) {
+    fn spawn(&mut self, tm: &mut TerrainCtx, out: &mut SpawnedQuadrant, q: u8, mesh: Mesh, aabb: bevy::camera::primitives::Aabb, mat: MeshMaterialAny) {
         let mesh = tm.assets.meshes.add(mesh);
         let id = mesh.id();
         let land = (Mesh3d(mesh), Transform::IDENTITY, self.visibility, LandMesh, LandQuadrant(q));
         let e = match mat {
-            MeshMaterialAny::Folded(m) => self.commands.spawn((land, MeshMaterial3d(m))).id(),
-            MeshMaterialAny::Nif(m) => self.commands.spawn((land, MeshMaterial3d(m))).id(),
+            MeshMaterialAny::Folded(m) => self.commands.spawn((land, MeshMaterial3d(m), aabb, bevy::camera::visibility::NoAutoAabb)).id(),
+            MeshMaterialAny::Nif(m) => self.commands.spawn((land, MeshMaterial3d(m), aabb, bevy::camera::visibility::NoAutoAabb)).id(),
         };
         self.commands.entity(self.cell).add_child(e);
         out.entities.push(e);
@@ -2180,7 +2370,7 @@ impl NearDraw<'_, '_, '_> {
 #[allow(clippy::too_many_arguments)]
 fn quadrant_draws(mut near: Option<NearDraw>, world: &WorldData, drawn: &[Layer], q: u8, meshes: QuadMeshes, tile: f32, tm: &mut TerrainCtx, folds: bool, mut capture: Option<&mut crate::terrain_surface::SurfaceCell>) -> SpawnedQuadrant {
     use crate::terrain_surface::{CaptureDraw, CapturePath, CaptureSource, DetailBase, DetailCapture, SurfaceCaptureMaterial};
-    let QuadMeshes { base: mut base_mesh, layers: mut layer_meshes, folded } = meshes;
+    let QuadMeshes { grid, base: mut base_mesh, first_alphas, overflow_layers: mut layer_meshes, folded } = meshes;
     let count = near.as_ref().is_some_and(|n| n.count);
     let most = folded_layers(tile);
     // The repeat for the shader to work the texture coordinate out with, 0 when the mesh
@@ -2202,15 +2392,20 @@ fn quadrant_draws(mut near: Option<NearDraw>, world: &WorldData, drawn: &[Layer]
     // has a texture; otherwise the base alone and every layer blended over it.
     let mut blended_from = 0;
     let folded_mat = match folded.filter(|_| folds) {
-        Some(mesh) => {
+        Some((mesh, aabb)) => {
             let first: Option<Vec<String>> = layers.iter().take(most).map(|(_, l)| tm.texture_of(world, l.texture)).collect();
-            first.and_then(|first: Vec<String>| Some((mesh, tm.folded_material(tex.clone(), &first, shader_tile)?, first.len())))
+            first.and_then(|first: Vec<String>| Some((mesh, aabb, tm.folded_material(tex.clone(), &first, shader_tile)?, first.len())))
         }
         // The base alone (#3846): its own mesh, which carries the texture coordinate.
-        None if folds && layers.is_empty() && base_mesh.is_some() && tm.base_may_march(tex.as_deref()) => tm.folded_material(tex.clone(), &[], 0.0).and_then(|mat| Some((base_mesh.take()?, mat, 0))),
+        None if folds && layers.is_empty() && base_mesh.is_some() && tm.base_may_march(tex.as_deref()) => {
+            tm.folded_material(tex.clone(), &[], 0.0).and_then(|mat| {
+                let (mesh, aabb) = base_mesh.take()?;
+                Some((mesh, aabb, mat, 0))
+            })
+        }
         None => None,
     };
-    if let Some((mesh, mat, n)) = folded_mat {
+    if let Some((mesh, aabb, mat, n)) = folded_mat {
         if let Some(surface) = capture.as_deref_mut() {
             surface.sources.push(CaptureSource::Folded(mat.clone()));
             // [design] #2149/#2661: the bake's copy at the LAND grid's resolution
@@ -2222,7 +2417,7 @@ fn quadrant_draws(mut near: Option<NearDraw>, world: &WorldData, drawn: &[Layer]
             });
         }
         if let Some(near) = near.as_mut() {
-            near.spawn(tm, &mut out, q, mesh, MeshMaterialAny::Folded(mat));
+            near.spawn(tm, &mut out, q, mesh, aabb, MeshMaterialAny::Folded(mat));
         }
         if count && n > 0 {
             tm.tm.cache.folded_quadrants += 1;
@@ -2236,8 +2431,22 @@ fn quadrant_draws(mut near: Option<NearDraw>, world: &WorldData, drawn: &[Layer]
         }
         blended_from = n;
     } else {
+        // Fallback path (`!folds` or missing LTEX texture): lazily materialize base and
+        // first-layer blended meshes from the shared vertex grid.
+        if base_mesh.is_none() {
+            if let Some(ref g) = grid {
+                base_mesh = g.build_mesh(None);
+            }
+        }
+        if let Some(ref g) = grid {
+            for (i, alpha) in first_alphas {
+                if let Some(mesh) = g.build_mesh(Some(&alpha)) {
+                    layer_meshes.insert(i, mesh);
+                }
+            }
+        }
         let mat = tm.base_material(tex);
-        if let Some(mesh) = base_mesh {
+        if let Some((mesh, aabb)) = base_mesh {
             if let Some(surface) = capture.as_deref_mut() {
                 surface.sources.push(CaptureSource::Single(mat.clone(), false));
                 // [design] Not folded: the single-texture capture, never TerrainMaterial
@@ -2247,14 +2456,14 @@ fn quadrant_draws(mut near: Option<NearDraw>, world: &WorldData, drawn: &[Layer]
                 detail = Some(DetailParts { base: DetailBase::Single(mat.clone()), vertices: detail_vertices(&mesh), cell_local: false, opacity: Vec::new(), overflow: Vec::new() });
             }
             if let Some(near) = near.as_mut() {
-                near.spawn(tm, &mut out, q, mesh, MeshMaterialAny::Nif(mat));
+                near.spawn(tm, &mut out, q, mesh, aabb, MeshMaterialAny::Nif(mat));
             }
         }
     }
     for (rank, (i, l)) in layers.into_iter().enumerate().skip(blended_from) {
         let Some(tex) = tm.texture_of(world, l.texture) else { continue };
         let Some(mat) = tm.layer_material(tex, rank) else { continue };
-        if let Some(mesh) = layer_meshes.remove(&i) {
+        if let Some((mesh, aabb)) = layer_meshes.remove(&i) {
             // [design] The near layer's colour, texture, blending and depth bias (so its
             // draw order), as a single-texture layer capture.
             if let Some((_, draws)) = &mut stack {
@@ -2269,7 +2478,7 @@ fn quadrant_draws(mut near: Option<NearDraw>, world: &WorldData, drawn: &[Layer]
                 }
             }
             if let Some(near) = near.as_mut() {
-                near.spawn(tm, &mut out, q, mesh, MeshMaterialAny::Nif(mat));
+                near.spawn(tm, &mut out, q, mesh, aabb, MeshMaterialAny::Nif(mat));
             }
             if count {
                 tm.tm.cache.layers += 1;
@@ -2305,6 +2514,59 @@ mod tests {
     #[test]
     fn terrain_keeps_the_ordinary_material_slab_limit() {
         assert_eq!(TerrainMaterial::bindless_slot_count().unwrap().resolve(), NifMaterial::bindless_slot_count().unwrap().resolve());
+    }
+
+    #[test]
+    fn shared_quad_grid_matches_srgb_lut_aabb_and_lazy_fallback_parity() {
+        let lut = srgb_to_linear_lut();
+        for b in 0u8..=255u8 {
+            assert_eq!(lut[b as usize].to_bits(), srgb_to_linear(b).to_bits(), "byte {b}");
+        }
+        let mut land = sloped_land();
+        land.colors = Some((0..SIDE * SIDE).map(|i| [(i % 256) as u8, ((i * 3) % 256) as u8, ((i * 7) % 256) as u8]).collect());
+        let layers: Vec<Layer> = (0..7)
+            .map(|k| Layer {
+                quadrant: 0,
+                texture: Some(100 + k as u32),
+                layer: k as i16,
+                base: false,
+                alpha: vec![(0, 0.25 + 0.1 * k as f32), (17, 0.5)],
+            })
+            .collect();
+        let surf = stored(&land);
+        let tile = 256.0;
+        let qm = build_quadrant(&land, &surf, &layers, 0, QuadrantDraw::FULL, Vec2::new(4096.0, -4096.0), tile);
+        // Eagerly builds folded + overflow layer #6, leaving base & first 6 layers lazy.
+        assert!(qm.base.is_none());
+        assert_eq!(qm.first_alphas.len(), FOLDED_LAYERS);
+        assert_eq!(qm.overflow_layers.len(), 1);
+        let (folded_mesh_built, folded_aabb) = qm.folded.as_ref().expect("folded mesh");
+        assert_eq!(Some(*folded_aabb), bevy::camera::primitives::MeshAabb::get_aabb(folded_mesh_built));
+
+        // Verify folded parity against reference folded_mesh_drawn.
+        let alpha_vecs: Vec<Vec<f32>> = layers.iter().map(alpha_grid).collect();
+        let first_refs: Vec<&[f32]> = alpha_vecs.iter().take(FOLDED_LAYERS).map(Vec::as_slice).collect();
+        let ref_folded = folded_mesh_drawn(&land, &surf, 0, QuadrantDraw::FULL, &first_refs, Vec2::new(4096.0, -4096.0), tile).unwrap();
+        assert_eq!(triangles(folded_mesh_built), triangles(&ref_folded));
+        for attr in [Mesh::ATTRIBUTE_POSITION, Mesh::ATTRIBUTE_NORMAL, Mesh::ATTRIBUTE_UV_0, Mesh::ATTRIBUTE_UV_1, Mesh::ATTRIBUTE_TANGENT, Mesh::ATTRIBUTE_COLOR] {
+            assert_eq!(folded_mesh_built.attribute(attr).unwrap().get_bytes(), ref_folded.attribute(attr).unwrap().get_bytes());
+        }
+
+        // Verify lazy fallback base + first layer parity against reference quadrant_mesh_drawn.
+        let grid = qm.grid.as_ref().expect("shared grid");
+        let (lazy_base, base_aabb) = grid.build_mesh(None).unwrap();
+        let ref_base = quadrant_mesh_drawn(&land, &surf, 0, QuadrantDraw::FULL, None, Vec2::new(4096.0, -4096.0), tile).unwrap();
+        assert_eq!(Some(base_aabb), bevy::camera::primitives::MeshAabb::get_aabb(&ref_base));
+        for attr in [Mesh::ATTRIBUTE_POSITION, Mesh::ATTRIBUTE_NORMAL, Mesh::ATTRIBUTE_UV_0, Mesh::ATTRIBUTE_TANGENT, Mesh::ATTRIBUTE_COLOR] {
+            assert_eq!(lazy_base.attribute(attr).unwrap().get_bytes(), ref_base.attribute(attr).unwrap().get_bytes());
+        }
+        let (first_idx, ref first_alpha) = qm.first_alphas[0];
+        let (lazy_l0, _) = grid.build_mesh(Some(first_alpha)).unwrap();
+        let ref_l0 = quadrant_mesh_drawn(&land, &surf, 0, QuadrantDraw::FULL, Some(&alpha_vecs[first_idx]), Vec2::new(4096.0, -4096.0), tile).unwrap();
+        assert_eq!(triangles(&lazy_l0), triangles(&ref_l0));
+        for attr in [Mesh::ATTRIBUTE_POSITION, Mesh::ATTRIBUTE_NORMAL, Mesh::ATTRIBUTE_UV_0, Mesh::ATTRIBUTE_TANGENT, Mesh::ATTRIBUTE_COLOR] {
+            assert_eq!(lazy_l0.attribute(attr).unwrap().get_bytes(), ref_l0.attribute(attr).unwrap().get_bytes());
+        }
     }
 
     /// The land's own grid as stored (smoothing off).
@@ -4751,6 +5013,40 @@ mod tests {
             }
             assert_eq!(ctx.folded_material(None, &layers[..count], 256.0), Some(h));
         }
+    }
+
+    #[test]
+    fn terrain_burn_flag_skips_when_zero_fires_and_flips_on_ignition_and_unload() {
+        let burn_img: Handle<Image> = Handle::default();
+        let off = TerrainLayers { burn: Some(burn_img.clone()), burn_active: false, ..default() };
+        assert_eq!(TerrainLayersUniform::from(&off).counts.z, 0, "zero fires must keep counts.z == 0 even when burn handle is present");
+        let on = TerrainLayers { burn: Some(burn_img.clone()), burn_active: true, ..default() };
+        assert_eq!(TerrainLayersUniform::from(&on).counts.z, 1);
+
+        let mut world = World::new();
+        let mut materials = Assets::<TerrainMaterial>::default();
+        let h = materials.add(TerrainMaterial { base: StandardMaterial::default(), extension: off });
+        let mut gf = nvf_play::grass_fire::GrassFires::default();
+        gf.fires.add_fuel((0, 0), [((0, 0), 0.0)]);
+        world.insert_resource(gf);
+        world.insert_resource(TerrainCache::default());
+        world.insert_resource(materials);
+
+        let mut schedule = Schedule::default();
+        schedule.add_systems(sync_terrain_burn);
+        schedule.run(&mut world);
+        assert!(!world.resource::<Assets<TerrainMaterial>>().get(&h).unwrap().extension.burn_active);
+        assert!(!world.resource::<TerrainCache>().burn_active);
+
+        world.resource_mut::<nvf_play::grass_fire::GrassFires>().fires.ignite([32.0, 32.0, 0.0], fnv_sim::FormId(1), None).unwrap();
+        schedule.run(&mut world);
+        assert!(world.resource::<Assets<TerrainMaterial>>().get(&h).unwrap().extension.burn_active);
+        assert!(world.resource::<TerrainCache>().burn_active);
+
+        world.resource_mut::<nvf_play::grass_fire::GrassFires>().fires.forget_cell((0, 0));
+        schedule.run(&mut world);
+        assert!(!world.resource::<Assets<TerrainMaterial>>().get(&h).unwrap().extension.burn_active);
+        assert!(!world.resource::<TerrainCache>().burn_active);
     }
 
 }

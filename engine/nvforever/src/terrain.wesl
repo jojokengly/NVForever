@@ -56,7 +56,7 @@ import bevy_pbr::{
     render::mesh_view_bindings::{lights, view},
     render::mesh_bindings::mesh,
     render::mesh_functions::get_local_from_world,
-    render::pbr_types::StandardMaterial,
+    render::pbr_types::{StandardMaterial, STANDARD_MATERIAL_FLAGS_TWO_COMPONENT_NORMAL_MAP},
 };
 @if(SURFACE_BAKE) import nvforever::terrain_surface::surface_bake;
 @if(VISIBILITY_RANGE_DITHER) import bevy_pbr::render::pbr_functions::visibility_range_dither;
@@ -69,10 +69,10 @@ import bevy_pbr::{
 @if(TERRAIN_PARALLAX) import bevy_pbr::render::pbr_functions::calculate_view;
 @if(TERRAIN_PARALLAX && !TERRAIN_ANTI_TILING) import nvf_assets::terrain_sampling::{TerrainFootprint, TerrainTap, TerrainTaps, terrain_sample_diffuse, terrain_sample_normal, terrain_world_normal};
 @if(TERRAIN_PARALLAX && TERRAIN_ANTI_TILING) import nvf_assets::terrain_sampling::TerrainTap;
-@if(TERRAIN_PARALLAX && !TERRAIN_ANTI_TILING) import nvf_assets::terrain_pbr::{terrain_pbr_begin, terrain_pbr_occlusion, terrain_base_diffuse, terrain_base_normal, terrain_two_component, terrain_flip_y, terrain_back_face};
+@if(TERRAIN_PARALLAX && !TERRAIN_ANTI_TILING) import nvf_assets::terrain_pbr::{terrain_pbr_begin, terrain_pbr_occlusion, terrain_base_diffuse, terrain_base_normal, terrain_flip_y, terrain_back_face};
 @if(TERRAIN_PARALLAX && !TERRAIN_ANTI_TILING && BINDLESS) import nvf_assets::terrain_pbr::{terrain_bindless_diffuse, terrain_bindless_normal};
 @if(TERRAIN_ANTI_TILING) import nvf_assets::terrain_sampling::{TerrainFootprint, TerrainTaps, terrain_sample_diffuse, terrain_sample_normal, terrain_world_normal};
-@if(TERRAIN_ANTI_TILING) import nvf_assets::terrain_pbr::{terrain_footprint, terrain_taps, terrain_pbr_begin, terrain_pbr_occlusion, terrain_base_diffuse, terrain_base_normal, terrain_base_textured, terrain_two_component, terrain_flip_y, terrain_back_face};
+@if(TERRAIN_ANTI_TILING) import nvf_assets::terrain_pbr::{terrain_footprint, terrain_taps, terrain_pbr_begin, terrain_pbr_occlusion, terrain_base_diffuse, terrain_base_normal, terrain_base_textured, terrain_flip_y, terrain_back_face};
 @if(TERRAIN_ANTI_TILING && BINDLESS) import nvf_assets::terrain_pbr::{terrain_bindless_diffuse, terrain_bindless_normal};
 
 struct TerrainLayers {
@@ -193,6 +193,15 @@ fn hash2(p: vec2<f32>) -> f32 {
 // The material's slot in the bindless tables (unused without bindless).
 fn material_slot(instance_index: u32) -> u32 {
     return mesh[instance_index].material_and_lightmap_bind_group_slot & 0xffffu;
+}
+
+fn layer_two_component(counts_y: u32, k: u32) -> bool {
+    return ((counts_y >> (16u + k)) & 1u) != 0u;
+}
+
+fn layer_normal_flags(base_flags: u32, counts_y: u32, k: u32) -> u32 {
+    let cleared = base_flags & ~STANDARD_MATERIAL_FLAGS_TWO_COMPONENT_NORMAL_MAP;
+    return select(cleared, cleared | STANDARD_MATERIAL_FLAGS_TWO_COMPONENT_NORMAL_MAP, layer_two_component(counts_y, k));
 }
 
 fn layer_counts(instance_index: u32) -> vec4<u32> {
@@ -320,6 +329,16 @@ fn layer_normal_grad(k: u32, instance_index: u32, uv: vec2<f32>, dx: vec2<f32>, 
     }
     @if(!BINDLESS) {
         return textureSampleBias(pbr_bindings::base_color_texture, pbr_bindings::base_color_sampler, uv, view.mip_bias);
+    }
+}
+
+@if(TERRAIN_HEIGHT_BLEND) fn base_diffuse_grad(instance_index: u32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {
+    @if(BINDLESS) {
+        let slot = material_slot(instance_index);
+        return textureSampleGrad(bindless_textures_2d[material_indices[slot].base_color_texture], bindless_samplers_filtering[material_indices[slot].base_color_sampler], uv, dx, dy);
+    }
+    @if(!BINDLESS) {
+        return textureSampleGrad(pbr_bindings::base_color_texture, pbr_bindings::base_color_sampler, uv, dx, dy);
     }
 }
 
@@ -488,10 +507,13 @@ const PARALLAX_RELIEF_STEPS: u32 = 4u;
 // (fragment()), which the drawn blend uses too. The ray is the view's own (Bevy's
 // `calculate_view`: one direction in an orthographic view, as the minimap's); the fade goes
 // by the distance from the camera.
-@if(TERRAIN_PARALLAX) fn parallax_shift(instance_index: u32, uv: vec2<f32>, world: vec4<f32>, tbn: mat3x3<f32>, w: array<f32, 7>, n: u32, footprint: f32) -> vec2<f32> {
+@if(TERRAIN_PARALLAX) fn parallax_shift(instance_index: u32, uv: vec2<f32>, world: vec4<f32>, normal: vec3<f32>, tangent: vec4<f32>, w: array<f32, 7>, n: u32, footprint: f32) -> vec2<f32> {
     let values = parallax_values(instance_index);
+    if values.x <= 0.0 {
+        return vec2(0.0);
+    }
     let fade = 1.0 - smoothstep(values.z, values.w, length(view.world_position.xyz - world.xyz));
-    if values.x <= 0.0 || fade <= 0.0 {
+    if fade <= 0.0 {
         return vec2(0.0);
     }
     let scale = parallax_scales(instance_index, values.x);
@@ -504,6 +526,7 @@ const PARALLAX_RELIEF_STEPS: u32 = 4u;
     if !relief {
         return vec2(0.0);
     }
+    let tbn = calculate_tbn_mikktspace(normal, tangent);
     let V = calculate_view(world, view.clip_from_view[3].w == 1.0);
     // Towards the surface, in the tangent frame.
     let Vt = -vec3(dot(V, tbn[0]), dot(V, tbn[1]), dot(V, tbn[2]));
@@ -715,7 +738,7 @@ fn fragment(
             }
             parallax_w = terrain_height_weights(parallax_w, parallax_height, parallax_params.x);
         }
-        let parallax_delta = parallax_shift(in.instance_index, in.uv, in.world_position, calculate_tbn_mikktspace(in.world_normal, in.world_tangent), parallax_w, parallax_n, parallax_footprint);
+        let parallax_delta = parallax_shift(in.instance_index, in.uv, in.world_position, in.world_normal, in.world_tangent, parallax_w, parallax_n, parallax_footprint);
         @if(TERRAIN_HEIGHT_BLEND && !TERRAIN_ANTI_TILING) {
             parallax_shifted = any(parallax_delta != vec2(0.0));
         }
@@ -777,7 +800,7 @@ fn fragment(
                         let share = o;
                         var layer_n = plain;
                         @if(VERTEX_TANGENTS) if (counts.y & (1u << k)) != 0u {
-                            layer_n = apply_normal_mapping(standard.flags, tbn, false, is_front, layer_normal_grad(k, in.instance_index, uv, uv_dx, uv_dy));
+                            layer_n = apply_normal_mapping(layer_normal_flags(standard.flags, counts.y, k), tbn, false, is_front, layer_normal_grad(k, in.instance_index, uv, uv_dx, uv_dy));
                         }
                         colour = mix(colour, texel.rgb * tint * standard.base_color.rgb, share);
                         normal = mix(normal, layer_n, share);
@@ -789,7 +812,7 @@ fn fragment(
                         let texel = layer_diffuse_antitiled(k, in.instance_index, parallax_taps, parallax_fp);
                         var layer_n = plain;
                         @if(VERTEX_TANGENTS) if (counts.y & (1u << k)) != 0u {
-                            layer_n = terrain_world_normal(tbn, layer_normal_antitiled(k, in.instance_index, parallax_taps, parallax_fp, terrain_two_component(standard.flags), terrain_flip_y(standard.flags)), false);
+                            layer_n = terrain_world_normal(tbn, layer_normal_antitiled(k, in.instance_index, parallax_taps, parallax_fp, layer_two_component(counts.y, k), terrain_flip_y(standard.flags)), false);
                         }
                         colour = mix(colour, texel.rgb * tint * standard.base_color.rgb, share);
                         normal = mix(normal, layer_n, share);
@@ -818,7 +841,7 @@ fn fragment(
                         }
                         var ln = plain;
                         @if(VERTEX_TANGENTS) if (counts.y & (1u << k)) != 0u {
-                            ln = terrain_world_normal(tbn, layer_normal_antitiled(k, in.instance_index, parallax_taps, parallax_fp, terrain_two_component(standard.flags), terrain_flip_y(standard.flags)), false);
+                            ln = terrain_world_normal(tbn, layer_normal_antitiled(k, in.instance_index, parallax_taps, parallax_fp, layer_two_component(counts.y, k), terrain_flip_y(standard.flags)), false);
                         }
                         colour += wk * (texel.rgb * tint * standard.base_color.rgb);
                         normal += wk * ln;
@@ -829,28 +852,30 @@ fn fragment(
             }
             @if(!TERRAIN_PARALLAX) {
                 let params = height_params(in.instance_index);
-                let base_raw = base_diffuse(in.instance_index, uv);
-                var texels = array<vec4<f32>, 6>(vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0));
                 var paint = array<f32, 6>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-                var layer_n = array<vec3<f32>, 6>(plain, plain, plain, plain, plain, plain);
                 for (var k = 0u; k < n; k += 1u) {
-                    let texel = layer_diffuse(k, in.instance_index, uv);
-                    texels[k] = texel;
                     paint[k] = saturate(opacity[k]);
-                    @if(VERTEX_TANGENTS) if (counts.y & (1u << k)) != 0u {
-                        layer_n[k] = apply_normal_mapping(standard.flags, tbn, false, is_front, layer_normal(k, in.instance_index, uv));
-                    }
                 }
-                var w = terrain_ordered_shares(paint, n);
+                let w = terrain_ordered_shares(paint, n);
+                // Screen derivatives were captured before any branch in `height_dx`/`height_dy`;
+                // scale by `exp2(view.mip_bias)` so explicit-gradient reads match `textureSampleBias`
+                // and zero-share layers skip both diffuse and normal texture fetches (#2868).
+                let bias_scale = exp2(view.mip_bias);
+                let uv_dx = height_dx * bias_scale;
+                let uv_dy = height_dy * bias_scale;
+                var texels = array<vec4<f32>, 6>(vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0));
                 // One reference read per contributing texture, global or local. Heights
                 // use raw decoded colour before tint. A base without a texture is flat.
                 var height = array<f32, 7>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
                 if w[0] > 0.0 && (standard.flags & STANDARD_MATERIAL_FLAGS_BASE_COLOR_TEXTURE_BIT) != 0u {
+                    let base_raw = base_diffuse_grad(in.instance_index, uv, uv_dx, uv_dy);
                     height[0] = terrain_height(base_raw.rgb, base_reference(in.instance_index, uv, height_dx, height_dy, params.z), params.y);
                 }
                 for (var k = 0u; k < n; k += 1u) {
                     if w[k + 1u] > 0.0 {
-                        height[k + 1u] = terrain_height(texels[k].rgb, layer_reference(k, in.instance_index, uv, height_dx, height_dy, params.z), params.y);
+                        let texel = layer_diffuse_grad(k, in.instance_index, uv, uv_dx, uv_dy);
+                        texels[k] = texel;
+                        height[k + 1u] = terrain_height(texel.rgb, layer_reference(k, in.instance_index, uv, height_dx, height_dy, params.z), params.y);
                     }
                 }
                 let f = terrain_height_weights(w, height, params.x);
@@ -858,8 +883,18 @@ fn fragment(
                 colour = f[0] * colour;
                 normal = f[0] * normal;
                 for (var k = 0u; k < n; k += 1u) {
-                    colour += f[k + 1u] * (texels[k].rgb * tint * standard.base_color.rgb);
-                    normal += f[k + 1u] * layer_n[k];
+                    let share = f[k + 1u];
+                    // #2551 retains tiny painted shares. Only a fully folded layer
+                    // contributes no colour or normal and can skip the normal fetch and
+                    // tangent-space reconstruction.
+                    if share > 0.0 {
+                        colour += share * (texels[k].rgb * tint * standard.base_color.rgb);
+                        var ln = plain;
+                        @if(VERTEX_TANGENTS) if (counts.y & (1u << k)) != 0u {
+                            ln = apply_normal_mapping(layer_normal_flags(standard.flags, counts.y, k), tbn, false, is_front, layer_normal_grad(k, in.instance_index, uv, uv_dx, uv_dy));
+                        }
+                        normal += share * ln;
+                    }
                 }
                 pbr_input.material.base_color = vec4(colour, 1.0);
                 pbr_input.N = select(plain, normalize(normal), dot(normal, normal) > 1e-12);
@@ -931,7 +966,7 @@ fn fragment(
                     colour_sum += f[k + 1u] * raw[k + 1u].rgb * tinted;
                     var layer_n = plain;
                     @if(VERTEX_TANGENTS) if (counts.y & (1u << k)) != 0u {
-                        layer_n = terrain_world_normal(tbn, layer_normal_antitiled(k, in.instance_index, taps, fp, terrain_two_component(flags), terrain_flip_y(flags)), false);
+                        layer_n = terrain_world_normal(tbn, layer_normal_antitiled(k, in.instance_index, taps, fp, layer_two_component(counts.y, k), terrain_flip_y(flags)), false);
                     }
                     normal_sum += f[k + 1u] * layer_n;
                 }

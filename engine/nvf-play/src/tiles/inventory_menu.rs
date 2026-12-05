@@ -379,7 +379,7 @@ fn text(s: &str) -> Value {
 /// Write what the page shows of `s`. A list's places are `item_menu::settle`'s, once the texts
 /// are measured.
 pub fn write_model(ui: &mut Ui, s: &Shown, view: &mut MenuTiles, file_repair_word: &mut Option<String>) {
-    item_menu::write_lists(ui, &s.list, view);
+    bevy::log::info_span!("tiles::inventory::rows").in_scope(|| item_menu::write_lists(ui, &s.list, view));
     put(ui, BACKGROUND, "visible", on(false));
     put(ui, HEADLINE_DR, "visible", on(false));
     write_tight_titles(ui, &s.condition_title);
@@ -740,6 +740,56 @@ pub fn items_tile(ui: &Ui, view: &MenuTiles, tabs: &[RowTile<usize>], tile: Tile
     }
 }
 
+/// Steady-frame layout cache: when neither the model nor any `Ui` trait/shape/scroll/font
+/// changed since the previous `late` pass, reuse the laid-out `pieces` directly without
+/// re-walking hundreds of rows through `settle_shown`, `mark_tiles`, `set_out`, and `usable` [design].
+struct SteadyCache {
+    key: SteadyKey,
+    pieces: Vec<Piece>,
+}
+
+#[derive(PartialEq, Eq)]
+struct SteadyKey {
+    menu: TileId,
+    ui_instance: u64,
+    generation: u64,
+    shape: u64,
+    metrics: super::draw::TextMetricsRevision,
+    text_scale: u32,
+    tab: usize,
+    device: bool,
+    scroll: u64,
+    effective_scroll: Option<u64>,
+}
+
+impl SteadyKey {
+    fn of(ui: &Ui, menu: TileId, shown: &Shown, view: &MenuTiles, fonts: &dyn PageFonts) -> Self {
+        let side = Side::Player;
+        Self {
+            menu,
+            ui_instance: ui.instance_id(),
+            generation: ui.value_gen(),
+            shape: ui.shape(),
+            metrics: fonts.text_metrics(),
+            text_scale: view.text_scale().to_bits(),
+            tab: shown.tab,
+            device: shown.device,
+            scroll: view.value(side).to_bits(),
+            effective_scroll: view.list_tile(ui, side).and_then(|tile| list::value_shown(ui, tile)).map(f64::to_bits),
+        }
+    }
+}
+
+fn scroll_pulsing(ui: &Ui, view: &MenuTiles) -> bool {
+    view.drag.is_some() || view.list_tile(ui, Side::Player)
+        .and_then(|tile| list::child(ui, tile, list::SCROLLBAR))
+        .is_some_and(|bar| {
+            [list::UP, list::DOWN, list::PAGE_UP, list::PAGE_DOWN, list::MARKER].iter()
+                .filter_map(|name| list::child(ui, bar, name))
+                .any(|tile| ui.tile(tile).get(fnv_ui::input::CLICKED).is_some_and(Value::truthy))
+        })
+}
+
 /// What [`page`] keeps: the tabs, what was last written, and the reasons warned of.
 #[derive(Default)]
 pub(crate) struct Written {
@@ -748,6 +798,8 @@ pub(crate) struct Written {
     checked: Vec<TileId>,
     tabs: Vec<RowTile<usize>>,
     shown: Option<Shown>,
+    steady: Option<SteadyCache>,
+    measured_with: Option<super::draw::TextMetricsRevision>,
     flat: Option<FlatChanges>,
     /// What is shown changed since the log last said so.
     tell: bool,
@@ -797,7 +849,9 @@ pub struct InventoryTiles {
 
 impl Default for InventoryTiles {
     fn default() -> Self {
-        InventoryTiles { navigation_scroll:None,ready: None, shown: None, pieces: Vec::new(), view: MenuTiles::new(&PATHS), cut: None, cut_until: None, modal: false, others: false, written: Written::default() }
+        let mut view = MenuTiles::new(&PATHS);
+        view.prepare_rows = true;
+        InventoryTiles { navigation_scroll:None,ready: None, shown: None, pieces: Vec::new(), view, cut: None, cut_until: None, modal: false, others: false, written: Written::default() }
     }
 }
 impl InventoryTiles {
@@ -828,6 +882,11 @@ pub(crate) fn page(ui: &mut Ui, new: Option<Shown>, late: bool, tiles: &mut Inve
         tiles.view.close();
     }
     let w = &mut tiles.written;
+    let metrics = fonts.text_metrics();
+    if w.measured_with.replace(metrics) != Some(metrics) {
+        tiles.view.sizes.clear();
+        w.steady = None;
+    }
     let rechecked = w.checked.is_empty() || !w.checked.iter().all(|&t| ui.is_live(t));
     if rechecked {
         w.checked = check_file(ui, tiles.cut.as_deref())?;
@@ -851,7 +910,32 @@ pub(crate) fn page(ui: &mut Ui, new: Option<Shown>, late: bool, tiles: &mut Inve
         write_buttons(ui, s, &mut w.file_repair_word);
     }
     let (tab, device) = (s.tab, s.device);
+    let invalidate = changed || made || rechecked || w.failing != 0;
+    if invalidate {
+        w.steady = None;
+    } else if late && tiles.navigation_scroll.is_none() && !w.tell && w.panel_told == s.panel {
+        if let Some(cache) = &w.steady {
+            ui.update();
+            if !ui.has_pending_expressions()
+                && cache.key == SteadyKey::of(ui, menu, s, &tiles.view, fonts)
+                && !scroll_pulsing(ui, &tiles.view)
+            {
+                tiles.pieces.clone_from(&cache.pieces);
+                return Ok(menu);
+            }
+        }
+    }
+    // A failed or unfinished full pass must leave no reusable readiness.
+    if late {
+        w.steady = None;
+    }
+    let navigation = late.then(|| tiles.navigation_scroll.take()).flatten().and_then(|(owner, category, row, value)| {
+        let list = &s.list.lists[Side::Player as usize];
+        (owner == menu && list.category == category && list.selected.and_then(|index| list.rows.get(index)).is_some_and(|entry| entry.key == row))
+            .then_some(value)
+    });
     if changed || made || late {
+        let _settle = bevy::log::info_span!("tiles::inventory::settle").entered();
         write_tabs(ui, &w.tabs, tab);
         let texts = menus::texts(ui, menu);
         tiles.view.settle_shown(ui, &mut |ui: &mut Ui, sizes: &mut SizesWritten| fonts.write_sizes(ui, &texts, sizes));
@@ -875,13 +959,14 @@ pub(crate) fn page(ui: &mut Ui, new: Option<Shown>, late: bool, tiles: &mut Inve
         }
         ui.update();
         // Every final pass, so readiness is about the tree that is about to be painted.
-        let pieces = fonts.set_out(ui, menu);
+        let pieces = bevy::log::info_span!("tiles::inventory::pieces").in_scope(|| fonts.set_out(ui, menu));
         let places = tab_places(ui, &w.tabs);
         if w.places_told.as_ref() != Some(&places) {
             info!("tiles: {INVENTORY_MENU} tabs stand: {places}");
             w.places_told = Some(places);
         }
-        w.counted = usable(ui, menu, &tiles.view, &w.tabs, tab, &pieces)?;
+        w.counted = bevy::log::info_span!("tiles::inventory::usable")
+            .in_scope(|| usable(ui, menu, &tiles.view, &w.tabs, tab, &pieces))?;
         if let Some(missed) = w.counted.tab_missed.clone() {
             if w.fallbacks.insert(told_once(&missed)) {
                 warn!("{INVENTORY_MENU}: {missed}");
@@ -900,6 +985,16 @@ pub(crate) fn page(ui: &mut Ui, new: Option<Shown>, late: bool, tiles: &mut Inve
             w.panel_told = panel;
         }
         tiles.view.check_drawn(ui, &mut |line: String| info!("{line}"));
+        if navigation.is_none()
+            && !ui.has_pending_expressions()
+            && !scroll_pulsing(ui, &tiles.view)
+            && metrics == fonts.text_metrics()
+        {
+            w.steady = Some(SteadyCache {
+                key: SteadyKey::of(ui, menu, s, &tiles.view, fonts),
+                pieces: tiles.pieces.clone(),
+            });
+        }
     }
     Ok(menu)
 }
@@ -1010,6 +1105,7 @@ fn pass(p: &mut ItemsPage<'_, '_>, late: bool) -> Option<Result<TileId, String>>
     // hand-built page's). A list kept on STATS and back stays where it was.
     if p.tiles.written.was_open != pip.open() {
         p.tiles.written.was_open = pip.open();
+        p.tiles.written.steady = None;
         if pip.open() {
             p.tiles.view.scroll_to(Side::Player, 0.0);
         }
@@ -1054,6 +1150,7 @@ fn pass(p: &mut ItemsPage<'_, '_>, late: bool) -> Option<Result<TileId, String>>
     let due = stale || changed || refigured;
     // With the model gone (the Pip-Boy going down) the page stays as it was last written.
     let new = model.filter(|_| due).and_then(|m| {
+        let _project = bevy::log::info_span!("tiles::inventory::project").entered();
         if p.forms.is_none() {
             *p.forms = p.sources.play.as_ref().map(|w| Forms::new(w.lo, w.schema));
         }
@@ -1698,6 +1795,77 @@ mod tests {
     }
 
     #[test]
+    fn prepared_full_inventory_matches_expanded_rows_through_grouping_and_tabs() {
+        let make_tree = || tree_changed(|xml| xml.replace("</menu>", r#"
+            <template name="ySIDefault"><image name="ySIImage"/></template>
+            <template name="ySINoTag"><image name="ySIImage"/></template></menu>
+        "#));
+        let (mut ui, mut oracle) = (make_tree(), make_tree());
+        let (mut fast, mut expanded) = (InventoryTiles::default(), InventoryTiles::default());
+        expanded.view.prepare_rows = false;
+        let player = Side::Player as usize;
+        let mut first = shown(96, 31);
+        first.list.ysi_icons = false;
+        for (i, row) in first.list.lists[player].rows.iter_mut().enumerate() {
+            row.dim = i % 4 == 0;
+            row.equipped = i % 5 == 0;
+            if i % 3 == 0 {
+                row.ysi = Some(fnv_game::ui_ysi::YsiItemDisplay {
+                    tag: Some(format!("Group {}", i % 2)),
+                    icon: Some("interface\\icon.dds".into()),
+                    template: "ySIDefault".into(),
+                });
+            }
+        }
+        let mut grouped = first.clone();
+        grouped.list.ysi_icons = true;
+        grouped.list.lists[player].rows.sort_by_key(|row| row.ysi.as_ref().and_then(|ysi| ysi.tag.clone()));
+        grouped.list.lists[player].rows.truncate(72);
+        grouped.list.lists[player].rows.insert(0, row(200, "Group"));
+        grouped.list.lists[player].selected = Some(12);
+        let mut alternate = grouped.clone();
+        alternate.tab = 2;
+        alternate.list.lists[player].category = Category::Aid;
+        alternate.list.lists[player].rows = (300..348).map(|item| row(item, "Aid")).collect();
+        alternate.list.lists[player].selected = Some(2);
+
+        let row_state = |ui: &Ui, tiles: &InventoryTiles| {
+            rows(tiles).iter().map(|row| {
+                let text = list::child(ui, row.tile, ROW_TEXT).unwrap();
+                let marker = list::child(ui, row.tile, ROW_MARK).unwrap();
+                let icon = list::child(ui, row.tile, "ySIImage");
+                (row.key, ui.indexed_path_of(row.tile), ui.tile(row.tile).get("listindex").cloned(),
+                    ui.tile(row.tile).get("y").cloned(), ui.tile(text).get("string").cloned(),
+                    ui.tile(text).get("alpha").cloned(), ui.tile(marker).get("visible").cloned(),
+                    icon.and_then(|icon| ui.tile(icon).get("filename").cloned()))
+            }).collect::<Vec<_>>()
+        };
+        for snapshot in [first.clone(), grouped, alternate, first] {
+            let count = snapshot.list.lists[player].rows.len();
+            let menu = run(&mut ui, Some(snapshot.clone()), &mut fast).unwrap();
+            let other_menu = run(&mut oracle, Some(snapshot), &mut expanded).unwrap();
+            assert!(fast.view.prepare_rows);
+            assert!(!fast.view.windowed(Side::Player));
+            assert_eq!(rows(&fast).len(), count);
+            assert_eq!(row_state(&ui, &fast), row_state(&oracle, &expanded));
+            assert_eq!(fast.view.scroll_extent(Side::Player), expanded.view.scroll_extent(Side::Player));
+            assert_eq!(ui.trait_write_counts(), oracle.trait_write_counts());
+            let hit = |ui: &Ui, menu, tiles: &InventoryTiles, point| {
+                fnv_ui::input::hit(ui, &[menu], point, &measure)
+                    .and_then(|hit| items_tile(ui, &tiles.view, &tiles.written.tabs, hit.tile))
+            };
+            let mut row_hit = false;
+            for y in (55..245).step_by(5) {
+                let point = (45.0, f64::from(y));
+                let actual = hit(&ui, menu, &fast, point);
+                row_hit |= matches!(actual, Some(ItemsTile::Row(_)));
+                assert_eq!(actual, hit(&oracle, other_menu, &expanded, point));
+            }
+            assert!(row_hit);
+        }
+    }
+
+    #[test]
     fn the_model_writes_the_figures_rows_tabs_and_cards() {
         let (mut ui, mut t) = (tree(), InventoryTiles::default());
         let menu = run(&mut ui, Some(shown(3, 1)), &mut t).unwrap();
@@ -1795,14 +1963,16 @@ mod tests {
     #[test]
     fn rows_change_with_the_tab_and_keep_their_tiles_tabs_stay() {
         let (mut ui, mut t) = (tree(), InventoryTiles::default());
-        run(&mut ui, Some(shown(3, 0)), &mut t).unwrap();
+        run(&mut ui, Some(shown(48, 0)), &mut t).unwrap();
         let (tabs, first) = (t.written.tabs.clone(), rows(&t)[0].tile);
+        let retired = rows(&t)[47].tile;
         let mut s = shown(2, 0);
         s.tab = 4;
         run(&mut ui, Some(s), &mut t).unwrap();
         assert_eq!(t.written.tabs, tabs, "the tabs are made once");
         assert_eq!(rows(&t)[0].tile, first, "a row keeps what it stands for");
         assert_eq!(rows(&t).len(), 2);
+        assert!(!ui.is_live(retired));
         assert_eq!(at(&ui, TABLINE, "_CurrentTab"), 4.0);
     }
 

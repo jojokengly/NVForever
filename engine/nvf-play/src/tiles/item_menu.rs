@@ -97,12 +97,10 @@ pub struct Snapshot {
 
 /// The rows of a listing with their keys.
 pub fn rows_shown(rows: &[Row]) -> Vec<RowShown> {
-    let mut out: Vec<RowShown> = Vec::with_capacity(rows.len());
-    for (index, r) in rows.iter().enumerate() {
-        let Some(key) = RowKey::at(rows, index) else { continue };
-        out.push(RowShown { key, name: r.name.clone(), text: look::row_text(r), equipped: r.equipped || r.loaded, dim: r.dim, ysi: r.ysi.clone() });
-    }
-    out
+    rows.iter().zip(RowKey::iter(rows)).map(|(r, key)| RowShown {
+        key, name: r.name.clone(), text: look::row_text(r), equipped: r.equipped || r.loaded,
+        dim: r.dim, ysi: r.ysi.clone(),
+    }).collect()
 }
 
 /// The tile menu's state: what input and the writer share.
@@ -111,6 +109,7 @@ pub struct MenuTiles {
     /// The menu while it is drawn from tiles (the adapter's decision this frame).
     pub menu: Option<TileId>,
     pub(super) rows: [Vec<RowTile<RowKey>>; 2],
+    pub(super) prepare_rows: bool,
     paths: &'static Paths,
     views: [ListView<RowKey>; 2],
     shown: Option<Snapshot>,
@@ -155,7 +154,7 @@ impl MenuTiles {
     pub fn name(&self) -> &'static str { self.paths.menu }
 
     pub fn new(paths: &'static Paths) -> Self {
-        Self { paths, menu: None, rows: Default::default(), views: Default::default(), shown: None,
+        Self { paths, menu: None, rows: Default::default(), prepare_rows: false, views: Default::default(), shown: None,
             written_in: None, sizes: Default::default(), text_scale:1.0, drag: None, drawn: [None; 2], warned: false }
     }
 }
@@ -172,10 +171,11 @@ pub(super) fn on(b: bool) -> Value {
 
 /// [design] Reconcile row identity and write the common list content.
 pub fn write_lists(ui: &mut Ui, s: &Snapshot, st: &mut MenuTiles) {
+    let mem = fnv_ui::MemSource::default();
     for side in SIDES {
         let i = side as usize;
         let wanted: Vec<Wanted<'_, RowKey>> = s.lists[i].rows.iter().map(|r| Wanted { key: &r.key, name: &r.name }).collect();
-        list::reconcile(ui, st.paths.lists[i], st.paths.template, &mut st.rows[i], &wanted);
+        list::reconcile_keyed_at(ui, st.paths.lists[i], st.paths.template, &mut st.rows[i], &wanted, 0, st.prepare_rows);
         for (row, shown) in st.rows[i].iter().zip(&s.lists[i].rows) {
             if let Some(t) = list::child(ui, row.tile, st.paths.row_text) {
                 ui.set_trait(t, "string", Value::Str(shown.text.clone()));
@@ -185,7 +185,7 @@ pub fn write_lists(ui: &mut Ui, s: &Snapshot, st: &mut MenuTiles) {
                 ui.set_trait(t, "visible", on(shown.equipped));
             }
             if s.ysi_icons {
-                fnv_game::ui_ysi::apply_row_icon(ui, &fnv_ui::MemSource::default(), row.tile, shown.ysi.as_ref());
+                fnv_game::ui_ysi::apply_row_icon(ui, &mem, row.tile, shown.ysi.as_ref());
             } else {
                 fnv_game::ui_ysi::remove_row_icon(ui, row.tile);
             }
@@ -340,7 +340,7 @@ impl MenuTiles {
 
     /// The menu closed: nothing of it stays for the next (the warning does).
     pub fn close(&mut self) {
-        *self = MenuTiles { warned: self.warned, ..Self::new(self.paths) };
+        *self = MenuTiles { warned: self.warned, prepare_rows: self.prepare_rows, ..Self::new(self.paths) };
     }
 
     /// Logged when the scroll drawn changes, and when it is not the value written (smoke reads

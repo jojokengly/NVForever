@@ -68,6 +68,7 @@ use crate::upscaler::prep::{UpscaleCamera, UpscaleSettings};
 use crate::volumetric_clouds::{needs_write, refined_rays_capped, variant_suffix, view_variant, CloudLevel, CloudVolumeUniform, RAY_BUDGET, VIEWS_DEF};
 use bevy::asset::{RenderAssetUsages, UntypedAssetId};
 use bevy::camera::MainPassResolutionOverride;
+use bevy::core_pipeline::mip_generation::experimental::depth::ViewDepthPyramid;
 use bevy::core_pipeline::{Core3d, Core3dSystems, FullscreenShader};
 use bevy::diagnostic::FrameCount;
 use bevy::image::ImageSampler;
@@ -77,12 +78,13 @@ use bevy::render::camera::TemporalJitter;
 use bevy::render::diagnostic::RecordDiagnostics;
 use bevy::render::erased_render_asset::ErasedRenderAssets;
 use bevy::render::render_asset::RenderAssets;
-use bevy::render::render_resource::binding_types::{sampler, texture_2d, texture_3d, uniform_buffer};
+use bevy::render::render_resource::binding_types::{sampler, texture_2d, texture_2d_array, texture_3d, texture_storage_2d, uniform_buffer};
 use bevy::render::render_resource::{
-    AddressMode, BindGroup, BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, BufferId, CachedPipelineState, CachedRenderPipelineId,
-    ColorTargetState, ColorWrites, Extent3d, FilterMode, FragmentState, LoadOp, Operations, PipelineCache, RenderPassColorAttachment, RenderPassDescriptor,
-    RenderPipeline, RenderPipelineDescriptor, Sampler, SamplerBindingType, SamplerDescriptor, SamplerId, ShaderStages, ShaderType, StoreOp, TextureDescriptor,
-    TextureDimension, TextureFormat, TextureSampleType, TextureUsages, TextureView, TextureViewId, UniformBuffer,
+    AddressMode, BindGroup, BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, BufferId, CachedComputePipelineId, CachedPipelineState,
+    CachedRenderPipelineId, ColorTargetState, ColorWrites, ComputePassDescriptor, ComputePipelineDescriptor, Extent3d, FilterMode, FragmentState, LoadOp,
+    Operations, PipelineCache, RenderPassColorAttachment, RenderPassDescriptor, RenderPipeline, RenderPipelineDescriptor, Sampler, SamplerBindingType,
+    SamplerDescriptor, SamplerId, ShaderStages, ShaderType, StorageTextureAccess, StoreOp, TextureDescriptor, TextureDimension, TextureFormat,
+    TextureSampleType, TextureUsages, TextureView, TextureViewId, UniformBuffer,
 };
 use bevy::render::renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery};
 use bevy::render::sync_world::{MainEntity, RenderEntity};
@@ -1143,7 +1145,7 @@ pub fn far_image(size: UVec2) -> Image {
         RenderAssetUsages::default(),
     );
     image.texture_descriptor.label = Some("medium_far_light");
-    image.texture_descriptor.usage = TextureUsages::TEXTURE_BINDING | TextureUsages::RENDER_ATTACHMENT;
+    image.texture_descriptor.usage = TextureUsages::TEXTURE_BINDING | TextureUsages::RENDER_ATTACHMENT | TextureUsages::STORAGE_BINDING;
     image.sampler = ImageSampler::linear();
     image
 }
@@ -1324,12 +1326,230 @@ fn medium_in_use(request: Res<MediumRequest>, active: Res<MediumActive>) -> bool
 
 pub struct MediumPlugin;
 
+/// Embedded 8x8 workgroup-compacted compute cloud trace shader (R6-A1):
+/// - Uses the exact conservative `mip = 4` + `margin = f32(side) + 2.0` 2x2 `ViewDepthPyramid`
+///   occlusion check from `medium_trace.wesl`, reading `sky_cutoff` from `medium.tiles.w`.
+/// - Writes `OCCLUDED_DISTANCE = -2.0` for geometry-occluded tiles (preserving
+///   `medium_resolve.wesl`'s `own_d < -1.5` early-out and `td < -1.5` silhouette exclusion)
+///   and `EMPTY_DISTANCE = -1.0` for unoccluded below-horizon slab misses.
+/// - Compacts only active `!occluded && slab_hit` tiles into dense warp lanes (`0..active_count`)
+///   so Warp 1 exits immediately whenever `<= 32` lanes in an 8x8 tile need cloud marching.
+const TRACE_COMPUTE_SHADER: Handle<Shader> = bevy::asset::uuid_handle!("7c4e91b2-3a6d-4f10-8e25-9b1c6d4a2e88");
+
+pub(crate) const MEDIUM_TRACE_COMPUTE_SRC: &str = r#"
+import nvforever::volumetric_clouds_march::{CloudVolume, MediumRay, MediumSample, vc_horizon_fade, vc_refined_spans, vc_trace_refined_spans};
+
+struct MediumTrace {
+    world_from_clip: mat4x4<f32>,
+    origin: vec4<f32>,
+    grid: vec4<f32>,
+    tiles: vec4<f32>,
+}
+
+@group(0) @binding(0) var<uniform> medium: MediumTrace;
+@group(0) @binding(1) var<uniform> volume: CloudVolume;
+@group(0) @binding(2) var noise_base: texture_3d<f32>;
+@group(0) @binding(3) var noise_sampler: sampler;
+@group(0) @binding(4) var noise_erosion: texture_3d<f32>;
+
+@group(1) @binding(0) var depth_pyramid: texture_2d<f32>;
+@group(1) @binding(1) var out_light: texture_storage_2d<rgba16float, write>;
+@group(1) @binding(2) var out_distance: texture_storage_2d<r32float, write>;
+
+const F16_ONE_FROM: f32 = 0.99975586;
+const EMPTY_DISTANCE: f32 = -1.0;
+const OCCLUDED_DISTANCE: f32 = -2.0;
+
+var<workgroup> wg_active: atomic<u32>;
+var<workgroup> wg_hiz: array<f32, 64>;
+var<workgroup> wg_compact: array<u32, 64>;
+var<workgroup> wg_compact_texel: array<vec2<u32>, 64>;
+var<workgroup> wg_compact_dir: array<vec3<f32>, 64>;
+var<workgroup> wg_compact_spans: array<vec4<f32>, 64>;
+
+fn medium_tile_occluded(
+    tile: vec2<u32>,
+    side: u32,
+    fsize: vec2<f32>,
+    margin: f32,
+    sky_cutoff: f32,
+    mip: u32,
+    mip_size: vec2<i32>,
+    wg_p_min: vec2<i32>,
+) -> bool {
+    let uv_min = clamp((vec2<f32>(tile) * f32(side) - margin) / fsize, vec2<f32>(0.0), vec2<f32>(1.0));
+    let uv_max = clamp((vec2<f32>(tile + vec2<u32>(1u)) * f32(side) + margin) / fsize, vec2<f32>(0.0), vec2<f32>(1.0));
+    let p_min = clamp(vec2<i32>(floor(uv_min * vec2<f32>(mip_size))), vec2<i32>(0), mip_size - vec2<i32>(1));
+    let p_max = clamp(vec2<i32>(floor(uv_max * vec2<f32>(mip_size))), vec2<i32>(0), mip_size - vec2<i32>(1));
+    var min_d = 1.0;
+    for (var py = p_min.y; py <= p_max.y; py++) {
+        let dy = py - wg_p_min.y;
+        for (var px = p_min.x; px <= p_max.x; px++) {
+            let dx = px - wg_p_min.x;
+            var d: f32;
+            if dx >= 0 && dx < 8 && dy >= 0 && dy < 8 {
+                d = wg_hiz[u32(dy) * 8u + u32(dx)];
+            } else {
+                d = textureLoad(depth_pyramid, vec2<i32>(px, py), i32(mip)).r;
+            }
+            min_d = min(min_d, d);
+        }
+    }
+    return min_d > sky_cutoff;
+}
+
+fn medium_cloud_empty(v: CloudVolume) -> bool {
+    return v.march.z <= 0.0 || v.slab.y <= 0.0 || v.slab.z <= 0.0 || (v.scale.w <= 1e-4 && v.profile.y <= 1e-4);
+}
+
+fn medium_ray_dir(frag: vec2<f32>) -> vec3<f32> {
+    let uv = frag / max(medium.grid.xy, vec2<f32>(1.0));
+    let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    let p = medium.world_from_clip * vec4<f32>(ndc, 1.0, 1.0);
+    return normalize(p.xyz / p.w);
+}
+
+fn medium_corner_fast(tile: vec2<u32>, size: vec2<u32>, phase: u32, side: u32) -> vec2<u32> {
+    let w = clamp(size.x - min(side * tile.x, size.x), 1u, side);
+    let h = clamp(size.y - min(side * tile.y, size.y), 1u, side);
+    if side == 3u {
+        if w == 3u && h == 3u {
+            let p = phase % 9u;
+            let col = p % 3u;
+            return vec2<u32>((col + tile.y) % 3u, (p / 3u + col + tile.x) % 3u);
+        }
+        let p = phase % (w * h);
+        let col = p % w;
+        return vec2<u32>((col + tile.y) % w, (p / w + col + tile.x) % h);
+    }
+    let k = (phase + ((tile.x + tile.y) & 1u)) & 3u;
+    let odd = k & 1u;
+    let row = k >> 1u;
+    let x = select(0u, select(odd, odd ^ row, h == 2u), w == 2u);
+    let y = select(0u, select(odd, row, w == 2u), h == 2u);
+    return vec2<u32>(x, y);
+}
+
+fn medium_offset(texel: vec2<u32>, phase: u32, mode: u32, cycle: u32) -> f32 {
+    if mode == 3u {
+        return 0.5;
+    }
+    let p = vec2<f32>(texel);
+    let turn = 0.6180339887 * f32((phase / max(cycle, 1u)) % 64u);
+    if mode == 2u {
+        return fract(fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715)))) + turn);
+    }
+    let spatial = fract(0.5 + p.x * 0.7548776662 + p.y * 0.5698402910);
+    if mode == 1u {
+        return spatial;
+    }
+    return fract(spatial + turn);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn medium_trace_tiles_compute(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_id) local_id: vec3<u32>,
+    @builtin(local_invocation_index) lid: u32,
+) {
+    let out_dim = textureDimensions(out_light);
+    let wg_base = wg.xy * vec2<u32>(8u, 8u);
+    let fsize = max(medium.grid.xy, vec2<f32>(1.0));
+    let size = vec2<u32>(fsize);
+    let phase = u32(medium.tiles.x);
+    let side = clamp(u32(medium.tiles.z), 1u, 3u);
+    let sky_cutoff = medium.tiles.w;
+    let pyr_base = textureDimensions(depth_pyramid, 0);
+    let hiz_enabled = sky_cutoff > 0.0 && pyr_base.x > 1u;
+    // Dilate by one full tile on every side (3x3 resolve neighborhood) plus 2 half-res texels
+    // (~4 full-res pixels) to cover bilinear upsample and 4x MSAA silhouette edges.
+    let margin = f32(side) + 2.0;
+    let mip = min(4u, textureNumLevels(depth_pyramid) - 1u);
+    let mip_size = vec2<i32>(textureDimensions(depth_pyramid, i32(mip)));
+    let wg_uv_min = clamp((vec2<f32>(wg_base) * f32(side) - margin) / fsize, vec2<f32>(0.0), vec2<f32>(1.0));
+    let wg_p_min = clamp(vec2<i32>(floor(wg_uv_min * vec2<f32>(mip_size))), vec2<i32>(0), mip_size - vec2<i32>(1));
+
+    if lid == 0u {
+        atomicStore(&wg_active, 0u);
+    }
+    if hiz_enabled {
+        let sample_p = min(wg_p_min + vec2<i32>(local_id.xy), mip_size - vec2<i32>(1));
+        wg_hiz[lid] = textureLoad(depth_pyramid, sample_p, i32(mip)).r;
+    }
+    workgroupBarrier();
+
+    let tile = wg_base + local_id.xy;
+    let in_bounds = tile.x < out_dim.x && tile.y < out_dim.y;
+
+    var ray_active = false;
+    var write_dist = EMPTY_DISTANCE;
+    var lane_texel = vec2<u32>(0u);
+    var lane_dir = vec3<f32>(0.0);
+    var lane_spans = vec4<f32>(0.0);
+    if in_bounds {
+        if hiz_enabled && medium_tile_occluded(tile, side, fsize, margin, sky_cutoff, mip, mip_size, wg_p_min) {
+            write_dist = OCCLUDED_DISTANCE;
+        } else if !medium_cloud_empty(volume) {
+            let texel = side * tile + medium_corner_fast(tile, size, phase, side);
+            let dir = medium_ray_dir(vec2<f32>(texel) + 0.5);
+            let ray = MediumRay(medium.origin.xyz, dir, 0.0, medium.grid.w, medium.origin.w);
+            let spans = vc_refined_spans(ray, volume);
+            if (spans.y > spans.x && vc_horizon_fade(spans.x, volume.slab.w) > 0.0)
+                || (spans.w > spans.z && vc_horizon_fade(spans.z, volume.slab.w) > 0.0)
+            {
+                ray_active = true;
+                lane_texel = texel;
+                lane_dir = dir;
+                lane_spans = spans;
+            }
+        }
+    }
+    if ray_active {
+        let slot = atomicAdd(&wg_active, 1u);
+        wg_compact[slot] = lid;
+        wg_compact_texel[slot] = lane_texel;
+        wg_compact_dir[slot] = lane_dir;
+        wg_compact_spans[slot] = lane_spans;
+    } else if in_bounds {
+        textureStore(out_light, vec2<i32>(tile), vec4<f32>(0.0, 0.0, 0.0, 1.0));
+        textureStore(out_distance, vec2<i32>(tile), vec4<f32>(write_dist, 0.0, 0.0, 0.0));
+    }
+    workgroupBarrier();
+
+    let active_count = atomicLoad(&wg_active);
+    if active_count == 0u || lid >= active_count {
+        return;
+    }
+    let orig_lid = wg_compact[lid];
+    let orig_tile = wg_base + vec2<u32>(orig_lid & 7u, orig_lid >> 3u);
+    let texel = wg_compact_texel[lid];
+    let dir = wg_compact_dir[lid];
+    let spans = wg_compact_spans[lid];
+    let ray = MediumRay(medium.origin.xyz, dir, 0.0, medium.grid.w, medium.origin.w);
+    let s = vc_trace_refined_spans(ray, spans, medium_offset(texel, phase, u32(medium.tiles.y), side * side), noise_base, noise_sampler, noise_erosion, volume);
+    if s.transmittance >= F16_ONE_FROM {
+        textureStore(out_light, vec2<i32>(orig_tile), vec4<f32>(0.0, 0.0, 0.0, 1.0));
+        textureStore(out_distance, vec2<i32>(orig_tile), vec4<f32>(EMPTY_DISTANCE, 0.0, 0.0, 0.0));
+    } else {
+        textureStore(out_light, vec2<i32>(orig_tile), vec4<f32>(s.colour, s.transmittance));
+        textureStore(out_distance, vec2<i32>(orig_tile), vec4<f32>(s.hit_distance, 0.0, 0.0, 0.0));
+    }
+}
+"#;
+
 impl Plugin for MediumPlugin {
     fn build(&self, app: &mut App) {
         bevy::asset::embedded_asset!(app, "medium_trace.wesl");
         bevy::asset::embedded_asset!(app, "medium_resolve.wesl");
         bevy::asset::embedded_asset!(app, "volumetric_clouds_lightvol.wesl");
         bevy::asset::load_internal_asset!(app, UPSAMPLE_SHADER, "medium_upsample.wesl", |s, _| Shader::from_wesl(s, "embedded://nvforever/medium_upsample.wesl"));
+        if let Some(mut shaders) = app.world_mut().get_resource_mut::<Assets<Shader>>() {
+            let _ = shaders.insert(
+                &TRACE_COMPUTE_SHADER,
+                Shader::from_wesl(MEDIUM_TRACE_COMPUTE_SRC, "embedded://nvforever/medium_trace_compute.wesl"),
+            );
+        }
+        reflection::register_shaders(app);
         let link = MediumLink::default();
         let gate = MediumGate::default();
         app.insert_resource(link.clone())
@@ -1361,6 +1581,7 @@ impl Plugin for MediumPlugin {
             .init_resource::<MediumPipelines>()
             .init_resource::<MediumHistory>()
             .init_resource::<crate::volumetric_clouds_lightvol::gpu::LvGpu>()
+            .add_systems(Render, prewarm_compute_pipelines.in_set(RenderSystems::Prepare))
             .add_systems(ExtractSchedule, extract_medium.run_if(move || a.is_open()))
             .add_systems(Render, prepare_medium.in_set(RenderSystems::PrepareResources).run_if(move || b.is_open()))
             .add_systems(Render, publish_verdict.in_set(RenderSystems::Cleanup).run_if(move || d.is_open()))
@@ -1600,12 +1821,19 @@ pub(crate) struct MediumPipelines(Option<Pipelines>);
 
 pub(crate) struct Pipelines {
     trace_layout: BindGroupLayoutDescriptor,
+    depth_layout: BindGroupLayoutDescriptor,
+    depth_dummy: TextureView,
     resolve_layout: BindGroupLayoutDescriptor,
+    compute_trace_layout: BindGroupLayoutDescriptor,
+    compute_trace_lv_layout: BindGroupLayoutDescriptor,
+    compute_out_layout: BindGroupLayoutDescriptor,
     sampler: Sampler,
     /// The trace without a view and its view variant (volumetric_clouds.rs `view_variant`), each queued the
     /// first time it is the one to draw with.
     reference: [Option<CachedRenderPipelineId>; 2],
     tiles: [Option<CachedRenderPipelineId>; 2],
+    /// 8x8 tile workgroup-compacted compute pipelines (index 0: legacy, index 1: `LIGHT_VOLUME`) [R6-A1].
+    tiles_compute: [Option<CachedComputePipelineId>; 2],
     resolve: Option<CachedRenderPipelineId>,
 }
 
@@ -1626,6 +1854,8 @@ pub struct HistoryKey {
 }
 
 type TraceGroupKey = (BufferId, BufferId, TextureViewId, SamplerId, TextureViewId);
+type ComputeTraceGroupKey = (TraceGroupKey, Option<[TextureViewId; 2]>);
+type ComputeOutGroupKey = (TextureViewId, TextureViewId, TextureViewId);
 type ResolveGroupKey = (BufferId, TextureViewId, TextureViewId, TextureViewId, TextureViewId);
 
 /// The default mode's history and what the render world remembers between frames.
@@ -1650,6 +1880,9 @@ pub(crate) struct MediumHistory {
     /// The bind groups kept while their buffers and views stay the same; the
     /// reconstruction's by which history set it reads.
     trace_group: Option<(TraceGroupKey, BindGroup)>,
+    compute_trace_group: Option<(ComputeTraceGroupKey, BindGroup)>,
+    compute_out_group: Option<(ComputeOutGroupKey, BindGroup)>,
+    depth_group: Option<(TextureViewId, BindGroup)>,
     resolve_groups: [Option<(ResolveGroupKey, BindGroup)>; 2],
     /// The history's cuts, tallied for the log (#3032 B1b).
     cuts: CutTally,
@@ -1994,7 +2227,7 @@ fn extract_medium(
     (frame_count, time): (Extract<Res<FrameCount>>, Extract<Res<Time<Real>>>),
     loading: Extract<Option<Res<nvf_play::loading::Loading>>>,
     play_state: Extract<Option<Res<State<nvf_play::PlayState>>>>,
-    marked: Query<Entity, Or<(With<MediumView>, With<MediumPass>)>>,
+    marked: Query<(Entity, Has<MediumView>, Has<MediumPass>), Or<(With<MediumView>, With<MediumPass>)>>,
     (mut frame, mut history): (ResMut<MediumFrame>, ResMut<MediumHistory>),
 ) {
     // The capped line once per activation of the row: re-armed
@@ -2034,15 +2267,21 @@ fn extract_medium(
         camera,
     });
     let owner = main.filter(|_| frame.0.is_some()).map(|m| m.1);
-    for e in &marked {
+    let mut owner_has_view = false;
+    for (e, has_view, has_pass) in &marked {
         if Some(e) == owner {
-            commands.entity(e).try_remove::<MediumPass>();
+            owner_has_view = has_view;
+            if has_pass {
+                commands.entity(e).try_remove::<MediumPass>();
+            }
         } else {
             commands.entity(e).try_remove::<(MediumView, MediumPass)>();
         }
     }
     if let Some(e) = owner {
-        commands.entity(e).try_insert(MediumView);
+        if !owner_has_view {
+            commands.entity(e).try_insert(MediumView);
+        }
     }
 }
 
@@ -2106,9 +2345,18 @@ fn prepare_medium(
         }
         // Off (or nothing to trace) frees everything that holds a texture view of the history,
         // the trace targets, the cover or the buffers.
-        if history.set.is_some() || history.trace_group.is_some() || history.resolve_groups.iter().any(Option::is_some) {
+        if history.set.is_some()
+            || history.trace_group.is_some()
+            || history.compute_trace_group.is_some()
+            || history.compute_out_group.is_some()
+            || history.depth_group.is_some()
+            || history.resolve_groups.iter().any(Option::is_some)
+        {
             history.set = None;
             history.trace_group = None;
+            history.compute_trace_group = None;
+            history.compute_out_group = None;
+            history.depth_group = None;
             history.resolve_groups = [None, None];
         }
         lv.clear();
@@ -2139,7 +2387,7 @@ fn prepare_medium(
         let render = resolution.map_or(view.viewport.zw(), |r| r.0).max(UVec2::ONE);
         let wanted = buffer_size(render, mode, trace.scale);
         link.set_wanted(Wanted { epoch: trace.epoch, size: wanted });
-        let pl = pipelines.0.get_or_insert_with(|| make_pipelines(&device));
+        let pl = pipelines.0.get_or_insert_with(|| make_pipelines(&device, &queue, &cache));
         let shader = || assets.load("embedded://nvforever/medium_trace.wesl");
         // This frame's uniform picks the variant (a live change of the view asks for the other one then;
         // both ids are kept).
@@ -2151,6 +2399,22 @@ fn prepare_medium(
             }
             MediumMode::Default => {
                 pl.tiles[usize::from(views)].get_or_insert_with(|| cache.queue_render_pipeline(trace_pipeline(&pl.trace_layout, shader(), label, entry, &fullscreen, views)));
+                if !views {
+                    pl.tiles_compute[0].get_or_insert_with(|| {
+                        cache.queue_compute_pipeline(trace_compute_pipeline(
+                            &pl.compute_trace_layout,
+                            &pl.compute_out_layout,
+                            false,
+                        ))
+                    });
+                    pl.tiles_compute[1].get_or_insert_with(|| {
+                        cache.queue_compute_pipeline(trace_compute_pipeline(
+                            &pl.compute_trace_lv_layout,
+                            &pl.compute_out_layout,
+                            true,
+                        ))
+                    });
+                }
                 pl.resolve.get_or_insert_with(|| cache.queue_render_pipeline(resolve_pipeline(&pl.resolve_layout, assets.load("embedded://nvforever/medium_resolve.wesl"), &fullscreen)));
             }
         }
@@ -2159,6 +2423,17 @@ fn prepare_medium(
         let extent = image.texture_descriptor.size;
         let size = UVec2::new(extent.width, extent.height);
         let mut uniform = prepared_trace_uniform(view.world_from_view.to_matrix(), view.clip_from_view, size, now, mode, *TILE);
+        // Main tiled view: `tiles.w` is unused by tiled mode (mirror height lives in reference
+        // mode). Pass the conservative Reverse-Z sky depth cutoff (`near / (0.75 * SKY_DEPTH_FROM)`):
+        // the opaque atmosphere dome sits at 175k..350k units (`ndc_z <= near / 175k`), so any tile
+        // whose dilated Hi-Z min-depth exceeds `near / 118k` is guaranteed foreground geometry.
+        if mode == MediumMode::Default {
+            let near = view.clip_from_view.w_axis.z;
+            if near.is_finite() && near > 0.0 {
+                uniform.tiles.w = near / (0.75 * crate::sky::SKY_DEPTH_FROM);
+            }
+        }
+        let sky_cutoff = uniform.tiles.w;
         // Once per activation, level, settled weather and live edit until one is found: whether these
         // settings make the march cap a ray's work (probes from the camera at its real spread, so once
         // the buffer has the wanted size, volumetric_clouds.rs). Its fine cells grow together (#3032
@@ -2167,20 +2442,22 @@ fn prepare_medium(
             history.told_capped = true;
             info!("volumetric clouds: the refined march is capped at {RAY_BUDGET} evaluations a ray (probes, fine samples and light taps): with these settings a ray found by sampling the elevations every 0.1 degree has fine cells wider than the detail bound asks");
         }
-        let target = |label: &'static str, format: TextureFormat, at: UVec2| TextureDescriptor {
+        let target = |label: &'static str, format: TextureFormat, at: UVec2, storage: bool| TextureDescriptor {
             label: Some(label),
             size: Extent3d { width: at.x, height: at.y, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
             dimension: TextureDimension::D2,
             format,
-            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+            usage: TextureUsages::RENDER_ATTACHMENT
+                | TextureUsages::TEXTURE_BINDING
+                | if storage { TextureUsages::STORAGE_BINDING } else { TextureUsages::empty() },
             view_formats: &[],
         };
         let (trace_light, distance, next) = match mode {
             MediumMode::Reference => {
                 history.set = None;
-                (None, textures.get(&device, target("medium_far_distance", DISTANCE_FORMAT, size)), None)
+                (None, textures.get(&device, target("medium_far_distance", DISTANCE_FORMAT, size, false)), None)
             }
             MediumMode::Default => {
                 let key = HistoryKey { view: owner, samples: msaa.samples(), jitter, render, size, epoch: trace.epoch };
@@ -2196,7 +2473,7 @@ fn prepare_medium(
                     info!("{line}");
                 }
                 let Some(set) = history.set.as_ref() else { continue };
-                uniform.tiles = Vec4::new(phase_upload(set.phase, *TILE), OFFSETS.code(), *TILE as f32, 0.0);
+                uniform.tiles = Vec4::new(phase_upload(set.phase, *TILE), OFFSETS.code(), *TILE as f32, sky_cutoff);
                 let origin = view.world_from_view.translation();
                 let prev = set.prev.unwrap_or(PrevView { clip_from_rel: Mat4::IDENTITY, world_from_clip: Mat4::IDENTITY, origin });
                 let delta = origin - prev.origin;
@@ -2225,7 +2502,11 @@ fn prepare_medium(
                     sky_cuts: trace.sky_cuts,
                     reset,
                 };
-                (Some(textures.get(&device, target("medium_trace_light", FAR_FORMAT, at))), textures.get(&device, target("medium_trace_distance", DISTANCE_FORMAT, at)), Some(next))
+                (
+                    Some(textures.get(&device, target("medium_trace_light", FAR_FORMAT, at, !views))),
+                    textures.get(&device, target("medium_trace_distance", DISTANCE_FORMAT, at, !views)),
+                    Some(next),
+                )
             }
         };
         let gpu = &mut *gpu;
@@ -2312,8 +2593,45 @@ fn prepare_medium(
     }
 }
 
-/// The bind group layouts and the history's sampler.
-fn make_pipelines(device: &RenderDevice) -> Pipelines {
+/// Group 1 bind group layout for `medium_trace_tiles_refined`: the view's Hi-Z min-depth pyramid
+/// (or a `1x1` zero fallback when occlusion culling is disabled).
+fn depth_pyramid_layout() -> BindGroupLayoutDescriptor {
+    BindGroupLayoutDescriptor::new(
+        "medium_trace_depth_layout",
+        &BindGroupLayoutEntries::single(
+            ShaderStages::FRAGMENT,
+            texture_2d(TextureSampleType::Float { filterable: false }),
+        ),
+    )
+}
+
+/// One-shot startup prewarm on `RenderApp`: queues **both** `tiles_compute[0]` (legacy) and
+/// `tiles_compute[1]` (`LIGHT_VOLUME`) compute pipelines immediately during loading so a
+/// Sun->Moon `light jumped` front drop never stalls `record+submit` compiling a cold PSO (R6-A1).
+fn prewarm_compute_pipelines(
+    mut pipelines: ResMut<MediumPipelines>,
+    device: Res<RenderDevice>,
+    queue: Res<RenderQueue>,
+    cache: Res<PipelineCache>,
+    mut done: Local<bool>,
+) {
+    if *done {
+        return;
+    }
+    *done = true;
+    pipelines.0.get_or_insert_with(|| make_pipelines(&device, &queue, &cache));
+}
+
+/// Returns `true` iff the cloud cover uniform has zero active cloud density (`u.amount <= 1e-4`),
+/// allowing `medium_trace` and `medium_reconstruct` to clear directly in O(1) (R6-A1).
+#[inline]
+pub fn medium_cloud_cover_empty(u: &CloudVolumeUniform) -> bool {
+    u.march.z <= 0.0 || u.slab.y <= 0.0 || u.slab.z <= 0.0 || (u.scale.w <= 1e-4 && u.profile.y <= 1e-4)
+}
+
+/// The bind group layouts and the history's sampler. Also queues both `tiles_compute[0]` and
+/// `tiles_compute[1]` immediately at init so legacy-vs-lightvol switches never stall (R6-A1).
+fn make_pipelines(device: &RenderDevice, queue: &RenderQueue, cache: &PipelineCache) -> Pipelines {
     // medium_trace.wesl's bindings 0-4, in order: the trace's uniform, the march's uniform, the
     // clouds' base noise (3D), its repeating linear sampler, the erosion noise (3D) (#3032 stage
     // 2b).
@@ -2330,6 +2648,24 @@ fn make_pipelines(device: &RenderDevice) -> Pipelines {
             ),
         ),
     );
+    let depth_layout = depth_pyramid_layout();
+    let dummy_tex = device.create_texture(&TextureDescriptor {
+        label: Some("medium_trace_depth_dummy"),
+        size: Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format: TextureFormat::R32Float,
+        usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        dummy_tex.as_image_copy(),
+        &0.0f32.to_le_bytes(),
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4), rows_per_image: Some(1) },
+        Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+    );
+    let depth_dummy = dummy_tex.create_view(&default());
     // medium_resolve.wesl's bindings 0-5: the uniform, the trace's light and distance, the
     // history's light (sampled bilinear), its sampler, its distance and age.
     let resolve_layout = BindGroupLayoutDescriptor::new(
@@ -2346,6 +2682,45 @@ fn make_pipelines(device: &RenderDevice) -> Pipelines {
             ),
         ),
     );
+    let compute_trace_layout = BindGroupLayoutDescriptor::new(
+        "medium_trace_compute_layout",
+        &BindGroupLayoutEntries::sequential(
+            ShaderStages::COMPUTE,
+            (
+                uniform_buffer::<MediumTraceUniform>(false),
+                uniform_buffer::<CloudVolumeUniform>(false),
+                texture_3d(TextureSampleType::Float { filterable: true }),
+                sampler(SamplerBindingType::Filtering),
+                texture_3d(TextureSampleType::Float { filterable: true }),
+            ),
+        ),
+    );
+    let compute_trace_lv_layout = BindGroupLayoutDescriptor::new(
+        "medium_trace_compute_lv_layout",
+        &BindGroupLayoutEntries::sequential(
+            ShaderStages::COMPUTE,
+            (
+                uniform_buffer::<MediumTraceUniform>(false),
+                uniform_buffer::<CloudVolumeUniform>(false),
+                texture_3d(TextureSampleType::Float { filterable: true }),
+                sampler(SamplerBindingType::Filtering),
+                texture_3d(TextureSampleType::Float { filterable: true }),
+                texture_2d_array(TextureSampleType::Float { filterable: true }),
+                texture_2d_array(TextureSampleType::Float { filterable: true }),
+            ),
+        ),
+    );
+    let compute_out_layout = BindGroupLayoutDescriptor::new(
+        "medium_trace_compute_out_layout",
+        &BindGroupLayoutEntries::sequential(
+            ShaderStages::COMPUTE,
+            (
+                texture_2d(TextureSampleType::Float { filterable: false }),
+                texture_storage_2d(FAR_FORMAT, StorageTextureAccess::WriteOnly),
+                texture_storage_2d(DISTANCE_FORMAT, StorageTextureAccess::WriteOnly),
+            ),
+        ),
+    );
     let sampler = device.create_sampler(&SamplerDescriptor {
         label: Some("medium_history_sampler"),
         mag_filter: FilterMode::Linear,
@@ -2354,7 +2729,57 @@ fn make_pipelines(device: &RenderDevice) -> Pipelines {
         address_mode_v: AddressMode::ClampToEdge,
         ..default()
     });
-    Pipelines { trace_layout, resolve_layout, sampler, reference: [None; 2], tiles: [None; 2], resolve: None }
+    let tiles_compute = [
+        Some(cache.queue_compute_pipeline(trace_compute_pipeline(
+            &compute_trace_layout,
+            &compute_out_layout,
+            false,
+        ))),
+        Some(cache.queue_compute_pipeline(trace_compute_pipeline(
+            &compute_trace_lv_layout,
+            &compute_out_layout,
+            true,
+        ))),
+    ];
+    Pipelines {
+        trace_layout,
+        depth_layout,
+        depth_dummy,
+        resolve_layout,
+        compute_trace_layout,
+        compute_trace_lv_layout,
+        compute_out_layout,
+        sampler,
+        reference: [None; 2],
+        tiles: [None; 2],
+        tiles_compute,
+        resolve: None,
+    }
+}
+
+/// 8x8 tile workgroup-compacted compute trace pipeline (R6-A1).
+fn trace_compute_pipeline(
+    trace_layout: &BindGroupLayoutDescriptor,
+    out_layout: &BindGroupLayoutDescriptor,
+    light_volume: bool,
+) -> ComputePipelineDescriptor {
+    ComputePipelineDescriptor {
+        label: Some(if light_volume {
+            "medium_trace_tiles_compute_light_volume_pipeline".into()
+        } else {
+            "medium_trace_tiles_compute_pipeline".into()
+        }),
+        layout: vec![trace_layout.clone(), out_layout.clone()],
+        shader: TRACE_COMPUTE_SHADER,
+        shader_defs: if light_volume {
+            vec![crate::volumetric_clouds_lightvol::gpu::LV_DEF.into()]
+        } else {
+            Vec::new()
+        },
+        entry_point: Some("medium_trace_tiles_compute".into()),
+        zero_initialize_workgroup_memory: false,
+        ..default()
+    }
 }
 
 /// The noise textures' sampler: repeating on all three axes, linear within and between levels
@@ -2384,9 +2809,14 @@ pub fn trace_entry(mode: MediumMode) -> (&'static str, &'static str) {
 /// the distance out, no blending (every texel written). `views`: the view variant (volumetric_clouds.rs
 /// `view_variant`, the shader def `VIEWS_DEF`), its label told apart (`variant_suffix`).
 pub(crate) fn trace_pipeline(layout: &BindGroupLayoutDescriptor, shader: Handle<Shader>, label: &'static str, entry: &'static str, fullscreen: &FullscreenShader, views: bool) -> RenderPipelineDescriptor {
+    let layouts = if entry == "medium_trace_tiles_refined" {
+        vec![layout.clone(), depth_pyramid_layout()]
+    } else {
+        vec![layout.clone()]
+    };
     RenderPipelineDescriptor {
         label: Some(format!("{label}{}", variant_suffix(views)).into()),
-        layout: vec![layout.clone()],
+        layout: layouts,
         vertex: fullscreen.to_vertex_state(),
         fragment: Some(FragmentState {
             shader,
@@ -2396,6 +2826,23 @@ pub(crate) fn trace_pipeline(layout: &BindGroupLayoutDescriptor, shader: Handle<
                 Some(ColorTargetState { format: FAR_FORMAT, blend: None, write_mask: ColorWrites::ALL }),
                 Some(ColorTargetState { format: DISTANCE_FORMAT, blend: None, write_mask: ColorWrites::ALL }),
             ],
+            ..default()
+        }),
+        ..default()
+    }
+}
+
+/// Single-target mirror trace pipeline (medium_trace.wesl `medium_trace_mirror`): writes only the
+/// RGBA16F reflected cloud colour target, omitting the unused R32Float distance attachment.
+pub(crate) fn trace_mirror_pipeline(layout: &BindGroupLayoutDescriptor, shader: Handle<Shader>, label: &'static str, fullscreen: &FullscreenShader) -> RenderPipelineDescriptor {
+    RenderPipelineDescriptor {
+        label: Some(label.into()),
+        layout: vec![layout.clone()],
+        vertex: fullscreen.to_vertex_state(),
+        fragment: Some(FragmentState {
+            shader,
+            entry_point: Some("medium_trace_mirror".into()),
+            targets: vec![Some(ColorTargetState { format: FAR_FORMAT, blend: None, write_mask: ColorWrites::ALL })],
             ..default()
         }),
         ..default()
@@ -2424,8 +2871,15 @@ fn resolve_pipeline(layout: &BindGroupLayoutDescriptor, shader: Handle<Shader>, 
 }
 
 /// A full-screen pass into up to three `targets` (each cleared to its colour), kept in a fixed
-/// array (no allocation per pass).
-fn fullscreen_pass(ctx: &mut RenderContext, label: &'static str, targets: &[(&TextureView, wgpu::Color)], draw: Option<(&RenderPipeline, &BindGroup)>) {
+/// array (no allocation per pass), with optional group 1 bind group and hardware scissor rect.
+fn fullscreen_pass_ext(
+    ctx: &mut RenderContext,
+    label: &'static str,
+    targets: &[(&TextureView, wgpu::Color)],
+    draw: Option<(&RenderPipeline, &BindGroup)>,
+    group1: Option<&BindGroup>,
+    scissor: Option<[u32; 4]>,
+) {
     let mut attachments: [Option<RenderPassColorAttachment>; 3] = [None, None, None];
     for (slot, (view, clear)) in attachments.iter_mut().zip(targets) {
         *slot = Some(RenderPassColorAttachment { view, depth_slice: None, resolve_target: None, ops: Operations { load: LoadOp::Clear(*clear), store: StoreOp::Store } });
@@ -2438,11 +2892,23 @@ fn fullscreen_pass(ctx: &mut RenderContext, label: &'static str, targets: &[(&Te
         occlusion_query_set: None,
         multiview_mask: None,
     });
+    if let Some([x, y, w, h]) = scissor {
+        pass.set_scissor_rect(x, y, w, h);
+    }
     if let Some((pipeline, bind_group)) = draw {
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, bind_group, &[]);
+        if let Some(group1) = group1 {
+            pass.set_bind_group(1, group1, &[]);
+        }
         pass.draw(0..3, 0..1);
     }
+}
+
+/// A full-screen pass into up to three `targets` (each cleared to its colour), kept in a fixed
+/// array (no allocation per pass).
+fn fullscreen_pass(ctx: &mut RenderContext, label: &'static str, targets: &[(&TextureView, wgpu::Color)], draw: Option<(&RenderPipeline, &BindGroup)>) {
+    fullscreen_pass_ext(ctx, label, targets, draw, None, None);
 }
 
 /// What draws the trace: the light volume's variant with its group when it drew (it needs nothing of the
@@ -2464,7 +2930,7 @@ fn trace_draw<'a, P, G>(volume: Option<&'a (P, G)>, legacy: Option<&'a P>, group
 /// ([`Written`]): whole only when the passes completed.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn medium_trace_pass(
-    view: ViewQuery<&MediumPass>,
+    view: ViewQuery<(&MediumPass, Option<&ViewDepthPyramid>)>,
     pipelines: Res<MediumPipelines>,
     gpu: Res<MediumGpu>,
     mut history: ResMut<MediumHistory>,
@@ -2473,7 +2939,7 @@ pub(crate) fn medium_trace_pass(
     device: Res<RenderDevice>,
     mut ctx: RenderContext,
 ) {
-    let p = view.into_inner();
+    let (p, depth_pyramid) = view.into_inner();
     let Some(pl) = pipelines.0.as_ref() else { return };
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
@@ -2540,16 +3006,112 @@ pub(crate) fn medium_trace_pass(
                         }
                         _ => None,
                     };
-                    match (resolve_found, history.set.as_ref()) {
-                        (Some(resolve_group), Some(set)) => {
-                            let span = diagnostics.time_span(ctx.command_encoder(), "nvf_medium_trace");
-                            fullscreen_pass(&mut ctx, "medium_trace_tiles_pass", &[(&trace_light.default_view, CLEAR_LIGHT), (&p.distance.default_view, CLEAR_DISTANCE)], Some(draw));
-                            span.end(ctx.command_encoder());
-                            let span = diagnostics.time_span(ctx.command_encoder(), "nvf_medium_reconstruct");
-                            let aux_clear = wgpu::Color { r: EMPTY_DISTANCE as f64, g: 0.0, b: 0.0, a: 0.0 };
-                            fullscreen_pass(&mut ctx, "medium_resolve_pass", &[(&p.far, CLEAR_LIGHT), (&set.light[write], CLEAR_LIGHT), (&set.aux[write], aux_clear)], Some((resolve, &resolve_group)));
-                            span.end(ctx.command_encoder());
-                            true
+                    let depth_view = depth_pyramid.map_or(&pl.depth_dummy, |pyr| &pyr.all_mips);
+                    let depth_id = depth_view.id();
+                    if history.depth_group.as_ref().is_none_or(|(k, _)| *k != depth_id) {
+                        let layout = cache.get_bind_group_layout(&pl.depth_layout);
+                        let g = device.create_bind_group("medium_trace_depth_bind_group", &layout, &BindGroupEntries::single(depth_view));
+                        history.depth_group = Some((depth_id, g));
+                    }
+                    let depth_group = history.depth_group.as_ref().map(|(_, g)| g.clone());
+                    match (resolve_found, depth_group, history.set.as_ref()) {
+                        (Some(resolve_group), Some(depth_group), Some(set)) => {
+                            // Zero-cover fast path (R6-A1): when cloud cover is <= 1e-4
+                            // (or slab inactive), clear output/history directly without dispatching
+                            // trace or reconstruct shaders.
+                            if !p.views && gpu.clouds_written.as_ref().is_some_and(medium_cloud_cover_empty) {
+                                let aux_clear = wgpu::Color { r: EMPTY_DISTANCE as f64, g: 0.0, b: 0.0, a: 0.0 };
+                                fullscreen_pass(
+                                    &mut ctx,
+                                    "medium_empty_clear",
+                                    &[(&p.far, CLEAR_LIGHT), (&set.light[write], CLEAR_LIGHT), (&set.aux[write], aux_clear)],
+                                    None,
+                                );
+                                true
+                            } else {
+                                // 8x8 tile workgroup-compacted compute trace (R6-A1):
+                                // reads post-promotion front views directly from `LvGpu::trace_views()`
+                                // matching `u.lv_near`/`u.lv_far` after `lv_encode` dispatched earlier on
+                                // this exact encoder, so sweep promotions never fall back to fragment pass.
+                                let compute_dispatch = if !p.views {
+                                    inputs.and_then(|(t, c, [nb, ne], ns)| {
+                                        let base_key = (t.buffer()?.id(), c.buffer()?.id(), nb.id(), ns.id(), ne.id());
+                                        let lv_needed = lv_draw.is_some()
+                                            && gpu.clouds_written.is_some_and(|u| u.lv.y > 0.5 || u.lv.z > 0.5);
+                                        let lv_views = if lv_needed {
+                                            Some(lv.trace_views()?)
+                                        } else {
+                                            None
+                                        };
+                                        let pipeline = pl.tiles_compute[usize::from(lv_views.is_some())]
+                                            .and_then(|id| cache.get_compute_pipeline(id))?;
+                                        let ct_key: ComputeTraceGroupKey = (
+                                            base_key,
+                                            lv_views.as_ref().map(|[n, f]| [n.id(), f.id()]),
+                                        );
+                                        if history.compute_trace_group.as_ref().is_none_or(|(k, _)| *k != ct_key) {
+                                            let g = if let Some([near_v, far_v]) = lv_views.as_ref() {
+                                                let layout = cache.get_bind_group_layout(&pl.compute_trace_lv_layout);
+                                                device.create_bind_group(
+                                                    "medium_trace_compute_lv_bind_group",
+                                                    &layout,
+                                                    &BindGroupEntries::sequential((t.binding()?, c.binding()?, nb, ns, ne, near_v, far_v)),
+                                                )
+                                            } else {
+                                                let layout = cache.get_bind_group_layout(&pl.compute_trace_layout);
+                                                device.create_bind_group(
+                                                    "medium_trace_compute_bind_group",
+                                                    &layout,
+                                                    &BindGroupEntries::sequential((t.binding()?, c.binding()?, nb, ns, ne)),
+                                                )
+                                            };
+                                            history.compute_trace_group = Some((ct_key, g));
+                                        }
+                                        let out_key: ComputeOutGroupKey =
+                                            (depth_view.id(), trace_light.default_view.id(), p.distance.default_view.id());
+                                        if history.compute_out_group.as_ref().is_none_or(|(k, _)| *k != out_key) {
+                                            let layout = cache.get_bind_group_layout(&pl.compute_out_layout);
+                                            let g = device.create_bind_group(
+                                                "medium_trace_compute_out_bind_group",
+                                                &layout,
+                                                &BindGroupEntries::sequential((
+                                                    depth_view,
+                                                    &trace_light.default_view,
+                                                    &p.distance.default_view,
+                                                )),
+                                            );
+                                            history.compute_out_group = Some((out_key, g));
+                                        }
+                                        Some((
+                                            pipeline,
+                                            history.compute_trace_group.as_ref()?.1.clone(),
+                                            history.compute_out_group.as_ref()?.1.clone(),
+                                        ))
+                                    })
+                                } else {
+                                    None
+                                };
+                                let span = diagnostics.time_span(ctx.command_encoder(), "nvf_medium_trace");
+                                if let Some((compute_pipeline, g0, g1)) = compute_dispatch {
+                                    let at = trace_size(p.size, *TILE);
+                                    let mut pass = ctx.command_encoder().begin_compute_pass(&ComputePassDescriptor {
+                                        label: Some("medium_trace_tiles_compute_pass"),
+                                        timestamp_writes: None,
+                                    });
+                                    pass.set_pipeline(compute_pipeline);
+                                    pass.set_bind_group(0, &g0, &[]);
+                                    pass.set_bind_group(1, &g1, &[]);
+                                    pass.dispatch_workgroups(at.x.div_ceil(8), at.y.div_ceil(8), 1);
+                                } else {
+                                    fullscreen_pass_ext(&mut ctx, "medium_trace_tiles_pass", &[(&trace_light.default_view, CLEAR_LIGHT), (&p.distance.default_view, CLEAR_DISTANCE)], Some(draw), Some(&depth_group), None);
+                                }
+                                span.end(ctx.command_encoder());
+                                let span = diagnostics.time_span(ctx.command_encoder(), "nvf_medium_reconstruct");
+                                let aux_clear = wgpu::Color { r: EMPTY_DISTANCE as f64, g: 0.0, b: 0.0, a: 0.0 };
+                                fullscreen_pass(&mut ctx, "medium_resolve_pass", &[(&p.far, CLEAR_LIGHT), (&set.light[write], CLEAR_LIGHT), (&set.aux[write], aux_clear)], Some((resolve, &resolve_group)));
+                                span.end(ctx.command_encoder());
+                                true
+                            }
                         }
                         _ => false,
                     }
@@ -3224,7 +3786,9 @@ mod tests {
         ] {
             assert!(source.contains(binding), "{binding}");
         }
-        assert!(!source.contains("@binding(5)") && !source.contains("texture_2d"), "the trace binds the two noise textures and nothing else");
+        assert!(!source.contains("@group(0) @binding(5)"), "group 0 leaves bindings 5-6 for the light volume");
+        assert!(source.contains("@group(1) @binding(0) var depth_pyramid: texture_2d<f32>;"), "group 1 binds the optional Hi-Z depth pyramid");
+        assert!(source.contains("fn medium_trace_mirror(in: FullscreenVertexOutput) -> @location(0) vec4<f32>"), "mirror single-target entry");
         // Two targets: the light (FAR_FORMAT, vec4) and the distance (DISTANCE_FORMAT, f32).
         assert!(source.contains("@location(0) light: vec4<f32>,") && source.contains("@location(1) hit_distance: f32,"));
         assert!(source.contains("import nvforever::volumetric_clouds_march::"), "the march module is imported by its path");
@@ -4520,5 +5084,75 @@ mod tests {
         assert_eq!(write_cause(false, true, true, true), WriteCause::PassesNotReady);
         assert_eq!(write_cause(true, true, true, true), WriteCause::Whole);
         assert_eq!(write_cause(true, false, true, true), WriteCause::ComposerNotReady);
+    }
+
+    /// The 8x8 workgroup-compacted compute cloud trace shader (R6-A1) validates with Naga in both
+    /// legacy and `LIGHT_VOLUME` configurations, preserves conservative `mip = 4` Hi-Z occlusion,
+    /// writes `OCCLUDED_DISTANCE = -2.0` on geometry-occluded tiles vs `EMPTY_DISTANCE = -1.0` on
+    /// unoccluded empty sky, and matches `medium_cloud_cover_empty` + `corner`.
+    #[test]
+    fn compute_trace_shader_validates_and_preserves_mip4_and_occluded_sentinel() {
+        // Verify conservative mip-4 occlusion and OCCLUDED_DISTANCE / EMPTY_DISTANCE distinction.
+        assert!(MEDIUM_TRACE_COMPUTE_SRC.contains("const OCCLUDED_DISTANCE: f32 = -2.0;"));
+        assert!(MEDIUM_TRACE_COMPUTE_SRC.contains("const EMPTY_DISTANCE: f32 = -1.0;"));
+        assert!(MEDIUM_TRACE_COMPUTE_SRC.contains("let mip = min(4u, textureNumLevels(depth_pyramid) - 1u);"));
+        assert!(MEDIUM_TRACE_COMPUTE_SRC.contains("let margin = f32(side) + 2.0;"));
+        assert!(MEDIUM_TRACE_COMPUTE_SRC.contains("write_dist = OCCLUDED_DISTANCE;"));
+
+        // Zero-cover skip matches <= 1e-4 threshold.
+        let mut u = CloudVolumeUniform::default();
+        u.march.z = 1.0;
+        u.slab.y = 1.0;
+        u.slab.z = 1.0;
+        u.scale.w = 0.0;
+        u.profile.y = 1e-5;
+        assert!(medium_cloud_cover_empty(&u));
+        u.scale.w = 0.25;
+        assert!(!medium_cloud_cover_empty(&u));
+
+        // Both compute variants (legacy + LIGHT_VOLUME) have distinct descriptors ready at init.
+        let l0 = BindGroupLayoutDescriptor::new("l0", &[]);
+        let l1 = BindGroupLayoutDescriptor::new("l1", &[]);
+        let d0 = trace_compute_pipeline(&l0, &l1, false);
+        let d1 = trace_compute_pipeline(&l0, &l1, true);
+        assert!(d0.shader_defs.is_empty());
+        assert_eq!(d1.shader_defs.len(), 1);
+        assert_ne!(d0.label, d1.label);
+
+        // Validate the 8x8 workgroup-compacted compute trace shader with Naga in both legacy and
+        // LIGHT_VOLUME configurations.
+        let light = include_str!("volumetric_clouds_light.wesl").replace("\r\n", "\n");
+        let march_raw = include_str!("volumetric_clouds_march.wesl")
+            .replace("\r\n", "\n")
+            .lines()
+            .filter(|l| !l.starts_with("import "))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let body = MEDIUM_TRACE_COMPUTE_SRC
+            .replace("\r\n", "\n")
+            .lines()
+            .filter(|l| !l.starts_with("import "))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for light_volume in [false, true] {
+            let march = crate::volumetric_clouds_lightvol::lv_resolve_variant(&march_raw, light_volume, false);
+            let wgsl = format!("{light}\n{march}\n{body}");
+            let module = wgpu::naga::front::wgsl::parse_str(&wgsl).unwrap_or_else(|e| {
+                panic!("compute trace WGSL parse failed (light_volume={light_volume}): {}", e.emit_to_string(&wgsl))
+            });
+            wgpu::naga::valid::Validator::new(
+                wgpu::naga::valid::ValidationFlags::all(),
+                wgpu::naga::valid::Capabilities::empty(),
+            )
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("compute trace WGSL validation failed (light_volume={light_volume}): {e:?}"));
+            let entry = module
+                .entry_points
+                .iter()
+                .find(|e| e.name == "medium_trace_tiles_compute")
+                .expect("compute trace entry point");
+            assert_eq!(entry.stage, wgpu::naga::ShaderStage::Compute);
+            assert_eq!(entry.workgroup_size, [8, 8, 1]);
+        }
     }
 }

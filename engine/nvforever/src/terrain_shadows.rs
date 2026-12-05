@@ -176,10 +176,10 @@ use bevy::render::gpu_readback::{ReadbackComplete, ReadbackOnce};
 use bevy::render::render_asset::RenderAssets;
 use bevy::render::render_resource::binding_types::{texture_2d, texture_storage_2d, uniform_buffer_sized};
 use bevy::render::render_resource::{
-    BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, BufferInitDescriptor, BufferUsages, CachedComputePipelineId, ComputePassDescriptor,
-    ComputePipelineDescriptor, Extent3d, PipelineCache, ShaderStages, StorageTextureAccess, TextureDimension, TextureFormat, TextureSampleType, TextureUsages,
+    BindGroup, BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, Buffer, BufferDescriptor, BufferUsages, CachedComputePipelineId, ComputePassDescriptor,
+    ComputePipelineDescriptor, Extent3d, PipelineCache, ShaderStages, StorageTextureAccess, TextureDimension, TextureFormat, TextureSampleType, TextureUsages, TextureViewId,
 };
-use bevy::render::renderer::{RenderContext, RenderDevice, RenderGraph, RenderGraphSystems};
+use bevy::render::renderer::{RenderContext, RenderDevice, RenderGraph, RenderGraphSystems, RenderQueue};
 use bevy::render::texture::GpuImage;
 use bevy::render::RenderApp;
 use std::path::{Path, PathBuf};
@@ -972,6 +972,8 @@ fn publish(p: &Pending, image: Handle<Image>, now: f32, producer: &mut Producer,
 struct ProducerPipeline {
     layout: Option<BindGroupLayoutDescriptor>,
     id: Option<CachedComputePipelineId>,
+    params_buffer: Option<Buffer>,
+    cached_bind_group: Option<(TextureViewId, TextureViewId, BindGroup)>,
     last_dispatched: u64,
     warned: bool,
 }
@@ -1000,9 +1002,11 @@ fn produce_terrain_shadows(
     cache: Res<PipelineCache>,
     gpu_images: Res<RenderAssets<GpuImage>>,
     device: Res<RenderDevice>,
+    queue: Res<RenderQueue>,
     assets: Res<AssetServer>,
     mut ctx: RenderContext,
 ) {
+    let pipe = &mut *pipe;
     let Some(job) = job.0.as_ref() else { return };
     if job.id <= pipe.last_dispatched {
         return;
@@ -1024,7 +1028,7 @@ fn produce_terrain_shadows(
             id
         }
     };
-    let (Some(pipeline), Some(layout)) = (cache.get_compute_pipeline(id), pipe.layout.as_ref()) else { return };
+    let (Some(pipeline), Some(layout_desc)) = (cache.get_compute_pipeline(id), pipe.layout.as_ref()) else { return };
     let (Some(heights), Some(target)) = (gpu_images.get(&job.heights), gpu_images.get(&job.target)) else { return };
     let side = job.params.side;
     let fits = heights.texture.width() == side
@@ -1049,9 +1053,29 @@ fn produce_terrain_shadows(
         }
         return;
     }
-    let layout = cache.get_bind_group_layout(layout);
-    let buffer = device.create_buffer_with_data(&BufferInitDescriptor { label: Some("terrain_shadows_params"), contents: &params_bytes(&job.params), usage: BufferUsages::UNIFORM });
-    let group = device.create_bind_group("terrain_shadows", &layout, &BindGroupEntries::sequential((&heights.texture_view, &target.texture_view, buffer.as_entire_binding())));
+    let params_buffer = pipe.params_buffer.get_or_insert_with(|| {
+        device.create_buffer(&BufferDescriptor {
+            label: Some("terrain_shadows_params"),
+            size: PARAMS_BYTES as u64,
+            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    });
+    queue.write_buffer(params_buffer, 0, &params_bytes(&job.params));
+    let bg_key = (heights.texture_view.id(), target.texture_view.id());
+    let group = match &pipe.cached_bind_group {
+        Some((h, t, bg)) if (*h, *t) == bg_key => bg.clone(),
+        _ => {
+            let layout = cache.get_bind_group_layout(layout_desc);
+            let bg = device.create_bind_group(
+                "terrain_shadows",
+                &layout,
+                &BindGroupEntries::sequential((&heights.texture_view, &target.texture_view, params_buffer.as_entire_binding())),
+            );
+            pipe.cached_bind_group = Some((bg_key.0, bg_key.1, bg.clone()));
+            bg
+        }
+    };
     let groups = side.div_ceil(WORKGROUP);
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();

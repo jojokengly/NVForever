@@ -2,7 +2,7 @@ use crate::{
     prelude::GlobalTransform,
     systems::{
         mark_dirty_trees, propagate_parent_transforms, sync_simple_transforms,
-        StaticTransformOptimizations,
+        DirtyTransformChildren, StaticTransformOptimizations,
     },
 };
 use bevy_app::{App, Plugin, PostStartup, PostUpdate, ValidateParentHasComponentPlugin};
@@ -23,6 +23,7 @@ impl Plugin for TransformPlugin {
     fn build(&self, app: &mut App) {
         app.add_plugins(ValidateParentHasComponentPlugin::<GlobalTransform>::default())
             .init_resource::<StaticTransformOptimizations>()
+            .init_resource::<DirtyTransformChildren>()
             // add transform systems to startup so the first update is "correct"
             .add_systems(
                 PostStartup,

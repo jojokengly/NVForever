@@ -928,6 +928,7 @@ fn report(
     let mut gpu: Vec<(String, f64)> = diagnostics
         .iter()
         .filter(|d| d.path().as_str().ends_with("/elapsed_gpu"))
+        .filter(|d| d.measurement().is_some_and(|m| m.time.elapsed().as_secs_f64() <= 2.0))
         .filter_map(|d| Some((d.path().as_str().trim_start_matches("render/").trim_end_matches("/elapsed_gpu").to_string(), d.average()?)))
         .collect();
     gpu.sort_by(|a, b| b.1.total_cmp(&a.1));

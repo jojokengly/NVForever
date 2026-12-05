@@ -66,21 +66,31 @@ pub struct Wanted<'a, K> {
 /// `list`. `listindex` is written [documented: the template's `visible`]. Returns false when
 /// a tile could not be made.
 pub fn reconcile<K: PartialEq + Clone>(ui: &mut Ui, list: &str, template: &str, rows: &mut Vec<RowTile<K>>, wanted: &[Wanted<'_, K>]) -> bool {
+    reconcile_at(ui, list, template, rows, wanted, 0)
+}
+
+pub(super) fn reconcile_at<K: PartialEq + Clone>(
+    ui: &mut Ui, list: &str, template: &str, rows: &mut Vec<RowTile<K>>, wanted: &[Wanted<'_, K>], start: usize,
+) -> bool {
+    reconcile_linear(ui, list, template, rows, wanted, start, RowReplay::PerRow)
+}
+
+fn reconcile_linear<K: PartialEq + Clone>(
+    ui: &mut Ui, list: &str, template: &str, rows: &mut Vec<RowTile<K>>, wanted: &[Wanted<'_, K>], start: usize, replay: RowReplay,
+) -> bool {
     let mut had = std::mem::take(rows);
     had.retain(|r| ui.is_live(r.tile));
+    let mut fresh = RowTemplate::new(list, template, replay);
     let mut ok = true;
     for (i, w) in wanted.iter().enumerate() {
         let row = match had.iter().position(|r| r.key == *w.key) {
             Some(at) => had.remove(at),
             None => {
-                // The template's includes were spliced in when the file was read, so no
-                // files are needed to make a row (`super::menus::write_message`).
-                let Some(tile) = ui.add_code_tile_from_template(&fnv_ui::MemSource::default(), list, template, Some(w.name)) else {
+                let Some(row) = fresh.make_row(ui, w) else {
                     ok = false;
                     continue;
                 };
-                let fixed = Some(num(ui, tile, "height")).filter(|h| *h > 0.0);
-                RowTile { tile, key: w.key.clone(), fixed }
+                row
             }
         };
         ui.set_trait(row.tile, "listindex", Value::Num(i as f64));
@@ -90,6 +100,99 @@ pub fn reconcile<K: PartialEq + Clone>(ui: &mut Ui, list: &str, template: &str, 
         ui.unload_tile(r.tile);
     }
     ok
+}
+
+/// Reconcile item rows by key. Each bucket points to the first remaining old row,
+/// with duplicate links laid out in old row order.
+pub(super) fn reconcile_keyed_at(
+    ui: &mut Ui, list: &str, template: &str, rows: &mut Vec<RowTile<crate::menu::model::RowKey>>,
+    wanted: &[Wanted<'_, crate::menu::model::RowKey>], start: usize, prepare: bool,
+) -> bool {
+    const MIN_INDEXED_ROWS: usize = 32;
+    if rows.len() == wanted.len()
+        && rows.iter().zip(wanted).all(|(row, want)| row.key == *want.key && ui.is_live(row.tile))
+    {
+        for (i, row) in rows.iter().enumerate() {
+            ui.set_trait(row.tile, "listindex", Value::Num((start + i) as f64));
+        }
+        return true;
+    }
+    let replay = if prepare { RowReplay::Prepared } else { RowReplay::Batch };
+    if rows.len() < MIN_INDEXED_ROWS || wanted.len() < 2 {
+        return reconcile_linear(ui, list, template, rows, wanted, start, replay);
+    }
+
+    let mut old: Vec<_> = rows.drain(..).filter(|row| ui.is_live(row.tile)).map(|row| (Some(row), None)).collect();
+    let mut heads = std::collections::HashMap::with_capacity(old.len());
+    for (index, (row, next)) in old.iter_mut().enumerate().rev() {
+        *next = heads.insert(row.as_ref().expect("live old row").key, index);
+    }
+    let mut fresh = RowTemplate::new(list, template, replay);
+    let mut ok = true;
+    for (i, want) in wanted.iter().enumerate() {
+        let row = match heads.get_mut(want.key) {
+            Some(head) => {
+                let (row, next) = &mut old[*head];
+                let row = row.take();
+                if let Some(next) = *next {
+                    *head = next;
+                } else {
+                    heads.remove(want.key);
+                }
+                row
+            }
+            None => fresh.make_row(ui, want),
+        };
+        let Some(row) = row else {
+            ok = false;
+            continue;
+        };
+        ui.set_trait(row.tile, "listindex", Value::Num((start + i) as f64));
+        rows.push(row);
+    }
+    for (row, _) in old {
+        if let Some(row) = row {
+            ui.unload_tile(row.tile);
+        }
+    }
+    ok
+}
+
+#[derive(Clone, Copy)]
+enum RowReplay {
+    PerRow,
+    Batch,
+    Prepared,
+}
+
+struct RowTemplate<'a> {
+    list: &'a str,
+    template: &'a str,
+    source: fnv_ui::MemSource,
+    replay: RowReplay,
+    // None means a capture is still worth trying, Some(None) uses per-row lookup.
+    batch: Option<Option<fnv_ui::tree::CodeTileTemplate>>,
+}
+
+impl<'a> RowTemplate<'a> {
+    fn new(list: &'a str, template: &'a str, replay: RowReplay) -> Self {
+        Self { list, template, source: fnv_ui::MemSource::default(), replay, batch: None }
+    }
+
+    fn make_row<K: Clone>(&mut self, ui: &mut Ui, want: &Wanted<'_, K>) -> Option<RowTile<K>> {
+        // Includes were expanded when the file was read.
+        let batch = self.batch.get_or_insert_with(|| match self.replay {
+            RowReplay::PerRow => None,
+            RowReplay::Batch => ui.code_tile_template(self.list, self.template),
+            RowReplay::Prepared => ui.prepared_code_tile_template(self.list, self.template),
+        });
+        let tile = match batch {
+            Some(batch) => ui.add_code_tile_from_batch(&self.source, batch, want.name),
+            None => ui.add_code_tile_from_template(&self.source, self.list, self.template, Some(want.name)),
+        }?;
+        let fixed = Some(num(ui, tile, "height")).filter(|h| *h > 0.0);
+        Some(RowTile { tile, key: want.key.clone(), fixed })
+    }
 }
 
 /// [documented: GECK wiki `clipwindow`] In `list_box.xml` + `list_box_template.xml`,
@@ -504,6 +607,78 @@ pub(super) fn lines_size(_: f64, text: &str, wrap: Option<f64>) -> (f64, f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keyed_rows_match_linear_reconcile_across_cold_rebuilds_and_reorders() {
+        use crate::menu::model::RowKey;
+        use fnv_sim::FormId;
+
+        let source = fnv_ui::MemSource::default().with("rows.xml", r#"
+            <menu name="Rows">
+                <template name="item">
+                    <rect name="row">
+                        <height>12</height>
+                        <width><copy src="parent()" trait="width"/></width>
+                        <text name="Label"><x><copy src="parent()" trait="listindex"/></x></text>
+                    </rect>
+                </template>
+                <rect name="List"><width>128</width><rect name="Static"/></rect>
+            </menu>
+        "#);
+        let list = "Rows/List";
+        let mut expected = Ui::new();
+        let mut actual = Ui::new();
+        expected.load_menu(&source, "rows.xml").unwrap();
+        actual.load_menu(&source, "rows.xml").unwrap();
+        let mut old: Vec<RowTile<RowKey>> = Vec::new();
+        let mut new: Vec<RowTile<RowKey>> = Vec::new();
+        let keys: Vec<_> = (0..40).map(|id| RowKey { units: (FormId(id), None, 0), reference: None, nth: 0 }).collect();
+        let names: Vec<_> = (0..46).map(|i| format!("item/{i}\\group:row")).collect();
+        let mut matched_ids = std::collections::HashMap::new();
+
+        for (step, ids) in [
+            vec![], (0..45).collect(), (0..45).rev().collect(), vec![2, 1, 0, 2, 38], vec![1, 45], vec![],
+        ].into_iter().enumerate() {
+            if step == 2 {
+                // Leave a stale entry in the code list before reversing duplicates.
+                expected.unload_tile(old[4].tile);
+                actual.unload_tile(new[4].tile);
+            }
+            let template = if step == 4 { "missing" } else { "item" };
+            let wanted: Vec<_> = ids.into_iter().map(|i| {
+                let key = if i == 45 { 39 } else { i % 39 };
+                Wanted { key: &keys[key], name: &names[i] }
+            }).collect();
+            let ok = reconcile_at(&mut expected, list, template, &mut old, &wanted, 7);
+            assert_eq!(ok, step != 4);
+            assert_eq!(reconcile_keyed_at(&mut actual, list, template, &mut new, &wanted, 7, true), ok);
+            expected.update();
+            actual.update();
+            let a = expected.find_tile(list).unwrap();
+            let b = actual.find_tile(list).unwrap();
+            let a_children = &expected.tile(a).children;
+            let b_children = &actual.tile(b).children;
+            assert_eq!(a_children.len(), b_children.len());
+            for (&a, &b) in a_children.iter().zip(b_children) {
+                assert_eq!(expected.tile(a).name, actual.tile(b).name);
+                assert_eq!(*matched_ids.entry(a).or_insert(b), b, "file order at step {step}");
+            }
+            assert_eq!(new.len(), old.len());
+            for (reference, indexed) in old.iter().zip(&new) {
+                assert_eq!(matched_ids[&reference.tile], indexed.tile, "queued click identity at step {step}");
+                assert_eq!((reference.key, reference.fixed), (indexed.key, indexed.fixed));
+                let a = expected.tile(reference.tile);
+                let b = actual.tile(indexed.tile);
+                for trait_name in ["height", "width", "listindex"] {
+                    assert_eq!(a.get(trait_name), b.get(trait_name));
+                }
+                assert_eq!(expected.tile(a.children[0]).get("x"), actual.tile(b.children[0]).get("x"));
+            }
+            for (&a, &b) in &matched_ids {
+                assert_eq!(expected.is_live(a), actual.is_live(b));
+            }
+        }
+    }
     use fnv_ui::MemSource;
 
     const LIST: &str = "M/R/L";

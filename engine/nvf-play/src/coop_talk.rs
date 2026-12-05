@@ -200,7 +200,7 @@ mod tests {
         heard.insert(1u8, (0x0010_4E85, 10.0));
         heard.insert(2u8, (0x0010_4C79, 5.0));
         // Player 2's was last heard 5.5 s ago: forgotten.
-        assert_eq!(talking(0x0010_4C80, &heard, 10.5), [FormId(0x0010_4C80), FormId(0x0010_4E85)].into_iter().collect());
+        assert_eq!(talking(0x0010_4C80, &heard, 10.5), [FormId(0x0010_4C80), FormId(0x0010_4E85)].into_iter().collect::<std::collections::BTreeSet<_>>());
         assert!(talking(0, &HashMap::new(), 1.0).is_empty());
     }
 

@@ -8,7 +8,7 @@ use crate::activate::outcome::{Destination, Effect};
 use crate::menu::model::CAPS;
 use crate::Travel;
 use fnv_game::trace::{Event, EventKind};
-use fnv_sim::inventory::Inventory;
+use fnv_sim::inventory::{Inventory, InventoryVersion};
 use fnv_sim::world::{Activation, Outcome};
 use fnv_sim::FormId;
 use serde::Deserialize;
@@ -490,7 +490,33 @@ impl InvView {
         for (item, n) in inv.iter() {
             *counts.entry(item).or_insert(0) += n;
         }
-        InvView { counts, equipped: inv.equipped().into_iter().collect() }
+        InvView { counts, equipped: inv.equipped_iter().collect() }
+    }
+}
+
+/// An inventory view and the exact inventory revision it describes.
+#[derive(Default)]
+pub(crate) struct InventoryObservation {
+    version: Option<InventoryVersion>,
+    view: InvView,
+}
+
+impl InventoryObservation {
+    fn replace(&mut self, inv: Option<&Inventory>) -> Option<InvView> {
+        let version = inv.map(Inventory::version);
+        if self.version == version {
+            return None;
+        }
+        self.version = version;
+        Some(std::mem::replace(&mut self.view, InvView::of(inv)))
+    }
+
+    pub(crate) fn refresh(&mut self, inv: Option<&Inventory>) {
+        let _ = self.replace(inv);
+    }
+
+    pub(crate) fn changes(&mut self, inv: Option<&Inventory>) -> InvChanges {
+        self.replace(inv).map_or_else(InvChanges::default, |before| inventory_changes(&before, &self.view))
     }
 }
 
@@ -598,6 +624,89 @@ impl Capsule {
         let (lo, hi) = if self.height > 2.0 * r { (r, self.height - r) } else { (self.height * 0.5, self.height * 0.5) };
         let at = |h: f32| [self.feet[0], self.feet[1], self.feet[2] + h];
         (at(lo), at(hi))
+    }
+}
+
+/// Conservative world bounds for the exact capsule test.
+#[derive(Clone, Copy)]
+pub(crate) struct TriggerBounds {
+    center: [f64; 3],
+    extent: [f64; 3],
+    magnitude: f64,
+}
+
+pub(crate) struct CapsuleBounds {
+    lo: [f64; 3],
+    hi: [f64; 3],
+    radius: f64,
+    magnitude: f64,
+}
+
+const MAX_BOUND_INPUT: f32 = 1e8;
+
+impl CapsuleBounds {
+    pub(crate) fn new(capsule: &Capsule) -> Option<Self> {
+        let (a, b) = capsule.axis();
+        let radius = capsule.radius;
+        let magnitude = a.into_iter().chain(b).chain([radius, capsule.height])
+            .try_fold(0.0_f32, |max, value| value.is_finite().then(|| max.max(value.abs())))?;
+        if magnitude > MAX_BOUND_INPUT || radius < 0.0 {
+            return None;
+        }
+        Some(Self {
+            lo: std::array::from_fn(|i| f64::from(a[i].min(b[i]))),
+            hi: std::array::from_fn(|i| f64::from(a[i].max(b[i]))),
+            radius: f64::from(radius),
+            magnitude: f64::from(magnitude),
+        })
+    }
+}
+
+impl TriggerBounds {
+    pub(crate) fn new(shape: &TriggerShape) -> Option<Self> {
+        let scale = shape.scale_or_one();
+        if !(1e-4..=1e4).contains(&scale)
+            || !shape.pos.iter().all(|v| v.abs() <= MAX_BOUND_INPUT)
+            || !shape.rot.iter().all(|v| v.abs() <= 1.001)
+        {
+            return None;
+        }
+        let half = match shape.kind {
+            TriggerKind::Box { half_extents } => half_extents,
+            TriggerKind::Sphere { radius } => [radius; 3],
+        };
+        if !half.iter().all(|v| (0.0..=MAX_BOUND_INPUT).contains(v)) {
+            return None;
+        }
+        // `local` uses the transpose. Invert that map using its cofactors so
+        // the bounds also enclose slightly non-orthogonal authored rotations.
+        let [a, b, c, d, e, f, g, h, i] = shape.rot.map(f64::from);
+        let rows = [[e*i-f*h, f*g-d*i, d*h-e*g], [c*h-b*i, a*i-c*g, b*g-a*h], [b*f-c*e, c*d-a*f, a*e-b*d]];
+        let det = a * rows[0][0] + b * rows[0][1] + c * rows[0][2];
+        if det.abs() < 0.5 {
+            return None;
+        }
+        let rows = rows.map(|row| row.map(|v| (v / det).abs()));
+        if rows.iter().any(|row| row.iter().sum::<f64>() > 2.0) {
+            return None;
+        }
+        // The box test admits a local squared-distance tolerance of 1e-4.
+        let extent = rows.map(|row| f64::from(scale) *
+            row.iter().zip(half).map(|(w, v)| w * (f64::from(v) + 0.011)).sum::<f64>());
+        let center = shape.pos.map(f64::from);
+        let magnitude = center.iter().chain(&extent).fold(1.0_f64, |m, v| m.max(v.abs()));
+        Some(Self { center, extent, magnitude })
+    }
+
+    pub(crate) fn may_touch(&self, cap: &CapsuleBounds) -> bool {
+        // The local-axis interpolation is f32. Pad for roundoff using all
+        // endpoint magnitudes, including on the other two rotated axes.
+        let padding = 2.0 * cap.radius
+            + (128.0 * f64::from(f32::EPSILON)) * self.magnitude.max(cap.magnitude);
+        (0..3).all(|i| {
+            let reach = self.extent[i] + padding;
+            cap.lo[i] <= self.center[i] + reach && cap.hi[i] >= self.center[i] - reach
+        })
     }
 }
 
@@ -1392,6 +1501,68 @@ mod tests {
         assert_eq!(ch.entered, vec![FormId(3)]);
         assert_eq!(ch.inside, vec![FormId(2), FormId(3)]);
         assert_eq!(ch.left, vec![FormId(1)]);
+    }
+
+    #[test]
+    fn trigger_bounds_keep_exact_contact_through_rotation_scale_and_tolerance() {
+        let kinds = [
+            TriggerKind::Box { half_extents: [25.0, 5.0, 10.0] },
+            TriggerKind::Sphere { radius: 12.0 },
+        ];
+        let center = [1024.0, -2048.0, 73.0];
+        for kind in kinds {
+            for angles in [[0.0; 3], [0.13, -0.75, 1.38]] {
+                for scale in [0.25, 1.0, 3.5] {
+                    let shape = TriggerShape { pos: center, rot: ref_rotation(angles), scale, kind };
+                    let bounds = TriggerBounds::new(&shape).unwrap();
+                    let far = Capsule { feet: [0.0; 3], radius: 2.0, height: 4.0 };
+                    assert!(!bounds.may_touch(&CapsuleBounds::new(&far).unwrap()));
+                    for x in -20..=20 {
+                        for y in -10..=10 {
+                            for (radius, height) in [(0.0, 0.0), (5.0, 5.0), (3.0, 60.0)] {
+                                let cap = Capsule {
+                                    feet: [center[0] + 5.0 * x as f32, center[1] + 5.0 * y as f32, center[2] - 4.0],
+                                    radius,
+                                    height,
+                                };
+                                let exact = shape.touches(&cap);
+                                assert_eq!(bounds.may_touch(&CapsuleBounds::new(&cap).unwrap()) && exact, exact);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let shape = TriggerShape {
+            pos: [0.0; 3], rot: ref_rotation([0.0; 3]), scale: 1.0,
+            kind: TriggerKind::Box { half_extents: [1.0; 3] },
+        };
+        let cap = Capsule { feet: [1.005, 0.0, 0.0], radius: 0.0, height: 0.0 };
+        assert!(shape.touches(&cap));
+        assert!(TriggerBounds::new(&shape).unwrap().may_touch(&CapsuleBounds::new(&cap).unwrap()));
+        assert!(TriggerBounds::new(&TriggerShape { rot: [0.0; 9], ..shape }).is_none());
+    }
+
+    #[test]
+    fn inventory_observation_reuses_unchanged_views_and_detects_replacements() {
+        let id = FormId(7);
+        let mut inv = Inventory::new();
+        inv.add(id, 2);
+        let mut observed = InventoryObservation::default();
+        observed.refresh(Some(&inv));
+        assert!(observed.replace(Some(&inv)).is_none());
+        assert!(observed.changes(Some(&inv)).is_empty());
+
+        let mut clone = inv.clone();
+        clone.add(id, 1);
+        clone.set_equipped(id);
+        let changes = observed.changes(Some(&clone));
+        assert_eq!(changes.added, [(id, 1)]);
+        assert_eq!(changes.equipped, [id]);
+        assert!(observed.replace(Some(&clone)).is_none());
+        assert_eq!(observed.changes(Some(&inv)).unequipped, [id]);
+        assert_eq!(observed.changes(None).removed, [(id, 2)]);
+        assert!(observed.changes(None).is_empty());
     }
 
     #[test]

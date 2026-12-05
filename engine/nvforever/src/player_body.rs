@@ -493,6 +493,7 @@ fn shade_light(
         commands.spawn((
             Name::new("Arms shade light"),
             ArmsShade,
+            bevy::pbr::NvfArmsShade,
             DirectionalLight { color: sun_light.color, illuminance, shadow_maps_enabled: true, ..default() },
             cascades,
             RenderLayers::from_layers(&[0, ARMS_LAYER, BODY_LAYER]),

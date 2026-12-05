@@ -16,6 +16,13 @@ use bevy_material::bind_group_layout_entries::binding_types::{
     texture_cube, texture_cube_array,
 };
 
+/// Maximum number of sampler descriptors per bindless sampler binding array.
+///
+/// Decoupling sampler binding arrays from the texture slab resource limit keeps
+/// descriptor heaps compact and well within hardware sampler-heap limits while
+/// allowing large single-slab texture arrays on Desktop.
+pub const SAMPLER_BINDLESS_LIMIT: u32 = 256;
+
 /// The default value for the number of resources that can be stored in a slab
 /// on this platform.
 ///
@@ -28,8 +35,15 @@ pub const AUTO_BINDLESS_SLAB_RESOURCE_LIMIT: u32 = 64;
 ///
 /// See the documentation for [`BindlessSlabResourceLimit`] for more
 /// information.
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(target_os = "android")]
 pub const AUTO_BINDLESS_SLAB_RESOURCE_LIMIT: u32 = 2048;
+/// The default value for the number of resources that can be stored in a slab
+/// on this platform.
+///
+/// See the documentation for [`BindlessSlabResourceLimit`] for more
+/// information.
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android")))]
+pub const AUTO_BINDLESS_SLAB_RESOURCE_LIMIT: u32 = 16384;
 
 /// The binding numbers for the built-in binding arrays of each bindless
 /// resource type.
@@ -230,8 +244,10 @@ pub fn create_bindless_bind_group_layout_entries(
     bindless_index_table_binding_number: BindingNumber,
     used_resource_types: &[BindlessResourceType],
 ) -> Vec<BindGroupLayoutEntry> {
-    let bindless_slab_resource_limit =
+    let texture_count =
         NonZeroU32::new(bindless_slab_resource_limit).expect("Bindless slot count must be nonzero");
+    let sampler_count = NonZeroU32::new(bindless_slab_resource_limit.min(SAMPLER_BINDLESS_LIMIT))
+        .expect("Bindless sampler slot count must be nonzero");
 
     let stages = ShaderStages::FRAGMENT | ShaderStages::VERTEX | ShaderStages::COMPUTE;
 
@@ -292,11 +308,13 @@ pub fn create_bindless_bind_group_layout_entries(
         }) else {
             continue;
         };
-        entries.push(
-            binding_type
-                .count(bindless_slab_resource_limit)
-                .build(**binding_number, stages),
-        );
+        let count = match resource_type {
+            BindlessResourceType::SamplerFiltering
+            | BindlessResourceType::SamplerNonFiltering
+            | BindlessResourceType::SamplerComparison => sampler_count,
+            _ => texture_count,
+        };
+        entries.push(binding_type.count(count).build(**binding_number, stages));
     }
 
     entries

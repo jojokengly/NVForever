@@ -49,11 +49,11 @@ use bevy::render::camera::ExtractedCamera;
 use bevy::render::diagnostic::RecordDiagnostics;
 use bevy::render::render_resource::binding_types::{texture_2d, texture_depth_2d, uniform_buffer};
 use bevy::render::render_resource::{
-    BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, Buffer, CachedPipelineState,
-    CachedRenderPipelineId, ColorTargetState, ColorWrites, Extent3d, FragmentState, LoadOp, Operations,
-    PipelineCache, RenderPassColorAttachment, RenderPassDescriptor, RenderPipelineDescriptor, ShaderStages,
-    ShaderType, StoreOp, TextureDescriptor, TextureDimension, TextureFormat, TextureSampleType, TextureUsages,
-    UniformBuffer,
+    BindGroup, BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, BindGroupLayoutId, Buffer,
+    BufferId, CachedPipelineState, CachedRenderPipelineId, ColorTargetState, ColorWrites, Extent3d,
+    FragmentState, LoadOp, Operations, PipelineCache, RenderPassColorAttachment, RenderPassDescriptor,
+    RenderPipelineDescriptor, ShaderStages, ShaderType, StoreOp, TextureDescriptor, TextureDimension,
+    TextureFormat, TextureSampleType, TextureUsages, TextureViewId, UniformBuffer,
 };
 use bevy::render::renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery};
 use bevy::render::texture::{CachedTexture, TextureCache};
@@ -446,6 +446,59 @@ fn clear_skin_albedo(view: ViewQuery<&SsssView>, mut ctx: RenderContext) {
     drop(pass);
 }
 
+type SsssBindGroupKey = (
+    BindGroupLayoutId,
+    TextureViewId,
+    BufferId,
+    TextureViewId,
+    TextureViewId,
+    TextureViewId,
+);
+
+#[derive(Default)]
+struct SsssBindGroupCache {
+    blur_h: [Option<(SsssBindGroupKey, BindGroup)>; 2],
+    next_h: usize,
+    blur_v: Option<(SsssBindGroupKey, BindGroup)>,
+}
+
+impl SsssBindGroupCache {
+    fn get_or_create_h(
+        &mut self,
+        key: SsssBindGroupKey,
+        create: impl FnOnce() -> BindGroup,
+    ) -> BindGroup {
+        for slot in &self.blur_h {
+            if let Some((cached_key, bg)) = slot {
+                if *cached_key == key {
+                    return bg.clone();
+                }
+            }
+        }
+        let bg = create();
+        let idx = self.next_h & 1;
+        self.blur_h[idx] = Some((key, bg.clone()));
+        self.next_h ^= 1;
+        bg
+    }
+
+    fn get_or_create_v(
+        &mut self,
+        key: SsssBindGroupKey,
+        create: impl FnOnce() -> BindGroup,
+    ) -> BindGroup {
+        if let Some((cached_key, bg)) = &self.blur_v {
+            if *cached_key == key {
+                return bg.clone();
+            }
+        }
+        let bg = create();
+        self.blur_v = Some((key, bg.clone()));
+        bg
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn screen_sss_pass(
     view: ViewQuery<(&ViewTarget, &ViewPrepassTextures, &SsssView)>,
     pipelines: Res<SsssPipelines>,
@@ -454,6 +507,7 @@ fn screen_sss_pass(
     mut ctx: RenderContext,
     mut active_logged: Local<bool>,
     mut error_logged: Local<bool>,
+    mut bg_cache: Local<SsssBindGroupCache>,
 ) {
     let (target, prepass, ssss) = view.into_inner();
     // Checked against this frame's textures: in the frame the anti-aliasing changes the
@@ -496,19 +550,29 @@ fn screen_sss_pass(
     let diagnostics = diagnostics.as_deref();
     let span = diagnostics.time_span(ctx.command_encoder(), "nvf_screen_sss");
     let layout = cache.get_bind_group_layout(&pipelines.layout);
-    let uniform = ssss.uniform.as_entire_binding();
+    let main_view = target.main_texture_view();
 
-    let group_h = device.create_bind_group(
-        "ssss_blur_h_group",
-        &layout,
-        &BindGroupEntries::sequential((
-            depth_view,
-            uniform.clone(),
-            target.main_texture_view(),
-            &ssss.albedo.default_view,
-            &ssss.spec.default_view,
-        )),
+    let key_h = (
+        layout.id(),
+        depth_view.id(),
+        ssss.uniform.id(),
+        main_view.id(),
+        ssss.albedo.default_view.id(),
+        ssss.spec.default_view.id(),
     );
+    let group_h = bg_cache.get_or_create_h(key_h, || {
+        device.create_bind_group(
+            "ssss_blur_h_group",
+            &layout,
+            &BindGroupEntries::sequential((
+                depth_view,
+                ssss.uniform.as_entire_binding(),
+                main_view,
+                &ssss.albedo.default_view,
+                &ssss.spec.default_view,
+            )),
+        )
+    });
     let mut pass = ctx.command_encoder().begin_render_pass(&RenderPassDescriptor {
         label: Some("ssss_blur_h_pass"),
         color_attachments: &[Some(RenderPassColorAttachment {
@@ -527,21 +591,31 @@ fn screen_sss_pass(
     pass.draw(0..3, 0..1);
     drop(pass);
 
-    let group_v = device.create_bind_group(
-        "ssss_blur_v_group",
-        &layout,
-        &BindGroupEntries::sequential((
-            depth_view,
-            uniform,
-            &ssss.blurred_x.default_view,
-            &ssss.albedo.default_view,
-            &ssss.spec.default_view,
-        )),
+    let key_v = (
+        layout.id(),
+        depth_view.id(),
+        ssss.uniform.id(),
+        ssss.blurred_x.default_view.id(),
+        ssss.albedo.default_view.id(),
+        ssss.spec.default_view.id(),
     );
+    let group_v = bg_cache.get_or_create_v(key_v, || {
+        device.create_bind_group(
+            "ssss_blur_v_group",
+            &layout,
+            &BindGroupEntries::sequential((
+                depth_view,
+                ssss.uniform.as_entire_binding(),
+                &ssss.blurred_x.default_view,
+                &ssss.albedo.default_view,
+                &ssss.spec.default_view,
+            )),
+        )
+    });
     let mut pass = ctx.command_encoder().begin_render_pass(&RenderPassDescriptor {
         label: Some("ssss_blur_v_pass"),
         color_attachments: &[Some(RenderPassColorAttachment {
-            view: target.main_texture_view(),
+            view: main_view,
             depth_slice: None,
             resolve_target: None,
             ops: Operations { load: LoadOp::Load, store: StoreOp::Store },

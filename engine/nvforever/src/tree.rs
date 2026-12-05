@@ -53,25 +53,49 @@ pub struct WindParams {
 /// Leaf cards: camera-facing, rocking and rustling (vertex shaders of the main pass and
 /// the prepass, so depth and shadows match).
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone, Default)]
+#[data(50, WindParams, binding_array(101))]
+#[cfg_attr(any(target_os = "macos", target_os = "ios"), bindless(index_table(range(50..51), binding(100))))]
+#[cfg_attr(not(any(target_os = "macos", target_os = "ios")), bindless(limit(2048), index_table(range(50..51), binding(100))))]
 pub struct LeafCards {
-    #[uniform(100)]
     pub wind: WindParams,
+}
+
+impl From<&LeafCards> for WindParams {
+    fn from(m: &LeafCards) -> Self {
+        m.wind
+    }
 }
 
 /// Bark: rocking with the leaves.
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone, Default)]
+#[data(50, WindParams, binding_array(101))]
+#[cfg_attr(any(target_os = "macos", target_os = "ios"), bindless(index_table(range(50..51), binding(100))))]
+#[cfg_attr(not(any(target_os = "macos", target_os = "ios")), bindless(limit(2048), index_table(range(50..51), binding(100))))]
 pub struct BarkWind {
-    #[uniform(100)]
     pub wind: WindParams,
+}
+
+impl From<&BarkWind> for WindParams {
+    fn from(m: &BarkWind) -> Self {
+        m.wind
+    }
 }
 
 /// Distant tree billboards (treelod.rs): upright cards turned about the vertical towards
 /// the camera by the vertex shader (tree.wesl `TREE_BILLBOARD`). They stand still: the
 /// wind uniform stays zero.
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone, Default)]
+#[data(50, WindParams, binding_array(101))]
+#[cfg_attr(any(target_os = "macos", target_os = "ios"), bindless(index_table(range(50..51), binding(100))))]
+#[cfg_attr(not(any(target_os = "macos", target_os = "ios")), bindless(limit(2048), index_table(range(50..51), binding(100))))]
 pub struct TreeBillboards {
-    #[uniform(100)]
     pub wind: WindParams,
+}
+
+impl From<&TreeBillboards> for WindParams {
+    fn from(m: &TreeBillboards) -> Self {
+        m.wind
+    }
 }
 
 impl MaterialExtension for TreeBillboards {
@@ -282,26 +306,100 @@ pub struct LeafOrder {
     pub current: usize,
 }
 
-/// The heading (of [`LEAF_ORDERS`]) the camera at `eye` lies in from a tree whose own
-/// space `local` is (game space, z up): the nearest one.
-pub fn leaf_heading(local: &GlobalTransform, eye: Vec3) -> usize {
-    let p = local.affine().inverse().transform_point3(eye);
-    let a = p.y.atan2(p.x);
+/// Angular hysteresis (radians, ~2.9°) around each 45° leaf-order sector boundary so
+/// camera motion straddling a boundary does not oscillate `Mesh3d` handles every frame.
+const LEAF_HYSTERESIS_RAD: f32 = 0.05;
+
+/// Local azimuth (radians in `[-PI, PI]`) of `eye` around a tree whose own space `local`
+/// is (game space, z up). Uses two dot products for orthogonal uniform-scale transforms
+/// and falls back to `affine().inverse()` otherwise.
+fn leaf_angle(local: &GlobalTransform, eye: Vec3) -> f32 {
+    let affine = local.affine();
+    let d = bevy::math::Vec3A::from(eye) - affine.translation;
+    let x = affine.matrix3.x_axis;
+    let y = affine.matrix3.y_axis;
+    let z = affine.matrix3.z_axis;
+    let x_len_sq = x.length_squared();
+    let y_len_sq = y.length_squared();
+    if x_len_sq > 1e-12
+        && (x_len_sq - y_len_sq).abs() <= 1e-3 * x_len_sq
+        && x.dot(y).abs() <= 1e-3 * x_len_sq
+        && x.dot(z).abs() <= 1e-3 * x_len_sq
+        && y.dot(z).abs() <= 1e-3 * x_len_sq
+    {
+        d.dot(y).atan2(d.dot(x))
+    } else {
+        let p = affine.inverse().transform_point3(eye);
+        p.y.atan2(p.x)
+    }
+}
+
+fn leaf_heading_from_angle(a: f32) -> usize {
     let step = std::f32::consts::TAU / LEAF_ORDERS as f32;
     ((a / step).round() as i64).rem_euclid(LEAF_ORDERS as i64) as usize
+}
+
+fn leaf_heading_with_hysteresis(a: f32, current: usize) -> usize {
+    let k = leaf_heading_from_angle(a);
+    if k == current {
+        return current;
+    }
+    let step = std::f32::consts::TAU / LEAF_ORDERS as f32;
+    let cur_angle = current as f32 * step;
+    let diff = (a - cur_angle + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
+    if diff.abs() < step * 0.5 + LEAF_HYSTERESIS_RAD {
+        current
+    } else {
+        k
+    }
+}
+
+/// The heading (of [`LEAF_ORDERS`]) the camera at `eye` lies in from a tree whose own
+/// space `local` is (game space, z up): the nearest one.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn leaf_heading(local: &GlobalTransform, eye: Vec3) -> usize {
+    leaf_heading_from_angle(leaf_angle(local, eye))
 }
 
 /// Each leaf mesh drawn in the order for the camera's heading.
 pub fn order_leaves(
     camera: Query<&GlobalTransform, With<nvf_play::PlayerCamera>>,
-    mut leaves: Query<(&GlobalTransform, &mut LeafOrder, &mut Mesh3d)>,
+    mut leaves: ParamSet<(
+        Query<(&GlobalTransform, &mut LeafOrder, &mut Mesh3d, Option<&InheritedVisibility>), Added<LeafOrder>>,
+        Query<(&GlobalTransform, &mut LeafOrder, &mut Mesh3d, Option<&InheritedVisibility>)>,
+    )>,
+    mut last_eye: Local<Option<Vec3>>,
 ) {
     let Ok(eye) = camera.single().map(|c| c.translation()) else { return };
     if !leaf_orders_on() {
         return;
     }
-    for (local, mut order, mut mesh) in &mut leaves {
-        let k = leaf_heading(local, eye);
+    let moved = match *last_eye {
+        Some(prev) => prev.distance_squared(eye) >= 16.0,
+        None => true,
+    };
+    if !moved {
+        for (local, mut order, mut mesh, _) in &mut leaves.p0() {
+            let k = leaf_heading_from_angle(leaf_angle(local, eye));
+            if k != order.current {
+                order.current = k;
+                mesh.0 = order.meshes[k].clone();
+            }
+        }
+        return;
+    }
+    *last_eye = Some(eye);
+    for (local, mut order, mut mesh, vis) in &mut leaves.p1() {
+        let is_added = order.is_added();
+        if !is_added && vis.is_some_and(|v| !v.get()) {
+            continue;
+        }
+        let a = leaf_angle(local, eye);
+        let k = if is_added {
+            leaf_heading_from_angle(a)
+        } else {
+            leaf_heading_with_hysteresis(a, order.current)
+        };
         if k != order.current {
             order.current = k;
             mesh.0 = order.meshes[k].clone();
@@ -700,5 +798,39 @@ mod tests {
             Some("textures\\trees\\branches\\wastelandshrub01bark.dds")
         );
         assert_eq!(super::bark_texture(""), None);
+    }
+
+    #[test]
+    fn leaf_angle_fast_path_matches_inverse_and_hysteresis_holds_boundary() {
+        use bevy::prelude::*;
+        let transforms = [
+            GlobalTransform::from(
+                Transform::from_translation(Vec3::new(120.0, -45.0, 12.0))
+                    .with_rotation(Quat::from_euler(EulerRot::ZYX, 1.1, 0.25, -0.3))
+                    .with_scale(Vec3::splat(2.5)),
+            ),
+            GlobalTransform::from(
+                Transform::from_translation(Vec3::new(-30.0, 80.0, 5.0))
+                    .with_rotation(Quat::from_rotation_z(-0.7))
+                    .with_scale(Vec3::new(2.0, 0.5, 1.0)),
+            ),
+        ];
+        for t in transforms {
+            for i in 0..16 {
+                let th = i as f32 * std::f32::consts::TAU / 16.0;
+                let eye = Vec3::new(120.0 + 300.0 * th.cos(), -45.0 + 300.0 * th.sin(), 40.0);
+                let fast = super::leaf_angle(&t, eye);
+                let p = t.affine().inverse().transform_point3(eye);
+                let ref_a = p.y.atan2(p.x);
+                let diff = (fast - ref_a + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
+                assert!(diff.abs() < 1e-4, "fast={fast} ref={ref_a} diff={diff}");
+            }
+        }
+        // Boundary between heading 0 and 1 is at PI/8 (~0.3927 rad).
+        let boundary = std::f32::consts::FRAC_PI_8;
+        assert_eq!(super::leaf_heading_with_hysteresis(boundary + 0.02, 0), 0);
+        assert_eq!(super::leaf_heading_with_hysteresis(boundary + 0.06, 0), 1);
+        assert_eq!(super::leaf_heading_with_hysteresis(-boundary - 0.02, 0), 0);
+        assert_eq!(super::leaf_heading_with_hysteresis(-boundary - 0.06, 0), 7);
     }
 }

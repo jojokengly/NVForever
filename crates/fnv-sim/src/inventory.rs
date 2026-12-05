@@ -21,6 +21,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::form::FormId;
 use crate::forms::{FormStore, ItemKind};
@@ -170,14 +171,65 @@ impl Stack {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+/// A transient identity and revision for an inventory observation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InventoryVersion {
+    identity: u64,
+    revision: u64,
+}
+
+impl InventoryVersion {
+    fn fresh() -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        Self { identity: NEXT_ID.fetch_add(1, Ordering::Relaxed), revision: 0 }
+    }
+
+    fn advance(&mut self) {
+        if let Some(next) = self.revision.checked_add(1) {
+            self.revision = next;
+        } else {
+            *self = Self::fresh();
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
 #[serde(into = "BTreeMap<FormId, StackRepr>", from = "BTreeMap<FormId, StackRepr>")]
 pub struct Inventory {
+    version: InventoryVersion,
     items: BTreeMap<FormId, Stack>,
     /// Sorted list of equipped item base FormIDs (one entry per equipped group, in FormID
     /// order), kept in sync on mutations so `equipped_iter()` / `equipped()` /
     /// `is_equipped()` run in O(equipped) instead of scanning every stack in `items` [design].
     equipped_forms: Vec<FormId>,
+}
+
+impl Default for Inventory {
+    fn default() -> Self {
+        Self { version: InventoryVersion::fresh(), items: BTreeMap::new(), equipped_forms: Vec::new() }
+    }
+}
+
+impl Clone for Inventory {
+    fn clone(&self) -> Self {
+        Self {
+            version: InventoryVersion::fresh(),
+            items: self.items.clone(),
+            equipped_forms: self.equipped_forms.clone(),
+        }
+    }
+}
+
+impl PartialEq for Inventory {
+    fn eq(&self, other: &Self) -> bool {
+        self.items == other.items && self.equipped_forms == other.equipped_forms
+    }
+}
+
+impl std::fmt::Debug for Inventory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Inventory").field("items", &self.items).field("equipped_forms", &self.equipped_forms).finish()
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -318,6 +370,11 @@ impl Inventory {
         Inventory::default()
     }
 
+    /// Changes when contents are mutated or a different inventory takes their place.
+    pub fn version(&self) -> InventoryVersion {
+        self.version
+    }
+
     /// Synchronize `self.equipped_forms` for a single `item` after a mutation that may
     /// have added, removed, merged, or toggled equipped groups on `item` [design].
     fn sync_equipped(&mut self, item: FormId) {
@@ -350,6 +407,7 @@ impl Inventory {
     /// Add `n` (> 0) of `item` with extra data; returns the new total.
     pub fn add_extra(&mut self, item: FormId, n: i32, extra: Extra) -> i32 {
         debug_assert!(n > 0);
+        self.version.advance();
         let s = self.items.entry(item).or_default();
         s.add(extra, n);
         let total = s.total();
@@ -369,6 +427,9 @@ impl Inventory {
     pub fn take_at(&mut self, item: FormId, n: i32, pick: Pick) -> Vec<(Extra, i32)> {
         let Some(s) = self.items.get_mut(&item) else { return Vec::new() };
         let out = s.take(n.max(0), pick);
+        if !out.is_empty() {
+            self.version.advance();
+        }
         if s.groups.is_empty() {
             self.items.remove(&item);
         }
@@ -421,6 +482,7 @@ impl Inventory {
             return false;
         };
         let e = s.groups[i].0;
+        self.version.advance();
         s.groups[i].1 -= 1;
         s.groups.retain(|g| g.1 > 0);
         s.add(Extra { live: true, equipped: false, ..e }, 1);
@@ -449,6 +511,7 @@ impl Inventory {
         let Some(s) = self.items.get_mut(&item) else { return false };
         let Some(g) = s.groups.iter_mut().find(|g| g.0.live) else { return false };
         let was_equipped = g.0.equipped;
+        self.version.advance();
         g.1 -= 1;
         s.groups.retain(|g| g.1 > 0);
         if s.groups.is_empty() {
@@ -470,6 +533,7 @@ impl Inventory {
             let Some(s) = self.items.get_mut(&item) else { break };
             let Some(g) = s.groups.iter_mut().find(|g| g.0.live) else { break };
             let e = g.0;
+            self.version.advance();
             g.1 -= 1;
             s.groups.retain(|g| g.1 > 0);
             s.add(Extra { live: false, ..e }, 1);
@@ -572,6 +636,7 @@ impl Inventory {
             return false;
         };
         let e = s.groups[i].0;
+        self.version.advance();
         s.groups[i].1 -= 1;
         s.groups.retain(|g| g.1 > 0);
         s.add(Extra { equipped: true, ..e }, 1);
@@ -587,6 +652,7 @@ impl Inventory {
         if eq.is_empty() {
             return false;
         }
+        self.version.advance();
         s.groups.retain(|g| !g.0.equipped);
         for (e, n) in eq {
             s.add(Extra { equipped: true, ..f(e) }, n);
@@ -601,6 +667,7 @@ impl Inventory {
     pub fn set_condition_one(&mut self, item: FormId, from: Extra, condition: f32) -> bool {
         let Some(s) = self.items.get_mut(&item) else { return false };
         let Some(g) = s.groups.iter_mut().find(|g| g.0 == from && g.1 > 0) else { return false };
+        self.version.advance();
         g.1 -= 1;
         s.groups.retain(|g| g.1 > 0);
         s.add(Extra { condition: (condition < 1.0).then_some(condition.max(0.0)), ..from }, 1);
@@ -616,6 +683,7 @@ impl Inventory {
     pub fn set_mods_one(&mut self, item: FormId, from: Extra, mods: u8) -> bool {
         let Some(s) = self.items.get_mut(&item) else { return false };
         let Some(g) = s.groups.iter_mut().find(|g| g.0 == from && g.1 > 0) else { return false };
+        self.version.advance();
         g.1 -= 1;
         s.groups.retain(|g| g.1 > 0);
         s.add(Extra { mods, ..from }, 1);
@@ -642,6 +710,7 @@ impl Inventory {
         if eq.is_empty() {
             return false;
         }
+        self.version.advance();
         s.groups.retain(|g| !g.0.equipped);
         for (e, n) in eq {
             s.add(e.unequipped(), n);
@@ -660,6 +729,7 @@ impl Inventory {
             self.items.remove(&item);
         }
         if !out.is_empty() {
+            self.version.advance();
             self.sync_equipped(item);
         }
         out
@@ -736,6 +806,38 @@ pub fn unequipped(groups: Vec<(Extra, i32)>) -> Vec<(Extra, i32)> {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn inventory_version_changes_on_writes_and_is_fresh_on_clone_and_restore() {
+        let item = FormId(7);
+        let mut inv = Inventory::new();
+        let mut version = inv.version();
+        assert_eq!(version, inv.version());
+        assert_eq!(inv.remove(item, 1), 0);
+        assert_eq!(version, inv.version());
+
+        inv.add(item, 3);
+        assert_ne!(version, inv.version());
+        version = inv.version();
+        assert!(inv.set_equipped(item));
+        assert_ne!(version, inv.version());
+        version = inv.version();
+        assert!(inv.clear_equipped(item));
+        assert_ne!(version, inv.version());
+        version = inv.version();
+        assert!(inv.mark_live(item));
+        assert_ne!(version, inv.version());
+        version = inv.version();
+        assert_eq!(inv.set_live_count(item, 0), 0);
+        assert_ne!(version, inv.version());
+
+        let clone = inv.clone();
+        assert_eq!(clone, inv);
+        assert_ne!(clone.version(), inv.version());
+        let restored: Inventory = serde_json::from_str(&serde_json::to_string(&inv).unwrap()).unwrap();
+        assert_eq!(restored, inv);
+        assert_ne!(restored.version(), inv.version());
+    }
 
     #[test]
     fn perk_weight_rules_halve_light_items_and_heavy_weapons() {

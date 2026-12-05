@@ -834,22 +834,22 @@ impl Allocator {
             return Err(AllocationError::InvalidAllocationCreateDesc);
         }
 
-        let mem_loc_preferred_bits = match desc.location {
-            MemoryLocation::GpuOnly => vk::MemoryPropertyFlags::DEVICE_LOCAL,
-            MemoryLocation::CpuToGpu => {
-                vk::MemoryPropertyFlags::HOST_VISIBLE
-                    | vk::MemoryPropertyFlags::HOST_COHERENT
-                    | vk::MemoryPropertyFlags::DEVICE_LOCAL
-            }
-            MemoryLocation::GpuToCpu => {
-                vk::MemoryPropertyFlags::HOST_VISIBLE
-                    | vk::MemoryPropertyFlags::HOST_COHERENT
-                    | vk::MemoryPropertyFlags::HOST_CACHED
-            }
-            MemoryLocation::Unknown => vk::MemoryPropertyFlags::empty(),
+        let mut memory_type_index_opt = if desc.location == MemoryLocation::CpuToGpu {
+            self.find_cpu_to_gpu_memorytype_index(&desc.requirements)
+        } else {
+            let mem_loc_preferred_bits = match desc.location {
+                MemoryLocation::GpuOnly => vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                MemoryLocation::GpuToCpu => {
+                    vk::MemoryPropertyFlags::HOST_VISIBLE
+                        | vk::MemoryPropertyFlags::HOST_COHERENT
+                        | vk::MemoryPropertyFlags::HOST_CACHED
+                }
+                MemoryLocation::CpuToGpu | MemoryLocation::Unknown => {
+                    vk::MemoryPropertyFlags::empty()
+                }
+            };
+            self.find_memorytype_index(&desc.requirements, mem_loc_preferred_bits)
         };
-        let mut memory_type_index_opt =
-            self.find_memorytype_index(&desc.requirements, mem_loc_preferred_bits);
 
         if memory_type_index_opt.is_none() {
             let mem_loc_required_bits = match desc.location {
@@ -886,25 +886,31 @@ impl Allocator {
 
         if desc.location == MemoryLocation::CpuToGpu {
             if allocation.is_err() {
-                let mem_loc_preferred_bits =
+                let required =
                     vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
 
-                let memory_type_index_opt =
-                    self.find_memorytype_index(&desc.requirements, mem_loc_preferred_bits);
+                let fallback_index = self
+                    .memory_types
+                    .iter()
+                    .find(|mt| {
+                        mt.memory_type_index != memory_type_index
+                            && (1 << mt.memory_type_index) & desc.requirements.memory_type_bits != 0
+                            && mt.memory_properties.contains(required)
+                    })
+                    .map(|mt| mt.memory_type_index);
 
-                let memory_type_index = match memory_type_index_opt {
-                    Some(x) => x as usize,
-                    None => return Err(AllocationError::NoCompatibleMemoryTypeFound),
-                };
-
-                self.memory_types[memory_type_index].allocate(
-                    &self.device,
-                    desc,
-                    self.buffer_image_granularity,
-                    #[cfg(feature = "std")]
-                    backtrace,
-                    &self.allocation_sizes,
-                )
+                if let Some(fallback_index) = fallback_index {
+                    self.memory_types[fallback_index].allocate(
+                        &self.device,
+                        desc,
+                        self.buffer_image_granularity,
+                        #[cfg(feature = "std")]
+                        backtrace,
+                        &self.allocation_sizes,
+                    )
+                } else {
+                    allocation
+                }
             } else {
                 allocation
             }
@@ -962,6 +968,42 @@ impl Allocator {
                 }
             }
         }
+    }
+
+    /// NVForever ReBAR staging eviction [design]: for `CpuToGpu` uploads, prefer
+    /// write-combined system RAM (`HOST_VISIBLE | HOST_COHERENT` without `DEVICE_LOCAL`
+    /// or `HOST_CACHED`), then any non-`DEVICE_LOCAL` `HOST_VISIBLE | HOST_COHERENT`,
+    /// falling back to `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT` on UMA/iGPUs where
+    /// no non-device-local host-coherent memory type exists.
+    fn find_cpu_to_gpu_memorytype_index(
+        &self,
+        memory_req: &vk::MemoryRequirements,
+    ) -> Option<u32> {
+        let required =
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        self.memory_types
+            .iter()
+            .find(|memory_type| {
+                (1 << memory_type.memory_type_index) & memory_req.memory_type_bits != 0
+                    && memory_type.memory_properties.contains(required)
+                    && !memory_type
+                        .memory_properties
+                        .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+                    && !memory_type
+                        .memory_properties
+                        .contains(vk::MemoryPropertyFlags::HOST_CACHED)
+            })
+            .or_else(|| {
+                self.memory_types.iter().find(|memory_type| {
+                    (1 << memory_type.memory_type_index) & memory_req.memory_type_bits != 0
+                        && memory_type.memory_properties.contains(required)
+                        && !memory_type
+                            .memory_properties
+                            .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+                })
+            })
+            .map(|memory_type| memory_type.memory_type_index as _)
+            .or_else(|| self.find_memorytype_index(memory_req, required))
     }
 
     fn find_memorytype_index(

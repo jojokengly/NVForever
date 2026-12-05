@@ -84,7 +84,7 @@ use crate::menu::model::Mode;
 use crate::menu::ActiveMenu;
 use crate::phys::PhysState;
 use crate::player::Player;
-use crate::script_events::{self, Capsule, EffectCtx, InvView, ScriptAid, ScriptEffect, TimedAid};
+use crate::script_events::{self, Capsule, EffectCtx, InventoryObservation, ScriptAid, ScriptEffect, TimedAid};
 use crate::script_hud::ScriptHud;
 use crate::sim::SimState;
 use crate::loading::TravelRequest;
@@ -285,7 +285,7 @@ pub struct Runtime {
     /// The cell last handed to `Game::player_entered`.
     player_cell: Option<FormId>,
     /// The player's inventory after the last script run (changes since are the menus').
-    inventory: InvView,
+    inventory: InventoryObservation,
     /// The newest created reference seen (a newer one of a removed item is a drop).
     created_seen: Option<FormId>,
     /// References seen marked for delete (MarkForDelete has no trace event).
@@ -663,7 +663,12 @@ fn with_ray_caster<R>(phys: &mut PhysState, play: &PlayData, worldspace: u32, f:
             }),
             // The terrain's own hit, past anything standing on it.
             fnv_game::ray::CastKind::Terrain | fnv_game::ray::CastKind::LandTexture => {
-                w.queries().ray_all(a, d, len, &fnv_phys::world::Filter::default()).into_iter().find(|h| matches!(h.owner, fnv_phys::world::Owner::Terrain { .. }))
+                w.queries_no_hitvol().ray_all(a, d, len, &fnv_phys::world::Filter {
+                    exclude_layers: fnv_phys::layers::actor_volumes(),
+                    no_dynamic: true,
+                    no_actors: true,
+                    ..Default::default()
+                }).into_iter().find(|h| matches!(h.owner, fnv_phys::world::Owner::Terrain { .. }))
             }
         };
         if kind == fnv_game::ray::CastKind::LandTexture {
@@ -735,7 +740,7 @@ impl Runtime {
         let mut rt = Runtime {
             game,
             player_cell: None,
-            inventory: InvView::default(),
+            inventory: InventoryObservation::default(),
             created_seen: None,
             marked: BTreeSet::new(),
             skip: BTreeSet::new(),
@@ -914,8 +919,8 @@ impl Runtime {
     /// The player's inventory and the newest created reference, as scripts left them.
     fn snapshot_inventory(&mut self) {
         let w = &self.game.world;
-        self.inventory = InvView::of(w.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()));
-        self.created_seen = w.created().map(|(id, _)| id).last().or(self.created_seen);
+        self.inventory.refresh(w.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()));
+        self.created_seen = w.last_created().or(self.created_seen);
     }
 
     /// Inventory changes since the last script run (menus): OnAdd for items added,
@@ -924,8 +929,7 @@ impl Runtime {
     /// unit; items stored into a container run nothing here].
     fn observe_inventory(&mut self) {
         let g = &mut self.game;
-        let now = InvView::of(g.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()));
-        let changes = script_events::inventory_changes(&self.inventory, &now);
+        let changes = self.inventory.changes(g.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()));
         if changes.is_empty() {
             return;
         }
@@ -3205,7 +3209,7 @@ impl ScriptState {
         let rt = Runtime {
             game,
             player_cell: None,
-            inventory: InvView::default(),
+            inventory: InventoryObservation::default(),
             created_seen: None,
             marked: BTreeSet::new(),
             skip: BTreeSet::new(),

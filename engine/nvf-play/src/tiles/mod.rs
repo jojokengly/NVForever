@@ -778,7 +778,8 @@ fn write(
             let _span = info_span!("tiles::write::widths").entered();
             if rt.game.ui_files.is_some() { fonts.widths(&rt.game.ui_tree) } else { None }
         };
-        fnv_game::ui_hud::defer(&mut rt.game, shown, texts, widths);
+        let (measure, candidates) = widths.map_or((None, None), |(measure, candidates)| (Some(measure), Some(candidates)));
+        fnv_game::ui_hud::defer_with_candidates(&mut rt.game, shown, texts, measure, candidates);
         tell_counts(before, &rt.game, &fonts, true);
         return;
     }
@@ -807,7 +808,10 @@ fn write(
             notices::write(&mut rt.game.ui_tree, &shows, &fonts.hud_lines());
             // Their widths from the strings just written, before scripts read them, as
             // the other HUD texts' above.
-            fonts.write_notice_widths(&mut rt.game.ui_tree);
+            {
+                let _span = info_span!("tiles::write::notice_widths").entered();
+                fonts.write_notice_widths(&mut rt.game.ui_tree);
+            }
             for (line, last) in notices::describe(&shows).into_iter().zip(told.iter_mut()) {
                 if line.is_some() && line != *last {
                     info!("{}", line.as_deref().unwrap_or_default());

@@ -19,7 +19,7 @@ use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::extract::{self, all, first, global, has_flag, int, local_fid, num, text, Issues};
-use crate::form::FormId;
+use crate::form::{FormId, FormMap};
 use crate::forms::ser_sig;
 
 /// Record flag 0x400 on references: "Persistent" [documented: GECK wiki GetReferenceFlag,
@@ -248,9 +248,172 @@ impl PlacedRef {
 
 pub const REF_SIGS: &[&[u8; 4]] = &[b"REFR", b"ACHR", b"ACRE", b"PGRE"];
 
+/// The placement fields needed to walk an enable chain without touching cold records.
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct PlacedHot {
+    pub parent_slot: u32,
+    pub parent_id: FormId,
+    pub cell: FormId,
+    pub flags: u8,
+}
+
+impl PlacedHot {
+    pub(crate) const NO_SLOT: u32 = u32::MAX;
+    pub(crate) const DISABLED: u8 = 1;
+    pub(crate) const HAS_PARENT: u8 = 2;
+    pub(crate) const OPPOSITE: u8 = 4;
+    pub(crate) const POP_IN: u8 = 8;
+}
+
+const _: () = assert!(std::mem::size_of::<PlacedHot>() == 16);
+
+/// Ordered placement storage. The map-style accessors also support fixture edits.
+#[derive(Default)]
+pub struct PlacedRefs {
+    keys: Vec<FormId>,
+    entries: Vec<PlacedRef>,
+    index: FormMap<u32>,
+    hot: std::sync::OnceLock<Vec<PlacedHot>>,
+}
+
+type PlacedIter<'a> = std::iter::Zip<std::slice::Iter<'a, FormId>, std::slice::Iter<'a, PlacedRef>>;
+
+impl PlacedRefs {
+    pub fn iter(&self) -> PlacedIter<'_> {
+        self.keys.iter().zip(&self.entries)
+    }
+
+    pub fn values(&self) -> std::slice::Iter<'_, PlacedRef> {
+        self.entries.iter()
+    }
+
+    pub fn keys(&self) -> std::slice::Iter<'_, FormId> {
+        self.keys.iter()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn contains_key(&self, id: &FormId) -> bool {
+        self.index.contains_key(id)
+    }
+
+    #[inline]
+    pub fn get(&self, id: &FormId) -> Option<&PlacedRef> {
+        self.get_with_slot(id).map(|(_, row)| row)
+    }
+
+    #[inline]
+    fn get_with_slot(&self, id: &FormId) -> Option<(u32, &PlacedRef)> {
+        let slot = *self.index.get(id)?;
+        Some((slot, &self.entries[slot as usize]))
+    }
+
+    pub fn get_mut(&mut self, id: &FormId) -> Option<&mut PlacedRef> {
+        let slot = *self.index.get(id)? as usize;
+        self.hot.take();
+        Some(&mut self.entries[slot])
+    }
+
+    fn reindex_from(&mut self, start: usize) {
+        for (slot, &id) in self.keys.iter().enumerate().skip(start) {
+            self.index.insert(id, u32::try_from(slot).expect("placement slot overflow"));
+        }
+    }
+
+    pub fn insert(&mut self, id: FormId, value: PlacedRef) -> Option<PlacedRef> {
+        if let Some(entry) = self.get_mut(&id) {
+            return Some(std::mem::replace(entry, value));
+        }
+        self.hot.take();
+        let slot = if self.keys.last().is_none_or(|&last| last < id) {
+            self.keys.len()
+        } else {
+            self.keys.binary_search(&id).expect_err("new placement key")
+        };
+        self.keys.insert(slot, id);
+        self.entries.insert(slot, value);
+        self.reindex_from(slot);
+        None
+    }
+
+    pub fn remove(&mut self, id: &FormId) -> Option<PlacedRef> {
+        let slot = self.index.remove(id)? as usize;
+        self.hot.take();
+        self.keys.remove(slot);
+        let value = self.entries.remove(slot);
+        self.reindex_from(slot);
+        Some(value)
+    }
+
+    fn hot_rows(&self) -> &[PlacedHot] {
+        self.hot.get_or_init(|| {
+            self.entries.iter().map(|p| {
+                let mut row = PlacedHot {
+                    parent_slot: PlacedHot::NO_SLOT,
+                    parent_id: FormId(0),
+                    cell: p.cell.unwrap_or(FormId(0)),
+                    flags: if p.initially_disabled() { PlacedHot::DISABLED } else { 0 },
+                };
+                if let Some(parent) = p.enable_parent {
+                    row.parent_id = parent.reference;
+                    row.parent_slot = self.index.get(&parent.reference).copied().unwrap_or(PlacedHot::NO_SLOT);
+                    row.flags |= PlacedHot::HAS_PARENT;
+                    if parent.opposite {
+                        row.flags |= PlacedHot::OPPOSITE;
+                    }
+                    if parent.pop_in {
+                        row.flags |= PlacedHot::POP_IN;
+                    }
+                }
+                row
+            }).collect()
+        })
+    }
+}
+
+impl Extend<(FormId, PlacedRef)> for PlacedRefs {
+    fn extend<T: IntoIterator<Item = (FormId, PlacedRef)>>(&mut self, iter: T) {
+        for (id, value) in iter {
+            self.insert(id, value);
+        }
+    }
+}
+
+impl FromIterator<(FormId, PlacedRef)> for PlacedRefs {
+    fn from_iter<T: IntoIterator<Item = (FormId, PlacedRef)>>(iter: T) -> Self {
+        let mut refs = Self::default();
+        refs.extend(iter);
+        refs
+    }
+}
+
+impl std::ops::Index<&FormId> for PlacedRefs {
+    type Output = PlacedRef;
+
+    fn index(&self, id: &FormId) -> &PlacedRef {
+        self.get(id).expect("no entry found for key")
+    }
+}
+
+impl<'a> IntoIterator for &'a PlacedRefs {
+    type Item = (&'a FormId, &'a PlacedRef);
+    type IntoIter = PlacedIter<'a>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
 #[derive(Default)]
 pub struct RefTable {
-    pub refs: BTreeMap<FormId, PlacedRef>,
+    pub refs: PlacedRefs,
     /// Lower-case Editor ID -> reference.
     pub edids: HashMap<String, FormId>,
     /// References by cell, in FormID order.
@@ -349,6 +512,9 @@ impl RefTable {
                 t.world_persistent.insert(FormId(*w), FormId(c));
             }
         }
+        t.refs.keys.reserve(loaded.len());
+        t.refs.entries.reserve(loaded.len());
+        t.refs.index.reserve(loaded.len());
         for (pr, deleted, issues) in loaded {
             t.issues.merge(issues);
             t.deleted += deleted as u64;
@@ -380,6 +546,7 @@ impl RefTable {
                 t.refs.insert(pr.id, pr);
             }
         }
+        t.refs.hot_rows();
         t
     }
 
@@ -440,8 +607,40 @@ impl RefTable {
         self.cell_edids.get(&edid.to_ascii_lowercase()).copied()
     }
 
+    #[inline]
     pub fn get(&self, id: FormId) -> Option<&PlacedRef> {
         self.refs.get(&id)
+    }
+
+    /// Resolve the cold placement record and its hot-table slot from one ID lookup.
+    #[inline]
+    pub fn get_with_slot(&self, id: FormId) -> Option<(u32, &PlacedRef)> {
+        self.refs.get_with_slot(&id)
+    }
+
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = (&FormId, &PlacedRef)> + ExactSizeIterator {
+        self.refs.iter()
+    }
+
+    #[inline]
+    pub fn hot(&self, id: FormId) -> Option<(u32, PlacedHot)> {
+        let slot = *self.refs.index.get(&id)?;
+        Some((slot, self.hot_at(slot)))
+    }
+
+    #[inline]
+    pub fn hot_at(&self, slot: u32) -> PlacedHot {
+        self.refs.hot_rows()[slot as usize]
+    }
+
+    /// Reuse a slot when it still belongs to this reference in this table.
+    #[inline]
+    pub(crate) fn hot_for_slot(&self, id: FormId, slot: u32) -> Option<PlacedHot> {
+        if self.refs.keys.get(slot as usize) == Some(&id) {
+            Some(self.hot_at(slot))
+        } else {
+            self.hot(id).map(|(_, row)| row)
+        }
     }
 
     pub fn by_edid(&self, edid: &str) -> Option<FormId> {

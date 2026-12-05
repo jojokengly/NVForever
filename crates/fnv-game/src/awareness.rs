@@ -875,12 +875,13 @@ impl Game<'_> {
     /// [`Game::would_attack`] without the ghost rule; kept for the rest of a detection
     /// round while one runs ([`Game::begin_detection_round`]).
     fn hostile_to(&mut self, actor: FormId, other: FormId) -> bool {
-        if let Some(&h) = self.detection_round.as_ref().and_then(|r| r.hostile.as_ref()?.get(&(actor, other))) {
+        let key = crate::detection::hostility_key(actor, other);
+        if let Some(&h) = self.detection_round.as_ref().and_then(|r| r.hostile.as_ref()?.get(&key)) {
             return h;
         }
         let h = self.hostile_to_now(actor, other);
         if let Some(kept) = self.detection_round.as_mut().and_then(|r| r.hostile.as_mut()) {
-            kept.insert((actor, other), h);
+            kept.insert(key, h);
         }
         h
     }
@@ -1638,7 +1639,7 @@ impl Game<'_> {
     pub fn round_hostility(&self, actor: FormId, other: FormId) -> Option<bool> {
         let round = self.detection_round.as_ref()?;
         let kept = round.hostile.as_ref()?;
-        if let Some(&h) = kept.get(&(actor, other)) {
+        if let Some(&h) = kept.get(&crate::detection::hostility_key(actor, other)) {
             return Some(h);
         }
         self.hostility(actor, other, &|r| round.aggression.get(&r).copied()).map(Hostile::is)
@@ -1647,7 +1648,7 @@ impl Game<'_> {
     /// Keep answers of [`Game::round_hostility`] for the rest of the round's hostility.
     pub fn keep_round_hostility(&mut self, answers: impl IntoIterator<Item = ((FormId, FormId), bool)>) {
         if let Some(kept) = self.detection_round.as_mut().and_then(|r| r.hostile.as_mut()) {
-            kept.extend(answers);
+            kept.extend(answers.into_iter().map(|((actor, other), hostile)| (crate::detection::hostility_key(actor, other), hostile)));
         }
     }
 
@@ -2068,6 +2069,25 @@ impl Game<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn round_hostility_retains_ordered_answers_only_until_round_end() {
+        let fixture = crate::combat_style_session_tests::fixture();
+        let mut game = crate::combat_style_session_tests::game(&fixture);
+        let a = FormId(0x8100_0100);
+        let b = FormId(0xff00_0200);
+        game.begin_detection_round();
+        game.keep_round_hostility([((a, b), false), ((b, a), true), ((ME, b), true)]);
+        assert_eq!(game.round_hostility(a, b), Some(false));
+        assert_eq!(game.round_hostility(b, a), Some(true));
+        assert_eq!(game.round_hostility(ME, b), Some(true));
+        assert!(!game.hostile_to(a, b));
+        game.end_detection_hostility();
+        assert_eq!(game.round_hostility(a, b), None);
+        game.end_detection_round();
+        game.begin_detection_round();
+        assert_ne!(game.round_hostility(b, a), Some(true));
+    }
 
     const ME: FormId = FormId(0x100);
     const FOE: FormId = FormId(0x200);

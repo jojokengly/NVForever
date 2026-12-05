@@ -4,8 +4,8 @@
 //! Where the character controller walks an actor it stops at the others' blocks
 //! (`nvf_play::blocking`), but the navmesh walker ([`fnv_nav::Walker`]) meets nobody: it
 //! walks the last stretch to every place, everything away from the player, and an actor
-//! the controller gave up on. So after each update ([`Ai::keep_apart`]) two living actors
-//! standing or walking closer than [`RADIUS`] each are moved apart, at no more than
+//! the controller gave up on. After each update ([`Ai::keep_apart`]), living actors in
+//! frame-by-frame processing closer than [`RADIUS`] each are moved apart, at no more than
 //! [`SPEED`], along the navmesh: each goes half the way, or all of it when the other may
 //! not be moved (walked by physics, rooted). Actors on furniture are left out: seats
 //! stand close together. An actor near the end of its path that touches another counts
@@ -130,6 +130,10 @@ pub mod probe {
 }
 
 impl Ai {
+    fn separates_each_frame(&self, actor: FormId) -> bool {
+        self.is_high(actor) || self.coming.contains(&actor)
+    }
+
     /// Move apart the actors that stand or walk inside each other (see the module).
     /// `fixed`: actors whose position another system decides this frame (the character
     /// controller's, those on or getting off furniture); they are kept clear of but not
@@ -141,7 +145,8 @@ impl Ai {
         let bodies: Vec<Body> = self
             .agents
             .iter()
-            .filter(|(id, a)| a.using.is_none() && game.present(**id) && !game.extra.get(*id).is_some_and(|e| e.dead))
+            .filter(|(id, a)| self.separates_each_frame(**id)
+                && a.using.is_none() && game.present(**id) && !game.extra.get(*id).is_some_and(|e| e.dead))
             .map(|(id, a)| Body { id: id.0, space: a.walker.space, feet: a.walker.feet, movable: !a.rooted && !fixed.contains(&id.0) })
             .collect();
         probe::separated(bodies.len());
@@ -208,6 +213,26 @@ mod tests {
         assert!((gap(&b[0], &b[1]) - 2.0 * RADIUS).abs() < 0.5, "{}", gap(&b[0], &b[1]));
         // Each went half the way.
         assert!((b[0].feet[0].hypot(b[0].feet[1]) - RADIUS).abs() < 0.5);
+    }
+
+    #[test]
+    fn separation_admits_high_and_coming_residents() {
+        let mut ai = Ai::default();
+        let [high, coming, buffered, far] = [1, 2, 3, 4].map(FormId);
+        for actor in [coming, buffered, far] {
+            ai.low.insert(actor, Some(0.0));
+        }
+        ai.coming.insert(coming);
+        ai.far.insert(far);
+        let bodies: Vec<_> = [high, coming, buffered, far].into_iter()
+            .filter(|&actor| ai.separates_each_frame(actor))
+            .map(|actor| body(actor.0, 0.0, 0.0, true))
+            .collect();
+        assert_eq!(bodies.iter().map(|b| b.id).collect::<Vec<_>>(), [high.0, coming.0]);
+        let (moves, touched) = separate(&bodies, DT);
+        assert_eq!(touched, [true, true]);
+        assert_ne!(moves[0], [0.0; 2]);
+        assert_eq!(moves[0], [-moves[1][0], -moves[1][1]]);
     }
 
     #[test]

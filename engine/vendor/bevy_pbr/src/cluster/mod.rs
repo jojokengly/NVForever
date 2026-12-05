@@ -13,7 +13,7 @@ use bevy_math::{uvec4, UVec3, UVec4, Vec4};
 use bevy_render::{
     render_resource::{
         BindingResource, BufferBindingType, BufferUsages, DownlevelFlags, RawBufferVec, ShaderSize,
-        ShaderType, StorageBuffer, UniformBuffer,
+        ShaderType, UniformBuffer,
     },
     renderer::{RenderAdapter, RenderDevice, RenderQueue},
     sync_world::{MainEntity, RenderEntity},
@@ -243,8 +243,8 @@ enum ViewClusterBuffers {
         cluster_offsets_and_counts: UniformBuffer<GpuClusterOffsetsAndCountsUniform>,
     },
     Storage {
-        clusterable_object_index_lists: StorageBuffer<GpuClusterableObjectIndexListsStorage>,
-        cluster_offsets_and_counts: StorageBuffer<GpuClusterOffsetsAndCountsStorage>,
+        clusterable_object_index_lists: RawBufferVec<u32>,
+        cluster_offsets_and_counts: RawBufferVec<GpuClusterOffsetAndCounts>,
     },
 }
 
@@ -401,13 +401,26 @@ pub fn extract_clusters_for_cpu_clustering(
         >,
     >,
     global_cluster_settings: Extract<Res<GlobalClusterSettings>>,
+    mut target_views: Query<(&mut ExtractedClusterableObjects, &mut ExtractedClusterConfig)>,
+    render_global_settings: Option<ResMut<GlobalClusterSettings>>,
 ) {
+    #[derive(Clone, Copy)]
+    struct MappedClusterable {
+        main_entity: Entity,
+        render_entity: Option<Entity>,
+        is_light: bool,
+        is_decal: bool,
+        is_reflection_probe: bool,
+        is_irradiance_volume: bool,
+    }
+    let mut map_cache: [Option<MappedClusterable>; 64] = [None; 64];
+
     for (entity, clusters, camera) in &views {
-        let mut entity_commands = commands
-            .get_entity(entity)
-            .expect("Clusters entity wasn't synced.");
         if !camera.is_active {
-            entity_commands.remove::<(ExtractedClusterableObjects, ExtractedClusterConfig)>();
+            commands
+                .get_entity(entity)
+                .expect("Clusters entity wasn't synced.")
+                .remove::<(ExtractedClusterableObjects, ExtractedClusterConfig)>();
             continue;
         }
 
@@ -419,58 +432,91 @@ pub fn extract_clusters_for_cpu_clustering(
             }
         };
 
-        let mut data = vec![];
-        for cluster_objects in clusterable_objects {
-            data.push(ExtractedClusterableObjectElement::ClusterHeader(
-                cluster_objects.counts,
-            ));
-            for clusterable_entity in cluster_objects.iter() {
-                let Ok((
-                    maybe_render_entity,
-                    (
-                        is_point_light,
-                        is_spot_light,
-                        is_rect_light,
-                        is_reflection_probe,
-                        is_irradiance_volume,
-                        is_clustered_decal,
-                    ),
-                )) = mapper.get(*clusterable_entity)
-                else {
-                    error!(
-                        "Couldn't find clustered object {:?} in the main world",
-                        clusterable_entity
-                    );
-                    continue;
-                };
+        let mut populate = |data: &mut Vec<ExtractedClusterableObjectElement>| {
+            data.clear();
+            for cluster_objects in clusterable_objects {
+                data.push(ExtractedClusterableObjectElement::ClusterHeader(
+                    cluster_objects.counts,
+                ));
+                for &clusterable_entity in cluster_objects.iter() {
+                    let slot = (clusterable_entity.index_u32() as usize) & 63;
+                    let mapped = if let Some(cached) = map_cache[slot]
+                        && cached.main_entity == clusterable_entity
+                    {
+                        cached
+                    } else {
+                        let Ok((
+                            maybe_render_entity,
+                            (
+                                is_point_light,
+                                is_spot_light,
+                                is_rect_light,
+                                is_reflection_probe,
+                                is_irradiance_volume,
+                                is_clustered_decal,
+                            ),
+                        )) = mapper.get(clusterable_entity)
+                        else {
+                            error!(
+                                "Couldn't find clustered object {:?} in the main world",
+                                clusterable_entity
+                            );
+                            continue;
+                        };
+                        let entry = MappedClusterable {
+                            main_entity: clusterable_entity,
+                            render_entity: maybe_render_entity.map(|re| **re),
+                            is_light: is_point_light || is_spot_light || is_rect_light,
+                            is_decal: is_clustered_decal,
+                            is_reflection_probe,
+                            is_irradiance_volume,
+                        };
+                        map_cache[slot] = Some(entry);
+                        entry
+                    };
 
-                if let Some(render_entity) = maybe_render_entity {
-                    if is_clustered_decal {
-                        data.push(ExtractedClusterableObjectElement::Decal(**render_entity));
-                    } else if is_point_light || is_spot_light || is_rect_light {
-                        data.push(ExtractedClusterableObjectElement::Light(**render_entity));
+                    if let Some(render_entity) = mapped.render_entity {
+                        if mapped.is_decal {
+                            data.push(ExtractedClusterableObjectElement::Decal(render_entity));
+                        } else if mapped.is_light {
+                            data.push(ExtractedClusterableObjectElement::Light(render_entity));
+                        }
+                    }
+                    if mapped.is_reflection_probe {
+                        data.push(ExtractedClusterableObjectElement::ReflectionProbe(
+                            MainEntity::from(clusterable_entity),
+                        ));
+                    }
+                    if mapped.is_irradiance_volume {
+                        data.push(ExtractedClusterableObjectElement::IrradianceVolume(
+                            MainEntity::from(clusterable_entity),
+                        ));
                     }
                 }
-                if is_reflection_probe {
-                    data.push(ExtractedClusterableObjectElement::ReflectionProbe(
-                        MainEntity::from(*clusterable_entity),
-                    ));
-                }
-                if is_irradiance_volume {
-                    data.push(ExtractedClusterableObjectElement::IrradianceVolume(
-                        MainEntity::from(*clusterable_entity),
-                    ));
-                }
             }
-        }
+        };
 
-        entity_commands.insert((
-            ExtractedClusterableObjects { data },
-            ExtractedClusterConfig::from(clusters),
-        ));
+        if let Ok((mut extracted_objects, mut extracted_config)) = target_views.get_mut(entity) {
+            populate(&mut extracted_objects.data);
+            *extracted_config = ExtractedClusterConfig::from(clusters);
+        } else {
+            let mut data = Vec::with_capacity(clusterable_objects.len());
+            populate(&mut data);
+            commands
+                .get_entity(entity)
+                .expect("Clusters entity wasn't synced.")
+                .insert((
+                    ExtractedClusterableObjects { data },
+                    ExtractedClusterConfig::from(clusters),
+                ));
+        }
     }
 
-    commands.insert_resource(global_cluster_settings.clone());
+    if let Some(mut existing) = render_global_settings {
+        existing.set_if_neq(global_cluster_settings.clone());
+    } else {
+        commands.insert_resource(global_cluster_settings.clone());
+    }
 }
 
 /// Creates and populates the GPU buffers that store clusters when CPU
@@ -481,11 +527,12 @@ pub fn prepare_clusters_for_cpu_clustering(
     render_queue: Res<RenderQueue>,
     mesh_pipeline: Res<MeshPipeline>,
     global_clusterable_object_meta: Res<GlobalClusterableObjectMeta>,
-    views: Query<(
+    mut views: Query<(
         Entity,
         &ExtractedClusterableObjects,
         Option<&RenderViewLightProbes<EnvironmentMapLight>>,
         Option<&RenderViewLightProbes<IrradianceVolume>>,
+        Option<&mut ViewClusterBindings>,
     )>,
 ) {
     let render_device = render_device.into_inner();
@@ -493,11 +540,24 @@ pub fn prepare_clusters_for_cpu_clustering(
         mesh_pipeline.clustered_forward_buffer_binding_type,
         BufferBindingType::Storage { .. }
     );
-    for (entity, extracted_clusters, maybe_environment_maps, maybe_irradiance_volumes) in &views {
-        let mut view_clusters_bindings =
-            ViewClusterBindings::new(mesh_pipeline.clustered_forward_buffer_binding_type);
+    for (
+        entity,
+        extracted_clusters,
+        maybe_environment_maps,
+        maybe_irradiance_volumes,
+        existing_bindings,
+    ) in &mut views
+    {
+        let mut new_bindings = None;
+        let view_clusters_bindings = match existing_bindings {
+            Some(bindings) => bindings.into_inner(),
+            None => new_bindings.insert(ViewClusterBindings::new(
+                mesh_pipeline.clustered_forward_buffer_binding_type,
+            )),
+        };
         view_clusters_bindings.clear();
 
+        let mut index_cache: [Option<(Entity, usize)>; 64] = [None; 64];
         for record in &extracted_clusters.data {
             match record {
                 ExtractedClusterableObjectElement::ClusterHeader(counts) => {
@@ -507,9 +567,21 @@ pub fn prepare_clusters_for_cpu_clustering(
 
                 ExtractedClusterableObjectElement::Light(entity)
                 | ExtractedClusterableObjectElement::Decal(entity) => {
-                    if let Some(clusterable_object_index) =
+                    let slot = (entity.index_u32() as usize) & 63;
+                    let clusterable_object_index = if let Some((cached_entity, cached_index)) =
+                        index_cache[slot]
+                        && cached_entity == *entity
+                    {
+                        Some(cached_index)
+                    } else if let Some(&idx) =
                         global_clusterable_object_meta.entity_to_index.get(entity)
                     {
+                        index_cache[slot] = Some((*entity, idx));
+                        Some(idx)
+                    } else {
+                        None
+                    };
+                    if let Some(clusterable_object_index) = clusterable_object_index {
                         if view_clusters_bindings.n_indices() >= ViewClusterBindings::MAX_INDICES
                             && !supports_storage_buffers
                         {
@@ -519,7 +591,7 @@ pub fn prepare_clusters_for_cpu_clustering(
                             );
                             break;
                         }
-                        view_clusters_bindings.push_index(*clusterable_object_index);
+                        view_clusters_bindings.push_index(clusterable_object_index);
                     } else {
                         // This should never happen. The appropriate systems
                         // should have populated
@@ -577,7 +649,9 @@ pub fn prepare_clusters_for_cpu_clustering(
 
         view_clusters_bindings.write_buffers(render_device, &render_queue);
 
-        commands.entity(entity).insert(view_clusters_bindings);
+        if let Some(view_clusters_bindings) = new_bindings {
+            commands.entity(entity).insert(view_clusters_bindings);
+        }
     }
 }
 
@@ -611,8 +685,8 @@ impl ViewClusterBindings {
                 cluster_offsets_and_counts,
                 ..
             } => {
-                clusterable_object_index_lists.get_mut().data.clear();
-                cluster_offsets_and_counts.get_mut().data.clear();
+                clusterable_object_index_lists.clear();
+                cluster_offsets_and_counts.clear();
             }
         }
     }
@@ -638,7 +712,7 @@ impl ViewClusterBindings {
                 cluster_offsets_and_counts,
                 ..
             } => {
-                cluster_offsets_and_counts.get_mut().data.push([
+                cluster_offsets_and_counts.push([
                     uvec4(
                         offset as u32,
                         counts.point_lights,
@@ -681,7 +755,7 @@ impl ViewClusterBindings {
                 clusterable_object_index_lists,
                 ..
             } => {
-                clusterable_object_index_lists.get_mut().data.push(index);
+                clusterable_object_index_lists.push(index);
             }
         }
 
@@ -713,8 +787,7 @@ impl ViewClusterBindings {
                 ..
             } => {
                 cluster_offsets_and_counts
-                    .get_mut()
-                    .data
+                    .values_mut()
                     .extend(iter::repeat_n(
                         GpuClusterOffsetAndCounts::default(),
                         clusters,
@@ -735,8 +808,7 @@ impl ViewClusterBindings {
                 ..
             } => {
                 clusterable_object_index_lists
-                    .get_mut()
-                    .data
+                    .values_mut()
                     .extend(iter::repeat_n(0, elements));
                 self.n_indices += elements;
             }
@@ -756,8 +828,29 @@ impl ViewClusterBindings {
                 clusterable_object_index_lists,
                 cluster_offsets_and_counts,
             } => {
-                clusterable_object_index_lists.write_buffer(render_device, render_queue);
-                cluster_offsets_and_counts.write_buffer(render_device, render_queue);
+                let index_cap = storage_buffer_capacity(clusterable_object_index_lists.len());
+                clusterable_object_index_lists.reserve(index_cap, render_device);
+                if !clusterable_object_index_lists.is_empty()
+                    && let Some(buffer) = clusterable_object_index_lists.buffer()
+                {
+                    render_queue.write_buffer(
+                        buffer,
+                        0,
+                        bytemuck::cast_slice(clusterable_object_index_lists.values()),
+                    );
+                }
+
+                let offset_cap = storage_buffer_capacity(cluster_offsets_and_counts.len());
+                cluster_offsets_and_counts.reserve(offset_cap, render_device);
+                if !cluster_offsets_and_counts.is_empty()
+                    && let Some(buffer) = cluster_offsets_and_counts.buffer()
+                {
+                    render_queue.write_buffer(
+                        buffer,
+                        0,
+                        bytemuck::cast_slice(cluster_offsets_and_counts.values()),
+                    );
+                }
             }
         }
     }
@@ -824,10 +917,15 @@ impl ViewClusterBuffers {
 
     fn storage() -> Self {
         ViewClusterBuffers::Storage {
-            clusterable_object_index_lists: StorageBuffer::default(),
-            cluster_offsets_and_counts: StorageBuffer::default(),
+            clusterable_object_index_lists: RawBufferVec::new(BufferUsages::STORAGE),
+            cluster_offsets_and_counts: RawBufferVec::new(BufferUsages::STORAGE),
         }
     }
+}
+
+#[inline]
+fn storage_buffer_capacity(len: usize) -> usize {
+    len.max(1).next_power_of_two()
 }
 
 // Compresses the offset and counts of point and spot lights so that they fit in
@@ -882,5 +980,35 @@ impl Default for GpuClusterOffsetsAndCountsUniform {
         Self {
             data: Box::new([UVec4::ZERO; ViewClusterBindings::MAX_UNIFORM_ITEMS]),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn storage_cluster_capacity_is_nonzero_power_of_two() {
+        assert_eq!(storage_buffer_capacity(0), 1);
+        assert_eq!(storage_buffer_capacity(1), 1);
+        assert_eq!(storage_buffer_capacity(2), 2);
+        assert_eq!(storage_buffer_capacity(3), 4);
+        assert_eq!(storage_buffer_capacity(4), 4);
+        assert_eq!(storage_buffer_capacity(5), 8);
+        assert_eq!(storage_buffer_capacity(1025), 2048);
+
+        let mut bindings = ViewClusterBindings::new(BufferBindingType::Storage { read_only: true });
+        bindings.push_index(7);
+        bindings.push_dummy_index();
+        bindings.push_offset_and_counts(0, &ClusterableObjectCounts::default());
+        assert_eq!(bindings.n_indices(), 2);
+        assert_eq!(bindings.n_offsets, 1);
+        bindings.clear();
+        assert_eq!(bindings.n_indices(), 0);
+        assert_eq!(bindings.n_offsets, 0);
+        bindings.reserve_clusters(4);
+        bindings.reserve_indices(8);
+        assert_eq!(bindings.n_offsets, 4);
+        assert_eq!(bindings.n_indices(), 8);
     }
 }

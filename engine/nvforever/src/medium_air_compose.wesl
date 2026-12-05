@@ -144,11 +144,10 @@ struct AirPixel {
 @if(MULTISAMPLED) fn air_samples() -> u32 { return textureNumSamples(depth); }
 @if(!MULTISAMPLED) fn air_samples() -> u32 { return 1u; }
 
-// Depth sample `s` of pixel `px`: the first-person shapes' squeezed depth undone, then
-// reverse infinite z (view depth = near / depth); cleared where the depth is not above 0.
-fn air_sample_at(px: vec2<i32>, s: u32, ray_len: f32) -> AirSample {
-    let dims = vec2<i32>(textureDimensions(depth));
-    let d = unsqueeze(textureLoad(depth, clamp(px, vec2<i32>(0), dims - vec2<i32>(1)), i32(s)));
+// Depth sample from a raw reverse-Z depth value: the first-person shapes' squeezed depth undone,
+// then reverse infinite z (view depth = near / depth); cleared where the depth is not above 0.
+fn air_sample_from_raw(raw_d: f32, ray_len: f32) -> AirSample {
+    let d = unsqueeze(raw_d);
     var found: AirSample;
     if d <= 0.0 {
         found.cleared = true;
@@ -160,6 +159,14 @@ fn air_sample_at(px: vec2<i32>, s: u32, ray_len: f32) -> AirSample {
     found.view_depth = air.proj.z / d;
     found.distance = found.view_depth * ray_len;
     return found;
+}
+
+// Depth sample `s` of pixel `px`: the first-person shapes' squeezed depth undone, then
+// reverse infinite z (view depth = near / depth); cleared where the depth is not above 0.
+fn air_sample_at(px: vec2<i32>, s: u32, ray_len: f32) -> AirSample {
+    let dims = vec2<i32>(textureDimensions(depth));
+    let raw_d = textureLoad(depth, clamp(px, vec2<i32>(0), dims - vec2<i32>(1)), i32(s));
+    return air_sample_from_raw(raw_d, ray_len);
 }
 
 // The continuous slice coordinate of view depth z (medium_air.rs `AirCurve::coord`), 0..nz:
@@ -367,10 +374,30 @@ fn air_result(px: AirPixel, s: AirSample, vc: f32) -> vec4<f32> {
 // F_near and blend t from its own distance.
 fn air_pixel(px: AirPixel, pixel: vec2<i32>) -> vec4<f32> {
     let count = air_samples();
-    var lo = min(air_sample_at(pixel, 0u, px.ray_len).view_depth, air.grid.w);
+    let dims = vec2<i32>(textureDimensions(depth));
+    let clamped = clamp(pixel, vec2<i32>(0), dims - vec2<i32>(1));
+    let raw0 = textureLoad(depth, clamped, 0);
+    if count == 1u {
+        let s0 = air_sample_from_raw(raw0, px.ray_len);
+        return air_result(px, s0, air_relative_at(px, s0));
+    }
+    // Fast path (bit-exact): when all MSAA depth samples match raw0 (sky and triangle
+    // interiors), evaluate unsqueeze/near_share/sample_blend/compose_blended once instead of N times.
+    var all_equal = true;
+    for (var i = 1u; i < count; i += 1u) {
+        if textureLoad(depth, clamped, i32(i)) != raw0 {
+            all_equal = false;
+            break;
+        }
+    }
+    if all_equal {
+        let s0 = air_sample_from_raw(raw0, px.ray_len);
+        return air_result(px, s0, air_relative_at(px, s0));
+    }
+    var lo = min(air_sample_from_raw(raw0, px.ray_len).view_depth, air.grid.w);
     var hi = lo;
     for (var i = 1u; i < count; i += 1u) {
-        let z = min(air_sample_at(pixel, i, px.ray_len).view_depth, air.grid.w);
+        let z = min(air_sample_from_raw(textureLoad(depth, clamped, i32(i)), px.ray_len).view_depth, air.grid.w);
         lo = min(lo, z);
         hi = max(hi, z);
     }
@@ -381,7 +408,7 @@ fn air_pixel(px: AirPixel, pixel: vec2<i32>) -> vec4<f32> {
     }
     var sum = vec4<f32>(0.0);
     for (var i = 0u; i < count; i += 1u) {
-        let s = air_sample_at(pixel, i, px.ray_len);
+        let s = air_sample_from_raw(textureLoad(depth, clamped, i32(i)), px.ray_len);
         var vc = shared_vc;
         if !one_tap {
             vc = air_relative_at(px, s);

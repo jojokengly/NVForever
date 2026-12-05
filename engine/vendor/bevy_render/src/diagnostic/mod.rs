@@ -127,10 +127,9 @@ pub fn resolve_encoder(
 ) {
     // NVForever recorder gate (begin_diagnostics_frame).
     let Some(mut recorder) = recorder else { return };
-    let mut encoder =
-        render_device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-    recorder.resolve(&mut encoder);
-    pending_buffers.push_encoder(encoder, "resolve_diagnostics");
+    pending_buffers.record_shared(&render_device, "resolve_diagnostics", |encoder| {
+        recorder.resolve(encoder);
+    });
 }
 
 /// Ends the current frame for the diagnostics recorder and syncs it with the main world.

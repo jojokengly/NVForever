@@ -349,7 +349,7 @@ fn shader_detail_transcribes_the_mesh_triangles_and_the_record_layout() {
         "let local = select(place, place - vec2<f32>(cell) * CELL_SIZE, (flags & 2u) != 0u);",
         // Bevy's helpers, the interpolated (not renormalized) normal and tangent.
         "let tbn = calculate_tbn_mikktspace(world_n, vec4(game_to_world_normal(a.tangent), handedness));",
-        "@if(NIF_SURFACE_BLEND) palette: array<u32, 400>, // 54-453",
+        "@if(NIF_SURFACE_BLEND && !NVF_SHARED_TERRAIN_SURFACE) palette: array<u32, 400>, // 54-453",
     ] {
         assert!(bindings.contains(line), "{line}");
     }
@@ -922,4 +922,40 @@ fn material_groups_fit_a_16_texture_stage_without_bindless() {
     let capture = texture_bindings(&capture_source(true, true)).len();
     assert_eq!(capture, 1);
     assert!(capture < ordinary, "the capture's group is smaller than any ordinary NIF shape's");
+}
+
+#[test]
+fn shared_terrain_surface_compacts_nif_surface_indices_to_16_bytes() {
+    use nvf_assets::nif_surface_blend::{compact_bindless_descriptor, HeightLayout};
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut modules = vendored_modules();
+    let root = manifest.join("../nvf-assets/src");
+    sources(&root, "nvf_assets", &root, &mut modules);
+    modules.push(("embedded://nvforever/terrain_weights.wesl".into(), include_str!("terrain_weights.wesl").into()));
+
+    let compact = compact_bindless_descriptor().expect("compact descriptor");
+    assert_eq!(compact.index_tables.len(), 1);
+    let table = &compact.index_tables[0];
+    let stride_bytes = (table.indices.end.0 - table.indices.start.0) * 4;
+    assert_eq!(stride_bytes, 16, "compact NifSurfaceIndices must be 4 u32s (16 B)");
+
+    for prepass in [false, true] {
+        let entry = if prepass { "embedded://nvf_assets/nif_prepass.wesl" } else { "embedded://nvf_assets/nif_material.wesl" };
+        let mut defs = nif_defs(true, true, prepass, false, HeightLayout::STORED);
+        defs.push("NVF_SHARED_TERRAIN_SURFACE".into());
+        if prepass {
+            defs.push("NVF_PREPASS_SURFACE".into());
+        }
+        let source = compose(&modules, entry, &defs);
+        let module = naga::front::wgsl::parse_str(&source).unwrap();
+        let mut index_sizes = Vec::new();
+        for (_, ty) in module.types.iter() {
+            if let naga::TypeInner::Struct { ref members, span } = ty.inner {
+                if members.first().is_some_and(|m| m.name.as_deref() == Some("surface")) {
+                    index_sizes.push(span);
+                }
+            }
+        }
+        assert_eq!(index_sizes, vec![stride_bytes], "prepass={prepass}: shader NifSurfaceIndices span must match compact bindless descriptor");
+    }
 }

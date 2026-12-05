@@ -39,6 +39,23 @@ pub trait Draw<P: PhaseItem>: Send + Sync + 'static {
         view: Entity,
         item: &P,
     ) -> Result<(), DrawError>;
+
+    /// Draws a contiguous run of [`PhaseItem`]s that share this draw function.
+    ///
+    /// The default implementation delegates to [`Draw::draw`] for each item.
+    /// [`RenderCommandState`] overrides this to fetch `Param` and `ViewQuery` once per run.
+    fn draw_batch<'w>(
+        &mut self,
+        world: &'w World,
+        pass: &mut TrackedRenderPass<'w>,
+        view: Entity,
+        items: &[&P],
+    ) -> Result<(), DrawError> {
+        for item in items {
+            self.draw(world, pass, view, item)?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Error, Debug, PartialEq, Eq)]
@@ -208,6 +225,15 @@ pub trait RenderCommand<P: PhaseItem> {
     /// the supplied query data will be `None`.
     type ItemQuery: ReadOnlyQueryData;
 
+    /// Whether this command overrides [`render_ref`](Self::render_ref) so
+    /// [`RenderCommandState::draw_batch`] can fetch `Param` and `ViewQuery` once per run.
+    const SUPPORTS_RENDER_REF: bool = false;
+
+    /// Whether [`RenderCommandState`] needs to query [`Self::ItemQuery`] for each item.
+    /// Commands whose `ItemQuery` is `()` and ignore the entity parameter can set this to `false`
+    /// to skip per-item entity lookups.
+    const NEEDS_ITEM_QUERY: bool = true;
+
     /// Renders a [`PhaseItem`] by recording commands (e.g. setting pipelines, binding bind groups,
     /// issuing draw calls, etc.) via the [`TrackedRenderPass`].
     fn render<'w>(
@@ -217,6 +243,21 @@ pub trait RenderCommand<P: PhaseItem> {
         param: SystemParamItem<'w, '_, Self::Param>,
         pass: &mut TrackedRenderPass<'w>,
     ) -> RenderCommandResult;
+
+    /// Renders a [`PhaseItem`] from shared references to already-fetched `ViewQuery` and `Param`.
+    /// Only invoked when [`Self::SUPPORTS_RENDER_REF`] is `true`.
+    #[inline]
+    fn render_ref<'w>(
+        _item: &P,
+        _view: &ROQueryItem<'w, '_, Self::ViewQuery>,
+        _entity: Option<ROQueryItem<'w, '_, Self::ItemQuery>>,
+        _param: &SystemParamItem<'w, '_, Self::Param>,
+        _pass: &mut TrackedRenderPass<'w>,
+    ) -> RenderCommandResult {
+        RenderCommandResult::Failure(
+            "RenderCommand::render_ref called when SUPPORTS_RENDER_REF is false",
+        )
+    }
 }
 
 /// The result of a [`RenderCommand`].
@@ -234,6 +275,9 @@ macro_rules! render_command_tuple_impl {
             type Param = ($($name::Param,)*);
             type ViewQuery = ($($name::ViewQuery,)*);
             type ItemQuery = ($($name::ItemQuery,)*);
+
+            const SUPPORTS_RENDER_REF: bool = true $(&& $name::SUPPORTS_RENDER_REF)*;
+            const NEEDS_ITEM_QUERY: bool = false $(|| $name::NEEDS_ITEM_QUERY)*;
 
             #[expect(
                 clippy::allow_attributes,
@@ -263,6 +307,45 @@ macro_rules! render_command_tuple_impl {
                     Some(($($entity,)*)) => {
                         $(
                             match $name::render(_item, $view, Some($entity), $name, _pass) {
+                                RenderCommandResult::Skip => return RenderCommandResult::Skip,
+                                RenderCommandResult::Failure(reason) => return RenderCommandResult::Failure(reason),
+                                _ => {},
+                            }
+                        )*
+                    }
+                }
+                RenderCommandResult::Success
+            }
+
+            #[expect(
+                clippy::allow_attributes,
+                reason = "We are in a macro; as such, `non_snake_case` may not always lint."
+            )]
+            #[allow(
+                non_snake_case,
+                reason = "Parameter and variable names are provided by the macro invocation, not by us."
+            )]
+            #[inline]
+            fn render_ref<'w>(
+                _item: &P,
+                ($($view,)*): &ROQueryItem<'w, '_, Self::ViewQuery>,
+                maybe_entities: Option<ROQueryItem<'w, '_, Self::ItemQuery>>,
+                ($($name,)*): &SystemParamItem<'w, '_, Self::Param>,
+                _pass: &mut TrackedRenderPass<'w>,
+            ) -> RenderCommandResult {
+                match maybe_entities {
+                    None => {
+                        $(
+                            match $name::render_ref(_item, $view, None, $name, _pass) {
+                                RenderCommandResult::Skip => return RenderCommandResult::Skip,
+                                RenderCommandResult::Failure(reason) => return RenderCommandResult::Failure(reason),
+                                _ => {},
+                            }
+                        )*
+                    }
+                    Some(($($entity,)*)) => {
+                        $(
+                            match $name::render_ref(_item, $view, Some($entity), $name, _pass) {
                                 RenderCommandResult::Skip => return RenderCommandResult::Skip,
                                 RenderCommandResult::Failure(reason) => return RenderCommandResult::Failure(reason),
                                 _ => {},
@@ -338,11 +421,58 @@ where
             },
         };
 
-        let entity = self.entity.get_manual(world, item.entity()).ok();
+        let entity = if C::NEEDS_ITEM_QUERY {
+            self.entity.get_manual(world, item.entity()).ok()
+        } else {
+            None
+        };
         match C::render(item, view, entity, param, pass) {
             RenderCommandResult::Success | RenderCommandResult::Skip => Ok(()),
             RenderCommandResult::Failure(reason) => Err(DrawError::RenderCommandFailure(reason)),
         }
+    }
+
+    fn draw_batch<'w>(
+        &mut self,
+        world: &'w World,
+        pass: &mut TrackedRenderPass<'w>,
+        view: Entity,
+        items: &[&P],
+    ) -> Result<(), DrawError> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        if !C::SUPPORTS_RENDER_REF {
+            for item in items {
+                self.draw(world, pass, view, item)?;
+            }
+            return Ok(());
+        }
+        let param = self.state.get(world).unwrap();
+        let view = match self.view.get_manual(world, view) {
+            Ok(view) => view,
+            Err(err) => match err {
+                QueryEntityError::NotSpawned(_) => return Err(DrawError::ViewEntityNotFound),
+                QueryEntityError::QueryDoesNotMatch(_, _)
+                | QueryEntityError::AliasedMutability(_) => {
+                    return Err(DrawError::InvalidViewQuery)
+                }
+            },
+        };
+        for item in items {
+            let entity = if C::NEEDS_ITEM_QUERY {
+                self.entity.get_manual(world, item.entity()).ok()
+            } else {
+                None
+            };
+            match C::render_ref(item, &view, entity, &param, pass) {
+                RenderCommandResult::Success | RenderCommandResult::Skip => {}
+                RenderCommandResult::Failure(reason) => {
+                    return Err(DrawError::RenderCommandFailure(reason));
+                }
+            }
+        }
+        Ok(())
     }
 }
 

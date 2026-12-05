@@ -454,7 +454,7 @@ impl PipelineManifest {
     pub fn to_bytes(&self) -> Vec<u8> {
         self.changed.store(false, Relaxed);
         let run = self.run.load(Relaxed);
-        let mut kept: Vec<(Meta, Vec<u8>)> = lock(&self.entries)
+        let mut kept: Vec<(Meta, Arc<Entry>)> = lock(&self.entries)
             .values()
             .filter(|e| !matches!(*lock(&e.slot), Slot::Failed))
             .filter_map(|e| {
@@ -462,22 +462,25 @@ impl PipelineManifest {
                 if meta.asked {
                     meta.last_run = run;
                 }
-                (run.saturating_sub(meta.last_run) < KEEP_RUNS).then(|| {
-                    let line = serde_json::to_vec(&SavedRef { r: meta.last_run, o: meta.order, p: &e.recipe });
-                    (meta, line.unwrap_or_default())
-                })
+                (run.saturating_sub(meta.last_run) < KEEP_RUNS).then(|| (meta, Arc::clone(e)))
             })
             .collect();
         kept.sort_by_key(|(m, _)| (core::cmp::Reverse(m.last_run), m.order));
         let mut out = format!("{MAGIC}\n{}\nrun {run}\n", producer()).into_bytes();
-        for (_, line) in kept {
-            if line.is_empty() || out.len() + line.len() + 1 > MAX_BYTES {
+        for (meta, entry) in kept {
+            let Ok(line) = serde_json::to_vec(&SavedRef { r: meta.last_run, o: meta.order, p: &entry.recipe }) else { continue };
+            if out.len() + line.len() + 1 > MAX_BYTES {
                 continue;
             }
             out.extend_from_slice(&line);
             out.push(b'\n');
         }
         out
+    }
+
+    /// Make a failed write eligible for another save without clearing concurrent asks.
+    pub fn mark_save_failed(&self) {
+        self.changed.store(true, Relaxed);
     }
 
     /// Whether anything was asked for since the last save.
@@ -670,6 +673,24 @@ mod tests {
         let back: Recipe = serde_json::from_str(&line).unwrap();
         assert_eq!(back, r);
         assert_eq!(back.key(), r.key(), "the key the file gives is the key the game's ask gives");
+    }
+
+    #[test]
+    fn manifest_snapshot_serializes_in_original_byte_order() {
+        let list = PipelineManifest::new();
+        list.loaded.store(true, Relaxed);
+        let recipes = [recipe("z", "s/z"), recipe("a", "s/a")];
+        for r in &recipes {
+            assert!(matches!(list.ask(r.clone(), &[]), Some(Asked::Build(_))));
+        }
+        let run = list.run.load(Relaxed);
+        let mut expected = format!("{MAGIC}\n{}\nrun {run}\n", producer()).into_bytes();
+        for (order, p) in recipes.iter().enumerate() {
+            expected.extend(serde_json::to_vec(&SavedRef { r: run, o: order as u32, p }).unwrap());
+            expected.push(b'\n');
+        }
+        assert_eq!(list.to_bytes(), expected);
+        assert_eq!(list.to_bytes(), expected);
     }
 
     #[test]

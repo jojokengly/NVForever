@@ -1198,6 +1198,34 @@ pub(crate) mod gpu {
             self.0.is_none()
         }
 
+        /// Post-promotion front texture views (`[near, far]`) directly from
+        /// `state.schedule.fronts()` (R6-A1).
+        ///
+        /// Matches `u.lv_near` / `u.lv_far` after `lv_encode` dispatches any final sweep
+        /// slices earlier on the exact same command encoder, preventing `medium_trace` from
+        /// falling back off its compute path on sweep promotion frames. When only one level
+        /// has a ready front, binds that front in both slots to satisfy the layout.
+        pub(crate) fn trace_views(&self) -> Option<[TextureView; 2]> {
+            let state = self.0.as_ref()?;
+            let [near, far] = state.schedule.fronts();
+            if near.is_none() && far.is_none() {
+                return None;
+            }
+            let near_v = near.and_then(|set| {
+                state.levels[0]
+                    .as_ref()
+                    .map(|sets| sets[set & 1].whole.clone())
+            });
+            let far_v = far.and_then(|set| {
+                state.levels[1]
+                    .as_ref()
+                    .map(|sets| sets[set & 1].whole.clone())
+            });
+            let a = near_v.clone().or_else(|| far_v.clone())?;
+            let b = far_v.or(near_v)?;
+            Some([a, b])
+        }
+
         /// Whether the trace's group of this frame's [`lv_encode`] holds a completed set (near, far).
         pub(crate) fn fronts(&self) -> [bool; 2] {
             self.0.as_ref().map_or([false; 2], |s| s.schedule.fronts().map(|f| f.is_some()))

@@ -172,15 +172,15 @@ fn mcm_mass(ui: &mut fnv_ui::Ui, args: &[XVal], value: Value) {
 /// the page's example `HUDMainMenu/RadiationMeter/radiation_text/depth` -50, and 0 with
 /// ExcludeMenuRoot]. Whether a parent without `locus` stops the sum is open
 /// [hypothesis: it does not; the page counts "all parent tiles with an active locus"].
-fn inherited(ui: &fnv_ui::Ui, path: &str, exclude_root: bool) -> Option<f64> {
+fn inherited(ui: &mut fnv_ui::Ui, path: &str, exclude_root: bool) -> Option<f64> {
     let (tile_path, name) = path.rsplit_once(['/', '\\'])?;
     if !["x", "y", "depth"].iter().any(|t| t.eq_ignore_ascii_case(name)) {
-        return ui.get_float(path);
+        return ui.get_float_cached(path);
     }
     // A tile without the trait counts 0 [observed: radiation_text has no depth in
     // hud_main_menu.xml, and the example still gives -50].
     let mut id = ui.find_tile(tile_path)?;
-    let own = ui.get_float(path).unwrap_or(0.0);
+    let own = ui.get_float_cached(path).unwrap_or(0.0);
     let screen = ui.screen();
     let mut sum = own;
     while let Some(parent) = ui.tile(id).parent.filter(|&p| p != screen) {
@@ -231,10 +231,10 @@ pub fn call(g: &mut Game, name: &str, args: &[XVal]) -> Option<Result<XVal, Stri
         // The extender's own four count `*:N` from the first child, JIP's from the last
         // (`fnv_ui::Count`) [observed: menu-xml.md §10.1; hud.md §14.8; documented: MCM
         // Guide v6, menu-xml.md §10.4].
-        "getuifloat" => XVal::Num(g.ui_tree.get_counted(&path, fnv_ui::Count::FromFirst).map_or(NOT_FOUND, Value::num)),
-        "getuifloatalt" => XVal::Num(g.ui_tree.get_float(&path).unwrap_or(NOT_FOUND)),
-        "getuifloatinherited" => XVal::Num(inherited(&g.ui_tree, &path, num(args, 1) != 0.0).unwrap_or(NOT_FOUND)),
-        "getuistring" => XVal::Str(match g.ui_tree.get(&path) {
+        "getuifloat" => XVal::Num(g.ui_tree.get_counted_cached(&path, fnv_ui::Count::FromFirst).map_or(NOT_FOUND, Value::num)),
+        "getuifloatalt" => XVal::Num(g.ui_tree.get_float_cached(&path).unwrap_or(NOT_FOUND)),
+        "getuifloatinherited" => XVal::Num(inherited(&mut g.ui_tree, &path, num(args, 1) != 0.0).unwrap_or(NOT_FOUND)),
+        "getuistring" => XVal::Str(match g.ui_tree.get_counted_cached(&path, fnv_ui::Count::FromLast) {
             Some(Value::Str(s)) => s.clone(),
             _ => String::new(),
         }),
@@ -402,4 +402,63 @@ pub fn call(g: &mut Game, name: &str, args: &[XVal]) -> Option<Result<XVal, Stri
         }
         _ => return None,
     }))
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn script_getters_read_after_the_deferred_hud_and_keep_count_and_inherited_rules() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas");
+        let schema = fnv_esm::Schema::load_dir(root.join("fnv")).unwrap();
+        let load_order = fnv_esm::LoadOrder::new(&[]).unwrap();
+        let forms = fnv_sim::FormStore::build(&load_order, &schema);
+        let refs = fnv_sim::RefTable::build(&load_order, &schema);
+        let path = root.join("script/functions.json");
+        let catalog = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let table = fnv_script::FunctionTable::load(&path).unwrap();
+        let data = crate::data::GameData::build(&load_order, &schema, table, &catalog, &refs);
+        let mut game = Game::new(&data, fnv_sim::World::new(&forms, &refs, Default::default()), Default::default());
+        let src = fnv_ui::MemSource::default().with("hud.xml", r#"<menu name="HUDMainMenu">
+          <locus>1</locus><x>50</x>
+          <rect name="RadiationMeter"><text name="radiation_text_value"><font>2</font></text></rect>
+          <rect name="Panel"><locus>1</locus><x>10</x>
+            <rect name="Row"><x>1</x></rect><rect name="Row"><x>2</x></rect><rect name="Row"><x>3</x></rect>
+          </rect>
+        </menu>"#);
+        game.ui_tree.load_menu(&src, "hud.xml").unwrap();
+        game.ui_tree.update();
+        let width = "HUDMainMenu/RadiationMeter/radiation_text_value/width";
+        let string = "HUDMainMenu/RadiationMeter/radiation_text_value/string";
+        for count in [fnv_ui::Count::FromFirst, fnv_ui::Count::FromLast] {
+            assert!(game.ui_tree.get_counted_cached(width, count).is_none());
+            assert!(game.ui_tree.get_counted_cached(string, count).is_none());
+        }
+        let candidates = std::sync::Arc::new(crate::ui_hud::WidthCandidates::new(&game.ui_tree));
+        crate::ui_hud::defer_with_candidates(
+            &mut game, Default::default(), crate::ui_hud::Texts {
+                radiation_word: "RAD".into(), radiation_value: "42%".into(), xp_label: String::new(),
+                xp_level_up: String::new(), needs: Default::default(), sneak: None, prompt_key: None,
+                prompt_verb: None, frame: Default::default(),
+            },
+            Some(std::sync::Arc::new(|font, text| font + text.len() as f64)), Some(candidates),
+        );
+        let mut read = |name, path: &str, exclude_root| {
+            call(&mut game, name, &[XVal::Str(path.into()), XVal::Num(exclude_root)]).unwrap().unwrap()
+        };
+        assert_eq!(read("GetUIFloat", width, 0.0), XVal::Num(5.0));
+        assert_eq!(read("GetUIFloatAlt", width, 0.0), XVal::Num(5.0));
+        assert_eq!(read("GetUIString", string, 0.0), XVal::Str("42%".into()));
+        assert_eq!(read("GetUIString", width, 0.0), XVal::Str(String::new()));
+        assert_eq!(read("GetUIString", "HUDMainMenu/missing", 0.0), XVal::Str(String::new()));
+        assert_eq!(read("GetUIFloat", "HUDMainMenu/missing", 0.0), XVal::Num(-999.0));
+        let x = "HUDMainMenu/Panel/Row:1/x";
+        assert_eq!(read("GetUIFloat", x, 0.0), XVal::Num(1.0));
+        assert_eq!(read("GetUIFloatAlt", x, 0.0), XVal::Num(2.0));
+        assert_eq!(read("GetUIFloatInherited", x, 0.0), XVal::Num(62.0));
+        assert_eq!(read("GetUIFloatInherited", x, 1.0), XVal::Num(12.0));
+        assert!(game.ui_used && game.ui_hud_pending.is_none());
+    }
 }

@@ -1508,6 +1508,8 @@ pub struct PauseView {
     confirm: Option<usize>,
     defaults: Option<Vec<f32>>,
     drawn: Option<Drawn>,
+    /// Input for a Settings page opened before this frame's draw.
+    entering_settings: Option<SettingsInputs>,
     /// The slider whose meter is being dragged (pressed and held).
     dragging: Option<RowId>,
     /// The settings page's first line shown (headings count), counted from its tab's
@@ -1675,10 +1677,7 @@ struct Drawn {
     listening: Option<crate::bindings::Control>,
     main_selected: usize,
     confirm: Option<usize>,
-    /// Every row's state (`Setting::value`).
-    states: Vec<f32>,
-    /// Explanations replacing disabled rows' saved values.
-    disabled: Vec<Option<&'static str>>,
+    settings: SettingsInputs,
     /// The words a row's note gives now in place of its own (`crate::settings::set_note_now`).
     notes: Vec<Option<String>>,
     status: String,
@@ -1727,12 +1726,6 @@ struct Drawn {
     touch: bool,
     /// Settings menu UI scale as `f32::to_bits()` (1.0 = exact desktop).
     settings_scale: u32,
-    /// The list rows: each one's row, choices and chosen one.
-    lists: Vec<(usize, Vec<String>, String)>,
-    /// The list rows that show their choices by other words or hold some out of reach
-    /// (`crate::settings::ChoiceLooks`; the others have none here): each one's row and its
-    /// words and reasons.
-    looks: Vec<(usize, ListLooks)>,
     dropdown: Option<Dropdown>,
     /// The keep question: its row's label, the seconds left and the chosen answer.
     keep: Option<(&'static str, u32, usize)>,
@@ -1785,6 +1778,32 @@ impl Drawn {
         self.headings.iter().find(|h| h.0 == p).map_or((0, true), |h| (h.1, h.2))
     }
 
+    /// The words shown for choice `k` (named `name`) of list row `i`.
+    fn choice_words<'a>(&'a self, i: usize, k: usize, name: &'a str) -> &'a str {
+        self.settings.looks(i).and_then(|l| l.labels.get(k)).map_or(name, String::as_str)
+    }
+
+    /// List row `i`'s chosen one as shown: its words (`chosen`, its name, without any) and
+    /// whether it is out of reach now (a stored request it cannot meet).
+    fn chosen_words<'a>(&'a self, i: usize, chosen: &'a str) -> (&'a str, bool) {
+        self.settings.looks(i).map_or((chosen, false), |l| (l.chosen.0.as_str(), l.chosen.1.is_some()))
+    }
+}
+
+/// Settings row data shared by the renderer and the input on those rows.
+#[derive(Clone, PartialEq, Debug, Default)]
+struct SettingsInputs {
+    states: Vec<f32>,
+    disabled: Vec<Option<&'static str>>,
+    /// The list rows: each one's row, choices and chosen one.
+    lists: Vec<(usize, Vec<String>, String)>,
+    /// The list rows that show their choices by other words or hold some out of reach
+    /// (`crate::settings::ChoiceLooks`; the others have none here): each one's row and its
+    /// words and reasons.
+    looks: Vec<(usize, ListLooks)>,
+}
+
+impl SettingsInputs {
     /// List row `i`'s choices and chosen one.
     fn list(&self, i: usize) -> Option<(&[String], &str)> {
         self.lists.iter().find(|l| l.0 == i).map(|l| (l.1.as_slice(), l.2.as_str()))
@@ -1794,20 +1813,26 @@ impl Drawn {
         self.looks.iter().find(|l| l.0 == i).map(|l| &l.1)
     }
 
-    /// The words shown for choice `k` (named `name`) of list row `i`.
-    fn choice_words<'a>(&'a self, i: usize, k: usize, name: &'a str) -> &'a str {
-        self.looks(i).and_then(|l| l.labels.get(k)).map_or(name, String::as_str)
-    }
-
     /// Why choice `k` of list row `i` cannot be taken now; `None`: it can.
     fn choice_reason(&self, i: usize, k: usize) -> Option<&str> {
         self.looks(i)?.reasons.get(k)?.as_deref()
     }
+}
 
-    /// List row `i`'s chosen one as shown: its words (`chosen`, its name, without any) and
-    /// whether it is out of reach now (a stored request it cannot meet).
-    fn chosen_words<'a>(&'a self, i: usize, chosen: &'a str) -> (&'a str, bool) {
-        self.looks(i).map_or((chosen, false), |l| (l.chosen.0.as_str(), l.chosen.1.is_some()))
+impl Drawn {
+    fn list(&self, i: usize) -> Option<(&[String], &str)> {
+        self.settings.list(i)
+    }
+
+    #[cfg(test)]
+    fn choice_reason(&self, i: usize, k: usize) -> Option<&str> {
+        self.settings.choice_reason(i, k)
+    }
+}
+
+impl PauseView {
+    fn settings_input(&self) -> Option<&SettingsInputs> {
+        self.entering_settings.as_ref().or_else(|| self.drawn.as_ref().map(|d| &d.settings))
     }
 }
 
@@ -1999,7 +2024,7 @@ impl Plugin for PausePlugin {
                 // Over a conversation, a barter menu takes Esc for itself (`crate::menu`).
                 (
                     open.run_if(in_state(PlayState::Playing).or_else(in_state(PlayState::Dialogue)).and_then(crate::menu::no_menu)),
-                    (crate::settings_view::update_hidden_rows, choose.run_if(no_form), finish_resume, show_status, draw).chain().run_if(in_state(PlayState::Menu)),
+                    (crate::settings_view::update_hidden_rows, (prepare_settings_input, choose).chain().run_if(no_form), finish_resume, show_status, draw).chain().run_if(in_state(PlayState::Menu)),
                 )
                     .in_set(PlaySet::Ui),
             )
@@ -2376,7 +2401,7 @@ fn settings_page(root: &mut ChildSpawnerCommands, d: &Drawn, look: &PauseLook, l
     }
     // The chosen row's note under the rows; with its list open on a choice out of reach,
     // that choice's reason.
-    let reason = d.dropdown.filter(|o| selected == Some(list_row_id(o.row))).and_then(|o| d.choice_reason(o.row, o.at));
+    let reason = d.dropdown.filter(|o| selected == Some(list_row_id(o.row))).and_then(|o| d.settings.choice_reason(o.row, o.at));
     let note = match reason {
         Some(r) => tr_str(r).to_string(),
         None => selected.map_or_else(String::new, |id| note_of(list, id, d)),
@@ -2411,7 +2436,7 @@ fn settings_page(root: &mut ChildSpawnerCommands, d: &Drawn, look: &PauseLook, l
         heading_links(root, f, lb, glyphs, note_top + NOTE_LINES as f32 * NOTE_STEP + LINKS_GAP);
     }
     // The open dropdown over the rows under its own (over those above near the bottom).
-    let Some((o, names)) = d.dropdown.and_then(|o| Some((o, d.list(o.row)?.0))) else { return };
+    let Some((o, names)) = d.dropdown.and_then(|o| Some((o, d.settings.list(o.row)?.0))) else { return };
     let Some(n) = drawn.clone().position(|k| entries[k] == ViewEntry::Row(list_row_id(o.row))) else { return };
     let shown = names.len().min(DROP_ROWS);
     let h = shown as f32 * DROP_ITEM + 2.0 * LINE;
@@ -2422,7 +2447,7 @@ fn settings_page(root: &mut ChildSpawnerCommands, d: &Drawn, look: &PauseLook, l
         for (k, name) in names.iter().enumerate().skip(o.first).take(shown) {
             let name = fit_text(|t| f.entry.font.width(t), &on_page(d.choice_words(o.row, k, name)), LIST_WIDTH - 2.0 * LINE - 2.0 * VALUE_PAD);
             let name = name.as_str();
-            let shade = if d.choice_reason(o.row, k).is_some() { Shade::Dim } else { Shade::Bright };
+            let shade = if d.settings.choice_reason(o.row, k).is_some() { Shade::Dim } else { Shade::Bright };
             let nw = f.entry.font.width(name);
             b.spawn((Button, PauseButton::Choice(o.row, k), boxed(at(0.0, (k - o.first) as f32 * DROP_ITEM, LIST_WIDTH - 2.0 * LINE, DROP_ITEM), k == o.at)))
             .with_children(|r| sm_text(r, &f.entry, name, (LIST_WIDTH - nw) / 2.0 - LINE, crate::start_menu::base_in(&f.entry, DROP_ITEM), color(shade)));
@@ -2570,8 +2595,8 @@ fn row_line(root: &mut ChildSpawnerCommands, d: &Drawn, look: &PauseLook, list: 
     match id {
         RowId::Setting(i) => {
             let Some(s) = list.get(i) else { return };
-            let v = d.states.get(i).copied().unwrap_or(0.0);
-            let disabled = d.disabled.get(i).copied().flatten();
+            let v = d.settings.states.get(i).copied().unwrap_or(0.0);
+            let disabled = d.settings.disabled.get(i).copied().flatten();
             let label = on_page(s.label);
             let label = label.as_str();
             let label_shade = color(if disabled.is_some() { Shade::Dim } else { Shade::Bright });
@@ -2589,7 +2614,7 @@ fn row_line(root: &mut ChildSpawnerCommands, d: &Drawn, look: &PauseLook, list: 
                     slider_row(r, look, &parts, id, v, &value, value_shade, disabled.is_none(), d.touch);
                     return;
                 }
-                if let Some((_, chosen)) = d.list(i) {
+                if let Some((_, chosen)) = d.settings.list(i) {
                     let shown = d.chosen_words(i, chosen);
                     let parts = parts(ValueKind::List(width(tr_str(shown.0))));
                     sm_text(r, &f.entry, &fit_text(width, label, parts.label_room()), parts.label.0, BASE + 2.0, label_shade);
@@ -4770,7 +4795,7 @@ fn choose(
     }
     // An open dropdown takes the keys and clicks until it closes.
     if let (Some(mut o), Page::Settings { .. }) = (view.dropdown, *page) {
-        let names = view.drawn.as_ref().and_then(|d| d.list(o.row)).map(|(n, _)| n.to_vec()).unwrap_or_default();
+        let names = view.settings_input().and_then(|d| d.list(o.row)).map(|(n, _)| n.to_vec()).unwrap_or_default();
         let n = names.len();
         let before = o.at;
         let mut take = None;
@@ -4799,7 +4824,7 @@ fn choose(
             o.first = o.first.max((o.at + 1).saturating_sub(drop_rows)).min(o.at).min(last);
             sounds.write(UiSound { menu: UiMenu::Settings, event: UiEvent::Focus });
         }
-        let out_of_reach = take.is_some_and(|k| view.drawn.as_ref().is_some_and(|d| d.choice_reason(o.row, k).is_some()));
+        let out_of_reach = take.is_some_and(|k| view.settings_input().is_some_and(|d| d.choice_reason(o.row, k).is_some()));
         if let Some((k, name)) = take.and_then(|k| Some((k, names.get(k)?))).filter(|_| out_of_reach) {
             // Out of reach: the list stays open on it, its reason under the rows.
             refuse_choice(&mut commands, o.row, name.clone());
@@ -5661,7 +5686,7 @@ fn refuse_choice(commands: &mut Commands, i: usize, name: String) {
 
 /// Whether choice `name` of list row `i` was out of reach when the page was last drawn.
 fn view_out_of_reach(view: &PauseView, i: usize, name: &str) -> bool {
-    let Some(d) = view.drawn.as_ref() else { return false };
+    let Some(d) = view.settings_input() else { return false };
     let Some((names, _)) = d.list(i) else { return false };
     names.iter().position(|n| n == name).is_some_and(|k| d.choice_reason(i, k).is_some())
 }
@@ -5692,7 +5717,7 @@ fn list_row_id(i: usize) -> RowId {
 /// Open list row `i`'s dropdown on its chosen one.
 fn open_dropdown(view: &mut PauseView, i: usize) {
     if view_disabled(view, i) { return; }
-    let Some((names, chosen)) = view.drawn.as_ref().and_then(|d| d.list(i)) else { return };
+    let Some((names, chosen)) = view.settings_input().and_then(|d| d.list(i)) else { return };
     let at = names.iter().position(|n| n == chosen).unwrap_or(0);
     let shown = DROP_ROWS;
     let first = (at + 1).saturating_sub(shown).min(names.len().saturating_sub(shown));
@@ -5704,7 +5729,7 @@ fn open_dropdown(view: &mut PauseView, i: usize) {
 /// over those out of reach.
 fn neighbour(view: &PauseView, i: usize, step: i32) -> Option<String> {
     if view_disabled(view, i) { return None; }
-    let d = view.drawn.as_ref()?;
+    let d = view.settings_input()?;
     let (names, chosen) = d.list(i)?;
     let mut at = names.iter().position(|n| n == chosen)? as i32;
     loop {
@@ -5719,12 +5744,12 @@ fn neighbour(view: &PauseView, i: usize, step: i32) -> Option<String> {
 
 /// Whether row `i` was disabled when the page was last drawn.
 fn view_disabled(view: &PauseView, i: usize) -> bool {
-    view.drawn.as_ref().and_then(|d| d.disabled.get(i)).is_some_and(Option::is_some)
+    view.settings_input().and_then(|d| d.disabled.get(i)).is_some_and(Option::is_some)
 }
 
 /// Row `i`'s value as the page last drew it.
 fn view_value(view: &PauseView, i: usize) -> f32 {
-    view.drawn.as_ref().and_then(|d| d.states.get(i).copied()).unwrap_or(0.0)
+    view.settings_input().and_then(|d| d.states.get(i).copied()).unwrap_or(0.0)
 }
 
 /// The main page's status line: the save asked from this menu, once written.
@@ -5798,6 +5823,73 @@ fn settings_now(world: &mut World, list: &[Setting], selected: Option<RowId>) ->
     (sel, entries, rail)
 }
 
+fn settings_inputs(world: &World, states: Vec<f32>, disabled: Vec<Option<&'static str>>, group: Option<&'static str>) -> SettingsInputs {
+    let mut lists: Vec<(usize, Vec<String>, String)> = {
+        let settings = world.resource::<Settings>();
+        (0..settings.list().len()).filter_map(|i| settings.choices(i).map(|c| (i, (c.names)(world), (c.chosen)(world)))).collect()
+    };
+    // The Tweaks tab's groups, for its Category row's list ([`GROUP_LIST`]).
+    if let (Some(g), SettingsScope::Tab(t)) = (group, world.resource::<PauseView>().scope) {
+        let groups = world.get_resource::<SettingsLayout>().and_then(|l| l.layout.tab(t)).map(|t| t.subgroups()).unwrap_or_default();
+        lists.push((GROUP_LIST, groups.iter().map(|s| s.to_string()).collect(), g.to_string()));
+    }
+    let looks: Vec<(usize, ListLooks)> = {
+        let settings = world.resource::<Settings>();
+        lists
+            .iter()
+            .filter(|(i, _, _)| settings.choice_looks(*i).is_some())
+            .map(|(i, names, chosen)| {
+                let i = *i;
+                let looks = ListLooks {
+                    labels: names.iter().map(|n| settings.choice_label(world, i, n)).collect(),
+                    reasons: names.iter().map(|n| settings.choice_unavailable(world, i, n)).collect(),
+                    chosen: (settings.choice_label(world, i, chosen), settings.choice_unavailable(world, i, chosen)),
+                };
+                (i, looks)
+            })
+            .collect()
+    };
+    SettingsInputs { states, disabled, lists, looks }
+}
+
+/// A request or an input from the front-end menu can enter Settings and act on a
+/// row before draw runs. Supply those inputs at that boundary, for this frame only.
+fn prepare_settings_input(world: &mut World) {
+    if !world.resource::<Paused>().0 || world.get_resource::<crate::intro::Intro>().is_some_and(|i| i.is_playing()) {
+        return;
+    }
+    let view = world.resource::<PauseView>();
+    let Some(drawn) = &view.drawn else { return };
+    if matches!(drawn.page, Page::Settings { .. }) {
+        return;
+    }
+    let page = world.resource::<PageRequest>().0.unwrap_or(*world.resource::<Page>());
+    let now = world.resource::<Time>().elapsed_secs();
+    let due = world.resource::<PauseAid>().switches.iter().any(|(at, _)| *at <= now);
+    let main = world.get_resource::<crate::main_menu::MainMenu>().filter(|m| m.open);
+    let column = main.map(|m| m.column());
+    let clicked = column.is_some_and(|column| {
+        world.query_filtered::<(&PointerState, &PauseButton), Changed<PointerState>>().iter(world).any(|(state, button)| {
+            matches!((state, button), (PointerState::Pressed, PauseButton::Column(i)) if column.get(*i).is_some_and(|(label, _)| label.starts_with("Settings")))
+        })
+    });
+    if matches!(page, Page::Settings { .. }) || due || clicked {
+        let view = world.resource::<PauseView>();
+        let group = match view.scope {
+            SettingsScope::Tab(t) => {
+                let groups = world.get_resource::<SettingsLayout>().and_then(|l| l.layout.tab(t)).map(|t| t.subgroups()).unwrap_or_default();
+                view.folding.group_of(&groups)
+            }
+            _ => None,
+        };
+        let settings = world.resource::<Settings>();
+        let states = settings.values(world);
+        let disabled = (0..settings.list().len()).map(|i| settings.disabled_status(world, i)).collect();
+        let inputs = settings_inputs(world, states, disabled, group);
+        world.resource_mut::<PauseView>().entering_settings = Some(inputs);
+    }
+}
+
 /// What the page shows now.
 fn drawn_now(world: &mut World) -> Drawn {
     let settings_scale = world.get_resource::<SettingsMenuScale>().map_or(1.0, |s| s.scale());
@@ -5809,9 +5901,9 @@ fn drawn_now(world: &mut World) -> Drawn {
     let view_w = 960.0 * aspect * crate::interface::menu_room();
     // In the page's units: wider where a smaller menu scale leaves room (`page_h`).
     let view_w = view_w.round() as u32;
-    let list = world.resource::<Settings>().list().to_vec();
-    let states: Vec<f32> = world.resource::<Settings>().values(world);
-    if matches!(*world.resource::<Page>(), Page::Settings { .. }) {
+    let list = if on_settings { world.resource::<Settings>().list().to_vec() } else { Vec::new() };
+    let states = if on_settings { world.resource::<Settings>().values(world) } else { Vec::new() };
+    if on_settings {
         if world.resource::<PauseView>().defaults.is_none() {
             let start = world.get_resource::<crate::settings::StartStates>().map(|s| s.0.clone()).filter(|s| s.len() == states.len());
             // Without the start's states the lists' states are taken now too, as the INI
@@ -5833,7 +5925,7 @@ fn drawn_now(world: &mut World) -> Drawn {
     };
     let disabled: Vec<_> = (0..list.len()).map(|i| world.resource::<Settings>().disabled_status(world, i)).collect();
     // Each category listed: its rows shown now and whether it is open; the Tweaks tab's group.
-    let (headings, group) = {
+    let (headings, group) = if on_settings {
         let vis = Visibility::of_world(world);
         let none = crate::settings_layout::ResolvedLayout::default();
         let layout = world.get_resource::<SettingsLayout>().map_or(&none, |l| &l.layout);
@@ -5857,42 +5949,24 @@ fn drawn_now(world: &mut World) -> Drawn {
             _ => None,
         };
         (headings, group)
+    } else {
+        (Vec::new(), None)
     };
     let notes: Vec<_> = (0..list.len()).map(|i| world.resource::<Settings>().note_now(world, i)).collect();
-    let mut lists: Vec<(usize, Vec<String>, String)> = {
-        let settings = world.resource::<Settings>();
-        (0..list.len()).filter_map(|i| settings.choices(i).map(|c| (i, (c.names)(world), (c.chosen)(world)))).collect()
-    };
-    // The Tweaks tab's groups, for its Category row's list ([`GROUP_LIST`]).
-    if let (Some(g), SettingsScope::Tab(t)) = (group, world.resource::<PauseView>().scope) {
-        let groups = world.get_resource::<SettingsLayout>().and_then(|l| l.layout.tab(t)).map(|t| t.subgroups()).unwrap_or_default();
-        lists.push((GROUP_LIST, groups.iter().map(|s| s.to_string()).collect(), g.to_string()));
-    }
-    let looks: Vec<(usize, ListLooks)> = {
-        let settings = world.resource::<Settings>();
-        lists
-            .iter()
-            .filter(|(i, _, _)| settings.choice_looks(*i).is_some())
-            .map(|(i, names, chosen)| {
-                let i = *i;
-                let looks = ListLooks {
-                    labels: names.iter().map(|n| settings.choice_label(world, i, n)).collect(),
-                    reasons: names.iter().map(|n| settings.choice_unavailable(world, i, n)).collect(),
-                    chosen: (settings.choice_label(world, i, chosen), settings.choice_unavailable(world, i, chosen)),
-                };
-                (i, looks)
-            })
-            .collect()
+    let settings = if on_settings {
+        settings_inputs(world, states, disabled, group)
+    } else {
+        SettingsInputs::default()
     };
     let keep = world.get_resource::<crate::settings::PendingKeep>().map(|p| {
         let now = world.get_resource::<Time<Real>>().map_or(0.0, |t| t.elapsed_secs_f64());
-        (list.get(p.row).map_or("choice", |s| s.label), p.left(now), world.resource::<PauseView>().keep_selected)
+        (world.resource::<Settings>().list().get(p.row).map_or("choice", |s| s.label), p.left(now), world.resource::<PauseView>().keep_selected)
     });
     let main: Option<Vec<(std::borrow::Cow<'static, str>, bool)>> = world
         .get_resource::<crate::main_menu::MainMenu>()
         .filter(|m| m.open)
         .map(|m| m.column().into_iter().map(|(l, ok)| (std::borrow::Cow::Borrowed(l), ok)).collect());
-    let stand_ins: Vec<(RowId, Vec<String>)> = {
+    let stand_ins: Vec<(RowId, Vec<String>)> = if on_settings {
         let view = world.resource::<PauseView>();
         let ids = match view.scope {
             SettingsScope::Search => view.found.search.as_slice(),
@@ -5901,6 +5975,8 @@ fn drawn_now(world: &mut World) -> Drawn {
         };
         let vis = Visibility::of_world(world);
         crate::settings_view::stands_for(&list, ids, &vis).into_iter().map(|(by, rows)| (by, rows.into_iter().map(|r| stand_in_name(&list, r)).collect())).collect()
+    } else {
+        Vec::new()
     };
     // Over a game only, on the first page and the settings page (not over the load page's
     // rows or a mod's page).
@@ -5917,8 +5993,7 @@ fn drawn_now(world: &mut World) -> Drawn {
         listening: world.get_resource::<Listening>().and_then(|l| l.0).map(|l| l.0),
         main_selected: view.main_selected,
         confirm: view.confirm,
-        states,
-        disabled,
+        settings,
         notes,
         status: world.resource::<PauseStatus>().line.clone(),
         under_main: main.is_some(),
@@ -5951,8 +6026,6 @@ fn drawn_now(world: &mut World) -> Drawn {
         lines: view.lines(),
         touch: matches!(page, Page::Settings { .. }) && world.get_resource::<SettingsTouch>().is_some_and(|t| t.enabled()),
         settings_scale: if matches!(page, Page::Settings { .. }) { settings_scale.to_bits() } else { 1.0f32.to_bits() },
-        lists,
-        looks,
         dropdown: view.dropdown.filter(|_| matches!(page, Page::Settings { .. })),
         keep,
         delete_ask: view.delete_ask.filter(|_| matches!(page, Page::Load { .. })),
@@ -5995,7 +6068,7 @@ fn note_of(list: &[Setting], id: RowId, d: &Drawn) -> String {
     // A greyed row: why, after its own note [design: the menu overhaul]; a greyed binding
     // the same way (`crate::stance::binding_greyed`).
     let greyed = match id {
-        RowId::Setting(i) => d.disabled.get(i).copied().flatten(),
+        RowId::Setting(i) => d.settings.disabled.get(i).copied().flatten(),
         RowId::Control(c) => d.control_greyed(c),
         _ => None,
     };
@@ -6141,6 +6214,9 @@ fn log_list_box(view: &mut PauseView, lb: ListBox, view_w: u32) {
 
 /// Draw the page again when what it shows changed.
 fn draw(world: &mut World) {
+    if world.resource::<PauseView>().entering_settings.is_some() {
+        world.resource_mut::<PauseView>().entering_settings = None;
+    }
     // A film holds the game as the pause menu does (`crate::intro`) but shows no page.
     if !world.resource::<Paused>().0 || world.get_resource::<crate::intro::Intro>().is_some_and(|i| i.is_playing()) {
         return;
@@ -6160,7 +6236,11 @@ fn draw(world: &mut World) {
     for e in roots {
         world.despawn(e);
     }
-    let settings = world.resource::<Settings>().list().to_vec();
+    let settings = if matches!(now.page, Page::Settings { .. }) {
+        world.resource::<Settings>().list().to_vec()
+    } else {
+        Vec::new()
+    };
     let glyphs = world.resource::<crate::pad::PadGlyphs>().clone();
     if matches!(now.page, Page::Settings { .. }) {
         let lb = ListBox::of(now.view_w as f32, rail_width(&world.resource::<PauseLook>().faces, &now.rail, now.device.1));
@@ -6187,6 +6267,7 @@ fn close(mut commands: Commands, mut paused: ResMut<Paused>, mut page: ResMut<Pa
     view.colours_shown = None;
     *list = LoadList::default();
     view.drawn = None;
+    view.entering_settings = None;
     view.confirm = None;
     view.delete_ask = None;
     view.overwrite_ask = None;
@@ -7863,6 +7944,10 @@ mod tests {
     /// A settings page with one list row, its choices shown by words, 1920x1080 out of
     /// reach; the page's input and its drawing both run.
     fn reach_app() -> App {
+        reach_app_with(draw, true)
+    }
+
+    fn reach_app_with(draw_page: fn(&mut World), prepare: bool) -> App {
         const NAMES: [&str; 3] = ["800x600", "1280x800", "1920x1080"];
         let mut app = App::new();
         app.insert_resource(ListSize("1280x800".into())).insert_resource(ListBig(false));
@@ -7897,7 +7982,11 @@ mod tests {
         crate::settings::set_choice_labels(&mut app, "size", |_, n| ["Small", "Medium", "Large"][NAMES.iter().position(|x| *x == n).unwrap_or(0)].to_string());
         crate::settings::set_choice_unavailable(&mut app, "size", |w, n| (n == "1920x1080" && !w.resource::<ListBig>().0).then(|| "Needs a bigger monitor".to_string()));
         app.insert_resource(Paused(true)).insert_resource(Page::Settings { selected: Some(RowId::Setting(0)) }).init_resource::<PauseView>();
-        app.add_systems(Update, (choose, draw).chain());
+        if prepare {
+            app.add_systems(Update, (prepare_settings_input, choose, draw_page).chain());
+        } else {
+            app.add_systems(Update, (choose, draw_page).chain());
+        }
         app
     }
 
@@ -7957,6 +8046,86 @@ mod tests {
     fn row_state(app: &mut App) -> String {
         let world = app.world_mut();
         world.query::<(&SwitchState, &Text)>().single(world).unwrap().1.0.clone()
+    }
+
+    #[test]
+    fn load_and_settings_transitions_match_eager_input_and_keep_load_state_live() {
+        // The pre-split presenter always supplied the previous page's live row inputs.
+        fn eager_draw(world: &mut World) {
+            draw(world);
+            if matches!(*world.resource::<Page>(), Page::Settings { .. }) {
+                return;
+            }
+            let settings = world.resource::<Settings>();
+            let live = settings_inputs(
+                world, settings.values(world),
+                (0..settings.list().len()).map(|i| settings.disabled_status(world, i)).collect(),
+                None,
+            );
+            world.resource_mut::<PauseView>().drawn.as_mut().unwrap().settings = live;
+        }
+
+        let run = |mut app: App| {
+            let mut snapshots = Vec::new();
+            let mut capture = |app: &mut App| {
+                let view = app.world().resource::<PauseView>();
+                let mut drawn = view.drawn.clone().unwrap();
+                if !matches!(drawn.page, Page::Settings { .. }) {
+                    drawn.settings = SettingsInputs::default();
+                }
+                let dropdown = view.dropdown;
+                let mut on_screen = texts(app);
+                on_screen.sort_by(|a, b| a.0.cmp(&b.0));
+                snapshots.push((drawn, dropdown, on_screen));
+            };
+
+            app.insert_resource(crate::save::SaveConfig::with_dir(None));
+            *app.world_mut().resource_mut::<Page>() = Page::Main;
+            app.update();
+            capture(&mut app);
+            press_only(&mut app, KeyCode::KeyL);
+            app.update();
+            capture(&mut app);
+            let world = app.world_mut();
+            world.resource_mut::<LoadList>().saves = vec![(PathBuf::from("fixture.nvfsave"), SaveHeader::new(SaveKind::Manual))];
+            world.resource_mut::<ListSize>().0 = "800x600".into();
+            world.resource_mut::<LoadList>().thumb = Some((0, Some(Handle::default())));
+            world.resource_mut::<PauseView>().delete_ask = Some(0);
+            // Publish the completed thumbnail and open delete question before input.
+            draw(world);
+            assert_eq!(world.resource::<PauseView>().drawn.as_ref().unwrap().thumb, Some((0, true)));
+            capture(&mut app);
+            press_only(&mut app, KeyCode::Escape);
+            app.update();
+            assert!(app.world().resource::<PauseView>().delete_ask.is_none());
+            capture(&mut app);
+
+            // Reenter Settings and open its list in the same input pass.
+            app.world_mut().resource_mut::<PageRequest>().0 = Some(Page::Settings { selected: Some(RowId::Setting(0)) });
+            press_only(&mut app, KeyCode::Enter);
+            app.update();
+            assert_eq!(app.world().resource::<PauseView>().dropdown.map(|o| (o.row, o.at)), Some((0, 0)));
+            assert_eq!(row_state(&mut app), "800x600");
+            capture(&mut app);
+            press_only(&mut app, KeyCode::Escape);
+            app.update();
+            press_only(&mut app, KeyCode::Escape);
+            app.update();
+            assert_eq!(*app.world().resource::<Page>(), Page::Main);
+            capture(&mut app);
+
+            let world = app.world_mut();
+            *world.resource_mut::<Page>() = Page::Save { selected: 1 };
+            world.resource_mut::<LoadList>().saves = vec![(PathBuf::from("fixture.nvfsave"), SaveHeader::new(SaveKind::Manual))];
+            world.resource_mut::<PauseView>().overwrite_ask = Some((0, true));
+            press_only(&mut app, KeyCode::Escape);
+            app.update();
+            assert_eq!(*app.world().resource::<Page>(), Page::Save { selected: 1 });
+            assert!(app.world().resource::<PauseView>().overwrite_ask.is_none());
+            capture(&mut app);
+            snapshots
+        };
+        assert_eq!(run(reach_app()), run(reach_app_with(eager_draw, false)));
     }
 
     #[test]

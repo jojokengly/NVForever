@@ -44,6 +44,52 @@ pub mod sinking;
 pub mod step_lift;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod ray_routing_tests {
+    use super::*;
+    use fnv_phys::actors::HitVolume;
+
+    #[test]
+    fn actor_excluding_rays_leave_pose_refresh_pending() {
+        let mut phys = PhysState::default();
+        let volume = HitVolume { feet: [40.0, 200.0, 0.0], radius: 10.0, height: 60.0, dead: false };
+        phys.world.set_actor_volume(1, volume);
+        phys.world.update_queries();
+        phys.world.set_actor_volume(1, HitVolume { feet: [40.0, 0.0, 0.0], ..volume });
+        let before = phys.world.refresh_stats();
+        let origin = [0.0, 0.0, 30.0];
+        let dir = [1.0, 0.0, 0.0];
+        assert!(phys.ray(origin, dir, 100.0, Filter { no_actors: true, ..Default::default() }).is_none());
+        assert!(phys.ray_all(origin, dir, 100.0, Filter {
+            exclude_layers: fnv_phys::layers::actor_volumes(),
+            ..Default::default()
+        }).is_empty());
+        assert!(phys.ground_below([40.0, 0.0, 30.0], 60.0, 60.0).is_none());
+        assert!(phys.ray([0.0, -200.0, 30.0], dir, 100.0, Filter::default()).is_none());
+        assert_eq!(phys.world.refresh_stats().refreshes, before.refreshes);
+        let hit = phys.ray(origin, dir, 100.0, Filter::default()).unwrap();
+        assert!(matches!(hit.owner, Owner::Actor { form_id: 1, .. }));
+    }
+
+    #[test]
+    fn actor_including_rays_see_body_controller_and_pose_changes_together() {
+        let mut phys = PhysState::default();
+        let volume = HitVolume { feet: [40.0, 200.0, 0.0], radius: 10.0, height: 60.0, dead: false };
+        phys.world.set_actor_volume(1, volume);
+        let mut controller = phys.world.add_character(2, CharacterParams::default(), [80.0, 200.0, 0.0]);
+        phys.world.update_queries();
+        phys.world.set_actor_volume(1, HitVolume { feet: [40.0, 0.0, 0.0], ..volume });
+        phys.world.place_character(&mut controller, [80.0, 0.0, 0.0]);
+        let heights = [0.0; fnv_world::land::SIDE * fnv_world::land::SIDE];
+        phys.world.insert_terrain(fnv_phys::PreparedTerrain::new(&PhysParams::default(), (0, 0), &heights));
+        let hits = phys.ray_all([0.0, 0.0, 30.0], [1.0, 0.0, 0.0], 150.0, Filter::default());
+        assert!(hits.iter().any(|h| matches!(h.owner, Owner::Actor { form_id: 1, .. })));
+        assert!(hits.iter().any(|h| matches!(h.owner, Owner::Character { id: 2 })));
+        let ground = phys.ground_below([100.0, 100.0, 25.0], 30.0, 100.0).unwrap();
+        assert!(matches!(ground.owner, Owner::Terrain { x: 0, y: 0 }));
+    }
+}
 mod trace;
 
 use crate::dropped;
@@ -751,10 +797,9 @@ pub struct LoadCtx<'a> {
 /// present for the simulation, whether or not it holds state for the reference (under an
 /// enable parent `World::is_enabled` ignores the reference's own Initially Disabled flag;
 /// nothing sends a `RefChanged` for a reference whose state never changed, so this is
-/// its only chance). A placed type the simulation's table leaves out, which
-/// `SimState::present` takes for enabled, goes by its own flag.
+/// its only chance). A placed type absent from the simulation goes by its own flag.
 pub fn in_world(sim: &SimState, pl: &Placement) -> bool {
-    !pl.deleted() && sim.present(pl.form_id) && sim.world.is_enabled(FormId(pl.form_id)).unwrap_or(!pl.initially_disabled())
+    !pl.deleted() && sim.world.present_or(FormId(pl.form_id), !pl.initially_disabled())
 }
 
 impl PhysState {
@@ -1044,8 +1089,7 @@ impl PhysState {
         if let Some(c) = &self.player {
             filter.exclude.push(c.key());
         }
-        self.world.update_queries();
-        self.world.queries().ray(origin, dir, max_distance, &filter)
+        self.world.queries_for_ray(origin, dir, max_distance, &filter).ray(origin, dir, max_distance, &filter)
     }
 
     /// Every hit of a ray (game space), nearest first, never the player's own capsule.
@@ -1053,8 +1097,7 @@ impl PhysState {
         if let Some(c) = &self.player {
             filter.exclude.push(c.key());
         }
-        self.world.update_queries();
-        self.world.queries().ray_all(origin, dir, max_distance, &filter)
+        self.world.queries_for_ray(origin, dir, max_distance, &filter).ray_all(origin, dir, max_distance, &filter)
     }
 
     /// What stands under `at`, from `up` above it to `down` below, ignoring the layers
@@ -1352,7 +1395,7 @@ impl PhysState {
             self.sync_created(ctx, form_id);
             return;
         }
-        if !ctx.sim.present(form_id) {
+        if !ctx.sim.world.present_or(FormId(form_id), true) {
             self.placed_dynamic.remove(&form_id);
             self.doors.remove(&form_id);
             self.animated.remove(&form_id);
@@ -2046,19 +2089,35 @@ impl PhysState {
     /// loader (nearest first), load the cell under `feet` now if it is not in, and insert
     /// up to `budget` prepared cells, in request order.
     pub fn stream(&mut self, ctx: &LoadCtx, feet: [f32; 3], budget: usize) {
+        self.stream_with_unload_budget(ctx, feet, budget, usize::MAX);
+    }
+
+    fn stream_with_unload_budget(&mut self, ctx: &LoadCtx, feet: [f32; 3], budget: usize, unload_budget: usize) {
+        self.loader.poll();
         let mut known: Vec<PhysCell> = self.cells.keys().copied().collect();
         known.extend(self.loader.pending());
         let plan = cells::plan(self.space, &known, feet);
+        let mut unloads = 0;
         for c in plan.unload {
-            self.unload(c);
+            if !self.cells.contains_key(&c) {
+                self.loader.cancel(c);
+            } else if unloads < unload_budget {
+                self.unload(c);
+                unloads += 1;
+            }
         }
         let own = self.cell_at(feet);
-        for c in plan.load {
-            if c != own {
-                let work = self.work(ctx, c);
-                if !self.loader.request(c, work) {
-                    self.load(ctx, c);
+        let mut remaining = budget;
+        // The worker finishes jobs in request order. Insert the ready prefix through
+        // own, without changing that order or preparing the same cell twice.
+        if !self.cells.contains_key(&own) && self.loader.pending().any(|c| c == own) {
+            while let Some(prepared) = self.loader.pop_ready() {
+                let is_own = prepared.cell == own;
+                self.insert(ctx, prepared);
+                if is_own {
+                    break;
                 }
+                remaining = remaining.saturating_sub(1);
             }
         }
         if !self.cells.contains_key(&own) {
@@ -2070,8 +2129,16 @@ impl PhysState {
             }
             self.load(ctx, own);
         }
+        // The plan lists own and the immediate neighbors in center-first order.
+        // Own is already installed before neighbor work is submitted.
+        for c in plan.load.into_iter().filter(|&c| c != own) {
+            let work = self.work(ctx, c);
+            if !self.loader.request(c, work) {
+                self.load(ctx, c);
+            }
+        }
         self.loader.poll();
-        for _ in 0..budget {
+        for _ in 0..remaining {
             let Some(p) = self.loader.pop_ready() else { break };
             self.insert(ctx, p);
         }
@@ -2441,8 +2508,13 @@ fn stream(
     let feet = phys.player.as_ref().map_or(player.feet, |c| c.feet);
     let ctx = LoadCtx { d: &d, sim: &sim, data: data.as_deref() };
     // Behind a loading screen a long frame does not show: take more prepared cells.
-    let budget = if loading.is_some_and(|l| l.unseen_frames()) { CELLS_BEHIND_LOADING_SCREEN } else { CELLS_PER_FRAME };
-    phys.stream(&ctx, feet, budget);
+    let covered = loading.is_some_and(|l| l.unseen_frames());
+    let budget = if covered { CELLS_BEHIND_LOADING_SCREEN } else { CELLS_PER_FRAME };
+    if !covered && playing {
+        phys.stream_with_unload_budget(&ctx, feet, budget, 2);
+    } else {
+        phys.stream(&ctx, feet, budget);
+    }
     // The broad phase takes in what was inserted now rather than in the player's first
     // step, so that the frame's streaming cost is measured in one place.
     let t = Instant::now();

@@ -1202,7 +1202,7 @@ impl Game<'_> {
 
     /// The references that have taken object damage (destruction stages).
     pub fn damaged_refs(&self) -> impl Iterator<Item = FormId> + '_ {
-        self.extra.iter().filter(|(_, e)| e.damage.is_some()).map(|(r, _)| *r)
+        self.extra.damaged_refs()
     }
 
     pub fn model_damage_stage(&self, r: FormId) -> u8 {

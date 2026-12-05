@@ -8,9 +8,10 @@ use crate::quest::{Objective, QuestDef, StageEntry, Target};
 use fnv_esm::decode::{decode_sub, DecodeCtx};
 use fnv_esm::schema::TypeDef;
 use fnv_esm::{LoadOrder, Record, Schema};
-use fnv_script::unit::{read_record, ReadIssues, ScriptUnit, UnitOwner, VarType};
+use fnv_script::unit::{read_record, ReadIssues, ScriptUnit, UnitOwner, VarDecl, VarType};
 use fnv_script::{decode, FunctionTable, Program};
 use fnv_sim::extract::Issues;
+use fnv_sim::form::FormMap;
 use fnv_sim::{FormId, RefTable};
 use rayon::prelude::*;
 use serde_json::Value as Json;
@@ -26,6 +27,8 @@ pub struct Compiled {
     pub raw: usize,
     /// [`ScriptUnit::key`], built once in [`Compiled::new`] (#1389).
     key: Arc<str>,
+    /// Original u16 indices and their first declaration's position in the compiled unit.
+    variable_index: Box<[(u16, usize)]>,
 }
 
 impl Compiled {
@@ -39,7 +42,31 @@ impl Compiled {
     /// for #1389]. Such a change would have to build a new `Compiled`.
     pub fn new(unit: ScriptUnit, program: Program, raw: usize) -> Self {
         let key: Arc<str> = Arc::from(unit.key());
-        Compiled { unit, program, raw, key }
+        let variable_index = Self::index_variables(&unit.variables);
+        Compiled { unit, program, raw, key, variable_index }
+    }
+
+    fn index_variables(variables: &[VarDecl]) -> Box<[(u16, usize)]> {
+        let mut entries: Vec<_> = variables.iter().enumerate().filter_map(|(position, var)| {
+            u16::try_from(var.index).ok().map(|index| (index, position))
+        }).collect();
+        // For duplicate IDs, the original declaration position breaks ties.
+        entries.sort_unstable();
+        entries.dedup_by_key(|entry| entry.0);
+        entries.into_boxed_slice()
+    }
+
+    pub(crate) fn replace_variables(&mut self, variables: Vec<VarDecl>) {
+        self.variable_index = Self::index_variables(&variables);
+        self.unit.variables = variables;
+    }
+
+    /// Declared type for teardown of a frozen function unit. Construction and source
+    /// replacement are the only writers of its declarations.
+    pub(crate) fn indexed_var_type(&self, index: u16) -> Option<&VarType> {
+        let found = self.variable_index.binary_search_by_key(&index, |entry| entry.0).ok()?;
+        let (_, position) = self.variable_index[found];
+        Some(&self.unit.variables[position].ty)
     }
 
     /// `<plugin>|<owner label>` ([`ScriptUnit::key`]).
@@ -103,6 +130,49 @@ impl Compiled {
 
     pub fn var_name(&self, index: u16) -> Option<&str> {
         self.unit.var(index as u32).map(|v| v.name.as_str())
+    }
+}
+
+/// Indices into the original block order of a borrowed, immutable compiled unit.
+#[derive(Default)]
+pub(crate) struct ScriptEventIndex(HashMap<u16, Vec<usize>>);
+
+impl ScriptEventIndex {
+    fn new(unit: &Compiled) -> Self {
+        let mut out = Self::default();
+        for (i, block) in unit.program.blocks.iter().enumerate() {
+            out.0.entry(block.event).or_default().push(i);
+        }
+        out
+    }
+
+    pub(crate) fn blocks(&self, event: u16) -> &[usize] {
+        self.0.get(&event).map_or(&[], Vec::as_slice)
+    }
+}
+
+/// Keep the immutable data borrow alongside the indices. A public `Compiled::program`
+/// can be rewritten before creating a game, so indexing at compilation would miss
+/// in-place edits (even an event change that leaves the vector's address and size intact).
+#[derive(Default)]
+pub(crate) struct ScriptEventIndices<'a> {
+    data: Option<&'a GameData>,
+    by_script: HashMap<FormId, Arc<ScriptEventIndex>>,
+}
+
+impl<'a> ScriptEventIndices<'a> {
+    pub(crate) fn get(&mut self, data: &'a GameData, script: FormId) -> Option<&Arc<ScriptEventIndex>> {
+        if self.data.is_none_or(|old| !std::ptr::eq(old, data)) {
+            self.data = Some(data);
+            self.by_script.clear();
+        }
+        match self.by_script.entry(script) {
+            std::collections::hash_map::Entry::Occupied(entry) => Some(entry.into_mut()),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let unit = data.script(script)?;
+                Some(entry.insert(Arc::new(ScriptEventIndex::new(unit))))
+            }
+        }
     }
 }
 
@@ -1069,7 +1139,7 @@ pub struct GameData {
     pub object_bounds: HashMap<FormId, [i16; 6]>,
     /// The name the player sees (FULL) of every winning record that has one.
     pub full_names: HashMap<FormId, String>,
-    pub sigs: HashMap<FormId, [u8; 4]>,
+    pub sigs: FormMap<[u8; 4]>,
     /// Lazy cache for [`GameData::forms_of_type`], keyed by form type code, populated on
     /// first query so repeat `GetLoadedTypeArray` calls avoid scanning all `sigs` [design].
     forms_by_type_cache: std::sync::RwLock<HashMap<i32, Vec<FormId>>>,
@@ -2087,7 +2157,7 @@ impl GameData {
             object_bounds,
             form_flags,
             full_names: HashMap::new(),
-            sigs: HashMap::new(),
+            sigs: FormMap::default(),
             forms_by_type_cache: std::sync::RwLock::new(HashMap::new()),
             ini_texts: Vec::new(),
             record_fields,

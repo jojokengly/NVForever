@@ -345,7 +345,7 @@ fn dds_image_unguarded(bytes: &[u8], usage: TextureUsage, bc_supported: bool, to
     }
     let (w, h) = (dds.header.width, dds.header.height);
     // The GPU takes block formats only when the top level's sides are multiples of 4.
-    let aligned = w % 4 == 0 && h % 4 == 0;
+    let aligned = w >= 4 && h >= 4 && w.is_multiple_of(4) && h.is_multiple_of(4);
     // The colour space follows the role, never a DX10 header's `_SRGB` code (#2981,
     // dds.md §6): legacy files state none, and the hint is only reported.
     let (format, data) = match dds.format {
@@ -414,6 +414,13 @@ fn dds_image_unguarded(bytes: &[u8], usage: TextureUsage, bc_supported: bool, to
                     }
                     (TextureFormat::Rg8Unorm, out)
                 }
+            } else if !signed && usage == TextureUsage::Normal && bc_supported && aligned {
+                // Upload unsigned block-aligned BC5 (`ATI2` / DX10 `BC5_UNORM`) normal maps
+                // natively as `Bc5RgUnorm` (1 B/px vs 4 B/px RGBA8); `StandardMaterial`,
+                // `NifMaterial`, `NifBlendMaterial`, and `TerrainMaterial` reconstruct Z in
+                // shader via `TWO_COMPONENT_NORMAL_MAP`. Signed `Format::Bc5S` stays on
+                // `decode_bc5` -> `Rgba8Unorm`.
+                (TextureFormat::Bc5RgUnorm, levels.concat())
             } else if usage != TextureUsage::Normal && bc_supported && aligned {
                 (if signed { TextureFormat::Bc5RgSnorm } else { TextureFormat::Bc5RgUnorm }, levels.concat())
             } else {
@@ -2070,10 +2077,17 @@ pub(crate) mod bc5_tests {
                 }
             }
         }
-        // Unsigned XY uses its own unbias, not signed byte reinterpretation.
+        // Unsigned XY: native `Bc5RgUnorm` when BC-supported and block-aligned, or CPU-expanded
+        // with its own unbias (not signed byte reinterpretation) when BC support is unavailable.
         let mut block = [0; 16]; block[0] = 255;
-        let normal = dds_texture(&dds(b"ATI2", 4, 4, 1, &block), TextureUsage::Normal, true, false).unwrap();
-        assert_eq!(normal.image.data.as_deref(), Some([255, 0, 128, 255].repeat(16).as_slice()));
+        let ati2 = dds(b"ATI2", 4, 4, 1, &block);
+        let native = dds_texture(&ati2, TextureUsage::Normal, true, false).unwrap();
+        assert_eq!(native.image.texture_descriptor.format, TextureFormat::Bc5RgUnorm);
+        assert_eq!(native.image.data.as_deref(), Some(block.as_slice()));
+        assert!(native.lacks_alpha, "native BC5 normal map carries no specular mask");
+        let fallback = dds_texture(&ati2, TextureUsage::Normal, false, false).unwrap();
+        assert_eq!(fallback.image.texture_descriptor.format, TextureFormat::Rgba8Unorm);
+        assert_eq!(fallback.image.data.as_deref(), Some([255, 0, 128, 255].repeat(16).as_slice()));
     }
 
     #[test]
@@ -2214,7 +2228,7 @@ pub(crate) mod bc5_tests {
         let normal = worker_texture("unsigned.dds", TextureUsage::Normal, &owned.data, &empty, &cache.workers, &provider, true).unwrap();
         let linear = worker_texture("unsigned.dds", TextureUsage::Linear, &owned.data, &empty, &cache.workers, &provider, true).unwrap();
         assert!(two.0 != normal.0 && two.0 != linear.0);
-        assert_eq!((two.1, normal.1, linear.1), (TextureFormat::Bc5RgUnorm, TextureFormat::Rgba8Unorm, TextureFormat::Bc5RgUnorm));
+        assert_eq!((two.1, normal.1, linear.1), (TextureFormat::Bc5RgUnorm, TextureFormat::Bc5RgUnorm, TextureFormat::Bc5RgUnorm));
         assert!(TEXTURE_USAGES.contains(&TextureUsage::NormalTwoChannel));
         let only_two = TextureCache::default();
         let _ = worker_texture("unsigned.dds", TextureUsage::NormalTwoChannel, &owned.data, &empty, &only_two.workers, &provider, true).unwrap();

@@ -78,7 +78,8 @@ fn modifier(g: &Game, actor: FormId, code: u16) -> f64 {
 
 /// The world's run-time value of an attribute: its permanent value, when it holds one.
 fn world_special(g: &Game, actor: FormId, code: u16) -> Option<f64> {
-    g.world.peek(actor)?.actor_values.get(special(code)?).map(|v| *v as f64)
+    let name = special(code)?;
+    g.world.peek(actor)?.actor_values.get(name).map(|v| *v as f64)
 }
 
 /// The base value: SetActorValue's number, else the record's or the formula's.
@@ -240,7 +241,23 @@ pub fn actor_value(g: &mut Game, actor: FormId, code: u16) -> Result<f64, String
     if actor == FormId::PLAYER_REF && code == crate::actor_values::XP {
         return Ok(g.player.xp);
     }
-    Ok(permanent(g, actor, code)? + temporary(g, actor, code) - damage(g, actor, code))
+    let stored_special = world_special(g, actor, code);
+    let extra = g.extra.get(&actor);
+    let stored_base = stored_special.or_else(|| extra.and_then(|e| e.actor_values.get(&code)).copied());
+    let (base, extra) = match stored_base {
+        Some(value) => (value, extra),
+        None => {
+            let value = g.base_actor_value(actor, code)?;
+            (value, g.extra.get(&actor))
+        }
+    };
+    let permanent = extra.and_then(|e| e.av_permanent.get(&code)).copied().unwrap_or(0.0);
+    let temporary = extra.and_then(|e| e.av_temporary.get(&code)).copied().unwrap_or(0.0);
+    let damage = extra.and_then(|e| e.av_damage.get(&code)).copied().unwrap_or(0.0);
+    // A stored SPECIAL value includes the permanent modifier. Keep the original
+    // subtraction and addition, including their rounding.
+    let base = if stored_special.is_some() { base - permanent } else { base };
+    Ok(base + permanent + temporary - damage)
 }
 
 /// The current value within the range the game calculates with (S.P.E.C.I.A.L. 1–10,
@@ -1650,3 +1667,130 @@ pub fn has_been_eaten(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, Strin
 #[cfg(test)]
 #[path = "../w6d_actor_functions_parity_tests.rs"]
 mod w6d_actor_functions_parity_tests;
+
+#[cfg(test)]
+mod actor_value_parity_tests {
+    use super::*;
+    use crate::actor_values::{ENDURANCE, HEALTH, XP};
+    use crate::combat_style_session_tests::{fixture, game};
+    use crate::data::ActorDef;
+    use crate::game::RunCtx;
+    use fnv_script::vm::XVal;
+    use fnv_sim::forms::{ActorBase, BaseData, BaseForm};
+
+    #[test]
+    fn current_values_match_live_base_and_modifier_reads_bit_for_bit() {
+        let mut fixture = fixture();
+        let player = FormId::PLAYER_REF;
+        let [npc_base, creature_base, missing] = [0x9001, 0x9002, 0x9003].map(FormId);
+        for (id, sig, attributes) in [
+            (FormId::PLAYER_BASE, *b"NPC_", Some([5; 7])),
+            (npc_base, *b"NPC_", Some([4; 7])),
+            (creature_base, *b"CREA", None),
+        ] {
+            fixture.forms.sigs.insert(id, sig);
+            fixture.forms.bases.insert(
+                id,
+                BaseForm {
+                    id,
+                    sig,
+                    edid: None,
+                    name: None,
+                    script: None,
+                    prompt: None,
+                    voice_filter: false,
+                    data: BaseData::Actor(ActorBase {
+                        entries: Vec::new(),
+                        attributes,
+                    }),
+                },
+            );
+            fixture.data.sigs.insert(id, sig);
+            fixture.data.actors.insert(
+                id,
+                ActorDef {
+                    sig,
+                    attributes,
+                    ..Default::default()
+                },
+            );
+        }
+        let mut g = game(&fixture);
+        let npc = g.create_at(npc_base, None, [0.0; 3], [0.0; 3]).unwrap();
+        let creature = g
+            .create_at(creature_base, None, [0.0; 3], [0.0; 3])
+            .unwrap();
+        let compare = |g: &mut Game, actor, code| {
+            let original = permanent(g, actor, code)
+                .map(|p| (p + temporary(g, actor, code) - damage(g, actor, code)).to_bits());
+            assert_eq!(
+                actor_value(g, actor, code).map(f64::to_bits),
+                original,
+                "{actor}, value {code}"
+            );
+        };
+        for actor in [player, npc, creature, missing] {
+            for code in [ENDURANCE, HEALTH] {
+                compare(&mut g, actor, code);
+            }
+        }
+
+        g.world.set_actor_value(npc, "endurance", 4.0).unwrap();
+        let extra = g.extra.entry(npc).or_default();
+        extra.av_permanent.insert(ENDURANCE, 1e32);
+        extra.av_temporary.insert(ENDURANCE, 0.25);
+        extra.av_damage.insert(ENDURANCE, 0.5);
+        compare(&mut g, npc, ENDURANCE);
+        assert_eq!(
+            actor_value(&mut g, npc, ENDURANCE).unwrap().to_bits(),
+            (-0.25_f64).to_bits()
+        );
+        assert_eq!(actor_value_capped(&mut g, npc, ENDURANCE), 1.0);
+
+        let extra = g.extra.entry(creature).or_default();
+        for code in [ENDURANCE, HEALTH] {
+            extra.actor_values.insert(code, -0.0);
+            extra.av_permanent.insert(code, -0.0);
+            extra.av_temporary.insert(code, -0.0);
+            extra.av_damage.insert(code, 0.0);
+        }
+        for code in [ENDURANCE, HEALTH] {
+            compare(&mut g, creature, code);
+            assert_eq!(
+                actor_value(&mut g, creature, code).unwrap().to_bits(),
+                (-0.0_f64).to_bits()
+            );
+        }
+        g.player.xp = 123.5;
+        g.extra
+            .entry(player)
+            .or_default()
+            .av_damage
+            .insert(XP, 120.0);
+        assert_eq!(actor_value(&mut g, player, XP).unwrap(), 123.5);
+
+        let mut run = |src: &str| g.run_query(src, RunCtx::default()).unwrap();
+        run(r#"
+Begin Function { }
+SetOnActorValueChangeEventHandler 1 (Begin Function {int code, float before, float after}
+player.AuxVarSetFlt "*readBefore" before 0
+player.AuxVarSetFlt "*readAfter" after 0
+End) 0
+player.SetAV Endurance 5
+player.ModAV Endurance 2
+player.DamageAV Endurance 1
+End
+"#);
+        assert_eq!(
+            run(
+                "Begin Function { }\nSetFunctionValue (player.AuxVarGetFlt \"*readBefore\" 0)\nEnd"
+            ),
+            XVal::Num(7.0)
+        );
+        assert_eq!(
+            run("Begin Function { }\nSetFunctionValue (player.AuxVarGetFlt \"*readAfter\" 0)\nEnd"),
+            XVal::Num(6.0)
+        );
+        compare(&mut g, player, ENDURANCE);
+    }
+}

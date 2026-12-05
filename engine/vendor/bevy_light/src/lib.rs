@@ -19,12 +19,12 @@ use bevy_ecs::{entity::EntityHashSet, prelude::*, system::QueryLens};
 #[cfg(feature = "bevy_gizmos")]
 use bevy_gizmos::frustum::FrustumGizmoSystems;
 use bevy_log::warn_once;
-use bevy_math::Vec3A;
+use bevy_math::{Affine3A, Vec3A};
 use bevy_mesh::Mesh3d;
 use bevy_reflect::prelude::*;
 use bevy_transform::{components::GlobalTransform, TransformSystems};
 use bevy_utils::Parallel;
-use core::{any::TypeId, mem, ops::DerefMut};
+use core::any::TypeId;
 use smallvec::{smallvec, SmallVec};
 
 pub mod cluster;
@@ -343,15 +343,80 @@ pub fn nvf_small_caster_texels() -> f32 {
     *TEXELS.get_or_init(|| std::env::var("NVF_SMALL_CASTER_TEXELS").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0f32).max(0.0))
 }
 
+/// NVForever: when secondary cameras (water mirror and/or B42 Optics extra cameras) share
+/// the main camera's directional shadow maps this frame, `share_mirror_casters` overwrites
+/// their caster lists right after `check_dir_light_mesh_visibility`, and held cascades
+/// (`HoldDirectionalShadowMaps`) keep their previous frame's caster lists intact instead of
+/// re-culling 10k+ meshes [design].
+#[derive(Resource, Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NvfSkipDirLightShadowView {
+    /// Views whose directional shadow caster lists are overwritten by `share_mirror_casters`.
+    pub views: [Option<Entity>; 4],
+    /// Bitmask of held directional shadow cascades whose previous caster lists stay intact.
+    pub held_mask: u32,
+}
+
+impl NvfSkipDirLightShadowView {
+    /// Returns whether directional caster culling should skip `view`.
+    pub fn skips(&self, view: Entity) -> bool {
+        self.views.contains(&Some(view))
+    }
+
+    /// Returns whether any view is currently registered to skip culling.
+    pub fn any_views(&self) -> bool {
+        self.views.iter().any(Option::is_some)
+    }
+
+    /// Clears all registered skip views.
+    pub fn clear_views(&mut self) {
+        self.views = [None; 4];
+    }
+
+    /// Registers `view` to skip directional caster culling if capacity remains.
+    pub fn push_view(&mut self, view: Entity) {
+        if self.skips(view) {
+            return;
+        }
+        if let Some(slot) = self.views.iter_mut().find(|s| s.is_none()) {
+            *slot = Some(view);
+        }
+    }
+}
+
+/// NVForever: per-cascade 2D light-space convex hull of the camera frustum slice
+/// (`sky::prepare_sun_slice_hulls`). Checking it inside `check_dir_light_mesh_visibility`
+/// before pushing to `defer_visible_entities_queue` prevents thousands of shadow casters
+/// outside the slice hull from being marked `ViewVisibility::VISIBLE` on drawn frames and
+/// then flipped back to `HIDDEN` on held cascade frames (avoiding GPU mesh instance churn)
+/// [design].
+#[derive(Clone, Debug)]
+pub struct NvfDirLightSliceHull {
+    /// Light-space X basis axis in world coordinates.
+    pub lx: Vec3A,
+    /// Light-space Y basis axis in world coordinates.
+    pub ly: Vec3A,
+    /// Conservative margin in world units around the slice outline for shadow filtering.
+    pub margin: f32,
+    /// Precomputed convex-hull edges `(outward_normal, abs_normal, support_limit)`.
+    pub edges: Vec<(bevy_math::Vec2, bevy_math::Vec2, f32)>,
+}
+
+/// Resource storing per-`(light, view)` cascade slice hulls for [`check_dir_light_mesh_visibility`].
+#[derive(Resource, Default, Clone, Debug)]
+pub struct NvfDirLightSliceHulls {
+    /// `(light_entity, view_entity, per_cascade_hulls)` entries for the current frame.
+    pub entries: Vec<(Entity, Entity, Vec<Option<NvfDirLightSliceHull>>)>,
+}
+
 /// Updates the visibility for [`DirectionalLight`]s so that shadow map
 /// rendering can work.
 ///
 /// This only processes entities without [`NoCpuCulling`]. Entities with
 /// [`NoCpuCulling`] receive no view-specific processing in the main world.
 pub fn check_dir_light_mesh_visibility(
-    mut commands: Commands,
     mut directional_lights: Query<
         (
+            Entity,
             &DirectionalLight,
             &CascadesFrusta,
             &mut CascadesVisibleEntities,
@@ -362,37 +427,58 @@ pub fn check_dir_light_mesh_visibility(
         ),
         Without<SpotLight>,
     >,
-    visible_entity_query: Query<
-        (
-            Entity,
-            &InheritedVisibility,
-            Option<&RenderLayers>,
-            Option<&Aabb>,
-            Option<&GlobalTransform>,
-            Has<VisibilityRange>,
-            Has<NoFrustumCulling>,
-        ),
-        (
-            Without<NotShadowCaster>,
-            Without<DirectionalLight>,
-            Without<NoCpuCulling>,
-            With<Mesh3d>,
-        ),
-    >,
+    mut mesh_queries: ParamSet<(
+        Query<
+            (
+                Entity,
+                &InheritedVisibility,
+                Option<&ViewVisibility>,
+                Option<&RenderLayers>,
+                Option<&Aabb>,
+                Option<&GlobalTransform>,
+                Has<VisibilityRange>,
+                Has<NoFrustumCulling>,
+            ),
+            (
+                Without<NotShadowCaster>,
+                Without<DirectionalLight>,
+                Without<NoCpuCulling>,
+                With<Mesh3d>,
+            ),
+        >,
+        Query<&mut ViewVisibility, (Without<DirectionalLight>, With<Mesh3d>)>,
+    )>,
     visible_entity_ranges: Option<Res<VisibleEntityRanges>>,
+    skip_shadow_view: Option<Res<NvfSkipDirLightShadowView>>,
+    slice_hulls: Option<Res<NvfDirLightSliceHulls>>,
     mut defer_visible_entities_queue: Local<Parallel<Vec<Entity>>>,
     mut view_visible_entities_queue: Local<Parallel<Vec<Vec<Entity>>>>,
+    mut dedup_state: Local<(Vec<u64>, Vec<u32>, Vec<Entity>)>,
 ) {
     let visible_entity_ranges = visible_entity_ranges.as_deref();
+    let skip_shadow_view = skip_shadow_view.as_deref();
+    let held_mask = skip_shadow_view.map_or(0, |s| s.held_mask);
+    let slice_hulls = slice_hulls.as_deref();
 
     let small_texels = nvf_small_caster_texels();
-    for (directional_light, frusta, mut visible_entities, maybe_view_mask, light_view_visibility, cascades) in
-        &mut directional_lights
+    for (
+        light_entity,
+        directional_light,
+        frusta,
+        mut visible_entities,
+        maybe_view_mask,
+        light_view_visibility,
+        cascades,
+    ) in &mut directional_lights
     {
+        let mut had_matching_view = Vec::with_capacity(visible_entities.entities.len());
         let mut views_to_remove = Vec::new();
         for (view, cascade_view_entities) in &mut visible_entities.entities {
             match frusta.frusta.get(view) {
                 Some(view_frusta) => {
+                    if cascade_view_entities.len() == view_frusta.len() {
+                        had_matching_view.push(*view);
+                    }
                     cascade_view_entities.resize(view_frusta.len(), Default::default());
                 }
                 None => views_to_remove.push(*view),
@@ -418,141 +504,295 @@ pub fn check_dir_light_mesh_visibility(
         let view_mask = maybe_view_mask.unwrap_or_default();
 
         for (view, view_frusta) in &frusta.frusta {
-            // NVForever small casters: per cascade, squared bounding radius below which a
-            // caster is left out of its map (0: none), avoiding 4 sqrts per mesh [design].
-            let mut min_radius_sq = [0.0f32; 8];
-            // NVForever fast ortho X/Y pre-reject: light-space orthographic rows 0 and 1
-            // from `Cascade::clip_from_world` so far meshes reject in 4 SIMD dots before
-            // full 6-plane OBB frustum intersection [design].
-            let mut ortho_xy: [Option<(Vec3A, f32, Vec3A, f32)>; 8] =
-                [None; 8];
-            if let Some(cs) = cascades.and_then(|c| c.cascades.get(view)) {
-                for (idx, c) in cs.iter().enumerate().take(8) {
-                    let r = small_texels * c.texel_size;
-                    min_radius_sq[idx] = r * r;
-                    let m = c.clip_from_world;
-                    let r3 = m.row(3);
-                    if (r3 - bevy_math::Vec4::W).length_squared() < 1e-6 {
-                        let r0 = m.row(0);
-                        let r1 = m.row(1);
-                        let r0_xyz = Vec3A::new(r0.x, r0.y, r0.z);
-                        let r1_xyz = Vec3A::new(r1.x, r1.y, r1.z);
-                        if r0_xyz.length_squared() > 0.0 && r1_xyz.length_squared() > 0.0 {
-                            ortho_xy[idx] = Some((r0_xyz, r0.w, r1_xyz, r1.w));
+            if skip_shadow_view.is_some_and(|s| s.skips(*view)) {
+                continue;
+            }
+            let view_held_mask = if held_mask != 0 && had_matching_view.contains(view) {
+                held_mask
+            } else {
+                0
+            };
+            let active_cascades: SmallVec<[usize; 8]> = (0..view_frusta.len())
+                .filter(|&c| c >= 32 || (view_held_mask & (1u32 << c)) == 0)
+                .collect();
+            if !active_cascades.is_empty() {
+                let view_slice_hulls: Option<&[Option<NvfDirLightSliceHull>]> = slice_hulls
+                    .and_then(|h| {
+                        h.entries
+                            .iter()
+                            .find(|(l, v, _)| *l == light_entity && *v == *view)
+                            .map(|(_, _, list)| list.as_slice())
+                    });
+                // NVForever hoisted orthonormal cascade basis: when all active cascades share an
+                // aligned orthographic (lx, ly, lz) frame (the normal DirectionalLight case),
+                // project each mesh onto (lx, ly, lz) once before the cascade loop so per-cascade
+                // frustum + slice-hull tests run in pure scalar/2D math. Falls back cleanly to
+                // `union_envelope` + `ortho_xy` + `frustum.intersects_obb` otherwise [design].
+                let ortho_basis =
+                    build_active_ortho_basis(&active_cascades, view_frusta, view_slice_hulls);
+                // NVForever small casters: per cascade, squared bounding radius below which a
+                // caster is left out of its map (0: none), avoiding 4 sqrts per mesh [design].
+                let mut min_radius_sq = [0.0f32; 8];
+                // NVForever fast ortho X/Y pre-reject (fallback when `ortho_basis` is `None`).
+                let mut ortho_xy: [Option<(Vec3A, f32, Vec3A, f32)>; 8] = [None; 8];
+                if let Some(cs) = cascades.and_then(|c| c.cascades.get(view)) {
+                    for (idx, c) in cs.iter().enumerate().take(8) {
+                        let r = small_texels * c.texel_size;
+                        min_radius_sq[idx] = r * r;
+                        if ortho_basis.is_none() {
+                            let m = c.clip_from_world;
+                            let r3 = m.row(3);
+                            if (r3 - bevy_math::Vec4::W).length_squared() < 1e-6 {
+                                let r0 = m.row(0);
+                                let r1 = m.row(1);
+                                let r0_xyz = Vec3A::new(r0.x, r0.y, r0.z);
+                                let r1_xyz = Vec3A::new(r1.x, r1.y, r1.z);
+                                if r0_xyz.length_squared() > 0.0 && r1_xyz.length_squared() > 0.0 {
+                                    ortho_xy[idx] = Some((r0_xyz, r0.w, r1_xyz, r1.w));
+                                }
+                            }
                         }
                     }
                 }
-            }
-            // Resize any per-thread buffer left at a stale state from a prior frame.
-            // Threads receiving no work this frame won't run the `init` closure from `par_iter`, and without this
-            // their buffer might be indexed out-of-bounds during collection if the number of cascades has increased.
-            for thread_queue in view_visible_entities_queue.iter_mut() {
-                thread_queue.resize(view_frusta.len(), Vec::default());
-            }
+                let min_active_radius_sq = active_cascades
+                    .iter()
+                    .map(|&c| min_radius_sq.get(c).copied().unwrap_or(0.0))
+                    .fold(f32::INFINITY, f32::min);
+                let min_active_radius_sq = if min_active_radius_sq.is_finite() {
+                    min_active_radius_sq
+                } else {
+                    0.0
+                };
+                // Conservative 2D light-space union envelope (fallback when `ortho_basis` is `None`).
+                let union_envelope = if ortho_basis.is_none() {
+                    build_active_ortho_envelope(&active_cascades, &ortho_xy)
+                } else {
+                    None
+                };
+                // Resize any per-thread buffer left at a stale state from a prior frame.
+                // Threads receiving no work this frame won't run the `init` closure from `par_iter`, and without this
+                // their buffer might be indexed out-of-bounds during collection if the number of cascades has increased.
+                for thread_queue in view_visible_entities_queue.iter_mut() {
+                    thread_queue.resize(view_frusta.len(), Vec::default());
+                }
 
-            visible_entity_query.par_iter().for_each_init(
-                || {
-                    let mut entities = view_visible_entities_queue.borrow_local_mut();
-                    entities.resize(view_frusta.len(), Vec::default());
-                    (defer_visible_entities_queue.borrow_local_mut(), entities)
-                },
-                |(defer_visible_entities_local_queue, view_visible_entities_local_queue),
-                 (
-                    entity,
-                    inherited_visibility,
-                    maybe_entity_mask,
-                    maybe_aabb,
-                    maybe_transform,
-                    has_visibility_range,
-                    has_no_frustum_culling,
-                )| {
-                    if !inherited_visibility.get() {
-                        return;
-                    }
+                let visible_entity_query = mesh_queries.p0();
+                visible_entity_query.par_iter().for_each_init(
+                    || {
+                        let mut entities = view_visible_entities_queue.borrow_local_mut();
+                        entities.resize(view_frusta.len(), Vec::default());
+                        (defer_visible_entities_queue.borrow_local_mut(), entities)
+                    },
+                    |(defer_visible_entities_local_queue, view_visible_entities_local_queue),
+                     (
+                        entity,
+                        inherited_visibility,
+                        maybe_view_visibility,
+                        maybe_entity_mask,
+                        maybe_aabb,
+                        maybe_transform,
+                        has_visibility_range,
+                        has_no_frustum_culling,
+                    )| {
+                        if !inherited_visibility.get() {
+                            return;
+                        }
 
-                    let entity_mask = maybe_entity_mask.unwrap_or_default();
-                    if !view_mask.intersects(entity_mask) {
-                        return;
-                    }
+                        let entity_mask = maybe_entity_mask.unwrap_or_default();
+                        if !view_mask.intersects(entity_mask) {
+                            return;
+                        }
 
-                    // Check visibility ranges.
-                    if has_visibility_range
-                        && visible_entity_ranges.is_some_and(|visible_entity_ranges| {
-                            !visible_entity_ranges.entity_is_in_range_of_view(entity, *view)
-                        })
-                    {
-                        return;
-                    }
+                        let in_visibility_range = || {
+                            !has_visibility_range
+                                || visible_entity_ranges.is_none_or(|visible_entity_ranges| {
+                                    visible_entity_ranges.entity_is_in_range_of_view(entity, *view)
+                                })
+                        };
 
-                    if let (Some(aabb), Some(transform)) = (maybe_aabb, maybe_transform) {
-                        let mut visible = false;
-                        // NVForever small casters: squared world bounding radius, hoisted affine.
-                        let affine = transform.affine();
-                        let ax = affine.matrix3.x_axis;
-                        let ay = affine.matrix3.y_axis;
-                        let az = affine.matrix3.z_axis;
-                        let scale_sq = ax
-                            .length_squared()
-                            .max(ay.length_squared())
-                            .max(az.length_squared());
-                        let radius_sq = aabb.half_extents.length_squared() * scale_sq;
-                        let world_c = affine.transform_point3a(aabb.center);
-                        let h = aabb.half_extents;
-                        for (cascade, (frustum, frustum_visible_entities)) in view_frusta
-                            .iter()
-                            .zip(view_visible_entities_local_queue.iter_mut())
-                            .enumerate()
-                        {
-                            // NVForever small casters: under about a texel of this cascade's
-                            // map, a caster's shadow is filtered away; it is left out.
-                            if !has_no_frustum_culling
-                                && radius_sq < min_radius_sq.get(cascade).copied().unwrap_or(0.0)
-                            {
-                                continue;
+                        let already_visible = maybe_view_visibility.is_some_and(|v| v.get());
+
+                        if let (Some(aabb), Some(transform)) = (maybe_aabb, maybe_transform) {
+                            // NVForever small casters: squared world bounding radius, hoisted affine.
+                            let affine = transform.affine();
+                            let ax = affine.matrix3.x_axis;
+                            let ay = affine.matrix3.y_axis;
+                            let az = affine.matrix3.z_axis;
+                            let scale_sq = ax
+                                .length_squared()
+                                .max(ay.length_squared())
+                                .max(az.length_squared());
+                            let radius_sq = aabb.half_extents.length_squared() * scale_sq;
+                            if !has_no_frustum_culling && radius_sq < min_active_radius_sq {
+                                return;
                             }
-                            // NVForever fast ortho X/Y pre-reject before 6-plane OBB test [design].
+                            let world_c = affine.transform_point3a(aabb.center);
+                            if let Some(basis) = ortho_basis {
+                                let px = basis.lx.dot(world_c);
+                                let py = basis.ly.dot(world_c);
+                                if !has_no_frustum_culling
+                                    && !basis.intersects_union_sphere(px, py, radius_sq)
+                                {
+                                    return;
+                                }
+                                if !in_visibility_range() {
+                                    return;
+                                }
+                                let pz = basis.lz.dot(world_c);
+                                let rx = aabb.relative_radius(&basis.lx, &affine.matrix3);
+                                let ry = aabb.relative_radius(&basis.ly, &affine.matrix3);
+                                let rz = aabb.relative_radius(&basis.lz, &affine.matrix3);
+                                let mut visible = false;
+                                for &cascade in &active_cascades {
+                                    if !has_no_frustum_culling
+                                        && radius_sq < min_radius_sq[cascade]
+                                    {
+                                        continue;
+                                    }
+                                    if !has_no_frustum_culling
+                                        && !basis.intersects_cascade(cascade, px, py, pz, rx, ry, rz)
+                                    {
+                                        continue;
+                                    }
+                                    if let Some(Some(hull)) =
+                                        view_slice_hulls.and_then(|list| list.get(cascade))
+                                    {
+                                        let (centre, reach) = if basis.hull_aligned[cascade] {
+                                            (
+                                                bevy_math::Vec2::new(px, py),
+                                                bevy_math::Vec2::new(
+                                                    rx + hull.margin,
+                                                    ry + hull.margin,
+                                                ),
+                                            )
+                                        } else {
+                                            (
+                                                bevy_math::Vec2::new(
+                                                    hull.lx.dot(world_c),
+                                                    hull.ly.dot(world_c),
+                                                ),
+                                                bevy_math::Vec2::new(
+                                                    aabb.relative_radius(
+                                                        &hull.lx,
+                                                        &affine.matrix3,
+                                                    ) + hull.margin,
+                                                    aabb.relative_radius(
+                                                        &hull.ly,
+                                                        &affine.matrix3,
+                                                    ) + hull.margin,
+                                                ),
+                                            )
+                                        };
+                                        if !hull.edges.iter().all(|&(n, n_abs, limit)| {
+                                            n.dot(centre) - n_abs.dot(reach) <= limit
+                                        }) {
+                                            continue;
+                                        }
+                                    }
+                                    visible = true;
+                                    view_visible_entities_local_queue[cascade].push(entity);
+                                }
+                                if visible && !already_visible {
+                                    defer_visible_entities_local_queue.push(entity);
+                                }
+                                return;
+                            }
                             if !has_no_frustum_culling
-                                && let Some(Some((r0_xyz, r0_w, r1_xyz, r1_w))) =
-                                    ortho_xy.get(cascade)
+                                && let Some(env) = union_envelope
+                                && !env.intersects_sphere(world_c, radius_sq)
                             {
-                                let cx = r0_xyz.dot(world_c) + *r0_w;
-                                let rx = r0_xyz.dot(ax).abs() * h.x
-                                    + r0_xyz.dot(ay).abs() * h.y
-                                    + r0_xyz.dot(az).abs() * h.z;
-                                if cx.abs() > 1.0001 + rx {
+                                return;
+                            }
+                            if !in_visibility_range() {
+                                return;
+                            }
+                            let h = aabb.half_extents;
+                            let mut visible = false;
+                            for &cascade in &active_cascades {
+                                let frustum = &view_frusta[cascade];
+                                let frustum_visible_entities =
+                                    &mut view_visible_entities_local_queue[cascade];
+                                // NVForever small casters: under about a texel of this cascade's
+                                // map, a caster's shadow is filtered away; it is left out.
+                                if !has_no_frustum_culling
+                                    && radius_sq < min_radius_sq.get(cascade).copied().unwrap_or(0.0)
+                                {
                                     continue;
                                 }
-                                let cy = r1_xyz.dot(world_c) + *r1_w;
-                                let ry = r1_xyz.dot(ax).abs() * h.x
-                                    + r1_xyz.dot(ay).abs() * h.y
-                                    + r1_xyz.dot(az).abs() * h.z;
-                                if cy.abs() > 1.0001 + ry {
+                                // NVForever fast ortho X/Y pre-reject before 6-plane OBB test [design].
+                                if !has_no_frustum_culling
+                                    && let Some(Some((r0_xyz, r0_w, r1_xyz, r1_w))) =
+                                        ortho_xy.get(cascade)
+                                {
+                                    let cx = r0_xyz.dot(world_c) + *r0_w;
+                                    let rx = r0_xyz.dot(ax).abs() * h.x
+                                        + r0_xyz.dot(ay).abs() * h.y
+                                        + r0_xyz.dot(az).abs() * h.z;
+                                    if cx.abs() > 1.0001 + rx {
+                                        continue;
+                                    }
+                                    let cy = r1_xyz.dot(world_c) + *r1_w;
+                                    let ry = r1_xyz.dot(ax).abs() * h.x
+                                        + r1_xyz.dot(ay).abs() * h.y
+                                        + r1_xyz.dot(az).abs() * h.z;
+                                    if cy.abs() > 1.0001 + ry {
+                                        continue;
+                                    }
+                                }
+                                // Disable near-plane culling, as a shadow caster could lie before the near plane.
+                                if !has_no_frustum_culling
+                                    && !frustum.intersects_obb(aabb, &affine, false, true)
+                                {
                                     continue;
                                 }
-                            }
-                            // Disable near-plane culling, as a shadow caster could lie before the near plane.
-                            if !has_no_frustum_culling
-                                && !frustum.intersects_obb(aabb, &affine, false, true)
-                            {
-                                continue;
-                            }
-                            visible = true;
+                                if let Some(Some(hull)) =
+                                    view_slice_hulls.and_then(|list| list.get(cascade))
+                                {
+                                    let centre = bevy_math::Vec2::new(
+                                        hull.lx.dot(world_c),
+                                        hull.ly.dot(world_c),
+                                    );
+                                    let reach = bevy_math::Vec2::new(
+                                        hull.lx.dot(ax).abs() * h.x
+                                            + hull.lx.dot(ay).abs() * h.y
+                                            + hull.lx.dot(az).abs() * h.z
+                                            + hull.margin,
+                                        hull.ly.dot(ax).abs() * h.x
+                                            + hull.ly.dot(ay).abs() * h.y
+                                            + hull.ly.dot(az).abs() * h.z
+                                            + hull.margin,
+                                    );
+                                    if !hull
+                                        .edges
+                                        .iter()
+                                        .all(|&(n, n_abs, limit)| n.dot(centre) - n_abs.dot(reach) <= limit)
+                                    {
+                                        continue;
+                                    }
+                                }
+                                visible = true;
 
-                            frustum_visible_entities.push(entity);
+                                frustum_visible_entities.push(entity);
+                            }
+                            if visible && !already_visible {
+                                defer_visible_entities_local_queue.push(entity);
+                            }
+                        } else {
+                            if !in_visibility_range() {
+                                return;
+                            }
+                            if !already_visible {
+                                defer_visible_entities_local_queue.push(entity);
+                            }
+                            for &cascade in &active_cascades {
+                                view_visible_entities_local_queue[cascade].push(entity);
+                            }
                         }
-                        if visible {
-                            defer_visible_entities_local_queue.push(entity);
-                        }
-                    } else {
-                        defer_visible_entities_local_queue.push(entity);
-                        for frustum_visible_entities in view_visible_entities_local_queue.iter_mut()
-                        {
-                            frustum_visible_entities.push(entity);
-                        }
-                    }
-                },
-            );
-            // collect entities from parallel queue
+                    },
+                );
+            }
+            // collect entities from parallel queue (keeping held cascades' lists intact)
+            let (dedup_words, dedup_touched, dedup_entities) = &mut *dedup_state;
             for (view_dest_index, view_dest) in visible_entities
                 .entities
                 .get_mut(view)
@@ -560,6 +800,14 @@ pub fn check_dir_light_mesh_visibility(
                 .iter_mut()
                 .enumerate()
             {
+                if view_dest_index < 32 && (view_held_mask & (1u32 << view_dest_index)) != 0 {
+                    for &entity in &view_dest.entities {
+                        if mark_seen_entity(dedup_words, dedup_touched, entity) {
+                            dedup_entities.push(entity);
+                        }
+                    }
+                    continue;
+                }
                 view_dest.entities.clear();
                 for thread_entity_queue in view_visible_entities_queue.iter_mut() {
                     view_dest
@@ -572,18 +820,267 @@ pub fn check_dir_light_mesh_visibility(
         }
     }
 
-    // Defer marking view visibility so this system can run in parallel with check_point_light_mesh_visibility
-    // TODO: use resource to avoid unnecessary memory alloc
-    let mut defer_queue = mem::take(defer_visible_entities_queue.deref_mut());
-    commands.queue(move |world: &mut World| {
-        let mut query = world.query::<&mut ViewVisibility>();
-        for entities in defer_queue.iter_mut() {
-            let mut iter = query.iter_many_mut(world, entities.iter()).matched();
-            while let Some(mut view_visibility) = iter.fetch_next() {
+    let (dedup_words, dedup_touched, dedup_entities) = &mut *dedup_state;
+    for entities in defer_visible_entities_queue.iter_mut() {
+        for &entity in entities.iter() {
+            if mark_seen_entity(dedup_words, dedup_touched, entity) {
+                dedup_entities.push(entity);
+            }
+        }
+        entities.clear();
+    }
+
+    if !dedup_entities.is_empty() {
+        let mut mesh_view_visibility = mesh_queries.p1();
+        let mut iter = mesh_view_visibility.iter_many_mut(dedup_entities.iter().copied());
+        while let Some(item) = iter.fetch_next() {
+            if let Ok(mut view_visibility) = item
+                && !view_visibility.get()
+            {
                 view_visibility.set_visible();
             }
         }
-    });
+        dedup_entities.clear();
+    }
+    for word_idx in dedup_touched.drain(..) {
+        dedup_words[word_idx as usize] = 0;
+    }
+}
+
+#[inline]
+fn mark_seen_entity(words: &mut Vec<u64>, touched: &mut Vec<u32>, entity: Entity) -> bool {
+    let idx = entity.index_u32() as usize;
+    let word_idx = idx >> 6;
+    if word_idx >= words.len() {
+        words.resize(word_idx + 1, 0);
+    }
+    let mask = 1u64 << (idx & 63);
+    let word = &mut words[word_idx];
+    if (*word & mask) != 0 {
+        return false;
+    }
+    if *word == 0 {
+        touched.push(word_idx as u32);
+    }
+    *word |= mask;
+    true
+}
+
+#[derive(Clone, Copy)]
+struct CascadeOrthoPlanes {
+    d_left: f32,
+    d_right: f32,
+    d_bottom: f32,
+    d_top: f32,
+    d_far: f32,
+}
+
+#[derive(Clone, Copy)]
+struct ActiveOrthoBasis {
+    lx: Vec3A,
+    ly: Vec3A,
+    lz: Vec3A,
+    cx: f32,
+    hx: f32,
+    cy: f32,
+    hy: f32,
+    planes: [CascadeOrthoPlanes; 8],
+    hull_aligned: [bool; 8],
+}
+
+impl ActiveOrthoBasis {
+    #[inline]
+    fn intersects_union_sphere(&self, px: f32, py: f32, radius_sq: f32) -> bool {
+        let dx = (px - self.cx).abs() - self.hx;
+        if dx > 0.0 && dx * dx > radius_sq {
+            return false;
+        }
+        let dy = (py - self.cy).abs() - self.hy;
+        !(dy > 0.0 && dy * dy > radius_sq)
+    }
+
+    #[inline]
+    fn intersects_cascade(
+        &self,
+        cascade: usize,
+        px: f32,
+        py: f32,
+        pz: f32,
+        rx: f32,
+        ry: f32,
+        rz: f32,
+    ) -> bool {
+        let p = self.planes[cascade];
+        px + p.d_left + rx > 0.0
+            && -px + p.d_right + rx > 0.0
+            && py + p.d_bottom + ry > 0.0
+            && -py + p.d_top + ry > 0.0
+            && pz + p.d_far + rz > 0.0
+    }
+}
+
+fn build_active_ortho_basis(
+    active_cascades: &[usize],
+    view_frusta: &[Frustum],
+    view_slice_hulls: Option<&[Option<NvfDirLightSliceHull>]>,
+) -> Option<ActiveOrthoBasis> {
+    let &first = active_cascades.first()?;
+    if active_cascades
+        .iter()
+        .any(|&c| c >= 8 || c >= view_frusta.len())
+    {
+        return None;
+    }
+    let first_hs = view_frusta[first].half_spaces;
+    let lx = first_hs[0].normal();
+    let ly = first_hs[2].normal();
+    let lz = first_hs[5].normal();
+    if lx.length_squared() < 0.5 || ly.length_squared() < 0.5 || lz.length_squared() < 0.5 {
+        return None;
+    }
+    const ALIGN_DOT: f32 = 0.99999;
+    let mut planes = [CascadeOrthoPlanes {
+        d_left: 0.0,
+        d_right: 0.0,
+        d_bottom: 0.0,
+        d_top: 0.0,
+        d_far: 0.0,
+    }; 8];
+    let mut hull_aligned = [false; 8];
+    let mut min_x = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+
+    for &c in active_cascades {
+        let hs = view_frusta[c].half_spaces;
+        if hs[0].normal().dot(lx) < ALIGN_DOT
+            || hs[1].normal().dot(-lx) < ALIGN_DOT
+            || hs[2].normal().dot(ly) < ALIGN_DOT
+            || hs[3].normal().dot(-ly) < ALIGN_DOT
+            || hs[5].normal().dot(lz) < ALIGN_DOT
+        {
+            return None;
+        }
+        let d_left = hs[0].d();
+        let d_right = hs[1].d();
+        let d_bottom = hs[2].d();
+        let d_top = hs[3].d();
+        let d_far = hs[5].d();
+        if !(d_left.is_finite()
+            && d_right.is_finite()
+            && d_bottom.is_finite()
+            && d_top.is_finite()
+            && d_far.is_finite())
+        {
+            return None;
+        }
+        if -d_left > d_right || -d_bottom > d_top {
+            return None;
+        }
+        min_x = min_x.min(-d_left);
+        max_x = max_x.max(d_right);
+        min_y = min_y.min(-d_bottom);
+        max_y = max_y.max(d_top);
+        planes[c] = CascadeOrthoPlanes {
+            d_left,
+            d_right,
+            d_bottom,
+            d_top,
+            d_far,
+        };
+        if let Some(Some(hull)) = view_slice_hulls.and_then(|list| list.get(c)) {
+            hull_aligned[c] = hull.lx.dot(lx) >= ALIGN_DOT && hull.ly.dot(ly) >= ALIGN_DOT;
+        }
+    }
+
+    let hx = 0.5 * (max_x - min_x) * 1.0002 + 1e-3;
+    let hy = 0.5 * (max_y - min_y) * 1.0002 + 1e-3;
+    Some(ActiveOrthoBasis {
+        lx,
+        ly,
+        lz,
+        cx: 0.5 * (min_x + max_x),
+        hx,
+        cy: 0.5 * (min_y + max_y),
+        hy,
+        planes,
+        hull_aligned,
+    })
+}
+
+#[derive(Clone, Copy)]
+struct ActiveOrthoEnvelope {
+    lx: Vec3A,
+    ly: Vec3A,
+    cx: f32,
+    hx: f32,
+    cy: f32,
+    hy: f32,
+}
+
+impl ActiveOrthoEnvelope {
+    #[inline]
+    fn intersects_sphere(self, world_c: Vec3A, radius_sq: f32) -> bool {
+        let dx = (self.lx.dot(world_c) - self.cx).abs() - self.hx;
+        if dx > 0.0 && dx * dx > radius_sq {
+            return false;
+        }
+        let dy = (self.ly.dot(world_c) - self.cy).abs() - self.hy;
+        !(dy > 0.0 && dy * dy > radius_sq)
+    }
+}
+
+fn build_active_ortho_envelope(
+    active_cascades: &[usize],
+    ortho_xy: &[Option<(Vec3A, f32, Vec3A, f32)>],
+) -> Option<ActiveOrthoEnvelope> {
+    let &first = active_cascades.first()?;
+    let (r0_xyz, r0_w, r1_xyz, r1_w) = (*ortho_xy.get(first)?)?;
+    let inv_x = 1.0 / r0_xyz.length();
+    let inv_y = 1.0 / r1_xyz.length();
+    if !inv_x.is_finite() || !inv_y.is_finite() {
+        return None;
+    }
+    let lx = r0_xyz * inv_x;
+    let ly = r1_xyz * inv_y;
+    let cx0 = -r0_w * inv_x;
+    let hx0 = 1.0002 * inv_x;
+    let cy0 = -r1_w * inv_y;
+    let hy0 = 1.0002 * inv_y;
+    let mut min_x = cx0 - hx0;
+    let mut max_x = cx0 + hx0;
+    let mut min_y = cy0 - hy0;
+    let mut max_y = cy0 + hy0;
+
+    for &cascade in &active_cascades[1..] {
+        let (r0_xyz, r0_w, r1_xyz, r1_w) = (*ortho_xy.get(cascade)?)?;
+        let inv_x = 1.0 / r0_xyz.length();
+        let inv_y = 1.0 / r1_xyz.length();
+        if !inv_x.is_finite() || !inv_y.is_finite() {
+            return None;
+        }
+        if (r0_xyz * inv_x).dot(lx) < 0.9999 || (r1_xyz * inv_y).dot(ly) < 0.9999 {
+            return None;
+        }
+        let cxi = -r0_w * inv_x;
+        let hxi = 1.0002 * inv_x;
+        let cyi = -r1_w * inv_y;
+        let hyi = 1.0002 * inv_y;
+        min_x = min_x.min(cxi - hxi);
+        max_x = max_x.max(cxi + hxi);
+        min_y = min_y.min(cyi - hyi);
+        max_y = max_y.max(cyi + hyi);
+    }
+
+    Some(ActiveOrthoEnvelope {
+        lx,
+        ly,
+        cx: 0.5 * (min_x + max_x),
+        hx: 0.5 * (max_x - min_x),
+        cy: 0.5 * (min_y + max_y),
+        hy: 0.5 * (max_y - min_y),
+    })
 }
 
 /// Updates the visibility for [`PointLight`]s and [`SpotLight`]s so that shadow
@@ -663,7 +1160,9 @@ pub fn check_point_light_mesh_visibility(
                 continue;
             }
             if nvf_shown.is_some_and(|shown| shown.contains(&light_entity)) {
-                if let Ok(mut view_visibility) = nvf_light_visibility.get_mut(light_entity) {
+                if let Ok(mut view_visibility) = nvf_light_visibility.get_mut(light_entity)
+                    && !view_visibility.get()
+                {
                     view_visibility.set_visible();
                 }
             }
@@ -701,7 +1200,9 @@ pub fn check_point_light_mesh_visibility(
                         let caster = NvfCaster { entity, inherited, mask, aabb, transform, has_range, no_culling };
                         let reached = nvf_caster_faces(&caster, view_mask, &light_sphere, &cubemap_frusta.frusta, visible_entity_ranges, shadow_lod_origin);
                         if reached != 0 {
-                            view_visibility.set_visible();
+                            if !view_visibility.get() {
+                                view_visibility.set_visible();
+                            }
                             for (i, face) in faces.iter_mut().enumerate() {
                                 if reached & (1 << i) != 0 {
                                     face.push(entity);
@@ -739,40 +1240,65 @@ pub fn check_point_light_mesh_visibility(
                         if !view_mask.intersects(entity_mask) {
                             return;
                         }
-                        if has_visibility_range
-                            && visible_entity_ranges.is_some_and(|visible_entity_ranges| {
-                                shadow_lod_origin.is_none_or(|shadow_lod_origin| {
-                                    !visible_entity_ranges
-                                        .entity_is_in_range_of_view(entity, shadow_lod_origin)
+                        let in_visibility_range = || {
+                            !has_visibility_range
+                                || visible_entity_ranges.is_none_or(|visible_entity_ranges| {
+                                    shadow_lod_origin.is_some_and(|shadow_lod_origin| {
+                                        visible_entity_ranges
+                                            .entity_is_in_range_of_view(entity, shadow_lod_origin)
+                                    })
                                 })
-                            })
-                        {
-                            return;
-                        }
+                        };
 
                         // If we have an aabb and transform, do frustum culling
                         if let (Some(aabb), Some(transform)) = (maybe_aabb, maybe_transform) {
                             let model_to_world = transform.affine();
-                            // Do a cheap sphere vs obb test to prune out most meshes outside the sphere of the light
-                            if !has_no_frustum_culling
-                                && !light_sphere.intersects_obb(aabb, &model_to_world)
-                            {
+                            let (world_center, world_radius) =
+                                world_bounding_sphere(aabb, &model_to_world);
+                            if !has_no_frustum_culling {
+                                let max_dist = light_sphere.radius + world_radius;
+                                if (world_center - light_sphere.center).length_squared()
+                                    > max_dist * max_dist
+                                {
+                                    return;
+                                }
+                                // Do a cheap sphere vs obb test to prune out most meshes outside the sphere of the light
+                                if !light_sphere.intersects_obb(aabb, &model_to_world) {
+                                    return;
+                                }
+                            }
+                            if !in_visibility_range() {
                                 return;
                             }
 
+                            let mut visible = false;
                             for (frustum, visible_entities) in cubemap_frusta
                                 .iter()
                                 .zip(cubemap_visible_entities_local_queue.iter_mut())
                             {
                                 if has_no_frustum_culling
-                                    || frustum.intersects_obb(aabb, &model_to_world, true, true)
+                                    || frustum_intersects_obb_with_sphere(
+                                        frustum,
+                                        aabb,
+                                        &model_to_world,
+                                        world_center,
+                                        world_radius,
+                                    )
                                 {
-                                    view_visibility.set_visible();
+                                    visible = true;
                                     visible_entities.push(entity);
                                 }
                             }
+                            if visible && !view_visibility.get() {
+                                view_visibility.set_visible();
+                            }
                         } else {
-                            view_visibility.set_visible();
+                            if !in_visibility_range() {
+                                return;
+                            }
+                            if !view_visibility.get() {
+                                view_visibility.set_visible();
+                            }
                             for visible_entities in cubemap_visible_entities_local_queue.iter_mut()
                             {
                                 visible_entities.push(entity);
@@ -821,7 +1347,9 @@ pub fn check_point_light_mesh_visibility(
                         };
                         let caster = NvfCaster { entity, inherited, mask, aabb, transform, has_range, no_culling };
                         if nvf_caster_faces(&caster, view_mask, &light_sphere, core::slice::from_ref(&*frustum), visible_entity_ranges, shadow_lod_origin) != 0 {
-                            view_visibility.set_visible();
+                            if !view_visibility.get() {
+                                view_visibility.set_visible();
+                            }
                             seen.push(entity);
                         }
                     }
@@ -854,35 +1382,57 @@ pub fn check_point_light_mesh_visibility(
                         if !view_mask.intersects(entity_mask) {
                             return;
                         }
-                        // Check visibility ranges.
-                        if has_visibility_range
-                            && visible_entity_ranges.is_some_and(|visible_entity_ranges| {
-                                shadow_lod_origin.is_none_or(|shadow_lod_origin| {
-                                    !visible_entity_ranges
-                                        .entity_is_in_range_of_view(entity, shadow_lod_origin)
+                        let in_visibility_range = || {
+                            !has_visibility_range
+                                || visible_entity_ranges.is_none_or(|visible_entity_ranges| {
+                                    shadow_lod_origin.is_some_and(|shadow_lod_origin| {
+                                        visible_entity_ranges
+                                            .entity_is_in_range_of_view(entity, shadow_lod_origin)
+                                    })
                                 })
-                            })
-                        {
-                            return;
-                        }
+                        };
 
                         if let (Some(aabb), Some(transform)) = (maybe_aabb, maybe_transform) {
                             let model_to_world = transform.affine();
-                            // Do a cheap sphere vs obb test to prune out most meshes outside the sphere of the light
-                            if !has_no_frustum_culling
-                                && !light_sphere.intersects_obb(aabb, &model_to_world)
-                            {
+                            let (world_center, world_radius) =
+                                world_bounding_sphere(aabb, &model_to_world);
+                            if !has_no_frustum_culling {
+                                let max_dist = light_sphere.radius + world_radius;
+                                if (world_center - light_sphere.center).length_squared()
+                                    > max_dist * max_dist
+                                {
+                                    return;
+                                }
+                                // Do a cheap sphere vs obb test to prune out most meshes outside the sphere of the light
+                                if !light_sphere.intersects_obb(aabb, &model_to_world) {
+                                    return;
+                                }
+                            }
+                            if !in_visibility_range() {
                                 return;
                             }
 
                             if has_no_frustum_culling
-                                || frustum.intersects_obb(aabb, &model_to_world, true, true)
+                                || frustum_intersects_obb_with_sphere(
+                                    frustum,
+                                    aabb,
+                                    &model_to_world,
+                                    world_center,
+                                    world_radius,
+                                )
                             {
-                                view_visibility.set_visible();
+                                if !view_visibility.get() {
+                                    view_visibility.set_visible();
+                                }
                                 spot_visible_entities_local_queue.push(entity);
                             }
                         } else {
-                            view_visibility.set_visible();
+                            if !in_visibility_range() {
+                                return;
+                            }
+                            if !view_visibility.get() {
+                                view_visibility.set_visible();
+                            }
                             spot_visible_entities_local_queue.push(entity);
                         }
                     },
@@ -936,6 +1486,33 @@ struct NvfCaster<'a> {
     no_culling: bool,
 }
 
+#[inline]
+fn world_bounding_sphere(aabb: &Aabb, model_to_world: &Affine3A) -> (Vec3A, f32) {
+    let center = model_to_world.transform_point3a(aabb.center);
+    let h = aabb.half_extents;
+    let radius = model_to_world.matrix3.x_axis.length() * h.x
+        + model_to_world.matrix3.y_axis.length() * h.y
+        + model_to_world.matrix3.z_axis.length() * h.z;
+    (center, radius)
+}
+
+#[inline]
+fn frustum_intersects_obb_with_sphere(
+    frustum: &Frustum,
+    aabb: &Aabb,
+    model_to_world: &Affine3A,
+    world_center: Vec3A,
+    world_radius: f32,
+) -> bool {
+    let conservative_radius = world_radius * 1.0001 + 1e-5;
+    for half_space in &frustum.half_spaces[0..4] {
+        if half_space.normal().dot(world_center) + half_space.d() + conservative_radius <= 0.0 {
+            return false;
+        }
+    }
+    frustum.intersects_obb(aabb, model_to_world, true, true)
+}
+
 /// NVForever shadow caster candidates: which of `frusta` (bit `i` for frustum `i`) a caster
 /// lies in for a light of `view_mask` and `light_sphere`: the tests of the parallel pass
 /// above (visibility, render layers, visibility ranges, the sphere, the frusta).
@@ -950,25 +1527,38 @@ fn nvf_caster_faces(
     if !c.inherited.get() || !view_mask.intersects(c.mask.unwrap_or_default()) {
         return 0;
     }
-    if c.has_range
-        && visible_entity_ranges.is_some_and(|ranges| {
-            shadow_lod_origin.is_none_or(|origin| !ranges.entity_is_in_range_of_view(c.entity, origin))
-        })
-    {
-        return 0;
-    }
+    let in_visibility_range = || {
+        !c.has_range
+            || visible_entity_ranges.is_none_or(|ranges| {
+                shadow_lod_origin.is_some_and(|origin| ranges.entity_is_in_range_of_view(c.entity, origin))
+            })
+    };
     let all = ((1u32 << frusta.len()) - 1) as u8;
     let (Some(aabb), Some(transform)) = (c.aabb, c.transform) else {
-        return all;
+        return if in_visibility_range() { all } else { 0 };
     };
-    let model_to_world = transform.affine();
     if c.no_culling {
-        return all;
+        return if in_visibility_range() { all } else { 0 };
+    }
+    let model_to_world = transform.affine();
+    let (world_center, world_radius) = world_bounding_sphere(aabb, &model_to_world);
+    let max_dist = light_sphere.radius + world_radius;
+    if (world_center - light_sphere.center).length_squared() > max_dist * max_dist {
+        return 0;
     }
     if !light_sphere.intersects_obb(aabb, &model_to_world) {
         return 0;
     }
-    frusta.iter().enumerate().fold(0, |m, (i, f)| if f.intersects_obb(aabb, &model_to_world, true, true) { m | 1 << i } else { m })
+    if !in_visibility_range() {
+        return 0;
+    }
+    frusta.iter().enumerate().fold(0, |m, (i, f)| {
+        if frustum_intersects_obb_with_sphere(f, aabb, &model_to_world, world_center, world_radius) {
+            m | (1 << i)
+        } else {
+            m
+        }
+    })
 }
 
 /// Determines the LOD origin for spot and point light shadow maps.
@@ -1020,4 +1610,275 @@ pub fn get_shadow_lod_origin(
     };
 
     None
+}
+
+#[cfg(test)]
+mod active_ortho_envelope_tests {
+    use super::*;
+
+    #[test]
+    fn envelope_accepts_casters_behind_near_plane_and_rejects_far_off_axis() {
+        // Two aligned orthographic cascades along Z:
+        // cascade 0 covers X in [-10, 10], Y in [-10, 10]
+        // cascade 1 covers X in [-50, 50], Y in [-40, 40]
+        let ortho_xy = [
+            Some((Vec3A::new(0.1, 0.0, 0.0), 0.0, Vec3A::new(0.0, 0.1, 0.0), 0.0)),
+            Some((Vec3A::new(0.02, 0.0, 0.0), 0.0, Vec3A::new(0.0, 0.025, 0.0), 0.0)),
+        ];
+        // Active only cascade 0 (cascade 1 held).
+        let env0 = build_active_ortho_envelope(&[0], &ortho_xy).unwrap();
+        assert!(env0.intersects_sphere(Vec3A::new(0.0, 0.0, 100_000.0), 1.0));
+        assert!(env0.intersects_sphere(Vec3A::new(10.5, 0.0, -50_000.0), 1.0));
+        assert!(!env0.intersects_sphere(Vec3A::new(20.0, 0.0, 0.0), 1.0));
+
+        // Both cascades active.
+        let env01 = build_active_ortho_envelope(&[0, 1], &ortho_xy).unwrap();
+        assert!(env01.intersects_sphere(Vec3A::new(20.0, 0.0, 100_000.0), 1.0));
+        assert!(!env01.intersects_sphere(Vec3A::new(60.0, 0.0, 0.0), 1.0));
+    }
+
+    #[test]
+    fn hoisted_orthonormal_culling_matches_frustum_intersects_obb_and_hull() {
+        use bevy_math::{Affine3A, EulerRot, Mat4, Quat, Vec2, Vec3, Vec4};
+        use bevy_shape::ViewFrustum;
+
+        // Deterministic xorshift64* PRNG (zero extra dev-dependencies).
+        let mut state = 0x5EED_CAFE_1234_5678u64;
+        let mut next_f32 = || -> f32 {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            let v = state.wrapping_mul(0x2545_F491_4F6C_DD1D);
+            ((v >> 40) as f32) / ((1u32 << 24) as f32)
+        };
+
+        // Tilted sun rotation shared across 4 reverse-Z orthographic cascades.
+        let sun_rot = Quat::from_euler(EulerRot::YXZ, 0.73, -0.58, 0.19);
+        let world_from_light = Mat4::from_quat(sun_rot);
+        let light_from_world = world_from_light.transpose();
+        let lx = Vec3A::from(light_from_world.row(0).truncate());
+        let ly = Vec3A::from(light_from_world.row(1).truncate());
+
+        let specs = [
+            (200.0f32, Vec3A::new(10.0, -5.0, 400.0), -200.0f32),
+            (800.0f32, Vec3A::new(-30.0, 20.0, 800.0), -600.0f32),
+            (2500.0f32, Vec3A::new(120.0, -90.0, 1600.0), -1400.0f32),
+            (8000.0f32, Vec3A::new(-250.0, 180.0, 3200.0), -2800.0f32),
+        ];
+        let mut frusta = Vec::new();
+        let mut hulls = Vec::new();
+        for &(diameter, near_center, min_z) in &specs {
+            let cascade_from_world = Mat4::from_cols(
+                light_from_world.x_axis,
+                light_from_world.y_axis,
+                light_from_world.z_axis,
+                (-near_center).extend(1.0),
+            );
+            let r = (near_center.z - min_z).recip();
+            let clip_from_cascade = Mat4::from_cols(
+                Vec4::new(2.0 / diameter, 0.0, 0.0, 0.0),
+                Vec4::new(0.0, 2.0 / diameter, 0.0, 0.0),
+                Vec4::new(0.0, 0.0, r, 0.0),
+                Vec4::new(0.0, 0.0, 1.0, 1.0),
+            );
+            let clip_from_world = clip_from_cascade * cascade_from_world;
+            frusta.push(Frustum(ViewFrustum::from_clip_from_world(&clip_from_world)));
+            let half = 0.4 * diameter;
+            let edges = vec![
+                (Vec2::X, Vec2::X, near_center.x + half),
+                (-Vec2::X, Vec2::X, -near_center.x + half),
+                (Vec2::Y, Vec2::Y, near_center.y + half),
+                (-Vec2::Y, Vec2::Y, -near_center.y + half),
+            ];
+            hulls.push(Some(NvfDirLightSliceHull {
+                lx,
+                ly,
+                margin: 2.0,
+                edges,
+            }));
+        }
+
+        let active = [0usize, 1, 2, 3];
+        let basis = build_active_ortho_basis(&active, &frusta, Some(&hulls)).unwrap();
+        assert!(basis.hull_aligned[..4].iter().all(|&a| a));
+
+        // Perspective frustum must reject fast path and return None.
+        let persp = Frustum(ViewFrustum::from_clip_from_world(
+            &Mat4::perspective_infinite_reverse_rh(1.0, 16.0 / 9.0, 0.1),
+        ));
+        assert!(build_active_ortho_basis(&[0], &[persp], None).is_none());
+
+        // Compare hoisted orthonormal path vs reference `intersects_obb` + unhoisted hull across 1,000 random oriented AABBs.
+        for _ in 0..1_000 {
+            let pos = Vec3::new(
+                (next_f32() - 0.5) * 12_000.0,
+                (next_f32() - 0.5) * 12_000.0,
+                (next_f32() - 0.5) * 12_000.0,
+            );
+            let rot = Quat::from_euler(
+                EulerRot::XYZ,
+                next_f32() * core::f32::consts::TAU,
+                next_f32() * core::f32::consts::TAU,
+                next_f32() * core::f32::consts::TAU,
+            );
+            let scale = Vec3::new(
+                0.25 + next_f32() * 4.0,
+                0.25 + next_f32() * 4.0,
+                0.25 + next_f32() * 4.0,
+            );
+            let affine = Affine3A::from_scale_rotation_translation(scale, rot, pos);
+            let aabb = Aabb {
+                center: Vec3A::new(
+                    (next_f32() - 0.5) * 20.0,
+                    (next_f32() - 0.5) * 20.0,
+                    (next_f32() - 0.5) * 20.0,
+                ),
+                half_extents: Vec3A::new(
+                    0.5 + next_f32() * 80.0,
+                    0.5 + next_f32() * 80.0,
+                    0.5 + next_f32() * 80.0,
+                ),
+            };
+            let ax = affine.matrix3.x_axis;
+            let ay = affine.matrix3.y_axis;
+            let az = affine.matrix3.z_axis;
+            let scale_sq = ax
+                .length_squared()
+                .max(ay.length_squared())
+                .max(az.length_squared());
+            let radius_sq = aabb.half_extents.length_squared() * scale_sq;
+            let world_c = affine.transform_point3a(aabb.center);
+
+            let px = basis.lx.dot(world_c);
+            let py = basis.ly.dot(world_c);
+            let pz = basis.lz.dot(world_c);
+            let rx = aabb.relative_radius(&basis.lx, &affine.matrix3);
+            let ry = aabb.relative_radius(&basis.ly, &affine.matrix3);
+            let rz = aabb.relative_radius(&basis.lz, &affine.matrix3);
+            let in_union = basis.intersects_union_sphere(px, py, radius_sq);
+
+            for &c in &active {
+                let ref_frustum = frusta[c].intersects_obb(&aabb, &affine, false, true);
+                let hull = hulls[c].as_ref().unwrap();
+                let ref_hull = {
+                    let centre = Vec2::new(hull.lx.dot(world_c), hull.ly.dot(world_c));
+                    let reach = Vec2::new(
+                        aabb.relative_radius(&hull.lx, &affine.matrix3) + hull.margin,
+                        aabb.relative_radius(&hull.ly, &affine.matrix3) + hull.margin,
+                    );
+                    hull.edges
+                        .iter()
+                        .all(|&(n, n_abs, limit)| n.dot(centre) - n_abs.dot(reach) <= limit)
+                };
+                let expected = ref_frustum && ref_hull;
+
+                let actual = if !in_union {
+                    false
+                } else if !basis.intersects_cascade(c, px, py, pz, rx, ry, rz) {
+                    false
+                } else {
+                    let centre = Vec2::new(px, py);
+                    let reach = Vec2::new(rx + hull.margin, ry + hull.margin);
+                    hull.edges
+                        .iter()
+                        .all(|&(n, n_abs, limit)| n.dot(centre) - n_abs.dot(reach) <= limit)
+                };
+                assert_eq!(actual, expected, "mismatch on cascade {c} for pos={pos:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn held_cascade_bitset_deduplicates_and_resets_sparsely() {
+        let mut words = Vec::new();
+        let mut touched = Vec::new();
+        let e1 = Entity::from_raw_u32(1).unwrap();
+        let e2 = Entity::from_raw_u32(65).unwrap();
+        let e3 = Entity::from_raw_u32(1024).unwrap();
+
+        assert!(mark_seen_entity(&mut words, &mut touched, e1));
+        assert!(!mark_seen_entity(&mut words, &mut touched, e1));
+        assert!(mark_seen_entity(&mut words, &mut touched, e2));
+        assert!(mark_seen_entity(&mut words, &mut touched, e3));
+        assert!(!mark_seen_entity(&mut words, &mut touched, e2));
+        assert_eq!(touched.len(), 3);
+
+        for word_idx in touched.drain(..) {
+            words[word_idx as usize] = 0;
+        }
+        assert!(words.iter().all(|&w| w == 0));
+        assert!(mark_seen_entity(&mut words, &mut touched, e1));
+        assert!(mark_seen_entity(&mut words, &mut touched, e3));
+    }
+
+    #[test]
+    fn sphere_pre_reject_matches_frustum_and_light_sphere_intersects_obb() {
+        use bevy_math::{EulerRot, Mat4, Quat, Vec3};
+
+        let light_pos = Vec3::new(12.0, 4.0, -7.0);
+        let light_range = 35.0;
+        let light_sphere = Sphere {
+            center: Vec3A::from(light_pos),
+            radius: light_range,
+        };
+        let proj = Mat4::perspective_infinite_reverse_rh(core::f32::consts::FRAC_PI_2, 1.0, 0.1);
+        let view = Mat4::look_at_rh(light_pos, light_pos + Vec3::NEG_Z, Vec3::Y);
+        let frustum = Frustum::from_clip_from_world(&(proj * view));
+
+        let mut seed = 0x517cc1b727220a95u64;
+        let mut next_f32 = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 40) as f32) / ((1u32 << 24) as f32)
+        };
+
+        for _ in 0..1000 {
+            let pos = light_pos
+                + Vec3::new(
+                    (next_f32() - 0.5) * 140.0,
+                    (next_f32() - 0.5) * 140.0,
+                    (next_f32() - 0.5) * 140.0,
+                );
+            let rot = Quat::from_euler(
+                EulerRot::XYZ,
+                next_f32() * core::f32::consts::TAU,
+                next_f32() * core::f32::consts::TAU,
+                next_f32() * core::f32::consts::TAU,
+            );
+            let scale = Vec3::new(
+                0.2 + next_f32() * 3.0,
+                0.2 + next_f32() * 3.0,
+                0.2 + next_f32() * 3.0,
+            );
+            let affine = Affine3A::from_scale_rotation_translation(scale, rot, pos);
+            let aabb = Aabb {
+                center: Vec3A::new(
+                    (next_f32() - 0.5) * 4.0,
+                    (next_f32() - 0.5) * 4.0,
+                    (next_f32() - 0.5) * 4.0,
+                ),
+                half_extents: Vec3A::new(
+                    0.1 + next_f32() * 12.0,
+                    0.1 + next_f32() * 12.0,
+                    0.1 + next_f32() * 12.0,
+                ),
+            };
+            let (world_center, world_radius) = world_bounding_sphere(&aabb, &affine);
+            let max_dist = light_sphere.radius + world_radius;
+            let sphere_pass = (world_center - light_sphere.center).length_squared()
+                <= max_dist * max_dist
+                && light_sphere.intersects_obb(&aabb, &affine);
+            let ref_sphere = light_sphere.intersects_obb(&aabb, &affine);
+            assert_eq!(sphere_pass, ref_sphere);
+
+            let actual = frustum_intersects_obb_with_sphere(
+                &frustum,
+                &aabb,
+                &affine,
+                world_center,
+                world_radius,
+            );
+            let expected = frustum.intersects_obb(&aabb, &affine, true, true);
+            assert_eq!(actual, expected);
+        }
+    }
 }

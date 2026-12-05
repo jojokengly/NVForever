@@ -40,6 +40,9 @@ struct MediumTrace {
 @group(0) @binding(2) var noise_base: texture_3d<f32>;
 @group(0) @binding(3) var noise_sampler: sampler;
 @group(0) @binding(4) var noise_erosion: texture_3d<f32>;
+// Main-view Hi-Z min-depth pyramid (Reverse-Z, 0.0 = sky, 1x1 zero fallback when absent).
+// Referenced only by `medium_trace_tiles_refined`; group 1 keeps group 0 free for light-volume bindings.
+@group(1) @binding(0) var depth_pyramid: texture_2d<f32>;
 
 struct TraceOutput {
     @location(0) light: vec4<f32>,
@@ -48,6 +51,9 @@ struct TraceOutput {
 
 // A transmittance from this up stores as one in a half float (1 - 2^-12 rounds to 1).
 const F16_ONE_FROM: f32 = 0.99975586;
+// Sentinel hit_distance written when every pixel in the dilated 3x3-tile footprint + upsample
+// border is occluded by opaque geometry (`min_d > 1e-5` in Reverse-Z).
+const OCCLUDED_DISTANCE: f32 = -2.0;
 
 // A ray's outputs, an empty one canonical where it is written: a transmittance that will store
 // as one is written as (0, 0, 0, 1) with the empty distance, so no light stays in a texel that
@@ -163,6 +169,29 @@ fn medium_trace_tiles_refined(in: FullscreenVertexOutput) -> TraceOutput {
     let size = vec2<u32>(max(medium.grid.xy, vec2<f32>(1.0)));
     let phase = u32(medium.tiles.x);
     let side = clamp(u32(medium.tiles.z), 1u, 3u);
+    let pyr_base = textureDimensions(depth_pyramid, 0);
+    if pyr_base.x > 1u {
+        let fsize = max(medium.grid.xy, vec2<f32>(1.0));
+        // Dilate by one full tile on every side (3x3 resolve neighborhood) plus 2 half-res texels
+        // (~4 full-res pixels) to cover bilinear upsample and 4x MSAA silhouette edges.
+        let margin = f32(side) + 2.0;
+        let uv_min = clamp((vec2<f32>(tile) * f32(side) - margin) / fsize, vec2<f32>(0.0), vec2<f32>(1.0));
+        let uv_max = clamp((vec2<f32>(tile + vec2<u32>(1u)) * f32(side) + margin) / fsize, vec2<f32>(0.0), vec2<f32>(1.0));
+        let mip = min(4u, textureNumLevels(depth_pyramid) - 1u);
+        let mip_size = vec2<i32>(textureDimensions(depth_pyramid, i32(mip)));
+        let p_min = clamp(vec2<i32>(floor(uv_min * vec2<f32>(mip_size))), vec2<i32>(0), mip_size - vec2<i32>(1));
+        let p_max = clamp(vec2<i32>(floor(uv_max * vec2<f32>(mip_size))), vec2<i32>(0), mip_size - vec2<i32>(1));
+        var min_d = 1.0;
+        for (var py = p_min.y; py <= p_max.y; py++) {
+            for (var px = p_min.x; px <= p_max.x; px++) {
+                min_d = min(min_d, textureLoad(depth_pyramid, vec2<i32>(px, py), i32(mip)).r);
+            }
+        }
+        let sky_cutoff = medium.tiles.w;
+        if sky_cutoff > 0.0 && min_d > sky_cutoff {
+            return TraceOutput(vec4<f32>(0.0, 0.0, 0.0, 1.0), OCCLUDED_DISTANCE);
+        }
+    }
     let texel = side * tile + medium_corner(tile, size, phase, side);
     let ray = MediumRay(medium.origin.xyz, medium_ray_dir(vec2<f32>(texel) + 0.5), 0.0, medium.grid.w, medium.origin.w);
     var s: MediumSample;
@@ -173,4 +202,22 @@ fn medium_trace_tiles_refined(in: FullscreenVertexOutput) -> TraceOutput {
         s = vc_trace_refined(ray, medium_offset(texel, phase, u32(medium.tiles.y), side * side), noise_base, noise_sampler, noise_erosion, volume);
     }
     return medium_output(s);
+}
+
+// Single-target mirror trace entry (medium/reflection.rs): preserves the exact reference trace
+// and canonical colour output without allocating or writing the unused R32Float distance target.
+@fragment
+fn medium_trace_mirror(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
+    let dir = medium_ray_dir(in.position.xy);
+    var start = 0.0;
+    if medium.tiles.w > 0.0 {
+        if dir.y <= 0.0 {
+            return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+        }
+        start = medium.tiles.w / dir.y;
+    }
+    let ray = MediumRay(medium.origin.xyz, dir, start, medium.grid.w, medium.origin.w);
+    let dither = vc_dither(in.position.xy, u32(medium.grid.z), volume.flags.y > 0.5);
+    let sample = vc_trace_refined(ray, dither, noise_base, noise_sampler, noise_erosion, volume);
+    return medium_output(sample).light;
 }

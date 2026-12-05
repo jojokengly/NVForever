@@ -456,7 +456,7 @@ mod tests {
         let pl = &out.player;
         assert_eq!(pl.name.as_deref(), Some("Ranger"));
         assert_eq!((pl.level, pl.xp), (Some(1), 0.0));
-        assert_eq!(pl.perks, BTreeMap::from([(FormId(1), 1)]));
+        assert_eq!(*pl.perks, BTreeMap::from([(FormId(1), 1)]));
         assert_eq!(pl.tag_skills, BTreeSet::from([GUNS, SNEAK, SURVIVAL]));
         assert!(pl.skill_points.is_empty());
         assert!(pl.notes.contains(&FormId(2)));

@@ -178,11 +178,17 @@ impl World<'_> {
     /// Effective encounter zone governing reference `r`: its own zone ([`World::ref_own_zone`]),
     /// else its placed cell's effective zone ([`World::cell_zone_of`]).
     pub fn zone_of(&self, r: FormId) -> Option<FormId> {
-        if let Some(z) = self.ref_own_zone(r) {
-            return Some(z);
+        let own = self.zone_session.ref_zones.get(&r);
+        if let Some(&Some(zone)) = own {
+            return Some(zone);
         }
-        let cell = self.placed.get(r)?.cell?;
-        self.cell_zone_of(cell)
+        let placed = self.placed.get(r)?;
+        if own.is_none() {
+            if let Some(zone) = placed.encounter_zone {
+                return Some(zone);
+            }
+        }
+        self.cell_zone_of(placed.cell?)
     }
 
     /// The player (at `player_level`) enters `zone`: it gets its level now if it has none,
@@ -310,6 +316,93 @@ impl World<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn effective_ref_zone_uses_authored_cell_and_honors_explicit_clears() {
+        let [id, no_cell, missing, cell, moved_cell, space, own, override_zone, cell_zone, world_zone] =
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map(FormId);
+        let mut refs = crate::RefTable::default();
+        let placed = crate::refs::PlacedRef {
+            id,
+            sig: *b"REFR",
+            edid: None,
+            base: FormId(0x100),
+            cell: Some(cell),
+            stored_in: None,
+            plugin: 0,
+            flags: 0,
+            in_persistent_group: false,
+            pos: [0.0; 3],
+            rot: [0.0; 3],
+            scale: None,
+            count: None,
+            ammo: None,
+            health: None,
+            owner: None,
+            lock: None,
+            teleport: None,
+            enable_parent: None,
+            linked: None,
+            patrol_idle: None,
+            patrol_topic: None,
+            merchant_container: None,
+            marker_reputation: None,
+            open_by_default: false,
+            primitive: None,
+            activate_parents: Vec::new(),
+            parent_activate_only: false,
+            prompt: None,
+            radiation: None,
+            radius: None,
+            encounter_zone: Some(own),
+            level_modifier: None,
+            map_marker: None,
+            radio: None,
+        };
+        refs.refs.insert(
+            no_cell,
+            crate::refs::PlacedRef {
+                id: no_cell,
+                cell: None,
+                ..placed.clone()
+            },
+        );
+        refs.refs.insert(id, placed);
+        refs.cell_world.insert(cell, space);
+        refs.world_zones.insert(space, world_zone);
+        let forms = crate::FormStore::default();
+        let mut world = World::new(&forms, &refs, crate::SimConfig::default());
+        let check = |world: &World, r, expected| {
+            let old = world
+                .ref_own_zone(r)
+                .or_else(|| world.cell_zone_of(world.placed.get(r)?.cell?));
+            assert_eq!(world.zone_of(r), old);
+            assert_eq!(world.zone_of(r), expected);
+        };
+
+        check(&world, id, Some(own));
+        check(&world, no_cell, Some(own));
+        check(&world, missing, None);
+        world.set_ref_zone(missing, Some(override_zone));
+        check(&world, missing, Some(override_zone));
+        world.set_ref_zone(id, Some(override_zone));
+        check(&world, id, Some(override_zone));
+        world.set_ref_zone(no_cell, None);
+        check(&world, no_cell, None);
+
+        world.set_ref_zone(id, None);
+        check(&world, id, Some(world_zone));
+        world.set_world_zone(space, Some(override_zone));
+        check(&world, id, Some(override_zone));
+        world.set_cell_zone(cell, Some(cell_zone));
+        world.set_cell_zone(moved_cell, Some(override_zone));
+        world
+            .set_actor_pose(id, Some(moved_cell), [1.0; 3], 0.0)
+            .unwrap();
+        check(&world, id, Some(cell_zone));
+        world.set_cell_zone(cell, None);
+        check(&world, id, None);
+    }
 
     #[test]
     fn level_modifiers_follow_the_settings() {

@@ -278,8 +278,9 @@ impl Plugin for PostPlugin {
 #[derive(Resource)]
 pub(crate) struct PostPipelines {
     /// One texture, sampler, uniform (bright, blurs); and with the glow (composite).
-    single: BindGroupLayoutDescriptor,
+    single_resolved: BindGroupLayout,
     composite_layout: BindGroupLayoutDescriptor,
+    composite_resolved: BindGroupLayout,
     sampler: Sampler,
     base: RenderPipelineDescriptor,
     /// bright, blur_across, blur_down (all into GLOW_FORMAT).
@@ -340,7 +341,9 @@ fn init_pipelines(mut commands: Commands, device: Res<RenderDevice>, assets: Res
     };
     let glow = queue(["bright", "blur_across", "blur_down"]);
     let glow_hdr = queue(["bright_hdr", "blur_across_fine", "blur_down_fine"]);
-    commands.insert_resource(PostPipelines { single, composite_layout, sampler, base, glow, glow_hdr, composite: HashMap::default() });
+    let single_resolved = cache.get_bind_group_layout(&single);
+    let composite_resolved = cache.get_bind_group_layout(&composite_layout);
+    commands.insert_resource(PostPipelines { single_resolved, composite_layout, composite_resolved, sampler, base, glow, glow_hdr, composite: HashMap::default() });
 }
 
 fn prepare<C: Component>(
@@ -449,7 +452,7 @@ fn glow_and_composite<C>(
     let ids = if hdr { &pipelines.glow_hdr } else { &pipelines.glow };
     let glow: Option<Vec<_>> = ids.iter().map(|id| cache.get_render_pipeline(*id)).collect();
     let Some(glow) = glow else { return };
-    let single: BindGroupLayout = cache.get_bind_group_layout(&pipelines.single);
+    let single = &pipelines.single_resolved;
     // GPU time of the pass (recorded with --log-frame-times, graphics.rs).
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
@@ -457,21 +460,21 @@ fn glow_and_composite<C>(
     let post = target.post_process_write();
     if bloom {
         let bright = PostBindGroupCache::get_or_insert(&mut bg_cache.single, (post.source.id(), buf_id), || {
-            device.create_bind_group("post_bright", &single, &BindGroupEntries::sequential((post.source, &pipelines.sampler, binding.clone())))
+            device.create_bind_group("post_bright", single, &BindGroupEntries::sequential((post.source, &pipelines.sampler, binding.clone())))
         });
         draw(ctx, "post_bright_pass", &pv.a.default_view, glow[0], &bright, offset);
         let across = PostBindGroupCache::get_or_insert(&mut bg_cache.single, (pv.a.default_view.id(), buf_id), || {
-            device.create_bind_group("post_across", &single, &BindGroupEntries::sequential((&pv.a.default_view, &pipelines.sampler, binding.clone())))
+            device.create_bind_group("post_across", single, &BindGroupEntries::sequential((&pv.a.default_view, &pipelines.sampler, binding.clone())))
         });
         draw(ctx, "post_blur_across_pass", &pv.b.default_view, glow[1], &across, offset);
         let down = PostBindGroupCache::get_or_insert(&mut bg_cache.single, (pv.b.default_view.id(), buf_id), || {
-            device.create_bind_group("post_down", &single, &BindGroupEntries::sequential((&pv.b.default_view, &pipelines.sampler, binding.clone())))
+            device.create_bind_group("post_down", single, &BindGroupEntries::sequential((&pv.b.default_view, &pipelines.sampler, binding.clone())))
         });
         draw(ctx, "post_blur_down_pass", &pv.a.default_view, glow[2], &down, offset);
     }
-    let layout = cache.get_bind_group_layout(&pipelines.composite_layout);
+    let layout = &pipelines.composite_resolved;
     let bind_group = PostBindGroupCache::get_or_insert(&mut bg_cache.composite, (post.source.id(), pv.a.default_view.id(), buf_id), || {
-        device.create_bind_group("post_composite", &layout, &BindGroupEntries::sequential((post.source, &pipelines.sampler, binding, &pv.a.default_view)))
+        device.create_bind_group("post_composite", layout, &BindGroupEntries::sequential((post.source, &pipelines.sampler, binding, &pv.a.default_view)))
     });
     draw(ctx, "post_composite_pass", post.destination, composite, &bind_group, offset);
     span.end(ctx.command_encoder());

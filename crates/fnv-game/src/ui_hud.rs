@@ -2,6 +2,7 @@
 
 use crate::game::Game;
 use fnv_ui::{Ui, Value};
+use std::collections::HashMap;
 
 mod copies;
 mod timelines;
@@ -221,6 +222,7 @@ pub struct Pending {
     /// The text widths' measure, `None` when the frame would have written no widths (no
     /// game fonts) [design].
     pub widths: Option<Measure>,
+    candidates: Option<std::sync::Arc<WidthCandidates>>,
 }
 
 /// Keeps this frame's writes for [`flush`] instead of making them, for a frame where
@@ -229,7 +231,17 @@ pub struct Pending {
 /// of #902]. The widths are kept as their measure: they are measured from the strings
 /// [`write`] puts in the tree, which are not there yet.
 pub fn defer(game: &mut Game, shown: Shown, texts: Texts, widths: Option<Measure>) {
-    game.ui_hud_pending = Some(Box::new(Pending { shown, texts, widths }));
+    defer_with_candidates(game, shown, texts, widths, None);
+}
+
+pub fn defer_with_candidates(
+    game: &mut Game,
+    shown: Shown,
+    texts: Texts,
+    widths: Option<Measure>,
+    candidates: Option<std::sync::Arc<WidthCandidates>>,
+) {
+    game.ui_hud_pending = Some(Box::new(Pending { shown, texts, widths, candidates }));
 }
 
 /// Makes the writes [`defer`] kept, before a UI function reads or changes the HUD, in a
@@ -237,10 +249,16 @@ pub fn defer(game: &mut Game, shown: Shown, texts: Texts, widths: Option<Measure
 /// this frame's values as it would had they been written [design].
 pub fn flush(game: &mut Game) {
     if let Some(pending) = game.ui_hud_pending.take() {
-        let Pending { shown, texts, widths } = *pending;
+        let Pending { shown, texts, widths, candidates } = *pending;
         write(&mut game.ui_tree, shown, &texts);
         if let Some(measure) = widths {
-            write_text_widths(&mut game.ui_tree, &*measure);
+            let ui = &mut game.ui_tree;
+            if let Some(candidates) = candidates.filter(|c| c.matches(ui)) {
+                let tiles = candidates.measured(ui).collect();
+                write_widths_of(ui, tiles, &*measure);
+            } else {
+                write_text_widths(ui, &*measure);
+            }
         }
     }
 }
@@ -252,19 +270,87 @@ pub fn flush(game: &mut Game) {
 /// 50 wide, then 49 ("+0", "+9", §14.2)].
 pub const MEASURED_TEXTS: [&str; 3] = ["SneakMeter/sneak_nif", "Info/justify_center_hotrect/button_text", "RadiationMeter/radiation_text_value"];
 
-/// [design] File texts with captured measurements plus the code-made prompt/enemy
-/// texts and XP readouts (hud.md §14.8). Only engine-owned copies are added here.
-pub fn measured_texts(ui: &Ui) -> Vec<fnv_ui::TileId> {
-    let mut tiles: Vec<_> = MEASURED_TEXTS.iter().filter_map(|p| ui.find_tile(&format!("HUDMainMenu/{p}"))).collect();
+/// Text tile IDs for one HUD root topology. Selection still consults live traits because
+/// scripts can assign or remove a width or template marker.
+pub struct WidthCandidates {
+    instance: u64,
+    key: Option<(fnv_ui::TileId, u64)>,
+    measured: Vec<(fnv_ui::TileId, bool)>,
+    texts: Vec<fnv_ui::TileId>,
+    text_order: HashMap<fnv_ui::TileId, usize>,
+}
+
+impl WidthCandidates {
+    pub fn new(ui: &Ui) -> Self {
+        let measured = predefined_candidates(ui);
+        let key = hud_width_topology(ui);
+        let mut texts = Vec::new();
+        let mut stack: Vec<_> = key.map(|(root, _)| root).into_iter().collect();
+        while let Some(id) = stack.pop() {
+            let tile = ui.tile(id);
+            stack.extend(tile.children.iter().copied());
+            if tile.kind == "text" {
+                texts.push(id);
+            }
+        }
+        let text_order = texts.iter().copied().enumerate().map(|(order, id)| (id, order)).collect();
+        Self { instance: ui.instance_id(), key, measured, texts, text_order }
+    }
+
+    pub fn matches(&self, ui: &Ui) -> bool {
+        self.instance == ui.instance_id() && self.key == hud_width_topology(ui)
+    }
+
+    pub fn text_order(&self, tile: fnv_ui::TileId) -> Option<usize> {
+        self.text_order.get(&tile).copied()
+    }
+
+    pub fn topology_key(&self) -> Option<(fnv_ui::TileId, u64)> {
+        self.key
+    }
+
+    pub fn measured<'a>(&'a self, ui: &'a Ui) -> impl Iterator<Item = fnv_ui::TileId> + 'a {
+        eligible_predefined(ui, &self.measured)
+    }
+
+    /// Include currently ineligible templates so a marker write can admit them.
+    pub fn watched_tiles(&self) -> impl Iterator<Item = fnv_ui::TileId> + '_ {
+        self.measured.iter().map(|&(id, _)| id).chain(self.texts.iter().copied())
+    }
+
+    pub fn texts(&self) -> &[fnv_ui::TileId] {
+        &self.texts
+    }
+}
+
+/// The HUD's identity and its own structure, independent of other menus.
+fn hud_width_topology(ui: &Ui) -> Option<(fnv_ui::TileId, u64)> {
+    ui.find_tile("HUDMainMenu").map(|root| (root, ui.root_topology(root)))
+}
+
+fn predefined_candidates(ui: &Ui) -> Vec<(fnv_ui::TileId, bool)> {
+    let mut tiles: Vec<_> = MEASURED_TEXTS.iter()
+        .filter_map(|p| ui.find_tile(&format!("HUDMainMenu/{p}")).map(|id| (id, false)))
+        .collect();
     for piece in ["Info", "EnemyHealth", "XPMeter"] {
         if let Some(root) = ui.find_tile(&format!("HUDMainMenu/{piece}")) {
-            tiles.extend(ui.tile(root).children.iter().copied().filter(|id| {
-                let tile = ui.tile(*id);
-                tile.kind == "text" && (piece == "XPMeter" || tile.get("_NVFHudTemplate").is_some())
-            }));
+            tiles.extend(ui.tile(root).children.iter().copied()
+                .filter(|&id| ui.tile(id).kind == "text")
+                .map(|id| (id, piece != "XPMeter")));
         }
     }
     tiles
+}
+
+fn eligible_predefined<'a>(ui: &'a Ui, candidates: &'a [(fnv_ui::TileId, bool)]) -> impl Iterator<Item = fnv_ui::TileId> + 'a {
+    candidates.iter().filter_map(|&(id, requires_marker)| {
+        (!requires_marker || ui.tile(id).get("_NVFHudTemplate").is_some()).then_some(id)
+    })
+}
+
+/// File texts with captured measurements, the code-made prompt/enemy texts and XP readouts.
+pub fn measured_texts(ui: &Ui) -> Vec<fnv_ui::TileId> {
+    eligible_predefined(ui, &predefined_candidates(ui)).collect()
 }
 
 /// Keeps a width-measured tile in the candidate list. The renderer uses the
@@ -278,30 +364,26 @@ pub const MEASURED_MARK: &str = "_NVFMeasured";
 /// and trait ownership. The original measures every text
 /// tile [hypothesis, menu-xml.md §3.1.2]; the vanilla pieces keep their own path (#4493).
 pub fn unmeasured_texts(ui: &Ui) -> Vec<fnv_ui::TileId> {
-    let Some(root) = ui.find_tile("HUDMainMenu") else { return Vec::new() };
-    let known = measured_texts(ui);
-    let mut out = Vec::new();
-    let mut stack = vec![root];
-    while let Some(id) = stack.pop() {
+    let candidates = WidthCandidates::new(ui);
+    let known: Vec<_> = candidates.measured(ui).collect();
+    candidates.texts.iter().copied().filter(|&id| {
         let tile = ui.tile(id);
-        stack.extend(tile.children.iter().copied());
-        if tile.kind != "text" || known.contains(&id) {
-            continue;
-        }
-        if tile.get("width").is_none() || tile.get(MEASURED_MARK).is_some()
-            || matches!(tile.origin, fnv_ui::Origin::Injected | fnv_ui::Origin::Template)
-        {
-            out.push(id);
-        }
-    }
-    out
+        !known.contains(&id)
+            && (tile.get("width").is_none()
+                || tile.get(MEASURED_MARK).is_some()
+                || matches!(tile.origin, fnv_ui::Origin::Injected | fnv_ui::Origin::Template))
+    }).collect()
 }
 
 /// [design] Write measured text widths after [`write`], before scripts. `measure`
 /// takes font number (0 when absent) and string, returning interface units. A missing
 /// string keeps its old width [observed: hud.md §14.1, before the first sneak].
 pub fn write_text_widths(ui: &mut Ui, measure: &dyn Fn(f64, &str) -> f64) {
-    for tile in measured_texts(ui) {
+    write_widths_of(ui, measured_texts(ui), measure);
+}
+
+fn write_widths_of(ui: &mut Ui, tiles: Vec<fnv_ui::TileId>, measure: &dyn Fn(f64, &str) -> f64) {
+    for tile in tiles {
         let t = ui.tile(tile);
         let Some(string) = t.get("string").map(Value::text) else { continue };
         let font = t.get("font").map_or(0.0, Value::num);

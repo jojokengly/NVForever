@@ -403,16 +403,116 @@ fn temporary_scene_models_resolve_overrides_and_inherited_paths_consistently() {
 }
 
 #[test]
-fn pending_spawn_keeps_dropped_sync_cache_open_until_model_loads() {
-    let key_before_spawn = DroppedSyncKey { epoch: 1, non_actor_gen: 7, cell_count: 1, cell_sig: 0x1234, drawn_len: 0 };
-    // Model still loading or missing during spawn: cache must stay None so the next frame retries.
-    let last_sync = next_sync_key(true, key_before_spawn);
-    assert_eq!(last_sync, None);
-    assert_ne!(last_sync, Some(key_before_spawn));
+fn changed_ids_match_full_plans_through_streaming_and_retries() {
+    let ix = index();
+    let base = FormId(0x100);
+    let mut forms = FormStore::default();
+    forms.sigs.insert(base, *b"MISC");
+    let refs = RefTable::default();
+    let mut world = World::new(&forms, &refs, SimConfig::default());
+    let a = world.place(base, Some(FormId(CELL_INT)), [1.0, 2.0, 3.0], [0.0; 3], 1).unwrap().0;
+    let b = world.place(base, Some(FormId(CELL_INT)), [4.0, 5.0, 6.0], [0.0; 3], 1).unwrap().0;
+    let c = world.place(base, Some(FormId(CELL_00)), [7.0, 8.0, 9.0], [0.0; 3], 1).unwrap().0;
+    let int = RenderCell::Interior(CELL_INT);
+    let ext = RenderCell::Exterior { world: WORLD, x: 0, y: 0 };
+    let mut ecs = bevy::prelude::World::new();
+    let int_parent = ecs.spawn_empty().id();
+    let ext_parent = ecs.spawn_empty().id();
+    let replacement = ecs.spawn_empty().id();
+    let interior = (int, (int_parent, Vec3::ZERO));
+    let exterior = (ext, (ext_parent, Vec3::ZERO));
+    let replaced = (int, (replacement, Vec3::ZERO));
+    let mut sync = DroppedSync::default();
+    let mut drawn = BTreeMap::<u32, DrawnRef>::new();
 
-    // Once the model becomes available and spawns (drawn_len increments, pending_spawn = false),
-    // the key is recorded and subsequent unchanged frames hit the cache.
-    let key_after_spawn = DroppedSyncKey { drawn_len: 1, ..key_before_spawn };
-    let cached = next_sync_key(false, key_after_spawn);
-    assert_eq!(cached, Some(key_after_spawn));
+    let mut frame = |world: &World<'_>, cells: &[(RenderCell, (Entity, Vec3))], missing: Option<u32>, retry: Option<u32>, delta: bool| {
+        let root_live = |entity| missing.is_none_or(|id| drawn.get(&id).is_none_or(|r| r.root != entity));
+        let loaded: LoadedCells = cells.iter().copied().collect();
+        let wanted = Placed::wanted(&ix, world.non_actor_created());
+        let stale = drawn.iter().filter_map(|(&id, r)| {
+            (!root_live(r.root) || loaded.get(&r.at.cell).is_none_or(|(e, _)| *e != r.cell_entity)).then_some(id)
+        }).collect::<Vec<_>>();
+        let was = drawn.iter().filter(|(id, _)| !stale.contains(id)).map(|(&id, r)| (id, r.at)).collect();
+        let full = plan(&wanted, &was, |c| loaded.contains_key(&c));
+
+        sync.affected.clear();
+        assert_eq!(sync.refresh_wanted(world, &ix), delta);
+        if !delta {
+            sync.affected.extend(drawn.keys().copied());
+        }
+        if let Some(id) = missing {
+            sync.affected.insert(id); // The system receives this via RemovedComponents.
+        }
+        sync.refresh_cells(cells.iter().copied());
+        sync.affected.append(&mut sync.pending);
+        let (stale_actual, actual) = sync.plan_changes(&drawn, root_live);
+        assert_eq!(sync.wanted, wanted);
+        assert_eq!(stale_actual, stale);
+        assert_eq!(actual, full);
+
+        for id in stale_actual.into_iter().chain(actual.despawn.iter().copied()) {
+            drawn.remove(&id);
+        }
+        for id in &actual.moved {
+            drawn.get_mut(id).unwrap().at = wanted[id];
+        }
+        for &id in &actual.spawn {
+            if Some(id) == retry {
+                sync.pending.insert(id);
+            } else {
+                let at = wanted[&id];
+                let root = ecs.spawn_empty().id();
+                drawn.insert(id, DrawnRef { root, cell_entity: loaded[&at.cell].0, at });
+            }
+        }
+        sync.finish_cells();
+        (actual, sync.changes.len())
+    };
+
+    let (p, _) = frame(&world, &[interior], None, Some(b), false);
+    assert_eq!(p.spawn, [a, b]);
+    let (p, visits) = frame(&world, &[interior], None, None, true);
+    assert_eq!(p.spawn, [b]);
+    assert_eq!(visits, 0);
+
+    world.get(FormId(c)).unwrap().pos[2] += 10.0;
+    let (p, visits) = frame(&world, &[interior], None, None, true);
+    assert_eq!(p, Plan::default());
+    assert_eq!(visits, 1, "an offscreen write reconciles only that reference");
+    assert_eq!(frame(&world, &[interior, exterior], None, None, true).0.spawn, [c]);
+
+    world.set_enabled(FormId(b), false).unwrap();
+    world.get(FormId(c)).unwrap().cell = Some(FormId(CELL_INT));
+    world.get(FormId(a)).unwrap().pos[2] += 5.0;
+    let (p, _) = frame(&world, &[interior, exterior], None, None, true);
+    assert_eq!(p.despawn, [b, c]);
+    assert_eq!(p.moved, [a]);
+    assert_eq!(p.spawn, [c]);
+
+    // The last duplicate wins, then an externally removed root retries just that ID.
+    assert_eq!(frame(&world, &[exterior, interior, replaced], None, None, true).0.spawn, [a, c]);
+    assert_eq!(frame(&world, &[replaced], Some(a), None, true).0.spawn, [a]);
+
+    world.set_deleted(FormId(c), true).unwrap();
+    let restored = World::restore(&forms, &refs, &world.snapshot()).unwrap();
+    assert_eq!(frame(&restored, &[replaced], None, None, false).0.despawn, [c]);
+}
+
+
+#[test]
+fn cell_origin_changes_rebase_existing_roots_without_respawning() {
+    let mut ecs = bevy::prelude::World::new();
+    let parent = ecs.spawn_empty().id();
+    let root = ecs.spawn_empty().id();
+    let cell = RenderCell::Interior(CELL_INT);
+    let at = Placed { cell, pos: [25.0, 0.0, 3.0], rot: [0.0; 3] };
+    let mut sync = DroppedSync::default();
+    sync.update_wanted(DROPPED, Some(at));
+    sync.loaded.insert(cell, (parent, Vec3::ZERO));
+    sync.affected.clear();
+    sync.refresh_cells([(cell, (parent, Vec3::new(8.0, 0.0, 0.0)))].into_iter());
+    let drawn = BTreeMap::from([(DROPPED, DrawnRef { root, cell_entity: parent, at })]);
+    let (stale, p) = sync.plan_changes(&drawn, |_| true);
+    assert!(stale.is_empty());
+    assert_eq!(p, Plan { moved: vec![DROPPED], ..Default::default() });
 }

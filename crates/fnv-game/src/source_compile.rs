@@ -269,7 +269,7 @@ pub(crate) fn apply(units: &mut [Compiled], recompiled: Recompiled, issues: &mut
                 issues.note("script_compiled_from_source", || key.clone());
                 c.unit.bytes = bytes;
                 c.unit.refs = refs;
-                c.unit.variables = variables;
+                c.replace_variables(variables);
                 c.program = program;
                 c.raw = raw;
                 None
@@ -304,6 +304,57 @@ mod tests {
 
     fn unit(key: &str, names: &[&str]) -> SourceUnit {
         SourceUnit { key: key.into(), plugin: "Mod.esp".into(), error: None, unknown_functions: names.iter().map(|n| n.to_string()).collect(), unknown_enums: Vec::new() }
+    }
+
+    #[test]
+    fn compiled_variable_index_matches_first_declared_type_before_and_after_source_replace() {
+        use fnv_script::unit::{UnitOwner, VarDecl, VarType};
+
+        let declaration = |index, name: &str, ty| VarDecl { index, name: name.into(), ty };
+        let string = VarType::Other("string_var".into());
+        let array = VarType::Other("array_var".into());
+        let vars = vec![
+            declaration(60_000, "text", string.clone()),
+            declaration(3, "items", array.clone()),
+            declaration(60_000, "shadowed", VarType::Int),
+            declaration(65_539, "above_u16", VarType::Int),
+            declaration(1, "num", VarType::FloatOrRef),
+        ];
+        let unit = ScriptUnit {
+            plugin: "Test.esp".into(),
+            owner: UnitOwner::Script { form: 42 },
+            kind: fnv_script::unit::ScriptKind::Object,
+            header: Default::default(),
+            variables: vars,
+            refs: Vec::new(),
+            has_scda: true,
+            bytes: Vec::new(),
+            source: None,
+        };
+        let mut units = [Compiled::new(unit, Program::default(), 0)];
+        let compare = |compiled: &Compiled| {
+            for index in [0, 1, 3, 4, 60_000, u16::MAX] {
+                assert_eq!(compiled.indexed_var_type(index), compiled.var_type(index), "{index}");
+            }
+        };
+        compare(&units[0]);
+        assert_eq!(units[0].indexed_var_type(60_000), Some(&string));
+
+        let replacement = vec![
+            declaration(3, "now_text", string.clone()),
+            declaration(3, "shadowed", array.clone()),
+            declaration(4, "now_array", array),
+        ];
+        let result = Recompiled(vec![Made {
+            at: 0,
+            result: Ok((Vec::new(), Program::default(), 0, Vec::new(), replacement)),
+            unknown_functions: Vec::new(),
+            unknown_enums: Vec::new(),
+        }]);
+        apply(&mut units, result, &mut Issues::default());
+        compare(&units[0]);
+        assert_eq!(units[0].indexed_var_type(3), Some(&string));
+        assert_eq!(units[0].indexed_var_type(60_000), None);
     }
 
     #[test]

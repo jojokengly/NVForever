@@ -10,6 +10,7 @@
 use crate::ir::*;
 use crate::table::FunctionTable;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 mod anh;
@@ -231,6 +232,12 @@ pub trait Host {
     /// GetModIndex, by the function's lower-case name) and read `answer`: for a host
     /// that keeps what the load order's scripts look for.
     fn plugin_asked(&mut self, _function: &str, _name: &str, _answer: f64) {}
+    /// Dynamic plugin version override for plugins gated on installed mod data (for example
+    /// `"yUI"` reported at `140.0` only when yUI/ySI files exist in Data, leaving unmodded
+    /// vanilla sessions unchanged) [design].
+    fn dynamic_plugin_version(&self, _name: &str) -> Option<f64> {
+        None
+    }
     /// A script error worth the console's attention: a call that crashes the original
     /// game answers its default value here and says so [decision: the owner, 2026-10-26,
     /// "scripts should never crash the game; log it on the console as a script error"].
@@ -3356,7 +3363,11 @@ impl Vm<'_, '_> {
             // (`jip::PLUGINS`): reported installed at the version their functions follow.
             "isplugininstalled" | "getpluginversion" => {
                 let p = text(val(self, 0)?).unwrap_or_default();
-                let found = jip::PLUGINS.iter().find(|(name, _)| name.eq_ignore_ascii_case(&p)).map(|(_, v)| *v);
+                let found = jip::PLUGINS
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case(&p))
+                    .map(|(_, v)| *v)
+                    .or_else(|| self.host.dynamic_plugin_version(&p));
                 let answer = match (n, found) {
                     ("isplugininstalled", f) => f64::from(u8::from(f.is_some())),
                     (_, Some(v)) => v,
@@ -3372,25 +3383,31 @@ impl Vm<'_, '_> {
     /// The extender's own functions, by catalogue name (task D): the conversions of B1,
     /// the arrays of D2, the strings of D1, output and the version reports so far.
     fn ext_function(&mut self, name: &str, c: &XCall) -> Result<XVal, VmError> {
-        let lname = name.to_ascii_lowercase();
-        if let Some(v) = self.string_function(&lname, c)? {
+        let normalized = lower_command_name(name);
+        let lname = normalized.as_ref();
+        if let Some(v) = self.string_function(lname, c)? {
             return Ok(v);
         }
         // JIP LN's and lutana's functions (catalogue origins JIP, LU).
-        let origin = self.table.unnumbered.get(&lname).map(|u| u.origin.clone()).unwrap_or_default();
+        let origin = match self.table.unnumbered.get(lname).map(|u| u.origin.as_str()) {
+            Some("Anh") => CommandOrigin::Anh,
+            Some("ITR") => CommandOrigin::Itr,
+            Some("JIP" | "LU") => CommandOrigin::JipOrLutana,
+            _ => CommandOrigin::Other,
+        };
         if lname == "validateregex" {
-            return self.regex_function(&lname, c);
+            return self.regex_function(lname, c);
         }
-        if let Some(v) = self.quat_function(&lname, c)? {
+        if let Some(v) = self.quat_function(lname, c)? {
             return Ok(v);
         }
-        if origin == "Anh" {
-            if let Some(v) = self.anh_function(&lname, c)? {
+        if origin == CommandOrigin::Anh {
+            if let Some(v) = self.anh_function(lname, c)? {
                 return Ok(v);
             }
         }
-        if origin == "ITR" {
-            if let Some(v) = self.itr_function(&lname, c)? {
+        if origin == CommandOrigin::Itr {
+            if let Some(v) = self.itr_function(lname, c)? {
                 return Ok(v);
             }
         }
@@ -3400,7 +3417,7 @@ impl Vm<'_, '_> {
         // the first string (AddTileFromTemplate's path) or the one after the path is a
         // format string with its values, formatted here; the game gets the text in their
         // place (fnv_game::ui_functions).
-        let format_at = match lname.as_str() {
+        let format_at = match lname {
             "addtilefromtemplate" => Some(0),
             // [documented: ShowTextInputMenu `callback width height "title" values…`,
             // SetTextInputString `"text" values…`] (fnv_game::nvse_jip12).
@@ -3410,7 +3427,7 @@ impl Vm<'_, '_> {
             _ => None,
         };
         if let Some(at) = format_at {
-            return self.formatted_host_call(&lname, c, at)?.ok_or_else(|| VmError::NotBuilt(format!("the extender function {name}")));
+            return self.formatted_host_call(lname, c, at)?.ok_or_else(|| VmError::NotBuilt(format!("the extender function {name}")));
         }
         // [documented: SetFormDescription `form "format" values…`, observed: gaps6,
         // "NVF desc %g" 3 reads "NVF desc 3"; MessageExAlt `seconds "format" values…`,
@@ -3421,8 +3438,8 @@ impl Vm<'_, '_> {
         // RunScriptSnippet `delay "format" values…` likewise [documented].
         // [documented: SetObjectiveText `quest index "format" valuesâ€¦`, WriteStringToFile
         // `path append "format" valuesâ€¦`, ModLogPrint `indent "format" valuesâ€¦`] likewise.
-        if matches!(lname.as_str(), "setformdescription" | "messageexalt" | "setbipedmodelpathalt" | "runscriptsnippet" | "setobjectivetext" | "writestringtofile" | "modlogprint") {
-            let at = if matches!(lname.as_str(), "setbipedmodelpathalt" | "setobjectivetext" | "writestringtofile") { 2 } else { 1 };
+        if matches!(lname, "setformdescription" | "messageexalt" | "setbipedmodelpathalt" | "runscriptsnippet" | "setobjectivetext" | "writestringtofile" | "modlogprint") {
+            let at = if matches!(lname, "setbipedmodelpathalt" | "setobjectivetext" | "writestringtofile") { 2 } else { 1 };
             let mut first = Vec::new();
             for e in c.args.iter().take(at) {
                 first.push(self.xeval(e)?);
@@ -3433,7 +3450,7 @@ impl Vm<'_, '_> {
                 r => r?,
             };
             first.push(XVal::Str(t));
-            return match self.host.ext_call(&lname, None, &first) {
+            return match self.host.ext_call(lname, None, &first) {
                 Some(r) => r.map_err(VmError::Host),
                 None => Ok(XVal::Num(0.0)),
             };
@@ -3451,7 +3468,7 @@ impl Vm<'_, '_> {
                     other => self.xeval(other)?,
                 });
             }
-            return match self.host.ext_call(&lname, None, &args) {
+            return match self.host.ext_call(lname, None, &args) {
                 Some(r) => r.map_err(VmError::Host),
                 None => Err(VmError::NotBuilt(format!("the extender function {name}"))),
             };
@@ -3460,26 +3477,26 @@ impl Vm<'_, '_> {
         // running script form (0 for none) as the argument.
         if lname == "markscriptonload" {
             let script = XVal::Ref(self.host.current_script().unwrap_or(0));
-            return match self.host.ext_call(&lname, None, &[script]) {
+            return match self.host.ext_call(lname, None, &[script]) {
                 Some(r) => r.map_err(VmError::Host),
                 None => Err(VmError::NotBuilt(format!("the extender function {name}"))),
             };
         }
         // Functions that give their results in script variables: the host answers with an
         // array of the return value and then each output, written to the variables here.
-        if let Some(outs) = out_params(&lname) {
-            return self.out_call(&lname, c, outs);
+        if let Some(outs) = out_params(lname) {
+            return self.out_call(lname, c, outs);
         }
         // ShowOff's string maps live with JIP's stores (`vm::jip`).
         if lname.starts_with("auxstringmaparray") {
-            if let Some(v) = self.strmap_function(&lname, c)? {
+            if let Some(v) = self.strmap_function(lname, c)? {
                 return Ok(v);
             }
         }
-        if origin == "JIP" || origin == "LU" {
-            return match self.jip_function(&lname, c)? {
+        if origin == CommandOrigin::JipOrLutana {
+            return match self.jip_function(lname, c)? {
                 Some(v) => Ok(v),
-                None => self.host_function(&lname, c)?.ok_or_else(|| VmError::NotBuilt(format!("the JIP LN function {name} (tasks J5–J10)"))),
+                None => self.host_function(lname, c)?.ok_or_else(|| VmError::NotBuilt(format!("the JIP LN function {name} (tasks J5–J10)"))),
             };
         }
         let arg = |vm: &mut Self, k: usize| -> Result<XVal, VmError> {
@@ -3488,7 +3505,7 @@ impl Vm<'_, '_> {
                 None => Err(VmError::Expression(format!("{name} without its argument"))),
             }
         };
-        match name.to_ascii_lowercase().as_str() {
+        match lname {
             // `(eval Expression)` inside an expression: coerces string and array results
             // to `1.0`/`0.0` via `xeval_truthy` [observed: 2026-11-23 & 2026-11-24,
             // GSDocMitchellHouse (0x00103DF9), Fallout: New Vegas 1.4.0.525, xNVSE 6.4.9
@@ -3524,14 +3541,14 @@ impl Vm<'_, '_> {
                     None => None,
                 };
                 if on.is_some_and(|v| v.as_form().is_none()) {
-                    self.host.no_reference_call(&lname, on, c);
+                    self.host.no_reference_call(lname, on, c);
                     return Ok(XVal::Num(0.0));
                 }
                 let mut args = Vec::with_capacity(c.args.len());
                 for a in &c.args {
                     args.push(self.xeval(a)?);
                 }
-                match self.host.ext_call(&lname, on, &args) {
+                match self.host.ext_call(lname, on, &args) {
                     Some(r) => r.map_err(VmError::Host),
                     None => Err(VmError::NotBuilt(format!("the extender function {name} (tasks C, D)"))),
                 }
@@ -3601,7 +3618,6 @@ impl Vm<'_, '_> {
             // The event functions [documented: SetEventHandler; SetEventHandlerAlt;
             // RemoveEventHandler; DispatchEvent; DispatchEventAlt; GetCurrentEventName].
             "seteventhandler" | "seteventhandleralt" | "removeeventhandler" | "dispatchevent" | "dispatcheventalt" | "getcurrenteventname" => {
-                let lname = name.to_ascii_lowercase();
                 if lname == "getcurrenteventname" {
                     return self.host.event_call(EventCall::CurrentName).map_err(VmError::Host);
                 }
@@ -3609,7 +3625,7 @@ impl Vm<'_, '_> {
                     XVal::Str(s) => s,
                     other => self.text_of(&other)?,
                 };
-                let call = match lname.as_str() {
+                let call = match lname {
                     "dispatchevent" => {
                         let map = c.args.get(1).map(|a| self.xeval(a)).transpose()?;
                         let sender = match c.args.get(2).map(|a| self.xeval(a)).transpose()? {
@@ -3664,7 +3680,7 @@ impl Vm<'_, '_> {
                 let code = arg(self, 0)?.num()? as i64;
                 let ch = u8::try_from(code).ok();
                 let t = |f: fn(&u8) -> bool| XVal::Num(f64::from(u8::from(ch.as_ref().is_some_and(f))));
-                Ok(match name.to_ascii_lowercase().as_str() {
+                Ok(match lname {
                     "isdigit" => t(u8::is_ascii_digit),
                     "isletter" => t(u8::is_ascii_alphabetic),
                     "isprintable" => t(|c| (0x20..0x7F).contains(c)),
@@ -3695,7 +3711,7 @@ impl Vm<'_, '_> {
                 let get_bit = 1u32 << ((b as u32) & 31);
                 let sh = u32::try_from(b).unwrap_or(32);
                 let on = c.args.get(2).map(|e| self.xeval(e)).transpose()?.is_none_or(|v| v.truthy());
-                let r: u32 = match name.to_ascii_lowercase().as_str() {
+                let r: u32 = match lname {
                     "getbit" => u32::from(a & get_bit != 0),
                     "setbit" if on => a | bit,
                     "setbit" | "clearbit" => a & !bit,
@@ -3754,7 +3770,7 @@ impl Vm<'_, '_> {
                 }
                 let (t, _) = self.format_arg(c, at)?;
                 args.push(XVal::Str(t));
-                match self.host.ext_call(&lname, None, &args) {
+                match self.host.ext_call(lname, None, &args) {
                     Some(r) => Ok(r.map_err(VmError::Host)?),
                     None => Ok(XVal::Num(0.0)),
                 }
@@ -3771,7 +3787,7 @@ impl Vm<'_, '_> {
                     Some(e) => Some(self.xeval(e)?.value()?),
                     None => None,
                 };
-                let to = match lname.as_str() {
+                let to = match lname {
                     "setnameex" => "setname",
                     "setnthfactionranknameex" => "setnthfactionranknameex",
                     other => other.strip_suffix("ex").unwrap_or(other),
@@ -3799,16 +3815,16 @@ impl Vm<'_, '_> {
                     });
                 }
                 if on.is_some_and(|v| v.as_form().is_none()) {
-                    self.host.no_reference_call(&lname, on, c);
+                    self.host.no_reference_call(lname, on, c);
                     return Ok(XVal::Num(0.0));
                 }
-                match self.host.ext_call(&lname, on, &args) {
+                match self.host.ext_call(lname, on, &args) {
                     Some(Ok(v)) => Ok(v),
                     Some(Err(e)) => Err(VmError::RuntimeAbort(e)),
                     None => Err(VmError::NotBuilt(format!("the extender function {name} (tasks C, D)"))),
                 }
             }
-            _ => self.host_function(&lname, c)?.ok_or_else(|| VmError::NotBuilt(format!("the extender function {name} (tasks C, D)"))),
+            _ => self.host_function(lname, c)?.ok_or_else(|| VmError::NotBuilt(format!("the extender function {name} (tasks C, D)"))),
         }
     }
 
@@ -3892,14 +3908,24 @@ impl Vm<'_, '_> {
             }
             return Err(VmError::NoReference(lname.to_string()));
         }
-        let mut args = Vec::with_capacity(c.args.len());
-        for a in &c.args {
-            args.push(match a {
+        // Nested calls keep their own arguments while this call evaluates its list.
+        const INLINE_ARGS: usize = 8;
+        let mut inline;
+        let mut overflow;
+        let args = if c.args.len() <= INLINE_ARGS {
+            inline = std::array::from_fn::<_, INLINE_ARGS, _>(|_| XVal::Num(0.0));
+            &mut inline[..c.args.len()]
+        } else {
+            overflow = vec![XVal::Num(0.0); c.args.len()];
+            overflow.as_mut_slice()
+        };
+        for (arg, expr) in args.iter_mut().zip(&c.args) {
+            *arg = match expr {
                 XExpr::Axis { c } => XVal::Str(c.to_string()),
                 other => self.xeval(other)?,
-            });
+            };
         }
-        match self.host.ext_call(lname, on, &args) {
+        match self.host.ext_call(lname, on, args) {
             // The host words a calling object that is no reference (a base form) as
             // NoReference does: that stops the script too [observed: jipppln clamp.base,
             // "script call failed"].
@@ -3911,6 +3937,30 @@ impl Vm<'_, '_> {
             None => Ok(None),
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CommandOrigin {
+    Anh,
+    Itr,
+    JipOrLutana,
+    Other,
+}
+
+fn lower_command_name(name: &str) -> Cow<'_, str> {
+    if name.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(name.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(name)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn command_name_folds_ascii_only_and_borrows_when_possible() {
+    assert!(matches!(lower_command_name("getuifloatalt"), Cow::Borrowed("getuifloatalt")));
+    assert!(matches!(lower_command_name("geté"), Cow::Borrowed("geté")));
+    assert_eq!(lower_command_name("GetÉ"), "getÉ");
 }
 
 /// The argument positions a function writes its results into, for [`Vm::out_call`]
@@ -4097,6 +4147,41 @@ pub fn blocks(p: &Program, event: u16) -> impl Iterator<Item = &Block> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn named_calls_keep_inline_and_heap_argument_order_through_nesting() {
+        #[derive(Default)]
+        struct RecordingHost(Vec<(String, Option<Value>, Vec<XVal>)>);
+
+        impl Host for RecordingHost {
+            fn get_var(&mut self, _: &VarRef) -> Result<Value, String> { unreachable!() }
+            fn set_var(&mut self, _: &VarRef, _: Value) -> Result<(), String> { unreachable!() }
+            fn ref_value(&mut self, _: RefIndex) -> Result<Value, String> { Ok(Value::Ref(42)) }
+            fn call(&mut self, _: u16, _: Option<Value>, _: &[ArgValue]) -> Result<Value, String> { unreachable!() }
+
+            fn ext_call(&mut self, name: &str, on: Option<Value>, args: &[XVal]) -> Option<Result<XVal, String>> {
+                self.0.push((name.to_owned(), on, args.to_vec()));
+                Some(Ok(XVal::Num(args.len() as f64)))
+            }
+        }
+
+        let number = |value: u32| XExpr::Num { value: f64::from(value), text: value.to_string() };
+        let make_call = |name: &str, args: Vec<XExpr>| XCall { on: None, func: FuncId::Name(name.to_owned()), args };
+        for n in [2, 8, 9, 12] {
+            let nested = make_call("testinner", vec![XExpr::Axis { c: 'Y' }]);
+            let mut args = vec![number(0), XExpr::Call { call: nested }];
+            args.extend((2..n).map(number));
+            let mut outer = make_call("TestOuter", args);
+            outer.on = Some(Box::new(XExpr::Ref { r: RefIndex(1) }));
+            let table = FunctionTable::default();
+            let mut host = RecordingHost::default();
+            assert_eq!(Vm::new(&table, &mut host, RunOpts::default()).xcall(&outer), Ok(XVal::Num(f64::from(n))));
+            assert_eq!(host.0, [
+                ("testinner".to_owned(), None, vec![XVal::Str("Y".into())]),
+                ("testouter".to_owned(), Some(Value::Ref(42)), (0..n).map(|i| XVal::Num(f64::from(i))).collect()),
+            ]);
+        }
+    }
 
     /// `%` of a huge operand by -1 (i64::MIN % -1 overflows) gives 0, not a panic.
     #[test]

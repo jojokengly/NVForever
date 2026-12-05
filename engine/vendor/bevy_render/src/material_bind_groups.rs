@@ -38,7 +38,7 @@ use crate::{
         Buffer, BufferBinding, BufferDescriptor, BufferId, BufferInitDescriptor, BufferUsages,
         CompareFunction, FilterMode, MipmapFilterMode, PreparedBindGroup, RawBufferVec, Sampler,
         SamplerDescriptor, SamplerId, TextureView, TextureViewDimension, TextureViewId,
-        WgpuSampler, WgpuTextureView,
+        WgpuSampler, WgpuTextureView, SAMPLER_BINDLESS_LIMIT,
     },
     renderer::{RenderDevice, RenderQueue},
     settings::WgpuFeatures,
@@ -79,7 +79,12 @@ pub struct RenderMaterialBindings {
 /// materials. This resource provides a common interface to the specific
 /// allocator in use.
 #[derive(Resource, Deref, DerefMut, Default)]
-pub struct MaterialBindGroupAllocators(TypeIdHashMap<MaterialBindGroupAllocator>);
+pub struct MaterialBindGroupAllocators {
+    #[deref]
+    allocators: TypeIdHashMap<MaterialBindGroupAllocator>,
+    next_layout_group: u32,
+    by_layout_group: Vec<Option<TypeId>>,
+}
 
 /// The allocator that manages a specific material.
 pub enum MaterialBindGroupAllocator {
@@ -94,6 +99,8 @@ pub enum MaterialBindGroupAllocator {
 pub struct MaterialBindGroupBindlessAllocator {
     /// The label of the bind group allocator to use for allocated buffers.
     label: &'static str,
+    /// Identifies this allocator's material layout group for slab-major batch ordering.
+    layout_group: u32,
     /// The slabs, each of which contains a bind group.
     slabs: Vec<MaterialBindlessSlab>,
     /// The layout of the bind groups that we produce.
@@ -115,6 +122,9 @@ pub struct MaterialBindGroupBindlessAllocator {
     /// This corresponds to `SLAB_CAPACITY` in the `#[bindless(SLAB_CAPACITY)]`
     /// attribute, when deriving `AsBindGroup`.
     slab_capacity: u32,
+    /// The maximum number of samplers that can be stored in any sampler binding
+    /// array of a slab (`<= SAMPLER_BINDLESS_LIMIT`, clamped by device limits).
+    sampler_slab_capacity: u32,
 }
 
 /// A single bind group and the bookkeeping necessary to allocate into it.
@@ -202,6 +212,9 @@ where
     free_slots: Vec<u32>,
     /// The number of allocated objects in this binding array.
     len: u32,
+    /// The maximum number of objects allowed in this binding array before
+    /// spilling to a new slab.
+    capacity: u32,
 }
 
 /// A single resource (sampler, texture, or buffer) in a binding array.
@@ -224,6 +237,8 @@ where
 pub struct MaterialBindGroupNonBindlessAllocator {
     /// The label of the bind group allocator to use for allocated buffers.
     label: &'static str,
+    /// Identifies this allocator's material layout group for slab-major batch ordering.
+    layout_group: u32,
     /// A mapping from [`MaterialBindGroupIndex`] to the bind group allocated in
     /// each slot.
     bind_groups: Vec<Option<MaterialNonBindlessAllocatedBindGroup>>,
@@ -234,6 +249,24 @@ pub struct MaterialBindGroupNonBindlessAllocator {
     to_prepare: HashSet<MaterialBindGroupIndex>,
     /// A list of free bind group indices.
     free_indices: Vec<MaterialBindGroupIndex>,
+    /// Pending in-place uniform buffer writes queued by `try_update_data`:
+    /// `(bind_group_index, binding_entry_index, uniform_buffer_index)`.
+    pending_uniform_writes: Vec<(MaterialBindGroupIndex, usize, usize)>,
+}
+
+/// Resource identity and uniform byte-length metadata recorded when a
+/// non-bindless bind group is prepared, enabling in-place POD updates.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum NonBindlessEntryMeta {
+    Data {
+        binding: u32,
+        uniform_index: usize,
+        byte_len: usize,
+    },
+    Resource {
+        binding: u32,
+        id: BindingResourceId,
+    },
 }
 
 /// A single bind group that a [`MaterialBindGroupNonBindlessAllocator`] is
@@ -262,8 +295,9 @@ enum MaterialNonBindlessAllocatedBindGroup {
         /// invalid.
         layout: BindGroupLayoutDescriptor,
         /// Uniform buffers referenced by the bind group.
-        #[expect(dead_code, reason = "These buffers are only referenced by bind groups")]
         uniform_buffers: Vec<Buffer>,
+        /// Resource identity and uniform byte lengths for in-place POD updates.
+        entry_meta: Vec<NonBindlessEntryMeta>,
     },
 }
 
@@ -459,7 +493,16 @@ where
     buffer: RawBufferVec<T>,
     /// Whether the contents of the buffer have been uploaded to the GPU.
     dirty: BufferDirtyState,
+    /// When `dirty == BufferDirtyState::NeedsUpload` and `Some(range)` is set,
+    /// only elements in `range` have changed since the last GPU upload and the
+    /// existing GPU buffer holds the rest. `None` uploads the entire buffer.
+    dirty_range: Option<Range<usize>>,
 }
+
+/// Sentinel stored in [`MaterialBindlessIndexTable`] for optional bindless indices
+/// omitted by a material's `build_bind_group` (e.g., `NifSurfaceBlend` when
+/// `@group(4)` supplies the shared terrain palette).
+const UNBOUND_BINDLESS_SLOT: u32 = u32::MAX;
 
 /// The size of the buffer that we assign to unused buffer slots, in bytes.
 ///
@@ -580,6 +623,29 @@ impl MaterialBindGroupAllocator {
         }
     }
 
+    /// Returns the layout group ID assigned to this allocator.
+    pub fn layout_group(&self) -> u32 {
+        match *self {
+            MaterialBindGroupAllocator::Bindless(ref bindless_allocator) => {
+                bindless_allocator.layout_group
+            }
+            MaterialBindGroupAllocator::NonBindless(ref non_bindless_allocator) => {
+                non_bindless_allocator.layout_group
+            }
+        }
+    }
+
+    pub(crate) fn set_layout_group(&mut self, layout_group: u32) {
+        match *self {
+            MaterialBindGroupAllocator::Bindless(ref mut bindless_allocator) => {
+                bindless_allocator.layout_group = layout_group;
+            }
+            MaterialBindGroupAllocator::NonBindless(ref mut non_bindless_allocator) => {
+                non_bindless_allocator.layout_group = layout_group;
+            }
+        }
+    }
+
     /// Returns the slab with the given index, if one exists.
     pub fn get(&self, group: MaterialBindGroupIndex) -> Option<MaterialSlab<'_>> {
         match *self {
@@ -679,10 +745,10 @@ impl MaterialBindGroupAllocator {
                 ref mut material_bind_group_bindless_allocator,
             ) => material_bind_group_bindless_allocator
                 .try_update_data(existing_binding_id, unprepared_bind_group),
-            MaterialBindGroupAllocator::NonBindless(_) => {
-                // TODO: Have a fast path for non-bindless materials.
-                false
-            }
+            MaterialBindGroupAllocator::NonBindless(
+                ref mut material_bind_group_non_bindless_allocator,
+            ) => material_bind_group_non_bindless_allocator
+                .try_update_data(existing_binding_id, unprepared_bind_group),
         }
     }
 
@@ -731,9 +797,9 @@ impl MaterialBindGroupAllocator {
             MaterialBindGroupAllocator::Bindless(
                 ref mut material_bind_group_bindless_allocator,
             ) => material_bind_group_bindless_allocator.write_buffers(render_device, render_queue),
-            MaterialBindGroupAllocator::NonBindless(_) => {
-                // Not applicable.
-            }
+            MaterialBindGroupAllocator::NonBindless(
+                ref mut material_bind_group_non_bindless_allocator,
+            ) => material_bind_group_non_bindless_allocator.write_buffers(render_queue),
         }
     }
 
@@ -787,7 +853,7 @@ impl MaterialBindlessIndexTable {
         for _ in *bindless_index_table_descriptor.indices.start
             ..*bindless_index_table_descriptor.indices.end
         {
-            buffer.push(0);
+            buffer.push(UNBOUND_BINDLESS_SLOT);
         }
 
         MaterialBindlessIndexTable {
@@ -840,9 +906,11 @@ impl MaterialBindlessIndexTable {
     ) {
         let table_len = self.table_length() as usize;
         let range = (slot.0 as usize * table_len)..((slot.0 as usize + 1) * table_len);
+        let prev_len = self.buffer.len();
         while self.buffer.len() < range.end {
-            self.buffer.push(0);
+            self.buffer.push(UNBOUND_BINDLESS_SLOT);
         }
+        self.buffer.values_mut()[range.clone()].fill(UNBOUND_BINDLESS_SLOT);
 
         for (&bindless_index, &resource_slot) in allocated_resource_slots {
             if self.index_range.contains(&bindless_index) {
@@ -853,8 +921,13 @@ impl MaterialBindlessIndexTable {
             }
         }
 
-        // Mark the buffer as needing to be recreated, in case we grew it.
-        self.buffer.dirty = BufferDirtyState::NeedsReserve;
+        if range.end <= self.buffer.capacity() && self.buffer.buffer().is_some() {
+            let dirty_start = prev_len.min(range.start);
+            self.buffer.mark_dirty_range(dirty_start..range.end);
+        } else {
+            // Mark the buffer as needing to be created or grown.
+            self.buffer.mark_needs_reserve();
+        }
     }
 
     /// Returns the [`BindGroupEntry`] for the index table itself.
@@ -880,17 +953,56 @@ where
         RetainedRawBufferVec {
             buffer: RawBufferVec::new(buffer_usages),
             dirty: BufferDirtyState::NeedsUpload,
+            dirty_range: None,
         }
     }
 
-    /// Recreates the GPU backing buffer if needed.
-    fn prepare(&mut self, render_device: &RenderDevice) {
+    /// Marks the buffer as needing a capacity check and full upload.
+    fn mark_needs_reserve(&mut self) {
+        self.dirty = BufferDirtyState::NeedsReserve;
+        self.dirty_range = None;
+    }
+
+    /// Marks `range` of elements dirty for partial upload when the GPU buffer
+    /// is otherwise clean or already tracking a partial dirty range.
+    fn mark_dirty_range(&mut self, range: Range<usize>) {
+        if range.start >= range.end {
+            return;
+        }
         match self.dirty {
-            BufferDirtyState::Clean | BufferDirtyState::NeedsUpload => {}
+            BufferDirtyState::Clean => {
+                self.dirty = BufferDirtyState::NeedsUpload;
+                self.dirty_range = Some(range);
+            }
+            BufferDirtyState::NeedsUpload => {
+                if let Some(existing) = &mut self.dirty_range {
+                    existing.start = existing.start.min(range.start);
+                    existing.end = existing.end.max(range.end);
+                }
+            }
             BufferDirtyState::NeedsReserve => {
-                let capacity = self.buffer.len();
+                self.dirty_range = None;
+            }
+        }
+    }
+
+    /// Recreates the GPU backing buffer if needed, returning `true` if the GPU buffer
+    /// handle was created or replaced.
+    fn prepare(&mut self, render_device: &RenderDevice) -> bool {
+        match self.dirty {
+            BufferDirtyState::Clean | BufferDirtyState::NeedsUpload => false,
+            BufferDirtyState::NeedsReserve => {
+                let prev_id = self.buffer.buffer().map(|b| b.id());
+                let len = self.buffer.len();
+                let capacity = if len == 0 {
+                    0
+                } else {
+                    len.next_power_of_two().max(64)
+                };
                 self.buffer.reserve(capacity, render_device);
                 self.dirty = BufferDirtyState::NeedsUpload;
+                self.dirty_range = None;
+                self.buffer.buffer().map(|b| b.id()) != prev_id
             }
         }
     }
@@ -899,9 +1011,36 @@ where
     fn write(&mut self, render_device: &RenderDevice, render_queue: &RenderQueue) {
         match self.dirty {
             BufferDirtyState::Clean => {}
-            BufferDirtyState::NeedsReserve | BufferDirtyState::NeedsUpload => {
+            BufferDirtyState::NeedsUpload => {
+                let mut partial_done = false;
+                if let Some(range) = self.dirty_range.take() {
+                    let item_size = size_of::<T>();
+                    let byte_start = range.start * item_size;
+                    let byte_end = range.end * item_size;
+                    if range.start < range.end
+                        && range.end <= self.buffer.len()
+                        && range.end <= self.buffer.capacity()
+                        && byte_start.is_multiple_of(4)
+                        && byte_end.is_multiple_of(4)
+                        && let Some(gpu_buffer) = self.buffer.buffer()
+                        && (byte_end as u64) <= gpu_buffer.size()
+                    {
+                        let bytes: &[u8] =
+                            bytemuck::must_cast_slice(&self.buffer.values()[range]);
+                        render_queue.write_buffer(gpu_buffer, byte_start as u64, bytes);
+                        partial_done = true;
+                    }
+                }
+                if !partial_done {
+                    self.buffer.write_buffer(render_device, render_queue);
+                }
+                self.dirty = BufferDirtyState::Clean;
+                self.dirty_range = None;
+            }
+            BufferDirtyState::NeedsReserve => {
                 self.buffer.write_buffer(render_device, render_queue);
                 self.dirty = BufferDirtyState::Clean;
+                self.dirty_range = None;
             }
         }
     }
@@ -936,15 +1075,31 @@ impl MaterialBindGroupBindlessAllocator {
             })
             .collect();
 
+        let resolved_capacity = slab_capacity
+            .expect("Non-bindless materials should use the non-bindless allocator")
+            .resolve();
+        let limits = render_device.limits();
+        let mut slab_capacity = resolved_capacity;
+        if limits.max_binding_array_elements_per_shader_stage > 0 {
+            slab_capacity = slab_capacity.min(limits.max_binding_array_elements_per_shader_stage);
+        }
+        let slab_capacity = slab_capacity.max(1);
+        let mut sampler_slab_capacity = slab_capacity.min(SAMPLER_BINDLESS_LIMIT);
+        if limits.max_binding_array_sampler_elements_per_shader_stage > 0 {
+            sampler_slab_capacity = sampler_slab_capacity
+                .min(limits.max_binding_array_sampler_elements_per_shader_stage);
+        }
+        let sampler_slab_capacity = sampler_slab_capacity.max(1);
+
         MaterialBindGroupBindlessAllocator {
             label,
+            layout_group: 0,
             slabs: vec![],
             bind_group_layout,
             bindless_descriptor,
             fallback_buffers,
-            slab_capacity: slab_capacity
-                .expect("Non-bindless materials should use the non-bindless allocator")
-                .resolve(),
+            slab_capacity,
+            sampler_slab_capacity,
         }
     }
 
@@ -971,8 +1126,11 @@ impl MaterialBindGroupBindlessAllocator {
         }
 
         let group = MaterialBindGroupIndex(self.slabs.len() as u32);
-        self.slabs
-            .push(MaterialBindlessSlab::new(&self.bindless_descriptor));
+        self.slabs.push(MaterialBindlessSlab::new_with_capacities(
+            &self.bindless_descriptor,
+            self.slab_capacity,
+            self.sampler_slab_capacity,
+        ));
 
         // Allocate into the newly-pushed slab.
         let Ok(slot) = self
@@ -1047,6 +1205,7 @@ impl MaterialBindGroupBindlessAllocator {
                 changed_shader_buffers,
                 &self.bindless_descriptor,
                 self.slab_capacity,
+                self.sampler_slab_capacity,
             );
         }
     }
@@ -1119,7 +1278,7 @@ impl MaterialBindlessSlab {
         self.live_allocation_count += 1;
 
         // Insert the resources into the binding arrays.
-        let allocated_resource_slots =
+        let (allocated_resource_slots, any_array_slot_changed) =
             self.insert_resources(unprepared_bind_group, allocation_candidate);
 
         // Serialize the allocated resource slots.
@@ -1127,8 +1286,19 @@ impl MaterialBindlessSlab {
             bindless_index_table.set(slot, &allocated_resource_slots);
         }
 
-        // Invalidate the cached bind group.
-        self.bind_group = None;
+        // Only invalidate the cached bind group if a binding-array slot changed or a
+        // backing storage buffer needs to be created/grown.
+        let any_buffer_needs_reserve = self
+            .bindless_index_tables
+            .iter()
+            .any(|table| table.buffer.dirty == BufferDirtyState::NeedsReserve)
+            || self
+                .data_buffers
+                .values()
+                .any(|buffer| buffer.buffer.dirty == BufferDirtyState::NeedsReserve);
+        if any_array_slot_changed || any_buffer_needs_reserve {
+            self.bind_group = None;
+        }
 
         Ok(slot)
     }
@@ -1192,11 +1362,8 @@ impl MaterialBindlessSlab {
         // count rose with every such material that came and went and the slab
         // ended up refusing materials while nearly empty.
         let mut missing: HashSet<BindingResourceId> = HashSet::default();
-        let mut miss = |candidate: &mut BindlessAllocationCandidate, id: BindingResourceId| {
-            if missing.insert(id) {
-                candidate.needed_free_slots += 1;
-            }
-        };
+        let mut new_samplers = [0u32; 3];
+        let mut new_textures = [0u32; 6];
 
         for &(bindless_index, ref unprepared_binding_resource) in
             unprepared_binding_resources.iter()
@@ -1224,7 +1391,14 @@ impl MaterialBindlessSlab {
                                 .pre_existing_resources
                                 .insert(bindless_index, slot);
                         }
-                        None => miss(&mut allocation_candidate, id),
+                        None => {
+                            if missing.insert(id) {
+                                allocation_candidate.needed_free_slots += 1;
+                                if room.is_some() && binding_array.len >= binding_array.capacity {
+                                    return None;
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -1243,7 +1417,14 @@ impl MaterialBindlessSlab {
                                 .pre_existing_resources
                                 .insert(bindless_index, slot);
                         }
-                        None => miss(&mut allocation_candidate, id),
+                        None => {
+                            if missing.insert(id) {
+                                allocation_candidate.needed_free_slots += 1;
+                                if room.is_some() && binding_array.len >= binding_array.capacity {
+                                    return None;
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -1258,36 +1439,71 @@ impl MaterialBindlessSlab {
                     let bindless_resource_type = BindlessResourceType::from(texture_view_dimension);
                     let id =
                         BindingResourceId::TextureView(texture_view_dimension, texture_view.id());
-                    match self
+                    let binding_array = self
                         .textures
                         .get(&bindless_resource_type)
-                        .expect("Missing binding array for texture")
-                        .find(id)
-                    {
+                        .expect("Missing binding array for texture");
+                    match binding_array.find(id) {
                         Some(slot) => {
                             allocation_candidate
                                 .pre_existing_resources
                                 .insert(bindless_index, slot);
                         }
-                        None => miss(&mut allocation_candidate, id),
+                        None => {
+                            if missing.insert(id) {
+                                allocation_candidate.needed_free_slots += 1;
+                                let tex_idx = match bindless_resource_type {
+                                    BindlessResourceType::Texture1d => 0,
+                                    BindlessResourceType::Texture2d => 1,
+                                    BindlessResourceType::Texture2dArray => 2,
+                                    BindlessResourceType::Texture3d => 3,
+                                    BindlessResourceType::TextureCube => 4,
+                                    BindlessResourceType::TextureCubeArray => 5,
+                                    _ => unreachable!(),
+                                };
+                                new_textures[tex_idx] += 1;
+                                if room.is_some()
+                                    && binding_array.len + new_textures[tex_idx]
+                                        > binding_array.capacity
+                                {
+                                    return None;
+                                }
+                            }
+                        }
                     }
                 }
 
                 UnpreparedBindingResource::Sampler(sampler_binding_type, ref sampler) => {
                     let bindless_resource_type = BindlessResourceType::from(sampler_binding_type);
                     let id = BindingResourceId::Sampler(sampler.id());
-                    match self
+                    let binding_array = self
                         .samplers
                         .get(&bindless_resource_type)
-                        .expect("Missing binding array for sampler")
-                        .find(id)
-                    {
+                        .expect("Missing binding array for sampler");
+                    match binding_array.find(id) {
                         Some(slot) => {
                             allocation_candidate
                                 .pre_existing_resources
                                 .insert(bindless_index, slot);
                         }
-                        None => miss(&mut allocation_candidate, id),
+                        None => {
+                            if missing.insert(id) {
+                                allocation_candidate.needed_free_slots += 1;
+                                let sampler_idx = match bindless_resource_type {
+                                    BindlessResourceType::SamplerFiltering => 0,
+                                    BindlessResourceType::SamplerNonFiltering => 1,
+                                    BindlessResourceType::SamplerComparison => 2,
+                                    _ => unreachable!(),
+                                };
+                                new_samplers[sampler_idx] += 1;
+                                if room.is_some()
+                                    && binding_array.len + new_samplers[sampler_idx]
+                                        > binding_array.capacity
+                                {
+                                    return None;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1305,8 +1521,9 @@ impl MaterialBindlessSlab {
         &mut self,
         unprepared_bind_group: &BindGroupBuilder,
         allocation_candidate: BindlessAllocationCandidate,
-    ) -> HashMap<BindlessIndex, u32> {
+    ) -> (HashMap<BindlessIndex, u32>, bool) {
         let mut allocated_resource_slots = HashMap::default();
+        let mut any_array_slot_changed = false;
 
         for (bindless_index, unprepared_binding_resource) in unprepared_bind_group.iter() {
             let bindless_index = BindlessIndex(*bindless_index);
@@ -1402,15 +1619,17 @@ impl MaterialBindlessSlab {
             // Bump the allocated resource count.
             if increment_allocated_resource_count {
                 self.allocated_resource_count += 1;
+                any_array_slot_changed = true;
             }
         }
 
-        allocated_resource_slots
+        (allocated_resource_slots, any_array_slot_changed)
     }
 
     /// Removes the material allocated in the given slot, with the given
     /// descriptor, from this slab.
     fn free(&mut self, slot: MaterialBindGroupSlot, bindless_descriptor: &BindlessDescriptor) {
+        let mut any_array_slot_removed = false;
         // Loop through each binding.
         for (bindless_index, bindless_resource_type) in
             bindless_descriptor.resources.iter().enumerate()
@@ -1423,6 +1642,9 @@ impl MaterialBindlessSlab {
             else {
                 continue;
             };
+            if bindless_binding == UNBOUND_BINDLESS_SLOT {
+                continue;
+            }
 
             // Free the binding. If the resource in question was anything other
             // than a data buffer, then it has a reference count and
@@ -1469,11 +1691,14 @@ impl MaterialBindlessSlab {
             // count.
             if decrement_allocated_resource_count {
                 self.allocated_resource_count -= 1;
+                any_array_slot_removed = true;
             }
         }
 
-        // Invalidate the cached bind group.
-        self.bind_group = None;
+        // Only invalidate the cached bind group if a binding-array slot actually emptied.
+        if any_array_slot_removed {
+            self.bind_group = None;
+        }
 
         // Release the slot ID.
         self.free_slots.push(slot);
@@ -1493,8 +1718,12 @@ impl MaterialBindlessSlab {
         bind_group_slot: MaterialBindGroupSlot,
         bindless_index_table: &MaterialBindlessIndexTable,
     ) -> bool {
+        let mut in_table = 0usize;
         for (bindless_index, unprepared_binding_resource) in binding_resources.iter() {
             let bindless_index = BindlessIndex(*bindless_index);
+            if bindless_index_table.index_range.contains(&bindless_index) {
+                in_table += 1;
+            }
             let binding_resource_id = BindingResourceId::from(unprepared_binding_resource);
 
             match unprepared_binding_resource {
@@ -1564,12 +1793,21 @@ impl MaterialBindlessSlab {
                 }
 
                 UnpreparedBindingResource::Data(_) => {
-                    // Ignore POD.
+                    if bindless_index_table.get_binding(bind_group_slot, bindless_index)
+                        == Some(UNBOUND_BINDLESS_SLOT)
+                    {
+                        return false;
+                    }
                 }
             }
         }
 
-        true
+        let prev_bound = bindless_index_table
+            .get(bind_group_slot)
+            .iter()
+            .filter(|&&slot| slot != UNBOUND_BINDLESS_SLOT)
+            .count();
+        in_table == prev_bound
     }
 
     // TODO: In the future, this could be `&self`, which would allow this method
@@ -1639,17 +1877,23 @@ impl MaterialBindlessSlab {
         changed_shader_buffers: &RenderChangedShaderBuffers,
         bindless_descriptor: &BindlessDescriptor,
         slab_capacity: u32,
+        sampler_slab_capacity: u32,
     ) {
         self.invalidate_bind_group_for_changed_shader_buffers_if_needed(changed_shader_buffers);
 
         // Create the bindless index table buffers if needed.
+        let mut buffer_reallocated = false;
         for bindless_index_table in &mut self.bindless_index_tables {
-            bindless_index_table.buffer.prepare(render_device);
+            buffer_reallocated |= bindless_index_table.buffer.prepare(render_device);
         }
 
         // Create any data buffers we were managing if necessary.
         for data_buffer in self.data_buffers.values_mut() {
-            data_buffer.buffer.prepare(render_device);
+            buffer_reallocated |= data_buffer.buffer.prepare(render_device);
+        }
+
+        if buffer_reallocated {
+            self.bind_group = None;
         }
 
         // Create the bind group if needed.
@@ -1664,6 +1908,7 @@ impl MaterialBindlessSlab {
             shader_buffer_assets,
             bindless_descriptor,
             slab_capacity,
+            sampler_slab_capacity,
         );
     }
 
@@ -1681,6 +1926,7 @@ impl MaterialBindlessSlab {
         shader_buffer_assets: &RenderAssets<GpuShaderBuffer>,
         bindless_descriptor: &BindlessDescriptor,
         slab_capacity: u32,
+        sampler_slab_capacity: u32,
     ) {
         // If the bind group is clean, then do nothing.
         if self.bind_group.is_some() {
@@ -1689,13 +1935,13 @@ impl MaterialBindlessSlab {
 
         // Determine whether we need to pad out our binding arrays with dummy
         // resources.
-        let required_binding_array_size = if render_device
+        let (required_binding_array_size, required_sampler_binding_array_size) = if render_device
             .features()
             .contains(WgpuFeatures::PARTIALLY_BOUND_BINDING_ARRAY)
         {
-            None
+            (None, None)
         } else {
-            Some(slab_capacity)
+            (Some(slab_capacity), Some(sampler_slab_capacity))
         };
 
         let binding_resource_arrays = self.create_binding_resource_arrays(
@@ -1705,6 +1951,7 @@ impl MaterialBindlessSlab {
             shader_buffer_assets,
             bindless_descriptor,
             required_binding_array_size,
+            required_sampler_binding_array_size,
         );
 
         let mut bind_group_entries: Vec<_> = self
@@ -1803,6 +2050,7 @@ impl MaterialBindlessSlab {
         shader_buffer_assets: &'a RenderAssets<GpuShaderBuffer>,
         bindless_descriptor: &'a BindlessDescriptor,
         required_binding_array_size: Option<u32>,
+        required_sampler_binding_array_size: Option<u32>,
     ) -> Vec<(&'a u32, BindingResourceArray<'a>)> {
         let mut binding_resource_arrays = vec![];
 
@@ -1811,7 +2059,7 @@ impl MaterialBindlessSlab {
             &mut binding_resource_arrays,
             fallback_bindless_resources,
             bindless_descriptor,
-            required_binding_array_size,
+            required_sampler_binding_array_size,
         );
 
         // Build texture bindings.
@@ -2120,6 +2368,7 @@ where
     fn new(
         binding_number: BindingNumber,
         resource_type: BindlessResourceType,
+        capacity: u32,
     ) -> MaterialBindlessBindingArray<R> {
         MaterialBindlessBindingArray {
             binding_number,
@@ -2128,6 +2377,7 @@ where
             resource_to_slot: HashMap::default(),
             free_slots: vec![],
             len: 0,
+            capacity,
         }
     }
 
@@ -2241,7 +2491,16 @@ impl MaterialBindlessSlab {
     /// bindless descriptor.
     ///
     /// We use this when no existing slab could hold a material to be allocated.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn new(bindless_descriptor: &BindlessDescriptor) -> MaterialBindlessSlab {
+        Self::new_with_capacities(bindless_descriptor, u32::MAX, SAMPLER_BINDLESS_LIMIT)
+    }
+
+    fn new_with_capacities(
+        bindless_descriptor: &BindlessDescriptor,
+        slab_capacity: u32,
+        sampler_slab_capacity: u32,
+    ) -> MaterialBindlessSlab {
         let mut buffers = HashMap::default();
         let mut samplers = HashMap::default();
         let mut textures = HashMap::default();
@@ -2268,7 +2527,11 @@ impl MaterialBindlessSlab {
                         .binding_number;
                     buffers.insert(
                         bindless_index,
-                        MaterialBindlessBindingArray::new(binding_number, *bindless_resource_type),
+                        MaterialBindlessBindingArray::new(
+                            binding_number,
+                            *bindless_resource_type,
+                            slab_capacity,
+                        ),
                     );
                 }
                 BindlessResourceType::ShaderBuffer => {
@@ -2285,7 +2548,11 @@ impl MaterialBindlessSlab {
                         .binding_number;
                     shader_buffers.insert(
                         bindless_index,
-                        MaterialBindlessBindingArray::new(binding_number, *bindless_resource_type),
+                        MaterialBindlessBindingArray::new(
+                            binding_number,
+                            *bindless_resource_type,
+                            slab_capacity,
+                        ),
                     );
                 }
                 BindlessResourceType::DataBuffer => {
@@ -2319,6 +2586,7 @@ impl MaterialBindlessSlab {
                         MaterialBindlessBindingArray::new(
                             *bindless_resource_type.binding_number().unwrap(),
                             *bindless_resource_type,
+                            sampler_slab_capacity,
                         ),
                     );
                 }
@@ -2333,6 +2601,7 @@ impl MaterialBindlessSlab {
                         MaterialBindlessBindingArray::new(
                             *bindless_resource_type.binding_number().unwrap(),
                             *bindless_resource_type,
+                            slab_capacity,
                         ),
                     );
                 }
@@ -2402,9 +2671,11 @@ impl MaterialBindGroupNonBindlessAllocator {
     fn new(label: &'static str) -> MaterialBindGroupNonBindlessAllocator {
         MaterialBindGroupNonBindlessAllocator {
             label,
+            layout_group: 0,
             bind_groups: vec![],
             to_prepare: HashSet::default(),
             free_indices: vec![],
+            pending_uniform_writes: vec![],
         }
     }
 
@@ -2469,7 +2740,114 @@ impl MaterialBindGroupNonBindlessAllocator {
             bind_group: prepared_bind_group,
             layout: bind_group_layout,
             uniform_buffers: vec![],
+            entry_meta: vec![],
         })
+    }
+
+    /// Attempts to update only the POD uniform buffers of a prepared non-bindless
+    /// bind group in-place without reallocating buffers or the `BindGroup`.
+    fn try_update_data(
+        &mut self,
+        existing_binding_id: MaterialBindingId,
+        unprepared_bind_group: &mut BindGroupBuilder,
+    ) -> bool {
+        let Some(Some(MaterialNonBindlessAllocatedBindGroup::Prepared {
+            bind_group,
+            uniform_buffers,
+            entry_meta,
+            ..
+        })) = self.bind_groups.get_mut(*existing_binding_id.group as usize)
+        else {
+            return false;
+        };
+
+        if uniform_buffers.is_empty()
+            || entry_meta.len() != unprepared_bind_group.binding_resources.len()
+            || bind_group.bindings.0.len() != entry_meta.len()
+        {
+            return false;
+        }
+
+        for (meta, (binding, resource)) in entry_meta
+            .iter()
+            .zip(unprepared_bind_group.binding_resources.iter())
+        {
+            match (meta, resource) {
+                (
+                    NonBindlessEntryMeta::Data {
+                        binding: meta_binding,
+                        uniform_index,
+                        byte_len,
+                    },
+                    UnpreparedBindingResource::Data(data_range),
+                ) => {
+                    if *meta_binding != *binding
+                        || (data_range.end - data_range.start) as usize != *byte_len
+                        || *uniform_index >= uniform_buffers.len()
+                    {
+                        return false;
+                    }
+                }
+                (
+                    NonBindlessEntryMeta::Resource {
+                        binding: meta_binding,
+                        id,
+                    },
+                    resource,
+                ) if !matches!(resource, UnpreparedBindingResource::Data(_)) => {
+                    if *meta_binding != *binding || *id != BindingResourceId::from(resource) {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+
+        self.pending_uniform_writes
+            .retain(|(group, _, _)| *group != existing_binding_id.group);
+
+        for (entry_idx, (meta, (_, resource))) in entry_meta
+            .iter()
+            .zip(unprepared_bind_group.binding_resources.iter())
+            .enumerate()
+        {
+            if let (
+                NonBindlessEntryMeta::Data { uniform_index, .. },
+                UnpreparedBindingResource::Data(data_range),
+            ) = (meta, resource)
+            {
+                let bytes = &unprepared_bind_group.data_buffer
+                    [(data_range.start as usize)..(data_range.end as usize)];
+                if let (_, OwnedBindingResource::Data(owned)) = &mut bind_group.bindings.0[entry_idx]
+                {
+                    owned.0.copy_from_slice(bytes);
+                }
+                self.pending_uniform_writes.push((
+                    existing_binding_id.group,
+                    entry_idx,
+                    *uniform_index,
+                ));
+            }
+        }
+
+        true
+    }
+
+    /// Flushes any pending in-place POD uniform writes queued by [`Self::try_update_data`].
+    fn write_buffers(&mut self, render_queue: &RenderQueue) {
+        for (group, entry_idx, uniform_index) in self.pending_uniform_writes.drain(..) {
+            if let Some(Some(MaterialNonBindlessAllocatedBindGroup::Prepared {
+                bind_group,
+                uniform_buffers,
+                ..
+            })) = self.bind_groups.get(*group as usize)
+                && let Some(buffer) = uniform_buffers.get(uniform_index)
+                && let Some((_, OwnedBindingResource::Data(owned))) =
+                    bind_group.bindings.0.get(entry_idx)
+            {
+                render_queue.write_buffer(buffer, 0, &owned.0);
+            }
+        }
     }
 
     /// Deallocates the bind group with the given binding ID.
@@ -2478,6 +2856,8 @@ impl MaterialBindGroupNonBindlessAllocator {
         debug_assert!(self.bind_groups[*binding_id.group as usize].is_some());
         self.bind_groups[*binding_id.group as usize] = None;
         self.to_prepare.remove(&binding_id.group);
+        self.pending_uniform_writes
+            .retain(|(group, _, _)| *group != binding_id.group);
         self.free_indices.push(binding_id.group);
     }
 
@@ -2520,20 +2900,35 @@ impl MaterialBindGroupNonBindlessAllocator {
                 panic!("Allocation didn't exist or was already prepared");
             };
 
-            // Pack any `Data` into uniform buffers.
+            // Pack any `Data` into uniform buffers and capture entry metadata for in-place updates.
             let mut uniform_buffers = vec![];
+            let mut entry_meta = Vec::with_capacity(unprepared_bind_group.binding_resources.len());
             for (index, binding) in unprepared_bind_group.binding_resources.iter() {
-                let UnpreparedBindingResource::Data(ref data_range) = *binding else {
-                    continue;
-                };
-                let label = format!("material uniform data {}", *index);
-                let uniform_buffer = render_device.create_buffer_with_data(&BufferInitDescriptor {
-                    label: Some(&label),
-                    contents: &unprepared_bind_group.data_buffer
-                        [(data_range.start as usize)..(data_range.end as usize)],
-                    usage: BufferUsages::COPY_DST | BufferUsages::UNIFORM,
-                });
-                uniform_buffers.push(uniform_buffer);
+                match *binding {
+                    UnpreparedBindingResource::Data(ref data_range) => {
+                        let label = format!("material uniform data {}", *index);
+                        let bytes = &unprepared_bind_group.data_buffer
+                            [(data_range.start as usize)..(data_range.end as usize)];
+                        let uniform_buffer =
+                            render_device.create_buffer_with_data(&BufferInitDescriptor {
+                                label: Some(&label),
+                                contents: bytes,
+                                usage: BufferUsages::COPY_DST | BufferUsages::UNIFORM,
+                            });
+                        entry_meta.push(NonBindlessEntryMeta::Data {
+                            binding: *index,
+                            uniform_index: uniform_buffers.len(),
+                            byte_len: bytes.len(),
+                        });
+                        uniform_buffers.push(uniform_buffer);
+                    }
+                    _ => {
+                        entry_meta.push(NonBindlessEntryMeta::Resource {
+                            binding: *index,
+                            id: BindingResourceId::from(binding),
+                        });
+                    }
+                }
             }
 
             // Create bind group entries.
@@ -2572,6 +2967,7 @@ impl MaterialBindGroupNonBindlessAllocator {
                     },
                     layout: bind_group_layout,
                     uniform_buffers,
+                    entry_meta,
                 });
         }
     }
@@ -2683,6 +3079,7 @@ impl MaterialDataBuffer {
         // Calculate the range we're going to copy to.
         let start = slot as usize * self.aligned_element_size as usize;
         let end = (slot as usize + 1) * self.aligned_element_size as usize;
+        let prev_len = self.buffer.values().len();
 
         // Resize the buffer if necessary.
         if self.buffer.len() < end {
@@ -2697,7 +3094,12 @@ impl MaterialDataBuffer {
 
         // Mark the buffer dirty, and finish up.
         self.len += 1;
-        self.buffer.dirty = BufferDirtyState::NeedsReserve;
+        if end <= self.buffer.capacity() && self.buffer.buffer().is_some() {
+            let dirty_start = prev_len.min(start);
+            self.buffer.mark_dirty_range(dirty_start..end);
+        } else {
+            self.buffer.mark_needs_reserve();
+        }
         slot
     }
 
@@ -2711,10 +3113,7 @@ impl MaterialDataBuffer {
         let end = (slot as usize + 1) * self.aligned_element_size as usize;
 
         self.buffer.values_mut()[start..end].copy_from_slice(data);
-
-        if self.buffer.dirty == BufferDirtyState::Clean {
-            self.buffer.dirty = BufferDirtyState::NeedsUpload;
-        }
+        self.buffer.mark_dirty_range(start..end);
     }
 
     /// Marks the given slot as free.
@@ -2771,18 +3170,35 @@ impl MaterialBindGroupAllocators {
     where
         M: AsBindGroup + 'static,
     {
-        self.insert(
-            TypeId::of::<M>(),
-            MaterialBindGroupAllocator::new(
-                render_device,
-                M::label(),
-                material_uses_bindless_resources::<M>(render_device)
-                    .then(|| M::bindless_descriptor())
-                    .flatten(),
-                M::bind_group_layout_descriptor(render_device),
-                M::bindless_slot_count(),
-            ),
+        self.next_layout_group = self.next_layout_group.wrapping_add(1).max(1);
+        let mut allocator = MaterialBindGroupAllocator::new(
+            render_device,
+            M::label(),
+            material_uses_bindless_resources::<M>(render_device)
+                .then(|| M::bindless_descriptor_for_device(render_device))
+                .flatten(),
+            M::bind_group_layout_descriptor(render_device),
+            M::bindless_slot_count(),
         );
+        let group = self.next_layout_group;
+        allocator.set_layout_group(group);
+        let type_id = TypeId::of::<M>();
+        if self.by_layout_group.len() <= group as usize {
+            self.by_layout_group.resize(group as usize + 1, None);
+        }
+        self.by_layout_group[group as usize] = Some(type_id);
+        self.insert(type_id, allocator);
+    }
+
+    /// Returns the [`MaterialBindGroupAllocator`] registered for `layout_group`, if any.
+    #[inline]
+    pub fn get_by_layout_group(&self, layout_group: u32) -> Option<&MaterialBindGroupAllocator> {
+        let type_id = self
+            .by_layout_group
+            .get(layout_group as usize)
+            .copied()
+            .flatten()?;
+        self.allocators.get(&type_id)
     }
 }
 
@@ -3078,6 +3494,329 @@ mod tests {
             }
             slab.free(keeper, &descriptor);
             assert_eq!(slab.allocated_resource_count, 0);
+        }
+
+        #[test]
+        fn material_data_buffer_tracks_partial_dirty_ranges() {
+            let (device, queue) = create_dummy_device();
+            let mut data = MaterialDataBuffer::new(BindingNumber(101), 16);
+            let s0 = data.insert(&[1u8; 16]);
+            let s1 = data.insert(&[2u8; 16]);
+            let s2 = data.insert(&[3u8; 16]);
+            assert_eq!((s0, s1, s2), (0, 1, 2));
+            assert_eq!(data.buffer.dirty, BufferDirtyState::NeedsReserve);
+            assert_eq!(data.buffer.dirty_range, None);
+
+            data.buffer.prepare(&device);
+            data.buffer.write(&device, &queue);
+            assert_eq!(data.buffer.dirty, BufferDirtyState::Clean);
+            assert_eq!(data.buffer.dirty_range, None);
+
+            // Single-slot update marks only that slot's byte range.
+            data.set(s1, &[9u8; 16]);
+            assert_eq!(data.buffer.dirty, BufferDirtyState::NeedsUpload);
+            assert_eq!(data.buffer.dirty_range, Some(16..32));
+
+            // Second update unions the range.
+            data.set(s2, &[8u8; 16]);
+            assert_eq!(data.buffer.dirty_range, Some(16..48));
+
+            data.buffer.write(&device, &queue);
+            assert_eq!(data.buffer.dirty, BufferDirtyState::Clean);
+            assert_eq!(data.buffer.dirty_range, None);
+            assert_eq!(&data.buffer.values()[16..32], &[9u8; 16]);
+            assert_eq!(&data.buffer.values()[32..48], &[8u8; 16]);
+
+            // Insert within existing geometric capacity (64 B) stays a partial dirty-range upload.
+            data.set(s0, &[7u8; 16]);
+            assert_eq!(data.buffer.dirty_range, Some(0..16));
+            let s3 = data.insert(&[4u8; 16]);
+            assert_eq!(s3, 3);
+            assert_eq!(data.buffer.dirty, BufferDirtyState::NeedsUpload);
+            assert_eq!(data.buffer.dirty_range, Some(0..64));
+
+            data.buffer.write(&device, &queue);
+            assert_eq!(data.buffer.dirty, BufferDirtyState::Clean);
+
+            // Freeing and reusing a slot stays a single-slot partial dirty-range upload.
+            data.remove(s1);
+            let reused = data.insert(&[5u8; 16]);
+            assert_eq!(reused, s1);
+            assert_eq!(data.buffer.dirty, BufferDirtyState::NeedsUpload);
+            assert_eq!(data.buffer.dirty_range, Some(16..32));
+            data.buffer.write(&device, &queue);
+            assert_eq!(data.buffer.dirty, BufferDirtyState::Clean);
+
+            // Growing past geometric capacity (64 B -> 80 B) escalates to NeedsReserve.
+            let s4 = data.insert(&[6u8; 16]);
+            assert_eq!(s4, 4);
+            assert_eq!(data.buffer.dirty, BufferDirtyState::NeedsReserve);
+            assert_eq!(data.buffer.dirty_range, None);
+            assert!(data.buffer.prepare(&device));
+            assert_eq!(data.buffer.capacity(), 128);
+        }
+
+        #[test]
+        fn slab_retains_bind_group_when_binding_arrays_and_buffers_do_not_change() {
+            let (device, queue) = create_dummy_device();
+            let (descriptor, mut slab) = texture_slab();
+            let sampler = device.create_sampler(&SamplerDescriptor::default());
+            let (a, b) = (view(&device), view(&device));
+
+            let first = slab
+                .try_allocate(&mut material([&a, &a, &a], &sampler), 8)
+                .unwrap();
+            assert!(slab.bindless_index_tables[0].buffer.prepare(&device));
+            slab.bindless_index_tables[0].buffer.write(&device, &queue);
+            let empty_layout = device.create_bind_group_layout(None, &[]);
+            slab.bind_group = Some(device.create_bind_group(None, &empty_layout, &[]));
+
+            // Allocating another material referencing only already-resident resources inside
+            // existing index-table capacity keeps the cached BindGroup alive and uses a partial upload.
+            let second = slab
+                .try_allocate(&mut material([&a, &a, &a], &sampler), 8)
+                .unwrap();
+            assert!(slab.bind_group.is_some());
+            assert_eq!(
+                slab.bindless_index_tables[0].buffer.dirty,
+                BufferDirtyState::NeedsUpload
+            );
+            assert_eq!(slab.bindless_index_tables[0].buffer.dirty_range, Some(4..8));
+
+            // Freeing `second` decrements refcounts from 2 -> 1 without emptying any array slot,
+            // so the cached BindGroup stays valid.
+            slab.free(second, &descriptor);
+            assert!(slab.bind_group.is_some());
+
+            // Introducing a brand-new texture `b` mutates the binding array and invalidates BindGroup.
+            let third = slab
+                .try_allocate(&mut material([&b, &a, &a], &sampler), 8)
+                .unwrap();
+            assert!(slab.bind_group.is_none());
+
+            // Re-stamp BindGroup; freeing `third` empties `b`'s slot (refcount 1 -> 0) -> invalidates.
+            slab.bind_group = Some(device.create_bind_group(None, &empty_layout, &[]));
+            slab.free(third, &descriptor);
+            assert!(slab.bind_group.is_none());
+
+            slab.free(first, &descriptor);
+            assert_eq!(slab.allocated_resource_count, 0);
+        }
+
+        #[test]
+        fn omitted_optional_bindless_indices_do_not_corrupt_refcounts_on_free() {
+            let (device, _queue) = create_dummy_device();
+            let (descriptor, mut slab) = texture_slab();
+            let sampler = device.create_sampler(&SamplerDescriptor::default());
+            let (a, b) = (view(&device), view(&device));
+
+            // Full material occupying indices 0, 1, 2, 3.
+            let full = slab
+                .try_allocate(&mut material([&a, &a, &a], &sampler), 8)
+                .unwrap();
+            assert_eq!(slab.allocated_resource_count, 2);
+
+            // Partial material binding only index 0 and index 3 (omitting indices 1 and 2).
+            let mut partial = BindGroupBuilder::default();
+            partial.binding_resources.push((
+                0,
+                UnpreparedBindingResource::TextureView(TextureViewDimension::D2, b.clone()),
+            ));
+            partial.binding_resources.push((
+                3,
+                UnpreparedBindingResource::Sampler(SamplerBindingType::Filtering, sampler.clone()),
+            ));
+            let part = slab.try_allocate(&mut partial, 8).unwrap();
+            assert_eq!(slab.allocated_resource_count, 3);
+
+            // Same partial bindings pass `try_update_data`; switching to full forces reallocation.
+            assert!(slab.try_update_data(part, &mut partial));
+            assert!(!slab.try_update_data(part, &mut material([&b, &a, &a], &sampler)));
+            assert!(!slab.try_update_data(full, &mut partial));
+
+            // Freeing the partial material must not touch `a`'s refcount at slot 0.
+            slab.free(part, &descriptor);
+            assert_eq!(slab.allocated_resource_count, 2);
+            slab.free(full, &descriptor);
+            assert_eq!(slab.allocated_resource_count, 0);
+            assert_eq!(slab.live_allocation_count, 0);
+        }
+
+        #[test]
+        fn sampler_cap_spills_independently_of_texture_slab_capacity() {
+            use crate::render_resource::create_bindless_bind_group_layout_entries;
+
+            let entries = create_bindless_bind_group_layout_entries(
+                4,
+                16384,
+                BindingNumber(0),
+                &[
+                    BindlessResourceType::Texture2d,
+                    BindlessResourceType::SamplerFiltering,
+                    BindlessResourceType::SamplerComparison,
+                ],
+            );
+            let count_for = |binding: u32| {
+                entries
+                    .iter()
+                    .find(|e| e.binding == binding)
+                    .and_then(|e| e.count)
+                    .map(|c| c.get())
+            };
+            assert_eq!(
+                count_for(BindlessResourceType::Texture2d.binding_number().unwrap().0),
+                Some(16384)
+            );
+            assert_eq!(
+                count_for(
+                    BindlessResourceType::SamplerFiltering
+                        .binding_number()
+                        .unwrap()
+                        .0
+                ),
+                Some(SAMPLER_BINDLESS_LIMIT)
+            );
+            assert_eq!(
+                count_for(
+                    BindlessResourceType::SamplerComparison
+                        .binding_number()
+                        .unwrap()
+                        .0
+                ),
+                Some(SAMPLER_BINDLESS_LIMIT)
+            );
+
+            let (device, _queue) = create_dummy_device();
+            let (descriptor, _) = texture_slab();
+            let mut allocator = MaterialBindGroupBindlessAllocator::new(
+                &device,
+                "test_single_slab",
+                descriptor,
+                BindGroupLayoutDescriptor::new("test_single_slab", &[]),
+                Some(BindlessSlabResourceLimit::Custom(16384)),
+            );
+            assert_eq!(allocator.slab_capacity, 16384);
+            assert_eq!(allocator.sampler_slab_capacity, SAMPLER_BINDLESS_LIMIT);
+
+            // 300 distinct textures sharing 1 sampler all stay in slab 0.
+            let shared_sampler = device.create_sampler(&SamplerDescriptor::default());
+            for _ in 0..300 {
+                let tex = view(&device);
+                let id = allocator.allocate_unprepared(&mut material([&tex, &tex, &tex], &shared_sampler));
+                assert_eq!(id.group, MaterialBindGroupIndex(0));
+            }
+            assert_eq!(allocator.slabs.len(), 1);
+
+            // 255 more distinct samplers fill slab 0's sampler array to 256,
+            // and the 257th unique sampler cleanly spills to slab 1.
+            let shared_tex = view(&device);
+            for _ in 1..SAMPLER_BINDLESS_LIMIT {
+                let s = device.create_sampler(&SamplerDescriptor::default());
+                let id = allocator.allocate_unprepared(&mut material([&shared_tex, &shared_tex, &shared_tex], &s));
+                assert_eq!(id.group, MaterialBindGroupIndex(0));
+            }
+            assert_eq!(allocator.slabs.len(), 1);
+            let overflow_sampler = device.create_sampler(&SamplerDescriptor::default());
+            let spilled = allocator.allocate_unprepared(&mut material(
+                [&shared_tex, &shared_tex, &shared_tex],
+                &overflow_sampler,
+            ));
+            assert_eq!(spilled.group, MaterialBindGroupIndex(1));
+            assert_eq!(allocator.slabs.len(), 2);
+        }
+
+        #[test]
+        fn non_bindless_try_update_data_updates_uniform_in_place() {
+            let (device, queue) = create_dummy_device();
+            let mut allocator = MaterialBindGroupNonBindlessAllocator::new("test_non_bindless");
+            let tex_a = view(&device);
+            let tex_b = view(&device);
+            let layout = BindGroupLayoutDescriptor::new("test_non_bindless", &[]);
+
+            let build_unprepared = |bytes: &[u8], tex: &TextureView| {
+                let mut b = BindGroupBuilder::default();
+                b.data_buffer.extend_from_slice(bytes);
+                b.binding_resources
+                    .push((0, UnpreparedBindingResource::Data(0..bytes.len() as u32)));
+                b.binding_resources.push((
+                    1,
+                    UnpreparedBindingResource::TextureView(TextureViewDimension::D2, tex.clone()),
+                ));
+                b
+            };
+
+            let mut initial = build_unprepared(&[1u8; 16], &tex_a);
+            let binding_id = allocator.allocate_unprepared(&mut initial, layout.clone());
+
+            // Simulate preparation without requiring a full PipelineCache.
+            let unprepared = match mem::take(&mut allocator.bind_groups[*binding_id.group as usize])
+            {
+                Some(MaterialNonBindlessAllocatedBindGroup::Unprepared { bind_group, .. }) => {
+                    bind_group
+                }
+                _ => panic!("expected unprepared bind group"),
+            };
+            let uniform_buffer = device.create_buffer_with_data(&BufferInitDescriptor {
+                label: Some("u0"),
+                contents: &unprepared.data_buffer[0..16],
+                usage: BufferUsages::COPY_DST | BufferUsages::UNIFORM,
+            });
+            let empty_layout = device.create_bind_group_layout(None, &[]);
+            let bind_group = device.create_bind_group(None, &empty_layout, &[]);
+            allocator.to_prepare.clear();
+            allocator.bind_groups[*binding_id.group as usize] =
+                Some(MaterialNonBindlessAllocatedBindGroup::Prepared {
+                    bind_group: PreparedBindGroup {
+                        bindings: unprepared.into_binding_resources(),
+                        bind_group,
+                    },
+                    layout,
+                    uniform_buffers: vec![uniform_buffer],
+                    entry_meta: vec![
+                        NonBindlessEntryMeta::Data {
+                            binding: 0,
+                            uniform_index: 0,
+                            byte_len: 16,
+                        },
+                        NonBindlessEntryMeta::Resource {
+                            binding: 1,
+                            id: BindingResourceId::TextureView(
+                                TextureViewDimension::D2,
+                                tex_a.id(),
+                            ),
+                        },
+                    ],
+                });
+
+            // Same texture + same POD length hits in-place update fast-path.
+            let mut updated = build_unprepared(&[42u8; 16], &tex_a);
+            assert!(allocator.try_update_data(binding_id, &mut updated));
+            assert_eq!(allocator.pending_uniform_writes.len(), 1);
+            allocator.write_buffers(&queue);
+            assert!(allocator.pending_uniform_writes.is_empty());
+
+            // Verify retained OwnedData reflects the new POD bytes (for shader-buffer unprepare).
+            if let Some(MaterialNonBindlessAllocatedBindGroup::Prepared { bind_group, .. }) =
+                &allocator.bind_groups[*binding_id.group as usize]
+            {
+                match &bind_group.bindings.0[0].1 {
+                    OwnedBindingResource::Data(owned) => assert_eq!(&owned.0, &[42u8; 16]),
+                    other => panic!("expected Data binding, got {other:?}"),
+                }
+            } else {
+                panic!("expected prepared bind group");
+            }
+
+            // Different texture rejects in-place update.
+            let mut changed_tex = build_unprepared(&[42u8; 16], &tex_b);
+            assert!(!allocator.try_update_data(binding_id, &mut changed_tex));
+
+            // Different POD byte length rejects in-place update.
+            let mut changed_len = build_unprepared(&[42u8; 32], &tex_a);
+            assert!(!allocator.try_update_data(binding_id, &mut changed_len));
+
+            allocator.free(binding_id);
+            assert!(allocator.pending_uniform_writes.is_empty());
         }
     }
 }

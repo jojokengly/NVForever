@@ -19,6 +19,7 @@ pub(crate) struct ReflectedClouds {
     pub image: Option<Handle<Image>>,
     pub ready: Arc<Mutex<Option<AssetId<Image>>>>,
     pub proxy: Option<Entity>,
+    pub ndc_bounds: Option<(Vec2, Vec2)>,
     target: Option<Target>,
     material: Option<Handle<CloudVolumeMaterial>>,
 }
@@ -66,6 +67,7 @@ impl ReflectedClouds {
             images.remove(&image);
         }
         self.target = None;
+        self.ndc_bounds = None;
         self.ready = Arc::default();
     }
 }
@@ -118,6 +120,7 @@ fn follow(
             state.material = Some(material);
         }
     }
+    state.ndc_bounds = if state.image.is_some() { gate.ndc_bounds } else { None };
     let drawing = shown.0 && state.image.as_ref().is_some_and(|image| {
         state.ready.lock().is_ok_and(|ready| *ready == Some(image.id()))
     });
@@ -160,7 +163,7 @@ mod tests {
         let mut app = App::new();
         app.init_resource::<Assets<Image>>().init_resource::<Assets<CloudVolumeMaterial>>()
             .init_resource::<ReflectedClouds>().init_resource::<MediumOutput>()
-            .init_resource::<CloudVolumeShown>().insert_resource(ReflectionGate { plane: Some((7, 100.0)), last_in_view: None })
+            .init_resource::<CloudVolumeShown>().insert_resource(ReflectionGate { plane: Some((7, 100.0)), last_in_view: None, ndc_bounds: None })
             .insert_resource(MediumRequest { trace: Some(SourceFrame {
                 clouds: default(), composer: None, composer_entity: None, distance_scale: 1.0, noise: None, weather: None,
             }), ..default() })

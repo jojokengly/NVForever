@@ -373,6 +373,42 @@ fn take_an_item_by_its_bounds_then_open_the_chest_behind_it() {
 }
 
 #[test]
+fn pick_scratch_respects_ties_visibility_and_live_kind_changes() {
+    use bevy::ecs::system::RunSystemOnce;
+    let mut app = scene(&[]);
+    let stim = visual(&mut app, STIM_REF, [60.0, 0.0, 100.0]);
+    let chest = visual(&mut app, CHEST_REF, [60.0, 0.0, 100.0]);
+    let hidden = visual(&mut app, CHAIR_REF, [40.0, 0.0, 100.0]);
+    app.world_mut().entity_mut(hidden).insert(InheritedVisibility::HIDDEN);
+    let drawn_only = visual(&mut app, LEVER_REF, [40.0, 0.0, 100.0]);
+    app.world_mut().entity_mut(drawn_only).insert(crate::DrawOnly);
+    let first = app.world_mut().run_system_once(|visuals: crate::PickVisuals| {
+        let (reference, ..) = visuals.iter().find(|(_, _, _, visible)| visible.get()).unwrap();
+        reference.0
+    }).unwrap();
+    app.update();
+    assert_eq!(target(&app), Some((first, Source::Bounds)));
+
+    app.world_mut().entity_mut(stim).insert(InheritedVisibility::HIDDEN);
+    app.update();
+    assert_eq!(target(&app), Some((CHEST_REF, Source::Bounds)));
+    // A big container yields to a smaller item, then stops yielding when a script
+    // changes its base to furniture. The live category must be recomputed on each pick.
+    app.world_mut().entity_mut(chest).insert(Aabb { center: Vec3::ZERO.into(), half_extents: Vec3::splat(6.0).into() });
+    app.world_mut().entity_mut(stim).insert(InheritedVisibility::VISIBLE);
+    app.update();
+    assert_eq!(target(&app), Some((STIM_REF, Source::Bounds)));
+    app.world_mut().resource_mut::<SimState>().world.get(FormId(CHEST_REF)).unwrap().base = FormId(CHAIR);
+    app.update();
+    assert_eq!(target(&app), Some((CHEST_REF, Source::Bounds)));
+
+    app.world_mut().despawn(chest);
+    app.world_mut().entity_mut(stim).insert(InheritedVisibility::HIDDEN);
+    app.update();
+    assert_eq!(target(&app), None, "the previous pick's bounds were cleared");
+}
+
+#[test]
 fn walls_and_reach_limit_the_bounds() {
     // A wall (a non-activatable reference) in front of the item hides it.
     let mut app = scene(&[(0x999, 40.0)]);

@@ -487,7 +487,7 @@ impl Character {
             race: p.race,
             level: p.level,
             xp: p.xp,
-            perks: p.perks.clone(),
+            perks: (*p.perks).clone(),
             perk_order: p.perk_order.clone(),
             tag_skills: p.tag_skills.clone(),
             tag_slots: p.tag_slots.clone(),
@@ -516,7 +516,7 @@ impl Character {
         p.race = self.race;
         p.level = self.level;
         p.xp = self.xp;
-        p.perks = self.perks.clone();
+        *p.perks = self.perks.clone();
         p.perk_order = self.perk_order.clone();
         p.tag_skills = self.tag_skills.clone();
         p.tag_slots = self.tag_slots.clone();

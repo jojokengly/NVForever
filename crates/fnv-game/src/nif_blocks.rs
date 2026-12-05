@@ -318,6 +318,15 @@ impl SceneMirror {
         self.identified.insert((r, view), Some(model));
     }
 
+    /// Refresh a published model in place only while its entity identity still matches.
+    pub fn identified_tree_mut(&mut self, r: FormId, view: ModelView, model: u64) -> Option<&mut [SceneNode]> {
+        let key = (r, self.resolve_view(r, view));
+        if self.identified.get(&key) != Some(&Some(model)) {
+            return None;
+        }
+        self.trees.get_mut(&key).map(Vec::as_mut_slice)
+    }
+
     /// A shape's alpha (`alpha`) or stencil property value for the session's reads and
     /// for the engine to draw ([`SceneEdit::AlphaProperty`] / [`SceneEdit::StencilProperty`]),
     /// kept over the trees the engine tells next; false without the node or that

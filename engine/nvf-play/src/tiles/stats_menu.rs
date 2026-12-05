@@ -1389,6 +1389,9 @@ pub(crate) trait PageFonts {
     fn text_size(&mut self, _font: f64, _text: &str, _wrap: Option<f64>) -> Option<(f64, f64)> {
         None
     }
+    fn text_metrics(&self) -> super::draw::TextMetricsRevision {
+        super::draw::TextMetricsRevision::default()
+    }
 }
 
 impl PageFonts for FontKit<'_> {
@@ -1404,6 +1407,9 @@ impl PageFonts for FontKit<'_> {
     }
     fn text_size(&mut self, font: f64, text: &str, wrap: Option<f64>) -> Option<(f64, f64)> {
         Some(self.menu_measure(&[font])(font, text, wrap))
+    }
+    fn text_metrics(&self) -> super::draw::TextMetricsRevision {
+        FontKit::text_metrics(self)
     }
 }
 

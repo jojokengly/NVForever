@@ -70,6 +70,34 @@ fn perk_ability_spells_index_grants_keeps_and_removes_stale_abilities() {
 }
 
 #[test]
+fn effect_candidates_match_rebuilds_across_pose_changes_and_direct_actor_sync() {
+    let (mut data, mut forms, refs) = empty_game();
+    let npc = FormId(0x7001);
+    let spell = FormId(0x7002);
+    let race = FormId(0x7003);
+    let cell = FormId(0x7004);
+    forms.sigs.insert(npc, *b"NPC_");
+    data.actors.insert(npc, crate::data::ActorDef { race: Some(race), ..Default::default() });
+    data.spell_types.insert(spell, crate::abilities::SPELL_ABILITY);
+    data.race_spells.insert(race, vec![spell]);
+
+    let mut world = World::new(&forms, &refs, SimConfig::default());
+    let actor = world.place(npc, Some(cell), [0.0; 3], [0.0; 3], 1).unwrap();
+    let mut g = Game::new(&data, world, GameConfig::default());
+    g.loaded_cells.insert(cell);
+    assert!(g.effects_actors().contains(&actor));
+    for (i, actor_cell) in [Some(cell), Some(cell), None, Some(cell)].into_iter().enumerate() {
+        g.world.set_actor_pose(actor, actor_cell, [i as f32; 3], 0.0).unwrap();
+        g.sync_actor_effects(actor);
+        assert!(g.extra[&actor].spells.contains(&spell));
+        let cached = g.effects_actors();
+        assert_eq!(cached.contains(&actor), actor_cell == Some(cell));
+        g.placed_effect_actors = None;
+        assert_eq!(cached, g.effects_actors());
+    }
+}
+
+#[test]
 fn give_abilities_reverts_race_abilities_when_override_is_cleared() {
     let (mut data, mut forms, refs) = empty_game();
     let base_race = FormId(0x0000_6001);

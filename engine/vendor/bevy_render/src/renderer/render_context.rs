@@ -19,11 +19,44 @@ use bevy_log::info_span;
 #[cfg(not(target_arch = "wasm32"))]
 use bevy_tasks::ComputeTaskPool;
 use core::marker::PhantomData;
+use std::sync::{Mutex, MutexGuard};
 use wgpu::CommandBuffer;
+
+struct SharedEncoder {
+    encoder: CommandEncoder,
+    #[cfg(not(target_arch = "wasm32"))]
+    heavy: bool,
+    #[cfg(feature = "trace")]
+    name: Cow<'static, str>,
+}
 
 #[derive(Default)]
 struct PendingCommandBuffersInner {
     commands: Vec<PendingCommandBuffer>,
+    shared_encoder: Option<SharedEncoder>,
+    /// True while a [`RenderContext`] currently holds the shared encoder slot.
+    in_flight_shared: bool,
+    /// Command buffers recorded concurrently while another system held the shared encoder;
+    /// drained immediately after that shared encoder flushes so topological order is preserved.
+    deferred_concurrent: Vec<PendingCommandBuffer>,
+}
+
+impl PendingCommandBuffersInner {
+    fn flush_shared_encoder(&mut self) {
+        if let Some(shared) = self.shared_encoder.take() {
+            let cmd = finish_or_early(
+                shared.encoder,
+                #[cfg(not(target_arch = "wasm32"))]
+                shared.heavy,
+                #[cfg(feature = "trace")]
+                shared.name,
+            );
+            self.commands.push(cmd);
+        }
+        if !self.deferred_concurrent.is_empty() {
+            self.commands.append(&mut self.deferred_concurrent);
+        }
+    }
 }
 
 enum PendingCommandBuffer {
@@ -39,18 +72,74 @@ enum PendingCommandBuffer {
     Early(alloc::sync::Arc<early::EarlyFinish>),
 }
 
+/// Returns true for multi-draw geometry/shadow/fullscreen render systems whose command encoders
+/// contain enough recorded work to justify off-thread [`early::EarlyFinish`] submission
+/// instead of finishing inline [design].
+#[cfg(not(target_arch = "wasm32"))]
+fn is_heavy_render_system(name: &str) -> bool {
+    name.contains("shadow_pass")
+        || name.contains("prepass")
+        || name.contains("main_opaque_pass")
+        || name.contains("main_transparent_pass")
+        || name.contains("main_transmissive_pass")
+        || name.contains("deferred_opaque_pass")
+        || name.contains("ao_lighting_pass")
+        || name.contains("medium_trace_pass")
+}
+
+fn short_system_name(name: &str) -> &str {
+    let short = name.split('<').next().unwrap_or(name);
+    short.rsplit("::").next().unwrap_or(short)
+}
+
+/// Coarse phase boundaries where the shared command encoder is split and dispatched to
+/// [`early::EarlyFinish`] so command-buffer finishing overlaps with subsequent phases
+/// instead of stalling at queue submission [design].
+fn is_coarse_split_after(name: &str) -> bool {
+    let short = short_system_name(name);
+    short == "late_prepass" || short.starts_with("main_transparent_pass")
+}
+
+fn finish_or_early(
+    encoder: CommandEncoder,
+    #[cfg(not(target_arch = "wasm32"))] heavy: bool,
+    #[cfg(feature = "trace")] name: Cow<'static, str>,
+) -> PendingCommandBuffer {
+    #[cfg(target_arch = "wasm32")]
+    {
+        PendingCommandBuffer::Encoder {
+            encoder,
+            #[cfg(feature = "trace")]
+            name,
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if heavy {
+            PendingCommandBuffer::Early(early::EarlyFinish::start(
+                encoder,
+                #[cfg(feature = "trace")]
+                name,
+            ))
+        } else {
+            #[cfg(feature = "trace")]
+            let _span = info_span!("finish_command_buffer", system = name.as_ref()).entered();
+            PendingCommandBuffer::Buffer(encoder.finish())
+        }
+    }
+}
+
 /// NVForever early finish (#1427). Upstream finishes every pending encoder at once, in
 /// `submit_pending_command_buffers`, while the render thread waits. Here an encoder is
-/// handed to the compute threads as soon as the system that recorded it is done
-/// ([`RenderContextState`]'s `queue`), so most are finished by the time the frame is
-/// submitted. Whichever of a compute thread or the submission reaches an encoder first
-/// finishes it; the submission waits only for one already being finished. The command
-/// buffers are submitted in the same order as upstream.
+/// handed to the compute threads as soon as its coarse phase finishes, so most are
+/// finished by the time the frame is submitted. Whichever of a compute thread or the
+/// submission reaches an encoder first finishes it; the submission waits only for one
+/// already being finished. The command buffers are submitted in the same order as upstream.
 #[cfg(not(target_arch = "wasm32"))]
 mod early {
     use super::*;
     use alloc::sync::Arc;
-    use std::sync::{Condvar, Mutex};
+    use std::sync::Condvar;
 
     enum State {
         Waiting {
@@ -181,7 +270,7 @@ mod early {
     }
 }
 
-wgpu_wrapper!(struct WgpuPendingCommandBuffersInner(PendingCommandBuffersInner));
+wgpu_wrapper!(struct WgpuPendingCommandBuffersInner(Mutex<PendingCommandBuffersInner>));
 
 /// A resource that holds command buffers and encoders that are pending submission to the render queue.
 #[derive(Resource)]
@@ -189,29 +278,66 @@ pub struct PendingCommandBuffers(WgpuPendingCommandBuffersInner);
 
 impl Default for PendingCommandBuffers {
     fn default() -> Self {
-        Self(WgpuPendingCommandBuffersInner::new(
+        Self(WgpuPendingCommandBuffersInner::new(Mutex::new(
             PendingCommandBuffersInner::default(),
-        ))
+        )))
     }
 }
 
 impl PendingCommandBuffers {
-    pub fn push(&mut self, buffers: impl IntoIterator<Item = CommandBuffer>) {
-        self.0
-            .commands
-            .extend(buffers.into_iter().map(PendingCommandBuffer::Buffer));
+    fn lock(&self) -> MutexGuard<'_, PendingCommandBuffersInner> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn append(&mut self, commands: &mut Vec<PendingCommandBuffer>) {
-        self.0.commands.append(commands);
+    pub fn push(&mut self, buffers: impl IntoIterator<Item = CommandBuffer>) {
+        let mut inner = self.lock();
+        inner.flush_shared_encoder();
+        inner
+            .commands
+            .extend(buffers.into_iter().map(PendingCommandBuffer::Buffer));
     }
 
     pub fn push_encoder(&mut self, encoder: CommandEncoder, name: impl Into<Cow<'static, str>>) {
         #[cfg(not(feature = "trace"))]
         let _ = name;
 
-        self.0.commands.push(PendingCommandBuffer::Encoder {
+        let mut inner = self.lock();
+        inner.flush_shared_encoder();
+        inner.commands.push(PendingCommandBuffer::Encoder {
             encoder,
+            #[cfg(feature = "trace")]
+            name: name.into(),
+        });
+    }
+
+    /// Records commands onto the currently open shared encoder when idle, or onto a fresh
+    /// lightweight shared encoder otherwise, preserving strict submission order after all
+    /// previously queued commands without pushing a raw encoder into parallel finish.
+    pub fn record_shared(
+        &mut self,
+        render_device: &RenderDevice,
+        name: impl Into<Cow<'static, str>>,
+        f: impl FnOnce(&mut CommandEncoder),
+    ) {
+        #[cfg(not(feature = "trace"))]
+        let _ = name;
+
+        let mut inner = self.lock();
+        if !inner.in_flight_shared
+            && inner.deferred_concurrent.is_empty()
+            && let Some(shared) = inner.shared_encoder.as_mut()
+        {
+            f(&mut shared.encoder);
+            return;
+        }
+        inner.flush_shared_encoder();
+        let mut encoder =
+            render_device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        f(&mut encoder);
+        inner.shared_encoder = Some(SharedEncoder {
+            encoder,
+            #[cfg(not(target_arch = "wasm32"))]
+            heavy: false,
             #[cfg(feature = "trace")]
             name: name.into(),
         });
@@ -221,7 +347,12 @@ impl PendingCommandBuffers {
         #[cfg(feature = "trace")]
         let _finish_command_buffers_span = info_span!("finish_command_buffers").entered();
 
-        let commands = self.0.commands.drain(..);
+        let commands = {
+            let mut inner = self.lock();
+            inner.flush_shared_encoder();
+            core::mem::take(&mut inner.commands)
+        };
+        let commands = commands.into_iter();
 
         #[cfg(target_arch = "wasm32")]
         {
@@ -235,11 +366,17 @@ impl PendingCommandBuffers {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.commands.is_empty()
+        let inner = self.lock();
+        inner.commands.is_empty()
+            && inner.shared_encoder.is_none()
+            && inner.deferred_concurrent.is_empty()
     }
 
     pub fn len(&self) -> usize {
-        self.0.commands.len()
+        let inner = self.lock();
+        inner.commands.len()
+            + usize::from(inner.shared_encoder.is_some())
+            + inner.deferred_concurrent.len()
     }
 }
 
@@ -257,42 +394,96 @@ fn finish_sequential(
     })
 }
 
+/// Returns true only when multiple raw (unstarted) command encoders remain pending and
+/// justify waking [`ComputeTaskPool::scope`]; at most one raw encoder finishes inline while
+/// any [`early::EarlyFinish`] tasks continue running on background workers [design].
+#[cfg(not(target_arch = "wasm32"))]
+fn should_finish_encoders_in_parallel(encoder_count: usize) -> bool {
+    encoder_count > 1
+}
+
 /// Finishes pending command encoders in parallel on the [`ComputeTaskPool`],
 /// then reassembles the command buffers in their original order.
 #[cfg(not(target_arch = "wasm32"))]
 fn finish_parallel(
     commands: impl Iterator<Item = PendingCommandBuffer>,
 ) -> impl Iterator<Item = CommandBuffer> {
+    struct PendingRawEncoder {
+        index: usize,
+        encoder: CommandEncoder,
+        #[cfg(feature = "trace")]
+        name: Cow<'static, str>,
+    }
+
     let mut command_buffers = Vec::with_capacity(commands.size_hint().0);
-    let mut finished_encoders = ComputeTaskPool::get().scope(|scope| {
-        for (index, command) in commands.into_iter().enumerate() {
-            match command {
-                PendingCommandBuffer::Buffer(command_buffer) => {
-                    command_buffers.push((index, command_buffer));
-                }
-                // NVForever early finish (#1427): most are done by now.
-                PendingCommandBuffer::Early(slot) => match slot.try_take() {
-                    Some(command_buffer) => command_buffers.push((index, command_buffer)),
-                    None => scope.spawn(async move { (index, slot.wait()) }),
-                },
-                PendingCommandBuffer::Encoder {
+    let mut pending_early = Vec::new();
+    let mut pending_encoders = Vec::new();
+    for (index, command) in commands.into_iter().enumerate() {
+        match command {
+            PendingCommandBuffer::Buffer(command_buffer) => {
+                command_buffers.push((index, command_buffer));
+            }
+            // NVForever early finish (#1427): most are done by now.
+            PendingCommandBuffer::Early(slot) => match slot.try_take() {
+                Some(command_buffer) => command_buffers.push((index, command_buffer)),
+                None => pending_early.push((index, slot)),
+            },
+            PendingCommandBuffer::Encoder {
+                encoder,
+                #[cfg(feature = "trace")]
+                name,
+            } => {
+                pending_encoders.push(PendingRawEncoder {
+                    index,
                     encoder,
                     #[cfg(feature = "trace")]
                     name,
-                } => {
-                    scope.spawn(async move {
-                        #[cfg(feature = "trace")]
-                        let _span =
-                            info_span!("finish_command_buffer", system = name.as_ref()).entered();
-                        (index, encoder.finish())
-                    });
-                }
+                });
             }
         }
-    });
+    }
 
-    command_buffers.append(&mut finished_encoders);
-    command_buffers.sort_unstable_by_key(|(index, _)| *index);
+    let had_pending = !pending_encoders.is_empty() || !pending_early.is_empty();
+    if should_finish_encoders_in_parallel(pending_encoders.len()) {
+        let mut finished_encoders = ComputeTaskPool::get().scope(|scope| {
+            for PendingRawEncoder {
+                index,
+                encoder,
+                #[cfg(feature = "trace")]
+                name,
+            } in pending_encoders
+            {
+                scope.spawn(async move {
+                    #[cfg(feature = "trace")]
+                    let _span =
+                        info_span!("finish_command_buffer", system = name.as_ref()).entered();
+                    (index, encoder.finish())
+                });
+            }
+        });
+        command_buffers.append(&mut finished_encoders);
+    } else {
+        for PendingRawEncoder {
+            index,
+            encoder,
+            #[cfg(feature = "trace")]
+            name,
+        } in pending_encoders
+        {
+            #[cfg(feature = "trace")]
+            let _span = info_span!("finish_command_buffer", system = name.as_ref()).entered();
+            command_buffers.push((index, encoder.finish()));
+        }
+    }
+
+    for (index, slot) in pending_early {
+        command_buffers.push((index, slot.wait()));
+    }
+
+    if had_pending {
+        command_buffers.sort_unstable_by_key(|(index, _)| *index);
+    }
+
     command_buffers
         .into_iter()
         .map(|(_, command_buffer)| command_buffer)
@@ -301,22 +492,17 @@ fn finish_parallel(
 #[derive(Default)]
 struct RenderContextStateInner {
     command_encoder: Option<CommandEncoder>,
+    // NVForever coarse encoder coalescing: true when `command_encoder` holds the
+    // shared encoder slot from `PendingCommandBuffers`.
+    borrowed_shared: bool,
     // NVForever encoder spans: ID of the GPU time span currently open on `command_encoder`.
     encoder_span_id: Option<u64>,
-    commands: Vec<PendingCommandBuffer>,
-    render_device: Option<RenderDevice>,
-}
-
-impl RenderContextStateInner {
-    fn flush_encoder(&mut self) {
-        if let Some(encoder) = self.command_encoder.take() {
-            self.commands.push(PendingCommandBuffer::Encoder {
-                encoder,
-                #[cfg(feature = "trace")]
-                name: "RenderContextState::flush_encoder".into(),
-            });
-        }
-    }
+    // NVForever lightweight inline finish: true when the open encoder recorded a heavy
+    // geometry/shadow pass or was split via `nvf_split_encoder`.
+    #[cfg(not(target_arch = "wasm32"))]
+    encoder_heavy: bool,
+    #[cfg(feature = "trace")]
+    encoder_name: Cow<'static, str>,
 }
 
 wgpu_wrapper!(struct WgpuRenderContextStateInner(RenderContextStateInner));
@@ -335,71 +521,12 @@ impl Default for RenderContextState {
     }
 }
 
-impl RenderContextState {
-    fn flush_encoder(&mut self) {
-        self.0.flush_encoder();
-    }
-
-    fn command_encoder(&mut self, label: &str) -> &mut CommandEncoder {
-        let render_device = self
-            .0
-            .render_device
-            .clone()
-            .expect("RenderDevice must be set before accessing command_encoder");
-
-        self.0.command_encoder.get_or_insert_with(|| {
-            render_device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) })
-        })
-    }
-}
-
 impl SystemBuffer for RenderContextState {
-    fn queue(&mut self, _system_meta: &SystemMeta, mut world: DeferredWorld) {
-        #[cfg(feature = "trace")]
-        let _span =
-            info_span!("RenderContextState::apply", system = %_system_meta.name()).entered();
-
-        let inner = &mut *self.0;
-
-        inner.flush_encoder();
-
-        #[cfg(feature = "trace")]
-        for command in &mut inner.commands {
-            if let PendingCommandBuffer::Encoder { name, .. } = command {
-                *name = _system_meta.name().clone().into();
-            }
-        }
-
-        // NVForever early finish (#1427): the system is done recording, so its encoders
-        // can be finished now, on the compute threads.
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            inner.commands = inner
-                .commands
-                .drain(..)
-                .map(|command| match command {
-                    PendingCommandBuffer::Encoder {
-                        encoder,
-                        #[cfg(feature = "trace")]
-                        name,
-                    } => PendingCommandBuffer::Early(early::EarlyFinish::start(
-                        encoder,
-                        #[cfg(feature = "trace")]
-                        name,
-                    )),
-                    other => other,
-                })
-                .collect();
-        }
-
-        if !inner.commands.is_empty() {
-            let mut pending = world.resource_mut::<PendingCommandBuffers>();
-            pending.append(&mut inner.commands);
-        }
-
-        inner.render_device = None;
-        inner.encoder_span_id = None;
+    fn queue(&mut self, _system_meta: &SystemMeta, _world: DeferredWorld) {
+        // NVForever coarse encoder coalescing: `RenderContext::drop` already returns or
+        // flushes the command encoder to `PendingCommandBuffers` as soon as each render
+        // system completes, so consecutive systems can share one encoder across a phase.
+        self.0.encoder_span_id = None;
     }
 }
 
@@ -415,6 +542,8 @@ fn encoder_spans_on() -> bool {
 impl Drop for RenderContext<'_, '_> {
     fn drop(&mut self) {
         self.end_encoder_span();
+        let split = is_coarse_split_after(self.system_name.as_str());
+        self.release_local_encoder(split);
     }
 }
 
@@ -426,13 +555,120 @@ pub struct RenderContext<'w, 's> {
     state: Deferred<'s, RenderContextState>,
     system_name: SystemName,
     render_device: Res<'w, RenderDevice>,
+    pending: Res<'w, PendingCommandBuffers>,
     diagnostics_recorder: Option<Res<'w, DiagnosticsRecorder>>,
 }
 
 impl<'w, 's> RenderContext<'w, 's> {
-    fn ensure_device(&mut self) {
-        if self.state.0.render_device.is_none() {
-            self.state.0.render_device = Some(self.render_device.clone());
+    fn acquire_encoder(&mut self) -> &mut CommandEncoder {
+        if self.state.0.command_encoder.is_none() {
+            let name = self.system_name.as_str();
+            let mut inner = self.pending.lock();
+            if !inner.in_flight_shared {
+                inner.in_flight_shared = true;
+                self.state.0.borrowed_shared = true;
+                if let Some(shared) = inner.shared_encoder.take() {
+                    self.state.0.command_encoder = Some(shared.encoder);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        self.state.0.encoder_heavy |= shared.heavy;
+                    }
+                    #[cfg(feature = "trace")]
+                    {
+                        self.state.0.encoder_name = shared.name;
+                    }
+                } else {
+                    drop(inner);
+                    let encoder = self.render_device.create_command_encoder(
+                        &wgpu::CommandEncoderDescriptor { label: Some(name) },
+                    );
+                    self.state.0.command_encoder = Some(encoder);
+                    #[cfg(feature = "trace")]
+                    {
+                        self.state.0.encoder_name = Cow::Owned(name.into());
+                    }
+                }
+            } else {
+                drop(inner);
+                self.state.0.borrowed_shared = false;
+                let encoder = self.render_device.create_command_encoder(
+                    &wgpu::CommandEncoderDescriptor { label: Some(name) },
+                );
+                self.state.0.command_encoder = Some(encoder);
+                #[cfg(feature = "trace")]
+                {
+                    self.state.0.encoder_name = Cow::Owned(name.into());
+                }
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if is_heavy_render_system(self.system_name.as_str()) {
+            self.state.0.encoder_heavy = true;
+        }
+        self.state.0.command_encoder.as_mut().unwrap()
+    }
+
+    fn release_local_encoder(&mut self, force_flush: bool) {
+        let encoder = self.state.0.command_encoder.take();
+        let borrowed_shared = core::mem::take(&mut self.state.0.borrowed_shared);
+        #[cfg(not(target_arch = "wasm32"))]
+        let heavy = core::mem::take(&mut self.state.0.encoder_heavy);
+        #[cfg(feature = "trace")]
+        let name = core::mem::take(&mut self.state.0.encoder_name);
+
+        if let Some(encoder) = encoder {
+            if borrowed_shared {
+                let mut guard = self.pending.lock();
+                let inner = &mut *guard;
+                inner.in_flight_shared = false;
+                let has_deferred = !inner.deferred_concurrent.is_empty();
+                if force_flush || has_deferred {
+                    let cmd = finish_or_early(
+                        encoder,
+                        #[cfg(not(target_arch = "wasm32"))]
+                        heavy,
+                        #[cfg(feature = "trace")]
+                        name,
+                    );
+                    inner.commands.push(cmd);
+                    if has_deferred {
+                        inner.commands.append(&mut inner.deferred_concurrent);
+                    }
+                } else {
+                    inner.shared_encoder = Some(SharedEncoder {
+                        encoder,
+                        #[cfg(not(target_arch = "wasm32"))]
+                        heavy,
+                        #[cfg(feature = "trace")]
+                        name,
+                    });
+                }
+            } else {
+                let cmd = finish_or_early(
+                    encoder,
+                    #[cfg(not(target_arch = "wasm32"))]
+                    heavy,
+                    #[cfg(feature = "trace")]
+                    name,
+                );
+                let mut inner = self.pending.lock();
+                if inner.in_flight_shared {
+                    inner.deferred_concurrent.push(cmd);
+                } else {
+                    inner.flush_shared_encoder();
+                    inner.commands.push(cmd);
+                }
+            }
+        } else if borrowed_shared {
+            let mut guard = self.pending.lock();
+            let inner = &mut *guard;
+            inner.in_flight_shared = false;
+            inner.commands.append(&mut inner.deferred_concurrent);
+        } else if force_flush {
+            let mut inner = self.pending.lock();
+            if !inner.in_flight_shared {
+                inner.flush_shared_encoder();
+            }
         }
     }
 
@@ -446,32 +682,35 @@ impl<'w, 's> RenderContext<'w, 's> {
         self.diagnostics_recorder.as_ref().map(Res::clone)
     }
 
-    /// Returns the current command encoder, creating one if it does not already exist.
+    /// Returns the current command encoder, creating or borrowing the shared phase encoder
+    /// if one does not already exist for this system.
     pub fn command_encoder(&mut self) -> &mut CommandEncoder {
-        self.ensure_device();
         self.begin_encoder_span();
-        self.state.command_encoder(self.system_name.as_str())
+        self.acquire_encoder()
     }
 
     // NVForever encoder spans: see `encoder_spans_on`.
     fn begin_encoder_span(&mut self) {
-        if self.state.0.command_encoder.is_some() || !encoder_spans_on() {
+        if self.state.0.encoder_span_id.is_some() || !encoder_spans_on() {
             return;
         }
-        let Some(recorder) = self.diagnostics_recorder.as_deref() else {
+        if self.diagnostics_recorder.is_none() {
             return;
-        };
-        let name = self.system_name.as_str();
-        let short = name.split('<').next().unwrap_or(name);
-        let short = short.rsplit("::").next().unwrap_or(short);
+        }
+        let short = short_system_name(self.system_name.as_str());
         let span_name = alloc::format!("enc:{short}");
-        let encoder = self.state.command_encoder(name);
-        let id = crate::diagnostic::RecordDiagnostics::begin_time_span_id(
-            recorder,
-            encoder,
-            span_name.into(),
-        );
-        self.state.0.encoder_span_id = Some(id);
+        let _ = self.acquire_encoder();
+        if let (Some(recorder), Some(encoder)) = (
+            self.diagnostics_recorder.as_deref(),
+            self.state.0.command_encoder.as_mut(),
+        ) {
+            let id = crate::diagnostic::RecordDiagnostics::begin_time_span_id(
+                recorder,
+                encoder,
+                span_name.into(),
+            );
+            self.state.0.encoder_span_id = Some(id);
+        }
     }
 
     fn end_encoder_span(&mut self) {
@@ -491,16 +730,9 @@ impl<'w, 's> RenderContext<'w, 's> {
         &'a mut self,
         descriptor: RenderPassDescriptor<'_>,
     ) -> TrackedRenderPass<'a> {
-        self.ensure_device();
         self.begin_encoder_span();
-
-        let command_encoder = self.state.0.command_encoder.get_or_insert_with(|| {
-            self.render_device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some(self.system_name.as_str()),
-                })
-        });
-
+        let _ = self.acquire_encoder();
+        let command_encoder = self.state.0.command_encoder.as_mut().unwrap();
         let render_pass = command_encoder.begin_render_pass(&descriptor);
         TrackedRenderPass::new(&self.render_device, render_pass)
     }
@@ -512,17 +744,25 @@ impl<'w, 's> RenderContext<'w, 's> {
     /// not have the submission wait for one long encoder.
     pub fn nvf_split_encoder(&mut self) {
         self.end_encoder_span();
-        self.state.flush_encoder();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.state.0.encoder_heavy = true;
+        }
+        self.release_local_encoder(true);
     }
 
     /// Adds a finished command buffer to be submitted later.
     pub fn add_command_buffer(&mut self, command_buffer: CommandBuffer) {
         self.end_encoder_span();
-        self.state.flush_encoder();
-        self.state
-            .0
-            .commands
-            .push(PendingCommandBuffer::Buffer(command_buffer));
+        self.release_local_encoder(true);
+        let mut inner = self.pending.lock();
+        let cmd = PendingCommandBuffer::Buffer(command_buffer);
+        if inner.in_flight_shared {
+            inner.deferred_concurrent.push(cmd);
+        } else {
+            inner.flush_shared_encoder();
+            inner.commands.push(cmd);
+        }
     }
 }
 
@@ -644,4 +884,27 @@ unsafe impl<'a, D: QueryData + 'static, F: QueryFilter + 'static> SystemParam
 unsafe impl<'w, 's, D: bevy_ecs::query::ReadOnlyQueryData + 'static, F: QueryFilter + 'static>
     bevy_ecs::system::ReadOnlySystemParam for ViewQuery<'w, 's, D, F>
 {
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coarse_split_flushes_after_late_prepass_and_main_transparent_pass() {
+        assert!(is_coarse_split_after("bevy_core_pipeline::core_3d::main_transparent_pass_3d"));
+        assert!(is_coarse_split_after("main_transparent_pass_2d"));
+        assert!(is_coarse_split_after("bevy_core_pipeline::prepass::late_prepass"));
+        assert!(is_coarse_split_after("late_prepass"));
+        assert!(!is_coarse_split_after("late_prepass_build_indirect_parameters"));
+        assert!(!is_coarse_split_after("main_opaque_pass_3d"));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn single_raw_encoder_finishes_inline_without_scope() {
+        assert!(!should_finish_encoders_in_parallel(0));
+        assert!(!should_finish_encoders_in_parallel(1));
+        assert!(should_finish_encoders_in_parallel(2));
+    }
 }

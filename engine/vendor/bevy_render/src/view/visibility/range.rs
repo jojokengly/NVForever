@@ -19,6 +19,7 @@ use nonmax::NonMaxU16;
 use wgpu::{BufferBindingType, BufferUsages};
 
 use crate::{
+    camera::{DirtySpecializationSystems, DirtySpecializations, DirtyWireframeSpecializations},
     render_resource::BufferVec,
     renderer::{RenderDevice, RenderQueue},
     sync_world::{MainEntity, MainEntityHashMap},
@@ -50,7 +51,10 @@ impl Plugin for RenderVisibilityRangePlugin {
 
         render_app
             .init_gpu_resource::<RenderVisibilityRanges>()
-            .add_systems(ExtractSchedule, extract_visibility_ranges)
+            .add_systems(
+                ExtractSchedule,
+                extract_visibility_ranges.in_set(DirtySpecializationSystems::CheckForChanges),
+            )
             .add_systems(
                 Render,
                 write_render_visibility_ranges.in_set(RenderSystems::PrepareResourcesFlush),
@@ -85,8 +89,18 @@ pub struct RenderVisibilityRanges {
 struct RenderVisibilityEntityInfo {
     /// The index of the range within the GPU buffer.
     buffer_index: NonMaxU16,
-    /// True if the range is abrupt: i.e. has no crossfade.
-    is_abrupt: bool,
+    /// True if the range needs fragment crossfade dithering.
+    needs_dither: bool,
+}
+
+/// Returns `true` when `visibility_range` can dither fragments at visible
+/// distances. Abrupt ranges never crossfade, and open-ended resting ranges
+/// (`start_margin.end <= 0.0` and `end_margin.start >= 1.0e7`) evaluate to
+/// dither level `0` everywhere in view and never discard fragments.
+#[inline]
+fn range_needs_dither(visibility_range: &VisibilityRange) -> bool {
+    !visibility_range.is_abrupt()
+        && !(visibility_range.start_margin.end <= 0.0 && visibility_range.end_margin.start >= 1.0e7)
 }
 
 impl Default for RenderVisibilityRanges {
@@ -103,19 +117,25 @@ impl Default for RenderVisibilityRanges {
 }
 
 impl RenderVisibilityRanges {
-    /// Clears the per-frame entity table in preparation for a new frame.
+    /// Removes an entity from the [`RenderVisibilityRanges`], returning its
+    /// previous entry if one existed.
+    fn remove(&mut self, entity: MainEntity) -> Option<RenderVisibilityEntityInfo> {
+        self.entities.remove(&entity)
+    }
+
+    /// Inserts or updates an entity in the [`RenderVisibilityRanges`],
+    /// returning its previous entry if one existed.
     ///
-    /// `range_to_index` and `buffer` are deliberately *not* cleared: the
+    /// `range_to_index` and `buffer` are deliberately never cleared: the
     /// GPU-driven path bakes a range's buffer index into the mesh's
     /// `MeshInputUniform` at extraction and only refreshes it on re-extraction,
     /// so a range must keep the same index for the lifetime of the app or
     /// still-visible meshes would end up pointing at the wrong slot.
-    fn clear(&mut self) {
-        self.entities.clear();
-    }
-
-    /// Inserts a new entity into the [`RenderVisibilityRanges`].
-    fn insert(&mut self, entity: MainEntity, visibility_range: &VisibilityRange) {
+    fn insert(
+        &mut self,
+        entity: MainEntity,
+        visibility_range: &VisibilityRange,
+    ) -> Option<RenderVisibilityEntityInfo> {
         // Reuse this range's slot, or append a new one. Indices are never
         // reused, so any index already baked into a mesh stays valid.
         let buffer_index = match self.range_to_index.get(visibility_range) {
@@ -146,9 +166,9 @@ impl RenderVisibilityRanges {
             entity,
             RenderVisibilityEntityInfo {
                 buffer_index,
-                is_abrupt: visibility_range.is_abrupt(),
+                needs_dither: range_needs_dither(visibility_range),
             },
-        );
+        )
     }
 
     /// Rebuilds the GPU buffer from `range_to_index` in index order. Only runs
@@ -182,13 +202,13 @@ impl RenderVisibilityRanges {
         self.entities.get(&entity).map(|info| info.buffer_index)
     }
 
-    /// Returns true if the entity has a visibility range and it isn't abrupt:
-    /// i.e. if it has a crossfade.
+    /// Returns true if the entity has a visibility range that requires fragment
+    /// crossfade dithering.
     #[inline]
     pub fn entity_has_crossfading_visibility_ranges(&self, entity: MainEntity) -> bool {
         self.entities
             .get(&entity)
-            .is_some_and(|info| !info.is_abrupt)
+            .is_some_and(|info| info.needs_dither)
     }
 
     /// Returns a reference to the GPU buffer that stores visibility ranges.
@@ -198,23 +218,53 @@ impl RenderVisibilityRanges {
     }
 }
 
-/// Extracts all [`VisibilityRange`] components from the main world to the
-/// render world and inserts them into [`RenderVisibilityRanges`].
+/// Extracts changed and removed [`VisibilityRange`] components from the main
+/// world to the render world incrementally into [`RenderVisibilityRanges`],
+/// notifying [`DirtySpecializations`] and [`DirtyWireframeSpecializations`]
+/// when an entity's crossfade dither state flips.
 pub fn extract_visibility_ranges(
     mut render_visibility_ranges: ResMut<RenderVisibilityRanges>,
-    visibility_ranges_query: Extract<Query<(Entity, &VisibilityRange)>>,
-    changed_ranges_query: Extract<Query<Entity, Changed<VisibilityRange>>>,
+    changed_ranges_query: Extract<Query<(Entity, &VisibilityRange), Changed<VisibilityRange>>>,
     mut removed_visibility_ranges: Extract<RemovedComponents<VisibilityRange>>,
+    mut dirty_specializations: Option<ResMut<DirtySpecializations>>,
+    mut dirty_wireframe_specializations: Option<ResMut<DirtyWireframeSpecializations>>,
 ) {
-    if changed_ranges_query.is_empty() && removed_visibility_ranges.read().next().is_none() {
-        return;
+    let mut any_change = false;
+    let mut mark_dirty = |main_entity: MainEntity| {
+        if let Some(dirty) = dirty_specializations.as_deref_mut() {
+            dirty.changed_renderables.insert(main_entity);
+        }
+        if let Some(dirty) = dirty_wireframe_specializations.as_deref_mut() {
+            dirty.changed_renderables.insert(main_entity);
+        }
+    };
+
+    for entity in removed_visibility_ranges.read() {
+        any_change = true;
+        let main_entity = MainEntity::from(entity);
+        if render_visibility_ranges
+            .remove(main_entity)
+            .is_some_and(|prev| prev.needs_dither)
+        {
+            mark_dirty(main_entity);
+        }
     }
 
-    render_visibility_ranges.clear();
-    for (entity, visibility_range) in visibility_ranges_query.iter() {
-        render_visibility_ranges.insert(entity.into(), visibility_range);
+    for (entity, visibility_range) in changed_ranges_query.iter() {
+        any_change = true;
+        let main_entity = MainEntity::from(entity);
+        let needs_dither = range_needs_dither(visibility_range);
+        let prev_needs_dither = render_visibility_ranges
+            .insert(main_entity, visibility_range)
+            .is_some_and(|prev| prev.needs_dither);
+        if prev_needs_dither != needs_dither {
+            mark_dirty(main_entity);
+        }
     }
-    render_visibility_ranges.rebuild_buffer_if_dirty();
+
+    if any_change {
+        render_visibility_ranges.rebuild_buffer_if_dirty();
+    }
 }
 
 /// Writes the [`RenderVisibilityRanges`] table to the GPU.

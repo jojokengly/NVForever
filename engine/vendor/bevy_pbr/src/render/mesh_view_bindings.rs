@@ -15,14 +15,14 @@ use bevy_core_pipeline::{
 };
 use bevy_ecs::{
     component::Component,
-    entity::Entity,
+    entity::{Entity, EntityHashMap},
     query::Has,
     resource::Resource,
     system::{Commands, Query, Res},
 };
 use bevy_light::{EnvironmentMapLight, IrradianceVolume};
 use bevy_math::Vec4;
-use bevy_platform::sync::Arc;
+use bevy_platform::{collections::HashMap, sync::Arc};
 use bevy_render::{
     camera::ExtractedCamera,
     globals::{GlobalsBuffer, GlobalsUniform},
@@ -843,6 +843,177 @@ impl MeshPipelineViewLayouts {
     }
 }
 
+/// Per-view cache for [`prepare_mesh_view_bind_groups`] so steady-state frames
+/// reuse live `BindGroup`s whenever every bound resource identity, buffer range,
+/// and layout ID is unchanged while still writing fresh dynamic `main_offsets`.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct MeshViewBindGroupCache {
+    frame: u64,
+    views: EntityHashMap<CachedMeshViewBindGroups>,
+    resolved_layouts: HashMap<u32, (BindGroupLayout, BindGroupLayout, BindGroupLayout)>,
+    scratch_main_key: Vec<u64>,
+    scratch_binding_array_key: Vec<u64>,
+}
+
+struct SmallLru4<T> {
+    entries: [Option<(Vec<u64>, u64, T)>; 4],
+    tick: u64,
+}
+
+impl<T> Default for SmallLru4<T> {
+    fn default() -> Self {
+        Self {
+            entries: [None, None, None, None],
+            tick: 0,
+        }
+    }
+}
+
+impl<T> SmallLru4<T> {
+    fn clear(&mut self) {
+        self.entries = [None, None, None, None];
+    }
+
+    fn get_or_insert_with(&mut self, key: &[u64], create: impl FnOnce() -> T) -> &T {
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        for slot_idx in 0..self.entries.len() {
+            if let Some((entry_key, entry_tick, _)) = &mut self.entries[slot_idx]
+                && entry_key.as_slice() == key
+            {
+                *entry_tick = tick;
+                return &self.entries[slot_idx].as_ref().unwrap().2;
+            }
+        }
+        let target_idx = self
+            .entries
+            .iter()
+            .position(Option::is_none)
+            .unwrap_or_else(|| {
+                self.entries
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, entry)| entry.as_ref().map_or(0, |(_, t, _)| *t))
+                    .map_or(0, |(idx, _)| idx)
+            });
+        let val = create();
+        if let Some((buf, entry_tick, entry_val)) = &mut self.entries[target_idx] {
+            buf.clear();
+            buf.extend_from_slice(key);
+            *entry_tick = tick;
+            *entry_val = val;
+        } else {
+            self.entries[target_idx] = Some((key.to_vec(), tick, val));
+        }
+        &self.entries[target_idx].as_ref().unwrap().2
+    }
+}
+
+struct CachedMeshViewBindGroups {
+    last_frame: u64,
+    target_size: Option<bevy_math::UVec2>,
+    main_layout_id: BindGroupLayoutId,
+    main: SmallLru4<BindGroup>,
+    binding_array_layout_id: BindGroupLayoutId,
+    binding_array: SmallLru4<BindGroup>,
+    empty_layout_id: BindGroupLayoutId,
+    empty: BindGroup,
+}
+
+#[inline]
+fn resource_identity_word(val: &impl core::hash::Hash) -> u64 {
+    struct WordHasher(u64);
+    impl core::hash::Hasher for WordHasher {
+        #[inline]
+        fn finish(&self) -> u64 {
+            self.0
+        }
+        #[inline]
+        fn write(&mut self, bytes: &[u8]) {
+            let mut h = self.0;
+            let mut chunks = bytes.chunks_exact(8);
+            for chunk in chunks.by_ref() {
+                let v = u64::from_ne_bytes(chunk.try_into().unwrap());
+                h = h.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ v;
+            }
+            for &b in chunks.remainder() {
+                h = h.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ u64::from(b);
+            }
+            self.0 = h;
+        }
+        #[inline]
+        fn write_u64(&mut self, i: u64) {
+            self.0 = self.0.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ i;
+        }
+        #[inline]
+        fn write_usize(&mut self, i: usize) {
+            self.write_u64(i as u64);
+        }
+        #[inline]
+        fn write_u32(&mut self, i: u32) {
+            self.write_u64(u64::from(i));
+        }
+    }
+    let mut h = WordHasher(0);
+    val.hash(&mut h);
+    h.0
+}
+
+fn encode_mesh_view_entries(
+    layout_id: BindGroupLayoutId,
+    entries: &[BindGroupEntry<'_>],
+    out: &mut Vec<u64>,
+) -> bool {
+    out.clear();
+    out.push(resource_identity_word(&layout_id));
+    out.push(entries.len() as u64);
+    for entry in entries {
+        let binding_hi = u64::from(entry.binding) << 8;
+        match &entry.resource {
+            BindingResource::Buffer(bb) => {
+                out.push(binding_hi);
+                out.push(resource_identity_word(&bb.buffer));
+                out.push(bb.offset);
+                out.push(bb.size.map_or(0, NonZero::get));
+            }
+            BindingResource::BufferArray(arr) => {
+                out.push(binding_hi | 1);
+                out.push(arr.len() as u64);
+                for bb in *arr {
+                    out.push(resource_identity_word(&bb.buffer));
+                    out.push(bb.offset);
+                    out.push(bb.size.map_or(0, NonZero::get));
+                }
+            }
+            BindingResource::Sampler(s) => {
+                out.push(binding_hi | 2);
+                out.push(resource_identity_word(s));
+            }
+            BindingResource::SamplerArray(arr) => {
+                out.push(binding_hi | 3);
+                out.push(arr.len() as u64);
+                for s in *arr {
+                    out.push(resource_identity_word(s));
+                }
+            }
+            BindingResource::TextureView(tv) => {
+                out.push(binding_hi | 4);
+                out.push(resource_identity_word(tv));
+            }
+            BindingResource::TextureViewArray(arr) => {
+                out.push(binding_hi | 5);
+                out.push(arr.len() as u64);
+                for tv in *arr {
+                    out.push(resource_identity_word(tv));
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
 #[derive(Component)]
 pub struct MeshViewBindGroup {
     pub main: BindGroup,
@@ -907,7 +1078,10 @@ pub fn prepare_mesh_view_bind_groups(
         Res<FallbackImage>,
         Res<FallbackImageZero>,
     ),
-    globals_buffer: Res<GlobalsBuffer>,
+    (globals_buffer, mut bind_group_cache): (
+        Res<GlobalsBuffer>,
+        bevy_ecs::system::Local<MeshViewBindGroupCache>,
+    ),
     tonemapping_luts: Res<TonemappingLuts>,
     light_probes_buffer: Res<LightProbesBuffer>,
     visibility_ranges: Res<RenderVisibilityRanges>,
@@ -930,6 +1104,9 @@ pub fn prepare_mesh_view_bind_groups(
     #[cfg(not(all(target_arch = "wasm32", target_feature = "atomics")))]
     mut entries_binding_array_cache: bevy_ecs::system::Local<Vec<BindGroupEntry>>,
 ) {
+    bind_group_cache.frame = bind_group_cache.frame.wrapping_add(1);
+    let frame = bind_group_cache.frame;
+
     if let (
         Some(view_binding),
         Some(light_binding),
@@ -1311,24 +1488,162 @@ pub fn prepare_mesh_view_bind_groups(
                 ));
             }
 
-            let layout = mesh_pipeline.get_view_layout(layout_key);
+            let bind_group_cache = &mut *bind_group_cache;
+            let (main_layout, binding_array_layout, empty_layout) = bind_group_cache
+                .resolved_layouts
+                .entry(layout_key.bits())
+                .or_insert_with(|| {
+                    let layout = mesh_pipeline.get_view_layout(layout_key);
+                    (
+                        pipeline_cache.get_bind_group_layout(&layout.main_layout),
+                        pipeline_cache.get_bind_group_layout(&layout.binding_array_layout),
+                        pipeline_cache.get_bind_group_layout(&layout.empty_layout),
+                    )
+                });
+            let main_layout_id = main_layout.id();
+            let binding_array_layout_id = binding_array_layout.id();
+            let main_key_ok = encode_mesh_view_entries(
+                main_layout_id,
+                &entries,
+                &mut bind_group_cache.scratch_main_key,
+            );
+            let binding_array_key_ok = encode_mesh_view_entries(
+                binding_array_layout_id,
+                &entries_binding_array,
+                &mut bind_group_cache.scratch_binding_array_key,
+            );
+            let empty_layout_id = empty_layout.id();
+            let target_size = camera.and_then(|c| c.physical_target_size);
+
+            let (main, binding_array, empty) = match bind_group_cache.views.get_mut(&entity) {
+                Some(cached) => {
+                    cached.last_frame = frame;
+                    if cached.target_size != target_size || cached.main_layout_id != main_layout_id
+                    {
+                        cached.main.clear();
+                        cached.target_size = target_size;
+                        cached.main_layout_id = main_layout_id;
+                    }
+                    if cached.binding_array_layout_id != binding_array_layout_id {
+                        cached.binding_array.clear();
+                        cached.binding_array_layout_id = binding_array_layout_id;
+                    }
+                    let main = if main_key_ok {
+                        cached
+                            .main
+                            .get_or_insert_with(&bind_group_cache.scratch_main_key, || {
+                                render_device.create_bind_group(
+                                    "mesh_view_bind_group",
+                                    main_layout,
+                                    &entries,
+                                )
+                            })
+                            .clone()
+                    } else {
+                        render_device.create_bind_group(
+                            "mesh_view_bind_group",
+                            main_layout,
+                            &entries,
+                        )
+                    };
+                    let binding_array = if binding_array_key_ok {
+                        cached
+                            .binding_array
+                            .get_or_insert_with(
+                                &bind_group_cache.scratch_binding_array_key,
+                                || {
+                                    render_device.create_bind_group(
+                                        "mesh_view_bind_group_binding_array",
+                                        binding_array_layout,
+                                        &entries_binding_array,
+                                    )
+                                },
+                            )
+                            .clone()
+                    } else {
+                        render_device.create_bind_group(
+                            "mesh_view_bind_group_binding_array",
+                            binding_array_layout,
+                            &entries_binding_array,
+                        )
+                    };
+                    if cached.empty_layout_id != empty_layout_id {
+                        cached.empty = render_device.create_bind_group(
+                            "mesh_view_bind_group_empty",
+                            empty_layout,
+                            &[],
+                        );
+                        cached.empty_layout_id = empty_layout_id;
+                    }
+                    (main, binding_array, cached.empty.clone())
+                }
+                None => {
+                    let mut main_lru = SmallLru4::default();
+                    let main = if main_key_ok {
+                        main_lru
+                            .get_or_insert_with(&bind_group_cache.scratch_main_key, || {
+                                render_device.create_bind_group(
+                                    "mesh_view_bind_group",
+                                    main_layout,
+                                    &entries,
+                                )
+                            })
+                            .clone()
+                    } else {
+                        render_device.create_bind_group(
+                            "mesh_view_bind_group",
+                            main_layout,
+                            &entries,
+                        )
+                    };
+                    let mut binding_array_lru = SmallLru4::default();
+                    let binding_array = if binding_array_key_ok {
+                        binding_array_lru
+                            .get_or_insert_with(
+                                &bind_group_cache.scratch_binding_array_key,
+                                || {
+                                    render_device.create_bind_group(
+                                        "mesh_view_bind_group_binding_array",
+                                        binding_array_layout,
+                                        &entries_binding_array,
+                                    )
+                                },
+                            )
+                            .clone()
+                    } else {
+                        render_device.create_bind_group(
+                            "mesh_view_bind_group_binding_array",
+                            binding_array_layout,
+                            &entries_binding_array,
+                        )
+                    };
+                    let empty = render_device.create_bind_group(
+                        "mesh_view_bind_group_empty",
+                        empty_layout,
+                        &[],
+                    );
+                    bind_group_cache.views.insert(
+                        entity,
+                        CachedMeshViewBindGroups {
+                            last_frame: frame,
+                            target_size,
+                            main_layout_id,
+                            main: main_lru,
+                            binding_array_layout_id,
+                            binding_array: binding_array_lru,
+                            empty_layout_id,
+                            empty: empty.clone(),
+                        },
+                    );
+                    (main, binding_array, empty)
+                }
+            };
+
             commands.entity(entity).insert((MeshViewBindGroup {
                 main_offsets: offsets,
-                main: render_device.create_bind_group(
-                    "mesh_view_bind_group",
-                    &pipeline_cache.get_bind_group_layout(&layout.main_layout),
-                    &entries,
-                ),
-                binding_array: render_device.create_bind_group(
-                    "mesh_view_bind_group_binding_array",
-                    &pipeline_cache.get_bind_group_layout(&layout.binding_array_layout),
-                    &entries_binding_array,
-                ),
-                empty: render_device.create_bind_group(
-                    "mesh_view_bind_group_empty",
-                    &pipeline_cache.get_bind_group_layout(&layout.empty_layout),
-                    &[],
-                ),
+                main,
+                binding_array,
+                empty,
             },));
 
             #[cfg(not(all(target_arch = "wasm32", target_feature = "atomics")))]
@@ -1347,5 +1662,75 @@ pub fn prepare_mesh_view_bind_groups(
                     .collect();
             }
         }
+    }
+    bind_group_cache.views.retain(|_, cached| cached.last_frame == frame);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn small_lru4_hits_4_way_ping_pong_and_evicts_lru() {
+        let mut cache = SmallLru4::<u32>::default();
+        let mut builds = 0u32;
+        let keys: [&[u64]; 4] = [&[1, 1], &[2, 2], &[3, 3], &[4, 4]];
+
+        // Warm all 4 slots (e.g. 2x sun visibility ping-pong * 2x depth prepass double buffer).
+        for (i, &k) in keys.iter().enumerate() {
+            let val = *cache.get_or_insert_with(k, || {
+                builds += 1;
+                (i as u32) + 10
+            });
+            assert_eq!(val, (i as u32) + 10);
+        }
+        assert_eq!(builds, 4);
+
+        // Repeatedly cycling across all 4 keys hits 100% with zero rebuilds.
+        for _ in 0..8 {
+            for (i, &k) in keys.iter().enumerate() {
+                let val = *cache.get_or_insert_with(k, || {
+                    builds += 1;
+                    999
+                });
+                assert_eq!(val, (i as u32) + 10);
+            }
+        }
+        assert_eq!(builds, 4);
+
+        // Touch keys 0, 1, 2 so key 3 is LRU, then insert a 5th key: key 3 must be evicted.
+        let _ = *cache.get_or_insert_with(keys[0], || panic!("expected hit"));
+        let _ = *cache.get_or_insert_with(keys[1], || panic!("expected hit"));
+        let _ = *cache.get_or_insert_with(keys[2], || panic!("expected hit"));
+        let fifth = *cache.get_or_insert_with(&[5, 5], || {
+            builds += 1;
+            50
+        });
+        assert_eq!(fifth, 50);
+        assert_eq!(builds, 5);
+        // Keys 0, 1, 2 still hit; key 3 must rebuild.
+        assert_eq!(
+            *cache.get_or_insert_with(keys[0], || panic!("expected hit")),
+            10
+        );
+        assert_eq!(
+            *cache.get_or_insert_with(keys[3], || {
+                builds += 1;
+                130
+            }),
+            130
+        );
+        assert_eq!(builds, 6);
+
+        // Clearing drops all cached entries (used on viewport resize / layout change).
+        cache.clear();
+        assert_eq!(
+            *cache.get_or_insert_with(keys[0], || {
+                builds += 1;
+                200
+            }),
+            200
+        );
+        assert_eq!(builds, 7);
     }
 }

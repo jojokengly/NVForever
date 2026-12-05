@@ -235,9 +235,21 @@ impl BakedBillboards {
         let node = &model.nodes[b];
         let e = *self.made.entry(b).or_insert_with(|| {
             let above = rt * node_from_root(&model.nodes, node.parent);
-            let holder = commands.spawn((Transform::from_matrix(Mat4::from(above)), Visibility::Inherited, tag, ChildOf(parent))).id();
+            let holder = commands.spawn((
+                Transform::from_matrix(Mat4::from(above)),
+                Visibility::Inherited,
+                bevy::camera::visibility::NoCpuCulling,
+                tag,
+                ChildOf(parent),
+            )).id();
             let t = Transform::from_matrix(Mat4::from(node.local));
-            commands.spawn((t, Visibility::Inherited, Billboard { mode: node.billboard.unwrap_or(0), bind: t.rotation }, ChildOf(holder))).id()
+            commands.spawn((
+                t,
+                Visibility::Inherited,
+                bevy::camera::visibility::NoCpuCulling,
+                Billboard { mode: node.billboard.unwrap_or(0), bind: t.rotation },
+                ChildOf(holder),
+            )).id()
         });
         Some((e, node_from_root(&model.nodes, Some(b)).inverse() * s.transform))
     }
@@ -939,9 +951,16 @@ pub struct ModelCache {
     /// The copy of the texture cache's list last sent to workers, with the cache's
     /// generation then; reused while a worker still holds it and the cache is unchanged.
     snapshot: Option<(u64, std::sync::Weak<TextureSnapshot>)>,
+    /// Precomputed model-space AABBs for immutable `RenderAssetUsages::RENDER_WORLD`
+    /// meshes so static spawns can attach `(Aabb, NoAutoAabb)` at spawn time.
+    static_aabbs: HashMap<AssetId<Mesh>, bevy::camera::primitives::Aabb>,
 }
 
 impl ModelCache {
+    /// Precomputed model-space AABB for a static (`RENDER_WORLD`, non-morphed) mesh, if cached.
+    pub fn static_mesh_aabb(&self, mesh: &Handle<Mesh>) -> Option<bevy::camera::primitives::Aabb> {
+        self.static_aabbs.get(&mesh.id()).copied()
+    }
     pub fn billboard(&self, id: u32) -> Option<Option<MeshAndMaterial>> {
         self.billboards.get(&id).cloned()
     }
@@ -976,6 +995,14 @@ impl ModelCache {
                 let rig = m.rig.iter().flat_map(|r| &r.shapes).map(|s| &s.material);
                 for h in m.shapes.iter().map(|s| &s.material).chain(rig) {
                     hints.note(materials, h, *since, now);
+                }
+                for s in &m.shapes {
+                    self.static_aabbs.remove(&s.mesh.id());
+                }
+                if let Some(rig) = &m.rig {
+                    for s in &rig.shapes {
+                        self.static_aabbs.remove(&s.mesh.id());
+                    }
                 }
             }
         }
@@ -1065,6 +1092,7 @@ pub(crate) struct Stores<'a> {
     materials: &'a mut Assets<NifMaterial>,
     bindposes: &'a mut Assets<SkinnedMeshInverseBindposes>,
     morphs: &'a mut crate::morph::MorphMeshes,
+    static_aabbs: &'a mut HashMap<AssetId<Mesh>, bevy::camera::primitives::Aabb>,
 }
 
 impl TextureSource for Stores<'_> {
@@ -1099,7 +1127,16 @@ impl ModelSink for Stores<'_> {
         self.textures.data
     }
     fn mesh(&mut self, mesh: Mesh) -> Handle<Mesh> {
-        self.meshes.add(mesh)
+        let aabb = if mesh.asset_usage == RenderAssetUsages::RENDER_WORLD {
+            bevy::camera::primitives::MeshAabb::get_aabb(&mesh)
+        } else {
+            None
+        };
+        let handle = self.meshes.add(mesh);
+        if let Some(aabb) = aabb {
+            self.static_aabbs.insert(handle.id(), aabb);
+        }
+        handle
     }
     fn material(&mut self, material: NifMaterial) -> Handle<NifMaterial> {
         self.materials.add(material)
@@ -1149,6 +1186,7 @@ pub(crate) struct DeferredAssets {
     materials: Vec<(Handle<NifMaterial>, NifMaterial)>,
     bindposes: Vec<(Handle<SkinnedMeshInverseBindposes>, SkinnedMeshInverseBindposes)>,
     morphs: Vec<(AssetId<Mesh>, Arc<crate::morph::ShapeMorph>)>,
+    static_aabbs: Vec<(AssetId<Mesh>, bevy::camera::primitives::Aabb)>,
 }
 
 impl TextureSource for Deferred {
@@ -1194,6 +1232,11 @@ impl ModelSink for Deferred {
     }
     fn mesh(&mut self, mesh: Mesh) -> Handle<Mesh> {
         let h = self.providers.meshes.reserve_handle().typed::<Mesh>();
+        if mesh.asset_usage == RenderAssetUsages::RENDER_WORLD {
+            if let Some(aabb) = bevy::camera::primitives::MeshAabb::get_aabb(&mesh) {
+                self.out.static_aabbs.push((h.id(), aabb));
+            }
+        }
         self.out.meshes.push((h.clone(), mesh));
         h
     }
@@ -1293,6 +1336,11 @@ impl ModelCtx<'_> {
         out
     }
 
+    /// Precomputed model-space AABB for a static (`RENDER_WORLD`, non-morphed) mesh, if cached.
+    pub fn static_mesh_aabb(&self, mesh: &Handle<Mesh>) -> Option<bevy::camera::primitives::Aabb> {
+        self.cache.static_mesh_aabb(mesh)
+    }
+
     /// The prepared model at `path` (loaded on first use).
     pub fn model(&mut self, path: &str) -> Option<Arc<PreparedModel>> {
         self.load(path, false)
@@ -1305,10 +1353,12 @@ impl ModelCtx<'_> {
         let path = fnv_vfs::normalize(path);
         let key = format!("{}|attachment", model_key(&path, false, false, &[]));
         if let Some(model) = self.cache.map.get(&key) { return model.clone(); }
+        let cache = &mut *self.cache;
         let mut stores = Stores {
             textures: StoreTextures { textures: &mut self.textures, data: &self.data, images: &mut self.images, formats: self.formats.as_deref() },
             meshes: &mut self.meshes, materials: &mut self.materials,
-            bindposes: &mut self.bindposes, morphs: &mut self.cache.morphs,
+            bindposes: &mut self.bindposes, morphs: &mut cache.morphs,
+            static_aabbs: &mut cache.static_aabbs,
         };
         let model = match crate::guard::guarded(|| prepare_unguarded(&mut stores, &path, false, false, &[], true, None)) {
             Ok(model) => Some(Arc::new(model)),
@@ -1471,10 +1521,12 @@ impl ModelCtx<'_> {
 
     /// The main thread's stores as a sink (an actor part prepared here).
     pub(crate) fn stores(&mut self) -> Stores<'_> {
+        let cache = &mut *self.cache;
         Stores {
             textures: StoreTextures { textures: &mut self.textures, data: &self.data, images: &mut self.images, formats: self.formats.as_deref() },
             meshes: &mut self.meshes, materials: &mut self.materials,
-            bindposes: &mut self.bindposes, morphs: &mut self.cache.morphs,
+            bindposes: &mut self.bindposes, morphs: &mut cache.morphs,
+            static_aabbs: &mut cache.static_aabbs,
         }
     }
 
@@ -1497,6 +1549,9 @@ impl ModelCtx<'_> {
         }
         for (id, morph) in out.morphs {
             self.cache.morphs.add(id, morph);
+        }
+        for (id, aabb) in out.static_aabbs {
+            self.cache.static_aabbs.insert(id, aabb);
         }
     }
 
@@ -1567,10 +1622,12 @@ impl ModelCtx<'_> {
         if let Some(model) = self.cache.map.get(&key) {
             return model.clone();
         }
+        let cache = &mut *self.cache;
         let mut stores = Stores {
             textures: StoreTextures { textures: &mut self.textures, data: &self.data, images: &mut self.images, formats: self.formats.as_deref() },
             meshes: &mut self.meshes, materials: &mut self.materials,
-            bindposes: &mut self.bindposes, morphs: &mut self.cache.morphs,
+            bindposes: &mut self.bindposes, morphs: &mut cache.morphs,
+            static_aabbs: &mut cache.static_aabbs,
         };
         let model = crate::guard::guarded(|| prepare_unguarded(&mut stores, &path, false, false, &[], false, Some(clip)))
             .map(Arc::new).map_err(|e| warn!("anim object: {path}: {e}")).ok();
@@ -1579,12 +1636,14 @@ impl ModelCtx<'_> {
     }
 
     fn prepare(&mut self, path: &str, keep_cpu: bool, first_person: bool, swaps: &[AltTexture]) -> Result<PreparedModel, String> {
+        let cache = &mut *self.cache;
         let mut stores = Stores {
             textures: StoreTextures { textures: &mut self.textures, data: &self.data, images: &mut self.images, formats: self.formats.as_deref() },
             meshes: &mut self.meshes,
             materials: &mut self.materials,
             bindposes: &mut self.bindposes,
-            morphs: &mut self.cache.morphs,
+            morphs: &mut cache.morphs,
+            static_aabbs: &mut cache.static_aabbs,
         };
         prepare_into(&mut stores, path, keep_cpu, first_person, swaps)
     }
@@ -1878,7 +1937,7 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, keep_cpu: bool, firs
         // Object LOD (the landscape's LOD chunks and blocks, nvforever lod.rs) takes no
         // authored set (#2981): its atlases are not the textures a pack's sets name.
         props.no_authored = is_lod_model(path);
-        props.animated_emissive = emissive_shapes.contains(&shape_name)
+        props.animated_emissive |= emissive_shapes.contains(&shape_name)
             || crate::nif_spawn::material_emissive_controlled(&file, &dec, o.block);
         props.animated_alpha = alpha_shapes.contains(&shape_name);
         if props.is_helper(shaded) {
@@ -2235,9 +2294,11 @@ mod bc5_model_tests {
         assert_eq!(images.get(&worker_normal).unwrap().texture_descriptor.format, TextureFormat::Rgba8Unorm);
         assert_eq!(images.get(&worker_linear).unwrap().texture_descriptor.format, TextureFormat::Bc5RgSnorm);
         let main_material = {
+            let mut static_aabbs = HashMap::new();
             let mut stores = Stores {
                 textures: StoreTextures { textures: &mut cache, data: &owned.data, images: &mut images, formats: None },
                 meshes: &mut meshes, materials: &mut materials, bindposes: &mut bindposes, morphs: &mut morphs,
+                static_aabbs: &mut static_aabbs,
             };
             shape_material_with(&props, &mut triangle(), &mut stores, Tangents::Generate).0
         };
@@ -2338,5 +2399,41 @@ mod bc5_model_tests {
         assert_eq!(deferred.pbr_set(&aligned), Some(expected));
         assert!(deferred.pbr_set(&off_grid).is_none(), "the cached size still rejects off-grid BC4");
         assert_eq!(deferred.workers.entries_len(), 0, "snapshot hits decode nothing");
+    }
+
+    #[test]
+    fn static_mesh_aabb_caches_render_world_only_and_skips_morphed() {
+        let mut meshes = Assets::<Mesh>::default();
+        let mut materials = Assets::<NifMaterial>::default();
+        let mut bindposes = Assets::<SkinnedMeshInverseBindposes>::default();
+        let mut images = Assets::<Image>::default();
+        let mut textures = TextureCache::default();
+        let mut morphs = crate::morph::MorphMeshes::default();
+        let mut model_cache = ModelCache::default();
+        let pack = crate::authored::tests::Pack::new();
+
+        let mut static_mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD);
+        static_mesh.insert_attribute(
+            Mesh::ATTRIBUTE_POSITION,
+            vec![[0.0f32, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 4.0, 6.0]],
+        );
+        let expected_aabb = bevy::camera::primitives::MeshAabb::get_aabb(&static_mesh).unwrap();
+        let mut morphed_mesh = static_mesh.clone();
+        morphed_mesh.asset_usage = RenderAssetUsages::all();
+
+        let (static_handle, morphed_handle) = {
+            let mut stores = Stores {
+                textures: StoreTextures { textures: &mut textures, data: &pack.data, images: &mut images, formats: None },
+                meshes: &mut meshes,
+                materials: &mut materials,
+                bindposes: &mut bindposes,
+                morphs: &mut morphs,
+                static_aabbs: &mut model_cache.static_aabbs,
+            };
+            (stores.mesh(static_mesh), stores.mesh(morphed_mesh))
+        };
+
+        assert_eq!(model_cache.static_mesh_aabb(&static_handle), Some(expected_aabb));
+        assert_eq!(model_cache.static_mesh_aabb(&morphed_handle), None);
     }
 }

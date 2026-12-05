@@ -229,6 +229,93 @@ fn object_effect_fast_path_preserves_armo_weap_overrides_and_clones() {
 }
 
 #[test]
+fn package_candidates_keep_sorted_order_and_outfit_rng_across_live_changes() {
+    use fnv_sim::forms::{BaseData, BaseForm, Entry, LeveledEntry, LeveledList};
+    let mut f = fixture();
+    let list = FormId(0xA00);
+    let BaseData::Actor(npc) = &mut f.forms.bases.get_mut(&NPC_BASE).unwrap().data else { panic!("NPC base") };
+    npc.entries.push(Entry::new(list, 1));
+    f.forms.bases.insert(list, BaseForm {
+        id: list, sig: *b"LVLI", edid: None, name: None, script: None, prompt: None, voice_filter: false,
+        data: BaseData::LeveledItem(LeveledList {
+            chance_none: 0, all_levels: false, each: false, use_all: false, global: None,
+            entries: [HAT_ENCH, HAT_PLAIN].map(|item| LeveledEntry { level: 1, item, count: 1, condition: None }).to_vec(),
+        }),
+    });
+    let mut cached = game(&f);
+    let mut oracle = game(&f);
+    for g in [&mut cached, &mut oracle] {
+        g.loaded_cells.insert(CELL_A);
+    }
+    assert_eq!(cached.package_actors(), BTreeSet::from([ACTOR_A]));
+    let mut first_roll = true;
+    for loaded in [CELL_A, CELL_A, CELL_B, CELL_A] {
+        for g in [&mut cached, &mut oracle] {
+            g.loaded_cells = [loaded].into();
+            g.extra.set_current_package(ACTOR_B, Some(PKG));
+            g.set_actor_place(ACTOR_A, Some(CELL_B), [4.0; 3], 0.0).unwrap();
+            g.moved.insert(ACTOR_A);
+        }
+        let created = cached.world.place(NPC_BASE, Some(loaded), [0.0; 3], [0.0; 3], 1).unwrap();
+        assert_eq!(oracle.world.place(NPC_BASE, Some(loaded), [0.0; 3], [0.0; 3], 1).unwrap(), created);
+
+        let placed = oracle.world.placed;
+        let is_actor = |r: &FormId| placed.get(*r).is_some_and(|p| matches!(&p.sig, b"ACHR" | b"ACRE"));
+        let mut expected: BTreeSet<_> = oracle.loaded_cells.iter().filter_map(|c| placed.by_cell.get(c))
+            .flatten().copied().filter(is_actor).collect();
+        expected.extend(oracle.moved.iter().filter(|r| is_actor(r)));
+        expected.extend(oracle.created_actors());
+        expected.retain(|&r| oracle.cell_of(r) == Some(loaded));
+        expected.extend(oracle.extra.iter().filter(|(r, e)| is_actor(r) && e.current_package.is_some()).map(|(&r, _)| r));
+        let actual = cached.package_actors();
+        assert_eq!(actual.iter().copied().collect::<Vec<_>>(), expected.iter().copied().collect::<Vec<_>>());
+        assert!(actual.contains(&ACTOR_B) && actual.contains(&created));
+        assert_eq!(actual.contains(&ACTOR_A), loaded == CELL_B);
+        for (actual, expected) in actual.into_iter().zip(expected) {
+            // The old outfit gate always materialized or mutably borrowed before testing.
+            let was_outfitted = oracle.world.get(expected).unwrap().outfitted;
+            let result = !was_outfitted && oracle.world.outfit(expected).unwrap();
+            assert_eq!(cached.world.outfit(actual).unwrap(), result);
+            assert_eq!(cached.world.equipment(actual), oracle.world.equipment(expected));
+        }
+        let rng = cached.world.snapshot().rng_word_pos;
+        assert_eq!(rng, oracle.world.snapshot().rng_word_pos);
+        if first_roll {
+            assert_ne!(rng, "0");
+            first_roll = false;
+        }
+    }
+}
+
+#[test]
+fn effect_membership_snapshot_matches_oracle_with_live_package_and_presence_edits() {
+    let f = fixture();
+    let mut g = game(&f);
+    g.loaded_cells.insert(CELL_A);
+    let parent = g.world.place(HAT_PLAIN, Some(CELL_A), [0.0; 3], [0.0; 3], 1).unwrap();
+    g.world.set_enable_parent(ACTOR_A, Some(parent));
+    // A plain world pose moves the reference without adding it to Game::moved.
+    g.world.set_actor_pose(ACTOR_B, Some(CELL_A), [1.0; 3], 0.0).unwrap();
+    assert!(!g.moved.contains(&ACTOR_B));
+    assert_eq!(g.effects_actors(), reference_effects_actors(&g));
+    for packaged in [true, false, true] {
+        g.world.set_actor_pose(ACTOR_B, Some(CELL_A), [2.0; 3], 1.0).unwrap();
+        g.extra.set_current_package(ACTOR_B, packaged.then_some(PKG));
+        let actual = g.effects_actors();
+        assert_eq!(actual, reference_effects_actors(&g));
+        assert_eq!(actual.contains(&ACTOR_B), packaged);
+    }
+    g.world.set_enabled(parent, false).unwrap();
+    let actual = g.effects_actors();
+    assert_eq!(actual, reference_effects_actors(&g));
+    assert!(!actual.contains(&ACTOR_A));
+    g.world.set_enabled(parent, true).unwrap();
+    let actual = g.effects_actors();
+    assert_eq!(actual, reference_effects_actors(&g));
+    assert!(actual.contains(&ACTOR_A));
+}
+
+#[test]
 fn effects_actors_incremental_cache_matches_oracle_across_relocation_creation_and_dispel() {
     let f = fixture();
     let mut g = game(&f);

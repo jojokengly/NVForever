@@ -67,7 +67,7 @@ use fnv_sim::forms::{BaseData, FormStore, Item, ItemKind};
 use fnv_sim::refs::PlacedRef;
 use fnv_sim::world::{Encumbrance, SimError};
 use fnv_sim::{FormId, Pick, RefTable, World};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 mod search;
 pub use search::{SearchError, MAX_SEARCH_CHARS};
@@ -635,7 +635,7 @@ pub enum Mode {
 
 /// What a row stands for: its units, the reference a corpse's dropped weapon is, and which of
 /// rows alike it is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct RowKey {
     pub units: Units,
     pub reference: Option<FormId>,
@@ -643,6 +643,24 @@ pub struct RowKey {
 }
 
 impl RowKey {
+    /// Keys in model order, counting occurrences of each unit and reference pair once.
+    pub fn iter(rows: &[Row]) -> impl Iterator<Item = Self> + '_ {
+        let mut counts = HashMap::with_capacity(rows.len());
+        rows.iter().map(move |row| {
+            let (units, reference) = (row.units(), row.reference);
+            let nth = match row.folder {
+                Some(FolderRow::Open(Folder::Ysi(id))) => 0x8000_0000 | id,
+                _ => {
+                    let count = counts.entry((units, reference)).or_insert(0u32);
+                    let nth = *count;
+                    *count = nth.wrapping_add(1);
+                    nth
+                }
+            };
+            Self { units, reference, nth }
+        })
+    }
+
     /// The key of `rows[index]`.
     pub fn at(rows: &[Row], index: usize) -> Option<RowKey> {
         let row = rows.get(index)?;
@@ -2809,4 +2827,32 @@ pub fn report_trade_progress_fixture(step: usize) -> MenuModel {
     m.trade = Some(t);
     m.navigated = step as u32;
     m
+}
+
+#[cfg(test)]
+#[test]
+fn bulk_row_keys_match_random_access_for_duplicates_and_ysi_folders() {
+    let regular = Row { folder: None, ..Row::of_folder(FolderRow::Back, 1) };
+    let condition = Row { at: Some(0.0), ..regular.clone() };
+    let mods = Row { mods: 2, ..regular.clone() };
+    let dropped = Row { reference: Some(FormId(42)), ..regular.clone() };
+    let rows = [
+        regular.clone(),
+        Row::of_folder(FolderRow::Open(Folder::Ysi(42)), 1),
+        condition.clone(),
+        mods.clone(),
+        dropped.clone(),
+        Row::of_folder(FolderRow::Back, 0),
+        Row::of_folder(FolderRow::Open(Folder::Ysi(43)), 1),
+        regular,
+        Row { at: Some(-0.0), ..condition.clone() },
+        condition,
+        mods,
+        dropped,
+    ];
+    let keys: Vec<_> = RowKey::iter(&rows).collect();
+    assert_eq!(keys, (0..rows.len()).map(|i| RowKey::at(&rows, i).unwrap()).collect::<Vec<_>>());
+    assert_eq!(keys[1].nth, 0x8000_002a);
+    assert_eq!(keys[7].nth, 2);
+    assert_eq!(keys[8].nth, 0);
 }

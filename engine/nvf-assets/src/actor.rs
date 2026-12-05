@@ -1052,7 +1052,7 @@ pub(crate) fn prepare_part_into(sink: &mut impl ModelSink, path: &str, nif: Nif,
         }
         // The actor's clips may fade this shape's material alpha (Mr. House's screens).
         props.alpha_gated = crate::nif_spawn::material_alpha_controlled(&file, &dec, o.block);
-        props.animated_emissive = crate::nif_spawn::material_emissive_controlled(&file, &dec, o.block);
+        props.animated_emissive |= crate::nif_spawn::material_emissive_controlled(&file, &dec, o.block);
         // External clips are sampled after shared actor parts are prepared.
         // Keep a path for named shapes so playback can request the mask on demand.
         props.actor_clip_target = o.name.as_deref().is_some_and(|name| !name.is_empty());

@@ -200,12 +200,44 @@ pub struct TileFonts {
     notice_widths: super::notices::WidthsWritten,
     /// The inputs and engine-owned dimensions from the last HUD text measurement.
     mod_widths: HashMap<TileId, ModTextMeasurement>,
-    /// Cached `(ui_instance_id, ui_shape, ui_value_gen, faces_len)` from the last
-    /// `write_widths` pass, plus cached `unmeasured_texts` list keyed by `(ui_instance_id,
-    /// ui_shape)` so unchanged frames avoid walking `HUDMainMenu` and save loads never alias
-    /// stale `TileId`s [design].
-    widths_last_gen: Option<(u64, u64, u64, usize)>,
+    mod_widths_last_gen: Option<(u64, u64, u64, usize)>,
     unmeasured_cache: Option<(u64, u64, Vec<TileId>)>,
+    hud_widths: HashMap<TileId, HudWidth>,
+    widths_last_gen: Option<(u64, Option<(TileId, u64)>, TextMetricsRevision)>,
+    width_cursor: Option<fnv_ui::tree::WidthTileCursor>,
+    width_work: Vec<TileId>,
+    ordered_width_work: Vec<(usize, TileId, bool)>,
+    width_dirty: HashSet<TileId>,
+    width_expressions: HashMap<TileId, usize>,
+    known_width_tiles: Vec<TileId>,
+    known_width_work: Vec<TileId>,
+    known_width_fonts_ready: bool,
+    width_candidates: Option<std::sync::Arc<fnv_game::ui_hud::WidthCandidates>>,
+    notice_parents: HashMap<TileId, &'static [&'static str]>,
+}
+
+struct HudWidth {
+    text: String,
+    font: u8,
+    cjk_revision: u32,
+    wrap: u64,
+    is_mod: bool,
+    width: f64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TextMetricsRevision {
+    loaded_faces: usize,
+    extended_slots: bool,
+    game_data_available: bool,
+    cjk: u32,
+}
+
+#[cfg(test)]
+impl TextMetricsRevision {
+    pub(super) fn for_test(loaded_faces: usize) -> Self {
+        Self { loaded_faces, ..Self::default() }
+    }
 }
 
 struct ModTextMeasurement {
@@ -249,6 +281,10 @@ impl FontKit<'_> {
         if self.fonts.extra.is_none() {
             if let Some(data) = self.data.as_deref() {
                 self.fonts.extra = Some(interface::load_xfonts(&data.vfs));
+                self.fonts.faces.retain(|_, face| face.image.is_some());
+                let fonts = &mut *self.fonts;
+                fonts.hud_widths.clear();
+                fonts.measure = None;
             }
         }
     }
@@ -321,12 +357,39 @@ impl FontKit<'_> {
         }
     }
 
-    /// The measure of the HUD text tiles' widths ([`fnv_game::ui_hud::write_text_widths`]);
-    /// only with the game's own fonts, a stand-in font would write made-up widths, so
-    /// `None` when a text tile's font is not read [design]. The text tiles' fonts are the
-    /// same before and after [`fnv_game::ui_hud::write`], which sets no fonts.
-    pub(crate) fn widths(&mut self, ui: &Ui) -> Option<fnv_game::ui_hud::Measure> {
-        if !self.game_fonts(ui, &fnv_game::ui_hud::measured_texts(ui)) {
+    fn width_candidates(&mut self, ui: &Ui) -> std::sync::Arc<fnv_game::ui_hud::WidthCandidates> {
+        if let Some(cached) = self.fonts.width_candidates.as_ref().filter(|c| c.matches(ui)) {
+            return std::sync::Arc::clone(cached);
+        }
+        let candidates = std::sync::Arc::new(fnv_game::ui_hud::WidthCandidates::new(ui));
+        self.fonts.notice_parents = [
+            ("Messages", &["text"][..]),
+            ("QuestReminder", &["label", "title", "objective"][..]),
+            ("Region_Location", &["label", "title"][..]),
+            ("Subtitles", &["text"][..]),
+        ].into_iter().filter_map(|(piece, roles)| {
+            ui.find_tile(&format!("HUDMainMenu/{piece}")).map(|parent| (parent, roles))
+        }).collect();
+        self.fonts.hud_widths.retain(|id, _| ui.is_live(*id));
+        if self.fonts.widths_last_gen.is_none_or(|(instance, ..)| instance != ui.instance_id()) {
+            self.fonts.hud_widths.clear();
+        }
+        self.fonts.width_candidates = Some(std::sync::Arc::clone(&candidates));
+        candidates
+    }
+
+    /// Capture the owned font metrics and candidates for the HUD's deferred first read.
+    pub(crate) fn widths(&mut self, ui: &Ui) -> Option<(
+        fnv_game::ui_hud::Measure,
+        std::sync::Arc<fnv_game::ui_hud::WidthCandidates>,
+    )> {
+        let candidates = self.width_candidates(ui);
+        let mut tiles = std::mem::take(&mut self.fonts.known_width_work);
+        tiles.extend(candidates.measured(ui));
+        let ready = self.game_fonts(ui, &tiles);
+        tiles.clear();
+        self.fonts.known_width_work = tiles;
+        if !ready {
             return None;
         }
         if self.fonts.measure.is_none() {
@@ -337,19 +400,120 @@ impl FontKit<'_> {
                 owned.get(&n).map_or(0.0, |f| measure(f, n, text, None).0)
             }));
         }
-        self.fonts.measure.clone()
+        self.fonts.measure.clone().map(|measure| (measure, candidates))
     }
 
-    /// Write the HUD text tiles' measured widths into the tree ([`FontKit::widths`]).
+    pub(super) fn text_metrics(&self) -> TextMetricsRevision {
+        TextMetricsRevision {
+            loaded_faces: self.fonts.faces.len(),
+            extended_slots: self.fonts.extra.is_some(),
+            game_data_available: self.data.is_some(),
+            cjk: crate::cjk_font::revision(),
+        }
+    }
+
+    /// Write HUD widths before scripts read the tree. Keep the known text group
+    /// all-or-nothing when game fonts are unavailable, as for a deferred read.
     pub(crate) fn write_widths(&mut self, ui: &mut Ui) {
-        if self.fonts.widths_last_gen == Some(self.widths_key(ui)) {
+        let metrics = self.text_metrics();
+        let candidates = self.width_candidates(ui);
+        let topology = candidates.topology_key();
+        let reset = self.fonts.widths_last_gen != Some((ui.instance_id(), topology, metrics));
+        if reset {
+            self.fonts.width_expressions.clear();
+        }
+        let mut work = std::mem::take(&mut self.fonts.width_work);
+        let full = reset || !self.fonts.width_cursor.is_some_and(|cursor| ui.width_tile_changes(cursor, &mut work));
+        if full {
+            ui.watch_width_tiles(candidates.watched_tiles());
+            work.extend_from_slice(candidates.texts());
+        } else if work.is_empty() {
+            // With no writes to interleave, all holds see the same generation.
+            for (&tile, index) in &mut self.fonts.width_expressions {
+                hold_hud_width(ui, tile, index);
+            }
+            self.fonts.width_work = work;
             return;
         }
-        if let Some(measure) = self.widths(ui) {
-            fnv_game::ui_hud::write_text_widths(ui, &*measure);
+        let mut known = std::mem::take(&mut self.fonts.known_width_work);
+        known.extend(candidates.measured(ui));
+
+        let mut dirty = std::mem::take(&mut self.fonts.width_dirty);
+        let mut ordered = std::mem::take(&mut self.fonts.ordered_width_work);
+        if !full {
+            // Interleave dirty mod tiles and holds in DFS order: each hold records
+            // the generation after any earlier width writes.
+            for &tile in &work {
+                if dirty.insert(tile) && !known.contains(&tile) {
+                    if let Some(order) = candidates.text_order(tile) {
+                        ordered.push((order, tile, true));
+                    }
+                }
+            }
+            for &tile in self.fonts.width_expressions.keys() {
+                if !dirty.contains(&tile) && !known.contains(&tile) {
+                    if let Some(order) = candidates.text_order(tile) {
+                        ordered.push((order, tile, false));
+                    }
+                }
+            }
+            ordered.sort_unstable_by_key(|&(order, _, _)| order);
         }
-        self.write_mod_widths(ui, false);
-        self.fonts.widths_last_gen = Some(self.widths_key(ui));
+
+        let known_changed = full || known != self.fonts.known_width_tiles
+            || known.iter().any(|tile| dirty.contains(tile));
+        let was_ready = self.fonts.known_width_fonts_ready;
+        let ready = if known_changed { self.game_fonts(ui, &known) } else { was_ready };
+        self.fonts.known_width_fonts_ready = ready;
+        for &tile in &known {
+            if !ready {
+                self.fonts.width_expressions.remove(&tile);
+            } else if full || !was_ready || dirty.contains(&tile) {
+                self.write_hud_width(ui, tile, false);
+            } else if let Some(index) = self.fonts.width_expressions.get_mut(&tile) {
+                hold_hud_width(ui, tile, index);
+            }
+        }
+
+        let full_work = if full { work.as_slice() } else { &[] };
+        let full_mods = full_work.iter().copied()
+            .filter(|tile| !known.contains(tile))
+            .map(|tile| (tile, true));
+        for (tile, changed) in full_mods.chain(ordered.iter().map(|&(_, tile, changed)| (tile, changed))) {
+            if !changed {
+                if let Some(index) = self.fonts.width_expressions.get_mut(&tile) {
+                    hold_hud_width(ui, tile, index);
+                }
+                continue;
+            }
+            self.fonts.width_expressions.remove(&tile);
+            let t = ui.tile(tile);
+            let notice = t.parent.and_then(|parent| self.fonts.notice_parents.get(&parent))
+                .is_some_and(|roles| t.get(super::notices::ROLE).is_some_and(|role| match role {
+                    Value::Str(s) => roles.contains(&s.as_str()),
+                    other => roles.contains(&other.text().as_str()),
+                }));
+            if !notice && (t.get("width").is_none() || t.get(fnv_game::ui_hud::MEASURED_MARK).is_some()) {
+                self.write_hud_width(ui, tile, true);
+            }
+        }
+        std::mem::swap(&mut self.fonts.known_width_tiles, &mut known);
+        known.clear();
+        self.fonts.known_width_work = known;
+        work.clear();
+        self.fonts.width_work = work;
+        ordered.clear();
+        self.fonts.ordered_width_work = ordered;
+        dirty.clear();
+        self.fonts.width_dirty = dirty;
+        if ui.menu(HUD_MENU).is_some_and(|menu| ui.has_mod_added_tiles(menu)) {
+            self.write_mod_widths(ui, false);
+        }
+        self.fonts.mod_widths_last_gen = Some(self.widths_key(ui));
+        self.fonts.width_cursor = Some(ui.width_tile_cursor());
+        // Widths and marks leave the topology alone. If a font loaded during the pass,
+        // the original metrics stamp makes the next pass revisit deferred tiles.
+        self.fonts.widths_last_gen = Some((ui.instance_id(), topology, metrics));
     }
 
     fn widths_key(&self, ui: &Ui) -> (u64, u64, u64, usize) {
@@ -359,7 +523,7 @@ impl FontKit<'_> {
     /// Settle scripted traits before checking injected HUD sizing for this draw.
     pub(crate) fn settle_after_scripts(&mut self, ui: &mut Ui) {
         ui.update();
-        if self.fonts.widths_last_gen == Some(self.widths_key(ui))
+        if self.fonts.mod_widths_last_gen == Some(self.widths_key(ui))
             || !ui.menu(HUD_MENU).is_some_and(|menu| ui.has_mod_added_tiles(menu))
         {
             return;
@@ -371,13 +535,6 @@ impl FontKit<'_> {
         }
     }
 
-    /// The widths of the text tiles mods add to the HUD (`fnv_game::ui_hud::unmeasured_texts`),
-    /// measured in their own font and wrap. Eligible injected text and runtime rows also
-    /// publish intrinsic height for XML expressions. The original sets every text tile's
-    /// `width` to its measured size. A mod that centres a text by its own width read 0 here,
-    /// so MAPMO's HUD clock (x = (dial
-    /// width − text width) / 2 from its place) ran off the right edge of the view
-    /// [observed 2026-11-21 in FadedLight's Nuclear Sunset fork, #4493].
     fn write_mod_widths(&mut self, ui: &mut Ui, injected_only: bool) {
         let instance_id = ui.instance_id();
         let shape = ui.shape();
@@ -462,6 +619,56 @@ impl FontKit<'_> {
         }
     }
 
+    fn write_hud_width(&mut self, ui: &mut Ui, tile: TileId, is_mod: bool) {
+        self.fonts.width_expressions.remove(&tile);
+        let t = ui.tile(tile);
+        let Some(value) = t.get("string") else { return };
+        let text = match value {
+            Value::Str(s) => std::borrow::Cow::Borrowed(s.as_str()),
+            other => std::borrow::Cow::Owned(other.text()),
+        };
+        let font = t.get("font").map_or(0.0, Value::num);
+        let wrap = t.get("wrapwidth").map_or(0.0, Value::num);
+        self.load(font);
+        let number = self.font_number(font);
+        let revision = crate::cjk_font::revision();
+        let Some(face) = self.face(font).filter(|f| f.image.is_some()) else { return };
+        let previous = self.fonts.hud_widths.get(&tile);
+        let same_inputs = previous.is_some_and(|saved| {
+            saved.text.as_str() == text.as_ref() && saved.font == number && saved.cjk_revision == revision
+                && saved.wrap == wrap.to_bits() && saved.is_mod == is_mod
+        });
+        let width = if let Some(saved) = previous.filter(|_| same_inputs) {
+            saved.width
+        } else {
+            measure(&face.font, number, &text, (is_mod && wrap > 0.0).then_some(wrap)).0
+        };
+        let width_index = t.trait_index("width");
+        let expression = width_index.filter(|&k| t.traits[k].expr.is_some());
+        let same_width = previous.is_some_and(|saved| saved.width.to_bits() == width.to_bits())
+            && width_index.is_some_and(|k| matches!(&t.traits[k].value, Value::Num(w) if w.to_bits() == width.to_bits()));
+        let mark_missing = is_mod && !matches!(t.get(fnv_game::ui_hud::MEASURED_MARK), Some(Value::Num(w)) if *w == 1.0);
+        if !same_inputs {
+            self.fonts.hud_widths.insert(tile, HudWidth {
+                text: text.into_owned(), font: number, cjk_revision: revision,
+                wrap: wrap.to_bits(), is_mod, width,
+            });
+        }
+        if !same_width {
+            ui.set_trait(tile, "width", Value::Num(width));
+        } else if let Some(index) = expression {
+            // Preserve the width's existing override without writing the trait
+            // again or queueing another evaluation.
+            ui.hold_expression_value(tile, index);
+        }
+        if let Some(index) = expression {
+            self.fonts.width_expressions.insert(tile, index);
+        }
+        if mark_missing {
+            ui.set_trait(tile, fnv_game::ui_hud::MEASURED_MARK, Value::Num(1.0));
+        }
+    }
+
     /// Write the tile HUD's notice texts' widths (`super::notices::write_widths`), after
     /// `super::notices::write` has set their strings; only with the game's own fonts, as
     /// [`FontKit::write_widths`].
@@ -510,6 +717,17 @@ impl FontKit<'_> {
         }
         fonts.iter().all(|&f| self.face(f).is_some_and(|face| face.image.is_some()))
     }
+}
+
+// Ui::tile validates the whole TileId. Compaction can still move a live trait
+// to a different slot without changing the tile ID.
+fn hold_hud_width(ui: &mut Ui, tile: TileId, index: &mut usize) {
+    let live = ui.tile(tile);
+    if !live.traits.get(*index).is_some_and(|tr| tr.name.eq_ignore_ascii_case("width")) {
+        let Some(found) = live.trait_index("width") else { return };
+        *index = found;
+    }
+    ui.hold_expression_value(tile, *index);
 }
 
 /// How an image fills its box [what the traits are taken to mean: menu-xml.md §3.1.3].
@@ -1304,18 +1522,60 @@ where
     match ink {
         Ink::Fill => {
             if let Some(mut fill) = fill {
-                fill.0 = colour;
+                if fill.0 != colour {
+                    fill.0 = colour;
+                }
             }
         }
         Ink::Drawn => {
             if let Some(mut image) = image {
-                image.color = colour;
+                if image.color != colour {
+                    image.color = colour;
+                }
             }
             if let Some(mut text) = text {
-                text.0 = colour;
+                if text.0 != colour {
+                    text.0 = colour;
+                }
             }
         }
     }
+}
+
+fn move_piece_node(mut node: Mut<Node>, x: f64, y: f64) {
+    let (left, top) = (u(f(x)), u(f(y)));
+    if node.left != left || node.top != top {
+        node.left = left;
+        node.top = top;
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn projected_nodes_only_change_when_engine_coordinates_or_ink_change() {
+    let mut world = World::new();
+    let colour = Color::WHITE;
+    let entity = world.spawn((
+        Node { left: u(32.0), top: u(24.0), ..Default::default() },
+        ImageNode { color: colour, ..Default::default() },
+        TextColor(colour),
+        BackgroundColor(colour),
+    )).id();
+    world.clear_trackers();
+    let equal = 32.0 + f64::EPSILON * 32.0;
+    move_piece_node(world.get_mut::<Node>(entity).unwrap(), equal, 24.0);
+    recolour(Ink::Drawn, world.get_mut::<ImageNode>(entity), None::<Mut<BackgroundColor>>, None::<Mut<TextColor>>, colour);
+    recolour(Ink::Drawn, None::<Mut<ImageNode>>, None::<Mut<BackgroundColor>>, world.get_mut::<TextColor>(entity), colour);
+    recolour(Ink::Fill, None::<Mut<ImageNode>>, world.get_mut::<BackgroundColor>(entity), None::<Mut<TextColor>>, colour);
+    assert!(!world.get_mut::<Node>(entity).unwrap().is_changed());
+    assert!(!world.get_mut::<ImageNode>(entity).unwrap().is_changed());
+    assert!(!world.get_mut::<TextColor>(entity).unwrap().is_changed());
+    assert!(!world.get_mut::<BackgroundColor>(entity).unwrap().is_changed());
+
+    move_piece_node(world.get_mut::<Node>(entity).unwrap(), 33.0, 24.0);
+    recolour(Ink::Drawn, world.get_mut::<ImageNode>(entity), None::<Mut<BackgroundColor>>, None::<Mut<TextColor>>, Color::BLACK);
+    assert!(world.get_mut::<Node>(entity).unwrap().is_changed());
+    assert!(world.get_mut::<ImageNode>(entity).unwrap().is_changed());
 }
 
 fn f(v: f64) -> f32 {
@@ -2245,16 +2505,14 @@ pub(crate) fn paint(commands: &mut Commands, drawn: &mut Drawn, mut pieces: Vec<
             Change::InPlace => {
                 if was.rect != piece.rect || was.clip != piece.clip {
                     if let (Some(e), Some(c)) = (slot.wrapper, piece.clip) {
-                        if let Ok(mut node) = nodes.place.get_mut(e) {
-                            node.left = u(f(c.left));
-                            node.top = u(f(c.top));
+                        if let Ok(node) = nodes.place.get_mut(e) {
+                            move_piece_node(node, c.left, c.top);
                         }
                     }
                     let (dx, dy) = piece.clip.map_or((0.0, 0.0), |c| (c.left, c.top));
                     if let Some(e) = slot.outer {
-                        if let Ok(mut node) = nodes.place.get_mut(e) {
-                            node.left = u(f(piece.rect.left - dx));
-                            node.top = u(f(piece.rect.top - dy));
+                        if let Ok(node) = nodes.place.get_mut(e) {
+                            move_piece_node(node, piece.rect.left - dx, piece.rect.top - dy);
                         }
                     }
                 }
@@ -3683,6 +3941,66 @@ mod tests {
 
         extra.insert(42, "textures\\fonts\\custom_42.fnt".to_string());
         assert_eq!(resolve_font_number(42.0, &extra), 42);
+    }
+
+    #[test]
+    fn hud_width_cache_skips_equal_expression_writes_and_repairs_overrides() {
+        use bevy::ecs::system::RunSystemOnce;
+
+        let src = MemSource::default()
+            .with("width.xml", r#"<menu name="HUDMainMenu"><x>1</x>
+              <text name="ModClock"><font>7</font><string>Clock</string>
+                <width><copy src="parent()" trait="x"/></width></text></menu>"#)
+            .with("other.xml", r#"<menu name="Other"/>"#);
+        let mut ui = Ui::new();
+        let root = ui.load_menu(&src, "width.xml").unwrap();
+        let tile = ui.find_tile("HUDMainMenu/ModClock").unwrap();
+        ui.set_trait(tile, fnv_game::ui_hud::MEASURED_MARK, Value::Num(1.0));
+        ui.update();
+
+        let mut world = World::new();
+        let mut fonts = TileFonts::default();
+        fonts.faces.insert(7, Face {
+            font: plain_font(31.0, 15.0), image: Some((Handle::default(), Vec2::splat(64.0))), vector: None,
+        });
+        world.insert_resource(fonts);
+        world.init_resource::<Assets<Image>>();
+        world.run_system_once(move |mut kit: FontKit| {
+            kit.write_widths(&mut ui);
+            let width = ui.tile(tile).get("width").unwrap().num();
+            assert!(width > 1.0);
+            assert!(ui.tile(tile).traits[ui.tile(tile).trait_index("width").unwrap()].expr.is_some());
+            let mut written = ui.trait_write_serial(tile, "width");
+            let candidates = kit.width_candidates(&ui);
+            let key = kit.fonts.widths_last_gen;
+            let other = ui.load_menu(&src, "other.xml").unwrap();
+            assert!(ui.inject_text(&src, "Other", r#"<text name="Unrelated"/>"#));
+            kit.write_widths(&mut ui);
+            assert!(std::sync::Arc::ptr_eq(&kit.width_candidates(&ui), &candidates));
+            assert_eq!(kit.fonts.widths_last_gen, key);
+            assert_eq!(ui.trait_write_serial(tile, "width"), written);
+            ui.unload_tile(other);
+
+            ui.set_trait(root, "x", Value::Num(2.0));
+            kit.write_widths(&mut ui);
+            assert_eq!(ui.trait_write_serial(tile, "width"), written);
+            ui.set_trait(tile, "string", Value::Str("Clock".into()));
+            kit.write_widths(&mut ui);
+            assert_eq!(ui.trait_write_serial(tile, "width"), written);
+            ui.update();
+            assert_eq!(ui.tile(tile).get("width").unwrap().num(), width);
+            ui.set_trait(root, "x", Value::Num(3.0));
+            ui.update();
+            assert_eq!(ui.tile(tile).get("width").unwrap().num(), 3.0);
+            kit.write_widths(&mut ui);
+            assert_eq!(ui.tile(tile).get("width").unwrap().num(), width);
+            assert_ne!(ui.trait_write_serial(tile, "width"), written);
+            written = ui.trait_write_serial(tile, "width");
+            ui.set_trait(tile, "width", Value::Num(width + 100.0));
+            kit.write_widths(&mut ui);
+            assert_eq!(ui.tile(tile).get("width").unwrap().num(), width);
+            assert_ne!(ui.trait_write_serial(tile, "width"), written);
+        }).unwrap();
     }
 
     #[test]

@@ -37,17 +37,26 @@ type IndexedEffects<'a> = (&'a ActiveAbilitiesMap, &'a ActiveWornMap);
 
 /// Incremental cache for [`Game::effects_actors`]: authored placements in loaded cells,
 /// created and relocated actors bucketed by their current cell, and actors with dispelled
-/// abilities. Kept in sync with `World::take_touched_refs` and
+/// abilities. Kept in sync with `World::take_effect_membership_changes` and
 /// [`Game::note_dispelled_ability`] [design].
 pub(crate) struct PlacedEffectActors<'a> {
     placed: &'a fnv_sim::RefTable,
+    forms: &'a fnv_sim::FormStore,
     world_id: u64,
-    cells: BTreeSet<FormId>,
+    loaded_revision: u64,
     actors: BTreeSet<FormId>,
+    loaded: Option<LoadedEffectActors>,
     actor_cells: ActorCellBuckets,
     dispelled_actors: BTreeSet<FormId>,
 }
 
+struct LoadedEffectActors {
+    presence: u64,
+    moved: u64,
+    actors: BTreeSet<FormId>,
+    // These relocated placed actors are eligible only while they have a package.
+    package_candidates: BTreeSet<FormId>,
+}
 #[derive(Default)]
 struct ActorCellBuckets {
     cell_of: FormMap<FormId>,
@@ -98,7 +107,7 @@ pub const CONDITION_INTERVAL: f64 = 1.0;
 /// [observed] (docs/spec-notes/crippled-limbs.md §2).
 pub const ENGINE_ABILITIES: [&str; 1] = ["HeadCrippleEffect"];
 
-impl Game<'_> {
+impl<'a> Game<'a> {
     /// The race whose abilities the actor has: the character creator's choice for the
     /// player, else the record's (template flag "Traits").
     pub fn ability_race(&self, r: FormId) -> Option<FormId> {
@@ -114,7 +123,7 @@ impl Game<'_> {
     /// and Melee Damage at the base value, while the spore carrier's Ability
     /// SporeCarrierPoisonResist read IsSpellTarget 1 and Poison Resistance base 20 + 100;
     /// docs/spec-notes/area-effects.md §3].
-    fn abilities_of<'s>(&'s self, spells: &'s [FormId]) -> impl Iterator<Item = FormId> + 's {
+    fn abilities_of<'s>(&'s self, spells: &'s [FormId]) -> impl Iterator<Item = FormId> + use<'s, 'a> {
         spells.iter().copied().filter(|&s| self.spell_type(s) == Some(SPELL_ABILITY))
     }
 
@@ -335,6 +344,7 @@ impl Game<'_> {
                     x.worn_dispelled.retain(|item| !matching.contains(item));
                 }
             }
+            self.invalidate_actor_effect_inputs();
             self.sync_loaded_actor_effects();
         }
         true
@@ -374,14 +384,11 @@ impl Game<'_> {
     /// [hypothesis: as abilities].
     pub fn sync_worn(&mut self, r: FormId) {
         let worn = self.worn_enchantments(r);
-        let has_dispelled = if let Some(x) = self.extra.get_mut(&r) {
-            if !x.worn_dispelled.is_empty() {
-                x.worn_dispelled.retain(|i| worn.iter().any(|w| w.0 == *i));
-            }
-            !x.worn_dispelled.is_empty()
-        } else {
-            false
-        };
+        let is_worn = |item: &FormId| worn.iter().any(|w| w.0 == *item);
+        if self.extra.get(&r).is_some_and(|x| x.worn_dispelled.iter().any(|i| !is_worn(i))) {
+            self.extra.get_mut(&r).expect("dispelled item was present").worn_dispelled.retain(is_worn);
+        }
+        let has_dispelled = self.extra.get(&r).is_some_and(|x| !x.worn_dispelled.is_empty());
         if worn.is_empty() && !self.effects.iter().any(|e| e.target == r && e.worn.is_some()) {
             return;
         }
@@ -437,6 +444,28 @@ impl Game<'_> {
         if self.syncing_effects {
             return;
         }
+        let inputs = self.actor_effect_inputs();
+        if inputs.is_some() && self.actor_effect_inputs_seen == inputs {
+            // Entry point conditions and weight settings can change independently.
+            self.syncing_effects = true;
+            self.sync_perk_weights();
+            self.syncing_effects = false;
+            return;
+        }
+        // A perk entry condition can run code during the weight refresh. In that
+        // case keep the full actor order, including writes that happen in the middle
+        // of the pass.
+        let conditioned_weights = self.player.perks.iter().any(|(&perk, &rank)| {
+            use crate::data::PerkEffect;
+            use crate::perks::{ADJUST_HEAVY_WEAPON_WEIGHT, GET_MAX_CARRY_WEIGHT, MODIFY_LIGHT_ITEMS};
+            self.perk_def(perk).is_some_and(|def| def.entries.iter().any(|entry| {
+                entry.rank < rank.max(1) && matches!(&entry.effect, PerkEffect::EntryPoint(ep)
+                    if matches!(ep.point, ADJUST_HEAVY_WEAPON_WEIGHT | GET_MAX_CARRY_WEIGHT | MODIFY_LIGHT_ITEMS)
+                        && ep.conditions.as_ref().is_some_and(|c| !c.is_empty()))
+            }))
+        });
+        // Keep the pre-pass stamp so writes by effect scripts get another pass.
+        self.actor_effect_inputs_seen = inputs.filter(|_| !conditioned_weights);
         // Single-pass index of active permanent ability sources and worn enchantments per
         // actor so steady-state frames avoid O(actors * spells * effects) scans and
         // per-actor Vec allocations [design].
@@ -556,36 +585,55 @@ impl Game<'_> {
             };
             indexed.then_some(cell)
         };
+        let dirty = self.world.take_effect_membership_changes();
+        let loaded_revision = self.loaded_cells.revision();
         let mut cache = match self.placed_effect_actors.take() {
-            Some(mut saved) if std::ptr::eq(saved.placed, placed) && saved.world_id == world_id => {
-                if saved.cells != self.loaded_cells {
-                    saved.cells = self.loaded_cells.clone();
+            Some(mut saved) if std::ptr::eq(saved.placed, placed) && std::ptr::eq(saved.forms, forms) && saved.world_id == world_id => {
+                if saved.loaded_revision != loaded_revision {
+                    saved.loaded = None;
+                    saved.loaded_revision = loaded_revision;
                     saved.actors = self.loaded_cells.iter().filter_map(|c| placed.by_cell.get(c)).flatten().copied().filter(is_actor).collect();
                 }
-                for r in self.world.take_touched_refs() {
+                if !dirty.is_empty() {
+                    saved.loaded = None;
+                }
+                for r in dirty {
                     saved.actor_cells.set(r, self.world.peek(r).and_then(|s| actor_cell(r, s)));
                 }
                 saved
             }
             _ => {
-                let _ = self.world.take_touched_refs();
                 let actors = self.loaded_cells.iter().filter_map(|c| placed.by_cell.get(c)).flatten().copied().filter(is_actor).collect();
                 let mut actor_cells = ActorCellBuckets::default();
                 for (r, s) in self.world.changed() {
                     actor_cells.set(r, actor_cell(r, s));
                 }
                 let dispelled_actors = self.extra.iter().filter(|(_, x)| !x.dispelled.is_empty()).map(|(&r, _)| r).collect();
-                PlacedEffectActors { placed, world_id, cells: self.loaded_cells.clone(), actors, actor_cells, dispelled_actors }
+                PlacedEffectActors { placed, forms, world_id, loaded_revision, actors, loaded: None, actor_cells, dispelled_actors }
             }
         };
-        let mut actors = cache.actors.clone();
-        actors.extend(self.moved.iter().filter(|r| is_actor(r)));
-        let loaded_bucket_actors = self.loaded_cells.iter().filter_map(|cell| cache.actor_cells.by_cell.get(cell)).flatten();
-        actors.extend(loaded_bucket_actors.copied().filter(|&r| {
-            r >= FormId::FIRST_DYNAMIC || self.extra.get(&r).is_some_and(|e| e.current_package.is_some())
+        let presence = self.world.presence_serial();
+        let moved = self.moved.revision();
+        if cache.loaded.as_ref().is_none_or(|loaded| loaded.presence != presence || loaded.moved != moved) {
+            let mut actors = cache.actors.clone();
+            actors.extend(self.moved.iter().filter(|r| is_actor(r)));
+            let mut package_candidates = BTreeSet::new();
+            for &r in self.loaded_cells.iter().filter_map(|cell| cache.actor_cells.by_cell.get(cell)).flatten() {
+                if r >= FormId::FIRST_DYNAMIC {
+                    actors.insert(r);
+                } else if !actors.contains(&r) && self.effects_loaded(r) {
+                    package_candidates.insert(r);
+                }
+            }
+            actors.retain(|r| self.effects_loaded(*r));
+            actors.insert(FormId::PLAYER_REF);
+            cache.loaded = Some(LoadedEffectActors { presence, moved, actors, package_candidates });
+        }
+        let loaded = cache.loaded.as_ref().expect("loaded effect actors initialized");
+        let mut actors = loaded.actors.clone();
+        actors.extend(loaded.package_candidates.iter().copied().filter(|r| {
+            self.extra.get(r).is_some_and(|e| e.current_package.is_some())
         }));
-        actors.retain(|r| self.effects_loaded(*r));
-        actors.insert(FormId::PLAYER_REF);
         if let Some((active_abilities, active_worn)) = indexed {
             actors.extend(active_abilities.keys().copied());
             actors.extend(active_worn.keys().copied());
@@ -749,5 +797,80 @@ mod actor_cell_bucket_tests {
         buckets.set(actor, None);
         assert!(!buckets.by_cell.contains_key(&new_cell));
         assert!(!buckets.cell_of.contains_key(&actor));
+    }
+}
+
+#[cfg(test)]
+mod loaded_effects_dirty_tests {
+    use super::*;
+    use crate::data::EffectItem;
+    use crate::game::GameConfig;
+    use crate::GameData;
+    use fnv_esm::{LoadOrder, Schema};
+    use fnv_script::FunctionTable;
+    use fnv_sim::{FormStore, RefTable, SimConfig, World};
+
+    #[test]
+    fn clean_sync_and_mutations_match_an_uncached_pass() {
+        let plugins = [];
+        let lo = LoadOrder::new(&plugins).unwrap();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas");
+        let schema = Schema::load_dir(root.join("fnv")).unwrap();
+        let functions = root.join("script/functions.json");
+        let catalog = serde_json::from_str(&std::fs::read_to_string(&functions).unwrap()).unwrap();
+        let forms = FormStore::build(&lo, &schema);
+        let refs = RefTable::build(&lo, &schema);
+        let mut data = GameData::build(&lo, &schema, FunctionTable::load(&functions).unwrap(), &catalog, &refs);
+        let [spell, effect, cell, armor, enchantment] = [0x501, 0x502, 0x503, 0x504, 0x505].map(FormId);
+        data.spell_types.insert(spell, SPELL_ABILITY);
+        let item = EffectItem { effect, magnitude: 0, area: 0, duration: 0, actor_value: None, conditions: Vec::new() };
+        data.effect_items.insert(spell, vec![item.clone()]);
+        data.sigs.insert(armor, *b"ARMO");
+        data.armor_enchantments.insert(armor, enchantment);
+        data.enchantment_types.insert(enchantment, ENCHANTMENT_APPAREL);
+        data.effect_items.insert(enchantment, vec![item]);
+        let game = || Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
+        let (mut cached, mut uncached) = (game(), game());
+        let player = FormId::PLAYER_REF;
+
+        for step in 0..10 {
+            if step == 2 {
+                assert_eq!(cached.actor_effect_inputs_seen, cached.actor_effect_inputs());
+                assert!(cached.actor_effect_inputs_seen.is_some());
+            }
+            for g in [&mut cached, &mut uncached] {
+                match step {
+                    3 => g.extra.entry(player).or_default().spells.push(spell),
+                    4 => { g.loaded_cells.insert(cell); }
+                    5 => { g.dispel(player, None, |e| e.source == spell); }
+                    6 => { g.player.perks.insert(FormId(0x506), 1); }
+                    7 => { g.world.set_actor_pose(player, Some(cell), [0.0; 3], 0.0).unwrap(); }
+                    8 => {
+                        let inv = g.world.get(player).unwrap().inventory.get_or_insert_with(fnv_sim::inventory::Inventory::new);
+                        inv.add(armor, 1);
+                        assert!(inv.set_equipped(armor));
+                    }
+                    9 => {
+                        assert!(g.world.get(player).unwrap().inventory.as_mut().unwrap().clear_equipped(armor));
+                    }
+                    _ => {}
+                }
+            }
+            uncached.actor_effect_inputs_seen = None;
+            cached.sync_loaded_actor_effects();
+            uncached.sync_loaded_actor_effects();
+            assert_eq!(&*cached.effects, &*uncached.effects, "step {step}");
+            assert_eq!(
+                cached.extra.get(&player).map(|e| &e.spells),
+                uncached.extra.get(&player).map(|e| &e.spells),
+                "step {step}"
+            );
+            if step == 3 {
+                assert!(cached.effects.iter().any(|e| e.source == spell));
+            }
+            if step >= 8 {
+                assert_eq!(cached.effects.iter().any(|e| e.worn == Some(armor)), step == 8);
+            }
+        }
     }
 }

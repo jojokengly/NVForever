@@ -530,7 +530,11 @@ pub(crate) fn assign_objects_to_clusters(
                 // If we're doing GPU clustering, then all we have to do is
                 // to push the Z range we computed. Otherwise, proceed to
                 // assign to individual clusters.
-                let clusterable_objects = match clusters.clusterable_objects {
+                let clusters_dimensions = clusters.dimensions;
+                let clusters_tile_size = clusters.tile_size;
+                let clusters_mut = &mut *clusters;
+                let non_empty_clusters = &mut clusters_mut.non_empty_clusters;
+                let clusterable_objects = match clusters_mut.clusterable_objects {
                     ClusterableObjects::Gpu => {
                         error!(
                             "We shouldn't be clustering objects on CPU if we're in GPU clustering \
@@ -587,7 +591,7 @@ pub(crate) fn assign_objects_to_clusters(
                 let object_center_ndc =
                     clusterable_object_center_clip.xyz() / clusterable_object_center_clip.w;
                 let cluster_coordinates = ndc_position_to_cluster(
-                    clusters.dimensions,
+                    clusters_dimensions,
                     cluster_factors,
                     is_orthographic,
                     object_center_ndc,
@@ -601,7 +605,7 @@ pub(crate) fn assign_objects_to_clusters(
                 let y_center = if object_center_ndc.y > 1.0 {
                     None
                 } else if object_center_ndc.y < -1.0 {
-                    Some(clusters.dimensions.y + 1)
+                    Some(clusters_dimensions.y + 1)
                 } else {
                     Some(cluster_coordinates.y)
                 };
@@ -675,8 +679,8 @@ pub(crate) fn assign_objects_to_clusters(
                             }
                             max_x -= 1;
                         }
-                        let mut cluster_index = ((y * clusters.dimensions.x + min_x)
-                            * clusters.dimensions.z
+                        let mut cluster_index = ((y * clusters_dimensions.x + min_x)
+                            * clusters_dimensions.z
                             + z) as usize;
 
                         match clusterable_object.object_type {
@@ -695,11 +699,11 @@ pub(crate) fn assign_objects_to_clusters(
                                             let aabb = compute_aabb_for_cluster(
                                                 first_slice_depth,
                                                 far_z,
-                                                clusters.tile_size.as_vec2(),
+                                                clusters_tile_size.as_vec2(),
                                                 screen_size.as_vec2(),
                                                 view_from_clip,
                                                 is_orthographic,
-                                                clusters.dimensions,
+                                                clusters_dimensions,
                                                 UVec3::new(x, y, z),
                                             );
                                             let sphere = Sphere {
@@ -731,20 +735,26 @@ pub(crate) fn assign_objects_to_clusters(
 
                                     if !angle_cull && !front_cull && !back_cull {
                                         // this cluster is affected by the spot light
-                                        clusterable_objects[cluster_index]
-                                            .add_spot_light(clusterable_object.entity);
+                                        let entry = &mut clusterable_objects[cluster_index];
+                                        if entry.is_empty() {
+                                            non_empty_clusters.push(cluster_index as u32);
+                                        }
+                                        entry.add_spot_light(clusterable_object.entity);
                                         total_cluster_index_count += 1;
                                     }
-                                    cluster_index += clusters.dimensions.z as usize;
+                                    cluster_index += clusters_dimensions.z as usize;
                                 }
                             }
 
                             ClusterableObjectType::PointLight { .. } => {
                                 for _ in min_x..=max_x {
                                     // all clusters within range are affected by point lights
-                                    clusterable_objects[cluster_index]
-                                        .add_point_light(clusterable_object.entity);
-                                    cluster_index += clusters.dimensions.z as usize;
+                                    let entry = &mut clusterable_objects[cluster_index];
+                                    if entry.is_empty() {
+                                        non_empty_clusters.push(cluster_index as u32);
+                                    }
+                                    entry.add_point_light(clusterable_object.entity);
+                                    cluster_index += clusters_dimensions.z as usize;
                                 }
                                 total_cluster_index_count += (max_x - min_x + 1) as usize;
                             }
@@ -752,9 +762,12 @@ pub(crate) fn assign_objects_to_clusters(
                             ClusterableObjectType::RectLight => {
                                 // This might be worth refining to cull clusters behind the light
                                 for _ in min_x..=max_x {
-                                    clusterable_objects[cluster_index]
-                                        .add_rect_light(clusterable_object.entity);
-                                    cluster_index += clusters.dimensions.z as usize;
+                                    let entry = &mut clusterable_objects[cluster_index];
+                                    if entry.is_empty() {
+                                        non_empty_clusters.push(cluster_index as u32);
+                                    }
+                                    entry.add_rect_light(clusterable_object.entity);
+                                    cluster_index += clusters_dimensions.z as usize;
                                 }
                                 total_cluster_index_count += (max_x - min_x + 1) as usize;
                             }
@@ -766,9 +779,12 @@ pub(crate) fn assign_objects_to_clusters(
                                 // TODO: Cull more aggressively based on the
                                 // probe's OBB.
                                 for _ in min_x..=max_x {
-                                    clusterable_objects[cluster_index]
-                                        .add_reflection_probe(clusterable_object.entity);
-                                    cluster_index += clusters.dimensions.z as usize;
+                                    let entry = &mut clusterable_objects[cluster_index];
+                                    if entry.is_empty() {
+                                        non_empty_clusters.push(cluster_index as u32);
+                                    }
+                                    entry.add_reflection_probe(clusterable_object.entity);
+                                    cluster_index += clusters_dimensions.z as usize;
                                 }
                                 total_cluster_index_count += (max_x - min_x + 1) as usize;
                             }
@@ -780,9 +796,12 @@ pub(crate) fn assign_objects_to_clusters(
                                 // TODO: Cull more aggressively based on the
                                 // probe's OBB.
                                 for _ in min_x..=max_x {
-                                    clusterable_objects[cluster_index]
-                                        .add_irradiance_volume(clusterable_object.entity);
-                                    cluster_index += clusters.dimensions.z as usize;
+                                    let entry = &mut clusterable_objects[cluster_index];
+                                    if entry.is_empty() {
+                                        non_empty_clusters.push(cluster_index as u32);
+                                    }
+                                    entry.add_irradiance_volume(clusterable_object.entity);
+                                    cluster_index += clusters_dimensions.z as usize;
                                 }
                                 total_cluster_index_count += (max_x - min_x + 1) as usize;
                             }
@@ -794,9 +813,12 @@ pub(crate) fn assign_objects_to_clusters(
                                 // TODO: Cull more aggressively based on the
                                 // decal's OBB.
                                 for _ in min_x..=max_x {
-                                    clusterable_objects[cluster_index]
-                                        .add_decal(clusterable_object.entity);
-                                    cluster_index += clusters.dimensions.z as usize;
+                                    let entry = &mut clusterable_objects[cluster_index];
+                                    if entry.is_empty() {
+                                        non_empty_clusters.push(cluster_index as u32);
+                                    }
+                                    entry.add_decal(clusterable_object.entity);
+                                    cluster_index += clusters_dimensions.z as usize;
                                 }
                                 total_cluster_index_count += (max_x - min_x + 1) as usize;
                             }

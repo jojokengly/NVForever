@@ -8,7 +8,7 @@ use bevy_log::error;
 #[cfg(feature = "trace")]
 use bevy_log::info_span;
 use bevy_render::{
-    camera::ExtractedCamera,
+    camera::{CameraRenderScissor, ExtractedCamera},
     diagnostic::RecordDiagnostics,
     render_phase::ViewSortedRenderPhases,
     render_resource::{PipelineCache, RenderPassDescriptor, StoreOp},
@@ -26,6 +26,7 @@ pub fn main_transparent_pass_3d(
         Option<&MainPassResolutionOverride>,
         Has<OrderIndependentTransparencySettings>,
         Option<&OitResolvePipelineId>,
+        Option<&CameraRenderScissor>,
     )>,
     transparent_phases: Res<ViewSortedRenderPhases<Transparent3d>>,
     mut ctx: RenderContext,
@@ -40,6 +41,7 @@ pub fn main_transparent_pass_3d(
         resolution_override,
         has_oit,
         oit_resolve_pipeline_id,
+        camera_scissor,
     ) = view.into_inner();
 
     let Some(transparent_phase) = transparent_phases.get(&extracted_view.retained_view_entity)
@@ -86,10 +88,13 @@ pub fn main_transparent_pass_3d(
         });
         let pass_span = diagnostics.pass_span(&mut render_pass, "main_transparent_pass_3d");
 
-        if let Some(viewport) =
-            Viewport::from_viewport_and_override(camera.viewport.as_ref(), resolution_override)
-        {
-            render_pass.set_camera_viewport(&viewport);
+        let viewport =
+            Viewport::from_viewport_and_override(camera.viewport.as_ref(), resolution_override);
+        if let Some(viewport) = &viewport {
+            render_pass.set_camera_viewport(viewport);
+        }
+        if let (Some(scissor), Some(target_size)) = (camera_scissor, camera.physical_target_size) {
+            scissor.apply(&mut render_pass, viewport.as_ref(), target_size);
         }
 
         if let Err(err) = transparent_phase.render(&mut render_pass, world, view_entity) {

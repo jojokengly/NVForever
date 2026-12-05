@@ -81,7 +81,7 @@ use crate::door_fade::DoorFade;
 use crate::limbs::ActorRig;
 use crate::medium_air_demand::{AirDraws, AirOpen};
 use bevy::camera::primitives::Aabb;
-use bevy::camera::visibility::{NoFrustumCulling, RenderLayers, VisibilityRange, VisibilitySystems};
+use bevy::camera::visibility::{NoAutoAabb, NoFrustumCulling, RenderLayers, VisibilityRange, VisibilitySystems};
 use bevy::ecs::entity::{EntityHashMap, EntityHashSet};
 use bevy::ecs::system::SystemParam;
 use bevy::light::{NotShadowCaster, NotShadowReceiver};
@@ -195,9 +195,10 @@ pub struct SolidCores {
     /// Materials whose outline changed while watched: no core as long as they are in the
     /// store, whatever wears them and however often the light is switched.
     animated: HashSet<AssetId<NifMaterial>>,
-    /// Materials that can have a core and whose wearers have been looked for since they came to be
-    /// such: another material under an id changes nothing on the meshes that wear it.
-    sought: HashSet<AssetId<NifMaterial>>,
+    /// Complete reverse index of every live `Placed` shape's drawn source material ID so
+    /// `AssetEvent<NifMaterial>` resolves wearers in O(wearers) without scanning all `Placed` shapes.
+    entity_material: EntityHashMap<AssetId<NifMaterial>>,
+    by_material: HashMap<AssetId<NifMaterial>, Vec<Entity>>,
     /// Whether a texture has a solid texel, by the path the material names.
     verdicts: HashMap<String, SolidTexels>,
     /// Textures being read for it.
@@ -405,7 +406,7 @@ type Shape = (
     &'static Mesh3d,
     Option<&'static MeshMaterial3d<NifMaterial>>,
     (Option<&'static VisibilityRange>, Option<&'static RenderLayers>, Has<NotShadowReceiver>),
-    Option<&'static Aabb>,
+    (Option<&'static Aabb>, Has<NoAutoAabb>),
     (&'static GlobalTransform, Option<&'static PreviousGlobalTransform>, &'static InheritedVisibility),
     (Option<&'static MeshMaterial3d<NifBlendMaterial>>, Option<&'static BlendShape>),
     (Has<SkinnedMesh>, Has<PlayingMorph>, Has<MaterialOverride>),
@@ -441,6 +442,14 @@ fn drawn_source(
 /// The reference a mesh draws.
 type Whose = (Option<&'static RefVisual>, Option<&'static crate::destroyed::StagedShape>);
 
+#[derive(Default)]
+struct FollowScratch {
+    look: EntityHashSet,
+    changed_sources: HashSet<AssetId<NifMaterial>>,
+    settle: EntityHashSet,
+    wearers_buf: Vec<Entity>,
+}
+
 /// Keep every placed shape's core as the module notes say.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn follow(
@@ -457,12 +466,16 @@ fn follow(
     cores: Query<Core>,
     core_entities: Query<Entity, With<SolidCore>>,
     (parents, rigs): (Query<&ChildOf>, Query<(), Or<(With<ActorRig>, With<DoorFade>)>>),
-    mut look: Local<EntityHashSet>,
+    mut scratch: Local<FollowScratch>,
 ) {
     let st = &mut *state;
     let want = wanted.is_some_and(|w| w.0);
+    let FollowScratch { look, changed_sources, settle, wearers_buf } = &mut *scratch;
     look.clear();
-    lost.drain(&mut look);
+    changed_sources.clear();
+    settle.clear();
+    wearers_buf.clear();
+    lost.drain(look);
     if crate::dev_aids::ON && st.aid == Aid::Off {
         if want && !st.said_off {
             st.said_off = true;
@@ -490,7 +503,7 @@ fn follow(
 
     // The meshes to look at.
     if st.on {
-        moved.collect(&mut look);
+        moved.collect(look);
     } else {
         st.on = true;
         st.log.since = time.elapsed_secs();
@@ -499,46 +512,34 @@ fn follow(
         st.animated.retain(|id| materials.get(*id).and_then(|m| m.extension.solid_core.as_ref()).is_some_and(|s| s.animated));
         look.extend(all.iter());
     }
-    // The materials and the meshes whose cores have to be settled.
-    let mut changed_sources: HashSet<AssetId<NifMaterial>> = HashSet::default();
-    let mut settle = EntityHashSet::default();
     // The light came or went: which materials have a core is another question now.
     if st.light != want {
         st.light = want;
         st.log = CountLog { since: time.elapsed_secs(), ..default() };
         changed_sources.extend(st.sources.keys().copied());
     }
-    let events: Vec<AssetEvent<NifMaterial>> = events.read().cloned().collect();
-    // A material that nothing watched came to be one that can have a core (put in anew, or another
-    // under its id): its wearers, which nothing else changed, are looked for, once.
-    let mut seek = false;
-    for event in &events {
-        match event {
-            AssetEvent::Added { id } | AssetEvent::Modified { id } | AssetEvent::LoadedWithDependencies { id } => {
-                if materials.get(*id).is_none_or(|m| m.extension.solid_core.is_none()) {
-                    st.sought.remove(id);
-                } else if st.sought.insert(*id) {
-                    seek |= !st.sources.contains_key(id);
-                }
+    // 1) Update gone + moved entities BEFORE inspecting `AssetEvent<NifMaterial>`, keeping
+    // `entity_material` / `by_material` complete for every live `Placed` shape.
+    let evaluate_candidate = |e: Entity, st: &mut SolidCores, commands: &mut Commands, changed_sources: &mut HashSet<AssetId<NifMaterial>>, settle: &mut EntityHashSet| {
+        let (raw_source, eligible_source) = match shapes.get(e) {
+            Ok((_, material, _, _, _, (clone, terrain), (skinned, morphs, cloaked))) => {
+                let raw = match (material, clone) {
+                    (Some(m), None) => Some(m.0.id()),
+                    (None, Some(_)) => terrain.map(|t| t.original.id()),
+                    _ => None,
+                };
+                let eligible = drawn_source(material, clone, terrain, &materials, blends.as_deref())
+                    .filter(|_| !skinned && !morphs && !cloaked)
+                    // A material a worker has not put in yet is watched until it is there.
+                    .filter(|&id| materials.get(id).is_none_or(|m| m.extension.solid_core.is_some()))
+                    .filter(|_| !parents.iter_ancestors(e).any(|a| rigs.contains(a)));
+                (raw, eligible)
             }
-            AssetEvent::Removed { id } | AssetEvent::Unused { id } => {
-                st.sought.remove(id);
-            }
-        }
-    }
-    if seek {
-        look.extend(all.iter());
-    }
-    for &e in look.iter() {
-        let source = shapes.get(e).ok().and_then(|(_, material, _, _, _, (clone, terrain), (skinned, morphs, cloaked))| {
-            drawn_source(material, clone, terrain, &materials, blends.as_deref())
-                .filter(|_| !skinned && !morphs && !cloaked)
-                // A material a worker has not put in yet is watched until it is there.
-                .filter(|&id| materials.get(id).is_none_or(|m| m.extension.solid_core.is_some()))
-                .filter(|_| !parents.iter_ancestors(e).any(|a| rigs.contains(a)))
-        });
-        match source {
-            None => st.leave(e, &mut commands),
+            Err(_) => (None, None),
+        };
+        st.track_material(e, raw_source);
+        match eligible_source {
+            None => st.leave(e, commands),
             Some(id) => {
                 if st.watch(e, id) {
                     changed_sources.insert(id);
@@ -546,12 +547,39 @@ fn follow(
                 settle.insert(e);
             }
         }
+    };
+    for &e in look.iter() {
+        evaluate_candidate(e, st, &mut commands, changed_sources, settle);
     }
-    for event in &events {
+    // 2) Handle `AssetEvent<NifMaterial>` in O(wearers of `id`) via `by_material` — zero
+    // full-world `all.iter()` scans once `st.on` is bootstrapped.
+    for event in events.read() {
         match event {
             AssetEvent::Added { id } | AssetEvent::Modified { id } | AssetEvent::LoadedWithDependencies { id } => {
+                if matches!(event, AssetEvent::Modified { .. })
+                    && st.animated.contains(id)
+                    && st.sources.get(id).is_some_and(|s| s.core.is_none() && !s.always)
+                {
+                    let all_watched = st.by_material.get(id).is_none_or(|wearers| {
+                        wearers.iter().all(|e| st.watched.get(e).is_some_and(|w| w.source == *id))
+                    });
+                    if all_watched {
+                        continue;
+                    }
+                }
                 if st.sources.contains_key(id) {
                     changed_sources.insert(*id);
+                }
+                if materials.get(*id).is_some_and(|m| m.extension.solid_core.is_some()) {
+                    wearers_buf.clear();
+                    if let Some(wearers) = st.by_material.get(id) {
+                        wearers_buf.extend(wearers.iter().copied());
+                    }
+                    for e in wearers_buf.drain(..) {
+                        if !st.watched.get(&e).is_some_and(|w| w.source == *id) {
+                            evaluate_candidate(e, st, &mut commands, changed_sources, settle);
+                        }
+                    }
                 }
             }
             AssetEvent::Removed { id } | AssetEvent::Unused { id } => {
@@ -584,7 +612,7 @@ fn follow(
     }
 
     // Each changed material's core.
-    for id in changed_sources {
+    for id in changed_sources.drain() {
         let Some(source) = st.sources.get_mut(&id) else { continue };
         let mut always = false;
         let (candidate, made) = match materials.get(id) {
@@ -645,9 +673,9 @@ fn follow(
     }
 
     // Each shape's core as its material's says.
-    for e in settle {
+    for e in settle.drain() {
         let Some(w) = st.watched.get_mut(&e) else { continue };
-        let Ok((mesh, plain, (range, layers, no_receive), aabb, (at, before, inherited), (clone, terrain), _)) = shapes.get(e) else { continue };
+        let Ok((mesh, plain, (range, layers, no_receive), (aabb, no_auto_aabb), (at, before, inherited), (clone, terrain), _)) = shapes.get(e) else { continue };
         // Asked again: a source edited in place may be drawn by an older clone for now.
         let follows = drawn_source(plain, clone, terrain, &materials, blends.as_deref()) == Some(w.source);
         let Some((material, always)) = st.sources.get(&w.source).and_then(|s| Some((s.core.clone()?, s.always))).filter(|_| follows) else {
@@ -707,7 +735,11 @@ fn follow(
             core.insert(layers.clone());
         }
         if let Some(aabb) = aabb {
-            core.insert(*aabb);
+            if no_auto_aabb {
+                core.insert((*aabb, NoAutoAabb));
+            } else {
+                core.insert(*aabb);
+            }
         }
         // Its shape's motion in its first frame too (PreUpdate, which keeps it from then on, is
         // over).
@@ -771,10 +803,38 @@ impl SolidCores {
         self.on = false;
         self.watched.clear();
         self.sources.clear();
-        self.sought.clear();
+        self.entity_material.clear();
+        self.by_material.clear();
         self.asked.clear();
         self.count = 0;
         self.log = CountLog::default();
+    }
+
+    /// Keep `entity_material` and `by_material` synchronized for `e`.
+    fn track_material(&mut self, e: Entity, next: Option<AssetId<NifMaterial>>) {
+        let prev = self.entity_material.get(&e).copied();
+        if prev == next {
+            return;
+        }
+        if let Some(old) = prev {
+            if let Some(list) = self.by_material.get_mut(&old) {
+                if let Some(pos) = list.iter().position(|&x| x == e) {
+                    list.swap_remove(pos);
+                }
+                if list.is_empty() {
+                    self.by_material.remove(&old);
+                }
+            }
+        }
+        match next {
+            Some(id) => {
+                self.entity_material.insert(e, id);
+                self.by_material.entry(id).or_default().push(e);
+            }
+            None => {
+                self.entity_material.remove(&e);
+            }
+        }
     }
 
     /// Stop watching `e`; its core goes.
@@ -1240,8 +1300,8 @@ pub(crate) mod tests {
             app.update();
             app.update();
             assert_eq!(count(&mut app), 1, "empty between: {empty_between}");
-            // And none is sought again for an edit of it.
-            assert!(app.world().resource::<SolidCores>().sought.contains(&m.id()));
+            // Indexed by material for O(wearers) lookup on future edits.
+            assert!(app.world().resource::<SolidCores>().by_material.contains_key(&m.id()));
         }
     }
 
@@ -1618,5 +1678,58 @@ pub(crate) mod tests {
         assert!(!log.say(3, 20.0, false), "once");
         assert!(!log.say(0, 21.0, false));
         assert!(log.say(0, 22.5, false));
+    }
+
+    #[test]
+    fn reverse_index_tracks_wearers_without_full_scan_and_copies_no_auto_aabb() {
+        let mut app = app(Some(true));
+        let plain = add(&mut app, nif_material(StandardMaterial::default()));
+        let mut plain_entities = Vec::new();
+        for _ in 0..128 {
+            plain_entities.push(place(&mut app, &plain));
+        }
+        app.update();
+        assert_eq!(count(&mut app), 0);
+        assert_eq!(app.world().resource::<SolidCores>().by_material[&plain.id()].len(), 128);
+
+        let m = add(&mut app, tank());
+        let wearer = place(&mut app, &m);
+        let expected_aabb = Aabb::from_min_max(Vec3::splat(-2.0), Vec3::splat(3.0));
+        app.world_mut().entity_mut(wearer).insert((expected_aabb, NoAutoAabb));
+        app.update();
+        assert_eq!(count(&mut app), 1);
+        let core = cores(&mut app)[0];
+        assert_eq!(app.world().get::<Aabb>(core), Some(&expected_aabb));
+        assert!(app.world().get::<NoAutoAabb>(core).is_some());
+
+        for e in plain_entities {
+            app.world_mut().despawn(e);
+        }
+        app.update();
+        assert!(!app.world().resource::<SolidCores>().by_material.contains_key(&plain.id()));
+        assert_eq!(app.world().resource::<SolidCores>().entity_material.len(), 1);
+    }
+
+    #[test]
+    fn animated_material_modified_steady_state_is_noop() {
+        let mut app = app(Some(true));
+        let m = add(&mut app, tank());
+        let _wearer = place(&mut app, &m);
+        app.update();
+        assert_eq!(count(&mut app), 1);
+
+        // First outline change marks the material animated and tears down its core.
+        app.world_mut().resource_mut::<Assets<NifMaterial>>().get_mut(&m).unwrap().base.base_color.set_alpha(0.5);
+        app.update();
+        assert_eq!(count(&mut app), 0);
+        assert!(app.world().resource::<SolidCores>().animated.contains(&m.id()));
+        let recorded_outline = app.world().resource::<SolidCores>().sources[&m.id()].outline.clone();
+
+        // Subsequent Modified ticks short-circuit in O(1) without re-evaluating Outline or rebuilding a core.
+        app.world_mut().resource_mut::<Assets<NifMaterial>>().get_mut(&m).unwrap().base.base_color.set_alpha(0.95);
+        app.update();
+        assert_eq!(count(&mut app), 0);
+        assert!(app.world().resource::<SolidCores>().animated.contains(&m.id()));
+        assert!(app.world().resource::<SolidCores>().sources[&m.id()].outline == recorded_outline);
     }
 }

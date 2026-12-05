@@ -36,6 +36,8 @@ import bevy_pbr::{
     render::mesh_view_bindings::view,
     render::view_transformations::position_world_to_clip,
 };
+@if(BINDLESS) import bevy_pbr::render::mesh_bindings::mesh;
+@if(BINDLESS) import bevy_render::bindless::bindless_textures_2d;
 import bevy_render::globals::Globals;
 @if(PREPASS_PIPELINE) import bevy_pbr::prepass::io::{Vertex, VertexOutput};
 @if(!PREPASS_PIPELINE) import bevy_pbr::render::forward_io::{Vertex, VertexOutput, FragmentOutput};
@@ -58,11 +60,27 @@ struct GrassParams {
     light: vec4<f32>,
     previous_wind: vec4<f32>,
     previous_motion: vec4<f32>,
+    // x: rendered frame of wind/fade change; y: non-zero while any grass burn patch is active.
     change_frame: vec4<u32>,
 }
 
-@group(constants::MATERIAL_BIND_GROUP) @binding(100) var<uniform> grass: GrassParams;
-@group(constants::MATERIAL_BIND_GROUP) @binding(101) var burn_map: texture_2d<f32>;
+@if(BINDLESS) struct GrassIndices {
+    params: u32, // 50
+    burn: u32,   // 51
+}
+@if(BINDLESS) @group(constants::MATERIAL_BIND_GROUP) @binding(100) var<storage> grass_indices: array<GrassIndices>;
+@if(BINDLESS) @group(constants::MATERIAL_BIND_GROUP) @binding(101) var<storage> grass_params_array: array<GrassParams>;
+@if(!BINDLESS) @group(constants::MATERIAL_BIND_GROUP) @binding(50) var<uniform> grass: GrassParams;
+@if(!BINDLESS) @group(constants::MATERIAL_BIND_GROUP) @binding(51) var burn_map: texture_2d<f32>;
+
+@if(BINDLESS) fn grass_slot(instance_index: u32) -> u32 {
+    return mesh[instance_index].material_and_lightmap_bind_group_slot & 0xffffu;
+}
+
+fn get_grass_params(instance_index: u32) -> GrassParams {
+    @if(BINDLESS) return grass_params_array[grass_indices[grass_slot(instance_index)].params];
+    @if(!BINDLESS) return grass;
+}
 
 // The burn map's patch size (game units) and size (patches); nvf_play grass_fire PATCH, MAP.
 const BURN_PATCH: f32 = 64.0;
@@ -81,11 +99,12 @@ fn foot_of(world: vec3<f32>, packed: f32) -> vec3<f32> {
 
 // The burn map's value at a point (Bevy world space): game (x, y) is Bevy (x, -z)
 // (nvforever world.rs `bevy_to_game`).
-fn burn_at(world: vec3<f32>) -> f32 {
+fn burn_at(instance_index: u32, world: vec3<f32>) -> f32 {
     // (`patch` is a reserved word in WGSL.)
     let square = vec2<i32>(floor(vec2<f32>(world.x, -world.z) / BURN_PATCH));
     let t = ((square % BURN_MAP) + BURN_MAP) % BURN_MAP;
-    return textureLoad(burn_map, t, 0).r;
+    @if(BINDLESS) return textureLoad(bindless_textures_2d[grass_indices[grass_slot(instance_index)].burn], t, 0).r;
+    @if(!BINDLESS) return textureLoad(burn_map, t, 0).r;
 }
 
 // How far below the ground a plant's foot ends up once it is gone (game units).
@@ -113,14 +132,18 @@ fn deform(base: vec3<f32>, uv_b: vec2<f32>, wind: vec4<f32>, motion: vec4<f32>, 
 @vertex
 fn vertex(vertex: Vertex) -> VertexOutput {
     var out: VertexOutput;
+    let gp = get_grass_params(vertex.instance_index);
     let world_from_local = mesh_functions::get_world_from_local(vertex.instance_index);
     var world = mesh_functions::mesh_position_local_to_world(world_from_local, vec4<f32>(vertex.position, 1.0)).xyz;
 
     // At the plant's foot, so the whole plant chars and sinks as one.
     var foot = world;
     @if(VERTEX_COLORS) foot = foot_of(world, vertex.color.a);
-    let burn = burn_at(foot);
-    @if(VERTEX_UVS_B) world = deform(world, vertex.uv_b, grass.wind, grass.motion, globals.time, view.world_position.xyz, burn);
+    var burn = 0.0;
+    if gp.change_frame.y != 0u {
+        burn = burn_at(vertex.instance_index, foot);
+    }
+    @if(VERTEX_UVS_B) world = deform(world, vertex.uv_b, gp.wind, gp.motion, globals.time, view.world_position.xyz, burn);
     @if(VERTEX_UVS_B) out.uv_b = vertex.uv_b;
 
     out.world_position = vec4<f32>(world, 1.0);
@@ -140,9 +163,9 @@ fn vertex(vertex: Vertex) -> VertexOutput {
             let v = previous_view_uniforms.view_from_world;
             let rotation = transpose(mat3x3(v[0].xyz, v[1].xyz, v[2].xyz));
             let camera = -(rotation * v[3].xyz);
-            let changed = globals.frame_count == grass.change_frame.x;
-            let wind = select(grass.wind, grass.previous_wind, changed);
-            let motion = select(grass.motion, grass.previous_motion, changed);
+            let changed = globals.frame_count == gp.change_frame.x;
+            let wind = select(gp.wind, gp.previous_wind, changed);
+            let motion = select(gp.motion, gp.previous_motion, changed);
             let previous_time_unwrapped = globals.time - globals.delta_time;
             let previous_time = select(previous_time_unwrapped, previous_time_unwrapped + 3600.0, previous_time_unwrapped < 0.0);
             previous_world = deform(previous_world, vertex.uv_b, wind, motion, previous_time, camera, burn);
@@ -153,8 +176,8 @@ fn vertex(vertex: Vertex) -> VertexOutput {
         var wn = mesh_functions::mesh_normal_local_to_world(vertex.normal, vertex.instance_index);
         // Canopy shading (Physical lighting): the tuft's normal leans with the wind's push.
         @if(!PREPASS_PIPELINE && NVF_CANOPY && VERTEX_UVS_B) {
-            let bend = saturate(vertex.uv_b.x * grass.wind.w / 60.0) * 0.25;
-            wn = normalize(wn + grass.wind.xyz * bend);
+            let bend = saturate(vertex.uv_b.x * gp.wind.w / 60.0) * 0.25;
+            wn = normalize(wn + gp.wind.xyz * bend);
         }
         out.world_normal = wn;
     }
@@ -199,10 +222,13 @@ fn fragment(
         discard;
     }
     pbr_input.material.base_color.a = 1.0;
+    @if(BINDLESS) let grass_instance = in.instance_index;
+    @if(!BINDLESS) let grass_instance = 0u;
+    let gp = get_grass_params(grass_instance);
     // Canopy shading: the dense root darker (occlusion and colour), the tips open.
     @if(!PREPASS_PIPELINE && NVF_CANOPY) {
         var tip = 0.5;
-        @if(VERTEX_UVS_B) tip = saturate(max(in.uv_b.x, in.uv_b.y / max(grass.motion.w, 6.0)));
+        @if(VERTEX_UVS_B) tip = saturate(max(in.uv_b.x, in.uv_b.y / max(gp.motion.w, 6.0)));
         let root_ao = mix(0.32, 1.0, pow(tip, 0.65));
         pbr_input.diffuse_occlusion *= vec3<f32>(root_ao);
         let root_grounding = mix(0.68, 1.0, smoothstep(0.0, 0.28, tip));
@@ -215,16 +241,18 @@ fn fragment(
     // alone is scaled by the factor as light. Under Physical lighting the sun keeps its whole
     // light and the canopy's root shading grounds the tuft instead [design, #3828's branch].
     @if(NVF_PHYSICAL_PBR) let grass_weights = vec2<f32>(1.0, 1.0);
-    @if(!NVF_PHYSICAL_PBR) let grass_weights = pow(max(grass.light.xy, vec2(0.0)), vec2(1.0 / 2.2));
+    @if(!NVF_PHYSICAL_PBR) let grass_weights = pow(max(gp.light.xy, vec2(0.0)), vec2(1.0 / 2.2));
     var lit = nvf_apply_pbr_lighting(pbr_input, grass_weights).rgb;
     // Embers while the patch burns, flickering, brighter at the foot [chosen].
-    let burn = burn_at(in.world_position.xyz);
-    if burn > 0.004 && burn < 0.5 {
-        let p = in.world_position.xyz;
-        let flicker = 0.65 + 0.35 * sin(globals.time * 9.0 + p.x * 0.11 + p.z * 0.07);
-        var low = 1.0;
-        @if(VERTEX_UVS_B) low = 1.0 - saturate(in.uv_b.y / 60.0) * 0.6;
-        lit += vec3<f32>(1.0, 0.32, 0.06) * (0.9 * flicker * low);
+    if gp.change_frame.y != 0u {
+        let burn = burn_at(grass_instance, in.world_position.xyz);
+        if burn > 0.004 && burn < 0.5 {
+            let p = in.world_position.xyz;
+            let flicker = 0.65 + 0.35 * sin(globals.time * 9.0 + p.x * 0.11 + p.z * 0.07);
+            var low = 1.0;
+            @if(VERTEX_UVS_B) low = 1.0 - saturate(in.uv_b.y / 60.0) * 0.6;
+            lit += vec3<f32>(1.0, 0.32, 0.06) * (0.9 * flicker * low);
+        }
     }
     out.color = vec4(lit, 1.0);
     out.color = main_pass_post_lighting_processing(pbr_input, out.color);

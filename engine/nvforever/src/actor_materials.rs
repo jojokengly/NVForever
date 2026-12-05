@@ -79,8 +79,13 @@ struct Slot {
 }
 
 /// Find the drawn shapes named `name` (lower case) below `root`.
-fn find(root: Entity, name: &str, children: &Query<&Children>, names: &Query<&ShapeName>, out: &mut Vec<Entity>) {
-    let mut stack = vec![root];
+fn find(
+    root: Entity, name: &str, children: &Query<&Children>, names: &Query<&ShapeName>,
+    out: &mut Vec<Entity>, stack: &mut Vec<Entity>,
+) {
+    out.clear();
+    stack.clear();
+    stack.push(root);
     while let Some(e) = stack.pop() {
         if names.get(e).is_ok_and(|n| n.0 == name) {
             out.push(e);
@@ -89,6 +94,29 @@ fn find(root: Entity, name: &str, children: &Query<&Children>, names: &Query<&Sh
             stack.extend(c.iter());
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn material_shape_walk_reuses_the_frontier_and_keeps_sibling_order() {
+    use bevy::ecs::system::RunSystemOnce;
+
+    let mut world = World::new();
+    let root = world.spawn_empty().id();
+    let first = world.spawn((ShapeName("screen".into()), ChildOf(root))).id();
+    let second = world.spawn((ShapeName("screen".into()), ChildOf(root))).id();
+    let nested = world.spawn((ShapeName("screen".into()), ChildOf(second))).id();
+    world.run_system_once(move |children: Query<&Children>, names: Query<&ShapeName>| {
+        let mut found = Vec::new();
+        let mut stack = Vec::with_capacity(4);
+        let capacity = stack.capacity();
+        find(root, "screen", &children, &names, &mut found, &mut stack);
+        assert_eq!(found, [second, nested, first]);
+        find(root, "absent", &children, &names, &mut found, &mut stack);
+        assert!(found.is_empty());
+        assert!(stack.is_empty());
+        assert_eq!(stack.capacity(), capacity);
+    }).unwrap();
 }
 
 /// A driven shape: what it wears, what its model stores, and whether it is drawn
@@ -122,6 +150,7 @@ pub struct Posing<'w, 's> {
     glow: GlowTextures<'w>,
     refs: Query<'w, 's, &'static RefVisual>,
     found: Local<'s, Vec<Entity>>,
+    stack: Local<'s, Vec<Entity>>,
     frame: Local<'s, u32>,
 }
 
@@ -131,9 +160,8 @@ impl Posing<'_, '_> {
     /// now and then for all: a weapon drawn or put on since).
     fn pose(&mut self, actor: Entity, am: &mut ActorMaterials, values: &[(&str, MaterialTarget, [f32; 3], f32)], look_again: bool) {
         for (shape, ..) in values {
-            let shape = shape.to_ascii_lowercase();
-            if !am.searched.contains(&shape) {
-                am.searched.push(shape);
+            if !am.searched.iter().any(|known| known.eq_ignore_ascii_case(shape)) {
+                am.searched.push(shape.to_ascii_lowercase());
             }
         }
         for k in 0..am.searched.len() {
@@ -141,8 +169,7 @@ impl Posing<'_, '_> {
             if !look_again && am.slots.iter().any(|s| &s.shape == shape) {
                 continue;
             }
-            self.found.clear();
-            find(actor, shape, &self.children, &self.names, &mut self.found);
+            find(actor, shape, &self.children, &self.names, &mut self.found, &mut self.stack);
             for &entity in self.found.iter() {
                 if !am.slots.iter().any(|s| s.entity == entity) {
                     am.slots.push(Slot { shape: shape.clone(), entity, mine: None, last: None, posed_on: None });

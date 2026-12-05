@@ -456,6 +456,7 @@ pub struct DataState {
     outdoors: Option<(u32, [f32; 3], f32)>,
     // The plugins' records, read when first wanted.
     markers: Option<Vec<read::Marker>>,
+    marker_worlds: Option<HashMap<u32, Vec<usize>>>,
     notes: HashMap<u32, Option<read::Note>>,
     maps: HashMap<u32, Option<WorldMap>>,
     places: HashMap<PlaceKey, String>,
@@ -1539,19 +1540,17 @@ fn discovery_radius(radius: f32, reveal: f32) -> f32 {
 fn track(st: &mut DataState, game: &Game) {
     if let Some(rt) = game.script.as_ref().and_then(|s| s.rt.as_ref()) {
         // A co-op guest's list as it changes (the host's quests in, and out with why).
-        if rt.game.coop_guest {
+        let mut new: Vec<u32> = if rt.game.coop_guest {
             let now: Vec<u32> = guest_quests(&rt.game).into_iter().map(|k| k.form).collect();
             for q in st.guest_listed.iter().filter(|q| !now.contains(q)) {
                 let story = rt.game.coop_host_story.quests.get(&FormId(*q)).map(|s| format!("story: ended {} failed {} objectives {:?}", s.ended, s.failed, s.objectives)).unwrap_or_else(|| "not in the story".into());
                 info!("pipboy data: the host's quest {} left this guest's list ({story})", rt.game.data.name(FormId(*q)));
             }
+            let unseen = now.iter().copied().filter(|q| !st.seen.contains_key(q)).collect();
             st.guest_listed = now;
-        }
-        // A co-op guest lists the host's quests (`guest_quests`), as they first come.
-        let mut new: Vec<u32> = if rt.game.coop_guest {
-            guest_quests(&rt.game).into_iter().map(|k| k.form).filter(|q| !st.seen.contains_key(q)).collect()
+            unseen
         } else {
-            rt.game.quests.iter().filter(|(q, s)| listed(&rt.game, **q, s) && !st.seen.contains_key(&q.0)).map(|(q, _)| q.0).collect()
+            rt.game.quests.iter().filter(|(q, s)| !st.seen.contains_key(&q.0) && listed(&rt.game, **q, s)).map(|(q, _)| q.0).collect()
         };
         if !new.is_empty() {
             st.seen_count += 1;
@@ -1577,16 +1576,16 @@ fn track(st: &mut DataState, game: &Game) {
         // never are, a quest's marker is once enabled; a found marker disabled later stays
         // found (#3123) [hypothesis: as `known` leaves it off the map].
         let present = |form: u32| game.sim.as_ref().is_none_or(|s| s.present(form));
-        let found: Vec<u32> = markers(st, game)
-            .into_iter()
-            .flatten()
-            .filter(|m| {
-                let r = discovery_radius(m.radius, reveal);
-                m.world == world && r > 0.0 && (m.pos[0] - feet[0]).hypot(m.pos[1] - feet[1]) <= r && present(m.form)
-            })
-            .map(|m| m.form)
-            .collect();
-        for f in found {
+        if markers(st, game).is_none() {
+            return;
+        }
+        let all = st.markers.as_deref().expect("map markers loaded");
+        let worlds = st.marker_worlds.get_or_insert_with(|| marker_worlds(all));
+        let found = worlds.get(&world).into_iter().flatten().map(|&i| &all[i]).filter(|m| {
+            let r = discovery_radius(m.radius, reveal);
+            r > 0.0 && (m.pos[0] - feet[0]).hypot(m.pos[1] - feet[1]) <= r && present(m.form)
+        });
+        for f in found.map(|m| m.form) {
             if st.discovered.insert(f) {
                 info!("pipboy data: map marker {} found", FormId(f));
                 st.newly_found.push(f);
@@ -1596,12 +1595,22 @@ fn track(st: &mut DataState, game: &Game) {
     }
 }
 
+/// Indices in the original marker order, kept for the lifetime of the cached list.
+fn marker_worlds(markers: &[read::Marker]) -> HashMap<u32, Vec<usize>> {
+    let mut worlds: HashMap<u32, Vec<usize>> = HashMap::new();
+    for (i, marker) in markers.iter().enumerate() {
+        worlds.entry(marker.world).or_default().push(i);
+    }
+    worlds
+}
+
 /// The map markers, read once.
 fn markers<'a>(st: &'a mut DataState, game: &Game) -> Option<&'a Vec<read::Marker>> {
     if st.markers.is_none() {
         let (w, sim) = (game.world.as_ref()?, game.sim.as_ref()?);
         let ms = read::markers(w.lo, w.schema, sim.refs);
         info!("pipboy data: {} map markers ({} with a reputation)", ms.len(), ms.iter().filter(|m| m.reputation.is_some()).count());
+        st.marker_worlds = None;
         st.markers = Some(ms);
     }
     st.markers.as_ref()
@@ -5034,6 +5043,34 @@ mod tests {
         assert_eq!(st.newly_found, vec![10, 40]);
     }
 
+    #[test]
+    fn marker_discovery_keeps_form_order_across_world_buckets() {
+        use bevy::ecs::system::SystemState;
+        let marker = |form, world, x, y| read::Marker {
+            form, world, pos: [x, y, 0.0], name: format!("Place {form}"),
+            kind: 5, flags: 0, radius: 500.0, reputation: None,
+        };
+        let mut st = DataState {
+            markers: Some(vec![
+                marker(10, 2, 0.0, 0.0), marker(20, 1, 300.0, 400.0),
+                marker(30, 2, 0.0, 0.0), marker(40, 1, 300.0, 400.01),
+                marker(50, 1, 0.0, 0.0),
+            ]),
+            ..Default::default()
+        };
+        let mut world = World::new();
+        world.insert_resource(Location { world: 1, interior: None });
+        world.insert_resource(Player { heading: 0.0, pitch: 0.0, eye_height: 0.0, feet: [0.0; 3], body_eye: None, body_view: None, placed: None });
+        let mut state = SystemState::<Game>::new(&mut world);
+        for current in [1, 2, 1] {
+            world.resource_mut::<Location>().world = current;
+            let game = state.get_mut(&mut world).unwrap();
+            track(&mut st, &game);
+        }
+        assert_eq!(st.newly_found, [20, 50, 10, 30]);
+        assert_eq!(st.discovered, BTreeSet::from([10, 20, 30, 50]));
+    }
+
     /// #3123: a marker that is Initially Disabled (Fallout3.esm's `DC23b`) is not found in
     /// range; once a script enables it (a quest's marker) it is found the next time the
     /// player is in range; a found marker disabled later stays found. Enabled markers as
@@ -6618,6 +6655,58 @@ mod tests {
         let gone = fnv_save::PluginRemap::from_names(&saved, &["FalloutNV.esm".into()]);
         assert_eq!(marker_from_save(&v, Some(&gone)), None);
         assert_eq!(marker_from_save(&serde_json::to_value(m).unwrap(), Some(&gone)), Some(m));
+    }
+
+    #[test]
+    fn quest_tracking_keeps_first_seen_groups_for_local_and_guest_quests() {
+        use bevy::ecs::system::SystemState;
+        use fnv_game::coop::HostQuestState;
+        use fnv_game::quest::{ObjectiveState, QuestDef, QuestState};
+
+        let [first, second, remote] = [0x100, 0x200, 0x300].map(FormId);
+        let mut script = ScriptState::over_no_plugins();
+        let g = &mut script.rt.as_mut().unwrap().game;
+        let load_order = fnv_esm::LoadOrder::new(&[]).unwrap();
+        let mut data = fnv_game::GameData::build(&load_order, &fnv_esm::Schema::default(),
+            g.data.table.clone(), &serde_json::Value::Null, g.world.placed);
+        for id in [first, second, remote] {
+            data.quests.insert(id, QuestDef { form: id, name: Some(format!("Quest {id}")), ..Default::default() });
+        }
+        g.data = Box::leak(Box::new(data));
+        let local = || QuestState { objectives: [(10, ObjectiveState { displayed: true, completed: false })].into(), ..Default::default() };
+        g.quests.insert(second, local());
+        g.quests.insert(first, local());
+
+        let mut world = World::new();
+        world.insert_resource(script);
+        let mut st = DataState::default();
+        let mut state = SystemState::<Game>::new(&mut world);
+        let poll = |state: &mut SystemState<Game>, world: &mut World, st: &mut DataState| {
+            track(st, &state.get_mut(world).unwrap());
+        };
+        poll(&mut state, &mut world, &mut st);
+        assert_eq!(st.seen.get(&first.0), Some(&1));
+        assert_eq!(st.seen.get(&second.0), Some(&1));
+        poll(&mut state, &mut world, &mut st);
+        assert_eq!(st.seen_count, 1);
+
+        let host = || HostQuestState { objectives: [(10, false)].into(), seen: 4, ..Default::default() };
+        {
+            let mut script = world.resource_mut::<ScriptState>();
+            let g = &mut script.rt.as_mut().unwrap().game;
+            g.coop_guest = true;
+            g.coop_host_story.quests.insert(remote, host());
+        }
+        poll(&mut state, &mut world, &mut st);
+        assert_eq!(st.guest_listed, [remote.0]);
+        assert_eq!(st.seen.get(&remote.0), Some(&2));
+        world.resource_mut::<ScriptState>().rt.as_mut().unwrap().game.coop_host_story.quests.clear();
+        poll(&mut state, &mut world, &mut st);
+        assert!(st.guest_listed.is_empty());
+        world.resource_mut::<ScriptState>().rt.as_mut().unwrap().game.coop_host_story.quests.insert(remote, host());
+        poll(&mut state, &mut world, &mut st);
+        assert_eq!(st.guest_listed, [remote.0]);
+        assert_eq!(st.seen_count, 2);
     }
 
     /// The host's quest log on a guest: every named quest of the host's story with an objective shown or done,

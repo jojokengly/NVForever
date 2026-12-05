@@ -624,6 +624,57 @@ impl PipelineCache {
         }
     }
 
+    /// Inspects the [`RenderPipelineDescriptor`] for `id` whether it has already been
+    /// processed into `self.pipelines` or is still waiting in `self.new_pipelines`.
+    #[inline]
+    pub fn with_render_pipeline_descriptor<R>(
+        &self,
+        id: CachedRenderPipelineId,
+        f: impl FnOnce(&RenderPipelineDescriptor) -> R,
+    ) -> Option<R> {
+        let idx = id.id();
+        if let Some(cached) = self.pipelines.get(idx) {
+            return match &cached.descriptor {
+                PipelineDescriptor::RenderPipelineDescriptor(descriptor) => Some(f(descriptor)),
+                PipelineDescriptor::ComputePipelineDescriptor(_)
+                | PipelineDescriptor::MeshPipelineDescriptor(_) => None,
+            };
+        }
+        let new_pipelines = self
+            .new_pipelines
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let cached = idx
+            .checked_sub(self.pipelines.len())
+            .and_then(|offset| new_pipelines.get(offset))?;
+        match &cached.descriptor {
+            PipelineDescriptor::RenderPipelineDescriptor(descriptor) => Some(f(descriptor)),
+            PipelineDescriptor::ComputePipelineDescriptor(_)
+            | PipelineDescriptor::MeshPipelineDescriptor(_) => None,
+        }
+    }
+
+    /// Returns bind-group hierarchy bits used to sort mesh batch sets without
+    /// interleaving `@group(2)` or `@group(4)` layouts inside a `@group(3)` slab.
+    ///
+    /// - Bit 0: `@group(2)` binds skinning (`binding == 1`).
+    /// - Bit 1: pipeline layout includes `@group(4)` (`layout.len() > 4`).
+    ///
+    /// Safe to call immediately after [`Self::queue_render_pipeline()`] before
+    /// [`Self::process_queue()`] has run.
+    #[inline]
+    pub fn mesh_bind_hierarchy_bits(&self, id: CachedRenderPipelineId) -> u32 {
+        self.with_render_pipeline_descriptor(id, |desc| {
+            let skinned = desc
+                .layout
+                .get(2)
+                .is_some_and(|l| l.entries.iter().any(|e| e.binding == 1));
+            let group4 = desc.layout.len() > 4;
+            u32::from(skinned) | (u32::from(group4) << 1)
+        })
+        .unwrap_or(0)
+    }
+
     /// Get the compute pipeline descriptor a cached render pipeline was inserted from.
     ///
     /// See [`PipelineCache::queue_compute_pipeline()`].

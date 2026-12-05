@@ -162,10 +162,10 @@
 //!   under the loading screen (<f> faces, <s> into the static cache); <c> casting, <u> of
 //!   them not drawn yet; <o> of those pre-drawn out of view`. Aid
 //!   `NVF_LIGHT_SHADOW_PREDRAW=0` (none pre-drawn, in view or not).
-//! - **Kept shadow phases** (2026-11-19, the patched bevy_pbr: engine/vendor/README.md "kept
+//! - **Earlier shadow phase retention** (2026-11-19, the patched bevy_pbr: engine/vendor/README.md "kept
 //!   shadow phases"). A held light's shadow phases, pipeline keys and specialized pipelines
-//!   outlive its views while it keeps its slot, so switching it on again queues and
-//!   specializes only what changed since (Bevy's renderer threw them away with the views and
+//!   outlived its views while it kept its slot, so switching it on again queued and
+//!   specialized only what changed since (Bevy's renderer threw them away with the views and
 //!   did all of it again: a share of the 1.4 ms a switch-on cost); and a light re-extracted
 //!   with the same place, range, near plane and layers keeps its views as they are. The
 //!   renderer line's events `phases reused`, `kept phases wiped` and `views kept` count them;
@@ -176,7 +176,10 @@
 //!   instance, and has another index when seen again; its old entry drew it with whatever
 //!   mesh's transform that index held by then (slabs and shards of shadow around the player
 //!   in the Primm casino, 2026-11-25).
-//!   Aid `NVF_LIGHT_SHADOW_KEEP_PHASES=0` (phases go with the views, as before).
+//! - **Pooled shadow views.** A parked local shadow view keeps its entity ID while its lamp
+//!   owns an ALCS slot. It drops its render components and phase until the renderer admits
+//!   it again. The renderer summary counts these transitions as `parked views`.
+//!   Aid `NVF_LIGHT_SHADOW_KEEP_PHASES=0` selects Bevy's regular queueing and binning.
 
 use std::collections::VecDeque;
 
@@ -3111,13 +3114,14 @@ mod tests {
         c.ns[1] = 8_000_000; // prepare_lights: 2 ms a frame
         c.max_ns[1] = 5_000_000;
         c.events[0] = 12;
+        c.events[12] = 3;
         let s = renderer_summary(&c);
         assert!(s.starts_with("light shadows: renderer over 4 frames: light views a frame 7.50 alive, 2.50 run, 6 despawned with their light hidden;"), "{s}");
         assert!(s.contains("views spawned 12, views despawned 0"), "{s}");
         assert!(s.contains("extract_lights 0.000/0.00, prepare_lights 2.000/5.00, uniform writer"), "{s}");
-        // The smoke scenarios read the static cache's three events together; the kept phases'
-        // follow them.
-        assert!(s.contains("static cache draws 0, static cache composites 0, static cache misses 0, phases reused 0, kept phases wiped 0, views kept 0, kept phases resynced 0, entities rebinned 0, stale entries requeued 0;"), "{s}");
+        // The smoke scenarios read the static cache's three events together.
+        // The same line reports how many views parked.
+        assert!(s.contains("static cache draws 0, static cache composites 0, static cache misses 0, phases reused 0, parked views 3, views kept 0, kept phases resynced 0, entities rebinned 0, stale entries requeued 0;"), "{s}");
         // No frames counted (nothing rendered since): no division by zero.
         assert!(renderer_summary(&default()).contains("over 0 frames: light views a frame 0.00 alive"));
         // The game's own systems, mean over the game frames and the longest.

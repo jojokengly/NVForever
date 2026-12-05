@@ -145,7 +145,8 @@ fn drawn_as(file: Format, usage: TextureUsage, drawn: TextureFormat) -> bool {
         (Format::Bc5U, Linear | NormalTwoChannel) => &[Bc5RgUnorm, Rg8Unorm],
         (Format::Bc5S, Linear) => &[Bc5RgSnorm, Rg8Snorm],
         (Format::Bc5S, NormalTwoChannel) => &[Rg8Unorm],
-        (Format::Bc5U | Format::Bc5S, Normal) => &[Rgba8Unorm],
+        (Format::Bc5U, Normal) => &[Bc5RgUnorm, Rgba8Unorm],
+        (Format::Bc5S, Normal) => &[Rgba8Unorm],
         (Format::Bc4U | Format::Bc4S | Format::Bc5U | Format::Bc5S, _) => &[],
         _ => &[Rgba8Unorm],
     };
@@ -413,9 +414,9 @@ mod tests {
                 }
             }
         }
-        // BC4 and BC5 on the grid (2 + 2 + 5 + 4) and off it (1 + 1 + 3 + 3), BC7 on it; BC1 to
+        // BC4 and BC5 on the grid (2 + 2 + 6 + 4) and off it (1 + 1 + 3 + 3), BC7 on it; BC1 to
         // BC3 as blocks or decoded, off the grid decoded alone.
-        assert_eq!((undecoded, taken), (13 + 2 * 8 + 4, 3 * 4 * (2 + 1 + 1)));
+        assert_eq!((undecoded, taken), (14 + 2 * 8 + 4, 3 * 4 * (2 + 1 + 1)));
     }
 
     /// Out of the mounted files: the drawn image's own file, one that is gone and one over the

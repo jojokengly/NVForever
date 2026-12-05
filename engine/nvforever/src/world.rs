@@ -17,7 +17,8 @@ use nvf_assets::actor::{ActorCtx, ActorParts};
 use nvf_assets::model::{ModelCtx, PreparedModel};
 use nvf_assets::{nif_material, NifMaterial};
 use nvf_play::{RefVisual, RenderCell};
-use std::collections::{HashMap, HashSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f32::consts::FRAC_PI_2;
 use std::path::{Path, PathBuf};
 
@@ -28,6 +29,72 @@ const DRAWN: [&[u8; 4]; 25] = [
     b"STAT", b"SCOL", b"MSTT", b"TREE", b"FURN", b"DOOR", b"CONT", b"ACTI", b"TACT", b"TERM", b"LIGH", b"MISC",
     b"WEAP", b"AMMO", b"ARMO", b"ALCH", b"BOOK", b"NOTE", b"KEYM", b"PWAT", b"IMOD", b"CHIP", b"CCRD", b"CMNY", b"PROJ",
 ];
+
+/// Dense cell references for the active region of a worldspace. Sparse outliers still
+/// use the source index. Keep one grid per thread, keyed by the immutable index and world.
+struct DenseWorldGrid {
+    index: &'static WorldIndex,
+    world: u32,
+    sparse: Option<&'static BTreeMap<(i32, i32), u32>>,
+    origin: (i32, i32),
+    width: usize,
+    height: usize,
+    cells: Vec<Option<&'static fnv_world::Cell>>,
+}
+
+thread_local! {
+    static ACTIVE_GRID: RefCell<Option<DenseWorldGrid>> = const { RefCell::new(None) };
+}
+
+impl DenseWorldGrid {
+    fn new(index: &'static WorldIndex, world: u32) -> Self {
+        let sparse = index.worldspaces.get(&world).map(|w| &w.grid);
+        let mut grid = Self { index, world, sparse, origin: (0, 0), width: 0, height: 0, cells: Vec::new() };
+        let Some(sparse) = sparse else { return grid };
+        let mut keys = sparse.keys().copied();
+        let Some(first) = keys.next() else { return grid };
+        let (lo, hi) = keys.fold((first, first), |(lo, hi), (x, y)| {
+            ((lo.0.min(x), lo.1.min(y)), (hi.0.max(x), hi.1.max(y)))
+        });
+        let width = i64::from(hi.0) - i64::from(lo.0) + 1;
+        let height = i64::from(hi.1) - i64::from(lo.1) + 1;
+        // Cap allocation for widely spaced plugin cells [design].
+        const SIDE: i64 = 128;
+        if width <= SIDE * SIDE / height {
+            grid.origin = lo;
+            grid.width = width as usize;
+            grid.height = height as usize;
+        } else {
+            grid.origin = (-(SIDE as i32) / 2, -(SIDE as i32) / 2);
+            grid.width = SIDE as usize;
+            grid.height = SIDE as usize;
+        }
+        grid.cells.resize(grid.width * grid.height, None);
+        for (&xy, id) in sparse {
+            if let Some(at) = grid.offset(xy) {
+                grid.cells[at] = index.cells.get(id);
+            }
+        }
+        grid
+    }
+
+    fn offset(&self, (x, y): (i32, i32)) -> Option<usize> {
+        let x = usize::try_from(i64::from(x) - i64::from(self.origin.0)).ok()?;
+        let y = usize::try_from(i64::from(y) - i64::from(self.origin.1)).ok()?;
+        if x < self.width && y < self.height {
+            Some(y * self.width + x)
+        } else {
+            None
+        }
+    }
+
+    fn get(&self, xy: (i32, i32)) -> Option<&'static fnv_world::Cell> {
+        match self.offset(xy) {
+            Some(at) => self.cells[at],
+            None => self.index.cells.get(self.sparse?.get(&xy)?),
+        }
+    }
+}
 
 #[derive(Resource)]
 pub struct WorldData {
@@ -161,8 +228,12 @@ impl WorldData {
     }
 
     pub fn grid_cell(&self, g: (i32, i32)) -> Option<&fnv_world::Cell> {
-        let w = self.index.worldspaces.get(&self.world)?;
-        self.index.cells.get(w.grid.get(&g)?)
+        ACTIVE_GRID.with_borrow_mut(|active| {
+            if active.as_ref().is_none_or(|grid| !std::ptr::eq(grid.index, self.index) || grid.world != self.world) {
+                *active = Some(DenseWorldGrid::new(self.index, self.world));
+            }
+            active.as_ref().and_then(|grid| grid.get(g))
+        })
     }
 
     /// The LAND of grid square `g` and of the eight around it
@@ -1090,13 +1161,51 @@ pub fn take_cell_work(
 /// assets, and each mark costs the entity one more pipeline lookup].
 const LATE_MESH_FRAMES: [u32; 7] = [2, 4, 8, 16, 32, 64, 128];
 
-/// Entities given a mesh while the upload limit was on, with the frame they got it.
-#[derive(Resource, Default)]
+// A cohort's slot is reused on its last retry, before admitting this frame's spawns.
+const LATE_MESH_RING_LEN: usize = LATE_MESH_FRAMES[LATE_MESH_FRAMES.len() - 1] as usize;
+
+#[derive(Resource)]
 pub struct LateMeshes {
     frame: u32,
-    waiting: Vec<(Entity, u32)>,
+    waiting: [Vec<Entity>; LATE_MESH_RING_LEN],
     /// Marks made, for the exit summary.
     marked: u64,
+}
+
+impl Default for LateMeshes {
+    fn default() -> Self {
+        Self {
+            frame: 0,
+            waiting: std::array::from_fn(|_| Vec::new()),
+            marked: 0,
+        }
+    }
+}
+
+impl LateMeshes {
+    fn slot(frame: u32) -> usize {
+        // The ring length is a power of two and divides the wrapping frame period.
+        frame as usize % LATE_MESH_RING_LEN
+    }
+
+    fn retry(&mut self, mut mark: impl FnMut(Entity) -> bool) {
+        let mut marked = 0;
+        for age in LATE_MESH_FRAMES.into_iter().rev() {
+            let cohort = &mut self.waiting[Self::slot(self.frame.wrapping_sub(age))];
+            if age as usize == LATE_MESH_RING_LEN {
+                for entity in cohort.drain(..) {
+                    marked += usize::from(mark(entity));
+                }
+            } else {
+                cohort.retain(|&entity| {
+                    let retry = mark(entity);
+                    marked += usize::from(retry);
+                    retry
+                });
+            }
+        }
+        self.marked += marked as u64;
+    }
 }
 
 /// Mark the meshes of new entities changed again over the next frames while the upload
@@ -1115,23 +1224,17 @@ pub fn respecialize_late_meshes(
 ) {
     let late = &mut *late;
     late.frame = late.frame.wrapping_add(1);
-    if bytes.is_some_and(|b| b.max_bytes.is_some()) {
-        let frame = late.frame;
-        late.waiting.extend(meshes.p0().iter().map(|e| (e, frame)));
+    {
+        let mut existing = meshes.p1();
+        late.retry(|e| {
+            let Ok(mut mesh) = existing.get_mut(e) else { return false };
+            mesh.set_changed();
+            true
+        });
     }
-    let mut meshes = meshes.p1();
-    let now = late.frame;
-    let mut marked = 0;
-    late.waiting.retain(|&(e, at)| {
-        let age = now.wrapping_sub(at);
-        if LATE_MESH_FRAMES.contains(&age) {
-            let Ok(mut m) = meshes.get_mut(e) else { return false };
-            m.set_changed();
-            marked += 1;
-        }
-        age < LATE_MESH_FRAMES[LATE_MESH_FRAMES.len() - 1]
-    });
-    late.marked += marked;
+    if bytes.is_some_and(|b| b.max_bytes.is_some()) {
+        late.waiting[LateMeshes::slot(late.frame)].extend(meshes.p0().iter());
+    }
 }
 
 /// Log what streaming did at the exit (stress runs read it).
@@ -1949,14 +2052,19 @@ fn spawn_placed_water(
         info!("placed water {r:08X}: its PWAT {:08X} does not set Reflects, drawn without reflection", base.form_id);
     }
     for s in &model.shapes {
-        commands.entity(cell_e).with_child((
+        let base_bundle = (
             Mesh3d(s.mesh.clone()),
             MeshMaterial3d(mat.clone()),
             bevy::mesh::MeshTag::new(r),
             Transform::from_matrix(Mat4::from(rt * s.transform)),
             bevy::camera::visibility::RenderLayers::layer(crate::reflection::WATER_LAYER),
             RefVisual(r),
-        ));
+        );
+        if let Some(aabb) = models.static_mesh_aabb(&s.mesh) {
+            commands.entity(cell_e).with_child((base_bundle, aabb, bevy::camera::visibility::NoAutoAabb));
+        } else {
+            commands.entity(cell_e).with_child(base_bundle);
+        }
     }
     stats.water_planes += 1;
     true
@@ -2074,10 +2182,15 @@ pub fn spawn_model(
         stats.refs_random_start += usize::from(phase > 0.0 && rig.idle.is_some());
         let (root, drawn, nodes) = rig.spawn_nodes(commands, parent, Transform::from_matrix(Mat4::from(rt)), &path, phase);
         commands.entity(root).insert(RefVisual(r));
-        for e in &drawn {
-            commands.entity(*e).insert(RefVisual(r));
+        for (s, &e) in rig.shapes.iter().zip(&drawn) {
+            commands.entity(e).insert(RefVisual(r));
+            if s.skin.is_none() && s.morph.is_none() {
+                if let Some(aabb) = models.static_mesh_aabb(&s.mesh) {
+                    commands.entity(e).insert((aabb, bevy::camera::visibility::NoAutoAabb));
+                }
+            }
             if fixture {
-                commands.entity(*e).insert(crate::light_shadows::LightFixture);
+                commands.entity(e).insert(crate::light_shadows::LightFixture);
             }
         }
         // Drawn only: its idle plays, and that is all (no door, group, emitter, light or
@@ -2190,15 +2303,24 @@ pub fn spawn_model(
             tracked.reasons |= crate::mesh_terrain_blend::billboard_reason(billboard);
             (tracked, material.clone())
         });
-        let e = match stages {
-            Some(st) => {
-                let holder = commands.spawn((Transform::IDENTITY, Visibility::Inherited, RefVisual(r), ChildOf(parent))).id();
+        let static_aabb = models.static_mesh_aabb(&s.mesh);
+        let e = match (stages, static_aabb) {
+            (Some(st), Some(aabb)) => {
+                let holder = commands.spawn((Transform::IDENTITY, Visibility::Inherited, bevy::camera::visibility::NoCpuCulling, RefVisual(r), ChildOf(parent))).id();
+                if scenery {
+                    commands.entity(holder).insert(nvf_play::DrawOnly);
+                }
+                commands.spawn((Mesh3d(s.mesh.clone()), MeshMaterial3d(material), Transform::from_matrix(m), Visibility::Hidden, crate::destroyed::StagedShape::new(r, st), aabb, bevy::camera::visibility::NoAutoAabb, ChildOf(holder))).id()
+            }
+            (Some(st), None) => {
+                let holder = commands.spawn((Transform::IDENTITY, Visibility::Inherited, bevy::camera::visibility::NoCpuCulling, RefVisual(r), ChildOf(parent))).id();
                 if scenery {
                     commands.entity(holder).insert(nvf_play::DrawOnly);
                 }
                 commands.spawn((Mesh3d(s.mesh.clone()), MeshMaterial3d(material), Transform::from_matrix(m), Visibility::Hidden, crate::destroyed::StagedShape::new(r, st), ChildOf(holder))).id()
             }
-            None => commands.spawn((Mesh3d(s.mesh.clone()), MeshMaterial3d(material), Transform::from_matrix(m), RefVisual(r), ChildOf(parent))).id(),
+            (None, Some(aabb)) => commands.spawn((Mesh3d(s.mesh.clone()), MeshMaterial3d(material), Transform::from_matrix(m), aabb, bevy::camera::visibility::NoAutoAabb, RefVisual(r), ChildOf(parent))).id(),
+            (None, None) => commands.spawn((Mesh3d(s.mesh.clone()), MeshMaterial3d(material), Transform::from_matrix(m), RefVisual(r), ChildOf(parent))).id(),
         };
         // In the same command as the spawn: no system sees the entity without its mark.
         if scenery {
@@ -2471,7 +2593,17 @@ pub fn draw_waiting_actors(
     let s = &mut *streamer;
     let before = (s.stats.actors.equipment_spawns, s.stats.actors.record_spawns);
     let mut ctx = ActorCtx { cache: &mut parts, models: &mut models };
-    for w in std::mem::take(&mut s.waiting) {
+    let mut deadline: Option<std::time::Instant> = None;
+    let pace_exterior = s.settled && s.interior.is_none();
+    let mut candidates = std::mem::take(&mut s.waiting).into_iter();
+    let mut admitted = false;
+    while let Some(w) = candidates.next() {
+        // Even an exhausted reference slice must admit the first ready actor.
+        if admitted && deadline.is_some_and(|until| std::time::Instant::now() >= until) {
+            s.waiting.push(w);
+            s.waiting.extend(candidates);
+            break;
+        }
         if !s.loaded.values().any(|&e| e == w.cell) {
             continue;
         }
@@ -2479,7 +2611,12 @@ pub fn draw_waiting_actors(
             s.waiting.push(w);
             continue;
         }
-        spawn_or_wait(&mut commands, w, aw, sim.as_deref().map(|s| &s.world), &mut ahead, &mut ctx, None, &mut s.stats.actors);
+        if spawn_or_wait(&mut commands, w, aw, sim.as_deref().map(|s| &s.world), &mut ahead, &mut ctx, None, &mut s.stats.actors) {
+            if !admitted && pace_exterior {
+                deadline = Some(std::time::Instant::now() + std::time::Duration::from_millis(2));
+            }
+            admitted = true;
+        }
     }
     crate::profile::actor_spawns(s.stats.actors.equipment_spawns - before.0, s.stats.actors.record_spawns - before.1);
 }
@@ -2567,7 +2704,11 @@ fn spawn_error_marker(commands: &mut Commands, parent: Entity, r: u32, rt: Affin
     let Some(marker) = models.model(ERROR_MARKER) else { return false };
     for s in &marker.shapes {
         let m = Mat4::from(rt * s.transform);
-        commands.spawn((Mesh3d(s.mesh.clone()), MeshMaterial3d(s.material.clone()), Transform::from_matrix(m), RefVisual(r), ChildOf(parent)));
+        if let Some(aabb) = models.static_mesh_aabb(&s.mesh) {
+            commands.spawn((Mesh3d(s.mesh.clone()), MeshMaterial3d(s.material.clone()), Transform::from_matrix(m), aabb, bevy::camera::visibility::NoAutoAabb, RefVisual(r), ChildOf(parent)));
+        } else {
+            commands.spawn((Mesh3d(s.mesh.clone()), MeshMaterial3d(s.material.clone()), Transform::from_matrix(m), RefVisual(r), ChildOf(parent)));
+        }
     }
     true
 }
@@ -2632,6 +2773,32 @@ fn is_marker(path: &str) -> bool {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[test]
+    fn dense_world_grid_matches_sparse_cells_across_worlds_and_outliers() {
+        let mut index = fnv_world::WorldIndex::default();
+        for id in 1..=4 {
+            index.cells.insert(id, fnv_world::Cell { form_id: id, ..Default::default() });
+        }
+        index.worldspaces.insert(10, fnv_world::Worldspace {
+            grid: [((-2, -3), 1), ((-1, -3), 2), ((0, 0), 99)].into(),
+            ..Default::default()
+        });
+        index.worldspaces.insert(20, fnv_world::Worldspace {
+            grid: [((-2, -3), 3), ((i32::MIN, i32::MAX), 4)].into(),
+            ..Default::default()
+        });
+        let index = Box::leak(Box::new(index));
+        let mut world = super::WorldData { index, world: 10, ..crate::outfits::tests::empty_world_data() };
+        for id in [10, 20, 30, 10] {
+            world.world = id;
+            for xy in [(-2, -3), (-1, -3), (0, 0), (-3, 0), (i32::MIN, i32::MAX)] {
+                let sparse = index.worldspaces.get(&id).and_then(|w| w.grid.get(&xy)).and_then(|id| index.cells.get(id));
+                assert_eq!(world.grid_cell(xy).map(|cell| cell.form_id), sparse.map(|cell| cell.form_id), "{id} {xy:?}");
+            }
+        }
+    }
+
+
     use super::*;
 
     /// A synthetic placed reference with the two drawing flags; no game data.
@@ -3082,7 +3249,72 @@ mod late_mesh_tests {
         }
 
         let late = app.world().resource::<LateMeshes>();
-        assert!(late.waiting.iter().any(|&(waiting, _)| waiting == entity));
+        assert!(late.waiting.iter().flatten().any(|&waiting| waiting == entity));
         assert_eq!(late.marked, 1);
+    }
+
+    #[test]
+    fn retry_ring_matches_the_old_list_across_rollover_and_component_churn() {
+        let mut world = World::new();
+        let mut late = LateMeshes { frame: u32::MAX - 7, ..Default::default() };
+        let mut old = Vec::new();
+        let mut total = 0;
+        let mut oldest = Entity::PLACEHOLDER;
+        let mut reused = Entity::PLACEHOLDER;
+
+        for tick in 0..270 {
+            if tick == 11 {
+                assert!(world.despawn(oldest));
+                reused = world.spawn(Mesh3d::default()).id();
+                assert_eq!(reused.index(), oldest.index());
+                assert_ne!(reused, oldest);
+            }
+            if tick == 15 || tick == 18 {
+                world.entity_mut(reused).remove::<Mesh3d>();
+            }
+            // The first absence is between retries, the second coincides with one.
+            if tick == 14 || tick == 16 || tick == 19 {
+                world.entity_mut(reused).insert(Mesh3d::default());
+            }
+            let newborn = world.spawn(Mesh3d::default()).id();
+            if tick == 0 {
+                oldest = newborn;
+            }
+            let limiter = !(11..=13).contains(&tick) && tick % 19 != 18;
+            let additions = match tick {
+                11 | 14 | 16 | 19 => vec![reused, newborn],
+                _ => vec![newborn],
+            };
+            late.frame = late.frame.wrapping_add(1);
+            if limiter {
+                old.extend(additions.iter().map(|&e| (e, late.frame)));
+            }
+
+            let mut expected = Vec::new();
+            old.retain(|&(entity, at)| {
+                let age = late.frame.wrapping_sub(at);
+                if [2, 4, 8, 16, 32, 64, 128].contains(&age) {
+                    if world.get::<Mesh3d>(entity).is_none() {
+                        return false;
+                    }
+                    expected.push(entity);
+                }
+                age < 128
+            });
+            let mut actual = Vec::new();
+            late.retry(|entity| {
+                if world.get::<Mesh3d>(entity).is_none() {
+                    return false;
+                }
+                actual.push(entity);
+                true
+            });
+            if limiter {
+                late.waiting[LateMeshes::slot(late.frame)].extend(additions);
+            }
+            total += expected.len() as u64;
+            assert_eq!(actual, expected, "tick {tick}");
+            assert_eq!(late.marked, total, "tick {tick}");
+        }
     }
 }

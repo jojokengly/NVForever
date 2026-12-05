@@ -129,6 +129,151 @@ fn production_grass_and_tree_positions_are_invariant_in_both_passes() {
     }
 }
 
+/// Bindless-capable shader compiler for validating `@if(BINDLESS)` variants of foliage and
+/// grass shaders (`LeafCards`, `BarkWind`, `TreeBillboards`, `GrassSway`) without changing
+/// the shared non-bindless test harness.
+fn compile_bindless_foliage(
+    cache: &mut bevy_shader::ShaderCache<Compiled, naga::valid::Capabilities>,
+    shaders: &std::collections::HashMap<String, bevy_asset::AssetId<bevy_shader::Shader>>,
+    name: &str,
+    extra: &[&'static str],
+) -> std::sync::Arc<Compiled> {
+    let prepass = extra.contains(&"PREPASS_PIPELINE");
+    let normal_attributes = !prepass || extra.contains(&"NORMAL_PREPASS_OR_DEFERRED_PREPASS");
+    let mut definitions: Vec<bevy_shader::ShaderDefVal> = [
+        "BINDLESS",
+        "VERTEX_POSITIONS",
+        "VERTEX_UVS",
+        "VERTEX_UVS_A",
+        "VERTEX_UVS_B",
+        "VERTEX_COLORS",
+        "VERTEX_OUTPUT_INSTANCE_INDEX",
+        "AVAILABLE_STORAGE_BUFFER_BINDINGS__GE_3",
+        "AVAILABLE_STORAGE_BUFFER_BINDINGS__GE_6",
+    ]
+    .into_iter()
+    .map(Into::into)
+    .collect();
+    if normal_attributes {
+        definitions.extend(["VERTEX_NORMALS", "VERTEX_TANGENTS"].into_iter().map(Into::into));
+    }
+    definitions.extend(extra.iter().copied().map(bevy_shader::ShaderDefVal::from));
+    definitions.extend([
+        bevy_shader::ShaderDefVal::UInt("MATERIAL_BIND_GROUP".into(), 3),
+        bevy_shader::ShaderDefVal::UInt("MAX_CASCADES_PER_LIGHT".into(), 4),
+        bevy_shader::ShaderDefVal::UInt("MAX_DIRECTIONAL_LIGHTS".into(), 10),
+        bevy_shader::ShaderDefVal::UInt("MAX_RECT_LIGHTS".into(), 1),
+    ]);
+    cache
+        .get(
+            0,
+            *shaders.get(name).unwrap_or_else(|| panic!("{name}: no such shader registered")),
+            &definitions,
+        )
+        .unwrap_or_else(|error| panic!("{name}, BINDLESS {extra:?}: {error}"))
+}
+
+#[test]
+fn production_grass_and_tree_positions_are_invariant_bindless() {
+    use bevy_asset::{AssetId, Assets};
+    use bevy_shader::{Shader, ShaderCache, ShaderCacheSource};
+    use std::collections::HashMap;
+    use std::path::Path;
+
+    let caps = naga::valid::Capabilities::all();
+    let mut cache = ShaderCache::new(caps, |caps, source, _| {
+        let ShaderCacheSource::Wgsl(wgsl) = source else {
+            panic!("WESL must compose to WGSL");
+        };
+        let module = naga::front::wgsl::parse_str(&wgsl)
+            .unwrap_or_else(|error| panic!("{}", error.emit_to_string(&wgsl)));
+        let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), *caps)
+            .validate(&module)
+            .unwrap_or_else(|error| panic!("{}", error.emit_to_string(&wgsl)));
+        Ok(Compiled { module, info })
+    });
+    let mut shaders: HashMap<String, AssetId<Shader>> = HashMap::new();
+    let mut assets: Assets<Shader> = Assets::default();
+    let mut register = |name: String, source: String| {
+        let shader = Shader::from_wesl(source, format!("embedded://{name}"));
+        let id = assets.add(shader.clone()).id();
+        cache.set_shader(id, shader);
+        shaders.insert(name, id);
+    };
+    fn walk(
+        package: &str,
+        root: &Path,
+        dir: &Path,
+        register: &mut impl FnMut(String, String),
+    ) {
+        let mut paths: Vec<_> = std::fs::read_dir(dir)
+            .expect("shader directory")
+            .map(|e| e.expect("entry").path())
+            .collect();
+        paths.sort();
+        for path in paths {
+            if path.is_dir() {
+                walk(package, root, &path, register);
+            } else if path.extension().is_some_and(|e| e == "wesl") {
+                let rel = path.strip_prefix(root).unwrap().to_str().unwrap().replace('\\', "/");
+                let name = format!("{package}/{rel}");
+                let mut source = std::fs::read_to_string(&path).expect("WESL source");
+                if name == "bevy_pbr/render/pbr_functions.wesl" {
+                    source = support::production_display_shader::display_patched(
+                        &support::production_display_shader::unix_lines(&source),
+                    )
+                    .expect("display patch");
+                }
+                register(name, source);
+            }
+        }
+    }
+    let engine = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    for (package, dir) in [
+        ("bevy_pbr", "vendor/bevy_pbr/src"),
+        ("bevy_render", "vendor/bevy_render/src"),
+        ("nvforever", "nvforever/src"),
+    ] {
+        let root = engine.join(dir);
+        walk(package, &root, &root, &mut register);
+    }
+    register(
+        "nvf_assets/tone_input.wesl".into(),
+        std::fs::read_to_string(engine.join("nvf-assets/src/tone_input.wesl")).expect("tone_input.wesl"),
+    );
+
+    for (shader, shape) in [
+        ("nvforever/grass.wesl", None),
+        ("nvforever/tree.wesl", None),
+        ("nvforever/tree.wesl", Some("TREE_LEAVES")),
+        ("nvforever/tree.wesl", Some("TREE_BILLBOARD")),
+    ] {
+        for extra in [
+            &[][..],
+            &["PREPASS_PIPELINE"][..],
+            &["PREPASS_PIPELINE", "MOTION_VECTOR_PREPASS"][..],
+            &[
+                "PREPASS_PIPELINE",
+                "NORMAL_PREPASS",
+                "NORMAL_PREPASS_OR_DEFERRED_PREPASS",
+            ][..],
+            &[
+                "PREPASS_PIPELINE",
+                "NORMAL_PREPASS",
+                "NORMAL_PREPASS_OR_DEFERRED_PREPASS",
+                "MOTION_VECTOR_PREPASS",
+            ][..],
+        ] {
+            let mut features = extra.to_vec();
+            features.extend(shape);
+            let compiled = compile_bindless_foliage(&mut cache, &shaders, shader, &features);
+            invariant_position(&compiled)
+                .expect("bindless moving geometry must be invariant in both passes");
+            assert_spirv_position_invariant(&compiled);
+        }
+    }
+}
+
 #[test]
 fn unannotated_baseline_is_rejected_after_actual_shader_compilation() {
     let mut compiler = Compiler::new(&[

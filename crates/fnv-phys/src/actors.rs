@@ -98,6 +98,9 @@ pub const WHOLE: u8 = u8::MAX;
 pub(crate) struct ActorBody {
     body: RigidBodyHandle,
     volume: HitVolume,
+    ray_bounds: Aabb,
+    /// A later submission before this batch flushes must supersede its queued poses.
+    pending_epoch: Option<u64>,
     /// (collider, part, half segment length, radius); one with [`WHOLE`] for the single
     /// capsule.
     colliders: Vec<(ColliderHandle, u8, f32, f32)>,
@@ -109,6 +112,13 @@ pub(crate) struct ActorBody {
     standalone: bool,
 }
 
+#[cfg(test)]
+impl ActorBody {
+    pub(crate) fn requested_sizes(&self) -> impl Iterator<Item = (ColliderHandle, u8, u32, u32)> + '_ {
+        self.colliders.iter().map(|&(handle, part, half, radius)| (handle, part, half.to_bits(), radius.to_bits()))
+    }
+}
+
 /// Whether two volumes are the same to the bit (`PartialEq` would take -0.0 for 0.0).
 fn same_volume(a: &HitVolume, b: &HitVolume) -> bool {
     a.feet.map(f32::to_bits) == b.feet.map(f32::to_bits) && a.radius.to_bits() == b.radius.to_bits() && a.height.to_bits() == b.height.to_bits() && a.dead == b.dead
@@ -118,6 +128,30 @@ fn same_volume(a: &HitVolume, b: &HitVolume) -> bool {
 fn same_parts(a: &[PartCapsule], b: &[PartCapsule]) -> bool {
     a.len() == b.len()
         && a.iter().zip(b).all(|(x, y)| x.part == y.part && x.a.map(f32::to_bits) == y.a.map(f32::to_bits) && x.b.map(f32::to_bits) == y.b.map(f32::to_bits) && x.radius.to_bits() == y.radius.to_bits())
+}
+
+fn same_pose(a: &Pose, b: &Pose) -> bool {
+    a.translation.to_array().map(f32::to_bits) == b.translation.to_array().map(f32::to_bits)
+        && a.rotation.to_array().map(f32::to_bits) == b.rotation.to_array().map(f32::to_bits)
+}
+
+fn ray_bounds(k: f32, volume: &HitVolume, parts: &[PartCapsule]) -> Aabb {
+    let f = volume.feet;
+    let r = volume.radius.max(1.0);
+    let h = volume.height.max(2.0 * r);
+    let mut mins = Vector::new(f[0] - r, f[1] - r, f[2]) * k;
+    let mut maxs = Vector::new(f[0] + r, f[1] + r, f[2] + h) * k;
+    for p in parts {
+        let pr = p.radius.max(1.0);
+        let pa = Vector::new(p.a[0], p.a[1], p.a[2]);
+        let pb = Vector::new(p.b[0], p.b[1], p.b[2]);
+        let lo = (pa.min(pb) - Vector::splat(pr)) * k;
+        let hi = (pa.max(pb) + Vector::splat(pr)) * k;
+        mins = mins.min(lo);
+        maxs = maxs.max(hi);
+    }
+    let margin = mins.abs().max(maxs.abs()) * (8.0 * f32::EPSILON) + Vector::splat(0.001);
+    Aabb::new(mins - margin, maxs + margin)
 }
 
 /// In no group and colliding with none: queries (whose filter has no groups) still see it.
@@ -140,7 +174,10 @@ impl PhysWorld {
         let owner = Owner::Actor { form_id, layer: v.layer(), part: WHOLE };
         let body = self.insert_body(RigidBodyBuilder::kinematic_position_based().translation(f).user_data(owner.encode()));
         let standalone = self.standalone_hit_volumes;
-        self.actors.insert(form_id, ActorBody { body, volume: v, colliders: Vec::new(), parts: Vec::new(), standalone });
+        self.actors.insert(form_id, ActorBody {
+            body, volume: v, ray_bounds: ray_bounds(k, &v, &[]), pending_epoch: None,
+            colliders: Vec::new(), parts: Vec::new(), standalone,
+        });
         body
     }
 
@@ -201,6 +238,8 @@ impl PhysWorld {
         let a = self.actors.get_mut(&form_id).expect("added");
         a.volume = v;
         a.parts.clear();
+        a.ray_bounds = ray_bounds(k, &v, &[]);
+        a.pending_epoch = Some(self.hitvol_pose_epoch);
         let (body, standalone) = (a.body, a.standalone);
         let (h, _, old_half, old_r) = a.colliders[0];
         a.colliders[0].2 = half;
@@ -214,6 +253,8 @@ impl PhysWorld {
             if (old_half - half).abs() > RESIZE || (old_r - radius).abs() > RESIZE {
                 co.set_shape(SharedShape::capsule_z(half * k, radius * k));
             }
+        } else {
+            self.hitvol_colliders_changed = true;
         }
         self.count_hitvol_colliders(1);
         self.count_hitvol_writes(1, 0);
@@ -224,6 +265,17 @@ impl PhysWorld {
     /// stands at `v.feet`); each part's capsule is placed on its segment.
     /// Parts whose segment or radius is not finite are left out.
     pub fn set_actor_parts(&mut self, form_id: u32, v: HitVolume, parts: &[PartCapsule]) {
+        self.set_actor_parts_impl(form_id, v, parts, #[cfg(test)] true);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_actor_parts_with_prepared_sizes(&mut self, form_id: u32, v: HitVolume, parts: &[PartCapsule]) {
+        self.set_actor_parts_impl(form_id, v, parts, false);
+    }
+
+    fn set_actor_parts_impl(
+        &mut self, form_id: u32, v: HitVolume, parts: &[PartCapsule], #[cfg(test)] use_stable_topology: bool,
+    ) {
         let finite: Vec<PartCapsule>;
         let parts = if parts.iter().all(PartCapsule::is_finite) {
             parts
@@ -243,42 +295,89 @@ impl PhysWorld {
         }
         let k = self.k;
         let feet = Vector::new(v.feet[0], v.feet[1], v.feet[2]);
-        let want: Vec<(u8, f32, f32)> = parts
-            .iter()
-            .map(|p| {
+        let stable_topology = self.actors.get(&form_id).is_some_and(|a| {
+            a.colliders.len() == parts.len() && a.colliders.iter().zip(parts).all(|(c, p)| c.1 == p.part)
+        });
+        #[cfg(test)]
+        let stable_topology = stable_topology && use_stable_topology;
+        let want: Option<Vec<_>> = (!stable_topology).then(|| {
+            parts.iter().map(|p| {
                 let len = (Vector::from(p.b) - Vector::from(p.a)).length();
                 (p.part, (len / 2.0).max(0.0), p.radius)
-            })
-            .collect();
+            }).collect()
+        });
+        let epoch = self.hitvol_pose_epoch;
+        let prior_body_pose = self.actors.get(&form_id)
+            .filter(|a| a.standalone && a.pending_epoch != Some(epoch))
+            .and_then(|a| self.w.bodies.get(a.body))
+            .map(|b| (*b.position(), *b.next_position()));
         self.actor_body(form_id, v);
-        self.ensure_colliders(form_id, &want);
+        if let Some(want) = &want {
+            self.ensure_colliders(form_id, want);
+        }
         let layer = v.layer();
         let a = self.actors.get_mut(&form_id).expect("added");
         a.volume = v;
         a.parts.clear();
         a.parts.extend_from_slice(parts);
+        a.ray_bounds = ray_bounds(k, &v, parts);
         let (body, standalone) = (a.body, a.standalone);
+        let stable_body_pose = prior_body_pose.filter(|(current, next)| {
+            !self.hitvol_colliders_changed && self.w.bodies.get(body).is_some_and(|b| {
+                same_pose(current, b.position()) && same_pose(next, b.next_position())
+            })
+        }).map(|(current, _)| current);
+        #[cfg(test)]
+        let stable_body_pose = stable_body_pose.filter(|_| self.skip_unchanged_hitvol_parts);
+        let mut skipped = 0;
         for (i, p) in parts.iter().enumerate() {
             let (h, _, old_half, old_r) = a.colliders[i];
             let (pa, pb) = (Vector::from(p.a), Vector::from(p.b));
             let mid = (pa + pb) * 0.5;
-            let dir = (pb - pa).try_normalize().unwrap_or(Vector::Z);
+            let delta = pb - pa;
+            let dir = delta.try_normalize().unwrap_or(Vector::Z);
             let local = Pose::from_parts((mid - feet) * k, Rotation::from_rotation_arc(Vector::Z, dir));
-            let half = want[i].1;
+            let half = want.as_ref().map_or_else(|| (delta.length() / 2.0).max(0.0), |want| want[i].1);
             a.colliders[i].2 = half;
             a.colliders[i].3 = p.radius;
+            let owner = Owner::Actor { form_id, layer, part: p.part }.encode_segment(i as u16);
+            let resize = (old_half - half).abs() > RESIZE || (old_r - p.radius).abs() > RESIZE;
+            // The retained shape is also the baseline result when RESIZE is not crossed.
+            // Requested sizes above still advance on every submission.
+            if !resize && stable_body_pose.is_some_and(|pose| {
+                self.w.colliders.get(h).is_some_and(|co| {
+                    co.user_data == owner
+                        && co.parent().is_none()
+                        && co.is_enabled()
+                        && co.collision_groups() == NO_CONTACTS
+                        && co.solver_groups() == NO_CONTACTS
+                        && co.shape().as_capsule().is_some()
+                        && same_pose(co.position(), &(pose * local))
+                        && self.w.query_pipeline_with_filter(QueryFilter::default())
+                            .bvh.leaf_node(h.into_raw_parts().0).is_some()
+                })
+            }) {
+                skipped += 1;
+                continue;
+            }
             if let Some(co) = self.w.colliders.get_mut(h) {
-                co.user_data = Owner::Actor { form_id, layer, part: p.part }.encode_segment(i as u16);
+                co.user_data = owner;
                 self.hitvol_pending.push((h, body, local));
+                a.pending_epoch = Some(epoch);
                 if !standalone {
                     co.set_position_wrt_parent(local);
                 }
-                if (old_half - half).abs() > RESIZE || (old_r - p.radius).abs() > RESIZE {
+                if resize {
                     co.set_shape(SharedShape::capsule_z(half * k, p.radius.max(1.0) * k));
                 }
+            } else {
+                self.hitvol_colliders_changed = true;
             }
         }
-        self.count_hitvol_writes(parts.len() as u64, 0);
+        let written = parts.len() as u64 - skipped;
+        self.count_hitvol_writes(written, skipped);
+        // A changed submission still publishes new requested ray bounds, even when
+        // no actual shape or pose changed. Preserve the next ray's dirty-bound guard.
         self.mark_dirty(crate::world::DirtyBy::HitVolume);
     }
 
@@ -286,29 +385,13 @@ impl PhysWorld {
     /// hit volume, evaluated directly from the latest submitted actor bounds even before
     /// pending hit-volume poses are flushed into the Rapier query tree [design].
     pub(crate) fn ray_may_hit_volume(&self, ray: &Ray, reach: f32, filter: &crate::Filter) -> bool {
-        let k = self.k;
         self.actors.iter().any(|(&id, a)| {
             if filter.exclude_layers.contains(a.volume.layer())
                 || filter.exclude.contains(&Owner::Actor { form_id: id, layer: a.volume.layer(), part: WHOLE }.key())
             {
                 return false;
             }
-            let f = a.volume.feet;
-            let r = a.volume.radius.max(1.0);
-            let h = a.volume.height.max(2.0 * r);
-            let mut mins = Vector::new(f[0] - r, f[1] - r, f[2]) * k;
-            let mut maxs = Vector::new(f[0] + r, f[1] + r, f[2] + h) * k;
-            for p in &a.parts {
-                let pr = p.radius.max(1.0);
-                let pa = Vector::new(p.a[0], p.a[1], p.a[2]);
-                let pb = Vector::new(p.b[0], p.b[1], p.b[2]);
-                let lo = (pa.min(pb) - Vector::splat(pr)) * k;
-                let hi = (pa.max(pb) + Vector::splat(pr)) * k;
-                mins = mins.min(lo);
-                maxs = maxs.max(hi);
-            }
-            let margin = mins.abs().max(maxs.abs()) * (8.0 * f32::EPSILON) + Vector::splat(0.001);
-            Aabb::new(mins - margin, maxs + margin).intersects_local_ray(ray, reach)
+            a.ray_bounds.intersects_local_ray(ray, reach)
         })
     }
 
@@ -361,6 +444,7 @@ impl PhysWorld {
             }
         }
         self.hitvol_pending = pending;
+        self.hitvol_pose_epoch = self.hitvol_pose_epoch.wrapping_add(1);
     }
 
     /// Fast O(k log N) broad-phase-only refresh for `NO_CONTACTS` actor hit volumes (both
@@ -372,11 +456,12 @@ impl PhysWorld {
     /// one side. Returns `false` if colliders were added/replaced, the BVH is not built
     /// yet, or a non-finite AABB requires the normal `detect()` / quarantine path.
     pub(crate) fn flush_hit_volumes_fast(&mut self) -> bool {
-        if self.hitvol_colliders_changed
-            || self.hitvol_pending.is_empty()
-            || self.w.query_pipeline_with_filter(QueryFilter::default()).bvh.is_empty()
-        {
+        if self.hitvol_colliders_changed || self.w.query_pipeline_with_filter(QueryFilter::default()).bvh.is_empty() {
             return false;
+        }
+        if self.hitvol_pending.is_empty() {
+            // All submitted shapes and poses were already registered.
+            return true;
         }
         let _span = tracing::info_span!("phys::hitvol_flush_fast").entered();
         let mut pending = std::mem::take(&mut self.hitvol_pending);
@@ -397,6 +482,7 @@ impl PhysWorld {
         if ok {
             pending.clear();
             self.hitvol_pending = pending;
+            self.hitvol_pose_epoch = self.hitvol_pose_epoch.wrapping_add(1);
             true
         } else {
             self.hitvol_pending = pending;

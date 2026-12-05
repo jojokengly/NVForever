@@ -92,27 +92,26 @@ fn live_display_size(g: &Game, key: &str) -> Option<f64> {
 
 /// A setting's text: the live display size for `iSize W`/`iSize H`
 /// ([`live_display_size`]), else the INI text's value.
-fn setting_text(g: &mut Game, texts: &[String], key: &str) -> Option<String> {
+fn setting_text(g: &mut Game, key: &str) -> Option<String> {
     if let Some(v) = live_display_size(g, key) {
         return Some(number_text(v));
     }
-    g.ini.values(texts).get(key).cloned()
+    g.ini.values(&g.data.ini_texts).get(key).cloned()
 }
 
 /// The functions of this file; `None` for any other name.
 pub(crate) fn call(g: &mut Game, name: &str, args: &[XVal]) -> Option<Result<XVal, String>> {
-    let texts = g.data.ini_texts.clone();
     let v = match name {
         // A missing setting is -1 [observed: nvse-sixth, ini.missing; names ignore case,
         // ini.case].
         // (GetNumericINISetting and GetNumericIniSetting are one name in lower case.)
         "getnumericinisetting" => {
-            let v = key(args).and_then(|k| setting_text(g, &texts, &k));
+            let v = key(args).and_then(|k| setting_text(g, &k));
             XVal::Num(v.and_then(|s| s.parse::<f64>().ok()).unwrap_or(-1.0))
         }
         // A missing string setting gives no value: the call fails [observed: nvse-sixth,
         // ini.string.missing "script call failed"].
-        "getstringinisetting" => match key(args).and_then(|k| setting_text(g, &texts, &k)) {
+        "getstringinisetting" => match key(args).and_then(|k| setting_text(g, &k)) {
             Some(s) => XVal::Str(s),
             None => return Some(Err("GetStringIniSetting: no such INI setting".into())),
         },
@@ -124,7 +123,7 @@ pub(crate) fn call(g: &mut Game, name: &str, args: &[XVal]) -> Option<Result<XVa
                 _ => return Some(Ok(XVal::Num(0.0))),
             };
             let ok = match key(args) {
-                Some(k) => match g.ini.values(&texts).get_mut(&k) {
+                Some(k) => match g.ini.values(&g.data.ini_texts).get_mut(&k) {
                     Some(slot) => {
                         *slot = crate::nvse_settings::number_text(value);
                         true
@@ -139,7 +138,7 @@ pub(crate) fn call(g: &mut Game, name: &str, args: &[XVal]) -> Option<Result<XVa
         // ini.set.string]; a missing one is left alone [hypothesis].
         "setstringinisetting" => {
             if let (Some(k), Some(XVal::Str(new))) = (key(args), args.get(1)) {
-                if let Some(slot) = g.ini.values(&texts).get_mut(&k) {
+                if let Some(slot) = g.ini.values(&g.data.ini_texts).get_mut(&k) {
                     *slot = new.clone();
                 }
             }

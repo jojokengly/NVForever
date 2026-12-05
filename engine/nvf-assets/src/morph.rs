@@ -117,14 +117,26 @@ pub struct ShapeMorph {
 impl ShapeMorph {
     /// The weights at `clock` seconds of play.
     pub fn weights(&self, clock: f32) -> Vec<f32> {
+        let mut out = Vec::with_capacity(self.offsets.len());
+        self.weights_into(clock, &mut out);
+        out
+    }
+
+    fn weights_into(&self, clock: f32, out: &mut Vec<f32>) {
         let t = self.cycle.time(clock);
-        self.offsets.iter().map(|(_, w)| w.as_ref().and_then(|w| w.at(t)).map_or(0.0, |v| v[0])).collect()
+        out.clear();
+        out.extend(self.offsets.iter().map(|(_, w)| w.as_ref().and_then(|w| w.at(t)).map_or(0.0, |v| v[0])));
     }
 
     /// The vertex positions for `weights`: the base plus each morph times its weight
     /// (relative targets [hypothesis], docs/spec-notes/vertex-morphs.md §2).
     pub fn positions(&self, weights: &[f32]) -> Vec<[f32; 3]> {
         let mut out = self.base.clone();
+        self.add_offsets(weights, &mut out);
+        out
+    }
+
+    fn add_offsets(&self, weights: &[f32], out: &mut [[f32; 3]]) {
         for ((offsets, _), &w) in self.offsets.iter().zip(weights) {
             if w == 0.0 {
                 continue;
@@ -135,7 +147,6 @@ impl ShapeMorph {
                 p[2] += w * v[2];
             }
         }
-        out
     }
 }
 
@@ -214,6 +225,7 @@ pub fn play_vertex_morphs(
     mut meshes: ResMut<Assets<Mesh>>,
     users: Query<(&Mesh3d, &InheritedVisibility), With<MorphUser>>,
     mut in_use: Local<HashSet<AssetId<Mesh>>>,
+    mut weights: Local<Vec<f32>>,
 ) {
     let clock = time.elapsed_secs();
     in_use.clear();
@@ -226,20 +238,19 @@ pub fn play_vertex_morphs(
             return meshes.contains(*id);
         }
         // Read the weights first: a mesh unchanged is not touched (no re-upload).
-        let w = morph.weights(clock);
-        if *last == w {
+        morph.weights_into(clock, &mut weights);
+        if *last == *weights {
             return meshes.contains(*id);
         }
         let Some(mut mesh) = meshes.get_mut(*id) else { return false };
-        let positions = morph.positions(&w);
-        if positions.len() != mesh.count_vertices() {
+        if morph.base.len() != mesh.count_vertices() {
             return false;
         }
-        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, VertexAttributeValues::Float32x3(positions));
+        write_positions(&mut mesh, morph, &weights);
         if !last.is_empty() && logged.insert(morph.label.clone()) {
-            info!("vertex morphs: {} running ({} morph(s), weights {:?})", morph.label, w.len(), w.iter().map(|x| (x * 100.0).round() / 100.0).collect::<Vec<_>>());
+            info!("vertex morphs: {} running ({} morph(s), weights {:?})", morph.label, weights.len(), weights.iter().map(|x| (x * 100.0).round() / 100.0).collect::<Vec<_>>());
         }
-        *last = w;
+        std::mem::swap(last, &mut weights);
         *writes += 1;
         true
     });
@@ -247,6 +258,17 @@ pub fn play_vertex_morphs(
         registered.clear();
         registered.extend(entries.iter().map(|(id, ..)| *id));
     }
+}
+
+fn write_positions(mesh: &mut Mesh, morph: &ShapeMorph, weights: &[f32]) {
+    if let Some(VertexAttributeValues::Float32x3(positions)) = mesh.attribute_mut(Mesh::ATTRIBUTE_POSITION) {
+        if positions.len() == morph.base.len() {
+            positions.copy_from_slice(&morph.base);
+            morph.add_offsets(weights, positions);
+            return;
+        }
+    }
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, VertexAttributeValues::Float32x3(morph.positions(weights)));
 }
 
 #[cfg(test)]
@@ -354,7 +376,7 @@ mod tests {
         };
         let flag = app.world_mut().resource_mut::<Assets<Mesh>>().add(new_mesh());
         let other = app.world_mut().resource_mut::<Assets<Mesh>>().add(new_mesh());
-        app.world_mut().resource_mut::<crate::ModelCache>().morphs.add(flag.id(), morph);
+        app.world_mut().resource_mut::<crate::ModelCache>().morphs.add(flag.id(), Arc::clone(&morph));
         let y = |app: &App| match app.world().resource::<Assets<Mesh>>().get(&flag).unwrap().attribute(Mesh::ATTRIBUTE_POSITION).unwrap() {
             VertexAttributeValues::Float32x3(v) => v[0][1],
             _ => panic!("positions must be Float32x3"),
@@ -377,6 +399,11 @@ mod tests {
         assert_eq!((y(&app), writes(&app)), (1.0, 1));
         step(&mut app, 1.0);
         assert_eq!((y(&app), writes(&app)), (2.0, 2));
+        let shared = app.world_mut().spawn((Mesh3d(flag.clone()), InheritedVisibility::VISIBLE)).id();
+        app.world_mut().entity_mut(user).insert(InheritedVisibility::HIDDEN);
+        step(&mut app, 1.0);
+        assert_eq!((y(&app), writes(&app)), (2.0, 2), "a second visible user keeps the same mesh active");
+        app.world_mut().despawn(shared);
         // Hidden: not written.
         app.world_mut().entity_mut(user).insert(InheritedVisibility::HIDDEN);
         step(&mut app, 1.5);
@@ -398,8 +425,60 @@ mod tests {
         assert_eq!((y(&app), writes(&app)), (0.5, 4));
         // The mesh asset gone: its entry is dropped.
         app.world_mut().resource_mut::<Assets<Mesh>>().remove(&flag);
+        let mut invalid = new_mesh();
+        invalid.insert_attribute(Mesh::ATTRIBUTE_POSITION, vec![[4.0, 5.0, 6.0]; 2]);
+        let invalid = app.world_mut().resource_mut::<Assets<Mesh>>().add(invalid);
+        app.world_mut().resource_mut::<crate::ModelCache>().morphs.add(invalid.id(), morph);
+        app.world_mut().spawn((Mesh3d(invalid.clone()), InheritedVisibility::VISIBLE));
+        app.world_mut().flush();
         step(&mut app, 2.5);
         assert!(app.world().resource::<crate::ModelCache>().morphs.is_empty());
+        assert_eq!(writes(&app), 4);
+        assert_eq!(
+            app.world().resource::<Assets<Mesh>>().get(&invalid).unwrap().attribute(Mesh::ATTRIBUTE_POSITION),
+            Some(&VertexAttributeValues::Float32x3(vec![[4.0, 5.0, 6.0]; 2])),
+        );
+    }
+
+    #[test]
+    fn in_place_positions_match_original_accumulation_bitwise() {
+        let morph = ShapeMorph {
+            label: "bitwise morph".into(),
+            base: vec![[-0.0, 1.0, 2.0], [3.0, -0.0, 5.0]],
+            offsets: vec![
+                (vec![[f32::NAN, 3.5, 7.0], [11.0, 13.0, 17.0]], None),
+                (vec![[19.0, 23.0, 29.0]], None),
+                (vec![[-31.0, 37.0, 41.0], [43.0, -47.0, 53.0]], None),
+            ],
+            cycle: OwnCycle { start: 0.0, stop: 2.0, frequency: 1.0, phase: 0.0, cycle_type: 0 },
+        };
+        let mut mesh = Mesh::new(bevy::mesh::PrimitiveTopology::TriangleList, bevy::asset::RenderAssetUsages::all());
+        let normals = vec![[0.0, 0.0, 1.0]; 2];
+        mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals.clone());
+        let mut allocation = None;
+        for weights in [[-0.0, 0.0, -0.0], [-0.0, 0.75, -1.25], [1.0, -0.25, 1.5], [-2.0, f32::NAN, 0.5]] {
+            let mut expected = morph.base.clone();
+            for ((offsets, _), w) in morph.offsets.iter().zip(weights) {
+                if w == 0.0 {
+                    continue;
+                }
+                for (p, v) in expected.iter_mut().zip(offsets) {
+                    p[0] += w * v[0];
+                    p[1] += w * v[1];
+                    p[2] += w * v[2];
+                }
+            }
+            write_positions(&mut mesh, &morph, &weights);
+            let Some(VertexAttributeValues::Float32x3(positions)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION) else {
+                panic!("morph did not write positions");
+            };
+            assert_eq!(*allocation.get_or_insert(positions.as_ptr()), positions.as_ptr());
+            assert_eq!(
+                positions.iter().map(|p| p.map(f32::to_bits)).collect::<Vec<_>>(),
+                expected.iter().map(|p| p.map(f32::to_bits)).collect::<Vec<_>>(),
+            );
+            assert_eq!(mesh.attribute(Mesh::ATTRIBUTE_NORMAL), Some(&VertexAttributeValues::Float32x3(normals.clone())));
+        }
     }
 
     #[test]

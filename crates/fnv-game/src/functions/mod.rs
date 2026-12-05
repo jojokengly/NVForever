@@ -899,6 +899,55 @@ pub fn base_of(g: &Game, r: FormId) -> Option<FormId> {
 }
 
 #[cfg(test)]
+#[test]
+fn base_of_preserves_ref_precedence_and_weapon_signature_fallback() {
+    use crate::common::*;
+    use fnv_esm::{LoadOrder, Plugin, Schema};
+
+    let mut fixture = crate::combat_style_session_tests::fixture();
+    let [weapon, earlier_weapon, prop, placed, cell] = [0x920, 0x910, 0x921, 0x922, 0x923].map(FormId);
+    let authored = record(b"REFR", 0, placed.0, &[sub(b"NAME", u32s(&[prop.0])), sub(b"DATA", vec![0; 24])]);
+    let cell_records = [
+        record(b"CELL", 0, cell.0, &[sub(b"DATA", vec![1])]),
+        group(cell.0.to_le_bytes(), 6, &group(cell.0.to_le_bytes(), 9, &authored)),
+    ].concat();
+    let bytes = [
+        tes4(),
+        top(b"NPC_", &record(b"NPC_", 0, FormId::PLAYER_BASE.0, &[])),
+        top(b"STAT", &record(b"STAT", 0, prop.0, &[])),
+        top(b"CELL", &group([0; 4], 2, &group([0; 4], 3, &cell_records))),
+    ].concat();
+    let plugins = [Plugin::parse(&bytes, "BaseLookup.esm".into()).unwrap()];
+    let schema = Schema::load_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/fnv")).unwrap();
+    let load = LoadOrder::new(&plugins).unwrap();
+    fixture.refs = fnv_sim::RefTable::build(&load, &schema);
+    fixture.forms = fnv_sim::FormStore::build(&load, &schema);
+    fixture.data.sigs.extend([
+        (weapon, *b"WEAP"), (earlier_weapon, *b"WEAP"), (prop, *b"STAT"),
+        (placed, *b"WEAP"), (FormId::PLAYER_BASE, *b"NPC_"),
+    ]);
+    assert_eq!(fixture.data.forms_of_type(40), [earlier_weapon, weapon, placed]);
+
+    let mut g = crate::combat_style_session_tests::game(&fixture);
+    let temp = g.temp_ref(FormId::PLAYER_REF, weapon);
+    assert_eq!(base_of(&g, temp), Some(weapon));
+    assert_eq!(base_of(&g, FormId::PLAYER_REF), Some(FormId::PLAYER_BASE));
+    assert_eq!(base_of(&g, weapon), Some(weapon));
+    assert_eq!(base_of(&g, prop), None);
+    assert_eq!(base_of(&g, FormId(0x999)), None);
+    assert_eq!(base_of(&g, placed), Some(prop));
+    g.world.get(placed).unwrap().pos = [5.0, 10.0, 20.0];
+    assert_eq!(base_of(&g, placed), Some(prop));
+
+    let created = g.world.place(prop, Some(cell), [0.0; 3], [0.0; 3], 1).unwrap();
+    assert_eq!(base_of(&g, created), Some(prop));
+    g.world.set_deleted(created, true).unwrap();
+    g.world = fnv_sim::World::restore(&fixture.forms, &fixture.refs, &g.world.snapshot()).unwrap();
+    assert!(g.world.peek(created).is_none());
+    assert_eq!(base_of(&g, created), Some(prop));
+}
+
+#[cfg(test)]
 mod unread_tests {
     use super::{begin_unread, end_unread, Args, Unread};
     use fnv_script::vm::{ArgValue, Value};

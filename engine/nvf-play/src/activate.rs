@@ -268,12 +268,13 @@ pub(crate) fn find_target(
     talk: Option<Res<crate::coop_talk::TalkGuard>>,
     parts: Option<Res<crate::hitvol::ActorParts>>,
     combat: Option<Res<crate::combat::Combat>>,
+    mut scratch: Local<PickScratch>,
 ) {
     let Some(player) = player else { return };
     let crosshair = control.as_deref().and_then(|c| c.crosshair);
     let (eye, dir) = crate::control::Crosshair::ray(crosshair.as_ref(), player.eye(), player.look_dir());
     let mut picker=TargetPicker {phys:phys.as_deref_mut(),sim:&mut sim,play:&play,
-        visuals:&visuals,script:script.as_deref_mut(),talkers:&mut talkers,parts:parts.as_deref(),combat:combat.as_deref(),talk:talk.as_deref()};
+        visuals:&visuals,script:script.as_deref_mut(),talkers:&mut talkers,parts:parts.as_deref(),combat:combat.as_deref(),talk:talk.as_deref(),scratch:&mut scratch};
     let (new, note)=picker.at(eye,dir,true);
     if let Some(touch)=touch.as_deref_mut() {
         if let Some(point)=touch.point() {
@@ -323,12 +324,47 @@ pub(crate) fn find_target(
     }
 }
 
+#[derive(Default)]
+pub(crate) struct PickScratch {
+    bounds: Vec<pick::BoxSpan>,
+    candidates: HashMap<u32, PickCandidate>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PickKind {
+    Furniture,
+    Container,
+    Activator,
+    Item,
+    Other,
+}
+
+struct PickCandidate {
+    base: Option<FormId>,
+    kind: PickKind,
+}
+
+impl PickCandidate {
+    fn resolve(sim: &SimState, id: u32) -> Self {
+        let base = sim.base_of(id);
+        let kind = match base.and_then(|base| sim.forms.get(base)).map(|form| &form.data) {
+            Some(BaseData::Furniture) => PickKind::Furniture,
+            Some(BaseData::Container(_)) => PickKind::Container,
+            Some(BaseData::Activator) => PickKind::Activator,
+            Some(BaseData::Item(_)) => PickKind::Item,
+            _ => PickKind::Other,
+        };
+        Self { base, kind }
+    }
+}
+
 struct TargetPicker<'a,'w,'s>{
     phys:Option<&'a mut PhysState>,sim:&'a mut SimState,play:&'a PlayWorld,
     visuals:&'a crate::PickVisuals<'w,'s>,script:Option<&'a mut crate::script::ScriptState>,
     talkers:&'a mut HashMap<u32,(bool,f64)>,parts:Option<&'a crate::hitvol::ActorParts>,
     combat:Option<&'a crate::combat::Combat>,
     talk:Option<&'a crate::coop_talk::TalkGuard>,
+    scratch: &'a mut PickScratch,
 }
 impl TargetPicker<'_,'_,'_>{
     fn at(&mut self,eye:[f32;3],dir:[f32;3],publish_crosshair:bool)->(Option<Targeted>, Option<String>){
@@ -354,7 +390,8 @@ impl TargetPicker<'_,'_,'_>{
         let mut filter = p.player.as_ref().map_or_else(Filter::default, |c| Filter::excluding(c.key()));
         // Trigger volumes do not block the view [hypothesis].
         filter.exclude_layers.insert(layers::TRIGGER);
-        let far_hit = p.world.queries().ray(eye, dir, fnv_game::functions::senses::RETICLE_REACH, &filter);
+        let far_reach = fnv_game::functions::senses::RETICLE_REACH;
+        let far_hit = p.world.queries_for_ray(eye, dir, far_reach, &filter).ray(eye, dir, far_reach, &filter);
         far = far_hit.as_ref().map(|h| h.distance);
         far_limb = far_hit.as_ref().and_then(|h| reticle_target_limb(h.owner, parts, combat));
         far_node = far_hit.as_ref().and_then(|h| match h.owner {
@@ -371,7 +408,7 @@ impl TargetPicker<'_,'_,'_>{
         // layer": "the player can activate / loot objects through this layer"]. The far
         // ray above (PlaceAtReticle) keeps stopping at them.
         filter.exclude_layers.insert(layers::INVISIBLE_WALL);
-        let h = p.world.queries().ray(eye, dir, REACH, &filter)?;
+        let h = p.world.queries_for_ray(eye, dir, REACH, &filter).ray(eye, dir, REACH, &filter)?;
         // A door, closed, hides what is behind it whatever its collision layer.
         let s: &SimState = sim;
         let closed_door = |id: u32| s.base_of(id).and_then(|b| s.forms.get(b)).is_some_and(|f| matches!(f.data, BaseData::Door(_))) && s.world.peek(FormId(id)).is_none_or(|st| !st.open);
@@ -387,7 +424,8 @@ impl TargetPicker<'_,'_,'_>{
         let mut from = h.distance;
         while behind.is_none() && from < h.distance + pick::DOOR_SLACK {
             let start = [eye[0] + dir[0] * (from + NUDGE), eye[1] + dir[1] * (from + NUDGE), eye[2] + dir[2] * (from + NUDGE)];
-            let Some(b) = p.world.queries().ray(start, dir, h.distance + pick::DOOR_SLACK - from - NUDGE, &filter) else { break };
+            let reach = h.distance + pick::DOOR_SLACK - from - NUDGE;
+            let Some(b) = p.world.queries_for_ray(start, dir, reach, &filter).ray(start, dir, reach, &filter) else { break };
             from += NUDGE + b.distance;
             behind = owner(b.owner).filter(|id| Some(*id) != first).map(|id| RayHit { form_id: Some(id), distance: from });
         }
@@ -397,7 +435,9 @@ impl TargetPicker<'_,'_,'_>{
     let behind = behind.filter(|b| b.form_id.and_then(|id| sim.base_of(id)).and_then(|base| sim.forms.get(base)).is_some_and(|f| matches!(f.data, BaseData::Door(_))));
     // Render bounds are in Bevy space; distances are game units in both.
     let (o, d) = (space::to_bevy(eye), space::to_bevy(dir));
-    let bounds = visuals.iter().filter(|(_, _, _, v)| v.get()).filter_map(|(r, aabb, gt, _)| {
+    let bounds = &mut self.scratch.bounds;
+    bounds.clear();
+    let spans = visuals.iter().filter(|(_, _, _, v)| v.get()).filter_map(|(r, aabb, gt, _)| {
         let t = gt.affine();
         let (c, h) = (Vec3::from(aabb.center), Vec3::from(aabb.half_extents));
         let (sc, sr) = pick::bounding_sphere(&t, c, h);
@@ -408,7 +448,7 @@ impl TargetPicker<'_,'_,'_>{
         Some((r.0, entry, exit))
     });
     // An actor's box is rough (`pick::choose_precise_first`, #3125).
-    let bounds: Vec<pick::BoxSpan> = bounds.map(|(id, entry, exit)| (id, entry, exit, sim.is_actor(id))).collect();
+    bounds.extend(spans.map(|(id, entry, exit)| (id, entry, exit, sim.is_actor(id))));
     if let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()).filter(|_| publish_crosshair) {
         rt.game.senses.reticle = Some(fnv_game::functions::senses::Reticle { start: eye, dir, hit: far, limb: far_limb });
         if rt.game.other.jip13.reticle_node != far_node {
@@ -422,23 +462,25 @@ impl TargetPicker<'_,'_,'_>{
     // Beds an actor lies on among the candidates, and who (`pick::to_occupant`, #3231):
     // the bed markers are IDs 1 to 9 (`fnv_game::functions::furniture`). Looked up only
     // when furniture is under the crosshair.
-    let is_furniture = |id: u32| sim.base_of(id).and_then(|b| sim.forms.get(b)).is_some_and(|b| matches!(b.data, BaseData::Furniture));
-    let furniture_seen = hit.and_then(|h| h.form_id).into_iter().chain(bounds.iter().map(|b| b.0)).any(is_furniture);
+    let candidates = &mut self.scratch.candidates;
+    candidates.clear();
+    for id in bounds.iter().map(|b| b.0).chain(hit.and_then(|h| h.form_id)) {
+        candidates.entry(id).or_insert_with(|| PickCandidate::resolve(sim, id));
+    }
+    let kind = |id: u32| candidates.get(&id).map_or(PickKind::Other, |candidate| candidate.kind);
+    let furniture_seen = candidates.values().any(|candidate| candidate.kind == PickKind::Furniture);
     // Beds among the boxes (FURN marker flags with Sleep, bit 31, furniture.md §1) may
     // yield to what lies in them (`pick::set_aside_enclosing`, #3323).
     // The containers among the boxes give way to what lies inside them (#3351), activators
     // to an item lying in their box (the note on a radio, #3937), nothing else
     // (`pick::choose_inside`).
-    let of_kind = |kind: fn(&BaseData) -> bool| -> std::collections::HashSet<u32> {
-        bounds.iter().map(|b| b.0).chain(hit.and_then(|h| h.form_id)).filter(|&id| sim.base_of(id).and_then(|b| sim.forms.get(b)).is_some_and(|f| kind(&f.data))).collect()
+    let yields = |outer: u32, inner: u32| {
+        kind(outer) == PickKind::Container || (kind(outer) == PickKind::Activator && kind(inner) == PickKind::Item)
     };
-    let containers = of_kind(|d| matches!(d, BaseData::Container(_)));
-    let activators = of_kind(|d| matches!(d, BaseData::Activator));
-    let items = of_kind(|d| matches!(d, BaseData::Item(_)));
-    let yields = |outer: u32, inner: u32| containers.contains(&outer) || (activators.contains(&outer) && items.contains(&inner));
     let beds: std::collections::HashSet<u32> = match script.as_deref().and_then(|s| s.rt.as_ref()) {
         Some(rt) if furniture_seen => {
-            let bed = |id: u32| sim.base_of(id).and_then(|b| rt.game.data.furniture.get(&b)).is_some_and(|f| f & fnv_game::package::furniture::SLEEP != 0);
+            let bed = |id: u32| candidates.get(&id).and_then(|candidate| candidate.base)
+                .and_then(|b| rt.game.data.furniture.get(&b)).is_some_and(|f| f & fnv_game::package::furniture::SLEEP != 0);
             bounds.iter().map(|b| b.0).filter(|&id| bed(id)).collect()
         }
         _ => Default::default(),
@@ -518,7 +560,7 @@ impl TargetPicker<'_,'_,'_>{
     };
     // A bed's box does not hide the suitcase lying in it (`pick::set_aside_enclosing`,
     // #3323), cut off at the raw first hit, not a door promoted from behind it.
-    let kept = pick::set_aside_enclosing(hit, &bounds, REACH, |id| beds.contains(&id), |id| describe_once(id).is_some());
+    let kept = pick::set_aside_enclosing(hit, bounds, REACH, |id| beds.contains(&id), |id| describe_once(id).is_some());
     // `NVF_PLAY_TEST_PICK_LOG`: what the pick was made from, logged with each new target.
     let note = pick_log().then(|| {
         let aside: Vec<String> = bounds.iter().filter(|b| !kept.iter().any(|k| k.0 == b.0)).map(|b| format!("0x{:08X}", b.0)).collect();
@@ -531,7 +573,7 @@ impl TargetPicker<'_,'_,'_>{
     // over the activator it lies on (#3937), among the boxes the bed rule kept. When only
     // rough actor boxes remain, prefer the actor whose posed body segments are nearest the
     // crosshair ray (#3664).
-    let kept: Vec<pick::BoxSpan> = bounds.iter().filter(|b| kept.iter().any(|k| k.0 == b.0)).copied().collect();
+    bounds.retain(|b| kept.iter().any(|k| k.0 == b.0));
     let rough_limit = hit.map_or(REACH, |h| (h.distance + pick::SURFACE_SLACK).min(REACH));
     let ray_origin = Vec3::from_array(eye);
     let ray_dir = Vec3::from_array(dir);
@@ -543,7 +585,7 @@ impl TargetPicker<'_,'_,'_>{
             .map(|s| pick::ray_segment_distance(ray_origin, ray_dir, rough_limit, Vec3::from_array(s.a), Vec3::from_array(s.b)))
             .reduce(f32::min)
     };
-    let picked = pick::choose_inside_with_body(hit, raw_hit, kept, REACH, yields, body_ray_distance, |id| describe_once(id).is_some());
+    let picked = pick::choose_inside_with_body(hit, raw_hit, bounds.iter().copied(), REACH, yields, body_ray_distance, |id| describe_once(id).is_some());
     // How far the sleeper's body is from the eye: its posed bones (`crate::hitvol::ActorParts`,
     // which follow the lying body), else its render boxes (rough: the bind pose).
     let body_distance = |actor: u32| {

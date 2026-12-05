@@ -89,12 +89,12 @@
 //! exit): left there, the run before ended in that window, and the folder is emptied too, so
 //! a bad cache costs a player one crash, not every start. ([`prepare_dir`].)
 //!
-//! **When they are saved:** once every pipeline asked for has been ready for
-//! [`QUIET_SECS`], at most every [`MIN_GAP_SECS`], when more were asked for since the last
-//! save (`pipeline_gate::PipelineGate`; a run that does not reach the world saves nothing),
-//! so a loading screen's and a new place's compiles are kept soon after they finish and a
-//! quiet game writes nothing. Each file is written on the I/O pool (the driver cache's
-//! contents are taken there too, not on the main thread) to a temporary file of this
+//! **When they are saved:** background saves wait for [`QUIET_SECS`] of idle compilation
+//! and at least [`MIN_GAP_SECS`] between attempts. Each cache is eligible immediately for
+//! its first save, then waits [`CACHE_MIN_GAP_SECS`] between gameplay saves. The loading
+//! screen coming down requests a driver/list flush immediately.
+//! An orderly exit waits for an in-flight save before writing pending changes.
+//! Each cache is written to a temporary file of this
 //! process's own (its PID and a count in the name, so two instances on one home never write
 //! the same one) that is renamed over the old one, so a crash mid-write leaves the previous
 //! one; the temporary file such a crash leaves is removed by a later run once it is
@@ -102,6 +102,7 @@
 //! again, and one past the cap is not even copied out again that run.
 
 use crate::pipeline_gate::PipelineGate;
+use bevy::app::AppExit;
 use bevy::prelude::*;
 use bevy::render::render_resource::{PipelineCache, PipelineManifest};
 use bevy::render::renderer::{RenderAdapterInfo, RenderDevice};
@@ -109,21 +110,16 @@ use bevy::render::RenderApp;
 use bevy::shader::nvf_composed::ComposedStore;
 use bevy::tasks::IoTaskPool;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 /// How long every pipeline must have been ready before a save.
 pub const QUIET_SECS: f64 = 2.0;
 /// The least time between two saves.
 pub const MIN_GAP_SECS: f64 = 10.0;
-/// Minimum interval between mid-session rewrites of the ~96 MiB composed-shaders file
-/// unless at least [`COMPOSED_NEW_BATCH`] new shaders were composed [design: prevents
-/// rewriting the whole cache every 10 s on mere cache-hit touches].
-const COMPOSED_MIN_GAP_SECS: f64 = 60.0;
-/// New shader compositions that justify flushing `composed-shaders.bin` sooner than
-/// [`COMPOSED_MIN_GAP_SECS`] [design].
-const COMPOSED_NEW_BATCH: u32 = 16;
+/// Minimum interval between gameplay saves of the same cache [design].
+const CACHE_MIN_GAP_SECS: f64 = 60.0;
 /// A driver cache bigger than this is neither written nor read: it keeps every pipeline it
 /// was ever given (each new build's or driver's shaders add to it [observed: 7.8 MB for one
 /// set, 23 MB after three]), so past this its file is removed and the next run starts a
@@ -204,11 +200,15 @@ struct DiskCache {
     /// The list's counts when the last loading screen came down (`None`: none yet, or one up).
     at_screen_end: Option<bevy::render::render_resource::ManifestStats>,
     screen_up: bool,
-    saved_asked: u32,
     last_save: Option<Instant>,
+    last_driver_save: Option<Instant>,
+    last_list_save: Option<Instant>,
+    composed_retry: Arc<AtomicBool>,
+    screen_save_pending: bool,
     last_composed_save: Option<Instant>,
     quiet_since: Option<Instant>,
-    writing: Arc<AtomicBool>,
+    writing: Option<std::thread::JoinHandle<SaveCompleted>>,
+    driver_saved_asked: Arc<AtomicU32>,
     /// The hash of the driver cache's contents last written.
     driver_saved: Arc<AtomicU64>,
     /// The warm-up's mark ([`prepare_dir`]) until [`end_warming`] removes it.
@@ -348,16 +348,20 @@ impl Plugin for PipelineDiskCachePlugin {
             list,
             at_screen_end: None,
             screen_up: false,
-            saved_asked: 0,
             last_save: None,
+            last_driver_save: None,
+            last_list_save: None,
+            composed_retry: Arc::default(),
+            screen_save_pending: false,
             last_composed_save: None,
             quiet_since: None,
-            writing: Arc::default(),
+            writing: None,
+            driver_saved_asked: Arc::default(),
             driver_saved: Arc::default(),
             warming: Some(dir.join(WARMING_FILE)),
             screen_done: false,
         })
-        .add_systems(Last, (note_screen_end, save_when_quiet, end_warming).chain());
+        .add_systems(Last, (note_screen_end, save_when_quiet, end_warming).chain().after(bevy::window::ExitSystems));
     }
 }
 
@@ -384,10 +388,11 @@ fn note_screen_end(loading: Option<Res<nvf_play::loading::Loading>>, mut disk: R
     let up = loading.is_some_and(|l| l.starting() || l.travelling());
     let was_up = std::mem::replace(&mut disk.screen_up, up);
     disk.screen_done |= was_up && !up;
-    let Some((list, _)) = &disk.list else { return };
     if up || !was_up {
         return;
     }
+    disk.screen_save_pending = true;
+    let Some((list, _)) = &disk.list else { return };
     let s = list.stats();
     info!(
         "pipeline list: {} listed; by the screen's end {} built from it, {} of the {} pipelines asked taken from it ({} built by their own task, {} not in it), {} failed, {} left to build",
@@ -553,75 +558,100 @@ fn keeps_cache(unattended: bool, own_home: bool) -> bool {
     !unattended || own_home
 }
 
-/// Whether to save now: more pipelines asked for than at the last save, none busy for
-/// [`QUIET_SECS`], and [`MIN_GAP_SECS`] since the last save.
-fn due(asked: u32, saved_asked: u32, quiet_for: Option<f64>, since_save: Option<f64>) -> bool {
-    asked > saved_asked && quiet_for.is_some_and(|q| q >= QUIET_SECS) && since_save.is_none_or(|s| s >= MIN_GAP_SECS)
+fn quiet_save_window(quiet_for: Option<f64>, since_save: Option<f64>) -> bool {
+    quiet_for.is_some_and(|q| q >= QUIET_SECS) && since_save.is_none_or(|s| s >= MIN_GAP_SECS)
 }
 
-/// Whether `composed-shaders.bin` is due to be rewritten during a quiet save window:
-/// the first save runs as soon as `changed` is set; later hit-only touches wait for
-/// [`COMPOSED_MIN_GAP_SECS`] unless at least [`COMPOSED_NEW_BATCH`] new compositions
-/// arrived [design].
-fn composed_save_due(changed: bool, pending_new: u32, since_composed: Option<f64>) -> bool {
-    changed && (since_composed.is_none_or(|s| s >= COMPOSED_MIN_GAP_SECS) || pending_new >= COMPOSED_NEW_BATCH)
+#[derive(Default)]
+struct SaveCompleted {
+    driver: Option<Instant>,
+    composed: Option<Instant>,
+    list: Option<Instant>,
 }
 
-fn save_when_quiet(gate: Option<Res<PipelineGate>>, mut disk: ResMut<DiskCache>) {
-    let Some(gate) = gate else { return };
+fn cache_save_due(changed: bool, since_cache: Option<f64>) -> bool {
+    changed && since_cache.is_none_or(|s| s >= CACHE_MIN_GAP_SECS)
+}
+
+fn save_when_quiet(gate: Option<Res<PipelineGate>>, mut disk: ResMut<DiskCache>, mut exit: MessageReader<AppExit>) {
+    let exiting = exit.read().next().is_some();
+    if let Some(worker) = &disk.writing {
+        if !exiting && !worker.is_finished() {
+            return;
+        }
+        match disk.writing.take().expect("save worker").join() {
+            Ok(done) => {
+                disk.last_driver_save = done.driver.or(disk.last_driver_save);
+                disk.last_composed_save = done.composed.or(disk.last_composed_save);
+                disk.last_list_save = done.list.or(disk.last_list_save);
+            }
+            Err(_) => warn!("pipeline cache: save thread panicked"),
+        }
+    }
+
     let now = Instant::now();
-    if gate.busy() > 0 {
+    let busy = gate.as_ref().map_or(0, |gate| gate.busy());
+    if busy > 0 {
         disk.quiet_since = None;
-        return;
     }
-    let quiet_since = *disk.quiet_since.get_or_insert(now);
+    let quiet_for = (busy == 0).then(|| now.duration_since(*disk.quiet_since.get_or_insert(now)).as_secs_f64());
     let since_save = disk.last_save.map(|t| now.duration_since(t).as_secs_f64());
-    let asked = gate.asked();
-    if disk.writing.load(Relaxed) || !due(asked, disk.saved_asked, Some(now.duration_since(quiet_since).as_secs_f64()), since_save) {
+    let forced = exiting || disk.screen_save_pending;
+    let quiet = quiet_save_window(quiet_for, since_save);
+    if !forced && !quiet {
         return;
     }
-    disk.saved_asked = asked;
-    disk.last_save = Some(now);
-    // The driver cache's contents (up to MAX_DRIVER_BYTES) are copied out on a dedicated
-    // background save thread, not on the main thread or IoTaskPool.
-    // Once over the cap (`save_driver`) nothing more is written this run: the contents are
-    // not copied out only to be thrown away.
-    let driver = disk.driver.clone().filter(|_| disk.driver_saved.load(Relaxed) != OVER_CAP);
+
+    let asked = gate.as_ref().map_or(0, |gate| gate.asked());
+    let finished = asked.saturating_sub(busy);
+    let saved = disk.driver_saved_asked.load(Relaxed);
+    let since_driver = disk.last_driver_save.map(|t| now.duration_since(t).as_secs_f64());
+    let driver = disk.driver.as_ref().filter(|_| {
+        disk.driver_saved.load(Relaxed) != OVER_CAP
+            && (forced || cache_save_due(finished > saved, since_driver))
+    }).cloned();
     let since_composed = disk.last_composed_save.map(|t| now.duration_since(t).as_secs_f64());
-    let composed = disk.composed.clone().filter(|(store, _)| {
-        composed_save_due(store.changed(), store.pending_new(), since_composed)
-    });
-    let list = disk.list.clone().filter(|(list, _)| list.changed());
-    let at_screen_end = disk.at_screen_end;
+    let composed = disk.composed.as_ref().filter(|(store, _)| {
+        (store.changed() || disk.composed_retry.load(Relaxed))
+            && (exiting || (quiet && cache_save_due(true, since_composed)))
+    }).cloned();
+    let since_list = disk.last_list_save.map(|t| now.duration_since(t).as_secs_f64());
+    let list = disk.list.as_ref().filter(|(list, _)| {
+        list.changed() && (forced || cache_save_due(true, since_list))
+    }).cloned();
     if driver.is_none() && composed.is_none() && list.is_none() {
+        disk.screen_save_pending = false;
         return;
     }
-    if composed.is_some() {
-        disk.last_composed_save = Some(now);
-    }
-    let (writing, driver_saved) = (disk.writing.clone(), disk.driver_saved.clone());
-    writing.store(true, Relaxed);
-    // Run disk serialization & ~96 MiB writes on a dedicated background thread rather than
-    // `IoTaskPool` so asset/texture/sound streaming never queues behind cache flushes [design].
-    let spawned = std::thread::Builder::new().name("nvf-pipeline-cache-save".into()).spawn(move || {
-        // Cleared however the task ends, a panic included: else no save would run again.
-        let _writing = ClearOnDrop(writing);
-        // `get_data` is a driver call: not while the device is being switched (the gate
-        // bevy_render's compile tasks hold for the same reason).
-        let data = driver.and_then(|(cache, file)| {
-            let _gate = bevy::render::render_resource::RENDER_DEVICE_API_GATE
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            cache.get_data().map(|d| (d, file))
-        });
-        if let Some((data, file)) = data {
-            save_driver(&data, &file, &driver_saved, asked);
+
+    let (driver_saved, driver_saved_asked) = (disk.driver_saved.clone(), disk.driver_saved_asked.clone());
+    let at_screen_end = disk.at_screen_end;
+    let composed_retry = disk.composed_retry.clone();
+    let save = move || {
+        let mut done = SaveCompleted::default();
+        if let Some((cache, file)) = driver {
+            // The device must not switch while reading the driver cache.
+            let data = {
+                let _gate = bevy::render::render_resource::RENDER_DEVICE_API_GATE
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                cache.get_data()
+            };
+            if let Some(data) = data {
+                if save_driver(&data, &file, &driver_saved, asked) {
+                    driver_saved_asked.store(finished, Relaxed);
+                }
+            }
+            done.driver = Some(Instant::now());
         }
         if let Some((store, file)) = composed {
+            composed_retry.store(true, Relaxed);
             let began = Instant::now();
             let body = store.to_bytes();
             let bytes = driver_file(&body, bevy::shader::nvf_composed::source_hash(&body));
-            match write_replacing(&file, &bytes) {
+            let result = write_replacing(&file, &bytes);
+            composed_retry.store(result.is_err(), Relaxed);
+            match result {
                 Ok(()) => info!(
                     "composed shaders: saved {} ({} bytes; {} used again and {} composed this run) in {:.0} ms to {}",
                     store.len(),
@@ -633,24 +663,28 @@ fn save_when_quiet(gate: Option<Res<PipelineGate>>, mut disk: ResMut<DiskCache>)
                 ),
                 Err(e) => warn!("composed shaders: not saved to {}: {e}", file.display()),
             }
+            done.composed = Some(Instant::now());
         }
         if let Some((list, file)) = list {
             save_list(&list, &file, at_screen_end);
+            done.list = Some(Instant::now());
         }
-    });
-    if let Err(e) = spawned {
-        disk.writing.store(false, Relaxed);
-        warn!("pipeline cache: could not start save thread: {e}");
+        done
+    };
+    if exiting {
+        save();
+        return;
     }
-}
-
-/// Clears a flag when dropped.
-struct ClearOnDrop(Arc<AtomicBool>);
-
-impl Drop for ClearOnDrop {
-    fn drop(&mut self) {
-        self.0.store(false, Relaxed);
+    // Cache readbacks and serialization run apart from asset streaming.
+    match std::thread::Builder::new().name("nvf-pipeline-cache-save".into()).spawn(save) {
+        Ok(worker) => disk.writing = Some(worker),
+        Err(e) => {
+            warn!("pipeline cache: could not start save thread: {e}");
+            return;
+        }
     }
+    disk.screen_save_pending = false;
+    disk.last_save = Some(now);
 }
 
 /// `DiskCache::driver_saved` once the driver cache passed [`MAX_DRIVER_BYTES`] this run.
@@ -659,7 +693,7 @@ const OVER_CAP: u64 = u64::MAX;
 /// Write the driver cache's contents unless they are what was written last. Past
 /// [`MAX_DRIVER_BYTES`] the file is removed instead, so the next run starts a new cache
 /// (this one holds everything it was loaded with, so it would never fit again).
-fn save_driver(data: &[u8], file: &Path, saved: &AtomicU64, asked: u32) {
+fn save_driver(data: &[u8], file: &Path, saved: &AtomicU64, asked: u32) -> bool {
     if data.len() > MAX_DRIVER_BYTES {
         if saved.swap(OVER_CAP, Relaxed) != OVER_CAP {
             match std::fs::remove_file(file) {
@@ -668,19 +702,23 @@ fn save_driver(data: &[u8], file: &Path, saved: &AtomicU64, asked: u32) {
                 Err(e) => warn!("pipeline cache: {} bytes, more than {MAX_DRIVER_BYTES}; {} not removed: {e}", data.len(), file.display()),
             }
         }
-        return;
+        return true;
     }
     let hash = bevy::shader::nvf_composed::source_hash(data);
     if saved.load(Relaxed) == hash {
-        return;
+        return true;
     }
     let began = Instant::now();
     match write_replacing(file, &driver_file(data, hash)) {
         Ok(()) => {
             saved.store(hash, Relaxed);
             info!("pipeline cache: saved {} bytes ({asked} pipelines asked) in {:.0} ms to {}", data.len(), began.elapsed().as_secs_f64() * 1000.0, file.display());
+            true
         }
-        Err(e) => warn!("pipeline cache: not saved to {}: {e}", file.display()),
+        Err(e) => {
+            warn!("pipeline cache: not saved to {}: {e}", file.display());
+            false
+        }
     }
 }
 
@@ -708,7 +746,10 @@ fn save_list(
             began.elapsed().as_secs_f64() * 1000.0,
             file.display()
         ),
-        Err(e) => warn!("pipeline list: not saved to {}: {e}", file.display()),
+        Err(e) => {
+            list.mark_save_failed();
+            warn!("pipeline list: not saved to {}: {e}", file.display());
+        }
     }
 }
 
@@ -767,12 +808,128 @@ mod tests {
 
     #[test]
     fn saves_after_new_pipelines_once_quiet_and_not_too_often() {
-        assert!(due(10, 0, Some(QUIET_SECS), None), "the first save, once quiet");
-        assert!(!due(10, 0, Some(QUIET_SECS - 0.1), None), "not while pipelines just finished");
-        assert!(!due(10, 0, None, None), "not while any is busy");
-        assert!(!due(10, 10, Some(60.0), Some(60.0)), "nothing new asked for");
-        assert!(!due(11, 10, Some(60.0), Some(MIN_GAP_SECS - 1.0)), "too soon after the last");
-        assert!(due(11, 10, Some(QUIET_SECS), Some(MIN_GAP_SECS)));
+        assert!(quiet_save_window(Some(QUIET_SECS), None), "the first save, once quiet");
+        assert!(!quiet_save_window(Some(QUIET_SECS - 0.1), None), "not while pipelines just finished");
+        assert!(!quiet_save_window(None, None), "not while any is busy");
+        assert!(!cache_save_due(false, Some(60.0)), "nothing new asked for");
+        assert!(!quiet_save_window(Some(60.0), Some(MIN_GAP_SECS - 1.0)), "too soon after the last");
+        assert!(quiet_save_window(Some(QUIET_SECS), Some(MIN_GAP_SECS)));
+    }
+
+    #[test]
+    fn loading_transition_and_app_exit_flush_a_deferred_pipeline_list() {
+        let dir = std::env::temp_dir().join(format!("nvf-pipeline-exit-test-{}", std::process::id()));
+        let file = dir.join(LIST_FILE);
+        let list = Arc::new(PipelineManifest::new());
+        list.load(&[]);
+        list.mark_save_failed();
+        let now = Instant::now();
+        let mut app = App::new();
+        app.insert_resource(DiskCache {
+            driver: None,
+            composed: None,
+            list: Some((list.clone(), file.clone())),
+            at_screen_end: None,
+            screen_up: false,
+            last_save: Some(now),
+            last_driver_save: None,
+            last_list_save: Some(now),
+            composed_retry: Arc::default(),
+            screen_save_pending: false,
+            last_composed_save: None,
+            quiet_since: Some(now),
+            writing: None,
+            driver_saved_asked: Arc::default(),
+            driver_saved: Arc::default(),
+        }).add_systems(Last, (note_screen_end, save_when_quiet).chain());
+
+        app.update();
+        assert!(!file.exists());
+        assert!(list.changed());
+
+        // A screen just came down, even though the quiet interval hasn't passed.
+        app.world_mut().resource_mut::<DiskCache>().screen_up = true;
+        app.update();
+        app.world_mut().resource_mut::<DiskCache>().writing.take().unwrap().join().unwrap();
+        assert!(file.is_file());
+        assert!(!list.changed());
+
+        std::fs::remove_file(&file).unwrap();
+        list.mark_save_failed();
+        app.world_mut().write_message(AppExit::Success);
+        app.update();
+        assert!(file.exists());
+        assert!(!list.changed());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_large_composed_batch_waits_for_cooldown_and_failed_writes_retry_at_exit() {
+        let dir = std::env::temp_dir().join(format!("nvf-composed-cooldown-test-{}", std::process::id()));
+        let file = dir.join(COMPOSED_FILE);
+        // A directory where the file should go makes replacement fail after serialization.
+        std::fs::create_dir_all(&file).unwrap();
+        let store = Arc::new(ComposedStore::from_bytes(&[]));
+        for i in 0..17 {
+            store.put(format!("shader{i}"), "fn main() {}".into(), vec![]);
+        }
+        let now = Instant::now();
+        let mut app = App::new();
+        app.insert_resource(DiskCache {
+            driver: None,
+            composed: Some((store.clone(), file.clone())),
+            list: None,
+            at_screen_end: None,
+            screen_up: false,
+            last_save: None,
+            last_driver_save: None,
+            last_list_save: None,
+            composed_retry: Arc::default(),
+            screen_save_pending: false,
+            last_composed_save: Some(now),
+            quiet_since: Some(now - std::time::Duration::from_secs_f64(QUIET_SECS)),
+            writing: None,
+            driver_saved_asked: Arc::default(),
+            driver_saved: Arc::default(),
+        }).add_systems(Last, save_when_quiet);
+
+        app.update();
+        assert!(app.world().resource::<DiskCache>().writing.is_none());
+        assert_eq!(store.pending_new(), 17);
+
+        app.world_mut().resource_mut::<DiskCache>().last_composed_save =
+            Some(now - std::time::Duration::from_secs_f64(CACHE_MIN_GAP_SECS));
+        app.update();
+        let done = app.world_mut().resource_mut::<DiskCache>().writing.take().unwrap().join().unwrap();
+        assert!(done.composed.is_some());
+        assert!(!store.changed(), "serialization cleared the store's own dirty flag");
+        assert!(app.world().resource::<DiskCache>().composed_retry.load(Relaxed));
+
+        std::fs::remove_dir(&file).unwrap();
+        app.world_mut().resource_mut::<DiskCache>().last_composed_save = done.composed;
+        app.world_mut().write_message(AppExit::Success);
+        app.update();
+        assert!(file.is_file());
+        assert!(!app.world().resource::<DiskCache>().composed_retry.load(Relaxed));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_list_write_keeps_the_manifest_dirty() {
+        let dir = std::env::temp_dir().join(format!("nvf-pipeline-list-retry-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(LIST_FILE);
+        std::fs::create_dir_all(&file).unwrap();
+        let list = PipelineManifest::new();
+        list.load(&[]);
+        list.mark_save_failed();
+        save_list(&list, &file, None);
+        assert!(list.changed());
+        std::fs::remove_dir(&file).unwrap();
+        save_list(&list, &file, None);
+        assert!(!list.changed());
+        assert!(file.is_file());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -941,13 +1098,11 @@ mod tests {
         assert!(next.changed());
         assert_eq!(next.pending_new(), 0);
 
-        // First save in a run proceeds; subsequent hit-only saves wait for COMPOSED_MIN_GAP_SECS
-        // unless COMPOSED_NEW_BATCH new compositions arrive.
-        assert!(!composed_save_due(false, COMPOSED_NEW_BATCH, Some(COMPOSED_MIN_GAP_SECS)));
-        assert!(composed_save_due(true, 0, None));
-        assert!(!composed_save_due(true, 0, Some(10.0)));
-        assert!(!composed_save_due(true, COMPOSED_NEW_BATCH - 1, Some(10.0)));
-        assert!(composed_save_due(true, 0, Some(COMPOSED_MIN_GAP_SECS)));
-        assert!(composed_save_due(true, COMPOSED_NEW_BATCH, Some(10.0)));
+        // Hit-only and newly composed entries share the driver and list cooldown.
+        assert!(!cache_save_due(false, Some(CACHE_MIN_GAP_SECS)));
+        assert!(cache_save_due(true, None));
+        assert!(!cache_save_due(true, Some(10.0)));
+        assert!(!cache_save_due(true, Some(CACHE_MIN_GAP_SECS - 0.001)));
+        assert!(cache_save_due(true, Some(CACHE_MIN_GAP_SECS)));
     }
 }

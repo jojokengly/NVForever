@@ -53,20 +53,53 @@ impl Plugin for DestroyedPlugin {
 }
 
 /// Show and hide staged shapes as their references' model damage stages change.
-fn staged_shapes(script: Option<Res<ScriptState>>, mut shapes: Query<(&mut StagedShape, &mut Visibility)>) {
+fn staged_shapes(
+    script: Option<Res<ScriptState>>,
+    world: Option<Res<WorldData>>,
+    mut last: Local<Option<(Option<u64>, Option<u32>)>>,
+    mut shapes: ParamSet<(
+        Query<(&mut StagedShape, &mut Visibility)>,
+        Query<(&mut StagedShape, &mut Visibility), Added<StagedShape>>,
+    )>,
+) {
     let game = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game);
-    for (mut s, mut v) in &mut shapes {
+    let revision = (game.map(fnv_game::Game::damage_stage_epoch), world.as_ref().map(|w| w.world));
+    let all = *last != Some(revision) || world.is_some_and(|w| w.is_changed());
+    *last = Some(revision);
+    let update = |(mut s, mut v): (Mut<StagedShape>, Mut<Visibility>)| {
         let stage = game.map_or(0, |g| g.model_damage_stage(fnv_sim::FormId(s.r)) as i32);
         let shown = (s.stages.0..=s.stages.1).contains(&stage);
         if s.at == Some(shown) {
-            continue;
+            return;
         }
         if s.at.is_some() {
             info!("damage stage: {:08X} shapes of model stages {}-{} {} at model stage {stage}", s.r, s.stages.0, s.stages.1, if shown { "shown" } else { "hidden" });
         }
         *v = if shown { Visibility::Inherited } else { Visibility::Hidden };
         s.at = Some(shown);
+    };
+    if all {
+        for shape in &mut shapes.p0() {
+            update(shape);
+        }
+    } else {
+        for shape in &mut shapes.p1() {
+            update(shape);
+        }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn new_staged_shapes_are_initialized_after_an_unchanged_epoch() {
+    let mut app = App::new();
+    app.add_systems(Update, staged_shapes);
+    let first = app.world_mut().spawn((StagedShape::new(1, (0, 0)), Visibility::Hidden)).id();
+    app.update();
+    assert_eq!(app.world().get::<Visibility>(first), Some(&Visibility::Inherited));
+    let later = app.world_mut().spawn((StagedShape::new(2, (0, 0)), Visibility::Hidden)).id();
+    app.update();
+    assert_eq!(app.world().get::<Visibility>(later), Some(&Visibility::Inherited));
 }
 
 #[allow(clippy::too_many_arguments)]

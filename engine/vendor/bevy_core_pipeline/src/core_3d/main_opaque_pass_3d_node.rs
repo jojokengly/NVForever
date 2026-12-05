@@ -8,7 +8,7 @@ use bevy_log::error;
 #[cfg(feature = "trace")]
 use bevy_log::info_span;
 use bevy_render::{
-    camera::ExtractedCamera,
+    camera::{CameraRenderScissor, ExtractedCamera},
     diagnostic::RecordDiagnostics,
     render_phase::ViewBinnedRenderPhases,
     render_resource::{PipelineCache, RenderPassDescriptor, StoreOp},
@@ -29,6 +29,7 @@ pub fn main_opaque_pass_3d(
         Option<&SkyboxBindGroup>,
         &ViewUniformOffset,
         Option<&MainPassResolutionOverride>,
+        Option<&CameraRenderScissor>,
     )>,
     opaque_phases: Res<ViewBinnedRenderPhases<Opaque3d>>,
     alpha_mask_phases: Res<ViewBinnedRenderPhases<AlphaMask3d>>,
@@ -46,6 +47,7 @@ pub fn main_opaque_pass_3d(
         skybox_bind_group,
         view_uniform_offset,
         resolution_override,
+        camera_scissor,
     ) = view.into_inner();
 
     let (Some(opaque_phase), Some(alpha_mask_phase)) = (
@@ -74,10 +76,13 @@ pub fn main_opaque_pass_3d(
     });
     let pass_span = diagnostics.pass_span(&mut render_pass, "main_opaque_pass_3d");
 
-    if let Some(viewport) =
-        Viewport::from_viewport_and_override(camera.viewport.as_ref(), resolution_override)
-    {
-        render_pass.set_camera_viewport(&viewport);
+    let viewport =
+        Viewport::from_viewport_and_override(camera.viewport.as_ref(), resolution_override);
+    if let Some(viewport) = &viewport {
+        render_pass.set_camera_viewport(viewport);
+    }
+    if let (Some(scissor), Some(target_size)) = (camera_scissor, camera.physical_target_size) {
+        scissor.apply(&mut render_pass, viewport.as_ref(), target_size);
     }
 
     if !opaque_phase.is_empty() {

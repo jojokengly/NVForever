@@ -228,6 +228,13 @@ impl Game<'_> {
         crate::ysi_filename::yui_config(self)
     }
 
+    /// Whether yUI/ySI mod files (`NVSE\Plugins\yUI.ini`, `menus\ySI\ySI.ini`, or
+    /// `menus\ySI\ySI.xml`) are installed in Data (or explicitly configured via
+    /// [`Game::set_yui_config`]). Returns `false` in unmodded vanilla sessions [design].
+    pub fn yui_installed(&self) -> bool {
+        crate::ysi_filename::yui_installed(self)
+    }
+
     /// Override the session's cached `yUI.ini` configuration (primarily for isolated tests).
     pub fn set_yui_config(&mut self, cfg: Option<crate::yui_ini::YuiConfig>) {
         crate::ysi_filename::set_yui_config(self, cfg);

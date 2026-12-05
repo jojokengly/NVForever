@@ -159,6 +159,17 @@ back over the prepass depth (upscaler/prep.rs `expand_depth`), visible rocks, po
 plants were culled. The culling stays an experiment behind `NVF_OCCLUSION_CULLING=1`
 (nvforever gpu_occlusion.rs).
 
+[design] Round 13 render-pipeline and bind-group cache updates:
+- `src/core_3d/mod.rs` and `src/prepass/mod.rs`: `Opaque3dBatchSetKey::cmp` and
+  `OpaqueNoLightmap3dBatchSetKey::cmp` sort the material layout group and bind-group slab
+  above the top 2 hierarchy-change bits, assign `PhaseItem::PHASE_SLOT` indices for O(1)
+  phase-table lookup, and tie-break equal-distance `Transparent3d` items by sort key,
+  draw function, and pipeline without changing `Transparent3d`'s public struct fields.
+- `src/tonemapping/node.rs` and `src/upscaling/node.rs`: widen `TonemappingBindGroupCache`
+  and `UpscalingBindGroupCache` to 4-slot per-view LRU caches keyed by view `Entity` and
+  cache resolved `BindGroupLayout`s.
+- `src/mip_generation/experimental/depth.rs`: pre-resolve `BindGroupLayout` once on
+  `DownsampleDepthPipeline` at pipeline creation.
 Source: crates.io `bevy_core_pipeline` 0.20.1, archive SHA-256
 `2463cf477b683bfe8567c43142295d00ed980f8e2a293c0a69e2f9e10e9c0aaf`.
 
@@ -919,6 +930,30 @@ view-dependent factor once per fragment and reuses it across its direct lights.
 Skin, hair and transmissive shading use their own parameters through the
 shared diffuse BRDF and compute their dielectric transmission locally.
 
+Depth-only opaque prepass/shadows and hosted shadow views ([design]):
+- `src/material.rs`: `MaterialProperties::prepass_reads_material` checks
+  `PrepassVertexShader` only (not `PrepassFragmentShader`, which `StandardMaterial`
+  always populates), unlocking `DrawDepthOnlyPrepass` and `ShadowsDepthOnlyDrawFunction`
+  for opaque meshes without vertex-displaced prepasses; also populates
+  `Transmissive3d::cached_material_bind_group` and implements `RenderCommand::render_ref`
+  on `SetMaterialBindGroup`.
+- `src/prepass/mod.rs` and `src/render/light.rs`: `is_depth_only_opaque_prepass` and
+  `specialize_shadows` require only `MAY_DISCARD | PREPASS_READS_MATERIAL` (not
+  `VISIBILITY_RANGE_DITHER`) because `nif_prepass.wesl` and `fade_prepass.wesl` gate
+  material alpha reads behind `@if(MAY_DISCARD)`. `ShadowBatchSetKey` packs layout group
+  and bind-group slab above hierarchy bits and exposes `Shadow::cached_material_bind_group()`
+  and `PhaseItem::PHASE_SLOT`.
+- `src/render/light.rs`: raises `NVF_HOSTED_VIEWS_PER_ENCODER` from `2` to `8` and
+  skips unclustered views (`ExtractedClusterConfig::dimensions == UVec3::ZERO`, e.g.
+  `ClusterConfig::None` utility/bake cameras) when picking the hosted-shadow camera.
+- `src/render/mesh.rs`, `src/transmission/phase.rs`, `src/render/mesh_view_bindings.rs`,
+  `src/prepass/mod.rs`, and `src/cluster/mod.rs`: O(1) phase-slot lookup on
+  `GpuPreprocessingMeshBindGroups`, `render_ref` run-batching on mesh/prepass commands,
+  exact word-slice/tuple cache keys and pre-resolved `BindGroupLayout`s in
+  `MeshViewBindGroupCache` and `PrepassViewBindGroupCache`, in-place `extract_clusters`
+  with `set_if_neq` on `GlobalClusterSettings`, and a 64-slot direct-mapped entity cache
+  in `prepare_clusters_for_cpu_clustering`.
+
 ## bevy_light 0.20.1 (MIT OR Apache-2.0, Bevy contributors)
 
 Vendored 2026-11-18. The first (shadow caster candidates, for
@@ -1056,6 +1091,17 @@ directional/spot shadow texture, each camera contributes the sum of the configur
 cascade counts for its layer-matched shadowed directional lights, even if it opts out.
 The largest per-view sum, capped by the texture limits, sets the starting layer for
 spot shadows.
+
+Round 13 visibility and clustering optimizations ([design]):
+- `src/lib.rs`: deduplicates held directional-cascade entities with a reusable bitset
+  instead of per-entity `EntityHashSet` lookups, guards `ViewVisibility::set_visible()`
+  with `!view_visibility.get()`, defers `VisibleEntityRanges` lookups past fast
+  bounding-sphere/envelope rejects, and pre-rejects OBB frustum/sphere tests via a
+  world bounding sphere.
+- `src/cluster/mod.rs` and `src/cluster/assign.rs`: tracks touched `non_empty_clusters`
+  for sparse O(touched) `Clusters::reset_for_new_frame`, derives `PartialEq, Eq` on
+  `GlobalClusterSettings` / `GlobalClusterGpuSettings` / `ClusterableObjectCounts`, and
+  exposes `ObjectsInClusterCpu::is_empty()`.
 
 ## bevy_render 0.20.1 (MIT OR Apache-2.0, Bevy contributors)
 
@@ -1433,6 +1479,26 @@ top-level, and sum matching GPU measurements per frame. The recorder reserves
 1024 timestamp queries, emits `zz:frame_gpu_wall`, and collects pipeline statistics
 only with `NVF_PLAY_TEST_PROFILE_STATS=1`. `src/gpu_readback.rs` completes failed
 maps and range reads so their staging buffers can be retired.
+
+Incremental visibility ranges and resting-range dither bypass ([design]):
+`src/view/visibility/range.rs` updates `RenderVisibilityRanges` incrementally from
+`RemovedComponents<VisibilityRange>` and `Changed<VisibilityRange>`, skips
+`VISIBILITY_RANGE_DITHER` for non-discarding open-ended resting ranges
+(`start_margin.end <= 0.0 && end_margin.start >= 1.0e7`), and notifies
+`DirtySpecializations` / `DirtyWireframeSpecializations` in
+`DirtySpecializationSystems::CheckForChanges` whenever an entity's dither state flips.
+
+Round 13 render-phase run batching and allocator/indirect-buffer updates ([design]):
+- `src/render_phase/draw.rs` and `src/render_phase/mod.rs`: adds default-implemented
+  `Draw::draw_batch`, `RenderCommand::render_ref`, `SUPPORTS_RENDER_REF`,
+  `NEEDS_ITEM_QUERY`, and `PhaseItem::PHASE_SLOT` so `BinnedRenderPhase` and
+  `SortedRenderPhase` fetch `SystemParam` and `ViewQuery` once per draw-function run
+  while keeping crates.io render plugins compatible.
+- `src/batching/gpu_preprocessing.rs`: adds fixed-slot `IndirectParametersBuffers` lookup
+  by `PhaseItem::PHASE_SLOT` (with `TypeIdHashMap` fallback) and swaps per-phase buffers
+  in place inside `collect_buffers_for_phase`.
+- `src/mesh/allocator.rs`: computes vertex stride directly via `Mesh::get_vertex_size()`
+  in `ElementLayout::vertex`.
 
 ## bevy_shader 0.20.1 (MIT OR Apache-2.0, Bevy contributors)
 

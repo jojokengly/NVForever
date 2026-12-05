@@ -31,9 +31,9 @@ use bevy::prelude::*;
 use bevy::render::render_asset::RenderAssets;
 use bevy::render::render_resource::binding_types::{texture_depth_2d, texture_depth_2d_multisampled, uniform_buffer_sized};
 use bevy::render::render_resource::{
-    BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, Buffer, BufferInitDescriptor, BufferUsages, CachedRenderPipelineId,
+    BindGroup, BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, Buffer, BufferId, BufferInitDescriptor, BufferUsages, CachedRenderPipelineId,
     ColorTargetState, ColorWrites, Extent3d, FragmentState, Operations, PipelineCache, RenderPassColorAttachment, RenderPassDescriptor,
-    RenderPipelineDescriptor, ShaderStages, TextureDimension, TextureFormat, TextureUsages,
+    RenderPipelineDescriptor, ShaderStages, TextureDimension, TextureFormat, TextureUsages, TextureViewId,
 };
 use bevy::render::renderer::{RenderContext, RenderDevice, ViewQuery};
 use bevy::render::texture::GpuImage;
@@ -318,6 +318,10 @@ struct MaskPipelines {
     /// change. A new buffer every frame was GPU memory made and freed every frame, one of
     /// the per-frame allocations behind the night stalls (#897).
     params: Option<([f32; 4], Buffer)>,
+    /// 2-slot ping-pong cache for the depth-prepass bind group (cleared on size/mode/buffer change).
+    bg_scope: Option<(bool, Extent3d, BufferId)>,
+    bind_groups: [Option<(TextureViewId, BindGroup)>; 2],
+    next_bg: usize,
 }
 
 fn init_mask_pipelines(mut commands: Commands, assets: Res<AssetServer>, fullscreen: Res<FullscreenShader>) {
@@ -338,7 +342,15 @@ fn init_mask_pipelines(mut commands: Commands, assets: Res<AssetServer>, fullscr
         }),
         ..default()
     };
-    commands.insert_resource(MaskPipelines { layouts: [layout(false), layout(true)], base, ids: HashMap::default(), params: None });
+    commands.insert_resource(MaskPipelines {
+        layouts: [layout(false), layout(true)],
+        base,
+        ids: HashMap::default(),
+        params: None,
+        bg_scope: None,
+        bind_groups: [None, None],
+        next_bg: 0,
+    });
 }
 
 /// Draw the metering mask: per mask pixel the share of the world (not the sky dome) in
@@ -379,9 +391,39 @@ fn mask_pass(
         let buffer = device.create_buffer_with_data(&BufferInitDescriptor { label: Some("eye_mask_params"), contents: &bytes, usage: BufferUsages::UNIFORM });
         pipelines.params = Some((params, buffer));
     }
+    let pipelines = &mut *pipelines;
     let Some((_, buffer)) = pipelines.params.as_ref() else { return };
-    let layout = cache.get_bind_group_layout(&pipelines.layouts[multi as usize]);
-    let bg = device.create_bind_group("eye_mask", &layout, &BindGroupEntries::sequential((depth, buffer.as_entire_binding())));
+    let scope = (multi, prepass.size, buffer.id());
+    let depth_id = depth.id();
+    if pipelines.bg_scope != Some(scope) {
+        pipelines.bg_scope = Some(scope);
+        pipelines.bind_groups = [None, None];
+        pipelines.next_bg = 0;
+    }
+    let existing_slot = pipelines
+        .bind_groups
+        .iter()
+        .position(|slot| slot.as_ref().is_some_and(|(id, _)| *id == depth_id));
+    let bg_slot = match existing_slot {
+        Some(idx) => idx,
+        None => {
+            let empty_slot = pipelines.bind_groups.iter().position(Option::is_none);
+            let idx = match empty_slot {
+                Some(i) => i,
+                None => {
+                    let i = pipelines.next_bg;
+                    pipelines.next_bg = (i + 1) & 1;
+                    i
+                }
+            };
+            let layout = cache.get_bind_group_layout(&pipelines.layouts[multi as usize]);
+            let (_, buffer) = pipelines.params.as_ref().unwrap();
+            let bg = device.create_bind_group("eye_mask", &layout, &BindGroupEntries::sequential((depth, buffer.as_entire_binding())));
+            pipelines.bind_groups[idx] = Some((depth_id, bg));
+            idx
+        }
+    };
+    let (_, ref bg) = pipelines.bind_groups[bg_slot].as_ref().unwrap();
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
     let span = bevy::render::diagnostic::RecordDiagnostics::time_span(&diagnostics, ctx.command_encoder(), "nvf_eye_mask");
@@ -395,7 +437,7 @@ fn mask_pass(
             multiview_mask: None,
         });
         pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &bg, &[]);
+        pass.set_bind_group(0, bg, &[]);
         pass.draw(0..3, 0..1);
     }
     span.end(ctx.command_encoder());

@@ -61,10 +61,10 @@ use bevy::render::mesh::RenderMesh;
 use bevy::render::render_asset::RenderAssets;
 use bevy::render::render_resource::binding_types::{sampler, texture_2d};
 use bevy::render::render_resource::{
-    BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, CachedRenderPipelineId, ColorTargetState, ColorWrites, Extent3d, FilterMode,
+    BindGroup, BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, CachedRenderPipelineId, ColorTargetState, ColorWrites, Extent3d, FilterMode,
     FragmentState, Operations, PipelineCache, RenderPassColorAttachment, RenderPassDescriptor, RenderPipelineDescriptor, Sampler, SamplerBindingType,
     SamplerDescriptor, ShaderStages, TextureDataOrder, TextureDescriptor, TextureDimension, TextureFormat, TextureSampleType, TextureUsages, TextureView,
-    TextureViewDescriptor,
+    TextureViewDescriptor, TextureViewId,
 };
 use bevy::render::renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery};
 use bevy::render::texture::GpuImage;
@@ -389,6 +389,10 @@ struct ScopeCompositePipelines {
     black: TextureView,
     base: RenderPipelineDescriptor,
     by_format: HashMap<TextureFormat, CachedRenderPipelineId>,
+    /// 2-slot ping-pong bind group cache for `ViewTarget::post_process_write` source alternation.
+    bg_scope: Option<(TextureViewId, TextureViewId, TextureViewId)>,
+    bind_groups: [Option<(TextureViewId, BindGroup)>; 2],
+    next_bg: usize,
 }
 
 /// Pipeline specialized for the main camera's target format.
@@ -430,7 +434,17 @@ fn init_scope_composite(mut commands: Commands, device: Res<RenderDevice>, queue
         fragment: Some(FragmentState { shader: assets.load("embedded://nvforever/scope_composite.wesl"), ..default() }),
         ..default()
     };
-    commands.insert_resource(ScopeCompositePipelines { layout, sampler, white, black, base, by_format: HashMap::default() });
+    commands.insert_resource(ScopeCompositePipelines {
+        layout,
+        sampler,
+        white,
+        black,
+        base,
+        by_format: HashMap::default(),
+        bg_scope: None,
+        bind_groups: [None, None],
+        next_bg: 0,
+    });
 }
 
 type ScopeCompositeViews<'w, 's> = Query<'w, 's, (Entity, &'static ExtractedView), (With<ImageSpaceGrade>, Without<LensGrade>)>;
@@ -459,7 +473,7 @@ fn scope_composite_pass(
     view: ViewQuery<(&ViewTarget, &ScopeCompositePipelineId)>,
     targets: Res<ScopeCompositeTargets>,
     gpu_images: Res<RenderAssets<GpuImage>>,
-    pipelines: Res<ScopeCompositePipelines>,
+    mut pipelines: ResMut<ScopeCompositePipelines>,
     cache: Res<PipelineCache>,
     device: Res<RenderDevice>,
     mut ctx: RenderContext,
@@ -471,15 +485,44 @@ fn scope_composite_pass(
     }
     let Some(pipeline) = cache.get_render_pipeline(pid.0) else { return };
     let Some(over) = gpu_images.get(over_id) else { return };
+    let post = target.post_process_write();
+    let pipelines = &mut *pipelines;
     let mul = targets.multiply.and_then(|id| gpu_images.get(id)).map_or(&pipelines.white, |g| &g.texture_view);
     let add = targets.add.and_then(|id| gpu_images.get(id)).map_or(&pipelines.black, |g| &g.texture_view);
-    let layout = cache.get_bind_group_layout(&pipelines.layout);
-    let post = target.post_process_write();
-    let bind_group = device.create_bind_group(
-        "scope_composite_bind_group",
-        &layout,
-        &BindGroupEntries::sequential((post.source, &pipelines.sampler, &over.texture_view, mul, add)),
-    );
+    let scope = (over.texture_view.id(), mul.id(), add.id());
+    if pipelines.bg_scope != Some(scope) {
+        pipelines.bg_scope = Some(scope);
+        pipelines.bind_groups = [None, None];
+        pipelines.next_bg = 0;
+    }
+    let source_id = post.source.id();
+    let bg_slot = match pipelines
+        .bind_groups
+        .iter()
+        .position(|slot| slot.as_ref().is_some_and(|(id, _)| *id == source_id))
+    {
+        Some(idx) => idx,
+        None => {
+            let idx = pipelines
+                .bind_groups
+                .iter()
+                .position(Option::is_none)
+                .unwrap_or_else(|| {
+                    let i = pipelines.next_bg;
+                    pipelines.next_bg = (i + 1) & 1;
+                    i
+                });
+            let layout = cache.get_bind_group_layout(&pipelines.layout);
+            let bg = device.create_bind_group(
+                "scope_composite_bind_group",
+                &layout,
+                &BindGroupEntries::sequential((post.source, &pipelines.sampler, &over.texture_view, mul, add)),
+            );
+            pipelines.bind_groups[idx] = Some((source_id, bg));
+            idx
+        }
+    };
+    let (_, ref bind_group) = pipelines.bind_groups[bg_slot].as_ref().unwrap();
     let mut pass = ctx.command_encoder().begin_render_pass(&RenderPassDescriptor {
         label: Some("scope_composite_pass"),
         color_attachments: &[Some(RenderPassColorAttachment { view: post.destination, depth_slice: None, resolve_target: None, ops: Operations::default() })],
@@ -489,7 +532,7 @@ fn scope_composite_pass(
         multiview_mask: None,
     });
     pass.set_pipeline(pipeline);
-    pass.set_bind_group(0, &bind_group, &[]);
+    pass.set_bind_group(0, bind_group, &[]);
     pass.draw(0..3, 0..1);
 }
 
