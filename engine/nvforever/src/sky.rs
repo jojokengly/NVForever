@@ -691,6 +691,11 @@ pub struct SkyState {
     placed: bool,
     /// Last sampled worldspace and exterior cell [design, #2531; `Self::place_outdoors`].
     region_cell: Option<(u32, (i32, i32))>,
+    /// Last placed exterior `(world, region_form_id)` (`None` for climate), retained
+    /// across interior visits so returning to the same exterior region preserves an
+    /// in-progress weather fade instead of snapping it to 1.0 [hypothesis:
+    /// `docs/handoff/observer-checks/5483-climate-control-weather.md`; design: #5483].
+    last_exterior: Option<(u32, Option<u32>)>,
     /// The game clock has moved the sky (fades take game time; without a clock a change
     /// is at once).
     pub(crate) clock_seen: bool,
@@ -955,6 +960,7 @@ impl SkyState {
             source: None,
             placed: false,
             region_cell: None,
+            last_exterior: None,
             clock_seen: false,
             sun_hour: None,
             smooth_fade: false,
@@ -1015,6 +1021,7 @@ impl SkyState {
     /// `worldspace::carry_climate_sky`].
     pub(crate) fn carry_region_placement(&mut self, from: &Self) {
         self.region_cell = from.region_cell;
+        self.last_exterior = from.last_exterior;
         self.source = from.source.and_then(|i| self.regions.iter().position(|r| r.region.form_id == from.regions[i].region.form_id));
         self.placed = from.placed;
         if self.region_cell.is_some() {
@@ -1099,19 +1106,29 @@ impl SkyState {
 
     /// Sample the outline on exterior cell entry, holding the result within that cell
     /// [observed: captures run15b_w and run15b_w2, 2026-11-15; world.md §6, #2531].
-    /// A fresh or invalidated placement snaps; walking across a cell border fades
-    /// [observed: same captures, script MoveTo versus walking; hypothesis: other Travel].
+    /// A fresh or invalidated placement into a new region or worldspace snaps; walking
+    /// across a cell border fades [observed: same captures, script MoveTo versus walking;
+    /// hypothesis: other Travel]. Returning from an interior to the same exterior region
+    /// and worldspace preserves any in-progress fade rather than snapping it to 1.0
+    /// [hypothesis: `docs/handoff/observer-checks/5483-climate-control-weather.md`;
+    /// design: #5483].
     fn place_outdoors(&mut self, regions: &[RegionWeather], world: u32, x: f32, y: f32) {
         let cell = (world, fnv_world::cell_of(x, y));
         if self.region_cell == Some(cell) {
             return;
         }
-        let instant = self.region_cell.is_none_or(|(previous_world, _)| previous_world != world);
-        self.region_cell = Some(cell);
         let inside = fnv_world::sky::region_at(regions, world, x, y)
             .map(|r| r.form_id)
             .filter(|f| self.regions.iter().any(|r| r.region.form_id == *f));
         let now = self.source.map(|i| self.regions[i].region.form_id);
+        let same_exterior_region = self.placed
+            && self.region_cell.is_none()
+            && self.last_exterior == Some((world, inside))
+            && inside == now;
+        let instant = !same_exterior_region
+            && self.region_cell.is_none_or(|(previous_world, _)| previous_world != world);
+        self.region_cell = Some(cell);
+        self.last_exterior = Some((world, inside));
         if instant || !self.placed || inside != now {
             self.place(Some(inside), instant);
         }
@@ -1350,14 +1367,30 @@ impl SkyState {
 
     /// `--play`: the sky shows the game's time of day (GameHour, which the simulation
     /// advances at TimeScale). Steps of half a game minute, so the weather is not
-    /// re-evaluated every frame.
+    /// re-evaluated every frame. Whole-day forward jumps (including exact 24h waits where
+    /// `GameHour` repeats) and forward jumps >= 12h advance active fades (including
+    /// script-held `SetWeather` transitions) and update `days_passed` so climate
+    /// volatility rolls still run [hypothesis:
+    /// `docs/handoff/observer-checks/5483-climate-control-weather.md`; design: #5483].
     pub fn follow_game_clock(&mut self, hour: f32, days_passed: f32) {
+        let was_clock_seen = self.clock_seen;
         self.clock_seen = true;
+        let day = days_passed.floor();
+        if !was_clock_seen {
+            self.days_passed = day;
+        }
+        let h_now = hour.rem_euclid(24.0);
         let ahead = (hour - self.hour).rem_euclid(24.0);
+        let total_forward = if was_clock_seen {
+            (day - self.days_passed) * 24.0 + (h_now - self.hour)
+        } else {
+            ahead
+        };
+        let same_window = ahead < 1.0 / 120.0 && (-1e-4..1.0 / 120.0).contains(&total_forward);
         // While the volume is drawn an ongoing fade also moves between the steps, by the
         // interval since the last clock reading, so the cloud field and its cached sunlight
         // move together.
-        if ahead < 1.0 / 120.0 {
+        if same_window {
             let give = (ahead - self.clock_ahead).min(ahead - self.fade_given);
             if self.smooth_fade && give > 0.0 {
                 self.fade_given += give;
@@ -1365,18 +1398,23 @@ impl SkyState {
             }
             self.clock_ahead = ahead;
         }
-        if (1.0 / 120.0..12.0).contains(&ahead) {
-            self.days_passed = days_passed.floor();
-            self.advance_fade((ahead - self.fade_given).max(0.0));
+        if !same_window && (1.0 / 120.0..12.0).contains(&total_forward) {
+            self.days_passed = day;
+            self.advance_fade((total_forward - self.fade_given).max(0.0));
             self.set_hour(hour, false);
-        } else if ahead >= 12.0 {
-            // The game's clock was set back (or far on): a jump, not time passing.
-            self.days_passed = days_passed.floor();
+        } else if !same_window && (total_forward >= 12.0 || ahead >= 12.0 || total_forward < -1e-4) {
+            // The game's clock was set back or jumped far on (>= 12h or exact 24h+):
+            // advance unfinished fades on forward jumps so script-held SetWeather fades
+            // do not stall when follow_climate(true) returns early [design, #5483].
+            self.days_passed = day;
+            if total_forward > 0.0 {
+                self.advance_fade((total_forward - self.fade_given).max(0.0));
+            }
             self.set_hour(hour, true);
         }
         // Between the steps the sun light still moves with the clock (`sun_hour`).
         let ahead = (hour - self.hour).rem_euclid(24.0);
-        self.sun_hour = (ahead < 1.0 / 120.0).then_some(hour.rem_euclid(24.0));
+        self.sun_hour = (ahead < 1.0 / 120.0).then_some(h_now);
     }
 
     /// The hour the sun light's direction is taken from: the game clock's own between the
@@ -1932,11 +1970,14 @@ impl SkyState {
 }
 
 /// Sample weather regions at cell entry or placement, using the camera point
-/// [design: `SkyState::place_outdoors`, #2531]. Indoors keep the list [hypothesis].
+/// [design: `SkyState::place_outdoors`, #2531]. Indoors (checked via [`indoors`] so
+/// interior cells without XCLL/template lighting do not sample exterior regions with
+/// interior coordinates [design, #5483]) keep the list [hypothesis].
 pub fn weather_region(
     world: Res<WorldData>,
     cam: Query<&Transform, With<FlyCam>>,
     mut sky: ResMut<SkyState>,
+    streamer: Option<Res<crate::world::Streamer>>,
     start_sky: Option<Res<crate::pilot::batch::StartSky>>,
 ) {
     // A reused worker has restored the destination sky while the old world is
@@ -1945,7 +1986,7 @@ pub fn weather_region(
         return;
     }
     let Ok(t) = cam.single() else { return };
-    if sky.interior.is_some() {
+    if indoors(streamer.as_deref(), Some(&sky)) {
         if !sky.placed {
             sky.place(None, true);
         }
@@ -3725,6 +3766,7 @@ mod tests {
             source: None,
             placed: false,
             region_cell: None,
+            last_exterior: None,
             clock_seen: false,
             sun_hour: None,
             smooth_fade: false,
@@ -3803,6 +3845,7 @@ mod tests {
             source: None,
             placed: false,
             region_cell: None,
+            last_exterior: None,
             clock_seen: false,
             sun_hour: None,
             smooth_fade: false,

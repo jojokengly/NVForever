@@ -387,3 +387,196 @@ fn classification_bridge_uses_the_same_report_before_clock_cadence() {
     a.update();
     assert_eq!(classes(&mut a.world_mut().non_send_mut::<Session>().0), [0.0, 0.75, 0.0]);
 }
+
+/// Helper: exterior sky in world 11 with a climate weather (`LISTED`) and a region
+/// (`TestRegion` over `[100..200, 100..200]`) whose single weather is `REGION_W`.
+fn interior_continuity_fixture() -> (SkyState, Vec<RegionWeather>) {
+    const LISTED: u32 = 0x910;
+    const REGION_W: u32 = 0x911;
+    let mut s = sky();
+    s.days_passed = 25.0;
+    s.clock_seen = true;
+    s.weather = Weather { form_id: LISTED, edid: Some("Clear".into()), ..Default::default() };
+    s.pick = LISTED;
+    s.choices = vec![Choice { weather: s.weather.clone(), chance: 100, global: None }];
+    let region = RegionWeather {
+        form_id: 0x33,
+        edid: Some("TestRegion".into()),
+        world: Some(11),
+        areas: vec![vec![[100.0, 100.0], [200.0, 100.0], [200.0, 200.0], [100.0, 200.0]]],
+        flags: fnv_world::sky::REGION_WEATHER_OVERRIDE,
+        ..Default::default()
+    };
+    s.regions = vec![RegionList {
+        region: region.clone(),
+        choices: vec![Choice {
+            weather: Weather { form_id: REGION_W, edid: Some("Dust".into()), ..Default::default() },
+            chance: 100,
+            global: None,
+        }],
+    }];
+    (s, vec![region])
+}
+
+#[test]
+fn interior_exit_to_same_exterior_region_preserves_active_fade_and_outgoing() {
+    let (mut s, regions) = interior_continuity_fixture();
+    // Start settled outside the region (climate weather 0x910), then walk into TestRegion
+    // (different cell) to start a natural fade to 0x911.
+    s.place_outdoors(&regions, 11, 4200.0, 150.0);
+    assert_eq!((s.weather.form_id, s.fade), (0x910, 1.0));
+    s.place_outdoors(&regions, 11, 150.0, 150.0);
+    assert_eq!((s.weather.form_id, s.fade), (0x911, 0.0));
+    assert_eq!(s.prev.as_ref().map(|w| w.form_id), Some(0x910));
+
+    // Advance outdoors to 25%, enter interior, advance indoors to 75%.
+    s.follow_game_clock(12.0625, 25.0);
+    assert!((s.fade - 0.25).abs() < 1e-5, "fade={}", s.fade);
+    s.set_interior(Some(Default::default()));
+    s.follow_game_clock(12.1875, 25.0);
+    assert!((s.fade - 0.75).abs() < 1e-5, "indoors fade={}", s.fade);
+    assert_eq!(s.prev.as_ref().map(|w| w.form_id), Some(0x910));
+
+    // Exit back to the SAME exterior region & worldspace: must NOT snap fade to 1.0.
+    s.set_interior(None);
+    s.place_outdoors(&regions, 11, 150.0, 150.0);
+    assert!((s.fade - 0.75).abs() < 1e-5, "same-region exit snapped fade: {}", s.fade);
+    assert_eq!(s.prev.as_ref().map(|w| w.form_id), Some(0x910));
+    assert_eq!(s.weather.form_id, 0x911);
+}
+
+#[test]
+fn interior_exit_to_different_region_or_worldspace_still_snaps() {
+    // Exit into a DIFFERENT region in the same worldspace snaps.
+    let (mut s, regions) = interior_continuity_fixture();
+    s.place_outdoors(&regions, 11, 4200.0, 150.0);
+    s.place_outdoors(&regions, 11, 150.0, 150.0);
+    s.follow_game_clock(12.0625, 25.0);
+    assert!((s.fade - 0.25).abs() < 1e-5);
+    s.set_interior(Some(Default::default()));
+    s.set_interior(None);
+    s.place_outdoors(&regions, 11, 4200.0, 150.0);
+    assert_eq!((s.weather.form_id, s.fade), (0x910, 1.0));
+    assert!(s.prev.is_none());
+
+    // Exit into a DIFFERENT worldspace snaps.
+    let (mut s, regions) = interior_continuity_fixture();
+    s.place_outdoors(&regions, 11, 4200.0, 150.0);
+    s.place_outdoors(&regions, 11, 150.0, 150.0);
+    s.follow_game_clock(12.0625, 25.0);
+    s.set_interior(Some(Default::default()));
+    s.set_interior(None);
+    s.place_outdoors(&regions, 22, 150.0, 150.0);
+    assert_eq!((s.weather.form_id, s.fade), (0x910, 1.0));
+    assert!(s.prev.is_none());
+}
+
+#[test]
+fn exact_24h_forward_clock_jump_advances_fade_and_rolls_climate() {
+    let (mut s, regions) = interior_continuity_fixture();
+    s.climate.volatility = 255;
+    s.place_outdoors(&regions, 11, 4200.0, 150.0);
+    s.place_outdoors(&regions, 11, 150.0, 150.0);
+    s.follow_game_clock(12.0625, 25.0);
+    assert!((s.fade - 0.25).abs() < 1e-5);
+    let rolls_before = s.rolls;
+
+    // Exact 24h forward jump: identical GameHour (12.0625), GameDaysPassed 25 -> 26.
+    s.follow_game_clock(12.0625, 26.0);
+    assert_eq!(s.days_passed, 26.0);
+    assert_eq!(s.fade, 1.0, "24h jump must finish active fade");
+    assert!(s.prev.is_none());
+    assert!(s.rolls > rolls_before, "24h jump must run climate volatility rolls");
+}
+
+#[test]
+fn fifteen_hour_jump_during_script_held_set_weather_finishes_fade() {
+    let mut s = transition();
+    s.days_passed = 25.0;
+    s.hour = 2.0;
+    s.clock_seen = true;
+    s.follow_game_clock(2.0625, 25.0);
+    assert!((s.fade - 0.25).abs() < 1e-5);
+    assert!(s.script.is_some_and(|sw| sw.hold));
+
+    // +15h jump on the same day while script weather is held.
+    s.follow_game_clock(17.0625, 25.0);
+    assert_eq!(s.fade, 1.0, "15h jump during held SetWeather must finish fade");
+    assert!(s.prev.is_none());
+    assert_eq!(s.weather.form_id, DESTINATION);
+    assert!(s.script.is_some_and(|sw| sw.hold));
+}
+
+#[test]
+fn report_script_weather_syncs_outgoing_with_sky_prev_across_three_way_fade() {
+    const WEATHER_A: u32 = 0x920;
+    const WEATHER_B: u32 = 0x921;
+    const WEATHER_C: u32 = 0x922;
+    let f = fixture();
+    let mut g = game(&f);
+    let mut s = sky();
+    s.weather = Weather { form_id: WEATHER_A, ..Default::default() };
+    report(&mut g, &s);
+    assert_eq!(g.weather.outgoing, None);
+
+    // A -> B fade, advance to 25% (< 0.5).
+    s.script_weather(Weather { form_id: WEATHER_B, trans_delta: Some(255), ..Default::default() }, [None; 6], false, true);
+    s.advance_fade(0.0625);
+    assert!((s.fade - 0.25).abs() < 1e-5);
+    report(&mut g, &s);
+    assert_eq!(g.weather.outgoing, Some(FormId(WEATHER_A)));
+
+    // Switch to C while fade < 0.5: SkyState::fade_to keeps A as prev, so GetOutgoingWeather
+    // must report A rather than B.
+    s.script_weather(Weather { form_id: WEATHER_C, trans_delta: Some(255), ..Default::default() }, [None; 6], false, true);
+    assert_eq!(s.prev.as_ref().map(|w| w.form_id), Some(WEATHER_A));
+    report(&mut g, &s);
+    assert_eq!(g.weather.shown, Some(FormId(WEATHER_C)));
+    assert_eq!(g.weather.outgoing, Some(FormId(WEATHER_A)));
+    assert_eq!(query(&mut g, "SetFunctionValue (GetOutgoingWeather)"), XVal::Ref(WEATHER_A));
+
+    // Once C settles, last outgoing (A) remains available.
+    s.advance_fade(1.0);
+    assert!(s.prev.is_none());
+    report(&mut g, &s);
+    assert_eq!(query(&mut g, "SetFunctionValue (GetOutgoingWeather)"), XVal::Ref(WEATHER_A));
+}
+
+#[test]
+fn weather_region_skips_place_outdoors_for_interior_without_xcll_lighting() {
+    use bevy::ecs::system::RunSystemOnce;
+
+    let f = fixture();
+    let (mut s, regions) = interior_continuity_fixture();
+    let regions: &'static [RegionWeather] = Box::leak(regions.into_boxed_slice());
+    s.place_outdoors(regions, 11, 4200.0, 150.0);
+    assert_eq!(s.weather.form_id, 0x910);
+    // Simulate entering an interior cell that has NO XCLL/template lighting:
+    // Streamer::interior is Some(cell), while SkyState::interior is None.
+    s.set_interior(None);
+    assert!(s.interior.is_none());
+    assert!(s.region_cell.is_none());
+
+    let world = crate::world::WorldData {
+        lo: f.lo,
+        schema: f.schema,
+        index: Box::leak(Box::new(fnv_world::WorldIndex::build(f.lo, f.schema))),
+        world: 11,
+        persistent_by_grid: HashMap::new(),
+        imposters: Box::leak(Box::new(fnv_world::imposter::ImposterRegions::build(f.lo, f.schema))),
+        weather_regions: regions,
+        dropped_plugins: Vec::new(),
+    };
+    let mut a = App::new();
+    a.insert_resource(world)
+        .insert_resource(s)
+        .insert_resource(cartographer_live_tests::test_streamer(Some(0x103DF9)));
+    // Put camera at (150, 150) — inside TestRegion's exterior polygon!
+    let pos = crate::world::game_to_bevy().transform_point(Vec3::new(150.0, 150.0, 0.0));
+    a.world_mut().spawn((Transform::from_translation(pos), FlyCam { yaw: 0.0, pitch: 0.0, speed: 0.0 }));
+    a.world_mut().run_system_once(weather_region).unwrap();
+
+    let after = a.world().resource::<SkyState>();
+    assert!(after.region_cell.is_none(), "interior without XCLL must not sample exterior regions");
+    assert_eq!(after.weather.form_id, 0x910, "weather must stay untouched indoors");
+}
