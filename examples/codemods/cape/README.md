@@ -40,11 +40,15 @@ cargo nextest run -p fnv-codemod --run-ignored all -E 'test(visual_tests::)'
 
 ## Authored cape smoke fixture
 
-[cape.nif](cape.nif) is a procedural, skinned ribbon with four extra bones
-attached to the actor's spine. Its root holds the stiffness, damping and
-gravity values. Regenerate it with python examples/codemods/cape/make_fixture.py.
-The generator also stages a small armor plugin and the NIF in a fresh test home.
-It writes only to that home.
+[cape.nif](cape.nif) is a procedural, UV-mapped, double-sided skinned cape
+(`BSShaderPPLightingProperty` + `BSShaderTextureSet` + `NiStencilProperty`)
+with four extra bones (`Cape1`–`Cape4`) draped behind `Bip01 Spine2`, paired
+with the 512×512 Royal Crimson & Gold Mojave-emblem texture
+[cape_crimson_gold.dds](cape_crimson_gold.dds). Its root holds the stiffness,
+damping and gravity values. Regenerate both files with
+`python examples/codemods/cape/make_fixture.py`. The generator also stages a
+small armor plugin, the NIF, and its DDS texture in a fresh test home. It
+writes only to that home.
 
 Build NVForever with cargo quick --features dev-aids and build the cape
 component in place using the steps above. Stage a new home with

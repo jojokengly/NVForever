@@ -29,10 +29,12 @@ class CodeModCape(unittest.TestCase):
 
     def test_authored_fixture_is_reproducible_and_stages_in_an_empty_home(self):
         self.assertEqual((EXAMPLE / "cape.nif").read_bytes(), fixture.cape_nif())
+        self.assertEqual((EXAMPLE / "cape_crimson_gold.dds").read_bytes(), fixture.cape_dds())
         with tempfile.TemporaryDirectory() as folder:
             home = Path(folder) / "cape home"
             fixture.stage(home)
             self.assertEqual((home / "mods/meshes" / fixture.MODEL).read_bytes(), fixture.cape_nif())
+            self.assertEqual((home / "mods/textures" / fixture.TEXTURE).read_bytes(), fixture.cape_dds())
             self.assertEqual((home / "mods" / fixture.PLUGIN).read_bytes(), fixture.cape_plugin())
             with self.assertRaises(FileExistsError):
                 fixture.stage(home)
@@ -54,6 +56,7 @@ class CodeModCape(unittest.TestCase):
                 "home = Path(os.environ['NVFOREVER_HOME'])\n"
                 "assert (home/'mods/NVFCapeSmoke.esp').is_file()\n"
                 "assert (home/'mods/meshes/nvf_smoke/cape.nif').is_file()\n"
+                "assert (home/'mods/textures/nvf_smoke/cape_crimson_gold.dds').is_file()\n"
                 "assert 'NVFCapeSmoke.esp' in args\n"
                 "assert 'player.equipitem 01000800' in os.environ['NVF_PLAY_TEST_CONSOLE']\n"
                 "assert os.environ['NVF_PLAY_TEST_CODEMOD_CAPE'] == '1'\n",
