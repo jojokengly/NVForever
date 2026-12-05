@@ -70,6 +70,9 @@ pub(crate) enum UpscaleSettings {
     /// DLSS at a quality (`dlss::dlss_pass`).
     Dlss(UpscaleQuality),
     Sgsr2(UpscaleQuality),
+    /// A plain render scale at the size it is asked to cost (`scale.rs`): no temporal
+    /// upscaler, so its choice is `Off`.
+    Scale(UVec2),
 }
 
 impl Default for UpscaleSettings {
@@ -85,6 +88,7 @@ impl UpscaleSettings {
             Self::Fsr(fsr) => UpscalerChoice::Fsr(fsr.quality),
             Self::Dlss(quality) => UpscalerChoice::Dlss(quality),
             Self::Sgsr2(quality) => UpscalerChoice::Sgsr2(quality),
+            Self::Scale(_) => UpscalerChoice::Off,
         }
     }
 
@@ -174,6 +178,7 @@ pub(crate) fn policy(
         UpscaleSettings::Fsr(fsr) => crate::fsr::policy(fsr.quality, output, limits),
         UpscaleSettings::Dlss(quality) => crate::dlss::sizing::policy(quality, output, dlss_optimal(quality)),
         UpscaleSettings::Sgsr2(quality) => super::sgsr2::policy(quality, output, limits),
+        UpscaleSettings::Scale(asked) => super::scale::policy(asked, output, limits),
     }
 }
 
@@ -181,6 +186,13 @@ pub(crate) fn policy(
 /// render pixels and AMD's sign; Bevy's `TemporalJitter` takes the opposite sign).
 pub(crate) fn jitter_offset(frame: u32, phases: i32) -> Vec2 {
     Vec2::from_array(wgpu_ffx::get_jitter_offset((frame % i32::MAX as u32) as i32, phases))
+}
+
+/// The camera's `TemporalJitter` offset for `frame`: [`jitter_offset`] with Bevy's sign, or none
+/// for a policy of one phase or fewer (the render scale, `scale.rs`, which has no history to
+/// resolve a jitter: AMD's sequence at one phase is not zero, so it would shake the picture).
+pub(crate) fn camera_jitter(frame: u32, phases: i32) -> Vec2 {
+    if phases <= 1 { Vec2::ZERO } else { -jitter_offset(frame, phases) }
 }
 
 /// The upscaler a camera's components ask for. Graphics settings install the component
@@ -197,7 +209,7 @@ pub(crate) fn camera_settings(fsr: Option<&FsrUpscaling>, dlss: Option<&DlssUpsc
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn extract(
     mut commands: Commands,
-    cameras: Extract<Query<(RenderEntity, &Camera, &Projection, &GlobalTransform, Option<&FsrUpscaling>, Option<&DlssUpscaling>, Option<&Sgsr2Upscaling>)>>,
+    cameras: Extract<Query<(RenderEntity, &Camera, &Projection, &GlobalTransform, Option<&FsrUpscaling>, Option<&DlssUpscaling>, Option<&Sgsr2Upscaling>, Option<&super::scale::RenderScale>)>>,
     existing: Query<Entity, With<UpscaleCamera>>,
     frame: Extract<Res<FrameCount>>,
     time: Extract<Res<Time<Real>>>,
@@ -207,8 +219,10 @@ pub(crate) fn extract(
     pipboy_screen: Extract<Option<Res<nvf_play::pipboy::PipBoyScreen>>>,
 ) {
     let mut active = Vec::new();
-    for (entity, camera, projection, transform, fsr, dlss, sgsr2) in &cameras {
-        let (Some(settings), Projection::Perspective(projection)) = (camera_settings(fsr, dlss, sgsr2, support.0), projection) else { continue };
+    for (entity, camera, projection, transform, fsr, dlss, sgsr2, scale) in &cameras {
+        // A temporal upscaler wins over a render scale: it already draws below the window's size.
+        let settings = camera_settings(fsr, dlss, sgsr2, support.0).or(scale.map(|s| UpscaleSettings::Scale(s.0)));
+        let (Some(settings), Projection::Perspective(projection)) = (settings, projection) else { continue };
         if !camera.is_active || camera.physical_viewport_size().is_none_or(|s| s.x < 32 || s.y < 32) {
             continue;
         }
@@ -401,10 +415,10 @@ pub(crate) fn prepare(
         match camera.settings {
             UpscaleSettings::Dlss(_) => usages.0 |= crate::dlss::main_texture_usages(),
             UpscaleSettings::Sgsr2(_) => usages.0 |= wgpu::TextureUsages::STORAGE_BINDING,
-            UpscaleSettings::Fsr(_) => {}
+            UpscaleSettings::Fsr(_) | UpscaleSettings::Scale(_) => {}
         }
         // Bevy applies its projection jitter with the opposite displacement sign.
-        jitter.offset = -jitter_offset(camera.frame, policy.jitter_phases);
+        jitter.offset = camera_jitter(camera.frame, policy.jitter_phases);
         // MetalFX's spatial scaler has no history to
         // undo a jitter with; it gets the unjittered frame.
         #[cfg(target_os = "macos")]
