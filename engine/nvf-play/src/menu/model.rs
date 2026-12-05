@@ -1040,6 +1040,8 @@ pub struct MenuModel {
     pub title: String,
     /// The last command's result or error, shown in the menu.
     pub status: Option<String>,
+    /// The respawn subtitle resolved when an ordinary container opens.
+    pub(super) respawn_warning: Option<String>,
     /// References created by drops (the simulation has them; nothing renders them yet).
     pub dropped: Vec<FormId>,
     /// The barter menu's trade.
@@ -1435,6 +1437,7 @@ impl MenuModel {
             encumbrance: Err(String::new()),
             title,
             status: None,
+            respawn_warning: None,
             dropped: Vec::new(),
             trade: None,
             quantity: None,
