@@ -295,6 +295,7 @@ pub mod use_weapon;
 pub mod weapon_poison;
 pub mod vats;
 pub mod voice;
+pub mod drivables_rides;
 pub mod weather;
 pub mod zones;
 

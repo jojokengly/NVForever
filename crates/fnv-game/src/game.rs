@@ -2331,6 +2331,7 @@ pub struct Game<'a> {
     pub cfg: GameConfig,
     pub quests: BTreeMap<FormId, QuestState>,
     pub instances: BTreeMap<InstKey, Instance>,
+    pub drivables_rides: crate::drivables_rides::DrivablesRides,
     pub extra: ExtraState,
     damage_stage_state: std::sync::Mutex<DamageStageEpoch>,
     pub player: PlayerState,
@@ -3369,6 +3370,7 @@ pub struct Session {
     jip_kept: crate::jip_events::JipKept,
     /// The dialogue records scripts changed (`crate::dialogue_edits`).
     dialogue_edits: crate::dialogue_edits::DialogueEdits,
+    drivables_rides: crate::drivables_rides::DrivablesRides,
     /// SUP's last save and load (`crate::nvse_sup4`).
     save_files: crate::nvse_sup4::SaveFiles,
     /// SUP's CallFunctionNextFrame calls with removeOnLoad 0 (`crate::delayed`).
@@ -3723,6 +3725,7 @@ impl<'a> Game<'a> {
             instances: BTreeMap::new(),
             extra: ExtraState::default(),
             damage_stage_state: std::sync::Mutex::default(),
+            drivables_rides: Default::default(),
             player: PlayerState::default(),
             coop: Vec::new(),
             coop_actors: BTreeMap::new(),
@@ -5566,8 +5569,8 @@ impl<'a> Game<'a> {
             .handlers
             .iter()
             .filter(|h| !h.alt)
-            // The Drivables author guide requires handlers to register again on load.
-            .filter(|h| !matches!(h.event.as_str(), "drv:onmount" | "drv:ondismount" | "drv:onvehiclewrecked"))
+            // Drivables flushes its event handlers on load (author guide, Events).
+            .filter(|h| !h.event.starts_with("drv:on"))
             .filter(|h| self.session_function(&h.func))
             .filter(|h| h.filters.iter().all(|(_, v)| !matches!(v, fnv_script::vm::XVal::Array(_))))
             .cloned()
@@ -5587,6 +5590,7 @@ impl<'a> Game<'a> {
         let pp = self.pp_take_session();
         session.drivables_horses = std::mem::take(&mut self.drivables_horses);
         let sr_registered = self.sr.take_registered();
+        session.drivables_rides = std::mem::take(&mut self.drivables_rides);
         let package_overrides: std::collections::HashMap<FormId, crate::package::PackageDef> = self
             .package_overrides
             .iter()
@@ -5635,6 +5639,7 @@ impl<'a> Game<'a> {
         self.jip.kept = s.jip_kept;
         self.dialogue_edits = s.dialogue_edits;
         self.save_files = s.save_files;
+        self.drivables_rides = s.drivables_rides.for_world(&self.world);
         self.put_kept_calls(s.kept_calls);
         self.list_edits = s.list_edits;
         self.other.owner_ranks = s.owner_ranks;

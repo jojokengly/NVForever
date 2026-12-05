@@ -54,6 +54,7 @@ mod drivables_status_queries;
 mod effect_updates;
 mod experience;
 mod explosion_overrides;
+mod drivables_rides;
 mod extra_camera;
 mod player_source_commands;
 mod pipboy_mode;
