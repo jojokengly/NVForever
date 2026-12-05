@@ -908,6 +908,38 @@ pub(crate) type AidClocks<'w> = (Option<Res<'w, Time>>, Option<Res<'w, crate::pa
 /// the keys, the grab.
 type ActivateFrom<'w> = (Res<'w, Target>, Option<ResMut<'w, ActivateNext>>, (Option<Res<'w, crate::vats_mode::VatsMode>>, Option<Res<'w, crate::weapon_wheel::WeaponWheel>>), Option<ResMut<'w, crate::grab::GrabState>>, Option<ResMut<'w, touch::TouchActivation>>);
 
+fn recipe_request_count(script: Option<&crate::script::ScriptState>) -> usize {
+    script.and_then(|s| s.rt.as_ref()).map_or(0, |rt| rt.game.recipe_requests.len())
+}
+
+fn log_refused_activation(target: &Targeted, script: Option<&mut crate::script::ScriptState>, sim: &mut SimState, recipes_before: usize) {
+    let recipe_queued = recipe_request_count(script.as_deref()) > recipes_before;
+    let id = FormId(target.form_id);
+    let (destroyed, intercepted) = script.and_then(|s| s.rt.as_mut()).map_or((false, false), |rt| {
+        crate::script::with_world(rt, sim, |rt| {
+            let game = &rt.game;
+            let destroyed = game.activation_refused(id);
+            // For a reference with an OnActivate block, the other refusal is a
+            // pre-activation veto. The callback may replay Activate on a later frame.
+            let intercepted = !destroyed && !game.parent_activate_only(id)
+                && game.ref_script(id).is_some_and(|script| game.script_has_block(script, fnv_game::game::event::ON_ACTIVATE));
+            (destroyed, intercepted)
+        })
+    });
+    if destroyed {
+        info!("activate 0x{:08X} {}: destroyed or prevented, it cannot be activated", target.form_id, target.name);
+        if recipe_queued {
+            info!("activate 0x{:08X} {}: a script also queued a recipe menu request", target.form_id, target.name);
+        }
+    } else if recipe_queued {
+        info!("activate 0x{:08X} {}: a script requested the recipe menu", target.form_id, target.name);
+    } else if intercepted {
+        info!("activate 0x{:08X} {}: a pre-activation script intercepted the default action", target.form_id, target.name);
+    } else {
+        info!("activate 0x{:08X} {}: default action refused", target.form_id, target.name);
+    }
+}
+
 /// Activate (E) activates the target; the outcome's effects go out as messages.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn activate(
@@ -1072,6 +1104,7 @@ pub(crate) fn activate(
             return;
         }
         if t.action == Action::Name {
+            let recipes_before = recipe_request_count(script.as_deref());
             if let Some(done) = crate::script::script_activate_by_hand(script.as_deref_mut(), &mut sim, t.form_id) {
                 match done {
                     Ok(crate::script::ByHand::Script) => {
@@ -1079,7 +1112,7 @@ pub(crate) fn activate(
                         info!("activate 0x{:08X} {} ({}): its script's OnActivate ran", t.form_id, t.name, t.action.label());
                     }
                     Ok(crate::script::ByHand::Refused) => {
-                        info!("activate 0x{:08X} {}: destroyed or prevented, it cannot be activated", t.form_id, t.name);
+                        log_refused_activation(t, script.as_deref_mut(), &mut sim, recipes_before);
                     }
                     Ok(crate::script::ByHand::Talk(_)) => {
                         info!("activate 0x{:08X} {} ({}): a conversation started", t.form_id, t.name, t.action.label());
@@ -1213,6 +1246,7 @@ pub(crate) fn activate(
         return;
     }
     let mut script = script.map(|s| s.into_inner());
+    let recipes_before = recipe_request_count(script.as_deref());
     let a = match crate::script::activate_by_hand(script.as_deref_mut(), &mut sim, t.form_id) {
         Ok(crate::script::ByHand::Default(a)) => {
             sounds.write(crate::world_sounds::Activated { reference: t.form_id });
@@ -1244,7 +1278,7 @@ pub(crate) fn activate(
             return;
         }
         Ok(crate::script::ByHand::Refused) => {
-            info!("activate 0x{:08X} {}: default action refused", t.form_id, t.name);
+            log_refused_activation(t, script.as_deref_mut(), &mut sim, recipes_before);
             return;
         }
         Ok(crate::script::ByHand::Greeted) => {
