@@ -59,3 +59,8 @@ Nuclear Sunset fork: 1,665 mod folders, FileExists ~133 ms a call and the start'
 Runner files holding the loading screen 98 s; 6 s after. A mod's `Config` INI that sits
 only in its mod folder is found through the reader.] Script Runner names a file that takes
 250 ms or more, and after each moment the slowest extender functions of its files.
+
+[design] Ignore trailing folder separators when querying the hosted index and
+strip exactly the folder prefix plus its separator from each full path. B42
+Inject v0.15b uses a trailing separator in its GetFiles calls for consumable
+animations.

@@ -481,6 +481,22 @@ fn first_person_gameplay_idle(path: &str) -> (bool, bool) {
     }
 }
 
+impl Playing<Arc<Clip>> {
+    /// Classify the resolved clip on the first-person rig. The cloned record can
+    /// keep its original scene section after a script replaces its animation.
+    fn set_first_person_camera_policy(&mut self, section: u8) {
+        (self.gameplay_overlay, self.inspect) = if self.source == IdleSource::Script {
+            first_person_gameplay_idle(self.file.as_deref().unwrap_or_default())
+        } else {
+            (false, false)
+        };
+        self.holds = self.clip.tracks.iter().any(|(name, _)| name == CAMERA_NODE)
+            && !self.gameplay_overlay
+            && self.source != IdleSource::Activate
+            && camera_idle_holds(section);
+    }
+}
+
 impl PlayerIdles {
     fn interrupt_inspect(&mut self, control: &PlayerControl) -> Option<&'static str> {
         self.first.cur.as_ref().filter(|p| p.inspect && !p.play.gone())?;
@@ -1736,22 +1752,13 @@ pub fn drive(
                 // observer check 131; documented: `_1stperson\skeleton.nif`]. A first-person
                 // arm-only idle (`ForcePlayIdle idle 2`) without `Camera1st` likewise keeps
                 // look and movement free [design].
-                let (gameplay, inspect) = if first && source == IdleSource::Script {
-                    first_person_gameplay_idle(file.as_deref().unwrap_or_default())
-                } else {
-                    (false, false)
-                };
-                let holds = first && drives_camera && !gameplay && source != IdleSource::Activate
-                    && camera_idle_holds(game.idle_def(idle).map_or(0, |d| d.section));
-                if holds && pi.held.is_none() {
-                    pi.held = player.as_deref().map(|p| Held { feet: p.placed.unwrap_or(p.feet), free: p.feet, heading: p.heading, pitch: p.pitch });
-                }
                 let started = if first { &mut pi.first } else { &mut pi.third }.start_file(idle.0, source, owner, clip, play, file);
                 if first {
                     if let Some(current) = pi.first.cur.as_mut() {
-                        current.holds = holds;
-                        current.inspect = inspect;
-                        current.gameplay_overlay = gameplay;
+                        current.set_first_person_camera_policy(game.idle_def(idle).map_or(0, |d| d.section));
+                        if current.holds && pi.held.is_none() {
+                            pi.held = player.as_deref().map(|p| Held { feet: p.placed.unwrap_or(p.feet), free: p.feet, heading: p.heading, pitch: p.pitch });
+                        }
                     }
                 }
                 match source {
@@ -2598,6 +2605,34 @@ mod tests {
         assert_eq!(first_person_gameplay_idle("characters\\_male\\idleanims\\B42Inject\\Item.kf"), (true, false));
         assert_eq!(first_person_gameplay_idle("characters/_male/idleanims/B42Bash/Bash.kf"), (true, false));
         assert_eq!(first_person_gameplay_idle("characters/_male/idleanims/Scene/B42Inspect.kf"), (false, false));
+    }
+
+    #[test]
+    fn inject_replacement_keeps_the_camera_free_in_a_cloned_scene_idle() {
+        use fnv_nif::anim::{Channel, TransformTrack};
+
+        let mut clip = inspect_test_clip();
+        Arc::make_mut(&mut clip).tracks.push((CAMERA_NODE.into(), Arc::new(TransformTrack {
+            translation: Channel::Static(Some([0.0, 0.0, 70.0])),
+            rotation: Channel::Static(None),
+            euler: None,
+            scale: Channel::Static(None),
+            per_cycle: None,
+        })));
+        let section = 7; // The cloned IDLE inherits LooseTalkLHCasualH060's scene section.
+        let mut idles = PlayerIdles::default();
+        for (path, overlay) in [
+            ("Characters/_Male/IdleAnims/talk_LHCasualH060.kf", false),
+            ("Meshes/Characters/_Male/IdleAnims/B42Inject/0/1/Stimpak/Stimpak.kf", true),
+            ("Characters/_Male/IdleAnims/B42Inject/0/1/WaterPurified/Drink.kf", true),
+        ] {
+            idles.first.start_file(1, IdleSource::Script, None, clip.clone(), play(2.0, 0.1, Some(1)), Some(path.into()));
+            idles.first.cur.as_mut().unwrap().set_first_person_camera_policy(section);
+            idles.first.advance(0.5);
+            let idle = idles.first.playing().unwrap();
+            assert_eq!(idle.gameplay_overlay, overlay, "{path}");
+            assert_eq!(idles.holds_camera(), !overlay, "{path}");
+        }
     }
 
     fn inspect_test_clip() -> Arc<Clip> {

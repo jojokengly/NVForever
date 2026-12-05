@@ -1239,6 +1239,12 @@ pub(crate) fn mouse_look(
     let grabbed = cfg!(target_os = "android") || look_input_on(&cursor, without_focus.is_some());
     let playing = *state.get() == PlayState::Playing || look.is_some_and(|l| l.0);
     let mouse_delta = mouse_guard.filter(motion.delta, grabbed && playing, dialogue);
+    // Discard both incoming motion and the Smooth Camera remainder when a script
+    // locks looking. Neither should turn the player after the lock is released.
+    if locks.looking {
+        *smooth = Vec2::ZERO;
+        return;
+    }
     // A zoomed conversation locks the view: the mouse moves only the cursor, even if the
     // capture has not caught up yet (`dialogue::sync_state` frees the pointer), and the
     // right stick does not turn it either [owner decision 2026-11-13, #2254;
@@ -1327,7 +1333,7 @@ pub(crate) fn mouse_look(
     } else {
         (delta, s, bindings.invert_y)
     };
-    if !grabbed || !playing || locks.looking || delta == Vec2::ZERO {
+    if !grabbed || !playing || delta == Vec2::ZERO {
         return;
     }
     // A conversation's zoom as it eases out: the picture moves as far as it does unzoomed.
@@ -2380,6 +2386,96 @@ mod tests {
             grab_mode: CursorGrabMode::Confined, ..default()
         }));
         app
+    }
+
+    fn consumable_look_app(looking_disabled: bool) -> App {
+        let mut app = gyro_look_app();
+        app.world_mut().remove_resource::<GyroLook>();
+        // The arms rig supplies an animated camera pose without taking ownership
+        // of the view. B42 Inject's optional control mask only holds the Pip-Boy.
+        app.insert_resource(ViewDriven(false))
+            .insert_resource(crate::control::ControlLocks::from_flags([
+                false, true, false, false, looking_disabled, false, false,
+            ]));
+        let world = app.world_mut();
+        world.resource_mut::<Player>().body_view = Some(Quat::from_rotation_x(0.3));
+        world.resource_mut::<Bindings>().mouse_sensitivity = 0.01;
+        world.resource_mut::<AccumulatedMouseMotion>().delta = Vec2::new(10.0, 5.0);
+        app
+    }
+
+    #[test]
+    fn consumable_camera_overlay_leaves_both_mouse_axes_live() {
+        let mut app = consumable_look_app(false);
+        app.update();
+        let player = app.world().resource::<Player>();
+        assert!((player.heading - 1.1).abs() < 1e-6);
+        assert!((player.pitch + 0.05).abs() < 1e-6);
+    }
+
+    #[test]
+    fn consumable_camera_overlay_leaves_seated_look_in_the_furniture_frame() {
+        let mut app = consumable_look_app(false);
+        let feet = [10.0, 20.0, 30.0];
+        app.insert_resource(crate::furniture::PlayerSeat {
+            hold: Some(feet),
+            bed: true,
+            ..default()
+        });
+        app.update();
+        let seat = app.world().resource::<crate::furniture::PlayerSeat>();
+        assert_eq!(seat.hold, Some(feet));
+        assert!((seat.look[0] - 0.1).abs() < 1e-6);
+        assert!((seat.look[1] + 0.05).abs() < 1e-6);
+    }
+
+    #[test]
+    fn explicit_look_lock_discards_smoothed_mouse_input_during_a_consumable_idle() {
+        let mut app = consumable_look_app(true);
+        app.insert_resource(crate::tweaks::TweakSettings {
+            smooth_look: true,
+            ..default()
+        });
+        app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_millis(16));
+        app.update();
+        let player = app.world().resource::<Player>();
+        assert_eq!((player.heading, player.pitch), (1.0, 0.0));
+
+        app.world_mut().resource_mut::<crate::control::ControlLocks>().looking = false;
+        app.world_mut().resource_mut::<AccumulatedMouseMotion>().delta = Vec2::ZERO;
+        app.update();
+        let player = app.world().resource::<Player>();
+        assert_eq!((player.heading, player.pitch), (1.0, 0.0));
+
+        app.world_mut().resource_mut::<AccumulatedMouseMotion>().delta = Vec2::new(10.0, 5.0);
+        app.update();
+        let player = app.world().resource::<Player>();
+        assert!(player.heading > 1.0 && player.pitch < 0.0);
+    }
+
+    #[test]
+    fn consumable_camera_overlay_respects_dialogue_and_classic_vats_camera_ownership() {
+        use crate::vats_mode::{Phase, VatsMode};
+
+        let mut dialogue = consumable_look_app(false);
+        dialogue.insert_resource(State::new(PlayState::Dialogue))
+            .insert_resource(crate::dialogue::FreeLook(true))
+            .insert_resource(crate::dialogue_zoom::DialogueZoom::for_test_conversation());
+        for _ in 0..3 {
+            dialogue.update();
+            let player = dialogue.world().resource::<Player>();
+            assert_eq!((player.heading, player.pitch), (1.0, 0.0));
+        }
+
+        let mut vats = consumable_look_app(false);
+        let mut mode = VatsMode::default();
+        assert!(!mode.holds_view());
+        mode.phase = Phase::Marking;
+        assert!(mode.holds_view());
+        vats.insert_resource(mode);
+        vats.update();
+        let player = vats.world().resource::<Player>();
+        assert_eq!((player.heading, player.pitch), (1.0, 0.0));
     }
     #[test]
     fn gyro_signs_are_independent_of_device_inversion_in_the_actual_look_route() {

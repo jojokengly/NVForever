@@ -407,9 +407,12 @@ fn list_files(rel: &str, deep: bool) -> Vec<String> {
 /// The host's loose files under `rel` ([`Roots::list`]), relative to it, lower case.
 fn host_listing(r: &Roots, rel: &str) -> Vec<String> {
     let Some(list) = &r.list else { return Vec::new() };
-    let pre = norm(rel);
-    let cut = if pre.is_empty() { 0 } else { pre.len() + 1 };
-    list(&pre).into_iter().filter_map(|p| p.get(cut..).map(str::to_string)).filter(|s| !s.is_empty()).collect()
+    let normalized = norm(rel);
+    let folder = normalized.trim_end_matches('\\');
+    let prefix = if folder.is_empty() { String::new() } else { format!("{folder}\\") };
+    list(folder).into_iter()
+        .filter_map(|path| path.strip_prefix(&prefix).filter(|name| !name.is_empty()).map(str::to_owned))
+        .collect()
 }
 
 /// A file under `base` by a Data-relative path, each part matched without regard to
@@ -1740,9 +1743,23 @@ fn glob(pat: &str, s: &str) -> bool {
 
 #[cfg(test)]
 mod hosted_roots_tests {
-    use super::Roots;
+    use super::{Roots, host_listing};
     use std::path::PathBuf;
     use std::sync::Arc;
+
+    #[test]
+    fn hosted_folder_listing_keeps_filenames_after_a_trailing_separator() {
+        let roots = Roots {
+            list: Some(Arc::new(|_| {
+                vec!["meshes\\b42inject\\waterclean.kf".into(), "meshes\\b42inject\\nested\\drink.kf".into()]
+            })),
+            ..Roots::default()
+        };
+        for input in ["Meshes/B42Inject", "Meshes/B42Inject/", "Meshes\\B42Inject\\"] {
+            assert_eq!(host_listing(&roots, input), ["waterclean.kf", "nested\\drink.kf"]);
+        }
+        assert_eq!(host_listing(&roots, ""), ["meshes\\b42inject\\waterclean.kf", "meshes\\b42inject\\nested\\drink.kf"]);
+    }
 
     #[test]
     fn with_a_host_index_only_the_layer_and_data_are_walked_on_disk() {
