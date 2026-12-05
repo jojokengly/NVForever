@@ -667,14 +667,7 @@ impl AsBindGroup for NifSurfaceBlend {
     fn bind_group_layout_entries(render_device: &RenderDevice, force_no_bindless: bool) -> Vec<BindGroupLayoutEntry> {
         let mut entries = NifSurfaceBlendColour::bind_group_layout_entries(render_device, force_no_bindless);
         if !force_no_bindless && shared_terrain_surface_supported(render_device) {
-            let compact_min = std::num::NonZeroU64::new(((PALETTE_FIRST_INDEX - 50) as u64) * 4);
-            for entry in &mut entries {
-                if entry.binding == 100 {
-                    if let bevy::render::render_resource::BindingType::Buffer { min_binding_size, .. } = &mut entry.ty {
-                        *min_binding_size = compact_min;
-                    }
-                }
-            }
+            narrow_shared_index_binding(&mut entries);
         }
         entries
     }
@@ -695,6 +688,16 @@ impl AsBindGroup for NifSurfaceBlend {
         } else {
             Self::bindless_descriptor()
         }
+    }
+}
+
+fn narrow_shared_index_binding(entries: &mut [BindGroupLayoutEntry]) {
+    use bevy::render::render_resource::BindingType;
+
+    if let Some(BindGroupLayoutEntry { ty: BindingType::Buffer { min_binding_size, .. }, .. }) =
+        entries.iter_mut().find(|entry| entry.binding == 100)
+    {
+        *min_binding_size = std::num::NonZeroU64::new(u64::from(PALETTE_FIRST_INDEX - 50) * 4);
     }
 }
 
@@ -981,7 +984,30 @@ mod tests {
         assert!(fields.contains("#[texture(51)]") && fields.contains("#[sampler(52)]") && fields.contains("#[texture(53)]"));
         assert!(!fields.contains("#[texture(54)]") && !fields.contains("holes_texture") && !fields.contains("facegen_offset"));
         let layout = source.split("fn bind_group_layout_entries(render_device: &RenderDevice, force_no_bindless: bool) -> Vec<BindGroupLayoutEntry> {").nth(1).unwrap().split("\n    }").next().unwrap();
-        assert_eq!(layout.trim(), "NifSurfaceBlendColour::bind_group_layout_entries(render_device, force_no_bindless)", "no binding of its own, bindless or not");
+        let layout_lines: Vec<_> = layout.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+        assert_eq!(layout_lines, [
+            "let mut entries = NifSurfaceBlendColour::bind_group_layout_entries(render_device, force_no_bindless);",
+            "if !force_no_bindless && shared_terrain_surface_supported(render_device) {",
+            "narrow_shared_index_binding(&mut entries);",
+            "}",
+            "entries",
+        ]);
+        use bevy::render::render_resource::{BindingType, BufferBindingType, ShaderStages};
+        let buffer = |binding, ty, size| BindGroupLayoutEntry {
+            binding,
+            visibility: ShaderStages::FRAGMENT,
+            ty: BindingType::Buffer {
+                ty,
+                has_dynamic_offset: false,
+                min_binding_size: std::num::NonZeroU64::new(size),
+            },
+            count: None,
+        };
+        let uniform = buffer(101, BufferBindingType::Uniform, 192);
+        let storage = |size| buffer(100, BufferBindingType::Storage { read_only: true }, size);
+        let mut entries = [storage(u64::from(PALETTE_END - 50) * 4), uniform];
+        narrow_shared_index_binding(&mut entries);
+        assert_eq!(entries, [storage(16), uniform], "only the existing index table shrinks");
         let build = source.split("fn build_bind_group(").nth(1).unwrap();
         assert!(build.find("if force_no_bindless || !Self::bindless_supported(render_device) { return Ok(()); }").unwrap() < build.find("PALETTE_FIRST_INDEX").unwrap(), "the palette only in bindless mode");
         // [design] Bindless (intentional change in round 10a): the same binding (100) for one

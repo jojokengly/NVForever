@@ -680,6 +680,13 @@ table in `crates/nvf-settings-layout/src/lib.rs`, which the launcher follows too
 - Command-line switches: `--latency-reduction`
 - Registered in `engine/nvforever/src/settings.rs`
 
+### `deferred-present`: Deferred present (experimental)
+
+- On desktop, a dedicated thread presents finished frames to the window so rendering
+  can continue while it waits for a free image. This can add up to one frame of delay.
+  On by default. Frame generation and latency reduction take precedence when enabled.
+- Registered in `engine/nvforever/src/settings.rs`
+
 ## Display › Interface
 
 ### `language`: Language
@@ -709,6 +716,18 @@ table in `crates/nvf-settings-layout/src/lib.rs`, which the launcher follows too
   menus keep the game's font.
 - Registered in `engine/nvf-play/src/pause.rs` (`MenuFont`), the font in
   `engine/nvf-play/src/vector_font.rs`
+### `box-background`: Box background
+
+- With Menu Font set to Sharp, sets the darkness of the backing behind message boxes,
+  dialogue and menus. Quick Loot has its own setting. 0% to 100% in steps of 5%, default 70%.
+- Registered in `engine/nvf-play/src/interface.rs`
+
+### `subtitle-position`: Subtitle position
+
+- With Menu Font set to Sharp, moves subtitles and dialogue text from the bottom (0%) to
+  the middle (50%) or top (100%) of the view. Default 20%, in steps of 1%.
+- Registered in `engine/nvf-play/src/interface.rs`
+
 ### `sneak-gauges`: Light and noise gauges while sneaking
 
 - On the page: On: two bars under the sneak word show how lit you are and how much noise you
@@ -1164,10 +1183,28 @@ below cover them all.
 
 ## Graphics › Quality
 
+### `look`: Look preset
+
+- On the page: NVForever's effects: Vanilla turns all off (the original's look), Enhanced
+  turns its set on. Quality settings don't change it. Custom: a mix.
+- In full: The in-game form of `--graphics vanilla|enhanced` [design: #5806]. Taking a look
+  sets every effect row whose value the look decides to that look's value, each as a change
+  on the page would: Vanilla turns every addition of NVForever off; Enhanced turns the
+  enhanced effects on (Ambient occlusion at Quality, the 7 x 7 full-detail ring) and keeps
+  the additions that are off in both looks off. It never sets a Quality row (Light glow and
+  Mirrored reflections stay the Quality preset's), Anti-aliasing, Shadow filtering, the
+  upscaler or frame generation, so Look and Quality are two picks. Rows that apply at the
+  next start (Physical lighting, Subsurface scattering, Authored materials) still do, as
+  their notes say; a row greyed out takes no change and is not asked. Custom: the effect
+  rows match neither look; it is offered only then. Kept as `look=` in NVForever.ini; the
+  stored name sets nothing at the start (the effect rows are kept on their own).
+- More: docs/spec-notes/quality-presets.md
+- Registered in `engine/nvforever/src/quality.rs`
+
 ### `quality`: Quality preset
 
-- On the page: Uses the game folder's low.ini to VeryHigh.ini, plus Smooth terrain (Off at
-  Low, Medium, Deck). Steam Deck: High, no sun shadows. Custom: none match.
+- On the page: The game's own presets, low.ini to VeryHigh.ini. Smooth terrain off at Low,
+  Medium, Steam Deck (High, no sun shadows). Effects don't change it.
 - In full: Sets the rows the original's quality presets cover to the values of the game
   folder's low.ini, medium.ini, high.ini or VeryHigh.ini: Sun shadows, Shadow filtering,
   Light glow, Mirrored reflections and the object, actor, item, shadow and grass
@@ -1900,6 +1937,53 @@ graphics preset leaves the switch off. Enhanced turns it on.
 - On the page: On: the sky shows the game's time of day as it passes. Off: the sky keeps its
   hour while the game's clock runs on ([ and ] still set it).
 - Command-line switches: `--still-sky`
+- Registered in `engine/nvforever/src/settings.rs`
+
+## Graphics › Advanced
+
+### `screen-space-shadows`: Screen-space shadows (Bend)
+
+- Adds sun contact shadows to grass, rocks, clutter and other visible details using the
+  screen's depth buffer. Off in Vanilla, on in Enhanced.
+- Command-line switches: `--graphics`, `--graphics-only`, `--screen-space-shadows`
+- Registered in `engine/nvforever/src/settings.rs`
+
+### `rt-bounce-light`: Ray-traced bounce light
+
+- In interiors, lamps and the Pip-Boy light bounce. Outdoors, sheltered areas receive
+  less sky light when Bounce light outdoors is on. Requires ray tracing, applies on
+  restart, and is off by default.
+- Command-line switches: `--graphics-only`
+- Registered in `engine/nvforever/src/rt_settings.rs`
+
+### `rt-bounce-light-outdoors`: Bounce light outdoors
+
+- Extends ray-traced bounce lighting to outdoors. Enabled with ray-traced bounce light
+  by default, unavailable with Physical lighting, and applied on restart.
+- Command-line switches: `--graphics-only`
+- Registered in `engine/nvforever/src/rt_settings.rs`
+
+### `rt-bounce-look`: Bounce light look
+
+- With ray-traced bounce light on, Faithful keeps the default balance. Softer and
+  Pronounced deepen shade under ledges. With Physical lighting they strengthen the
+  bounce instead. Applies on restart.
+- Command-line switches: `--graphics-only`
+- Registered in `engine/nvforever/src/rt_settings.rs`
+
+### `rt-lamp-shadows`: Ray-traced lamp shadows (experimental)
+
+- Up to four visible indoor lamps cast sharp shadows. Requires ray-traced bounce light
+  and is unavailable with Physical lighting. Off by default and applied on restart.
+- Command-line switches: `--graphics-only`
+- Registered in `engine/nvforever/src/rt_settings.rs`
+
+### `interior-beams`: Interior light beams (experimental)
+
+- Off or High. High draws soft beams through windows in daylit interiors in place of
+  their flat ray cards. Off by default.
+- Command-line switches: `--graphics-only`
+- More: docs/design/room-beams.md
 - Registered in `engine/nvforever/src/settings.rs`
 
 ## NVF Features › Advanced Movement

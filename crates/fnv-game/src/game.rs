@@ -8360,7 +8360,11 @@ impl<'a> Game<'a> {
 
     fn activate_world(&mut self, actor: FormId, target: FormId, by_hand: bool) -> Result<Option<fnv_sim::world::Activation>, fnv_sim::world::SimError> {
         if let Some(base) = functions::base_of(self, target).filter(|&base| {
-            if by_hand { self.world.can_take_item_by_hand(base) } else { self.world.forms.item(base).is_some() }
+            if by_hand {
+                self.world.can_take_item_by_hand(base)
+            } else {
+                self.world.activation_base(base).is_some_and(|form| matches!(&form.data, fnv_sim::forms::BaseData::Item(_)))
+            }
         }) {
             if self.pre_pickup(actor, base, Some(target)) == Some(false) {
                 return Ok(None);

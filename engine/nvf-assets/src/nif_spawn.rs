@@ -76,11 +76,6 @@ pub(crate) fn affine(t: &NifTransform) -> Affine3A {
 }
 
 impl Props {
-    /// An external clip can drive emissive on any named part with an authored glow map.
-    pub(crate) fn retain_clip_glow(&mut self) {
-        self.animated_emissive |= self.glow.is_some();
-    }
-
     /// Name the first-person form of each texture that has one
     /// (`crate::texture::first_person_texture`); the number named anew.
     pub(crate) fn use_first_person_textures(&mut self, exists: impl Fn(&str) -> bool) -> usize {

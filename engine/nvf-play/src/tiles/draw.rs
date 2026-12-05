@@ -4416,6 +4416,7 @@ mod tests {
         }).unwrap();
     }
 
+    #[test]
     fn the_quantity_prompt_is_painted_again_in_the_sharp_letters() {
         // A flip of the Menu Font row is another target: every piece painted again.
         let plain = Target::window(1.0, 5).in_frame(Vec2::new(0.5, 0.5));

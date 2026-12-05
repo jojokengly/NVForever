@@ -316,7 +316,7 @@ impl Ai {
         }
         // Spread over the interval [design]: a share of it is owed already. "No Low Level
         // Processing": no update at all.
-        let share = (actor.0.wrapping_mul(0x9E37_79B9) >> 8) as f32 / (1u32 << 24) as f32;
+        let share = process_phase(actor);
         let owed = (!game.no_low_level_processing(actor)).then_some(share * LOW_PROCESS_SECONDS);
         self.process_stats.frozen += usize::from(owed.is_none());
         self.low.insert(actor, owed);

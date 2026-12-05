@@ -13,7 +13,7 @@ sys.path.insert(0, str(HERE))
 from smoke import cli
 from smoke.plan import plan
 from smoke.runner import Env, run_launch
-from smoke.scenarios import load_text
+from smoke.scenarios import load, load_text
 
 
 class LaunchEnvironmentTests(unittest.TestCase):
@@ -72,6 +72,28 @@ print(json.dumps(values))
             self.assertEqual(actual["NVF_PLAY_TEST_CONSOLE"], source.replace("{env:" + variable + "}", str(texture)))
             self.assertEqual(actual["texture"], "authored file sentinel")
             self.assertIn(str(texture), (out / "environment.cmd.txt").read_text())
+
+    def test_temp_home_starts_empty_on_consecutive_launches_in_the_same_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            _, env = self.launch(out, {})
+            suite = load(HERE / "scenarios.toml")
+            scenario = suite.by_name()["coop-lobby-page"]
+            launch, = plan(suite, [scenario])
+            log = out / "coop-lobby-page.log"
+            self.assertEqual(run_launch(launch, env, None)[:2], (0, ""))
+            first = Path(json.loads(log.read_text(encoding="utf-8"))["NVFOREVER_HOME"])
+            self.assertEqual(first.parent, out.resolve())
+            self.assertEqual(list(first.iterdir()), [])
+            saved_ini = first / "NVForever.ini"
+            saved_ini.write_text("saved by the first launch", encoding="utf-8")
+
+            self.assertEqual(run_launch(launch, env, None)[:2], (0, ""))
+            second = Path(json.loads(log.read_text(encoding="utf-8"))["NVFOREVER_HOME"])
+            self.assertEqual(second.parent, out.resolve())
+            self.assertNotEqual(first, second)
+            self.assertEqual(list(second.iterdir()), [])
+            self.assertTrue(saved_ini.is_file())
 
     def test_seeded_home_udf_is_read_from_the_selected_home(self):
         variable = "NVF_PLAY_TEST_INLINE_SOURCE_HOME"

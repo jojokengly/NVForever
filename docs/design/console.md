@@ -134,7 +134,7 @@ it asks through `Game::console_requests`, which the console carries out. Wording
 | `Show1stPerson` (`s1st`) | the first-person model shown from the third-person camera too, so both are seen [documented: GECK wiki Show1stPerson]; again: hidden [hypothesis: a switch]; it stands at the player's eye, where first person draws it (nvf-play `console::ShowFirstPerson`, nvforever `player_body`) |
 | `[ref.]SetVel <X\|Y\|Z> <speed>` | the reference's velocity along the axis [documented: GECK wiki SetVel]; game units per second along the world's axes, Z up [hypothesis: no unit given]. The player and actors: Z sets the character's rising or falling speed, X or Y pushes it along the ground at that speed slowing to rest over 0.5 s, as a knockback, since walking sets the ground speed every step [design]; a loose object: that axis of each of its dynamic bodies' velocity (`PhysWorld::set_ref_velocity`); anything else says it has no body that moves |
 | `Show <global>` (`tst`) | a global's value by Editor ID [documented: GECK wiki Show, "special or global variable"]; the special ones (`GameHour`, `GameDaysPassed`, `TimeScale`) are globals of the masters [observed: FalloutNV.esm GLOB] |
-| `PersistentRefCount` (`prc`) | how many persistent references there are [documented: the catalogue's summary]: placed ones flagged persistent or in a persistent group, and the player, those deleted left out; references made while playing are not counted [hypothesis] |
+| `PersistentRefCount` (`prc`) | how many persistent references there are [documented: the catalogue's summary]: persistent placed references, the player when persistent, and live persistent references created during play [design, #3705] |
 | `TestRaceSexTerimnal` (the catalogue's spelling) | the race menu, as ShowRaceMenu [documented: the catalogue's summary] |
 | `ClearScreenBlood` | the blood on the screen goes, as ClearScreenSplatter: the scripts' splats and the player's hurts are one layer here (nvf-play `screen_splatter`) [documented: the catalogue's summary] |
 | `clr` | as `cls` [documented: GECK wiki Clr] |
@@ -162,7 +162,7 @@ the named ordinary lateral-clearance source handlers, or the engine's own words 
 `AdvLevel`, `bat`) and that no
 master script calls are counted by `console::unhandled_unused`. The test
 `registered_names_are_catalogue_console_commands` pins the two numbers: **33** in the
-wiki's "Console Functions" category, **90** others. Implementing one lowers a number
+wiki's "Console Functions" category, **71** others. Implementing one lowers a number
 there; a catalogue update that adds one raises it. Sorted (2026-10-31):
 
 **Console functions players use**: all built (`cow`, `coe`, `saq`, `rdf`, `rat`, `zap`,
@@ -196,8 +196,9 @@ GetIsObjectType, GetVampire); 33/76 since #3787 registered SameSexAsPC; 33/75 si
 `ModScale` was wired through `functions::objects::handles_source` and `console::registry`. All four console controls,
 including that census, passed in hosted checkout `098f6d07` (parents `72b385a5`,
 `c7aa2c76`; [run](https://github.com/LootJunkieAzza/NVForever/actions/runs/44168232041)).
-The two independent #5258 registrations, GetWindSpeed and GetIsPlayableRace, each
-lower the other-functions count by one.
+The two independent #5258 registrations, GetWindSpeed and GetIsPlayableRace, lowered
+the other-functions count to 73. The ChallengeLocked and GetArmorRatingUpperBody
+registrations brought it to 71.
 Earlier partial results remain recorded in PR #2772. Native
 encoding remains unmeasured: [player source commands](../spec-notes/player-source-commands.md). Thirteen that Fallout 3's scripts call came
 off the list on 2026-11-03 (`functions::fo3`, Tale of Two Wastelands), and fourteen more

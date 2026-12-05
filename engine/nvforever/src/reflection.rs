@@ -10,7 +10,7 @@
 //!
 //! Only when water is seen: the camera renders while water lies within [`SEARCH`] cells
 //! and some water at the reflected height lay inside the main camera's view within the
-//! last [`KEEP_UNSEEN`] seconds ([`water_on_screen`]: the wet part of each cell and placed
+//! last [`KEEP_UNSEEN`] seconds (the wet part of each cell and placed
 //! water objects, clipped against the view volume in the same frame). It draws the whole
 //! scene again, and Bevy gives every active camera its own set of the sun's shadow
 //! cascades, so it cost about as much as the main view's shadows: in Primm by day, with
@@ -498,7 +498,7 @@ fn pad_water_ndc_bounds(bounds: (Vec2, Vec2)) -> Option<(Vec2, Vec2)> {
     }
 }
 
-/// Like [`water_on_screen`], also accumulating the conservative union NDC bounding box of
+/// Find visible water and accumulate a conservative union NDC bounding box of
 /// all visible water surfaces at height `h` (fast-exiting once full screen `[-1, 1]^2` is
 /// covered) [design].
 #[allow(clippy::too_many_arguments)]
@@ -591,23 +591,7 @@ fn water_on_screen_with_bounds(
     seen.zip(bounds)
 }
 
-#[cfg(test)]
-fn water_on_screen(
-    world: &WorldData,
-    streamer: &Streamer,
-    dw: &mut DistantWater,
-    placed: &PlacedWater,
-    clip_from_world: Mat4,
-    h: f32,
-    cam: Vec3,
-) -> Option<SeenWater> {
-    cell_water_on_screen(world, &streamer.loaded, dw, clip_from_world, h, cam).or_else(|| {
-        placed_water_on_screen(placed.iter().map(|(t, aabb, r, v)| (t.affine(), aabb, r.0, v.get())), clip_from_world, h, cam)
-    })
-}
-
-/// [`water_on_screen`]'s cells: the nearest loaded (`loaded`) or distant-water cell whose
-/// water at height `h` ([`drawn_surface`]) has its wet part in view.
+/// The nearest loaded or distant cell whose drawn water is in view.
 #[cfg(test)]
 fn cell_water_on_screen(
     world: &WorldData,

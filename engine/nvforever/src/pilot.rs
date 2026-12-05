@@ -5575,7 +5575,6 @@ fn step(p: &mut Pilot, h: &mut Hands) -> Option<Option<String>> {
         }
         Action::Talk { actor, topic, label } => {
             let mut greeted = false;
-            let mut scripted = false;
             let dialogue_at = talk_reference;
             if matches!(p.phase, Phase::TalkRetry { .. }) {
                 return retry_talk(p, h, actor, label);

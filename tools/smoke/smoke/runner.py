@@ -8,6 +8,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from contextlib import contextmanager
@@ -667,6 +668,9 @@ def run_launch(launch: Launch, env: Env, locks: Locks | None) -> tuple[int | Non
             if expanded is None:
                 return None, f"{key}: needs {value}", 0.0
             aids[key] = expanded.replace("{repo}", str(env.repo))
+        if launch.env.get("NVFOREVER_HOME") == "{temp_home}":
+            # Keep the launch's settings and screenshots beside its log in a new home.
+            aids["NVFOREVER_HOME"] = tempfile.mkdtemp(prefix="home-", dir=env.out.resolve())
         with serving(launch_serve(launch)) as served:
             # `{repo}` in an argument: the repository (a fixture's path).
             args = [a.replace("{repo}", str(env.repo)) for a in launch.args]

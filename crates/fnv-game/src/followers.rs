@@ -347,6 +347,9 @@ fn assistance_refreshes_dirty_teammates_and_alarms_in_form_order() {
         game.world.place(base, Some(cell), [0.0; 3], [0.0; 3], 1).unwrap()
     });
     game.start_combat(foe, player);
+    crate::functions::set_actor_value_current(&mut game, player, crate::actor_values::HEALTH, 100.0).unwrap();
+    let hit = game.hit(player, 1.0, crate::combat::HitInfo { attacker: Some(foe), ..Default::default() });
+    assert!(hit.dealt > 0.0 && !hit.died, "{hit:?}");
     game.begin_detection_round();
     game.keep_round_hostility([((first, foe), true), ((second, foe), true)]);
     for t in [removed, dead, second, first, player] {

@@ -454,7 +454,7 @@ End
     }
     assert_eq!(
         g.package_scan_due,
-        (20.0 + 10.0 * phase).min(21.0).max(20.25)
+        (20.0 + 10.0 * phase).clamp(20.25, 21.0)
     );
     for actor in [dead, disabled, ai_off, later] {
         assert_eq!(due(&g, actor), None);

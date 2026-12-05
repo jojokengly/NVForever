@@ -1830,9 +1830,6 @@ impl Game<'_> {
         {
             return false;
         }
-        if self.awareness.forced.insert((actor, target)) && target == FormId::PLAYER_REF {
-            self.awareness.hit_player_under_order.remove(&actor);
-        }
         let t = self.awareness_timers();
         let now = self.time;
         let at = position(self, target).unwrap_or_default();
@@ -1843,7 +1840,9 @@ impl Game<'_> {
         if let Some(detection) = ambush {
             a.observe(target, &detection, at, now, &t);
         } else {
-            self.awareness.forced.insert((actor, target));
+            if self.awareness.forced.insert((actor, target)) && target == FormId::PLAYER_REF {
+                self.awareness.hit_player_under_order.remove(&actor);
+            }
             a.targets.insert(target, Target { band: Band::Detected, value: STARTED_VALUE, at, detected: Some(now), hidden_since: None });
             a.scripted.insert(target);
         }

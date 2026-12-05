@@ -115,15 +115,14 @@ impl Look {
                 }
             }
         }
-        if driven.texture {
-            if (self.uv[0] - other.uv[0]).abs() > eps
+        if driven.texture
+            && ((self.uv[0] - other.uv[0]).abs() > eps
                 || (self.uv[1] - other.uv[1]).abs() > eps
                 || (self.scale[0] - other.scale[0]).abs() > eps
                 || (self.scale[1] - other.scale[1]).abs() > eps
-                || (self.rotate - other.rotate).abs() > eps
-            {
-                return false;
-            }
+                || (self.rotate - other.rotate).abs() > eps)
+        {
+            return false;
         }
         if driven.alpha || fade < 1.0 || other_fade < 1.0 {
             let a = self.alpha * fade;
@@ -305,12 +304,16 @@ pub fn sample(slots: &[MaterialSlot], tracks: &[MaterialTrack], t: f32, clock: f
         .collect()
 }
 
+struct MaterialTime {
+    sequence: f32,
+    elapsed: f32,
+}
+
 fn apply_slots(
     slots: &mut [MaterialSlot],
     fade: f32,
     tracks: &[MaterialTrack],
-    t: f32,
-    clock: f32,
+    time: MaterialTime,
     dark: bool,
     drawing: &mut RigMaterialDrawing,
     gate_visibility: bool,
@@ -325,7 +328,7 @@ fn apply_slots(
             slot.was_hidden = true;
             continue;
         }
-        let (v, unlit_dark, driven) = sample_slot(slot, tracks, t, clock, dark);
+        let (v, unlit_dark, driven) = sample_slot(slot, tracks, time.sequence, time.elapsed, dark);
         let source = plain_material(&current.0, override_);
         // [design] Guard `materials.get_mut(&slot.handle)` with a cached last-applied
         // epsilon check so sub-`1e-4` float drift does not trigger GPU material re-uploads
@@ -383,7 +386,8 @@ impl RigMaterials {
     /// original's go dark [observed: owner 2026-10-30, #1079; activators.md §3]. The
     /// additive notes and bubbles vanish with it.
     pub fn apply(&mut self, tracks: &[MaterialTrack], t: f32, clock: f32, dark: bool, drawing: &mut RigMaterialDrawing) {
-        apply_slots(&mut self.slots, self.fade, tracks, t, clock, dark, drawing, false);
+        let time = MaterialTime { sequence: t, elapsed: clock };
+        apply_slots(&mut self.slots, self.fade, tracks, time, dark, drawing, false);
     }
 }
 
@@ -442,7 +446,8 @@ pub fn animate_rig_materials(mut rigs: Query<(&Playing, &mut RigMaterials)>, mut
             continue;
         }
         let RigMaterials { slots, idle, dark, fade } = &mut *rig;
-        apply_slots(slots, *fade, idle, p.sequence_time(), p.time - p.start, *dark, &mut drawing, true);
+        let time = MaterialTime { sequence: p.sequence_time(), elapsed: p.time - p.start };
+        apply_slots(slots, *fade, idle, time, *dark, &mut drawing, true);
     }
 }
 

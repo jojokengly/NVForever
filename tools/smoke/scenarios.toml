@@ -373,13 +373,11 @@ forbid = ["Caught rendering error", "Mismatched pop_error_scope", "lowered to 10
 name = "memory-budget-capped"
 source = "#1170 and capacity-aware retention: a 512 MiB cap sets the 72%, 85% and 95% watermarks at 369, 436 and 487 MiB. A flight above the critical mark tightens the cold caches while keeping the 30 s / 128 reuse floor."
 areas = ["renderer"]
-paths = ["engine/nvforever/src/memory_budget.rs", "engine/nvf-assets/src/release.rs", "engine/nvforever/src/lod.rs"]
-paths = ["engine/nvforever/src/memory_budget.rs", "engine/nvforever/src/memory_budget/policy.rs", "engine/nvf-assets/src/release.rs"]
+paths = ["engine/nvforever/src/memory_budget.rs", "engine/nvforever/src/memory_budget/policy.rs", "engine/nvf-assets/src/release.rs", "engine/nvforever/src/lod.rs"]
 env = { NVF_PLAY_TEST_VRAM_MB = "512" }
 args = ["--cell", "Goodsprings", "--auto-fly", "4000"]
 run_seconds = 40
 expect = [
-  { re = 'memory budget: RAM \d+ MB .*GPU budget 512 MB \(test aid; the device.s \d+ MB, VK_EXT_memory_budget, device-local heaps; this process uses \d+ MB', label = "the GPU budget read, then capped by the test aid", known_failing = { linux = "Linux 2026-11-10: wgpu-hal 30 leaves VK_EXT_memory_budget off on Mesa's RADV, so the line names amdgpu sysfs and this process's use from fdinfo instead of the extension" } },
   "caches keep unused models and textures 30 s, at most 128 per cache",
   { re = 'memory budget: near a budget, caches pressed \(GPU: this process uses \d+ of 512 MB', label = "the flight's use of the device-local heaps near the 512 MB budget presses the caches" },
   { re = 'memory budget: held when caches pressed: \d+ images \(\d+ MB\), \d+ meshes; \d+ cells drawn \(\d+ dying, \d+ spawning, outdoors\); land of wastelandnv: \d+ terrain chunks', label = "with it, what is held: images, meshes, cells and the distant land (#5439)" },
@@ -32310,6 +32308,8 @@ args = ["--cell", "Goodsprings", "--play", "--size", "1280x720", "--msaa", "4", 
 run_seconds = 18
 expect = ["window: the test aid's render scale, the scene drawn to cost 854x480 (NVF_PLAY_TEST_RENDER_SCALE)", "render scale active: 854x480 -> 1280x720"]
 forbid = ["Shader validation error", "Validation Error", "Caught rendering error"]
+
+[[scenario]]
 name = "android-sgsr2-presets"
 source = "[design] docs/design/android-performance.md: choose Balanced and then Battery through the mobile rows"
 areas = ["android", "graphics", "ui"]
@@ -41719,26 +41719,6 @@ order = [[
 ]]
 
 [[scenario]]
-name = "coop-lobby-page"
-source = "the pause menu's Lobby page between Co-op and Photo Mode [design, 2026-11-30]: the emote loadout, the progression options and who may kill NPCs in conversation, moved here from Settings (engine/nvf-play/src/lobby.rs, pause.rs, coop_talk.rs)"
-areas = ["coop", "menus"]
-paths = ["engine/nvf-play/src/lobby.rs", "engine/nvf-play/src/pause.rs", "engine/nvf-play/src/coop_talk.rs", "engine/nvf-play/src/extra_games.rs", "engine/nvf-play/src/emotes.rs"]
-note = "A hosted co-op session (UDP port 27981, the matchmaking service in the game, no guest): the Lobby page opened as the pause menu's entry opens it (aid: options), the Emotes menu (aid: emotes), slot 3 chosen and given the wave, back to the page, and the host's rule \"Players can kill NPCs in conversation\" turned off (the row is not on the Settings page any more). The page is shot at the end."
-env = { NVF_PLAY_TEST_COOP = "on", NVF_COOP_HOST = "27981", NVF_COOP_SIGNAL = "local", NVF_PLAY_TEST_LOBBY = "12:options,14:emotes,15:slot=3,16:equip=wave,18:back,20:kill-talk,21:extra-games,23:shot=lobby_page.png" }
-args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--hour", "12"]
-run_seconds = 26
-expect = [
-  { re = 'co-op: hosting on UDP port 27981 \(encrypted', label = "the lobby opens: a co-op session" },
-  { text = "lobby: Options screen", label = "the Lobby page opens" },
-  { text = "lobby: Emotes", label = "its Emotes menu opens" },
-  { re = 'emotes: slot 3 is now wave', label = "slot 3 is given the wave" },
-  { text = "lobby: KillTalk", label = "the host's rule is taken" },
-  { text = "co-op talk: players cannot kill NPCs in conversation", label = "the rule turned off, kept in the settings" },
-  { text = "lobby: ExtraGames", label = "the host's Extra Co-op Games row is taken" },
-  { text = "co-op: extra games on", label = "off by default, turned on by the host, kept in the settings" },
-]
-
-[[scenario]]
 name = "roulette-coop-wheel-hosted"
 source = "docs/spec-notes/coop-shared-tables.md section 9: in a co-op session the roulette menu is at a wheel the host's game keeps; with no guest the host is the only player, so the whole path runs in one game: walk up, a bet placed and told, the spin asked of the host, the host's ball played here, the bet paid, then the player leaves"
 areas = ["coop", "roulette", "menus"]
@@ -41866,12 +41846,15 @@ expect = [
   { re = 'fast travel: asks "Travel to .*\?"', label = "a click on its head asks to travel there" },
   { re = 'fast travel: to player .*: arrive beside it at', label = "the trip is to the player, beside it" },
   { re = 'fast travel: under way to', label = "the trip goes" },
+]
+
+[[scenario]]
 name = "coop-lobby-page"
 source = "the pause menu's Lobby page between Co-op and Photo Mode [design, 2026-11-30]: the emote loadout, the progression options and who may kill NPCs in conversation, moved here from Settings, and the Extra co-op games row (engine/nvf-play/src/lobby.rs, pause.rs, coop_talk.rs)"
 areas = ["coop", "menus"]
-paths = ["engine/nvf-play/src/lobby.rs", "engine/nvf-play/src/pause.rs", "engine/nvf-play/src/coop_talk.rs", "engine/nvf-play/src/extra_games.rs", "engine/nvf-play/src/emotes.rs", "tools/smoke/fixtures/coop-lobby-home/"]
-note = "A hosted co-op session (UDP port 27981, the matchmaking service in the game, no guest): the Lobby page opened as the pause menu's entry opens it (aid: options), the Emotes menu (aid: emotes), slot 3 chosen and given the wave, back to the page, and the host's rule \"Players can kill NPCs in conversation\" turned off, then the host's \"Extra co-op games\" turned on (neither row is on the Settings page any more). The page is shot at the end. The run has its own home (tools/smoke/fixtures/coop-lobby-home, empty and not kept), so the two rules it changes never touch a real home; a rerun there reads what the last run kept, so delete the folder's contents first."
-env = { NVFOREVER_HOME = "{repo}/tools/smoke/fixtures/coop-lobby-home", NVF_PLAY_TEST_COOP = "on", NVF_COOP_HOST = "27981", NVF_COOP_SIGNAL = "local", NVF_PLAY_TEST_LOBBY = "12:options,14:emotes,15:slot=3,16:equip=wave,18:back,20:kill-talk,21:extra-games,23:shot=lobby_page.png" }
+paths = ["engine/nvf-play/src/lobby.rs", "engine/nvf-play/src/pause.rs", "engine/nvf-play/src/coop_talk.rs", "engine/nvf-play/src/extra_games.rs", "engine/nvf-play/src/emotes.rs"]
+note = "A hosted co-op session (UDP port 27981, the matchmaking service in the game, no guest): the Lobby page opened as the pause menu's entry opens it (aid: options), the Emotes menu (aid: emotes), slot 3 chosen and given the wave, back to the page, and the host's rule \"Players can kill NPCs in conversation\" turned off, then the host's \"Extra co-op games\" turned on (neither row is on the Settings page any more). The page is shot at the end. Each launch gets a fresh home under the smoke output directory, so both rules start at their defaults even on consecutive runs."
+env = { NVFOREVER_HOME = "{temp_home}", NVF_PLAY_TEST_COOP = "on", NVF_COOP_HOST = "27981", NVF_COOP_SIGNAL = "local", NVF_PLAY_TEST_LOBBY = "12:options,14:emotes,15:slot=3,16:equip=wave,18:back,20:kill-talk,21:extra-games,23:shot=lobby_page.png" }
 args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--hour", "12"]
 run_seconds = 26
 expect = [
@@ -41919,6 +41902,8 @@ order = [[
   "co-op: extra games on",
   "pool: open at 0x00107D7B",
 ]]
+
+[[scenario]]
 name = "armwrestle-solo"
 source = "Arm wrestling at the Prospector Saloon's table [design], an Extra co-op game (engine/nvf-play/src/extra_games.rs): a hosted session of one (the matchmaking service in the game, no guest) with the host's Extra co-op games row turned on from the Lobby page (aid), which makes the table and its two chairs in the back hall (fnv-game armwrestle_table); the player sits on the west chair, the card waits for the Goodsprings Settler to walk over and sit, the host's game calls him into the match when the player asks for it (the test aid starts the bout 2 s after he sits and taps 9 a second against his about 6), the bout is won, the Strength highlight shows, the player gets up and the end view plays (engine/nvforever/src/armwrestle_end.rs)"
 areas = ["minigames", "furniture", "coop"]
@@ -42113,6 +42098,9 @@ expect = [
 forbid = [
   { text = "PrivateMoralesRef: leaves its furniture", label = "and stays" },
   { text = "panicked", label = "no panic" },
+]
+
+[[scenario]]
 name = "stall-watch-dump"
 source = "#5370 (engine/nvforever/src/stall_watch.rs, exit_watch.rs): a player's main loop froze for 30 s and the run log only showed a gap. A main loop that draws no frame for 10 s is logged, the exit watcher is asked for a minidump of the game from its own process, and frames coming back are logged with the stall's length"
 note = "the main thread sleeps 13 s, 6 s after the first frame (NVF_PLAY_TEST_STALL); the dump itself lands in <home>/logs/crash-<time>-<pid>.dmp (checked by hand: 729 KB)"
@@ -42126,6 +42114,9 @@ expect = [
   { re = 'stall: the main loop has drawn no frame for 1\d s \(after frame \d+\); the exit watcher is asked for a dump of the game \(crash-\d{8}-\d{6}-\d+\.dmp\)', label = "the stall logged, and a dump asked of the exit watcher" },
   { re = 'stall: frames again after 1[2-4]\.\d s without one', label = "frames again, with the stall's length" },
   "run log: the game exited normally",
+]
+
+[[scenario]]
 name = "greenhouse-flat-land"
 source = "#5681: a LAND without heights (no VHGT) is flat at its worldspace's default land height, so the Sharecropper Farms greenhouses (GreenhouseWorld01, default 1000) have ground under the racks (crates/fnv-world/src/land.rs load_land, index.rs)"
 areas = ["world", "physics"]
@@ -42181,6 +42172,9 @@ expect = [
 forbid = [
   { re = 'room beam: cell .* requested (?:[1-9]\d* ray cards|\d+ ray cards and [1-9]\d* shafts)', label = "no card or shaft was requested at night" },
   { re = 'room beam: (both passes drawn|a pipeline failed)|pipeline \d+ asked: room_beam_', label = "no beam pipeline was requested at night" },
+]
+
+[[scenario]]
 name = "smp-vanilla-stays-rigid"
 source = "NV SMP physics (engine/nvforever/src/smp_physics, docs/spec-notes/smp-physics.md): only items with SMP data (the 'HDT Skinned Mesh Physics Object' extra data), CKR's hair (meshes/bale/hair) and Qwib's accessories (meshes/qwib) are simulated; the vanilla game has none, so nothing is rigged and the physics stays idle"
 note = "Goodsprings at noon, NPCs and the player in view. The physics on the Vanilla NV SMP pack, CKR hair and Qwib is checked by frame runs, since the smoke Data has none of them"

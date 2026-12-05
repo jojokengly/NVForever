@@ -231,7 +231,7 @@ fn prepare_sun_slice_hulls_culls_inline_without_marking_out_of_slice_visible() {
         ViewVisibility::HIDDEN,
     )).id();
 
-    let clip = Mat4::orthographic_rh(-20_000.0, 20_000.0, -20_000.0, 20_000.0, -20_000.0, 20_000.0);
+    let clip = bevy::math::proj::orthographic(-20_000.0, 20_000.0, -20_000.0, 20_000.0, -20_000.0, 20_000.0);
     let frustum = bevy::camera::primitives::Frustum(bevy::shape::ViewFrustum::from_clip_from_world(&clip));
     let cascade = Cascade {
         world_from_cascade: Mat4::IDENTITY,

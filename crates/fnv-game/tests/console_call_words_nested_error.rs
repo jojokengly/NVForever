@@ -306,7 +306,7 @@ fn console_stub_and_unhandled_command_keep_their_zero_result_and_traces() {
             if name == "ToggleWireframe" && unit == "Console" && traced == &opcode
     )));
     for _ in 0..2 {
-        let called = call_words(&mut game, None, "GetWindSpeed", &[], "Console").unwrap();
+        let called = call_words(&mut game, Some(OUTER), "GetThreatRatio", &["PlayerREF".into()], "Console").unwrap();
         assert_eq!(called.value, Value::ZERO);
         assert!(called.stub.is_none());
     }
@@ -316,7 +316,7 @@ fn console_stub_and_unhandled_command_keep_their_zero_result_and_traces() {
         .filter(|event| {
             matches!(&event.kind,
                 EventKind::Unhandled { name, unit, opcode }
-                    if name == "GetWindSpeed" && unit == "Console" && opcode == "0x1093"
+                    if name == "GetThreatRatio" && unit == "Console" && opcode == "0x11DE"
             )
         })
         .count();

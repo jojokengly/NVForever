@@ -2602,11 +2602,16 @@ mod tests {
         terrain_layer_def(&mut prepass);
         assert!(prepass.fragment.unwrap().shader_defs.is_empty());
         for line in [
-            "    @if(TERRAIN_LAYER && !TERRAIN_ANTI_TILING) pbr_input.material.base_color.a = standard_material(in.instance_index).base_color.a;",
+            "    @if(TERRAIN_LAYER && !TERRAIN_ANTI_TILING) pbr_input.material.base_color.a = standard_material_base_color_a(in.instance_index);",
             "    @if(TERRAIN_LAYER && !TERRAIN_ANTI_TILING && VERTEX_COLORS) pbr_input.material.base_color.a *= vin.color.a;",
         ] {
             assert!(include_str!("nif_material.wesl").contains(line), "{line}");
         }
+        let alpha = include_str!("nif_surface_bindings.wesl")
+            .split_once("fn standard_material_base_color_a(").unwrap().1
+            .split_once("\n}").unwrap().0;
+        assert!(alpha.contains("@if(BINDLESS) return material_array[material_indices[material_slot(instance_index)].material].base_color.a;"));
+        assert!(alpha.contains("@if(!BINDLESS) return pbr_bindings::material.base_color.a;"));
         assert!(crate::terrain_sampling::PBR_SOURCE.contains("p.material.base_color = vec4(p.material.base_color.rgb * terrain_base_diffuse(in.instance_index, standard.flags, taps, fp).rgb, p.material.base_color.a);"), "anti-tiled too");
         assert_eq!(NifSurfaceUniform::from(&NifSurface { terrain_repeat: 300.0, ..default() }).terrain, Vec4::new(300.0, 0.0, 0.0, 0.0));
         assert_eq!(NifSurfaceUniform::from(&NifSurface::default()).terrain, Vec4::ZERO);

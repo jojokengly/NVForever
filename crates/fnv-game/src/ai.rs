@@ -20,6 +20,9 @@ use fnv_sim::FormId;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+#[cfg(test)]
+type PackageSnapshot = (Arc<Vec<PackageActor>>, Arc<BTreeSet<FormId>>);
+
 /// Authored actor rows by loaded cell, the ordered live-cell base, and the
 /// last union with the ordered package admissions.
 pub(crate) struct AuthoredPackageActors<'a> {
@@ -36,7 +39,7 @@ pub(crate) struct AuthoredPackageActors<'a> {
     authored_package_scans: usize,
     admitted: Arc<Vec<PackageActor>>,
     #[cfg(test)]
-    test_snapshot: Option<(Arc<Vec<PackageActor>>, Arc<BTreeSet<FormId>>)>,
+    test_snapshot: Option<PackageSnapshot>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

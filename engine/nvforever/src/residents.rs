@@ -4025,12 +4025,6 @@ fn describe(data: &GameData, world: &WorldData, e: &AiEvent) -> String {
     }
 }
 
-/// Whether a place is drawn here or in a co-op guest's surroundings the host simulates
-/// (`Streamer::coop_areas`, empty outside co-op): its residents are in the high process.
-fn simulated(world: &WorldData, streamer: &Streamer, space: Space, feet: [f32; 3]) -> bool {
-    simulated_cell(world, streamer, space, simulation_grid(space, feet))
-}
-
 fn any_simulated_point(
     space: Space,
     leg: &[[f32; 3]],
@@ -4058,6 +4052,8 @@ fn simulation_grid(space: Space, feet: [f32; 3]) -> (i32, i32) {
     }
 }
 
+/// Whether a cell is drawn here or in a co-op guest's surroundings the host simulates
+/// (`Streamer::coop_areas`, empty outside co-op): its residents are in the high process.
 fn simulated_cell(world: &WorldData, streamer: &Streamer, space: Space, grid: (i32, i32)) -> bool {
     // LoadedArea::holds uses the same exterior grid and ignores feet in an interior.
     drawn_cell(world, streamer, space, grid)
