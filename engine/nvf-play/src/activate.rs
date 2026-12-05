@@ -1127,6 +1127,15 @@ pub(crate) fn activate(
     // The player's tweak: a mine's disarm is a roll on the player's skill against the
     // mine's skill requirement, and a failed one may set it off [design: docs/design/tweaks.md].
     if t.action == Action::Disarm {
+        // A co-op guest's hand on a mine is an ask to the host, whose world holds it
+        // and sets it off or takes it away for every player (`crate::mines`, module notes).
+        if script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.coop_guest) {
+            if let Some(m) = mines.as_mut() {
+                info!("activate 0x{:08X} {}: the disarm is asked of the host", t.form_id, t.name);
+                m.disarm_out.push(FormId(t.form_id));
+            }
+            return;
+        }
         let item = sim.base_of(t.form_id).and_then(|b| sim.forms.get(b)).and_then(|b| match b.data {
             BaseData::Projectile { item, .. } => item,
             _ => None,
@@ -1144,7 +1153,7 @@ pub(crate) fn activate(
                 if roll() < explode {
                     info!("activate 0x{:08X} {}: the disarm fails and sets it off ({disarm:.0} % to disarm, {explode:.0} % to go off; tweak)", t.form_id, t.name);
                     if let Some(m) = mines.as_mut() {
-                        m.set_off.push(FormId(t.form_id));
+                        m.set_off.push((FormId(t.form_id), FormId::PLAYER_REF));
                     }
                 } else {
                     info!("activate 0x{:08X} {}: the disarm fails ({disarm:.0} % to disarm; tweak)", t.form_id, t.name);

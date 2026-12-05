@@ -156,6 +156,10 @@ pub(super) struct Repl {
     blasts: Vec<(Option<u8>, Blast)>,
     /// Explosions the other players' games sent, to show and sound here ([`blasts_in`]).
     blasts_in: Vec<Blast>,
+    /// Mine messages the other side sent (the sender's id: a guest's on the host, 0 on a
+    /// guest), with where the sender stood, to act on once the game's checks pass
+    /// ([`super::traps::apply`]).
+    pub(super) traps_in: Vec<(u8, nvf_coop::repl::Trap, Option<checks::Guest>)>,
     /// The host's: guests that asked for the syncing screen's answer (`Effect::Sync`),
     /// with their serial: their whole area goes again at the next sweep, then the answer.
     sync_asked: Vec<(u8, u32)>,
@@ -346,7 +350,11 @@ fn world_values(world: &fnv_sim::World, r: FormId) -> Option<Vec<Value>> {
             }
         };
         out.push(Value::Place { cell: cell.map_or(0, |c| c.0), pos, rot, scale: scale.unwrap_or(0.0) });
-        if r.is_dynamic() && !item && !matches!(data, Some(fnv_sim::forms::BaseData::Projectile { .. })) {
+        // A made reference reaches the guests, a mine (or a charge) at rest among them: the
+        // host's world holds the one set (`nvf_play::mines`). A projectile in flight is
+        // none (it has no reference).
+        let mine = matches!(data, Some(fnv_sim::forms::BaseData::Projectile { item: Some(_), can_be_disabled: true }));
+        if r.is_dynamic() && !item && (mine || !matches!(data, Some(fnv_sim::forms::BaseData::Projectile { .. }))) {
             out.push(Value::Exists { base: base.0, cell: cell.map_or(0, |c| c.0), pos, rot });
         }
     }
@@ -657,6 +665,7 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
         r.dirty.clear();
         r.blasts.clear();
         r.blasts_in.clear();
+        r.traps_in.clear();
         if let Some(g) = game {
             g.coop_effects = None;
             // Nobody to tell: the checks of a host playing alone are not kept for later, a
@@ -869,6 +878,10 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
                     }
                 } else if let Some(l) = repl::unpack_loose(&item) {
                     host_loose(link, r, (host_checks, guest.as_ref(), phys), sim, id, l, now);
+                } else if let Some(t) = repl::unpack_trap(&item) {
+                    // A guest's mine, disarm or skills: the game side checks and acts
+                    // (`super::traps::apply`).
+                    r.traps_in.push((id, t, guest));
                 } else if let Some(b) = repl::unpack_blast(&item) {
                     // A guest's explosion: it goes to the other guests in sight of it and
                     // shows here when the host is (its damage came as hits).
@@ -1065,7 +1078,7 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
                             r.heard_place.insert(c.reference, c.value.clone());
                         }
                         if apply(sim, &mut r.slow, &c, residents.as_deref_mut(), commands) {
-                            if matches!(c.value, Value::Enabled { .. }) && !sim.is_actor(c.reference) {
+                            if matches!(c.value, Value::Enabled { .. } | Value::Exists { .. }) && !sim.is_actor(c.reference) {
                                 r.refreshed.push(c.reference);
                             }
                             if !followed {
@@ -1118,6 +1131,9 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
                     guest_loose(link, r, sim, l, &mut moved);
                 } else if let Some(b) = repl::unpack_blast(&item) {
                     r.blasts_in.push(b);
+                } else if let Some(t) = repl::unpack_trap(&item) {
+                    // The host's answer to a disarm, or a mine's fuse.
+                    r.traps_in.push((0, t, None));
                 } else if let Some(effects) = repl::unpack_effects(&item) {
                     // Played as this game's own scripts' would be (the sound at the
                     // reference, which this game has too).

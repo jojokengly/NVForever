@@ -1306,6 +1306,16 @@ the player puts down. Code: `fnv_combat::mine` (rules), `nvf_play::mines` (in pl
   Light Step perk (mines do not go off for the player), and the Explosives chance of
   setting one off while disarming, which the owner's rule leaves out.
 
+### 11a.1 Co-op [design]
+
+The host's world holds every mine; a guest's game draws them and sends asks.
+
+- A disarm or a thrown mine is a `repl::Trap` the host checks (reach, kind, room, at most 32 mines thrown by one guest lying about) and answers. The disarm roll uses the disarmer's own Explosives, Perception and Luck, which the guest tells the host.
+- A disarmed mine's item goes to the disarmer; a failed try sets the mine off for everyone when the Disarm Requires Skill tweak says so. The host's answer is the only one that counts.
+- Stand-ins and NPCs trigger mines. A player's mine spares its placer and teammates; other players only with the lobby's Friendly Fire off, and then a player's blast or hit does not hurt another player either. With it on, the original rules apply.
+- The blast is dealt once, by the host, and shown on each guest without damage.
+- Scripted traps are not part of this; they wait on the guest scripted-activation relay.
+
 ## 11b. Thrown weapons land (2026-10-24)
 
 From the ESM audit (gap 5). Code: `fnv_combat::data::ProjectileStats::lands_as_weapon`,

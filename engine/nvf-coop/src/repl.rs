@@ -31,6 +31,8 @@ pub mod kind {
     pub const LOOSE: u8 = 0x12;
     /// Both ways: an explosion that went off in the sender's world ([`super::Blast`]).
     pub const BLAST: u8 = 0x13;
+    /// Both ways: mines and traps ([`super::Trap`]).
+    pub const TRAP: u8 = 0x14;
 }
 
 /// The components of a reference.
@@ -519,6 +521,115 @@ pub fn unpack_blast(item: &[u8]) -> Option<Blast> {
     r.0.is_empty().then_some(b)
 }
 
+/// Mines and traps. The host's world holds the one set of them and runs them (who sets
+/// one off, its fuse, its blast); a guest asks and is answered.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Trap {
+    /// Guest to host: what the guest's own character brings to a mine: its Explosives and
+    /// Perception and Luck, and whether its perks keep mines from going off for it (Light
+    /// Step). The host's stand-in for the guest has none of these, so the host keeps the
+    /// guest's word (clamped) for the fuse a mine burns at, a disarm's roll and whether
+    /// the stand-in sets one off. Sent again whenever one changes.
+    Skills { explosives: u8, perception: u8, luck: u8, light_step: bool },
+    /// Guest to host: a mine the guest threw has come to rest at `pos` in cell `cell`
+    /// (0: none), turned `heading` (radians). The host makes it, owned by the guest's
+    /// stand-in, and it reaches every player as any made reference does.
+    Lay { proj: u32, cell: u32, pos: [f32; 3], heading: f32 },
+    /// Guest to host: the guest's hand is on the mine `reference`.
+    Disarm { reference: u32 },
+    /// Host to guest: what came of a [`Trap::Disarm`]: `result` is one of [`verdict`];
+    /// `item` the mine's own item, which a disarm puts in the guest's inventory.
+    Verdict { reference: u32, item: u32, result: u8 },
+    /// Host to guest: the mine `reference` was set off and burns for `millis` ms, so the
+    /// guest's copy blinks and ticks as the host's does.
+    Fuse { reference: u32, millis: u16 },
+}
+
+/// The host's answers to a [`Trap::Disarm`].
+pub mod verdict {
+    /// Disarmed: the item is the guest's now, and its game gives the experience.
+    pub const DISARMED: u8 = 0;
+    /// The disarm failed; the mine is still armed.
+    pub const FAILED: u8 = 1;
+    /// The disarm failed and set it off.
+    pub const SET_OFF: u8 = 2;
+    /// Nothing to disarm: gone already, out of reach or no mine.
+    pub const REFUSED: u8 = 3;
+}
+
+pub fn pack_trap(t: &Trap) -> Vec<u8> {
+    let mut b = vec![kind::TRAP];
+    let mut u = |v: u32| b.extend_from_slice(&v.to_le_bytes());
+    match *t {
+        Trap::Skills { explosives, perception, luck, light_step } => {
+            u(0);
+            u(u32::from(explosives) | u32::from(perception) << 8 | u32::from(luck) << 16 | u32::from(light_step) << 24);
+        }
+        Trap::Lay { proj, cell, pos, heading } => {
+            u(1);
+            u(proj);
+            u(cell);
+            for v in pos.iter().chain(std::iter::once(&heading)) {
+                u(v.to_bits());
+            }
+        }
+        Trap::Disarm { reference } => {
+            u(2);
+            u(reference);
+        }
+        Trap::Verdict { reference, item, result } => {
+            u(3);
+            u(reference);
+            u(item);
+            u(u32::from(result));
+        }
+        Trap::Fuse { reference, millis } => {
+            u(4);
+            u(reference);
+            u(u32::from(millis));
+        }
+    }
+    b
+}
+
+/// A [`kind::TRAP`] item (None: it does not parse, a float is not finite, or a value is
+/// out of its range).
+pub fn unpack_trap(item: &[u8]) -> Option<Trap> {
+    let (&k, rest) = item.split_first()?;
+    if k != kind::TRAP {
+        return None;
+    }
+    let mut r = Reader(rest);
+    let t = match r.u32()? {
+        0 => {
+            let w = r.u32()?;
+            if w >> 24 > 1 {
+                return None;
+            }
+            Trap::Skills { explosives: w as u8, perception: (w >> 8) as u8, luck: (w >> 16) as u8, light_step: w >> 24 == 1 }
+        }
+        1 => {
+            let (proj, cell) = (r.u32()?, r.u32()?);
+            let pos = r.finite3()?;
+            Trap::Lay { proj, cell, pos, heading: r.finite()? }
+        }
+        2 => Trap::Disarm { reference: r.u32()? },
+        3 => {
+            let (reference, item, result) = (r.u32()?, r.u32()?, r.u32()?);
+            if result > u32::from(verdict::REFUSED) {
+                return None;
+            }
+            Trap::Verdict { reference, item, result: result as u8 }
+        }
+        4 => {
+            let (reference, millis) = (r.u32()?, r.u32()?);
+            Trap::Fuse { reference, millis: u16::try_from(millis).ok()? }
+        }
+        _ => return None,
+    };
+    r.0.is_empty().then_some(t)
+}
+
 /// A visible side effect of a host script, played by each guest; and, the other way,
 /// the syncing screen's ask ([`Effect::Sync`]).
 #[derive(Clone, Debug, PartialEq)]
@@ -870,12 +981,41 @@ mod tests {
     /// guard lets through, and none shares a number.
     #[test]
     fn the_kinds_are_ones_the_guard_lets_through() {
-        let all = [kind::CHANGES, kind::DIGEST, kind::EFFECTS, kind::CARRY, kind::LOOSE, kind::BLAST];
+        let all = [kind::CHANGES, kind::DIGEST, kind::EFFECTS, kind::CARRY, kind::LOOSE, kind::BLAST, kind::TRAP];
         for k in all {
             assert!(k <= crate::guard::ITEM_KIND_MAX);
         }
         assert!(all.iter().enumerate().all(|(i, a)| all[i + 1..].iter().all(|b| a != b)));
         assert!(all[..2].iter().all(|k| *k <= 0x0F) && all[2..].iter().all(|k| (0x10..=0x2F).contains(k)));
+    }
+
+    #[test]
+    fn every_trap_message_round_trips_and_refuses_what_is_not_one() {
+        let all = [
+            Trap::Skills { explosives: 100, perception: 10, luck: 1, light_step: true },
+            Trap::Skills { explosives: 0, perception: 0, luck: 0, light_step: false },
+            Trap::Lay { proj: 0x0000_43FA, cell: 0x0010_4C00, pos: [-12000.5, 300.0, 64.25], heading: 1.5 },
+            Trap::Disarm { reference: 0x0017_2DB5 },
+            Trap::Verdict { reference: 0xFF00_0042, item: 0x433C, result: verdict::SET_OFF },
+            Trap::Fuse { reference: 0x0017_2DDA, millis: 2030 },
+        ];
+        for t in all {
+            assert_eq!(unpack_trap(&pack_trap(&t)), Some(t));
+            let mut long = pack_trap(&t);
+            long.push(0);
+            assert_eq!(unpack_trap(&long), None, "trailing bytes: {t:?}");
+            assert_eq!(unpack_trap(&pack_trap(&t)[..pack_trap(&t).len() - 1]), None, "short: {t:?}");
+        }
+        for bad in [f32::NAN, f32::INFINITY] {
+            assert_eq!(unpack_trap(&pack_trap(&Trap::Lay { proj: 1, cell: 0, pos: [0.0, bad, 0.0], heading: 0.0 })), None, "position not finite");
+            assert_eq!(unpack_trap(&pack_trap(&Trap::Lay { proj: 1, cell: 0, pos: [0.0; 3], heading: bad })), None, "heading not finite");
+        }
+        assert_eq!(unpack_trap(&[kind::LOOSE, 2, 0, 0, 0, 1, 0, 0, 0]), None, "another kind");
+        assert_eq!(unpack_trap(&[kind::TRAP, 9, 0, 0, 0]), None, "a tag there is not");
+        assert_eq!(unpack_trap(&pack_trap(&Trap::Verdict { reference: 1, item: 2, result: 4 })), None, "a verdict there is not");
+        assert_eq!(unpack_trap(&[kind::TRAP, 0, 0, 0, 0, 0, 0, 0, 2]), None, "a flag that is neither 0 nor 1");
+        assert_eq!(unpack_trap(&[kind::TRAP, 4, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0]), None, "a fuse past 65 seconds");
+        assert_eq!(unpack_trap(&[kind::TRAP]), None, "empty");
     }
 
     #[test]

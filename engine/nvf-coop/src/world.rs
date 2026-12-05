@@ -29,6 +29,10 @@
 //!   [`BLAST_REACH`] of the guest's feet by its last accepted state, and, when the host
 //!   knows its forms, an explosion record. The rate is the
 //!   guard's (a burst of 24, 12 a second).
+//! - **Trap** ([`check_trap`]): a guest's skills, the mine it threw (`Trap::Lay`: the pose
+//!   finite and within [`DROP_REACH`] of the guest's feet) and its disarm are the only
+//!   mine items a guest sends; the host's answers (`Trap::Verdict`, `Trap::Fuse`) are the
+//!   host's only. Whether a mine is there, armed and within reach is the game side's.
 //! - **Effects**: a guest's effects item holds the syncing screen's ask
 //!   (`Effect::Sync { done: false }`) alone; any other effect is the host's only. The
 //!   ask's rate is the guard's (one per 5 seconds).
@@ -48,7 +52,7 @@ use std::time::Duration;
 
 use crate::guard::{Ctx, Kind, LastState, Reason, Rule, Subject, Verdict};
 use crate::net::{HitView, Msg};
-use crate::repl::{self, kind, Blast, Carry, Effect, Loose};
+use crate::repl::{self, kind, Blast, Carry, Effect, Loose, Trap};
 
 /// The most damage one hit may deal [design: well above any vanilla weapon's critical
 /// hit with every bonus on it].
@@ -89,6 +93,7 @@ pub mod why {
     pub const DROP_ITEM: &str = "drop not an item";
     pub const BLAST_REACH: &str = "blast out of reach";
     pub const BLAST_FORM: &str = "blast not an explosion";
+    pub const TRAP_REACH: &str = "mine out of reach";
     pub const EFFECTS_ONE: &str = "effects item not one ask";
     pub const DIGEST_REFS: &str = "digest too long";
     pub const REVIVE_BY: &str = "revive by another";
@@ -102,6 +107,7 @@ pub fn add_world_rules(add: &mut impl FnMut(Kind, Box<dyn Rule>)) {
     add(Kind::Item(kind::CARRY), Box::new(CarryRule));
     add(Kind::Item(kind::LOOSE), Box::new(LooseRule));
     add(Kind::Item(kind::BLAST), Box::new(BlastRule));
+    add(Kind::Item(kind::TRAP), Box::new(TrapRule));
     add(Kind::Item(kind::EFFECTS), Box::new(EffectsRule));
     add(Kind::Item(kind::DIGEST), Box::new(DigestRule));
     add(Kind::Item(kind::CHANGES), Box::new(HostOnlyItem));
@@ -201,6 +207,24 @@ pub fn check_blast(ctx: &Ctx, b: &Blast) -> Verdict {
     Verdict::Accept
 }
 
+/// A guest's mine messages (module notes).
+pub fn check_trap(ctx: &Ctx, t: &Trap) -> Verdict {
+    match *t {
+        Trap::Skills { .. } | Trap::Disarm { .. } => Verdict::Accept,
+        Trap::Lay { proj, pos, heading, .. } => {
+            if proj == 0 || !finite(&pos) || !heading.is_finite() {
+                return Verdict::Drop(Reason::Bounds);
+            }
+            let Some(last) = ctx.last else { return rule(why::NO_STATE) };
+            if distance(pos, last.feet) > DROP_REACH {
+                return rule(why::TRAP_REACH);
+            }
+            Verdict::Accept
+        }
+        Trap::Verdict { .. } | Trap::Fuse { .. } => Verdict::Drop(Reason::HostOnly),
+    }
+}
+
 /// A guest's effects (module notes).
 pub fn check_effects(effects: &[Effect]) -> Verdict {
     match effects {
@@ -263,6 +287,18 @@ impl Rule for BlastRule {
     fn check(&self, ctx: &Ctx, subject: &Subject) -> Verdict {
         match item(subject, repl::unpack_blast) {
             Ok(b) => check_blast(ctx, &b),
+            Err(v) => v,
+        }
+    }
+}
+
+/// [`check_trap`] on [`kind::TRAP`] items.
+pub struct TrapRule;
+
+impl Rule for TrapRule {
+    fn check(&self, ctx: &Ctx, subject: &Subject) -> Verdict {
+        match item(subject, repl::unpack_trap) {
+            Ok(t) => check_trap(ctx, &t),
             Err(v) => v,
         }
     }
@@ -448,6 +484,25 @@ mod tests {
             assert_eq!(check_carry(&c, &Carry { rot: [0.0, bad, 0.0], ..carry([0.0; 3]) }), Verdict::Drop(Reason::Bounds));
         }
         assert_eq!(check_carry(&ctx(Kind::Item(kind::CARRY), None, now, None), &carry([0.0; 3])), refused(why::NO_STATE));
+    }
+
+    #[test]
+    fn a_guests_mine_messages_are_its_own_and_the_hosts_answers_are_not_a_guests() {
+        let now = Instant::now();
+        let c = ctx(Kind::Item(kind::TRAP), Some(last(0, now)), now, None);
+        let lay = |pos: [f32; 3]| Trap::Lay { proj: 0x43FA, cell: 0x33, pos, heading: 0.5 };
+        assert_eq!(check_trap(&c, &lay([100.0, 0.0, 100.0])), Verdict::Accept);
+        assert_eq!(check_trap(&c, &lay([DROP_REACH - 1.0, 0.0, 100.0])), Verdict::Accept);
+        assert_eq!(check_trap(&c, &lay([DROP_REACH + 50.0, 0.0, 100.0])), refused(why::TRAP_REACH), "thrown from far off");
+        assert_eq!(check_trap(&c, &lay([f32::NAN, 0.0, 0.0])), Verdict::Drop(Reason::Bounds));
+        assert_eq!(check_trap(&c, &Trap::Lay { proj: 1, cell: 0, pos: [0.0; 3], heading: f32::INFINITY }), Verdict::Drop(Reason::Bounds));
+        assert_eq!(check_trap(&c, &Trap::Lay { proj: 0, cell: 0, pos: [0.0; 3], heading: 0.0 }), Verdict::Drop(Reason::Bounds), "no projectile");
+        assert_eq!(check_trap(&ctx(Kind::Item(kind::TRAP), None, now, None), &lay([0.0; 3])), refused(why::NO_STATE));
+        assert_eq!(check_trap(&c, &Trap::Disarm { reference: 0x0017_2DB5 }), Verdict::Accept);
+        assert_eq!(check_trap(&c, &Trap::Skills { explosives: 255, perception: 255, luck: 255, light_step: true }), Verdict::Accept, "clamped by the host's game side");
+        // Only the host answers or counts a fuse down.
+        assert_eq!(check_trap(&c, &Trap::Verdict { reference: 1, item: 2, result: repl::verdict::DISARMED }), Verdict::Drop(Reason::HostOnly));
+        assert_eq!(check_trap(&c, &Trap::Fuse { reference: 1, millis: 1000 }), Verdict::Drop(Reason::HostOnly));
     }
 
     fn dropped(count: i32, pos: [f32; 3]) -> Loose {

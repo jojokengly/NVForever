@@ -7925,9 +7925,7 @@ impl<'a> Game<'a> {
             Outcome::Teleported { cell, pos, .. } => self.note_relocated(actor, cell, pos),
             // A placed mine disarmed by the player gives its XP (`crate::experience`).
             Outcome::Disarmed { .. } if actor == FormId::PLAYER_REF => {
-                self.count_stat(crate::misc_stats::MINES_DISARMED, 1.0);
-                let x = crate::experience::mine_disarm_xp(self);
-                crate::experience::award(self, crate::experience::Source::DisarmMine, x);
+                self.mine_disarmed();
                 // The player's tweak picks the disarmed mine up [design: docs/design/tweaks.md].
                 if let (true, Outcome::Disarmed { placed: Some(p), .. }) = (self.tweaks.pick_up_disarmed, &act.outcome) {
                     let p = *p;

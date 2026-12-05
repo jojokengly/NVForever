@@ -1421,7 +1421,7 @@ fn swapping_equal_ref_count_cells_advances_ref_cell_rev_and_invalidates_mines_id
     p.load(&ctx, cell_a);
     let len_a = p.ref_cell.len();
     let rev_a = p.ref_cell_or_created_rev();
-    let key_a = crate::mines::mines_idle_key(&sim, &p, None);
+    let key_a = crate::mines::mines_idle_key(&sim, &p, None, 0);
     assert!(len_a > 0 && rev_a > 0);
 
     // Swap cell A for cell B with the exact same ref count: len() matches, but the revision
@@ -1430,6 +1430,6 @@ fn swapping_equal_ref_count_cells_advances_ref_cell_rev_and_invalidates_mines_id
     p.load(&ctx, cell_b);
     assert_eq!(p.ref_cell.len(), len_a);
     assert!(p.ref_cell_or_created_rev() > rev_a);
-    let key_b = crate::mines::mines_idle_key(&sim, &p, None);
+    let key_b = crate::mines::mines_idle_key(&sim, &p, None, 0);
     assert_ne!(key_a, key_b);
 }

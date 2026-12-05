@@ -189,6 +189,7 @@ mod story;
 mod syncing;
 mod tables;
 mod casino_tables;
+mod traps;
 
 pub use connect::set_load_order;
 pub use leave::HoldLeave;
@@ -609,6 +610,7 @@ impl Plugin for CoopPlugin {
             )
             .add_systems(Update, hold_joining_world.before(nvf_play::PlaySet::Scripts))
             .add_systems(Update, (track_place, hand_over_on_load))
+            .add_systems(Update, traps::traps.after(replication::replicate))
             .add_systems(Update, (replication::dismember_out.before(replication::replicate), replication::dismember_in.after(replication::replicate)))
             .add_systems(Update, (replication::blasts_out.before(replication::replicate), replication::blasts_in.after(replication::replicate)))
             .add_systems(Update, (replication::corpses_out.before(replication::replicate), replication::corpses_in.after(replication::replicate)))
