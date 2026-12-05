@@ -843,7 +843,7 @@ pub fn read_input(
     mut control: ResMut<PlayerControl>,
     mut intent: ResMut<MoveIntent>,
     mut seat: ResMut<crate::furniture::PlayerSeat>,
-    driven: Option<Res<ViewDriven>>,
+    (driven, cam_layers): (Option<Res<ViewDriven>>, Option<Res<crate::codemod_p2b::CameraLayerState>>),
     (held_sneak, touch_switch, touch_move, tweaks): MovementContext<'_>,
 ) {
     // All early-return paths publish neutral Jump, including a loading/arm cover.
@@ -852,7 +852,7 @@ pub fn read_input(
         *intent = MoveIntent::default();
         return;
     }
-    if driven.is_some_and(|d| d.0) {
+    if driven.is_some_and(|d| d.0) || cam_layers.as_deref().is_some_and(|c| c.locks_player_movement()) {
         // An animation has the view: the player stays where it plays it.
         control.auto_move = false;
         *intent = MoveIntent::default();
@@ -2005,8 +2005,12 @@ fn step(
             let agility = stat_pace.as_deref().map_or(1.0, |p| p.1);
             c.params.jump_height = base.jump_height * t.crippled_leg_jump.powi(legs) * speed * agility;
         }
+        if jump_events.wants_ground_info() {
+            c.set_track_ground_info(true);
+        }
         let s = p.world.move_character(c, CharacterInput { velocity: go, jump: intent.jump && i == 0, vertical: vz, view });
         jump_events.record(FormId::PLAYER_REF, &s);
+        jump_events.record_movement(FormId::PLAYER_REF, dt, c, &s);
         if inertia.ground() {
             // A landing lands into the inertia, not the game's landing speed profile; a
             // hard one takes speed out of it (Landing weight).
@@ -2113,6 +2117,7 @@ fn move_npcs(
     for ((id, b, _), (was_footing, s, push)) in moving.into_iter().zip(plans) {
         world.apply_move(&b.ch, push);
         jump_events.record(FormId(id), &s);
+        jump_events.record_movement(FormId(id), dt, &b.ch, &s);
         let (f, from) = (b.ch.feet, b.prev_feet);
         b.lift.step(f[2] - from[2], (f[0] - from[0]).hypot(f[1] - from[1]), was_footing && crate::phys::step_lift::footing(&b.ch), dt);
         if let Some((height, air_time)) = falls.as_deref_mut().and_then(|f| f.step(id, b.prev_feet[2], &s, dt)) {

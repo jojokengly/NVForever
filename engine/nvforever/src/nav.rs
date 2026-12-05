@@ -79,6 +79,35 @@ pub struct NavState {
     startup: Vec<(bool, String)>,
 }
 
+impl NavState {
+    /// Plan a deterministic navmesh path within `space` from `from` to `to` via
+    /// [`NavGraph::find_path`] (Code Mods 0.2 Phase 2B — `world-query.find-navmesh-path`).
+    #[allow(dead_code)]
+    pub fn find_navmesh_path(
+        &self,
+        space: Space,
+        from: [f32; 3],
+        to: [f32; 3],
+    ) -> Result<Vec<[f32; 3]>, String> {
+        if !from.iter().all(|v| v.is_finite()) || !to.iter().all(|v| v.is_finite()) {
+            return Err("non-finite navmesh path coordinates".to_string());
+        }
+        let path = self
+            .graph
+            .find_path(Place { space, pos: from }, Place { space, pos: to }, &PathParams::default())
+            .map_err(|e| e.to_string())?;
+        let mut points = Vec::new();
+        for leg in path.legs {
+            for pt in leg.points {
+                if points.last().copied() != Some(pt) {
+                    points.push(pt);
+                }
+            }
+        }
+        Ok(points)
+    }
+}
+
 pub(crate) fn space_of_cell(world: &WorldData, cell: u32) -> Option<Space> {
     let c = world.index.cells.get(&cell)?;
     Some(match c.world {

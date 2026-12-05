@@ -2279,6 +2279,7 @@ fn time_multiplier(
     sound: Option<ResMut<crate::audio_out::SoundSpeed>>,
     mut clock: ResMut<Time<Virtual>>,
     mut player_scale: ResMut<PlayerTimeScale>,
+    mod_time: Option<Res<crate::codemod_p2b::TimeScaleLayerState>>,
     (mut told, mut told_turbo): (Local<Option<f32>>, Local<Option<f32>>),
 ) {
     let Some(rt) = script.rt.as_mut() else { return };
@@ -2297,8 +2298,12 @@ fn time_multiplier(
         }
     }
     // A VATS camera shot's Player time multiplier: the player against the world it slows
-    // (`kill_cam::KillCam::player_scale`).
-    let exempt = 1.0 / turbo.max(0.01) * kill_cam.as_deref().and_then(|k| k.player_scale()).unwrap_or(1.0);
+    // (`kill_cam::KillCam::player_scale`), plus any active Code Mods 0.2 time-scale layer
+    // (empty-layer fast path leaves vanilla `sgtm` / Turbo / VATS 100% untouched).
+    let mod_active = mod_time.as_deref().filter(|m| !m.is_empty());
+    let mod_world = mod_active.map_or(1.0, |m| m.effective_world_scale());
+    let mod_player_comp = mod_active.map_or(1.0, |m| m.player_compensation());
+    let exempt = 1.0 / turbo.max(0.01) * kill_cam.as_deref().and_then(|k| k.player_scale()).unwrap_or(1.0) * mod_player_comp;
     if (player_scale.0 - exempt).abs() > 1e-6 {
         player_scale.0 = exempt;
     }
@@ -2308,7 +2313,7 @@ fn time_multiplier(
     // Sounds follow VATS's own sound scale: while targets are chosen, no slower than firing
     // (`VatsMode::sound_scale`, #3784).
     let vats_sound = kill_scale.unwrap_or_else(|| vats.as_deref().map_or(1.0, |v| v.sound_scale()));
-    let others = scale.map_or(1.0, |s| s.0.max(0.0)) * wheel.map_or(1.0, |w| w.time_scale()) * turbo;
+    let others = scale.map_or(1.0, |s| s.0.max(0.0)) * wheel.map_or(1.0, |w| w.time_scale()) * turbo * mod_world;
     let engine = others * vats_scale;
     let want = asked * engine;
     if (clock.relative_speed() - want).abs() > 1e-6 {
