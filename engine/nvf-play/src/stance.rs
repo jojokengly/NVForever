@@ -27,7 +27,7 @@
 //!
 //! **Sprint and the perks**: the speed perks and stats already scale every gait
 //! (`crate::player::PerkSpeed`, Modify Run Speed perks; `crate::player::StatSpeed`, Speed
-//! Mult and armour; `crate::player::RunPace`): the Sprint feature multiplies the run speed
+//! Mult and armour; `crate::player::WeaponPace`): the Sprint feature multiplies the run speed
 //! they give, so they apply to it, and spends AP through the same paths the game's AP costs
 //! use (`crate::combat`, the AP actor value), so the AP perks apply.
 //!

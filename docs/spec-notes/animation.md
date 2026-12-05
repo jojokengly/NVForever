@@ -363,6 +363,16 @@ over the cycle (no rotation); the distance over the cycle divided by its length:
 | `sneakmtbackward.kf` / `sneakmtfastbackward.kf` | 1.733 / 0.933 | 83.5 / 100.6 | 48.2 / 107.8 |
 | `swimmtforward.kf` | 1.600 | 180.0 | 112.5 |
 
+The other weapon walking clips' speeds [observed: `fnvtool actor locomotion` on
+`meshes\characters\_male`, 2026-11-30, #5027]: `1hmbackward.kf` and `h2hbackward.kf` 87.4
+(1.133 s); `2hlforward.kf` 81.2 (1.267 s) and `2hlbackward.kf` 87.2 (1.133 s), as the `1hp`
+ones; `2hhbackward.kf` 82.3 (1.200 s); `1hpright.kf` 82.6 and `h2hright.kf` 82.8 (1.200 s).
+`2hr` and `2ha` have no walking-back clip, and `2hm` and `1gt` no walking clips at all
+(§9.1). Each weapon's `fastbackward.kf` is listed twice, at 0.733 s (317.6) and at 0.800 s
+(321.9); which one the game plays is not known. Its `fastforward.kf` runs at 353.8 (`2hr`
+364.0). `nvf-play` takes the walking-back ratios for its speeds with a weapon out
+(physics.md §6.3).
+
 The weapons' own clips stride about alike [observed: `kf_layer_survey` with `KF_ROOT=1` on
 `Fallout - Meshes.bsa`, 2026-11-29, #4941]: every forward walk 98–103 units a cycle and every
 forward run 283–291, so at one ground speed no weapon's clips step more than about 5% faster

@@ -390,7 +390,8 @@ pub struct TweakSettings {
     pub vats_hip_fire: bool,
     /// `bNoPipBoyInCombat`: the Pip-Boy does not open while something fights the player.
     pub no_pipboy_in_combat: bool,
-    /// `bNoEquippedWeaponMovementPenalty`: a drawn two-handed weapon does not slow the run.
+    /// `bNoEquippedWeaponMovementPenalty`: a weapon out, the fists too, never slows the player
+    /// (`crate::combat`'s `weapon_pace`, #5027).
     pub no_weapon_move_penalty: bool,
     /// `bUnequipBrokenArmor`: the player's armour comes off when it breaks.
     pub unequip_broken_armor: bool,
@@ -2042,7 +2043,7 @@ impl Plugin for TweaksPlugin {
         amount!(app, "robot-heal-base", "Scrap Metal: Health Each", "Health one Scrap Metal gives a robot companion. (Stewie's Tweaks bRobotCompanionsHealWithScrapMetal, fBase)", 200.0, f32, game.robot_heal_base);
         amount!(app, "robot-heal-per-repair", "Scrap Metal: Health per 10 Repair", "Health added for each 10 points of your Repair skill. (Stewie's Tweaks bRobotCompanionsHealWithScrapMetal, fRepairMult)", 50.0, f32, game.robot_heal_per_repair);
         amount!(app, "robot-heal-expert", "Scrap Metal: Robotics Expert Bonus", "Health added when you have Robotics Expert. (Stewie's Tweaks bRobotCompanionsHealWithScrapMetal, fRoboticsExpertBonus)", 200.0, f32, game.robot_heal_expert);
-        switch!(app, "no-weapon-move-penalty", "No Weapon Movement Penalty", "A drawn two-handed weapon does not slow the player's run. (Stewie's Tweaks bNoEquippedWeaponMovementPenalty)", no_weapon_move_penalty);
+        switch!(app, "no-weapon-move-penalty", "No Weapon Movement Penalty", "A weapon out, fists included, never slows the player: forward at the speed with nothing out. (Stewie's Tweaks bNoEquippedWeaponMovementPenalty)", no_weapon_move_penalty);
         switch!(app, "unequip-broken-armor", "Unequip Broken Armour", "The player's armour is taken off when it breaks, staying in the inventory. (Stewie's Tweaks bUnequipBrokenArmor)", unequip_broken_armor);
         switch!(app, "hide-crosshair-first", "No Crosshair in First Person", "The crosshair is not drawn in first person; the activation prompt stays. (Stewie's Tweaks bHideCrosshairInFirstPerson)", hide_crosshair_first);
         switch!(app, "hide-crosshair-third", "No Crosshair in Third Person", "The crosshair is not drawn in third person; the activation prompt stays. (Stewie's Tweaks bHideCrosshairInThirdPerson)", hide_crosshair_third);

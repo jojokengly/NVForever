@@ -111,6 +111,12 @@ pub struct Rules {
     /// role, from its name; design: applied to every two-handed weapon, the owner's
     /// playtest list 5 item 61].
     pub move_2h_penalty: f32,
+    /// What an actor's speed with nothing out is divided by with a weapon out, the fists
+    /// too (`fMoveNoWeaponMult`) [documented: GECK wiki Movement Settings, default 1.1,
+    /// "Movement speed is multiplied by this when the actor's weapon is holstered, or the
+    /// actor has no weapon equipped"]; the player's (`nvf_play::combat`'s `weapon_pace`,
+    /// #5027, physics.md §6.3).
+    pub move_no_weapon_mult: f32,
     /// The attack AP cost of each kind of weapon without its own (`fActionPointsAttack…`;
     /// VATS mode, docs/design/vats-mode.md §7.1).
     pub ap_attack: crate::vats::ApAttack,
@@ -185,6 +191,7 @@ const SETTINGS: &[(&str, f32)] = &[
     ("fDamagePowerAttackBackBonus", 2.0),
     ("fDamagePowerAttackSideBonus", 2.0),
     ("fMove2HBigPenalty", 0.1),
+    ("fMoveNoWeaponMult", 1.1),
     // VATS mode's AP (docs/design/vats-mode.md §7): no wiki defaults; FalloutNV.esm's
     // values [observed].
     ("fActionPointsAttackPistol", 20.0),
@@ -290,6 +297,7 @@ impl Rules {
             power_attack_back: n(),
             power_attack_side: n(),
             move_2h_penalty: n(),
+            move_no_weapon_mult: n(),
             ap_attack: crate::vats::ApAttack {
                 pistol: n(),
                 rifle: n(),

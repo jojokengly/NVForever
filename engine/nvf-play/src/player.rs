@@ -279,9 +279,10 @@ pub fn read_keys(c: &mut Controls, intent: &mut MoveIntent, pressed: impl Fn(Key
 /// Jump is held now (the Jump Swims Upwards tweak reads it in the step) [design: docs/design/tweaks.md].
 static JUMP_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Speed backwards as a fraction of the forward speed [observed: 272.8 against 344 units/s
-/// running, capture mv_values, physics.md §6.3]. Sideways and diagonal speeds were not
-/// measured (the strafe runs hit a wall); they take the forward speed [hypothesis].
+/// Speed backwards as a fraction of the forward speed with nothing out [observed: 272.8
+/// against 344 units/s running, capture mv_values; 67.3 against 85.0 walking, capture
+/// mv_weapon_speeds; physics.md §6.3]. A weapon out has its own ([`weapon_back_share`],
+/// [`WEAPON_BACK_RUN_SHARE`]).
 pub const BACK_SPEED_FRACTION: f32 = 272.8 / 344.0;
 
 /// Speed while sneaking as a fraction of the speed otherwise [observed: 197.7 against 344
@@ -289,11 +290,85 @@ pub const BACK_SPEED_FRACTION: f32 = 272.8 / 344.0;
 /// the same fraction walking is hypothesis].
 pub const SNEAK_SPEED_FRACTION: f32 = 197.7 / 344.0;
 
-/// Horizontal velocity (game x, y) for an intent at a compass heading: diagonals not
-/// faster; straight backwards at [`BACK_SPEED_FRACTION`] of the speed, scaling with the
-/// backward share of a diagonal [hypothesis for diagonals]; sneaking at
-/// [`SNEAK_SPEED_FRACTION`].
+/// Speed sideways as a fraction of the forward speed with nothing out, whatever is out
+/// [observed walking: 61.2 against 85.0 with nothing out, and 62.3, 61.2 and 64.5 with the
+/// 9mm Pistol, the Varmint Rifle and the fists out, capture mv_weapon_speeds, physics.md
+/// §6.3; running sideways at the same fraction is hypothesis].
+pub const SIDE_SPEED_FRACTION: f32 = 61.2 / 85.0;
+
+/// Running straight back with a weapon out, as a share of that weapon's forward run
+/// [hypothesis: the weapons' running clips' ratio, `fastbackward` 321.9 against
+/// `fastforward` 353.8 units/s (animation.md §9.2), as walking back follows the walking
+/// clips' ratio (physics.md §6.3); not measured in the original].
+pub const WEAPON_BACK_RUN_SHARE: f32 = 321.9 / 353.8;
+
+/// What the weapon out keeps of the player's speed, set each frame by `crate::combat`'s
+/// `weapon_pace` (#5027, physics.md §6.3); [`WeaponPace::HOLSTERED`] with nothing out.
+#[derive(Resource, Debug, Clone, Copy, PartialEq)]
+pub struct WeaponPace {
+    /// The share of the forward walking speed kept.
+    pub walk: f32,
+    /// The share of the forward running speed kept.
+    pub run: f32,
+    /// Walking straight back, as a share of this forward walk.
+    pub back_walk: f32,
+    /// Running straight back, as a share of this forward run.
+    pub back_run: f32,
+}
+
+impl WeaponPace {
+    /// Nothing out.
+    pub const HOLSTERED: WeaponPace = WeaponPace { walk: 1.0, run: 1.0, back_walk: BACK_SPEED_FRACTION, back_run: BACK_SPEED_FRACTION };
+}
+
+impl Default for WeaponPace {
+    fn default() -> Self {
+        WeaponPace::HOLSTERED
+    }
+}
+
+/// Walking straight back with a weapon out, as a share of that weapon's forward walk, by
+/// its stance's clip prefix (`fnv_actor::weapon::AnimType::prefix`; the fists `h2h`)
+/// [observed: capture mv_weapon_speeds, physics.md §6.3, against the forward walk
+/// `crate::combat` gives (85.0 / 1.1, and × 0.9 for a two-handed weapon): the 9mm Pistol
+/// 83.1, the fists 88.6, the Varmint Rifle 74.9 units/s]. [hypothesis for the others: `1hm`
+/// as the fists and `2hl` as the pistol (the same walking clips' speeds, animation.md
+/// §9.2); `2hh` its own walking clips' ratio, 82.3 / 84.7 (the clips' ratio was within 2%
+/// of the measured one for the pistol and the fists); the rest have no walking-back clip of
+/// their own, as the rifle.]
+pub fn weapon_back_share(prefix: &str) -> f32 {
+    match prefix {
+        "h2h" | "1hm" => 88.6 / (85.0 / 1.1),
+        "1hp" | "2hl" => 83.1 / (85.0 / 1.1),
+        "2hh" => 82.3 / 84.7,
+        _ => 74.9 / (85.0 / 1.1 * 0.9),
+    }
+}
+
+/// The share of the gait's speed kept moving in the direction (`forward`, `right`): `ahead`
+/// straight forward, `ahead × back` straight back, [`SIDE_SPEED_FRACTION`] sideways, and a
+/// diagonal between the two by how much of each it is (the shares weighted by |forward| and
+/// |right| over their sum, as `fnv_actor::player_clips::direction_weights` blends the clips)
+/// [hypothesis for diagonals]. 0 when not moving.
+pub fn direction_speed_share(forward: f32, right: f32, ahead: f32, back: f32) -> f32 {
+    let (f, r) = (forward.abs(), right.abs());
+    if f + r < 1e-6 {
+        return 0.0;
+    }
+    let along = if forward < 0.0 { ahead * back } else { ahead };
+    (f * along + r * SIDE_SPEED_FRACTION) / (f + r)
+}
+
+/// Horizontal velocity (game x, y) for an intent at a compass heading, with nothing out
+/// ([`velocity_with`]).
 pub fn velocity(intent: &MoveIntent, heading: f32, speeds: MoveSpeeds) -> [f32; 2] {
+    velocity_with(intent, heading, speeds, WeaponPace::HOLSTERED)
+}
+
+/// Horizontal velocity (game x, y) for an intent at a compass heading: the gait's speed
+/// times the direction's share ([`direction_speed_share`]) of what the weapon out keeps
+/// (`pace`); diagonals not faster; sneaking at [`SNEAK_SPEED_FRACTION`].
+pub fn velocity_with(intent: &MoveIntent, heading: f32, speeds: MoveSpeeds, pace: WeaponPace) -> [f32; 2] {
     let (s, c) = heading.sin_cos();
     // Forward is (sin h, cos h); right is forward turned 90° clockwise, (cos h, −sin h).
     let v = [s * intent.forward + c * intent.right, c * intent.forward - s * intent.right];
@@ -301,11 +376,8 @@ pub fn velocity(intent: &MoveIntent, heading: f32, speeds: MoveSpeeds) -> [f32; 
     if len < 1e-6 {
         return [0.0, 0.0];
     }
-    let mut speed = if intent.walk { speeds.walk } else { speeds.run };
-    if intent.forward < 0.0 {
-        let back_share = -intent.forward / intent.forward.hypot(intent.right);
-        speed *= 1.0 - back_share * (1.0 - BACK_SPEED_FRACTION);
-    }
+    let (gait, ahead, back) = if intent.walk { (speeds.walk, pace.walk, pace.back_walk) } else { (speeds.run, pace.run, pace.back_run) };
+    let mut speed = gait * direction_speed_share(intent.forward, intent.right, ahead, back);
     if intent.sneak {
         speed *= SNEAK_SPEED_FRACTION;
     }
@@ -455,7 +527,7 @@ impl Plugin for PlayerPlugin {
             .add_systems(Startup, (init_player, crate::control::init_settings))
             .add_systems(Update, (grab_cursor, read_input, crate::control::read_controls, mouse_look).chain().in_set(PlaySet::Input))
             .add_plugins(crate::vanity::VanityPlugin)
-            .init_resource::<RunPace>()
+            .init_resource::<WeaponPace>()
             .init_resource::<PerkSpeed>()
             .init_resource::<StatSpeed>()
             .init_resource::<ReloadPace>()
@@ -997,17 +1069,6 @@ pub fn lead_pitch(pitch: f32, dt: f32) -> f32 {
 /// Seconds between reads of the player's carried weight ([`encumbered_walks`]).
 const ENCUMBRANCE_CHECK: f32 = 0.5;
 
-/// A share of the running speed the player keeps: below 1 with a two-handed weapon drawn
-/// (`crate::combat`, the owner's playtest list 5 item 61). Walking is not slowed.
-#[derive(Resource, Debug, Clone, Copy, PartialEq)]
-pub struct RunPace(pub f32);
-
-impl Default for RunPace {
-    fn default() -> Self {
-        RunPace(1.0)
-    }
-}
-
 /// A share of the player's speed, walking and running, kept while a reload runs
 /// (`crate::combat::reload_pace`); 1 otherwise or with the setting off.
 #[derive(Resource, Debug, Clone, Copy, PartialEq)]
@@ -1019,11 +1080,11 @@ impl Default for ReloadPace {
     }
 }
 
-/// What slows or speeds the player's steps: crippled legs, a two-handed weapon's run, the
-/// Modify Run Speed perks, a reload, Speed Mult and body armour, and `SetPCToddler`.
+/// What slows or speeds the player's steps: crippled legs, the weapon out, the Modify Run
+/// Speed perks, a reload, Speed Mult and body armour, and `SetPCToddler`.
 type Paces<'w> = (
     Option<Res<'w, crate::combat::PlayerLimbs>>,
-    Option<Res<'w, RunPace>>,
+    Option<Res<'w, WeaponPace>>,
     Option<Res<'w, PerkSpeed>>,
     Option<Res<'w, ReloadPace>>,
     Option<Res<'w, StatSpeed>>,
@@ -1789,9 +1850,9 @@ fn step(
             *stroke_time = 0.0;
             // Crippled legs slow the player (combat C8) [design].
             let k = limbs.as_deref().map_or(1.0, crate::combat::PlayerLimbs::speed_mult);
-            // Running with a two-handed weapon drawn is slower (`RunPace`): on the run's speed
-            // only (below, with the gait).
-            let run_pace = pace.as_deref().map_or(1.0, |p| p.0);
+            // What the weapon out keeps of the speed, by direction (`WeaponPace`; in
+            // `velocity_with`, below).
+            let weapon_pace = pace.as_deref().copied().unwrap_or_default();
             // The Modify Run Speed perks (Travel Light, Tunnel Runner, Implant M-5 …).
             let k = k * perk_pace.as_deref().map_or(1.0, |p| p.0);
             // Slower while reloading, when the setting is on (`crate::combat::reload_pace`).
@@ -1818,14 +1879,14 @@ fn step(
                 _ => k,
             };
             let move_speeds = effective_speeds(*speeds, toddler.as_deref().copied().unwrap_or_default());
-            let [x, y] = velocity(&intent, move_heading, move_speeds);
+            let [x, y] = velocity_with(&intent, move_heading, move_speeds, weapon_pace);
             let gait = if intent.walk { k } else { k * run_pace };
             let key = [x * gait, y * gait];
             // Sprint: from the gait's velocity to a multiple of the run's, all of the paces
             // above with it, by its eased share, walking or running (`crate::sprint`).
             let sprint = sprinting.0.as_deref().zip(sprinting.1.as_deref()).map_or((0.0, 1.0), |(s, t)| (s.sprint_share, t.speed));
             let key = if sprint.0 > 0.0 {
-                let [rx, ry] = velocity(&MoveIntent { walk: false, ..*intent }, move_heading, move_speeds);
+                let [rx, ry] = velocity_with(&MoveIntent { walk: false, ..*intent }, move_heading, move_speeds, weapon_pace);
                 let run = k * run_pace;
                 crate::sprint::sprint_velocity(key, [rx * run, ry * run], sprint.0, sprint.1)
             } else {
@@ -2516,19 +2577,52 @@ mod tests {
     #[test]
     fn strafing_is_to_the_right_of_the_view() {
         let right = MoveIntent { right: 1.0, ..default() };
+        let side = 308.0 * SIDE_SPEED_FRACTION;
         // Facing north, right is east; facing east, right is south.
-        assert!(close(velocity(&right, 0.0, SPEEDS), [308.0, 0.0]));
-        assert!(close(velocity(&right, FRAC_PI_2, SPEEDS), [0.0, -308.0]));
+        assert!(close(velocity(&right, 0.0, SPEEDS), [side, 0.0]));
+        assert!(close(velocity(&right, FRAC_PI_2, SPEEDS), [0.0, -side]));
         let left = MoveIntent { right: -1.0, ..default() };
-        assert!(close(velocity(&left, 0.0, SPEEDS), [-308.0, 0.0]));
+        assert!(close(velocity(&left, 0.0, SPEEDS), [-side, 0.0]));
     }
 
     #[test]
     fn diagonals_are_not_faster_and_nothing_is_still() {
         let d = MoveIntent { forward: 1.0, right: 1.0, ..default() };
         let v = velocity(&d, 0.3, SPEEDS);
-        assert!((v[0].hypot(v[1]) - 308.0).abs() < 1e-3);
+        // Halfway between forward (308) and sideways (308 × SIDE_SPEED_FRACTION).
+        assert!((v[0].hypot(v[1]) - 308.0 * (1.0 + SIDE_SPEED_FRACTION) / 2.0).abs() < 1e-3);
         assert_eq!(velocity(&MoveIntent::default(), 1.0, SPEEDS), [0.0, 0.0]);
+    }
+
+    #[test]
+    fn a_weapon_out_moves_at_the_originals_speeds() {
+        // #5027: the original's speeds (physics.md §6.3) over its 85.0 with nothing out, on
+        // our 86.8 (`MoveSpeeds::OBSERVED`).
+        let speed = |forward: f32, right: f32, walk: bool, pace: WeaponPace| {
+            let v = velocity_with(&MoveIntent { forward, right, walk, ..default() }, 0.0, MoveSpeeds::OBSERVED, pace);
+            v[0].hypot(v[1])
+        };
+        let ours = |original: f32| original / 85.0 * 86.8;
+        let pistol = WeaponPace { walk: 1.0 / 1.1, run: 1.0 / 1.1, back_walk: weapon_back_share("1hp"), back_run: WEAPON_BACK_RUN_SHARE };
+        let fists = WeaponPace { back_walk: weapon_back_share("h2h"), ..pistol };
+        let rifle = WeaponPace { walk: 0.9 / 1.1, run: 0.9 / 1.1, back_walk: weapon_back_share("2hr"), back_run: WEAPON_BACK_RUN_SHARE };
+        assert!((speed(1.0, 0.0, true, pistol) - 86.8 / 1.1).abs() < 0.01);
+        assert!((speed(1.0, 0.0, false, pistol) - 344.0 / 1.1).abs() < 0.01);
+        assert!((speed(-1.0, 0.0, true, pistol) - ours(83.1)).abs() < 0.01);
+        assert!((speed(-1.0, 0.0, true, fists) - ours(88.6)).abs() < 0.01);
+        assert!((speed(-1.0, 0.0, true, rifle) - ours(74.9)).abs() < 0.01);
+        assert!((speed(1.0, 0.0, false, rifle) - 344.0 * 0.9 / 1.1).abs() < 0.01);
+        // Sideways, whatever is out: the original's 61.2 with nothing out.
+        assert!((speed(0.0, 1.0, true, pistol) - ours(61.2)).abs() < 0.01);
+        assert!((speed(0.0, -1.0, true, WeaponPace::HOLSTERED) - ours(61.2)).abs() < 0.01);
+        // Running back with a weapon out: the running clips' ratio.
+        assert!((speed(-1.0, 0.0, false, pistol) - 344.0 / 1.1 * WEAPON_BACK_RUN_SHARE).abs() < 0.01);
+        // A diagonal is between its two directions.
+        let diagonal = speed(1.0, 1.0, true, pistol);
+        assert!(diagonal < speed(1.0, 0.0, true, pistol) && diagonal > speed(0.0, 1.0, true, pistol));
+        // Nothing out keeps the speeds of before.
+        assert!((speed(1.0, 0.0, false, WeaponPace::HOLSTERED) - 344.0).abs() < 0.01);
+        assert!((speed(-1.0, 0.0, false, WeaponPace::HOLSTERED) - 272.8).abs() < 0.01);
     }
 
     #[test]

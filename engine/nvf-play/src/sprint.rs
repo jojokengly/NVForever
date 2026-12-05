@@ -5,7 +5,7 @@
 //!
 //! - **Speed** ([`sprint_velocity`]): a full sprint is [`SPRINT_SPEED`] × the speed the
 //!   player would have running, with every pace `crate::player::step` puts on a run
-//!   (crippled legs, `RunPace`'s two-handed weapon, `PerkSpeed`'s Modify Run Speed perks,
+//!   (crippled legs, `WeaponPace`'s weapon out, `PerkSpeed`'s Modify Run Speed perks,
 //!   `ReloadPace`, `StatSpeed`'s Speed Mult and armour, the tweaks' wading and strafe
 //!   paces), so whatever speeds or slows a run speeds or slows a sprint the same. Always
 //!   from the run: walking (Always Run off) a sprint runs too [design, #3000]. The velocity goes from the gait's (walk or run) to the sprint's by

@@ -2215,7 +2215,7 @@ impl Plugin for CombatPlugin {
             .add_systems(Update, sync_localized_dt_dr.before(PlaySet::Activation).run_if(resource_exists::<Combat>))
             .add_systems(
                 Update,
-                (track_limbs, (perk_speed, stat_speed), player_flinch, arm_sway, weapon_state, equip_sync, run_pace, reload_pace, weapon_sounds, fire, melee, (actor_attacks, sync_player_anim_events).chain(), fly, crate::dismember::resolve, (crate::mines::tick, crate::grass_fire::tick).chain(), crate::thrown::land, disarm, death_drops, meltdown, log_combat_lines).chain().in_set(PlaySet::Activation).run_if(in_state(PlayState::Playing)).run_if(resource_exists::<Combat>),
+                (track_limbs, (perk_speed, stat_speed), player_flinch, arm_sway, weapon_state, equip_sync, weapon_pace, reload_pace, weapon_sounds, fire, melee, (actor_attacks, sync_player_anim_events).chain(), fly, crate::dismember::resolve, (crate::mines::tick, crate::grass_fire::tick).chain(), crate::thrown::land, disarm, death_drops, meltdown, log_combat_lines).chain().in_set(PlaySet::Activation).run_if(in_state(PlayState::Playing)).run_if(resource_exists::<Combat>),
             )
             // Another player's hits land while this player talks, too: the world stands
             // still behind a conversation, and a guest's hit that came then would be
@@ -2228,18 +2228,48 @@ impl Plugin for CombatPlugin {
     }
 }
 
-/// The player runs slower with a two-handed weapon drawn, by `fMove2HBigPenalty`
-/// (`crate::player::RunPace`; the owner's playtest list 5 item 61) [design: every
-/// two-handed weapon; hypothesis: the setting's role, from its name].
-fn run_pace(c: Res<Combat>, control: Res<PlayerControl>, pace: Option<ResMut<crate::player::RunPace>>, tweaks: Option<Res<crate::tweaks::TweakSettings>>) {
+/// What the weapon out does to the player's speed (`crate::player::WeaponPace`), #5027
+/// [observed fit, physics.md §6.3: capture `mv_weapon_speeds`]. Anything out, the fists
+/// too, moves forward at 1 / `fMoveNoWeaponMult`, and a two-handed weapon `fMove2HBigPenalty`
+/// slower still, walking and running (the owner's playtest list 5 item 61 slowed only the
+/// run; the walk too since #5027, docs/owner-review.md). Straight back is the stance's own
+/// share of that (`crate::player::weapon_back_share`, `WEAPON_BACK_RUN_SHARE`). A limping
+/// walk keeps the speed with nothing out [observed: 86.6 with the 9mm Pistol out and the
+/// left leg crippled, against the pistol's own 76.8]. The No Weapon Movement Penalty tweak
+/// keeps the forward speed with nothing out [design: docs/design/tweaks.md].
+fn weapon_pace(c: Res<Combat>, control: Res<PlayerControl>, limbs: Option<Res<PlayerLimbs>>, pace: Option<ResMut<crate::player::WeaponPace>>, tweaks: Option<Res<crate::tweaks::TweakSettings>>) {
     let Some(mut pace) = pace else { return };
-    // The player's tweak: no slower run with a weapon drawn [design: docs/design/tweaks.md].
-    let free = tweaks.is_some_and(|t| t.no_weapon_move_penalty);
-    let two = !free && control.weapon_out && c.weapon.and_then(|w| c.forms.weapons.get(&w)).is_some_and(WeaponStats::two_handed);
-    let want = if two { (1.0 - c.rules.move_2h_penalty).clamp(0.1, 1.0) } else { 1.0 };
-    if pace.0 != want {
-        pace.0 = want;
-        info!("movement: running at {:.0}% of the speed ({})", want * 100.0, if two { "a two-handed weapon drawn" } else { "no two-handed weapon drawn" });
+    // The player's tweak: a weapon out never slows the player [design: docs/design/tweaks.md].
+    let free = tweaks.as_deref().is_some_and(|t| t.no_weapon_move_penalty);
+    let weapon = c.weapon.and_then(|w| c.forms.weapons.get(&w));
+    let prefix = weapon
+        .and_then(|w| w.anim_type.as_deref())
+        .and_then(fnv_actor::weapon::AnimType::from_name)
+        .map_or(fnv_actor::player_clips::UNARMED, fnv_actor::weapon::AnimType::prefix);
+    let want = if control.weapon_out {
+        let out = if c.rules.move_no_weapon_mult > 0.0 { 1.0 / c.rules.move_no_weapon_mult } else { 1.0 };
+        let two = if weapon.is_some_and(WeaponStats::two_handed) { (1.0 - c.rules.move_2h_penalty).clamp(0.1, 1.0) } else { 1.0 };
+        let forward = if free { 1.0 } else { out * two };
+        let limping = limbs.as_deref().is_some_and(PlayerLimbs::limping);
+        crate::player::WeaponPace {
+            walk: if limping { 1.0 } else { forward },
+            run: forward,
+            back_walk: crate::player::weapon_back_share(prefix),
+            back_run: crate::player::WEAPON_BACK_RUN_SHARE,
+        }
+    } else {
+        crate::player::WeaponPace::HOLSTERED
+    };
+    if *pace != want {
+        *pace = want;
+        let what = if !control.weapon_out {
+            "nothing out".to_string()
+        } else if free {
+            format!("weapon out ({prefix}), No Weapon Movement Penalty")
+        } else {
+            format!("weapon out ({prefix})")
+        };
+        info!("movement: {what}: forward {:.0}% walking and {:.0}% running, back {:.0}% and {:.0}% of forward", want.walk * 100.0, want.run * 100.0, want.back_walk * 100.0, want.back_run * 100.0);
     }
 }
 

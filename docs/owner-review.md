@@ -347,6 +347,17 @@ the bullet and note the ruling in the spec it links to.
     share of the distance, or the old stop at the distance?
     ([actor-behaviour §5.1](design/actor-behaviour.md), `FOLLOW_STOP_INSET`)
 
+- **A weapon out now slows the walk too, and the No Weapon Movement Penalty tweak covers
+  every weapon (#5027).** [observed fit: physics.md §6.3] With anything out, the player
+  moves forward at 1 / `fMoveNoWeaponMult` (0.91 of the speed), and with a two-handed
+  weapon at 0.9 of that, walking as well as running. Playtest list 5 item 61 slowed only a
+  two-handed weapon's run. The rifle's walk fits the original better slowed: 69.5 against
+  its 72.4, and 77.3 unslowed. The tweak now keeps every weapon from slowing the player, not
+  only a two-handed weapon's run, as its Stewie's Tweaks name
+  (`bNoEquippedWeaponMovementPenalty`) suggests. To rule otherwise: leave the walk out of
+  the two-handed penalty, or narrow the tweak back, in `combat.rs` `weapon_pace`.
+  ([physics §6.3](spec-notes/physics.md), [tweaks](design/tweaks.md))
+
 ## Tier 3: rules where we chose to differ, or that the original has no answer for
 
 - **Quick Loot says "X added" in the corner for every take (#5498).** [design] A take

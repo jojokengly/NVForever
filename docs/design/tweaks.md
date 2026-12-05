@@ -450,7 +450,7 @@ unless the player binds them, so nothing changes until then.
 | True Iron Sights key | `iToggleTrueIronSightsKey` | a new Control; `nvforever` `player_body::toggle_iron_sights` flips `PlayerBody::true_iron_sights` |
 | Experience as a Percentage | `bStatsMenuPercentageXP` | `pipboy::stats::read` fills `Snapshot::xp_percent`, the way from this level's experience to the next |
 | Repair List: Same Item First / Low Condition First | `bSortPipboyRepairMenu`, `bInvertPipboyRepairMenuSorting` | `pipboy::repair::tweak_order` on the offer and after each repair; `iSortMode` is not done |
-| No Weapon Movement Penalty | `bNoEquippedWeaponMovementPenalty` | `combat::run_pace` leaves out the two-handed slowdown |
+| No Weapon Movement Penalty | `bNoEquippedWeaponMovementPenalty` | `combat::weapon_pace` keeps the forward speed with nothing out whatever is out (#5027; before it, only the two-handed run slowdown) |
 | Unequip Broken Armour | `bUnequipBrokenArmor` | `combat::wear_armor` takes off a piece that breaks (`set_unequip_broken_armor`, set by `tweaks::sync`); no message |
 | No Crosshair in First / Third Person | `bHideCrosshairInFirstPerson`, `bHideCrosshairInThirdPerson` | `reticle::draw` hides the arrows and bars by view; the prompt stays |
 | No Skill Books at 100 | `bNoSkillBooksAbove100` | `Game::book_refused` checked in `menu::apply_input` (the Pip-Boy); the hotkeys and EquipItem still read the book |
@@ -984,7 +984,7 @@ may override NVForever tweak settings and load-order GMSTs at startup beneath
 | `bMoveDuringVATSPlayback` | done |  |  | Move During V.A.T.S. Camera (walk and run only) |
 | `bNoAutoContinueDialog` | done |  |  | Click to Continue Dialogue |
 | `bNoDropWeaponSoundOnPlayerDeath` | done |  |  | already so: the player weapon is not put away at death |
-| `bNoEquippedWeaponMovementPenalty` | done |  |  | No Weapon Movement Penalty (the two-handed run slowdown) |
+| `bNoEquippedWeaponMovementPenalty` | done |  |  | No Weapon Movement Penalty (every weapon-out slowdown, #5027) |
 | `bNoExteriorLoadScreens` | done |  |  | Plain Screen Going Outside |
 | `bNoFoodWornOffMessage` | done |  | 1 | already so: no worn-off message is shown |
 | `bNoKillcamKillSound` | done |  |  | already so: NVForever plays no sound when a kill camera starts |

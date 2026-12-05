@@ -7263,7 +7263,7 @@ expect = [
 
 [[scenario]]
 name = "carry-two-handed"
-source = "playtest list 5 items 21 and 61 (2026-10-16): over the carry limit the player can only walk; running with a two-handed weapon drawn is slower"
+source = "playtest list 5 items 21 and 61 (2026-10-16): over the carry limit the player can only walk; running with a two-handed weapon drawn is slower; since #5027 anything out moves forward at 1 / fMoveNoWeaponMult and a two-handed weapon 0.9 of that, walking too (docs/spec-notes/physics.md §6.3)"
 note = "40 hunting rifles (6 lb each) take the player over the 200 lb limit; one drawn is a two-handed weapon (fMove2HBigPenalty 0.1 in FalloutNV.esm)"
 areas = ["controls", "combat"]
 paths = ["engine/nvf-play/src/player.rs", "engine/nvf-play/src/combat.rs"]
@@ -7272,7 +7272,21 @@ args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages"]
 run_seconds = 16
 expect = [
   { re = 'encumbrance: [\d.]+ / 200, over the limit: the player walks', label = "over the limit: walking only" },
-  "movement: running at 90% of the speed (a two-handed weapon drawn)",
+  { re = 'movement: weapon out \(2h\w\): forward 82% walking and 82% running', label = "a two-handed weapon drawn: forward at 1 / fMoveNoWeaponMult less fMove2HBigPenalty, walking and running (#5027)" },
+]
+
+[[scenario]]
+name = "weapon-out-pace"
+source = "#5027 (engine/nvf-play/src/combat.rs weapon_pace, engine/nvf-play/src/player.rs WeaponPace; docs/spec-notes/physics.md §6.3): with the 9mm Pistol out the player moves forward at 1 / fMoveNoWeaponMult (the original 76.8 walking and 309.1 running, against 85.0 and 340.1 with nothing out) and back at the pistol's own share (83.1); with a leg crippled the walk keeps the speed with nothing out (the original 86.6)"
+note = "The movement line is logged when the pace changes: the pistol is drawn at 4 s and the left leg crippled at 8 s"
+areas = ["controls", "combat"]
+paths = ["engine/nvf-play/src/player.rs", "engine/nvf-play/src/combat.rs"]
+env = { NVF_PLAY_TEST_EQUIP = "000E3778", NVF_PLAY_TEST_CONTROL = "4:weapon", NVF_PLAY_TEST_CONSOLE = "8:player.damageav LeftMobilityCondition 100;8.3:close" }
+args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--hour", "12"]
+run_seconds = 12
+expect = [
+  { text = "movement: weapon out (1hp): forward 91% walking and 91% running, back 108% and 91% of forward", label = "the 9mm Pistol out: forward at 1 / fMoveNoWeaponMult, back at the pistol's own share" },
+  { text = "movement: weapon out (1hp): forward 100% walking and 91% running, back 108% and 91% of forward", label = "a crippled leg: the limping walk keeps the speed with nothing out" },
 ]
 
 [[scenario]]
