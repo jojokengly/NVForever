@@ -40511,7 +40511,7 @@ forbid = [
 
 [[scenario]]
 name = "rt-bounce-look-pronounced"
-source = "[design, #3009] engine/nvforever/src/rt_settings.rs `LOOKS`, docs/design/rt-shadows.md \"The settings rows\": the Pronounced look from the command line (--graphics-only rt-bounce-light,rt-bounce-look-pronounced), no developer aid and the lamp shadows row off: in the Prospector Saloon the contact rays and the fit take the tested launcher's values (strength 0.630, spread 23 degrees, range 47 units, 5 rays at half resolution; share 0.950, least 0.800, pull 0.150), the Pip-Boy bounce x 1.4, the RT effects' hard arm runs with its mode off (no lamp shadows, no visibility pass line, no F6 change) and the visit's contact rays are counted"
+source = "[design, #3009] engine/nvforever/src/rt_settings.rs `LOOKS`, docs/design/rt-shadows.md \"The settings rows\": the Pronounced look from the command line (--graphics-only ambient-occlusion,rt-bounce-light,rt-bounce-look-pronounced), no developer aid and the lamp shadows row off: in the Prospector Saloon the contact rays and the fit take the tested launcher's values (strength 0.630, spread 23 degrees, range 47 units, 5 rays at half resolution; share 0.950, least 0.800, pull 0.150), the Pip-Boy bounce x 1.4, the RT effects' hard arm runs with its mode off (no lamp shadows, no visibility pass line, no F6 change) and the visit's contact rays are counted"
 note = "needs a GPU with ray queries. No developer aid: it runs on a build with or without --features dev-aids. The contact line is the one the play test's Pronounced launcher logged on 2026-11-28."
 areas = ["renderer", "graphics"]
 paths = [
@@ -40519,7 +40519,7 @@ paths = [
   "engine/nvf-assets/src/nif_material.rs",
 ]
 env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3" }
-args = ["--cell", "GSProspectorSaloonInterior", "--play", "--size", "1280x720", "--no-voice", "--no-messages", "--graphics-only", "rt-bounce-light,rt-bounce-look-pronounced"]
+args = ["--cell", "GSProspectorSaloonInterior", "--play", "--size", "1280x720", "--no-voice", "--no-messages", "--graphics-only", "ambient-occlusion,rt-bounce-light,rt-bounce-look-pronounced"]
 run_seconds = 20
 order = [[
   "rtgi: short overhead contact rays on the pronounced bounce: strength 0.630, spread 23.0 degrees, range 47 units, 5 rays, half-resolution effects scene",
@@ -40529,6 +40529,7 @@ order = [[
 ]]
 expect = [
   { text = "ray-traced lighting: bounce light on, look Pronounced, lamp shadows off", count = 1, label = "the run's choice from the command line (rt-bounce-look-pronounced)" },
+  { text = "rtgi: indoor bounce contact AO mode darker", count = 1, label = "the default indoor bounce occlusion mode (rt-bounce-look-pronounced)" },
   { re = 'graphics: .*pronounced bounce light look', label = "the graphics line names the look (rt-bounce-look-pronounced)" },
   { text = "rt shadows: on for the bounce light look's contact rays alone", count = 1, label = "the hard arm with its mode off (rt-bounce-look-pronounced)" },
   { text = "rtgi live: the bounce light look: the Pip-Boy light's bounce x 1.4", count = 1, label = "the look's Pip-Boy gain (rt-bounce-look-pronounced)" },

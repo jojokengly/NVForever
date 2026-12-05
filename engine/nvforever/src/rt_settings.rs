@@ -198,6 +198,7 @@ const LEAST_AID: &str = "NVF_PLAY_DEBUG_RTGI_FIT_LEAST";
 const PULL_AID: &str = "NVF_PLAY_DEBUG_RTGI_FIT_PULL";
 const DIRECTION_AID: &str = "NVF_PLAY_DEBUG_RTGI_DIRECTION";
 const CONTACT_AID: &str = "NVF_PLAY_DEBUG_RTGI_CONTACT";
+const CONTACT_AO_AID: &str = "NVF_PLAY_DEBUG_RTGI_CONTACT_AO";
 const PATH_AID: &str = "NVF_PLAY_DEBUG_RTGI_CONTACT_PATH";
 const STRENGTH_AID: &str = "NVF_PLAY_DEBUG_RTGI_CONTACT_STRENGTH";
 const SPREAD_AID: &str = "NVF_PLAY_DEBUG_RTGI_CONTACT_SPREAD";
@@ -313,6 +314,20 @@ pub(crate) fn aid_or(aid: Option<String>, on: &str, row: bool) -> bool {
 pub(crate) fn tuning() -> Option<Tuning> {
     let base = base_of(crate::dev_aids::var(LOOK_AID).as_deref(), choice().look, nvf_assets::authored::physical_pbr())?;
     Some(with_aids(base, crate::dev_aids::var, crate::dev_aids::bounded))
+}
+
+/// Read once at startup for a half-resolution contact look.
+pub(crate) fn contact_ao(var: impl FnOnce(&str) -> Option<String>) -> nvf_assets::nif_material::ContactAo {
+    use nvf_assets::nif_material::ContactAo;
+    match var(CONTACT_AO_AID).as_deref() {
+        None | Some("darker") => ContactAo::Darker,
+        Some("replace") => ContactAo::Replace,
+        Some("stack") => ContactAo::Stack,
+        Some(value) => {
+            warn!("{CONTACT_AO_AID}={value:?} is unknown, using darker");
+            ContactAo::Darker
+        }
+    }
 }
 
 /// The display values a run starts from: the look aid's where it is set (pronounced: [`AID_BASE`],
@@ -728,6 +743,18 @@ mod tests {
         assert!(!g.describe().contains("lamp shadows"), "{}", g.describe());
         g.rt_bounce_light = true;
         assert!(g.describe().contains("softer bounce light look") && g.describe().contains("ray-traced lamp shadows"), "{}", g.describe());
+    }
+
+    #[test]
+    fn indoor_contact_ao_parses_the_developer_override() {
+        use nvf_assets::nif_material::ContactAo::{Darker, Replace, Stack};
+        for (value, expected) in [(None, Darker), (Some("replace"), Replace), (Some("darker"), Darker), (Some("stack"), Stack), (Some("unknown"), Darker)] {
+            let actual = contact_ao(|key| {
+                assert_eq!(key, CONTACT_AO_AID);
+                value.map(str::to_owned)
+            });
+            assert_eq!(actual.name(), expected.name());
+        }
     }
 
     #[test]
