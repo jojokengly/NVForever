@@ -42,7 +42,7 @@ use bevy::window::PrimaryWindow;
 use fnv_font::Font;
 use fnv_ui::{Origin, TileId, Ui, Value};
 use nvf_assets::GameData;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::{borrow::Cow, collections::{BTreeMap, HashMap, HashSet}};
 
 /// The menu drawn from: the HUD's file names it so [documented: hud_main_menu.xml].
 pub const HUD_MENU: &str = "HUDMainMenu";
@@ -192,6 +192,38 @@ impl TileFonts {
     }
 }
 
+/// Candidate tiles and their last measured inputs, scoped to one UI tree.
+#[derive(Default)]
+struct GlobalsWidths {
+    shape: Option<(u64, u64)>,
+    tiles: Vec<TileId>,
+    measured: HashMap<TileId, GlobalsWidthMeasurement>,
+}
+
+struct GlobalsWidthMeasurement {
+    string: String,
+    wrap: f64,
+    font: f64,
+    width_write: Option<fnv_ui::TraitWriteSerial>,
+}
+
+impl GlobalsWidths {
+    fn refresh(&mut self, ui: &Ui, candidates: impl FnOnce() -> Vec<TileId>) {
+        let shape = (ui.instance_id(), ui.shape());
+        if self.shape == Some(shape) {
+            return;
+        }
+        self.tiles = candidates();
+        if self.shape.is_some_and(|(id, _)| id == shape.0) {
+            let present: HashSet<_> = self.tiles.iter().copied().collect();
+            self.measured.retain(|tile, _| present.contains(tile));
+        } else {
+            self.measured.clear();
+        }
+        self.shape = Some(shape);
+    }
+}
+
 /// The game's fonts by number, read when first asked for (the renderer and the text widths
 /// written back share them).
 #[derive(Resource, Default)]
@@ -225,6 +257,7 @@ pub struct TileFonts {
     known_width_fonts_ready: bool,
     width_candidates: Option<std::sync::Arc<fnv_game::ui_hud::WidthCandidates>>,
     notice_parents: HashMap<TileId, &'static [&'static str]>,
+    globals_widths: GlobalsWidths,
 }
 
 struct HudWidth {
@@ -688,6 +721,53 @@ impl FontKit<'_> {
         if mark_missing {
             ui.set_trait(tile, fnv_game::ui_hud::MEASURED_MARK, Value::Num(1.0));
         }
+    }
+
+    /// Hidden Globals samples can supply font metrics to any menu's expressions.
+    pub(super) fn write_globals_widths(&mut self, ui: &mut Ui) {
+        let mut widths = std::mem::take(&mut self.fonts.globals_widths);
+        widths.refresh(ui, || {
+            super::menus::texts(ui, ui.globals()).into_iter()
+                .filter(|&id| {
+                    let tile = ui.tile(id);
+                    tile.get("width").is_none() || tile.get(fnv_game::ui_hud::MEASURED_MARK).is_some()
+                })
+                .collect()
+        });
+        for &id in &widths.tiles {
+            let tile = ui.tile(id);
+            let previous = widths.measured.get(&id);
+            let has_width = tile.get("width").is_some();
+            let owns_width = previous.and_then(|m| m.width_write)
+                .is_some_and(|serial| ui.trait_write_serial(id, "width") == Some(serial));
+            if has_width && !owns_width {
+                continue;
+            }
+            let Some(value) = tile.get("string") else { continue };
+            let string = match value {
+                Value::Str(s) => Cow::Borrowed(s.as_str()),
+                value => Cow::Owned(value.text()),
+            };
+            let font = tile.get("font").map_or(0.0, Value::num);
+            let wrap = tile.get("wrapwidth").map_or(0.0, Value::num);
+            if has_width && previous.is_some_and(|m| m.string == string.as_ref() && m.wrap == wrap && m.font == font) {
+                continue;
+            }
+            let Some(width) = self.automatic_width(font, &string, wrap) else { continue };
+            let string = string.into_owned();
+            ui.set_trait(id, "width", Value::Num(width));
+            ui.set_trait(id, fnv_game::ui_hud::MEASURED_MARK, Value::Num(1.0));
+            widths.measured.insert(id, GlobalsWidthMeasurement {
+                string, wrap, font, width_write: ui.trait_write_serial(id, "width"),
+            });
+        }
+        self.fonts.globals_widths = widths;
+    }
+
+    fn automatic_width(&mut self, font: f64, string: &str, wrap: f64) -> Option<f64> {
+        self.load(font);
+        let face = self.face(font).filter(|f| f.image.is_some())?;
+        Some(measure(&face.font, self.font_number(font), string, Some(wrap).filter(|w| *w > 0.0)).0)
     }
 
     /// Write the tile HUD's notice texts' widths (`super::notices::write_widths`), after
