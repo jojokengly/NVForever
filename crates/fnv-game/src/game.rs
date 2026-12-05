@@ -2036,6 +2036,9 @@ pub struct Game<'a> {
     /// not saved in snapshots).
     pub knvse_ini: crate::knvse_ini::KnvseIni,
     pub(crate) ysi_filename: crate::ysi_filename::State,
+    /// Cached result of checking active `LoadOrder` `SOUN` records for SoundExtender
+    /// `<base>INTERIOR` pairs (`crate::sound_extender::has_interior_sound_pairs`).
+    pub(crate) sound_extender_interior: std::sync::OnceLock<bool>,
     /// SUP batch 6's state: the mouse, the cursor, the debug texts, the lockpick menu …
     /// (`crate::nvse_sup6`; the engine fills and takes it).
     pub sup: crate::nvse_sup6::SupState,
@@ -3642,6 +3645,7 @@ impl<'a> Game<'a> {
             mod_files: Default::default(),
             knvse_ini: crate::knvse_ini::KnvseIni::load(),
             ysi_filename: Default::default(),
+            sound_extender_interior: std::sync::OnceLock::new(),
             sup: Default::default(),
             lu3: Default::default(),
             sup7: Default::default(),
@@ -10888,6 +10892,15 @@ impl Host for Exec<'_, '_> {
         // are installed in Data, keeping unmodded vanilla installs at absent (`0` / `-1`) [design].
         if name.eq_ignore_ascii_case("yUI") && self.game.yui_installed() {
             return Some(140.0);
+        }
+        // Report `"SoundExtender"` at `100.0` (mod 78637 v1.0 * 100 [design]) ONLY when
+        // SoundExtender configs (`Data\NVSE\Plugins\SoundExtender\*.json|*.txt`) or
+        // SoundExtender `<base>INTERIOR` `SOUN` pairs are present, keeping unmodded vanilla
+        // installs at absent (`0` / `-1`) [design].
+        if name.eq_ignore_ascii_case(crate::sound_extender::PLUGIN_NAME)
+            && self.game.sound_extender_installed()
+        {
+            return Some(crate::sound_extender::PLUGIN_VERSION);
         }
         None
     }
