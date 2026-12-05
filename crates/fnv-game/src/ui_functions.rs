@@ -503,5 +503,24 @@ mod tests {
         assert_eq!(read("GetUIFloatInherited", x, 0.0), XVal::Num(62.0));
         assert_eq!(read("GetUIFloatInherited", x, 1.0), XVal::Num(12.0));
         assert!(game.ui_used && game.ui_hud_pending.is_none());
+
+        game.ui_files = Some(Box::new(src.with("menus/row.xml", r#"
+            <rect name="Row"><x><copy>4</copy><add>1</add></x><string>injected</string></rect>
+        "#)));
+        let mut script = |name, path: &str, value| {
+            call(&mut game, name, &[XVal::Str(path.into()), value]).unwrap().unwrap()
+        };
+        let panel = "HUDMainMenu/Panel";
+        let last = "HUDMainMenu/Panel/Row:0/x";
+        let label = "HUDMainMenu/Panel/Row:0/string";
+        assert_eq!(script("GetUIFloat", last, XVal::Num(0.0)), XVal::Num(3.0));
+        assert_eq!(script("GetUIString", label, XVal::Num(0.0)), XVal::Str(String::new()));
+        assert_eq!(script("InjectUIXML", panel, XVal::Str("data/menus/row.xml".into())), XVal::Num(1.0));
+        assert_eq!(script("GetUIFloat", last, XVal::Num(0.0)), XVal::Num(5.0));
+        assert_eq!(script("GetUIString", label, XVal::Num(0.0)), XVal::Str("injected".into()));
+        assert_eq!(script("SetUIFloat", last, XVal::Num(12.0)), XVal::Num(1.0));
+        assert_eq!(script("GetUIFloat", last, XVal::Num(0.0)), XVal::Num(12.0));
+        assert_eq!(script("SetUIString", label, XVal::Str("updated".into())), XVal::Num(1.0));
+        assert_eq!(script("GetUIString", label, XVal::Num(0.0)), XVal::Str("updated".into()));
     }
 }

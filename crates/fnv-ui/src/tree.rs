@@ -241,6 +241,28 @@ fn name_key(name: &str) -> u64 {
     h
 }
 
+/// Hash short trait names a word at a time. Setting the ASCII case bit may
+/// merge other byte pairs, so trait lookup still checks the full name.
+#[inline]
+fn trait_key(name: &str) -> u64 {
+    let bytes = name.as_bytes();
+    let word = match bytes {
+        [] => 0,
+        [a] => u64::from(*a),
+        [a, b] => u64::from(u16::from_le_bytes([*a, *b])),
+        [a, b, c] => u64::from(u32::from_le_bytes([*a, *b, *c, 0])),
+        _ if bytes.len() <= 8 => {
+            let first = u32::from_le_bytes(*bytes.first_chunk().unwrap());
+            let last = u32::from_le_bytes(*bytes.last_chunk().unwrap());
+            (u64::from(last) << 32) | u64::from(first)
+        }
+        _ => return name_key(name),
+    };
+    let mixed = ((word | 0x2020_2020_2020_2020) ^ bytes.len() as u64)
+        .wrapping_mul(0x517c_c1b7_2722_0a95);
+    mixed ^ (mixed >> 32)
+}
+
 fn bump_name_version(versions: &mut IndexMap<u64, u64>, key: u64) {
     *versions.entry(key).or_insert(0) += 1;
 }
@@ -596,13 +618,14 @@ pub struct Tile {
     /// structural dependencies during [`Ui::update`] [design].
     root_evaluated: bool,
     pub traits: Vec<Trait>,
-    /// Case-insensitive FNV-1a hashes parallel to `traits` so [`Tile::trait_index`]
+    /// Case-insensitive hashes parallel to `traits` so [`Tile::trait_index`]
     /// scans packed `u64`s instead of chasing `Trait`/`String` pointers [design].
     trait_hashes: Vec<u64>,
-    /// Open-addressed power-of-2 index (`slot_idx + 1`, `0` = empty) built once a tile
+    /// Open-addressed power-of-2 index (hash fingerprint above `slot_idx + 1`,
+    /// `0` = empty) built once a tile
     /// reaches [`TRAIT_INDEX_HASH_THRESHOLD`] traits so large HUD/mod root tiles resolve
     /// [`Tile::trait_index`] in O(1) without allocating on small tiles [design].
-    trait_buckets: Vec<u32>,
+    trait_buckets: Vec<u64>,
     /// Indices into `traits` that carry an expression (`expr.is_some()`), kept sorted
     /// ascending so [`Ui::update`] skips plain value traits [design].
     expr_traits: Vec<u32>,
@@ -674,7 +697,7 @@ impl Tile {
             while self.trait_buckets[pos] != 0 {
                 pos = (pos + 1) & mask;
             }
-            self.trait_buckets[pos] = (i as u32) + 1;
+            self.trait_buckets[pos] = (h & 0xffff_ffff_0000_0000) | (i as u64 + 1);
         }
     }
 
@@ -694,7 +717,7 @@ impl Tile {
         while self.trait_buckets[pos] != 0 {
             pos = (pos + 1) & mask;
         }
-        self.trait_buckets[pos] = (idx as u32) + 1;
+        self.trait_buckets[pos] = (key & 0xffff_ffff_0000_0000) | (idx as u64 + 1);
     }
 
     fn remove_trait_hash(&mut self, k: usize) {
@@ -721,7 +744,7 @@ impl Tile {
         if self.trait_hashes.is_empty() {
             return None;
         }
-        self.trait_index_hashed(name, name_key(name))
+        self.trait_index_hashed(name, trait_key(name))
     }
 
     #[inline]
@@ -734,9 +757,11 @@ impl Tile {
                 if slot == 0 {
                     return None;
                 }
-                let i = (slot - 1) as usize;
-                if self.trait_hashes[i] == key && fast_eq_ascii_ci(&self.traits[i].name, name) {
-                    return Some(i);
+                if (slot ^ key) >> 32 == 0 {
+                    let i = (slot as u32 - 1) as usize;
+                    if fast_eq_ascii_ci(&self.traits[i].name, name) {
+                        return Some(i);
+                    }
                 }
                 pos = (pos + 1) & mask;
             }
@@ -854,8 +879,23 @@ type TraitPathSlot = (TileId, usize);
 #[derive(Clone, Copy)]
 struct TraitPathEntry {
     hit: Option<(TraitPathSlot, u64)>,
-    // None for positive paths whose only possible leaf is fixed by topology.
-    all_traits_rev: Option<u64>,
+    guard: TraitPathGuard,
+}
+
+#[derive(Clone, Copy)]
+enum TraitPathGuard {
+    // A successful first-match walk, or a path with too few segments.
+    Fixed,
+    MenuTopology(TileId, u64),
+    MenuShape(TileId, u64),
+    MissingRoot(u64),
+}
+
+#[derive(PartialEq, Eq)]
+enum TraitWalk {
+    FirstMatch,
+    Indexed,
+    Fallback,
 }
 
 /// Bounded FIFO per count mode. Both the lookup and the queue share the path allocation.
@@ -881,11 +921,6 @@ impl TraitPathCache {
         self.order.push_back(path.clone());
         self.slots.insert(path, entry);
     }
-
-    fn clear(&mut self) {
-        self.slots.clear();
-        self.order.clear();
-    }
 }
 
 /// The menus' tile tree.
@@ -906,9 +941,7 @@ pub struct Ui {
     /// One up whenever tiles are made, unloaded, renamed, or given/stripped of traits or
     /// templates [design].
     shape: u64,
-    /// Global trait-list revision for misses and paths with sibling alternatives.
-    all_traits_rev: u64,
-    /// Topology clears both caches. Trait-list edits invalidate entries on demand.
+    /// Entries validate their tile or menu revisions on demand.
     trait_path_cache_last: TraitPathCache,
     trait_path_cache_first: TraitPathCache,
     #[cfg(test)]
@@ -1112,12 +1145,6 @@ impl Ui {
         self.shape += 1;
         self.value_gen += 1;
         self.reshaped_by = self.op;
-        if trait_edit {
-            self.all_traits_rev += 1;
-        } else {
-            self.trait_path_cache_last.clear();
-            self.trait_path_cache_first.clear();
-        }
         self.dirty = true;
         if let Some(slot) = self.slot(root) {
             self.tiles[slot].root_shape = self.shape;
@@ -1126,7 +1153,8 @@ impl Ui {
     }
 
     /// Records a tile topology change, separate from trait and template changes.
-    /// Tile creation and unload go here, as must any future rename, reparent or reorder.
+    /// Creation appends and unload preserves survivor order. A future rename,
+    /// reparent or reorder must also invalidate first-match trait paths.
     fn bump_topology(&mut self, tile: TileId, watch: ShapeWatch) {
         self.bump_shape(tile, Some(watch));
         self.width_tiles.record(tile);
@@ -1701,7 +1729,7 @@ impl Ui {
             None => {
                 self.gen += 1;
                 let gen = self.gen;
-                let key = name_key(name);
+                let key = trait_key(name);
                 let has_expr = expr.is_some();
                 let mut new = Trait::new(name.to_owned(), value, expr, gen);
                 new.write_serial = write_serial;
@@ -1843,34 +1871,50 @@ impl Ui {
     }
 
     fn find_trait_counted_uncached(&self, path: &str, count: Count) -> Option<(TileId, usize)> {
-        self.resolve_trait_path(path, count, &mut false)
+        self.resolve_trait_path(path, count).0
     }
 
-    fn resolve_trait_path(&self, path: &str, count: Count, unambiguous: &mut bool) -> Option<TraitPathSlot> {
+    fn resolve_trait_path(&self, path: &str, count: Count) -> (Option<TraitPathSlot>, TraitPathGuard) {
         #[cfg(test)]
         self.trait_path_walks.fetch_add(1, Ordering::Relaxed);
-        let mut stack = [""; 16];
-        let mut heap = Vec::new();
-        let segs = split_slice(path, &mut stack, &mut heap);
-        let (name, tiles) = segs.split_last()?;
-        let (first, rest) = tiles.split_first()?;
-        let mut roots = self.roots.iter().copied().filter(|&r| {
-            self.tile(r).live && self.tile(r).name.eq_ignore_ascii_case(first)
-        });
-        let root = roots.next()?;
-        if *unambiguous && roots.next().is_some() {
-            *unambiguous = false;
-        }
-        self.walk_to_trait(root, rest, name, &mut None, count, unambiguous)
+        let path = path.trim_end_matches(|c: char| matches!(c, '/' | '\\') || c.is_whitespace());
+        let Some((tiles, name)) = path.rsplit_once(['/', '\\']) else {
+            return (None, TraitPathGuard::Fixed);
+        };
+        let Some((menu, rest)) = next_path_segment(tiles) else {
+            return (None, TraitPathGuard::Fixed);
+        };
+        let Some(root) = self.root_named(menu) else {
+            return (None, TraitPathGuard::MissingRoot(self.roots_shape));
+        };
+        let mut walk = TraitWalk::FirstMatch;
+        let hit = self.walk_to_trait(root, rest, name.trim(), &mut None, count, &mut walk);
+        let guard = match (hit, walk) {
+            // New siblings and roots are appended, so they cannot outrank a
+            // surviving first-match chain. The leaf's identity and trait revision
+            // cover removal and trait-slot changes.
+            (Some(_), TraitWalk::FirstMatch) => TraitPathGuard::Fixed,
+            (Some(_), TraitWalk::Indexed) => TraitPathGuard::MenuTopology(root, self.root_topology(root)),
+            // A miss or a fallback may change when an earlier branch gains a trait.
+            _ => TraitPathGuard::MenuShape(root, self.root_shape(root)),
+        };
+        (hit, guard)
     }
 
+    #[inline]
     fn cached_trait_path(&self, path: &str, count: Count) -> Option<Option<TraitPathSlot>> {
         let cache = match count {
             Count::FromLast => &self.trait_path_cache_last,
             Count::FromFirst => &self.trait_path_cache_first,
         };
         let entry = cache.slots.get(path)?;
-        if entry.all_traits_rev.is_some_and(|rev| rev != self.all_traits_rev) {
+        let valid = match entry.guard {
+            TraitPathGuard::Fixed => true,
+            TraitPathGuard::MenuTopology(root, rev) => self.root_topology(root) == rev,
+            TraitPathGuard::MenuShape(root, rev) => self.root_shape(root) == rev,
+            TraitPathGuard::MissingRoot(rev) => self.roots_shape == rev,
+        };
+        if !valid {
             return None;
         }
         match entry.hit {
@@ -1882,15 +1926,20 @@ impl Ui {
         }
     }
 
-    fn find_trait_counted_cached(&mut self, path: &str, count: Count) -> Option<(TileId, usize)> {
+    #[inline]
+    fn find_trait_counted_cached(&mut self, path: &str, count: Count) -> Option<TraitPathSlot> {
         if let Some(hit) = self.cached_trait_path(path, count) {
             return hit;
         }
-        let mut unambiguous = true;
-        let found = self.resolve_trait_path(path, count, &mut unambiguous);
+        self.cache_trait_path(path, count)
+    }
+
+    #[cold]
+    fn cache_trait_path(&mut self, path: &str, count: Count) -> Option<TraitPathSlot> {
+        let (found, guard) = self.resolve_trait_path(path, count);
         let entry = TraitPathEntry {
             hit: found.map(|hit| (hit, self.tile(hit.0).trait_list_rev)),
-            all_traits_rev: (found.is_none() || !unambiguous).then_some(self.all_traits_rev),
+            guard,
         };
         let cache = match count {
             Count::FromLast => &mut self.trait_path_cache_last,
@@ -1909,7 +1958,8 @@ impl Ui {
     /// Read a live trait slot, remembering both successful and failed path walks.
     pub fn get_counted_cached(&mut self, path: &str, count: Count) -> Option<&Value> {
         let (t, k) = self.find_trait_counted_cached(path, count)?;
-        Some(&self.tile(t).traits[k].value)
+        // A cached hit has already validated the tile's generation.
+        Some(&self.tiles[t.index as usize].traits[k].value)
     }
 
     /// Sets a trait by a path counted as `count` says, as [`Ui::set`] does.
@@ -1923,15 +1973,19 @@ impl Ui {
     /// `at` itself when the path is one segment (SortUIListBox's keys, read on each item)
     /// [design].
     pub fn find_trait_in(&self, at: TileId, path: &str) -> Option<(TileId, usize)> {
-        let mut stack = [""; 16];
-        let mut heap = Vec::new();
-        let segs = split_slice(path, &mut stack, &mut heap);
-        let (name, tiles) = segs.split_last()?;
-        self.walk_to_trait(at, tiles, name, &mut None, Count::FromLast, &mut false)
+        let path = path.trim_end_matches(|c: char| matches!(c, '/' | '\\') || c.is_whitespace());
+        if path.is_empty() {
+            return None;
+        }
+        let (tiles, name) = path.rsplit_once(['/', '\\']).unwrap_or(("", path));
+        self.walk_to_trait(at, tiles, name.trim(), &mut None, Count::FromLast, &mut TraitWalk::FirstMatch)
     }
 
     fn root_named(&self, seg: &str) -> Option<TileId> {
-        self.roots.iter().copied().find(|&r| self.tile(r).live && self.tile(r).name.eq_ignore_ascii_case(seg))
+        self.roots.iter().copied().find(|&r| {
+            let root = self.tile(r);
+            root.live && root.name.eq_ignore_ascii_case(seg)
+        })
     }
 
     /// The single child of `at` matching an indexed segment (`name:k` or `*:k`), without
@@ -1966,37 +2020,37 @@ impl Ui {
     }
 
     fn walk_to_trait(
-        &self, at: TileId, segs: &[&str], trait_name: &str, trait_key: &mut Option<u64>, count: Count,
-        unambiguous: &mut bool,
+        &self, at: TileId, path: &str, trait_name: &str, key: &mut Option<u64>, count: Count,
+        walk: &mut TraitWalk,
     ) -> Option<(TileId, usize)> {
-        let Some((seg, rest)) = segs.split_first() else {
+        let Some((seg, rest)) = next_path_segment(path) else {
             let tile = self.tile(at);
             if tile.trait_hashes.is_empty() {
                 return None;
             }
-            let key = *trait_key.get_or_insert_with(|| name_key(trait_name));
+            let key = *key.get_or_insert_with(|| trait_key(trait_name));
             return tile.trait_index_hashed(trait_name, key).map(|k| (at, k));
         };
         let (name, index) = parse_seg(seg);
         if let Some(k) = index {
-            return self.find_indexed_child(at, name, k, count)
-                .and_then(|c| self.walk_to_trait(c, rest, trait_name, trait_key, count, unambiguous));
-        }
-        if name == "*" {
-            *unambiguous = false;
-        }
-        let mut matches = self.tile(at).children.iter().copied()
-            .filter(|&c| name == "*" || self.tile(c).name.eq_ignore_ascii_case(name));
-        let first = matches.next()?;
-        let hit = self.walk_to_trait(first, rest, trait_name, trait_key, count, unambiguous);
-        if hit.is_some() {
-            if *unambiguous && matches.next().is_some() {
-                *unambiguous = false;
+            if *walk == TraitWalk::FirstMatch {
+                *walk = TraitWalk::Indexed;
             }
+            return self.find_indexed_child(at, name, k, count)
+                .and_then(|c| self.walk_to_trait(c, rest, trait_name, key, count, walk));
+        }
+        // The live parent's child list owns these IDs. Unload unlinks a child
+        // before retiring its slot, so a sibling probe can use the slot directly.
+        let mut matches = self.tile(at).children.iter().copied().filter(|&c| {
+            name == "*" || self.tiles[c.index as usize].name.eq_ignore_ascii_case(name)
+        });
+        let first = matches.next()?;
+        let hit = self.walk_to_trait(first, rest, trait_name, key, count, walk);
+        if hit.is_some() {
             return hit;
         }
-        *unambiguous = false;
-        matches.find_map(|c| self.walk_to_trait(c, rest, trait_name, trait_key, count, unambiguous))
+        *walk = TraitWalk::Fallback;
+        matches.find_map(|c| self.walk_to_trait(c, rest, trait_name, key, count, walk))
     }
 
     /// The path of a tile, from its menu: `HUDMainMenu/HitPoints`.
@@ -2304,7 +2358,7 @@ impl Ui {
             None => {
                 let slot = self.slot(tile).expect("a loaded tile");
                 self.tiles[slot].traits.push(Trait::new(name.to_string(), Value::default(), None, 0));
-                self.tiles[slot].push_trait_hash(name_key(name));
+                self.tiles[slot].push_trait_hash(trait_key(name));
                 if name.eq_ignore_ascii_case("childcount") {
                     self.tiles[slot].explicit_childcount = true;
                 }
@@ -3396,6 +3450,18 @@ fn parse_seg(seg: &str) -> (&str, Option<usize>) {
         },
         None => (seg, None),
     }
+}
+
+fn next_path_segment(mut path: &str) -> Option<(&str, &str)> {
+    while !path.is_empty() {
+        let (head, rest) = path.split_once(['/', '\\']).unwrap_or((path, ""));
+        let head = head.trim();
+        if !head.is_empty() {
+            return Some((head, rest));
+        }
+        path = rest;
+    }
+    None
 }
 
 fn split_slice<'a, 'b>(path: &'a str, stack: &'b mut [&'a str; 16], heap: &'b mut Vec<&'a str>) -> &'b [&'a str] {
