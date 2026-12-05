@@ -302,6 +302,25 @@ itr-nvse.dll and plugin implementation source code were not consulted.
 - [design] A drop of the held weapon is a drop callback. Dropping spare copies
   of the same base form does not emit. Combat drop attempts choose their
   physical path once, even when falling back to another inventory removal.
+### Pre-pickup
+
+itr-nvse.dll and plugin implementation source code were not consulted.
+
+- [documented] ITR NVSE 1.0.11 introduced `ITR:OnPrePickUp`. It dispatches
+  `(base_item, item_ref)` with the picking actor as the calling reference. Inventory
+  stacks pass zero for `item_ref`. World pickups and container takes can be vetoed
+  with `SetFunctionValue 0`. A later handler cannot undo the veto.
+  [GECK Wiki OnPrePickUp](https://geckwiki.com/index.php?title=ITR%3AOnPrePickUp)
+  quotes the dispatched arguments as:
+
+  > 1. Ref: the base item.
+  > 2. Ref: the item reference, or 0 if no reference is available.
+- [design] Apply the guard to direct pickups, Quick Use, scripted world activation,
+  and individual takes and Take All in both Quick Loot and the full container menu.
+  A dropped weapon listed with a corpse keeps its world reference. Take All leaves
+  vetoed stacks in place and continues with the other rows. After a callback runs,
+  recheck dropped references before taking them from the menu. A pickup attempted
+  inside a callback is refused.
 
 ## 7. The dialogue menu, speech, gestures (batch 2)
 
