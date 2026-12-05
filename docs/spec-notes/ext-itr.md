@@ -603,6 +603,19 @@ No itr-nvse.dll or C++ source code was consulted for these events.
   reference when unprefixed, or reference zero when unavailable. A dotted
   overlay command name remains whole. All three events are global, without
   an implicit calling reference.
+### Pre-travel confirmation
+
+itr-nvse.dll and plugin implementation source code were not consulted.
+
+- [documented] The argument list names “the player”, “the destination marker”
+  and “the destination worldspace, or 0 for an interior destination.” The
+  veto is sticky: “later handlers cannot allow that travel.”
+  [GECK Wiki OnPreFastTravel](https://geckwiki.com/index.php?title=ITR%3AOnPreFastTravel)
+- [design] The live engine gates confirmed Pip-Boy world-map trips before
+  emitting the approved travel request. The headless fast-travel entry point
+  uses the same veto dispatch. Nested travel attempts are refused.
+- [hypothesis] The wiki's handler example alone includes fDistance. It
+  receives the horizontal distance in game units computed for the trip.
 
 ## 12. Follow-ups for the engine
 
