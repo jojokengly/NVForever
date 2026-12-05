@@ -64,6 +64,25 @@ pub const DEFAULT_BAND: f32 = 8.0;
 pub const DEFAULT_SHAPE: ContactShape = ContactShape::Height;
 pub const DEFAULT_SHADING: Shading = Shading::Full;
 
+/// [design] Distance in game units where the forward shader starts fading the contact band.
+#[cfg(test)]
+pub const MESH_TERRAIN_BLEND_FADE_START: f32 = 2560.0;
+/// [design] Distance in game units where the forward shader finishes fading the contact band.
+#[cfg(test)]
+pub const MESH_TERRAIN_BLEND_FADE_END: f32 = 3072.0;
+
+/// CPU mirror of the forward shader's distance fade for the surface view.
+#[cfg(test)]
+pub fn mesh_terrain_blend_distance_fade(view_dist: f32) -> f32 {
+    if view_dist.is_nan() {
+        return 0.0;
+    }
+    let t = ((view_dist - MESH_TERRAIN_BLEND_FADE_START)
+        / (MESH_TERRAIN_BLEND_FADE_END - MESH_TERRAIN_BLEND_FADE_START))
+        .clamp(0.0, 1.0);
+    1.0 - t * t * (3.0 - 2.0 * t)
+}
+
 /// `flat` and `steep` are hybrid v2's widths (resolved: `band / 16` and `6 band` unless
 /// the value gives them); the other shapes do not read them.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -2510,6 +2529,40 @@ mod readiness_skip_tests;
 mod tests {
     use super::*;
     use nvf_assets::nif_material::NifSurface;
+
+    #[test]
+    fn surface_distance_fade_matches_the_shader_curve() {
+        for (distance, expected) in [
+            (0.0, 1.0),
+            (2560.0, 1.0),
+            (2816.0, 0.5),
+            (3072.0, 0.0),
+            (6000.0, 0.0),
+            (f32::NAN, 0.0),
+        ] {
+            assert_eq!(mesh_terrain_blend_distance_fade(distance), expected, "{distance}");
+        }
+    }
+
+    #[test]
+    fn shader_keeps_diagnostics_outside_the_surface_distance_fade() {
+        let shader = include_str!("../../nvf-assets/src/nif_material.wesl");
+        assert!(shader.contains(&format!(
+            "let terrain_dist_fade = 1.0 - smoothstep({MESH_TERRAIN_BLEND_FADE_START:.1}, {MESH_TERRAIN_BLEND_FADE_END:.1}, terrain_view_dist);"
+        )));
+        let (_, lookup) = shader
+            .split_once("if terrain_unlit || terrain_view == 3u || terrain_dist_fade > 0.0 {")
+            .expect("diagnostics bypass the surface lookup cutoff");
+        let diagnostics = lookup
+            .split_once("} else if terrain.status == LOOKUP_SUCCESS && terrain.weight > 0.0 {")
+            .expect("the diagnostic branches precede the surface blend")
+            .0;
+        assert!(diagnostics.contains("let terrain = mesh_terrain_lookup("));
+        assert!(diagnostics.contains("if terrain_unlit {"));
+        assert!(diagnostics.contains("} else if terrain_view == 3u {"));
+        assert_eq!(diagnostics.matches("mesh_terrain_diagnostic(").count(), 2);
+        assert!(!diagnostics.contains("terrain_dist_fade"));
+    }
 
     fn configured(mut conversion: Conversion) {
         apply_configured_variants(&mut conversion, parse("24:status").unwrap());
