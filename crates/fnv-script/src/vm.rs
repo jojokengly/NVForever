@@ -923,7 +923,14 @@ impl<'t, 'h> Vm<'t, 'h> {
     }
 
     fn call_classic_extender(&mut self, name: String, c: &Call) -> Result<Value, VmError> {
-        let Some(args) = c.args.iter().map(classic_extender_arg).collect::<Option<Vec<_>>>() else {
+        let required = self.table.classic_required_args(&name);
+        let Some(args) = c
+            .args
+            .iter()
+            .map(classic_extender_arg)
+            .collect::<Option<Vec<_>>>()
+            .filter(|args| args.len() >= required)
+        else {
             let error = VmError::Raw("parameter");
             if self.opts.strict {
                 return Err(error);

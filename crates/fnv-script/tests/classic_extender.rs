@@ -7,7 +7,8 @@ struct HostState {
     refs: Vec<u32>,
     loaded: bool,
     value: Value,
-    calls: Vec<(Option<Value>, Vec<XVal>)>,
+    calls: Vec<(String, Option<Value>, Vec<XVal>)>,
+    skipped: Vec<VmError>,
 }
 
 impl Host for HostState {
@@ -28,15 +29,18 @@ impl Host for HostState {
         panic!("the classic extender call must use its named handler")
     }
 
+    fn skipped(&mut self, what: &VmError) {
+        self.skipped.push(what.clone());
+    }
+
     fn game_loaded(&mut self, restarted: bool) -> bool {
         assert!(!restarted);
         !std::mem::replace(&mut self.loaded, true)
     }
 
     fn ext_call(&mut self, name: &str, on: Option<Value>, args: &[XVal]) -> Option<Result<XVal, String>> {
-        assert_eq!(name, "editoridtoformid");
-        self.calls.push((on, args.to_vec()));
-        Some(Ok(XVal::Ref(0x1234)))
+        self.calls.push((name.to_owned(), on, args.to_vec()));
+        Some(Ok(if name == "editoridtoformid" { XVal::Ref(0x1234) } else { XVal::Num(1.0) }))
     }
 }
 
@@ -45,8 +49,12 @@ fn table() -> FunctionTable {
 }
 
 fn run(table: &FunctionTable, host: &mut HostState, bytes: &[u8]) -> Result<(), VmError> {
+    run_with(table, host, bytes, true)
+}
+
+fn run_with(table: &FunctionTable, host: &mut HostState, bytes: &[u8], strict: bool) -> Result<(), VmError> {
     let decoded = fnv_script::decode(bytes, table);
-    let mut vm = Vm::new(table, host, RunOpts { strict: true, ..RunOpts::default() });
+    let mut vm = Vm::new(table, host, RunOpts { strict, ..RunOpts::default() });
     vm.run(&decoded.program.top).map(|_| ())
 }
 
@@ -64,7 +72,7 @@ fn classic_extender_values_reach_the_existing_load_and_editor_id_handlers() {
     let editor_id = b"\x15\0\x18\0f\x01\0\x13\0 X\x28\x31\x0d\0\x01\0\x09\0TestLight";
     run(&table, &mut host, editor_id).unwrap();
     assert_eq!(host.value, Value::Ref(0x1234));
-    assert_eq!(host.calls, [(None, vec![XVal::Str("TestLight".into())])]);
+    assert_eq!(host.calls, [("editoridtoformid".into(), None, vec![XVal::Str("TestLight".into())])]);
 }
 
 #[test]
@@ -82,5 +90,45 @@ fn classic_extender_parameters_and_receivers_keep_the_vm_admission_rules() {
 
     host.refs[0] = 0x14;
     run(&table, &mut host, on).unwrap();
-    assert_eq!(host.calls, [(Some(Value::Ref(0x14)), vec![XVal::Str("TestLight".into())])]);
+    assert_eq!(host.calls, [("editoridtoformid".into(), Some(Value::Ref(0x14)), vec![XVal::Str("TestLight".into())])]);
+}
+
+#[test]
+fn classic_extender_rejects_missing_required_operands_and_allows_optional_trailing_ones() {
+    let table = table();
+    let mut host = HostState { refs: vec![0x14, 0x20], ..HostState::default() };
+
+    // MoveToCell (0x2758) requires 4 operands (cell, x, y, z); only the destination is present.
+    let missing_coords = b"\x1c\0\x01\0\x58\x27\x05\0\x01\0r\x02\0";
+    assert!(matches!(run_with(&table, &mut host, missing_coords, true), Err(VmError::Raw("parameter"))));
+    assert!(host.calls.is_empty());
+
+    run_with(&table, &mut host, missing_coords, false).unwrap();
+    assert!(host.calls.is_empty());
+    assert_eq!(host.skipped, [VmError::Raw("parameter")]);
+
+    // Valid MoveToCell with all 4 required operands dispatches normally.
+    let valid_move = b"\x1c\0\x01\0\x58\x27\x14\0\x04\0r\x02\0n\x01\0\0\0n\x02\0\0\0n\x03\0\0\0";
+    run_with(&table, &mut host, valid_move, true).unwrap();
+    assert_eq!(
+        host.calls,
+        [(
+            "movetocell".into(),
+            Some(Value::Ref(0x14)),
+            vec![XVal::Ref(0x20), XVal::Num(1.0), XVal::Num(2.0), XVal::Num(3.0)],
+        )]
+    );
+
+    // FileExists (0x2201) requires 1 operand (filePath); isFolder is optional.
+    host.calls.clear();
+    host.skipped.clear();
+    let file_exists_missing = b"\x01\x22\0\0";
+    assert!(matches!(run_with(&table, &mut host, file_exists_missing, true), Err(VmError::Raw("parameter"))));
+    run_with(&table, &mut host, file_exists_missing, false).unwrap();
+    assert!(host.calls.is_empty());
+    assert_eq!(host.skipped, [VmError::Raw("parameter")]);
+
+    let file_exists_optional_omitted = b"\x01\x22\x0c\0\x01\0\x08\0test.ini";
+    run_with(&table, &mut host, file_exists_optional_omitted, true).unwrap();
+    assert_eq!(host.calls, [("fileexists".into(), None, vec![XVal::Str("test.ini".into())])]);
 }

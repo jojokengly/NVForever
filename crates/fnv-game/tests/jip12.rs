@@ -460,3 +460,85 @@ fn move_to_cell_resolves_worldspace_coordinates_to_a_streamable_cell() {
     assert_eq!(n(&mut g, "TestRefOut.MoveToCell TestRoom 1 2 3"), 1.0);
     assert_eq!(g.world.peek(reference).unwrap().cell, Some(FormId(ROOM)));
 }
+
+#[test]
+fn compiled_move_to_cell_missing_required_coordinates_does_not_move_reference() {
+    use fnv_game::game::InstKey;
+    use fnv_game::trace::EventKind;
+
+    const SCRIPT_MISSING: u32 = 0x946;
+    const SCRIPT_VALID: u32 = 0x947;
+
+    let make_script = |fid: u32, name: &str, body: &[u8]| {
+        let mut fields = vec![sub(b"EDID", z(name))];
+        fields.extend(unit(0, &script(&[(0, None, body.to_vec())]), &[], &[REF_OUT, ROOM]));
+        record(b"SCPT", 0, fid, &fields)
+    };
+
+    // TestRefOut.MoveToCell TestRoom (missing posX, posY, posZ).
+    let missing_body = b"\x1c\0\x01\0\x58\x27\x05\0\x01\0r\x02\0";
+    // TestRefOut.MoveToCell TestRoom 1 2 3 (all 4 required operands).
+    let valid_body = b"\x1c\0\x01\0\x58\x27\x14\0\x04\0r\x02\0n\x01\0\0\0n\x02\0\0\0n\x03\0\0\0";
+
+    let bytes = [
+        plugin_bytes(),
+        top(
+            b"SCPT",
+            &[
+                make_script(SCRIPT_MISSING, "MoveMissingCoords", missing_body),
+                make_script(SCRIPT_VALID, "MoveValidCoords", valid_body),
+            ]
+            .concat(),
+        ),
+    ]
+    .concat();
+    let plugins = vec![Plugin::parse(&bytes, "Jip12.esm".into()).unwrap()];
+    let lo = LoadOrder::new(&plugins).unwrap();
+    let schema = Schema::load_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/fnv")).unwrap();
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/script/functions.json");
+    let j: Json = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+    let table = FunctionTable::load(&p).unwrap();
+    let forms = FormStore::build(&lo, &schema);
+    let refs = RefTable::build(&lo, &schema);
+    let data = GameData::build(&lo, &schema, table, &j, &refs);
+
+    let key = InstKey::Ref { reference: FormId(REF_OUT) };
+    let reference = FormId(REF_OUT);
+
+    // Strict mode: errors on missing required operands and does not move the reference.
+    let mut strict_game = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig { strict: true, ..GameConfig::default() });
+    assert!(strict_game.run_event(key, FormId(SCRIPT_MISSING), 0, None, RunCtx::default()));
+    assert!(
+        strict_game.events.iter().any(|e| matches!(&e.kind, EventKind::ScriptError { error, .. } if error.contains("parameter"))),
+        "strict mode should emit a parameter ScriptError: {:?}",
+        strict_game.events
+    );
+    assert!(strict_game.world.peek(reference).is_none());
+    let placed = strict_game.world.get(reference).unwrap();
+    assert_eq!(placed.cell, Some(FormId(EXT)));
+    assert_eq!(placed.pos, [10.0, 10.0, 0.0]);
+
+    // Lenient mode: skips cleanly (no ScriptError) and does not move the reference.
+    let mut lenient_game = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig { strict: false, ..GameConfig::default() });
+    assert!(lenient_game.run_event(key, FormId(SCRIPT_MISSING), 0, None, RunCtx::default()));
+    assert!(
+        !lenient_game.events.iter().any(|e| matches!(e.kind, EventKind::ScriptError { .. })),
+        "lenient mode should skip without ScriptError: {:?}",
+        lenient_game.events
+    );
+    assert!(lenient_game.world.peek(reference).is_none());
+    let placed = lenient_game.world.get(reference).unwrap();
+    assert_eq!(placed.cell, Some(FormId(EXT)));
+    assert_eq!(placed.pos, [10.0, 10.0, 0.0]);
+
+    // Valid compiled MoveToCell with all 4 operands moves the reference cleanly.
+    assert!(lenient_game.run_event(key, FormId(SCRIPT_VALID), 0, None, RunCtx::default()));
+    assert!(
+        !lenient_game.events.iter().any(|e| matches!(e.kind, EventKind::ScriptError { .. })),
+        "valid compiled call should not emit ScriptError: {:?}",
+        lenient_game.events
+    );
+    let placed = lenient_game.world.peek(reference).unwrap();
+    assert_eq!(placed.cell, Some(FormId(ROOM)));
+    assert_eq!(placed.pos, [1.0, 2.0, 3.0]);
+}

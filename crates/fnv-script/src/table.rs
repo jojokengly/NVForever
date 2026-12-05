@@ -473,6 +473,15 @@ impl FunctionTable {
         }
     }
 
+    /// Minimum required argument count for a classic extender call, from the catalogue's
+    /// `unnumbered` parameter list (stopping at the first optional or variadic `...` parameter).
+    pub(crate) fn classic_required_args(&self, name: &str) -> usize {
+        self.unnumbered
+            .get(&name.to_ascii_lowercase())
+            .map(|u| u.params.iter().take_while(|p| !p.optional && !p.name.contains("...")).count())
+            .unwrap_or(0)
+    }
+
     pub fn trailer(&self, opcode: u16) -> &[TrailerEnc] {
         self.get(opcode).map(|f| f.trailer.as_slice()).unwrap_or(&[])
     }

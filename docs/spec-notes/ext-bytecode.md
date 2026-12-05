@@ -228,8 +228,9 @@ and dispatches the decoded arguments to the existing named implementations.
 Source selection is unchanged. A fallback unit can run its retained bytes even
 when its source names a remote variable absent from the target quest. An
 unresolved explicit receiver keeps its VM error, an empty explicit receiver
-returns zero, and a malformed parameter follows the VM's strict or lenient
-policy. An unresolved remote assignment in the source remains a compile error.
+returns zero, and a malformed or missing required parameter follows the VM's
+strict or lenient policy. An unresolved remote assignment in the source remains
+a compile error.
 
 [documented: MoveToCell, `cellOrWorldspace` parameter in
 `schemas/script/functions.json`] A worldspace can be used as the destination.

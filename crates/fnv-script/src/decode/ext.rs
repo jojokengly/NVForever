@@ -404,6 +404,11 @@ fn call(c: &mut Ctx<'_>, on: Option<Box<XExpr>>, opcode: u16, blob: &[u8]) -> Op
             None => attempt(c, |c| if aware { vanilla_args(c, blob, &func) } else { expr_args(c, blob) })?,
         }
     };
+    if let FuncId::Name(ref name) = func {
+        if c.table.classic_extender(opcode).is_some() && args.len() < c.table.classic_required_args(name) {
+            return None;
+        }
+    }
     Some(XExpr::Call { call: XCall { on, func, args } })
 }
 
