@@ -336,6 +336,26 @@ No plugin DLL or C++ source code was consulted.
 - [design] NVForever does not keep an ITR-compatible cover procedure state.
   Report no cover and no procedure with state -1. A missing or non-actor
   caller returns state -1 and an empty StringMap.
+### ITR:OnPreHitDamage (#5776)
+
+itr-nvse.dll and plugin implementation source code were not consulted.
+
+- [documented] ITR NVSE 2.2.0 updated the event to “report final damage only for applied hits”.
+  [Nexus Mods changelog](https://www.nexusmods.com/newvegas/mods/96922)
+- [documented] The GECK Wiki specifies the argument order
+  (target, attacker, weapon, damage, hit_location). It describes scaling
+  health, limb, and fatigue damage.
+  [GECK Wiki](https://geckwiki.com/index.php?title=ITR%3AOnPreHitDamage)
+- [design] Combat hits send the target, attacker, weapon, difficulty-scaled
+  health damage at float precision, and integer hit location. An absent attacker
+  or weapon is sent as a null reference. Damage is reported before the health
+  floor limits subtraction. Each finite explicit numeric return multiplies health
+  damage. Zero or a negative multiplier cancels that health subtraction.
+  Omitted and non-finite values leave it unchanged. Limb and fatigue damage
+  use their existing paths. The health-only scaling behavior awaits a runtime probe.
+- [design] DamageActorValue, effect damage, and anonymous unlocated hazards
+  such as falls and drowning stay silent. A nested hit during the callback
+  applies ordinary damage without dispatching this event again.
 
 ## 9. Paths, navmeshes, ground, doors, references (batch 2)
 
