@@ -187,6 +187,7 @@ mod social;
 mod story;
 mod syncing;
 mod tables;
+mod casino_tables;
 
 pub use connect::set_load_order;
 pub use leave::HoldLeave;
