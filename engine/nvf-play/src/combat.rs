@@ -896,9 +896,18 @@ fn crit_gib(c: &Combat, parts: &ActorParts, script: Option<&ScriptState>, critic
 
 /// A hit that may dismember (`crate::dismember`): one that killed the actor, or landed on
 /// its corpse, on a body part. The player is not dismembered.
+#[cfg(test)]
+mod corpse_limb_depletion_tests;
+
 pub(crate) fn dismember_check(target: FormId, part: Option<u8>, w: &WeaponStats, r: &HitResult, by: Option<FormId>, point: V3, dir: V3) -> Option<crate::dismember::Check> {
     let part = part.filter(|&p| p != WEAPON_PART && p != fnv_phys::gore::GORE_PART && p != fnv_phys::actors::WHOLE)?;
     if target == FormId::PLAYER_REF || !(r.died || r.corpse) {
+        return None;
+    }
+    // On a corpse, a limb hit only rolls dismemberment once that limb's condition is
+    // depleted (<= 0), rather than on every stray bullet or extra shotgun pellet
+    // [design; dismemberment.md §4.2].
+    if r.corpse && r.limb.is_some_and(|(_, c)| c > 0.0) {
         return None;
     }
     Some(crate::dismember::Check {
@@ -5167,6 +5176,11 @@ fn hit_actor(
     let span = info_span!("combat::game_hit").entered();
     let mut r = with_world(rt, sim, |rt| rt.game.hit(target, dealt as f64, info));
     drop(span);
+    if r.corpse {
+        // The caller still needs limb wear for dismemberment. Live hit feedback
+        // would disarm the corpse or queue a cripple notice.
+        return Some((r, None));
+    }
     let blasted = blast_limbs(rt, sim, target, info, blast, &r);
     r.crippled |= !blasted.is_empty();
     let name = sim.ref_name(Some(&rt.game), target.0).map_or_else(|| target.to_string(), str::to_string);
@@ -5322,6 +5336,9 @@ fn hit_player(rt: &mut crate::script::Runtime, sim: &mut SimState, dealt: f32, i
     with_world(rt, sim, |rt| hit_effects::apply(&mut rt.game, &mut stats.hit_effects, FormId::PLAYER_REF, effects, info.attacker));
     let limb_before = info.limb.and_then(|l| with_world(rt, sim, |rt| fnv_game::functions::actor_value(&mut rt.game, FormId::PLAYER_REF, l.condition).ok()));
     let mut r = with_world(rt, sim, |rt| rt.game.hit(FormId::PLAYER_REF, dealt as f64, info));
+    if r.corpse {
+        return Some(r);
+    }
     if let Some((before, (code, condition))) = limb_before.zip(r.limb).filter(|(before, (_, after))| before > after) {
         info!("combat: the player's {} takes {:.1}, condition {condition:.1}", limb_name(code), before - condition);
     }
