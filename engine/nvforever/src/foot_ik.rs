@@ -319,6 +319,12 @@ impl LandCache {
     }
 }
 
+/// Whether a script left this actor's feet to be placed (xNVSE's SetActorFIKstatus,
+/// radical!'s SkateTestSetFootIKDisabled: `fnv_game::nvse_fik`).
+fn fik_allowed(script: Option<&ScriptState>, form_id: u32) -> bool {
+    script.and_then(|s| s.rt.as_ref()).is_none_or(|rt| rt.game.foot_ik_allowed(FormId(form_id)))
+}
+
 /// Who an actor is, for the checks before its feet are placed.
 type Actor = (Entity, &'static ActorRig, &'static ChildOf, &'static InheritedVisibility, Has<Dying>, Has<Corpse>, Has<OnFurniture>);
 
@@ -352,14 +358,15 @@ fn place(
     if let Some((root, rig)) = body.as_deref().and_then(PlayerBody::third_rig) {
         let ch = phys.as_deref().and_then(|p| p.player.as_ref());
         let alive = !is_dead(script.as_deref(), FormId::PLAYER_REF.0);
-        let stands = alive && ch.is_none_or(|c| c.grounded && !c.swimming) && !player_use.as_deref().is_some_and(PlayerUse::in_use);
+        let stands = alive && ch.is_none_or(|c| c.grounded && !c.swimming) && !player_use.as_deref().is_some_and(PlayerUse::in_use)
+            && fik_allowed(script.as_deref(), FormId::PLAYER_REF.0);
         todo.push((root, rig, stands, ch.map(|c| c.key())));
     }
     for (e, rig, _, vis, dying, corpse, seated) in &actors {
         let ch = phys.as_deref().and_then(|p| p.npcs.get(&rig.reference)).map(|b| &b.ch);
         let alive = vis.get() && !dying && !corpse && !is_dead(script.as_deref(), rig.reference);
         let grounded = ch.is_none_or(|c| c.grounded && !c.swimming);
-        let stands = alive && !seated && grounded;
+        let stands = alive && !seated && grounded && fik_allowed(script.as_deref(), rig.reference);
         if let Some(k) = [!alive, seated, !grounded].iter().position(|&b| b) {
             stats.out[k] += 1;
         }

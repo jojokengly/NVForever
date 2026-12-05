@@ -103,7 +103,7 @@ import bevy_pbr::{
 // it (nif_material.rs `reads_rtgi_volume`).
 @if(!PREPASS_PIPELINE && NVF_RTGI_VOLUME) import nvforever::rtgi_volume::nvf_rtgi_face;
 
-import nvf_assets::nif_surface_bindings::{NifSurface, nif_surface, standard_material, holes_alpha, facegen_size, facegen_texel, base_color_texel, base_color_texel_level, base_color_size, normal_map_texel};
+import nvf_assets::nif_surface_bindings::{NifSurface, nif_surface, standard_material, standard_material_uv_transform, standard_material_base_color_a, standard_material_emissive, holes_alpha, facegen_size, facegen_texel, base_color_texel, base_color_texel_level, base_color_size, normal_map_texel, normal_map_texel_grad};
 @if(NVF_PBR_VIEW_OCCLUSION && !PREPASS_PIPELINE) import nvf_assets::nif_surface_bindings::occlusion_texel;
 @if(NVF_PBR_VIEW_OCCLUSION && !PREPASS_PIPELINE) import bevy_pbr::render::pbr_types::STANDARD_MATERIAL_FLAGS_OCCLUSION_TEXTURE_BIT;
 @if(NVF_PBR_VIEW_HEIGHT && !PREPASS_PIPELINE) import nvf_assets::nif_surface_bindings::height_texel;
@@ -111,7 +111,7 @@ import nvf_assets::nif_surface_bindings::{NifSurface, nif_surface, standard_mate
 @if((NVF_SKIN_SSS || NVF_OUTFIT) && !PREPASS_PIPELINE) import bevy_pbr::render::pbr_types::STANDARD_MATERIAL_FLAGS_SPECULAR_TEXTURE_BIT;
 @if(NVF_PBR_PARALLAX_MASK && !PREPASS_PIPELINE) import bevy_pbr::render::pbr_types as parallax_mask_types;
 @if(MESH_TERRAIN_BLEND) import nvf_assets::nif_surface_bindings::{mesh_terrain_lookup, mesh_terrain_view, mesh_terrain_shading, mesh_terrain_unlit_view, mesh_terrain_diagnostic, mesh_terrain_blend_normal, mesh_terrain_target_colour, mesh_terrain_target_normal, mesh_terrain_face_up, MeshTerrainInputs, LOOKUP_SUCCESS, LAND_ROUGHNESS, LAND_REFLECTANCE};
-@if(!NIF_SURFACE_BLEND) import nvf_assets::nif_surface_bindings::{env_cube_texel, env_mask_texel, env_mask_alpha};
+@if(!NIF_SURFACE_BLEND) import nvf_assets::nif_surface_bindings::{env_cube_texel, env_mask_texel, env_mask_texel_grad, env_mask_alpha};
 // NVF_PBR_VIEW=reflection (nvf-assets authored.rs `PbrView::Reflection`): the view's cube,
 // read here only by this opted-in fragment (NVF_PBR_REFLECT) in a view that has one. The
 // light probe uniform also for NVF_PBR_METAL (nif_material.rs): nvf_view_has_cube.
@@ -119,6 +119,28 @@ import nvf_assets::nif_surface_bindings::{NifSurface, nif_surface, standard_mate
 @if(NVF_PBR_VIEW_REFLECTION && ENVIRONMENT_MAP && NVF_PBR_REFLECT && !PREPASS_PIPELINE) import bevy_pbr::render::mesh_view_bindings::environment_map_sampler;
 @if(NVF_PBR_VIEW_REFLECTION && ENVIRONMENT_MAP && NVF_PBR_REFLECT && !PREPASS_PIPELINE && !MULTIPLE_LIGHT_PROBES_IN_ARRAY) import bevy_pbr::render::mesh_view_bindings::specular_environment_map;
 @if(NVF_PBR_VIEW_REFLECTION && ENVIRONMENT_MAP && NVF_PBR_REFLECT && !PREPASS_PIPELINE && MULTIPLE_LIGHT_PROBES_IN_ARRAY) import bevy_pbr::render::mesh_view_bindings::specular_environment_maps;
+
+// The RT effects' pipeline-cache spike (nif_material.rs `RT_SPIKE_DEF`; nvforever rt_shadows,
+// slice S1a of the RT lamp shadows): ray queries and the view's top level structure (binding
+// 53 of the mesh view group, vendored bevy_pbr `NvfRtEffectsBindings`), only under the def.
+@if(NVF_RT_SPIKE && !PREPASS_PIPELINE) enable wgpu_ray_query;
+@if(NVF_RT_SPIKE && !PREPASS_PIPELINE) @group(0) @binding(53) var nvf_rt_tlas: acceleration_structure;
+
+// [design] The spike's colour (nif_material.rs `RT_SPIKE_HIT`, `RT_SPIKE_MISS`): a ray from the
+// origin along +z where it is aimed at the spike's one triangle (z = 1, nvforever
+// rt_shadows/spike.rs), along -z where it is aimed away, by 64-pixel squares of the screen, so
+// that both colours show wherever NIF surfaces are drawn: green for a hit, magenta for a miss.
+@if(NVF_RT_SPIKE && !PREPASS_PIPELINE) fn nvf_rt_spike(frag: vec2<f32>) -> vec3<f32> {
+    let square = vec2<u32>(frag) / 64u;
+    let toward = select(-1.0, 1.0, ((square.x + square.y) & 1u) == 0u);
+    var rq: ray_query;
+    rayQueryInitialize(&rq, nvf_rt_tlas, RayDesc(RAY_FLAG_TERMINATE_ON_FIRST_HIT, 0xffu, 0.001, 10.0, vec3(0.0, 0.0, 0.0), vec3(0.0, 0.0, toward)));
+    while rayQueryProceed(&rq) {
+        rayQueryConfirmIntersection(&rq);
+    }
+    let hit = rayQueryGetCommittedIntersection(&rq).kind != RAY_QUERY_INTERSECTION_NONE;
+    return select(vec3(1.0, 0.0, 1.0), vec3(0.0, 1.0, 0.0), hit);
+}
 
 // [design] Whether the drawing view has a cube of its own. ENVIRONMENT_MAP alone does not say
 // so: bevy_pbr also sets it for a view that sees a light-probe volume, and then leaves
@@ -836,8 +858,9 @@ fn nif_fragment(
     // The probe volume's reads are moved off the surface along its geometric normal, taken
     // here for the same reason.
     @if(NVF_RTGI_VOLUME && !PREPASS_PIPELINE) nvf_rtgi_face(in.world_position.xyz);
+    let surface = nif_surface(in.instance_index);
     // Landscape anti-tiling's footprint, while every fragment of the quad still runs.
-    @if(TERRAIN_ANTI_TILING) let terrain_fp = terrain_footprint(in.world_position, nif_surface(in.instance_index).terrain.x, standard_material(in.instance_index).uv_transform);
+    @if(TERRAIN_ANTI_TILING) let terrain_fp = terrain_footprint(in.world_position, surface.terrain.x, standard_material_uv_transform(in.instance_index));
     // Pre-integrated skin curvature (NVF_SKIN_SSS). A skin mesh carries its own, per vertex,
     // in mm^-1 (UV_1 x, nvf-assets skin_curvature.rs); one without falls back to a
     // screen-space estimate, taken in uniform control flow before any discard
@@ -851,7 +874,7 @@ fn nif_fragment(
     @if(NVF_EYE && VERTEX_UVS_A && !PREPASS_PIPELINE) let eye_shift = eye_iris_shift(in.uv, dpdx(in.world_position.xyz), dpdy(in.world_position.xyz), dpdx(in.uv), dpdy(in.uv), select(-eye_n, eye_n, is_front), eye_v);
     // A hair-shader shape's strand direction (hair_strand): its texture coordinates and
     // their change, and the position's, across a view pixel, before any discard.
-    @if(NVF_HAIR && VERTEX_UVS_A && !PREPASS_PIPELINE) let hair_uv = (standard_material(in.instance_index).uv_transform * vec3(in.uv, 1.0)).xy;
+    @if(NVF_HAIR && VERTEX_UVS_A && !PREPASS_PIPELINE) let hair_uv = (standard_material_uv_transform(in.instance_index) * vec3(in.uv, 1.0)).xy;
     @if(NVF_HAIR && VERTEX_UVS_A && !PREPASS_PIPELINE) let hair_duv_dx = dpdx(hair_uv);
     @if(NVF_HAIR && VERTEX_UVS_A && !PREPASS_PIPELINE) let hair_duv_dy = dpdy(hair_uv);
     @if(NVF_HAIR && VERTEX_UVS_A && !PREPASS_PIPELINE) let hair_dp_dx = dpdx(in.world_position.xyz);
@@ -862,16 +885,15 @@ fn nif_fragment(
     @if((NVF_SKIN_SSS || NVF_OUTFIT) && VERTEX_UVS_A && !PREPASS_PIPELINE) let detail_duv_dx = dpdx(in.uv);
     @if((NVF_SKIN_SSS || NVF_OUTFIT) && VERTEX_UVS_A && !PREPASS_PIPELINE) let detail_duv_dy = dpdy(in.uv);
     @if((NVF_SKIN_SSS || NVF_OUTFIT) && VERTEX_UVS_A && !PREPASS_PIPELINE) let detail_uv_fw = length(fwidth(in.uv));
-    @if(VISIBILITY_RANGE_DITHER) visibility_range_dither(in.position, in.visibility_range_dither);
-    let surface = nif_surface(in.instance_index);
+    @if(NIF_MAY_DISCARD && VISIBILITY_RANGE_DITHER) visibility_range_dither(in.position, in.visibility_range_dither);
     // NifSurface::pipboy_screen: the picture's texture coordinates and their change across a
     // view pixel, taken here, before anything can discard (pipboy_picture).
-    @if(PIPBOY_SCREEN && VERTEX_UVS_A) let screen_uv = (standard_material(in.instance_index).uv_transform * vec3(in.uv, 1.0)).xy;
+    @if(PIPBOY_SCREEN && VERTEX_UVS_A) let screen_uv = (standard_material_uv_transform(in.instance_index) * vec3(in.uv, 1.0)).xy;
     @if(PIPBOY_SCREEN && VERTEX_UVS_A) let screen_dx = dpdx(screen_uv);
     @if(PIPBOY_SCREEN && VERTEX_UVS_A) let screen_dy = dpdy(screen_uv);
     // Holes (nif_material.rs "Holes"): 1 in the edge band, 0 elsewhere.
     var holes_band = 0.0;
-    @if(VERTEX_UVS_A) if surface.holes.x >= 0.0 && surface.holes.x < 255.0 {
+    @if(NIF_MAY_DISCARD && VERTEX_UVS_A) if surface.holes.x >= 0.0 && surface.holes.x < 255.0 {
         let h = holes_alpha(in.instance_index, in.uv) * 255.0;
         let cut_out = (surface.holes.z > 0.5);
         if select((h >= surface.holes.x), (h < surface.holes.x), cut_out) {
@@ -892,7 +914,7 @@ fn nif_fragment(
     @if(!TERRAIN_ANTI_TILING) var pbr_input = pbr_input_from_standard_material(vin, is_front);
     @if(TERRAIN_ANTI_TILING) var pbr_input = terrain_pbr_standard(vin, is_front, terrain_fp);
     // A landscape layer's alpha without its texture's (terrain_pbr_standard's is already so).
-    @if(TERRAIN_LAYER && !TERRAIN_ANTI_TILING) pbr_input.material.base_color.a = standard_material(in.instance_index).base_color.a;
+    @if(TERRAIN_LAYER && !TERRAIN_ANTI_TILING) pbr_input.material.base_color.a = standard_material_base_color_a(in.instance_index);
     @if(TERRAIN_LAYER && !TERRAIN_ANTI_TILING && VERTEX_COLORS) pbr_input.material.base_color.a *= vin.color.a;
     // An authored set's roughness is its scale (0 to 2, fnv-pbr `ROUGHNESS_SCALE_RANGE`) times
     // the ORM's green, so it can pass 1, which Bevy's sampling does not clamp: F_AB's
@@ -927,9 +949,14 @@ fn nif_fragment(
         let SKIN_OIL_UNMASKED = 0.25;
         var skin_oil = SKIN_OIL_UNMASKED;
         @if(VERTEX_UVS_A) {
-            let skin_mask_uv = (standard_material(in.instance_index).uv_transform * vec3(in.uv, 1.0)).xy;
-            let skin_mask = normal_map_texel(in.instance_index, skin_mask_uv).a;
-            skin_oil = select(SKIN_OIL_UNMASKED, smoothstep(0.03, 0.20, skin_mask), (pbr_input.material.flags & STANDARD_MATERIAL_FLAGS_SPECULAR_TEXTURE_BIT) != 0u);
+            if (pbr_input.material.flags & STANDARD_MATERIAL_FLAGS_SPECULAR_TEXTURE_BIT) != 0u {
+                let skin_xform = pbr_input.material.uv_transform;
+                let skin_mask_uv = (skin_xform * vec3(in.uv, 1.0)).xy;
+                let skin_mask_dx = (skin_xform * vec3(detail_duv_dx, 0.0)).xy;
+                let skin_mask_dy = (skin_xform * vec3(detail_duv_dy, 0.0)).xy;
+                let skin_mask = normal_map_texel_grad(in.instance_index, skin_mask_uv, skin_mask_dx, skin_mask_dy).a;
+                skin_oil = smoothstep(0.03, 0.20, skin_mask);
+            }
         }
         let skin_is_body = surface.terrain.w > 0.5;
         pbr_input.material.attenuation_distance = surface.terrain.w;
@@ -981,14 +1008,17 @@ fn nif_fragment(
         let outfit_dndx = dpdx(pbr_input.N);
         let outfit_dndy = dpdy(pbr_input.N);
         let outfit_n_var = dot(outfit_dndx, outfit_dndx) + dot(outfit_dndy, outfit_dndy);
-        @if(VERTEX_UVS_A) let outfit_uv = (standard_material(in.instance_index).uv_transform * vec3(in.uv, 1.0)).xy;
-        @if(VERTEX_UVS_A) let outfit_raw_mask = normal_map_texel(in.instance_index, outfit_uv).a;
-        @if(!NIF_SURFACE_BLEND && VERTEX_UVS_A) let outfit_env_m = env_mask_texel(in.instance_index, outfit_uv);
         pbr_input.material.thickness = 0.0;
         if surface.emissive_rule.w < 0.5 && surface.terrain.z > 0.5 {
             var outfit_mask = 0.25;
+            @if(VERTEX_UVS_A) let outfit_xform = pbr_input.material.uv_transform;
+            @if(VERTEX_UVS_A) let outfit_uv = (outfit_xform * vec3(in.uv, 1.0)).xy;
+            @if(VERTEX_UVS_A) let outfit_duv_dx = (outfit_xform * vec3(detail_duv_dx, 0.0)).xy;
+            @if(VERTEX_UVS_A) let outfit_duv_dy = (outfit_xform * vec3(detail_duv_dy, 0.0)).xy;
             @if(VERTEX_UVS_A) {
-                outfit_mask = select(0.25, outfit_raw_mask, (pbr_input.material.flags & STANDARD_MATERIAL_FLAGS_SPECULAR_TEXTURE_BIT) != 0u);
+                if (pbr_input.material.flags & STANDARD_MATERIAL_FLAGS_SPECULAR_TEXTURE_BIT) != 0u {
+                    outfit_mask = normal_map_texel_grad(in.instance_index, outfit_uv, outfit_duv_dx, outfit_duv_dy).a;
+                }
             }
             let outfit_gn = normalize(pbr_input.world_normal);
             let outfit_tilt = saturate(1.0 - dot(pbr_input.N, outfit_gn));
@@ -1036,6 +1066,7 @@ fn nif_fragment(
                 f0_out = mix(0.024, 0.038, m);
                 @if(!NIF_SURFACE_BLEND && VERTEX_UVS_A) {
                     if surface.env.y > 0.5 && surface.env.y < 1.5 {
+                        let outfit_env_m = env_mask_texel_grad(in.instance_index, outfit_uv, outfit_duv_dx, outfit_duv_dy);
                         outfit_metal = smoothstep(0.30, 0.75, outfit_env_m) * 0.70;
                         r_out = mix(r_out, mix(0.44, 0.28, m), outfit_metal);
                     }
@@ -1064,7 +1095,7 @@ fn nif_fragment(
                 @if(!NIF_SURFACE_BLEND && VERTEX_UVS_A) {
                     has_env_mask = surface.env.y > 0.5 && surface.env.y < 1.5;
                     if has_env_mask {
-                        env_m = outfit_env_m;
+                        env_m = env_mask_texel_grad(in.instance_index, outfit_uv, outfit_duv_dx, outfit_duv_dy);
                     }
                 }
                 let metal_mask = select(smoothstep(0.25, 0.72, outfit_mask), smoothstep(0.12, 0.70, env_m), has_env_mask);
@@ -1115,7 +1146,7 @@ fn nif_fragment(
     @if(NVF_PBR_VIEW_OCCLUSION && !PREPASS_PIPELINE) pbr_view = vec3(1.0);
     @if(NVF_PBR_VIEW_OCCLUSION && !PREPASS_PIPELINE && VERTEX_UVS_A) if (pbr_input.material.flags & STANDARD_MATERIAL_FLAGS_OCCLUSION_TEXTURE_BIT) != 0u {
         // The ORM's red alone: pbr_input.diffuse_occlusion may hold the screen-space occlusion.
-        let occlusion_uv = (standard_material(in.instance_index).uv_transform * vec3(in.uv, 1.0)).xy;
+        let occlusion_uv = (pbr_input.material.uv_transform * vec3(in.uv, 1.0)).xy;
         pbr_view = vec3(occlusion_texel(in.instance_index, occlusion_uv, view.mip_bias));
     }
     @if(NVF_PBR_VIEW_NORMAL && !PREPASS_PIPELINE) pbr_view = 0.5 + 0.5 * pbr_input.N;
@@ -1123,7 +1154,7 @@ fn nif_fragment(
     // reads), at the unshifted coordinates; dark blue where the material has none.
     @if(NVF_PBR_VIEW_HEIGHT && !PREPASS_PIPELINE) pbr_view = vec3(0.0, 0.0, 0.3);
     @if(NVF_PBR_VIEW_HEIGHT && !PREPASS_PIPELINE && VERTEX_UVS_A) if (pbr_input.material.flags & STANDARD_MATERIAL_FLAGS_DEPTH_MAP_BIT) != 0u {
-        let height_uv = (standard_material(in.instance_index).uv_transform * vec3(in.uv, 1.0)).xy;
+        let height_uv = (pbr_input.material.uv_transform * vec3(in.uv, 1.0)).xy;
         pbr_view = vec3(height_texel(in.instance_index, height_uv, view.mip_bias));
     }
     @if(NVF_PBR_VIEW_AUTHORED && !PREPASS_PIPELINE) {
@@ -1185,7 +1216,7 @@ fn nif_fragment(
         tilt += normal_map_texel(in.instance_index, scrolled).rg * 2.0 - 1.0;
     }
     // A cut-out (hair, a refracting actor's alpha-tested parts) keeps its outline.
-    @if(REFRACT) if pbr_input.material.base_color.a < surface.alpha_cut {
+    @if(NIF_MAY_DISCARD && REFRACT) if pbr_input.material.base_color.a < surface.alpha_cut {
         discard;
     }
     @if(REFRACT) let shifted = clamp(frag_coord_to_uv(in.position.xy) + vec2(tilt.x, -tilt.y) * surface.refraction, vec2(0.0), vec2(1.0));
@@ -1198,7 +1229,7 @@ fn nif_fragment(
     @if(PREPASS_PIPELINE) let falloff = falloff_opacity(cos_angle, surface.falloff);
     @if(!PREPASS_PIPELINE) let falloff = falloff_opacity(cos_angle, surface.falloff) * soft_fade(in.position, pbr_input.world_position.xyz, surface.soft.x);
     pbr_input.material.base_color.a *= falloff;
-    if pbr_input.material.base_color.a < surface.alpha_cut {
+    @if(NIF_MAY_DISCARD) if pbr_input.material.base_color.a < surface.alpha_cut {
         discard;
     }
     // Alpha-tested shape in a multisampled view (nif_material.rs `soft_edges`): the share
@@ -1206,7 +1237,7 @@ fn nif_fragment(
     // within a pixel outside it.
     @if(SOFT_EDGES) let edge_alpha = pbr_input.material.base_color.a;
     @if(SOFT_EDGES) let edge = saturate((edge_alpha - pbr_input.material.alpha_cutoff) / max(fwidth(edge_alpha), 0.0001) + 1.0);
-    @if(SOFT_EDGES) if edge <= 0.0 {
+    @if(NIF_MAY_DISCARD && SOFT_EDGES) if edge <= 0.0 {
         discard;
     }
     @if(SOFT_EDGES) pbr_input.material.base_color.a = 1.0;
@@ -1224,37 +1255,45 @@ fn nif_fragment(
     // The weight, normal and status views are drawn as unlit colour without fog (no early
     // return: the lighting code after it keeps uniform control flow), their emission
     // cleared below.
-    @if(MESH_TERRAIN_BLEND && !PREPASS_PIPELINE) let terrain_unlit = mesh_terrain_unlit_view(mesh_terrain_view(in.instance_index));
-    // [design] Round 10a: the lookup's inputs, with the game-xy derivatives captured at the
-    // top of nif_fragment (before any discard), passed in for the lookup's branches; #2661
-    // review: the face's steepness from the world-position derivatives captured there.
-    @if(MESH_TERRAIN_BLEND && !PREPASS_PIPELINE) let terrain_inputs = MeshTerrainInputs(distance(view.world_position, in.world_position.xyz), terrain_dx, terrain_dy, view.mip_bias, mesh_terrain_shading(in.instance_index), mesh_terrain_face_up(terrain_wdx, terrain_wdy, pbr_input.world_normal));
+    @if(MESH_TERRAIN_BLEND && !PREPASS_PIPELINE) let terrain_view = mesh_terrain_view(in.instance_index);
+    @if(MESH_TERRAIN_BLEND && !PREPASS_PIPELINE) let terrain_unlit = mesh_terrain_unlit_view(terrain_view);
     // [design] Reflections (NVF_PBR_REFLECT, below): the mesh's share of the reflection, 1
     // unless full mesh terrain shading moves the material towards the landscape's.
     @if(!PREPASS_PIPELINE && NVF_PBR_REFLECT) var reflect_share = 1.0;
     @if(MESH_TERRAIN_BLEND && !PREPASS_PIPELINE) {
-        let terrain = mesh_terrain_lookup(in.instance_index, in.world_position.xyz, pbr_input.world_normal, terrain_inputs);
-        let terrain_view = mesh_terrain_view(in.instance_index);
-        if terrain_unlit {
-            pbr_input.material.base_color = vec4(mesh_terrain_diagnostic(terrain_view, terrain, pbr_input.material.base_color.rgb), pbr_input.material.base_color.a);
-            pbr_input.material.flags = (pbr_input.material.flags | STANDARD_MATERIAL_FLAGS_UNLIT_BIT) & ~STANDARD_MATERIAL_FLAGS_FOG_ENABLED_BIT;
-        } else if terrain_view == 3u {
-            pbr_input.material.base_color = vec4(mesh_terrain_diagnostic(terrain_view, terrain, pbr_input.material.base_color.rgb), pbr_input.material.base_color.a);
-        } else if terrain.status == LOOKUP_SUCCESS && terrain.weight > 0.0 {
-            let w = terrain.weight;
-            pbr_input.material.base_color = vec4(mix(pbr_input.material.base_color.rgb, mesh_terrain_target_colour(terrain), w), pbr_input.material.base_color.a);
-            if mesh_terrain_shading(in.instance_index) == 1u {
-                pbr_input.N = mesh_terrain_blend_normal(pbr_input.N, mesh_terrain_target_normal(terrain), w);
-                pbr_input.material.perceptual_roughness = mix(pbr_input.material.perceptual_roughness, LAND_ROUGHNESS, w);
-                pbr_input.material.reflectance = mix(pbr_input.material.reflectance, vec3(LAND_REFLECTANCE), w);
-                pbr_input.material.metallic = mix(pbr_input.material.metallic, 0.0, w);
-                pbr_input.material.emissive = vec4(pbr_input.material.emissive.rgb * (1.0 - w), pbr_input.material.emissive.a);
-                pbr_input.material.clearcoat *= 1.0 - w;
-                pbr_input.material.anisotropy_strength *= 1.0 - w;
-                pbr_input.anisotropy_strength *= 1.0 - w;
-                // The reflection fades with the mesh's share, so the dielectric sheen is gone
-                // at w = 1 as well as the metal.
-                @if(NVF_PBR_REFLECT) reflect_share = 1.0 - w;
+        let terrain_view_dist = distance(view.world_position, in.world_position.xyz);
+        // [design] Fade the sub-pixel contact band out before skipping the lookup.
+        let terrain_dist_fade = 1.0 - smoothstep(2560.0, 3072.0, terrain_view_dist);
+        if terrain_unlit || terrain_view == 3u || terrain_dist_fade > 0.0 {
+            let terrain_shading = mesh_terrain_shading(in.instance_index);
+            // [design] Round 10a: the lookup's inputs, with the game-xy derivatives captured at the
+            // top of nif_fragment (before any discard), passed in for the lookup's branches; #2661
+            // review: the face's steepness from the world-position derivatives captured there.
+            let terrain_inputs = MeshTerrainInputs(terrain_view_dist, terrain_dx, terrain_dy, view.mip_bias, terrain_shading, mesh_terrain_face_up(terrain_wdx, terrain_wdy, pbr_input.world_normal));
+            let terrain = mesh_terrain_lookup(in.instance_index, in.world_position.xyz, pbr_input.world_normal, terrain_inputs);
+            if terrain_unlit {
+                pbr_input.material.base_color = vec4(mesh_terrain_diagnostic(terrain_view, terrain, pbr_input.material.base_color.rgb), pbr_input.material.base_color.a);
+                pbr_input.material.flags = (pbr_input.material.flags | STANDARD_MATERIAL_FLAGS_UNLIT_BIT) & ~STANDARD_MATERIAL_FLAGS_FOG_ENABLED_BIT;
+            } else if terrain_view == 3u {
+                pbr_input.material.base_color = vec4(mesh_terrain_diagnostic(terrain_view, terrain, pbr_input.material.base_color.rgb), pbr_input.material.base_color.a);
+            } else if terrain.status == LOOKUP_SUCCESS && terrain.weight > 0.0 {
+                let w = terrain.weight * terrain_dist_fade;
+                if w > 0.0 {
+                    pbr_input.material.base_color = vec4(mix(pbr_input.material.base_color.rgb, mesh_terrain_target_colour(terrain), w), pbr_input.material.base_color.a);
+                    if terrain_shading == 1u {
+                        pbr_input.N = mesh_terrain_blend_normal(pbr_input.N, mesh_terrain_target_normal(terrain), w);
+                        pbr_input.material.perceptual_roughness = mix(pbr_input.material.perceptual_roughness, LAND_ROUGHNESS, w);
+                        pbr_input.material.reflectance = mix(pbr_input.material.reflectance, vec3(LAND_REFLECTANCE), w);
+                        pbr_input.material.metallic = mix(pbr_input.material.metallic, 0.0, w);
+                        pbr_input.material.emissive = vec4(pbr_input.material.emissive.rgb * (1.0 - w), pbr_input.material.emissive.a);
+                        pbr_input.material.clearcoat *= 1.0 - w;
+                        pbr_input.material.anisotropy_strength *= 1.0 - w;
+                        pbr_input.anisotropy_strength *= 1.0 - w;
+                        // The reflection fades with the mesh's share, so the dielectric sheen is gone
+                        // at w = 1 as well as the metal.
+                        @if(NVF_PBR_REFLECT) reflect_share = 1.0 - w;
+                    }
+                }
             }
         }
     }
@@ -1318,7 +1357,7 @@ fn nif_fragment(
     // materials, so an unlit shape's stays black: it is read from the material here
     // (without the glow map, which unlit effect shapes do not use).
     if (pbr_input.material.flags & STANDARD_MATERIAL_FLAGS_UNLIT_BIT) != 0u {
-        pbr_input.material.emissive = standard_material(in.instance_index).emissive;
+        pbr_input.material.emissive = standard_material_emissive(in.instance_index);
     }
     // The image space's Emissive Mult; not on additive shapes (light beams, glow cards):
     // the Strip's night adapter raises it to 4 (×2.67 over the Mojave's), and the
@@ -1422,10 +1461,10 @@ fn nif_fragment(
             let dir = env_lookup(pbr_input.V, pbr_input.N, pbr_input.world_normal, surface.env_how.x, surface.env_how.w);
             var mask = 1.0;
             @if(VERTEX_UVS_A) if surface.env.y > 0.5 && surface.env.y < 1.5 {
-                mask = env_mask_texel(in.instance_index, (standard_material(in.instance_index).uv_transform * vec3(in.uv, 1.0)).xy);
+                mask = env_mask_texel(in.instance_index, (pbr_input.material.uv_transform * vec3(in.uv, 1.0)).xy);
             }
             @if(VERTEX_UVS_A) if surface.env.y > 1.5 {
-                mask = env_mask_alpha(in.instance_index, (standard_material(in.instance_index).uv_transform * vec3(in.uv, 1.0)).xy);
+                mask = env_mask_alpha(in.instance_index, (pbr_input.material.uv_transform * vec3(in.uv, 1.0)).xy);
             }
             var reflection = env_cube_texel(in.instance_index, dir) * surface.env.x * mask * env_fade;
             // × the scene light (env_how.y 2, the default for shapes without the window
@@ -1544,5 +1583,7 @@ fn nif_fragment(
     @if(NVF_PBR_VIEW && !PREPASS_PIPELINE && !BLEND_MULTIPLY && !BLEND_PREMULTIPLIED_ALPHA) out.color = vec4(pbr_view, out.color.a);
     @if(NVF_PBR_VIEW && !PREPASS_PIPELINE && !BLEND_MULTIPLY && BLEND_PREMULTIPLIED_ALPHA) out.color = vec4(pbr_view * out.color.a, out.color.a);
     @if(NVF_PBR_VIEW && !PREPASS_PIPELINE && BLEND_MULTIPLY) out.color = vec4(vec3(out.color.a), out.color.a);
+    // The RT effects' spike (above): the ray's answer in place of the surface's colour.
+    @if(NVF_RT_SPIKE && !PREPASS_PIPELINE) out.color = vec4(nvf_rt_spike(in.position.xy), out.color.a);
     return out;
 }

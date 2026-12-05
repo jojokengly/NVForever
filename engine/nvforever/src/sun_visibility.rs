@@ -646,8 +646,16 @@ type Marked = Or<(With<OutdoorSunLight>, With<SunVisibilityView>)>;
 
 /// Whether [`mark_targets`] has anything to do: the plumbing is on, the light in the air
 /// wants the sun marked, or markers are left to take off.
-pub(crate) fn marking_needed(vis: Res<SunVisibility>, air: Option<Res<crate::medium_air_demand::AirWanted>>, marked: Query<(), Marked>) -> bool {
-    vis.active() || air.is_some_and(|a| a.0) || !marked.is_empty()
+pub(crate) fn marking_needed(
+    vis: Res<SunVisibility>,
+    air: Option<Res<crate::medium_air_demand::AirWanted>>,
+    graphics: Option<Res<crate::graphics::Graphics>>,
+    marked: Query<(), Marked>,
+) -> bool {
+    vis.active()
+        || air.is_some_and(|a| a.0)
+        || graphics.is_some_and(|g| g.screen_space_shadows)
+        || !marked.is_empty()
 }
 
 type ViewCandidate = (Entity, Has<SunVisibilityView>, Has<FlyCam>, Has<ReflectionCamera>, Has<LensCamera>);
@@ -664,12 +672,13 @@ pub(crate) fn mark_targets(
     mut commands: Commands,
     vis: Res<SunVisibility>,
     air: Option<Res<crate::medium_air_demand::AirWanted>>,
+    graphics: Option<Res<crate::graphics::Graphics>>,
     (sky, streamer): (Option<Res<SkyState>>, Option<Res<crate::world::Streamer>>),
     lights: Query<LightCandidate, LightFilter>,
     views: Query<ViewCandidate, ViewFilter>,
 ) {
     let active = vis.active();
-    let sun_wanted = active || air.is_some_and(|a| a.0);
+    let sun_wanted = active || air.is_some_and(|a| a.0) || graphics.is_some_and(|g| g.screen_space_shadows);
     let outdoors = sky.is_some() && !crate::sky::indoors(streamer.as_deref(), sky.as_deref());
     for (e, sun, marked) in &lights {
         let want = sun_wanted && outdoors && sun;
@@ -701,10 +710,11 @@ pub const CLOUD_VOLUME_ROOM_MARGIN: u32 = 4;
 /// shadow maps (5), the depth, normal and motion prepasses (20, 21, 22), the view transmission
 /// texture every 3D camera has (24, nvf-assets nif_material.rs), the sun visibility's cloud and
 /// terrain maps (40, 41), the ambient occlusion (44), the light volume's arrays (45, 46), the RTGI
-/// volume (48) and, on a device without binding arrays, [`REFLECTION_CUBE_TEXTURES`]. The skin
-/// colour's bindings (51, 52) are storage textures, counted against another limit
+/// volume (48), the RT effects' visibility and its distances (55, 56; #3009) and, on a device
+/// without binding arrays, [`REFLECTION_CUBE_TEXTURES`]. The skin colour's bindings (51, 52) are
+/// storage textures, counted against another limit
 /// [verified against the code: the test `fullest_view_textures_are_the_layouts`].
-pub const FULLEST_VIEW_TEXTURES: u32 = 13 + REFLECTION_CUBE_TEXTURES;
+pub const FULLEST_VIEW_TEXTURES: u32 = 16 + REFLECTION_CUBE_TEXTURES;
 /// A view's reflection cube (nvf-assets reflection_cube.rs: Bevy's `ENVIRONMENT_MAP`) without
 /// binding arrays: the diffuse and the specular cube (bevy_pbr environment_map.rs
 /// `get_bind_group_layout_entries`; with them they are arrays, counted against another limit).
@@ -769,8 +779,9 @@ impl CloudVolumeRoom {
 /// temporal method; the normal prepass, which no camera of the game asks for today but a view may
 /// carry (medium.rs follows it); the transmission texture
 /// on every 3D camera; fog; the reflection cube of authored materials; the sun visibility and the
-/// ambient occlusion in the lighting; the RTGI volume, rtgi_volume/; the skin colour,
-/// sss/screen.rs). Not the tonemapping in the shader (a table more): the arrays
+/// ambient occlusion in the lighting; the RTGI volume, rtgi_volume/; the RT effects of the bounce
+/// light's looks and lamp shadows on the world camera of a room with a volume, rt_shadows/
+/// (#3009); the skin colour, sss/screen.rs). Not the tonemapping in the shader (a table more): the arrays
 /// come with the Volumetric clouds row, which keeps the main view HDR, and the mirror's and the
 /// lens's cameras always are. Nor the layout bits of Bevy features the game does not use (the
 /// test `fullest_view_textures_are_the_layouts` lists them).
@@ -788,7 +799,9 @@ pub fn fullest_view_key() -> MeshPipelineViewLayoutKey {
             | MeshPipelineKey::NVF_CLOUD_VOLUME_VISIBILITY
             | MeshPipelineKey::NVF_AMBIENT_OCCLUSION
             | MeshPipelineKey::NVF_RTGI_VOLUME
-            | MeshPipelineKey::NVF_SKIN_ALBEDO,
+            | MeshPipelineKey::NVF_SKIN_ALBEDO
+            | MeshPipelineKey::NVF_BEND_SHADOWS
+            | MeshPipelineKey::NVF_RT_EFFECTS,
     )
 }
 
@@ -1034,6 +1047,7 @@ struct GpuParts {
 /// one texel, two layers of the levels' format, zero (no depth). The shader samples a level only
 /// with its presence above 0, which the CPU sets only for a level it binds.
 fn light_fallback(device: &RenderDevice, queue: &RenderQueue) -> TextureView {
+    crate::rtgi_volume::outside_frame_gpu();
     let texture = device.create_texture_with_data(
         queue,
         &TextureDescriptor {
@@ -1062,6 +1076,7 @@ pub const TERRAIN_FORMAT: TextureFormat = TextureFormat::Rgba32Float;
 /// requested map, [`usable_uniform`] clears the uniform's terrain bit, so the shader returns
 /// T = 1 before any load; the texel only matters if something reads it anyway.
 fn terrain_fallback(device: &RenderDevice, queue: &RenderQueue) -> TextureView {
+    crate::rtgi_volume::outside_frame_gpu();
     let texel = [crate::terrain_shadows::NO_SHADOW, 0.0, 0.0, 0.0];
     let bytes: Vec<u8> = texel.iter().flat_map(|v| v.to_le_bytes()).collect();
     let texture = device.create_texture_with_data(
@@ -1158,6 +1173,7 @@ fn extract_sun_visibility(
         let mut buffer = UniformBuffer::from(uniform);
         buffer.set_label(Some("nvf_sun_visibility"));
         buffer.write_buffer(&device, &queue);
+        crate::rtgi_volume::outside_frame_gpu();
         let sampler = device.create_sampler(&SamplerDescriptor {
             label: Some("nvf_sun_visibility"),
             address_mode_u: AddressMode::Repeat,
@@ -1282,6 +1298,7 @@ fn prepare_sun_visibility(
     if parts.written != Some(uniform) {
         parts.buffer.set(uniform);
         parts.buffer.write_buffer(&device, &queue);
+        crate::rtgi_volume::outside_frame_gpu();
         parts.written = Some(uniform);
     }
     let cloud = uploaded(gpu.cloud).unwrap_or(&fallback.d2.texture_view);
@@ -1824,19 +1841,19 @@ pub(crate) mod tests {
         let sky = standard + textures(&unix_lines(include_str!("sky.rs")), "pub struct SkyDisplay {", "\n}\n");
         assert_eq!((standard, nif, folded, sky), (8, 12, 28, 10));
         // Not bindless: the folded terrain is not drawn; with a reflection cube (no binding arrays)
-        // 27 with the arrays, 31 with the margin.
+        // 29 with the arrays, 33 with the margin.
         let others = [nif, standard + 2, standard, sky];
         let material = most_textures((folded, false), &others);
-        assert_eq!((FULLEST_VIEW_TEXTURES, material), (15, 12));
+        assert_eq!((FULLEST_VIEW_TEXTURES, material), (18, 12));
         assert!(!CloudVolumeRoom::new(16, FULLEST_VIEW_TEXTURES, material, false).fits, "WebGPU's default 16");
-        assert!(!CloudVolumeRoom::new(30, FULLEST_VIEW_TEXTURES, material, false).fits, "one short of the margin");
-        assert!(CloudVolumeRoom::new(31, FULLEST_VIEW_TEXTURES, material, false).fits);
-        assert!(CloudVolumeRoom::new(29, FULLEST_VIEW_TEXTURES - REFLECTION_CUBE_TEXTURES, material, false).fits, "the cube takes two of them");
-        // Bindless, the cubes in binding arrays: 23 with the arrays, 27 with the margin. A bindless
+        assert!(!CloudVolumeRoom::new(33, FULLEST_VIEW_TEXTURES, material, false).fits, "one short of the margin");
+        assert!(CloudVolumeRoom::new(34, FULLEST_VIEW_TEXTURES, material, false).fits);
+        assert!(CloudVolumeRoom::new(32, FULLEST_VIEW_TEXTURES - REFLECTION_CUBE_TEXTURES, material, false).fits, "the cube takes two of them");
+        // Bindless, the cubes in binding arrays: 26 with the arrays, 30 with the margin. A bindless
         // terrain counts with what it keeps outside them.
         assert_eq!((most_textures((0, true), &[0, 0, 0, sky]), most_textures((folded, true), &others)), (10, 28));
         let view = FULLEST_VIEW_TEXTURES - REFLECTION_CUBE_TEXTURES;
-        assert!(!CloudVolumeRoom::new(26, view, sky, true).fits && CloudVolumeRoom::new(27, view, sky, true).fits);
+        assert!(!CloudVolumeRoom::new(29, view, sky, true).fits && CloudVolumeRoom::new(30, view, sky, true).fits);
         assert!(CloudVolumeRoom::new(1 << 20, FULLEST_VIEW_TEXTURES, 28, false).fits, "a desktop adapter's limit");
         // The views that take the arrays are HDR, so none tonemaps in the shader; the cube is
         // counted with the others.
@@ -1925,8 +1942,9 @@ pub(crate) mod tests {
         assert!(cube == 0 || cube == REFLECTION_CUBE_TEXTURES, "the cube's {cube}");
         assert_eq!(textures(full) - cube + REFLECTION_CUBE_TEXTURES, FULLEST_VIEW_TEXTURES, "the fallback is the layout's count");
         // The three bits #5077 added: the normal prepass and the RTGI volume one sampled texture
-        // each, the skin colour none (storage textures, another limit).
-        for (bit, more) in [(K::NORMAL_PREPASS, 1), (K::NVF_RTGI_VOLUME, 1), (K::NVF_SKIN_ALBEDO, 0)] {
+        // each, the skin colour none (storage textures, another limit); and the RT effects two,
+        // their visibility and its distances (55, 56; #3009).
+        for (bit, more) in [(K::NORMAL_PREPASS, 1), (K::NVF_RTGI_VOLUME, 1), (K::NVF_SKIN_ALBEDO, 0), (K::NVF_RT_EFFECTS, 2)] {
             assert!(full.contains(bit), "{bit:?}");
             assert_eq!(textures(full) - textures(full.difference(bit)), more, "{bit:?}");
         }

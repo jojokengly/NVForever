@@ -32,7 +32,7 @@ use bevy_material::{
     key::{ErasedMaterialPipelineKey, ErasedMeshPipelineKey},
     MaterialProperties,
 };
-use bevy_math::{ops, proj, Mat4, UVec4, Vec3, Vec3Swizzles, Vec4, Vec4Swizzles};
+use bevy_math::{ops, proj, Mat4, UVec3, UVec4, Vec3, Vec3Swizzles, Vec4, Vec4Swizzles};
 use bevy_mesh::{Mesh3d, MeshVertexBufferLayoutRef};
 use bevy_platform::collections::{HashMap, HashSet};
 use bevy_platform::hash::FixedHasher;
@@ -181,6 +181,8 @@ bitflags::bitflags! {
         const CONTACT_SHADOWS_ENABLED           = 1 << 3;
         // NVForever sun visibility: the light is the outdoor sun ([`NvfOutdoorSun`]).
         const NVF_OUTDOOR_SUN                   = 1 << 4;
+        // NVForever first-person arms shade light ([`NvfArmsShade`]).
+        const NVF_ARMS_SHADE                    = 1 << 5;
         const NONE                              = 0;
         const UNINITIALIZED                     = 0xFFFF;
     }
@@ -193,6 +195,13 @@ bitflags::bitflags! {
 /// Bevy inserts none; without it the flags are as upstream's.
 #[derive(Component, Clone, Copy, Default, Debug)]
 pub struct NvfOutdoorSun;
+
+/// NVForever first-person arms shade light: marks the auxiliary `1/1024` directional
+/// light whose shadow map shades first-person arms (`SHADE_LIGHT`) so `!SHADE_LIGHT`
+/// world shaders skip its redundant directional-light loop iteration. Extracted
+/// automatically by [`extract_lights`] onto the light's render entity.
+#[derive(Component, Clone, Copy, Default, Debug)]
+pub struct NvfArmsShade;
 
 #[derive(Copy, Clone, ShaderType, Default, Debug)]
 pub struct GpuRectLight {
@@ -408,6 +417,7 @@ pub fn extract_lights(
                 Option<&VolumetricLight>,
                 Has<OcclusionCulling>,
                 Option<&SunDisk>,
+                Has<NvfArmsShade>,
             ),
             (
                 Without<SpotLight>,
@@ -423,6 +433,7 @@ pub fn extract_lights(
                     Changed<VolumetricLight>,
                     Changed<OcclusionCulling>,
                     Changed<SunDisk>,
+                    Changed<NvfArmsShade>,
                 )>,
             ),
         >,
@@ -445,7 +456,7 @@ pub fn extract_lights(
             )>,
         >,
     >,
-    visibility_extraction_system_param: VisibilityExtractionSystemParam,
+    mut visibility_extraction_system_param: VisibilityExtractionSystemParam,
     mut existing_render_shadow_map_visible_entities: Query<(
         Entity,
         &mut RenderExtractedShadowMapVisibleEntities,
@@ -454,11 +465,12 @@ pub fn extract_lights(
     mut all_lights_found: Local<EntityHashSet>,
     mut rect_light_missing_luts_warning_emitted: Local<bool>,
     system_change_tick: SystemChangeTick,
-    // NVForever hidden light views: the views a hidden light takes with it, counted.
-    nvf_light_views: Query<&PointAndSpotLightViewEntities>,
+    // NVForever shared directional shadow maps: views reusing the donor view's drawn cascades.
+    nvf_reuse_directional: Extract<Option<Res<NvfReuseDirectionalShadowMaps>>>,
 ) {
     // NVForever light view counts: the system's time.
     let nvf_start = nvf_counting().then(std::time::Instant::now);
+    visibility_extraction_system_param.prepare_lookup();
     let mapper = &visibility_extraction_system_param.mapper;
 
     // NOTE: These shadow map resources are extracted here as they are used here too so this avoids
@@ -495,20 +507,9 @@ pub fn extract_lights(
     {
         if !view_visibility.get() {
             if let Ok(mut entity_commands) = commands.get_entity(render_entity) {
-                // NVForever hidden light views (bevyengine/bevy#26059, the fix of the open
-                // bevyengine/bevy#26480): its shadow views go with the light, through the
-                // observer `remove_point_and_spot_light_view_entities`. Upstream removed only
-                // `ExtractedPointLight`, so `prepare_lights`, which despawns the views of a
-                // light no longer shadowed, never saw the light again and its views kept
-                // running the Core3d schedule every frame while it was hidden. Only while
-                // the game's hold is active (`HoldLightShadowMaps::active`, as last frame's
-                // `prepare_lights` saw it); otherwise upstream's.
-                if nvf_counting() {
-                    nvf_count_hidden_views(&nvf_light_views, render_entity);
-                    entity_commands.remove::<(ExtractedPointLight, PointAndSpotLightViewEntities)>();
-                } else {
-                    entity_commands.remove::<ExtractedPointLight>();
-                }
+                // Keep ownership of its shadow view IDs. prepare_lights parks the
+                // views if ALCS still holds a slot, or despawns them if it doesn't.
+                entity_commands.remove::<ExtractedPointLight>();
             }
             continue;
         }
@@ -559,10 +560,7 @@ pub fn extract_lights(
                 let visible_mesh_entities = cubemap_visible_entities.get(face_index as usize);
                 extracted_entities.extend(visible_mesh_entities.entities.iter().map(
                     |main_entity| {
-                        let render_entity = match mapper.get(*main_entity) {
-                            Ok(render_entity) => **render_entity,
-                            Err(_) => Entity::PLACEHOLDER,
-                        };
+                        let render_entity = visibility_extraction_system_param.resolve(*main_entity);
                         (render_entity, MainEntity::from(*main_entity))
                     },
                 ));
@@ -640,13 +638,7 @@ pub fn extract_lights(
     {
         if !view_visibility.get() {
             if let Ok(mut entity_commands) = commands.get_entity(render_entity) {
-                // NVForever hidden light views: as for the point lights above.
-                if nvf_counting() {
-                    nvf_count_hidden_views(&nvf_light_views, render_entity);
-                    entity_commands.remove::<(ExtractedPointLight, PointAndSpotLightViewEntities)>();
-                } else {
-                    entity_commands.remove::<ExtractedPointLight>();
-                }
+                entity_commands.remove::<ExtractedPointLight>();
             }
             continue;
         }
@@ -694,10 +686,7 @@ pub fn extract_lights(
                 .entities;
             entities_cpu_culling.clear();
             entities_cpu_culling.extend(visible_entities.entities.iter().map(|main_entity| {
-                let render_entity = match mapper.get(*main_entity) {
-                    Ok(render_entity) => **render_entity,
-                    Err(_) => Entity::PLACEHOLDER,
-                };
+                let render_entity = visibility_extraction_system_param.resolve(*main_entity);
                 (render_entity, MainEntity::from(*main_entity))
             }));
 
@@ -785,6 +774,7 @@ pub fn extract_lights(
         volumetric_light,
         occlusion_culling,
         sun_disk,
+        nvf_arms_shade,
     ) in &directional_lights
     {
         if !view_visibility.get() {
@@ -794,6 +784,7 @@ pub fn extract_lights(
                 .remove::<(
                     ExtractedDirectionalLight,
                     RenderExtractedShadowMapVisibleEntities,
+                    NvfArmsShade,
                 )>();
             continue;
         }
@@ -835,10 +826,18 @@ pub fn extract_lights(
                 }
             }
             // Calculate the added and removed entities for each cascade.
+            let nvf_reuse_cfg = nvf_reuse_directional.as_deref().filter(|r| {
+                r.donor_view.is_some_and(|donor| {
+                    visible_entities.entities.contains_key(&donor) && mapper.get(donor).is_ok()
+                }) && r.has_skips()
+            });
             let mut all_cascades_seen = HashSet::new();
             for (main_auxiliary_entity, visible_mesh_entities_list) in
                 visible_entities.entities.iter()
             {
+                if nvf_reuse_cfg.is_some_and(|r| r.skips(*main_auxiliary_entity)) {
+                    continue;
+                }
                 for subview_index in 0..(cascade_config.bounds.len() as u32) {
                     let retained_view_entity = RetainedViewEntity {
                         main_entity: MainEntity::from(main_entity),
@@ -870,10 +869,8 @@ pub fn extract_lights(
                     };
                     extracted_entities.extend(visible_mesh_entities.entities.iter().map(
                         |main_entity| {
-                            let render_entity = match mapper.get(*main_entity) {
-                                Ok(render_entity) => **render_entity,
-                                Err(_) => Entity::PLACEHOLDER,
-                            };
+                            let render_entity =
+                                visibility_extraction_system_param.resolve(*main_entity);
                             (render_entity, MainEntity::from(*main_entity))
                         },
                     ));
@@ -927,6 +924,11 @@ pub fn extract_lights(
             MainEntity::from(main_entity),
             maybe_render_layers.unwrap_or_default().clone(),
         ));
+        if nvf_arms_shade {
+            entity_commands.insert(NvfArmsShade);
+        } else {
+            entity_commands.remove::<NvfArmsShade>();
+        }
     }
 
     for (main_entity, render_entity, rect_light, transform, view_visibility, maybe_render_layers) in
@@ -1124,6 +1126,7 @@ pub fn prepare_lights(
     (
         mut point_lights,
         changed_point_lights,
+        mut hidden_light_views,
         directional_lights,
         rect_lights,
         mut directional_light_view_entities,
@@ -1145,6 +1148,7 @@ pub fn prepare_lights(
                 Changed<RenderLayers>,
             )>,
         >,
+        Query<&mut PointAndSpotLightViewEntities, Without<ExtractedPointLight>>,
         Query<(
             Entity,
             &MainEntity,
@@ -1166,8 +1170,10 @@ pub fn prepare_lights(
     ),
     // NVForever held shadow maps: the hold, and the directional shadow texture of the last
     // frame (see where the texture is taken below).
-    (mut hold_directional, mut last_directional_texture, mut nvf_directional_high_water, mut nvf_last_directional_cascades, nvf_outdoor_sun, hold_lights, mut nvf_light_record, mut nvf_last_point_texture, mut nvf_view_cache, mut nvf_parked, mut nvf_was_on): (
+    (mut hold_directional, nvf_reuse_directional, mut last_directional_texture, mut nvf_directional_high_water, mut nvf_last_directional_cascades, nvf_outdoor_sun, nvf_arms_shade, hold_lights, mut nvf_light_record, mut nvf_last_point_texture, mut nvf_view_cache, mut nvf_parked, mut nvf_was_on): (
         Option<ResMut<HoldDirectionalShadowMaps>>,
+        // NVForever shared directional shadow maps: donor + skip views.
+        Option<Res<NvfReuseDirectionalShadowMaps>>,
         Local<Option<TextureId>>,
         // NVForever held shadow maps (#3779): high-water layer count for the current side.
         Local<NvfDirectionalShadowLayerHighWater>,
@@ -1175,6 +1181,8 @@ pub fn prepare_lights(
         Local<usize>,
         // NVForever sun visibility: the light marked as the outdoor sun.
         Query<(), With<NvfOutdoorSun>>,
+        // NVForever first-person arms shade light: auxiliary 1/1024 shadow light.
+        Query<(), With<NvfArmsShade>>,
         // NVForever held light shadow maps: the hold and the slots, and what each layer was
         // last drawn with.
         Option<Res<HoldLightShadowMaps>>,
@@ -1200,7 +1208,9 @@ pub fn prepare_lights(
     *nvf_was_on = nvf_on;
     NVF_COUNTING.store(nvf_on, core::sync::atomic::Ordering::Relaxed);
     if nvf_switched {
-        *nvf_light_record = NvfLightShadowRecord::default();
+        let made_from = mem::take(&mut nvf_light_record.made_from);
+        let parked_lights = mem::take(&mut nvf_light_record.parked_lights);
+        *nvf_light_record = NvfLightShadowRecord { made_from, parked_lights, ..Default::default() };
         *nvf_view_cache = NvfShadowViewCache::default();
     }
     if let Some(parked) = nvf_parked.as_deref_mut() {
@@ -1376,7 +1386,13 @@ pub fn prepare_lights(
     //   lights are chosen if the light count limit is exceeded.
     directional_light_entities.sort_by_cached_key(|entity| {
         let light = directional_lights.get(*entity).unwrap().2;
-        (light.volumetric, light.shadow_maps_enabled, *entity)
+        (
+            !nvf_outdoor_sun.contains(*entity),
+            nvf_arms_shade.contains(*entity),
+            light.volumetric,
+            light.shadow_maps_enabled,
+            *entity,
+        )
     });
 
     if global_clusterable_object_meta.entity_to_index.capacity() < point_light_entities.len() {
@@ -1478,23 +1494,6 @@ pub fn prepare_lights(
             .unwrap_or(0)
             .max(hold.spot_capacity as usize)
             .max(spot_light_shadow_maps_count);
-    }
-    // NVForever kept shadow phases (engine/vendor/README.md): the shadow views (by retained
-    // view entity) of every light the game holds a slot for, seen or not, drawing or held.
-    // Their phases, pipeline keys and specialized pipelines outlive their views, so a held
-    // light switched on again queues and specializes only what changed.
-    if let Some(parked) = nvf_parked.as_deref_mut() {
-        parked.views.clear();
-        if let Some(hold) = hold_lights.as_deref().filter(|_| nvf_keep_shadow_phases_on()) {
-            // (NVForever ALCS far maps: the lamps of the far texture too; left out until
-            // 2026-11-25, so each of their draws specialized and queued every caster anew.)
-            for main in hold.slots.keys().chain(hold.far_slots.keys()) {
-                parked.views.extend((0..6).map(|face| RetainedViewEntity::new(MainEntity::from(*main), None, face)));
-            }
-            for main in hold.spot_slots.keys() {
-                parked.views.insert(RetainedViewEntity::new(MainEntity::from(*main), None, 0));
-            }
-        }
     }
     // NVForever light view counts.
     nvf_lap.lap(NVF_SLOTS);
@@ -1954,9 +1953,6 @@ pub fn prepare_lights(
         nvf_cache.static_texture = (nvf_static_texture_id, nvf_far_static_texture_id);
         nvf_cache.static_layers.clear();
     }
-    for attachment in nvf_cache.static_layers.values() {
-        attachment.prepare_for_new_frame();
-    }
     if nvf_static_texture_id.is_none() {
         nvf_light_record.static_point.clear();
     }
@@ -1965,9 +1961,6 @@ pub fn prepare_lights(
         nvf_cache.directional_array = None;
         nvf_cache.spot_layers.clear();
         nvf_cache.cascade_views.clear();
-    }
-    for attachment in nvf_cache.point_layers.values().chain(nvf_cache.spot_layers.values()) {
-        attachment.prepare_for_new_frame();
     }
     let mut point_light_depth_attachments = mem::take(&mut nvf_cache.point_layers);
     let mut directional_light_depth_attachments = mem::take(&mut nvf_cache.spot_layers);
@@ -2075,6 +2068,10 @@ pub fn prepare_lights(
         ) = point_lights.get_mut(*light_entity).unwrap();
 
         if !light.shadow_maps_enabled {
+            if nvf_on {
+                // The sweep also handles lamps outside these view limits.
+                continue;
+            }
             // NVForever light view counts.
             nvf_event(NVF_DESPAWNED, point_and_spot_light_view_entities.0.len() as u64);
             despawn_entities(
@@ -2108,12 +2105,14 @@ pub fn prepare_lights(
         // maps switched on, its casters' lists changed) with the same keeps its views as they
         // are instead of having them made again.
         let nvf_source = nvf_view_source(light, light_render_layers);
+        let was_parked = nvf_light_record.parked_lights.remove(light_entity).is_some();
         let nvf_remake = point_and_spot_light_view_entities.0.is_empty()
+            || was_parked
             || nvf_views_stale
             || nvf_switched
             || (changed_point_lights.get(*light_entity).is_ok()
                 && (!nvf_view_cache_on
-                    || nvf_light_record.made_from.get(light_entity) != Some(&nvf_source)));
+                    || nvf_light_record.made_from.get(light_entity).map(|(_, source)| source) != Some(&nvf_source)));
         if !point_and_spot_light_view_entities.0.is_empty()
             && !nvf_remake
             && changed_point_lights.get(*light_entity).is_ok()
@@ -2147,7 +2146,7 @@ pub fn prepare_lights(
                 .count() as u64,
         );
         if nvf_remake {
-            nvf_light_record.made_from.insert(*light_entity, nvf_source);
+            nvf_light_record.made_from.insert(*light_entity, (*light_main_entity, nvf_source));
         }
 
         if point_and_spot_light_view_entities.0.is_empty() {
@@ -2327,6 +2326,10 @@ pub fn prepare_lights(
         ) = point_lights.get_mut(*light_entity).unwrap();
 
         if !light.shadow_maps_enabled {
+            if nvf_on {
+                // The sweep also handles lamps outside these view limits.
+                continue;
+            }
             // NVForever light view counts.
             nvf_event(NVF_DESPAWNED, point_and_spot_light_view_entities.0.len() as u64);
             despawn_entities(
@@ -2344,6 +2347,10 @@ pub fn prepare_lights(
         // past the cascades; a layer the texture has no room for draws nothing.
         let light_index = nvf_spot_of.get(light_entity).copied().unwrap_or(light_index);
         if num_directional_cascades_enabled + light_index >= nvf_directional_layers {
+            if nvf_on {
+                // The slot may be usable again when the sun needs fewer layers.
+                continue;
+            }
             // NVForever light view counts.
             nvf_event(NVF_DESPAWNED, point_and_spot_light_view_entities.0.len() as u64);
             despawn_entities(
@@ -2365,12 +2372,14 @@ pub fn prepare_lights(
             && nvf_light_record.views.insert(*light_entity, nvf_view_key) != Some(nvf_view_key);
         // NVForever kept shadow views: as for the point lights.
         let nvf_source = nvf_view_source(light, light_render_layers);
+        let was_parked = nvf_light_record.parked_lights.remove(light_entity).is_some();
         let nvf_remake = point_and_spot_light_view_entities.0.is_empty()
+            || was_parked
             || nvf_views_stale
             || nvf_switched
             || (changed_point_lights.get(*light_entity).is_ok()
                 && (!nvf_view_cache_on
-                    || nvf_light_record.made_from.get(light_entity) != Some(&nvf_source)));
+                    || nvf_light_record.made_from.get(light_entity).map(|(_, source)| source) != Some(&nvf_source)));
         if !point_and_spot_light_view_entities.0.is_empty()
             && !nvf_remake
             && changed_point_lights.get(*light_entity).is_ok()
@@ -2387,7 +2396,7 @@ pub fn prepare_lights(
         }
         nvf_event(NVF_PHASES_NEW, u64::from(!shadow_render_phases.contains_key(&retained_view_entity)));
         if nvf_remake {
-            nvf_light_record.made_from.insert(*light_entity, nvf_source);
+            nvf_light_record.made_from.insert(*light_entity, (*light_main_entity, nvf_source));
         }
 
         if point_and_spot_light_view_entities.0.is_empty() {
@@ -2449,6 +2458,13 @@ pub fn prepare_lights(
     nvf_lap.lap(NVF_SPOT_VIEWS);
 
     // set up light data for each view
+    let nvf_reuse_cfg = nvf_reuse_directional
+        .as_deref()
+        .filter(|r| r.donor_view.is_some() && r.has_skips());
+    let mut nvf_donor_drawn_lights: [Option<(Entity, usize, u32)>; MAX_DIRECTIONAL_LIGHTS] =
+        [None; MAX_DIRECTIONAL_LIGHTS];
+    let mut nvf_donor_drawn_count: usize = 0;
+
     for (
         entity,
         camera_main_entity,
@@ -2550,6 +2566,11 @@ pub fn prepare_lights(
                 flags |= DirectionalLightFlags::NVF_OUTDOOR_SUN;
             }
 
+            // NVForever first-person arms shade light.
+            if nvf_arms_shade.contains(*light_entity) {
+                flags |= DirectionalLightFlags::NVF_ARMS_SHADE;
+            }
+
             gpu_directional_lights[index] = GpuDirectionalLight {
                 // Filled in later.
                 cascades: [GpuDirectionalCascade::default(); MAX_CASCADES_PER_LIGHT],
@@ -2623,6 +2644,9 @@ pub fn prepare_lights(
             }
         }
 
+        let nvf_is_donor_view = nvf_reuse_cfg
+            .is_some_and(|r| r.donor_view == Some(camera_main_entity));
+        let nvf_is_skip_view = nvf_reuse_cfg.is_some_and(|r| r.skips(camera_main_entity));
         let mut directional_depth_texture_array_index = 0u32;
         for (light_index, light_entity) in directional_light_entities
             .iter()
@@ -2662,6 +2686,36 @@ pub fn prepare_lights(
             let iter = cascades
                 .zip(frusta)
                 .zip(&light.cascade_shadow_config.bounds);
+            let this_light_cascades = iter.len();
+
+            let nvf_donor_matched = nvf_is_skip_view
+                && !light.occlusion_culling
+                && nvf_donor_drawn_lights[..nvf_donor_drawn_count]
+                    .iter()
+                    .flatten()
+                    .any(|&(le, count, start_layer)| {
+                        le == *light_entity
+                            && count == this_light_cascades
+                            && start_layer == directional_depth_texture_array_index
+                    });
+
+            if nvf_donor_matched {
+                if let Some(entities) = light_view_entities.remove(&entity) {
+                    despawn_entities(&mut commands, entities);
+                }
+                for (cascade_index, ((cascade, _), bound)) in iter.enumerate() {
+                    gpu_lights.directional_lights[light_index].cascades[cascade_index] =
+                        GpuDirectionalCascade {
+                            clip_from_world: cascade.clip_from_world,
+                            texel_size: cascade.texel_size,
+                            far_bound: *bound,
+                        };
+                    directional_depth_texture_array_index += 1;
+                }
+                continue;
+            }
+
+            let nvf_light_start_layer = directional_depth_texture_array_index;
 
             let light_view_entities = light_view_entities.entry(entity).or_insert_with(|| {
                 (0..iter.len())
@@ -2785,6 +2839,14 @@ pub fn prepare_lights(
                     .prepare_for_new_frame(retained_view_entity, gpu_preprocessing_mode);
                 live_shadow_mapping_lights.insert(retained_view_entity);
             }
+            if nvf_is_donor_view
+                && !light.occlusion_culling
+                && nvf_donor_drawn_count < MAX_DIRECTIONAL_LIGHTS
+            {
+                nvf_donor_drawn_lights[nvf_donor_drawn_count] =
+                    Some((*light_entity, this_light_cascades, nvf_light_start_layer));
+                nvf_donor_drawn_count += 1;
+            }
         }
 
         // Make a link from the camera to all shadow cascades with occlusion
@@ -2865,20 +2927,68 @@ pub fn prepare_lights(
         }
     }
 
-    // NVForever light view counts: the phases dropped.
+    if nvf_on || nvf_switched {
+        let NvfLightShadowRecord { parked_lights, views, made_from, static_faces, .. } =
+            &mut *nvf_light_record;
+        // Reap shells when ALCS releases their slot. A hidden lamp retains its
+        // view list until eviction or until the render entity itself is removed.
+        parked_lights.retain(|entity, (main, spot)| {
+            if nvf_has_shadow_slot(hold_lights.as_deref(), *main, *spot) {
+                return true;
+            }
+            if let Ok(mut light_views) = point_lights
+                .get_mut(*entity)
+                .map(|(_, _, _, list, ..)| list)
+                .or_else(|_| hidden_light_views.get_mut(*entity))
+            {
+                nvf_event(NVF_DESPAWNED, light_views.0.len() as u64);
+                despawn_entities(&mut commands, mem::take(&mut light_views.0));
+            }
+            false
+        });
+        // Only previously active lights can enter the pool. Use the actual set
+        // of prepared phases, including budget limits and visibility changes.
+        made_from.retain(|entity, (main, _)| {
+            if live_shadow_mapping_lights.contains(&RetainedViewEntity::new(*main, None, 0)) {
+                return true;
+            }
+            views.remove(entity);
+            static_faces.remove(entity);
+            let Ok((mut light_views, hidden)) = point_lights
+                .get_mut(*entity)
+                .map(|(_, _, _, list, ..)| (list, false))
+                .or_else(|_| hidden_light_views.get_mut(*entity).map(|list| (list, true)))
+            else {
+                return false;
+            };
+            let spot = light_views.0.len() == 1;
+            if !light_views.0.is_empty() && nvf_has_shadow_slot(hold_lights.as_deref(), main.id(), spot) {
+                nvf_event(NVF_NEWLY_PARKED, light_views.0.len() as u64);
+                for &view in &light_views.0 {
+                    commands.entity(view).clear().insert(NvfParkedView);
+                }
+                parked_lights.insert(*entity, (main.id(), spot));
+            } else {
+                if hidden && nvf_counting() {
+                    NVF_LIGHT_VIEWS_HIDDEN.fetch_add(light_views.0.len() as u64, core::sync::atomic::Ordering::Relaxed);
+                } else {
+                    nvf_event(NVF_DESPAWNED, light_views.0.len() as u64);
+                }
+                despawn_entities(&mut commands, mem::take(&mut light_views.0));
+            }
+            false
+        });
+    } else {
+        nvf_light_record.made_from.retain(|entity, _| point_lights.contains(*entity));
+    }
+
+    // Dormant views have no render phases or specialization entries. The
+    // generic Bevy phase systems visit entries even without a live view entity.
     let nvf_phases = shadow_render_phases.len();
-    // NVForever kept shadow phases: the views of the lights the game holds keep theirs.
-    let nvf_kept = |entity: &RetainedViewEntity| {
-        live_shadow_mapping_lights.contains(entity)
-            || nvf_parked.as_deref().is_some_and(|parked| parked.views.contains(entity))
-    };
-    shadow_render_phases.retain(|entity, _| nvf_kept(entity));
-    // NVForever kept shadow views: a light gone from the render world (hidden, despawned)
-    // has its views made anew when it is back.
-    nvf_light_record.made_from.retain(|entity, _| point_lights.contains(*entity));
+    shadow_render_phases.retain(|entity, _| live_shadow_mapping_lights.contains(entity));
     nvf_event(NVF_PHASES_DROPPED, (nvf_phases - shadow_render_phases.len()) as u64);
-    light_key_cache.retain(|entity, _| nvf_kept(entity));
-    specialized_shadow_material_pipeline_cache.retain(|entity, _| nvf_kept(entity));
+    light_key_cache.retain(|entity, _| live_shadow_mapping_lights.contains(entity));
+    specialized_shadow_material_pipeline_cache.retain(|entity, _| live_shadow_mapping_lights.contains(entity));
     // NVForever light view counts.
     nvf_lap.lap(NVF_SWEEP);
     if let Some(start) = nvf_start {
@@ -2973,7 +3083,8 @@ fn create_point_shadow_maps(
         let retained_view_entity =
             RetainedViewEntity::new(*light_main_entity, None, face_index as u32);
 
-        commands.entity(view_light_entity).insert((
+        depth_attachment.prepare_for_new_frame();
+        commands.entity(view_light_entity).remove::<NvfParkedView>().insert((
             ShadowView {
                 depth_attachment,
                 pass_name: format!(
@@ -3072,8 +3183,9 @@ fn create_spot_shadow_map(
         })
         .clone();
 
+    depth_attachment.prepare_for_new_frame();
     let retained_view_entity = RetainedViewEntity::new(*light_main_entity, None, 0);
-    commands.entity(view_light_entity).insert((
+    commands.entity(view_light_entity).remove::<NvfParkedView>().insert((
         ShadowView {
             depth_attachment,
             pass_name: format!("shadow_spot_light_{light_index}"),
@@ -3197,8 +3309,7 @@ pub(crate) struct SpecializeShadowsSystemParam<'w, 's> {
     render_mesh_instances: Res<'w, RenderMeshInstances>,
     render_materials: Res<'w, ErasedRenderAssets<PreparedMaterial>>,
     render_material_instances: Res<'w, RenderMaterialInstances>,
-    // NVForever kept shadow phases: written for the kept views' removed entities.
-    shadow_render_phases: ResMut<'w, ViewBinnedRenderPhases<Shadow>>,
+    shadow_render_phases: Res<'w, ViewBinnedRenderPhases<Shadow>>,
     render_lightmaps: Res<'w, RenderLightmaps>,
     view_light_entities: Query<'w, 's, (&'static LightEntity, &'static ExtractedView)>,
     shadow_map_visible_entities_query: Query<'w, 's, &'static RenderShadowMapVisibleEntities>,
@@ -3215,9 +3326,7 @@ pub(crate) fn specialize_shadows(
     state: &mut SystemState<SpecializeShadowsSystemParam>,
     mut work_items: Local<Vec<ShadowSpecializationWorkItem>>,
     mut all_shadow_views: Local<HashSet<RetainedViewEntity, FixedHasher>>,
-    // NVForever kept shadow phases: kept views to drop this frame, the views live last frame,
-    // and the entities of a view to specialize.
-    mut nvf_wiped: Local<Vec<RetainedViewEntity>>,
+    // NVForever kept shadow phases: the views live last frame and the casters to specialize.
     mut nvf_live_before: Local<HashSet<RetainedViewEntity, FixedHasher>>,
     mut nvf_items: Local<Vec<(Entity, MainEntity)>>,
 ) {
@@ -3230,7 +3339,7 @@ pub(crate) fn specialize_shadows(
             render_mesh_instances,
             render_materials,
             render_material_instances,
-            mut shadow_render_phases,
+            shadow_render_phases,
             render_lightmaps,
             view_light_entities,
             shadow_map_visible_entities_query,
@@ -3417,68 +3526,9 @@ pub(crate) fn specialize_shadows(
             }
         }
 
-        // NVForever kept shadow phases (engine/vendor/README.md): a kept view with no view
-        // entity this frame missed this frame's changes. An entity removed is dropped from its
-        // pipelines and from its bin (from the bin too since 2026-11-25: one removed and then
-        // given another mesh or material in a later frame was no longer among the pipelines,
-        // so the change went unseen, and back in view it was drawn from its old bin, with
-        // the old pipeline, material and mesh); an entity that changed (its mesh, material or
-        // flags) leaves the kept view's bin and pipeline stale, so that view is dropped whole
-        // and drawn again as a new one. Then the kept views keep their pending queues and
-        // pipelines like the live ones.
         nvf_live_before.clear();
-        nvf_live_before.extend(view_light_entities.iter().map(|(_, view)| view.retained_view_entity));
-        if let Some(parked) = nvf_parked.as_deref().filter(|parked| parked.active) {
-            let (changed, removed) = (
-                &dirty_specializations.changed_renderables,
-                &dirty_specializations.removed_renderables,
-            );
-            for view in parked.views.iter().filter(|view| !all_shadow_views.contains(*view)) {
-                if !removed.is_empty() {
-                    if let Some(phase) = shadow_render_phases.get_mut(view) {
-                        if phase.nvf_binned_len() < removed.len() {
-                            phase.nvf_retain_binned(|entity, _| !removed.contains(&entity));
-                        } else {
-                            for entity in removed {
-                                phase.remove(*entity);
-                            }
-                        }
-                    }
-                }
-                let Some(cache) = specialized_shadow_material_pipeline_cache.get_mut(view) else {
-                    continue;
-                };
-                let stale = if cache.len() < changed.len() {
-                    cache.keys().any(|entity| changed.contains(entity))
-                } else {
-                    changed.iter().any(|entity| cache.contains_key(entity))
-                };
-                if stale {
-                    nvf_wiped.push(*view);
-                } else if cache.len() < removed.len() {
-                    cache.retain(|entity, _| !removed.contains(entity));
-                } else {
-                    for entity in removed {
-                        cache.remove(entity);
-                    }
-                }
-            }
-            all_shadow_views.extend(parked.views.iter().copied().filter(|view| !nvf_wiped.contains(view)));
-        }
-
+        nvf_live_before.extend(all_shadow_views.iter().copied());
         pending_shadow_queues.expire_stale_views(&all_shadow_views);
-    }
-
-    // NVForever kept shadow phases: the stale kept views go (their phase, key, pipelines and
-    // pending queue), as a light's did with its views.
-    if !nvf_wiped.is_empty() {
-        nvf_event(NVF_PARKED_WIPED, nvf_wiped.len() as u64);
-        for view in nvf_wiped.drain(..) {
-            world.resource_mut::<ViewBinnedRenderPhases<Shadow>>().remove(&view);
-            world.resource_mut::<LightKeyCache>().remove(&view);
-            world.resource_mut::<SpecializedShadowMaterialPipelineCache>().remove(&view);
-            world.resource_mut::<PendingShadowQueues>().remove(&view);
-        }
     }
 
     let depth_clip_control_supported = world
@@ -3500,10 +3550,9 @@ pub(crate) fn specialize_shadows(
             .mesh_key
             .contains(MeshPipelineKey::UNCLIPPED_DEPTH_ORTHO)
             && !depth_clip_control_supported;
-        let is_depth_only_opaque = !item
-            .mesh_key
-            .intersects(MeshPipelineKey::MAY_DISCARD | MeshPipelineKey::PREPASS_READS_MATERIAL)
-            && !emulate_unclipped_depth;
+        let is_depth_only_opaque = !item.mesh_key.intersects(
+            MeshPipelineKey::MAY_DISCARD | MeshPipelineKey::PREPASS_READS_MATERIAL,
+        ) && !emulate_unclipped_depth;
         let draw_function = if is_depth_only_opaque {
             item.properties
                 .get_draw_function(ShadowsDepthOnlyDrawFunction)
@@ -3709,7 +3758,14 @@ pub fn queue_shadows(
                     nvf_unready += 1;
                     continue;
                 };
-                Some(material.binding.group.0)
+                let hier_bits = nvf_pipeline_cache.mesh_bind_hierarchy_bits(pipeline_id);
+                debug_assert!(material.layout_group <= 0x07ff);
+                debug_assert!(material.binding.group.0 <= 0x000f_ffff);
+                Some(
+                    ((material.layout_group & 0x07ff) << 21)
+                        | ((material.binding.group.0 & 0x000f_ffff) << 1)
+                        | (hier_bits & 1),
+                )
             };
 
             let Some(mesh_slabs) = mesh_allocator.mesh_slabs(&mesh_instance.mesh_asset_id()) else {
@@ -3721,9 +3777,9 @@ pub fn queue_shadows(
             nvf_unready += u32::from(nvf_guard && nvf_pipeline_cache.get_render_pipeline(pipeline_id).is_none());
 
             let batch_set_key = ShadowBatchSetKey {
-                pipeline: pipeline_id,
                 draw_function,
                 material_bind_group_index,
+                pipeline: pipeline_id,
                 slabs: mesh_slabs,
             };
 
@@ -3819,18 +3875,21 @@ pub struct Shadow {
 ///
 /// A batch set is a set of batches that can be multi-drawn together, if
 /// multi-draw is in use.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct ShadowBatchSetKey {
-    /// The identifier of the render pipeline.
-    pub pipeline: CachedRenderPipelineId,
-
     /// The function used to draw.
     pub draw_function: DrawFunctionId,
 
     /// The ID of a bind group specific to the material.
     ///
-    /// In the case of PBR, this is the `MaterialBindGroupIndex`.
+    /// In the case of PBR, this packs `((layout_group & 0x07ff) << 21) | ((group & 0x000f_ffff) << 1) | (is_skinned & 1)`
+    /// so slabs from the same material allocator stay contiguous across skinned and unskinned
+    /// draws when sorting slab-major, while keeping the 4-field struct literal compatible with
+    /// external tests (`light_shadows.rs`).
     pub material_bind_group_index: Option<u32>,
+
+    /// The identifier of the render pipeline.
+    pub pipeline: CachedRenderPipelineId,
 
     /// The IDs of the slabs of GPU memory in the mesh allocator that contain
     /// the mesh data.
@@ -3839,6 +3898,35 @@ pub struct ShadowBatchSetKey {
     /// 0 if your items can be multi-drawn, or with a unique value if they
     /// can't.
     pub slabs: MeshSlabs,
+}
+
+impl Ord for ShadowBatchSetKey {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+        (
+            self.draw_function,
+            self.material_bind_group_index,
+            self.slabs.metadata_slab_id,
+            self.slabs.morph_target_slab_id,
+            self.pipeline,
+            self.slabs.vertex_slab_id,
+            self.slabs.index_slab_id,
+        )
+            .cmp(&(
+                other.draw_function,
+                other.material_bind_group_index,
+                other.slabs.metadata_slab_id,
+                other.slabs.morph_target_slab_id,
+                other.pipeline,
+                other.slabs.vertex_slab_id,
+                other.slabs.index_slab_id,
+            ))
+    }
+}
+
+impl PartialOrd for ShadowBatchSetKey {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 impl PhaseItemBatchSetKey for ShadowBatchSetKey {
@@ -3855,6 +3943,8 @@ pub struct ShadowBinKey {
 }
 
 impl PhaseItem for Shadow {
+    const PHASE_SLOT: Option<usize> = Some(6);
+
     #[inline]
     fn entity(&self) -> Entity {
         self.representative_entity.0
@@ -3887,6 +3977,19 @@ impl PhaseItem for Shadow {
     #[inline]
     fn batch_range_and_extra_index_mut(&mut self) -> (&mut Range<u32>, &mut PhaseItemExtraIndex) {
         (&mut self.batch_range, &mut self.extra_index)
+    }
+
+    #[inline]
+    fn cached_material_bind_group(
+        &self,
+    ) -> Option<(u32, bevy_render::material_bind_groups::MaterialBindGroupIndex)> {
+        let packed = self.batch_set_key.material_bind_group_index?;
+        let layout_group = (packed >> 21) & 0x07ff;
+        let group = (packed >> 1) & 0x000f_ffff;
+        (layout_group != 0).then_some((
+            layout_group,
+            bevy_render::material_bind_groups::MaterialBindGroupIndex(group),
+        ))
     }
 }
 
@@ -3972,6 +4075,49 @@ impl HoldDirectionalShadowMaps {
 
 impl bevy_render::extract_resource::ExtractResource<RenderApp> for HoldDirectionalShadowMaps {
     type Source = HoldDirectionalShadowMaps;
+    fn extract_resource(source: &Self::Source) -> Self {
+        *source
+    }
+}
+
+/// NVForever shared directional shadow maps: when `donor_view` (the earliest-order active
+/// sharing camera, e.g. B42 Optics `ExtraCamera` at `order: -10` or water mirror at `-1`)
+/// already renders identical directional shadow cascades into the same
+/// `directional_light_depth_texture` layers before `skip_views` (e.g. water mirror and main
+/// camera at `order: 0`), every view in `skip_views` reuses those already-drawn layers
+/// instead of extracting, queuing, preprocessing, and rasterizing every cascade again.
+#[derive(Resource, Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct NvfReuseDirectionalShadowMaps {
+    pub donor_view: Option<Entity>,
+    pub skip_views: [Option<Entity>; 4],
+}
+
+impl NvfReuseDirectionalShadowMaps {
+    pub fn skips(&self, view: Entity) -> bool {
+        self.skip_views.contains(&Some(view))
+    }
+
+    pub fn has_skips(&self) -> bool {
+        self.skip_views.iter().any(Option::is_some)
+    }
+
+    pub fn clear(&mut self) {
+        self.donor_view = None;
+        self.skip_views = [None; 4];
+    }
+
+    pub fn push_skip(&mut self, view: Entity) {
+        if self.skips(view) {
+            return;
+        }
+        if let Some(slot) = self.skip_views.iter_mut().find(|s| s.is_none()) {
+            *slot = Some(view);
+        }
+    }
+}
+
+impl bevy_render::extract_resource::ExtractResource<RenderApp> for NvfReuseDirectionalShadowMaps {
+    type Source = NvfReuseDirectionalShadowMaps;
     fn extract_resource(source: &Self::Source) -> Self {
         *source
     }
@@ -4172,7 +4318,7 @@ fn nvf_static_layer_attachment(
     layer: u32,
     clear: bool,
 ) -> DepthStencilViewAttachment {
-    layers
+    let attachment = layers
         .entry(key)
         .or_insert_with(|| {
             nvf_event(NVF_TEXTURE_VIEWS, 1);
@@ -4189,7 +4335,11 @@ fn nvf_static_layer_attachment(
             });
             DepthStencilViewAttachment::new(DepthStencilViews::DepthOnly { depth_view: view }, clear.then_some(0.0), None)
         })
-        .clone()
+        .clone();
+    if clear {
+        attachment.prepare_for_new_frame();
+    }
+    attachment
 }
 
 /// NVForever held light shadow maps: the largest slot + 1 (point) or layer + 1 (spot) the
@@ -4284,7 +4434,7 @@ pub const NVF_EVENTS: [&str; NVF_EVENT_COUNT] = [
     "static cache composites",
     "static cache misses",
     "phases reused",
-    "kept phases wiped",
+    "parked views",
     "views kept",
     "kept phases resynced",
     "entities rebinned",
@@ -4305,11 +4455,11 @@ const NVF_STATIC_DRAWS: usize = 8;
 const NVF_STATIC_COMPOSITES: usize = 9;
 const NVF_STATIC_MISSES: usize = 10;
 // NVForever kept shadow phases: the phases a light's new views found kept (each saved its
-// view a full specialization and queueing), the kept phases dropped because something in them
-// changed while they had no view, and views not made again because what they are made from
+// view a full specialization and queueing), the views newly parked by ALCS,
+// and views not made again because what they are made from
 // is the same (NVForever kept shadow views).
 const NVF_PHASES_REUSED: usize = 11;
-const NVF_PARKED_WIPED: usize = 12;
+const NVF_NEWLY_PARKED: usize = 12;
 const NVF_VIEWS_KEPT: usize = 13;
 // NVForever kept shadow phases: kept views back after a frame without a view, their phases
 // resynced with their light's visible list (`queue_shadows`), and entities queued into a bin
@@ -4321,39 +4471,27 @@ const NVF_REBINNED: usize = 15;
 // the view was away), taken out and queued again.
 const NVF_STALE_BINNED: usize = 16;
 
-/// NVForever kept shadow phases: off with `NVF_LIGHT_SHADOW_KEEP_PHASES=0` (a measuring aid
-/// of the game's: a light's phases, pipeline keys and specialized pipelines go with its views,
-/// as upstream).
+/// ALCS shadow phase resync and binning guards. Disable with
+/// `NVF_LIGHT_SHADOW_KEEP_PHASES=0` when comparing against Bevy's regular queueing.
 pub fn nvf_keep_shadow_phases_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         let off = std::env::var("NVF_LIGHT_SHADOW_KEEP_PHASES").is_ok_and(|v| v.trim() == "0");
         if off {
-            bevy_log::info!("held light shadow maps: NVF_LIGHT_SHADOW_KEEP_PHASES=0, a held light's shadow phases go with its views");
+            bevy_log::info!("held light shadow maps: NVF_LIGHT_SHADOW_KEEP_PHASES=0, using Bevy's regular shadow phase binning");
         }
         !off
     })
 }
 
-/// NVForever kept shadow phases (render world, engine/vendor/README.md): the shadow views
-/// (retained view entities) of the lights the game holds a slot for (`HoldLightShadowMaps`
-/// `slots`, `spot_slots`), filled by `prepare_lights` each frame. Their shadow phases,
-/// pipeline keys ([`LightKeyCache`]), specialized pipelines and pending queues are kept while
-/// the light has no views (its maps held, or the light out of view); one whose specialized
-/// pipelines name an entity that changed while it had no view is dropped (`specialize_shadows`),
-/// so that light is specialized and queued in full when it draws again, as upstream.
-///
-/// A kept view that has a view again this frame after none last frame is `resumed`
-/// (`specialize_shadows` fills it each frame): its light's visible list kept changing while it
-/// had no view, and the added and removed entities of those frames were never queued nor taken
-/// out, so its phase is resynced with the whole visible list instead ([`nvf_resync_kept_phase`]).
+/// Tracks the active shadow views that must resync their entire caster list
+/// because they were absent last frame. Dormant views have no phase to maintain.
 #[derive(Resource, Default, Debug)]
 pub struct NvfParkedShadowViews {
-    pub views: HashSet<RetainedViewEntity>,
     pub resumed: HashSet<RetainedViewEntity>,
     /// Set by `prepare_lights` each frame: the game's hold is active and phases are kept
-    /// (`nvf_keep_shadow_phases_on`). Off, `specialize_shadows` and `queue_shadows` do as
-    /// upstream (no resumed views, no kept views, binning as upstream's `add`).
+    /// (`nvf_keep_shadow_phases_on`). Off, queueing and specialization use Bevy's
+    /// regular invalidation and binning paths.
     pub active: bool,
 }
 
@@ -4561,13 +4699,6 @@ fn nvf_time(section: usize, elapsed: core::time::Duration) {
     NVF_MAX_NS[section].fetch_max(ns, Relaxed);
 }
 
-/// NVForever light view counts: the views of a light being hidden (extraction).
-fn nvf_count_hidden_views(views: &Query<&PointAndSpotLightViewEntities>, light: Entity) {
-    if let Ok(v) = views.get(light) {
-        NVF_LIGHT_VIEWS_HIDDEN.fetch_add(v.len() as u64, core::sync::atomic::Ordering::Relaxed);
-    }
-}
-
 /// NVForever light view counts: count this frame's point and spot light shadow views, and
 /// those that run (render world, once the views of the frame are made: `RenderSystems::Prepare`).
 pub fn nvf_count_light_views(views: Query<(&LightEntity, Has<RootNonCameraView>)>) {
@@ -4587,6 +4718,22 @@ pub fn nvf_count_light_views(views: Query<(&LightEntity, Has<RootNonCameraView>)
     NVF_LIGHT_VIEWS_RUN.fetch_add(run, Relaxed);
 }
 
+/// A parked point or spot shadow view contains only this marker. Its owner
+/// retains the entity ID while ALCS holds the lamp's slot.
+#[derive(Component)]
+pub struct NvfParkedView;
+
+fn nvf_has_shadow_slot(hold: Option<&HoldLightShadowMaps>, main: Entity, spot: bool) -> bool {
+    hold.is_some_and(|hold| {
+        if spot {
+            hold.spot_slots.contains_key(&main)
+        } else {
+            hold.slots.contains_key(&main)
+                || (hold.far_size > 0 && hold.far_slots.contains_key(&main))
+        }
+    })
+}
+
 /// NVForever held light shadow maps: what each layer was last drawn with (the light and the
 /// texture), by layer of the point cube texture and of the directional texture (spot lights).
 #[derive(Default)]
@@ -4602,7 +4749,9 @@ pub struct NvfLightShadowRecord {
     static_faces: EntityHashMap<u8>,
     /// NVForever kept shadow views: what each light's (render entity) views were last made
     /// from.
-    made_from: EntityHashMap<NvfViewSource>,
+    made_from: EntityHashMap<(MainEntity, NvfViewSource)>,
+    /// Parked owners with their main-world ID and whether they own a spot slot.
+    parked_lights: EntityHashMap<(Entity, bool)>,
 }
 
 /// NVForever hosted shadow views (2026-11-25, engine/vendor/README.md "hosted shadow
@@ -4630,7 +4779,7 @@ pub struct NvfSharedShadowViews {
 }
 
 /// NVForever hosted shadow views: how many of them share a command encoder.
-const NVF_HOSTED_VIEWS_PER_ENCODER: usize = 2;
+const NVF_HOSTED_VIEWS_PER_ENCODER: usize = 8;
 
 fn nvf_hosted_shadow_views_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -4649,7 +4798,12 @@ pub fn nvf_host_shadow_views(
     mut commands: Commands,
     hold: Option<Res<HoldLightShadowMaps>>,
     sorted_cameras: Res<SortedCameras>,
-    cameras: Query<(&ExtractedCamera, Has<ViewLightEntities>, Has<SkipGpuPreprocess>)>,
+    cameras: Query<(
+        &ExtractedCamera,
+        Has<ViewLightEntities>,
+        Has<SkipGpuPreprocess>,
+        Option<&ExtractedClusterConfig>,
+    )>,
     windows: Query<(MainEntity, &bevy_render::view::ExtractedWindow)>,
     views: Query<(Entity, &LightEntity, Has<NvfHostedView>), With<RootNonCameraView>>,
     stale: Query<Entity, (With<NvfHostedView>, Without<RootNonCameraView>)>,
@@ -4664,18 +4818,23 @@ pub fn nvf_host_shadow_views(
         .map(|camera| camera.entity)
         .filter(|_| on)
         .find(|entity| {
-            cameras.get(*entity).is_ok_and(|(camera, lights, skip)| {
-                // A camera whose window has no size (minimized) is not drawn: the driver
-                // skips its schedule, and with it what it hosts.
-                let drawn = match &camera.target {
-                    Some(bevy_camera::NormalizedRenderTarget::Window(window)) => windows
-                        .iter()
-                        .find(|(main_entity, _)| *main_entity == window.entity())
-                        .is_some_and(|(_, w)| w.physical_width > 0 && w.physical_height > 0),
-                    _ => true,
-                };
-                lights && !skip && drawn && camera.schedule == core_3d
-            })
+            cameras
+                .get(*entity)
+                .is_ok_and(|(camera, lights, skip, cluster_config)| {
+                    // A camera whose window has no size (minimized) is not drawn: the driver
+                    // skips its schedule, and with it what it hosts.
+                    let drawn = match &camera.target {
+                        Some(bevy_camera::NormalizedRenderTarget::Window(window)) => windows
+                            .iter()
+                            .find(|(main_entity, _)| *main_entity == window.entity())
+                            .is_some_and(|(_, w)| w.physical_width > 0 && w.physical_height > 0),
+                        _ => true,
+                    };
+                    // Skip unlit / unclustered utility cameras (`ClusterConfig::None`, e.g. terrain
+                    // surface bake) so they never hijack hosted shadow views ahead of lit cameras.
+                    let clustered = cluster_config.is_some_and(|c| c.dimensions != UVec3::ZERO);
+                    lights && clustered && !skip && drawn && camera.schedule == core_3d
+                })
         });
     for (entity, light, hosted) in &views {
         let take = host.is_some() && matches!(light, LightEntity::Point { .. } | LightEntity::Spot { .. });
@@ -4804,7 +4963,7 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
             // Two views to a command encoder: finishing one is most of what a view costs
             // the processor, and a system's encoders are finished side by side
             // (bevy_render render_context.rs `nvf_split_encoder`).
-            if nvf_index % NVF_HOSTED_VIEWS_PER_ENCODER == 0 {
+            if nvf_index > 0 && nvf_index % NVF_HOSTED_VIEWS_PER_ENCODER == 0 {
                 ctx.nvf_split_encoder();
             }
             let Ok((
@@ -5021,5 +5180,93 @@ pub fn extract_shadow_lod_origin(
             render_shadow_lod_origin.0 = global_transform.translation();
         }
         None => render_shadow_lod_origin.0 = Default::default(),
+    }
+}
+
+#[cfg(test)]
+mod shadow_batch_set_key_tests {
+    use super::*;
+    use bevy_render::mesh::allocator::MeshSlabId;
+    use nonmax::NonMaxU32;
+
+    fn slab(id: u32) -> MeshSlabId {
+        let mut s = MeshSlabId::default();
+        s.id = NonMaxU32::new(id).unwrap();
+        s
+    }
+
+    #[test]
+    fn shadow_batch_set_key_groups_metadata_slab_above_pipeline() {
+        let make = |meta: u32, pipeline: usize| ShadowBatchSetKey {
+            draw_function: DrawFunctionId(1),
+            material_bind_group_index: None,
+            pipeline: CachedRenderPipelineId::new(pipeline),
+            slabs: MeshSlabs {
+                vertex_slab_id: slab(0),
+                index_slab_id: None,
+                metadata_slab_id: Some(slab(meta)),
+                morph_target_slab_id: None,
+            },
+        };
+        let mut keys = [make(4, 1), make(2, 8), make(4, 3), make(2, 1)];
+        keys.sort();
+        let meta_order: Vec<u32> = keys
+            .iter()
+            .map(|k| k.slabs.metadata_slab_id.unwrap().id.get())
+            .collect();
+        assert_eq!(meta_order, vec![2, 2, 4, 4]);
+        assert_eq!(keys[0].pipeline.id(), 1);
+        assert_eq!(keys[1].pipeline.id(), 8);
+        for a in &keys {
+            for b in &keys {
+                assert_eq!(a == b, a.cmp(b) == core::cmp::Ordering::Equal);
+            }
+        }
+    }
+
+    #[test]
+    fn shadow_batch_set_key_sorts_slab_above_hier_and_unpacks_cache() {
+        let pack = |layout_group: u32, group: u32, hier: u32| {
+            ((layout_group & 0x07ff) << 21) | ((group & 0x000f_ffff) << 1) | (hier & 1)
+        };
+        let make = |packed: u32| ShadowBatchSetKey {
+            draw_function: DrawFunctionId(1),
+            material_bind_group_index: Some(packed),
+            pipeline: CachedRenderPipelineId::new(1),
+            slabs: MeshSlabs {
+                vertex_slab_id: slab(0),
+                index_slab_id: None,
+                metadata_slab_id: Some(slab(1)),
+                morph_target_slab_id: None,
+            },
+        };
+        let mut keys = [
+            make(pack(2, 0, 0)),
+            make(pack(1, 0, 1)),
+            make(pack(1, 0, 0)),
+            make(pack(1, 3, 0)),
+        ];
+        keys.sort();
+        let unpacked: Vec<(u32, u32, u32)> = keys
+            .iter()
+            .map(|k| {
+                let p = k.material_bind_group_index.unwrap();
+                ((p >> 21) & 0x07ff, (p >> 1) & 0x000f_ffff, p & 1)
+            })
+            .collect();
+        assert_eq!(unpacked, vec![(1, 0, 0), (1, 0, 1), (1, 3, 0), (2, 0, 0)]);
+        let shadow = Shadow {
+            batch_set_key: keys[1].clone(),
+            bin_key: ShadowBinKey {
+                asset_id: bevy_asset::AssetId::<bevy_mesh::Mesh>::invalid().untyped(),
+            },
+            representative_entity: (Entity::PLACEHOLDER, MainEntity::from(Entity::PLACEHOLDER)),
+            batch_range: 0..1,
+            extra_index: PhaseItemExtraIndex::None,
+        };
+        assert_eq!(
+            shadow.cached_material_bind_group(),
+            Some((1, bevy_render::material_bind_groups::MaterialBindGroupIndex(0)))
+        );
     }
 }

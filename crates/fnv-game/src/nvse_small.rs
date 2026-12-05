@@ -228,6 +228,13 @@ impl Game<'_> {
         crate::ysi_filename::yui_config(self)
     }
 
+    /// Whether yUI/ySI mod files (`NVSE\Plugins\yUI.ini`, `menus\ySI\ySI.ini`, or
+    /// `menus\ySI\ySI.xml`) are installed in Data (or explicitly configured via
+    /// [`Game::set_yui_config`]). Returns `false` in unmodded vanilla sessions [design].
+    pub fn yui_installed(&self) -> bool {
+        crate::ysi_filename::yui_installed(self)
+    }
+
     /// Override the session's cached `yUI.ini` configuration (primarily for isolated tests).
     pub fn set_yui_config(&mut self, cfg: Option<crate::yui_ini::YuiConfig>) {
         crate::ysi_filename::set_yui_config(self, cfg);
@@ -752,6 +759,9 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         "stewiegetvalue" | "stewval" => {
             let ks = text(args, 0);
             let Some((key, section)) = ks.split_once(':') else { return Some(Ok(zero)) };
+            if key.trim() != key || section.trim() != section {
+                return Some(Ok(zero));
+            }
             if let Some(value) = g.loaded_stewie_stat_value(key, section) {
                 return Some(Ok(XVal::Num(value)));
             }

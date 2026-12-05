@@ -4,7 +4,7 @@ use bevy_log::error;
 #[cfg(feature = "trace")]
 use bevy_log::info_span;
 use bevy_render::{
-    camera::ExtractedCamera,
+    camera::{CameraRenderScissor, ExtractedCamera},
     diagnostic::RecordDiagnostics,
     occlusion_culling::OcclusionCulling,
     render_phase::ViewBinnedRenderPhases,
@@ -37,6 +37,7 @@ type PrepassViewQueryData = (
         Option<&'static BackgroundMotionVectorsBindGroup>,
         Option<&'static PreviousViewUniformOffset>,
         Option<&'static MainPassResolutionOverride>,
+        Option<&'static CameraRenderScissor>,
     ),
     (Has<OcclusionCulling>, Has<NoIndirectDrawing>),
 );
@@ -58,8 +59,9 @@ pub fn early_prepass(
             background_motion_vectors_bind_group,
             view_prev_uniform_offset,
             resolution_override,
+            camera_scissor,
         ),
-        (_, _),
+        (occlusion_culling, no_indirect_drawing),
     ) = view.into_inner();
 
     run_prepass_system(
@@ -75,11 +77,13 @@ pub fn early_prepass(
         background_motion_vectors_bind_group,
         view_prev_uniform_offset,
         resolution_override,
+        camera_scissor,
         &opaque_prepass_phases,
         &alpha_mask_prepass_phases,
         &pipeline_cache,
         &mut ctx,
         "early prepass",
+        !(occlusion_culling && !no_indirect_drawing),
     );
 }
 
@@ -100,6 +104,7 @@ pub fn late_prepass(
             background_motion_vectors_bind_group,
             view_prev_uniform_offset,
             resolution_override,
+            camera_scissor,
         ),
         (occlusion_culling, no_indirect_drawing),
     ) = view.into_inner();
@@ -121,11 +126,13 @@ pub fn late_prepass(
         background_motion_vectors_bind_group,
         view_prev_uniform_offset,
         resolution_override,
+        camera_scissor,
         &opaque_prepass_phases,
         &alpha_mask_prepass_phases,
         &pipeline_cache,
         &mut ctx,
         "late prepass",
+        true,
     );
 }
 
@@ -147,11 +154,13 @@ fn run_prepass_system(
     background_motion_vectors_bind_group: Option<&BackgroundMotionVectorsBindGroup>,
     view_prev_uniform_offset: Option<&PreviousViewUniformOffset>,
     resolution_override: Option<&MainPassResolutionOverride>,
+    camera_scissor: Option<&CameraRenderScissor>,
     opaque_prepass_phases: &ViewBinnedRenderPhases<Opaque3dPrepass>,
     alpha_mask_prepass_phases: &ViewBinnedRenderPhases<AlphaMask3dPrepass>,
     pipeline_cache: &PipelineCache,
     ctx: &mut RenderContext,
     label: &'static str,
+    copy_depth_to_prepass: bool,
 ) {
     let (Some(opaque_prepass_phase), Some(alpha_mask_prepass_phase)) = (
         opaque_prepass_phases.get(&extracted_view.retained_view_entity),
@@ -197,10 +206,13 @@ fn run_prepass_system(
     });
     let pass_span = diagnostics.pass_span(&mut render_pass, label);
 
-    if let Some(viewport) =
-        Viewport::from_viewport_and_override(camera.viewport.as_ref(), resolution_override)
-    {
-        render_pass.set_camera_viewport(&viewport);
+    let viewport =
+        Viewport::from_viewport_and_override(camera.viewport.as_ref(), resolution_override);
+    if let Some(viewport) = &viewport {
+        render_pass.set_camera_viewport(viewport);
+    }
+    if let (Some(scissor), Some(target_size)) = (camera_scissor, camera.physical_target_size) {
+        scissor.apply(&mut render_pass, viewport.as_ref(), target_size);
     }
 
     if !opaque_prepass_phase.is_empty() {
@@ -242,7 +254,8 @@ fn run_prepass_system(
     pass_span.end(&mut render_pass);
     drop(render_pass);
 
-    if deferred_prepass.is_none()
+    if copy_depth_to_prepass
+        && deferred_prepass.is_none()
         && let Some(prepass_depth_texture) = &view_prepass_textures.depth
     {
         // TODO: Copy depth texture fails for WebGL2, https://github.com/bevyengine/bevy/issues/9710

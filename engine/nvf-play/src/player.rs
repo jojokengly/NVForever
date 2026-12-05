@@ -13,9 +13,10 @@
 //! Safety nets ([`safe`]): an interior start or door destination with nothing under it
 //! moves to the nearest door arrival into the cell; a player who falls out of an
 //! interior's geometry goes back to where they last stood. Test aid
-//! `NVF_PLAY_TEST_NEAR=<reference FormID, hex>`: start on a standing spot from which that
+//! `NVF_PLAY_TEST_NEAR=<reference FormID, hex, or its editor id>`: start on a standing spot from which that
 //! reference can be activated, looking at it.
 
+mod jump_event;
 pub mod safe;
 
 #[cfg(test)]
@@ -78,6 +79,24 @@ pub fn look_input_on(cursor: &Query<&CursorOptions, With<PrimaryWindow>>, withou
 /// original's `tcl` plays; its speed not measured]. Off again, it falls from where it is.
 #[derive(Resource, Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct NoClip(pub bool);
+
+/// The yaw (radians, as [`Player::heading`]) a script asked the player's movement input
+/// to be turned by instead of the heading, without turning the body or the camera:
+/// radical!'s SkateTestSetTravelHeading (`fnv_game::radical_cmds`, #5922). Copied from
+/// the game each frame by [`sync_travel_heading`].
+#[derive(Resource, Debug, Clone, Copy, Default, PartialEq)]
+pub struct TravelHeading(pub Option<f32>);
+
+/// `step`'s Stewie's Tweaks settings, the player's control state and the travel heading.
+type StepSteering<'w> = (Option<Res<'w, crate::tweaks::TweakSettings>>, Option<ResMut<'w, PlayerControl>>, Option<Res<'w, TravelHeading>>, Option<Res<'w, crate::coop_hold::CoopHold>>);
+
+/// [`TravelHeading`] from the game state.
+pub fn sync_travel_heading(script: Option<Res<crate::script::ScriptState>>, mut travel: ResMut<TravelHeading>) {
+    let want = script.as_deref().and_then(|s| s.rt.as_ref()).and_then(|rt| rt.game.radical_cmds.travel_heading).map(|deg| (deg as f32).to_radians());
+    if travel.0 != want {
+        travel.0 = want;
+    }
+}
 
 /// The player's pose in game space.
 #[derive(Resource, Debug, Clone, Copy)]
@@ -261,9 +280,10 @@ pub fn read_keys(c: &mut Controls, intent: &mut MoveIntent, pressed: impl Fn(Key
 /// Jump is held now (the Jump Swims Upwards tweak reads it in the step) [design: docs/design/tweaks.md].
 static JUMP_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Speed backwards as a fraction of the forward speed [observed: 272.8 against 344 units/s
-/// running, capture mv_values, physics.md §6.3]. Sideways and diagonal speeds were not
-/// measured (the strafe runs hit a wall); they take the forward speed [hypothesis].
+/// Speed backwards as a fraction of the forward speed with nothing out [observed: 272.8
+/// against 344 units/s running, capture mv_values; 67.3 against 85.0 walking, capture
+/// mv_weapon_speeds; physics.md §6.3]. A weapon out has its own ([`weapon_back_share`],
+/// [`WEAPON_BACK_RUN_SHARE`]).
 pub const BACK_SPEED_FRACTION: f32 = 272.8 / 344.0;
 
 /// Speed while sneaking as a fraction of the speed otherwise [observed: 197.7 against 344
@@ -271,11 +291,85 @@ pub const BACK_SPEED_FRACTION: f32 = 272.8 / 344.0;
 /// the same fraction walking is hypothesis].
 pub const SNEAK_SPEED_FRACTION: f32 = 197.7 / 344.0;
 
-/// Horizontal velocity (game x, y) for an intent at a compass heading: diagonals not
-/// faster; straight backwards at [`BACK_SPEED_FRACTION`] of the speed, scaling with the
-/// backward share of a diagonal [hypothesis for diagonals]; sneaking at
-/// [`SNEAK_SPEED_FRACTION`].
+/// Speed sideways as a fraction of the forward speed with nothing out, whatever is out
+/// [observed walking: 61.2 against 85.0 with nothing out, and 62.3, 61.2 and 64.5 with the
+/// 9mm Pistol, the Varmint Rifle and the fists out, capture mv_weapon_speeds, physics.md
+/// §6.3; running sideways at the same fraction is hypothesis].
+pub const SIDE_SPEED_FRACTION: f32 = 61.2 / 85.0;
+
+/// Running straight back with a weapon out, as a share of that weapon's forward run
+/// [hypothesis: the weapons' running clips' ratio, `fastbackward` 321.9 against
+/// `fastforward` 353.8 units/s (animation.md §9.2), as walking back follows the walking
+/// clips' ratio (physics.md §6.3); not measured in the original].
+pub const WEAPON_BACK_RUN_SHARE: f32 = 321.9 / 353.8;
+
+/// What the weapon out keeps of the player's speed, set each frame by `crate::combat`'s
+/// `weapon_pace` (#5027, physics.md §6.3); [`WeaponPace::HOLSTERED`] with nothing out.
+#[derive(Resource, Debug, Clone, Copy, PartialEq)]
+pub struct WeaponPace {
+    /// The share of the forward walking speed kept.
+    pub walk: f32,
+    /// The share of the forward running speed kept.
+    pub run: f32,
+    /// Walking straight back, as a share of this forward walk.
+    pub back_walk: f32,
+    /// Running straight back, as a share of this forward run.
+    pub back_run: f32,
+}
+
+impl WeaponPace {
+    /// Nothing out.
+    pub const HOLSTERED: WeaponPace = WeaponPace { walk: 1.0, run: 1.0, back_walk: BACK_SPEED_FRACTION, back_run: BACK_SPEED_FRACTION };
+}
+
+impl Default for WeaponPace {
+    fn default() -> Self {
+        WeaponPace::HOLSTERED
+    }
+}
+
+/// Walking straight back with a weapon out, as a share of that weapon's forward walk, by
+/// its stance's clip prefix (`fnv_actor::weapon::AnimType::prefix`; the fists `h2h`)
+/// [observed: capture mv_weapon_speeds, physics.md §6.3, against the forward walk
+/// `crate::combat` gives (85.0 / 1.1, and × 0.9 for a two-handed weapon): the 9mm Pistol
+/// 83.1, the fists 88.6, the Varmint Rifle 74.9 units/s]. [hypothesis for the others: `1hm`
+/// as the fists and `2hl` as the pistol (the same walking clips' speeds, animation.md
+/// §9.2); `2hh` its own walking clips' ratio, 82.3 / 84.7 (the clips' ratio was within 2%
+/// of the measured one for the pistol and the fists); the rest have no walking-back clip of
+/// their own, as the rifle.]
+pub fn weapon_back_share(prefix: &str) -> f32 {
+    match prefix {
+        "h2h" | "1hm" => 88.6 / (85.0 / 1.1),
+        "1hp" | "2hl" => 83.1 / (85.0 / 1.1),
+        "2hh" => 82.3 / 84.7,
+        _ => 74.9 / (85.0 / 1.1 * 0.9),
+    }
+}
+
+/// The share of the gait's speed kept moving in the direction (`forward`, `right`): `ahead`
+/// straight forward, `ahead × back` straight back, [`SIDE_SPEED_FRACTION`] sideways, and a
+/// diagonal between the two by how much of each it is (the shares weighted by |forward| and
+/// |right| over their sum, as `fnv_actor::player_clips::direction_weights` blends the clips)
+/// [hypothesis for diagonals]. 0 when not moving.
+pub fn direction_speed_share(forward: f32, right: f32, ahead: f32, back: f32) -> f32 {
+    let (f, r) = (forward.abs(), right.abs());
+    if f + r < 1e-6 {
+        return 0.0;
+    }
+    let along = if forward < 0.0 { ahead * back } else { ahead };
+    (f * along + r * SIDE_SPEED_FRACTION) / (f + r)
+}
+
+/// Horizontal velocity (game x, y) for an intent at a compass heading, with nothing out
+/// ([`velocity_with`]).
 pub fn velocity(intent: &MoveIntent, heading: f32, speeds: MoveSpeeds) -> [f32; 2] {
+    velocity_with(intent, heading, speeds, WeaponPace::HOLSTERED)
+}
+
+/// Horizontal velocity (game x, y) for an intent at a compass heading: the gait's speed
+/// times the direction's share ([`direction_speed_share`]) of what the weapon out keeps
+/// (`pace`); diagonals not faster; sneaking at [`SNEAK_SPEED_FRACTION`].
+pub fn velocity_with(intent: &MoveIntent, heading: f32, speeds: MoveSpeeds, pace: WeaponPace) -> [f32; 2] {
     let (s, c) = heading.sin_cos();
     // Forward is (sin h, cos h); right is forward turned 90° clockwise, (cos h, −sin h).
     let v = [s * intent.forward + c * intent.right, c * intent.forward - s * intent.right];
@@ -283,11 +377,8 @@ pub fn velocity(intent: &MoveIntent, heading: f32, speeds: MoveSpeeds) -> [f32; 
     if len < 1e-6 {
         return [0.0, 0.0];
     }
-    let mut speed = if intent.walk { speeds.walk } else { speeds.run };
-    if intent.forward < 0.0 {
-        let back_share = -intent.forward / intent.forward.hypot(intent.right);
-        speed *= 1.0 - back_share * (1.0 - BACK_SPEED_FRACTION);
-    }
+    let (gait, ahead, back) = if intent.walk { (speeds.walk, pace.walk, pace.back_walk) } else { (speeds.run, pace.run, pace.back_run) };
+    let mut speed = gait * direction_speed_share(intent.forward, intent.right, ahead, back);
     if intent.sneak {
         speed *= SNEAK_SPEED_FRACTION;
     }
@@ -420,8 +511,11 @@ pub struct PlayerPlugin;
 impl Plugin for PlayerPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<MoveIntent>()
+            .init_resource::<TravelHeading>()
             .init_resource::<SneakBoundingBox>()
             .add_message::<crate::rumble::Landed>()
+            .add_message::<jump_event::JumpStarted>()
+            .add_systems(Update, jump_event::dispatch.after(PlaySet::Physics).before(PlaySet::Activation))
             .init_resource::<Controls>()
             .init_resource::<Status>()
             .init_resource::<Net>()
@@ -436,7 +530,7 @@ impl Plugin for PlayerPlugin {
             .add_systems(Startup, (init_player, crate::control::init_settings))
             .add_systems(Update, (grab_cursor, read_input, crate::control::read_controls, mouse_look).chain().in_set(PlaySet::Input))
             .add_plugins(crate::vanity::VanityPlugin)
-            .init_resource::<RunPace>()
+            .init_resource::<WeaponPace>()
             .init_resource::<PerkSpeed>()
             .init_resource::<StatSpeed>()
             .init_resource::<ReloadPace>()
@@ -453,7 +547,7 @@ impl Plugin for PlayerPlugin {
             .configure_sets(Update, BodySet.in_set(PlaySet::Physics).after(log_status).before(crate::control::place_camera))
             .add_systems(
                 Update,
-                (place_initial, interior_net, crate::phys::piles_pass_their_corpses, sync_sneak_bounding_box, step, crate::phys::settle_created, sync_sim, log_status)
+                (place_initial, interior_net, crate::phys::piles_pass_their_corpses, sync_sneak_bounding_box, sync_travel_heading, step, crate::phys::settle_created, sync_sim, log_status)
                     .chain()
                     .in_set(PlaySet::Physics)
                     .after(crate::phys::PhysSystems),
@@ -592,6 +686,12 @@ fn movement_weight_pick(w: &mut World, name: &str) -> bool {
 fn init_player(mut commands: Commands, d: Res<PlayWorld>, sim: Res<SimState>, mut near: ResMut<NearAid>) {
     let [x, y, z] = d.eye;
     let mut feet = [x, y, z - EYE_HEIGHT];
+    if let Some(name) = near.named.take() {
+        match sim.refs.by_edid(&name) {
+            Some(id) => near.target = Some(id.0),
+            None => warn!("NVF_PLAY_TEST_NEAR: no reference named {name:?} in the load order"),
+        }
+    }
     if let Some(id) = near.target {
         // Where the reference stands, so physics streams its cells; only in the space played.
         let here = sim.refs.get(FormId(id)).filter(|r| match d.interior {
@@ -759,9 +859,10 @@ pub fn read_input(
         return;
     }
     if seat.hold.is_some() {
-        // Held by furniture: no movement; a movement control asks to get up.
+        // Held by furniture: no movement; a movement control asks to get up, unless a
+        // game played from the seat has the keys (`PlayerSeat::game`).
         let moving = [Control::Forward, Control::Back, Control::SlideLeft, Control::SlideRight, Control::Jump];
-        if moving.into_iter().any(|c| input.just_pressed(c)) {
+        if !seat.game && moving.into_iter().any(|c| input.just_pressed(c)) {
             seat.leave = true;
         }
         control.auto_move = false;
@@ -810,14 +911,13 @@ pub fn read_input(
 }
 
 /// Actors walked by another system whose moves are planned on the compute pool when at
-/// least this many move, one actor a task ([`MOVE_CHUNK`]). A plan costs far more than a
+/// least this many move, one actor a task. A plan costs far more than a
 /// task on the pool: about 0.44 ms on a Steam Deck in Novac (parry's hull queries against
 /// the town's collision), where 6.3 actors were walked a step and, from 8 in chunks of 4,
 /// all planned in turn on this thread: `phys::npc_plan` 2.76 ms a frame, 1.66 ms from 1
 /// actor in chunks of 1, 1.76 ms in chunks of 2 [observed, #3924]. One actor a task also
 /// keeps a slow move (#1797) from holding others in its chunk [design].
 const PARALLEL_MOVES: usize = 2;
-const MOVE_CHUNK: usize = 1;
 
 /// While the player aims (Block held with a weapon out) they move at walking speed, not
 /// running, and the body walks [design: the owner's wish, playtest of 2026-10-11, "reduced
@@ -979,17 +1079,6 @@ pub fn lead_pitch(pitch: f32, dt: f32) -> f32 {
 /// Seconds between reads of the player's carried weight ([`encumbered_walks`]).
 const ENCUMBRANCE_CHECK: f32 = 0.5;
 
-/// A share of the running speed the player keeps: below 1 with a two-handed weapon drawn
-/// (`crate::combat`, the owner's playtest list 5 item 61). Walking is not slowed.
-#[derive(Resource, Debug, Clone, Copy, PartialEq)]
-pub struct RunPace(pub f32);
-
-impl Default for RunPace {
-    fn default() -> Self {
-        RunPace(1.0)
-    }
-}
-
 /// A share of the player's speed, walking and running, kept while a reload runs
 /// (`crate::combat::reload_pace`); 1 otherwise or with the setting off.
 #[derive(Resource, Debug, Clone, Copy, PartialEq)]
@@ -1001,11 +1090,11 @@ impl Default for ReloadPace {
     }
 }
 
-/// What slows or speeds the player's steps: crippled legs, a two-handed weapon's run, the
-/// Modify Run Speed perks, a reload, Speed Mult and body armour, and `SetPCToddler`.
+/// What slows or speeds the player's steps: crippled legs, the weapon out, the Modify Run
+/// Speed perks, a reload, Speed Mult and body armour, and `SetPCToddler`.
 type Paces<'w> = (
     Option<Res<'w, crate::combat::PlayerLimbs>>,
-    Option<Res<'w, RunPace>>,
+    Option<Res<'w, WeaponPace>>,
     Option<Res<'w, PerkSpeed>>,
     Option<Res<'w, ReloadPace>>,
     Option<Res<'w, StatSpeed>>,
@@ -1396,10 +1485,13 @@ fn place_initial(mut phys: ResMut<PhysState>, mut player: ResMut<Player>, mut ne
     );
 }
 
-/// Test aid `NVF_PLAY_TEST_NEAR=<reference FormID, hex>`: start next to this reference.
+/// Test aid `NVF_PLAY_TEST_NEAR=<reference FormID, hex or editor id>`: start next to this
+/// reference (an editor id is looked up in the load order when the world starts).
 #[derive(Resource, Default)]
 struct NearAid {
     target: Option<u32>,
+    /// An editor id still to look up.
+    named: Option<String>,
     /// The reference's position until the start is placed.
     pos: Option<[f32; 3]>,
     /// The start asked for (`--pos` or the cell's), kept when no spot is found.
@@ -1411,6 +1503,7 @@ impl NearAid {
         let Ok(v) = std::env::var("NVF_PLAY_TEST_NEAR") else { return NearAid::default() };
         match v.trim().parse::<FormId>() {
             Ok(id) => NearAid { target: Some(id.0), ..default() },
+            Err(_) if !v.trim().is_empty() => NearAid { named: Some(v.trim().to_string()), ..default() },
             Err(e) => {
                 warn!("NVF_PLAY_TEST_NEAR: {e}");
                 NearAid::default()
@@ -1558,8 +1651,8 @@ const FELL_THROUGH: f32 = 1000.0;
 /// standing up is refused because headroom is blocked, keep `intent.sneak` and
 /// `control.sneak` crouched so camera height, movement speed, and `IsSneaking` stay in sync
 /// with the collider [design: `docs/spec-notes/sneak-bounding-box.md`].
-fn sync_sneak_heights(p: &mut PhysState, intent: &mut MoveIntent, control: Option<&mut PlayerControl>) {
-    if let Some(c) = p.player.as_mut() {
+fn sync_sneak_heights(p: &mut PhysState, intent: &mut MoveIntent, control: Option<&mut PlayerControl>, own_body: bool) {
+    if let Some(c) = p.player.as_mut().filter(|_| own_body) {
         let want_height = if p.sneak_bounding_box_fix && intent.sneak && !c.swimming {
             fnv_phys::character::HEIGHT * fnv_phys::character::CROUCH_HEIGHT_SCALE
         } else {
@@ -1587,11 +1680,25 @@ fn sync_sneak_heights(p: &mut PhysState, intent: &mut MoveIntent, control: Optio
     }
 }
 
+#[derive(Default)]
+struct MoveScratch {
+    walking: Vec<[f32; 2]>,
+    pushes: Vec<crate::blocking::Push>,
+}
+
+impl MoveScratch {
+    fn reset(&mut self, npcs: &std::collections::BTreeMap<u32, crate::phys::NpcBody>) {
+        self.walking.clear();
+        self.walking.extend(npcs.values().map(|body| body.velocity));
+        self.pushes.clear();
+    }
+}
+
 /// Fixed steps of the character for the frame's time; the camera's feet between the last
 /// two.
 #[allow(clippy::too_many_arguments)]
 fn step(
-    mut stroke_time: Local<f32>,
+    (mut stroke_time, mut scratch): (Local<f32>, Local<MoveScratch>),
     time: Res<Time>,
     state: Res<State<PlayState>>,
     d: Res<PlayWorld>,
@@ -1605,9 +1712,16 @@ fn step(
     (mut seat, mut landed): (ResMut<crate::furniture::PlayerSeat>, MessageWriter<crate::rumble::Landed>),
     (mut blocks, noclip, mut inertia): (Option<ResMut<crate::blocking::ActorBlocks>>, Res<NoClip>, ResMut<crate::inertia::MovementInertia>),
     (mut falls, mut fell, mut lunge): (Option<ResMut<crate::falls::Falls>>, MessageWriter<crate::falls::Fell>, ResMut<Lunge>),
-    (tweaks, mut control): (Option<Res<crate::tweaks::TweakSettings>>, Option<ResMut<PlayerControl>>),
+    (tweaks, mut control, travel, hold): StepSteering,
+    mut jump_events: jump_event::JumpEvents,
 ) {
-    if *state.get() != PlayState::Playing {
+    // The yaw the movement input is turned by: a script's travel heading, else the
+    // player's own (`TravelHeading`).
+    let move_heading = travel.as_deref().and_then(|t| t.0).unwrap_or(player.heading);
+    // The world goes on behind this player's own menu in a co-op game while another player
+    // is in play (`crate::coop_hold`): the bodies step, the player stands (no movement is
+    // asked for in a menu, `read_input`).
+    if !crate::coop_hold::world_goes_on(*state.get(), hold.as_deref().copied().unwrap_or_default()) {
         // No time reaches the stepper while not playing, so nothing steps; its remainder is
         // kept, and with it the share of a step everything is drawn at (`draw_alpha`), so
         // nothing drawn between steps shifts when a menu opens or closes. (Zeroed, it drew
@@ -1634,7 +1748,7 @@ fn step(
         for _ in 0..n {
             let _tick = info_span!("phys::tick").entered();
             let began = meter.now();
-            let listed = step_npcs_alone(&mut p.world, &mut p.npcs, &p.actor_block_radii, body, blocks.as_deref_mut(), falls.as_deref_mut(), &mut fell);
+            let listed = step_npcs_alone(&mut p.world, &mut p.npcs, &p.actor_block_radii, body, blocks.as_deref_mut(), falls.as_deref_mut(), &mut fell, &mut scratch, &mut jump_events);
             p.world.step();
             meter.tick(began, p.npcs.len(), listed);
         }
@@ -1676,7 +1790,7 @@ fn step(
             // Not falling: no fall, landing or fall damage while it flies.
             c.grounded = true;
             c.ground_gap = Some(0.0);
-            let listed = step_npcs_alone(&mut p.world, &mut p.npcs, &p.actor_block_radii, None, blocks.as_deref_mut(), falls.as_deref_mut(), &mut fell);
+            let listed = step_npcs_alone(&mut p.world, &mut p.npcs, &p.actor_block_radii, None, blocks.as_deref_mut(), falls.as_deref_mut(), &mut fell, &mut scratch, &mut jump_events);
             p.world.step();
             meter.tick(began, p.npcs.len(), listed);
         }
@@ -1713,7 +1827,9 @@ fn step(
     let p = &mut *phys;
     let dt = p.world.params.dt;
     let n = p.stepper.advance(&p.world.params, time.delta_secs());
-    sync_sneak_heights(p, &mut intent, control.as_deref_mut());
+    // A menu has no stance to ask for: the player's body keeps the height it had; the
+    // others' bodies still follow theirs.
+    sync_sneak_heights(p, &mut intent, control.as_deref_mut(), *state.get() == PlayState::Playing);
     let c = p.player.as_mut().expect("placed");
     inertia.check_game_placed(player.placed);
     inertia.check_placed(c.feet);
@@ -1754,9 +1870,9 @@ fn step(
             *stroke_time = 0.0;
             // Crippled legs slow the player (combat C8) [design].
             let k = limbs.as_deref().map_or(1.0, crate::combat::PlayerLimbs::speed_mult);
-            // Running with a two-handed weapon drawn is slower (`RunPace`): on the run's speed
-            // only (below, with the gait).
-            let run_pace = pace.as_deref().map_or(1.0, |p| p.0);
+            // What the weapon out keeps of the speed, by direction (`WeaponPace`; in
+            // `velocity_with`, below).
+            let weapon_pace = pace.as_deref().copied().unwrap_or_default();
             // The Modify Run Speed perks (Travel Light, Tunnel Runner, Implant M-5 …).
             let k = k * perk_pace.as_deref().map_or(1.0, |p| p.0);
             // Slower while reloading, when the setting is on (`crate::combat::reload_pace`).
@@ -1783,16 +1899,14 @@ fn step(
                 _ => k,
             };
             let move_speeds = effective_speeds(*speeds, toddler.as_deref().copied().unwrap_or_default());
-            let [x, y] = velocity(&intent, player.heading, move_speeds);
-            let gait = if intent.walk { k } else { k * run_pace };
-            let key = [x * gait, y * gait];
+            let [x, y] = velocity_with(&intent, move_heading, move_speeds, weapon_pace);
+            let key = [x * k, y * k];
             // Sprint: from the gait's velocity to a multiple of the run's, all of the paces
             // above with it, by its eased share, walking or running (`crate::sprint`).
             let sprint = sprinting.0.as_deref().zip(sprinting.1.as_deref()).map_or((0.0, 1.0), |(s, t)| (s.sprint_share, t.speed));
             let key = if sprint.0 > 0.0 {
-                let [rx, ry] = velocity(&MoveIntent { walk: false, ..*intent }, player.heading, move_speeds);
-                let run = k * run_pace;
-                crate::sprint::sprint_velocity(key, [rx * run, ry * run], sprint.0, sprint.1)
+                let [rx, ry] = velocity_with(&MoveIntent { walk: false, ..*intent }, move_heading, move_speeds, weapon_pace);
+                crate::sprint::sprint_velocity(key, [rx * k, ry * k], sprint.0, sprint.1)
             } else {
                 key
             };
@@ -1825,14 +1939,15 @@ fn step(
         let blocks_span = info_span!("phys::blocks").entered();
         let mut listed = None;
         let mut go = [vx, vy];
-        let mut walking: Vec<[f32; 2]> = p.npcs.values().map(|b| b.velocity).collect();
+        scratch.reset(&p.npcs);
+        let MoveScratch { walking, pushes } = &mut *scratch;
         let mut pushed = [0.0f32; 2];
         c.passes_characters = blocks.is_some();
         for n in p.npcs.values_mut() {
             n.ch.passes_characters = blocks.is_some();
         }
         if let Some(b) = blocks.as_deref_mut() {
-            use crate::blocking::{clip, Block, Push, PLAYER};
+            use crate::blocking::{clip, Block, PLAYER};
             b.player_held = (b.player_held - dt).max(0.0);
             let standing = go == [0.0, 0.0] && c.grounded && !c.swimming && b.player_held <= dt * 0.5;
             let placed = b.list.len();
@@ -1842,7 +1957,6 @@ fn step(
             listed = Some(all.len());
             // First the walking actors: what they push is their owner's to move, but for
             // the player, which their pushes move in this step.
-            let mut pushes: Vec<Push> = Vec::new();
             let mut stopped = false;
             for (v, n) in walking.iter_mut().zip(p.npcs.values()) {
                 let asked = *v;
@@ -1850,7 +1964,7 @@ fn step(
                 *v = if b.carried.contains(&n.ch.id) {
                     crate::blocking::clip_pushing_nobody(n.ch.id, asked, n.ch.feet, radius, n.ch.params.height, dt, &mut all)
                 } else {
-                    clip(n.ch.id, asked, n.ch.feet, radius, n.ch.params.height, dt, &mut all, &mut pushes)
+                    clip(n.ch.id, asked, n.ch.feet, radius, n.ch.params.height, dt, &mut all, pushes)
                 };
                 stopped |= *v != asked;
             }
@@ -1861,7 +1975,7 @@ fn step(
             pushes.retain(|p| p.actor != PLAYER);
             b.steps_pushing[1] += u64::from(!pushes.is_empty());
             b.steps_pushing[2] += u64::from(pushed != [0.0, 0.0]);
-            b.pushes.extend(pushes);
+            b.pushes.append(pushes);
             go = [go[0] + pushed[0] / dt, go[1] + pushed[1] / dt];
             let (asked, before) = (go, b.pushes.len());
             go = clip(PLAYER, go, c.feet, c.params.radius, c.params.height, dt, &mut all, &mut b.pushes);
@@ -1886,6 +2000,7 @@ fn step(
             c.params.jump_height = base.jump_height * t.crippled_leg_jump.powi(legs) * speed * agility;
         }
         let s = p.world.move_character(c, CharacterInput { velocity: go, jump: intent.jump && i == 0, vertical: vz, view });
+        jump_events.record(FormId::PLAYER_REF, &s);
         if inertia.ground() {
             // A landing lands into the inertia, not the game's landing speed profile; a
             // hard one takes speed out of it (Landing weight).
@@ -1913,8 +2028,8 @@ fn step(
         if let Some(f) = falls.as_deref_mut() {
             f.note_player(c.id);
         }
-        if let Some(height) = falls.as_deref_mut().and_then(|f| f.step(c.id, p.prev_feet[2], &s)) {
-            fell.write(crate::falls::Fell { actor: FormId::PLAYER_REF, height, feet: s.feet });
+        if let Some((height, air_time)) = falls.as_deref_mut().and_then(|f| f.step(c.id, p.prev_feet[2], &s, dt)) {
+            fell.write(crate::falls::Fell { actor: FormId::PLAYER_REF, height, air_time, feet: s.feet });
         }
         // Pushed and held by something: the actors walk round the player for a while.
         let want = pushed[0].hypot(pushed[1]);
@@ -1925,7 +2040,7 @@ fn step(
             }
         }
         drop(move_span);
-        move_npcs(&mut p.world, &mut p.npcs, walking, falls.as_deref_mut(), &mut fell, dt);
+        move_npcs(&mut p.world, &mut p.npcs, walking, falls.as_deref_mut(), &mut fell, dt, &mut jump_events);
         {
             let _span = info_span!("phys::world_step").entered();
             p.world.step();
@@ -1963,15 +2078,16 @@ fn step(
 fn move_npcs(
     world: &mut fnv_phys::PhysWorld,
     npcs: &mut std::collections::BTreeMap<u32, crate::phys::NpcBody>,
-    walking: Vec<[f32; 2]>,
+    walking: &[[f32; 2]],
     mut falls: Option<&mut crate::falls::Falls>,
     fell: &mut MessageWriter<crate::falls::Fell>,
     dt: f32,
+    jump_events: &mut jump_event::JumpEvents,
 ) {
     let plan_span = info_span!("phys::npc_plan").entered();
     world.update_queries_for(fnv_phys::QueryConsumer::Npc);
     let reader = &*world;
-    let mut moving: Vec<(u32, &mut crate::phys::NpcBody, [f32; 2])> = npcs.iter_mut().zip(walking).map(|((&id, b), v)| (id, b, v)).collect();
+    let mut moving: Vec<(u32, &mut crate::phys::NpcBody, [f32; 2])> = npcs.iter_mut().zip(walking).map(|((&id, b), &v)| (id, b, v)).collect();
     let plan = |b: &mut crate::phys::NpcBody, v: [f32; 2]| {
         b.prev_feet = b.ch.feet;
         let was_footing = crate::phys::step_lift::footing(&b.ch);
@@ -1981,16 +2097,20 @@ fn move_npcs(
     let plans: Vec<_> = if moving.len() < PARALLEL_MOVES {
         moving.iter_mut().map(|(_, b, v)| plan(b, *v)).collect()
     } else {
-        moving.par_chunk_map_mut(ComputeTaskPool::get(), MOVE_CHUNK, |_, chunk| chunk.iter_mut().map(|(_, b, v)| plan(b, *v)).collect::<Vec<_>>()).into_iter().flatten().collect()
+        moving.par_chunk_map_mut(ComputeTaskPool::get(), 1, |_, chunk| {
+            let (_, body, velocity) = &mut chunk[0];
+            plan(body, *velocity)
+        })
     };
     drop(plan_span);
     let _apply = info_span!("phys::npc_apply").entered();
     for ((id, b, _), (was_footing, s, push)) in moving.into_iter().zip(plans) {
         world.apply_move(&b.ch, push);
+        jump_events.record(FormId(id), &s);
         let (f, from) = (b.ch.feet, b.prev_feet);
         b.lift.step(f[2] - from[2], (f[0] - from[0]).hypot(f[1] - from[1]), was_footing && crate::phys::step_lift::footing(&b.ch), dt);
-        if let Some(height) = falls.as_deref_mut().and_then(|f| f.step(id, b.prev_feet[2], &s)) {
-            fell.write(crate::falls::Fell { actor: FormId(id), height, feet: s.feet });
+        if let Some((height, air_time)) = falls.as_deref_mut().and_then(|f| f.step(id, b.prev_feet[2], &s, dt)) {
+            fell.write(crate::falls::Fell { actor: FormId(id), height, air_time, feet: s.feet });
         }
     }
 }
@@ -2012,11 +2132,14 @@ fn step_npcs_alone(
     blocks: Option<&mut crate::blocking::ActorBlocks>,
     falls: Option<&mut crate::falls::Falls>,
     fell: &mut MessageWriter<crate::falls::Fell>,
+    scratch: &mut MoveScratch,
+    jump_events: &mut jump_event::JumpEvents,
 ) -> Option<usize> {
-    use crate::blocking::{clip, Block, Push, PLAYER};
+    use crate::blocking::{clip, Block, PLAYER};
     let dt = world.params.dt;
     let mut listed = None;
-    let mut walking: Vec<[f32; 2]> = npcs.values().map(|b| b.velocity).collect();
+    scratch.reset(npcs);
+    let MoveScratch { walking, pushes } = scratch;
     for n in npcs.values_mut() {
         n.ch.passes_characters = blocks.is_some();
     }
@@ -2028,7 +2151,6 @@ fn step_npcs_alone(
             all.push(Block::character(PLAYER, feet, radius, height, false));
         }
         listed = Some(all.len());
-        let mut pushes: Vec<Push> = Vec::new();
         let mut stopped = false;
         for (v, n) in walking.iter_mut().zip(npcs.values()) {
             let asked = *v;
@@ -2036,18 +2158,18 @@ fn step_npcs_alone(
             *v = if b.carried.contains(&n.ch.id) {
                 crate::blocking::clip_pushing_nobody(n.ch.id, asked, n.ch.feet, radius, n.ch.params.height, dt, &mut all)
             } else {
-                clip(n.ch.id, asked, n.ch.feet, radius, n.ch.params.height, dt, &mut all, &mut pushes)
+                clip(n.ch.id, asked, n.ch.feet, radius, n.ch.params.height, dt, &mut all, pushes)
             };
             stopped |= *v != asked;
         }
         b.steps_actor_blocked += u64::from(stopped);
         pushes.retain(|p| p.actor != PLAYER);
         b.steps_pushing[1] += u64::from(!pushes.is_empty());
-        b.pushes.extend(pushes);
+        b.pushes.append(pushes);
         all.truncate(placed);
         b.list = all;
     }
-    move_npcs(world, npcs, walking, falls, fell, dt);
+    move_npcs(world, npcs, walking, falls, fell, dt, jump_events);
     listed
 }
 
@@ -2139,6 +2261,107 @@ mod tests {
     use super::*;
     include!("player/main_input_union_tests.rs");
     use std::f32::consts::{FRAC_PI_2, PI};
+
+    #[test]
+    fn npc_plan_results_match_an_ordered_serial_snapshot() {
+        use bevy::ecs::message::Messages;
+
+        fn fixture(n: usize) -> crate::phys::PhysState {
+            let mut phys = crate::phys::PhysState::default();
+            phys.world = fnv_phys::PhysWorld::new(fnv_phys::PhysParams { dt: 1.0 / 60.0, ..Default::default() });
+            let side = fnv_world::land::SIDE;
+            phys.world.add_terrain((0, 0), &vec![0.0; side * side]);
+            for i in (0..n as u32).rev() {
+                let id = 0x8000 + i;
+                let mut ch = phys.world.add_character(
+                    id, fnv_phys::CharacterParams::default(),
+                    [256.0 + i as f32 * 96.0, 256.0, 220.0 + i as f32 * 5.0],
+                );
+                ch.hold_when_idle_static = i % 2 == 0;
+                phys.npcs.insert(id, crate::phys::NpcBody {
+                    prev_feet: ch.feet, standing_height: ch.params.height, ch,
+                    velocity: [0.0; 2], jump: false, sink: 0.0, lift: Default::default(), sneak_crouch: false,
+                });
+            }
+            phys.world.step();
+            phys
+        }
+
+        fn velocity(i: usize, frame: usize) -> [f32; 2] {
+            if (48..75).contains(&frame) || i.is_multiple_of(2) {
+                [0.0; 2]
+            } else {
+                [i as f32 * 15.0, -20.0 - i as f32 * 10.0]
+            }
+        }
+
+        ComputeTaskPool::get_or_init(bevy::tasks::TaskPool::new);
+        for n in [0, 1, 2, 6, 12] {
+            let mut oracle = fixture(n);
+            let dt = oracle.world.params.dt;
+            let mut oracle_falls = crate::falls::Falls::default();
+            let mut app = App::new();
+            app.insert_resource(fixture(n)).init_resource::<crate::falls::Falls>().add_message::<crate::falls::Fell>().add_message::<jump_event::JumpStarted>();
+            let movement = app.world_mut().register_system(move |
+                mut phys: ResMut<crate::phys::PhysState>, mut falls: ResMut<crate::falls::Falls>,
+                mut fell: MessageWriter<crate::falls::Fell>, mut jump_events: jump_event::JumpEvents,
+                mut frame: Local<usize>, mut scratch: Local<MoveScratch>,
+            | {
+                let crate::phys::PhysState { world, npcs, .. } = &mut *phys;
+                for (i, body) in npcs.values_mut().enumerate() {
+                    body.jump = *frame == 75 && i.is_multiple_of(2);
+                    body.velocity = velocity(i, *frame);
+                }
+                scratch.reset(npcs);
+                move_npcs(world, npcs, &scratch.walking, Some(&mut falls), &mut fell, dt, &mut jump_events);
+                world.step();
+                *frame += 1;
+            });
+
+            let mut fall_count = 0;
+            for frame in 0..120 {
+                oracle.world.update_queries_for(fnv_phys::QueryConsumer::Npc);
+                let expected: Vec<_> = oracle.npcs.values_mut().enumerate().map(|(i, body)| {
+                    body.prev_feet = body.ch.feet;
+                    let footing = crate::phys::step_lift::footing(&body.ch);
+                    let (step, push) = oracle.world.plan_move(&mut body.ch, CharacterInput {
+                        velocity: velocity(i, frame), jump: frame == 75 && i.is_multiple_of(2), ..Default::default()
+                    });
+                    (footing, step, push)
+                }).collect();
+                let mut expected_falls = Vec::new();
+                for ((&id, body), (footing, step, push)) in oracle.npcs.iter_mut().zip(expected) {
+                    oracle.world.apply_move(&body.ch, push);
+                    let (to, from) = (body.ch.feet, body.prev_feet);
+                    body.lift.step(to[2] - from[2], (to[0] - from[0]).hypot(to[1] - from[1]),
+                        footing && crate::phys::step_lift::footing(&body.ch), dt);
+                    if let Some((height, _)) = oracle_falls.step(id, from[2], &step, dt) {
+                        expected_falls.push((FormId(id), height, step.feet));
+                    }
+                }
+                oracle.world.step();
+
+                app.world_mut().run_system(movement).unwrap();
+                let actual_falls: Vec<_> = app.world_mut().resource_mut::<Messages<crate::falls::Fell>>()
+                    .drain().map(|e| (e.actor, e.height, e.feet)).collect();
+                assert_eq!(actual_falls, expected_falls);
+                fall_count += actual_falls.len();
+                let actual = app.world().resource::<crate::phys::PhysState>();
+                for (&id, body) in &oracle.npcs {
+                    let result = &actual.npcs[&id];
+                    assert_eq!(result.ch.feet, body.ch.feet, "{id:#x}, frame {frame}");
+                    assert_eq!(result.ch.grounded, body.ch.grounded);
+                    assert_eq!(result.ch.velocity, body.ch.velocity);
+                    assert_eq!(result.ch.vertical_speed, body.ch.vertical_speed);
+                    assert_eq!(result.ch.held_steps, body.ch.held_steps);
+                    assert_eq!(result.prev_feet, body.prev_feet);
+                    assert_eq!(result.jump, body.jump);
+                    assert_eq!(result.lift, body.lift);
+                }
+            }
+            assert!(n == 0 || fall_count >= n);
+        }
+    }
 
     fn gyro_look_app() -> App {
         let mut app = App::new();
@@ -2271,6 +2494,7 @@ mod tests {
                 .init_resource::<crate::inertia::MovementInertia>()
                 .add_message::<crate::rumble::Landed>()
                 .add_message::<crate::falls::Fell>()
+                .add_message::<jump_event::JumpStarted>()
                 .add_systems(Update, step);
             let dt = app.world().resource::<PhysState>().world.params.dt;
             app.world_mut().resource_mut::<PhysState>().stepper.accumulated = f64::from(dt) * 0.4;
@@ -2377,19 +2601,52 @@ mod tests {
     #[test]
     fn strafing_is_to_the_right_of_the_view() {
         let right = MoveIntent { right: 1.0, ..default() };
+        let side = 308.0 * SIDE_SPEED_FRACTION;
         // Facing north, right is east; facing east, right is south.
-        assert!(close(velocity(&right, 0.0, SPEEDS), [308.0, 0.0]));
-        assert!(close(velocity(&right, FRAC_PI_2, SPEEDS), [0.0, -308.0]));
+        assert!(close(velocity(&right, 0.0, SPEEDS), [side, 0.0]));
+        assert!(close(velocity(&right, FRAC_PI_2, SPEEDS), [0.0, -side]));
         let left = MoveIntent { right: -1.0, ..default() };
-        assert!(close(velocity(&left, 0.0, SPEEDS), [-308.0, 0.0]));
+        assert!(close(velocity(&left, 0.0, SPEEDS), [-side, 0.0]));
     }
 
     #[test]
     fn diagonals_are_not_faster_and_nothing_is_still() {
         let d = MoveIntent { forward: 1.0, right: 1.0, ..default() };
         let v = velocity(&d, 0.3, SPEEDS);
-        assert!((v[0].hypot(v[1]) - 308.0).abs() < 1e-3);
+        // Halfway between forward (308) and sideways (308 × SIDE_SPEED_FRACTION).
+        assert!((v[0].hypot(v[1]) - 308.0 * (1.0 + SIDE_SPEED_FRACTION) / 2.0).abs() < 1e-3);
         assert_eq!(velocity(&MoveIntent::default(), 1.0, SPEEDS), [0.0, 0.0]);
+    }
+
+    #[test]
+    fn a_weapon_out_moves_at_the_originals_speeds() {
+        // #5027: the original's speeds (physics.md §6.3) over its 85.0 with nothing out, on
+        // our 86.8 (`MoveSpeeds::OBSERVED`).
+        let speed = |forward: f32, right: f32, walk: bool, pace: WeaponPace| {
+            let v = velocity_with(&MoveIntent { forward, right, walk, ..default() }, 0.0, MoveSpeeds::OBSERVED, pace);
+            v[0].hypot(v[1])
+        };
+        let ours = |original: f32| original / 85.0 * 86.8;
+        let pistol = WeaponPace { walk: 1.0 / 1.1, run: 1.0 / 1.1, back_walk: weapon_back_share("1hp"), back_run: WEAPON_BACK_RUN_SHARE };
+        let fists = WeaponPace { back_walk: weapon_back_share("h2h"), ..pistol };
+        let rifle = WeaponPace { walk: 0.9 / 1.1, run: 0.9 / 1.1, back_walk: weapon_back_share("2hr"), back_run: WEAPON_BACK_RUN_SHARE };
+        assert!((speed(1.0, 0.0, true, pistol) - 86.8 / 1.1).abs() < 0.01);
+        assert!((speed(1.0, 0.0, false, pistol) - 344.0 / 1.1).abs() < 0.01);
+        assert!((speed(-1.0, 0.0, true, pistol) - ours(83.1)).abs() < 0.01);
+        assert!((speed(-1.0, 0.0, true, fists) - ours(88.6)).abs() < 0.01);
+        assert!((speed(-1.0, 0.0, true, rifle) - ours(74.9)).abs() < 0.01);
+        assert!((speed(1.0, 0.0, false, rifle) - 344.0 * 0.9 / 1.1).abs() < 0.01);
+        // Sideways, whatever is out: the original's 61.2 with nothing out.
+        assert!((speed(0.0, 1.0, true, pistol) - ours(61.2)).abs() < 0.01);
+        assert!((speed(0.0, -1.0, true, WeaponPace::HOLSTERED) - ours(61.2)).abs() < 0.01);
+        // Running back with a weapon out: the running clips' ratio.
+        assert!((speed(-1.0, 0.0, false, pistol) - 344.0 / 1.1 * WEAPON_BACK_RUN_SHARE).abs() < 0.01);
+        // A diagonal is between its two directions.
+        let diagonal = speed(1.0, 1.0, true, pistol);
+        assert!(diagonal < speed(1.0, 0.0, true, pistol) && diagonal > speed(0.0, 1.0, true, pistol));
+        // Nothing out keeps the speeds of before.
+        assert!((speed(1.0, 0.0, false, WeaponPace::HOLSTERED) - 344.0).abs() < 0.01);
+        assert!((speed(-1.0, 0.0, false, WeaponPace::HOLSTERED) - 272.8).abs() < 0.01);
     }
 
     #[test]
@@ -2671,13 +2928,13 @@ mod tests {
 
         // 1. Default off (vanilla unchanged): sneaking does not shrink player or companion collider.
         assert!(!phys.sneak_bounding_box_fix, "must default to off");
-        sync_sneak_heights(&mut phys, &mut intent, Some(&mut control));
+        sync_sneak_heights(&mut phys, &mut intent, Some(&mut control), true);
         assert!((phys.player.as_ref().unwrap().params.height - fnv_phys::character::HEIGHT).abs() < 1e-3);
         assert!((phys.npcs[&companion_id].ch.params.height - companion_standing).abs() < 1e-3);
 
         // 2. Enabled: crouching in open space shrinks both player and crouching human companion.
         phys.sneak_bounding_box_fix = true;
-        sync_sneak_heights(&mut phys, &mut intent, Some(&mut control));
+        sync_sneak_heights(&mut phys, &mut intent, Some(&mut control), true);
         assert!((phys.player.as_ref().unwrap().params.height - crouched).abs() < 1e-3);
         assert!((phys.npcs[&companion_id].ch.params.height - companion_standing * fnv_phys::character::CROUCH_HEIGHT_SCALE).abs() < 1e-3);
 
@@ -2689,7 +2946,7 @@ mod tests {
         phys.world.step();
         intent.sneak = false;
         control.sneak = false;
-        sync_sneak_heights(&mut phys, &mut intent, Some(&mut control));
+        sync_sneak_heights(&mut phys, &mut intent, Some(&mut control), true);
         assert!((phys.player.as_ref().unwrap().params.height - crouched).abs() < 1e-3);
         assert!(intent.sneak, "blocked stand-up must keep MoveIntent::sneak active");
         assert!(control.sneak, "blocked stand-up must keep PlayerControl::sneak active");
@@ -2701,7 +2958,7 @@ mod tests {
         phys.world.step();
         intent.sneak = false;
         control.sneak = false;
-        sync_sneak_heights(&mut phys, &mut intent, Some(&mut control));
+        sync_sneak_heights(&mut phys, &mut intent, Some(&mut control), true);
         assert!((phys.player.as_ref().unwrap().params.height - fnv_phys::character::HEIGHT).abs() < 1e-3);
         assert!(!intent.sneak, "clear headroom allows standing up");
         assert!(!control.sneak, "clear headroom clears PlayerControl::sneak");

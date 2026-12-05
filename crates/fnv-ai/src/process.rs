@@ -76,7 +76,7 @@
 //! spread over the interval (each starts with a share of it owed, by its FormID), so a
 //! crowd leaving the loaded area is not updated in one frame.
 
-use crate::carry::{Activity, Ai, Mover};
+use crate::carry::{Activity, Ai, Mover, StepMode};
 use crate::social::Chat;
 use fnv_game::game::Game;
 use fnv_nav::{NavGraph, Space};
@@ -197,11 +197,14 @@ impl Ai {
 
     /// The process level of `actor` (an actor the AI does not look after is high).
     pub fn level(&self, actor: FormId) -> ProcessLevel {
-        match (self.is_high(actor), self.far.contains(&actor), self.coming.contains(&actor)) {
-            (true, _, _) => ProcessLevel::High,
-            (false, _, true) => ProcessLevel::Coming,
-            (false, false, false) => ProcessLevel::MidHigh,
-            (false, true, false) => ProcessLevel::Low,
+        if self.is_high(actor) {
+            ProcessLevel::High
+        } else if self.coming.contains(&actor) {
+            ProcessLevel::Coming
+        } else if self.far.contains(&actor) {
+            ProcessLevel::Low
+        } else {
+            ProcessLevel::MidHigh
         }
     }
 
@@ -210,10 +213,12 @@ impl Ai {
     /// coordinator 2026-10-12: teleports (fast travel, MoveTo) can leave a follower
     /// beyond the cell buffer while its leader is near: Cheyenne after Sunny Smiles].
     fn with_leader(&self, actor: FormId, level: ProcessLevel) -> ProcessLevel {
-        let Some(leader) = self.leader_of(actor) else { return level };
-        match (level, self.level(leader)) {
-            (ProcessLevel::Low, ProcessLevel::High | ProcessLevel::MidHigh | ProcessLevel::Coming) => ProcessLevel::MidHigh,
-            _ => level,
+        if level == ProcessLevel::Low
+            && self.leader_of(actor).is_some_and(|leader| self.level(leader) != ProcessLevel::Low)
+        {
+            ProcessLevel::MidHigh
+        } else {
+            level
         }
     }
 
@@ -246,11 +251,22 @@ impl Ai {
     /// interval it is owed.
     pub fn set_level(&mut self, game: &Game, actor: FormId, level: ProcessLevel) -> bool {
         let level = self.with_leader(actor, level);
-        if !self.agents.contains_key(&actor) || level == self.level(actor) {
+        if !self.agents.contains_key(&actor) {
             return false;
         }
-        self.set_high(game, actor, level == ProcessLevel::High);
-        let was_far = self.far.contains(&actor);
+        let current = self.level(actor);
+        if level == current {
+            return false;
+        }
+        let high = level == ProcessLevel::High;
+        if high != (current == ProcessLevel::High) {
+            self.change_high(game, actor, high);
+        }
+        let was_far = match current {
+            ProcessLevel::Low => !high,
+            ProcessLevel::MidHigh => false,
+            _ => self.far.contains(&actor),
+        };
         if level == ProcessLevel::Coming {
             self.coming.insert(actor);
             self.process_stats.coming += 1;
@@ -286,12 +302,17 @@ impl Ai {
         if !self.agents.contains_key(&actor) || high == self.is_high(actor) {
             return false;
         }
+        self.change_high(game, actor, high);
+        true
+    }
+
+    fn change_high(&mut self, game: &Game, actor: FormId, high: bool) {
         if high {
             self.low.remove(&actor);
             self.far.remove(&actor);
             self.coming.remove(&actor);
             self.process_stats.came_back += 1;
-            return true;
+            return;
         }
         // Spread over the interval [design]: a share of it is owed already. "No Low Level
         // Processing": no update at all.
@@ -301,7 +322,6 @@ impl Ai {
         self.low.insert(actor, owed);
         self.process_stats.left += 1;
         self.leave_loaded_area(actor);
-        true
     }
 
     /// What needs the loaded area ends: a random conversation (the partner, or the
@@ -401,7 +421,7 @@ impl Ai {
                 a.walker.speed = kept.min(walk);
                 (kept, a.walker.speed)
             });
-            self.step_actor(game, nav, actor, step, &mut Low, true);
+            self.step_actor(game, nav, actor, step, &mut Low, StepMode::Quiet);
             self.process_stats.low_steps += 1;
             left -= step;
             let Some(a) = self.agents.get_mut(&actor) else { break };
@@ -433,4 +453,43 @@ impl Ai {
             }
         }
     }
+}
+/// Multiplicative hashing spreads neighboring reference IDs without consuming RNG.
+fn process_phase(actor: FormId) -> f32 {
+    (actor.0.wrapping_mul(0x9E37_79B9) >> 8) as f32 / (1u32 << 24) as f32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_sized_handover_spreads_the_first_update_over_the_window() {
+        let mut per_second = [0; 18];
+        for raw in 0x06020000..0x06020000 + 230 {
+            let share = process_phase(FormId(raw));
+            assert!((0.0..1.0).contains(&share));
+            let delay = LOW_PROCESS_SECONDS * (1.0 - share);
+            per_second[(delay.ceil() as usize).saturating_sub(1)] += 1;
+        }
+        assert_eq!(per_second.iter().sum::<usize>(), 230);
+        assert!(per_second.into_iter().all(|count| (10..=16).contains(&count)));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn process_level_checks_high_before_coming_and_coming_before_far() {
+    let mut ai = Ai::new(crate::carry::AiConfig::default());
+    let actor = FormId(24);
+    ai.far.insert(actor);
+    ai.coming.insert(actor);
+    assert_eq!(ai.level(actor), ProcessLevel::High);
+
+    ai.low.insert(actor, Some(3.0));
+    assert_eq!(ai.level(actor), ProcessLevel::Coming);
+    ai.coming.remove(&actor);
+    assert_eq!(ai.level(actor), ProcessLevel::Low);
+    ai.far.remove(&actor);
+    assert_eq!(ai.level(actor), ProcessLevel::MidHigh);
 }

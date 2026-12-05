@@ -7,6 +7,8 @@ default [design: owner 2026-11-15]. This note lists where every Tweaks row goes,
 #1892, so its rows fall into place when it lands (`resolve_layout` skips a key that is not
 registered).
 
+The Android performance presets are under [Mobile > Mobile performance](android-performance.md).
+
 **Source**: the 560 rows #1892 registers (`tweak-<key>`) at its head 25bc53a28
 [documented: `engine/nvf-play/src/tweaks.rs`, `TweaksPlugin::build`, its `switch!`,
 `weightless!`, `part!`, `amount!`, `sound_list!` and plain `Setting` rows]; the labels are
@@ -62,6 +64,9 @@ with the row they belong to:
 
 Group (rows) › category (rows): row labels in the page's order.
 
+Streaming Pacing is in Graphics › Detail and Distance (21 rows), after Blend
+Meshes into Ground. The switch defaults to Off and has no required parent.
+
 ### Gameplay (198)
 
 - **Character and Experience** (19): Perks per Level; Free Wild Wasteland; Frenzied Kills Earn Experience; No Skill Tags; Own Skill Points Rule; ↳ Skill Points: Base; ↳ Skill Points: per Intelligence; Skills Capped by S.P.E.C.I.A.L.; ↳ Skill Cap Spares Tagged Skills; ↳ Skill Cap Base; ↳ Skill Cap Most; ↳ Skill Cap per Attribute Point; ↳ Skill Cap per Luck Point; Experience Earned; Experience for Keys; Experience for Passwords; Kill XP by Level; Level Cap; S.P.E.C.I.A.L. Points
@@ -107,9 +112,9 @@ Group (rows) › category (rows): row labels in the page's order.
 - **Prompts and Subtitles** (6): Hide Unknown Names; Mark Unvisited Doors; Show Use Password; Subtitles Name the Speaker; Water Sources Show H2O; Subtitle Distance
 - **Other** (3): Date Format; Facial Hair for Women; No Hotkey Wheel
 
-### Menus (100)
+### Menus (101)
 
-- **Pip-Boy Items** (13): Clicking the Tab Sorts; Compare Armor; Compare Weapons; Mark Other Ammo; No Figures for Quest Items; No Right-Click Drop; One Item's Figures; Q Drops Items; Remember Item List Places; Rounds per Shot; Show Weapon Poison Effects; Skill Book Effects; Usable Ammo First
+- **Pip-Boy Items** (14): Clicking the Tab Sorts; Compare Armor; Compare Weapons; Mark Other Ammo; No Figures for Quest Items; No Right-Click Drop; One Item's Figures; Q Drops Items; Remember Item List Places; Rounds per Shot; Show Weapon Poison Effects; Skill Book Effects; Usable Ammo First; Virtualize long menu lists
 - **Pip-Boy Stats and Data** (15): 12-Hour Pip-Boy Clock; Detailed Stats; Effect Time Left; Experience as a Percentage; Hide an Empty Reputation List; Hide Finished Quests; Hide Read Notes; Mark Notes Unread; Mark Repeating Challenges; No Show Location; Notes of Every Quest; Quest Text Over the Pip-Boy; Show Fame and Infamy; Sorted Statistics; Tag Skills in Bold
 - **Maps** (15): Companions in the Locations' Font; Companions Near You on the Map; Exterior and Interior Door Icons; Knocked-Out Companions on the Map; Local Map Shows Reset Areas; Map Marker Distance; Map Recentre Key; Map Remembers Its Place; Map Zooms at the Pointer; New Places Red on the Map; No Place Marker Question; ↳ No Question: Remove When On It; ↳ No Question: Shift Removes; No Reputation on Map Markers; Quiet Undiscovered Markers
 - **Containers and Barter** (20): Barter Shows Caps After; Barter Total Past the Merchant's Caps; Containers Show Equipped Ammo; Hide Hotkeyed Items in Barter; Hide Hotkeyed Items in Containers; Hide Worn Items in Barter; Hide Worn Items in Containers; Matching Categories; ↳ Matching Categories: Keep Empty; Quantity Box Shows the Price; Quantity Box Shows the Weight; Quantity Menu: Companion Carry Cap; Quiet Category Titles; Reverse Category Wheel; Right Click for the Previous Category; Store All; Take All Confirmation; ↳ Take All Confirmation: From This Many; Take All Stays Open; Weight Warning

@@ -12,6 +12,12 @@
 //! [`dialogue_look`] turns the player's view to the actor they talk to.
 
 pub mod after_combat;
+pub mod mem_status;
+pub mod armwrestle;
+pub mod armwrestle_coop;
+pub mod drink_coop;
+pub mod drink_contest;
+pub mod drink_world;
 pub mod game_files;
 pub mod activate;
 pub mod visual_root_cache;
@@ -40,11 +46,20 @@ pub mod container_anim;
 pub mod control;
 pub mod controller_aim;
 pub mod coop_downed;
+pub mod coop_hold;
 pub mod coop_mates;
 pub mod coop_subtitles;
 pub mod coop_social;
+pub mod coop_audio;
 pub mod coop_tables;
+pub mod darts_foes;
+pub mod match_lobby;
+pub mod minigames;
+pub mod pool;
+pub mod stake;
+pub mod table_spots;
 pub mod coop_talk;
+pub mod extra_games;
 pub mod coop_progress;
 pub mod corner_messages;
 pub mod crafting;
@@ -141,6 +156,8 @@ pub mod pad;
 pub mod full_screen_key;
 pub mod pause;
 pub mod vector_font;
+pub mod vector_hud;
+pub mod vector_menu;
 pub mod graphics_resume;
 pub mod phys;
 pub mod phys_load;
@@ -428,24 +445,36 @@ pub struct OpenContainer {
 /// happened now. Visuals and collision follow it all the same; what reads a change as a
 /// deed of this moment (`crate::crime`, `crate::world_sounds`) must not.
 ///
-/// `taker`: an actor other than the player that picked the reference up (a script's
-/// `ref.Activate actor`, #3918), when known; such a pick-up is not the player's theft.
+/// `taker`: the actor that successfully picked up the reference, when known.
+/// A scripted `ref.Activate actor` can credit an NPC (#3918).
+///
+/// `bought`: the player bought the reference from its owner (a merchant's owned loose
+/// item, `crate::menu::model`'s trade, #5913): gone into the player's inventory, paid
+/// for, so not theft.
 #[derive(Message, Clone, Copy, Debug)]
 pub struct RefChanged {
     pub form_id: u32,
     pub restored: bool,
     pub taker: Option<u32>,
+    pub bought: bool,
+    /// The item and count from the committed pickup outcome, when available.
+    pub transfer: Option<(fnv_sim::FormId, i32)>,
 }
 
 impl RefChanged {
     /// A change happening now.
     pub fn new(form_id: u32) -> RefChanged {
-        RefChanged { form_id, restored: false, taker: None }
+        RefChanged { form_id, restored: false, taker: None, bought: false, transfer: None }
+    }
+
+    /// A successful transfer of a loose reference into an actor's inventory.
+    pub fn picked_up(form_id: u32, taker: u32) -> RefChanged {
+        RefChanged { taker: Some(taker), ..Self::new(form_id) }
     }
 
     /// A load's change: the reference as the save has it.
     pub fn restored(form_id: u32) -> RefChanged {
-        RefChanged { form_id, restored: true, taker: None }
+        RefChanged { form_id, restored: true, ..Self::new(form_id) }
     }
 }
 
@@ -543,7 +572,7 @@ impl Plugin for PlayPlugin {
             .add_plugins(tiles::TilesPlugin)
             .add_plugins(pipboy::PipBoyPlugin)
             .add_plugins(terminal::TerminalPlugin)
-            .add_plugins((coop_downed::CoopDownedPlugin, coop_mates::CoopMatesPlugin, coop_subtitles::CoopSubtitlesPlugin))
+            .add_plugins((coop_hold::CoopHoldPlugin, coop_downed::CoopDownedPlugin, coop_mates::CoopMatesPlugin, coop_subtitles::CoopSubtitlesPlugin))
             .add_plugins(tutorial_menu::TutorialMenuPlugin)
             .add_plugins(credits::CreditsPlugin)
             .add_plugins(lockpick::LockpickPlugin)
@@ -565,9 +594,16 @@ impl Plugin for PlayPlugin {
             .add_plugins(save::SavePlugin)
             .add_plugins(main_menu::MainMenuPlugin)
             .add_plugins(lobby::LobbyPlugin)
+            // Arm wrestling at the saloon's table (an Extra co-op game, `extra_games`).
+            .add_plugins((armwrestle::ArmWrestlePlugin, armwrestle_coop::ArmCoopPlugin))
+            // The drinking contest at the saloon's bar (an Extra co-op game): the game, its stake page and
+            // co-op, and its bottle in the world.
+            .add_plugins((drink_contest::DrinkContestPlugin, drink_coop::DrinkCoopPlugin, drink_world::DrinkWorldPlugin))
             // Co-op's social layer: the interaction wheel, one conversation per NPC, name
             // tags and pings, emotes (nothing runs outside a session but the emote wheel).
-            .add_plugins((coop_social::CoopSocialPlugin, coop_talk::CoopTalkPlugin, world_marks::WorldMarksPlugin, emotes::EmotesPlugin, safe_zone::SafeZonePlugin))
+            .add_plugins((coop_social::CoopSocialPlugin, coop_audio::CoopAudioPlugin, coop_talk::CoopTalkPlugin, extra_games::ExtraGamesPlugin, world_marks::WorldMarksPlugin, emotes::EmotesPlugin, safe_zone::SafeZonePlugin))
+            // Co-op matches: darts, pool, Five Finger Fillet (extra games, sessions only).
+            .add_plugins((coop_tables::matches::MatchViewsPlugin, minigames::MinigamesPlugin, pool::PoolPlugin, match_lobby::MatchLobbyPlugin, table_spots::TableSpotsPlugin))
             .add_plugins(ui_pointer::UiPointerPlugin)
             .add_plugins(intro::IntroPlugin)
             .add_plugins(screen_splatter::ScreenSplatterPlugin)

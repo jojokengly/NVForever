@@ -29,6 +29,7 @@ use nvf_assets::NifMaterial;
 use nvf_play::fade::Fading;
 use nvf_play::script::ScriptState;
 use nvf_play::sim::SimState;
+use nvf_play::visual_root_cache::VisualRootCache;
 use nvf_play::RefVisual;
 use std::collections::HashMap;
 
@@ -38,6 +39,7 @@ pub struct TextureSwapPlugin;
 
 impl Plugin for TextureSwapPlugin {
     fn build(&self, app: &mut App) {
+        nvf_play::visual_root_cache::install(app);
         // Before the fades step, which then copies a swapped material the same frame.
         app.init_resource::<Swapped>().add_systems(Update, apply.before(nvf_play::PlaySet::Sync)).add_systems(Last, release_swapped);
     }
@@ -102,6 +104,7 @@ pub(crate) struct Swapping<'w, 's> {
     commands: Commands<'w, 's>,
     models: ModelCtx<'w>,
     swapped: ResMut<'w, Swapped>,
+    visual_cache: Option<Res<'w, VisualRootCache>>,
     #[allow(clippy::type_complexity)]
     drawn: Query<'w, 's, (Entity, &'static RefVisual, Option<&'static MeshMaterial3d<NifMaterial>>, Option<&'static crate::mesh_terrain_blend::BlendShape>, Option<&'static ShapeName>, Option<&'static Fading>, Option<&'static nvf_assets::nif_material::MaterialOverride>, Option<&'static nvf_assets::nif_material::HoledCopy>, Option<&'static nvf_assets::nif_material::ProjectedCopy>)>,
     added: Query<'w, 's, Option<&'static RefVisual>, NewSwapTargets>,
@@ -115,20 +118,37 @@ type NewSwapTargets = Or<(Added<RefVisual>, (Added<MeshMaterial3d<NifMaterial>>,
 
 impl Swapping<'_, '_> {
     pub(crate) fn sync(&mut self, swaps: &fnv_game::functions::misc::TextureSwaps, sim: &SimState, world: &WorldData) {
-        let Self { commands, models, swapped, drawn, added } = self;
+        let Self { commands, models, swapped, visual_cache, drawn, added } = self;
         if swaps.by_ref.is_empty() {
             return;
         }
         let gen_changed = swaps.generation != swapped.generation;
-        if !gen_changed
-            && !added
-                .iter()
-                .any(|rv| rv.is_none_or(|r| swaps.by_ref.contains_key(&fnv_sim::FormId(r.0))))
-        {
-            return;
+        if !gen_changed {
+            let has_swap = |rv: Option<&RefVisual>| rv.is_some_and(|r| swaps.by_ref.contains_key(&fnv_sim::FormId(r.0)));
+            let new_target = if let Some(cache) = visual_cache.as_deref() {
+                swaps.by_ref.keys().any(|r| added.iter_many(cache.entities(r.0).iter().copied()).flatten().any(has_swap))
+            } else {
+                added.iter().any(has_swap)
+            };
+            if !new_target {
+                return;
+            }
         }
         swapped.generation = swaps.generation;
         for (&r, list) in &swaps.by_ref {
+            // The shared index includes the tagged mesh entities themselves. Direct
+            // lookup also covers flat models, actor parts, and draw-only copies.
+            let fallback;
+            let entities = if let Some(cache) = visual_cache.as_deref() {
+                cache.entities(r.0)
+            } else {
+                // Standalone users of Swapping can run without the plugin.
+                fallback = drawn.iter().filter_map(|(e, rv, ..)| (rv.0 == r.0).then_some(e)).collect::<Vec<_>>();
+                &fallback
+            };
+            if entities.is_empty() {
+                continue;
+            }
             let model = sim
                 .base_of(r.0)
                 .and_then(|b| fnv_world::placed::base_object(world.lo, world.schema, b.0))
@@ -142,7 +162,7 @@ impl Swapping<'_, '_> {
                     .filter(|s| s.name.as_deref().is_some_and(|n| same_shape(n, shape)))
                     .map(|s| s.material.id())
                     .collect();
-                for (e, rv, mat, blend, name, fading, drawing, holed, projected) in &*drawn {
+                for (e, rv, mat, blend, name, fading, drawing, holed, projected) in drawn.iter_many(entities.iter().copied()).flatten() {
                     let Some(mat) = nvf_assets::nif_surface_blend::source_material(mat, blend) else { continue };
                     if rv.0 != r.0 {
                         continue;
@@ -195,6 +215,7 @@ mod tests {
     use super::same_shape;
     use bevy::prelude::*;
     use fnv_sim::FormId;
+    use nvf_assets::actor::ShapeName;
     use nvf_assets::NifMaterial;
 
     #[derive(Resource, Default)]
@@ -593,6 +614,29 @@ mod tests {
             assert_eq!(app.world().get::<MeshMaterial3d<NifMaterial>>(e).unwrap().0, own, "{order:?}: the release gives back the own material");
             assert_eq!(app.world().resource::<Assets<NifMaterial>>().get(&own).unwrap().base.base_color.alpha(), 1.0);
         }
+    }
+
+    #[test]
+    fn retained_swap_reapplies_to_a_new_indexed_mesh_without_a_generation_change() {
+        let (mut app, _files, first, own) = overlap_app();
+        {
+            let mut swaps = app.world_mut().resource_mut::<Swaps>();
+            swaps.0.by_ref.insert(FormId(REFERENCE), vec![("testshape".into(), TEXTURE.into())]);
+            swaps.0.generation += 1;
+        }
+        app.update();
+        let swapped = app.world().get::<MeshMaterial3d<NifMaterial>>(first).unwrap().0.clone();
+        assert_ne!(swapped, own);
+
+        let new_mesh = |app: &mut App| {
+            app.world_mut().spawn((MeshMaterial3d(own.clone()), Visibility::Inherited, ShapeName("testshape".into()))).id()
+        };
+        let untagged = new_mesh(&mut app);
+        let redrawn = new_mesh(&mut app);
+        app.world_mut().entity_mut(redrawn).insert(nvf_play::RefVisual(REFERENCE));
+        app.update();
+        assert_eq!(app.world().get::<MeshMaterial3d<NifMaterial>>(redrawn).unwrap().0, swapped);
+        assert_eq!(app.world().get::<MeshMaterial3d<NifMaterial>>(untagged).unwrap().0, own);
     }
 
     #[test]

@@ -20,7 +20,7 @@
 //! Neither screen is ever up outside co-op: both resources stay at their defaults
 //! (nothing shown) unless `nvforever`'s co-op link writes them.
 
-use crate::interface::{amber, at, face, plain_font, Face, Pictures};
+use crate::interface::{amber, at, plain_font, screen_face, Face, Pictures};
 use crate::PlaySet;
 use bevy::image::CompressedImageFormatSupport;
 use bevy::prelude::*;
@@ -90,12 +90,18 @@ pub struct DownedPlayers {
 #[derive(Resource, Default, Debug, Clone, PartialEq, Eq)]
 pub struct CoopPeerActors(pub std::collections::BTreeMap<u8, fnv_sim::FormId>);
 
+/// The stand-in actors (on the host) of the players whose games say they have the Meltdown
+/// perk, kept by `nvforever`'s `coop.rs` from their states; a stand-in holds no perks of
+/// its own, so the host's Meltdown asks this (`crate::combat`). Empty outside co-op and on a guest.
+#[derive(Resource, Default, Debug, Clone, PartialEq, Eq)]
+pub struct CoopMeltdown(pub std::collections::BTreeSet<fnv_sim::FormId>);
+
 
 pub struct CoopDownedPlugin;
 
 impl Plugin for CoopDownedPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<DownedScreen>().init_resource::<SyncingScreen>().init_resource::<DownedPlayers>().init_resource::<CoopPeerActors>();
+        app.init_resource::<DownedScreen>().init_resource::<SyncingScreen>().init_resource::<DownedPlayers>().init_resource::<CoopPeerActors>().init_resource::<CoopMeltdown>();
         if app.world().contains_resource::<bevy::asset::io::embedded::EmbeddedAssetRegistry>() {
             app.add_systems(Update, (draw, draw_syncing).in_set(PlaySet::Ui));
         }
@@ -118,6 +124,14 @@ fn scaled(face: &Face, k: f32) -> Face {
     crate::interface::scaled_face(face, k)
 }
 
+/// Both screens' faces: the HUD's font, in the sharp letters while the Menu Font row says
+/// Sharp (`crate::interface::screen_face`), the game's as it is otherwise [design: Menu Font
+/// Sharp, every screen over the view]; the picture stays the game's.
+fn make_kit(data: Option<&GameData>, images: &mut Assets<Image>, bc: bool) -> Kit {
+    let large = screen_face(crate::hud::FONT, plain_font(36.0, 15.0), data, images, bc);
+    Kit { small: scaled(&large, SMALL), large, pictures: Pictures::load(data) }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw(
     mut commands: Commands,
@@ -128,7 +142,7 @@ fn draw(
     mut images: ResMut<Assets<Image>>,
     bindings: Option<Res<crate::bindings::Bindings>>,
     mut last: Local<Option<(Downed, String, i32)>>,
-    mut kit: Local<Option<Kit>>,
+    mut kit: Local<crate::interface::Kept<Kit>>,
 ) {
     // Nothing to do (single player: always) without a screen up or one to take down.
     if screen.0.is_none() && last.is_none() {
@@ -137,7 +151,8 @@ fn draw(
     let width = windows.single().map_or(1280.0, |w| 960.0 * w.width() / w.height().max(1.0));
     let key = bindings.as_deref().map_or_else(|| "[E]".to_string(), |b| b.prompt(crate::bindings::Control::Activate));
     let now = screen.0.clone().map(|d| (d, key.clone(), width.round() as i32));
-    if now == *last {
+    // New letters (`crate::vector_font::screen_face`): drawn again.
+    if now == *last && !(now.is_some() && kit.stale()) {
         return;
     }
     *last = now.clone();
@@ -147,10 +162,7 @@ fn draw(
     let Some((shown, key, _)) = now else { return };
     let bc = crate::interface::bc_supported(formats.as_deref());
     let data = data.as_deref();
-    let kit = kit.get_or_insert_with(|| {
-        let large = face(crate::hud::FONT, plain_font(36.0, 15.0), data, &mut images, bc);
-        Kit { small: scaled(&large, SMALL), large, pictures: Pictures::load(data) }
-    });
+    let kit = kit.get_or_make(|| make_kit(data, &mut images, bc));
     let (first, second, dim) = shown.lines(&key);
     let bright = amber(255.0);
     let (cx, top) = (width / 2.0, 960.0 / 2.0 - ICON_SIZE + 20.0);
@@ -179,14 +191,15 @@ fn draw_syncing(
     (data, formats): (Option<Res<GameData>>, Option<Res<CompressedImageFormatSupport>>),
     mut images: ResMut<Assets<Image>>,
     mut last: Local<Option<i32>>,
-    mut kit: Local<Option<Kit>>,
+    mut kit: Local<crate::interface::Kept<Kit>>,
 ) {
     if !screen.0 && last.is_none() {
         return;
     }
     let width = windows.single().map_or(1280.0, |w| 960.0 * w.width() / w.height().max(1.0));
     let now = screen.0.then_some(width.round() as i32);
-    if now == *last {
+    // New letters (`crate::vector_font::screen_face`): drawn again.
+    if now == *last && !(now.is_some() && kit.stale()) {
         return;
     }
     let was = last.is_some();
@@ -202,10 +215,7 @@ fn draw_syncing(
     }
     let bc = crate::interface::bc_supported(formats.as_deref());
     let data = data.as_deref();
-    let kit = kit.get_or_insert_with(|| {
-        let large = face(crate::hud::FONT, plain_font(36.0, 15.0), data, &mut images, bc);
-        Kit { small: scaled(&large, SMALL), large, pictures: Pictures::load(data) }
-    });
+    let kit = kit.get_or_make(|| make_kit(data, &mut images, bc));
     let bright = amber(255.0);
     let (cx, top) = (width / 2.0, 960.0 / 2.0 - ICON_SIZE + 20.0);
     let full = Node { position_type: PositionType::Absolute, width: Val::Percent(100.0), height: Val::Percent(100.0), ..default() };

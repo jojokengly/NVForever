@@ -2035,9 +2035,17 @@ fn ysi_get_and_set_trait_match_observed_yui140_string_metadata_fallback_and_worl
         XVal::Str(String::new())
     );
 
-    // Honest yUI version gate remains unadvertised until full yUI 140 parity.
+    // Without yUI.ini / ySI.ini / ySI.xml installed, yUI remains unadvertised (vanilla unchanged).
     assert_eq!(success(&mut g, "SetFunctionValue (IsPluginInstalled \"yUI\")"), XVal::Num(0.0));
     assert_eq!(success(&mut g, "SetFunctionValue (GetPluginVersion \"yUI\")"), XVal::Num(-1.0));
+
+    // When yUI/ySI files (yUI.ini, ySI.ini, or menus\ySI\ySI.xml) are installed in Data,
+    // yUI reports installed at version 140 (v1.4d) so ySI add-on scripts pass their version gate.
+    files.write("ySI.ini", "[General]\nbSortingIcons = 1\n");
+    let mut g_with_ysi = game(&ext);
+    assert_eq!(success(&mut g_with_ysi, "SetFunctionValue (IsPluginInstalled \"yUI\")"), XVal::Num(1.0));
+    assert_eq!(success(&mut g_with_ysi, "SetFunctionValue (GetPluginVersion \"yUI\")"), XVal::Num(140.0));
+    assert_eq!(success(&mut g_with_ysi, "SetFunctionValue (GetPluginVersion \"YUI\")"), XVal::Num(140.0));
 }
 
 #[test]

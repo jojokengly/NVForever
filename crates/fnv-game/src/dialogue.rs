@@ -700,6 +700,12 @@ impl<'a> Game<'a> {
     /// A co-op host's talk with a story NPC waits for the other players to come near it
     /// ([`Game::story_gate`]).
     pub fn start_dialogue(&mut self, actor: FormId, topic: Option<FormId>) -> Result<FormId, String> {
+        self.start_dialogue_with_serial(actor, topic).map(|(info, _)| info)
+    }
+
+    /// The greeting and the serial of the conversation this call opened, if any.
+    /// A greeting spoken in the world owns no conversation even if its scripts open one.
+    pub fn start_dialogue_with_serial(&mut self, actor: FormId, topic: Option<FormId>) -> Result<(FormId, Option<u32>), String> {
         if self.story_gate(actor) {
             return Err(format!("{} waits until every player is near", self.data.name(actor)));
         }
@@ -710,7 +716,7 @@ impl<'a> Game<'a> {
     /// conversation as [`Game::start_dialogue`] does, except that the co-op story gate
     /// does not hold it: it is the script's scene ([`Game::script_talks`]).
     pub fn start_script_dialogue(&mut self, actor: FormId, topic: Option<FormId>) -> Result<FormId, String> {
-        self.open_dialogue(actor, topic, false)
+        self.open_dialogue(actor, topic, false).map(|(info, _)| info)
     }
 
     /// The actor starts the conversation with the player: a force greet, by
@@ -725,7 +731,7 @@ impl<'a> Game<'a> {
     /// during conversation", so by default the player does not move; hypothesis: the
     /// same for a Dialogue package; docs/spec-notes/dialogue.md §5].
     pub fn force_greet(&mut self, actor: FormId, topic: Option<FormId>) -> Result<FormId, String> {
-        self.open_dialogue(actor, topic, true)
+        self.open_dialogue(actor, topic, true).map(|(info, _)| info)
     }
 
     /// A successful interaction with the woken actor fulfils its pending wake-and-talk.
@@ -735,7 +741,7 @@ impl<'a> Game<'a> {
         }
     }
 
-    fn open_dialogue(&mut self, actor: FormId, topic: Option<FormId>, forced: bool) -> Result<FormId, String> {
+    fn open_dialogue(&mut self, actor: FormId, topic: Option<FormId>, forced: bool) -> Result<(FormId, Option<u32>), String> {
         let data = self.data;
         let dv = self.dialogue_view();
         if let Some(c) = &self.dialogue {
@@ -774,10 +780,12 @@ impl<'a> Game<'a> {
                 return Err(format!("{} has nothing to trade or play with a co-op guest", data.name(actor)));
             }
             let first = choices[0].info;
+            self.dialogue_serial = self.dialogue_serial.wrapping_add(1);
+            let serial = self.dialogue_serial;
             self.dialogue = Some(Conversation { actor, through, line: None, choices, topic_list: true, lines: 0, then: None, ending: false });
             self.consume_wake_talk(actor);
             self.emit(EventKind::DialogueStarted { actor, topic });
-            return Ok(first);
+            return Ok((first, Some(serial)));
         }
         let listener = Some(FormId::PLAYER_REF);
         // IsActorTalkingThroughActivator holds while its lines are chosen.
@@ -822,9 +830,10 @@ impl<'a> Game<'a> {
             self.consume_wake_talk(actor);
             self.extra.entry(actor).or_default().talked_to_pc = true;
             self.say_line(actor, listener, topic, info, LineKind::Greeting);
-            return Ok(info);
+            return Ok((info, None));
         }
         self.dialogue_serial = self.dialogue_serial.wrapping_add(1);
+        let serial = self.dialogue_serial;
         self.dialogue = Some(Conversation { actor, through, line: None, choices: Vec::new(), topic_list: false, lines: 0, then: None, ending: false });
         // [design, #2724] Opening by any route fulfils this actor's pending walk-up;
         // consume it before the first line's scripts can run (`Game::speak`).
@@ -833,7 +842,7 @@ impl<'a> Game<'a> {
         self.extra.entry(actor).or_default().talked_to_pc = true;
         self.emit(EventKind::DialogueStarted { actor, topic });
         self.speak(actor, topic, info);
-        Ok(info)
+        Ok((info, Some(serial)))
     }
 
     /// IsGreetingPlayer (condition index 123, `cond::IS_GREETING_PLAYER`): 1 while `actor`
@@ -883,7 +892,7 @@ impl<'a> Game<'a> {
         }
         // The line is up, whether or not a script of it runs: whoever started it reads it next.
         self.dialogue_transition();
-        self.emit_response(actor, def, info, skip);
+        self.emit_response(actor, def, topic, info, skip);
         self.run_line_result(actor, def, info, false);
         if def.has(info_flag::RUN_IMMEDIATELY) {
             self.run_line_result(actor, def, info, true);
@@ -891,15 +900,43 @@ impl<'a> Game<'a> {
         self.jip_dialog_topic(actor, topic, info);
     }
 
-    fn emit_response(&mut self, actor: FormId, def: &InfoDef, info: FormId, position: usize) {
+    fn emit_response(&mut self, actor: FormId, def: &InfoDef, topic: FormId, info: FormId, position: usize) {
         let Some(&r) = def.response_order().get(position) else { return };
         let resp = &def.responses[r];
         let seconds = self.response_seconds(actor, info, r);
         self.emit(EventKind::ResponseSaid { speaker: actor, info, number: resp.number, chars: def.response_chars[r], emotion: resp.emotion, seconds });
         // JohnnyGuitar's NPC response handlers (`crate::nvse_jg8`).
         self.jg8_npc_response(actor, info, r, resp);
-        // The listener of a conversation's line is the player.
-        self.ask_response_idles(actor, Some(FormId::PLAYER_REF), info, r);
+        self.start_spoken_response(actor, Some(FormId::PLAYER_REF), Some(topic), info, r);
+    }
+
+    /// One response beginning in a conversation or as world speech. Remote world
+    /// speech keeps its idles but does not dispatch local script events.
+    pub(crate) fn start_spoken_response(&mut self, speaker: FormId, listener: Option<FormId>, topic: Option<FormId>, info: FormId, response: usize) {
+        self.ask_response_idles(speaker, listener, info, response);
+        let Some(topic) = topic.filter(|_| self.handled("itr:ondialoguetext")) else { return };
+        let dv = self.dialogue_view();
+        let Some(def) = dv.info(&info) else { return };
+        let Some(line) = def.responses.get(response) else { return };
+        // A response's SOUN substitutes for recorded dialogue. Otherwise mirror
+        // playback's own-then-fixed-speaker lookup, including the voice override.
+        let voice_path = self.voice.as_ref().filter(|_| line.sound.is_none()).and_then(|voice| {
+            let placed = crate::functions::base_of(self, speaker);
+            let base = self.speaker_voice_base(speaker);
+            let own = match self.voice_override(base) {
+                Some(vt) => voice.response_path_in_voice(info, response, vt),
+                None => voice.response_path(info, response, base),
+            };
+            own.or_else(|| {
+                let fixed = def.speaker.filter(|f| Some(*f) != placed && Some(*f) != base)?;
+                voice.response_path(info, response, Some(fixed))
+            })
+        }).unwrap_or_default();
+        use fnv_script::vm::XVal;
+        self.dispatch_event("ITR:OnDialogueText", vec![
+            XVal::Ref(speaker.0), XVal::Ref(topic.0), XVal::Ref(info.0),
+            XVal::Str(line.text.clone()), XVal::Str(voice_path),
+        ], None);
     }
 
     fn run_line_result(&mut self, actor: FormId, def: &InfoDef, info: FormId, end: bool) {
@@ -954,12 +991,25 @@ impl<'a> Game<'a> {
             }
             return;
         }
+        if line.remaining > 1e-9 {
+            if let Some(c) = self.dialogue.as_mut() {
+                c.line = Some(line);
+            }
+            return;
+        }
         while line.remaining <= 1e-9 {
             line.response += 1;
             match order.get(line.response) {
                 Some(&r) => {
                     line.remaining += self.response_seconds(actor, line.info, r);
-                    self.emit_response(actor, def, line.info, line.response);
+                    // Response callbacks can query or change the active line.
+                    if let Some(c) = self.dialogue.as_mut() {
+                        c.line = Some(line.clone());
+                    }
+                    self.emit_response(actor, def, line.topic, line.info, line.response);
+                    if !self.dialogue.as_ref().is_some_and(|c| c.actor == actor && c.line.as_ref() == Some(&line)) {
+                        return;
+                    }
                 }
                 None => {
                     self.finish_line(actor, line.topic, line.info);
@@ -967,13 +1017,7 @@ impl<'a> Game<'a> {
                 }
             }
         }
-        let moved = self.dialogue.as_ref().and_then(|c| c.line.as_ref()).is_some_and(|l| l.response != line.response);
-        if let Some(c) = self.dialogue.as_mut() {
-            c.line = Some(line);
-        }
-        if moved {
-            self.dialogue_transition();
-        }
+        self.dialogue_transition();
     }
 
     /// Tell [`Game::ui_dialogue_hook`] of a conversation that has moved on: the line or
@@ -2035,6 +2079,16 @@ impl<'a> Game<'a> {
     /// The actor the player is in a conversation with.
     pub fn dialogue_actor(&self) -> Option<FormId> {
         self.dialogue.as_ref().map(|c| c.actor)
+    }
+
+    /// Text of the current response in the player's conversation with this speaker.
+    pub(crate) fn current_dialogue_text(&self, actor: FormId) -> String {
+        let Some(line) = self.dialogue.as_ref().filter(|c| c.actor == actor).and_then(|c| c.line.as_ref()) else {
+            return String::new();
+        };
+        let view = self.dialogue_view();
+        let Some(info) = view.info(&line.info) else { return String::new() };
+        info.response_order().get(line.response).map_or_else(String::new, |&i| info.responses[i].text.clone())
     }
 
     /// The emotion type code of the response an actor is saying (GetDialogueEmotion):

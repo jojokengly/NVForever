@@ -38,7 +38,7 @@ use crate::{
         BinnedRenderPhaseBatchSets, CachedRenderPipelinePhaseItem, GpuRenderBinnedMeshInstance,
         PhaseItem, PhaseItemBatchSetKey as _, PhaseItemExtraIndex, RenderMultidrawableBatchSet,
         SortedPhaseItem, SortedRenderPhase, UnbatchableBinnedEntityIndices, ViewBinnedRenderPhases,
-        ViewSortedRenderPhases,
+        ViewSortedRenderPhases, BUILTIN_PHASE_SLOT_COUNT,
     },
     render_resource::{
         AtomicPod, AtomicRawBufferVec, AtomicSparseBufferVec, Buffer, GpuArrayBufferable,
@@ -324,6 +324,10 @@ where
     /// When adding data, we preferentially overwrite these slots first before
     /// growing the buffer itself.
     free_uniform_indices: Vec<u32>,
+
+    /// Bitset mirroring `free_uniform_indices` (`1 = free, 0 = live`) so
+    /// [`Self::get`] runs in O(1) instead of scanning `free_uniform_indices`.
+    free_bitset: Vec<u64>,
 }
 
 impl<BDI> InstanceInputUniformBuffer<BDI>
@@ -338,6 +342,7 @@ where
                 Arc::from("instance input uniform buffer"),
             ),
             free_uniform_indices: vec![],
+            free_bitset: vec![],
         }
     }
 
@@ -345,6 +350,7 @@ where
     pub fn clear(&mut self) {
         self.buffer.clear();
         self.free_uniform_indices.clear();
+        self.free_bitset.clear();
     }
 
     /// Returns the [`AtomicSparseBufferVec`] corresponding to this input
@@ -359,6 +365,10 @@ where
     pub fn add(&mut self, element: BDI) -> u32 {
         match self.free_uniform_indices.pop() {
             Some(uniform_index) => {
+                let idx = uniform_index as usize;
+                if let Some(word) = self.free_bitset.get_mut(idx >> 6) {
+                    *word &= !(1u64 << (idx & 63));
+                }
                 self.buffer.set(uniform_index, element);
                 uniform_index
             }
@@ -370,6 +380,12 @@ where
     ///
     /// This simply marks the data as free.
     pub fn remove(&mut self, uniform_index: u32) {
+        let idx = uniform_index as usize;
+        let word = idx >> 6;
+        if word >= self.free_bitset.len() {
+            self.free_bitset.resize(word + 1, 0);
+        }
+        self.free_bitset[word] |= 1u64 << (idx & 63);
         self.free_uniform_indices.push(uniform_index);
     }
 
@@ -377,8 +393,10 @@ where
     ///
     /// Returns [`None`] if the index is out of bounds or the data is removed.
     pub fn get(&self, uniform_index: u32) -> Option<BDI> {
-        if uniform_index >= self.buffer.len() || self.free_uniform_indices.contains(&uniform_index)
-        {
+        let idx = uniform_index as usize;
+        let is_free =
+            (self.free_bitset.get(idx >> 6).copied().unwrap_or(0) >> (idx & 63)) & 1 != 0;
+        if uniform_index >= self.buffer.len() || is_free {
             None
         } else {
             Some(self.get_unchecked(uniform_index))
@@ -973,14 +991,169 @@ pub struct IndirectBatchSet {
 /// pass can determine how many meshes are actually to be drawn.
 ///
 /// These buffers will remain empty if indirect drawing isn't in use.
-#[derive(Resource, Deref, DerefMut, Default)]
+#[derive(Resource)]
 pub struct IndirectParametersBuffers {
-    /// A mapping from a phase type ID to the indirect parameters buffers for
-    /// that phase.
-    ///
-    /// Examples of phase type IDs are `Opaque3d` and `AlphaMask3d`.
-    #[deref]
+    /// Fixed O(1) slots for built-in phases (`PhaseItem::PHASE_SLOT = Some(slot)`).
+    slots: [Option<(TypeId, UntypedPhaseIndirectParametersBuffers)>; BUILTIN_PHASE_SLOT_COUNT],
+    /// Fallback mapping from a phase type ID to the indirect parameters buffers for
+    /// custom/non-slotted phases.
     pub buffers: TypeIdHashMap<UntypedPhaseIndirectParametersBuffers>,
+}
+
+impl Default for IndirectParametersBuffers {
+    fn default() -> Self {
+        Self {
+            slots: [const { None }; BUILTIN_PHASE_SLOT_COUNT],
+            buffers: TypeIdHashMap::default(),
+        }
+    }
+}
+
+impl IndirectParametersBuffers {
+    /// O(1) lookup for a statically known phase item type `P`.
+    #[inline]
+    pub fn get_for_phase<P: PhaseItem>(&self) -> Option<&UntypedPhaseIndirectParametersBuffers> {
+        if let Some(slot) = P::PHASE_SLOT {
+            self.slots[slot].as_ref().map(|(_, buffers)| buffers)
+        } else {
+            self.buffers.get(&TypeId::of::<P>())
+        }
+    }
+
+    /// O(1) mutable lookup for a statically known phase item type `P`.
+    #[inline]
+    pub fn get_mut_for_phase<P: PhaseItem>(
+        &mut self,
+    ) -> Option<&mut UntypedPhaseIndirectParametersBuffers> {
+        if let Some(slot) = P::PHASE_SLOT {
+            self.slots[slot].as_mut().map(|(_, buffers)| buffers)
+        } else {
+            self.buffers.get_mut(&TypeId::of::<P>())
+        }
+    }
+
+    /// Inserts or replaces the buffers for a statically known phase item type `P`.
+    #[inline]
+    pub fn insert_for_phase<P: PhaseItem>(
+        &mut self,
+        buffers: UntypedPhaseIndirectParametersBuffers,
+    ) -> Option<UntypedPhaseIndirectParametersBuffers> {
+        let type_id = TypeId::of::<P>();
+        if let Some(slot) = P::PHASE_SLOT {
+            self.slots[slot]
+                .replace((type_id, buffers))
+                .map(|(_, old)| old)
+        } else {
+            self.buffers.insert(type_id, buffers)
+        }
+    }
+
+    #[inline]
+    pub fn get(&self, phase_type_id: &TypeId) -> Option<&UntypedPhaseIndirectParametersBuffers> {
+        for (id, buffers) in self.slots.iter().flatten() {
+            if id == phase_type_id {
+                return Some(buffers);
+            }
+        }
+        self.buffers.get(phase_type_id)
+    }
+
+    #[inline]
+    pub fn get_mut(
+        &mut self,
+        phase_type_id: &TypeId,
+    ) -> Option<&mut UntypedPhaseIndirectParametersBuffers> {
+        for (id, buffers) in self.slots.iter_mut().flatten() {
+            if id == phase_type_id {
+                return Some(buffers);
+            }
+        }
+        self.buffers.get_mut(phase_type_id)
+    }
+
+    #[inline]
+    pub fn insert(
+        &mut self,
+        phase_type_id: TypeId,
+        buffers: UntypedPhaseIndirectParametersBuffers,
+    ) -> Option<UntypedPhaseIndirectParametersBuffers> {
+        for slot in &mut self.slots {
+            if let Some((id, existing)) = slot
+                && *id == phase_type_id
+            {
+                return Some(mem::replace(existing, buffers));
+            }
+        }
+        self.buffers.insert(phase_type_id, buffers)
+    }
+
+    #[inline]
+    pub fn iter(&self) -> impl Iterator<Item = (&TypeId, &UntypedPhaseIndirectParametersBuffers)> {
+        self.slots
+            .iter()
+            .flatten()
+            .map(|(id, buffers)| (id, buffers))
+            .chain(self.buffers.iter())
+    }
+
+    #[inline]
+    pub fn iter_mut(
+        &mut self,
+    ) -> impl Iterator<Item = (&TypeId, &mut UntypedPhaseIndirectParametersBuffers)> {
+        self.slots
+            .iter_mut()
+            .flatten()
+            .map(|(id, buffers)| (&*id, buffers))
+            .chain(self.buffers.iter_mut())
+    }
+
+    #[inline]
+    pub fn keys(&self) -> impl Iterator<Item = &TypeId> {
+        self.slots
+            .iter()
+            .flatten()
+            .map(|(id, _)| id)
+            .chain(self.buffers.keys())
+    }
+
+    #[inline]
+    pub fn values(&self) -> impl Iterator<Item = &UntypedPhaseIndirectParametersBuffers> {
+        self.slots
+            .iter()
+            .flatten()
+            .map(|(_, buffers)| buffers)
+            .chain(self.buffers.values())
+    }
+
+    #[inline]
+    pub fn values_mut(
+        &mut self,
+    ) -> impl Iterator<Item = &mut UntypedPhaseIndirectParametersBuffers> {
+        self.slots
+            .iter_mut()
+            .flatten()
+            .map(|(_, buffers)| buffers)
+            .chain(self.buffers.values_mut())
+    }
+
+    #[inline]
+    pub fn contains_key(&self, phase_type_id: &TypeId) -> bool {
+        self.slots
+            .iter()
+            .flatten()
+            .any(|(id, _)| id == phase_type_id)
+            || self.buffers.contains_key(phase_type_id)
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.slots.iter().flatten().count() + self.buffers.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.slots.iter().all(Option::is_none) && self.buffers.is_empty()
+    }
 }
 
 /// Configuration for [`IndirectParametersBuffers`].
@@ -1704,9 +1877,7 @@ where
     fn allocate(&mut self, count: u32) -> u32 {
         let length = self.indirect_draw_parameters.len();
         self.metadata.push_multiple_init(count as usize);
-        for _ in 0..count {
-            self.indirect_draw_parameters.add();
-        }
+        self.indirect_draw_parameters.add_multiple(count as usize);
         length as u32
     }
 
@@ -2809,36 +2980,37 @@ pub fn collect_buffers_for_phase<PI, GFBD>(
     PI: PhaseItem,
     GFBD: GetFullBatchData + Send + Sync + 'static,
 {
-    // Insert the `PhaseBatchedInstanceBuffers` into the global table. Replace
-    // the contents of the per-phase resource with the old batched instance
-    // buffers in order to reuse allocations.
-    let untyped_phase_batched_instance_buffers =
-        mem::take(&mut phase_batched_instance_buffers.buffers);
-    if let Some(mut old_untyped_phase_batched_instance_buffers) = batched_instance_buffers
+    // Swap the `PhaseBatchedInstanceBuffers` with the global table in place to avoid
+    // allocating a fresh container every frame.
+    let phase_type_id = TypeId::of::<PI>();
+    if let Some(existing) = batched_instance_buffers
         .phase_instance_buffers
-        .insert(TypeId::of::<PI>(), untyped_phase_batched_instance_buffers)
+        .get_mut(&phase_type_id)
     {
-        old_untyped_phase_batched_instance_buffers.clear();
-        phase_batched_instance_buffers.buffers = old_untyped_phase_batched_instance_buffers;
+        existing.clear();
+        mem::swap(existing, &mut phase_batched_instance_buffers.buffers);
+    } else {
+        let untyped_phase_batched_instance_buffers =
+            mem::take(&mut phase_batched_instance_buffers.buffers);
+        batched_instance_buffers
+            .phase_instance_buffers
+            .insert(phase_type_id, untyped_phase_batched_instance_buffers);
     }
 
-    // Insert the `PhaseIndirectParametersBuffers` into the global table.
-    // Replace the contents of the per-phase resource with the old indirect
-    // parameters buffers in order to reuse allocations.
-    let untyped_phase_indirect_parameters_buffers = mem::replace(
-        &mut phase_indirect_parameters_buffers.buffers,
-        UntypedPhaseIndirectParametersBuffers::new(
-            indirect_parameters_buffers_settings.allow_copies_from_indirect_parameter_buffers,
-        ),
-    );
-    if let Some(mut old_untyped_phase_indirect_parameters_buffers) = indirect_parameters_buffers
-        .insert(
-            TypeId::of::<PI>(),
-            untyped_phase_indirect_parameters_buffers,
-        )
-    {
-        old_untyped_phase_indirect_parameters_buffers.clear();
-        phase_indirect_parameters_buffers.buffers = old_untyped_phase_indirect_parameters_buffers;
+    // Swap the `PhaseIndirectParametersBuffers` with the global table in place to avoid
+    // allocating a fresh `UntypedPhaseIndirectParametersBuffers` every frame.
+    if let Some(existing) = indirect_parameters_buffers.get_mut_for_phase::<PI>() {
+        existing.clear();
+        mem::swap(existing, &mut phase_indirect_parameters_buffers.buffers);
+    } else {
+        let untyped_phase_indirect_parameters_buffers = mem::replace(
+            &mut phase_indirect_parameters_buffers.buffers,
+            UntypedPhaseIndirectParametersBuffers::new(
+                indirect_parameters_buffers_settings.allow_copies_from_indirect_parameter_buffers,
+            ),
+        );
+        indirect_parameters_buffers
+            .insert_for_phase::<PI>(untyped_phase_indirect_parameters_buffers);
     }
 }
 
@@ -3319,5 +3491,26 @@ mod tests {
 
         instance_buffer.add(TestData(5));
         assert_eq!(instance_buffer.buffer().len(), 1);
+        assert_eq!(instance_buffer.get(index), Some(TestData(5)));
+
+        // Verify bitset across word boundaries (>= 64 slots), reuse, and clear.
+        let mut indices = Vec::new();
+        for i in 1..200u32 {
+            indices.push(instance_buffer.add(TestData(i + 10)));
+        }
+        for &idx in indices.iter().step_by(3) {
+            instance_buffer.remove(idx);
+            assert_eq!(instance_buffer.get(idx), None);
+        }
+        for (k, &idx) in indices.iter().enumerate() {
+            if k % 3 != 0 {
+                assert_eq!(instance_buffer.get(idx), Some(TestData((k as u32 + 1) + 10)));
+            }
+        }
+        let reused = instance_buffer.add(TestData(999));
+        assert_eq!(instance_buffer.get(reused), Some(TestData(999)));
+        instance_buffer.clear();
+        assert_eq!(instance_buffer.get(0), None);
+        assert_eq!(instance_buffer.get(reused), None);
     }
 }

@@ -152,7 +152,7 @@
 
 use bevy::asset::{load_internal_asset, uuid_handle};
 use bevy::mesh::MeshVertexBufferLayoutRef;
-use bevy::pbr::{ExtendedMaterial, MaterialExtension, MaterialExtensionKey, MaterialExtensionPipeline, MaterialPlugin, MeshPipelineKey};
+use bevy::pbr::{ExtendedMaterial, MaterialExtension, MaterialExtensionKey, MaterialExtensionPipeline, MaterialPlugin, MeshPipelineKey, ScreenSpaceTransmission};
 use bevy::prelude::*;
 use bevy::render::render_resource::{AsBindGroup, ShaderType, CompareFunction, DepthBiasState, FragmentState,RenderPipelineDescriptor, SpecializedMeshPipelineError};
 use bevy::shader::{ShaderDefVal, ShaderRef};
@@ -415,6 +415,11 @@ pub fn depth_equal(descriptor: &mut RenderPipelineDescriptor, mesh_key: MeshPipe
 /// views that have the occlusion's bindings: engine/vendor/README.md).
 pub const AMBIENT_OCCLUSION_DEF: &str = "NVF_AMBIENT_OCCLUSION";
 
+/// The shader def under which the lighting takes Bend screen-space shadows (nvforever
+/// `bend_shadows.rs`; bevy_pbr pushes it, for pipelines that write depth, on views carrying
+/// `NvfBendShadowsBindings`).
+pub const BEND_SHADOWS_DEF: &str = "NVF_BEND_SHADOWS";
+
 /// The main pass's shader def of the alpha-tested parallax switch (crate::authored
 /// `parallax_mask`, a development aid, off by default): nif_material.wesl then tests the cut of
 /// an alpha-tested shape with a depth map at the unshifted coordinates, where the depth-only
@@ -452,6 +457,33 @@ pub fn ambient_occlusion_opt_out(descriptor: &mut RenderPipelineDescriptor) {
     }
 }
 
+/// Opts a pipeline out of Bend screen-space shadows (water, refracting glass) because its
+/// surface is not what the depth prepass holds.
+pub fn bend_shadows_opt_out(descriptor: &mut RenderPipelineDescriptor) {
+    let def = ShaderDefVal::from(BEND_SHADOWS_DEF);
+    descriptor.vertex.shader_defs.retain(|d| *d != def);
+    if let Some(fragment) = descriptor.fragment.as_mut() {
+        fragment.shader_defs.retain(|d| *d != def);
+    }
+}
+
+/// Opts a main-pass pipeline into Bend screen-space shadows (landscape blended layers and
+/// surface decals projected onto the prepass surface).
+pub fn bend_shadows_opt_in(descriptor: &mut RenderPipelineDescriptor, mesh_key: MeshPipelineKey) {
+    if !mesh_key.contains(MeshPipelineKey::NVF_BEND_SHADOWS) || descriptor.vertex.shader_defs.contains(&ShaderDefVal::from("PREPASS_PIPELINE")) {
+        return;
+    }
+    let def = ShaderDefVal::from(BEND_SHADOWS_DEF);
+    if let Some(fragment) = descriptor.fragment.as_mut() {
+        if !fragment.shader_defs.contains(&def) {
+            fragment.shader_defs.push(def.clone());
+        }
+    }
+    if !descriptor.vertex.shader_defs.contains(&def) {
+        descriptor.vertex.shader_defs.push(def);
+    }
+}
+
 /// A main-pass pipeline that takes the ambient occlusion although bevy_pbr's rule (depth
 /// written) leaves it out: a blended surface drawn on the surface the depth prepass holds
 /// (the landscape's blended texture layers and surface decals), whose crease would otherwise
@@ -483,8 +515,10 @@ fn apply_ambient_occlusion_policy(descriptor: &mut RenderPipelineDescriptor, key
     let multiply = mesh_key & MeshPipelineKey::BLEND_RESERVED_BITS == MeshPipelineKey::BLEND_MULTIPLY;
     if key.refract {
         ambient_occlusion_opt_out(descriptor);
+        bend_shadows_opt_out(descriptor);
     } else if (key.terrain_layer || key.decal) && !multiply {
         ambient_occlusion_opt_in(descriptor, mesh_key);
+        bend_shadows_opt_in(descriptor, mesh_key);
     }
 }
 
@@ -566,14 +600,184 @@ pub fn reads_rtgi_volume(surface: &NifSurfaceKey, mesh_key: MeshPipelineKey) -> 
         && !(surface.refract || surface.first_person || surface.pipboy_screen || surface.add_linear || surface.depth_write || surface.terrain_layer)
 }
 
-/// Give a pipeline [`RTGI_VOLUME_DEF`] where [`reads_rtgi_volume`]; never in a prepass or a
-/// shadow pass.
+/// Give a pipeline [`RTGI_VOLUME_DEF`] where [`reads_rtgi_volume`] or [`reads_rtgi_ground`];
+/// never in a prepass or a shadow pass.
 fn rtgi_volume_opt_in(descriptor: &mut RenderPipelineDescriptor, surface: &NifSurfaceKey, mesh_key: MeshPipelineKey) {
-    if !reads_rtgi_volume(surface, mesh_key) || descriptor.vertex.shader_defs.contains(&ShaderDefVal::from("PREPASS_PIPELINE")) {
+    if !(reads_rtgi_volume(surface, mesh_key) || reads_rtgi_ground(surface, mesh_key)) || descriptor.vertex.shader_defs.contains(&ShaderDefVal::from("PREPASS_PIPELINE")) {
         return;
     }
     if let Some(fragment) = descriptor.fragment.as_mut() {
         fragment.shader_defs.push(RTGI_VOLUME_DEF.into());
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// The ground and the exterior window's volume (nvforever rtgi_volume.rs, #3009 exterior S3,
+// docs/design/rtgi-volume.md "The exterior window") [design].
+
+/// Whether the main-pass pipeline of a landscape NIF material (a quadrant's base where its
+/// layers are not folded in, and the layers drawn blended over it) reads the probe volume of a
+/// view that has one: so the ground beside a porch is treated as the porch is. Opaque, alpha
+/// to coverage, or blended (straight alpha, as the layers are drawn); not premultiplied (an
+/// added shape is drawn so too) or multiplied, and none of [`reads_rtgi_volume`]'s other exclusions. Only the exterior has a
+/// landscape [documented: docs/spec-notes/physics.md, "Interiors have no terrain"], so only the
+/// exterior window's volume is ever bound where one is drawn: a room's fit never reaches it.
+/// Kept apart from [`reads_rtgi_volume`], whose rule (and its tests) stand.
+pub fn reads_rtgi_ground(surface: &NifSurfaceKey, mesh_key: MeshPipelineKey) -> bool {
+    let blend = mesh_key.intersection(MeshPipelineKey::BLEND_RESERVED_BITS);
+    mesh_key.contains(MeshPipelineKey::NVF_RTGI_VOLUME)
+        && surface.terrain_layer
+        && [MeshPipelineKey::BLEND_OPAQUE, MeshPipelineKey::BLEND_ALPHA_TO_COVERAGE, MeshPipelineKey::BLEND_ALPHA].contains(&blend)
+        && !(surface.refract || surface.first_person || surface.pipboy_screen || surface.add_linear || surface.depth_write)
+}
+
+/// Give the folded landscape's pipeline (nvforever terrain.rs `TerrainLayers`, opaque, lit
+/// through the same `apply_pbr_lighting`) [`RTGI_VOLUME_DEF`] in a view with the bindings: its
+/// main pass only, never a prepass, a shadow pass or the mesh terrain blend's bake (`bake`).
+/// Its reads are moved off the surface along the shading normal (terrain.wesl keeps no face:
+/// the light takes the shading normal where it has none).
+pub fn rtgi_ground_opt_in(descriptor: &mut RenderPipelineDescriptor, mesh_key: MeshPipelineKey, bake: bool) {
+    let blend = mesh_key.intersection(MeshPipelineKey::BLEND_RESERVED_BITS);
+    if bake || !mesh_key.contains(MeshPipelineKey::NVF_RTGI_VOLUME) || blend != MeshPipelineKey::BLEND_OPAQUE || descriptor.vertex.shader_defs.contains(&ShaderDefVal::from("PREPASS_PIPELINE")) {
+        return;
+    }
+    if let Some(fragment) = descriptor.fragment.as_mut() {
+        fragment.shader_defs.push(RTGI_VOLUME_DEF.into());
+    }
+}
+
+/// The shader def of the RT effects' pipeline-cache spike (nvforever `rt_shadows`, slice S1a of
+/// the RT lamp shadows, docs/design/rt-shadows.md): nif_material.wesl then enables ray queries,
+/// declares the view's top level structure (group 0, binding 53) and draws, instead of the
+/// surface, the colour of a ray's answer against a one-triangle structure: [`RT_SPIKE_HIT`]
+/// where the ray is aimed at the triangle, [`RT_SPIKE_MISS`] where away from it, by 64-pixel
+/// squares of the screen. Behind the developer aid alone; every RT def begins with bevy_render's
+/// `RAY_QUERY_DEF_PREFIX`, so the pipeline list holds such recipes back where rays are off.
+pub const RT_SPIKE_DEF: &str = "NVF_RT_SPIKE";
+/// The spike's colours, before the frame's post-processing (pure green, pure magenta).
+pub const RT_SPIKE_HIT: [f32; 3] = [0.0, 1.0, 0.0];
+pub const RT_SPIKE_MISS: [f32; 3] = [1.0, 0.0, 1.0];
+
+/// The run's RT spike switch ([`set_rt_spike`]).
+static RT_SPIKE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Fix the run's RT spike switch before the first NIF pipeline is specialized (nvforever
+/// `rt_shadows`, from its aid's `spike` arm on a device with ray queries). Once a run.
+pub fn set_rt_spike(on: bool) {
+    let _ = RT_SPIKE.set(on);
+}
+
+/// Whether NIF main-pass pipelines of views with the RT effects' bindings get [`RT_SPIKE_DEF`].
+pub fn rt_spike() -> bool {
+    *RT_SPIKE.get_or_init(|| false)
+}
+
+/// The shader def of the RT lamp shadows (nvforever `rt_shadows`, slice S1b, its aid's `hard`
+/// arm): bevy_pbr's lamp loop, as nvforever rt_shadows/hook.rs patches it, takes the
+/// visibility of the view's slotted lamps from the view's RT pass (bindings 54-56).
+pub const RT_SHADOWS_DEF: &str = "NVF_RT_SHADOWS";
+const RT_BOUNCE_CONTACT_DEF: &str = "NVF_RT_BOUNCE_CONTACT";
+const RT_HALF_CONTACT_DEF: &str = "NVF_RT_HALF_CONTACT";
+const RT_CONTACT_AO_DEF: &str = "NVF_RT_CONTACT_AO";
+const RT_CONTACT_DARKER_DEF: &str = "NVF_RT_CONTACT_DARKER";
+
+/// Screen-space and half-resolution contact occlusion on the indoor probe bounce.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ContactAo {
+    Replace,
+    Darker,
+    Stack,
+}
+
+impl ContactAo {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Replace => "replace",
+            Self::Darker => "darker",
+            Self::Stack => "stack",
+        }
+    }
+}
+
+static RT_BOUNCE_CONTACT: std::sync::OnceLock<(bool, bool, ContactAo)> = std::sync::OnceLock::new();
+
+/// Enable the pronounced-look contact rays in eligible world pipelines for this run.
+pub fn set_rt_bounce_contact(on: bool, half: bool, ao: ContactAo) {
+    let _ = RT_BOUNCE_CONTACT.set((on, half, ao));
+}
+
+/// The run's RT lamp shadows switch ([`set_rt_shadows`]).
+static RT_SHADOWS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Fix the run's RT lamp shadows switch before the first NIF pipeline is specialized (nvforever
+/// `rt_shadows`, its aid's `hard` arm). Once a run.
+pub fn set_rt_shadows(on: bool) {
+    let _ = RT_SHADOWS.set(on);
+}
+
+/// Whether NIF main-pass pipelines of views with the RT effects' bindings get [`RT_SHADOWS_DEF`].
+pub fn rt_shadows() -> bool {
+    *RT_SHADOWS.get_or_init(|| false)
+}
+
+/// Whether the main-pass pipeline of a NIF surface may trace in a view with the RT effects'
+/// bindings ([`MeshPipelineKey::NVF_RT_EFFECTS`]): the surfaces that read the bounce volume
+/// ([`reads_rtgi_volume`]'s rule without its bit: opaque or alpha-tested world shapes, not
+/// blended, added, refracting, first-person, Pip-Boy or landscape ones).
+pub fn traces_rt_effects(surface: &NifSurfaceKey, mesh_key: MeshPipelineKey) -> bool {
+    let blend = mesh_key.intersection(MeshPipelineKey::BLEND_RESERVED_BITS);
+    mesh_key.contains(MeshPipelineKey::NVF_RT_EFFECTS)
+        && (blend == MeshPipelineKey::BLEND_OPAQUE || blend == MeshPipelineKey::BLEND_ALPHA_TO_COVERAGE)
+        && !(surface.refract || surface.first_person || surface.pipboy_screen || surface.add_linear || surface.depth_write || surface.terrain_layer)
+}
+
+/// The RT defs a NIF pipeline gets where [`traces_rt_effects`], in the main pass only (never a
+/// prepass or a shadow pass, whose views have no such bindings and whose layouts are not the
+/// mesh view's): [`RT_SPIKE_DEF`] where `spike`, else [`RT_SHADOWS_DEF`] where `shadows`.
+pub fn rt_defs(surface: &NifSurfaceKey, mesh_key: MeshPipelineKey, prepass: bool, spike: bool, shadows: bool) -> &'static [&'static str] {
+    if prepass || !traces_rt_effects(surface, mesh_key) {
+        &[]
+    } else if spike {
+        &[RT_SPIKE_DEF]
+    } else if shadows {
+        &[RT_SHADOWS_DEF]
+    } else {
+        &[]
+    }
+}
+
+/// Give a pipeline its RT defs ([`rt_defs`]); none while the spike and the shadows are off
+/// ([`rt_spike`], [`rt_shadows`]).
+fn rt_effects_opt_in(descriptor: &mut RenderPipelineDescriptor, surface: &NifSurfaceKey, mesh_key: MeshPipelineKey) {
+    let prepass = descriptor.vertex.shader_defs.contains(&ShaderDefVal::from("PREPASS_PIPELINE"));
+    let defs = rt_defs(surface, mesh_key, prepass, rt_spike(), rt_shadows());
+    if let (false, Some(fragment)) = (defs.is_empty(), descriptor.fragment.as_mut()) {
+        fragment.shader_defs.extend(defs.iter().map(|d| ShaderDefVal::from(*d)));
+        // Not under Physical lighting: the contact terms live in the display hook's light
+        // (nvforever rtgi_volume.wesl `nvf_rtgi_light`), which the physical light loop does not call.
+        if defs.contains(&RT_SHADOWS_DEF) && reads_rtgi_volume(surface, mesh_key) && !crate::authored::physical_pbr() {
+            if let Some((true, half, ao)) = RT_BOUNCE_CONTACT.get().copied() {
+                fragment.shader_defs.push(RT_BOUNCE_CONTACT_DEF.into());
+                if half {
+                    fragment.shader_defs.push(RT_HALF_CONTACT_DEF.into());
+                    if ao != ContactAo::Stack && fragment.shader_defs.contains(&AMBIENT_OCCLUSION_DEF.into()) {
+                        fragment.shader_defs.push(RT_CONTACT_AO_DEF.into());
+                        if ao == ContactAo::Darker {
+                            fragment.shader_defs.push(RT_CONTACT_DARKER_DEF.into());
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Take the RT defs ([`rt_defs`]) from a pipeline again (the mesh terrain blend's, as
+/// [`rtgi_volume_opt_out`]).
+pub(crate) fn rt_effects_opt_out(descriptor: &mut RenderPipelineDescriptor) {
+    if let Some(fragment) = descriptor.fragment.as_mut() {
+        let defs = [RT_SPIKE_DEF, RT_SHADOWS_DEF, RT_BOUNCE_CONTACT_DEF, RT_HALF_CONTACT_DEF, RT_CONTACT_AO_DEF, RT_CONTACT_DARKER_DEF].map(ShaderDefVal::from);
+        fragment.shader_defs.retain(|d| !defs.contains(d));
     }
 }
 
@@ -595,18 +799,18 @@ pub(crate) fn rtgi_volume_opt_out(descriptor: &mut RenderPipelineDescriptor) {
 /// batch. Without bindless the values are a uniform at binding 50 and the textures at 51
 /// to 56, Bevy's numbering for extensions.
 ///
-/// Outside macOS and iOS, a slab holds at most 512 resources (Bevy's default is 2,048): a slab is
-/// sent to the GPU whole when any material in it changes, and animated or hour-driven
-/// materials change every frame, more of them at night; with the smaller slabs the render
-/// graph took 30-40 % less time and the material writes about half, on two-lap tours with
-/// the owner's settings (docs/design/streaming-hitches.md §3.1) [observed 2026-10-28].
-/// On macOS and iOS, use Bevy's default so the allocator and the base material's
-/// shared binding arrays use the same limit.
+/// Outside macOS, iOS, and Android, a slab holds up to 16,384 resources (matching Bevy's
+/// `AUTO_BINDLESS_SLAB_RESOURCE_LIMIT`, with sampler arrays capped separately at
+/// `SAMPLER_BINDLESS_LIMIT`), paired with partial dirty-range `MaterialDataBuffer`
+/// uploads and `ViewVisibility`-gated rig material animation so fewer slabs are bound per pass.
+/// On Android a slab holds 2,048 resources; on macOS and iOS, use Bevy's default so the
+/// allocator and the base material's shared binding arrays use the same limit.
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone)]
 #[data(50, NifSurfaceUniform, binding_array(101))]
 #[cfg_attr(any(target_os = "macos", target_os = "ios"), bindless(index_table(range(50..57), binding(100))))]
-#[cfg_attr(not(any(target_os = "macos", target_os = "ios")), bindless(limit(512), index_table(range(50..57), binding(100))))]
-#[bind_group_data(NifSurfaceKey)]
+#[cfg_attr(target_os = "android", bindless(limit(2048), index_table(range(50..57), binding(100))))]
+#[cfg_attr(not(any(target_os = "macos", target_os = "ios", target_os = "android")), bindless(limit(16384), index_table(range(50..57), binding(100))))]
+#[bind_group_data(NifSurfacePipelineKey)]
 pub struct NifSurface {
     /// Start angle, stop angle (cosines), start opacity, stop opacity; constant opacity 1
     /// when the shape has no falloff ([`Falloff::NONE`]).
@@ -997,6 +1201,66 @@ impl NifSurfaceKey {
     }
 }
 
+/// The surface features, whether the material can discard via its custom coverage,
+/// and whether the depth prepass needs `nif_surface()` for `alpha_cut` or `holes`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct NifSurfacePipelineKey {
+    pub(crate) surface: NifSurfaceKey,
+    pub(crate) custom_coverage: bool,
+    pub(crate) prepass_surface: bool,
+}
+
+impl From<&NifSurface> for NifSurfacePipelineKey {
+    fn from(surface: &NifSurface) -> Self {
+        Self {
+            surface: surface.into(),
+            custom_coverage: custom_coverage(surface.alpha_cut, surface.holes.x, surface.falloff),
+            prepass_surface: prepass_surface(surface.alpha_cut, surface.holes.x),
+        }
+    }
+}
+
+pub(crate) fn custom_coverage(alpha_cut: f32, holes_cut: f32, falloff: Vec4) -> bool {
+    alpha_cut != 0.0 || (0.0..255.0).contains(&holes_cut) || falloff.z < 0.0 || falloff.w < 0.0
+}
+
+pub(crate) fn prepass_surface(alpha_cut: f32, holes_cut: f32) -> bool {
+    alpha_cut > 0.0 || (0.0..255.0).contains(&holes_cut)
+}
+
+fn specialize_nif_coverage(
+    descriptor: &mut RenderPipelineDescriptor,
+    mesh_key: MeshPipelineKey,
+    key: &NifSurfacePipelineKey,
+) {
+    let Some(fragment) = descriptor.fragment.as_mut() else {
+        return;
+    };
+    let has = |def| fragment.shader_defs.contains(&ShaderDefVal::from(def));
+    let dither = has("VISIBILITY_RANGE_DITHER");
+    let stock_cut = mesh_key.contains(MeshPipelineKey::MAY_DISCARD);
+    let may_discard = if fragment.shader == NIF_PREPASS_SHADER {
+        if key.prepass_surface {
+            fragment.shader_defs.push("NVF_PREPASS_SURFACE".into());
+        }
+        dither || stock_cut
+    } else {
+        key.surface.refract
+            || key.custom_coverage
+            || dither
+            || has("SOFT_EDGES")
+            || (stock_cut && !has("PREPASS_COVERAGE"))
+            || fragment
+                .targets
+                .iter()
+                .flatten()
+                .any(|target| target.blend.is_some())
+    };
+    if may_discard {
+        fragment.shader_defs.push("NIF_MAY_DISCARD".into());
+    }
+}
+
 /// The main-pass fragment definition of a landscape material (module notes, "Landscape
 /// layers"). The blended layers are in no prepass and cast no shadows; an opaque base is
 /// opaque in both whatever its texture's alpha.
@@ -1024,55 +1288,57 @@ impl MaterialExtension for NifSurface {
         _: &MeshVertexBufferLayoutRef,
         key: MaterialExtensionKey<Self>,
     ) -> Result<(), SpecializedMeshPipelineError> {
+        let surface = &key.bind_group_data.surface;
         nif_prepass(descriptor, key.mesh_key);
-        if key.bind_group_data.shadow_both_sides {
+        if key.bind_group_data.surface.shadow_both_sides {
             shadow_both_sides(descriptor, key.mesh_key);
         }
         // HDR output (nvforever hdr.rs): hot light keeps the strength it emits above white.
-        if key.bind_group_data.hdr {
+        // Prepass shaders never read `NVF_HDR`.
+        if surface.hdr && !descriptor.vertex.shader_defs.contains(&ShaderDefVal::from("PREPASS_PIPELINE")) {
             if let Some(fragment) = descriptor.fragment.as_mut() {
                 fragment.shader_defs.push("NVF_HDR".into());
             }
         }
-        if key.bind_group_data.soft && !descriptor.vertex.shader_defs.contains(&ShaderDefVal::from("PREPASS_PIPELINE")) {
+        if surface.soft && !descriptor.vertex.shader_defs.contains(&ShaderDefVal::from("PREPASS_PIPELINE")) {
             if let Some(fragment) = descriptor.fragment.as_mut() {
                 fragment.shader_defs.push("NVF_SOFT_FADE".into());
             }
         }
-        if key.bind_group_data.first_person {
+        if surface.first_person {
             first_person_depth(descriptor, key.mesh_key);
         }
-        if !key.bind_group_data.hard_edges {
+        if !surface.hard_edges {
             // A first-person shape writes its own depth in both passes (below), a
             // refracting one is in no prepass: the edge stays the main pass's.
-            if key.bind_group_data.first_person || key.bind_group_data.refract || !prepass_coverage(descriptor, key.mesh_key, NIF_PREPASS_SHADER, None) {
+            if surface.first_person || surface.refract || !prepass_coverage(descriptor, key.mesh_key, NIF_PREPASS_SHADER, None) {
                 alpha_to_coverage_edges(descriptor, key.mesh_key);
             }
         }
-        if key.bind_group_data.shade_light && !descriptor.vertex.shader_defs.contains(&ShaderDefVal::from("PREPASS_PIPELINE")) {
+        if surface.shade_light && !descriptor.vertex.shader_defs.contains(&ShaderDefVal::from("PREPASS_PIPELINE")) {
             if let Some(fragment) = descriptor.fragment.as_mut() {
                 fragment.shader_defs.push("SHADE_LIGHT".into());
             }
         }
-        if key.bind_group_data.facegen && !descriptor.vertex.shader_defs.contains(&ShaderDefVal::from("PREPASS_PIPELINE")) {
+        if surface.facegen && !descriptor.vertex.shader_defs.contains(&ShaderDefVal::from("PREPASS_PIPELINE")) {
             if let Some(fragment) = descriptor.fragment.as_mut() {
                 fragment.shader_defs.push("FACEGEN_TINT".into());
             }
         }
-        if key.bind_group_data.add_linear && !descriptor.vertex.shader_defs.contains(&ShaderDefVal::from("PREPASS_PIPELINE")) {
+        if surface.add_linear && !descriptor.vertex.shader_defs.contains(&ShaderDefVal::from("PREPASS_PIPELINE")) {
             if let Some(fragment) = descriptor.fragment.as_mut() {
                 fragment.shader_defs.push("ADD_LINEAR".into());
             }
         }
-        if key.bind_group_data.pipboy_screen && !descriptor.vertex.shader_defs.contains(&ShaderDefVal::from("PREPASS_PIPELINE")) {
+        if surface.pipboy_screen && !descriptor.vertex.shader_defs.contains(&ShaderDefVal::from("PREPASS_PIPELINE")) {
             if let Some(fragment) = descriptor.fragment.as_mut() {
                 fragment.shader_defs.push("PIPBOY_SCREEN".into());
             }
         }
-        if key.bind_group_data.anti_tiling {
+        if surface.anti_tiling {
             crate::terrain_sampling::anti_tiling_defs(descriptor, true);
         }
-        if key.bind_group_data.terrain_layer {
+        if surface.terrain_layer {
             terrain_layer_def(descriptor);
         }
         // The ambient occlusion in the lighting (module notes of nvforever ssao_lighting.rs):
@@ -1080,17 +1346,18 @@ impl MaterialExtension for NifSurface {
         // the landscape's blended layers and surface decals lie on the prepass's surface.
         // Blended depth-writing shapes (hair, cut-outs) stay out because Bevy leaves blended
         // draws out of the depth prepass.
-        apply_ambient_occlusion_policy(descriptor, &key.bind_group_data, key.mesh_key);
-        rtgi_volume_opt_in(descriptor, &key.bind_group_data, key.mesh_key);
-        if key.bind_group_data.refract {
+        apply_ambient_occlusion_policy(descriptor, surface, key.mesh_key);
+        rtgi_volume_opt_in(descriptor, surface, key.mesh_key);
+        rt_effects_opt_in(descriptor, surface, key.mesh_key);
+        if surface.refract {
             refraction_pipeline(descriptor);
-        } else if key.bind_group_data.depth_write && !descriptor.vertex.shader_defs.contains(&ShaderDefVal::from("PREPASS_PIPELINE")) {
+        } else if surface.depth_write && !descriptor.vertex.shader_defs.contains(&ShaderDefVal::from("PREPASS_PIPELINE")) {
             if let Some(depth_stencil) = descriptor.depth_stencil.as_mut() {
                 depth_stencil.depth_write_enabled = Some(true);
             }
         }
         // A first-person shape writes its own depth, a refracting one is in no prepass.
-        if !key.bind_group_data.first_person && !key.bind_group_data.refract {
+        if !surface.first_person && !surface.refract {
             depth_equal(descriptor, key.mesh_key);
         }
         // A channel view of the authored materials' inputs (crate::authored::PbrView; off
@@ -1119,11 +1386,11 @@ impl MaterialExtension for NifSurface {
         // before skin (an eye may carry a FaceGen offset, which keys it as skin); hair's strand
         // shading only under Physical lighting too.
         let sss_def: &[&str] = if crate::authored::sss_enabled() {
-            if key.bind_group_data.eye {
+            if surface.eye {
                 &["NVF_EYE"]
-            } else if key.bind_group_data.skin {
+            } else if surface.skin {
                 &["NVF_SKIN_SSS"]
-            } else if key.bind_group_data.hair && crate::authored::physical_pbr() {
+            } else if surface.hair && crate::authored::physical_pbr() {
                 &["NVF_HAIR"]
             } else {
                 &[]
@@ -1133,11 +1400,11 @@ impl MaterialExtension for NifSurface {
         };
         // Outfits and armour without an authored set, by material class, under Physical lighting.
         let outfit_def: &[&str] = if crate::authored::physical_pbr()
-            && key.bind_group_data.outfit
-            && !key.bind_group_data.eye
-            && !key.bind_group_data.skin
-            && !key.bind_group_data.foliage
-            && !key.bind_group_data.hair
+            && surface.outfit
+            && !surface.eye
+            && !surface.skin
+            && !surface.foliage
+            && !surface.hair
         {
             &["NVF_OUTFIT"]
         } else {
@@ -1149,7 +1416,7 @@ impl MaterialExtension for NifSurface {
                 fragment.shader_defs.extend(view_defs.iter().chain(metallic_def).chain(mask_def).chain(reflect_def).chain(metal_def).chain(physical_def).chain(sss_def).chain(outfit_def).map(|d| ShaderDefVal::from(*d)));
             }
         }
-        if skin_split_applies(crate::authored::screen_sss_enabled(), descriptor, key.mesh_key, &key.bind_group_data, view_defs.is_empty()) {
+        if skin_split_applies(crate::authored::screen_sss_enabled(), descriptor, key.mesh_key, surface, view_defs.is_empty()) {
             if let Some(fragment) = descriptor.fragment.as_mut() {
                 push_shader_def_once(&mut fragment.shader_defs, &ShaderDefVal::from(crate::authored::SKIN_SPLIT_DEF));
             }
@@ -1157,10 +1424,11 @@ impl MaterialExtension for NifSurface {
         // StandardMaterial has set the rasteriser's bias from the material's depth bias.
         if let Some(depth_stencil) = descriptor.depth_stencil.as_mut() {
             depth_stencil.bias.constant = raster_bias(depth_stencil.bias.constant);
-            if key.bind_group_data.decal {
+            if surface.decal {
                 depth_stencil.bias = decal_bias(depth_stencil.bias);
             }
         }
+        specialize_nif_coverage(descriptor, key.mesh_key, &key.bind_group_data);
         Ok(())
     }
 }
@@ -1397,8 +1665,8 @@ fn respecialize_on_hdr_switch(mut seen: Local<bool>, mut materials: ResMut<Asset
 ///
 /// The game adds colour × alpha to the frame's display values [hypothesis,
 /// docs/spec-notes/nif.md §6 "Additive blend"]. Bevy adds linear light, so the shader
-/// reads the frame behind the shape (Bevy's copy of the opaque frame, which
-/// [`TransmissionAnchor`] keeps in every view), adds in display values and returns the
+/// reads the frame behind the shape (Bevy's copy of the opaque frame, requested by
+/// [`TransmissionAnchor`]), adds in display values and returns the
 /// difference in linear light. The sum is held to [`ADD_DISPLAY_MAX`] (or the frame's
 /// own value, if brighter).
 pub fn add_display(colour: Vec3, alpha: f32, behind: Vec3) -> Vec3 {
@@ -1461,13 +1729,12 @@ impl Plugin for NifMaterialPlugin {
         // and by this crate's nif_material.wesl only with TERRAIN_ANTI_TILING.
         load_internal_asset!(app, crate::terrain_sampling::SAMPLING_SHADER, "terrain_sampling.wesl", |s, _| Shader::from_wesl(s, "embedded://nvf_assets/terrain_sampling.wesl"));
         load_internal_asset!(app, crate::terrain_sampling::PBR_SHADER, "terrain_pbr.wesl", |s, _| Shader::from_wesl(s, "embedded://nvf_assets/terrain_pbr.wesl"));
-        // Every 3D camera gets the view transmission texture, as each one had before Bevy
-        // 0.20 made `ScreenSpaceTransmission` opt-in: the refraction here and the water
-        // (nvforever water.rs) read it, and their shaders bind it unconditionally.
-        app.register_required_components::<Camera3d, bevy::pbr::ScreenSpaceTransmission>();
+        // [design] Keep the shader binding in every view. Views using only the
+        // fallback texture skip preparing and copying the opaque frame.
+        app.register_required_components_with::<Camera3d, ScreenSpaceTransmission>(|| ScreenSpaceTransmission { steps: 0, ..default() });
         app.add_plugins(MaterialPlugin::<NifMaterial>::default())
             .init_resource::<BlendedCutouts>()
-            .add_systems(Startup, spawn_transmission_anchor)
+            .init_resource::<TransmissionAnchorAssets>()
             .add_systems(Update, respecialize_on_hdr_switch)
             .add_systems(PostUpdate, (apply_blended_cutouts.in_set(BlendedCutoutSystems), see_through_casts_no_shadow.in_set(SeeThroughShadowSystems)));
         // The authored materials' debug switches are read once, at the start, and the run's
@@ -1510,45 +1777,65 @@ pub fn see_through_shadow_system() -> bevy::ecs::schedule::ScheduleConfigs<bevy:
     see_through_casts_no_shadow.in_set(SeeThroughShadowSystems)
 }
 
-/// Keeps Bevy's copy of the opaque frame (the view transmission texture) in every 3D
-/// view, for additive shapes to read what lies behind them ([`add_display`]). Bevy makes
-/// the copy only for a view with something in its transmissive phase (an opaque material
-/// that reads the texture: water, refracting shapes); without it the shader reads a white
-/// stand-in. This is such a material on a triangle of no area, in every render layer and
-/// never culled, so it draws nothing [engineering choice; cost: one copy of the frame per
-/// view and frame, which a view with water in sight made already].
+/// Whether the additive shader samples the opaque frame for display-space blending.
+pub fn needs_add_display_transmission(material: &NifMaterial) -> bool {
+    material.base.alpha_mode == AlphaMode::Add && !material.extension.add_linear
+}
+
+/// Whether the NIF shader refracts or Bevy queues the material as a transmission reader.
+pub fn needs_refract_transmission(material: &NifMaterial) -> bool {
+    material.extension.refract || material.base.specular_transmission > 0.0
+}
+
+/// A zero-area transmissive mesh that requests an opaque copy for shader readers
+/// such as display-space additive meshes, even while native materials prepare [design].
 #[derive(Component)]
 pub struct TransmissionAnchor;
 
-/// Render layers the anchor is in: every layer a view of the game uses.
-const ANCHOR_LAYERS: usize = 32;
+/// Prepare the small mesh and material ahead of visibility so a view can queue the
+/// anchor on the first frame it needs a copy.
+#[derive(Resource)]
+pub struct TransmissionAnchorAssets {
+    mesh: Handle<Mesh>,
+    material: Handle<NifMaterial>,
+}
 
-fn spawn_transmission_anchor(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials: ResMut<Assets<NifMaterial>>) {
-    use bevy::asset::RenderAssetUsages;
-    use bevy::mesh::PrimitiveTopology;
-    let mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD)
-        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, vec![[0.0f32; 3]; 3])
-        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0f32, 0.0, 1.0]; 3])
-        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, vec![[0.0f32; 2]; 3]);
-    // Opaque and reading the texture (specular transmission), so in the transmissive
-    // phase; the refraction pipeline writes no depth, and every fragment would fall below
-    // the cut.
-    let material = NifMaterial {
-        base: StandardMaterial { base_color: Color::NONE, unlit: true, specular_transmission: 1.0, ..default() },
-        extension: NifSurface { refract: true, alpha_cut: 1.0, ..default() },
-    };
-    commands.spawn((
-        Name::new("Transmission anchor"),
-        TransmissionAnchor,
-        Mesh3d(meshes.add(mesh)),
-        MeshMaterial3d(materials.add(material)),
-        Transform::IDENTITY,
-        Visibility::Visible,
-        bevy::camera::visibility::NoFrustumCulling,
-        bevy::camera::visibility::RenderLayers::from_layers(&(0..ANCHOR_LAYERS).collect::<Vec<_>>()),
-        bevy::light::NotShadowCaster,
-        bevy::light::NotShadowReceiver,
-    ));
+impl FromWorld for TransmissionAnchorAssets {
+    fn from_world(world: &mut World) -> Self {
+        use bevy::asset::RenderAssetUsages;
+        use bevy::mesh::PrimitiveTopology;
+
+        let mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, vec![[0.0f32; 3]; 3])
+            .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0f32, 0.0, 1.0]; 3])
+            .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, vec![[0.0f32; 2]; 3]);
+        let material = NifMaterial {
+            base: StandardMaterial { base_color: Color::NONE, unlit: true, specular_transmission: 1.0, ..default() },
+            extension: NifSurface { refract: true, alpha_cut: 1.0, ..default() },
+        };
+        Self {
+            mesh: world.resource_mut::<Assets<Mesh>>().add(mesh),
+            material: world.resource_mut::<Assets<NifMaterial>>().add(material),
+        }
+    }
+}
+
+impl TransmissionAnchorAssets {
+    /// Create the world-layer anchor when a caller first needs it.
+    pub fn spawn(&self, commands: &mut Commands) -> Entity {
+        commands.spawn((
+            Name::new("Transmission anchor"),
+            TransmissionAnchor,
+            Mesh3d(self.mesh.clone()),
+            MeshMaterial3d(self.material.clone()),
+            Transform::IDENTITY,
+            Visibility::Hidden,
+            bevy::camera::visibility::NoFrustumCulling,
+            bevy::camera::visibility::RenderLayers::layer(0),
+            bevy::light::NotShadowCaster,
+            bevy::light::NotShadowReceiver,
+        )).id()
+    }
 }
 
 /// Whether a material is see-through: blended, added or multiplied onto what lies behind
@@ -1706,8 +1993,10 @@ mod tests {
         let slab_limit = NifMaterial::bindless_slot_count().unwrap().resolve();
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         assert_eq!(slab_limit, StandardMaterial::bindless_slot_count().unwrap().resolve());
-        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-        assert_eq!(slab_limit, 512);
+        #[cfg(target_os = "android")]
+        assert_eq!(slab_limit, 2048);
+        #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android")))]
+        assert_eq!(slab_limit, 16384);
         assert_eq!(NifSurfaceUniform::min_size().get(), 176);
         assert_eq!(NifSurfaceUniform::from(&NifSurface::default()).size().get(), 176);
         let descriptor = NifSurface::bindless_descriptor().unwrap();
@@ -1762,6 +2051,48 @@ mod tests {
     const UPSTREAM_DEPTH: (Option<bool>, Option<CompareFunction>) = (Some(true), Some(CompareFunction::GreaterEqual));
     const EQUAL_DEPTH: (Option<bool>, Option<CompareFunction>) = (Some(false), Some(CompareFunction::Equal));
 
+    /// #3009 RT look: the RT effects' defs go to the fragment of a main-pass pipeline of a view
+    /// with their bindings, on the surfaces that trace, the spike's before the shadows'; the
+    /// blend's opt-out takes them away again.
+    #[test]
+    fn the_rt_spike_def_is_the_main_pass_fragments_alone_and_only_with_the_spike() {
+        let key = NifSurfaceKey::with_hdr(&NifSurface::default(), false);
+        let bound = MeshPipelineKey::NVF_RT_EFFECTS;
+        let opaque = bound | MeshPipelineKey::BLEND_OPAQUE;
+        assert_eq!(rt_defs(&key, opaque, false, true, false), &[RT_SPIKE_DEF]);
+        assert!(rt_defs(&key, opaque, false, false, false).is_empty(), "the spike off: no def, the shader text as before");
+        assert!(rt_defs(&key, opaque, true, true, false).is_empty(), "never a prepass or a shadow pass");
+        assert!(rt_defs(&key, MeshPipelineKey::BLEND_OPAQUE, false, true, false).is_empty(), "a view without the bindings");
+        assert!(rt_defs(&key, MeshPipelineKey::NVF_RTGI_VOLUME, false, true, false).is_empty(), "the bounce volume's bit is not the RT bit");
+        assert!(rt_defs(&key, bound | MeshPipelineKey::BLEND_ALPHA, false, true, false).is_empty(), "a blended shape");
+        assert_eq!(rt_defs(&key, bound | MeshPipelineKey::BLEND_ALPHA_TO_COVERAGE, false, true, false), &[RT_SPIKE_DEF], "an alpha-tested one");
+        for odd in [
+            NifSurfaceKey { refract: true, ..key },
+            NifSurfaceKey { first_person: true, ..key },
+            NifSurfaceKey { pipboy_screen: true, ..key },
+            NifSurfaceKey { terrain_layer: true, ..key },
+            NifSurfaceKey { depth_write: true, ..key },
+        ] {
+            assert!(rt_defs(&odd, opaque, false, true, false).is_empty(), "{odd:?}");
+        }
+        // Every RT def is held back by the pipeline list where rays are off.
+        assert!(RT_SPIKE_DEF.starts_with(bevy::render::render_resource::RAY_QUERY_DEF_PREFIX));
+        assert!(RT_SHADOWS_DEF.starts_with(bevy::render::render_resource::RAY_QUERY_DEF_PREFIX));
+        // The shadows' def: the same surfaces and passes; the spike wins where both are asked.
+        assert_eq!(rt_defs(&key, opaque, false, false, true), &[RT_SHADOWS_DEF]);
+        assert_eq!(rt_defs(&key, opaque, false, true, true), &[RT_SPIKE_DEF]);
+        assert!(rt_defs(&key, opaque, true, false, true).is_empty(), "never a prepass or a shadow pass");
+        assert!(rt_defs(&key, MeshPipelineKey::BLEND_OPAQUE, false, false, true).is_empty(), "a view without the bindings");
+        assert!(rt_defs(&NifSurfaceKey { first_person: true, ..key }, opaque, false, false, true).is_empty());
+        // The opt-out takes it away again.
+        let mut d = main_pipeline(1, None);
+        let main = d.clone();
+        d.fragment.as_mut().unwrap().shader_defs.push(RT_SPIKE_DEF.into());
+        d.fragment.as_mut().unwrap().shader_defs.push(RT_SHADOWS_DEF.into());
+        rt_effects_opt_out(&mut d);
+        assert_eq!(d, main);
+    }
+
     /// #3009: the bounce light's def goes to the fragment of a main-pass pipeline that reads the
     /// volume, once, and to nothing else; the blend's opt-out leaves the descriptor as it was.
     #[test]
@@ -1787,6 +2118,45 @@ mod tests {
         assert_eq!(opted(&prepass, &key, bound), prepass);
         prepass.fragment = main.fragment.clone();
         assert_eq!(opted(&prepass, &key, bound), prepass);
+    }
+
+    /// #3009 exterior S3: the landscape's NIF materials read in a view with the bindings, opaque,
+    /// alpha-tested or blended as the layers are, never added or multiplied; the folded landscape's
+    /// main pass alone takes the def, not its prepass or the blend's bake.
+    #[test]
+    fn the_ground_reads_the_exterior_window() {
+        let key = NifSurfaceKey::with_hdr(&NifSurface::default(), false);
+        let ground = NifSurfaceKey { terrain_layer: true, ..key };
+        let bound = MeshPipelineKey::NVF_RTGI_VOLUME;
+        for blend in [MeshPipelineKey::BLEND_OPAQUE, MeshPipelineKey::BLEND_ALPHA_TO_COVERAGE, MeshPipelineKey::BLEND_ALPHA] {
+            assert!(reads_rtgi_ground(&ground, bound | blend), "{blend:?}");
+            assert!(!reads_rtgi_ground(&ground, blend), "{blend:?}: a view without the bindings");
+            assert!(!reads_rtgi_ground(&key, bound | blend), "{blend:?}: not the landscape");
+            assert!(!reads_rtgi_volume(&ground, bound | blend), "{blend:?}: the rule of the other surfaces stands");
+        }
+        for blend in [MeshPipelineKey::BLEND_PREMULTIPLIED_ALPHA, MeshPipelineKey::BLEND_MULTIPLY] {
+            assert!(!reads_rtgi_ground(&ground, bound | blend), "{blend:?}");
+        }
+        for odd in [NifSurfaceKey { refract: true, ..ground }, NifSurfaceKey { first_person: true, ..ground }, NifSurfaceKey { add_linear: true, ..ground }, NifSurfaceKey { depth_write: true, ..ground }] {
+            assert!(!reads_rtgi_ground(&odd, bound), "{odd:?}");
+        }
+        let main = main_pipeline(1, None);
+        let mut d = main.clone();
+        rtgi_volume_opt_in(&mut d, &ground, bound | MeshPipelineKey::BLEND_ALPHA);
+        assert_eq!(d.fragment.as_ref().unwrap().shader_defs, vec![ShaderDefVal::from(RTGI_VOLUME_DEF)], "a blended layer");
+        let folded = |d: &RenderPipelineDescriptor, key, bake| {
+            let mut d = d.clone();
+            rtgi_ground_opt_in(&mut d, key, bake);
+            d
+        };
+        assert_eq!(folded(&main, bound, false).fragment.unwrap().shader_defs, vec![ShaderDefVal::from(RTGI_VOLUME_DEF)]);
+        assert_eq!(folded(&main, MeshPipelineKey::NONE, false), main, "a view without the bindings");
+        assert_eq!(folded(&main, bound, true), main, "the mesh terrain blend's bake");
+        assert_eq!(folded(&main, bound | MeshPipelineKey::BLEND_ALPHA, false), main, "the folded landscape is opaque");
+        let mut prepass = prepass_pipeline(1);
+        assert_eq!(folded(&prepass, bound, false), prepass);
+        prepass.fragment = main.fragment.clone();
+        assert_eq!(folded(&prepass, bound, false), prepass);
     }
 
     #[test]
@@ -1920,6 +2290,68 @@ mod tests {
             soft_edges(&mut main, key);
             assert!(!has(&main, "SOFT_EDGES") && !has(&main, "PREPASS_COVERAGE"), "{key:?}");
             assert_eq!(depth_state(&main), EQUAL_DEPTH, "{key:?}");
+        }
+    }
+
+    #[test]
+    fn nif_coverage_specialization_keeps_custom_cuts_and_prepass_coverage() {
+        let discard = |descriptor: &RenderPipelineDescriptor| {
+            descriptor
+                .fragment
+                .as_ref()
+                .unwrap()
+                .shader_defs
+                .contains(&"NIF_MAY_DISCARD".into())
+        };
+        let opaque = NifSurfacePipelineKey::from(&NifSurface::default());
+        assert!(!opaque.custom_coverage);
+        let mut descriptor = main_pipeline(4, None);
+        specialize_nif_coverage(&mut descriptor, MeshPipelineKey::DEPTH_PREPASS, &opaque);
+        assert!(!discard(&descriptor));
+
+        let mask = MeshPipelineKey::DEPTH_PREPASS | MeshPipelineKey::MAY_DISCARD;
+        descriptor
+            .fragment
+            .as_mut()
+            .unwrap()
+            .shader_defs
+            .push("PREPASS_COVERAGE".into());
+        specialize_nif_coverage(&mut descriptor, mask, &opaque);
+        assert!(!discard(&descriptor));
+
+        for surface in [
+            NifSurface {
+                alpha_cut: 0.4,
+                ..default()
+            },
+            NifSurface {
+                holes: Vec4::new(127.0, 4.0, 0.0, 0.0),
+                ..default()
+            },
+            NifSurface {
+                refract: true,
+                ..default()
+            },
+        ] {
+            let mut descriptor = descriptor.clone();
+            specialize_nif_coverage(
+                &mut descriptor,
+                mask,
+                &NifSurfacePipelineKey::from(&surface),
+            );
+            assert!(discard(&descriptor));
+        }
+
+        for def in ["VISIBILITY_RANGE_DITHER", "SOFT_EDGES"] {
+            let mut descriptor = main_pipeline(4, None);
+            descriptor
+                .fragment
+                .as_mut()
+                .unwrap()
+                .shader_defs
+                .push(def.into());
+            specialize_nif_coverage(&mut descriptor, MeshPipelineKey::DEPTH_PREPASS, &opaque);
+            assert!(discard(&descriptor));
         }
     }
 

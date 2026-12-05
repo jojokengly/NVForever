@@ -159,6 +159,27 @@ back over the prepass depth (upscaler/prep.rs `expand_depth`), visible rocks, po
 plants were culled. The culling stays an experiment behind `NVF_OCCLUSION_CULLING=1`
 (nvforever gpu_occlusion.rs).
 
+[design] Round 13 render-pipeline and bind-group cache updates:
+- `src/core_3d/mod.rs` and `src/prepass/mod.rs`: `Opaque3dBatchSetKey::cmp` and
+  `OpaqueNoLightmap3dBatchSetKey::cmp` sort the material layout group and bind-group slab
+  above the top 2 hierarchy-change bits, assign `PhaseItem::PHASE_SLOT` indices for O(1)
+  phase-table lookup, and tie-break equal-distance `Transparent3d` items by sort key,
+  draw function, and pipeline without changing `Transparent3d`'s public struct fields.
+- `src/tonemapping/node.rs` and `src/upscaling/node.rs`: widen `TonemappingBindGroupCache`
+  and `UpscalingBindGroupCache` to 4-slot per-view LRU caches keyed by view `Entity` and
+  cache resolved `BindGroupLayout`s.
+- `src/mip_generation/experimental/depth.rs`: pre-resolve `BindGroupLayout` once on
+  `DownsampleDepthPipeline` at pipeline creation.
+[design] Android's main camera opts into `DiscardUnusedMainPassAttachments`. The
+transparent pass still loads opaque depth and resolves into single-sample color.
+At the end of the pass it may discard the private main depth and multisampled
+color source. Shared attachments, order-independent transparency and depth
+available to shaders keep their stores. Earlier passes still preserve attachment
+contents for subsequent passes. wgpu 30.0.1 documents
+[`StoreOp::Discard`](https://docs.rs/wgpu/30.0.1/wgpu/enum.StoreOp.html#variant.Discard)
+and the single-pass restrictions on
+[`TRANSIENT_ATTACHMENT`](https://docs.rs/wgpu/30.0.1/wgpu/struct.TextureUsages.html#associatedconstant.TRANSIENT_ATTACHMENT).
+
 Source: crates.io `bevy_core_pipeline` 0.20.1, archive SHA-256
 `2463cf477b683bfe8567c43142295d00ed980f8e2a293c0a69e2f9e10e9c0aaf`.
 
@@ -297,6 +318,10 @@ Upstream resolves the whole target at the end of the opaque, transmissive and tr
 passes and copies it once: three resolves and a copy where one resolve to the transmission
 texture and one to the main texture are read. Without multisampling, with a resolution
 override, or when the transparent phase is empty, upstream's path runs unchanged.
+
+Demand-driven transmission is marked `NVForever demand-driven transmission` in
+`src/transmission/texture.rs`. It removes the retained `ViewTransmissionTexture` when
+the view no longer needs an opaque copy so the texture cache can reclaim it.
 
 [documented: `bevy_pbr/src/material.rs`, `decal/forward.rs`, `transmission/`]
 A forward decal can opt into the scene color used for refraction. The transmission
@@ -656,6 +681,12 @@ This keeps both systems O(changed components + entities referencing changed asse
 scanning every mesh entity whenever any mesh or material asset event fires. Drop this patch if
 upstream Bevy indexes `AssetChanged` lookups by asset ID.
 
+Pilot frame specialization (#5148), in `src/material.rs` and `src/wireframe.rs`:
+[design] `PilotFrame` marks the first substep before render extraction. Both collectors
+clear their changed and removed records only on that substep, then accumulate records
+from the remaining substeps until extraction. At 1×, the usual single-step
+clear-and-extract cycle applies.
+
 Another change (sun visibility, #2670 and #2671, docs/design/sun-visibility.md), each part
 marked `NVForever sun visibility`, for nvforever's `sun_visibility.rs`:
 
@@ -747,10 +778,39 @@ the component only where something asks for a volume, which a developer aid alon
   move up by one more and end at bit 51, still below the base mesh key's bits from 58), set by
   `check_views_need_specialization` from the same component. No shader def follows from it:
   nvf-assets' NIF material pushes `NVF_RTGI_VOLUME` for the pipelines that read the bindings.
+- `src/render/mesh_view_bindings.rs` and `src/material.rs`: `DrawMaterial` ends with the render
+  command `NvfRtgiDrawn`, which runs only once the draw before it was issued, and then, for a
+  pipeline in the resource `NvfRtgiDrawWatch`, notes there the volume texture the view's bind
+  group was made with (`MeshViewBindGroup::nvf_rtgi_texture`, set where the group is made: the
+  group bound, not the component, which a view whose group was not made again could disagree
+  with). nvforever's bounce light on entry (`rtgi_volume/entry`, behind its row or developer aid) inserts
+  the resource once and fills its pipelines only while a volume waits for its first draw; without
+  the resource the command does nothing and draws are upstream's.
 
 Bevy inserts no such component; without it the layouts and shader defs are upstream's, and the
 pipeline keys are the same keys numbered differently. A meshlet view must not get it.
 
+Another change (the RT look's lamp shadows, slice S1a, #3009, docs/design/rt-shadows.md), each
+part marked `NVForever RT effects`, for nvforever's `rt_shadows`, built as the RTGI volume's.
+nvforever inserts the component only behind its developer aid `NVF_PLAY_DEBUG_RT_SHADOWS`, on a
+device with ray queries whose stage limits it admitted:
+
+- `src/render/mesh_view_bindings.rs`: the render-world view component `NvfRtEffectsBindings` (a
+  top level acceleration structure and a uniform buffer), the layout key bit
+  `MeshPipelineViewLayoutKey::NVF_RT_EFFECTS` (22) and bindings 53-56 of the mesh view bind
+  group (53 the structure, 54 the slots' uniform; since slice S1b 55 the RT pass's half-res
+  visibility and 56 its view distances, unfilterable float textures), fragment stage only,
+  present only for a view with it (made by the public `nvf_rt_effects_layout_entries`); the
+  counter `NVF_RT_EFFECTS_VIEW_BIND_GROUPS`.
+- `src/render/mesh.rs`: `MeshPipelineKey::NVF_RT_EFFECTS` (bit 32; the packed fields above it
+  move up by one more and end at bit 53, below the base mesh key's bits from 58), set by
+  `check_views_need_specialization` from the same component. No shader def follows from it:
+  nvf-assets' NIF material pushes its own (`NVF_RT_SPIKE` in S1a), under which alone
+  `enable wgpu_ray_query;` and the declarations compile.
+
+Why vendored: the mesh view layout is bevy_pbr's own and has no extension point; the same
+component has to drive the key, the layout and the bind group in one frame (review of the plan,
+R1.2.2).
 Two more for the ALCS row (the ALC shadows' rewrite, 2026-11-24;
 docs/design/graphics-enhanced.md §3.17 "Rewrite of 2026-11-24"):
 
@@ -857,8 +917,7 @@ for nvforever's `sss/screen.rs`, built the same way as the ambient occlusion's:
   at binding 52), the layout key bit `MeshPipelineViewLayoutKey::NVF_SKIN_ALBEDO` (21) and
   bindings 51–52 of the mesh view bind group, present only for a view with it.
 - `src/render/mesh.rs`: `MeshPipelineKey::NVF_SKIN_ALBEDO` (bit 31, after the RTGI volume's
-  30, so the last flag; the bit fields above it move up by one more, the colour target format
-  then ending at bit 52, still below the base mesh key's bits from 58), set by
+  30 and before the RT effects' 32), set by
   `check_views_need_specialization` from the same component, and the shader def of the same
   name.
 
@@ -871,6 +930,29 @@ Also `src/render/pbr_functions.wesl` (the `NVForever shadow early-out` blocks be
 nvforever's `NVF_SKIN_SSS` or `NVF_HAIR` defs, the facing test is the geometric normal's,
 to 30 degrees past the terminator (`@elif`), since the skin's and the hair's light wraps
 past it.
+
+Another change (Bend Studio wave-parallel screen-space shadows for the outdoor sun), each
+part marked `NVForever Bend screen-space shadows`, for nvforever's `bend_shadows.rs`, built
+the same way as ambient occlusion's:
+
+- `src/render/mesh_view_bindings.rs`: the render-world view component `NvfBendShadowsBindings`
+  (an unfilterable float 2D shadow-mask texture read with `textureLoad`), the layout key
+  bit `MeshPipelineViewLayoutKey::NVF_BEND_SHADOWS` (22) and binding 53 of the mesh view
+  bind group, present only for a view with it.
+- `src/render/mesh.rs`: `MeshPipelineKey::NVF_BEND_SHADOWS` (bit 32, after skin colour's 31,
+  so the last flag; the packed fields above it move up by one more and end at bit 53, still
+  below the base mesh key's bits from 58, which the file's `const_assert_eq!` checks), set by
+  `check_views_need_specialization` from the same component, and the shader def of the same
+  name, pushed only for a pipeline that writes depth (explicitly opted out for refracting
+  surfaces and opted in for landscape layers and NIF surface decals in `nif_material.rs`).
+- `src/decal/forward.rs`: `ForwardDecalMaterialExt::specialize` pushes `NVF_BEND_SHADOWS` to
+  vertex and fragment shader defs (when not already present and not `PREPASS_PIPELINE`)
+  whenever `key.mesh_key` has `MeshPipelineKey::NVF_BEND_SHADOWS`, since forward decals
+  project onto the prepass depth surface without writing depth.
+
+The shader that reads the binding is nvforever's (`bend_shadows_lighting.wesl`, patched into
+`apply_pbr_lighting` at run time by `bend_shadows/hook.rs`). Bevy inserts no such component;
+without it the layouts and shader defs are upstream's, and a meshlet view must not get it.
 
 Graphics pass 2026-11-23, four more changes:
 
@@ -918,6 +1000,30 @@ EON diffuse lighting ([design, #4932]): `src/render/pbr_lighting.wesl` adds
 view-dependent factor once per fragment and reuses it across its direct lights.
 Skin, hair and transmissive shading use their own parameters through the
 shared diffuse BRDF and compute their dielectric transmission locally.
+
+Depth-only opaque prepass/shadows and hosted shadow views ([design]):
+- `src/material.rs`: `MaterialProperties::prepass_reads_material` checks
+  `PrepassVertexShader` only (not `PrepassFragmentShader`, which `StandardMaterial`
+  always populates), unlocking `DrawDepthOnlyPrepass` and `ShadowsDepthOnlyDrawFunction`
+  for opaque meshes without vertex-displaced prepasses; also populates
+  `Transmissive3d::cached_material_bind_group` and implements `RenderCommand::render_ref`
+  on `SetMaterialBindGroup`.
+- `src/prepass/mod.rs` and `src/render/light.rs`: `is_depth_only_opaque_prepass` and
+  `specialize_shadows` require only `MAY_DISCARD | PREPASS_READS_MATERIAL` (not
+  `VISIBILITY_RANGE_DITHER`) because `nif_prepass.wesl` and `fade_prepass.wesl` gate
+  material alpha reads behind `@if(MAY_DISCARD)`. `ShadowBatchSetKey` packs layout group
+  and bind-group slab above hierarchy bits and exposes `Shadow::cached_material_bind_group()`
+  and `PhaseItem::PHASE_SLOT`.
+- `src/render/light.rs`: raises `NVF_HOSTED_VIEWS_PER_ENCODER` from `2` to `8` and
+  skips unclustered views (`ExtractedClusterConfig::dimensions == UVec3::ZERO`, e.g.
+  `ClusterConfig::None` utility/bake cameras) when picking the hosted-shadow camera.
+- `src/render/mesh.rs`, `src/transmission/phase.rs`, `src/render/mesh_view_bindings.rs`,
+  `src/prepass/mod.rs`, and `src/cluster/mod.rs`: O(1) phase-slot lookup on
+  `GpuPreprocessingMeshBindGroups`, `render_ref` run-batching on mesh/prepass commands,
+  exact word-slice/tuple cache keys and pre-resolved `BindGroupLayout`s in
+  `MeshViewBindGroupCache` and `PrepassViewBindGroupCache`, in-place `extract_clusters`
+  with `set_if_neq` on `GlobalClusterSettings`, and a 64-slot direct-mapped entity cache
+  in `prepare_clusters_for_cpu_clustering`.
 
 ## bevy_light 0.20.1 (MIT OR Apache-2.0, Bevy contributors)
 
@@ -1057,10 +1163,21 @@ cascade counts for its layer-matched shadowed directional lights, even if it opt
 The largest per-view sum, capped by the texture limits, sets the starting layer for
 spot shadows.
 
+Round 13 visibility and clustering optimizations ([design]):
+- `src/lib.rs`: deduplicates held directional-cascade entities with a reusable bitset
+  instead of per-entity `EntityHashSet` lookups, guards `ViewVisibility::set_visible()`
+  with `!view_visibility.get()`, defers `VisibleEntityRanges` lookups past fast
+  bounding-sphere/envelope rejects, and pre-rejects OBB frustum/sphere tests via a
+  world bounding sphere.
+- `src/cluster/mod.rs` and `src/cluster/assign.rs`: tracks touched `non_empty_clusters`
+  for sparse O(touched) `Clusters::reset_for_new_frame`, derives `PartialEq, Eq` on
+  `GlobalClusterSettings` / `GlobalClusterGpuSettings` / `ClusterableObjectCounts`, and
+  exposes `ObjectsInClusterCpu::is_empty()`.
+
 ## bevy_render 0.20.1 (MIT OR Apache-2.0, Bevy contributors)
 
 [documented: `Cargo.toml`, `src/settings.rs`, `src/view/window/mod.rs`]
-macOS defaults to Metal; `WGPU_BACKEND` still overrides it. Only Apple targets enable
+macOS and iPadOS default to Metal; `WGPU_BACKEND` still overrides it. Only Apple targets enable
 wgpu's `vulkan-portability` so the shared `raw_vulkan_init` code compiles there. On Apple, the
 frame pacing diagnostic asks the existing window surface for its present modes rather
 than constructing another surface from an AppKit view on the render thread.
@@ -1087,6 +1204,12 @@ alpha, so the Pip-Boy screen's mark (`imagespace.wesl` `SCREEN_MARK`) is lost an
 screen takes the image-space grade; HDR output and the upscalers are not tested with it. It
 is there to measure the bandwidth saving (#3973: 1.1-1.5 ms a frame at 1080p on a Steam
 Deck with Light glow on) until the owner decides where the format applies.
+
+[design] `src/texture/texture_cache.rs::trim_idle` lets the game's memory budget shorten
+the render-target pool's idle grace in the Render cleanup schedule, before the normal
+pool update clears the frame's ownership markers. It drops pool references and reports
+their estimated bytes. The grace is at least two frames, including for alternate-frame views.
+Trace logs report the pool's estimated resident, allocated and retired bytes.
 
 [documented: `src/render_resource/pipeline_cache.rs::create_pipeline_task`, #2317]
 `RENDER_DEVICE_API_GATE` gates pipeline creation on task threads (and synchronous creation).
@@ -1199,6 +1322,13 @@ Frames of 20 ms or more: 176 of 16,433 before, 79 of 16,961 after;
 allocation 1,365 ms of their 1,730 ms) and of 8 after (longest 4.4 ms). Mean frame 8.62 →
 8.36 ms, 1 % low 25.5 → 22.5 ms.
 
+Startup pipeline cache reads (Part of #5054) [design], in
+`bevy_render/src/lib.rs`: the cache plugin can ask for the selected adapter's
+driver-cache key during plugin readiness. The lookup uses the initialized
+resources when available and reports pending initialization without waiting.
+The cache plugin uses that key to read and verify the file on the I/O pool
+before installing it for the first pipeline request.
+
 A measuring aid for the encoder spans (`NVF_PLAY_TEST_PROFILE_ENCODERS=1`, `enc:<system>`, #2060),
 in `src/diagnostic/internal.rs` (marked `NVForever encoder gaps`), adds
 `zz:wall` (the frame's first encoder to its last), `zz:gaps` (time inside that no encoder
@@ -1294,6 +1424,10 @@ Review fixes (2026-11-09, h9x000/NVForever#6), marked `NVForever (2026-11-09)`:
   as on `Outdated` (a lost surface froze the window with nothing asking for a reconfigure),
   and `DeferredSwapchain::take_stand_in` gives each frame's stand-in once, so a window
   `prepare_windows` passed over (no camera draws to it) is not handed over a second time.
+- Issue #3393 (2026-11-25): `prepare_windows` treats `CurrentSurfaceTexture::Lost` the same
+  as `Outdated` (holding back while `HoldSurfaceReconfigure` is on, otherwise reconfiguring
+  the surface and retrying `get_current_texture`), matching `SurfaceGuard::acquire` so a lost
+  swapchain after a display-mode change does not leave the surface unconfigured.
 
 Upstream Bevy has no way for a thread other than the render thread to present a window.
 
@@ -1390,6 +1524,19 @@ each part marked by a comment starting `NVForever`:
   (`nvf_list_pool`, half the compile pool's default threads), which builds each inside a
   validation error scope. For the JSON of the recipes the crate depends on `serde` and
   `serde_json` and on `wgpu-types` with `serde` (all already in the build).
+  Recipes that need ray queries (`Recipe::needs_ray_queries`: an acceleration structure in a
+  layout, or a stage def beginning `RAY_QUERY_DEF_PREFIX`, `NVF_RT_`) are held at load and
+  built ahead only after `PipelineManifest::admit_ray_queries` (nvforever's RT effects, once
+  the device admitted them with every pipeline's limits counted; #3009 RT look S1a), which
+  hands the held ones to the queue; otherwise kept in the file, never replayed (`held_back`,
+  `ray_stats`: held, released, replayed, failed, taken by the game's task, given up, counted
+  for released entries only; the `MAX_REBUILT` cap applies to the ordinary recipes first and
+  those that trace rays take only the room left;
+  `PipelineCache::pipeline_manifest` gives nvforever the list). Why:
+  replay makes a recipe's bind group layouts before its validation scope, so a saved layout
+  with a structure would be a frame error on a device without the feature. `Recipe`, `Layout`
+  and `Stage` are exported (as `PipelineRecipe*`) for nvforever's tests, which build saved
+  lists.
 
 Without the setters and with `NVF_PIPELINE_THREADS=0`, upstream's path runs (no list pool
 either), except that the modules are made outside the lock.
@@ -1433,6 +1580,26 @@ top-level, and sum matching GPU measurements per frame. The recorder reserves
 1024 timestamp queries, emits `zz:frame_gpu_wall`, and collects pipeline statistics
 only with `NVF_PLAY_TEST_PROFILE_STATS=1`. `src/gpu_readback.rs` completes failed
 maps and range reads so their staging buffers can be retired.
+
+Incremental visibility ranges and resting-range dither bypass ([design]):
+`src/view/visibility/range.rs` updates `RenderVisibilityRanges` incrementally from
+`RemovedComponents<VisibilityRange>` and `Changed<VisibilityRange>`, skips
+`VISIBILITY_RANGE_DITHER` for non-discarding open-ended resting ranges
+(`start_margin.end <= 0.0 && end_margin.start >= 1.0e7`), and notifies
+`DirtySpecializations` / `DirtyWireframeSpecializations` in
+`DirtySpecializationSystems::CheckForChanges` whenever an entity's dither state flips.
+
+Round 13 render-phase run batching and allocator/indirect-buffer updates ([design]):
+- `src/render_phase/draw.rs` and `src/render_phase/mod.rs`: adds default-implemented
+  `Draw::draw_batch`, `RenderCommand::render_ref`, `SUPPORTS_RENDER_REF`,
+  `NEEDS_ITEM_QUERY`, and `PhaseItem::PHASE_SLOT` so `BinnedRenderPhase` and
+  `SortedRenderPhase` fetch `SystemParam` and `ViewQuery` once per draw-function run
+  while keeping crates.io render plugins compatible.
+- `src/batching/gpu_preprocessing.rs`: adds fixed-slot `IndirectParametersBuffers` lookup
+  by `PhaseItem::PHASE_SLOT` (with `TypeIdHashMap` fallback) and swaps per-phase buffers
+  in place inside `collect_buffers_for_phase`.
+- `src/mesh/allocator.rs`: computes vertex stride directly via `Mesh::get_vertex_size()`
+  in `ElementLayout::vertex`.
 
 ## bevy_shader 0.20.1 (MIT OR Apache-2.0, Bevy contributors)
 
@@ -1573,6 +1740,16 @@ Windows swapchain acquire-fence timeout and diagnostics (marked `NVForever (2026
   `DeviceError::Unexpected` so any remaining unexpected driver error code is preserved in run
   logs.
 
+[documented: `src/metal/device.rs`, Apple SDK `MTLLibrary.h`] On macOS and iPadOS,
+Naga-generated shader code goes straight to the native Metal compiler, with Apple's
+performance optimization level (`Default`, not `Size`) on macOS 13 and iPadOS 16 or
+newer. Shader math and position invariance are unchanged. Pipeline variants reuse
+the Metal library only when the entire generated MSL matches. Each shader module
+retains at most 16 variants and coordinates concurrent requests for the same
+source without serializing different variants. Pipeline state is still built
+separately, and native MSL/metallib passthrough is unchanged. Trace target:
+`wgpu_hal::metal::shader_cache`.
+
 ## naga 30.0.1 (MIT OR Apache-2.0, the gfx-rs developers)
 
 wgpu's shader translator, for the Vulkan SPIR-V of `@builtin(sample_mask)` (#2413). Vulkan
@@ -1601,6 +1778,23 @@ checks the declaration. The copy is the crates.io package as published; its own
 `.gitignore` lists `Cargo.lock`, which is kept here all the same, as for the other copies.
 Drop it when a naga release declares `SampleMask` as an array (gfx-rs/wgpu#7311 fixed).
 
+**On Metal, for FSR 3.1's port (#4936).** The port's SPIR-V goes through naga's SPIR-V front
+end and MSL back end there (docs/design/fsr-upscaling.md, "On Metal (macOS) and MetalFX"):
+
+- `src/valid/interface.rs`: SPIR-V's `Coherent` on a storage image (HLSL `globallycoherent`,
+  FidelityFX SPD's mid mip) is accepted.
+- `src/back/msl/writer.rs`: such an image is written with MSL 3.2's
+  `memory_coherence::memory_coherence_device` template argument [documented: Metal Shading
+  Language Specification 3.2, textures' memory coherence]. Below MSL 3.2 there is no
+  coherent texture, and dropping the qualifier would compile but leave SPD's read of other
+  threadgroups' mips unsynchronised, so the writer returns an error there
+  (`TypedGlobalVariable::lang_version`) [design]. wgpu-hal asks Metal for MSL 3.2 from
+  macOS 15 on [documented: wgpu-hal `metal/adapter.rs`], and the engine does not offer FSR's
+  port on Metal below that (`fsr::FsrPortSupport`; MetalFX, which needs no SPD, stays).
+- `src/back/msl/writer.rs`, `keywords.rs`: `naga_f2i16` / `naga_f2u16`, the clamped
+  float-to-16-bit-integer helpers the FP16 accumulate pass needs (the writer had only the 32-
+  and 64-bit ones and panicked).
+
 ## wgpu-ffx 0.1.0 (MIT, the wgpu-ffx developers and Advanced Micro Devices)
 
 The FSR 3.1.4 upscaler (docs/design/fsr-upscaling.md) and, added here, FSR 3.1 frame
@@ -1627,6 +1821,13 @@ Changes:
   motion, as AMD's shader bindings declare. With them reversed, moving things left trails
   at every quality, Native AA included [observed]. A binding test covers both sharpening
   variants.
+- On Metal (#4936): `pass.rs` uses SPIR-V passthrough on Vulkan only (Metal reports
+  `PASSTHROUGH_SHADERS` for MSL) and creates the modules unchecked there too (naga's bounds
+  checks cost the port about a third of its time on Metal [observed]; `NVF_FSR_UNCHECKED=0`
+  keeps them); Metal has no read-write two-channel storage, so `resources.rs`
+  `widen_spd_mips` makes the SPD mips and the luma and shading-change pyramids
+  `Rgba16Float` off Vulkan and `pass.rs` `widen_rg16f_images` retags the SPIR-V's `Rg16f`
+  image declarations to match.
 - `wgpu-ffx/src/lib.rs`: the dispatch no longer pushes and pops a device-wide error scope,
   which raced Bevy's pipeline compilation on other threads.
 - `wgpu-ffx/src/lib.rs` (2026-11-08): `FsrView::configure` and `FsrConfigureKey`, the

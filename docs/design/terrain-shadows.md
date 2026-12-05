@@ -10,7 +10,7 @@ Stages: T0 the height source (`engine/nvforever/src/sun_heightfield.rs`), T1 the
 shadow-height producer (`engine/nvforever/src/terrain_shadows.rs`, `terrain_shadows.wesl`),
 T2 the receivers (`engine/nvforever/src/sun_visibility.wesl`, through the sun visibility of
 [sun-visibility.md](sun-visibility.md)) and the settings row Terrain shadows (experimental)
-(`terrain-shadows`, Graphics › Shadows, off by default and in every preset).
+(`terrain-shadows`, Graphics › Advanced, off by default and in every preset).
 
 ## T0: the height source
 

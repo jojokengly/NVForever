@@ -141,6 +141,9 @@ pub struct HeightGrid {
     heights: Vec<f32>,
     valid: Vec<u8>,
     state: Vec<CellState>,
+    scratch_heights: Vec<f32>,
+    scratch_valid: Vec<u8>,
+    scratch_state: Vec<CellState>,
     /// Contents (or the origin) changed since the last [`HeightGrid::mark_published`].
     changed: bool,
 }
@@ -165,6 +168,9 @@ impl HeightGrid {
             heights: vec![INVALID_HEIGHT; side * side],
             valid: vec![0; side * side],
             state: vec![CellState::Pending; cells * cells],
+            scratch_heights: Vec::new(),
+            scratch_valid: Vec::new(),
+            scratch_state: Vec::new(),
             changed: false,
         }
     }
@@ -216,12 +222,6 @@ impl HeightGrid {
         (origin.0 + (slot % self.cells) as i32, origin.1 + (slot / self.cells) as i32)
     }
 
-    /// Index of the first texel of each of the cell's texel rows, south to north.
-    fn rows_of_slot(&self, slot: usize) -> impl Iterator<Item = usize> + '_ {
-        let (cx, cy) = (slot % self.cells, slot / self.cells);
-        (0..self.per_cell).map(move |r| (cy * self.per_cell + r) * self.side + cx * self.per_cell)
-    }
-
     /// The texel holding game position (`x`, `y`), if inside the window.
     #[cfg_attr(not(test), allow(dead_code))] // for the shadow-height producer (#2671 T1)
     pub fn texel_index(&self, x: f32, y: f32) -> Option<usize> {
@@ -246,27 +246,43 @@ impl HeightGrid {
     /// Put the window's south-west cell at `origin`, keeping what overlaps.
     fn move_to(&mut self, origin: Cell) {
         let n = self.side * self.side;
-        let mut heights = vec![INVALID_HEIGHT; n];
-        let mut valid = vec![0u8; n];
-        let mut state = vec![CellState::Pending; self.cells * self.cells];
+        let cell_count = self.cells * self.cells;
+        self.scratch_heights.resize(n, INVALID_HEIGHT);
+        self.scratch_heights.fill(INVALID_HEIGHT);
+        self.scratch_valid.resize(n, 0);
+        self.scratch_valid.fill(0);
+        self.scratch_state.resize(cell_count, CellState::Pending);
+        self.scratch_state.fill(CellState::Pending);
         if let Some(old) = self.origin_cell {
             let per = self.per_cell;
+            let cells = self.cells;
+            let side = self.side;
+            let n_i32 = cells as i32;
             for (slot, &st) in self.state.iter().enumerate() {
                 if st == CellState::Pending {
                     continue;
                 }
-                let Some(to) = self.slot_in(origin, self.cell_of_slot(old, slot)) else { continue };
-                state[to] = st;
-                for (from, dst) in self.rows_of_slot(slot).zip(self.rows_of_slot(to)) {
-                    heights[dst..dst + per].copy_from_slice(&self.heights[from..from + per]);
-                    valid[dst..dst + per].copy_from_slice(&self.valid[from..from + per]);
+                let cell = (old.0 + (slot % cells) as i32, old.1 + (slot / cells) as i32);
+                let (dx, dy) = (cell.0 - origin.0, cell.1 - origin.1);
+                if !(0..n_i32).contains(&dx) || !(0..n_i32).contains(&dy) {
+                    continue;
+                }
+                let to = (dy * n_i32 + dx) as usize;
+                self.scratch_state[to] = st;
+                let (src_cx, src_cy) = (slot % cells, slot / cells);
+                let (dst_cx, dst_cy) = (to % cells, to / cells);
+                for r in 0..per {
+                    let from = (src_cy * per + r) * side + src_cx * per;
+                    let dst = (dst_cy * per + r) * side + dst_cx * per;
+                    self.scratch_heights[dst..dst + per].copy_from_slice(&self.heights[from..from + per]);
+                    self.scratch_valid[dst..dst + per].copy_from_slice(&self.valid[from..from + per]);
                 }
             }
         }
         self.origin_cell = Some(origin);
-        self.heights = heights;
-        self.valid = valid;
-        self.state = state;
+        std::mem::swap(&mut self.heights, &mut self.scratch_heights);
+        std::mem::swap(&mut self.valid, &mut self.scratch_valid);
+        std::mem::swap(&mut self.state, &mut self.scratch_state);
         self.changed = true;
     }
 
@@ -721,16 +737,21 @@ fn publish(w: &mut Work, pending: usize, field: &mut SunHeightfield, images: &mu
     field.max = max;
     field.valid_texels = valid_texels;
     field.version += 1;
-    let bytes = image_bytes(&field.heights, &field.valid);
     let side = field.side as u32;
-    let fits = field.image.as_ref().and_then(|h| images.get(h)).is_some_and(|i| i.texture_descriptor.size.width == side && i.texture_descriptor.size.height == side);
+    let fits = field.image.as_ref().and_then(|h| images.get(h)).is_some_and(|i| {
+        i.texture_descriptor.size.width == side
+            && i.texture_descriptor.size.height == side
+            && i.texture_descriptor.format == IMAGE_FORMAT
+    });
     if !fits {
+        let bytes = image_bytes(&field.heights, &field.valid);
         field.image = Some(images.add(heightfield_image(bytes, field.side)));
     } else if let Some(mut image) = field.image.as_ref().and_then(|h| images.get_mut(h)) {
         // A new version of the same asset: extraction uploads it again, into the same GPU
         // texture and view (the vendored `GpuImage` preparation reuses a texture of the same
-        // descriptor with COPY_DST), not a new one.
-        image.data = Some(bytes);
+        // descriptor with COPY_DST), reusing the existing CPU byte buffer in place.
+        let buf = image.data.get_or_insert_with(Vec::new);
+        write_image_bytes(&field.heights, &field.valid, buf);
     }
     g.mark_published();
     w.last_publish = Some(Instant::now());
@@ -751,13 +772,23 @@ fn publish(w: &mut Work, pending: usize, field: &mut SunHeightfield, images: &mu
     );
 }
 
+/// Writes [`IMAGE_FORMAT`] texels (height, then 1.0 valid / 0.0 invalid, little-endian)
+/// directly into `out`, reusing its capacity when it already fits.
+fn write_image_bytes(heights: &[f32], valid: &[u8], out: &mut Vec<u8>) {
+    let n = heights.len().min(valid.len());
+    out.resize(n * 8, 0);
+    let (chunks, _) = out.as_chunks_mut::<8>();
+    for ((dst, &h), &v) in chunks.iter_mut().zip(&heights[..n]).zip(&valid[..n]) {
+        let hb = h.to_le_bytes();
+        let vb = (if v != 0 { 1.0f32 } else { 0.0f32 }).to_le_bytes();
+        *dst = [hb[0], hb[1], hb[2], hb[3], vb[0], vb[1], vb[2], vb[3]];
+    }
+}
+
 /// The [`IMAGE_FORMAT`] texels: height, then 1.0 valid / 0.0 invalid, little-endian.
 pub fn image_bytes(heights: &[f32], valid: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(heights.len() * 8);
-    for (&h, &v) in heights.iter().zip(valid) {
-        out.extend_from_slice(&h.to_le_bytes());
-        out.extend_from_slice(&(if v != 0 { 1.0f32 } else { 0.0 }).to_le_bytes());
-    }
+    let mut out = Vec::with_capacity(heights.len().min(valid.len()) * 8);
+    write_image_bytes(heights, valid, &mut out);
     out
 }
 
@@ -1154,5 +1185,40 @@ mod tests {
         }
         let s = shadow_height_reference(&heights, &valid, side, TEXEL, Vec3::new(-1.0, 0.0, 0.1));
         assert!(s.iter().all(|&s| !shadowed(0.0, s)));
+    }
+
+    #[test]
+    fn write_image_bytes_is_byte_exact_and_reuses_buffer() {
+        let heights = [INVALID_HEIGHT, -123.5, 0.0, 4096.25, 1.0e5];
+        let valid = [0u8, 1, 0, 1, 2];
+        let mut expected = Vec::with_capacity(heights.len() * 8);
+        for (&h, &v) in heights.iter().zip(&valid) {
+            expected.extend_from_slice(&h.to_le_bytes());
+            expected.extend_from_slice(&(if v != 0 { 1.0f32 } else { 0.0 }).to_le_bytes());
+        }
+        assert_eq!(image_bytes(&heights, &valid), expected);
+
+        let mut buf = Vec::with_capacity(heights.len() * 8);
+        write_image_bytes(&heights, &valid, &mut buf);
+        let ptr = buf.as_ptr();
+        write_image_bytes(&heights, &valid, &mut buf);
+        assert_eq!(buf.as_ptr(), ptr, "reuses existing allocation without reallocating");
+        assert_eq!(buf, expected);
+    }
+
+    #[test]
+    fn height_grid_move_to_preserves_overlap_and_reuses_scratch() {
+        let mut g = HeightGrid::new(TEXEL, SIDE);
+        g.follow((0, 0));
+        g.apply((0, 0), Some(&[77.0; 256]));
+        g.move_to((g.origin_cell.unwrap().0 + 1, g.origin_cell.unwrap().1));
+        let ptr_after_first = g.heights().as_ptr();
+        assert_eq!(g.heights()[g.texel_index(10.0, 10.0).unwrap()], 77.0);
+        g.move_to((g.origin_cell.unwrap().0 + 1, g.origin_cell.unwrap().1));
+        let ptr_after_second = g.heights().as_ptr();
+        assert_ne!(ptr_after_first, ptr_after_second, "swaps with persistent scratch buffer");
+        g.move_to((g.origin_cell.unwrap().0 - 1, g.origin_cell.unwrap().1));
+        assert_eq!(g.heights().as_ptr(), ptr_after_first, "swaps back to original allocation");
+        assert_eq!(g.heights()[g.texel_index(10.0, 10.0).unwrap()], 77.0);
     }
 }

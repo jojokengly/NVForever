@@ -1217,6 +1217,40 @@ where
             // TODO: https://github.com/gfx-rs/wgpu/issues/7974
             && !matches!(render_adapter_info.backend, wgpu::Backend::Dx12);
 
+        fn flush_binned_run<'w, BPI: PhaseItem>(
+            draw_functions: &mut DrawFunctionsInternal<BPI>,
+            world: &'w World,
+            render_pass: &mut TrackedRenderPass<'w>,
+            view: Entity,
+            run_fn_id: Option<DrawFunctionId>,
+            run_items: &mut [Option<BPI>; 64],
+            run_len: &mut usize,
+        ) -> Result<(), DrawError> {
+            let count = *run_len;
+            if count == 0 {
+                return Ok(());
+            }
+            if let Some(fn_id) = run_fn_id
+                && let Some(draw_function) = draw_functions.get_mut(fn_id)
+            {
+                let first = run_items[0].as_ref().unwrap();
+                let mut refs = [first; 64];
+                for (dst, src) in refs[1..count].iter_mut().zip(run_items[1..count].iter()) {
+                    *dst = src.as_ref().unwrap();
+                }
+                draw_function.draw_batch(world, render_pass, view, &refs[..count])?;
+            }
+            for slot in &mut run_items[..count] {
+                *slot = None;
+            }
+            *run_len = 0;
+            Ok(())
+        }
+
+        let mut run_items: [Option<BPI>; 64] = [const { None }; 64];
+        let mut run_len = 0usize;
+        let mut run_fn_id: Option<DrawFunctionId> = None;
+
         match self.batch_sets {
             BinnedRenderPhaseBatchSets::DynamicUniforms(ref batch_sets) => {
                 debug_assert_eq!(self.batchable_meshes.len(), batch_sets.len());
@@ -1233,14 +1267,21 @@ where
                             batch.extra_index.clone(),
                         );
 
-                        // Fetch the draw function.
-                        let Some(draw_function) =
-                            draw_functions.get_mut(binned_phase_item.draw_function())
-                        else {
-                            continue;
-                        };
-
-                        draw_function.draw(world, render_pass, view, &binned_phase_item)?;
+                        let fn_id = binned_phase_item.draw_function();
+                        if run_len > 0 && (run_fn_id != Some(fn_id) || run_len == run_items.len()) {
+                            flush_binned_run(
+                                &mut draw_functions,
+                                world,
+                                render_pass,
+                                view,
+                                run_fn_id,
+                                &mut run_items,
+                                &mut run_len,
+                            )?;
+                        }
+                        run_fn_id = Some(fn_id);
+                        run_items[run_len] = Some(binned_phase_item);
+                        run_len += 1;
                     }
                 }
             }
@@ -1257,14 +1298,21 @@ where
                         batch.extra_index.clone(),
                     );
 
-                    // Fetch the draw function.
-                    let Some(draw_function) =
-                        draw_functions.get_mut(binned_phase_item.draw_function())
-                    else {
-                        continue;
-                    };
-
-                    draw_function.draw(world, render_pass, view, &binned_phase_item)?;
+                    let fn_id = binned_phase_item.draw_function();
+                    if run_len > 0 && (run_fn_id != Some(fn_id) || run_len == run_items.len()) {
+                        flush_binned_run(
+                            &mut draw_functions,
+                            world,
+                            render_pass,
+                            view,
+                            run_fn_id,
+                            &mut run_items,
+                            &mut run_len,
+                        )?;
+                    }
+                    run_fn_id = Some(fn_id);
+                    run_items[run_len] = Some(binned_phase_item);
+                    run_len += 1;
                 }
             }
 
@@ -1306,17 +1354,34 @@ where
                         },
                     );
 
-                    // Fetch the draw function.
-                    let Some(draw_function) =
-                        draw_functions.get_mut(binned_phase_item.draw_function())
-                    else {
-                        continue;
-                    };
-
-                    draw_function.draw(world, render_pass, view, &binned_phase_item)?;
+                    let fn_id = binned_phase_item.draw_function();
+                    if run_len > 0 && (run_fn_id != Some(fn_id) || run_len == run_items.len()) {
+                        flush_binned_run(
+                            &mut draw_functions,
+                            world,
+                            render_pass,
+                            view,
+                            run_fn_id,
+                            &mut run_items,
+                            &mut run_len,
+                        )?;
+                    }
+                    run_fn_id = Some(fn_id);
+                    run_items[run_len] = Some(binned_phase_item);
+                    run_len += 1;
                 }
             }
         }
+
+        flush_binned_run(
+            &mut draw_functions,
+            world,
+            render_pass,
+            view,
+            run_fn_id,
+            &mut run_items,
+            &mut run_len,
+        )?;
 
         Ok(())
     }
@@ -1331,9 +1396,7 @@ where
         let draw_functions = world.resource::<DrawFunctions<BPI>>();
         let mut draw_functions = draw_functions.write();
 
-        for (batch_set_key, bin_key) in self.unbatchable_meshes.keys() {
-            let unbatchable_entities =
-                &self.unbatchable_meshes[&(batch_set_key.clone(), bin_key.clone())];
+        for ((batch_set_key, bin_key), unbatchable_entities) in &self.unbatchable_meshes {
             for (entity_index, entity) in unbatchable_entities.entities.iter().enumerate() {
                 let unbatchable_dynamic_offset = match &unbatchable_entities.buffer_indices {
                     UnbatchableBinnedEntityIndexSet::NoEntities => {
@@ -2033,15 +2096,32 @@ where
 
         let mut index = 0;
         while index < items.len() {
-            let item = &items[index];
-            let batch_range = item.batch_range();
-            if batch_range.is_empty() {
+            let first = &items[index];
+            let first_range = first.batch_range();
+            if first_range.is_empty() {
                 index += 1;
-            } else {
-                let draw_function = draw_functions.get_mut(item.draw_function()).unwrap();
-                draw_function.draw(world, render_pass, view, item)?;
-                index += batch_range.len();
+                continue;
             }
+            let run_fn_id = first.draw_function();
+            let mut run = [first; 64];
+            let mut count = 1usize;
+            index += first_range.len();
+            while index < items.len() && count < run.len() {
+                let next = &items[index];
+                let next_range = next.batch_range();
+                if next_range.is_empty() {
+                    index += 1;
+                    continue;
+                }
+                if next.draw_function() != run_fn_id {
+                    break;
+                }
+                run[count] = next;
+                count += 1;
+                index += next_range.len();
+            }
+            let draw_function = draw_functions.get_mut(run_fn_id).unwrap();
+            draw_function.draw_batch(world, render_pass, view, &run[..count])?;
         }
         Ok(())
     }
@@ -2070,9 +2150,17 @@ where
 ///   and then sorted all at once. This is needed for transparent meshes, which
 ///   have to be sorted back-to-front to render with the painter's algorithm.
 ///   These types of phase items are generally slower than binned phase items.
+/// Number of fixed O(1) slot entries reserved for built-in 3D render phases in
+/// `IndirectParametersBuffers` and `MeshBindGroups`.
+pub const BUILTIN_PHASE_SLOT_COUNT: usize = 7;
+
 pub trait PhaseItem: Sized + Send + Sync + 'static {
     /// Whether or not this `PhaseItem` should be subjected to automatic batching. (Default: `true`)
     const AUTOMATIC_BATCHING: bool = true;
+
+    /// Optional fixed slot index (`0..BUILTIN_PHASE_SLOT_COUNT`) for built-in 3D
+    /// render phases, enabling O(1) array lookup without `TypeId` hashing.
+    const PHASE_SLOT: Option<usize> = None;
 
     /// The corresponding entity that will be drawn.
     ///
@@ -2101,6 +2189,16 @@ pub trait PhaseItem: Sized + Send + Sync + 'static {
     /// Returns a pair of mutable references to both the batch range and extra
     /// index.
     fn batch_range_and_extra_index_mut(&mut self) -> (&mut Range<u32>, &mut PhaseItemExtraIndex);
+
+    /// Returns a cached `(material_layout_group, MaterialBindGroupIndex)` pair when
+    /// the phase item's batch set key already stores them, allowing
+    /// `SetMaterialBindGroup` to skip per-entity hash lookups.
+    #[inline]
+    fn cached_material_bind_group(
+        &self,
+    ) -> Option<(u32, crate::material_bind_groups::MaterialBindGroupIndex)> {
+        None
+    }
 }
 
 /// The "extra index" associated with some [`PhaseItem`]s, alongside the
@@ -2297,6 +2395,10 @@ impl<P: CachedRenderPipelinePhaseItem> RenderCommand<P> for SetItemPipeline {
     type Param = SRes<PipelineCache>;
     type ViewQuery = ();
     type ItemQuery = ();
+
+    const SUPPORTS_RENDER_REF: bool = true;
+    const NEEDS_ITEM_QUERY: bool = false;
+
     #[inline]
     fn render<'w>(
         item: &P,
@@ -2314,6 +2416,23 @@ impl<P: CachedRenderPipelinePhaseItem> RenderCommand<P> for SetItemPipeline {
         } else {
             RenderCommandResult::Skip
         }
+    }
+
+    #[inline]
+    fn render_ref<'w>(
+        item: &P,
+        _view: &(),
+        entity: Option<()>,
+        pipeline_cache: &SystemParamItem<'w, '_, Self::Param>,
+        pass: &mut TrackedRenderPass<'w>,
+    ) -> RenderCommandResult {
+        Self::render(
+            item,
+            (),
+            entity,
+            Res::clone(pipeline_cache),
+            pass,
+        )
     }
 }
 

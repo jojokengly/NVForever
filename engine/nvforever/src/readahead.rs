@@ -427,8 +427,7 @@ impl ReadAhead {
         if self.off {
             return read;
         }
-        // Behind a loading screen the frame is not seen: read in the frame it is drawn.
-        let textures = ctx.textures_ready(plan.textures.iter().map(String::as_str)) || self.unseen;
+        let textures = ctx.textures_ready(plan.textures.iter().map(String::as_str));
         // A known missing/broken skeleton cannot spawn; do not wait forever for clips
         // that cannot be bound. `spawn` will report the unresolved actor [design].
         if ctx.cache.part_state(&plan.skeleton) == PartState::Prepared && ctx.skeleton(&plan.skeleton).is_none() {

@@ -422,6 +422,8 @@ mod shared_table_tests {
         ("pipboy-blue", "Interface"),
         ("language", "Interface"),
         ("menu-font", "Interface"),
+        ("box-background", "Interface"),
+        ("subtitle-position", "Interface"),
         ("location-load-screens", "Interface"),
         ("head-tracking", "World"),
         ("foot-ik", "World"),
@@ -471,12 +473,14 @@ mod shared_table_tests {
         ("frame-generation-frames", "Graphics"),
         ("anti-aliasing", "Graphics"),
         ("latency-reduction", "Graphics"),
+        ("deferred-present", "Graphics"),
         ("shadow-filter", "Graphics"),
         ("shadow-resolution", "Graphics"),
         ("ambient-occlusion", "Graphics"),
         ("fine-shadows", "Graphics"),
         ("cloud-shadows", "Graphics"),
         ("terrain-shadows", "Graphics"),
+        ("screen-space-shadows", "Graphics"),
         ("light-shadows", "Graphics"),
         ("bloom", "Graphics"),
         ("glow", "Graphics"),
@@ -490,6 +494,7 @@ mod shared_table_tests {
         ("terrain-anti-tiling", "Graphics"),
         ("terrain-parallax", "Graphics"),
         ("mesh-terrain-blend", "Graphics"),
+        ("streaming-pacing", "Graphics"),
         ("occlusion-culling", "Graphics"),
         ("full-detail", "Graphics"),
         ("distant-objects", "Graphics"),
@@ -504,13 +509,19 @@ mod shared_table_tests {
         ("physical-pbr", "Graphics"),
         ("subsurface-scattering", "Graphics"),
         ("ssgi", "Graphics"),
+        ("rt-bounce-light", "Graphics"),
+        ("rt-bounce-light-outdoors", "Graphics"),
+        ("rt-bounce-look", "Graphics"),
+        ("rt-lamp-shadows", "Graphics"),
         ("tonemap-preset", "Graphics"),
         ("distant-lights", "Graphics"),
         ("volumetric-light", "Graphics"),
         ("volumetric-light-strength", "Graphics"),
+        ("interior-beams", "Graphics"),
         ("water-reflections", "Graphics"),
         ("water-effects", "Graphics"),
         ("water-mirror", "Graphics"),
+        ("look", "Graphics"),
         ("quality", "Graphics"),
         ("volume-master", "Sound"),
         ("volume-music", "Sound"),
@@ -532,11 +543,13 @@ mod shared_table_tests {
         ("name-tag-near", "Gameplay"),
         ("name-tag-far", "Gameplay"),
         ("kill-in-conversation", "Gameplay"),
+        ("extra-coop-games", "Gameplay"),
         // The co-op connection rows (nvforever `coop/net_settings.rs`).
         ("coop-connection", "Gameplay"),
         ("coop-router-port", "Gameplay"),
         ("coop-relay", "Gameplay"),
         ("coop-ask", "Gameplay"),
+        ("menu-list-virtualization", "Tweaks"),
         // #3280's flashlight rows, as on the desktop page.
         ("flashlight-shadows", "Flashlight"),
         ("flashlight-type", "Flashlight"),
@@ -676,6 +689,22 @@ mod shared_table_tests {
     pub(super) const TWEAK_GROUPS: [&str; 8] = ["Gameplay", "Combat", "Quality of Life", "HUD", "Menus", "Hotkeys", "Cheats", "Misc"];
 
     #[test]
+    fn menu_list_virtualization_is_registered_and_off_by_default() {
+        let mut app = bevy::prelude::App::new();
+        app.add_plugins(crate::tweaks::TweaksPlugin);
+        let world = app.world_mut();
+        let settings = world.resource::<Settings>();
+        let index = settings.index("menu-list-virtualization").unwrap();
+        let row = &settings.list()[index];
+        let (get, set) = (row.get, row.set);
+        assert!(row.note.contains("Mods that read list rows may break"));
+        assert!(row.note.chars().count() <= 200);
+        assert!(!get(world));
+        set(world, true);
+        assert!(get(world));
+    }
+
+    #[test]
     fn the_table_names_each_key_once_in_one_of_the_tabs() {
         assert_eq!(check(SECTIONS), Ok(()));
         let twice = [section("Gameplay", Some("A"), &["a"]), section("Debug", None, &["a"])];
@@ -788,10 +817,11 @@ mod shared_table_tests {
         );
         assert_eq!(keys(&list, &l, "Debug"), ["overlay", "hit-markers", "god-mode", "navmesh", "terrain-wireframe", "scope-3d"]);
         let at = |k: &str| l.placement_of(list.iter().position(|s| s.key == k).unwrap()).unwrap().path();
-        // The Tweaks tab without #1892: the flashlight's category alone.
-        let mut flashlight = vec!["[Flashlight]"];
-        flashlight.extend(FLASHLIGHT_ROWS);
-        assert_eq!(keys(&list, &l, "Tweaks"), flashlight);
+        // These registry rows cover the flashlight and the optional list setting.
+        let mut tweaks = vec!["[Flashlight]"];
+        tweaks.extend(FLASHLIGHT_ROWS);
+        tweaks.extend(["", "[Pip-Boy Items]", "menu-list-virtualization"]);
+        assert_eq!(keys(&list, &l, "Tweaks"), tweaks);
         assert_eq!(at("flashlight-shadows"), "Tweaks > Quality of Life > Flashlight");
         assert!(needs("flashlight-shadows").is_empty(), "the rows apply at once, no main switch");
         assert!(needs("flashlight-beam-width").iter().any(|r| r.parent == "flashlight-type" && r.choices == ["Spot"]), "a point light has no cone");
@@ -803,16 +833,18 @@ mod shared_table_tests {
         assert_eq!(at("light-campfires"), "NVF Features > World Interaction", "the owner's word, 2026-11-28 (#4885)");
         assert_eq!(at("quick-loot"), "NVF Features > Quick Loot");
         assert_eq!(at("button-style"), "Controls > Input");
-        assert_eq!(at("terrain-anti-tiling"), "Graphics > Detail and Distance", "beside terrain height blending (#2551)");
-        assert_eq!(at("authored-materials"), "Graphics > Detail and Distance", "beside anisotropic filtering, the other texture row (#2981)");
-        assert_eq!(at("authored-reflections"), "Graphics > Detail and Distance", "right after Authored materials (#2981 reflections)");
-        assert_eq!(at("mesh-terrain-blend"), "Graphics > Detail and Distance", "beside the terrain rows (#2661)");
-        assert_eq!(at("terrain-parallax"), "Graphics > Detail and Distance", "after terrain anti-tiling (#3322)");
+        assert_eq!(at("terrain-anti-tiling"), "Graphics > Advanced", "beside terrain height blending (#2551), under Advanced (#5521)");
+        assert_eq!(at("authored-materials"), "Graphics > Textures and Terrain", "beside anisotropic filtering, the other texture row (#2981, #5521)");
+        assert_eq!(at("authored-reflections"), "Graphics > Advanced", "with the terrain and material rows (#2981 reflections, #5521)");
+        assert_eq!(at("mesh-terrain-blend"), "Graphics > Advanced", "beside the terrain rows (#2661, #5521)");
+        assert_eq!(at("streaming-pacing"), "Graphics > Advanced");
+        assert!(needs("streaming-pacing").is_empty(), "streaming pacing has no required parent");
+        assert_eq!(at("terrain-parallax"), "Graphics > Textures and Terrain", "after Authored materials, whose height maps it draws (#3322, #5521)");
         assert_eq!(nvf_settings_layout::needs("terrain-parallax").iter().map(|r| r.parent).collect::<Vec<_>>(), ["authored-materials", "terrain-anti-tiling"], "it draws the authored height maps, and never marches under anti-tiling (#5135)");
         assert!(needs("terrain-parallax").iter().any(|r| r.parent == "terrain-anti-tiling" && r.choices == ["Off"]), "greyed while anti-tiling is on");
-        assert_eq!(at("cloud-shadows"), "Graphics > Shadows", "after Longer sun shadows (#2670)");
-        assert_eq!(at("terrain-shadows"), "Graphics > Shadows", "after Cloud shadows (#2671)");
-        assert_eq!(at("light-shadows"), "Graphics > Shadows", "after Terrain shadows (light_shadows.rs)");
+        assert_eq!(at("cloud-shadows"), "Graphics > Advanced", "after Longer sun shadows (#2670, #5521)");
+        assert_eq!(at("terrain-shadows"), "Graphics > Advanced", "after Cloud shadows (#2671)");
+        assert_eq!(at("light-shadows"), "Graphics > Advanced", "after Terrain shadows (light_shadows.rs)");
         assert_eq!(at("sound-cover"), "Gameplay > Game", "#2688");
         assert_eq!(at("poker-tables"), "NVF Features > Gameplay");
         assert_eq!(at("caravan-tips"), "Display > Interface");
@@ -821,8 +853,8 @@ mod shared_table_tests {
         assert_eq!(at("npc-weapon-mods"), "Gameplay > Game", "#3876");
         assert_eq!(at("quantity-select-short-keys"), "Gameplay > Menus", "#3799");
         assert_eq!(at("sneak-bounding-box"), "Gameplay > Game", "#3845");
-        assert_eq!(at("volumetric-light"), "Graphics > Lighting and Effects", "with the other experimental effects (#3032)");
-        assert_eq!(at("volumetric-light-strength"), "Graphics > Lighting and Effects", "right after its switch");
+        assert_eq!(at("volumetric-light"), "Graphics > Advanced", "with the other experimental rows (#3032, #5521)");
+        assert_eq!(at("volumetric-light-strength"), "Graphics > Advanced", "right after its switch");
         // The strength is greyed while its switch is off; the volumetric rows run under
         // Physical lighting too (graphics-enhanced.md §3.25).
         assert_eq!(needs("volumetric-light-strength"), vec![Rule { parent: "volumetric-light", choices: &[], why: "Needs Volumetric Light." }]);
@@ -831,6 +863,15 @@ mod shared_table_tests {
         // Sun shafts have no shared rule: whether Volumetric light replaces them depends on its
         // strength (nvforever settings.rs `shafts_status`, the game's page alone).
         assert_eq!(needs("light-shafts"), vec![]);
+        // #3009's ray-traced rows: the last three need the bounce light; the outdoors row and the
+        // lamp shadows need Physical lighting off as well, the look does not (it sets the
+        // bounce's gain there).
+        let bounce = Rule { parent: "rt-bounce-light", choices: &[], why: "Needs Ray-traced bounce light." };
+        let not_physical = Rule { parent: "physical-pbr", choices: &["Off"], why: "Not with Physical lighting yet." };
+        assert_eq!(needs("rt-bounce-light"), vec![]);
+        assert_eq!(needs("rt-bounce-light-outdoors"), vec![bounce, not_physical], "the window is not made under Physical lighting");
+        assert_eq!(needs("rt-bounce-look"), vec![bounce], "the look acts under Physical lighting");
+        assert_eq!(needs("rt-lamp-shadows"), vec![bounce, not_physical]);
         assert_eq!(l.control_placement("bind:Jump").unwrap().path(), "Controls > Movement");
         assert_eq!(l.control_placement("bind:Sprint").unwrap().path(), "Controls > Movement", "beside the movement controls (#3000)");
         // Sprint is not greyed under the Global Toggle, as its Advanced Movement neighbours
@@ -930,7 +971,7 @@ mod shared_table_tests {
             assert!(s.placement.subgroup.is_some() && s.placement.heading.is_some(), "{}: a group and a heading", s.placement.path());
             assert!(s.placement.closed_by_default());
         }
-        assert_eq!(t.sections.iter().map(|s| s.rows.len()).sum::<usize>(), tweaks.len() + FLASHLIGHT_ROWS.len(), "the tweaks and the flashlight's rows, and only they, on the tab");
+        assert_eq!(t.sections.iter().map(|s| s.rows.len()).sum::<usize>(), tweaks.len() + FLASHLIGHT_ROWS.len() + 1, "the tweaks, flashlight rows and list virtualization");
         let at = |k: &str| l.placement_of(list.iter().position(|s| s.key == k).unwrap()).unwrap().path();
         assert_eq!(at("tweak-no-xp-messages"), "Tweaks > HUD > Messages");
         assert_eq!(at("tweak-weightless-ammo"), "Tweaks > Cheats > Weight");
@@ -1175,9 +1216,10 @@ mod android_profile_tests {
         );
         assert_eq!(keys(&list, &l, "Debug"), ["overlay", "hit-markers", "god-mode", "navmesh", "terrain-wireframe", "scope-3d"]);
         // The Tweaks tab holds the flashlight's category alone (#3280), no #1892 tweak.
-        let mut flashlight = vec!["[Flashlight]"];
-        flashlight.extend(FLASHLIGHT_ROWS);
-        assert_eq!(keys(&list, &l, "Tweaks"), flashlight);
+        let mut tweaks = vec!["[Flashlight]"];
+        tweaks.extend(FLASHLIGHT_ROWS);
+        tweaks.extend(["", "[Pip-Boy Items]", "menu-list-virtualization"]);
+        assert_eq!(keys(&list, &l, "Tweaks"), tweaks);
         let at = |k: &str| l.placement_of(list.iter().position(|s| s.key == k).unwrap()).unwrap().path();
         assert_eq!(at("menu-pause"), "Gameplay > Dialogue");
         assert_eq!(at("hud-red"), "Display > Colours");
@@ -1187,7 +1229,7 @@ mod android_profile_tests {
         assert_eq!(at("light-campfires"), "NVF Features > World Interaction", "the owner's word, 2026-11-28 (#4885)");
         assert_eq!(at("quick-loot"), "NVF Features > Quick Loot");
         assert_eq!(at("button-style"), "Controls > Input");
-        assert_eq!(at("terrain-anti-tiling"), "Graphics > Detail and Distance", "beside terrain height blending (#2551)");
+        assert_eq!(at("terrain-anti-tiling"), "Graphics > Advanced", "beside terrain height blending (#2551), under Advanced (#5521)");
         assert_eq!(at("sound-cover"), "Gameplay > Game", "#2688");
         assert_eq!(l.control_placement("bind:Jump").unwrap().path(), "Controls > Movement");
         // The registry itself is left as it was: its order and each row's group.
@@ -1284,7 +1326,7 @@ mod android_profile_tests {
             assert!(s.placement.subgroup.is_some() && s.placement.heading.is_some(), "{}: a group and a heading", s.placement.path());
             assert!(s.placement.closed_by_default());
         }
-        assert_eq!(t.sections.iter().map(|s| s.rows.len()).sum::<usize>(), tweaks.len() + FLASHLIGHT_ROWS.len(), "the tweaks and the flashlight rows, and only they, on the tab");
+        assert_eq!(t.sections.iter().map(|s| s.rows.len()).sum::<usize>(), tweaks.len() + FLASHLIGHT_ROWS.len() + 1, "the tweaks, flashlight rows and list virtualization");
         let at = |k: &str| l.placement_of(list.iter().position(|s| s.key == k).unwrap()).unwrap().path();
         assert_eq!(at("tweak-no-xp-messages"), "Tweaks > HUD > Messages");
         assert_eq!(at("tweak-weightless-ammo"), "Tweaks > Cheats > Weight");

@@ -561,6 +561,12 @@ impl PipelineCache {
         self.nvf_manifest = manifest;
     }
 
+    /// NVForever pipeline list: the list set by [`Self::set_pipeline_manifest`] (nvforever's RT
+    /// effects tell it when the device admitted them, `PipelineManifest::admit_ray_queries`).
+    pub fn pipeline_manifest(&self) -> Option<&Arc<PipelineManifest>> {
+        self.nvf_manifest.as_ref()
+    }
+
     /// NVForever persistent pipeline cache: create the pipelines asked for from now on with
     /// this driver pipeline cache (the device needs `Features::PIPELINE_CACHE`).
     pub fn set_wgpu_pipeline_cache(&mut self, cache: Option<wgpu::PipelineCache>) {
@@ -622,6 +628,57 @@ impl PipelineCache {
             PipelineDescriptor::ComputePipelineDescriptor(_)
             | PipelineDescriptor::MeshPipelineDescriptor(_) => unreachable!(),
         }
+    }
+
+    /// Inspects the [`RenderPipelineDescriptor`] for `id` whether it has already been
+    /// processed into `self.pipelines` or is still waiting in `self.new_pipelines`.
+    #[inline]
+    pub fn with_render_pipeline_descriptor<R>(
+        &self,
+        id: CachedRenderPipelineId,
+        f: impl FnOnce(&RenderPipelineDescriptor) -> R,
+    ) -> Option<R> {
+        let idx = id.id();
+        if let Some(cached) = self.pipelines.get(idx) {
+            return match &cached.descriptor {
+                PipelineDescriptor::RenderPipelineDescriptor(descriptor) => Some(f(descriptor)),
+                PipelineDescriptor::ComputePipelineDescriptor(_)
+                | PipelineDescriptor::MeshPipelineDescriptor(_) => None,
+            };
+        }
+        let new_pipelines = self
+            .new_pipelines
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let cached = idx
+            .checked_sub(self.pipelines.len())
+            .and_then(|offset| new_pipelines.get(offset))?;
+        match &cached.descriptor {
+            PipelineDescriptor::RenderPipelineDescriptor(descriptor) => Some(f(descriptor)),
+            PipelineDescriptor::ComputePipelineDescriptor(_)
+            | PipelineDescriptor::MeshPipelineDescriptor(_) => None,
+        }
+    }
+
+    /// Returns bind-group hierarchy bits used to sort mesh batch sets without
+    /// interleaving `@group(2)` or `@group(4)` layouts inside a `@group(3)` slab.
+    ///
+    /// - Bit 0: `@group(2)` binds skinning (`binding == 1`).
+    /// - Bit 1: pipeline layout includes `@group(4)` (`layout.len() > 4`).
+    ///
+    /// Safe to call immediately after [`Self::queue_render_pipeline()`] before
+    /// [`Self::process_queue()`] has run.
+    #[inline]
+    pub fn mesh_bind_hierarchy_bits(&self, id: CachedRenderPipelineId) -> u32 {
+        self.with_render_pipeline_descriptor(id, |desc| {
+            let skinned = desc
+                .layout
+                .get(2)
+                .is_some_and(|l| l.entries.iter().any(|e| e.binding == 1));
+            let group4 = desc.layout.len() > 4;
+            u32::from(skinned) | (u32::from(group4) << 1)
+        })
+        .unwrap_or(0)
     }
 
     /// Get the compute pipeline descriptor a cached render pipeline was inserted from.
@@ -1223,8 +1280,25 @@ impl PipelineCache {
             }
         }
 
+        // NVForever (macOS): under a loading screen, creates stop for this frame once
+        // `NVF_SCREEN_FRAME_BUDGET` is spent and the rest wait for the next frame, so the
+        // screen keeps drawing (`nvf_set_loading_screen`).
+        let paced = nvf_screen_paced();
+        let began = std::time::Instant::now();
+        let mut deferred = 0usize;
         for id in waiting_pipelines {
+            if paced
+                && began.elapsed() >= NVF_SCREEN_FRAME_BUDGET
+                && matches!(pipelines[id].state, CachedPipelineState::Queued)
+            {
+                self.waiting_pipelines.insert(id);
+                deferred += 1;
+                continue;
+            }
             self.process_pipeline(&mut pipelines[id], id);
+        }
+        if deferred > 0 {
+            bevy_log::debug!("pipelines paced: {deferred} left for the next frame");
         }
 
         self.pipelines = pipelines;
@@ -1571,17 +1645,17 @@ impl NvfListJob {
         if let Some(error) = error {
             bevy_log::debug!("pipeline list: {:?} not built: {error}", recipe_label(recipe));
             claim.failed();
-            self.manifest.note_replayed(false);
+            self.manifest.note_replayed(false, &entry);
         } else {
             claim.built(&made, nvf_module_list(&modules));
-            self.manifest.note_replayed(true);
+            self.manifest.note_replayed(true, &entry);
         }
     }
 
     fn fail(&self, entry: &Arc<nvf_manifest::Entry>) {
         if let Some(claim) = entry.try_claim() {
             claim.failed();
-            self.manifest.note_replayed(false);
+            self.manifest.note_replayed(false, entry);
         }
     }
 }
@@ -1726,6 +1800,32 @@ fn nvf_compile_threads(setting: Option<&str>, cores: usize) -> usize {
         None => (cores / 4).clamp(2, 8),
     }
 }
+
+/// NVForever (macOS): whether a start's or a travel's loading screen is up, set by nvforever
+/// (`nvf_set_loading_screen`). On macOS `create_pipeline_task` creates on the render thread
+/// whatever `synchronous_pipeline_compilation` says, and `process_queue` would otherwise create
+/// every queued pipeline in one frame: on a cold Metal shader cache a screen asks for 150-250
+/// at once and that frame lasted 9-13 s, the screen's spinner frozen
+/// [observed 2026-12-04, M5 Pro, save load and Goodsprings start].
+static NVF_LOADING_SCREEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// NVForever: tell the pipeline cache whether a loading screen is up. On macOS its pipeline
+/// creates are then spread over the screen's frames (`process_queue`); elsewhere it does nothing.
+pub fn nvf_set_loading_screen(up: bool) {
+    NVF_LOADING_SCREEN.store(up, core::sync::atomic::Ordering::Relaxed);
+}
+
+fn nvf_screen_paced() -> bool {
+    cfg!(target_os = "macos") && NVF_LOADING_SCREEN.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// NVForever (macOS): the render thread's time for pipeline creates in one frame while a
+/// loading screen is up [engineering choice: about 20 frames a second for the screen's
+/// spinner; one cold pipeline can still take about 0.5-1 s alone, as it can't be split].
+/// The trade-off: on a cold Metal cache a screen can take a little longer (+0.5 s on a save
+/// load, +4.5 s on the start, as each extra frame draws the warm-up meshes and asks for more
+/// pipelines), but it keeps drawing instead of freezing for 9-13 s [observed 2026-12-04, M5 Pro].
+const NVF_SCREEN_FRAME_BUDGET: core::time::Duration = core::time::Duration::from_millis(50);
 
 /// NVForever pipeline list: the pool that builds the list's pipelines, half the compile
 /// pool's default threads (at least one), apart from it so the game's own pipelines never

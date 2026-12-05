@@ -452,7 +452,8 @@ pub fn source_material<'a>(ordinary: Option<&'a MeshMaterial3d<NifMaterial>>, bl
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone)]
 #[data(50, NifSurfaceBlendUniform, binding_array(101))]
 #[cfg_attr(any(target_os = "macos", target_os = "ios"), bindless(index_table(range(50..454), binding(100))))]
-#[cfg_attr(not(any(target_os = "macos", target_os = "ios")), bindless(limit(512), index_table(range(50..454), binding(100))))]
+#[cfg_attr(target_os = "android", bindless(limit(2048), index_table(range(50..454), binding(100))))]
+#[cfg_attr(not(any(target_os = "macos", target_os = "ios", target_os = "android")), bindless(limit(16384), index_table(range(50..454), binding(100))))]
 #[bind_group_data(NifSurfaceBlendKey)]
 pub struct NifSurfaceBlendColour {
     pub falloff: Vec4,
@@ -500,6 +501,8 @@ pub struct NifSurfaceBlendColour {
     /// How that height atlas is packed (the publication's [`HeightLayout`]); no binding,
     /// it reaches the shader through the key ([`NifSurfaceBlendKey`], [`blend_shader_defs`]).
     pub mesh_terrain_layout: HeightLayout,
+    /// The renderer supplies the entire terrain surface through one shared bind group.
+    pub shared_terrain_surface: bool,
     pub skin: bool,
     pub foliage: bool,
 }
@@ -533,10 +536,12 @@ impl From<&NifSurfaceBlendColour> for NifSurfaceBlendUniform {
 }
 
 
-/// The ordinary type's key for the source's variant, and the height atlas's layout
-/// (#2149/#2661: fixed for a run, so one run specializes for one layout).
+/// The ordinary type's key for the source's variant, the height atlas's layout
+/// (#2149/#2661: fixed for a run, so one run specializes for one layout), whether custom
+/// coverage can discard fragments, whether the terrain surface comes from `@group(4)`,
+/// and whether the depth prepass needs `nif_surface()` (`alpha_cut` or `holes`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct NifSurfaceBlendKey(pub NifSurfaceKey, pub HeightLayout);
+pub struct NifSurfaceBlendKey(pub NifSurfaceKey, pub HeightLayout, bool, pub bool, pub bool);
 impl From<&NifSurfaceBlend> for NifSurfaceBlendKey {
     fn from(s: &NifSurfaceBlend) -> Self { Self::from(&s.colour) }
 }
@@ -569,7 +574,7 @@ impl From<&NifSurfaceBlendColour> for NifSurfaceBlendKey {
             hdr: crate::nif_material::hdr_output(),
             // An actor's head is never blended into the landscape.
             shadow_both_sides: false,
-        }, s.mesh_terrain_layout)
+        }, s.mesh_terrain_layout, crate::nif_material::custom_coverage(s.alpha_cut, s.holes.x, s.falloff), s.shared_terrain_surface, crate::nif_material::prepass_surface(s.alpha_cut, s.holes.x))
     }
 }
 /// [design] Round 10a: the layer images and sampler representatives of one publication's
@@ -631,6 +636,10 @@ impl AsBindGroup for NifSurfaceBlend {
         self.colour.build_bind_group(layout, render_device, param, force_no_bindless, output)?;
         // Without bindless: the colour interface's bindings only (module notes).
         if force_no_bindless || !Self::bindless_supported(render_device) { return Ok(()); }
+        // Shared terrain surface (`@group(4)`) supplies the palette directly; skip cloning
+        // 400 dummy fallback bindings into `@group(3)` (`UNBOUND_BINDLESS_SLOT` keeps slab
+        // refcounts and `NifSurfaceIndices` stride 100% consistent).
+        if self.shared_terrain_surface { return Ok(()); }
         let (images, fallback, _) = param;
         for k in 0..PALETTE_IMAGES {
             let view = match self.palette.images.get(k).and_then(Option::as_ref) {
@@ -651,9 +660,23 @@ impl AsBindGroup for NifSurfaceBlend {
 
     // [design] Exactly the colour interface's layout, with or without bindless: the
     // palette lives in the colour interface's longer index table and its texture and
-    // sampler binding arrays (module notes).
+    // sampler binding arrays (module notes). When `@group(4)` supplies the shared
+    // terrain palette, `bindless_descriptor_for_device` narrows the index table to
+    // `50..PALETTE_FIRST_INDEX` (16 bytes/slot), so binding 100's `min_binding_size`
+    // must match the compact 16-byte stride.
     fn bind_group_layout_entries(render_device: &RenderDevice, force_no_bindless: bool) -> Vec<BindGroupLayoutEntry> {
-        NifSurfaceBlendColour::bind_group_layout_entries(render_device, force_no_bindless)
+        let mut entries = NifSurfaceBlendColour::bind_group_layout_entries(render_device, force_no_bindless);
+        if !force_no_bindless && shared_terrain_surface_supported(render_device) {
+            let compact_min = std::num::NonZeroU64::new(((PALETTE_FIRST_INDEX - 50) as u64) * 4);
+            for entry in &mut entries {
+                if entry.binding == 100 {
+                    if let bevy::render::render_resource::BindingType::Buffer { min_binding_size, .. } = &mut entry.ty {
+                        *min_binding_size = compact_min;
+                    }
+                }
+            }
+        }
+        entries
     }
 
     fn bindless_descriptor() -> Option<BindlessDescriptor> {
@@ -664,6 +687,55 @@ impl AsBindGroup for NifSurfaceBlend {
         descriptor.resources = resources.into();
         debug_assert!(descriptor.index_tables.iter().any(|t| t.indices == (BindlessIndex(50)..BindlessIndex(PALETTE_END))));
         Some(descriptor)
+    }
+
+    fn bindless_descriptor_for_device(render_device: &RenderDevice) -> Option<BindlessDescriptor> {
+        if shared_terrain_surface_supported(render_device) {
+            compact_bindless_descriptor()
+        } else {
+            Self::bindless_descriptor()
+        }
+    }
+}
+
+/// Compact bindless descriptor (indices `50..54`, 16 bytes/slot) used when the device
+/// supplies the landscape palette through `@group(4)` (`NVF_SHARED_TERRAIN_SURFACE`).
+pub fn compact_bindless_descriptor() -> Option<BindlessDescriptor> {
+    let mut descriptor = NifSurfaceBlendColour::bindless_descriptor()?;
+    let mut index_tables = descriptor.index_tables.to_vec();
+    for table in &mut index_tables {
+        if table.indices == (BindlessIndex(50)..BindlessIndex(PALETTE_END)) {
+            table.indices.end = BindlessIndex(PALETTE_FIRST_INDEX);
+        }
+    }
+    descriptor.index_tables = index_tables.into();
+    Some(descriptor)
+}
+
+/// Whether `device` can supply the shared terrain surface via `@group(4)` (`SHARED_TERRAIN_GROUP`).
+/// Shared between `NifSurfaceBlend::bindless_descriptor_for_device` and the renderer's
+/// `terrain_surface` bind group setup so index-table stride and shader layout always agree.
+pub fn shared_terrain_surface_supported(device: &RenderDevice) -> bool {
+    let limits = device.limits();
+    if limits.max_bind_groups <= SHARED_TERRAIN_GROUP as u32
+        || limits.max_sampled_textures_per_shader_stage < 32
+    {
+        return false;
+    }
+    if bevy::render::material_bind_groups::material_uses_bindless_resources::<NifBlendMaterial>(device) {
+        let slab_limit = <NifBlendMaterial as AsBindGroup>::bindless_slot_count()
+            .map_or(2048, |limit| limit.resolve());
+        let sampler_limit =
+            bevy::render::render_resource::SAMPLER_BINDLESS_LIMIT.min(slab_limit);
+        // Keep the original material and mesh-view arrays within their stage limits.
+        limits.max_uniform_buffers_per_shader_stage >= 12
+            && limits.max_storage_buffers_per_shader_stage >= 8
+            && limits.max_binding_array_elements_per_shader_stage
+                >= 4096u32.max(2 * slab_limit) + (PALETTE_IMAGES + PALETTE_SAMPLERS) as u32
+            && limits.max_binding_array_sampler_elements_per_shader_stage
+                >= 3 * sampler_limit + PALETTE_SAMPLERS as u32
+    } else {
+        limits.max_uniform_buffers_per_shader_stage >= 12
     }
 }
 
@@ -716,6 +788,7 @@ impl NifSurfaceBlendColour {
             mesh_terrain_colour: Some(colour),
             mesh_terrain_height: Some(height.0),
             mesh_terrain_layout: height.1,
+            shared_terrain_surface: false,
             skin: source.skin,
             foliage: source.foliage,
         }
@@ -725,19 +798,76 @@ impl MaterialExtension for NifSurfaceBlend {
     fn fragment_shader() -> ShaderRef { NifSurface::fragment_shader() }
     fn deferred_fragment_shader() -> ShaderRef { NifSurface::deferred_fragment_shader() }
     fn specialize(pipeline: &MaterialExtensionPipeline, descriptor: &mut RenderPipelineDescriptor, layout: &MeshVertexBufferLayoutRef, key: MaterialExtensionKey<Self>) -> Result<(), SpecializedMeshPipelineError> {
-        NifSurface::specialize(pipeline, descriptor, layout, MaterialExtensionKey::<NifSurface> { mesh_key: key.mesh_key, bind_group_data: key.bind_group_data.0 })?;
-        blend_interface(descriptor, key.bind_group_data.1);
+        NifSurface::specialize(pipeline, descriptor, layout, MaterialExtensionKey::<NifSurface> {
+            mesh_key: key.mesh_key,
+            bind_group_data: crate::nif_material::NifSurfacePipelineKey {
+                surface: key.bind_group_data.0,
+                custom_coverage: key.bind_group_data.2,
+                prepass_surface: key.bind_group_data.4,
+            },
+        })?;
+        let prepass_surface = key.bind_group_data.4;
+        blend_interface(descriptor, key.bind_group_data.1, prepass_surface);
+        if key.bind_group_data.3 {
+            if let Some(fragment) = descriptor.fragment.as_mut() {
+                let uses_blend_indices = fragment.shader_defs.contains(&ShaderDefVal::from("NIF_SURFACE_BLEND"));
+                if uses_blend_indices {
+                    let bindless = fragment.shader_defs.contains(&ShaderDefVal::from("BINDLESS"));
+                    let main_blend = fragment.shader_defs.contains(&ShaderDefVal::from("MESH_TERRAIN_BLEND"));
+                    fragment.shader_defs.push("NVF_SHARED_TERRAIN_SURFACE".into());
+                    if main_blend {
+                        descriptor.layout.push(shared_terrain_layout(bindless));
+                    }
+                }
+            }
+        }
         // The landscape takes no bounce light, and this surface is partly the landscape's.
         rtgi_volume_opt_out(descriptor);
+        rt_effects_opt_out(descriptor);
         Ok(())
     }
 }
 
-fn blend_interface(descriptor: &mut RenderPipelineDescriptor, layout: HeightLayout) {
-    // The separate layout is also declared in the otherwise identical NIF prepass.
-    descriptor.vertex.shader_defs.push("NIF_SURFACE_BLEND".into());
+pub const SHARED_TERRAIN_GROUP: usize = 4;
+
+/// The shader reads this bind group in the colour and lighting passes only.
+pub fn shared_terrain_layout(bindless: bool) -> bevy::render::render_resource::BindGroupLayoutDescriptor {
+    use bevy::render::render_resource::{BindingType, BufferBindingType, ShaderStages, TextureSampleType};
+    let entry = |binding, ty, count| BindGroupLayoutEntry { binding, visibility: ShaderStages::FRAGMENT, ty, count };
+    let texture = BindingType::Texture {
+        sample_type: TextureSampleType::Float { filterable: true },
+        view_dimension: TextureViewDimension::D2,
+        multisampled: false,
+    };
+    let mut entries = vec![
+        entry(0, BindingType::Buffer {
+            ty: if bindless { BufferBindingType::Storage { read_only: true } } else { BufferBindingType::Uniform },
+            has_dynamic_offset: false,
+            min_binding_size: Some(Vec4::min_size()),
+        }, None),
+        entry(1, texture, None),
+        entry(2, texture, None),
+    ];
+    if bindless {
+        entries.extend([
+            entry(3, texture, std::num::NonZeroU32::new(PALETTE_IMAGES as u32)),
+            entry(4, BindingType::Sampler(SamplerBindingType::Filtering), std::num::NonZeroU32::new(PALETTE_SAMPLERS as u32)),
+        ]);
+    }
+    bevy::render::render_resource::BindGroupLayoutDescriptor::new("nvf_shared_terrain_surface", &entries)
+}
+
+fn blend_interface(descriptor: &mut RenderPipelineDescriptor, layout: HeightLayout, prepass_surface: bool) {
+    // Only declare the blend interface when the pipeline has a fragment stage that reads
+    // `NifSurfaceIndices`/`NifSurface`: a vertex-only depth prepass or an ordinary alpha-mask
+    // prepass (`!prepass_surface`) never reads `NIF_SURFACE_BLEND`, so `NifBlendMaterial` and
+    // `NifMaterial` share identical depth-only prepass pipelines.
     let prepass = descriptor.vertex.shader_defs.contains(&ShaderDefVal::from("PREPASS_PIPELINE"));
+    if prepass && (!prepass_surface || !descriptor.vertex.shader_defs.contains(&ShaderDefVal::from("MAY_DISCARD"))) {
+        return;
+    }
     if let Some(fragment) = descriptor.fragment.as_mut() {
+        descriptor.vertex.shader_defs.push("NIF_SURFACE_BLEND".into());
         fragment.shader_defs.push("NIF_SURFACE_BLEND".into());
         if !prepass {
             fragment.shader_defs.push("MESH_TERRAIN_BLEND".into());
@@ -756,6 +886,21 @@ mod tests {
     }
 
     #[test]
+    fn shared_terrain_layout_uses_storage_buffer_with_binding_arrays() {
+        use bevy::render::render_resource::{BindingType, BufferBindingType};
+        let bindless = shared_terrain_layout(true);
+        assert!(matches!(
+            bindless.entries[0].ty,
+            BindingType::Buffer { ty: BufferBindingType::Storage { read_only: true }, .. }
+        ));
+        let non_bindless = shared_terrain_layout(false);
+        assert!(matches!(
+            non_bindless.entries[0].ty,
+            BindingType::Buffer { ty: BufferBindingType::Uniform, .. }
+        ));
+    }
+
+    #[test]
     fn enabled_interface_preserves_descriptors_and_keeps_blend_out_of_prepass() {
         for samples in [1, 4, 8] { for prepass in [false, true] {
             let mut descriptor = RenderPipelineDescriptor {
@@ -763,9 +908,12 @@ mod tests {
                 multisample: MultisampleState { count: samples, ..default() },
                 ..default()
             };
-            if prepass { descriptor.vertex.shader_defs.push("PREPASS_PIPELINE".into()); }
+            if prepass {
+                descriptor.vertex.shader_defs.push("PREPASS_PIPELINE".into());
+                descriptor.vertex.shader_defs.push("MAY_DISCARD".into());
+            }
             let original = descriptor.clone();
-            blend_interface(&mut descriptor, HeightLayout::new(4));
+            blend_interface(&mut descriptor, HeightLayout::new(4), true);
             assert_eq!(descriptor.depth_stencil, original.depth_stencil);
             assert_eq!(descriptor.multisample, original.multisample);
             assert_eq!(descriptor.primitive, original.primitive);
@@ -773,7 +921,36 @@ mod tests {
             assert_eq!(descriptor.fragment.as_ref().unwrap().shader, original.fragment.as_ref().unwrap().shader);
             assert_eq!(descriptor.fragment.as_ref().unwrap().targets, original.fragment.as_ref().unwrap().targets);
             assert_eq!(descriptor.fragment.as_ref().unwrap().shader_defs.contains(&"MESH_TERRAIN_BLEND".into()), !prepass);
+            assert!(descriptor.fragment.as_ref().unwrap().shader_defs.contains(&"NIF_SURFACE_BLEND".into()));
         }}
+        // A dithered opaque prepass (`!MAY_DISCARD`) never reads `NifSurface` even when
+        // `prepass_surface` is set, so it must not push `NIF_SURFACE_BLEND`.
+        let mut dither_prepass = RenderPipelineDescriptor { fragment: Some(FragmentState::default()), ..default() };
+        dither_prepass.vertex.shader_defs.push("PREPASS_PIPELINE".into());
+        dither_prepass.vertex.shader_defs.push("VISIBILITY_RANGE_DITHER".into());
+        blend_interface(&mut dither_prepass, HeightLayout::new(4), true);
+        assert!(!dither_prepass.vertex.shader_defs.contains(&"NIF_SURFACE_BLEND".into()));
+        assert!(!dither_prepass.fragment.as_ref().unwrap().shader_defs.contains(&"NIF_SURFACE_BLEND".into()));
+        // An ordinary alpha-mask prepass (`!prepass_surface`) never reads `NifSurface`/`NifSurfaceIndices`
+        // so it must not push `NIF_SURFACE_BLEND` either, letting `NifBlendMaterial` share its
+        // depth-only prepass pipeline with `NifMaterial`.
+        let mut alpha_prepass = RenderPipelineDescriptor { fragment: Some(FragmentState::default()), ..default() };
+        alpha_prepass.vertex.shader_defs.push("PREPASS_PIPELINE".into());
+        alpha_prepass.vertex.shader_defs.push("MAY_DISCARD".into());
+        blend_interface(&mut alpha_prepass, HeightLayout::new(4), false);
+        assert!(!alpha_prepass.vertex.shader_defs.contains(&"NIF_SURFACE_BLEND".into()));
+        assert!(!alpha_prepass.fragment.as_ref().unwrap().shader_defs.contains(&"NIF_SURFACE_BLEND".into()));
+        // A vertex-only depth prepass has no fragment stage and must not push
+        // `NIF_SURFACE_BLEND`, so `NifBlendMaterial` shares its prepass pipeline with `NifMaterial`.
+        let mut depth_only = RenderPipelineDescriptor { fragment: None, ..default() };
+        depth_only.vertex.shader_defs.push("PREPASS_PIPELINE".into());
+        blend_interface(&mut depth_only, HeightLayout::new(4), true);
+        assert!(!depth_only.vertex.shader_defs.contains(&"NIF_SURFACE_BLEND".into()));
+        // Compact shared-terrain bindless descriptor shrinks the index table from 404 to 4 u32s (16 B).
+        let compact = compact_bindless_descriptor().unwrap();
+        assert_eq!(compact.index_tables.len(), 1);
+        assert_eq!((compact.index_tables[0].indices.start.0, compact.index_tables[0].indices.end.0, compact.index_tables[0].binding_number.0), (50, 54, 100));
+        assert_eq!(compact.resources.len(), 54);
         assert_eq!(NifSurfaceBlendUniform::min_size().get(), 192, "the ordinary rows up to #2551's terrain row (144 bytes), then three vec4s");
         assert_eq!(crate::nif_material::NifSurfaceUniform::min_size().get(), 176, "the ordinary uniform: the same 144 bytes, then #2462's env row and #2841's env_how row, which the blend type has not");
     }

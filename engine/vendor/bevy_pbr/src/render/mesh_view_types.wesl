@@ -52,6 +52,9 @@ const DIRECTIONAL_LIGHT_FLAGS_AFFECTS_LIGHTMAPPED_MESH_DIFFUSE_BIT: u32 = 1u << 
 const DIRECTIONAL_LIGHT_FLAGS_CONTACT_SHADOWS_ENABLED_BIT: u32           = 1u << 3u;
 // NVForever sun visibility (light.rs `NvfOutdoorSun`): the light is the outdoor sun.
 const DIRECTIONAL_LIGHT_FLAGS_NVF_OUTDOOR_SUN_BIT: u32                  = 1u << 4u;
+// NVForever first-person arms shade light (light.rs `NvfArmsShade`): auxiliary 1/1024 shadow light
+// sampled by SHADE_LIGHT first-person meshes and skipped on !SHADE_LIGHT world pixels.
+const DIRECTIONAL_LIGHT_FLAGS_NVF_ARMS_SHADE_BIT: u32                   = 1u << 5u;
 
 struct RectLight {
     color: vec4<f32>,

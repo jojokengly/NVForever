@@ -13,8 +13,10 @@
 //! - **Keys** (the player's bindings): Activate (E) takes the selected stack, Ready Item (R)
 //!   takes everything (not from a pocket: each item is its own roll), Wait (T) opens the
 //!   full container or pickpocket menu as Activate would without Quick Loot, and the mouse
-//!   wheel moves the selection [design, #2933: fifth look, R and T swapped]. While the list shows, those keys do nothing else:
-//!   no reload, no Wait menu, no camera zoom ([`holds_input`]).
+//!   wheel moves the selection [design, #2933: fifth look, R and T swapped]. With a
+//!   controller, Hotkey 1 and Hotkey 3 (the D-pad's up and down) move it [design, #5904:
+//!   the wheel has no button there]. While the list shows, those keys do nothing else:
+//!   no reload, no Wait menu, no camera zoom, no hotkey ([`holds_input`], [`holds_hotkey`]).
 //! - **The rules are the container menu's** (`crate::menu::model::MenuModel`, opened on the
 //!   target as the menu opens it, its pickpocket rolls included): a take from someone
 //!   else's container is theft (`crate::crime::ItemsTaken`), a pocket's take rolls its
@@ -109,6 +111,23 @@ pub fn holds_input() -> bool {
     HOLDS.load(Ordering::Relaxed)
 }
 
+/// Whether the Quick Loot list has hotkey `c` this frame: with a controller, Hotkey 1 and
+/// Hotkey 3 (the D-pad's up and down) move its selection (#5904), so the hotkeys
+/// (`crate::weapon_wheel`) leave them alone.
+pub fn holds_hotkey(c: Control, controller: bool) -> bool {
+    controller && holds_input() && scroll_of(c).is_some()
+}
+
+/// The step of the selection a controller's hotkey control makes: Hotkey 1 (D-pad up) up,
+/// Hotkey 3 (D-pad down) down.
+fn scroll_of(c: Control) -> Option<i32> {
+    match c {
+        Control::Hotkey1 => Some(-1),
+        Control::Hotkey3 => Some(1),
+        _ => None,
+    }
+}
+
 /// The list took something since the last call (read once, by `crate::world_sounds`).
 pub fn took_this_frame() -> bool {
     TOOK.swap(false, Ordering::Relaxed)
@@ -169,6 +188,11 @@ pub struct Shown {
 }
 
 impl Shown {
+    fn take(&mut self, sim: &mut SimState, script: Option<&mut crate::script::ScriptState>, cmd: Command) -> crate::menu::model::Applied {
+        self.model.focus = Side::Container;
+        crate::menu::apply_in_play(&mut self.model, sim, script, cmd)
+    }
+
     pub fn rows(&self) -> &[Row] {
         &self.model.list(Side::Container).rows
     }
@@ -323,13 +347,16 @@ pub struct Fonts {
     pub title: Face,
     pub head: Face,
     pub small: Face,
+    /// The name and its place ("1/4") at the rows' size, bold in the sharp font (the heads'
+    /// face), instead of the title's and the heads' ([`Fonts::with_name_as_rows`]).
+    pub name_as_rows: bool,
 }
 
 impl Fonts {
     /// The game's faces as they are: font 7, and font 3 for the heads and figures (it has no
     /// bold).
     pub fn raster(f: &Faces) -> Fonts {
-        Fonts { entry: f.entry.clone(), title: f.title.clone(), head: f.small.clone(), small: f.small.clone() }
+        Fonts { entry: f.entry.clone(), title: f.title.clone(), head: f.small.clone(), small: f.small.clone(), name_as_rows: false }
     }
 
     /// The sharp font's (`crate::vector_font`, its metrics `m`): `f` as the Menu Font row
@@ -337,7 +364,19 @@ impl Fonts {
     pub fn sharp(f: &Faces, m: &crate::vector_font::Metrics, font: Handle<bevy::text::Font>) -> Fonts {
         use crate::vector_font::{face, BOLD, SMALL_EM};
         let s = f.sharp(m, font.clone());
-        Fonts { head: face(m, font, SMALL_EM, BOLD, f.small.font.size), entry: s.entry, title: s.title, small: s.small }
+        Fonts { head: face(m, font, SMALL_EM, BOLD, f.small.font.size), entry: s.entry, title: s.title, small: s.small, name_as_rows: false }
+    }
+
+    /// The faces as the list is drawn while the Menu Font row says Sharp: the name at the rows'
+    /// size, not the title's larger one, and bold, in the heads' face (the rows' em and lines in
+    /// the sharp font's bold, [`Fonts::sharp`]; the game's font 3 as the rows' where the letters
+    /// are the game's), and its place ("1/4") with it; its line stays every line's height
+    /// ([`LINE`]), the words' capitals centred in it as a row's [design:
+    /// "Make the NPC name in quick loot the same size as the rest of the text.";
+    /// the second test of that day, "make the npc title bold in quick loot menu"]. The game's
+    /// font, and the sharp letters a language draws under Original, keep upstream's faces.
+    pub fn with_name_as_rows(self) -> Fonts {
+        Fonts { name_as_rows: true, ..self }
     }
 }
 
@@ -366,6 +405,9 @@ pub enum Ink {
     Fill,
     /// The dark backing.
     Backing,
+    /// The frame's lines: the HUD colour, full; with Sharp on drawn as one vector drawing with
+    /// the letters' dark glow (`crate::vector_menu`), their places as laid out.
+    Frame,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -519,8 +561,11 @@ pub fn layout_on(spec: &Spec, fonts: &Fonts, max_w: f32, px: f32) -> Laid {
     // The box is at least as wide as the keys' line with the words' room on both sides [design,
     // #2933: step 2 and third look].
     let prompts_w = spec.prompts.iter().map(|p| width(Which::Small, p)).sum::<f32>() + PROMPT_SPACE * spec.prompts.len().saturating_sub(1) as f32;
-    let position_w = width(Which::Head, &spec.position);
-    let title_w = width(Which::Title, &spec.title);
+    // The name's face and its place's: the title's and the heads'; Sharp: both the heads', the
+    // rows' size in bold ([`Fonts::with_name_as_rows`]).
+    let (name_in, place_in) = if fonts.name_as_rows { (Which::Head, Which::Head) } else { (Which::Title, Which::Head) };
+    let position_w = width(place_in, &spec.position);
+    let title_w = width(name_in, &spec.title);
     let others = col_w.iter().map(|w| GAP + w).sum::<f32>() + if count_w > 0.0 { GAP + count_w } else { 0.0 };
     let wanted = (2.0 * x0 + names.max(NAME_MIN) + others).max(2.0 * x0 + prompts_w).max(2.0 * x0 + NAME_MIN.max(title_w) + GAP + position_w);
     let w = wide(wanted.min(max_w.max(2.0 * x0 + NAME_MIN + others).max(2.0 * x0 + prompts_w)));
@@ -538,9 +583,9 @@ pub fn layout_on(spec: &Spec, fonts: &Fonts, max_w: f32, px: f32) -> Laid {
     // columns' heads on a line of their own.
     let mut y = frame + half_gap;
     line(y);
-    let title = crate::pause::fit_text(|t| width(Which::Title, t), &spec.title, x1 - x0 - GAP - position_w);
-    piece(title, Which::Title, x0, centred(&fonts.title, y), Ink::Hud);
-    piece(spec.position.clone(), Which::Head, x1 - position_w, centred(&fonts.head, y), Ink::Hud);
+    let title = crate::pause::fit_text(|t| width(name_in, t), &spec.title, x1 - x0 - GAP - position_w);
+    piece(title, name_in, x0, centred(face(fonts, name_in), y), Ink::Hud);
+    piece(spec.position.clone(), place_in, x1 - position_w, centred(face(fonts, place_in), y), Ink::Hud);
     y += line_h + half_gap;
     let rule = y;
     bars.push(Bar { rect: Rect::new(pad_x, rule, w - pad_x, rule + rule_h), ink: Ink::Dim });
@@ -622,11 +667,11 @@ pub fn layout_on(spec: &Spec, fonts: &Fonts, max_w: f32, px: f32) -> Laid {
     // The frame: the backing, top and bottom lines with ticks down and up at their ends.
     let mut frame_bars = vec![
         Bar { rect: Rect::new(0.0, 0.0, w, box_h), ink: Ink::Backing },
-        Bar { rect: Rect::new(0.0, 0.0, w, frame), ink: Ink::Hud },
-        Bar { rect: Rect::new(0.0, box_h - frame, w, box_h), ink: Ink::Hud },
+        Bar { rect: Rect::new(0.0, 0.0, w, frame), ink: Ink::Frame },
+        Bar { rect: Rect::new(0.0, box_h - frame, w, box_h), ink: Ink::Frame },
     ];
     for (x, y0) in [(0.0, 0.0), (w - frame, 0.0), (0.0, box_h - tick), (w - frame, box_h - tick)] {
-        frame_bars.push(Bar { rect: Rect::new(x, y0, x + frame, y0 + tick), ink: Ink::Hud });
+        frame_bars.push(Bar { rect: Rect::new(x, y0, x + frame, y0 + tick), ink: Ink::Frame });
     }
     frame_bars.extend(bars);
     // The keys under the box, centred on it; the box at least as wide as they are with the
@@ -827,11 +872,17 @@ pub(crate) fn follow(
             warn!("quick loot: 0x{:08X} cannot be listed again: {e}", s.target);
         }
     }
-    // The wheel moves the selection, up moving it up.
+    // The wheel moves the selection, up moving it up; with a controller the D-pad's up and
+    // down (Hotkey 1, Hotkey 3) do (#5904).
     let notches = scroll.delta.y;
+    let controller = input.bindings.device == crate::bindings::InputDevice::Controller;
+    let pad_step = [Control::Hotkey1, Control::Hotkey3].into_iter().filter(|_| controller).find(|&c| input.just_pressed(c)).and_then(scroll_of);
     if notches != 0.0 && !input.suppressed() {
         let steps = if notches > 0.0 { -1 } else { 1 };
         s.model.apply(&mut sim.world, Command::Scroll(steps));
+    } else if let Some(steps) = pad_step {
+        s.model.apply(&mut sim.world, Command::Scroll(steps));
+        info!("quick loot: the controller moves the selection {} to row {}", if steps < 0 { "up" } else { "down" }, s.selected() + 1);
     }
     let cmd = if input.just_pressed(Control::Activate) {
         Some(Command::Stack)
@@ -849,8 +900,7 @@ pub(crate) fn follow(
         return;
     }
     let forms = sim.world.forms;
-    s.model.focus = Side::Container;
-    let a = s.model.apply(&mut sim.world, cmd);
+    let a = s.take(&mut sim, script.as_deref_mut(), cmd);
     if !a.taken.is_empty() || !a.picked.is_empty() {
         TOOK.store(true, Ordering::Relaxed);
     }
@@ -867,7 +917,7 @@ pub(crate) fn follow(
     // A body's dropped weapon taken: picked up from the world (`menu::model::Row::reference`).
     for id in &a.picked {
         info!("quick loot: picked up reference {id} lying beside 0x{:08X}", s.target);
-        changed.write(RefChanged::new(id.0));
+        changed.write(RefChanged::picked_up(id.0, FormId::PLAYER_REF.0));
     }
     if cmd == Command::TakeAll && !a.taken.is_empty() {
         sounds.write(crate::ui_sounds::UiSound { menu: crate::ui_sounds::UiMenu::Container, event: crate::ui_sounds::UiEvent::TakeAll });
@@ -924,8 +974,9 @@ struct Kit {
 
 /// What the drawing shows: the words, whether in the sharp font, the room to the HUD's right
 /// edge (whole units), the scale and the backing's darkness (percent), the view's height
-/// (physical pixels) and the words' language (`fnv_util::words::generation`).
-type Drawn = Option<(Spec, bool, i32, i32, i32, u32, u32, u32)>;
+/// (physical pixels), the words' language (`fnv_util::words::generation`), the CJK font's
+/// revision and whether the frame is in vector (`crate::vector_menu::on`).
+type Drawn = Option<(Spec, bool, i32, i32, i32, u32, u32, u32, bool)>;
 
 fn colour(ink: Ink, crime: bool) -> Color {
     let row = |full: bool| {
@@ -937,7 +988,7 @@ fn colour(ink: Ink, crime: bool) -> Color {
         }
     };
     match ink {
-        Ink::Hud => amber(255.0),
+        Ink::Hud | Ink::Frame => amber(255.0),
         Ink::Head => amber(255.0).with_alpha(0.5),
         Ink::Dim => amber(255.0).with_alpha(0.6),
         Ink::Row(full) => row(full),
@@ -946,8 +997,26 @@ fn colour(ink: Ink, crime: bool) -> Color {
     }
 }
 
-fn spawn_panel(p: &mut ChildSpawnerCommands, laid: &Laid, faces: &Fonts, crime: bool) {
+/// The frame's lines as one vector drawing over the box (Sharp): each laid-out line a block at
+/// its place, so the geometry is the plain bars' and the corners stay joined.
+pub fn frame_drawing(laid: &Laid) -> crate::vector_menu::Drawing {
+    laid.bars
+        .iter()
+        .filter(|b| b.ink == Ink::Frame)
+        .fold(crate::vector_menu::Drawing::new(laid.size.x, laid.box_h), |d, b| d.block(b.rect.min.x, b.rect.min.y, b.rect.max.x, b.rect.max.y))
+}
+
+fn spawn_panel(p: &mut ChildSpawnerCommands, laid: &Laid, faces: &Fonts, crime: bool, vector_frame: bool, images: &mut Assets<Image>) {
+    let mut framed = false;
     for b in &laid.bars {
+        if vector_frame && b.ink == Ink::Frame {
+            // The frame's lines with the letters' dark glow, over the backing, under the rest.
+            if !framed {
+                crate::vector_menu::spawn(p, &frame_drawing(laid), 0.0, 0.0, colour(Ink::Frame, crime), images);
+                framed = true;
+            }
+            continue;
+        }
         p.spawn((at(b.rect.min.x, b.rect.min.y, b.rect.width(), b.rect.height()), BackgroundColor(colour(b.ink, crime)), Pickable::IGNORE));
     }
     for piece in &laid.pieces {
@@ -999,6 +1068,9 @@ fn draw(
     };
     let mut menu_font = menu_font;
     let sharp = menu_font.as_deref().is_some_and(crate::pause::MenuFont::drawn_sharp);
+    // The frame in vector only while the row says Sharp (`crate::vector_menu::on`): the
+    // letters follow the language too, as upstream's, the frame upstream's plain bars.
+    let vector_frame = crate::vector_menu::on();
     let key = |c: Control| bindings.as_deref().map_or_else(|| "?)".into(), |b| b.prompt(c));
     let spec = Spec::of(s, Columns::chosen(s.kind == Kind::Pocket), key);
     // The room from the list's left to the HUD's right edge, in the list's units at `size`
@@ -1013,7 +1085,7 @@ fn draw(
     // height at the list's scale).
     let tall = window.single().map_or(0, |w| w.physical_height());
     let px_at = |size: f32| if tall > 0 { 960.0 / (tall as f32 * size.max(0.1)) } else { 0.0 };
-    let now = Some((spec, sharp, max_w.round() as i32, (size * 100.0).round() as i32, (backing() * 100.0).round() as i32, tall, fnv_util::words::generation(), crate::cjk_font::revision()));
+    let now = Some((spec, sharp, max_w.round() as i32, (size * 100.0).round() as i32, (backing() * 100.0).round() as i32, tall, fnv_util::words::generation(), crate::cjk_font::revision(), vector_frame));
     if *drawn == now {
         return;
     }
@@ -1023,6 +1095,8 @@ fn draw(
         (true, Some(m), Some(menu), Some(fonts)) => Fonts::sharp(raster, m, menu.handle(fonts)),
         _ => Fonts::raster(raster),
     };
+    // While the row says Sharp the name at the rows' size ([`Fonts::with_name_as_rows`]).
+    let faces = if vector_frame { faces.with_name_as_rows() } else { faces };
     let mut laid = layout_on(&spec, &faces, max_w, px_at(size));
     let (mut size, mut half, mut edge) = (size, half, edge);
     // Wider than its room even with the names cut (every column on a narrow screen, long
@@ -1062,7 +1136,7 @@ fn draw(
         commands.entity(e).despawn_related::<Children>();
         let crime = spec.crime;
         let (laid, faces) = (laid.clone(), faces.clone());
-        commands.entity(e).with_children(|p| spawn_panel(p, &laid, &faces, crime));
+        commands.entity(e).with_children(|p| spawn_panel(p, &laid, &faces, crime, vector_frame, &mut images));
     }
     *drawn = now;
 }
@@ -1160,6 +1234,16 @@ impl Plugin for QuickLootPlugin {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_dpad_up_and_down_move_the_selection() {
+        assert_eq!(scroll_of(Control::Hotkey1), Some(-1));
+        assert_eq!(scroll_of(Control::Hotkey3), Some(1));
+        assert_eq!(scroll_of(Control::AmmoSwap), None);
+        assert_eq!(scroll_of(Control::Activate), None);
+        // With no list showing, the hotkeys keep them.
+        assert!(!holds_hotkey(Control::Hotkey1, false));
+    }
+
     fn row(name: &str, count: i32, selected: bool) -> RowSpec {
         RowSpec { name: name.into(), count, weight: Some(3.0), value: Some(225), chance: None, selected }
     }
@@ -1182,6 +1266,46 @@ mod tests {
             row("Sunset Sarsaparilla Star Bottle Cap", 1057, false),
             row("Scrap Metal", 1, false),
         ]
+    }
+
+    #[test]
+    fn itr_pre_pickup_quick_loot_honors_allow_and_veto() {
+        use crate::script::ScriptState;
+        use crate::sim::test_world::{item_base, placed, sim};
+        use fnv_sim::forms::Container;
+
+        let item = FormId(0x810);
+        let holder = FormId(0x811);
+        for cmd in [Command::Stack, Command::TakeAll] {
+            for allow in [false, true] {
+                let mut base = item_base(0x812);
+                base.sig = *b"CONT";
+                base.data = BaseData::Container(Container { entries: Vec::new(), respawns: false });
+                let mut loot = item_base(item.0);
+                loot.name = Some("Loot".into());
+                let mut sim = sim(vec![base, loot], vec![placed(holder.0, 0x812)]);
+                sim.world.add_item(holder, item, 2).unwrap();
+                let mut script = ScriptState::over_no_plugins();
+                let rt = script.rt.as_mut().unwrap();
+                rt.game.run_source(&format!(r#"SetEventHandler "ITR:OnPrePickUp" (Begin Function {{ref baseItem, ref itemRef}}
+ref actor
+let actor := GetSelf
+PrintC "%i|%i|%i" baseItem itemRef actor
+SetFunctionValue {}
+End)"#, u8::from(allow)), Default::default()).unwrap();
+                let target = crate::activate::Targeted {
+                    form_id: holder.0, name: "Box".into(), action: Action::Open, distance: 50.0,
+                    source: crate::activate::pick::Source::Collision, crime: false, empty: false, through: None,
+                };
+                let mut shown = open(&target, Kind::Container, &mut sim, rt).unwrap();
+                let applied = shown.take(&mut sim, Some(&mut script), cmd);
+                let count = if allow { 2 } else { 0 };
+                assert_eq!(applied.changed, allow);
+                assert_eq!(sim.world.item_count(FormId::PLAYER_REF, item).unwrap(), count);
+                assert_eq!(sim.world.item_count(holder, item).unwrap(), 2 - count);
+                assert_eq!(script.rt.as_ref().unwrap().game.console_out, ["00000810|00000000|00000014"]);
+            }
+        }
     }
 
     /// The faces the list is drawn in: the stand-ins of the game's fonts 7 and 3, and the
@@ -1365,6 +1489,56 @@ End");
             assert_eq!((place.which, head.which), (Which::Head, Which::Head), "{font}");
             assert!(l.pieces.iter().filter(|p| p.text == "225").all(|p| p.which == Which::Small), "{font}: the figures in the small face");
             assert_eq!(fonts.head.font.size, fonts.small.font.size, "{font}: heads and figures one size");
+        }
+    }
+
+    /// While the row says Sharp the name and its place are at the
+    /// rows' size and bold (the heads' face: the rows' em and lines, the sharp font's bold),
+    /// centred in a line of every line's height as a row's words are; nothing overlaps.
+    #[test]
+    fn the_sharp_name_is_in_the_rows_face() {
+        for (font, fonts) in both_fonts() {
+            let fonts = fonts.with_name_as_rows();
+            // The heads' face: the rows' size; in the sharp font the same em, bold.
+            assert_eq!(fonts.head.font.size, fonts.small.font.size, "{font}");
+            if let (Some(head), Some(small)) = (&fonts.head.vector, &fonts.small.vector) {
+                assert_eq!((head.em, head.weight, small.weight), (small.em, crate::vector_font::BOLD, crate::vector_font::REGULAR), "{font}");
+            }
+            for c in [Columns::default(), ALL] {
+                let l = layout(&spec(c, rows()), &fonts, room());
+                assert_eq!(overlaps(&l, &fonts), Vec::<String>::new(), "{font}, {c:?}");
+                assert!(l.lines.iter().all(|r| (r.height() - LINE).abs() < 0.01), "{font}: every line {LINE} high");
+                let (title, place, row) = (find(&l, "Footlocker"), find(&l, "3/8"), find(&l, "10mm Pistol"));
+                assert_eq!((title.which, place.which, row.which), (Which::Head, Which::Head, Which::Small), "{font}");
+                // Measured in the face it is drawn in (the bold's advances).
+                assert!((title.width - ink_width(&fonts.head, "Footlocker")).abs() < 0.01, "{font}");
+                // As far under its line's top as a row's words under theirs.
+                let top = |base: f32| l.lines.iter().find(|r| base > r.min.y && base <= r.max.y).unwrap().min.y;
+                assert!((title.base - top(title.base) - (row.base - top(row.base))).abs() < 0.01, "{font}");
+                assert!((place.base - title.base).abs() < 0.01, "{font}: the place on the name's line");
+            }
+        }
+    }
+
+    /// With Sharp on the frame is one vector drawing of the laid-out lines: the same
+    /// rectangles, the corners' ticks sharing the lines' corners.
+    #[test]
+    fn the_sharp_frame_is_the_laid_out_lines() {
+        for (font, fonts) in both_fonts() {
+            let l = layout_on(&spec(ALL, rows()), &fonts, room(), 960.0 / (2160.0 * 0.5));
+            let d = frame_drawing(&l);
+            let lines: Vec<Rect> = l.bars.iter().filter(|b| b.ink == Ink::Frame).map(|b| b.rect).collect();
+            assert_eq!(lines.len(), 6, "{font}");
+            let drawn: Vec<Rect> = d.parts.iter().map(|p| match &p.form {
+                crate::vector_hud::Form::Rect(r) => *r,
+                _ => panic!("a line is a rectangle"),
+            }).collect();
+            assert_eq!(drawn, lines, "{font}: the geometry is the bars'");
+            assert_eq!(d.size, Vec2::new(l.size.x, l.box_h));
+            // Each tick starts on its line's corner.
+            let (top, bottom) = (lines[0], lines[1]);
+            assert_eq!((lines[2].min, lines[3].max.x, lines[3].min.y), (top.min, top.max.x, top.min.y), "{font}");
+            assert_eq!((lines[4].max.y, lines[5].max), (bottom.max.y, bottom.max), "{font}");
         }
     }
 

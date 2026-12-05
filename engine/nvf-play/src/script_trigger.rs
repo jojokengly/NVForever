@@ -53,7 +53,7 @@
 //!   the Boomers took the player in; [`leave_reported`]].
 
 use crate::script::Runtime;
-use crate::script_events::{trigger_changes, Capsule, TriggerKind, TriggerShape};
+use crate::script_events::{trigger_changes, Capsule, CapsuleBounds, TriggerBounds, TriggerKind, TriggerShape};
 use crate::phys::PhysState;
 use crate::PlayWorld;
 use fnv_game::game::event;
@@ -62,6 +62,7 @@ use fnv_script::vm::Value;
 use fnv_sim::FormId;
 use fnv_world::transform::ref_rotation;
 use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
 
 #[derive(Default)]
 pub struct Triggers {
@@ -71,16 +72,13 @@ pub struct Triggers {
     /// The volumes of each candidate, once read (empty: no usable primitive or model
     /// trigger), with the pose they were built at: a reference a script moves, turns
     /// or rescales gets them built again at its new pose (#1091).
-    shapes: HashMap<FormId, (Pose, Vec<TriggerShape>)>,
+    shapes: HashMap<FormId, TriggerVolumes>,
     /// Candidates whose model had not been read yet.
     waiting: HashMap<FormId, Lookup>,
     /// When each candidate first waited for its model (game time): its script's
     /// GameMode waits too, for at most [`HOLD_SECS`] (`Game::scripts_held`).
     waiting_since: HashMap<FormId, f64>,
-    /// Scripts with a trigger block, by SCPT.
-    has_blocks: HashMap<FormId, bool>,
-    /// Scripts with an OnHit / OnHitWith block, by SCPT (#3662).
-    has_hit_blocks: HashMap<FormId, bool>,
+    candidates: Option<AuthoredCandidates>,
     /// Actor references (ACHR, ACRE) placed in each cell, once listed.
     actors_by_cell: HashMap<FormId, Vec<FormId>>,
     /// (trigger, actor) pairs touching after the last frame.
@@ -105,6 +103,75 @@ pub struct Triggers {
     /// Number of `XPRM` decodes performed for `projectile_zones` (test aid).
     #[cfg(test)]
     projectile_zone_decodes: u64,
+}
+
+struct TriggerVolumes {
+    pose: Pose,
+    shapes: Vec<TriggerShape>,
+    bounds: Vec<Option<TriggerBounds>>,
+}
+
+impl TriggerVolumes {
+    fn new(pose: Pose, shapes: Vec<TriggerShape>) -> Self {
+        let bounds = shapes.iter().map(TriggerBounds::new).collect();
+        Self { pose, shapes, bounds }
+    }
+}
+
+type CandidateList = Arc<[(FormId, u32)]>;
+
+struct AuthoredCandidates {
+    data: &'static fnv_game::data::GameData,
+    placed: &'static fnv_sim::RefTable,
+    world_id: u64,
+    loaded_revision: u64,
+    triggers: CandidateList,
+    hit: CandidateList,
+}
+
+impl AuthoredCandidates {
+    fn build(game: &fnv_game::Game<'static>) -> Self {
+        let data = game.data;
+        let placed = game.world.placed;
+        let mut triggers = Vec::new();
+        let mut hit = Vec::new();
+        let mut events = HashMap::new();
+        for c in &game.loaded_cells {
+            for &r in data.scripted_by_cell.get(c).into_iter().flatten() {
+                let Some(p) = placed.get(r) else { continue };
+                let Some(script) = data.script_of_base(p.base) else { continue };
+                let (has_trigger, has_hit) = events.entry(script).or_insert_with(|| {
+                    (TRIGGER_BLOCKS.iter().any(|&b| game.script_has_block(script, b)),
+                     HIT_BLOCKS.iter().any(|&b| game.script_has_block(script, b)))
+                });
+                if *has_trigger || (*has_hit && !is_actor(&p.sig)) {
+                    let (slot, _) = placed.hot(r).expect("placed reference has a hot row");
+                    if *has_trigger {
+                        triggers.push((r, slot));
+                    }
+                    // Only REFR can carry a projectile primitive (#3662).
+                    if *has_hit && !is_actor(&p.sig) {
+                        hit.push((r, slot));
+                    }
+                }
+            }
+        }
+        Self {
+            data,
+            placed,
+            world_id: game.world.instance_id(),
+            loaded_revision: game.loaded_cells_revision(),
+            triggers: triggers.into(),
+            hit: hit.into(),
+        }
+    }
+
+    fn matches(&self, game: &fnv_game::Game<'static>) -> bool {
+        std::ptr::eq(self.data, game.data)
+            && std::ptr::eq(self.placed, game.world.placed)
+            && self.world_id == game.world.instance_id()
+            && self.loaded_revision == game.loaded_cells_revision()
+    }
 }
 
 /// Cached Projectile Zone (`XTRI 23`) lookup state for a scripted non-actor reference (#3662).
@@ -171,12 +238,12 @@ impl Triggers {
     /// Every trigger volume built so far, at the pose it was built at (the collision
     /// view draws them, `crate::collision_view`).
     pub fn volumes(&self) -> impl Iterator<Item = &TriggerShape> {
-        self.shapes.values().flat_map(|(_, v)| v.iter()).chain(self.projectile_zones.values().filter_map(ProjectileZoneEntry::shape))
+        self.shapes.values().flat_map(|v| v.shapes.iter()).chain(self.projectile_zones.values().filter_map(ProjectileZoneEntry::shape))
     }
 
     /// A trigger reference's volumes, once built.
     pub fn shapes_of(&self, r: FormId) -> Option<&[TriggerShape]> {
-        self.shapes.get(&r).map(|(_, v)| v.as_slice())
+        self.shapes.get(&r).map(|v| v.shapes.as_slice())
     }
 
     /// The gas clouds' volumes built so far, by reference (`crate::gas_traps`); a
@@ -376,35 +443,19 @@ pub fn crossed_projectile_zones(vols: &[(FormId, TriggerShape)], from: [f32; 3],
 /// looked up (and their scripts held while they wait) but nobody enters or leaves.
 pub fn update(rt: &mut Runtime, play: &PlayWorld, phys: &PhysState, player: Option<Capsule>, joining: bool) {
     let guest = rt.triggers.held_for_guest(rt.game.coop_guest, joining);
-    let data = rt.game.data;
-    let mut candidates: Vec<FormId> = Vec::new();
-    let mut hit_candidates: Vec<FormId> = Vec::new();
-    for c in &rt.game.loaded_cells {
-        for &r in data.scripted_by_cell.get(c).map_or(&[][..], |v| v.as_slice()) {
-            let Some(placed) = rt.game.world.placed.get(r) else { continue };
-            let Some(script) = data.script_of_base(placed.base) else { continue };
-            let has = *rt.triggers.has_blocks.entry(script).or_insert_with(|| data.script(script).is_some_and(|u| TRIGGER_BLOCKS.iter().any(|&b| u.has_block(b))));
-            if has {
-                candidates.push(r);
-            }
-            // Only non-actor references (`REFR`) can carry `XPRM` primitives; skip
-            // `ACHR`/`ACRE` up front so moving scripted actors are never probed (#3662).
-            if !is_actor(&placed.sig) {
-                let has_hit = *rt.triggers.has_hit_blocks.entry(script).or_insert_with(|| data.script(script).is_some_and(|u| HIT_BLOCKS.iter().any(|&b| u.has_block(b))));
-                if has_hit {
-                    hit_candidates.push(r);
-                }
-            }
-        }
+    if rt.triggers.candidates.as_ref().is_none_or(|c| !c.matches(&rt.game)) {
+        rt.triggers.candidates = Some(AuthoredCandidates::build(&rt.game));
     }
+    let candidates = rt.triggers.candidates.as_ref().expect("authored candidates initialized");
+    let (candidates, hit_candidates) = (Arc::clone(&candidates.triggers), Arc::clone(&candidates.hit));
     let mut shapes = Vec::new();
-    for r in candidates {
-        if !rt.game.present(r) {
+    for &(r, slot) in candidates.iter() {
+        if !rt.game.world.present_with_slot(r, slot) {
             continue;
         }
         let Some(pose) = pose_of(rt, r) else { continue };
         // Moved, turned or rescaled since its volumes were built: build them again.
-        if rt.triggers.shapes.get(&r).is_some_and(|(at, _)| *at != pose) {
+        if rt.triggers.shapes.get(&r).is_some_and(|v| v.pose != pose) {
             rt.triggers.shapes.remove(&r);
             rt.triggers.gas.remove(&r);
             bevy::log::info!("script: trigger {} moved: its volumes follow", rt.game.data.name(r));
@@ -423,7 +474,7 @@ pub fn update(rt: &mut Runtime, play: &PlayWorld, phys: &PhysState, player: Opti
             match l {
                 Lookup::Shapes(s) => {
                     rt.triggers.from_model.remove(&r);
-                    rt.triggers.shapes.insert(r, (pose, s));
+                    rt.triggers.shapes.insert(r, TriggerVolumes::new(pose, s));
                     if guest {
                         continue;
                     }
@@ -441,7 +492,7 @@ pub fn update(rt: &mut Runtime, play: &PlayWorld, phys: &PhysState, player: Opti
                             bevy::log::info!("script: {} has {} gas volume(s) in its model", rt.game.data.name(r), gas.len());
                             rt.triggers.gas.insert(r, gas);
                         }
-                        rt.triggers.shapes.insert(r, (at, s));
+                        rt.triggers.shapes.insert(r, TriggerVolumes::new(at, s));
                     }
                     // The model is not read yet: ask again on the next frame.
                     None => {
@@ -457,11 +508,13 @@ pub fn update(rt: &mut Runtime, play: &PlayWorld, phys: &PhysState, player: Opti
             }
             rt.triggers.waiting_since.remove(&r);
         }
-        shapes.extend(rt.triggers.shapes[&r].1.iter().map(|s| (r, *s)));
+        let volumes = &rt.triggers.shapes[&r];
+        shapes.extend(volumes.shapes.iter().copied().zip(volumes.bounds.iter().copied())
+            .map(|(shape, bounds)| (r, shape, bounds)));
     }
     rt.triggers.prune_unloaded_projectile_zones(&rt.game);
-    for r in hit_candidates {
-        if !rt.game.present(r) {
+    for &(r, slot) in hit_candidates.iter() {
+        if !rt.game.world.present_with_slot(r, slot) {
             continue;
         }
         let Some(pose) = pose_of(rt, r) else { continue };
@@ -503,8 +556,9 @@ pub fn update(rt: &mut Runtime, play: &PlayWorld, phys: &PhysState, player: Opti
         // A co-op guest's game: only its own player, in the traps' volumes (above).
         let who = if guest { vec![(FormId::PLAYER_REF, player)] } else { actors(rt, phys, player) };
         for (a, cap) in who {
-            for (t, s) in &shapes {
-                if s.touches(&cap) {
+            let cap_bounds = CapsuleBounds::new(&cap);
+            for (t, s, bounds) in &shapes {
+                if bounds.as_ref().zip(cap_bounds.as_ref()).is_none_or(|(s, c)| s.may_touch(c)) && s.touches(&cap) {
                     now.insert((*t, a));
                 }
             }
@@ -739,6 +793,33 @@ mod tests {
                 rt.game.player_entered(Some(CELL_A));
             });
             (state, sim, play, phys)
+        }
+
+        #[test]
+        fn authored_trigger_candidates_reuse_order_across_pose_writes_and_refresh_on_load() {
+            let (mut state, mut sim, play, phys) = build_harness();
+            with_world(state.rt.as_mut().unwrap(), &mut sim, |rt| {
+                update(rt, &play, &phys, None, false);
+                let cached = rt.triggers.candidates.as_ref().unwrap();
+                let original = Arc::clone(&cached.hit);
+                assert!(cached.triggers.is_empty());
+                let expected = [ZONE_REF, OTHER_LAYER_REF, PLAIN_REFR];
+                assert_eq!(original.iter().map(|&(id, _)| id).collect::<Vec<_>>(), expected);
+
+                rt.game.world.get(ZONE_REF).unwrap().pos[0] += 30.0;
+                update(rt, &play, &phys, None, false);
+                assert!(Arc::ptr_eq(&original, &rt.triggers.candidates.as_ref().unwrap().hit));
+
+                rt.game.loaded_cells = [CELL_B].into();
+                update(rt, &play, &phys, None, false);
+                assert!(rt.triggers.candidates.as_ref().unwrap().hit.is_empty());
+
+                rt.game.loaded_cells = [CELL_A].into();
+                update(rt, &play, &phys, None, false);
+                let reloaded = &rt.triggers.candidates.as_ref().unwrap().hit;
+                assert_eq!(reloaded.as_ref(), original.as_ref());
+                assert!(!Arc::ptr_eq(reloaded, &original));
+            });
         }
 
         /// #3662 / PR #4101: moving scripted actors (`ACHR`/`ACRE`) and moving non-layer-23

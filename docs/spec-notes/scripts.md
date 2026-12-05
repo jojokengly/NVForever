@@ -1131,6 +1131,14 @@ archetypes are Layer 6. In the intro walk-through the concussion spell (PlayerCo
 CastImmediateOnSelf) now starts its Concussion effect; its second effect's condition
 (PerceptionCondition ≤ 0) fails, so it does not start.
 
+[hypothesis, #5470] When a quest's GameMode block calls
+`CastImmediateOnSelf` directly on the player, apply the cast after that
+block returns. A `ScriptEffectStart` can then read POV and quest state written
+later in the same block. Other callers, including MenuMode, apply the cast
+during the call. A planned original-game timing probe will read a marker from
+the effect start, after the cast inside the same block, and from the next
+block to distinguish the possible timings.
+
 **Objects.** PlaceAtMe creates references with fnv-sim's `World::place` at the caller's
 cell and position with its angles [documented: catalogue notes; the distance and
 direction arguments do nothing, documented bug]: an inventory item as one reference
@@ -1230,6 +1238,10 @@ quests ran, §10.1–10.2]. Which pack box opens first varies in the game; here 
 quests run in FormID order, 5 s (their quest delay 0) after the game starts: Classic,
 Mercenary, Caravan, Tribal. In the game the next box came 0.45–1.4 s after a close
 [observed, §10.2]; here 1 frame (they were all due) — a difference.
+
+[design, #5265] NVForever's Pip-Boy is an exception to the queueing rule above.
+A scripted message can open over the current page and own its input while the page
+stays open. See [message-menu.md §4](message-menu.md#4-what-nvforever-does).
 
 **Dialogue lines** (`Game::say`, `Game::speech`). `speaker.SayTo target topic` and
 `speaker.Say topic` say the topic's first line the speaker can say. SayTo's

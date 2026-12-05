@@ -6,7 +6,7 @@ use bevy_render::{
     diagnostic::RecordDiagnostics,
     render_asset::RenderAssets,
     render_resource::{
-        BindGroup, BindGroupEntries, BufferId, LoadOp, Operations, PipelineCache,
+        BindGroup, BindGroupEntries, BindGroupLayout, BufferId, LoadOp, Operations, PipelineCache,
         RenderPassColorAttachment, RenderPassDescriptor, StoreOp, TextureViewId,
     },
     renderer::{RenderContext, ViewQuery},
@@ -16,15 +16,23 @@ use bevy_render::{
 
 use super::{get_lut_bindings, Tonemapping};
 
-/// Cached bind group state for tonemapping.
+/// Per-view 4-slot LRU bind group cache for tonemapping so multi-view frames
+/// (e.g. primary camera + reflection/scope camera) never evict each other.
 #[derive(Default)]
 pub struct TonemappingBindGroupCache {
-    cached: Option<(BufferId, TextureViewId, TextureViewId, BindGroup)>,
-    last_tonemapping: Option<Tonemapping>,
+    entries: [Option<(
+        (Entity, BufferId, TextureViewId, Tonemapping),
+        TextureViewId,
+        u64,
+        BindGroup,
+    )>; 4],
+    tick: u64,
+    layout: Option<BindGroupLayout>,
 }
 
 pub fn tonemapping(
     view: ViewQuery<(
+        Entity,
         &ExtractedCamera,
         &ViewUniformOffset,
         &ViewTarget,
@@ -40,7 +48,7 @@ pub fn tonemapping(
     mut cache: Local<TonemappingBindGroupCache>,
     mut ctx: RenderContext,
 ) {
-    let (camera, view_uniform_offset, target, view_tonemapping_pipeline, tonemapping) =
+    let (view_entity, camera, view_uniform_offset, target, view_tonemapping_pipeline, tonemapping) =
         view.into_inner();
 
     if !tonemapping.is_enabled() {
@@ -62,44 +70,57 @@ pub fn tonemapping(
     let source = post_process.source;
     let destination = post_process.destination;
 
-    let tonemapping_changed = cache.last_tonemapping != Some(*tonemapping);
-    if tonemapping_changed {
-        cache.last_tonemapping = Some(*tonemapping);
-    }
+    let key = (view_entity, view_uniforms_id, source.id(), *tonemapping);
+    let fallback_lut_id = fallback_image.d3.texture_view.id();
+    cache.tick = cache.tick.wrapping_add(1);
+    let tick = cache.tick;
 
-    let bind_group = match &mut cache.cached {
-        Some((buffer_id, texture_id, lut_id, bind_group))
-            if view_uniforms_id == *buffer_id
-                && source.id() == *texture_id
-                && *lut_id != fallback_image.d3.texture_view.id()
-                && !tonemapping_changed =>
-        {
-            bind_group
-        }
-        cached => {
-            let lut_bindings =
-                get_lut_bindings(&gpu_images, &tonemapping_luts, tonemapping, &fallback_image);
+    let hit_idx = cache.entries.iter().position(|entry| {
+        matches!(
+            entry,
+            Some((k, lut_id, _, _)) if *k == key && *lut_id != fallback_lut_id
+        )
+    });
 
-            let bind_group = ctx.render_device().create_bind_group(
-                None,
-                &pipeline_cache.get_bind_group_layout(&tonemapping_pipeline.texture_bind_group),
-                &BindGroupEntries::sequential((
-                    view_uniforms_buffer,
-                    source,
-                    &tonemapping_pipeline.sampler,
-                    lut_bindings.0,
-                    lut_bindings.1,
-                )),
-            );
+    let bind_group = if let Some(idx) = hit_idx {
+        let entry = cache.entries[idx].as_mut().unwrap();
+        entry.2 = tick;
+        &entry.3
+    } else {
+        let lut_bindings =
+            get_lut_bindings(&gpu_images, &tonemapping_luts, tonemapping, &fallback_image);
 
-            let (_, _, _, bind_group) = cached.insert((
-                view_uniforms_id,
-                source.id(),
-                lut_bindings.0.id(),
-                bind_group,
-            ));
-            bind_group
-        }
+        let layout = cache.layout.get_or_insert_with(|| {
+            pipeline_cache.get_bind_group_layout(&tonemapping_pipeline.texture_bind_group)
+        });
+        let bind_group = ctx.render_device().create_bind_group(
+            None,
+            layout,
+            &BindGroupEntries::sequential((
+                view_uniforms_buffer,
+                source,
+                &tonemapping_pipeline.sampler,
+                lut_bindings.0,
+                lut_bindings.1,
+            )),
+        );
+
+        let target_idx = cache
+            .entries
+            .iter()
+            .position(|entry| matches!(entry, Some(((e, _, _, _), _, _, _)) if *e == view_entity))
+            .or_else(|| cache.entries.iter().position(Option::is_none))
+            .unwrap_or_else(|| {
+                cache
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, entry)| entry.as_ref().map_or(0, |(_, _, t, _)| *t))
+                    .map_or(0, |(idx, _)| idx)
+            });
+
+        cache.entries[target_idx] = Some((key, lut_bindings.0.id(), tick, bind_group));
+        &cache.entries[target_idx].as_ref().unwrap().3
     };
 
     let pass_descriptor = RenderPassDescriptor {

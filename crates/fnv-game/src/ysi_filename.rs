@@ -98,6 +98,14 @@ pub(crate) enum Match {
 
 /// Returns the session's cached `yUI.ini` (+ `menus\ySI\ySI.ini` overlay) configuration,
 /// loading it lazily once on first query (`None` when neither INI exists).
+/// Whether yUI/ySI mod files (`NVSE\Plugins\yUI.ini`, `menus\ySI\ySI.ini`, or
+/// `menus\ySI\ySI.xml`) are installed in Data (or explicitly configured via
+/// [`Game::set_yui_config`]). Returns `false` in unmodded vanilla sessions [design].
+pub(crate) fn yui_installed(g: &Game<'_>) -> bool {
+    yui_config(g).is_some()
+        || crate::mod_files::read_data_file("menus\\ySI\\ySI.xml").is_some()
+}
+
 pub(crate) fn yui_config(g: &Game<'_>) -> Option<crate::yui_ini::YuiConfig> {
     *g.ysi_filename
         .yui_ini

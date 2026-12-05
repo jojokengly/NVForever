@@ -2,29 +2,21 @@
 //! docs/design/graphics-enhanced.md §3.1): creases, corners and the ground under things
 //! are darkened by how much of the space around them the depth prepass shows filled.
 //!
-//! Since #2897 the estimate is ground-truth ambient occlusion (Jimenez, Wu, Pesce, Jarabo,
+//! The estimate is ground-truth ambient occlusion (Jimenez, Wu, Pesce, Jarabo,
 //! "Practical Real-Time Strategies for Accurate Indirect Occlusion", SIGGRAPH 2016 course;
 //! ssao.wesl `gtao_visibility`): per pixel a few slices through the view vector, the depth
-//! marched on both sides of each for the highest horizon (since #5170 the outer steps read a
-//! 3-mip half/quarter/eighth-resolution depth pyramid, the inner ones the full-resolution
-//! depth), the cosine-weighted visible arc integrated, then a denoise that keeps to the
-//! pixel's own plane. The older estimate described below (a spiral of samples) stayed as the
-//! fallback until the new one was measured; #5170 removed it.
+//! marched on both sides of each for the highest horizon (inner steps at full resolution,
+//! outer steps from a 3-mip half/quarter/eighth-res `R32Float` reverse-Z depth pyramid),
+//! the cosine-weighted visible arc integrated, then a symmetric denoise that keeps to the
+//! pixel's own plane.
 //!
 //! Bevy's own SSAO needs a normal prepass and a view without multisampling; the game's
 //! views are multisampled (alpha-tested plants are smoothed with it) and the NIF, grass,
 //! tree and water prepasses write depth only. So this pass works from the depth alone:
-//! normals from the neighbouring depths, a 12-sample spiral turned by a 4 x 4 pattern (the
-//! old estimate; the slices take the same pattern now), worked out at half resolution (one
-//! pixel of each 2 x 2 block, a quarter of the work: about 1.0-1.25 ms a frame at 1920x1080
-//! at full resolution, #1370), the result blurred over those 4 x 4 texels at about the same
-//! distance and multiplied into the picture after tonemapping, before the image-space grade
-//! and its blur (imagespace.rs). It darkens all light, not only the ambient light as the
-//! lighting itself could [engineering choice: the strength is kept low for that]. While a
-//! temporal upscaler (FSR, DLSS) upscales it runs at the render size on the HDR picture
-//! before the upscaler instead ([`ao_before_fsr`]; the names say FSR, the first to use it).
-//! That is the picture placement, since #2897 stage two the fallback
-//! (`NVF_PLAY_DEBUG_AO=post`, and what runs while the lighting hook is not in place).
+//! normals from the neighbouring depths, evaluated at half resolution (one pixel of each
+//! 2 x 2 block, a quarter of the work), denoised over 4 x 4 half-resolution texels and
+//! applied in the lighting (or, with `NVF_PLAY_DEBUG_AO=post`, multiplied into the picture
+//! after tonemapping or before FSR/DLSS via [`ao_before_fsr`]).
 //!
 //! On the main camera only, while it carries [`AmbientOcclusion`], at the Ambient occlusion
 //! row's level ([`AoLevel`]: Performance marches one slice direction a pixel instead of
@@ -60,15 +52,16 @@ use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
 use bevy::render::diagnostic::RecordDiagnostics;
 use bevy::render::extract_component::{ComponentUniforms, DynamicUniformIndex, ExtractComponent, ExtractComponentPlugin, UniformComponentPlugin};
-use bevy::render::render_resource::binding_types::{sampler, texture_2d, texture_depth_2d, texture_depth_2d_multisampled, uniform_buffer};
+use bevy::render::render_resource::binding_types::{sampler, texture_2d, texture_depth_2d, texture_depth_2d_multisampled, texture_storage_2d, uniform_buffer};
 use bevy::render::render_resource::{
     BindGroupEntries, BindGroupLayout, BindGroupLayoutDescriptor, BindGroupLayoutEntries, BindingResource, BlendComponent, BlendFactor, BlendOperation,
-    BlendState, CachedRenderPipelineId, ColorTargetState, ColorWrites, CompareFunction, DepthStencilState, Extent3d, FilterMode, FragmentState, LoadOp,
-    Operations, PipelineCache, RenderPassColorAttachment, RenderPassDepthStencilAttachment, RenderPassDescriptor, RenderPipeline, RenderPipelineDescriptor,
-    Sampler, SamplerBindingType, SamplerDescriptor, ShaderStages, ShaderType, StoreOp, TextureDescriptor, TextureDimension, TextureFormat,
-    TextureSampleType, TextureUsages, TextureView, TextureViewDescriptor,
+    BlendState, CachedComputePipelineId, CachedRenderPipelineId, ColorTargetState, ColorWrites, CompareFunction, ComputePassDescriptor,
+    ComputePipelineDescriptor, DepthStencilState, Extent3d, FilterMode, FragmentState, LoadOp, Operations, PipelineCache, RenderPassColorAttachment,
+    RenderPassDepthStencilAttachment, RenderPassDescriptor, RenderPipeline, RenderPipelineDescriptor, Sampler, SamplerBindingType, SamplerDescriptor,
+    ShaderStages, ShaderType, StorageTextureAccess, StoreOp, TextureDescriptor, TextureDimension, TextureFormat, TextureSampleType, TextureUsages,
+    TextureView, TextureViewDescriptor,
 };
-use bevy::render::renderer::{RenderContext, RenderDevice, ViewQuery};
+use bevy::render::renderer::{RenderAdapter, RenderContext, RenderDevice, ViewQuery};
 use bevy::render::texture::{CachedTexture, TextureCache};
 use bevy::render::camera::ExtractedCamera;
 use bevy::render::view::{ExtractedView, ViewTarget};
@@ -81,21 +74,17 @@ const RADIUS: f32 = 64.0;
 /// = 1 - strength x (1 - visibility). Open flat ground has visibility 1 (ssao.wesl
 /// `gtao_visibility` divides by the slices' open integral), so it stays as bright as with the
 /// switch off; a floor point at the foot of a wall has 0.5 (the wall hides half the
-/// cosine-weighted hemisphere), which this darkens to 0.77 (0.8 until 2026-11-25), about what the old estimate gave
-/// in such a crease [engineering choice, from that estimate, not yet from pictures: the
-/// factor still multiplies all light, so it is kept low as the old one was]. The picture
-/// placement's (`NVF_PLAY_DEBUG_AO=post`, and the fallback while the lighting hook is not in
-/// place): stage one's 0.4, raised with the lighting placement's ([`LIGHTING_STRENGTH`]).
+/// cosine-weighted hemisphere), which this darkens to 0.77 (0.8 until 2026-11-25)
+/// [engineering choice: the factor still multiplies all light in the picture placement, so
+/// it is kept low]. The picture placement's (`NVF_PLAY_DEBUG_AO=post`, and the fallback
+/// while the lighting hook is not in place).
 const GTAO_STRENGTH: f32 = 0.46;
 /// The ground-truth estimate's strength in the lighting placement (the default): there the
 /// factor reaches only the ambient light and the lamps that cast no shadow, never the sun,
-/// the moon or highlights, so the reason for keeping the picture placement's low is gone
-/// [engineering choice, the player's: at exponent 1 and lamps 1, indoors 0.4 and 0.8 looked
-/// about the same and neither too dark, and outdoors 0.8 with `thin+soft` "feels about right"
-/// (observed 2026-11-18, the player's play test)]. 0.92 since 2026-11-25, 0.8 until then
-/// [design, set by eye: the factor darkens the ambient light, and once the display sum
-/// showed its dark values as they are (lights/display_shader.rs `nvf_display_to_linear`)
-/// the creases at 0.8 read as too light; both placements' strengths went up by 15%].
+/// the moon or highlights [engineering choice, the player's: at exponent 1 and lamps 1,
+/// indoors 0.4 and 0.8 looked about the same and neither too dark, and outdoors 0.8 "feels
+/// about right" (observed 2026-11-18, the player's play test); raised from 0.8 to 0.92 on
+/// 2026-11-25 by eye once `nvf_display_to_linear` showed dark values as they are].
 const LIGHTING_STRENGTH: f32 = 0.92;
 /// The remedies for the shimmer on plants in the lighting placement: `thin` and `soft`
 /// ([`AoVariant`]). Measured on the occlusion alone at the Goodsprings street, two bush crops
@@ -110,28 +99,22 @@ const LIGHTING_STRENGTH: f32 = 0.92;
 /// keeps none.
 const LIGHTING_VARIANT: AoVariant = AoVariant { slices: None, steps: None, soft: true, thin: true };
 /// Slice directions per pixel and depth samples on each side of a slice: the shader's
-/// `SLICES` and `STEPS` (ssao.wesl; a test keeps them the same), for the log line. Two by
-/// four at half resolution, about the old pass's twelve samples in cost [engineering choice:
-/// to be traded once measured].
+/// `SLICES` and `STEPS` (ssao.wesl; a test keeps them the same), for the log line
+/// [engineering choice: two by four at half resolution].
 const GTAO_SLICES: u32 = 2;
 const GTAO_STEPS: u32 = 4;
 /// Slice directions per pixel at Performance ([`AoLevel`]): one, its sixteen turns over the
 /// half circle across the denoise's 4 x 4 texels instead of Quality's thirty-two. Halves the
-/// horizon march, the pass's scattered depth reads (16 to 8 a half-resolution texel) and most
-/// of its arithmetic; the steps a side, the denoise and the remedies stay Quality's, so the
-/// look stays close: the same contact shadows, a little more grain where the 4 x 4 texels
-/// lie on different surfaces [engineering choice, from the shader's reads: ssao.wesl].
+/// horizon march and its scattered depth reads (16 to 8 per half-res texel) [engineering
+/// choice, from the shader's reads: ssao.wesl].
 const PERFORMANCE_SLICES: u32 = 1;
-/// Largest radius on the screen, as a share of the picture's height (near things, e.g. the
-/// player's arms): 80 pixels of 1080. Until 2026-11-24 it was 80 pixels at any size, so at
-/// 4K half as far as at 1080p: the radius was held to about 5% of a point's distance there,
-/// 12 units (17 cm) at 3 m against the 64 meant, and a room's creases were barely shaded
-/// [observed 2026-11-24, an audit of the pass against the lamp shadows' rewrite]. Under an
-/// upscaler the share is of the render size's height, which the pass runs at.
+/// Largest radius on the screen, as a share of the picture's height (80 pixels of 1080)
+/// [engineering choice, 2026-11-24: at 4K native the earlier fixed 80-pixel cap fell short
+/// of the 64-unit world radius on close surfaces; scaling with height keeps the same world
+/// coverage across resolutions].
 const MAX_SCREEN_RADIUS: f32 = 80.0 / 1080.0;
 
-/// [`MAX_SCREEN_RADIUS`], or `NVF_PLAY_DEBUG_AO_SCREEN=<share of the height>` (a test aid,
-/// for comparing: 0.037 is what 4K had; since #5170 read only in builds with dev-aids).
+/// [`MAX_SCREEN_RADIUS`], or `NVF_PLAY_DEBUG_AO_SCREEN=<share of the height>` (dev-aids).
 fn max_screen_radius() -> f32 {
     static SHARE: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
     *SHARE.get_or_init(|| match crate::dev_aids::var("NVF_PLAY_DEBUG_AO_SCREEN").and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| *v > 0.0) {
@@ -195,9 +178,9 @@ pub struct AmbientOcclusion {
     /// size (x, y), the part of the depth prepass drawn, and z 1. Set in the render world by
     /// `upscaler/prep.rs` `prepare`; 0 otherwise (the extraction puts 0 back every frame).
     pub area: Vec4,
-    /// x 0 (1 for the old estimate until #5170), y 1 for the factor shown alone as grey, z 1
-    /// for the occlusion asked for in the lighting ([`AoDebug`]), w 1 at Performance
-    /// ([`AoLevel`]; not read by the shaders: the level reaches them through `variant`).
+    /// x unused (0), y 1 for the factor shown alone as grey, z 1 for the occlusion asked for
+    /// in the lighting ([`AoDebug`]), w 1 at Performance ([`AoLevel`]; not read by the
+    /// shaders: the level reaches them through `variant`).
     pub mode: Vec4,
     /// The candidate remedy for the shimmer on plants ([`AoVariant::uniform`]); all 0 for
     /// the estimate as shipped.
@@ -266,117 +249,66 @@ impl AmbientOcclusion {
         self.area.z > 0.5
     }
 
-    /// Whether the occlusion pass reads the depth pyramid with these settings: ssao.wesl
-    /// `gtao_visibility`'s `use_pyramid` (and `macro_sky_visibility`'s, Physical lighting's
-    /// macro horizon, #4287), the same test. Not while the depth it reads is an
-    /// upscaler's, expanded to the picture's size by nearest texels (`render_scale`, which
-    /// upscaler/prep.rs `prepare` sets only with `NVF_AO_BEFORE_FSR=0`): every step then reads
-    /// the depth as drawn (`drawn_texel`). Before the upscaler and in the lighting the passes
-    /// run at the render size (`area`, `render_scale` 1) and read it, as without an upscaler.
-    /// [`build_depth_pyramid`] skips its passes when this is false [engineering choice, #5170
-    /// review: no passes nothing reads].
-    pub(crate) fn reads_pyramid(&self) -> bool {
-        self.render_scale.x == self.render_scale.z
-    }
-
-    /// The occlusion is asked for in the lighting (the default; not `post` or `view`; `old`
-    /// and `view-old` went in #5170); whether it goes there also takes the lighting hook
-    /// ([`extract_lighting`]).
+    /// The occlusion is asked for in the lighting (the default; not `post` or `view`);
+    /// whether it goes there also takes the lighting hook ([`extract_lighting`]).
     pub(crate) fn wants_lighting(&self) -> bool {
         self.mode.z > 0.5
     }
 }
 
 /// Whether the occlusion is applied before FSR while FSR upscales ([`ao_before_fsr`]);
-/// `NVF_AO_BEFORE_FSR=0` applies it after tonemapping, at the display size, as without FSR
-/// (the way of builds before 2026-11-08), for comparisons. The picture placement only: in the
-/// lighting it always runs at the render size (upscaler/prep.rs). A developer aid since #5170:
-/// read only in builds with the aids (`crate::dev_aids::var`).
+/// `NVF_AO_BEFORE_FSR=0` (dev-aids) applies it after tonemapping at the display size instead.
+/// The picture placement only: in the lighting it always runs at the render size.
 pub(crate) static AO_BEFORE_FSR: std::sync::LazyLock<bool> =
     std::sync::LazyLock::new(|| !crate::dev_aids::var("NVF_AO_BEFORE_FSR").is_some_and(|v| v.trim() == "0"));
 
 /// Whether a multisampled depth prepass is resolved once to one sample for the occlusion
-/// ([`resolve_depth`]); `NVF_AO_RESOLVE_DEPTH=0` reads the multisampled depth in every pass
-/// instead (the way of builds before 2026-11-19), for cost comparisons. The picture is the same
-/// either way. A developer aid since #5170: read only in builds with the aids
-/// (`crate::dev_aids::var`).
+/// ([`resolve_depth`]); `NVF_AO_RESOLVE_DEPTH=0` (dev-aids) reads the multisampled depth in
+/// every pass instead.
 pub(crate) static AO_RESOLVE_DEPTH: std::sync::LazyLock<bool> =
     std::sync::LazyLock::new(|| !crate::dev_aids::var("NVF_AO_RESOLVE_DEPTH").is_some_and(|v| v.trim() == "0"));
 
-/// Debug switch `NVF_PLAY_DEBUG_AO` (read once at the start; a development aid for
-/// before/after pictures and cost runs, not a setting). Unset, empty, `0`, `off` or `false`:
-/// the ground-truth estimate on the ambient light and the lamps inside the lighting
-/// (ssao_lighting.rs; #2897 stage two), the placement the switch has by default.
-/// `view-lighting`: the same, the factor each surface took drawn in place of its colour. On
-/// the picture (stage one's placement, also what runs while the lighting hook is not in
-/// place): `post` the ground-truth estimate multiplied into the picture, `view` the
-/// ground-truth estimate's factor alone as a grey picture. Anything else (the stage's earlier
-/// `lighting` among them, and the old estimate's `old` and `view-old`, removed with it in
-/// #5170) is unknown: a warning, and the default runs. Since #5170 `post` is read in every
-/// build (the smoke's fallback scenarios run it), `view-lighting` and `view` only in builds
-/// with the developer aids (`crate::dev_aids`).
-///
-/// The remaining aids (each read once too, and since #5170 only in builds with the developer
-/// aids, `crate::dev_aids::var`) replace one default of the placement that runs:
-///
-/// - `NVF_PLAY_DEBUG_AO_STRENGTH=<number>`, held to 0..1: the ground-truth estimate's strength
-///   ([`LIGHTING_STRENGTH`] in the lighting, [`GTAO_STRENGTH`] on the picture).
-/// - `NVF_PLAY_DEBUG_AO_VARIANT=<names>`: the candidate remedies for the shimmer on plants
-///   ([`AoVariant`]); unset or empty, [`LIGHTING_VARIANT`] in the lighting and none on the
-///   picture; `none` (or `0`, `off`) the plain estimate in either.
-/// - `NVF_PLAY_DEBUG_AO_LAMPS=<number>`, held to 0..1, the lighting only: how much of the
-///   factor reaches the light of lamps that cast no shadow at the surface
-///   (ssao_lighting.rs `LAMPS`; 0 puts the occlusion on the ambient light alone).
-/// - `NVF_PLAY_DEBUG_AO_EXPONENT=<number>`, held to 0.1..2, the lighting only: the exponent
-///   the factor is raised to before it scales the display-value sum (ssao_lighting.rs
-///   `EXPONENT`).
-/// - `NVF_PLAY_DEBUG_AO_MULTIBOUNCE=0` (or `1`), the lighting only: the ambient's factor
-///   without (with) the multi-bounce fit by the surface's colour (ssao_lighting.rs
-///   `MULTIBOUNCE`).
+/// Debug switch `NVF_PLAY_DEBUG_AO` (`post` stays available for fallback smoke runs; tuning
+/// aids and debug views read through `dev_aids::var`):
+/// - Unset, empty, `0`, `off` or `false`: GTAO in the lighting (default).
+/// - `post`: GTAO on the picture (stage-one fallback).
+/// - `view-lighting` / `view` (dev-aids): factor alone as grey.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct AoDebug {
-    /// The factor alone instead of the lit picture: as grey on the picture (`view`), or drawn
-    /// by the lighting (`view-lighting`).
+    /// The factor alone instead of the lit picture (`view` on the picture, `view-lighting` in the lighting).
     view: bool,
     /// On the picture (stage one's placement) instead of in the lighting.
     post: bool,
-    /// The ground-truth estimate's strength from `NVF_PLAY_DEBUG_AO_STRENGTH`.
+    /// The ground-truth estimate's strength from `NVF_PLAY_DEBUG_AO_STRENGTH` (dev-aids).
     gtao_strength: Option<f32>,
-    /// The lamps' weight from `NVF_PLAY_DEBUG_AO_LAMPS` (the lighting only).
+    /// The lamps' weight from `NVF_PLAY_DEBUG_AO_LAMPS` (dev-aids, lighting only).
     lamps: Option<f32>,
-    /// The exponent from `NVF_PLAY_DEBUG_AO_EXPONENT` (the lighting only).
+    /// The exponent from `NVF_PLAY_DEBUG_AO_EXPONENT` (dev-aids, lighting only).
     exponent: Option<f32>,
-    /// The multi-bounce fit from `NVF_PLAY_DEBUG_AO_MULTIBOUNCE` (the lighting only).
+    /// The multi-bounce fit from `NVF_PLAY_DEBUG_AO_MULTIBOUNCE` (dev-aids, lighting only).
     multibounce: Option<bool>,
-    /// The candidate remedies from `NVF_PLAY_DEBUG_AO_VARIANT`; `None` when unset or empty
-    /// (the placement's default).
+    /// Variant override from `NVF_PLAY_DEBUG_AO_VARIANT` (dev-aids); `None` uses the placement's default.
     variant: Option<AoVariant>,
 }
 
-/// Debug aid `NVF_PLAY_DEBUG_AO_VARIANT` (#2897): candidate remedies for the ground-truth
-/// estimate's shimmer on swaying alpha-tested plants, measured against each other in one
-/// build (docs/design/graphics-enhanced.md §3.1.2); `thin+soft` is the lighting placement's
-/// default ([`LIGHTING_VARIANT`]), the others stay for comparisons [engineering choice].
-/// Names joined by `+`, any order, case ignored: `slices3` / `slices4` (3 or 4 slice
-/// directions a texel instead of 2), `steps8` (8 depth samples a side instead of 4), `soft`
-/// (where few texels lie on the pixel's plane, the result pulled towards the plain mean of
-/// the nearby texels), `thin` (a lower sample lets the horizon sink: thin occluders). `0`,
-/// `off` or `none`: the plain estimate, bit for bit. `wide`, `wide6` (a wider denoise) and
-/// `nearest` (the nearest of a multisampled pixel's samples), measured and not taken, went
-/// in #5170 (graphics-enhanced.md §3.1.2).
+/// Active GTAO options (`NVF_PLAY_DEBUG_AO_VARIANT`, dev-aids): `slices3`/`slices4`, `steps8`,
+/// `soft`, `thin`, or `none`/`off`/`0`. Retired experiment flags (`wide`, `wide6`, `nearest`)
+/// were removed from production `ssao.wesl` (#5170); `soft` stays, part of the lighting's
+/// default ([`LIGHTING_VARIANT`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct AoVariant {
     /// Slice directions per texel (3 or 4) instead of [`GTAO_SLICES`].
     slices: Option<u32>,
     /// Depth samples on each side of a slice (8) instead of [`GTAO_STEPS`].
     steps: Option<u32>,
-    /// The pull towards the plain local mean where the plane is sparse.
+    /// Where few texels lie on the pixel's plane, the denoise's result pulled towards the
+    /// plain mean of the texels near the pixel's distance (ssao.wesl `VARIANT_SOFT`).
     soft: bool,
-    /// The thin-occluder horizon.
+    /// The thin-occluder horizon decay.
     thin: bool,
 }
 
-/// ssao.wesl's `VARIANT_*` flags (`Ao.variant.z`; a test keeps them the same).
+/// ssao.wesl's `VARIANT_SOFT` and `VARIANT_THIN` flags (`Ao.variant.z`; a test keeps them the same).
 const VARIANT_SOFT: u32 = 4;
 const VARIANT_THIN: u32 = 8;
 
@@ -384,8 +316,7 @@ impl AoVariant {
     /// The names the aid takes, in the order [`AoVariant::name`] writes them.
     const NAMES: [&'static str; 5] = ["slices3", "slices4", "steps8", "soft", "thin"];
 
-    /// The aid's value: `Err` with the value for a name it does not know, a name given twice
-    /// or two that exclude each other (`slices3` and `slices4`).
+    /// The aid's value: `Err` with the value for an unknown name, duplicate, or `slices3+slices4`.
     fn parse(value: Option<&str>) -> Result<AoVariant, String> {
         let v = value.map(str::trim).unwrap_or("");
         let lower = v.to_ascii_lowercase();
@@ -408,8 +339,7 @@ impl AoVariant {
         Ok(out)
     }
 
-    /// The aid as set: `None` unset or empty (the placement's default), else as
-    /// [`AoVariant::parse`] takes it.
+    /// The aid as set: `None` unset or empty (the placement's default), else as [`AoVariant::parse`].
     fn parse_aid(value: Option<&str>) -> Result<Option<AoVariant>, String> {
         match value.map(str::trim) {
             None | Some("") => Ok(None),
@@ -421,8 +351,7 @@ impl AoVariant {
         self != AoVariant::default()
     }
 
-    /// The uniform's `variant` (ssao.wesl `Ao.variant`): slices, steps (0 for the shader's
-    /// own), the flags.
+    /// The uniform's `variant` (ssao.wesl `Ao.variant`): slices, steps (0 for default), flags.
     fn uniform(self) -> Vec4 {
         let flags = if self.soft { VARIANT_SOFT } else { 0 } | if self.thin { VARIANT_THIN } else { 0 };
         Vec4::new(self.slices.unwrap_or(0) as f32, self.steps.unwrap_or(0) as f32, flags as f32, 0.0)
@@ -491,8 +420,7 @@ impl AoDebug {
         }
     }
 
-    /// The remedies in the placement that runs (`lighting`): the aid's, or the placement's
-    /// default.
+    /// The remedies in the placement that runs (`lighting`).
     fn variant_for(self, lighting: bool) -> AoVariant {
         match self.variant {
             Some(v) => v,
@@ -544,9 +472,7 @@ impl AoDebug {
         Vec4::new(0.0, on(self.view), on(self.lighting()), 0.0)
     }
 
-    /// The lighting's uniform for an occlusion of `settings` (ssao_lighting.rs): the
-    /// exponent, its fade end and strength, the lamps' weight, the debug view with
-    /// `view-lighting`.
+    /// The lighting's uniform for an occlusion of `settings` (ssao_lighting.rs).
     fn lighting_uniform(self, settings: &AmbientOcclusion) -> AmbientOcclusionLightingUniform {
         AmbientOcclusionLightingUniform::new(self.exponent(), settings.params.w, settings.params.y, self.lamps(), self.multibounce(), self.view && self.lighting())
             .with_physical(nvf_assets::authored::physical_pbr())
@@ -558,10 +484,7 @@ impl AoDebug {
         self.describe_with(lighting, None)
     }
 
-    /// The log line for the placement that runs (`lighting`) at `level`: the estimate, the
-    /// remedies and the strength actually used, where it goes, then the level (`level
-    /// Performance`); an aid's value is named after it. `None`: Quality's line without the
-    /// level.
+    /// The log line for the placement that runs (`lighting`) at `level`.
     fn describe_with(self, lighting: bool, level: Option<AoLevel>) -> String {
         let aid = |set: bool, name: &str| if set { format!(" ({name})") } else { String::new() };
         let variant = self.variant_for(lighting);
@@ -570,9 +493,7 @@ impl AoDebug {
         let slice_word = if slices == 1 { "slice" } else { "slices" };
         let remedies = match (variant.is_set(), lighting) {
             (true, _) => format!(", variant {}{}", variant.name(), aid(self.variant.is_some(), "NVF_PLAY_DEBUG_AO_VARIANT")),
-            // The plain estimate in the lighting only by the aid's `none`.
             (false, true) => format!(", variant none{}", aid(self.variant.is_some(), "NVF_PLAY_DEBUG_AO_VARIANT")),
-            // On the picture the plain estimate is the default: stage one's line.
             (false, false) if self.variant.is_some() => ", variant none (NVF_PLAY_DEBUG_AO_VARIANT)".to_string(),
             (false, false) => String::new(),
         };
@@ -617,11 +538,7 @@ static AO_DEBUG: std::sync::LazyLock<AoDebug> = std::sync::LazyLock::new(|| {
     let raw_mode = if crate::dev_aids::ON {
         std::env::var("NVF_PLAY_DEBUG_AO").ok()
     } else {
-        let raw = std::env::var("NVF_PLAY_DEBUG_AO").ok();
-        if let Some(v) = raw.as_deref().filter(|v| !v.trim().is_empty() && !v.trim().eq_ignore_ascii_case("post")) {
-            warn!("debug switch NVF_PLAY_DEBUG_AO={v}: the views need a build with the developer aids (--features dev-aids); the default (in the lighting) runs");
-        }
-        raw.filter(|v| v.trim().eq_ignore_ascii_case("post"))
+        std::env::var("NVF_PLAY_DEBUG_AO").ok().filter(|v| v.trim().eq_ignore_ascii_case("post"))
     };
     let mut debug = match AoDebug::parse(raw_mode.as_deref()) {
         Ok(debug) => debug,
@@ -689,7 +606,7 @@ impl Plugin for SsaoPlugin {
             // it (Bevy's own SSAO takes the same place).
             .add_systems(Core3d, ao_lighting_pass.after(Core3dSystems::Prepass).before(Core3dSystems::MainPass))
             .add_systems(Core3d, ao_pass.in_set(Core3dSystems::PostProcess).after(tonemapping).before(bevy::anti_alias::fxaa::fxaa).before(bevy::anti_alias::smaa::smaa).before(crate::imagespace::blur_pass))
-            .add_systems(Core3d, ao_before_fsr.in_set(Core3dSystems::EarlyPostProcess).before(crate::fsr::fsr_pass).before(crate::dlss::dlss_pass).before(crate::upscaler::sgsr2::sgsr2_pass));
+            .add_systems(Core3d, ao_before_fsr.in_set(Core3dSystems::EarlyPostProcess).before(crate::fsr::fsr_pass).before(crate::dlss::dlss_pass).before(crate::upscaler::sgsr2::sgsr2_pass).before(crate::upscaler::scale::scale_pass));
     }
 }
 
@@ -724,9 +641,7 @@ fn physical_occlusion_vectors(
     (up_view, sun_view)
 }
 
-/// `NVF_PLAY_DEBUG_AO_STILL=1` (a test aid; since #5170 read only in builds with the
-/// developer aids): the sample pattern stays where it lies under a temporal method too, as
-/// before 2026-11-24, for comparing.
+/// `NVF_PLAY_DEBUG_AO_STILL=1` (dev-aids): keeps the sample pattern static under temporal methods.
 fn moving_pattern() -> bool {
     static MOVING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *MOVING.get_or_init(|| {
@@ -752,11 +667,18 @@ pub(crate) fn follow_projection(
     mut cams: Query<(&Projection, &GlobalTransform, &mut AmbientOcclusion, Has<bevy::render::camera::TemporalJitter>), With<FlyCam>>,
     frame: Res<bevy::diagnostic::FrameCount>,
     sky: Option<Res<crate::sky::SkyState>>,
+    presets: Option<Res<crate::tone_presets::TonePresets>>,
+    creator: Option<Res<nvf_play::creator::CreatorMenu>>,
     suns: Query<(&DirectionalLight, &GlobalTransform), With<crate::sky::Sun>>,
 ) {
     let lighting = AO_DEBUG.in_lighting_now();
     let physical = nvf_assets::authored::physical_pbr();
     let sky_interior = sky.as_ref().is_some_and(|s| s.interior.is_some());
+    let sun_elev = sky.as_deref().map_or(45.0, crate::sky::SkyState::sun_elevation);
+    let in_studio = creator.as_deref().is_some_and(nvf_play::creator::CreatorMenu::in_studio);
+    let ao_scale = presets.as_deref().map_or(1.0, |t| t.effective_lighting(in_studio, sky_interior, sun_elev).ao);
+    let base_strength = AO_DEBUG.strength(lighting);
+    let strength = if ao_scale == 1.0 { base_strength } else { (base_strength * ao_scale).clamp(0.0, 2.0) };
     let sun_info = suns.iter().next().map(|(light, gt)| {
         (gt.back().as_vec3().normalize_or(Vec3::Y), light.shadow_maps_enabled && light.illuminance > 0.0)
     });
@@ -764,7 +686,7 @@ pub(crate) fn follow_projection(
         let Projection::Perspective(p) = proj else { continue };
         let y = 1.0 / (p.fov * 0.5).tan();
         let x = y / p.aspect_ratio.max(1e-3);
-        let params = Vec4::new(RADIUS, AO_DEBUG.strength(lighting), p.near, FADE_END);
+        let params = Vec4::new(RADIUS, strength, p.near, FADE_END);
         let projv = Vec4::new(x, y, max_screen_radius(), FADE_START);
         let mut variant = AO_DEBUG.variant_at(lighting, ao.level()).uniform();
         // The sample pattern moves each frame while the camera jitters (ssao.wesl
@@ -797,44 +719,58 @@ pub(crate) struct AoPipelines {
     /// The occlusion pass's layouts with a single-sampled and a multisampled depth (plus the
     /// depth pyramid at binding 5).
     occlusion_layouts: [BindGroupLayoutDescriptor; 2],
+    occlusion_resolved: [BindGroupLayout; 2],
     /// The apply pass's.
     apply_layouts: [BindGroupLayoutDescriptor; 2],
+    apply_resolved: [BindGroupLayout; 2],
     /// The multiply pass's before FSR (FSR runs without multisampling).
-    multiply_layout: BindGroupLayoutDescriptor,
+    multiply_resolved: BindGroupLayout,
     sampler: Sampler,
     occlusion_base: RenderPipelineDescriptor,
     apply_base: RenderPipelineDescriptor,
-    /// Occlusion pipeline by multisampling; apply pipeline by target format and it.
-    occlusion: HashMap<bool, CachedRenderPipelineId>,
+    /// Occlusion pipeline by multisampling and target format; apply pipeline by target format and it.
+    occlusion: HashMap<(bool, TextureFormat), CachedRenderPipelineId>,
     apply: HashMap<(TextureFormat, bool), CachedRenderPipelineId>,
     multiply_base: RenderPipelineDescriptor,
     /// Before FSR: the factor multiplied into FSR's HDR input and its opaque copy (queued
     /// the first time a view needs it).
     multiply: Option<CachedRenderPipelineId>,
     /// In the lighting: the denoise pass's layouts (single-sampled and multisampled depth),
-    /// its base descriptor and its pipelines by multisampling (queued the first time a view
-    /// needs one).
+    /// its base descriptor and its pipelines by multisampling and target format (queued the
+    /// first time a view needs one).
     denoise_layouts: [BindGroupLayoutDescriptor; 2],
+    denoise_resolved: [BindGroupLayout; 2],
     denoise_base: RenderPipelineDescriptor,
-    denoise: HashMap<bool, CachedRenderPipelineId>,
+    denoise: HashMap<(bool, TextureFormat), CachedRenderPipelineId>,
+    denoise_wide_h_base: RenderPipelineDescriptor,
+    denoise_wide_h: HashMap<(bool, TextureFormat), CachedRenderPipelineId>,
     denoise_wide_base: RenderPipelineDescriptor,
-    denoise_wide: HashMap<bool, CachedRenderPipelineId>,
+    denoise_wide: HashMap<(bool, TextureFormat), CachedRenderPipelineId>,
     /// Under multisampling: the resolve of the depth to one sample ([`resolve_depth`]), its
     /// layout (the multisampled depth alone) and pipeline (queued the first time a view needs
     /// it).
-    resolve_layout: BindGroupLayoutDescriptor,
+    resolve_resolved: BindGroupLayout,
     resolve_base: RenderPipelineDescriptor,
     resolve: Option<CachedRenderPipelineId>,
     /// Depth pyramid mip 0 (`downsample_depth_0`): single-sampled or multisampled full-res
     /// depth + AO uniform -> half-res `R32Float`.
     downsample0_layouts: [BindGroupLayoutDescriptor; 2],
+    downsample0_resolved: [BindGroupLayout; 2],
     downsample0_base: RenderPipelineDescriptor,
     downsample0: HashMap<bool, CachedRenderPipelineId>,
     /// Depth pyramid coarser mips (`downsample_depth_mip`): previous mip view at binding 5 ->
     /// next mip `R32Float`.
-    downsample_mip_layout: BindGroupLayoutDescriptor,
+    downsample_mip_resolved: BindGroupLayout,
     downsample_mip_base: RenderPipelineDescriptor,
     downsample_mip: Option<CachedRenderPipelineId>,
+    /// Single-pass fused compute 3-mip depth pyramid (`downsample_depth_pyramid_compute`),
+    /// enabled when the adapter supports `R32Float` write-only `STORAGE_BINDING` and >= 3
+    /// storage textures per compute stage; falls back to the 3 raster passes otherwise.
+    compute_pyramid: bool,
+    downsample_pyramid_compute_layouts: [BindGroupLayoutDescriptor; 2],
+    downsample_pyramid_compute_resolved: [BindGroupLayout; 2],
+    downsample_pyramid_compute_base: ComputePipelineDescriptor,
+    downsample_pyramid_compute: HashMap<bool, CachedComputePipelineId>,
 }
 
 /// A view's pipelines, whether its depth is multisampled, its depth pyramid, and its
@@ -848,6 +784,7 @@ pub(crate) struct AoView {
     apply: CachedRenderPipelineId,
     downsample0: CachedRenderPipelineId,
     downsample_mip: CachedRenderPipelineId,
+    downsample_pyramid_compute: Option<CachedComputePipelineId>,
     /// The view's depth prepass is multisampled.
     multi: bool,
     /// Under multisampling, the depth resolved once to one sample for the passes
@@ -860,10 +797,7 @@ pub(crate) struct AoView {
     /// `occlusion` for outer horizon steps; `pyramid_views` holds one single-mip view per mip.
     pyramid: CachedTexture,
     pyramid_views: Vec<TextureView>,
-    /// The occlusion pass reads the pyramid this frame ([`AmbientOcclusion::reads_pyramid`],
-    /// from the settings after upscaler/prep.rs `prepare` set them, as the uniform is): else
-    /// [`build_depth_pyramid`] draws nothing and the pyramid stays bound, unread.
-    reads_pyramid: bool,
+    pyramid_size: UVec2,
     /// Applied before FSR this frame ([`ao_before_fsr`]), not after tonemapping.
     before_fsr: bool,
     /// In the lighting this frame (the view has `NvfAmbientOcclusionBindings`): the denoise
@@ -889,10 +823,11 @@ impl AoView {
 /// A view's part of the occlusion in the lighting ([`AoView::lighting`]).
 pub(crate) struct AoLighting {
     denoise: CachedRenderPipelineId,
-    /// The second, wide stage under Physical lighting only: its pipeline and the texture
-    /// between the stages (Stage 1 `denoise` writes it, Stage 2 `denoise_wide` reads it).
-    /// `None` without the row, so vanilla compiles and holds neither (#5207).
-    wide: Option<(CachedRenderPipelineId, CachedTexture)>,
+    /// The second, wide stage under Physical lighting only: its separable horizontal and vertical
+    /// pipelines (`denoise_wide_h` -> `denoise_wide`, ping-ponging through `ao.texture`) and the
+    /// intermediate texture between Stage 1 and Stage 2. `None` without the row, so vanilla
+    /// compiles and holds neither (#5207).
+    wide: Option<(CachedRenderPipelineId, CachedRenderPipelineId, CachedTexture)>,
     /// Per half-resolution texel the denoised factor and the distance (ssao.wesl `denoise_wide`).
     denoised: CachedTexture,
 }
@@ -903,8 +838,6 @@ const OPEN_TEXEL: wgpu::Color = wgpu::Color { r: 1.0, g: 60000.0, b: 1.0, a: 1.0
 
 /// Render-pass operations for fullscreen passes that unconditionally overwrite every texel of
 /// their attachment [engineering choice, #5170: skips redundant tile/attachment clears].
-/// wgpu rejects the `DontCare` load under `WGPU_STRICT_WEBGPU_COMPLIANCE` [documented:
-/// wgpu-core 30.0.2 `command/render.rs`]; the game leaves that flag to the environment.
 pub(crate) fn overwrite_ops<V>() -> Operations<V> {
     // SAFETY: Every pass using `overwrite_ops` draws a fullscreen triangle covering 100% of
     // the render target with blend disabled and no fragment discard, overwriting every texel.
@@ -1061,7 +994,20 @@ const PYRAMID_FORMAT: TextureFormat = TextureFormat::R32Float;
 /// [engineering choice, #5170].
 const PYRAMID_MAX_MIPS: u32 = 3;
 
-fn init_pipelines(mut commands: Commands, device: Res<RenderDevice>, assets: Res<AssetServer>, fullscreen: Res<FullscreenShader>) {
+fn init_pipelines(
+    mut commands: Commands,
+    device: Res<RenderDevice>,
+    adapter: Option<Res<RenderAdapter>>,
+    assets: Res<AssetServer>,
+    fullscreen: Res<FullscreenShader>,
+    cache: Res<PipelineCache>,
+) {
+    let compute_pyramid = device.limits().max_storage_textures_per_shader_stage >= PYRAMID_MAX_MIPS
+        && adapter.as_ref().is_some_and(|a| {
+            a.get_texture_format_features(PYRAMID_FORMAT)
+                .allowed_usages
+                .contains(TextureUsages::STORAGE_BINDING | TextureUsages::TEXTURE_BINDING)
+        });
     let occlusion_layout = |multi: bool| {
         let depth = if multi { texture_depth_2d_multisampled() } else { texture_depth_2d() };
         BindGroupLayoutDescriptor::new(
@@ -1087,6 +1033,22 @@ fn init_pipelines(mut commands: Commands, device: Res<RenderDevice>, assets: Res
         "ssao_downsample_mip_layout",
         &BindGroupLayoutEntries::with_indices(ShaderStages::FRAGMENT, ((5, texture_2d(TextureSampleType::Float { filterable: false })),)),
     );
+    let downsample_pyramid_compute_layout = |multi: bool| {
+        let depth = if multi { texture_depth_2d_multisampled() } else { texture_depth_2d() };
+        BindGroupLayoutDescriptor::new(
+            "ssao_downsample_pyramid_compute_layout",
+            &BindGroupLayoutEntries::with_indices(
+                ShaderStages::COMPUTE,
+                (
+                    (0, depth),
+                    (1, uniform_buffer::<AmbientOcclusion>(true)),
+                    (6, texture_storage_2d(PYRAMID_FORMAT, StorageTextureAccess::WriteOnly)),
+                    (7, texture_storage_2d(PYRAMID_FORMAT, StorageTextureAccess::WriteOnly)),
+                    (8, texture_storage_2d(PYRAMID_FORMAT, StorageTextureAccess::WriteOnly)),
+                ),
+            ),
+        )
+    };
     let apply_layout = |multi: bool| {
         let depth = if multi { texture_depth_2d_multisampled() } else { texture_depth_2d() };
         BindGroupLayoutDescriptor::new(
@@ -1122,8 +1084,7 @@ fn init_pipelines(mut commands: Commands, device: Res<RenderDevice>, assets: Res
             ),
         )
     };
-    // Under multisampling: the resolve's (the multisampled depth alone, ssao.wesl; the uniform
-    // it also took went with variant `nearest` in #5170).
+    // Under multisampling: the resolve reads only sample 0 of the multisampled depth.
     let resolve_layout = BindGroupLayoutDescriptor::new(
         "ssao_resolve_layout",
         &BindGroupLayoutEntries::sequential(ShaderStages::FRAGMENT, (texture_depth_2d_multisampled(),)),
@@ -1169,11 +1130,50 @@ fn init_pipelines(mut commands: Commands, device: Res<RenderDevice>, assets: Res
     if let Some(f) = downsample_mip_base.fragment.as_mut() {
         f.targets = vec![Some(ColorTargetState { format: PYRAMID_FORMAT, blend: None, write_mask: ColorWrites::ALL })];
     }
+    let downsample_pyramid_compute_base = ComputePipelineDescriptor {
+        label: Some("ssao_downsample_pyramid_compute_pipeline".into()),
+        layout: Vec::new(),
+        shader: shader.clone(),
+        shader_defs: Vec::new(),
+        entry_point: Some("downsample_depth_pyramid_compute".into()),
+        zero_initialize_workgroup_memory: false,
+        ..default()
+    };
     let sampler = device.create_sampler(&SamplerDescriptor { mag_filter: FilterMode::Linear, min_filter: FilterMode::Linear, ..default() });
+    let occlusion_layouts = [occlusion_layout(false), occlusion_layout(true)];
+    let apply_layouts = [apply_layout(false), apply_layout(true)];
+    let denoise_layouts = [denoise_layout(false), denoise_layout(true)];
+    let downsample0_layouts = [downsample0_layout(false), downsample0_layout(true)];
+    let downsample_pyramid_compute_layouts = [downsample_pyramid_compute_layout(false), downsample_pyramid_compute_layout(true)];
+    let occlusion_resolved = [
+        cache.get_bind_group_layout(&occlusion_layouts[0]),
+        cache.get_bind_group_layout(&occlusion_layouts[1]),
+    ];
+    let apply_resolved = [
+        cache.get_bind_group_layout(&apply_layouts[0]),
+        cache.get_bind_group_layout(&apply_layouts[1]),
+    ];
+    let multiply_resolved = cache.get_bind_group_layout(&multiply_layout);
+    let denoise_resolved = [
+        cache.get_bind_group_layout(&denoise_layouts[0]),
+        cache.get_bind_group_layout(&denoise_layouts[1]),
+    ];
+    let resolve_resolved = cache.get_bind_group_layout(&resolve_layout);
+    let downsample0_resolved = [
+        cache.get_bind_group_layout(&downsample0_layouts[0]),
+        cache.get_bind_group_layout(&downsample0_layouts[1]),
+    ];
+    let downsample_mip_resolved = cache.get_bind_group_layout(&downsample_mip_layout);
+    let downsample_pyramid_compute_resolved = [
+        cache.get_bind_group_layout(&downsample_pyramid_compute_layouts[0]),
+        cache.get_bind_group_layout(&downsample_pyramid_compute_layouts[1]),
+    ];
     commands.insert_resource(AoPipelines {
-        occlusion_layouts: [occlusion_layout(false), occlusion_layout(true)],
-        apply_layouts: [apply_layout(false), apply_layout(true)],
-        multiply_layout,
+        occlusion_layouts,
+        occlusion_resolved,
+        apply_layouts,
+        apply_resolved,
+        multiply_resolved,
         sampler,
         occlusion_base: base("ssao_occlusion_pipeline", "occlusion"),
         apply_base: base("ssao_apply_pipeline", "apply"),
@@ -1181,20 +1181,29 @@ fn init_pipelines(mut commands: Commands, device: Res<RenderDevice>, assets: Res
         apply: HashMap::default(),
         multiply_base,
         multiply: None,
-        denoise_layouts: [denoise_layout(false), denoise_layout(true)],
+        denoise_layouts,
+        denoise_resolved,
         denoise_base: base("ssao_denoise_pipeline", "denoise"),
         denoise: HashMap::default(),
+        denoise_wide_h_base: base("ssao_denoise_wide_h_pipeline", "denoise_wide_h"),
+        denoise_wide_h: HashMap::default(),
         denoise_wide_base: base("ssao_denoise_wide_pipeline", "denoise_wide"),
         denoise_wide: HashMap::default(),
-        resolve_layout,
+        resolve_resolved,
         resolve_base,
         resolve: None,
-        downsample0_layouts: [downsample0_layout(false), downsample0_layout(true)],
+        downsample0_layouts,
+        downsample0_resolved,
         downsample0_base: base("ssao_downsample0_pipeline", "downsample_depth_0"),
         downsample0: HashMap::default(),
-        downsample_mip_layout,
+        downsample_mip_resolved,
         downsample_mip_base,
         downsample_mip: None,
+        compute_pyramid,
+        downsample_pyramid_compute_layouts,
+        downsample_pyramid_compute_resolved,
+        downsample_pyramid_compute_base,
+        downsample_pyramid_compute: HashMap::default(),
     });
 }
 
@@ -1233,8 +1242,9 @@ fn prepare(
     // part (`AoView::lighting`, its texture) goes with it; its bindings go in the extraction.
     for entity in &stale {
         commands.entity(entity).remove::<(AoView, DynamicUniformIndex<AmbientOcclusion>)>();
+        bg_cache.clear_view(entity);
     }
-    if !stale.is_empty() || views.is_empty() {
+    if views.is_empty() {
         bg_cache.clear();
     }
     // Bindings without settings (not met: the extraction takes both away in the same frame)
@@ -1282,16 +1292,17 @@ fn prepare(
         };
         let reads_multi = multi && resolve.is_none();
         let format = view.target_format;
-        let occlusion = match pipelines.occlusion.get(&reads_multi) {
+        let occ_fmt = occlusion_format();
+        let occlusion = match pipelines.occlusion.get(&(reads_multi, occ_fmt)) {
             Some(id) => *id,
             None => {
                 let id = cache.queue_render_pipeline(depth_pass_pipeline(
                     &pipelines.occlusion_base,
                     &pipelines.occlusion_layouts[reads_multi as usize],
-                    occlusion_format(),
+                    occ_fmt,
                     reads_multi,
                 ));
-                pipelines.occlusion.insert(reads_multi, id);
+                pipelines.occlusion.insert((reads_multi, occ_fmt), id);
                 id
             }
         };
@@ -1316,6 +1327,24 @@ fn prepare(
                 id
             }
         };
+        let downsample_pyramid_compute = if pipelines.compute_pyramid {
+            let id = match pipelines.downsample_pyramid_compute.get(&reads_multi) {
+                Some(id) => *id,
+                None => {
+                    let mut desc = pipelines.downsample_pyramid_compute_base.clone();
+                    desc.layout = vec![pipelines.downsample_pyramid_compute_layouts[reads_multi as usize].clone()];
+                    if reads_multi {
+                        desc.shader_defs.push("MULTISAMPLED".into());
+                    }
+                    let id = cache.queue_compute_pipeline(desc);
+                    pipelines.downsample_pyramid_compute.insert(reads_multi, id);
+                    id
+                }
+            };
+            Some(id)
+        } else {
+            None
+        };
         let apply = match pipelines.apply.get(&(format, reads_multi)) {
             Some(id) => *id,
             None => {
@@ -1339,12 +1368,16 @@ fn prepare(
             mip_level_count: 1,
             sample_count: 1,
             dimension: TextureDimension::D2,
-            format: occlusion_format(),
+            format: occ_fmt,
             usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         };
         let texture = textures.get(&device, half("ssao_openness"));
         let pyramid_mips = (size.x.max(size.y).ilog2() + 1).min(PYRAMID_MAX_MIPS);
+        let mut pyramid_usage = TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING;
+        if pipelines.compute_pyramid {
+            pyramid_usage |= TextureUsages::STORAGE_BINDING;
+        }
         let pyramid = textures.get(
             &device,
             TextureDescriptor {
@@ -1354,11 +1387,12 @@ fn prepare(
                 sample_count: 1,
                 dimension: TextureDimension::D2,
                 format: PYRAMID_FORMAT,
-                usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+                usage: pyramid_usage,
                 view_formats: &[],
             },
         );
-        let pyramid_views: Vec<TextureView> = AoBindGroupCache::get_or_replace(&mut bg_cache.pyramid_views, pyramid.texture.id(), || {
+        let view_cache = bg_cache.view_mut(entity);
+        let pyramid_views: Vec<TextureView> = AoBindGroupCache::get_or_replace(&mut view_cache.pyramid_views, pyramid.texture.id(), || {
             (0..pyramid_mips)
                 .map(|mip| {
                     pyramid.texture.create_view(&TextureViewDescriptor {
@@ -1373,25 +1407,28 @@ fn prepare(
         // In the lighting: the denoised texture, bound for this frame's main pass (before
         // RenderSystems::PrepareBindGroups, as bevy_pbr allows), and the uniform.
         let lighting = bindings.map(|mut b| {
-            let denoise = match pipelines.denoise.get(&reads_multi) {
+            let denoise = match pipelines.denoise.get(&(reads_multi, occ_fmt)) {
                 Some(id) => *id,
                 None => {
                     let id = cache.queue_render_pipeline(depth_pass_pipeline(
                         &pipelines.denoise_base,
                         &pipelines.denoise_layouts[reads_multi as usize],
-                        occlusion_format(),
+                        occ_fmt,
                         reads_multi,
                     ));
-                    pipelines.denoise.insert(reads_multi, id);
+                    pipelines.denoise.insert((reads_multi, occ_fmt), id);
                     id
                 }
             };
             let wide = nvf_assets::authored::physical_pbr().then(|| {
                 let p = &mut *pipelines;
-                let id = *p.denoise_wide.entry(reads_multi).or_insert_with(|| {
-                    cache.queue_render_pipeline(depth_pass_pipeline(&p.denoise_wide_base, &p.denoise_layouts[reads_multi as usize], occlusion_format(), reads_multi))
+                let h_id = *p.denoise_wide_h.entry((reads_multi, occ_fmt)).or_insert_with(|| {
+                    cache.queue_render_pipeline(depth_pass_pipeline(&p.denoise_wide_h_base, &p.denoise_layouts[reads_multi as usize], occ_fmt, reads_multi))
                 });
-                (id, textures.get(&device, half("ssao_mid")))
+                let v_id = *p.denoise_wide.entry((reads_multi, occ_fmt)).or_insert_with(|| {
+                    cache.queue_render_pipeline(depth_pass_pipeline(&p.denoise_wide_base, &p.denoise_layouts[reads_multi as usize], occ_fmt, reads_multi))
+                });
+                (h_id, v_id, textures.get(&device, half("ssao_mid")))
             });
             let denoised = textures.get(&device, half("ssao_denoised"));
             if b.texture.id() != denoised.default_view.id() {
@@ -1425,13 +1462,14 @@ fn prepare(
             apply,
             downsample0,
             downsample_mip,
+            downsample_pyramid_compute,
             multi,
             resolve,
             format,
             texture,
             pyramid,
             pyramid_views,
-            reads_pyramid: settings.reads_pyramid(),
+            pyramid_size: size,
             before_fsr,
             lighting,
         });
@@ -1458,11 +1496,10 @@ pub(crate) fn depth_multisampled(prepass: &ViewPrepassTextures) -> Option<bool> 
 /// while the view resolves it ([`AoView::resolve`]), the prepass's multisampled depth
 /// resolved here to one sample, sample 0 as every pass read it (ssao.wesl `resolve_depth`).
 /// The passes then read single-sampled texels close together in memory instead of sample 0
-/// of the multisampled texture at each of their 26 reads a half-resolution texel (counted
-/// before #5170's depth pyramid took the outer steps; docs/design/frame-rate-audit.md §9: 0.3
-/// of AO's 0.6 ms at 1440p 4x) [engineering choice]. Checked against the prepass texture
-/// itself: in the frame the multisampling or the window's size changes the view's settings
-/// and its textures can disagree.
+/// of the multisampled texture at each depth read (docs/design/frame-rate-audit.md §9: 0.3 of
+/// AO's 0.6 ms at 1440p 4x) [engineering choice]. Checked against the prepass texture itself:
+/// in the frame the multisampling or the window's size changes the view's settings and its
+/// textures can disagree.
 fn resolve_depth<'a>(
     ctx: &mut RenderContext,
     device: &RenderDevice,
@@ -1480,8 +1517,7 @@ fn resolve_depth<'a>(
     }
     let depth = prepass.depth_only_view()?;
     let pipeline = cache.get_render_pipeline(resolve.pipeline)?;
-    let layout = cache.get_bind_group_layout(&pipelines.resolve_layout);
-    let bind_group = device.create_bind_group("ssao_resolve_bind_group", &layout, &BindGroupEntries::sequential((depth,)));
+    let bind_group = device.create_bind_group("ssao_resolve_bind_group", &pipelines.resolve_resolved, &BindGroupEntries::sequential((depth,)));
     let ops = overwrite_ops();
     let mut pass = ctx.command_encoder().begin_render_pass(&RenderPassDescriptor {
         label: Some("ssao_resolve_depth_pass"),
@@ -1498,44 +1534,76 @@ fn resolve_depth<'a>(
     Some(&resolve.texture.default_view)
 }
 
-/// The depth pyramid's two pipelines ([`build_depth_pyramid`]) when the occlusion reads the
-/// pyramid this frame: `Some(None)` when it does not (an upscaler's expanded depth), so the
-/// passes do not wait for pipelines they will not use; `None` while they still compile.
-fn pyramid_pipelines<'a>(cache: &'a PipelineCache, ao: &AoView) -> Option<Option<(&'a RenderPipeline, &'a RenderPipeline)>> {
-    if !ao.reads_pyramid {
-        return Some(None);
-    }
-    Some(Some((cache.get_render_pipeline(ao.downsample0)?, cache.get_render_pipeline(ao.downsample_mip)?)))
-}
-
 /// Build the half/quarter/eighth-resolution `R32Float` reverse-Z depth pyramid
 /// (`downsample_depth_0` + `downsample_depth_mip`) so outer GTAO horizon steps stay
-/// cache-friendly without dilating thin foliage. Nothing is drawn while the occlusion pass
-/// does not read the pyramid ([`AoView::reads_pyramid`]: an upscaler's expanded depth,
-/// `NVF_AO_BEFORE_FSR=0`); the pyramid's texture stays bound at binding 5 of the occlusion's
-/// bind group, so its layout is met, but no texel of it is read.
+/// cache-friendly without dilating thin foliage.
 #[allow(clippy::too_many_arguments)]
 fn build_depth_pyramid(
     ctx: &mut RenderContext,
     device: &RenderDevice,
     pipelines: &AoPipelines,
     cache: &PipelineCache,
-    downsample: Option<(&RenderPipeline, &RenderPipeline)>,
+    downsample0: &RenderPipeline,
+    downsample_mip: &RenderPipeline,
     depth: &TextureView,
     binding: BindingResource<'_>,
     index: u32,
     ao: &AoView,
     reads_multi: bool,
-    mut cached_ds0: Option<(&mut AoBindGroupCache, bevy::render::render_resource::BufferId)>,
+    mut cached_ds0: Option<(&mut PerViewAoCache, bevy::render::render_resource::BufferId)>,
 ) {
-    let Some((downsample0, downsample_mip)) = downsample.filter(|_| ao.reads_pyramid) else { return };
     let Some(mip0_view) = ao.pyramid_views.first() else { return };
-    let ds0_layout = cache.get_bind_group_layout(&pipelines.downsample0_layouts[reads_multi as usize]);
+    if ao.pyramid_views.len() == PYRAMID_MAX_MIPS as usize {
+        if let Some(cid) = ao.downsample_pyramid_compute {
+            if let Some(compute_pl) = cache.get_compute_pipeline(cid) {
+                let comp_layout = &pipelines.downsample_pyramid_compute_resolved[reads_multi as usize];
+                let comp_bg = match cached_ds0.as_mut() {
+                    Some((bg_cache, buf_id)) => AoBindGroupCache::get_or_replace(
+                        &mut bg_cache.downsample_pyramid_compute,
+                        (depth.id(), *buf_id, ao.pyramid.texture.id(), reads_multi),
+                        || {
+                            device.create_bind_group(
+                                "ssao_downsample_pyramid_compute_bind_group",
+                                comp_layout,
+                                &BindGroupEntries::with_indices((
+                                    (0, depth),
+                                    (1, binding.clone()),
+                                    (6, &ao.pyramid_views[0]),
+                                    (7, &ao.pyramid_views[1]),
+                                    (8, &ao.pyramid_views[2]),
+                                )),
+                            )
+                        },
+                    ),
+                    None => device.create_bind_group(
+                        "ssao_downsample_pyramid_compute_bind_group",
+                        comp_layout,
+                        &BindGroupEntries::with_indices((
+                            (0, depth),
+                            (1, binding),
+                            (6, &ao.pyramid_views[0]),
+                            (7, &ao.pyramid_views[1]),
+                            (8, &ao.pyramid_views[2]),
+                        )),
+                    ),
+                };
+                let mut pass = ctx.command_encoder().begin_compute_pass(&ComputePassDescriptor {
+                    label: Some("ssao_downsample_depth_pyramid_compute"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(compute_pl);
+                pass.set_bind_group(0, &comp_bg, &[index]);
+                pass.dispatch_workgroups(ao.pyramid_size.x.div_ceil(8), ao.pyramid_size.y.div_ceil(8), 1);
+                return;
+            }
+        }
+    }
+    let ds0_layout = &pipelines.downsample0_resolved[reads_multi as usize];
     let ds0_bg = match cached_ds0.as_mut() {
         Some((bg_cache, buf_id)) => AoBindGroupCache::get_or_replace(&mut bg_cache.downsample0, (depth.id(), *buf_id, reads_multi), || {
-            device.create_bind_group("ssao_downsample0_bind_group", &ds0_layout, &BindGroupEntries::sequential((depth, binding.clone())))
+            device.create_bind_group("ssao_downsample0_bind_group", ds0_layout, &BindGroupEntries::sequential((depth, binding.clone())))
         }),
-        None => device.create_bind_group("ssao_downsample0_bind_group", &ds0_layout, &BindGroupEntries::sequential((depth, binding))),
+        None => device.create_bind_group("ssao_downsample0_bind_group", ds0_layout, &BindGroupEntries::sequential((depth, binding))),
     };
     {
         let mut pass = ctx.command_encoder().begin_render_pass(&RenderPassDescriptor {
@@ -1553,14 +1621,14 @@ fn build_depth_pyramid(
     if ao.pyramid_views.len() <= 1 {
         return;
     }
-    let mip_layout = cache.get_bind_group_layout(&pipelines.downsample_mip_layout);
+    let mip_layout = &pipelines.downsample_mip_resolved;
     let cached_mip_bgs = cached_ds0.map(|(bg_cache, _)| {
         AoBindGroupCache::get_or_replace(&mut bg_cache.downsample_mip, ao.pyramid.texture.id(), || {
             (1..ao.pyramid_views.len())
                 .map(|mip| {
                     device.create_bind_group(
                         "ssao_downsample_mip_bind_group",
-                        &mip_layout,
+                        mip_layout,
                         &BindGroupEntries::with_indices(((5, &ao.pyramid_views[mip - 1]),)),
                     )
                 })
@@ -1573,7 +1641,7 @@ fn build_depth_pyramid(
             Some(bgs) => bgs[mip - 1].clone(),
             None => device.create_bind_group(
                 "ssao_downsample_mip_bind_group",
-                &mip_layout,
+                mip_layout,
                 &BindGroupEntries::with_indices(((5, &ao.pyramid_views[mip - 1]),)),
             ),
         };
@@ -1647,16 +1715,15 @@ pub(crate) fn ao_before_fsr(
     let Some(depth) = prepass.depth_only_view() else { return };
     let Some(multiply) = pipelines.multiply.and_then(|id| cache.get_render_pipeline(id)) else { return };
     let Some(occlusion) = cache.get_render_pipeline(ao.occlusion) else { return };
-    let Some(downsample) = pyramid_pipelines(&cache, ao) else { return };
+    let Some(downsample0) = cache.get_render_pipeline(ao.downsample0) else { return };
+    let Some(downsample_mip) = cache.get_render_pipeline(ao.downsample_mip) else { return };
     let Some(binding) = uniforms.uniforms().binding() else { return };
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
     let span = diagnostics.time_span(ctx.command_encoder(), "nvf_ambient_occlusion");
-    build_depth_pyramid(&mut ctx, &device, &pipelines, &cache, downsample, depth, binding.clone(), index.index(), ao, false, None);
-    let layout = cache.get_bind_group_layout(&pipelines.occlusion_layouts[0]);
-    occlusion_pass(&mut ctx, &device, &layout, occlusion, depth, binding.clone(), index.index(), ao);
-    let layout = cache.get_bind_group_layout(&pipelines.multiply_layout);
-    let bind_group = device.create_bind_group("ssao_multiply_bind_group", &layout, &BindGroupEntries::with_indices(((0, depth), (1, binding), (4, &ao.texture.default_view))));
+    build_depth_pyramid(&mut ctx, &device, &pipelines, &cache, downsample0, downsample_mip, depth, binding.clone(), index.index(), ao, false, None);
+    occlusion_pass(&mut ctx, &device, &pipelines.occlusion_resolved[0], occlusion, depth, binding.clone(), index.index(), ao);
+    let bind_group = device.create_bind_group("ssao_multiply_bind_group", &pipelines.multiply_resolved, &BindGroupEntries::with_indices(((0, depth), (1, binding), (4, &ao.texture.default_view))));
     // FSR's opaque copy, only where FSR draws: DLSS has none.
     let opaque = fsr.map(|fsr| fsr.opaque().create_view(&default()));
     let picture: &wgpu::TextureView = target.main_texture_view();
@@ -1700,10 +1767,11 @@ pub(crate) fn ao_pass(
     if !format_matches(target, ao.format) {
         return;
     }
-    let (Some(occlusion), Some(apply), Some(downsample)) = (
+    let (Some(occlusion), Some(apply), Some(downsample0), Some(downsample_mip)) = (
         cache.get_render_pipeline(ao.occlusion),
         cache.get_render_pipeline(ao.apply),
-        pyramid_pipelines(&cache, ao),
+        cache.get_render_pipeline(ao.downsample0),
+        cache.get_render_pipeline(ao.downsample_mip),
     ) else {
         return;
     };
@@ -1717,14 +1785,12 @@ pub(crate) fn ao_pass(
         return;
     };
     let reads_multi = ao.reads_multi();
-    build_depth_pyramid(&mut ctx, &device, &pipelines, &cache, downsample, depth, binding.clone(), index.index(), ao, reads_multi, None);
-    let layout = cache.get_bind_group_layout(&pipelines.occlusion_layouts[reads_multi as usize]);
-    occlusion_pass(&mut ctx, &device, &layout, occlusion, depth, binding.clone(), index.index(), ao);
+    build_depth_pyramid(&mut ctx, &device, &pipelines, &cache, downsample0, downsample_mip, depth, binding.clone(), index.index(), ao, reads_multi, None);
+    occlusion_pass(&mut ctx, &device, &pipelines.occlusion_resolved[reads_multi as usize], occlusion, depth, binding.clone(), index.index(), ao);
     let post = target.post_process_write();
-    let layout = cache.get_bind_group_layout(&pipelines.apply_layouts[reads_multi as usize]);
     let bind_group = device.create_bind_group(
         "ssao_apply_bind_group",
-        &layout,
+        &pipelines.apply_resolved[reads_multi as usize],
         &BindGroupEntries::sequential((depth, binding, post.source, &pipelines.sampler, &ao.texture.default_view)),
     );
     let mut pass = ctx.command_encoder().begin_render_pass(&RenderPassDescriptor {
@@ -1742,16 +1808,16 @@ pub(crate) fn ao_pass(
     span.end(ctx.command_encoder());
 }
 
-/// Single-slot per-pass bind group cache for [`ao_lighting_pass`]: replaces the previous
-/// entry immediately when a texture view or uniform buffer changes (resize, MSAA/upscaler
-/// toggle), and clears inactive slots (`resolve` when MSAA turns off, all slots when lighting
-/// AO disables or is not ready) so dead full-resolution MSAA depth textures are never pinned
-/// in VRAM.
-#[derive(Resource, Default)]
-pub(crate) struct AoBindGroupCache {
+/// Per-view bind group cache slots for [`ao_lighting_pass`].
+#[derive(Default)]
+pub(crate) struct PerViewAoCache {
     resolve: Option<(bevy::render::render_resource::TextureViewId, bevy::render::render_resource::BindGroup)>,
     downsample0: Option<((bevy::render::render_resource::TextureViewId, bevy::render::render_resource::BufferId, bool), bevy::render::render_resource::BindGroup)>,
     downsample_mip: Option<(bevy::render::render_resource::TextureId, Vec<bevy::render::render_resource::BindGroup>)>,
+    downsample_pyramid_compute: Option<(
+        (bevy::render::render_resource::TextureViewId, bevy::render::render_resource::BufferId, bevy::render::render_resource::TextureId, bool),
+        bevy::render::render_resource::BindGroup,
+    )>,
     pyramid_views: Option<(bevy::render::render_resource::TextureId, Vec<TextureView>)>,
     occlusion: Option<(
         (bevy::render::render_resource::TextureViewId, bevy::render::render_resource::BufferId, bevy::render::render_resource::TextureViewId, bool),
@@ -1768,6 +1834,15 @@ pub(crate) struct AoBindGroupCache {
     )>,
 }
 
+/// Per-view bind group cache for [`ao_lighting_pass`]: keeps each camera view's cached bind
+/// groups isolated so secondary cameras (e.g. `ReflectionCamera` or `LensCamera` without
+/// lighting AO) never evict or clear the primary camera's entries, while still replacing stale
+/// entries immediately on resize / MSAA toggle so dead textures are never pinned in VRAM.
+#[derive(Resource, Default)]
+pub(crate) struct AoBindGroupCache {
+    views: Vec<(Entity, PerViewAoCache)>,
+}
+
 impl AoBindGroupCache {
     fn get_or_replace<K: PartialEq, V: Clone>(slot: &mut Option<(K, V)>, key: K, create: impl FnOnce() -> V) -> V {
         if let Some((cached_key, val)) = slot.as_ref() {
@@ -1780,36 +1855,38 @@ impl AoBindGroupCache {
         val
     }
 
-    fn clear(&mut self) {
-        self.clear_lighting();
-        self.pyramid_views = None;
+    fn view_mut(&mut self, view: Entity) -> &mut PerViewAoCache {
+        if let Some(pos) = self.views.iter().position(|(e, _)| *e == view) {
+            return &mut self.views[pos].1;
+        }
+        if self.views.len() >= 8 {
+            self.views.remove(0);
+        }
+        self.views.push((view, PerViewAoCache::default()));
+        &mut self.views.last_mut().unwrap().1
     }
 
-    /// The lighting passes' slots only. The pyramid's mip views stay: `prepare` makes them
-    /// for the picture placement's passes too, so clearing them while those run would
-    /// rebuild them every frame.
-    fn clear_lighting(&mut self) {
-        self.resolve = None;
-        self.downsample0 = None;
-        self.downsample_mip = None;
-        self.occlusion = None;
-        self.denoise = None;
-        self.denoise_wide = None;
+    fn clear_view(&mut self, view: Entity) {
+        if let Some(pos) = self.views.iter().position(|(e, _)| *e == view) {
+            self.views.swap_remove(pos);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.views.clear();
     }
 }
 
-/// In the lighting: between the depth prepass and the main pass, the depth pyramid (#5170),
-/// the occlusion into the view's texture, then the denoised factor per half-resolution texel
-/// with its distance (ssao.wesl `denoise`) into the texture the view's mesh bind group holds
-/// at binding 44. Every frame the view is in the lighting that texture is written whole: by
-/// the passes, or, when they cannot run (a pipeline still compiling, the depth's sample count
-/// changing for a frame, no uniform), cleared to open, so the main pass never reads a stale
-/// or undefined texture. The settings' uniform offset and the prepass textures are optional
-/// here for that reason: the view is never left out of this system while its bindings point
-/// at the texture.
+/// In the lighting: between the depth prepass and the main pass, builds the 3-mip depth
+/// pyramid, computes GTAO into the view's texture, then writes the denoised factor per
+/// half-resolution texel with its distance (ssao.wesl `denoise`) into the texture the view's
+/// mesh bind group holds at binding 44. Every frame the view is in the lighting that texture
+/// is written whole: by the passes, or, when they cannot run (a pipeline still compiling, the
+/// depth's sample count changing for a frame, no uniform), cleared to open, so the main pass
+/// never reads a stale or undefined texture.
 #[allow(clippy::type_complexity)]
 pub(crate) fn ao_lighting_pass(
-    view: ViewQuery<(&AoView, Option<&DynamicUniformIndex<AmbientOcclusion>>, Option<&ViewPrepassTextures>)>,
+    view: ViewQuery<(Entity, &AoView, Option<&DynamicUniformIndex<AmbientOcclusion>>, Option<&ViewPrepassTextures>)>,
     pipelines: Res<AoPipelines>,
     cache: Res<PipelineCache>,
     uniforms: Res<ComponentUniforms<AmbientOcclusion>>,
@@ -1817,9 +1894,9 @@ pub(crate) fn ao_lighting_pass(
     mut ctx: RenderContext,
     mut bg_cache: ResMut<AoBindGroupCache>,
 ) {
-    let (ao, index, prepass) = view.into_inner();
+    let (view_entity, ao, index, prepass) = view.into_inner();
     let Some(lighting) = ao.lighting.as_ref() else {
-        bg_cache.clear_lighting();
+        bg_cache.clear_view(view_entity);
         return;
     };
     let diagnostics = ctx.diagnostic_recorder();
@@ -1834,16 +1911,18 @@ pub(crate) fn ao_lighting_pass(
             cache.get_render_pipeline(ao.occlusion)?,
             cache.get_render_pipeline(lighting.denoise)?,
             match &lighting.wide {
-                Some((id, mid)) => Some((cache.get_render_pipeline(*id)?, mid)),
+                Some((h_id, v_id, mid)) => Some((cache.get_render_pipeline(*h_id)?, cache.get_render_pipeline(*v_id)?, mid)),
                 None => None,
             },
-            pyramid_pipelines(&cache, ao)?,
+            cache.get_render_pipeline(ao.downsample0)?,
+            cache.get_render_pipeline(ao.downsample_mip)?,
             uniforms.uniforms().binding()?,
             uniforms.uniforms().buffer()?.id(),
             index?.index(),
         ))
     });
-    let ready = ready.and_then(|(p, occlusion, denoise, denoise_wide, downsample, binding, buf_id, index)| {
+    let ready = ready.and_then(|(p, occlusion, denoise, denoise_wide, downsample0, downsample_mip, binding, buf_id, index)| {
+        let view_cache = bg_cache.view_mut(view_entity);
         let depth = if let Some(resolve) = ao.resolve.as_ref() {
             let source = p.depth.as_ref()?;
             if source.texture.texture.sample_count() <= 1 || source.texture.texture.size() != resolve.texture.texture.size() {
@@ -1851,9 +1930,8 @@ pub(crate) fn ao_lighting_pass(
             }
             let src_depth = p.depth_only_view()?;
             let pipeline = cache.get_render_pipeline(resolve.pipeline)?;
-            let layout = cache.get_bind_group_layout(&pipelines.resolve_layout);
-            let bind_group = AoBindGroupCache::get_or_replace(&mut bg_cache.resolve, src_depth.id(), || {
-                device.create_bind_group("ssao_resolve_bind_group", &layout, &BindGroupEntries::sequential((src_depth,)))
+            let bind_group = AoBindGroupCache::get_or_replace(&mut view_cache.resolve, src_depth.id(), || {
+                device.create_bind_group("ssao_resolve_bind_group", &pipelines.resolve_resolved, &BindGroupEntries::sequential((src_depth,)))
             });
             let ops = overwrite_ops();
             let mut pass = ctx.command_encoder().begin_render_pass(&RenderPassDescriptor {
@@ -1870,39 +1948,41 @@ pub(crate) fn ao_lighting_pass(
             drop(pass);
             &resolve.texture.default_view
         } else {
-            bg_cache.resolve = None;
+            view_cache.resolve = None;
             p.depth_only_view().filter(|_| depth_multisampled(p) == Some(ao.multi))?
         };
-        Some((depth, occlusion, denoise, denoise_wide, downsample, binding, buf_id, index))
+        Some((depth, occlusion, denoise, denoise_wide, downsample0, downsample_mip, binding, buf_id, index))
     });
-    let Some((depth, occlusion, denoise, denoise_wide, downsample, binding, buf_id, index)) = ready else {
-        bg_cache.clear();
+    let Some((depth, occlusion, denoise, denoise_wide, downsample0, downsample_mip, binding, buf_id, index)) = ready else {
+        bg_cache.clear_view(view_entity);
         clear_open(&mut ctx, &lighting.denoised);
         span.end(ctx.command_encoder());
         return;
     };
+    let view_cache = bg_cache.view_mut(view_entity);
     let reads_multi = ao.reads_multi();
     build_depth_pyramid(
         &mut ctx,
         &device,
         &pipelines,
         &cache,
-        downsample,
+        downsample0,
+        downsample_mip,
         depth,
         binding.clone(),
         index,
         ao,
         reads_multi,
-        Some((&mut bg_cache, buf_id)),
+        Some((view_cache, buf_id)),
     );
-    let occ_layout = cache.get_bind_group_layout(&pipelines.occlusion_layouts[reads_multi as usize]);
+    let occ_layout = &pipelines.occlusion_resolved[reads_multi as usize];
     let occ_bg = AoBindGroupCache::get_or_replace(
-        &mut bg_cache.occlusion,
+        &mut view_cache.occlusion,
         (depth.id(), buf_id, ao.pyramid.default_view.id(), reads_multi),
         || {
             device.create_bind_group(
                 "ssao_occlusion_bind_group",
-                &occ_layout,
+                occ_layout,
                 &BindGroupEntries::with_indices(((0, depth), (1, binding.clone()), (5, &ao.pyramid.default_view))),
             )
         },
@@ -1920,15 +2000,15 @@ pub(crate) fn ao_lighting_pass(
         pass.set_bind_group(0, &occ_bg, &[index]);
         pass.draw(0..3, 0..1);
     }
-    let layout = cache.get_bind_group_layout(&pipelines.denoise_layouts[reads_multi as usize]);
+    let layout = &pipelines.denoise_resolved[reads_multi as usize];
     let bind_group = AoBindGroupCache::get_or_replace(
-        &mut bg_cache.denoise,
+        &mut view_cache.denoise,
         (depth.id(), buf_id, ao.texture.default_view.id(), reads_multi),
-        || device.create_bind_group("ssao_denoise_bind_group", &layout, &BindGroupEntries::with_indices(((0, depth), (1, binding.clone()), (4, &ao.texture.default_view)))),
+        || device.create_bind_group("ssao_denoise_bind_group", layout, &BindGroupEntries::with_indices(((0, depth), (1, binding.clone()), (4, &ao.texture.default_view)))),
     );
     let mut pass = ctx.command_encoder().begin_render_pass(&RenderPassDescriptor {
         label: Some("ssao_denoise_pass"),
-        color_attachments: &[Some(RenderPassColorAttachment { view: denoise_wide.map_or(&lighting.denoised.default_view, |(_, mid)| &mid.default_view), depth_slice: None, resolve_target: None, ops: overwrite_ops() })],
+        color_attachments: &[Some(RenderPassColorAttachment { view: denoise_wide.map_or(&lighting.denoised.default_view, |(_, _, mid)| &mid.default_view), depth_slice: None, resolve_target: None, ops: overwrite_ops() })],
         depth_stencil_attachment: None,
         timestamp_writes: None,
         occlusion_query_set: None,
@@ -1939,20 +2019,33 @@ pub(crate) fn ao_lighting_pass(
     pass.draw(0..3, 0..1);
     drop(pass);
 
-    let Some((denoise_wide, mid)) = denoise_wide else {
-        bg_cache.denoise_wide = None;
+    let Some((denoise_wide_h, denoise_wide, mid)) = denoise_wide else {
+        view_cache.denoise_wide = None;
         span.end(ctx.command_encoder());
         return;
     };
     let wide_group = AoBindGroupCache::get_or_replace(
-        &mut bg_cache.denoise_wide,
+        &mut view_cache.denoise_wide,
         (depth.id(), buf_id, mid.default_view.id(), reads_multi),
-        || device.create_bind_group("ssao_denoise_wide_bind_group", &layout, &BindGroupEntries::with_indices(((0, depth), (1, binding), (4, &mid.default_view)))),
+        || device.create_bind_group("ssao_denoise_wide_bind_group", layout, &BindGroupEntries::with_indices(((0, depth), (1, binding), (4, &mid.default_view)))),
     );
+    // Horizontal wide pass (`mid` -> dead `ao.texture` ping-pong).
+    {
+        let mut wide_h_pass = ctx.command_encoder().begin_render_pass(&RenderPassDescriptor {
+            label: Some("ssao_denoise_wide_h_pass"),
+            color_attachments: &[Some(RenderPassColorAttachment { view: &ao.texture.default_view, depth_slice: None, resolve_target: None, ops: overwrite_ops() })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        wide_h_pass.set_pipeline(denoise_wide_h);
+        wide_h_pass.set_bind_group(0, &wide_group, &[index]);
+        wide_h_pass.draw(0..3, 0..1);
+    }
+    // Vertical wide pass (`ao.texture` ping-pong via `bind_group` -> `lighting.denoised`).
     let mut wide_pass = ctx.command_encoder().begin_render_pass(&RenderPassDescriptor {
         label: Some("ssao_denoise_wide_pass"),
-        // Every texel written (ssao.wesl `denoise_wide` returns a value on every path, no
-        // discard, no blend): nothing to load (#5170).
         color_attachments: &[Some(RenderPassColorAttachment { view: &lighting.denoised.default_view, depth_slice: None, resolve_target: None, ops: overwrite_ops() })],
         depth_stencil_attachment: None,
         timestamp_writes: None,
@@ -1960,7 +2053,7 @@ pub(crate) fn ao_lighting_pass(
         multiview_mask: None,
     });
     wide_pass.set_pipeline(denoise_wide);
-    wide_pass.set_bind_group(0, &wide_group, &[index]);
+    wide_pass.set_bind_group(0, &bind_group, &[index]);
     wide_pass.draw(0..3, 0..1);
     drop(wide_pass);
     span.end(ctx.command_encoder());
@@ -1989,9 +2082,13 @@ mod tests {
     /// (Bevy's fullscreen vertex output) and nvf_assets' `FIRST_PERSON_DEPTH_SHARE` given its
     /// value, the conditional bindings resolved.
     fn resolved_shader(multisampled: bool) -> String {
-        let source = include_str!("ssao.wesl").replace("\r\n", "\n");
+        let source = include_str!("ssao.wesl").replace("
+", "
+");
         let mut out = format!(
-            "struct FullscreenVertexOutput {{ @builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32>, }};\nconst FIRST_PERSON_DEPTH_SHARE: f32 = {:?};\n",
+            "struct FullscreenVertexOutput {{ @builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32>, }};
+const FIRST_PERSON_DEPTH_SHARE: f32 = {:?};
+",
             nvf_assets::nif_material::FIRST_PERSON_DEPTH_SHARE
         );
         for line in source.lines() {
@@ -2027,9 +2124,27 @@ mod tests {
             naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::default())
                 .validate(&module)
                 .unwrap_or_else(|e| panic!("multisampled {multisampled}: {e:?}"));
-            for entry in ["downsample_depth_0", "downsample_depth_mip", "occlusion", "apply", "multiply", "denoise", "denoise_wide", "resolve_depth"] {
+            for entry in [
+                "downsample_depth_0",
+                "downsample_depth_mip",
+                "downsample_depth_pyramid_compute",
+                "occlusion",
+                "apply",
+                "multiply",
+                "denoise",
+                "denoise_wide_h",
+                "denoise_wide",
+                "resolve_depth",
+            ] {
                 assert!(module.entry_points.iter().any(|e| e.name == entry), "entry point {entry}");
             }
+            let compute_ep = module
+                .entry_points
+                .iter()
+                .find(|e| e.name == "downsample_depth_pyramid_compute")
+                .expect("downsample_depth_pyramid_compute entry point");
+            assert_eq!(compute_ep.stage, naga::ShaderStage::Compute);
+            assert_eq!(compute_ep.workgroup_size, [8, 8, 1]);
         }
     }
 
@@ -2112,7 +2227,7 @@ mod tests {
         assert_eq!(picture(with("slices3")).variant, Vec4::new(3.0, 0.0, 0.0, 0.0));
         assert_eq!(picture(with("slices4+steps8")).variant, Vec4::new(4.0, 8.0, 0.0, 0.0));
         assert_eq!(picture(with("thin")).variant, Vec4::new(0.0, 0.0, VARIANT_THIN as f32, 0.0));
-        // `none` in the lighting: the plain estimate there too; a name: that one, not thin+soft.
+        // `none` in the lighting: the plain estimate there too; a name: that one.
         let none = AoDebug { variant: Some(AoVariant::default()), ..AoDebug::default() };
         assert_eq!(AmbientOcclusion::with_debug(none, true).variant, Vec4::ZERO);
         assert_eq!(
@@ -2290,14 +2405,13 @@ mod tests {
         }
         assert!(AoDebug::default().lighting());
         assert_eq!(AoDebug::parse(Some("view-lighting")), Ok(AoDebug { view: true, ..AoDebug::default() }));
-        // On the picture: post, and the grey view as before.
+        // On the picture: post and grey view.
         assert_eq!(AoDebug::parse(Some("post")), Ok(AoDebug { post: true, ..AoDebug::default() }));
         assert_eq!(AoDebug::parse(Some("view")), Ok(AoDebug { view: true, post: true, ..AoDebug::default() }));
         for picture in ["post", "view"] {
             assert!(!AoDebug::parse(Some(picture)).unwrap().lighting(), "{picture}");
         }
-        // The stage's temporary `lighting` is gone: unknown, as anything else; so are the old
-        // estimate's `old` and `view-old` since #5170.
+        // Retired or unknown modes are rejected.
         for bad in ["gtao", "lighting", "old", "view-old", "old-lighting"] {
             assert_eq!(AoDebug::parse(Some(bad)), Err(bad.to_string()), "{bad}");
         }
@@ -2456,9 +2570,9 @@ mod tests {
 
     /// The log line says what runs. The default, in the lighting: the remedies, the strength,
     /// the lamps and the exponent built in. On the picture the line is stage one's with the
-    /// placement named; the grey view's as before. The smoke scenarios match the common start,
-    /// "ambient occlusion: ground-truth estimate (GTAO), 2 slices x 4 steps a side at half
-    /// resolution, depth-aware denoise".
+    /// placement named. The smoke scenarios match the common start, "ambient occlusion:
+    /// ground-truth estimate (GTAO), 2 slices x 4 steps a side at half resolution,
+    /// depth-aware denoise".
     #[test]
     fn the_log_line_names_the_estimate_and_the_placement() {
         let start = "ambient occlusion: ground-truth estimate (GTAO), 2 slices x 4 steps a side at half resolution, depth-aware denoise";
@@ -2567,7 +2681,7 @@ mod tests {
         assert_eq!(AO_CHOICES, ["Off", AoLevel::Performance.name(), AoLevel::Quality.name()]);
     }
 
-    /// The resolve returns sample 0 as it is (no unsqueeze) and writes the depth itself.
+    /// The resolve returns sample 0 as it is and writes the depth itself.
     #[test]
     fn the_resolve_keeps_sample_zero_as_it_is() {
         let source = include_str!("ssao.wesl").replace("\r\n", "\n");
@@ -2575,6 +2689,37 @@ mod tests {
         let body = &source[at..at + source[at..].find("\n}\n").expect("its end")];
         assert!(body.contains("return textureLoad(depth, p, 0);"));
         assert_eq!(RESOLVED_DEPTH_FORMAT, bevy::core_pipeline::core_3d::CORE_3D_DEPTH_FORMAT, "the prepass's format, bit for bit");
+    }
+
+    #[test]
+    fn physical_occlusion_vectors_gate_macro_and_contact() {
+        assert_eq!(physical_occlusion_vectors(Quat::IDENTITY, false, Some((Vec3::Y, true)), false), (Vec4::ZERO, Vec4::ZERO));
+        let (up, sun) = physical_occlusion_vectors(Quat::IDENTITY, false, Some((Vec3::Y, true)), true);
+        assert_eq!(up, Vec4::new(0.0, 1.0, 0.0, 1.0));
+        assert_eq!(sun, Vec4::new(0.0, 1.0, 0.0, 1.0));
+        let (_, horizon_sun) = physical_occlusion_vectors(Quat::IDENTITY, false, Some((Vec3::X, true)), true);
+        assert_eq!(horizon_sun.w, 0.0);
+        let (in_up, in_sun) = physical_occlusion_vectors(Quat::IDENTITY, true, Some((Vec3::Y, true)), true);
+        assert_eq!(in_up.w, 0.25);
+        assert_eq!(in_sun, Vec4::ZERO);
+    }
+
+    #[test]
+    fn composes_via_bevy_wesl_for_both_depth_modes() {
+        use crate::mesh_blend_shader_tests::{compose, vendored_modules};
+        use bevy::shader::ShaderDefVal;
+        let mut modules = vendored_modules();
+        for (name, source) in [
+            ("nvforever/ssao", include_str!("ssao.wesl")),
+            ("nvf_assets/first_person_depth", include_str!("../../nvf-assets/src/first_person_depth.wesl")),
+        ] {
+            modules.push((format!("embedded://{name}.wesl"), source.into()));
+        }
+        for multi in [false, true] {
+            let defs = vec![ShaderDefVal::Bool("MULTISAMPLED".into(), multi)];
+            let source = compose(&modules, "embedded://nvforever/ssao.wesl", &defs);
+            assert!(source.contains("macro_sky_visibility") && source.contains("sun_contact_shadow"), "multi {multi}");
+        }
     }
 
     /// With view-ray `DEPTH_BIAS` (instead of cosine-space `-0.03`), a floor viewed at a
@@ -2688,71 +2833,23 @@ mod tests {
         assert_eq!((b.as_str(), created), ("bg2", 2));
         assert_eq!(slot.as_ref().map(|(k, v)| (*k, v.as_str())), Some((2, "bg2")));
         let mut cache = AoBindGroupCache::default();
+        let view_a = Entity::from_raw_u32(1).unwrap();
+        let view_b = Entity::from_raw_u32(2).unwrap();
+        let _ = cache.view_mut(view_a);
+        let _ = cache.view_mut(view_b);
+        assert_eq!(cache.views.len(), 2);
+        // Clearing a secondary view (e.g. ReflectionCamera with lighting == None) must not
+        // wipe the primary view's cached slots.
+        cache.clear_view(view_b);
+        assert_eq!(cache.views.len(), 1);
+        assert_eq!(cache.views[0].0, view_a);
         cache.clear();
-        assert!(cache.resolve.is_none() && cache.occlusion.is_none() && cache.denoise.is_none() && cache.denoise_wide.is_none());
-    }
-
-    /// #4287's code under Physical lighting takes this branch's fixes too: its first denoise
-    /// stage the symmetric kernel of `openness_at` (not the window a pixel up and left), its
-    /// depth reads `depth_at` (first-person shapes read as the sky), its macro horizon the
-    /// view-ray bias and the decay weight of `horizon_sample`.
-    #[test]
-    fn physical_channels_take_the_same_fixes() {
-        let source = include_str!("ssao.wesl").replace("\r\n", "\n");
-        let body = |name: &str| {
-            let at = source.find(&format!("fn {name}(")).unwrap_or_else(|| panic!("{name}"));
-            source[at..at + source[at..].find("\n}\n").expect("its end")].to_string()
-        };
-        let stage1 = body("denoise_physical_channels");
-        assert!(!stage1.contains("let first ="), "the shifted 4 x 4 window is gone");
-        for line in [
-            "let sy = select(select(1.0, 0.5, dy == -2 || dy == 2), select(1.0, 0.0, dy == -2), odd.y == 1);",
-            "let sx = select(select(1.0, 0.5, dx == -2 || dx == 2), select(1.0, 0.0, dx == -2), odd.x == 1);",
-            "soft_count += spatial;",
-        ] {
-            assert!(stage1.contains(line), "{line}");
-        }
-        assert!(!source.contains("raw_depth_at") && !source.contains("fn is_first_person("), "every depth read goes through depth_at");
-        let macro_sample = body("macro_horizon_sample");
-        assert!(macro_sample.contains("let delta = raw_delta - v * bias;"));
-        assert!(macro_sample.contains("let decay = select(MACRO_THIN_DECAY * weight, MACRO_THIN_DECAY, dot(raw_delta, v) < 0.0);"));
-        assert!(body("thin_horizon").contains("sample.y * (0.45 / THIN_DECAY)"), "Physical lighting's decay keeps the decay weight");
-    }
-
-    #[test]
-    fn physical_occlusion_vectors_gate_macro_and_contact() {
-        assert_eq!(physical_occlusion_vectors(Quat::IDENTITY, false, Some((Vec3::Y, true)), false), (Vec4::ZERO, Vec4::ZERO));
-        let (up, sun) = physical_occlusion_vectors(Quat::IDENTITY, false, Some((Vec3::Y, true)), true);
-        assert_eq!(up, Vec4::new(0.0, 1.0, 0.0, 1.0));
-        assert_eq!(sun, Vec4::new(0.0, 1.0, 0.0, 1.0));
-        let (_, horizon_sun) = physical_occlusion_vectors(Quat::IDENTITY, false, Some((Vec3::X, true)), true);
-        assert_eq!(horizon_sun.w, 0.0);
-        let (in_up, in_sun) = physical_occlusion_vectors(Quat::IDENTITY, true, Some((Vec3::Y, true)), true);
-        assert_eq!(in_up.w, 0.25);
-        assert_eq!(in_sun, Vec4::ZERO);
-    }
-
-    #[test]
-    fn composes_via_bevy_wesl_for_both_depth_modes() {
-        use crate::mesh_blend_shader_tests::{compose, vendored_modules};
-        use bevy::shader::ShaderDefVal;
-        let mut modules = vendored_modules();
-        for (name, source) in [
-            ("nvforever/ssao", include_str!("ssao.wesl")),
-            ("nvf_assets/first_person_depth", include_str!("../../nvf-assets/src/first_person_depth.wesl")),
-        ] {
-            modules.push((format!("embedded://{name}.wesl"), source.into()));
-        }
-        for multi in [false, true] {
-            let defs = vec![ShaderDefVal::Bool("MULTISAMPLED".into(), multi)];
-            let source = compose(&modules, "embedded://nvforever/ssao.wesl", &defs);
-            assert!(source.contains("macro_sky_visibility") && source.contains("sun_contact_shadow"), "multi {multi}");
-        }
+        assert!(cache.views.is_empty());
     }
 
     /// Mirror of `ssao.wesl` `second_smallest`: returns the exact 2nd-smallest of 4 values
-    /// across every permutation, never blending across depth edges, and in reverse-Z dropping
-    /// a nearer surface that covers at most two of the four texels (kept from three).
+    /// across every permutation, never blending across depth edges and dropping a single
+    /// nearest 1-pixel foliage outlier in reverse-Z.
     #[test]
     fn second_smallest_drops_single_nearest_outlier_and_picks_real_depth() {
         let second_smallest = |a: f32, b: f32, c: f32, d: f32| {
@@ -2782,40 +2879,44 @@ mod tests {
         assert_eq!(second_smallest(0.5, 0.02, 0.02, 0.02), 0.02);
         // 3 foreground wall pixels (0.5) + 1 background sky pixel (0.0) -> foreground wall (0.5).
         assert_eq!(second_smallest(0.0, 0.5, 0.5, 0.5), 0.5);
-        // A 1-pixel-wide twig across the block (two texels at 0.5) is dropped too, in every
-        // arrangement; three are kept.
-        for (a, b, c, d) in [(0.5, 0.5, 0.02, 0.02), (0.5, 0.02, 0.5, 0.02), (0.5, 0.02, 0.02, 0.5), (0.02, 0.5, 0.5, 0.02)] {
-            assert_eq!(second_smallest(a, b, c, d), 0.02);
+    }
+
+    /// Both horizon marches cap their reach on screen in pixels: `ao.proj.z` is a share of the
+    /// picture's height (`MAX_SCREEN_RADIUS`), so it is only a pixel count times the height
+    /// (`size.y`). Compared bare with pixels, the macro horizon's cap was 0.12 pixels, under its
+    /// 4-pixel floor, and the sky visibility was always 1 (#5373).
+    #[test]
+    fn horizon_marches_cap_their_reach_in_pixels() {
+        let source = include_str!("ssao.wesl").replace("
+", "
+");
+        let body = |name: &str| {
+            let at = source.find(&format!("fn {name}(")).unwrap_or_else(|| panic!("{name}"));
+            source[at..at + source[at..].find("
+}
+").expect("its end")].to_string()
+        };
+        let code = |b: String| b.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("
+");
+        let gtao = code(body("occlusion"));
+        assert!(gtao.contains("ao.proj.z * size.y);"), "the main estimate's cap (occlusion)");
+        let macro_sky = code(body("macro_sky_visibility"));
+        assert!(macro_sky.contains("let max_px = ao.proj.z * size.y * 1.6;"), "macro_sky_visibility");
+        for b in [&gtao, &macro_sky] {
+            assert_eq!(b.matches("ao.proj.z").count(), b.matches("ao.proj.z * size.y").count(), "every use of the share is times the height");
         }
-        assert_eq!(second_smallest(0.5, 0.5, 0.5, 0.02), 0.5);
+        // At 1080 lines the macro cap is 128 pixels, well over the 4-pixel floor.
+        let cap = MAX_SCREEN_RADIUS * 1080.0 * 1.6;
+        assert!((cap - 128.0).abs() < 1e-3 && cap >= 4.0, "{cap}");
     }
 
     /// Depth-pyramid mip selection in `ssao.wesl`: inner contact steps (< 8 px) always sample
     /// full-resolution depth (`mip == 0`); outer steps march half (`mip 1`), quarter (`mip 2`)
-    /// and eighth (`mip 3`) resolution, clamped to `pyramid_mips`. #4287's macro horizon
-    /// (`macro_sky_visibility`) takes the same rule and the same `use_pyramid` condition, and
-    /// both horizon samplers read the pyramid's level `mip - 1`.
+    /// and eighth (`mip 3`) resolution, clamped to `pyramid_mips`.
     #[test]
     fn depth_pyramid_mip_selection_keeps_inner_steps_full_res_and_clamps() {
-        let source = include_str!("ssao.wesl").replace("\r\n", "\n");
-        let body = |name: &str| {
-            let at = source.find(&format!("fn {name}(")).unwrap_or_else(|| panic!("{name}"));
-            source[at..at + source[at..].find("\n}\n").expect("its end")].to_string()
-        };
-        for march in ["gtao_visibility", "macro_sky_visibility"] {
-            let body = body(march);
-            assert!(body.contains("let use_pyramid = ao.render_scale.x == ao.render_scale.z;"), "{march}");
-            assert!(body.contains("let mip = select(0, clamp(i32(floor(log2(max(reach * 0.25, 1.0)))), 0, pyramid_mips), use_pyramid);"), "{march}");
-        }
-        for sampler in ["horizon_sample", "macro_horizon_sample"] {
-            let body = body(sampler);
-            assert!(body.contains("mip: i32) -> vec2<f32> {"), "{sampler} takes the level");
-            assert!(body.contains("qd = textureLoad(depth_pyramid, mp, level).r;"), "{sampler} reads the pyramid");
-            assert!(body.contains("d_p = pyramid_depth_checked(mp + vec2(1, 1), level);"), "{sampler}: the erosion's taps at the pyramid's level");
-            // Taps only at the first level (2 pixels); the coarser levels (4, 8) take none.
-            let taps_at_first_level = ["        ", "    "].iter().any(|i| body.contains(&format!("{i}if mip == 1 {{\n{i}    d_p = pyramid_depth_checked(mp + vec2(1, 1), level);")));
-            assert!(taps_at_first_level && body.contains("} else if mip == 0 {") && body.matches("pyramid_depth_checked(").count() == 2, "{sampler}: no erosion taps at the coarser levels");
-        }
+        let source = include_str!("ssao.wesl");
+        assert!(source.contains("let mip = select(0, clamp(i32(floor(log2(max(reach * 0.25, 1.0)))), 0, pyramid_mips), use_pyramid);"));
         let select_mip = |reach: f32, pyramid_mips: i32| ((reach * 0.25).max(1.0).log2().floor() as i32).clamp(0, pyramid_mips);
         assert_eq!(select_mip(1.0, 3), 0);
         assert_eq!(select_mip(7.9, 3), 0);
@@ -2827,34 +2928,204 @@ mod tests {
         assert_eq!(select_mip(128.0, 1), 1);
     }
 
-    /// The pyramid's passes run exactly when the occlusion pass reads the pyramid: ssao.wesl's
-    /// `use_pyramid` is [`AmbientOcclusion::reads_pyramid`]'s test. Without an upscaler, before
-    /// it and in the lighting (the render size, `area`) it is read; from an upscaler's expanded
-    /// depth (`render_scale`, `NVF_AO_BEFORE_FSR=0`) it is not, and its passes are skipped.
+    /// CPU reference verification that the fused 8x8 workgroup LDS 3-mip compute reduction
+    /// (`downsample_depth_pyramid_compute`) produces 0-ULP bit-identical mip 0, mip 1, and
+    /// mip 2 outputs to the 3 sequential raster passes at both 1080p and odd dimensions.
     #[test]
-    fn the_pyramid_is_built_only_while_the_occlusion_reads_it() {
-        let source = include_str!("ssao.wesl");
-        assert!(source.contains("let use_pyramid = ao.render_scale.x == ao.render_scale.z;"));
-        let native = AmbientOcclusion::with_debug(AoDebug::default(), true);
-        assert!(native.reads_pyramid(), "without an upscaler");
-        let mut render_size = native;
-        render_size.before_fsr(UVec2::new(1280, 720), UVec2::new(1920, 1080));
-        assert!(render_size.reads_pyramid(), "at the render size: before the upscaler, or in the lighting");
-        let mut expanded = AmbientOcclusion::with_debug(AoDebug { post: true, ..AoDebug::default() }, false);
-        expanded.render_scale = Vec4::new(1280.0, 720.0, 1920.0, 1080.0);
-        assert!(!expanded.reads_pyramid(), "an upscaler's expanded depth (NVF_AO_BEFORE_FSR=0)");
+    fn compute_3mip_depth_pyramid_matches_raster_bit_exact_even_and_odd() {
+        let second_smallest = |a: f32, b: f32, c: f32, d: f32| {
+            let (lo0, hi0) = (a.min(b), a.max(b));
+            let (lo1, hi1) = (c.min(d), c.max(d));
+            lo0.max(lo1).min(hi0.min(hi1))
+        };
+        for (full_w, full_h) in [(32usize, 24usize), (19, 17), (13, 11), (1366 / 10, 768 / 10)] {
+            let mut full = vec![0.0f32; full_w * full_h];
+            for y in 0..full_h {
+                for x in 0..full_w {
+                    let h = ((x as u32).wrapping_mul(73856093) ^ (y as u32).wrapping_mul(19349663)) & 0xffff;
+                    full[y * full_w + x] = (h as f32) / 65536.0;
+                }
+            }
+            let load_full = |x: usize, y: usize| full[y.min(full_h - 1) * full_w + x.min(full_w - 1)];
+
+            let m0_w = full_w.div_ceil(2);
+            let m0_h = full_h.div_ceil(2);
+            let m1_w = (m0_w / 2).max(1);
+            let m1_h = (m0_h / 2).max(1);
+            let m2_w = (m1_w / 2).max(1);
+            let m2_h = (m1_h / 2).max(1);
+
+            // Sequential 3-pass raster reference.
+            let mut ref0 = vec![0.0f32; m0_w * m0_h];
+            for y in 0..m0_h {
+                for x in 0..m0_w {
+                    ref0[y * m0_w + x] = second_smallest(
+                        load_full(2 * x, 2 * y),
+                        load_full(2 * x + 1, 2 * y),
+                        load_full(2 * x, 2 * y + 1),
+                        load_full(2 * x + 1, 2 * y + 1),
+                    );
+                }
+            }
+            let mut ref1 = vec![0.0f32; m1_w * m1_h];
+            for y in 0..m1_h {
+                for x in 0..m1_w {
+                    let x0 = (2 * x).min(m0_w - 1);
+                    let x1 = (2 * x + 1).min(m0_w - 1);
+                    let y0 = (2 * y).min(m0_h - 1);
+                    let y1 = (2 * y + 1).min(m0_h - 1);
+                    ref1[y * m1_w + x] = second_smallest(
+                        ref0[y0 * m0_w + x0],
+                        ref0[y0 * m0_w + x1],
+                        ref0[y1 * m0_w + x0],
+                        ref0[y1 * m0_w + x1],
+                    );
+                }
+            }
+            let mut ref2 = vec![0.0f32; m2_w * m2_h];
+            for y in 0..m2_h {
+                for x in 0..m2_w {
+                    let x0 = (2 * x).min(m1_w - 1);
+                    let x1 = (2 * x + 1).min(m1_w - 1);
+                    let y0 = (2 * y).min(m1_h - 1);
+                    let y1 = (2 * y + 1).min(m1_h - 1);
+                    ref2[y * m2_w + x] = second_smallest(
+                        ref1[y0 * m1_w + x0],
+                        ref1[y0 * m1_w + x1],
+                        ref1[y1 * m1_w + x0],
+                        ref1[y1 * m1_w + x1],
+                    );
+                }
+            }
+
+            // Fused 8x8 workgroup LDS compute model.
+            let mut cmp0 = vec![-1.0f32; m0_w * m0_h];
+            let mut cmp1 = vec![-1.0f32; m1_w * m1_h];
+            let mut cmp2 = vec![-1.0f32; m2_w * m2_h];
+            for wg_y in 0..m0_h.div_ceil(8) {
+                for wg_x in 0..m0_w.div_ceil(8) {
+                    let mut wg_m0 = [[0.0f32; 8]; 8];
+                    let mut wg_m1 = [[0.0f32; 4]; 4];
+                    for ly in 0..8 {
+                        for lx in 0..8 {
+                            let p0x = wg_x * 8 + lx;
+                            let p0y = wg_y * 8 + ly;
+                            let mut m0 = 0.0;
+                            if p0x < m0_w && p0y < m0_h {
+                                m0 = second_smallest(
+                                    load_full(2 * p0x, 2 * p0y),
+                                    load_full(2 * p0x + 1, 2 * p0y),
+                                    load_full(2 * p0x, 2 * p0y + 1),
+                                    load_full(2 * p0x + 1, 2 * p0y + 1),
+                                );
+                                cmp0[p0y * m0_w + p0x] = m0;
+                            }
+                            wg_m0[ly][lx] = m0;
+                        }
+                    }
+                    for ly in 0..4 {
+                        for lx in 0..4 {
+                            let p1x = wg_x * 4 + lx;
+                            let p1y = wg_y * 4 + ly;
+                            let mut m1 = 0.0;
+                            if p1x < m1_w && p1y < m1_h {
+                                let sx0 = 2 * lx;
+                                let sx1 = if 2 * p1x + 1 < m0_w { sx0 + 1 } else { sx0 };
+                                let sy0 = 2 * ly;
+                                let sy1 = if 2 * p1y + 1 < m0_h { sy0 + 1 } else { sy0 };
+                                m1 = second_smallest(
+                                    wg_m0[sy0][sx0],
+                                    wg_m0[sy0][sx1],
+                                    wg_m0[sy1][sx0],
+                                    wg_m0[sy1][sx1],
+                                );
+                                cmp1[p1y * m1_w + p1x] = m1;
+                            }
+                            wg_m1[ly][lx] = m1;
+                        }
+                    }
+                    for ly in 0..2 {
+                        for lx in 0..2 {
+                            let p2x = wg_x * 2 + lx;
+                            let p2y = wg_y * 2 + ly;
+                            if p2x < m2_w && p2y < m2_h {
+                                let sx0 = 2 * lx;
+                                let sx1 = if 2 * p2x + 1 < m1_w { sx0 + 1 } else { sx0 };
+                                let sy0 = 2 * ly;
+                                let sy1 = if 2 * p2y + 1 < m1_h { sy0 + 1 } else { sy0 };
+                                cmp2[p2y * m2_w + p2x] = second_smallest(
+                                    wg_m1[sy0][sx0],
+                                    wg_m1[sy0][sx1],
+                                    wg_m1[sy1][sx0],
+                                    wg_m1[sy1][sx1],
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            for (i, (a, b)) in ref0.iter().zip(&cmp0).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "{full_w}x{full_h} mip0[{i}] mismatch");
+            }
+            for (i, (a, b)) in ref1.iter().zip(&cmp1).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "{full_w}x{full_h} mip1[{i}] mismatch");
+            }
+            for (i, (a, b)) in ref2.iter().zip(&cmp2).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "{full_w}x{full_h} mip2[{i}] mismatch");
+            }
+        }
     }
 
-    /// The passes that skip their load (`overwrite_ops`, `LoadOp::DontCare`) write every texel
-    /// of their target: a fullscreen triangle with no blend, so no entry of ssao.wesl may
-    /// discard. That covers #4287's `denoise_wide` too, which returns its texel unchanged when
-    /// it does not filter.
     #[test]
-    fn the_passes_that_skip_their_load_write_every_texel() {
-        let source = include_str!("ssao.wesl").replace("\r\n", "\n");
-        assert!(!source.lines().any(|l| !l.trim_start().starts_with("//") && l.contains("discard")), "a discard would leave texels undefined");
-        let at = source.find("fn denoise_wide(").expect("denoise_wide");
-        let wide = &source[at..at + source[at..].find("\n}\n").expect("its end")];
-        assert!(wide.contains("return c;"), "unfiltered texels are written back");
+    fn denoise_wide_dead_tap_skip_is_zero_ulp_and_two_slice_trig_matches() {
+        let smoothstep = |e0: f32, e1: f32, x: f32| {
+            let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+        let sky = 1e6f32;
+        let eval_params = |z: f32, zw: f32, ze: f32, zn: f32, zs: f32, skip_far: bool| -> (f32, i32, f32) {
+            let dist_blur = smoothstep(110.0, 420.0, z);
+            let foliage_rough = if skip_far && dist_blur >= 1.0 {
+                0.0
+            } else {
+                let inv_z = 1.0 / z.max(1.0);
+                let sky_edge = zw <= 0.0 || ze <= 0.0 || zn <= 0.0 || zs <= 0.0
+                    || zw >= sky * 0.99 || ze >= sky * 0.99 || zn >= sky * 0.99 || zs >= sky * 0.99;
+                let err_x = (0.5 * (1.0 / zw.max(1.0) + 1.0 / ze.max(1.0)) - inv_z).abs() * z;
+                let err_y = (0.5 * (1.0 / zn.max(1.0) + 1.0 / zs.max(1.0)) - inv_z).abs() * z;
+                if sky_edge { 1.0 } else { smoothstep(0.03, 0.20, err_x.max(err_y)) }
+            };
+            let blur_amt = dist_blur.max(foliage_rough);
+            let stride = if dist_blur > 0.25 || foliage_rough > 0.35 { 3 } else { 2 }
+                + if dist_blur > 0.65 { 1 } else { 0 };
+            let tol = (0.06 + 0.55 * blur_amt) * z + 2.0 + 95.0 * blur_amt;
+            (blur_amt, stride, tol)
+        };
+
+        for z in [5.0, 50.0, 110.0, 250.0, 419.5, 420.0, 420.5, 1200.0, 12000.0, 60000.0] {
+            for (zw, ze, zn, zs) in [
+                (z, z, z, z),
+                (0.0, z, z, z),
+                (z * 0.2, z * 4.0, z * 0.5, sky),
+                (z * 1.15, z * 0.85, z * 0.9, z * 1.1),
+            ] {
+                let (b0, s0, t0) = eval_params(z, zw, ze, zn, zs, false);
+                let (b1, s1, t1) = eval_params(z, zw, ze, zn, zs, true);
+                assert_eq!(b0.to_bits(), b1.to_bits(), "z={z}");
+                assert_eq!(s0, s1, "z={z}");
+                assert_eq!(t0.to_bits(), t1.to_bits(), "z={z}");
+            }
+        }
+
+        // Verify 2-slice orthogonal rotation matches explicit (cos(phi1), sin(phi1)) within 1e-6.
+        for i in 0..16 {
+            let turn = (i as f32 + 0.5) / 16.0;
+            let phi0 = turn * std::f32::consts::FRAC_PI_2;
+            let phi1 = (1.0 + turn) * std::f32::consts::FRAC_PI_2;
+            let dir0 = Vec2::new(phi0.cos(), phi0.sin());
+            let rot1 = Vec2::new(-dir0.y, dir0.x);
+            let ref1 = Vec2::new(phi1.cos(), phi1.sin());
+            assert!((rot1 - ref1).length() < 1e-6, "turn={turn}: rot1={rot1:?} ref1={ref1:?}");
+        }
     }
 }

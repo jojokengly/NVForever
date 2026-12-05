@@ -143,6 +143,20 @@ pub fn bindless_descriptor<B: AsBindGroup, E: AsBindGroup>() -> Option<BindlessD
     ))
 }
 
+/// Combines [`AsBindGroup::bindless_descriptor_for_device`] implementations from base `B` and
+/// extension `E` by merging their contents together.
+pub fn bindless_descriptor_for_device<B: AsBindGroup, E: AsBindGroup>(
+    render_device: &RenderDevice,
+) -> Option<BindlessDescriptor> {
+    let base_bindless_descriptor = B::bindless_descriptor_for_device(render_device)?;
+    let extended_bindless_descriptor = E::bindless_descriptor_for_device(render_device)?;
+
+    Some(combine_bindless_descriptors(
+        base_bindless_descriptor,
+        extended_bindless_descriptor,
+    ))
+}
+
 /// Combines two [`BindlessDescriptor`]s by merging their contents together
 pub fn combine_bindless_descriptors(
     base_bindless_descriptor: BindlessDescriptor,

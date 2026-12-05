@@ -522,6 +522,9 @@ fn apply_pbr_lighting(
             shadow = mix(shadows::nvf_shadow_floor(light_id), shadow, calculate_contact_shadow(in.world_position.xyz, in.frag_coord.xy, L, contact_shadow_steps));
         }
 
+        // Skip direct BRDF evaluation when shadow == 0.0 while keeping signed shadows
+        // (`shadow < 0.0`) and independent SSS / display-shadow hooks untouched.
+        lighting_input.nvf_skip_direct_brdf = shadow == 0.0;
         let light_contrib = lighting::point_light(light_id, &lighting_input, enable_diffuse, true);
         direct_light += light_contrib * shadow;
 
@@ -610,6 +613,9 @@ fn apply_pbr_lighting(
             shadow = mix(shadows::nvf_shadow_floor(light_id), shadow, calculate_contact_shadow(in.world_position.xyz, in.frag_coord.xy, L, contact_shadow_steps));
         }
 
+        // Skip direct BRDF evaluation when shadow == 0.0 while keeping signed shadows
+        // (`shadow < 0.0`) and independent SSS / display-shadow hooks untouched.
+        lighting_input.nvf_skip_direct_brdf = shadow == 0.0;
         let light_contrib = lighting::spot_light(light_id, &lighting_input, enable_diffuse);
         direct_light += light_contrib * shadow;
 
@@ -647,6 +653,11 @@ fn apply_pbr_lighting(
         // check if this light should be skipped, which occurs if this light does not intersect with the view
         // note point and spot lights aren't skippable, as the relevant lights are filtered in `assign_lights_to_clusters`
         let light = &view_bindings::lights.directional_lights[i];
+        // NVForever: skip the 1/1024 first-person ArmsShade directional light on !SHADE_LIGHT world pixels
+        // (SHADE_LIGHT first-person arms still sample its shadow map in nif_material.wesl `apply_shade_light`).
+        @if(!SHADE_LIGHT) if (((*light).flags & mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_NVF_ARMS_SHADE_BIT) != 0u) {
+            continue;
+        }
 
         // If we're lightmapped, disable diffuse contribution from the light if
         // requested, to avoid double-counting light.
@@ -718,6 +729,9 @@ fn apply_pbr_lighting(
             shadow *= calculate_contact_shadow(in.world_position.xyz, in.frag_coord.xy, L, contact_shadow_steps);
         }
 
+        // Skip direct BRDF evaluation when shadow == 0.0 while keeping `sun_visibility`
+        // and `sss` text-hook anchors verbatim (sun visibility only lowers `shadow`).
+        lighting_input.nvf_skip_direct_brdf = shadow == 0.0;
         var light_contrib = lighting::directional_light(i, &lighting_input, enable_diffuse);
 
         @if(DIRECTIONAL_LIGHT_SHADOW_MAP_DEBUG_CASCADES)
@@ -745,6 +759,7 @@ fn apply_pbr_lighting(
         transmitted_light += transmitted_light_contrib * transmitted_shadow;
 }
     }
+    lighting_input.nvf_skip_direct_brdf = false;
 
 @if(AREA_LIGHT_LUTS) {
     // Rect lights

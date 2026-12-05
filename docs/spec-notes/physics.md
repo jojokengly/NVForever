@@ -858,6 +858,33 @@ decides what the next query refresh costs.
   `PhysWorld::set_standalone_hit_volumes`, on by default. The startup log says which is
   in use (`actor hit volumes: standalone colliders` or `... attached to their bodies`).
   The `phys-refresh:` line ends with `hitvol_standalone=<0|1>`.
+- **What a query asks for decides what its refresh costs** (#4962, #5397). A `Filter`
+  that leaves every actor hit volume out (`no_actors`, or both `BIPED` and `DEAD_BIP`
+  excluded) is `Filter::skips_actor_volumes`; a query with it asks through
+  `PhysWorld::queries_no_hitvol`, which does not rebuild the broad and narrow phase for a
+  mark whose only cause is hit volumes. `PhysState::ray` and `ray_all` use it, so ground
+  probes and other actor-blind rays do not pay for actor poses written since the last
+  refresh. A filter that keeps actor volumes asks the full `queries()`, as before: the
+  may-hit test `queries_for_ray` also applies is a sweep of every actor's bounds per ray,
+  and sending all rays through it measured slower in `battle-25`.
+  `PhysState::add_npc` reads the drawn ground with the same vertical ray as before, but
+  before `add_character`: adding marks `DirtyBy::Bodies`, so the ray used to rebuild the
+  whole broad and narrow phase inside the add for a ground that leaves characters out.
+  [design: `engine/nvf-play/src/phys.rs`, `crates/fnv-phys/src/world.rs`; observed: test
+  `adding_an_actor_reads_the_drawn_ground_without_a_query_rebuild` counts the refreshes,
+  and the same ray after the add does rebuild the world.]
+- **Measured, and what it does not buy** [observed: profile builds, `battle-25`,
+  `battle-50`, `goodsprings-noon` and `strip-evening`, `tools/profile/campaign.py`, A B B A,
+  2026-12-04]: the change is timing-neutral on this machine. In both battles every refresh
+  also carried a transform or body mark, so `hitvol_only` was 0.000 a frame and no refresh
+  could be skipped (battle-50: 1.98 refreshes a frame, 2.0-2.5 ms in
+  `phys::refresh_detect`; battle-25: 1.20, most of it `by_player`). In `strip-evening` all
+  refreshes are hit-volume-only and `by_cast` (0.54-0.60 a frame), but they come from casts
+  that keep actor volumes (sight), not from the actor-blind ground probes, so the count
+  did not move (0.543/0.596 after against 0.589/0.595 before). In `goodsprings-noon` the
+  refresh is 0.16 ms a frame, with `dirty_transform` at 1.000 a frame from moved keyframed
+  collision. The real cost in battles is the number of full rebuilds the transform and body
+  marks demand (#5397's remaining part), not the rays.
 - **Measured** [observed: release builds, the same exe run with and without the switch,
   this project's towns route, settled frame means, attached then standalone, counterbalanced
   order, 2026-11-03]: 23.81 → 22.56 ms (−1.25), 23.69 → 20.95 ms (−2.74) and
@@ -1429,12 +1456,13 @@ it adds:
 
 | Value | Used | Status |
 |---|---|---|
-| walk speed | 86.8 units/s (`MoveSpeeds::OBSERVED`) | [observed: §6.3, a level-1 character, Speed Mult 100; the formula (encumbrance, sneaking, weapon out) is unknown; `fMoveBaseSpeed` is 77] |
+| walk speed | 86.8 units/s (`MoveSpeeds::OBSERVED`), with nothing out | [observed: §6.3, a level-1 character, Speed Mult 100; the formula (encumbrance, sneaking) is unknown; a weapon out: the row below the backwards one; `fMoveBaseSpeed` is 77] |
 | run speed | 344 units/s | [observed: §6.3; `fMoveBaseSpeed × fMoveRunMult` would be 308] |
 | run by default, Shift walks | | [observed: Always Run is on in the owner's game and the Run control is bound to left Shift, §6.3] |
 | Caps Lock toggles Always Run (then Shift runs), Ctrl toggles sneaking, Q toggles Auto Move | since 2026-10-09 | [observed: the owner's control map binds Always Run, Crouch/Sneak and Auto Move to these keys; sneaking toggles (mv_values); that Shift runs with Always Run off and that Forward/Back end Auto Move is hypothesis] (docs/design/layer4-play.md §6, input audit) |
 | sneaking speed | 197.7/344 of the speed otherwise | [observed running forward, mv_values §6.3; walking and other directions hypothesis]; the capsule and the eye stay as standing (see capsule height) |
-| backwards at 0.79 of the forward speed (`BACK_SPEED_FRACTION`); sideways and diagonals at the forward speed, diagonals not faster | | [observed: backwards 272.8 against 344, §6.3; sideways and diagonals hypothesis] |
+| backwards at 0.79 of the forward speed with nothing out (`BACK_SPEED_FRACTION`); sideways at 0.72 of the forward speed with nothing out, whatever is out (`SIDE_SPEED_FRACTION`); a diagonal between the two by how much of each it is (`direction_speed_share`), never faster | since #5027 | [observed: backwards 272.8 against 344, sideways walking 61.2 against 85.0, §6.3; running sideways and diagonals hypothesis] |
+| a weapon out, the fists too: forward at 1 / `fMoveNoWeaponMult` (1.1), and × (1 − `fMove2HBigPenalty`) more for a two-handed weapon, walking and running; back at the stance's own share of that (`weapon_back_share`; running back 0.91, `WEAPON_BACK_RUN_SHARE`); a limping walk at the speed with nothing out (`WeaponPace`, `combat.rs` `weapon_pace`) | since #5027 | [observed fit: §6.3, the 9mm Pistol, the Varmint Rifle and the fists; hypothesis: the other weapon types, running back, sneaking with a weapon out; design: the two-handed walk penalty and the limping walk, docs/owner-review.md] |
 | eye height above the feet | 112 units | [hypothesis: placeholder for a standing human at about 70 units per metre] |
 | the player reference's z rotation is its compass heading in radians | written to the simulation each frame | [hypothesis: door teleport markers' rotations are read the same way] |
 | physics (and the game clock) stop in menus | | [hypothesis: not captured for the container menu] |
@@ -1683,9 +1711,29 @@ boxes were closed; the job now closes them. Readings [hypothesis]: a weapon out 
 scale the unarmed speed by one factor. With the pistol or fists out, walking back is faster
 than walking forward, as their back clips' root speeds are (87.3 against 81.2 and 77.5), and
 a crippled leg walks faster than the pistol's own walk. Sideways is about 0.72 of forward
-with nothing out. So the speed may follow each weapon's clips. `nvf-play` moves at 86.8 and
-344 whatever is out (running at 0.9 of that with a two-handed weapon,
-`combat.rs` `run_pace`), and sideways at the forward speed.
+with nothing out. So the speed may follow each weapon's clips.
+
+The fit (#5027) [observed fit]: forward speed does not follow the clips (the fists walk
+faster than the pistol though their clip is slower). Anything out, the fists too, divides
+the speed with nothing out by `fMoveNoWeaponMult` (1.1 [documented: GECK wiki Movement
+Settings]), and a two-handed weapon takes `fMove2HBigPenalty` (0.1) more off. On the
+original's 85.0 and 340.1 that gives runs of 309.2 (the pistol's 309.1, the fists' 308.5)
+and 278.3 (the rifle's 278.3), the crippled pistol run 309.2 × 0.85 = 262.8 (262.9), and
+walks of 77.3 (the pistol's 76.8, the fists' 79.5, blocking 78.2) and 69.5 (the rifle's
+72.4). The back/forward ratio does follow the clips: the pistol 1.075 against its clips'
+87.3 / 81.2 = 1.075, the fists 1.147 against 87.4 / 77.5 = 1.128, nothing out 0.792
+against 67.5 / 85.3 = 0.791; the rifle, with no walking-back clip of its own, 1.077.
+Sideways stays near 62 whatever is out, 0.72 of the walk with nothing out. The crippled
+walk (86.6) fits none of these.
+
+`nvf-play` moves by this fit since #5027 (`player.rs` `WeaponPace`, `weapon_back_share`,
+`direction_speed_share`; `combat.rs` `weapon_pace`), on its own speeds with nothing out
+(86.8 and 344): with the pistol out 78.9 walking, 312.7 running, 84.9 walking back and 62.5
+walking sideways. A limping walk keeps the speed with nothing out (73.8, with the leg's
+0.85) [design: the fit does not cover it]. Running back with a weapon out takes the running
+clips' ratio, 321.9 / 353.8 = 0.91 [hypothesis]. Not measured, and open in observer check
+5027-weapon-out-speeds: running back or sideways with a weapon out, diagonals, the other
+weapon types, sneaking with a weapon out, and a crippled leg with nothing out.
 
 Movement scenarios designed from this (`L4.phys.walk.*`, inputs
 `parity-lab/inputs/layer4/move_*.walk.json`, job `mv_traces`, golden builder

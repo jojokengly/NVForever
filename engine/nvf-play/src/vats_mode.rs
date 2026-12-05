@@ -77,7 +77,7 @@ use crate::bindings::{Control, ControlInput};
 use crate::combat::{ActorFire, Combat, WeaponAnim};
 use crate::control::{ControlLocks, Crosshair, PlayerControl};
 use crate::hitvol::{ActorParts, WEAPON_PART};
-use crate::interface::{bc_supported, face as font_face, plain_font, set_line, Face};
+use crate::interface::{bc_supported, plain_font, set_line, Face};
 use bevy::image::CompressedImageFormatSupport;
 use nvf_assets::GameData;
 use crate::phys::PhysState;
@@ -450,10 +450,10 @@ pub struct VatsMode {
     blow_lands: bool,
     /// The helper in the world, if one came (§18.2).
     helper: Option<ActiveHelper>,
-    /// The player's kills when the marks began to be fired, and the same once the mode
-    /// ended after firing, for Grim Reaper's Sprint (§18.3).
+    /// The player's kills when the marks began to be fired.
     kills_at_fire: Option<f64>,
-    reward_due: Option<f64>,
+    /// A firing exit, possibly recorded by read_keys before update runs.
+    firing_exit: Option<FiringExit>,
     /// The AP regeneration factor last applied (Nerves of Steel, §18.4), for the log.
     regen_mult: Option<f64>,
     /// SOUN FormIDs by Editor ID, found on first use.
@@ -1447,6 +1447,7 @@ fn update(
 ) {
     let ClassicIn { style, slowdown, kill_cam } = settings;
     let v = &mut *vats;
+    let was_firing = v.phase == Phase::Firing;
     v.now = real.elapsed_secs_f64();
     v.player_rate = kill_cam.as_deref().and_then(|k| k.player_scale()).unwrap_or(1.0);
     v.shot = None;
@@ -1668,10 +1669,12 @@ fn update(
         }
     }
     tick_helper(v, time.delta_secs(), script.as_deref_mut(), &mut sim, &phys, &mut sounds);
-    if let Some(before) = v.reward_due.take() {
+    let exit = v.firing_exit.take();
+    if let Some(before) = exit.as_ref().and_then(|exit| exit.kill_baseline) {
         kill_reward(v, before, script.as_deref_mut(), &mut sim);
     }
     tell_scripts(v, script.as_deref_mut(), &player, combat.rules.vats_classic.player_damage_mult);
+    tell_itr_playback(v, was_firing, exit, script.as_deref_mut(), &mut sim);
 }
 
 /// Spent AP comes back outside the mode (§7.2), faster with the Action Point Regen perks
@@ -1787,13 +1790,17 @@ fn try_enter(v: &mut VatsMode, combat: &Combat, mut script: Option<&mut ScriptSt
     sounds.looping(v, true);
 }
 
+struct FiringExit {
+    kill_baseline: Option<f64>,
+}
+
 /// Leave the mode (§2): marks dropped, reservations freed, the look fading out.
 fn end(v: &mut VatsMode, why: &str, sounds: &mut Sounds) {
     let was = v.phase;
     v.phase = Phase::Off;
     v.put_away = std::mem::take(&mut v.drew_weapon) && v.fired == 0;
     if was == Phase::Firing {
-        v.reward_due = v.kills_at_fire.take();
+        v.firing_exit = Some(FiringExit { kill_baseline: v.kills_at_fire.take() });
     }
     v.run = None;
     v.shot = None;
@@ -3158,6 +3165,27 @@ fn kill_reward(v: &mut VatsMode, before: f64, script: Option<&mut ScriptState>, 
     }
 }
 
+fn tell_itr_playback(v: &VatsMode, was_firing: bool, exit: Option<FiringExit>, script: Option<&mut ScriptState>, sim: &mut SimState) {
+    let firing = v.phase == Phase::Firing;
+    let edge = match exit {
+        Some(_) => fnv_game::vats::itr_playback_event(true, false),
+        None => fnv_game::vats::itr_playback_event(was_firing, firing).filter(|_| firing),
+    };
+    let Some((key, event)) = edge else { return };
+    let Some(rt) = script.and_then(|s| s.rt.as_mut()).filter(|rt| rt.game.handled(key)) else { return };
+    let arg = if let Some(exit) = exit {
+        let kills = exit.kill_baseline.map_or(0.0, |before| (rt.game.player_kill_count() - before).max(0.0).trunc());
+        fnv_script::vm::XVal::Num(kills)
+    } else {
+        fnv_script::vm::XVal::Ref(v.queue.marks().first().map_or(0, |mark| mark.target.0))
+    };
+    with_world(rt, sim, |rt| rt.game.dispatch_event(event, vec![arg], None));
+}
+
+#[cfg(test)]
+#[path = "vats_mode/itr_playback_tests.rs"]
+mod itr_playback_tests;
+
 /// GetVATSMode and GetVATSValue's view of the mode (§12).
 fn tell_scripts(v: &VatsMode, script: Option<&mut ScriptState>, player: &Player, damage_mult: f32) {
     let Some(rt) = script.and_then(|s| s.rt.as_mut()) else { return };
@@ -3281,7 +3309,7 @@ fn draw_labels(
     data: Option<Res<GameData>>,
     mut images: ResMut<Assets<Image>>,
     formats: Option<Res<CompressedImageFormatSupport>>,
-    mut face_: Local<Option<Face>>,
+    mut face_: Local<crate::interface::Kept<Face>>,
     mut labels: Query<(Entity, &mut MarkLabel, &mut Node, &mut Visibility)>,
 ) {
     // The HUD's lengths at the UI scale (`crate::interface::hud_units`, #1631): the
@@ -3293,6 +3321,8 @@ fn draw_labels(
     let tall = LABEL_HEIGHT / 960.0 * height * scale;
     let camera = cameras.single().ok();
     let spots = vats.drawn();
+    // New letters (`crate::vector_font::screen_face`): every label drawn again.
+    let stale = face_.stale();
     for (e, mut label, mut node, mut vis) in &mut labels {
         let spot = spots.get(label.i);
         let at = spot.zip(camera).and_then(|((p, _), (cam, t))| cam.world_to_viewport(t, space::to_bevy(*p)).ok());
@@ -3304,8 +3334,8 @@ fn draw_labels(
         node.left = Val::Px(at.x + size * 0.75);
         node.top = Val::Px(at.y - tall / 2.0);
         let text = chance_text(*chance);
-        if label.shown != text {
-            let f = face_.get_or_insert_with(|| font_face(LABEL_FONT, plain_font(36.0, 15.0), data.as_deref(), &mut images, bc_supported(formats.as_deref())));
+        if label.shown != text || stale {
+            let f = face_.get_or_make(|| crate::interface::screen_face(LABEL_FONT, plain_font(36.0, 15.0), data.as_deref(), &mut images, bc_supported(formats.as_deref())));
             commands.entity(e).despawn_related::<Children>().with_children(|p| {
                 if let Some(line) = f.font.lines(&text, None).into_iter().next() {
                     set_line(p, f, &line, 0.0, LABEL_BASE, LABEL_COLOUR);
@@ -3406,7 +3436,7 @@ fn draw_previews(
     data: Option<Res<GameData>>,
     mut images: ResMut<Assets<Image>>,
     formats: Option<Res<CompressedImageFormatSupport>>,
-    mut face_: Local<Option<Face>>,
+    mut face_: Local<crate::interface::Kept<Face>>,
     mut text: Local<String>,
     mut placed: Local<Vec<[f32; 4]>>,
     mut labels: Query<(Entity, &mut PreviewLabel, &mut Node, &mut Visibility)>,
@@ -3417,6 +3447,8 @@ fn draw_previews(
     // The parts' labels and bars are the game's menu file's while it draws them
     // (`crate::tiles::vats_menu`, vats-classic.md §11); the header stays this drawing's.
     let from_file = tiles.is_some_and(|t| t.drawn);
+    // New letters (`crate::vector_font::screen_face`): every label drawn again.
+    let stale = face_.stale();
     // Each bar's place and share this frame: left, top, width, share.
     let mut bar_at: [Option<[f32; 4]>; MAX_PREVIEW] = [None; MAX_PREVIEW];
     // The HUD's lengths at the UI scale (`crate::interface::hud_units`, #1631): the
@@ -3449,8 +3481,8 @@ fn draw_previews(
             use std::fmt::Write;
             let _ = write!(text, " x{}", p.queued);
         }
-        if label.shown != *text {
-            let f = face_.get_or_insert_with(|| font_face(LABEL_FONT, plain_font(36.0, 15.0), data.as_deref(), &mut images, bc_supported(formats.as_deref())));
+        if label.shown != *text || stale {
+            let f = face_.get_or_make(|| crate::interface::screen_face(LABEL_FONT, plain_font(36.0, 15.0), data.as_deref(), &mut images, bc_supported(formats.as_deref())));
             let colour = if p.under { PREVIEW_UNDER_COLOUR } else { LABEL_COLOUR };
             let line = f.font.lines(&text, None).into_iter().next();
             label.width = line.as_ref().map_or(0.0, |l| l.width);
@@ -3485,8 +3517,8 @@ fn draw_previews(
             *vis = want;
         }
         let Some(ref name) = head else { continue };
-        if h.shown != *name {
-            let f = face_.get_or_insert_with(|| font_face(LABEL_FONT, plain_font(36.0, 15.0), data.as_deref(), &mut images, bc_supported(formats.as_deref())));
+        if h.shown != *name || stale {
+            let f = face_.get_or_make(|| crate::interface::screen_face(LABEL_FONT, plain_font(36.0, 15.0), data.as_deref(), &mut images, bc_supported(formats.as_deref())));
             let line = f.font.lines(name, None).into_iter().next();
             h.width = line.as_ref().map_or(0.0, |l| l.width);
             commands.entity(e).despawn_related::<Children>().with_children(|c| {

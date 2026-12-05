@@ -223,14 +223,24 @@ Android pixels, performance, save/Doc exit or loading-cure result is inferred.
 ## Mobile performance
 
 **Mobile > Mobile performance** offers
-Battery (30 FPS, 50% world resolution), Balanced
-(60 FPS, 67%) and Quality (60 FPS, native). The frame limit and world resolution
-can also be selected separately. Smaller world resolutions require FSR support;
-unsupported choices explain why they are unavailable. Menus stay at display resolution.
+Battery (30 FPS, 50% world resolution, Fast shadow filtering),
+Balanced (60 FPS, 67%, Smooth shadow filtering), and
+Quality (60 FPS, native, Smooth shadow filtering). The frame limit and world
+resolution can also be selected separately. Smaller world resolutions require FSR support.
+Unsupported choices explain why they are unavailable. Menus stay at display resolution.
+Battery (30 FPS, 33% with SGSR 2 Ultra Performance), Balanced (30 FPS, 50% with SGSR 2 Performance) and
+Quality (60 FPS, native at 100%). The frame limit and world resolution can also be selected
+separately. The world-resolution choices are Native (100%) and SGSR 2 at 67%, 59%,
+50%, or 33%. Reduced scales require SGSR 2 support. Menus stay at display resolution.
+Existing Battery or Balanced settings saved with FSR 3.1 keep their renderer,
+quality and frame limit. Saved or manually selected FSR 3.1 appears as Custom in
+both mobile lists. Choosing Battery or Balanced again requests SGSR 2 when supported.
 
-Automatic thermal adjustment starts off. When enabled, warming temporarily limits
-frames to 45 or 30 FPS and may lower an already-selected FSR resolution. Native
-rendering stays native. The status row shows the effective limit and world resolution.
+Automatic thermal adjustment starts off. When enabled, Warm limits frames to at most
+45 FPS and SGSR 2 or FSR to 59%. Hot limits frames to at most 30 FPS and SGSR 2 or
+FSR to 50%. Lower caps and render scales stay in effect, including 33%. Native and
+DLSS keep their chosen rendering mode. The status row shows the effective limit
+and world resolution.
 Settings recover gradually after sustained cooling; your latest choices remain saved.
 Unavailable thermal feedback uses manual settings. Performance varies by phone and scene.
 

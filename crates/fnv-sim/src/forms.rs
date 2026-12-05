@@ -74,6 +74,11 @@ pub struct Item {
     /// playtest list 7, item 7].
     #[serde(skip)]
     pub money: Option<i32>,
+    /// An ingestible with Auto-Calculate on: what it is worth, its effect count, in place of
+    /// `value` (the record's Potion Value, 0 on those) [documented: GECK wiki Ingestible;
+    /// #5461]. [`Item::worth`] gives it first.
+    #[serde(skip)]
+    pub auto_worth: Option<i32>,
     pub weight: Option<f32>,
     /// ARMO BMDT biped flags: the body slots the item occupies when worn.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -227,10 +232,10 @@ impl Item {
     /// and non-playable biped items (armour) not in the player's either, while
     /// non-playable weapons and ammo are [documented: GECK wiki "Unplayable Items"]. Other
     /// kinds never carry the flag in the records; set on one, it hides it everywhere.
-    /// What the item is worth in caps: its Value, or a note's or coin's
-    /// [`Item::money`].
+    /// What the item is worth in caps: an auto-calculated ingestible's
+    /// [`Item::auto_worth`], its Value, or a note's or coin's [`Item::money`].
     pub fn worth(&self) -> Option<i32> {
-        self.value.or(self.money)
+        self.auto_worth.or(self.value).or(self.money)
     }
 
     pub fn listed(&self, players: bool) -> bool {
@@ -384,6 +389,11 @@ pub(crate) fn ser_sig<S: serde::Serializer>(sig: &[u8; 4], s: S) -> Result<S::Ok
 /// Other record types the simulation reads: globals, game settings and encounter zones.
 pub const OTHER_SIGS: &[&[u8; 4]] = &[b"GLOB", b"GMST", b"ECZN"];
 
+/// Statics (STAT): only their editor ids are kept, in [`FormStore::edids`], so code can find
+/// a base-game static by name in the load order instead of by a FormID. Only the EDID
+/// subrecord is read (not the whole record), so the start pays little for it.
+const NAMED_SIGS: &[&[u8; 4]] = &[b"STAT"];
+
 /// An encounter zone (ECZN DATA) [documented: xEdit wbDefinitionsFNV.pas ECZN; GECK wiki
 /// GetZoneFlag bits]: docs/spec-notes/encounter-zones.md §1.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
@@ -407,7 +417,7 @@ pub const BASE_SIGS: &[&[u8; 4]] = &[
 pub struct FormStore {
     pub bases: BTreeMap<FormId, BaseForm>,
     /// Signature of the winning record of every global FormID.
-    pub sigs: HashMap<FormId, [u8; 4]>,
+    pub sigs: crate::form::FormMap<[u8; 4]>,
     /// Lower-case Editor ID -> FormID, for the base forms and globals.
     pub edids: HashMap<String, FormId>,
     /// GLOB values as authored.
@@ -425,6 +435,7 @@ impl FormStore {
     pub fn build(lo: &LoadOrder, schema: &Schema) -> FormStore {
         let mut store = FormStore::default();
         let mut wanted: Vec<(FormId, usize, &Record)> = Vec::new();
+        let mut named: Vec<(FormId, &Record)> = Vec::new();
         for (&g, defs) in &lo.index {
             let Some(d) = defs.last() else { continue };
             let r = lo.records[d.plugin as usize][d.ordinal as usize];
@@ -436,11 +447,20 @@ impl FormStore {
                 continue;
             }
             store.sigs.insert(FormId(g), r.header.sig);
-            if BASE_SIGS.contains(&&r.header.sig) || OTHER_SIGS.contains(&&r.header.sig) {
+            if NAMED_SIGS.contains(&&r.header.sig) {
+                named.push((FormId(g), r));
+            } else if BASE_SIGS.contains(&&r.header.sig) || OTHER_SIGS.contains(&&r.header.sig) {
                 wanted.push((FormId(g), d.plugin as usize, r));
             }
         }
         wanted.sort_by_key(|w| w.0);
+        named.sort_by_key(|w| w.0);
+        let names: Vec<(FormId, Option<String>)> = named.par_iter().map(|&(id, r)| (id, record_edid(r))).collect();
+        for (id, e) in names {
+            if let Some(e) = e {
+                store.edids.insert(e.to_ascii_lowercase(), id);
+            }
+        }
         let loaded: Vec<(FormId, Loaded, Issues)> = wanted
             .par_iter()
             .map(|&(id, pi, r)| {
@@ -642,6 +662,18 @@ enum Loaded {
     Skip,
 }
 
+/// A record's editor id, read from its EDID subrecord alone.
+fn record_edid(r: &Record) -> Option<String> {
+    let mut edid = None;
+    // A record that does not parse has none; `FormStore::build` reports the base forms it cannot read.
+    let _ = r.visit_subrecords(|sig, data| {
+        if sig == b"EDID" && edid.is_none() {
+            edid = Some(fnv_util::text::decode_z(data));
+        }
+    });
+    edid
+}
+
 fn load_one(lo: &LoadOrder, schema: &Schema, id: FormId, pi: usize, r: &Record, issues: &mut Issues) -> Loaded {
     let sig = r.header.sig;
     let sig_s = String::from_utf8_lossy(&sig).into_owned();
@@ -664,6 +696,7 @@ fn load_one(lo: &LoadOrder, schema: &Schema, id: FormId, pi: usize, r: &Record, 
                         kind,
                         value: None,
                         money: None,
+                        auto_worth: None,
                         weight: None,
                         slots: None,
                         projectile: None,
@@ -845,6 +878,23 @@ fn kind_has_value_weight(kind: ItemKind) -> bool {
     !matches!(kind, ItemKind::Note | ItemKind::CasinoChip | ItemKind::CaravanMoney | ItemKind::CaravanCard)
 }
 
+/// The `ENIT` flag the editor's Auto-Calculate box leaves clear (xEdit names bit 0 "No
+/// Auto-Calc (Unused)") [documented: xEdit ALCH; observed: FalloutNV.esm, every ALCH with a
+/// price has it set, the nine without it have value 0, #5461].
+const AID_NO_AUTO_CALC: &str = "No Auto-Calc (Unused)";
+
+/// What an ingestible with Auto-Calculate on (the "No Auto-Calc" flag clear) is worth: the
+/// number of its effects, in place of its Potion Value (docs/spec-notes/aid-items.md §1)
+/// [documented: GECK wiki Ingestible, "the cost will be equal to the number of effects the
+/// Ingestible has, instead of the Potion Value field"]. `None` for one priced by its Potion
+/// Value. Sunset Sarsaparilla is one; what the original shows for it is observer check
+/// 5461-auto-calculated-aid-value.
+fn aid_auto_worth(d: &[Decoded]) -> Option<i32> {
+    let enit = first(d, b"ENIT")?;
+    let auto = enit.get("flags").is_some_and(|f| !has_flag(f, AID_NO_AUTO_CALC));
+    auto.then(|| d.iter().filter(|x| &x.sig == b"EFID").count() as i32)
+}
+
 fn item(kind: ItemKind, d: &[Decoded]) -> Option<Item> {
     let data = first(d, b"DATA");
     let (value, weight) = match kind {
@@ -936,6 +986,10 @@ fn item(kind: ItemKind, d: &[Decoded]) -> Option<Item> {
         value: value.map(|v| v as i32),
         money: match kind {
             ItemKind::CaravanMoney => data.and_then(Value::as_i64).map(|v| v as i32),
+            _ => None,
+        },
+        auto_worth: match kind {
+            ItemKind::Aid => aid_auto_worth(d),
             _ => None,
         },
         weight: weight.map(|w| w as f32).filter(|w| w.is_finite()),
@@ -1183,6 +1237,35 @@ fn leveled(lo: &LoadOrder, pi: usize, id: FormId, d: &[Decoded], issues: &mut Is
         }
     }
     out
+}
+
+#[cfg(test)]
+mod aid_value_tests {
+    use super::*;
+    use fnv_esm::decode::SubStatus;
+    use serde_json::json;
+
+    fn sub(sig: &[u8; 4], value: Value) -> Decoded {
+        Decoded { sig: *sig, status: SubStatus::Ok, value: Some(value) }
+    }
+
+    fn enit(value: i64, set: &[&str]) -> Decoded {
+        sub(b"ENIT", json!({ "value": value, "flags": { "value": 0, "set": set } }))
+    }
+
+    #[test]
+    fn an_auto_calculated_ingestible_is_worth_its_effect_count() {
+        // Sunset Sarsaparilla's shape: value 0, "No Auto-Calc" clear, three effects (#5461).
+        let effects = || ["0x000F04AB", "0x0000014E", "0x00162BCB"].map(|e| sub(b"EFID", json!(e)));
+        let with = |first: Decoded| std::iter::once(first).chain(effects()).collect::<Vec<Decoded>>();
+        let auto = item(ItemKind::Aid, &with(enit(0, &[]))).unwrap();
+        assert_eq!((auto.value, auto.auto_worth, auto.worth()), (Some(0), Some(3), Some(3)), "the record's value is kept as it is");
+        // A priced one (a Stimpak's shape): the Potion Value, whatever its effects.
+        let priced = item(ItemKind::Aid, &with(enit(75, &[AID_NO_AUTO_CALC, "Medicine"]))).unwrap();
+        assert_eq!((priced.value, priced.auto_worth, priced.worth()), (Some(75), None, Some(75)));
+        // No ENIT: nothing auto-calculated.
+        assert_eq!(aid_auto_worth(&effects()), None);
+    }
 }
 
 #[cfg(test)]

@@ -99,6 +99,8 @@ use std::time::Instant;
 /// How dialogue voice behaves; insert before the play plugins to change the defaults.
 #[derive(Resource, Clone, Copy, Debug)]
 pub struct VoiceSettings {
+    /// Set only by the pilot's silent-voice option. Keep audio off while it is active.
+    pub fast_silent: bool,
     /// Play the sounds (`--no-voice` turns it off; line lengths stay).
     pub play: bool,
     /// Linear volume, 1 = as recorded.
@@ -111,7 +113,7 @@ pub struct VoiceSettings {
 
 impl Default for VoiceSettings {
     fn default() -> Self {
-        VoiceSettings { play: true, volume: 1.0, lengths: std::env::var("NVF_PLAY_VOICE_LENGTHS").map_or(true, |v| v != "0"), reverb: true }
+        VoiceSettings { play: true, volume: 1.0, lengths: std::env::var("NVF_PLAY_VOICE_LENGTHS").map_or(true, |v| v != "0"), reverb: true, fast_silent: false }
     }
 }
 
@@ -597,7 +599,10 @@ fn play(
     // moves on by the time held, and both go on together.
     for (speaker, p) in st.playing.iter_mut() {
         // The companion wheel's reply goes on behind it (`fnv_game::companion_wheel`).
-        let hold = if g.line_goes_on_in_menu(*speaker) { paused.0 } else { line_held(p.conversation, paused.0, g.in_menu(), g.menu.is_some()) };
+        // A co-op game where another player is in play: the scripts tick under this player's
+        // menu (`script.rs`), so the lines go on with them.
+        let pause = paused.0 && !g.world_runs_in_menu;
+        let hold = if g.line_goes_on_in_menu(*speaker) { pause } else { line_held(p.conversation, pause, g.time_held(), g.menu.is_some()) };
         if hold {
             p.ends_at += time.delta_secs_f64();
             p.held_secs += time.delta_secs_f64();
@@ -830,7 +835,10 @@ impl Plugin for VoicePlugin {
                 note: "On: lines are spoken. Off: they are silent from the next line on, and still last as long as their sound.",
                 switches: "--no-voice",
                 get: |w| w.resource::<VoiceSettings>().play,
-                set: |w, on| w.resource_mut::<VoiceSettings>().play = on,
+                set: |w, on| {
+                    let mut settings = w.resource_mut::<VoiceSettings>();
+                    settings.play = on && !settings.fast_silent;
+                },
                 slider: None,
             },
         );

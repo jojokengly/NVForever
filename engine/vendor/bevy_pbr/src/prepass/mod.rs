@@ -17,6 +17,7 @@ use bevy_camera::{Camera, Camera3d, MainPassResolutionOverride};
 use bevy_core_pipeline::{core_3d::CORE_3D_DEPTH_FORMAT, deferred::*, prepass::*};
 use bevy_ecs::{
     prelude::*,
+    query::ROQueryItem,
     system::{
         lifetimeless::{Read, SRes},
         SystemParam, SystemParamItem, SystemState,
@@ -273,6 +274,8 @@ pub fn update_mesh_previous_global_transforms(
 pub struct PrepassPipeline {
     pub view_layout_motion_vectors: BindGroupLayoutDescriptor,
     pub view_layout_no_motion_vectors: BindGroupLayoutDescriptor,
+    view_layout_motion_vectors_resolved: BindGroupLayout,
+    view_layout_no_motion_vectors_resolved: BindGroupLayout,
     pub mesh_layouts: MeshLayouts,
     pub empty_layout: BindGroupLayoutDescriptor,
     pub default_prepass_shader: Handle<Shader>,
@@ -297,6 +300,7 @@ pub fn init_prepass_pipeline(
     mut commands: Commands,
     render_device: Res<RenderDevice>,
     render_adapter: Res<RenderAdapter>,
+    pipeline_cache: Res<PipelineCache>,
     mesh_pipeline: Res<MeshPipeline>,
     material_pipeline: Res<MaterialPipeline>,
     asset_server: Res<AssetServer>,
@@ -352,12 +356,19 @@ pub fn init_prepass_pipeline(
         ),
     );
 
+    let view_layout_motion_vectors_resolved =
+        pipeline_cache.get_bind_group_layout(&view_layout_motion_vectors);
+    let view_layout_no_motion_vectors_resolved =
+        pipeline_cache.get_bind_group_layout(&view_layout_no_motion_vectors);
+
     let depth_clip_control_supported = render_device
         .features()
         .contains(WgpuFeatures::DEPTH_CLIP_CONTROL);
     commands.insert_resource(PrepassPipeline {
         view_layout_motion_vectors,
         view_layout_no_motion_vectors,
+        view_layout_motion_vectors_resolved,
+        view_layout_no_motion_vectors_resolved,
         mesh_layouts: mesh_pipeline.mesh_layouts.clone(),
         default_prepass_shader: load_embedded_asset!(asset_server.as_ref(), "prepass.wesl"),
         skins_use_uniform_buffers: skin::skins_use_uniform_buffers(&render_device.limits()),
@@ -412,9 +423,10 @@ impl SpecializedMeshPipeline for PrepassPipelineSpecializer {
 }
 
 fn is_depth_only_opaque_prepass(mesh_key: MeshPipelineKey) -> bool {
-    !mesh_key.intersects(MeshPipelineKey::MAY_DISCARD | MeshPipelineKey::PREPASS_READS_MATERIAL)
-        && mesh_key.intersection(MeshPipelineKey::ALL_PREPASS_BITS)
-            == MeshPipelineKey::DEPTH_PREPASS
+    !mesh_key.intersects(
+        MeshPipelineKey::MAY_DISCARD | MeshPipelineKey::PREPASS_READS_MATERIAL,
+    ) && mesh_key.intersection(MeshPipelineKey::ALL_PREPASS_BITS)
+        == MeshPipelineKey::DEPTH_PREPASS
 }
 
 impl PrepassPipeline {
@@ -449,10 +461,10 @@ impl PrepassPipeline {
         // or emulated by setting depth in the fragment shader for GPUs that don't support it natively.
         let emulate_unclipped_depth = mesh_key.contains(MeshPipelineKey::UNCLIPPED_DEPTH_ORTHO)
             && !self.depth_clip_control_supported;
-        if is_depth_only_opaque_prepass(mesh_key)
+        let depth_only_opaque = is_depth_only_opaque_prepass(mesh_key)
             && !emulate_unclipped_depth
-            && !material_properties.prepass_reads_material()
-        {
+            && !material_properties.prepass_reads_material();
+        if depth_only_opaque {
             // The shaders for depth only opaque prepass doesn't need material's bind group.
             // We set an empty layout and batch them by setting `material_bind_group_index` to `None` in batch set key.
             bind_group_layouts.push(self.empty_layout.clone());
@@ -512,29 +524,34 @@ impl PrepassPipeline {
         }
         let unclipped_depth = mesh_key.contains(MeshPipelineKey::UNCLIPPED_DEPTH_ORTHO)
             && self.depth_clip_control_supported;
-        if layout.0.contains(Mesh::ATTRIBUTE_UV_0) {
-            shader_defs.push("VERTEX_UVS".into());
-            shader_defs.push("VERTEX_UVS_A".into());
-            if layout
-                .0
-                .get_attribute_compression()
-                .contains(MeshAttributeCompressionFlags::COMPRESS_UV0)
-            {
-                shader_defs.push("VERTEX_UVS_A_COMPRESSED".into());
+        // A depth-only opaque prepass runs only the default vertex shader without a fragment
+        // shader, so UV attributes are never read. Omitting them lets meshes that differ only
+        // in UV layout share the same depth-prepass pipeline.
+        if !depth_only_opaque {
+            if layout.0.contains(Mesh::ATTRIBUTE_UV_0) {
+                shader_defs.push("VERTEX_UVS".into());
+                shader_defs.push("VERTEX_UVS_A".into());
+                if layout
+                    .0
+                    .get_attribute_compression()
+                    .contains(MeshAttributeCompressionFlags::COMPRESS_UV0)
+                {
+                    shader_defs.push("VERTEX_UVS_A_COMPRESSED".into());
+                }
+                vertex_attributes.push(Mesh::ATTRIBUTE_UV_0.at_shader_location(1));
             }
-            vertex_attributes.push(Mesh::ATTRIBUTE_UV_0.at_shader_location(1));
-        }
-        if layout.0.contains(Mesh::ATTRIBUTE_UV_1) {
-            shader_defs.push("VERTEX_UVS".into());
-            shader_defs.push("VERTEX_UVS_B".into());
-            if layout
-                .0
-                .get_attribute_compression()
-                .contains(MeshAttributeCompressionFlags::COMPRESS_UV1)
-            {
-                shader_defs.push("VERTEX_UVS_B_COMPRESSED".into());
+            if layout.0.contains(Mesh::ATTRIBUTE_UV_1) {
+                shader_defs.push("VERTEX_UVS".into());
+                shader_defs.push("VERTEX_UVS_B".into());
+                if layout
+                    .0
+                    .get_attribute_compression()
+                    .contains(MeshAttributeCompressionFlags::COMPRESS_UV1)
+                {
+                    shader_defs.push("VERTEX_UVS_B_COMPRESSED".into());
+                }
+                vertex_attributes.push(Mesh::ATTRIBUTE_UV_1.at_shader_location(2));
             }
-            vertex_attributes.push(Mesh::ATTRIBUTE_UV_1.at_shader_location(2));
         }
         if mesh_key.contains(MeshPipelineKey::NORMAL_PREPASS) {
             shader_defs.push("NORMAL_PREPASS".into());
@@ -583,7 +600,7 @@ impl PrepassPipeline {
         if mesh_key.contains(MeshPipelineKey::LIGHTMAP_BICUBIC_SAMPLING) {
             shader_defs.push("LIGHTMAP_BICUBIC_SAMPLING".into());
         }
-        if layout.0.contains(Mesh::ATTRIBUTE_COLOR) {
+        if !depth_only_opaque && layout.0.contains(Mesh::ATTRIBUTE_COLOR) {
             shader_defs.push("VERTEX_COLORS".into());
             vertex_attributes.push(Mesh::ATTRIBUTE_COLOR.at_shader_location(7));
         }
@@ -874,42 +891,123 @@ pub fn init_prepass_view_bind_group(
     });
 }
 
+type PrepassBufferKey = (u64, u64, u64);
+
+/// Per-frame cache key for [`prepare_prepass_view_bind_group`] so steady-state frames
+/// avoid recreating identical view bind groups.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct PrepassViewBindGroupCache {
+    no_motion_vectors_key: Option<(BindGroupLayoutId, [PrepassBufferKey; 3])>,
+    motion_vectors_key: Option<(BindGroupLayoutId, [PrepassBufferKey; 4])>,
+}
+
+#[inline]
+fn prepass_buffer_key(resource: &BindingResource<'_>) -> Option<PrepassBufferKey> {
+    struct WordHasher(u64);
+    impl core::hash::Hasher for WordHasher {
+        #[inline]
+        fn finish(&self) -> u64 {
+            self.0
+        }
+        #[inline]
+        fn write(&mut self, bytes: &[u8]) {
+            let mut h = self.0;
+            let mut chunks = bytes.chunks_exact(8);
+            for chunk in chunks.by_ref() {
+                let v = u64::from_ne_bytes(chunk.try_into().unwrap());
+                h = h.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ v;
+            }
+            for &b in chunks.remainder() {
+                h = h.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ u64::from(b);
+            }
+            self.0 = h;
+        }
+        #[inline]
+        fn write_u64(&mut self, i: u64) {
+            self.0 = self.0.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ i;
+        }
+        #[inline]
+        fn write_usize(&mut self, i: usize) {
+            self.write_u64(i as u64);
+        }
+        #[inline]
+        fn write_u32(&mut self, i: u32) {
+            self.write_u64(u64::from(i));
+        }
+    }
+    let BindingResource::Buffer(bb) = resource else {
+        return None;
+    };
+    let mut h = WordHasher(0);
+    core::hash::Hash::hash(bb.buffer, &mut h);
+    Some((h.0, bb.offset, bb.size.map_or(0, core::num::NonZeroU64::get)))
+}
+
 pub fn prepare_prepass_view_bind_group(
     render_device: Res<RenderDevice>,
-    pipeline_cache: Res<PipelineCache>,
+    _pipeline_cache: Res<PipelineCache>,
     prepass_pipeline: Res<PrepassPipeline>,
     view_uniforms: Res<ViewUniforms>,
     globals_buffer: Res<GlobalsBuffer>,
     previous_view_uniforms: Res<PreviousViewUniforms>,
     visibility_ranges: Res<RenderVisibilityRanges>,
     mut prepass_view_bind_group: ResMut<PrepassViewBindGroup>,
+    mut cache: Local<PrepassViewBindGroupCache>,
 ) {
     if let (Some(view_binding), Some(globals_binding), Some(visibility_ranges_buffer)) = (
         view_uniforms.uniforms.binding(),
         globals_buffer.buffer.binding(),
         visibility_ranges.buffer().buffer(),
     ) {
-        prepass_view_bind_group.no_motion_vectors = Some(render_device.create_bind_group(
-            "prepass_view_no_motion_vectors_bind_group",
-            &pipeline_cache.get_bind_group_layout(&prepass_pipeline.view_layout_no_motion_vectors),
-            &BindGroupEntries::with_indices((
-                (0, view_binding.clone()),
-                (1, globals_binding.clone()),
-                (14, visibility_ranges_buffer.as_entire_binding()),
-            )),
-        ));
-
-        if let Some(previous_view_uniforms_binding) = previous_view_uniforms.uniforms.binding() {
-            prepass_view_bind_group.motion_vectors = Some(render_device.create_bind_group(
-                "prepass_view_motion_vectors_bind_group",
-                &pipeline_cache.get_bind_group_layout(&prepass_pipeline.view_layout_motion_vectors),
+        let visibility_binding = visibility_ranges_buffer.as_entire_binding();
+        let no_mv_layout = &prepass_pipeline.view_layout_no_motion_vectors_resolved;
+        let view_k = prepass_buffer_key(&view_binding);
+        let globals_k = prepass_buffer_key(&globals_binding);
+        let vis_k = prepass_buffer_key(&visibility_binding);
+        let no_mv_key = match (view_k, globals_k, vis_k) {
+            (Some(a), Some(b), Some(c)) => Some((no_mv_layout.id(), [a, b, c])),
+            _ => None,
+        };
+        if prepass_view_bind_group.no_motion_vectors.is_none()
+            || no_mv_key.is_none()
+            || cache.no_motion_vectors_key != no_mv_key
+        {
+            prepass_view_bind_group.no_motion_vectors = Some(render_device.create_bind_group(
+                "prepass_view_no_motion_vectors_bind_group",
+                no_mv_layout,
                 &BindGroupEntries::with_indices((
-                    (0, view_binding),
-                    (1, globals_binding),
-                    (2, previous_view_uniforms_binding),
-                    (14, visibility_ranges_buffer.as_entire_binding()),
+                    (0, view_binding.clone()),
+                    (1, globals_binding.clone()),
+                    (14, visibility_binding.clone()),
                 )),
             ));
+            cache.no_motion_vectors_key = no_mv_key;
+        }
+
+        if let Some(previous_view_uniforms_binding) = previous_view_uniforms.uniforms.binding() {
+            let mv_layout = &prepass_pipeline.view_layout_motion_vectors_resolved;
+            let prev_k = prepass_buffer_key(&previous_view_uniforms_binding);
+            let mv_key = match (view_k, globals_k, prev_k, vis_k) {
+                (Some(a), Some(b), Some(c), Some(d)) => Some((mv_layout.id(), [a, b, c, d])),
+                _ => None,
+            };
+            if prepass_view_bind_group.motion_vectors.is_none()
+                || mv_key.is_none()
+                || cache.motion_vectors_key != mv_key
+            {
+                prepass_view_bind_group.motion_vectors = Some(render_device.create_bind_group(
+                    "prepass_view_motion_vectors_bind_group",
+                    mv_layout,
+                    &BindGroupEntries::with_indices((
+                        (0, view_binding),
+                        (1, globals_binding),
+                        (2, previous_view_uniforms_binding),
+                        (14, visibility_binding),
+                    )),
+                ));
+                cache.motion_vectors_key = mv_key;
+            }
         }
     }
 }
@@ -1333,6 +1431,7 @@ pub fn queue_prepass_material_meshes(
     mut pending_prepass_mesh_material_queues: ResMut<PendingPrepassMeshMaterialQueues>,
     dirty_specializations: Res<DirtySpecializations>,
     mut mesh_instances_queued_this_iteration_scratch_space: Local<MainEntityHashSet>,
+    pipeline_cache: Res<PipelineCache>,
 ) {
     for (extracted_view, visible_entities) in &views {
         let (
@@ -1440,14 +1539,18 @@ pub fn queue_prepass_material_meshes(
                 OpaqueRendererMethod::Auto => unreachable!(),
             };
 
+            let hier_bits = (pipeline_cache.mesh_bind_hierarchy_bits(pipeline_id) & 0x3) << 30;
+            let packed_layout_group = hier_bits | (material.layout_group & 0x3fff_ffff);
+
             match material.properties.render_phase_type {
                 RenderPhaseType::Opaque => {
                     if deferred {
                         opaque_deferred_phase.as_mut().unwrap().add(
                             OpaqueNoLightmap3dBatchSetKey {
                                 draw_function,
-                                pipeline: pipeline_id,
+                                material_layout_group: packed_layout_group,
                                 material_bind_group_index: Some(material.binding.group.0),
+                                pipeline: pipeline_id,
                                 slabs: mesh_slabs,
                             },
                             OpaqueNoLightmap3dBinKey {
@@ -1464,17 +1567,18 @@ pub fn queue_prepass_material_meshes(
                         let depth_only_draw_function = material
                             .properties
                             .get_draw_function(PrepassOpaqueDepthOnlyDrawFunction);
-                        let material_bind_group_index =
+                        let (material_layout_group, material_bind_group_index) =
                             if Some(draw_function) == depth_only_draw_function {
-                                None
+                                (hier_bits, None)
                             } else {
-                                Some(material.binding.group.0)
+                                (packed_layout_group, Some(material.binding.group.0))
                             };
                         opaque_phase.add(
                             OpaqueNoLightmap3dBatchSetKey {
                                 draw_function,
-                                pipeline: pipeline_id,
+                                material_layout_group,
                                 material_bind_group_index,
+                                pipeline: pipeline_id,
                                 slabs: mesh_slabs,
                             },
                             OpaqueNoLightmap3dBinKey {
@@ -1494,8 +1598,9 @@ pub fn queue_prepass_material_meshes(
                         alpha_mask_deferred_phase.as_mut().unwrap().add(
                             OpaqueNoLightmap3dBatchSetKey {
                                 draw_function,
-                                pipeline: pipeline_id,
+                                material_layout_group: packed_layout_group,
                                 material_bind_group_index: Some(material.binding.group.0),
+                                pipeline: pipeline_id,
                                 slabs: mesh_slabs,
                             },
                             OpaqueNoLightmap3dBinKey {
@@ -1512,8 +1617,9 @@ pub fn queue_prepass_material_meshes(
                         alpha_mask_phase.add(
                             OpaqueNoLightmap3dBatchSetKey {
                                 draw_function,
-                                pipeline: pipeline_id,
+                                material_layout_group: packed_layout_group,
                                 material_bind_group_index: Some(material.binding.group.0),
+                                pipeline: pipeline_id,
                                 slabs: mesh_slabs,
                             },
                             OpaqueNoLightmap3dBinKey {
@@ -1543,6 +1649,9 @@ impl<P: PhaseItem, const I: usize> RenderCommand<P> for SetPrepassViewBindGroup<
         Option<Read<PreviousViewUniformOffset>>,
     );
     type ItemQuery = ();
+
+    const SUPPORTS_RENDER_REF: bool = true;
+    const NEEDS_ITEM_QUERY: bool = false;
 
     #[inline]
     fn render<'w>(
@@ -1579,6 +1688,17 @@ impl<P: PhaseItem, const I: usize> RenderCommand<P> for SetPrepassViewBindGroup<
         }
         RenderCommandResult::Success
     }
+
+    #[inline]
+    fn render_ref<'w>(
+        item: &P,
+        view: &ROQueryItem<'w, '_, Self::ViewQuery>,
+        entity: Option<()>,
+        prepass_view_bind_group: &SystemParamItem<'w, '_, Self::Param>,
+        pass: &mut TrackedRenderPass<'w>,
+    ) -> RenderCommandResult {
+        Self::render(item, *view, entity, Res::clone(prepass_view_bind_group), pass)
+    }
 }
 
 pub struct SetPrepassViewEmptyBindGroup<const I: usize>;
@@ -1586,6 +1706,9 @@ impl<P: PhaseItem, const I: usize> RenderCommand<P> for SetPrepassViewEmptyBindG
     type Param = SRes<PrepassViewBindGroup>;
     type ViewQuery = ();
     type ItemQuery = ();
+
+    const SUPPORTS_RENDER_REF: bool = true;
+    const NEEDS_ITEM_QUERY: bool = false;
 
     #[inline]
     fn render<'w>(
@@ -1599,6 +1722,17 @@ impl<P: PhaseItem, const I: usize> RenderCommand<P> for SetPrepassViewEmptyBindG
         pass.set_bind_group(I, &prepass_view_bind_group.empty_bind_group, &[]);
         RenderCommandResult::Success
     }
+
+    #[inline]
+    fn render_ref<'w>(
+        item: &P,
+        _view: &(),
+        entity: Option<()>,
+        prepass_view_bind_group: &SystemParamItem<'w, '_, Self::Param>,
+        pass: &mut TrackedRenderPass<'w>,
+    ) -> RenderCommandResult {
+        Self::render(item, (), entity, Res::clone(prepass_view_bind_group), pass)
+    }
 }
 
 pub struct SetPrepassEmptyMaterialBindGroup<const I: usize>;
@@ -1606,6 +1740,9 @@ impl<P: PhaseItem, const I: usize> RenderCommand<P> for SetPrepassEmptyMaterialB
     type Param = SRes<PrepassViewBindGroup>;
     type ViewQuery = ();
     type ItemQuery = ();
+
+    const SUPPORTS_RENDER_REF: bool = true;
+    const NEEDS_ITEM_QUERY: bool = false;
 
     #[inline]
     fn render<'w>(
@@ -1618,6 +1755,17 @@ impl<P: PhaseItem, const I: usize> RenderCommand<P> for SetPrepassEmptyMaterialB
         let prepass_view_bind_group = prepass_view_bind_group.into_inner();
         pass.set_bind_group(I, &prepass_view_bind_group.empty_bind_group, &[]);
         RenderCommandResult::Success
+    }
+
+    #[inline]
+    fn render_ref<'w>(
+        item: &P,
+        _view: &(),
+        entity: Option<()>,
+        prepass_view_bind_group: &SystemParamItem<'w, '_, Self::Param>,
+        pass: &mut TrackedRenderPass<'w>,
+    ) -> RenderCommandResult {
+        Self::render(item, (), entity, Res::clone(prepass_view_bind_group), pass)
     }
 }
 

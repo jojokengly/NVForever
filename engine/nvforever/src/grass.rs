@@ -57,7 +57,8 @@ pub struct GrassParams {
     /// Parameters before the most recent change; used only on that rendered frame.
     pub previous_wind: Vec4,
     pub previous_motion: Vec4,
-    /// x: rendered frame of the change (FrameCount increments in Last).
+    /// x: rendered frame of the change (FrameCount increments in Last);
+    /// y: 1 while the grass-fire burn map has any burned/burning patch, 0 otherwise.
     pub change_frame: UVec4,
 }
 
@@ -65,12 +66,21 @@ pub struct GrassParams {
 /// prepass (so the depth matches), and the main pass's fragment shader, which softens
 /// the strands' cut-out edges where the view is multisampled (grass.wesl, "Edges").
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone, Default)]
+#[data(50, GrassParams, binding_array(101))]
+#[cfg_attr(any(target_os = "macos", target_os = "ios"), bindless(index_table(range(50..52), binding(100))))]
+#[cfg_attr(target_os = "android", bindless(limit(2048), index_table(range(50..52), binding(100))))]
+#[cfg_attr(not(any(target_os = "macos", target_os = "ios", target_os = "android")), bindless(limit(16384), index_table(range(50..52), binding(100))))]
 pub struct GrassSway {
-    #[uniform(100)]
     pub params: GrassParams,
     /// The grass fires' burn map ([`GrassBurn`]), read by the vertex and fragment shaders.
-    #[texture(101)]
+    #[texture(51)]
     pub burn: Handle<Image>,
+}
+
+impl From<&GrassSway> for GrassParams {
+    fn from(g: &GrassSway) -> Self {
+        g.params
+    }
 }
 
 /// The grass fires' burn map as a texture: one texel per patch, wrapping
@@ -237,7 +247,10 @@ impl Plugin for GrassPlugin {
             .init_resource::<GrassBurn>()
             .add_systems(Update, (wind.after(crate::sky::update_sky), cull.after(crate::world::stream)))
             // Before the fades are applied, so the new meshes get their cell's range.
-            .add_systems(Update, grow_owed.after(crate::world::stream).before(crate::fade::fade_cells).before(cull));
+            .add_systems(Update, grow_owed.after(crate::world::stream).before(crate::fade::fade_cells).before(cull))
+            // Sync `GrassParams.change_frame.y` after `Update` (including `grass_fire_fx::sync`)
+            // and before `AssetEventSystems` so ignition flips on the same frame `fires.map` uploads.
+            .add_systems(PostUpdate, sync_burn_active.before(bevy::asset::AssetEventSystems));
     }
 }
 
@@ -250,6 +263,38 @@ fn wave_speed(wave_period: f32) -> f32 {
 /// How far a vertex with sway weight 1 moves for a wind strength of 0-1.
 fn wind_magnitude(strength: f32) -> f32 {
     WIND_MAGNITUDE.0 + (WIND_MAGNITUDE.1 - WIND_MAGNITUDE.0) * strength.clamp(0.0, 1.0)
+}
+
+/// Whether the grass-fire burn map ([`GrassBurn`]) holds any non-zero texel:
+/// true from the frame the first patch lights until every burned cell has been forgotten.
+/// When false, `fires.map` is all zeros, so grass and terrain shaders can skip bindless
+/// `GrassBurn` texture loads with 0-ULP equivalence.
+pub fn burn_map_active(fires: Option<&GrassFires>) -> bool {
+    fires.is_some_and(|f| f.fires.stats.patches > f.fires.stats.forgotten || f.fires.burning() > 0)
+}
+
+/// Sync `GrassParams.change_frame.y` with [`burn_map_active`] only on `0 <-> 1` transitions
+/// (or when a new grass model is added), avoiding per-frame material mutations while zero
+/// grass fires exist.
+fn sync_burn_active(
+    fires: Option<Res<GrassFires>>,
+    cache: Res<GrassCache>,
+    mut materials: ResMut<Assets<GrassMaterial>>,
+    mut last: Local<Option<(u32, usize)>>,
+) {
+    let burn_active = u32::from(burn_map_active(fires.as_deref()));
+    let built = cache.models.len();
+    if *last == Some((burn_active, built)) {
+        return;
+    }
+    *last = Some((burn_active, built));
+    for s in cache.models.values().flatten().flat_map(|m| &m.shapes) {
+        if materials.get(&s.material).is_some_and(|m| m.extension.params.change_frame.y != burn_active) {
+            if let Some(mut m) = materials.get_mut(&s.material) {
+                m.extension.params.change_frame.y = burn_active;
+            }
+        }
+    }
 }
 
 /// Give every grass material the weather's wind, as the trees get it (tree.rs `wind`),
@@ -351,10 +396,12 @@ impl GrassCtx<'_> {
             return m.clone();
         }
         let g = &self.cache.types[kind];
+        let burn_active = u32::from(burn_map_active(self.fires.as_deref()));
         let params = GrassParams {
             wind: Vec4::ZERO,
             motion: Vec4::new(wave_speed(g.wave_period), self.config.fade_start, self.config.fade_range.max(1.0), 0.0),
             light: Vec4::new(self.config.light.0, self.config.light.1, 0.0, 0.0),
+            change_frame: UVec4::new(0, burn_active, 0, 0),
             ..default()
         };
         let name = g.edid.clone().unwrap_or_else(|| format!("{:08X}", g.form_id));
@@ -852,5 +899,53 @@ mod tests {
         let slope = Vec3::new(0.4, 0.0, 1.0).normalize();
         let slope_foot_n = grass_canopy_normal(foot, foot, slope, 20.0, 10.0);
         assert!((slope_foot_n - slope).length() < 1e-5, "foot normal follows slope: {slope_foot_n:?} vs {slope:?}");
+    }
+
+    #[test]
+    fn burn_active_tracks_ignition_and_cell_unload_without_steady_state_churn() {
+        let mut world = World::new();
+        let mut materials = Assets::<GrassMaterial>::default();
+        let mat_handle = materials.add(GrassMaterial {
+            base: StandardMaterial::default(),
+            extension: GrassSway::default(),
+        });
+        let mut cache = GrassCache::default();
+        cache.models.insert(
+            0,
+            Some(Arc::new(GrassModel {
+                shapes: vec![GrassShape {
+                    positions: Vec::new(),
+                    max_height: 6.0,
+                    uvs: Vec::new(),
+                    colors: Vec::new(),
+                    indices: Vec::new(),
+                    material: mat_handle.clone(),
+                }],
+            })),
+        );
+        let mut gf = GrassFires::default();
+        // Loaded grass fuel without any fire must keep burn_active == 0.
+        gf.fires.add_fuel((0, 0), [((0, 0), 10.0), ((1, 0), 10.0)]);
+        assert!(!burn_map_active(Some(&gf)));
+        world.insert_resource(gf);
+        world.insert_resource(cache);
+        world.insert_resource(materials);
+
+        let mut schedule = Schedule::default();
+        schedule.add_systems(sync_burn_active);
+        schedule.run(&mut world);
+        assert_eq!(world.resource::<Assets<GrassMaterial>>().get(&mat_handle).unwrap().extension.params.change_frame.y, 0);
+
+        // Igniting a patch flips burn_active to 1 on the same frame.
+        world.resource_mut::<GrassFires>().fires.ignite([32.0, 32.0, 10.0], fnv_sim::FormId(1), None).unwrap();
+        assert!(burn_map_active(Some(world.resource::<GrassFires>())));
+        schedule.run(&mut world);
+        assert_eq!(world.resource::<Assets<GrassMaterial>>().get(&mat_handle).unwrap().extension.params.change_frame.y, 1);
+
+        // Forgetting the burned cell resets burn_active back to 0.
+        world.resource_mut::<GrassFires>().fires.forget_cell((0, 0));
+        assert!(!burn_map_active(Some(world.resource::<GrassFires>())));
+        schedule.run(&mut world);
+        assert_eq!(world.resource::<Assets<GrassMaterial>>().get(&mat_handle).unwrap().extension.params.change_frame.y, 0);
     }
 }

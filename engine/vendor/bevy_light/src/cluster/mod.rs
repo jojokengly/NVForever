@@ -38,7 +38,7 @@ mod test;
 
 /// Cluster configuration depends on rendering capabilities, these are exposed here.
 /// They are automatically set by `bevy_pbr`, but a custom renderer may configure these too.
-#[derive(Clone, Resource, Debug)]
+#[derive(Clone, PartialEq, Eq, Resource, Debug)]
 #[expect(missing_docs, reason = "self explanatory")]
 pub struct GlobalClusterSettings {
     pub supports_storage_buffers: bool,
@@ -52,7 +52,7 @@ pub struct GlobalClusterSettings {
 }
 
 /// Settings relating to GPU clustering.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct GlobalClusterGpuSettings {
     /// The initial capacity of the list of Z slices.
     ///
@@ -163,6 +163,9 @@ pub struct Clusters {
     pub last_frame_total_cluster_index_count: Option<usize>,
     /// All objects within the cluster.
     pub clusterable_objects: ClusterableObjects,
+    /// Indices of CPU clusters that received at least one object in the current frame,
+    /// allowing `reset_for_new_frame` to clear only non-empty clusters instead of all 4,096.
+    pub non_empty_clusters: Vec<u32>,
 }
 
 /// The list of objects within a cluster, if known to the CPU.
@@ -196,7 +199,7 @@ pub struct ObjectsInClusterCpu {
 ///
 /// Note that `reflection_probes` and `irradiance_volumes` won't be clustered if
 /// fewer than 3 SSBOs are available, which usually means on WebGL 2.
-#[derive(Clone, Copy, Default, Debug)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct ClusterableObjectCounts {
     /// The number of point lights in the cluster.
     pub point_lights: u32,
@@ -390,6 +393,7 @@ impl Default for Clusters {
             // Although we start with CPU clustering, this will be switched to
             // GPU clustering if that's enabled.
             clusterable_objects: ClusterableObjects::Cpu(vec![]),
+            non_empty_clusters: Vec::new(),
         }
     }
 }
@@ -421,6 +425,7 @@ impl Clusters {
         self.near = 0.0;
         self.far = 0.0;
 
+        self.non_empty_clusters.clear();
         match (
             &mut self.clusterable_objects,
             &global_cluster_settings.gpu_clustering,
@@ -448,12 +453,16 @@ impl Clusters {
             &global_cluster_settings.gpu_clustering,
         ) {
             (ClusterableObjects::Cpu(_), Some(_)) => {
+                self.non_empty_clusters.clear();
                 self.clusterable_objects = ClusterableObjects::Gpu;
             }
 
             (ClusterableObjects::Cpu(objects_in_cluster_cpu), None) => {
-                for clusterable_objects in objects_in_cluster_cpu.iter_mut() {
-                    clusterable_objects.clear();
+                for idx in self.non_empty_clusters.drain(..) {
+                    if let Some(clusterable_objects) = objects_in_cluster_cpu.get_mut(idx as usize)
+                    {
+                        clusterable_objects.clear();
+                    }
                 }
                 objects_in_cluster_cpu.resize_with(cluster_count, ObjectsInClusterCpu::default);
             }
@@ -461,6 +470,7 @@ impl Clusters {
             (ClusterableObjects::Gpu, Some(_)) => {}
 
             (ClusterableObjects::Gpu, None) => {
+                self.non_empty_clusters.clear();
                 self.clusterable_objects =
                     ClusterableObjects::Cpu(vec![ObjectsInClusterCpu::default(); cluster_count]);
             }
@@ -473,6 +483,12 @@ impl ObjectsInClusterCpu {
     pub fn clear(&mut self) {
         self.clusterables.clear();
         self.counts = ClusterableObjectCounts::default();
+    }
+
+    /// Returns `true` if no clusterable objects have been added to this cluster.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.clusterables.is_empty()
     }
 
     /// Adds a spot light to the list.
@@ -533,5 +549,62 @@ pub fn add_light_probe_and_decal_aabbs(
             // Scale should not be included in the Aabb because it gets transformed by the GlobalTransform.
             half_extents: Vec3A::splat(0.5),
         });
+    }
+}
+
+#[cfg(test)]
+mod sparse_reset_tests {
+    use super::*;
+
+    #[test]
+    fn sparse_reset_clears_all_clusters_across_sparse_dense_and_resized_frames() {
+        let settings = GlobalClusterSettings {
+            supports_storage_buffers: true,
+            clustered_decals_are_usable: true,
+            gpu_clustering: None,
+            max_uniform_buffer_clusterable_objects: 204,
+            view_cluster_bindings_max_indices: 1024,
+        };
+        let mut clusters = Clusters::default();
+        let e1 = Entity::from_raw_u32(1).unwrap();
+        let e2 = Entity::from_raw_u32(2).unwrap();
+
+        // Frame 1: initialize 4096 clusters, populate sparse subset.
+        clusters.reset_for_new_frame(4096, &settings);
+        if let ClusterableObjects::Cpu(ref mut list) = clusters.clusterable_objects {
+            assert_eq!(list.len(), 4096);
+            for &idx in &[0usize, 17, 1023, 4095] {
+                if list[idx].clusterables.is_empty() {
+                    clusters.non_empty_clusters.push(idx as u32);
+                }
+                list[idx].add_point_light(e1);
+                list[idx].add_spot_light(e2);
+            }
+        }
+
+        // Frame 2: sparse reset must zero every cluster.
+        clusters.reset_for_new_frame(4096, &settings);
+        assert!(clusters.non_empty_clusters.is_empty());
+        if let ClusterableObjects::Cpu(ref mut list) = clusters.clusterable_objects {
+            assert_eq!(list.len(), 4096);
+            assert!(list
+                .iter()
+                .all(|c| c.clusterables.is_empty() && c.counts == ClusterableObjectCounts::default()));
+            // Populate dense subset then resize smaller.
+            for idx in 0..2048 {
+                clusters.non_empty_clusters.push(idx as u32);
+                list[idx].add_point_light(e1);
+            }
+        }
+
+        // Frame 3: shrink cluster count from 4096 -> 512.
+        clusters.reset_for_new_frame(512, &settings);
+        assert!(clusters.non_empty_clusters.is_empty());
+        if let ClusterableObjects::Cpu(ref list) = clusters.clusterable_objects {
+            assert_eq!(list.len(), 512);
+            assert!(list
+                .iter()
+                .all(|c| c.clusterables.is_empty() && c.counts == ClusterableObjectCounts::default()));
+        }
     }
 }

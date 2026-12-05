@@ -221,6 +221,10 @@ In the interface file [documented: `menus\sleep_wait_menu.xml` and the files it 
     stand still, the running game clock stops (only the waited hours are added), and
     scripts run their MenuMode blocks (code 1012), not their GameMode blocks. Whether the
     picture stands still as well is the menu pause switch (`--menu-pause`).
+    A script that counts real seconds across GameMode runs is stopped part-way by a
+    wait: the Strip's street-light show (VStreetLighting) waited through leaves its
+    beams on by day until the next night [observed: NVForever, #5766]; whether the
+    original does the same is observer check 5766-strip-lights-after-a-wait.
   - The people (actors living by their packages, `--npc-packages`). They stand still
     while the menu is up, like everything else. For each hour that passes in it:
     1. every actor the periodic choice covers chooses its package for the new hour
@@ -235,10 +239,16 @@ In the interface file [documented: `menus\sleep_wait_menu.xml` and the files it 
     the menu they change place from one hour to the next (a sleep's screen is black).
     An actor that sat on furniture and is to be elsewhere is off it at once, without
     the getting-up animation.
+  - [design] During Wait the sandbox checks scheduled sleep and meals against the
+    advanced calendar. It releases furniture when a window expires, preserves an
+    active window, and uses the normal sandbox furniture selection and walking
+    rules when the new hour calls for a bed or a meal seat. An expired approach
+    releases its furniture reservation. Load-door crossings update the resident's
+    location and visual handoff without emitting door audio.
   - What does not happen during a wait: nobody starts a conversation or says a Say To
     line (a Dialogue package goes as far as its wait location and starts when the game
-    goes on); a sandboxing actor keeps what it was doing and a patrol stays at the
-    point it waits at (both count seconds of play, which stand still in a menu); a
+    goes on); casual sandbox choices and patrol pauses count seconds of play,
+    which stand still in a menu; a
     message box a script shows waits for the menu to close (the runtime's rule for any
     open menu).
   - When the menu closes, the game goes on at the new hour, the actors from where the
@@ -369,16 +379,26 @@ screen instead of the menu, in this order [engineering choice: the order]:
    sets `fHostileActorExteriorDistance` or `fHostileActorInteriorDistance` is followed.
    NVForever's actors do not fight on their own yet, so this is "would attack", not "is
    attacking".
-6. **In combat** [owner request 2026-10-17]: a drawn actor in a combat state (Alert,
-   Combat, Lost) has the player on its target or alert list, which is what IsInCombat
-   on the player reads (`fnv_game::awareness`), limited to the drawn actors
-   [hypothesis: an actor in a cell no longer loaded keeps its combat state after the
-   player left (observed in the corpse-respawn smoke run: cazadors 28000 units away),
-   and the player who went away is not being fought]. It comes after rule 5
-   [hypothesis: in a fight the enemy is near, and the "enemies are nearby" line is the
-   original's own], so it catches a hunter farther away or one the player provoked.
+6. **In combat** [design]: a drawn living actor hostile to the player refuses rest
+   if it is in Combat and its fighting target is the player. When no target is
+   currently detected, the Combat movement rule can still pursue the last detected
+   target at its last known position. This pursuit refuses rest while the target is
+   the player and within the detector's configured range, including beyond the
+   nearby-hostile radius. A player outside detection range can rest while the actor
+   still remembers the encounter. Alert and Lost searches alone allow rest outside
+   the nearby-hostile radius.
+   The script function `IsInCombat` can return 1 while enemies are searching for the
+   player [documented: GECK wiki IsInCombat]. Comparison of the original game's
+   Wait refusal on the Goodsprings route remains open.
    The line is `sNoWaitInCombat` or `sNoSleepCombat` [documented names; no record in
    FalloutNV.esm, so NVForever's wording unless a plugin sets them].
+
+   **History** [owner request 2026-10-17]: the earlier check followed the player's
+   `IsInCombat` rule for drawn actors in Alert, Combat or Lost with the player on
+   a target or alert list. It followed the nearby-hostile rule and could catch a
+   more distant hunter or one provoked by the player. The prior NVForever
+   corpse-respawn smoke run recorded cazadors still in combat 28,000 units away.
+   That result supported limiting the old check to drawn actors.
 7. **Trespassing** [owner request 2026-10-17]: the player is in an owned cell, not
    public, that is not theirs (`fnv_game::crime`'s trespass cell, the one owners warn
    the player in): an NVForever line, no setting being known for it.
@@ -386,6 +406,12 @@ screen instead of the menu, in this order [engineering choice: the order]:
    actor other than the player, or a faction the player is not in: the
    `sNoSleepInOwnedBed` line [hypothesis: the reference's own owner, as `IsOwner` reads
    it; the cell's owner is not looked at]. The player still lies down on it.
+
+In NVForever's Goodsprings coyote replay (`wait-after-coyote-fight`, FalloutNV.esm
+only), the old combat check refused Wait in town with zero drawn living actors
+within the hostile radius. Coyote 00169B7A
+(VSpawnTier1CoyoteMed50) entered Alert after an ally started fighting the player
+and was still searching at the encounter site when Wait was requested outdoors.
 
 Where a text's setting has no record (all but the two about enemies), the line is
 NVForever's own wording; a plugin that sets the setting is followed.

@@ -744,6 +744,22 @@ impl Gen<'_> {
                 }
                 continue;
             }
+            // Source-only string slots accept bare names as text, even when they
+            // spell an axis or a form. Leave variables and expressions to value parsing.
+            if f.opcode.is_some_and(|o| {
+                self.table.param_enc(o, args.len()) == ParamEnc::String
+                    && self.table.get(o).is_some_and(|f| f.native_decode_deferred)
+            }) && !p.peek2().is_some_and(|n| n.kind == XKind::LBracket || n.is(XKind::Op, "->")) {
+                if let Some(t) = p.peek().filter(|t| {
+                    t.kind == XKind::Word && !t.text.contains('.')
+                        && !self.var(&t.text).is_some_and(|v| matches!(&v.ty, crate::unit::VarType::Other(s) if s == "string_var"))
+                        && (self.form(&t.text).is_some() || self.xfunction(&t.text).is_none())
+                }) {
+                    args.push(XExpr::Str { s: t.text.clone() });
+                    p.next();
+                    continue;
+                }
+            }
             // A string variable given by name to an xNVSE function's plain string
             // parameter, on a line that is that call alone, is its name as text [observed: nvse-sixth,
             // `SetStringIniSetting "sLanguage:General" sText` set the text "sText";
@@ -807,6 +823,9 @@ impl Gen<'_> {
                 }
             }
             let enc = match f.opcode {
+                // A source-only signature takes a string expression, including a string variable.
+                Some(o) if self.table.get(o).is_some_and(|f| f.native_decode_deferred)
+                    && self.table.param_enc(o, args.len()) == ParamEnc::String => ParamEnc::Value,
                 Some(o) => self.table.param_enc(o, args.len()),
                 None if self.axis_param(f, args.len()) => ParamEnc::Axis,
                 None if self.anim_group_param(f, args.len())
@@ -875,6 +894,13 @@ impl Gen<'_> {
                 self.runtime_refusal(f, args.len(), &a);
             }
             args.push(a);
+        }
+        if self.runtime && matches!(&f.func, FuncId::Name(name) if name.eq_ignore_ascii_case("GetEligiblePerksEx")) {
+            if args.is_empty() {
+                self.diag("missing_arguments", true, "GetEligiblePerksEx needs integer flags");
+            } else if args.iter().any(|a| matches!(a, XExpr::Ref { .. } | XExpr::Var { form: true, .. } | XExpr::Str { .. })) {
+                self.diag("wrong_parameter_type", true, "GetEligiblePerksEx accepts integers");
+            }
         }
         Some(args)
     }

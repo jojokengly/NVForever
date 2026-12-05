@@ -745,6 +745,7 @@ mod tests {
             duration_ns: (ms * 1e6) as u64,
             main_thread_ms: Some(main),
             render_thread_ms: Some(render),
+            extract_wait_ms: None,
             surface_wait_ms: None,
             loaded_cells: 1,
             entities: 1,

@@ -759,7 +759,7 @@ fn vc_m2_lobe_weight(types: vec3<f32>, v: CloudVolume) -> f32 {
         * (1.0 - smoothstep(0.55, 0.72, v.scale.w)) * smoothstep(0.0, 0.10, v.scale.w);
 }
 
-fn vc_m2_column(pos: vec3<f32>, width: f32, v: CloudVolume) -> VcColumn {
+fn vc_m2_column_inner(pos: vec3<f32>, width: f32, sheet_possible: bool, v: CloudVolume) -> VcColumn {
     var col: VcColumn;
     // [hypothesis] A fair bank's shortest placement octave can roughen a shoulder
     // but should rarely seed an island. A storm bank spans mostly the first octave.
@@ -785,7 +785,7 @@ fn vc_m2_column(pos: vec3<f32>, width: f32, v: CloudVolume) -> VcColumn {
     col.over = bank.x - v.field.y;
     col.developed_bank = bank.y;
     col.types = vec3<f32>(0.0, 1.0, 0.0);
-    if col.over > 0.0 || col.res < 1.0 {
+    if col.over > 0.0 || (col.res < 1.0 && sheet_possible) {
         col.vigour = max(vc_vigour(pos, v), 1e-6);
         col.types = vc_types(max(col.over, 0.0), col.vigour, v);
         col.edge = smoothstep(0.0, VC_MASS_EDGE, col.over);
@@ -816,6 +816,10 @@ fn vc_m2_column(pos: vec3<f32>, width: f32, v: CloudVolume) -> VcColumn {
         col.head = mix(col.head, 1.55, lobes);
     }
     return col;
+}
+
+fn vc_m2_column(pos: vec3<f32>, width: f32, v: CloudVolume) -> VcColumn {
+    return vc_m2_column_inner(pos, width, true, v);
 }
 
 // A storm front spans four placement cells along one axis and two across. Keep
@@ -1205,15 +1209,18 @@ const VC_M2_FRAY: f32 = 0.10;
 // [hypothesis] The signed displacement crosses the whole flank. A shallow core connects
 // neighbouring lobes only inside a strong updraft. Thinner margins stay translucent.
 fn vc_m2_lobes(column: VcPreparedColumn, above: f32, pos: vec3<f32>, yb: f32, width: f32, nb: texture_3d<f32>, ns: sampler, ne: texture_3d<f32>, v: CloudVolume) -> vec2<f32> {
+    let profile = vc_m2_fair_profile(column, v);
+    let developed_above = above / profile.depth_scale;
+    if developed_above >= column.m2.y || column.col.over <= 0.0 {
+        return vec2<f32>(0.0);
+    }
     let uvw = vc_base_coord(pos, yb, v);
     let lod = vc_level(width, v.nlevel.x, v.nscale.x, v.nlevel.y);
     let layer = textureSampleLevel(nb, ns, uvw + vec3<f32>(0.17, 0.42, 0.21), lod).r;
     let warp = vc_spread_base(layer, v) - 0.5;
     let uv = uvw.xz + vec2<f32>(0.014, -0.017) * warp;
-    let profile = vc_m2_fair_profile(column, v);
     let bank = profile.bank;
     let parent = column.col.local;
-    let developed_above = above / profile.depth_scale;
     let uncompressed = vc_m2_plume_height(developed_above, parent, 1.0 / profile.plume_scale);
     let y = vc_m2_stretch(uncompressed, profile.crown, parent, VC_M2_FOOT * parent);
     let coarse_uv = 2.0 * uvw + vec3<f32>(0.17, 0.39, 0.68);
@@ -1416,8 +1423,9 @@ fn vc_shape(rel: vec3<f32>, cam: vec3<f32>, width: f32, pwidth: f32, nb: texture
         return vec4<f32>(0.0);
     }
     let pos = cam + rel;
+    let sheet_possible = (yb - v.slab.x) < max(v.field.w, 1.0) && v.profile.y > 0.0;
     var column: VcPreparedColumn;
-    return vc_shape_with_column(pos, yb, vc_m2_column(pos, pwidth, v), width, pwidth, nb, ns, ne, eroded, true, width, v, &column);
+    return vc_shape_with_column(pos, yb, vc_m2_column_inner(pos, pwidth, sheet_possible, v), width, pwidth, nb, ns, ne, eroded, true, width, v, &column);
 }
 
 // These fields depend only on world XZ and the placement footprint.
@@ -1471,7 +1479,7 @@ fn vc_prepare_column(pos: vec3<f32>, pwidth: f32, col: VcColumn, v: CloudVolume)
 // every column: the domain's in the bent frame.
 fn vc_shape_with_column(pos: vec3<f32>, yb: f32, col: VcColumn, width: f32, pwidth: f32, nb: texture_3d<f32>, ns: sampler, ne: texture_3d<f32>, eroded: bool, detail: bool, fw: f32, v: CloudVolume, column_out: ptr<function, VcPreparedColumn>) -> vec4<f32> {
     let above = yb - v.slab.x;
-    if above <= 0.0 || (col.edge <= 0.0 && col.res >= 1.0) {
+    if above <= 0.0 || !vc_m2_support(col, above, v) {
         return vec4<f32>(0.0);
     }
     var column = vc_prepare_column(pos, pwidth, col, v);
@@ -2104,7 +2112,8 @@ fn vc_march_refined(ray: MediumRay, t0: f32, t1: f32, grow: f32, blocks: u32, of
         let in_domain = !(yb <= v.slab.x || yb >= ceiling);
         var col: VcColumn;
         if in_domain {
-            col = vc_m2_column(pos, qpwidth, v);
+            let sheet_possible = (yb - v.slab.x) < max(v.field.w, 1.0) && v.profile.y > 0.0;
+            col = vc_m2_column_inner(pos, qpwidth, sheet_possible, v);
         }
         var found = vec4<f32>(0.0);
         if turn >= VC_TURN_SAMPLE && in_domain {
@@ -2306,18 +2315,25 @@ fn vc_refined_spans(ray: MediumRay, v: CloudVolume) -> vec4<f32> {
 // at most one probe, one sample and its taps, so a ray spends at most `reach.w` evaluations; where the
 // count at the entries' steps (`vc_stretch_steps`, an upper bound of the cells) passes that, every fine
 // cell grows by the same factor.
-fn vc_trace_refined(ray: MediumRay, offset: f32, nb: texture_3d<f32>, ns: sampler, ne: texture_3d<f32>, v: CloudVolume) -> MediumSample {
+fn vc_trace_refined_spans(ray: MediumRay, spans: vec4<f32>, offset: f32, nb: texture_3d<f32>, ns: sampler, ne: texture_3d<f32>, v: CloudVolume) -> MediumSample {
     let counting = vc_view_code(v) == 3u;
-    let spans = vc_refined_spans(ray, v);
     let spread = max(ray.spread, 0.0);
     let taps = f32(clamp(u32(v.march.y), 1u, 16u));
     let most = max(floor((v.reach.w - 2.0) / (2.0 + taps)) - 4.0, 1.0);
+    var fade0 = 0.0;
+    var fade1 = 0.0;
     var want = vec2<f32>(0.0);
-    if spans.y > spans.x && vc_horizon_fade(spans.x, v.slab.w) > 0.0 {
-        want.x = vc_stretch_steps(spans.x, spans.y, spread, v);
+    if spans.y > spans.x {
+        fade0 = vc_horizon_fade(spans.x, v.slab.w);
+        if fade0 > 0.0 {
+            want.x = vc_stretch_steps(spans.x, spans.y, spread, v);
+        }
     }
-    if spans.w > spans.z && vc_horizon_fade(spans.z, v.slab.w) > 0.0 {
-        want.y = vc_stretch_steps(spans.z, spans.w, spread, v);
+    if spans.w > spans.z {
+        fade1 = vc_horizon_fade(spans.z, v.slab.w);
+        if fade1 > 0.0 {
+            want.y = vc_stretch_steps(spans.z, spans.w, spread, v);
+        }
     }
     let grow = max((want.x + want.y) / most, 1.0);
     let blocks = u32(clamp(most, 1.0, 1.0e6)) + 4u;
@@ -2329,15 +2345,13 @@ fn vc_trace_refined(ray: MediumRay, offset: f32, nb: texture_3d<f32>, ns: sample
     for (var k = 0u; k < 2u; k++) {
         var t0 = spans.x;
         var t1 = spans.y;
+        var fade = fade0;
         if k == 1u {
             t0 = spans.z;
             t1 = spans.w;
+            fade = fade1;
         }
-        if t1 <= t0 || trans < v.reach.z {
-            continue;
-        }
-        let fade = vc_horizon_fade(t0, v.slab.w);
-        if fade <= 0.0 {
+        if t1 <= t0 || trans < v.reach.z || fade <= 0.0 {
             continue;
         }
         let m = vc_march_refined(ray, t0, t1, grow, blocks, offset, trans, nb, ns, ne, v);
@@ -2364,6 +2378,10 @@ fn vc_trace_refined(ray: MediumRay, offset: f32, nb: texture_3d<f32>, ns: sample
     }
     colour = vc_air_colour(colour, trans, dist, ray, v);
     return MediumSample(colour, trans, dist);
+}
+
+fn vc_trace_refined(ray: MediumRay, offset: f32, nb: texture_3d<f32>, ns: sampler, ne: texture_3d<f32>, v: CloudVolume) -> MediumSample {
+    return vc_trace_refined_spans(ray, vc_refined_spans(ray, v), offset, nb, ns, ne, v);
 }
 
 // The placement and height debug views (`view` 1 and 2): grey, opaque, where the ray meets the

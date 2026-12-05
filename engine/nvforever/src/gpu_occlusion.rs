@@ -102,8 +102,13 @@ impl Plugin for GpuOcclusionPlugin {
     }
 }
 
-/// The main camera (the fly camera, which has the depth prepass) without the culling yet.
-type UnculledCamera = (With<crate::fly::FlyCam>, With<Camera3d>, Without<bevy::render::occlusion_culling::OcclusionCulling>);
+/// The main camera (the fly camera) and planar water reflection camera (both have depth prepasses)
+/// without occlusion culling yet.
+type UnculledCamera = (
+    Or<(With<crate::fly::FlyCam>, With<crate::reflection::ReflectionCamera>)>,
+    With<Camera3d>,
+    Without<bevy::render::occlusion_culling::OcclusionCulling>,
+);
 
 /// Meshes that can still be frustum (and so occlusion) culled.
 type CulledMesh = (With<Mesh3d>, Without<NoFrustumCulling>);

@@ -4,6 +4,8 @@
 //! skipped. A synthetic plugin and made-up files (no game data).
 
 mod common;
+#[path = "script_runner/ln_order.rs"]
+mod ln_order;
 
 use common::*;
 use fnv_esm::{LoadOrder, Plugin, Schema};
@@ -12,7 +14,8 @@ use fnv_game::script_runner::Moment;
 use fnv_game::GameData;
 use fnv_script::vm::XVal;
 use fnv_script::FunctionTable;
-use fnv_sim::{FormStore, RefTable, SimConfig, World};
+use fnv_sim::{FormId, FormStore, RefTable, SimConfig, World};
+use fnv_game::radical_cmds;
 use serde_json::Value as Json;
 
 fn glob(fid: u32, edid: &str) -> Vec<u8> {
@@ -26,6 +29,11 @@ struct Fixture {
 }
 
 fn fixture() -> Fixture {
+    fixture_named("SR.esm")
+}
+
+/// [`fixture`] with the plugin under another file name (radical!'s, #5922).
+fn fixture_named(plugin: &str) -> Fixture {
     let globs = [
         glob(0x800, "SROrder"),
         glob(0x801, "SRLoads"),
@@ -36,6 +44,7 @@ fn fixture() -> Fixture {
         glob(0x806, "SRRefRead"),
         glob(0x807, "SRTplRead"),
         glob(0x808, "SRQuestRead"),
+        glob(0x809, "SRRadical"),
     ]
     .concat();
     let scpt = |fid, edid: &str, vars: &[(u32, &str, u8)]| {
@@ -43,7 +52,20 @@ fn fixture() -> Fixture {
         fields.extend(unit(0, &script(&[(0, None, vec![])]), vars, &[]));
         record(b"SCPT", 0, fid, &fields)
     };
+    // radical!'s root function, found by its editor ID: compiled extender bytes and no
+    // source text, as the mod ships it, run from the bytes (route 1):
+    //   Begin Function { }  let iStep := 1  set SRRadical to SRRadical + iStep  End
+    let st = |op: u16, body: &[u8]| [op.to_le_bytes().to_vec(), (body.len() as u16).to_le_bytes().to_vec(), body.to_vec()].concat();
+    let let_step = [vec![1u8], 11u16.to_le_bytes().to_vec(), vec![b'V', 1, 0, 0, 1, 0, b'B', 1, 0x00]].concat();
+    let sum = b" G\x01\x00 s\x01\x00 +".to_vec();
+    let set = [vec![b'G', 1, 0], (sum.len() as u16).to_le_bytes().to_vec(), sum].concat();
+    let body = [st(0x1539, &let_step), st(0x15, &set), st(0x11, &[])].concat();
+    let begin = st(0x10, &[0x000Du16.to_le_bytes().to_vec(), (body.len() as u32).to_le_bytes().to_vec(), vec![1, 0, 0]].concat());
+    let bytes = [st(0x1D, &[]), begin, body].concat();
+    let mut radical = vec![sub(b"EDID", z("RadicalInit"))];
+    radical.extend(unit(0, &bytes, &[(1, "iStep", 1)], &[0x809]));
     let scripts = [
+        record(b"SCPT", 0, 0x813, &radical),
         scpt(0x810, "SRDirectActorScript", &[(1, "ActorFlag", 1)]),
         scpt(0x811, "SRTplActorScript", &[(1, "TplFlag", 1)]),
         scpt(0x812, "SRQuestScript", &[(1, "QuestFlag", 1)]),
@@ -87,7 +109,7 @@ fn fixture() -> Fixture {
         top(b"CELL", &cell),
     ]
     .concat();
-    let plugins = vec![Plugin::parse(&bytes, "SR.esm".into()).unwrap()];
+    let plugins = vec![Plugin::parse(&bytes, plugin.into()).unwrap()];
     let lo = LoadOrder::new(&plugins).unwrap();
     let schema = Schema::load_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/fnv")).unwrap();
     let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/script/functions.json");
@@ -233,7 +255,7 @@ fn registered_files_last_for_the_session() {
     let mut g2 = game(&f);
     g2.put_session(session);
     g2.run_script_runner(Moment::Load);
-    assert_eq!(value(&mut g2, "SRLoads"), 111.0, "gl_top, ln_both and the registered gl_extra");
+    assert_eq!(value(&mut g2, "SRLoads"), 111.0, "ln_both, gl_top and the registered gl_extra");
 }
 
 #[test]
@@ -518,4 +540,82 @@ fn udf_files_compile_without_running_and_name_what_is_unknown() {
     assert_eq!(row("sub\\unknown.txt").result, Ok(vec!["UdfScanNoSuchFn".to_string(), "UdfScanOtherMissing".to_string()]));
 
     std::fs::remove_dir_all(&base).ok();
+}
+
+/// radical! (#5922): with `Radical.esp` in the load order the plugin "Radical" is reported
+/// (its RadicalInit returns under version 20) and RadicalInit runs after a new game and
+/// each load, not at the restart; without the plugin, neither.
+#[test]
+fn radical_reports_its_plugin_and_runs_radical_init_after_a_new_game_and_each_load() {
+    let _guard = files();
+    let f = fixture_named("Radical.esp");
+    let mut g = game(&f);
+    assert_eq!(value(&mut g, "GetPluginVersion \"Radical\""), 33.0);
+    assert_eq!(value(&mut g, "IsPluginInstalled \"radical\""), 1.0);
+    let row = "Radical.esp start: RadicalInit";
+    let runs = g.run_script_runner(Moment::Restart);
+    assert!(runs.iter().all(|r| r.path != row), "{runs:?}");
+    assert_eq!(value(&mut g, "SRRadical"), 0.0);
+    let runs = g.run_script_runner(Moment::NewGame);
+    assert_eq!(runs.first().map(|r| (r.path.as_str(), r.result.clone())), Some((row, Ok(()))), "first, before the folder's files");
+    assert_eq!(value(&mut g, "SRRadical"), 1.0);
+    g.run_script_runner(Moment::Load);
+    assert_eq!(value(&mut g, "SRRadical"), 2.0);
+
+    let f = fixture();
+    let mut g = game(&f);
+    assert_eq!(value(&mut g, "GetPluginVersion \"Radical\""), -1.0);
+    assert_eq!(value(&mut g, "IsPluginInstalled \"Radical\""), 0.0);
+    assert!(g.run_script_runner(Moment::NewGame).iter().all(|r| r.path != row));
+    assert_eq!(value(&mut g, "SRRadical"), 0.0);
+}
+
+/// radical!'s own commands (#5922, `fnv_game::radical_cmds`) and xNVSE's foot IK pair
+/// (`fnv_game::nvse_fik`): on the player the switches take effect and the queries answer;
+/// on no reference they give 0.
+#[test]
+fn radical_commands_switch_foot_ik_and_the_travel_heading_and_answer_their_queries() {
+    let _guard = files();
+    let f = fixture_named("Radical.esp");
+    let mut g = game(&f);
+    let p = FormId::PLAYER_REF;
+
+    // xNVSE: on by default, off and on again per actor.
+    assert_eq!(value(&mut g, "player.GetActorFIKstatus"), 1.0);
+    assert_eq!(value(&mut g, "player.SetActorFIKstatus 0"), 1.0);
+    assert_eq!(value(&mut g, "player.GetFIK"), 0.0);
+    assert!(!g.foot_ik_allowed(p));
+    assert_eq!(value(&mut g, "player.SetFIK 1"), 1.0);
+    assert!(g.foot_ik_allowed(p));
+
+    // radical!'s suppression of the player's foot IK, its gate for skating.
+    assert_eq!(value(&mut g, "player.SkateTestGetFootIK"), 1.0);
+    assert_eq!(value(&mut g, "player.SkateTestSetFootIKDisabled 1"), 1.0);
+    assert_eq!(value(&mut g, "player.SkateTestGetFootIK"), 0.0);
+    assert!(!g.foot_ik_allowed(p));
+    assert_eq!(value(&mut g, "player.SkateTestSetFootIKDisabled 0"), 1.0);
+    assert!(g.foot_ik_allowed(p));
+
+    // The travel heading: set, then cleared.
+    assert_eq!(value(&mut g, "player.SkateTestSetTravelHeading 1 90"), 1.0);
+    assert_eq!(g.radical_cmds.travel_heading, Some(90.0));
+    assert_eq!(value(&mut g, "player.SkateTestSetTravelHeading 0 0"), 1.0);
+    assert_eq!(g.radical_cmds.travel_heading, None);
+
+    // Camera steering: state set; the gamepad and follow queries give 0.
+    assert_eq!(value(&mut g, "player.SkateTestCameraSteering 1 45 10 0"), 1.0);
+    assert_eq!((g.radical_cmds.steering.mode, g.radical_cmds.steering.look_limit), (1, 45.0));
+    assert_eq!(value(&mut g, "player.SkateTestCameraSteering 21 2 0 0"), 0.0);
+    assert_eq!(value(&mut g, "player.SkateTestCameraSteering 7 0 0 0"), 0.0);
+
+    // Without the board attached: no contact points, and the contact is not ready.
+    assert_eq!(value(&mut g, "player.SkateTestContactPoint 1 2"), radical_cmds::NO_POINT);
+    assert_eq!(value(&mut g, "player.SkateTestResolveBoardContact 0 0 8"), 0.0);
+    // The presentation commands keep their arguments and report ready.
+    assert_eq!(value(&mut g, "player.SkateTestOllieBoard 0.5 1"), 1.0);
+    assert_eq!(g.radical_cmds.last.get("skatetestollieboard"), Some(&vec![0.5, 1.0]));
+
+    // Player-only: on no reference they give 0 and change nothing.
+    assert_eq!(value(&mut g, "SkateTestSetFootIKDisabled 1"), 0.0);
+    assert!(g.foot_ik_allowed(p));
 }

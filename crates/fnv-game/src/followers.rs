@@ -82,9 +82,7 @@ impl Game<'_> {
 
     /// The player's teammates, sorted by FormID.
     pub fn teammates(&self) -> Vec<FormId> {
-        let mut out: Vec<FormId> = self.extra.iter().filter(|(r, e)| e.teammate && !e.dead && **r != FormId::PLAYER_REF).map(|(r, _)| *r).collect();
-        out.sort_unstable();
-        out
+        self.extra.iter().filter(|(r, e)| e.teammate && !e.dead && **r != FormId::PLAYER_REF).map(|(r, _)| *r).collect()
     }
 
     /// Whether `actor`'s current package is a Follow or Accompany package with the player
@@ -277,26 +275,35 @@ impl Game<'_> {
     /// left 89,686 units away in another worldspace and never walked to her Lonesome Road
     /// marker (observed: quest pilot, TTW sweep)]. Returns how many alarms were given.
     pub fn teammates_assist(&mut self) -> usize {
-        let mates: Vec<FormId> = self
-            .teammates()
-            .into_iter()
-            .filter(|&t| self.present(t) && self.detection.pairs.get(&(t, FormId::PLAYER_REF)).is_some_and(|(d, _)| d.band == Band::Detected))
-            .collect();
-        if mates.is_empty() {
-            return 0;
-        }
-        let foes: BTreeMap<FormId, [f32; 3]> = self
+        use std::ops::Bound::{Excluded, Unbounded};
+
+        self.extra.refresh_index();
+        let next_mate = |g: &Self, after| {
+            g.extra.index.teammates.range((after, Unbounded)).copied().find(|&t| {
+                g.extra.get(&t).is_some_and(|e| !e.dead) && g.present(t)
+                    && g.detection.pairs.get(&(t, FormId::PLAYER_REF)).is_some_and(|(d, _)| d.band == Band::Detected)
+            })
+        };
+        let Some(first) = next_mate(self, Unbounded) else { return 0 };
+        let mut foes: BTreeMap<FormId, [f32; 3]> = self
             .awareness
             .actors
             .iter()
             .filter(|(id, a)| a.state.in_combat() && a.targets.contains_key(&FormId::PLAYER_REF) && !self.is_teammate(**id))
             .filter_map(|(id, _)| self.world.peek(*id).map(|s| s.pos).or_else(|| self.world.placed.get(*id).map(|p| p.pos)).map(|p| (*id, p)))
             .collect();
+        foes.retain(|&foe, _| {
+            self.present(foe) && (self.hit_player_under_order(foe) || !self.unprovoked_scripted_fight(foe, FormId::PLAYER_REF))
+        });
         let pos = |g: &Self, r: FormId| g.world.peek(r).map(|s| s.pos).or_else(|| g.world.placed.get(r).map(|p| p.pos));
         let within = |a: [f32; 3], b: [f32; 3]| (a[0] - b[0]).hypot(a[1] - b[1]) <= ALARM_RADIUS;
         let player_at = self.space_of(FormId::PLAYER_REF).zip(pos(self, FormId::PLAYER_REF));
         let mut given = 0;
-        for t in mates {
+        // Hostility reads may fill caches. Release the index borrow before each
+        // call and resume in FormID order; those reads leave membership unchanged.
+        let mut next = Some(first);
+        while let Some(t) = next {
+            next = next_mate(self, Excluded(t));
             let (Some(here), Some(t_at)) = (self.space_of(t), pos(self, t)) else { continue };
             for (&foe, &at) in &foes {
                 if foe == t || self.is_dead(foe) {
@@ -320,6 +327,44 @@ impl Game<'_> {
         }
         given
     }
+}
+
+#[cfg(test)]
+#[test]
+fn assistance_refreshes_dirty_teammates_and_alarms_in_form_order() {
+    use crate::detection::Detection;
+    use crate::provocation::Note;
+
+    let mut fixture = crate::combat_style_session_tests::fixture();
+    let base = FormId(0xabc);
+    fixture.forms.sigs.insert(base, *b"NPC_");
+    fixture.data.actors.insert(base, crate::data::ActorDef { sig: *b"NPC_", ..Default::default() });
+    let mut game = crate::combat_style_session_tests::game(&fixture);
+    let player = FormId::PLAYER_REF;
+    let cell = FormId(0x123);
+    game.world.get(player).unwrap().cell = Some(cell);
+    let [first, second, dead, removed, foe] = std::array::from_fn(|_| {
+        game.world.place(base, Some(cell), [0.0; 3], [0.0; 3], 1).unwrap()
+    });
+    game.start_combat(foe, player);
+    game.begin_detection_round();
+    game.keep_round_hostility([((first, foe), true), ((second, foe), true)]);
+    for t in [removed, dead, second, first, player] {
+        game.extra.entry(t).or_default().teammate = true;
+        game.detection.pairs.insert((t, player), (Detection { band: Band::Detected, ..Default::default() }, 0.0));
+    }
+    game.extra.refresh_index();
+    game.extra.get_mut(&dead).unwrap().dead = true;
+    game.extra.remove(&removed);
+    game.extra.values_mut().for_each(|e| e.ignore_friendly_hits = true);
+    assert_eq!(game.teammates(), [first, second]);
+    assert_eq!(game.teammates_assist(), 2);
+    let helpers: Vec<_> = game.provocations.take_notes().into_iter().filter_map(|note| match note {
+        Note::Assists { helper, victim, attacker } if victim == player && attacker == foe => Some(helper),
+        _ => None,
+    }).collect();
+    assert_eq!(helpers, [first, second]);
+    assert_eq!(game.teammates_assist(), 0);
 }
 
 /// `actor.OpenTeammateContainer [ignoreTeammate]`: the container menu on the actor's

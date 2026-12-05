@@ -227,6 +227,10 @@ impl<B: Material, E: MaterialExtension> AsBindGroup for ExtendedMaterial<B, E> {
     fn bindless_descriptor() -> Option<BindlessDescriptor> {
         cbg::bindless_descriptor::<B, E>()
     }
+
+    fn bindless_descriptor_for_device(render_device: &RenderDevice) -> Option<BindlessDescriptor> {
+        cbg::bindless_descriptor_for_device::<B, E>(render_device)
+    }
 }
 
 impl<B: Material, E: MaterialExtension> Material for ExtendedMaterial<B, E> {

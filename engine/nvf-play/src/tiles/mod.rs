@@ -56,6 +56,8 @@ pub mod item_card;
 pub mod item_mod_menu;
 pub mod layout;
 #[cfg(test)]
+mod global_text_width_tests;
+#[cfg(test)]
 mod quick_loot_hud_alpha_tests;
 pub mod list;
 pub mod map_menu;
@@ -752,6 +754,10 @@ fn write(
     {
         let _span = info_span!("tiles::write::sync").entered();
         files.write(&mut rt.game);
+        // Menu expressions can read Globals even when the HUD writes are deferred.
+        if rt.game.ui_files.is_some() {
+            fonts.write_globals_widths(&mut rt.game.ui_tree);
+        }
     }
     let menus_span = info_span!("tiles::write::menus").entered();
     // T11: the pause column's Mods entry, while a mod's tiles are in the start menu.
@@ -794,7 +800,8 @@ fn write(
             let _span = info_span!("tiles::write::widths").entered();
             if rt.game.ui_files.is_some() { fonts.widths(&rt.game.ui_tree) } else { None }
         };
-        fnv_game::ui_hud::defer(&mut rt.game, shown, texts, widths);
+        let (measure, candidates) = widths.map_or((None, None), |(measure, candidates)| (Some(measure), Some(candidates)));
+        fnv_game::ui_hud::defer_with_candidates(&mut rt.game, shown, texts, measure, candidates);
         tell_counts(before, &rt.game, &fonts, true);
         return;
     }
@@ -822,7 +829,10 @@ fn write(
             notices::write(&mut rt.game.ui_tree, &shows, &fonts.hud_lines());
             // Their widths from the strings just written, before scripts read them, as
             // the other HUD texts' above.
-            fonts.write_notice_widths(&mut rt.game.ui_tree);
+            {
+                let _span = info_span!("tiles::write::notice_widths").entered();
+                fonts.write_notice_widths(&mut rt.game.ui_tree);
+            }
             for (line, last) in notices::describe(&shows).into_iter().zip(told.iter_mut()) {
                 if line.is_some() && line != *last {
                     info!("{}", line.as_deref().unwrap_or_default());
@@ -988,6 +998,7 @@ fn write_container(
     let menu = if container_menu::tiled(true, game, true) { game.ui_tree.menu(container_menu::CONTAINER_MENU) } else { None };
     st.menu = menu;
     let Some(menu) = menu else { return };
+    let mode_changed = st.set_virtualization(fonts.virtualize_lists());
     // What the model shows is read when it changed: an aid's figures run its conditions.
     let due = active.is_changed() || st.needs_snapshot(menu);
     // The load order's setting over NVForever's label.
@@ -1005,11 +1016,16 @@ fn write_container(
     let ui = &mut rt.game.ui_tree;
     let mut told = false;
     if let Some(s) = new {
+        let resized = st.shown().is_none_or(|old| old.lists.iter().zip(&s.lists).any(|(before, after)| before.rows != after.rows));
         if st.is_new(menu, &s) {
+            if mode_changed || resized {
+                item_menu::measure_list_rows(ui, &s, &mut st, &mut fonts);
+            }
             container_menu::write(ui, &s, &mut st);
             told = true;
         }
     }
+    item_menu::refresh_shown_windows(ui, &mut st, &mut fonts);
     let texts = menus::texts(ui, menu);
     // Each round's fonts as the tree stands then: a computed font follows what was just written.
     let mut write_sizes = |ui: &mut fnv_ui::Ui, sizes: &mut menus::SizesWritten| {

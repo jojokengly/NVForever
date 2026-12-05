@@ -127,7 +127,19 @@ actor meshes`]:
   this layout in other rigid hats, but asymmetric meshes can be ambiguous. Owner
   review tracks the threshold; observer check 168 asks for original-game parity.
 - A rigid part on **another bone is in that bone's own axes**: an ordinary child, node
-  transforms kept, no rotation added. Over the worn models of every ARMO in the ten
+  transforms kept, no rotation added. In `pipboy3000\pipboyarm.nif`, the root `NiNode` is
+  `PipBoyArm` (`Prn = Bip01 L ForeTwist`), `PipBoyArm:0` and `PipBoyArm:1` sit directly
+  under it, and named child `NiNode`s (`pipboyscreen`, `RadNeedle`, `TabKnob`,
+  `ScrollKnob`, `StatsGlow`, `ItemsGlow`, `DataGlow`, `PipBoyButton01`..`03`) own their
+  leaf shapes [observed: `fnvtool nif decode` on `Fallout - Meshes.bsa`]. [design:
+  `engine/nvf-assets/src/actor.rs::rigid_part_chain`] Spawning rigid parts preserves the
+  NIF's named root `NiNode` and named intermediate `NiNode`s under the attachment bone
+  instead of flattening all leaf shapes directly onto the bone. Preserving this hierarchy
+  keeps exact bind-pose world transforms while ensuring `GetChildBlocks "Bip01 L ForeTwist" 2`
+  sees the part root (`PipBoyArm`) rather than its first leaf mesh (`PipBoyArm:0`), so
+  scripted resets (`SetNifBlockTranslation/Rotation/Scale`) on the first child move the
+  whole Pip-Boy together instead of detaching the casing from its screen and controls.
+  Over the worn models of every ARMO in the ten
   masters (498 models, placed or not; `fnvtool actor meshes`, `armor_rigid_bones`), 61
   have unskinned shapes: 35 name `Bip01 Head`, 20 have no `Prn`, and 6 name
   `Bip01 L ForeTwist`, all of them Pip-Boys (`pipboy3000\pipboyarm.nif`,
@@ -227,8 +239,27 @@ actor meshes`]:
   forearm, plus a diamond (`Plane09:0`, `PimpBoyDiamond.dds`) on the case [observed:
   `fnvtool nif decode`]. So the sleeve shows the same way under either.
   The third-person body drawn in first person (`--first-person-body`, off by default)
-  still hides only the shapes the arms rig draws by name, so with such an outfit it keeps
-  its own arm partitions while its arms are hidden [open].
+  splits arm partitions (`ByPartition`, #2457) and arm-weighted triangles (`ByWeights`,
+  #3227) out of mixed upper-body shapes into companion `arm: true` draws so the body's
+  own arms move to `SHADOW_LAYER` while the first-person arms rig is up without hiding
+  the torso [design, #3227].
+- Outfits with neither `Arms…` shapes nor arm partitions (#3227). When an upper-body
+  model has no `Arms…` shape and no non-cap arm dismemberment partitions (for example a
+  mod outfit built as a single unnamed skinned shape without dismemberment partitions),
+  NVForever falls back to bone-weight selection (`fnv_actor::first_person::is_arm_bone`,
+  `partition_arm_triangles`): triangles of non-cap, non-sleeve skinned shapes whose
+  combined vertex weight on arm/hand bones (`Bip01 L/R UpperArm`, `UpArmTwistBone`,
+  `Forearm`, `ForeTwist*`, `Hand*`, `Thumb*`, `Finger*`; observed in
+  `meshes\characters\_male\skeleton.nif` and `meshes\characters\_1stperson\skeleton.nif`)
+  is positive and at least half their total weight are drawn on the first-person arms rig
+  (with weights on third-person-only bones such as `Bip01 L/RPauldron` or
+  `Bip01 R ForeTwistDriver` zeroed and re-normalised) and split into companion `arm: true`
+  draws on the third-person body [design, #3227]. Each upper-body model logs how its
+  first-person arms were found (`by name`, `by partition`, `by weights`, or `none`).
+  [design, #5354] The upright first-person body stands four skeleton units behind
+  the view. Starting at 0.96 radians below level, it eases up to twelve units farther
+  back at straight down to move the open collar out of view. This moves the visible
+  body rig along the floor while keeping the view, weapon rig and simulation position fixed.
 - Hair-shader shapes (BSShaderFlags bit 18) carry a mask in their vertex colours, not a
   colour: red 0.04–0.39 with green and blue at 1 in `hairbase.nif` and
   `beardmustachecurly.nif` [observed]; multiplied in, hair turns cyan. They are not
@@ -446,6 +477,14 @@ paths**: trimmed, `/` → `\`, lower case, leading `\` removed, prefixed with `m
   game draws, and every NPC_ naming a real skeleton names this one].
 
 ### 2.3 Worn armour
+
+[design, #5474] Player rig rebuilds use session MODL (male, index 0) and MOD3
+(female, index 1) worn-model paths from SetBipedModelPath, SetBipedModelPathAlt and
+SetBipedModelPathEx for equipped armour and its addons. An empty override restores
+the authored path for that sex. A missing female model uses the effective male
+path. Both rigs use the normalized model paths, and the first-person rig still
+checks for its usual 1st variant. An effective path change rebuilds the rigs even
+when the equipment is unchanged.
 
 Owner statement 2026-10-08: an NPC carrying two outfits wears the one with the better
 protection by DT and DR. Rule as implemented [hypothesis for the details]:

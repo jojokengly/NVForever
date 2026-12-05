@@ -87,20 +87,21 @@ The movement clips play at the ground speed over the speed their own strides car
 the ground speed]. **First-person pistol pace (#4941).** In the arms rig alone, with a
 pistol drawn (`1hp`, the clips `_1stperson\locomotion\1hp*.kf`), standing, on the adult's
 unhurt clips, they play instead at `pace × speed / full speed`: the full speed is the
-gait's in `MoveSpeeds::OBSERVED` (walk 86.8, run 344 units/s), times
-`1 − back share × (1 − BACK_SPEED_FRACTION)` as `nvf_play::player::velocity` slows a back
-step; the pace is `FIRST_PERSON_PISTOL_WALK_PACE` 1.23 walking and
+gait's in `MoveSpeeds::OBSERVED` (walk 86.8, run 344 units/s) times
+`nvf_play::player::direction_speed_share` in the clips' direction, of what the weapon out
+keeps (`WeaponPace`), as `nvf_play::player::velocity_with` moves the player (#5027); the
+pace is `FIRST_PERSON_PISTOL_WALK_PACE` 1.23 walking and
 `FIRST_PERSON_PISTOL_RUN_PACE` 1.144 running (`first_person_pace`). At full speed that is
 1.94 steps a second walking forward, 2.17 back, 2.05 sideways and 2.86 running, against
 the original's 1.94, 2.18, 1.88–2.06 and 2.81–2.91 [observed: animation.md §9.5; the
 reporter's video of 2026-11-29, 1.88 walking and 2.73–2.93 running]; the ground-speed match
 gave 1.68 and 2.38. A slower or faster player (armour, a sprint) steps in proportion. The
-constants are a fit [design]. The original's own ground speed with the pistol out is lower
-than ours and differs by direction (76.8 forward, 83.1 back, 62.3 sideways, 309.1 running,
-physics.md §6.3), but its step rates go as the clips' cycles in every direction. So at full
-speed the pace is the rate, whatever the speed there (animation.md §9.5). When
-`nvf_play`'s speeds come to follow the original's, the full speed `first_person_pace`
-divides by has to follow them too, or the bob slows with the speed.
+constants are a fit [design]. The original's own ground speed with the pistol out differs by
+direction (76.8 forward, 83.1 back, 62.3 sideways, 309.1 running, physics.md §6.3), and
+`nvf_play` moves at its fit since #5027, but its step rates go as the clips' cycles in every
+direction. So at full speed the pace is the rate, whatever the speed there (animation.md
+§9.5). The full speed `first_person_pace` divides by follows the player's own
+(`WeaponPace`), so the bob keeps its rate.
 Left on the ground-speed match: the third-person rig, other weapons, fists and a holstered
 pistol (the `mt` clips), sneaking, swimming, limping (`locomotion\hurt\`, whose rate
 already matches the original's) and the toddler. What keeps time with the first-person
@@ -665,7 +666,7 @@ keeps Left Shift [design, #3000: the maintainer's decision on #3002]) runs faste
 by eye; the speed and the AP rate the request's in #3000].
 
 - **Speed**: a full sprint is 1.45 × (`sprint::SPRINT_SPEED`) the speed the player would run
-  at, applied in `player::step` after every pace there (crippled legs, `RunPace`, `PerkSpeed`,
+  at, applied in `player::step` after every pace there (crippled legs, `WeaponPace`, `PerkSpeed`,
   `ReloadPace`, `StatSpeed`, the tweaks' wading and strafe paces), so whatever changes a run
   changes a sprint alike. Always from the run: walking (Always Run off) a sprint is the
   run's 1.45 too (#3000). The velocity goes from the gait's (walk or run) to the
@@ -733,7 +734,7 @@ by eye; the speed and the AP rate the request's in #3000].
   speed over theirs, up to 2.5 ×; no sprint clip exists: upstream closed #2176, the data has
   none) and the body leans 4° forward about its feet (`sprint_view::lean`).
 - **Perks and effects**: the Modify Run Speed perks (`PerkSpeed`, `combat::perk_speed`), Speed
-  Mult and the armour (`StatSpeed`), the two-handed weapon's run (`RunPace`), crippled legs
+  Mult and the armour (`StatSpeed`), the weapon out (`WeaponPace`), crippled legs
   and the reload pace all scale the sprint as the run. The most AP (Agility, Action Boy/Girl,
   chems such as Jet, the armour's AP effects: base, modifiers and temporary changes of the
   actor value) sets how long a sprint lasts; the Action Point Regen perks (Nerves of Steel and

@@ -44,6 +44,52 @@ pub mod sinking;
 pub mod step_lift;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod ray_routing_tests {
+    use super::*;
+    use fnv_phys::actors::HitVolume;
+
+    #[test]
+    fn actor_excluding_rays_leave_pose_refresh_pending() {
+        let mut phys = PhysState::default();
+        let volume = HitVolume { feet: [40.0, 200.0, 0.0], radius: 10.0, height: 60.0, dead: false };
+        phys.world.set_actor_volume(1, volume);
+        phys.world.update_queries();
+        phys.world.set_actor_volume(1, HitVolume { feet: [40.0, 0.0, 0.0], ..volume });
+        let before = phys.world.refresh_stats();
+        let origin = [0.0, 0.0, 30.0];
+        let dir = [1.0, 0.0, 0.0];
+        assert!(phys.ray(origin, dir, 100.0, Filter { no_actors: true, ..Default::default() }).is_none());
+        assert!(phys.ray_all(origin, dir, 100.0, Filter {
+            exclude_layers: fnv_phys::layers::actor_volumes(),
+            ..Default::default()
+        }).is_empty());
+        assert!(phys.ground_below([40.0, 0.0, 30.0], 60.0, 60.0).is_none());
+        assert!(phys.ray([0.0, -200.0, 30.0], dir, 100.0, Filter::default()).is_none());
+        assert_eq!(phys.world.refresh_stats().refreshes, before.refreshes);
+        let hit = phys.ray(origin, dir, 100.0, Filter::default()).unwrap();
+        assert!(matches!(hit.owner, Owner::Actor { form_id: 1, .. }));
+    }
+
+    #[test]
+    fn actor_including_rays_see_body_controller_and_pose_changes_together() {
+        let mut phys = PhysState::default();
+        let volume = HitVolume { feet: [40.0, 200.0, 0.0], radius: 10.0, height: 60.0, dead: false };
+        phys.world.set_actor_volume(1, volume);
+        let mut controller = phys.world.add_character(2, CharacterParams::default(), [80.0, 200.0, 0.0]);
+        phys.world.update_queries();
+        phys.world.set_actor_volume(1, HitVolume { feet: [40.0, 0.0, 0.0], ..volume });
+        phys.world.place_character(&mut controller, [80.0, 0.0, 0.0]);
+        let heights = [0.0; fnv_world::land::SIDE * fnv_world::land::SIDE];
+        phys.world.insert_terrain(fnv_phys::PreparedTerrain::new(&PhysParams::default(), (0, 0), &heights));
+        let hits = phys.ray_all([0.0, 0.0, 30.0], [1.0, 0.0, 0.0], 150.0, Filter::default());
+        assert!(hits.iter().any(|h| matches!(h.owner, Owner::Actor { form_id: 1, .. })));
+        assert!(hits.iter().any(|h| matches!(h.owner, Owner::Character { id: 2 })));
+        let ground = phys.ground_below([100.0, 100.0, 25.0], 30.0, 100.0).unwrap();
+        assert!(matches!(ground.owner, Owner::Terrain { x: 0, y: 0 }));
+    }
+}
 mod trace;
 
 use crate::dropped;
@@ -61,7 +107,7 @@ use fnv_world::transform::{max_diff, ref_angles, ref_rotation};
 use fnv_world::{cell_of, Placement, WorldIndex, CELL_SIZE};
 use nvf_assets::GameData;
 use prepare::{ms_since, Job, ModelCache, Prepared, RefShapes, Source};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -98,6 +144,9 @@ pub struct PhysState {
     pub ref_cell: HashMap<u32, PhysCell>,
     /// References created at run time (dropped items) that have collision now.
     pub created: BTreeMap<u32, CreatedBody>,
+    /// Ash and goo piles left without collision ([`dropped::is_static_pile`], #5909),
+    /// each logged once.
+    pub static_piles: HashSet<u32>,
     /// Monotonic revision bumped whenever `ref_cell` or `created` changes membership so
     /// caches keyed on loaded physics refs (e.g. `crate::mines`) never alias equal-length
     /// cell swaps [design].
@@ -244,6 +293,7 @@ impl Default for PhysState {
             cells: BTreeMap::new(),
             ref_cell: HashMap::new(),
             created: BTreeMap::new(),
+            static_piles: HashSet::new(),
             ref_cell_or_created_rev: 0,
             placed_dynamic: BTreeMap::new(),
             moved_now: Vec::new(),
@@ -408,6 +458,8 @@ pub enum NpcSpotRefused {
 /// game units [design: its body and what stands next to it; what reaches further over
 /// the border is not known until that square is in].
 const NPC_SPOT_MARGIN: f32 = 256.0;
+
+pub(crate) mod itr_contacts;
 
 /// Shared actor slope limit [design, #2511; physics.md §6.4.1/§6.9]: below the cone
 /// face's angle so thin walls higher than the step height block actors too.
@@ -751,10 +803,9 @@ pub struct LoadCtx<'a> {
 /// present for the simulation, whether or not it holds state for the reference (under an
 /// enable parent `World::is_enabled` ignores the reference's own Initially Disabled flag;
 /// nothing sends a `RefChanged` for a reference whose state never changed, so this is
-/// its only chance). A placed type the simulation's table leaves out, which
-/// `SimState::present` takes for enabled, goes by its own flag.
+/// its only chance). A placed type absent from the simulation goes by its own flag.
 pub fn in_world(sim: &SimState, pl: &Placement) -> bool {
-    !pl.deleted() && sim.present(pl.form_id) && sim.world.is_enabled(FormId(pl.form_id)).unwrap_or(!pl.initially_disabled())
+    !pl.deleted() && sim.world.present_or(FormId(pl.form_id), !pl.initially_disabled())
 }
 
 impl PhysState {
@@ -1044,8 +1095,16 @@ impl PhysState {
         if let Some(c) = &self.player {
             filter.exclude.push(c.key());
         }
-        self.world.update_queries();
-        self.world.queries().ray(origin, dir, max_distance, &filter)
+        // What the filter leaves out decides what the refresh costs: a ray that leaves
+        // actor hit volumes out skips a hit-volume-only rebuild (#4962); one that can hit
+        // them asks for the full query. `queries_for_ray` would also skip the rebuild for a
+        // ray its volumes say it cannot reach, at a sweep of every actor's bounds per ray,
+        // which measured slower here (#5397).
+        if filter.skips_actor_volumes() {
+            self.world.queries_no_hitvol().ray(origin, dir, max_distance, &filter)
+        } else {
+            self.world.queries().ray(origin, dir, max_distance, &filter)
+        }
     }
 
     /// Every hit of a ray (game space), nearest first, never the player's own capsule.
@@ -1053,8 +1112,11 @@ impl PhysState {
         if let Some(c) = &self.player {
             filter.exclude.push(c.key());
         }
-        self.world.update_queries();
-        self.world.queries().ray_all(origin, dir, max_distance, &filter)
+        if filter.skips_actor_volumes() {
+            self.world.queries_no_hitvol().ray_all(origin, dir, max_distance, &filter)
+        } else {
+            self.world.queries().ray_all(origin, dir, max_distance, &filter)
+        }
     }
 
     /// What stands under `at`, from `up` above it to `down` below, ignoring the layers
@@ -1352,7 +1414,7 @@ impl PhysState {
             self.sync_created(ctx, form_id);
             return;
         }
-        if !ctx.sim.present(form_id) {
+        if !ctx.sim.world.present_or(FormId(form_id), true) {
             self.placed_dynamic.remove(&form_id);
             self.doors.remove(&form_id);
             self.animated.remove(&form_id);
@@ -1622,6 +1684,16 @@ impl PhysState {
     pub fn add_created(&mut self, ctx: &LoadCtx, id: u32) -> bool {
         let Some(s) = ctx.sim.world.peek(FormId(id)).filter(|s| dropped::present(s)) else { return false };
         let counts = &mut self.stats.counts;
+        // An ash or goo pile stays where it is made: no body, no collision (#5909).
+        if dropped::is_static_pile(ctx.sim.forms.get(s.base).and_then(|b| b.edid.as_deref())) {
+            let n = counts.entry("created_static_pile").or_default();
+            *n += 1;
+            if !self.static_piles.contains(&id) {
+                self.static_piles.insert(id);
+                info!("collision of dropped 0x{id:08X} not added: an ash or goo pile stays where it is made, at ({:.1}, {:.1}, {:.1})", s.pos[0], s.pos[1], s.pos[2]);
+            }
+            return false;
+        }
         let Some(path) = dropped::created_model_path(ctx.d, &ctx.sim.world, s.base, s.extra.mods) else {
             *counts.entry("created_no_model").or_default() += 1;
             return false;
@@ -1640,12 +1712,36 @@ impl PhysState {
                 return false;
             }
         };
+        // The drinking contest's bill and bottle (`fnv_game::drink_table`) stay where they were
+        // made: a prop, not loose items a falling body knocks over.
+        let objects = if fnv_game::drink_table::fixed_in_place(FormId(id)) && objects.iter().any(|o| o.motion == Motion::Dynamic) {
+            *self.stats.counts.entry("created_fixed_prop").or_default() += 1;
+            Arc::new(
+                objects
+                    .iter()
+                    .cloned()
+                    .map(|mut o| {
+                        if o.motion == Motion::Dynamic {
+                            o.motion = Motion::Static;
+                        }
+                        o
+                    })
+                    .collect(),
+            )
+        } else {
+            objects
+        };
         let joined = one_dynamic_body(&objects).map(|o| (objects.len(), o));
         let objects = match &joined {
             Some((_, o)) => Arc::new(vec![o.clone()]),
             None => objects,
         };
-        let pose = RefPose { form_id: id, position: s.pos, rotation: ref_rotation(s.rot), scale: 1.0 };
+        // A created reference that does not move keeps its scale (the arm-wrestling table made
+        // at 1.1, `fnv_game::armwrestle_table`); a loose one is at 1, as its pose is read back
+        // from its body at 1 (`settle_created`).
+        let still = !objects.iter().any(|o| o.motion == Motion::Dynamic);
+        let scale = if still { s.scale.unwrap_or(1.0) } else { 1.0 };
+        let pose = RefPose { form_id: id, position: s.pos, rotation: ref_rotation(s.rot), scale };
         // A panic converting or adding the bodies (`nvf_assets::guard`): no collision for
         // this reference, and nothing of it left in the world.
         let rep = match nvf_assets::guard::guarded(|| Ok(self.world.add_ref(&pose, &objects))) {
@@ -1858,6 +1954,12 @@ impl PhysState {
         }
         let params = npc_params(self.actor_heights.get(&id).copied());
         let start = [feet[0], feet[1], hit.point[2] + params.rest_gap(hit.shell)];
+        // The drawn ground is read before the character joins the world: adding it marks
+        // the bodies dirty, and a ray after would rebuild the whole broad/narrow phase for
+        // a ground the ray's filter leaves characters out of anyway (#5397).
+        let drawn = self
+            .ground_drawn([start[0], start[1], start[2] + 1.0], 1.0 + params.skin + DRAWN_FLOOR_WINDOW, Some(fnv_phys::Key::Character(id)))
+            .map(|(_, drawn)| drawn);
         let mut ch = self.world.add_character(id, params, start);
         ch.ignore_layers = fnv_phys::layers::character_ignores().union(fnv_phys::layers::actor_volumes());
         // A stuck actor's move is not swept again every step (`fnv_phys` `Held`, issue #1797).
@@ -1865,7 +1967,7 @@ impl PhysState {
         ch.hold_when_idle_static = true;
         let standing_height = ch.params.height;
         let mut b = NpcBody { prev_feet: ch.feet, ch, velocity: [0.0, 0.0], jump: false, sink: 0.0, lift: Default::default(), standing_height, sneak_crouch: false };
-        b.sink = drawn_sink(&b.ch, self.drawn_ground(&b.ch));
+        b.sink = drawn_sink(&b.ch, drawn);
         self.npcs.insert(id, b);
         true
     }
@@ -2046,19 +2148,35 @@ impl PhysState {
     /// loader (nearest first), load the cell under `feet` now if it is not in, and insert
     /// up to `budget` prepared cells, in request order.
     pub fn stream(&mut self, ctx: &LoadCtx, feet: [f32; 3], budget: usize) {
+        self.stream_with_unload_budget(ctx, feet, budget, usize::MAX);
+    }
+
+    fn stream_with_unload_budget(&mut self, ctx: &LoadCtx, feet: [f32; 3], budget: usize, unload_budget: usize) {
+        self.loader.poll();
         let mut known: Vec<PhysCell> = self.cells.keys().copied().collect();
         known.extend(self.loader.pending());
         let plan = cells::plan(self.space, &known, feet);
+        let mut unloads = 0;
         for c in plan.unload {
-            self.unload(c);
+            if !self.cells.contains_key(&c) {
+                self.loader.cancel(c);
+            } else if unloads < unload_budget {
+                self.unload(c);
+                unloads += 1;
+            }
         }
         let own = self.cell_at(feet);
-        for c in plan.load {
-            if c != own {
-                let work = self.work(ctx, c);
-                if !self.loader.request(c, work) {
-                    self.load(ctx, c);
+        let mut remaining = budget;
+        // The worker finishes jobs in request order. Insert the ready prefix through
+        // own, without changing that order or preparing the same cell twice.
+        if !self.cells.contains_key(&own) && self.loader.pending().any(|c| c == own) {
+            while let Some(prepared) = self.loader.pop_ready() {
+                let is_own = prepared.cell == own;
+                self.insert(ctx, prepared);
+                if is_own {
+                    break;
                 }
+                remaining = remaining.saturating_sub(1);
             }
         }
         if !self.cells.contains_key(&own) {
@@ -2070,8 +2188,16 @@ impl PhysState {
             }
             self.load(ctx, own);
         }
+        // The plan lists own and the immediate neighbors in center-first order.
+        // Own is already installed before neighbor work is submitted.
+        for c in plan.load.into_iter().filter(|&c| c != own) {
+            let work = self.work(ctx, c);
+            if !self.loader.request(c, work) {
+                self.load(ctx, c);
+            }
+        }
         self.loader.poll();
-        for _ in 0..budget {
+        for _ in 0..remaining {
             let Some(p) = self.loader.pop_ready() else { break };
             self.insert(ctx, p);
         }
@@ -2267,6 +2393,9 @@ fn travel(
     // Vault 3's way out (0x000EC6EB to WastelandNVmini) lands on NVVault3Entrance, placed
     // in the square to the west, so the player was put on the terrain inside it), as the start waits for them
     // (`ready_around`, #1103).
+    // The memory before the cells come in (#5687: a game ran out of memory a second after a
+    // travel; `crate::mem_status`).
+    info!("travel: memory before it: {}", crate::mem_status::MemNow::read());
     let centre = phys.cell_at(t.feet);
     let around: Vec<PhysCell> = match centre {
         PhysCell::Exterior(cx, cy) => cells::wanted((cx, cy)).into_iter().map(|(x, y)| PhysCell::Exterior(x, y)).collect(),
@@ -2441,8 +2570,13 @@ fn stream(
     let feet = phys.player.as_ref().map_or(player.feet, |c| c.feet);
     let ctx = LoadCtx { d: &d, sim: &sim, data: data.as_deref() };
     // Behind a loading screen a long frame does not show: take more prepared cells.
-    let budget = if loading.is_some_and(|l| l.unseen_frames()) { CELLS_BEHIND_LOADING_SCREEN } else { CELLS_PER_FRAME };
-    phys.stream(&ctx, feet, budget);
+    let covered = loading.is_some_and(|l| l.unseen_frames());
+    let budget = if covered { CELLS_BEHIND_LOADING_SCREEN } else { CELLS_PER_FRAME };
+    if !covered && playing {
+        phys.stream_with_unload_budget(&ctx, feet, budget, 2);
+    } else {
+        phys.stream(&ctx, feet, budget);
+    }
     // The broad phase takes in what was inserted now rather than in the player's first
     // step, so that the frame's streaming cost is measured in one place.
     let t = Instant::now();

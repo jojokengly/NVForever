@@ -35,6 +35,7 @@ use std::sync::Arc;
 
 pub use fnv_world::alt_textures::AltTexture;
 mod attachment;
+mod residency;
 pub mod geometry;
 pub use attachment::ModelObject;
 
@@ -103,6 +104,8 @@ pub struct PreparedModel {
     /// drives it (docs/spec-notes/model-lights.md): where it hangs in the rig, so that the
     /// light of a LIGH reference can follow its model (nvforever `lights.rs`).
     pub light: Option<ModelLight>,
+    /// Standalone light intensity animation for a LIGH source using this model.
+    pub light_dimmer: Option<Arc<ModelLightDimmer>>,
     /// The file joins Havok bodies with constraints (a swinging trap's log and chains,
     /// a hanging lamp): its rig is built though no sequence moves it, so that the bodies
     /// can move its nodes (nvforever `swing_traps.rs`).
@@ -112,6 +115,40 @@ pub struct PreparedModel {
     /// the blast throws them. Its rig is built too, so that the bodies can move its nodes
     /// once they fall (nvforever `wrecks.rs`).
     pub loose: bool,
+}
+
+/// An active standalone NiLightDimmerController and its target's rest values.
+#[derive(Debug)]
+pub struct ModelLightDimmer {
+    values: Channel<1>,
+    cycle: OwnCycle,
+    fallback: f32,
+    diffuse: Option<[f32; 3]>,
+}
+
+impl ModelLightDimmer {
+    /// Prepare a float track with finite controller timing and a stored fallback dimmer.
+    pub fn from_track(values: Channel<1>, cycle: OwnCycle, fallback: f32, diffuse: Option<[f32; 3]>) -> Option<Self> {
+        if ![cycle.start, cycle.stop, cycle.phase, cycle.frequency, cycle.stop - cycle.start].into_iter().all(f32::is_finite)
+            || cycle.stop < cycle.start
+        {
+            return None;
+        }
+        let fallback = if fallback.is_finite() { fallback } else { 1.0 };
+        Some(Self { values, cycle, fallback, diffuse })
+    }
+
+    /// The nonnegative intensity multiplier after elapsed seconds of playback.
+    pub fn at(&self, elapsed: f32) -> f32 {
+        let t = self.cycle.time(elapsed);
+        let sample = t.is_finite().then(|| self.values.sample(t)).flatten();
+        sample.map_or(self.fallback, |v| v[0]).max(0.0)
+    }
+
+    /// The target's undimmed colour for a LIGH with a black DATA colour.
+    pub fn diffuse(&self) -> Option<[f32; 3]> {
+        self.diffuse
+    }
 }
 
 /// A light inside a model whose colour or dimmer a sequence drives. Lights are not
@@ -235,9 +272,21 @@ impl BakedBillboards {
         let node = &model.nodes[b];
         let e = *self.made.entry(b).or_insert_with(|| {
             let above = rt * node_from_root(&model.nodes, node.parent);
-            let holder = commands.spawn((Transform::from_matrix(Mat4::from(above)), Visibility::Inherited, tag, ChildOf(parent))).id();
+            let holder = commands.spawn((
+                Transform::from_matrix(Mat4::from(above)),
+                Visibility::Inherited,
+                bevy::camera::visibility::NoCpuCulling,
+                tag,
+                ChildOf(parent),
+            )).id();
             let t = Transform::from_matrix(Mat4::from(node.local));
-            commands.spawn((t, Visibility::Inherited, Billboard { mode: node.billboard.unwrap_or(0), bind: t.rotation }, ChildOf(holder))).id()
+            commands.spawn((
+                t,
+                Visibility::Inherited,
+                bevy::camera::visibility::NoCpuCulling,
+                Billboard { mode: node.billboard.unwrap_or(0), bind: t.rotation },
+                ChildOf(holder),
+            )).id()
         });
         Some((e, node_from_root(&model.nodes, Some(b)).inverse() * s.transform))
     }
@@ -758,6 +807,31 @@ fn own_cycle(c: &Struct, flags: i64) -> OwnCycle {
     }
 }
 
+/// A free float controller targeting a point or spot light
+/// [hypothesis: docs/spec-notes/model-lights.md].
+fn model_light_dimmer(file: &NifFile, dec: &Decoded) -> Option<ModelLightDimmer> {
+    let kind = |index: i32| file.blocks.get(index as usize).map(|b| b.type_name.as_str());
+    file.blocks.iter().zip(&dec.blocks).filter(|(b, _)| b.type_name == "NiLightDimmerController").find_map(|(_, block)| {
+        let controller = block.as_ref().ok()?;
+        let flags = controller.int("flags").unwrap_or(0);
+        if flags & 0x8 == 0 || flags & 0x20 != 0 {
+            return None;
+        }
+        let target = controller.block_ref("target")?;
+        if !matches!(kind(target), Some("NiPointLight" | "NiSpotLight")) {
+            return None;
+        }
+        let light = dec.get(target)?;
+        let interp = controller.block_ref("interpolator")?;
+        let ValueTrack::Float(values) = value_track(dec, interp, kind(interp)?)? else { return None };
+        let diffuse = light.floats("diffuse_color")
+            .and_then(|c| c.get(..3))
+            .and_then(|c| <[f32; 3]>::try_from(c).ok())
+            .filter(|c| c.iter().all(|v| v.is_finite()) && c.iter().any(|v| *v > 0.0));
+        ModelLightDimmer::from_track(values, own_cycle(controller, flags), light.float("dimmer").unwrap_or(1.0), diffuse)
+    })
+}
+
 /// What a node controller no sequence drives plays.
 enum NodeTrack {
     Transform(Arc<TransformTrack>),
@@ -919,6 +993,10 @@ pub type MeshAndMaterial = (Handle<Mesh>, Handle<NifMaterial>);
 #[derive(Resource, Default)]
 pub struct ModelCache {
     map: HashMap<String, Option<Arc<PreparedModel>>>,
+    cpu_models: HashMap<String, Arc<residency::CpuModel>>,
+    /// Includes requests waiting for GPU texture admission. Such callers can release
+    /// their temporary model Arc before they spawn a persistent scene owner.
+    requested_cpu: HashSet<String>,
     /// The particle systems of files by archive path (`particles.rs`).
     pub(crate) particles: HashMap<String, Option<Arc<crate::particles::PreparedParticles>>>,
     /// The meshes of morphing shapes (`morph.rs`), rewritten every frame.
@@ -939,9 +1017,16 @@ pub struct ModelCache {
     /// The copy of the texture cache's list last sent to workers, with the cache's
     /// generation then; reused while a worker still holds it and the cache is unchanged.
     snapshot: Option<(u64, std::sync::Weak<TextureSnapshot>)>,
+    /// Precomputed model-space AABBs for immutable `RenderAssetUsages::RENDER_WORLD`
+    /// meshes so static spawns can attach `(Aabb, NoAutoAabb)` at spawn time.
+    static_aabbs: HashMap<AssetId<Mesh>, bevy::camera::primitives::Aabb>,
 }
 
 impl ModelCache {
+    /// Precomputed model-space AABB for a static (`RENDER_WORLD`, non-morphed) mesh, if cached.
+    pub fn static_mesh_aabb(&self, mesh: &Handle<Mesh>) -> Option<bevy::camera::primitives::Aabb> {
+        self.static_aabbs.get(&mesh.id()).copied()
+    }
     pub fn billboard(&self, id: u32) -> Option<Option<MeshAndMaterial>> {
         self.billboards.get(&id).cloned()
     }
@@ -949,10 +1034,14 @@ impl ModelCache {
         self.billboards.insert(id, b);
     }
     pub fn len(&self) -> usize {
-        self.map.len()
+        self.map.len() + self.cpu_models.len()
     }
     pub fn is_empty(&self) -> bool {
-        self.map.is_empty()
+        self.map.is_empty() && self.cpu_models.is_empty()
+    }
+
+    fn cache_request_in_flight(&self, key: &str) -> bool {
+        self.fetching.contains_key(key) || self.fetched.contains_key(key)
     }
 
     /// Models being prepared on worker threads or waiting to be taken in.
@@ -962,23 +1051,71 @@ impl ModelCache {
 
     /// Prepared models held now (remembered failures not counted).
     pub fn held(&self) -> usize {
-        self.map.values().filter(|m| m.is_some()).count()
+        self.map.values().filter(|m| m.is_some()).count() + self.cpu_models.len()
     }
 
     /// Drop the prepared models and tree billboards nothing else holds, after their grace
     /// time (`crate::release`); the number dropped.
-    pub fn release(&mut self, s: &mut crate::release::ModelSweeps, hints: &mut crate::release::ImageHints, materials: &Assets<NifMaterial>, now: f64, keep: crate::release::KeepLimits) -> usize {
+    pub fn release(&mut self, s: &mut crate::release::ModelSweeps, hints: &mut crate::release::ImageHints, materials: &Assets<NifMaterial>, now: f64, keep: crate::release::KeepLimits, cpu: Option<(crate::release::KeepLimits, &TextureCache)>) -> usize {
         use crate::release::held_beyond;
-        let entries = self.map.iter().filter_map(|(k, m)| m.as_ref().map(|m| (k.clone(), model_in_use(m))));
-        let drop = s.models.sweep_timed(now, entries.collect::<Vec<_>>(), keep.secs, keep.max, |_| None);
-        for (k, since) in &drop {
-            if let Some(Some(m)) = self.map.remove(k) {
-                let rig = m.rig.iter().flat_map(|r| &r.shapes).map(|s| &s.material);
-                for h in m.shapes.iter().map(|s| &s.material).chain(rig) {
-                    hints.note(materials, h, *since, now);
-                }
+        let expired_cpu = if let Some((limit, _)) = cpu {
+            let entries = self.map.iter().filter_map(|(key, model)| {
+                let model = model.as_ref().filter(|m| residency::has_cpu(m))?;
+                Some((key.clone(), self.requested_cpu.contains(key) || model_in_use(model)))
+            }).chain(self.cpu_models.keys().map(|key| (key.clone(), self.cache_request_in_flight(key))));
+            s.cpu_models.sweep_timed(now, entries, limit.secs, limit.max, |_| None)
+        } else {
+            Vec::new()
+        };
+        let mut dropped_models = 0;
+        let mut expired_resident = HashMap::new();
+        for (key, since) in expired_cpu {
+            if self.cpu_models.remove(&key).is_some() {
+                dropped_models += 1;
+            } else {
+                expired_resident.insert(key, since);
             }
         }
+        let entries = self.map.iter().filter_map(|(key, model)| {
+            let model = model.as_ref()?;
+            Some((key.clone(), self.requested_cpu.contains(key) || model_in_use(model)))
+        });
+        let victims = s.models.sweep_timed(now, entries, keep.secs, keep.max, |_| None);
+        let mut image_keys = None;
+        for (key, since) in victims {
+            let model = self.map[&key].as_deref().expect("sweep only selects prepared entries");
+            // A resident model also has to pass the GPU sweep's reuse floor.
+            // CPU expiry decides whether a GPU victim may keep a template.
+            if let Some((_, textures)) = cpu.filter(|_| {
+                expired_resident.remove(&key).is_none() && residency::has_cpu(model)
+            }) {
+                let template = residency::can_demote(model).then(|| {
+                    let keys = image_keys.get_or_insert_with(|| textures.reloadable_images());
+                    residency::CpuModel::capture(model, materials, keys)
+                }).flatten();
+                let Some(template) = template else {
+                    s.models.keep_idle(key, since);
+                    continue;
+                };
+                self.cpu_models.insert(key.clone(), Arc::new(template));
+            }
+            residency::note_images(model, hints, materials, since, now);
+            if let Some(Some(m)) = self.map.remove(&key) {
+                for s in &m.shapes {
+                    self.static_aabbs.remove(&s.mesh.id());
+                }
+                if let Some(rig) = &m.rig {
+                    for s in &rig.shapes {
+                        self.static_aabbs.remove(&s.mesh.id());
+                    }
+                }
+            }
+            dropped_models += 1;
+        }
+        for (key, since) in expired_resident {
+            s.cpu_models.keep_idle(key, since);
+        }
+        self.requested_cpu.clear();
         let entries = self.billboards.iter().filter_map(|(&k, b)| b.as_ref().map(|(m, t)| (k, held_beyond(m, 1) || held_beyond(t, 1))));
         let gone = s.billboards.sweep_timed(now, entries.collect::<Vec<_>>(), keep.secs, keep.max, |_| None);
         for (k, since) in &gone {
@@ -1005,7 +1142,7 @@ impl ModelCache {
                 }
             }
         }
-        drop.len() + gone.len() + fx.len()
+        dropped_models + gone.len() + fx.len()
     }
 }
 
@@ -1051,6 +1188,7 @@ fn model_in_use(m: &Arc<PreparedModel>) -> bool {
 /// The asset stores [`prepare_into`] puts a model's meshes, materials and skins into.
 pub(crate) trait ModelSink: TextureSource {
     fn data(&self) -> &GameData;
+    fn reload_texture(&mut self, key: &(String, TextureUsage)) -> Option<Handle<Image>>;
     fn mesh(&mut self, mesh: Mesh) -> Handle<Mesh>;
     fn material(&mut self, material: NifMaterial) -> Handle<NifMaterial>;
     fn bindposes(&mut self, binds: SkinnedMeshInverseBindposes) -> Handle<SkinnedMeshInverseBindposes>;
@@ -1065,6 +1203,7 @@ pub(crate) struct Stores<'a> {
     materials: &'a mut Assets<NifMaterial>,
     bindposes: &'a mut Assets<SkinnedMeshInverseBindposes>,
     morphs: &'a mut crate::morph::MorphMeshes,
+    static_aabbs: &'a mut HashMap<AssetId<Mesh>, bevy::camera::primitives::Aabb>,
 }
 
 impl TextureSource for Stores<'_> {
@@ -1095,11 +1234,24 @@ impl TextureSource for Stores<'_> {
 }
 
 impl ModelSink for Stores<'_> {
+    fn reload_texture(&mut self, key: &(String, TextureUsage)) -> Option<Handle<Image>> {
+        self.textures.textures.reload_key(key, self.textures.data, self.textures.images, self.textures.formats)
+    }
+
     fn data(&self) -> &GameData {
         self.textures.data
     }
     fn mesh(&mut self, mesh: Mesh) -> Handle<Mesh> {
-        self.meshes.add(mesh)
+        let aabb = if mesh.asset_usage == RenderAssetUsages::RENDER_WORLD {
+            bevy::camera::primitives::MeshAabb::get_aabb(&mesh)
+        } else {
+            None
+        };
+        let handle = self.meshes.add(mesh);
+        if let Some(aabb) = aabb {
+            self.static_aabbs.insert(handle.id(), aabb);
+        }
+        handle
     }
     fn material(&mut self, material: NifMaterial) -> Handle<NifMaterial> {
         self.materials.add(material)
@@ -1149,6 +1301,7 @@ pub(crate) struct DeferredAssets {
     materials: Vec<(Handle<NifMaterial>, NifMaterial)>,
     bindposes: Vec<(Handle<SkinnedMeshInverseBindposes>, SkinnedMeshInverseBindposes)>,
     morphs: Vec<(AssetId<Mesh>, Arc<crate::morph::ShapeMorph>)>,
+    static_aabbs: Vec<(AssetId<Mesh>, bevy::camera::primitives::Aabb)>,
 }
 
 impl TextureSource for Deferred {
@@ -1189,11 +1342,21 @@ impl TextureSource for Deferred {
 }
 
 impl ModelSink for Deferred {
+    fn reload_texture(&mut self, key: &(String, TextureUsage)) -> Option<Handle<Image>> {
+        crate::texture::worker_texture_key(key.clone(), &self.data, &self.cached, &self.workers, &self.providers.images, self.bc_supported)
+            .map(|(handle, _, _)| handle)
+    }
+
     fn data(&self) -> &GameData {
         &self.data
     }
     fn mesh(&mut self, mesh: Mesh) -> Handle<Mesh> {
         let h = self.providers.meshes.reserve_handle().typed::<Mesh>();
+        if mesh.asset_usage == RenderAssetUsages::RENDER_WORLD {
+            if let Some(aabb) = bevy::camera::primitives::MeshAabb::get_aabb(&mesh) {
+                self.out.static_aabbs.push((h.id(), aabb));
+            }
+        }
         self.out.meshes.push((h.clone(), mesh));
         h
     }
@@ -1225,6 +1388,127 @@ type Fetched = (Result<PreparedModel, String>, DeferredAssets);
 /// meshes, for the first-person copy and for a list of alternate textures (by the list's
 /// hash). The CPU mark keeps a copy without CPU meshes from answering
 /// [`ModelCtx::model_with_cpu`].
+/// A triangle's plane in the model's space: its unit normal in thousandths, turned to
+/// point to the positive side of its first non-zero axis, and its distance from the
+/// origin in sixteenths of a unit.
+type PlaneKey = [i32; 4];
+
+/// A triangle by its plane and its extent (smallest and largest corner).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PlaneTriangle {
+    plane: PlaneKey,
+    min: Vec3,
+    max: Vec3,
+}
+
+/// The triangles of `mesh` placed by `t` (the shape's transform below the model's root),
+/// by plane; degenerate ones are left out.
+fn plane_triangles(mesh: &Mesh, t: Affine3A) -> Vec<PlaneTriangle> {
+    let Some(VertexAttributeValues::Float32x3(p)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION) else { return Vec::new() };
+    let Some(indices) = mesh.indices() else { return Vec::new() };
+    let indices: Vec<usize> = indices.iter().collect();
+    indices
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .filter(|c| c.iter().all(|&i| i < p.len()))
+        .filter_map(|c| {
+            let [a, b, d] = [0, 1, 2].map(|k| t.transform_point3(Vec3::from_array(p[c[k]])));
+            let n = (b - a).cross(d - a).try_normalize()?;
+            let first = [n.x, n.y, n.z].into_iter().find(|v| v.abs() > 1e-3).unwrap_or(1.0);
+            let n = if first < 0.0 { -n } else { n };
+            let plane = [(n.x * 1000.0).round() as i32, (n.y * 1000.0).round() as i32, (n.z * 1000.0).round() as i32, (n.dot(a) * 16.0).round() as i32];
+            Some(PlaneTriangle { plane, min: a.min(b).min(d), max: a.max(b).max(d) })
+        })
+        .collect()
+}
+
+/// Side of the cells [`CoplanarTriangles`] files triangles under (units).
+const COPLANAR_CELL: f32 = 128.0;
+
+/// The triangles of a model's shapes taken so far, by plane and by the cells of
+/// [`COPLANAR_CELL`] units their extents touch, so a triangle is compared only with those
+/// near it (a floor of thousands of triangles in one plane stays cheap). A triangle
+/// touching more than [`MAX_CELLS`] cells is kept once, by plane alone.
+#[derive(Default)]
+struct CoplanarTriangles {
+    cells: HashMap<(PlaneKey, [i32; 3]), Vec<Extent>>,
+    large: HashMap<PlaneKey, Vec<Extent>>,
+}
+
+/// A triangle's smallest and largest corner.
+type Extent = (Vec3, Vec3);
+
+/// The most cells a triangle is filed under (see [`CoplanarTriangles`]).
+const MAX_CELLS: i32 = 16;
+
+/// The cells a triangle's extent touches, or none when it touches more than
+/// [`MAX_CELLS`].
+fn coplanar_cells(min: Vec3, max: Vec3) -> Option<impl Iterator<Item = [i32; 3]>> {
+    let lo = (min / COPLANAR_CELL).floor().as_ivec3();
+    let hi = (max / COPLANAR_CELL).floor().as_ivec3();
+    let n = (hi - lo + IVec3::ONE).as_i64vec3();
+    (n.x * n.y * n.z <= MAX_CELLS as i64).then(|| (lo.x..=hi.x).flat_map(move |x| (lo.y..=hi.y).flat_map(move |y| (lo.z..=hi.z).map(move |z| [x, y, z]))))
+}
+
+/// Whether two coplanar extents overlap by more than half a unit along two axes (not
+/// only along an edge).
+fn extents_overlap(a: Extent, b: Extent) -> bool {
+    let o = a.1.min(b.1) - a.0.max(b.0);
+    o.min_element() > -0.01 && [o.x, o.y, o.z].iter().filter(|&&v| v > 0.5).count() >= 2
+}
+
+impl CoplanarTriangles {
+    /// Whether `tri` lies on a triangle taken before: the same plane and extents that
+    /// overlap ([`extents_overlap`]).
+    fn overlaps(&self, tri: &PlaneTriangle) -> bool {
+        let e = (tri.min, tri.max);
+        let hit = |list: Option<&Vec<Extent>>| list.is_some_and(|l| l.iter().any(|&x| extents_overlap(e, x)));
+        if hit(self.large.get(&tri.plane)) {
+            return true;
+        }
+        match coplanar_cells(tri.min, tri.max) {
+            Some(mut cells) => cells.any(|cell| hit(self.cells.get(&(tri.plane, cell)))),
+            // A large triangle: against every filed one of its plane.
+            None => self.cells.iter().any(|((plane, _), l)| *plane == tri.plane && l.iter().any(|&x| extents_overlap(e, x))),
+        }
+    }
+
+    fn extend(&mut self, tris: Vec<PlaneTriangle>) {
+        for t in tris {
+            match coplanar_cells(t.min, t.max) {
+                Some(cells) => {
+                    for cell in cells {
+                        self.cells.entry((t.plane, cell)).or_default().push((t.min, t.max));
+                    }
+                }
+                None => self.large.entry(t.plane).or_default().push((t.min, t.max)),
+            }
+        }
+    }
+}
+
+/// Depth bias, towards the camera, of a shape that lies on an earlier shape of its model
+/// (#5798): the decal's constant ([`crate::nif_material::DECAL_BIAS`]), a
+/// few steps of the depth buffer.
+pub const COINCIDENT_BIAS: f32 = crate::nif_material::DECAL_BIAS as f32;
+
+/// A shape that lies on an earlier shape of its model, in the same plane (The Pitt's
+/// `dlcpittmarketmidstr2way01.nif`: the torn wallpaper `:1` over the bare wall `:0`, both
+/// alpha-tested; Lonesome Road's copy cuts the two into different triangles) is drawn
+/// over it: with the same depths both pass the
+/// depth test and the one drawn last would win, a different one from frame to frame. The
+/// original draws a model's shapes in their file order, so the later one lies on top
+/// [hypothesis, #5798]. Opaque and alpha-tested shapes only: on a blended shape the
+/// material's depth bias would also move it in the draw order. Returns whether it was set.
+fn draw_over_earlier(material: &mut NifMaterial) -> bool {
+    if !matches!(material.base.alpha_mode, AlphaMode::Opaque | AlphaMode::Mask(_)) {
+        return false;
+    }
+    material.base.depth_bias += COINCIDENT_BIAS;
+    true
+}
+
 fn model_key(path: &str, keep_cpu: bool, first_person: bool, swaps: &[AltTexture]) -> String {
     let mut key = if first_person { format!("{path}|1stperson") } else { path.to_string() };
     if keep_cpu {
@@ -1249,6 +1533,7 @@ pub struct ModelCtx<'w> {
     pub data: Res<'w, GameData>,
     pub formats: Option<Res<'w, CompressedImageFormatSupport>>,
     pub bindposes: ResMut<'w, Assets<SkinnedMeshInverseBindposes>>,
+    residency: Option<Res<'w, crate::release::ResidencyLimits>>,
 }
 
 impl ModelCtx<'_> {
@@ -1293,6 +1578,11 @@ impl ModelCtx<'_> {
         out
     }
 
+    /// Precomputed model-space AABB for a static (`RENDER_WORLD`, non-morphed) mesh, if cached.
+    pub fn static_mesh_aabb(&self, mesh: &Handle<Mesh>) -> Option<bevy::camera::primitives::Aabb> {
+        self.cache.static_mesh_aabb(mesh)
+    }
+
     /// The prepared model at `path` (loaded on first use).
     pub fn model(&mut self, path: &str) -> Option<Arc<PreparedModel>> {
         self.load(path, false)
@@ -1305,10 +1595,12 @@ impl ModelCtx<'_> {
         let path = fnv_vfs::normalize(path);
         let key = format!("{}|attachment", model_key(&path, false, false, &[]));
         if let Some(model) = self.cache.map.get(&key) { return model.clone(); }
+        let cache = &mut *self.cache;
         let mut stores = Stores {
             textures: StoreTextures { textures: &mut self.textures, data: &self.data, images: &mut self.images, formats: self.formats.as_deref() },
             meshes: &mut self.meshes, materials: &mut self.materials,
-            bindposes: &mut self.bindposes, morphs: &mut self.cache.morphs,
+            bindposes: &mut self.bindposes, morphs: &mut cache.morphs,
+            static_aabbs: &mut cache.static_aabbs,
         };
         let model = match crate::guard::guarded(|| prepare_unguarded(&mut stores, &path, false, false, &[], true, None)) {
             Ok(model) => Some(Arc::new(model)),
@@ -1331,6 +1623,7 @@ impl ModelCtx<'_> {
     pub fn model_with_cpu_ready(&mut self, path: &str) -> Option<Option<Arc<PreparedModel>>> {
         let path = fnv_vfs::normalize(path);
         let key = model_key(&path, true, false, &[]);
+        self.touch_cpu(&key);
         if let Some(m) = self.cache.map.get(&key) {
             return Some(m.clone());
         }
@@ -1348,6 +1641,7 @@ impl ModelCtx<'_> {
     pub fn request_model_with_cpu(&mut self, path: &str) {
         let path = fnv_vfs::normalize(path);
         let key = model_key(&path, true, false, &[]);
+        self.touch_cpu(&key);
         let c = &self.cache;
         if !(c.map.contains_key(&key) || c.fetched.contains_key(&key) || c.fetching.contains_key(&key)) {
             self.fetch(key, path, true, Vec::new(), &mut None);
@@ -1367,6 +1661,12 @@ impl ModelCtx<'_> {
         self.load_as(path, false, first_person, swaps)
     }
 
+    fn touch_cpu(&mut self, key: &str) {
+        if self.residency.as_deref().is_some_and(|policy| policy.cpu_models.is_some()) {
+            self.cache.requested_cpu.insert(key.to_owned());
+        }
+    }
+
     fn load(&mut self, path: &str, keep_cpu: bool) -> Option<Arc<PreparedModel>> {
         self.load_as(path, keep_cpu, false, &[])
     }
@@ -1376,6 +1676,9 @@ impl ModelCtx<'_> {
         // The first-person copy is kept apart from the model's own, and so is each
         // retextured copy (by its list's hash).
         let key = model_key(&path, keep_cpu, first_person, swaps);
+        if keep_cpu {
+            self.touch_cpu(&key);
+        }
         if let Some(m) = self.cache.map.get(&key) {
             return m.clone();
         }
@@ -1385,15 +1688,15 @@ impl ModelCtx<'_> {
         if let Some(f) = self.cache.fetched.remove(&key) {
             return self.take_in(key, f);
         }
-        let m = match self.prepare(&path, keep_cpu, first_person, swaps) {
+        let reused = self.cache.cpu_models.remove(&key).and_then(|model| model.restore(&mut self.stores()));
+        let m = match reused.map_or_else(|| self.prepare(&path, keep_cpu, first_person, swaps), Ok) {
             Ok(m) => Some(Arc::new(m)),
             Err(e) => {
                 crate::guard::failed(&mut self.cache.failures, "model", format!("{key}: {e}"));
                 None
             }
         };
-        self.cache.map.insert(key, m.clone());
-        m
+        self.cache_prepared(key, m)
     }
 
     /// Whether every model of `wanted` (path, alternate textures) is prepared (or known
@@ -1411,12 +1714,36 @@ impl ModelCtx<'_> {
                 continue;
             }
             ready = false;
-            if self.cache.fetching.contains_key(&key) || self.cache.fetched.contains_key(&key) {
-                continue;
-            }
-            self.fetch(key, path, false, swaps.to_vec(), &mut shared);
+            self.request_unprepared(key, path, swaps, &mut shared);
         }
         ready
+    }
+
+    /// Reserve finished preparations until a covered cell has spawned every reference.
+    pub fn reserve_models(
+        &mut self,
+        pending: &mut Vec<(String, Vec<AltTexture>)>,
+        reserved: &mut Vec<Arc<PreparedModel>>,
+    ) -> bool {
+        let mut shared = None;
+        pending.retain(|(path, swaps)| {
+            let path = fnv_vfs::normalize(path);
+            let key = model_key(&path, false, false, swaps);
+            if let Some(model) = self.cache.map.get(&key) {
+                reserved.extend(model.iter().cloned());
+                false
+            } else {
+                self.request_unprepared(key, path, swaps, &mut shared);
+                true
+            }
+        });
+        pending.is_empty()
+    }
+
+    fn request_unprepared(&mut self, key: String, path: String, swaps: &[AltTexture], shared: &mut Option<(Arc<TextureSnapshot>, Providers)>) {
+        if !self.cache.fetching.contains_key(&key) && !self.cache.fetched.contains_key(&key) {
+            self.fetch(key, path, false, swaps.to_vec(), shared);
+        }
     }
 
     /// Prepare the model at `path` (normalised) on a worker thread under `key`, taken in
@@ -1434,8 +1761,10 @@ impl ModelCtx<'_> {
         }
         let (cached, providers) = shared.clone().expect("made above");
         let mut sink = self.deferred_with(cached, providers);
+        let template = self.cache.cpu_models.get(&key).cloned();
         let task = crate::read_pool::read_pool().spawn(async move {
-            let m = prepare_into(&mut sink, &path, keep_cpu, false, &swaps);
+            let reused = template.and_then(|model| model.restore(&mut sink));
+            let m = reused.map_or_else(|| prepare_into(&mut sink, &path, keep_cpu, false, &swaps), Ok);
             (m, sink.out)
         });
         self.cache.fetching.insert(key, task);
@@ -1471,10 +1800,12 @@ impl ModelCtx<'_> {
 
     /// The main thread's stores as a sink (an actor part prepared here).
     pub(crate) fn stores(&mut self) -> Stores<'_> {
+        let cache = &mut *self.cache;
         Stores {
             textures: StoreTextures { textures: &mut self.textures, data: &self.data, images: &mut self.images, formats: self.formats.as_deref() },
             meshes: &mut self.meshes, materials: &mut self.materials,
-            bindposes: &mut self.bindposes, morphs: &mut self.cache.morphs,
+            bindposes: &mut self.bindposes, morphs: &mut cache.morphs,
+            static_aabbs: &mut cache.static_aabbs,
         }
     }
 
@@ -1497,6 +1828,9 @@ impl ModelCtx<'_> {
         }
         for (id, morph) in out.morphs {
             self.cache.morphs.add(id, morph);
+        }
+        for (id, aabb) in out.static_aabbs {
+            self.cache.static_aabbs.insert(id, aabb);
         }
     }
 
@@ -1548,6 +1882,10 @@ impl ModelCtx<'_> {
             return m.clone();
         }
         self.insert_deferred(out);
+        self.cache.cpu_models.remove(&key);
+        if m.as_ref().is_ok_and(residency::has_cpu) {
+            self.touch_cpu(&key);
+        }
         let m = match m {
             Ok(m) => Some(Arc::new(m)),
             Err(e) => {
@@ -1555,6 +1893,17 @@ impl ModelCtx<'_> {
                 None
             }
         };
+        self.cache_prepared(key, m)
+    }
+
+    fn cache_prepared(&mut self, key: String, m: Option<Arc<PreparedModel>>) -> Option<Arc<PreparedModel>> {
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        if let Some(model) = m.as_ref().filter(|_| crate::texture::terrain_bc1_prototype()) {
+            // Only the final shape materials count, after swaps and authored replacements.
+            let normals = model.shapes.iter().filter_map(|s| self.materials.get(&s.material))
+                .filter_map(|m| m.base.normal_map_texture.as_ref()).map(Handle::id);
+            self.textures.record_mesh_normals(normals);
+        }
         self.cache.map.insert(key, m.clone());
         m
     }
@@ -1567,10 +1916,12 @@ impl ModelCtx<'_> {
         if let Some(model) = self.cache.map.get(&key) {
             return model.clone();
         }
+        let cache = &mut *self.cache;
         let mut stores = Stores {
             textures: StoreTextures { textures: &mut self.textures, data: &self.data, images: &mut self.images, formats: self.formats.as_deref() },
             meshes: &mut self.meshes, materials: &mut self.materials,
-            bindposes: &mut self.bindposes, morphs: &mut self.cache.morphs,
+            bindposes: &mut self.bindposes, morphs: &mut cache.morphs,
+            static_aabbs: &mut cache.static_aabbs,
         };
         let model = crate::guard::guarded(|| prepare_unguarded(&mut stores, &path, false, false, &[], false, Some(clip)))
             .map(Arc::new).map_err(|e| warn!("anim object: {path}: {e}")).ok();
@@ -1579,12 +1930,14 @@ impl ModelCtx<'_> {
     }
 
     fn prepare(&mut self, path: &str, keep_cpu: bool, first_person: bool, swaps: &[AltTexture]) -> Result<PreparedModel, String> {
+        let cache = &mut *self.cache;
         let mut stores = Stores {
             textures: StoreTextures { textures: &mut self.textures, data: &self.data, images: &mut self.images, formats: self.formats.as_deref() },
             meshes: &mut self.meshes,
             materials: &mut self.materials,
             bindposes: &mut self.bindposes,
-            morphs: &mut self.cache.morphs,
+            morphs: &mut cache.morphs,
+            static_aabbs: &mut cache.static_aabbs,
         };
         prepare_into(&mut stores, path, keep_cpu, first_person, swaps)
     }
@@ -1635,6 +1988,7 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, keep_cpu: bool, firs
             nodes[*i].damage_stages = Some(field("min").zip(field("max")).unwrap_or((1, i32::MAX)));
         }
     }
+    out.light_dimmer = model_light_dimmer(&file, &dec).map(Arc::new);
     out.nodes = nodes;
     out.particles = file.blocks.iter().any(|b| matches!(b.type_name.as_str(), "NiParticleSystem" | "BSStripParticleSystem"));
     let root = objects.iter().find(|o| o.parent.is_none()).map(|r| r.block);
@@ -1842,6 +2196,10 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, keep_cpu: bool, firs
     // Shapes without the window flag drawn with an environment map, each with how
     // (nif.md §6 "Environment maps on other shapes").
     let mut other_env: Vec<String> = Vec::new();
+    // The triangles of the shapes taken so far, by plane (`plane_triangles`), and the
+    // shapes drawn over an earlier one they lie on (#5798).
+    let mut earlier_triangles = CoplanarTriangles::default();
+    let mut drawn_over: Vec<String> = Vec::new();
     for o in objects.iter().filter(|o| !o.is_node) {
         // Walk to the root: accumulate the transform below the root's own and look
         // for hidden ancestors.
@@ -1878,7 +2236,7 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, keep_cpu: bool, firs
         // Object LOD (the landscape's LOD chunks and blocks, nvforever lod.rs) takes no
         // authored set (#2981): its atlases are not the textures a pack's sets name.
         props.no_authored = is_lod_model(path);
-        props.animated_emissive = emissive_shapes.contains(&shape_name)
+        props.animated_emissive |= emissive_shapes.contains(&shape_name)
             || crate::nif_spawn::material_emissive_controlled(&file, &dec, o.block);
         props.animated_alpha = alpha_shapes.contains(&shape_name);
         if props.is_helper(shaded) {
@@ -1916,9 +2274,19 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, keep_cpu: bool, firs
             })
         });
         // The normal map's tangents: those the file stores (crate::tangents).
-        let (material, missing_diffuse) = shape_material_with(&props, &mut mesh, sink, crate::tangents::Tangents::Stored(&stored));
+        let (mut material, missing_diffuse) = shape_material_with(&props, &mut mesh, sink, crate::tangents::Tangents::Stored(&stored));
         if !rejected.accept_mesh(o.block, &mesh) {
             continue;
+        }
+        // Not on object LOD, which nvforever's lod.rs pushes back with a bias of its own
+        // (and whose large blocks would only cost time here).
+        if !props.no_authored {
+            let planar = plane_triangles(&mesh, t);
+            let repeated = planar.iter().filter(|tri| earlier_triangles.overlaps(tri)).count();
+            if repeated > 0 && draw_over_earlier(&mut material) {
+                drawn_over.push(format!("{shape_name} ({repeated} triangles)"));
+            }
+            earlier_triangles.extend(planar);
         }
         if material.extension.env.x > 0.0 && material.extension.env_how.z > 0.5 {
             let over = if matches!(material.base.alpha_mode, AlphaMode::Premultiplied) { "over the blend" } else { "added" };
@@ -2020,6 +2388,9 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, keep_cpu: bool, firs
     if !env_shapes.is_empty() {
         info!("{path}: {} shape(s) with a window environment map ({env_how}): {}", env_shapes.len(), env_shapes.join(", "));
     }
+    if !drawn_over.is_empty() {
+        info!("{path}: {} shape(s) drawn over an earlier shape they lie on: {}", drawn_over.len(), drawn_over.join("; "));
+    }
     if !other_env.is_empty() {
         info!("{path}: {} shape(s) with an environment map, no window flag: {}", other_env.len(), other_env.join("; "));
     }
@@ -2036,6 +2407,75 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, keep_cpu: bool, firs
 mod tests {
     use super::*;
     use fnv_nif::scene::Transform as NifTransform;
+
+    fn quad(z: f32, flip: bool) -> Mesh {
+        let mut m = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default());
+        let p = vec![[0.0, 0.0, z], [40.0, 0.0, z], [40.0, 190.0, z], [0.0, 190.0, z]];
+        m.insert_attribute(Mesh::ATTRIBUTE_POSITION, p);
+        // Flipped: each triangle wound the other way (its corners in another order).
+        let indices = if flip { vec![2, 1, 0, 3, 2, 0] } else { vec![0, 1, 2, 0, 2, 3] };
+        m.insert_indices(bevy::mesh::Indices::U16(indices));
+        m
+    }
+
+    /// #5798: a shape lying on an earlier one is found whether its triangles are the same,
+    /// wound the other way or cut differently; a parallel plane 0.4 units off, or a panel
+    /// that only meets the earlier one along an edge, is not; the shape's transform
+    /// places it.
+    #[test]
+    fn a_shape_lying_on_an_earlier_one_is_found() {
+        let mut earlier = CoplanarTriangles::default();
+        earlier.extend(plane_triangles(&quad(21.6, false), Affine3A::IDENTITY));
+        let on = |m: &Mesh, t: Affine3A| plane_triangles(m, t).iter().filter(|tri| earlier.overlaps(tri)).count();
+        assert_eq!(on(&quad(21.6, false), Affine3A::IDENTITY), 2, "the same panel");
+        assert_eq!(on(&quad(21.6, true), Affine3A::IDENTITY), 2, "wound the other way");
+        let mut strip = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default());
+        strip.insert_attribute(Mesh::ATTRIBUTE_POSITION, vec![[10.0, 20.0, 21.6], [30.0, 20.0, 21.6], [30.0, 60.0, 21.6]]);
+        strip.insert_indices(bevy::mesh::Indices::U16(vec![0, 1, 2]));
+        assert_eq!(on(&strip, Affine3A::IDENTITY), 1, "a strip cut differently, inside the panel");
+        assert_eq!(on(&quad(22.0, false), Affine3A::IDENTITY), 0, "a parallel plane 0.4 units off");
+        assert_eq!(on(&quad(21.6, false), Affine3A::from_translation(Vec3::new(40.0, 0.0, 0.0))), 0, "beside it, meeting along an edge");
+        assert_eq!(on(&quad(0.0, false), Affine3A::from_translation(Vec3::new(0.0, 0.0, 21.6))), 2, "placed by its transform");
+        // A triangle over many cells is kept by plane alone, and still found both ways.
+        let big = Affine3A::from_scale(Vec3::new(50.0, 50.0, 1.0));
+        assert_eq!(on(&quad(21.6, false), big), 2, "a large panel over the small one (both its halves cover it)");
+        let mut large_first = CoplanarTriangles::default();
+        large_first.extend(plane_triangles(&quad(21.6, false), big));
+        assert!(!large_first.large.is_empty());
+        assert_eq!(plane_triangles(&quad(21.6, false), Affine3A::IDENTITY).iter().filter(|tri| large_first.overlaps(tri)).count(), 2, "a small panel on a large one");
+    }
+
+    /// Only opaque and alpha-tested shapes take the bias (a blended one would move in the
+    /// draw order too).
+    #[test]
+    fn a_repeating_shape_is_drawn_over_unless_it_blends() {
+        let mut tested = NifMaterial::default();
+        tested.base.alpha_mode = AlphaMode::Mask(120.0 / 255.0);
+        assert!(draw_over_earlier(&mut tested));
+        assert_eq!(tested.base.depth_bias, COINCIDENT_BIAS);
+        let mut blended = NifMaterial::default();
+        blended.base.alpha_mode = AlphaMode::Blend;
+        assert!(!draw_over_earlier(&mut blended));
+        assert_eq!(blended.base.depth_bias, 0.0);
+    }
+
+    #[test]
+    fn a_clamped_light_pulse_returns_to_zero() {
+        use fnv_nif::anim::{Key, KeyKind, Keys};
+        let keys = [(0.0, 0.0), (0.5, 1.0), (1.0, 0.0)].map(|(time, value)| Key {
+            time, value: [value], forward: [0.0], backward: [0.0], tbc: [0.0; 3],
+        });
+        let dimmer = ModelLightDimmer::from_track(
+            Channel::Keys(Keys { kind: KeyKind::Linear, keys: keys.into() }),
+            OwnCycle { start: 0.0, stop: 1.0, frequency: 1.0, phase: 0.0, cycle_type: 2 },
+            0.0,
+            None,
+        ).unwrap();
+        assert_eq!(dimmer.at(0.0), 0.0);
+        assert_eq!(dimmer.at(0.25), 0.5);
+        assert_eq!(dimmer.at(0.5), 1.0);
+        assert_eq!(dimmer.at(1.5), 0.0);
+    }
 
     #[test]
     fn shapes_sharing_a_driven_material_get_its_tracks() {
@@ -2144,17 +2584,17 @@ mod tests {
         drop(shape);
         let (mut sweeps, mut hints) = (crate::release::ModelSweeps::default(), crate::release::ImageHints::default());
         // Drawn: kept however long.
-        assert_eq!(cache.release(&mut sweeps, &mut hints, &materials, 0.0, Default::default()), 0);
-        assert_eq!(cache.release(&mut sweeps, &mut hints, &materials, 500.0, Default::default()), 0);
+        assert_eq!(cache.release(&mut sweeps, &mut hints, &materials, 0.0, Default::default(), None), 0);
+        assert_eq!(cache.release(&mut sweeps, &mut hints, &materials, 500.0, Default::default(), None), 0);
         // A rig holding the Arc keeps it too.
         drop(spawned);
         let rig = cache.map["a.nif"].clone();
-        assert_eq!(cache.release(&mut sweeps, &mut hints, &materials, 600.0, Default::default()), 0);
+        assert_eq!(cache.release(&mut sweeps, &mut hints, &materials, 600.0, Default::default(), None), 0);
         drop(rig);
         // Unused: kept for the grace time, then dropped; the failure stays remembered.
-        assert_eq!(cache.release(&mut sweeps, &mut hints, &materials, 700.0, Default::default()), 0);
+        assert_eq!(cache.release(&mut sweeps, &mut hints, &materials, 700.0, Default::default(), None), 0);
         assert_eq!(cache.held(), 1);
-        assert_eq!(cache.release(&mut sweeps, &mut hints, &materials, 700.0 + crate::release::KEEP_UNUSED_SECS, Default::default()), 1);
+        assert_eq!(cache.release(&mut sweeps, &mut hints, &materials, 700.0 + crate::release::KEEP_UNUSED_SECS, Default::default(), None), 1);
         assert_eq!((cache.held(), cache.len()), (0, 1));
     }
 
@@ -2235,9 +2675,11 @@ mod bc5_model_tests {
         assert_eq!(images.get(&worker_normal).unwrap().texture_descriptor.format, TextureFormat::Rgba8Unorm);
         assert_eq!(images.get(&worker_linear).unwrap().texture_descriptor.format, TextureFormat::Bc5RgSnorm);
         let main_material = {
+            let mut static_aabbs = HashMap::new();
             let mut stores = Stores {
                 textures: StoreTextures { textures: &mut cache, data: &owned.data, images: &mut images, formats: None },
                 meshes: &mut meshes, materials: &mut materials, bindposes: &mut bindposes, morphs: &mut morphs,
+                static_aabbs: &mut static_aabbs,
             };
             shape_material_with(&props, &mut triangle(), &mut stores, Tangents::Generate).0
         };
@@ -2338,5 +2780,41 @@ mod bc5_model_tests {
         assert_eq!(deferred.pbr_set(&aligned), Some(expected));
         assert!(deferred.pbr_set(&off_grid).is_none(), "the cached size still rejects off-grid BC4");
         assert_eq!(deferred.workers.entries_len(), 0, "snapshot hits decode nothing");
+    }
+
+    #[test]
+    fn static_mesh_aabb_caches_render_world_only_and_skips_morphed() {
+        let mut meshes = Assets::<Mesh>::default();
+        let mut materials = Assets::<NifMaterial>::default();
+        let mut bindposes = Assets::<SkinnedMeshInverseBindposes>::default();
+        let mut images = Assets::<Image>::default();
+        let mut textures = TextureCache::default();
+        let mut morphs = crate::morph::MorphMeshes::default();
+        let mut model_cache = ModelCache::default();
+        let pack = crate::authored::tests::Pack::new();
+
+        let mut static_mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD);
+        static_mesh.insert_attribute(
+            Mesh::ATTRIBUTE_POSITION,
+            vec![[0.0f32, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 4.0, 6.0]],
+        );
+        let expected_aabb = bevy::camera::primitives::MeshAabb::get_aabb(&static_mesh).unwrap();
+        let mut morphed_mesh = static_mesh.clone();
+        morphed_mesh.asset_usage = RenderAssetUsages::all();
+
+        let (static_handle, morphed_handle) = {
+            let mut stores = Stores {
+                textures: StoreTextures { textures: &mut textures, data: &pack.data, images: &mut images, formats: None },
+                meshes: &mut meshes,
+                materials: &mut materials,
+                bindposes: &mut bindposes,
+                morphs: &mut morphs,
+                static_aabbs: &mut model_cache.static_aabbs,
+            };
+            (stores.mesh(static_mesh), stores.mesh(morphed_mesh))
+        };
+
+        assert_eq!(model_cache.static_mesh_aabb(&static_handle), Some(expected_aabb));
+        assert_eq!(model_cache.static_mesh_aabb(&morphed_handle), None);
     }
 }

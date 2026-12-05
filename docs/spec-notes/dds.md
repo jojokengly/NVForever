@@ -72,6 +72,11 @@ which the original draws textured; refused, they drew white (#4488)].
 - Block formats store 4×4 texel blocks: 8 bytes per block for DXT1, 16 for DXT3/DXT5;
   blocks per level = max(1, ceil(w/4)) × max(1, ceil(h/4)) [documented: MS DDS].
   Uncompressed levels take w × h × (bit count / 8) bytes.
+- DXT3/DXT5 place eight alpha bytes before eight RGB bytes. Their RGB palette always
+  has four entries; DXT1 needs descending packed RGB565 endpoints for that palette
+  [documented: Microsoft Direct3D 9, "Opaque and 1-Bit Alpha Textures" and "Textures
+  with Alpha Channels"]. Swapping the endpoints swaps indices 0 with 1 and 2 with 3.
+  With equal endpoints all source RGB entries can be represented by DXT1 entry 0.
 - Cube maps (capabilities-2 value 0xFE00: cube map with all six faces [documented: MS
   DDS]) store six faces one after another, each a full mip chain. Six files are cube maps.
 - A volume texture is marked by capabilities-2 bit 0x200000 (`DDSCAPS2_VOLUME` [documented:

@@ -324,6 +324,10 @@ pub fn install(data: &Path, previous_running: bool) {
     set_hook();
     test_panic();
     crate::native_crash::install(&dir, &run_stamp);
+    // A main loop that stops drawing frames (#5370): logged, and dumped by the exit watcher.
+    if let Some(dump) = crate::native_crash::dump_path().filter(|_| path.is_file()) {
+        crate::stall_watch::install(&path, dump);
+    }
     crate::events_log::install(&dir, &run_stamp);
     // Said once the log plugin is up (`report_start`).
     let unclean = previous.filter(|_| !previous_running).and_then(|p| {
@@ -355,17 +359,26 @@ const ALLOC_FAIL_LINES: u32 = 4;
 /// Allocations that failed in this run.
 static ALLOC_FAILS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-/// The system allocator, which says in the run log when it has no memory to give (#2755).
+/// Backing allocator for [`SaysWhenEmpty`]: `mimalloc` on desktop platforms (#5244), or
+/// `std::alloc::System` on Android and under `--features system-allocator` (for A/B checks).
+#[cfg(all(not(target_os = "android"), not(feature = "system-allocator")))]
+static BACKING_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+#[cfg(any(target_os = "android", feature = "system-allocator"))]
+static BACKING_ALLOCATOR: std::alloc::System = std::alloc::System;
+
+/// Global allocator wrapper that logs to the run log when an allocation fails (#2755), backed
+/// by `mimalloc` on desktop platforms (#5244) to avoid Windows Segment Heap contention.
 /// Rust aborts when an allocation fails and its caller cannot go on: on Windows that is a
 /// fail-fast, which no exception filter sees (native_crash.rs), so the run log just stopped.
 /// Rust's own "memory allocation of N bytes failed" goes to the console only.
 pub struct SaysWhenEmpty;
 
-// SAFETY: every call goes to the system allocator unchanged; a null answer is only noted.
+// SAFETY: every call goes to `BACKING_ALLOCATOR` unchanged; a null answer is only noted.
 unsafe impl std::alloc::GlobalAlloc for SaysWhenEmpty {
     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
-        // SAFETY: the caller's contract is System's.
-        let p = unsafe { std::alloc::System.alloc(layout) };
+        // SAFETY: the caller's contract is `BACKING_ALLOCATOR`'s.
+        let p = unsafe { BACKING_ALLOCATOR.alloc(layout) };
         if p.is_null() {
             alloc_failed(layout.size());
         }
@@ -373,13 +386,13 @@ unsafe impl std::alloc::GlobalAlloc for SaysWhenEmpty {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
-        // SAFETY: the caller's contract is System's.
-        unsafe { std::alloc::System.dealloc(ptr, layout) }
+        // SAFETY: the caller's contract is `BACKING_ALLOCATOR`'s.
+        unsafe { BACKING_ALLOCATOR.dealloc(ptr, layout) }
     }
 
     unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
-        // SAFETY: the caller's contract is System's.
-        let p = unsafe { std::alloc::System.alloc_zeroed(layout) };
+        // SAFETY: the caller's contract is `BACKING_ALLOCATOR`'s.
+        let p = unsafe { BACKING_ALLOCATOR.alloc_zeroed(layout) };
         if p.is_null() {
             alloc_failed(layout.size());
         }
@@ -387,8 +400,8 @@ unsafe impl std::alloc::GlobalAlloc for SaysWhenEmpty {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new_size: usize) -> *mut u8 {
-        // SAFETY: the caller's contract is System's.
-        let p = unsafe { std::alloc::System.realloc(ptr, layout, new_size) };
+        // SAFETY: the caller's contract is `BACKING_ALLOCATOR`'s.
+        let p = unsafe { BACKING_ALLOCATOR.realloc(ptr, layout, new_size) };
         if p.is_null() {
             alloc_failed(new_size);
         }
@@ -411,10 +424,12 @@ fn alloc_failed(size: usize) {
         let s = t % 86_400;
         let _ = writeln!(
             f,
-            "{y:04}{m:02}{d:02}-{:02}{:02}{:02} ERROR nvforever::crash: out of memory: an allocation of {size} bytes failed (the process aborts when its caller cannot go on without it)",
+            "{y:04}{m:02}{d:02}-{:02}{:02}{:02} ERROR nvforever::crash: out of memory: an allocation of {size} bytes failed (the process aborts when its caller cannot go on without it); {}",
             s / 3600,
             s / 60 % 60,
-            s % 60
+            s % 60,
+            // Read and written without allocating (#5687).
+            nvf_play::mem_status::MemNow::read()
         );
         let _ = f.flush();
     });
@@ -835,6 +850,24 @@ fn set_hook() {
         // frame cannot be finished, and the threads still drawing would only panic too).
         if lost.is_some() && !LOST_ENDING.swap(true, std::sync::atomic::Ordering::SeqCst) {
             tell_player_at_start(DEVICE_LOST_TEXT, false);
+            // On Linux the process ends without the C runtime's exit path (#5282): `exit` runs
+            // the libraries' destructors with every other thread still going, and NVIDIA's
+            // driver tore its state down under the `gpu poll` thread's poll [observed: smoke
+            // `device-lost-report`, RTX 4060, driver 615.78.08, 2026-12-01: the poll thread
+            // polled the lost device for 2 s without fault, then SIGSEGV at fault address
+            // 0xa0 in `libnvidia-glcore`, `get_fence_value`, in the second the panic arrived
+            // here]: the #1825 fault on this route, which `main`'s `gpu_poll::stop` never
+            // reaches. The logs are flushed above and the console is unbuffered; the kernel
+            // frees the rest. Elsewhere `exit` stays: Windows ends the other threads before
+            // any DLL detaches (gpu_poll.rs), and `libc` is a Linux-only dependency. A real
+            // loss reaches here by the same gate (wgpu's loss callback logs Bevy's line before
+            // any panic); the smoke scenario covers the test aid's route, which logs it itself.
+            #[cfg(target_os = "linux")]
+            // SAFETY: libc's `_exit` ends the process at once with status 1; nothing after it runs.
+            unsafe {
+                libc::_exit(1)
+            }
+            #[cfg(not(target_os = "linux"))]
             std::process::exit(1);
         }
     }));

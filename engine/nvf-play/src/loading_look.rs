@@ -15,7 +15,7 @@
 //!   the clock behind the screen is stopped, so they run on real time.
 
 use crate::hud_breath::{place_in, quad, shape_texture, spawn_pieces, to_root, MeterModel, Piece};
-use crate::interface::{amber, bc_supported, face, file_name, plain_font, set_line, u, Face, Pictures, FONT_FILES};
+use crate::interface::{amber, bc_supported, file_name, plain_font, set_line, u, Face, Pictures, FONT_FILES};
 use crate::tiles::draw::{line_pitch, text_lines};
 use crate::tiles::layout::Alignment;
 use bevy::image::CompressedImageFormatSupport;
@@ -122,7 +122,10 @@ pub fn tip_lines(font: &Font, text: &str, style: &TipStyle, window: Vec2) -> Vec
 pub struct Tip {
     pub text: String,
     pub style: TipStyle,
-    pub drawn_for: Option<Vec2>,
+    /// The window's logical size and its scale factor the tip was drawn for: a scale
+    /// change alone (a new run's window moving to a 150% display) leaves the sharp letters'
+    /// text measured at the old scale, so it is drawn again then too [design].
+    pub drawn_for: Option<Vec3>,
 }
 
 /// What the screens read once and keep: the emblem, its textures, the band and the font.
@@ -132,6 +135,8 @@ pub struct Look {
     emblem: Option<Option<Arc<Emblem>>>,
     pictures: Pictures,
     faces: HashMap<u8, Arc<Face>>,
+    /// The letters the faces were made with (`crate::vector_font::letters`).
+    letters: u32,
 }
 
 impl Look {
@@ -171,18 +176,23 @@ pub fn fit_tip(
     let Ok(window) = windows.single() else { return };
     let Some(mut images) = images else { return };
     let size = Vec2::new(window.width(), window.height());
+    let drawn_for = size.extend(window.scale_factor());
     let bc = bc_supported(formats.as_deref());
     let data = data.as_deref();
     let look = &mut *look;
+    if look.letters != crate::vector_font::letters() {
+        look.faces.clear();
+        look.letters = crate::vector_font::letters();
+    }
     for (entity, mut tip) in &mut tips {
-        if tip.drawn_for == Some(size) {
+        if tip.drawn_for == Some(drawn_for) {
             continue;
         }
-        tip.drawn_for = Some(size);
+        tip.drawn_for = Some(drawn_for);
         let number = font_number(&tip.style);
         let font = look.faces.entry(number).or_insert_with(|| {
             // The stand-in's size and advance are about those of the game's font 6.
-            Arc::new(face(FONT_FILES[usize::from(number) - 1], plain_font(34.0, 17.0), data, &mut images, bc))
+            Arc::new(crate::interface::screen_face(FONT_FILES[usize::from(number) - 1], plain_font(34.0, 17.0), data, &mut images, bc))
         });
         let font = font.clone();
         let image = data.and_then(|d| look.pictures.file(BAND_TEXTURE, d, &mut images, bc)).map(|(image, _)| image);

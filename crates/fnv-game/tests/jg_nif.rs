@@ -459,3 +459,60 @@ fn camera_overlay_refs_support_model_has_block_and_vanilla_watch_fast_path() {
         0.0,
     );
 }
+
+/// AttachModel shows the model's nodes in the mirror at once, named with the suffix, so
+/// the next statement reads them (radical!'s RadicalIdleEnter does, #5922); a model the
+/// engine has not read yet is asked for and shows from its next attachment.
+/// The player drawn as two models, each with a left hand.
+fn two_player_trees(g: &mut Game) {
+    g.scene.use_separate_player_models();
+    for view in [fnv_game::nif_blocks::ModelView::ThirdPerson, fnv_game::nif_blocks::ModelView::FirstPerson] {
+        g.scene.set_tree_for(P, view, vec![node("Bip01", None, [0.0; 3], NodeInfo::default()), node("Bip01 L Hand", Some(0), [1.0, 0.0, 0.0], NodeInfo::default())]);
+    }
+}
+
+#[test]
+fn attach_model_nodes_are_readable_in_the_same_script() {
+    let f = fixture();
+    let mut g = game(&f);
+    two_player_trees(&mut g);
+    let attach = r#"AttachModel PlayerREF 3 "Bip01 L Hand|*_SKH*Radical\held_board_idle.nif"
+SetFunctionValue ar_Size (PlayerREF.GetNifBlockTranslation "SkateTestBoardHand_SKH" 1 1)"#;
+    // Not read yet: asked for, not shown.
+    assert_eq!(n(&mut g, attach), -1.0);
+    assert_eq!(g.scene.wanted_models(), vec![r"radical\held_board_idle.nif".to_string()]);
+    g.scene.set_model_nodes(r"meshes\Radical\held_board_idle.nif", vec![node("SkateTestBoardHand", None, [0.0, 0.0, 2.0], NodeInfo::default()), node("SkateTestDeck", Some(0), [0.0; 3], NodeInfo::default())]);
+    assert!(g.scene.wanted_models().is_empty());
+    let mut g = game(&f);
+    two_player_trees(&mut g);
+    g.scene.set_model_nodes(r"Radical\held_board_idle.nif", vec![node("SkateTestBoardHand", None, [0.0, 0.0, 2.0], NodeInfo::default()), node("SkateTestDeck", Some(0), [0.0; 3], NodeInfo::default())]);
+    assert_eq!(n(&mut g, attach), 3.0);
+    let local = "let aR := PlayerREF.GetNifBlockTranslation \"SkateTestBoardHand_SKH\"\nSetFunctionValue aR[0] * 100 + aR[2]";
+    assert_eq!(n(&mut g, local), 2.0);
+    assert_eq!(n(&mut g, "let aR := PlayerREF.GetNifBlockTranslation \"SkateTestDeck_SKH\" 1 1
+SetFunctionValue ar_Size aR"), 3.0);
+    // Attached again: not doubled.
+    n(&mut g, attach);
+    assert_eq!(n(&mut g, "let aR := PlayerREF.GetNifBlockTranslation \"SkateTestDeck_SKH\" 1 1
+SetFunctionValue ar_Size aR"), 3.0);
+}
+
+/// A node InsertNode added stays readable when the engine tells the tree again before it
+/// has drawn the node (radical!'s RadicalLiveHeading reads it the next frame, #5922),
+/// and is asked of the engine once.
+#[test]
+fn inserted_node_survives_a_tree_told_before_the_engine_drew_it() {
+    let f = fixture();
+    let mut g = game(&f);
+    two_player_trees(&mut g);
+    let read = "let aR := PlayerREF.GetNifBlockRotation \"SkateTestLift\" 1 1\nSetFunctionValue ar_Size aR";
+    assert_eq!(n(&mut g, "InsertNode PlayerREF 3 \"Bip01|^SkateTestLift\""), 1.0);
+    assert_eq!(n(&mut g, read), 3.0);
+    let inserts = |edits: &[SceneEdit]| edits.iter().filter(|e| { let d = format!("{e:?}"); d.contains("Insert {") && d.contains("SkateTestLift") }).count();
+    assert_eq!(inserts(&g.scene.take_edits()), 2, "one per player model");
+    // The engine tells both trees as they were, without the node, then a frame passes.
+    two_player_trees(&mut g);
+    g.tick();
+    assert_eq!(n(&mut g, read), 3.0);
+    assert_eq!(inserts(&g.scene.take_edits()), 0, "not asked again");
+}

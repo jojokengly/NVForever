@@ -497,3 +497,39 @@ fn cold_third_person_global_does_not_freeze_first_person_menu_sequence() {
         "NPC clock resumes on world time",
     );
 }
+
+/// A lookup without a view (IsAnimSequencePlaying, GetAnimCurrentTime) finds a sequence
+/// the player plays only on the other model: radical! (#5922) plays its entry clip on
+/// the third-person skeleton and asks while the camera is in first person.
+#[test]
+fn viewless_lookups_find_a_sequence_on_the_players_other_model() {
+    const SELF_TEST: &str = "first_person_menu_clock::viewless_lookups_find_a_sequence_on_the_players_other_model";
+    const CHILD: &str = "NVF_QA_VIEWLESS_LOOKUP_CHILD";
+    if std::env::var(CHILD).as_deref() != Ok("1") {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([SELF_TEST, "--exact", "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .output()
+            .expect("start the isolated exact fixture");
+        assert!(output.status.success(), "isolated fixture failed:\n{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        return;
+    }
+    let _availability = Availability::install();
+    let fixture = fixture();
+    let mut game = Game::new(&fixture.data, World::new(&fixture.forms, &fixture.refs, Default::default()), GameConfig { frame_seconds: 0.125, ..Default::default() });
+    game.player_entered(Some(FormId(ROOM)));
+    game.senses.first_person = true;
+    let third = r#""qa\pipboy-clock\third.kf""#;
+    close(number(&mut game, &format!("PlayerREF.IsAnimSequencePlaying {third}")), 0.0, "not played yet");
+    close(number(&mut game, &format!("PlayerREF.ActivateAnim {third} 0 1 1 1 0")), 1.0, "third-person activation");
+    close(number(&mut game, &format!("PlayerREF.IsAnimSequencePlaying {third}")), 1.0, "found on the third-person model");
+    for _ in 0..4 {
+        game.tick();
+    }
+    let t = number(&mut game, &format!("PlayerREF.GetAnimCurrentTime {third}"));
+    close(t, game.script_sequence_time_for(FormId::PLAYER_REF, r"qa\pipboy-clock\third.kf", false), "time from the third-person model");
+    // Played on the current model too: the current one is read.
+    close(number(&mut game, &format!("PlayerREF.ActivateAnim {third} 1 1 1 1 0")), 1.0, "first-person activation");
+    let t1 = number(&mut game, &format!("PlayerREF.GetAnimCurrentTime {third}"));
+    close(t1, game.script_sequence_time_for(FormId::PLAYER_REF, r"qa\pipboy-clock\third.kf", true), "time from the current model");
+}

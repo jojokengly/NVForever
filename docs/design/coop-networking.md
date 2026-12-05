@@ -444,6 +444,10 @@ Each phase is its own pull request with an issue first (CLAUDE.md), once this le
    `nvf-relay` for self-hosters (section 9).
 2. ~~Join approval on by default?~~ **Decided 2026-11-24: on** for online codes (players on the
    host's network join at once); the Ask before players join row turns it off.
+   A game the host let in once is not asked about again while the lobby lasts (`Online::admitted`,
+   by key): a guest's load restarts its game and it joins the same lobby as a new peer of the
+   service, and asking the host again looked like being dropped from the lobby (owner, 2026-12-04).
+   A Kick or a Ban forgets the key. Wire format unchanged.
 3. ~~Where the Worker lives~~ **Decided 2026-11-24:** a repository of its own, like the other
    Cloudflare applications.
 4. ~~Peer relay default~~ **Decided 2026-11-24: on** (the Relay for other players row).

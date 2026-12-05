@@ -76,6 +76,11 @@ pub(crate) fn affine(t: &NifTransform) -> Affine3A {
 }
 
 impl Props {
+    /// An external clip can drive emissive on any named part with an authored glow map.
+    pub(crate) fn retain_clip_glow(&mut self) {
+        self.animated_emissive |= self.glow.is_some();
+    }
+
     /// Name the first-person form of each texture that has one
     /// (`crate::texture::first_person_texture`); the number named anew.
     pub(crate) fn use_first_person_textures(&mut self, exists: impl Fn(&str) -> bool) -> usize {
@@ -3260,6 +3265,7 @@ mod tests {
 
     impl crate::model::ModelSink for ActorGlowAssets {
         fn data(&self) -> &crate::data::GameData { unreachable!("the fixture provides the decoded NIF") }
+        fn reload_texture(&mut self, _: &(String, crate::texture::TextureUsage)) -> Option<Handle<Image>> { None }
         fn mesh(&mut self, _: Mesh) -> Handle<Mesh> { Handle::default() }
         fn material(&mut self, material: NifMaterial) -> Handle<NifMaterial> { self.materials.add(material) }
         fn bindposes(&mut self, _: bevy::mesh::skinning::SkinnedMeshInverseBindposes) -> Handle<bevy::mesh::skinning::SkinnedMeshInverseBindposes> {

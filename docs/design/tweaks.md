@@ -435,7 +435,7 @@ unless the player binds them, so nothing changes until then.
 | Power Attack From a Block | `bPowerAttackIfBlocking` | `fnv_combat::melee::MeleeInput::instant_power`, set by `combat::melee` while Block is held. `bOnlyIfBlocking` is taken as on: outside a block the hold stays |
 | Slow Breath Regen (0–20 s/s) | `bSlowBreathRegen` | `Game::breath_rules` gives the player a finite `recover`; the breath meter already stays up until whole (`hud_breath::shown`), so `bShowBreathMeterOutOfWater` is already so |
 | V.A.T.S. Hip Fire | `bVATSHipFire` | `vats_mode::read_keys`: `aimed_before` kept while the mode is off; entered not aiming, the firing phase keeps the sights down for guns |
-| Caught Pickpocketing Means Detected | `bPickpocketCaughtCausesDetection` | `Game::caught_detects` from `pickpocket_caught`: the pair is recorded as detected (the sneak word's `[SPOTTED]` until measured again) and fed to `observe_threat` |
+| Caught Pickpocketing Means Detected | `bPickpocketCaughtCausesDetection` | `Game::caught_detects` from `pickpocket_caught`: the pair is recorded as detected (the sneak word's `[DETECTED]` until measured again) and fed to `observe_threat` |
 | Agility Scales Jump Height (0–0.2) | `bAgilityScalesJumpHeight` | `combat::stat_speed` puts 1 + mult x (Agility − 1) in `player::StatSpeed`'s second number, a factor on the jump height (the tweak's own formula) |
 | Force Lock Near the Sweet Spot (0–50 %) | `bLockpickForceBonusNearSweetSpot` | `lockpick::Picking::force_chance` adds `Settings::force_near_bonus` × (1 − distance / 90°); the falloff is ours (the tweak's formula is not all known) |
 | Contact Mines (Player), (Others) | `bContactMines` | `mines::tick`: an actor that sets a mine off within `CONTACT_DISTANCE` (24 units, ours) of its axis gets no fuse |
@@ -450,7 +450,7 @@ unless the player binds them, so nothing changes until then.
 | True Iron Sights key | `iToggleTrueIronSightsKey` | a new Control; `nvforever` `player_body::toggle_iron_sights` flips `PlayerBody::true_iron_sights` |
 | Experience as a Percentage | `bStatsMenuPercentageXP` | `pipboy::stats::read` fills `Snapshot::xp_percent`, the way from this level's experience to the next |
 | Repair List: Same Item First / Low Condition First | `bSortPipboyRepairMenu`, `bInvertPipboyRepairMenuSorting` | `pipboy::repair::tweak_order` on the offer and after each repair; `iSortMode` is not done |
-| No Weapon Movement Penalty | `bNoEquippedWeaponMovementPenalty` | `combat::run_pace` leaves out the two-handed slowdown |
+| No Weapon Movement Penalty | `bNoEquippedWeaponMovementPenalty` | `combat::weapon_pace` keeps the forward speed with nothing out whatever is out (#5027; before it, only the two-handed run slowdown) |
 | Unequip Broken Armour | `bUnequipBrokenArmor` | `combat::wear_armor` takes off a piece that breaks (`set_unequip_broken_armor`, set by `tweaks::sync`); no message |
 | No Crosshair in First / Third Person | `bHideCrosshairInFirstPerson`, `bHideCrosshairInThirdPerson` | `reticle::draw` hides the arrows and bars by view; the prompt stays |
 | No Skill Books at 100 | `bNoSkillBooksAbove100` | `Game::book_refused` checked in `menu::apply_input` (the Pip-Boy); the hotkeys and EquipItem still read the book |
@@ -603,7 +603,7 @@ unless the player binds them, so nothing changes until then.
 | Keep Stations Out of Range | `bSelectUnavailableRadios` | `radio::Radio::received_once` holds every station the Pip-Boy has received (`RECEIVED_SAVE_HOOK`, remapped); under the switch `pipboy_list` adds those still enabled, so one can be tuned to out of range and the Pip-Boy plays it once it is received (the existing "tuned to X, which is not received here: silent" path). Turned on with no station it takes the first received here |
 | Continue Shows Its Save | `bMainMenuContinueIcon` | `main_menu::continue_picture` reads the newest save's thumbnail once (`save::decode_thumbnail`) and shows it under the logo (`ContinuePicture`) while Continue is the chosen entry on the main page |
 | Quest Text Over the Pip-Boy | `bQuestTextVisibleInMenus` | `quest_messages::over_menus`: in the Menu state with the Pip-Boy up or a terminal open the area is not held, is drawn at `OVER_MENUS_Z` above both, and its clock runs on real time; sitting is the Playing state, where the area already shows |
-| Detected by Whom | `bDetectedByWhom` | `Game::player_detectors_for_sneak` (`Detections::detected_by`: the detected band, not with the player, alive, most sure first) gives the names (`SimState::ref_name`); `hud::detected_word` writes `[DETECTED BY A, B and N others]` into `HudView::detected_by`, which the sneak word draws instead of `[SPOTTED]` |
+| Detected by Whom | `bDetectedByWhom` | `Game::player_detectors_for_sneak` (`Detections::detected_by`: the detected band, not with the player, alive, most sure first) gives the names (`SimState::ref_name`); `hud::detected_word` writes `[DETECTED BY A, B and N others]` into `HudView::detected_by`, which the sneak word draws instead of `[DETECTED]` |
 | Skip Radio Song | `iSkipRadioSongKey` | `bindings::Control::SkipRadioSong` sets `radio::Radio::skip`; the radio puts the received Pip-Boy station's line at its end (`skip_to_end`: its last part's time run out), so the line's end script runs and the station's own order picks the next; a script's conversation is not skipped. The station's programme is shared, so receivers playing it move on too |
 | Per-Bullet Looping Reloads | `bPerBulletLoopingReloads` | `fnv_combat::attack::Cycle::reload_presses` (set each tick from the game's tweaks): a round-by-round reload starts wanting one press's rounds, each Reload press while it opens or loads queues more (`queue_press`, up to the most), and it closes once that many are in |
 | Doors on the Compass | `bShowDoorsOnCompass` | `compass::doors_of` lists the place's teleport doors (not Hidden From Local Map), cached per space; `gather` adds those present within the reach as `Mark::Door`, drawn with `icon_local_door.dds`, faded by `DOOR_RANGE` under the switch. The tile HUD leaves them out (no door template) |
@@ -984,7 +984,7 @@ may override NVForever tweak settings and load-order GMSTs at startup beneath
 | `bMoveDuringVATSPlayback` | done |  |  | Move During V.A.T.S. Camera (walk and run only) |
 | `bNoAutoContinueDialog` | done |  |  | Click to Continue Dialogue |
 | `bNoDropWeaponSoundOnPlayerDeath` | done |  |  | already so: the player weapon is not put away at death |
-| `bNoEquippedWeaponMovementPenalty` | done |  |  | No Weapon Movement Penalty (the two-handed run slowdown) |
+| `bNoEquippedWeaponMovementPenalty` | done |  |  | No Weapon Movement Penalty (every weapon-out slowdown, #5027) |
 | `bNoExteriorLoadScreens` | done |  |  | Plain Screen Going Outside |
 | `bNoFoodWornOffMessage` | done |  | 1 | already so: no worn-off message is shown |
 | `bNoKillcamKillSound` | done |  |  | already so: NVForever plays no sound when a kill camera starts |

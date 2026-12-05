@@ -6,10 +6,8 @@
 // the clear colour showed through whatever lay behind it (docs/spec-notes/nif.md §6
 // "Alpha", "Vertex alpha and the test").
 
-import bevy_pbr::{
-    prepass::io::VertexOutput,
-    render::pbr_prepass_functions::prepass_sample_color_and_alpha_discard,
-};
+import bevy_pbr::prepass::io::VertexOutput;
+@if(MAY_DISCARD) import bevy_pbr::render::pbr_prepass_functions::prepass_sample_color_and_alpha_discard;
 @if(VISIBILITY_RANGE_DITHER) import bevy_pbr::render::pbr_functions::visibility_range_dither;
 @if(FIRST_PERSON_DEPTH) import nvf_assets::first_person_depth::squeeze;
 @if(MOTION_VECTOR_PREPASS) import bevy_pbr::render::pbr_prepass_functions::calculate_motion_vector;
@@ -17,7 +15,8 @@ import bevy_pbr::{
     render::pbr_types,
     render::mesh_view_bindings::view,
 };
-@if(MAY_DISCARD) import nvf_assets::nif_surface_bindings::{nif_surface, standard_material, holes_alpha, base_color_texel};
+@if(MAY_DISCARD) import nvf_assets::nif_surface_bindings::{standard_material, base_color_texel};
+@if(MAY_DISCARD && NVF_PREPASS_SURFACE) import nvf_assets::nif_surface_bindings::{nif_surface, holes_alpha};
 @if(COVERAGE_MASK) import nvf_assets::coverage::{edge_share, sample_mask};
 
 // Bevy's cutoff for blended shapes in a depth-only pass (its PREMULTIPLIED_ALPHA_CUTOFF).
@@ -68,7 +67,7 @@ fn test_fragment(in: VertexOutput) -> u32 {
     var mask = 0xffffffffu;
     @if(VISIBILITY_RANGE_DITHER) visibility_range_dither(in.position, in.visibility_range_dither);
     @if(MAY_DISCARD) let standard = standard_material(in.instance_index);
-    @if(MAY_DISCARD) let surface = nif_surface(in.instance_index);
+    @if(MAY_DISCARD && NVF_PREPASS_SURFACE) let surface = nif_surface(in.instance_index);
     @if(MAY_DISCARD) let flags = standard.flags;
     @if(MAY_DISCARD) var alpha = standard.base_color.a;
     @if(MAY_DISCARD && VERTEX_COLORS) alpha *= in.color.a;
@@ -78,11 +77,11 @@ fn test_fragment(in: VertexOutput) -> u32 {
     }
     // The cut of a blended shape that is also alpha-tested (0 on every other shape); the
     // view-angle falloff of the main pass is left out, since a shadow has no view angle.
-    @if(MAY_DISCARD) if alpha < surface.alpha_cut {
+    @if(MAY_DISCARD && NVF_PREPASS_SURFACE) if alpha < surface.alpha_cut {
         discard;
     }
     // The holes of the main pass (nif_material.rs "Holes").
-    @if(MAY_DISCARD && VERTEX_UVS_A) if surface.holes.x >= 0.0 && surface.holes.x < 255.0 {
+    @if(MAY_DISCARD && NVF_PREPASS_SURFACE && VERTEX_UVS_A) if surface.holes.x >= 0.0 && surface.holes.x < 255.0 {
         let h = holes_alpha(in.instance_index, in.uv) * 255.0;
         if select((h >= surface.holes.x), (h < surface.holes.x), (surface.holes.z > 0.5)) {
             discard;

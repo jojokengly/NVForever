@@ -255,6 +255,8 @@ pub struct Readings {
     pub gpu_game: bool,
     /// This process's GPU memory and its budget, MB (`MemoryBudget::vram_use_mb`).
     pub vram_mb: Option<(u64, u64)>,
+    /// Android heap capacity when the driver gives no usage or budget.
+    pub vram_capacity_mb: Option<u64>,
     /// The game's working set, MB.
     pub game_ram_mb: Option<u64>,
     /// The machine's RAM in use, a share (`MemoryBudget::ram_share`).
@@ -286,7 +288,12 @@ pub struct Upscale {
 /// readout's window (`super::split`).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Split {
+    /// The main thread's frame: the main schedule and what comes between two runs of it.
     pub main_ms: f32,
+    /// The part of `main_ms` between two runs of the main schedule: the pipelined-rendering
+    /// handoff, the extraction, the window events, and a frame limit's wait where the
+    /// anti-lag plugin moves it to the handoff.
+    pub extract_ms: f32,
     /// The render schedule's whole span, the wait for the window's next image included;
     /// none until the render world has run a frame for the window.
     pub render_ms: Option<f32>,
@@ -319,13 +326,15 @@ pub const LABELS: [&str; 9] = ["FPS", "", "SPLIT", "CPU", "GPU", "VRAM", "RAM", 
 /// from the start (its line grows as frames come).
 pub fn rows(r: &Readings, on: &Rows) -> Vec<Row> {
     let fps = r.frame.as_ref().map_or_else(|| "--".to_string(), |f| fps_text(f, on.low));
+    let vram = r.vram_mb.map(|(used, budget)| vram_text(used, budget))
+        .or_else(|| r.vram_capacity_mb.map(|capacity| format!("-- / {} GB", gb(capacity))));
     let parts = [
         (on.fps, Some(fps), false),
         (on.graph, Some(String::new()), false),
         (on.split, r.split.as_ref().map(split_text), false),
         (on.cpu, Some(cpu_text(r.cpu, r.game_cores)), false),
         (on.gpu, Some(gpu_text(r.gpu, r.gpu_game)), false),
-        (on.vram, r.vram_mb.map(|(used, budget)| vram_text(used, budget)), r.vram_warn),
+        (on.vram, vram, r.vram_warn),
         (on.ram, ram_text(r.game_ram_mb, r.ram_share), r.ram_warn),
         (on.loaded, r.loaded.as_ref().map(loaded_text), false),
         (on.upscale, r.upscale.as_ref().map(upscale_text), false),
@@ -361,10 +370,15 @@ pub fn fps_text(f: &FrameReading, low: Low) -> String {
     format!("{rate}  {:>4.1} ms  {name} {:>4.1}", f.mean_ms, f.last_figure(low))
 }
 
-/// `main  5.5  render  6.3 (wait  4.0)  GPU  2.4 ms`: each part when read, padded as
-/// [`fps_text`]; the render time includes the wait in brackets.
+/// `main  8.0 (extract  6.0)  render  6.3 (wait  4.0)  GPU  2.4 ms`: each part when
+/// read, padded as [`fps_text`]; the extract (when read) and the render time include
+/// their wait in brackets.
 pub fn split_text(s: &Split) -> String {
-    let mut out = format!("main {:>4.1}", s.main_ms);
+    let mut out = if s.extract_ms > 0.0 {
+        format!("main {:>4.1} (extract {:.1})", s.main_ms, s.extract_ms)
+    } else {
+        format!("main {:>4.1}", s.main_ms)
+    };
     if let Some(r) = s.render_ms {
         out += &format!("  render {r:>4.1}");
         if let Some(w) = s.wait_ms {
@@ -769,15 +783,17 @@ mod tests {
 
     #[test]
     fn the_split_row_shows_each_time_it_has() {
-        let all = Split { main_ms: 5.54, render_ms: Some(6.32), wait_ms: Some(4.04), gpu_ms: Some(2.38) };
+        let all = Split { main_ms: 5.54, extract_ms: 0.0, render_ms: Some(6.32), wait_ms: Some(4.04), gpu_ms: Some(2.38) };
         assert_eq!(split_text(&all), "main  5.5  render  6.3 (wait  4.0)  GPU  2.4 ms");
         let no_gpu = Split { gpu_ms: None, ..all };
         assert_eq!(split_text(&no_gpu), "main  5.5  render  6.3 (wait  4.0) ms");
         let no_wait = Split { wait_ms: None, ..all };
         assert_eq!(split_text(&no_wait), "main  5.5  render  6.3  GPU  2.4 ms");
-        let long_wait = Split { main_ms: 3.1, render_ms: Some(16.6), wait_ms: Some(12.24), gpu_ms: Some(2.0) };
+        let with_extract = Split { main_ms: 8.0, extract_ms: 6.04, ..all };
+        assert_eq!(split_text(&with_extract), "main  8.0 (extract 6.0)  render  6.3 (wait  4.0)  GPU  2.4 ms");
+        let long_wait = Split { main_ms: 3.1, extract_ms: 0.0, render_ms: Some(16.6), wait_ms: Some(12.24), gpu_ms: Some(2.0) };
         assert_eq!(split_text(&long_wait), "main  3.1  render 16.6 (wait 12.2)  GPU  2.0 ms", "with vsync the wait is most of render");
-        let slow = Split { main_ms: 31.0, render_ms: None, wait_ms: None, gpu_ms: Some(12.0) };
+        let slow = Split { main_ms: 31.0, extract_ms: 0.0, render_ms: None, wait_ms: None, gpu_ms: Some(12.0) };
         assert_eq!(split_text(&slow), "main 31.0  GPU 12.0 ms");
     }
 
@@ -831,6 +847,13 @@ mod tests {
     }
 
     #[test]
+    fn the_gpu_capacity_row_marks_usage_as_missing() {
+        let on = Rows { vram: true, ..Rows::default() };
+        let r = Readings { vram_capacity_mb: Some(4096), ..Readings::default() };
+        assert!(rows(&r, &on).iter().any(|row| row.value == "-- / 4.0 GB"));
+    }
+
+    #[test]
     fn rows_are_those_switched_on_with_something_to_read() {
         let on = Rows::default();
         // [design, #2249] A showing starts with waiting FPS and explicit unavailable usage.
@@ -850,11 +873,12 @@ mod tests {
             gpu: Some(71.0),
             gpu_game: false,
             vram_mb: Some((2150, 11_673)),
+            vram_capacity_mb: None,
             game_ram_mb: Some(4813),
             ram_share: Some(0.62),
             vram_warn: true,
             ram_warn: false,
-            split: Some(Split { main_ms: 9.8, render_ms: Some(4.1), wait_ms: Some(1.5), gpu_ms: None }),
+            split: Some(Split { main_ms: 9.8, extract_ms: 0.0, render_ms: Some(4.1), wait_ms: Some(1.5), gpu_ms: None }),
             loaded: Some(Loaded { cells: 9, refs: 2410, actors: 12, entities: 18_240, ring_refs: 0 }),
             upscale: Some(Upscale { effective: UpscalerChoice::Off, model: DlssModel::Default, drawn: None, window: Some(UVec2::new(1280, 720)) }),
         };

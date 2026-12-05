@@ -96,7 +96,7 @@ use fnv_sim::FormId;
 use marker::{CustomMarker, LineTo, Piece};
 use model::{ObjectiveLine, QuestKey, WorldMap};
 use outline::Outline;
-use travel::{Ask, FastTravelAsk, FastTravelGo, Popup};
+use travel::{Ask, FastTravelAsk, FastTravelConfirmed, Popup};
 pub(crate) use view::MapView;
 use nvf_assets::GameData;
 use std::collections::hash_map::Entry;
@@ -447,7 +447,7 @@ pub struct DataState {
     cursor: [Option<Vec2>; 2],
     /// Map markers the player has been within the radius of.
     discovered: BTreeSet<u32>,
-    /// Markers found since `crate::compass` last took them (for "Place found").
+    /// Markers found since `crate::compass` last took them (for "You have discovered").
     newly_found: Vec<u32>,
     /// Markers found since this run started, not saved (the Color Recently Added Map
     /// Markers tweak) [design: docs/design/tweaks.md].
@@ -456,6 +456,7 @@ pub struct DataState {
     outdoors: Option<(u32, [f32; 3], f32)>,
     // The plugins' records, read when first wanted.
     markers: Option<Vec<read::Marker>>,
+    marker_worlds: Option<HashMap<u32, Vec<usize>>>,
     notes: HashMap<u32, Option<read::Note>>,
     maps: HashMap<u32, Option<WorldMap>>,
     places: HashMap<PlaceKey, String>,
@@ -830,6 +831,8 @@ pub struct Game<'w> {
     places: Option<Res<'w, RadioPlaces>>,
     phys: Option<ResMut<'w, crate::phys::PhysState>>,
     holotape: Option<ResMut<'w, crate::holotape::Holotape>>,
+    /// The other co-op players (nvforever `coop.rs`): their heads on the maps, travelled to.
+    mates: Option<Res<'w, crate::coop_mates::SocialMates>>,
 }
 
 /// What the player presses.
@@ -851,7 +854,7 @@ pub struct Input<'w, 's> {
     aid: ResMut<'w, PipBoyAid>,
     ask: MessageWriter<'w, FastTravelAsk>,
     summon: MessageWriter<'w, SummonCompanions>,
-    go: MessageWriter<'w, FastTravelGo>,
+    go: MessageWriter<'w, FastTravelConfirmed>,
     pads: crate::pad::ActionPads<'w, 's>,
     bindings: Option<Res<'w, Bindings>>,
 }
@@ -1405,7 +1408,7 @@ impl DataState {
         self.target_checks.iter().filter(|c| c.shown && Some(c.quest) == self.target_quest).copied().collect()
     }
 
-    /// A save's found markers: found already, so no "Place found" for them.
+    /// A save's found markers: found already, so no "You have discovered" for them.
     pub fn restore_discovered(world: &mut bevy::prelude::World, found: BTreeSet<u32>) {
         if !world.contains_resource::<DataState>() {
             world.init_resource::<DataState>();
@@ -1539,19 +1542,17 @@ fn discovery_radius(radius: f32, reveal: f32) -> f32 {
 fn track(st: &mut DataState, game: &Game) {
     if let Some(rt) = game.script.as_ref().and_then(|s| s.rt.as_ref()) {
         // A co-op guest's list as it changes (the host's quests in, and out with why).
-        if rt.game.coop_guest {
+        let mut new: Vec<u32> = if rt.game.coop_guest {
             let now: Vec<u32> = guest_quests(&rt.game).into_iter().map(|k| k.form).collect();
             for q in st.guest_listed.iter().filter(|q| !now.contains(q)) {
                 let story = rt.game.coop_host_story.quests.get(&FormId(*q)).map(|s| format!("story: ended {} failed {} objectives {:?}", s.ended, s.failed, s.objectives)).unwrap_or_else(|| "not in the story".into());
                 info!("pipboy data: the host's quest {} left this guest's list ({story})", rt.game.data.name(FormId(*q)));
             }
+            let unseen = now.iter().copied().filter(|q| !st.seen.contains_key(q)).collect();
             st.guest_listed = now;
-        }
-        // A co-op guest lists the host's quests (`guest_quests`), as they first come.
-        let mut new: Vec<u32> = if rt.game.coop_guest {
-            guest_quests(&rt.game).into_iter().map(|k| k.form).filter(|q| !st.seen.contains_key(q)).collect()
+            unseen
         } else {
-            rt.game.quests.iter().filter(|(q, s)| listed(&rt.game, **q, s) && !st.seen.contains_key(&q.0)).map(|(q, _)| q.0).collect()
+            rt.game.quests.iter().filter(|(q, s)| !st.seen.contains_key(&q.0) && listed(&rt.game, **q, s)).map(|(q, _)| q.0).collect()
         };
         if !new.is_empty() {
             st.seen_count += 1;
@@ -1577,16 +1578,16 @@ fn track(st: &mut DataState, game: &Game) {
         // never are, a quest's marker is once enabled; a found marker disabled later stays
         // found (#3123) [hypothesis: as `known` leaves it off the map].
         let present = |form: u32| game.sim.as_ref().is_none_or(|s| s.present(form));
-        let found: Vec<u32> = markers(st, game)
-            .into_iter()
-            .flatten()
-            .filter(|m| {
-                let r = discovery_radius(m.radius, reveal);
-                m.world == world && r > 0.0 && (m.pos[0] - feet[0]).hypot(m.pos[1] - feet[1]) <= r && present(m.form)
-            })
-            .map(|m| m.form)
-            .collect();
-        for f in found {
+        if markers(st, game).is_none() {
+            return;
+        }
+        let all = st.markers.as_deref().expect("map markers loaded");
+        let worlds = st.marker_worlds.get_or_insert_with(|| marker_worlds(all));
+        let found = worlds.get(&world).into_iter().flatten().map(|&i| &all[i]).filter(|m| {
+            let r = discovery_radius(m.radius, reveal);
+            r > 0.0 && (m.pos[0] - feet[0]).hypot(m.pos[1] - feet[1]) <= r && present(m.form)
+        });
+        for f in found.map(|m| m.form) {
             if st.discovered.insert(f) {
                 info!("pipboy data: map marker {} found", FormId(f));
                 st.newly_found.push(f);
@@ -1596,12 +1597,22 @@ fn track(st: &mut DataState, game: &Game) {
     }
 }
 
+/// Indices in the original marker order, kept for the lifetime of the cached list.
+fn marker_worlds(markers: &[read::Marker]) -> HashMap<u32, Vec<usize>> {
+    let mut worlds: HashMap<u32, Vec<usize>> = HashMap::new();
+    for (i, marker) in markers.iter().enumerate() {
+        worlds.entry(marker.world).or_default().push(i);
+    }
+    worlds
+}
+
 /// The map markers, read once.
 fn markers<'a>(st: &'a mut DataState, game: &Game) -> Option<&'a Vec<read::Marker>> {
     if st.markers.is_none() {
         let (w, sim) = (game.world.as_ref()?, game.sim.as_ref()?);
         let ms = read::markers(w.lo, w.schema, sim.refs);
         info!("pipboy data: {} map markers ({} with a reputation)", ms.len(), ms.iter().filter(|m| m.reputation.is_some()).count());
+        st.marker_worlds = None;
         st.markers = Some(ms);
     }
     st.markers.as_ref()
@@ -2257,7 +2268,7 @@ fn popup_input(st: &mut DataState, input: &mut Input, game: &mut Game) {
         Ask::Travel(_) | Ask::Refused => {
             info!("fast travel: answered {word:?}");
             if let Some(m) = travel {
-                input.go.write(FastTravelGo(m));
+                input.go.write(FastTravelConfirmed(m));
             }
         }
     }
@@ -3070,6 +3081,16 @@ fn world_map(st: &mut DataState, game: &Game, pointer: Option<Vec2>, aiming: boo
             (r, d) => r.or(d),
         });
     }
+    // The other co-op players: outdoors in a worldspace of this map where they stand, indoors at
+    // a door outdoors into their interior, with "In <cell>" under the name.
+    for (mate, (mate_world, at), inside) in mate_spots(st, game) {
+        let Some(projection) = map_for(st, game, mate_world).filter(|p| p.root == m.root) else { continue };
+        let uv = projection.uv(at[0], at[1]);
+        marks.push(MapMark { icon: Some((HEAD_KIND, true)), custom_icon: Some(crate::coop_mates::HEAD.into()), highlighted: false, at: on_map(uv), form: mate.reference, uv: Some(uv), name: if st.tile_rows { mate.name.clone() } else { String::new() }, detail: inside.clone().filter(|_| st.tile_rows), recent: false, outside: None });
+        names.push(mate.name.clone());
+        forms.push(mate.reference);
+        details.push(inside);
+    }
     let mut quests = Vec::new();
     let mut targets = Vec::new();
     let mut target_uvs = Vec::new();
@@ -3511,6 +3532,18 @@ fn local_map(st: &mut DataState, game: &Game, pointer: Option<Vec2>) -> MapShown
             }
         }
     }
+    // The other co-op players in this interior, or outdoors in this worldspace.
+    for mate in game.mates.iter().flat_map(|m| m.mates.iter()).filter(|m| !m.lost && !m.loading && m.interior == loc.interior && (m.interior.is_some() || m.world == loc.world)) {
+        let at = on_map(mate.feet[0], mate.feet[1]);
+        let uv = Some(view.local_uv(mate.feet[0], mate.feet[1]));
+        if inside(at) {
+            marks.push(MapMark { icon: Some((HEAD_KIND, true)), custom_icon: Some(crate::coop_mates::HEAD.into()), highlighted: false, at, form: mate.reference, uv, name: String::new(), detail: None, recent: false, outside: None });
+            names.push(mate.name.clone());
+        }
+        if st.tile_rows {
+            rows.push(MapMark { icon: Some((HEAD_KIND, true)), custom_icon: Some(crate::coop_mates::HEAD.into()), highlighted: false, at, form: mate.reference, uv, name: mate.name.clone(), detail: None, recent: false, outside: None });
+        }
+    }
     // Quest markers stay inside the window [documented: map_menu.xml
     // LocalMapQuestMarkerTemplate, clamped to the view rectangle].
     let targets: Vec<Target> = quest_targets(st, game).into_iter().filter(|t| t.interior == loc.interior && (t.interior.is_some() || t.world == loc.world)).collect();
@@ -3662,6 +3695,47 @@ pub(crate) fn refresh_quest_targets(time: Res<Time<Real>>, state: Option<ResMut<
         }
     }
     st.target_checks = checks;
+}
+
+/// A co-op player's head on a map is drawn with the map marker pictures' kind 0 (its own
+/// picture is the custom icon, [`crate::coop_mates::HEAD`]).
+const HEAD_KIND: u8 = 0;
+
+/// The other co-op players for the World Map: each one with the worldspace and spot its head
+/// stands at, and the line under its name. Outdoors: where it stands. Indoors: at a door
+/// outdoors into its interior (`Game::doors_into`, as a quest target indoors, [`targets_of`]),
+/// "In <the cell's name>"; one whose interior has no way outdoors is not drawn [design].
+/// One co-op player's head for the World Map: the player, the worldspace and spot, the line under its name.
+type MateSpot = (crate::coop_mates::Mate, (u32, [f32; 3]), Option<String>);
+
+/// The line under a head's name for a player in an interior: "In <full name>", none for a cell
+/// with no full name (its editor ID would be shown otherwise).
+fn inside_line(full_name: Option<&str>) -> Option<String> {
+    full_name.map(str::trim).filter(|n| !n.is_empty()).map(|n| format!("In {n}"))
+}
+
+fn mate_spots(st: &mut DataState, game: &Game) -> Vec<MateSpot> {
+    let mut out = Vec::new();
+    for mate in game.mates.iter().flat_map(|m| m.mates.iter()).filter(|m| !m.lost && !m.loading) {
+        match mate.interior {
+            None => out.push((mate.clone(), (mate.world, mate.feet), None)),
+            Some(cell) => {
+                let (Some(sim), Some(rt)) = (game.sim.as_ref(), game.script.as_ref().and_then(|s| s.rt.as_ref())) else { continue };
+                let refs = sim.refs;
+                let direct = st.doors_into.entry(cell).or_insert_with(|| rt.game.doors_into(FormId(cell)));
+                let door = fnv_game::quest_targets::marker_door(&sim.world, direct, true).and_then(|d| {
+                    let pos = sim.world.peek(d).map(|s| s.pos).or_else(|| refs.get(d).map(|p| p.pos))?;
+                    let world = refs.cell_world.get(&refs.get(d)?.cell?)?.0;
+                    Some((world, pos))
+                });
+                if let Some(spot) = door {
+                    // A cell with no full name has only an editor ID, which is not shown [design].
+                    out.push((mate.clone(), spot, inside_line(rt.game.data.full_names.get(&FormId(cell)).map(String::as_str))));
+                }
+            }
+        }
+    }
+    out
 }
 
 /// The targets of the active quest's objectives shown and not done whose conditions pass
@@ -4434,7 +4508,19 @@ fn map(p: &mut ChildSpawnerCommands, c: &mut Ctx, m: &MapShown) {
             // The player's tweak draws a marker found in this run red [design: docs/design/tweaks.md].
             let colour = if mk.recent { Color::srgb(1.0, 0.25, 0.2).with_alpha(amber(brightness).alpha()) } else { amber(brightness) };
             let node = at(mk.at.x - size / 2.0, mk.at.y - size / 2.0, size, size);
-            if c.image(p, &mk.picture(), node.clone(), colour).is_none() {
+            let path = mk.picture();
+            // A co-op player's head: the face part of its picture ([`crate::coop_mates::HEAD_ART`]).
+            let drawn = if crate::coop_mates::is_head(&path) {
+                c.picture(&path).map(|(image, rect)| {
+                    // A picture that is its own file has no part: its whole texture is cut.
+                    let whole = rect.or_else(|| c.images.get(&image).map(|i| Rect::from_corners(Vec2::ZERO, i.size_f32())));
+                    let rect = whole.map(crate::coop_mates::head_part);
+                    p.spawn((node.clone(), ImageNode { rect, color: colour, image_mode: NodeImageMode::Stretch, ..ImageNode::new(image) })).id()
+                })
+            } else {
+                c.image(p, &path, node.clone(), colour)
+            };
+            if drawn.is_none() {
                 if let Some((kind, found)) = mk.icon.filter(|_| mk.custom_icon.is_some()) {
                     c.image(p, &model::marker_icon(kind, found), node, colour);
                 } else if mk.outside.is_some() {
@@ -4579,6 +4665,13 @@ pub fn report_local_map_progress_fixture(step: usize) -> DataState {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_head_in_an_interior_says_where_only_with_the_cells_full_name() {
+        assert_eq!(super::inside_line(Some("Prospector Saloon")).as_deref(), Some("In Prospector Saloon"));
+        assert_eq!(super::inside_line(None), None, "an editor ID is not shown");
+        assert_eq!(super::inside_line(Some("  ")), None);
+    }
+
     use super::*;
 
     #[test]
@@ -4802,7 +4895,7 @@ mod tests {
         w.init_resource::<Messages<PipBoyInput>>();
         w.init_resource::<Messages<FastTravelAsk>>();
         w.init_resource::<Messages<SummonCompanions>>();
-        w.init_resource::<Messages<FastTravelGo>>();
+        w.init_resource::<Messages<FastTravelConfirmed>>();
         w
     }
 
@@ -5032,6 +5125,34 @@ mod tests {
         track(&mut st, &game);
         assert_eq!(st.discovered, BTreeSet::from([10, 40]));
         assert_eq!(st.newly_found, vec![10, 40]);
+    }
+
+    #[test]
+    fn marker_discovery_keeps_form_order_across_world_buckets() {
+        use bevy::ecs::system::SystemState;
+        let marker = |form, world, x, y| read::Marker {
+            form, world, pos: [x, y, 0.0], name: format!("Place {form}"),
+            kind: 5, flags: 0, radius: 500.0, reputation: None,
+        };
+        let mut st = DataState {
+            markers: Some(vec![
+                marker(10, 2, 0.0, 0.0), marker(20, 1, 300.0, 400.0),
+                marker(30, 2, 0.0, 0.0), marker(40, 1, 300.0, 400.01),
+                marker(50, 1, 0.0, 0.0),
+            ]),
+            ..Default::default()
+        };
+        let mut world = World::new();
+        world.insert_resource(Location { world: 1, interior: None });
+        world.insert_resource(Player { heading: 0.0, pitch: 0.0, eye_height: 0.0, feet: [0.0; 3], body_eye: None, body_view: None, placed: None });
+        let mut state = SystemState::<Game>::new(&mut world);
+        for current in [1, 2, 1] {
+            world.resource_mut::<Location>().world = current;
+            let game = state.get_mut(&mut world).unwrap();
+            track(&mut st, &game);
+        }
+        assert_eq!(st.newly_found, [20, 50, 10, 30]);
+        assert_eq!(st.discovered, BTreeSet::from([10, 20, 30, 50]));
     }
 
     /// #3123: a marker that is Initially Disabled (Fallout3.esm's `DC23b`) is not found in
@@ -5951,7 +6072,7 @@ mod tests {
         let (mut app, pad) = playing_app(InputDevice::KeyboardMouse);
         app.insert_resource(DataState { cursor_marker: Some(7), ..default() })
             .init_resource::<PipBoyAid>().add_message::<MenuInput>().add_message::<PipBoyInput>()
-            .add_message::<FastTravelAsk>().add_message::<FastTravelGo>().add_message::<SummonCompanions>().add_systems(Update, read);
+            .add_message::<FastTravelAsk>().add_message::<FastTravelConfirmed>().add_message::<SummonCompanions>().add_systems(Update, read);
         let mouse = MouseButtonInput { button: MouseButton::Left, state: ButtonState::Pressed, window: Entity::PLACEHOLDER };
         app.world_mut().write_message(mouse);
         app.update();
@@ -6618,6 +6739,58 @@ mod tests {
         let gone = fnv_save::PluginRemap::from_names(&saved, &["FalloutNV.esm".into()]);
         assert_eq!(marker_from_save(&v, Some(&gone)), None);
         assert_eq!(marker_from_save(&serde_json::to_value(m).unwrap(), Some(&gone)), Some(m));
+    }
+
+    #[test]
+    fn quest_tracking_keeps_first_seen_groups_for_local_and_guest_quests() {
+        use bevy::ecs::system::SystemState;
+        use fnv_game::coop::HostQuestState;
+        use fnv_game::quest::{ObjectiveState, QuestDef, QuestState};
+
+        let [first, second, remote] = [0x100, 0x200, 0x300].map(FormId);
+        let mut script = ScriptState::over_no_plugins();
+        let g = &mut script.rt.as_mut().unwrap().game;
+        let load_order = fnv_esm::LoadOrder::new(&[]).unwrap();
+        let mut data = fnv_game::GameData::build(&load_order, &fnv_esm::Schema::default(),
+            g.data.table.clone(), &serde_json::Value::Null, g.world.placed);
+        for id in [first, second, remote] {
+            data.quests.insert(id, QuestDef { form: id, name: Some(format!("Quest {id}")), ..Default::default() });
+        }
+        g.data = Box::leak(Box::new(data));
+        let local = || QuestState { objectives: [(10, ObjectiveState { displayed: true, completed: false })].into(), ..Default::default() };
+        g.quests.insert(second, local());
+        g.quests.insert(first, local());
+
+        let mut world = World::new();
+        world.insert_resource(script);
+        let mut st = DataState::default();
+        let mut state = SystemState::<Game>::new(&mut world);
+        let poll = |state: &mut SystemState<Game>, world: &mut World, st: &mut DataState| {
+            track(st, &state.get_mut(world).unwrap());
+        };
+        poll(&mut state, &mut world, &mut st);
+        assert_eq!(st.seen.get(&first.0), Some(&1));
+        assert_eq!(st.seen.get(&second.0), Some(&1));
+        poll(&mut state, &mut world, &mut st);
+        assert_eq!(st.seen_count, 1);
+
+        let host = || HostQuestState { objectives: [(10, false)].into(), seen: 4, ..Default::default() };
+        {
+            let mut script = world.resource_mut::<ScriptState>();
+            let g = &mut script.rt.as_mut().unwrap().game;
+            g.coop_guest = true;
+            g.coop_host_story.quests.insert(remote, host());
+        }
+        poll(&mut state, &mut world, &mut st);
+        assert_eq!(st.guest_listed, [remote.0]);
+        assert_eq!(st.seen.get(&remote.0), Some(&2));
+        world.resource_mut::<ScriptState>().rt.as_mut().unwrap().game.coop_host_story.quests.clear();
+        poll(&mut state, &mut world, &mut st);
+        assert!(st.guest_listed.is_empty());
+        world.resource_mut::<ScriptState>().rt.as_mut().unwrap().game.coop_host_story.quests.insert(remote, host());
+        poll(&mut state, &mut world, &mut st);
+        assert_eq!(st.guest_listed, [remote.0]);
+        assert_eq!(st.seen_count, 2);
     }
 
     /// The host's quest log on a guest: every named quest of the host's story with an objective shown or done,

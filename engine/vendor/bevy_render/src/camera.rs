@@ -7,7 +7,7 @@ use crate::{
     render_asset::RenderAssets,
     render_resource::TextureView,
     sync_component::SyncComponent,
-    sync_world::{MainEntity, MainEntityHashSet, RenderEntity, SyncToRenderWorld},
+    sync_world::{MainEntity, MainEntityHashMap, MainEntityHashSet, RenderEntity, SyncToRenderWorld},
     texture::{GpuImage, ManualTextureViews},
     view::{
         ColorGrading, ExtractedView, ExtractedWindow, Msaa, NoIndirectDrawing,
@@ -112,7 +112,13 @@ impl Plugin for CameraPlugin {
                         expire_wireframe_specializations_for_views.in_set(RenderSystems::Cleanup),
                     ),
                 )
-                .add_systems(Render, sort_cameras.in_set(RenderSystems::CreateViews));
+                .add_systems(
+                    Render,
+                    (
+                        sort_cameras.in_set(RenderSystems::CreateViews),
+                        prepare_dirty_specializations.in_set(RenderSystems::CreateViews),
+                    ),
+                );
         }
     }
 }
@@ -448,6 +454,64 @@ pub fn camera_system(
     Ok(())
 }
 
+/// Optional hardware render-pass scissor rectangle in physical target pixels.
+///
+/// Unlike [`Viewport`], this leaves projection and NDC-to-pixel mapping untouched while
+/// discarding fragments outside the rectangle during 3D prepass and main render passes.
+#[derive(Component, Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct CameraRenderScissor(pub Option<URect>);
+
+impl CameraRenderScissor {
+    /// Intersects this scissor rectangle with the active viewport and target bounds, returning
+    /// `(x, y, width, height)` only when non-empty and strictly smaller than the full target.
+    pub fn resolve_rect(
+        &self,
+        viewport: Option<&Viewport>,
+        target_size: UVec2,
+    ) -> Option<(u32, u32, u32, u32)> {
+        let rect = self.0?;
+        if target_size.x == 0 || target_size.y == 0 {
+            return None;
+        }
+        let (bound_min, bound_max) = if let Some(viewport) = viewport {
+            (
+                viewport.physical_position.min(target_size),
+                viewport
+                    .physical_position
+                    .saturating_add(viewport.physical_size)
+                    .min(target_size),
+            )
+        } else {
+            (UVec2::ZERO, target_size)
+        };
+        let min_x = rect.min.x.max(bound_min.x);
+        let min_y = rect.min.y.max(bound_min.y);
+        let max_x = rect.max.x.min(bound_max.x);
+        let max_y = rect.max.y.min(bound_max.y);
+        if max_x <= min_x || max_y <= min_y {
+            return None;
+        }
+        let width = max_x - min_x;
+        let height = max_y - min_y;
+        if min_x == 0 && min_y == 0 && width == target_size.x && height == target_size.y {
+            return None;
+        }
+        Some((min_x, min_y, width, height))
+    }
+
+    /// Applies the resolved scissor rectangle to `pass` when it strictly restricts `target_size`.
+    pub fn apply(
+        &self,
+        pass: &mut crate::render_phase::TrackedRenderPass<'_>,
+        viewport: Option<&Viewport>,
+        target_size: UVec2,
+    ) {
+        if let Some((x, y, width, height)) = self.resolve_rect(viewport, target_size) {
+            pass.set_scissor_rect(x, y, width, height);
+        }
+    }
+}
+
 /// Describes a [`Camera`] in the render world.
 ///
 /// Every `ExtractedCamera` also has an [`ExtractedView`], but not every
@@ -493,6 +557,7 @@ pub fn extract_cameras(
                 Option<&RenderLayers>,
                 Option<&Projection>,
                 Has<NoIndirectDrawing>,
+                Option<&CameraRenderScissor>,
             ),
         )>,
     >,
@@ -504,10 +569,11 @@ pub fn extract_cameras(
         With<RenderVisibleEntities>,
     >,
     gpu_preprocessing_support: Res<GpuPreprocessingSupport>,
-    visibility_extraction_system_param: VisibilityExtractionSystemParam,
+    mut visibility_extraction_system_param: VisibilityExtractionSystemParam,
     extracted_swap_chains: Query<(MainEntity, &ExtractedWindow)>,
 ) {
     main_pass_formats.clear();
+    visibility_extraction_system_param.prepare_lookup();
     let primary_window = primary_window.iter().next();
     type ExtractedCameraComponents = (
         ExtractedCamera,
@@ -519,6 +585,7 @@ pub fn extract_cameras(
         Projection,
         NoIndirectDrawing,
         ViewUniformOffset,
+        CameraRenderScissor,
     );
 
     for (
@@ -540,6 +607,7 @@ pub fn extract_cameras(
             render_layers,
             projection,
             no_indirect_drawing,
+            render_scissor,
         ),
     ) in query.iter()
     {
@@ -587,11 +655,7 @@ pub fn extract_cameras(
                     .or_default();
                 render_view_visible_entities.entities.clear();
                 for main_entity in visible_mesh_entities {
-                    let render_entity =
-                        match visibility_extraction_system_param.mapper.get(*main_entity) {
-                            Ok(render_entity) => render_entity.entity(),
-                            Err(_) => Entity::PLACEHOLDER,
-                        };
+                    let render_entity = visibility_extraction_system_param.resolve(*main_entity);
                     render_view_visible_entities
                         .entities
                         .push((render_entity, MainEntity::from(*main_entity)));
@@ -705,6 +769,12 @@ pub fn extract_cameras(
                 commands.insert(NoIndirectDrawing);
             } else {
                 commands.remove::<NoIndirectDrawing>();
+            }
+
+            if let Some(render_scissor) = render_scissor {
+                commands.insert(*render_scissor);
+            } else {
+                commands.remove::<CameraRenderScissor>();
             }
         };
     }
@@ -860,9 +930,202 @@ pub struct DirtySpecializations {
     /// The presence of a view in this list causes all entities that it renders
     /// to be re-specialized.
     pub views: HashSet<RetainedViewEntity>,
+
+    /// Sorted snapshot of [`Self::changed_renderables`], built once per frame before
+    /// specialization/queuing so repeated per-view probes into `entities_cpu_culling`
+    /// advance monotonically in cache-friendly order.
+    changed_renderables_sorted: Vec<MainEntity>,
+}
+
+/// Monotonic galloping merge iterator over sorted `changed_renderables_sorted` and
+/// sorted `RenderVisibleEntitiesClass::entities_cpu_culling` (plus optional
+/// `entities_gpu_culling` lookup), yielding the exact same `(&Entity, &MainEntity)`
+/// pairs in the exact same order as per-element `entity_pair_from_visible_main_entity`.
+struct VisibleChangedRenderablesIter<'a> {
+    changed: core::slice::Iter<'a, MainEntity>,
+    cpu_rem: &'a [(Entity, MainEntity)],
+    gpu_culling: &'a MainEntityHashMap<Entity>,
+    gpu_bounds: Option<(MainEntity, MainEntity)>,
+}
+
+impl<'a> VisibleChangedRenderablesIter<'a> {
+    fn new(
+        changed_sorted: &'a [MainEntity],
+        visible: &'a RenderVisibleEntitiesClass,
+    ) -> Self {
+        let cpu = visible.entities_cpu_culling.as_slice();
+        let gpu = &visible.entities_gpu_culling;
+
+        if changed_sorted.is_empty() || (cpu.is_empty() && gpu.is_empty()) {
+            return Self {
+                changed: [].iter(),
+                cpu_rem: &[],
+                gpu_culling: gpu,
+                gpu_bounds: None,
+            };
+        }
+
+        let gpu_bounds = if !gpu.is_empty() && gpu.len() <= 8 {
+            let mut iter = gpu.keys().copied();
+            if let Some(first) = iter.next() {
+                let (mut lo, mut hi) = (first, first);
+                for k in iter {
+                    if k < lo {
+                        lo = k;
+                    }
+                    if k > hi {
+                        hi = k;
+                    }
+                }
+                Some((lo, hi))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let windowed = match (
+            cpu.first().map(|&(_, m)| m),
+            cpu.last().map(|&(_, m)| m),
+            gpu_bounds,
+        ) {
+            (Some(c_lo), Some(c_hi), None) if gpu.is_empty() => {
+                let start = changed_sorted.partition_point(|m| *m < c_lo);
+                let end = start + changed_sorted[start..].partition_point(|m| *m <= c_hi);
+                &changed_sorted[start..end]
+            }
+            (Some(c_lo), Some(c_hi), Some((g_lo, g_hi))) => {
+                let lo = c_lo.min(g_lo);
+                let hi = c_hi.max(g_hi);
+                let start = changed_sorted.partition_point(|m| *m < lo);
+                let end = start + changed_sorted[start..].partition_point(|m| *m <= hi);
+                &changed_sorted[start..end]
+            }
+            (None, None, Some((g_lo, g_hi))) => {
+                let start = changed_sorted.partition_point(|m| *m < g_lo);
+                let end = start + changed_sorted[start..].partition_point(|m| *m <= g_hi);
+                &changed_sorted[start..end]
+            }
+            _ => changed_sorted,
+        };
+
+        let cpu_rem = if let Some(&first_target) = windowed.first()
+            && !cpu.is_empty()
+        {
+            if first_target > cpu[cpu.len() - 1].1 {
+                &[]
+            } else if first_target <= cpu[0].1 {
+                cpu
+            } else {
+                let start = cpu.partition_point(|&(_, m)| m < first_target);
+                &cpu[start..]
+            }
+        } else {
+            cpu
+        };
+
+        Self {
+            changed: windowed.iter(),
+            cpu_rem,
+            gpu_culling: gpu,
+            gpu_bounds,
+        }
+    }
+}
+
+impl<'a> Iterator for VisibleChangedRenderablesIter<'a> {
+    type Item = (&'a Entity, &'a MainEntity);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        for main_entity in self.changed.by_ref() {
+            let target = *main_entity;
+
+            if !self.cpu_rem.is_empty() {
+                let first_m = self.cpu_rem[0].1;
+                if target == first_m {
+                    let (entity, main) = &self.cpu_rem[0];
+                    self.cpu_rem = &self.cpu_rem[1..];
+                    return Some((entity, main));
+                }
+                if target > first_m {
+                    let len = self.cpu_rem.len();
+                    let mut prev = 0usize;
+                    let mut bound = 1usize;
+                    while bound < len && self.cpu_rem[bound].1 < target {
+                        prev = bound;
+                        bound = bound.saturating_mul(2);
+                    }
+                    let lo = prev + 1;
+                    let hi = bound.saturating_add(1).min(len);
+                    match self.cpu_rem[lo..hi].binary_search_by_key(&target, |(_, m)| *m) {
+                        Ok(rel) => {
+                            let idx = lo + rel;
+                            let (entity, main) = &self.cpu_rem[idx];
+                            self.cpu_rem = &self.cpu_rem[idx + 1..];
+                            return Some((entity, main));
+                        }
+                        Err(rel) => {
+                            let idx = lo + rel;
+                            self.cpu_rem = &self.cpu_rem[idx..];
+                        }
+                    }
+                }
+            }
+
+            if !self.gpu_culling.is_empty() {
+                let in_gpu_bounds = match self.gpu_bounds {
+                    Some((lo, hi)) => target >= lo && target <= hi,
+                    None => true,
+                };
+                if in_gpu_bounds
+                    && let Some(entity) = self.gpu_culling.get(main_entity)
+                {
+                    return Some((entity, main_entity));
+                }
+            }
+        }
+
+        None
+    }
 }
 
 impl DirtySpecializations {
+    /// Refreshes the sorted snapshot of [`Self::changed_renderables`].
+    pub fn sort_changed_renderables(&mut self) {
+        self.changed_renderables_sorted.clear();
+        self.changed_renderables_sorted
+            .extend(self.changed_renderables.iter().copied());
+        self.changed_renderables_sorted.sort_unstable();
+    }
+
+    #[inline]
+    fn iter_changed_renderables<'a>(&'a self) -> impl Iterator<Item = &'a MainEntity> {
+        if self.changed_renderables_sorted.len() == self.changed_renderables.len() {
+            Either::Left(self.changed_renderables_sorted.iter())
+        } else {
+            Either::Right(self.changed_renderables.iter())
+        }
+    }
+
+    #[inline]
+    fn iter_visible_changed_renderables<'a>(
+        &'a self,
+        render_visible_mesh_entities: &'a RenderVisibleEntitiesClass,
+    ) -> impl Iterator<Item = (&'a Entity, &'a MainEntity)> {
+        if self.changed_renderables_sorted.len() == self.changed_renderables.len() {
+            Either::Left(VisibleChangedRenderablesIter::new(
+                &self.changed_renderables_sorted,
+                render_visible_mesh_entities,
+            ))
+        } else {
+            Either::Right(self.changed_renderables.iter().filter_map(move |main_entity| {
+                self.entity_pair_from_visible_main_entity(render_visible_mesh_entities, main_entity)
+            }))
+        }
+    }
+
     /// Returns true if the view has changed in such a way that all specialized
     /// pipelines for entities visible from it must be regenerated.
     pub fn must_wipe_specializations_for_view(&self, view: RetainedViewEntity) -> bool {
@@ -879,12 +1142,15 @@ impl DirtySpecializations {
         render_visible_mesh_entities: &'a RenderVisibleEntitiesClass,
         main_entity: &'a MainEntity,
     ) -> Option<(&'a Entity, &'a MainEntity)> {
-        // Check entities with CPU culling.
-        if let Ok(index) = render_visible_mesh_entities
-            .entities_cpu_culling
-            .binary_search_by_key(main_entity, |(_, main_entity)| *main_entity)
+        // Check entities with CPU culling, rejecting out-of-range IDs before binary search.
+        let cpu_entities = &render_visible_mesh_entities.entities_cpu_culling;
+        if let (Some(&(_, first)), Some(&(_, last))) = (cpu_entities.first(), cpu_entities.last())
+            && *main_entity >= first
+            && *main_entity <= last
+            && let Ok(index) =
+                cpu_entities.binary_search_by_key(main_entity, |(_, main_entity)| *main_entity)
         {
-            let (key, value) = &render_visible_mesh_entities.entities_cpu_culling[index];
+            let (key, value) = &cpu_entities[index];
             return Some((key, value));
         }
 
@@ -905,8 +1171,7 @@ impl DirtySpecializations {
     pub fn iter_to_despecialize<'a>(&'a self) -> impl Iterator<Item = &'a MainEntity> {
         // Entities that changed or were removed must be
         // de-specialized.
-        self.changed_renderables
-            .iter()
+        self.iter_changed_renderables()
             .chain(self.removed_renderables.iter())
     }
 
@@ -929,12 +1194,7 @@ impl DirtySpecializations {
                     .added_entities()
                     .iter()
                     .map(|(entity, main_entity)| (entity, main_entity))
-                    .chain(self.changed_renderables.iter().filter_map(|main_entity| {
-                        self.entity_pair_from_visible_main_entity(
-                            render_view_visible_mesh_entities,
-                            main_entity,
-                        )
-                    })),
+                    .chain(self.iter_visible_changed_renderables(render_view_visible_mesh_entities)),
             )
         })
         .chain(last_frame_view_pending_queues.iter().filter_map(
@@ -977,8 +1237,7 @@ impl DirtySpecializations {
             } else {
                 // Only entities that changed must be removed.
                 Either::Right(
-                    self.changed_renderables
-                        .iter()
+                    self.iter_changed_renderables()
                         .chain(self.removed_renderables.iter()),
                 )
             })
@@ -1002,13 +1261,19 @@ impl DirtySpecializations {
         last_frame_view_pending_queues: &'a HashSet<(Entity, MainEntity)>,
         mesh_instances_queued_this_iteration_scratch_space: &'a mut MainEntityHashSet,
     ) -> impl Iterator<Item = (&'a Entity, &'a MainEntity)> {
-        mesh_instances_queued_this_iteration_scratch_space.clear();
+        let wipe = self.must_wipe_specializations_for_view(view);
+        let single_source_unique = !wipe && {
+            let non_empty = usize::from(!render_visible_mesh_entities.added_entities().is_empty())
+                + usize::from(!self.changed_renderables.is_empty())
+                + usize::from(!last_frame_view_pending_queues.is_empty());
+            non_empty <= 1
+        };
 
         // Use `mesh_instances_queued_this_iteration_scratch_space` to avoid
-        // yielding the same mesh instance twice.
+        // yielding the same mesh instance twice when multiple sources are active.
         // Yielding a mesh instance twice would result in binning it twice,
         // which is illegal.
-        (if self.must_wipe_specializations_for_view(view) {
+        let base = (if wipe {
             Either::Left(render_visible_mesh_entities.iter_visible())
         } else {
             Either::Right(
@@ -1016,22 +1281,23 @@ impl DirtySpecializations {
                     .added_entities()
                     .iter()
                     .map(|(entity, main_entity)| (entity, main_entity))
-                    .chain(self.changed_renderables.iter().filter_map(|main_entity| {
-                        self.entity_pair_from_visible_main_entity(
-                            render_visible_mesh_entities,
-                            main_entity,
-                        )
-                    })),
+                    .chain(self.iter_visible_changed_renderables(render_visible_mesh_entities)),
             )
         })
         .chain(
             last_frame_view_pending_queues
                 .iter()
                 .map(|(entity, main_entity)| (entity, main_entity)),
-        )
-        .filter(|(_, main_entity)| {
-            mesh_instances_queued_this_iteration_scratch_space.insert(**main_entity)
-        })
+        );
+
+        if single_source_unique {
+            Either::Left(base)
+        } else {
+            mesh_instances_queued_this_iteration_scratch_space.clear();
+            Either::Right(base.filter(|(_, main_entity)| {
+                mesh_instances_queued_this_iteration_scratch_space.insert(**main_entity)
+            }))
+        }
     }
 }
 
@@ -1046,10 +1312,21 @@ impl DirtySpecializations {
 #[derive(Clone, Resource, Default, Deref, DerefMut)]
 pub struct DirtyWireframeSpecializations(pub DirtySpecializations);
 
+/// Sorts [`DirtySpecializations::changed_renderables`] once per frame before
+/// per-view specialization and queuing systems probe visible entity lists.
+pub fn prepare_dirty_specializations(
+    mut dirty_specializations: ResMut<DirtySpecializations>,
+    mut dirty_wireframe_specializations: ResMut<DirtyWireframeSpecializations>,
+) {
+    dirty_specializations.sort_changed_renderables();
+    dirty_wireframe_specializations.sort_changed_renderables();
+}
+
 /// Clears out the [`DirtySpecializations`] resource in preparation for a new
 /// frame.
 pub fn clear_dirty_specializations(mut dirty_specializations: ResMut<DirtySpecializations>) {
     dirty_specializations.changed_renderables.clear();
+    dirty_specializations.changed_renderables_sorted.clear();
     dirty_specializations.removed_renderables.clear();
     dirty_specializations.views.clear();
 }
@@ -1060,6 +1337,9 @@ pub fn clear_dirty_wireframe_specializations(
     mut dirty_wireframe_specializations: ResMut<DirtyWireframeSpecializations>,
 ) {
     dirty_wireframe_specializations.changed_renderables.clear();
+    dirty_wireframe_specializations
+        .changed_renderables_sorted
+        .clear();
     dirty_wireframe_specializations.removed_renderables.clear();
     dirty_wireframe_specializations.views.clear();
 }
@@ -1230,5 +1510,115 @@ mod tests {
         assert_eq!(index(lower), 0);
         assert_eq!(index(upper), 1);
         assert_eq!(index(solo), 0);
+    }
+
+    #[test]
+    fn camera_render_scissor_clamps_and_skips_full_target() {
+        let target = uvec2(1720, 684);
+        assert_eq!(CameraRenderScissor(None).resolve_rect(None, target), None);
+        assert_eq!(
+            CameraRenderScissor(Some(URect::new(0, 0, 1720, 684))).resolve_rect(None, target),
+            None
+        );
+        assert_eq!(
+            CameraRenderScissor(Some(URect::new(100, 200, 900, 600))).resolve_rect(None, target),
+            Some((100, 200, 800, 400))
+        );
+        let viewport = Viewport {
+            physical_position: uvec2(200, 100),
+            physical_size: uvec2(600, 400),
+            ..Default::default()
+        };
+        assert_eq!(
+            CameraRenderScissor(Some(URect::new(100, 200, 900, 600)))
+                .resolve_rect(Some(&viewport), target),
+            Some((200, 200, 600, 300))
+        );
+        // Disjoint scissor returns None without underflow.
+        assert_eq!(
+            CameraRenderScissor(Some(URect::new(900, 550, 1200, 650)))
+                .resolve_rect(Some(&viewport), target),
+            None
+        );
+    }
+
+    #[test]
+    fn galloping_visible_changed_iter_matches_binary_search_across_distributions() {
+        let mk_entity = |idx: u32| Entity::from_raw_u32(idx).unwrap();
+        let mk_main = |idx: u32| MainEntity::from(mk_entity(idx));
+        let view = RetainedViewEntity::new(mk_main(1), None, 0);
+
+        let scenarios: Vec<(Vec<u32>, Vec<u32>, Vec<u32>)> = vec![
+            // Empty visible and empty changed
+            (vec![], vec![], vec![]),
+            // Disjoint (changed below, above, and in between CPU visible)
+            (vec![10, 20, 30], vec![], vec![1, 5, 15, 25, 40, 50]),
+            // Sparse hits across large CPU list
+            ((10..500).step_by(2).collect(), vec![], vec![1, 10, 11, 22, 198, 250, 498, 600]),
+            // Dense overlap
+            ((1..64).collect(), vec![], (1..64).collect()),
+            // With small GPU culling set (sky/cloud NoFrustumCulling entities)
+            ((20..100).step_by(3).collect(), vec![5, 200], vec![1, 5, 20, 23, 50, 99, 200, 250]),
+            // Only GPU culling set, empty CPU list
+            (vec![], vec![42, 99], vec![10, 42, 70, 99, 120]),
+        ];
+
+        for (cpu_ids, gpu_ids, changed_ids) in scenarios {
+            let mut visible = RenderVisibleEntitiesClass::default();
+            for id in cpu_ids {
+                visible.entities_cpu_culling.push((mk_entity(1000 + id), mk_main(id)));
+            }
+            visible
+                .entities_cpu_culling
+                .sort_unstable_by_key(|&(_, m)| m);
+            for id in gpu_ids {
+                visible
+                    .entities_gpu_culling
+                    .insert(mk_main(id), mk_entity(2000 + id));
+            }
+
+            let mut dirty = DirtySpecializations::default();
+            for id in changed_ids {
+                dirty.changed_renderables.insert(mk_main(id));
+            }
+            dirty.sort_changed_renderables();
+
+            let expected: Vec<(Entity, MainEntity)> = dirty
+                .changed_renderables_sorted
+                .iter()
+                .filter_map(|m| dirty.entity_pair_from_visible_main_entity(&visible, m))
+                .map(|(&e, &m)| (e, m))
+                .collect();
+
+            let pending = HashSet::default();
+            let got_spec: Vec<(Entity, MainEntity)> = dirty
+                .iter_to_specialize(view, &visible, &pending)
+                .map(|(&e, &m)| (e, m))
+                .collect();
+            assert_eq!(got_spec, expected, "iter_to_specialize mismatch");
+
+            let mut scratch = MainEntityHashSet::default();
+            // Single-source unique path: scratch should remain untouched (still holds sentinel).
+            let sentinel = mk_main(999_999);
+            scratch.insert(sentinel);
+            let got_queue: Vec<(Entity, MainEntity)> = dirty
+                .iter_to_queue(view, &visible, &pending, &mut scratch)
+                .map(|(&e, &m)| (e, m))
+                .collect();
+            assert_eq!(got_queue, expected, "iter_to_queue single-source mismatch");
+            assert!(scratch.contains(&sentinel), "single-source path should bypass scratch clear/insert");
+
+            // Multi-source path (added + changed): deduplicates overlaps cleanly.
+            if let Some(&(e, m)) = visible.entities_cpu_culling.first() {
+                visible.added_entities.push((e, m));
+                let got_multi: Vec<(Entity, MainEntity)> = dirty
+                    .iter_to_queue(view, &visible, &pending, &mut scratch)
+                    .map(|(&e, &m)| (e, m))
+                    .collect();
+                let unique: HashSet<MainEntity> = got_multi.iter().map(|&(_, m)| m).collect();
+                assert_eq!(got_multi.len(), unique.len(), "multi-source iter_to_queue must deduplicate");
+                assert!(!scratch.contains(&sentinel), "multi-source path should use scratch deduplication");
+            }
+        }
     }
 }

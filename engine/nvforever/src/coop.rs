@@ -170,10 +170,14 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 mod browse;
+mod checkpoint;
 mod connect;
+mod games;
 pub(crate) mod net_settings;
 mod test_service;
 mod areas;
+mod arm;
+mod drink;
 pub(crate) mod checks;
 mod far_combat;
 pub(crate) mod leave;
@@ -185,6 +189,10 @@ mod scene;
 mod social;
 mod story;
 mod syncing;
+mod tables;
+mod casino_tables;
+mod traps;
+mod matches;
 
 pub use connect::set_load_order;
 pub use leave::HoldLeave;
@@ -360,6 +368,10 @@ pub(crate) struct Coop {
     /// (`replication`); off, players' hits on each other (and their companions') are
     /// dropped by the host.
     pub(crate) friendly_fire: bool,
+    /// The host's "Extra co-op games" row, to send the guests (`games`, `replication`).
+    pub(crate) extra_games: bool,
+    /// What a guest heard the host choose for the extra games.
+    pub(crate) host_extra: Option<bool>,
     /// The downed player this one was last told it can revive.
     revive_offer: Option<u8>,
     /// Revived by this player (name), shown on the black until it lifts.
@@ -487,6 +499,8 @@ impl Coop {
             told_respawn: false,
             alone_down: false,
             friendly_fire: std::env::var(FRIENDLY_FIRE_ENV).is_ok_and(|v| v == "1"),
+            extra_games: false,
+            host_extra: None,
             revive_offer: None,
             revived_by: None,
             strays: Vec::new(),
@@ -580,7 +594,7 @@ impl Plugin for CoopPlugin {
                     lobby,
                     send,
                     take_events,
-                    social::pump,
+                    (social::pump, matches::near, matches::mirror_extra).chain(),
                     share_doors,
                     social_mates,
                     share_npcs,
@@ -588,7 +602,7 @@ impl Plugin for CoopPlugin {
                     replication::replicate,
                     follow_looks,
                     follow_npcs,
-                    (leash, rejoin::rejoin_host, syncing::syncing).chain(),
+                    (leash, rejoin::rejoin_host, syncing::syncing, games::sync_extra_games, checkpoint::guest_checkout, checkpoint::guest_casino).chain(),
                     scene::share_scene,
                     downed,
                     revive::bodies,
@@ -598,7 +612,11 @@ impl Plugin for CoopPlugin {
                     .after(nvf_play::PlaySet::Physics),
             )
             .add_systems(Update, hold_joining_world.before(nvf_play::PlaySet::Scripts))
+            .add_systems(Update, hold_from_peers.before(nvf_play::PlaySet::Input))
+            // The host's own drinking contest messages, noted for its checks (drink.rs).
+            .add_systems(Update, drink::observe_own.before(social::pump))
             .add_systems(Update, (track_place, hand_over_on_load))
+            .add_systems(Update, traps::traps.after(replication::replicate))
             .add_systems(Update, (replication::dismember_out.before(replication::replicate), replication::dismember_in.after(replication::replicate)))
             .add_systems(Update, (replication::blasts_out.before(replication::replicate), replication::blasts_in.after(replication::replicate)))
             .add_systems(Update, (replication::corpses_out.before(replication::replicate), replication::corpses_in.after(replication::replicate)))
@@ -815,6 +833,12 @@ impl NpcTrack {
 }
 
 impl Coop {
+    /// The reference player `id`'s puppet is drawn with on this screen (its actor's on
+    /// the host, else [`PUPPET_REF`] + its id), for `match_end.rs`.
+    pub(crate) fn puppet_reference(&self, id: u8) -> u32 {
+        self.peers.get(&id).map_or(PUPPET_REF + id as u32, |p| p.reference(id))
+    }
+
     pub(crate) fn is_host(&self) -> bool {
         self.link.as_ref().is_some_and(Link::is_host)
     }
@@ -1063,6 +1087,9 @@ impl FormCheck for HostForms {
     }
     fn item(&self, form: u32) -> bool {
         self.sig(form).is_some_and(|s| ITEM_SIGS.contains(&s))
+    }
+    fn caravan_card(&self, form: u32) -> bool {
+        self.sig(form) == Some(*b"CCRD")
     }
     fn explosion(&self, form: u32) -> bool {
         self.sig(form) == Some(*b"EXPL")
@@ -1411,6 +1438,9 @@ fn at_main_menu(m: Option<&nvf_play::main_menu::MainMenu>) -> bool {
     m.is_some_and(|m| m.open)
 }
 
+/// A guest behind a loading screen for longer than this (seconds) is held as out of touch.
+const LOADING_CAP: f32 = 120.0;
+
 /// A player in the lobby besides this one.
 #[derive(Default)]
 struct Peer {
@@ -1444,6 +1474,12 @@ struct Peer {
     /// clip is not cut short by drawing the player standing).
     getup_until: f32,
     redraw: bool,
+    /// Since when (seconds of `Time`) its states have been marked as loading, without a
+    /// state that is not ([`note_loading`]).
+    loading_since: Option<f32>,
+    /// It has been behind a loading screen for longer than [`LOADING_CAP`]: held as out of
+    /// touch ([`Peer::lost`]) until a state that is not loading comes.
+    loading_capped: bool,
     /// Every body of this player in the world is taken away before it is drawn again
     /// ([`Peer::undraw`]).
     purge: bool,
@@ -1515,6 +1551,26 @@ impl Peer {
     }
 }
 
+/// One other player as the maps, the revive and the name tags see it, in `here`.
+fn mate_of(id: u8, p: &Peer, here: Place) -> Option<Mate> {
+    let s = p.newest()?;
+    Some(Mate {
+        id,
+        name: label(id, &p.name),
+        reference: p.reference(id),
+        here: s.place == here && !s.loading(),
+        feet: s.feet,
+        yaw: s.yaw,
+        down: s.has(flag::DOWN),
+        body: p.body.filter(|_| s.has(flag::DOWN)),
+        lost: p.lost,
+        interior: matches!(s.place, Place::Interior(_)).then(|| space_of(s.place)),
+        world: if let Place::Exterior(w) = s.place { w } else { 0 },
+        loading: s.loading(),
+        combat: s.more & net::more_flag::COMBAT != 0,
+        no_travel: s.more & net::more_flag::NO_TRAVEL != 0,
+    })
+}
 /// The speed (units a second) from which a player between two states counts as moving.
 const MOVING_SPEED: f32 = 45.0;
 
@@ -1536,10 +1592,7 @@ fn social_mates(coop: Res<Coop>, loc: Option<Res<Location>>, mates: Option<ResMu
                 mates: coop
                     .peers
                     .iter()
-                    .filter_map(|(&id, p)| {
-                        let s = p.newest()?;
-                        Some(Mate { id, name: label(id, &p.name), reference: p.reference(id), here: s.place == here, feet: s.feet, yaw: s.yaw, down: s.has(flag::DOWN), body: p.body.filter(|_| s.has(flag::DOWN)), lost: p.lost })
-                    })
+                    .filter_map(|(&id, p)| mate_of(id, p, here))
                     .collect(),
             }
         }
@@ -1567,23 +1620,73 @@ struct Doing<'w> {
     /// The furniture holding the player (`nvf_play::furniture`).
     seat: Option<Res<'w, nvf_play::furniture::PlayerSeat>>,
     knockdown: Option<Res<'w, crate::player_knockdown::PlayerKnockdown>>,
+    /// Whether the pause menu is open, and the views that are not menus.
+    paused: Option<Res<'w, nvf_play::pause::Paused>>,
+    free_cam: Option<Res<'w, nvf_play::free_cam::FreeCam>>,
+    photo: Option<Res<'w, nvf_play::photo_mode::PhotoMode>>,
     /// This player's Pip-Boy: up or not goes out in its state (the others raise its puppet's arm).
     pipboy: Option<Res<'w, nvf_play::pipboy::PipBoy>>,
     /// The emote this player plays (`emote_play`).
     emote: Option<Res<'w, crate::emote_play::LocalEmote>>,
+    /// The battle music's test, for [`net::more_flag::COMBAT`].
+    cues: Option<Res<'w, nvf_play::music::MusicCues>>,
+}
+
+/// This player is in a menu, the pause menu or a conversation (not photo mode or the free
+/// camera, which never stop the shared world): [`nvf_play::coop_hold::in_menu`].
+fn local_in_menu(doing: &Doing, state: Option<PlayState>) -> bool {
+    let view_only = doing.free_cam.as_deref().is_some_and(|f| f.holds_world()) || doing.photo.as_deref().is_some_and(|p| p.on);
+    nvf_play::coop_hold::in_menu(doing.paused.as_deref().is_some_and(|p| p.0), state.unwrap_or(PlayState::Playing), view_only)
+}
+
+/// What the other players are doing, for the shared world's pause (`nvf_play::coop_hold`):
+/// each present player's last state says whether it is in a menu. Before the scripts, so the
+/// frame's game time and clocks follow it.
+fn hold_from_peers(coop: Res<Coop>, state: Option<Res<State<PlayState>>>, doing: Doing, mut hold: ResMut<nvf_play::coop_hold::CoopHold>, mut last: Local<nvf_play::coop_hold::CoopHold>) {
+    let others: Vec<bool> = if coop.link.is_some() {
+        coop.peers.values().filter(|p| !p.lost).filter_map(|p| p.samples.back()).map(|(_, s)| s.more & net::more_flag::IN_MENU != 0).collect()
+    } else {
+        Vec::new()
+    };
+    let now = nvf_play::coop_hold::CoopHold::of(&others, local_in_menu(&doing, state.as_deref().map(|s| *s.get())));
+    if now != *hold {
+        *hold = now;
+    }
+    if now != *last {
+        info!("co-op: pause state: {} other player(s) present, {} in play, this player {} a menu: the world {}", others.len(), others.iter().filter(|m| !**m).count(), if now.me_in_menu { "in" } else { "not in" }, if now.all_paused() { "is paused for all" } else { "runs" });
+        *last = now;
+    }
 }
 
 /// This player's state, for the others: where it is, what it holds and wears, what it
 /// does, and its look.
-fn send(coop: Res<Coop>, player: Option<Res<Player>>, loc: Option<Res<Location>>, state: Option<Res<State<PlayState>>>, main_menu: Option<Res<nvf_play::main_menu::MainMenu>>, doing: Doing, mut was_lying: Local<bool>) {
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn send(coop: Res<Coop>, player: Option<Res<Player>>, loc: Option<Res<Location>>, state: Option<Res<State<PlayState>>>, loading: Option<Res<Loading>>, main_menu: Option<Res<nvf_play::main_menu::MainMenu>>, doing: Doing, (mut was_lying, mut last): (Local<bool>, Local<Option<PlayerState>>)) {
+    // No link (none yet, or the session ended): no state of an earlier session is kept to send.
+    if coop.link.is_none() {
+        *last = None;
+    }
     let (Some(link), Some(player), Some(loc)) = (coop.link.as_ref(), player, loc) else { return };
     // At the main menu there is no player in the world yet.
     if at_main_menu(main_menu.as_deref()) {
         return;
     }
-    // Behind a loading screen the place is the one being left: keep the last state sent.
-    if state.as_ref().is_some_and(|s| *s.get() == PlayState::Loading) {
-        return;
+    // Behind a loading screen the place is the one being left: the last state sent goes on,
+    // marked as loading, so the others' copies of this player leave that place at once
+    // (a fast travel's trip, a door's) and do not stand there while the load lasts.
+    let in_state = state.as_ref().is_some_and(|s| *s.get() == PlayState::Loading);
+    if in_state || loading.as_deref().is_some_and(|l| l.travelling() && last.is_some()) {
+        if let Some(mut s) = last.take() {
+            if !s.loading() {
+                info!("co-op: sent: this player is behind a loading screen ({})", if in_state { "state" } else { "trip" });
+            }
+            s.more |= net::more_flag::LOADING;
+            link.set_state(s);
+            *last = Some(s);
+        }
+        if in_state || last.is_some() {
+            return;
+        }
     }
     let mut s = PlayerState::at(place_of(&loc), player.feet, player.heading);
     s.pitch = player.pitch;
@@ -1622,6 +1725,24 @@ fn send(coop: Res<Coop>, player: Option<Res<Player>>, loc: Option<Res<Location>>
     if doing.phys.as_ref().and_then(|p| p.player.as_ref()).is_some_and(|c| c.swimming) {
         s.more |= net::more_flag::SWIMMING;
     }
+    // What stops the others travelling to this player (their map heads): a fight, a
+    // conversation, or fast travel turned off by a script.
+    if state.as_ref().is_some_and(|s| *s.get() == PlayState::Dialogue) {
+        s.more |= net::more_flag::NO_TRAVEL;
+    }
+    if doing.cues.as_deref().is_some_and(|c| c.combat) {
+        s.more |= net::more_flag::COMBAT;
+    }
+    if doing.script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.player.fast_travel.travel_disabled) {
+        s.more |= net::more_flag::NO_TRAVEL;
+    }
+    // Whether this player has Meltdown: the host's stand-in for it holds no perks, so the host asks the state.
+    if doing.script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.holds_entry_point(FormId::PLAYER_REF, fnv_game::perks::HAS_MELTDOWN)) {
+        s.more |= net::more_flag::MELTDOWN;
+    }
+    if local_in_menu(&doing, state.as_deref().map(|s| *s.get())) {
+        s.more |= net::more_flag::IN_MENU;
+    }
     let worn = match (doing.actor_world.as_deref(), doing.sim.as_deref()) {
         (Some(w), Some(sim)) => Equipment::of(w, Some(&sim.world), FormId::PLAYER_REF.0),
         _ => None,
@@ -1642,6 +1763,7 @@ fn send(coop: Res<Coop>, player: Option<Res<Player>>, loc: Option<Res<Location>>
         s.attack_kind = attack_kind(a.swing.as_deref());
     }
     link.set_state(s);
+    *last = Some(s);
     // The link sends it again only when it changes (and now and then).
     let rt = doing.script.as_deref().and_then(|s| s.rt.as_ref());
     let look = rt.and_then(|rt| rt.game.player.look.as_ref());
@@ -1808,9 +1930,29 @@ fn clamp_limb(mut h: RelayedHit, cap: f64) -> RelayedHit {
 }
 
 /// Guest `id` as the host's checks take it: where its newest state put it.
+/// None while it is behind a loading screen (the place it was last seen in is not where it
+/// is: the checks refuse its world actions as from an absent guest).
 fn guest_at(coop: &Coop, id: u8) -> Option<checks::Guest> {
-    let s = coop.peers.get(&id)?.newest()?;
+    let s = coop.peers.get(&id)?.newest().filter(|s| !s.loading())?;
     Some(checks::Guest { space: space_of(s.place), feet: s.feet })
+}
+
+/// A state came from `p`: `loading` is its loading mark. A player marked as loading for
+/// longer than [`LOADING_CAP`] is held as out of touch; its first state without the mark
+/// brings it back (a loss the link reported is the link's to end, [`Event::Back`]).
+fn note_loading(p: &mut Peer, loading: bool, now: f32) {
+    if loading {
+        let since = *p.loading_since.get_or_insert(now);
+        if now - since > LOADING_CAP {
+            p.loading_capped = true;
+            p.lost = true;
+        }
+    } else {
+        p.loading_since = None;
+        if std::mem::take(&mut p.loading_capped) {
+            p.lost = false;
+        }
+    }
 }
 
 /// A place as the network names a space (`NpcState::space`): the cell indoors, the
@@ -1925,6 +2067,10 @@ fn take_events(
                     }
                 }
                 let p = coop.peers.entry(id).or_default();
+                if p.newest().is_some_and(|was| was.loading()) != state.loading() {
+                    info!("co-op: {} {}", label(id, &p.name), if state.loading() { "is behind a loading screen: its copy leaves this place" } else { "is out of its loading screen" });
+                }
+                note_loading(p, state.loading(), now);
                 p.samples.push_back((now, state));
                 while p.samples.len() > 16 {
                     p.samples.pop_front();
@@ -2193,7 +2339,7 @@ fn take_events(
                     if let (Some(h), Some(rt)) = (guest_hours_passed(ahead, steady), rt.as_deref_mut()) {
                         let p = nvf_play::script::with_world(rt, sim, |rt| rt.game.pass_hours(h, false));
                         let needs: Vec<String> = p.needs.iter().map(|&(c, a, b)| format!("{c}: {a:.0} -> {b:.0}")).collect();
-                        info!("co-op: the host's clock went {h:.2} h ahead (a wait, a sleep or a fast travel): they pass for this player too; needs {}", needs.join(", "));
+                        info!("co-op: the host's clock went {h:.2} h ahead (a wait or a sleep): they pass for this player too; needs {}", needs.join(", "));
                     }
                 }
             }
@@ -2316,7 +2462,7 @@ fn draw(
     mut holds: Query<&mut WeaponHold>,
     dressed: Query<(Option<&PuppetEquipment>, Has<Puppet>)>,
     (mut fighters, mut attacks, main_menu, mut shots, mut fired, combat): (ResMut<Fighters>, MessageWriter<PlayAttack>, Option<Res<nvf_play::main_menu::MainMenu>>, MessageWriter<PuppetShot>, MessageWriter<nvf_play::combat::ShotFired>, Option<Res<nvf_play::combat::Combat>>),
-    (sfx, listener, mut sounds, lying, seats, second): (Option<Res<Sfx>>, Option<Res<Player>>, MessageWriter<PlaySound>, Query<(), Or<(With<Dying>, With<crate::ragdoll::Corpse>)>>, Query<(Has<crate::furniture::SitOn>, Has<crate::furniture::OnFurniture>, Has<crate::furniture::GetUp>)>, Option<Res<SecondListener>>),
+    (sfx, listener, mut sounds, lying, seats, arm, second): (Option<Res<Sfx>>, Option<Res<Player>>, MessageWriter<PlaySound>, Query<(), Or<(With<Dying>, With<crate::ragdoll::Corpse>)>>, Query<(Has<crate::furniture::SitOn>, Has<crate::furniture::OnFurniture>, Has<crate::furniture::GetUp>)>, Option<Res<nvf_play::armwrestle_coop::ArmBodies>>, Option<Res<SecondListener>>),
 ) {
     let (Ok(world_root), Some(loc)) = (root.single(), loc) else { return };
     if at_main_menu(main_menu.as_deref()) {
@@ -2375,7 +2521,8 @@ fn draw(
         } else if p.drawn_in.is_some_and(|d| d != here || d != place) {
             p.undraw();
         }
-        let visible = place == here;
+        // A player behind a loading screen (a fast travel) is not in the place it was last seen.
+        let visible = place == here && !newest.loading();
         // Not here: no body of it here either (one spawned but not yet found as its root
         // would stay frozen where it was).
         if !visible && (p.spawned || p.root.is_some()) {
@@ -2415,7 +2562,9 @@ fn draw(
         // FNV 1.4.0.525: without it players stood on beds, chairs and couches]. Meanwhile
         // the furniture, not the network, places the body (`actors` leaves it out).
         if let Ok((sitting, on, leaving)) = seats.get(e) {
-            match newest.furniture {
+            // At the arm wrestling table: this game's chair of its side, its own chair
+            // numbered apart (`nvf_play::armwrestle_coop::ArmBodies`).
+            match arm.as_deref().map_or(newest.furniture, |a| a.player_furniture(id, newest.furniture)) {
                 0 if on && !leaving => {
                     commands.entity(e).insert(crate::furniture::GetUp);
                     info!("co-op: {} gets off its furniture", label(id, &p.name));
@@ -2491,7 +2640,7 @@ fn stand_ins(
     actor_world: Option<Res<ActorWorld>>,
     mut sim: Option<ResMut<nvf_play::sim::SimState>>,
     mut script: Option<ResMut<nvf_play::script::ScriptState>>,
-    (mut stats, main_menu, mut peer_actors): (ResMut<CombatStats>, Option<Res<nvf_play::main_menu::MainMenu>>, Option<ResMut<nvf_play::coop_downed::CoopPeerActors>>),
+    (mut stats, main_menu, mut peer_actors, mut meltdown): (ResMut<CombatStats>, Option<Res<nvf_play::main_menu::MainMenu>>, Option<ResMut<nvf_play::coop_downed::CoopPeerActors>>, Option<ResMut<nvf_play::coop_downed::CoopMeltdown>>),
 ) {
     let (Some(sim), Some(rt)) = (sim.as_deref_mut(), script.as_deref_mut().and_then(|s| s.rt.as_mut())) else { return };
     let coop = &mut *coop;
@@ -2510,6 +2659,13 @@ fn stand_ins(
         let want: BTreeMap<u8, FormId> = if host { coop.peers.iter().filter_map(|(&id, p)| Some((id, p.actor?))).collect() } else { BTreeMap::new() };
         if pa.0 != want {
             pa.0 = want;
+        }
+    }
+    // The guests with Meltdown, by their stand-ins (`nvf_play::combat`'s Meltdown asks).
+    if let Some(m) = meltdown.as_deref_mut() {
+        let want: std::collections::BTreeSet<FormId> = if host { coop.peers.values().filter_map(|p| Some((p.actor?, p.samples.back()?.1.more))).filter(|(_, more)| more & net::more_flag::MELTDOWN != 0).map(|(a, _)| a).collect() } else { Default::default() };
+        if m.0 != want {
+            m.0 = want;
         }
     }
     if !host {
@@ -2588,7 +2744,7 @@ fn stand_ins(
             s.rot = [0.0, 0.0, yaw];
             s.cell = own_cell.or(cell);
         }
-        let _ = sim.world.set_enabled(r, (place == here || own_cell.is_some()) && !p.lost && !newest.has(flag::DOWN));
+        let _ = sim.world.set_enabled(r, (place == here || own_cell.is_some()) && !p.lost && !newest.has(flag::DOWN) && !newest.loading());
         if let Some(n) = rt.game.coop_actors.get_mut(&r).filter(|n| **n != p.name && !p.name.is_empty()) {
             n.clone_from(&p.name);
         }
@@ -3008,6 +3164,7 @@ fn follow_npcs(
     solo: Option<Res<nvf_play::save::SoloBase>>,
     mut knocked: Local<HashSet<u32>>,
     mut streamed_since: Local<Option<f32>>,
+    arm: Option<Res<nvf_play::armwrestle_coop::ArmBodies>>,
 ) {
     let now = time.elapsed_secs();
     let coop = &mut *coop;
@@ -3205,7 +3362,7 @@ fn follow_npcs(
             // Its furniture as the host has it now (a chair, a bed, a cross: module notes).
             // Not a dead one's: a shopkeeper killed on the host sat down on his chair again
             // on a guest [observed: buckallobill, in game, FNV 1.4.0.525].
-            let heard = t.samples.back().map(|(_, s)| s).filter(|s| s.furniture != 0 && !s.has(npc_flag::DEAD)).map(|s| (s.furniture, s.has(npc_flag::SEATED)));
+            let heard = t.samples.back().map(|(_, s)| s).filter(|s| s.furniture != 0 && !s.has(npc_flag::DEAD)).map(|s| (arm.as_deref().map_or(s.furniture, |a| a.npc_furniture(r, s.furniture)), s.has(npc_flag::SEATED)));
             // A new host's first states (after a load) keep it on the furniture it is on
             // here until it says so too.
             let dead = t.samples.back().is_some_and(|(_, s)| s.has(npc_flag::DEAD));
@@ -3358,8 +3515,8 @@ fn shot_sound(sfx: Option<&Sfx>, listener: Option<&Player>, second: Option<&Seco
 /// A guest's hours passed with the host's clock: those it went `ahead` (from
 /// [`take_clock`]) once they are at least [`CLOCK_JUMP`] and the clock was heard steadily
 /// before (`steady`: not the first clock of a join, whose difference is the guest's own
-/// save's time), at most [`CLOCK_JUMP_MAX`]. The host's wait, sleep or fast travel moves
-/// the clock, and the hours count for every player's effects and Hardcore needs, each
+/// save's time), at most [`CLOCK_JUMP_MAX`]. The host's wait or sleep moves
+/// the clock (a fast travel does not in a co-op game, `nvf_play::pipboy::data::travel::trip_hours`), and the hours count for every player's effects and Hardcore needs, each
 /// on its own character: only the one who slept recovers from sleep (before, a guest's needs never saw the host's hours, and the host's 8 hours slept left a guest's needs where they were [observed: buckallobill, in game, FNV 1.4.0.525])
 /// [design: the original has one player; its waits raise the needs hour by hour,
 /// `fnv_game::needs`]. A guest's own wait is pulled back by the host's clock and counts
@@ -3903,7 +4060,7 @@ fn peer_lights(
     let mut refs = std::collections::HashSet::new();
     for (&id, p) in &coop.peers {
         let (Some((place, feet, yaw, _)), Some(&(_, s))) = (p.pose(now - DELAY), p.samples.back()) else { continue };
-        if Some(place) != here || p.lost || !s.has(flag::LIGHT) || s.has(flag::DOWN) {
+        if Some(place) != here || p.lost || s.loading() || !s.has(flag::LIGHT) || s.has(flag::DOWN) {
             continue;
         }
         let eye = [feet[0], feet[1], feet[2] + if s.has(flag::SNEAKING) { nvf_play::player::EYE_HEIGHT * 0.7 } else { nvf_play::player::EYE_HEIGHT }];
@@ -4608,13 +4765,75 @@ mod tests {
         assert!(lights(&mut app).is_empty(), "a player who left");
     }
 
+    /// A guest behind a loading screen (a fast travel) is out of the place it was last seen
+    /// in at once: no light there, not "here" for the maps and name tags, and its stand-in's
+    /// map head is refused as a trip's end; its next normal state brings it back.
+    #[test]
+    fn a_guest_behind_a_loading_screen_leaves_the_place_it_was_seen_in() {
+        let mut app = lights_app();
+        let here = Place::Exterior(0xA001);
+        let on = lit(net::LightLook::default());
+        let mate = |app: &App| mate_of(1, &app.world().resource::<Coop>().peers[&1], here).expect("a state");
+        set_peer(&mut app, Some(on));
+        app.update();
+        assert_eq!(lights(&mut app).len(), 1);
+        assert!(mate(&app).here && !mate(&app).loading);
+        // The same state, marked as loading: gone from here.
+        set_peer(&mut app, Some(PlayerState { more: net::more_flag::LOADING, ..on }));
+        app.update();
+        assert!(lights(&mut app).is_empty(), "its light is gone");
+        let m = mate(&app);
+        assert!(!m.here && m.loading, "not here, loading: {m:?}");
+        // Its first state after the load: back (here again, or wherever it landed).
+        set_peer(&mut app, Some(PlayerState::at(here, [5.0, 5.0, 0.0], 0.0)));
+        app.update();
+        assert!(mate(&app).here && !mate(&app).loading);
+        // In a fight, or with travel to it turned off: marked so the maps refuse a trip to it.
+        set_peer(&mut app, Some(PlayerState { more: net::more_flag::COMBAT | net::more_flag::NO_TRAVEL, ..on }));
+        let m = mate(&app);
+        assert!(m.combat && m.no_travel && m.here);
+        // An interior, a worldspace.
+        set_peer(&mut app, Some(PlayerState::at(Place::Interior(0x77), [0.0; 3], 0.0)));
+        let m = mate(&app);
+        assert_eq!((m.interior, m.world), (Some(0x77), 0));
+        set_peer(&mut app, Some(PlayerState::at(here, [0.0; 3], 0.0)));
+        assert_eq!((mate(&app).interior, mate(&app).world), (None, 0xA001));
+        // The flag is its own bit, clear of the ones in use.
+        assert!(PlayerState { more: net::more_flag::LOADING, ..on }.loading() && !on.loading());
+        assert_eq!(net::more_flag::LOADING & (net::more_flag::SWIMMING | net::more_flag::COMBAT | net::more_flag::NO_TRAVEL), 0);
+    }
+
+    /// A guest behind a loading screen is no guest for the host's checks, and one that stays
+    /// there past the cap is held as out of touch until a state without the mark comes.
+    #[test]
+    fn a_guest_stuck_behind_a_loading_screen_is_refused_then_held_as_lost() {
+        let mut app = lights_app();
+        let here = Place::Exterior(0xA001);
+        set_peer(&mut app, Some(PlayerState::at(here, [1.0, 2.0, 3.0], 0.0)));
+        assert!(guest_at(app.world().resource::<Coop>(), 1).is_some());
+        set_peer(&mut app, Some(PlayerState { more: net::more_flag::LOADING, ..PlayerState::at(here, [1.0, 2.0, 3.0], 0.0) }));
+        assert!(guest_at(app.world().resource::<Coop>(), 1).is_none(), "its world actions are refused");
+        let mut p = Peer::default();
+        note_loading(&mut p, true, 10.0);
+        note_loading(&mut p, true, 10.0 + LOADING_CAP);
+        assert!(!p.lost, "not yet past the cap");
+        note_loading(&mut p, true, 10.0 + LOADING_CAP + 1.0);
+        assert!(p.lost && p.loading_capped, "past the cap");
+        note_loading(&mut p, false, 200.0);
+        assert!(!p.lost && !p.loading_capped && p.loading_since.is_none(), "back with its first normal state");
+        // A loss the link reported stays.
+        p.lost = true;
+        note_loading(&mut p, false, 201.0);
+        assert!(p.lost);
+    }
+
     #[test]
     fn a_state_is_logged_with_its_place_and_rounded_feet() {
         let s = PlayerState::at(Place::Exterior(0x1234), [-68375.4, 4800.6, 8700.0], std::f32::consts::FRAC_PI_2);
         assert_eq!(state_line(1, &s), "player 2 at worldspace 00001234 feet (-68375, 4801, 8700) yaw 90");
     }
 
-    /// The host's wait, sleep or fast travel is time passed for a guest; drift, a clock
+    /// The host's wait or sleep is time passed for a guest; drift, a clock
     /// set back and the first clock of a join are not.
     #[test]
     fn the_hosts_hours_pass_for_a_guest_but_not_a_join() {

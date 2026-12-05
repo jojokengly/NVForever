@@ -54,6 +54,7 @@ use fnv_script::vm::Value;
 use fnv_sim::forms::{ArmorClass, ItemKind};
 use fnv_sim::FormId;
 use std::collections::{BTreeMap, HashMap};
+use std::hash::{BuildHasherDefault, Hasher};
 
 pub const INVISIBILITY: u16 = 48;
 pub const CHAMELEON: u16 = 49;
@@ -300,12 +301,40 @@ pub fn masked(noise: f64, cover: f64) -> bool {
     noise > 0.0 && noise < cover
 }
 
+#[derive(Default)]
+pub(crate) struct HostilityHasher(u64);
+
+impl Hasher for HostilityHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.write_u64(self.0 ^ u64::from(byte));
+        }
+    }
+
+    fn write_u64(&mut self, pair: u64) {
+        // SplitMix64 finalizer: spread the detector and target bits across the hash.
+        let pair = (pair ^ (pair >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        let pair = (pair ^ (pair >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        self.0 = pair ^ (pair >> 31);
+    }
+}
+
+pub(crate) type HostilityCache = HashMap<u64, bool, BuildHasherDefault<HostilityHasher>>;
+
+pub(crate) fn hostility_key(actor: FormId, other: FormId) -> u64 {
+    (u64::from(actor.0) << 32) | u64::from(other.0)
+}
+
 /// What a detection round keeps ([`Game::begin_detection_round`]).
 #[derive(Debug, Default)]
 pub struct Round {
     sides: HashMap<FormId, Side>,
     /// `hostile_to(actor, other)` by (actor, other), until [`Game::end_detection_hostility`].
-    pub(crate) hostile: Option<HashMap<(FormId, FormId), bool>>,
+    pub(crate) hostile: Option<HostilityCache>,
     /// Each actor's factions and how it stands towards others by them, for the whole
     /// round: they change only by script (AddToFaction and the like) and crimes, which
     /// forget them (`functions::actor::FactionKeep`).
@@ -687,7 +716,7 @@ impl Game<'_> {
         // read against the clock of the game's world (the engine's round runs on the
         // played world, `with_world`).
         self.expire_crimes();
-        self.detection_round = Some(Round { hostile: Some(HashMap::new()), ..Default::default() });
+        self.detection_round = Some(Round { hostile: Some(HostilityCache::default()), ..Default::default() });
     }
 
     /// Who would attack whom is worked out afresh from here on in the round: hits that
@@ -835,6 +864,24 @@ pub fn get_detection_level(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hostility_hash_mixes_both_halves_of_ordered_form_pairs() {
+        let a = FormId(0x0100_0004);
+        let b = FormId(0xff00_0008);
+        let other_plugin = FormId(0x8100_0004);
+        let keys = [hostility_key(a, b), hostility_key(b, a), hostility_key(other_plugin, b)];
+        let hashes = keys.map(|key| {
+            let mut hasher = HostilityHasher::default();
+            hasher.write_u64(key);
+            hasher.finish()
+        });
+        assert_ne!(hashes[0], hashes[1]);
+        assert_ne!(hashes[0], hashes[2]);
+        let mut cache = HostilityCache::default();
+        cache.extend(keys.into_iter().zip([false, true, true]));
+        assert_eq!(keys.map(|key| cache.get(&key).copied()), [Some(false), Some(true), Some(true)]);
+    }
 
     fn near(a: f64, b: f64) -> bool {
         (a - b).abs() < 1e-9

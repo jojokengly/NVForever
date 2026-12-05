@@ -1228,7 +1228,7 @@ pub fn convert_fos_with_cosave(
                 if !inactive {
                     if let Some(ref mut c) = change {
                         if c.kind == ChangeKind::Modifier {
-                            g.hold_modifier(FormId::PLAYER_REF, c);
+                            g.hold_modifier(FormId::PLAYER_REF, c, None);
                         }
                     }
                 }
@@ -1461,7 +1461,7 @@ pub fn convert_fos_with_cosave(
         if let Some(raw_pkg) = ac.current_package {
             match map_id(raw_pkg) {
                 Ok(pid) if data.sig(pid).as_ref() == Some(b"PACK") => {
-                    g.extra.entry(rid).or_default().current_package = Some(pid);
+                    g.extra.set_current_package(rid, Some(pid));
                     inc_ok("actor_packages");
                     applied_any = true;
                 }
@@ -1801,7 +1801,7 @@ pub fn convert_fos_with_cosave(
         if let Some(raw_pkg) = ca.current_package {
             if let Ok(pid) = map_id(raw_pkg) {
                 if data.sig(pid).as_ref() == Some(b"PACK") {
-                    g.extra.entry(placed_id).or_default().current_package = Some(pid);
+                    g.extra.set_current_package(placed_id, Some(pid));
                     inc_ok("actor_packages");
                 }
             }

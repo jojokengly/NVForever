@@ -53,11 +53,11 @@ fn trait_path_cache_clears_on_shape_change_and_keeps_missing_visible_semantics()
     // Cached path lookup works and invalidates when tile is unloaded.
     assert!(ui.set_float("M/Box/x", 42.0));
     assert_eq!(ui.get_float("M/Box/x"), Some(42.0));
-    assert!(!ui.trait_path_cache_last.is_empty());
+    assert!(!ui.trait_path_cache_last.slots.is_empty());
 
     let box_id = ui.find_tile("M/Box").unwrap();
     ui.unload_tile(box_id);
-    assert!(ui.trait_path_cache_last.is_empty());
+    assert!(ui.trait_path_cache_last.slots.is_empty());
     assert_eq!(ui.get_float("M/Box/x"), None);
     assert!(ui.is_live(menu));
 }
@@ -96,4 +96,167 @@ fn set_trait_expr_invalidates_incremental_dependents_and_reevaluates() {
     ui.update();
     assert_eq!(ui.get_float("M/A/user1"), Some(102.0));
     assert_eq!(ui.get_float("M/B/user0"), Some(204.0));
+}
+
+
+#[test]
+fn cached_reads_match_the_path_walk_through_dupes_trait_edits_and_slot_reuse() {
+    let src = MemSource::default().with("m.xml", r#"<menu name="M">
+      <rect name="Branch"><text name="Leaf"><y>1</y></text></rect>
+      <rect name="Branch"><text name="Leaf"><x>2</x><string>Second</string></text></rect>
+      <rect name="Branch"><text name="Leaf"><x>3</x><string>Last</string></text></rect>
+    </menu>"#);
+    let mut ui = Ui::new();
+    let root = ui.load_menu(&src, "m.xml").unwrap();
+    let duplicate = ui.new_tile("menu", "m", None, Origin::Injected);
+    ui.roots.push(duplicate);
+    ui.set_trait(duplicate, "only_on_duplicate", Value::Num(99.0));
+    let earlier = ui.find_tile("M/Branch/Leaf").unwrap();
+    let paths = [
+        "", "/", "m", "M/only_on_duplicate", "M/Branch/Leaf", "M/Branch/Leaf/x",
+        "m//BRANCH\\Leaf///X", "M/*/*/string", "M/Branch:0/Leaf/X", "M/Branch:1/Leaf/x",
+        "M/*:2/Leaf/x", "M/*:3/Leaf/x", "M/Branch:99/Leaf/x", "M/Branch/Leaf/string",
+        "M/Branch/Leaf/Miss", "M/Branch/Leaf/_動",
+    ];
+    let compare = |ui: &mut Ui| {
+        for count in [Count::FromFirst, Count::FromLast] {
+            for path in paths {
+                let slot = ui.find_trait_counted_uncached(path, count);
+                let value = slot.map(|(t, k)| ui.tile(t).traits[k].value.clone());
+                assert_eq!(ui.get_counted_cached(path, count).cloned(), value, "{path} {count:?}");
+                assert_eq!(ui.cached_trait_path(path, count), Some(slot), "{path} {count:?}");
+                assert_eq!(ui.find_trait_counted(path, count), slot, "{path} {count:?}");
+            }
+        }
+    };
+    compare(&mut ui);
+    assert_eq!(ui.get_float_cached("M/Branch/Leaf/x"), Some(2.0));
+    assert_eq!(ui.get_float_cached("M/Branch:0/Leaf/x"), Some(3.0));
+    assert!(ui.get_counted_cached("M/Branch:1/Leaf/x", Count::FromFirst).is_none());
+    assert_eq!(ui.get_counted_cached("M/Branch:1/Leaf/x", Count::FromLast).map(Value::num), Some(2.0));
+
+    for (name, value) in [("x", 11.0), ("Miss", 21.0), ("_動", 31.0)] {
+        ui.set_trait(earlier, name, Value::Num(value));
+        compare(&mut ui);
+    }
+    assert_eq!(ui.get_float_cached("M/Branch/Leaf/x"), Some(11.0));
+    assert!(ui.remove_trait(earlier, "y")); // Compacts the cached x slot.
+    compare(&mut ui);
+    ui.set_trait_expr(earlier, "x", vec![crate::expr::Op {
+        kind: crate::expr::OpKind::Copy,
+        arg: crate::expr::Arg::Const(Value::Num(42.0)),
+    }]);
+    ui.update();
+    assert_eq!(ui.get_float_cached("M/Branch/Leaf/x"), Some(42.0));
+    ui.unload_tile(earlier);
+    assert!(ui.inject_text(&src, "M/Branch", "<text name=\"Leaf\"><x>17</x></text>"));
+    let replacement = ui.find_tile("M/Branch/Leaf").unwrap();
+    assert_ne!(earlier, replacement);
+    assert!(!ui.is_live(earlier));
+    compare(&mut ui);
+
+    ui.unload_tile(root);
+    assert_eq!(ui.get_float_cached("M/only_on_duplicate"), Some(99.0));
+}
+
+#[test]
+fn saturated_path_caches_admit_new_hits_and_misses_in_both_count_modes() {
+    let src = MemSource::default().with("m.xml", "<menu name=\"M\"><x>7</x></menu>");
+    let mut ui = Ui::new();
+    ui.load_menu(&src, "m.xml").unwrap();
+    for count in [Count::FromFirst, Count::FromLast] {
+        for i in 0..TraitPathCache::CAPACITY {
+            assert!(ui.get_counted_cached(&format!("M/absent{i}"), count).is_none());
+        }
+        assert_eq!(ui.get_counted_cached("M/x", count).map(Value::num), Some(7.0));
+        assert!(ui.get_counted_cached("M/new_miss", count).is_none());
+        assert!(matches!(ui.cached_trait_path("M/x", count), Some(Some(_))));
+        assert_eq!(ui.cached_trait_path("M/new_miss", count), Some(None));
+        assert_eq!(ui.cached_trait_path("M/absent0", count), None);
+    }
+    assert_eq!(ui.trait_path_cache_first.slots.len(), TraitPathCache::CAPACITY);
+    assert_eq!(ui.trait_path_cache_last.slots.len(), TraitPathCache::CAPACITY);
+}
+
+#[test]
+fn prehashed_walk_checks_the_full_trait_name_after_a_hash_match() {
+    let mut ui = Ui::new();
+    let root = ui.new_tile("menu", "M", None, Origin::Code);
+    ui.roots.push(root);
+    ui.set_trait(root, "_first", Value::Num(1.0));
+    ui.set_trait(root, "_wanted", Value::Num(2.0));
+    let first = ui.tile(root).trait_index("_first").unwrap();
+    ui.tiles[root.index as usize].trait_hashes[first] = name_key("_wanted");
+    assert_eq!(ui.get_float_cached("M/_WANTED"), Some(2.0));
+}
+
+#[test]
+fn trait_path_cache_tracks_leaf_revisions_and_ambiguous_earlier_siblings() {
+    let source = MemSource::default().with("m.xml", r#"<menu name="M">
+        <rect name="Only"><z>1</z><x>7</x></rect>
+        <rect name="Other"/>
+        <rect name="Branch"><text name="Leaf"/></rect>
+        <rect name="Branch"><text name="Leaf"><x>9</x></text></rect>
+    </menu>"#);
+    let mut ui = Ui::new();
+    ui.load_menu(&source, "m.xml").unwrap();
+    let only = ui.find_tile("M/Only").unwrap();
+    let other = ui.find_tile("M/Other").unwrap();
+    let earlier = ui.find_tile("M/Branch/Leaf").unwrap();
+    let unique = "M/Only/x";
+    let duplicate = "M/Branch/Leaf/x";
+    let wildcard = "M/*/Leaf/x";
+    let fixed = "M/*:0/Leaf/x";
+    let miss = "M/Other/x";
+    let paths = [unique, duplicate, wildcard, fixed, miss];
+    let counts = [Count::FromLast, Count::FromFirst];
+    let prime = |ui: &mut Ui| {
+        for count in counts {
+            for path in paths {
+                let expected = ui.find_trait_counted_uncached(path, count);
+                assert_eq!(ui.find_trait_counted_cached(path, count), expected, "{path} {count:?}");
+            }
+        }
+    };
+    prime(&mut ui);
+
+    for add in [true, false] {
+        if add {
+            ui.set_trait(other, "x", Value::Num(16.0));
+        } else {
+            assert!(ui.remove_trait(other, "x"));
+        }
+        for count in counts {
+            // A populated, valid entry is the fast return before any uncached walk.
+            for path in [unique, fixed] {
+                let expected = ui.find_trait_counted_uncached(path, count);
+                let walks = ui.trait_path_walks.load(Ordering::Relaxed);
+                assert_eq!(ui.find_trait_counted_cached(path, count), expected);
+                assert_eq!(ui.trait_path_walks.load(Ordering::Relaxed), walks);
+            }
+            assert_eq!(ui.cached_trait_path(miss, count), None);
+        }
+        prime(&mut ui);
+    }
+
+    ui.set_trait(only, "new", Value::Num(2.0));
+    for count in counts {
+        assert_eq!(ui.cached_trait_path(unique, count), None);
+    }
+    prime(&mut ui);
+    assert!(ui.remove_trait(only, "z"));
+    for count in counts {
+        assert_eq!(ui.cached_trait_path(unique, count), None);
+        assert_eq!(ui.find_trait_counted_cached(unique, count), Some((only, 0)));
+    }
+
+    prime(&mut ui);
+    ui.set_trait(earlier, "x", Value::Num(11.0));
+    for count in counts {
+        for path in [duplicate, wildcard] {
+            assert_eq!(ui.cached_trait_path(path, count), None);
+            assert_eq!(ui.find_trait_counted_uncached(path, count), Some((earlier, 0)));
+            assert_eq!(ui.find_trait_counted_cached(path, count), Some((earlier, 0)));
+        }
+    }
 }

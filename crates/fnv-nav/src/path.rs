@@ -263,6 +263,12 @@ struct Node {
     closed: bool,
 }
 
+#[derive(Default)]
+struct ReverseScratch {
+    seen: HashSet<u32>,
+    queue: Vec<u32>,
+}
+
 /// A float with a total order (for heaps).
 #[derive(PartialEq, Clone, Copy)]
 struct OrdF(f32);
@@ -756,6 +762,11 @@ impl NavGraph {
         Ok(Path { legs, length, expanded, start_snap: dist(from.pos, s_at), goal_snap: dist(to.pos, g_at) })
     }
 
+    #[cfg(test)]
+    pub(crate) fn cannot_reach_from_behind(&self, start: u32, goal: u32, p: &PathParams, doors: bool, door_endpoints: &[u32], cap: usize) -> bool {
+        self.probe_reverse_reachability(start, goal, p, doors, door_endpoints, cap, &mut ReverseScratch::default())
+    }
+
     /// Whether `goal` provably cannot be reached from `start`: a backwards search from
     /// `goal` over the edges a forward walk could take (reciprocal triangle edges, one-way
     /// links through [`NavGraph::links_into`], and open doors through
@@ -763,9 +774,13 @@ impl NavGraph {
     /// `false` when it met the start or the region was larger than `cap`, so A* goes on as
     /// before. A few thousand triangles here stand in for A*'s 400,000 when the goal sits on
     /// an island (#2870).
-    pub(crate) fn cannot_reach_from_behind(&self, start: u32, goal: u32, p: &PathParams, doors: bool, door_endpoints: &[u32], cap: usize) -> bool {
-        let mut seen: HashSet<u32> = HashSet::with_capacity(cap.min(4_096));
-        let mut queue: Vec<u32> = Vec::with_capacity(cap.min(4_096));
+    #[allow(clippy::too_many_arguments)]
+    fn probe_reverse_reachability(&self, start: u32, goal: u32, p: &PathParams, doors: bool, door_endpoints: &[u32], cap: usize, scratch: &mut ReverseScratch) -> bool {
+        let ReverseScratch { seen, queue } = scratch;
+        seen.clear();
+        queue.clear();
+        seen.reserve(cap.min(REVERSE_CHECK_CAP));
+        queue.reserve(cap.min(REVERSE_CHECK_CAP));
         seen.insert(goal);
         queue.push(goal);
         let mut at = 0;
@@ -790,18 +805,18 @@ impl NavGraph {
                 // A triangle can point at the same one twice (an internal edge and a ledge,
                 // say): any of its edges that A* may take is enough.
                 if (0..3).any(|k| self.tris[u as usize].next[k] == v && self.back_step(u, k, v, goal, p, door_endpoints)) {
-                    push(u, &mut seen, &mut queue);
+                    push(u, seen, queue);
                 }
             }
             for &(u, ue) in self.links_into.get(&v).map_or(&[][..], Vec::as_slice) {
                 if !seen.contains(&u) && self.back_step(u, ue as usize, v, goal, p, door_endpoints) {
-                    push(u, &mut seen, &mut queue);
+                    push(u, seen, queue);
                 }
             }
             if doors {
                 for &(u, i) in self.doors_into.get(&v).map_or(&[][..], Vec::as_slice) {
                     if !seen.contains(&u) && self.door_open(&self.doors[&u][i], p) {
-                        push(u, &mut seen, &mut queue);
+                        push(u, seen, queue);
                     }
                 }
             }
@@ -845,6 +860,7 @@ impl NavGraph {
         let mut expanded = 0usize;
         let mut pre_checked = false;
         let mut reverse_checked = false;
+        let mut reverse_scratch = None;
         let mut found = false;
         while let Some(Open(_, t)) = open.pop() {
             let node = nodes[&t];
@@ -862,13 +878,15 @@ impl NavGraph {
             }
             if !pre_checked && expanded >= REVERSE_PRE_AFTER {
                 pre_checked = true;
-                if self.cannot_reach_from_behind(start, goal, p, doors, door_endpoints, REVERSE_PRE_CAP) {
+                let scratch = reverse_scratch.get_or_insert_with(ReverseScratch::default);
+                if self.probe_reverse_reachability(start, goal, p, doors, door_endpoints, REVERSE_PRE_CAP, scratch) {
                     return Err(PathError::Unreachable { expanded });
                 }
             }
             if !reverse_checked && expanded >= REVERSE_CHECK_AFTER {
                 reverse_checked = true;
-                if self.cannot_reach_from_behind(start, goal, p, doors, door_endpoints, REVERSE_CHECK_CAP) {
+                let scratch = reverse_scratch.get_or_insert_with(ReverseScratch::default);
+                if self.probe_reverse_reachability(start, goal, p, doors, door_endpoints, REVERSE_CHECK_CAP, scratch) {
                     return Err(PathError::Unreachable { expanded });
                 }
             }

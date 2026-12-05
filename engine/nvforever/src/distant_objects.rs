@@ -788,7 +788,9 @@ pub struct DistantState {
     /// The centre the budget's raise was last logged for.
     budget_logged: Option<Grid>,
     /// Triangles of each full model drawn so far, by path.
-    tris_of: HashMap<String, u64>,
+    /// Triangle count of each full model path observed so far; shared via `Arc` so
+    /// `start_fit` hands an O(1) snapshot to the background worker without cloning strings.
+    tris_of: Arc<HashMap<String, u64>>,
     /// The one rebuilt cell allowed to count without its predecessor's share ([`admits`]).
     credit: Option<Grid>,
     /// The cells in a stable order and where the re-judge scan goes on from
@@ -1279,6 +1281,13 @@ pub fn stream(
                 continue;
             }
         }
+        if Instant::now() >= deadline {
+            if replaces {
+                st.rebuild.insert(c);
+            }
+            stopped = true;
+            break;
+        }
         let ready = models.models_ready(plan.iter().filter_map(|&(i, ch)| model_of(&list.entries[i], ch)));
         if !ready || waiting > 0 {
             // Its models are asked of the worker threads; later cells only ask for theirs.
@@ -1560,7 +1569,7 @@ pub fn candidates(cells: &[(i32, Option<bool>, Arc<CellList>)], tris_of: &HashMa
 /// thread only gathers the cells' lists); the result names the centre and reach it is for.
 fn start_fit(st: &mut DistantState, want: &[Grid], centre: Grid, blocks: &BlockContents) {
     let cells: FitCells = want.iter().filter_map(|c| Some((steps(*c, centre), blocks.segment(*c), st.listed.get(c)?.clone()))).collect();
-    let (tris_of, reach) = (st.tris_of.clone(), st.reach);
+    let (tris_of, reach) = (Arc::clone(&st.tris_of), st.reach);
     let task = nvf_assets::read_pool::read_pool().spawn(async move { fit_budget(&candidates(&cells, &tris_of, centre), reach, SIZE_RATIO, FULL_TRIANGLE_BUDGET) });
     st.fitting = Some((task, centre, reach));
 }
@@ -1821,7 +1830,9 @@ fn spawn_one(commands: &mut Commands, ctx: &SpawnCtx, st: &mut DistantState, sp:
     let base = match ch {
         Choice::Full => {
             tris = models.model_swapped(path, false, alt).map_or(0, |m| m.triangles as u64);
-            st.tris_of.insert(e.full.clone(), tris);
+            if st.tris_of.get(&e.full).copied() != Some(tris) {
+                Arc::make_mut(&mut st.tris_of).insert(e.full.clone(), tris);
+            }
             if !admits(*budget, predecessor, tris, FULL_TRIANGLE_BUDGET) {
                 // Refused for now, not too small: judged again when capacity comes back.
                 sp.drawn.insert(r, Choice::Budget);
@@ -1936,18 +1947,31 @@ pub fn fade_distant(
     casters: Query<Has<NotShadowCaster>, With<Mesh3d>>,
     camera: Query<&GlobalTransform, crate::fly::WorldCamera>,
     moved: Query<&ChildOf, (Changed<Transform>, With<nvf_play::RefVisual>)>,
+    mut entity_to_grid: Local<(Option<(usize, u64)>, bevy::ecs::entity::EntityHashMap<Grid>)>,
 ) {
     if state.cells.is_empty() {
         return;
     }
     // A reference moved (by a script, physics or the console: `nvf_play::moved`) under a
     // still eye changes no input of [`regive`]: its cell's ranges and box are given again.
-    let moved_in: HashSet<Entity> = moved.iter().map(ChildOf::parent).collect();
-    if !moved_in.is_empty() {
+    if !moved.is_empty() {
         let st = &mut *state;
-        for s in st.cells.values_mut().filter(|s| moved_in.contains(&s.entity)) {
-            s.applied = None;
-            st.fade_dirty = true;
+        let key = (st.cells.len(), st.cells_rev);
+        let (cached_key, map) = &mut *entity_to_grid;
+        if *cached_key != Some(key) {
+            map.clear();
+            for (&grid, cell) in &st.cells {
+                map.insert(cell.entity, grid);
+            }
+            *cached_key = Some(key);
+        }
+        for child_of in &moved {
+            if let Some(&grid) = map.get(&child_of.parent()) {
+                if let Some(s) = st.cells.get_mut(&grid) {
+                    s.applied = None;
+                    st.fade_dirty = true;
+                }
+            }
         }
     }
     let eye = camera.single().map(|g| crate::world::bevy_to_game(g.translation())).ok();

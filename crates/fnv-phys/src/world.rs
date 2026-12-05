@@ -429,12 +429,12 @@ pub struct RefreshStats {
     /// Steps that found the world dirty with no refresh since the marks: the step's own
     /// collision detection took them.
     pub step_absorbed: u64,
-    /// Hit-volume capsules written by the hit-volume setters.
+    /// Capsule submissions counted by the hit-volume setters.
     pub hitvol_colliders: u64,
     /// Hit-volume capsules the setters actually wrote to rapier.
     pub hitvol_written: u64,
-    /// Hit-volume capsules the setters left alone, bit-identical to the last write (the
-    /// single capsule's equal-volume return counts one).
+    /// Hit-volume capsules the setters left alone because the whole input or the
+    /// registered collider was unchanged.
     pub hitvol_skipped: u64,
     /// Colliders in the world, summed over the refreshes (divide by `refreshes`).
     pub colliders: u64,
@@ -513,6 +513,10 @@ pub struct PhysWorld {
     /// Hit-volume colliders written since the last refresh or step: (collider, actor body,
     /// pose on the body), placed by `flush_hit_volumes` / `flush_hit_volumes_fast`.
     pub(crate) hitvol_pending: Vec<(ColliderHandle, RigidBodyHandle, Pose)>,
+    /// Advances when all queued part poses are consumed.
+    pub(crate) hitvol_pose_epoch: u64,
+    #[cfg(test)]
+    pub(crate) skip_unchanged_hitvol_parts: bool,
     /// [`Stats::solver_us`], milliseconds.
     pub(crate) solver_ms: [f64; 6],
     /// [`Stats::step_cores`].
@@ -585,6 +589,9 @@ impl PhysWorld {
             standalone_hit_volumes: true,
             hitvol_colliders_changed: false,
             hitvol_pending: Vec::new(),
+            hitvol_pose_epoch: 0,
+            #[cfg(test)]
+            skip_unchanged_hitvol_parts: true,
             solver_ms: [0.0; 6],
             step_cores: Default::default(),
             before: Default::default(),
@@ -1404,10 +1411,7 @@ impl PhysWorld {
     /// Scene queries for a ray that needs actor capsules only when they could be hit [design].
     /// Ragdolls and character controllers remain visible in either case.
     pub fn queries_for_ray(&mut self, origin: [f32; 3], direction: [f32; 3], reach: f32, filter: &Filter) -> Queries<'_> {
-        if filter.no_actors
-            || (filter.exclude_layers.contains(crate::layers::BIPED)
-                && filter.exclude_layers.contains(crate::layers::DEAD_BIP))
-        {
+        if filter.skips_actor_volumes() {
             return self.queries_no_hitvol();
         }
         if self.dirty_by & (1 << DirtyBy::HitVolume as u8) == 0 {
@@ -1561,6 +1565,9 @@ impl PhysWorld {
             standalone_hit_volumes: self.standalone_hit_volumes,
             hitvol_colliders_changed: self.hitvol_colliders_changed,
             hitvol_pending: self.hitvol_pending.clone(),
+            hitvol_pose_epoch: self.hitvol_pose_epoch,
+            #[cfg(test)]
+            skip_unchanged_hitvol_parts: self.skip_unchanged_hitvol_parts,
             solver_ms: self.solver_ms,
             step_cores: self.step_cores,
             before: self.before.clone(),
@@ -1692,6 +1699,13 @@ pub struct Filter {
 impl Filter {
     pub fn excluding(key: Key) -> Filter {
         Filter { exclude: vec![key], ..Default::default() }
+    }
+
+    /// Whether a query with this filter leaves every actor hit volume out (`no_actors`, or
+    /// both the alive and the dead volume layers excluded): such a query skips a refresh
+    /// whose only cause is hit volumes (`PhysWorld::queries_no_hitvol`).
+    pub fn skips_actor_volumes(&self) -> bool {
+        self.no_actors || (self.exclude_layers.contains(crate::layers::BIPED) && self.exclude_layers.contains(crate::layers::DEAD_BIP))
     }
 
     fn accepts(&self, c: &Collider, bodies: &RigidBodySet) -> bool {

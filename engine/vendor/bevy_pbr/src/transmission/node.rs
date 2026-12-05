@@ -5,7 +5,7 @@ use bevy_core_pipeline::core_3d::Transparent3d;
 use bevy_ecs::prelude::*;
 use bevy_image::ToExtents;
 use bevy_render::{
-    camera::ExtractedCamera,
+    camera::{CameraRenderScissor, ExtractedCamera},
     diagnostic::RecordDiagnostics,
     render_phase::ViewSortedRenderPhases,
     render_resource::{RenderPassDescriptor, StoreOp},
@@ -53,6 +53,7 @@ pub fn main_transmissive_pass_3d(
         Option<&ViewTransmissionTexture>,
         &ViewDepthStencilTexture,
         Option<&MainPassResolutionOverride>,
+        Option<&CameraRenderScissor>,
     )>,
     transmissive_phases: Res<ViewSortedRenderPhases<Transmissive3d>>,
     mut ctx: RenderContext,
@@ -67,6 +68,7 @@ pub fn main_transmissive_pass_3d(
         transmission,
         depth,
         resolution_override,
+        camera_scissor,
     ) = view.into_inner();
 
     let Some(transmissive_phase) = transmissive_phases.get(&extracted_view.retained_view_entity)
@@ -101,10 +103,15 @@ pub fn main_transmissive_pass_3d(
             let first_reader = transmissive_phase.items.values().take_while(|item| item.before_copy).count();
             if first_reader > 0 {
                 let mut pass = ctx.begin_tracked_render_pass(render_pass_descriptor.clone());
-                if let Some(viewport) =
-                    Viewport::from_viewport_and_override(camera.viewport.as_ref(), resolution_override)
-                {
-                    pass.set_camera_viewport(&viewport);
+                let viewport = Viewport::from_viewport_and_override(
+                    camera.viewport.as_ref(),
+                    resolution_override,
+                );
+                if let Some(viewport) = &viewport {
+                    pass.set_camera_viewport(viewport);
+                }
+                if let Some(scissor) = camera_scissor {
+                    scissor.apply(&mut pass, viewport.as_ref(), physical_target_size);
                 }
                 if let Err(err) = transmissive_phase.render_range(&mut pass, world, view_entity, 0..first_reader) {
                     error!("Error rendering the scene before transmission {err:?}");
@@ -149,10 +156,15 @@ pub fn main_transmissive_pass_3d(
 
                 // NVForever FSR integration (2026-11-05): the stepped transmission
                 // path must use the same render viewport as the opaque pass.
-                if let Some(viewport) =
-                    Viewport::from_viewport_and_override(camera.viewport.as_ref(), resolution_override)
-                {
-                    render_pass.set_camera_viewport(&viewport);
+                let viewport = Viewport::from_viewport_and_override(
+                    camera.viewport.as_ref(),
+                    resolution_override,
+                );
+                if let Some(viewport) = &viewport {
+                    render_pass.set_camera_viewport(viewport);
+                }
+                if let Some(scissor) = camera_scissor {
+                    scissor.apply(&mut render_pass, viewport.as_ref(), physical_target_size);
                 }
 
                 if let Err(err) =
@@ -167,10 +179,13 @@ pub fn main_transmissive_pass_3d(
             let mut render_pass = ctx.begin_tracked_render_pass(render_pass_descriptor);
             let pass_span = diagnostics.pass_span(&mut render_pass, "main_transmissive_pass_3d");
 
-            if let Some(viewport) =
-                Viewport::from_viewport_and_override(camera.viewport.as_ref(), resolution_override)
-            {
-                render_pass.set_camera_viewport(&viewport);
+            let viewport =
+                Viewport::from_viewport_and_override(camera.viewport.as_ref(), resolution_override);
+            if let Some(viewport) = &viewport {
+                render_pass.set_camera_viewport(viewport);
+            }
+            if let Some(scissor) = camera_scissor {
+                scissor.apply(&mut render_pass, viewport.as_ref(), physical_target_size);
             }
 
             if let Err(err) = transmissive_phase.render(&mut render_pass, world, view_entity) {

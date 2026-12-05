@@ -54,8 +54,9 @@ use bevy::camera::{Hdr, RenderTarget};
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::light::SimulationLightSystems;
 use bevy::math::reflection_matrix;
-use bevy::pbr::DistanceFog;
+use bevy::pbr::{DistanceFog, FogFalloff};
 use bevy::prelude::*;
+use bevy::render::camera::CameraRenderScissor;
 use bevy::render::gpu_readback::ReadbackComplete;
 #[cfg(any(not(target_os = "android"), test))]
 use bevy::render::gpu_readback::Readback;
@@ -70,7 +71,7 @@ use bevy::transform::TransformSystems;
 use bevy::window::{PrimaryWindow, WindowResized};
 use fnv_world::cell_of;
 use nvf_play::RefVisual;
-use bevy::camera::primitives::Aabb;
+use bevy::camera::primitives::{Aabb, Frustum};
 use std::collections::HashMap;
 
 mod clouds;
@@ -89,15 +90,23 @@ const SEARCH: i32 = 2;
 
 /// Seconds the camera keeps rendering after water was last inside the view, so turning
 /// along the edge of a lake does not switch it on and off [engineering choice].
-const KEEP_UNSEEN: f32 = 1.0;
+const KEEP_UNSEEN: f32 = 0.30;
 
 /// Real seconds of consecutive empty GPU frames required to switch off an active
 /// mirror. Short gaps in coverage should not switch the water between mirror and SSR.
-const GPU_HIDDEN_HOLD: f32 = 4.0;
+const GPU_HIDDEN_HOLD: f32 = 0.6;
 /// Also cover a full cycle of the shader's 4×4 sampling grid.
 const SAMPLE_PHASES: u32 = 16;
 /// Ignore stale samples, and use the CPU view test alone if a probe never answers.
 const READBACK_WAIT: f32 = 2.0;
+/// Conservative NDC margin added around the screen-space water bounding rect before
+/// tightening the reflection camera's frustum side planes, covering wave-normal offsets
+/// and shore fade [design].
+const WATER_FRUSTUM_MARGIN: f32 = 0.08;
+/// Conservative NDC margin added around `gate.ndc_bounds` when deriving the reflection
+/// camera's hardware render-pass scissor rect, covering max wave-normal tilt and mip
+/// footprint at the water perimeter [design].
+const WATER_SCISSOR_MARGIN: f32 = 0.12;
 
 /// The reflection camera's near plane lies this far above the water plane: it keeps what
 /// lies above `h + CLIP_MARGIN` ([`update_reflection`]). The margin keeps the plane in
@@ -129,6 +138,11 @@ impl Plugin for ReflectionPlugin {
                 // Cascades are built only for active cameras: switch on before that, or
                 // the renderer finds an active view without sun shadow cascades.
                 .before(SimulationLightSystems::UpdateDirectionalLightCascades),
+        ).add_systems(
+            PostUpdate,
+            clip_reflection_frustum
+                .after(VisibilitySystems::UpdateFrusta)
+                .before(VisibilitySystems::CheckVisibility),
         );
         if let Some(render) = app.get_sub_app_mut(RenderApp) {
             render
@@ -171,6 +185,7 @@ fn setup_reflection(mut commands: Commands, mut images: ResMut<Assets<Image>>, w
         // Depth prepass eliminates PBR fragment overdraw behind terrain/buildings
         // in the planar water mirror [design].
         bevy::core_pipeline::prepass::DepthPrepass,
+        CameraRenderScissor(None),
         Projection::Perspective(PerspectiveProjection::default()),
         crate::sky::initial_fog(),
         // The world without the water, and the player's seen body. Not the first-person
@@ -331,16 +346,15 @@ impl WaterPixels {
         if now - last.time > READBACK_WAIT {
             return GpuWater::Unknown;
         }
-        if self.last_drawn.is_some_and(|time| now - time <= READBACK_WAIT) {
-            return GpuWater::Drawn;
-        }
         if self.empty_since.is_some_and(|(frame, time)| {
             last.frame.wrapping_sub(frame) >= SAMPLE_PHASES - 1 && last.time - time >= GPU_HIDDEN_HOLD
         }) {
-            GpuWater::Hidden
-        } else {
-            GpuWater::Unknown
+            return GpuWater::Hidden;
         }
+        if self.last_drawn.is_some_and(|time| now - time <= READBACK_WAIT) {
+            return GpuWater::Drawn;
+        }
+        GpuWater::Unknown
     }
 }
 
@@ -418,6 +432,14 @@ fn complete_android_water_pixels(
 struct ReflectionGate {
     plane: Option<(u32, f32)>,
     last_in_view: Option<f32>,
+    /// Padded screen-space NDC bounding rect `(min, max)` of visible water at the reflected
+    /// plane height when strictly tighter than full screen `[-1, 1]^2` [design].
+    ndc_bounds: Option<(Vec2, Vec2)>,
+    /// Reusable buffer of height-filtered candidate cells for [`water_on_screen_with_bounds`].
+    cells_scratch: Vec<((i32, i32), f32)>,
+    /// Last `(plane, water_cache_len, world)` pushed via `set_seen_plane` / `set_reflection_plane`.
+    last_seen_plane: Option<(Vec4, usize, u32)>,
+    last_reflection_plane: Option<(Vec4, usize, u32)>,
 }
 
 /// Placed water objects (models of a placed reference with the water material): where
@@ -449,6 +471,127 @@ const SAME_HEIGHT: f32 = 1.0;
 /// objects whose bounds reach that height. Water at another height reflects only the sky
 /// and does not need the camera. What hides it from view (a hill, a wall) is not taken
 /// into account.
+fn merge_ndc_bounds(acc: &mut Option<(Vec2, Vec2)>, next: (Vec2, Vec2)) {
+    match acc {
+        Some((min, max)) => {
+            *min = min.min(next.0);
+            *max = max.max(next.1);
+        }
+        None => *acc = Some(next),
+    }
+}
+
+fn covers_full_screen(bounds: Option<(Vec2, Vec2)>) -> bool {
+    bounds.is_some_and(|(min, max)| {
+        min.x <= -1.0 + 1e-4 && max.x >= 1.0 - 1e-4 && min.y <= -1.0 + 1e-4 && max.y >= 1.0 - 1e-4
+    })
+}
+
+fn pad_water_ndc_bounds(bounds: (Vec2, Vec2)) -> Option<(Vec2, Vec2)> {
+    let margin = Vec2::splat(WATER_FRUSTUM_MARGIN);
+    let min = (bounds.0 - margin).max(Vec2::NEG_ONE);
+    let max = (bounds.1 + margin).min(Vec2::ONE);
+    if min.x <= -1.0 + 1e-4 && max.x >= 1.0 - 1e-4 && min.y <= -1.0 + 1e-4 && max.y >= 1.0 - 1e-4 {
+        None
+    } else {
+        Some((min, max))
+    }
+}
+
+/// Like [`water_on_screen`], also accumulating the conservative union NDC bounding box of
+/// all visible water surfaces at height `h` (fast-exiting once full screen `[-1, 1]^2` is
+/// covered) [design].
+#[allow(clippy::too_many_arguments)]
+fn water_on_screen_with_bounds(
+    world: &WorldData,
+    streamer: &Streamer,
+    dw: &mut DistantWater,
+    placed: &PlacedWater,
+    clip_from_world: Mat4,
+    h: f32,
+    cam: Vec3,
+    cells_buf: &mut Vec<((i32, i32), f32)>,
+) -> Option<(SeenWater, (Vec2, Vec2))> {
+    let mut seen: Option<SeenWater> = None;
+    let mut bounds: Option<(Vec2, Vec2)> = None;
+
+    let g = bevy_to_game(cam);
+    let centre = cell_of(g.x, g.y);
+    cells_buf.clear();
+    for c in streamer.loaded.keys().copied() {
+        if let Some((height, _)) = dw.near_surface(world, c) {
+            if (height - h).abs() <= SAME_HEIGHT {
+                cells_buf.push((c, height));
+            }
+        }
+    }
+    dw.for_each_plane_surface(
+        world,
+        |c| streamer.loaded.contains_key(&c),
+        |c, height| {
+            if (height - h).abs() <= SAME_HEIGHT {
+                cells_buf.push((c, height));
+            }
+        },
+    );
+    cells_buf.sort_unstable_by_key(|&((x, y), _)| {
+        ((x - centre.0).abs().max((y - centre.1).abs()), (x - centre.0).abs() + (y - centre.1).abs(), x, y)
+    });
+    for &(c, height) in cells_buf.iter() {
+        let Some(wet) = dw.wet_area(world, c) else { continue };
+        if let Some(cell_bounds) = polygon_ndc_bounds(clip_from_world, &wet_quad(wet, height)) {
+            if seen.is_none() {
+                seen = Some(SeenWater::Cell(c));
+            }
+            merge_ndc_bounds(&mut bounds, cell_bounds);
+            if covers_full_screen(bounds) {
+                break;
+            }
+        }
+    }
+
+    if seen.is_none() || !covers_full_screen(bounds) {
+        let mut best_placed: Option<(f32, u32)> = None;
+        for (t, aabb, r, v) in placed.iter() {
+            if !v.get() {
+                continue;
+            }
+            let m = t.affine();
+            let (c, e) = (Vec3::from(aabb.center), Vec3::from(aabb.half_extents));
+            let corners: [Vec3; 8] = std::array::from_fn(|i| {
+                let s = Vec3::new(
+                    if i & 1 == 0 { -1.0 } else { 1.0 },
+                    if i & 2 == 0 { -1.0 } else { 1.0 },
+                    if i & 4 == 0 { -1.0 } else { 1.0 },
+                );
+                m.transform_point3(c + e * s)
+            });
+            let (lo, hi) = corners.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), p| (lo.min(p.y), hi.max(p.y)));
+            if h < lo - SAME_HEIGHT || h > hi + SAME_HEIGHT {
+                continue;
+            }
+            if let Some(box_bounds) = box_ndc_bounds(clip_from_world, &corners) {
+                if seen.is_none() {
+                    let d = m.transform_point3(c).distance_squared(cam);
+                    if best_placed.is_none_or(|(bd, bf)| (d, r.0) < (bd, bf)) {
+                        best_placed = Some((d, r.0));
+                    }
+                }
+                merge_ndc_bounds(&mut bounds, box_bounds);
+                if seen.is_some() && covers_full_screen(bounds) {
+                    break;
+                }
+            }
+        }
+        if seen.is_none() {
+            seen = best_placed.map(|(_, f)| SeenWater::Placed(f));
+        }
+    }
+
+    seen.zip(bounds)
+}
+
+#[cfg(test)]
 fn water_on_screen(
     world: &WorldData,
     streamer: &Streamer,
@@ -465,6 +608,7 @@ fn water_on_screen(
 
 /// [`water_on_screen`]'s cells: the nearest loaded (`loaded`) or distant-water cell whose
 /// water at height `h` ([`drawn_surface`]) has its wet part in view.
+#[cfg(test)]
 fn cell_water_on_screen(
     world: &WorldData,
     loaded: &HashMap<(i32, i32), Entity>,
@@ -493,6 +637,7 @@ fn cell_water_on_screen(
 /// is drawn, reaches height `h` and lies partly inside the view: each as its transform,
 /// bounds, reference and whether it is visible (an object hidden or on a disabled
 /// reference never counts, #1059).
+#[cfg(test)]
 fn placed_water_on_screen<'a>(
     placed: impl Iterator<Item = (bevy::math::Affine3A, &'a Aabb, u32, bool)>,
     clip_from_world: Mat4,
@@ -543,6 +688,7 @@ fn drawn_surface(world: &WorldData, loaded: &HashMap<(i32, i32), Entity>, dw: &m
 
 /// `cells` without repeats, nearest `centre` first (by grid steps both ways, then the
 /// cell's own coordinates), so the order does not depend on the maps they came from.
+#[cfg(test)]
 fn nearest_first(cells: impl Iterator<Item = (i32, i32)>, centre: (i32, i32)) -> Vec<(i32, i32)> {
     let mut v: Vec<(i32, i32)> = cells.collect();
     v.sort_unstable_by_key(|&(x, y)| ((x - centre.0).abs().max((y - centre.1).abs()), (x - centre.0).abs() + (y - centre.1).abs(), x, y));
@@ -574,47 +720,222 @@ const VIEW_SIDES: [Vec4; 6] = [
     Vec4::new(0.0, 0.0, 1.0, 0.0),
 ];
 
-/// Whether any part of the convex polygon `points` (world space) lies inside the view:
-/// the polygon clipped against each side of the view volume in clip space
-/// (Sutherland-Hodgman) keeps something.
-fn polygon_in_view(clip_from_world: Mat4, points: &[Vec3]) -> bool {
-    let mut poly: Vec<Vec4> = points.iter().map(|p| clip_from_world * p.extend(1.0)).collect();
-    for side in VIEW_SIDES {
-        if poly.is_empty() {
-            return false;
-        }
-        let mut out = Vec::with_capacity(poly.len() + 2);
-        for i in 0..poly.len() {
-            let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
-            let (da, db) = (side.dot(a), side.dot(b));
-            if da >= 0.0 {
-                out.push(a);
-            }
-            if (da >= 0.0) != (db >= 0.0) {
-                out.push(a + (b - a) * (da / (da - db)));
-            }
-        }
-        poly = out;
+/// Clips the convex polygon `points` (world space) against the view volume in clip space
+/// (Sutherland-Hodgman) and returns the conservative `(min_ndc, max_ndc)` bounding rect of
+/// its visible portion, or `None` when completely outside the view [design].
+fn polygon_ndc_bounds(clip_from_world: Mat4, points: &[Vec3]) -> Option<(Vec2, Vec2)> {
+    debug_assert!(points.len() <= 10);
+    let mut buf_a = [Vec4::ZERO; 16];
+    let mut buf_b = [Vec4::ZERO; 16];
+    let mut len = points.len().min(16);
+    for (dst, p) in buf_a.iter_mut().zip(points.iter()) {
+        *dst = clip_from_world * p.extend(1.0);
     }
-    !poly.is_empty()
+    let mut cur = &mut buf_a;
+    let mut nxt = &mut buf_b;
+    for side in VIEW_SIDES {
+        if len == 0 {
+            return None;
+        }
+        let mut out_len = 0usize;
+        for i in 0..len {
+            let a = cur[i];
+            let b = cur[if i + 1 < len { i + 1 } else { 0 }];
+            let (da, db) = (side.dot(a), side.dot(b));
+            if da >= 0.0 && out_len < 16 {
+                nxt[out_len] = a;
+                out_len += 1;
+            }
+            if (da >= 0.0) != (db >= 0.0) && out_len < 16 {
+                nxt[out_len] = a + (b - a) * (da / (da - db));
+                out_len += 1;
+            }
+        }
+        len = out_len;
+        std::mem::swap(&mut cur, &mut nxt);
+    }
+    if len == 0 {
+        return None;
+    }
+    let mut min = Vec2::splat(f32::INFINITY);
+    let mut max = Vec2::splat(f32::NEG_INFINITY);
+    for &p in &cur[..len] {
+        if p.w <= 1e-6 {
+            return Some((Vec2::NEG_ONE, Vec2::ONE));
+        }
+        let ndc = Vec2::new(p.x / p.w, p.y / p.w).clamp(Vec2::NEG_ONE, Vec2::ONE);
+        min = min.min(ndc);
+        max = max.max(ndc);
+    }
+    Some((min, max))
 }
 
-/// Whether any part of the box with these 8 corners (bit 0: its first axis, bit 1: its
-/// second, bit 2: its third) lies inside the view: one of its faces does, or the camera
-/// is inside it.
-fn box_in_view(clip_from_world: Mat4, corners: &[Vec3; 8]) -> bool {
+/// Whether any part of the convex polygon `points` (world space) lies inside the view.
+#[cfg(test)]
+fn polygon_in_view(clip_from_world: Mat4, points: &[Vec3]) -> bool {
+    polygon_ndc_bounds(clip_from_world, points).is_some()
+}
+
+/// Conservative screen-space NDC bounding rect of the visible part of the box with these 8
+/// corners, or `None` when completely outside the view.
+fn box_ndc_bounds(clip_from_world: Mat4, corners: &[Vec3; 8]) -> Option<(Vec2, Vec2)> {
     const FACES: [[usize; 4]; 6] = [[0, 1, 3, 2], [4, 5, 7, 6], [0, 1, 5, 4], [2, 3, 7, 6], [0, 2, 6, 4], [1, 3, 7, 5]];
-    if FACES.iter().any(|f| polygon_in_view(clip_from_world, &f.map(|i| corners[i]))) {
-        return true;
+    let mut bounds: Option<(Vec2, Vec2)> = None;
+    for f in FACES {
+        if let Some(face_bounds) = polygon_ndc_bounds(clip_from_world, &f.map(|i| corners[i])) {
+            merge_ndc_bounds(&mut bounds, face_bounds);
+            if covers_full_screen(bounds) {
+                return bounds;
+            }
+        }
+    }
+    if bounds.is_some() {
+        return bounds;
     }
     // The camera inside the box (swimming in it): every face may lie outside the view.
     let eye = clip_from_world.inverse().project_point3(Vec3::new(0.0, 0.0, 1.0));
     let (o, ex, ey, ez) = (corners[0], corners[1] - corners[0], corners[2] - corners[0], corners[4] - corners[0]);
     let d = eye - o;
-    [ex, ey, ez].iter().all(|axis| {
+    let inside = [ex, ey, ez].iter().all(|axis| {
         let t = d.dot(*axis);
         t >= 0.0 && t <= axis.length_squared()
-    })
+    });
+    inside.then_some((Vec2::NEG_ONE, Vec2::ONE))
+}
+
+/// Whether any part of the box with these 8 corners lies inside the view.
+#[cfg(test)]
+fn box_in_view(clip_from_world: Mat4, corners: &[Vec3; 8]) -> bool {
+    box_ndc_bounds(clip_from_world, corners).is_some()
+}
+
+/// Tightens the four side half-spaces (`0..4`: left, right, bottom, top) of a Bevy
+/// `Frustum` to the conservative screen-space NDC rect `[min_ndc, max_ndc]`, keeping the
+/// near (oblique water clip) and far planes untouched [design].
+fn tighten_frustum_to_ndc(frustum: &mut Frustum, clip_from_world: Mat4, min_ndc: Vec2, max_ndc: Vec2) {
+    let min_x = min_ndc.x.clamp(-1.0, 1.0);
+    let max_x = max_ndc.x.clamp(-1.0, 1.0);
+    let min_y = min_ndc.y.clamp(-1.0, 1.0);
+    let max_y = max_ndc.y.clamp(-1.0, 1.0);
+    if !(min_x < max_x && min_y < max_y) {
+        return;
+    }
+    let row0 = clip_from_world.row(0);
+    let row1 = clip_from_world.row(1);
+    let row3 = clip_from_world.row(3);
+    if min_x > -1.0 {
+        let plane = row0 - row3 * min_x;
+        if plane.truncate().length_squared() > 1e-12 {
+            frustum.half_spaces[0] = bevy::shape::HalfSpace::new(plane);
+        }
+    }
+    if max_x < 1.0 {
+        let plane = row3 * max_x - row0;
+        if plane.truncate().length_squared() > 1e-12 {
+            frustum.half_spaces[1] = bevy::shape::HalfSpace::new(plane);
+        }
+    }
+    if min_y > -1.0 {
+        let plane = row1 - row3 * min_y;
+        if plane.truncate().length_squared() > 1e-12 {
+            frustum.half_spaces[2] = bevy::shape::HalfSpace::new(plane);
+        }
+    }
+    if max_y < 1.0 {
+        let plane = row3 * max_y - row1;
+        if plane.truncate().length_squared() > 1e-12 {
+            frustum.half_spaces[3] = bevy::shape::HalfSpace::new(plane);
+        }
+    }
+}
+
+/// Converts screen-space water NDC bounds (Bevy NDC: `x` left-to-right `[-1, 1]`,
+/// `y` bottom-to-top `[-1, 1]`) padded conservatively by [`WATER_SCISSOR_MARGIN`] into a
+/// physical pixel [`URect`] for hardware render-pass scissoring, or `None` when the padded
+/// bounds cover the full target [design].
+fn ndc_bounds_to_render_scissor(bounds: (Vec2, Vec2), target_size: UVec2) -> Option<URect> {
+    if target_size.x == 0 || target_size.y == 0 {
+        return None;
+    }
+    let margin = Vec2::splat(WATER_SCISSOR_MARGIN);
+    let lo = (bounds.0 - margin).clamp(Vec2::NEG_ONE, Vec2::ONE);
+    let hi = (bounds.1 + margin).clamp(Vec2::NEG_ONE, Vec2::ONE);
+    if lo.x <= -0.99 && hi.x >= 0.99 && lo.y <= -0.99 && hi.y >= 0.99 {
+        return None;
+    }
+    let width = target_size.x as f32;
+    let height = target_size.y as f32;
+    let u0 = (lo.x * 0.5 + 0.5) * width;
+    let u1 = (hi.x * 0.5 + 0.5) * width;
+    // Framebuffer Y=0 is top (NDC +1); Y=height is bottom (NDC -1).
+    let v0 = (0.5 - hi.y * 0.5) * height;
+    let v1 = (0.5 - lo.y * 0.5) * height;
+    let min_x = (u0.floor() as i32).clamp(0, target_size.x.saturating_sub(1) as i32) as u32;
+    let min_y = (v0.floor() as i32).clamp(0, target_size.y.saturating_sub(1) as i32) as u32;
+    let max_x = (u1.ceil() as i32).clamp(min_x as i32 + 1, target_size.x as i32) as u32;
+    let max_y = (v1.ceil() as i32).clamp(min_y as i32 + 1, target_size.y as i32) as u32;
+    if min_x == 0 && min_y == 0 && max_x == target_size.x && max_y == target_size.y {
+        return None;
+    }
+    Some(URect::new(min_x, min_y, max_x, max_y))
+}
+
+#[allow(clippy::type_complexity)]
+fn clip_reflection_frustum(
+    gate: Res<ReflectionGate>,
+    reflection: Option<Res<Reflection>>,
+    images: Option<Res<Assets<Image>>>,
+    mut refl: Query<
+        (&Camera, &GlobalTransform, &Projection, &mut Frustum, Option<&mut CameraRenderScissor>),
+        With<ReflectionCamera>,
+    >,
+) {
+    let Ok((camera, gt, proj, mut frustum, mut scissor)) = refl.single_mut() else { return };
+    if !camera.is_active {
+        if let Some(scissor) = scissor.as_deref_mut() {
+            if scissor.0.is_some() {
+                scissor.0 = None;
+            }
+        }
+        return;
+    }
+    let next_scissor = gate.ndc_bounds.and_then(|bounds| {
+        let target_size = camera
+            .physical_target_size()
+            .or_else(|| {
+                let r = reflection.as_ref()?;
+                let imgs = images.as_ref()?;
+                imgs.get(&r.image).map(Image::size)
+            })?;
+        ndc_bounds_to_render_scissor(bounds, target_size)
+    });
+    if let Some(scissor) = scissor.as_deref_mut() {
+        if scissor.0 != next_scissor {
+            scissor.0 = next_scissor;
+        }
+    }
+    let Some((min_ndc, max_ndc)) = gate.ndc_bounds else { return };
+    let clip_from_world = proj.get_clip_from_view() * gt.to_matrix().inverse();
+    tighten_frustum_to_ndc(&mut frustum, clip_from_world, min_ndc, max_ndc);
+}
+
+fn same_fog(a: &DistanceFog, b: &DistanceFog) -> bool {
+    a.color == b.color
+        && a.directional_light_color == b.directional_light_color
+        && a.directional_light_exponent == b.directional_light_exponent
+        && a.nvf_params == b.nvf_params
+        && match (&a.falloff, &b.falloff) {
+            (FogFalloff::Linear { start: s0, end: e0 }, FogFalloff::Linear { start: s1, end: e1 }) => {
+                s0 == s1 && e0 == e1
+            }
+            (FogFalloff::Exponential { density: d0 }, FogFalloff::Exponential { density: d1 }) => d0 == d1,
+            (FogFalloff::ExponentialSquared { density: d0 }, FogFalloff::ExponentialSquared { density: d1 }) => d0 == d1,
+            (
+                FogFalloff::Atmospheric { extinction: x0, inscattering: i0 },
+                FogFalloff::Atmospheric { extinction: x1, inscattering: i1 },
+            ) => x0 == x1 && i0 == i1,
+            _ => false,
+        }
 }
 
 /// The water surface (Bevy y) to reflect in: the nearest cell around the camera with
@@ -677,15 +998,26 @@ fn update_reflection(
         }
         _ => None,
     };
-    let seen = near_water.zip(main).and_then(|(h, (_, main_gt, main_proj, _))| {
+    let seen_with_bounds = near_water.zip(main).and_then(|(h, (_, main_gt, main_proj, _))| {
         let clip_from_world = main_proj.get_clip_from_view() * main_gt.to_matrix().inverse();
         if let Some(pool) = &pool {
             let r = pool.half_width;
             let corners = [(-r, -r), (r, -r), (r, r), (-r, r)].map(|(x, z)| pool.center + Vec3::new(x, 0.0, z));
-            return polygon_in_view(clip_from_world, &corners).then_some(SeenWater::Synthetic);
+            return polygon_ndc_bounds(clip_from_world, &corners).map(|b| (SeenWater::Synthetic, b));
         }
-        water_on_screen(&world, &streamer, &mut dw, &placed, clip_from_world, h, main_gt.translation())
+        water_on_screen_with_bounds(
+            &world,
+            &streamer,
+            &mut dw,
+            &placed,
+            clip_from_world,
+            h,
+            main_gt.translation(),
+            &mut gate.cells_scratch,
+        )
     });
+    let seen = seen_with_bounds.map(|(s, _)| s);
+    let water_ndc_bounds = seen_with_bounds.and_then(|(_, b)| pad_water_ndc_bounds(b));
     let now = time.elapsed_secs();
     let candidate = near_water.map(|h| (world.world, h));
     let target = candidate.filter(|_| seen.is_some());
@@ -701,7 +1033,12 @@ fn update_reflection(
     }
     probe.frame = probe.frame.wrapping_add(1);
     probe.time = now;
-    cache.set_seen_plane(&mut materials, probe.seen_plane());
+    let cache_len = cache.len();
+    let seen_plane = probe.seen_plane();
+    if gate.last_seen_plane != Some((seen_plane, cache_len, world.world)) {
+        cache.set_seen_plane(&mut materials, seen_plane);
+        gate.last_seen_plane = Some((seen_plane, cache_len, world.world));
+    }
 
     let same_plane = gate.plane == candidate;
     if !same_plane {
@@ -718,13 +1055,17 @@ fn update_reflection(
         && gpu != GpuWater::Hidden;
     let start = buffer.is_some() && seen.is_some() && matches!(gpu, GpuWater::Drawn | GpuWater::Unavailable);
     let height = near_water.filter(|_| keep_active || start);
+    gate.ndc_bounds = if height.is_some() { water_ndc_bounds } else { None };
     // z: screen-space reflections stand in where this plane is not (graphics.rs).
     let ssr = if graphics.is_some_and(|g| g.water_reflections) { 1.0 } else { 0.0 };
     let plane = match height {
         Some(h) => Vec4::new(h, 1.0, ssr, 0.0),
         None => Vec4::new(0.0, 0.0, ssr, 0.0),
     };
-    cache.set_reflection_plane(&mut materials, plane);
+    if gate.last_reflection_plane != Some((plane, cache_len, world.world)) {
+        cache.set_reflection_plane(&mut materials, plane);
+        gate.last_reflection_plane = Some((plane, cache_len, world.world));
+    }
     if camera.is_active != height.is_some() {
         camera.is_active = height.is_some();
         match (height, seen) {
@@ -750,18 +1091,39 @@ fn update_reflection(
     let mirror = Mat4::from_translation(Vec3::Y * h)
         * Mat4::from_mat3a(reflection_matrix(Vec3::Y))
         * Mat4::from_translation(Vec3::NEG_Y * h);
-    *t = Transform::from_matrix(mirror * main_gt.to_matrix());
-    *gt = GlobalTransform::from(*t);
+    let next_t = Transform::from_matrix(mirror * main_gt.to_matrix());
+    let next_gt = GlobalTransform::from(next_t);
+    if *t != next_t {
+        *t = next_t;
+    }
+    if *gt != next_gt {
+        *gt = next_gt;
+    }
     // Keep only what lies above the plane: in the main camera's view space the mirrored
     // scene must lie below it (see Bevy's mirror example). For a world point at height y
     // the plane gives y - h - CLIP_MARGIN, kept where positive: the cut is CLIP_MARGIN
     // above the water.
     let normal = (main_gt.compute_transform().rotation.inverse() * Vec3::NEG_Y).normalize();
-    *proj = Projection::Perspective(PerspectiveProjection {
-        near_clip_plane: normal.extend(h - CLIP_MARGIN - cam.y),
-        ..p.clone()
-    });
-    *fog = main_fog.clone();
+    let next_near_clip = normal.extend(h - CLIP_MARGIN - cam.y);
+    let proj_differs = match &*proj {
+        Projection::Perspective(cur) => {
+            cur.fov != p.fov
+                || cur.aspect_ratio != p.aspect_ratio
+                || cur.near != p.near
+                || cur.far != p.far
+                || cur.near_clip_plane != next_near_clip
+        }
+        _ => true,
+    };
+    if proj_differs {
+        *proj = Projection::Perspective(PerspectiveProjection {
+            near_clip_plane: next_near_clip,
+            ..p.clone()
+        });
+    }
+    if !same_fog(&fog, main_fog) {
+        *fog = main_fog.clone();
+    }
 }
 
 #[cfg(test)]
@@ -1409,5 +1771,89 @@ mod tests {
     fn game_points_map_to_bevy_and_back() {
         let g = Vec3::new(10.0, 20.0, 30.0);
         assert_eq!(bevy_to_game(game_point(g)), g);
+    }
+
+    #[test]
+    fn tightened_reflection_frustum_keeps_water_rect_and_culls_off_water_meshes() {
+        let h = 0.0f32;
+        let main_gt = GlobalTransform::from(Transform::from_xyz(0.0, 100.0, 0.0));
+        let persp = PerspectiveProjection {
+            fov: 75f32.to_radians(),
+            aspect_ratio: 16.0 / 9.0,
+            near: 5.0,
+            far: 10_000.0,
+            ..default()
+        };
+        let proj = Projection::Perspective(persp.clone());
+        let main_clip = proj.get_clip_from_view() * main_gt.to_matrix().inverse();
+
+        // A water patch off to the right and below the horizon.
+        let water_patch = square(900.0, -2500.0, h, 350.0);
+        let raw_bounds = polygon_ndc_bounds(main_clip, &water_patch).expect("water patch in view");
+        let (min_ndc, max_ndc) = pad_water_ndc_bounds(raw_bounds).expect("partial water rect should be tighter than full screen");
+
+        // Mirrored reflection camera across y = 0.
+        let mirror = Mat4::from_mat3a(reflection_matrix(Vec3::Y));
+        let refl_gt = GlobalTransform::from(Transform::from_matrix(mirror * main_gt.to_matrix()));
+        let refl_clip = proj.get_clip_from_view() * refl_gt.to_matrix().inverse();
+        let mut frustum = bevy::camera::CameraProjection::compute_frustum(&persp, &refl_gt);
+        tighten_frustum_to_ndc(&mut frustum, refl_clip, min_ndc, max_ndc);
+
+        let small_box = Aabb::from_min_max(Vec3::splat(-10.0), Vec3::splat(10.0));
+        // Object directly above the water patch (reflected inside the padded NDC rect): MUST survive.
+        let reflected_inside = GlobalTransform::from_xyz(900.0, 100.0, -2500.0);
+        assert!(
+            frustum.intersects_obb(&small_box, &reflected_inside.affine(), true, true),
+            "object reflected inside padded water rect must not be culled"
+        );
+        // Object far to the left and high up (outside the water NDC rect): MUST be culled.
+        let reflected_outside = GlobalTransform::from_xyz(-1800.0, 600.0, -2500.0);
+        assert!(
+            !frustum.intersects_obb(&small_box, &reflected_outside.affine(), true, true),
+            "object reflected far outside padded water rect must be culled"
+        );
+    }
+
+    #[test]
+    fn ndc_bounds_to_render_scissor_flips_y_clamps_margin_and_fast_paths_fullscreen() {
+        let size = UVec2::new(1000, 500);
+        // Bottom half of screen in NDC (y in [-1, 0]) flips to bottom rows in framebuffer Y-down,
+        // expanded upwards by +0.12 NDC (0.06 * 500 = 30 px above midpoint y=250 -> y=220..500).
+        let bottom = ndc_bounds_to_render_scissor((Vec2::new(-1.0, -1.0), Vec2::new(1.0, 0.0)), size)
+            .expect("bottom half plus margin should stay smaller than full target");
+        assert_eq!(bottom.min.x, 0);
+        assert_eq!(bottom.max.x, 1000);
+        assert!((219..=220).contains(&bottom.min.y), "got {}", bottom.min.y);
+        assert_eq!(bottom.max.y, 500);
+
+        // Upper-left patch: NDC x in [-0.8, -0.2], y in [0.4, 0.8] -> padded x in [-0.92, -0.08], y in [0.28, 0.92].
+        let upper_left = ndc_bounds_to_render_scissor((Vec2::new(-0.8, 0.4), Vec2::new(-0.2, 0.8)), size)
+            .expect("upper-left patch should produce tight scissor");
+        assert!((39..=40).contains(&upper_left.min.x), "got {}", upper_left.min.x);
+        assert!((19..=20).contains(&upper_left.min.y), "got {}", upper_left.min.y);
+        assert!((460..=461).contains(&upper_left.max.x), "got {}", upper_left.max.x);
+        assert!((180..=181).contains(&upper_left.max.y), "got {}", upper_left.max.y);
+
+        // Bounds within 0.12 of all four edges expand to full screen -> None fast-path.
+        assert_eq!(
+            ndc_bounds_to_render_scissor((Vec2::new(-0.90, -0.90), Vec2::new(0.90, 0.90)), size),
+            None
+        );
+        assert_eq!(
+            ndc_bounds_to_render_scissor((Vec2::NEG_ONE, Vec2::ONE), size),
+            None
+        );
+
+        // Degenerate corner point still produces a valid non-empty rect clamped inside target_size.
+        let corner = ndc_bounds_to_render_scissor((Vec2::new(1.0, 1.0), Vec2::new(1.0, 1.0)), size)
+            .expect("corner patch should stay strictly smaller than full target");
+        assert!(corner.min.x < corner.max.x && corner.max.x <= size.x);
+        assert!(corner.min.y < corner.max.y && corner.max.y <= size.y);
+
+        // Zero-sized target safely returns None.
+        assert_eq!(
+            ndc_bounds_to_render_scissor((Vec2::ZERO, Vec2::splat(0.5)), UVec2::ZERO),
+            None
+        );
     }
 }

@@ -1,6 +1,8 @@
 //! Targeting, activation and visual sync in a small Bevy app over a hand-built
 //! simulation (forms and references in memory) and physics world (no game data).
 
+mod itr_pre_pickup;
+
 use super::*;
 use bevy::camera::primitives::Aabb;
 use crate::phys::PhysState;
@@ -21,9 +23,11 @@ mod crosshair_sleeper_tests;
 mod crosshair_water_tests;
 mod perk_choice_tests;
 mod reticle_limb_tests;
+mod sip_pace_tests;
 
 const STIMPAK: u32 = 0x100;
 const KEY: u32 = 0x101;
+const MAGAZINE: u32 = 0x102;
 const CHEST: u32 = 0x120;
 const DOOR: u32 = 0x130;
 const HIDDEN_DOOR: u32 = 0x131; // no FULL, as OffDoorHidden01 (#1598)
@@ -56,7 +60,7 @@ fn base(id: u32, name: Option<&str>, data: BaseData) -> BaseForm {
 }
 
 fn item(kind: ItemKind) -> BaseData {
-    BaseData::Item(Item { kind, value: Some(1), money: None, weight: Some(0.5), slots: None, projectile: None, health: None, non_playable: false, cant_drop: false, armor_class: Default::default(), power_armor: false, armor_dr: None, armor_dt: None, weapon_damage: None, weight_mods: [0.0; 3], drawable: false, not_for_npcs: false, thrown: false, quest_item: false, icon: None, placed_count: None, teaches: None, cant_be_taken: false, modulates_voice: false, weapon_traits: None })
+    BaseData::Item(Item { kind, value: Some(1), money: None, auto_worth: None, weight: Some(0.5), slots: None, projectile: None, health: None, non_playable: false, cant_drop: false, armor_class: Default::default(), power_armor: false, armor_dr: None, armor_dt: None, weapon_damage: None, weight_mods: [0.0; 3], drawable: false, not_for_npcs: false, thrown: false, quest_item: false, icon: None, placed_count: None, teaches: None, cant_be_taken: false, modulates_voice: false, weapon_traits: None })
 }
 
 pub(crate) fn placed(id: u32, base: u32, cell: u32) -> PlacedRef {
@@ -101,6 +105,9 @@ pub(crate) fn placed(id: u32, base: u32, cell: u32) -> PlacedRef {
 
 fn sim() -> SimState {
     let mut forms = FormStore::default();
+    let magazine = base(MAGAZINE, Some("Magazine"), item(ItemKind::Misc));
+    forms.sigs.insert(magazine.id, magazine.sig);
+    forms.bases.insert(magazine.id, magazine);
     let chest = || BaseData::Container(Container { respawns: false, entries: Vec::new() });
     for mut b in [
         base(STIMPAK, Some("Stimpak"), item(ItemKind::Aid)),
@@ -214,6 +221,7 @@ pub(crate) fn scene(colliding: &[(u32, f32)]) -> App {
         .add_message::<crate::lockpick::OpenLockpick>()
         .add_message::<crate::pickpocket::OpenPickpocket>()
         .add_message::<crate::pickpocket::Pickpocketed>()
+        .add_message::<crate::drink_world::BottleUsed>()
         .add_message::<crate::ui_sounds::UiSound>()
         .add_systems(Update, (find_target, activate, sync_visuals).chain());
     crate::visual_root_cache::install(&mut app);
@@ -370,6 +378,42 @@ fn take_an_item_by_its_bounds_then_open_the_chest_behind_it() {
     app.update();
     assert_eq!(app.world().get::<Visibility>(again), Some(&Visibility::Hidden));
     assert_eq!(app.world().get::<Visibility>(chest), Some(&Visibility::Inherited));
+}
+
+#[test]
+fn pick_scratch_respects_ties_visibility_and_live_kind_changes() {
+    use bevy::ecs::system::RunSystemOnce;
+    let mut app = scene(&[]);
+    let stim = visual(&mut app, STIM_REF, [60.0, 0.0, 100.0]);
+    let chest = visual(&mut app, CHEST_REF, [60.0, 0.0, 100.0]);
+    let hidden = visual(&mut app, CHAIR_REF, [40.0, 0.0, 100.0]);
+    app.world_mut().entity_mut(hidden).insert(InheritedVisibility::HIDDEN);
+    let drawn_only = visual(&mut app, LEVER_REF, [40.0, 0.0, 100.0]);
+    app.world_mut().entity_mut(drawn_only).insert(crate::DrawOnly);
+    let first = app.world_mut().run_system_once(|visuals: crate::PickVisuals| {
+        let (reference, ..) = visuals.iter().find(|(_, _, _, visible)| visible.get()).unwrap();
+        reference.0
+    }).unwrap();
+    app.update();
+    assert_eq!(target(&app), Some((first, Source::Bounds)));
+
+    app.world_mut().entity_mut(stim).insert(InheritedVisibility::HIDDEN);
+    app.update();
+    assert_eq!(target(&app), Some((CHEST_REF, Source::Bounds)));
+    // A big container yields to a smaller item, then stops yielding when a script
+    // changes its base to furniture. The live category must be recomputed on each pick.
+    app.world_mut().entity_mut(chest).insert(Aabb { center: Vec3::ZERO.into(), half_extents: Vec3::splat(6.0).into() });
+    app.world_mut().entity_mut(stim).insert(InheritedVisibility::VISIBLE);
+    app.update();
+    assert_eq!(target(&app), Some((STIM_REF, Source::Bounds)));
+    app.world_mut().resource_mut::<SimState>().world.get(FormId(CHEST_REF)).unwrap().base = FormId(CHAIR);
+    app.update();
+    assert_eq!(target(&app), Some((CHEST_REF, Source::Bounds)));
+
+    app.world_mut().despawn(chest);
+    app.world_mut().entity_mut(stim).insert(InheritedVisibility::HIDDEN);
+    app.update();
+    assert_eq!(target(&app), None, "the previous pick's bounds were cleared");
 }
 
 #[test]

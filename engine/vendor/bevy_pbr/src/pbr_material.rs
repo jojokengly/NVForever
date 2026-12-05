@@ -1477,124 +1477,20 @@ impl Material for StandardMaterial {
         _layout: &MeshVertexBufferLayoutRef,
         key: MaterialPipelineKey<Self>,
     ) -> Result<(), SpecializedMeshPipelineError> {
+        let is_depth_only_prepass = descriptor
+            .vertex
+            .shader_defs
+            .contains(&ShaderDefVal::from("PREPASS_PIPELINE"))
+            && !key
+                .mesh_key
+                .intersects(MeshPipelineKey::NORMAL_PREPASS | MeshPipelineKey::DEFERRED_PREPASS);
         if let Some(fragment) = descriptor.fragment.as_mut() {
-            let shader_defs = &mut fragment.shader_defs;
-
-            for (flags, shader_def) in [
-                (
-                    StandardMaterialKey::NORMAL_MAP,
-                    "STANDARD_MATERIAL_NORMAL_MAP",
-                ),
-                (StandardMaterialKey::RELIEF_MAPPING, "RELIEF_MAPPING"),
-                (
-                    StandardMaterialKey::DIFFUSE_TRANSMISSION,
-                    "STANDARD_MATERIAL_DIFFUSE_TRANSMISSION",
-                ),
-                (
-                    StandardMaterialKey::SPECULAR_TRANSMISSION,
-                    "STANDARD_MATERIAL_SPECULAR_TRANSMISSION",
-                ),
-                (
-                    StandardMaterialKey::DIFFUSE_TRANSMISSION
-                        | StandardMaterialKey::SPECULAR_TRANSMISSION,
-                    "STANDARD_MATERIAL_DIFFUSE_OR_SPECULAR_TRANSMISSION",
-                ),
-                (
-                    StandardMaterialKey::CLEARCOAT,
-                    "STANDARD_MATERIAL_CLEARCOAT",
-                ),
-                (
-                    StandardMaterialKey::CLEARCOAT_NORMAL_MAP,
-                    "STANDARD_MATERIAL_CLEARCOAT_NORMAL_MAP",
-                ),
-                (
-                    StandardMaterialKey::ANISOTROPY,
-                    "STANDARD_MATERIAL_ANISOTROPY",
-                ),
-                (
-                    StandardMaterialKey::BASE_COLOR_UV,
-                    "STANDARD_MATERIAL_BASE_COLOR_UV_B",
-                ),
-                (
-                    StandardMaterialKey::EMISSIVE_UV,
-                    "STANDARD_MATERIAL_EMISSIVE_UV_B",
-                ),
-                (
-                    StandardMaterialKey::METALLIC_ROUGHNESS_UV,
-                    "STANDARD_MATERIAL_METALLIC_ROUGHNESS_UV_B",
-                ),
-                (
-                    StandardMaterialKey::OCCLUSION_UV,
-                    "STANDARD_MATERIAL_OCCLUSION_UV_B",
-                ),
-                (
-                    StandardMaterialKey::SPECULAR_TRANSMISSION_UV,
-                    "STANDARD_MATERIAL_SPECULAR_TRANSMISSION_UV_B",
-                ),
-                (
-                    StandardMaterialKey::THICKNESS_UV,
-                    "STANDARD_MATERIAL_THICKNESS_UV_B",
-                ),
-                (
-                    StandardMaterialKey::DIFFUSE_TRANSMISSION_UV,
-                    "STANDARD_MATERIAL_DIFFUSE_TRANSMISSION_UV_B",
-                ),
-                (
-                    StandardMaterialKey::NORMAL_MAP_UV,
-                    "STANDARD_MATERIAL_NORMAL_MAP_UV_B",
-                ),
-                (
-                    StandardMaterialKey::CLEARCOAT_UV,
-                    "STANDARD_MATERIAL_CLEARCOAT_UV_B",
-                ),
-                (
-                    StandardMaterialKey::CLEARCOAT_ROUGHNESS_UV,
-                    "STANDARD_MATERIAL_CLEARCOAT_ROUGHNESS_UV_B",
-                ),
-                (
-                    StandardMaterialKey::CLEARCOAT_NORMAL_UV,
-                    "STANDARD_MATERIAL_CLEARCOAT_NORMAL_UV_B",
-                ),
-                (
-                    StandardMaterialKey::ANISOTROPY_UV,
-                    "STANDARD_MATERIAL_ANISOTROPY_UV_B",
-                ),
-                (
-                    StandardMaterialKey::SPECULAR_UV,
-                    "STANDARD_MATERIAL_SPECULAR_UV_B",
-                ),
-                (
-                    StandardMaterialKey::SPECULAR_TINT_UV,
-                    "STANDARD_MATERIAL_SPECULAR_TINT_UV_B",
-                ),
-            ] {
-                if [
-                    StandardMaterialKey::SPECULAR_TRANSMISSION,
-                    StandardMaterialKey::SPECULAR_TRANSMISSION_UV,
-                ]
-                .contains(&flags)
-                    && !key
-                        .mesh_key
-                        .contains(MeshPipelineKey::VIEW_TRANSMISSION_TEXTURE)
-                {
-                    continue;
-                }
-                if key.bind_group_data.intersects(flags) {
-                    shader_defs.push(shader_def.into());
-                }
-            }
-
-            if key
-                .bind_group_data
-                .intersects(StandardMaterialKey::SPECULAR_TRANSMISSION)
-                && key
-                    .mesh_key
-                    .contains(MeshPipelineKey::VIEW_TRANSMISSION_TEXTURE)
-            {
-                // Do not load prepass normals for transmissive materials
-                // https://github.com/bevyengine/bevy/pull/11140
-                shader_defs.retain(|def| def != &ShaderDefVal::from("LOAD_PREPASS_NORMALS"));
-            }
+            append_standard_material_fragment_shader_defs(
+                &mut fragment.shader_defs,
+                key.bind_group_data,
+                key.mesh_key,
+                is_depth_only_prepass,
+            );
         }
 
         // Generally, we want to cull front faces if `CULL_FRONT` is present and
@@ -1620,5 +1516,172 @@ impl Material for StandardMaterial {
                 (key.bind_group_data.bits() >> STANDARD_MATERIAL_KEY_DEPTH_BIAS_SHIFT) as i32;
         }
         Ok(())
+    }
+}
+
+fn append_standard_material_fragment_shader_defs(
+    shader_defs: &mut Vec<ShaderDefVal>,
+    material_key: StandardMaterialKey,
+    mesh_key: MeshPipelineKey,
+    is_depth_only_prepass: bool,
+) {
+    if is_depth_only_prepass {
+        // Depth-only prepasses and shadow passes only sample base_color for alpha discard.
+        if material_key.intersects(StandardMaterialKey::BASE_COLOR_UV) {
+            shader_defs.push("STANDARD_MATERIAL_BASE_COLOR_UV_B".into());
+        }
+        return;
+    }
+
+    for (flags, shader_def) in [
+        (
+            StandardMaterialKey::NORMAL_MAP,
+            "STANDARD_MATERIAL_NORMAL_MAP",
+        ),
+        (StandardMaterialKey::RELIEF_MAPPING, "RELIEF_MAPPING"),
+        (
+            StandardMaterialKey::DIFFUSE_TRANSMISSION,
+            "STANDARD_MATERIAL_DIFFUSE_TRANSMISSION",
+        ),
+        (
+            StandardMaterialKey::SPECULAR_TRANSMISSION,
+            "STANDARD_MATERIAL_SPECULAR_TRANSMISSION",
+        ),
+        (
+            StandardMaterialKey::DIFFUSE_TRANSMISSION
+                | StandardMaterialKey::SPECULAR_TRANSMISSION,
+            "STANDARD_MATERIAL_DIFFUSE_OR_SPECULAR_TRANSMISSION",
+        ),
+        (
+            StandardMaterialKey::CLEARCOAT,
+            "STANDARD_MATERIAL_CLEARCOAT",
+        ),
+        (
+            StandardMaterialKey::CLEARCOAT_NORMAL_MAP,
+            "STANDARD_MATERIAL_CLEARCOAT_NORMAL_MAP",
+        ),
+        (
+            StandardMaterialKey::ANISOTROPY,
+            "STANDARD_MATERIAL_ANISOTROPY",
+        ),
+        (
+            StandardMaterialKey::BASE_COLOR_UV,
+            "STANDARD_MATERIAL_BASE_COLOR_UV_B",
+        ),
+        (
+            StandardMaterialKey::EMISSIVE_UV,
+            "STANDARD_MATERIAL_EMISSIVE_UV_B",
+        ),
+        (
+            StandardMaterialKey::METALLIC_ROUGHNESS_UV,
+            "STANDARD_MATERIAL_METALLIC_ROUGHNESS_UV_B",
+        ),
+        (
+            StandardMaterialKey::OCCLUSION_UV,
+            "STANDARD_MATERIAL_OCCLUSION_UV_B",
+        ),
+        (
+            StandardMaterialKey::SPECULAR_TRANSMISSION_UV,
+            "STANDARD_MATERIAL_SPECULAR_TRANSMISSION_UV_B",
+        ),
+        (
+            StandardMaterialKey::THICKNESS_UV,
+            "STANDARD_MATERIAL_THICKNESS_UV_B",
+        ),
+        (
+            StandardMaterialKey::DIFFUSE_TRANSMISSION_UV,
+            "STANDARD_MATERIAL_DIFFUSE_TRANSMISSION_UV_B",
+        ),
+        (
+            StandardMaterialKey::NORMAL_MAP_UV,
+            "STANDARD_MATERIAL_NORMAL_MAP_UV_B",
+        ),
+        (
+            StandardMaterialKey::CLEARCOAT_UV,
+            "STANDARD_MATERIAL_CLEARCOAT_UV_B",
+        ),
+        (
+            StandardMaterialKey::CLEARCOAT_ROUGHNESS_UV,
+            "STANDARD_MATERIAL_CLEARCOAT_ROUGHNESS_UV_B",
+        ),
+        (
+            StandardMaterialKey::CLEARCOAT_NORMAL_UV,
+            "STANDARD_MATERIAL_CLEARCOAT_NORMAL_UV_B",
+        ),
+        (
+            StandardMaterialKey::ANISOTROPY_UV,
+            "STANDARD_MATERIAL_ANISOTROPY_UV_B",
+        ),
+        (
+            StandardMaterialKey::SPECULAR_UV,
+            "STANDARD_MATERIAL_SPECULAR_UV_B",
+        ),
+        (
+            StandardMaterialKey::SPECULAR_TINT_UV,
+            "STANDARD_MATERIAL_SPECULAR_TINT_UV_B",
+        ),
+    ] {
+        if [
+            StandardMaterialKey::SPECULAR_TRANSMISSION,
+            StandardMaterialKey::SPECULAR_TRANSMISSION_UV,
+        ]
+        .contains(&flags)
+            && !mesh_key.contains(MeshPipelineKey::VIEW_TRANSMISSION_TEXTURE)
+        {
+            continue;
+        }
+        if material_key.intersects(flags) {
+            shader_defs.push(shader_def.into());
+        }
+    }
+
+    if material_key.intersects(StandardMaterialKey::SPECULAR_TRANSMISSION)
+        && mesh_key.contains(MeshPipelineKey::VIEW_TRANSMISSION_TEXTURE)
+    {
+        // Do not load prepass normals for transmissive materials
+        // https://github.com/bevyengine/bevy/pull/11140
+        shader_defs.retain(|def| def != &ShaderDefVal::from("LOAD_PREPASS_NORMALS"));
+    }
+}
+
+#[cfg(test)]
+mod depth_only_prepass_pruning_tests {
+    use super::*;
+
+    #[test]
+    fn depth_only_prepass_prunes_lighting_defs_while_keeping_base_color_uv_b() {
+        let plain = StandardMaterialKey::CULL_BACK;
+        let rich = StandardMaterialKey::CULL_BACK
+            | StandardMaterialKey::NORMAL_MAP
+            | StandardMaterialKey::RELIEF_MAPPING
+            | StandardMaterialKey::METALLIC_ROUGHNESS_UV
+            | StandardMaterialKey::CLEARCOAT;
+        let uv_b = rich | StandardMaterialKey::BASE_COLOR_UV;
+        let depth_key = MeshPipelineKey::DEPTH_PREPASS | MeshPipelineKey::MAY_DISCARD;
+
+        let mut defs_plain = Vec::new();
+        let mut defs_rich = Vec::new();
+        let mut defs_uv_b = Vec::new();
+        append_standard_material_fragment_shader_defs(&mut defs_plain, plain, depth_key, true);
+        append_standard_material_fragment_shader_defs(&mut defs_rich, rich, depth_key, true);
+        append_standard_material_fragment_shader_defs(&mut defs_uv_b, uv_b, depth_key, true);
+
+        assert_eq!(defs_plain, defs_rich);
+        assert!(defs_plain.is_empty());
+        assert_eq!(
+            defs_uv_b,
+            vec![ShaderDefVal::from("STANDARD_MATERIAL_BASE_COLOR_UV_B")]
+        );
+
+        // When NORMAL_PREPASS is enabled (not depth-only), lighting/normal defs are preserved.
+        let mut defs_normal = Vec::new();
+        append_standard_material_fragment_shader_defs(
+            &mut defs_normal,
+            rich,
+            depth_key | MeshPipelineKey::NORMAL_PREPASS,
+            false,
+        );
+        assert!(defs_normal.contains(&ShaderDefVal::from("STANDARD_MATERIAL_NORMAL_MAP")));
+        assert!(defs_normal.contains(&ShaderDefVal::from("RELIEF_MAPPING")));
     }
 }

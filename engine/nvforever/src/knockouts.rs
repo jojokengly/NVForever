@@ -245,6 +245,16 @@ fn show_knockouts(
                         t.rotation = (Quat::from_axis_angle(axis, -angle) * t.rotation).normalize();
                         t.translation += to_local.transform_vector3(shift);
                         info!("knockout: {:08X} laid over its ragdoll: turned {:.0}°, moved {:.0} units", r.0, angle.to_degrees(), shift.length());
+                        // The body may have fallen to another level while limp: it gets up
+                        // on the ground under where it lies, not at the height it stood at
+                        // (#5331: Calvert Mansion's last wave is knocked out above the hole
+                        // in the ceiling for 3 seconds, to drop into the room; they stood
+                        // up again in the ceiling). Its ragdoll has left the physics world
+                        // by now, so the ray meets the floor.
+                        if let Some(z) = phys.as_deref_mut().and_then(|p| got_up_height(p, nvf_play::space::to_game(pelvis), t.translation.z)) {
+                            info!("knockout: {:08X} fell {:.0} units while it lay: it gets up at z {:.0}, not {:.0}", r.0, t.translation.z - z, z, t.translation.z);
+                            t.translation.z = z;
+                        }
                         // A resident is drawn where its walker is, or its physics character
                         // when it has one: the walker comes along, and the character is made
                         // again where it stands when it next walks.
@@ -272,9 +282,40 @@ fn show_knockouts(
     }
 }
 
+/// A body lying this far, or further, from the height it stood at gets up at the height
+/// of the ground under it, game units [engineering choice: well over what a pose on a
+/// slope or a step differs by, under a storey].
+const GOT_UP_ELSEWHERE: f32 = 48.0;
+
+/// The height a body gets up at when its ragdoll's pelvis lies at `pelvis` (game space)
+/// and it stood at height `stood`: the ground under the pelvis, when that is another
+/// level ([`GOT_UP_ELSEWHERE`]); `None` to keep the height it stood at.
+fn got_up_height(phys: &mut PhysState, pelvis: [f32; 3], stood: f32) -> Option<f32> {
+    let ground = phys.ground_below(pelvis, 8.0, 256.0)?.point[2];
+    got_up_elsewhere(ground, stood).then_some(ground)
+}
+
+fn got_up_elsewhere(ground: f32, stood: f32) -> bool {
+    (ground - stood).abs() >= GOT_UP_ELSEWHERE
+}
+
 fn report(mut exit: MessageReader<AppExit>, shows: Res<KnockoutShows>) {
     if exit.read().last().is_none() || shows.fell == 0 {
         return;
     }
     info!("knockouts shown: {} fell ({} as ragdolls), {} got up ({} with a get-up clip)", shows.fell, shows.ragdolls, shows.got_up, shows.clips);
+}
+
+#[cfg(test)]
+mod got_up_tests {
+    use super::*;
+
+    #[test]
+    fn only_another_level_moves_the_height() {
+        assert!(!got_up_elsewhere(100.0, 100.0));
+        assert!(!got_up_elsewhere(80.0, 100.0));
+        assert!(!got_up_elsewhere(130.0, 100.0));
+        assert!(got_up_elsewhere(-150.0, 100.0));
+        assert!(got_up_elsewhere(160.0, 100.0));
+    }
 }

@@ -294,11 +294,51 @@ fn remap_for_wave_reduction(a: u32) -> vec2u {
 }
 
 fn reduce_load_mip_0(tex: vec2u) -> f32 {
+    @if(MULTISAMPLE && !MESHLET && !MESHLET_VISIBILITY_BUFFER_RASTER_PASS_OUTPUT) {
+    // Under MSAA, adjacent virtual texels' 2x2 footprints overlap because
+    // source_size < next_power_of_two(source_size); their exact union is a
+    // contiguous [p_lo..=p_hi] rectangle (2-3 x 2-3 unique pixels). Reducing
+    // each unique pixel's samples once is bit-exact with 4 calls to load_mip_0.
+    let source_origin = vec2<f32>(constants.source_origin);
+    let source_size = constants.source_size;
+    let virtual_size = vec2<u32>(
+        next_power_of_two(source_size.x),
+        next_power_of_two(source_size.y)
+    );
+    let f_virtual_size = vec2<f32>(virtual_size);
+    let f_source_size = vec2<f32>(source_size);
+    let st_lo_bound = source_origin + 1.0;
+    let st_hi_bound = source_origin + f_source_size - 1.0;
+    let st_min = clamp(
+        source_origin + ((vec2<f32>(tex) + 0.5) / f_virtual_size) * f_source_size,
+        st_lo_bound,
+        st_hi_bound,
+    );
+    let st_max = clamp(
+        source_origin + ((vec2<f32>(tex + vec2<u32>(1u)) + 0.5) / f_virtual_size) * f_source_size,
+        st_lo_bound,
+        st_hi_bound,
+    );
+    let p_lo = vec2<u32>(floor(st_min - 0.5));
+    let p_hi = vec2<u32>(floor(st_max - 0.5)) + vec2<u32>(1u);
+    let sample_count = i32(textureNumSamples(mip_0));
+    var result = textureLoad(mip_0, p_lo, 0);
+    for (var py = p_lo.y; py <= p_hi.y; py += 1u) {
+        for (var px = p_lo.x; px <= p_hi.x; px += 1u) {
+            let coord = vec2<u32>(px, py);
+            for (var sample = 0; sample < sample_count; sample += 1) {
+                result = min(result, textureLoad(mip_0, coord, sample));
+            }
+        }
+    }
+    return result;
+    } @else {
     let a = load_mip_0(tex.x, tex.y);
     let b = load_mip_0(tex.x + 1u, tex.y);
     let c = load_mip_0(tex.x, tex.y + 1u);
     let d = load_mip_0(tex.x + 1u, tex.y + 1u);
     return reduce_4(vec4(a, b, c, d));
+    }
 }
 
 fn reduce_load_mip_6(tex: vec2u) -> f32 {

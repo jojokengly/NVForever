@@ -1041,9 +1041,16 @@ fn cluster_on_gpu(
                 ops: Operations {
                     // Do nothing to the color buffer. We only care about using
                     // the rasterizer for fragment scheduling; we're not going
-                    // to actually paint any pixels.
+                    // to actually paint any pixels. On desktop GPUs, avoid
+                    // `StoreOp::Discard` on this tiny dummy attachment so
+                    // `wgpu_core`'s encoder `discards` list stays empty across
+                    // subsequent passes; Android keeps `Discard` for TBDR.
                     load: LoadOp::Clear(Color::BLACK.to_linear().into()),
-                    store: StoreOp::Discard,
+                    store: if cfg!(target_os = "android") {
+                        StoreOp::Discard
+                    } else {
+                        StoreOp::Store
+                    },
                 },
             })],
             depth_stencil_attachment: None,

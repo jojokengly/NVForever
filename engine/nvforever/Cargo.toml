@@ -34,6 +34,8 @@ fnv-font.workspace = true
 nvf-play.workspace = true
 # The bounce light volume the lighting reads, and its read on the CPU (rtgi_volume.rs, #3009).
 nvf-rtgi.workspace = true
+# The bounce light solved on the GPU with ray queries as a room is entered (rtgi_volume/entry.rs, #3009).
+nvf-rtgi-live.workspace = true
 nvf-coop.workspace = true
 # Online lobby codes as players type them (co-op's join screen, coop/connect.rs).
 nvf-signal = { path = "../../crates/nvf-signal" }
@@ -55,6 +57,7 @@ fnv-voice.workspace = true
 clap.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+same-file = "1"
 # Tonemapping presets' files (tone_presets.rs): the version the engine already builds through Bevy.
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 # Player reports (reports/, docs/design/player-reports.md): random install and session ids
@@ -87,6 +90,8 @@ ash = { version = "0.38", default-features = false }
 tracy-client = { version = "0.19", optional = true, default-features = false, features = ["ondemand", "only-localhost"] }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
+# Fast thread-local global allocator backing `crash::SaysWhenEmpty` (#5244; MIT).
+mimalloc = { version = "0.1", default-features = false }
 # Player reports (reports/upload.rs): HTTPS through the system's TLS (Windows: SChannel;
 # Linux: the system's OpenSSL, the same build nvf-dlss-files already brings there, #3144)
 # and the system's certificates, not rustls. `native-tls-no-default`, not `native-tls`:
@@ -116,7 +121,7 @@ rfd = { version = "0.15", default-features = false, features = ["common-controls
 # HDR output (src/hdr.rs): the screen's peak brightness from DXGI
 # (IDXGIOutput6::GetDesc1); a version already in the build; MIT/Apache-2.0.
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi"] }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_Storage_Xps", "Win32_System_Threading", "Win32_System_SystemInformation", "Win32_System_Performance", "Win32_System_ProcessStatus", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Power", "Win32_Security_WinTrust", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_Com", "Win32_System_Console"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_Storage_Xps", "Win32_System_Threading", "Win32_System_SystemInformation", "Win32_System_Performance", "Win32_System_ProcessStatus", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Power", "Win32_Security", "Win32_Security_WinTrust", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_Com", "Win32_System_Console"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # [design, #2249] Optional NVML at runtime; reuse engine/Cargo.lock's libloading.
@@ -126,9 +131,24 @@ libloading = "0.8.9"
 # (MIT/Apache-2.0).
 libc = "0.2"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# The performance overlay's CPU/GPU/RAM readings on macOS (perf_overlay/usage.rs `macos`):
+# Mach host CPU ticks, getrusage and proc_pid_rusage (libc), and the GPU's IORegistry
+# PerformanceStatistics (IOKit through CoreFoundation). Both are already in the build
+# (MIT/Apache-2.0).
+libc = "0.2"
+core-foundation-sys = "0.8"
+# MetalFX upscaling (metalfx.rs, NVF_METALFX), on the
+# objc2 versions wgpu-hal 30's Metal backend already uses.
+objc2 = "0.6"
+objc2-metal = { version = "0.3", default-features = false, features = ["std", "MTLDevice", "MTLTexture", "MTLPixelFormat", "MTLResource", "MTLCommandBuffer"] }
+objc2-metal-fx = { version = "0.3", default-features = false, features = ["std", "MTLFXSpatialScaler", "MTLFXTemporalScaler"] }
+
 [target.'cfg(target_os = "android")'.dependencies]
 bevy = { workspace = true, features = ["android-native-activity"] }
 jni = "0.21"
+# Reuse the libc version used on Linux for Android CPU clocks and RAM sizing.
+libc = "0.2"
 
 [build-dependencies]
 # The program icon in the Windows executable (build.rs); MIT.
@@ -164,3 +184,6 @@ profile = ["bevy/trace", "fnv-phys/solver-timers"]
 tracy = ["profile", "bevy/trace_tracy", "dep:tracy-client"]
 # Tracy with every allocation tracked too (slower).
 tracy-memory = ["tracy", "bevy/trace_tracy_memory"]
+# Opt-out to the OS allocator (`std::alloc::System`) inside `crash::SaysWhenEmpty`, for A/B
+# comparison against `mimalloc` (#5244).
+system-allocator = []

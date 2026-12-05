@@ -13,7 +13,8 @@ use bevy_render::{
 
 #[derive(Default)]
 pub struct UpscalingBindGroupCache {
-    cached: Option<(TextureViewId, BindGroup)>,
+    entries: [Option<((Entity, TextureViewId), u64, BindGroup)>; 4],
+    tick: u64,
 }
 
 fn replaces_output(has_viewport: bool, blend: Option<BlendState>) -> bool {
@@ -22,6 +23,7 @@ fn replaces_output(has_viewport: bool, blend: Option<BlendState>) -> bool {
 
 pub fn upscaling(
     view: ViewQuery<(
+        Entity,
         &ViewTarget,
         &ViewUpscalingPipeline,
         Option<&ExtractedCamera>,
@@ -32,7 +34,7 @@ pub fn upscaling(
     mut cache: Local<UpscalingBindGroupCache>,
     mut ctx: RenderContext,
 ) {
-    let (target, upscaling_target, camera) = view.into_inner();
+    let (view_entity, target, upscaling_target, camera) = view.into_inner();
 
     let clear_color = if let Some(camera) = camera {
         match camera.output_mode {
@@ -52,18 +54,40 @@ pub fn upscaling(
     // texture to be upscaled to the output texture
     let main_texture_view = target.main_texture_view();
 
-    let bind_group = match &mut cache.cached {
-        Some((id, bind_group)) if main_texture_view.id() == *id => bind_group,
-        cached => {
-            let bind_group = blit_pipeline.create_bind_group(
-                ctx.render_device(),
-                main_texture_view,
-                &pipeline_cache,
-            );
+    let key = (view_entity, main_texture_view.id());
+    cache.tick = cache.tick.wrapping_add(1);
+    let tick = cache.tick;
 
-            let (_, bind_group) = cached.insert((main_texture_view.id(), bind_group));
-            bind_group
-        }
+    let hit_idx = cache
+        .entries
+        .iter()
+        .position(|entry| matches!(entry, Some((k, _, _)) if *k == key));
+
+    let bind_group = if let Some(idx) = hit_idx {
+        let entry = cache.entries[idx].as_mut().unwrap();
+        entry.1 = tick;
+        &entry.2
+    } else {
+        let bind_group = blit_pipeline.create_bind_group(
+            ctx.render_device(),
+            main_texture_view,
+            &pipeline_cache,
+        );
+        let target_idx = cache
+            .entries
+            .iter()
+            .position(|entry| matches!(entry, Some(((e, _), _, _)) if *e == view_entity))
+            .or_else(|| cache.entries.iter().position(Option::is_none))
+            .unwrap_or_else(|| {
+                cache
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, entry)| entry.as_ref().map_or(0, |(_, t, _)| *t))
+                    .map_or(0, |(idx, _)| idx)
+            });
+        cache.entries[target_idx] = Some((key, tick, bind_group));
+        &cache.entries[target_idx].as_ref().unwrap().2
     };
 
     let Some(mut out_attachment) = target.out_texture_color_attachment(converted_clear_color)

@@ -141,10 +141,18 @@ pub fn describe(sim: &SimState, index: &fnv_world::WorldIndex, form_id: u32) -> 
         return None;
     }
     let id = FormId(form_id);
-    let base = sim.forms.get(sim.base_of(form_id)?)?;
+    let base = sim.world.activation_base(sim.base_of(form_id)?)?;
     let name = sim.name(base.id)?.to_string();
     let state = sim.world.peek(id);
     let placed = sim.refs.get(id);
+    // The drinking contest's prop (`fnv_game::drink_table`, an Extra co-op game): the bottle
+    // starts the contest ("Drink"), the bill under it is not offered. Made only with the
+    // games on; a bar's piece with them off is disabled and never gets here.
+    match fnv_game::drink_table::piece_of(id).map(|(_, p)| p) {
+        Some(fnv_game::drink_table::Piece::Bottle) => return Some((name, Action::Drink)),
+        Some(_) => return None,
+        None => {}
+    }
     // A primitive (XPRM) is a trigger volume or marker, not an object to use, whatever
     // name its activator has (docs/spec-notes/level-design.md §4.1).
     if placed.is_some_and(|p| p.primitive.is_some()) {
@@ -268,12 +276,13 @@ pub(crate) fn find_target(
     talk: Option<Res<crate::coop_talk::TalkGuard>>,
     parts: Option<Res<crate::hitvol::ActorParts>>,
     combat: Option<Res<crate::combat::Combat>>,
+    mut scratch: Local<PickScratch>,
 ) {
     let Some(player) = player else { return };
     let crosshair = control.as_deref().and_then(|c| c.crosshair);
     let (eye, dir) = crate::control::Crosshair::ray(crosshair.as_ref(), player.eye(), player.look_dir());
     let mut picker=TargetPicker {phys:phys.as_deref_mut(),sim:&mut sim,play:&play,
-        visuals:&visuals,script:script.as_deref_mut(),talkers:&mut talkers,parts:parts.as_deref(),combat:combat.as_deref(),talk:talk.as_deref()};
+        visuals:&visuals,script:script.as_deref_mut(),talkers:&mut talkers,parts:parts.as_deref(),combat:combat.as_deref(),talk:talk.as_deref(),scratch:&mut scratch};
     let (new, note)=picker.at(eye,dir,true);
     if let Some(touch)=touch.as_deref_mut() {
         if let Some(point)=touch.point() {
@@ -323,12 +332,47 @@ pub(crate) fn find_target(
     }
 }
 
+#[derive(Default)]
+pub(crate) struct PickScratch {
+    bounds: Vec<pick::BoxSpan>,
+    candidates: HashMap<u32, PickCandidate>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PickKind {
+    Furniture,
+    Container,
+    Activator,
+    Item,
+    Other,
+}
+
+struct PickCandidate {
+    base: Option<FormId>,
+    kind: PickKind,
+}
+
+impl PickCandidate {
+    fn resolve(sim: &SimState, id: u32) -> Self {
+        let base = sim.base_of(id);
+        let kind = match base.and_then(|base| sim.world.activation_base(base)).map(|form| &form.data) {
+            Some(BaseData::Furniture) => PickKind::Furniture,
+            Some(BaseData::Container(_)) => PickKind::Container,
+            Some(BaseData::Activator) => PickKind::Activator,
+            Some(BaseData::Item(_)) => PickKind::Item,
+            _ => PickKind::Other,
+        };
+        Self { base, kind }
+    }
+}
+
 struct TargetPicker<'a,'w,'s>{
     phys:Option<&'a mut PhysState>,sim:&'a mut SimState,play:&'a PlayWorld,
     visuals:&'a crate::PickVisuals<'w,'s>,script:Option<&'a mut crate::script::ScriptState>,
     talkers:&'a mut HashMap<u32,(bool,f64)>,parts:Option<&'a crate::hitvol::ActorParts>,
     combat:Option<&'a crate::combat::Combat>,
     talk:Option<&'a crate::coop_talk::TalkGuard>,
+    scratch: &'a mut PickScratch,
 }
 impl TargetPicker<'_,'_,'_>{
     fn at(&mut self,eye:[f32;3],dir:[f32;3],publish_crosshair:bool)->(Option<Targeted>, Option<String>){
@@ -354,7 +398,8 @@ impl TargetPicker<'_,'_,'_>{
         let mut filter = p.player.as_ref().map_or_else(Filter::default, |c| Filter::excluding(c.key()));
         // Trigger volumes do not block the view [hypothesis].
         filter.exclude_layers.insert(layers::TRIGGER);
-        let far_hit = p.world.queries().ray(eye, dir, fnv_game::functions::senses::RETICLE_REACH, &filter);
+        let far_reach = fnv_game::functions::senses::RETICLE_REACH;
+        let far_hit = p.world.queries_for_ray(eye, dir, far_reach, &filter).ray(eye, dir, far_reach, &filter);
         far = far_hit.as_ref().map(|h| h.distance);
         far_limb = far_hit.as_ref().and_then(|h| reticle_target_limb(h.owner, parts, combat));
         far_node = far_hit.as_ref().and_then(|h| match h.owner {
@@ -371,7 +416,7 @@ impl TargetPicker<'_,'_,'_>{
         // layer": "the player can activate / loot objects through this layer"]. The far
         // ray above (PlaceAtReticle) keeps stopping at them.
         filter.exclude_layers.insert(layers::INVISIBLE_WALL);
-        let h = p.world.queries().ray(eye, dir, REACH, &filter)?;
+        let h = p.world.queries_for_ray(eye, dir, REACH, &filter).ray(eye, dir, REACH, &filter)?;
         // A door, closed, hides what is behind it whatever its collision layer.
         let s: &SimState = sim;
         let closed_door = |id: u32| s.base_of(id).and_then(|b| s.forms.get(b)).is_some_and(|f| matches!(f.data, BaseData::Door(_))) && s.world.peek(FormId(id)).is_none_or(|st| !st.open);
@@ -387,7 +432,8 @@ impl TargetPicker<'_,'_,'_>{
         let mut from = h.distance;
         while behind.is_none() && from < h.distance + pick::DOOR_SLACK {
             let start = [eye[0] + dir[0] * (from + NUDGE), eye[1] + dir[1] * (from + NUDGE), eye[2] + dir[2] * (from + NUDGE)];
-            let Some(b) = p.world.queries().ray(start, dir, h.distance + pick::DOOR_SLACK - from - NUDGE, &filter) else { break };
+            let reach = h.distance + pick::DOOR_SLACK - from - NUDGE;
+            let Some(b) = p.world.queries_for_ray(start, dir, reach, &filter).ray(start, dir, reach, &filter) else { break };
             from += NUDGE + b.distance;
             behind = owner(b.owner).filter(|id| Some(*id) != first).map(|id| RayHit { form_id: Some(id), distance: from });
         }
@@ -397,7 +443,9 @@ impl TargetPicker<'_,'_,'_>{
     let behind = behind.filter(|b| b.form_id.and_then(|id| sim.base_of(id)).and_then(|base| sim.forms.get(base)).is_some_and(|f| matches!(f.data, BaseData::Door(_))));
     // Render bounds are in Bevy space; distances are game units in both.
     let (o, d) = (space::to_bevy(eye), space::to_bevy(dir));
-    let bounds = visuals.iter().filter(|(_, _, _, v)| v.get()).filter_map(|(r, aabb, gt, _)| {
+    let bounds = &mut self.scratch.bounds;
+    bounds.clear();
+    let spans = visuals.iter().filter(|(_, _, _, v)| v.get()).filter_map(|(r, aabb, gt, _)| {
         let t = gt.affine();
         let (c, h) = (Vec3::from(aabb.center), Vec3::from(aabb.half_extents));
         let (sc, sr) = pick::bounding_sphere(&t, c, h);
@@ -408,7 +456,7 @@ impl TargetPicker<'_,'_,'_>{
         Some((r.0, entry, exit))
     });
     // An actor's box is rough (`pick::choose_precise_first`, #3125).
-    let bounds: Vec<pick::BoxSpan> = bounds.map(|(id, entry, exit)| (id, entry, exit, sim.is_actor(id))).collect();
+    bounds.extend(spans.map(|(id, entry, exit)| (id, entry, exit, sim.is_actor(id))));
     if let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()).filter(|_| publish_crosshair) {
         rt.game.senses.reticle = Some(fnv_game::functions::senses::Reticle { start: eye, dir, hit: far, limb: far_limb });
         if rt.game.other.jip13.reticle_node != far_node {
@@ -428,23 +476,25 @@ impl TargetPicker<'_,'_,'_>{
     // Beds an actor lies on among the candidates, and who (`pick::to_occupant`, #3231):
     // the bed markers are IDs 1 to 9 (`fnv_game::functions::furniture`). Looked up only
     // when furniture is under the crosshair.
-    let is_furniture = |id: u32| sim.base_of(id).and_then(|b| sim.forms.get(b)).is_some_and(|b| matches!(b.data, BaseData::Furniture));
-    let furniture_seen = hit.and_then(|h| h.form_id).into_iter().chain(bounds.iter().map(|b| b.0)).any(is_furniture);
+    let candidates = &mut self.scratch.candidates;
+    candidates.clear();
+    for id in bounds.iter().map(|b| b.0).chain(hit.and_then(|h| h.form_id)) {
+        candidates.entry(id).or_insert_with(|| PickCandidate::resolve(sim, id));
+    }
+    let kind = |id: u32| candidates.get(&id).map_or(PickKind::Other, |candidate| candidate.kind);
+    let furniture_seen = candidates.values().any(|candidate| candidate.kind == PickKind::Furniture);
     // Beds among the boxes (FURN marker flags with Sleep, bit 31, furniture.md §1) may
     // yield to what lies in them (`pick::set_aside_enclosing`, #3323).
     // The containers among the boxes give way to what lies inside them (#3351), activators
     // to an item lying in their box (the note on a radio, #3937), nothing else
     // (`pick::choose_inside`).
-    let of_kind = |kind: fn(&BaseData) -> bool| -> std::collections::HashSet<u32> {
-        bounds.iter().map(|b| b.0).chain(hit.and_then(|h| h.form_id)).filter(|&id| sim.base_of(id).and_then(|b| sim.forms.get(b)).is_some_and(|f| kind(&f.data))).collect()
+    let yields = |outer: u32, inner: u32| {
+        kind(outer) == PickKind::Container || (kind(outer) == PickKind::Activator && kind(inner) == PickKind::Item)
     };
-    let containers = of_kind(|d| matches!(d, BaseData::Container(_)));
-    let activators = of_kind(|d| matches!(d, BaseData::Activator));
-    let items = of_kind(|d| matches!(d, BaseData::Item(_)));
-    let yields = |outer: u32, inner: u32| containers.contains(&outer) || (activators.contains(&outer) && items.contains(&inner));
     let beds: std::collections::HashSet<u32> = match script.as_deref().and_then(|s| s.rt.as_ref()) {
         Some(rt) if furniture_seen => {
-            let bed = |id: u32| sim.base_of(id).and_then(|b| rt.game.data.furniture.get(&b)).is_some_and(|f| f & fnv_game::package::furniture::SLEEP != 0);
+            let bed = |id: u32| candidates.get(&id).and_then(|candidate| candidate.base)
+                .and_then(|b| rt.game.data.furniture.get(&b)).is_some_and(|f| f & fnv_game::package::furniture::SLEEP != 0);
             bounds.iter().map(|b| b.0).filter(|&id| bed(id)).collect()
         }
         _ => Default::default(),
@@ -524,7 +574,7 @@ impl TargetPicker<'_,'_,'_>{
     };
     // A bed's box does not hide the suitcase lying in it (`pick::set_aside_enclosing`,
     // #3323), cut off at the raw first hit, not a door promoted from behind it.
-    let kept = pick::set_aside_enclosing(hit, &bounds, REACH, |id| beds.contains(&id), |id| describe_once(id).is_some());
+    let kept = pick::set_aside_enclosing(hit, bounds, REACH, |id| beds.contains(&id), |id| describe_once(id).is_some());
     // `NVF_PLAY_TEST_PICK_LOG`: what the pick was made from, logged with each new target.
     let note = pick_log().then(|| {
         let aside: Vec<String> = bounds.iter().filter(|b| !kept.iter().any(|k| k.0 == b.0)).map(|b| format!("0x{:08X}", b.0)).collect();
@@ -537,7 +587,7 @@ impl TargetPicker<'_,'_,'_>{
     // over the activator it lies on (#3937), among the boxes the bed rule kept. When only
     // rough actor boxes remain, prefer the actor whose posed body segments are nearest the
     // crosshair ray (#3664).
-    let kept: Vec<pick::BoxSpan> = bounds.iter().filter(|b| kept.iter().any(|k| k.0 == b.0)).copied().collect();
+    bounds.retain(|b| kept.iter().any(|k| k.0 == b.0));
     let rough_limit = hit.map_or(REACH, |h| (h.distance + pick::SURFACE_SLACK).min(REACH));
     let ray_origin = Vec3::from_array(eye);
     let ray_dir = Vec3::from_array(dir);
@@ -549,7 +599,7 @@ impl TargetPicker<'_,'_,'_>{
             .map(|s| pick::ray_segment_distance(ray_origin, ray_dir, rough_limit, Vec3::from_array(s.a), Vec3::from_array(s.b)))
             .reduce(f32::min)
     };
-    let picked = pick::choose_inside_with_body(hit, raw_hit, kept, REACH, yields, body_ray_distance, |id| describe_once(id).is_some());
+    let picked = pick::choose_inside_with_body(hit, raw_hit, bounds.iter().copied(), REACH, yields, body_ray_distance, |id| describe_once(id).is_some());
     // How far the sleeper's body is from the eye: its posed bones (`crate::hitvol::ActorParts`,
     // which follow the lying body), else its render boxes (rough: the bind pose).
     let body_distance = |actor: u32| {
@@ -788,6 +838,42 @@ pub fn water_label(name: &str, h2o: Option<f64>) -> String {
 /// How long E is held to act under the player's Hold to Activate tweak, seconds [design].
 pub const HOLD_ACTIVATE: f32 = 0.5;
 
+/// Seconds between two sips from a water source (#5896) [hypothesis: the original paces
+/// drinking, about one sip a second; observer check 5896-drinking-pace].
+pub const SIP_SECONDS: f32 = 1.0;
+
+/// The pace of drinking from water sources (#5896): a press drinks once, and no sooner
+/// than [`SIP_SECONDS`] after the last sip, so tapping faster drinks no faster; Activate
+/// held on the same water source drinks again every [`SIP_SECONDS`]. Before, every press
+/// was a whole drink (presses 0.09 s apart in a report) and holding did nothing.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct SipPace {
+    /// The water source of the last sip and when it was taken (seconds of `Time`).
+    last: Option<(u32, f32)>,
+}
+
+impl SipPace {
+    /// Whether the player drinks from `source` now: `pressed` Activate was pressed this
+    /// frame, `down` it is held; `now` in seconds. A sip taken is remembered.
+    pub fn sip(&mut self, source: u32, pressed: bool, down: bool, now: f32) -> bool {
+        let ready = self.last.is_none_or(|(_, at)| now - at >= SIP_SECONDS);
+        let held_on = down && self.last.is_some_and(|(id, _)| id == source);
+        let drink = ready && (pressed || held_on);
+        if drink {
+            self.last = Some((source, now));
+        }
+        drink
+    }
+
+    /// Activate let go or the crosshair off the water: a hold no longer goes on drinking.
+    pub fn release(&mut self) {
+        if let Some((_, at)) = self.last {
+            // Keeps the time, so a fresh press waits out the sip in progress.
+            self.last = Some((u32::MAX, at));
+        }
+    }
+}
+
 /// The kinds of target the player's Hold to Activate tweak asks E to be held on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct HoldKinds {
@@ -845,7 +931,7 @@ pub(crate) fn activate(
     script: Option<ResMut<crate::script::ScriptState>>,
     locks: Option<Res<crate::control::ControlLocks>>,
     stats: Option<ResMut<crate::control::LockStats>>,
-    (mut mines, mut disarm_rolls, mut hold, mut used): (Option<ResMut<crate::mines::Mines>>, Local<u64>, Local<Option<(u32, f32, bool)>>, Option<ResMut<Messages<crate::ItemUsed>>>),
+    (mut mines, mut disarm_rolls, mut hold, mut used, mut sips, (match_tables, match_extra, mut bottles)): (Option<ResMut<crate::mines::Mines>>, Local<u64>, Local<Option<(u32, f32, bool)>>, Option<ResMut<Messages<crate::ItemUsed>>>, Local<SipPace>, (Option<Res<crate::coop_tables::Tables>>, Option<Res<crate::extra_games::ExtraGames>>, Option<MessageWriter<crate::drink_world::BottleUsed>>)),
 ) {
     // A reference queued by a lock just opened, or by the perks' choice list answered
     // with the default action: activated as if E were pressed on it.
@@ -863,7 +949,7 @@ pub(crate) fn activate(
     let tapped = grab.as_mut().and_then(|g| g.released_tap(input.pressed(crate::bindings::Control::Activate)));
     let queued = queued.or(tapped);
     let hold_dt = time.as_ref().map_or(0.0, |t| t.delta_secs());
-    let fired = match (auto, time) {
+    let fired = match (auto, time.as_ref()) {
         // The aids' clock goes on while a menu holds the picture (`crate::pause`); a world
         // aid, it waits for the scripts with NVF_PLAY_AIDS_FROM_SCRIPTS (`WorldAidClock`).
         (Some(mut a), Some(t)) => {
@@ -895,6 +981,25 @@ pub(crate) fn activate(
         }
     } else {
         *hold = None;
+    }
+    // Drinking is paced, and goes on while Activate is held on the water ([`SipPace`],
+    // #5896). After the Hold to Activate tweak: its completed hold is the press.
+    match target.0.as_ref().filter(|t| t.action == Action::Drink && queued.is_none() && touched.is_none() && !fired) {
+        Some(t) => {
+            let down = input.pressed(crate::bindings::Control::Activate);
+            let now = time.as_ref().map_or(0.0, |t| t.elapsed_secs());
+            let pressed = pressed_now;
+            pressed_now = sips.sip(t.form_id, pressed, down && needs_hold.is_none(), now);
+            if pressed && !pressed_now {
+                debug!("activate 0x{:08X} {}: still drinking ({SIP_SECONDS} s a sip)", t.form_id, t.name);
+            } else if pressed_now && !pressed {
+                info!("activate 0x{:08X} {}: Activate held, the player drinks again", t.form_id, t.name);
+            }
+            if !down {
+                sips.release();
+            }
+        }
+        None => sips.release(),
     }
     // Quick Loot has Activate while its list shows (it takes); its Wait asks for the
     // full menu, activated here as Activate would (`crate::quick_loot`) [design,
@@ -976,13 +1081,13 @@ pub(crate) fn activate(
                     Ok(crate::script::ByHand::Refused) => {
                         info!("activate 0x{:08X} {}: destroyed or prevented, it cannot be activated", t.form_id, t.name);
                     }
-                    Ok(crate::script::ByHand::Talk) => {
+                    Ok(crate::script::ByHand::Talk(_)) => {
                         info!("activate 0x{:08X} {} ({}): a conversation started", t.form_id, t.name, t.action.label());
                     }
                     Ok(crate::script::ByHand::Greeted) => {
                         info!("activate 0x{:08X} {} ({}): it said its greeting, no conversation", t.form_id, t.name, t.action.label());
                     }
-                    Ok(crate::script::ByHand::Woken) => {
+                    Ok(crate::script::ByHand::Woken(_)) => {
                         info!("activate 0x{:08X} {} ({}): asleep, it wakes and gets up before talking", t.form_id, t.name, t.action.label());
                     }
                     Ok(crate::script::ByHand::Wheel) => {
@@ -1020,6 +1125,23 @@ pub(crate) fn activate(
         info!("activate 0x{:08X} {}: nothing to do (an inaccessible door)", t.form_id, t.name);
         return;
     }
+    // A darts board, a Five Finger Fillet knife or a pool table in a co-op session with the
+    // extra games on: the co-op match opens on the activation (`crate::minigames`,
+    // `crate::pool`), the mod's own script is left alone. Single player never gets here.
+    if crate::coop_tables::native_on(match_tables.as_deref(), match_extra.as_deref()) && crate::minigames::claims(&sim, t.form_id) {
+        sounds.write(crate::world_sounds::Activated { reference: t.form_id });
+        info!("activate 0x{:08X} {}: a co-op match table, played natively", t.form_id, t.name);
+        return;
+    }
+    // A drinking contest's bottle: the contest's stake page (`crate::drink_world`), never taken
+    // or drunk from.
+    if fnv_game::drink_table::bar_of_bottle(FormId(t.form_id)).is_some() {
+        info!("activate 0x{:08X} {}: a drinking contest's bottle", t.form_id, t.name);
+        if let Some(b) = bottles.as_mut() {
+            b.write(crate::drink_world::BottleUsed { bottle: t.form_id });
+        }
+        return;
+    }
     // The player's tweak: a Stimpak gets a knocked-out companion up [design: docs/design/tweaks.md].
     if t.action == Action::ReviveCompanion {
         let done = script.as_deref_mut().and_then(|s| s.rt.as_mut()).map(|rt| crate::script::with_world(rt, &mut sim, |rt| rt.game.revive(FormId(t.form_id))));
@@ -1036,6 +1158,15 @@ pub(crate) fn activate(
     // The player's tweak: a mine's disarm is a roll on the player's skill against the
     // mine's skill requirement, and a failed one may set it off [design: docs/design/tweaks.md].
     if t.action == Action::Disarm {
+        // A co-op guest's hand on a mine is an ask to the host, whose world holds it
+        // and sets it off or takes it away for every player (`crate::mines`, module notes).
+        if script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.coop_guest) {
+            if let Some(m) = mines.as_mut() {
+                info!("activate 0x{:08X} {}: the disarm is asked of the host", t.form_id, t.name);
+                m.disarm_out.push(FormId(t.form_id));
+            }
+            return;
+        }
         let item = sim.base_of(t.form_id).and_then(|b| sim.forms.get(b)).and_then(|b| match b.data {
             BaseData::Projectile { item, .. } => item,
             _ => None,
@@ -1053,7 +1184,7 @@ pub(crate) fn activate(
                 if roll() < explode {
                     info!("activate 0x{:08X} {}: the disarm fails and sets it off ({disarm:.0} % to disarm, {explode:.0} % to go off; tweak)", t.form_id, t.name);
                     if let Some(m) = mines.as_mut() {
-                        m.set_off.push(FormId(t.form_id));
+                        m.set_off.push((FormId(t.form_id), FormId::PLAYER_REF));
                     }
                 } else {
                     info!("activate 0x{:08X} {}: the disarm fails ({disarm:.0} % to disarm; tweak)", t.form_id, t.name);
@@ -1071,7 +1202,7 @@ pub(crate) fn activate(
     // conversation; no OnActivate block, perks' choices, companion wheel or waking.
     if let Some(bars) = t.through {
         match crate::script::talk_by_hand(script.map(|s| s.into_inner()), &mut sim, t.form_id) {
-            Ok(crate::script::ByHand::Talk) => info!("activate 0x{:08X} {} (Talk through 0x{bars:08X}): a conversation started", t.form_id, t.name),
+            Ok(crate::script::ByHand::Talk(_)) => info!("activate 0x{:08X} {} (Talk through 0x{bars:08X}): a conversation started", t.form_id, t.name),
             Ok(crate::script::ByHand::Greeted) => info!("activate 0x{:08X} {} (Talk through 0x{bars:08X}): it said its greeting, no conversation", t.form_id, t.name),
             Ok(_) => info!("activate 0x{:08X} {} (Talk through 0x{bars:08X}): no conversation", t.form_id, t.name),
             Err(e) => {
@@ -1095,12 +1226,12 @@ pub(crate) fn activate(
             info!("activate 0x{:08X} {} ({}): its script's OnActivate ran", t.form_id, t.name, t.action.label());
             return;
         }
-        Ok(crate::script::ByHand::Talk) => {
+        Ok(crate::script::ByHand::Talk(_)) => {
             // The dialogue screen opens (`crate::dialogue`).
             info!("activate 0x{:08X} {} ({}): a conversation started", t.form_id, t.name, t.action.label());
             return;
         }
-        Ok(crate::script::ByHand::Woken) => {
+        Ok(crate::script::ByHand::Woken(_)) => {
             info!("activate 0x{:08X} {} ({}): asleep, it wakes and gets up before talking", t.form_id, t.name, t.action.label());
             return;
         }
@@ -1113,7 +1244,7 @@ pub(crate) fn activate(
             return;
         }
         Ok(crate::script::ByHand::Refused) => {
-            info!("activate 0x{:08X} {}: destroyed, it cannot be activated", t.form_id, t.name);
+            info!("activate 0x{:08X} {}: default action refused", t.form_id, t.name);
             return;
         }
         Ok(crate::script::ByHand::Greeted) => {
@@ -1133,12 +1264,12 @@ pub(crate) fn activate(
     if let (true, Outcome::PickedUp { item, .. }) = (quick, &a.outcome) {
         let armour = sim.forms.item(*item).is_some_and(|i| i.kind == ItemKind::Armor && i.armor_dt.is_some_and(|dt| dt > 0.0));
         if !armour {
-            let allowed = match script.and_then(|s| s.rt.as_mut()).filter(|rt| rt.game.has_pre_activate_inventory_handlers()) {
+            let allowed = match script.as_deref_mut().and_then(|s| s.rt.as_mut()).filter(|rt| rt.game.has_pre_activate_inventory_handlers()) {
                 Some(rt) => crate::script::with_world(rt, &mut sim, |rt| rt.game.pre_activate_inventory_item(FormId::PLAYER_REF, *item, 0, true)),
                 None => true,
             };
             if allowed {
-                let r = crate::hotkeys::use_slot(&mut sim.world, Some(crate::hotkeys::Slot { item: item.0, mods: 0 }));
+                let r = crate::hotkeys::use_live_slot(&mut sim, script, Some(crate::hotkeys::Slot { item: item.0, mods: 0 }));
                 if let crate::hotkeys::Used::UsedUp(u) = r {
                     if let Some(m) = used.as_mut() {
                         m.write(crate::ItemUsed { item: u.0, limb: None });
@@ -1175,7 +1306,10 @@ pub(crate) fn activate(
         return;
     }
     let name_of = |id: FormId| sim.name(id).map_or_else(|| id.to_string(), str::to_string);
-    let effects = outcome::effects(&a, t.form_id, &t.name, play.index, name_of);
+    let mut effects = outcome::effects(&a, t.form_id, &t.name, play.index, name_of);
+    if t.action == Action::Drink {
+        outcome::drank(&mut effects);
+    }
     let travels = effects.iter().any(|e| matches!(e, Effect::Travel { .. }));
     if matches!(a.outcome, Outcome::Teleported { .. }) && !travels {
         if let (Some((cell, pos, rot)), Ok(p)) = (before, sim.world.get(FormId::PLAYER_REF)) {
@@ -1185,7 +1319,14 @@ pub(crate) fn activate(
     for e in effects {
         match e {
             Effect::RefChanged(form_id) => {
-                changed.write(RefChanged::new(form_id));
+                let change = match &a.outcome {
+                    Outcome::PickedUp { item, count, .. } if form_id == t.form_id => RefChanged {
+                        transfer: Some((*item, *count)),
+                        ..RefChanged::picked_up(form_id, FormId::PLAYER_REF.0)
+                    },
+                    _ => RefChanged::new(form_id),
+                };
+                changed.write(change);
             }
             Effect::Travel { world, interior, feet, heading_deg } => {
                 let to = match (interior, world) {
@@ -1221,7 +1362,7 @@ type AllVisuals<'w, 's> = Query<'w, 's, (&'static RefVisual, &'static mut Visibi
 /// hidden actor has no hit volume (`crate::hitvol`) and its corpse leaves the physics world
 /// (nvforever `ragdoll.rs`): "cull its 3D, and remove its Havok data" [documented: GECK
 /// wiki SetCriticalStage].
-pub(crate) fn drawn(sim: &SimState, script: Option<&crate::script::ScriptState>, id: u32) -> bool {
+pub fn drawn(sim: &SimState, script: Option<&crate::script::ScriptState>, id: u32) -> bool {
     sim.present(id) && !script.and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.culled(FormId(id)))
 }
 

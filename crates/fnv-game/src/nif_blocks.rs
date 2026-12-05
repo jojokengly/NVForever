@@ -190,6 +190,17 @@ pub struct SceneMirror {
     /// one a script took out of it; a model drawn anew gets the node again, told by its
     /// new identity or, without one, by a tree that showed the node and then lacked it.
     inserted: HashMap<(FormId, ModelView, String), (Option<u64>, RuntimeNodeState)>,
+    /// The nodes of model files AttachModel attaches, as the engine read them from the
+    /// files (by [`model_key`]): roots without a parent, the rest by index in the list.
+    /// With them AttachModel shows the model's nodes in the mirror at once, as the
+    /// original has them for the script's next statement [observed: radical!'s
+    /// RadicalIdleEnter reads `SkateTestBoardHand_SKH` right after attaching it and stops
+    /// when it is missing, #5922].
+    model_nodes: HashMap<String, Vec<SceneNode>>,
+    /// Model files AttachModel needs and the engine has not read yet: the load order's
+    /// literal ones ([`attach_model_literals`]) from the start, others from their first
+    /// attachment on.
+    wanted_models: HashSet<String>,
 }
 
 /// A runtime node in one drawn model ([`SceneMirror::inserted`]).
@@ -246,6 +257,53 @@ impl SceneMirror {
     /// function ([`SceneMirror::tells_created_trees`]).
     pub fn for_load_order(nif_scripts: bool) -> Self {
         SceneMirror { nif_scripts, ..Default::default() }
+    }
+
+    /// A model file AttachModel will attach (under meshes; a `*suffix*` in front is
+    /// dropped): read by the engine ([`SceneMirror::wanted_models`]) unless known.
+    pub fn want_model(&mut self, model: &str) {
+        if let Some((_, path)) = attach_spec(model) {
+            if !self.model_nodes.contains_key(&path) {
+                self.wanted_models.insert(path);
+            }
+        }
+    }
+
+    /// The model files to read for AttachModel (lower case, under meshes, backslashes).
+    pub fn wanted_models(&self) -> Vec<String> {
+        self.wanted_models.iter().cloned().collect()
+    }
+
+    /// The nodes the engine read from a model file ([`SceneMirror::wanted_models`]); an
+    /// empty list for a file it could not read.
+    pub fn set_model_nodes(&mut self, model: &str, nodes: Vec<SceneNode>) {
+        let key = model_key(model);
+        self.wanted_models.remove(&key);
+        self.model_nodes.insert(key, nodes);
+    }
+
+    /// AttachModel's model shown in `r`'s `view` tree at once under `target`: its nodes
+    /// named with the suffix as the engine names them (`name` + suffix), unless a node of
+    /// its root's name is there already. False when the model's nodes are not known yet
+    /// (asked for then) or the tree or the target is not.
+    pub(crate) fn attach_nodes_now(&mut self, r: FormId, view: ModelView, target: &str, what: &str) -> bool {
+        let Some((suffix, path)) = attach_spec(what) else { return false };
+        let Some(nodes) = self.model_nodes.get(&path).cloned() else {
+            self.wanted_models.insert(path);
+            return false;
+        };
+        let view = self.resolve_view(r, view);
+        let Some(t) = self.trees.get_mut(&(r, view)) else { return false };
+        let Some(at) = find(t, target) else { return false };
+        let root = nodes.iter().find(|n| n.parent.is_none()).map(|n| format!("{}{suffix}", n.name));
+        if root.as_deref().is_none_or(|n| find(t, n).is_some()) {
+            return root.is_some();
+        }
+        let base = t.len();
+        for n in nodes {
+            t.push(SceneNode { name: format!("{}{suffix}", n.name), parent: Some(n.parent.map_or(at, |p| base + p)), ..n });
+        }
+        true
     }
 
     /// Whether the engine should tell the player's tree and those of the references
@@ -316,6 +374,15 @@ impl SceneMirror {
         let view = self.resolve_view(r, view);
         self.set_tree_for(r, view, nodes);
         self.identified.insert((r, view), Some(model));
+    }
+
+    /// Refresh a published model in place only while its entity identity still matches.
+    pub fn identified_tree_mut(&mut self, r: FormId, view: ModelView, model: u64) -> Option<&mut [SceneNode]> {
+        let key = (r, self.resolve_view(r, view));
+        if self.identified.get(&key) != Some(&Some(model)) {
+            return None;
+        }
+        self.trees.get_mut(&key).map(Vec::as_mut_slice)
     }
 
     /// A shape's alpha (`alpha`) or stencil property value for the session's reads and
@@ -446,7 +513,8 @@ impl SceneMirror {
             let Some(t) = self.trees.get_mut(&(r, view)) else { continue };
             let Some(i) = find(t, target) else { continue };
             any = true;
-            if find(t, name).is_some() || self.inserted.get(&key).is_some_and(|&(m, state)| m == model && state != RuntimeNodeState::Shown) {
+            let state = self.inserted.get(&key).filter(|&&(m, _)| m == model).map(|&(_, state)| state);
+            if find(t, name).is_some() || state == Some(RuntimeNodeState::Taken) {
                 continue;
             }
             let node = SceneNode { name: name.to_string(), parent: if as_parent { t[i].parent } else { Some(i) }, translation: [0.0; 3], rotation: [0.0; 3], scale: 1.0, flags: 0, material: None, info: None };
@@ -454,6 +522,14 @@ impl SceneMirror {
             if as_parent {
                 let new = t.len() - 1;
                 t[i].parent = Some(new);
+            }
+            // Still on its way to the engine (a tree it told before drawing the node
+            // replaced the mirror's): shown again here at once, not asked for twice, so
+            // the node reads in every frame after InsertNode [observed: radical!'s
+            // RadicalLiveHeading reads `SkateTestLift` the frame after inserting it and
+            // stops when it is missing, #5922].
+            if state == Some(RuntimeNodeState::Waiting) {
+                continue;
             }
             self.inserted.insert(key, (model, RuntimeNodeState::Waiting));
             self.queue_for(view, SceneEdit::Insert { r, target: target.to_string(), name: name.to_string(), as_parent });
@@ -667,6 +743,99 @@ fn lay_prop(n: &mut SceneNode, alpha: bool, item: usize, v: f32) -> bool {
 
 /// The node of that name: exactly, else without regard to case [observed:
 /// "bip01 head|…" still inserted; ModelHasBlock is exact].
+/// A model file's key: lower case, backslashes, under meshes (`meshes\` dropped).
+fn model_key(model: &str) -> String {
+    let p = model.replace('/', "\\").to_ascii_lowercase();
+    p.strip_prefix("meshes\\").map(str::to_string).unwrap_or(p)
+}
+
+/// AttachModel's `[*suffix*]path`: the suffix and the [`model_key`] of a `.nif` path.
+fn attach_spec(what: &str) -> Option<(String, String)> {
+    let (suffix, path) = match what.strip_prefix('*') {
+        Some(rest) => rest.split_once('*')?,
+        None => ("", what),
+    };
+    let path = model_key(path);
+    path.ends_with(".nif").then(|| (suffix.to_string(), path))
+}
+
+/// The model files a program attaches by a literal argument (AttachModel's
+/// `"node|[*suffix*]model"`), for the engine to read before the first call
+/// ([`SceneMirror::want_model`]).
+pub fn attach_model_literals(table: &fnv_script::FunctionTable, p: &fnv_script::Program, out: &mut Vec<String>) {
+    use fnv_script::ir::{FuncId, XExpr};
+    fn x(table: &fnv_script::FunctionTable, e: &XExpr, out: &mut Vec<String>) {
+        match e {
+            XExpr::Call { call } => {
+                let name = match &call.func {
+                    FuncId::Opcode(op) => table.ext_name(*op).map(str::to_string).or_else(|| table.get(*op).map(|f| f.name.clone())),
+                    FuncId::Name(n) => Some(n.clone()),
+                };
+                if name.is_some_and(|n| n.eq_ignore_ascii_case("attachmodel")) {
+                    if let Some(XExpr::Str { s }) = call.args.get(2) {
+                        if let Some((_, model)) = s.split_once('|') {
+                            out.push(model.to_string());
+                        }
+                    }
+                }
+                if let Some(o) = call.on.as_deref() {
+                    x(table, o, out);
+                }
+                for a in &call.args {
+                    x(table, a, out);
+                }
+            }
+            XExpr::Unary { e, .. } | XExpr::Member { l: e, .. } => x(table, e, out),
+            XExpr::Binary { l, r, .. } => {
+                x(table, l, out);
+                x(table, r, out);
+            }
+            XExpr::Assign { target, value, .. } => {
+                x(table, target, out);
+                x(table, value, out);
+            }
+            XExpr::Lambda { body, value, .. } => {
+                stmts(table, body, out);
+                if let Some(v) = value.as_deref() {
+                    x(table, v, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn stmts(table: &fnv_script::FunctionTable, body: &[fnv_script::Stmt], out: &mut Vec<String>) {
+        use fnv_script::Stmt;
+        for s in body {
+            match s {
+                Stmt::Let { expr } | Stmt::Eval { expr } => x(table, expr, out),
+                Stmt::While { cond, body } => {
+                    x(table, cond, out);
+                    stmts(table, body, out);
+                }
+                Stmt::ForEach { body, .. } => stmts(table, body, out),
+                Stmt::If { arms, otherwise } => {
+                    for a in arms {
+                        for t in &a.cond.0 {
+                            if let fnv_script::Token::X { e } = t {
+                                x(table, e, out);
+                            }
+                        }
+                        stmts(table, &a.body, out);
+                    }
+                    if let Some(o) = otherwise.as_deref() {
+                        stmts(table, o, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    for b in &p.blocks {
+        stmts(table, &b.body, out);
+    }
+    stmts(table, &p.top, out);
+}
+
 fn find(t: &[SceneNode], name: &str) -> Option<usize> {
     t.iter().position(|n| n.name == name).or_else(|| t.iter().position(|n| n.name.eq_ignore_ascii_case(name)))
 }
@@ -906,6 +1075,9 @@ pub const NIF_BLOCK_FUNCTIONS: &[&str] = &[
     "getstencilpropertyvalue",
     "setstencilpropertyvalue",
     "setswitchnodeindex",
+    // radical!'s own commands that read the board's nodes (`crate::radical_cmds`).
+    "skatetestcontactpoint",
+    "skatetestresolveboardcontact",
 ];
 
 /// Whether `name` (any case) is one of [`NIF_BLOCK_FUNCTIONS`].
@@ -933,7 +1105,9 @@ impl<'t> NifCallFinder<'t> {
     }
 
     fn opcode(&self, op: u16) -> bool {
-        self.opcodes.contains(&op)
+        // An extender opcode, as units read from their compiled bytes call them
+        // (`fnv_script::decode_ext`), by the name the opcode table gives it.
+        self.opcodes.contains(&op) || self.table.ext_name(op).is_some_and(is_nif_block_function)
     }
 
     fn name(&self, name: &str) -> bool {
@@ -1227,6 +1401,7 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
                 for player_view in [ModelView::ThirdPerson, ModelView::FirstPerson] {
                     if g.scene.tree_for(target_ref, player_view).is_some_and(|t| find(t, target).is_some()) {
                         g.scene.queue_for(player_view, SceneEdit::Attach { r: target_ref, target: target.to_string(), model: what.to_string() });
+                        g.scene.attach_nodes_now(target_ref, player_view, target, what);
                         any = true;
                     }
                 }
@@ -1237,6 +1412,7 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
                 return Some(Ok(zero));
             }
             g.scene.queue_for(view, SceneEdit::Attach { r: target_ref, target: target.to_string(), model: what.to_string() });
+            g.scene.attach_nodes_now(target_ref, view, target, what);
             XVal::Num(1.0)
         }
         // ---- JIP batch 9 (docs/spec-notes/jip-ui-9.md §3)

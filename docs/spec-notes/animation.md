@@ -105,6 +105,14 @@ list; §5).
 - Siblings (same parent) chain through `previous`: in 357 of 364 sibling groups the links
   form exactly one chain from a first sibling (previous null or outside the group)
   through all of them. `Idles::children` returns siblings in that chain order.
+  Where a group under a parent has several chain starts, the starts of a later plugin
+  (by their FormID's load-order byte) come first, each followed by its chain, then the
+  rest by FormID [hypothesis, #5796: an add-on's group added beside a master's chain,
+  such as The Pitt's DLCPittFurnitureMarkers beside WallLean under Sitting, narrows the
+  master's conditions and is reachable only before it]. Roots stay by FormID: an
+  add-on's own root is a tree for its own creatures (Mothership Zeta's
+  AliensFurnitureIdles asks only GetSitting or GetSleeping and names the aliens' clips),
+  so the master's trees go first.
 - Conditions sit on both levels: 331 of 363 inner nodes and 830 of 1,379 leaves have some.
 - 452 roots name a `.kf` and have no children; 244 of their Editor IDs start with `Loose`.
 
@@ -354,6 +362,16 @@ over the cycle (no rotation); the distance over the cycle divided by its length:
 | `sneakmtleft.kf` | 1.267 | 99.7 | 78.7 |
 | `sneakmtbackward.kf` / `sneakmtfastbackward.kf` | 1.733 / 0.933 | 83.5 / 100.6 | 48.2 / 107.8 |
 | `swimmtforward.kf` | 1.600 | 180.0 | 112.5 |
+
+The other weapon walking clips' speeds [observed: `fnvtool actor locomotion` on
+`meshes\characters\_male`, 2026-11-30, #5027]: `1hmbackward.kf` and `h2hbackward.kf` 87.4
+(1.133 s); `2hlforward.kf` 81.2 (1.267 s) and `2hlbackward.kf` 87.2 (1.133 s), as the `1hp`
+ones; `2hhbackward.kf` 82.3 (1.200 s); `1hpright.kf` 82.6 and `h2hright.kf` 82.8 (1.200 s).
+`2hr` and `2ha` have no walking-back clip, and `2hm` and `1gt` no walking clips at all
+(§9.1). Each weapon's `fastbackward.kf` is listed twice, at 0.733 s (317.6) and at 0.800 s
+(321.9); which one the game plays is not known. Its `fastforward.kf` runs at 353.8 (`2hr`
+364.0). `nvf-play` takes the walking-back ratios for its speeds with a weapon out
+(physics.md §6.3).
 
 The weapons' own clips stride about alike [observed: `kf_layer_survey` with `KF_ROOT=1` on
 `Fallout - Meshes.bsa`, 2026-11-29, #4941]: every forward walk 98–103 units a cycle and every
@@ -1097,7 +1115,8 @@ Sources: `fnvtool nif stats` over every mesh archive of the base game and the ad
   `1gtequip.kf` too). The interpolator lists links, each a name and two NiQuatTransforms,
   and refers to an NiFloatData [documented: nif.xml, schemas/nif/anim.json]. In the
   first-person `1hmidle.kf` [observed: fnvtool nif decode, Fallout - Meshes.bsa]: 36
-  links `##ripperTooth01`–`36` (nodes of `weaponshandmeleeipper.nif`), each link's
+  links `##ripperTooth01`–`36` (nodes of `weaponshandmelee
+ipper.nif`), each link's
   second transform the first of the link two on (tooth 01's second is tooth 03's first),
   and the float 0 → 1, linear, over the Idle's 0.333 s, which loops (cycle type 0).
   NVForever moves each link from its first transform to its second as the float goes

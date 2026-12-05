@@ -93,7 +93,7 @@ struct NifSurface {
     @if(!NIF_SURFACE_BLEND) env_cube: u32,     // 54
     @if(!NIF_SURFACE_BLEND) env_sampler: u32,  // 55
     @if(!NIF_SURFACE_BLEND) env_mask: u32,     // 56
-    @if(NIF_SURFACE_BLEND) palette: array<u32, 400>, // 54-453
+    @if(NIF_SURFACE_BLEND && !NVF_SHARED_TERRAIN_SURFACE) palette: array<u32, 400>, // 54-453
 }
 @if(BINDLESS) @group(constants::MATERIAL_BIND_GROUP) @binding(100) var<storage> nif_indices: array<NifSurfaceIndices>;
 @if(BINDLESS) @group(constants::MATERIAL_BIND_GROUP) @binding(101) var<storage> nif_surfaces: array<NifSurface>;
@@ -192,10 +192,23 @@ struct NifSurface {
     up: f32,
 }
 
+@if(MESH_TERRAIN_BLEND && NVF_SHARED_TERRAIN_SURFACE && !BINDLESS) @group(4) @binding(0) var<uniform> shared_terrain_origin: vec4<f32>;
+@if(MESH_TERRAIN_BLEND && NVF_SHARED_TERRAIN_SURFACE && BINDLESS) @group(4) @binding(0) var<storage, read> shared_terrain_origin: vec4<f32>;
+@if(MESH_TERRAIN_BLEND && NVF_SHARED_TERRAIN_SURFACE) @group(4) @binding(1) var shared_terrain_colour: texture_2d<f32>;
+@if(MESH_TERRAIN_BLEND && NVF_SHARED_TERRAIN_SURFACE) @group(4) @binding(2) var shared_terrain_height: texture_2d<f32>;
+@if(MESH_TERRAIN_BLEND && NVF_SHARED_TERRAIN_SURFACE && BINDLESS) @group(4) @binding(3) var shared_detail_images: binding_array<texture_2d<f32>>;
+@if(MESH_TERRAIN_BLEND && NVF_SHARED_TERRAIN_SURFACE && BINDLESS) @group(4) @binding(4) var shared_detail_samplers: binding_array<sampler>;
+
+@if(MESH_TERRAIN_BLEND) fn terrain_origin(instance_index: u32) -> vec4<f32> {
+    @if(NVF_SHARED_TERRAIN_SURFACE) return shared_terrain_origin;
+    @if(!NVF_SHARED_TERRAIN_SURFACE) return nif_surface(instance_index).mesh_terrain_origin;
+}
+
 // [design] Encoded coefficients preserve their f32 bits without requiring filterable R32F.
 @if(MESH_TERRAIN_BLEND) fn terrain_height_bits(instance_index: u32, p: vec2<i32>) -> u32 {
-    @if(BINDLESS) let v = textureLoad(bindless_textures_2d[nif_indices[material_slot(instance_index)].facegen_offset], p, 0);
-    @if(!BINDLESS) let v = textureLoad(mesh_terrain_height, p, 0);
+    @if(NVF_SHARED_TERRAIN_SURFACE) let v = textureLoad(shared_terrain_height, p, 0);
+    @if(!NVF_SHARED_TERRAIN_SURFACE && BINDLESS) let v = textureLoad(bindless_textures_2d[nif_indices[material_slot(instance_index)].facegen_offset], p, 0);
+    @if(!NVF_SHARED_TERRAIN_SURFACE && !BINDLESS) let v = textureLoad(mesh_terrain_height, p, 0);
     let b = vec4<u32>(round(v * 255.0));
     return b.x | (b.y << 8u) | (b.z << 16u) | (b.w << 24u);
 }
@@ -206,8 +219,9 @@ struct NifSurface {
 // [design] Round 10b: one texel of a level of the colour atlas (the read's bilinear taps,
 // weighted by the caller: no implicit derivatives inside the lookup's branches).
 @if(MESH_TERRAIN_BLEND) fn terrain_colour_load(instance_index: u32, p: vec2<i32>, level: i32) -> vec3<f32> {
-    @if(BINDLESS) return textureLoad(bindless_textures_2d[nif_indices[material_slot(instance_index)].holes_texture], p, level).rgb;
-    @if(!BINDLESS) return textureLoad(mesh_terrain_colour, p, level).rgb;
+    @if(NVF_SHARED_TERRAIN_SURFACE) return textureLoad(shared_terrain_colour, p, level).rgb;
+    @if(!NVF_SHARED_TERRAIN_SURFACE && BINDLESS) return textureLoad(bindless_textures_2d[nif_indices[material_slot(instance_index)].holes_texture], p, level).rgb;
+    @if(!NVF_SHARED_TERRAIN_SURFACE && !BINDLESS) return textureLoad(mesh_terrain_colour, p, level).rgb;
 }
 
 // [design] Round 10a: this publication supplies the quadrant's layer detail (texel 2 of the
@@ -281,10 +295,13 @@ struct NifSurface {
 // (its slab's slots), with explicit gradients (mip selection as an implicit read would
 // make it, without derivatives in this divergent branch).
 @if(MESH_TERRAIN_BLEND && BINDLESS) fn detail_sample(instance_index: u32, image: u32, palette_sampler: u32, uv: vec2<f32>, ddx: vec2<f32>, ddy: vec2<f32>) -> vec4<f32> {
-    let slot = material_slot(instance_index);
-    let image_slot = nif_indices[slot].palette[image & 0xffffu];
-    let sampler_slot = nif_indices[slot].palette[PALETTE_IMAGES + (palette_sampler & 0xffffu)];
-    return textureSampleGrad(bindless_textures_2d[image_slot], bindless_samplers_filtering[sampler_slot], uv, ddx, ddy);
+    @if(NVF_SHARED_TERRAIN_SURFACE) return textureSampleGrad(shared_detail_images[image & 0xffffu], shared_detail_samplers[palette_sampler & 0xffffu], uv, ddx, ddy);
+    @if(!NVF_SHARED_TERRAIN_SURFACE) {
+        let slot = material_slot(instance_index);
+        let image_slot = nif_indices[slot].palette[image & 0xffffu];
+        let sampler_slot = nif_indices[slot].palette[PALETTE_IMAGES + (palette_sampler & 0xffffu)];
+        return textureSampleGrad(bindless_textures_2d[image_slot], bindless_samplers_filtering[sampler_slot], uv, ddx, ddy);
+    }
 }
 
 @if(MESH_TERRAIN_BLEND && BINDLESS) struct TerrainDetail {
@@ -298,15 +315,12 @@ struct NifSurface {
 // `terrain_bindless_diffuse`, with the bindless table indexed here, where it is read
 // (through this material's palette row, as `detail_sample`).
 @if(MESH_TERRAIN_BLEND && BINDLESS) fn detail_sample_taps(instance_index: u32, image: u32, palette_sampler: u32, taps: TerrainTaps, fp: TerrainFootprint) -> vec4<f32> {
-    let slot = material_slot(instance_index);
-    let image_slot = nif_indices[slot].palette[image & 0xffffu];
-    let sampler_slot = nif_indices[slot].palette[PALETTE_IMAGES + (palette_sampler & 0xffffu)];
     var ts = taps;
     var sum = vec4(0.0);
     for (var j = 0u; j < ts.count; j += 1u) {
         let tap = ts.taps[j];
         if tap.weight > 0.0 {
-            sum += tap.weight * textureSampleGrad(bindless_textures_2d[image_slot], bindless_samplers_filtering[sampler_slot], tap.uv, tap.rotation * fp.dx, tap.rotation * fp.dy);
+            sum += tap.weight * detail_sample(instance_index, image, palette_sampler, tap.uv, tap.rotation * fp.dx, tap.rotation * fp.dy);
         }
     }
     return sum;
@@ -317,9 +331,6 @@ struct NifSurface {
 // turned back, blended, unit length), in the frame `tbn` (terrain_sampling.wesl
 // `terrain_world_normal`; the landscape is never seen from behind).
 @if(MESH_TERRAIN_BLEND && BINDLESS) fn detail_normal_taps(instance_index: u32, image: u32, palette_sampler: u32, decode: u32, tbn: mat3x3<f32>, taps: TerrainTaps, fp: TerrainFootprint) -> vec3<f32> {
-    let slot = material_slot(instance_index);
-    let image_slot = nif_indices[slot].palette[image & 0xffffu];
-    let sampler_slot = nif_indices[slot].palette[PALETTE_IMAGES + (palette_sampler & 0xffffu)];
     let two_component = (decode & FLAG_TWO_COMPONENT) != 0u;
     let flip_y = (decode & FLAG_FLIP_Y) != 0u;
     var ts = taps;
@@ -327,7 +338,7 @@ struct NifSurface {
     for (var j = 0u; j < ts.count; j += 1u) {
         let tap = ts.taps[j];
         if tap.weight > 0.0 {
-            let encoded = textureSampleGrad(bindless_textures_2d[image_slot], bindless_samplers_filtering[sampler_slot], tap.uv, tap.rotation * fp.dx, tap.rotation * fp.dy).rgb;
+            let encoded = detail_sample(instance_index, image, palette_sampler, tap.uv, tap.rotation * fp.dx, tap.rotation * fp.dy).rgb;
             sum += tap.weight * terrain_normal_tap(encoded, two_component, flip_y, tap.rotation);
         }
     }
@@ -341,21 +352,26 @@ struct NifSurface {
 // scaled by the texture's size, plus the view's mip bias), read with the palette sampler at
 // that explicit level.
 @if(MESH_TERRAIN_BLEND && BINDLESS) fn detail_height_reference(instance_index: u32, image: u32, palette_sampler: u32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, bias: f32, local: bool) -> vec3<f32> {
-    let slot = material_slot(instance_index);
-    let image_slot = nif_indices[slot].palette[image & 0xffffu];
-    let sampler_slot = nif_indices[slot].palette[PALETTE_IMAGES + (palette_sampler & 0xffffu)];
-    let last_mip = f32(textureNumLevels(bindless_textures_2d[image_slot]) - 1u);
+    @if(NVF_SHARED_TERRAIN_SURFACE) let image_slot = image & 0xffffu;
+    @if(NVF_SHARED_TERRAIN_SURFACE) let sampler_slot = palette_sampler & 0xffffu;
+    @if(!NVF_SHARED_TERRAIN_SURFACE) let slot = material_slot(instance_index);
+    @if(!NVF_SHARED_TERRAIN_SURFACE) let image_slot = nif_indices[slot].palette[image & 0xffffu];
+    @if(!NVF_SHARED_TERRAIN_SURFACE) let sampler_slot = nif_indices[slot].palette[PALETTE_IMAGES + (palette_sampler & 0xffffu)];
+    @if(NVF_SHARED_TERRAIN_SURFACE) let last_mip = f32(textureNumLevels(shared_detail_images[image_slot]) - 1u);
+    @if(!NVF_SHARED_TERRAIN_SURFACE) let last_mip = f32(textureNumLevels(bindless_textures_2d[image_slot]) - 1u);
     var lod = last_mip;
     var coord = vec2(0.5);
     if local {
-        let fsize = vec2<f32>(textureDimensions(bindless_textures_2d[image_slot], 0));
+        @if(NVF_SHARED_TERRAIN_SURFACE) let fsize = vec2<f32>(textureDimensions(shared_detail_images[image_slot], 0));
+        @if(!NVF_SHARED_TERRAIN_SURFACE) let fsize = vec2<f32>(textureDimensions(bindless_textures_2d[image_slot], 0));
         let gx = dx * fsize;
         let gy = dy * fsize;
         let current_lod = 0.5 * log2(max(max(dot(gx, gx), dot(gy, gy)), 1e-12)) + bias;
         lod = min(last_mip, max(4.0, current_lod + 2.0));
         coord = uv;
     }
-    return textureSampleLevel(bindless_textures_2d[image_slot], bindless_samplers_filtering[sampler_slot], coord, lod).rgb;
+    @if(NVF_SHARED_TERRAIN_SURFACE) return textureSampleLevel(shared_detail_images[image_slot], shared_detail_samplers[sampler_slot], coord, lod).rgb;
+    @if(!NVF_SHARED_TERRAIN_SURFACE) return textureSampleLevel(bindless_textures_2d[image_slot], bindless_samplers_filtering[sampler_slot], coord, lod).rgb;
 }
 
 // [design] Round 10a: the near landscape's surface inputs at the fragment's game xy,
@@ -597,8 +613,9 @@ struct NifSurface {
 // [design] Colour texels per cell side: the bound atlas is three cells wide
 // (terrain_surface.rs, 512, 1024 or 2048 per cell).
 @if(MESH_TERRAIN_BLEND) fn terrain_resolution(instance_index: u32) -> i32 {
-    @if(BINDLESS) let size = textureDimensions(bindless_textures_2d[nif_indices[material_slot(instance_index)].holes_texture], 0);
-    @if(!BINDLESS) let size = textureDimensions(mesh_terrain_colour, 0);
+    @if(NVF_SHARED_TERRAIN_SURFACE) let size = textureDimensions(shared_terrain_colour, 0);
+    @if(!NVF_SHARED_TERRAIN_SURFACE && BINDLESS) let size = textureDimensions(bindless_textures_2d[nif_indices[material_slot(instance_index)].holes_texture], 0);
+    @if(!NVF_SHARED_TERRAIN_SURFACE && !BINDLESS) let size = textureDimensions(mesh_terrain_colour, 0);
     return i32(size.x) / 3;
 }
 
@@ -606,7 +623,7 @@ struct NifSurface {
 // height/quadrant validity is immutable; every lookup intersects it with live coverage.
 @if(MESH_TERRAIN_BLEND) fn terrain_covered(instance_index: u32, slot: vec2<i32>) -> bool {
     if any(slot < vec2(0)) || any(slot >= vec2(3)) { return false; }
-    let coverage = u32(nif_surface(instance_index).mesh_terrain_origin.z);
+    let coverage = u32(terrain_origin(instance_index).z);
     return (coverage & (1u << u32(slot.y * 3 + slot.x))) != 0u;
 }
 
@@ -838,12 +855,25 @@ struct NifSurface {
 // the layers serve. `status` is LOOKUP_SUCCESS when either serves it. #2661 review: the
 // contact weight is faded by the face's steepness (`mesh_terrain_steepness` of
 // `inputs.up`), for every contact shape and so in the weight view too.
+@if(MESH_TERRAIN_BLEND) struct NifSurfaceTerrain {
+    mesh_terrain: vec4<f32>,
+    mesh_terrain_widths: vec4<f32>,
+}
+
+@if(MESH_TERRAIN_BLEND) fn nif_surface_terrain(instance_index: u32) -> NifSurfaceTerrain {
+    @if(BINDLESS) {
+        let idx = nif_indices[material_slot(instance_index)].surface;
+        return NifSurfaceTerrain(nif_surfaces[idx].mesh_terrain, nif_surfaces[idx].mesh_terrain_widths);
+    }
+    @if(!BINDLESS) return NifSurfaceTerrain(nif_surface_values.mesh_terrain, nif_surface_values.mesh_terrain_widths);
+}
+
 @if(MESH_TERRAIN_BLEND) fn mesh_terrain_lookup(instance_index: u32, world: vec3<f32>, mesh_normal: vec3<f32>, inputs: MeshTerrainInputs) -> MeshTerrainLookup {
-    let s = nif_surface(instance_index);
+    let s = nif_surface_terrain(instance_index);
     var r = MeshTerrainLookup(LOOKUP_OUT_OF_RANGE, 0.0, vec3(0.0), vec3(0.0, 0.0, 1.0), vec3(0.0, 1.0, 0.0), 0.0, vec3(0.0), vec3(0.0, 1.0, 0.0));
     let game = vec3(world.x, -world.z, world.y);
     let cell = vec2<i32>(floor(game.xy / CELL_SIZE));
-    let slot = cell - vec2<i32>(s.mesh_terrain_origin.xy);
+    let slot = cell - vec2<i32>(terrain_origin(instance_index).xy);
     if any(slot < vec2(0)) || any(slot >= vec2(3)) { return r; }
     let local = game.xy / SPACING - vec2<f32>(cell) * f32(GRID);
     let square = min(vec2<i32>(floor(local)), vec2(GRID - 1));
@@ -908,7 +938,7 @@ struct NifSurface {
     var levels = TerrainColourLevels(0, 0, 0.0);
     if colour_quadrant && !detail_alone {
         resolution = terrain_resolution(instance_index);
-        let atlas = (game.xy / CELL_SIZE - s.mesh_terrain_origin.xy) / 3.0;
+        let atlas = (game.xy / CELL_SIZE - terrain_origin(instance_index).xy) / 3.0;
         uv = vec2(atlas.x, 1.0 - atlas.y);
         levels = terrain_colour_levels(resolution, terrain_colour_lod(resolution, inputs));
         colour_valid = terrain_colour_footprint(instance_index, slot, uv, resolution, levels);
@@ -1003,6 +1033,22 @@ fn standard_material(instance_index: u32) -> StandardMaterial {
     @if(!BINDLESS) return pbr_bindings::material;
 }
 
+// Narrow field loads avoiding 320-byte StandardMaterial struct copies on bindless SSBO paths.
+fn standard_material_uv_transform(instance_index: u32) -> mat3x3<f32> {
+    @if(BINDLESS) return material_array[material_indices[material_slot(instance_index)].material].uv_transform;
+    @if(!BINDLESS) return pbr_bindings::material.uv_transform;
+}
+
+fn standard_material_base_color_a(instance_index: u32) -> f32 {
+    @if(BINDLESS) return material_array[material_indices[material_slot(instance_index)].material].base_color.a;
+    @if(!BINDLESS) return pbr_bindings::material.base_color.a;
+}
+
+fn standard_material_emissive(instance_index: u32) -> vec4<f32> {
+    @if(BINDLESS) return material_array[material_indices[material_slot(instance_index)].material].emissive;
+    @if(!BINDLESS) return pbr_bindings::material.emissive;
+}
+
 // The holes texture's alpha at `uv` (0-1).
 fn holes_alpha(instance_index: u32, uv: vec2<f32>) -> f32 {
     @if(BINDLESS) let i = nif_indices[material_slot(instance_index)];
@@ -1025,6 +1071,13 @@ fn holes_alpha(instance_index: u32, uv: vec2<f32>) -> f32 {
     @if(BINDLESS) let i = nif_indices[material_slot(instance_index)];
     @if(BINDLESS) return textureSampleLevel(bindless_textures_2d[i.env_mask], bindless_samplers_filtering[i.env_sampler], uv, 0.0).r;
     @if(!BINDLESS) return textureSampleLevel(env_mask, env_sampler, uv, 0.0).r;
+}
+
+// The environment mask's red channel sampled at `uv` with explicit derivatives (safe in non-uniform branches).
+@if(!NIF_SURFACE_BLEND) fn env_mask_texel_grad(instance_index: u32, uv: vec2<f32>, ddx: vec2<f32>, ddy: vec2<f32>) -> f32 {
+    @if(BINDLESS) let i = nif_indices[material_slot(instance_index)];
+    @if(BINDLESS) return textureSampleGrad(bindless_textures_2d[i.env_mask], bindless_samplers_filtering[i.env_sampler], uv, ddx, ddy).r;
+    @if(!BINDLESS) return textureSampleGrad(env_mask, env_sampler, uv, ddx, ddy).r;
 }
 
 // The environment mask's alpha at `uv`, at its top level: in a debug switch's variant
@@ -1097,4 +1150,11 @@ fn normal_map_texel(instance_index: u32, uv: vec2<f32>) -> vec4<f32> {
     @if(BINDLESS) let i = material_indices[material_slot(instance_index)];
     @if(BINDLESS) return textureSample(bindless_textures_2d[i.normal_map_texture], bindless_samplers_filtering[i.normal_map_sampler], uv);
     @if(!BINDLESS) return textureSample(pbr_bindings::normal_map_texture, pbr_bindings::normal_map_sampler, uv);
+}
+
+// The normal map sampled at `uv` with explicit derivatives (safe in non-uniform branches).
+fn normal_map_texel_grad(instance_index: u32, uv: vec2<f32>, ddx: vec2<f32>, ddy: vec2<f32>) -> vec4<f32> {
+    @if(BINDLESS) let i = material_indices[material_slot(instance_index)];
+    @if(BINDLESS) return textureSampleGrad(bindless_textures_2d[i.normal_map_texture], bindless_samplers_filtering[i.normal_map_sampler], uv, ddx, ddy);
+    @if(!BINDLESS) return textureSampleGrad(pbr_bindings::normal_map_texture, pbr_bindings::normal_map_sampler, uv, ddx, ddy);
 }

@@ -662,7 +662,7 @@ pub struct Agent {
     pub activity: Activity,
     /// The package the actor was last seen with.
     pub(crate) package: Option<FormId>,
-    pub(crate) goal: Option<Goal>,
+    pub goal: Option<Goal>,
     /// Index of the patrol point being walked to.
     pub(crate) route_at: usize,
     pub(crate) trip_started: f64,
@@ -719,6 +719,12 @@ pub struct Agent {
     /// where the player was when the way was planned, and from when it may be planned
     /// again.
     pub(crate) walk_up: Option<(Place, f64)>,
+    /// The seat it was last sent to over its package (`fnv_game::game::RefExtra::seat_override`):
+    /// a change begins its package again ([`Ai::step`]).
+    pub(crate) seat: Option<FormId>,
+    /// Let go of that seat: it stays where getting up leaves it until this `Game::time`
+    /// ([`SEAT_LINGER`]), then walks on its package.
+    pub(crate) linger: Option<f64>,
     /// An ordinary walk's drawn-weapon share ([`drawn_walk_share`]) as last applied and
     /// the walker speed it gave: set where a package's walk is planned at the walk, kept
     /// up by [`Ai::repace_walk`] and by [`Ai::set_speeds`] (new speeds on the way, the
@@ -737,6 +743,21 @@ pub struct Agent {
     /// Its package's Continue During Combat flag held it at its last update in a combat
     /// state (`crate::alert`): a change is logged.
     pub(crate) held: bool,
+}
+
+/// How long an actor let go of the seat it was sent to (the arm-wrestling opponent,
+/// `fnv_game::armwrestle_table`) stays where it stands up before its package walks it off,
+/// seconds of `Game::time` [design: its getting-off clip (about 3.3 s) and its reaction to
+/// the match play where it stood up; walked off at once, the beaten idle played as it
+/// strode past the cheering winner].
+pub const SEAT_LINGER: f64 = 9.0;
+
+/// A quiet low-process or arrival update differs from an hour passed in Wait.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StepMode {
+    Live,
+    Quiet,
+    Wait,
 }
 
 #[derive(Default)]
@@ -1461,7 +1482,7 @@ impl Ai {
             own_turning(&mut walker, s);
         }
         walker.pace = self.paces.get(&actor).copied().unwrap_or(1.0);
-        self.agents.insert(actor, Agent { walker, activity: Activity::None, package: None, goal: None, route_at: 0, trip_started: 0.0, trip_from: 0.0, waiting_at: None, using: None, held_seat: None, sandbox: None, wait_until: None, talk: None, pushed_at: None, chat: None, search: None, no_way_to: None, face_to: None, following: None, rooted: false, fixed: false, asked_door: None, weapon_order: None, errand: None, backing: None, walk_up: None, walk_pace: None, restarts: 0, calm_at: None, held: false });
+        self.agents.insert(actor, Agent { walker, activity: Activity::None, package: None, goal: None, route_at: 0, trip_started: 0.0, trip_from: 0.0, waiting_at: None, using: None, held_seat: None, sandbox: None, wait_until: None, talk: None, pushed_at: None, chat: None, search: None, no_way_to: None, face_to: None, following: None, rooted: false, fixed: false, asked_door: None, weapon_order: None, errand: None, backing: None, walk_up: None, walk_pace: None, restarts: 0, calm_at: None, held: false, seat: None, linger: None });
         Ok(())
     }
 
@@ -1811,8 +1832,9 @@ impl Ai {
     /// and walk for `seconds`, `step` seconds at a time, on the navmesh, doors that open
     /// in place passed as if open; it ends early when nobody is on its way. Meanwhile
     /// nobody starts talking (a Dialogue package waits for the game to go on), a
-    /// sandboxing actor does not choose something new and a patrol does not leave the
-    /// point it waits at: those go by [`Game::time`], which stands still in a menu.
+    /// patrol does not leave the point it waits at. Casual sandbox activities and patrol
+    /// pauses run on [`Game::time`], which stands still in a menu; scheduled sleep and
+    /// meals follow the advanced calendar.
     /// Returns how many actors walked. [engineering choice: nothing read says what the
     /// original's actors do while the player waits.]
     pub fn pass_time(&mut self, game: &mut Game, nav: &NavGraph, seconds: f32, step: f32) -> usize {
@@ -1843,8 +1865,8 @@ impl Ai {
         walked.len()
     }
 
-    /// One update: `quiet` is [`Ai::pass_time`]'s (no talking, no new sandbox behaviour,
-    /// no patrol leaving its point, nobody going back after a push).
+    /// One update: `quiet` is [`Ai::pass_time`]'s (only scheduled sandbox transitions,
+    /// no talking, no patrol leaving its point, nobody going back after a push).
     /// Actors out of the high process ([`crate::process`]) are left out of an update that
     /// is not quiet ([`Ai::update_moved`] gives them their own, now and then), and those
     /// not updated there at all out of every update.
@@ -1861,15 +1883,16 @@ impl Ai {
             game.walk_up_arrived(a);
         }
         let actors: Vec<FormId> = self.agents.keys().copied().filter(|a| self.low.get(a).is_none_or(|owed| quiet && owed.is_some())).collect();
+        let mode = if quiet { StepMode::Wait } else { StepMode::Live };
         for actor in actors {
-            self.step_actor(game, nav, actor, dt, open, quiet);
+            self.step_actor(game, nav, actor, dt, open, mode);
         }
     }
 
     /// One update of one actor (see [`Ai::step`]); the game is told what it does now
     /// ([`Ai::publish_phase`]).
-    pub(crate) fn step_actor(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId, dt: f32, open: &mut dyn Mover, quiet: bool) {
-        self.step_actor_inner(game, nav, actor, dt, open, quiet);
+    pub(crate) fn step_actor(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId, dt: f32, open: &mut dyn Mover, mode: StepMode) {
+        self.step_actor_inner(game, nav, actor, dt, open, mode);
         // A walk ended or set aside: the door it was coming up to is behind it too
         // ([`Ai::ask_door`]).
         if let Some(a) = self.agents.get_mut(&actor).filter(|a| a.activity != Activity::Travelling) {
@@ -1900,7 +1923,8 @@ impl Ai {
         }
     }
 
-    fn step_actor_inner(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId, dt: f32, open: &mut dyn Mover, quiet: bool) {
+    fn step_actor_inner(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId, dt: f32, open: &mut dyn Mover, mode: StepMode) {
+        let quiet = mode != StepMode::Live;
         // SetActorsAI 0: no package choice, no steering and no turning until it is
         // switched on again, but a walk in progress goes on straight ahead ([`Ai::coast`]).
         // An unconscious actor does nothing [hypothesis]. A restrained one stays in place
@@ -1929,7 +1953,18 @@ impl Ai {
             self.coast(game, actor, dt, open);
             return;
         }
-        let restrained = game.extra.get(&actor).is_some_and(|e| e.restrained);
+        let mut restrained = game.extra.get(&actor).is_some_and(|e| e.restrained);
+        // Let go of the seat it was sent to: held where it stood up a while ([`SEAT_LINGER`]),
+        // as if restrained (here only: not for detection or a fight).
+        let let_go = game.extra.get(&actor).is_some_and(|e| e.seat_override.is_none()) && self.agents[&actor].seat.is_some();
+        if let_go {
+            self.agents.get_mut(&actor).expect("listed").linger = Some(game.time + SEAT_LINGER);
+        }
+        match self.agents[&actor].linger {
+            Some(t) if game.time < t => restrained = true,
+            Some(_) => self.agents.get_mut(&actor).expect("listed").linger = None,
+            None => {}
+        }
         // Released: its package begins again, now with the walk to its place. Not a
         // Dialogue package that has already started its conversation in place: it would
         // greet a second time (the line that releases the actor is said in that
@@ -1969,6 +2004,15 @@ impl Ai {
             }
         } else if self.woken.remove(&actor) {
             self.agents.get_mut(&actor).expect("listed").package = None;
+        }
+        // Sent to a seat over its package, or let go of one (the arm-wrestling opponent,
+        // `fnv_game::armwrestle_table`): its package begins again, the goal and the
+        // furniture now the seat's (`goal::resolve`, `Ai::settle`) [design].
+        let seat = game.extra.get(&actor).and_then(|e| e.seat_override);
+        if self.agents[&actor].seat != seat {
+            let a = self.agents.get_mut(&actor).expect("listed");
+            a.seat = seat;
+            a.package = None;
         }
         // ResetAI or reevaluation of an invalidated errand (`Game::take_ai_reset`):
         // the package is taken up afresh even when the
@@ -2073,12 +2117,18 @@ impl Ai {
             // Its walk is over: the next one is owned only if planned as a package's.
             self.agents.get_mut(&actor).expect("listed").walk_pace = None;
         }
+        if mode == StepMode::Wait && self.agents[&actor].sandbox.as_ref().and_then(|s| s.pending.as_ref()).is_some_and(|choice| choice.missed_schedule(game)) {
+            self.interrupt_sandbox(game, actor);
+        }
         match self.agents[&actor].activity {
             Activity::Travelling => {
                 if !quiet && !alerted && !ordered {
                     self.repace_walk(game, actor);
                 }
                 self.walk(game, nav, actor, dt, open)
+            }
+            Activity::There if mode == StepMode::Wait && !chatting && self.awake(game, actor) && !game.woken(actor) => {
+                self.sandbox_step_in(game, nav, actor, true);
             }
             Activity::There if !quiet && !chatting && !alerted && !ordered => {
                 if let Some(h) = self.agents[&actor].face_to {
@@ -2128,20 +2178,28 @@ impl Ai {
     /// to the player where the original's stays still [observed: playtest 2026-11-04,
     /// issue #1543]).
     pub fn update_held(&mut self, game: &mut Game, dt: f32) {
-        let Some(actor) = game.dialogue.as_ref().map(|c| c.actor) else { return };
-        let Some(a) = self.agents.get(&actor) else { return };
+        let _ = self.turn_held(game, Some(dt));
+    }
+
+    /// Face the player in one update when the picture is frozen in dialogue.
+    /// Return the speaker whose new heading the renderer should use immediately.
+    pub fn update_held_instant(&mut self, game: &mut Game) -> Option<FormId> {
+        self.turn_held(game, None)
+    }
+
+    fn turn_held(&mut self, game: &mut Game, dt: Option<f32>) -> Option<FormId> {
+        let actor = game.dialogue.as_ref()?.actor;
+        let a = self.agents.get(&actor)?;
         if a.using.is_some() || a.rooted || game.extra.get(&actor).is_some_and(|e| e.dead) {
-            return;
+            return None;
         }
         if let (Some(Goal::Talk(talk)), Some(Talking::Speaking)) = (&a.goal, a.talk) {
             if talk.no_headtracking {
-                return;
+                return None;
             }
         }
-        let space = a.walker.space;
-        if let Some(t) = goal::place_of_ref(game, FormId::PLAYER_REF).filter(|t| t.space == space) {
-            self.face(game, actor, t, dt);
-        }
+        let target = goal::place_of_ref(game, FormId::PLAYER_REF).filter(|t| t.space == a.walker.space)?;
+        self.turn_to(game, actor, target, dt).then_some(actor)
     }
 
     /// One update of a Dialogue package [documented: GECK wiki, Dialogue Package,
@@ -2720,15 +2778,25 @@ impl Ai {
     /// heading. One that never turns ([`Ai::fix_heading`]) keeps its heading, whoever
     /// asks: its conversation, a line it says to someone, a fight.
     pub(crate) fn face(&mut self, game: &mut Game, actor: FormId, to: Place, dt: f32) {
+        self.turn_to(game, actor, to, Some(dt));
+    }
+
+    fn turn_to(&mut self, game: &mut Game, actor: FormId, to: Place, dt: Option<f32>) -> bool {
         let a = self.agents.get_mut(&actor).expect("listed");
         if a.fixed || !usable_bearing(a.walker.feet, to.pos) {
-            return;
+            return false;
         }
         let d = [to.pos[0] - a.walker.feet[0], to.pos[1] - a.walker.feet[1]];
-        a.walker.face(heading_of(d), dt);
+        let heading = heading_of(d);
+        if let Some(dt) = dt {
+            a.walker.face(heading, dt);
+        } else {
+            a.walker.heading = heading;
+        }
         let (feet, heading) = (Place { space: a.walker.space, pos: a.walker.feet }, a.walker.heading);
         let cell = goal::cell_of_place(game.world.placed, &feet);
         let _ = game.set_actor_place(actor, cell, feet.pos, heading);
+        true
     }
 
     /// Whether `actor` is where the game is loaded: in one of the cells around the
@@ -2796,13 +2864,20 @@ impl Ai {
         let Some(package) = a.package else { return };
         let Some(def) = game.package_def(&package) else { return };
         let at = Place { space: a.walker.space, pos: a.walker.feet };
+        // A seat it was sent to is the furniture, whatever the package is.
+        if let Some(seat) = a.seat {
+            if self.taken.get(&seat).is_none_or(|u| *u == actor) {
+                self.set_using(game, actor, Some(seat));
+            }
+            return;
+        }
         // A guard wanders round its location's place; "near current location" and the
         // other places without one, round where it settled [design, #2027].
         let guard = guard_wander_radius(def).map(|radius| (if let Some(Goal::Near { place, .. }) = &a.goal { *place } else { at }, radius));
         let mut sandbox = None;
         if matches!(def.ty, PackageType::Sandbox | PackageType::Wander) {
             sandbox = Some(Sandbox::start(game, actor, package, def, a.goal.as_ref().unwrap_or(&Goal::Here), at));
-        } else if let Some(f) = goal::package_furniture(game, &self.taken, actor, def, at, &mut self.furniture) {
+        } else if let Some(f) = goal::package_furniture_at_goal(game, &self.taken, actor, def, at, a.goal.as_ref(), &mut self.furniture) {
             self.set_using(game, actor, Some(f));
         } else if let Some((centre, radius)) = guard {
             sandbox = Some(Sandbox::guard(game, actor, package, def, centre, radius));
@@ -2977,9 +3052,13 @@ impl Ai {
 
     /// A sandboxing actor whose behaviour is over chooses the next one and sets off.
     pub(crate) fn sandbox_step(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId) {
+        self.sandbox_step_in(game, nav, actor, false);
+    }
+
+    fn sandbox_step_in(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId, waiting: bool) {
         let a = self.agents.get_mut(&actor).expect("listed");
         let Some(sb) = a.sandbox.as_mut() else { return };
-        if sb.pending.is_some() || !sb.due(game) {
+        if sb.pending.is_some() {
             return;
         }
         let at = Place { space: a.walker.space, pos: a.walker.feet };
@@ -2989,7 +3068,12 @@ impl Ai {
         } else {
             self.taken.iter().chain(self.markers.iter()).map(|(o, u)| (*o, *u)).collect()
         };
-        let choice = sb.next(game, nav, &held, actor, at, &mut self.furniture);
+        let choice = if waiting {
+            sb.during_wait(game, nav, &held, actor, at, &mut self.furniture)
+        } else {
+            sb.due(game).then(|| sb.next(game, nav, &held, actor, at, &mut self.furniture))
+        };
+        let Some(choice) = choice else { return };
         // A guard's small area reaches its spots closer than the usual arrival distance.
         let reach = sb.reach();
         // Up from what it was on, unless it stays on the same thing; the furniture it

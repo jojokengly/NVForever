@@ -561,6 +561,9 @@ struct BakeJob {
 pub struct SurfaceCache {
     pub generation: u64,
     signature: Option<Request>,
+    /// Coalesces progressive cell arrivals while an existing publication or in-flight bake
+    /// covers the current origin: `(latest_request, first_arrival_secs, last_arrival_secs)`.
+    pending_arrival: Option<(Request, f64, f64)>,
     context: Option<(u32, bool, u32, usize)>,
     selected_centre: Option<(i32, i32)>,
     captured_inputs: HashMap<Entity, u64>,
@@ -596,6 +599,9 @@ pub struct SurfaceCache {
     /// Round 10a review: frames in a row the front's materials have not settled.
     unsettled_frames: u32,
 }
+
+/// [design] Opt-in budget for newly baked cells at each publication.
+const MAX_BAKE_CELLS: usize = 2;
 /// [design] Round 10a review: the longest the replacement guard waits for the front's
 /// materials to settle (frames in a row) before it starts the replacement anyway. Far
 /// above every settlement a working publication needs, including the 120-frame
@@ -617,7 +623,7 @@ impl SurfaceCache {
         if self.context.is_none() { publication.coverage } else { retained_mask(publication, &self.current) }
     }
     pub fn with_resolution(resolution: u32) -> Self {
-        Self { generation: 0, signature: None, context: None, selected_centre: None, captured_inputs: default(), stitched_dirty: default(), epoch: 0, revision: 0, current: vec![], image_revisions: default(), removed_images: default(), awaited_images: default(), image_events: default(), retirement: 0, job: None, ready: None, submitted: default(), published: None, resolution, rejected: false, detail: false, layout: HeightLayout::STORED, unsettled_frames: 0 }
+        Self { generation: 0, signature: None, pending_arrival: None, context: None, selected_centre: None, captured_inputs: default(), stitched_dirty: default(), epoch: 0, revision: 0, current: vec![], image_revisions: default(), removed_images: default(), awaited_images: default(), image_events: default(), retirement: 0, job: None, ready: None, submitted: default(), published: None, resolution, rejected: false, detail: false, layout: HeightLayout::STORED, unsettled_frames: 0 }
     }
 
     /// [design] Select independently of the immutable front, including while a job waits.
@@ -692,6 +698,7 @@ impl SurfaceCache {
         self.current.clear();
         self.retirement = 3;
         self.signature = None;
+        self.pending_arrival = None;
         self.ready = None;
         self.published = None;
         self.unsettled_frames = 0;
@@ -1143,8 +1150,11 @@ impl Plugin for SurfaceBakePlugin {
         bevy::asset::embedded_asset!(app, "terrain_capture.wesl");
         app.add_plugins(MaterialPlugin::<SurfaceCaptureMaterial>::gated(self.gate.clone()));
         if let Some(render) = app.get_sub_app_mut(RenderApp) {
-            let (extract, closed) = (self.gate.clone(), self.gate.clone());
+            let (extract, prepare, closed) = (self.gate.clone(), self.gate.clone(), self.gate.clone());
             render.add_systems(ExtractSchedule, extract_bake_views.run_if(move || extract.is_open()))
+                .init_resource::<SharedTerrainInput>()
+                .init_resource::<SharedTerrainGpu>()
+                .add_systems(Render, prepare_shared_terrain_surface.run_if(move || prepare.is_open()).in_set(RenderSystems::Prepare))
                 .add_systems(Render, install_bake_receipts.run_if(first_bake_view).in_set(RenderSystems::Prepare))
                 .add_systems(Render, uninstall_bake_receipts
                     .run_if(move |installed: Option<Res<BakeReceiptsInstalled>>| installed.is_some() && !closed.is_open())
@@ -1186,8 +1196,14 @@ fn first_bake_view(views: Query<(), With<BakeView>>, installed: Option<Res<BakeR
 /// Both phases' receipts, once (before the bake's passes are recorded; `DrawFunctions`
 /// prepares each function when its phase renders), and round 10b's mip pipeline.
 fn install_bake_receipts(world: &mut World) {
-    set_draw_material::<Opaque3d, (bevy::pbr::DrawMaterial, BakeReceipt)>(world);
-    set_draw_material::<Transparent3d, (bevy::pbr::DrawMaterial, BakeReceipt)>(world);
+    if shared_surface_supported(world.resource::<bevy::render::renderer::RenderDevice>()) {
+        set_draw_material::<Opaque3d, (SharedDrawMaterial, BakeReceipt)>(world);
+        set_draw_material::<Transparent3d, (SharedDrawMaterial, BakeReceipt)>(world);
+        set_draw_material::<bevy::core_pipeline::core_3d::AlphaMask3d, SharedDrawMaterial>(world);
+    } else {
+        set_draw_material::<Opaque3d, (bevy::pbr::DrawMaterial, BakeReceipt)>(world);
+        set_draw_material::<Transparent3d, (bevy::pbr::DrawMaterial, BakeReceipt)>(world);
+    }
     let mips = MipPipeline::new(world.resource::<bevy::render::renderer::RenderDevice>().wgpu_device());
     world.insert_resource(mips);
     world.insert_resource(BakeReceiptsInstalled);
@@ -1200,6 +1216,9 @@ fn install_bake_receipts(world: &mut World) {
 fn uninstall_bake_receipts(world: &mut World) {
     set_draw_material::<Opaque3d, bevy::pbr::DrawMaterial>(world);
     set_draw_material::<Transparent3d, bevy::pbr::DrawMaterial>(world);
+    set_draw_material::<bevy::core_pipeline::core_3d::AlphaMask3d, bevy::pbr::DrawMaterial>(world);
+    world.resource_mut::<SharedTerrainGpu>().surface = None;
+    world.resource_mut::<SharedTerrainInput>().clear();
     world.remove_resource::<MipPipeline>();
     world.remove_resource::<BakeReceiptsInstalled>();
 }
@@ -1218,6 +1237,205 @@ where
     let id = functions.id::<bevy::pbr::DrawMaterial>();
     functions.draw_functions[id.0 as usize] = Box::new(command);
 }
+
+pub(crate) fn shared_surface_supported(device: &bevy::render::renderer::RenderDevice) -> bool {
+    nvf_assets::nif_surface_blend::shared_terrain_surface_supported(device)
+}
+
+#[derive(Resource, Default)]
+pub(crate) struct SharedTerrainInput {
+    surface: Option<PublishedSurface>,
+    previous: Option<(u64, u32)>,
+}
+
+impl SharedTerrainInput {
+    pub(crate) fn update(&mut self, surface: Option<&PublishedSurface>, previous: Option<(u64, u32)>) {
+        let descriptor = |p: &PublishedSurface| (p.revision, p.colour.id(), p.height.id(), p.coverage);
+        if self.surface.as_ref().map(descriptor) != surface.map(descriptor) {
+            self.surface = surface.cloned();
+        }
+        self.previous = previous;
+    }
+
+    fn clear(&mut self) {
+        self.surface = None;
+        self.previous = None;
+    }
+}
+
+struct BoundTerrainSurface {
+    revision: u64,
+    colour: AssetId<Image>,
+    height: AssetId<Image>,
+    origin: (i32, i32),
+    coverage: u32,
+    uniform: bevy::render::render_resource::Buffer,
+    bind_group: bevy::render::render_resource::BindGroup,
+}
+
+const PIPELINE_FLAG_CACHE_LEN: usize = 2048;
+
+#[derive(Resource)]
+struct SharedTerrainGpu {
+    surface: Option<BoundTerrainSurface>,
+    // Indexed by `CachedRenderPipelineId::id()`: 0 = unknown, 1 = false, 2 = true.
+    pipeline_flags: Box<[std::sync::atomic::AtomicU8; PIPELINE_FLAG_CACHE_LEN]>,
+}
+
+impl Default for SharedTerrainGpu {
+    fn default() -> Self {
+        Self {
+            surface: None,
+            pipeline_flags: std::iter::repeat_with(|| std::sync::atomic::AtomicU8::new(0))
+                .take(PIPELINE_FLAG_CACHE_LEN)
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+                .try_into()
+                .unwrap_or_else(|_| unreachable!()),
+        }
+    }
+}
+
+fn terrain_origin_bytes(origin: (i32, i32), coverage: u32) -> [u8; 16] {
+    let words = [origin.0 as f32, origin.1 as f32, coverage as f32, 0.0];
+    let mut bytes = [0; 16];
+    for (slot, word) in bytes.chunks_exact_mut(4).zip(words) {
+        slot.copy_from_slice(&word.to_le_bytes());
+    }
+    bytes
+}
+
+fn prepare_shared_terrain_surface(
+    input: Res<SharedTerrainInput>,
+    images: Res<bevy::render::render_asset::RenderAssets<bevy::render::texture::GpuImage>>,
+    device: Res<bevy::render::renderer::RenderDevice>,
+    queue: Res<bevy::render::renderer::RenderQueue>,
+    pipelines: Res<bevy::render::render_resource::PipelineCache>,
+    readiness: Res<crate::mesh_terrain_blend::BlendReadiness>,
+    mut gpu: ResMut<SharedTerrainGpu>,
+) {
+    use bevy::render::render_resource::*;
+    use nvf_assets::nif_surface_blend::{NifBlendMaterial, shared_terrain_layout};
+
+    let same = |current: &BoundTerrainSurface, desired: &PublishedSurface| {
+        current.revision == desired.revision && current.colour == desired.colour.id() && current.height == desired.height.id()
+    };
+    if let Some(desired) = input.surface.as_ref().filter(|desired| {
+        gpu.surface.as_ref().is_none_or(|current| !same(current, desired))
+    }) {
+        let bindless = bevy::render::material_bind_groups::material_uses_bindless_resources::<NifBlendMaterial>(&device);
+        let prepare = || {
+            let colour = images.get(&desired.colour)?;
+            let height = images.get(&desired.height)?;
+            let uniform = device.create_buffer_with_data(&BufferInitDescriptor {
+                label: Some("shared terrain origin"),
+                contents: &terrain_origin_bytes(desired.origin, desired.coverage),
+                usage: BufferUsages::COPY_DST | if bindless { BufferUsages::STORAGE } else { BufferUsages::UNIFORM },
+            });
+            let mut entries = vec![
+                BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
+                BindGroupEntry { binding: 1, resource: BindingResource::TextureView(&colour.texture_view) },
+                BindGroupEntry { binding: 2, resource: BindingResource::TextureView(&height.texture_view) },
+            ];
+            let texture_views;
+            let samplers;
+            if bindless {
+                let partial = device
+                    .features()
+                    .contains(bevy::render::settings::WgpuFeatures::PARTIALLY_BOUND_BINDING_ARRAY);
+                let image_count = if partial {
+                    desired.palette.images.len().clamp(1, PALETTE_IMAGES)
+                } else {
+                    PALETTE_IMAGES
+                };
+                let sampler_count = if partial {
+                    desired.palette.samplers.len().clamp(1, PALETTE_SAMPLERS)
+                } else {
+                    PALETTE_SAMPLERS
+                };
+                texture_views = (0..image_count).map(|i| match desired.palette.images.get(i).and_then(Option::as_ref) {
+                    Some(handle) => Some(&*images.get(handle)?.texture_view),
+                    None => Some(&*colour.texture_view),
+                }).collect::<Option<Vec<_>>>()?;
+                samplers = (0..sampler_count).map(|i| match desired.palette.samplers.get(i).and_then(Option::as_ref) {
+                    Some(handle) => Some(&*images.get(handle)?.sampler),
+                    None => Some(&*colour.sampler),
+                }).collect::<Option<Vec<_>>>()?;
+                entries.extend([
+                    BindGroupEntry { binding: 3, resource: BindingResource::TextureViewArray(&texture_views) },
+                    BindGroupEntry { binding: 4, resource: BindingResource::SamplerArray(&samplers) },
+                ]);
+            }
+            let layout = pipelines.get_bind_group_layout(&shared_terrain_layout(bindless));
+            let bind_group = device.create_bind_group("shared terrain surface", &layout, &entries);
+            Some(BoundTerrainSurface {
+                revision: desired.revision, colour: desired.colour.id(), height: desired.height.id(),
+                origin: desired.origin, coverage: desired.coverage, uniform, bind_group,
+            })
+        };
+        if let Some(next) = prepare() {
+            readiness.acknowledge_surface(next.revision);
+            gpu.surface = Some(next);
+        }
+    }
+    if let Some(current) = &mut gpu.surface {
+        let coverage = input.surface.as_ref().filter(|desired| same(current, desired)).map(|desired| desired.coverage)
+            .or_else(|| input.previous.filter(|(revision, _)| *revision == current.revision).map(|(_, coverage)| coverage))
+            .unwrap_or(0);
+        if current.coverage != coverage {
+            current.coverage = coverage;
+            queue.write_buffer(&current.uniform, 0, &terrain_origin_bytes(current.origin, coverage));
+        }
+    }
+}
+
+struct SetSharedTerrainSurface;
+impl<P: CachedRenderPipelinePhaseItem> RenderCommand<P> for SetSharedTerrainSurface {
+    type Param = (bevy::ecs::system::lifetimeless::SRes<bevy::render::render_resource::PipelineCache>, bevy::ecs::system::lifetimeless::SRes<SharedTerrainGpu>);
+    type ViewQuery = ();
+    type ItemQuery = ();
+
+    fn render<'w>(
+        item: &P, _: (), _: Option<()>, (pipelines, terrain): bevy::ecs::system::SystemParamItem<'w, '_, Self::Param>,
+        pass: &mut TrackedRenderPass<'w>,
+    ) -> RenderCommandResult {
+        use nvf_assets::nif_surface_blend::SHARED_TERRAIN_GROUP;
+        use std::sync::atomic::Ordering;
+        let pipeline_id = item.cached_pipeline();
+        let idx = pipeline_id.id();
+        let gpu = terrain.into_inner();
+        let needs_shared = match gpu.pipeline_flags.get(idx).map(|f| f.load(Ordering::Relaxed)) {
+            Some(2) => true,
+            Some(1) => false,
+            slot => {
+                let descriptor = pipelines.get_render_pipeline_descriptor(pipeline_id);
+                let matched = descriptor
+                    .layout
+                    .get(SHARED_TERRAIN_GROUP)
+                    .is_some_and(|layout| layout.label == "nvf_shared_terrain_surface");
+                if slot.is_some() {
+                    gpu.pipeline_flags[idx].store(if matched { 2 } else { 1 }, Ordering::Relaxed);
+                }
+                matched
+            }
+        };
+        if needs_shared {
+            let Some(surface) = &gpu.surface else { return RenderCommandResult::Skip };
+            pass.set_bind_group(SHARED_TERRAIN_GROUP, &surface.bind_group, &[]);
+        }
+        RenderCommandResult::Success
+    }
+}
+
+type SharedDrawMaterial = (
+    bevy::render::render_phase::SetItemPipeline,
+    bevy::pbr::SetMeshViewBindGroup<0>,
+    bevy::pbr::SetMeshViewBindingArrayBindGroup<1>,
+    bevy::pbr::SetMeshBindGroup<2>,
+    bevy::pbr::SetMaterialBindGroup<3>,
+    SetSharedTerrainSurface,
+    bevy::pbr::DrawMesh,
+);
 
 /// The GPU time span's name (Tracy's GPU zone and the `--log-frame-times` list, graphics.rs).
 pub const BAKE_SPAN: &str = "nvf_mesh_terrain_bake";
@@ -1391,6 +1609,7 @@ fn assemble_atlas(
         }
         if let Some(filter) = filter { filter.record(device.wgpu_device(), &mut encoder, &destination.texture, &plan.baked, plan.resolution); }
         queue.submit([encoder.finish()]);
+        crate::rtgi_volume::outside_frame_gpu();
         view.complete.store(true, Ordering::Release);
     }
 }
@@ -1484,7 +1703,7 @@ fn stitched_dependents(inputs: &mut HashMap<Entity, u64>, captures: impl Iterato
 /// source materials refresh those clones and dependencies before a new request is keyed.
 /// Diffuse image modifications are versioned per dependency in update_cache.
 pub fn refresh_captures(
-    mut cells: Query<&mut SurfaceCell>,
+    mut cells: ParamSet<(Query<&mut SurfaceCell>, Query<&mut SurfaceCell, Changed<SurfaceCell>>)>,
     folded: Res<Assets<TerrainMaterial>>,
     ordinary: Res<Assets<nvf_assets::NifMaterial>>,
     folded_events: Option<Res<Messages<AssetEvent<TerrainMaterial>>>>,
@@ -1505,11 +1724,19 @@ pub fn refresh_captures(
             }
         }
     }
+    let ordinary_changed: HashSet<_> = ordinary_events.as_ref().map(|e| cursors.ordinary.read(e).filter_map(modified_asset).collect()).unwrap_or_default();
+    if modified.is_empty() && removed.is_empty() && ordinary_changed.is_empty() {
+        // Changed includes additions. Refresh derived dependencies without creating
+        // another content edit or looking through unchanged cells' material sources.
+        for mut cell in &mut cells.p1() {
+            cell.bypass_change_detection().refresh_dependencies();
+        }
+        return;
+    }
     let flips = |id: &AssetId<TerrainMaterial>| parallax_edits.as_deref().and_then(|p| p.0.get(id)).copied().unwrap_or(0);
     let generic: HashSet<AssetId<TerrainMaterial>> = modified.iter().filter(|(id, n)| **n > flips(id)).map(|(id, _)| *id).chain(removed.iter().copied()).collect();
     let folded_changed: HashSet<AssetId<TerrainMaterial>> = modified.keys().copied().chain(removed.iter().copied()).collect();
-    let ordinary_changed: HashSet<_> = ordinary_events.as_ref().map(|e| cursors.ordinary.read(e).filter_map(modified_asset).collect()).unwrap_or_default();
-    for mut cell in &mut cells {
+    for mut cell in &mut cells.p0() {
         // Component edits/replacement also refresh the derived dependency list. Preserve
         // the producer's change tick; this bookkeeping is not another content edit.
         if cell.is_changed() { cell.bypass_change_detection().refresh_dependencies(); }
@@ -1610,6 +1837,11 @@ pub fn update_cache(
     cells: Query<(Entity, Ref<SurfaceCell>)>,
     events: Option<Res<Messages<AssetEvent<Image>>>>,
     readiness: Option<Res<crate::mesh_terrain_blend::BlendReadiness>>,
+    (time, loading, pacing): (
+        Option<Res<Time<Real>>>,
+        Option<Res<nvf_play::loading::Loading>>,
+        Option<Res<crate::settings::StreamingPacing>>,
+    ),
     mut images: ResMut<Assets<Image>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<TerrainMaterial>>,
@@ -1656,6 +1888,15 @@ pub fn update_cache(
     let resolution = cache.resolution;
     let width = atlas_width(resolution);
     let layout = cache.layout;
+    let debounce_at = time
+        .as_deref()
+        .filter(|_| {
+            streamer.settled
+                && !loading
+                    .as_deref()
+                    .is_some_and(nvf_play::loading::Loading::active)
+        })
+        .map(Time::elapsed_secs_f64);
     let Ok(camera) = camera.single() else { return };
     let eye = bevy_to_game(camera.translation());
     let origin = cache.selected_origin(eye.truncate());
@@ -1669,7 +1910,7 @@ pub fn update_cache(
             && !c.quadrants.iter().any(|(mesh, _)| mesh.is_unavailable())
     }).collect();
     resident.sort_by_key(|(_, c)| c.grid);
-    let keys: Vec<_> = resident.iter().map(|(entity, c)| {
+    let mut keys: Vec<_> = resident.iter().map(|(entity, c)| {
         let mut images: Vec<_> = c.image_dependencies().iter().copied().map(|id| (id, cache.image_revisions.get(&id).copied().unwrap_or(0))).collect();
         images.sort_by_key(|(id, _)| *id);
         CellKey { grid: c.grid, entity: *entity, revision: c.content_revision, changed: c.last_changed().get(), images }
@@ -1697,7 +1938,56 @@ pub fn update_cache(
     // publication back.
     let unsettled = cache.published.as_ref().is_some_and(|p| readiness.as_ref().is_some_and(|r| !r.settled(p.revision)));
     cache.unsettled_frames = if unsettled { cache.unsettled_frames.saturating_add(1) } else { 0 };
-    let signature = Request { epoch: cache.epoch, origin, cells: keys };
+    // [design] Reuse published cells and admit height-only cells without a limit.
+    // Among cells still needing colour, keep the active job intact and prefer the centre.
+    if pacing.is_some_and(|p| p.0) {
+        let needs_bake = |i: usize| !resident[i].1.quadrants.is_empty()
+            && !cache.published.as_ref().is_some_and(|p| p.keys.contains(&keys[i]));
+        let mut unbaked: Vec<_> = (0..resident.len()).filter(|&i| needs_bake(i)).collect();
+        if unbaked.len() > MAX_BAKE_CELLS {
+            let centre = (origin.0 + 1, origin.1 + 1);
+            let active = cache.job.as_ref().filter(|j| j.publication.origin == origin);
+            unbaked.sort_by_key(|&i| {
+                let g = resident[i].1.grid;
+                let in_job = active.is_some_and(|j| j.publication.keys.iter().any(|k| k.grid == g));
+                let (dx, dy) = (g.0 - centre.0, g.1 - centre.1);
+                (!in_job, dx * dx + dy * dy, g)
+            });
+            let deferred = &unbaked[MAX_BAKE_CELLS..];
+            resident = resident.into_iter().enumerate().filter_map(|(i, cell)| (!deferred.contains(&i)).then_some(cell)).collect();
+            keys = keys.into_iter().enumerate().filter_map(|(i, key)| (!deferred.contains(&i)).then_some(key)).collect();
+        }
+    }
+    let mut signature = Request { epoch: cache.epoch, origin, cells: keys };
+    // Let a valid in-flight request or published front hold while neighboring cells finish
+    // arriving in a border burst, coalescing 2 -> 4 -> 6 cell arrivals into one bake.
+    // Any changed/departing cell or new camera origin still invalidates immediately.
+    const ARRIVAL_QUIET_SECS: f64 = 0.120;
+    const MAX_ARRIVAL_WAIT_SECS: f64 = 0.360;
+    let arrivals_only = cache.signature.as_ref().is_some_and(|old| {
+        old.epoch == signature.epoch
+            && old.origin == signature.origin
+            && old.cells.len() < signature.cells.len()
+            && old.cells.iter().all(|key| signature.cells.contains(key))
+    });
+    if let Some(now) = debounce_at.filter(|_| arrivals_only && (cache.job.is_some() || cache.published.is_some())) {
+        let pending = cache
+            .pending_arrival
+            .get_or_insert_with(|| (signature.clone(), now, now));
+        if pending.0 != signature {
+            pending.0.clone_from(&signature);
+            pending.2 = now;
+        }
+        if now - pending.1 < MAX_ARRIVAL_WAIT_SECS
+            && (!streamer.spawning.is_empty() || now - pending.2 < ARRIVAL_QUIET_SECS)
+        {
+            signature = cache.signature.as_ref().expect("prior subset").clone();
+        } else {
+            cache.pending_arrival = None;
+        }
+    } else {
+        cache.pending_arrival = None;
+    }
     if cache.signature.as_ref() != Some(&signature) {
         if let Some(old) = cache.job.take() {
             commands.entity(old.root).despawn();
@@ -1860,6 +2150,7 @@ pub fn update_cache(
         let (is_active, target) = match bake { Some(bake) => (true, RenderTarget::Image(bake.into())), None => (false, RenderTarget::None { size: UVec2::ONE }) };
         commands.spawn((
             Camera3d::default(), bevy::render::view::NoIndirectDrawing,
+            bevy::light::cluster::ClusterConfig::None,
             BakeView { receipt, height: height.clone(), resources_ready: default(), transfers, expected, complete: default(), drawn: default(), submitted: cache.submitted.clone() },
             Camera { order: -10, is_active, clear_color: ClearColorConfig::Custom(Color::NONE), ..default() },
             // [design] Unlit surface-bake target: no dither, which Bevy warns of beside
@@ -4056,5 +4347,61 @@ pub(crate) mod tests {
         let mut cameras = app.world_mut().query_filtered::<(&Tonemapping, &DebandDither, &Msaa), With<BakeView>>();
         let (tonemapping, dither, msaa) = cameras.single(app.world()).unwrap();
         assert_eq!((*tonemapping, *dither, *msaa), (Tonemapping::None, DebandDither::Disabled, Msaa::Off));
+    }
+
+    #[test]
+    fn arrival_bakes_are_uncapped_by_default_and_paced_when_enabled() {
+        assert_eq!(arrival_bakes(None), [9]);
+        assert_eq!(arrival_bakes(Some(crate::settings::StreamingPacing(true))), [2, 2, 2, 2, 1]);
+    }
+
+    fn arrival_bakes(pacing: Option<crate::settings::StreamingPacing>) -> Vec<usize> {
+        let (mut app, _files) = crate::outfits::tests::asset_fixture();
+        app.insert_resource(crate::outfits::tests::empty_world_data())
+            .insert_resource(SurfaceCache::with_resolution(512))
+            .init_resource::<Assets<TerrainMaterial>>()
+            .init_resource::<Assets<SurfaceCaptureMaterial>>()
+            .init_resource::<Messages<AssetEvent<Image>>>()
+            .insert_resource(Streamer {
+                radius: 2, loaded: default(), fades: default(), fade_secs: 0.0, settled: true,
+                arrival: None, per_frame: 1, spawning: default(), dying: default(), ahead: default(),
+                hide: default(), interior: None, light_scale: 1.0, managed: default(), manage_actors: false,
+                stats: default(), buffer: default(), centre: None, waiting: default(), model_overrides: default(), coop_areas: Vec::new(), travels: 0,
+            });
+        if let Some(pacing) = pacing {
+            app.insert_resource(pacing);
+        }
+        for y in -1..=1 {
+            for x in -1..=1 {
+                let diffuse = app.world_mut().resource_mut::<Assets<Image>>().add(Image::default());
+                let mut cell = surface([CapturePath::Fallback { layers: 0 }; 4]);
+                cell.grid = (x, y);
+                cell.quadrants.push((
+                    CaptureMesh::new(Mesh::new(bevy::mesh::PrimitiveTopology::TriangleList, RenderAssetUsages::default())),
+                    CaptureDraw::Single(SurfaceCaptureMaterial::from_standard(&StandardMaterial { base_color_texture: Some(diffuse), ..default() }, false)),
+                ));
+                cell.refresh_dependencies();
+                let entity = app.world_mut().spawn(cell).id();
+                app.world_mut().resource_mut::<Streamer>().loaded.insert((x, y), entity);
+            }
+        }
+        app.world_mut().spawn((
+            Camera3d::default(),
+            crate::fly::FlyCam { yaw: 0.0, pitch: 0.0, speed: 0.0 },
+            GlobalTransform::from_translation(Vec3::new(1024.0, 600.0, -1024.0)),
+        ));
+
+        let mut baked_counts = Vec::new();
+        for _ in 0..5 {
+            tick(&mut app);
+            let Some(job) = app.world().resource::<SurfaceCache>().job.as_ref() else { break };
+            baked_counts.push(job.baked);
+            finish(&mut app);
+        }
+        assert_eq!(app.world().resource::<SurfaceCache>().published.as_ref().unwrap().cells, 9);
+        // Once all 9 are published, another tick starts no new job.
+        tick(&mut app);
+        assert!(app.world().resource::<SurfaceCache>().job.is_none());
+        baked_counts
     }
 }

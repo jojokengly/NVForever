@@ -35,10 +35,10 @@ impl Placement {
         [Some(self.tab), self.subgroup, self.heading].into_iter().flatten().collect::<Vec<_>>().join(" > ")
     }
 
-    /// A category of the Tweaks tab (closed until the player opens it) [design: owner
-    /// 2026-11-15].
+    /// A category of the Tweaks tab [design: owner 2026-11-15], or the Graphics tab's
+    /// Advanced heading [design: #5521]: closed until the player opens it.
     pub fn closed_by_default(&self) -> bool {
-        self.tab == TWEAKS_TAB
+        self.tab == TWEAKS_TAB || (self.tab == GRAPHICS_TAB && self.heading == Some(GRAPHICS_ADVANCED))
     }
 }
 
@@ -55,6 +55,11 @@ pub const TAB_ORDER: [&str; 8] = ["Gameplay", "Display", "Audio", "Controls", "G
 pub const CONTROLS_TAB: &str = "Controls";
 /// The tab #1892's tweaks register under.
 pub const TWEAKS_TAB: &str = "Tweaks";
+/// The tab of the renderer's rows.
+pub const GRAPHICS_TAB: &str = "Graphics";
+/// The Graphics tab's last heading: the fine-tuning and experimental rows, closed until the
+/// player opens it ([`Placement::closed_by_default`]) [design: #5521].
+pub const GRAPHICS_ADVANCED: &str = "Advanced";
 /// NVForever's own features the owner names [design: owner 2026-11-15].
 pub const NVF_FEATURES_TAB: &str = "NVF Features";
 /// A Controls row in the table: `controls:` and its name (`crate::settings_view::ControlRow`).
@@ -176,12 +181,12 @@ pub const SECTIONS: &[Section] = &[
     // a co-op game uses: the name tags (their switch first, its two distances right after),
     // then who may hurt an NPC in a conversation. Those last are greyed while the Co-op switch
     // is off ([`NEEDS`]: the launcher greys them too).
-    section("Gameplay", Some("Co-op"), &["coop", "coop-connection", "coop-router-port", "coop-relay", "coop-ask", "name-tags", "name-tag-near", "name-tag-far", "kill-in-conversation"]),
+    section("Gameplay", Some("Co-op"), &["coop", "coop-connection", "coop-router-port", "coop-relay", "coop-ask", "name-tags", "name-tag-near", "name-tag-far", "kill-in-conversation", "extra-coop-games"]),
     section("Display", Some("Screen"), &["monitor", "resolution", "hdr-output", "borderless", "split-layout"]),
     section("Display", Some("Frame Rate"), &["display-sync", "frame-cap", "physics-rate"]),
     section("Display", Some("Upscaling and Anti-Aliasing"), &["upscaler", "upscaler-quality", "dlss-model", "fsr-library", "anti-aliasing", "sharpen"]),
-    section("Display", Some("Frame Generation and Latency"), &["frame-generation", "frame-generation-frames", "latency-reduction"]),
-    section("Display", Some("Interface"), &["language", "menu-font", "sneak-gauges", "caravan-tips", "dynamic-crosshair", "crosshair-style", "location-load-screens", "ui-scale", "menu-scale"]),
+    section("Display", Some("Frame Generation and Latency"), &["frame-generation", "frame-generation-frames", "latency-reduction", "deferred-present"]),
+    section("Display", Some("Interface"), &["language", "menu-font", "box-background", "subtitle-position", "sneak-gauges", "caravan-tips", "dynamic-crosshair", "crosshair-style", "location-load-screens", "ui-scale", "menu-scale"]),
     section("Display", Some("Colours"), &["hud-colour", "hud-red", "hud-green", "hud-blue", "pipboy-colour", "pipboy-red", "pipboy-green", "pipboy-blue"]),
     section(
         "Display",
@@ -296,18 +301,75 @@ pub const SECTIONS: &[Section] = &[
             "controls:bind:Skip Radio Song",
             "controls:bind:Ping",
             "controls:bind:Emote",
+            "controls:bind:Toggle Visual Preset",
+            "controls:bind:Accept",
+            "controls:bind:Decline",
             "controls:bind:Console",
             "controls:bind:Screenshot",
         ],
     ),
-    section("Graphics", Some("Quality"), &["quality"]),
+    // The Graphics tab [design: #5521]: the rows most players change first, each heading's
+    // switch before its sliders. Under Advanced, last and closed until the player opens it:
+    // the fine-tuning rows (a row that tunes another), every row labelled "(experimental)",
+    // and the rows the issue's table puts there as seldom changed (the colour grade and
+    // glow, the terrain blends, the engine's own), in their topics' order (shadows,
+    // lighting, sky and air, terrain and materials, the engine's own).
+    section(GRAPHICS_TAB, Some("Quality"), &["look", "quality"]),
     // Shadow resolution sizes the flashlight's maps too, so it needs no Sun shadows (no NEEDS
     // line) (#2843).
-    section("Graphics", Some("Shadows"), &["sun-shadows", "shadow-filter", "shadow-resolution", "shadow-distance", "fine-shadows", "cloud-shadows", "terrain-shadows", "light-shadows"]),
-    section("Graphics", Some("Lighting and Effects"), &["ambient-occlusion", "volumetric-clouds", "light-shafts", "heat-haze", "desert-haze", "volumetric-light", "volumetric-light-strength", "aerial-perspective", "night-sky-detail", "physical-pbr", "subsurface-scattering", "ssgi", "tonemap-preset", "bloom", "grade", "glow", "eye-adaptation", "neon-glow"]),
-    section("Graphics", Some("Water"), &["water-reflections", "water-mirror", "water-effects"]),
-    section("Graphics", Some("Detail and Distance"), &["distant-lod", "full-detail", "distant-objects", "grass", "anisotropic", "authored-materials", "authored-reflections", "terrain-height-blend", "terrain-anti-tiling", "terrain-parallax", "mesh-terrain-blend", "occlusion-culling", "smooth-terrain", "decal-limit", "object-distance", "actor-distance", "item-distance", "grass-distance", "tree-distance", "distant-lights"]),
-    section("Graphics", Some("World and Animation"), &["head-tracking", "foot-ik", "sky-clock"]),
+    section(GRAPHICS_TAB, Some("Shadows"), &["sun-shadows", "shadow-resolution", "shadow-distance"]),
+    section(GRAPHICS_TAB, Some("Lighting"), &["ambient-occlusion", "bloom", "light-shafts", "tonemap-preset"]),
+    section(GRAPHICS_TAB, Some("Water"), &["water-reflections", "water-mirror", "water-effects"]),
+    section(GRAPHICS_TAB, Some("View Distance"), &["distant-lod", "object-distance", "actor-distance", "item-distance", "tree-distance", "grass", "grass-distance"]),
+    section(GRAPHICS_TAB, Some("Textures and Terrain"), &["anisotropic", "authored-materials", "terrain-parallax"]),
+    section(GRAPHICS_TAB, Some("World and Animation"), &["head-tracking", "foot-ik", "sky-clock"]),
+    section(
+        GRAPHICS_TAB,
+        Some(GRAPHICS_ADVANCED),
+        &[
+            // Shadows: the filter and the fine cascade tune Sun shadows (#5521 rule 2).
+            "shadow-filter",
+            "fine-shadows",
+            "cloud-shadows",
+            "terrain-shadows",
+            "screen-space-shadows",
+            "light-shadows",
+            // Lighting: Eye adaptation tunes Glow.
+            "glow",
+            "eye-adaptation",
+            "neon-glow",
+            "grade",
+            "physical-pbr",
+            "subsurface-scattering",
+            "ssgi",
+            "rt-bounce-light",
+            "rt-bounce-light-outdoors",
+            "rt-bounce-look",
+            "rt-lamp-shadows",
+            // Sky and air.
+            "volumetric-clouds",
+            "volumetric-light",
+            "volumetric-light-strength",
+            "interior-beams",
+            "aerial-perspective",
+            "night-sky-detail",
+            "heat-haze",
+            "desert-haze",
+            "distant-lights",
+            // Terrain and materials.
+            "authored-reflections",
+            "terrain-height-blend",
+            "terrain-anti-tiling",
+            "mesh-terrain-blend",
+            "streaming-pacing",
+            "smooth-terrain",
+            // The engine's own.
+            "distant-objects",
+            "full-detail",
+            "occlusion-culling",
+            "decal-limit",
+        ],
+    ),
     // The owner's own layout of the movement work (tech/movement-inertia, 2026-11-15).
     section(NVF_FEATURES_TAB, Some("Advanced Movement"), &["advanced-movement", "movement-weight"]),
     // Sprint after Advanced Recoil (#3000).
@@ -839,6 +901,7 @@ pub const SECTIONS: &[Section] = &[
             "tweak-show-poison-effects",
             "tweak-book-effects",
             "tweak-usable-ammo-first",
+            "menu-list-virtualization",
         ],
     ),
     group_section(
@@ -1081,6 +1144,7 @@ pub const NEEDS: &[(&str, &str, &str)] = &[
     ("name-tag-near", "coop", "Needs Co-op."),
     ("name-tag-far", "coop", "Needs Co-op."),
     ("kill-in-conversation", "coop", "Needs Co-op."),
+    ("extra-coop-games", "coop", "Needs Co-op."),
     ("name-tag-near", "name-tags", "Needs Player name tags."),
     ("name-tag-far", "name-tags", "Needs Player name tags."),
     ("split-layout", "coop", "Needs Co-op."),
@@ -1108,6 +1172,11 @@ pub const NEEDS: &[(&str, &str, &str)] = &[
     ("tree-distance", "distant-lod", "Needs Distant terrain and objects."),
     // #2981: the reflections act only on authored materials, so the row greys while they are off.
     ("authored-reflections", "authored-materials", "Needs Authored materials."),
+    // #3009: the ray-traced rows act only with the bounce light (the lamp shadows trace the room
+    // its live updates keep).
+    ("rt-bounce-light-outdoors", "rt-bounce-light", "Needs Ray-traced bounce light."),
+    ("rt-bounce-look", "rt-bounce-light", "Needs Ray-traced bounce light."),
+    ("rt-lamp-shadows", "rt-bounce-light", "Needs Ray-traced bounce light."),
     ("fps-counter-fps", "fps-counter", "Needs the Frame Rate Counter."),
     ("fps-counter-graph", "fps-counter", "Needs the Frame Rate Counter."),
     ("fps-counter-split", "fps-counter", "Needs the Frame Rate Counter."),
@@ -1151,6 +1220,9 @@ pub const NEEDS: &[(&str, &str, &str)] = &[
     ("touch-pipboy-dismiss-travel-v1", "touch-pipboy-dismiss-side-v2", "Needs Pip-Boy downward dismissal."),
     ("lockpick-touch-hints", "lockpick-touch", "Needs Touch lockpicking."),
     ("lockpick-touch-size", "lockpick-touch", "Needs Touch lockpicking."),
+    // Latency reduction's markers describe the render thread's own present, which the
+    // deferred presenter takes over (deferred_present.rs).
+    ("deferred-present", "latency-reduction", "Not with Latency reduction."),
 ];
 
 /// The Controls tab's rows that are shown only while the input device is a controller
@@ -1177,7 +1249,7 @@ pub const CONTROLLER_DEVICE: &str = "Controller";
 /// (`nvf_play::settings::Settings::hidden`) and the launcher both go by this table: a row
 /// hidden by another row's choice is written here, not in code, so the two stay one.
 pub const SHOWN_WITH: &[(&str, &str, &[&str])] = &[
-    ("upscaler-quality", "upscaler", &["FSR 3.1", "DLSS", "SGSR 2"]),
+    ("upscaler-quality", "upscaler", &["FSR 3.1", "DLSS", "SGSR 2", "MetalFX"]),
     ("dlss-model", "upscaler", &["DLSS"]),
     ("fsr-library", "upscaler", &["FSR 3.1"]),
     ("anti-aliasing", "upscaler", &["Off"]),
@@ -1206,6 +1278,12 @@ pub const NEEDS_CHOICE: &[(&str, &str, &[&str], &str)] = &[
     ("difficulty-player-damage", "difficulty", &["Custom"], "Custom difficulty only."),
     ("difficulty-npc-damage", "difficulty", &["Custom"], "Custom difficulty only."),
     ("difficulty-kill-xp", "difficulty", &["Custom"], "Custom difficulty only."),
+    // #3009: the lamp shadows do not act under Physical lighting yet (its light loop has no
+    // hook of theirs), nor the bounce light outdoors (the physical hook keeps the sky's own light
+    // where the exterior window is bound, so the window is not made there). The look acts in
+    // both: under Physical lighting it sets the bounce's gain.
+    ("rt-bounce-light-outdoors", "physical-pbr", &["Off"], "Not with Physical lighting yet."),
+    ("rt-lamp-shadows", "physical-pbr", &["Off"], "Not with Physical lighting yet."),
     ("dialogue-speaker-side", "dialogue-theme-v1", &["Field Notes", "Retro Console", "Wrist Terminal"], "Available with Field Notes, Retro Console and Wrist Terminal."),
     ("dialogue-device-side-v1", "dialogue-theme-v1", &["Retro Console", "Wrist Terminal"], "Available with Retro Console and Wrist Terminal."),
     ("dialogue-background-opacity-v1", "dialogue-theme-v1", &["Field Notes"], "Available with the Field Notes theme."),
@@ -1214,10 +1292,18 @@ pub const NEEDS_CHOICE: &[(&str, &str, &[&str], &str)] = &[
     ("dialogue-hints-v1", "dialogue-theme-v1", &["Field Notes"], "Available with the Field Notes theme."),
     ("coop-router-port", "coop-connection", &["Automatic", "Direct only"], "Not with LAN only."),
     ("coop-relay", "coop-connection", &["Automatic", "Direct only"], "Not with LAN only."),
+    // The game's font keeps upstream's boxes and places: these two apply to the sharp
+    // letters' screens only [design: Menu Font Original draws as upstream].
+    ("box-background", "menu-font", &["Sharp"], "Menu Font Sharp only."),
+    ("subtitle-position", "menu-font", &["Sharp"], "Menu Font Sharp only."),
     // #5135: the terrain march never runs where anti-tiling applies (engine terrain.rs
     // `TerrainLayersKey`), so the row greys while it is on (the game's page also says so by
     // its own rule, nvforever settings.rs `parallax_status`).
     ("terrain-parallax", "terrain-anti-tiling", &["Off"], "Not with Terrain anti-tiling."),
+    // The presenter cannot run with frame generation (its presenter owns the stand-ins) or
+    // latency reduction (whose markers describe the render thread's own present);
+    // deferred_present.rs keeps both off whatever the row says.
+    ("deferred-present", "frame-generation", &["FSR 3.1", "DLSS"], "Not with frame generation."),
 ];
 
 /// What a row needs of another row to apply: `parent` on (a switch on, a list past its first
@@ -1238,6 +1324,18 @@ pub fn shown_with(key: &str) -> Option<Rule> {
         return Some(Rule { parent: DEVICE_ROW, choices: &[CONTROLLER_DEVICE], why: "" });
     }
     SHOWN_WITH.iter().find(|(k, _, _)| *k == key).map(|(_, parent, choices)| Rule { parent, choices, why: "" })
+}
+
+/// A switch's value as the INI may hold it: `1`/`0`, also true/false, on/off, yes/no, any case,
+/// spaces around it ignored; `None` for anything else. The game (`nvf_play::settings::parse_switch`)
+/// and the launcher (its rules on a switch, [`NEEDS_CHOICE`]) read a switch by it, so a row
+/// written by hand as `true` or `on` is the same switch on both sides.
+pub fn parse_switch(v: &str) -> Option<bool> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" | "yes" => Some(true),
+        "0" | "false" | "off" | "no" => Some(false),
+        _ => None,
+    }
 }
 
 /// The rules that grey row `key` while one does not hold, in the page's order ([`NEEDS`],
@@ -1341,4 +1439,67 @@ pub fn check(sections: &[Section]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn graphics() -> Vec<&'static Section> {
+        SECTIONS.iter().filter(|s| s.placement.tab == GRAPHICS_TAB).collect()
+    }
+
+    /// [design: #5521] The Graphics tab's headings in the page's order, Advanced last.
+    #[test]
+    fn the_graphics_headings_in_order() {
+        let headings: Vec<&str> = graphics().iter().map(|s| s.placement.heading.unwrap()).collect();
+        assert_eq!(headings, ["Quality", "Shadows", "Lighting", "Water", "View Distance", "Textures and Terrain", "World and Animation", GRAPHICS_ADVANCED]);
+        // The rows most players change first: the distances right under View Distance.
+        let at = |h: &str| graphics().into_iter().find(|s| s.placement.heading == Some(h)).unwrap().keys;
+        assert_eq!(at("Shadows"), ["sun-shadows", "shadow-resolution", "shadow-distance"]);
+        assert_eq!(at("View Distance"), ["distant-lod", "object-distance", "actor-distance", "item-distance", "tree-distance", "grass", "grass-distance"]);
+        assert!(at(GRAPHICS_ADVANCED).len() >= 29, "the fine-tuning and experimental rows");
+    }
+
+    /// [design: #5521] Only the Advanced heading of the Graphics tab starts closed there; the
+    /// Tweaks tab's headings still do, every other tab's start open.
+    #[test]
+    fn graphics_advanced_starts_closed_the_others_open() {
+        for s in SECTIONS {
+            let p = s.placement;
+            let closed = p.tab == TWEAKS_TAB || (p.tab == GRAPHICS_TAB && p.heading == Some(GRAPHICS_ADVANCED));
+            assert_eq!(p.closed_by_default(), closed, "{}", p.path());
+        }
+        assert!(Placement { tab: GRAPHICS_TAB, subgroup: None, heading: Some(GRAPHICS_ADVANCED) }.closed_by_default());
+        assert!(!Placement { tab: "Gameplay", subgroup: None, heading: Some(GRAPHICS_ADVANCED) }.closed_by_default(), "an Advanced heading elsewhere is not the Graphics tab's");
+    }
+
+    /// [design: #5521] Every Graphics row placed once.
+    #[test]
+    fn every_graphics_row_placed_once() {
+        check(SECTIONS).unwrap();
+        let mut keys: Vec<&str> = graphics().iter().flat_map(|s| s.keys.iter().copied()).collect();
+        let n = keys.len();
+        keys.sort_unstable();
+        keys.dedup();
+        assert_eq!(keys.len(), n, "no row twice");
+        // A row that tunes another, and the experimental ones, are under Advanced.
+        let advanced = graphics().into_iter().find(|s| s.placement.heading == Some(GRAPHICS_ADVANCED)).unwrap().keys;
+        for k in ["shadow-filter", "fine-shadows", "eye-adaptation", "volumetric-clouds", "volumetric-light", "volumetric-light-strength"] {
+            assert!(advanced.contains(&k), "{k} under Advanced");
+        }
+    }
+
+    #[test]
+    fn a_switch_reads_as_the_ini_may_hold_it() {
+        for v in ["1", "true", "On", " YES "] {
+            assert_eq!(super::parse_switch(v), Some(true), "{v:?}");
+        }
+        for v in ["0", "False", " off", "no"] {
+            assert_eq!(super::parse_switch(v), Some(false), "{v:?}");
+        }
+        for v in ["", "2", "Quality", "onn"] {
+            assert_eq!(super::parse_switch(v), None, "{v:?}");
+        }
+    }
 }

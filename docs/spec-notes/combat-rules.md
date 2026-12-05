@@ -1306,6 +1306,16 @@ the player puts down. Code: `fnv_combat::mine` (rules), `nvf_play::mines` (in pl
   Light Step perk (mines do not go off for the player), and the Explosives chance of
   setting one off while disarming, which the owner's rule leaves out.
 
+### 11a.1 Co-op [design]
+
+The host's world holds every mine; a guest's game draws them and sends asks.
+
+- A disarm or a thrown mine is a `repl::Trap` the host checks (reach, kind, room, at most 32 mines thrown by one guest lying about) and answers. The disarm roll uses the disarmer's own Explosives, Perception and Luck, which the guest tells the host.
+- A disarmed mine's item goes to the disarmer; a failed try sets the mine off for everyone when the Disarm Requires Skill tweak says so. The host's answer is the only one that counts.
+- Stand-ins and NPCs trigger mines. A player's mine spares its placer and teammates; other players only with the lobby's Friendly Fire off, and then a player's blast or hit does not hurt another player either. With it on, the original rules apply.
+- The blast is dealt once, by the host, and shown on each guest without damage.
+- Scripted traps are not part of this; they wait on the guest scripted-activation relay.
+
 ## 11b. Thrown weapons land (2026-10-24)
 
 From the ESM audit (gap 5). Code: `fnv_combat::data::ProjectileStats::lands_as_weapon`,
@@ -1531,7 +1541,15 @@ bottles (quest `VCG02`, "Back in the Saddle"), which a shot neither counted nor 
     every shot that lands on a placed object.
   - [hypothesis] OnHit's subject is the attacking actor. That page gives a projectile
     reference for a ranged hit on a non-actor; we have no projectile references.
-  - Melee blows only strike actors so far (§10), so they run no object's blocks.
+  - A melee blow that meets no actor but strikes a placed object within its reach (the
+    ray straight ahead that shows the blow's impact) runs the object's OnHit blocks with
+    the attacker, its OnHitWith blocks with the weapon and the `OnHit` event handlers,
+    then its OnMagicEffectHit blocks for the weapon's object effect, and a destructible
+    object takes the blow's damage with no armour, as a shot's does [documented: GECK
+    wiki OnHit, on an object that is not a weapon the block runs when an actor hits it;
+    design: the shot's path]. Such a blow pushes nothing and does not wear the weapon
+    [design]. Only the player's blows do this; other actors' blows strike actors only
+    (§10). Mods rely on it: Forced Entry damages locks from `SetEventHandler "OnHit"`.
 - **`IsWeaponOut`** [documented: catalogue]: 1 while the actor has a weapon out; the
   value changes when the weapon is attached to the weapon node. The engine reports the
   player's (`WeaponAnim::ready`: drawn and in hand). No one reports other actors yet:

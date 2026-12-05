@@ -34,7 +34,7 @@ Tweaks tab's rows (#1892) are listed in docs/design/settings-tweaks-layout.md (i
 off by default, saved in `NVForever.ini` `[Settings]` [design: #3305]); the flashlight's
 own rows, on that tab too, are listed here (Tweaks › Flashlight).
 
-Android-specific rows and HUD compatibility are documented in [the Android settings supplement](settings-reference-android.md); they are not part of the desktop launcher's built-in table.
+The [Android settings supplement](settings-reference-android.md) covers the mobile performance presets, Android-specific rows and HUD compatibility.
 
 ## Gameplay › Game
 
@@ -379,7 +379,7 @@ Android-specific rows and HUD compatibility are documented in [the Android setti
 - Off by default; kept in `NVForever.ini` `[Settings]` [design].
 - Greyed while a lobby is open or this game is a guest in one.
 - Registered in `engine/nvf-play/src/lobby.rs`
-The name-tag rows and `kill-in-conversation` are what only a co-op game uses; each is greyed while the
+The name-tag rows, `kill-in-conversation` and `extra-coop-games` are what only a co-op game uses; each is greyed while the
 Co-op switch (the main menu's Co-op entry) is off, its value kept ("Needs Co-op.", the shared `NEEDS`
 table in `crates/nvf-settings-layout/src/lib.rs`, which the launcher follows too).
 
@@ -410,7 +410,23 @@ table in `crates/nvf-settings-layout/src/lib.rs`, which the launcher follows too
 
 - On the page: On: only players can hurt and kill an NPC another player is talking to. Off: nobody can until the talk ends.
   The host's choice counts for all.
+- Not shown on the game's own Settings page: in a co-op game it is on the pause menu's Lobby page (the host's
+  to change; a guest's Lobby page does not show it). The launcher's page still lists it here: a [design]
+  Lobby-only row (docs/design/settings-page.md §0 item 6).
 - Registered in `engine/nvf-play/src/coop_talk.rs`
+
+### `extra-coop-games`: Extra co-op games
+
+- On the page: On: games NVForever adds, not in the original (arm wrestling, drinking, Caravan against a player), appear.
+  Off: none do. The host's choice counts for all.
+- Off by default. It covers every game NVForever adds that the original does not have; the original's own games
+  (single-player Caravan, the casino tables, shared in co-op) are not gated by it. With it off the wheel entry,
+  the table props and the prompts do not appear at all.
+- Not shown on the game's own Settings page: in a co-op game it is on the pause menu's Lobby page (the host's to
+  change; a guest sees it greyed and follows the host's choice). The launcher's page still lists it here: a
+  [design] Lobby-only row (docs/design/settings-page.md §0 item 6).
+- Greyed while Co-op is off.
+- Registered in `engine/nvf-play/src/extra_games.rs`
 
 ### `coop-connection`: Co-op connection
 
@@ -629,7 +645,12 @@ table in `crates/nvf-settings-layout/src/lib.rs`, which the launcher follows too
   Latency reduction turns on with either. The HUD and menus are not generated; menus and
   loading screens show real frames only. Best from 60 real frames a second. Not in the
   original.
-- Command-line switches: `--frame-generation`
+- Windows action: **Download Apex Neural Rendering…** asks for acknowledgment before
+  downloading the FG V.B20 beta provider and model files to the program's `anr` folder.
+  The action keeps the selected frame generation mode. The files are for a future
+  integration and do not enable ANR frame generation in NVForever.
+- Command-line switches: `--frame-generation`. `--no-default-network` hides and blocks
+  the ANR download action.
 - More: docs/design/frame-generation.md, docs/design/dlss-frame-generation.md
 - Registered in `engine/nvforever/src/settings.rs`
 
@@ -850,8 +871,9 @@ table in `crates/nvf-settings-layout/src/lib.rs`, which the launcher follows too
 - On the page: Machine and game CPU use, read once a second. Game use is cores kept busy:
   1.0 is one full core.
 - In full: Machine and game CPU use, read once a second while shown. Windows uses
-  performance counters; Linux uses /proc. Missing machine readings say Not available. Game
-  use is cores kept busy: 1.0 is one full core.
+  performance counters. Linux and Android read machine use from /proc where available,
+  and Android reads game use from its process CPU clock. Missing machine readings say
+  Not available. Game use is cores kept busy: 1.0 is one full core.
 - More: docs/design/settings-page.md (Performance usage availability)
 - Registered in `engine/nvforever/src/settings.rs`
 
@@ -861,7 +883,8 @@ table in `crates/nvf-settings-layout/src/lib.rs`, which the launcher follows too
   on Linux the whole device's, or the game's own where the driver tells.
 - In full: GPU use, read once a second while shown. Windows: busiest engine across programs.
   Linux: NVIDIA NVML, then amdgpu, then DRM client time. DRM reads game use and says game;
-  the other Linux sources read whole-device use. Missing readings say Not available.
+  the other Linux sources read whole-device use. Android uses readable mobile GPU
+  counters for whole-device use. Missing readings say Not available.
 - More: docs/design/settings-page.md (Performance usage availability)
 - Registered in `engine/nvforever/src/settings.rs`
 
@@ -872,19 +895,19 @@ table in `crates/nvf-settings-layout/src/lib.rs`, which the launcher follows too
 - In full: The graphics memory the game holds against the budget the driver gives it
   (Vulkan's memory budget, read every 2 seconds). It is the driver's figure: it counts the
   blocks kept empty for reuse, so it is what the game holds, not the size of what is drawn.
-  Left out on a graphics chip that shares the machine's RAM, which has no budget of its own.
-  Marked ! while the game keeps fewer unused models and textures because it is near the
-  budget.
+  Desktop integrated GPUs leave out this row. Android includes unified device-local
+  heaps and shows only their capacity if the driver exposes no process budget. On desktop,
+  ! marks a budget that is keeping fewer unused models and textures.
 - Registered in `engine/nvforever/src/settings.rs`
 
 ### `fps-counter-ram`: Counter: RAM
 
 - On the page: The game's RAM and the machine's RAM in use. Marked ! while under a tenth is
-  free and the game keeps fewer unused assets. Windows only.
-- In full: The game's memory in RAM (its working set, from Windows once a second while the
-  counter shows) and the share of the machine's RAM in use (read every 2 seconds). Marked !
-  while the game keeps fewer unused models and textures because the machine has under a
-  tenth of its RAM free. Windows only.
+  free and the game keeps fewer unused assets.
+- In full: The game's memory in RAM (its working set, read once a second while the
+  counter shows on Windows, Linux and Android) and the share of the machine's RAM in use
+  (read every 2 seconds). Marked ! while RAM pressure keeps fewer unused models and
+  textures.
 - Registered in `engine/nvforever/src/settings.rs`
 
 ### `fps-counter-loaded`: Counter: loaded
@@ -1143,9 +1166,8 @@ below cover them all.
 
 ### `quality`: Quality preset
 
-- On the page: Sets the rows the quality presets cover to the game folder's low.ini to
-  VeryHigh.ini, and Smooth terrain (Off at Low and Medium). Steam Deck: High, no sun shadows
-  or smoothing. Custom: none match.
+- On the page: Uses the game folder's low.ini to VeryHigh.ini, plus Smooth terrain (Off at
+  Low, Medium, Deck). Steam Deck: High, no sun shadows. Custom: none match.
 - In full: Sets the rows the original's quality presets cover to the values of the game
   folder's low.ini, medium.ini, high.ini or VeryHigh.ini: Sun shadows, Shadow filtering,
   Light glow, Mirrored reflections and the object, actor, item, shadow and grass
@@ -1190,6 +1212,8 @@ below cover them all.
 - In full: How the edges of the sun's shadows are softened: Fast (hardware 2x2, harder
   edges, cheapest), Smooth (as vanilla) or Temporal (soft but grainy unless Anti-aliasing is
   TAA).
+- Android launcher play defaults to Smooth and respects saved choices. The Battery
+  mobile preset selects Fast. Balanced and Quality select Smooth.
 - Shown as a list since the menu overhaul; an older slider number in the INI still loads as
   the nearest choice.
 - Command-line switches: `--graphics-only` (`shadow-filter-hardware`, `shadow-filter-temporal`)
@@ -1729,6 +1753,17 @@ graphics preset leaves the switch off. Enhanced turns it on.
 - More: docs/design/graphics-enhanced.md §3.14
 - Registered in `engine/nvforever/src/settings.rs`
 
+### `streaming-pacing`: Streaming pacing
+
+- On the page: On: spreads mesh blending and placed-light shadow updates over frames and adds a cooldown to routine procedural sky lighting rebuilds. The scene may take longer to settle.
+- In full: [design, #4933] Off by default, with the existing terrain bake,
+  placed-light shadows and synchronous sky IBL schedules. The switch applies
+  immediately and has no required parent. On limits newly baked terrain blend
+  cells to two per publication, budgets placed-light shadows across frames,
+  and applies a 250 ms cooldown to routine procedural sky IBL rebuilds.
+  Initial creation and abrupt lighting changes bypass the cooldown.
+- Registered in `engine/nvforever/src/settings.rs`
+
 ### `occlusion-culling`: Occlusion culling
 
 - On the page: On: hidden objects are skipped before drawing. Helps when the GPU limits
@@ -2047,6 +2082,14 @@ graphics preset leaves the switch off. Enhanced turns it on.
 - On the page: Quick Loot lists each item's value divided by its weight.
 - Greyed while Quick Loot is off. Off by default.
 - Registered in `engine/nvf-play/src/quick_loot.rs`
+
+## Tweaks › Pip-Boy Items
+
+### `menu-list-virtualization`: Virtualize long menu lists
+
+- On the page: On: build only visible rows and nearby rows in long lists. Mods that read list rows may break. Off: keep every row available.
+- Under the Menus category in Tweaks. Off by default.
+- Registered in `engine/nvf-play/src/tweaks.rs`.
 
 ## Tweaks › Flashlight
 

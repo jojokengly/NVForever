@@ -27,8 +27,15 @@ one is broken. Read §1–§4 for how the page works.
    row there is (`KNOWN`), so a new row fails them until it is placed.
 2. **Tabs**: Gameplay, Display, Audio, Controls, Graphics, NVF Features, Tweaks, Debug.
    Display holds the screen, the frame rate, upscaling, anti-aliasing, frame generation and
+   latency; Graphics holds what the picture shows (the quality preset, shadows, lighting,
+   water, view distance, textures and terrain, world and animation, then Advanced: §2a).
+   No Graphics row or preset touches a Display row.
    latency; Graphics holds what the picture shows (shadows, lighting and effects, water,
    detail and distance). No Graphics row or preset touches a Display row.
+   The Windows ANR downloader is an action on Display › Frame Generation and Latency ›
+   Frame generation. It follows the row's placement, keeps its saved value, and uses
+   a separate acknowledgment before downloading. The action is hidden with
+   `--no-default-network`. The number of registered rows stays the same.
 3. **NVF Features** holds only what the owner named (`NVF_FEATURES_KEYS`: Advanced Movement,
    Grass Fires, Quick Loot, Light Campfires: owner 2026-11-28, #4885; Poker tables and Pip-Boy glance:
    owner 2026-11-27). A bigger gameplay
@@ -54,6 +61,12 @@ one is broken. Read §1–§4 for how the page works.
    rows hidden so far, where the owner asked: the upscaler's own rows (Upscaling Mode, DLSS
    Model, FSR Library, Anti-Aliasing), Generated Frames, the colour channels unless Custom,
    the controller rows, and Advanced Movement's categories while its Global Toggle is off.
+   Two rows are Lobby-only [design]: `kill-in-conversation` and
+   `extra-coop-games` are the host's choices for the session, so they are on the pause menu's
+   Lobby page (`lobby.rs`) and not on the game's Settings page (`set_shown_when(.., |_| false)`
+   in `coop_talk.rs` and `extra_games.rs`). `SHOWN_WITH` hides a row by another list row's
+   choice and cannot say "never", so the launcher keeps listing both (greyed without Co-op,
+   by `NEEDS`): that is intended, not drift, and the layout check counts them as shown there.
 7. **Words**: write the label in sentence case; the page shows it in Title Case in English,
    and so in another language until its file has a line for it (`pause::on_page`: the short words a, an, the, and, but, or, nor, for, so, yet, as,
    at, by, in, of, off, on, per, to, via stay lower case inside a label). A word written with
@@ -63,7 +76,9 @@ one is broken. Read §1–§4 for how the page works.
    characters (§10).
 8. **Categories** are open by default and stay as the player leaves them (`[UI]
    SettingsCategories`); the Tweaks tab's are closed by default and it shows one group at a
-   time by its Category row.
+   time by its Category row, and the Graphics tab's Advanced heading is closed by default
+   too (`Placement::closed_by_default`, `GRAPHICS_ADVANCED`) [design: #5521]. A closed
+   heading hides its rows only on its tab: the search and the Changed list still list them.
 
 ## 1. The registry stays as it is
 
@@ -183,7 +198,9 @@ The table names every row the registry can hold [documented: `settings_layout.rs
 matching `KNOWN` in `engine/nvf-play/src/settings_layout.rs` and the per-row entries in
 `docs/settings-reference.md` (checked without building the engine by
 `tools/smoke/tests/test_settings_count.py`, and against `SECTIONS` by
-`settings_layout.rs::the_table_names_each_key_once_in_one_of_the_tabs`). Beyond the #1953
+`settings_layout.rs::the_table_names_each_key_once_in_one_of_the_tabs`). The default-off
+`menu-list-virtualization` row is included in `KNOWN` and shown under Tweaks › Menus › Pip-Boy Items.
+Beyond the #1953
 table above, added rows include #1966's `quality`, the overhaul's `menu-font` (#1966's `enhanced` is gone),
 #2014's nine `fps-counter-*` rows, #2242's `fps-counter-upscaling`, #2317's
 `frame-generation-frames`, #2550's `terrain-height-blend`, #2662's `grass-fire`, #2551's `terrain-anti-tiling`, #3322's `terrain-parallax`, #2688's `sound-cover`, the casino screens' `poker-tables` (NVF Features › Gameplay, after `sprint`: the owner's word, 2026-11-27) and `caravan-tips` (Display › Interface, after `sneak-gauges`), #2670's `cloud-shadows`, #2671's `terrain-shadows`, `light-shadows` (ALC shadows, once Lamp shadows, Graphics › Shadows after `terrain-shadows`; light_shadows.rs), #2910's `gore-shake`, #2149's `smooth-terrain` and `terrain-wireframe`, the Advanced Movement rows, #2843's `shadow-resolution` (under Graphics › Shadows after `shadow-filter`), #2661's `mesh-terrain-blend` (Graphics › Detail and Distance, after the terrain rows), the six `quick-loot` rows (#2933, NVF Features › Quick Loot), the heat haze prototype's `heat-haze` (Graphics › Lighting and Effects, after `light-shafts`), #2675's `desert-haze` (after `heat-haze`), #3000's `sprint` (NVF Features › Gameplay), #2993's `aerial-perspective` (after `desert-haze`), #2995's `night-sky-detail` (after `aerial-perspective`), #3032's `volumetric-clouds`, `volumetric-light` and `volumetric-light-strength` (Graphics › Lighting and Effects), #3016's `tree-distance`, #2981's
@@ -194,16 +211,25 @@ row), #3569's `difficulty-player-damage`, `difficulty-npc-damage` and `difficult
 (Gameplay › Game, under `difficulty`, greyed unless Custom), #3280's ten `flashlight-*`
 rows (Tweaks › Quality of Life › Flashlight), #3348's `hdr-output` (Display › Screen,
 after `resolution`: a list, so before the switch `borderless`), #3783's `occlusion-culling`
-(Detail and Distance, after `mesh-terrain-blend`; read at the next start), #3776's
+(Detail and Distance, after `streaming-pacing`; read at the next start), `streaming-pacing`
+(Detail and Distance, after `mesh-terrain-blend`, making 21 rows in that category), #3776's
 `decal-limit` (Graphics › Detail and Distance, after `smooth-terrain`), #3843's
 `localized-dt-dr` (Gameplay › Combat), `physical-pbr` (Lighting and Effects, after
 `night-sky-detail`; read at the next start), `subsurface-scattering` (after
-`physical-pbr`; read at the next start), `ssgi` (after `subsurface-scattering`), #4690's
-`tonemap-preset` (after `ssgi`, a list of the presets found at the start), split screen's `split-layout`
+`physical-pbr`; read at the next start), `ssgi` (after `subsurface-scattering`), #3009's ray-traced rows
+`rt-bounce-light`, `rt-bounce-light-outdoors`, `rt-bounce-look` and `rt-lamp-shadows`
+(after `ssgi`, before `tonemap-preset`, read at the next start).
+Every preset starts with bounce light and lamp shadows off, outdoors on and the look set to Faithful.
+The last three rows are greyed while the bounce light is off. The outdoors row and lamp shadows
+also require Physical lighting to be `Off`. Under Physical lighting the look sets the bounce gain.
+If the device refuses a feature, its row explains why for the rest of the run. A switch that is
+on can still be turned off. Once off, it is greyed. See `engine/nvforever/src/rt_settings.rs`.
+Other additions include #4690's `tonemap-preset` (after `rt-lamp-shadows`, a list of the presets found at the start), split screen's `split-layout`
 (Display › Screen, after `borderless`; greyed while Co-op is off), and the Pip-Boy glance's
 `PipBoyGlance` (NVF Features › Gameplay, after `sprint`: the owner's word, 2026-11-27). The
 original puts the HUD and Pip-Boy colours and the crosshair in its Display category
-[observed: #1953], hence Interface there.
+[observed: #1953], hence Interface there. The Graphics placements named in this paragraph are
+those of their time; #5521 reordered the tab (§2a).
 
 The glance's two page controls (Controls, Glance Previous Page and Next Page: STATS, ITEMS, DATA) are the one exception to
 "a new NVForever control ships unbound": they are Q and E, but only inside the glance's input
@@ -235,6 +261,45 @@ throughout today. The later change gives Tweaks rows a placement `Tweaks › <gr
 <heading>` in `SECTIONS` and draws the groups in place of the rail; neither the
 registrations nor `resolve_layout`'s interface change for it.
 
+### 2a. The Graphics tab [design: #5521]
+
+The rows most players change come first; the fine-tuning and experimental rows are under one
+Advanced heading, last on the tab and closed until the player opens it (no lock: a closed
+heading like the Tweaks tab's, kept open or closed in `[UI] SettingsCategories` once the
+player changes it). No row's key, label, note, default or stored value changed.
+
+| Heading | Rows (keys), in order |
+|---|---|
+| Quality | `quality` |
+| Shadows | `sun-shadows`, `shadow-resolution`, `shadow-distance` |
+| Lighting | `ambient-occlusion`, `bloom`, `light-shafts`, `tonemap-preset` |
+| Water | `water-reflections`, `water-mirror`, `water-effects` |
+| View Distance | `distant-lod`, `object-distance`, `actor-distance`, `item-distance`, `tree-distance`, `grass`, `grass-distance` |
+| Textures and Terrain | `anisotropic`, `authored-materials`, `terrain-parallax` |
+| World and Animation | `head-tracking`, `foot-ik`, `sky-clock` |
+| Advanced (closed by default) | `shadow-filter`, `fine-shadows`, `cloud-shadows`, `terrain-shadows`, `light-shadows`, `glow`, `eye-adaptation`, `neon-glow`, `grade`, `physical-pbr`, `subsurface-scattering`, `ssgi`, `volumetric-clouds`, `volumetric-light`, `volumetric-light-strength`, `aerial-perspective`, `night-sky-detail`, `heat-haze`, `desert-haze`, `distant-lights`, `authored-reflections`, `terrain-height-blend`, `terrain-anti-tiling`, `mesh-terrain-blend`, `smooth-terrain`, `distant-objects`, `full-detail`, `occlusion-culling`, `decal-limit` |
+
+The rules a new Graphics row is placed by:
+
+1. A row whose label says "(experimental)" goes under Advanced; a row that loses the mark
+   may move up in the change that removes it.
+2. A row that tunes another row goes under Advanced, the switch it tunes stays above
+   (`shadow-filter` and `fine-shadows` under `sun-shadows`, `eye-adaptation` under `glow`).
+   It still greys with its reason (`NEEDS`, `NEEDS_CHOICE`) across headings.
+3. In each heading, the switch first, then its sliders; the rows with the largest effect on
+   the picture or the frame time ahead of the rest.
+4. Inside Advanced the rows keep their topics' order: shadows, lighting, sky and air,
+   terrain and materials, then the engine's own (distant objects, the full-detail ring,
+   occlusion culling, the decal limit).
+5. A row that is neither experimental nor a tuning row goes under Advanced only where few
+   players change it: today the colour grade, `glow` and `neon-glow`, the terrain blends
+   and smoothing, `authored-reflections` and the engine's own rows. Otherwise it goes
+   under its topic's open heading.
+
+The layout crate's tests check the headings' order, that only Advanced starts closed on the
+tab, and that each of the 53 rows is placed once
+(`crates/nvf-settings-layout/src/lib.rs`, `tests`).
+
 ### Android mobile organization
 
 [design] Android uses the same dynamic settings page, adding **Mobile** after Controls.
@@ -253,8 +318,7 @@ keyboard/controller navigation and row identity use the existing page implementa
 | Lockpicking | Touch scheme and scale |
 | Interface size | Existing menu/UI scale and canonical health/AP/compass sizes |
 
-Preset, FPS, resolution and opt-in thermal response stay in **Display > Mobile
-performance**. The preset changes the frame limit and render resolution, not Graphics.
+Android groups Preset, FPS, resolution and opt-in thermal response under **Mobile > Mobile performance**. [design] Battery sets 30 FPS at 33% with SGSR 2 Ultra Performance. Balanced sets 30 FPS at 50% with SGSR 2 Performance. Quality sets 60 FPS at native resolution (100%).
 
 The four Android-specific controller rows are in **Controls > Controller**. The four
 shared controller rows keep their **Controls > Input** and **Controls > Aim Assist**
@@ -662,8 +726,8 @@ unavailable and game-GPU wording uses `lang/*.toml`.
 
 | Existing setting | Systems and scope [design: `perf_overlay/usage.rs`] |
 |---|---|
-| `fps-counter-cpu` | Windows PDH machine use and process time; Linux `/proc/stat` machine use and `/proc/self/stat` process time. Other systems show Not available. |
-| `fps-counter-gpu` | Windows PDH busiest engine over all programs. Linux tries runtime NVML, readable amdgpu `gpu_busy_percent`, then DRM client nanosecond counters. Unsupported telemetry shows Not available. |
+| `fps-counter-cpu` | Windows PDH machine use and process time; Linux `/proc/stat` machine use and `/proc/self/stat` process time; macOS `host_statistics(HOST_CPU_LOAD_INFO)` machine use and `getrusage` process time. Other systems show Not available. |
+| `fps-counter-gpu` | Windows PDH busiest engine over all programs. Linux tries runtime NVML, readable amdgpu `gpu_busy_percent`, then DRM client nanosecond counters. macOS reads the first `IOAccelerator`'s `PerformanceStatistics` → `Device Utilization %`, the whole GPU over all programs [observed: Apple M5 Pro, macOS 27.2, `ioreg -r -c IOAccelerator`]. Unsupported telemetry shows Not available. |
 
 [design, #2249] `usage::linux::GPU_SOURCE_ORDER` prefers NVML then amdgpu to keep
 whole-device use where available; DRM is the fallback and shows **game 71%**, for

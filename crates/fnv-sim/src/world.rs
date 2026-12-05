@@ -13,14 +13,15 @@
 use rand_chacha::ChaCha8Rng;
 use rand_core::SeedableRng;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::clock::{self, Calendar};
 use crate::form::{FormId, FormMap};
-use crate::forms::{BaseData, FormStore, ItemKind, LeveledEntry, SPECIAL};
+use crate::forms::{BaseData, BaseForm, FormStore, ItemKind, LeveledEntry, SPECIAL};
 use crate::inventory::{unequipped, Extra, Inventory, Pick};
 use crate::leveled::{self, LeveledError};
-use crate::refs::{PlacedRef, RefTable};
+use crate::refs::{EnableParent, PlacedHot, PlacedRef, RefTable};
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SimConfig {
@@ -554,6 +555,13 @@ pub struct TemporarySceneBase {
     pub model_override: Option<String>,
 }
 
+impl TemporarySceneBase {
+    /// The authored types admitted to this preview.
+    pub fn supports_kind(sig: [u8; 4]) -> bool {
+        matches!(&sig, b"STAT" | b"MSTT" | b"PROJ" | b"MISC")
+    }
+}
+
 /// Lazy incremental cell -> materialised-refs index so `GetFirstRef`/`GetRefs` cell
 /// walks avoid scanning every materialised reference in `World::refs` [design].
 #[derive(Default)]
@@ -620,6 +628,36 @@ impl ChangedCellIndex {
     }
 }
 
+/// Lazily reflects the open flag of all materialized references.
+#[derive(Default)]
+struct LiveOpenIndex {
+    open: BTreeSet<FormId>,
+    dirty: BTreeSet<FormId>,
+    built: bool,
+}
+
+impl LiveOpenIndex {
+    fn mark_dirty(&mut self, id: FormId) {
+        if self.built {
+            self.dirty.insert(id);
+        }
+    }
+
+    fn sync(&mut self, refs: &FormMap<RefState>) {
+        if !self.built {
+            self.open.extend(refs.iter().filter(|(_, state)| state.open).map(|(&id, _)| id));
+            self.built = true;
+        }
+        for id in std::mem::take(&mut self.dirty) {
+            if refs.get(&id).is_some_and(|state| state.open) {
+                self.open.insert(id);
+            } else {
+                self.open.remove(&id);
+            }
+        }
+    }
+}
+
 pub struct World<'a> {
     pub forms: &'a FormStore,
     pub placed: &'a RefTable,
@@ -671,7 +709,7 @@ pub struct World<'a> {
     created_inventory_sources: BTreeMap<FormId, FormId>,
     /// Items made at run time (TempCloneForm of an item), each with the item it copies:
     /// a container takes them by their own ID ([`World::add_clone_item`]). Not saved.
-    clone_items: BTreeMap<FormId, FormId>,
+    clone_items: FormMap<FormId>,
     /// Session-only item overrides (`SetEquipmentSlotsMask`, `SetEquipmentBipedMask`,
     /// `SetArmorClass`, `SetIsPowerArmor`, `SetIsPlayable`, `SetArmorDT`,
     /// `SetArmorArmorRating`, `SetWeight`, `SetObjectHealth`). Not saved.
@@ -695,11 +733,11 @@ pub struct World<'a> {
     /// docs/design/tweaks.md]; not saved.
     pub(crate) no_lock_encounter_zone_levels: bool,
     /// Encounter zones entered and their levels (`crate::zones`).
-    pub(crate) zone_levels: BTreeMap<FormId, u16>,
+    pub(crate) zone_levels: LevelInputs<BTreeMap<FormId, u16>>,
     /// SetZoneRespawns: zone → whether it respawns, over its "Never Resets" flag.
     pub(crate) zone_respawns: BTreeMap<FormId, bool>,
     /// The leveled-list level fixed per reference (`crate::zones`).
-    pub(crate) ref_levels: BTreeMap<FormId, crate::zones::LevelAt>,
+    pub(crate) ref_levels: LevelInputs<BTreeMap<FormId, crate::zones::LevelAt>>,
     /// Death items owed to dead actors not read yet, rolled into the inventory when it is
     /// first made ([`World::add_death_item`]).
     death_items: BTreeMap<FormId, FormId>,
@@ -738,35 +776,33 @@ pub struct World<'a> {
     container_respawns: BTreeMap<FormId, bool>,
     /// Session-only encounter-zone level/flag and assignment overrides ([`WorldSession`]).
     /// Not saved in [`Snapshot`] [hypothesis: session-only, like other record setters].
-    pub(crate) zone_session: ZoneSession,
+    pub(crate) zone_session: LevelInputs<ZoneSession>,
     /// ShowOff's SetEnableParent: a reference's enable parent for the session in place of
     /// its XESP (`None`: removed) [documented: SetEnableParent]. Not saved [hypothesis: the
     /// page does not say the change is savebaked].
-    enable_parent_edits: BTreeMap<FormId, Option<crate::refs::EnableParent>>,
+    enable_parent_edits: FormMap<Option<crate::refs::EnableParent>>,
     /// Runtime references currently named by script-assigned enable-parent links.
     dynamic_enable_parents: BTreeSet<FormId>,
     /// References DisableAlt or EnableAlt set: their own enable flag counts, whatever their
     /// enable parent says [documented: DisableAlt, EnableAlt, "Ignores Disable's limitation
     /// of being unable to disable references that have an Enable Parent"; hypothesis: until
     /// SetEnableParent changes their parent]. Not saved.
-    own_enable: BTreeSet<FormId>,
+    own_enable: FormMap<()>,
     /// Monotonic identity for this `World` instance, used by caches that track incremental
     /// reference mutations against `World::refs`.
     instance_id: u64,
-    /// References inserted into, removed from, or mutably borrowed via `World::refs` since
-    /// the last [`World::take_touched_refs`].
-    touched_refs: std::collections::BTreeSet<FormId>,
+    /// General reference mutations, including pose writes. Sorted only when drained.
+    touched_refs: FormMap<()>,
+    /// References whose cell, actor classification, or presence may have changed.
+    effect_membership_dirty: BTreeSet<FormId>,
+    live_open: Mutex<LiveOpenIndex>,
+    actor_effect_revision: u64,
+    ref_membership_revision: u64,
     /// Unique per-world epoch for dynamic-reference caches (`dropped::sync_drawn`,
     /// `mines::tick`), starting from `next_world_serial()` [design].
     created_epoch: u64,
-    /// Monotonic counter bumped only for non-actor dynamic references (dropped items,
-    /// markers, thrown mines, etc.) so walking spawned NPCs do not invalidate
-    /// `dropped::sync_drawn` or `mines::tick` [design].
-    non_actor_created_gen: u64,
-    /// Candidate non-actor dynamic references (`>= FormId::FIRST_DYNAMIC`, not NPC_/CREA/LVLN/LVLC)
-    /// currently present in `self.refs`, so `dropped::sync_drawn` iterates O(non-actor drops)
-    /// instead of scanning thousands of dynamic actors [design].
-    non_actor_created: std::collections::BTreeSet<FormId>,
+    /// Runtime-base changes through get() are reconciled before indexed reads.
+    created_membership: Mutex<CreatedMembership>,
     next_dynamic: u32,
     rng: ChaCha8Rng,
     /// Co-op replication: the references whose state was reached for writing
@@ -774,6 +810,72 @@ pub struct World<'a> {
     /// ([`World::take_touched`]). `None`, the default and always in single player:
     /// nothing is kept [design]. Not saved.
     touched: Option<std::collections::BTreeSet<FormId>>,
+}
+
+/// Mutations to level selection can change an actor's resolved template and spells.
+#[derive(Default)]
+pub(crate) struct LevelInputs<T> {
+    values: T,
+    revision: u64,
+}
+
+impl<T> std::ops::Deref for LevelInputs<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.values
+    }
+}
+
+impl<T> std::ops::DerefMut for LevelInputs<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.revision = self.revision.wrapping_add(1);
+        &mut self.values
+    }
+}
+
+/// Position in one world's bounded non-actor reference change history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NonActorCreatedCursor {
+    epoch: u64,
+    sequence: u64,
+}
+
+const NON_ACTOR_CREATED_HISTORY: usize = 4096;
+
+#[derive(Default)]
+struct CreatedMembership {
+    actors: Arc<BTreeSet<FormId>>,
+    non_actors: BTreeSet<FormId>,
+    non_actor_ids: Option<Arc<[FormId]>>,
+    non_actor_gen: u64,
+    non_actor_changes: VecDeque<FormId>,
+    dirty: BTreeSet<FormId>,
+}
+
+impl CreatedMembership {
+    fn update(&mut self, id: FormId, actor: bool, live: bool, exists: bool) {
+        let actor_live = actor && live;
+        if self.actors.contains(&id) != actor_live {
+            if actor_live {
+                Arc::make_mut(&mut self.actors).insert(id);
+            } else {
+                Arc::make_mut(&mut self.actors).remove(&id);
+            }
+        }
+        let non_actor = exists && !actor;
+        let changed = if non_actor { self.non_actors.insert(id) } else { self.non_actors.remove(&id) };
+        if changed {
+            self.non_actor_ids = None;
+        }
+        if changed || non_actor {
+            if self.non_actor_changes.len() == NON_ACTOR_CREATED_HISTORY {
+                self.non_actor_changes.pop_front();
+            }
+            self.non_actor_changes.push_back(id);
+            self.non_actor_gen = self.non_actor_gen.wrapping_add(1);
+        }
+    }
 }
 
 impl<'a> World<'a> {
@@ -801,16 +903,16 @@ impl<'a> World<'a> {
             weight_rules: BTreeMap::new(),
             inventory_sources: BTreeMap::new(),
             created_inventory_sources: BTreeMap::new(),
-            clone_items: BTreeMap::new(),
+            clone_items: FormMap::default(),
             item_overrides: BTreeMap::new(),
             setting_changes: BTreeMap::new(),
             power_armor_training: false,
             player_equips_broken: false,
             player_ignores_keys: false,
             no_lock_encounter_zone_levels: false,
-            zone_levels: BTreeMap::new(),
+            zone_levels: LevelInputs::default(),
             zone_respawns: BTreeMap::new(),
-            ref_levels: BTreeMap::new(),
+            ref_levels: LevelInputs::default(),
             death_items: BTreeMap::new(),
             deleted_created: BTreeMap::new(),
             lock_serial: serial,
@@ -819,15 +921,18 @@ impl<'a> World<'a> {
             presence_full_serial: serial,
             presence_log: Vec::new(),
             container_respawns: BTreeMap::new(),
-            zone_session: ZoneSession::default(),
-            enable_parent_edits: BTreeMap::new(),
+            zone_session: LevelInputs::default(),
+            enable_parent_edits: FormMap::default(),
             dynamic_enable_parents: BTreeSet::new(),
-            own_enable: std::collections::BTreeSet::new(),
+            own_enable: FormMap::default(),
             instance_id: serial,
-            touched_refs: std::collections::BTreeSet::new(),
+            touched_refs: FormMap::default(),
+            effect_membership_dirty: BTreeSet::new(),
+            live_open: Mutex::default(),
+            actor_effect_revision: 0,
+            ref_membership_revision: 0,
             created_epoch: serial,
-            non_actor_created_gen: 1,
-            non_actor_created: std::collections::BTreeSet::new(),
+            created_membership: Mutex::new(CreatedMembership { non_actor_gen: 1, ..Default::default() }),
             next_dynamic: FormId::FIRST_DYNAMIC.0,
             rng: ChaCha8Rng::seed_from_u64(cfg.seed),
             touched: None,
@@ -839,10 +944,33 @@ impl<'a> World<'a> {
         self.instance_id
     }
 
-    /// Drain references inserted into, removed from, or mutably borrowed in `World::refs`
-    /// since the last call.
-    pub fn take_touched_refs(&mut self) -> std::collections::BTreeSet<FormId> {
-        std::mem::take(&mut self.touched_refs)
+    /// Drain references inserted into, removed from, or mutably borrowed in `World::refs`.
+    pub fn take_touched_refs(&mut self) -> BTreeSet<FormId> {
+        self.touched_refs.drain().map(|(id, ())| id).collect()
+    }
+
+    /// Drain changes that may affect membership of the loaded actor-effect set.
+    /// A pose update within the same cell does not affect membership.
+    pub fn take_effect_membership_changes(&mut self) -> BTreeSet<FormId> {
+        std::mem::take(&mut self.effect_membership_dirty)
+    }
+
+    fn mark_membership_and_open_dirty(&mut self, id: FormId) {
+        self.ref_membership_revision = self.ref_membership_revision.wrapping_add(1);
+        self.mark_ref_indices_dirty(id);
+    }
+
+    fn mark_ref_indices_dirty(&mut self, id: FormId) {
+        self.effect_membership_dirty.insert(id);
+        self.live_open.get_mut().unwrap_or_else(|e| e.into_inner()).mark_dirty(id);
+    }
+
+    /// Visit materialized references whose live open flag is set, in FormID order.
+    /// The callback runs while the index is locked.
+    pub fn for_each_live_open(&self, f: impl FnMut(FormId)) {
+        let mut index = self.live_open.lock().unwrap_or_else(|e| e.into_inner());
+        index.sync(&self.refs);
+        index.open.iter().copied().for_each(f);
     }
 
     /// Keep (or stop keeping) the references whose state is reached for writing, for a
@@ -916,16 +1044,67 @@ impl<'a> World<'a> {
         self.created_epoch
     }
 
-    /// Monotonic revision bumped whenever a non-actor dynamic reference is created or
-    /// mutated [design].
+    /// Monotonic revision bumped whenever a non-actor dynamic reference is created or mutated.
     pub fn non_actor_created_gen(&self) -> u64 {
-        self.non_actor_created_gen
+        self.created_membership().non_actor_gen
     }
 
-    /// Dynamic references (`>= FormId::FIRST_DYNAMIC`) whose base is not an actor or
-    /// actor leveled list, for `dropped::sync_drawn` [design].
+    /// Return the latest cursor and whether all changes since the supplied cursor are
+    /// available. On a miss, rebuild from [Self::non_actor_created] before using that
+    /// cursor. IDs can repeat or name references that are no longer members.
+    pub fn non_actor_created_changes(
+        &self, since: Option<NonActorCreatedCursor>, out: &mut Vec<FormId>,
+    ) -> (NonActorCreatedCursor, bool) {
+        let membership = self.created_membership();
+        let latest = NonActorCreatedCursor { epoch: self.created_epoch, sequence: membership.non_actor_gen };
+        let history = &membership.non_actor_changes;
+        out.clear();
+        if let Some(since) = since.filter(|since| since.epoch == latest.epoch) {
+            if let Some(count) = latest.sequence.checked_sub(since.sequence).filter(|&count| count <= history.len() as u64) {
+                out.extend(history.iter().skip(history.len() - count as usize).copied());
+                return (latest, true);
+            }
+        }
+        (latest, false)
+    }
+
+    /// Read one current member of [Self::non_actor_created], including a deleted state
+    /// until it is reaped. Presence and rendering filters are the consumer's choice.
+    pub fn non_actor_created_ref(&self, id: FormId) -> Option<&RefState> {
+        let state = self.refs.get(&id)?;
+        (id.is_dynamic() && !self.is_actor_sig(state.base)).then_some(state)
+    }
+
+    /// Dynamic actors that have not been deleted, in FormID order.
+    pub fn actor_created(&self) -> Arc<BTreeSet<FormId>> {
+        Arc::clone(&self.created_membership().actors)
+    }
+
+    /// Dynamic references whose base is not an actor or actor leveled list, in FormID order.
     pub fn non_actor_created(&self) -> impl Iterator<Item = (FormId, &RefState)> {
-        self.non_actor_created.iter().filter_map(|&id| self.refs.get(&id).map(|s| (id, s)))
+        let mut membership = self.created_membership();
+        let ids = match &membership.non_actor_ids {
+            Some(ids) => Arc::clone(ids),
+            None => {
+                let ids: Arc<[FormId]> = membership.non_actors.iter().copied().collect::<Vec<_>>().into();
+                membership.non_actor_ids = Some(Arc::clone(&ids));
+                ids
+            }
+        };
+        (0..ids.len()).map(move |slot| {
+            let id = ids[slot];
+            (id, &self.refs[&id])
+        })
+    }
+
+    fn created_membership(&self) -> std::sync::MutexGuard<'_, CreatedMembership> {
+        let mut membership = self.created_membership.lock().unwrap_or_else(|e| e.into_inner());
+        for id in std::mem::take(&mut membership.dirty) {
+            let state = self.refs.get(&id);
+            let actor = state.is_some_and(|s| self.is_actor_sig(s.base));
+            membership.update(id, actor, state.is_some_and(|s| !s.deleted()), state.is_some());
+        }
+        membership
     }
 
     #[inline]
@@ -935,16 +1114,11 @@ impl<'a> World<'a> {
 
     #[inline]
     fn note_dynamic_touch(&mut self, id: FormId, base: Option<FormId>) {
-        if id >= FormId::FIRST_DYNAMIC {
-            let is_actor = base.is_some_and(|b| self.is_actor_sig(b));
-            if !is_actor {
-                self.non_actor_created_gen = self.non_actor_created_gen.wrapping_add(1);
-                if self.refs.contains_key(&id) || base.is_some() {
-                    self.non_actor_created.insert(id);
-                } else {
-                    self.non_actor_created.remove(&id);
-                }
-            }
+        if id.is_dynamic() {
+            let actor = base.is_some_and(|b| self.is_actor_sig(b));
+            let live = self.refs.get(&id).is_some_and(|s| !s.deleted());
+            self.created_membership.get_mut().unwrap_or_else(|e| e.into_inner())
+                .update(id, actor, live, base.is_some());
         }
     }
 
@@ -1056,15 +1230,52 @@ impl<'a> World<'a> {
 
     /// The current state of `id`, creating it from the placement data on first use.
     pub fn get(&mut self, id: FormId) -> Result<&mut RefState, SimError> {
-        if let Some(t) = self.touched.as_mut() {
-            t.insert(id);
+        // The returned mutable reference can change its base, cell, open flag or inventory.
+        self.ref_for_mutation(id, true)
+    }
+
+    fn ref_for_mutation(&mut self, id: FormId, may_change_membership: bool) -> Result<&mut RefState, SimError> {
+        let materialized = self.prepare_ref_mutation(id)?;
+        if materialized || may_change_membership {
+            self.ref_membership_revision = self.ref_membership_revision.wrapping_add(1);
         }
-        if id >= FormId::FIRST_DYNAMIC {
-            if let Some(base) = self.refs.get(&id).map(|r| r.base) {
-                self.note_dynamic_touch(id, Some(base));
-            }
+        self.mark_ref_indices_dirty(id);
+        self.cell_index.get_mut().unwrap_or_else(|e| e.into_inner()).mark_dirty(id);
+        if id.is_dynamic() {
+            self.created_membership.get_mut().unwrap_or_else(|e| e.into_inner()).dirty.insert(id);
         }
-        if !self.refs.contains_key(&id) {
+        self.actor_effect_revision = self.actor_effect_revision.wrapping_add(1);
+        Ok(self.refs.get_mut(&id).expect("prepared reference"))
+    }
+
+    /// An engine pose update can change cell membership, but cannot change equipment.
+    pub fn set_actor_pose(&mut self, id: FormId, cell: Option<FormId>, pos: [f32; 3], heading: f32) -> Result<(), SimError> {
+        let materialized = self.prepare_ref_mutation(id)?;
+        let state = self.refs.get_mut(&id).expect("prepared reference");
+        let changed = materialized || state.cell != cell;
+        state.cell = cell;
+        state.pos = pos;
+        state.rot[2] = heading;
+        let base = state.base;
+        if id.is_dynamic() && !self.is_actor_sig(base) {
+            self.created_membership.get_mut().unwrap_or_else(|e| e.into_inner()).dirty.insert(id);
+        }
+        if changed {
+            self.ref_membership_revision = self.ref_membership_revision.wrapping_add(1);
+            self.effect_membership_dirty.insert(id);
+            self.cell_index.get_mut().unwrap_or_else(|e| e.into_inner()).mark_dirty(id);
+            self.actor_effect_revision = self.actor_effect_revision.wrapping_add(1);
+        }
+        if materialized {
+            self.live_open.get_mut().unwrap_or_else(|e| e.into_inner()).mark_dirty(id);
+        }
+        Ok(())
+    }
+
+    fn prepare_ref_mutation(&mut self, id: FormId) -> Result<bool, SimError> {
+        self.touch(id);
+        let materialized = !self.refs.contains_key(&id);
+        if materialized {
             if self.deleted_created.contains_key(&id) {
                 return Err(SimError::Deleted(id));
             }
@@ -1081,9 +1292,8 @@ impl<'a> World<'a> {
                 self.note_presence(Some(id));
             }
         }
-        self.touched_refs.insert(id);
-        self.cell_index.get_mut().unwrap_or_else(|e| e.into_inner()).mark_dirty(id);
-        Ok(self.refs.get_mut(&id).expect("inserted above"))
+        self.touched_refs.insert(id, ());
+        Ok(materialized)
     }
 
     /// The base form a reference not yet materialised starts from, as [`World::initial`]
@@ -1259,12 +1469,13 @@ impl<'a> World<'a> {
                 // Skip 0%-condition broken armor during NPC auto-outfitting/review
                 // [observed 2026-11-25: w6d7_33_npc_auto_outfit_and_additem_review_equipment].
                 (it.kind == ItemKind::Armor && inv.condition_in_use(i).is_some_and(|c| c > 0.0)).then(|| {
+                    let overrides = self.item_override(i);
                     (
                         o,
                         i,
-                        self.effective_armor_dt(i).unwrap_or(0.0),
-                        self.effective_armor_dr(i).unwrap_or(0.0),
-                        self.effective_slots(i).unwrap_or(0),
+                        overrides.and_then(|o| o.armor_dt).or(it.armor_dt).unwrap_or(0.0),
+                        overrides.and_then(|o| o.armor_dr).or(it.armor_dr).unwrap_or(0.0),
+                        overrides.and_then(|o| o.slots).or(it.slots).unwrap_or(0),
                     )
                 })
             })
@@ -1341,7 +1552,14 @@ impl<'a> World<'a> {
     /// stood next to her, and still 1 after the player left her cell.] Called by the
     /// rules when a cell loads (`fnv_game::Game::set_loaded`).
     pub fn outfit(&mut self, id: FormId) -> Result<bool, SimError> {
-        if id == FormId::PLAYER_REF || self.get(id)?.outfitted {
+        if id == FormId::PLAYER_REF {
+            return Ok(false);
+        }
+        if self.peek(id).is_some_and(|s| s.outfitted) {
+            self.touch(id);
+            return Ok(false);
+        }
+        if self.get(id)?.outfitted {
             return Ok(false);
         }
         let base = self.get(id)?.base;
@@ -1450,7 +1668,7 @@ impl<'a> World<'a> {
     }
 
     fn inventory(&mut self, id: FormId) -> Result<&mut Inventory, SimError> {
-        let s = self.get(id)?;
+        let s = self.ref_for_mutation(id, false)?;
         if s.deleted() {
             return Err(SimError::Deleted(id));
         }
@@ -1526,7 +1744,10 @@ impl<'a> World<'a> {
 
     /// Effective `Item::non_playable_biped` (non-playable armour) honoring session overrides.
     pub fn effective_non_playable_biped(&self, item: FormId) -> bool {
-        self.resolve_item(item).is_some_and(|it| it.kind == ItemKind::Armor) && self.effective_non_playable(item)
+        self.resolve_item(item).is_some_and(|it| {
+            it.kind == ItemKind::Armor
+                && self.item_override(item).and_then(|o| o.non_playable).unwrap_or(it.non_playable)
+        })
     }
 
     /// Effective armour DT (`DNAM/dt`) for `item`.
@@ -1881,7 +2102,8 @@ impl<'a> World<'a> {
             self.next_dynamic += 1;
             self.note_presence(Some(id));
             self.touch(id);
-            self.touched_refs.insert(id);
+            self.touched_refs.insert(id, ());
+            self.mark_membership_and_open_dirty(id);
             self.sorted_refs.insert(id);
             self.cell_index.get_mut().unwrap_or_else(|e| e.into_inner()).mark_dirty(id);
             self.refs.insert(
@@ -2014,6 +2236,11 @@ impl<'a> World<'a> {
     /// Only a materialised actor is read ([`World::peek`]); `equip_at` materialises it.
     pub fn equip_check(&self, actor: FormId, item: FormId, at: Pick) -> Result<bool, SimError> {
         self.equip_check_inner(actor, item, at, false)
+    }
+
+    /// The preflight used by scripted EquipItem, including its broken-weapon rule.
+    pub fn equip_scripted_check(&self, actor: FormId, item: FormId) -> Result<bool, SimError> {
+        self.equip_check_inner(actor, item, Pick::ANY, true)
     }
 
     fn equip_check_inner(&self, actor: FormId, item: FormId, at: Pick, allow_broken: bool) -> Result<bool, SimError> {
@@ -2184,12 +2411,17 @@ impl<'a> World<'a> {
     /// The capacity also holds the game layer's bonus ([`World::set_carry_bonus`]).
     fn inventory_totals(&mut self, actor: FormId) -> Result<crate::inventory::Totals, SimError> {
         self.inventory(actor)?;
+        self.inspect_inventory_totals(actor)
+    }
+
+    fn inspect_inventory_totals(&self, actor: FormId) -> Result<crate::inventory::Totals, SimError> {
         let (forms, hardcore) = (self.forms, self.cfg.hardcore);
         let rules = self.weight_rules(actor);
-        let inv = self.refs.get(&actor).and_then(|s| s.inventory.as_ref()).ok_or(SimError::NoInventory(actor))?;
+        let inv = self.inspect_inventory(actor)?;
         Ok(inv.totals_with_overrides(forms, hardcore, &rules, |id| {
             let it = self.resolve_item(id)?;
-            Some((it, self.item_override(id).and_then(|o| o.weight), self.effective_power_armor(id)))
+            let item_override = self.item_override(id);
+            Some((it, item_override.and_then(|o| o.weight), item_override.and_then(|o| o.power_armor).unwrap_or(it.power_armor)))
         }))
     }
 
@@ -2226,6 +2458,23 @@ impl<'a> World<'a> {
         Ok(self.inventory_totals(actor)?.weight)
     }
 
+    /// An existing inventory, without materializing its reference or exposing a deleted one.
+    pub fn inspect_inventory(&self, holder: FormId) -> Result<&Inventory, SimError> {
+        if self.deleted_created.contains_key(&holder) {
+            return Err(SimError::Deleted(holder));
+        }
+        let state = self.peek(holder).ok_or(SimError::NoInventory(holder))?;
+        if state.deleted() {
+            return Err(SimError::Deleted(holder));
+        }
+        state.inventory.as_ref().ok_or(SimError::NoInventory(holder))
+    }
+
+    /// The weight already present in memory, without initializing an inventory.
+    pub fn inspect_carried_weight(&self, actor: FormId) -> Result<f64, SimError> {
+        Ok(self.inspect_inventory_totals(actor)?.weight)
+    }
+
     /// What a carrier's perks do to the weight it carries (none: every item its own weight).
     pub fn set_weight_rules(&mut self, actor: FormId, rules: crate::inventory::WeightRules) {
         if rules.is_none() {
@@ -2260,49 +2509,115 @@ impl<'a> World<'a> {
     /// [hypothesis: GECK wiki "Enable Parent"; to be captured] Does not materialise
     /// anything, so it never consumes randomness.
     pub fn is_enabled(&self, id: FormId) -> Result<bool, SimError> {
-        let own = |w: &World, id: FormId| -> Option<bool> {
-            match w.refs.get(&id) {
-                Some(s) => Some(s.enabled()),
-                None => w.placed.get(id).map(|p| !p.initially_disabled()),
-            }
-        };
-        let start = own(self, id).ok_or(SimError::UnknownRef(id))?;
-        let first_parent = if !self.own_enable.is_empty() && self.own_enable.contains(&id) {
+        self.enabled_inner(id, PlacedHot::NO_SLOT, false)
+    }
+
+    /// Whether the reference exists, has not been deleted, and is effectively enabled.
+    pub fn present(&self, id: FormId) -> bool {
+        self.present_or(id, false)
+    }
+
+    /// Use the caller's presence policy for reference kinds absent from the simulation.
+    pub fn present_or(&self, id: FormId, untracked: bool) -> bool {
+        self.enabled_inner(id, PlacedHot::NO_SLOT, true).unwrap_or(untracked)
+    }
+
+    /// As `is_enabled`, reusing a previously resolved authored row when it matches.
+    pub fn enabled_with_slot(&self, id: FormId, slot: u32) -> Result<bool, SimError> {
+        self.enabled_inner(id, slot, false)
+    }
+
+    /// As `present`, reusing a previously resolved authored row when it matches.
+    /// The slot is only a hint. Deletion, enable flags and parent overrides are read
+    /// from the live world, so the hint can be kept across callbacks.
+    pub fn present_with_slot(&self, id: FormId, slot: u32) -> bool {
+        self.enabled_inner(id, slot, true).unwrap_or(false)
+    }
+
+    fn enabled_inner(&self, id: FormId, slot: u32, require_present: bool) -> Result<bool, SimError> {
+        let state = self.refs.get(&id);
+        if require_present && state.is_some_and(RefState::deleted) {
+            return Ok(false);
+        }
+        let own_override = self.own_enable.contains_key(&id);
+        let edit = if own_override || self.enable_parent_edits.is_empty() {
             None
         } else {
-            self.enable_parent(id)
+            self.enable_parent_edits.get(&id)
         };
-        let Some(mut ep) = first_parent else {
+        let placed = if state.is_none() || (!own_override && edit.is_none()) {
+            self.placed.hot_for_slot(id, slot)
+        } else {
+            None
+        };
+        let start = match state {
+            Some(s) => s.enabled(),
+            None => placed.ok_or(SimError::UnknownRef(id))?.flags & PlacedHot::DISABLED == 0,
+        };
+        let parent = if own_override {
             return Ok(start);
+        } else if let Some(edit) = edit {
+            edit.map(|p| (p.reference, PlacedHot::NO_SLOT, p.opposite))
+        } else {
+            placed.filter(|p| p.flags & PlacedHot::HAS_PARENT != 0)
+                .map(|p| (p.parent_id, p.parent_slot, p.flags & PlacedHot::OPPOSITE != 0))
         };
+        let Some(parent) = parent else { return Ok(start) };
+        Ok(self.enabled_through_parents(id, start, parent))
+    }
+
+    #[cold]
+    fn enabled_through_parents(&self, id: FormId, start: bool, mut parent: (FormId, u32, bool)) -> bool {
         let mut invert = false;
         let mut seen_inline = [FormId(0); 8];
         seen_inline[0] = id;
-        let mut seen_len = 1usize;
-        let mut seen_overflow: Vec<FormId> = Vec::new();
+        let mut seen_len = 1;
+        let mut seen_overflow = Vec::new();
         loop {
-            let already_seen = seen_inline[..seen_len].contains(&ep.reference)
-                || (!seen_overflow.is_empty() && seen_overflow.contains(&ep.reference));
-            if already_seen || own(self, ep.reference).is_none() {
-                return Ok(start);
+            let (cur, slot, opposite) = parent;
+            if seen_inline[..seen_len].contains(&cur) || seen_overflow.contains(&cur) {
+                return start;
             }
-            invert ^= ep.opposite;
             if seen_len < seen_inline.len() {
-                seen_inline[seen_len] = ep.reference;
+                seen_inline[seen_len] = cur;
                 seen_len += 1;
             } else {
-                seen_overflow.push(ep.reference);
+                seen_overflow.push(cur);
             }
-            let cur = ep.reference;
-            let parent = if !self.own_enable.is_empty() && self.own_enable.contains(&cur) {
-                None
+
+            let state = self.refs.get(&cur);
+            let own_override = self.own_enable.contains_key(&cur);
+            let edit = self.enable_parent_edits.get(&cur);
+            let placed = if state.is_none() || (!own_override && edit.is_none()) {
+                if slot != PlacedHot::NO_SLOT {
+                    Some(self.placed.hot_at(slot))
+                } else {
+                    self.placed.hot(cur).map(|(_, row)| row)
+                }
             } else {
-                self.enable_parent(cur)
+                None
             };
-            match parent {
-                Some(next) => ep = next,
-                None => return Ok(own(self, cur).unwrap_or(start) ^ invert),
+            let Some(enabled) = state.map(RefState::enabled)
+                .or_else(|| placed.map(|p| p.flags & PlacedHot::DISABLED == 0))
+            else {
+                return start;
+            };
+            invert ^= opposite;
+            match Self::effective_parent(placed, own_override, edit) {
+                Some(next) => parent = next,
+                None => return enabled ^ invert,
             }
+        }
+    }
+
+    fn effective_parent(placed: Option<PlacedHot>, own_override: bool, edit: Option<&Option<EnableParent>>) -> Option<(FormId, u32, bool)> {
+        if own_override {
+            None
+        } else if let Some(edit) = edit {
+            edit.map(|p| (p.reference, PlacedHot::NO_SLOT, p.opposite))
+        } else {
+            let row = placed.filter(|row| row.flags & PlacedHot::HAS_PARENT != 0)?;
+            Some((row.parent_id, row.parent_slot, row.flags & PlacedHot::OPPOSITE != 0))
         }
     }
 
@@ -2314,7 +2629,12 @@ impl<'a> World<'a> {
                 return *e;
             }
         }
-        self.placed.get(id).and_then(|p| p.enable_parent)
+        let (_, row) = self.placed.hot(id)?;
+        (row.flags & PlacedHot::HAS_PARENT != 0).then_some(EnableParent {
+            reference: row.parent_id,
+            opposite: row.flags & PlacedHot::OPPOSITE != 0,
+            pop_in: row.flags & PlacedHot::POP_IN != 0,
+        })
     }
 
     /// SetEnableParent: `parent` (none: no parent) in place of the record's, not
@@ -2337,7 +2657,7 @@ impl<'a> World<'a> {
     /// DisableAlt / EnableAlt: from now on the reference's own flag counts, not its enable
     /// parent's state (`own_enable`).
     pub fn keep_own_enable(&mut self, id: FormId) {
-        if self.own_enable.insert(id) {
+        if self.own_enable.insert(id, ()).is_none() {
             self.note_presence(Some(id));
         }
     }
@@ -2345,7 +2665,7 @@ impl<'a> World<'a> {
     /// Whether the reference's own flag counts over its enable parent
     /// ([`World::keep_own_enable`]).
     pub fn keeps_own_enable(&self, id: FormId) -> bool {
-        self.own_enable.contains(&id)
+        self.own_enable.contains_key(&id)
     }
 
     /// Current value of a global.
@@ -2526,10 +2846,10 @@ impl<'a> World<'a> {
                 t.insert(*id);
             }
             self.refs.remove(id);
-            self.touched_refs.insert(*id);
+            self.touched_refs.insert(*id, ());
+            self.mark_membership_and_open_dirty(*id);
             self.sorted_refs.remove(id);
             self.cell_index.get_mut().unwrap_or_else(|e| e.into_inner()).mark_dirty(*id);
-            self.non_actor_created.remove(id);
             self.note_presence(Some(*id));
             // Made anew: its level is fixed again when the cell is entered.
             self.ref_levels.remove(id);
@@ -2673,6 +2993,22 @@ impl<'a> World<'a> {
         self.presence_serial
     }
 
+    /// Pair with the world and placement-table identities when caching reference
+    /// membership. Whole-state writes through `get` also advance this revision.
+    pub fn ref_membership_revision(&self) -> u64 {
+        self.ref_membership_revision
+    }
+
+    /// Mutable access that can change an actor's equipment, base or cell.
+    pub fn actor_effect_revision(&self) -> [u64; 4] {
+        [
+            self.actor_effect_revision,
+            self.ref_levels.revision,
+            self.zone_levels.revision,
+            self.zone_session.revision,
+        ]
+    }
+
     /// Unique per-`World` epoch for incremental presence consumers [design].
     pub fn presence_epoch(&self) -> u64 {
         self.presence_epoch
@@ -2772,7 +3108,8 @@ impl<'a> World<'a> {
         let outfitted = self.equip_default(base, &mut inventory);
         self.note_presence(Some(id));
         self.touch(id);
-        self.touched_refs.insert(id);
+        self.touched_refs.insert(id, ());
+        self.mark_membership_and_open_dirty(id);
         self.sorted_refs.insert(id);
         self.cell_index.get_mut().unwrap_or_else(|e| e.into_inner()).mark_dirty(id);
         self.refs.insert(
@@ -2806,22 +3143,33 @@ impl<'a> World<'a> {
     }
 
     /// Admit a known original's direct temporary alias without losing its identity.
-    /// Inventory/actor/clone chains and changed descriptors are outside this preview.
+    /// Other item types, actors, clone chains and changed descriptors are outside this preview.
     pub fn place_temporary_scene_base(&mut self, alias: FormId, descriptor: TemporarySceneBase, cell: Option<FormId>, pos: [f32; 3], rot: [f32; 3], count: i32) -> Result<FormId, SimError> {
-        // Inert model admission only. Doors, furniture, activators and actors need
-        // additional interaction/script contracts beyond a selected model path.
-        let supported = self.forms.sig(descriptor.original).is_some_and(|sig| matches!(&sig, b"STAT" | b"MSTT" | b"PROJ"));
+        // Model-only scene bases and pickup-capable MISC. Other interactive types
+        // need their own behavior before they can be placed as clones.
+        let supported = self.forms.sig(descriptor.original).is_some_and(TemporarySceneBase::supports_kind);
         if !supported || self.forms.sig(alias).is_some() || self.temporary_scene_bases.get(&alias).is_some_and(|old| old != &descriptor) {
             return Err(SimError::UnsupportedTemporaryBase(alias));
         }
         let reference = self.place(descriptor.original, cell, pos, rot, count)?;
         self.refs.get_mut(&reference).expect("place inserted this reference").base = alias;
+        self.note_dynamic_touch(reference, Some(alias));
         self.temporary_scene_bases.insert(alias, descriptor);
         Ok(reference)
     }
 
     pub fn temporary_scene_base(&self, base: FormId) -> Option<&TemporarySceneBase> {
         self.temporary_scene_bases.get(&base)
+    }
+
+    /// Definition used for activation and targeting. An admitted MISC alias borrows
+    /// its original's item metadata while the reference keeps the alias as its base.
+    pub fn activation_base(&self, base: FormId) -> Option<&BaseForm> {
+        self.forms.get(self.activation_base_id(base))
+    }
+
+    fn activation_base_id(&self, base: FormId) -> FormId {
+        self.temporary_scene_base(base).map(|d| d.original).filter(|&original| self.forms.sig(original) == Some(*b"MISC")).unwrap_or(base)
     }
 
     /// The preview freezes both a placed alias and the original it inherits from.
@@ -2990,10 +3338,19 @@ impl<'a> World<'a> {
         self.activate_as(actor, target, true)
     }
 
+    /// Whether an item base permits an ordinary pickup. Scripted activation also
+    /// takes non-playable weapons and ammo and books marked Can't be Taken.
+    pub fn can_take_item_by_hand(&self, item: FormId) -> bool {
+        self.forms.item(item).is_some_and(|it| {
+            !(it.cant_be_taken
+                || (matches!(it.kind, ItemKind::Weapon | ItemKind::Ammo) && self.effective_non_playable(item)))
+        })
+    }
+
     fn activate_as(&mut self, actor: FormId, target: FormId, scripted: bool) -> Result<Activation, SimError> {
         self.get(actor)?;
         let t = self.get(target)?.clone();
-        let base = self.forms.get(t.base);
+        let base = self.forms.get(self.activation_base_id(t.base));
         let script = base.and_then(|b| b.script);
         let done = |outcome, unlocked_with| Activation { outcome, unlocked_with, script };
         // Scripted activation of an item gives its stack on every call, whether the
@@ -3002,18 +3359,11 @@ impl<'a> World<'a> {
         // reference activated three times gave 1, 2, 3 stimpaks; a hand-taken one gave
         // another; a never-taken cap disabled with `Disable` still gave a cap and stayed
         // disabled; GetDisabled and GetParentCell do not change after a pick-up]
-        if let Some(BaseData::Item(it)) = base.map(|b| &b.data) {
-            // A non-playable weapon or ammo lying in the world cannot be picked up
-            // [documented: GECK wiki "Unplayable Items"; scripted activation is not
-            // covered there and still gives it, hypothesis].
-            if !scripted && self.effective_non_playable(t.base) && matches!(it.kind, ItemKind::Weapon | ItemKind::Ammo) {
-                return Ok(done(Outcome::NoDefault { sig: base.map(|b| String::from_utf8_lossy(&b.sig).into_owned()).unwrap_or_default() }, None));
-            }
-            // A placed book flagged "Can't be Taken" stays where it is (skill-books.md
-            // §4) [hypothesis: by the flag's name; the GECK wiki Book page calls the flag
-            // unused; scripted activation still gives it, as for non-playable items].
-            if !scripted && it.cant_be_taken {
-                return Ok(done(Outcome::NoDefault { sig: base.map(|b| String::from_utf8_lossy(&b.sig).into_owned()).unwrap_or_default() }, None));
+        if let Some(base) = base.filter(|b| matches!(&b.data, BaseData::Item(_))) {
+            // Non-playable weapons and ammo [documented: GECK wiki "Unplayable Items"]
+            // and books flagged Can't be Taken (skill-books.md §4) stay in the world.
+            if !scripted && !self.can_take_item_by_hand(t.base) {
+                return Ok(done(Outcome::NoDefault { sig: String::from_utf8_lossy(&base.sig).into_owned() }, None));
             }
             let count = if scripted { t.count.min(1) } else { t.count };
             // A placed weapon's own ammo (XAMT, XAMC) comes with it the first time it is
@@ -3120,6 +3470,11 @@ impl<'a> World<'a> {
         self.deleted_created.get(&id).copied()
     }
 
+    /// Seed, stream and word position of the simulation RNG, without drawing from it.
+    pub fn simulation_rng_state(&self) -> ([u8; 32], u64, u128) {
+        (self.rng.get_seed(), self.rng.get_stream(), self.rng.get_word_pos())
+    }
+
     /// The world's state for a save. A created reference that was deleted (picked up, a
     /// shot that is over) is kept as its FormID and base form only, not its whole state,
     /// so saves do not grow with every item dropped and picked up (#1002) [hypothesis: the
@@ -3165,7 +3520,7 @@ impl<'a> World<'a> {
             leveled_edits: std::mem::take(&mut self.leveled_edits),
             base_edits: std::mem::take(&mut self.base_edits),
             container_respawns: std::mem::take(&mut self.container_respawns),
-            zone_session: std::mem::take(&mut self.zone_session),
+            zone_session: std::mem::take(&mut *self.zone_session),
         }
     }
 
@@ -3175,7 +3530,7 @@ impl<'a> World<'a> {
         self.leveled_edits = s.leveled_edits;
         self.base_edits = s.base_edits;
         self.container_respawns = s.container_respawns;
-        self.zone_session = s.zone_session;
+        *self.zone_session = s.zone_session;
     }
 
     pub fn restore(forms: &'a FormStore, placed: &'a RefTable, s: &Snapshot) -> Result<World<'a>, String> {
@@ -3187,10 +3542,11 @@ impl<'a> World<'a> {
         w.refs = s.refs.iter().map(|(&k, v)| (k, v.clone())).collect();
         w.sorted_refs = s.refs.keys().copied().collect();
         for (&id, r) in s.refs.range(FormId::FIRST_DYNAMIC..) {
-            if !w.is_actor_sig(r.base) {
-                w.non_actor_created.insert(id);
-            }
+            w.note_dynamic_touch(id, Some(r.base));
         }
+        let membership = w.created_membership.get_mut().unwrap_or_else(|e| e.into_inner());
+        membership.non_actor_gen = 1;
+        membership.non_actor_changes.clear();
         w.globals = s.globals.clone();
         if let Ok(stored) = w.calendar() {
             w.fine_clock = clock::FineClock::restored(s.clock_hour.as_deref(), s.clock_days_passed.as_deref(), &stored);
@@ -3198,9 +3554,9 @@ impl<'a> World<'a> {
         w.detached_cells = s.detached_cells.clone();
         w.quest_objects = s.quest_objects.clone();
         w.leveled_added = s.leveled_added.clone();
-        w.zone_levels = s.zone_levels.clone();
+        *w.zone_levels = s.zone_levels.clone();
         w.zone_respawns = s.zone_respawns.clone();
-        w.ref_levels = s.ref_levels.clone();
+        *w.ref_levels = s.ref_levels.clone();
         w.death_items = s.death_items.clone();
         w.deleted_created = s.deleted_created.clone();
         w.created_inventory_sources = s.created_inventory_sources.clone();
@@ -3236,3 +3592,539 @@ impl<'a> World<'a> {
 #[cfg(test)]
 #[path = "non_actor_created_tests.rs"]
 mod non_actor_created_tests;
+
+#[cfg(test)]
+mod placed_presence_tests {
+    use super::*;
+
+    fn placement(id: FormId, flags: u32, parent: Option<(FormId, bool)>) -> PlacedRef {
+        PlacedRef {
+            id,
+            sig: *b"REFR",
+            edid: None,
+            base: FormId(0x100),
+            cell: Some(FormId(0x200)),
+            stored_in: None,
+            plugin: 0,
+            flags,
+            in_persistent_group: false,
+            pos: [0.0; 3],
+            rot: [0.0; 3],
+            scale: None,
+            count: None,
+            ammo: None,
+            health: None,
+            owner: None,
+            lock: None,
+            teleport: None,
+            enable_parent: parent.map(|(reference, opposite)| EnableParent { reference, opposite, pop_in: true }),
+            linked: None,
+            patrol_idle: None,
+            patrol_topic: None,
+            merchant_container: None,
+            marker_reputation: None,
+            open_by_default: false,
+            primitive: None,
+            activate_parents: Vec::new(),
+            parent_activate_only: false,
+            prompt: None,
+            radiation: None,
+            radius: None,
+            encounter_zone: None,
+            level_modifier: None,
+            map_marker: None,
+            radio: None,
+        }
+    }
+
+    #[test]
+    fn enabled_chain_matches_placed_runtime_and_deleted_states() {
+        let disabled = crate::refs::FLAG_INITIALLY_DISABLED;
+        let [root, mid, leaf, unknown] = [1, 2, 3, 4].map(FormId);
+        let mut refs = RefTable::default();
+        refs.refs.insert(leaf, placement(leaf, disabled, Some((mid, true))));
+        refs.refs.insert(root, placement(root, 0, None));
+        assert_eq!(refs.hot(leaf).unwrap().1.parent_slot, PlacedHot::NO_SLOT);
+        refs.refs.insert(mid, placement(mid, 0, Some((root, false))));
+        assert_eq!(refs.iter().map(|(&id, _)| id).collect::<Vec<_>>(), [root, mid, leaf]);
+        assert_eq!(refs.hot(leaf).unwrap().1.parent_slot, refs.hot(mid).unwrap().0);
+        refs.refs.get_mut(&root).unwrap().flags = disabled;
+
+        let mut forms = FormStore::default();
+        forms.sigs.insert(FormId(0x100), *b"MISC");
+        let mut world = World::new(&forms, &refs, SimConfig::default());
+        assert!(world.enable_parent(leaf).unwrap().pop_in);
+        assert!(!world.present(root));
+        assert!(!world.present(mid));
+        assert!(world.present(leaf));
+        world.set_enabled(root, true).unwrap();
+        assert!(!world.present(leaf));
+        world.set_deleted(root, true).unwrap();
+        assert!(world.is_enabled(root).unwrap());
+        assert!(!world.present(root));
+        assert!(world.present(mid), "a deleted parent's enable flag still propagates");
+
+        world.set_enable_parent(mid, Some(leaf));
+        assert!(!world.present(leaf), "a cycle falls back to the root query's own flag");
+        assert!(world.present(mid));
+        world.set_enable_parent(mid, Some(unknown));
+        assert!(!world.present(leaf), "a missing ancestor also falls back to the queried reference");
+        world.set_enable_parent(mid, None);
+        assert!(!world.present(leaf));
+        let dynamic = world.place(FormId(0x100), None, [0.0; 3], [0.0; 3], 1).unwrap();
+        world.set_enable_parent(mid, Some(dynamic));
+        assert!(!world.present(leaf));
+        world.set_enabled(dynamic, false).unwrap();
+        assert!(world.present(leaf));
+        world.keep_own_enable(mid);
+        assert!(!world.present(leaf));
+        assert!(world.keeps_own_enable(mid));
+        world.set_enable_parent(mid, Some(dynamic));
+        assert!(!world.keeps_own_enable(mid));
+        assert!(world.present(leaf));
+        world.set_enable_parent(leaf, Some(dynamic));
+        world.set_enable_parent(mid, Some(leaf));
+        assert_eq!(world.dynamic_enable_parents, BTreeSet::from([dynamic]));
+        world.set_enable_parent(leaf, Some(mid));
+        assert!(world.dynamic_enable_parents.is_empty());
+        assert!(!world.present(leaf), "a newly edited cycle uses the queried reference's flag");
+        assert!(!world.present(unknown));
+        assert!(matches!(world.is_enabled(unknown), Err(SimError::UnknownRef(id)) if id == unknown));
+    }
+
+    #[test]
+    fn long_enable_chain_keeps_own_override_priority_and_cycle_fallback() {
+        let mut refs = RefTable::default();
+        let ids: [FormId; 12] = std::array::from_fn(|i| FormId(0x100 + i as u32));
+        for (i, &id) in ids.iter().enumerate() {
+            let parent = ids.get(i + 1).map(|&parent| (parent, i == 8));
+            refs.refs.insert(id, placement(id, 0, parent));
+        }
+        let forms = FormStore::default();
+        let mut world = World::new(&forms, &refs, SimConfig::default());
+        let first = ids[0];
+        let tail = ids[11];
+        assert!(!world.present(first));
+        world.set_deleted(tail, true).unwrap();
+        assert!(!world.present(first));
+        assert!(world.is_enabled(tail).unwrap());
+        assert!(!world.present(tail));
+        world.set_enable_parent(tail, Some(first));
+        assert!(world.present(first), "a cycle beyond the inline slots uses the query's own flag");
+        world.keep_own_enable(tail);
+        assert!(!world.present(first), "forced own state takes precedence over the cycle");
+        world.set_enable_parent(first, Some(FormId(0x999)));
+        assert!(world.present(first), "a missing ancestor falls back to the queried reference");
+        world.set_enable_parent(first, None);
+        assert!(world.present(first));
+    }
+
+    #[test]
+    fn authored_slot_reads_live_presence_and_falls_back_on_mismatch() {
+        let [parent, child, other] = [1, 2, 3].map(FormId);
+        let mut refs = RefTable::default();
+        refs.refs.insert(parent, placement(parent, 0, None));
+        refs.refs.insert(child, placement(child, 0, Some((parent, true))));
+        refs.refs.insert(other, placement(other, crate::refs::FLAG_INITIALLY_DISABLED, None));
+        let forms = FormStore::default();
+        let mut world = World::new(&forms, &refs, SimConfig::default());
+        let slot = refs.hot(child).unwrap().0;
+        let wrong = refs.hot(other).unwrap().0;
+        let check = |w: &World, expected| {
+            assert_eq!(w.present(child), expected);
+            for hint in [slot, wrong, u32::MAX] {
+                assert_eq!(w.present_with_slot(child, hint), expected);
+                assert_eq!(w.enabled_with_slot(child, hint).unwrap(), w.is_enabled(child).unwrap());
+            }
+        };
+        check(&world, false);
+        assert!(world.peek(child).is_none());
+        let before_rng = world.snapshot().rng_word_pos;
+        world.set_enabled(parent, false).unwrap();
+        check(&world, true);
+        world.set_enable_parent(parent, Some(child));
+        check(&world, true);
+        world.set_enable_parent(parent, Some(FormId(44)));
+        check(&world, true);
+        world.keep_own_enable(child);
+        check(&world, true);
+        world.set_deleted(child, true).unwrap();
+        check(&world, false);
+        let replacement = world.get(other).unwrap().clone();
+        *world.get(child).unwrap() = replacement;
+        check(&world, false);
+        assert!(!world.peek(child).unwrap().deleted());
+        let saved = world.snapshot();
+        let restored = World::restore(&forms, &refs, &saved).unwrap();
+        // The save restores authored parenting and the saved parent's disabled state.
+        check(&restored, true);
+        assert_eq!(saved.rng_word_pos, before_rng);
+    }
+
+    #[test]
+    fn inventory_totals_share_weight_and_power_armor_override_precedence() {
+        use crate::forms::{ArmorClass, BaseForm, Item};
+        use crate::inventory::WeightRules;
+
+        let [base, clone, missing] = [FormId(0x100), FormId(0xff00_0001), FormId(0x102)];
+        let mut forms = FormStore::default();
+        forms.bases.insert(base, BaseForm {
+            id: base, sig: *b"ARMO", edid: None, name: None, script: None, prompt: None, voice_filter: false,
+            data: BaseData::Item(Item {
+                kind: ItemKind::Armor, value: Some(3), money: None, weight: Some(7.0), slots: None,
+                projectile: None, health: None, non_playable: false, cant_drop: false,
+                armor_class: ArmorClass::default(), power_armor: false, armor_dr: None, armor_dt: None,
+                weapon_damage: None, weight_mods: [0.0; 3], drawable: false, not_for_npcs: false,
+                thrown: false, quest_item: false, icon: None, placed_count: None, teaches: None,
+                cant_be_taken: false, modulates_voice: false, weapon_traits: None, auto_worth: None,
+            }),
+        });
+        let alias = FormId(0xff00_0002);
+        let collision = FormId(0xff00_0003);
+        let mut authored = forms.bases[&base].clone();
+        authored.id = collision;
+        if let BaseData::Item(item) = &mut authored.data {
+            item.weight = Some(4.0);
+            item.non_playable = true;
+        }
+        forms.bases.insert(collision, authored);
+        let prop = FormId(0x103);
+        let mut non_armor = forms.bases[&base].clone();
+        non_armor.id = prop;
+        non_armor.sig = *b"MISC";
+        if let BaseData::Item(item) = &mut non_armor.data {
+            item.kind = ItemKind::Misc;
+            item.non_playable = true;
+        }
+        forms.bases.insert(prop, non_armor);
+        let refs = RefTable::default();
+        let mut world = World::new(&forms, &refs, SimConfig::default());
+        assert!(world.add_clone_item(clone, base));
+        assert!(world.add_clone_item(alias, clone));
+        assert_eq!(world.resolve_item(alias).unwrap().weight, Some(7.0));
+        assert!(!world.add_clone_item(alias, missing));
+        assert!(world.add_clone_item(collision, base));
+        assert_eq!(world.resolve_item(collision).unwrap().weight, Some(4.0));
+        assert!(world.effective_non_playable_biped(collision));
+        assert!(!world.effective_non_playable_biped(prop));
+        assert!(!world.effective_non_playable_biped(missing));
+        assert!(!world.effective_non_playable_biped(clone));
+        world.set_item_override(base, ItemOverride { non_playable: Some(true), ..Default::default() });
+        assert!(world.effective_non_playable_biped(clone));
+        world.set_item_override(clone, ItemOverride { non_playable: Some(false), ..Default::default() });
+        assert!(!world.effective_non_playable_biped(clone));
+        world.set_item_override(clone, ItemOverride { non_playable: Some(true), ..Default::default() });
+        assert!(world.effective_non_playable_biped(clone));
+        world.item_overrides.remove(&clone);
+        world.clone_items.insert(alias, clone);
+        assert!(world.resolve_item(alias).is_none(), "item resolution follows only one alias hop");
+        assert!(!world.effective_non_playable_biped(alias));
+        let actor = FormId::PLAYER_REF;
+        let mut inv = Inventory::new();
+        inv.add(base, 1);
+        inv.add(clone, 1);
+        inv.set_equipped(clone);
+        inv.add(missing, 1);
+        world.get(actor).unwrap().inventory = Some(inv);
+        world.set_weight_rules(actor, WeightRules { weightless_worn_power_armor: true, ..Default::default() });
+        world.set_item_override(base, ItemOverride { weight: Some(9.0), power_armor: Some(true), ..Default::default() });
+        let inherited = world.inventory_totals(actor).unwrap();
+        assert_eq!(inherited.weight, 9.0);
+        assert_eq!(inherited.value, 6);
+        assert_eq!(inherited.unknown_weight, [missing]);
+        world.set_item_override(clone, ItemOverride { weight: Some(4.0), ..Default::default() });
+        assert_eq!(world.inventory_totals(actor).unwrap().weight, 13.0);
+    }
+
+    #[test]
+    fn outfit_uses_resolved_armor_and_each_effective_override_field() {
+        use crate::forms::{BaseForm, Item};
+
+        let [actor, npc, chest, tie, collision, broken, prop, clone, alias, missing] = [
+            1,
+            0x100,
+            0x101,
+            0x102,
+            0x103,
+            0x104,
+            0x105,
+            0xff00_0001,
+            0xff00_0002,
+            0xff00_0003,
+        ]
+        .map(FormId);
+        let armor = |id, kind, dt, dr, slots| BaseForm {
+            id,
+            sig: if kind == ItemKind::Armor {
+                *b"ARMO"
+            } else {
+                *b"MISC"
+            },
+            edid: None,
+            name: None,
+            script: None,
+            prompt: None,
+            voice_filter: false,
+            data: BaseData::Item(Item {
+                kind,
+                armor_dt: Some(dt),
+                armor_dr: Some(dr),
+                slots: Some(slots),
+                health: Some(100),
+                value: None,
+                money: None,
+                weight: None,
+                projectile: None,
+                non_playable: false,
+                cant_drop: false,
+                armor_class: Default::default(),
+                power_armor: false,
+                weapon_damage: None,
+                weight_mods: [0.0; 3],
+                drawable: false,
+                not_for_npcs: false,
+                thrown: false,
+                quest_item: false,
+                icon: None,
+                placed_count: None,
+                teaches: None,
+                cant_be_taken: false,
+                modulates_voice: false,
+                weapon_traits: None,
+                auto_worth: None,
+            }),
+        };
+        let mut forms = FormStore::default();
+        forms.sigs.insert(npc, *b"NPC_");
+        forms.bases.insert(
+            npc,
+            BaseForm {
+                id: npc,
+                sig: *b"NPC_",
+                edid: None,
+                name: None,
+                script: None,
+                prompt: None,
+                voice_filter: false,
+                data: BaseData::Actor(crate::forms::ActorBase {
+                    entries: Vec::new(),
+                    attributes: None,
+                }),
+            },
+        );
+        for (id, dt, dr, slots) in [
+            (chest, 8.0, 4.0, 1),
+            (tie, 8.0, 4.0, 1),
+            (collision, 6.0, 5.0, 2),
+            (broken, 99.0, 99.0, 3),
+        ] {
+            forms
+                .bases
+                .insert(id, armor(id, ItemKind::Armor, dt, dr, slots));
+        }
+        forms
+            .bases
+            .insert(prop, armor(prop, ItemKind::Misc, 99.0, 99.0, 3));
+        let mut refs = RefTable::default();
+        let mut placed = placement(actor, 0, None);
+        placed.sig = *b"ACHR";
+        placed.base = npc;
+        refs.refs.insert(actor, placed);
+        let mut world = World::new(&forms, &refs, SimConfig::default());
+        assert!(world.add_clone_item(clone, chest));
+        assert!(world.add_clone_item(collision, chest));
+        world.clone_items.insert(alias, clone);
+        world.clone_items.insert(missing, prop);
+
+        let mut inv = Inventory::new();
+        for id in [chest, tie, collision, prop, clone, alias, missing] {
+            inv.add(id, 1);
+        }
+        inv.add_extra(
+            broken,
+            1,
+            crate::inventory::Extra {
+                condition: Some(0.0),
+                ..Default::default()
+            },
+        );
+        world.get(actor).unwrap().inventory = Some(inv);
+        assert_eq!(world.equipment(actor), Some(vec![chest, collision]));
+
+        world.set_item_override(collision, ItemOverride::default());
+        world.set_item_override(
+            chest,
+            ItemOverride {
+                armor_dt: Some(10.0),
+                ..Default::default()
+            },
+        );
+        world.set_item_override(
+            clone,
+            ItemOverride {
+                armor_dr: Some(6.0),
+                ..Default::default()
+            },
+        );
+        assert_eq!(world.equipment(actor), Some(vec![chest, collision]));
+        world.mutate_item_override(clone, |o| o.armor_dt = Some(10.0));
+        assert_eq!(world.equipment(actor), Some(vec![clone, collision]));
+        assert!(world.outfit(actor).unwrap());
+        assert!(world
+            .peek(actor)
+            .unwrap()
+            .inventory
+            .as_ref()
+            .unwrap()
+            .is_equipped(clone));
+
+        // An explicit zero slot masks the authored slot and changes the review's choice.
+        world.mutate_item_override(clone, |o| o.slots = Some(0));
+        assert!(!world.equip_clashes_item(chest, clone));
+        world.mutate_item_override(clone, |o| o.slots = None);
+        assert!(world.equip_clashes_item(chest, clone));
+        world.mutate_item_override(clone, |o| o.armor_dr = Some(0.0));
+        assert_eq!(world.review_equipment(actor), vec![(chest, vec![clone])]);
+    }
+
+    #[test]
+    fn long_chains_keep_traversal_order_and_cycle_fallback() {
+        let mut refs = RefTable::default();
+        for id in (1..=12).rev() {
+            let parent = (id != 12).then_some((FormId(id + 1), id == 5));
+            refs.refs.insert(FormId(id), placement(FormId(id), 0, parent));
+        }
+        let forms = FormStore::default();
+        let mut world = World::new(&forms, &refs, SimConfig::default());
+        assert!(!world.present(FormId(1)), "one inversion before the terminal parent");
+        world.set_enable_parent(FormId(12), Some(FormId(4)));
+        assert!(world.present(FormId(1)), "cycle after the inline seen capacity");
+    }
+
+    #[test]
+    fn outfit_noop_keeps_coop_touch_without_dirtying_effects() {
+        let id = FormId(1);
+        let mut refs = RefTable::default();
+        let mut actor = placement(id, 0, None);
+        actor.sig = *b"ACHR";
+        let base = actor.base;
+        refs.refs.insert(id, actor);
+        let mut forms = FormStore::default();
+        forms.sigs.insert(base, *b"NPC_");
+        forms.bases.insert(base, crate::forms::BaseForm {
+            id: base, sig: *b"NPC_", edid: None, name: None, script: None, prompt: None, voice_filter: false,
+            data: BaseData::Actor(crate::forms::ActorBase { entries: Vec::new(), attributes: None }),
+        });
+        let mut world = World::new(&forms, &refs, SimConfig::default());
+        world.set_tracking(true);
+        assert!(world.outfit(id).unwrap());
+        assert_eq!(world.take_touched(), BTreeSet::from([id]));
+        assert_eq!(world.take_effect_membership_changes(), BTreeSet::from([id]));
+        assert_eq!(world.take_touched_refs(), BTreeSet::from([id]));
+        let revision = world.actor_effect_revision();
+        let before = world.snapshot();
+        assert!(!world.outfit(id).unwrap());
+        assert_eq!(world.actor_effect_revision(), revision);
+        assert!(world.take_effect_membership_changes().is_empty());
+        assert!(world.take_touched_refs().is_empty());
+        assert_eq!(world.take_touched(), BTreeSet::from([id]));
+        assert_eq!(world.snapshot().rng_word_pos, before.rng_word_pos);
+        assert_eq!(world.peek(id).unwrap().inventory, before.refs[&id].inventory);
+        assert!(!world.outfit(FormId::PLAYER_REF).unwrap());
+        assert!(world.take_touched().is_empty());
+    }
+
+    #[test]
+    fn effect_membership_tracks_first_pose_cell_changes_and_mutable_access() {
+        let id = FormId(1);
+        let mut refs = RefTable::default();
+        refs.refs.insert(id, placement(id, 0, None));
+        let forms = FormStore::default();
+        let mut world = World::new(&forms, &refs, SimConfig::default());
+        world.set_tracking(true);
+        let cell = Some(FormId(0x200));
+        world.set_actor_pose(id, cell, [0.0; 3], 0.0).unwrap();
+        assert_eq!(world.take_effect_membership_changes(), BTreeSet::from([id]));
+        assert_eq!(world.take_touched(), BTreeSet::from([id]));
+        let revision = world.actor_effect_revision();
+        assert_eq!(world.take_touched_refs(), BTreeSet::from([id]));
+        world.set_actor_pose(id, cell, [3.0; 3], 1.0).unwrap();
+        assert_eq!(world.take_touched_refs(), BTreeSet::from([id]));
+        assert!(world.take_effect_membership_changes().is_empty());
+        assert_eq!(world.actor_effect_revision(), revision);
+        assert_eq!(world.take_touched(), BTreeSet::from([id]));
+        world.set_actor_pose(id, None, [3.0; 3], 1.0).unwrap();
+        assert_eq!(world.take_effect_membership_changes(), BTreeSet::from([id]));
+        world.get(id).unwrap().cell = cell;
+        assert_eq!(world.take_effect_membership_changes(), BTreeSet::from([id]));
+    }
+
+    #[test]
+    fn live_open_index_matches_changed_across_writes_reset_and_restore() {
+        let id = FormId(1);
+        let cell = FormId(0x200);
+        let mut refs = RefTable::default();
+        let mut container = placement(id, 0, None);
+        container.open_by_default = true;
+        let base = container.base;
+        refs.refs.insert(id, container);
+        refs.by_cell.insert(cell, vec![id]);
+        let mut forms = FormStore::default();
+        forms.sigs.insert(base, *b"CONT");
+        forms.bases.insert(base, crate::forms::BaseForm {
+            id: base, sig: *b"CONT", edid: None, name: None, script: None, prompt: None, voice_filter: false,
+            data: BaseData::Container(crate::forms::Container { respawns: true, entries: Vec::new() }),
+        });
+        let mut world = World::new(&forms, &refs, SimConfig::default());
+        let check = |world: &World<'_>, expected: &[FormId]| {
+            let mut indexed = Vec::new();
+            world.for_each_live_open(|id| indexed.push(id));
+            assert_eq!(indexed, expected);
+            assert_eq!(indexed, world.changed().filter(|(_, s)| s.open).map(|(r, _)| r).collect::<Vec<_>>());
+        };
+        check(&world, &[]);
+        assert!(world.get(id).unwrap().open);
+        check(&world, &[id]);
+        world.get(id).unwrap().open = false;
+        check(&world, &[]);
+        world.get(id).unwrap().open = true;
+        world.lock(id, Some(50)).unwrap();
+        world.unlock(id).unwrap();
+        let dyn_ref = world.place(base, Some(cell), [0.0; 3], [0.0; 3], 1).unwrap();
+        check(&world, &[id]);
+        world.get(dyn_ref).unwrap().open = true;
+        world.set_deleted(dyn_ref, true).unwrap();
+        check(&world, &[id, dyn_ref]);
+        world.set_deleted(dyn_ref, false).unwrap();
+        let mut restored = World::restore(&forms, &refs, &world.snapshot()).unwrap();
+        check(&restored, &[id, dyn_ref]);
+        assert_eq!(restored.reset_containers(cell), [id]);
+        assert_eq!(restored.take_effect_membership_changes(), BTreeSet::from([id]));
+        check(&restored, &[dyn_ref]);
+    }
+
+    #[test]
+    fn dynamic_membership_follows_direct_base_edits_and_restore() {
+        let [actor, item] = [0x100, 0x101].map(FormId);
+        let mut forms = FormStore::default();
+        forms.sigs.insert(actor, *b"NPC_");
+        forms.sigs.insert(item, *b"MISC");
+        let refs = RefTable::default();
+        let mut world = World::new(&forms, &refs, SimConfig::default());
+        let first = world.place(item, None, [0.0; 3], [0.0; 3], 1).unwrap();
+        let second = world.place(actor, None, [0.0; 3], [0.0; 3], 1).unwrap();
+        let revision = world.non_actor_created_gen();
+        world.get(first).unwrap().base = actor;
+        world.get(second).unwrap().base = item;
+        assert!(world.non_actor_created_gen() > revision);
+        assert_eq!(world.actor_created().iter().copied().collect::<Vec<_>>(), [first]);
+        assert_eq!(world.non_actor_created().map(|(id, _)| id).collect::<Vec<_>>(), [second]);
+        world.set_deleted(first, true).unwrap();
+        assert!(world.actor_created().is_empty());
+        world.set_deleted(first, false).unwrap();
+        assert_eq!(world.actor_created().iter().copied().collect::<Vec<_>>(), [first]);
+        let restored = World::restore(&forms, &refs, &world.snapshot()).unwrap();
+        assert_eq!(restored.actor_created(), world.actor_created());
+        assert_eq!(restored.non_actor_created().map(|(id, _)| id).collect::<Vec<_>>(), [second]);
+    }
+}

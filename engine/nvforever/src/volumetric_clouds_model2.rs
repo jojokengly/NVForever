@@ -793,7 +793,7 @@ mod tests {
             "ls.column.y = d.y * VC_M2_FILL * max(vc_m2_light_height(column, above), 1.0);",
             "ls.column.y = d.y * VC_M2_FILL * max(above / d.w, 1.0);",
             // The dispatch: the flat base before the rejection, the lean field and support, the bounds.
-            "let above = yb - v.slab.x;\n    if above <= 0.0 || (col.edge <= 0.0 && col.res >= 1.0) {",
+            "let above = yb - v.slab.x;\n    if above <= 0.0 || !vc_m2_support(col, above, v) {",
             "return vc_m2_shape(pos, yb, above, column, width, pwidth, nb, ns, ne, eroded, detail, fw, v);",
             "let m2 = vc_m2_material(column, above, pos, yb, width, pwidth, fw, eroded, detail, nb, ns, ne, v);",
             "let m2 = vc_m2_geometry(col, v);",

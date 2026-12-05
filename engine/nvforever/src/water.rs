@@ -210,6 +210,7 @@ impl Material for WaterMaterial {
         // bed's (and within the lighting's distance tolerance of shallow water), so it does
         // not read them (ssao_lighting.rs).
         nvf_assets::ambient_occlusion_opt_out(descriptor);
+        nvf_assets::bend_shadows_opt_out(descriptor);
         Ok(())
     }
 }
@@ -504,6 +505,9 @@ pub struct DistantWater {
     /// cell draws it ([`DistantWater::near_surface`], No LOD Water included);
     /// [`DistantWater::surface`] is the distant-water rule on top of it.
     surfaces: HashMap<(i32, i32), Option<(f32, u32)>>,
+    /// Per cell: cached [`DistantWater::surface`] result (including `None` for cells
+    /// rejected by `lod_water`), cleared alongside `surfaces` on worldspace change.
+    lod_surfaces: HashMap<(i32, i32), Option<(f32, u32)>>,
     /// Per cell with a visible surface: the part of it where the water stands above the
     /// land, `[x0, y0, x1, y1]` in game units ([`DistantWater::wet_area`]).
     wet: HashMap<(i32, i32), [f32; 4]>,
@@ -554,9 +558,18 @@ impl DistantWater {
     /// it, computed on first use: [`DistantWater::near_surface`], none for a cell or
     /// worldspace flagged No LOD Water ([`lod_water`]).
     pub fn surface(&mut self, world: &WorldData, g: (i32, i32)) -> Option<(f32, u32)> {
-        let ws = world.index.worldspaces.get(&world.world)?;
-        lod_water(world.grid_cell(g)?, ws)?;
-        self.near_surface(world, g)
+        if let Some(cached) = self.lod_surfaces.get(&g) {
+            return *cached;
+        }
+        let res = match world.index.worldspaces.get(&world.world) {
+            Some(ws) => match world.grid_cell(g).and_then(|c| lod_water(c, ws)) {
+                Some(_) => self.near_surface(world, g),
+                None => None,
+            },
+            None => None,
+        };
+        self.lod_surfaces.insert(g, res);
+        res
     }
 
     /// The visible water surface of cell `g` (height, water type) as a loaded cell draws
@@ -595,8 +608,53 @@ impl DistantWater {
     }
 
     /// The cells that have a distant water plane now.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn plane_cells(&self) -> impl Iterator<Item = (i32, i32)> + '_ {
         self.planes.keys().copied()
+    }
+
+    /// Visit each distant-water plane cell not skipped by `skip`, resolving its cached
+    /// distant surface without borrowing conflict on `self.planes`.
+    pub fn for_each_plane_surface(
+        &mut self,
+        world: &WorldData,
+        mut skip: impl FnMut((i32, i32)) -> bool,
+        mut f: impl FnMut((i32, i32), f32),
+    ) {
+        let Self { planes, surfaces, lod_surfaces, wet, .. } = self;
+        for &g in planes.keys() {
+            if skip(g) {
+                continue;
+            }
+            let res = if let Some(cached) = lod_surfaces.get(&g) {
+                *cached
+            } else {
+                let computed = match world.index.worldspaces.get(&world.world) {
+                    Some(ws) => match world.grid_cell(g).and_then(|c| lod_water(c, ws)) {
+                        Some(_) => {
+                            if let Some(s) = surfaces.get(&g) {
+                                *s
+                            } else {
+                                let v = visible_surface(world, g);
+                                if let Some((_, _, area)) = v {
+                                    wet.insert(g, area);
+                                }
+                                let s = v.map(|(h, w, _)| (h, w));
+                                surfaces.insert(g, s);
+                                s
+                            }
+                        }
+                        None => None,
+                    },
+                    None => None,
+                };
+                lod_surfaces.insert(g, computed);
+                computed
+            };
+            if let Some((height, _)) = res {
+                f(g, height);
+            }
+        }
     }
 
     /// Forget every surface and remove every plane (the worldspace changed).
@@ -606,6 +664,7 @@ impl DistantWater {
             commands.entity(e).try_despawn();
         }
         self.surfaces.clear();
+        self.lod_surfaces.clear();
         self.wet.clear();
         self.candidates = None;
         self.want.clear();
@@ -1052,9 +1111,37 @@ pub fn caustic_sun(sky: &SkyState) -> Vec4 {
 /// each write prepares every water material anew.
 const SUN_STEP: f32 = 2.0e-3;
 
+/// Sub-LSB sky-colour step (linear; matches `sky.rs`'s 1e-3 dome/cloud step) so a running
+/// game clock does not mark every cached water material changed on each frame.
+const SKY_COLOR_STEP: f32 = 1.0e-3;
+
+#[allow(clippy::too_many_arguments)]
+fn water_sky_changed(
+    prev_upper: Vec4,
+    prev_horizon: Vec4,
+    prev_sun: Vec4,
+    prev_effects: bool,
+    upper: Vec4,
+    horizon: Vec4,
+    sun: Vec4,
+    effects: bool,
+) -> bool {
+    !prev_upper.abs_diff_eq(upper, SKY_COLOR_STEP)
+        || !prev_horizon.abs_diff_eq(horizon, SKY_COLOR_STEP)
+        || !prev_sun.abs_diff_eq(sun, SUN_STEP)
+        || (prev_sun == Vec4::ZERO) != (sun == Vec4::ZERO)
+        || prev_effects != effects
+}
+
 /// Keep the reflected sky in step with the sky dome (weather colours at the current hour;
 /// the fog colour indoors).
-pub fn update_water_sky(sky: Res<SkyState>, graphics: Option<Res<crate::graphics::Graphics>>, cache: Res<WaterCache>, mut materials: ResMut<Assets<WaterMaterial>>) {
+pub fn update_water_sky(
+    sky: Res<SkyState>,
+    graphics: Option<Res<crate::graphics::Graphics>>,
+    cache: Res<WaterCache>,
+    mut materials: ResMut<Assets<WaterMaterial>>,
+    mut last: Local<Option<(Vec4, Vec4, Vec4, bool, usize)>>,
+) {
     let (upper, horizon) = match sky.interior {
         Some(l) => {
             let f = linear(l.fog_color);
@@ -1066,11 +1153,27 @@ pub fn update_water_sky(sky: Res<SkyState>, graphics: Option<Res<crate::graphics
     let (upper, horizon) = (upper.extend(1.0), horizon.extend(1.0));
     let effects = graphics.is_some_and(|g| g.water_effects);
     let sun = if effects { caustic_sun(&sky) } else { Vec4::ZERO };
+    let count = cache.materials.len();
+    if let Some((l_up, l_hor, l_sun, l_eff, l_len)) = *last {
+        if l_len == count && !water_sky_changed(l_up, l_hor, l_sun, l_eff, upper, horizon, sun, effects) {
+            return;
+        }
+    }
+    *last = Some((upper, horizon, sun, effects, count));
     for h in cache.materials.values() {
         let stale = materials.get(h).is_some_and(|m| {
             let layers = if effects { m.current_layers } else { m.wind_layers };
-            m.params.sky_upper != upper || m.params.sky_horizon != horizon || !m.params.water_sun.abs_diff_eq(sun, SUN_STEP) || (m.params.water_sun == Vec4::ZERO) != (sun == Vec4::ZERO)
-                || m.params.layers != layers || m.params.under_fog.w != f32::from(effects)
+            water_sky_changed(
+                m.params.sky_upper,
+                m.params.sky_horizon,
+                m.params.water_sun,
+                m.params.under_fog.w != 0.0,
+                upper,
+                horizon,
+                sun,
+                effects,
+            ) || m.params.layers != layers
+                || m.params.under_fog.w != f32::from(effects)
         });
         if stale {
             if let Some(mut m) = materials.get_mut(h) {
@@ -1338,6 +1441,31 @@ mod distant_tests {
         let bare = fnv_world::Worldspace { default_water_height: None, water: None, ..ws };
         assert_eq!(near_water_surface(&cell(6, (0, 0), 2, None, Some(0x20)), &bare), None);
         assert_eq!(near_water_surface(&cell(7, (0, 0), 2, Some(100.0), None), &bare), None);
+    }
+
+    #[test]
+    fn water_sky_epsilon_suppresses_sub_step_ticks_and_triggers_on_step_or_sun_zero() {
+        let up = Vec4::new(0.2, 0.4, 0.8, 1.0);
+        let hor = Vec4::new(0.5, 0.6, 0.7, 1.0);
+        let sun = Vec4::new(0.0, 0.5, 0.866, 0.9);
+        // Sub-epsilon clock tick: unchanged.
+        assert!(!water_sky_changed(
+            up,
+            hor,
+            sun,
+            true,
+            up + Vec4::new(2.0e-4, -3.0e-4, 4.0e-4, 0.0),
+            hor + Vec4::new(5.0e-4, 0.0, -5.0e-4, 0.0),
+            sun + Vec4::new(5.0e-4, 0.0, 0.0, 0.0),
+            true,
+        ));
+        // Exceeding SKY_COLOR_STEP triggers update.
+        assert!(water_sky_changed(up, hor, sun, true, up + Vec4::new(2.0e-3, 0.0, 0.0, 0.0), hor, sun, true));
+        assert!(water_sky_changed(up, hor, sun, true, up, hor + Vec4::new(0.0, 2.0e-3, 0.0, 0.0), sun, true));
+        // Sun transitioning to/from ZERO triggers immediately even when smaller than SUN_STEP.
+        let tiny_sun = Vec4::new(0.0, 1.0e-4, 0.0, 1.0e-4);
+        assert!(water_sky_changed(up, hor, tiny_sun, true, up, hor, Vec4::ZERO, true));
+        assert!(water_sky_changed(up, hor, Vec4::ZERO, true, up, hor, tiny_sun, true));
     }
 }
 

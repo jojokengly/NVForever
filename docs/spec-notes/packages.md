@@ -357,10 +357,25 @@ location, in cell (radius ignored), near reference; the radius is editable.
   and forth) and start at the nearest point; non-repeatable ones start at the first point
   and are done at the last; data on the points (Idle Markers, XMarkerHeading: idle time,
   topic, result script, facing). In New Vegas a patrolling actor never re-evaluates its
-  package list.
+  package list. A point that is furniture is used for its idle time; a non-repeatable
+  patrol that ends at furniture with no idle time uses it and stays (Pvt. Morales's
+  DefaultPatrolCasual to her linked VBench01 0x000FC46F at Camp McCarran)
+  [hypothesis, #5912; observer check 5912-patrol-ending-at-a-bench].
 - **Sleep**: find a bed within the location radius and sleep for the duration.
 - **Eat**: travel to the eat location and eat (sitting if furniture is free), search for
-  food if allowed, else wander there.
+  food if allowed, else wander there. [documented] Any chair inside an authored
+  eat-location radius is valid. The Standard Location controls disable the
+  radius for In Cell. [Eat Package](https://geckwiki.com/index.php/Eat_Package)
+  [Standard Location](https://geckwiki.com/index.php/Category:Packages#Standard_Location)
+- [design, #5546] Sleep and Eat search around the package location centre.
+  Near Current uses the actor's arrival position. An unresolved explicit
+  location gives no furniture. For a radius search, use 256 units when there
+  is no positive authored radius,
+  retain the 200-unit vertical band about the search centre, and consider
+  cells overlapped by the search in the same exterior worldspace.
+  In Cell searches only the named cell, ranking by distance from the actor
+  across the entire cell. A location that directly assigns or links furniture
+  still uses the assignment rules in [furniture.md](furniture.md).
 - **Guard**: stand at the guard location (wander within its radius), warn intruders near
   the guarded reference (topic GuardTrespass, `fAITrespassWarningTimer` 5 s,
   `iGuardWarnings`), then attack. Built 2026-10-24 (`fnv_game::aggro`, "Guard

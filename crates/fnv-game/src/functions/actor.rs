@@ -78,18 +78,37 @@ fn modifier(g: &Game, actor: FormId, code: u16) -> f64 {
 
 /// The world's run-time value of an attribute: its permanent value, when it holds one.
 fn world_special(g: &Game, actor: FormId, code: u16) -> Option<f64> {
-    g.world.peek(actor)?.actor_values.get(special(code)?).map(|v| *v as f64)
+    let name = special(code)?;
+    g.world.peek(actor)?.actor_values.get(name).map(|v| *v as f64)
 }
 
 /// The base value: SetActorValue's number, else the record's or the formula's.
 fn base(g: &mut Game, actor: FormId, code: u16) -> Result<f64, String> {
-    if let Some(v) = world_special(g, actor, code) {
-        return Ok(v - modifier(g, actor, code));
-    }
-    match g.extra.get(&actor).and_then(|e| e.actor_values.get(&code)).copied() {
+    match base_override(g, actor, code) {
         Some(v) => Ok(v),
         None => g.base_actor_value(actor, code),
     }
+}
+
+fn base_override(g: &Game, actor: FormId, code: u16) -> Option<f64> {
+    world_special(g, actor, code)
+        .map(|v| v - modifier(g, actor, code))
+        .or_else(|| g.extra.get(&actor)?.actor_values.get(&code).copied())
+}
+
+pub fn inspect_actor_value_base(g: &Game, actor: FormId, code: u16) -> Result<f64, String> {
+    match base_override(g, actor, code) {
+        Some(v) => Ok(v),
+        None => g.inspect_base_actor_value(actor, code),
+    }
+}
+
+pub fn inspect_actor_value(g: &Game, actor: FormId, code: u16) -> Result<f64, String> {
+    if actor == FormId::PLAYER_REF && code == crate::actor_values::XP {
+        return Ok(g.player.xp);
+    }
+    Ok(inspect_actor_value_base(g, actor, code)? + modifier(g, actor, code)
+        + temporary(g, actor, code) - damage(g, actor, code))
 }
 
 /// The permanent value of an actor value (GetPermanentActorValue): base plus permanent
@@ -106,6 +125,10 @@ fn permanent(g: &mut Game, actor: FormId, code: u16) -> Result<f64, String> {
 /// The permanent value of an actor value, 0 when it cannot be read.
 pub(crate) fn actor_value_base(g: &mut Game, actor: FormId, code: u16) -> f64 {
     permanent(g, actor, code).unwrap_or(0.0)
+}
+
+pub(crate) fn inspect_permanent_actor_value(g: &Game, actor: FormId, code: u16) -> f64 {
+    inspect_actor_value_base(g, actor, code).map(|v| v + modifier(g, actor, code)).unwrap_or(0.0)
 }
 
 /// Add `d` to an actor value's damage part (as DamageActorValue).
@@ -128,15 +151,28 @@ pub fn damage(g: &Game, actor: FormId, code: u16) -> f64 {
 /// SetOnActorValueChangeEventHandler, "limited to Player's actor value changes"; the
 /// derived skills, which do not dispatch it, are worked out on reading here and never
 /// stored]. A change a handler itself makes is not told again [our choice: no loop].
+/// ITR frenzy detection shares this write boundary so base values, permanent
+/// modifiers, temporary effects and damage all use the same effective value.
 fn told<R>(g: &mut Game, actor: FormId, code: u16, change: impl FnOnce(&mut Game) -> R) -> R {
-    if actor != FormId::PLAYER_REF || g.gaps.av_handlers.is_empty() || g.gaps.av_telling {
+    let tell_jg = actor == FormId::PLAYER_REF && !g.gaps.av_handlers.is_empty() && !g.gaps.av_telling;
+    let tell_frenzy = code == crate::actor_values::BRAIN_CONDITION
+        && g.handled("itr:onfrenzy")
+        && !g.frenzy_handlers_running.contains(&actor)
+        && (actor == FormId::PLAYER_REF || super::base_of(g, actor).is_some_and(|base| crate::ai::is_actor_base(g.world.forms, base)));
+    if !tell_jg && !tell_frenzy {
         return change(g);
     }
     let before = actor_value(g, actor, code).ok();
     let out = change(g);
     if let (Some(old), Ok(new)) = (before, actor_value(g, actor, code)) {
-        if new != old {
+        // Report this change before a frenzy callback can write another value.
+        if tell_jg && new != old {
             g.av_event(actor, code, old, new);
+        }
+        if tell_frenzy && old > 0.0 && new <= 0.0 {
+            g.frenzy_handlers_running.insert(actor);
+            g.dispatch_event("ITR:OnFrenzy", vec![fnv_script::vm::XVal::Ref(actor.0)], None);
+            g.frenzy_handlers_running.remove(&actor);
         }
     }
     out
@@ -211,9 +247,22 @@ pub fn temporary(g: &Game, actor: FormId, code: u16) -> f64 {
     g.extra.get(&actor).and_then(|e| e.av_temporary.get(&code)).copied().unwrap_or(0.0)
 }
 
-/// Add `d` to the temporary modifier.
-pub(crate) fn add_temporary(g: &mut Game, actor: FormId, code: u16, d: f64) {
-    told(g, actor, code, |g| add_temporary_untold(g, actor, code, d));
+/// Change an effect's modifier and commit its bookkeeping before notifying scripts.
+pub(crate) fn change_effect_modifier(
+    g: &mut Game,
+    actor: FormId,
+    change: crate::aid::ValueChange,
+    delta: f64,
+    commit: impl FnOnce(&mut Game),
+) {
+    told(g, actor, change.code, |g| {
+        if change.permanent_pool {
+            let _ = add_modifier_untold(g, actor, change.code, delta);
+        } else {
+            add_temporary_untold(g, actor, change.code, delta);
+        }
+        commit(g);
+    });
 }
 
 fn add_temporary_untold(g: &mut Game, actor: FormId, code: u16, d: f64) {
@@ -240,7 +289,23 @@ pub fn actor_value(g: &mut Game, actor: FormId, code: u16) -> Result<f64, String
     if actor == FormId::PLAYER_REF && code == crate::actor_values::XP {
         return Ok(g.player.xp);
     }
-    Ok(permanent(g, actor, code)? + temporary(g, actor, code) - damage(g, actor, code))
+    let stored_special = world_special(g, actor, code);
+    let extra = g.extra.get(&actor);
+    let stored_base = stored_special.or_else(|| extra.and_then(|e| e.actor_values.get(&code)).copied());
+    let (base, extra) = match stored_base {
+        Some(value) => (value, extra),
+        None => {
+            let value = g.base_actor_value(actor, code)?;
+            (value, g.extra.get(&actor))
+        }
+    };
+    let permanent = extra.and_then(|e| e.av_permanent.get(&code)).copied().unwrap_or(0.0);
+    let temporary = extra.and_then(|e| e.av_temporary.get(&code)).copied().unwrap_or(0.0);
+    let damage = extra.and_then(|e| e.av_damage.get(&code)).copied().unwrap_or(0.0);
+    // A stored SPECIAL value includes the permanent modifier. Keep the original
+    // subtraction and addition, including their rounding.
+    let base = if stored_special.is_some() { base - permanent } else { base };
+    Ok(base + permanent + temporary - damage)
 }
 
 /// The current value within the range the game calculates with (S.P.E.C.I.A.L. 1–10,
@@ -474,6 +539,11 @@ pub fn damage_actor_value(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, St
     {
         return none();
     }
+    let amount = if code == crate::actor_values::HEALTH {
+        g.itr_health_damage(r, None, amount)
+    } else {
+        amount
+    };
     let is_limb = crate::actor_values::LIMB_CONDITIONS.contains(&code);
     let limb_before = if is_limb { Some(actor_value(g, r, code)?) } else { None };
     let mut d = damage(g, r, code) + amount;
@@ -539,7 +609,7 @@ pub fn get_dead(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, String> {
 /// `actor.KillActor [killer] [limb] [cause]`: the actor dies at once; its OnDeath blocks
 /// run when the calling script has finished [hypothesis: `Game::on_death`], and the kill counts for GetDeadCount of its base (`Game::kill`,
 /// shared with combat deaths). The cause is what GetCauseofDeath then reads [documented:
-/// GECK wiki KillActor, "See GetCauseofDeath for death values"]. A limb given (≥ 0) is
+/// GECK wiki KillActor, "See GetCauseofDeath for death values"]. A valid body-part index is
 /// dismembered, on a dead actor too ("KillActor can be called on dead actors to dismember
 /// limbs" [documented: GECK wiki KillActor notes]); the engine, which knows the actor's
 /// body parts, does it (docs/spec-notes/dismemberment.md §5).
@@ -551,15 +621,17 @@ pub fn kill_actor(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
         g.knock_out(r, crate::unconscious::Cause::Essential, a.opt_form(0));
         return none();
     }
-    if g.kill(r, a.opt_form(0)) {
-        if let Ok(cause) = a.int(2) {
+    let killer = a.opt_form(0);
+    // BodyPart::location and GECK KillActor use indices 0 (torso) through 14 (weapon).
+    let limb = a.int(1).ok().filter(|location| (0..=14).contains(location) && r != FormId::PLAYER_REF);
+    let cause = a.int(2).ok();
+    if g.kill_scripted(r, killer, limb, cause) {
+        if let Some(cause) = cause {
             g.extra.entry(r).or_default().death_cause = Some(cause);
         }
     }
-    if let Ok(location) = a.int(1) {
-        if location >= 0 && g.is_dead(r) && r != FormId::PLAYER_REF {
-            g.combat_requests.push(crate::combat::CombatRequest::Dismember { actor: r, location, by: a.opt_form(0), explode: None });
-        }
+    if let Some(location) = limb.filter(|_| g.is_dead(r)) {
+        g.combat_requests.push(crate::combat::CombatRequest::Dismember { actor: r, location, by: killer, explode: None });
     }
     none()
 }
@@ -671,8 +743,14 @@ pub fn resurrect_actor(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, Strin
     none()
 }
 
-pub fn get_dead_count(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, String> {
+pub fn get_dead_count(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let b = a.form(0)?;
+    // A co-op guest's world reads the host's deaths (`crate::coop::HostStory`).
+    if !ctx.in_condition {
+        if let Some(n) = g.host_story(ctx.inst).and_then(|h| h.dead.get(&b)) {
+            return Ok(Value::Num(f64::from(*n)));
+        }
+    }
     Ok(Value::Num(g.dead_count(b) as f64))
 }
 
@@ -783,6 +861,25 @@ pub fn get_is_race(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     // The character creator's choice and AgeRace stand for the record's.
     yes(g.actor_race(r) == Some(a.form(0)?))
 }
+
+/// Playable flag on the calling NPC's effective race [documented: schemas/script/functions.json;
+/// <https://geckwiki.com/index.php?title=GetIsPlayableRace>].
+pub fn get_is_playable_race(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, String> {
+    let Some(npc) = ctx.subject().ok().filter(|&r| {
+        r == FormId::PLAYER_REF || (r.0 != 0 && g.def_following(r, |_| false).is_some_and(|d| &d.sig == b"NPC_"))
+    }) else {
+        return yes(false);
+    };
+    let flags = g.actor_race(npc)
+        .filter(|&race| g.data.sig(g.unclone(race)) == Some(*b"RACE"))
+        .and_then(|race| crate::nvse::record_value(g, race, "DATA", "flags"))
+        .and_then(|flags| flags.num().ok())
+        .unwrap_or(0.0) as u32;
+    yes(flags & 1 != 0)
+}
+
+#[cfg(test)]
+mod playable_race_tests;
 
 pub fn get_is_class(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let r = ctx.subject()?;
@@ -1650,3 +1747,130 @@ pub fn has_been_eaten(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, Strin
 #[cfg(test)]
 #[path = "../w6d_actor_functions_parity_tests.rs"]
 mod w6d_actor_functions_parity_tests;
+
+#[cfg(test)]
+mod actor_value_parity_tests {
+    use super::*;
+    use crate::actor_values::{ENDURANCE, HEALTH, XP};
+    use crate::combat_style_session_tests::{fixture, game};
+    use crate::data::ActorDef;
+    use crate::game::RunCtx;
+    use fnv_script::vm::XVal;
+    use fnv_sim::forms::{ActorBase, BaseData, BaseForm};
+
+    #[test]
+    fn current_values_match_live_base_and_modifier_reads_bit_for_bit() {
+        let mut fixture = fixture();
+        let player = FormId::PLAYER_REF;
+        let [npc_base, creature_base, missing] = [0x9001, 0x9002, 0x9003].map(FormId);
+        for (id, sig, attributes) in [
+            (FormId::PLAYER_BASE, *b"NPC_", Some([5; 7])),
+            (npc_base, *b"NPC_", Some([4; 7])),
+            (creature_base, *b"CREA", None),
+        ] {
+            fixture.forms.sigs.insert(id, sig);
+            fixture.forms.bases.insert(
+                id,
+                BaseForm {
+                    id,
+                    sig,
+                    edid: None,
+                    name: None,
+                    script: None,
+                    prompt: None,
+                    voice_filter: false,
+                    data: BaseData::Actor(ActorBase {
+                        entries: Vec::new(),
+                        attributes,
+                    }),
+                },
+            );
+            fixture.data.sigs.insert(id, sig);
+            fixture.data.actors.insert(
+                id,
+                ActorDef {
+                    sig,
+                    attributes,
+                    ..Default::default()
+                },
+            );
+        }
+        let mut g = game(&fixture);
+        let npc = g.create_at(npc_base, None, [0.0; 3], [0.0; 3]).unwrap();
+        let creature = g
+            .create_at(creature_base, None, [0.0; 3], [0.0; 3])
+            .unwrap();
+        let compare = |g: &mut Game, actor, code| {
+            let original = permanent(g, actor, code)
+                .map(|p| (p + temporary(g, actor, code) - damage(g, actor, code)).to_bits());
+            assert_eq!(
+                actor_value(g, actor, code).map(f64::to_bits),
+                original,
+                "{actor}, value {code}"
+            );
+        };
+        for actor in [player, npc, creature, missing] {
+            for code in [ENDURANCE, HEALTH] {
+                compare(&mut g, actor, code);
+            }
+        }
+
+        g.world.set_actor_value(npc, "endurance", 4.0).unwrap();
+        let extra = g.extra.entry(npc).or_default();
+        extra.av_permanent.insert(ENDURANCE, 1e32);
+        extra.av_temporary.insert(ENDURANCE, 0.25);
+        extra.av_damage.insert(ENDURANCE, 0.5);
+        compare(&mut g, npc, ENDURANCE);
+        assert_eq!(
+            actor_value(&mut g, npc, ENDURANCE).unwrap().to_bits(),
+            (-0.25_f64).to_bits()
+        );
+        assert_eq!(actor_value_capped(&mut g, npc, ENDURANCE), 1.0);
+
+        let extra = g.extra.entry(creature).or_default();
+        for code in [ENDURANCE, HEALTH] {
+            extra.actor_values.insert(code, -0.0);
+            extra.av_permanent.insert(code, -0.0);
+            extra.av_temporary.insert(code, -0.0);
+            extra.av_damage.insert(code, 0.0);
+        }
+        for code in [ENDURANCE, HEALTH] {
+            compare(&mut g, creature, code);
+            assert_eq!(
+                actor_value(&mut g, creature, code).unwrap().to_bits(),
+                (-0.0_f64).to_bits()
+            );
+        }
+        g.player.xp = 123.5;
+        g.extra
+            .entry(player)
+            .or_default()
+            .av_damage
+            .insert(XP, 120.0);
+        assert_eq!(actor_value(&mut g, player, XP).unwrap(), 123.5);
+
+        let mut run = |src: &str| g.run_query(src, RunCtx::default()).unwrap();
+        run(r#"
+Begin Function { }
+SetOnActorValueChangeEventHandler 1 (Begin Function {int code, float before, float after}
+player.AuxVarSetFlt "*readBefore" before 0
+player.AuxVarSetFlt "*readAfter" after 0
+End) 0
+player.SetAV Endurance 5
+player.ModAV Endurance 2
+player.DamageAV Endurance 1
+End
+"#);
+        assert_eq!(
+            run(
+                "Begin Function { }\nSetFunctionValue (player.AuxVarGetFlt \"*readBefore\" 0)\nEnd"
+            ),
+            XVal::Num(7.0)
+        );
+        assert_eq!(
+            run("Begin Function { }\nSetFunctionValue (player.AuxVarGetFlt \"*readAfter\" 0)\nEnd"),
+            XVal::Num(6.0)
+        );
+        compare(&mut g, player, ENDURANCE);
+    }
+}

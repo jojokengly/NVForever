@@ -31,12 +31,15 @@ use bevy::render::texture::GpuImage;
 use bevy::render::{Extract, ExtractSchedule, Render, RenderApp, RenderSystems};
 use fnv_world::sky::{ColorType, smoothstep};
 use std::f32::consts::TAU;
+use std::sync::OnceLock;
 
 const DIFFUSE_SIZE: u32 = 16;
 const SPECULAR_SIZE: u32 = 32;
 const SPECULAR_MIPS: u32 = 5;
 const SKY_LUT_SIZE: usize = 16;
 const BYTES_PER_TEXEL: u32 = 8;
+/// Minimum interval for routine rebuilds with Streaming Pacing on [design].
+const MIN_REBUILD_INTERVAL_SECS: f64 = 0.25;
 
 fn cubemap_total_bytes(size: u32, mips: u32) -> usize {
     (0..mips).map(|m| (size >> m).max(1).pow(2)).sum::<u32>() as usize * 6 * BYTES_PER_TEXEL as usize
@@ -67,6 +70,8 @@ struct PhysicalIblState {
     specular: Option<Handle<Image>>,
     diff_bytes: Vec<u8>,
     spec_bytes: Vec<u8>,
+    sky_lut: Option<Box<[[Vec3; 256]; 6]>>,
+    last_rebuild_secs: Option<f64>,
     /// Incremented on every in-place rebuild after initial `Image` asset creation.
     sent: u64,
     /// The first camera given the sky's light was logged (once a run).
@@ -136,6 +141,175 @@ impl IblParams {
             _ => true,
         }
     }
+
+    /// True for abrupt environment changes (interior↔exterior transition, lightning flash,
+    /// weather snap, or fast-travel/wait time jump) that bypass the `0.25s` routine rebuild
+    /// cooldown [design].
+    fn is_jump(self, prev: Option<Self>) -> bool {
+        let Some(prev) = prev else { return true };
+        match (self, prev) {
+            (
+                Self::Outdoors { zenith: z1, mid: m1, horizon: h1, ambient: a1, sun_color: sc1, sun_dir: sd1, flash: f1, clearness: c1 },
+                Self::Outdoors { zenith: z2, mid: m2, horizon: h2, ambient: a2, sun_color: sc2, sun_dir: sd2, flash: f2, clearness: c2 },
+            ) => {
+                let big = |x: Vec3, y: Vec3, tol: f32| (x - y).abs().max_element() > tol;
+                big(f1, f2, 0.05)
+                    || (c1 - c2).abs() > 0.15
+                    || sd1.dot(sd2) < 0.98
+                    || big(z1, z2, 0.12)
+                    || big(m1, m2, 0.12)
+                    || big(h1, h2, 0.12)
+                    || big(a1, a2, 0.12)
+                    || big(sc1, sc2, 0.12)
+            }
+            (
+                Self::Indoors { ambient: a1, dir_color: d1, dir_to_light: l1 },
+                Self::Indoors { ambient: a2, dir_color: d2, dir_to_light: l2 },
+            ) => (a1 - a2).abs().max_element() > 0.08 || (d1 - d2).abs().max_element() > 0.08 || l1.dot(l2) < 0.98,
+            _ => true,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TexelBasis {
+    n: Vec3,
+    t: Vec3,
+    b: Vec3,
+}
+
+#[derive(Clone, Copy)]
+struct GgxLocalSample {
+    dir: Vec3,
+    weight_norm: f32,
+}
+
+const POW_055_LUT_STEPS: usize = 512;
+
+struct IblTables {
+    lut_dirs: [[Vec3; 256]; 6],
+    diffuse_bases: [[TexelBasis; 256]; 6],
+    diffuse_local_dirs: [Vec3; 32],
+    spec_bases: [Vec<Vec<TexelBasis>>; SPECULAR_MIPS as usize],
+    spec_samples: [Vec<GgxLocalSample>; SPECULAR_MIPS as usize],
+    pow_055_lut: [f32; POW_055_LUT_STEPS + 1],
+}
+
+static IBL_TABLES: OnceLock<IblTables> = OnceLock::new();
+
+fn ibl_tables() -> &'static IblTables {
+    IBL_TABLES.get_or_init(IblTables::build)
+}
+
+impl IblTables {
+    fn build() -> Self {
+        let mut lut_dirs = [[Vec3::Y; 256]; 6];
+        let mut diffuse_bases = [[TexelBasis { n: Vec3::Y, t: Vec3::X, b: Vec3::Z }; 256]; 6];
+        let inv_lut = 1.0 / SKY_LUT_SIZE as f32;
+        for face in 0..6u32 {
+            for y in 0..SKY_LUT_SIZE {
+                let v = (y as f32 + 0.5) * inv_lut;
+                for x in 0..SKY_LUT_SIZE {
+                    let u = (x as f32 + 0.5) * inv_lut;
+                    let n = cube_to_world(sample_cube_dir(u, v, face));
+                    let (t, b) = tangent_basis(n);
+                    let idx = y * SKY_LUT_SIZE + x;
+                    lut_dirs[face as usize][idx] = n;
+                    diffuse_bases[face as usize][idx] = TexelBasis { n, t, b };
+                }
+            }
+        }
+
+        const GOLDEN_ANGLE: f32 = 2.399_963_2;
+        let mut diffuse_local_dirs = [Vec3::Z; 32];
+        for (i, slot) in diffuse_local_dirs.iter_mut().enumerate() {
+            let r2 = (i as f32 + 0.5) / 32.0;
+            let sin_theta = r2.sqrt();
+            let cos_theta = (1.0 - r2).max(0.0).sqrt();
+            let phi = i as f32 * GOLDEN_ANGLE;
+            let (s, c) = phi.sin_cos();
+            *slot = Vec3::new(sin_theta * c, sin_theta * s, cos_theta).normalize();
+        }
+
+        let spec_bases: [Vec<Vec<TexelBasis>>; SPECULAR_MIPS as usize] = std::array::from_fn(|mip| {
+            let side = (SPECULAR_SIZE >> mip as u32).max(1) as usize;
+            let inv = 1.0 / side as f32;
+            (0..6u32)
+                .map(|face| {
+                    let mut face_bases = Vec::with_capacity(side * side);
+                    for y in 0..side {
+                        let v = (y as f32 + 0.5) * inv;
+                        for x in 0..side {
+                            let u = (x as f32 + 0.5) * inv;
+                            let n = cube_to_world(sample_cube_dir(u, v, face));
+                            let (t, b) = tangent_basis(n);
+                            face_bases.push(TexelBasis { n, t, b });
+                        }
+                    }
+                    face_bases
+                })
+                .collect()
+        });
+
+        let spec_samples: [Vec<GgxLocalSample>; SPECULAR_MIPS as usize] = std::array::from_fn(|mip| {
+            if mip == 0 {
+                return Vec::new();
+            }
+            let sample_count: u32 = match mip {
+                1 => 32,
+                2 => 48,
+                _ => 64,
+            };
+            let pr = mip as f32 / (SPECULAR_MIPS - 1) as f32;
+            let alpha = (pr * pr).max(0.045 * 0.045);
+            let a2 = alpha * alpha;
+            let mut raw = Vec::with_capacity(sample_count as usize);
+            let mut total_weight = 0.0f32;
+            for i in 0..sample_count {
+                let u = i as f32 / sample_count as f32;
+                let v = radical_inverse_vdc(i);
+                let phi = TAU * u;
+                let cos_theta = ((1.0 - v) / (1.0 + (a2 - 1.0) * v)).max(0.0).sqrt();
+                let sin_theta = (1.0 - cos_theta * cos_theta).max(0.0).sqrt();
+                let (s, c) = phi.sin_cos();
+                let h = Vec3::new(sin_theta * c, sin_theta * s, cos_theta);
+                let l = (2.0 * h.z * h - Vec3::Z).normalize();
+                let ndl = l.z.max(0.0);
+                if ndl > 0.0 {
+                    raw.push((l, ndl));
+                    total_weight += ndl;
+                }
+            }
+            let inv_w = if total_weight > 0.0 { 1.0 / total_weight } else { 0.0 };
+            raw.into_iter().map(|(dir, ndl)| GgxLocalSample { dir, weight_norm: ndl * inv_w }).collect()
+        });
+
+        let mut pow_055_lut = [0.0f32; POW_055_LUT_STEPS + 1];
+        for (i, slot) in pow_055_lut.iter_mut().enumerate() {
+            let x = i as f32 / POW_055_LUT_STEPS as f32;
+            *slot = x.powf(0.55);
+        }
+
+        Self {
+            lut_dirs,
+            diffuse_bases,
+            diffuse_local_dirs,
+            spec_bases,
+            spec_samples,
+            pow_055_lut,
+        }
+    }
+
+    #[inline]
+    fn eval_pow_055(&self, x: f32) -> f32 {
+        let clamped = x.clamp(0.0, 1.0);
+        let scaled = clamped * POW_055_LUT_STEPS as f32;
+        let idx = (scaled as usize).min(POW_055_LUT_STEPS - 1);
+        let frac = scaled - idx as f32;
+        let a = self.pow_055_lut[idx];
+        let b = self.pow_055_lut[idx + 1];
+        a + (b - a) * frac
+    }
 }
 
 struct CompiledEnvironment {
@@ -144,10 +318,12 @@ struct CompiledEnvironment {
     mid: Vec3,
     zenith: Vec3,
     sky_scale: Vec3,
+    sky_at_zero: Vec3,
     target_sky: Vec3,
     ground: Vec3,
     sun_color: Vec3,
     sun_dir: Vec3,
+    horizon_vis: f32,
     dir_color: Vec3,
     dir_to_light: Vec3,
     sky_lut: Option<Box<[[Vec3; 256]; 6]>>,
@@ -201,7 +377,13 @@ fn sample_cube_lut(lut: &[[Vec3; 256]; 6], dir: Vec3) -> Vec3 {
 }
 
 impl CompiledEnvironment {
+    #[cfg(test)]
     fn new(params: IblParams) -> Self {
+        let mut scratch = None;
+        Self::new_with_scratch(params, ibl_tables(), &mut scratch)
+    }
+
+    fn new_with_scratch(params: IblParams, tables: &IblTables, scratch: &mut Option<Box<[[Vec3; 256]; 6]>>) -> Self {
         match params {
             IblParams::Outdoors { zenith, mid, horizon, ambient, sun_color, sun_dir, flash, clearness } => {
                 let target_sky = (ambient * (AMBIENT_SHARE * OUTDOOR_IBL_SCALE) + flash).max(Vec3::ZERO);
@@ -227,27 +409,25 @@ impl CompiledEnvironment {
                 let h_lit = horizon + Vec3::splat(0.02);
                 let m_lit = mid + Vec3::splat(0.02);
                 let z_lit = zenith + Vec3::splat(0.02);
+                let sky_at_zero = h_lit * sky_scale;
                 let base_ground = (target_sky + sun_color * (sun_dir.y.clamp(0.0, 1.0) * 1.1)) * Vec3::new(0.34, 0.25, 0.16);
                 let (sky_lut, ground) = if clearness > 0.0 {
                     let phys_weight = smoothstep(0.10, 0.85, clearness);
                     let day_vis = smoothstep(-0.14, 0.06, sun_dir.y);
+                    let night_add = target_sky * ((1.0 - day_vis) * 0.75) + flash;
                     let weather_sky_at = |y: f32| -> Vec3 {
                         let lo = h_lit.lerp(m_lit, smoothstep(0.0, 0.35, y));
                         lo.lerp(z_lit, smoothstep(0.35, 1.0, y)) * sky_scale
                     };
-                    let mut lut = Box::new([[Vec3::ZERO; 256]; 6]);
-                    for face in 0..6u32 {
-                        for y in 0..SKY_LUT_SIZE {
-                            let v = (y as f32 + 0.5) / SKY_LUT_SIZE as f32;
-                            for x in 0..SKY_LUT_SIZE {
-                                let u = (x as f32 + 0.5) / SKY_LUT_SIZE as f32;
-                                let dir = cube_to_world(sample_cube_dir(u, v, face));
-                                let phys = crate::sky::eval_physical_sky(dir, sun_dir, clearness)
-                                    + target_sky * ((1.0 - day_vis) * 0.75)
-                                    + flash;
-                                let weather = weather_sky_at(dir.y.max(0.0));
-                                lut[face as usize][y * SKY_LUT_SIZE + x] = weather.lerp(phys, phys_weight);
-                            }
+                    let mut lut = scratch.take().unwrap_or_else(|| Box::new([[Vec3::ZERO; 256]; 6]));
+                    for face in 0..6usize {
+                        let dirs = &tables.lut_dirs[face];
+                        let dst = &mut lut[face];
+                        for idx in 0..256 {
+                            let dir = dirs[idx];
+                            let phys = crate::sky::eval_physical_sky(dir, sun_dir, clearness) + night_add;
+                            let weather = weather_sky_at(dir.y.max(0.0));
+                            dst[idx] = weather.lerp(phys, phys_weight);
                         }
                     }
                     let sun_elev = sun_dir.y.clamp(0.0, 1.0);
@@ -265,10 +445,12 @@ impl CompiledEnvironment {
                     mid: m_lit,
                     zenith: z_lit,
                     sky_scale,
+                    sky_at_zero,
                     target_sky,
                     ground,
                     sun_color,
                     sun_dir,
+                    horizon_vis: smoothstep(-0.08, 0.15, sun_dir.y),
                     dir_color: Vec3::ZERO,
                     dir_to_light: Vec3::Y,
                     sky_lut,
@@ -280,10 +462,12 @@ impl CompiledEnvironment {
                 mid: Vec3::ZERO,
                 zenith: Vec3::ZERO,
                 sky_scale: Vec3::ONE,
+                sky_at_zero: Vec3::ZERO,
                 target_sky: (ambient * INDOOR_IBL_SCALE).max(Vec3::ZERO),
                 ground: Vec3::ZERO,
                 sun_color: Vec3::ZERO,
                 sun_dir: Vec3::Y,
+                horizon_vis: 0.0,
                 dir_color: (dir_color * INDOOR_IBL_SCALE).max(Vec3::ZERO),
                 dir_to_light,
                 sky_lut: None,
@@ -291,7 +475,8 @@ impl CompiledEnvironment {
         }
     }
 
-    fn eval_sky_with_boost(&self, dir: Vec3, lut_boost: f32) -> Vec3 {
+    #[inline]
+    fn eval_sky_with_boost(&self, tables: &IblTables, dir: Vec3, lut_boost: f32) -> Vec3 {
         if !self.outdoors {
             let t = smoothstep(-1.0, 1.0, dir.y);
             let grad = 0.68 + 0.38 * t;
@@ -302,42 +487,52 @@ impl CompiledEnvironment {
             if dir.y >= 0.0 {
                 return sample_cube_lut(lut, dir) * lut_boost;
             }
-            let horiz_dir = Vec3::new(dir.x, 0.0, dir.z)
-                .try_normalize()
-                .map_or(Vec3::new(1.0, 0.01, 0.0), |xz| (xz + Vec3::new(0.0, 0.01, 0.0)).normalize());
+            // `sample_cube_lut` divides by `abs().max_element()` (scale-invariant), so a single
+            // `sqrt` normalizes XZ while keeping `(xz.x, 0.01, xz.z)` collinear with `(xz + 0.01 Y).normalize()`.
+            let xz_len_sq = dir.x * dir.x + dir.z * dir.z;
+            let horiz_dir = if xz_len_sq > 1e-12 {
+                let inv_xz = xz_len_sq.sqrt().recip();
+                Vec3::new(dir.x * inv_xz, 0.01, dir.z * inv_xz)
+            } else {
+                Vec3::new(1.0, 0.01, 0.0)
+            };
             let h = sample_cube_lut(lut, horiz_dir) * lut_boost;
-            let t = smoothstep(0.0, 1.0, (-dir.y).powf(0.55));
+            let t = smoothstep(0.0, 1.0, tables.eval_pow_055(-dir.y));
             return h.lerp(self.ground, t);
         }
-        let sky_at = |y: f32| -> Vec3 {
-            let lo = self.horizon.lerp(self.mid, smoothstep(0.0, 0.35, y));
-            lo.lerp(self.zenith, smoothstep(0.35, 1.0, y)) * self.sky_scale
-        };
         if dir.y >= 0.0 {
-            sky_at(dir.y)
+            let lo = self.horizon.lerp(self.mid, smoothstep(0.0, 0.35, dir.y));
+            lo.lerp(self.zenith, smoothstep(0.35, 1.0, dir.y)) * self.sky_scale
         } else {
-            let h = sky_at(0.0);
-            let t = smoothstep(0.0, 1.0, (-dir.y).powf(0.55));
-            h.lerp(self.ground, t)
+            let t = smoothstep(0.0, 1.0, tables.eval_pow_055(-dir.y));
+            self.sky_at_zero.lerp(self.ground, t)
         }
     }
 
-    fn eval_diffuse_sky(&self, dir: Vec3) -> Vec3 {
-        self.eval_sky_with_boost(dir, 0.85)
+    #[inline]
+    fn eval_diffuse_sky(&self, tables: &IblTables, dir: Vec3) -> Vec3 {
+        self.eval_sky_with_boost(tables, dir, 0.85)
     }
 
-    fn eval_specular_sky(&self, dir: Vec3) -> Vec3 {
-        let base = self.eval_sky_with_boost(dir, 1.0);
+    #[inline]
+    fn eval_specular_sky(&self, tables: &IblTables, dir: Vec3) -> Vec3 {
+        let base = self.eval_sky_with_boost(tables, dir, 1.0);
         if !self.outdoors {
             let highlight = self.dir_color * (0.28 * dir.dot(self.dir_to_light).max(0.0).powi(4));
             return base + highlight;
         }
-        let horizon_vis = smoothstep(-0.08, 0.15, self.sun_dir.y);
         let ground_mask = smoothstep(-0.05, 0.02, dir.y);
         let cos_s = dir.dot(self.sun_dir).clamp(0.0, 1.0);
-        let aureole = 0.22 * cos_s.powi(12) + 1.2 * cos_s.powi(64);
+        let c2 = cos_s * cos_s;
+        let c4 = c2 * c2;
+        let c8 = c4 * c4;
+        let c12 = c8 * c4;
+        let c16 = c8 * c8;
+        let c32 = c16 * c16;
+        let c64 = c32 * c32;
+        let aureole = 0.22 * c12 + 1.2 * c64;
         let disc = smoothstep(0.9985, 0.9996, cos_s) * 8.0;
-        base + self.sun_color * (horizon_vis * ground_mask * (aureole + disc))
+        base + self.sun_color * (self.horizon_vis * ground_mask * (aureole + disc))
     }
 }
 
@@ -380,53 +575,37 @@ fn radical_inverse_vdc(mut bits: u32) -> f32 {
     bits as f32 * 2.328_306_4e-10
 }
 
-fn convolve_diffuse(env: &CompiledEnvironment, n: Vec3) -> Vec3 {
-    const N: u32 = 32;
-    const GOLDEN_ANGLE: f32 = 2.399_963_2;
-    let (t, b) = tangent_basis(n);
+#[inline]
+fn convolve_diffuse_basis(env: &CompiledEnvironment, tables: &IblTables, basis: TexelBasis) -> Vec3 {
     let mut sum = Vec3::ZERO;
-    for i in 0..N {
-        // Cosine-weighted Fibonacci hemisphere: p(w) = cos(theta)/pi, so average = irradiance.
-        let r2 = (i as f32 + 0.5) / N as f32;
-        let sin_theta = r2.sqrt();
-        let cos_theta = (1.0 - r2).max(0.0).sqrt();
-        let phi = i as f32 * GOLDEN_ANGLE;
-        let l = (t * (sin_theta * phi.cos()) + b * (sin_theta * phi.sin()) + n * cos_theta).normalize();
-        sum += env.eval_diffuse_sky(l);
+    for &local in &tables.diffuse_local_dirs {
+        let l = basis.t * local.x + basis.b * local.y + basis.n * local.z;
+        sum += env.eval_diffuse_sky(tables, l);
     }
-    sum / N as f32
+    sum * (1.0 / 32.0)
 }
 
-fn prefilter_specular(env: &CompiledEnvironment, n: Vec3, mip: u32) -> Vec3 {
-    if mip == 0 {
-        return env.eval_specular_sky(n);
-    }
-    let sample_count: u32 = match mip {
-        1 => 32,
-        2 => 48,
-        _ => 64,
-    };
-    let pr = mip as f32 / (SPECULAR_MIPS - 1) as f32;
-    let alpha = (pr * pr).max(0.045 * 0.045);
-    let a2 = alpha * alpha;
+#[cfg(test)]
+fn convolve_diffuse(env: &CompiledEnvironment, n: Vec3) -> Vec3 {
     let (t, b) = tangent_basis(n);
-    let mut sum = Vec3::ZERO;
-    let mut weight = 0.0f32;
-    for i in 0..sample_count {
-        let u = i as f32 / sample_count as f32;
-        let v = radical_inverse_vdc(i);
-        let phi = TAU * u;
-        let cos_theta = ((1.0 - v) / (1.0 + (a2 - 1.0) * v)).max(0.0).sqrt();
-        let sin_theta = (1.0 - cos_theta * cos_theta).max(0.0).sqrt();
-        let h = t * (sin_theta * phi.cos()) + b * (sin_theta * phi.sin()) + n * cos_theta;
-        let l = (2.0 * n.dot(h) * h - n).normalize();
-        let ndl = n.dot(l).max(0.0);
-        if ndl > 0.0 {
-            sum += env.eval_specular_sky(l) * ndl;
-            weight += ndl;
-        }
+    convolve_diffuse_basis(env, ibl_tables(), TexelBasis { n, t, b })
+}
+
+#[inline]
+fn prefilter_specular_basis(env: &CompiledEnvironment, tables: &IblTables, basis: TexelBasis, mip: usize) -> Vec3 {
+    if mip == 0 {
+        return env.eval_specular_sky(tables, basis.n);
     }
-    if weight > 0.0 { sum / weight } else { env.eval_specular_sky(n) }
+    let samples = &tables.spec_samples[mip];
+    if samples.is_empty() {
+        return env.eval_specular_sky(tables, basis.n);
+    }
+    let mut sum = Vec3::ZERO;
+    for sample in samples {
+        let l = basis.t * sample.dir.x + basis.b * sample.dir.y + basis.n * sample.dir.z;
+        sum += env.eval_specular_sky(tables, l) * sample.weight_norm;
+    }
+    sum
 }
 
 /// Converts a non-negative `f32` sky radiance sample into IEEE-754 `f16` bits (`[0, 65504]`).
@@ -455,21 +634,28 @@ pub(crate) fn f32_to_f16_bits(v: f32) -> u16 {
     ((exp_h << 10) as u32 + (rounded_mant >> 13)).min(0x7bff) as u16
 }
 
-fn push_rgba16f(out: &mut Vec<u8>, c: Vec3) {
+#[inline]
+fn write_rgba16f(dst: &mut [u8], c: Vec3) {
+    let mut off = 0;
     for v in [c.x, c.y, c.z, 1.0] {
-        out.extend_from_slice(&f32_to_f16_bits(v).to_le_bytes());
+        let bytes = f32_to_f16_bits(v).to_le_bytes();
+        dst[off] = bytes[0];
+        dst[off + 1] = bytes[1];
+        off += 2;
     }
 }
 
 fn cubemap_image(size: u32, mips: u32, data: Vec<u8>, label: &'static str) -> Image {
-    let mut img = Image::new(
+    // Image::new validates only the base level, while this data contains the full mip chain.
+    debug_assert_eq!(data.len(), cubemap_total_bytes(size, mips));
+    let mut img = Image::new_uninit(
         Extent3d { width: size, height: size, depth_or_array_layers: 6 },
         TextureDimension::D2,
-        data,
         TextureFormat::Rgba16Float,
         RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
     );
     img.texture_descriptor.mip_level_count = mips;
+    img.data = Some(data);
     img.texture_descriptor.usage |= TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST;
     img.texture_descriptor.label = Some(label);
     img.data_order = TextureDataOrder::LayerMajor;
@@ -483,39 +669,80 @@ fn cubemap_image(size: u32, mips: u32, data: Vec<u8>, label: &'static str) -> Im
     img
 }
 
+fn write_face_bytes(
+    env: &CompiledEnvironment,
+    tables: &IblTables,
+    face: usize,
+    diff_face: &mut [u8],
+    spec_face: &mut [u8],
+) {
+    let diff_bases = &tables.diffuse_bases[face];
+    for (idx, basis) in diff_bases.iter().enumerate() {
+        let off = idx * BYTES_PER_TEXEL as usize;
+        write_rgba16f(&mut diff_face[off..off + BYTES_PER_TEXEL as usize], convolve_diffuse_basis(env, tables, *basis));
+    }
+
+    let mut off = 0usize;
+    for mip in 0..SPECULAR_MIPS as usize {
+        for basis in &tables.spec_bases[mip][face] {
+            write_rgba16f(
+                &mut spec_face[off..off + BYTES_PER_TEXEL as usize],
+                prefilter_specular_basis(env, tables, *basis, mip),
+            );
+            off += BYTES_PER_TEXEL as usize;
+        }
+    }
+}
+
+fn write_cubemap_bytes_with_scratch(
+    params: IblParams,
+    diff_bytes: &mut Vec<u8>,
+    spec_bytes: &mut Vec<u8>,
+    sky_lut_scratch: &mut Option<Box<[[Vec3; 256]; 6]>>,
+) {
+    let tables = ibl_tables();
+    let env = CompiledEnvironment::new_with_scratch(params, tables, sky_lut_scratch);
+
+    let diff_total = cubemap_total_bytes(DIFFUSE_SIZE, 1);
+    let spec_total = cubemap_total_bytes(SPECULAR_SIZE, SPECULAR_MIPS);
+    diff_bytes.resize(diff_total, 0);
+    spec_bytes.resize(spec_total, 0);
+
+    let diff_face_bytes = diff_total / 6;
+    let spec_face_bytes = spec_total / 6;
+    let env_ref = &env;
+
+    if let Some(pool) = bevy::tasks::ComputeTaskPool::try_get() {
+        pool.scope(|scope| {
+            for (face, (diff_face, spec_face)) in diff_bytes
+                .chunks_exact_mut(diff_face_bytes)
+                .zip(spec_bytes.chunks_exact_mut(spec_face_bytes))
+                .enumerate()
+            {
+                scope.spawn(async move {
+                    write_face_bytes(env_ref, tables, face, diff_face, spec_face);
+                });
+            }
+        });
+    } else {
+        for (face, (diff_face, spec_face)) in diff_bytes
+            .chunks_exact_mut(diff_face_bytes)
+            .zip(spec_bytes.chunks_exact_mut(spec_face_bytes))
+            .enumerate()
+        {
+            write_face_bytes(env_ref, tables, face, diff_face, spec_face);
+        }
+    }
+
+    if let Some(lut) = env.sky_lut {
+        *sky_lut_scratch = Some(lut);
+    }
+}
+
+#[cfg(test)]
 fn write_cubemap_bytes(params: IblParams, diff_bytes: &mut Vec<u8>, spec_bytes: &mut Vec<u8>) {
-    let env = CompiledEnvironment::new(params);
-
-    diff_bytes.clear();
-    diff_bytes.reserve(cubemap_total_bytes(DIFFUSE_SIZE, 1));
-    for face in 0..6 {
-        let inv = 1.0 / DIFFUSE_SIZE as f32;
-        for y in 0..DIFFUSE_SIZE {
-            let v = (y as f32 + 0.5) * inv;
-            for x in 0..DIFFUSE_SIZE {
-                let u = (x as f32 + 0.5) * inv;
-                let dir = cube_to_world(sample_cube_dir(u, v, face));
-                push_rgba16f(diff_bytes, convolve_diffuse(&env, dir));
-            }
-        }
-    }
-
-    spec_bytes.clear();
-    spec_bytes.reserve(cubemap_total_bytes(SPECULAR_SIZE, SPECULAR_MIPS));
-    for face in 0..6 {
-        for mip in 0..SPECULAR_MIPS {
-            let side = (SPECULAR_SIZE >> mip).max(1);
-            let inv = 1.0 / side as f32;
-            for y in 0..side {
-                let v = (y as f32 + 0.5) * inv;
-                for x in 0..side {
-                    let u = (x as f32 + 0.5) * inv;
-                    let dir = cube_to_world(sample_cube_dir(u, v, face));
-                    push_rgba16f(spec_bytes, prefilter_specular(&env, dir, mip));
-                }
-            }
-        }
-    }
+    let mut scratch = None;
+    write_cubemap_bytes_with_scratch(params, diff_bytes, spec_bytes, &mut scratch);
 }
 
 #[cfg(test)]
@@ -640,11 +867,39 @@ fn write_physical_ibl(mut upload: ResMut<PhysicalIblUpload>, images: Res<RenderA
     write_cubemap_texture(&queue, spec_gpu, spec_bytes, SPECULAR_SIZE, SPECULAR_MIPS);
 }
 
-#[allow(clippy::type_complexity)]
+fn ibl_preset_scale(slot: crate::tone_presets::LightingSlot, interior: bool) -> f32 {
+    if slot.is_default() {
+        return 1.0;
+    }
+    let scale = if interior { slot.ambient } else { slot.sky * slot.ambient };
+    scale.clamp(0.0, 4.0)
+}
+
+/// Relative change of the environment map's intensity below which it is not written again
+/// (a write marks the camera's `EnvironmentMapLight` changed): a thousandth, far below what
+/// shows. The intensity is about `light_unit()` (~1,000), so the absolute 1e-3 it had was a
+/// write on nearly every frame a visual preset's lighting blend moved [design].
+const IBL_INTENSITY_STEP: f32 = 1e-3;
+
+/// Whether the camera's environment map intensity `current` is to be set to `target`: when
+/// `exact` (no visual preset scale: the target is `light_unit()` itself) whenever the two
+/// differ, so Default always lands on the unscaled value bit for bit; otherwise when they
+/// differ by more than [`IBL_INTENSITY_STEP`] of the larger.
+fn ibl_intensity_needs_write(current: f32, target: f32, exact: bool) -> bool {
+    if exact || !current.is_finite() || !target.is_finite() {
+        return current != target;
+    }
+    (current - target).abs() > IBL_INTENSITY_STEP * current.abs().max(target.abs())
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn update_physical_ibl(
     mut commands: Commands,
     sky: Res<SkyState>,
+    (time, pacing): (Option<Res<Time>>, Option<Res<crate::settings::StreamingPacing>>),
     emittance: Option<Res<crate::emittance::EmittanceState>>,
+    presets: Option<Res<crate::tone_presets::TonePresets>>,
+    creator: Option<Res<nvf_play::creator::CreatorMenu>>,
     mut images: ResMut<Assets<Image>>,
     mut state: ResMut<PhysicalIblState>,
     mut cameras: Query<
@@ -661,10 +916,13 @@ fn update_physical_ibl(
     }
     let daylight = emittance.as_deref().map_or(0.0, |e| e.weather_daylight_luma);
     let params = IblParams::from_sky_with_daylight(&sky, daylight);
-    if params.needs_rebuild(state.last) {
+    let now_secs = time.as_deref().map(Time::elapsed_secs_f64);
+    let cooling_down = pacing.is_some_and(|p| p.0)
+        && now_secs.zip(state.last_rebuild_secs).is_some_and(|(now, last)| now - last < MIN_REBUILD_INTERVAL_SECS);
+    if params.needs_rebuild(state.last) && (!cooling_down || params.is_jump(state.last)) {
         let state = &mut *state;
         let initial = state.diffuse.is_none() || state.specular.is_none();
-        write_cubemap_bytes(params, &mut state.diff_bytes, &mut state.spec_bytes);
+        write_cubemap_bytes_with_scratch(params, &mut state.diff_bytes, &mut state.spec_bytes, &mut state.sky_lut);
         if initial {
             state.diffuse = Some(images.add(cubemap_image(
                 DIFFUSE_SIZE,
@@ -682,12 +940,18 @@ fn update_physical_ibl(
             state.sent += 1;
         }
         state.last = Some(params);
+        state.last_rebuild_secs = now_secs;
     }
 
     let (Some(diffuse_map), Some(specular_map)) = (&state.diffuse, &state.specular) else {
         return;
     };
-    let intensity = light_unit();
+    let in_studio = creator.as_deref().is_some_and(nvf_play::creator::CreatorMenu::in_studio);
+    let slot = presets.as_deref().map_or(crate::tone_presets::LightingSlot::default(), |t| {
+        t.effective_lighting(in_studio, sky.interior.is_some(), sky.sun_elevation())
+    });
+    let scale = ibl_preset_scale(slot, sky.interior.is_some());
+    let intensity = if scale == 1.0 { light_unit() } else { light_unit() * scale };
 
     let mut attached = false;
     for (entity, existing) in &mut cameras {
@@ -698,7 +962,7 @@ fn update_physical_ibl(
             if env.specular_map != *specular_map {
                 env.specular_map = specular_map.clone();
             }
-            if (env.intensity - intensity).abs() > 1e-3 {
+            if ibl_intensity_needs_write(env.intensity, intensity, scale == 1.0) {
                 env.intensity = intensity;
             }
         } else {
@@ -721,6 +985,47 @@ fn update_physical_ibl(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streaming_pacing_cools_down_only_routine_synchronous_ibl_rebuilds() {
+        use std::time::Duration;
+
+        for paced in [false, true] {
+            let mut world = World::new();
+            let sky = SkyState::default();
+            let last = IblParams::from_sky_with_daylight(&sky, 0.0);
+            // Start from a published cube. This checks the rebuild path in isolation
+            // from the render world's texture allocation and upload.
+            world.insert_resource(PhysicalIblState {
+                last: Some(last),
+                diffuse: Some(Handle::default()),
+                specular: Some(Handle::default()),
+                last_rebuild_secs: Some(0.0),
+                ..default()
+            });
+            world.insert_resource(sky);
+            world.init_resource::<Time>();
+            world.init_resource::<Assets<Image>>();
+            world.insert_resource(crate::settings::StreamingPacing(paced));
+            let mut schedule = Schedule::default();
+            schedule.add_systems(update_physical_ibl);
+
+            world.resource_mut::<Time>().advance_by(Duration::from_millis(50));
+            world.resource_mut::<SkyState>().flash = [0.02; 3];
+            schedule.run(&mut world);
+            assert_eq!(world.resource::<PhysicalIblState>().sent, u64::from(!paced));
+
+            world.resource_mut::<Time>().advance_by(Duration::from_millis(200));
+            schedule.run(&mut world);
+            assert_eq!(world.resource::<PhysicalIblState>().sent, 1);
+
+            world.resource_mut::<SkyState>().flash = [0.5; 3];
+            schedule.run(&mut world);
+            let state = world.resource::<PhysicalIblState>();
+            assert_eq!(state.sent, 2, "an abrupt change rebuilds on the same frame");
+            assert!(!state.diff_bytes.is_empty() && !state.spec_bytes.is_empty());
+        }
+    }
 
     fn f16_to_f32(bits: u16) -> f32 {
         let exp = ((bits >> 10) & 0x1f) as i32;
@@ -871,7 +1176,7 @@ mod tests {
             diff_bytes: vec![0; diff_len],
             spec_bytes: vec![0; spec_len],
             sent: 0,
-            attached_logged: false,
+            ..default()
         };
         let mut upload = PhysicalIblUpload::default();
 
@@ -1004,5 +1309,215 @@ mod tests {
         let night_irr = convolve_diffuse(&CompiledEnvironment::new(night), Vec3::Y);
         let day_irr = convolve_diffuse(&CompiledEnvironment::new(day), Vec3::Y);
         assert!(day_irr.x > night_irr.x * 1.4, "day={day_irr} night={night_irr}");
+    }
+
+    #[test]
+    fn table_driven_ibl_matches_direct_reference_evaluation() {
+        fn ref_eval_sky(env: &CompiledEnvironment, dir: Vec3, lut_boost: f32) -> Vec3 {
+            if !env.outdoors {
+                let t = smoothstep(-1.0, 1.0, dir.y);
+                let grad = 0.68 + 0.38 * t;
+                let bounce = env.dir_color * (0.08 * dir.dot(env.dir_to_light).max(0.0).powi(2));
+                return env.target_sky * grad + bounce;
+            }
+            if let Some(lut) = &env.sky_lut {
+                if dir.y >= 0.0 {
+                    return sample_cube_lut(lut, dir) * lut_boost;
+                }
+                let horiz_dir = Vec3::new(dir.x, 0.0, dir.z)
+                    .try_normalize()
+                    .map_or(Vec3::new(1.0, 0.01, 0.0), |xz| (xz + Vec3::new(0.0, 0.01, 0.0)).normalize());
+                let h = sample_cube_lut(lut, horiz_dir) * lut_boost;
+                let t = smoothstep(0.0, 1.0, (-dir.y).powf(0.55));
+                return h.lerp(env.ground, t);
+            }
+            let sky_at = |y: f32| -> Vec3 {
+                let lo = env.horizon.lerp(env.mid, smoothstep(0.0, 0.35, y));
+                lo.lerp(env.zenith, smoothstep(0.35, 1.0, y)) * env.sky_scale
+            };
+            if dir.y >= 0.0 {
+                sky_at(dir.y)
+            } else {
+                let h = sky_at(0.0);
+                let t = smoothstep(0.0, 1.0, (-dir.y).powf(0.55));
+                h.lerp(env.ground, t)
+            }
+        }
+
+        fn ref_eval_spec(env: &CompiledEnvironment, dir: Vec3) -> Vec3 {
+            let base = ref_eval_sky(env, dir, 1.0);
+            if !env.outdoors {
+                let highlight = env.dir_color * (0.28 * dir.dot(env.dir_to_light).max(0.0).powi(4));
+                return base + highlight;
+            }
+            let horizon_vis = smoothstep(-0.08, 0.15, env.sun_dir.y);
+            let ground_mask = smoothstep(-0.05, 0.02, dir.y);
+            let cos_s = dir.dot(env.sun_dir).clamp(0.0, 1.0);
+            let aureole = 0.22 * cos_s.powi(12) + 1.2 * cos_s.powi(64);
+            let disc = smoothstep(0.9985, 0.9996, cos_s) * 8.0;
+            base + env.sun_color * (horizon_vis * ground_mask * (aureole + disc))
+        }
+
+        fn ref_diffuse(env: &CompiledEnvironment, n: Vec3) -> Vec3 {
+            const N: u32 = 32;
+            const GOLDEN_ANGLE: f32 = 2.399_963_2;
+            let (t, b) = tangent_basis(n);
+            let mut sum = Vec3::ZERO;
+            for i in 0..N {
+                let r2 = (i as f32 + 0.5) / N as f32;
+                let sin_theta = r2.sqrt();
+                let cos_theta = (1.0 - r2).max(0.0).sqrt();
+                let phi = i as f32 * GOLDEN_ANGLE;
+                let l = (t * (sin_theta * phi.cos()) + b * (sin_theta * phi.sin()) + n * cos_theta).normalize();
+                sum += ref_eval_sky(env, l, 0.85);
+            }
+            sum / N as f32
+        }
+
+        fn ref_specular(env: &CompiledEnvironment, n: Vec3, mip: u32) -> Vec3 {
+            if mip == 0 {
+                return ref_eval_spec(env, n);
+            }
+            let sample_count: u32 = match mip {
+                1 => 32,
+                2 => 48,
+                _ => 64,
+            };
+            let pr = mip as f32 / (SPECULAR_MIPS - 1) as f32;
+            let alpha = (pr * pr).max(0.045 * 0.045);
+            let a2 = alpha * alpha;
+            let (t, b) = tangent_basis(n);
+            let mut sum = Vec3::ZERO;
+            let mut weight = 0.0f32;
+            for i in 0..sample_count {
+                let u = i as f32 / sample_count as f32;
+                let v = radical_inverse_vdc(i);
+                let phi = TAU * u;
+                let cos_theta = ((1.0 - v) / (1.0 + (a2 - 1.0) * v)).max(0.0).sqrt();
+                let sin_theta = (1.0 - cos_theta * cos_theta).max(0.0).sqrt();
+                let h = t * (sin_theta * phi.cos()) + b * (sin_theta * phi.sin()) + n * cos_theta;
+                let l = (2.0 * n.dot(h) * h - n).normalize();
+                let ndl = n.dot(l).max(0.0);
+                if ndl > 0.0 {
+                    sum += ref_eval_spec(env, l) * ndl;
+                    weight += ndl;
+                }
+            }
+            if weight > 0.0 { sum / weight } else { ref_eval_spec(env, n) }
+        }
+
+        let cases = [
+            // Noon clear
+            IblParams::Outdoors {
+                zenith: Vec3::new(0.05, 0.15, 0.45),
+                mid: Vec3::new(0.15, 0.25, 0.45),
+                horizon: Vec3::new(0.45, 0.48, 0.50),
+                ambient: Vec3::new(0.28, 0.25, 0.22),
+                sun_color: Vec3::new(1.0, 0.92, 0.78),
+                sun_dir: Vec3::new(0.2, 0.75, -0.63).normalize(),
+                flash: Vec3::ZERO,
+                clearness: 1.0,
+            },
+            // Sunset transition
+            IblParams::Outdoors {
+                zenith: Vec3::new(0.06, 0.07, 0.16),
+                mid: Vec3::new(0.32, 0.16, 0.11),
+                horizon: Vec3::new(0.75, 0.35, 0.14),
+                ambient: Vec3::new(0.18, 0.14, 0.12),
+                sun_color: Vec3::new(0.95, 0.45, 0.18),
+                sun_dir: Vec3::new(-0.95, 0.06, -0.30).normalize(),
+                flash: Vec3::ZERO,
+                clearness: 0.7,
+            },
+            // Overcast (clearness == 0.0, no sky_lut)
+            IblParams::Outdoors {
+                zenith: Vec3::new(0.18, 0.19, 0.21),
+                mid: Vec3::new(0.24, 0.25, 0.26),
+                horizon: Vec3::new(0.30, 0.30, 0.31),
+                ambient: Vec3::new(0.22, 0.22, 0.23),
+                sun_color: Vec3::new(0.35, 0.35, 0.35),
+                sun_dir: Vec3::new(0.0, 0.45, -0.89).normalize(),
+                flash: Vec3::ZERO,
+                clearness: 0.0,
+            },
+            // Indoors
+            IblParams::Indoors {
+                ambient: Vec3::new(0.14, 0.12, 0.10),
+                dir_color: Vec3::new(0.25, 0.20, 0.15),
+                dir_to_light: Vec3::new(0.3, 0.8, 0.5).normalize(),
+            },
+        ];
+
+        let tables = ibl_tables();
+        let mut diff_bytes = Vec::new();
+        let mut spec_bytes = Vec::new();
+        let mut scratch = None;
+        for params in cases {
+            write_cubemap_bytes_with_scratch(params, &mut diff_bytes, &mut spec_bytes, &mut scratch);
+            let env = CompiledEnvironment::new(params);
+            let decode = |bytes: &[u8], off: usize| -> Vec3 {
+                let r = f16_to_f32(u16::from_le_bytes([bytes[off], bytes[off + 1]]));
+                let g = f16_to_f32(u16::from_le_bytes([bytes[off + 2], bytes[off + 3]]));
+                let b = f16_to_f32(u16::from_le_bytes([bytes[off + 4], bytes[off + 5]]));
+                Vec3::new(r, g, b)
+            };
+
+            let diff_face_bytes = cubemap_total_bytes(DIFFUSE_SIZE, 1) / 6;
+            for face in 0..6usize {
+                for &idx in &[0usize, 85, 170, 255] {
+                    let got = decode(&diff_bytes, face * diff_face_bytes + idx * 8);
+                    let want = ref_diffuse(&env, tables.diffuse_bases[face][idx].n);
+                    let tol = 0.002 + want.abs().max_element() * 0.004;
+                    assert!(
+                        (got - want).abs().max_element() <= tol,
+                        "diffuse parity face={face} idx={idx}: got={got} want={want} tol={tol}"
+                    );
+                }
+            }
+
+            let spec_face_bytes = cubemap_total_bytes(SPECULAR_SIZE, SPECULAR_MIPS) / 6;
+            for face in 0..6usize {
+                let mut mip_off = 0usize;
+                for mip in 0..SPECULAR_MIPS as usize {
+                    let count = tables.spec_bases[mip][face].len();
+                    for &idx in &[0usize, count / 2, count - 1] {
+                        let got = decode(&spec_bytes, face * spec_face_bytes + mip_off + idx * 8);
+                        let want = ref_specular(&env, tables.spec_bases[mip][face][idx].n, mip as u32);
+                        let tol = 0.003 + want.abs().max_element() * 0.005;
+                        assert!(
+                            (got - want).abs().max_element() <= tol,
+                            "specular parity face={face} mip={mip} idx={idx}: got={got} want={want} tol={tol}"
+                        );
+                    }
+                    mip_off += count * 8;
+                }
+            }
+        }
+    }
+
+    /// A visual preset's blend moves the intensity a little each step: written only past a
+    /// thousandth of it, while Default (no scale) always lands on the unscaled value exactly.
+    #[test]
+    fn ibl_intensity_writes_on_a_relative_step_and_lands_exactly_on_default() {
+        let unit = crate::sky::light_unit();
+        assert!(unit > 100.0, "{unit}");
+        // Default: any difference is written, none is not.
+        assert!(!ibl_intensity_needs_write(unit, unit, true));
+        assert!(ibl_intensity_needs_write(unit * 1.0001, unit, true));
+        assert!(ibl_intensity_needs_write(unit * 0.5, unit, true));
+        // Scaled: a creep of a ten-thousandth (≈0.1 at ~1,000, over the old absolute 1e-3) is not
+        // written; a step past a thousandth is, up or down.
+        let scaled = unit * 0.8;
+        assert!(!ibl_intensity_needs_write(scaled, scaled * 1.0001, false));
+        assert!(!ibl_intensity_needs_write(scaled, scaled * 0.9999, false));
+        assert!(ibl_intensity_needs_write(scaled, scaled * 1.002, false));
+        assert!(ibl_intensity_needs_write(scaled, scaled * 0.998, false));
+        // To and from zero (a preset's 0) is a change; zero to zero is not.
+        assert!(ibl_intensity_needs_write(scaled, 0.0, false));
+        assert!(ibl_intensity_needs_write(0.0, scaled, false));
+        assert!(!ibl_intensity_needs_write(0.0, 0.0, false));
+        // A value that is not finite is always replaced.
+        assert!(ibl_intensity_needs_write(f32::NAN, scaled, false));
+        assert!(ibl_intensity_needs_write(f32::NAN, unit, true));
     }
 }

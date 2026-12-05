@@ -191,6 +191,17 @@ the bullet and note the ruling in the spec it links to.
   Search], for every fight. #4990 itself (Securitrons dropping the order after 1.6 s) needs
   the order to survive short gaps only. Recommendation: the order ends with the finished
   searches, and survives everything shorter; then the two tests of 36771e3f5 change.
+- **The default gun crosshair: a big cross of bars, or the original's arrows (#5369).**
+  [observed: `engine/nvf-play/src/reticle.rs`] With a gun or a thrown weapon drawn, the
+  crosshair is by default NVForever's own: Dynamic crosshair on and Crosshair style
+  Cross (the Display rows on the Interface tab). That is four bars from
+  `interface\hud\target_{top,bottom,left,right}.dds`, each drawn 32 by 8 interface units
+  (about 36 by 9 pixels at 1080p). The original shows the plain `glow_crosshair.dds`
+  arrows in play [documented: `hudtemplates.xml`]. A player found ours "too big and
+  thick" (0.8.1). Choices, none built: (a) keep Cross as the default but draw the bars
+  at half size; (b) make Arrows (the original's picture, parting with the spread) the
+  default style; (c) turn Dynamic crosshair off by default; with any of them, (d) a
+  crosshair size row on the Interface tab. Until you rule, nothing changes.
 
 ## Tier 2: movement and controls feel
 
@@ -336,8 +347,27 @@ the bullet and note the ruling in the spec it links to.
     share of the distance, or the old stop at the distance?
     ([actor-behaviour §5.1](design/actor-behaviour.md), `FOLLOW_STOP_INSET`)
 
+- **A weapon out now slows the walk too, and the No Weapon Movement Penalty tweak covers
+  every weapon (#5027).** [observed fit: physics.md §6.3] With anything out, the player
+  moves forward at 1 / `fMoveNoWeaponMult` (0.91 of the speed), and with a two-handed
+  weapon at 0.9 of that, walking as well as running. Playtest list 5 item 61 slowed only a
+  two-handed weapon's run. The rifle's walk fits the original better slowed: 69.5 against
+  its 72.4, and 77.3 unslowed. The tweak now keeps every weapon from slowing the player, not
+  only a two-handed weapon's run, as its Stewie's Tweaks name
+  (`bNoEquippedWeaponMovementPenalty`) suggests. To rule otherwise: leave the walk out of
+  the two-handed penalty, or narrow the tweak back, in `combat.rs` `weapon_pace`.
+  ([physics §6.3](spec-notes/physics.md), [tweaks](design/tweaks.md))
+
 ## Tier 3: rules where we chose to differ, or that the original has no answer for
 
+- **Quick Loot says "X added" in the corner for every take (#5498).** [design] A take
+  through the Quick Loot box is said as a script's AddItem says it: "Stimpak added" for
+  each stack, or "N items added (M in all)" for four stacks or more in one take. Two
+  player reports (0.9.0) ask for no message: the Quick Loot mod shows none, and many
+  single takes queue messages that stay in the corner for minutes. Ways to go: (a) no
+  message for Quick Loot takes (an ordinary pick-up from the world still says it);
+  (b) one summary per take, as now for four or more; (c) a setting. Until you rule,
+  nothing changes ([Quick Loot](design/quick-loot.md) §3).
 - **Killing soldiers of a side you started a fight with costs karma (#3401).** [design:
   your earlier ask that killing innocents cost karma] A Neutral NPC killed in a fight the
   player started is a murder, −25 karma each (a quarter of `fKarmaModKillingEvilActor`).

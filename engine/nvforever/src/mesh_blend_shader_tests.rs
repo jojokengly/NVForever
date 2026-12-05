@@ -228,15 +228,16 @@ fn composed_production_blend_module_validates_with_key_on_and_off() {
     assert_eq!(shared("dpdx(in.world_position.xyz)"), 1, "the world-position derivatives are taken once");
     assert_eq!(shared("dpdy(in.world_position.xyz)"), 1, "the world-position derivatives are taken once");
     assert!(at("mesh_terrain_face_up(terrain_wdx, terrain_wdy, pbr_input.world_normal)") > at("let terrain_inputs = MeshTerrainInputs("), "the face's steepness is one of the lookup's inputs");
-    let inputs = at("let terrain_inputs = MeshTerrainInputs(distance(view.world_position, in.world_position.xyz), terrain_dx, terrain_dy, view.mip_bias,");
-    assert!(inputs < at("let terrain = mesh_terrain_lookup("));
-    let line_start = body[..inputs].rfind('\n').unwrap();
-    assert_eq!(body[line_start + 1..inputs].trim(), "@if(MESH_TERRAIN_BLEND && !PREPASS_PIPELINE)", "a top-level statement, not inside a branch");
-    // [design] Zero weight leaves every shading input as it was: the surface blend sits
-    // inside the positive-weight branch, which hybrid v2 keeps.
-    let branch = material.find("} else if terrain.status == LOOKUP_SUCCESS && terrain.weight > 0.0 {").expect("the positive-weight branch");
+    let distance = at("let terrain_view_dist = distance(view.world_position, in.world_position.xyz);");
+    let gate = at("if terrain_unlit || terrain_view == 3u || terrain_dist_fade > 0.0 {");
+    let inputs = at("let terrain_inputs = MeshTerrainInputs(terrain_view_dist, terrain_dx, terrain_dy, view.mip_bias,");
+    assert!(distance < gate && gate < inputs && inputs < at("let terrain = mesh_terrain_lookup("));
+    // Zero faded weight leaves every shading input as it was.
+    let weight = at("let w = terrain.weight * terrain_dist_fade;");
+    let branch = at("if w > 0.0 {");
+    assert!(at("} else if terrain.status == LOOKUP_SUCCESS && terrain.weight > 0.0 {") < weight && weight < branch);
     for input in ["pbr_input.material.base_color = vec4(mix(pbr_input.material.base_color.rgb, mesh_terrain_target_colour(terrain), w)", "pbr_input.N = mesh_terrain_blend_normal(pbr_input.N, mesh_terrain_target_normal(terrain), w)", "pbr_input.material.perceptual_roughness = mix(", "pbr_input.material.emissive = vec4(pbr_input.material.emissive.rgb * (1.0 - w)"] {
-        assert!(material.find(input).unwrap() > branch, "{input}");
+        assert!(at(input) > branch, "{input}");
     }
     // [design] The layer detail is read only inside the lookup's positive-weight, positive-
     // share branch, with explicit gradients from the inputs, and normal maps only for full
@@ -349,7 +350,7 @@ fn shader_detail_transcribes_the_mesh_triangles_and_the_record_layout() {
         "let local = select(place, place - vec2<f32>(cell) * CELL_SIZE, (flags & 2u) != 0u);",
         // Bevy's helpers, the interpolated (not renormalized) normal and tangent.
         "let tbn = calculate_tbn_mikktspace(world_n, vec4(game_to_world_normal(a.tangent), handedness));",
-        "@if(NIF_SURFACE_BLEND) palette: array<u32, 400>, // 54-453",
+        "@if(NIF_SURFACE_BLEND && !NVF_SHARED_TERRAIN_SURFACE) palette: array<u32, 400>, // 54-453",
     ] {
         assert!(bindings.contains(line), "{line}");
     }
@@ -499,13 +500,13 @@ fn complete_nif_forward_and_prepass_compose_with_both_interfaces() {
     sources(&root, "nvf_assets", &root, &mut modules);
     // The detail's height blending functions (#2550) live in this crate.
     modules.push(("embedded://nvforever/terrain_weights.wesl".into(), include_str!("terrain_weights.wesl").into()));
-    // #2149/#2661: the blend's forward pass at the stored layout and at the 4 x 4 surface's.
+    // #2149/#2661: cover the stored, 2 x 2, and 4 x 4 layouts in the blended forward pass.
     use nvf_assets::nif_surface_blend::HeightLayout;
     for bindless in [false, true] { for blend in [false, true] { for prepass in [false, true] {
         let entry = if prepass { "embedded://nvf_assets/nif_prepass.wesl" } else { "embedded://nvf_assets/nif_material.wesl" };
         // SOFT_EDGES is a main-pass variant; the unlit diagnostics write its coverage.
         let soft: &[bool] = if prepass { &[false] } else { &[false, true] };
-        let layouts: &[HeightLayout] = if blend && !prepass { &[HeightLayout::STORED, HeightLayout::new(4)] } else { &[HeightLayout::STORED] };
+        let layouts: &[HeightLayout] = if blend && !prepass { &[HeightLayout::STORED, HeightLayout::new(2), HeightLayout::new(4)] } else { &[HeightLayout::STORED] };
         for (&soft_edges, &layout) in soft.iter().flat_map(|s| layouts.iter().map(move |l| (s, l))) {
             let blended = compose(&modules, entry, &nif_defs(bindless, blend, prepass, soft_edges, layout));
             if blend && !bindless {
@@ -922,4 +923,40 @@ fn material_groups_fit_a_16_texture_stage_without_bindless() {
     let capture = texture_bindings(&capture_source(true, true)).len();
     assert_eq!(capture, 1);
     assert!(capture < ordinary, "the capture's group is smaller than any ordinary NIF shape's");
+}
+
+#[test]
+fn shared_terrain_surface_compacts_nif_surface_indices_to_16_bytes() {
+    use nvf_assets::nif_surface_blend::{compact_bindless_descriptor, HeightLayout};
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut modules = vendored_modules();
+    let root = manifest.join("../nvf-assets/src");
+    sources(&root, "nvf_assets", &root, &mut modules);
+    modules.push(("embedded://nvforever/terrain_weights.wesl".into(), include_str!("terrain_weights.wesl").into()));
+
+    let compact = compact_bindless_descriptor().expect("compact descriptor");
+    assert_eq!(compact.index_tables.len(), 1);
+    let table = &compact.index_tables[0];
+    let stride_bytes = (table.indices.end.0 - table.indices.start.0) * 4;
+    assert_eq!(stride_bytes, 16, "compact NifSurfaceIndices must be 4 u32s (16 B)");
+
+    for prepass in [false, true] {
+        let entry = if prepass { "embedded://nvf_assets/nif_prepass.wesl" } else { "embedded://nvf_assets/nif_material.wesl" };
+        let mut defs = nif_defs(true, true, prepass, false, HeightLayout::STORED);
+        defs.push("NVF_SHARED_TERRAIN_SURFACE".into());
+        if prepass {
+            defs.push("NVF_PREPASS_SURFACE".into());
+        }
+        let source = compose(&modules, entry, &defs);
+        let module = naga::front::wgsl::parse_str(&source).unwrap();
+        let mut index_sizes = Vec::new();
+        for (_, ty) in module.types.iter() {
+            if let naga::TypeInner::Struct { ref members, span } = ty.inner {
+                if members.first().is_some_and(|m| m.name.as_deref() == Some("surface")) {
+                    index_sizes.push(span);
+                }
+            }
+        }
+        assert_eq!(index_sizes, vec![stride_bytes], "prepass={prepass}: shader NifSurfaceIndices span must match compact bindless descriptor");
+    }
 }

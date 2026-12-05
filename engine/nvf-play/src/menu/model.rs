@@ -67,7 +67,7 @@ use fnv_sim::forms::{BaseData, FormStore, Item, ItemKind};
 use fnv_sim::refs::PlacedRef;
 use fnv_sim::world::{Encumbrance, SimError};
 use fnv_sim::{FormId, Pick, RefTable, World};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 mod search;
 pub use search::{SearchError, MAX_SEARCH_CHARS};
@@ -609,15 +609,20 @@ impl Category {
         Self::ORDER[(i + by).rem_euclid(n) as usize]
     }
 
-    /// The player's list title [observed: "ITEMS", "MISC"; the others hypotheses].
+    /// The player's list title [observed: "ITEMS", "MISC"; the others hypotheses]. A
+    /// localized install's language plugin names them (`sContainerItemsTitle`,
+    /// `sInventoryWeapons` … `sInventoryAmmo`) [observed: a Russian install, 2026-12-05,
+    /// #5956; hypothesis: `sContainerItemsTitle` is the menus' word for all items, by its
+    /// name], and its words are shown; else ours in the language shown.
     pub fn title(self) -> &'static str {
+        use crate::pipboy::labels::word;
         match self {
-            Category::All => "ITEMS",
-            Category::Weapons => "WEAPONS",
-            Category::Apparel => "APPAREL",
-            Category::Aid => "AID",
-            Category::Misc => "MISC",
-            Category::Ammo => "AMMO",
+            Category::All => word("sContainerItemsTitle", "ITEMS"),
+            Category::Weapons => word("sInventoryWeapons", "WEAPONS"),
+            Category::Apparel => word("sInventoryApparel", "APPAREL"),
+            Category::Aid => word("sInventoryAid", "AID"),
+            Category::Misc => word("sInventoryMisc", "MISC"),
+            Category::Ammo => word("sInventoryAmmo", "AMMO"),
         }
     }
 }
@@ -635,7 +640,7 @@ pub enum Mode {
 
 /// What a row stands for: its units, the reference a corpse's dropped weapon is, and which of
 /// rows alike it is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct RowKey {
     pub units: Units,
     pub reference: Option<FormId>,
@@ -643,6 +648,24 @@ pub struct RowKey {
 }
 
 impl RowKey {
+    /// Keys in model order, counting occurrences of each unit and reference pair once.
+    pub fn iter(rows: &[Row]) -> impl Iterator<Item = Self> + '_ {
+        let mut counts = HashMap::with_capacity(rows.len());
+        rows.iter().map(move |row| {
+            let (units, reference) = (row.units(), row.reference);
+            let nth = match row.folder {
+                Some(FolderRow::Open(Folder::Ysi(id))) => 0x8000_0000 | id,
+                _ => {
+                    let count = counts.entry((units, reference)).or_insert(0u32);
+                    let nth = *count;
+                    *count = nth.wrapping_add(1);
+                    nth
+                }
+            };
+            Self { units, reference, nth }
+        })
+    }
+
     /// The key of `rows[index]`.
     pub fn at(rows: &[Row], index: usize) -> Option<RowKey> {
         let row = rows.get(index)?;
@@ -1081,12 +1104,19 @@ pub struct Applied {
     /// World references the player picked up from the menu (a corpse's dropped weapon,
     /// [`Row::reference`]): gone from the world, as a pick-up there would leave them.
     pub picked: Vec<FormId>,
+    /// World references the player bought from the merchant ([`buy_owned_loose`]): gone
+    /// from the world as [`Applied::picked`], but paid for, never theft (#5913).
+    pub bought: Vec<FormId>,
 }
 
 /// Take a corpse's dropped weapon from its loot menu: the player picks the reference up,
 /// the same as activating it on the ground (`World::activate`), so its condition and mods
 /// come with it and it leaves the world. Returns the units taken.
-fn take_reference(world: &mut World<'_>, r: FormId, picked: &mut Vec<FormId>) -> Result<i32, SimError> {
+fn take_reference(world: &mut World<'_>, r: FormId, picked: &mut Vec<FormId>, recheck: bool) -> Result<i32, SimError> {
+    // A callback on this row or an earlier Take All row may have removed the reference.
+    if recheck && (world.peek(r).is_some_and(|s| s.deleted()) || !world.is_enabled(r)?) {
+        return Ok(0);
+    }
     match world.activate(PLAYER, r)?.outcome {
         fnv_sim::world::Outcome::PickedUp { count, .. } => {
             picked.push(r);
@@ -1190,8 +1220,9 @@ fn add_owned_loose(world: &World<'_>, merchant: FormId, l: &mut Listing) {
 
 /// Buy `left` units of `item` from the merchant's owned loose items ([`owned_loose`]):
 /// each reference goes into the player's inventory (owned by no one: bought, not
-/// stolen) and leaves the world, as a pick-up there would. Returns the units moved.
-fn buy_owned_loose(world: &mut World<'_>, merchant: FormId, item: FormId, mut left: i32, picked: &mut Vec<FormId>) -> Result<i32, SimError> {
+/// stolen) and leaves the world, as a pick-up there would ([`Applied::bought`]). Returns
+/// the units moved.
+fn buy_owned_loose(world: &mut World<'_>, merchant: FormId, item: FormId, mut left: i32, bought: &mut Vec<FormId>) -> Result<i32, SimError> {
     let mut moved = 0;
     for r in owned_loose(world, merchant) {
         if left <= 0 {
@@ -1210,7 +1241,7 @@ fn buy_owned_loose(world: &mut World<'_>, merchant: FormId, item: FormId, mut le
         if n == have {
             world.set_deleted(r, true)?;
         }
-        picked.push(r);
+        bought.push(r);
         (moved, left) = (moved + n, left - n);
     }
     Ok(moved)
@@ -1292,6 +1323,8 @@ pub fn steal_seed_now(victim: FormId) -> u64 {
 }
 
 const PLAYER: FormId = FormId::PLAYER_REF;
+
+type PickupGuard<'a, 'w> = dyn FnMut(&mut World<'w>, FormId, Option<FormId>) -> Option<bool> + 'a;
 
 impl MenuModel {
     /// Open the container menu. Fails when the reference has no inventory.
@@ -2148,9 +2181,13 @@ impl MenuModel {
     /// Apply a command. Errors from the simulation become the status line; nothing
     /// panics.
     pub fn apply(&mut self, world: &mut World<'_>, cmd: Command) -> Applied {
+        self.apply_with_pickup_guard(world, cmd, &mut |_, _, _| None)
+    }
+
+    pub(super) fn apply_with_pickup_guard<'w>(&mut self, world: &mut World<'w>, cmd: Command, allow_take: &mut PickupGuard<'_, 'w>) -> Applied {
         let mut out = Applied::default();
         if self.quantity.is_some() {
-            return self.apply_quantity(world, cmd);
+            return self.apply_quantity(world, cmd, allow_take);
         }
         let page = self.page() as i64 - 1;
         if matches!(cmd, Command::Up | Command::Down | Command::PageUp | Command::PageDown | Command::Scroll(_)) {
@@ -2179,7 +2216,7 @@ impl MenuModel {
                     return out;
                 }
                 if matches!(cmd, Command::Select(..)) && self.focus == side && self.selected[side as usize] == idx {
-                    return self.apply(world, Command::One);
+                    return self.apply_with_pickup_guard(world, Command::One, allow_take);
                 }
                 self.focus = side;
                 self.selected[side as usize] = idx;
@@ -2262,7 +2299,7 @@ impl MenuModel {
                     return out;
                 }
                 let had_rows = [Side::Container, Side::Player].map(|s| !self.lists[s as usize].rows.is_empty());
-                let r = self.act(world, cmd, &mut out);
+                let r = self.act(world, cmd, &mut out, allow_take);
                 self.amount = None;
                 self.status = Some(match r {
                     Ok(msg) => msg,
@@ -2364,8 +2401,31 @@ impl MenuModel {
         })
     }
 
+    /// The weapon units an inventory drop is about to commit, if any.
+    pub(super) fn itr_inventory_drop(&self, world: &World<'_>, cmd: Command) -> Option<(FormId, i32, Pick)> {
+        if self.mode != Mode::Inventory {
+            return None;
+        }
+        let (row, count) = if let Some(q) = self.quantity {
+            if cmd != Command::AmountOk || q.cmd != Command::Drop {
+                return None;
+            }
+            (self.lists[q.side as usize].rows.get(q.row)?, q.amount)
+        } else {
+            if !matches!(cmd, Command::Drop | Command::DropSingle | Command::DropStack)
+                || self.asks_quantity(world, cmd).is_some()
+            {
+                return None;
+            }
+            let row = self.selected_row(self.focus)?;
+            (row, if cmd == Command::DropStack { row.count } else { 1 })
+        };
+        (row.kind == Some(ItemKind::Weapon) && !world.is_quest_item(row.item))
+            .then(|| (row.item, count, row.pick()))
+    }
+
     /// A command while the prompt is open: only the prompt's own (and Close, as Cancel).
-    fn apply_quantity(&mut self, world: &mut World<'_>, cmd: Command) -> Applied {
+    fn apply_quantity<'w>(&mut self, world: &mut World<'w>, cmd: Command, allow_take: &mut PickupGuard<'_, 'w>) -> Applied {
         let Some(q) = self.quantity.as_mut() else { return Applied::default() };
         match cmd {
             Command::Amount(n) => q.amount = n.clamp(1, q.max),
@@ -2378,7 +2438,7 @@ impl MenuModel {
                 self.focus = q.side;
                 self.selected[q.side as usize] = q.row;
                 self.amount = Some(q.amount);
-                return self.apply(world, q.cmd);
+                return self.apply_with_pickup_guard(world, q.cmd, allow_take);
             }
             _ => {}
         }
@@ -2391,7 +2451,7 @@ impl MenuModel {
     }
 
     /// The commands that change inventories; returns the status message.
-    fn act(&mut self, world: &mut World<'_>, cmd: Command, out: &mut Applied) -> Result<String, SimError> {
+    fn act<'w>(&mut self, world: &mut World<'w>, cmd: Command, out: &mut Applied, allow_take: &mut PickupGuard<'_, 'w>) -> Result<String, SimError> {
         let forms = world.forms;
         let sel = self.selected_row(self.focus).cloned();
         let name = |r: &Row| r.name.clone();
@@ -2400,10 +2460,18 @@ impl MenuModel {
             (Mode::Container(c), Command::TakeAll) => {
                 // The listed stacks only: non-playable and nameless items stay hidden in the container.
                 let mut moved = Vec::new();
+                let mut vetoed = false;
+                let mut recheck = false;
                 // A live explosive's row stays (`Row::live`).
                 for r in self.lists[Side::Container as usize].rows.iter().filter(|r| !r.live) {
+                    let decision = allow_take(world, r.item, r.reference);
+                    recheck |= decision.is_some();
+                    if decision == Some(false) {
+                        vetoed = true;
+                        continue;
+                    }
                     let n = match r.reference {
-                        Some(at) => take_reference(world, at, &mut out.picked)?,
+                        Some(at) => take_reference(world, at, &mut out.picked, recheck)?,
                         None => world.transfer_at(c, PLAYER, r.item, r.count, r.pick())?,
                     };
                     if n > 0 {
@@ -2416,7 +2484,12 @@ impl MenuModel {
                 out.close = out.changed && !self.take_all_stays;
                 let n: i64 = moved.iter().map(|m| m.1 as i64).sum();
                 out.taken.clone_from(&moved);
-                Ok(if moved.is_empty() { "Nothing to take".into() } else { format!("Took everything ({n} items)") })
+                Ok(match (out.changed, vetoed) {
+                    (false, false) => "Nothing to take".into(),
+                    (false, true) => "Pickup prevented".into(),
+                    (true, false) => format!("Took everything ({n} items)"),
+                    (true, true) => format!("Took {n} items"),
+                })
             }
             (Mode::Container(_), Command::StoreAll) if self.steal.is_some() => Ok("Give items one at a time".into()),
             (Mode::Container(c), Command::StoreAll) => {
@@ -2453,6 +2526,10 @@ impl MenuModel {
                     }
                 }
                 let want = self.want(matches!(cmd, Command::One | Command::OneSingle), &r);
+                let decision = if self.focus == Side::Container { allow_take(world, r.item, r.reference) } else { None };
+                if decision == Some(false) {
+                    return Ok(format!("Pickup prevented: {}", r.name));
+                }
                 if let Some(st) = self.steal.as_mut() {
                     let chance = st.chance(&r, want);
                     if !st.unnoticed(chance) {
@@ -2462,7 +2539,7 @@ impl MenuModel {
                     }
                 }
                 let n = match (r.reference, self.focus) {
-                    (Some(at), Side::Container) => take_reference(world, at, &mut out.picked)?,
+                    (Some(at), Side::Container) => take_reference(world, at, &mut out.picked, decision == Some(true))?,
                     _ => world.transfer_at(from, to, r.item, want, r.pick())?,
                 };
                 out.changed = n > 0;
@@ -2605,7 +2682,7 @@ impl MenuModel {
             // From its stock first, then from its owned loose items (`owned_loose`).
             let moved = world.transfer_at(t.stock, PLAYER, u.0, n, units_pick(u))?;
             if moved < n && u.1.is_none() && u.2 == 0 {
-                buy_owned_loose(world, t.merchant, u.0, n - moved, &mut out.picked)?;
+                buy_owned_loose(world, t.merchant, u.0, n - moved, &mut out.bought)?;
             }
         }
         let paid = t.paid();
@@ -2812,4 +2889,32 @@ pub fn report_trade_progress_fixture(step: usize) -> MenuModel {
     m.trade = Some(t);
     m.navigated = step as u32;
     m
+}
+
+#[cfg(test)]
+#[test]
+fn bulk_row_keys_match_random_access_for_duplicates_and_ysi_folders() {
+    let regular = Row { folder: None, ..Row::of_folder(FolderRow::Back, 1) };
+    let condition = Row { at: Some(0.0), ..regular.clone() };
+    let mods = Row { mods: 2, ..regular.clone() };
+    let dropped = Row { reference: Some(FormId(42)), ..regular.clone() };
+    let rows = [
+        regular.clone(),
+        Row::of_folder(FolderRow::Open(Folder::Ysi(42)), 1),
+        condition.clone(),
+        mods.clone(),
+        dropped.clone(),
+        Row::of_folder(FolderRow::Back, 0),
+        Row::of_folder(FolderRow::Open(Folder::Ysi(43)), 1),
+        regular,
+        Row { at: Some(-0.0), ..condition.clone() },
+        condition,
+        mods,
+        dropped,
+    ];
+    let keys: Vec<_> = RowKey::iter(&rows).collect();
+    assert_eq!(keys, (0..rows.len()).map(|i| RowKey::at(&rows, i).unwrap()).collect::<Vec<_>>());
+    assert_eq!(keys[1].nth, 0x8000_002a);
+    assert_eq!(keys[7].nth, 2);
+    assert_eq!(keys[8].nth, 0);
 }

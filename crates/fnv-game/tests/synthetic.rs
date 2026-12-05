@@ -1470,7 +1470,7 @@ fn a_scripted_npc_sent_through_a_door_runs_in_its_destination() {
     let s = g.world.peek(npc).unwrap();
     assert_eq!((s.cell, s.pos, s.rot), (Some(FormId(OTHER_CELL)), DOOR_POS, [0.0, 0.0, 0.75]));
     assert!(g.moved.contains(&npc));
-    assert_eq!(g.take_teleported(), [npc].into_iter().collect());
+    assert_eq!(g.take_teleported(), std::collections::BTreeSet::from([npc]));
     assert!(g.brought_along.is_empty());
     assert!(!g.turned.contains(&npc));
     assert_eq!(g.events.iter().filter(|e| matches!(e.kind, EventKind::Moved { reference, cell: Some(cell), pos }
@@ -1521,7 +1521,7 @@ fn an_unscripted_npc_door_move_is_reported_only_after_success() {
     g.world.unlock(FormId(DOOR_REF)).unwrap();
     g.run_source("TestDoorREF.Activate TestAutoNpcREF", Default::default()).unwrap();
     assert_eq!(g.cell_of(npc), Some(FormId(OTHER_CELL)));
-    assert_eq!(g.take_teleported(), [npc].into_iter().collect());
+    assert_eq!(g.take_teleported(), std::collections::BTreeSet::from([npc]));
     assert!(!g.moved.contains(&npc));
     assert!(!g.turned.contains(&npc));
     assert_eq!(g.loaded_cells, [FormId(CELL)].into_iter().collect());
@@ -1541,8 +1541,8 @@ fn a_player_door_move_keeps_cell_entry_and_followers() {
     assert_eq!(g.cell_of(FormId::PLAYER_REF), Some(FormId(OTHER_CELL)));
     assert_eq!(g.loaded_cells, [FormId(OTHER_CELL)].into_iter().collect());
     assert_eq!(g.cell_of(npc), Some(FormId(OTHER_CELL)));
-    assert_eq!(g.brought_along, [npc].into_iter().collect());
-    assert_eq!(g.take_teleported(), [npc].into_iter().collect());
+    assert_eq!(g.brought_along, std::collections::BTreeSet::from([npc]));
+    assert_eq!(g.take_teleported(), std::collections::BTreeSet::from([npc]));
     assert_eq!(g.events.iter().filter(|e| matches!(e.kind, EventKind::Moved { reference, .. } if reference == npc)).count(), 1);
     assert!(!g.events.iter().any(|e| matches!(e.kind, EventKind::Moved { reference: FormId::PLAYER_REF, .. })));
 }

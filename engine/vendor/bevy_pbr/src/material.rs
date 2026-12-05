@@ -392,6 +392,10 @@ impl Plugin for MaterialsPlugin {
                 .init_gpu_resource::<PendingShadowQueues>()
                 // NVForever kept shadow phases (render/light.rs).
                 .init_resource::<NvfParkedShadowViews>()
+                .init_resource::<PreparedMaterialPropertiesCache>()
+                .allow_ambiguous_resource::<PreparedMaterialPropertiesCache>()
+                .init_resource::<PendingMaterialModifiedEntities>()
+                .allow_ambiguous_resource::<PendingMaterialModifiedEntities>()
                 .allow_ambiguous_resource::<PendingShadowQueues>()
                 .add_render_command::<Shadow, DrawPrepass>()
                 .add_render_command::<Shadow, DrawDepthOnlyPrepass>()
@@ -405,6 +409,9 @@ impl Plugin for MaterialsPlugin {
                 .add_systems(
                     Render,
                     (
+                        flush_modified_material_specializations
+                            .after(RenderSystems::PrepareAssets)
+                            .before(RenderSystems::Specialize),
                         specialize_material_meshes
                             .in_set(RenderSystems::Specialize)
                             .after(prepare_assets::<RenderMesh>)
@@ -740,6 +747,8 @@ pub type DrawMaterial = (
     SetMeshBindGroup<2>,
     SetMaterialBindGroup<MATERIAL_BIND_GROUP_INDEX>,
     DrawMesh,
+    // NVForever RTGI volume: says a watched draw was issued (mesh_view_bindings.rs).
+    NvfRtgiDrawn,
 );
 
 /// Sets the bind group for a given [`Material`] at the configured `I` index.
@@ -753,6 +762,9 @@ impl<P: PhaseItem, const I: usize> RenderCommand<P> for SetMaterialBindGroup<I> 
     type ViewQuery = ();
     type ItemQuery = ();
 
+    const SUPPORTS_RENDER_REF: bool = true;
+    const NEEDS_ITEM_QUERY: bool = false;
+
     #[inline]
     fn render<'w>(
         item: &P,
@@ -765,9 +777,19 @@ impl<P: PhaseItem, const I: usize> RenderCommand<P> for SetMaterialBindGroup<I> 
         >,
         pass: &mut TrackedRenderPass<'w>,
     ) -> RenderCommandResult {
+        let material_bind_group_allocators = material_bind_group_allocator.into_inner();
+        if let Some((layout_group, group_index)) = item.cached_material_bind_group()
+            && let Some(material_bind_group_allocator) =
+                material_bind_group_allocators.get_by_layout_group(layout_group)
+            && let Some(material_bind_group) = material_bind_group_allocator.get(group_index)
+            && let Some(bind_group) = material_bind_group.bind_group()
+        {
+            pass.set_bind_group(I, bind_group, &[]);
+            return RenderCommandResult::Success;
+        }
+
         let materials = materials.into_inner();
         let material_instances = material_instances.into_inner();
-        let material_bind_group_allocators = material_bind_group_allocator.into_inner();
 
         let Some(material_instance) = material_instances.instances.get(&item.main_entity()) else {
             return RenderCommandResult::Skip;
@@ -789,6 +811,31 @@ impl<P: PhaseItem, const I: usize> RenderCommand<P> for SetMaterialBindGroup<I> 
         };
         pass.set_bind_group(I, bind_group, &[]);
         RenderCommandResult::Success
+    }
+
+    #[inline]
+    fn render_ref<'w>(
+        item: &P,
+        _view: &(),
+        item_query: Option<()>,
+        (materials, material_instances, material_bind_group_allocator): &SystemParamItem<
+            'w,
+            '_,
+            Self::Param,
+        >,
+        pass: &mut TrackedRenderPass<'w>,
+    ) -> RenderCommandResult {
+        Self::render(
+            item,
+            (),
+            item_query,
+            (
+                Res::clone(materials),
+                Res::clone(material_instances),
+                Res::clone(material_bind_group_allocator),
+            ),
+            pass,
+        )
     }
 }
 
@@ -1091,9 +1138,57 @@ pub fn late_sweep_material_instances(
         .set(last_change_tick.get() + 1);
 }
 
+/// Render-world cache of previously prepared material bindings and properties so
+/// pure POD uniform updates (`try_update_data` with unchanged binding and
+/// specialization-relevant properties) reuse `Arc<MaterialProperties>` and skip
+/// `DirtySpecializations` / phase re-binning.
+#[derive(Resource, Default)]
+pub struct PreparedMaterialPropertiesCache {
+    by_id: HashMap<UntypedAssetId, (MaterialBindingId, u32, Arc<MaterialProperties>)>,
+    unchanged_this_frame: HashSet<UntypedAssetId>,
+}
+
+/// Entities whose material asset fired `AssetEvent::Modified` this frame; promoted
+/// into `DirtySpecializations` after `RenderSystems::PrepareAssets` only if the
+/// material's binding, layout group, or specialization properties actually changed.
+#[derive(Resource, Default)]
+pub struct PendingMaterialModifiedEntities {
+    entities: Vec<(UntypedAssetId, MainEntity)>,
+}
+
+fn flush_modified_material_specializations(
+    mut pending: ResMut<PendingMaterialModifiedEntities>,
+    mut properties_cache: ResMut<PreparedMaterialPropertiesCache>,
+    mut dirty_specializations: ResMut<DirtySpecializations>,
+) {
+    for (mat_id, main_entity) in pending.entities.drain(..) {
+        if !properties_cache.unchanged_this_frame.contains(&mat_id) {
+            dirty_specializations
+                .changed_renderables
+                .insert(main_entity);
+        }
+    }
+    properties_cache.unchanged_this_frame.clear();
+}
+
+#[inline]
+fn alpha_mode_exact_eq(a: AlphaMode, b: AlphaMode) -> bool {
+    match (a, b) {
+        (AlphaMode::Opaque, AlphaMode::Opaque)
+        | (AlphaMode::Blend, AlphaMode::Blend)
+        | (AlphaMode::Premultiplied, AlphaMode::Premultiplied)
+        | (AlphaMode::Add, AlphaMode::Add)
+        | (AlphaMode::Multiply, AlphaMode::Multiply)
+        | (AlphaMode::AlphaToCoverage, AlphaMode::AlphaToCoverage) => true,
+        (AlphaMode::Mask(x), AlphaMode::Mask(y)) => x.to_bits() == y.to_bits(),
+        _ => false,
+    }
+}
+
 pub fn extract_entities_needs_specialization<M>(
     entities_needing_specialization: Extract<Res<EntitiesNeedingSpecialization<M>>>,
     mut dirty_specializations: ResMut<DirtySpecializations>,
+    mut pending_modified: ResMut<PendingMaterialModifiedEntities>,
 ) where
     M: Material,
 {
@@ -1103,6 +1198,11 @@ pub fn extract_entities_needs_specialization<M>(
         dirty_specializations
             .changed_renderables
             .insert(MainEntity::from(*entity));
+    }
+    for &(mat_id, entity) in entities_needing_specialization.material_modified.iter() {
+        pending_modified
+            .entities
+            .push((mat_id, MainEntity::from(entity)));
     }
 }
 
@@ -1121,6 +1221,11 @@ pub fn extract_entities_that_need_specializations_removed<M>(
     }
 }
 
+/// Set by runners that execute multiple main-world updates before one extraction.
+/// An absent resource has the usual one-update-per-extraction behavior.
+#[derive(Resource)]
+pub struct FirstRenderSubstep(pub bool);
+
 /// Temporarily stores entities that were determined to either need their
 /// specialized pipelines updated or to have their specialized pipelines
 /// removed.
@@ -1128,6 +1233,9 @@ pub fn extract_entities_that_need_specializations_removed<M>(
 pub struct EntitiesNeedingSpecialization<M> {
     /// Entities that need to have their pipelines updated.
     pub changed: Vec<Entity>,
+    /// Entities whose bound material fired `AssetEvent::Modified` (checked against
+    /// `PreparedMaterialPropertiesCache` after `PrepareAssets` before dirtying).
+    pub material_modified: Vec<(UntypedAssetId, Entity)>,
     /// Entities that need to have their pipelines removed, *unless* they also
     /// appear in [`Self::changed`].
     ///
@@ -1140,6 +1248,7 @@ impl<M> Default for EntitiesNeedingSpecialization<M> {
     fn default() -> Self {
         Self {
             changed: Default::default(),
+            material_modified: Default::default(),
             removed: Default::default(),
             _marker: Default::default(),
         }
@@ -1208,7 +1317,7 @@ impl<M: Material> MaterialSpecIndex<M> {
         }
     }
 
-    fn upsert(&mut self, entity: Entity, mesh_id: AssetId<Mesh>, mat_id: AssetId<M>) {
+    fn upsert(&mut self, entity: Entity, mesh_id: AssetId<Mesh>, mat_id: AssetId<M>) -> bool {
         match self.entity_assets.entry(entity) {
             Entry::Occupied(mut occ) => {
                 let (old_mesh, old_mat) = *occ.get();
@@ -1222,12 +1331,16 @@ impl<M: Material> MaterialSpecIndex<M> {
                         self.remove_from_mat(old_mat, entity);
                         self.by_mat.entry(mat_id).or_default().push(entity);
                     }
+                    true
+                } else {
+                    false
                 }
             }
             Entry::Vacant(vac) => {
                 vac.insert((mesh_id, mat_id));
                 self.by_mesh.entry(mesh_id).or_default().push(entity);
                 self.by_mat.entry(mat_id).or_default().push(entity);
+                true
             }
         }
     }
@@ -1256,11 +1369,16 @@ pub fn check_entities_needing_specialization<M>(
     mut entities_needing_specialization: ResMut<EntitiesNeedingSpecialization<M>>,
     mut removed_mesh_3d_components: RemovedComponents<Mesh3d>,
     mut removed_mesh_material_3d_components: RemovedComponents<MeshMaterial3d<M>>,
+    first_render_substep: Option<Res<FirstRenderSubstep>>,
 ) where
     M: Material,
 {
-    entities_needing_specialization.changed.clear();
-    entities_needing_specialization.removed.clear();
+    if first_render_substep.is_none_or(|step| step.0) {
+        entities_needing_specialization.changed.clear();
+        entities_needing_specialization.material_modified.clear();
+        entities_needing_specialization.removed.clear();
+        seen.clear();
+    }
 
     if !index.initialized {
         index.initialized = true;
@@ -1274,6 +1392,7 @@ pub fn check_entities_needing_specialization<M>(
         }
         for (entity, mesh, mat) in &all_entities {
             index.upsert(entity, mesh.id(), mat.id());
+            seen.insert(entity);
             entities_needing_specialization.changed.push(entity);
         }
         return;
@@ -1290,12 +1409,37 @@ pub fn check_entities_needing_specialization<M>(
         entities_needing_specialization.removed.push(entity);
     }
 
-    seen.clear();
+    // Inspect material asset events first so we can distinguish `Changed<Mesh3d>`
+    // ticks synthesized by `mark_meshes_as_changed_if_their_materials_changed` for
+    // `AssetEvent::Modified` (which route through the POD-only fast path) from
+    // explicit external `mesh.set_changed()` calls (e.g. `pipboy_arm` warm-up
+    // re-queueing), which must always dirty specialization/queueing.
+    let mut modified_only_mats: SmallVec<[AssetId<M>; 8]> = SmallVec::new();
+    let mut non_modified_mats: SmallVec<[AssetId<M>; 8]> = SmallVec::new();
+    for event in mat_events.read() {
+        let Some(mat_id) = changed_asset_id(event) else {
+            continue;
+        };
+        if matches!(event, AssetEvent::Modified { .. }) {
+            if !non_modified_mats.contains(&mat_id) && !modified_only_mats.contains(&mat_id) {
+                modified_only_mats.push(mat_id);
+            }
+        } else {
+            modified_only_mats.retain(|id| *id != mat_id);
+            if !non_modified_mats.contains(&mat_id) {
+                non_modified_mats.push(mat_id);
+            }
+        }
+    }
     // Component-level changes use pure `Changed<...>` so Bevy's archetype-table change
-    // ticks skip untouched tables in O(1) [design].
+    // ticks skip untouched tables in O(1) [design]. Suppress re-dirtying only when the
+    // handles did not change AND the entity's material had a `Modified`-only asset event
+    // this frame (so `mark_meshes_as_changed_if_their_materials_changed` does not defeat
+    // `flush_modified_material_specializations`, while explicit `mesh.set_changed()` still
+    // forces re-queueing).
     for (entity, mesh, mat) in &changed_only {
-        index.upsert(entity, mesh.id(), mat.id());
-        if seen.insert(entity) {
+        let handle_changed = index.upsert(entity, mesh.id(), mat.id());
+        if (handle_changed || !modified_only_mats.contains(&mat.id())) && seen.insert(entity) {
             entities_needing_specialization.changed.push(entity);
         }
     }
@@ -1319,15 +1463,27 @@ pub fn check_entities_needing_specialization<M>(
             }
         }
     }
-    for event in mat_events.read() {
-        let Some(mat_id) = changed_asset_id(event) else {
-            continue;
-        };
+    for mat_id in non_modified_mats {
         if let Some(entities) = index.by_mat.get(&mat_id) {
             for &entity in entities {
                 if all_entities.contains(entity) {
                     if seen.insert(entity) {
                         entities_needing_specialization.changed.push(entity);
+                    }
+                } else {
+                    stale.push(entity);
+                }
+            }
+        }
+    }
+    for mat_id in modified_only_mats {
+        if let Some(entities) = index.by_mat.get(&mat_id) {
+            for &entity in entities {
+                if all_entities.contains(entity) {
+                    if !seen.contains(&entity) {
+                        entities_needing_specialization
+                            .material_modified
+                            .push((mat_id.untyped(), entity));
                     }
                 } else {
                     stale.push(entity);
@@ -1604,9 +1760,12 @@ pub fn queue_material_meshes(
     )>,
     specialized_material_pipeline_cache: ResMut<SpecializedMaterialPipelineCache>,
     dirty_specializations: Res<DirtySpecializations>,
-    // NVForever material queue probe: the scratch space shares its parameter with the probe.
-    (mut mesh_instances_queued_this_iteration_scratch_space, mut probe): (
-        Local<MainEntityHashSet>, Option<ResMut<MaterialQueueProbe>>,
+    // NVForever material queue probe: the scratch space shares its parameter with the probe
+    // and pipeline cache to stay within Bevy's 16-parameter system tuple limit.
+    (mut mesh_instances_queued_this_iteration_scratch_space, mut probe, pipeline_cache): (
+        Local<MainEntityHashSet>,
+        Option<ResMut<MaterialQueueProbe>>,
+        Res<PipelineCache>,
     ),
 ) {
     for (view, visible_entities, has_transmission) in &views {
@@ -1748,6 +1907,8 @@ pub fn queue_material_meshes(
                     else {
                         continue;
                     };
+                    let hier_bits =
+                        (pipeline_cache.mesh_bind_hierarchy_bits(pipeline_id) & 0x3) << 30;
                     transmissive_phase.add_retained(Transmissive3d {
                         before_copy: !material.properties.reads_view_transmission_texture,
                         sorting_info: TransparentSortingInfo3d::Sorted {
@@ -1773,6 +1934,10 @@ pub fn queue_material_meshes(
                         indexed: mesh_slabs.index_slab_id.is_some(),
                         // Filled in later.
                         distance: 0.0,
+                        cached_material_bind_group: Some((
+                            hier_bits | (material.layout_group & 0x3fff_ffff),
+                            material.binding.group,
+                        )),
                     });
                 }
                 RenderPhaseType::Opaque => {
@@ -1790,10 +1955,13 @@ pub fn queue_material_meshes(
                     else {
                         continue;
                     };
+                    let hier_bits =
+                        (pipeline_cache.mesh_bind_hierarchy_bits(pipeline_id) & 0x3) << 30;
                     let batch_set_key = Opaque3dBatchSetKey {
-                        pipeline: pipeline_id,
                         draw_function,
+                        material_layout_group: hier_bits | (material.layout_group & 0x3fff_ffff),
                         material_bind_group_index: Some(material.binding.group.0),
+                        pipeline: pipeline_id,
                         slabs: mesh_slabs,
                         lightmap_slab: mesh_instance
                             .shared
@@ -1830,10 +1998,13 @@ pub fn queue_material_meshes(
                     else {
                         continue;
                     };
+                    let hier_bits =
+                        (pipeline_cache.mesh_bind_hierarchy_bits(pipeline_id) & 0x3) << 30;
                     let batch_set_key = OpaqueNoLightmap3dBatchSetKey {
                         draw_function,
-                        pipeline: pipeline_id,
+                        material_layout_group: hier_bits | (material.layout_group & 0x3fff_ffff),
                         material_bind_group_index: Some(material.binding.group.0),
+                        pipeline: pipeline_id,
                         slabs: mesh_slabs,
                     };
                     let bin_key = OpaqueNoLightmap3dBinKey {
@@ -1977,6 +2148,8 @@ pub struct ShadowsDepthOnlyDrawFunction;
 /// Data prepared for a [`Material`] instance.
 pub struct PreparedMaterial {
     pub binding: MaterialBindingId,
+    /// Identifies the owning material bind group allocator for slab-major batch ordering.
+    pub layout_group: u32,
     pub properties: Arc<MaterialProperties>,
 }
 
@@ -2079,6 +2252,7 @@ where
             SRes<DrawFunctions<Shadow>>,
         ),
         SRes<MaterialShaders<M>>,
+        SResMut<PreparedMaterialPropertiesCache>,
         M::Param,
     );
 
@@ -2105,16 +2279,30 @@ where
                 shadow_draw_functions,
             ),
             material_shaders,
+            properties_cache,
             material_param,
         ): &mut SystemParamItem<Self::Param>,
     ) -> Result<Self::ErasedAsset, PrepareAssetError<Self::SourceAsset>> {
-        let material_layout = M::bind_group_layout_descriptor(render_device);
+        let untyped_id = material_id.untyped();
+        let prev = properties_cache.by_id.get(&untyped_id).cloned();
+
+        let owned_layout;
+        let material_layout_ref = match prev
+            .as_ref()
+            .and_then(|(_, _, props)| props.material_layout.as_ref())
+        {
+            Some(existing_layout) => existing_layout,
+            None => {
+                owned_layout = M::bind_group_layout_descriptor(render_device);
+                &owned_layout
+            }
+        };
 
         let binding = render_material_bindings.prepare_material(
             &material,
             material_id,
             material_param,
-            &material_layout,
+            material_layout_ref,
             bind_group_allocators,
             render_device,
             pipeline_cache,
@@ -2124,6 +2312,60 @@ where
 
         let shadows_enabled = M::enable_shadows();
         let prepass_enabled = M::enable_prepass();
+        let oit_enabled = M::enable_oit();
+
+        let render_method = match material.opaque_render_method() {
+            OpaqueRendererMethod::Forward => OpaqueRendererMethod::Forward,
+            OpaqueRendererMethod::Deferred => OpaqueRendererMethod::Deferred,
+            OpaqueRendererMethod::Auto => default_opaque_render_method.0,
+        };
+        let alpha_mode = material.alpha_mode();
+        let depth_bias = material.depth_bias();
+        let reads_view_transmission_texture = material.reads_view_transmission_texture();
+        let render_phase_type = match alpha_mode {
+            _ if reads_view_transmission_texture || material.render_before_transmission() => {
+                RenderPhaseType::Transmissive
+            }
+            AlphaMode::Blend | AlphaMode::Premultiplied | AlphaMode::Add | AlphaMode::Multiply => {
+                RenderPhaseType::Transparent
+            }
+            AlphaMode::Opaque | AlphaMode::AlphaToCoverage => RenderPhaseType::Opaque,
+            AlphaMode::Mask(_) => RenderPhaseType::AlphaMask,
+        };
+
+        let bindless = material_uses_bindless_resources::<M>(render_device);
+        let bind_group_data = material.bind_group_data();
+        let material_key = ErasedMaterialKey::new(bind_group_data);
+
+        let layout_group = bind_group_allocators
+            .get(&TypeId::of::<M>())
+            .map_or(0, |allocator| allocator.layout_group());
+
+        // POD-only in-place fast-path: reuse cached `Arc<MaterialProperties>` and
+        // signal `flush_modified_material_specializations` to skip `DirtySpecializations`.
+        if let Some((prev_binding, prev_layout_group, ref prev_props)) = prev
+            && prev_binding.group == binding.group
+            && prev_binding.slot == binding.slot
+            && prev_layout_group == layout_group
+            && alpha_mode_exact_eq(prev_props.alpha_mode, alpha_mode)
+            && prev_props.depth_bias.to_bits() == depth_bias.to_bits()
+            && prev_props.reads_view_transmission_texture == reads_view_transmission_texture
+            && core::mem::discriminant(&prev_props.render_phase_type)
+                == core::mem::discriminant(&render_phase_type)
+            && prev_props.render_method == render_method
+            && prev_props.bindless == bindless
+            && prev_props.shadows_enabled == shadows_enabled
+            && prev_props.prepass_enabled == prepass_enabled
+            && prev_props.oit_enabled == oit_enabled
+            && prev_props.material_key == material_key
+        {
+            properties_cache.unchanged_this_frame.insert(untyped_id);
+            return Ok(PreparedMaterial {
+                binding,
+                layout_group,
+                properties: Arc::clone(prev_props),
+            });
+        }
 
         let draw_opaque_pbr = opaque_draw_functions.read().id::<DrawMaterial>();
         let draw_alpha_mask_pbr = alpha_mask_draw_functions.read().id::<DrawMaterial>();
@@ -2173,64 +2415,62 @@ where
             ),
         ]);
 
-        let render_method = match material.opaque_render_method() {
-            OpaqueRendererMethod::Forward => OpaqueRendererMethod::Forward,
-            OpaqueRendererMethod::Deferred => OpaqueRendererMethod::Deferred,
-            OpaqueRendererMethod::Auto => default_opaque_render_method.0,
-        };
-        let alpha_mode = material.alpha_mode();
-        let reads_view_transmission_texture = material.reads_view_transmission_texture();
-
         let mesh_pipeline_key_bits = MeshPipelineKey::empty();
         let mesh_pipeline_key_bits = ErasedMeshPipelineKey::new(mesh_pipeline_key_bits);
 
-        let render_phase_type = match alpha_mode {
-            _ if reads_view_transmission_texture || material.render_before_transmission() => {
-                RenderPhaseType::Transmissive
-            }
-            AlphaMode::Blend | AlphaMode::Premultiplied | AlphaMode::Add | AlphaMode::Multiply => {
-                RenderPhaseType::Transparent
-            }
-            AlphaMode::Opaque | AlphaMode::AlphaToCoverage => RenderPhaseType::Opaque,
-            AlphaMode::Mask(_) => RenderPhaseType::AlphaMask,
-        };
-
         let shaders = material_shaders.shaders.clone();
+        let material_layout = material_layout_ref.clone();
 
-        let bindless = material_uses_bindless_resources::<M>(render_device);
-        let bind_group_data = material.bind_group_data();
-        let material_key = ErasedMaterialKey::new(bind_group_data);
+        let properties = Arc::new(MaterialProperties {
+            alpha_mode,
+            depth_bias,
+            reads_view_transmission_texture,
+            render_phase_type,
+            render_method,
+            mesh_pipeline_key_bits,
+            material_layout: Some(material_layout),
+            draw_functions,
+            shaders,
+            bindless,
+            base_specialize: Some(base_specialize),
+            prepass_specialize: Some(prepass_specialize),
+            user_specialize: Some(user_specialize::<M>),
+            material_key,
+            shadows_enabled,
+            prepass_enabled,
+            oit_enabled,
+        });
+        properties_cache.unchanged_this_frame.remove(&untyped_id);
+        properties_cache
+            .by_id
+            .insert(untyped_id, (binding, layout_group, Arc::clone(&properties)));
 
         Ok(PreparedMaterial {
             binding,
-            properties: Arc::new(MaterialProperties {
-                alpha_mode,
-                depth_bias: material.depth_bias(),
-                reads_view_transmission_texture,
-                render_phase_type,
-                render_method,
-                mesh_pipeline_key_bits,
-                material_layout: Some(material_layout),
-                draw_functions,
-                shaders,
-                bindless,
-                base_specialize: Some(base_specialize),
-                prepass_specialize: Some(prepass_specialize),
-                user_specialize: Some(user_specialize::<M>),
-                material_key,
-                shadows_enabled,
-                prepass_enabled,
-                oit_enabled: M::enable_oit(),
-            }),
+            layout_group,
+            properties,
         })
     }
 
     fn unload_asset(
         source_asset: AssetId<Self::SourceAsset>,
-        (_, _, _, _, _, bind_group_allocators, render_material_bindings, ..): &mut SystemParamItem<
-            Self::Param,
-        >,
+        (
+            _,
+            _,
+            _,
+            _,
+            _,
+            bind_group_allocators,
+            render_material_bindings,
+            _,
+            _,
+            properties_cache,
+            _,
+        ): &mut SystemParamItem<Self::Param>,
     ) {
+        let untyped_id = source_asset.untyped();
+        properties_cache.by_id.remove(&untyped_id);
+        properties_cache.unchanged_this_frame.remove(&untyped_id);
         render_material_bindings.unload_material(source_asset, bind_group_allocators);
     }
 }
@@ -2303,12 +2543,25 @@ pub(crate) trait MaterialPropertiesExt {
 
 impl MaterialPropertiesExt for MaterialProperties {
     fn prepass_reads_material(&self) -> bool {
-        // The default prepass shaders doesn't need material's bind group,
-        // but for user provided prepass shaders currently we don't have a way to known this
-        // because material's bind group is used for both prepass and the other passes.
-        //
-        // So we have to disable the optimization for depth only prepass and always bind the material's bind group.
+        // NVForever: `StandardMaterial` always provides `"render/pbr_prepass.wesl"` as
+        // `PrepassFragmentShader`, which forced `PREPASS_READS_MATERIAL` on every opaque
+        // `StandardMaterial` / `ExtendedMaterial` mesh even when `descriptor.fragment` is `None`.
+        // Only vertex-displaced prepass shaders need `@group(3)` unconditionally; fragment
+        // prepasses that read `@group(3)` stay gated by `MAY_DISCARD`
+        // and non-depth prepass bits in `is_depth_only_opaque_prepass` and `specialize_shadows`.
         self.get_shader(PrepassVertexShader).is_some()
-            || self.get_shader(PrepassFragmentShader).is_some()
+    }
+}
+
+#[cfg(test)]
+mod pod_fast_path_tests {
+    use super::*;
+
+    #[test]
+    fn alpha_mode_exact_eq_compares_mask_cutoff_bits() {
+        assert!(alpha_mode_exact_eq(AlphaMode::Opaque, AlphaMode::Opaque));
+        assert!(alpha_mode_exact_eq(AlphaMode::Mask(0.5), AlphaMode::Mask(0.5)));
+        assert!(!alpha_mode_exact_eq(AlphaMode::Mask(0.5), AlphaMode::Mask(0.25)));
+        assert!(!alpha_mode_exact_eq(AlphaMode::Opaque, AlphaMode::Blend));
     }
 }

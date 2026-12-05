@@ -46,6 +46,10 @@ const GROUP_PICTURE: &str = "Display";
 const GROUP_DEVELOPER: &str = "Debug";
 const GROUP_GRAPHICS: &str = "Graphics";
 
+/// [design] Opt in to pacing terrain bakes, lamp shadows and routine sky IBL rebuilds.
+#[derive(Resource)]
+pub(crate) struct StreamingPacing(pub(crate) bool);
+
 /// The settings switches this run's command line gave (`nvf_play::settings::GivenSwitches`):
 /// the `--name` of each argument, without the `--size` a run taking over a load is given
 /// (the window's size then, handoff.rs). They win over the INI in a test run: a timed,
@@ -58,7 +62,7 @@ pub(crate) fn given_switches(args: &Args, line: &[String]) -> nvf_play::settings
         .map(|a| a.split('=').next().unwrap_or(a).to_string())
         .filter(|a| !(handoff && a == "--size"))
         .collect();
-    let win = args.run_seconds.is_some() || args.log_frame_times.is_some() || args.screenshot.is_some() || args.timelapse.is_some() || args.frame_json.is_some();
+    let win = args.run_seconds.is_some() || args.pilot_batch.is_some() || args.log_frame_times.is_some() || args.screenshot.is_some() || args.timelapse.is_some() || args.frame_json.is_some();
     nvf_play::settings::GivenSwitches { given, win }
 }
 
@@ -852,7 +856,7 @@ fn register_counter_rows(app: &mut App) {
         row(
             "fps-counter-gpu",
             "Counter: GPU use",
-            "GPU use, read once a second: on Windows the busiest engine across programs; on Linux the whole device's, or the game's own where the driver tells.",
+            "GPU use, read once a second: on Windows the busiest engine across programs; on Linux the whole device's, or the game's own where the driver tells; on macOS the whole GPU's.",
             |w| w.resource::<FpsCounter>().rows.gpu,
             |w, on| w.resource_mut::<FpsCounter>().rows.gpu = on,
         ),
@@ -866,7 +870,7 @@ fn register_counter_rows(app: &mut App) {
         row(
             "fps-counter-ram",
             "Counter: RAM",
-            "The game's RAM and the machine's RAM in use. Marked ! while under a tenth is free and the game keeps fewer unused assets. Windows only.",
+            "The game's RAM and the machine's RAM in use. Marked ! while under a tenth is free and the game keeps fewer unused assets. Windows, Linux and macOS.",
             |w| w.resource::<FpsCounter>().rows.ram,
             |w, on| w.resource_mut::<FpsCounter>().rows.ram = on,
         ),
@@ -935,6 +939,7 @@ pub(crate) fn read_ini_in_benchmark() {
 /// "Stored settings"). Every other row of those two tabs it registers and reads.
 pub(crate) const BENCHMARK_ABSENT: &[(&str, &str)] = &[
     ("quality", "it reads the rows it covers and sets none at the start; its Steam Deck first start writes the INI"),
+    ("look", "it reads the effect rows and sets none at the start"),
     ("head-tracking", "actors' animation, not the picture"),
     ("foot-ik", "actors' animation, not the picture"),
     ("sky-clock", "a benchmark's clock stands still"),
@@ -950,6 +955,8 @@ pub(crate) const BENCHMARK_ABSENT: &[(&str, &str)] = &[
     (FRAMES_KEY, "every benchmark draws without generated frames"),
     ("language", "the game's interface, which a benchmark does not draw"),
     ("menu-font", "the game's interface, which a benchmark does not draw"),
+    ("box-background", "the game's interface, which a benchmark does not draw"),
+    ("subtitle-position", "the game's interface, which a benchmark does not draw"),
     ("sneak-gauges", "the game's interface, which a benchmark does not draw"),
     ("caravan-tips", "the game's interface, which a benchmark does not draw"),
     ("dynamic-crosshair", "the game's interface, which a benchmark does not draw"),
@@ -1049,6 +1056,25 @@ fn register_benchmark_rows(app: &mut App) {
     register_distances(app);
     register_graphics_rows(app, false);
     register_pipeline_waits(app);
+}
+
+/// For quality.rs's Look preset tests (#5806): an app with the explorer's resources and the
+/// rows a benchmark registers (the picture, distance and Graphics rows: the Quality row's rows
+/// and every effect row), as `benchmark_tests::explorer_app` builds it.
+#[cfg(test)]
+pub(crate) fn look_test_app() -> App {
+    let args = <Args as clap::Parser>::try_parse_from(crate::with_default_mode(vec!["nvforever".to_string()])).unwrap();
+    let mut app = App::new();
+    app.insert_resource(DrawDistances::new(&args))
+        .insert_resource(GrassConfig { enabled: true, fade_start: 0.0, fade_range: 0.0, light: (1.0, 1.0), generate: Default::default() })
+        .insert_resource(args)
+        .insert_resource(Graphics::preset(graphics::Preset::Vanilla))
+        .insert_resource(graphics::MsaaSetting(Msaa::Sample4))
+        .insert_resource(crate::anti_lag::LatencyReduction { on: false, by_frame_generation: false })
+        .insert_resource(SkyState::default())
+        .init_resource::<crate::shadow_rate::PerformanceShadows>();
+    register_benchmark_rows(&mut app);
+    app
 }
 
 /// The rows a benchmark run read ([`benchmark_reads`]) as the INI keeps them now, for its
@@ -1481,15 +1507,32 @@ fn register_graphics_rows(app: &mut App, frame_generation: bool) {
             app,
             Setting { key: FRAME_GENERATION_KEY, group: GROUP_GRAPHICS, label: "Frame generation", note: FRAME_GENERATION_NOTE, switches: FRAME_GENERATION_SWITCHES, get: |_| false, set: |_, _| {}, slider: None },
             ChoiceList {
-                names: |_| crate::frame_gen::FrameGenKind::ALL.iter().map(|k| k.name().to_string()).collect(),
+                names: |world| {
+                    let mut choices: Vec<_> = crate::frame_gen::FrameGenKind::ALL.iter().map(|kind| kind.name().to_string()).collect();
+                    if crate::anr_download::offered(world) {
+                        choices.push(crate::anr_download::CHOICE.to_string());
+                    }
+                    choices
+                },
                 chosen: frame_generation_chosen,
-                pick: pick_frame_generation,
+                pick: |world, name| {
+                    if crate::anr_download::is_choice(name) {
+                        return crate::anr_download::ask(world);
+                    }
+                    pick_frame_generation(world, name)
+                },
                 save: frame_generation_saved,
                 load: pick_frame_generation,
                 ask_keep: false,
             },
         );
-        nvf_play::settings::set_choice_labels(app, FRAME_GENERATION_KEY, |_, name| fnv_util::words::tr_str(name).to_string());
+        nvf_play::settings::set_choice_action(app, FRAME_GENERATION_KEY, crate::anr_download::is_choice);
+        nvf_play::settings::set_choice_labels(app, FRAME_GENERATION_KEY, |world, name| {
+            if crate::anr_download::is_choice(name) {
+                return crate::anr_download::label(world);
+            }
+            fnv_util::words::tr_str(name).to_string()
+        });
         nvf_play::settings::set_choice_unavailable(app, FRAME_GENERATION_KEY, frame_generation_unavailable);
         add_choice_list(
             app,
@@ -1515,6 +1558,23 @@ fn register_graphics_rows(app: &mut App, frame_generation: bool) {
         },
     );
     nvf_play::settings::set_disabled_status(app, "latency-reduction", |w| (!crate::anti_lag::available(w)).then_some("Not on this GPU"));
+    // Deferred present (deferred_present.rs, Neon plan item 5), on by default [design: the
+    // owner, 2026-12-03]; greyed while frame generation or latency reduction owns the present
+    // (nvf-settings-layout `NEEDS_CHOICE`/`NEEDS`), and off for those whatever the row says.
+    #[cfg(not(target_os = "android"))]
+    add_setting(
+        app,
+        Setting {
+            key: DEFERRED_PRESENT_KEY,
+            group: GROUP_GRAPHICS,
+            label: "Deferred present (experimental)",
+            note: DEFERRED_PRESENT_NOTE,
+            switches: "",
+            get: |w| w.get_resource::<crate::deferred_present::DeferredPresent>().is_none_or(|present| present.on),
+            set: |w, on| w.get_resource_or_init::<crate::deferred_present::DeferredPresent>().on = on,
+            slider: None,
+        },
+    );
     // Ambient occlusion: a list of its three choices like Sun shadows' [design, #3075:
     // \"AO's row to match ALC shadows' Off/Performance/Quality"]; the INI's older
     // on/off (1/0, true/false, on/off, yes/no) still loads, as Quality and Off.
@@ -1530,7 +1590,20 @@ fn register_graphics_rows(app: &mut App, frame_generation: bool) {
         Setting { key: CLOUDS_KEY, group: GROUP_GRAPHICS, label: "Volumetric clouds (experimental)", note: CLOUDS_NOTE, switches: "--graphics-only", get: |_| false, set: |_, _| {}, slider: None },
         ChoiceList { names: |_| CLOUD_CHOICES.iter().map(|c| (*c).to_string()).collect(), chosen: clouds_chosen, pick: take_clouds, save: clouds_chosen, load: take_clouds, ask_keep: false },
     );
-    let switches: [Switch; 28] = [
+    add_choice_list(
+        app,
+        Setting {
+            key: "interior-beams", group: GROUP_GRAPHICS, label: "Interior light beams (experimental)",
+            note: "Daylight through windows shows as soft beams in the air indoors, in place of the flat ray cards. Not in the original.",
+            switches: "--graphics-only", get: |_| false, set: |_, _| {}, slider: None,
+        },
+        ChoiceList {
+            names: |_| ["Off", "High"].map(str::to_owned).into(),
+            chosen: interior_beams_chosen, pick: take_interior_beams,
+            save: interior_beams_chosen, load: take_interior_beams, ask_keep: false,
+        },
+    );
+    let switches: [Switch; 29] = [
         (
             "fine-shadows",
             "Longer sun shadows",
@@ -1554,6 +1627,14 @@ fn register_graphics_rows(app: &mut App, frame_generation: bool) {
             "--graphics, --graphics-only",
             |w| w.resource::<Graphics>().terrain_shadows,
             |w, on| w.resource_mut::<Graphics>().terrain_shadows = on,
+        ),
+        (
+            "screen-space-shadows",
+            "Screen-space shadows (Bend)",
+            "On: wave-parallel Bend screen-space shadows for the sun add crisp contact shadows on grass, rocks, clutter and distant detail.",
+            "--graphics, --graphics-only, --screen-space-shadows",
+            |w| w.resource::<Graphics>().screen_space_shadows,
+            |w, on| w.resource_mut::<Graphics>().screen_space_shadows = on,
         ),
         (
             "bloom",
@@ -1783,6 +1864,19 @@ fn register_graphics_rows(app: &mut App, frame_generation: bool) {
     // Read once at the start like Authored materials; the row keeps the next start's choice
     // (gpu_occlusion.rs).
     crate::gpu_occlusion::add_row(app, GROUP_GRAPHICS);
+    // The ray-traced lighting rows (#3009): read once at the start like Physical lighting, off in
+    // every preset, greyed while the device refused their feature in this run (rt_settings.rs).
+    crate::rt_settings::add_rows(app, GROUP_GRAPHICS);
+    add_setting(app, Setting {
+        key: "streaming-pacing",
+        group: GROUP_GRAPHICS,
+        label: "Streaming pacing",
+        note: "On: spreads mesh blending and placed-light shadow updates over frames and adds a cooldown to routine procedural sky lighting rebuilds. The scene may take longer to settle.",
+        switches: "",
+        get: |w| w.get_resource::<StreamingPacing>().is_some_and(|p| p.0),
+        set: |w, on| w.insert_resource(StreamingPacing(on)),
+        slider: None,
+    });
     // World decal limit (#3776; decals.rs).
     crate::decals::add_row(app, GROUP_GRAPHICS);
     // #5135: eye adaptation runs under the run's Physical lighting even with the light glow
@@ -1983,6 +2077,22 @@ fn take_ao(world: &mut World, text: &str) -> bool {
     true
 }
 
+/// The Interior light beams row's choice: High or Off (`Graphics::interior_beams`, #4698).
+fn interior_beams_chosen(world: &World) -> String {
+    if world.resource::<Graphics>().interior_beams { "High" } else { "Off" }.into()
+}
+
+/// Take the Interior light beams row's choice by its name, in any case; another name is refused.
+fn take_interior_beams(world: &mut World, text: &str) -> bool {
+    let want = match text.trim() {
+        text if text.eq_ignore_ascii_case("High") => true,
+        text if text.eq_ignore_ascii_case("Off") => false,
+        _ => return false,
+    };
+    world.resource_mut::<Graphics>().interior_beams = want;
+    true
+}
+
 /// The Volumetric clouds row's key and note (volumetric_clouds.rs `CloudLevel`).
 const CLOUDS_KEY: &str = "volumetric-clouds";
 const CLOUDS_NOTE: &str = "The weather's clouds drawn with depth and lit by the sun: Off, or Performance, Normal or High. A prototype. Not in the original.";
@@ -2032,7 +2142,7 @@ fn register_pipeline_waits(app: &mut App) {
         "anti-aliasing", "shadow-filter", "upscaler", "upscaler-quality", "ambient-occlusion",
         "fine-shadows", "bloom", "glow", "eye-adaptation", "neon-glow", "sharpen",
         "light-shafts", "water-reflections", "water-effects", "water-mirror", "sun-shadows", "grade",
-        "terrain-height-blend", "terrain-anti-tiling", "terrain-parallax", "cloud-shadows", "terrain-shadows", "heat-haze", CLOUDS_KEY, VOLUMETRIC_LIGHT_KEY, MESH_BLEND_KEY, "distant-lights",
+        "terrain-height-blend", "terrain-anti-tiling", "terrain-parallax", "cloud-shadows", "terrain-shadows", "screen-space-shadows", "heat-haze", CLOUDS_KEY, VOLUMETRIC_LIGHT_KEY, MESH_BLEND_KEY, "distant-lights",
         // ALC shadows' first point and spot light shadow views specialize their passes.
         "light-shadows",
     ] {
@@ -2107,7 +2217,9 @@ fn model_dimmed(world: &World) -> Option<&'static str> {
 
 /// The Upscaler row's choices by the names the INI, the log and the test aids use (the page
 /// shows them by [`upscaler_label`]).
-const UPSCALERS: [(&str, Upscaler); 4] = [("Off", Upscaler::Off), ("FSR 3.1", Upscaler::Fsr), ("DLSS", Upscaler::Dlss), ("SGSR 2", Upscaler::Sgsr2)];
+/// MetalFX is listed last on every platform; off macOS or off the Metal renderer it is held out of
+/// reach with its reason ([`upscaler_unavailable`]), as DLSS and SGSR 2 are, and a Mac's INI still loads.
+const UPSCALERS: [(&str, Upscaler); 5] = [("Off", Upscaler::Off), ("FSR 3.1", Upscaler::Fsr), ("DLSS", Upscaler::Dlss), ("SGSR 2", Upscaler::Sgsr2), ("MetalFX", Upscaler::MetalFx)];
 
 /// The quality the Upscaling mode row holds while the upscaler is Off, when the request
 /// (`Graphics::upscaler`) has none: an upscaler chosen again takes it up.
@@ -2343,10 +2455,13 @@ fn upscaler_chosen(world: &World) -> String {
     UPSCALERS.iter().find(|(_, u)| *u == upscaler).map_or("Off", |(name, _)| *name).to_string()
 }
 
-/// The Upscaler row's choices: Off, FSR 3.1, DLSS, SGSR 2, and Download DLSS… while DLSS's files are
-/// missing (`dlss_download`: picking it opens its dialog; #2250).
+/// The Upscaler row's choices: Off, FSR 3.1, DLSS, SGSR 2, MetalFX, and Download DLSS… while DLSS's
+/// files are missing (`dlss_download`: picking it opens its dialog; #2250).
 fn upscaler_names(world: &World) -> Vec<String> {
-    let mut names: Vec<String> = UPSCALERS.iter().map(|(name, _)| (*name).to_string()).collect();
+    let mut names: Vec<String> = UPSCALERS
+        .iter()
+        .map(|(name, _)| (*name).to_string())
+        .collect();
     if dlss_download_offered(world) {
         names.push(crate::dlss_download::CHOICE.to_string());
     }
@@ -2397,7 +2512,8 @@ fn load_quality(world: &mut World, value: &str) -> bool {
 fn render_share(upscaler: Upscaler, mode: UpscaleQuality) -> Option<u32> {
     match upscaler {
         Upscaler::Off => None,
-        Upscaler::Fsr | Upscaler::Sgsr2 => Some((100.0 / mode.ratio()).round() as u32),
+        // MetalFX draws at FSR's render sizes (it shares FSR's preparation).
+        Upscaler::Fsr | Upscaler::Sgsr2 | Upscaler::MetalFx => Some((100.0 / mode.ratio()).round() as u32),
         Upscaler::Dlss => Some(match mode {
             UpscaleQuality::NativeAa => 100,
             UpscaleQuality::Quality => 67,
@@ -2440,7 +2556,7 @@ fn upscaler_label(world: &World, name: &str) -> String {
                 "DLSS".to_string()
             }
         }
-        Some(Upscaler::Fsr | Upscaler::Sgsr2) | None => name.to_string(),
+        Some(Upscaler::Fsr | Upscaler::Sgsr2 | Upscaler::MetalFx) | None => name.to_string(),
     }
 }
 
@@ -2474,7 +2590,22 @@ fn upscaler_unavailable(world: &World, name: &str) -> Option<String> {
         Upscaler::Sgsr2 if world.get_resource::<crate::upscaler::sgsr2::Support>().is_some_and(|support| !support.0) => {
             Some(crate::upscaler::Unavailable::Sgsr2Unsupported.words().to_string())
         }
+        Upscaler::MetalFx => metalfx_unavailable(world).map(|why| why.words().to_string()),
         _ => None,
+    }
+}
+
+/// Why MetalFX is out of reach: off macOS, or on a Mac whose session cannot run it (another
+/// renderer, or its scaler failed: `UpscalerStatus`'s session, `fsr::metalfx_unavailable`).
+/// FSR's preparation missing is said as MetalFX's own reason on its row.
+fn metalfx_unavailable(world: &World) -> Option<crate::upscaler::Unavailable> {
+    use crate::upscaler::Unavailable;
+    if !crate::upscaler::metalfx_platform() {
+        return Some(Unavailable::MetalFxUnsupported);
+    }
+    match world.get_resource::<crate::upscaler::UpscalerStatus>()?.session.metalfx? {
+        Unavailable::MetalFxFailed => Some(Unavailable::MetalFxFailed),
+        _ => Some(Unavailable::MetalFxUnsupported),
     }
 }
 
@@ -2539,6 +2670,14 @@ pub(crate) const FRAME_GENERATION_NOTE: &str = "Frames made between the real one
 /// The Frame generation row's command-line switch: a test run that gives it keeps the row at
 /// the command line's choice over the INI.
 pub(crate) const FRAME_GENERATION_SWITCHES: &str = "--frame-generation";
+
+/// The Deferred present row (`deferred_present.rs`), on by default [design: the owner,
+/// 2026-12-03]: a thread of its own hands the finished frame to the window. Desktop only (the
+/// Android loading screen presents the window itself and would not draw while it is deferred).
+#[cfg(not(target_os = "android"))]
+pub(crate) const DEFERRED_PRESENT_KEY: &str = "deferred-present";
+#[cfg(not(target_os = "android"))]
+pub(crate) const DEFERRED_PRESENT_NOTE: &str = "On: a thread of its own hands each finished frame to the window, so the renderer does not wait for a free image. Up to one frame of delay.";
 
 /// The Generated frames row (#2317): DLSS Frame Generation's frames per real frame
 /// (`frame_gen::DlssgFrames`), dimmed unless DLSS is the Frame generation choice; 3x and 4x only
@@ -2858,8 +2997,11 @@ mod fsr_settings_tests {
             .insert_resource(crate::fsr::FsrSupport(true));
         register_graphics(&mut app);
         let row = app.world().resource::<nvf_play::settings::Settings>().index("anti-aliasing").unwrap();
-        let ready = Session { streamline_loaded: true, dlss: DlssState::Ready, fsr: None, sgsr2: None };
-        app.insert_resource(UpscalerStatus::new(ready));
+        let ready = Session { streamline_loaded: true, dlss: DlssState::Ready, fsr: None, sgsr2: None, metalfx: None };
+        let mut status = UpscalerStatus::new(ready);
+        status.update(UpscalerChoice::Dlss(UpscaleQuality::Quality));
+        app.insert_resource(status);
+        app.world_mut().resource_mut::<Graphics>().upscaler = UpscalerChoice::Dlss(UpscaleQuality::Quality);
         let locked = |app: &App| app.world().resource::<nvf_play::settings::Settings>().disabled_status(app.world(), row);
         for choice in [
             UpscalerChoice::Dlss(UpscaleQuality::Quality),
@@ -2878,7 +3020,7 @@ mod fsr_settings_tests {
         }
         // DLSS asked for in a session that started without Streamline (the files there now):
         // what drew, native, stays until the restart, so the row stays editable.
-        let stock = Session { streamline_loaded: false, dlss: DlssState::NotLoaded, fsr: None, sgsr2: None };
+        let stock = Session { streamline_loaded: false, dlss: DlssState::NotLoaded, fsr: None, sgsr2: None, metalfx: None };
         let mut status = UpscalerStatus::new(stock);
         status.update(UpscalerChoice::Off);
         status.update(UpscalerChoice::Dlss(UpscaleQuality::Quality));
@@ -2958,8 +3100,8 @@ mod fsr_settings_tests {
         (upscaler_chosen(app.world()), quality_chosen(app.world()))
     }
 
-    const READY: Session = Session { streamline_loaded: true, dlss: DlssState::Ready, fsr: None, sgsr2: None };
-    const STOCK: Session = Session { streamline_loaded: false, dlss: DlssState::NotLoaded, fsr: None, sgsr2: None };
+    const READY: Session = Session { streamline_loaded: true, dlss: DlssState::Ready, fsr: None, sgsr2: None, metalfx: None };
+    const STOCK: Session = Session { streamline_loaded: false, dlss: DlssState::NotLoaded, fsr: None, sgsr2: None, metalfx: None };
 
     #[test]
     fn the_upscaler_and_its_quality_are_two_named_dropdowns_that_round_trip_every_choice() {
@@ -2973,14 +3115,19 @@ mod fsr_settings_tests {
         assert!(settings.index(LEGACY_KEY).is_none(), "the older row is no row of its own");
         let upscalers = settings.choices(u).expect("a native dropdown");
         let qualities = settings.choices(q).expect("a native dropdown");
-        assert_eq!((upscalers.names)(app.world()), ["Off", "FSR 3.1", "DLSS", "SGSR 2"]);
+        assert_eq!((upscalers.names)(app.world()), ["Off", "FSR 3.1", "DLSS", "SGSR 2", "MetalFX"]);
         assert_eq!((qualities.names)(app.world()), ["Native AA", "Quality", "Balanced", "Performance", "Ultra Performance"]);
         assert_eq!(settings.older_key(u), Some(LEGACY_KEY));
         assert_eq!(chosen(&app), ("Off".to_string(), "Quality".to_string()), "off, the quality kept at Quality");
         let aa = row(&app, "anti-aliasing");
         let aa_hidden = |app: &App| app.world().resource::<Settings>().hidden(app.world()).contains(&(aa, u));
         assert!(!aa_hidden(&app), "AA is shown while Off");
-        for upscaler in [Upscaler::Fsr, Upscaler::Dlss, Upscaler::Sgsr2] {
+        // Off macOS MetalFX is listed but out of reach (`metalfx_listed_with_its_reason`).
+        let kinds: &[Upscaler] = if crate::upscaler::metalfx_platform() { &[Upscaler::Fsr, Upscaler::Dlss, Upscaler::Sgsr2, Upscaler::MetalFx] } else { &[Upscaler::Fsr, Upscaler::Dlss, Upscaler::Sgsr2] };
+        if !crate::upscaler::metalfx_platform() {
+            assert!(!nvf_play::settings::pick(app.world_mut(), u, "MetalFX"), "greyed out off macOS");
+        }
+        for &upscaler in kinds {
             let name = upscaler.name();
             assert!(nvf_play::settings::pick(app.world_mut(), u, name), "{name}");
             assert!(aa_hidden(&app), "AA is hidden with {name}");
@@ -3091,6 +3238,54 @@ mod fsr_settings_tests {
         assert_eq!(label(&app, u, "DLSS"), "DLSS");
     }
 
+    /// MetalFX in the Upscaler row: its quality row shows FSR's shares, it saves and loads by
+    /// name, and it is a whole request of its own (not FSR's).
+    #[test]
+    fn metalfx_is_an_upscaler_choice_with_fsrs_render_shares() {
+        let _offer_probe = crate::dlss_download::TestOfferProbe::new(Some(false));
+        let mut app = rows_app();
+        app.insert_resource(UpscalerStatus::new(READY));
+        let u = row(&app, UPSCALER_KEY);
+        assert_eq!(upscaler_named("metalfx"), Some(Upscaler::MetalFx), "the INI's name, any case");
+        assert_eq!(render_share(Upscaler::MetalFx, UpscaleQuality::Balanced), render_share(Upscaler::Fsr, UpscaleQuality::Balanced));
+        if !crate::upscaler::metalfx_platform() {
+            // Out of reach in the row, but a Mac's INI still loads the request.
+            assert!(!nvf_play::settings::pick(app.world_mut(), u, "MetalFX"), "greyed out off macOS");
+            assert!(load_upscaler(app.world_mut(), "MetalFX"));
+            assert_eq!(requested(&app).upscaler(), Upscaler::MetalFx);
+            return;
+        }
+        assert!(nvf_play::settings::pick(app.world_mut(), u, "MetalFX"));
+        assert_eq!(requested(&app), UpscalerChoice::MetalFx(UpscaleQuality::Quality));
+        assert_eq!(requested(&app).fsr(), None, "not FSR's own request");
+        assert_eq!(requested(&app).fsr_pipeline(), Some(UpscaleQuality::Quality), "drawn in FSR's pass");
+        assert_eq!(upscaler_chosen(app.world()), "MetalFX");
+    }
+
+    /// MetalFX is listed last everywhere and held out of reach with its reason where it cannot
+    /// run: off macOS, on a Mac on another renderer, or once its scaler failed.
+    #[test]
+    fn metalfx_listed_with_its_reason() {
+        let _offer_probe = crate::dlss_download::TestOfferProbe::new(Some(false));
+        let reason = |session: Session| {
+            let mut app = rows_app();
+            app.insert_resource(UpscalerStatus::new(session));
+            let u = row(&app, UPSCALER_KEY);
+            let settings = app.world().resource::<Settings>();
+            assert_eq!((settings.choices(u).unwrap().names)(app.world()).last().map(String::as_str), Some("MetalFX"));
+            settings.choice_unavailable(app.world(), u, "MetalFX")
+        };
+        let unsupported = Some(Unavailable::MetalFxUnsupported.words().to_string());
+        if !cfg!(target_os = "macos") {
+            assert_eq!(reason(READY), unsupported, "off macOS");
+            return;
+        }
+        assert_eq!(reason(READY), None, "in reach on a Mac that can run it");
+        assert_eq!(reason(Session { metalfx: Some(Unavailable::MetalFxUnsupported), ..READY }), unsupported, "another renderer");
+        assert_eq!(reason(Session { metalfx: Some(Unavailable::FsrUnsupported), ..READY }), unsupported, "FSR's preparation missing");
+        assert_eq!(reason(Session { metalfx: Some(Unavailable::MetalFxFailed), ..READY }), Some(Unavailable::MetalFxFailed.words().to_string()));
+    }
+
     /// Download DLSS… (#2250) is a choice of the Upscaler row only while DLSS's files are what is
     /// missing (on Windows, where that reason arises): picking it asks for its dialog and leaves
     /// the request as it is.
@@ -3098,17 +3293,17 @@ mod fsr_settings_tests {
     fn download_dlss_is_a_choice_only_while_the_files_are_missing() {
         let _offer_probe = crate::dlss_download::TestOfferProbe::new(Some(true));
         use crate::dlss_download::{Asked, CHOICE};
-        let missing = Session { streamline_loaded: false, dlss: DlssState::Unavailable(Unavailable::FilesMissing), fsr: None, sgsr2: None };
+        let missing = Session { streamline_loaded: false, dlss: DlssState::Unavailable(Unavailable::FilesMissing), fsr: None, sgsr2: None, metalfx: None };
         let mut app = rows_app();
         app.insert_resource(UpscalerStatus::new(missing));
         let u = row(&app, UPSCALER_KEY);
         let names = |app: &App| (app.world().resource::<Settings>().choices(u).unwrap().names)(app.world());
         if !cfg!(windows) {
-            assert_eq!(names(&app), ["Off", "FSR 3.1", "DLSS", "SGSR 2"], "DLSS, and its download, are Windows only");
+            assert_eq!(names(&app), ["Off", "FSR 3.1", "DLSS", "SGSR 2", "MetalFX"], "DLSS, and its download, are Windows only");
             assert!(!pick_upscaler(app.world_mut(), CHOICE));
             return;
         }
-        assert_eq!(names(&app), ["Off", "FSR 3.1", "DLSS", "SGSR 2", CHOICE]);
+        assert_eq!(names(&app), ["Off", "FSR 3.1", "DLSS", "SGSR 2", "MetalFX", CHOICE]);
         let settings = app.world().resource::<Settings>();
         assert_eq!(settings.choice_unavailable(app.world(), u, CHOICE), None, "in reach while DLSS is not");
         assert_eq!(settings.choice_unavailable(app.world(), u, "DLSS").as_deref(), Some(Unavailable::FilesMissing.words()));
@@ -3119,13 +3314,13 @@ mod fsr_settings_tests {
         assert_eq!(upscaler_chosen(app.world()), "Off");
         // Other refusals: no download offered. Ready/restart can still lack frame generation.
         for session in [
-            Session { streamline_loaded: false, dlss: DlssState::Unavailable(Unavailable::NotVulkan), fsr: None, sgsr2: None },
-            Session { streamline_loaded: false, dlss: DlssState::Unavailable(Unavailable::UpdaterInFolder), fsr: None, sgsr2: None },
-            Session { streamline_loaded: false, dlss: DlssState::Unavailable(Unavailable::GpuNotSupported), fsr: None, sgsr2: None },
+            Session { streamline_loaded: false, dlss: DlssState::Unavailable(Unavailable::NotVulkan), fsr: None, sgsr2: None, metalfx: None },
+            Session { streamline_loaded: false, dlss: DlssState::Unavailable(Unavailable::UpdaterInFolder), fsr: None, sgsr2: None, metalfx: None },
+            Session { streamline_loaded: false, dlss: DlssState::Unavailable(Unavailable::GpuNotSupported), fsr: None, sgsr2: None, metalfx: None },
         ] {
             let mut app = rows_app();
             app.insert_resource(UpscalerStatus::new(session));
-            assert_eq!(names(&app), ["Off", "FSR 3.1", "DLSS", "SGSR 2"], "{session:?}");
+            assert_eq!(names(&app), ["Off", "FSR 3.1", "DLSS", "SGSR 2", "MetalFX"], "{session:?}");
             assert!(!pick_upscaler(app.world_mut(), CHOICE), "{session:?}");
             assert!(!app.world().contains_resource::<Asked>());
         }
@@ -3156,7 +3351,7 @@ mod fsr_settings_tests {
     #[test]
     fn download_choice_and_frame_generation_hint_follow_the_probe() {
         use crate::dlss_download::{Asked, CHOICE, TestOfferProbe};
-        let missing = Session { streamline_loaded: false, dlss: DlssState::Unavailable(Unavailable::FilesMissing), fsr: None, sgsr2: None };
+        let missing = Session { streamline_loaded: false, dlss: DlssState::Unavailable(Unavailable::FilesMissing), fsr: None, sgsr2: None, metalfx: None };
         for probe in [Some(true), Some(false), None] {
             let _offer_probe = TestOfferProbe::new(probe);
             for session in [READY, STOCK, missing, READY] {
@@ -3186,7 +3381,7 @@ mod fsr_settings_tests {
         let _offer_probe = crate::dlss_download::TestOfferProbe::new(Some(false));
         for why in [Unavailable::FilesMissing, Unavailable::NotWindows, Unavailable::NotVulkan, Unavailable::GpuNotSupported, Unavailable::UpdaterInFolder, Unavailable::EvaluateFailed] {
             let mut app = rows_app();
-            app.insert_resource(UpscalerStatus::new(Session { streamline_loaded: false, dlss: DlssState::Unavailable(why), fsr: None, sgsr2: None }));
+            app.insert_resource(UpscalerStatus::new(Session { streamline_loaded: false, dlss: DlssState::Unavailable(why), fsr: None, sgsr2: None, metalfx: None }));
             let (u, q) = (row(&app, UPSCALER_KEY), row(&app, QUALITY_KEY));
             let settings = app.world().resource::<Settings>();
             assert_eq!(settings.choice_unavailable(app.world(), u, "DLSS").as_deref(), Some(why.words()), "{why:?}");
@@ -3428,7 +3623,7 @@ mod fsr_settings_tests {
         ask(&mut app, UpscalerChoice::Dlss(Quality));
         assert!(app.world().resource::<UpscalerStatus>().restart_pending());
         assert_eq!(dimmed(&app), Some("DLSS only"), "DLSS asked for, not drawing yet");
-        app.insert_resource(UpscalerStatus::new(Session { streamline_loaded: true, dlss: DlssState::Unavailable(Unavailable::EvaluateFailed), fsr: None, sgsr2: None }));
+        app.insert_resource(UpscalerStatus::new(Session { streamline_loaded: true, dlss: DlssState::Unavailable(Unavailable::EvaluateFailed), fsr: None, sgsr2: None, metalfx: None }));
         ask(&mut app, UpscalerChoice::Dlss(Quality));
         assert_eq!(dimmed(&app), Some("DLSS only"), "DLSS given up on: native draws");
     }
@@ -3644,6 +3839,7 @@ dlss-model=Preset K
             ("fine-shadows", &["--shadow-distance", "--graphics", "--graphics-only"]),
             ("cloud-shadows", &["--graphics", "--graphics-only"]),
             ("terrain-shadows", &["--graphics", "--graphics-only"]),
+            ("screen-space-shadows", &["--graphics", "--graphics-only", "--screen-space-shadows"]),
             ("bloom", &["--graphics", "--graphics-only"]),
             ("glow", &["--graphics-only"]),
             ("eye-adaptation", &["--graphics-only"]),
@@ -3664,6 +3860,10 @@ dlss-model=Preset K
             ("physical-pbr", &["--graphics-only"]),
             ("subsurface-scattering", &["--graphics-only"]),
             ("ssgi", &["--graphics-only"]),
+            (crate::rt_settings::BOUNCE_KEY, &["--graphics-only"]),
+            (crate::rt_settings::OUTDOORS_KEY, &["--graphics-only"]),
+            (crate::rt_settings::LOOK_KEY, &["--graphics-only"]),
+            (crate::rt_settings::LAMP_SHADOWS_KEY, &["--graphics-only"]),
             ("distant-lights", &["--graphics", "--graphics-only"]),
             (VOLUMETRIC_LIGHT_KEY, &["--graphics-only"]),
             (VOLUMETRIC_LIGHT_STRENGTH_KEY, &[]),
@@ -3706,6 +3906,24 @@ dlss-model=Preset K
             let s = settings.list()[settings.index(row).unwrap()];
             assert!(nvf_play::settings::note_switches(s.switches).contains(&"--graphics-only"), "{name} sets {row}, whose switches ({:?}) do not name --graphics-only", s.switches);
         }
+    }
+
+    /// The Deferred present row: on at the start (the owner's default), a switch of its
+    /// resource, and its note within the page's limit [design: the owner, 2026-12-03].
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn deferred_present_is_on_by_default_and_switches_its_resource() {
+        let _offer_probe = crate::dlss_download::TestOfferProbe::new(Some(false));
+        let mut app = rows_app();
+        let i = row(&app, DEFERRED_PRESENT_KEY);
+        let s = app.world().resource::<Settings>().list()[i];
+        assert_eq!((s.group, s.label, s.switches), (GROUP_GRAPHICS, "Deferred present (experimental)", ""));
+        assert!(DEFERRED_PRESENT_NOTE.chars().count() <= 200);
+        assert!((s.get)(app.world()), "on at the start");
+        (s.set)(app.world_mut(), false);
+        assert!(!app.world().resource::<crate::deferred_present::DeferredPresent>().on);
+        (s.set)(app.world_mut(), true);
+        assert!((s.get)(app.world()));
     }
 
     /// #3032 stage 3: the Volumetric light switch is off in a vanilla start and switches
@@ -3872,6 +4090,25 @@ dlss-model=Preset K
         assert!(app.world().resource::<Graphics>().authored_materials, "the materials row is its own");
     }
 
+    #[test]
+    fn streaming_pacing_defaults_off_and_round_trips_without_a_required_parent() {
+        let dir = std::env::temp_dir().join(format!("nvf-streaming-pacing-ini-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("NVForever.ini");
+        let mut app = ini_app(&path, "[Settings]\n", UpscalerChoice::Off, GivenSwitches::default());
+        let i = row(&app, "streaming-pacing");
+        let settings = app.world().resource::<Settings>();
+        assert!(!(settings.list()[i].get)(app.world()));
+        assert_eq!(settings.disabled_status(app.world(), i), None);
+
+        assert_eq!(nvf_play::settings::flip(app.world_mut(), i), Some(true));
+        let ini = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(fnv_install::ini_get(&ini, nvf_play::settings::SECTION, "streaming-pacing").as_deref(), Some("1"));
+        let app = ini_app(&path, &ini, UpscalerChoice::Off, GivenSwitches::default());
+        assert!(app.world().resource::<StreamingPacing>().0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// A settings page with the INI at `path` holding `text`, `apply_stored` run once.
     fn ini_app(path: &std::path::Path, text: &str, command_line: UpscalerChoice, given: GivenSwitches) -> App {
         ini_app_with_frame_generation(path, text, command_line, given, crate::frame_gen::FrameGenKind::Off)
@@ -3893,6 +4130,23 @@ dlss-model=Preset K
         app.add_systems(PostStartup, apply_stored);
         app.update();
         app
+    }
+
+    #[test]
+    fn android_launcher_smooth_default_yields_to_saved_fast() {
+        use bevy::light::ShadowFilteringMethod::{Gaussian, Hardware2x2};
+        use clap::Parser;
+
+        let _offer_probe = crate::dlss_download::TestOfferProbe::new(Some(false));
+        let path = std::env::temp_dir().join(format!("nvf-android-shadow-{}.ini", uuid::Uuid::new_v4()));
+        let line = crate::android_startup_line(Vec::new());
+        let args = Args::try_parse_from(&line).unwrap();
+        let mut app = ini_app(&path, "[Settings]\nshadow-filter=Fast\n", UpscalerChoice::Off, given_switches(&args, &line));
+        app.insert_resource(Graphics::preset(crate::graphics_preset(&args)));
+        assert_eq!(app.world().resource::<Graphics>().shadow_filter, Gaussian);
+        apply_stored(app.world_mut());
+        assert_eq!(app.world().resource::<Graphics>().shadow_filter, Hardware2x2);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -4302,6 +4556,14 @@ mod display_precedence_tests {
         let out = app.world().resource::<Args>().clone();
         let _ = std::fs::remove_dir_all(&dir);
         out
+    }
+
+    #[test]
+    fn pilot_batch_keeps_cli_size_over_saved_borderless() {
+        let cli = ["nvforever", "--play", "--pilot-batch", "batch.json", "--size", "320x180"];
+        let ini = "[Settings]\nborderless=1\nresolution=1920x1080;desktop\n";
+        let worker = run_with_ini(&cli, ini, "pilot-batch-sized");
+        assert_eq!((worker.window, worker.size.as_str()), (WindowChoice::Windowed, "320x180"));
     }
 
     /// #3884: in a timed/test run (`--run-seconds`), an explicit `--size` keeps the run

@@ -7,10 +7,8 @@
 // as a sample mask (coverage.wesl). GRASS_SHARE (nvforever grass.rs): the share is
 // alpha / cutoff, as grass.wesl's main pass took it, instead of the one-pixel edge.
 
-import bevy_pbr::{
-    prepass::io::VertexOutput,
-    render::pbr_prepass_functions::prepass_sample_color_and_alpha_discard,
-};
+import bevy_pbr::prepass::io::VertexOutput;
+@if(MAY_DISCARD) import bevy_pbr::render::pbr_prepass_functions::prepass_sample_color_and_alpha_discard;
 @if(VISIBILITY_RANGE_DITHER) import bevy_pbr::render::pbr_functions::visibility_range_dither;
 @if(COVERAGE_MASK) import bevy_pbr::render::pbr_prepass_functions::nvf_prepass_sample_color;
 @if(COVERAGE_MASK) import nvf_assets::coverage::{edge_share, sample_mask};
@@ -18,7 +16,7 @@ import bevy_pbr::{
 @if(!COVERAGE_MASK) @fragment
 fn fragment(in: VertexOutput) {
     @if(VISIBILITY_RANGE_DITHER) visibility_range_dither(in.position, in.visibility_range_dither);
-    prepass_sample_color_and_alpha_discard(in);
+    @if(MAY_DISCARD) prepass_sample_color_and_alpha_discard(in);
 }
 
 @if(COVERAGE_MASK) @fragment

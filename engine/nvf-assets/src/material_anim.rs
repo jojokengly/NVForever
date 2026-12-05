@@ -61,11 +61,14 @@ pub struct MaterialSlot {
     unlit_dark: bool,
     /// [design, #2685] Members previously driven, for restoring a replaced clip.
     driven: Driven,
+    /// Set when `animate_rig_materials` skipped this slot while its entity was hidden
+    /// (`ViewVisibility::get() == false`), so the first visible frame applies immediately.
+    was_hidden: bool,
 }
 
 impl MaterialSlot {
     pub fn new(shape: String, entity: Entity, handle: Handle<NifMaterial>, emissive: [f32; 3], emissive_mult: f32, alpha: f32) -> MaterialSlot {
-        MaterialSlot { shape, entity, handle, own: false, emissive, emissive_mult, alpha, refraction: 0.0, last: None, faded: 1.0, unlit_base: None, unlit_dark: false, driven: Driven::default() }
+        MaterialSlot { shape, entity, handle, own: false, emissive, emissive_mult, alpha, refraction: 0.0, last: None, faded: 1.0, unlit_base: None, unlit_dark: false, driven: Driven::default(), was_hidden: false }
     }
 }
 
@@ -83,11 +86,60 @@ pub struct Look {
     pub refraction: f32,
 }
 
+/// Epsilon below which animated material parameter updates skip `Assets::get_mut`
+/// so sub-perceptible float drift on looping/clamped/slow rigs does not force GPU
+/// material re-uploads every frame [design].
+const MATERIAL_ANIM_EPS: f32 = 1e-4;
+
 impl Look {
     /// A material's stored look: its emissive colour and multiplier and its alpha, the
     /// texture where the model puts it.
     pub fn stored(colour: [f32; 3], mult: f32, alpha: f32) -> Look {
         Look { colour, mult, uv: [0.0; 2], scale: [1.0; 2], rotate: 0.0, alpha, refraction: 0.0 }
+    }
+
+    /// Whether `self` (with `fade`) matches `other` (with `other_fade`) within `eps` on
+    /// every driven member while preserving exact `0.0` / `1.0` boundary snaps and fade
+    /// activation transitions [design].
+    #[inline]
+    fn approx_eq(&self, fade: f32, other: &Look, other_fade: f32, driven: Driven, eps: f32) -> bool {
+        if (fade < 1.0) != (other_fade < 1.0) {
+            return false;
+        }
+        if driven.emissive {
+            for i in 0..3 {
+                let a = self.colour[i] * self.mult;
+                let b = other.colour[i] * other.mult;
+                if (a - b).abs() > eps || (a == 0.0) != (b == 0.0) {
+                    return false;
+                }
+            }
+        }
+        if driven.texture {
+            if (self.uv[0] - other.uv[0]).abs() > eps
+                || (self.uv[1] - other.uv[1]).abs() > eps
+                || (self.scale[0] - other.scale[0]).abs() > eps
+                || (self.scale[1] - other.scale[1]).abs() > eps
+                || (self.rotate - other.rotate).abs() > eps
+            {
+                return false;
+            }
+        }
+        if driven.alpha || fade < 1.0 || other_fade < 1.0 {
+            let a = self.alpha * fade;
+            let b = other.alpha * other_fade;
+            if (a - b).abs() > eps || (a == 0.0) != (b == 0.0) || (a == 1.0) != (b == 1.0) {
+                return false;
+            }
+        }
+        if driven.refraction {
+            let a = self.refraction;
+            let b = other.refraction;
+            if (a - b).abs() > eps || (a == 0.0) != (b == 0.0) {
+                return false;
+            }
+        }
+        true
     }
 
     /// Take the value of a track of `target` (`v`: its sample) into the look.
@@ -212,6 +264,35 @@ pub struct RigMaterials {
     pub fade: f32,
 }
 
+#[inline]
+fn sample_slot(s: &MaterialSlot, tracks: &[MaterialTrack], t: f32, clock: f32, dark: bool) -> (Look, bool, Driven) {
+    let mut l = Look { refraction: s.refraction, ..Look::stored(s.emissive, s.emissive_mult, s.alpha) };
+    if let Some(last) = s.last {
+        (l.uv, l.scale, l.rotate, l.alpha) = (last.uv, last.scale, last.rotate, last.alpha);
+    }
+    let mut any_track = false;
+    let mut driven = s.driven;
+    for tr in tracks.iter() {
+        if tr.shape != s.shape {
+            continue;
+        }
+        any_track = true;
+        driven = driven.or(Driven::of(tr.target));
+        let t = tr.cycle.map_or(t, |c| c.time(clock));
+        match tr.target {
+            MaterialTarget::SelfIllum if dark => l.colour = [0.0; 3],
+            MaterialTarget::EmissiveMult if dark => l.mult = 0.0,
+            _ if dark => {}
+            target => {
+                if let Some(v) = tr.values.at(t) {
+                    l.take(target, v);
+                }
+            }
+        }
+    }
+    (l, dark && any_track, driven)
+}
+
 /// The values of `tracks` at `t` for each slot; `dark` blacks out the emissive of
 /// every slot an emissive track drives (and leaves offsets and alpha where they are).
 /// A member no track drives keeps its stored value; offset and alpha stay where a
@@ -220,27 +301,78 @@ pub struct RigMaterials {
 pub fn sample(slots: &[MaterialSlot], tracks: &[MaterialTrack], t: f32, clock: f32, dark: bool) -> Vec<Look> {
     slots
         .iter()
-        .map(|s| {
-            let mut l = Look { refraction: s.refraction, ..Look::stored(s.emissive, s.emissive_mult, s.alpha) };
-            if let Some(last) = s.last {
-                (l.uv, l.scale, l.rotate, l.alpha) = (last.uv, last.scale, last.rotate, last.alpha);
-            }
-            for tr in tracks.iter().filter(|tr| tr.shape == s.shape) {
-                let t = tr.cycle.map_or(t, |c| c.time(clock));
-                match tr.target {
-                    MaterialTarget::SelfIllum if dark => l.colour = [0.0; 3],
-                    MaterialTarget::EmissiveMult if dark => l.mult = 0.0,
-                    _ if dark => {}
-                    target => {
-                        if let Some(v) = tr.values.at(t) {
-                            l.take(target, v);
-                        }
-                    }
-                }
-            }
-            l
-        })
+        .map(|s| sample_slot(s, tracks, t, clock, dark).0)
         .collect()
+}
+
+fn apply_slots(
+    slots: &mut [MaterialSlot],
+    fade: f32,
+    tracks: &[MaterialTrack],
+    t: f32,
+    clock: f32,
+    dark: bool,
+    drawing: &mut RigMaterialDrawing,
+    gate_visibility: bool,
+) {
+    let fade = fade.clamp(0.0, 1.0);
+    for slot in slots.iter_mut() {
+        if !slot.own {
+            continue;
+        }
+        let Ok((current, override_, vis)) = drawing.shapes.get(slot.entity) else { continue };
+        if gate_visibility && vis.is_some_and(|v| !v.get()) {
+            slot.was_hidden = true;
+            continue;
+        }
+        let (v, unlit_dark, driven) = sample_slot(slot, tracks, t, clock, dark);
+        let source = plain_material(&current.0, override_);
+        // [design] Guard `materials.get_mut(&slot.handle)` with a cached last-applied
+        // epsilon check so sub-`1e-4` float drift does not trigger GPU material re-uploads
+        // every frame while cumulative drift still applies smoothly once it crosses `1e-4`.
+        if !slot.was_hidden
+            && slot.unlit_dark == unlit_dark
+            && slot.driven == driven
+            && slot.last.is_some_and(|last| v.approx_eq(fade, &last, slot.faded, driven, MATERIAL_ANIM_EPS))
+        {
+            continue;
+        }
+        // [design, #2557] Keep animating the bound private plain source. Another
+        // owner's replacement (e.g. a fade) keeps ownership until it restores us.
+        // Only re-insert `MeshMaterial3d` when an override (e.g. stealth cloak)
+        // currently shadows `slot.handle`; re-inserting the already-bound handle on
+        // uncloaked meshes dirties `MeshMaterial3d` and triggers unnecessary render
+        // specialization every frame [design].
+        let publish = current.0 != slot.handle && source == &slot.handle;
+        let Some(mut m) = drawing.materials.get_mut(&slot.handle) else { continue };
+        let unlit = m.base.unlit && !matches!(m.base.alpha_mode, AlphaMode::Multiply);
+        if unlit && slot.unlit_base.is_none() {
+            slot.unlit_base = Some(m.base.base_color.to_linear());
+        }
+        let faded = Driven { alpha: fade < 1.0 || slot.faded < 1.0, ..default() };
+        pose_material(&mut m, &Look { alpha: v.alpha * fade, ..v }, driven.or(faded), false);
+        if let Some(base) = slot.unlit_base.filter(|_| unlit && (unlit_dark || slot.unlit_dark)) {
+            let a = m.base.base_color.alpha();
+            m.base.base_color = if unlit_dark {
+                let a = if matches!(m.base.alpha_mode, AlphaMode::Blend) { 0.0 } else { a };
+                Color::LinearRgba(LinearRgba::new(0.0, 0.0, 0.0, a))
+            } else {
+                // [design, #2685] Dark mode hid blended alpha even without an
+                // alpha track. Restore it unless animation/fade just posed it.
+                let a = if driven.alpha || faded.alpha { a } else { base.alpha };
+                Color::LinearRgba(LinearRgba { alpha: a, ..base })
+            };
+        }
+        slot.last = Some(v);
+        slot.faded = fade;
+        slot.unlit_dark = unlit_dark;
+        slot.driven = driven;
+        slot.was_hidden = false;
+        // [design, #2557] Publication dirties only this mesh's cloak derivation.
+        if publish {
+            drawing.commands.entity(slot.entity).insert(MeshMaterial3d(slot.handle.clone()));
+        }
+    }
 }
 
 impl RigMaterials {
@@ -251,57 +383,7 @@ impl RigMaterials {
     /// original's go dark [observed: owner 2026-10-30, #1079; activators.md §3]. The
     /// additive notes and bubbles vanish with it.
     pub fn apply(&mut self, tracks: &[MaterialTrack], t: f32, clock: f32, dark: bool, drawing: &mut RigMaterialDrawing) {
-        let values = sample(&self.slots, tracks, t, clock, dark);
-        let fade = self.fade.clamp(0.0, 1.0);
-        for (slot, v) in self.slots.iter_mut().zip(values) {
-            let unlit_dark = dark && tracks.iter().any(|tr| tr.shape == slot.shape);
-            // [design, #2685] Preserve the builder's values for untouched members.
-            // Retain previous membership so replacing a clip can restore its values.
-            let driven = tracks.iter().filter(|tr| tr.shape == slot.shape)
-                .fold(slot.driven, |d, tr| d.or(Driven::of(tr.target)));
-            if !slot.own {
-                continue;
-            }
-            let Ok((current, override_)) = drawing.shapes.get(slot.entity) else { continue };
-            let source = plain_material(&current.0, override_);
-            if slot.last == Some(v) && slot.faded == fade && slot.unlit_dark == unlit_dark && slot.driven == driven {
-                continue;
-            }
-            // [design, #2557] Keep animating the bound private plain source. Another
-            // owner's replacement (e.g. a fade) keeps ownership until it restores us.
-            // Only re-insert `MeshMaterial3d` when an override (e.g. stealth cloak)
-            // currently shadows `slot.handle`; re-inserting the already-bound handle on
-            // uncloaked meshes dirties `MeshMaterial3d` and triggers unnecessary render
-            // specialization every frame [design].
-            let publish = current.0 != slot.handle && source == &slot.handle;
-            let Some(mut m) = drawing.materials.get_mut(&slot.handle) else { continue };
-            let unlit = m.base.unlit && !matches!(m.base.alpha_mode, AlphaMode::Multiply);
-            if unlit && slot.unlit_base.is_none() {
-                slot.unlit_base = Some(m.base.base_color.to_linear());
-            }
-            let faded = Driven { alpha: fade < 1.0 || slot.faded < 1.0, ..default() };
-            pose_material(&mut m, &Look { alpha: v.alpha * fade, ..v }, driven.or(faded), false);
-            if let Some(base) = slot.unlit_base.filter(|_| unlit && (unlit_dark || slot.unlit_dark)) {
-                let a = m.base.base_color.alpha();
-                m.base.base_color = if unlit_dark {
-                    let a = if matches!(m.base.alpha_mode, AlphaMode::Blend) { 0.0 } else { a };
-                    Color::LinearRgba(LinearRgba::new(0.0, 0.0, 0.0, a))
-                } else {
-                    // [design, #2685] Dark mode hid blended alpha even without an
-                    // alpha track. Restore it unless animation/fade just posed it.
-                    let a = if driven.alpha || faded.alpha { a } else { base.alpha };
-                    Color::LinearRgba(LinearRgba { alpha: a, ..base })
-                };
-            }
-            slot.last = Some(v);
-            slot.faded = fade;
-            slot.unlit_dark = unlit_dark;
-            slot.driven = driven;
-            // [design, #2557] Publication dirties only this mesh's cloak derivation.
-            if publish {
-                drawing.commands.entity(slot.entity).insert(MeshMaterial3d(slot.handle.clone()));
-            }
-        }
+        apply_slots(&mut self.slots, self.fade, tracks, t, clock, dark, drawing, false);
     }
 }
 
@@ -309,7 +391,7 @@ impl RigMaterials {
 #[derive(SystemParam)]
 pub struct RigMaterialDrawing<'w, 's> {
     commands: Commands<'w, 's>,
-    shapes: Query<'w, 's, (&'static MeshMaterial3d<NifMaterial>, Option<&'static MaterialOverride>)>,
+    shapes: Query<'w, 's, (&'static MeshMaterial3d<NifMaterial>, Option<&'static MaterialOverride>, Option<&'static ViewVisibility>)>,
     materials: ResMut<'w, Assets<NifMaterial>>,
 }
 
@@ -335,7 +417,7 @@ pub fn bind_rig_materials(
 ) {
     for mut rig in &mut rigs {
         for slot in &mut rig.slots {
-            let Ok((current, override_)) = drawing.shapes.get(slot.entity) else { continue };
+            let Ok((current, override_, _)) = drawing.shapes.get(slot.entity) else { continue };
             let mut held = held.get_mut(slot.entity).ok().filter(|h| h.copy == current.0);
             let from = held.as_ref().map_or_else(|| plain_material(&current.0, override_).clone(), |h| h.source.clone());
             let Some(copy) = drawing.materials.get(&from).cloned() else { continue };
@@ -359,9 +441,8 @@ pub fn animate_rig_materials(mut rigs: Query<(&Playing, &mut RigMaterials)>, mut
         if rig.idle.is_empty() && rig.fade >= 1.0 {
             continue;
         }
-        let idle = rig.idle.clone();
-        let dark = rig.dark;
-        rig.apply(&idle, p.sequence_time(), p.time - p.start, dark, &mut drawing);
+        let RigMaterials { slots, idle, dark, fade } = &mut *rig;
+        apply_slots(slots, *fade, idle, p.sequence_time(), p.time - p.start, *dark, &mut drawing, true);
     }
 }
 
@@ -657,5 +738,130 @@ mod tests {
         let (base, over) = (clip(0.0, 20), clip(1.0, 20));
         assert_eq!(value(&base, 1.0, &over, 1.0), 1.0);
         assert_eq!(value(&over, 1.0, &base, 1.0), 0.0);
+    }
+
+    #[test]
+    fn epsilon_guard_skips_sub_threshold_material_writes_and_applies_cumulative_drift() {
+        #[derive(Resource)]
+        struct Clock(f32);
+        #[derive(Resource, Default)]
+        struct ObservedChanged(bool);
+        let scroll = MaterialTrack {
+            shape: "Sign:0".into(),
+            target: MaterialTarget::UvOffset(0),
+            values: Arc::new(ValueTrack::Float(Channel::Keys(keys(&[(0.0, [0.0]), (10.0, [0.001])])))),
+            cycle: None,
+            priority: 0,
+        };
+        let mut app = App::new();
+        app.init_resource::<Assets<NifMaterial>>()
+            .insert_resource(Clock(0.0))
+            .init_resource::<ObservedChanged>()
+            .add_message::<AssetEvent<NifMaterial>>()
+            .add_systems(
+                Update,
+                (
+                    bind_rig_materials,
+                    |clock: Res<Clock>, mut rigs: Query<&mut RigMaterials>, mut drawing: RigMaterialDrawing| {
+                        for mut rig in &mut rigs {
+                            let tracks = rig.idle.clone();
+                            let dark = rig.dark;
+                            rig.apply(&tracks, clock.0, clock.0, dark, &mut drawing);
+                        }
+                    },
+                    |materials: Res<Assets<NifMaterial>>, mut obs: ResMut<ObservedChanged>| {
+                        obs.0 = materials.is_changed();
+                    },
+                )
+                    .chain(),
+            );
+        let shared = app.world_mut().resource_mut::<Assets<NifMaterial>>().add(NifMaterial::default());
+        let entity = app.world_mut().spawn(MeshMaterial3d(shared.clone())).id();
+        app.world_mut().entity_mut(entity).insert(RigMaterials {
+            slots: vec![MaterialSlot::new("Sign:0".into(), entity, shared.clone(), [0.0; 3], 1.0, 1.0)],
+            idle: Arc::new(vec![scroll]),
+            dark: false,
+            fade: 1.0,
+        });
+
+        // Initial apply writes the starting pose.
+        app.update();
+        let own = app.world().get::<MeshMaterial3d<NifMaterial>>(entity).unwrap().0.clone();
+        assert_ne!(own, shared);
+        let initial_uv = app.world().resource::<Assets<NifMaterial>>().get(&own).unwrap().base.uv_transform;
+
+        // Sub-epsilon step (u = 0.00005 < 1e-4): must NOT call `get_mut` or change material.
+        app.world_mut().resource_mut::<Clock>().0 = 0.5;
+        app.update();
+        assert!(!app.world().resource::<ObservedChanged>().0, "sub-1e-4 delta skips Assets::get_mut");
+        assert_eq!(app.world().resource::<Assets<NifMaterial>>().get(&own).unwrap().base.uv_transform, initial_uv);
+
+        // Cumulative drift crossing 1e-4 (u = 0.0002): must apply and update uv_transform.
+        app.world_mut().resource_mut::<Clock>().0 = 2.0;
+        app.update();
+        assert!(app.world().resource::<ObservedChanged>().0, "delta > 1e-4 applies");
+        assert_ne!(app.world().resource::<Assets<NifMaterial>>().get(&own).unwrap().base.uv_transform, initial_uv);
+    }
+
+    #[test]
+    fn animate_rig_materials_skips_hidden_entities_and_snaps_on_reappear() {
+        #[derive(Resource, Default)]
+        struct ObservedChanged(bool);
+
+        let scroll = MaterialTrack {
+            shape: "Sign:0".into(),
+            target: MaterialTarget::UvOffset(0),
+            values: Arc::new(ValueTrack::Float(Channel::Keys(keys(&[(0.0, [0.0]), (1.0, [1.0])])))),
+            cycle: None,
+            priority: 0,
+        };
+        let mut clip = crate::anim_play::Clip::from_controllers(vec![scroll.clone()], Vec::new(), Vec::new());
+        clip.stop = 1.0;
+        clip.cycle_type = 0;
+
+        let mut app = App::new();
+        app.init_resource::<Assets<NifMaterial>>()
+            .init_resource::<ObservedChanged>()
+            .add_message::<AssetEvent<NifMaterial>>()
+            .add_systems(
+                Update,
+                (
+                    bind_rig_materials,
+                    animate_rig_materials,
+                    |materials: Res<Assets<NifMaterial>>, mut obs: ResMut<ObservedChanged>| {
+                        obs.0 = materials.is_changed();
+                    },
+                )
+                    .chain(),
+            );
+        let shared = app.world_mut().resource_mut::<Assets<NifMaterial>>().add(NifMaterial::default());
+        let entity = app.world_mut().spawn((MeshMaterial3d(shared.clone()), ViewVisibility::VISIBLE)).id();
+        app.world_mut().entity_mut(entity).insert((
+            Playing::new("idle", &clip, |_| None),
+            RigMaterials {
+                slots: vec![MaterialSlot::new("Sign:0".into(), entity, shared.clone(), [0.0; 3], 1.0, 1.0)],
+                idle: Arc::new(vec![scroll]),
+                dark: false,
+                fade: 1.0,
+            },
+        ));
+
+        app.update();
+        let own = app.world().get::<MeshMaterial3d<NifMaterial>>(entity).unwrap().0.clone();
+        let initial_uv = app.world().resource::<Assets<NifMaterial>>().get(&own).unwrap().base.uv_transform;
+
+        // Hide the entity and advance playback: must skip `Assets::get_mut`.
+        app.world_mut().entity_mut(entity).insert(ViewVisibility::HIDDEN);
+        app.world_mut().get_mut::<Playing>(entity).unwrap().time = 0.5;
+        app.update();
+        assert!(!app.world().resource::<ObservedChanged>().0, "hidden entity must skip Assets::get_mut");
+        assert_eq!(app.world().resource::<Assets<NifMaterial>>().get(&own).unwrap().base.uv_transform, initial_uv);
+
+        // Reveal the entity: must immediately apply the current pose with zero stale frame.
+        app.world_mut().entity_mut(entity).insert(ViewVisibility::VISIBLE);
+        app.update();
+        assert!(app.world().resource::<ObservedChanged>().0, "visible entity must immediately snap");
+        let expected_uv = Look { uv: [0.5, 0.0], ..Look::stored([0.0; 3], 1.0, 1.0) }.uv_transform();
+        assert_eq!(app.world().resource::<Assets<NifMaterial>>().get(&own).unwrap().base.uv_transform, expected_uv);
     }
 }

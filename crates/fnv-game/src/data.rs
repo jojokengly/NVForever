@@ -8,9 +8,10 @@ use crate::quest::{Objective, QuestDef, StageEntry, Target};
 use fnv_esm::decode::{decode_sub, DecodeCtx};
 use fnv_esm::schema::TypeDef;
 use fnv_esm::{LoadOrder, Record, Schema};
-use fnv_script::unit::{read_record, ReadIssues, ScriptUnit, UnitOwner, VarType};
+use fnv_script::unit::{read_record, ReadIssues, ScriptUnit, UnitOwner, VarDecl, VarType};
 use fnv_script::{decode, FunctionTable, Program};
 use fnv_sim::extract::Issues;
+use fnv_sim::form::FormMap;
 use fnv_sim::{FormId, RefTable};
 use rayon::prelude::*;
 use serde_json::Value as Json;
@@ -26,6 +27,8 @@ pub struct Compiled {
     pub raw: usize,
     /// [`ScriptUnit::key`], built once in [`Compiled::new`] (#1389).
     key: Arc<str>,
+    /// Original u16 indices and their first declaration's position in the compiled unit.
+    variable_index: Box<[(u16, usize)]>,
 }
 
 impl Compiled {
@@ -39,7 +42,31 @@ impl Compiled {
     /// for #1389]. Such a change would have to build a new `Compiled`.
     pub fn new(unit: ScriptUnit, program: Program, raw: usize) -> Self {
         let key: Arc<str> = Arc::from(unit.key());
-        Compiled { unit, program, raw, key }
+        let variable_index = Self::index_variables(&unit.variables);
+        Compiled { unit, program, raw, key, variable_index }
+    }
+
+    fn index_variables(variables: &[VarDecl]) -> Box<[(u16, usize)]> {
+        let mut entries: Vec<_> = variables.iter().enumerate().filter_map(|(position, var)| {
+            u16::try_from(var.index).ok().map(|index| (index, position))
+        }).collect();
+        // For duplicate IDs, the original declaration position breaks ties.
+        entries.sort_unstable();
+        entries.dedup_by_key(|entry| entry.0);
+        entries.into_boxed_slice()
+    }
+
+    pub(crate) fn replace_variables(&mut self, variables: Vec<VarDecl>) {
+        self.variable_index = Self::index_variables(&variables);
+        self.unit.variables = variables;
+    }
+
+    /// Declared type for teardown of a frozen function unit. Construction and source
+    /// replacement are the only writers of its declarations.
+    pub(crate) fn indexed_var_type(&self, index: u16) -> Option<&VarType> {
+        let found = self.variable_index.binary_search_by_key(&index, |entry| entry.0).ok()?;
+        let (_, position) = self.variable_index[found];
+        Some(&self.unit.variables[position].ty)
     }
 
     /// `<plugin>|<owner label>` ([`ScriptUnit::key`]).
@@ -103,6 +130,49 @@ impl Compiled {
 
     pub fn var_name(&self, index: u16) -> Option<&str> {
         self.unit.var(index as u32).map(|v| v.name.as_str())
+    }
+}
+
+/// Indices into the original block order of a borrowed, immutable compiled unit.
+#[derive(Default)]
+pub(crate) struct ScriptEventIndex(HashMap<u16, Vec<usize>>);
+
+impl ScriptEventIndex {
+    fn new(unit: &Compiled) -> Self {
+        let mut out = Self::default();
+        for (i, block) in unit.program.blocks.iter().enumerate() {
+            out.0.entry(block.event).or_default().push(i);
+        }
+        out
+    }
+
+    pub(crate) fn blocks(&self, event: u16) -> &[usize] {
+        self.0.get(&event).map_or(&[], Vec::as_slice)
+    }
+}
+
+/// Keep the immutable data borrow alongside the indices. A public `Compiled::program`
+/// can be rewritten before creating a game, so indexing at compilation would miss
+/// in-place edits (even an event change that leaves the vector's address and size intact).
+#[derive(Default)]
+pub(crate) struct ScriptEventIndices<'a> {
+    data: Option<&'a GameData>,
+    by_script: HashMap<FormId, Arc<ScriptEventIndex>>,
+}
+
+impl<'a> ScriptEventIndices<'a> {
+    pub(crate) fn get(&mut self, data: &'a GameData, script: FormId) -> Option<&Arc<ScriptEventIndex>> {
+        if self.data.is_none_or(|old| !std::ptr::eq(old, data)) {
+            self.data = Some(data);
+            self.by_script.clear();
+        }
+        match self.by_script.entry(script) {
+            std::collections::hash_map::Entry::Occupied(entry) => Some(entry.into_mut()),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let unit = data.script(script)?;
+                Some(entry.insert(Arc::new(ScriptEventIndex::new(unit))))
+            }
+        }
     }
 }
 
@@ -976,6 +1046,7 @@ pub use crate::package::PackageDef;
 pub struct GameData {
     pub table: FunctionTable,
     pub param_types: ParamTypes,
+    pub(crate) itr_cover_meshes: crate::itr_cover::CoverMeshes,
     pub load_order: Vec<String>,
     /// The plugins (load-order indices) that hold each form more than one plugin
     /// defines or overrides, in load order (LU's GetFormMods, [`GameData::form_plugins`]).
@@ -1069,7 +1140,7 @@ pub struct GameData {
     pub object_bounds: HashMap<FormId, [i16; 6]>,
     /// The name the player sees (FULL) of every winning record that has one.
     pub full_names: HashMap<FormId, String>,
-    pub sigs: HashMap<FormId, [u8; 4]>,
+    pub sigs: FormMap<[u8; 4]>,
     /// Lazy cache for [`GameData::forms_of_type`], keyed by form type code, populated on
     /// first query so repeat `GetLoadedTypeArray` calls avoid scanning all `sigs` [design].
     forms_by_type_cache: std::sync::RwLock<HashMap<i32, Vec<FormId>>>,
@@ -1229,6 +1300,7 @@ pub struct GameData {
     /// The radiation markers (placed references with XRAD) by the space they are in: a
     /// worldspace, or an interior cell (`crate::radiation`).
     pub radiation_markers: HashMap<FormId, Vec<crate::radiation::RadMarker>>,
+    pub(crate) placed_actors_by_cell: HashMap<FormId, Vec<FormId>>,
     /// CLAS DATA "Buys/Sells and Services" flags by class (`crate::services`)
     /// [documented: xEdit wbDefinitionsFNV.pas CLAS DATA, after the four tag skills and
     /// the class flags].
@@ -1241,6 +1313,10 @@ pub struct GameData {
     pub source_units: Vec<crate::source_compile::SourceUnit>,
     /// [`GameData::scripts_use_nif_blocks`], found the first time it is asked.
     nif_block_scripts: OnceLock<bool>,
+    /// [`GameData::story_reads`], found the first time it is asked.
+    story_reads: OnceLock<crate::coop::StoryReads>,
+    /// [`GameData::attached_models`], found the first time it is asked.
+    attached_models: OnceLock<Vec<String>>,
 }
 
 /// An idle animation (IDLE) as far as playing it goes: the file it names and how often
@@ -2044,10 +2120,17 @@ impl GameData {
             .collect();
         clock.lap("form flags, record field handles");
         let radiation_markers = crate::radiation::markers(refs);
+        let mut placed_actors_by_cell: HashMap<FormId, Vec<FormId>> = HashMap::new();
+        for actor in refs.refs.values().filter(|r| matches!(&r.sig, b"ACHR" | b"ACRE")) {
+            if let Some(cell) = actor.cell {
+                placed_actors_by_cell.entry(cell).or_default().push(actor.id);
+            }
+        }
         clock.lap("radiation markers");
         let mut d = GameData {
             table,
             param_types: param_types.clone(),
+            itr_cover_meshes: crate::itr_cover::CoverMeshes::build(lo, &winners),
             load_order: lo.plugins.iter().map(|p| p.name.clone()).collect(),
             form_overrides: lo.index.iter().filter(|(_, d)| d.len() > 1).map(|(&id, d)| (FormId(id), d.iter().map(|x| x.plugin).collect())).collect(),
             plugin_versions: lo.plugins.iter().map(|p| p.header.version).collect(),
@@ -2087,7 +2170,7 @@ impl GameData {
             object_bounds,
             form_flags,
             full_names: HashMap::new(),
-            sigs: HashMap::new(),
+            sigs: FormMap::default(),
             forms_by_type_cache: std::sync::RwLock::new(HashMap::new()),
             ini_texts: Vec::new(),
             record_fields,
@@ -2146,11 +2229,14 @@ impl GameData {
             default_objects: Vec::new(),
             water_damage: HashMap::new(),
             radiation_markers,
+            placed_actors_by_cell,
             class_services: HashMap::new(),
             issues: Issues::default(),
             read_issues: ReadIssues::default(),
             source_units: Vec::new(),
             nif_block_scripts: OnceLock::new(),
+            story_reads: OnceLock::new(),
+            attached_models: OnceLock::new(),
         };
         // Decode every unit once.
         let mut all_units: Vec<ScriptUnit> = Vec::new();
@@ -2160,8 +2246,12 @@ impl GameData {
         let unit_count = all_units.len();
         let compiled: Vec<Compiled> = all_units
             .into_par_iter()
-            .map(|unit| {
-                let dec = decode(&unit.bytes, &d.table);
+            .map(|mut unit| {
+                // A unit with no source text runs from its bytes, the extender's own
+                // statements read too (route 1, #5922); one with source keeps the vanilla
+                // reading, and `source_compile` builds what it cannot run from the source.
+                let dec = if unit.source.is_none() { fnv_script::decode_ext(&unit.bytes, &d.table) } else { decode(&unit.bytes, &d.table) };
+                dec.report.type_variables(&mut unit.variables);
                 let raw = dec.report.raw_total();
                 Compiled::new(unit, dec.program, raw)
             })
@@ -2567,6 +2657,33 @@ impl GameData {
         *self.nif_block_scripts.get_or_init(|| {
             let finder = crate::nif_blocks::NifCallFinder::new(&self.table);
             self.units.par_iter().any(|c| finder.program(&c.program))
+        })
+    }
+
+    /// The placed references' variables scripts read by name and the bases they ask
+    /// GetDeadCount of (`crate::coop::StoryReads`, a co-op host's story): found once, the
+    /// first time it is asked.
+    pub fn story_reads(&self) -> &crate::coop::StoryReads {
+        self.story_reads.get_or_init(|| crate::coop::story_reads(self))
+    }
+
+    /// The model files the load order's scripts attach with AttachModel by a literal
+    /// argument (`crate::nif_blocks::attach_model_literals`), for the engine to read
+    /// before the first attachment, so a script reads the model's nodes in the
+    /// statement after it (#5922). Searched once, when the load order uses NIF block
+    /// functions at all.
+    pub fn attached_models(&self) -> &[String] {
+        self.attached_models.get_or_init(|| {
+            if !self.scripts_use_nif_blocks() {
+                return Vec::new();
+            }
+            let mut out = Vec::new();
+            for c in &self.units {
+                crate::nif_blocks::attach_model_literals(&self.table, &c.program, &mut out);
+            }
+            out.sort();
+            out.dedup();
+            out
         })
     }
 

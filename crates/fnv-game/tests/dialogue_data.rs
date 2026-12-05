@@ -108,7 +108,7 @@ fn powder_ganger_hellos_keep_their_shared_random_pool(l: &Loaded) {
                 g.speech.clear();
             }
         }
-        assert_eq!(seen, pool.into_iter().collect());
+        assert_eq!(seen, pool.into_iter().collect::<std::collections::BTreeSet<_>>());
     }
 }
 

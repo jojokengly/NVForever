@@ -93,6 +93,11 @@ struct LightingInput {
     /// computed once per fragment before the light loops instead of 4x per light [design].
     nvf_eon_o_over_avg: vec3<f32>,
 
+    /// NVForever direct BRDF zero-shadow skip flag: when `true`, `point_light`,
+    /// `spot_light`, and `directional_light` immediately return `vec3<f32>(0.0)`
+    /// without altering the `pbr_functions.wesl` hook anchors [design].
+    nvf_skip_direct_brdf: bool,
+
     /// The strength of the clearcoat layer.
     @if(STANDARD_MATERIAL_CLEARCOAT)
     clearcoat_strength: f32,
@@ -308,16 +313,20 @@ fn V_Kelemen(LdotH: f32) -> f32 {
 /// see https://google.github.io/filament/Filament.md.html#citation-schlick94
 /// F_Schlick(v,h,f_0,f_90) = f_0 + (f_90 − f_0) (1 − v⋅h)^5
 fn F_Schlick_vec(f0: vec3<f32>, f90: f32, VdotH: f32) -> vec3<f32> {
-    // not using mix to keep the vec3 and float versions identical
-    return f0 + (f90 - f0) * pow(1.0 - VdotH, 5.0);
+    // Exact algebraic fifth power (avoids transcendental `pow`).
+    let x = 1.0 - VdotH;
+    let x2 = x * x;
+    return f0 + (f90 - f0) * (x2 * x2 * x);
 }
 
 /// Fresnel function
 /// see https://google.github.io/filament/Filament.md.html#citation-schlick94
 /// F_Schlick(v,h,f_0,f_90) = f_0 + (f_90 − f_0) (1 − v⋅h)^5
 fn F_Schlick(f0: f32, f90: f32, VdotH: f32) -> f32 {
-    // not using mix to keep the vec3 and float versions identical
-    return f0 + (f90 - f0) * pow(1.0 - VdotH, 5.0);
+    // Exact algebraic fifth power (avoids transcendental `pow`).
+    let x = 1.0 - VdotH;
+    let x2 = x * x;
+    return f0 + (f90 - f0) * (x2 * x2 * x);
 }
 
 fn fresnel(f0: vec3<f32>, LdotH: f32) -> vec3<f32> {
@@ -640,6 +649,9 @@ fn point_light(
     enable_diffuse: bool,
     enable_texture: bool,
 ) -> vec3<f32> {
+    if (*input).nvf_skip_direct_brdf {
+        return vec3<f32>(0.0);
+    }
     // Unpack.
     let diffuse_color = (*input).diffuse_color;
     let P = (*input).P;
@@ -801,6 +813,9 @@ fn spot_light(
     input: ptr<function, LightingInput>,
     enable_diffuse: bool
 ) -> vec3<f32> {
+    if (*input).nvf_skip_direct_brdf {
+        return vec3<f32>(0.0);
+    }
     // reuse the point light calculations
     let point_light = point_light(light_id, input, enable_diffuse, false);
 
@@ -848,6 +863,9 @@ fn directional_light(
     input: ptr<function, LightingInput>,
     enable_diffuse: bool
 ) -> vec3<f32> {
+    if (*input).nvf_skip_direct_brdf {
+        return vec3<f32>(0.0);
+    }
     // Unpack.
     let diffuse_color = (*input).diffuse_color;
     let NdotV = (*input).layers[LAYER_BASE].NdotV;

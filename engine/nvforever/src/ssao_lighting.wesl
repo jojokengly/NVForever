@@ -69,17 +69,25 @@ fn nvf_ambient_visibility(frag: vec2<f32>, dist: f32) -> f32 {
     let t = (frag - 0.5) * 0.5;
     let center = vec2<i32>(floor(t + 0.5));
     let tolerance = nvf_ao.params.w * dist + 1.0;
+    let inv_tolerance = 1.0 / tolerance;
+    let max_q = size - 1;
+    let qx = clamp(vec3<i32>(center.x - 1, center.x, center.x + 1), vec3<i32>(0), vec3<i32>(max_q.x));
+    let qy = clamp(vec3<i32>(center.y - 1, center.y, center.y + 1), vec3<i32>(0), vec3<i32>(max_q.y));
+    let dt = vec2<f32>(center) - t;
+    let dx = vec3<f32>(dt.x - 1.0, dt.x, dt.x + 1.0);
+    let dy = vec3<f32>(dt.y - 1.0, dt.y, dt.y + 1.0);
+    let wx = exp2(-2.0 * dx * dx);
+    let wy = exp2(-2.0 * dy * dy);
     var total = 0.0;
     var weight = 0.0;
-    for (var dy = -1; dy <= 1; dy++) {
-        for (var dx = -1; dx <= 1; dx++) {
-            let offset = center + vec2(dx, dy);
-            let q = clamp(offset, vec2(0), size - 1);
-            let texel = textureLoad(nvf_ao_texture, q, 0);
-            let dxy = vec2<f32>(offset) - t;
-            let spatial = exp2(-2.0 * dot(dxy, dxy));
+    for (var yi = 0; yi < 3; yi++) {
+        let py = qy[yi];
+        let wy_i = wy[yi];
+        for (var xi = 0; xi < 3; xi++) {
+            let texel = textureLoad(nvf_ao_texture, vec2<i32>(qx[xi], py), 0);
+            let spatial = wx[xi] * wy_i;
             // A texel with no distance (never written) matches nothing.
-            let surface = select(0.0, max(1.0 - abs(texel.g - dist) / tolerance, 0.0), texel.g > 0.0);
+            let surface = select(0.0, max(1.0 - abs(texel.g - dist) * inv_tolerance, 0.0), texel.g > 0.0);
             let w = spatial * surface;
             total += texel.r * w;
             weight += w;
@@ -209,24 +217,30 @@ fn nvf_physical_occlusion(frag: vec2<f32>, dist: f32) -> vec3<f32> {
     let dist_blur = smoothstep(110.0, 420.0, dist);
     let tol_near = (0.08 + 0.30 * dist_blur) * dist + 10.0;
     let tol_soft = 0.60 * dist + 110.0;
+    let inv_tol_near = 1.0 / tol_near;
+    let inv_tol_soft = 1.0 / tol_soft;
+    let max_q = size - 1;
+    let qx = clamp(vec3<i32>(center_q.x - 1, center_q.x, center_q.x + 1), vec3<i32>(0), vec3<i32>(max_q.x));
+    let qy = clamp(vec3<i32>(center_q.y - 1, center_q.y, center_q.y + 1), vec3<i32>(0), vec3<i32>(max_q.y));
+    let wx = max(vec3<f32>(1.5) - abs(vec3<f32>(qx) - vec3<f32>(t.x)), vec3<f32>(0.0));
+    let wy = max(vec3<f32>(1.5) - abs(vec3<f32>(qy) - vec3<f32>(t.y)), vec3<f32>(0.0));
+    let tent_sum = (wx.x + wx.y + wx.z) * (wy.x + wy.y + wy.z);
     var sum_near = vec3(0.0);
     var weight_near = 0.0;
     var sum_soft = vec3(0.0);
     var weight_soft = 0.0;
-    var tent_sum = 0.0;
-    for (var dy = -1; dy <= 1; dy++) {
-        for (var dx = -1; dx <= 1; dx++) {
-            let q = clamp(center_q + vec2(dx, dy), vec2(0), size - 1);
-            let texel = textureLoad(nvf_ao_texture, q, 0);
-            let off = abs(vec2<f32>(q) - t);
-            let tent = max(1.5 - off.x, 0.0) * max(1.5 - off.y, 0.0);
-            tent_sum += tent;
+    for (var yi = 0; yi < 3; yi++) {
+        let py = qy[yi];
+        let wy_i = wy[yi];
+        for (var xi = 0; xi < 3; xi++) {
+            let texel = textureLoad(nvf_ao_texture, vec2<i32>(qx[xi], py), 0);
             if texel.g <= 0.0 || texel.g >= 59000.0 {
                 continue;
             }
+            let tent = wx[xi] * wy_i;
             let gap = abs(texel.g - dist);
-            let wn = tent * max(1.0 - gap / tol_near, 0.0);
-            let ws = tent * max(1.0 - gap / tol_soft, 0.0);
+            let wn = tent * max(1.0 - gap * inv_tol_near, 0.0);
+            let ws = tent * max(1.0 - gap * inv_tol_soft, 0.0);
             let v = vec3(texel.r, texel.b, texel.a);
             sum_near += v * wn;
             weight_near += wn;

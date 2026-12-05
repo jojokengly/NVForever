@@ -24,6 +24,8 @@ mod nav_presence;
 
 #[path = "carry/use_weapon_heading.rs"]
 mod use_weapon_heading;
+#[path = "carry/wait_sandbox.rs"]
+mod wait_sandbox;
 
 // ---- plugin builders ---------------------------------------------------------------
 
@@ -322,7 +324,9 @@ fn plugin_bytes() -> Vec<u8> {
         pack(P_STEADY, "TravelToBInCombat", flags::MUST_REACH_LOCATION | flags::CONTINUE_DURING_COMBAT, TRAVEL, (0, MARK_B, 0), None),
         pack(P_SB_D, "SandboxInD", 0, SANDBOX, (0, MARK_D, 450), None),
         pack(P_TO_LINKED, "TravelNearLinked", 0, TRAVEL, (6, 0, 64), None),
-        pack(P_EAT_D, "EatWhereItStands", 0, EAT, (3, 0, 64), None),
+        // Both chairs (or the cross in its own corner) must be within the authored
+        // radius so the tests exercise eligibility among in-range candidates.
+        pack(P_EAT_D, "EatWhereItStands", 0, EAT, (3, 0, 256), None),
         accompany(P_ACCOMPANY, "AccompanyTheTraveller", R_TRAVEL, 128),
         accompany(P_WITH_PLAYER, "AccompanyThePlayer", 0x14, 256),
         shoot(P_SHOOT, "ShootAtTheLoner", MARK_A, R_LONER),
@@ -832,6 +836,25 @@ fn a_restrained_actor_stays_in_place_until_released() {
     s.game.extra.get_mut(&FormId(R_TRAVEL)).unwrap().restrained = false;
     s.run(30.0);
     assert!(dist(s.feet(R_TRAVEL), [5250.0, 5250.0, 50.0]) < 5.0);
+}
+
+#[test]
+fn an_actor_let_go_of_its_seat_stays_a_while_then_walks_on() {
+    // The arm-wrestling opponent (`fnv_game::armwrestle_table`): sent to a seat over its
+    // package, then let go; it stays where it stood up for its reaction, then its package
+    // takes it on.
+    let f = fixture();
+    let mut s = sim(&f, &[R_TRAVEL]);
+    let actor = FormId(R_TRAVEL);
+    s.game.extra.entry(actor).or_default().seat_override = Some(FormId(MARK_B));
+    s.run(1.0);
+    s.game.extra.get_mut(&actor).unwrap().seat_override = None;
+    s.run(0.1);
+    let up = s.feet(R_TRAVEL);
+    s.run(fnv_ai::carry::SEAT_LINGER - 1.0);
+    assert!(dist(s.feet(R_TRAVEL), up) < 1.0, "it walked off at once");
+    s.run(40.0);
+    assert!(dist(s.feet(R_TRAVEL), [5250.0, 5250.0, 50.0]) < 5.0, "its package did not take it on: feet {:?}, up at {up:?}", s.feet(R_TRAVEL));
 }
 
 /// A caller whose character movement carries an actor straight on along its heading
@@ -1895,6 +1918,35 @@ fn a_patrol_walks_its_linked_references_in_order_once() {
     assert_eq!(s.ai.agents[&actor].activity, Activity::There);
     assert!(dist(s.feet(R_PATROL), [50.0, 350.0, 0.0]) < 5.0);
     assert!(s.game.extra[&actor].package_goal_met);
+}
+
+/// #5912: a patrol that does not repeat and ends at furniture with no idle time sits there
+/// (Pvt. Morales and her bench at Camp McCarran) and stays; furniture at a point it walks
+/// on from without an idle time is passed by.
+#[test]
+fn a_patrol_ending_at_furniture_sits_there() {
+    let mut f = fixture();
+    for m in [M1, M3] {
+        f.refs.refs.get_mut(&FormId(m)).unwrap().base = FormId(CHAIR);
+    }
+    let mut s = sim(&f, &[R_PATROL]);
+    s.run(60.0);
+    let points: Vec<u32> = s.events(R_PATROL).iter().filter_map(|e| match e {
+        AiEvent::Arrived { patrol_point: Some(p), .. } => Some(p.0),
+        _ => None,
+    }).collect();
+    assert_eq!(points, vec![M1, M2, M3], "on past M1's chair");
+    let seats: Vec<Option<u32>> = s.events(R_PATROL).iter().filter_map(|e| match e {
+        AiEvent::Furniture { furniture } => Some(furniture.map(|f| f.0)),
+        _ => None,
+    }).collect();
+    assert_eq!(seats, vec![Some(M3)], "only the last point's chair");
+    let actor = FormId(R_PATROL);
+    assert_eq!(s.ai.agents[&actor].using, Some(FormId(M3)));
+    assert!(s.game.extra[&actor].package_goal_met);
+    // It stays seated.
+    s.run(60.0);
+    assert_eq!(s.ai.agents[&actor].using, Some(FormId(M3)));
 }
 
 #[test]
@@ -4967,6 +5019,7 @@ fn with_arms(mut f: Fixture) -> Fixture {
         kind,
         value: Some(1),
         money: None,
+        auto_worth: None,
         weight: Some(1.0),
         slots: None,
         projectile,
@@ -7608,4 +7661,20 @@ fn reachable_alert_search_restarts_when_noticed_alarm_stays_active() {
     assert!(looks >= 4, "finished reachable Alert search must restart while noticed alarm stays active; got {looks} looks");
     assert_eq!(s.game.awareness.state(actor), State::Alert);
     assert!(!matches!(s.ai.agents[&actor].search, Some(fnv_ai::alert::Search::Waiting { .. })));
+}
+
+/// #5096: a pack that found no way to its target at the same moment waits different
+/// lengths before it searches again (each actor its own, every time), and a search for a
+/// fight or a search for a hostile looks at no more than `ALERT_MAX_EXPANDED` triangles.
+#[test]
+fn no_way_waits_are_spread_between_actors() {
+    use fnv_ai::alert::{retry_spread, ALERT_MAX_EXPANDED, NO_WAY_RETRY_SPREAD};
+    let geckos: Vec<f64> = (0x0017_49BC..=0x0017_49C4).chain([0x0017_2882, 0x0016_8B71]).map(|id| retry_spread(FormId(id))).collect();
+    assert!(geckos.iter().all(|s| (1.0..=1.0 + NO_WAY_RETRY_SPREAD).contains(s)), "{geckos:?}");
+    assert_eq!(retry_spread(FormId(0x0017_49BE)), retry_spread(FormId(0x0017_49BE)));
+    // Two seconds' first wait: no three of the pack within one 20 ms frame.
+    let mut at: Vec<f64> = geckos.iter().map(|s| 2.0 * s).collect();
+    at.sort_by(f64::total_cmp);
+    assert!(at.windows(3).all(|w| w[2] - w[0] > 0.02), "{at:?}");
+    assert!(ALERT_MAX_EXPANDED < fnv_nav::PathParams::default().max_expanded / 10);
 }

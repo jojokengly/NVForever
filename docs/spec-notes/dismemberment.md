@@ -346,7 +346,43 @@ kill 100 % and a torso kill 100 %: the torso part was the error.
 - a hit on a **corpse** ("KillActor can be called on dead actors to dismember limbs"
   [documented: GECK wiki KillActor]; shooting corpses dismembers them, an everyday sight in the
   original). A corpse hit uses the killing hit's odds, its part counted as crippled
-  [hypothesis: not measured].
+  [hypothesis: not measured]. For limb-targeted corpse hits (`HitInfo::limb`), `Game::hit`
+  applies pure limb condition wear (without firing live hit events or stats) and
+  `nvf_play::combat::dismember_check` waits until that limb's condition reaches `<= 0`
+  so stray bullets or extra shotgun pellets do not immediately roll dismemberment on intact
+  corpse limbs, while live killing blows and limb-less corpse blasts stay unchanged [design].
+  If a one-shot kill leaves a limb intact and unworn, follow-up hits must first consume
+  that limb's condition pool (the actor's max health multiplied by the part's health
+  percentage). NVForever starts rolling for dismemberment on the hit that brings the
+  condition to zero. Larger pools can take more follow-up hits at the same damage.
+  A limb already depleted when the actor died can roll on the first postmortem hit [design].
+  Corpse limb wear goes only to the dismemberment check. It does not queue a live cripple
+  notice, a disarm or a player flinch. The wear/depletion policy awaits owner approval or a controlled
+  original-game comparison of low-damage hits on intact and already-crippled corpse limbs.
+  Whether reaching zero is required for dismemberment in the original remains [hypothesis].
+
+  [observed: 2026-11-30, Fallout: New Vegas 1.4.0.525, xNVSE 6.4.9,
+  JIP LN NVSE 57.30, NVForeverCapture 12, `FalloutNV.esm` only]. Generate the full- and
+  low-condition jobs with the [corpse limb probe](../../tools/capture/jobs/make_corpse_limb_wear.py)
+  (add `--low-condition` for the second job). Start a fresh character with `coc TestDance`,
+  equip the stock 9mm pistol, remove Bloody Mess, spawn a Wastelander, and kill it without
+  a weapon hit. In the low-condition run, the job used `DamageAV` after death to set all
+  six conditions to `5.0000` before firing. Use the player and weapon readbacks to identify
+  the pistol hits. The right-leg hits reported `10.2400` limb damage, with condition
+  `100.0000 → 89.7600` in the full-condition run and `5.0000 → 0.0000` with `cripple=1`
+  in the low-condition run. The low-condition torso hit also reached zero with `cripple=1`.
+
+  ```text
+  T108_LIMB|corpse_before|target=FF001099|dead=1|head_av=100.0000|head_gone=0|hit_location=-1|hit_limb_damage=0.0000|hit_health_damage=0.0000|cripple=0|sever=0|explode=0|attacker=00000000|weapon=00000000|av_head_torso_larm_rarm_lleg_rleg=100.0000,100.0000,100.0000,100.0000,100.0000,100.0000|gone_head_torso_larm_rarm_lleg_rleg=0,0,0,0,0,0
+  T108_LIMB|corpse_01|target=FF001099|dead=1|head_av=100.0000|head_gone=0|hit_location=10|hit_limb_damage=10.2400|hit_health_damage=9.6000|cripple=0|sever=0|explode=0|attacker=00000014|weapon=000E3778|av_head_torso_larm_rarm_lleg_rleg=100.0000,100.0000,100.0000,100.0000,100.0000,89.7600|gone_head_torso_larm_rarm_lleg_rleg=0,0,0,0,0,0
+  T108_LIMB|corpse_before|target=FF001099|dead=1|head_av=5.0000|head_gone=0|hit_location=-1|hit_limb_damage=0.0000|hit_health_damage=0.0000|cripple=0|sever=0|explode=0|attacker=00000000|weapon=00000000|av_head_torso_larm_rarm_lleg_rleg=5.0000,5.0000,5.0000,5.0000,5.0000,5.0000|gone_head_torso_larm_rarm_lleg_rleg=0,0,0,0,0,0
+  T108_LIMB|corpse_01|target=FF001099|dead=1|head_av=5.0000|head_gone=0|hit_location=0|hit_limb_damage=9.6000|hit_health_damage=21.6000|cripple=1|sever=0|explode=0|attacker=00000014|weapon=000E3778|av_head_torso_larm_rarm_lleg_rleg=5.0000,0.0000,5.0000,5.0000,5.0000,5.0000|gone_head_torso_larm_rarm_lleg_rleg=0,0,0,0,0,0
+  T108_LIMB|corpse_03|target=FF001099|dead=1|head_av=5.0000|head_gone=0|hit_location=10|hit_limb_damage=10.2400|hit_health_damage=9.6000|cripple=1|sever=0|explode=0|attacker=00000014|weapon=000E3778|av_head_torso_larm_rarm_lleg_rleg=5.0000,0.0000,5.0000,5.0000,5.0000,0.0000|gone_head_torso_larm_rarm_lleg_rleg=0,0,0,0,0,0
+  ```
+
+  All gone-state readbacks in these controls stayed zero. The
+  [observer check](../handoff/observer-checks/4800-corpse-limb-wear.md) tracks the
+  dismemberment comparison. HUD feedback and weapon drops were outside this original-game run.
 
 The hit must land on a body part: a projectile's or the player's blow's; since 2026-10-25 a
 blast's, the part the line from the blast's centre to the actor first meets, and an NPC's

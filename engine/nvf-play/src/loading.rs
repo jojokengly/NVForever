@@ -207,6 +207,14 @@ pub struct Loading {
     /// it comes down. Set by nvforever every frame (`light_shadows`, its pre-draw, which gives
     /// up after a few seconds of its own); stays false without it.
     pub lamp_shadows_busy: bool,
+    /// The bounce light of the destination is being made under the screen (nvforever
+    /// `rtgi_volume::entry`, behind its developer aid; #3009), so the room is lit on its first
+    /// frame. It gives up on its own within a limit of real time (stock light for the visit);
+    /// stays false without it.
+    pub rtgi_busy: bool,
+    /// Made, and waiting to be drawn under the screen: counted as pipelines, under their cap
+    /// ([`PIPELINE_CAP_SECS`]); stays false without it.
+    pub rtgi_drawing: bool,
     /// The volumetric clouds are asked for but not yet drawn behind the screen with every texel
     /// cast since the last cut (nvforever `medium.rs` `clouds_gate`, set every frame). A settled
     /// screen waits for them up to [`CLOUDS_HOLD_SECS`]; stays false without them.
@@ -217,6 +225,9 @@ pub struct Loading {
     /// [`PIPELINE_CAP_SECS`] has passed this screen.
     pipelines_since: Option<f64>,
     pipelines_capped: bool,
+    /// Since when the bounce light alone has been waited for, its pipelines' count held
+    /// ([`carry_pipelines`]).
+    pipelines_paused: Option<f64>,
     /// The cap has just passed: nvforever logs which pipelines are late.
     pub pipeline_cap_note: bool,
     /// The start's screen is not on the window yet (since this real time): the world holds
@@ -321,6 +332,14 @@ impl Loading {
         self.trip.is_some() || self.cover || self.start.is_some()
     }
 
+    /// Fewer pipelines are waited for than last frame: the cap's clock starts again, so the
+    /// cap ends a screen only after [`PIPELINE_CAP_SECS`] without progress. On macOS the
+    /// render thread spreads pipeline creates over the screen's frames (vendored bevy_render
+    /// `nvf_set_loading_screen`), and a steadily shrinking queue there is not stuck.
+    pub fn pipelines_progressed(&mut self) {
+        self.pipelines_since = None;
+    }
+
     /// Whether the start's screen is up ([`StartCover`]). Its time counts on no test
     /// aid's clock (`crate::pause::PlayClock`) and not in `--run-seconds`: they count
     /// from when it comes down.
@@ -377,7 +396,7 @@ impl Loading {
     }
 
     /// A start's screen that is up, and settling or not, for the tests of who follows it.
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn starting_for_test(settling: bool) -> Loading {
         Loading { start: Some(StartHold { started: 0.0, ready: settling.then_some((0.0, 0)) }), ..default() }
     }
@@ -423,7 +442,7 @@ impl Plugin for LoadingPlugin {
                 hold_input.after(bevy::input::InputSystems).after(crate::pad::menu_keys).after(crate::test_aid::real_presses).before(bevy::ui::UiSystems::Focus),
             )
             .add_systems(Update, (send.in_set(PlaySet::Input), (sync_location_load_screens, begin_start, begin, hold, look::fit_tip, look::turn_emblem).chain().in_set(PlaySet::Sync)))
-            .add_systems(Last, finish);
+            .add_systems(Last, finish.in_set(LoadingFinish));
         crate::settings::add_setting(
             app,
             crate::settings::Setting {
@@ -439,6 +458,11 @@ impl Plugin for LoadingPlugin {
         );
     }
 }
+
+/// The system in `Last` that takes a finished screen down: what tells it of a wait in the same
+/// frame runs before it ([`Loading::rtgi_busy`]).
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub struct LoadingFinish;
 
 /// While a screen is up nobody's input gets through (module notes): the keys and mouse
 /// buttons are let go before any system or the interface reads them (the controller's
@@ -728,8 +752,17 @@ fn missing(loading: &Loading, phys: Option<&PhysState>, scripts: Option<&crate::
     if loading.lamp_shadows_busy {
         out.push("ALCS");
     }
+    if loading.rtgi_busy {
+        out.push(BOUNCE_LIGHT);
+    }
+    if loading.rtgi_drawing && !out.contains(&PIPELINES) {
+        out.push(PIPELINES);
+    }
     out
 }
+
+/// What [`missing`] names for the bounce light of the destination ([`Loading::rtgi_busy`]).
+pub const BOUNCE_LIGHT: &str = "the bounce light";
 
 /// What [`missing`] names for pipelines.
 const PIPELINES: &str = "pipelines";
@@ -758,18 +791,36 @@ fn cap_placing(since: &mut Option<f64>, capped: &mut bool, wait: &mut Vec<&'stat
     !std::mem::replace(capped, true)
 }
 
-/// Take pipelines off `wait` once they alone have held the screen for [`PIPELINE_CAP_SECS`].
-/// Returns whether that has just happened.
+/// Take pipelines off `wait` once they alone have held the screen for [`PIPELINE_CAP_SECS`]
+/// (the bounce light beside them does not count against them: it has its own limit). Returns
+/// whether that has just happened.
 fn cap_pipelines(since: &mut Option<f64>, capped: &mut bool, wait: &mut Vec<&'static str>, now: f64) -> bool {
-    if wait.as_slice() != [PIPELINES] {
+    // The bounce light alone, between its pipelines and its draw: the count is held ([`carry_pipelines`]).
+    if wait.as_slice() == [BOUNCE_LIGHT] {
+        return false;
+    }
+    if !wait.contains(&PIPELINES) || wait.iter().any(|w| *w != PIPELINES && *w != BOUNCE_LIGHT) {
         *since = None;
         return false;
     }
     if now - *since.get_or_insert(now) < PIPELINE_CAP_SECS {
         return false;
     }
-    wait.clear();
+    wait.retain(|w| *w != PIPELINES);
     !std::mem::replace(capped, true)
+}
+
+/// The pipelines' count across frames that wait for the bounce light alone (its solve, between the
+/// pipelines' compile and its draw, which waits as pipelines do): neither started again nor run on
+/// meanwhile, so the time already spent, a cap already passed too, stays spent.
+fn carry_pipelines(since: &mut Option<f64>, paused: &mut Option<f64>, wait: &[&'static str], now: f64) {
+    if since.is_none() {
+        *paused = None;
+    } else if wait == [BOUNCE_LIGHT] {
+        paused.get_or_insert(now);
+    } else if let (Some(p), Some(s)) = (paused.take(), since.as_mut()) {
+        *s += now - p;
+    }
 }
 
 /// [`missing`] with the residents' and the pipelines' caps applied.
@@ -780,6 +831,7 @@ fn waiting_for(loading: &mut Loading, phys: Option<&PhysState>, scripts: Option<
         let left = loading.start_actors.map_or(0, |a| a.left);
         warn!("loading screen: {left} residents in view still not drawn after {PLACE_CAP_SECS:.0} s; going on without them (drawn after the screen)");
     }
+    carry_pipelines(&mut loading.pipelines_since, &mut loading.pipelines_paused, &wait, now);
     if cap_pipelines(&mut loading.pipelines_since, &mut loading.pipelines_capped, &mut wait, now) {
         warn!("loading screen: pipelines not ready after {PIPELINE_CAP_SECS:.0} s; going on without them");
         loading.pipeline_cap_note = true;
@@ -854,6 +906,7 @@ fn finish(
     mut loading: ResMut<Loading>,
     phys: Option<Res<PhysState>>,
     mut scripts: Option<ResMut<crate::script::ScriptState>>,
+    paused: Option<Res<crate::pause::Paused>>,
     real: Res<Time<Real>>,
     mut clock: ResMut<Time<Virtual>>,
     mut next: ResMut<NextState<PlayState>>,
@@ -927,9 +980,27 @@ fn finish(
             }
         } else if held_for_clouds(clouds, hold.ready, now) {
             return;
+        } else if !paused.is_some_and(|p| p.0)
+            && phys.as_deref().is_some_and(|p| p.player.is_some())
+            && scripts.as_deref().is_some_and(crate::script::ScriptState::needs_settle_prewarm)
+            && waited < TIMEOUT_SECS
+        {
+            // [design: covered startup pre-tick] Let `script::run_scripts` finish its one-shot startup/load
+            // pre-tick under settle cover before dropping the loading screen. If
+            // paused, uncover so the player can dismiss the menu and scripts can resume.
+            return;
         }
         loading.start = None;
-        info!("loading screen down after {waited:.2} s (the start: cells, actors and scripts ready); the test aids and --run-seconds count from now");
+        let status = if scripts.as_deref().is_some_and(crate::script::ScriptState::startup_hooks_pending) {
+            "the start: startup script hooks deferred"
+        } else if loading.start_actors.is_some_and(|a| a.under_screen && a.left > 0) {
+            "the start: resident placement incomplete"
+        } else if wait.is_empty() {
+            "the start: cells, actors and scripts ready"
+        } else {
+            "the start: load timed out"
+        };
+        info!("loading screen down after {waited:.2} s ({status}); the test aids and --run-seconds count from now");
         if let Some(a) = loading.start_actors.take() {
             info!("{}", start_actors_line(&a, loading.placing_capped));
         }
@@ -949,7 +1020,7 @@ fn finish(
         info!("loading screen: the volumetric clouds were drawn behind it, every texel cast");
     }
     loading.last_phases = Some(phases);
-    (loading.pipelines_since, loading.pipelines_capped) = (None, false);
+    (loading.pipelines_since, loading.pipelines_capped, loading.pipelines_paused) = (None, false, None);
     (loading.placing_since, loading.placing_capped) = (None, false);
     if loading.click_to_exit {
         loading.waiting_click = true;
@@ -993,6 +1064,68 @@ mod tests {
         assert!(missing(&loading, None, None, true).contains(&"the Pip-Boy warm-up"));
         loading.pipboy_warming = false;
         assert!(missing(&loading, None, None, true).is_empty());
+    }
+
+    #[test]
+    fn a_screen_waits_for_the_bounce_light_of_its_destination() {
+        for start in [false, true] {
+            let mut loading = Loading { rtgi_busy: true, ..default() };
+            assert_eq!(missing(&loading, None, None, start), vec![BOUNCE_LIGHT]);
+            loading.rtgi_busy = false;
+            assert!(missing(&loading, None, None, start).is_empty());
+        }
+    }
+
+    /// A made bounce light waiting for its draw is a pipeline wait, under the pipelines' cap, which
+    /// the bounce light's own wait does not start again.
+    #[test]
+    fn the_bounce_lights_draw_waits_as_pipelines_do() {
+        let loading = Loading { rtgi_drawing: true, ..default() };
+        assert_eq!(missing(&loading, None, None, false), vec![PIPELINES]);
+        let loading = Loading { rtgi_drawing: true, pipelines_busy: true, ..default() };
+        assert_eq!(missing(&loading, None, None, false), vec![PIPELINES], "named once");
+        let (mut since, mut capped) = (None, false);
+        let mut wait = vec![PIPELINES, BOUNCE_LIGHT];
+        assert!(!cap_pipelines(&mut since, &mut capped, &mut wait, 1.0));
+        let mut wait = vec![PIPELINES];
+        assert!(!cap_pipelines(&mut since, &mut capped, &mut wait, 1.0 + PIPELINE_CAP_SECS - 0.1), "not started again");
+        assert!(cap_pipelines(&mut since, &mut capped, &mut wait, 1.0 + PIPELINE_CAP_SECS));
+        assert!(wait.is_empty());
+        let mut wait = vec![PIPELINES, BOUNCE_LIGHT];
+        let (mut since, mut capped) = (Some(0.0), false);
+        assert!(cap_pipelines(&mut since, &mut capped, &mut wait, PIPELINE_CAP_SECS));
+        assert_eq!(wait, [BOUNCE_LIGHT], "the bounce light keeps its own limit");
+        let mut wait = vec![PIPELINES, "cells to draw"];
+        assert!(!cap_pipelines(&mut since, &mut capped, &mut wait, 99.0) && since.is_none(), "other waits start it again");
+    }
+
+    /// Pipelines compiled while the bounce light is still being solved, then its draw: the frames
+    /// between hold the count, which goes on from where it was, an exhausted cap staying so.
+    #[test]
+    fn the_pipelines_count_holds_across_the_bounce_lights_solve() {
+        let frame = |since: &mut Option<f64>, capped: &mut bool, paused: &mut Option<f64>, waits: &[&'static str], now: f64| {
+            let mut wait = waits.to_vec();
+            carry_pipelines(since, paused, &wait, now);
+            let noted = cap_pipelines(since, capped, &mut wait, now);
+            (noted, wait)
+        };
+        let (mut since, mut capped, mut paused) = (None, false, None);
+        assert_eq!(frame(&mut since, &mut capped, &mut paused, &[PIPELINES, BOUNCE_LIGHT], 0.0), (false, vec![PIPELINES, BOUNCE_LIGHT]));
+        assert_eq!(frame(&mut since, &mut capped, &mut paused, &[BOUNCE_LIGHT], 5.0), (false, vec![BOUNCE_LIGHT]), "the middle frame");
+        assert_eq!((since, paused), (Some(0.0), Some(5.0)), "held, not started again");
+        assert_eq!(frame(&mut since, &mut capped, &mut paused, &[BOUNCE_LIGHT], 5.9), (false, vec![BOUNCE_LIGHT]));
+        assert_eq!(frame(&mut since, &mut capped, &mut paused, &[PIPELINES], 6.0), (false, vec![PIPELINES]), "the draw: 5 s spent, 10 left");
+        assert_eq!(frame(&mut since, &mut capped, &mut paused, &[PIPELINES], 15.9), (false, vec![PIPELINES]));
+        assert_eq!(frame(&mut since, &mut capped, &mut paused, &[PIPELINES], 16.0), (true, vec![]), "the cap: 15 s of pipelines in all");
+        // A cap already passed before the middle frame stays passed after it.
+        let (mut since, mut capped, mut paused) = (None, false, None);
+        frame(&mut since, &mut capped, &mut paused, &[PIPELINES, BOUNCE_LIGHT], 0.0);
+        assert_eq!(frame(&mut since, &mut capped, &mut paused, &[PIPELINES, BOUNCE_LIGHT], PIPELINE_CAP_SECS), (true, vec![BOUNCE_LIGHT]));
+        assert_eq!(frame(&mut since, &mut capped, &mut paused, &[BOUNCE_LIGHT], 16.0), (false, vec![BOUNCE_LIGHT]));
+        assert_eq!(frame(&mut since, &mut capped, &mut paused, &[PIPELINES], 17.0), (false, vec![]), "let go at once, not noted twice");
+        // Another wait starts it again, as before.
+        assert!(!frame(&mut since, &mut capped, &mut paused, &["cells to draw", BOUNCE_LIGHT], 18.0).0);
+        assert_eq!((since, paused), (None, None));
     }
 
     #[test]
@@ -1119,6 +1252,20 @@ mod tests {
         let mut wait = vec![PIPELINES];
         assert!(!cap_pipelines(&mut since, &mut capped, &mut wait, 30.0), "not noted twice");
         assert!(wait.is_empty(), "still let go");
+    }
+
+    #[test]
+    fn progress_restarts_the_pipeline_cap() {
+        let mut loading = Loading::default();
+        let mut wait = vec![PIPELINES];
+        assert!(!cap_pipelines(&mut loading.pipelines_since, &mut loading.pipelines_capped, &mut wait, 0.0));
+        loading.pipelines_progressed();
+        let mut wait = vec![PIPELINES];
+        assert!(!cap_pipelines(&mut loading.pipelines_since, &mut loading.pipelines_capped, &mut wait, PIPELINE_CAP_SECS));
+        assert_eq!(wait, [PIPELINES], "still held: the clock started again at the progress");
+        let mut wait = vec![PIPELINES];
+        assert!(cap_pipelines(&mut loading.pipelines_since, &mut loading.pipelines_capped, &mut wait, 2.0 * PIPELINE_CAP_SECS));
+        assert!(wait.is_empty(), "let go after a whole cap without progress");
     }
 
     #[test]
@@ -1310,6 +1457,78 @@ mod tests {
         assert!(!app.world().contains_resource::<StartCover>());
     }
 
+    fn capture_logs() -> (bevy::log::tracing::subscriber::DefaultGuard, std::sync::Arc<std::sync::Mutex<Vec<u8>>>) {
+        use bevy::log::{tracing, tracing_subscriber};
+        use std::io::{self, Write};
+        use std::sync::{Arc, Mutex};
+
+        struct LogWriter(Arc<Mutex<Vec<u8>>>);
+        impl Write for LogWriter {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().write(bytes)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer({
+                let output = Arc::clone(&output);
+                move || LogWriter(Arc::clone(&output))
+            })
+            .finish();
+        (tracing::subscriber::set_default(subscriber), output)
+    }
+
+    #[test]
+    fn a_paused_start_uncovering_does_not_wait_for_runnable_startup_hooks() {
+        use bevy::ecs::system::RunSystemOnce;
+
+        let (_subscriber, output) = capture_logs();
+        let ready_cover = || {
+            let mut loading = Loading::starting_for_test(true);
+            loading.start.as_mut().unwrap().ready = Some((0.0, SETTLE_FRAMES));
+            loading
+        };
+        let mut world = World::new();
+        world.insert_resource(ready_cover());
+        let mut real = Time::<Real>::default();
+        real.advance_by(std::time::Duration::from_secs_f64(SETTLE_SECS * 2.0));
+        world.insert_resource(real);
+        world.init_resource::<Time<Virtual>>();
+        world.init_resource::<NextState<PlayState>>();
+        let mut phys = PhysState::default();
+        let feet = [0.0; 3];
+        phys.cells.insert(phys.cell_at(feet), Default::default());
+        phys.player = Some(phys.world.add_character(0, fnv_phys::CharacterParams::default(), feet));
+        assert!(phys.loading_done());
+        world.insert_resource(phys);
+        world.insert_resource(crate::script::ScriptState::over_no_plugins());
+        world.insert_resource(crate::pause::Paused(false));
+
+        world.run_system_once(finish).unwrap();
+        assert!(world.resource::<Loading>().starting(), "runnable hooks hold an unpaused cover");
+        world.resource_mut::<crate::pause::Paused>().0 = true;
+        world.run_system_once(finish).unwrap();
+        assert!(!world.resource::<Loading>().starting(), "the pause must be visible to the player");
+        assert!(world.resource::<crate::script::ScriptState>().startup_hooks_pending());
+        let deferred = String::from_utf8(std::mem::take(&mut *output.lock().unwrap())).unwrap();
+        assert!(deferred.contains("the start: startup script hooks deferred"), "{deferred}");
+        assert!(!deferred.contains("the start: cells, actors and scripts ready"), "{deferred}");
+
+        world.resource_mut::<crate::pause::Paused>().0 = false;
+        world.resource_mut::<crate::script::ScriptState>().settle_startup_for_test();
+        world.insert_resource(ready_cover());
+        world.run_system_once(finish).unwrap();
+        let complete = String::from_utf8(std::mem::take(&mut *output.lock().unwrap())).unwrap();
+        assert!(complete.contains("the start: cells, actors and scripts ready"), "{complete}");
+        assert!(!complete.contains("the start: startup script hooks deferred"), "{complete}");
+    }
+
     #[test]
     fn the_aids_clock_stands_still_under_the_start_screen() {
         let mut app = app();
@@ -1364,13 +1583,22 @@ mod tests {
     /// for, so the start comes down as it did before they were drawn under it.
     #[test]
     fn with_the_aid_off_the_start_does_not_wait_for_its_residents() {
+        use bevy::ecs::schedule::SingleThreadedExecutor;
+
+        let (_subscriber, output) = capture_logs();
         let mut app = app();
+        // The subscriber is local to the test thread.
+        app.edit_schedule(Last, |schedule| {
+            schedule.set_executor(SingleThreadedExecutor::new());
+        });
         app.insert_resource(StartCover);
         app.update();
         app.world_mut().resource_mut::<Loading>().start_actors = Some(StartActors { placed: 0, left: 16, under_screen: false, drawing: false });
         assert!(missing(app.world().resource::<Loading>(), None, None, true).is_empty());
         until_down(&mut app);
         assert_eq!(*app.world().resource::<State<PlayState>>().get(), PlayState::Playing);
+        let log = String::from_utf8(std::mem::take(&mut *output.lock().unwrap())).unwrap();
+        assert!(log.contains("the start: cells, actors and scripts ready"), "{log}");
         assert_eq!(start_actors_line(&StartActors { placed: 0, left: 16, under_screen: false, drawing: false }, false), "loading screen: start residents: 0 drawn under the screen, 16 in view left for after it (test aid NVF_START_ACTORS_UNDER_SCREEN=0: all drawn after it)");
         assert_eq!(start_actors_line(&StartActors { placed: 16, left: 0, under_screen: true, drawing: true }, false), "loading screen: start residents: 16 drawn under the screen, 0 in view left for after it");
     }
@@ -1431,7 +1659,14 @@ mod tests {
     /// under it.
     #[test]
     fn a_start_whose_residents_are_never_placed_comes_down_at_the_cap() {
+        use bevy::ecs::schedule::SingleThreadedExecutor;
+
+        let (_subscriber, output) = capture_logs();
         let mut app = app();
+        // The subscriber is local to the test thread.
+        app.edit_schedule(Last, |schedule| {
+            schedule.set_executor(SingleThreadedExecutor::new());
+        });
         app.insert_resource(StartCover);
         app.update();
         app.world_mut().resource_mut::<Loading>().start_actors = Some(StartActors { placed: 1, left: 4, under_screen: true, drawing: true });
@@ -1454,7 +1689,10 @@ mod tests {
         let p = l.last_phases.as_ref().expect("phases");
         let placing = p.until.iter().find(|(w, _)| *w == ACTORS_TO_PLACE).map(|(_, t)| *t).expect("named in the phases");
         assert!(p.total - placing >= SETTLE_SECS, "{p:?}");
-        assert_eq!(start_actors_line(&StartActors { placed: 1, left: 4, under_screen: true, drawing: false }, true), "loading screen: start residents: 1 drawn under the screen, 4 in view left for after it (the screen stopped waiting for them after its cap)");
+        let log = String::from_utf8(std::mem::take(&mut *output.lock().unwrap())).unwrap();
+        assert!(!log.contains("the start: cells, actors and scripts ready"), "{log}");
+        assert!(log.contains("the start: resident placement incomplete"), "{log}");
+        assert!(log.contains("4 in view left for after it (the screen stopped waiting for them after its cap)"), "{log}");
     }
 
     #[test]

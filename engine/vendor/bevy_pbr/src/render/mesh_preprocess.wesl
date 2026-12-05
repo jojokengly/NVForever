@@ -24,10 +24,7 @@ import package::render::mesh_types::{
 import package::render::mesh_view_bindings::view;
 import package::render::occlusion_culling;
 import package::prepass::bindings::previous_view_uniforms;
-import package::render::view_transformations::{
-    position_world_to_ndc, position_world_to_view, ndc_to_uv, view_z_to_depth_ndc,
-    position_world_to_prev_ndc, position_world_to_prev_view, prev_view_z_to_depth_ndc
-};
+import package::render::view_transformations::ndc_to_uv;
 import bevy_render::maths;
 import bevy_render::view::View;
 
@@ -264,90 +261,98 @@ fn main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
     let aabb_center = mesh_culling_data[input_index].aabb_center.xyz;
     let aabb_half_extents = mesh_culling_data[input_index].aabb_half_extents.xyz;
 
-    // Initialize the AABB and the maximum depth.
+    // Initialize the AABB and the maximum NDC depth.
+    // Direct clip-space projection with a conservative reverse-Z upper bound handles both
+    // standard perspective cameras and oblique near clip planes such as planar water reflections.
     let infinity = bitcast<f32>(0x7f800000u);
     let neg_infinity = bitcast<f32>(0xff800000u);
     var aabb = vec4(infinity, infinity, neg_infinity, neg_infinity);
-    var max_depth_view = neg_infinity;
+    var max_depth_ndc = neg_infinity;
+    var crosses_near = false;
 
     // Build up the AABB by taking each corner of this mesh's OBB, transforming
-    // it, and updating the AABB and depth accordingly.
+    // it directly into clip space, and updating the AABB and NDC depth accordingly.
     for (var i = 0u; i < 8u; i += 1u) {
         let local_pos = aabb_center + select(
             vec3(-1.0),
             vec3(1.0),
-            vec3((i & 1) != 0, (i & 2) != 0, (i & 4) != 0)
+            vec3((i & 1u) != 0u, (i & 2u) != 0u, (i & 4u) != 0u)
         ) * aabb_half_extents;
 
         // If we're in the early phase, we're testing against the last frame's
         // depth buffer, so we need to use the previous frame's transform.
         @if(EARLY_PHASE)
-        let prev_world_pos = (previous_world_from_local * vec4(local_pos, 1.0)).xyz;
+        let world_pos = (previous_world_from_local * vec4(local_pos, 1.0)).xyz;
         @if(EARLY_PHASE)
-        let view_pos = position_world_to_prev_view(prev_world_pos);
-        @if(EARLY_PHASE)
-        let ndc_pos = position_world_to_prev_ndc(prev_world_pos);
+        let clip_pos = previous_view_uniforms.clip_from_world * vec4(world_pos, 1.0);
         // Otherwise, if this is the late phase, we use the current frame's
         // transform.
         @if(!EARLY_PHASE)
         let world_pos = (world_from_local * vec4(local_pos, 1.0)).xyz;
         @if(!EARLY_PHASE)
-        let view_pos = position_world_to_view(world_pos);
-        @if(!EARLY_PHASE)
-        let ndc_pos = position_world_to_ndc(world_pos);
+        let clip_pos = view.clip_from_world * vec4(world_pos, 1.0);
 
-        let uv_pos = ndc_to_uv(ndc_pos.xy);
+        // If any corner lies behind the eye (w <= 0) or on/behind the (possibly oblique)
+        // near clip plane (reverse-Z: z >= w), treat the OBB as touching the near plane
+        // (`max_depth_ndc = 1.0`) so it is never falsely occlusion-culled.
+        if (clip_pos.w <= 0.0 || clip_pos.z >= clip_pos.w) {
+            crosses_near = true;
+        } else {
+            let ndc_xy = clip_pos.xy / clip_pos.w;
+            let ndc_z = clip_pos.z / clip_pos.w;
+            let uv_pos = saturate(ndc_to_uv(ndc_xy));
 
-        // Update the AABB and maximum view-space depth.
-        aabb = vec4(min(aabb.xy, uv_pos), max(aabb.zw, uv_pos));
-        max_depth_view = max(max_depth_view, view_pos.z);
+            // Update the AABB and maximum NDC depth.
+            aabb = vec4(min(aabb.xy, uv_pos), max(aabb.zw, uv_pos));
+            max_depth_ndc = max(max_depth_ndc, ndc_z);
+        }
     }
 
-    // Clip to the near plane to avoid the NDC depth becoming negative.
-    @if(EARLY_PHASE)
-    max_depth_view = min(-previous_view_uniforms.clip_from_view[3][2], max_depth_view);
-    @else   // EARLY_PHASE
-    max_depth_view = min(-view.clip_from_view[3][2], max_depth_view);
-
     // Figure out the depth of the occluder, and compare it to our own depth.
-
-    let aabb_pixel_size = occlusion_culling::get_aabb_size_in_pixels(aabb, depth_pyramid);
-    let occluder_depth_ndc =
-        occlusion_culling::get_occluder_depth(aabb, aabb_pixel_size, depth_pyramid);
-
-    @if(EARLY_PHASE)
-    let max_depth_ndc = prev_view_z_to_depth_ndc(max_depth_view);
-    @else   // EARLY_PHASE
-    let max_depth_ndc = view_z_to_depth_ndc(max_depth_view);
-
-    // Are we culled out?
-    // NVForever: meshes that opt out of frustum culling opt out of occlusion culling too
-    // (first-person shapes write a squeezed depth that their boxes do not describe).
-    if (max_depth_ndc < occluder_depth_ndc
-            && (current_input[input_index].flags & MESH_FLAGS_NO_FRUSTUM_CULLING_BIT) == 0u) {
-@if(EARLY_PHASE) {
-        // If this is the early phase, we need to make a note of this mesh so
-        // that we examine it again in the late phase, so that we handle the
-        // case in which a mesh that was invisible last frame became visible in
-        // this frame.
-        let output_work_item_index = atomicAdd(&late_preprocess_work_item_indirect_parameters[
-            immediates.late_preprocess_work_item_indirect_offset].work_item_count, 1u);
-        if (output_work_item_index % 64u == 0u) {
-            // Our workgroup size is 64, and the indirect parameters for the
-            // late mesh preprocessing phase are counted in workgroups, so if
-            // we're the first thread in this workgroup, bump the workgroup
-            // count.
-            atomicAdd(&late_preprocess_work_item_indirect_parameters[
-                immediates.late_preprocess_work_item_indirect_offset].dispatch_x, 1u);
+    // An OBB crossing the near plane has `max_depth_ndc = 1.0` and cannot be occluded
+    // in reverse-Z, so skip the depth pyramid lookup and cull test.
+    if (!crosses_near) {
+        // [design] Allow 2.5 ULP for WGSL f32 division and another 0.5 ULP for
+        // the rounded reference depth. Below a power of two the spacing can be
+        // half as large, so use six adjacent f32 steps toward the near plane.
+        if (max_depth_ndc >= 0.0) {
+            let z_bits = select(0u, bitcast<u32>(max_depth_ndc), max_depth_ndc > 0.0);
+            max_depth_ndc = min(bitcast<f32>(z_bits + 6u), 1.0);
         }
 
-        // Enqueue a work item for the late prepass phase.
-        late_preprocess_work_items[output_work_item_index].input_index = input_index;
-        late_preprocess_work_items[output_work_item_index].output_or_indirect_parameters_index =
-            indirect_parameters_index;
+        let aabb_pixel_size = occlusion_culling::get_aabb_size_in_pixels(aabb, depth_pyramid);
+        let occluder_depth_ndc =
+            occlusion_culling::get_occluder_depth(aabb, aabb_pixel_size, depth_pyramid);
+
+        // Are we culled out?
+        // NVForever: meshes that opt out of frustum culling opt out of occlusion culling too
+        // (first-person shapes write a squeezed depth that their boxes do not describe).
+        if (max_depth_ndc < occluder_depth_ndc
+                && (current_input[input_index].flags & MESH_FLAGS_NO_FRUSTUM_CULLING_BIT) == 0u) {
+@if(EARLY_PHASE) {
+            // If this is the early phase, we need to make a note of this mesh so
+            // that we examine it again in the late phase, so that we handle the
+            // case in which a mesh that was invisible last frame became visible in
+            // this frame.
+            let output_work_item_index = atomicAdd(&late_preprocess_work_item_indirect_parameters[
+                immediates.late_preprocess_work_item_indirect_offset].work_item_count, 1u);
+            if (output_work_item_index % 64u == 0u) {
+                // Our workgroup size is 64, and the indirect parameters for the
+                // late mesh preprocessing phase are counted in workgroups, so if
+                // we're the first thread in this workgroup, bump the workgroup
+                // count.
+                atomicAdd(&late_preprocess_work_item_indirect_parameters[
+                    immediates.late_preprocess_work_item_indirect_offset].dispatch_x, 1u);
+            }
+
+            // Enqueue a work item for the late prepass phase.
+            late_preprocess_work_items[output_work_item_index].input_index = input_index;
+            late_preprocess_work_items[output_work_item_index].output_or_indirect_parameters_index =
+                indirect_parameters_index;
 }
-        // This mesh is culled. Skip it.
-        return;
+            // This mesh is culled. Skip it.
+            return;
+        }
     }
 }
 

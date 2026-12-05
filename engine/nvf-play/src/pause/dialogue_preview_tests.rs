@@ -99,7 +99,7 @@ fn selected_appearance_note_and_real_unavailable_reason_keep_the_visible_uncut_w
         let looks=ListLooks{labels:names.clone(),reasons:names.iter().map(|name|settings.choice_unavailable(app.world(),row,name)).collect(),chosen:(chosen.clone(),settings.choice_unavailable(app.world(),row,&chosen))};
         let mut entries:Vec<_>=(0..settings.list().len()).filter(|i|*i!=row).map(|i|ViewEntry::Row(RowId::Setting(i))).collect();entries.push(ViewEntry::Row(RowId::Setting(row)));
         assert_eq!(entries.len(),12);
-        let d=Drawn{page:Page::Settings{selected:Some(RowId::Setting(row))},entries,lines:12,lists:vec![(row,names,chosen)],looks:vec![(row,looks)],dropdown:required_reason.then_some(Dropdown{row,at:0,first:0}),..default()};
+        let d=Drawn{page:Page::Settings{selected:Some(RowId::Setting(row))},entries,lines:12,settings:SettingsInputs{lists:vec![(row,names,chosen)],looks:vec![(row,looks)],..default()},dropdown:required_reason.then_some(Dropdown{row,at:0,first:0}),..default()};
         let note_top=OPTIONS_TOP+12.*OPTION_ROW+NOTE_GAP;
         assert!(note_bottom()-note_top>=crate::dialogue_touch::appearance::MIN_PREVIEW_UNITS);
         assert_eq!(note_fit(font.lines(word,Some(full)).len(),note_top),1);

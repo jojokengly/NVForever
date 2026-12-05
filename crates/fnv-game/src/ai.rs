@@ -17,7 +17,53 @@ use crate::game::Game;
 use crate::package::{flags, Clock, Day, PackageCheck, PackageDef, TargetKind};
 use crate::trace::EventKind;
 use fnv_sim::FormId;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+/// Authored actor rows by loaded cell, the ordered live-cell base, and the
+/// last union with the ordered package admissions.
+pub(crate) struct AuthoredPackageActors<'a> {
+    placed: &'a fnv_sim::RefTable,
+    world_id: u64,
+    loaded_revision: Option<u64>,
+    by_cell: BTreeMap<FormId, Vec<PackageActor>>,
+    actors: BTreeMap<FormId, Option<u32>>,
+    base_revision: Option<PackageBaseRevision>,
+    base: Vec<PackageActor>,
+    package_revision: Option<u64>,
+    authored_packaged: Vec<PackageActor>,
+    #[cfg(test)]
+    authored_package_scans: usize,
+    admitted: Arc<Vec<PackageActor>>,
+    #[cfg(test)]
+    test_snapshot: Option<(Arc<Vec<PackageActor>>, Arc<BTreeSet<FormId>>)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PackageBaseRevision {
+    loaded: u64,
+    moved: u64,
+    refs: u64,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PackageActor {
+    pub(crate) reference: FormId,
+    slot: Option<u32>,
+}
+
+#[cfg(test)]
+impl PackageActor {
+    pub(crate) fn slot(self) -> Option<u32> {
+        self.slot
+    }
+}
+
+impl PackageActor {
+    pub(crate) fn present(self, world: &fnv_sim::World<'_>) -> bool {
+        self.slot.map_or_else(|| world.present(self.reference), |slot| world.present_with_slot(self.reference, slot))
+    }
+}
 
 /// A script's write that moves GameHour by more than this many game hours on the clock
 /// face ([`clock_face_hours`]) is a jump of the clock: the engine has every actor choose
@@ -586,7 +632,7 @@ impl<'a> Game<'a> {
             }
             if self.evaluate_package(a).is_none() {
                 // Nothing else is valid: the ended package goes on (no begin script).
-                self.extra.entry(a).or_default().current_package = p;
+                self.extra.set_current_package(a, p);
                 self.emit(EventKind::PackageChosen { actor: a, package: p });
             }
         }
@@ -625,11 +671,8 @@ impl<'a> Game<'a> {
     /// Put an actor somewhere without a trace event: the layer that moves actors calls
     /// this as they walk (a script's MoveTo is traced; a step is not).
     pub fn set_actor_place(&mut self, actor: FormId, cell: Option<FormId>, pos: [f32; 3], heading: f32) -> Result<(), String> {
-        let s = self.world.get(actor).map_err(|e| e.to_string())?;
-        s.cell = cell;
-        s.pos = pos;
-        s.rot[2] = heading;
-        if self.ref_script(actor).is_some() {
+        self.world.set_actor_pose(actor, cell, pos, heading).map_err(|e| e.to_string())?;
+        if !self.moved.contains(&actor) && self.ref_script(actor).is_some() {
             self.moved.insert(actor);
         }
         Ok(())
@@ -667,8 +710,7 @@ impl<'a> Game<'a> {
     /// actor list) that are still in the world: they take part in the AI, detection and
     /// combat as placed actors do.
     pub fn created_actors(&self) -> Vec<FormId> {
-        let forms = self.world.forms;
-        self.world.created().filter(|(_, s)| !s.deleted() && is_actor_base(forms, s.base)).map(|(id, _)| id).collect()
+        self.world.actor_created().iter().copied().collect()
     }
 
     /// Placed actors whose packages the periodic choice covers: those in loaded cells
@@ -676,18 +718,137 @@ impl<'a> Game<'a> {
     /// actors it has started; observed: actors in unloaded interiors changed package at
     /// their schedule, together, ai-observer.md §7].
     pub(crate) fn package_actors(&self) -> BTreeSet<FormId> {
-        let placed = self.world.placed;
-        let is_actor = |r: &FormId| placed.get(*r).is_some_and(|p| matches!(&p.sig, b"ACHR" | b"ACRE"));
-        let mut out: BTreeSet<FormId> = BTreeSet::new();
-        for c in &self.loaded_cells {
-            out.extend(placed.by_cell.get(c).into_iter().flatten().filter(|r| is_actor(r)));
+        self.package_admission().iter().map(|a| a.reference).collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn package_actor_snapshot(&self) -> Arc<BTreeSet<FormId>> {
+        let admitted = self.package_admission();
+        let mut guard = self.authored_package_actors.lock().unwrap_or_else(|e| e.into_inner());
+        let cache = guard.as_mut().expect("authored package cache initialized");
+        if let Some((previous, actors)) = &cache.test_snapshot {
+            if Arc::ptr_eq(previous, &admitted) {
+                return Arc::clone(actors);
+            }
         }
-        out.extend(self.moved.iter().filter(|r| is_actor(r)));
-        // Actors scripts created (PlaceAtMe) choose packages as placed ones do.
-        out.extend(self.created_actors());
-        out.retain(|r| self.cell_of(*r).is_some_and(|c| self.loaded_cells.contains(&c)));
-        out.extend(self.extra.iter().filter(|(r, e)| e.current_package.is_some() && is_actor(r)).map(|(r, _)| *r));
-        out
+        let actors = Arc::new(admitted.iter().map(|a| a.reference).collect());
+        cache.test_snapshot = Some((admitted, Arc::clone(&actors)));
+        actors
+    }
+
+    #[cfg(test)]
+    pub(crate) fn authored_package_scans(&self) -> usize {
+        self.authored_package_actors.lock().unwrap().as_ref().unwrap().authored_package_scans
+    }
+
+    pub(crate) fn package_admission(&self) -> Arc<Vec<PackageActor>> {
+        let placed = self.world.placed;
+        let authored = |reference| {
+            let (slot, row) = placed.get_with_slot(reference)?;
+            matches!(&row.sig, b"ACHR" | b"ACRE").then_some(PackageActor {
+                reference,
+                slot: Some(slot),
+            })
+        };
+        let mut guard = self.authored_package_actors.lock().unwrap_or_else(|e| e.into_inner());
+        let world_id = self.world.instance_id();
+        if guard.as_ref().is_none_or(|c| c.world_id != world_id || !std::ptr::eq(c.placed, placed)) {
+            *guard = Some(AuthoredPackageActors {
+                placed,
+                world_id,
+                loaded_revision: None,
+                by_cell: BTreeMap::new(),
+                actors: BTreeMap::new(),
+                base_revision: None,
+                base: Vec::new(),
+                package_revision: None,
+                authored_packaged: Vec::new(),
+                #[cfg(test)]
+                authored_package_scans: 0,
+                admitted: Arc::default(),
+                #[cfg(test)]
+                test_snapshot: None,
+            });
+        }
+        let cached = guard.as_mut().expect("authored package cache initialized");
+        let loaded = self.loaded_cells.revision();
+        let base_revision = PackageBaseRevision {
+            loaded,
+            moved: self.moved.revision(),
+            refs: self.world.ref_membership_revision(),
+        };
+        let package_revision = self.extra.package_membership_revision();
+        let base_changed = cached.base_revision != Some(base_revision);
+        if !base_changed && package_revision.is_some() && cached.package_revision == package_revision {
+            return Arc::clone(&cached.admitted);
+        }
+        if cached.loaded_revision != Some(loaded) {
+            cached.by_cell.retain(|c, _| self.loaded_cells.contains(c));
+            for &cell in &self.loaded_cells {
+                cached.by_cell.entry(cell).or_insert_with(|| {
+                    placed.by_cell.get(&cell).into_iter().flatten().copied().filter_map(&authored).collect()
+                });
+            }
+            cached.actors = cached.by_cell.values().flatten().map(|a| (a.reference, a.slot)).collect();
+            cached.loaded_revision = Some(loaded);
+        }
+        if base_changed {
+            let created = self.world.actor_created();
+            let mut created = created.iter().copied().peekable();
+            let mut loaded = cached.actors.iter().map(|(&reference, &slot)| PackageActor { reference, slot }).peekable();
+            let mut moved = self.moved.iter().copied().peekable();
+            cached.base.clear();
+            while let Some(reference) = loaded.peek().map(|a| a.reference)
+                .into_iter().chain(moved.peek().copied()).chain(created.peek().copied()).min()
+            {
+                let loaded_actor = loaded.next_if(|a| a.reference == reference);
+                let moved_actor = moved.next_if_eq(&reference);
+                // A created reference wins even when it has no authored slot.
+                let actor = if created.next_if_eq(&reference).is_some() {
+                    Some(PackageActor { reference, slot: None })
+                } else {
+                    loaded_actor.or_else(|| moved_actor.and_then(&authored))
+                };
+                if let Some(actor) = actor {
+                    if self.cell_of(reference).is_some_and(|c| self.loaded_cells.contains(&c)) {
+                        cached.base.push(actor);
+                    }
+                }
+            }
+            cached.base_revision = Some(base_revision);
+        }
+
+        if package_revision.is_none() || cached.package_revision != package_revision {
+            #[cfg(test)]
+            {
+                cached.authored_package_scans += 1;
+            }
+            cached.authored_packaged.clear();
+            cached.authored_packaged.extend(self.extra.packaged_actors().filter_map(|(reference, _)| authored(reference)));
+        }
+
+        // Freeze admission before callbacks run. Package changes in a callback are
+        // visible to the next scan, but the presence of each admitted actor is read
+        // immediately before that actor's turn.
+        let out = Arc::get_mut(&mut cached.admitted);
+        let mut replacement = Vec::new();
+        let reused = out.is_some();
+        let out = out.unwrap_or(&mut replacement);
+        out.clear();
+        let mut base = cached.base.iter().copied().peekable();
+        for &actor in &cached.authored_packaged {
+            while base.peek().is_some_and(|a| a.reference < actor.reference) {
+                out.extend(base.next());
+            }
+            // The live-cell base wins on overlap, including its slot hint.
+            out.push(base.next_if(|a| a.reference == actor.reference).unwrap_or(actor));
+        }
+        out.extend(base);
+        if !reused {
+            cached.admitted = Arc::new(replacement);
+        }
+        cached.package_revision = package_revision;
+        Arc::clone(&cached.admitted)
     }
 
     /// Every actor the periodic choice covers chooses now, as at its turn
@@ -698,12 +859,17 @@ impl<'a> Game<'a> {
     /// actors do while the player waits is not described by any source read;
     /// docs/spec-notes/wait-menu.md §7.]
     pub fn choose_packages_now(&mut self) {
+        self.extra.refresh_index();
         if !self.runs_packages() {
             return;
         }
         self.end_timed_packages();
-        for a in self.package_actors() {
-            if self.present(a) && !self.extra.get(&a).is_some_and(|e| e.dead) && !self.ai_off(a) {
+        for actor in self.package_admission().iter().copied() {
+            let a = actor.reference;
+            if actor.present(&self.world)
+                && !self.toggles.actors_ai_off
+                && !self.extra.get(&a).is_some_and(|e| e.dead || e.ai_off)
+            {
                 self.update_package(a);
             }
         }
@@ -714,6 +880,7 @@ impl<'a> Game<'a> {
     /// in the same frame: each has a fixed phase within the interval, from its FormID
     /// [our choice; observed: switch delays after a boundary are spread, not equal].
     pub(crate) fn tick_packages(&mut self) {
+        self.extra.refresh_index();
         let Some(interval) = self.cfg.package_interval.filter(|i| *i > 0.0) else { return };
         self.end_timed_packages();
         if self.time < self.package_scan_due {
@@ -721,15 +888,20 @@ impl<'a> Game<'a> {
         }
         let now = self.time;
         let mut next = now + interval;
-        for a in self.package_actors() {
-            if !self.present(a) || self.extra.get(&a).is_some_and(|e| e.dead) || self.ai_off(a) {
+        for actor in self.package_admission().iter().copied() {
+            let a = actor.reference;
+            if !actor.present(&self.world)
+                || self.toggles.actors_ai_off
+                || self.extra.get(&a).is_some_and(|e| e.dead || e.ai_off)
+            {
                 continue;
             }
             // An actor walking into a loaded cell for the first time dresses as one loaded
             // there (`Game::outfit_loaded_actors`).
             let _ = self.world.outfit(a);
             self.maybe_apply_npc_weapon_mods(a);
-            let due = match self.extra.get(&a).and_then(|e| e.package_due) {
+            let stored_due = self.extra.get(&a).and_then(|e| e.package_due);
+            let due = match stored_due {
                 Some(d) => d,
                 None => {
                     // First sight: choose now, then keep to the actor's phase.
@@ -738,7 +910,8 @@ impl<'a> Game<'a> {
                     now + interval * phase
                 }
             };
-            let due = if now >= due {
+            let elapsed = now >= due;
+            let due = if elapsed {
                 self.update_package(a);
                 // Doors kept locked or unlocked while the package runs.
                 if let Some(p) = self.extra.get(&a).and_then(|e| e.current_package) {
@@ -748,7 +921,9 @@ impl<'a> Game<'a> {
             } else {
                 due
             };
-            self.extra.entry(a).or_default().package_due = Some(due);
+            if elapsed || stored_due.is_none() {
+                self.extra.set_package_due(a, Some(due));
+            }
             next = next.min(due);
         }
         self.package_scan_due = next.max(now + SCAN_STEP);

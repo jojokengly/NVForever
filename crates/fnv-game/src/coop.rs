@@ -339,12 +339,19 @@ pub const HOST_STAGES_DONE: usize = 32;
 /// [design].
 ///
 /// - **What it holds.** Each quest the host's game has a state for (its stage, the
-///   highest [`HOST_STAGES_DONE`] stages done, running, ended), and every variable of the
-///   quests' scripts, as the host's game has them now ([`Game::story_view`]). nvforever's
+///   highest [`HOST_STAGES_DONE`] stages done, running, ended), every variable of the
+///   quests' scripts, the variables of placed references that some script reads by name
+///   (`SomeREF.var`) and the deaths of the actor bases scripts ask GetDeadCount of
+///   ([`StoryReads`]), as the host's game has them now ([`Game::story_view`]). nvforever's
 ///   `coop` sends them; a guest's game keeps the newest of each here.
 /// - **Who reads it.** A script on a placed reference (a door, an activator, a trigger:
-///   [`InstKey::Ref`]): `Quest.var`, GetStage, GetStageDone, GetQuestRunning and
-///   GetQuestCompleted give the host's when it sent that quest [design]. The world's
+///   [`InstKey::Ref`]): `Quest.var`, `OtherREF.var` (another reference's variable, not its
+///   own), GetStage, GetStageDone, GetQuestRunning, GetQuestCompleted and GetDeadCount give
+///   the host's when it sent that one [design]. The Silver Rush's door asks whether Simon
+///   searched the player (`VFSSimonREF.simonsearched`), whether he is dead and the quest's
+///   stage before it opens; the guest's own Simon had searched nobody, so the door started
+///   his search conversation on the guest where the host's world was past it (#5178
+///   [observed: co-op pilot, birds-of-a-feather]). The world's
 ///   references are the host's world's; a quest's own script (a mod's settings, the
 ///   guest's own story), a result script and a condition read the guest's own game, so
 ///   a guest's mod settings kept in quest variables stay its own [design].
@@ -353,8 +360,73 @@ pub const HOST_STAGES_DONE: usize = 32;
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct HostStory {
     pub quests: BTreeMap<FormId, HostQuestState>,
-    /// Quest script variables: (quest, variable index) to value.
+    /// Script variables: (quest or placed reference, variable index) to value.
     pub vars: BTreeMap<(FormId, u16), fnv_script::vm::Value>,
+    /// GetDeadCount: deaths by actor base.
+    pub dead: BTreeMap<FormId, u32>,
+}
+
+/// GetDeadCount's opcode (`crate::functions` table).
+const GET_DEAD_COUNT: u16 = 0x1054;
+
+/// What the host's story carries besides its quests ([`HostStory`]), found once in every
+/// compiled unit of the load order ([`GameData::story_reads`]): the variables of placed
+/// references that a script reads by name (`SomeREF.var`), and the actor bases a script
+/// asks GetDeadCount of. Classic expressions and calls are looked into; extended
+/// expressions (`let`, `eval`) are not [design: few, and a mod's].
+#[derive(Debug, Default)]
+pub struct StoryReads {
+    pub ref_vars: BTreeSet<(FormId, u16)>,
+    pub dead: BTreeSet<FormId>,
+}
+
+/// [`StoryReads`] of the load order's units.
+pub(crate) fn story_reads(data: &GameData) -> StoryReads {
+    let mut out = StoryReads::default();
+    for c in &data.units {
+        let form = |r: RefIndex| match c.unit.slot(r) {
+            Some(RefSlot::Form(f)) => Some(FormId(f)),
+            _ => None,
+        };
+        let var = |v: &fnv_script::VarRef, out: &mut StoryReads| {
+            if let (Some(r), VarSlot::Local { index, .. }) = (v.on, v.var) {
+                if let Some(f) = form(r).filter(|f| !data.is_quest(*f)) {
+                    out.ref_vars.insert((f, index));
+                }
+            }
+        };
+        let call = |call: &fnv_script::Call, out: &mut StoryReads| {
+            if call.opcode == GET_DEAD_COUNT {
+                if let Some(b) = call.args.first().and_then(|a| if let Arg::Ref(r) = a { form(*r) } else { None }) {
+                    out.dead.insert(b);
+                }
+            }
+            for a in &call.args {
+                match a {
+                    Arg::Var(v) => var(v, out),
+                    Arg::FormatVars(vs) => vs.iter().for_each(|a| if let Arg::Var(v) = a { var(v, out) }),
+                    _ => {}
+                }
+            }
+        };
+        let expr = |e: &Expr, out: &mut StoryReads| {
+            for t in &e.0 {
+                match t {
+                    Token::Var { var: v } => var(v, out),
+                    Token::Call { call: k } => call(k, out),
+                    _ => {}
+                }
+            }
+        };
+        c.program.walk(&mut |s| match s {
+            Stmt::Set { expr: e, .. } => expr(e, &mut out),
+            Stmt::If { arms, .. } => arms.iter().for_each(|a| expr(&a.cond, &mut out)),
+            Stmt::Unmatched { cond: Some(e), .. } => expr(e, &mut out),
+            Stmt::Call { call: k } => call(k, &mut out),
+            _ => {}
+        });
+    }
+    out
 }
 
 /// One quest of the [`HostStory`].
@@ -487,7 +559,7 @@ impl Character {
             race: p.race,
             level: p.level,
             xp: p.xp,
-            perks: p.perks.clone(),
+            perks: (*p.perks).clone(),
             perk_order: p.perk_order.clone(),
             tag_skills: p.tag_skills.clone(),
             tag_slots: p.tag_slots.clone(),
@@ -516,7 +588,7 @@ impl Character {
         p.race = self.race;
         p.level = self.level;
         p.xp = self.xp;
-        p.perks = self.perks.clone();
+        *p.perks = self.perks.clone();
         p.perk_order = self.perk_order.clone();
         p.tag_skills = self.tag_skills.clone();
         p.tag_slots = self.tag_slots.clone();
@@ -680,8 +752,18 @@ impl Game<'_> {
                 _ => None,
             })
             .flat_map(|(q, i)| i.vars.iter().map(move |(ix, v)| ((q, *ix), *v)))
-            .collect();
-        HostStory { quests, vars }
+            .collect::<BTreeMap<_, _>>();
+        // Placed references' variables read by name elsewhere, and GetDeadCount's bases
+        // ([`StoryReads`]): every one, 0 too, so a value going back to 0 reaches the guests.
+        let reads = self.data.story_reads();
+        let mut vars = vars;
+        for &(r, ix) in &reads.ref_vars {
+            if let Some((key @ crate::game::InstKey::Ref { .. }, _)) = self.instance_of(r) {
+                vars.insert((r, ix), self.var(key, ix));
+            }
+        }
+        let dead = reads.dead.iter().map(|b| (*b, self.dead_count(*b))).collect();
+        HostStory { quests, vars, dead }
     }
 
     /// A guest's: the host's story for a script running as `inst`, when it reads the
@@ -1144,6 +1226,16 @@ fn story_speakers(data: &GameData) -> std::collections::HashMap<FormId, Vec<Form
     out
 }
 
+/// The form-type code of a weapon (the casinos' and the Fort's weapon checks).
+pub const WEAPON_TYPE: i32 = 40;
+
+/// Whether a `RemoveAllTypedItems` type code is a weapon check's hand-over, the only kind
+/// the guests answer with the host: weapons. Not -1 (everything: Dead Money's whole-gear
+/// strip), 0, nor another type (a mod's ammo or aid sorter).
+pub fn is_typed_weapon_check(code: i32) -> bool {
+    code == WEAPON_TYPE
+}
+
 /// A co-op guest at the host's checkpoint (observed: buckallobill, in game, FNV 1.4.0.525; `Game::coop_checked`):
 /// a Strip casino's weapon check took the host's player's weapons into a container, all
 /// but those in an exception list (the guard's dialogue result, `RemoveAllTypedItems`
@@ -1167,12 +1259,16 @@ impl Game<'_> {
         let forms = self.world.forms;
         let stacks: Vec<(FormId, i32)> = self.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()).map(|i| i.iter().collect()).unwrap_or_default();
         let mut took = 0;
+        let carried = stacks.len();
+        let (mut other_type, mut kept) = (0, 0);
         for (item, n) in stacks {
             let Some(it) = forms.item(item) else { continue };
             if it.non_playable_biped() || except.contains(&item) || self.world.is_quest_item(item) {
+                kept += 1;
                 continue;
             }
             if code != -1 && forms.sig(item).as_ref().and_then(crate::functions::items::form_type_code) != Some(code) {
+                other_type += 1;
                 continue;
             }
             let Ok(inv) = self.world.inventory_mut(FormId::PLAYER_REF) else { continue };
@@ -1183,7 +1279,22 @@ impl Game<'_> {
                 held.push((item, c, extra));
             }
         }
+        tracing::info!("co-op: checkpoint {container}: {carried} stack(s) carried, {took} item(s) handed over (type {code}); {other_type} of another type, {kept} kept (excepted, quest or unplayable armour)");
         took
+    }
+
+    /// Give this player back everything every checkpoint holds of its (it left co-op, or the
+    /// link is gone: nobody else will); how many.
+    pub fn coop_check_out_all(&mut self) -> i32 {
+        self.coop_weapon_holds().into_iter().map(|c| self.coop_check_out(c)).sum()
+    }
+
+    /// The checkpoints that hold this player's weapons: not Dead Money's whole-gear strip
+    /// containers ([`strip_containers_of`]), whose story gives its own back.
+    pub fn coop_weapon_holds(&mut self) -> Vec<FormId> {
+        let data = self.data;
+        let strip = self.strip_containers.get_or_insert_with(|| strip_containers_of(data));
+        self.coop_checked.keys().copied().filter(|c| !strip.contains(c)).collect()
     }
 
     /// Give this player back what checkpoint `container` holds of its; how many. The
@@ -1250,6 +1361,86 @@ pub fn strip_containers_of(data: &GameData) -> BTreeSet<FormId> {
     out
 }
 
+/// One weapon check in the data: a script result that puts the player's items of a form type
+/// into a container (`player.RemoveAllTypedItems <container> .. <type> <exception list>`),
+/// as the Strip casinos' guards do. `parts` are its calls in source order: calls of one type
+/// are alternatives (the guard's `if Sneak >= 50` list first, the other list last), calls of
+/// different types all apply [hypothesis: read from the load order's scripts by
+/// `weapon_checks_of`, not checked in play; docs/spec-notes/coop-weapon-check.md].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WeaponCheck {
+    pub container: FormId,
+    pub parts: Vec<(i32, Option<FormId>)>,
+}
+
+impl WeaponCheck {
+    /// What a player hands over: per type the first alternative with high Sneak, else the last.
+    pub fn plan(&self, high_sneak: bool) -> Vec<(i32, Option<FormId>)> {
+        let mut codes: Vec<i32> = Vec::new();
+        for (c, _) in &self.parts {
+            if !codes.contains(c) {
+                codes.push(*c);
+            }
+        }
+        codes
+            .into_iter()
+            .filter_map(|code| {
+                let mut alts = self.parts.iter().filter(|(c, _)| *c == code);
+                if high_sneak { alts.next() } else { alts.next_back() }.copied()
+            })
+            .collect()
+    }
+}
+
+/// Every weapon check the load order's scripts make on the player ([`WeaponCheck`]), by container.
+pub fn weapon_checks_of(data: &GameData) -> Vec<WeaponCheck> {
+    use fnv_script::ir::Stmt;
+    let typed = data.table.by_name("RemoveAllTypedItems");
+    let mut out: Vec<WeaponCheck> = Vec::new();
+    for c in &data.units {
+        let mut calls: Vec<(FormId, i32, Option<FormId>)> = Vec::new();
+        c.program.walk(&mut |s| {
+            let Stmt::Call { call } = s else { return };
+            if Some(call.opcode) != typed || !matches!(call.on.and_then(|r| c.unit.slot(r)), Some(RefSlot::Form(f)) if f == FormId::PLAYER_REF.0) {
+                return;
+            }
+            let form = |a: Option<&Arg>| match a {
+                Some(Arg::Ref(r)) => match c.unit.slot(*r) {
+                    Some(RefSlot::Form(f)) if f != 0 => Some(FormId(f)),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let num = |a: Option<&Arg>| match a {
+                Some(Arg::Int(i)) => Some(*i),
+                Some(Arg::Float(f)) => Some(*f as i32),
+                _ => None,
+            };
+            // Weapons only (type 40): the casinos' check; a mod's sorting of other types into a container is not one.
+            if let (Some(container), Some(code @ 40)) = (form(call.args.first()), num(call.args.get(3))) {
+                calls.push((container, code, form(call.args.get(4))));
+            }
+        });
+        for (container, ..) in calls.clone() {
+            let parts: Vec<(i32, Option<FormId>)> = calls.iter().filter(|c| c.0 == container).map(|c| (c.1, c.2)).collect();
+            let check = WeaponCheck { container, parts };
+            if !out.contains(&check) {
+                out.push(check);
+            }
+        }
+    }
+    out
+}
+
+impl Game<'_> {
+    /// This player's own hand-over for `check` (its Sneak picks the exception list): how many
+    /// items it handed over.
+    pub fn coop_weapon_check_in(&mut self, check: &WeaponCheck) -> i32 {
+        let high = crate::functions::actor::actor_value(self, FormId::PLAYER_REF, crate::actor_values::SNEAK).unwrap_or(0.0) >= 50.0;
+        check.plan(high).into_iter().map(|(code, except)| self.coop_check_in(check.container, code, except)).sum()
+    }
+}
+
 /// An add-on whose story takes the player's whole inventory into a container (Dead
 /// Money's Sierra Madre) owns the gear its story hands out there: its quests' hand-outs
 /// and the story gear of its own forms (the collar, the jumpsuit, the holorifle and its
@@ -1288,6 +1479,29 @@ impl Game<'_> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_typed_hand_over_is_a_weapon_check_not_the_whole_gear_strip() {
+        assert!(super::is_typed_weapon_check(40));
+        assert!(!super::is_typed_weapon_check(47), "a mod's ammo sorter is no weapon check");
+        assert!(!super::is_typed_weapon_check(-1), "Dead Money's RemoveAllItems");
+        assert!(!super::is_typed_weapon_check(0));
+    }
+
+    #[test]
+    fn a_weapon_check_hands_over_the_list_its_sneak_picks_per_type() {
+        use super::WeaponCheck;
+        use fnv_sim::FormId;
+        let c = FormId(1);
+        let (a, b) = (Some(FormId(2)), Some(FormId(3)));
+        // Made-up forms (the test needs no data): two alternatives of one type.
+        let gate = WeaponCheck { container: c, parts: vec![(40, a), (40, b)] };
+        assert_eq!(gate.plan(true), vec![(40, a)]);
+        assert_eq!(gate.plan(false), vec![(40, b)]);
+        // Different types all apply.
+        let fort = WeaponCheck { container: c, parts: vec![(40, None), (47, None)] };
+        assert_eq!(fort.plan(false), vec![(40, None), (47, None)]);
+    }
+
     #[test]
     fn the_hosts_stages_done_are_read_from_what_came() {
         use super::{HostQuestState, HOST_STAGES_DONE};

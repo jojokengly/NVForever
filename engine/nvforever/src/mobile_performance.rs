@@ -1,8 +1,9 @@
 //! Android's explicit performance choices reuse the canonical renderer/settings rows.
 //! Manual choices persist; opt-in thermal limits affect only the effective workload.
 use crate::frame_pace::{self, FramePace};
-use crate::graphics::Graphics;
-use crate::upscaler::{UpscaleQuality, UpscalerChoice};
+use crate::graphics::{Graphics, SHADOW_FILTERS};
+use crate::upscaler::{Unavailable, UpscaleQuality, UpscalerChoice, sgsr2};
+use bevy::light::ShadowFilteringMethod;
 use bevy::prelude::*;
 use nvf_play::settings::{self, ChoiceList, Setting, Settings, choice_part};
 
@@ -13,14 +14,12 @@ use policy::{Level, Policy, Sample};
 
 pub(crate) const RESOLUTION_KEY: &str = "mobile-resolution";
 const CUSTOM: &str = "Custom";
+const SHADOW_FILTER_KEY: &str = "shadow-filter";
 /// Desktop smoke runs opt in only to the shared settings routes, not Android runtime.
 pub(crate) const TEST_ENV: &str = "NVF_PLAY_TEST_ANDROID_PERFORMANCE";
 pub fn enabled() -> bool {
     cfg!(target_os = "android") || std::env::var(TEST_ENV).is_ok_and(|v| v == "1")
 }
-
-const FSR_UNAVAILABLE: &str =
-    "Needs FSR 3.1 support from the current Vulkan renderer; native rendering stays available.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Rendering {
@@ -28,21 +27,32 @@ enum Rendering {
     Quality,
     Balanced,
     Performance,
+    UltraPerformance,
 }
 impl Rendering {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
         Self::Native,
         Self::Quality,
         Self::Balanced,
         Self::Performance,
+        Self::UltraPerformance,
     ];
     fn name(self) -> &'static str {
         match self {
             Self::Native => "Native (100%)",
-            Self::Quality => "67% (FSR)",
-            Self::Balanced => "59% (FSR)",
-            Self::Performance => "50% (FSR)",
+            Self::Quality => "67% (SGSR 2)",
+            Self::Balanced => "59% (SGSR 2)",
+            Self::Performance => "50% (SGSR 2)",
+            Self::UltraPerformance => "33% (SGSR 2)",
         }
+    }
+    fn load_metadata(name: &str) -> bool {
+        let name = name.trim();
+        name.eq_ignore_ascii_case(CUSTOM)
+            || Self::named(name).is_some()
+            || ["67% (FSR)", "59% (FSR)", "50% (FSR)"]
+                .iter()
+                .any(|legacy| legacy.eq_ignore_ascii_case(name))
     }
     fn named(name: &str) -> Option<Self> {
         Self::ALL
@@ -52,9 +62,10 @@ impl Rendering {
     fn request(self) -> UpscalerChoice {
         match self {
             Self::Native => UpscalerChoice::Off,
-            Self::Quality => UpscalerChoice::Fsr(UpscaleQuality::Quality),
-            Self::Balanced => UpscalerChoice::Fsr(UpscaleQuality::Balanced),
-            Self::Performance => UpscalerChoice::Fsr(UpscaleQuality::Performance),
+            Self::Quality => UpscalerChoice::Sgsr2(UpscaleQuality::Quality),
+            Self::Balanced => UpscalerChoice::Sgsr2(UpscaleQuality::Balanced),
+            Self::Performance => UpscalerChoice::Sgsr2(UpscaleQuality::Performance),
+            Self::UltraPerformance => UpscalerChoice::Sgsr2(UpscaleQuality::UltraPerformance),
         }
     }
     fn from_request(request: UpscalerChoice) -> Option<Self> {
@@ -63,9 +74,9 @@ impl Rendering {
     fn unavailable(self, world: &World) -> Option<String> {
         (self != Self::Native
             && !world
-                .get_resource::<crate::fsr::FsrSupport>()
+                .get_resource::<sgsr2::Support>()
                 .is_some_and(|s| s.0))
-        .then(|| FSR_UNAVAILABLE.to_string())
+        .then(|| Unavailable::Sgsr2Unsupported.words().to_string())
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,13 +100,23 @@ impl Preset {
             .find(|p| p.name().eq_ignore_ascii_case(name.trim()))
     }
     fn cap(self) -> u32 {
-        if self == Self::Battery { 30 } else { 60 }
+        match self {
+            Self::Battery | Self::Balanced => 30,
+            Self::Quality => 60,
+        }
     }
     fn rendering(self) -> Rendering {
         match self {
-            Self::Battery => Rendering::Performance,
-            Self::Balanced => Rendering::Quality,
+            Self::Battery => Rendering::UltraPerformance,
+            Self::Balanced => Rendering::Performance,
             Self::Quality => Rendering::Native,
+        }
+    }
+
+    fn shadow_filter(self) -> ShadowFilteringMethod {
+        match self {
+            Self::Battery => ShadowFilteringMethod::Hardware2x2,
+            Self::Balanced | Self::Quality => ShadowFilteringMethod::Gaussian,
         }
     }
 }
@@ -105,10 +126,14 @@ fn rendering_chosen(world: &World) -> String {
         .map_or(CUSTOM, Rendering::name)
         .to_string()
 }
-fn matched_preset(cap: u32, requested: UpscalerChoice) -> &'static str {
+fn matched_preset(cap: u32, graphics: &Graphics) -> &'static str {
     Preset::ALL
         .into_iter()
-        .find(|p| p.cap() == cap && p.rendering().request() == requested)
+        .find(|p| {
+            p.cap() == cap
+                && p.rendering().request() == graphics.upscaler
+                && p.shadow_filter() == graphics.shadow_filter
+        })
         .map_or(CUSTOM, Preset::name)
 }
 fn preset_chosen(world: &World) -> String {
@@ -118,21 +143,21 @@ fn preset_chosen(world: &World) -> String {
     ) else {
         return CUSTOM.into();
     };
-    matched_preset(pace.cap, graphics.upscaler).to_string()
+    matched_preset(pace.cap, graphics).to_string()
 }
 fn log_reading(
     pace: Res<FramePace>,
     graphics: Res<Graphics>,
-    mut before: Local<Option<(u32, UpscalerChoice)>>,
+    mut before: Local<Option<(u32, UpscalerChoice, ShadowFilteringMethod)>>,
 ) {
-    let now = (pace.cap, graphics.upscaler);
+    let now = (pace.cap, graphics.upscaler, graphics.shadow_filter);
     if *before == Some(now) {
         return;
     }
     *before = Some(now);
     info!(
         "mobile performance: {}; frame cap {}; requested world {}",
-        matched_preset(now.0, now.1),
+        matched_preset(pace.cap, &graphics),
         now.0,
         Rendering::from_request(now.1).map_or(CUSTOM, Rendering::name)
     );
@@ -167,11 +192,8 @@ fn pick_rendering(world: &mut World, name: &str) -> bool {
     if settings.disabled_status(world, upscaler).is_some() {
         return false;
     }
-    let backend = if rendering == Rendering::Native {
-        "Off"
-    } else {
-        "FSR 3.1"
-    };
+    let requested = rendering.request();
+    let backend = requested.upscaler().name();
     if settings
         .choice_unavailable(world, upscaler, backend)
         .is_some()
@@ -179,10 +201,10 @@ fn pick_rendering(world: &mut World, name: &str) -> bool {
         return false;
     }
     settings::pick(world, upscaler, backend);
-    if let UpscalerChoice::Fsr(q) = rendering.request() {
+    if let Some(q) = requested.quality() {
         settings::pick(world, quality, q.name());
     }
-    world.resource::<Graphics>().upscaler == rendering.request()
+    world.resource::<Graphics>().upscaler == requested
 }
 /// A synchronous request to the canonical row, not another persisted cap.
 struct FrameLimit {
@@ -227,11 +249,27 @@ fn pick_preset(world: &mut World, name: &str) -> bool {
     let Some(cap) = FrameLimit::for_cap(world, preset.cap()) else {
         return false;
     };
-    // Refuse unsupported rendering before changing either part of the preset.
-    if !pick_rendering(world, preset.rendering().name()) {
+    let shadow_filter = preset.shadow_filter();
+    let Some(&(shadow_name, _)) = SHADOW_FILTERS.iter().find(|&&(_, method)| method == shadow_filter)
+    else {
+        return false;
+    };
+    let settings = world.resource::<Settings>();
+    let Some(shadow_row) = settings.index(SHADOW_FILTER_KEY) else {
+        return false;
+    };
+    if settings.disabled_status(world, shadow_row).is_some()
+        || settings.choice_unavailable(world, shadow_row, shadow_name).is_some()
+    {
         return false;
     }
-    cap.take(world)
+
+    // Refuse unsupported rendering before changing the cap or shadow filtering.
+    if !pick_rendering(world, preset.rendering().name()) || !cap.take(world) {
+        return false;
+    }
+    world.resource::<Graphics>().shadow_filter == shadow_filter
+        || settings::pick(world, shadow_row, shadow_name)
 }
 fn rendering_unavailable(world: &World, name: &str) -> Option<String> {
     Rendering::named(name)?.unavailable(world)
@@ -282,7 +320,7 @@ pub fn register(app: &mut App) {
         setting(
             PRESET_KEY,
             "Mobile preset",
-            "Battery: 30 FPS/50% world; Balanced: 60 FPS/67%; Quality: 60 FPS/native. Reduced resolutions need FSR; menus stay sharp and other graphics choices stay unchanged.",
+            "Battery: 30 FPS at 33% (SGSR 2 Ultra Performance), Fast shadows. Balanced: 30 FPS at 50% (SGSR 2 Performance). Quality: 60 FPS at native resolution (100%). Menus stay at display resolution.",
         ),
         ChoiceList {
             names: |w| {
@@ -306,7 +344,7 @@ pub fn register(app: &mut App) {
         setting(
             RESOLUTION_KEY,
             "Mobile world resolution",
-            "World width and height as a percentage of the display. Smaller choices use FSR and need renderer support. Native uses full resolution. Menus keep the display's resolution.",
+            "World width and height as a percentage of the display. Reduced scales need SGSR 2 support. Native uses full resolution. Menus stay at display resolution.",
         ),
         ChoiceList {
             names: |w| {
@@ -321,7 +359,7 @@ pub fn register(app: &mut App) {
             chosen: rendering_chosen,
             pick: pick_rendering,
             save: rendering_chosen,
-            load: |_, name| name.eq_ignore_ascii_case(CUSTOM) || Rendering::named(name).is_some(),
+            load: |_, name| Rendering::load_metadata(name),
             ask_keep: false,
         },
     );
@@ -349,7 +387,7 @@ pub fn register(app: &mut App) {
             key: "mobile-thermal-auto",
             group: "Display",
             label: "Automatic thermal adjustment",
-            note: "While hot, temporarily lower the frame limit and FSR quality, then recover when cool. Saved choices stay.",
+            note: "When warm or hot, lower the frame limit and SGSR 2 or FSR quality. Restore your choices after cooling.",
             switches: "",
             get: |w| w.resource::<ThermalSettings>().automatic,
             set: |w, automatic| w.resource_mut::<ThermalSettings>().automatic = automatic,
@@ -361,7 +399,7 @@ pub fn register(app: &mut App) {
         setting(
             "mobile-thermal-status",
             "Thermal adjustment status",
-            "Shows the temporary limit. Native rendering stays native; automatic resolution changes apply only to FSR. Phone thermal reports may be incomplete.",
+            "Shows the temporary limit. Automatic resolution changes apply only to SGSR 2 and FSR. Phone thermal reports may be incomplete.",
         ),
         ChoiceList {
             names: |w| vec![thermal_status(w)],
@@ -408,12 +446,13 @@ impl ThermalRuntime {
         requested: UpscalerChoice,
         supported: bool,
     ) -> UpscalerChoice {
-        let UpscalerChoice::Fsr(quality) = requested else {
-            return requested;
-        };
         if !supported {
             return requested;
         }
+        let quality = match requested {
+            UpscalerChoice::Fsr(q) | UpscalerChoice::Sgsr2(q) => q,
+            _ => return requested,
+        };
         let rank = match quality {
             UpscaleQuality::NativeAa => 0,
             UpscaleQuality::Quality => 1,
@@ -421,14 +460,14 @@ impl ThermalRuntime {
             UpscaleQuality::Performance => 3,
             UpscaleQuality::UltraPerformance => 4,
         };
-        let quality = match self.policy.fsr_rank(rank) {
+        let quality = match self.policy.upscale_rank(rank) {
             0 => UpscaleQuality::NativeAa,
             1 => UpscaleQuality::Quality,
             2 => UpscaleQuality::Balanced,
             3 => UpscaleQuality::Performance,
             _ => UpscaleQuality::UltraPerformance,
         };
-        UpscalerChoice::Fsr(quality)
+        UpscalerChoice::new(requested.upscaler(), quality)
     }
 }
 
@@ -528,12 +567,18 @@ fn thermal_status(world: &World) -> String {
     let cap = runtime_cap(world, world.resource::<FramePace>().cap);
     match runtime.policy.level {
         Level::Manual => "Monitoring - selected settings".into(),
-        level => format!(
-            "{} - {cap} FPS; world {}",
-            if level == Level::Hot { "Hot" } else { "Warm" },
-            Rendering::from_request(crate::upscaler::effective(world))
-                .map_or(CUSTOM, Rendering::name)
-        ),
+        level => {
+            let effective = crate::upscaler::effective(world);
+            let resolution = if let UpscalerChoice::Fsr(q) = effective {
+                format!("{:.0}% (FSR)", 100.0 / q.ratio())
+            } else {
+                Rendering::from_request(effective)
+                    .map_or(CUSTOM, Rendering::name)
+                    .to_string()
+            };
+            let level = if level == Level::Hot { "Hot" } else { "Warm" };
+            format!("{level} - {cap} FPS; world {resolution}")
+        }
     }
 }
 
@@ -544,7 +589,7 @@ mod tests {
     use crate::graphics::{self, MsaaSetting};
     use nvf_play::settings::{GivenSwitches, SettingsFile};
 
-    fn app(supported: bool) -> App {
+    fn app(sgsr2_supported: bool) -> App {
         let mut app = App::new();
         app.insert_resource(Graphics::preset(graphics::Preset::Vanilla))
             .insert_resource(MsaaSetting(Msaa::Sample8))
@@ -552,7 +597,8 @@ mod tests {
                 sync: DisplaySync::Off,
                 cap: 0,
             })
-            .insert_resource(crate::fsr::FsrSupport(supported))
+            .insert_resource(sgsr2::Support(sgsr2_supported))
+            .insert_resource(crate::fsr::FsrSupport(false))
             .insert_resource(crate::frame_gen::FrameGeneration {
                 kind: crate::frame_gen::FrameGenKind::Off,
             })
@@ -587,6 +633,41 @@ mod tests {
         }
     }
     #[test]
+    fn automatic_android_launch_starts_with_smooth_shadows() {
+        use clap::Parser;
+
+        let line = crate::android_startup_line(Vec::new());
+        let args = crate::Args::try_parse_from(&line).unwrap();
+        assert!(args.play && args._android_player_start && args.graphics.is_none());
+        let mut app = app(true);
+        app.insert_resource(Graphics::preset(crate::graphics_preset(&args)));
+        settings::apply_stored(app.world_mut());
+        assert_eq!(
+            app.world().resource::<Graphics>().shadow_filter,
+            ShadowFilteringMethod::Gaussian
+        );
+    }
+
+    #[test]
+    fn battery_sets_fast_and_the_other_presets_restore_smooth() {
+        let mut app = app(true);
+        for preset in ["Balanced", "Quality"] {
+            assert!(pick(&mut app, PRESET_KEY, "Battery"));
+            assert_eq!(
+                app.world().resource::<Graphics>().shadow_filter,
+                ShadowFilteringMethod::Hardware2x2
+            );
+            assert_eq!(preset_chosen(app.world()), "Battery");
+            assert!(pick(&mut app, PRESET_KEY, preset));
+            assert_eq!(
+                app.world().resource::<Graphics>().shadow_filter,
+                ShadowFilteringMethod::Gaussian
+            );
+            assert_eq!(preset_chosen(app.world()), preset);
+        }
+    }
+
+    #[test]
     fn mobile_presets_use_real_rows_and_individual_edits_become_custom() {
         let mut app = app(true);
         let bloom = app.world().resource::<Graphics>().bloom;
@@ -594,9 +675,10 @@ mod tests {
         assert_eq!(app.world().resource::<FramePace>().cap, 30);
         assert_eq!(
             app.world().resource::<Graphics>().upscaler,
-            UpscalerChoice::Fsr(UpscaleQuality::Performance)
+            UpscalerChoice::Sgsr2(UpscaleQuality::UltraPerformance)
         );
         assert_eq!(preset_chosen(app.world()), "Battery");
+        assert_eq!(rendering_chosen(app.world()), "33% (SGSR 2)");
         assert_eq!(
             app.world().resource::<FramePace>().sync,
             DisplaySync::Off,
@@ -610,9 +692,19 @@ mod tests {
         assert_eq!(app.world().resource::<Graphics>().bloom, bloom);
         set_cap(&mut app, 60);
         assert_eq!(preset_chosen(app.world()), CUSTOM);
-        assert!(pick(&mut app, RESOLUTION_KEY, "67% (FSR)"));
+        assert!(pick(&mut app, PRESET_KEY, "Balanced"));
+        assert_eq!(app.world().resource::<FramePace>().cap, 30);
+        assert_eq!(
+            app.world().resource::<Graphics>().upscaler,
+            UpscalerChoice::Sgsr2(UpscaleQuality::Performance)
+        );
+        assert_eq!(rendering_chosen(app.world()), "50% (SGSR 2)");
         assert_eq!(preset_chosen(app.world()), "Balanced");
-        assert!(pick(&mut app, RESOLUTION_KEY, "59% (FSR)"));
+        assert!(pick(&mut app, RESOLUTION_KEY, "59% (SGSR 2)"));
+        assert_eq!(
+            app.world().resource::<Graphics>().upscaler,
+            UpscalerChoice::Sgsr2(UpscaleQuality::Balanced)
+        );
         assert_eq!(preset_chosen(app.world()), CUSTOM);
         assert!(pick(&mut app, PRESET_KEY, "Quality"));
         assert_eq!(
@@ -620,10 +712,12 @@ mod tests {
             UpscalerChoice::Off
         );
         assert_eq!(app.world().resource::<FramePace>().cap, 60);
+        assert_eq!(rendering_chosen(app.world()), "Native (100%)");
     }
     #[test]
-    fn unsupported_fsr_refuses_the_whole_preset_before_cap_or_render_changes() {
+    fn unsupported_sgsr2_refuses_the_whole_preset_before_cap_or_render_changes() {
         let mut app = app(false);
+        app.world_mut().resource_mut::<crate::fsr::FsrSupport>().0 = true;
         set_cap(&mut app, 120);
         let preset = row(app.world(), PRESET_KEY).unwrap();
         assert!(
@@ -633,7 +727,8 @@ mod tests {
                 .is_some()
         );
         assert!(!pick(&mut app, PRESET_KEY, "Battery"));
-        assert!(!pick_rendering(app.world_mut(), "50% (FSR)"));
+        assert!(!pick_rendering(app.world_mut(), "50% (SGSR 2)"));
+        assert!(!pick(&mut app, RESOLUTION_KEY, "33% (SGSR 2)"));
         assert_eq!(app.world().resource::<FramePace>().cap, 120);
         assert_eq!(
             app.world().resource::<Graphics>().upscaler,
@@ -649,7 +744,7 @@ mod tests {
     fn registration_and_saved_alias_names_never_enforce_over_custom_preferences() {
         let mut app = app(true);
         set_cap(&mut app, 120);
-        assert!(pick(&mut app, RESOLUTION_KEY, "59% (FSR)"));
+        assert!(pick(&mut app, RESOLUTION_KEY, "59% (SGSR 2)"));
         let before = app.world().resource::<Graphics>().upscaler;
         // The same callbacks the shared INI reader calls; an old aggregate name is metadata.
         let settings = app.world().resource::<Settings>();
@@ -669,14 +764,15 @@ mod tests {
     fn unsupported_stored_request_is_named_as_native_fallback_without_rewriting_it() {
         let mut app = app(false);
         app.world_mut().resource_mut::<Graphics>().upscaler =
-            UpscalerChoice::Fsr(UpscaleQuality::Performance);
+            UpscalerChoice::Sgsr2(UpscaleQuality::UltraPerformance);
         app.world_mut().resource_mut::<FramePace>().cap = 30;
+        assert!(pick(&mut app, SHADOW_FILTER_KEY, "Fast"));
         let settings = app.world().resource::<Settings>();
         let r = settings.index(RESOLUTION_KEY).unwrap();
         let p = settings.index(PRESET_KEY).unwrap();
         assert!(
             settings
-                .choice_label(app.world(), r, "50% (FSR)")
+                .choice_label(app.world(), r, "33% (SGSR 2)")
                 .contains("native fallback")
         );
         assert!(
@@ -686,7 +782,7 @@ mod tests {
         );
         assert_eq!(
             app.world().resource::<Graphics>().upscaler,
-            UpscalerChoice::Fsr(UpscaleQuality::Performance)
+            UpscalerChoice::Sgsr2(UpscaleQuality::UltraPerformance)
         );
     }
     #[test]
@@ -713,38 +809,61 @@ mod tests {
         assert!(pick(&mut first, PRESET_KEY, "Battery"));
         let saved = std::fs::read_to_string(&path).unwrap();
         assert_eq!(
+            fnv_install::ini_get(&saved, "Settings", SHADOW_FILTER_KEY).as_deref(),
+            Some("Fast")
+        );
+        assert_eq!(
             fnv_install::ini_get(&saved, "Settings", "upscaler"),
-            Some("FSR 3.1".into())
+            Some("SGSR 2".into())
         );
         assert_eq!(
             fnv_install::ini_get(&saved, "Settings", "upscaler-quality"),
-            Some("Performance".into())
+            Some("Ultra Performance".into())
         );
         // Reload only these canonical and aggregate rows. Other settings have global
         // library selectors unrelated to this test and must not be replayed here.
-        let focused = format!(
-            "[Settings]\n{}",
-            [
-                "upscaler",
-                "upscaler-quality",
-                "frame-cap",
-                PRESET_KEY,
-                RESOLUTION_KEY
-            ]
-            .into_iter()
-            .map(|key| format!(
-                "{key}={}\n",
-                fnv_install::ini_get(&saved, "Settings", key).unwrap()
-            ))
-            .collect::<String>()
-        );
-        std::fs::write(&path, &focused).unwrap();
+        let focused = |text: &str| {
+            format!(
+                "[Settings]\n{}",
+                [
+                    "upscaler",
+                    "upscaler-quality",
+                    "frame-cap",
+                    SHADOW_FILTER_KEY,
+                    PRESET_KEY,
+                    RESOLUTION_KEY,
+                ]
+                .into_iter()
+                .map(|key| format!(
+                    "{key}={}\n",
+                    fnv_install::ini_get(text, "Settings", key).unwrap()
+                ))
+                .collect::<String>()
+            )
+        };
+        let battery = focused(&saved);
+        std::fs::write(&path, &battery).unwrap();
         let mut loaded = app(true);
         loaded.insert_resource(SettingsFile(Some(path.clone())));
         settings::apply_stored(loaded.world_mut());
         assert_eq!(preset_chosen(loaded.world()), "Battery");
-        // A person changes canonical values; aggregate names still say Battery/50%.
-        let mut changed = fnv_install::ini_set(&focused, "Settings", "upscaler", "Off");
+        assert!(pick(&mut loaded, RESOLUTION_KEY, "59% (SGSR 2)"));
+        let edited_resolution = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            fnv_install::ini_get(&edited_resolution, "Settings", "upscaler-quality").as_deref(),
+            Some("Balanced")
+        );
+        let mut reloaded = app(true);
+        reloaded.insert_resource(SettingsFile(Some(path.clone())));
+        settings::apply_stored(reloaded.world_mut());
+        assert_eq!(
+            reloaded.world().resource::<Graphics>().upscaler,
+            UpscalerChoice::Sgsr2(UpscaleQuality::Balanced)
+        );
+        assert_eq!(rendering_chosen(reloaded.world()), "59% (SGSR 2)");
+        assert_eq!(preset_chosen(reloaded.world()), CUSTOM);
+        // A person changes canonical values; aggregate names still say Battery/33%.
+        let mut changed = fnv_install::ini_set(&battery, "Settings", "upscaler", "Off");
         let index = frame_pace::CAPS.iter().position(|&v| v == 60).unwrap();
         changed = fnv_install::ini_set(
             &changed,
@@ -786,7 +905,8 @@ mod tests {
     fn combined_app_thermal_adjustment_changes_real_upscaler_status_but_not_requested_settings() {
         let mut app = app(true);
         app.add_systems(Update, crate::upscaler::follow_request);
-        assert!(pick(&mut app, PRESET_KEY, "Balanced"));
+        assert!(pick(&mut app, RESOLUTION_KEY, "67% (SGSR 2)"));
+        set_cap(&mut app, 60);
         feedback(&mut app, 0, 3, 1100);
         assert_eq!(
             runtime_cap(app.world(), 60),
@@ -797,29 +917,37 @@ mod tests {
             app.world()
                 .resource::<crate::upscaler::UpscalerStatus>()
                 .effective(),
-            UpscalerChoice::Fsr(UpscaleQuality::Quality)
+            UpscalerChoice::Sgsr2(UpscaleQuality::Quality)
         );
         automatic(&mut app);
+        feedback(&mut app, 1, 2, -1);
+        feedback(&mut app, 5000, 2, -1);
+        assert_eq!(runtime_cap(app.world(), 60), 45);
+        assert_eq!(
+            crate::upscaler::effective(app.world()),
+            UpscalerChoice::Sgsr2(UpscaleQuality::Balanced)
+        );
+        assert_eq!(thermal_status(app.world()), "Warm - 45 FPS; world 59% (SGSR 2)");
         feedback(&mut app, 1, 3, 1100);
         assert_eq!(runtime_cap(app.world(), 60), 30);
         assert_eq!(
             app.world()
                 .resource::<crate::upscaler::UpscalerStatus>()
                 .effective(),
-            UpscalerChoice::Fsr(UpscaleQuality::Performance)
+            UpscalerChoice::Sgsr2(UpscaleQuality::Performance)
         );
         assert_eq!(app.world().resource::<FramePace>().cap, 60);
         assert_eq!(
             app.world().resource::<Graphics>().upscaler,
-            UpscalerChoice::Fsr(UpscaleQuality::Quality)
+            UpscalerChoice::Sgsr2(UpscaleQuality::Quality)
         );
-        assert_eq!(preset_chosen(app.world()), "Balanced");
+        assert_eq!(preset_chosen(app.world()), CUSTOM);
         assert_eq!(
             app.world()
                 .resource::<ThermalRuntime>()
                 .render_request(UpscalerChoice::Off, true),
             UpscalerChoice::Off,
-            "native never automatically enables FSR"
+            "native stays native"
         );
         let dlss = UpscalerChoice::Dlss(UpscaleQuality::Quality);
         assert_eq!(
@@ -829,24 +957,28 @@ mod tests {
             dlss,
             "desktop backend choices are preserved"
         );
-        app.world_mut().resource_mut::<crate::fsr::FsrSupport>().0 = false;
+        app.world_mut().resource_mut::<sgsr2::Support>().0 = false;
         app.update();
         assert_eq!(
             app.world()
                 .resource::<crate::upscaler::UpscalerStatus>()
                 .effective(),
             UpscalerChoice::Off,
-            "unsupported FSR uses the existing native fallback"
+            "unsupported SGSR 2 uses the existing native fallback"
         );
         assert_eq!(
             runtime_cap(app.world(), 60),
             30,
-            "FPS adjustment remains usable without FSR"
+            "FPS adjustment remains usable without upscaling"
         );
-        app.world_mut().resource_mut::<crate::fsr::FsrSupport>().0 = true;
+        app.world_mut().resource_mut::<sgsr2::Support>().0 = true;
         assert!(pick(&mut app, "mobile-fps", "30"));
-        assert!(pick(&mut app, RESOLUTION_KEY, "50% (FSR)"));
+        assert!(pick(&mut app, RESOLUTION_KEY, "33% (SGSR 2)"));
         feedback(&mut app, 1, 3, 1100);
+        assert_eq!(
+            crate::upscaler::effective(app.world()),
+            UpscalerChoice::Sgsr2(UpscaleQuality::UltraPerformance)
+        );
         feedback(&mut app, 1, 0, 600);
         for _ in 0..60 {
             feedback(&mut app, 1000, 0, 600);
@@ -866,8 +998,52 @@ mod tests {
         );
         assert_eq!(
             app.world().resource::<Graphics>().upscaler,
+            UpscalerChoice::Sgsr2(UpscaleQuality::UltraPerformance)
+        );
+    }
+    #[test]
+    fn manual_fsr_survives_legacy_metadata_and_uses_its_own_thermal_support() {
+        let dir = std::env::temp_dir().join(format!("nvf-mobile-fsr-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("NVForever.ini");
+        let input = "[Settings]\nupscaler=FSR 3.1\nupscaler-quality=Quality\nframe-cap=60\nmobile-performance=Balanced\nmobile-resolution=67% (FSR)\n";
+        std::fs::write(&path, input).unwrap();
+        let mut app = app(false);
+        app.insert_resource(SettingsFile(Some(path.clone())));
+        settings::apply_stored(app.world_mut());
+        assert_eq!(rendering_chosen(app.world()), CUSTOM);
+        assert_eq!(preset_chosen(app.world()), CUSTOM);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), input);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        app.insert_resource(SettingsFile(None));
+        assert_eq!(
+            app.world().resource::<Graphics>().upscaler,
+            UpscalerChoice::Fsr(UpscaleQuality::Quality)
+        );
+
+        app.world_mut().resource_mut::<crate::fsr::FsrSupport>().0 = true;
+        app.add_systems(Update, crate::upscaler::follow_request);
+        automatic(&mut app);
+        feedback(&mut app, 0, 2, -1);
+        feedback(&mut app, 5000, 2, -1);
+        assert_eq!(
+            crate::upscaler::effective(app.world()),
+            UpscalerChoice::Fsr(UpscaleQuality::Balanced)
+        );
+        feedback(&mut app, 1, 3, -1);
+        assert_eq!(
+            crate::upscaler::effective(app.world()),
             UpscalerChoice::Fsr(UpscaleQuality::Performance)
         );
+        assert_eq!(thermal_status(app.world()), "Hot - 30 FPS; world 50% (FSR)");
+        assert_eq!(
+            app.world().resource::<Graphics>().upscaler,
+            UpscalerChoice::Fsr(UpscaleQuality::Quality)
+        );
+        app.world_mut().resource_mut::<crate::fsr::FsrSupport>().0 = false;
+        app.update();
+        assert_eq!(crate::upscaler::effective(app.world()), UpscalerChoice::Off);
     }
     #[test]
     fn combined_app_lifecycle_clears_override_and_focus_cannot_resume_suspended_activity() {
@@ -914,10 +1090,10 @@ mod tests {
         assert!(pick(&mut app, PRESET_KEY, "Balanced"));
         automatic(&mut app);
         feedback(&mut app, 0, 3, 1100);
-        // Actual manual edits write settings; reselecting 60 would intentionally be a no-op.
+        // Actual manual edits write settings; reselecting 30 would intentionally be a no-op.
         // The final write must persist the latest baseline, not the hot override.
-        assert!(pick(&mut app, "mobile-fps", "30"));
         assert!(pick(&mut app, "mobile-fps", "60"));
+        assert!(pick(&mut app, "mobile-fps", "30"));
         let text = std::fs::read_to_string(&path).unwrap();
         assert_eq!(
             fnv_install::ini_get(&text, "Settings", "mobile-thermal-auto").as_deref(),
@@ -931,14 +1107,14 @@ mod tests {
         loaded.insert_resource(SettingsFile(Some(path.clone())));
         settings::apply_stored(loaded.world_mut());
         assert!(loaded.world().resource::<ThermalSettings>().automatic);
-        assert_eq!(loaded.world().resource::<FramePace>().cap, 60);
+        assert_eq!(loaded.world().resource::<FramePace>().cap, 30);
         assert_eq!(
             loaded.world().resource::<Graphics>().upscaler,
-            UpscalerChoice::Fsr(UpscaleQuality::Quality)
+            UpscalerChoice::Sgsr2(UpscaleQuality::Performance)
         );
         assert_eq!(
-            runtime_cap(loaded.world(), 60),
-            60,
+            runtime_cap(loaded.world(), 30),
+            30,
             "no old thermal level is persisted"
         );
         assert_eq!(

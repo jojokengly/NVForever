@@ -638,6 +638,14 @@ pub trait AsBindGroup {
     fn bindless_descriptor() -> Option<BindlessDescriptor> {
         None
     }
+
+    /// Returns the bindless descriptor for a specific [`RenderDevice`].
+    ///
+    /// Defaults to [`Self::bindless_descriptor`], allowing materials to select a more
+    /// compact bindless index table when the device supports a companion shared bind group.
+    fn bindless_descriptor_for_device(_render_device: &RenderDevice) -> Option<BindlessDescriptor> {
+        Self::bindless_descriptor()
+    }
 }
 
 /// An error that occurs during [`AsBindGroup::as_bind_group`] calls.

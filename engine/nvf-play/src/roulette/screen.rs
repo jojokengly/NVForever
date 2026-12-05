@@ -62,16 +62,17 @@ pub struct RouletteButton(pub RouletteInput);
 
 fn view_key(s: &Session, has_view: bool, view_w: f32) -> String {
     format!(
-        "{}:{}:{}:{}:{}:{:?}:{:?}:{}:{}:{has_view}:{view_w:.0}:{:?}",
+        "{}:{}:{}:{}:{}:{}:{:?}:{:?}:{}:{}:{has_view}:{view_w:.0}:{:?}",
+        s.table_line().unwrap_or_default(),
         s.bet,
         s.table.total(),
         s.chips,
         s.earnings,
         s.cursor,
-        s.status,
+        (&s.status, s.coop.as_ref().map(|c| &c.wait_line)),
         std::mem::discriminant(&s.phase),
         s.help.is_some(),
-        s.can_place(),
+        s.can_place() && s.can_finish(),
         crate::pad::labels(),
     )
 }
@@ -91,10 +92,12 @@ pub fn draw(
     formats: Option<Res<CompressedImageFormatSupport>>,
     glyphs: Res<crate::pad::PadGlyphs>,
     roots: Query<Entity, With<RouletteRoot>>,
-    (mut kit, mut shown): (Local<Option<Kit>>, Local<Option<String>>),
+    (mut kit, mut shown): (Local<crate::interface::Kept<Kit>>, Local<Option<String>>),
 ) {
     let view_w = view_width(window.single().ok());
-    let key = screen.0.as_ref().map(|s| view_key(s, view.is_some(), view_w));
+    // The view's pixels too: the help box's whole-pixel lines and Sharp drawings are made
+    // for them (`crate::lockpick::help`).
+    let key = screen.0.as_ref().map(|s| format!("{}:{:?}", view_key(s, view.is_some(), view_w), crate::interface::view_px()));
     if key == *shown {
         return;
     }
@@ -104,7 +107,11 @@ pub fn draw(
     *shown = key;
     let Some(s) = screen.0.as_ref() else { return };
     let bc = crate::interface::bc_supported(formats.as_deref());
-    let kit = kit.get_or_insert_with(|| Kit::load(data.as_deref(), &mut images, bc));
+    // New letters (`crate::vector_font::screen_face`): drawn again.
+    if kit.stale() {
+        *shown = None;
+    }
+    let kit = kit.get_or_make(|| Kit::load(data.as_deref(), &mut images, bc));
     let mut c = Ctx { kit, data: data.as_deref(), images: &mut images, bc, glyphs: &glyphs };
     spawn(&mut commands, &mut c, s, view.as_deref(), view_w);
 }
@@ -132,7 +139,8 @@ fn spawn(commands: &mut Commands, c: &mut Ctx, s: &Session, view: Option<&Roulet
     // The menu at the UI scale, in the middle of the view (`crate::interface::menu_frame`, #1631).
     root.with_children(|r| crate::interface::in_menu_frame(r, crate::interface::MIDDLE, |r| {
         // The status lines.
-        let lines = s.status.clone().unwrap_or_else(|| if s.phase == Phase::Betting { s.bet_lines() } else { [String::new(), String::new()] });
+        // The round's own lines, else whom the shared wheel waits on, else the bet.
+        let lines = s.status.clone().or_else(|| s.coop.as_ref().and_then(|c| c.wait_line.clone()).map(|l| [l, String::new()])).unwrap_or_else(|| if s.phase == Phase::Betting { s.bet_lines() } else { [String::new(), String::new()] });
         let status = Node { position_type: PositionType::Absolute, left: u(STATUS.x), top: u(STATUS.y), width: u(800.0), height: u(2.0 * STATUS_STEP), ..default() };
         r.spawn(status).with_children(|b| {
             let w = lines.iter().map(|l| c.text_width(FontKind::Menu, l)).fold(0.0, f32::max);
@@ -143,6 +151,13 @@ fn spawn(commands: &mut Commands, c: &mut Ctx, s: &Session, view: Option<&Roulet
                 c.text_in(b, FontKind::Menu, l, 0.0, i as f32 * STATUS_STEP, false, bright);
             }
         });
+        // In co-op: whose wheel it is and the others' bets, under the status [design].
+        if let Some(line) = s.table_line() {
+            let node = Node { position_type: PositionType::Absolute, left: u(STATUS.x), top: u(STATUS.y + 2.0 * STATUS_STEP), width: u(1200.0), height: u(STATUS_STEP), ..default() };
+            r.spawn(node).with_children(|b| {
+                c.text_in(b, FontKind::Menu, &line, 0.0, 0.0, false, bright);
+            });
+        }
         let main = Node { position_type: PositionType::Absolute, left: u(EDGE), right: u(EDGE), top: u(EDGE), bottom: u(EDGE), ..default() };
         r.spawn(main).with_children(|m| {
             // The information box.
@@ -156,11 +171,19 @@ fn spawn(commands: &mut Commands, c: &mut Ctx, s: &Session, view: Option<&Roulet
             let (column, info_w) = crate::casino_hud::info_fit(INFO.x, ROW_X, VALUE_X, 16.0, &widths);
             let info = Node { position_type: PositionType::Absolute, left: u(INFO_IN), bottom: u(INFO_IN), width: u(info_w), height: u(INFO.y), ..default() };
             m.spawn(info).with_children(|b| {
-                crate::casino_hud::glass(b, ROW_X, 2.0, info_w - ROW_X * 2.0, (rows.len() - 1) as f32 * ROW_STEP + 30.0);
-                c.image(b, "interface\\shared\\line\\fade_to_top.dds", at(0.0, 0.0, THICK, FADE), bright);
-                c.image(b, "interface\\shared\\line\\solid.dds", at(0.0, FADE - THICK, THICK, INFO.y - FADE), bright);
-                c.image(b, "interface\\shared\\line\\solid.dds", at(0.0, INFO.y - THICK, info_w - FADE, THICK), bright);
-                c.image(b, "interface\\shared\\line\\fade_to_right.dds", at(info_w - FADE - THICK, INFO.y - THICK, FADE, THICK), bright);
+                if crate::vector_menu::on() {
+                    // Sharp: lockpicking's bracket in vector over the boxes' backing
+                    // (`crate::lockpick::screen::sharp_info_box`) [design:
+                    // "check all box UIs and make sure they have their Sharp font
+                    // version"]. The game's font keeps upstream's glass and pictures.
+                    crate::lockpick::screen::sharp_info_box(b, c, 0.0, 0.0, info_w, INFO.y, bright);
+                } else {
+                    crate::casino_hud::glass(b, ROW_X, 2.0, info_w - ROW_X * 2.0, (rows.len() - 1) as f32 * ROW_STEP + 30.0);
+                    c.image(b, "interface\\shared\\line\\fade_to_top.dds", at(0.0, 0.0, THICK, FADE), bright);
+                    c.image(b, "interface\\shared\\line\\solid.dds", at(0.0, FADE - THICK, THICK, INFO.y - FADE), bright);
+                    c.image(b, "interface\\shared\\line\\solid.dds", at(0.0, INFO.y - THICK, info_w - FADE, THICK), bright);
+                    c.image(b, "interface\\shared\\line\\fade_to_right.dds", at(info_w - FADE - THICK, INFO.y - THICK, FADE, THICK), bright);
+                }
                 for (i, (title, value)) in rows.iter().enumerate() {
                     let y = i as f32 * ROW_STEP;
                     c.text_in(b, FontKind::Menu, title, ROW_X, y, false, bright);
@@ -173,7 +196,7 @@ fn spawn(commands: &mut Commands, c: &mut Ctx, s: &Session, view: Option<&Roulet
             let buttons = [
                 (tr("Place Bet"), h(KeyCode::KeyW), RouletteInput::Place, betting && s.can_place()),
                 (tr("Remove Bet"), h(KeyCode::KeyF), RouletteInput::Remove, betting && any),
-                (tr("Finish Bet"), h(KeyCode::KeyS), RouletteInput::Spin, betting && any),
+                (tr("Finish Bet"), h(KeyCode::KeyS), RouletteInput::Spin, betting && s.can_finish()),
                 (tr("Decrease Bet"), h(KeyCode::KeyQ), RouletteInput::Decrease, betting && s.bet > s.table.min_bet),
                 (tr("Increase Bet"), h(KeyCode::KeyE), RouletteInput::Increase, betting && s.bet < s.table.max_bet),
                 (tr("Exit"), h(KeyCode::KeyR), RouletteInput::Exit, betting),

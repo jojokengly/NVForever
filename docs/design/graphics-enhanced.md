@@ -1016,6 +1016,12 @@ soft but grainy unless TAA is the anti-aliasing, which it is meant for). Matters
 shadows on. The names are engineering choices; Bevy's PCSS is not offered (it needs the
 `experimental_pbr_pcss` feature).
 
+[design] Automatic play from the Android launcher starts with Smooth shadow filtering.
+A saved Shadow filtering choice takes precedence. Selecting the Battery mobile preset
+sets the same row to Fast, while Balanced and Quality set it to Smooth.
+Explicit graphics profiles, render captures and desktop launches use their
+existing defaults. Fast has harder shadow edges than Smooth.
+
 ### 3.10 Field of view, vertical sync, frame-rate limit (Display page)
 
 Settings rows that are not improvements and do not change the vanilla picture unless chosen:
@@ -1311,8 +1317,8 @@ Where a placed road, rock or cliff meets the landscape, the mesh's lower edge ta
 landscape's own colour and shading over a short height band, so a broken asphalt shoulder
 reads as ground-lit dirt instead of a hard seam (#2661). Off by default and in `vanilla`,
 left out of `enhanced` (false in both looks, so `quality.rs::enhanced_keys` leaves it out;
-a test says so) until the maintainer decides; the settings row is under Graphics > Detail
-and Distance after the terrain rows, kept in the INI like them, `--graphics-only
+a test says so) until the maintainer decides; the settings row is under Graphics > Advanced
+with the terrain rows (#5521), kept in the INI like them, `--graphics-only
 mesh-terrain-blend` on the command line. Skyrim Community Shaders has a Terrain Blending
 feature; the design is our own. Every band, angle, resolution and selection rule below is
 NVForever's choice [design], not a fact about the original game or another renderer.
@@ -2068,7 +2074,7 @@ it on nor logs it.
 about the original game and never used to explain a difference from it. Off by default and
 in no preset, `--graphics enhanced` (`Graphics::preset(Preset::Enhanced)`) included (a test
 checks it); only the settings page's `enhanced` row went with the menu overhaul. The row
-"Heat haze (experimental)" (Graphics > Lighting and Effects) or `--graphics-only heat-haze`
+"Heat haze (experimental)" (Graphics > Advanced) or `--graphics-only heat-haze`
 turns it on. Code: `heat_haze.rs`, `heat_haze.wesl`.
 
 - **What.** The shimmer over hot ground in the distance: on a hot, clear day the far ground
@@ -2203,7 +2209,7 @@ mist, so it was reframed (on the issue): a **thin dust haze that thickens with d
 toward the ground, far ridges fading in layers, warmer toward the sun**, outdoors only, as
 far as the shown weather's own fog leaves room for it. The `enhanced` row the issue named no
 longer exists (the settings menu overhaul); the haze is a row of its own, "Desert haze
-(experimental)" under Graphics > Lighting and Effects, off by default and in every preset.
+(experimental)" under Graphics > Advanced, off by default and in every preset.
 
 - **Technique.** Exponential height fog: the density falls as e^(-k y) with the height y
   above a base height, integrated in closed form along the view ray from the camera to the
@@ -2603,7 +2609,7 @@ past the lamps' room (a menu scene's), which costs the lamps their maps until th
 [design] An addition of NVForever's own. The original's placed lights cast no shadows, and
 no LIGH of the masters sets the Spot Shadow flag [observed:
 docs/handoff/esm-data-audit-2026-10-25.md, item 6], so lamps light the rooms behind their
-walls. The row ALC shadows (Graphics › Shadows; `--light-shadows[=performance|quality|off]`)
+walls. The row ALC shadows (Graphics › Advanced; `--light-shadows[=performance|quality|off]`)
 offers Off, Performance or Quality, as the Sun shadows row does
 (`engine/nvforever/src/light_shadows.rs`). It is built as the sun's shadows are ([design, #3074],
 2026-11-18: "look how sun shadows are calculated and do the same", "use the same
@@ -3100,8 +3106,8 @@ difference from the original's frames. With the weather's distance fog alone eve
 fades to the same flat fog colour, so the Mojave's ranges stack into one band. With this row
 far land takes on the sky's colours by distance instead: bluer and paler with distance under
 a blue noon sky, warmer under a dusk sky, brighter toward the sun, so successive ridgelines
-separate. The row is "Aerial perspective (experimental)" under Graphics > Lighting and
-Effects, after Desert haze, off by default and in every preset (the `enhanced` row the issue
+separate. The row is "Aerial perspective (experimental)" under Graphics > Advanced,
+after the Volumetric light rows, off by default and in every preset (the `enhanced` row the issue
 text would have used no longer exists since the settings menu overhaul). Code: `aerial.rs`,
 fog.rs `GAME_FOG`, a patch of the vendored bevy_pbr fog uniform.
 
@@ -3245,7 +3251,7 @@ fog.rs `GAME_FOG`, a patch of the vendored bevy_pbr fog uniform.
 [design, #2995] An addition of NVForever's own, an engineering choice for the enhanced look:
 not a fact about the original game, never a parity item, and never to be used to explain a
 difference from the original's frames (`vanilla` stays the parity picture). The row "Night
-sky detail (experimental)" (Graphics > Lighting and Effects, after Aerial perspective) is off by
+sky detail (experimental)" (Graphics > Advanced, after Aerial perspective) is off by
 default and in every preset, `--graphics enhanced` included (`graphics.rs` test). Issue #2995
 predates the settings menu overhaul; the old `enhanced` row no longer exists, so this is a
 row of its own. `--graphics-only night-sky-detail` and a `--graphics-cycle` set turn it on
@@ -3771,7 +3777,7 @@ not a fact about the original game, never a parity item, and never to be used to
 difference from the original's frames. Placed lights exist only with their cell (world.rs,
 lights.rs), so past the loaded 5 x 5 cells no lamp is drawn and a town at night is a dark
 shape until its cells load. With the row "Distant lights (experimental)" (Graphics >
-Detail and Distance, the last row, with the other distance rows; it needs no other row:
+Advanced, with the sky and air rows since #5521; it needs no other row:
 it does not draw on the distant LOD) on, the placed lights of the cells beyond the loaded ones, and the
 statics that are the places' lights, show as small glows. Sprites only: no light entity, no
 shadow, no game state. Code: `distant_lights.rs`, `distant_lights.wesl`,
@@ -4035,7 +4041,7 @@ what the feature mostly shows.
 [design, #2991, #3032] An addition of NVForever's own, an engineering choice for the enhanced look:
 not a fact about the original game (which draws its weather's cloud layers as flat textures on
 the sky dome, sky.rs), never a parity item, and never to be used to explain a difference from
-the original's frames. The row "Volumetric clouds (experimental)" (Graphics > Lighting and Effects:
+the original's frames. The row "Volumetric clouds (experimental)" (Graphics > Advanced:
 Off, Performance, Normal, High) or `--graphics-only volumetric-clouds` (Normal;
 `volumetric-clouds-performance`, `volumetric-clouds-high`) turns it on.
 
@@ -4830,7 +4836,9 @@ the run lights as with the row off, the sky's light reaching every surface (log 
 "authored reflections: on, but no authored set in the mount reads a cube ..." and
 "physical PBR: the sky's image-based light is attached to a world camera"). With the row off, authored metals keep the hold in views without a cube and
 `metal_gain` against the sky's light (nif_material.rs `METAL_DEF`). Two cubes at once (the
-sky's for all, the room's for authored materials) are a follow-up.
+sky's for all, the room's for authored materials) are a follow-up. The ray-traced bounce
+light acts in both cases, in the place of the cube's diffuse light and of the flat ambient,
+the reflections left as they are (rtgi-volume.md "Under Physical lighting").
 
 The reflection cube (reflection_sky.rs) is built in display values, as in the display-value
 look: its sun lobe, its ground and its room mix the directional light with the weather's or
@@ -4850,7 +4858,7 @@ original's frames. Off in both presets; with every row below off, the picture is
 display-value lighting of world.md §8 unchanged. Every value in the table below is an
 engineering choice tuned by eye on this machine (`[design]`) unless the row says otherwise.
 
-**Physical PBR lighting** (`physical-pbr`, Graphics > Lighting and Effects; read once at
+**Physical PBR lighting** (`physical-pbr`, Graphics > Advanced; read once at
 the start, so a change applies at the next start; in a build with the developer aids,
 `NVF_PHYSICAL_PBR=1` / `0` overrides the row, settings.rs `physical_pbr_after_ini`).
 The display-value lighting sum (world.md §8) is replaced by linear lighting:
@@ -4992,6 +5000,7 @@ The display-value lighting sum (world.md §8) is replaced by linear lighting:
 | `MACRO_FALLOFF_START`, `MACRO_THIN_RISE`, `MACRO_THIN_DECAY` | 0.35, 0.22, 0.55 | [design] |
 | the macro horizon's bias | §3.1's view-ray `DEPTH_BIAS` (0.15 % of the distance), at most 5 % of `MACRO_RADIUS` | [design] since #5168, in place of `MACRO_HORIZON_BIAS` (a cosine bias of 0.04) |
 | `MACRO_FADE_START`, `MACRO_FADE_END` | 3,200, 6,500 units | [design] |
+| the macro horizon's reach on screen | at most 1.6 × §3.1's `MAX_SCREEN_RADIUS` × the picture's height (128 pixels at 1080 lines); under 4 pixels the sky visibility is 1 | [design] since #5373: before it the cap missed the height (0.12 pixels), so the channel was always 1 and darkened nothing |
 | `CONTACT_STEPS`, `CONTACT_LENGTH`, `CONTACT_FADE_START`, `CONTACT_FADE_END` | 12, 24 units (at most 24 px on screen), 160, 380 units | [design] |
 | sky visibility indoors (ssao.rs) | 0.25 | [design] |
 
@@ -5006,7 +5015,7 @@ Carried over from #3828's branch and the work after it on mfangless's experiment
 
 [design, #1503] An addition of NVForever's own, as §3.25: not a fact about the original,
 never a parity item. All of it is behind **Subsurface scattering**
-(`subsurface-scattering`, Graphics > Lighting and Effects, after Physical lighting; read
+(`subsurface-scattering`, Graphics > Advanced, after Physical lighting; read
 once at the start; greyed without Physical lighting and off in a run without it; in a build
 with the developer aids `NVF_SSS=1` / `0` overrides the row). Which shapes
 count is read from the data: skin from the skin shader and FaceGen heads, eyes from the
@@ -5137,8 +5146,8 @@ Community Shaders code was read or used (the clean-room rule of #1503).
 **Carried over** from #3828's branch (its split, part 4, #4264, after §3.25's part 5).
 
 [design, #3827] An addition of NVForever's own, as §3.25: not a fact about the original,
-never a parity item. **Screen-space bounce light** (`ssgi`, Graphics > Lighting and
-Effects, after Subsurface scattering; a live switch; in a build with the developer aids
+never a parity item. **Screen-space bounce light** (`ssgi`, Graphics > Advanced,
+after Subsurface scattering; a live switch; in a build with the developer aids
 `NVF_SSGI=1` / `0` / `debug` overrides the row) adds one bounce of diffuse light from the
 lit picture onto nearby surfaces (`ssgi.rs`, `ssgi.wesl`), on the world camera after any
 temporal upscaler and before bloom and tonemapping:
@@ -5583,9 +5592,9 @@ GPU time is the `nvf_underwater_caustics` span in either placement.
 - Cloud shadows (#2670) and terrain shadows (#2671) on the sun: the shared plumbing, one
   visibility factor on the sun's direct light, is in [sun-visibility.md](sun-visibility.md).
   Cloud shadows is the settings row Cloud shadows (experimental) (`cloud-shadows`,
-  Graphics › Shadows),
+  Graphics › Advanced),
   off by default and in both presets until its strength is calibrated
   ([sun-visibility.md §7-§8](sun-visibility.md#7-the-switch-stage-c2)). Terrain shadows is
-  the row Terrain shadows (experimental) (`terrain-shadows`, Graphics › Shadows, after Cloud
+  the row Terrain shadows (experimental) (`terrain-shadows`, Graphics › Advanced, after Cloud
   shadows), off by default and in both presets until its softness and bias are tuned
   ([terrain-shadows.md](terrain-shadows.md)).

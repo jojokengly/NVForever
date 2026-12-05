@@ -18,7 +18,7 @@
 //!   then [observed: hud.md §14.3]), the area is hidden and its clock stands still
 //!   [design], so a message is not used up behind a menu ([`held`], issue #1239).
 
-use crate::interface::{amber, at, bc_supported, face, file_name, plain_font, set_text, u, Face, Picture, Pictures, Set};
+use crate::interface::{amber, at, bc_supported, file_name, plain_font, set_text, u, Face, Picture, Pictures, Set};
 use crate::message_menu::MessagePanel;
 use crate::script_events::Note;
 use bevy::image::CompressedImageFormatSupport;
@@ -48,6 +48,17 @@ const LEADING: f32 = 2.0;
 /// The text is broken at what is left of the area's width [hypothesis: the screenshot's
 /// text breaks between 228 and 336 units, §4].
 pub(crate) const WRAP: f32 = AREA_WIDTH - TEXT_X;
+
+/// The width the text is broken at: [`WRAP`], or while Sharp what is left to where the
+/// vector bracket's line ends (`crate::vector_hud::MESSAGE_LINE_END`), so the text ends
+/// under it [design: "Yes, wrap at the line"].
+pub(crate) fn wrap(sharp: bool) -> f32 {
+    if sharp {
+        crate::vector_hud::MESSAGE_LINE_END - TEXT_X
+    } else {
+        WRAP
+    }
+}
 /// The bracket is drawn fainter than the icon and the text.
 pub(crate) const BRACKET_STRENGTH: f32 = 0.65;
 
@@ -161,7 +172,7 @@ impl CornerMessages {
 /// The text's lines, from the area's corner.
 pub fn layout(text: &str, font: &Font) -> Vec<Set> {
     let pitch = font.size + LEADING;
-    let lines = font.lines(text.trim(), Some(WRAP));
+    let lines = font.lines(text.trim(), Some(wrap(crate::vector_font::sharp())));
     lines.into_iter().enumerate().map(|(i, line)| Set { line, x: TEXT_X, base: TEXT_BASE + pitch * i as f32 }).collect()
 }
 
@@ -175,7 +186,7 @@ struct Kit {
 
 impl Kit {
     fn load(data: Option<&GameData>, images: &mut Assets<Image>, bc: bool) -> Kit {
-        Kit { face: face(FONT, plain_font(36.0, 17.0), data, images, bc), pictures: Pictures::load(data) }
+        Kit { face: crate::interface::screen_face(FONT, plain_font(36.0, 17.0), data, images, bc), pictures: Pictures::load(data) }
     }
 
     fn picture(&mut self, path: &str, data: Option<&GameData>, images: &mut Assets<Image>, bc: bool) -> Option<Picture> {
@@ -238,7 +249,9 @@ fn spawn_area(commands: &mut Commands, note: &Note, kit: &mut Kit, data: Option<
         let [x, y, w, h] = BRACKET;
         match bracket {
             Some(p) => {
-                a.spawn((at(x, y, w, h), picture(p, faint), Part(BRACKET_STRENGTH)));
+                // In vector while Sharp (`crate::vector_hud`) [design:
+                // "the top item notification decoration is still not vector"].
+                a.spawn((at(x, y, w, h), picture(p, faint), Part(BRACKET_STRENGTH), crate::vector_hud::Decor::new(crate::vector_hud::Decoration::MessageBracket)));
             }
             // Without the game's picture: a line across and a shorter one down.
             None => {
@@ -284,7 +297,7 @@ fn draw(
     mut pictures: Query<(&mut ImageNode, &Part)>,
     mut texts: Query<(&mut TextColor, &Part)>,
     mut fills: Query<&mut BackgroundColor, With<Fill>>,
-    mut kit: Local<Option<Kit>>,
+    mut kit: Local<crate::interface::Kept<Kit>>,
     state: Option<Res<State<crate::PlayState>>>,
     driven: Option<Res<crate::player::ViewDriven>>,
     (kill_cam, vats, photo, mut rebuild): (Option<Res<crate::kill_cam::KillCam>>, Option<Res<crate::vats_mode::VatsMode>>, Option<Res<crate::photo_mode::PhotoMode>>, crate::interface::HudRebuild),
@@ -329,7 +342,12 @@ fn draw(
     }
     // The HUD's scale changed (split screen): the message on screen is drawn again at it.
     let rebuilt = rebuild.stale();
-    let changed = corner.bypass_change_detection().step(time.delta_secs()) || rebuilt;
+    // The Menu Font row changed the letters (`crate::interface::Kept`): the message on
+    // screen is drawn again in the new ones, not logged again [design: the smoke tour of
+    // 2026-12-01, a message shown before the switch stayed in the old letters].
+    let relettered = kit.get().is_some() && kit.stale();
+    let stepped = corner.bypass_change_detection().step(time.delta_secs());
+    let changed = stepped || rebuilt || relettered;
     sync_count(&mut script, corner.total());
     let strength = corner.strength();
     if changed {
@@ -340,14 +358,16 @@ fn draw(
         }
         if let Some(note) = corner.showing() {
             let bc = bc_supported(formats.as_deref());
-            let kit = kit.get_or_insert_with(|| Kit::load(data.as_deref(), &mut images, bc));
-            info!(
-                "corner message: \"{}\" for {} s, icon {} ({} waiting)",
-                note.text.replace('\n', " / "),
-                seconds(note),
-                note.icon.as_deref().map_or("default".into(), file_name),
-                corner.waiting()
-            );
+            let kit = kit.get_or_make(|| Kit::load(data.as_deref(), &mut images, bc));
+            if stepped || rebuilt {
+                info!(
+                    "corner message: \"{}\" for {} s, icon {} ({} waiting)",
+                    note.text.replace('\n', " / "),
+                    seconds(note),
+                    note.icon.as_deref().map_or("default".into(), file_name),
+                    corner.waiting()
+                );
+            }
             spawn_area(&mut commands, note, kit, data.as_deref(), &mut images, bc, strength);
         }
         return;
@@ -682,7 +702,7 @@ mod tests {
         assert_eq!(run_query_num(app.world_mut(), "SetFunctionValue (GetNumQueuedCornerMessages)"), 1.0);
 
         // Frame 2: console runs MessageEx -> ClearMessageQueue -> MessageEx in one frame.
-        let call = |line: &str| crate::console::ConsoleCall { line: line.into(), selected: None, active_quest: None };
+        let call = |line: &str| crate::console::ConsoleCall::programmatic(line.into(), None);
         {
             let mut script = app.world_mut().resource_mut::<ScriptState>();
             script.console.push(call("MessageEx \"pre-clear\""));
@@ -744,7 +764,7 @@ mod tests {
         use crate::script::ScriptState;
 
         let mut app = run_scripts_test_app();
-        let call = |line: &str| crate::console::ConsoleCall { line: line.into(), selected: None, active_quest: None };
+        let call = |line: &str| crate::console::ConsoleCall::programmatic(line.into(), None);
 
         // Frame 1: two messages sit in CornerMessages from the prior frame.
         {

@@ -56,6 +56,12 @@ pub struct PostEffects {
     pub params: Vec4,
 }
 
+/// Unscaled base [`PostEffects`] parameters from Graphics settings (`graphics.rs`), kept
+/// beside [`PostEffects`] so visual presets (`tone_presets.rs`) can rescale bloom and
+/// sharpening live without re-running `apply_graphics`.
+#[derive(Component, Clone, Copy, Debug, PartialEq)]
+pub struct PostEffectsBase(pub Vec4);
+
 impl PostEffects {
     #[allow(dead_code)]
     pub fn new(bloom: bool, sharpen: bool) -> Self {
@@ -70,10 +76,35 @@ impl PostEffects {
         };
         PostEffects { params: Vec4::new(threshold, knee, if bloom { intensity } else { 0.0 }, if sharpen { SHARPENING } else { 0.0 }) }
     }
+
+    /// Apply a visual preset's `[bloom]` and `[post]` sharpening controls onto `base`
+    /// parameters. Neutral defaults (`BloomPreset::default()`, `sharpening = 1.0`) return
+    /// `base` bit-identically; off switches (`z == 0` or `w == 0`) stay off.
+    pub fn with_preset(base: Vec4, bloom: crate::tone_presets::BloomPreset, post: crate::tone_presets::PostPreset) -> Self {
+        if bloom.is_default() && post.sharpening == 1.0 {
+            return PostEffects { params: base };
+        }
+        let threshold = if base.z > 0.0 { (base.x + bloom.threshold).clamp(0.1, 2.0) } else { base.x };
+        let intensity = if base.z > 0.0 { (base.z * bloom.intensity).clamp(0.0, 3.0) } else { 0.0 };
+        let sharpen = if base.w > 0.0 { (base.w * post.sharpening).clamp(0.0, 1.0) } else { 0.0 };
+        PostEffects { params: Vec4::new(threshold, base.y, intensity, sharpen) }
+    }
 }
 
 fn effective_glow_intensity(base: f32, physical: bool, interior: bool) -> f32 {
     if physical && interior { base * 0.60 } else { base }
+}
+
+/// Apply a visual preset's `[bloom]` controls onto the HDR light glow's intensity and
+/// low-frequency halation boost. Default returns `(base_intensity, GLOW_LOW_FREQUENCY_BOOST)`
+/// bit-identically.
+fn glow_with_preset(base_intensity: f32, bloom: crate::tone_presets::BloomPreset) -> (f32, f32) {
+    if bloom.is_default() {
+        return (base_intensity, GLOW_LOW_FREQUENCY_BOOST);
+    }
+    let intensity = (base_intensity * bloom.intensity).clamp(0.0, GLOW_MODIFIED_MAX.max(base_intensity));
+    let low_freq = (GLOW_LOW_FREQUENCY_BOOST + bloom.halation).clamp(0.0, crate::tone_presets::BLOOM_HALATION_RANGE.1);
+    (intensity, low_freq)
 }
 
 /// A camera whose bloom is the light glow ([`glow_bloom`], strength from the image space).
@@ -212,6 +243,8 @@ pub fn modified_bright_pass(scale: f32, scale_ratio: f32, clamp_ratio: f32) -> P
 fn image_space_glow(
     sky: Option<Res<crate::sky::SkyState>>,
     screen: Option<Res<crate::imagespace::ScreenModifiers>>,
+    presets: Option<Res<crate::tone_presets::TonePresets>>,
+    creator: Option<Res<nvf_play::creator::CreatorMenu>>,
     mut cams: Query<(&mut bevy::post_process::bloom::Bloom, Option<&mut BrightPass>), With<ImageSpaceGlow>>,
     mut told: Local<f32>,
 ) {
@@ -220,11 +253,14 @@ fn image_space_glow(
     let hdr = &sky.cinematic().hdr;
     let physical = nvf_assets::authored::physical_pbr();
     let interior = sky.interior.is_some();
-    let intensity = effective_glow_intensity(
+    let base_intensity = effective_glow_intensity(
         modified_glow(glow_intensity(hdr), ratio(fnv_world::imagespace::HDR_BRIGHT_SCALE)),
         physical,
         interior,
     );
+    let in_studio = creator.as_deref().is_some_and(nvf_play::creator::CreatorMenu::in_studio);
+    let bloom_preset = presets.as_deref().map_or(crate::tone_presets::BloomPreset::default(), |t| t.effective_values(in_studio).bloom);
+    let (intensity, low_freq) = glow_with_preset(base_intensity, bloom_preset);
     let pass = modified_bright_pass(hdr.v[fnv_world::imagespace::HDR_BRIGHT_SCALE], ratio(fnv_world::imagespace::HDR_BRIGHT_SCALE), ratio(fnv_world::imagespace::HDR_BRIGHT_CLAMP));
     if (pass.strength - *told).abs() > 0.05 {
         info!("light glow: bright pass {:.2} (Bright Scale {:.1})", pass.strength, hdr.v[fnv_world::imagespace::HDR_BRIGHT_SCALE]);
@@ -234,11 +270,44 @@ fn image_space_glow(
         if b.intensity != intensity {
             b.intensity = intensity;
         }
+        if b.low_frequency_boost != low_freq {
+            b.low_frequency_boost = low_freq;
+        }
         if let Some(mut e) = effects {
             let params = Vec4::new(pass.threshold, e.params.y, pass.strength, -pass.step);
             if e.params != params {
                 e.params = params;
             }
+        }
+    }
+}
+
+/// Rescale [`PostEffects`] from [`PostEffectsBase`] whenever the active visual preset,
+/// character creator studio state, or base graphics switches change.
+fn sync_post_effects_preset(
+    presets: Option<Res<crate::tone_presets::TonePresets>>,
+    creator: Option<Res<nvf_play::creator::CreatorMenu>>,
+    mut was_studio: Local<bool>,
+    mut cams: Query<(Ref<PostEffectsBase>, &mut PostEffects)>,
+) {
+    let in_studio = creator.as_deref().is_some_and(nvf_play::creator::CreatorMenu::in_studio);
+    let studio_changed = in_studio != *was_studio;
+    *was_studio = in_studio;
+    let preset_changed = studio_changed || presets.as_ref().is_some_and(|p| p.is_changed());
+    let (bloom, post) = presets.as_deref().map_or(
+        (crate::tone_presets::BloomPreset::default(), crate::tone_presets::PostPreset::default()),
+        |t| {
+            let p = t.effective_values(in_studio);
+            (p.bloom, p.post)
+        },
+    );
+    for (base, mut fx) in &mut cams {
+        if !preset_changed && !base.is_changed() {
+            continue;
+        }
+        let want = PostEffects::with_preset(base.0, bloom, post);
+        if fx.params != want.params {
+            fx.params = want.params;
         }
     }
 }
@@ -254,7 +323,7 @@ impl Plugin for PostPlugin {
             ExtractComponentPlugin::<BrightPass>::default(),
             UniformComponentPlugin::<BrightPass>::default(),
         ))
-        .add_systems(PostUpdate, image_space_glow);
+        .add_systems(PostUpdate, (image_space_glow, sync_post_effects_preset));
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else { return };
         render_app
             .add_systems(RenderStartup, init_pipelines)
@@ -278,8 +347,9 @@ impl Plugin for PostPlugin {
 #[derive(Resource)]
 pub(crate) struct PostPipelines {
     /// One texture, sampler, uniform (bright, blurs); and with the glow (composite).
-    single: BindGroupLayoutDescriptor,
+    single_resolved: BindGroupLayout,
     composite_layout: BindGroupLayoutDescriptor,
+    composite_resolved: BindGroupLayout,
     sampler: Sampler,
     base: RenderPipelineDescriptor,
     /// bright, blur_across, blur_down (all into GLOW_FORMAT).
@@ -340,7 +410,9 @@ fn init_pipelines(mut commands: Commands, device: Res<RenderDevice>, assets: Res
     };
     let glow = queue(["bright", "blur_across", "blur_down"]);
     let glow_hdr = queue(["bright_hdr", "blur_across_fine", "blur_down_fine"]);
-    commands.insert_resource(PostPipelines { single, composite_layout, sampler, base, glow, glow_hdr, composite: HashMap::default() });
+    let single_resolved = cache.get_bind_group_layout(&single);
+    let composite_resolved = cache.get_bind_group_layout(&composite_layout);
+    commands.insert_resource(PostPipelines { single_resolved, composite_layout, composite_resolved, sampler, base, glow, glow_hdr, composite: HashMap::default() });
 }
 
 fn prepare<C: Component>(
@@ -449,7 +521,7 @@ fn glow_and_composite<C>(
     let ids = if hdr { &pipelines.glow_hdr } else { &pipelines.glow };
     let glow: Option<Vec<_>> = ids.iter().map(|id| cache.get_render_pipeline(*id)).collect();
     let Some(glow) = glow else { return };
-    let single: BindGroupLayout = cache.get_bind_group_layout(&pipelines.single);
+    let single = &pipelines.single_resolved;
     // GPU time of the pass (recorded with --log-frame-times, graphics.rs).
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
@@ -457,21 +529,21 @@ fn glow_and_composite<C>(
     let post = target.post_process_write();
     if bloom {
         let bright = PostBindGroupCache::get_or_insert(&mut bg_cache.single, (post.source.id(), buf_id), || {
-            device.create_bind_group("post_bright", &single, &BindGroupEntries::sequential((post.source, &pipelines.sampler, binding.clone())))
+            device.create_bind_group("post_bright", single, &BindGroupEntries::sequential((post.source, &pipelines.sampler, binding.clone())))
         });
         draw(ctx, "post_bright_pass", &pv.a.default_view, glow[0], &bright, offset);
         let across = PostBindGroupCache::get_or_insert(&mut bg_cache.single, (pv.a.default_view.id(), buf_id), || {
-            device.create_bind_group("post_across", &single, &BindGroupEntries::sequential((&pv.a.default_view, &pipelines.sampler, binding.clone())))
+            device.create_bind_group("post_across", single, &BindGroupEntries::sequential((&pv.a.default_view, &pipelines.sampler, binding.clone())))
         });
         draw(ctx, "post_blur_across_pass", &pv.b.default_view, glow[1], &across, offset);
         let down = PostBindGroupCache::get_or_insert(&mut bg_cache.single, (pv.b.default_view.id(), buf_id), || {
-            device.create_bind_group("post_down", &single, &BindGroupEntries::sequential((&pv.b.default_view, &pipelines.sampler, binding.clone())))
+            device.create_bind_group("post_down", single, &BindGroupEntries::sequential((&pv.b.default_view, &pipelines.sampler, binding.clone())))
         });
         draw(ctx, "post_blur_down_pass", &pv.a.default_view, glow[2], &down, offset);
     }
-    let layout = cache.get_bind_group_layout(&pipelines.composite_layout);
+    let layout = &pipelines.composite_resolved;
     let bind_group = PostBindGroupCache::get_or_insert(&mut bg_cache.composite, (post.source.id(), pv.a.default_view.id(), buf_id), || {
-        device.create_bind_group("post_composite", &layout, &BindGroupEntries::sequential((post.source, &pipelines.sampler, binding, &pv.a.default_view)))
+        device.create_bind_group("post_composite", layout, &BindGroupEntries::sequential((post.source, &pipelines.sampler, binding, &pv.a.default_view)))
     });
     draw(ctx, "post_composite_pass", post.destination, composite, &bind_group, offset);
     span.end(ctx.command_encoder());
@@ -560,5 +632,32 @@ mod tests {
         assert!((effective_glow_intensity(0.10, true, true) - 0.06).abs() < 1e-6);
         assert_eq!(effective_glow_intensity(0.10, true, false), 0.10);
         assert_eq!(effective_glow_intensity(0.10, false, true), 0.10);
+    }
+
+    #[test]
+    fn visual_preset_bloom_and_sharpening_respect_switches_and_default_noop() {
+        let base = PostEffects::new_with_hdr_glow(true, true, false).params;
+        assert_eq!(
+            PostEffects::with_preset(base, crate::tone_presets::BloomPreset::default(), crate::tone_presets::PostPreset::default()).params,
+            base,
+            "default preset is bit-identical"
+        );
+        let bloom = crate::tone_presets::BloomPreset { intensity: 1.5, threshold: -0.1, halation: 0.25 };
+        let post = crate::tone_presets::PostPreset { sharpening: 0.5, ..Default::default() };
+        let scaled = PostEffects::with_preset(base, bloom, post).params;
+        assert!((scaled.x - (base.x - 0.1)).abs() < 1e-6);
+        assert!((scaled.z - base.z * 1.5).abs() < 1e-6);
+        assert!((scaled.w - base.w * 0.5).abs() < 1e-6);
+
+        // Off graphics switches remain off regardless of preset multipliers.
+        let bloom_off = PostEffects::new_with_hdr_glow(false, false, false).params;
+        let still_off = PostEffects::with_preset(bloom_off, bloom, post).params;
+        assert_eq!(still_off.z, 0.0);
+        assert_eq!(still_off.w, 0.0);
+
+        // HDR glow scaling + halation boost.
+        assert_eq!(glow_with_preset(0.09, crate::tone_presets::BloomPreset::default()), (0.09, GLOW_LOW_FREQUENCY_BOOST));
+        let (gi, lf) = glow_with_preset(0.09, bloom);
+        assert!((gi - 0.135).abs() < 1e-6 && (lf - 0.25).abs() < 1e-6);
     }
 }

@@ -54,6 +54,9 @@ pub struct CasterGrid {
     cells: HashMap<IVec3, Vec<Entity>>,
     everywhere: EntityHashSet,
     at: EntityHashMap<Place>,
+    /// Bumped only when a mesh enters, leaves, or changes cell/Everywhere (moving within
+    /// the same 1024-unit cell leaves `gen` unchanged) [design].
+    gen: u64,
 }
 
 /// The cell a point lies in.
@@ -62,6 +65,11 @@ pub fn cell_of(p: Vec3) -> IVec3 {
 }
 
 impl CasterGrid {
+    /// Wrapping generation bumped whenever any bucket's membership changes [design].
+    pub fn generation(&self) -> u64 {
+        self.gen
+    }
+
     /// File a mesh by its bounds' centre and bounding radius; `bounded` false (no bounds, or
     /// not culled) lists it for every light. Moving within its cell costs a lookup.
     pub fn place(&mut self, e: Entity, centre: Vec3, radius: f32, bounded: bool) {
@@ -77,6 +85,7 @@ impl CasterGrid {
             }
         }
         self.at.insert(e, place);
+        self.gen = self.gen.wrapping_add(1);
     }
 
     /// Take a mesh out.
@@ -91,9 +100,11 @@ impl CasterGrid {
                         self.cells.remove(&c);
                     }
                 }
+                self.gen = self.gen.wrapping_add(1);
             }
             Some(Place::Everywhere) => {
                 self.everywhere.remove(&e);
+                self.gen = self.gen.wrapping_add(1);
             }
             None => {}
         }
@@ -183,6 +194,8 @@ fn bounds(t: &GlobalTransform, aabb: Option<&Aabb>, no_culling: bool) -> (Vec3, 
     }
 }
 
+type CandidateKey = ([u32; 3], u32, u64);
+
 /// Keep the grid up to date and give each drawing lamp its candidates.
 #[allow(clippy::too_many_arguments)]
 fn caster_candidates(
@@ -190,6 +203,8 @@ fn caster_candidates(
     hold: Res<HoldLightShadowMaps>,
     mut out: ResMut<NvfShadowCasterCandidates>,
     mut grid: Local<Option<CasterGrid>>,
+    mut cache: Local<EntityHashMap<CandidateKey>>,
+    mut active: Local<EntityHashSet>,
     all: Query<Meshes, With<Mesh3d>>,
     changed: Query<Meshes, ChangedMeshes>,
     (mut gone, mut unbounded, mut culled): (RemovedComponents<Mesh3d>, RemovedComponents<Aabb>, RemovedComponents<NoFrustumCulling>),
@@ -198,6 +213,7 @@ fn caster_candidates(
     if settings.choice == 0 || !grid_on() {
         // Off: no grid; switched on again it is built anew.
         *grid = None;
+        cache.clear();
         if !out.lights.is_empty() {
             out.lights.clear();
         }
@@ -225,6 +241,7 @@ fn caster_candidates(
         gone.clear();
         unbounded.clear();
         culled.clear();
+        cache.clear();
         let mut g = CasterGrid::default();
         for (e, t, aabb, no_culling) in &all {
             let (c, r, b) = bounds(t, aabb, no_culling);
@@ -237,9 +254,12 @@ fn caster_candidates(
     FILED.store(filed as u64, Relaxed);
     EVERYWHERE.store(everywhere as u64, Relaxed);
     // The lamps drawing this frame (shadows switched on, a slot of the game's): looked up by
-    // the slots (a few dozen), not by going over every entity with a place.
+    // the slots (a few dozen), not by going over every entity with a place. Reuse cached
+    // candidate `Vec`s whenever the grid's cell membership and the lamp's sphere are
+    // unchanged [design].
     let out = &mut *out;
-    out.lights.clear();
+    let grid_gen = grid.generation();
+    active.clear();
     // (The far texture's lamps too: left out until 2026-11-25, they fell back to the search
     // of every caster on each draw.)
     for &e in hold.slots.keys().chain(hold.far_slots.keys()).chain(hold.spot_slots.keys()) {
@@ -252,12 +272,23 @@ fn caster_candidates(
         if !on {
             continue;
         }
-        let mut list = Vec::new();
-        grid.candidates(t.translation(), range, &mut list);
+        active.insert(e);
+        let pos = t.translation();
+        let key = ([pos.x.to_bits(), pos.y.to_bits(), pos.z.to_bits()], range.to_bits(), grid_gen);
+        let len = if cache.get(&e) == Some(&key) && out.lights.contains_key(&e) {
+            out.lights[&e].len()
+        } else {
+            let list = out.lights.entry(e).or_default();
+            list.clear();
+            grid.candidates(pos, range, list);
+            cache.insert(e, key);
+            list.len()
+        };
         SERVED.fetch_add(1, Relaxed);
-        CANDIDATES.fetch_add(list.len() as u64, Relaxed);
-        out.lights.insert(e, list);
+        CANDIDATES.fetch_add(len as u64, Relaxed);
     }
+    out.lights.retain(|e, _| active.contains(e));
+    cache.retain(|e, _| active.contains(e));
 }
 
 #[cfg(test)]
@@ -323,6 +354,70 @@ mod tests {
         g.remove(e(1));
         assert_eq!(g.counts(), (0, 0), "removing twice is harmless");
         assert_eq!(cell_of(Vec3::new(-1.0, 0.0, CELL)), IVec3::new(-1, 0, 1));
+    }
+
+    #[test]
+    fn generation_tracks_membership_instead_of_position() {
+        let mut grid = CasterGrid::default();
+        let empty = grid.generation();
+        grid.place(e(1), Vec3::ZERO, 5.0, true);
+        let added = grid.generation();
+        assert_ne!(added, empty);
+        grid.place(e(1), Vec3::ONE, 5.0, true);
+        assert_eq!(grid.generation(), added);
+        grid.place(e(1), Vec3::X * CELL, 5.0, true);
+        let moved = grid.generation();
+        assert_ne!(moved, added);
+        grid.place(e(1), Vec3::X * CELL, MARGIN + 1.0, true);
+        let unbounded = grid.generation();
+        assert_ne!(unbounded, moved);
+        grid.remove(e(1));
+        let removed = grid.generation();
+        assert_ne!(removed, unbounded);
+        grid.remove(e(1));
+        assert_eq!(grid.generation(), removed);
+    }
+
+    #[test]
+    fn candidate_lists_are_reused_invalidated_and_evicted() {
+        let mut app = App::new();
+        app.insert_resource(LightShadows { choice: 2 })
+            .init_resource::<HoldLightShadowMaps>()
+            .init_resource::<NvfShadowCasterCandidates>()
+            .add_systems(Update, caster_candidates);
+        let world = app.world_mut();
+        let mesh = world.spawn((Mesh3d::default(), GlobalTransform::IDENTITY, Aabb::from_min_max(-Vec3::ONE, Vec3::ONE))).id();
+        let light = world.spawn((
+            PointLight { shadow_maps_enabled: true, range: 100.0, ..default() },
+            GlobalTransform::IDENTITY,
+        )).id();
+        world.resource_mut::<HoldLightShadowMaps>().slots.insert(light, 0);
+
+        app.update();
+        assert_eq!(app.world().resource::<NvfShadowCasterCandidates>().lights[&light], [mesh]);
+        // A sentinel makes reuse observable even if recomputation could reuse the allocation.
+        let sentinel = e(9000);
+        let lists = &mut app.world_mut().resource_mut::<NvfShadowCasterCandidates>().lights;
+        lists.get_mut(&light).unwrap().push(sentinel);
+        app.world_mut().entity_mut(mesh).insert(GlobalTransform::from_translation(Vec3::ONE));
+        app.update();
+        assert_eq!(app.world().resource::<NvfShadowCasterCandidates>().lights[&light], [mesh, sentinel]);
+
+        app.world_mut().get_mut::<PointLight>(light).unwrap().range = 200.0;
+        app.update();
+        assert_eq!(app.world().resource::<NvfShadowCasterCandidates>().lights[&light], [mesh]);
+        app.world_mut().entity_mut(mesh).insert(GlobalTransform::from_translation(Vec3::X * CELL * 4.0));
+        app.update();
+        assert!(app.world().resource::<NvfShadowCasterCandidates>().lights[&light].is_empty());
+
+        app.world_mut().resource_mut::<HoldLightShadowMaps>().slots.remove(&light);
+        app.update();
+        assert!(app.world().resource::<NvfShadowCasterCandidates>().lights.is_empty());
+        // Restoring the same key must still rebuild the list after eviction.
+        app.world_mut().resource_mut::<NvfShadowCasterCandidates>().lights.insert(light, vec![sentinel]);
+        app.world_mut().resource_mut::<HoldLightShadowMaps>().slots.insert(light, 0);
+        app.update();
+        assert!(app.world().resource::<NvfShadowCasterCandidates>().lights[&light].is_empty());
     }
 
     #[test]

@@ -135,17 +135,32 @@ pub fn bloom(
 
     let view_texture = view_target.main_texture_view();
     let view_texture_unsampled = view_target.get_unsampled_color_attachment();
+    let view_texture_id = view_texture.id();
 
-    // Create the first downsampling bind group (reads from main texture)
-    let downsampling_first_bind_group = ctx.render_device().create_bind_group(
-        "bloom_downsampling_first_bind_group",
-        &pipeline_cache.get_bind_group_layout(&downsampling_pipeline_res.bind_group_layout),
-        &BindGroupEntries::sequential((
-            view_texture,
-            &bind_groups.sampler,
-            uniforms_binding.clone(),
-        )),
-    );
+    // Reuse cached first downsampling bind group (reads from main texture a or b).
+    let fallback_first_bind_group;
+    let downsampling_first_bind_group = match bind_groups
+        .downsampling_first_bind_groups
+        .as_ref()
+        .and_then(|pair| {
+            pair.iter()
+                .find_map(|(id, bg)| (*id == view_texture_id).then_some(bg))
+        }) {
+        Some(bg) => bg,
+        None => {
+            fallback_first_bind_group = ctx.render_device().create_bind_group(
+                "bloom_downsampling_first_bind_group",
+                &pipeline_cache
+                    .get_bind_group_layout(&downsampling_pipeline_res.bind_group_layout),
+                &BindGroupEntries::sequential((
+                    view_texture,
+                    &bind_groups.sampler,
+                    uniforms_binding.clone(),
+                )),
+            );
+            &fallback_first_bind_group
+        }
+    };
 
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
@@ -156,7 +171,7 @@ pub fn bloom(
 
     // First downsample pass
     {
-        let view = &bloom_texture.view(0);
+        let view = bloom_texture.view(0);
         let mut downsampling_first_pass =
             command_encoder.begin_render_pass(&RenderPassDescriptor {
                 label: Some("bloom_downsampling_first_pass"),
@@ -174,7 +189,7 @@ pub fn bloom(
         downsampling_first_pass.set_pipeline(downsampling_first_pipeline);
         downsampling_first_pass.set_bind_group(
             0,
-            &downsampling_first_bind_group,
+            downsampling_first_bind_group,
             &[uniform_index.index()],
         );
         downsampling_first_pass.draw(0..3, 0..1);
@@ -182,7 +197,7 @@ pub fn bloom(
 
     // Other downsample passes
     for mip in 1..bloom_texture.mip_count {
-        let view = &bloom_texture.view(mip);
+        let view = bloom_texture.view(mip);
         let mut downsampling_pass = command_encoder.begin_render_pass(&RenderPassDescriptor {
             label: Some("bloom_downsampling_pass"),
             color_attachments: &[Some(RenderPassColorAttachment {
@@ -207,7 +222,7 @@ pub fn bloom(
 
     // Upsample passes except the final one
     for mip in (1..bloom_texture.mip_count).rev() {
-        let view = &bloom_texture.view(mip - 1);
+        let view = bloom_texture.view(mip - 1);
         let mut upsampling_pass = command_encoder.begin_render_pass(&RenderPassDescriptor {
             label: Some("bloom_upsampling_pass"),
             color_attachments: &[Some(RenderPassColorAttachment {
@@ -286,31 +301,14 @@ pub struct BloomTexture {
     // WebGL does not support binding specific mip levels for sampling, fallback to separate textures instead
     #[cfg(all(feature = "webgl", target_arch = "wasm32", not(feature = "webgpu")))]
     texture: Vec<CachedTexture>,
+    mip_views: Box<[TextureView]>,
     mip_count: u32,
 }
 
 impl BloomTexture {
-    #[cfg(any(
-        not(feature = "webgl"),
-        not(target_arch = "wasm32"),
-        feature = "webgpu"
-    ))]
-    fn view(&self, base_mip_level: u32) -> TextureView {
-        self.texture.texture.create_view(&TextureViewDescriptor {
-            base_mip_level,
-            mip_level_count: Some(1u32),
-            ..Default::default()
-        })
-    }
-    #[cfg(all(feature = "webgl", target_arch = "wasm32", not(feature = "webgpu")))]
-    fn view(&self, base_mip_level: u32) -> TextureView {
-        self.texture[base_mip_level as usize]
-            .texture
-            .create_view(&TextureViewDescriptor {
-                base_mip_level: 0,
-                mip_level_count: Some(1u32),
-                ..Default::default()
-            })
+    #[inline]
+    fn view(&self, base_mip_level: u32) -> &TextureView {
+        &self.mip_views[base_mip_level as usize]
     }
 }
 
@@ -318,9 +316,9 @@ fn prepare_bloom_textures(
     mut commands: Commands,
     mut texture_cache: ResMut<TextureCache>,
     render_device: Res<RenderDevice>,
-    views: Query<(Entity, &ExtractedCamera, &Bloom)>,
+    views: Query<(Entity, &ExtractedCamera, &Bloom, Option<&BloomTexture>)>,
 ) {
-    for (entity, camera, bloom) in &views {
+    for (entity, camera, bloom, existing_bloom_texture) in &views {
         if let Some(viewport) = camera.physical_viewport_size {
             // How many times we can halve the resolution minus one so we don't go unnecessarily low
             let mip_count = bloom.max_mip_dimension.ilog2().max(2) - 1;
@@ -351,6 +349,33 @@ fn prepare_bloom_textures(
                 feature = "webgpu"
             ))]
             let texture = texture_cache.get(&render_device, texture_descriptor);
+            #[cfg(any(
+                not(feature = "webgl"),
+                not(target_arch = "wasm32"),
+                feature = "webgpu"
+            ))]
+            if existing_bloom_texture.is_some_and(|existing| {
+                existing.mip_count == mip_count
+                    && existing.texture.texture.id() == texture.texture.id()
+            }) {
+                continue;
+            }
+            #[cfg(any(
+                not(feature = "webgl"),
+                not(target_arch = "wasm32"),
+                feature = "webgpu"
+            ))]
+            let mip_views = (0..mip_count)
+                .map(|base_mip_level| {
+                    texture.texture.create_view(&TextureViewDescriptor {
+                        base_mip_level,
+                        mip_level_count: Some(1u32),
+                        ..Default::default()
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice();
+
             #[cfg(all(feature = "webgl", target_arch = "wasm32", not(feature = "webgpu")))]
             let texture: Vec<CachedTexture> = (0..mip_count)
                 .map(|mip| {
@@ -368,10 +393,36 @@ fn prepare_bloom_textures(
                     )
                 })
                 .collect();
+            #[cfg(all(feature = "webgl", target_arch = "wasm32", not(feature = "webgpu")))]
+            if existing_bloom_texture.is_some_and(|existing| {
+                existing.mip_count == mip_count
+                    && existing.texture.len() == texture.len()
+                    && existing
+                        .texture
+                        .iter()
+                        .zip(texture.iter())
+                        .all(|(a, b)| a.texture.id() == b.texture.id())
+            }) {
+                continue;
+            }
+            #[cfg(all(feature = "webgl", target_arch = "wasm32", not(feature = "webgpu")))]
+            let mip_views = texture
+                .iter()
+                .map(|tex| {
+                    tex.texture.create_view(&TextureViewDescriptor {
+                        base_mip_level: 0,
+                        mip_level_count: Some(1u32),
+                        ..Default::default()
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice();
 
-            commands
-                .entity(entity)
-                .insert(BloomTexture { texture, mip_count });
+            commands.entity(entity).insert(BloomTexture {
+                texture,
+                mip_views,
+                mip_count,
+            });
         }
     }
 }
@@ -383,9 +434,14 @@ pub struct BloomBindGroups {
         not(target_arch = "wasm32"),
         feature = "webgpu"
     ))]
-    cache_key: (TextureId, BufferId),
+    cache_key: (TextureId, BufferId, Option<(TextureViewId, TextureViewId)>),
     #[cfg(all(feature = "webgl", target_arch = "wasm32", not(feature = "webgpu")))]
-    cache_key: (Vec<TextureId>, BufferId),
+    cache_key: (
+        Vec<TextureId>,
+        BufferId,
+        Option<(TextureViewId, TextureViewId)>,
+    ),
+    downsampling_first_bind_groups: Option<[(TextureViewId, BindGroup); 2]>,
     downsampling_bind_groups: Box<[BindGroup]>,
     upsampling_bind_groups: Box<[BindGroup]>,
     sampler: Sampler,
@@ -396,13 +452,24 @@ fn prepare_bloom_bind_groups(
     render_device: Res<RenderDevice>,
     downsampling_pipeline: Res<BloomDownsamplingPipeline>,
     upsampling_pipeline: Res<BloomUpsamplingPipeline>,
-    views: Query<(Entity, &BloomTexture, Option<&BloomBindGroups>)>,
+    views: Query<(
+        Entity,
+        &BloomTexture,
+        Option<&ViewTarget>,
+        Option<&BloomBindGroups>,
+    )>,
     uniforms: Res<ComponentUniforms<BloomUniforms>>,
     pipeline_cache: Res<PipelineCache>,
 ) {
     let sampler = &downsampling_pipeline.sampler;
 
-    for (entity, bloom_texture, bloom_bind_groups) in &views {
+    for (entity, bloom_texture, view_target, bloom_bind_groups) in &views {
+        let main_view_ids = view_target.map(|vt| {
+            let a = vt.main_texture_view().id();
+            let b = vt.main_texture_other_view().id();
+            (a.min(b), a.max(b))
+        });
+
         #[cfg(any(
             not(feature = "webgl"),
             not(target_arch = "wasm32"),
@@ -411,6 +478,7 @@ fn prepare_bloom_bind_groups(
         let cache_key = (
             bloom_texture.texture.texture.id(),
             uniforms.buffer().unwrap().id(),
+            main_view_ids,
         );
         #[cfg(all(feature = "webgl", target_arch = "wasm32", not(feature = "webgpu")))]
         let cache_key = (
@@ -420,6 +488,7 @@ fn prepare_bloom_bind_groups(
                 .map(|tex| tex.texture.id())
                 .collect(),
             uniforms.buffer().unwrap().id(),
+            main_view_ids,
         );
 
         if let Some(b) = bloom_bind_groups
@@ -428,17 +497,46 @@ fn prepare_bloom_bind_groups(
             continue;
         }
 
+        let downsampling_layout =
+            pipeline_cache.get_bind_group_layout(&downsampling_pipeline.bind_group_layout);
+        let upsampling_layout =
+            pipeline_cache.get_bind_group_layout(&upsampling_pipeline.bind_group_layout);
+        let uniforms_binding = uniforms.binding().unwrap();
+
+        let downsampling_first_bind_groups = view_target.map(|vt| {
+            let a = vt.main_texture_view();
+            let b = vt.main_texture_other_view();
+            [
+                (
+                    a.id(),
+                    render_device.create_bind_group(
+                        "bloom_downsampling_first_bind_group",
+                        &downsampling_layout,
+                        &BindGroupEntries::sequential((a, sampler, uniforms_binding.clone())),
+                    ),
+                ),
+                (
+                    b.id(),
+                    render_device.create_bind_group(
+                        "bloom_downsampling_first_bind_group",
+                        &downsampling_layout,
+                        &BindGroupEntries::sequential((b, sampler, uniforms_binding.clone())),
+                    ),
+                ),
+            ]
+        });
+
         let bind_group_count = bloom_texture.mip_count as usize - 1;
 
         let mut downsampling_bind_groups = Vec::with_capacity(bind_group_count);
         for mip in 1..bloom_texture.mip_count {
             downsampling_bind_groups.push(render_device.create_bind_group(
                 "bloom_downsampling_bind_group",
-                &pipeline_cache.get_bind_group_layout(&downsampling_pipeline.bind_group_layout),
+                &downsampling_layout,
                 &BindGroupEntries::sequential((
-                    &bloom_texture.view(mip - 1),
+                    bloom_texture.view(mip - 1),
                     sampler,
-                    uniforms.binding().unwrap(),
+                    uniforms_binding.clone(),
                 )),
             ));
         }
@@ -447,17 +545,18 @@ fn prepare_bloom_bind_groups(
         for mip in (0..bloom_texture.mip_count).rev() {
             upsampling_bind_groups.push(render_device.create_bind_group(
                 "bloom_upsampling_bind_group",
-                &pipeline_cache.get_bind_group_layout(&upsampling_pipeline.bind_group_layout),
+                &upsampling_layout,
                 &BindGroupEntries::sequential((
-                    &bloom_texture.view(mip),
+                    bloom_texture.view(mip),
                     sampler,
-                    uniforms.binding().unwrap(),
+                    uniforms_binding.clone(),
                 )),
             ));
         }
 
         commands.entity(entity).insert(BloomBindGroups {
             cache_key,
+            downsampling_first_bind_groups,
             downsampling_bind_groups: downsampling_bind_groups.into_boxed_slice(),
             upsampling_bind_groups: upsampling_bind_groups.into_boxed_slice(),
             sampler: sampler.clone(),

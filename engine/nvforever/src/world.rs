@@ -17,7 +17,8 @@ use nvf_assets::actor::{ActorCtx, ActorParts};
 use nvf_assets::model::{ModelCtx, PreparedModel};
 use nvf_assets::{nif_material, NifMaterial};
 use nvf_play::{RefVisual, RenderCell};
-use std::collections::{HashMap, HashSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f32::consts::FRAC_PI_2;
 use std::path::{Path, PathBuf};
 
@@ -28,6 +29,72 @@ const DRAWN: [&[u8; 4]; 25] = [
     b"STAT", b"SCOL", b"MSTT", b"TREE", b"FURN", b"DOOR", b"CONT", b"ACTI", b"TACT", b"TERM", b"LIGH", b"MISC",
     b"WEAP", b"AMMO", b"ARMO", b"ALCH", b"BOOK", b"NOTE", b"KEYM", b"PWAT", b"IMOD", b"CHIP", b"CCRD", b"CMNY", b"PROJ",
 ];
+
+/// Dense cell references for the active region of a worldspace. Sparse outliers still
+/// use the source index. Keep one grid per thread, keyed by the immutable index and world.
+struct DenseWorldGrid {
+    index: &'static WorldIndex,
+    world: u32,
+    sparse: Option<&'static BTreeMap<(i32, i32), u32>>,
+    origin: (i32, i32),
+    width: usize,
+    height: usize,
+    cells: Vec<Option<&'static fnv_world::Cell>>,
+}
+
+thread_local! {
+    static ACTIVE_GRID: RefCell<Option<DenseWorldGrid>> = const { RefCell::new(None) };
+}
+
+impl DenseWorldGrid {
+    fn new(index: &'static WorldIndex, world: u32) -> Self {
+        let sparse = index.worldspaces.get(&world).map(|w| &w.grid);
+        let mut grid = Self { index, world, sparse, origin: (0, 0), width: 0, height: 0, cells: Vec::new() };
+        let Some(sparse) = sparse else { return grid };
+        let mut keys = sparse.keys().copied();
+        let Some(first) = keys.next() else { return grid };
+        let (lo, hi) = keys.fold((first, first), |(lo, hi), (x, y)| {
+            ((lo.0.min(x), lo.1.min(y)), (hi.0.max(x), hi.1.max(y)))
+        });
+        let width = i64::from(hi.0) - i64::from(lo.0) + 1;
+        let height = i64::from(hi.1) - i64::from(lo.1) + 1;
+        // Cap allocation for widely spaced plugin cells [design].
+        const SIDE: i64 = 128;
+        if width <= SIDE * SIDE / height {
+            grid.origin = lo;
+            grid.width = width as usize;
+            grid.height = height as usize;
+        } else {
+            grid.origin = (-(SIDE as i32) / 2, -(SIDE as i32) / 2);
+            grid.width = SIDE as usize;
+            grid.height = SIDE as usize;
+        }
+        grid.cells.resize(grid.width * grid.height, None);
+        for (&xy, id) in sparse {
+            if let Some(at) = grid.offset(xy) {
+                grid.cells[at] = index.cells.get(id);
+            }
+        }
+        grid
+    }
+
+    fn offset(&self, (x, y): (i32, i32)) -> Option<usize> {
+        let x = usize::try_from(i64::from(x) - i64::from(self.origin.0)).ok()?;
+        let y = usize::try_from(i64::from(y) - i64::from(self.origin.1)).ok()?;
+        if x < self.width && y < self.height {
+            Some(y * self.width + x)
+        } else {
+            None
+        }
+    }
+
+    fn get(&self, xy: (i32, i32)) -> Option<&'static fnv_world::Cell> {
+        match self.offset(xy) {
+            Some(at) => self.cells[at],
+            None => self.index.cells.get(self.sparse?.get(&xy)?),
+        }
+    }
+}
 
 #[derive(Resource)]
 pub struct WorldData {
@@ -161,8 +228,12 @@ impl WorldData {
     }
 
     pub fn grid_cell(&self, g: (i32, i32)) -> Option<&fnv_world::Cell> {
-        let w = self.index.worldspaces.get(&self.world)?;
-        self.index.cells.get(w.grid.get(&g)?)
+        ACTIVE_GRID.with_borrow_mut(|active| {
+            if active.as_ref().is_none_or(|grid| !std::ptr::eq(grid.index, self.index) || grid.world != self.world) {
+                *active = Some(DenseWorldGrid::new(self.index, self.world));
+            }
+            active.as_ref().and_then(|grid| grid.get(g))
+        })
     }
 
     /// The LAND of grid square `g` and of the eight around it
@@ -423,18 +494,38 @@ pub fn stream(
     let paced = streamer.settled && !behind_screen;
     despawn_dying_up_to(&mut commands, &mut streamer.dying, &children, if paced { pace.count(DESPAWN_PER_FRAME) } else { DESPAWN_PER_FRAME });
     if let Some(id) = streamer.interior {
-        if streamer.loaded.is_empty() {
-            let t0 = std::time::Instant::now();
-            let s = &mut *streamer;
-            let e = load_cell(&mut commands, &world, CellKey::Interior(id), &mut models, &mut terrain, &mut water, &mut trees, &mut grass, &mut emittance, &mut actors, s);
-            commands.entity(root).add_child(e);
-            streamer.loaded.insert((i32::MIN, i32::MIN), e);
-            streamer.stats.cells_loaded += 1;
-            streamer.stats.load_ms += t0.elapsed().as_secs_f64() * 1000.0;
-            // The interior is its one cell: in once it is loaded (travellers in it wait
-            // for this, nav.rs).
-            streamer.settled = true;
+        let s = &mut *streamer;
+        let deadline = frame_start + INTERIOR_LOAD_SLICE;
+        s.ahead.interior_deadline = Some(deadline);
+        if s.loaded.is_empty() {
+            let mut spawn = if let Some(mut spawn) = s.spawning.remove(&INTERIOR_SLOT) {
+                spawn.frames += 1;
+                spawn
+            } else {
+                if !interior_ready(&world, &mut s.ahead, id, &s.hide, &mut models) {
+                    return;
+                }
+                let tile = terrain.settings.tile;
+                let (entity, refs, origin, start) = begin_cell(
+                    &mut commands, &world, CellKey::Interior(id), None, tile,
+                    &mut models, &mut terrain, &mut water, true, s,
+                );
+                commands.entity(root).add_child(entity);
+                CellSpawn { entity, refs, origin, start, next: 0, ms: 0.0, frames: 1, grass: None }
+            };
+            let (entity, origin) = (spawn.entity, spawn.origin);
+            spawn_until(&spawn.refs, &mut spawn.next, Some(deadline), |r| {
+                spawn_ref(&mut commands, &world, entity, origin, r, &mut models, &mut water, &mut trees, &mut emittance, &mut actors, s);
+            });
+            spawn.ms += frame_start.elapsed().as_secs_f64() * 1000.0;
+            if spawn.next == spawn.refs.len() {
+                finish_cell(&mut commands, s, INTERIOR_SLOT, spawn, false);
+                s.ahead.interior = None;
+            } else {
+                s.spawning.insert(INTERIOR_SLOT, spawn);
+            }
         }
+        s.settled = interior_settled(s.loaded.get(&INTERIOR_SLOT).copied(), s.waiting.iter().map(|actor| actor.cell));
         crate::profile::actor_spawns(streamer.stats.actors.equipment_spawns - before.0, streamer.stats.actors.record_spawns - before.1);
         return;
     }
@@ -814,11 +905,13 @@ fn despawn_all_dying(commands: &mut Commands, dying: &mut Vec<Entity>) {
     }
 }
 
+type CellModels = Vec<(String, Vec<AltTexture>)>;
+
 /// What is read ahead for one exterior cell on a worker thread: the models its
 /// references draw, and its landscape.
 pub struct CellAhead {
     /// (model path, alternate textures) of the references drawn as static models.
-    models: Vec<(String, Vec<AltTexture>)>,
+    models: CellModels,
     terrain: Option<TerrainPrep>,
     /// Its models were found all prepared.
     ready: bool,
@@ -835,6 +928,20 @@ pub struct ReadAhead {
     waiting: HashMap<(i32, i32), f64>,
     /// The start's cells read ahead on the read pool ([`start_pool_prep`]).
     start: StartPrep,
+    interior: Option<InteriorAhead>,
+    /// Shared by reference spawning and waiting actor admission in one interior frame.
+    interior_deadline: Option<std::time::Instant>,
+}
+
+const INTERIOR_SLOT: (i32, i32) = (i32::MIN, i32::MIN);
+/// [design] Main-thread target for one slice of a covered interior's spawn.
+const INTERIOR_LOAD_SLICE: std::time::Duration = std::time::Duration::from_millis(33);
+
+struct InteriorAhead {
+    started: std::time::Instant,
+    listing: Option<Task<CellModels>>,
+    pending: CellModels,
+    reserved: Vec<std::sync::Arc<PreparedModel>>,
 }
 
 /// How the start's cells came in ([`start_pool_prep`]), for the line logged when they are
@@ -887,6 +994,12 @@ impl StartPrep {
 }
 
 impl ReadAhead {
+    fn switch_world(&mut self, world: u32) {
+        if self.world != world {
+            *self = Self { world, ..default() };
+        }
+    }
+
     /// Cells still being read on worker threads.
     pub(crate) fn busy(&self) -> bool {
         !self.listing.is_empty()
@@ -906,6 +1019,36 @@ pub(crate) type ModelFilter = fn(&LoadOrder, &Placement, &BaseObject) -> bool;
 /// The models the loaded cells draw as static models ([`spawn_model`]).
 fn loaded_models(_: &LoadOrder, _: &Placement, base: &BaseObject) -> bool {
     DRAWN.contains(&&base.sig) && !base.is_speedtree()
+}
+
+fn interior_settled(cell: Option<Entity>, mut waiting_cells: impl Iterator<Item = Entity>) -> bool {
+    cell.is_some_and(|loaded| !waiting_cells.any(|cell| cell == loaded))
+}
+
+/// Prepare the interior's models on the same workers as exterior read-ahead.
+fn interior_ready(world: &WorldData, ahead: &mut ReadAhead, id: u32, hide: &[String], models: &mut ModelCtx) -> bool {
+    let Some(cell) = world.index.cells.get(&id) else { return true };
+    let ahead = ahead.interior.get_or_insert_with(|| {
+        let (lo, schema, index, hide, refs) = (world.lo, world.schema, world.index, hide.to_vec(), cell.refs.clone());
+        InteriorAhead {
+            started: std::time::Instant::now(),
+            listing: Some(nvf_assets::read_pool::read_pool().spawn(async move {
+                cell_models(lo, schema, index, &refs, &hide, loaded_models)
+            })),
+            pending: Vec::new(),
+            reserved: Vec::new(),
+        }
+    });
+    // Use the exterior's existing fallback if the read pool cannot prepare a model in time.
+    if ahead.started.elapsed().as_secs_f64() >= MAX_WAIT_SECS {
+        return true;
+    }
+    if let Some(task) = &mut ahead.listing {
+        let Some(paths) = check_ready(task) else { return false };
+        ahead.listing = None;
+        ahead.pending = paths;
+    }
+    models.reserve_models(&mut ahead.pending, &mut ahead.reserved)
 }
 
 /// Start reading ahead the cells within `ring` steps of `centre` that are not drawn or
@@ -938,9 +1081,7 @@ pub(crate) struct AheadArea {
 pub(crate) fn read_ahead_cells(world: &WorldData, ahead: &mut ReadAhead, area: AheadArea, skip: impl Fn(&(i32, i32)) -> bool, hide: &[String], filter: ModelFilter, tile: f32, models: &mut ModelCtx) {
     let AheadArea { centre, inner, ring, start, deadline } = area;
     let late = || deadline.is_some_and(|d| std::time::Instant::now() >= d);
-    if ahead.world != world.world {
-        *ahead = ReadAhead { world: world.world, ..default() };
-    }
+    ahead.switch_world(world.world);
     let steps = |c: &(i32, i32)| (c.0 - centre.0).abs().max((c.1 - centre.1).abs());
     ahead.listing.retain(|c, _| steps(c) <= ring + 1);
     // [design] #3082: what a cell left behind was read ahead for (its landscape, the
@@ -1010,7 +1151,7 @@ pub(crate) fn cell_ready(world: &WorldData, ahead: &mut ReadAhead, c: (i32, i32)
 /// The distinct models (path, alternate textures) the references `refs` draw as static
 /// models (`spawn_model`) as `filter` chooses them: what a cell's read-ahead prepares.
 /// Runs on a worker thread.
-fn cell_models(lo: &LoadOrder, schema: &EsmSchema, index: &WorldIndex, refs: &[u32], hide: &[String], filter: ModelFilter) -> Vec<(String, Vec<AltTexture>)> {
+fn cell_models(lo: &LoadOrder, schema: &EsmSchema, index: &WorldIndex, refs: &[u32], hide: &[String], filter: ModelFilter) -> CellModels {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for &r in refs {
@@ -1074,7 +1215,12 @@ pub fn take_cell_work(
 ) {
     let free = !streamer.settled || loading.is_some_and(|l| l.unseen_frames());
     let started = std::time::Instant::now();
-    models.take_fetched(time.elapsed_secs_f64(), (!free).then(|| pace.time(TAKE_IN_BUDGET)));
+    let budget = if streamer.interior.is_some() && !streamer.settled {
+        Some(INTERIOR_LOAD_SLICE / 4)
+    } else {
+        (!free).then(|| pace.time(TAKE_IN_BUDGET))
+    };
+    models.take_fetched(time.elapsed_secs_f64(), budget);
     if !free {
         pace.spent(started.elapsed());
     }
@@ -1090,13 +1236,51 @@ pub fn take_cell_work(
 /// assets, and each mark costs the entity one more pipeline lookup].
 const LATE_MESH_FRAMES: [u32; 7] = [2, 4, 8, 16, 32, 64, 128];
 
-/// Entities given a mesh while the upload limit was on, with the frame they got it.
-#[derive(Resource, Default)]
+// A cohort's slot is reused on its last retry, before admitting this frame's spawns.
+const LATE_MESH_RING_LEN: usize = LATE_MESH_FRAMES[LATE_MESH_FRAMES.len() - 1] as usize;
+
+#[derive(Resource)]
 pub struct LateMeshes {
     frame: u32,
-    waiting: Vec<(Entity, u32)>,
+    waiting: [Vec<Entity>; LATE_MESH_RING_LEN],
     /// Marks made, for the exit summary.
     marked: u64,
+}
+
+impl Default for LateMeshes {
+    fn default() -> Self {
+        Self {
+            frame: 0,
+            waiting: std::array::from_fn(|_| Vec::new()),
+            marked: 0,
+        }
+    }
+}
+
+impl LateMeshes {
+    fn slot(frame: u32) -> usize {
+        // The ring length is a power of two and divides the wrapping frame period.
+        frame as usize % LATE_MESH_RING_LEN
+    }
+
+    fn retry(&mut self, mut mark: impl FnMut(Entity) -> bool) {
+        let mut marked = 0;
+        for age in LATE_MESH_FRAMES.into_iter().rev() {
+            let cohort = &mut self.waiting[Self::slot(self.frame.wrapping_sub(age))];
+            if age as usize == LATE_MESH_RING_LEN {
+                for entity in cohort.drain(..) {
+                    marked += usize::from(mark(entity));
+                }
+            } else {
+                cohort.retain(|&entity| {
+                    let retry = mark(entity);
+                    marked += usize::from(retry);
+                    retry
+                });
+            }
+        }
+        self.marked += marked as u64;
+    }
 }
 
 /// Mark the meshes of new entities changed again over the next frames while the upload
@@ -1115,23 +1299,17 @@ pub fn respecialize_late_meshes(
 ) {
     let late = &mut *late;
     late.frame = late.frame.wrapping_add(1);
-    if bytes.is_some_and(|b| b.max_bytes.is_some()) {
-        let frame = late.frame;
-        late.waiting.extend(meshes.p0().iter().map(|e| (e, frame)));
+    {
+        let mut existing = meshes.p1();
+        late.retry(|e| {
+            let Ok(mut mesh) = existing.get_mut(e) else { return false };
+            mesh.set_changed();
+            true
+        });
     }
-    let mut meshes = meshes.p1();
-    let now = late.frame;
-    let mut marked = 0;
-    late.waiting.retain(|&(e, at)| {
-        let age = now.wrapping_sub(at);
-        if LATE_MESH_FRAMES.contains(&age) {
-            let Ok(mut m) = meshes.get_mut(e) else { return false };
-            m.set_changed();
-            marked += 1;
-        }
-        age < LATE_MESH_FRAMES[LATE_MESH_FRAMES.len() - 1]
-    });
-    late.marked += marked;
+    if bytes.is_some_and(|b| b.max_bytes.is_some()) {
+        late.waiting[LateMeshes::slot(late.frame)].extend(meshes.p0().iter());
+    }
 }
 
 /// Log what streaming did at the exit (stress runs read it).
@@ -1197,8 +1375,8 @@ pub fn start_pool_prep() -> bool {
 /// read ahead the cells around the camera as [`stream`] would in its first frame: their
 /// lists, landscape and models are prepared on the read pool while the screen's picture
 /// comes up, and [`take_cell_work`] takes the models in, so the cells find them ready
-/// once the hold is let go [design] ([`start_pool_prep`]; not for an interior, which is
-/// one cell drawn whole).
+/// once the hold is let go [design] ([`start_pool_prep`]). Interiors prepare their one
+/// cell's models through the same read pool.
 pub fn read_ahead_under_hold(
     world: Res<WorldData>,
     mut streamer: ResMut<Streamer>,
@@ -1208,14 +1386,19 @@ pub fn read_ahead_under_hold(
     loading: Option<Res<nvf_play::loading::Loading>>,
 ) {
     let held = loading.is_some_and(|l| l.starting() && l.world_held());
-    let (Some(terrain), Ok(cam)) = (terrain, camera.single()) else { return };
-    if !held || streamer.interior.is_some() || !start_pool_prep() {
+    if !held || !start_pool_prep() {
         return;
     }
+    let streamer = &mut *streamer;
+    if let Some(id) = streamer.interior {
+        interior_ready(&world, &mut streamer.ahead, id, &streamer.hide, &mut models);
+        return;
+    }
+    let (Some(terrain), Ok(cam)) = (terrain, camera.single()) else { return };
     let g = bevy_to_game(cam.translation());
     let centre = streamer.arrival.unwrap_or_else(|| cell_of(g.x, g.y));
     let ring = streamer.radius + 1;
-    read_ahead(&world, &mut streamer, centre, ring, terrain.tile, &mut models);
+    read_ahead(&world, streamer, centre, ring, terrain.tile, &mut models);
     let ahead = &mut streamer.ahead;
     let cells = ahead.listing.len() + ahead.listed.len();
     if ahead.start.held == 0 && cells > 0 {
@@ -1230,7 +1413,13 @@ pub fn loading_gate(
     streamer: Res<Streamer>,
     mut loading: ResMut<nvf_play::loading::Loading>,
     gate: Res<crate::pipeline_gate::PipelineGate>,
+    mut last_busy: Local<u32>,
 ) {
+    // macOS: the render thread spreads pipeline creates over a loading screen's frames
+    // (vendored bevy_render `nvf_set_loading_screen`), so the screen keeps drawing.
+    if cfg!(target_os = "macos") {
+        bevy::render::render_resource::nvf_set_loading_screen(loading.starting() || loading.travelling());
+    }
     let busy = !streamer.settled;
     if loading.render_busy != busy {
         loading.render_busy = busy;
@@ -1240,6 +1429,11 @@ pub fn loading_gate(
     // The start's screen waits for all of them, a travel under it included.
     let busy_now = if loading.travelling() && !loading.starting() { gate.busy_for_travel() } else { gate.busy() };
     let pipelines = gate.frames() == 0 || busy_now > 0;
+    // macOS: pipelines are created a few a frame under the screen; progress restarts the cap.
+    if cfg!(target_os = "macos") && busy_now < *last_busy {
+        loading.pipelines_progressed();
+    }
+    *last_busy = busy_now;
     if loading.pipelines_busy != pipelines {
         loading.pipelines_busy = pipelines;
     }
@@ -1402,6 +1596,9 @@ pub fn travel(
 ) {
     let Some(t) = msgs.read().last().copied() else { return };
     streamer.travels += 1;
+    streamer.ahead.interior = None;
+    streamer.ahead.interior_deadline = None;
+    streamer.waiting.clear();
     for (_, e) in streamer.loaded.drain() {
         commands.entity(e).despawn();
     }
@@ -1625,31 +1822,6 @@ pub fn ref_affine(p: &Placement) -> Affine3A {
 /// Resources shared by a cell's actor spawns, including readiness refreshes.
 type ActorDraw<'a, 'w> = (&'a crate::actors::ActorWorld, &'a mut ActorParts, Option<&'a fnv_sim::World<'w>>, &'a mut crate::readahead::ReadAhead);
 
-/// Load a cell whole in one go: [`begin_cell`], then every reference ([`spawn_ref`]).
-#[allow(clippy::too_many_arguments)]
-fn load_cell(
-    commands: &mut Commands,
-    world: &WorldData,
-    key: CellKey,
-    models: &mut ModelCtx,
-    terrain: &mut TerrainMaterials,
-    water: &mut WaterCtx,
-    trees: &mut crate::tree::TreeCtx,
-    grass: &mut crate::grass::GrassCtx,
-    emittance: &mut crate::emittance::EmittanceState,
-    actors: &mut Option<ActorDraw<'_, '_>>,
-    streamer: &mut Streamer,
-) -> Entity {
-    let tile = terrain.settings.tile;
-    let (cell_e, refs, origin, start) = begin_cell(commands, world, key, None, tile, models, terrain, water, false, streamer);
-    let mut sp = CellSpawn { entity: cell_e, refs, next: 0, origin, ms: 0.0, frames: 1, start, grass: None };
-    sp.start(commands, world, models, terrain, grass, false, || false);
-    for r in sp.refs {
-        spawn_ref(commands, world, cell_e, origin, r, models, water, trees, emittance, actors, streamer);
-    }
-    cell_e
-}
-
 /// Spawn a cell's entity with its water and begin its landscape (from `prep`, read ahead,
 /// or read here); returns it with the references to spawn into it, its origin (game space)
 /// and what is left of its start: the terrain's quadrants and the grass ([`CellStart`]).
@@ -1815,7 +1987,7 @@ fn spawn_ref(
     // Once the start's cells are in, an actor whose parts are not read yet is drawn when
     // they are (`draw_waiting_actors`); before, behind the loading screen, at once.
     streamer.stats.reference_attempts += 1;
-    let waits = streamer.settled;
+    let waits = streamer.settled || streamer.interior.is_some();
     let override_model = streamer.model_overrides.get(&r).cloned();
     let (hide, light_scale, managed, stats, waiting) = (&streamer.hide, streamer.light_scale, &streamer.managed, &mut streamer.stats, &mut streamer.waiting);
     let manage_actors = streamer.manage_actors;
@@ -1949,14 +2121,19 @@ fn spawn_placed_water(
         info!("placed water {r:08X}: its PWAT {:08X} does not set Reflects, drawn without reflection", base.form_id);
     }
     for s in &model.shapes {
-        commands.entity(cell_e).with_child((
+        let base_bundle = (
             Mesh3d(s.mesh.clone()),
             MeshMaterial3d(mat.clone()),
             bevy::mesh::MeshTag::new(r),
             Transform::from_matrix(Mat4::from(rt * s.transform)),
             bevy::camera::visibility::RenderLayers::layer(crate::reflection::WATER_LAYER),
             RefVisual(r),
-        ));
+        );
+        if let Some(aabb) = models.static_mesh_aabb(&s.mesh) {
+            commands.entity(cell_e).with_child((base_bundle, aabb, bevy::camera::visibility::NoAutoAabb));
+        } else {
+            commands.entity(cell_e).with_child(base_bundle);
+        }
     }
     stats.water_planes += 1;
     true
@@ -2074,10 +2251,15 @@ pub fn spawn_model(
         stats.refs_random_start += usize::from(phase > 0.0 && rig.idle.is_some());
         let (root, drawn, nodes) = rig.spawn_nodes(commands, parent, Transform::from_matrix(Mat4::from(rt)), &path, phase);
         commands.entity(root).insert(RefVisual(r));
-        for e in &drawn {
-            commands.entity(*e).insert(RefVisual(r));
+        for (s, &e) in rig.shapes.iter().zip(&drawn) {
+            commands.entity(e).insert(RefVisual(r));
+            if s.skin.is_none() && s.morph.is_none() {
+                if let Some(aabb) = models.static_mesh_aabb(&s.mesh) {
+                    commands.entity(e).insert((aabb, bevy::camera::visibility::NoAutoAabb));
+                }
+            }
             if fixture {
-                commands.entity(*e).insert(crate::light_shadows::LightFixture);
+                commands.entity(e).insert(crate::light_shadows::LightFixture);
             }
         }
         // Drawn only: its idle plays, and that is all (no door, group, emitter, light or
@@ -2160,6 +2342,18 @@ pub fn spawn_model(
     // Shapes below a billboard node go under an entity for it that turns to the camera
     // (#2549: a torch's glow card, else a flat sheet); a posed model stays as posed. Its
     // holder carries the reference's RefVisual, so moving and redrawing it take them along.
+    // [design, #4698] Keep the identity of room cards for a live Off / High switch.
+    #[cfg(any(test, debug_assertions, feature = "dev-aids"))]
+    let survey_rays = crate::room_beam_census::enabled();
+    #[cfg(not(any(test, debug_assertions, feature = "dev-aids")))]
+    let survey_rays = false;
+    let ray_cell = if !scenery && posed.is_none() && (p.emittance.is_some() || survey_rays) {
+        world.index.refs.get(&r).and_then(|reference| {
+            world.index.cells.get(&reference.cell).filter(|cell| cell.is_interior()).map(|cell| cell.form_id)
+        })
+    } else {
+        None
+    };
     let mut boards = nvf_assets::model::BakedBillboards::default();
     for (index, s) in model.shapes.iter().enumerate() {
         let shape = nvf_play::clutter_pose::shape_transform(posed.as_ref(), s);
@@ -2190,26 +2384,39 @@ pub fn spawn_model(
             tracked.reasons |= crate::mesh_terrain_blend::billboard_reason(billboard);
             (tracked, material.clone())
         });
-        let e = match stages {
-            Some(st) => {
-                let holder = commands.spawn((Transform::IDENTITY, Visibility::Inherited, RefVisual(r), ChildOf(parent))).id();
+        let static_aabb = models.static_mesh_aabb(&s.mesh);
+        let e = match (stages, static_aabb) {
+            (Some(st), Some(aabb)) => {
+                let holder = commands.spawn((Transform::IDENTITY, Visibility::Inherited, bevy::camera::visibility::NoCpuCulling, RefVisual(r), ChildOf(parent))).id();
+                if scenery {
+                    commands.entity(holder).insert(nvf_play::DrawOnly);
+                }
+                commands.spawn((Mesh3d(s.mesh.clone()), MeshMaterial3d(material), Transform::from_matrix(m), Visibility::Hidden, crate::destroyed::StagedShape::new(r, st), aabb, bevy::camera::visibility::NoAutoAabb, ChildOf(holder))).id()
+            }
+            (Some(st), None) => {
+                let holder = commands.spawn((Transform::IDENTITY, Visibility::Inherited, bevy::camera::visibility::NoCpuCulling, RefVisual(r), ChildOf(parent))).id();
                 if scenery {
                     commands.entity(holder).insert(nvf_play::DrawOnly);
                 }
                 commands.spawn((Mesh3d(s.mesh.clone()), MeshMaterial3d(material), Transform::from_matrix(m), Visibility::Hidden, crate::destroyed::StagedShape::new(r, st), ChildOf(holder))).id()
             }
-            None => commands.spawn((Mesh3d(s.mesh.clone()), MeshMaterial3d(material), Transform::from_matrix(m), RefVisual(r), ChildOf(parent))).id(),
+            (None, Some(aabb)) => commands.spawn((Mesh3d(s.mesh.clone()), MeshMaterial3d(material), Transform::from_matrix(m), aabb, bevy::camera::visibility::NoAutoAabb, RefVisual(r), ChildOf(parent))).id(),
+            (None, None) => commands.spawn((Mesh3d(s.mesh.clone()), MeshMaterial3d(material), Transform::from_matrix(m), RefVisual(r), ChildOf(parent))).id(),
         };
         // In the same command as the spawn: no system sees the entity without its mark.
         if scenery {
             commands.entity(e).insert(nvf_play::DrawOnly);
         }
-        #[cfg(any(test, debug_assertions, feature = "dev-aids"))]
-        if s.external_emittance && !scenery && !billboard && posed.is_none()
-            && crate::room_beam_census::enabled()
-            && !models.cache.morphs.ids().any(|id| id == s.mesh.id())
-        {
-            commands.entity(e).insert(crate::room_beam_census::RaySource::new(r, p.emittance, &path, s.block, rt * shape));
+        if let Some(cell) = ray_cell.filter(|_| {
+            s.external_emittance && !billboard && stages.is_none()
+                && models.materials.get(&s.material).is_some_and(|m| m.base.unlit && m.base.alpha_mode == AlphaMode::Add)
+                && !models.cache.morphs.ids().any(|id| id == s.mesh.id())
+        }) {
+            commands.entity(e).insert(crate::room_beam::RaySource {
+                #[cfg(any(test, debug_assertions, feature = "dev-aids"))]
+                reference: r,
+                cell, xemi: p.emittance, path: path.as_str().into(), block: s.block,
+            });
         }
         if let Some((tracked, original)) = blend {
             if tracked.reasons == 0 {
@@ -2371,7 +2578,7 @@ pub(crate) fn spawn_emitters(commands: &mut Commands, parent: Entity, r: u32, mo
 }
 
 /// Whether a base record type is an item a reference can pick up.
-fn is_item(sig: &[u8; 4]) -> bool {
+pub(crate) fn is_item(sig: &[u8; 4]) -> bool {
     matches!(sig, b"WEAP" | b"ARMO" | b"AMMO" | b"MISC" | b"ALCH" | b"BOOK" | b"KEYM" | b"NOTE" | b"IMOD" | b"CHIP" | b"CMNY" | b"CCRD")
 }
 
@@ -2471,15 +2678,41 @@ pub fn draw_waiting_actors(
     let s = &mut *streamer;
     let before = (s.stats.actors.equipment_spawns, s.stats.actors.record_spawns);
     let mut ctx = ActorCtx { cache: &mut parts, models: &mut models };
-    for w in std::mem::take(&mut s.waiting) {
+    let pace_exterior = s.settled && s.interior.is_none();
+    let mut deadline = if s.interior.is_some() {
+        let Some(deadline) = s.ahead.interior_deadline.take() else { return };
+        Some(deadline)
+    } else {
+        None
+    };
+    let mut candidates = std::mem::take(&mut s.waiting).into_iter();
+    let mut admitted = false;
+    while let Some(w) = candidates.next() {
+        // Even an exhausted reference slice must admit the first ready actor.
+        if admitted && deadline.is_some_and(|until| std::time::Instant::now() >= until) {
+            s.waiting.push(w);
+            s.waiting.extend(candidates);
+            break;
+        }
         if !s.loaded.values().any(|&e| e == w.cell) {
+            if s.interior.is_some() && s.spawning.get(&INTERIOR_SLOT).is_some_and(|spawn| spawn.entity == w.cell) {
+                s.waiting.push(w);
+            }
             continue;
         }
         if !crate::readahead::ready_to_draw(aw, sim.as_deref().map(|s| &s.world), &mut ctx, &mut ahead, w.reference, w.base, w.creature) {
             s.waiting.push(w);
             continue;
         }
-        spawn_or_wait(&mut commands, w, aw, sim.as_deref().map(|s| &s.world), &mut ahead, &mut ctx, None, &mut s.stats.actors);
+        if spawn_or_wait(&mut commands, w, aw, sim.as_deref().map(|s| &s.world), &mut ahead, &mut ctx, None, &mut s.stats.actors) {
+            if !admitted && pace_exterior {
+                deadline = Some(std::time::Instant::now() + std::time::Duration::from_millis(2));
+            }
+            admitted = true;
+        }
+    }
+    if s.interior.is_some() {
+        s.settled = interior_settled(s.loaded.get(&INTERIOR_SLOT).copied(), s.waiting.iter().map(|actor| actor.cell));
     }
     crate::profile::actor_spawns(s.stats.actors.equipment_spawns - before.0, s.stats.actors.record_spawns - before.1);
 }
@@ -2567,7 +2800,11 @@ fn spawn_error_marker(commands: &mut Commands, parent: Entity, r: u32, rt: Affin
     let Some(marker) = models.model(ERROR_MARKER) else { return false };
     for s in &marker.shapes {
         let m = Mat4::from(rt * s.transform);
-        commands.spawn((Mesh3d(s.mesh.clone()), MeshMaterial3d(s.material.clone()), Transform::from_matrix(m), RefVisual(r), ChildOf(parent)));
+        if let Some(aabb) = models.static_mesh_aabb(&s.mesh) {
+            commands.spawn((Mesh3d(s.mesh.clone()), MeshMaterial3d(s.material.clone()), Transform::from_matrix(m), aabb, bevy::camera::visibility::NoAutoAabb, RefVisual(r), ChildOf(parent)));
+        } else {
+            commands.spawn((Mesh3d(s.mesh.clone()), MeshMaterial3d(s.material.clone()), Transform::from_matrix(m), RefVisual(r), ChildOf(parent)));
+        }
     }
     true
 }
@@ -2632,6 +2869,154 @@ fn is_marker(path: &str) -> bool {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[test]
+    fn dense_world_grid_matches_sparse_cells_across_worlds_and_outliers() {
+        let mut index = fnv_world::WorldIndex::default();
+        for id in 1..=4 {
+            index.cells.insert(id, fnv_world::Cell { form_id: id, ..Default::default() });
+        }
+        index.worldspaces.insert(10, fnv_world::Worldspace {
+            grid: [((-2, -3), 1), ((-1, -3), 2), ((0, 0), 99)].into(),
+            ..Default::default()
+        });
+        index.worldspaces.insert(20, fnv_world::Worldspace {
+            grid: [((-2, -3), 3), ((i32::MIN, i32::MAX), 4)].into(),
+            ..Default::default()
+        });
+        let index = Box::leak(Box::new(index));
+        let mut world = super::WorldData { index, world: 10, ..crate::outfits::tests::empty_world_data() };
+        for id in [10, 20, 30, 10] {
+            world.world = id;
+            for xy in [(-2, -3), (-1, -3), (0, 0), (-3, 0), (i32::MIN, i32::MAX)] {
+                let sparse = index.worldspaces.get(&id).and_then(|w| w.grid.get(&xy)).and_then(|id| index.cells.get(id));
+                assert_eq!(world.grid_cell(xy).map(|cell| cell.form_id), sparse.map(|cell| cell.form_id), "{id} {xy:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn covered_interior_admits_one_ready_actor_even_when_its_reference_slice_is_spent() {
+        use bevy::ecs::system::RunSystemOnce;
+        use crate::outfits::tests::{asset_fixture, empty_world_data, OTHER};
+        use nvf_play::loading::Loading;
+
+        let (mut app, _files) = asset_fixture();
+        app.world_mut().resource_mut::<crate::actors::ActorWorld>().pose = crate::actors::ActorPose::Bind;
+        app.insert_resource(empty_world_data())
+            .insert_resource(crate::terrain::TerrainSettings { tile: 256.0 })
+            .insert_resource(crate::grass::GrassConfig {
+                enabled: false, fade_start: 0.0, fade_range: 0.0, light: (1.0, 1.0), generate: default(),
+            })
+            .insert_resource(Loading::starting_for_test(false))
+            .init_resource::<crate::terrain::TerrainCache>()
+            .init_resource::<Assets<crate::terrain::TerrainMaterial>>()
+            .init_resource::<crate::water::WaterCache>()
+            .init_resource::<Assets<crate::water::WaterMaterial>>()
+            .init_resource::<Assets<bevy::render::storage::ShaderBuffer>>()
+            .init_resource::<crate::tree::TreeCache>()
+            .init_resource::<Assets<crate::tree::LeafMaterial>>()
+            .init_resource::<Assets<crate::tree::BarkMaterial>>()
+            .init_resource::<crate::grass::GrassCache>()
+            .init_resource::<Assets<crate::grass::GrassMaterial>>()
+            .init_resource::<crate::grass::GrassBurn>()
+            .init_resource::<crate::emittance::EmittanceState>()
+            .init_resource::<crate::readahead::ReadAhead>()
+            .init_resource::<crate::stream_pace::StreamPace>()
+            .init_resource::<crate::pipeline_gate::PipelineGate>()
+            .init_resource::<Time>();
+
+        let w = app.world_mut();
+        w.spawn(WorldRoot);
+        w.spawn((Camera3d::default(), crate::fly::FlyCam { yaw: 0.0, pitch: 0.0, speed: 0.0 }));
+        let cell = w.spawn_empty().id();
+        let mut streamer = crate::sky::cartographer_live_tests::test_streamer(Some(1));
+        streamer.settled = false;
+        streamer.spawning.insert(INTERIOR_SLOT, CellSpawn {
+            entity: cell, refs: Vec::new(), next: 0, origin: Vec3::ZERO,
+            ms: 0.0, frames: 1, start: None, grass: None,
+        });
+        let references = [0x101, 0x102, 0x103];
+        streamer.waiting = references.into_iter().map(|reference| WaitingActor {
+            cell, rt: Affine3A::IDENTITY, at: Vec3::ZERO, reference,
+            base: OTHER.0, creature: false, hidden: false,
+        }).collect();
+        w.insert_resource(streamer);
+
+        // Set the read-ahead system's covered-frame policy, as on a preceding update.
+        w.run_system_once(crate::readahead::read_ahead).unwrap();
+        // Prepare the actual readiness plan, including parts that a bind-pose draw
+        // would skip. Verify that these actors could all be admitted this frame.
+        w.run_system_once(move |aw: Res<crate::actors::ActorWorld>, mut ahead: ResMut<crate::readahead::ReadAhead>, mut parts: ResMut<ActorParts>, mut models: ModelCtx| {
+            let mut ctx = ActorCtx { cache: &mut parts, models: &mut models };
+            for reference in references {
+                let plan = crate::readahead::actor_plan(&aw, None, reference, OTHER.0, false).unwrap();
+                assert!(ctx.skeleton(&plan.skeleton).is_some());
+                for part in &plan.parts {
+                    let _ = ctx.part(part);
+                }
+                assert!(crate::readahead::ready_to_draw(&aw, None, &mut ctx, &mut ahead, reference, OTHER.0, false));
+            }
+        }).unwrap();
+        w.run_system_once(stream).unwrap();
+        assert_eq!(w.resource::<Streamer>().loaded[&INTERIOR_SLOT], cell);
+        // Deterministically consume the rest of the shared slice before actor work.
+        w.resource_mut::<Streamer>().ahead.interior_deadline = Some(std::time::Instant::now());
+        w.run_system_once(draw_waiting_actors).unwrap();
+        w.run_system_once(loading_gate).unwrap();
+        assert_eq!(w.resource::<Streamer>().waiting.iter().map(|a| a.reference).collect::<Vec<_>>(), references[1..]);
+        assert_eq!(w.resource::<Streamer>().stats.actors.record_spawns, 1);
+        assert!(w.resource::<Loading>().starting() && w.resource::<Loading>().render_busy);
+
+        for admitted in 2..=references.len() {
+            w.run_system_once(stream).unwrap();
+            w.resource_mut::<Streamer>().ahead.interior_deadline = Some(std::time::Instant::now());
+            w.run_system_once(draw_waiting_actors).unwrap();
+            w.run_system_once(loading_gate).unwrap();
+            assert_eq!(w.resource::<Streamer>().stats.actors.record_spawns, admitted);
+        }
+        let streamer = w.resource::<Streamer>();
+        assert!(streamer.waiting.is_empty() && streamer.settled);
+        assert_eq!(streamer.stats.actors.record_spawns, references.len());
+        assert!(!w.resource::<Loading>().render_busy);
+    }
+
+    #[test]
+    fn interior_cover_waits_for_the_loaded_cell_and_its_actors() {
+        let mut world = World::new();
+        let current = world.spawn_empty().id();
+        let previous = world.spawn_empty().id();
+        assert!(!interior_settled(None, std::iter::empty()));
+        assert!(!interior_settled(Some(current), [previous, current].into_iter()));
+        assert!(interior_settled(Some(current), std::iter::once(previous)));
+    }
+
+    #[test]
+    fn same_grid_read_ahead_is_invalidated_on_world_switch() {
+        let grid = (-1, -6);
+        let mut ahead = ReadAhead { world: 1, ..Default::default() };
+        ahead.listed.insert(grid, CellAhead { models: Vec::new(), terrain: None, ready: true });
+        ahead.waiting.insert(grid, 1.0);
+        ahead.switch_world(1);
+        assert!(ahead.listed.contains_key(&grid));
+        ahead.switch_world(2);
+        assert_eq!(ahead.world, 2);
+        assert!(ahead.listed.is_empty());
+        assert!(ahead.waiting.is_empty());
+    }
+
+    #[test]
+    fn an_expired_spawn_slice_leaves_references_for_the_next_frame() {
+        let mut next = 1;
+        let refs = [7, 8, 9];
+        let mut drawn = Vec::new();
+        spawn_until(&refs, &mut next, Some(std::time::Instant::now()), |r| drawn.push(r));
+        assert_eq!(next, 1);
+        assert!(drawn.is_empty());
+        spawn_until(&refs, &mut next, None, |r| drawn.push(r));
+        assert_eq!(next, refs.len());
+        assert_eq!(drawn, [8, 9]);
+    }
+
     use super::*;
 
     /// A synthetic placed reference with the two drawing flags; no game data.
@@ -3082,7 +3467,72 @@ mod late_mesh_tests {
         }
 
         let late = app.world().resource::<LateMeshes>();
-        assert!(late.waiting.iter().any(|&(waiting, _)| waiting == entity));
+        assert!(late.waiting.iter().flatten().any(|&waiting| waiting == entity));
         assert_eq!(late.marked, 1);
+    }
+
+    #[test]
+    fn retry_ring_matches_the_old_list_across_rollover_and_component_churn() {
+        let mut world = World::new();
+        let mut late = LateMeshes { frame: u32::MAX - 7, ..Default::default() };
+        let mut old = Vec::new();
+        let mut total = 0;
+        let mut oldest = Entity::PLACEHOLDER;
+        let mut reused = Entity::PLACEHOLDER;
+
+        for tick in 0..270 {
+            if tick == 11 {
+                assert!(world.despawn(oldest));
+                reused = world.spawn(Mesh3d::default()).id();
+                assert_eq!(reused.index(), oldest.index());
+                assert_ne!(reused, oldest);
+            }
+            if tick == 15 || tick == 18 {
+                world.entity_mut(reused).remove::<Mesh3d>();
+            }
+            // The first absence is between retries, the second coincides with one.
+            if tick == 14 || tick == 16 || tick == 19 {
+                world.entity_mut(reused).insert(Mesh3d::default());
+            }
+            let newborn = world.spawn(Mesh3d::default()).id();
+            if tick == 0 {
+                oldest = newborn;
+            }
+            let limiter = !(11..=13).contains(&tick) && tick % 19 != 18;
+            let additions = match tick {
+                11 | 14 | 16 | 19 => vec![reused, newborn],
+                _ => vec![newborn],
+            };
+            late.frame = late.frame.wrapping_add(1);
+            if limiter {
+                old.extend(additions.iter().map(|&e| (e, late.frame)));
+            }
+
+            let mut expected = Vec::new();
+            old.retain(|&(entity, at)| {
+                let age = late.frame.wrapping_sub(at);
+                if [2, 4, 8, 16, 32, 64, 128].contains(&age) {
+                    if world.get::<Mesh3d>(entity).is_none() {
+                        return false;
+                    }
+                    expected.push(entity);
+                }
+                age < 128
+            });
+            let mut actual = Vec::new();
+            late.retry(|entity| {
+                if world.get::<Mesh3d>(entity).is_none() {
+                    return false;
+                }
+                actual.push(entity);
+                true
+            });
+            if limiter {
+                late.waiting[LateMeshes::slot(late.frame)].extend(additions);
+            }
+            total += expected.len() as u64;
+            assert_eq!(actual, expected, "tick {tick}");
+            assert_eq!(late.marked, total, "tick {tick}");
+        }
     }
 }

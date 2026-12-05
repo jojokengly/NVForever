@@ -205,18 +205,23 @@ pub struct Opaque3dPrepass {
 ///
 /// A batch set is a set of batches that can be multi-drawn together, if
 /// multi-draw is in use.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct OpaqueNoLightmap3dBatchSetKey {
-    /// The ID of the GPU pipeline.
-    pub pipeline: CachedRenderPipelineId,
-
     /// The function used to draw the mesh.
     pub draw_function: DrawFunctionId,
+
+    /// Identifies the material allocator/layout group so slabs from different
+    /// material types with overlapping `material_bind_group_index` stay
+    /// partitioned when sorting slab-major.
+    pub material_layout_group: u32,
 
     /// The ID of a bind group specific to the material.
     ///
     /// In the case of PBR, this is the `MaterialBindGroupIndex`.
     pub material_bind_group_index: Option<u32>,
+
+    /// The ID of the GPU pipeline.
+    pub pipeline: CachedRenderPipelineId,
 
     /// The IDs of the slabs of GPU memory in the mesh allocator that contain
     /// the mesh data.
@@ -225,6 +230,43 @@ pub struct OpaqueNoLightmap3dBatchSetKey {
     /// 0 if your items can be multi-drawn, or with a unique value if they
     /// can't.
     pub slabs: MeshSlabs,
+}
+
+impl Ord for OpaqueNoLightmap3dBatchSetKey {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+        // Keep `@group(3)` slab `(layout_group & 0x3fff_ffff, bind_group_index)`
+        // contiguous above `@group(2)`/`@group(4)` `hier_bits` (`layout_group >> 30`)
+        // and mesh slabs so compatible pipelines sharing a bindless material slab
+        // never get split by other material types.
+        (
+            self.draw_function,
+            self.material_layout_group & 0x3fff_ffff,
+            self.material_bind_group_index,
+            self.material_layout_group >> 30,
+            self.slabs.metadata_slab_id,
+            self.slabs.morph_target_slab_id,
+            self.pipeline,
+            self.slabs.vertex_slab_id,
+            self.slabs.index_slab_id,
+        )
+            .cmp(&(
+                other.draw_function,
+                other.material_layout_group & 0x3fff_ffff,
+                other.material_bind_group_index,
+                other.material_layout_group >> 30,
+                other.slabs.metadata_slab_id,
+                other.slabs.morph_target_slab_id,
+                other.pipeline,
+                other.slabs.vertex_slab_id,
+                other.slabs.index_slab_id,
+            ))
+    }
+}
+
+impl PartialOrd for OpaqueNoLightmap3dBatchSetKey {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 impl PhaseItemBatchSetKey for OpaqueNoLightmap3dBatchSetKey {
@@ -242,6 +284,8 @@ pub struct OpaqueNoLightmap3dBinKey {
 }
 
 impl PhaseItem for Opaque3dPrepass {
+    const PHASE_SLOT: Option<usize> = Some(4);
+
     #[inline]
     fn entity(&self) -> Entity {
         self.representative_entity.0
@@ -274,6 +318,18 @@ impl PhaseItem for Opaque3dPrepass {
     #[inline]
     fn batch_range_and_extra_index_mut(&mut self) -> (&mut Range<u32>, &mut PhaseItemExtraIndex) {
         (&mut self.batch_range, &mut self.extra_index)
+    }
+
+    #[inline]
+    fn cached_material_bind_group(
+        &self,
+    ) -> Option<(u32, bevy_render::material_bind_groups::MaterialBindGroupIndex)> {
+        let group = self.batch_set_key.material_layout_group & 0x3fff_ffff;
+        let idx = self.batch_set_key.material_bind_group_index?;
+        (group != 0).then_some((
+            group,
+            bevy_render::material_bind_groups::MaterialBindGroupIndex(idx),
+        ))
     }
 }
 
@@ -325,6 +381,8 @@ pub struct AlphaMask3dPrepass {
 }
 
 impl PhaseItem for AlphaMask3dPrepass {
+    const PHASE_SLOT: Option<usize> = Some(5);
+
     #[inline]
     fn entity(&self) -> Entity {
         self.representative_entity.0
@@ -357,6 +415,18 @@ impl PhaseItem for AlphaMask3dPrepass {
     #[inline]
     fn batch_range_and_extra_index_mut(&mut self) -> (&mut Range<u32>, &mut PhaseItemExtraIndex) {
         (&mut self.batch_range, &mut self.extra_index)
+    }
+
+    #[inline]
+    fn cached_material_bind_group(
+        &self,
+    ) -> Option<(u32, bevy_render::material_bind_groups::MaterialBindGroupIndex)> {
+        let group = self.batch_set_key.material_layout_group & 0x3fff_ffff;
+        let idx = self.batch_set_key.material_bind_group_index?;
+        (group != 0).then_some((
+            group,
+            bevy_render::material_bind_groups::MaterialBindGroupIndex(idx),
+        ))
     }
 }
 
@@ -416,4 +486,80 @@ pub fn prepass_target_descriptors(
             write_mask: ColorWrites::ALL,
         }),
     ]
+}
+
+#[cfg(test)]
+mod batch_set_key_tests {
+    use super::*;
+    use bevy_render::mesh::allocator::MeshSlabId;
+    use nonmax::NonMaxU32;
+
+    fn slab(id: u32) -> MeshSlabId {
+        let mut s = MeshSlabId::default();
+        s.id = NonMaxU32::new(id).unwrap();
+        s
+    }
+
+    #[test]
+    fn prepass_batch_set_key_groups_metadata_slab_above_pipeline() {
+        let make = |meta: u32, pipeline: usize| OpaqueNoLightmap3dBatchSetKey {
+            draw_function: DrawFunctionId(1),
+            material_layout_group: 0,
+            material_bind_group_index: None,
+            pipeline: CachedRenderPipelineId::new(pipeline),
+            slabs: MeshSlabs {
+                vertex_slab_id: slab(0),
+                index_slab_id: None,
+                metadata_slab_id: Some(slab(meta)),
+                morph_target_slab_id: None,
+            },
+        };
+        let mut keys = [make(3, 1), make(1, 7), make(3, 4), make(1, 2)];
+        keys.sort();
+        let meta_order: Vec<u32> = keys
+            .iter()
+            .map(|k| k.slabs.metadata_slab_id.unwrap().id.get())
+            .collect();
+        assert_eq!(meta_order, vec![1, 1, 3, 3]);
+        assert_eq!(keys[0].pipeline.id(), 2);
+        assert_eq!(keys[1].pipeline.id(), 7);
+        for a in &keys {
+            for b in &keys {
+                assert_eq!(a == b, a.cmp(b) == core::cmp::Ordering::Equal);
+            }
+        }
+    }
+
+    #[test]
+    fn prepass_batch_set_key_groups_slab_above_hier_bits() {
+        let make = |layout_group: u32, mat_group: Option<u32>| OpaqueNoLightmap3dBatchSetKey {
+            draw_function: DrawFunctionId(1),
+            material_layout_group: layout_group,
+            material_bind_group_index: mat_group,
+            pipeline: CachedRenderPipelineId::new(1),
+            slabs: MeshSlabs {
+                vertex_slab_id: slab(0),
+                index_slab_id: None,
+                metadata_slab_id: Some(slab(1)),
+                morph_target_slab_id: None,
+            },
+        };
+        let mut keys = [
+            make((0 << 30) | 2, Some(0)),
+            make((1 << 30) | 1, Some(0)),
+            make((0 << 30) | 1, Some(0)),
+            make((2 << 30) | 1, Some(0)),
+        ];
+        keys.sort();
+        let order: Vec<(u32, u32)> = keys
+            .iter()
+            .map(|k| (k.material_layout_group & 0x3fff_ffff, k.material_layout_group >> 30))
+            .collect();
+        assert_eq!(order, vec![(1, 0), (1, 1), (1, 2), (2, 0)]);
+        for a in &keys {
+            for b in &keys {
+                assert_eq!(a == b, a.cmp(b) == core::cmp::Ordering::Equal);
+            }
+        }
+    }
 }

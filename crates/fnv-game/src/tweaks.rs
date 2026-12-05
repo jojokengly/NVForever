@@ -822,6 +822,18 @@ impl crate::game::Game<'_> {
     /// requirement [design: docs/design/tweaks.md].
     pub fn disarm_chances(&mut self, weapon: fnv_sim::FormId) -> Option<(f64, f64)> {
         use crate::actor_values::{LUCK, PERCEPTION};
+        let (required, skill) = self.disarm_requirement(weapon)?;
+        let player = fnv_sim::FormId::PLAYER_REF;
+        let mut av = |code: u16| crate::functions::actor::actor_value(self, player, code).unwrap_or(0.0);
+        let (have, perception, luck) = (av(skill), av(PERCEPTION), av(LUCK));
+        Some(self.disarm_chances_with(required, have, perception, luck))
+    }
+
+    /// The Disarm Requires Skill tweak's requirement for the mine whose item is `weapon`:
+    /// the skill it asks (an actor value code) and how much; `None` without the tweak or
+    /// with no requirement. A co-op host rolls a guest's disarm with the guest's own
+    /// values ([`Game::disarm_chances_with`]).
+    pub fn disarm_requirement(&self, weapon: fnv_sim::FormId) -> Option<(f64, u16)> {
         use fnv_script::vm::XVal;
         if !self.tweaks.disarm_needs_skill {
             return None;
@@ -831,15 +843,24 @@ impl crate::game::Game<'_> {
             _ => 0.0,
         };
         let (required, skill) = (field(self, "skill_req"), field(self, "skill") as u16);
-        if required <= 0.0 || skill == 0 {
-            return None;
-        }
-        let player = fnv_sim::FormId::PLAYER_REF;
-        let mut av = |code: u16| crate::functions::actor::actor_value(self, player, code).unwrap_or(0.0);
-        let (have, perception, luck) = (av(skill), av(PERCEPTION), av(LUCK));
+        (required > 0.0 && skill != 0).then_some((required, skill))
+    }
+
+    /// The tweak's two chances (percent: disarmed, set off by a failed try) for a character
+    /// with `have` in the skill the mine asks `required` of, and these Perception and Luck.
+    pub fn disarm_chances_with(&self, required: f64, have: f64, perception: f64, luck: f64) -> (f64, f64) {
         let disarm = (self.tweaks.disarm_mult * (have + perception - 5.0) * 100.0 / required).clamp(0.0, 100.0);
         let explode = (self.tweaks.disarm_explode_mult * (required - have + (5.0 - luck)) * 2.0).clamp(0.0, 100.0);
-        Some((disarm, explode))
+        (disarm, explode)
+    }
+
+    /// A mine disarmed by the player (the host's own, or a co-op guest's, in the guest's
+    /// own game): the "Mines Disarmed" count and the experience [documented:
+    /// experience.md].
+    pub fn mine_disarmed(&mut self) {
+        self.count_stat(crate::misc_stats::MINES_DISARMED, 1.0);
+        let x = crate::experience::mine_disarm_xp(self);
+        crate::experience::award(self, crate::experience::Source::DisarmMine, x);
     }
 
     /// The player's Weapon Requirements Matter tweak: why the player may not equip

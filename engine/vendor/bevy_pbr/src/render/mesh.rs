@@ -13,7 +13,7 @@ use bevy_core_pipeline::{
     core_3d::{AlphaMask3d, Opaque3d, Transparent3d, CORE_3D_DEPTH_FORMAT},
     deferred::{AlphaMask3dDeferred, Opaque3dDeferred},
     oit::prepare_oit_buffers,
-    prepass::MotionVectorPrepass,
+    prepass::{AlphaMask3dPrepass, MotionVectorPrepass, Opaque3dPrepass},
 };
 use bevy_derive::{Deref, DerefMut};
 use bevy_diagnostic::FrameCount;
@@ -62,7 +62,7 @@ use bevy_render::{
     render_asset::RenderAssets,
     render_phase::{
         BinnedRenderPhasePlugin, InputUniformIndex, PhaseItem, PhaseItemExtraIndex, RenderCommand,
-        RenderCommandResult, SortedRenderPhasePlugin, TrackedRenderPass,
+        RenderCommandResult, SortedRenderPhasePlugin, TrackedRenderPass, BUILTIN_PHASE_SLOT_COUNT,
     },
     render_resource::*,
     renderer::{RenderAdapter, RenderDevice, RenderQueue},
@@ -80,7 +80,6 @@ use core::mem::size_of;
 use core::sync::atomic::{AtomicU64, Ordering};
 use indexmap::IndexSet;
 use static_assertions::const_assert_eq;
-use std::sync::mpsc;
 #[cfg(feature = "trace")]
 use tracing::info_span;
 use tracing::{error, warn};
@@ -348,7 +347,7 @@ fn mark_all_meshes_for_reextraction(
         }
         RenderMeshInstances::GpuBuilding(ref mut gpu) => {
             meshes_to_reextract.extend(gpu.keys());
-            gpu.clear();
+            gpu.clear_all();
         }
     }
 }
@@ -395,6 +394,10 @@ pub fn check_views_need_specialization(
             Has<NvfRtgiVolumeBindings>,
             // NVForever skin colour.
             Has<NvfSkinAlbedoBindings>,
+            // NVForever Bend screen-space shadows.
+            Has<NvfBendShadowsBindings>,
+            // NVForever RT effects.
+            Has<NvfRtEffectsBindings>,
         ),
     )>,
     mut seen_views: Local<HashSet<RetainedViewEntity>>,
@@ -423,6 +426,8 @@ pub fn check_views_need_specialization(
             nvf_ambient_occlusion,
             nvf_rtgi_volume,
             nvf_skin_albedo,
+            nvf_bend_shadows,
+            nvf_rt_effects,
         ),
     ) in views.iter_mut()
     {
@@ -503,6 +508,15 @@ pub fn check_views_need_specialization(
         // NVForever skin colour: likewise.
         if nvf_skin_albedo {
             view_key |= MeshPipelineKey::NVF_SKIN_ALBEDO;
+        }
+        // NVForever Bend screen-space shadows: as ambient occlusion above.
+        if nvf_bend_shadows {
+            view_key |= MeshPipelineKey::NVF_BEND_SHADOWS;
+        }
+
+        // NVForever RT effects: as the three above. No shader def follows from the bit.
+        if nvf_rt_effects {
+            view_key |= MeshPipelineKey::NVF_RT_EFFECTS;
         }
 
         if view.invert_culling {
@@ -1266,10 +1280,37 @@ pub enum RenderMeshInstances {
 #[derive(Default, Deref, DerefMut)]
 pub struct RenderMeshInstancesCpu(MainEntityHashMap<RenderMeshInstanceCpu>);
 
+/// Upper bound on `Entity::index()` cached in `RenderMeshInstancesGpu::dense`.
+const DENSE_MESH_INSTANCES_MAX_INDEX: usize = 262_144;
+
+/// Compact dense entry mirroring the hot fields of [`RenderMeshInstanceGpu`] for O(1)
+/// entity-index lookup without probing the multi-megabyte `MainEntityHashMap`.
+struct DenseRenderMeshInstanceEntry {
+    /// Full `Entity::to_bits()` (index + generation) of the live entry, or
+    /// `Entity::PLACEHOLDER.to_bits()` when empty.
+    entity_bits: AtomicU64,
+    shared: RenderMeshInstanceSharedFlatBlob,
+    current_uniform_index: core::sync::atomic::AtomicU32,
+}
+
+impl Default for DenseRenderMeshInstanceEntry {
+    fn default() -> Self {
+        Self {
+            entity_bits: AtomicU64::new(Entity::PLACEHOLDER.to_bits()),
+            shared: RenderMeshInstanceSharedFlatBlob::default(),
+            current_uniform_index: core::sync::atomic::AtomicU32::new(0),
+        }
+    }
+}
+
 /// Information that the render world keeps about each entity that contains a
 /// mesh, when using GPU mesh instance data building.
 #[derive(Default, Deref, DerefMut)]
-pub struct RenderMeshInstancesGpu(MainEntityHashMap<RenderMeshInstanceGpu>);
+pub struct RenderMeshInstancesGpu {
+    #[deref]
+    instances: MainEntityHashMap<RenderMeshInstanceGpu>,
+    dense: Vec<DenseRenderMeshInstanceEntry>,
+}
 
 impl RenderMeshInstances {
     /// Creates a new [`RenderMeshInstances`] instance.
@@ -1347,15 +1388,112 @@ impl RenderMeshInstancesCpu {
 }
 
 impl RenderMeshInstancesGpu {
+    fn clear_all(&mut self) {
+        self.instances.clear();
+        self.dense.clear();
+    }
+
+    #[inline]
+    fn sync_dense(
+        &mut self,
+        entity: MainEntity,
+        shared: &RenderMeshInstanceSharedFlat,
+        current_uniform_index: u32,
+    ) {
+        let raw_entity: Entity = *entity;
+        let idx = raw_entity.index().index() as usize;
+        if idx < DENSE_MESH_INSTANCES_MAX_INDEX {
+            if idx >= self.dense.len() {
+                self.dense
+                    .resize_with(idx + 1, DenseRenderMeshInstanceEntry::default);
+            }
+            let entry = &self.dense[idx];
+            shared.write_to_blob(&entry.shared);
+            entry
+                .current_uniform_index
+                .store(current_uniform_index, Ordering::Relaxed);
+            entry
+                .entity_bits
+                .store(raw_entity.to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    fn update_dense_shared_atomic(
+        &self,
+        entity: MainEntity,
+        shared: &RenderMeshInstanceSharedFlat,
+    ) {
+        let raw_entity: Entity = *entity;
+        let idx = raw_entity.index().index() as usize;
+        if let Some(entry) = self.dense.get(idx)
+            && entry.entity_bits.load(Ordering::Relaxed) == raw_entity.to_bits()
+        {
+            shared.write_to_blob(&entry.shared);
+        }
+    }
+
+    #[inline]
+    fn remove_dense(&mut self, entity: MainEntity) {
+        let raw_entity: Entity = *entity;
+        let idx = raw_entity.index().index() as usize;
+        if let Some(entry) = self.dense.get(idx)
+            && entry.entity_bits.load(Ordering::Relaxed) == raw_entity.to_bits()
+        {
+            entry
+                .entity_bits
+                .store(Entity::PLACEHOLDER.to_bits(), Ordering::Relaxed);
+        }
+    }
+
     #[inline]
     fn mesh_asset_id(&self, entity: MainEntity) -> Option<AssetId<Mesh>> {
-        self.get(&entity)
+        let raw_entity: Entity = *entity;
+        let idx = raw_entity.index().index() as usize;
+        if idx < DENSE_MESH_INSTANCES_MAX_INDEX {
+            let entry = self.dense.get(idx)?;
+            if entry.entity_bits.load(Ordering::Relaxed) == raw_entity.to_bits() {
+                return Some(entry.shared.mesh_asset_id());
+            }
+            return None;
+        }
+        self.instances
+            .get(&entity)
             .map(|render_mesh_instance| render_mesh_instance.mesh_asset_id())
     }
 
     #[inline]
+    fn get_index_and_compare_fields(
+        &self,
+        entity: MainEntity,
+    ) -> Option<(AssetId<Mesh>, MaterialBindGroupIndex, u32, bool)> {
+        let raw_entity: Entity = *entity;
+        let idx = raw_entity.index().index() as usize;
+        if idx < DENSE_MESH_INSTANCES_MAX_INDEX {
+            let entry = self.dense.get(idx)?;
+            if entry.entity_bits.load(Ordering::Relaxed) == raw_entity.to_bits() {
+                return Some((
+                    entry.shared.mesh_asset_id(),
+                    entry.shared.material_bindings_index().group,
+                    entry.current_uniform_index.load(Ordering::Relaxed),
+                    entry.shared.should_batch(),
+                ));
+            }
+            return None;
+        }
+        let mesh_instance = self.instances.get(&entity)?;
+        Some((
+            mesh_instance.mesh_asset_id(),
+            mesh_instance.material_bindings_index().group,
+            mesh_instance.gpu_specific.current_uniform_index(),
+            mesh_instance.should_batch(),
+        ))
+    }
+
+    #[inline]
     fn render_mesh_queue_data(&self, entity: MainEntity) -> Option<RenderMeshQueueData<'_>> {
-        self.get(&entity)
+        self.instances
+            .get(&entity)
             .map(|render_mesh_instance| RenderMeshQueueData {
                 shared: &render_mesh_instance.shared,
                 render_layers: render_mesh_instance.render_layers.clone(),
@@ -1368,8 +1506,16 @@ impl RenderMeshInstancesGpu {
     /// Inserts the given flags into the render mesh instance data for the given
     /// mesh.
     fn insert_mesh_instance_flags(&mut self, entity: MainEntity, flags: RenderMeshInstanceFlags) {
-        if let Some(instance) = self.get_mut(&entity) {
-            instance.set_flags(instance.flags() | flags);
+        if let Some(instance) = self.instances.get_mut(&entity) {
+            let new_flags = instance.flags() | flags;
+            instance.set_flags(new_flags);
+            let raw_entity: Entity = *entity;
+            let idx = raw_entity.index().index() as usize;
+            if let Some(entry) = self.dense.get(idx)
+                && entry.entity_bits.load(Ordering::Relaxed) == raw_entity.to_bits()
+            {
+                entry.shared.set_flags(new_flags);
+            }
         }
     }
 }
@@ -1627,13 +1773,13 @@ impl RenderMeshInstanceGpuPrepared {
     fn update(
         mut self,
         entity: MainEntity,
-        render_mesh_instances: &mut MainEntityHashMap<RenderMeshInstanceGpu>,
+        render_mesh_instances: &mut RenderMeshInstancesGpu,
         current_input_buffer: &mut InstanceInputUniformBuffer<MeshInputUniform>,
         previous_input_buffer: &PreviousInstanceInputUniformBuffer<PreviousMeshInputUniform>,
     ) -> u32 {
         // Did the last frame contain this entity as well?
         let current_uniform_index;
-        match render_mesh_instances.entry(entity) {
+        match render_mesh_instances.instances.entry(entity) {
             Entry::Occupied(mut occupied_entry) => {
                 // Yes, it did. Replace its entry with the new one.
 
@@ -1682,6 +1828,7 @@ impl RenderMeshInstanceGpuPrepared {
             }
         }
 
+        render_mesh_instances.sync_dense(entity, &self.shared, current_uniform_index);
         current_uniform_index
     }
 }
@@ -1690,11 +1837,12 @@ impl RenderMeshInstanceGpuPrepared {
 /// invisible from the buffer.
 fn remove_mesh_input_uniform(
     entity: MainEntity,
-    render_mesh_instances: &mut MainEntityHashMap<RenderMeshInstanceGpu>,
+    render_mesh_instances: &mut RenderMeshInstancesGpu,
     current_input_buffer: &mut InstanceInputUniformBuffer<MeshInputUniform>,
 ) -> Option<u32> {
     // Remove the uniform data.
-    let removed_render_mesh_instance = render_mesh_instances.remove(&entity)?;
+    render_mesh_instances.remove_dense(entity);
+    let removed_render_mesh_instance = render_mesh_instances.instances.remove(&entity)?;
 
     let removed_uniform_index = removed_render_mesh_instance
         .gpu_specific
@@ -2592,12 +2740,9 @@ pub fn collect_meshes_for_gpu_building(
     // `RenderGpuCulledEntities`, so clear them out.
     render_gpu_culled_entities.prepare_for_new_frame();
 
-    // Channels used by parallel workers to send data to the single consumer.
-    let (prepared_tx, prepared_rx) = mpsc::channel();
-    let (reextract_tx, reextract_rx) = mpsc::channel();
-    let (removed_tx, removed_rx) = mpsc::channel();
-
-    {
+    // Per-worker batches returned by `ComputeTaskPool::scope` so parallel producers avoid
+    // per-entity `mpsc::channel` synchronization overhead.
+    let mut worker_results = {
         // Reference data shared between tasks
         let mesh_allocator = &mesh_allocator;
         let mesh_material_ids = &mesh_material_ids;
@@ -2625,12 +2770,12 @@ pub fn collect_meshes_for_gpu_building(
                         ref mut changed,
                         ref mut removed,
                     } => {
-                        let prepared_tx = prepared_tx.clone();
-                        let reextract_tx = reextract_tx.clone();
-                        let removed_tx = removed_tx.clone();
                         scope.spawn(async move {
                             #[cfg(feature = "trace")]
                             let _span = info_span!("prepared_mesh_producer").entered();
+                            let mut local_prepared = Vec::with_capacity(changed.len());
+                            let mut local_reextract = Vec::new();
+                            let mut local_removed = Vec::new();
                             changed
                                 .drain(..)
                                 .for_each(|(entity, mesh_instance_builder)| {
@@ -2645,17 +2790,20 @@ pub fn collect_meshes_for_gpu_building(
                                         frame_count,
                                     ) {
                                         Some(prepared) => {
-                                            prepared_tx.send((entity, prepared, None)).ok();
+                                            local_prepared.push((entity, prepared, None));
                                         }
                                         None => {
-                                            reextract_tx.send(entity).ok();
+                                            local_reextract.push(entity);
                                         }
                                     }
                                 });
 
                             for entity in removed.drain(..) {
-                                removed_tx.send(entity).unwrap();
+                                if render_mesh_instances.contains_key(&entity) {
+                                    local_removed.push(entity);
+                                }
                             }
+                            (local_prepared, local_reextract, local_removed)
                         });
                     }
 
@@ -2664,12 +2812,12 @@ pub fn collect_meshes_for_gpu_building(
                         ref mut changed_gpu_culling,
                         ref mut removed,
                     } => {
-                        let prepared_tx = prepared_tx.clone();
-                        let reextract_tx = reextract_tx.clone();
-                        let removed_tx = removed_tx.clone();
                         scope.spawn(async move {
                             #[cfg(feature = "trace")]
                             let _span = info_span!("prepared_mesh_producer").entered();
+                            let mut local_prepared = Vec::new();
+                            let mut local_reextract = Vec::new();
+                            let mut local_removed = Vec::new();
                             for (entity, mesh_instance_builder, mesh_culling_builder) in
                                 changed_cpu_culling
                                     .drain(..)
@@ -2685,16 +2833,15 @@ pub fn collect_meshes_for_gpu_building(
                                     morph_indices,
                                     frame_count,
                                 ) else {
-                                    reextract_tx.send(entity).ok();
+                                    local_reextract.push(entity);
                                     continue;
                                 };
 
                                 let Some(render_mesh_instance) = render_mesh_instances.get(&entity)
                                 else {
                                     // We must take the slow path because we
-                                    // haven't seen the mesh instance yet. Send
-                                    // the mesh instance to the collection sink.
-                                    let _ = prepared_tx.send((
+                                    // haven't seen the mesh instance yet.
+                                    local_prepared.push((
                                         entity,
                                         prepared,
                                         Some(mesh_culling_builder),
@@ -2714,9 +2861,8 @@ pub fn collect_meshes_for_gpu_building(
                                 {
                                     // We must take the slow path because the
                                     // instance either changed render layers or
-                                    // CPU/GPU culling mode. Send the mesh
-                                    // instance to the collection sink.
-                                    let _ = prepared_tx.send((
+                                    // CPU/GPU culling mode.
+                                    local_prepared.push((
                                         entity,
                                         prepared,
                                         Some(mesh_culling_builder),
@@ -2729,6 +2875,8 @@ pub fn collect_meshes_for_gpu_building(
                                 // only fields that changed are POD fields.
 
                                 prepared.shared.write_to_blob(&render_mesh_instance.shared);
+                                render_mesh_instances
+                                    .update_dense_shared_atomic(entity, &prepared.shared);
 
                                 let current_uniform_index =
                                     render_mesh_instance.gpu_specific.current_uniform_index();
@@ -2750,58 +2898,57 @@ pub fn collect_meshes_for_gpu_building(
                             }
 
                             for entity in removed.drain(..) {
-                                removed_tx.send(entity).unwrap();
+                                if render_mesh_instances.contains_key(&entity) {
+                                    local_removed.push(entity);
+                                }
                             }
+                            (local_prepared, local_reextract, local_removed)
                         });
                     }
                 }
             }
+        })
+    };
 
-            // Drop the senders owned by the scope, so the only senders left are those captured by the
-            // spawned tasks. When the tasks are complete, the channels will close, and the consumer
-            // will finish. Without this, the scope would deadlock on the blocked consumer.
-            drop(prepared_tx);
-            drop(reextract_tx);
-            drop(removed_tx);
-        });
-    }
-
-    while let Ok(batch) = prepared_rx.recv() {
-        let (entity, prepared, mesh_culling_builder) = batch;
-        let instance_data_index = prepared.update(
-            entity,
-            &mut *render_mesh_instances,
-            current_input_buffer,
-            previous_input_buffer,
-        );
-        if let Some(mesh_culling_data) = mesh_culling_builder {
-            mesh_culling_data.update(&mut mesh_culling_data_buffer, instance_data_index);
+    for (local_prepared, _, _) in &mut worker_results {
+        for (entity, prepared, mesh_culling_builder) in local_prepared.drain(..) {
+            let instance_data_index = prepared.update(
+                entity,
+                &mut *render_mesh_instances,
+                current_input_buffer,
+                previous_input_buffer,
+            );
+            if let Some(mesh_culling_data) = mesh_culling_builder {
+                mesh_culling_data.update(&mut mesh_culling_data_buffer, instance_data_index);
+            }
+            // If the instance is already visible, just update the layers.
+            // Otherwise, mark it as newly-added.
+            let (render_layers, no_cpu_culling) = match render_mesh_instances.get(&entity) {
+                None => (RenderLayers::default(), false),
+                Some(render_mesh_instance) => (
+                    render_mesh_instance
+                        .render_layers
+                        .clone()
+                        .unwrap_or_default(),
+                    render_mesh_instance
+                        .shared
+                        .flags()
+                        .contains(RenderMeshInstanceFlags::NO_CPU_CULLING),
+                ),
+            };
+            render_gpu_culled_entities.update(entity, render_layers, no_cpu_culling);
         }
-        // If the instance is already visible, just update the layers.
-        // Otherwise, mark it as newly-added.
-        let (render_layers, no_cpu_culling) = match render_mesh_instances.get(&entity) {
-            None => (RenderLayers::default(), false),
-            Some(render_mesh_instance) => (
-                render_mesh_instance
-                    .render_layers
-                    .clone()
-                    .unwrap_or_default(),
-                render_mesh_instance
-                    .shared
-                    .flags()
-                    .contains(RenderMeshInstanceFlags::NO_CPU_CULLING),
-            ),
-        };
-        render_gpu_culled_entities.update(entity, render_layers, no_cpu_culling);
     }
-    while let Ok(batch) = removed_rx.recv() {
-        let entity = batch;
-        remove_mesh_input_uniform(entity, &mut *render_mesh_instances, current_input_buffer);
-        render_gpu_culled_entities.remove(entity);
+    for (_, _, local_removed) in &mut worker_results {
+        for entity in local_removed.drain(..) {
+            remove_mesh_input_uniform(entity, &mut *render_mesh_instances, current_input_buffer);
+            render_gpu_culled_entities.remove(entity);
+        }
     }
-    while let Ok(batch) = reextract_rx.recv() {
-        let entity = batch;
-        meshes_to_reextract_next_frame.insert(entity);
+    for (_, local_reextract, _) in &mut worker_results {
+        for entity in local_reextract.drain(..) {
+            meshes_to_reextract_next_frame.insert(entity);
+        }
     }
     // Buffers can't be empty. Make sure there's something in the previous input buffer.
     previous_input_buffer.ensure_nonempty();
@@ -3036,17 +3183,16 @@ impl GetFullBatchData for MeshPipeline {
             return None;
         };
 
-        let mesh_instance = mesh_instances.get(&main_entity)?;
-        let mesh_asset_id = mesh_instance.mesh_asset_id();
+        let (mesh_asset_id, material_bind_group_index, current_uniform_index, should_batch) =
+            mesh_instances.get_index_and_compare_fields(main_entity)?;
         let mesh_slabs = mesh_allocator.mesh_slabs(&mesh_asset_id)?;
         let maybe_lightmap = lightmaps.render_lightmaps.get(&main_entity);
-        let material_bind_group_index = mesh_instance.material_bindings_index();
 
         Some((
-            NonMaxU32::new(mesh_instance.gpu_specific.current_uniform_index())?,
-            mesh_instance.should_batch().then_some((
+            NonMaxU32::new(current_uniform_index)?,
+            should_batch.then_some((
                 MeshBatchSetCompareData {
-                    material_bind_group_index: material_bind_group_index.group,
+                    material_bind_group_index,
                     mesh_slabs,
                     lightmap_slab: maybe_lightmap.map(|lightmap| lightmap.slab_index.0),
                 },
@@ -3200,9 +3346,16 @@ bitflags::bitflags! {
         // them pushes its own.
         const NVF_RTGI_VOLUME                   = 1 << 30;
         // NVForever skin colour (engine/vendor/README.md): the view has
-        // `NvfSkinAlbedoBindings` (binding 51).
+        // `NvfSkinAlbedoBindings` (bindings 51-52).
         const NVF_SKIN_ALBEDO                   = 1 << 31;
-        const LAST_FLAG                         = Self::NVF_SKIN_ALBEDO.bits();
+        // NVForever Bend screen-space shadows: the view has
+        // `NvfBendShadowsBindings` (binding 57).
+        const NVF_BEND_SHADOWS                  = 1 << 32;
+        // NVForever RT effects (engine/vendor/README.md): the view has
+        // `NvfRtEffectsBindings` (bindings 53-56). Sets no shader def: a material that
+        // traces pushes its own.
+        const NVF_RT_EFFECTS                    = 1 << 33;
+        const LAST_FLAG                         = Self::NVF_RT_EFFECTS.bits();
 
         const ALL_PREPASS_BITS                  = Self::DEPTH_PREPASS.bits()
                                                 | Self::NORMAL_PREPASS.bits()
@@ -3826,6 +3979,13 @@ impl SpecializedMeshPipeline for MeshPipeline {
             shader_defs.push("NVF_SKIN_ALBEDO".into());
         }
 
+        // NVForever Bend screen-space shadows: as ambient occlusion above, only for pipelines
+        // that write depth (what is not in the depth prepass has no mask entry there); the
+        // layout keeps binding 53 either way.
+        if key.contains(MeshPipelineKey::NVF_BEND_SHADOWS) && depth_write_enabled {
+            shader_defs.push("NVF_BEND_SHADOWS".into());
+        }
+
         if self.binding_arrays_are_usable {
             shader_defs.push("MULTIPLE_LIGHT_PROBES_IN_ARRAY".into());
             shader_defs.push("MULTIPLE_LIGHTMAPS_IN_ARRAY".into());
@@ -3906,6 +4066,36 @@ impl SpecializedMeshPipeline for MeshPipeline {
     }
 }
 
+type UnifiedMeshBindGroupKey = (BufferId, BufferId, BufferId, BufferId);
+
+/// 2-slot ring cache per metadata slab for unified `@group(2)` bind groups (holding both
+/// ping-pong orientations of `(SkinUniforms::current_buffer, SkinUniforms::prev_buffer)`
+/// so steady frames allocate zero `@group(2)` `BindGroup`s).
+#[derive(Default)]
+struct UnifiedBindGroupCache {
+    slots: [Option<(UnifiedMeshBindGroupKey, BindGroup)>; 2],
+    next_evict: usize,
+}
+
+impl UnifiedBindGroupCache {
+    fn get_or_insert_with(
+        &mut self,
+        key: UnifiedMeshBindGroupKey,
+        create: impl FnOnce() -> BindGroup,
+    ) -> BindGroup {
+        for (k, bg) in self.slots.iter().flatten() {
+            if *k == key {
+                return bg.clone();
+            }
+        }
+        let bg = create();
+        let slot = self.next_evict & 1;
+        self.slots[slot] = Some((key, bg.clone()));
+        self.next_evict ^= 1;
+        bg
+    }
+}
+
 /// The bind groups for meshes currently loaded.
 ///
 /// If GPU mesh preprocessing isn't in use, these are global to the scene. If
@@ -3918,6 +4108,13 @@ pub struct MeshPhaseBindGroups {
     /// Bind groups for meshes with morph targets.
     morph_targets: MeshMorphTargetBindGroups,
     lightmaps: HashMap<(MeshSlabId, LightmapSlabIndex), BindGroup>,
+    /// Persistent 2-slot cache per metadata slab for unified `@group(2)` bind groups.
+    unified_cache: HashMap<MeshSlabId, UnifiedBindGroupCache>,
+    /// True when `model_only`, `skinned`, and `skinned_motion` share the unified
+    /// storage-buffer `@group(2)` layout and bind group.
+    unified_layouts: bool,
+    /// Cached single-slab unified bind group when `unified_layouts && model_only.len() == 1`.
+    single_unified_bind_group: Option<BindGroup>,
 }
 
 /// Stores bind groups for each mesh with morph targets.
@@ -3962,11 +4159,88 @@ impl MeshMorphTargetBindGroups {
             }
         }
     }
+
+    fn is_empty(&self) -> bool {
+        match *self {
+            MeshMorphTargetBindGroups::Uniform(ref map) => map.is_empty(),
+            MeshMorphTargetBindGroups::Storage(ref map) => map.is_empty(),
+        }
+    }
 }
 
 pub struct MeshBindGroupPair {
     motion_vectors: BindGroup,
     no_motion_vectors: BindGroup,
+}
+
+#[inline]
+fn builtin_phase_slot(phase_type_id: TypeId) -> Option<usize> {
+    if phase_type_id == TypeId::of::<Opaque3d>() {
+        Some(0)
+    } else if phase_type_id == TypeId::of::<AlphaMask3d>() {
+        Some(1)
+    } else if phase_type_id == TypeId::of::<Transparent3d>() {
+        Some(2)
+    } else if phase_type_id == TypeId::of::<Transmissive3d>() {
+        Some(3)
+    } else if phase_type_id == TypeId::of::<Opaque3dPrepass>() {
+        Some(4)
+    } else if phase_type_id == TypeId::of::<AlphaMask3dPrepass>() {
+        Some(5)
+    } else if phase_type_id == TypeId::of::<Shadow>() {
+        Some(6)
+    } else {
+        None
+    }
+}
+
+/// Phase-indexed storage for GPU-preprocessing mesh bind groups, backed by a fixed
+/// O(1) slot array for built-in 3D phases and a `TypeIdHashMap` fallback for custom phases.
+pub struct GpuPreprocessingMeshBindGroups {
+    slots: [Option<MeshPhaseBindGroups>; BUILTIN_PHASE_SLOT_COUNT],
+    extra: TypeIdHashMap<MeshPhaseBindGroups>,
+}
+
+impl Default for GpuPreprocessingMeshBindGroups {
+    fn default() -> Self {
+        Self {
+            slots: [const { None }; BUILTIN_PHASE_SLOT_COUNT],
+            extra: TypeIdHashMap::default(),
+        }
+    }
+}
+
+impl GpuPreprocessingMeshBindGroups {
+    #[inline]
+    pub fn get_for_phase<P: PhaseItem>(&self) -> Option<&MeshPhaseBindGroups> {
+        if let Some(slot) = P::PHASE_SLOT {
+            self.slots[slot].as_ref()
+        } else {
+            self.extra.get(&TypeId::of::<P>())
+        }
+    }
+
+    #[inline]
+    pub fn get(&self, phase_type_id: &TypeId) -> Option<&MeshPhaseBindGroups> {
+        if let Some(slot) = builtin_phase_slot(*phase_type_id) {
+            self.slots[slot].as_ref()
+        } else {
+            self.extra.get(phase_type_id)
+        }
+    }
+
+    #[inline]
+    fn get_or_insert_with(
+        &mut self,
+        phase_type_id: TypeId,
+        f: impl FnOnce() -> MeshPhaseBindGroups,
+    ) -> &mut MeshPhaseBindGroups {
+        if let Some(slot) = builtin_phase_slot(phase_type_id) {
+            self.slots[slot].get_or_insert_with(f)
+        } else {
+            self.extra.entry(phase_type_id).or_insert_with(f)
+        }
+    }
 }
 
 /// All bind groups for meshes currently loaded.
@@ -3977,7 +4251,7 @@ pub enum MeshBindGroups {
     CpuPreprocessing(MeshPhaseBindGroups),
     /// A mapping from the type ID of a phase (e.g. [`Opaque3d`]) to the mesh
     /// bind groups for that phase.
-    GpuPreprocessing(TypeIdHashMap<MeshPhaseBindGroups>),
+    GpuPreprocessing(GpuPreprocessingMeshBindGroups),
 }
 
 impl MeshPhaseBindGroups {
@@ -3986,15 +4260,19 @@ impl MeshPhaseBindGroups {
     /// Bind groups must be added to the resulting [`MeshPhaseBindGroups`]
     /// explicitly.
     pub fn new(render_device: &RenderDevice) -> MeshPhaseBindGroups {
+        let limits = render_device.limits();
         MeshPhaseBindGroups {
             model_only: HashMap::default(),
             skinned: HashMap::default(),
-            morph_targets: if skins_use_uniform_buffers(&render_device.limits()) {
+            morph_targets: if skins_use_uniform_buffers(&limits) {
                 MeshMorphTargetBindGroups::Uniform(HashMap::default())
             } else {
                 MeshMorphTargetBindGroups::Storage(HashMap::default())
             },
             lightmaps: HashMap::default(),
+            unified_cache: HashMap::default(),
+            unified_layouts: MeshLayouts::unified_layouts_enabled(&limits),
+            single_unified_bind_group: None,
         }
     }
 
@@ -4003,6 +4281,7 @@ impl MeshPhaseBindGroups {
         self.skinned.clear();
         self.morph_targets.clear();
         self.lightmaps.clear();
+        self.single_unified_bind_group = None;
     }
 
     /// Get the appropriate `BindGroup` for `RenderMesh` with the given keys.
@@ -4119,27 +4398,42 @@ pub fn prepare_mesh_bind_groups(
     // CPU mesh preprocessing path.
     if let Some(cpu_batched_instance_buffer) = cpu_batched_instance_buffer
         && let Some(instance_data_binding) = cpu_batched_instance_buffer
-            .into_inner()
+            .as_ref()
             .instance_data_binding()
     {
-        // Reuse allocations
-        let mut cpu_preprocessing_mesh_bind_groups = match mesh_bind_groups.as_deref_mut() {
-            None | Some(MeshBindGroups::GpuPreprocessing(_)) => {
-                MeshPhaseBindGroups::new(&render_device)
-            }
-            Some(MeshBindGroups::CpuPreprocessing(cpu_preprocessing_mesh_bind_groups)) => {
-                core::mem::replace(
-                    cpu_preprocessing_mesh_bind_groups,
-                    MeshPhaseBindGroups::new(&render_device),
-                )
-            }
+        let model_buffer_id = match &cpu_batched_instance_buffer.0 {
+            GpuArrayBuffer::Storage(buf) => buf.buffer().map(Buffer::id),
+            GpuArrayBuffer::Uniform(_) => None,
         };
-        cpu_preprocessing_mesh_bind_groups.reset();
+        if let Some(MeshBindGroups::CpuPreprocessing(cpu_preprocessing_mesh_bind_groups)) =
+            mesh_bind_groups.as_deref_mut()
+        {
+            cpu_preprocessing_mesh_bind_groups.reset();
+            prepare_mesh_bind_groups_for_phase(
+                cpu_preprocessing_mesh_bind_groups,
+                instance_data_binding,
+                model_buffer_id,
+                &meshes,
+                &mesh_pipeline,
+                &render_device,
+                &pipeline_cache,
+                &skins_uniform,
+                &weights_uniform,
+                &mesh_allocator,
+                &render_morph_target_allocator,
+                &render_lightmaps,
+                &metadata_fallback_buffer,
+            );
+            return;
+        }
+
+        let mut cpu_preprocessing_mesh_bind_groups = MeshPhaseBindGroups::new(&render_device);
 
         // In this path, we only have a single set of bind groups for all phases.
         prepare_mesh_bind_groups_for_phase(
             &mut cpu_preprocessing_mesh_bind_groups,
             instance_data_binding,
+            model_buffer_id,
             &meshes,
             &mesh_pipeline,
             &render_device,
@@ -4160,13 +4454,17 @@ pub fn prepare_mesh_bind_groups(
 
     // GPU mesh preprocessing path.
     if let Some(gpu_batched_instance_buffers) = gpu_batched_instance_buffers {
-        // Reuse allocations
-        let mut gpu_preprocessing_mesh_bind_groups = match mesh_bind_groups.as_deref_mut() {
-            None | Some(MeshBindGroups::CpuPreprocessing(_)) => TypeIdHashMap::default(),
-            Some(MeshBindGroups::GpuPreprocessing(gpu_preprocessing_mesh_bind_groups)) => {
-                core::mem::take(gpu_preprocessing_mesh_bind_groups)
-            }
-        };
+        let mut owned_map;
+        let (gpu_preprocessing_mesh_bind_groups, needs_insert) =
+            match mesh_bind_groups.as_deref_mut() {
+                Some(MeshBindGroups::GpuPreprocessing(gpu_preprocessing_mesh_bind_groups)) => {
+                    (gpu_preprocessing_mesh_bind_groups, false)
+                }
+                None | Some(MeshBindGroups::CpuPreprocessing(_)) => {
+                    owned_map = GpuPreprocessingMeshBindGroups::default();
+                    (&mut owned_map, true)
+                }
+            };
 
         // Loop over each phase.
         for (phase_type_id, batched_phase_instance_buffers) in
@@ -4177,14 +4475,18 @@ pub fn prepare_mesh_bind_groups(
             else {
                 continue;
             };
+            let model_buffer_id = batched_phase_instance_buffers
+                .data_buffer
+                .buffer()
+                .map(Buffer::id);
             let groups = gpu_preprocessing_mesh_bind_groups
-                .entry(*phase_type_id)
-                .or_insert(MeshPhaseBindGroups::new(&render_device));
+                .get_or_insert_with(*phase_type_id, || MeshPhaseBindGroups::new(&render_device));
             groups.reset();
 
             prepare_mesh_bind_groups_for_phase(
                 groups,
                 instance_data_binding,
+                model_buffer_id,
                 &meshes,
                 &mesh_pipeline,
                 &render_device,
@@ -4198,9 +4500,11 @@ pub fn prepare_mesh_bind_groups(
             );
         }
 
-        commands.insert_resource(MeshBindGroups::GpuPreprocessing(
-            gpu_preprocessing_mesh_bind_groups,
-        ));
+        if needs_insert {
+            commands.insert_resource(MeshBindGroups::GpuPreprocessing(
+                core::mem::take(gpu_preprocessing_mesh_bind_groups),
+            ));
+        }
     }
 }
 
@@ -4208,6 +4512,7 @@ pub fn prepare_mesh_bind_groups(
 fn prepare_mesh_bind_groups_for_phase(
     groups: &mut MeshPhaseBindGroups,
     model: BindingResource,
+    model_buffer_id: Option<BufferId>,
     meshes: &RenderAssets<RenderMesh>,
     mesh_pipeline: &MeshPipeline,
     render_device: &RenderDevice,
@@ -4225,34 +4530,74 @@ fn prepare_mesh_bind_groups_for_phase(
         let metadata_buffer = mesh_allocator
             .buffer_for_slab(metadata_slab_id)
             .unwrap_or(&metadata_fallback_buffer.buffer);
-        groups.model_only.insert(
-            metadata_slab_id,
-            layouts.model_only(render_device, pipeline_cache, &model, metadata_buffer),
-        );
-
-        // Create the skinned mesh bind group with the current and previous buffers
-        // (the latter being for motion vector computation).
         let (skin, prev_skin) = (&skins_uniform.current_buffer, &skins_uniform.prev_buffer);
-        groups.skinned.insert(
-            metadata_slab_id,
-            MeshBindGroupPair {
-                motion_vectors: layouts.skinned_motion(
+
+        if groups.unified_layouts {
+            let unified_bg = if let Some(model_id) = model_buffer_id {
+                let key = (model_id, metadata_buffer.id(), skin.id(), prev_skin.id());
+                groups
+                    .unified_cache
+                    .entry(metadata_slab_id)
+                    .or_default()
+                    .get_or_insert_with(key, || {
+                        layouts.skinned_motion(
+                            render_device,
+                            pipeline_cache,
+                            &model,
+                            metadata_buffer,
+                            skin,
+                            prev_skin,
+                        )
+                    })
+            } else {
+                layouts.skinned_motion(
                     render_device,
                     pipeline_cache,
                     &model,
                     metadata_buffer,
                     skin,
                     prev_skin,
-                ),
-                no_motion_vectors: layouts.skinned(
-                    render_device,
-                    pipeline_cache,
-                    &model,
-                    metadata_buffer,
-                    skin,
-                ),
-            },
-        );
+                )
+            };
+            groups
+                .model_only
+                .insert(metadata_slab_id, unified_bg.clone());
+            groups.skinned.insert(
+                metadata_slab_id,
+                MeshBindGroupPair {
+                    motion_vectors: unified_bg.clone(),
+                    no_motion_vectors: unified_bg,
+                },
+            );
+        } else {
+            groups.model_only.insert(
+                metadata_slab_id,
+                layouts.model_only(render_device, pipeline_cache, &model, metadata_buffer),
+            );
+
+            // Create the skinned mesh bind group with the current and previous buffers
+            // (the latter being for motion vector computation).
+            groups.skinned.insert(
+                metadata_slab_id,
+                MeshBindGroupPair {
+                    motion_vectors: layouts.skinned_motion(
+                        render_device,
+                        pipeline_cache,
+                        &model,
+                        metadata_buffer,
+                        skin,
+                        prev_skin,
+                    ),
+                    no_motion_vectors: layouts.skinned(
+                        render_device,
+                        pipeline_cache,
+                        &model,
+                        metadata_buffer,
+                        skin,
+                    ),
+                },
+            );
+        }
 
         // Create the morphed bind groups with storage buffers.
         if weights_uniform.current_buffer.buffer().is_some() {
@@ -4311,6 +4656,15 @@ fn prepare_mesh_bind_groups_for_phase(
                     bindless_supported,
                 ),
             );
+        }
+    }
+
+    if groups.unified_layouts {
+        groups
+            .unified_cache
+            .retain(|slab_id, _| groups.model_only.contains_key(slab_id));
+        if groups.model_only.len() == 1 {
+            groups.single_unified_bind_group = groups.model_only.values().next().cloned();
         }
     }
 
@@ -4536,6 +4890,9 @@ impl<P: PhaseItem, const I: usize> RenderCommand<P> for SetMeshViewBindGroup<I> 
     type ViewQuery = (Read<MeshViewBindGroup>,);
     type ItemQuery = ();
 
+    const SUPPORTS_RENDER_REF: bool = true;
+    const NEEDS_ITEM_QUERY: bool = false;
+
     #[inline]
     fn render<'w>(
         _item: &P,
@@ -4552,6 +4909,17 @@ impl<P: PhaseItem, const I: usize> RenderCommand<P> for SetMeshViewBindGroup<I> 
 
         RenderCommandResult::Success
     }
+
+    #[inline]
+    fn render_ref<'w>(
+        item: &P,
+        view: &ROQueryItem<'w, '_, Self::ViewQuery>,
+        entity: Option<()>,
+        _: &(),
+        pass: &mut TrackedRenderPass<'w>,
+    ) -> RenderCommandResult {
+        Self::render(item, *view, entity, (), pass)
+    }
 }
 
 pub struct SetMeshViewBindingArrayBindGroup<const I: usize>;
@@ -4559,6 +4927,9 @@ impl<P: PhaseItem, const I: usize> RenderCommand<P> for SetMeshViewBindingArrayB
     type Param = ();
     type ViewQuery = (Read<MeshViewBindGroup>,);
     type ItemQuery = ();
+
+    const SUPPORTS_RENDER_REF: bool = true;
+    const NEEDS_ITEM_QUERY: bool = false;
 
     #[inline]
     fn render<'w>(
@@ -4572,6 +4943,17 @@ impl<P: PhaseItem, const I: usize> RenderCommand<P> for SetMeshViewBindingArrayB
 
         RenderCommandResult::Success
     }
+
+    #[inline]
+    fn render_ref<'w>(
+        item: &P,
+        view: &ROQueryItem<'w, '_, Self::ViewQuery>,
+        entity: Option<()>,
+        _: &(),
+        pass: &mut TrackedRenderPass<'w>,
+    ) -> RenderCommandResult {
+        Self::render(item, *view, entity, (), pass)
+    }
 }
 
 pub struct SetMeshViewEmptyBindGroup<const I: usize>;
@@ -4579,6 +4961,9 @@ impl<P: PhaseItem, const I: usize> RenderCommand<P> for SetMeshViewEmptyBindGrou
     type Param = ();
     type ViewQuery = (Read<MeshViewBindGroup>,);
     type ItemQuery = ();
+
+    const SUPPORTS_RENDER_REF: bool = true;
+    const NEEDS_ITEM_QUERY: bool = false;
 
     #[inline]
     fn render<'w>(
@@ -4591,6 +4976,17 @@ impl<P: PhaseItem, const I: usize> RenderCommand<P> for SetMeshViewEmptyBindGrou
         pass.set_bind_group(I, &mesh_view_bind_group.empty, &[]);
 
         RenderCommandResult::Success
+    }
+
+    #[inline]
+    fn render_ref<'w>(
+        item: &P,
+        view: &ROQueryItem<'w, '_, Self::ViewQuery>,
+        entity: Option<()>,
+        _: &(),
+        pass: &mut TrackedRenderPass<'w>,
+    ) -> RenderCommandResult {
+        Self::render(item, *view, entity, (), pass)
     }
 }
 
@@ -4608,6 +5004,9 @@ impl<P: PhaseItem, const I: usize> RenderCommand<P> for SetMeshBindGroup<I> {
     );
     type ViewQuery = Has<MotionVectorPrepass>;
     type ItemQuery = ();
+
+    const SUPPORTS_RENDER_REF: bool = true;
+    const NEEDS_ITEM_QUERY: bool = false;
 
     #[inline]
     fn render<'w>(
@@ -4630,6 +5029,53 @@ impl<P: PhaseItem, const I: usize> RenderCommand<P> for SetMeshBindGroup<I> {
         let mesh_instances = mesh_instances.into_inner();
         let skin_uniforms = skin_uniforms.into_inner();
         let morph_indices = morph_indices.into_inner();
+
+        let Some(mesh_phase_bind_groups) = (match *bind_groups {
+            MeshBindGroups::CpuPreprocessing(ref mesh_phase_bind_groups) => {
+                Some(mesh_phase_bind_groups)
+            }
+            MeshBindGroups::GpuPreprocessing(ref mesh_phase_bind_groups) => {
+                mesh_phase_bind_groups.get_for_phase::<P>()
+            }
+        }) else {
+            // This is harmless if e.g. we're rendering the `Shadow` phase and
+            // there weren't any shadows.
+            return RenderCommandResult::Success;
+        };
+
+        // O(1) fast path on storage-buffer devices when unified `@group(2)` layouts are
+        // active and no morph target or lightmap bind groups are present for this phase.
+        if mesh_phase_bind_groups.unified_layouts
+            && mesh_phase_bind_groups.morph_targets.is_empty()
+            && lightmaps.render_lightmaps.is_empty()
+        {
+            let bind_group = if let Some(ref bg) = mesh_phase_bind_groups.single_unified_bind_group {
+                bg
+            } else {
+                let entity = &item.main_entity();
+                let Some(mesh_asset_id) = mesh_instances.mesh_asset_id(*entity) else {
+                    return RenderCommandResult::Success;
+                };
+                let metadata_slab_id = mesh_allocator
+                    .mesh_slabs(&mesh_asset_id)
+                    .and_then(|slabs| slabs.metadata_slab_id)
+                    .unwrap_or(metadata_fallback_buffer.slab_id);
+                let Some(bg) = mesh_phase_bind_groups.model_only.get(&metadata_slab_id) else {
+                    return RenderCommandResult::Failure(
+                        "The MeshBindGroups resource wasn't set in the render phase. \
+                        It should be set by the prepare_mesh_bind_group system.\n\
+                        This is a bevy bug! Please open an issue.",
+                    );
+                };
+                bg
+            };
+            if let PhaseItemExtraIndex::DynamicOffset(dynamic_offset) = item.extra_index() {
+                pass.set_bind_group(I, bind_group, &[dynamic_offset]);
+            } else {
+                pass.set_bind_group(I, bind_group, &[]);
+            }
+            return RenderCommandResult::Success;
+        }
 
         let entity = &item.main_entity();
 
@@ -4683,19 +5129,6 @@ impl<P: PhaseItem, const I: usize> RenderCommand<P> for SetMeshBindGroup<I> {
             .render_lightmaps
             .get(entity)
             .map(|render_lightmap| render_lightmap.slab_index);
-
-        let Some(mesh_phase_bind_groups) = (match *bind_groups {
-            MeshBindGroups::CpuPreprocessing(ref mesh_phase_bind_groups) => {
-                Some(mesh_phase_bind_groups)
-            }
-            MeshBindGroups::GpuPreprocessing(ref mesh_phase_bind_groups) => {
-                mesh_phase_bind_groups.get(&TypeId::of::<P>())
-            }
-        }) else {
-            // This is harmless if e.g. we're rendering the `Shadow` phase and
-            // there weren't any shadows.
-            return RenderCommandResult::Success;
-        };
 
         let Some(bind_group) = mesh_phase_bind_groups.get(
             metadata_slab_id,
@@ -4753,6 +5186,41 @@ impl<P: PhaseItem, const I: usize> RenderCommand<P> for SetMeshBindGroup<I> {
 
         RenderCommandResult::Success
     }
+
+    #[inline]
+    fn render_ref<'w>(
+        item: &P,
+        has_motion_vector_prepass: &bool,
+        item_query: Option<()>,
+        (
+            render_device,
+            bind_groups,
+            mesh_instances,
+            skin_uniforms,
+            morph_indices,
+            mesh_allocator,
+            lightmaps,
+            metadata_fallback_buffer,
+        ): &SystemParamItem<'w, '_, Self::Param>,
+        pass: &mut TrackedRenderPass<'w>,
+    ) -> RenderCommandResult {
+        Self::render(
+            item,
+            *has_motion_vector_prepass,
+            item_query,
+            (
+                Res::clone(render_device),
+                Res::clone(bind_groups),
+                Res::clone(mesh_instances),
+                Res::clone(skin_uniforms),
+                Res::clone(morph_indices),
+                Res::clone(mesh_allocator),
+                Res::clone(lightmaps),
+                Res::clone(metadata_fallback_buffer),
+            ),
+            pass,
+        )
+    }
 }
 
 pub struct DrawMesh;
@@ -4768,6 +5236,9 @@ impl<P: PhaseItem> RenderCommand<P> for DrawMesh {
     );
     type ViewQuery = Has<PreprocessBindGroups>;
     type ItemQuery = ();
+
+    const SUPPORTS_RENDER_REF: bool = true;
+    const NEEDS_ITEM_QUERY: bool = false;
     #[inline]
     fn render<'w>(
         item: &P,
@@ -4846,7 +5317,7 @@ impl<P: PhaseItem> RenderCommand<P> for DrawMesh {
                         // the buffer we're going to use for
                         // `multi_draw_indexed_indirect_count` (if available).
                         let Some(phase_indirect_parameters_buffers) =
-                            indirect_parameters_buffer.get(&TypeId::of::<P>())
+                            indirect_parameters_buffer.get_for_phase::<P>()
                         else {
                             warn!(
                                 "Not rendering mesh because indexed indirect parameters buffer \
@@ -4914,7 +5385,7 @@ impl<P: PhaseItem> RenderCommand<P> for DrawMesh {
                     // buffer we're going to use for
                     // `multi_draw_indirect_count` (if available).
                     let Some(phase_indirect_parameters_buffers) =
-                        indirect_parameters_buffer.get(&TypeId::of::<P>())
+                        indirect_parameters_buffer.get_for_phase::<P>()
                     else {
                         warn!(
                             "Not rendering mesh because non-indexed indirect parameters buffer \
@@ -4970,6 +5441,39 @@ impl<P: PhaseItem> RenderCommand<P> for DrawMesh {
             },
         }
         RenderCommandResult::Success
+    }
+
+    #[inline]
+    fn render_ref<'w>(
+        item: &P,
+        has_preprocess_bind_group: &ROQueryItem<'w, '_, Self::ViewQuery>,
+        item_query: Option<()>,
+        (
+            meshes,
+            mesh_instances,
+            indirect_parameters_buffer,
+            pipeline_cache,
+            mesh_allocator,
+            preprocess_pipelines,
+            preprocessing_support,
+        ): &SystemParamItem<'w, '_, Self::Param>,
+        pass: &mut TrackedRenderPass<'w>,
+    ) -> RenderCommandResult {
+        Self::render(
+            item,
+            *has_preprocess_bind_group,
+            item_query,
+            (
+                Res::clone(meshes),
+                Res::clone(mesh_instances),
+                Res::clone(indirect_parameters_buffer),
+                Res::clone(pipeline_cache),
+                Res::clone(mesh_allocator),
+                preprocess_pipelines.as_ref().map(Res::clone),
+                Res::clone(preprocessing_support),
+            ),
+            pass,
+        )
     }
 }
 
@@ -5069,5 +5573,81 @@ mod tests {
             // Check for equality.
             assert_eq!(test_zero_positions, reference_zero_positions);
         }
+    }
+
+    #[test]
+    fn dense_gpu_mesh_instances_cache_respects_entity_generation_and_removal() {
+        let mut world = World::default();
+        let e0 = world.spawn_empty().id();
+        world.despawn(e0);
+        let e1 = world.spawn_empty().id();
+        assert_eq!(e0.index(), e1.index());
+        assert_ne!(e0.generation(), e1.generation());
+
+        let m0 = MainEntity::from(e0);
+        let m1 = MainEntity::from(e1);
+        let asset0 = AssetId::<Mesh>::from(bevy_asset::AssetIndex::from_bits(11u64));
+        let asset1 = AssetId::<Mesh>::from(bevy_asset::AssetIndex::from_bits(22u64));
+
+        let mut instances = RenderMeshInstancesGpu::default();
+        let mut shared0 = RenderMeshInstanceSharedFlat {
+            asset_id: asset0.into(),
+            material_bindings_index: MaterialBindingId {
+                group: MaterialBindGroupIndex(3),
+                slot: MaterialBindGroupSlot(7),
+            },
+            flags: RenderMeshInstanceFlags::AUTOMATIC_BATCHING,
+            ..Default::default()
+        };
+
+        let entry0 = RenderMeshInstanceGpu {
+            shared: RenderMeshInstanceSharedFlatBlob::default(),
+            gpu_specific: RenderMeshInstanceGpuFlatBlob::default(),
+            render_layers: None,
+        };
+        shared0.write_to_blob(&entry0.shared);
+        RenderMeshInstanceGpuFlat {
+            current_uniform_index: 42,
+        }
+        .write_to_blob(&entry0.gpu_specific);
+        instances.instances.insert(m0, entry0);
+        instances.sync_dense(m0, &shared0, 42);
+
+        assert_eq!(instances.mesh_asset_id(m0), Some(asset0));
+        assert_eq!(instances.mesh_asset_id(m1), None);
+        assert_eq!(
+            instances.get_index_and_compare_fields(m0),
+            Some((asset0, MaterialBindGroupIndex(3), 42, true))
+        );
+        assert_eq!(instances.get_index_and_compare_fields(m1), None);
+
+        // Atomic in-place update changes asset/flags without touching HashMap.
+        shared0.asset_id = asset1.into();
+        shared0.flags = RenderMeshInstanceFlags::empty();
+        instances.update_dense_shared_atomic(m0, &shared0);
+        assert_eq!(instances.mesh_asset_id(m0), Some(asset1));
+        assert_eq!(
+            instances.get_index_and_compare_fields(m0),
+            Some((asset1, MaterialBindGroupIndex(3), 42, false))
+        );
+
+        // Removal clears the dense slot and a stale generation never hits.
+        instances.remove_dense(m0);
+        instances.instances.remove(&m0);
+        assert_eq!(instances.mesh_asset_id(m0), None);
+        assert_eq!(instances.get_index_and_compare_fields(m0), None);
+    }
+
+    #[test]
+    fn builtin_phase_slots_match_phase_item_consts() {
+        assert_eq!(builtin_phase_slot(TypeId::of::<Opaque3d>()), Opaque3d::PHASE_SLOT);
+        assert_eq!(builtin_phase_slot(TypeId::of::<AlphaMask3d>()), AlphaMask3d::PHASE_SLOT);
+        assert_eq!(builtin_phase_slot(TypeId::of::<Transparent3d>()), Transparent3d::PHASE_SLOT);
+        assert_eq!(builtin_phase_slot(TypeId::of::<Transmissive3d>()), Transmissive3d::PHASE_SLOT);
+        assert_eq!(builtin_phase_slot(TypeId::of::<Opaque3dPrepass>()), Opaque3dPrepass::PHASE_SLOT);
+        assert_eq!(builtin_phase_slot(TypeId::of::<AlphaMask3dPrepass>()), AlphaMask3dPrepass::PHASE_SLOT);
+        assert_eq!(builtin_phase_slot(TypeId::of::<Shadow>()), Shadow::PHASE_SLOT);
+        assert_eq!(builtin_phase_slot(TypeId::of::<Opaque3dDeferred>()), Opaque3dDeferred::PHASE_SLOT);
+        assert_eq!(builtin_phase_slot(TypeId::of::<AlphaMask3dDeferred>()), AlphaMask3dDeferred::PHASE_SLOT);
     }
 }

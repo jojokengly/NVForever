@@ -21,7 +21,7 @@
 // Mirror: volumetric_clouds_lightvol.rs `lv_sweep_node`, the tests' `lv_sweep_fill`.
 
 import bevy_core_pipeline::fullscreen_vertex_shader::FullscreenVertexOutput;
-import nvforever::volumetric_clouds_march::{CloudVolume, vc_shape, vc_roots, vc_lv_read};
+import nvforever::volumetric_clouds_march::{CloudVolume, vc_shape, vc_roots, vc_lv_read, vc_sampling_ceiling};
 
 // volumetric_clouds_lightvol.rs `LvSliceUniform`: the same field.
 struct LvSlice {
@@ -79,13 +79,16 @@ fn lv_produce(in: FullscreenVertexOutput) -> @location(0) f32 {
         return 0.0;
     }
     let s = r.z;
-    let n = clamp(u32(ceil(s / LV_STEP)), 1u, LV_STEPS_MOST);
-    let ds = s / f32(n);
     let fp = lv_slice.slot.z;
+    let step = max(LV_STEP, 0.5 * fp);
     var tau = 0.0;
-    for (var i = 0u; i < n; i++) {
-        let d = vc_shape(rel + ld * ((f32(i) + 0.5) * ds), cam, fp, fp, noise_base, noise_sampler, noise_erosion, false, v);
-        tau += d.x * d.y * ds;
+    if lv_slice.slot.y * lvl.w < vc_sampling_ceiling(v) - v.slab.x {
+        let n = clamp(u32(ceil(s / step)), 1u, LV_STEPS_MOST);
+        let ds = s / f32(n);
+        for (var i = 0u; i < n; i++) {
+            let d = vc_shape(rel + ld * ((f32(i) + 0.5) * ds), cam, fp, fp, noise_base, noise_sampler, noise_erosion, false, v);
+            tau += d.x * d.y * ds;
+        }
     }
     // The layer above where the step ends (the same lattice: bilinear), zero beyond the window.
     let p_end = rel + ld * s;

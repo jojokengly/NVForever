@@ -8,6 +8,37 @@ import package::render::{
 @if(BINDLESS)
 import package::render::pbr_bindings::material_indices;
 
+// NVForever analytical parallax LOD: computed once from screen-space UV derivatives before
+// any branch/loop in `parallaxed_uv` so every `textureSampleLevel` tap reads the proper mip.
+var<private> parallax_mip_lod: f32 = 0.0;
+
+fn depth_map_lod(
+    uv_dx: vec2<f32>,
+    uv_dy: vec2<f32>,
+    material_bind_group_slot: u32,
+) -> f32 {
+    @if(BINDLESS)
+    let tex_dims = vec2<f32>(textureDimensions(
+        bindless_textures_2d[material_indices[material_bind_group_slot].depth_map_texture],
+        0
+    ));
+    @else
+    let tex_dims = vec2<f32>(textureDimensions(depth_map_texture, 0));
+
+    @if(BINDLESS)
+    let levels = textureNumLevels(
+        bindless_textures_2d[material_indices[material_bind_group_slot].depth_map_texture]
+    );
+    @else
+    let levels = textureNumLevels(depth_map_texture);
+
+    let d_tex_x = uv_dx * tex_dims;
+    let d_tex_y = uv_dy * tex_dims;
+    let rho_sq = max(dot(d_tex_x, d_tex_x), dot(d_tex_y, d_tex_y));
+    let max_lod = f32(max(levels, 1u) - 1u);
+    return clamp(0.5 * log2(max(rho_sq, 1.0)), 0.0, max_lod);
+}
+
 fn sample_depth_map(uv: vec2<f32>, material_bind_group_slot: u32) -> f32 {
     // We use `textureSampleLevel` over `textureSample` because the wgpu DX12
     // backend (Fxc) panics when using "gradient instructions" inside a loop.
@@ -24,14 +55,14 @@ fn sample_depth_map(uv: vec2<f32>, material_bind_group_slot: u32) -> f32 {
         bindless_textures_2d[material_indices[material_bind_group_slot].depth_map_texture],
         bindless_samplers_filtering[material_indices[material_bind_group_slot].depth_map_sampler],
         uv,
-        0.0
+        parallax_mip_lod
     ).r;
     @else
     let height = textureSampleLevel(
         depth_map_texture,
         depth_map_sampler,
         uv,
-        0.0
+        parallax_mip_lod
     ).r;
     // NVForever height maps: the texture stores height (white = high, the authored `_p` of
     // docs/spec-notes/pbr-materials.md), the march reads depth (white = deepest); one shared
@@ -54,6 +85,11 @@ fn parallaxed_uv(
     Vt: vec3<f32>,
     material_bind_group_slot: u32,
 ) -> vec2<f32> {
+    // Evaluate UV derivatives unconditionally before any branch so WGSL/SPIR-V
+    // derivative uniformity rules hold cleanly.
+    let uv_dx = dpdx(original_uv);
+    let uv_dy = dpdy(original_uv);
+
     if max_layer_count < 1.0 {
         return original_uv;
     }
@@ -84,6 +120,24 @@ fn parallaxed_uv(
     // depth scale [design]. Mirrored on the CPU by nvf-assets `authored::Parallax::full_depth_shift`,
     // whose test reads this line.
     var delta_uv = depth_scale * layer_depth * Vt.xy * vec2(1.0, -1.0) / max(view_steepness, 0.15);
+
+    // NVForever sub-pixel early-out [design]: when the maximum possible parallax shift
+    // across the full depth range projects to < 0.25 screen pixels, skip the multi-step
+    // march and refinement cleanly.
+    let total_uv = delta_uv * layer_count;
+    let det = uv_dx.x * uv_dy.y - uv_dy.x * uv_dx.y;
+    if abs(det) >= 1e-12 {
+        let inv_det = 1.0 / det;
+        let px_shift = vec2<f32>(
+            uv_dy.y * total_uv.x - uv_dy.x * total_uv.y,
+            uv_dx.x * total_uv.y - uv_dx.y * total_uv.x,
+        ) * inv_det;
+        if dot(px_shift, px_shift) < 0.0625 {
+            return original_uv;
+        }
+    }
+
+    parallax_mip_lod = depth_map_lod(uv_dx, uv_dy, material_bind_group_slot);
 
     var current_layer_depth = 0.0;
     var texture_depth = sample_depth_map(uv, material_bind_group_slot);

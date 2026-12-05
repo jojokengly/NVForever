@@ -11,6 +11,7 @@ use bevy_material::{descriptor::CachedRenderPipelineId, labels::DrawFunctionId};
 use bevy_math::FloatOrd;
 use bevy_platform::collections::HashSet;
 use bevy_render::{
+    material_bind_groups::MaterialBindGroupIndex,
     render_phase::{
         CachedRenderPipelinePhaseItem, PhaseItem, PhaseItemExtraIndex, SortedPhaseItem,
         ViewSortedRenderPhases,
@@ -34,6 +35,9 @@ pub struct Transmissive3d {
     /// Whether the mesh in question is indexed (uses an index buffer in
     /// addition to its vertex buffer).
     pub indexed: bool,
+    /// Cached `(packed_layout_group, bind_group_index)` so `SetMaterialBindGroup`
+    /// skips per-draw hash lookups and equal-distance items tie-break by slab.
+    pub cached_material_bind_group: Option<(u32, MaterialBindGroupIndex)>,
 }
 
 impl PhaseItem for Transmissive3d {
@@ -47,6 +51,7 @@ impl PhaseItem for Transmissive3d {
     /// Eventually, we could add support for this by having the batching system break up the batch ranges
     /// using the same logic as the transmissive pass, but for now it's simpler to just disable batching.
     const AUTOMATIC_BATCHING: bool = false;
+    const PHASE_SLOT: Option<usize> = Some(3);
 
     #[inline]
     fn entity(&self) -> Entity {
@@ -82,6 +87,13 @@ impl PhaseItem for Transmissive3d {
     fn batch_range_and_extra_index_mut(&mut self) -> (&mut Range<u32>, &mut PhaseItemExtraIndex) {
         (&mut self.batch_range, &mut self.extra_index)
     }
+
+    #[inline]
+    fn cached_material_bind_group(&self) -> Option<(u32, MaterialBindGroupIndex)> {
+        let (packed_layout_group, group_index) = self.cached_material_bind_group?;
+        let layout_group = packed_layout_group & 0x3fff_ffff;
+        (layout_group != 0).then_some((layout_group, group_index))
+    }
 }
 
 impl SortedPhaseItem for Transmissive3d {
@@ -95,7 +107,15 @@ impl SortedPhaseItem for Transmissive3d {
 
     #[inline]
     fn sort(items: &mut IndexMap<(Entity, MainEntity), Transmissive3d, EntityHash>) {
-        items.sort_by_key(|_, item| item.sort_key());
+        items.sort_by_key(|_, item| {
+            (
+                item.sort_key(),
+                item.cached_material_bind_group
+                    .map(|(lg, bg)| (lg & 0x3fff_ffff, bg.0, lg >> 30)),
+                item.draw_function,
+                item.pipeline,
+            )
+        });
     }
 
     fn recalculate_sort_keys(

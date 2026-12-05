@@ -847,21 +847,40 @@ fn menu_mouse(
     }
 }
 
+#[derive(SystemParam)]
+pub(crate) struct QuantityInput<'w> {
+    script: Option<Res<'w, crate::script::ScriptState>>,
+    taken: Option<Res<'w, crate::pipboy::KeysTaken>>,
+    tutorial: Option<Res<'w, crate::tutorial_menu::TutorialView>>,
+}
+
+impl QuantityInput<'_> {
+    fn tutorial_owns_input(&self) -> bool {
+        self.tutorial.as_ref().is_some_and(|view| view.owns_input)
+    }
+
+    fn held_for_message(&self) -> bool {
+        let game = self.script.as_ref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game);
+        self.taken.as_deref().is_some_and(crate::pipboy::KeysTaken::held_for_message)
+            || crate::pipboy::box_holds_keys(game, None)
+    }
+}
+
 /// The "How many?" prompt's keys, while it is open (see the module's notes).
-fn quantity_keys(
+pub(crate) fn quantity_keys(
     keys: crate::pad::PageKeys,
     active: Res<ActiveMenu>,
     tweaks: Option<Res<crate::tweaks::TweakSettings>>,
+    input: QuantityInput,
     mut held: ResMut<PromptKeys>,
-    tutorial: Option<Res<crate::tutorial_menu::TutorialView>>,
     mut out: MessageWriter<MenuInput>,
 ) {
-    let keys = keys.snapshot();
     use KeyCode::*;
-    held.0 = !tutorial.is_some_and(|view| view.owns_input) && active.0.as_ref().is_some_and(|m| m.quantity.is_some());
-    if !held.0 {
+    held.0 = !input.tutorial_owns_input() && active.0.as_ref().is_some_and(|m| m.quantity.is_some());
+    if !held.0 || input.held_for_message() {
         return;
     }
+    let keys = keys.snapshot();
     let wasd = tweaks.as_ref().is_some_and(|t| t.game.wasd_as_arrow_keys);
     let ok: &[KeyCode] = if wasd { &[Enter, NumpadEnter, Space] } else { &[KeyA, Enter, NumpadEnter, Space] };
     let left: &[KeyCode] = if wasd { &[ArrowLeft, KeyA] } else { &[ArrowLeft] };
@@ -966,6 +985,20 @@ pub(crate) fn retire_physical_quantity_paint(world:&mut World) {
     for mut paint in paints.iter_mut(world) {paint.stamp=None;paint.style=None;paint.requested=None;paint.accepted=None;}
 }
 
+#[cfg(test)]
+pub(crate) fn schedule_quantity_pointer_test(app: &mut App) {
+    app.insert_resource(SimState::over_placed([]))
+        .insert_resource(State::new(PlayState::Menu))
+        .init_resource::<NextState<PlayState>>()
+        .init_resource::<ButtonInput<MouseButton>>()
+        .add_message::<RefChanged>()
+        .add_message::<ItemUsed>()
+        .add_message::<crate::ui_sounds::UiSound>()
+        .add_message::<crate::crime::ItemsTaken>()
+        .add_message::<crate::pickpocket::Pickpocketed>()
+        .add_systems(Update, (quantity_mouse, apply_input).chain().in_set(PlaySet::Ui));
+}
+
 /// The prompt's pointer: a press or drag on the meter sets the amount under it, the
 /// arrows and buttons act, the wheel moves the amount (up: more).
 fn quantity_mouse(
@@ -975,17 +1008,18 @@ fn quantity_mouse(
     mut wheel: MessageReader<MouseWheel>,
     mut lines: Local<f32>,
     mut out: MessageWriter<MenuInput>,
-    (environment, script, tutorial): (PhysicalMeterEnvironment, Option<Res<crate::script::ScriptState>>, Option<Res<crate::tutorial_menu::TutorialView>>),
+    (environment, input): (PhysicalMeterEnvironment, QuantityInput),
 ) {
-    if tutorial.is_some_and(|view| view.owns_input) || tutorial_on_top(script.as_deref()) {
+    if input.tutorial_owns_input() || tutorial_on_top(input.script.as_deref()) || input.held_for_message() {
         wheel.clear();
+        *lines = 0.0;
         return;
     }
     let Some(q) = active.0.as_ref().and_then(|m| m.quantity) else {
         *lines = 0.0;
         return;
     };
-    let stamp=active.0.as_ref().and_then(|m|environment.stamp(m,script.as_deref()));
+    let stamp = active.0.as_ref().and_then(|m| environment.stamp(m, input.script.as_deref()));
     for (i,at,geometry,paint) in &mut meter {
         let mut paint=paint;
         if let Some(paint)=paint.as_mut(){paint.requested=None;}
@@ -1197,6 +1231,24 @@ fn publish_jip_menus(mut active: ResMut<ActiveMenu>, script: Option<ResMut<crate
     }
 }
 
+/// Apply a menu command with the same pre-pickup check as world activation.
+pub(crate) fn apply_in_play(
+    model: &mut MenuModel,
+    sim: &mut SimState,
+    script: Option<&mut crate::script::ScriptState>,
+    cmd: Command,
+) -> model::Applied {
+    let Some(rt) = script.and_then(|s| s.rt.as_mut()) else { return model.apply(&mut sim.world, cmd) };
+    // The model owns the live world during the command. Give it to the script
+    // runtime for the callback, then continue with any changes the handler made.
+    model.apply_with_pickup_guard(&mut sim.world, cmd, &mut |world, item, reference| {
+        std::mem::swap(&mut rt.game.world, world);
+        let allowed = rt.game.pre_pickup(FormId::PLAYER_REF, item, reference);
+        std::mem::swap(&mut rt.game.world, world);
+        allowed
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_input(
     mut input: MessageReader<MenuInput>,
@@ -1328,7 +1380,22 @@ fn apply_input(
             let asking = m.quantity.is_some();
             let quantity_before=m.quantity;
             let folder_before = m.folder;
-            let a = m.apply(&mut sim.world, cmd);
+            crate::script::with_itr_weapon_events(script.as_deref_mut(), &mut sim, |game| {
+                if inv_activating {
+                    let player = FormId::PLAYER_REF;
+                    if let Some(row) = m.selected_row(m.focus).filter(|r| r.kind == Some(fnv_sim::forms::ItemKind::Weapon)) {
+                        if row.equipped {
+                            game.itr_before_weapon_unequip(player, row.item);
+                        } else {
+                            game.itr_before_weapon_equip(player, row.item, row.pick(), false);
+                        }
+                    }
+                }
+                if let Some((item, count, pick)) = m.itr_inventory_drop(&game.world, cmd) {
+                    game.itr_before_weapon_stack_drop(FormId::PLAYER_REF, item, count, pick);
+                }
+            });
+            let a = apply_in_play(m, &mut sim, script.as_deref_mut(), cmd);
             let refreshed_rows = a.changed
                 || m.folder != folder_before
                 || matches!(
@@ -1432,7 +1499,13 @@ fn apply_input(
             // so its collision and drawing go (`model::Row::reference`).
             for id in &a.picked {
                 info!("menu: picked up reference {id} lying beside the container");
-                changed.write(RefChanged::new(id.0));
+                changed.write(RefChanged::picked_up(id.0, FormId::PLAYER_REF.0));
+            }
+            // A merchant's owned loose item bought in the trade: leaves the world the same
+            // way, but paid for (`crate::crime` does not judge it, #5913).
+            for id in &a.bought {
+                info!("menu: bought reference {id} from the merchant");
+                changed.write(RefChanged { bought: true, ..RefChanged::new(id.0) });
             }
             if a.close {
                 info!("menu: close");
@@ -1521,11 +1594,11 @@ fn draw(
     mut images: ResMut<Assets<Image>>,
     formats: Option<Res<CompressedImageFormatSupport>>,
     glyphs: Res<crate::pad::PadGlyphs>,
-    mut kit: Local<Option<look::Kit>>,
+    mut kit: Local<crate::interface::Kept<look::Kit>>,
     (combat, play, mut script): DrawSources,
     mut forms: Local<Option<crate::pipboy::stats::read::Forms>>,
     (tiles, mut was_tiled, tile_menu, barter_tiles, inventory_tiles): DrawTiles,
-    (readability,mut last_text_size):(Option<Res<crate::menu_readability::MenuReadability>>,Local<f32>),
+    (readability,mut last_text_size,mut last_view):(Option<Res<crate::menu_readability::MenuReadability>>,Local<f32>,Local<crate::vector_menu::DrawnFor>),
     (mut physical_meter,environment,mut repaint_input):(PhysicalMeterNodes,PhysicalMeterEnvironment,MessageReader<MenuInput>),
 ) {
     // Drain even on unchanged/absent-menu early returns; queued input is not proof
@@ -1569,11 +1642,14 @@ fn draw(
     let text_size=if active.0.as_ref().is_some_and(|m|matches!(m.mode,Mode::Barter(_))) {
         readability::size(readability.as_deref(),crate::menu_readability::MenuKind::Barter)
     } else {1.0};
-    if !active.is_changed() && !roots.is_empty() && (tiled, item_tiled) == *was_tiled && *last_text_size==text_size && !changed_presentation {
+    // The view and the letters too (`crate::vector_menu::DrawnFor`).
+    let view = crate::vector_menu::drawn_for();
+    if !active.is_changed() && !roots.is_empty() && (tiled, item_tiled) == *was_tiled && *last_text_size==text_size && *last_view==view && !changed_presentation {
         return;
     }
     *was_tiled = (tiled, item_tiled);
     *last_text_size=text_size;
+    *last_view=view;
     if let Some(e)=retained {commands.entity(e).remove::<ChildOf>();}
     for e in &roots {
         commands.entity(e).despawn();
@@ -1584,7 +1660,7 @@ fn draw(
         return;
     }
     let bc = crate::interface::bc_supported(formats.as_deref());
-    let kit = kit.get_or_insert_with(|| look::Kit::load(data.as_deref(), &mut images, bc));
+    let kit = kit.get_or_make(|| look::Kit::load(data.as_deref(), &mut images, bc));
     kit.set_text_size(text_size);
     // The lists' scroll positions follow the rows drawn (`MenuModel::pointer_pick`).
     if m.mode != Mode::Inventory && !item_tiled {

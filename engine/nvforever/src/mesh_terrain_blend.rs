@@ -26,12 +26,13 @@
 //! `BlendShape`, so tracking a shape never makes it convertible.
 
 use crate::terrain_surface::{SurfaceCache, update_cache};
+use bevy::ecs::entity::{EntityHashMap, EntityHashSet};
 use bevy::light::NotShadowCaster;
 use bevy::pbr::MaterialGate;
 use bevy::prelude::*;
 use nvf_assets::nif_material::{Falloff, MaterialOverride, NifMaterial, SeeThroughNoShadow};
 use nvf_assets::nif_surface_blend::{ContactShape, ContactWidths, NifBlendMaterial, NifSurfaceBlend, Shading, DEFAULT_RESOLUTION, RESOLUTIONS};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -62,6 +63,25 @@ impl Variant {
 pub const DEFAULT_BAND: f32 = 8.0;
 pub const DEFAULT_SHAPE: ContactShape = ContactShape::Height;
 pub const DEFAULT_SHADING: Shading = Shading::Full;
+
+/// [design] Distance in game units where the forward shader starts fading the contact band.
+#[cfg(test)]
+pub const MESH_TERRAIN_BLEND_FADE_START: f32 = 2560.0;
+/// [design] Distance in game units where the forward shader finishes fading the contact band.
+#[cfg(test)]
+pub const MESH_TERRAIN_BLEND_FADE_END: f32 = 3072.0;
+
+/// CPU mirror of the forward shader's distance fade for the surface view.
+#[cfg(test)]
+pub fn mesh_terrain_blend_distance_fade(view_dist: f32) -> f32 {
+    if view_dist.is_nan() {
+        return 0.0;
+    }
+    let t = ((view_dist - MESH_TERRAIN_BLEND_FADE_START)
+        / (MESH_TERRAIN_BLEND_FADE_END - MESH_TERRAIN_BLEND_FADE_START))
+        .clamp(0.0, 1.0);
+    1.0 - t * t * (3.0 - 2.0 * t)
+}
 
 /// `flat` and `steep` are hybrid v2's widths (resolved: `band / 16` and `6 band` unless
 /// the value gives them); the other shapes do not read them.
@@ -471,12 +491,42 @@ impl Census {
             *n += usize::from(mask & bit != 0);
         }
     }
-    fn admit(&mut self, m: &NifMaterial) {
+    fn uncount(&mut self, base_type: BaseType, mask: u32) {
+        match base_type {
+            BaseType::Stat => self.stat_shapes = self.stat_shapes.saturating_sub(1),
+            BaseType::Scol => self.scol_shapes = self.scol_shapes.saturating_sub(1),
+        }
+        self.excluded = self.excluded.saturating_sub(usize::from(mask != 0));
+        self.pending = self.pending.saturating_sub(usize::from(mask & reason::MISSING_SOURCE != 0));
+        for (n, (bit, _)) in self.reasons.iter_mut().zip(reason::NAMES) {
+            *n = n.saturating_sub(usize::from(mask & bit != 0));
+        }
+    }
+    fn admit_flags(m: &NifMaterial) -> u8 {
         let flags = [
             m.base.alpha_mode == AlphaMode::Blend, m.base.depth_bias != 0.0, m.extension.decal,
             matches!(m.base.alpha_mode, AlphaMode::Mask(_)), m.extension.alpha_cut != 0.0,
         ];
-        for (n, f) in self.admitted.iter_mut().zip(flags) { *n += usize::from(f); }
+        let mut bits = 0u8;
+        for (i, f) in flags.into_iter().enumerate() {
+            if f { bits |= 1u8 << i; }
+        }
+        bits
+    }
+    fn add_admitted_flags(&mut self, bits: u8) {
+        for (i, n) in self.admitted.iter_mut().enumerate() {
+            *n += usize::from((bits & (1u8 << i)) != 0);
+        }
+    }
+    fn sub_admitted_flags(&mut self, bits: u8) {
+        for (i, n) in self.admitted.iter_mut().enumerate() {
+            *n = n.saturating_sub(usize::from((bits & (1u8 << i)) != 0));
+        }
+    }
+    fn admit(&mut self, m: &NifMaterial) -> u8 {
+        let bits = Self::admit_flags(m);
+        self.add_admitted_flags(bits);
+        bits
     }
     /// Appended to the ready line after round 5's fields and the weight fields; round 7's
     /// `scol-shapes` comes last, after the admitted counts, so the earlier fields keep
@@ -512,15 +562,52 @@ const SWAP_WORK_PER_FRAME: usize = 128;
 /// form, shape index and reason mask (the first reference seen of it).
 const SHAPE_LINES: usize = 2048;
 
+#[derive(Clone)]
+struct VariantEntry {
+    handle: Handle<NifBlendMaterial>,
+    stamp: SourceStamp,
+    revision: u64,
+    controls: Vec4,
+    width_controls: Vec4,
+    layout: nvf_assets::nif_surface_blend::HeightLayout,
+    shared_surface: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TrackedBlendEntity {
+    base_type: Option<BaseType>,
+    census_mask: u32,
+    eligible: bool,
+    admitted_flags: u8,
+    watched_source: Option<(AssetId<NifMaterial>, bool)>,
+    convertible_source: Option<AssetId<NifMaterial>>,
+    enabled_blend: Option<AssetId<NifBlendMaterial>>,
+    counted_drawn: bool,
+}
+
 #[derive(Resource, Default)]
 struct Variants {
     generation: u64,
+    shared_surface: bool,
+    shared_front: Option<crate::terrain_surface::PublishedSurface>,
     readiness: Option<BlendReadiness>,
     publications: HashMap<AssetId<NifBlendMaterial>, crate::terrain_surface::PublishedSurface>,
     ordinary_seen: HashMap<Entity, u32>,
-    materials: HashMap<AssetId<NifMaterial>, (Handle<NifBlendMaterial>, SourceStamp)>,
-    /// Monotonic revision bumped when `materials` or `publications` keys change or when
-    /// `follow_coverage` / `restrict_clone` edits an existing clone in place, so
+    materials: HashMap<AssetId<NifMaterial>, VariantEntry>,
+    /// Previous generation's active blend handles waiting to promote into `back_pool`
+    /// once no live shape references them.
+    retiring: HashMap<AssetId<NifMaterial>, Handle<NifBlendMaterial>>,
+    /// Free back-buffer `NifBlendMaterial` handles (not referenced by any live shape) recycled
+    /// in place via `Assets::get_mut` across cell crossings under double-buffered readiness so
+    /// zero fresh `Assets::add` or bindless slab allocations occur after crossing #1 while
+    /// preserving `next.id() != old.id()`.
+    back_pool: HashMap<AssetId<NifMaterial>, Handle<NifBlendMaterial>>,
+    /// Per-blend-handle mutation epoch bumped whenever a pooled back-buffer handle is mutated
+    /// in place so `BlendReadiness` re-verifies GPU preparation before swapping.
+    material_epochs: HashMap<AssetId<NifBlendMaterial>, u64>,
+    epoch_counter: u64,
+    /// Monotonic revision bumped when `materials`, `publications`, or `material_epochs`
+    /// change or when `follow_coverage` / `restrict_clone` edits an existing clone in place, so
     /// `extract_readiness` and `acknowledge_materials` re-check readiness while changed
     /// clones are prepared or bound again [design].
     id_rev: u64,
@@ -532,19 +619,46 @@ struct Variants {
     /// What the last full pass saw of its frame-level inputs; `None` before the first
     /// ([`pass_needed`]).
     last: Option<LastPass>,
-    /// Each source material the last full pass read, with what it read of it
+    /// Each source material the last pass read, with what it read of it
     /// ([`fingerprint`]), compared when the material store changed.
     watched: HashMap<AssetId<NifMaterial>, Fingerprint>,
-    /// The ordinary material each census-only shape drew in the last full pass
+    /// Per-entity contribution tracked across incremental `delta_pass` streaming frames.
+    tracked: EntityHashMap<TrackedBlendEntity>,
+    /// Refcounts `(unstamped_readers, stamped_readers)` backing `watched` for O(delta) updates.
+    watched_counts: HashMap<AssetId<NifMaterial>, (u32, u32)>,
+    /// Refcounts of live convertible shapes referencing each source `NifMaterial`.
+    source_counts: HashMap<AssetId<NifMaterial>, u32>,
+    /// Refcounts of live convertible shapes whose `BlendShape::enabled` holds each blend handle.
+    enabled_counts: HashMap<AssetId<NifBlendMaterial>, u32>,
+    /// The ordinary material each census-only shape drew in the last pass
     /// ([`CensusDrawn`]).
     census_drawn: HashMap<Entity, AssetId<NifMaterial>>,
     /// One publication of each key in [`Self::publications`], and the coverage last put on
     /// that key's clones (`None`: not yet, or a clone was added since) ([`follow_coverage`]).
     surfaces: HashMap<PublicationKey, (crate::terrain_surface::PublishedSurface, Option<u32>)>,
-    /// Full passes the gate called for since the blend turned on (tests and the verify
+    /// Passes the gate called for since the blend turned on (tests and the verify
     /// line; the verify aid's passes in skipped frames are `verify.skipped`).
     passes: u64,
     verify: Verify,
+    /// Remaining entities awaiting readiness or `swap_budget` from the last pass,
+    /// drained directly in O(swap_budget) on steady continuation frames.
+    pending_swaps: VecDeque<Entity>,
+    /// True when the last pass hit `create_budget` so more clones still need creating
+    /// before swap-only draining can run.
+    pending_needs_full_pass: bool,
+    /// Entities from which this system itself removed `MeshMaterial3d<NifMaterial>` on the
+    /// previous frame, so its own paced swaps do not trigger a redundant `shapes` pass.
+    self_removed_ordinary: HashSet<Entity>,
+    /// Reusable per-pass scratch sets to avoid reallocating HashSets over 5,000+ tracked
+    /// shapes during streaming passes.
+    scratch_ordinary_live: HashSet<Entity>,
+    scratch_sources: HashSet<AssetId<NifMaterial>>,
+    scratch_live: HashSet<AssetId<NifBlendMaterial>>,
+    scratch_kept: HashSet<PublicationKey>,
+    scratch_ready: HashSet<AssetId<NifBlendMaterial>>,
+    scratch_deferred: Vec<Entity>,
+    scratch_dirty: Vec<Entity>,
+    scratch_dirty_set: EntityHashSet,
 }
 
 /// A publication's identity: its revision and colour atlas (the revision alone already
@@ -661,12 +775,26 @@ impl Verify {
 pub(crate) struct BlendReadiness {
     ready: Arc<std::sync::Mutex<HashSet<AssetId<NifBlendMaterial>>>>,
     settled: Arc<std::sync::atomic::AtomicU64>,
+    shared_surface_ready: Arc<std::sync::atomic::AtomicU64>,
     /// Test aid only (the crossing driver, terrain_surface.rs `Crossing`): the step whose
     /// new materials are held unacknowledged, 0 for none ([`acknowledgeable`]).
     hold: Arc<std::sync::atomic::AtomicU64>,
 }
 impl BlendReadiness {
     pub(crate) fn usable(&self, id: AssetId<NifBlendMaterial>) -> bool { self.ready.lock().unwrap().contains(&id) }
+    /// Snapshot the acknowledged set once per pass so conversion avoids locking per shape.
+    fn snapshot_into(&self, out: &mut HashSet<AssetId<NifBlendMaterial>>) {
+        out.clear();
+        let guard = self.ready.lock().unwrap();
+        out.extend(guard.iter().copied());
+    }
+    /// Remove a pooled handle's stale readiness acknowledgement immediately when it is
+    /// recycled in place for a new surface generation.
+    fn invalidate(&self, id: AssetId<NifBlendMaterial>) {
+        self.ready.lock().unwrap().remove(&id);
+    }
+    pub(crate) fn acknowledge_surface(&self, revision: u64) { self.shared_surface_ready.store(revision, Ordering::Release); }
+    fn surface_ready(&self, revision: u64) -> bool { self.shared_surface_ready.load(Ordering::Acquire) == revision }
     pub(crate) fn settled(&self, revision: u64) -> bool { self.settled.load(Ordering::Acquire) == revision }
     /// Test aid only: hold the materials first seen from now until the next call (0: hold
     /// nothing). See [`acknowledgeable`].
@@ -675,6 +803,8 @@ impl BlendReadiness {
 #[derive(Resource, Default)]
 struct ReadinessInput {
     ids: HashSet<AssetId<NifBlendMaterial>>,
+    epochs: HashMap<AssetId<NifBlendMaterial>, u64>,
+    seen_epochs: HashMap<AssetId<NifBlendMaterial>, u64>,
     ages: HashMap<AssetId<NifBlendMaterial>, u32>,
     steps: HashMap<AssetId<NifBlendMaterial>, u64>,
     delay: u32,
@@ -701,6 +831,7 @@ fn install_readiness(app: &mut App, gate: MaterialGate) {
         let delay = std::env::var("NVF_PLAY_TEST_MESH_BLEND_READY_DELAY").ok().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0).min(120);
         let extract_gate = gate.clone();
         render.insert_resource(shared).insert_resource(ReadinessInput { delay, ..default() })
+            .init_resource::<crate::terrain_surface::SharedTerrainInput>()
             .add_systems(ExtractSchedule, extract_readiness.run_if(move || extract_gate.is_open()))
             .add_systems(Render, acknowledge_materials.run_if(move || gate.is_open()).in_set(RenderSystems::Cleanup));
     }
@@ -718,7 +849,13 @@ fn sync_readiness_input(
     if rev_changed {
         *last_rev = Some(variants.id_rev);
         input.ids.clear();
-        input.ids.extend(variants.materials.values().map(|(h, _)| h.id()).chain(variants.publications.keys().copied()));
+        input.ids.extend(variants.materials.values().map(|e| e.handle.id()).chain(variants.publications.keys().copied()));
+        input.epochs.clear();
+        for (&id, &epoch) in &variants.material_epochs {
+            if input.ids.contains(&id) {
+                input.epochs.insert(id, epoch);
+            }
+        }
     }
     input.ids_rev = input.ids_rev.wrapping_add(1);
 }
@@ -726,10 +863,19 @@ fn sync_readiness_input(
 fn extract_readiness(
     mut input: ResMut<ReadinessInput>,
     variants: bevy::render::Extract<Res<Variants>>,
+    cache: bevy::render::Extract<Res<SurfaceCache>>,
+    mut shared: ResMut<crate::terrain_surface::SharedTerrainInput>,
     blend_events: bevy::render::Extract<Option<Res<Messages<AssetEvent<NifBlendMaterial>>>>>,
     mut cursor: Local<bevy::ecs::message::MessageCursor<AssetEvent<NifBlendMaterial>>>,
     mut last_rev: Local<Option<u64>>,
 ) {
+    shared.update(
+        variants.shared_surface.then_some(cache.published.as_ref()).flatten(),
+        variants.shared_front.as_ref().map(|surface| {
+            let coverage = if cache.published.is_some() { cache.coverage_for(surface) } else { 0 };
+            (surface.revision, coverage)
+        }),
+    );
     let any_modified = blend_events.as_ref().is_some_and(|events| {
         cursor.read(events).any(|e| matches!(e, AssetEvent::Modified { .. }))
     });
@@ -747,14 +893,20 @@ fn acknowledge_materials(
     if *settled_state == Some((input.ids_rev, hold)) {
         return;
     }
-    let ids = input.ids.clone();
-    input.ages.retain(|id, _| ids.contains(id));
-    input.steps.retain(|id, _| ids.contains(id));
-    // Built outside the lock and swapped in: the main world's conversion asks `usable`
-    // once per shape while this runs beside it (pipelined rendering).
-    let mut ready = HashSet::with_capacity(ids.len());
-    let all_count = ids.len();
-    for id in ids {
+    let input = &mut *input;
+    input.ages.retain(|id, _| input.ids.contains(id));
+    input.steps.retain(|id, _| input.ids.contains(id));
+    input.seen_epochs.retain(|id, _| input.ids.contains(id));
+    // Built outside the lock and swapped in: the main world's conversion snapshots `ready`
+    // once per pass while this runs beside it (pipelined rendering).
+    let mut ready = HashSet::with_capacity(input.ids.len());
+    let all_count = input.ids.len();
+    for &id in &input.ids {
+        let epoch = input.epochs.get(&id).copied().unwrap_or(0);
+        if input.seen_epochs.insert(id, epoch) != Some(epoch) {
+            input.ages.insert(id, 0);
+            input.steps.insert(id, hold);
+        }
         let age = input.ages.entry(id).or_default();
         *age = age.saturating_add(1);
         let age = *age;
@@ -833,13 +985,16 @@ fn follow_setting(
     // [design] Round 10a: the detail mode is resolved only when the blend turns on (no
     // detail work while off).
     let detail = detail_capability(device.as_deref(), detail_aid());
+    let shared_surface = variants.readiness.is_some()
+        && device.as_deref().is_some_and(crate::terrain_surface::shared_surface_supported);
     info!("{}", start_line(&c, detail));
     // [design] #2149/#2661: the height atlas holds the run's landscape surface (fixed before
     // the first cell, at PostStartup; this runs in Update).
     let layout = nvf_assets::nif_surface_blend::HeightLayout::new(nvf_play::smooth_terrain::spec().subdiv());
     cache.start(c.resolution, device.map(|d| d.limits().max_texture_dimension_2d), detail.layers(), layout);
     let next_rev = variants.id_rev.wrapping_add(1);
-    *variants = Variants { readiness: variants.readiness.take(), id_rev: next_rev, ..default() };
+    if let Some(readiness) = &variants.readiness { readiness.acknowledge_surface(0); }
+    *variants = Variants { readiness: variants.readiness.take(), shared_surface, id_rev: next_rev, ..default() };
     state.active = Some(c);
     state.shapes_pending = true;
     state.draining = None;
@@ -880,6 +1035,7 @@ fn stop(mut commands: Commands, mut state: ResMut<BlendState>, mut cache: ResMut
         info!("{}", variants.verify.line(passes));
     }
     let next_rev = variants.id_rev.wrapping_add(1);
+    if let Some(readiness) = &variants.readiness { readiness.acknowledge_surface(0); }
     *variants = Variants { readiness: variants.readiness.take(), id_rev: next_rev, ..default() };
     *state = BlendState { draining: Some(0), ..default() };
     info!("mesh terrain blend: stop restored-shapes={restored} tracked-shapes={} released-cells={released} kept-producer-materials={kept}", shapes.iter().count());
@@ -939,12 +1095,48 @@ fn enabled_material(source: &NifMaterial, c: BlendConfig, surface: &crate::terra
     }
 }
 
+fn enabled_shared_material(source: &NifMaterial, c: BlendConfig, surface: &crate::terrain_surface::PublishedSurface) -> NifBlendMaterial {
+    let mut extension = NifSurfaceBlend::from_source(&source.extension, c.controls(), c.width_controls(),
+        Vec4::ZERO, Handle::default(), (Handle::default(), surface.layout), default());
+    extension.mesh_terrain_colour = None;
+    extension.mesh_terrain_height = None;
+    extension.shared_terrain_surface = true;
+    NifBlendMaterial { base: source.base.clone(), extension }
+}
+
+/// Mutate an existing pooled `NifBlendMaterial` asset in place for a new published surface
+/// generation without reallocating an `AssetId` (skipping `StandardMaterial` cloning when
+/// `reuse_base` is true and the immutable source stamp still matches).
+fn update_blend_surface(
+    existing: &mut NifBlendMaterial,
+    source: &NifMaterial,
+    c: BlendConfig,
+    surface: &crate::terrain_surface::PublishedSurface,
+    reuse_base: bool,
+) {
+    if reuse_base {
+        let e = &mut existing.extension;
+        e.mesh_terrain = c.controls();
+        e.mesh_terrain_origin = Vec4::new(surface.origin.0 as f32, surface.origin.1 as f32, surface.coverage as f32, 0.0);
+        e.mesh_terrain_widths = c.width_controls();
+        e.mesh_terrain_colour = Some(surface.colour.clone());
+        e.mesh_terrain_height = Some(surface.height.clone());
+        e.mesh_terrain_layout = surface.layout;
+        e.palette = surface.palette.clone();
+    } else {
+        *existing = enabled_material(source, c, surface);
+    }
+}
+
 /// Temporary material owners (fades/actor alpha under `Fading`, overrides), whose copies never blend.
 type Temporary = (Has<nvf_play::fade::Fading>, Has<MaterialOverride>);
 /// The see-through shadow markers (nif_material.rs `see_through_casts_no_shadow`).
 type ShadowMarks = (Has<NotShadowCaster>, Has<SeeThroughNoShadow>);
 /// Every shape the blend tracks: convertible ones ([`BlendShape`]) and census-only ones.
-type Tracked<'w, 's> = Query<'w, 's, (Entity, Option<&'static mut BlendShape>, Option<&'static BlendCensus>, Option<Ref<'static, MeshMaterial3d<NifMaterial>>>, Temporary, ShadowMarks), Or<(With<BlendShape>, With<BlendCensus>)>>;
+type Tracked<'w, 's> = Query<'w, 's, (Entity, Option<&'static mut BlendShape>, Option<&'static BlendCensus>, Option<Ref<'static, MeshMaterial3d<NifMaterial>>>, Option<&'static mut MeshMaterial3d<NifBlendMaterial>>, Temporary, ShadowMarks), Or<(With<BlendShape>, With<BlendCensus>)>>;
+/// Convertible shapes whose ordinary material component changed this frame: avoids scanning
+/// all tracked shapes for same-handle republishes on steady/crossing frames.
+type OrdinaryChanged<'w, 's> = Query<'w, 's, (Entity, Ref<'static, MeshMaterial3d<NifMaterial>>), (With<BlendShape>, Changed<MeshMaterial3d<NifMaterial>>)>;
 
 /// [design] Tracked shapes whose conversion inputs changed since the conversion last ran:
 /// a `BlendShape` added or replaced (only the conversion edits one in place, and a system
@@ -955,7 +1147,7 @@ type Tracked<'w, 's> = Query<'w, 's, (Entity, Option<&'static mut BlendShape>, O
 /// Removals: [`Removals`]. The shadow marks are left out on purpose: the pass reads them
 /// only where it swaps a shape's material, which in a frame the gate skips no shape needs
 /// (see [`pass_needed`]).
-type ShapeChanges<'w, 's> = Query<'w, 's, (), (Or<(With<BlendShape>, With<BlendCensus>)>, Or<(
+type ShapeChanges<'w, 's> = Query<'w, 's, Entity, (Or<(With<BlendShape>, With<BlendCensus>)>, Or<(
     Changed<BlendShape>, Changed<BlendCensus>, (Changed<MeshMaterial3d<NifMaterial>>, With<BlendShape>),
     Added<nvf_play::fade::Fading>, Added<MaterialOverride>,
 )>)>;
@@ -975,7 +1167,7 @@ type Signals<'w, 's> = Query<'w, 's, (
 ), Or<(With<BlendShape>, With<BlendCensus>)>>;
 
 /// The conversion's shape queries; one at a time.
-type ShapeQueries<'w, 's> = ParamSet<'w, 's, (Tracked<'w, 's>, ShapeChanges<'w, 's>, CensusDrawn<'w, 's>, Signals<'w, 's>)>;
+type ShapeQueries<'w, 's> = ParamSet<'w, 's, (Tracked<'w, 's>, ShapeChanges<'w, 's>, CensusDrawn<'w, 's>, Signals<'w, 's>, OrdinaryChanged<'w, 's>)>;
 
 /// [design] Removals the gate reads: the tracking components (spawned shapes streaming out,
 /// a despawn sends these too) count always, the others only on a shape still tracked.
@@ -995,6 +1187,8 @@ struct Conversion<'w, 's> {
     cache: Res<'w, SurfaceCache>,
     variants: ResMut<'w, Variants>,
     materials: Res<'w, Assets<NifMaterial>>,
+    material_events: Option<MessageReader<'w, 's, AssetEvent<NifMaterial>>>,
+    blended_cutouts: Option<Res<'w, nvf_assets::nif_material::BlendedCutouts>>,
     blends: ResMut<'w, Assets<NifBlendMaterial>>,
     shapes: ShapeQueries<'w, 's>,
     removals: Removals<'w, 's>,
@@ -1018,19 +1212,78 @@ fn shape_mask(recorded: u32, temporary: bool, source: Option<&NifMaterial>) -> u
 
 /// [design] Whether any tracked shape's inputs changed since the conversion last ran
 /// ([`ShapeChanges`], [`CensusDrawn`], [`Removals`]), and which removal kinds fired (for
-/// the verify aid's counts). Every removal reader is drained each run.
-fn shapes_changed(shapes: &mut ShapeQueries, removals: &mut Removals, variants: &Variants) -> (bool, [bool; 5]) {
-    let mut removed = [!removals.shape.is_empty(), !removals.census.is_empty(), false, false, false];
-    removals.shape.clear();
-    removals.census.clear();
+/// the verify aid's counts). Every removal reader is drained each run. When `skip_queries`
+/// is true (an earlier pass reason already fired), removal readers are still drained while
+/// avoiding redundant scans over tracked shapes [design].
+fn shapes_changed(shapes: &mut ShapeQueries, removals: &mut Removals, variants: &mut Variants, skip_queries: bool) -> (bool, [bool; 5]) {
+    variants.scratch_dirty.clear();
+    variants.scratch_dirty_set.clear();
+    if skip_queries {
+        let removed = [!removals.shape.is_empty(), !removals.census.is_empty(), false, false, false];
+        removals.shape.clear();
+        removals.census.clear();
+        removals.ordinary.clear();
+        removals.fading.clear();
+        removals.overridden.clear();
+        variants.self_removed_ordinary.clear();
+        return (false, removed);
+    }
+    let mut removed = [false; 5];
+    for e in removals.shape.read() {
+        removed[0] = true;
+        if variants.scratch_dirty_set.insert(e) {
+            variants.scratch_dirty.push(e);
+        }
+    }
+    for e in removals.census.read() {
+        removed[1] = true;
+        if variants.scratch_dirty_set.insert(e) {
+            variants.scratch_dirty.push(e);
+        }
+    }
     {
         let tracked = shapes.p0();
-        removed[2] = removals.ordinary.read().fold(false, |hit, e| hit | tracked.contains(e));
-        removed[3] = removals.fading.read().fold(false, |hit, e| hit | tracked.contains(e));
-        removed[4] = removals.overridden.read().fold(false, |hit, e| hit | tracked.contains(e));
+        let ignore_self = !variants.verify.on;
+        for e in removals.ordinary.read() {
+            let own = ignore_self && variants.self_removed_ordinary.contains(&e);
+            if !own && tracked.contains(e) {
+                removed[2] = true;
+                if variants.scratch_dirty_set.insert(e) {
+                    variants.scratch_dirty.push(e);
+                }
+            }
+        }
+        for e in removals.fading.read() {
+            if tracked.contains(e) {
+                removed[3] = true;
+                if variants.scratch_dirty_set.insert(e) {
+                    variants.scratch_dirty.push(e);
+                }
+            }
+        }
+        for e in removals.overridden.read() {
+            if tracked.contains(e) {
+                removed[4] = true;
+                if variants.scratch_dirty_set.insert(e) {
+                    variants.scratch_dirty.push(e);
+                }
+            }
+        }
     }
-    let changed = removed.contains(&true) || !shapes.p1().is_empty()
-        || shapes.p2().iter().any(|(e, drawn)| variants.census_drawn.get(&e) != Some(&drawn.0.id()));
+    variants.self_removed_ordinary.clear();
+    for e in shapes.p1().iter() {
+        if variants.scratch_dirty_set.insert(e) {
+            variants.scratch_dirty.push(e);
+        }
+    }
+    for (e, drawn) in shapes.p2().iter() {
+        if variants.census_drawn.get(&e) != Some(&drawn.0.id())
+            && variants.scratch_dirty_set.insert(e)
+        {
+            variants.scratch_dirty.push(e);
+        }
+    }
+    let changed = !variants.scratch_dirty.is_empty() || removed.contains(&true);
     (changed, removed)
 }
 
@@ -1062,27 +1315,66 @@ fn count_shape_signals(shapes: &mut ShapeQueries, variants: &mut Variants, remov
     for (n, f) in variants.verify.signals.iter_mut().zip(fired) { *n += u64::from(f); }
 }
 
-/// [design] Whether the full pass must run this frame. It reads, besides its own state:
-/// the configuration; the publication (`None` or its key); the render world's readiness
-/// of the clones (only while the last pass ended pending: once it settled, every clone on
-/// a shape was usable and a clone becoming unusable later changes nothing the pass does,
-/// `settled` already holding this revision); each tracked shape's components (changes and
-/// removals, [`shapes_changed`]); and each source material ([`Variants::watched`], compared
-/// only when the material store was changed since the last run). In a frame it skips,
-/// every convertible shape that can blend already draws its clone and has no ordinary
-/// material, so the material swap (and the shadow marks it reads) is not reached.
-/// Returns the first reason ([`PASS_REASONS`]), `None` to skip.
-fn pass_needed(variants: &Variants, c: BlendConfig, published: Option<PublicationKey>, shapes: bool, materials: &Res<Assets<NifMaterial>>) -> Option<usize> {
+/// Checks whether any watched `NifMaterial` changed without scanning all `variants.watched`
+/// on every animated-rig material frame: drains `MessageReader<AssetEvent<NifMaterial>>`
+/// and inspects only event IDs present in `variants.watched` (falling back to a full
+/// `variants.watched` scan only when `AssetEvent<NifMaterial>` is absent in minimal unit
+/// tests, or on the single frame `BlendedCutouts` toggles) [design].
+fn watched_materials_changed(
+    variants: &Variants,
+    materials: &Res<Assets<NifMaterial>>,
+    material_events: &mut Option<MessageReader<AssetEvent<NifMaterial>>>,
+    blended_cutouts: &Option<Res<nvf_assets::nif_material::BlendedCutouts>>,
+    check: bool,
+) -> bool {
+    if let Some(reader) = material_events.as_mut() {
+        let mut hit = false;
+        for ev in reader.read() {
+            if !check || hit {
+                continue;
+            }
+            let id = match *ev {
+                AssetEvent::Added { id }
+                | AssetEvent::Modified { id }
+                | AssetEvent::Removed { id }
+                | AssetEvent::LoadedWithDependencies { id } => id,
+                AssetEvent::Unused { .. } => continue,
+            };
+            if let Some(seen) = variants.watched.get(&id) {
+                if fingerprint(materials.get(id), stamped(seen)) != *seen {
+                    hit = true;
+                }
+            }
+        }
+        if hit {
+            return true;
+        }
+        // `BlendedCutouts` flips alpha modes in PostUpdate before `AssetEventSystems`; check
+        // watched materials immediately on the single frame that setting changes.
+        if check && blended_cutouts.as_ref().is_some_and(|b| b.is_changed()) {
+            return variants.watched.iter().any(|(id, seen)| fingerprint(materials.get(*id), stamped(seen)) != *seen);
+        }
+        false
+    } else {
+        check
+            && materials.is_changed()
+            && variants.watched.iter().any(|(id, seen)| fingerprint(materials.get(*id), stamped(seen)) != *seen)
+    }
+}
+
+/// Early frame-level pass reasons (`0..=3`: first, config, publication, pending) checked
+/// before scanning shape queries or material events [design].
+fn early_pass_reason(variants: &Variants, c: BlendConfig, published: Option<PublicationKey>) -> Option<usize> {
     let Some(last) = &variants.last else { return Some(0) };
-    [
-        last.config != c,
-        last.published != published,
-        last.pending,
-        shapes,
-    ].iter().position(|&b| b).map(|i| i + 1).or_else(|| {
-        let edited = materials.is_changed() && variants.watched.iter().any(|(id, seen)| fingerprint(materials.get(*id), stamped(seen)) != *seen);
-        edited.then_some(5)
-    })
+    let publication_changed = if variants.shared_surface {
+        last.published.is_none() != published.is_none()
+    } else {
+        last.published != published
+    };
+    [last.config != c, publication_changed, last.pending]
+        .iter()
+        .position(|&b| b)
+        .map(|i| i + 1)
 }
 
 /// [design] Restrict old drawable clones too, while their replacement prepares. Only
@@ -1137,18 +1429,29 @@ struct Outcome { pending: bool, census: Census, commands: usize, created: usize,
 // quiet frame follows the coverage, stores `settled` again and refreshes a deferred ready
 // line from the last pass's census.
 fn apply_configured_variants(p: &mut Conversion, c: BlendConfig) {
-    let Conversion { commands, cache, variants, materials, blends, shapes, removals, pace } = p;
+    let Conversion { commands, cache, variants, materials, material_events, blended_cutouts, blends, shapes, removals, pace } = p;
     let variants: &mut Variants = variants;
     let published = cache.published.as_ref().map(publication_key);
     let revision = published.map_or(0, |k| k.0);
     let clone_work = pace.as_deref().map_or(CLONE_WORK_PER_FRAME, |p| p.count(CLONE_WORK_PER_FRAME));
     let swap_budget = pace.as_deref().map_or(SWAP_WORK_PER_FRAME, |p| p.count(SWAP_WORK_PER_FRAME));
     let _spending = pace.as_deref().map(|p| p.spending());
-    let restricted = follow_coverage(cache, variants, blends, clone_work);
+    if variants.shared_surface {
+        if let Some(surface) = &cache.published {
+            if variants.readiness.as_ref().is_some_and(|r| r.surface_ready(revision))
+                && variants.shared_front.as_ref().is_none_or(|old| publication_key(old) != publication_key(surface))
+            {
+                variants.shared_front = Some(surface.clone());
+            }
+        } else {
+            variants.shared_front = None;
+        }
+    }
+    let restricted = if variants.shared_surface { 0 } else { follow_coverage(cache, variants, blends, clone_work) };
     let create_budget = clone_work.saturating_sub(restricted);
     // A follow that used its whole budget may have left clones for the next frame: not a
     // divergence, so the verify aid checks only after a follow that finished.
-    if variants.verify.on && restricted < clone_work {
+    if !variants.shared_surface && variants.verify.on && restricted < clone_work {
         // The verify aid: the per-clone check of every recorded publication, as before.
         let restricted: usize = variants.publications.iter().map(|(id, publication)| restrict_clone(cache, blends, *id, publication)).sum();
         if restricted > 0 {
@@ -1156,20 +1459,73 @@ fn apply_configured_variants(p: &mut Conversion, c: BlendConfig) {
             variants.verify.diverged(&format!("coverage-clones={restricted}"));
         }
     }
-    let (changed, removed) = shapes_changed(shapes, removals, variants);
-    let needed = pass_needed(variants, c, published, changed, materials);
+    let early = early_pass_reason(variants, c, published);
+    let fast_drain_candidate = early == Some(3)
+        && !variants.verify.on
+        && !variants.pending_needs_full_pass
+        && !variants.pending_swaps.is_empty();
+    let (changed, removed) = shapes_changed(shapes, removals, variants, early.is_some() && !fast_drain_candidate);
+    let materials_edited = watched_materials_changed(
+        variants,
+        materials,
+        material_events,
+        blended_cutouts,
+        early.is_none() || fast_drain_candidate,
+    );
+    let needed = early.or_else(|| changed.then_some(4)).or_else(|| materials_edited.then_some(5));
     if let Some(reason) = needed { variants.verify.reasons[reason] += 1; }
     if needed == Some(4) && variants.verify.on { count_shape_signals(shapes, variants, removed); }
     if needed.is_none() && !variants.verify.on {
         quiet(variants, cache, revision, c);
         return;
     }
+    // O(swap_budget) fast-drain path when the only reason to run is pending swaps/readiness
+    // from an unchanged publication/config/shape/material state: pops directly from
+    // `variants.pending_swaps` instead of re-scanning all 7,500+ tracked shapes for 50 frames.
+    if fast_drain_candidate && !changed && !materials_edited {
+        let still_pending = drain_pending_swaps(commands, variants, materials, &mut shapes.p0(), revision, swap_budget);
+        variants.passes += 1;
+        if !still_pending {
+            if let Some(readiness) = variants.readiness.as_ref() {
+                if !variants.shared_surface || readiness.surface_ready(revision) {
+                    readiness.settled.store(revision, Ordering::Release);
+                }
+            }
+        }
+        let census = {
+            let last = variants.last.as_mut().expect("pending follows a full pass");
+            last.pending = still_pending;
+            last.census.clone()
+        };
+        report(variants, cache, revision, &c, &census);
+        return;
+    }
     let skipped = needed.is_none();
     let settled_before = variants.readiness.as_ref().map(|r| r.settled.load(Ordering::Acquire));
     let lines_before = variants.shape_lines;
-    let outcome = full_pass(commands, cache, variants, materials, blends, &mut shapes.p0(), c, revision, create_budget, swap_budget);
+    let cutouts_changed = blended_cutouts.as_ref().is_some_and(|b| b.is_changed());
+    let use_delta = needed == Some(4)
+        && !materials_edited
+        && !cutouts_changed
+        && variants.last.is_some()
+        && !ordinary_republish_needs_full(variants, &shapes.p4());
+    let outcome = if use_delta {
+        let o = delta_pass(commands, cache, variants, materials, blends, shapes, c, revision, create_budget, swap_budget);
+        if variants.verify.on {
+            verify_delta_parity(variants, cache, materials, &mut shapes.p0(), &o.census);
+        }
+        o
+    } else {
+        full_pass(commands, cache, variants, materials, blends, shapes, c, revision, create_budget, swap_budget)
+    };
     variants.passes += u64::from(!skipped);
-    if let Some(readiness) = variants.readiness.as_ref().filter(|_| !outcome.pending) { readiness.settled.store(revision, Ordering::Release); }
+    if !outcome.pending {
+        if let Some(readiness) = variants.readiness.as_ref() {
+            if !variants.shared_surface || readiness.surface_ready(revision) {
+                readiness.settled.store(revision, Ordering::Release);
+            }
+        }
+    }
     if skipped {
         variants.verify.skipped += 1;
         variants.verify.since_line += 1;
@@ -1202,7 +1558,11 @@ fn apply_configured_variants(p: &mut Conversion, c: BlendConfig) {
 /// is refreshed from the last pass's census once [`REFRESH_FRAMES`] have passed.
 fn quiet(variants: &mut Variants, cache: &SurfaceCache, revision: u64, c: BlendConfig) {
     let census = variants.last.as_ref().expect("a quiet frame follows a pass").census.clone();
-    if let Some(readiness) = variants.readiness.as_ref() { readiness.settled.store(revision, Ordering::Release); }
+    if let Some(readiness) = variants.readiness.as_ref().filter(|r| {
+        !variants.shared_surface || r.surface_ready(revision)
+    }) {
+        readiness.settled.store(revision, Ordering::Release);
+    }
     report(variants, cache, revision, &c, &census);
 }
 
@@ -1211,6 +1571,9 @@ fn quiet(variants: &mut Variants, cache: &SurfaceCache, revision: u64, c: BlendC
 fn report(variants: &mut Variants, cache: &SurfaceCache, revision: u64, c: &BlendConfig, census: &Census) {
     variants.frames_since_report = variants.frames_since_report.saturating_add(1);
     if let Some(surface) = &cache.published {
+        if variants.shared_surface && !variants.readiness.as_ref().is_some_and(|r| r.surface_ready(revision)) {
+            return;
+        }
         let published = variants.reported != Some(revision);
         let refreshed = variants.reported_census.as_ref() != Some(census) && variants.frames_since_report >= REFRESH_FRAMES;
         if published || refreshed {
@@ -1226,6 +1589,766 @@ fn report(variants: &mut Variants, cache: &SurfaceCache, revision: u64, c: &Blen
     }
 }
 
+/// O(swap_budget) continuation pass draining `variants.pending_swaps` while `(config, published)`
+/// and all tracked shapes / watched materials are unchanged. Returns `true` while swaps remain.
+fn drain_pending_swaps(
+    commands: &mut Commands,
+    variants: &mut Variants,
+    materials: &Assets<NifMaterial>,
+    shapes: &mut Tracked,
+    revision: u64,
+    swap_budget: usize,
+) -> bool {
+    let double_buffer = variants.readiness.is_some();
+    if double_buffer
+        && variants.shared_surface
+        && !variants.readiness.as_ref().is_some_and(|r| r.surface_ready(revision))
+    {
+        return true;
+    }
+    if let Some(readiness) = variants.readiness.as_ref() {
+        readiness.snapshot_into(&mut variants.scratch_ready);
+    } else {
+        variants.scratch_ready.clear();
+    }
+    // If waiting on render-world acknowledgement and zero current handles are ready yet,
+    // avoid walking `pending_swaps` at all (O(materials) check instead of O(shapes)).
+    if double_buffer
+        && !variants
+            .materials
+            .values()
+            .any(|e| variants.scratch_ready.contains(&e.handle.id()))
+    {
+        return true;
+    }
+    let mut swapped = 0usize;
+    variants.scratch_deferred.clear();
+    while swapped < swap_budget {
+        let Some(entity) = variants.pending_swaps.pop_front() else {
+            break;
+        };
+        let Ok((_, Some(mut shape), _, drawn, blend_drawn, _, (no_shadow, see_through_mark))) = shapes.get_mut(entity) else {
+            continue;
+        };
+        let src_id = shape.original.id();
+        let Some(handle) = variants.materials.get(&src_id).map(|e| e.handle.clone()) else {
+            continue;
+        };
+        if double_buffer && !variants.scratch_ready.contains(&handle.id()) {
+            variants.scratch_deferred.push(entity);
+            continue;
+        }
+        if shape.enabled.as_ref() != Some(&handle) || drawn.is_some() {
+            swapped += 1;
+            if drawn.is_none() {
+                if let Some(mut blend) = blend_drawn {
+                    blend.0 = handle.clone();
+                } else {
+                    commands.entity(entity).insert(MeshMaterial3d(handle.clone()));
+                }
+            } else {
+                commands.entity(entity).remove::<MeshMaterial3d<NifMaterial>>().insert(MeshMaterial3d(handle.clone()));
+                variants.self_removed_ordinary.insert(entity);
+                variants.ordinary_seen.remove(&entity);
+            }
+            if let Some(source) = materials.get(&shape.original) {
+                match (nvf_assets::nif_material::see_through(source), no_shadow, see_through_mark) {
+                    (true, false, _) => { commands.entity(entity).try_insert((NotShadowCaster, SeeThroughNoShadow)); }
+                    (false, true, true) => { commands.entity(entity).try_remove::<(NotShadowCaster, SeeThroughNoShadow)>(); }
+                    _ => {}
+                }
+            }
+        }
+        if shape.enabled.as_ref() != Some(&handle) {
+            let next_id = handle.id();
+            shape.enabled = Some(handle);
+            set_tracked_enabled(variants, entity, Some(next_id));
+        }
+    }
+    for entity in variants.scratch_deferred.drain(..) {
+        variants.pending_swaps.push_back(entity);
+    }
+    if !variants.pending_swaps.is_empty() {
+        return true;
+    }
+    // Every shape has finished swapping to the current revision's handles: promote retired
+    // handles into `back_pool` and prune old-revision publications in O(materials).
+    variants.scratch_live.clear();
+    for e in variants.materials.values() {
+        variants.scratch_live.insert(e.handle.id());
+    }
+    let live = &variants.scratch_live;
+    let mut promote = Vec::new();
+    variants.retiring.retain(|src_id, handle| {
+        if !variants.materials.contains_key(src_id) {
+            return false;
+        }
+        if live.contains(&handle.id()) {
+            true
+        } else {
+            promote.push((*src_id, handle.clone()));
+            false
+        }
+    });
+    for (src_id, handle) in promote {
+        variants.back_pool.insert(src_id, handle);
+    }
+    variants.back_pool.retain(|src_id, handle| variants.materials.contains_key(src_id) && !live.contains(&handle.id()));
+    let before = variants.publications.len();
+    variants.publications.retain(|id, _| live.contains(id));
+    let dropped = before - variants.publications.len();
+    if dropped > 0 {
+        variants.id_rev = variants.id_rev.wrapping_add(1);
+    }
+    variants.material_epochs.retain(|id, _| live.contains(id) || variants.back_pool.values().any(|h| h.id() == *id));
+    variants.scratch_kept.clear();
+    for p in variants.publications.values() {
+        variants.scratch_kept.insert(publication_key(p));
+    }
+    let kept = &variants.scratch_kept;
+    variants.surfaces.retain(|key, _| kept.contains(key));
+    false
+}
+
+fn watch_add(
+    variants: &mut Variants,
+    materials: &Assets<NifMaterial>,
+    id: AssetId<NifMaterial>,
+    allowed: bool,
+) {
+    let counts = variants.watched_counts.entry(id).or_insert((0, 0));
+    if allowed {
+        counts.1 = counts.1.saturating_add(1);
+    } else {
+        counts.0 = counts.0.saturating_add(1);
+    }
+    watch(&mut variants.watched, id, materials.get(id), allowed);
+}
+
+fn watch_remove(
+    variants: &mut Variants,
+    materials: &Assets<NifMaterial>,
+    id: AssetId<NifMaterial>,
+    allowed: bool,
+) {
+    let mut remove_key = false;
+    let mut downgrade = false;
+    if let Some(counts) = variants.watched_counts.get_mut(&id) {
+        if allowed {
+            counts.1 = counts.1.saturating_sub(1);
+            if counts.1 == 0 && counts.0 > 0 {
+                downgrade = true;
+            }
+        } else {
+            counts.0 = counts.0.saturating_sub(1);
+        }
+        if counts.0 == 0 && counts.1 == 0 {
+            remove_key = true;
+        }
+    }
+    if remove_key {
+        variants.watched_counts.remove(&id);
+        variants.watched.remove(&id);
+    } else if downgrade {
+        variants.watched.insert(id, fingerprint(materials.get(id), false));
+    }
+}
+
+fn source_add(variants: &mut Variants, id: AssetId<NifMaterial>) {
+    let count = variants.source_counts.entry(id).or_insert(0);
+    *count = count.saturating_add(1);
+}
+
+fn source_remove(variants: &mut Variants, id: AssetId<NifMaterial>) -> bool {
+    if let Some(count) = variants.source_counts.get_mut(&id) {
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            variants.source_counts.remove(&id);
+            return true;
+        }
+    }
+    false
+}
+
+fn enabled_add(variants: &mut Variants, id: AssetId<NifBlendMaterial>) {
+    let count = variants.enabled_counts.entry(id).or_insert(0);
+    *count = count.saturating_add(1);
+}
+
+fn enabled_remove(variants: &mut Variants, id: AssetId<NifBlendMaterial>) -> bool {
+    if let Some(count) = variants.enabled_counts.get_mut(&id) {
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            variants.enabled_counts.remove(&id);
+            return true;
+        }
+    }
+    false
+}
+
+fn set_tracked_enabled(
+    variants: &mut Variants,
+    entity: Entity,
+    next: Option<AssetId<NifBlendMaterial>>,
+) {
+    let prev = match variants.tracked.get_mut(&entity) {
+        Some(entry) => {
+            if entry.enabled_blend == next {
+                return;
+            }
+            let old = entry.enabled_blend;
+            entry.enabled_blend = next;
+            old
+        }
+        None => return,
+    };
+    if let Some(old) = prev {
+        enabled_remove(variants, old);
+    }
+    if let Some(new_id) = next {
+        enabled_add(variants, new_id);
+    }
+}
+
+fn remove_tracked_entity(
+    variants: &mut Variants,
+    materials: &Assets<NifMaterial>,
+    census: &mut Census,
+    entity: Entity,
+    dead_sources: &mut Vec<AssetId<NifMaterial>>,
+    dead_blends: &mut Vec<AssetId<NifBlendMaterial>>,
+) {
+    let Some(prev) = variants.tracked.remove(&entity) else {
+        return;
+    };
+    if let Some(base_type) = prev.base_type {
+        census.uncount(base_type, prev.census_mask);
+    }
+    if prev.eligible {
+        census.eligible = census.eligible.saturating_sub(1);
+    }
+    if prev.admitted_flags != 0 {
+        census.sub_admitted_flags(prev.admitted_flags);
+    }
+    if let Some((src_id, allowed)) = prev.watched_source {
+        watch_remove(variants, materials, src_id, allowed);
+    }
+    if let Some(src_id) = prev.convertible_source {
+        if source_remove(variants, src_id) {
+            dead_sources.push(src_id);
+        }
+    }
+    if let Some(bid) = prev.enabled_blend {
+        if enabled_remove(variants, bid) {
+            dead_blends.push(bid);
+        }
+    }
+    if prev.counted_drawn {
+        variants.census_drawn.remove(&entity);
+    }
+}
+
+fn ordinary_republish_needs_full(variants: &Variants, ordinary_changed: &OrdinaryChanged) -> bool {
+    for (entity, drawn) in ordinary_changed.iter() {
+        if !variants.tracked.contains_key(&entity) {
+            continue;
+        }
+        let tick = drawn.last_changed().get();
+        if variants.ordinary_seen.get(&entity).copied() != Some(tick)
+            && variants.materials.contains_key(&drawn.0.id())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_tracked_entity(
+    entity: Entity,
+    shape: Option<Mut<'_, BlendShape>>,
+    tracked: Option<&BlendCensus>,
+    drawn: Option<Ref<'_, MeshMaterial3d<NifMaterial>>>,
+    blend_drawn: Option<Mut<'_, MeshMaterial3d<NifBlendMaterial>>>,
+    temporary_marks: (bool, bool),
+    shadow_marks: (bool, bool),
+    commands: &mut Commands,
+    cache: &SurfaceCache,
+    variants: &mut Variants,
+    materials: &Assets<NifMaterial>,
+    blends: &mut Assets<NifBlendMaterial>,
+    c: BlendConfig,
+    revision: u64,
+    create_budget: usize,
+    swap_budget: usize,
+    double_buffer: bool,
+    record_full_scratch: bool,
+    o: &mut Outcome,
+    swapped: &mut usize,
+) {
+    let (fading, overridden) = temporary_marks;
+    let (no_shadow, see_through_mark) = shadow_marks;
+    let temporary = fading || overridden;
+    let recorded = tracked.map_or(0, |t| t.reasons);
+    let Some(mut shape) = shape else {
+        // Census only: never converted.
+        if !record_full_scratch {
+            variants.ordinary_seen.remove(&entity);
+        }
+        let source = drawn.as_ref().and_then(|d| materials.get(&d.0));
+        let watched_source = if let Some(d) = &drawn {
+            let src_id = d.0.id();
+            watch_add(variants, materials, src_id, false);
+            variants.census_drawn.insert(entity, src_id);
+            Some((src_id, false))
+        } else {
+            None
+        };
+        let mask = shape_mask(recorded, temporary, source);
+        if let Some(t) = tracked {
+            o.census.count(t.base_type, mask);
+            log_shape(variants, t, mask);
+        }
+        variants.tracked.insert(entity, TrackedBlendEntity {
+            base_type: tracked.map(|t| t.base_type),
+            census_mask: mask,
+            eligible: false,
+            admitted_flags: 0,
+            watched_source,
+            convertible_source: None,
+            enabled_blend: None,
+            counted_drawn: drawn.is_some(),
+        });
+        return;
+    };
+    if let Some(ref d) = drawn {
+        if record_full_scratch {
+            variants.scratch_ordinary_live.insert(entity);
+        } else {
+            variants.ordinary_seen.insert(entity, d.last_changed().get());
+        }
+    } else if !record_full_scratch {
+        variants.ordinary_seen.remove(&entity);
+    }
+    // [design] Respect a material override, retaining its actual source handle too.
+    if let Some(drawn) = drawn.as_ref().filter(|d| d.0 != shape.original) {
+        shape.original = drawn.0.clone();
+        o.edits += 1;
+    }
+    let src_id = shape.original.id();
+    source_add(variants, src_id);
+    if record_full_scratch {
+        variants.scratch_sources.insert(src_id);
+    }
+    let source = materials.get(&shape.original);
+    let mask = shape_mask(recorded, temporary, source);
+    let allowed = mask == 0;
+    watch_add(variants, materials, src_id, allowed);
+    if let Some(t) = tracked {
+        o.census.count(t.base_type, mask);
+        log_shape(variants, t, mask);
+    }
+    o.census.eligible += usize::from(allowed);
+    let (Some(surface), Some(source), true) = (cache.published.as_ref(), source, allowed) else {
+        if shape.enabled.is_some() {
+            commands.entity(entity).remove::<MeshMaterial3d<NifBlendMaterial>>().insert(MeshMaterial3d(shape.original.clone()));
+            o.commands += 1;
+            shape.enabled = None;
+            o.edits += 1;
+        }
+        variants.tracked.insert(entity, TrackedBlendEntity {
+            base_type: tracked.map(|t| t.base_type),
+            census_mask: mask,
+            eligible: allowed,
+            admitted_flags: 0,
+            watched_source: Some((src_id, allowed)),
+            convertible_source: Some(src_id),
+            enabled_blend: None,
+            counted_drawn: false,
+        });
+        return;
+    };
+    let admitted_flags = o.census.admit(source);
+    let id = src_id;
+    let stamp = SourceStamp::of(source);
+    let controls = c.controls();
+    let width_controls = c.width_controls();
+    let handle = match variants.materials.get(&id).cloned() {
+        Some(entry) if entry.stamp == stamp
+            && ((!variants.shared_surface && !entry.shared_surface && entry.revision == revision)
+                || (variants.shared_surface
+                    && entry.shared_surface
+                    && entry.controls == controls
+                    && entry.width_controls == width_controls
+                    && entry.layout == surface.layout)) => Some(entry.handle),
+        Some(entry) if !double_buffer && entry.stamp == stamp => {
+            if o.created >= create_budget {
+                None
+            } else {
+                let handle = entry.handle;
+                if let Some(mut existing) = blends.get_mut(&handle) {
+                    update_blend_surface(&mut existing, source, c, surface, true);
+                }
+                variants.publications.insert(handle.id(), surface.clone());
+                variants.surfaces.entry(publication_key(surface)).or_insert_with(|| (surface.clone(), None)).1 = None;
+                variants.materials.insert(id, VariantEntry {
+                    handle: handle.clone(),
+                    stamp,
+                    revision,
+                    controls,
+                    width_controls,
+                    layout: surface.layout,
+                    shared_surface: variants.shared_surface,
+                });
+                variants.id_rev = variants.id_rev.wrapping_add(1);
+                o.created += 1;
+                Some(handle)
+            }
+        }
+        // [design] #2956: every new clone is prepared by the renderer in the frame
+        // after; a publication replaces the clone of every blended source at once (a
+        // thousand or more around Primm: 50-120 ms frames at each cell crossing).
+        // Past the frame's budget the shape keeps what it draws and the pass stays
+        // pending, so the rest are made in the frames after.
+        _ if o.created >= create_budget => None,
+        _ => {
+            // Under double-buffered readiness, recycle a retired back-buffer handle for
+            // this source in place via `blends.get_mut` when one is free and unused by
+            // any live shape, invalidating its stale readiness epoch so zero fresh
+            // `Assets::add` allocations occur after crossing #1.
+            let recycled = if double_buffer {
+                let can_reuse = variants.back_pool.get(&id).is_some_and(|h| {
+                    shape.enabled.as_ref() != Some(h) && !variants.publications.contains_key(&h.id())
+                });
+                if can_reuse { variants.back_pool.remove(&id) } else { None }
+            } else {
+                None
+            };
+            let handle = if let Some(reused) = recycled {
+                if let Some(mut existing) = blends.get_mut(&reused) {
+                    update_blend_surface(&mut existing, source, c, surface, false);
+                }
+                variants.epoch_counter = variants.epoch_counter.wrapping_add(1);
+                variants.material_epochs.insert(reused.id(), variants.epoch_counter);
+                variants.scratch_ready.remove(&reused.id());
+                if let Some(readiness) = variants.readiness.as_ref() {
+                    readiness.invalidate(reused.id());
+                }
+                reused
+            } else if variants.shared_surface {
+                blends.add(enabled_shared_material(source, c, surface))
+            } else {
+                blends.add(enabled_material(source, c, surface))
+            };
+            if !variants.shared_surface {
+                variants.publications.insert(handle.id(), surface.clone());
+                // A new clone of this publication: its coverage is checked next frame.
+                variants.surfaces.entry(publication_key(surface)).or_insert_with(|| (surface.clone(), None)).1 = None;
+            }
+            variants.materials.insert(id, VariantEntry {
+                handle: handle.clone(),
+                stamp,
+                revision,
+                controls,
+                width_controls,
+                layout: surface.layout,
+                shared_surface: variants.shared_surface,
+            });
+            variants.id_rev = variants.id_rev.wrapping_add(1);
+            o.created += 1;
+            Some(handle)
+        }
+    };
+    let Some(candidate) = handle else {
+        o.pending = true;
+        variants.pending_needs_full_pass = true;
+        if shape.enabled.is_some() && drawn.is_some() {
+            commands.entity(entity).remove::<MeshMaterial3d<NifMaterial>>();
+            variants.self_removed_ordinary.insert(entity);
+            o.commands += 1;
+        }
+        let enabled_blend = shape.enabled.as_ref().map(|h| h.id());
+        if let Some(bid) = enabled_blend {
+            enabled_add(variants, bid);
+            if record_full_scratch {
+                variants.scratch_live.insert(bid);
+            }
+        }
+        variants.tracked.insert(entity, TrackedBlendEntity {
+            base_type: tracked.map(|t| t.base_type),
+            census_mask: mask,
+            eligible: true,
+            admitted_flags,
+            watched_source: Some((src_id, true)),
+            convertible_source: Some(src_id),
+            enabled_blend,
+            counted_drawn: false,
+        });
+        return;
+    };
+    // Keep the old enabled handle until the render world acknowledges a prepared,
+    // bound replacement. Source/temporary owners still take precedence above.
+    let surface_ready = !variants.shared_surface
+        || variants.readiness.as_ref().is_some_and(|r| r.surface_ready(revision));
+    if double_buffer && (!variants.scratch_ready.contains(&candidate.id()) || !surface_ready) {
+        o.pending = true;
+        variants.pending_swaps.push_back(entity);
+        // A non-temporary producer may have republished an ordinary source. Its
+        // handle is recorded above; keep only the old drawable blend while the
+        // replacement prepares, so two material types never compete for the entity.
+        if shape.enabled.is_some() && drawn.is_some() {
+            commands.entity(entity).remove::<MeshMaterial3d<NifMaterial>>();
+            variants.self_removed_ordinary.insert(entity);
+            o.commands += 1;
+        }
+        let enabled_blend = shape.enabled.as_ref().map(|h| h.id());
+        if let Some(bid) = enabled_blend {
+            enabled_add(variants, bid);
+            if record_full_scratch {
+                variants.scratch_live.insert(bid);
+            }
+        }
+        variants.tracked.insert(entity, TrackedBlendEntity {
+            base_type: tracked.map(|t| t.base_type),
+            census_mask: mask,
+            eligible: true,
+            admitted_flags,
+            watched_source: Some((src_id, true)),
+            convertible_source: Some(src_id),
+            enabled_blend,
+            counted_drawn: false,
+        });
+        return;
+    }
+    let handle = candidate;
+    if shape.enabled.as_ref() != Some(&handle) || drawn.is_some() {
+        if *swapped >= swap_budget {
+            o.pending = true;
+            variants.pending_swaps.push_back(entity);
+            let enabled_blend = shape.enabled.as_ref().map(|h| h.id());
+            if let Some(bid) = enabled_blend {
+                enabled_add(variants, bid);
+                if record_full_scratch {
+                    variants.scratch_live.insert(bid);
+                }
+            }
+            variants.tracked.insert(entity, TrackedBlendEntity {
+                base_type: tracked.map(|t| t.base_type),
+                census_mask: mask,
+                eligible: true,
+                admitted_flags,
+                watched_source: Some((src_id, true)),
+                convertible_source: Some(src_id),
+                enabled_blend,
+                counted_drawn: false,
+            });
+            return;
+        }
+        *swapped += 1;
+        if drawn.is_none() {
+            if let Some(mut blend) = blend_drawn {
+                blend.0 = handle.clone();
+            } else {
+                commands.entity(entity).insert(MeshMaterial3d(handle.clone()));
+                o.commands += 1;
+            }
+        } else {
+            commands.entity(entity).remove::<MeshMaterial3d<NifMaterial>>().insert(MeshMaterial3d(handle.clone()));
+            variants.self_removed_ordinary.insert(entity);
+            o.commands += 1;
+        }
+        // [design] The shared bookkeeping runs on ordinary material changes only; a
+        // source edited under the same handle is checked here, by the same rule.
+        match (nvf_assets::nif_material::see_through(source), no_shadow, see_through_mark) {
+            (true, false, _) => { commands.entity(entity).try_insert((NotShadowCaster, SeeThroughNoShadow)); }
+            (false, true, true) => { commands.entity(entity).try_remove::<(NotShadowCaster, SeeThroughNoShadow)>(); }
+            _ => {}
+        }
+    }
+    if shape.enabled.as_ref() != Some(&handle) {
+        shape.enabled = Some(handle);
+        o.edits += 1;
+    }
+    let enabled_blend = shape.enabled.as_ref().map(|h| h.id());
+    if let Some(bid) = enabled_blend {
+        enabled_add(variants, bid);
+        if record_full_scratch {
+            variants.scratch_live.insert(bid);
+        }
+    }
+    variants.tracked.insert(entity, TrackedBlendEntity {
+        base_type: tracked.map(|t| t.base_type),
+        census_mask: mask,
+        eligible: true,
+        admitted_flags,
+        watched_source: Some((src_id, true)),
+        convertible_source: Some(src_id),
+        enabled_blend,
+        counted_drawn: false,
+    });
+}
+
+/// Incremental O(delta) conversion pass for entity-only streaming changes (`needed == Some(4)`)
+/// when `(config, surface revision, BlendedCutouts, watched materials)` are unchanged.
+#[allow(clippy::too_many_arguments)]
+fn delta_pass(
+    commands: &mut Commands,
+    cache: &SurfaceCache,
+    variants: &mut Variants,
+    materials: &Assets<NifMaterial>,
+    blends: &mut Assets<NifBlendMaterial>,
+    shapes: &mut ShapeQueries,
+    c: BlendConfig,
+    revision: u64,
+    create_budget: usize,
+    swap_budget: usize,
+) -> Outcome {
+    let mut o = Outcome {
+        census: variants.last.as_ref().expect("delta pass follows a pass").census.clone(),
+        ..Outcome::default()
+    };
+    let mut swapped = 0usize;
+    let double_buffer = variants.readiness.is_some();
+    variants.pending_swaps.clear();
+    variants.pending_needs_full_pass = false;
+    if let Some(readiness) = variants.readiness.as_ref() {
+        readiness.snapshot_into(&mut variants.scratch_ready);
+    } else {
+        variants.scratch_ready.clear();
+    }
+    let mut dirty = std::mem::take(&mut variants.scratch_dirty);
+    let mut dead_sources = Vec::new();
+    let mut dead_blends = Vec::new();
+    {
+        let mut tracked_q = shapes.p0();
+        for &entity in &dirty {
+            remove_tracked_entity(
+                variants,
+                materials,
+                &mut o.census,
+                entity,
+                &mut dead_sources,
+                &mut dead_blends,
+            );
+            match tracked_q.get_mut(entity) {
+                Ok((entity, shape, tracked, drawn, blend_drawn, temporary_marks, shadow_marks)) => {
+                    evaluate_tracked_entity(
+                        entity,
+                        shape,
+                        tracked,
+                        drawn,
+                        blend_drawn,
+                        temporary_marks,
+                        shadow_marks,
+                        commands,
+                        cache,
+                        variants,
+                        materials,
+                        blends,
+                        c,
+                        revision,
+                        create_budget,
+                        swap_budget,
+                        double_buffer,
+                        false,
+                        &mut o,
+                        &mut swapped,
+                    );
+                }
+                Err(_) => {
+                    variants.ordinary_seen.remove(&entity);
+                }
+            }
+        }
+    }
+    dirty.clear();
+    variants.scratch_dirty = dirty;
+    for src_id in dead_sources {
+        if variants.source_counts.contains_key(&src_id) {
+            continue;
+        }
+        if let Some(entry) = variants.materials.remove(&src_id) {
+            o.evicted += 1;
+            variants.id_rev = variants.id_rev.wrapping_add(1);
+            dead_blends.push(entry.handle.id());
+        }
+        if let Some(h) = variants.retiring.remove(&src_id) {
+            dead_blends.push(h.id());
+        }
+        variants.back_pool.remove(&src_id);
+    }
+    for bid in dead_blends {
+        let still_enabled = variants.enabled_counts.contains_key(&bid);
+        let still_active = variants.materials.values().any(|e| e.handle.id() == bid);
+        if still_enabled || still_active {
+            continue;
+        }
+        if variants.publications.remove(&bid).is_some() {
+            o.dropped += 1;
+            variants.id_rev = variants.id_rev.wrapping_add(1);
+        }
+        if !variants.back_pool.values().any(|h| h.id() == bid) {
+            variants.material_epochs.remove(&bid);
+        }
+    }
+    if o.dropped > 0 {
+        variants.scratch_kept.clear();
+        for p in variants.publications.values() {
+            variants.scratch_kept.insert(publication_key(p));
+        }
+        let kept = &variants.scratch_kept;
+        variants.surfaces.retain(|key, _| kept.contains(key));
+    }
+    o
+}
+
+/// Read-only shadow parity check run under `NVF_PLAY_TEST_MESH_BLEND_VERIFY=1` after `delta_pass`.
+fn verify_delta_parity(
+    variants: &mut Variants,
+    cache: &SurfaceCache,
+    materials: &Assets<NifMaterial>,
+    shapes: &mut Tracked,
+    delta_census: &Census,
+) {
+    let mut shadow_census = Census::default();
+    let mut shadow_watched: HashMap<AssetId<NifMaterial>, Fingerprint> = HashMap::new();
+    for (_entity, shape, tracked, drawn, _blend_drawn, (fading, overridden), _) in shapes.iter() {
+        let temporary = fading || overridden;
+        let recorded = tracked.map_or(0, |t| t.reasons);
+        let Some(shape) = shape else {
+            let source = drawn.as_ref().and_then(|d| materials.get(&d.0));
+            if let Some(d) = &drawn {
+                watch(&mut shadow_watched, d.0.id(), source, false);
+            }
+            let mask = shape_mask(recorded, temporary, source);
+            if let Some(t) = tracked {
+                shadow_census.count(t.base_type, mask);
+            }
+            continue;
+        };
+        let src_handle = drawn.as_ref().map(|d| &d.0).unwrap_or(&shape.original);
+        let source = materials.get(src_handle);
+        let mask = shape_mask(recorded, temporary, source);
+        let allowed = mask == 0;
+        watch(&mut shadow_watched, src_handle.id(), source, allowed);
+        if let Some(t) = tracked {
+            shadow_census.count(t.base_type, mask);
+        }
+        shadow_census.eligible += usize::from(allowed);
+        if allowed {
+            if let (Some(_), Some(source)) = (cache.published.as_ref(), source) {
+                shadow_census.admit(source);
+            }
+        }
+    }
+    if shadow_census != *delta_census {
+        variants.verify.diverged("delta-census=mismatch");
+    }
+    if shadow_watched != variants.watched {
+        variants.verify.diverged("delta-watched=mismatch");
+    }
+}
+
 /// [design] The whole conversion of every tracked shape, from scratch: the decisions of
 /// rounds 1-10 (unchanged by the gate), and the record of what it read
 /// ([`Variants::watched`], [`Variants::surfaces`]).
@@ -1236,7 +2359,7 @@ fn full_pass(
     variants: &mut Variants,
     materials: &Assets<NifMaterial>,
     blends: &mut Assets<NifBlendMaterial>,
-    shapes: &mut Tracked,
+    shapes: &mut ShapeQueries,
     c: BlendConfig,
     revision: u64,
     create_budget: usize,
@@ -1244,139 +2367,111 @@ fn full_pass(
 ) -> Outcome {
     let mut o = Outcome::default();
     let mut swapped = 0usize;
-    if variants.generation != revision {
+    let double_buffer = variants.readiness.is_some();
+    variants.pending_swaps.clear();
+    variants.pending_needs_full_pass = false;
+    if let Some(readiness) = variants.readiness.as_ref() {
+        readiness.snapshot_into(&mut variants.scratch_ready);
+    } else {
+        variants.scratch_ready.clear();
+    }
+    if !variants.shared_surface && variants.generation != revision {
         variants.generation = revision;
-        o.evicted += variants.materials.len();
-        if !variants.materials.is_empty() {
-            variants.materials.clear();
-            variants.id_rev = variants.id_rev.wrapping_add(1);
+        // With `BlendReadiness` active, move previous active handles into `retiring` so
+        // once all shapes swap off them they recycle into `back_pool` via in-place `get_mut`
+        // across future cell crossings (preserving `next.id() != old.id()` and old drawable
+        // until acknowledgement). Without `BlendReadiness`, keep existing handles and mutate
+        // them in place below under `create_budget`.
+        if double_buffer {
+            o.evicted += variants.materials.len();
+            if !variants.materials.is_empty() {
+                for (src_id, entry) in variants.materials.drain() {
+                    variants.retiring.insert(src_id, entry.handle);
+                }
+                variants.id_rev = variants.id_rev.wrapping_add(1);
+            }
         }
     }
     variants.watched.clear();
+    variants.tracked.clear();
+    variants.watched_counts.clear();
+    variants.source_counts.clear();
+    variants.enabled_counts.clear();
     variants.census_drawn.clear();
     // A producer can edit an owned source in place and republish the same handle
-    // (NIF block material edits). Evict once per source before creating shared clones.
-    let mut ordinary_live = HashSet::new();
-    for (entity, shape, _, drawn, _, _) in shapes.iter() {
-        if shape.is_none() { continue; }
-        if let Some(drawn) = drawn {
-            ordinary_live.insert(entity);
-            if variants.ordinary_seen.insert(entity, drawn.last_changed().get()) != Some(drawn.last_changed().get())
-                && variants.materials.remove(&drawn.0.id()).is_some()
-            {
+    // (NIF block material edits). Inspect only convertible shapes whose ordinary
+    // material component changed this frame instead of scanning all tracked shapes.
+    for (entity, drawn) in shapes.p4().iter() {
+        let tick = drawn.last_changed().get();
+        if variants.ordinary_seen.insert(entity, tick) != Some(tick) {
+            let src_id = drawn.0.id();
+            variants.retiring.remove(&src_id);
+            variants.back_pool.remove(&src_id);
+            if variants.materials.remove(&src_id).is_some() {
                 o.evicted += 1;
                 variants.id_rev = variants.id_rev.wrapping_add(1);
             }
         }
     }
-    variants.ordinary_seen.retain(|e, _| ordinary_live.contains(e));
-    for (entity, shape, tracked, drawn, (fading, overridden), (no_shadow, see_through_mark)) in shapes.iter_mut() {
-        let temporary = fading || overridden;
-        let recorded = tracked.map_or(0, |t| t.reasons);
-        let Some(mut shape) = shape else {
-            // Census only: never converted.
-            let source = drawn.as_ref().and_then(|d| materials.get(&d.0));
-            if let Some(d) = &drawn {
-                watch(&mut variants.watched, d.0.id(), source, false);
-                variants.census_drawn.insert(entity, d.0.id());
-            }
-            let mask = shape_mask(recorded, temporary, source);
-            if let Some(t) = tracked {
-                o.census.count(t.base_type, mask);
-                log_shape(variants, t, mask);
-            }
-            continue;
-        };
-        // [design] Respect a material override, retaining its actual source handle too.
-        if let Some(drawn) = drawn.as_ref().filter(|d| d.0 != shape.original) {
-            shape.original = drawn.0.clone();
-            o.edits += 1;
-        }
-        let source = materials.get(&shape.original);
-        let mask = shape_mask(recorded, temporary, source);
-        watch(&mut variants.watched, shape.original.id(), source, mask == 0);
-        if let Some(t) = tracked {
-            o.census.count(t.base_type, mask);
-            log_shape(variants, t, mask);
-        }
-        let allowed = mask == 0;
-        o.census.eligible += usize::from(allowed);
-        let (Some(surface), Some(source), true) = (cache.published.as_ref(), source, allowed) else {
-            if shape.enabled.is_some() {
-                commands.entity(entity).remove::<MeshMaterial3d<NifBlendMaterial>>().insert(MeshMaterial3d(shape.original.clone()));
-                o.commands += 1;
-                shape.enabled = None;
-                o.edits += 1;
-            }
-            continue;
-        };
-        o.census.admit(source);
-        let id = shape.original.id();
-        let stamp = SourceStamp::of(source);
-        let handle = match variants.materials.get(&id) {
-            Some((handle, made)) if *made == stamp => Some(handle.clone()),
-            // [design] #2956: every new clone is prepared by the renderer in the frame
-            // after; a publication replaces the clone of every blended source at once (a
-            // thousand or more around Primm: 50-120 ms frames at each cell crossing).
-            // Past the frame's budget the shape keeps what it draws and the pass stays
-            // pending, so the rest are made in the frames after.
-            _ if o.created >= create_budget => None,
-            _ => {
-                let handle = blends.add(enabled_material(source, c, surface));
-                variants.publications.insert(handle.id(), surface.clone());
-                // A new clone of this publication: its coverage is checked next frame.
-                variants.surfaces.entry(publication_key(surface)).or_insert_with(|| (surface.clone(), None)).1 = None;
-                variants.materials.insert(id, (handle.clone(), stamp));
-                variants.id_rev = variants.id_rev.wrapping_add(1);
-                o.created += 1;
-                Some(handle)
-            }
-        };
-        // Keep the old enabled handle until the render world acknowledges a prepared,
-        // bound replacement (or until the replacement is made, past the budget). Source/
-        // temporary owners still take precedence above.
-        let handle = handle.filter(|h| variants.readiness.as_ref().is_none_or(|r| r.usable(h.id())));
-        let Some(handle) = handle else {
-            o.pending = true;
-            // A non-temporary producer may have republished an ordinary source. Its
-            // handle is recorded above; keep only the old drawable blend while the
-            // replacement prepares, so two material types never compete for the entity.
-            if shape.enabled.is_some() && drawn.is_some() {
-                commands.entity(entity).remove::<MeshMaterial3d<NifMaterial>>();
-                o.commands += 1;
-            }
-            continue;
-        };
-        if shape.enabled.as_ref() != Some(&handle) || drawn.is_some() {
-            if swapped >= swap_budget {
-                o.pending = true;
-                continue;
-            }
-            swapped += 1;
-            commands.entity(entity).remove::<MeshMaterial3d<NifMaterial>>().insert(MeshMaterial3d(handle.clone()));
-            o.commands += 1;
-            // [design] The shared bookkeeping runs on ordinary material changes only; a
-            // source edited under the same handle is checked here, by the same rule.
-            match (nvf_assets::nif_material::see_through(source), no_shadow, see_through_mark) {
-                (true, false, _) => { commands.entity(entity).try_insert((NotShadowCaster, SeeThroughNoShadow)); }
-                (false, true, true) => { commands.entity(entity).try_remove::<(NotShadowCaster, SeeThroughNoShadow)>(); }
-                _ => {}
-            }
-        }
-        if shape.enabled.as_ref() != Some(&handle) {
-            shape.enabled = Some(handle);
-            o.edits += 1;
-        }
+    variants.scratch_ordinary_live.clear();
+    variants.scratch_sources.clear();
+    variants.scratch_live.clear();
+    for (entity, shape, tracked, drawn, blend_drawn, temporary_marks, shadow_marks) in shapes.p0().iter_mut() {
+        evaluate_tracked_entity(
+            entity,
+            shape,
+            tracked,
+            drawn,
+            blend_drawn,
+            temporary_marks,
+            shadow_marks,
+            commands,
+            cache,
+            variants,
+            materials,
+            blends,
+            c,
+            revision,
+            create_budget,
+            swap_budget,
+            double_buffer,
+            true,
+            &mut o,
+            &mut swapped,
+        );
     }
-    let sources: HashSet<_> = shapes.iter().filter_map(|(_, s, _, _, _, _)| s.map(|s| s.original.id())).collect();
+    let ordinary_live = &variants.scratch_ordinary_live;
+    variants.ordinary_seen.retain(|e, _| ordinary_live.contains(e));
     let before = variants.materials.len();
+    let sources = &variants.scratch_sources;
     variants.materials.retain(|id, _| sources.contains(id));
     let evicted = before - variants.materials.len();
     if evicted > 0 {
         variants.id_rev = variants.id_rev.wrapping_add(1);
     }
     o.evicted += evicted;
-    let live: HashSet<_> = shapes.iter().filter_map(|(_, s, _, _, _, _)| s.and_then(|s| s.enabled.as_ref().map(Handle::id))).chain(variants.materials.values().map(|(h, _)| h.id())).collect();
+    for e in variants.materials.values() {
+        variants.scratch_live.insert(e.handle.id());
+    }
+    // Promote retired handles no longer referenced by any live shape into `back_pool` for
+    // zero-allocation in-place reuse on the next cell crossing; drop handles whose source despawned.
+    let live = &variants.scratch_live;
+    let mut promote = Vec::new();
+    variants.retiring.retain(|src_id, handle| {
+        if !sources.contains(src_id) {
+            return false;
+        }
+        if live.contains(&handle.id()) {
+            true
+        } else {
+            promote.push((*src_id, handle.clone()));
+            false
+        }
+    });
+    for (src_id, handle) in promote {
+        variants.back_pool.insert(src_id, handle);
+    }
+    variants.back_pool.retain(|src_id, handle| sources.contains(src_id) && !live.contains(&handle.id()));
     let before = variants.publications.len();
     variants.publications.retain(|id, _| live.contains(id));
     let dropped = before - variants.publications.len();
@@ -1384,7 +2479,12 @@ fn full_pass(
         variants.id_rev = variants.id_rev.wrapping_add(1);
     }
     o.dropped += dropped;
-    let kept: HashSet<PublicationKey> = variants.publications.values().map(publication_key).collect();
+    variants.material_epochs.retain(|id, _| live.contains(id) || variants.back_pool.values().any(|h| h.id() == *id));
+    variants.scratch_kept.clear();
+    for p in variants.publications.values() {
+        variants.scratch_kept.insert(publication_key(p));
+    }
+    let kept = &variants.scratch_kept;
     variants.surfaces.retain(|key, _| kept.contains(key));
     o
 }
@@ -1392,14 +2492,14 @@ fn full_pass(
 /// One bounded `census-shape` line per distinct base form, shape index and reason mask;
 /// shapes whose source material is not loaded yet are left for later.
 fn log_shape(variants: &mut Variants, t: &BlendCensus, mask: u32) {
-    if mask & reason::MISSING_SOURCE != 0 || variants.shape_lines > SHAPE_LINES { return; }
+    if !bevy::log::tracing::enabled!(bevy::log::Level::DEBUG) || mask & reason::MISSING_SOURCE != 0 || variants.shape_lines > SHAPE_LINES { return; }
     if !variants.logged.insert((t.base, t.shape, mask)) { return; }
     variants.shape_lines += 1;
     if variants.shape_lines > SHAPE_LINES {
-        info!("mesh terrain blend: census-shape lines stopped at {SHAPE_LINES}; the ready line still counts every shape");
+        debug!("mesh terrain blend: census-shape lines stopped at {SHAPE_LINES}; the ready line still counts every shape");
         return;
     }
-    info!("{}", shape_line(t, mask));
+    debug!("{}", shape_line(t, mask));
 }
 
 /// `census-shape ref=0x... base=0x... model=... shape=N status=eligible|excluded
@@ -1429,6 +2529,40 @@ mod readiness_skip_tests;
 mod tests {
     use super::*;
     use nvf_assets::nif_material::NifSurface;
+
+    #[test]
+    fn surface_distance_fade_matches_the_shader_curve() {
+        for (distance, expected) in [
+            (0.0, 1.0),
+            (2560.0, 1.0),
+            (2816.0, 0.5),
+            (3072.0, 0.0),
+            (6000.0, 0.0),
+            (f32::NAN, 0.0),
+        ] {
+            assert_eq!(mesh_terrain_blend_distance_fade(distance), expected, "{distance}");
+        }
+    }
+
+    #[test]
+    fn shader_keeps_diagnostics_outside_the_surface_distance_fade() {
+        let shader = include_str!("../../nvf-assets/src/nif_material.wesl");
+        assert!(shader.contains(&format!(
+            "let terrain_dist_fade = 1.0 - smoothstep({MESH_TERRAIN_BLEND_FADE_START:.1}, {MESH_TERRAIN_BLEND_FADE_END:.1}, terrain_view_dist);"
+        )));
+        let (_, lookup) = shader
+            .split_once("if terrain_unlit || terrain_view == 3u || terrain_dist_fade > 0.0 {")
+            .expect("diagnostics bypass the surface lookup cutoff");
+        let diagnostics = lookup
+            .split_once("} else if terrain.status == LOOKUP_SUCCESS && terrain.weight > 0.0 {")
+            .expect("the diagnostic branches precede the surface blend")
+            .0;
+        assert!(diagnostics.contains("let terrain = mesh_terrain_lookup("));
+        assert!(diagnostics.contains("if terrain_unlit {"));
+        assert!(diagnostics.contains("} else if terrain_view == 3u {"));
+        assert_eq!(diagnostics.matches("mesh_terrain_diagnostic(").count(), 2);
+        assert!(!diagnostics.contains("terrain_dist_fade"));
+    }
 
     fn configured(mut conversion: Conversion) {
         apply_configured_variants(&mut conversion, parse("24:status").unwrap());
@@ -2100,7 +3234,7 @@ mod tests {
             app.update();
             assert_eq!(app.world().get::<BlendShape>(entity).unwrap().enabled.as_ref(), Some(&old));
             let variants = app.world().resource::<Variants>();
-            let next = variants.materials.values().next().unwrap().0.clone();
+            let next = variants.materials.values().next().unwrap().handle.clone();
             assert_ne!(next, old);
             assert_eq!(*replacement.get_or_insert(next.clone()), next, "the prepared candidate is stable while waiting");
             assert_eq!(variants.publications.len(), 2, "old images retained through preparation");
@@ -2162,13 +3296,13 @@ mod tests {
             assert_eq!(material.extension.mesh_terrain_origin.z as u32, front.coverage);
             assert_eq!(material.extension.palette, front.palette);
             assert!(bindable(&app, &clone), "its rebuild needs no removed image");
-            let candidate = app.world().resource::<Variants>().materials.values().next().unwrap().0.clone();
+            let candidate = app.world().resource::<Variants>().materials.values().next().unwrap().handle.clone();
             assert_ne!(candidate, clone);
             assert!(bindable(&app, &candidate), "nor does the new candidate's");
         }
         // The candidate prepared: the front settles and the replacement starts, then
         // publishes, without the cell whose image is gone.
-        let candidate = app.world().resource::<Variants>().materials.values().next().unwrap().0.clone();
+        let candidate = app.world().resource::<Variants>().materials.values().next().unwrap().handle.clone();
         ready.ready.lock().unwrap().insert(candidate.id());
         app.update();
         assert_eq!(app.world().get::<BlendShape>(entity).unwrap().enabled.as_ref(), Some(&candidate));
@@ -2191,7 +3325,7 @@ mod tests {
         let source = app.world_mut().resource_mut::<Assets<NifMaterial>>().add(NifMaterial::default());
         let entity = app.world_mut().spawn((BlendShape::new(source.clone()), MeshMaterial3d(source.clone()))).id();
         app.update();
-        let stale = app.world().resource::<Variants>().materials[&source.id()].0.clone();
+        let stale = app.world().resource::<Variants>().materials[&source.id()].handle.clone();
         assert!(app.world().get::<BlendShape>(entity).unwrap().enabled.is_none());
         let emission = LinearRgba::rgb(0.7, 0.2, 0.1);
         let stamp = SourceStamp::of(app.world().resource::<Assets<NifMaterial>>().get(&source).unwrap());
@@ -2201,7 +3335,7 @@ mod tests {
         app.world_mut().entity_mut(entity).insert(MeshMaterial3d(source.clone()));
         ready.ready.lock().unwrap().insert(stale.id());
         app.update();
-        let next = app.world().resource::<Variants>().materials[&source.id()].0.clone();
+        let next = app.world().resource::<Variants>().materials[&source.id()].handle.clone();
         assert_ne!(next, stale);
         for _ in 0..4 {
             assert!(app.world().get::<BlendShape>(entity).unwrap().enabled.is_none());
@@ -2209,7 +3343,7 @@ mod tests {
             assert_eq!(app.world().get::<MeshMaterial3d<NifMaterial>>(entity).unwrap().0, source);
             assert_eq!(app.world().resource::<Assets<NifBlendMaterial>>().get(&next).unwrap().base.emissive, emission);
             app.update();
-            assert_eq!(app.world().resource::<Variants>().materials[&source.id()].0, next);
+            assert_eq!(app.world().resource::<Variants>().materials[&source.id()].handle, next);
         }
         ready.ready.lock().unwrap().insert(next.id());
         app.update();
@@ -2229,13 +3363,13 @@ mod tests {
         let new_source = app.world_mut().resource_mut::<Assets<NifMaterial>>().add(NifMaterial { base: StandardMaterial { perceptual_roughness: 0.3, ..default() }, extension: default() });
         app.world_mut().entity_mut(entity).insert(MeshMaterial3d(new_source.clone()));
         app.update();
-        let next = app.world().resource::<Variants>().materials[&new_source.id()].0.clone();
+        let next = app.world().resource::<Variants>().materials[&new_source.id()].handle.clone();
         for _ in 0..4 {
             assert!(app.world().get::<MeshMaterial3d<NifMaterial>>(entity).is_none());
             assert_eq!(app.world().get::<BlendShape>(entity).unwrap().original, new_source);
             assert_eq!(app.world().get::<MeshMaterial3d<NifBlendMaterial>>(entity).unwrap().0, old);
             app.update();
-            assert_eq!(app.world().resource::<Variants>().materials[&new_source.id()].0, next);
+            assert_eq!(app.world().resource::<Variants>().materials[&new_source.id()].handle, next);
         }
         ready.ready.lock().unwrap().insert(next.id());
         app.update();
@@ -2254,7 +3388,7 @@ mod tests {
         let source = app.world_mut().resource_mut::<Assets<NifMaterial>>().add(NifMaterial { base: default(), extension: default() });
         let entity = app.world_mut().spawn((BlendShape::new(source.clone()), MeshMaterial3d(source.clone()))).id();
         app.update();
-        let stale = app.world().resource::<Variants>().materials.values().next().unwrap().0.clone();
+        let stale = app.world().resource::<Variants>().materials.values().next().unwrap().handle.clone();
         assert!(app.world().get::<BlendShape>(entity).unwrap().enabled.is_none());
         set_row(&mut app, false); app.update();
         assert!(app.world().resource::<Variants>().materials.is_empty());
@@ -2266,7 +3400,7 @@ mod tests {
         // The normal census backfill would add BlendShape again in the live plugin.
         app.world_mut().entity_mut(entity).insert(BlendShape::new(source));
         app.update();
-        let candidate = app.world().resource::<Variants>().materials.values().next().unwrap().0.clone();
+        let candidate = app.world().resource::<Variants>().materials.values().next().unwrap().handle.clone();
         assert_ne!(candidate, stale);
         assert!(app.world().get::<BlendShape>(entity).unwrap().enabled.is_none());
     }
@@ -2529,7 +3663,7 @@ mod tests {
         runs(&mut app, "a shape spawned");
         assert!(blends_on(&app, f));
         go_quiet(&mut app);
-        let clone_b = app.world().resource::<Variants>().materials[&b.id()].0.id();
+        let clone_b = app.world().resource::<Variants>().materials[&b.id()].handle.id();
         assert!(app.world().resource::<Variants>().publications.contains_key(&clone_b));
         app.world_mut().despawn(f);
         runs(&mut app, "a shape despawned");
@@ -2595,7 +3729,7 @@ mod tests {
             assert_eq!(app.world().get::<BlendShape>(entity).unwrap().enabled.as_ref(), Some(&old));
             assert!(!ready.settled(8));
         }
-        let next = app.world().resource::<Variants>().materials.values().next().unwrap().0.clone();
+        let next = app.world().resource::<Variants>().materials.values().next().unwrap().handle.clone();
         ready.ready.lock().unwrap().insert(next.id());
         runs(&mut app, "the replacement usable");
         assert_eq!(app.world().get::<BlendShape>(entity).unwrap().enabled.as_ref(), Some(&next));
@@ -2838,5 +3972,197 @@ mod tests {
         let after_second = entities.iter().filter(|&&e| blends_on(&app, e)).count();
         assert_eq!(after_second, total, "second frame finishes the remaining swaps");
         assert!(!app.world().resource::<Variants>().last.as_ref().unwrap().pending, "pass settles once every shape is swapped");
+        assert!(app.world().resource::<Variants>().pending_swaps.is_empty());
+    }
+
+    #[test]
+    fn double_buffered_cell_crossings_recycle_back_pool_handles_in_place() {
+        let mut app = conversion_app();
+        publish(&mut app);
+        let source = app.world_mut().resource_mut::<Assets<NifMaterial>>().add(NifMaterial::default());
+        let entity = app.world_mut().spawn((BlendShape::new(source.clone()), MeshMaterial3d(source.clone()))).id();
+        app.update();
+        let h0 = app.world().get::<BlendShape>(entity).unwrap().enabled.clone().unwrap();
+        let ready = BlendReadiness::default();
+        ready.ready.lock().unwrap().insert(h0.id());
+        app.world_mut().resource_mut::<Variants>().readiness = Some(ready.clone());
+        go_quiet(&mut app);
+
+        // Crossing 1 (rev 7 -> 8): allocates second double-buffer handle h1; h0 retires to back_pool once h1 swaps.
+        app.world_mut().resource_mut::<SurfaceCache>().published.as_mut().unwrap().revision = 8;
+        app.world_mut().resource_mut::<SurfaceCache>().published.as_mut().unwrap().origin = (-17, -1);
+        runs(&mut app, "crossing 1 staged");
+        let h1 = app.world().resource::<Variants>().materials[&source.id()].handle.clone();
+        assert_ne!(h1, h0, "double-buffer uses distinct replacement handle");
+        assert_eq!(app.world().get::<BlendShape>(entity).unwrap().enabled.as_ref(), Some(&h0), "old handle stays bound while pending");
+        ready.ready.lock().unwrap().insert(h1.id());
+        runs(&mut app, "crossing 1 drained via pending_swaps");
+        assert_eq!(app.world().get::<BlendShape>(entity).unwrap().enabled.as_ref(), Some(&h1));
+        assert!(app.world().resource::<Variants>().back_pool.contains_key(&source.id()), "retired h0 parked in back_pool");
+        let count_after_crossing_1 = app.world().resource::<Assets<NifBlendMaterial>>().len();
+
+        // Crossing 2 (rev 8 -> 9): recycles h0 in place from back_pool with zero fresh Assets::add.
+        app.world_mut().resource_mut::<SurfaceCache>().published.as_mut().unwrap().revision = 9;
+        app.world_mut().resource_mut::<SurfaceCache>().published.as_mut().unwrap().origin = (-16, -1);
+        runs(&mut app, "crossing 2 staged via back_pool");
+        assert_eq!(app.world().resource::<Assets<NifBlendMaterial>>().len(), count_after_crossing_1, "no new NifBlendMaterial asset allocated");
+        let h2 = app.world().resource::<Variants>().materials[&source.id()].handle.clone();
+        assert_eq!(h2, h0, "recycled back-buffer handle h0");
+        assert!(!ready.usable(h2.id()), "stale readiness invalidated on recycle");
+        assert_eq!(app.world().get::<BlendShape>(entity).unwrap().enabled.as_ref(), Some(&h1), "h1 stays active until recycled h0 is re-acknowledged");
+        ready.ready.lock().unwrap().insert(h2.id());
+        runs(&mut app, "crossing 2 drained via pending_swaps");
+        assert_eq!(app.world().get::<BlendShape>(entity).unwrap().enabled.as_ref(), Some(&h2));
+        assert_eq!(app.world().resource::<Assets<NifBlendMaterial>>().get(&h2).unwrap().extension.mesh_terrain_origin.x, -16.0);
+        assert!(ready.settled(9));
+    }
+
+    #[test]
+    fn asset_event_filter_ignores_unwatched_material_edits_and_triggers_on_watched() {
+        let mut app = conversion_app();
+        app.add_message::<AssetEvent<NifMaterial>>();
+        publish(&mut app);
+        let watched = app.world_mut().resource_mut::<Assets<NifMaterial>>().add(NifMaterial::default());
+        let unwatched = app.world_mut().resource_mut::<Assets<NifMaterial>>().add(NifMaterial::default());
+        let e = app.world_mut().spawn((tracked(0, 0), BlendShape::new(watched.clone()), MeshMaterial3d(watched.clone()))).id();
+        app.update();
+        go_quiet(&mut app);
+        let passes_before = app.world().resource::<Variants>().passes;
+
+        // Mutating an unwatched material (e.g. animated rig material) emits its AssetEvent
+        // but must NOT trigger a full mesh-terrain-blend pass.
+        app.world_mut().resource_mut::<Assets<NifMaterial>>().get_mut(&unwatched).unwrap().base.perceptual_roughness = 0.2;
+        app.world_mut().resource_mut::<Messages<AssetEvent<NifMaterial>>>().write(AssetEvent::Modified { id: unwatched.id() });
+        app.update();
+        assert_eq!(app.world().resource::<Variants>().passes, passes_before, "unwatched AssetEvent::Modified must not run full_pass");
+
+        // Mutating a watched material and emitting its AssetEvent::Modified triggers a pass.
+        app.world_mut().resource_mut::<Assets<NifMaterial>>().get_mut(&watched).unwrap().base.perceptual_roughness = 0.31;
+        app.world_mut().resource_mut::<Messages<AssetEvent<NifMaterial>>>().write(AssetEvent::Modified { id: watched.id() });
+        app.update();
+        assert_eq!(app.world().resource::<Variants>().passes, passes_before + 1);
+        let blend_handle = app.world().get::<MeshMaterial3d<NifBlendMaterial>>(e).unwrap().0.clone();
+        assert_eq!(app.world().resource::<Assets<NifBlendMaterial>>().get(&blend_handle).unwrap().base.perceptual_roughness, 0.31);
+    }
+
+    #[test]
+    fn shared_surface_crossings_keep_existing_material_and_entity_handles() {
+        let mut app = conversion_app();
+        let ready = BlendReadiness::default();
+        {
+            let mut variants = app.world_mut().resource_mut::<Variants>();
+            variants.shared_surface = true;
+            variants.readiness = Some(ready.clone());
+        }
+        publish(&mut app);
+        let source = app.world_mut().resource_mut::<Assets<NifMaterial>>().add(NifMaterial::default());
+        let entity = app.world_mut().spawn((BlendShape::new(source.clone()), MeshMaterial3d(source.clone()))).id();
+        app.update();
+        let handle = app.world().resource::<Variants>().materials[&source.id()].handle.clone();
+        ready.ready.lock().unwrap().insert(handle.id());
+        app.update();
+        assert!(app.world().get::<MeshMaterial3d<NifBlendMaterial>>(entity).is_none());
+        ready.acknowledge_surface(7);
+        app.update();
+        assert_eq!(app.world().get::<MeshMaterial3d<NifBlendMaterial>>(entity).unwrap().0, handle);
+        let before = app.world().resource::<Variants>().passes;
+
+        {
+            let mut cache = app.world_mut().resource_mut::<SurfaceCache>();
+            let next = cache.published.as_mut().unwrap();
+            next.revision = 8;
+            next.origin = (-17, -1);
+        }
+        app.update();
+        assert!(!ready.settled(8));
+        ready.acknowledge_surface(8);
+        app.update();
+
+        let assets = app.world().resource::<Assets<NifBlendMaterial>>();
+        let extension = &assets.get(&handle).unwrap().extension;
+        assert!(extension.shared_terrain_surface);
+        assert!(extension.mesh_terrain_colour.is_none() && extension.mesh_terrain_height.is_none());
+        assert_eq!(assets.len(), 1);
+        assert_eq!(app.world().get::<MeshMaterial3d<NifBlendMaterial>>(entity).unwrap().0, handle);
+        assert_eq!(app.world().resource::<Variants>().passes, before);
+        assert!(ready.settled(8));
+    }
+
+    #[test]
+    fn delta_pass_matches_full_pass_census_and_watched_across_streaming_mutations() {
+        let mut app = conversion_app();
+        app.world_mut().resource_mut::<Variants>().verify.on = true;
+        publish(&mut app);
+        let (mat_a, mat_b, mat_unlit) = {
+            let mut m = app.world_mut().resource_mut::<Assets<NifMaterial>>();
+            (
+                m.add(NifMaterial::default()),
+                m.add(NifMaterial {
+                    base: StandardMaterial { alpha_mode: AlphaMode::Blend, ..default() },
+                    extension: default(),
+                }),
+                m.add(NifMaterial {
+                    base: StandardMaterial { unlit: true, ..default() },
+                    extension: default(),
+                }),
+            )
+        };
+        let e1 = app.world_mut().spawn((tracked(0, 0), BlendShape::new(mat_a.clone()), MeshMaterial3d(mat_a.clone()))).id();
+        let e2 = app.world_mut().spawn((tracked(1, reason::RIG), MeshMaterial3d(mat_a.clone()))).id();
+        app.update();
+        assert_eq!(app.world().resource::<Variants>().verify.diverged, 0);
+
+        // Stream in a second convertible shape and an excluded shape (triggers delta_pass, reason 4).
+        let e3 = app.world_mut().spawn((tracked(2, 0), BlendShape::new(mat_b.clone()), MeshMaterial3d(mat_b.clone()))).id();
+        let e4 = app.world_mut().spawn((tracked(3, 0), BlendShape::new(mat_unlit.clone()), MeshMaterial3d(mat_unlit.clone()))).id();
+        app.update();
+        assert_eq!(app.world().resource::<Variants>().verify.diverged, 0);
+        assert!(blends_on(&app, e3));
+
+        // Add temporary override, then remove it, then despawn e1 (downgrading mat_a to unstamped) and e3 (evicting mat_b).
+        app.world_mut().entity_mut(e3).insert(MaterialOverride { source: mat_b.clone(), copy: mat_b.clone() });
+        app.update();
+        assert_eq!(app.world().resource::<Variants>().verify.diverged, 0);
+
+        app.world_mut().entity_mut(e3).remove::<MaterialOverride>();
+        app.update();
+        assert_eq!(app.world().resource::<Variants>().verify.diverged, 0);
+
+        app.world_mut().despawn(e1);
+        app.world_mut().despawn(e3);
+        app.update();
+        assert_eq!(app.world().resource::<Variants>().verify.diverged, 0);
+        let variants = app.world().resource::<Variants>();
+        assert!(!variants.materials.contains_key(&mat_b.id()));
+        assert!(!variants.watched.contains_key(&mat_b.id()));
+        assert!(variants.watched.contains_key(&mat_a.id()));
+        assert!(!stamped(&variants.watched[&mat_a.id()]), "e2 census-only keeps mat_a unstamped");
+        let delta_census = variants.last.as_ref().unwrap().census.clone();
+        let delta_watched = variants.watched.clone();
+
+        // Force a full pass (via revision bump) and assert bit-exact parity.
+        app.world_mut().resource_mut::<SurfaceCache>().published.as_mut().unwrap().revision = 9;
+        app.update();
+        let variants = app.world().resource::<Variants>();
+        assert_eq!(variants.last.as_ref().unwrap().census, delta_census);
+        assert_eq!(variants.watched, delta_watched);
+        assert_eq!(variants.verify.diverged, 0);
+        let _ = (e2, e4);
+    }
+
+    #[test]
+    fn variant_entry_caches_controls_matching_blend_asset() {
+        let mut app = conversion_app();
+        app.world_mut().resource_mut::<Variants>().shared_surface = true;
+        publish(&mut app);
+        let source = app.world_mut().resource_mut::<Assets<NifMaterial>>().add(NifMaterial::default());
+        app.world_mut().spawn((BlendShape::new(source.clone()), MeshMaterial3d(source.clone())));
+        app.update();
+        let entry = app.world().resource::<Variants>().materials[&source.id()].clone();
+        let asset = app.world().resource::<Assets<NifBlendMaterial>>().get(&entry.handle).unwrap();
+        assert!(entry.shared_surface);
+        assert_eq!(entry.controls, asset.extension.mesh_terrain);
+        assert_eq!(entry.width_controls, asset.extension.mesh_terrain_widths);
+        assert_eq!(entry.layout, asset.extension.mesh_terrain_layout);
     }
 }

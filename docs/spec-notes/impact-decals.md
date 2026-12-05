@@ -73,6 +73,11 @@ drawing in `engine/nvforever/src/decals.rs`; the actor struck travels in
   renders"]; at least 4 units [design].
 - **Turned about the normal at random** [design].
 - **Colour**: the base image × the DODT colour (as sRGB), alpha from the base image.
+  Blood splattered on the world from a greyscale texture is the exception: the texture is
+  read as shading about its median grey, which shows the DODT colour itself
+  (`FXBloodSplatterDecals01.dds`, grey 38 to 74, median 49 [observed]; with the plain
+  multiply `BloodSpoutRedData`'s (170, 0, 4) came out near black and the insects'
+  near-white colours grey) [design, #5447; observer check 5447-blood-decal-colour].
   Normal map `TX01` read as the NIF shapes' (green down). Specular exponent = shininess,
   as a NIF material's glossiness (nif.md §6); with "No Specular Map" no specular,
   otherwise masked by the normal map's alpha as a NIF shape's [hypothesis].
@@ -121,7 +126,7 @@ while keeping the count bounded and non-persistent), `decals.rs` enforces:
 
 - **World decals**: stay until more than `DecalConfig::world_limit` non-fading world decals
   are alive (default `MAX_DECALS` = 100, matching `uMaxDecals` = 100 observed in
-  `FalloutPrefs.ini`; configurable via the Graphics › Detail and Distance `decal-limit` list:
+  `FalloutPrefs.ini`; configurable via the Graphics › Advanced `decal-limit` list:
   `100`, `200`, `300`, `500` [design, #3776]). Only once the count exceeds the limit do the
   oldest non-fading world decals start counting down `DECAL_LIFETIME` = 10 s (`fDecalLifetime`)
   and fade out over the last 1 s (`DECAL_FADE` [design]). Lowering the setting mid-game does

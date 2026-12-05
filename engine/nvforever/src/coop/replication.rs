@@ -124,6 +124,8 @@ pub(super) struct Repl {
     pub summon: Option<(u32, u32, [f32; 3], f32)>,
     /// The host's: the friendly-fire rule as last sent to the guests (`None`: send it).
     rules_sent: Option<bool>,
+    /// The extra games choice last sent to the guests (`games`).
+    games_sent: Option<bool>,
     /// The host's: guests whose stream started again, to be told the animation group
     /// each reference was last asked to play (a rocket bay a script opened before they
     /// joined stays open for them).
@@ -135,14 +137,29 @@ pub(super) struct Repl {
     /// move again within [`SUMMON_SAME`] is the same trip (a script moved the host 13
     /// times in one second, each logged "player 2 too far" otherwise) [observed: buckallobill, in game, FNV 1.4.0.525].
     left_behind: Option<(f32, Effect)>,
+    /// The host's: the casinos' weapon checks the host's player went through, and the guests
+    /// that answered with it ([`super::checkpoint`]).
+    parties: super::checkpoint::Parties,
+    /// A guest's: the containers of the casinos' weapon checks that hold its own weapons
+    /// (a typed hand-over), each with whether this game has been indoors since: they come
+    /// back with the host's give-back, or when this game is outdoors again after being in
+    /// ([`super::checkpoint::guest_checkout`]).
+    pub(super) held_typed: std::collections::BTreeMap<u32, super::checkpoint::Held>,
+    /// A guest's: the containers whose hand-over came from the host's check (so a later part
+    /// of the same check, another type, applies too).
+    pub(super) host_held: std::collections::BTreeSet<u32>,
     /// The host's: body parts gone here, for the guests ([`dismember_out`]); a guest's:
     /// those the host sent, to take off here ([`dismember_in`]).
     dismembered: Vec<Effect>,
     /// The host's: explosions to send on, with the guest each came from (None: this
     /// game's own) so it is not sent back; a guest's: none ([`blasts_out`] sends at once).
-    blasts: Vec<(Option<u8>, Blast)>,
+    blasts: Vec<(Option<u8>, Option<u8>, Blast)>,
     /// Explosions the other players' games sent, to show and sound here ([`blasts_in`]).
     blasts_in: Vec<Blast>,
+    /// Mine messages the other side sent (the sender's id: a guest's on the host, 0 on a
+    /// guest), with where the sender stood, to act on once the game's checks pass
+    /// ([`super::traps::apply`]).
+    pub(super) traps_in: Vec<(u8, nvf_coop::repl::Trap, Option<checks::Guest>)>,
     /// The host's: guests that asked for the syncing screen's answer (`Effect::Sync`),
     /// with their serial: their whole area goes again at the next sweep, then the answer.
     sync_asked: Vec<(u8, u32)>,
@@ -333,7 +350,11 @@ fn world_values(world: &fnv_sim::World, r: FormId) -> Option<Vec<Value>> {
             }
         };
         out.push(Value::Place { cell: cell.map_or(0, |c| c.0), pos, rot, scale: scale.unwrap_or(0.0) });
-        if r.is_dynamic() && !item && !matches!(data, Some(fnv_sim::forms::BaseData::Projectile { .. })) {
+        // A made reference reaches the guests, a mine (or a charge) at rest among them: the
+        // host's world holds the one set (`nvf_play::mines`). A projectile in flight is
+        // none (it has no reference).
+        let mine = matches!(data, Some(fnv_sim::forms::BaseData::Projectile { item: Some(_), can_be_disabled: true }));
+        if r.is_dynamic() && !item && (mine || !matches!(data, Some(fnv_sim::forms::BaseData::Projectile { .. }))) {
             out.push(Value::Exists { base: base.0, cell: cell.map_or(0, |c| c.0), pos, rot });
         }
     }
@@ -644,9 +665,15 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
         r.dirty.clear();
         r.blasts.clear();
         r.blasts_in.clear();
+        r.traps_in.clear();
         if let Some(g) = game {
             g.coop_effects = None;
+            // Nobody to tell: the checks of a host playing alone are not kept for later, a
+            // give-back is (a guest that lost the link still holds its own).
+            super::checkpoint::keep_backs(&mut g.coop_checkpoints);
         }
+        let known: Vec<u8> = coop.peers.keys().copied().collect();
+        r.parties.prune(now, &known);
         return moved;
     }
     sim.world.set_tracking(true);
@@ -717,6 +744,39 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
             info!("replication: the rules go to the guests: friendly fire {}", if coop.friendly_fire { "on" } else { "off" });
             effects.push(Effect::Rules { friendly_fire: coop.friendly_fire });
         }
+        if r.games_sent != Some(coop.extra_games) {
+            r.games_sent = Some(coop.extra_games);
+            info!("replication: the extra games go to the guests: {}", if coop.extra_games { "on" } else { "off" });
+            effects.push(Effect::Games { extra: coop.extra_games });
+        }
+        // The host's player at a checkpoint (a casino's weapon check): the guests with it hand
+        // over their own, a guest coming in while the greeting plays too, and each gets its
+        // own back when the container gives the host's back (`super::checkpoint`).
+        // Only a check made indoors (a casino) has a party: outdoors "the host's place" would be
+        // the whole worldspace.
+        let host_place = sim.world.peek(FormId::PLAYER_REF).and_then(|s| {
+            let c = s.cell?;
+            sim.world.placed.world_of(c).is_none().then_some(Place::Interior(c.0))
+        });
+        let at: Vec<(u8, Place)> = guests.iter().map(|&(id, place, ..)| (id, place)).collect();
+        let mut checkpoint: Vec<(u8, Effect)> = Vec::new();
+        for (container, code, except, back) in std::mem::take(&mut g.coop_checkpoints) {
+            if back {
+                checkpoint.extend(r.parties.give_back(container.0));
+            } else if let Some(place) = host_place {
+                checkpoint.extend(r.parties.check(now, place, container.0, code, except.map_or(0, |e| e.0), &at));
+            }
+        }
+        checkpoint.extend(r.parties.late(now, &at));
+        let known: Vec<u8> = coop.peers.keys().copied().collect();
+        r.parties.prune(now, &known);
+        for (id, e) in checkpoint {
+            info!("replication: the host's weapon check reaches player {}: {}", id + 1, if matches!(e, Effect::Checkpoint { back: true, .. }) { "its own come back" } else { "it hands over its own" });
+            r.effects_sent += 1;
+            for item in repl::pack_effects(std::slice::from_ref(&e), ITEM) {
+                let _ = link.send_reliable(Some(id), item);
+            }
+        }
         // The body parts gone on the host.
         effects.append(&mut r.dismembered);
         if !effects.is_empty() {
@@ -770,6 +830,7 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
         match e {
             Event::RelReset { id } => {
                 r.rules_sent = None;
+                r.games_sent = None;
                 if !r.anims_for.contains(&id) {
                     r.anims_for.push(id);
                 }
@@ -817,6 +878,10 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
                     }
                 } else if let Some(l) = repl::unpack_loose(&item) {
                     host_loose(link, r, (host_checks, guest.as_ref(), phys), sim, id, l, now);
+                } else if let Some(t) = repl::unpack_trap(&item) {
+                    // A guest's mine, disarm or skills: the game side checks and acts
+                    // (`super::traps::apply`).
+                    r.traps_in.push((id, t, guest));
                 } else if let Some(b) = repl::unpack_blast(&item) {
                     // A guest's explosion: it goes to the other guests in sight of it and
                     // shows here when the host is (its damage came as hits).
@@ -824,7 +889,7 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
                     if from.zip(r.host_was).is_some_and(|(at, (here, feet))| at == here && near_blast(&b, feet)) {
                         r.blasts_in.push(b);
                     }
-                    r.blasts.push((Some(id), b));
+                    r.blasts.push((Some(id), None, b));
                 } else if let Some(effects) = repl::unpack_effects(&item) {
                     // A guest behind its syncing screen: its whole area again,
                     // at a sweep now, and then the answer.
@@ -847,11 +912,8 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
         }
     }
     // The explosions of this game and of the guests, to the other guests in sight of them.
-    for (from, b) in std::mem::take(&mut r.blasts) {
-        let at = match from {
-            Some(f) => guests.iter().find(|g| g.0 == f).map(|g| g.1),
-            None => r.host_was.map(|(p, _)| p),
-        };
+    for (from, by, b) in std::mem::take(&mut r.blasts) {
+        let at = blast_place(from, by, r.host_was.map(|(p, _)| p), &guests);
         let to = blast_audience(&b, from, at, &guests);
         if to.is_empty() {
             continue;
@@ -1013,7 +1075,7 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
                             r.heard_place.insert(c.reference, c.value.clone());
                         }
                         if apply(sim, &mut r.slow, &c, residents.as_deref_mut(), commands) {
-                            if matches!(c.value, Value::Enabled { .. }) && !sim.is_actor(c.reference) {
+                            if matches!(c.value, Value::Enabled { .. } | Value::Exists { .. }) && !sim.is_actor(c.reference) {
                                 r.refreshed.push(c.reference);
                             }
                             if !followed {
@@ -1066,10 +1128,14 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
                     guest_loose(link, r, sim, l, &mut moved);
                 } else if let Some(b) = repl::unpack_blast(&item) {
                     r.blasts_in.push(b);
+                } else if let Some(t) = repl::unpack_trap(&item) {
+                    // The host's answer to a disarm, or a mine's fuse.
+                    r.traps_in.push((0, t, None));
                 } else if let Some(effects) = repl::unpack_effects(&item) {
                     // Played as this game's own scripts' would be (the sound at the
                     // reference, which this game has too).
                     if let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) {
+                        let mut checkpoints = Vec::new();
                         for e in effects {
                             let g = &mut rt.game;
                             r.effects_played += 1;
@@ -1091,9 +1157,9 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
                                     }
                                 }
                                 Effect::AnimReset { on } => g.anims.reset(FormId(on)),
-                                // A checkpoint's hand-over is the progress side's (piece 3):
-                                // the host sends none.
-                                Effect::Checkpoint { .. } => {}
+                                // The host's player went through a casino's weapon check, and
+                                // this player is in the party: its own weapons go the same way.
+                                Effect::Checkpoint { container, code, except, back } => checkpoints.push((container, code, except, back)),
                                 Effect::Dismember { .. } => r.dismembered.push(e),
                                 Effect::Sync { serial, done } => {
                                     if done {
@@ -1101,12 +1167,38 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
                                         r.sync_done = Some(serial);
                                     }
                                 }
+                                Effect::Games { extra } => {
+                                    if coop.host_extra != Some(extra) {
+                                        info!("replication: the host's extra games: {}", if extra { "on" } else { "off" });
+                                    }
+                                    coop.host_extra = Some(extra);
+                                }
                                 Effect::Rules { friendly_fire } => {
                                     if coop.friendly_fire != friendly_fire {
                                         info!("replication: the host's rules: friendly fire {}", if friendly_fire { "on" } else { "off" });
                                     }
                                     coop.friendly_fire = friendly_fire;
                                 }
+                            }
+                        }
+                        // The inventory is the world's: put the game's world in place for it.
+                        for (container, code, except, back) in checkpoints {
+                            let c = FormId(container);
+                            if back {
+                                r.held_typed.remove(&container);
+                                r.host_held.remove(&container);
+                                let n = nvf_play::script::with_world(rt, sim, |rt| rt.game.coop_check_out(c));
+                                info!("co-op: the checkpoint {c} gives this player's own back: {n} item(s)");
+                            } else {
+                                // Already handed over by this game's own entry (`checkpoint::guest_casino`): its
+                                // own Sneak list stands, not the host's.
+                                let had = super::checkpoint::skip_host_part(rt.game.coop_checked.contains_key(&c), r.host_held.contains(&container));
+                                if code > 0 && !had {
+                                    r.host_held.insert(container);
+                                    r.held_typed.entry(container).or_insert(super::checkpoint::Held::Fresh);
+                                }
+                                let n = if had { 0 } else { nvf_play::script::with_world(rt, sim, |rt| rt.game.coop_check_in(c, code, (except != 0).then_some(FormId(except)))) };
+                                info!("co-op: the checkpoint {c} takes this player's own (type {code}): {n} item(s)");
                             }
                         }
                     }
@@ -1580,16 +1672,22 @@ pub(super) fn blasts_out(mut coop: ResMut<Coop>, mut booms: MessageReader<nvf_pl
         return;
     };
     let host = link.is_host();
-    let sent: Vec<Blast> = booms.read().filter(|b| blast_goes(host, b.gore, b.remote, b.shared, b.own)).map(|b| Blast { explosion: b.explosion.0, pos: b.point, look: wire_look(b.look) }).collect();
+    // With the guest whose stand-in caused it, if one did (a guest's Meltdown): the blast
+    // follows that guest's place, and goes to it too.
+    let sent: Vec<(Option<u8>, Blast)> = booms
+        .read()
+        .filter(|b| blast_goes(host, b.gore, b.remote, b.shared, b.own))
+        .map(|b| (b.cause.and_then(|c| coop.peers.iter().find(|(_, p)| p.actor == Some(c)).map(|(&id, _)| id)), Blast { explosion: b.explosion.0, pos: b.point, look: wire_look(b.look) }))
+        .collect();
     if sent.is_empty() {
         return;
     }
     if host {
         if coop.peers.values().any(|p| !p.lost) {
-            coop.repl.blasts.extend(sent.into_iter().map(|b| (None, b)));
+            coop.repl.blasts.extend(sent.into_iter().map(|(by, b)| (None, by, b)));
         }
     } else if let Some(link) = coop.link.as_ref() {
-        for b in sent {
+        for (_, b) in sent {
             let _ = link.send_reliable(None, repl::pack_blast(&b));
         }
     }
@@ -1763,6 +1861,16 @@ fn near_blast(b: &Blast, feet: [f32; 3]) -> bool {
     (0..3).map(|i| (b.pos[i] - feet[i]).powi(2)).sum::<f32>() <= BLAST_SIGHT * BLAST_SIGHT
 }
 
+/// The place a blast went off in, for [`blast_audience`]: its sender's (`from`, a guest),
+/// else that of the guest whose stand-in caused it (`by`: a guest's Meltdown goes off at
+/// the guest's kill, wherever the host is), else the host's (`host_at`).
+fn blast_place(from: Option<u8>, by: Option<u8>, host_at: Option<Place>, guests: &[GuestAt]) -> Option<Place> {
+    match from.or(by) {
+        Some(g) => guests.iter().find(|x| x.0 == g).map(|x| x.1),
+        None => host_at,
+    }
+}
+
 /// The guests an explosion `b` that went off in `at` (the sender's place; None: not
 /// known, so to nobody: a flash missed beats one in the wrong cell) is sent to: not the
 /// one it came from (`from`), in that place and within sight of it. The place is the
@@ -1828,6 +1936,23 @@ mod tests {
         assert_eq!(blast_audience(&b, None, Some(here), &guests), vec![0, 3], "the host's: in place and in sight");
         assert_eq!(blast_audience(&b, Some(0), Some(here), &guests), vec![3], "a guest's: not itself");
         assert!(blast_audience(&b, None, None, &guests).is_empty(), "no place known: nobody");
+    }
+
+    #[test]
+    fn a_guests_meltdown_follows_the_guests_place_and_reaches_the_guest_itself() {
+        let b = Blast { explosion: 0x0001_540D, pos: [0.0, 0.0, 0.0], look: Blast::OWN };
+        let (hosts, elsewhere) = (Place::Exterior(0xDA726), Place::Interior(0x1555FD));
+        let guests: Vec<GuestAt> = vec![
+            (0, elsewhere, [100.0, 0.0, 0.0], 0.0), // the killer, away from the host
+            (1, hosts, [100.0, 0.0, 0.0], 0.0),     // in the host's cell: not in sight of the kill
+            (2, elsewhere, [200.0, 0.0, 0.0], 0.0), // with the killer
+        ];
+        let at = blast_place(None, Some(0), Some(hosts), &guests);
+        assert_eq!(at, Some(elsewhere), "the guest's place, not the host's");
+        assert_eq!(blast_audience(&b, None, at, &guests), vec![0, 2], "the killer gets it from the host, and the guest beside it; not the one in the host's cell");
+        assert_eq!(blast_place(None, None, Some(hosts), &guests), Some(hosts), "the host's own: the host's place");
+        assert_eq!(blast_place(Some(2), None, Some(hosts), &guests), Some(elsewhere), "a guest's own: its place");
+        assert_eq!(blast_place(None, Some(9), Some(hosts), &guests), None, "a guest gone: nobody");
     }
 
     #[test]
