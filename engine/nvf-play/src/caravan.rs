@@ -1375,7 +1375,7 @@ fn open_pvp(
     }
     let deck = rules::saved_deck(&rt.game);
     let funds = player_caps(&mut sim);
-    let stake = crate::stake::Stake::new(o.leads, funds);
+    let stake = crate::stake::Stake::new(o.leads, funds, [o.mate]);
     wire.out.push(PvpOut::Bet { funds, offer: None, agreed: false });
     info!("caravan: open against {} (a player, {}): {} cards owned, a saved deck of {}; {}; the player has {funds} caps to stake", o.name, o.reference, owned.len(), deck.len(), if o.leads { "this player deals and proposes the stake" } else { "the other deals and proposes the stake" });
     rt.game.open_menu(MENU_CARAVAN);
@@ -1518,7 +1518,7 @@ fn pvp_step(s: &mut Session, rt: &mut crate::script::Runtime, sim: &mut SimState
                 let name = s.opponent_name.clone();
                 let Some(p) = s.pvp.as_mut() else { continue };
                 let was = p.stake.agreed;
-                p.stake.heard(funds, offer, agreed);
+                p.stake.heard(p.mate, funds, offer, agreed);
                 if let (true, Some(v)) = (was.is_none() && p.leads, p.stake.agreed) {
                     // The offer the inviter had out was matched: it announces the stake.
                     s.outgoing.push(PvpOut::Bet { funds: p.stake.funds, offer: Some(v), agreed: true });
@@ -1574,7 +1574,7 @@ fn pvp_step(s: &mut Session, rt: &mut crate::script::Runtime, sim: &mut SimState
                     // Before the deal: a player whose deck was sent had its stake held, and
                     // leaving loses it; this player's own comes back.
                     s.settled = true;
-                    let (held, theirs) = s.pvp.as_ref().map_or((0, 0), |p| (p.held, if p.theirs.is_some() { p.stake.agreed.unwrap_or(0).min(p.stake.other_funds.unwrap_or(0)) } else { 0 }));
+                    let (held, theirs) = s.pvp.as_ref().map_or((0, 0), |p| (p.held, if p.theirs.is_some() { p.stake.agreed.unwrap_or(0).min(p.stake.others.get(&p.mate).and_then(|seat| seat.funds).unwrap_or(0)) } else { 0 }));
                     let back = held.saturating_add(theirs);
                     if back > 0 {
                         with_world(rt, sim, |rt| {
@@ -1678,7 +1678,7 @@ fn settle_pvp(s: &mut Session, rt: &mut crate::script::Runtime, sim: &mut SimSta
     // The winner's own stake back, and the loser's: what the loser can have held, no more
     // than this game held itself nor the caps the other said it had (a hostile announcement
     // of a stake cannot pay out more than was put up).
-    let won = ante.min(held).min(s.pvp.as_ref().and_then(|p| p.stake.other_funds).unwrap_or(0));
+    let won = ante.min(held).min(s.pvp.as_ref().and_then(|p| p.stake.others.get(&p.mate).and_then(|seat| seat.funds)).unwrap_or(0));
     let paid = held.saturating_add(won);
     if winner == PLAYER && paid > 0 {
         with_world(rt, sim, |rt| {
@@ -2292,7 +2292,7 @@ mod tests {
     /// A session of a game against another player with nothing but its wire state.
     fn pvp_session() -> Session {
         let mut s = report_progress_fixture_for_tests();
-        s.pvp = Some(Pvp { mate: 1, leads: true, seed: 1, mine: None, theirs: None, stake: crate::stake::Stake::new(true, 50), held: 0, told: false, told_at: None, queued: Vec::new() });
+        s.pvp = Some(Pvp { mate: 1, leads: true, seed: 1, mine: None, theirs: None, stake: crate::stake::Stake::new(true, 50, [1]), held: 0, told: false, told_at: None, queued: Vec::new() });
         s
     }
 
@@ -2607,8 +2607,8 @@ mod pvp_flow {
             });
             assert_eq!(player_caps(&mut sim), caps as u32, "the test world holds the caps");
             let mine = if leads { MINE } else { THEIRS };
-            let mut stake = crate::stake::Stake::new(leads, caps as u32);
-            stake.other_funds = Some(caps as u32);
+            let mut stake = crate::stake::Stake::new(leads, caps as u32, [1]);
+            stake.others.entry(1).or_default().funds = Some(caps as u32);
             stake.agreed = Some(ante);
             let mut s = report_progress_fixture_for_tests();
             s.stage = Stage::Deck;
@@ -2784,7 +2784,7 @@ mod pvp_flow {
             assert_eq!(r.caps(), 10);
             // The announced stake is rewritten (as a hostile peer's announcement could).
             r.s().pvp.as_mut().unwrap().stake.agreed = Some(ante);
-            r.s().pvp.as_mut().unwrap().stake.other_funds = Some(20);
+            r.s().pvp.as_mut().unwrap().stake.others.entry(1).or_default().funds = Some(20);
             r.feed(vec![PvpIn::Deck(forms(THEIRS))]);
             r.frame();
             r.feed(vec![PvpIn::Forfeit]);
@@ -2795,7 +2795,7 @@ mod pvp_flow {
         let mut r = Rig::new(true, 10, 20);
         r.press(CaravanInput::PlayDeck);
         r.s().pvp.as_mut().unwrap().stake.agreed = Some(u32::MAX);
-        r.s().pvp.as_mut().unwrap().stake.other_funds = Some(u32::MAX);
+        r.s().pvp.as_mut().unwrap().stake.others.entry(1).or_default().funds = Some(u32::MAX);
         r.s().pvp.as_mut().unwrap().held = u32::MAX;
         r.feed(vec![PvpIn::Deck(forms(THEIRS))]);
         r.frame();

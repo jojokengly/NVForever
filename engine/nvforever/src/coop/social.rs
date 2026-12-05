@@ -283,6 +283,8 @@ pub(super) fn host_rules(open: Open) -> Actions {
     // [design: the guest's own Pip-Boy station on a change and every few seconds, its heard
     // stations every few seconds; the clock and the lines are the host's only.]
     a.register(game::AUDIO, Rate { burst: 8.0, per_sec: 2.0 }, Box::new(Audio));
+    // The co-op matches' asks (`super::matches`).
+    super::matches::register(&mut a);
     a
 }
 
