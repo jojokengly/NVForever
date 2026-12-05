@@ -9,9 +9,9 @@ without breaking any `0.1` ABI, manifest, Wasm binary, or Lua script.
 
 `0.1` and `0.2` run side by side inside the same `fnv-codemod::Host`:
 
-- **Frozen `0.1` contract.** `schemas/codemod/wit/world.wit` (`nvforever:api@0.1.0`),
-  `crates/nvforever-codemod/wit/world.wit`, `guests/codemod-script-host/`, and
-  `crates/fnv-codemod/assets/script_host.wasm` remain byte-identical.
+- **Frozen `0.1` WIT & compiled `.wasm` contract.** `schemas/codemod/wit/world.wit`
+  (`nvforever:api@0.1.0`) and `crates/nvforever-codemod/wit/world.wit` remain byte-identical
+  so compiled `0.1` `.wasm` mods continue working unchanged.
 - **Additive `0.2` package root.** `schemas/codemod/wit-v02/world.wit` declares
   `package nvforever:api@0.2.0;` and includes `nvforever:api/code-mod-host@0.1.0` and
   `nvforever:api/code-mod-gameplay-visual@0.1.0` from a byte-checked copy under
@@ -20,17 +20,20 @@ without breaking any `0.1` ABI, manifest, Wasm binary, or Lua script.
   `with` mappings.
 - **Manifest-selected contract.** `Manifest.api` stays `String` for source compatibility;
   `Manifest::api_version()` parses exact `"0.1"` (`ApiVersion::V01`) or `"0.2"`
-  (`ApiVersion::V02`) for both `runtime = "wasm"` and `runtime = "script-host"`. Package
-  `version` is independent of `api`. `codemod.api-version()` returns the manifest's
-  spelling (`"0.1"` or `"0.2"`).
+  (`ApiVersion::V02`) for `runtime = "wasm"`, `runtime = "luau"`, `runtime = "js"`, and
+  `runtime = "script-host"`. Package `version` is independent of `api`.
+  `codemod.api-version()` returns the manifest's spelling (`"0.1"` or `"0.2"`).
 - **Separate linkers and no cross-version fallback.** `Host` maintains two Wasmtime
   linkers on the shared `Engine`, producing `Prepared::V01` or `Prepared::V02`. Preflight
   validates imports, versions, permissions, and export signatures before instantiating or
   replacing an active guest. The legacy void `storage.remove` shim exists strictly on the
-  `V01` branch. A failed `0.2` load never falls back to `0.1` (or vice versa).
-- **Dual bundled Lua components.** `Runtime::ScriptHost` dispatches by `ApiVersion`:
-  `V01` compiles and caches `assets/script_host.wasm`; `V02` compiles and caches
-  `assets/script_host_v02.wasm` in an independent `OnceLock` cell.
+  `V01` Wasm branch. A failed `0.2` load never falls back to `0.1` (or vice versa).
+- **Unified Luau and QuickJS bundled components (Phase 2.1).** Script packages dispatch by
+  runtime/extension to two checked-in `wasm32-wasip2` hosts cached in independent `OnceLock`
+  cells: `assets/luau_host.wasm` (`.luau`/`.lua`) and `assets/js_host.wasm` (`.js`/`.mjs`).
+  Both serve `api = "0.1"` and `api = "0.2"`, strictly gating `0.2` bindings on
+  `codemod.api-version()` with host defense-in-depth in `mod_scope::Host`. Mixing Luau and
+  JavaScript files in one package is rejected at manifest validation time.
 
 ---
 
@@ -142,26 +145,43 @@ Implemented in `crates/fnv-codemod/src/owned_handles.rs` and
 
 ---
 
-## 5. Rust SDK and Lua Script Host Parity [design]
+## 5. Three-Way Parity: Rust SDK, Luau, and QuickJS [design]
 
-Every `0.2` capability ships in both front ends over the same host path and is verified
-by identical domain traces.
+Every `0.2` capability ships across all three front ends over the same host path and is
+verified by identical domain traces (`Rust` ≡ `Luau` ≡ `QuickJS`).
 
 - **Rust SDK (`crates/nvforever-codemod`).** Root exports (`API_VERSION = "0.1"`,
   `CodeMod`, `export_codemod!`, `wit/`, hook codecs) remain untouched. `nvforever_codemod::v02`
   binds `wit-v02` (`rust-sdk-v02`), exposes `v02::API_VERSION = "0.2"`, `CodeModV02`,
   `export_codemod_v02!`, `BlendMode`, `HandleKind`, `LayerSpec`, `OwnedHandle`,
   `clear_layer`, and `release_handle`.
-- **Lua Script Host (`crates/fnv-codemod/script-host-v02/`).** Standalone workspace crate
-  pinned to Piccolo `0.3.3` and `wit-bindgen = 0.64.0`, compiling the frozen `0.1`
-  `api.rs` and `payload.rs` leaf modules unchanged and adding `api_v02.rs`.
-  - Exposes `mod_scope.clear_layer(name)`, `mod_scope.release_handle(handle)`, plus
-    `mod_scope.handle(token, kind)`, `mod_scope.token(handle)`, and `mod_scope.kind(handle)`.
-  - Handles are opaque Piccolo `UserData` values; scripts cannot forge backend IDs.
-  - Host errors return `nil, { code = "<wit-kebab-code>", message = "..." }` consistently
-    across `0.2` Lua modules; wrong Lua argument types raise a Lua error.
-  - Built with `--target wasm32-wasip2 --release --locked` and checked in as
-    `crates/fnv-codemod/assets/script_host_v02.wasm`.
+- **Luau Script Host (`crates/fnv-codemod/luau-host/` -> `assets/luau_host.wasm`).**
+  Standalone workspace crate built on `mlua 0.12.3` (vendored Luau) and
+  `wit-bindgen = 0.64.0` targeting `wasm32-wasip2` with `wasi-sdk 34.0` and standard Wasm
+  exception handling (`try_table`, enabled on the Wasmtime engine via
+  `config.wasm_exceptions(true)`).
+  - Runs with `lua.sandbox(true)`, deterministic `math.random` routed through host
+    `random`, and wall-clock/OS/I/O globals removed.
+  - Exposes all `0.1` globals/modules and callbacks (`on_init`, `on_event`, `on_call`,
+    `on_hook`, `on_config_changed`), plus `mod_scope.{clear_layer, release_handle, handle,
+    token, kind}` strictly when `codemod.api-version() == "0.2"`.
+  - Handles are opaque `mlua::UserData` values; host errors return
+    `nil, { code = "<wit-kebab-code>", message = "..." }`.
+  - Ships `crates/fnv-codemod/assets/nvforever.d.luau` for `luau-lsp` typechecking.
+- **QuickJS Script Host (`crates/fnv-codemod/js-host/` -> `assets/js_host.wasm`).**
+  Standalone workspace crate built on `rquickjs 0.15.0` (bundled QuickJS) and
+  `wit-bindgen = 0.64.0` targeting `wasm32-wasip2` with `wasi-sdk 34.0`.
+  - Runs with bounded heap/stack limits cooperating with Wasmtime `StoreLimits` + fuel,
+    deterministic `Math.random()` routed through host `random.next_f32()`, and no OS/FS/net
+    APIs. Supports both classic `.js` scripts and ES `.mjs` modules.
+  - Exposes frozen `globalThis.nvforever` (`log`, `random`, `storage`, `config`, `script`,
+    `events`, `hooks`, `ui`, `globals`, `quests`, `actors`, `inventory`, `forms`) and
+    lifecycle callbacks (`onInit`, `onEvent`, `onCall`, `onHook`, `onConfigChanged`), plus
+    `nvforever.modScope.{clearLayer, releaseHandle, handle, token, kind}` strictly when
+    `codemod.api-version() == "0.2"`.
+  - Handles are opaque Rust `OwnedHandle` class wrappers (plain objects are rejected);
+    `modScope` host errors throw an `Error` with `.code` (WIT kebab-case) and `.message`.
+  - Ships `crates/fnv-codemod/assets/nvforever.d.ts` for TypeScript/IDE autocomplete.
 
 ---
 

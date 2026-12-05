@@ -132,7 +132,7 @@ pub(super) fn package(folder: &Path, out: Option<&Path>) -> Result<Value> {
                 read(&root, component, MAX_COMPONENT_BYTES)?,
             );
         }
-        Runtime::ScriptHost => {
+        Runtime::ScriptHost | Runtime::Luau | Runtime::Js => {
             for (path, bytes) in read_script_files(&root, &manifest)? {
                 entries.insert(entry_name(Path::new(&path))?, bytes);
             }

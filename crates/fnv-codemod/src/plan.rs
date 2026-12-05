@@ -440,7 +440,7 @@ pub fn resolve(
                 .insert(id.clone(), "code mods are disabled".into());
         } else if discovery.dev_id() == Some(id) || settings.mods.get(id) == Some(&true) {
             let package = &discovery.packages[id];
-            if package.manifest.runtime == crate::Runtime::ScriptHost {
+            if package.manifest.runtime.is_script() {
                 if let Err(error) = package.scripts() {
                     plan.disabled.insert(id.clone(), format!("{error:#}"));
                     continue;

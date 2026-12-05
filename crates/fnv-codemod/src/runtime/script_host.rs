@@ -1,7 +1,7 @@
 use super::{Data, InstanceIdentity};
 use crate::modifiers::InstanceGeneration;
-use crate::{ApiVersion, Manifest, Package, Runtime};
-use anyhow::{ensure, Result};
+use crate::{Manifest, Package, Runtime, ScriptLanguage};
+use anyhow::{ensure, Context, Result};
 use fnv_vfs::Vfs;
 use std::sync::OnceLock;
 use wasmtime::{
@@ -9,10 +9,10 @@ use wasmtime::{
     Engine, Store,
 };
 
-// Built from guests/codemod-script-host. The bytes never come from a mod package.
-const BUNDLED: &[u8] = include_bytes!("../../assets/script_host.wasm");
-// Built from crates/fnv-codemod/script-host-v02 for `api = "0.2"` script mods.
-const BUNDLED_V02: &[u8] = include_bytes!("../../assets/script_host_v02.wasm");
+// Built from crates/fnv-codemod/luau-host. The bytes never come from a mod package.
+const LUAU_HOST: &[u8] = include_bytes!("../../assets/luau_host.wasm");
+// Built from crates/fnv-codemod/js-host. The bytes never come from a mod package.
+const JS_HOST: &[u8] = include_bytes!("../../assets/js_host.wasm");
 type ScriptFiles = [(String, Vec<u8>)];
 
 pub(super) struct GuestStart<'a> {
@@ -24,24 +24,27 @@ pub(super) struct GuestStart<'a> {
 
 pub(super) enum PackageSource {
     Wasm(Vec<u8>),
-    ScriptHost(Vec<(String, Vec<u8>)>, ApiVersion),
+    ScriptHost(Vec<(String, Vec<u8>)>, ScriptLanguage),
 }
 
 impl PackageSource {
     pub(super) fn read(package: &Package, vfs: Option<&Vfs>) -> Result<Self> {
         match package.manifest.runtime {
             Runtime::Wasm => Ok(Self::Wasm(package.read_bytes(vfs)?)),
-            Runtime::ScriptHost => Ok(Self::ScriptHost(
-                package.scripts()?,
-                package.manifest.api_version()?,
-            )),
+            Runtime::ScriptHost | Runtime::Luau | Runtime::Js => {
+                let lang = package
+                    .manifest
+                    .script_language()?
+                    .context("script runtime requires a script language")?;
+                Ok(Self::ScriptHost(package.scripts()?, lang))
+            }
         }
     }
 
     pub(super) fn borrow(&self) -> Source<'_> {
         match self {
             Self::Wasm(bytes) => Source::Wasm(bytes),
-            Self::ScriptHost(scripts, api) => Source::ScriptHost(scripts, *api),
+            Self::ScriptHost(scripts, lang) => Source::ScriptHost(scripts, *lang),
         }
     }
 }
@@ -49,7 +52,7 @@ impl PackageSource {
 #[derive(Clone, Copy)]
 pub(super) enum Source<'a> {
     Wasm(&'a [u8]),
-    ScriptHost(&'a ScriptFiles, ApiVersion),
+    ScriptHost(&'a ScriptFiles, ScriptLanguage),
 }
 
 impl<'a> Source<'a> {
@@ -64,7 +67,7 @@ impl<'a> Source<'a> {
     pub(super) fn component(self) -> &'a [u8] {
         match self {
             Self::Wasm(bytes) => bytes,
-            Self::ScriptHost(_, api) => bundled(api),
+            Self::ScriptHost(_, lang) => bundled(lang),
         }
     }
 
@@ -74,31 +77,38 @@ impl<'a> Source<'a> {
             Self::ScriptHost(files, _) => Some(files),
         }
     }
+
+    pub(super) fn script_language(self) -> Option<ScriptLanguage> {
+        match self {
+            Self::Wasm(_) => None,
+            Self::ScriptHost(_, lang) => Some(lang),
+        }
+    }
 }
 
-/// The trusted interpreter bytes for a script-host manifest's API version.
-pub(super) fn bundled(api: ApiVersion) -> &'static [u8] {
-    match api {
-        ApiVersion::V01 => BUNDLED,
-        ApiVersion::V02 => BUNDLED_V02,
+/// The trusted bundled interpreter bytes for a script language (serves both `0.1` and `0.2`).
+pub(super) fn bundled(lang: ScriptLanguage) -> &'static [u8] {
+    match lang {
+        ScriptLanguage::Luau => LUAU_HOST,
+        ScriptLanguage::Js => JS_HOST,
     }
 }
 
 type Cell = OnceLock<Result<Component, wasmtime::Error>>;
 
-pub(super) fn component(engine: &Engine, api: ApiVersion) -> Result<Component> {
+pub(super) fn component(engine: &Engine, lang: ScriptLanguage) -> Result<Component> {
     // The untrusted bytes path never uses these cells. All Hosts share one
-    // Engine; each bundled API version has its own compiled component.
-    static V01: Cell = OnceLock::new();
-    static V02: Cell = OnceLock::new();
-    let cell = match api {
-        ApiVersion::V01 => &V01,
-        ApiVersion::V02 => &V02,
+    // Engine; each bundled script host has its own compiled component cell.
+    static LUAU: Cell = OnceLock::new();
+    static JS: Cell = OnceLock::new();
+    let cell = match lang {
+        ScriptLanguage::Luau => &LUAU,
+        ScriptLanguage::Js => &JS,
     };
-    cell.get_or_init(|| Component::new(engine, bundled(api)))
+    cell.get_or_init(|| Component::new(engine, bundled(lang)))
         .as_ref()
         .cloned()
-        .map_err(|e| anyhow::anyhow!("compile bundled script host {api}: {e:#}"))
+        .map_err(|e| anyhow::anyhow!("compile bundled script host {lang:?}: {e:#}"))
 }
 
 pub(super) async fn prepare(

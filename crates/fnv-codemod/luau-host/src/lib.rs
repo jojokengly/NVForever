@@ -1,8 +1,14 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-use piccolo::{Closure, Context, Error, Executor, Function, Lua, StashedFunction};
+//! Unified Luau script host for NVForever Code Mods (`api = "0.1"` and `api = "0.2"`).
+//!
+//! Built with `mlua` (vendored Luau) targeting `wasm32-wasip2`. At load time it
+//! queries `codemod.api-version()` and exposes `0.2`-only modules (`mod_scope`)
+//! strictly when `api == "0.2"`.
+use mlua::{Function, Lua, LuaOptions, MultiValue, RegistryKey, StdLib, Value as LuaValue};
 use std::cell::RefCell;
 
 mod api;
+mod api_v02;
 mod payload;
 
 #[allow(
@@ -11,12 +17,12 @@ mod payload;
 )]
 mod bindings {
     wit_bindgen::generate!({
-        path: "../../crates/nvforever-codemod/wit",
+        path: "../../nvforever-codemod/wit-v02",
         inline: r#"
         package nvforever:script-host;
 
         world sandbox {
-            include nvforever:api/rust-sdk@0.1.0;
+            include nvforever:api/rust-sdk-v02@0.2.0;
             export prepare-scripts: func(files: list<tuple<string, list<u8>>>) -> result<_, string>;
         }
     "#,
@@ -42,15 +48,26 @@ mod bindings {
             "nvforever:api/visual-bones@0.1.0": nvforever_codemod::visual_bones,
             "nvforever:api/nif-data@0.1.0": nvforever_codemod::nif_data,
             "nvforever:api/world-query@0.1.0": nvforever_codemod::world_query,
+            "nvforever:api/modifier-types@0.2.0": nvforever_codemod::v02::modifier_types,
+            "nvforever:api/mod-scope@0.2.0": nvforever_codemod::v02::mod_scope,
         },
     });
 }
 
 use bindings::{CallCtx, Event, Guest, Hook, Value};
 
+/// Deterministic C `clock()` stub for Luau's `lmathlib.cpp` / `lperf.cpp` on `wasm32-wasip2`.
+/// `os` and `math.randomseed` are removed from the Luau sandbox and `math.random` is routed
+/// through the host's deterministic `random` import, so `clock()` never observes wall time.
+#[cfg(target_os = "wasi")]
+#[no_mangle]
+pub extern "C" fn clock() -> i64 {
+    0
+}
+
 struct ScriptHost {
     lua: Lua,
-    chunks: Vec<(String, StashedFunction)>,
+    chunks: Vec<(String, RegistryKey)>,
 }
 
 thread_local! {
@@ -59,63 +76,57 @@ thread_local! {
 
 impl ScriptHost {
     fn prepare(files: Vec<(String, Vec<u8>)>) -> Result<Self, String> {
-        let mut lua = Lua::empty();
-        lua.try_enter(api::install).map_err(|e| e.to_string())?;
+        let lua = Lua::new_with(StdLib::ALL_SAFE, LuaOptions::default())
+            .map_err(|e| e.to_string())?;
+        api::install(&lua).map_err(|e| e.to_string())?;
+        if nvforever_codemod::codemod::api_version() == "0.2" {
+            api_v02::install(&lua).map_err(|e| e.to_string())?;
+        }
+        // Freeze standard libraries and installed API tables before compiling/running
+        // untrusted mod scripts. Top-level script globals stay writable in the
+        // sandboxed global environment.
+        lua.sandbox(true).map_err(|e| e.to_string())?;
+
         let mut chunks = Vec::with_capacity(files.len());
         for (name, bytes) in files {
-            let function = lua
-                .try_enter(|ctx| {
-                    let closure = Closure::load(ctx, Some(&name), &bytes[..])?;
-                    Ok(ctx.stash(Function::from(closure)))
-                })
+            let func = lua
+                .load(&bytes[..])
+                .set_name(&name)
+                .into_function()
                 .map_err(|e| format!("{name}: {e}"))?;
-            chunks.push((name, function));
+            let key = lua.create_registry_value(func).map_err(|e| format!("{name}: {e}"))?;
+            chunks.push((name, key));
         }
         Ok(Self { lua, chunks })
     }
 
     fn init(&mut self) -> Result<(), String> {
-        for (name, chunk) in std::mem::take(&mut self.chunks) {
-            let executor = self.lua.enter(|ctx| {
-                let function = ctx.fetch(&chunk);
-                ctx.stash(Executor::start(ctx, function, ()))
-            });
-            self.lua
-                .execute::<()>(&executor)
+        for (name, key) in std::mem::take(&mut self.chunks) {
+            let func: Function = self
+                .lua
+                .registry_value(&key)
                 .map_err(|e| format!("{name}: {e}"))?;
+            let _ = self.lua.remove_registry_value(key);
+            func.call::<()>(()).map_err(|e| format!("{name}: {e}"))?;
         }
-        self.callback("on_init", |_| Ok(Vec::new()), |_, _| Ok(()))
+        self.callback("on_init", |_| Ok(MultiValue::new()), |_, _| Ok(()))
     }
 
     fn callback<R>(
         &mut self,
         name: &'static str,
-        args: impl for<'gc> FnOnce(Context<'gc>) -> Result<Vec<piccolo::Value<'gc>>, Error<'gc>>,
-        result: impl for<'gc> FnOnce(Context<'gc>, piccolo::Value<'gc>) -> Result<R, Error<'gc>>,
+        args: impl FnOnce(&Lua) -> mlua::Result<MultiValue>,
+        result: impl FnOnce(&Lua, LuaValue) -> mlua::Result<R>,
     ) -> Result<R, String> {
-        let executor = self
-            .lua
-            .try_enter(|ctx| match ctx.get_global(name) {
-                piccolo::Value::Nil => Ok(None),
-                piccolo::Value::Function(function) => {
-                    let args = piccolo::Variadic(args(ctx)?);
-                    Ok(Some(ctx.stash(Executor::start(ctx, function, args))))
-                }
-                _ => Err(anyhow::anyhow!("{name} must be a function").into()),
-            })
-            .map_err(|e| e.to_string())?;
-        if let Some(executor) = &executor {
-            self.lua.finish(executor);
-        }
-        self.lua
-            .try_enter(|ctx| {
-                let value = match executor {
-                    Some(executor) => ctx.fetch(&executor).take_result::<piccolo::Value>(ctx)??,
-                    None => piccolo::Value::Nil,
-                };
-                result(ctx, value)
-            })
-            .map_err(|e| e.to_string())
+        let value = match self.lua.globals().get::<LuaValue>(name).map_err(|e| e.to_string())? {
+            LuaValue::Nil => LuaValue::Nil,
+            LuaValue::Function(function) => {
+                let args = args(&self.lua).map_err(|e| e.to_string())?;
+                function.call::<LuaValue>(args).map_err(|e| e.to_string())?
+            }
+            _ => return Err(format!("{name} must be a function")),
+        };
+        result(&self.lua, value).map_err(|e| e.to_string())
     }
 }
 
@@ -144,7 +155,7 @@ impl Guest for GuestHost {
 
     fn on_event(event: Event) {
         log_error(with_host(|host| {
-            host.callback("on_event", |ctx| payload::event(ctx, event), |_, _| Ok(()))
+            host.callback("on_event", |lua| payload::event(lua, event), |_, _| Ok(()))
         }));
     }
 
@@ -162,14 +173,16 @@ impl Guest for GuestHost {
         match with_host(|host| {
             host.callback(
                 "on_hook",
-                |ctx| payload::hook(ctx, kind, &input),
+                |lua| payload::hook(lua, kind, &input),
                 |_, value| {
                     if value.is_nil() {
                         return Ok(Vec::new());
                     }
-                    let number = value
-                        .to_number()
-                        .ok_or_else(|| anyhow::anyhow!("on_hook expects a number or nil"))?;
+                    let number = match value {
+                        LuaValue::Number(n) => n,
+                        LuaValue::Integer(n) => n as f64,
+                        _ => return Err(mlua::Error::runtime("on_hook expects a number or nil")),
+                    };
                     Ok(nvforever_codemod::HookOutput::with_value(kind, number)
                         .encode_for(kind)
                         .map_or_else(Vec::new, |bytes| bytes.to_vec()))
@@ -185,11 +198,10 @@ impl Guest for GuestHost {
     }
 
     fn on_config_changed(key: String) {
-        use piccolo::IntoValue;
         log_error(with_host(|host| {
             host.callback(
                 "on_config_changed",
-                |ctx| Ok(vec![key.into_value(ctx)]),
+                |lua| Ok(MultiValue::from_iter([LuaValue::String(lua.create_string(&key)?)])),
                 |_, _| Ok(()),
             )
         }));

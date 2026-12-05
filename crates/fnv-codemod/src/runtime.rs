@@ -126,9 +126,11 @@ struct InitialRngs {
 
 fn initial_rngs(seed: u64, id: &str, runtime: Runtime, visual: bool) -> InitialRngs {
     let mut guest = rng(seed, id, if visual { b"visual" } else { b"gameplay" });
-    // Lua's internal table hashing uses WASI randomness independently of its
+    // Script hosts' internal table hashing uses WASI randomness independently of the
     // saved gameplay stream. Regular Wasm guests share the two streams.
-    let mut wasi = (runtime == Runtime::ScriptHost).then(|| rng(seed, id, b"script-host-wasi"));
+    let mut wasi = runtime
+        .is_script()
+        .then(|| rng(seed, id, b"script-host-wasi"));
     let wasi_seed = wasi::insecure_seed(wasi.as_mut().unwrap_or(&mut guest));
     InitialRngs {
         guest,
@@ -331,6 +333,8 @@ fn engine_config(fuel: bool) -> Config {
     config
         .strategy(Strategy::Cranelift)
         .wasm_component_model(true)
+        .wasm_exceptions(true)
+        .wasm_gc(false)
         .cranelift_nan_canonicalization(true)
         .wasm_simd(true)
         .wasm_relaxed_simd(false)
@@ -590,11 +594,16 @@ impl Host {
         );
         let (component, cache_hit) = match &self.cache {
             Some(cache) => cache.compile(self.engine, bytes)?,
-            None if source.scripts().is_some() => {
-                (script_host::component(self.engine, api)?, false)
-            }
-            None => (Component::new(self.engine, bytes)?, false),
+            None => match source.script_language() {
+                Some(lang) => (script_host::component(self.engine, lang)?, false),
+                None => (Component::new(self.engine, bytes)?, false),
+            },
         };
+        let is_script_host = source.scripts().is_some();
+        // Trusted bundled script hosts import the unified 0.2 world and gate 0.2
+        // APIs at runtime on `codemod.api-version()` (with host defense-in-depth).
+        // Untrusted Wasm components are strictly checked against their manifest API.
+        let import_api = if is_script_host { ApiVersion::V02 } else { api };
         let ty = component.component_type();
         let mut imports = Vec::new();
         let mut legacy_remove = false;
@@ -611,7 +620,7 @@ impl Host {
                 version.pre.is_empty(),
                 "{name} is incompatible with code-mod API {api}"
             );
-            if capabilities::import_rule(api, (version.major, version.minor), interface)?
+            if capabilities::import_rule(import_api, (version.major, version.minor), interface)?
                 == ImportRule::Ungated
             {
                 continue;
@@ -675,8 +684,8 @@ impl Host {
         }
         // Check required lifecycle signatures without executing the component
         // or its core start functions during `fnvtool codemod check`.
-        let pre = match api {
-            ApiVersion::V01 => {
+        let pre = match (api, is_script_host) {
+            (ApiVersion::V01, false) => {
                 let pre = if legacy_remove {
                     // M2a guests imported remove without a result. Keep that ABI for
                     // those 0.1 guests and enforce the same permission and stage checks.
@@ -699,7 +708,7 @@ impl Host {
                         .map_err(|e| e.context("validate code-mod lifecycle exports"))?,
                 )
             }
-            ApiVersion::V02 => {
+            (ApiVersion::V02, _) | (ApiVersion::V01, true) => {
                 let pre = self
                     .linker_v02
                     .instantiate_pre(&component)

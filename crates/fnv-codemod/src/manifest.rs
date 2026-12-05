@@ -20,6 +20,53 @@ pub enum Runtime {
     #[default]
     Wasm,
     ScriptHost,
+    Luau,
+    Js,
+}
+
+impl Runtime {
+    /// Whether this runtime executes script files on a bundled script host.
+    pub const fn is_script(self) -> bool {
+        !matches!(self, Self::Wasm)
+    }
+}
+
+/// Which bundled script host executes a script package.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ScriptLanguage {
+    Luau,
+    Js,
+}
+
+fn extension_language(path: &str) -> Option<(ScriptLanguage, &'static str)> {
+    let ext = Path::new(path).extension()?.to_str()?;
+    if ext.eq_ignore_ascii_case("lua") {
+        Some((ScriptLanguage::Luau, ".lua"))
+    } else if ext.eq_ignore_ascii_case("luau") {
+        Some((ScriptLanguage::Luau, ".luau"))
+    } else if ext.eq_ignore_ascii_case("js") {
+        Some((ScriptLanguage::Js, ".js"))
+    } else if ext.eq_ignore_ascii_case("mjs") {
+        Some((ScriptLanguage::Js, ".mjs"))
+    } else {
+        None
+    }
+}
+
+fn safe_relative_script_path(name: &str) -> bool {
+    let path = Path::new(name);
+    !name.contains([':', '\\'])
+        && path.components().all(|p| matches!(p, Component::Normal(_)))
+        && name.split('/').all(|part| {
+            !part.is_empty()
+                && !matches!(part, "." | "..")
+                && !part.eq_ignore_ascii_case("target")
+                && !part.eq_ignore_ascii_case(".git")
+                && !part.ends_with([' ', '.'])
+                && !part
+                    .chars()
+                    .any(|c| c.is_control() || "<>\"|?*".contains(c))
+        })
 }
 
 /// The code-mod API a manifest selects with `api = "0.1"` or `api = "0.2"`.
@@ -145,6 +192,36 @@ impl Manifest {
         ApiVersion::parse(&self.api)
     }
 
+    /// Which bundled script host this manifest resolves to, or `None` for `Runtime::Wasm`.
+    pub fn script_language(&self) -> Result<Option<ScriptLanguage>> {
+        match self.runtime {
+            Runtime::Wasm => Ok(None),
+            Runtime::Luau => Ok(Some(ScriptLanguage::Luau)),
+            Runtime::Js => Ok(Some(ScriptLanguage::Js)),
+            Runtime::ScriptHost => {
+                let mut resolved = None;
+                for script in &self.scripts {
+                    let (lang, _) = extension_language(script).with_context(|| {
+                        format!(
+                            "script {script:?} must be a relative .lua, .luau, .js, or .mjs path inside the mod folder"
+                        )
+                    })?;
+                    if let Some(prev) = resolved {
+                        ensure!(
+                            prev == lang,
+                            "script-host package cannot mix Luau (.lua/.luau) and JavaScript (.js/.mjs) scripts"
+                        );
+                    } else {
+                        resolved = Some(lang);
+                    }
+                }
+                resolved
+                    .map(Some)
+                    .context("scripts must list at least one script file")
+            }
+        }
+    }
+
     pub fn read(folder: &Path) -> Result<Self> {
         let folder = folder.canonicalize()?;
         let path = folder.join("codemod.toml").canonicalize()?;
@@ -188,34 +265,59 @@ impl Manifest {
                 );
                 ensure!(
                     manifest.scripts.is_empty(),
-                    "scripts require runtime = \"script-host\""
+                    "scripts require runtime = \"script-host\", \"luau\", or \"js\""
                 );
             }
-            Runtime::ScriptHost => {
+            Runtime::ScriptHost | Runtime::Luau | Runtime::Js => {
                 ensure!(
                     manifest.component.is_empty(),
-                    "script-host uses the bundled component"
+                    "script runtimes use a bundled script host component"
                 );
                 ensure!(
                     (1..=MAX_SCRIPT_FILES).contains(&manifest.scripts.len()),
-                    "scripts must list 1 to {MAX_SCRIPT_FILES} Lua files"
+                    "scripts must list 1 to {MAX_SCRIPT_FILES} script files"
                 );
+                let expected = match manifest.runtime {
+                    Runtime::Luau => Some(ScriptLanguage::Luau),
+                    Runtime::Js => Some(ScriptLanguage::Js),
+                    Runtime::ScriptHost => None,
+                    Runtime::Wasm => unreachable!(),
+                };
                 let mut seen = BTreeSet::new();
+                let mut detected = None;
                 for script in &manifest.scripts {
+                    let Some((lang, ext)) = extension_language(script) else {
+                        let allowed = match manifest.runtime {
+                            Runtime::Luau => ".lua or .luau",
+                            Runtime::Js => ".js or .mjs",
+                            _ => ".lua, .luau, .js, or .mjs",
+                        };
+                        bail!(
+                            "script {script:?} must be a relative {allowed} path inside the mod folder"
+                        );
+                    };
+                    if let Some(required) = expected {
+                        ensure!(
+                            lang == required,
+                            "script {script:?} does not match runtime = {:?}",
+                            match required {
+                                ScriptLanguage::Luau => "luau",
+                                ScriptLanguage::Js => "js",
+                            }
+                        );
+                    }
                     ensure!(
-                        relative_file(script, "lua")
-                            && script.split('/').all(|part| {
-                                !part.is_empty()
-                                    && !matches!(part, "." | "..")
-                                    && !part.eq_ignore_ascii_case("target")
-                                    && !part.eq_ignore_ascii_case(".git")
-                                    && !part.ends_with([' ', '.'])
-                                    && !part
-                                        .chars()
-                                        .any(|c| c.is_control() || "<>\"|?*".contains(c))
-                            }),
-                        "script {script:?} must be a relative .lua path inside the mod folder"
+                        safe_relative_script_path(script),
+                        "script {script:?} must be a relative {ext} path inside the mod folder"
                     );
+                    if let Some(prev) = detected {
+                        ensure!(
+                            prev == lang,
+                            "script-host package cannot mix Luau (.lua/.luau) and JavaScript (.js/.mjs) scripts"
+                        );
+                    } else {
+                        detected = Some(lang);
+                    }
                     ensure!(
                         seen.insert(script.to_ascii_lowercase()),
                         "duplicate script {script:?}"

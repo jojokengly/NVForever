@@ -15,6 +15,7 @@ use std::path::Path;
 
 const SCOPE_WASM: &[u8] = include_bytes!("../../tests/fixtures/rust-sdk-v02/scope_fixture.wasm");
 const SCOPE_LUA: &str = include_str!("../../tests/fixtures/rust-sdk-v02/scope.lua");
+const SCOPE_JS: &str = include_str!("../../tests/fixtures/rust-sdk-v02/scope.js");
 const ID: &str = "scope-parity";
 
 fn manifest_v02() -> Manifest {
@@ -247,7 +248,8 @@ fn mod_scope_imports_map_errors_and_reject_hook_stage() {
 #[derive(Clone, Copy, Debug)]
 enum Guest {
     Rust,
-    Lua,
+    Luau,
+    Js,
 }
 
 fn scope_package(dir: &Path, guest: Guest) -> Package {
@@ -256,9 +258,13 @@ fn scope_package(dir: &Path, guest: Guest) -> Package {
             fs::write(dir.join("mod.wasm"), SCOPE_WASM).unwrap();
             "component = \"mod.wasm\"".to_owned()
         }
-        Guest::Lua => {
-            fs::write(dir.join("main.lua"), SCOPE_LUA).unwrap();
-            "runtime = \"script-host\"\nscripts = [\"main.lua\"]".to_owned()
+        Guest::Luau => {
+            fs::write(dir.join("main.luau"), SCOPE_LUA).unwrap();
+            "runtime = \"luau\"\nscripts = [\"main.luau\"]".to_owned()
+        }
+        Guest::Js => {
+            fs::write(dir.join("main.js"), SCOPE_JS).unwrap();
+            "runtime = \"js\"\nscripts = [\"main.js\"]".to_owned()
         }
     };
     fs::write(
@@ -381,11 +387,14 @@ fn scope_scenario(guest: Guest) -> (Vec<ScopeEvent>, Vec<String>) {
 }
 
 #[test]
-fn rust_and_lua_v02_guests_produce_identical_mod_scope_traces() {
+fn rust_luau_and_js_v02_guests_produce_identical_mod_scope_traces() {
     let (rust_events, rust_results) = scope_scenario(Guest::Rust);
-    let (lua_events, lua_results) = scope_scenario(Guest::Lua);
-    assert_eq!(rust_results, lua_results);
-    assert_eq!(rust_events, lua_events);
+    let (luau_events, luau_results) = scope_scenario(Guest::Luau);
+    let (js_events, js_results) = scope_scenario(Guest::Js);
+    assert_eq!(rust_results, luau_results);
+    assert_eq!(rust_events, luau_events);
+    assert_eq!(rust_results, js_results);
+    assert_eq!(rust_events, js_events);
 
     assert_eq!(
         rust_results,
@@ -463,42 +472,331 @@ fn rust_v02_fixture_preflights_with_its_02_imports() {
 }
 
 #[test]
-fn bundled_lua_hosts_are_selected_by_api_version() {
+fn unified_luau_and_js_hosts_gate_v02_apis_strictly_by_manifest_version() {
     assert_eq!(
-        script_host::bundled(ApiVersion::V01),
-        include_bytes!("../../assets/script_host.wasm")
+        script_host::bundled(crate::ScriptLanguage::Luau),
+        include_bytes!("../../assets/luau_host.wasm")
     );
-    assert_ne!(script_host::bundled(ApiVersion::V01), script_host::bundled(ApiVersion::V02));
+    assert_eq!(
+        script_host::bundled(crate::ScriptLanguage::Js),
+        include_bytes!("../../assets/js_host.wasm")
+    );
+    assert_ne!(
+        script_host::bundled(crate::ScriptLanguage::Luau),
+        script_host::bundled(crate::ScriptLanguage::Js)
+    );
     let world = WorldFixture::combat();
     let mut game = world.game();
-    for (api, probe) in [
-        ("0.1", "assert(mod_scope == nil, 'v01 has no mod_scope')"),
-        ("0.2", "assert(type(mod_scope.clear_layer) == 'function')"),
+
+    // Test Luau across both `runtime = "script-host"` and `runtime = "luau"`, for 0.1 & 0.2.
+    for (runtime, file, api, probe) in [
+        (
+            "script-host",
+            "main.lua",
+            "0.1",
+            "assert(mod_scope == nil, 'v01 Luau has no mod_scope'); assert(os == nil and tick == nil and math.randomseed == nil)",
+        ),
+        (
+            "luau",
+            "main.luau",
+            "0.2",
+            "assert(type(mod_scope) == 'table' and type(mod_scope.clear_layer) == 'function' and type(mod_scope.release_handle) == 'function')",
+        ),
     ] {
         let dir = tempfile::tempdir().unwrap();
         fs::write(
             dir.path().join("codemod.toml"),
             format!(
-                "id = \"lua-pick\"\nname = \"Lua\"\nversion = \"1.0.0\"\napi = \"{api}\"\n\
-                 runtime = \"script-host\"\nscripts = [\"main.lua\"]\nauthors = [\"T\"]\n\
-                 license = \"MIT\"\ndescription = \"d\"\nfunction-prefix = \"Lua_\"\n"
+                "id = \"luau-pick\"\nname = \"Luau\"\nversion = \"1.0.0\"\napi = \"{api}\"\n\
+                 runtime = \"{runtime}\"\nscripts = [\"{file}\"]\nauthors = [\"T\"]\n\
+                 license = \"MIT\"\ndescription = \"d\"\nfunction-prefix = \"Luau_\"\n"
             ),
         )
         .unwrap();
-        fs::write(dir.path().join("main.lua"), format!("function on_init() {probe} end")).unwrap();
+        fs::write(dir.path().join(file), format!("function on_init() {probe} end")).unwrap();
         let package = Package::open(dir.path()).unwrap();
-        let info = host().check(&package).unwrap();
-        assert_eq!(
-            info.imports.iter().any(|i| i.ends_with("@0.2.0")),
-            api == "0.2",
-            "{api}: {:?}",
-            info.imports
-        );
-        let mut host = host();
-        host.load_package_in_game(&package, dir.path(), None, &mut game)
-            .unwrap_or_else(|e| panic!("{api}: {e:#}"));
-        let data = host.mods[0].gameplay.as_mut().unwrap().store.data_mut();
+        host().check(&package).unwrap();
+        let mut runtime_host = host();
+        runtime_host
+            .load_package_in_game(&package, dir.path(), None, &mut game)
+            .unwrap_or_else(|e| panic!("luau {api}: {e:#}"));
+        let data = runtime_host.mods[0].gameplay.as_mut().unwrap().store.data_mut();
         assert_eq!(codemod::Host::api_version(data), api);
+        if api == "0.1" {
+            // Host-side defense-in-depth rejects direct mod-scope calls under api = "0.1".
+            let denied = mod_scope::Host::clear_layer(data, "storm".into()).unwrap_err();
+            assert_eq!(denied.code, ErrorCode::Denied);
+        }
+    }
+
+    // Test QuickJS across `runtime = "script-host"` (.js / .mjs) and `runtime = "js"`, for 0.1 & 0.2.
+    for (runtime, file, api, source) in [
+        (
+            "script-host",
+            "main.js",
+            "0.1",
+            "function onInit() { if (nvforever.modScope !== undefined) throw new Error('v01 JS leaked modScope'); }",
+        ),
+        (
+            "js",
+            "main.mjs",
+            "0.2",
+            "export function onInit() { if (typeof nvforever.modScope?.clearLayer !== 'function' || typeof nvforever.modScope?.releaseHandle !== 'function') throw new Error('v02 JS missing modScope'); }",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("codemod.toml"),
+            format!(
+                "id = \"js-pick\"\nname = \"JS\"\nversion = \"1.0.0\"\napi = \"{api}\"\n\
+                 runtime = \"{runtime}\"\nscripts = [\"{file}\"]\nauthors = [\"T\"]\n\
+                 license = \"MIT\"\ndescription = \"d\"\nfunction-prefix = \"Js_\"\n"
+            ),
+        )
+        .unwrap();
+        fs::write(dir.path().join(file), source).unwrap();
+        let package = Package::open(dir.path()).unwrap();
+        host().check(&package).unwrap();
+        let mut runtime_host = host();
+        runtime_host
+            .load_package_in_game(&package, dir.path(), None, &mut game)
+            .unwrap_or_else(|e| panic!("js {api}: {e:#}"));
+        let data = runtime_host.mods[0].gameplay.as_mut().unwrap().store.data_mut();
+        assert_eq!(codemod::Host::api_version(data), api);
+    }
+}
+
+#[test]
+fn script_hosts_enforce_fuel_memory_rng_permissions_and_opaque_handles() {
+    use wasmtime::Trap;
+
+    // 1. Mixed Luau + JS extensions under `runtime = "script-host"` must fail manifest validation.
+    let mixed = r#"
+id = "mixed-scripts"
+name = "Mixed"
+version = "1.0.0"
+api = "0.2"
+runtime = "script-host"
+scripts = ["a.lua", "b.js"]
+authors = ["T"]
+license = "MIT"
+description = "d"
+function-prefix = "Mix_"
+"#;
+    assert!(Manifest::parse(mixed)
+        .unwrap_err()
+        .to_string()
+        .contains("cannot mix Luau"));
+
+    // 2. Fuel exhaustion disables only the offending mod on BOTH Luau and QuickJS.
+    for (runtime, file, loop_body, ok_body) in [
+        (
+            "luau",
+            "main.luau",
+            "function on_config_changed(_) while true do end end",
+            "function on_config_changed(k) storage.set(k, 'ok') end",
+        ),
+        (
+            "js",
+            "main.js",
+            "function onConfigChanged(_) { while (true) {} }",
+            "function onConfigChanged(k) { nvforever.storage.set(k, 'ok'); }",
+        ),
+    ] {
+        let bad_dir = tempfile::tempdir().unwrap();
+        let good_dir = tempfile::tempdir().unwrap();
+        fs::write(
+            bad_dir.path().join("codemod.toml"),
+            format!(
+                "id = \"bad-loop\"\nname = \"Bad\"\nversion = \"1.0.0\"\napi = \"0.2\"\n\
+                 runtime = \"{runtime}\"\nscripts = [\"{file}\"]\nauthors = [\"T\"]\n\
+                 license = \"MIT\"\ndescription = \"d\"\npermissions = [\"save\"]\nfunction-prefix = \"Bad_\"\n"
+            ),
+        )
+        .unwrap();
+        fs::write(bad_dir.path().join(file), loop_body).unwrap();
+        fs::write(
+            good_dir.path().join("codemod.toml"),
+            format!(
+                "id = \"good-mod\"\nname = \"Good\"\nversion = \"1.0.0\"\napi = \"0.2\"\n\
+                 runtime = \"{runtime}\"\nscripts = [\"{file}\"]\nauthors = [\"T\"]\n\
+                 license = \"MIT\"\ndescription = \"d\"\npermissions = [\"save\"]\nfunction-prefix = \"Good_\"\n"
+            ),
+        )
+        .unwrap();
+        fs::write(good_dir.path().join(file), ok_body).unwrap();
+
+        let bad_pkg = Package::open(bad_dir.path()).unwrap();
+        let good_pkg = Package::open(good_dir.path()).unwrap();
+        let world = WorldFixture::combat();
+        let mut game = world.game();
+        let mut h = host();
+        h.load_package_in_game(&bad_pkg, bad_dir.path(), None, &mut game)
+            .unwrap();
+        h.load_package_in_game(&good_pkg, good_dir.path(), None, &mut game)
+            .unwrap();
+        let err = h.config_changed("bad-loop", "x").unwrap_err();
+        assert_eq!(err.downcast_ref::<Trap>(), Some(&Trap::OutOfFuel));
+        assert!(!h.gameplay_active("bad-loop"));
+        assert!(h.gameplay_active("good-mod"));
+        h.config_changed("good-mod", "ping").unwrap();
+        assert_eq!(h.snapshot()["good-mod"].storage["ping"], b"ok");
+    }
+
+    // 3. Memory exhaustion traps cleanly and disables only the offending mod on BOTH Luau and QuickJS.
+    for (runtime, file, alloc_body, ok_body) in [
+        (
+            "luau",
+            "main.luau",
+            "local big\nfunction on_config_changed(_) big = buffer.create(10 * 1024 * 1024) end",
+            "function on_config_changed(k) storage.set(k, 'alive') end",
+        ),
+        (
+            "js",
+            "main.js",
+            "let big;\nfunction onConfigChanged(_) { big = new Uint8Array(10 * 1024 * 1024); }",
+            "function onConfigChanged(k) { nvforever.storage.set(k, 'alive'); }",
+        ),
+    ] {
+        let bad_dir = tempfile::tempdir().unwrap();
+        let good_dir = tempfile::tempdir().unwrap();
+        fs::write(
+            bad_dir.path().join("codemod.toml"),
+            format!(
+                "id = \"bad-mem\"\nname = \"BadMem\"\nversion = \"1.0.0\"\napi = \"0.2\"\n\
+                 runtime = \"{runtime}\"\nscripts = [\"{file}\"]\nauthors = [\"T\"]\n\
+                 license = \"MIT\"\ndescription = \"d\"\nfunction-prefix = \"Mem_\"\n\
+                 [limits]\nmemory-mb = 8\n"
+            ),
+        )
+        .unwrap();
+        fs::write(bad_dir.path().join(file), alloc_body).unwrap();
+        fs::write(
+            good_dir.path().join("codemod.toml"),
+            format!(
+                "id = \"good-mem\"\nname = \"GoodMem\"\nversion = \"1.0.0\"\napi = \"0.2\"\n\
+                 runtime = \"{runtime}\"\nscripts = [\"{file}\"]\nauthors = [\"T\"]\n\
+                 license = \"MIT\"\ndescription = \"d\"\npermissions = [\"save\"]\nfunction-prefix = \"GMem_\"\n"
+            ),
+        )
+        .unwrap();
+        fs::write(good_dir.path().join(file), ok_body).unwrap();
+
+        let bad_pkg = Package::open(bad_dir.path()).unwrap();
+        let good_pkg = Package::open(good_dir.path()).unwrap();
+        let world = WorldFixture::combat();
+        let mut game = world.game();
+        let mut h = host();
+        h.load_package_in_game(&bad_pkg, bad_dir.path(), None, &mut game)
+            .unwrap();
+        h.load_package_in_game(&good_pkg, good_dir.path(), None, &mut game)
+            .unwrap();
+        let err = h.config_changed("bad-mem", "oom").unwrap_err();
+        assert!(
+            format!("{err:?}").contains("linear memory limit"),
+            "{runtime} expected linear memory limit trap, got: {err:?}"
+        );
+        assert!(!h.gameplay_active("bad-mem"));
+        assert!(h.gameplay_active("good-mem"));
+        h.config_changed("good-mem", "ping").unwrap();
+        assert_eq!(h.snapshot()["good-mem"].storage["ping"], b"alive");
+    }
+
+    // 4. Deterministic RNG (random.next_u32 / math.random / Math.random) matches across reloads.
+    for (runtime, file, rng_body) in [
+        (
+            "luau",
+            "main.luau",
+            "function on_config_changed(k) storage.set(k, tostring(random.next_u32()) .. ':' .. tostring(math.random())) end",
+        ),
+        (
+            "js",
+            "main.js",
+            "function onConfigChanged(k) { nvforever.storage.set(k, String(nvforever.random.nextU32()) + ':' + String(Math.random())); }",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("codemod.toml"),
+            format!(
+                "id = \"rng-det\"\nname = \"Rng\"\nversion = \"1.0.0\"\napi = \"0.2\"\n\
+                 runtime = \"{runtime}\"\nscripts = [\"{file}\"]\nauthors = [\"T\"]\n\
+                 license = \"MIT\"\ndescription = \"d\"\npermissions = [\"save\"]\nfunction-prefix = \"Rng_\"\n"
+            ),
+        )
+        .unwrap();
+        fs::write(dir.path().join(file), rng_body).unwrap();
+        let pkg = Package::open(dir.path()).unwrap();
+        let world = WorldFixture::combat();
+        let mut game = world.game();
+
+        let mut h1 = host();
+        h1.load_package_in_game(&pkg, dir.path(), None, &mut game).unwrap();
+        h1.config_changed("rng-det", "r1").unwrap();
+        let saves = h1.snapshot();
+        h1.config_changed("rng-det", "r2").unwrap();
+        let r1 = h1.snapshot()["rng-det"].storage["r1"].clone();
+        let r2 = h1.snapshot()["rng-det"].storage["r2"].clone();
+
+        // Fresh host produces identical r1; restored host resumes at exact r2!
+        let mut h2 = host();
+        h2.load_package_in_game(&pkg, dir.path(), None, &mut game).unwrap();
+        h2.config_changed("rng-det", "r1").unwrap();
+        assert_eq!(h2.snapshot()["rng-det"].storage["r1"], r1);
+
+        let mut h3 = host();
+        h3.restore(saves).unwrap();
+        h3.load_package_in_game(&pkg, dir.path(), None, &mut game).unwrap();
+        h3.config_changed("rng-det", "r2").unwrap();
+        assert_eq!(h3.snapshot()["rng-det"].storage["r2"], r2);
+    }
+
+    // 5. Permission enforcement + forged plain-object handle rejection on BOTH Luau and QuickJS.
+    for (runtime, file, denied_body, forged_body) in [
+        (
+            "luau",
+            "main.luau",
+            "function on_init() globals.set(100, 1) end",
+            "function on_init() mod_scope.release_handle({ token = 1, kind = 'light' }) end",
+        ),
+        (
+            "js",
+            "main.js",
+            "function onInit() { nvforever.globals.set(100, 1); }",
+            "function onInit() { nvforever.modScope.releaseHandle({ token: 1, kind: 'light' }); }",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("codemod.toml"),
+            format!(
+                "id = \"perm-chk\"\nname = \"Perm\"\nversion = \"1.0.0\"\napi = \"0.2\"\n\
+                 runtime = \"{runtime}\"\nscripts = [\"{file}\"]\nauthors = [\"T\"]\n\
+                 license = \"MIT\"\ndescription = \"d\"\nfunction-prefix = \"Perm_\"\n"
+            ),
+        )
+        .unwrap();
+        fs::write(dir.path().join(file), denied_body).unwrap();
+        let pkg = Package::open(dir.path()).unwrap();
+        let world = WorldFixture::combat();
+        let mut game = world.game();
+        let err = host()
+            .load_package_in_game(&pkg, dir.path(), None, &mut game)
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("Denied: permission game.write is required"),
+            "{runtime}: {err:#}"
+        );
+
+        fs::write(dir.path().join(file), forged_body).unwrap();
+        let pkg = Package::open(dir.path()).unwrap();
+        let err = host()
+            .load_package_in_game(&pkg, dir.path(), None, &mut game)
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("handle"),
+            "{runtime} forged handle: {err:#}"
+        );
     }
 }
 

@@ -174,3 +174,62 @@ function-prefix = "WasmV02_"
         ]
     );
 }
+
+#[test]
+fn luau_and_js_runtimes_check_and_package_cleanly() {
+    let temp = tempfile::tempdir().unwrap();
+
+    for (id, runtime, file, source) in [
+        (
+            "luau-mod",
+            "luau",
+            "main.luau",
+            "--!strict\nfunction on_init()\n  local _c, _e = mod_scope.clear_layer('storm')\nend\n",
+        ),
+        (
+            "js-mod",
+            "js",
+            "main.mjs",
+            "export function onInit() { nvforever.modScope.clearLayer('storm'); }\n",
+        ),
+    ] {
+        let dir = temp.path().join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("codemod.toml"),
+            format!(
+                "id = \"{id}\"\nname = \"{id}\"\nversion = \"0.2.0\"\napi = \"0.2\"\n\
+                 runtime = \"{runtime}\"\nscripts = [\"{file}\"]\nauthors = [\"Test\"]\n\
+                 license = \"MIT\"\ndescription = \"Script runtime test\"\n\
+                 function-prefix = \"Test_\"\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(dir.join(file), source).unwrap();
+
+        let checked = run(Cmd::Check {
+            folder: dir.clone(),
+        })
+        .unwrap();
+        assert_eq!(checked["runtime"], runtime);
+        assert_eq!(checked["scripts"], json!([file]));
+
+        let zip_path = temp.path().join(format!("{id}.zip"));
+        run(Cmd::Package {
+            folder: dir,
+            out: Some(zip_path.clone()),
+        })
+        .unwrap();
+        let archive = zip::ZipArchive::new(std::fs::File::open(zip_path).unwrap()).unwrap();
+        assert_eq!(
+            archive
+                .file_names()
+                .map(|s| s.unwrap().into_owned())
+                .collect::<Vec<_>>(),
+            [
+                format!("NVForever/CodeMods/{id}/codemod.toml"),
+                format!("NVForever/CodeMods/{id}/{file}"),
+            ]
+        );
+    }
+}

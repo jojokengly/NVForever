@@ -347,6 +347,123 @@ fn script_host_v02_check_loads_and_preserves_01_lua_behavior() {
 }
 
 #[test]
+fn luau_math_random_rejects_overflow_interval_without_trapping() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = r#"
+function on_init()
+    local ok, err = pcall(math.random, -1e308, 1e308)
+    assert(not ok, "overflow interval must fail cleanly")
+    assert(string.find(tostring(err), "interval too large", 1, true) ~= nil, tostring(err))
+    local ok2, err2 = pcall(math.random, 1e308)
+    assert(not ok2, "huge upper bound must fail cleanly")
+    assert(err2 ~= nil)
+    local r = math.random(1, 10)
+    assert(r >= 1 and r <= 10 and r == math.floor(r))
+end
+"#;
+    let pkg = package(dir.path(), HELLO, script);
+    let fixture = WorldFixture::combat();
+    let mut game = fixture.game();
+    let mut h = host();
+    h.load_package_in_game(&pkg, dir.path(), None, &mut game)
+        .unwrap();
+    assert!(h.gameplay_active("hello-script"));
+}
+
+#[test]
+fn js_v01_script_loads_logs_calls_and_restores_storage() {
+    let temp = tempfile::tempdir().unwrap();
+    let folder = temp.path().join("codemods/hello-js");
+    fs::create_dir_all(&folder).unwrap();
+    let manifest = r#"
+id = "hello-js"
+name = "Hello JS"
+version = "0.1.0"
+api = "0.1"
+runtime = "script-host"
+scripts = ["helper.js", "main.js"]
+authors = ["Test"]
+license = "MIT"
+description = "JS 0.1 parity test"
+permissions = ["events", "script.functions", "save"]
+function-prefix = "HelloJs_"
+"#;
+    fs::write(folder.join("codemod.toml"), manifest).unwrap();
+    fs::write(folder.join("helper.js"), "function addNums(a, b) { return a + b; }\n").unwrap();
+    fs::write(
+        folder.join("main.js"),
+        r#"
+let addId;
+function onInit() {
+    if (nvforever.modScope !== undefined) {
+        throw new Error("0.1 JS must not expose modScope");
+    }
+    nvforever.events.subscribe("game-loaded");
+    addId = nvforever.script.registerFunction("HelloJs_Add", [
+        { name: "a", kind: "int" },
+        { name: "b", kind: "int" },
+    ], "int");
+}
+function onEvent(kind, _data) {
+    if (kind === "game-loaded") {
+        nvforever.log.info("Hello from QuickJS");
+    }
+}
+function onCall(id, args, _context) {
+    if (id !== addId) {
+        throw new Error("unknown function ID");
+    }
+    const total = addNums(args[0], args[1]);
+    const calls = Number(nvforever.storage.get("calls") || "0");
+    nvforever.storage.set("calls", String(calls + 1));
+    return total;
+}
+"#,
+    )
+    .unwrap();
+    let pkg = Package::open(&folder).unwrap();
+    host().check(&pkg).unwrap();
+
+    let log = Log::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(log.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let fixture = WorldFixture::combat();
+    let mut game = fixture.game();
+    let initial = Arc::new(Mutex::new(host()));
+    initial
+        .lock()
+        .unwrap()
+        .load_package_in_game(&pkg, temp.path(), None, &mut game)
+        .unwrap();
+    Host::attach_to_game(Arc::clone(&initial), &mut game);
+    game.queue_code_mod_event(Event::GameLoaded);
+    game.run_code_mod_stage(None);
+    assert!(String::from_utf8_lossy(&log.0.lock().unwrap())
+        .contains("codemod[hello-js]: Hello from QuickJS"));
+    add(&mut game, "HelloJs_Add");
+    let snap = initial.lock().unwrap().snapshot();
+    assert_eq!(snap["hello-js"].storage["calls"], b"1");
+
+    let restored = Arc::new(Mutex::new(host()));
+    restored.lock().unwrap().restore(snap).unwrap();
+    restored
+        .lock()
+        .unwrap()
+        .load_package_in_game(&pkg, temp.path(), None, &mut game)
+        .unwrap();
+    Host::attach_to_game(Arc::clone(&restored), &mut game);
+    add(&mut game, "HelloJs_Add");
+    assert_eq!(
+        restored.lock().unwrap().snapshot()["hello-js"].storage["calls"],
+        b"2"
+    );
+}
+
+#[test]
 #[ignore = "run after building the Rust SDK Wasm test fixture"]
 fn compiled_rust_sdk_template_handles_game_events_and_vm_calls() {
     let wasm = fs::read(std::env::var_os("NVF_RUST_SDK_COMPONENT").expect("SDK fixture component"))

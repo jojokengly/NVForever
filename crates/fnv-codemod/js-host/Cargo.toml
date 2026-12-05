@@ -1,5 +1,5 @@
 [package]
-name = "nvforever-script-host-v02"
+name = "nvforever-js-host"
 version = "0.2.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
@@ -9,9 +9,8 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-anyhow = "1"
 nvforever-codemod = { path = "../../nvforever-codemod" }
-piccolo = "=0.3.3"
+rquickjs = { version = "0.15.0", default-features = false, features = ["std", "classes", "macro"] }
 wit-bindgen = "=0.64.0"
 
 [profile.release]
@@ -19,6 +18,6 @@ codegen-units = 1
 lto = "fat"
 opt-level = "s"
 panic = "abort"
-strip = "debuginfo"
+strip = true
 
 [workspace]

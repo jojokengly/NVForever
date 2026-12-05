@@ -805,14 +805,17 @@ another reload. The console lists time from the last completed script frame.
   (new functions, new event kinds, new hooks) are minor releases. Changing or removing
   anything is a major release.
 - **Deliberate `0.1` + `0.2` compatibility window [design].** The host accepts both
-  `api = "0.1"` and `api = "0.2"` for `runtime = "wasm"` and `runtime = "script-host"`.
-  `0.1` stays frozen byte for byte (`schemas/codemod/wit/world.wit`, the SDK's `wit/`,
-  `guests/codemod-script-host/` and `assets/script_host.wasm`) and keeps its own linker,
+  `api = "0.1"` and `api = "0.2"` for `runtime = "wasm"`, `runtime = "luau"`,
+  `runtime = "js"`, and `runtime = "script-host"`.
+  `0.1` WIT and compiled `.wasm` compatibility stays frozen byte for byte
+  (`schemas/codemod/wit/world.wit` and the SDK's `wit/`) and keeps its own linker,
   preflight policy and legacy `storage.remove` shim. `0.2` is a separate package root
-  (`schemas/codemod/wit-v02/`) that includes the `0.1` worlds unchanged, with its own linker
-  and bundled Lua component. Neither version falls back to the other at load. See
-  [code-mods-0.2.md](code-mods-0.2.md) for the `0.2` contract, capabilities, layered
-  modifiers, owned handles and the `runtime_forms_v1` save envelope.
+  (`schemas/codemod/wit-v02/`) that includes the `0.1` worlds unchanged, with its own linker.
+  Both `0.1` and `0.2` script mods run on two unified bundled `wasm32-wasip2` script hosts
+  (`assets/luau_host.wasm` for `.luau`/`.lua` and `assets/js_host.wasm` for `.js`/`.mjs`),
+  strictly gating `0.2` APIs on `codemod.api-version()`. Neither version falls back to the
+  other at load. See [code-mods-0.2.md](code-mods-0.2.md) for the `0.2` contract,
+  capabilities, layered modifiers, owned handles and the `runtime_forms_v1` save envelope.
 - `variant` and `enum` additions break older guests' bindings in the Component Model, so
   events and hooks are delivered only to mods whose API version knows them. The host keeps
   one binding per supported minor version [hypothesis: to confirm how wasmtime's bindgen
@@ -841,13 +844,14 @@ Most Fallout: New Vegas modders come from GECK and xNVSE script, not Rust (revie
 #1399). NVForever ships one prebuilt code mod, the **script host**. It embeds an
 interpreter and runs the script files in an author's code mod folder.
 
-- **Manifest:** the author's mod names the host (`runtime = "script-host"`) and its
+- **Manifest:** the author's mod names a script runtime (`runtime = "luau"`,
+  `runtime = "js"`, or `runtime = "script-host"` with extension-based dispatch) and its
   script files. Each script mod is its own instance of the host component, with its own
   id, permissions, storage and limits.
 - **Permissions:** the engine links the trusted bundled interpreter's shared imports.
-  Each instance enforces its own manifest permissions on host API calls. For this
-  runtime, `fnvtool codemod check` validates the manifest and compiles Lua syntax.
-  Permission enforcement for Lua API calls happens when the script runs.
+  Each instance enforces its own manifest permissions on host API calls. For script
+  runtimes, `fnvtool codemod check` validates the manifest and compiles script syntax.
+  Permission enforcement for script API calls happens when the script runs.
 - **Files:** the engine hands the host the mod's script files at `init`, as read-only
   bytes. No file-reading call is added, so the "no file system" rule of §7 stays as it is.
 - **Determinism:** the interpreter and its maths library are compiled into the
@@ -855,10 +859,13 @@ interpreter and runs the script files in an author's code mod folder.
   the interpreter's work.
 - **Scope:** events, hooks, quests, UI and config, the bulk of gameplay mods. Heavy
   per-frame work (cape physics) stays in Rust.
-- **Language:** this implementation uses a Lua subset compiled and executed by the
-  bundled Piccolo interpreter. See [Script Host authoring](../codemods/script-host.md)
-  for the supported Lua features and the author workflow. The owner decision remains
-  recorded in §17 item 8.
+- **Languages:** NVForever ships two sandboxed, deterministic `wasm32-wasip2` script hosts:
+  **Luau** (`assets/luau_host.wasm`, built on `mlua` + vendored Luau for `.luau`/`.lua`) and
+  **QuickJS** (`assets/js_host.wasm`, built on `rquickjs` for ES2023+ `.js`/`.mjs`). Both
+  hosts serve `api = "0.1"` and `api = "0.2"` manifests with strict API-version gating and
+  ship IDE declaration files (`nvforever.d.luau` and `nvforever.d.ts`). See
+  [Script Host authoring](../codemods/script-host.md) for the supported features and
+  author workflow.
 - **Phase:** M5, after the API has settled, so the host's bindings are written once.
   Example: `hello` again in the chosen script language.
 

@@ -67,6 +67,12 @@ impl modifier_types::Host for Data {}
 
 impl Data {
     fn scope_stage(&self) -> Result<(), types::Error> {
+        if self.api < crate::ApiVersion::V02 {
+            return Err(gameplay::error(
+                ErrorCode::Denied,
+                "mod-scope requires api = \"0.2\"",
+            ));
+        }
         if self.in_hook {
             return Err(gameplay::error(
                 ErrorCode::WrongStage,
