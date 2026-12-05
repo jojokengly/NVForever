@@ -84,6 +84,7 @@ pub const MAGIC: [u8; 4] = *b"NVCO";
 /// 142: a player's state carries its flashlight's look ([`PlayerState::light`], while
 /// [`flag::LIGHT`] is set).
 /// 150 adds the explosion item (`repl::Blast`, item kind 0x13, both ways), on main.
+/// 151: [`more_flag::MELTDOWN`], a state bit that says the player holds Meltdown.
 /// 159 adds the host's extra-games choice to the reliable effects ([`crate::repl::Effect::Games`], tag 9).
 /// 161: [`more_flag::LOADING`] (a state sent behind a loading screen) and the senders of
 /// [`more_flag::COMBAT`] and [`more_flag::NO_TRAVEL`] now mean something to the receiver.
@@ -546,6 +547,9 @@ pub mod more_flag {
     /// Somewhere no one may fast travel to this player: in a conversation, or with fast
     /// travel turned off by a script.
     pub const NO_TRAVEL: u8 = 4;
+    /// The player has the Meltdown perk: the host gives off the Meltdown explosion for this
+    /// player's Energy Weapons kills (its stand-in actor holds no perks of its own).
+    pub const MELTDOWN: u8 = 8;
     /// Behind a loading screen (a fast travel, a door): the others' copies of this player
     /// are not in the place it was last seen in, so they are taken out of it at once, not
     /// left standing there until the load is over.
