@@ -2635,3 +2635,5 @@ name = "Español"
 "{name} has {total} on the table" = "{name} tiene {total} en la mesa"
 "{name} has no bets" = "{name} no ha apostado"
 "Waiting for other bets... ({names})" = "Esperando otras apuestas... ({names})"
+# [design; engine/nvforever/src/coop/checkpoint.rs] The message shown to a guest whose weapons a casino's check holds.
+"Your weapons are held until you leave." = "Tus armas se guardan hasta que te vayas."

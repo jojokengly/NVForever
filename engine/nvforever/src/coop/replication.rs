@@ -137,6 +137,17 @@ pub(super) struct Repl {
     /// move again within [`SUMMON_SAME`] is the same trip (a script moved the host 13
     /// times in one second, each logged "player 2 too far" otherwise) [observed: buckallobill, in game, FNV 1.4.0.525].
     left_behind: Option<(f32, Effect)>,
+    /// The host's: the casinos' weapon checks the host's player went through, and the guests
+    /// that answered with it ([`super::checkpoint`]).
+    parties: super::checkpoint::Parties,
+    /// A guest's: the containers of the casinos' weapon checks that hold its own weapons
+    /// (a typed hand-over), each with whether this game has been indoors since: they come
+    /// back with the host's give-back, or when this game is outdoors again after being in
+    /// ([`super::checkpoint::guest_checkout`]).
+    pub(super) held_typed: std::collections::BTreeMap<u32, super::checkpoint::Held>,
+    /// A guest's: the containers whose hand-over came from the host's check (so a later part
+    /// of the same check, another type, applies too).
+    pub(super) host_held: std::collections::BTreeSet<u32>,
     /// The host's: body parts gone here, for the guests ([`dismember_out`]); a guest's:
     /// those the host sent, to take off here ([`dismember_in`]).
     dismembered: Vec<Effect>,
@@ -648,7 +659,12 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
         r.blasts_in.clear();
         if let Some(g) = game {
             g.coop_effects = None;
+            // Nobody to tell: the checks of a host playing alone are not kept for later, a
+            // give-back is (a guest that lost the link still holds its own).
+            super::checkpoint::keep_backs(&mut g.coop_checkpoints);
         }
+        let known: Vec<u8> = coop.peers.keys().copied().collect();
+        r.parties.prune(now, &known);
         return moved;
     }
     sim.world.set_tracking(true);
@@ -723,6 +739,34 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
             r.games_sent = Some(coop.extra_games);
             info!("replication: the extra games go to the guests: {}", if coop.extra_games { "on" } else { "off" });
             effects.push(Effect::Games { extra: coop.extra_games });
+        }
+        // The host's player at a checkpoint (a casino's weapon check): the guests with it hand
+        // over their own, a guest coming in while the greeting plays too, and each gets its
+        // own back when the container gives the host's back (`super::checkpoint`).
+        // Only a check made indoors (a casino) has a party: outdoors "the host's place" would be
+        // the whole worldspace.
+        let host_place = sim.world.peek(FormId::PLAYER_REF).and_then(|s| {
+            let c = s.cell?;
+            sim.world.placed.world_of(c).is_none().then_some(Place::Interior(c.0))
+        });
+        let at: Vec<(u8, Place)> = guests.iter().map(|&(id, place, ..)| (id, place)).collect();
+        let mut checkpoint: Vec<(u8, Effect)> = Vec::new();
+        for (container, code, except, back) in std::mem::take(&mut g.coop_checkpoints) {
+            if back {
+                checkpoint.extend(r.parties.give_back(container.0));
+            } else if let Some(place) = host_place {
+                checkpoint.extend(r.parties.check(now, place, container.0, code, except.map_or(0, |e| e.0), &at));
+            }
+        }
+        checkpoint.extend(r.parties.late(now, &at));
+        let known: Vec<u8> = coop.peers.keys().copied().collect();
+        r.parties.prune(now, &known);
+        for (id, e) in checkpoint {
+            info!("replication: the host's weapon check reaches player {}: {}", id + 1, if matches!(e, Effect::Checkpoint { back: true, .. }) { "its own come back" } else { "it hands over its own" });
+            r.effects_sent += 1;
+            for item in repl::pack_effects(std::slice::from_ref(&e), ITEM) {
+                let _ = link.send_reliable(Some(id), item);
+            }
         }
         // The body parts gone on the host.
         effects.append(&mut r.dismembered);
@@ -1078,6 +1122,7 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
                     // Played as this game's own scripts' would be (the sound at the
                     // reference, which this game has too).
                     if let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) {
+                        let mut checkpoints = Vec::new();
                         for e in effects {
                             let g = &mut rt.game;
                             r.effects_played += 1;
@@ -1099,9 +1144,9 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
                                     }
                                 }
                                 Effect::AnimReset { on } => g.anims.reset(FormId(on)),
-                                // A checkpoint's hand-over is the progress side's (piece 3):
-                                // the host sends none.
-                                Effect::Checkpoint { .. } => {}
+                                // The host's player went through a casino's weapon check, and
+                                // this player is in the party: its own weapons go the same way.
+                                Effect::Checkpoint { container, code, except, back } => checkpoints.push((container, code, except, back)),
                                 Effect::Dismember { .. } => r.dismembered.push(e),
                                 Effect::Sync { serial, done } => {
                                     if done {
@@ -1121,6 +1166,26 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
                                     }
                                     coop.friendly_fire = friendly_fire;
                                 }
+                            }
+                        }
+                        // The inventory is the world's: put the game's world in place for it.
+                        for (container, code, except, back) in checkpoints {
+                            let c = FormId(container);
+                            if back {
+                                r.held_typed.remove(&container);
+                                r.host_held.remove(&container);
+                                let n = nvf_play::script::with_world(rt, sim, |rt| rt.game.coop_check_out(c));
+                                info!("co-op: the checkpoint {c} gives this player's own back: {n} item(s)");
+                            } else {
+                                // Already handed over by this game's own entry (`checkpoint::guest_casino`): its
+                                // own Sneak list stands, not the host's.
+                                let had = super::checkpoint::skip_host_part(rt.game.coop_checked.contains_key(&c), r.host_held.contains(&container));
+                                if code > 0 && !had {
+                                    r.host_held.insert(container);
+                                    r.held_typed.entry(container).or_insert(super::checkpoint::Held::Fresh);
+                                }
+                                let n = if had { 0 } else { nvf_play::script::with_world(rt, sim, |rt| rt.game.coop_check_in(c, code, (except != 0).then_some(FormId(except)))) };
+                                info!("co-op: the checkpoint {c} takes this player's own (type {code}): {n} item(s)");
                             }
                         }
                     }

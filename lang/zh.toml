@@ -2625,3 +2625,5 @@ name = "简体中文"
 "{name} has {total} on the table" = "{name} 桌上有 {total}"
 "{name} has no bets" = "{name} 没有下注"
 "Waiting for other bets... ({names})" = "正在等待其他下注…… ({names})"
+# [design; engine/nvforever/src/coop/checkpoint.rs] The message shown to a guest whose weapons a casino's check holds.
+"Your weapons are held until you leave." = "你的武器会被保管,直到你离开。"
