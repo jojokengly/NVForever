@@ -929,3 +929,8 @@ unchanged, and physical-phone acceptance remains open.
 **[documented]** Deployed VUI+ 9.48 `menus/barter_menu.xml:714-715,757-766` declares numeric row defaults of 0 for `_IsEquipped` and `_IsBarterSelected`. The marker rect is visible when either trait is true. Its `_hollow` copies `_IsBarterSelected`, and `menus/prefabs/VUI+/square.xml` selects the nested square image from that value. The authored text position and wrap width use the rect's `_SquarePadding`.
 
 **[design]** Tiled BarterMenu accepts an image or rect as the first live direct child named `BM_list_template_ItemMarker`. The rect's visibility follows the equipped or offered state, and the row receives both numeric traits so the prefab supplies the correct square and the authored padding. For an offered item, including one that is also equipped, the prefab sets `_hollow` to 1 and selects the nested `square.dds` texture. The authored hollow image is 6.872 interface units wide and currently appears as a thin, one-pixel-wide stroke in the 1080p live capture. The stock image still receives the same visibility and filename writes.
+
+### Code mod barter price hook
+[design] The crate-level barter quote uses `BarterPriceInput { vendor: u32,
+item: u32, buying: bool, base: f64 }`, returning
+`BarterPriceOutput { caps: f64 }` in the inclusive range 0–u32::MAX.
