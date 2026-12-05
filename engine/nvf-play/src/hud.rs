@@ -240,10 +240,19 @@ const ENEMY_STATS_BASE: f32 = ENEMY_NAME_BASE + 36.0;
 const SNEAK_BASE: f32 = 51.0;
 
 /// The labels [hypothesis: the game takes them from its settings (`sStats…`); the
-/// owner's screenshot shows these words].
-pub(crate) const HP: &str = "HP";
-const AP: &str = "AP";
-const CND: &str = "CND";
+/// owner's screenshot shows these words]. A localized install's language plugin defines
+/// `sHitPointsShort`, `sActionPointsShort` and `sStatsCNDAbbrev` [observed: a Russian
+/// install, 2026-12-05, #5956; hypothesis: by their names, these are the HUD's], and its
+/// words are drawn; else ours in the language shown.
+fn hp() -> &'static str {
+    crate::pipboy::labels::word("sHitPointsShort", "HP")
+}
+fn ap() -> &'static str {
+    crate::pipboy::labels::word("sActionPointsShort", "AP")
+}
+fn cnd() -> &'static str {
+    crate::pipboy::labels::word("sStatsCNDAbbrev", "CND")
+}
 
 /// The font of every text on the HUD: font 7 [documented: `hudtemplates.xml`;
 /// Fallout_default.ini `sFontFile_7`].
@@ -314,12 +323,16 @@ pub enum Sneak {
 
 impl Sneak {
     /// [observed: docs/spec-notes/screen-strings-observed.md, sneak words; the original's own, #5566.]
+    /// A localized install's language plugin names the four (`sSneakHidden`, `sSneakDetected`,
+    /// `sSneakCaution`, `sSneakDanger`) [observed: a Russian install, 2026-12-05, #5956], and
+    /// its words are drawn; else ours in the language shown.
     pub fn word(self) -> &'static str {
+        use crate::pipboy::labels::word;
         match self {
-            Sneak::Hidden => "[HIDDEN]",
-            Sneak::Detected => "[DETECTED]",
-            Sneak::Caution => "[CAUTION]",
-            Sneak::Danger => "[DANGER]",
+            Sneak::Hidden => word("sSneakHidden", "[HIDDEN]"),
+            Sneak::Detected => word("sSneakDetected", "[DETECTED]"),
+            Sneak::Caution => word("sSneakCaution", "[CAUTION]"),
+            Sneak::Danger => word("sSneakDanger", "[DANGER]"),
         }
     }
 
@@ -352,18 +365,19 @@ pub fn detected_word(names: &[String], max: usize) -> String {
     if names.is_empty() {
         return Sneak::Detected.word().to_string();
     }
+    use fnv_util::words::trf;
     if max == 0 {
-        return format!("[DETECTED BY {}]", names.len());
+        return trf("[DETECTED BY {list}]", &[("list", &names.len())]);
     }
     let shown = &names[..names.len().min(max)];
     let rest = names.len() - shown.len();
     let list = match (shown, rest) {
         ([one], 0) => one.clone(),
-        (many, 0) => format!("{} and {}", many[..many.len() - 1].join(", "), many[many.len() - 1]),
-        (some, 1) => format!("{} and 1 other", some.join(", ")),
-        (some, n) => format!("{} and {n} others", some.join(", ")),
+        (many, 0) => trf("{names} and {last}", &[("names", &many[..many.len() - 1].join(", ")), ("last", &many[many.len() - 1])]),
+        (some, 1) => trf("{names} and 1 other", &[("names", &some.join(", "))]),
+        (some, n) => trf("{names} and {n} others", &[("names", &some.join(", ")), ("n", &n)]),
     };
-    format!("[DETECTED BY {list}]")
+    trf("[DETECTED BY {list}]", &[("list", &list)])
 }
 
 /// The sneak word from the game's detection states (`fnv_game::awareness`) and the
@@ -522,9 +536,9 @@ impl Places {
             hp_label: HP_LABEL_X,
             hp_meter,
             ap_meter,
-            ap_label: AP_LABEL_END - font.width(AP),
+            ap_label: AP_LABEL_END - font.width(ap()),
             meter_y: LINE_Y - METER_GAP - TICK.y,
-            cnd_label: cnd_x - CND_LABEL_GAP - font.width(CND),
+            cnd_label: cnd_x - CND_LABEL_GAP - font.width(cnd()),
             cnd_x,
             cnd_y: LOWER_BASE - CND_RAISE - CND_BAR.y,
             arrows_x: cnd_x + JAM_CONDITION * CND_BAR.x - ARROWS_MIDDLE * (CND_BAR.y + 2.0 * ARROWS_BLEED),
@@ -1082,7 +1096,7 @@ fn spawn_hud(commands: &mut Commands, art: &mut Art, images: &mut Assets<Image>,
         root.spawn((screen.clone(), Pickable::IGNORE, crate::hud_readability::HudSize(crate::hud_readability::Part::Health))).with_children(|wrapper| {
           wrapper.spawn((HpPiece, piece.clone(), DrawnByTiles)).with_children(|p| {
             spawn_bracket(p, &art.left_bracket, 0.0, &[LEFT_UPRIGHT], color);
-            label(p, HP, places.hp_label, UPPER_BASE);
+            label(p, hp(), places.hp_label, UPPER_BASE);
             spawn_row(p, Bar::Health, places.hp_meter, places.meter_y, METER_WIDTH, PIPS, amber(METER_BRIGHTNESS));
           });
         });
@@ -1133,9 +1147,9 @@ fn spawn_hud(commands: &mut Commands, art: &mut Art, images: &mut Assets<Image>,
           wrapper.spawn((ApPiece, piece, DrawnByTiles)).with_children(|p| {
             spawn_bracket(p, &art.right_bracket, RIGHT_BRACKET_X, &[RIGHT_UPRIGHT, DIVIDER], color);
             spawn_row(p, Bar::ActionPoints, places.ap_meter, places.meter_y, METER_WIDTH, PIPS, amber(METER_BRIGHTNESS));
-            label(p, AP, places.ap_label, UPPER_BASE);
+            label(p, ap(), places.ap_label, UPPER_BASE);
             p.spawn((ConditionRow, at(0.0, 0.0, DIVIDER, AP_PANEL.y), Visibility::Inherited)).with_children(|row| {
-                label(row, CND, places.cnd_label, LOWER_BASE);
+                label(row, cnd(), places.cnd_label, LOWER_BASE);
                 row.spawn((at(places.cnd_x, places.cnd_y, CND_BAR.x, CND_BAR.y), BackgroundColor(amber(GROUND_BRIGHTNESS))));
                 row.spawn((ConditionBar, at(places.cnd_x, places.cnd_y, CND_FILL_WIDTH, CND_BAR.y), BackgroundColor(amber(CONDITION_BRIGHTNESS))));
                 // The jamming threshold's two arrows, over the bar (§4).
@@ -1887,9 +1901,9 @@ mod tests {
         // The bars stand on the long line, above it; the labels above the bars.
         assert_eq!(p.meter_y + TICK.y + METER_GAP, LINE_Y);
         assert!(UPPER_BASE < p.meter_y);
-        assert!(p.hp_label > LEFT_UPRIGHT && p.ap_label + font().width(AP) < RIGHT_UPRIGHT);
+        assert!(p.hp_label > LEFT_UPRIGHT && p.ap_label + font().width(ap()) < RIGHT_UPRIGHT);
         // Condition's label, then its bar next to the divider; the ammo right of it.
-        assert_eq!(p.cnd_label + font().width(CND) + CND_LABEL_GAP, p.cnd_x);
+        assert_eq!(p.cnd_label + font().width(cnd()) + CND_LABEL_GAP, p.cnd_x);
         assert_eq!(p.cnd_x + CND_BAR.x + CND_BEFORE_DIVIDER, DIVIDER);
         assert!(p.ammo_right > DIVIDER && p.ammo_right < RIGHT_UPRIGHT);
         // The bar's bottom is on the label's line.

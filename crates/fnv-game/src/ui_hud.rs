@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 mod copies;
 mod timelines;
-pub use copies::{build, CompassMark, Enemy, MarkKind, Frame, Prompt};
+pub use copies::{build, build_named, CompassMark, Enemy, MarkKind, Frame, Prompt};
 pub use timelines::{Animation, AnimationFrame, XpFrame};
 
 /// What the engine's HUD currently shows; no drawing or engine types here [design].
