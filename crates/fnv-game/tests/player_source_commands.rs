@@ -285,6 +285,7 @@ fn focused_vanilla_census_keeps_source_support_separate_from_native_encoding() {
     let catalogue = serde_json::from_str(&std::fs::read_to_string(root).unwrap()).unwrap();
     let (console, other) = functions::console::unhandled_unused(&catalogue);
     assert_eq!((console.len(), other.len()), (33, 74));
+    assert_eq!((console.len(), other.len()), (33, 74)); // ModScale handled via objects::handles_source
     for name in ["AdvancePCLevel", "ModPCAttribute", "RemoveReputationExact", "SetPCExpelled", "GetPCExpelled", "ShowNameMenu", "KillAllActors"] {
         assert!(!console.iter().chain(&other).any(|n| n == name));
     }
