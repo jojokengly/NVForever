@@ -314,6 +314,10 @@ records the later probe and the current implementation.
   native return was not seen [observed, earlier probe]. A later original-game
   probe identified the string return and calling-reference requirement. See
   [the ITR spec note](ext-itr.md#getcurrentdialogue-5696).
+  **SUPGetConditionVarFloat** (SUP) failed the call. NVForever answered 0 in this pass.
+  See [SpawnTempParticle](ext-itr.md#spawntempparticle-5737) for the current command.
+- **GetCurrentDialogue** (ITR) did not compile as an array, and its return was not seen.
+  NVForever answers 0.
 - **SetExtraAccuracyPenaltyMult / RemoveExtraAccuracyPenaltyMult** (JG) and
   GetExtraAccuracyPenaltyMult with a key did not compile in the probe. NVForever answers 1.
 
