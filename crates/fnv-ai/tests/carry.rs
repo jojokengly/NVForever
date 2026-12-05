@@ -24,6 +24,8 @@ mod nav_presence;
 
 #[path = "carry/use_weapon_heading.rs"]
 mod use_weapon_heading;
+#[path = "carry/wait_sandbox.rs"]
+mod wait_sandbox;
 
 // ---- plugin builders ---------------------------------------------------------------
 
