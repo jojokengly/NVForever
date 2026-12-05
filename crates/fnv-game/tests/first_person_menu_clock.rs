@@ -533,3 +533,32 @@ fn viewless_lookups_find_a_sequence_on_the_players_other_model() {
     let t1 = number(&mut game, &format!("PlayerREF.GetAnimCurrentTime {third}"));
     close(t1, game.script_sequence_time_for(FormId::PLAYER_REF, r"qa\pipboy-clock\third.kf", true), "time from the current model");
 }
+
+#[test]
+fn device_clip_reports_its_pose_and_scopes_a_seek_to_the_held_opening() {
+    let fixture = fixture();
+    let mut game = Game::new(
+        &fixture.data,
+        World::new(&fixture.forms, &fixture.refs, Default::default()),
+        GameConfig { frame_seconds: 0.125, ..Default::default() },
+    );
+    game.player_entered(Some(FormId(ROOM)));
+    game.senses.first_person = true;
+    game.menu = Some(menus::INVENTORY);
+    game.publish_pipboy_sequence(Some((FIRST, 0.75, true)));
+    close(number(&mut game, "PlayerREF.IsAnimPlayingAlt Pipboy"), 1.0, "device animation group");
+    let get = "PlayerREF.GetAnimCurrentTime \"QA/PIPBOY-CLOCK/FIRST.KF\"";
+    close(number(&mut game, get), 0.75, "sampled device clock");
+
+    q(&mut game, "PlayerREF.SetAnimCurrentTime \"qa\\pipboy-clock\\first.kf\" 1.5");
+    assert_eq!(game.pipboy_sequence_seek(), None);
+    game.tick();
+    assert_eq!(game.pipboy_sequence_seek(), Some((FIRST, 1.5)));
+
+    game.publish_pipboy_sequence(Some((FIRST, 1.5, true)));
+    close(number(&mut game, get), 1.5, "clock after the renderer applies the seek");
+    game.publish_pipboy_sequence(Some((FIRST, 1.75, false)));
+    assert_eq!(game.pipboy_sequence_seek(), None);
+    game.publish_pipboy_sequence(None);
+    close(number(&mut game, "PlayerREF.IsAnimPlayingAlt Pipboy"), 0.0, "device animation cleared");
+}

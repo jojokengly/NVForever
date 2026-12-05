@@ -111,8 +111,14 @@ pub fn write(ui: &mut Ui, root: &str, info: Option<&Info>) {
     show(ui, root, "ConditionInfo", i.condition.map(|_| ""));
     set(ui, root, "ConditionInfo", "user5", Value::Num(f64::from(i.condition.unwrap_or(0.0).clamp(0.0, 1.0))));
     set(ui, root, "ConditionInfo", "user6", Value::Num(f64::from(u8::from(weapon && i.condition.is_some()))));
-    set(ui, root, CONDITION_ARROWS, "y", Value::Num(15.0));
-    set(ui, root, CONDITION_ARROWS, "height", Value::Num(20.0));
+    // [design] Vanilla UI Plus sizes and positions the notches from its meter.
+    // The stock notch measurements would overwrite those authored expressions.
+    let custom_meter = ui.find_tile(&format!("{root}/ConditionInfo"))
+        .is_some_and(|tile| ui.tile(tile).get("_VUI+CNDmax").is_some());
+    if !custom_meter {
+        set(ui, root, CONDITION_ARROWS, "y", Value::Num(15.0));
+        set(ui, root, CONDITION_ARROWS, "height", Value::Num(20.0));
+    }
     show(ui, root, "AmmoInfo", i.beside.as_ref().map(|_| ""));
     set(ui, root, "AmmoInfo", "_Title", Value::Str(i.beside.clone().unwrap_or_default()));
     show(ui, root, EFFECTS, i.effects.as_deref());

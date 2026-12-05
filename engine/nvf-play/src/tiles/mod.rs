@@ -89,6 +89,7 @@ pub(crate) struct MenuFiles<'w, 's> {
     main_menu: Option<Res<'w, crate::main_menu::MainMenu>>,
     menus: Option<Res<'w, vanilla::TileMenus>>,
     pads: Query<'w, 's, (), With<Gamepad>>,
+    model_projection: Option<Res<'w, projected_ui::ModelProjection>>,
 }
 
 /// `globals()`'s `_Has360Controller`, a trait the code keeps up to date: 1 while a
@@ -151,7 +152,7 @@ impl MenuFiles<'_, '_> {
         } else {
             Box::new(crate::codemods::MenuSource::new(files, xml))
         };
-        let report = ui_loading::load(game, source, paths);
+        let report = ui_loading::load_with_model_projection(game, source, paths, self.model_projection.is_some());
         self.write(game);
         game.ui_tree.update();
         for (file, messages) in &report.warnings {

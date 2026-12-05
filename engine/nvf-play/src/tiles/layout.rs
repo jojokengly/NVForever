@@ -239,6 +239,27 @@ fn text_zoom(tile: &Tile) -> f64 {
     if zoom > 0.0 && zoom.is_finite() { zoom / 100.0 } else { 1.0 }
 }
 
+/// [design] The TrueCondition prefab places three small runs over the meter and
+/// each run reads the width of the one before it. Honor its zoom in both the
+/// measured traits and the glyphs. Stock menu labels retain their native sizing.
+pub(super) fn text_scale(ui: &Ui, id: TileId) -> f64 {
+    let tile = ui.tile(id);
+    let condition_name = ["ConditionLabel", "ConditionLabelDiv", "ConditionLabelMax"]
+        .iter().any(|name| tile.name.eq_ignore_ascii_case(name));
+    if condition_name && tile.parent.is_some_and(|parent| {
+        let parent = ui.tile(parent);
+        parent.name.eq_ignore_ascii_case("ConditionInfo")
+            && parent.children.iter().any(|&child| {
+                let child = ui.tile(child);
+                child.live && child.name.eq_ignore_ascii_case("ConditionMeter")
+            })
+    }) {
+        text_zoom(tile).clamp(0.01, 1.0)
+    } else {
+        1.0
+    }
+}
+
 fn kind(tile: &Tile) -> Kind {
     match tile.kind.as_str() {
         "image" => Kind::Image(Image {

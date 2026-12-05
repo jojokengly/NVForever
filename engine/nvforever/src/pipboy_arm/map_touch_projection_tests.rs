@@ -59,6 +59,6 @@ pub(crate) fn attach_map_pointer_fixture(app:&mut App) {
 pub(crate) fn map_pointer_fixture_raw(app:&mut App,canvas:Vec2)->Vec2 {
     let world=app.world_mut();let mut parts=world.query::<(&PipBoyPart,&PartMesh,&GlobalTransform)>();
     let (_,mesh,global)=parts.iter(world).find(|(p,_,_)|**p==PipBoyPart::Screen).unwrap();
-    let shape=pointer_pose(&mesh.0,None,global.to_matrix()).unwrap();let world_point=shape.at_uv(canvas/CANVAS*UV_EXTENT).unwrap();
+    let shape=pointer_pose(&mesh.0,None,global.to_matrix()).unwrap();let world_point=shape.at_uv(screen_uv(canvas)).unwrap();
     let mut q=world.query_filtered::<(&Camera,&GlobalTransform),With<PlayerCamera>>();let (c,g)=q.single(world).unwrap();c.world_to_viewport(g,world_point).unwrap()
 }

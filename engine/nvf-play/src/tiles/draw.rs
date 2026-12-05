@@ -907,8 +907,8 @@ pub enum Look {
     Box,
     /// An `image`'s `filename`, read as `source` says, filling its box as `fit` says.
     Picture { name: String, source: Source, fit: Fit },
-    /// At the font's own size, whatever the tile's `zoom` ([`layout::Text::zoom`]).
-    Text { string: String, font: u8, wrap: Option<f64>, alignment: Alignment },
+    /// At the font's own size times the resolved tile scale.
+    Text { string: String, font: u8, wrap: Option<f64>, alignment: Alignment, scale: f32 },
     /// A `nif` tile's model, playing its `animation` (`super::model`), with the whole menu
     /// drawn only. Where it stands in its sequence is read by `super::model::animate`, so
     /// the piece stays the same as it plays.
@@ -1054,7 +1054,11 @@ pub fn text_lines(font: &Font, number: u8, string: &str, wrap: Option<f64>, alig
 /// ([`text_base`]); none for a piece that is not a text.
 pub fn piece_lines(piece: &Piece, font: &Font) -> Vec<(fnv_font::Line, f32, f32)> {
     match &piece.look {
-        Look::Text { string, font: number, wrap, alignment } => text_lines(font, *number, string, *wrap, *alignment, piece.rect.width),
+        Look::Text { string, font: number, wrap, alignment, scale } => {
+            let units = f64::from(*scale);
+            text_lines(font, *number, string, wrap.map(|w| w / units), *alignment, piece.rect.width / units)
+                .into_iter().map(|(line, x, base)| (line, x * scale, base * scale)).collect()
+        }
         _ => Vec::new(),
     }
 }
@@ -1236,7 +1240,7 @@ fn piece_from_item(ui: &Ui, item: &layout::DrawItem, whole: bool, strip: bool, r
             Look::Picture { name: image.filename.trim().to_string(), source, fit }
         }
         Kind::Text(text) if !text.string.is_empty() => {
-            Look::Text { string: text.string.clone(), font: resolve_font(text.font), wrap: text.wrapwidth.filter(|w| *w > 0.0), alignment: text.alignment }
+            Look::Text { string: text.string.clone(), font: resolve_font(text.font), wrap: text.wrapwidth.filter(|w| *w > 0.0), alignment: text.alignment, scale: layout::text_scale(ui, item.tile) as f32 }
         }
         // A model with the whole menu drawn (T12 leftovers, `super::model`); the mods'
         // nif tiles with the switch off are not drawn, as in T5 [design].
@@ -1897,12 +1901,12 @@ fn spawn_unturned(p: &mut ChildSpawnerCommands, piece: &Piece, ctx: &Ctx<'_>, pi
             })
         }
         Look::Model { .. } => Some(model::spawn(p, node, piece.tile, model?, colour)),
-        Look::Text { string, font, wrap, alignment } => {
+        Look::Text { string, font, wrap, alignment, scale } => {
             let face = ctx.fonts.text_face(*font, ctx.sharp)?;
             let id = p
                 .spawn((node, Pickable::IGNORE))
                 .with_children(|t| {
-                    let factor=ctx.text_scale;
+                    let factor = ctx.text_scale * scale;
                     let _units=interface::units_at(interface::unit_scale()*factor);
                     let wrap=wrap.map(|w|w/f64::from(factor));
                     let width=piece.rect.width/f64::from(factor);
@@ -3431,7 +3435,7 @@ mod tests {
         let hud = interface::hud_rgb().map(|c| f32::from(c) / 255.0);
         assert_eq!(drawn[1].look, Look::Picture { name: "solid.dds".into(), source: Source::Shared, fit: Fit::Stretch });
         assert_eq!(drawn[1].colour[..3], hud);
-        assert_eq!(drawn[2].look, Look::Text { string: "abc".into(), font: 1, wrap: None, alignment: Alignment::Right });
+        assert_eq!(drawn[2].look, Look::Text { string: "abc".into(), font: 1, wrap: None, alignment: Alignment::Right, scale: 1.0 });
         assert_eq!(drawn[2].rect, TileRect { left: 75.0, top: 56.0, width: 30.0, height: 20.0 });
         assert_eq!(drawn[2].colour, [0.0, 0.0, 0.0, 128.0 / 255.0]);
         // The HUD hidden hides them; a zero alpha too.
@@ -3500,7 +3504,7 @@ mod tests {
         assert_eq!(names, ["Back", "Clip", "Zero", "Front"]);
         assert_eq!(drawn[3].clip, Some(TileRect { left: 0.0, top: 0.0, width: 40.0, height: 40.0 }));
         assert_eq!(drawn[1].clip, None);
-        assert_eq!(drawn[2].look, Look::Text { string: "x".into(), font: 1, wrap: None, alignment: Alignment::Left });
+        assert_eq!(drawn[2].look, Look::Text { string: "x".into(), font: 1, wrap: None, alignment: Alignment::Left, scale: 1.0 });
     }
 
     #[test]

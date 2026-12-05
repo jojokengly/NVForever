@@ -17,14 +17,14 @@ use fnv_game::nif_blocks::ModelView;
 use fnv_sim::FormId;
 use nvf_assets::actor::ShapeName;
 use nvf_assets::NifMaterial;
-use nvf_play::tiles::projected_ui::ProjectedUiTargets;
+use nvf_play::tiles::projected_ui::{ModelProjection, ProjectedUiTargets};
 use std::collections::{HashMap, HashSet};
 
 pub struct UiProjectPlugin;
 
 impl Plugin for UiProjectPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<BoundSurfaces>()
+        app.insert_resource(ModelProjection).init_resource::<BoundSurfaces>()
             .add_systems(PostUpdate, bind.after(MirrorSystems));
     }
 }
@@ -44,6 +44,14 @@ pub struct BoundSurfaces {
 impl BoundSurfaces {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    /// A native Pip-Boy menu taking this surface needs its underlying material as
+    /// the restore target because a projection can be withdrawn while the menu is up.
+    pub(crate) fn underlying_material(&self, entity: Entity, current: &Handle<NifMaterial>) -> Option<Handle<NifMaterial>> {
+        self.entries.get(&entity)
+            .filter(|surface| surface.owned == *current)
+            .map(|surface| surface.original.clone())
     }
 }
 
@@ -164,6 +172,13 @@ fn bind(
                 matching_meshes(root, &target.block, &tree, &rig, &mut matched);
             }
             for entity in matched.drain(..) {
+                // [design] An active device menu owns the wrist surface. The held
+                // projection can bind again when the menu releases the surface.
+                if mesh_mats.get(entity).is_ok_and(|handle|
+                    materials.get(&handle.0).is_some_and(|material| material.extension.pipboy_screen))
+                {
+                    continue;
+                }
                 desired.insert(entity, output.image.clone());
             }
         }
@@ -317,6 +332,61 @@ mod tests {
 
         assert_eq!(app.world().get::<MeshMaterial3d<NifMaterial>>(screen).unwrap().0, foreign_mat, "external material swap preserved");
         assert!(app.world().resource::<Assets<NifMaterial>>().get(&owned).is_none(), "owned copy freed cleanly");
+    }
+
+    #[test]
+    fn pipboy_menu_owns_the_screen_until_it_closes() {
+        use crate::pipboy_arm::{show_screen, PipBoyPart};
+        use nvf_play::pipboy::{PipBoy, PipBoyScreen};
+
+        let mut app = test_app();
+        app.init_resource::<PipBoy>()
+            .init_resource::<crate::player_body::PlayerBody>()
+            .init_resource::<crate::stealth_field::StealthField>()
+            .add_systems(Update, show_screen);
+        let original = app.world_mut().resource_mut::<Assets<NifMaterial>>().add(NifMaterial::default());
+        let projected = app.world_mut().resource_mut::<Assets<Image>>().add(Image::default());
+        let menu = app.world_mut().resource_mut::<Assets<Image>>().add(Image::default());
+        let root = app.world_mut().spawn((RefVisual(0x42), Transform::IDENTITY)).id();
+        let screen = app.world_mut().spawn((
+            Name::new("pipboyscreen:0"),
+            PipBoyPart::Screen,
+            MeshMaterial3d(original.clone()),
+            ChildOf(root),
+        )).id();
+        app.insert_resource(PipBoyScreen {
+            image: menu.clone(), camera: Entity::PLACEHOLDER, on_model: false,
+            pointer: None, scale: 1.0,
+        });
+        let target = Target { reference: FormId(0x42), block: "pipboyscreen:0".into() };
+        let texture = |app: &App| {
+            let material = &app.world().get::<MeshMaterial3d<NifMaterial>>(screen).unwrap().0;
+            app.world().resource::<Assets<NifMaterial>>().get(material).unwrap().base.base_color_texture.clone()
+        };
+        let register_projection = |app: &mut App| {
+            app.world_mut().resource_mut::<ProjectedUiTargets>()
+                .insert_synthetic_image_for_test(target.clone(), projected.clone(), 64, 64);
+        };
+        register_projection(&mut app);
+        app.update();
+        assert_eq!(texture(&app), Some(projected.clone()));
+
+        app.world_mut().resource_mut::<PipBoyScreen>().on_model = true;
+        app.update();
+        assert_eq!(texture(&app), Some(menu.clone()));
+        assert!(app.world().resource::<BoundSurfaces>().is_empty());
+
+        app.world_mut().resource_mut::<PipBoyScreen>().on_model = false;
+        app.update();
+        assert_eq!(texture(&app), Some(projected.clone()));
+
+        app.world_mut().resource_mut::<PipBoyScreen>().on_model = true;
+        app.update();
+        assert_eq!(texture(&app), Some(menu));
+        app.world_mut().resource_mut::<ProjectedUiTargets>().remove_synthetic_output_for_test(&target);
+        app.world_mut().resource_mut::<PipBoyScreen>().on_model = false;
+        app.update();
+        assert_eq!(app.world().get::<MeshMaterial3d<NifMaterial>>(screen).unwrap().0, original);
     }
 
     #[test]

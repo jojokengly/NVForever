@@ -874,7 +874,7 @@ fn map_companion_pieces(ui: &Ui, s: &WorldShown) -> Vec<Piece> {
             let colour = if *down { [1.0, 0.25, 0.2, 1.0] } else { [r, g, bl, 1.0] };
             Piece {
                 tile: clip,
-                look: Look::Text { string: name.clone(), font, wrap: None, alignment: super::layout::Alignment::Center },
+                look: Look::Text { string: name.clone(), font, wrap: None, alignment: super::layout::Alignment::Center, scale: 1.0 },
                 rect: super::layout::Rect {
                     left: f64::from(window.min.x + at.x),
                     top: f64::from(window.min.y + at.y - data::COMPANION_NAME_RISE),
@@ -4270,8 +4270,8 @@ mod tests {
         let cursor = ui.find_tile(WORLD_CURSOR).unwrap();
         let comp_pieces: Vec<&Piece> = t.pieces.iter().filter(|p| p.tile == clip && matches!(p.look, Look::Text { .. })).collect();
         assert_eq!(comp_pieces.len(), 2, "both companions emitted as text pieces on the tiled World Map");
-        assert_eq!(comp_pieces[0].look, Look::Text { string: "Scout Alpha".into(), font: 2, wrap: None, alignment: super::super::layout::Alignment::Center });
-        assert_eq!(comp_pieces[1].look, Look::Text { string: "Scout Bravo".into(), font: 2, wrap: None, alignment: super::super::layout::Alignment::Center });
+        assert_eq!(comp_pieces[0].look, Look::Text { string: "Scout Alpha".into(), font: 2, wrap: None, alignment: super::super::layout::Alignment::Center, scale: 1.0 });
+        assert_eq!(comp_pieces[1].look, Look::Text { string: "Scout Bravo".into(), font: 2, wrap: None, alignment: super::super::layout::Alignment::Center, scale: 1.0 });
         assert_eq!(comp_pieces[1].colour, [1.0, 0.25, 0.2, 1.0], "knocked-out companion drawn in red");
         assert_ne!(comp_pieces[0].colour, [1.0, 0.25, 0.2, 1.0], "conscious companion uses Pip-Boy colour");
         let clip_rect = comp_pieces[0].clip.expect("companion text clipped to World Map window");
@@ -4296,7 +4296,7 @@ mod tests {
         run(&mut ui, Some(zoomed.clone()), &mut t).unwrap();
         let z_pieces: Vec<&Piece> = t.pieces.iter().filter(|p| p.tile == clip && matches!(p.look, Look::Text { .. })).collect();
         assert_eq!(z_pieces.len(), 1);
-        assert_eq!(z_pieces[0].look, Look::Text { string: "Scout Alpha".into(), font: 1, wrap: None, alignment: super::super::layout::Alignment::Center });
+        assert_eq!(z_pieces[0].look, Look::Text { string: "Scout Alpha".into(), font: 1, wrap: None, alignment: super::super::layout::Alignment::Center, scale: 1.0 });
         let z_at = zoomed.world.as_ref().unwrap().view.to_window([0.25, 0.5]);
         assert!((z_pieces[0].rect.left - f64::from(40.0 + z_at.x)).abs() < 1e-3);
         // Local Map emits no companion pieces.

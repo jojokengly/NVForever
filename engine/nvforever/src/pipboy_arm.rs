@@ -10,12 +10,9 @@
 //!   the glows `StatsGlow:0`, `ItemsGlow:0` and `DataGlow:0` (the same places, a little
 //!   above them): STATS, ITEMS, DATA from the elbow out.
 //! - The screen's texture coordinates run from 0 to about 0.75 both ways (u −0.010 to
-//!   0.753, v 0.002 to 0.762) over a 4:3 shape [observed]. The canvas fills 0.8 of the
-//!   texture each way, as a 1024 × 768 canvas in the top left of a 1280 × 960 image
-//!   [observed: fitted to the owner's ITEMS screenshot, where the menus are 1.07 times
-//!   as wide and 1.10 times as high as a fill of 0.75 gave]; so the screen shows the
-//!   canvas up to about 964 across and 731 down, and the image the menus are drawn into
-//!   (`nvf_play::pipboy::TARGET`) is laid out the same way.
+//!   0.753, v 0.002 to 0.762) over a 4:3 shape [observed]. The render target still
+//!   draws the 1024 × 768 canvas in a 1280 × 960 image. The device material fits
+//!   the canvas to the curved glass using the same UV transform as picking [design].
 //! - The screen with the menus is drawn unlit, as a lit display [hypothesis], in the
 //!   original's amber (`SCREEN_TINT`, fitted). The game's `fBrightenPipboy=1.3`
 //!   [documented: `Fallout_default.ini` `[InterfaceFX]`] is not applied as such: what it
@@ -58,8 +55,14 @@ use nvf_play::script::ScriptState;
 use nvf_play::PlayerCamera;
 use std::sync::Arc;
 
-/// The part of the screen's texture the canvas fills [observed, module docs].
-pub const UV_EXTENT: f32 = 0.8;
+/// [design] Fit the menu frame inside the glass. The device mesh's screen UVs span
+/// about 0..0.75 on each axis. Center the frame within that area.
+const UV_EXTENT: f32 = 0.72;
+const UV_ORIGIN: Vec2 = Vec2::new(0.04, 0.03);
+
+pub(crate) fn screen_uv(point: Vec2) -> Vec2 {
+    UV_ORIGIN + point / CANVAS * UV_EXTENT
+}
 
 /// A part of the Pip-Boy model the menus use.
 #[derive(Component, Clone, Copy, PartialEq, Eq, Debug)]
@@ -103,7 +106,7 @@ pub fn part(name: &str) -> Option<PipBoyPart> {
 
 /// Where a spot of the screen's texture lies on the canvas.
 pub fn canvas_point(uv: Vec2) -> Option<Vec2> {
-    let p = uv / UV_EXTENT * CANVAS;
+    let p = (uv - UV_ORIGIN) / UV_EXTENT * CANVAS;
     (p.x >= 0.0 && p.y >= 0.0 && p.x < CANVAS.x && p.y < CANVAS.y).then_some(p)
 }
 
@@ -152,8 +155,8 @@ const START_WARM_CAP_SECS: f64 = 3.0;
 /// [design: this file] Allow cold preparation, but bound a failed shader/upload or lost rig.
 const FIRST_RAISE_CAP_SECS: f64 = 3.0;
 
-fn required_warm_frames(covered: bool, complete: bool, waiting_pipelines: u32) -> u32 {
-    if !covered && complete && waiting_pipelines == 0 {
+fn required_warm_frames(covered: bool) -> u32 {
+    if !covered {
         WARM_READY_FRAMES
     } else {
         WARM_FRAMES
@@ -227,7 +230,8 @@ fn warm_up(params: WarmUp) {
         // A covered warmup is complete once this rig's draws submitted with their PSOs.
         let complete = own.complete_for(root, w.since);
         let submitted = !w.device || complete;
-        let floor = required_warm_frames(w.covered, complete, gate.busy());
+        // Readiness already checks the Pip-Boy's own pipelines and bindings.
+        let floor = required_warm_frames(w.covered);
         let ready = submitted && posed && gate.frames().wrapping_sub(w.frames) >= floor;
         // [design: this file] Closing a held raise cancels without playing the lowering clip.
         let cancelled = !w.covered && pip.phase != Phase::Raising;
@@ -410,7 +414,7 @@ pub(crate) fn menus_material(own: &NifMaterial, image: Handle<Image>) -> NifMate
     m.base.normal_map_texture = None;
     m.base.unlit = true;
     m.base.alpha_mode = AlphaMode::Opaque;
-    m.base.uv_transform = bevy::math::Affine2::from_scale(scale);
+    m.base.uv_transform = bevy::math::Affine2::from_scale_angle_translation(scale, 0.0, -UV_ORIGIN * scale);
     m.extension.pipboy_screen = true;
     (m.extension.pipboy_a, m.extension.pipboy_b) = ScreenLook::default().surface();
     nvf_assets::authored::clear_for_unlit_copy(&mut m);
@@ -450,7 +454,7 @@ fn put_look(menus: &Handle<NifMaterial>, look: &ScreenLook, materials: &mut Asse
 /// give the shapes their own materials back otherwise, or when the rig was rebuilt. A copy
 /// is made once for each source, and no shared source material is touched.
 /// Returns whether an existing copy changed source [design: this file, #1803].
-fn wear_materials((on, eligible): (bool, impl Fn(Entity) -> bool), announce: bool, image: &Handle<Image>, parts: &mut Query<(Entity, &PipBoyPart, &mut MeshMaterial3d<NifMaterial>)>, field: &mut StealthField, materials: &mut Assets<NifMaterial>, swapped: &mut Swapped) -> bool {
+fn wear_materials((on, eligible, projected): (bool, impl Fn(Entity) -> bool, Option<&crate::ui_project::BoundSurfaces>), announce: bool, image: &Handle<Image>, parts: &mut Query<(Entity, &PipBoyPart, &mut MeshMaterial3d<NifMaterial>)>, field: &mut StealthField, materials: &mut Assets<NifMaterial>, swapped: &mut Swapped) -> bool {
     let find = |parts: &Query<(Entity, &PipBoyPart, &mut MeshMaterial3d<NifMaterial>)>, part: PipBoyPart| parts.iter().find(|(e, p, _)| **p == part && eligible(*e)).map(|(e, _, m)| (e, m.0.clone()));
     let model_screen = find(parts, PipBoyPart::Screen);
     let model_glare = find(parts, PipBoyPart::Glare);
@@ -472,6 +476,9 @@ fn wear_materials((on, eligible): (bool, impl Fn(Entity) -> bool), announce: boo
     }
     let before = [&swapped.menus, &swapped.glass].map(|c| c.as_ref().map(|c| c.source.id()));
     if let (None, Some((e, mut own))) = (&swapped.screen, model_screen) {
+        if let Some(source) = projected.and_then(|surfaces| surfaces.underlying_material(e, &own)) {
+            own = source;
+        }
         // Under a Stealth Boy the screen wears the field's see-through copy: take the real
         // material back, so neither the menus nor the screen afterwards refract.
         if let Some(original) = field.take_original(e, &own, materials) {
@@ -565,13 +572,14 @@ pub(crate) fn show_screen(
     mut materials: ResMut<Assets<NifMaterial>>,
     mut swapped: Local<Swapped>,
     worn: Option<ResMut<MenusWorn>>,
+    projected: Option<Res<crate::ui_project::BoundSurfaces>>,
 ) {
     let Some(screen) = screen else { return };
     let model_has_screen = parts.iter().any(|(_, p, _)| *p == PipBoyPart::Screen);
     let mask = mask.as_deref().map_or(0, |mask| mask.0);
     let eligible = |e| mask == 0 || !visibility.get(e).ok().and_then(|(_, shape, _)| shape).is_some_and(|shape| shape.hidden(mask));
     // [design: this file] Compare Copied.source after resolving any Stealth Boy copy.
-    if wear_materials((screen.on_model, eligible), pip.warming.is_none(), &screen.image, &mut parts, &mut field, &mut materials, &mut swapped) {
+    if wear_materials((screen.on_model, eligible, projected.as_deref()), pip.warming.is_none(), &screen.image, &mut parts, &mut field, &mut materials, &mut swapped) {
         pip.invalidate_warm();
     }
     if let Some(mut worn) = worn {
@@ -1017,7 +1025,7 @@ fn follow_pointer(
     let target = aid.target.and_then(|t| {
         let world = match t {
             AidTarget::Button(page) => posed.iter().find(|(p, ..)| *p == PipBoyPart::Button(page)).and_then(|(_, s, _)| s.middle()),
-            AidTarget::Canvas(c) => posed.iter().find(|(p, ..)| *p == PipBoyPart::Screen).and_then(|(_, s, _)| s.at_uv(c / CANVAS * UV_EXTENT)),
+            AidTarget::Canvas(c) => posed.iter().find(|(p, ..)| *p == PipBoyPart::Screen).and_then(|(_, s, _)| s.at_uv(screen_uv(c))),
         }?;
         cam.world_to_viewport(at, world).ok()
     });
@@ -1213,10 +1221,17 @@ pub(crate) mod tests {
 
     #[test]
     fn the_screen_maps_onto_the_canvas() {
-        assert_eq!(canvas_point(Vec2::ZERO), Some(Vec2::ZERO));
-        let p = canvas_point(Vec2::new(0.4, 0.4)).unwrap();
-        assert!((p - CANVAS / 2.0).length() < 1e-3);
-        assert_eq!(canvas_point(Vec2::new(0.81, 0.1)), None);
+        assert_eq!(canvas_point(UV_ORIGIN), Some(Vec2::ZERO));
+        let frame = nvf_play::pipboy::frame::MAIN;
+        let material = menus_material(&NifMaterial::default(), Handle::default());
+        for point in [frame.min, frame.center(), frame.max] {
+            let uv = screen_uv(point);
+            assert!(uv.min_element() > 0.06 && uv.max_element() < 0.69);
+            assert!(canvas_point(uv).unwrap().distance(point) < 0.001);
+            let sampled = material.base.uv_transform.transform_point2(uv);
+            assert!(sampled.distance(point / TARGET.as_vec2()) < 0.001);
+        }
+        assert_eq!(canvas_point(Vec2::ZERO), None);
     }
 
     fn surface(colour: Color) -> NifMaterial {
@@ -1311,7 +1326,7 @@ pub(crate) mod tests {
         app.init_resource::<StealthField>().init_resource::<Assets<NifMaterial>>().init_resource::<Reported>().insert_resource(Announce(true)).insert_resource(On(false, Handle::default())).add_systems(
             Update,
             |on: Res<On>, announce: Res<Announce>, mut reported: ResMut<Reported>, mut parts: Query<(Entity, &PipBoyPart, &mut MeshMaterial3d<NifMaterial>)>, mut field: ResMut<StealthField>, mut materials: ResMut<Assets<NifMaterial>>, mut swapped: Local<Swapped>| {
-                wear_materials((on.0, |_| true), announce.0, &on.1, &mut parts, &mut field, &mut materials, &mut swapped);
+                wear_materials((on.0, |_| true, None), announce.0, &on.1, &mut parts, &mut field, &mut materials, &mut swapped);
                 reported.0 = swapped.reported;
             },
         );
@@ -1649,10 +1664,8 @@ pub(crate) mod tests {
 
     #[test]
     fn ready_raises_only_wait_for_one_posed_frame() {
-        assert_eq!(required_warm_frames(false, true, 0), WARM_READY_FRAMES);
-        assert_eq!(required_warm_frames(false, false, 0), WARM_FRAMES);
-        assert_eq!(required_warm_frames(false, true, 1), WARM_FRAMES);
-        assert_eq!(required_warm_frames(true, true, 0), WARM_FRAMES);
+        assert_eq!(required_warm_frames(false), WARM_READY_FRAMES);
+        assert_eq!(required_warm_frames(true), WARM_FRAMES);
     }
 
     #[test]

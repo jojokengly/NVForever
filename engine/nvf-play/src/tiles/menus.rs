@@ -810,6 +810,7 @@ pub struct Measured {
     string: String,
     font: f64,
     wrap: Option<f64>,
+    scale: f64,
     size: (f64, f64),
 }
 
@@ -881,24 +882,30 @@ pub fn write_text_sizes_of(ui: &mut Ui, tiles: &[TileId], last: &mut SizesWritte
         let string = tile.get("string").map(Value::text).unwrap_or_default();
         let font = tile.get("font").map_or(0.0, Value::num);
         let wrap = tile.get("wrapwidth").map(Value::num).filter(|w| *w > 0.0);
+        let scale = super::layout::text_scale(ui, t);
         let now = (tile.get("width").map(Value::num), tile.get("height").map(Value::num));
         if let Some(m) = last.get(&t) {
             let kept = (!own_width || now.0 == Some(m.size.0)) && (!own_height || now.1 == Some(m.size.1));
-            if m.string == string && m.font == font && m.wrap == wrap && kept {
+            if m.string == string && m.font == font && m.wrap == wrap && m.scale == scale && kept {
                 continue;
             }
         }
         // The box's empty title is measured (one space wide, one line high: it keeps its
         // room) [observed: hud_menus capture 2026-10-31, 14 x 38]; another empty text
         // (the files', a mod's) measures nothing, as before [design: not captured].
-        let measured = if string.is_empty() && Some(t) != title { (0.0, 0.0) } else { size(font, &string, wrap) };
+        let measured = if string.is_empty() && Some(t) != title {
+            (0.0, 0.0)
+        } else {
+            let (width, height) = size(font, &string, wrap.map(|w| w / scale));
+            (width * scale, height * scale)
+        };
         if own_width {
             ui.set_trait(t, "width", Value::Num(measured.0));
         }
         if own_height {
             ui.set_trait(t, "height", Value::Num(measured.1));
         }
-        last.insert(t, Measured { string, font, wrap, size: measured });
+        last.insert(t, Measured { string, font, wrap, scale, size: measured });
         written += 1;
     }
     written
@@ -1337,6 +1344,50 @@ mod tests {
         assert_eq!((g("W/width"), g("W/height")), (77.0, 30.0));
         assert_eq!((g("H/width"), g("H/height")), (40.0, 66.0));
         assert_eq!(write_text_sizes(&mut ui, menu, &mut last, &size), 0, "nothing changed");
+    }
+
+    #[test]
+    fn measured_condition_runs_share_the_rendered_zoom() {
+        use super::super::draw::{pieces, Look, Select};
+
+        let source = MemSource::default().with("menu.xml", r#"
+            <menu name="InventoryMenu">
+                <rect name="ConditionInfo"><user5>0.5</user5>
+                    <rect name="ConditionMeter"><width>120</width><height>20</height></rect>
+                    <text name="ConditionLabel"><string><copy src="parent" trait="user5"/><mul>90</mul></string>
+                      <zoom>80</zoom><brightness>0</brightness></text>
+                    <text name="ConditionLabelDiv"><string>/</string>
+                      <x><copy src="sibling(ConditionLabel)" trait="width"/></x>
+                      <zoom><copy src="sibling(ConditionLabel)" trait="zoom"/></zoom></text>
+                    <text name="ConditionLabelMax"><string>90</string>
+                      <x><copy src="sibling(ConditionLabelDiv)" trait="x"/><add src="sibling(ConditionLabelDiv)" trait="width"/></x>
+                      <zoom><copy src="sibling(ConditionLabel)" trait="zoom"/></zoom></text>
+                    <text name="CI_TitleText"><string>CND</string><zoom>80</zoom></text>
+                </rect>
+            </menu>"#);
+        let mut ui = Ui::new();
+        let menu = ui.load_menu(&source, "menu.xml").unwrap();
+        let mut measured = SizesWritten::new();
+        let size = |_: f64, s: &str, _: Option<f64>| (s.len() as f64 * 10.0, 20.0);
+        for (zoom, divider_left, max_left) in [(80.0, 16.0, 24.0), (50.0, 10.0, 15.0)] {
+            ui.set_float("InventoryMenu/ConditionInfo/ConditionLabel/zoom", zoom);
+            ui.update();
+            write_text_sizes(&mut ui, menu, &mut measured, &size);
+            ui.update();
+            let (pieces, _) = pieces(&ui, menu, &size, Select::Whole { kept: &[], strip: None }, true);
+            let check = |index: usize, text: &str, left: f64, factor: f32| {
+                let piece = &pieces[index];
+                assert!(matches!(&piece.look, Look::Text { string, scale, .. } if string == text && *scale == factor));
+                assert_eq!(piece.rect.left, left);
+                assert_eq!(piece.rect.width, f64::from(factor * text.len() as f32 * 10.0));
+            };
+            let factor = (zoom / 100.0) as f32;
+            check(0, "45", 0.0, factor);
+            check(1, "/", divider_left, factor);
+            check(2, "90", max_left, factor);
+            check(3, "CND", 0.0, 1.0);
+            assert_eq!(pieces[0].colour, [0.0, 0.0, 0.0, 1.0]);
+        }
     }
 
     #[test]

@@ -504,9 +504,10 @@ impl LoadReport {
     }
 }
 
-/// Temporary NVForever [design] compatibility exception while Depth Resolve is
-/// unavailable. Keep the HUD prefab's layout by skipping the exact override
-/// (menu-xml.md §11).
+/// [design] Without a model-projection consumer, keep the minimap on the HUD.
+///
+/// The exact override places the map at the source viewport used by the wrist
+/// projection (menu-xml.md §11).
 fn keep_modern_minimap_on_hud(ui: &mut Ui) {
     use fnv_ui::uio::Target;
 
@@ -527,14 +528,26 @@ fn keep_modern_minimap_on_hud(ui: &mut Ui) {
     }
 }
 
-pub fn load(game: &mut Game<'_>, mut files: Box<dyn Source + Send + Sync>, paths: impl IntoIterator<Item = String>) -> LoadReport {
+pub fn load(game: &mut Game<'_>, files: Box<dyn Source + Send + Sync>, paths: impl IntoIterator<Item = String>) -> LoadReport {
+    load_with_model_projection(game, files, paths, false)
+}
+
+/// Load menu XML with the renderer's ability to display a projected HUD subtree.
+pub fn load_with_model_projection(
+    game: &mut Game<'_>,
+    mut files: Box<dyn Source + Send + Sync>,
+    paths: impl IntoIterator<Item = String>,
+    model_projection: bool,
+) -> LoadReport {
     // [design] Retire the previous source before starting work for the rebuilt tree.
     drop(game.ui_files.take());
     let mut ui = Ui::new();
     let texts = game.ui_player_text();
     ui.set_player_text(texts.each_ref().map(String::as_str));
     ui.configure_uio(files.as_ref(), |name| game.data.load_order.iter().any(|p| p.eq_ignore_ascii_case(name)));
-    keep_modern_minimap_on_hud(&mut ui);
+    if !model_projection {
+        keep_modern_minimap_on_hud(&mut ui);
+    }
     if !ui.load_globals(files.as_ref()) {
         ui.warnings.push("menus\\globals.xml: not found".into());
     }

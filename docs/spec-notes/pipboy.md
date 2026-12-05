@@ -187,12 +187,12 @@ root's ECS `Visibility` synchronized with `Rig::shown`.
 - **Canvas** [documented: globals.xml `_pipboy_width` 1024, `_pipboy_height` 768]: the
   menu files lay out the Pip-Boy menus in 1024 × 768.
 - **Mapping** [observed]: the screen's texture coordinates run from 0 to about 0.75
-  (u −0.010 to 0.753, v 0.002 to 0.762) over a 4:3 shape. Fitted to the owner's ITEMS
-  screenshot, the canvas fills 0.8 of the texture each way (the menus were 1.07 times as
-  wide and 1.10 times as high as a fill of 0.75 gave): a 1024 × 768 canvas in the top
-  left of a 1280 × 960 image. So the screen shows the canvas to about 964 across and 731
-  down. NVForever draws the menus into such an image (interface lengths are its pixels)
-  and puts it on the screen as it is.
+  (u −0.010 to 0.753, v 0.002 to 0.762) over a 4:3 shape. The previous fit to the
+  owner's ITEMS screenshot filled 0.8 of the texture each way. The menus were 1.07
+  times as wide and 1.10 times as high as a fill of 0.75 gave. [design] NVForever
+  draws the same 1024 × 768 canvas in a 1280 × 960 image. The device now fits
+  that canvas within a 0.72 UV span at (0.04, 0.03), giving the frame room at
+  the curved edges. The on-device material, pointer and touch all use this fit.
 - **Colour** [observed: private job pipboy_special_device_base]: a filled bar in the
   original at noon in Goodsprings, level view, is about (177, 133, 47), dimmer than the
   playtest shots below, about (206, 163, 57) indoors and (201, 161, 54) at dusk. Whether the

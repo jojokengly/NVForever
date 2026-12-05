@@ -533,7 +533,7 @@ mod tests {
         // and icon at the templates' places, the icon and text in front.
         let text = by("justify_left_text");
         assert_eq!((text.rect.left, text.rect.top), (155.0, 60.0));
-        assert_eq!(text.look, Look::Text { string: "Bomb disarmed.".into(), font: 7, wrap: Some(330.0), alignment: super::super::layout::Alignment::Left });
+        assert_eq!(text.look, Look::Text { string: "Bomb disarmed.".into(), font: 7, wrap: Some(330.0), alignment: super::super::layout::Alignment::Left, scale: 1.0 });
         assert_eq!(by("message_bracket").rect, TileRect { left: 25.0, top: 35.0, width: 470.0, height: 192.0 });
         assert_eq!(by("message_icon").rect, TileRect { left: 25.0, top: 30.0, width: 160.0, height: 160.0 });
         let order: Vec<_> = drawn.iter().map(|p| ui.tile(p.tile).name.clone()).collect();

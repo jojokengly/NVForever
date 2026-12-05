@@ -234,6 +234,10 @@ pub(crate) fn reconcile(mut script: Option<ResMut<ScriptState>>) {
     rt.game.ui_extra.projections.reconcile(&rt.game.ui_tree);
 }
 
+/// The host can bind a projected UI render target to a model surface.
+#[derive(Resource)]
+pub struct ModelProjection;
+
 /// Paint every admitted `ProjectUITile` subtree into its off-screen `Camera2d` render target
 /// through `tiles::draw::paint` (reusing `runtime_images::mark` and `runtime_images::present`).
 #[allow(clippy::too_many_arguments)]

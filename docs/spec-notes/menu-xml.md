@@ -1582,13 +1582,14 @@ tile's visibility and move it off-screen for a rendering path that depends on
 `Depth Resolve`. The third-party XML interaction is unverified in the original game.
 
 [design] While `Depth Resolve` is absent from NVForever's `PLUGINS` registry, startup
-temporarily disables only an enabled UIO entry that matches all three identifiers:
+previously disabled only an enabled UIO entry that matches all three identifiers:
 `stentorious\realtimepipboymap\modernminimap.xml` as the include,
 `menus\prefabs\stentorious\modernminimap\main.xml` as a prefab target, and
 `modernminimap` as the tile. The HUD prefab retains its layout and other injections
-still apply. This temporary compatibility exception is NVForever behavior, separate
-from original-game behavior. No mod DLL or source code was consulted. The loader
-tests use synthetic XML and trait values.
+still apply in hosts without model projection. [design] A host that binds ProjectUITile
+textures admits the override so the wrist renderer samples the map at the viewport
+specified by the script. The loader tests use synthetic XML and trait values.
+No mod DLL or source code was consulted.
 
 [hypothesis] The plugin's camera is orthographic with north up. This has not been observed
 in the original game. Open: the plugin's exact look (classic mode's shading, interiors

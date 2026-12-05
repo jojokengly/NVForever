@@ -7,13 +7,8 @@ use fnv_ui::{MemSource, Value};
 
 const HUD: &str = r"menus\main\hud_main_menu.xml";
 
-#[test]
-fn skips_only_the_realtime_pip_boy_map_override_without_depth_resolve() {
-    assert_eq!(fnv_script::vm::plugin_version("Depth Resolve"), None);
-
-    let f = fixture();
-    let mut game = Game::new(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), GameConfig::default());
-    let files = MemSource::default()
+fn minimap_files() -> MemSource {
+    MemSource::default()
         .with(HUD, r#"<menu name="HUDMainMenu"><include src="Stentorious\ModernMinimap\Main.xml"/></menu>"#)
         .with(
             r"menus\prefabs\stentorious\modernminimap\main.xml",
@@ -27,9 +22,15 @@ fn skips_only_the_realtime_pip_boy_map_override_without_depth_resolve() {
 true
 Other.xml::@Prefabs\Stentorious\ModernMinimap\Main.xml::ModernMinimap
 true",
-        );
+        )
+}
 
-    ui_loading::load(&mut game, Box::new(files), [HUD.into()]);
+#[test]
+fn skips_only_the_realtime_pip_boy_map_override_without_depth_resolve() {
+    assert_eq!(fnv_script::vm::plugin_version("Depth Resolve"), None);
+    let f = fixture();
+    let mut game = Game::new(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), GameConfig::default());
+    ui_loading::load(&mut game, Box::new(minimap_files()), [HUD.into()]);
 
     let ui = &game.ui_tree;
     let [realtime, other] = ui.uio.decisions.as_slice() else {
@@ -42,6 +43,18 @@ true",
     assert_eq!(other.applied, 1);
     assert_eq!(ui.get_float("HUDMainMenu/ModernMinimap/x"), Some(100.0));
     assert_eq!(ui.get_float("HUDMainMenu/ModernMinimap/visible"), Some(1.0));
+    assert_eq!(ui.get_float("HUDMainMenu/ModernMinimap/y"), Some(20.0));
+}
+
+#[test]
+fn the_model_consumer_admits_the_wrist_projection_prefab_without_a_plugin_version() {
+    assert_eq!(fnv_script::vm::plugin_version("Depth Resolve"), None);
+    let f = fixture();
+    let mut game = Game::new(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), GameConfig::default());
+    ui_loading::load_with_model_projection(&mut game, Box::new(minimap_files()), [HUD.into()], true);
+    let ui = &game.ui_tree;
+    assert_eq!(ui.uio.decisions[0].applied, 1);
+    assert_eq!(ui.get_float("HUDMainMenu/ModernMinimap/x"), Some(-15000.0));
     assert_eq!(ui.get_float("HUDMainMenu/ModernMinimap/y"), Some(20.0));
 }
 
