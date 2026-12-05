@@ -883,6 +883,29 @@ nvforever's `NVF_SKIN_SSS` or `NVF_HAIR` defs, the facing test is the geometric 
 to 30 degrees past the terminator (`@elif`), since the skin's and the hair's light wraps
 past it.
 
+Another change (Bend Studio wave-parallel screen-space shadows for the outdoor sun), each
+part marked `NVForever Bend screen-space shadows`, for nvforever's `bend_shadows.rs`, built
+the same way as ambient occlusion's:
+
+- `src/render/mesh_view_bindings.rs`: the render-world view component `NvfBendShadowsBindings`
+  (an unfilterable float 2D shadow-mask texture read with `textureLoad`), the layout key
+  bit `MeshPipelineViewLayoutKey::NVF_BEND_SHADOWS` (22) and binding 53 of the mesh view
+  bind group, present only for a view with it.
+- `src/render/mesh.rs`: `MeshPipelineKey::NVF_BEND_SHADOWS` (bit 32, after skin colour's 31,
+  so the last flag; the packed fields above it move up by one more and end at bit 53, still
+  below the base mesh key's bits from 58, which the file's `const_assert_eq!` checks), set by
+  `check_views_need_specialization` from the same component, and the shader def of the same
+  name, pushed only for a pipeline that writes depth (explicitly opted out for refracting
+  surfaces and opted in for landscape layers and NIF surface decals in `nif_material.rs`).
+- `src/decal/forward.rs`: `ForwardDecalMaterialExt::specialize` pushes `NVF_BEND_SHADOWS` to
+  vertex and fragment shader defs (when not already present and not `PREPASS_PIPELINE`)
+  whenever `key.mesh_key` has `MeshPipelineKey::NVF_BEND_SHADOWS`, since forward decals
+  project onto the prepass depth surface without writing depth.
+
+The shader that reads the binding is nvforever's (`bend_shadows_lighting.wesl`, patched into
+`apply_pbr_lighting` at run time by `bend_shadows/hook.rs`). Bevy inserts no such component;
+without it the layouts and shader defs are upstream's, and a meshlet view must not get it.
+
 Graphics pass 2026-11-23, four more changes:
 
 - `src/cluster/gpu.rs`, `src/cluster/mod.rs`: bevy#25869 (GPU clustering keeps each view's
