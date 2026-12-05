@@ -825,6 +825,7 @@ mod tests {
             tex: None,
             turn: None,
             crop: None,
+            head: false,
         }
     }
 

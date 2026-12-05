@@ -8,7 +8,10 @@
 //!   and clicks (`super::take_input`); Yes is a [`FastTravelGo`].
 //! - [`go`] puts the Pip-Boy away and keeps the trip; once the game runs again
 //!   ([`depart`]) the trip goes out as a door's does (`crate::loading::TravelRequest`),
-//!   the clock moves on by the travel time ([`travel_hours`]) and the player's teammates
+//!   the clock moves on by the travel time ([`travel_hours`], the straight distance to the spot;
+//!   a trip into an interior or another worldspace has no distance and moves it by none [design];
+//!   none in a co-op game, [`trip_hours`], and so none for a trip to a player either)
+//!   and the player's teammates
 //!   come along (`fnv_game::Game::bring_teammates`).
 
 use super::{read, DataState};
@@ -39,6 +42,12 @@ pub struct FastTravelGo(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal {
     Undiscovered,
+    /// A co-op player's head on the map: that player is down or has lost its connection,
+    /// so there is nobody to travel to.
+    PlayerAway,
+    /// A co-op player's head: that player is in a fight or somewhere fast travel to them is
+    /// turned off (`nvf_coop::net::more_flag`).
+    PlayerBusy,
     Script,
     Place,
     InAir,
@@ -52,13 +61,15 @@ pub enum Refusal {
 }
 
 impl Refusal {
-    pub const ALL: [Refusal; 9] = [Refusal::Undiscovered, Refusal::Script, Refusal::Place, Refusal::InAir, Refusal::Combat, Refusal::HostilesNear, Refusal::Encumbered, Refusal::CrippledLeg, Refusal::NoBottle];
+    pub const ALL: [Refusal; 11] = [Refusal::Undiscovered, Refusal::PlayerAway, Refusal::PlayerBusy, Refusal::Script, Refusal::Place, Refusal::InAir, Refusal::Combat, Refusal::HostilesNear, Refusal::Encumbered, Refusal::CrippledLeg, Refusal::NoBottle];
 
     /// The game setting holding the refusal's text [documented: GECK wiki, game settings
     /// list].
     pub fn setting(self) -> &'static str {
         match self {
             Refusal::Undiscovered => "sNoFastTravelUndiscovered",
+            // No game setting holds this: NVForever's words only.
+            Refusal::PlayerAway | Refusal::PlayerBusy => "",
             Refusal::Script => "sNoFastTravelScriptBlock",
             Refusal::Place => "sNoFastTravelCell",
             Refusal::InAir => "sNoFastTravelInAir",
@@ -75,6 +86,8 @@ impl Refusal {
     fn own_text(self) -> &'static str {
         match self {
             Refusal::Undiscovered => "That place has not been found yet.",
+            Refusal::PlayerAway => "That player cannot be reached right now.",
+            Refusal::PlayerBusy => "That player is busy: try again in a moment.",
             Refusal::Script => "Fast travel is currently unavailable from this location.",
             Refusal::Place => "Fast travel cannot start from here.",
             Refusal::InAir => "Fast travel needs ground under your feet.",
@@ -93,6 +106,9 @@ pub struct Checks {
     /// The marker is a travel target (found, its Can Travel To flag, ShowMap's or
     /// ShowAllMapMarkers' canTravel).
     pub target: bool,
+    /// A co-op player's head: that player is down or out of touch.
+    pub player_away: bool,
+    pub player_busy: bool,
     /// EnableFastTravel 0 holds.
     pub script_block: bool,
     /// The place forbids it: an interior, or a worldspace flagged against it
@@ -122,6 +138,8 @@ pub fn tweak_checks(c: &mut Checks, t: &crate::tweaks::TweakSettings) {
 pub fn refusal(c: &Checks) -> Option<Refusal> {
     let applies = |r: Refusal| match r {
         Refusal::Undiscovered => !c.target,
+        Refusal::PlayerAway => c.player_away,
+        Refusal::PlayerBusy => c.player_busy,
         Refusal::Script => c.script_block,
         Refusal::Place => c.place,
         Refusal::InAir => c.in_air,
@@ -164,6 +182,18 @@ pub fn travel_hours(distance: f32, walk: f32, time_scale: f64) -> f64 {
         return 0.0;
     }
     distance as f64 / walk as f64 * time_scale / 3600.0
+}
+
+/// The game hours a fast travel takes on the clock: [`travel_hours`], but none when the
+/// player's tweak says so, and none in a co-op game (host or guest) [design: one shared
+/// clock for every player, so one player's trip never moves the others' day on; waits and
+/// sleep still do].
+pub fn trip_hours(no_travel_time: bool, co_op: bool, distance: f32, walk: f32, time_scale: f64) -> f64 {
+    if no_travel_time || co_op {
+        0.0
+    } else {
+        travel_hours(distance, walk, time_scale)
+    }
 }
 
 /// The game's TimeScale when the plugins lack the global [documented: GECK wiki
@@ -253,6 +283,7 @@ fn travel_target(st: &DataState, script: Option<&ScriptState>, m: &read::Marker)
 type Around<'w> = (Res<'w, PhysState>, Res<'w, Location>, Res<'w, HitVolumes>, Option<Res<'w, MusicCues>>, Res<'w, PlayWorld>);
 
 /// Answer the asks: put up the question, or the refusal.
+#[allow(clippy::too_many_arguments)]
 pub fn answer(
     mut asks: MessageReader<FastTravelAsk>,
     state: Option<ResMut<DataState>>,
@@ -261,6 +292,7 @@ pub fn answer(
     (phys, location, actors, cues, world): Around,
     tweaks: Option<Res<crate::tweaks::TweakSettings>>,
     limbs: Option<Res<crate::combat::PlayerLimbs>>,
+    mates: Option<Res<crate::coop_mates::SocialMates>>,
 ) {
     let Some(&FastTravelAsk(marker)) = asks.read().last() else { return };
     let Some(mut st) = state else { return };
@@ -269,9 +301,18 @@ pub fn answer(
     if st.markers.is_none() {
         st.markers = Some(read::markers(world.lo, world.schema, sim.refs));
     }
-    let Some(m) = st.markers.iter().flatten().find(|m| m.form == marker).cloned() else {
-        warn!("fast travel: {} is not a named map marker", FormId(marker));
-        return;
+    // A co-op player's head on the map (`crate::coop_mates`): the question is about them.
+    let mate = mates.as_deref().and_then(|m| m.mates.iter().find(|x| x.reference == marker)).cloned();
+    let (name, target, player_away, player_busy) = match &mate {
+        Some(x) => (x.name.clone(), true, x.lost || x.down || x.loading, x.combat || x.no_travel),
+        None => {
+            let Some(m) = st.markers.iter().flatten().find(|m| m.form == marker).cloned() else {
+                warn!("fast travel: {} is not a named map marker", FormId(marker));
+                return;
+            };
+            let target = travel_target(&st, script.as_deref(), &m);
+            (m.name, target, false, false)
+        }
     };
     let indoors = location.interior.is_some();
     let player = phys.player.as_ref();
@@ -306,7 +347,9 @@ pub fn answer(
     let encumbered = over && !long_haul;
     let tw = tweaks.as_deref().cloned().unwrap_or_default();
     let mut checks = Checks {
-        target: travel_target(&st, script.as_deref(), &m),
+        target,
+        player_away,
+        player_busy,
         script_block,
         place,
         // In water the player is not falling [hypothesis].
@@ -330,11 +373,11 @@ pub fn answer(
                 (Refusal::HostilesNear, Some(n)) => format!("{n} is hostile and within {distance:.0} units"),
                 _ => format!("{r:?}"),
             };
-            info!("fast travel: to {} ({}) refused ({why}); the box says {text:?}", m.name, FormId(marker));
+            info!("fast travel: to {name} ({}) refused ({why}); the box says {text:?}", FormId(marker));
             Popup::refused(text)
         }
         None => {
-            let text = question(&setting_str(&sim, "sTravelQuestion").unwrap_or_else(|| OWN_QUESTION.to_string()), &m.name);
+            let text = question(&setting_str(&sim, "sTravelQuestion").unwrap_or_else(|| OWN_QUESTION.to_string()), &name);
             info!("fast travel: asks {text:?} ({})", FormId(marker));
             Popup::travel(marker, text)
         }
@@ -342,6 +385,15 @@ pub fn answer(
 }
 
 /// A trip waiting for the Pip-Boy to go away.
+/// Where a trip to a co-op player lands: beside it, this far to its right (game units).
+pub const BESIDE: f32 = 64.0;
+
+/// The spot [`BESIDE`] units to the right of a player standing at `feet` facing `yaw`
+/// (radians, clockwise from north, as the game's rotation z).
+pub fn landing_beside(feet: [f32; 3], yaw: f32) -> [f32; 3] {
+    [feet[0] + yaw.cos() * BESIDE, feet[1] - yaw.sin() * BESIDE, feet[2]]
+}
+
 #[derive(Resource, Default)]
 pub struct Pending(Option<Trip>);
 
@@ -372,9 +424,41 @@ pub fn go(
     location: Res<Location>,
     mut pending: ResMut<Pending>,
     mut menu: MessageWriter<MenuInput>,
-    tweaks: Option<Res<crate::tweaks::TweakSettings>>,
+    (tweaks, coop): (Option<Res<crate::tweaks::TweakSettings>>, Option<Res<crate::coop_progress::CoopProgress>>),
+    mates: Option<Res<crate::coop_mates::SocialMates>>,
 ) {
     let Some(&FastTravelGo(marker)) = goes.read().last() else { return };
+    // A co-op player's head: the trip ends beside that player, where it stands now.
+    if let Some(x) = mates.as_deref().and_then(|m| m.mates.iter().find(|x| x.reference == marker)) {
+        let feet = landing_beside(x.feet, x.yaw);
+        let world = x.interior.is_none().then_some(x.world);
+        let cell = x.interior.or_else(|| sim.refs.world_cell_at(FormId(x.world), feet).map(|c| c.0));
+        // The walk is counted only within one worldspace outdoors: coordinates of another place are
+        // another frame.
+        let same_world = location.interior.is_none() && x.interior.is_none() && x.world == location.world;
+        // Gone, down or loading since the question was asked: no trip to where it was.
+        if x.lost || x.down || x.loading {
+            info!("fast travel: {} cannot be reached now: no trip", x.name);
+            return;
+        }
+        // In a fight, or travel to it turned off, since the question was asked.
+        if x.combat || x.no_travel {
+            info!("fast travel: {} is busy now: no trip", x.name);
+            return;
+        }
+        // Into an interior or another worldspace there is no distance to walk [design].
+        let from = if same_world { phys.player.as_ref().map(|c| c.feet) } else { None };
+        let distance = from.map_or(0.0, |f| (feet[0] - f[0]).hypot(feet[1] - f[1]));
+        let scale = sim.world.time_scale().unwrap_or(OWN_TIME_SCALE);
+        // A trip to a player is a co-op trip: no time passes, as for any co-op fast travel (`trip_hours`).
+        let co_op = coop.as_ref().is_some_and(|c| c.role != crate::coop_progress::Role::Solo);
+        let hours = trip_hours(tweaks.as_ref().is_some_and(|t| t.no_travel_time), co_op, distance, crate::player::MoveSpeeds::OBSERVED.walk, scale);
+        info!("fast travel: to player {} ({}): arrive beside it at {feet:?} ({}), {distance:.0} units away, {hours:.2} hours on the clock", x.name, FormId(marker), x.interior.map_or("outdoors", |_| "into its interior"));
+        let travel = Travel { world, interior: x.interior, feet, heading_deg: x.yaw.to_degrees().rem_euclid(360.0), pitch_deg: None };
+        pending.0 = Some(Trip { travel, distance, to: marker, cell, rot: [0.0, 0.0, x.yaw], hours });
+        menu.write(MenuInput(Command::Close));
+        return;
+    }
     let Some(m) = state.as_ref().and_then(|st| st.markers.iter().flatten().find(|m| m.form == marker).cloned()) else { return };
     let placed = sim.refs.refs.get(&FormId(marker));
     // The marker's linked reference is where the player arrives [documented: GECK wiki
@@ -396,7 +480,9 @@ pub fn go(
     let distance = from.map_or(0.0, |f| (dest.pos[0] - f[0]).hypot(dest.pos[1] - f[1]));
     let scale = sim.world.time_scale().unwrap_or(OWN_TIME_SCALE);
     // The player's tweak: no time passes on the trip (and so no needs) [design: docs/design/tweaks.md].
-    let hours = if tweaks.as_ref().is_some_and(|t| t.no_travel_time) { 0.0 } else { travel_hours(distance, crate::player::MoveSpeeds::OBSERVED.walk, scale) };
+    // In a co-op game no time passes either: the clock is every player's (host or guest).
+    let co_op = coop.as_ref().is_some_and(|c| c.role != crate::coop_progress::Role::Solo);
+    let hours = trip_hours(tweaks.as_ref().is_some_and(|t| t.no_travel_time), co_op, distance, crate::player::MoveSpeeds::OBSERVED.walk, scale);
     let travel = Travel { world, interior, feet: dest.pos, heading_deg: crate::activate::outcome::heading_deg(dest.rot), pitch_deg: None };
     info!(
         "fast travel: to {} ({}): arrive at {} {:?}, {:.0} units away, {hours:.2} hours on the clock",
@@ -490,6 +576,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_trip_to_a_player_lands_to_its_right() {
+        // Facing north (+Y): right is +X.
+        let a = landing_beside([100.0, 200.0, 5.0], 0.0);
+        assert!((a[0] - 164.0).abs() < 1e-3 && (a[1] - 200.0).abs() < 1e-3 && a[2] == 5.0);
+        // Facing east (+X, yaw 90 degrees): right is -Y.
+        let b = landing_beside([0.0, 0.0, 0.0], std::f32::consts::FRAC_PI_2);
+        assert!(b[0].abs() < 1e-3 && (b[1] + 64.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_player_out_of_touch_refuses_the_trip_with_its_own_words() {
+        let c = Checks { target: true, player_away: true, ..Checks::default() };
+        assert_eq!(refusal(&c), Some(Refusal::PlayerAway));
+        assert_eq!(Refusal::PlayerAway.setting(), "");
+        let c = Checks { target: true, player_busy: true, ..Checks::default() };
+        assert_eq!(refusal(&c), Some(Refusal::PlayerBusy), "in a fight, or travel to it is off");
+        let c = Checks { target: true, ..Checks::default() };
+        assert_eq!(refusal(&c), None);
+    }
+
+    #[test]
     fn the_tweaks_drop_or_add_refusals() {
         let all = Checks { target: true, in_air: true, combat: true, hostiles_near: true, encumbered: true, ..Checks::default() };
         let mut c = all;
@@ -514,7 +621,7 @@ mod tests {
         let open = Checks { target: true, ..Checks::default() };
         assert_eq!(refusal(&open), None);
         assert_eq!(refusal(&Checks::default()), Some(Refusal::Undiscovered));
-        let all = Checks { target: true, script_block: true, place: true, in_air: true, combat: true, hostiles_near: true, encumbered: true, crippled_leg: true, no_bottle: true };
+        let all = Checks { target: true, script_block: true, place: true, in_air: true, combat: true, hostiles_near: true, encumbered: true, crippled_leg: true, no_bottle: true, player_away: false, player_busy: false };
         assert_eq!(refusal(&all), Some(Refusal::Script));
         assert_eq!(refusal(&Checks { script_block: false, place: false, ..all }), Some(Refusal::InAir));
         assert_eq!(refusal(&Checks { target: true, hostiles_near: true, ..Checks::default() }), Some(Refusal::HostilesNear));
@@ -533,6 +640,15 @@ mod tests {
         assert!((travel_hours(86.8 * 3600.0, 86.8, 1.0) - 1.0).abs() < 1e-5);
         assert!((travel_hours(86.8 * 120.0, 86.8, 30.0) - 1.0).abs() < 1e-5);
         assert_eq!(travel_hours(1000.0, 86.8, 30.0), 0.0);
+    }
+
+    #[test]
+    fn a_trip_to_a_player_moves_no_clock() {
+        // The same far trip: co-op (host or guest) passes none, single player as walked.
+        let far = 86.8 * 3600.0;
+        assert_eq!(trip_hours(false, true, far, 86.8, 1.0), 0.0);
+        assert_eq!(trip_hours(true, false, far, 86.8, 1.0), 0.0);
+        assert!((trip_hours(false, false, far, 86.8, 1.0) - 1.0).abs() < 1e-5);
     }
 
     #[test]
