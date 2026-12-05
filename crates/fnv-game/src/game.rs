@@ -2053,6 +2053,7 @@ pub struct Game<'a> {
     pub scene: crate::nif_blocks::SceneMirror,
     /// The xNVSE "other" functions' and the control locks' session state.
     pub other: crate::nvse_other::OtherState,
+    pub(crate) repair_entry_events: std::sync::Mutex<Vec<(FormId, FormId)>>,
     /// Scripts' edits to topics and lines for the session (`crate::dialogue_edits`).
     pub dialogue_edits: crate::dialogue_edits::DialogueEdits,
     /// The 1111 NVSE plugin's condition lists, weapon stat vectors and damage event
@@ -3575,6 +3576,7 @@ impl<'a> Game<'a> {
             queued_box_callbacks: BTreeMap::new(),
             answered_box_callbacks: Vec::new(),
             other: Default::default(),
+            repair_entry_events: Default::default(),
             dialogue_edits: Default::default(),
             one111: Default::default(),
             ini: Default::default(),
@@ -5605,6 +5607,11 @@ impl<'a> Game<'a> {
         }
     }
 
+    /// Entry point handlers may query the same perk-derived value again.
+    pub(crate) fn itr_entry_point_listening(&self) -> bool {
+        self.handled("itr:onentrypoint") && !self.event_names.iter().any(|event| event.eq_ignore_ascii_case("ITR:OnEntryPoint"))
+    }
+
     /// Run every handler registered for `event` whose filters match, highest priority
     /// first, ties in registration order [documented: SetEventHandler; Event Handler
     /// Priority System]. A handler may take fewer parameters than the event sends
@@ -6070,6 +6077,12 @@ impl<'a> Game<'a> {
         self.run_box_callback();
         self.track_velocity();
         self.run_due_snippets();
+        let repairs = std::mem::take(self.repair_entry_events.get_mut().expect("repair entry event lock"));
+        if !repairs.is_empty() && self.itr_entry_point_listening() {
+            for (perk, item) in repairs {
+                self.itr_entry_point(FormId::PLAYER_REF, crate::perks::HAS_JURY_RIGGING, perk, Some(item));
+            }
+        }
         self.itr_tick();
         let (dt, frame) = (self.cfg.frame_seconds, self.frame);
         self.gaps.sounds.tick(dt, frame);
