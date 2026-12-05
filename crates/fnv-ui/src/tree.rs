@@ -549,10 +549,14 @@ impl PreparedTileNode {
 fn decode_xml_trait(
     e: &Element, string: &dyn Fn(&str, bool) -> Option<String>, warn: &mut dyn FnMut(String),
 ) -> (Value, Option<Vec<Op>>) {
+    let string_trait = e.is("string");
     if expr::has_ops(e) {
-        (Value::default(), Some(expr::ops_of_with(&e.children, string, warn)))
+        (Value::default(), Some(expr::ops_of_with(&e.children, string, warn, string_trait)))
     } else {
-        (expr::literal_with(&e.children, string), None)
+        match expr::literal_arg(&e.children, string, string_trait) {
+            Arg::Const(value) => (value, None),
+            arg => (Value::default(), Some(vec![Op { kind: OpKind::Copy, arg }])),
+        }
     }
 }
 
@@ -2251,6 +2255,16 @@ impl Ui {
         self.set_at(tile, k, v);
     }
 
+    /// Publish the player character strings used by XML text expressions.
+    pub fn set_player_text(&mut self, texts: [&str; expr::PLAYER_TEXT_CODES.len()]) {
+        let Some(strings) = self.strings else { return };
+        for (name, text) in expr::PLAYER_TEXT_CODES.into_iter().zip(texts) {
+            if !matches!(self.tile(strings).get(name), Some(Value::Str(old)) if old == text) {
+                self.set_trait_str(strings, name, text);
+            }
+        }
+    }
+
     /// Sets a tile's string trait without allocating a new `String` when the trait
     /// already holds the exact same text [design].
     #[track_caller]
@@ -3261,7 +3275,11 @@ impl Ui {
             None => {
                 let tile = self.tile(t);
                 Self::record_dep(&mut struct_deps, StructDep::MissingTrait { tile: t, seen_traits: tile.trait_list_rev });
-                Value::default()
+                if *src == Src::Strings && name.starts_with('&') && expr::PLAYER_TEXT_CODES.contains(&name) {
+                    Value::Str(name.into())
+                } else {
+                    Value::default()
+                }
             }
         }
     }
@@ -3445,6 +3463,11 @@ fn apply(kind: OpKind, acc: Value, a: Value, me: TileId, k: usize) -> Value {
     let num = Value::Num;
     match kind {
         OpKind::Copy | OpKind::Ref => a,
+        OpKind::AppendText => {
+            let mut text = acc.text();
+            text.push_str(&a.text());
+            Value::Str(text)
+        }
         OpKind::Add => num(x + y),
         OpKind::Sub => num(x - y),
         OpKind::Mul => num(x * y),
