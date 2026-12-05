@@ -15,37 +15,6 @@ use fnv_script::vm::Value;
 use fnv_sim::settings::Setting;
 use fnv_sim::FormId;
 
-/// Split a command's first word from an optional calling-reference prefix.
-fn itr_console_head(head: &str, reference_prefix: bool) -> (Option<&str>, &str) {
-    match head.rsplit_once('.') {
-        Some((reference, command)) if reference_prefix && !reference.is_empty() && !command.is_empty() && head.parse::<f64>().is_err() => (Some(reference), command),
-        _ => (None, head),
-    }
-}
-
-/// Dispatch the submitted line before its command runs. Engine-only console words
-/// can contain a dot without a calling-reference prefix.
-pub fn itr_console_command(game: &mut Game, line: &str, selected: Option<FormId>, reference_prefix: bool) {
-    use fnv_script::vm::XVal;
-    if !game.handled("itr:onconsolecommand") {
-        return;
-    }
-    let Some(head) = line.split_whitespace().next() else { return };
-    let (prefix, command) = itr_console_head(head, reference_prefix);
-    let caller = match prefix {
-        Some(name) if game.has_console_local(name) => game.console_local_ref(name),
-        Some(name) => form(game, name).ok(),
-        None => selected,
-    };
-    game.dispatch_event("ITR:OnConsoleCommand", vec![
-        XVal::Str(command.to_ascii_lowercase()), XVal::Str(line.to_string()), XVal::Ref(caller.map_or(0, |r| r.0)),
-    ], None);
-}
-
-#[cfg(test)]
-#[path = "console/itr_command_tests.rs"]
-mod itr_command_tests;
-
 /// What a console command runs with.
 #[derive(Debug, Clone, Default)]
 pub struct ConsoleCtx {
@@ -800,15 +769,13 @@ pub fn show_variable(g: &mut Game, _ctx: &ConsoleCtx, a: &[String]) -> Result<Ve
 }
 
 /// `PersistentRefCount` (`prc`): how many persistent references there are [documented:
-/// the catalogue's summary]. Count persistent placed references, the player when
-/// persistent, and live persistent references created during play [design, #3705].
+/// the catalogue's summary]: placed references flagged persistent or stored in a cell's
+/// persistent group, and the player, those removed for good left out; references made
+/// while playing (PlaceAtMe) are not persistent [hypothesis].
 pub fn persistent_ref_count(g: &mut Game, _ctx: &ConsoleCtx, _a: &[String]) -> Result<Vec<String>, String> {
-    let counts = |r| g.persistent(r) && !g.extra.get(&r).is_some_and(|e| e.marked_for_delete);
-    let placed = g.world.placed.refs.keys().copied()
-        .filter(|&r| r != FormId::PLAYER_REF && counts(r)).count();
-    let created = g.world.created().filter(|(r, state)| !state.deleted() && counts(*r)).count();
-    let player = usize::from(counts(FormId::PLAYER_REF));
-    Ok(vec![format!("Persistent references: {}", placed + created + player)])
+    let placed = g.world.placed;
+    let n = placed.refs.keys().filter(|&&r| g.persistent(r) && !g.extra.get(&r).is_some_and(|e| e.marked_for_delete)).count();
+    Ok(vec![format!("Persistent references: {}", n + 1)])
 }
 
 /// `TestRaceSexTerimnal` (the catalogue's spelling): the race menu, as ShowRaceMenu
@@ -964,7 +931,13 @@ pub fn call_words(g: &mut Game, on: Option<FormId>, func: &str, args: &[String],
         values.push(v);
     }
     let ctx = crate::functions::Ctx { unit: unit.into(), opcode, on, self_ref: on, action_ref: None, quest: None, inst: None, in_condition: false };
-    let value = g.dispatch_function(&ctx, &values, None).map_err(|error| format!("{fname}: {error}"))?;
+    let from = g.events.len();
+    let value = g.call_function(&ctx, &values);
+    if let Some(crate::trace::EventKind::CallFailed { error, .. }) =
+        g.events[from..].iter().map(|e| &e.kind).find(|k| matches!(k, crate::trace::EventKind::CallFailed { .. }))
+    {
+        return Err(format!("{fname}: {error}"));
+    }
     let stub = match crate::functions::lookup(opcode).or_else(|| crate::functions::lookup_console(&fname)) {
         Some(crate::functions::Kind::Stub(why)) => Some(*why),
         _ => None,
@@ -1127,7 +1100,12 @@ mod tests {
         let (console, other) = unhandled_unused(&j);
         eprintln!("unhandled console functions: {console:?}
 unhandled other vanilla functions: {other:?}");
-        assert_eq!((console.len(), other.len()), (33, 74), "docs/design/console.md, What the console does not handle, sorts them");
+        // #5258 lands as two independent registrations. Account for either or both.
+        let implemented = ["GetWindSpeed", "GetIsPlayableRace"]
+            .into_iter()
+            .filter(|name| super::super::lookup_name(name).is_some())
+            .count();
+        assert_eq!((console.len(), other.len()), (33, 75 - implemented), "docs/design/console.md, What the console does not handle, sorts them");
         // `killall` reaches KillAllActors by its alias.
         assert_eq!(lookup_word(&t, "killall").map(|r| r.0).as_deref(), Some("KillAllActors"));
         assert_eq!(lookup_word(&t, "cam").map(|r| r.0).as_deref(), Some("CloseAllMenus"));
