@@ -4992,6 +4992,7 @@ The display-value lighting sum (world.md §8) is replaced by linear lighting:
 | `MACRO_FALLOFF_START`, `MACRO_THIN_RISE`, `MACRO_THIN_DECAY` | 0.35, 0.22, 0.55 | [design] |
 | the macro horizon's bias | §3.1's view-ray `DEPTH_BIAS` (0.15 % of the distance), at most 5 % of `MACRO_RADIUS` | [design] since #5168, in place of `MACRO_HORIZON_BIAS` (a cosine bias of 0.04) |
 | `MACRO_FADE_START`, `MACRO_FADE_END` | 3,200, 6,500 units | [design] |
+| the macro horizon's reach on screen | at most 1.6 × §3.1's `MAX_SCREEN_RADIUS` × the picture's height (128 pixels at 1080 lines); under 4 pixels the sky visibility is 1 | [design] since #5373: before it the cap missed the height (0.12 pixels), so the channel was always 1 and darkened nothing |
 | `CONTACT_STEPS`, `CONTACT_LENGTH`, `CONTACT_FADE_START`, `CONTACT_FADE_END` | 12, 24 units (at most 24 px on screen), 160, 380 units | [design] |
 | sky visibility indoors (ssao.rs) | 0.25 | [design] |
 

@@ -834,7 +834,11 @@ fn macro_sky_visibility(
     if fade <= 0.0 {
         return 1.0;
     }
-    let max_px_span = ao.proj.z * 1.6;
+    // `ao.proj.z` is a share of the picture's height (ssao.rs `MAX_SCREEN_RADIUS`), so the cap
+    // is in pixels only times the height, as the main estimate's is (`occlusion`): 1.6 times its largest
+    // radius (128 pixels at 1080 lines). Without the height it was 0.12 pixels and the
+    // function always returned 1 (#5373).
+    let max_px_span = ao.proj.z * size.y * 1.6;
     let on_screen = min(MACRO_RADIUS * ao.proj.y * 0.5 * size.y / dist, max_px_span);
     if on_screen < 4.0 {
         return 1.0;
