@@ -138,6 +138,7 @@ mod perk_combat;
 mod itr_entry_point;
 mod itr_limb_gone;
 mod perk_talk;
+mod player_combat_target;
 mod pp;
 mod projectile_trait_overrides;
 mod quest_marker_data;
