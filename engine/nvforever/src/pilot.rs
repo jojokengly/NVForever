@@ -608,6 +608,8 @@ struct Walk {
     target: Option<FormId>,
     radius: f32,
     follower: Option<Follower>,
+    /// Live SayInfo destination already retried after an out-of-radius arrival.
+    arrival_retry: Option<Place>,
     /// Since when the door at the end of the leg, or the one in the way, is waited for.
     door_since: Option<f64>,
     opening_door: Option<OpeningDoorWait>,
@@ -726,6 +728,14 @@ enum Phase {
     /// coming out to take the player to Pearl), or come near enough to walk to. Until
     /// `until`; `why` is what the walk said.
     Await { target: FormId, until: f64, why: String, tries: u8 },
+    /// A completed approach to a SayInfo speaker, waiting for fresh movement or speech.
+    SayInfoWait {
+        speaker: FormId,
+        observed: Place,
+        from: Place,
+        probe: Option<(f64, u8)>,
+        why: Option<String>,
+    },
     /// A `hit` step the player makes: walks within range of the object, aims and fires the
     /// step's weapon until a shot runs its hit script.
     Shoot(Shoot, Walk),
@@ -870,6 +880,7 @@ struct Pilot {
     pkg_was_in: Option<Space>,
     scene_left: Option<Space>,
     still: (f64, [f32; 3]),
+    say_info_retried: bool,
     /// An attacker being fought before the step goes on, since when, and when the
     /// attackers are looked for next.
     defend: Option<(Fight, Walk)>,
@@ -984,6 +995,7 @@ impl Pilot {
             pkg_was_in: None,
             scene_left: None,
             still: (0.0, [0.0; 3]),
+            say_info_retried: false,
             defend: None,
             defend_from: 0.0,
             threat_check: 0.0,
@@ -1796,10 +1808,19 @@ fn restart_in_place_door_attempt(w: &mut Walk, now: f64) {
 
 /// One frame of a walk.
 fn walk(p: &mut Pilot, w: &mut Walk, h: &mut Hands) -> Walked {
-    walk_with_foe(p, w, h, None)
+    walk_impl(p, w, h, None, None)
 }
 
 fn walk_with_foe(p: &mut Pilot, w: &mut Walk, h: &mut Hands, foe: Option<FormId>) -> Walked {
+    walk_impl(p, w, h, foe, None)
+}
+
+/// An explicit arrival place uses three-dimensional distance to the live target.
+fn walk_with_arrival(p: &mut Pilot, w: &mut Walk, h: &mut Hands, arrival: Option<Place>) -> Walked {
+    walk_impl(p, w, h, None, arrival)
+}
+
+fn walk_impl(p: &mut Pilot, w: &mut Walk, h: &mut Hands, foe: Option<FormId>, arrival: Option<Place>) -> Walked {
     let feet = h.feet();
     let here = h.here();
     let hostile_target = w.target.filter(|&target| h.game(|g| scene_foe(g, target)) == Some(true));
@@ -1995,7 +2016,11 @@ fn walk_with_foe(p: &mut Pilot, w: &mut Walk, h: &mut Hands, foe: Option<FormId>
             w.follower = None;
         }
     }
-    if here.space == w.goal.space && hdist(feet, w.goal.pos) <= w.radius && (feet[2] - w.goal.pos[2]).abs() < 160.0 {
+    let arrived = match arrival {
+        Some(place) => !say_info_moved(here, place, w.radius),
+        None => here.space == w.goal.space && hdist(feet, w.goal.pos) <= w.radius && (feet[2] - w.goal.pos[2]).abs() < 160.0,
+    };
+    if arrived {
         return Walked::There;
     }
     let Some(nav) = h.nav else {
@@ -2328,7 +2353,18 @@ fn walk_with_foe(p: &mut Pilot, w: &mut Walk, h: &mut Hands, foe: Option<FormId>
         w.opening_door = None;
     }
     match steer {
-        Steer::Arrived => return Walked::There,
+        Steer::Arrived => {
+            // The follower can finish at an old or snapped endpoint. An explicit
+            // arrival must get a fresh path to the live place before it is consumed.
+            if let Some(place) = arrival.filter(|&place| {
+                w.arrival_retry.is_none_or(|retry| say_info_moved(retry, place, 16.0))
+            }) {
+                *w = walk_to(place, w.target, w.radius, p.now, feet);
+                w.arrival_retry = Some(place);
+                return Walked::Going;
+            }
+            return Walked::There;
+        },
         Steer::OffPath => {
             w.follower = None;
             w.replans += 1;
@@ -2775,7 +2811,7 @@ mod talk_lookahead_tests {
 }
 
 fn walk_to(goal: Place, target: Option<FormId>, radius: f32, now: f64, feet: [f32; 3]) -> Walk {
-    Walk { rejected_snap: None, goal, target, radius, follower: None, door_since: None, opening_door: None, door_from: feet, seen: (now, feet), replans: 0, cut: false, gapped: false, talking_at_start: None, keep_talk: false, locked_way: false, tried: Vec::new(), skips: 0, awaited: 0, stuck_at: None, poked: Vec::new(), switch_ancestors: Vec::new(), errand: None, side: None, scene_last_speaker: None, scene_held: 0.0, scene_last: None, told_talking: false, dodge: None, snapped: None, enable_wait: None, owner_wait: None, owner_door: None, reported: now, travel_since: None, stay: false, hold: false, stranded: false, step: None, steps: 0 }
+    Walk { rejected_snap: None, goal, target, radius, follower: None, arrival_retry: None, door_since: None, opening_door: None, door_from: feet, seen: (now, feet), replans: 0, cut: false, gapped: false, talking_at_start: None, keep_talk: false, locked_way: false, tried: Vec::new(), skips: 0, awaited: 0, stuck_at: None, poked: Vec::new(), switch_ancestors: Vec::new(), errand: None, side: None, scene_last_speaker: None, scene_held: 0.0, scene_last: None, told_talking: false, dodge: None, snapped: None, enable_wait: None, owner_wait: None, owner_door: None, reported: now, travel_since: None, stay: false, hold: false, stranded: false, step: None, steps: 0 }
 }
 
 #[cfg(test)]
@@ -5817,6 +5853,7 @@ fn step(p: &mut Pilot, h: &mut Hands) -> Option<Option<String>> {
                     p.applier = applier;
                     return Some(result.and_then(|r| r.err()));
                 }
+                p.say_info_retried = false;
                 let (r, place) = match h.place_of(speaker) {
                     Ok(x) => x,
                     Err(e) => return Some(Some(e)),
@@ -5891,31 +5928,74 @@ fn step(p: &mut Pilot, h: &mut Hands) -> Option<Option<String>> {
                 }
             }
             let mut phase = std::mem::replace(&mut p.phase, Phase::Begin);
-            if let Phase::Walk(w) = &mut phase {
-                let walked = walk(p, w, h);
-                if let Walked::No(why) = walked {
-                    return Some(Some(why));
+            let live = h.place_of(speaker).ok();
+            if let (Phase::SayInfoWait { speaker, observed, from, probe, .. }, Some((speaker_ref, observed_now))) = (&mut phase, live) {
+                let moved = *speaker != speaker_ref || say_info_moved(*observed, observed_now, 16.0)
+                    || say_info_moved(*from, h.here(), NEAR_TARGET);
+                let opened = if let Some((_, left)) = probe.filter(|(at, _)| !moved && !talking && p.now >= *at) {
+                    *probe = (left > 1).then(|| (p.now + SAY_INFO_PROBE_SECS, left - 1));
+                    say_info_route(h, observed_now)
+                } else {
+                    false
+                };
+                if moved || opened {
+                    p.say_info_retried |= opened;
+                    phase = Phase::Walk(walk_to(observed_now, Some(speaker_ref), NEAR_TARGET, p.now, h.feet()));
+                    p.still = (p.now, observed_now.pos);
                 }
-                let there = matches!(walked, Walked::There | Walked::Put);
-                let at = w.goal.pos;
-                if hdist(at, p.still.1) > 16.0 || talking || !there {
-                    p.still = (p.now, at);
-                } else if p.part == 0 && p.now - p.still.0 > STILL_SECS {
-                    p.part = 1;
+            }
+            let (target, at, beside) = match &mut phase {
+                Phase::Walk(w) => {
+                    let arrival = live.map_or(w.goal, |(_, place)| place);
+                    let walked = walk_with_arrival(p, w, h, Some(arrival));
                     let target = w.target.expect("walks to the speaker");
-                    let activated = h.activate(target);
-                    let r = h.finish_talk(activated);
-                    p.say_info_opened = match r.as_ref() {
-                        Some(Ok(ByHand::Woken(request))) => Some(SayInfoConversation::Waking(*request)),
-                        Some(Ok(ByHand::Talk(Some(serial)))) => Some(SayInfoConversation::Opened(*serial)),
-                        _ => None,
-                    };
-                    info!("pilot: step {}: {speaker} stands silent: the player talks to it for the line {info}: {}", p.i, outcome(r.as_ref()));
+                    let observed = h.place_of(speaker).ok().or(live).map_or(Place { space: w.goal.space, pos: p.still.1 }, |(_, place)| place);
+                    let from = h.here();
+                    let far = say_info_moved(from, observed, NEAR_TARGET);
+                    // Dialogue can end a walk even when the player still has ground to cover.
+                    // Keep the approach until the distant conversation is over.
+                    let paused = matches!(walked, Walked::There) && talking && far;
+                    if paused {
+                        w.seen = (p.now, from.pos);
+                    }
+                    let there = matches!(walked, Walked::There | Walked::Put) && !paused;
+                    let mut why = if let Walked::No(why) = walked { Some(why) } else { None };
+                    if there || why.is_some() {
+                        let probe = (!p.say_info_retried && far
+                            && h.nav.is_some() && !say_info_route(h, observed))
+                            .then_some((p.now + SAY_INFO_PROBE_SECS, SAY_INFO_PROBES));
+                        if let Some(why) = why.take_if(|_| probe.is_none()) {
+                            return Some(Some(why));
+                        }
+                        phase = Phase::SayInfoWait { speaker: target, observed, from, probe, why };
+                    }
+                    (target, observed.pos, false)
                 }
-                // A walk that ended is begun again: the speaker may go on.
-                if there {
-                    w.follower = None;
+                Phase::SayInfoWait { speaker, observed, from, probe, why } => {
+                    if talking && !saying && h.game(|g| g.dialogue.as_ref().is_some_and(|c| c.through.unwrap_or(c.actor) != *speaker)) == Some(true) {
+                        leave_talk(p, h, TalkExit::Leave);
+                    }
+                    if let Some(why) = why.take_if(|_| probe.is_none()) {
+                        return Some(Some(why));
+                    }
+                    let beside = why.is_none() && !say_info_moved(*from, *observed, NEAR_TARGET)
+                        && live.is_some_and(|(_, place)| !say_info_moved(h.here(), place, NEAR_TARGET));
+                    (*speaker, live.map_or(observed.pos, |(_, place)| place.pos), beside)
                 }
+                _ => unreachable!("SayInfo approaches or waits for its speaker"),
+            };
+            if hdist(at, p.still.1) > 16.0 || talking || !beside {
+                p.still = (p.now, at);
+            } else if p.part == 0 && p.now - p.still.0 >= STILL_SECS {
+                p.part = 1;
+                let activated = h.activate(target);
+                let r = h.finish_talk(activated);
+                p.say_info_opened = match r.as_ref() {
+                    Some(Ok(ByHand::Woken(request))) => Some(SayInfoConversation::Waking(*request)),
+                    Some(Ok(ByHand::Talk(Some(serial)))) => Some(SayInfoConversation::Opened(*serial)),
+                    _ => None,
+                };
+                info!("pilot: step {}: {speaker} stands silent: the player talks to it for the line {info}: {}", p.i, outcome(r.as_ref()));
             }
             p.phase = phase;
             None
@@ -6903,6 +6983,29 @@ mod fight_dialogue_tests {
     }
 }
 
+/// Check for a newly open route once a second, for up to eight checks per wait.
+const SAY_INFO_PROBE_SECS: f64 = 1.0;
+const SAY_INFO_PROBES: u8 = 8;
+
+fn say_info_moved(a: Place, b: Place, by: f32) -> bool {
+    a.space != b.space || hdist(a.pos, b.pos).hypot(a.pos[2] - b.pos[2]) > by
+}
+
+fn say_info_route(h: &mut Hands, to: Place) -> bool {
+    let Some(nav) = h.nav else { return false };
+    let (keys, open_doors) = h.game(|g| {
+        let keys = g.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref())
+            .into_iter().flat_map(|inv| inv.iter().map(|(item, _)| item.0)).collect();
+        let open_doors = g.world.changed().filter(|(_, s)| s.open).map(|(id, _)| id.0).collect();
+        (keys, open_doors)
+    }).unwrap_or_default();
+    let params = fnv_nav::PathParams { opens_doors: true, keys, open_doors, ..Default::default() };
+    nav.graph.find_path(h.here(), to, &params).is_ok_and(|path| path.goal_snap <= NEAR_TARGET)
+}
+
+#[cfg(test)]
+#[path = "pilot/say_info_walk_tests.rs"]
+mod say_info_walk_tests;
 /// The longest the player goes along with an actor whose package a step waits to end,
 /// seconds [design]: Liberty Prime's march takes minutes.
 const PACKAGE_FOLLOW_SECS: f64 = 900.0;
