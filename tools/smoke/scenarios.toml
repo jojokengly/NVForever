@@ -41710,4 +41710,15 @@ expect = [
 forbid = [
   { re = 'room beam: cell .* requested (?:[1-9]\d* ray cards|\d+ ray cards and [1-9]\d* shafts)', label = "no card or shaft was requested at night" },
   { re = 'room beam: (both passes drawn|a pipeline failed)|pipeline \d+ asked: room_beam_', label = "no beam pipeline was requested at night" },
+name = "smp-vanilla-stays-rigid"
+source = "NV SMP physics (engine/nvforever/src/smp_physics, docs/spec-notes/smp-physics.md): only items with SMP data (the 'HDT Skinned Mesh Physics Object' extra data), CKR's hair (meshes/bale/hair) and Qwib's accessories (meshes/qwib) are simulated; the vanilla game has none, so nothing is rigged and the physics stays idle"
+note = "Goodsprings at noon, NPCs and the player in view. The physics on the Vanilla NV SMP pack, CKR hair and Qwib is checked by frame runs, since the smoke Data has none of them"
+areas = ["actors", "physics"]
+paths = ["engine/nvforever/src/smp_physics/**", "engine/nvf-assets/src/actor.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_CONTROL = "4:view" }
+args = ["--play", "--cell", "Goodsprings", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 15
+expect = [
+  { re = 'smp: .*: rigged', count = 0, label = "no vanilla mesh is rigged (no SMP data, vanilla hair stays rigid)" },
+  { re = 'smp: .*blew up', count = 0, label = "nothing blows up" },
 ]
