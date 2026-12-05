@@ -1880,15 +1880,13 @@ fn step(
             };
             let move_speeds = effective_speeds(*speeds, toddler.as_deref().copied().unwrap_or_default());
             let [x, y] = velocity_with(&intent, move_heading, move_speeds, weapon_pace);
-            let gait = if intent.walk { k } else { k * run_pace };
-            let key = [x * gait, y * gait];
+            let key = [x * k, y * k];
             // Sprint: from the gait's velocity to a multiple of the run's, all of the paces
             // above with it, by its eased share, walking or running (`crate::sprint`).
             let sprint = sprinting.0.as_deref().zip(sprinting.1.as_deref()).map_or((0.0, 1.0), |(s, t)| (s.sprint_share, t.speed));
             let key = if sprint.0 > 0.0 {
                 let [rx, ry] = velocity_with(&MoveIntent { walk: false, ..*intent }, move_heading, move_speeds, weapon_pace);
-                let run = k * run_pace;
-                crate::sprint::sprint_velocity(key, [rx * run, ry * run], sprint.0, sprint.1)
+                crate::sprint::sprint_velocity(key, [rx * k, ry * k], sprint.0, sprint.1)
             } else {
                 key
             };

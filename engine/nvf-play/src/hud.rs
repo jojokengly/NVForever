@@ -1359,7 +1359,7 @@ fn spawn_hud(commands: &mut Commands, art: &mut Art, images: &mut Assets<Image>,
                 }
             });
             p.spawn((ArmorRow, at(0.0, ARMOR_DROP, DIVIDER, AP_PANEL.y), Visibility::Hidden)).with_children(|row| {
-                label(row, HudLabel { end: Some((places.cnd_x - CND_LABEL_GAP, CND)), ..HudLabel::at(ARM, places.cnd_label, LOWER_BASE) });
+                label(row, HudLabel { end: Some((places.cnd_x - CND_LABEL_GAP, cnd())), ..HudLabel::at(ARM, places.cnd_label, LOWER_BASE) });
                 row.spawn((at(places.cnd_x, places.cnd_y, CND_BAR.x, CND_BAR.y), BackgroundColor(amber(GROUND_BRIGHTNESS)), OriginalOnly));
                 let fill = row.spawn((ArmorBar, at(places.cnd_x, places.cnd_y, CND_FILL_WIDTH, CND_BAR.y), BackgroundColor(amber(CONDITION_BRIGHTNESS)), OriginalOnly)).id();
                 sharp_bar(row, &places, fill);

@@ -214,7 +214,7 @@ fn run(received: &mpsc::Receiver<Frame>, surface: &SharedSurface, device: &wgpu:
             // A surface that does not offer COPY_DST: the nearest 1:1 blit (same format).
             let target = image.texture.create_view(&wgpu::TextureViewDescriptor { format: Some(view_format), ..default() });
             let source = frame.texture.create_view(&wgpu::TextureViewDescriptor { format: Some(view_format), ..default() });
-            blit.draw(device, &mut encoder, &source, &target, view_format, "deferred_present_blit");
+            blit.draw(device, &mut encoder, &source, &target, view_format, None, "deferred_present_blit");
         }
         queue.submit([encoder.finish()]);
         guard.present(queue, image);
