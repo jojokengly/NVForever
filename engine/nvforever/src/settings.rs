@@ -951,6 +951,8 @@ pub(crate) const BENCHMARK_ABSENT: &[(&str, &str)] = &[
     (FRAMES_KEY, "every benchmark draws without generated frames"),
     ("language", "the game's interface, which a benchmark does not draw"),
     ("menu-font", "the game's interface, which a benchmark does not draw"),
+    ("box-background", "the game's interface, which a benchmark does not draw"),
+    ("subtitle-position", "the game's interface, which a benchmark does not draw"),
     ("sneak-gauges", "the game's interface, which a benchmark does not draw"),
     ("caravan-tips", "the game's interface, which a benchmark does not draw"),
     ("dynamic-crosshair", "the game's interface, which a benchmark does not draw"),

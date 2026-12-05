@@ -186,7 +186,7 @@ pub const SECTIONS: &[Section] = &[
     section("Display", Some("Frame Rate"), &["display-sync", "frame-cap", "physics-rate"]),
     section("Display", Some("Upscaling and Anti-Aliasing"), &["upscaler", "upscaler-quality", "dlss-model", "fsr-library", "anti-aliasing", "sharpen"]),
     section("Display", Some("Frame Generation and Latency"), &["frame-generation", "frame-generation-frames", "latency-reduction", "deferred-present"]),
-    section("Display", Some("Interface"), &["language", "menu-font", "sneak-gauges", "caravan-tips", "dynamic-crosshair", "crosshair-style", "location-load-screens", "ui-scale", "menu-scale"]),
+    section("Display", Some("Interface"), &["language", "menu-font", "box-background", "subtitle-position", "sneak-gauges", "caravan-tips", "dynamic-crosshair", "crosshair-style", "location-load-screens", "ui-scale", "menu-scale"]),
     section("Display", Some("Colours"), &["hud-colour", "hud-red", "hud-green", "hud-blue", "pipboy-colour", "pipboy-red", "pipboy-green", "pipboy-blue"]),
     section(
         "Display",
@@ -1271,6 +1271,10 @@ pub const NEEDS_CHOICE: &[(&str, &str, &[&str], &str)] = &[
     ("dialogue-hints-v1", "dialogue-theme-v1", &["Field Notes"], "Available with the Field Notes theme."),
     ("coop-router-port", "coop-connection", &["Automatic", "Direct only"], "Not with LAN only."),
     ("coop-relay", "coop-connection", &["Automatic", "Direct only"], "Not with LAN only."),
+    // The game's font keeps upstream's boxes and places: these two apply to the sharp
+    // letters' screens only [design: Menu Font Original draws as upstream].
+    ("box-background", "menu-font", &["Sharp"], "Menu Font Sharp only."),
+    ("subtitle-position", "menu-font", &["Sharp"], "Menu Font Sharp only."),
     // #5135: the terrain march never runs where anti-tiling applies (engine terrain.rs
     // `TerrainLayersKey`), so the row greys while it is on (the game's page also says so by
     // its own rule, nvforever settings.rs `parallax_status`).

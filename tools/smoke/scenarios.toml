@@ -6517,6 +6517,128 @@ order = [[
 forbid = [{ re = 'quick loot: drawn .*overlaps: ', label = "something overlaps" }]
 
 [[scenario]]
+name = "sharp-font-screens"
+source = "[design] docs/design/sharp-interface.md: with Menu Font Sharp the HUD, the menus and the minigames are drawn in the sharp font too (vector_font::screen_face), the Pip-Boy and the terminals in the game's own; Original draws them in the game's font again"
+note = "GSHouseInterior03 beside the refrigerator (its prompt, the HUD); Menu Font Sharp on the settings page at 10.5 s, a shot of the HUD at 13.5 s (sharp_font_hud.png); Original again at 15.5 s, a shot at 18 s (sharp_font_original.png)"
+areas = ["hud", "menus"]
+paths = ["engine/nvf-play/src/vector_font.rs", "engine/nvf-play/src/interface.rs", "engine/nvf-play/src/hud.rs", "engine/nvf-play/src/reticle.rs"]
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_NEAR = "00105658", NVF_PLAY_TEST_PAUSE = "10:12,15:16.5", NVF_PLAY_TEST_SETTINGS = "10.5:menu-font=Sharp,15.5:menu-font=Original", NVF_PLAY_TEST_SHOTS = "13.5:sharp_font_hud.png,18:sharp_font_original.png" }
+args = ["--cell", "GSHouseInterior03", "--play", "--no-voice", "--no-messages", "--size", "1280x720"]
+run_seconds = 20
+order = [[
+  "settings: menu-font Sharp",
+  { re = 'interface: the HUD, menus and minigames in the sharp \(Roboto Condensed\) font', label = "the screens follow the row to Sharp" },
+  "settings: menu-font Original",
+  { re = "interface: the HUD, menus and minigames in the game's own font", label = "and back to the game's font" },
+]]
+
+[[scenario]]
+name = "sharp-font-dialogue"
+source = "[design] docs/design/sharp-interface.md: with Menu Font Sharp the dialogue's name, spoken line, choices box, highlight and [Tab] Goodbye in the Sharp design (dialogue_menu.rs sharp_layout)"
+note = "dialogue-goodbye-hint's run at 1920x1080 with Menu Font Sharp set on the settings page during a pause at 4-6 s; shots of Chet's spoken line (16 s) and the choices (30 s, 33 s) for a look by eye"
+areas = ["dialogue", "menus"]
+paths = ["engine/nvf-play/src/dialogue_menu.rs", "engine/nvf-play/src/vector_menu.rs"]
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "4:6", NVF_PLAY_TEST_SETTINGS = "4.5:menu-font=Sharp", NVF_PLAY_TEST_TALK = "11:GSChetRef=", NVF_PLAY_TEST_TALK_DELAY = "60", NVF_PLAY_TEST_KEYS = "36:tab", NVF_PLAY_TEST_SHOTS = "16:sharp_dialogue_spoken.png,30:sharp_dialogue_choices.png,33:sharp_dialogue_choices_2.png" }
+args = ["--cell", "GSGeneralStore", "--play", "--no-voice", "--no-messages", "--size", "1920x1080"]
+run_seconds = 48
+order = [[
+  "settings: menu-font Sharp",
+  { re = 'interface: the HUD, menus and minigames in the sharp \(Roboto Condensed\) font', label = "the screens follow the row to Sharp" },
+  { re = 'dialogue: conversation with GSChetRef ended \(goodbye,', label = "the real Tab ends it by its Goodbye line" },
+]]
+
+[[scenario]]
+name = "sharp-font-container"
+source = "[design] docs/design/sharp-interface.md: with Menu Font Sharp the container menu (headings, cards, condition meter, marks) and its How many? prompt, drawn from QuantityMenu by default, in the Sharp design"
+note = "container-default-drawing's give and keys at 1920x1080 with the default tile menus (the prompt from its file) and Menu Font Sharp set during a pause at 4-6 s; shots for a look by eye"
+areas = ["menus"]
+paths = ["engine/nvf-play/src/menu/look.rs", "engine/nvf-play/src/tiles/menus.rs", "engine/nvf-play/src/vector_menu.rs"]
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "4:6", NVF_PLAY_TEST_SETTINGS = "4.5:menu-font=Sharp", NVF_PLAY_TEST_GIVE = "00004241:20,000E9C3B,0008F21A,0003307F,00015169:2,00022102,000E3778,00020423,00034045,0008C214,0008ED0B,0001519E", NVF_PLAY_TEST_EQUIP = "000E3778", NVF_PLAY_TEST_KEYS = "12:f10,14:a,16:enter,17.5:e,18:enter,18.5:a,20:d,22:a,22.2:down,22.4:down,22.6:down,22.8:down,23:down,23.2:down,23.4:down,23.6:down,25:wheel-down,25.5:wheel-up,33:r,35:f10,36.5:e", NVF_PLAY_TEST_SHOTS = "13:sharp_container_open.png,17:sharp_container_prompt.png,21:sharp_container_right.png,22.5:sharp_container_card_weapon.png,22.7:sharp_container_card_armour.png,23.1:sharp_container_card_aid.png" }
+args = ["--cell", "GSSchoolHouse", "--pos", "1000,-560,3340", "--heading", "0", "--play", "--no-voice", "--no-messages", "--size", "1920x1080"]
+run_seconds = 40
+order = [[
+  "settings: menu-font Sharp",
+  { re = 'interface: the HUD, menus and minigames in the sharp \(Roboto Condensed\) font', label = "the screens follow the row to Sharp" },
+  "F10: nearest container",
+  { re = 'how many\? \(70 of 70\)', label = "the prompt asks" },
+  { re = 'menu: AmountOk: ', label = "the stack moved" },
+  "menu: close",
+]]
+
+[[scenario]]
+name = "sharp-font-barter"
+source = "[design] docs/design/sharp-interface.md: with Menu Font Sharp the barter menu's headings (arrows centred on the line), cards (Weight) and prompt in the Sharp design"
+note = "barter-default-drawing's script, give and keys at 1920x1080 with the default tile menus and Menu Font Sharp set during a pause at 4-6 s; shots for a look by eye"
+areas = ["menus"]
+paths = ["engine/nvf-play/src/menu/look.rs", "engine/nvf-play/src/vector_menu.rs"]
+env = { NVF_PLAY_AIDS_FROM_SCRIPTS = "0", NVF_PLAY_TEST_SCRIPT_MENUS = "off", NVF_PLAY_TEST_PAUSE = "4:6", NVF_PLAY_TEST_SETTINGS = "4.5:menu-font=Sharp", NVF_PLAY_TEST_SCRIPT = "9:call:0x00104C79:ShowBarterMenu", NVF_PLAY_TEST_GIVE = "0000000F:100,0000434F:1,00176AC4:3", NVF_PLAY_TEST_KEYS = "14.5:enter,16:right,16.2:up,16.5:enter,18:left,18.5:enter,19:enter,20.5:a,22:bracketleft,24:bracketright,29:down,30:pagedown,31:wheel-down,32:right,36.5:x", NVF_PLAY_TEST_SHOTS = "13:sharp_barter_open.png,15:sharp_barter_offered.png,19:sharp_barter_sale.png,23:sharp_barter_category.png" }
+args = ["--cell", "GSGeneralStore", "--play", "--no-voice", "--no-messages", "--size", "1920x1080"]
+run_seconds = 42
+order = [[
+  "settings: menu-font Sharp",
+  "menu: a script opens the barter menu with 0x00104C79",
+  "menu: Accept: Traded",
+  "menu: close",
+]]
+
+[[scenario]]
+name = "sharp-font-vats"
+source = "[design] docs/design/sharp-interface.md: with Menu Font Sharp the classic VATS screen's brackets, queue divider and arrows in vector (tiles::draw vector_decorations)"
+note = "vats-classic-menu-file's run at 1920x1080 with Menu Font Sharp set during a pause at 1-2.5 s (the aids' clock runs on); shots of the target screen before and after the first queued attack"
+areas = ["vats", "ui"]
+paths = ["engine/nvf-play/src/tiles/draw.rs", "engine/nvf-play/src/vector_hud.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "1", NVF_PLAY_TEST_PAUSE = "1:2.5", NVF_PLAY_TEST_SETTINGS = "1.5:menu-font=Sharp", NVF_PLAY_TEST_SCRIPT = "3:combat:0x000F573F:player,3:combat:0x0013E5BB:player", NVF_PLAY_TEST_EQUIP = "0008F216", NVF_PLAY_TEST_GIVE = "0008ED02:24", NVF_PLAY_TEST_CONTROL = "3:weapon,4.5:reload,9.8:aimvats", NVF_PLAY_TEST_KEYS = "10:v,11:s,11.5:mouse-left,12:mouse-left,12.5:e", NVF_PLAY_TEST_VATS_STYLE = "classic", NVF_PLAY_TEST_SHOTS = "10.8:sharp_vats.png,11.8:sharp_vats_queued.png" }
+args = ["--cell", "Goodsprings", "--pos=-45600,65000,7000", "--play", "--hour", "12", "--no-voice", "--no-messages", "--npc-packages", "000F573F,0013E5BB", "--size", "1920x1080"]
+run_seconds = 20
+order = [[
+  "settings: menu-font Sharp",
+  { re = 'ui: built VATSMenu \(menus\\vats_menu\.xml, \d+ tiles\)', label = "the game's VATS menu file is built" },
+  { re = 'tiles: VATSMenu drawn from tiles: [1-9]\d* parts, selected ".+" \d+, 1 queued', label = "an attack queued" },
+  "vats mode: firing 2 marked shots",
+]]
+
+[[scenario]]
+name = "sharp-font-loading"
+source = "[design] docs/design/sharp-interface.md: the loading screen's tip in the sharp letters, on its band, wrapped inside the LSCT's box"
+note = "loading-screen-look's run with Menu Font Sharp set during a pause at 2-3.5 s (before the door at 5 s); the door's loading screen is shot (sharp-font-loading.png) for a look by eye"
+areas = ["loading"]
+paths = ["engine/nvf-play/src/loading_look.rs"]
+env = { NVF_PLAY_TEST_SCRIPT = "1:call:0x00109040:Unlock", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "2:3.5", NVF_PLAY_TEST_SETTINGS = "2.5:menu-font=Sharp", NVF_PLAY_TEST_FACE = "4:0010903F", NVF_PLAY_TEST_ACTIVATE = "5", NVF_PLAY_TEST_LOADING_SHOT = "sharp-font-loading.png" }
+args = ["--cell", "GSGasStation", "--play", "--no-voice", "--hour", "9", "--no-dialogue-look"]
+run_seconds = 20
+order = [[
+  "settings: menu-font Sharp",
+  "loading screen up: … for worldspace 000DA726",
+  "test aid: loading screen screenshot",
+  "loading screen down after",
+]]
+
+[[scenario]]
+name = "sharp-font-hud-scale-write"
+source = "[design] docs/design/sharp-interface.md: the crosshair prompt level with the HP and AP decorations at every HUD scale (reticle::prompt_drop)"
+note = "Writes Menu Font Sharp and HUD scale 50% to its own home (sharp-hud-scale-home) for sharp-font-hud-scale, which reads them at its start; run it first and alone"
+areas = ["hud"]
+paths = ["engine/nvf-play/src/reticle.rs"]
+env = { NVFOREVER_HOME = "sharp-hud-scale-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "10:13", NVF_PLAY_TEST_SETTINGS = "10.5:menu-font=Sharp,11:ui-scale=50%" }
+args = ["--cell", "GSHouseInterior03", "--play", "--no-voice", "--no-messages"]
+run_seconds = 15
+expect = [
+  { text = "test aid NVF_PLAY_TEST_SETTINGS: menu-font=Sharp", label = "the Menu Font row set to Sharp (already so on a second run)" },
+  { text = "test aid NVF_PLAY_TEST_SETTINGS: ui-scale=50%", label = "the HUD scale set to 50%" },
+]
+
+[[scenario]]
+name = "sharp-font-hud-scale"
+source = "[design] docs/design/sharp-interface.md: the crosshair prompt level with the HP and AP decorations at every HUD scale (reticle::prompt_drop)"
+note = "Reads sharp-font-hud-scale-write's home: the HUD at 50% in the sharp letters, the player before the refrigerator (its prompt with Weight and Value); the shot sharp_hud_scale_50.png for a look by eye beside sharp_font_hud.png (100%): the prompt's lines level with the HP and AP decorations in both"
+areas = ["hud"]
+paths = ["engine/nvf-play/src/reticle.rs"]
+env = { NVFOREVER_HOME = "sharp-hud-scale-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_NEAR = "00105658", NVF_PLAY_TEST_SHOTS = "12:sharp_hud_scale_50.png" }
+args = ["--cell", "GSHouseInterior03", "--play", "--no-voice", "--no-messages"]
+run_seconds = 14
+expect = [{ re = 'interface: UI scale 50% \(the HUD drawn at 50%', label = "the HUD at 50%, read from the home" }]
+
+[[scenario]]
 name = "quick-loot-pickpocket"
 source = "[design] #2933, docs/design/quick-loot.md: sneaking, a person's pocket shows in the list with each item's chance to steal it, no Take All; E steals the selected stack, rolling its chance (unseen or caught, as the pickpocket menu)"
 note = "pickpocket-steal's set-up (Chet held, given two Stimpaks, the player sneaking in front of him); Quick Loot on at 5.5 s on the settings page and its scale set to 80% at 6 s, in the game's font; E at 10 s; the rolls seeded (NVF_PLAY_TEST_PICKPOCKET_SEED)"
@@ -6535,7 +6657,6 @@ forbid = [
   { re = 'quick loot: drawn .*overlaps: ', label = "something overlaps" },
   { re = 'pickpocket: open on 0x00104C79', label = "E opened the full pickpocket menu" },
 ]
-
 
 [[scenario]]
 name = "quick-loot-language"
@@ -11845,7 +11966,6 @@ expect = [
   "menu pause: the picture runs again",
 ]
 
-
 [[scenario]]
 name = "photo-mode-lights"
 source = "[design] photo mode lights: Hue and Saturation sliders, brightness, range, point or spot, a direction and a width the player sets, shadows; a new light drops at the camera; the camera stands still while a light is edited and comes back exactly; the lights go when photo mode closes (docs/design/photo-mode.md)"
@@ -11872,7 +11992,6 @@ expect = [
   "photo mode: closed, the view is back on the player",
 ]
 
-
 [[scenario]]
 name = "photo-mode-options"
 source = "[design] photo mode's camera is free (not locked to the player) and it has the options photo modes commonly have: depth of field, warmth, vignette, grain, letterbox, grid, hide player (docs/design/photo-mode.md)"
@@ -11898,7 +12017,6 @@ expect = [
   "test aid NVF_PLAY_TEST_PHOTO: Camera Orbit",
   "photo mode: closed, the view is back on the player",
 ]
-
 
 [[scenario]]
 name = "console-toggles"
@@ -36368,7 +36486,6 @@ expect = [
   { re = 'vats mode summary: entered 1 times, 0 marks, 0 shots, 0 AP spent, 1 refused', label = "one stay, one refusal" },
 ]
 
-
 [[scenario]]
 name = "use-weapon-silo-mainframe"
 source = "[design, #2652] Player activation and button 1 give ED-E its mainframe package; its Always Hit / Do No Damage shot must run OnHit ED-E and set NVDLC04MQ01a 55. Record chain: #2652; launch-code preparation: crates/fnv-game/walkthrough/lonesome-road.actions.json."
@@ -36547,7 +36664,6 @@ expect = [
 ]
 order = [["controller opened", "controller key 2 chosen", "slot 2 is Ammo Swap", "controller key 3 chosen", "hotkeys: slot 3 holds", "controller closed", "controller opened", "controller key 8 chosen", "controller closed", "hotkeys: slot 3: equipped"]]
 
-
 [[scenario]]
 name = "tiles-items-hotkey-pad"
 source = "[design, #2312] controller.md section 3: RB opens the existing ITEMS hotkey panel, D-pad steps all eight slots, A assigns, B cancels; provisional selection method pending observer check 211"
@@ -36609,7 +36725,6 @@ expect = [
 forbid = [
   { re = 'VHDRangerKimballGuard0[12]REF: cannot reach', label = "both guards reach their nearby stage markers" },
 ]
-
 
 [[scenario]]
 name = "scene-kimball-guard-natural-heading"
@@ -36844,7 +36959,6 @@ order = [[
 forbid = [
   { re = 'idle: Lucky38MrHouseREF plays MrHouseTalk', label = "the screen never plays the pod's talk idles" },
 ]
-
 
 [[scenario]]
 name = "quality-main-menu-measure"
@@ -38631,6 +38745,7 @@ forbid = [
   { text = "DeviceLost", label = "the GPU device was lost" },
 ]
 note = "Written 2026-11-25 (the split of #3828); first run 2026-11-26 on vanilla data: PASS."
+
 [[scenario]]
 name = "physical-lighting-volumetric"
 source = "[design, agreed with the volumetric work 2026-11-26] docs/design/graphics-enhanced.md §3.25 (engine/nvforever/src/sky.rs `physical_cloud_light`, volumetric_clouds.rs `compose_uniform`): started with --graphics-only physical-pbr,volumetric-clouds-high,volumetric-light at Goodsprings at 17:30, the volumetric rows run under Physical lighting: the graphics line names both, the light in the air is wanted, and nothing fails to compile"
@@ -38834,6 +38949,7 @@ forbid = [
   { text = "co-op test guest: SmokeGuest failed to join", label = "the guest is not refused (the password matches)" },
   { text = "co-op: the lobby browser:", label = "the Browse request does not fail" },
 ]
+
 [[scenario]]
 name = "coop-browse-location-outdoors"
 source = "[design] docs/design/coop-lobby-browser.md (the Browse table's Location column): a host outdoors lists the place as the Pip-Boy names it, Goodsprings's map region (#5002 test 5: a host in Goodsprings listed none)"
