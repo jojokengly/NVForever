@@ -85,6 +85,7 @@ pub const MAGIC: [u8; 4] = *b"NVCO";
 /// [`flag::LIGHT`] is set).
 /// 150 adds the explosion item (`repl::Blast`, item kind 0x13, both ways), on main.
 /// 151: [`more_flag::MELTDOWN`], a state bit that says the player holds Meltdown.
+/// 156: [`more_flag::IN_MENU`] (bit 32 in mega-playtest to avoid colliding with MELTDOWN=8 and LOADING=16).
 /// 159 adds the host's extra-games choice to the reliable effects ([`crate::repl::Effect::Games`], tag 9).
 /// 161: [`more_flag::LOADING`] (a state sent behind a loading screen) and the senders of
 /// [`more_flag::COMBAT`] and [`more_flag::NO_TRAVEL`] now mean something to the receiver.
@@ -554,6 +555,9 @@ pub mod more_flag {
     /// are not in the place it was last seen in, so they are taken out of it at once, not
     /// left standing there until the load is over.
     pub const LOADING: u8 = 16;
+    /// In a menu, the pause menu or a conversation: the shared world stops only while every
+    /// player has this set.
+    pub const IN_MENU: u8 = 32;
 }
 
 impl PlayerState {
