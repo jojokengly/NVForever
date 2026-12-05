@@ -1016,6 +1016,8 @@ pub struct ModelCache {
     /// work under way, and the work done that waits for [`ModelCtx::take_fetched`].
     fetching: HashMap<String, Task<Fetched>>,
     fetched: HashMap<String, Fetched>,
+    /// Worker preparations finished so far ([`Self::pool_completions`]).
+    pool_done: u64,
     /// The copy of the texture cache's list last sent to workers, with the cache's
     /// generation then; reused while a worker still holds it and the cache is unchanged.
     snapshot: Option<(u64, std::sync::Weak<TextureSnapshot>)>,
@@ -1049,6 +1051,14 @@ impl ModelCache {
     /// Models being prepared on worker threads or waiting to be taken in.
     pub fn in_flight(&self) -> usize {
         self.fetching.len() + self.fetched.len()
+    }
+
+    /// How many model preparations worker threads have finished so far (counted as
+    /// [`ModelCtx::take_fetched`] collects them): grows while the read pool is making
+    /// progress, so a wait for it can tell a busy pool from a stalled one
+    /// (`nvforever::world`, T213).
+    pub fn pool_completions(&self) -> u64 {
+        self.pool_done
     }
 
     /// Prepared models held now (remembered failures not counted).
@@ -1772,6 +1782,14 @@ impl ModelCtx<'_> {
         self.cache.fetching.insert(key, task);
     }
 
+    /// A [`crate::TextureWarmer`] for a read-pool task: decodes textures into the worker
+    /// list the main thread's loads take from, skipping those the cache holds now.
+    pub fn texture_warmer(&mut self) -> crate::TextureWarmer {
+        let cached = self.texture_snapshot();
+        let bc = self.formats.as_deref().is_none_or(|f| f.0.contains(CompressedImageFormats::BC));
+        crate::TextureWarmer::new((*self.data).clone(), cached, self.textures.workers.clone(), self.images.get_handle_provider(), bc)
+    }
+
     fn deferred_with(&self, cached: Arc<TextureSnapshot>, providers: Providers) -> Deferred {
         Deferred {
             data: (*self.data).clone(),
@@ -1855,13 +1873,16 @@ impl ModelCtx<'_> {
     pub fn take_fetched(&mut self, now: f64, budget: Option<std::time::Duration>) -> usize {
         let t0 = std::time::Instant::now();
         let cache = &mut *self.cache;
+        let mut done = 0;
         cache.fetching.retain(|key, task| match check_ready(task) {
             Some(f) => {
                 cache.fetched.insert(key.clone(), f);
+                done += 1;
                 false
             }
             None => true,
         });
+        cache.pool_done += done;
         // After the work done is collected: its textures are all in the shared list.
         self.textures.take_workers(&mut self.images, now);
         let mut n = 0;
@@ -1874,6 +1895,7 @@ impl ModelCtx<'_> {
             self.take_in(key, f);
             n += 1;
         }
+        self.cache.pool_done += n as u64;
         n
     }
 
