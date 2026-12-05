@@ -924,6 +924,8 @@ unchanged, and physical-phone acceptance remains open.
 
 **[design]** Tiled BarterMenu admits a tree with any of its four filter arrows absent. Authored arrows retain their click bindings. The titles, list and scroll controls, purses, card, and Accept and Exit remain required.
 
+**[design]** When a script invokes `ClickMenuButton` or `ClickMenuTile` on an open `ContainerMenu` (1008) or `BarterMenu` (1053) category heading or filter arrow (`CM_ItemsTitle`, `CM_ContainerTitle`, `BM_ItemsTitle`, `BM_ContainerTitle`, or the corresponding `*FilterArrow` tiles), `fnv-game` synchronously advances that menu's JIP item filter state (honoring `bSynchronizeContainerCategories`), queues one pending model category delta, and records the already-applied script clicks so `tiles::input::follow_item_menu` does not double-advance when `ui_pointer` drains on the next frame. `MenuPlugin` forwards those pending deltas into `MenuInput` on the same frame and publishes `ItemMenuView` / `BarterView` after `apply_input`, so an immediate `GetMenuItemFilter` call in the same click handler (such as `BarterCategories/UpdateActiveIcon.txt`) and subsequent `CallWhile` polls read the updated category filter without lag.
+
 ### VUI+ BarterMenu row markers
 
 **[documented]** Deployed VUI+ 9.48 `menus/barter_menu.xml:714-715,757-766` declares numeric row defaults of 0 for `_IsEquipped` and `_IsBarterSelected`. The marker rect is visible when either trait is true. Its `_hollow` copies `_IsBarterSelected`, and `menus/prefabs/VUI+/square.xml` selects the nested square image from that value. The authored text position and wrap width use the rect's `_SquarePadding`.
