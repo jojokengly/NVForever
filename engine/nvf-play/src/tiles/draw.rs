@@ -321,21 +321,6 @@ fn face_slot_path(slot: u8, extra: Option<&BTreeMap<u8, String>>) -> &str {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct TextMetricsRevision {
-    loaded_faces: usize,
-    extended_slots: bool,
-    game_data_available: bool,
-    cjk: u32,
-}
-
-#[cfg(test)]
-impl TextMetricsRevision {
-    pub(super) fn for_test(loaded_faces: usize) -> Self {
-        Self { loaded_faces, ..Self::default() }
-    }
-}
-
 impl FontKit<'_> {
     pub(super) fn virtualize_lists(&self) -> bool {
         self.tweaks.as_deref().is_some_and(|settings| settings.menu_list_virtualization)
@@ -392,8 +377,9 @@ impl FontKit<'_> {
 
     /// Each face read so far in the sharp font too ([`TileFonts::sharp`]).
     fn ensure_sharp(&mut self) {
-        self.fonts.sharp.retain(|number, _| self.fonts.faces.contains_key(number));
-        let numbers: Vec<u8> = self.fonts.faces.keys().filter(|n| !self.fonts.sharp.contains_key(n)).copied().collect();
+        let fonts = &mut *self.fonts;
+        fonts.sharp.retain(|number, _| fonts.faces.contains_key(number));
+        let numbers: Vec<u8> = fonts.faces.keys().filter(|n| !fonts.sharp.contains_key(n)).copied().collect();
         for n in numbers {
             let path = face_slot_path(n, self.fonts.extra.as_ref()).to_string();
             let sharp = crate::vector_font::sharp_face(self.fonts.faces[&n].clone(), &path, &self.images);
@@ -486,15 +472,6 @@ impl FontKit<'_> {
             }));
         }
         self.fonts.measure.clone().map(|measure| (measure, candidates))
-    }
-
-    pub(super) fn text_metrics(&self) -> TextMetricsRevision {
-        TextMetricsRevision {
-            loaded_faces: self.fonts.faces.len(),
-            extended_slots: self.fonts.extra.is_some(),
-            game_data_available: self.data.is_some(),
-            cjk: crate::cjk_font::revision(),
-        }
     }
 
     /// Write HUD widths before scripts read the tree. Keep the known text group

@@ -1466,9 +1466,6 @@ pub(crate) trait PageFonts {
     fn text_size(&mut self, _font: f64, _text: &str, _wrap: Option<f64>) -> Option<(f64, f64)> {
         None
     }
-    fn text_metrics(&self) -> super::draw::TextMetricsRevision {
-        super::draw::TextMetricsRevision::default()
-    }
     fn row_text_heights(&mut self, font: f64, wrap: Option<f64>, labels: &[&str], keep_empty: bool) -> Option<Vec<f64>> {
         labels.iter().map(|label| match (*label, keep_empty) {
             ("", false) => Some(0.0),
@@ -1500,9 +1497,6 @@ impl PageFonts for FontKit<'_> {
     }
     fn text_size(&mut self, font: f64, text: &str, wrap: Option<f64>) -> Option<(f64, f64)> {
         Some(self.menu_measure(&[font])(font, text, wrap))
-    }
-    fn text_metrics(&self) -> super::draw::TextMetricsRevision {
-        FontKit::text_metrics(self)
     }
     fn row_text_heights(&mut self, font: f64, wrap: Option<f64>, labels: &[&str], keep_empty: bool) -> Option<Vec<f64>> {
         let size = self.menu_measure(&[font]);

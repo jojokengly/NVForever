@@ -5614,7 +5614,7 @@ fn step(p: &mut Pilot, h: &mut Hands) -> Option<Option<String>> {
                     Ok(None) => return None,
                     Ok(Some(target)) => {
                         if h.game(|g| talk_is_with(g, target)) == Some(true) {
-                            return finish_talk(p, label);
+                            return finish_talk_retry(p, label);
                         }
                         // The intended reference needs the dialogue slot for either opening.
                         h.game(|g| g.end_dialogue());
@@ -5701,7 +5701,7 @@ fn step(p: &mut Pilot, h: &mut Hands) -> Option<Option<String>> {
                     let retry = p.retalk.as_mut().expect("checked");
                     let target = retry.through.unwrap_or(retry.actor);
                     let opened = match retry.opening {
-                        Some(topic) => h.game(|g| g.start_dialogue(target, Some(topic)).map(|_| ByHand::Talk(g.dialogue_serial))),
+                        Some(topic) => h.game(|g| g.start_dialogue(target, Some(topic)).map(|_| ByHand::Talk(Some(g.dialogue_serial)))),
                         None => h.activate(target),
                     };
                     match opened {

@@ -670,7 +670,7 @@ pub fn drive_actors(
     (mut sim, mut residents): (Option<ResMut<SimState>>, Option<ResMut<crate::residents::Residents>>),
 ) {
     let dt = time.delta_secs().min(0.1);
-    let mut place_actor = |script: &mut Option<ResMut<ScriptState>>, residents: &mut Option<ResMut<crate::residents::Residents>>, reference, t: &mut Mut<Transform>, origin: Vec3, frame: Frame| {
+    let place_actor = |script: &mut Option<ResMut<ScriptState>>, sim: &mut Option<ResMut<SimState>>, residents: &mut Option<ResMut<crate::residents::Residents>>, reference, t: &mut Mut<Transform>, origin: Vec3, frame: Frame| {
         let translation = Vec3::from_array(frame.pos) - origin;
         let rotation = rotation(frame.heading);
         if t.translation != translation || t.rotation != rotation {
@@ -743,7 +743,7 @@ pub fn drive_actors(
                 // update has the actor on, in the loop (scripts are told as for any use).
                 let (stage, pose) = if at_once {
                     tell_scripts(&mut script, rig.reference, Some((&plan, state::GETTING_ON)));
-                    place_actor(&mut script, &mut residents, rig.reference, &mut t, origin, plan.seated_frame());
+                    place_actor(&mut script, &mut sim, &mut residents, rig.reference, &mut t, origin, plan.seated_frame());
                     (Stage::Using(Use::begin(FormId(plan.furniture), FormId(plan.base), plan.entry, 0.0)), Some((get_on.clone(), 0.999)))
                 } else {
                     (Stage::Approach(Approach::new(from, Frame { pos: plan.entry.pos, heading: plan.entry.heading })), None)
@@ -913,7 +913,7 @@ pub fn drive_actors(
             }
         }
         if let Some(frame) = placed {
-            place_actor(&mut script, &mut residents, on.who.reference, &mut t, on.origin, frame);
+            place_actor(&mut script, &mut sim, &mut residents, on.who.reference, &mut t, on.origin, frame);
         }
     }
 }

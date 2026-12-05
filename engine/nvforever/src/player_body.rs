@@ -2665,7 +2665,7 @@ fn build(commands: &mut Commands, parent: Entity, world: &ActorWorld, ctx: &mut 
 /// Select how an upper-body part's first-person arms are found (`by name`, `by partition`,
 /// `by weights`, or `none`) and, for `ByPartition` / `ByWeights`, the per-shape arm/body
 /// triangle splits [design, #3227].
-fn select_upper_body_arms(u: &PartUse, meshes: &Assets<Mesh>, include_body: bool) -> (ArmsSource, Vec<Option<SplitMesh>>) {
+fn select_upper_body_arms(u: &PartUse, _meshes: &Assets<Mesh>, include_body: bool) -> (ArmsSource, Vec<Option<SplitMesh>>) {
     let part = &u.part;
     let n = part.shapes.len();
     if part.shapes.iter().any(|s| s.name.as_deref().is_some_and(first_person::is_arms_shape)) {
@@ -2675,7 +2675,7 @@ fn select_upper_body_arms(u: &PartUse, meshes: &Assets<Mesh>, include_body: bool
     let mut any_part = false;
     for (index, s) in part.shapes.iter().enumerate() {
         let split = if !s.cap && s.name.as_deref().is_none_or(|nm| fnv_actor::mesh::pipboy_sleeve(nm).is_none()) {
-            nvf_assets::actor::split_mesh_by_partitions(part_mesh(u, index, meshes), &s.partitions, include_body, |p| first_person::is_arm_body_part(p.body_part))
+            nvf_assets::actor::split_mesh_by_partitions(part_mesh(u, index), &s.partitions, include_body, |p| first_person::is_arm_body_part(p.body_part))
         } else {
             None
         };
@@ -2691,7 +2691,7 @@ fn select_upper_body_arms(u: &PartUse, meshes: &Assets<Mesh>, include_body: bool
         let split = if !s.cap && s.name.as_deref().is_none_or(|nm| fnv_actor::mesh::pipboy_sleeve(nm).is_none()) {
             s.skin
                 .as_ref()
-                .and_then(|(_, bones)| nvf_assets::actor::split_mesh_by_weights(part_mesh(u, index, meshes), bones, include_body, first_person::partition_arm_triangles))
+                .and_then(|(_, bones)| nvf_assets::actor::split_mesh_by_weights(part_mesh(u, index), bones, include_body, first_person::partition_arm_triangles))
         } else {
             None
         };
@@ -2723,7 +2723,7 @@ fn prepare_first_person_upper_body(u: &mut PartUse, armour: bool, skel: &Prepare
             // hidden; unnamed shapes stay drawn as before.
             ArmsSource::ByName => {
                 if armour && !s.cap && s.name.as_deref().is_some_and(|n| mixed_arm_shape(n, &s.partitions)) {
-                    keep_split = Some(arm_partition_mesh(part_mesh(u, si, meshes), &s.partitions, true));
+                    keep_split = Some(arm_partition_mesh(part_mesh(u, si), &s.partitions, true));
                 } else {
                     keep_whole = s.name.as_deref().is_none_or(is_first_person_shape);
                 }
@@ -2741,7 +2741,8 @@ fn prepare_first_person_upper_body(u: &mut PartUse, armour: bool, skel: &Prepare
             if let Some((_, bones)) = &s.skin {
                 nvf_assets::actor::drop_missing_skin_bones(&mut arm_mesh, bones, |b| skel.by_name.contains_key(b), first_person::is_arm_bone);
             }
-            u.meshes[si] = Some(meshes.add(arm_mesh));
+            let cpu = Arc::new(arm_mesh.clone());
+            u.meshes[si] = Some((meshes.add(arm_mesh), cpu));
             if !hidden_by_name {
                 kept += 1;
             }
@@ -2750,7 +2751,8 @@ fn prepare_first_person_upper_body(u: &mut PartUse, armour: bool, skel: &Prepare
                 if bones.iter().any(|b| !skel.by_name.contains_key(b)) {
                     let mut m = (*s.cpu).clone();
                     if nvf_assets::actor::drop_missing_skin_bones(&mut m, bones, |b| skel.by_name.contains_key(b), first_person::is_arm_bone) {
-                        u.meshes[si] = Some(meshes.add(m));
+                        let cpu = Arc::new(m.clone());
+                        u.meshes[si] = Some((meshes.add(m), cpu));
                     }
                 }
             }
@@ -2792,15 +2794,17 @@ fn prepare_third_person_upper_body(
             continue;
         }
         let shape_count = uses[p].part.shapes.len();
-        let mut arm_split_meshes: Vec<Option<Handle<Mesh>>> = vec![None; shape_count];
+        let mut arm_split_meshes: Vec<Option<(Handle<Mesh>, Arc<Mesh>)>> = vec![None; shape_count];
         let mut keep_in_arm_part = vec![false; shape_count];
         let mut has_split = false;
         for (si, split) in splits.into_iter().enumerate() {
             let Some(split) = split else { continue };
             if let Some(body_mesh) = split.body {
                 uses[p].meshes.resize(shape_count, None);
-                uses[p].meshes[si] = Some(meshes.add(body_mesh));
-                arm_split_meshes[si] = Some(meshes.add(split.arm));
+                let body_cpu = Arc::new(body_mesh.clone());
+                uses[p].meshes[si] = Some((meshes.add(body_mesh), body_cpu));
+                let arm_cpu = Arc::new(split.arm.clone());
+                arm_split_meshes[si] = Some((meshes.add(split.arm), arm_cpu));
                 keep_in_arm_part[si] = true;
                 has_split = true;
             } else {

@@ -608,6 +608,7 @@ impl<'a> Game<'a> {
         // whose `RefState.cell` differs from their placement, moved/created actors, active
         // effect targets, and actors with dispelled abilities.
         let placed = self.world.placed;
+        let forms = self.world.forms;
         let world_id = self.world.instance_id();
         let is_actor = |r: &FormId| placed.get(*r).is_some_and(|p| matches!(&p.sig, b"ACHR" | b"ACRE"));
         let loaded_revision = self.loaded_cells.revision();

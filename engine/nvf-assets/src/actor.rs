@@ -207,6 +207,8 @@ impl PartShape {
             ancestors: Vec::new(),
             own: Affine3A::IDENTITY,
             geometry_index: 0,
+            inverse_binds: None,
+            smp: None,
         }
     }
 }

@@ -95,6 +95,13 @@ enum HullGeometry {
     Tapered(TaperedCylinder),
 }
 
+/// Keep grazing rays within the GJK ray test's scaled tolerance.
+pub(crate) fn ray_bounds(aabb: Aabb) -> Aabb {
+    let extent = aabb.mins.abs().max(aabb.maxs.abs()).length().max(1.0);
+    let slop = Vector::splat(2.0 * rapier3d::parry::query::gjk::eps_tol() * extent);
+    Aabb::new(aabb.mins - slop, aabb.maxs + slop)
+}
+
 impl Hull {
     pub fn new(poly: ConvexPolyhedron) -> Hull {
         let quads = if has_wide_faces(&poly) {
