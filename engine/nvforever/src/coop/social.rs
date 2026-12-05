@@ -228,6 +228,19 @@ impl GameRule for Talk {
     }
 }
 
+/// A guest's audio message: its Pip-Boy station or the stations it hears, table 0, within
+/// the layout's bounds. The clock and the stations' lines are the host's to say.
+struct Audio;
+
+impl GameRule for Audio {
+    fn check(&self, _: &Ctx, _: u8, table: u32, blob: &[u8]) -> Verdict {
+        if table != 0 || !nvf_play::coop_audio::guest_may_send(blob) {
+            return Verdict::Drop(Reason::Rule("audio: not a guest's station message"));
+        }
+        Verdict::Accept
+    }
+}
+
 /// The host's checks on actions, for its guard ([`Actions::kind`]).
 pub(super) fn host_rules(open: Open) -> Actions {
     let mut a = Actions::default();
@@ -242,6 +255,9 @@ pub(super) fn host_rules(open: Open) -> Actions {
     super::tables::register(&mut a);
     // The shared roulette, slots and poker tables' asks (`super::casino_tables`).
     super::casino_tables::register(&mut a);
+    // [design: the guest's own Pip-Boy station on a change and every few seconds, its heard
+    // stations every few seconds; the clock and the lines are the host's only.]
+    a.register(game::AUDIO, Rate { burst: 8.0, per_sec: 2.0 }, Box::new(Audio));
     a
 }
 
