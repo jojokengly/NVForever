@@ -2583,6 +2583,11 @@ pub struct Game<'a> {
     /// References Rotate turned or SetScale resized in the latest [`Game::tick`], for the
     /// engine to draw at their new angle and size. Not saved.
     pub turned: BTreeSet<FormId>,
+    /// Player reference angle axes (`[0]` X pitch positive down, `[1]` Y, `[2]` Z heading
+    /// clockwise; radians in `RefState::rot` convention) written by scripts (`SetAngle`,
+    /// `SetAngleEx`, `RotateAroundPoint`, `Rotate`) since the engine last applied them to
+    /// the player view ([`Game::take_player_angles`]). Not saved.
+    pub player_angles: [Option<f32>; 3],
     /// The NPCs the save had seated, each with its furniture reference, for the engine to
     /// put back on at once (`Game::stand_everyone_up`, #3991). Filled by a load, taken once
     /// by the engine; not saved.
@@ -3830,6 +3835,7 @@ impl<'a> Game<'a> {
             teleported: BTreeSet::new(),
             rotations: BTreeMap::new(),
             turned: BTreeSet::new(),
+            player_angles: [None; 3],
             saved_seats: BTreeMap::new(),
             cell_resets: Vec::new(),
             level_news: Vec::new(),
