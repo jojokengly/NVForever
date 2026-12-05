@@ -353,6 +353,7 @@ pub fn run() {
     app.add_plugins((
         nvf_assets::ArchivePlugin(archives),
         crate::terminal_view::DialogueTerminalPlugin,
+        crate::refraction::RefractionPlugin,
     ));
     if matches!(args.theme.as_str(), "Wrist Terminal" | "Classic") {
         actor_provider(&mut app, &install, &args);

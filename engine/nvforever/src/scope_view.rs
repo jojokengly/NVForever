@@ -376,7 +376,7 @@ fn settle_picture(mut commands: Commands, scope: Res<Scope>, mut check: ResMut<P
 
 /// A camera of the 2D picture, while it has not drawn the picture yet.
 #[derive(Component, Default)]
-struct PictureCamera {
+pub(crate) struct PictureCamera {
     frames: u32,
 }
 
@@ -621,7 +621,7 @@ fn overlay_image(images: &mut Assets<Image>, size: UVec2, fill: [u8; 4]) -> Hand
     images.add(image)
 }
 
-fn spawn_scope_camera(commands: &mut Commands, name: &'static str, order: isize, clear: Color, target: Handle<Image>, place: Affine3A, layer: RenderLayers) -> Entity {
+pub(crate) fn spawn_scope_camera(commands: &mut Commands, name: &'static str, order: isize, clear: Color, target: Handle<Image>, place: Affine3A, layer: RenderLayers) -> Entity {
     let to = |p: Vec3| place.transform_point3(p);
     let eye = Vec3::new(0.0, -1000.0, 0.0);
     // No MSAA and no transmission: each would add window-sized targets while the camera is

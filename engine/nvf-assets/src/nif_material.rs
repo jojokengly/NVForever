@@ -152,7 +152,7 @@
 
 use bevy::asset::{load_internal_asset, uuid_handle};
 use bevy::mesh::MeshVertexBufferLayoutRef;
-use bevy::pbr::{ExtendedMaterial, MaterialExtension, MaterialExtensionKey, MaterialExtensionPipeline, MaterialPlugin, MeshPipelineKey};
+use bevy::pbr::{ExtendedMaterial, MaterialExtension, MaterialExtensionKey, MaterialExtensionPipeline, MaterialPlugin, MeshPipelineKey, ScreenSpaceTransmission};
 use bevy::prelude::*;
 use bevy::render::render_resource::{AsBindGroup, ShaderType, CompareFunction, DepthBiasState, FragmentState,RenderPipelineDescriptor, SpecializedMeshPipelineError};
 use bevy::shader::{ShaderDefVal, ShaderRef};
@@ -1665,8 +1665,8 @@ fn respecialize_on_hdr_switch(mut seen: Local<bool>, mut materials: ResMut<Asset
 ///
 /// The game adds colour × alpha to the frame's display values [hypothesis,
 /// docs/spec-notes/nif.md §6 "Additive blend"]. Bevy adds linear light, so the shader
-/// reads the frame behind the shape (Bevy's copy of the opaque frame, which
-/// [`TransmissionAnchor`] keeps in every view), adds in display values and returns the
+/// reads the frame behind the shape (Bevy's copy of the opaque frame, requested by
+/// [`TransmissionAnchor`]), adds in display values and returns the
 /// difference in linear light. The sum is held to [`ADD_DISPLAY_MAX`] (or the frame's
 /// own value, if brighter).
 pub fn add_display(colour: Vec3, alpha: f32, behind: Vec3) -> Vec3 {
@@ -1729,13 +1729,12 @@ impl Plugin for NifMaterialPlugin {
         // and by this crate's nif_material.wesl only with TERRAIN_ANTI_TILING.
         load_internal_asset!(app, crate::terrain_sampling::SAMPLING_SHADER, "terrain_sampling.wesl", |s, _| Shader::from_wesl(s, "embedded://nvf_assets/terrain_sampling.wesl"));
         load_internal_asset!(app, crate::terrain_sampling::PBR_SHADER, "terrain_pbr.wesl", |s, _| Shader::from_wesl(s, "embedded://nvf_assets/terrain_pbr.wesl"));
-        // Every 3D camera gets the view transmission texture, as each one had before Bevy
-        // 0.20 made `ScreenSpaceTransmission` opt-in: the refraction here and the water
-        // (nvforever water.rs) read it, and their shaders bind it unconditionally.
-        app.register_required_components::<Camera3d, bevy::pbr::ScreenSpaceTransmission>();
+        // [design] Keep the shader binding in every view. Views using only the
+        // fallback texture skip preparing and copying the opaque frame.
+        app.register_required_components_with::<Camera3d, ScreenSpaceTransmission>(|| ScreenSpaceTransmission { steps: 0, ..default() });
         app.add_plugins(MaterialPlugin::<NifMaterial>::default())
             .init_resource::<BlendedCutouts>()
-            .add_systems(Startup, spawn_transmission_anchor)
+            .init_resource::<TransmissionAnchorAssets>()
             .add_systems(Update, respecialize_on_hdr_switch)
             .add_systems(PostUpdate, (apply_blended_cutouts.in_set(BlendedCutoutSystems), see_through_casts_no_shadow.in_set(SeeThroughShadowSystems)));
         // The authored materials' debug switches are read once, at the start, and the run's
@@ -1778,45 +1777,65 @@ pub fn see_through_shadow_system() -> bevy::ecs::schedule::ScheduleConfigs<bevy:
     see_through_casts_no_shadow.in_set(SeeThroughShadowSystems)
 }
 
-/// Keeps Bevy's copy of the opaque frame (the view transmission texture) in every 3D
-/// view, for additive shapes to read what lies behind them ([`add_display`]). Bevy makes
-/// the copy only for a view with something in its transmissive phase (an opaque material
-/// that reads the texture: water, refracting shapes); without it the shader reads a white
-/// stand-in. This is such a material on a triangle of no area, in every render layer and
-/// never culled, so it draws nothing [engineering choice; cost: one copy of the frame per
-/// view and frame, which a view with water in sight made already].
+/// Whether the additive shader samples the opaque frame for display-space blending.
+pub fn needs_add_display_transmission(material: &NifMaterial) -> bool {
+    material.base.alpha_mode == AlphaMode::Add && !material.extension.add_linear
+}
+
+/// Whether the NIF shader refracts or Bevy queues the material as a transmission reader.
+pub fn needs_refract_transmission(material: &NifMaterial) -> bool {
+    material.extension.refract || material.base.specular_transmission > 0.0
+}
+
+/// A zero-area transmissive mesh that requests an opaque copy for shader readers
+/// such as display-space additive meshes, even while native materials prepare [design].
 #[derive(Component)]
 pub struct TransmissionAnchor;
 
-/// Render layers the anchor is in: every layer a view of the game uses.
-const ANCHOR_LAYERS: usize = 32;
+/// Prepare the small mesh and material ahead of visibility so a view can queue the
+/// anchor on the first frame it needs a copy.
+#[derive(Resource)]
+pub struct TransmissionAnchorAssets {
+    mesh: Handle<Mesh>,
+    material: Handle<NifMaterial>,
+}
 
-fn spawn_transmission_anchor(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials: ResMut<Assets<NifMaterial>>) {
-    use bevy::asset::RenderAssetUsages;
-    use bevy::mesh::PrimitiveTopology;
-    let mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD)
-        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, vec![[0.0f32; 3]; 3])
-        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0f32, 0.0, 1.0]; 3])
-        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, vec![[0.0f32; 2]; 3]);
-    // Opaque and reading the texture (specular transmission), so in the transmissive
-    // phase; the refraction pipeline writes no depth, and every fragment would fall below
-    // the cut.
-    let material = NifMaterial {
-        base: StandardMaterial { base_color: Color::NONE, unlit: true, specular_transmission: 1.0, ..default() },
-        extension: NifSurface { refract: true, alpha_cut: 1.0, ..default() },
-    };
-    commands.spawn((
-        Name::new("Transmission anchor"),
-        TransmissionAnchor,
-        Mesh3d(meshes.add(mesh)),
-        MeshMaterial3d(materials.add(material)),
-        Transform::IDENTITY,
-        Visibility::Visible,
-        bevy::camera::visibility::NoFrustumCulling,
-        bevy::camera::visibility::RenderLayers::from_layers(&(0..ANCHOR_LAYERS).collect::<Vec<_>>()),
-        bevy::light::NotShadowCaster,
-        bevy::light::NotShadowReceiver,
-    ));
+impl FromWorld for TransmissionAnchorAssets {
+    fn from_world(world: &mut World) -> Self {
+        use bevy::asset::RenderAssetUsages;
+        use bevy::mesh::PrimitiveTopology;
+
+        let mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, vec![[0.0f32; 3]; 3])
+            .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0f32, 0.0, 1.0]; 3])
+            .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, vec![[0.0f32; 2]; 3]);
+        let material = NifMaterial {
+            base: StandardMaterial { base_color: Color::NONE, unlit: true, specular_transmission: 1.0, ..default() },
+            extension: NifSurface { refract: true, alpha_cut: 1.0, ..default() },
+        };
+        Self {
+            mesh: world.resource_mut::<Assets<Mesh>>().add(mesh),
+            material: world.resource_mut::<Assets<NifMaterial>>().add(material),
+        }
+    }
+}
+
+impl TransmissionAnchorAssets {
+    /// Create the world-layer anchor when a caller first needs it.
+    pub fn spawn(&self, commands: &mut Commands) -> Entity {
+        commands.spawn((
+            Name::new("Transmission anchor"),
+            TransmissionAnchor,
+            Mesh3d(self.mesh.clone()),
+            MeshMaterial3d(self.material.clone()),
+            Transform::IDENTITY,
+            Visibility::Hidden,
+            bevy::camera::visibility::NoFrustumCulling,
+            bevy::camera::visibility::RenderLayers::layer(0),
+            bevy::light::NotShadowCaster,
+            bevy::light::NotShadowReceiver,
+        )).id()
+    }
 }
 
 /// Whether a material is see-through: blended, added or multiplied onto what lies behind

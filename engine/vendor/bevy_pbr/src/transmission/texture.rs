@@ -2,6 +2,7 @@ use bevy_core_pipeline::core_3d::{AlphaMask3d, Opaque3d, Transparent3d};
 use bevy_ecs::{
     component::Component,
     entity::Entity,
+    query::{Has, Or, With},
     system::{Commands, Query, Res, ResMut},
 };
 use bevy_image::ToExtents;
@@ -35,40 +36,42 @@ pub fn prepare_core_3d_transmission_textures(
     alpha_mask_3d_phases: Res<ViewBinnedRenderPhases<AlphaMask3d>>,
     transmissive_3d_phases: Res<ViewSortedRenderPhases<Transmissive3d>>,
     transparent_3d_phases: Res<ViewSortedRenderPhases<Transparent3d>>,
-    views_3d: Query<(
-        Entity,
-        &ExtractedCamera,
-        &ScreenSpaceTransmission,
-        &ExtractedView,
-    )>,
+    views_3d: Query<
+        (
+            Entity,
+            Option<(&ExtractedCamera, &ScreenSpaceTransmission, &ExtractedView)>,
+            Has<ViewTransmissionTexture>,
+        ),
+        Or<(With<ScreenSpaceTransmission>, With<ViewTransmissionTexture>)>,
+    >,
 ) {
     let mut textures = <HashMap<_, _>>::default();
-    for (entity, camera, transmission, view) in &views_3d {
-        if !opaque_3d_phases.contains_key(&view.retained_view_entity)
-            || !alpha_mask_3d_phases.contains_key(&view.retained_view_entity)
-            || !transparent_3d_phases.contains_key(&view.retained_view_entity)
-        {
+    for (entity, settings, has_texture) in &views_3d {
+        let active = settings.and_then(|(camera, transmission, view)| {
+            let id = &view.retained_view_entity;
+            // Sorted before PrepareResources: items reading the copy follow those contributing to it.
+            let has_reader = transmissive_3d_phases
+                .get(id)
+                .and_then(|phase| phase.items.last())
+                .is_some_and(|(_, item)| !item.before_copy);
+            if transmission.steps == 0
+                || !has_reader
+                || !opaque_3d_phases.contains_key(id)
+                || !alpha_mask_3d_phases.contains_key(id)
+                || !transparent_3d_phases.contains_key(id)
+            {
+                return None;
+            }
+            Some((camera, view, camera.physical_target_size?))
+        });
+        let Some((camera, view, physical_target_size)) = active else {
+            // NVForever demand-driven transmission: release the old binding when the
+            // view stops needing the copy, so the cache can reclaim the texture.
+            if has_texture {
+                commands.entity(entity).remove::<ViewTransmissionTexture>();
+            }
             continue;
         };
-
-        let Some(transmissive_3d_phase) = transmissive_3d_phases.get(&view.retained_view_entity)
-        else {
-            continue;
-        };
-
-        let Some(physical_target_size) = camera.physical_target_size else {
-            continue;
-        };
-
-        // Don't prepare a transmission texture if the number of steps is set to 0
-        if transmission.steps == 0 {
-            continue;
-        }
-
-        // Sorted before PrepareResources: items reading the copy follow those contributing to it.
-        if transmissive_3d_phase.items.last().is_none_or(|(_, item)| item.before_copy) {
-            continue;
-        }
 
         let cached_texture = textures
             .entry(camera.target.clone())

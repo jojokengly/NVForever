@@ -309,6 +309,10 @@ passes and copies it once: three resolves and a copy where one resolve to the tr
 texture and one to the main texture are read. Without multisampling, with a resolution
 override, or when the transparent phase is empty, upstream's path runs unchanged.
 
+Demand-driven transmission is marked `NVForever demand-driven transmission` in
+`src/transmission/texture.rs`. It removes the retained `ViewTransmissionTexture` when
+the view no longer needs an opaque copy so the texture cache can reclaim it.
+
 [documented: `bevy_pbr/src/material.rs`, `decal/forward.rs`, `transmission/`]
 A forward decal can opt into the scene color used for refraction. The transmission
 phase draws these decals over the opaque receivers before its first texture copy.

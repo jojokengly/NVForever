@@ -2673,6 +2673,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         // actors and scripts are ready (nvf_play::loading::StartCover).
         app.insert_resource(nvf_play::loading::StartCover);
     }
+    app.add_plugins(refraction::RefractionPlugin);
     if let Some(data) = play {
         // Travel reloads cells before streaming runs again; the play systems run in
         // nvf-play's own sets.
@@ -2713,8 +2714,6 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         // Effect shaders and actor alpha scripts and magic effects ask for (effect_shaders.rs).
         app.add_plugins(effect_shaders::EffectShadersPlugin);
         app.add_plugins(vats_highlight::VatsHighlightPlugin);
-        // How many refracting meshes are in view, for the log (refraction.rs).
-        app.add_plugins(refraction::RefractionPlugin);
         // The lock and the bobby pin of the lockpicking menu (lockpick_view.rs).
         app.add_plugins(lockpick_view::LockpickViewPlugin);
         // The table, wheel and chips of the roulette menu (roulette_view.rs).
