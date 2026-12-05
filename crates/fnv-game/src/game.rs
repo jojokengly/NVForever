@@ -1903,6 +1903,7 @@ pub(crate) struct ActorEffectInputs {
 
 pub struct Game<'a> {
     pub data: &'a GameData,
+    pub(crate) code_mod_runtime: Option<std::sync::Arc<dyn functions::codemod::Runtime>>,
     /// The script extender's strings and arrays by id (fnv_script::vm::ExtStore;
     /// docs/spec-notes/ext-values.md), saved with the game (`GameSnapshot::ext`).
     pub ext: fnv_script::vm::ExtStore,
@@ -3523,6 +3524,7 @@ impl<'a> Game<'a> {
         crate::stewie_inis::apply_modular_game_settings_to_world(&mut world);
         let mut game = Game {
             data,
+            code_mod_runtime: None,
             ext: Default::default(),
             udf: Vec::new(),
             lambdas: Vec::new(),
@@ -5155,6 +5157,21 @@ impl<'a> Game<'a> {
 
     fn run_function_here(&mut self, f: &fnv_script::vm::XVal, on: Option<Value>, args: Vec<fnv_script::vm::XVal>, caller: Option<FormId>, (ctx, seconds): (RunCtx, Option<f64>)) -> Result<fnv_script::vm::XVal, String> {
         use fnv_script::vm::XVal;
+        if let XVal::Str(name) = f {
+            if let Some(runtime) = self.code_mod_runtime.clone() {
+                let context = Ctx {
+                    unit: caller.and_then(|form| self.data.script(form)).map_or_else(|| "Call".into(), |unit| unit.shared_key().clone()),
+                    opcode: 0,
+                    on: on.map(|value| value.as_form().map(FormId).ok_or_else(|| VmError::NoReference("call".into()).to_string())).transpose()?,
+                    self_ref: ctx.self_ref,
+                    action_ref: ctx.action_ref,
+                    quest: ctx.quest,
+                    inst: None,
+                    in_condition: false,
+                };
+                return runtime.call(self, name, &context, args);
+            }
+        }
         let id = match f {
             XVal::Ref(id) => *id,
             XVal::Num(x) => *x as u32,
@@ -8945,6 +8962,7 @@ impl<'a> Game<'a> {
                 self.call_result(ctx, r, functions::end_unread(outer))
             }
             Some(Kind::NoOp(_)) => Ok(Value::ZERO),
+            Some(Kind::CodeMod { .. }) => unreachable!("code mods have no opcode"),
             Some(Kind::Stub(_)) => {
                 *self.stubbed.entry(ctx.opcode).or_default() += 1;
                 self.stub_note(ctx, args);
