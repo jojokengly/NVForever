@@ -35,6 +35,7 @@ use std::sync::Arc;
 
 pub use fnv_world::alt_textures::AltTexture;
 mod attachment;
+mod residency;
 pub mod geometry;
 pub use attachment::ModelObject;
 
@@ -992,6 +993,10 @@ pub type MeshAndMaterial = (Handle<Mesh>, Handle<NifMaterial>);
 #[derive(Resource, Default)]
 pub struct ModelCache {
     map: HashMap<String, Option<Arc<PreparedModel>>>,
+    cpu_models: HashMap<String, Arc<residency::CpuModel>>,
+    /// Includes requests waiting for GPU texture admission. Such callers can release
+    /// their temporary model Arc before they spawn a persistent scene owner.
+    requested_cpu: HashSet<String>,
     /// The particle systems of files by archive path (`particles.rs`).
     pub(crate) particles: HashMap<String, Option<Arc<crate::particles::PreparedParticles>>>,
     /// The meshes of morphing shapes (`morph.rs`), rewritten every frame.
@@ -1029,10 +1034,14 @@ impl ModelCache {
         self.billboards.insert(id, b);
     }
     pub fn len(&self) -> usize {
-        self.map.len()
+        self.map.len() + self.cpu_models.len()
     }
     pub fn is_empty(&self) -> bool {
-        self.map.is_empty()
+        self.map.is_empty() && self.cpu_models.is_empty()
+    }
+
+    fn cache_request_in_flight(&self, key: &str) -> bool {
+        self.fetching.contains_key(key) || self.fetched.contains_key(key)
     }
 
     /// Models being prepared on worker threads or waiting to be taken in.
@@ -1042,21 +1051,56 @@ impl ModelCache {
 
     /// Prepared models held now (remembered failures not counted).
     pub fn held(&self) -> usize {
-        self.map.values().filter(|m| m.is_some()).count()
+        self.map.values().filter(|m| m.is_some()).count() + self.cpu_models.len()
     }
 
     /// Drop the prepared models and tree billboards nothing else holds, after their grace
     /// time (`crate::release`); the number dropped.
-    pub fn release(&mut self, s: &mut crate::release::ModelSweeps, hints: &mut crate::release::ImageHints, materials: &Assets<NifMaterial>, now: f64, keep: crate::release::KeepLimits) -> usize {
+    pub fn release(&mut self, s: &mut crate::release::ModelSweeps, hints: &mut crate::release::ImageHints, materials: &Assets<NifMaterial>, now: f64, keep: crate::release::KeepLimits, cpu: Option<(crate::release::KeepLimits, &TextureCache)>) -> usize {
         use crate::release::held_beyond;
-        let entries = self.map.iter().filter_map(|(k, m)| m.as_ref().map(|m| (k.clone(), model_in_use(m))));
-        let drop = s.models.sweep_timed(now, entries.collect::<Vec<_>>(), keep.secs, keep.max, |_| None);
-        for (k, since) in &drop {
-            if let Some(Some(m)) = self.map.remove(k) {
-                let rig = m.rig.iter().flat_map(|r| &r.shapes).map(|s| &s.material);
-                for h in m.shapes.iter().map(|s| &s.material).chain(rig) {
-                    hints.note(materials, h, *since, now);
-                }
+        let expired_cpu = if let Some((limit, _)) = cpu {
+            let entries = self.map.iter().filter_map(|(key, model)| {
+                let model = model.as_ref().filter(|m| residency::has_cpu(m))?;
+                Some((key.clone(), self.requested_cpu.contains(key) || model_in_use(model)))
+            }).chain(self.cpu_models.keys().map(|key| (key.clone(), self.cache_request_in_flight(key))));
+            s.cpu_models.sweep_timed(now, entries, limit.secs, limit.max, |_| None)
+        } else {
+            Vec::new()
+        };
+        let mut dropped_models = 0;
+        let mut expired_resident = HashMap::new();
+        for (key, since) in expired_cpu {
+            if self.cpu_models.remove(&key).is_some() {
+                dropped_models += 1;
+            } else {
+                expired_resident.insert(key, since);
+            }
+        }
+        let entries = self.map.iter().filter_map(|(key, model)| {
+            let model = model.as_ref()?;
+            Some((key.clone(), self.requested_cpu.contains(key) || model_in_use(model)))
+        });
+        let victims = s.models.sweep_timed(now, entries, keep.secs, keep.max, |_| None);
+        let mut image_keys = None;
+        for (key, since) in victims {
+            let model = self.map[&key].as_deref().expect("sweep only selects prepared entries");
+            // A resident model also has to pass the GPU sweep's reuse floor.
+            // CPU expiry decides whether a GPU victim may keep a template.
+            if let Some((_, textures)) = cpu.filter(|_| {
+                expired_resident.remove(&key).is_none() && residency::has_cpu(model)
+            }) {
+                let template = residency::can_demote(model).then(|| {
+                    let keys = image_keys.get_or_insert_with(|| textures.reloadable_images());
+                    residency::CpuModel::capture(model, materials, keys)
+                }).flatten();
+                let Some(template) = template else {
+                    s.models.keep_idle(key, since);
+                    continue;
+                };
+                self.cpu_models.insert(key.clone(), Arc::new(template));
+            }
+            residency::note_images(model, hints, materials, since, now);
+            if let Some(Some(m)) = self.map.remove(&key) {
                 for s in &m.shapes {
                     self.static_aabbs.remove(&s.mesh.id());
                 }
@@ -1066,7 +1110,12 @@ impl ModelCache {
                     }
                 }
             }
+            dropped_models += 1;
         }
+        for (key, since) in expired_resident {
+            s.cpu_models.keep_idle(key, since);
+        }
+        self.requested_cpu.clear();
         let entries = self.billboards.iter().filter_map(|(&k, b)| b.as_ref().map(|(m, t)| (k, held_beyond(m, 1) || held_beyond(t, 1))));
         let gone = s.billboards.sweep_timed(now, entries.collect::<Vec<_>>(), keep.secs, keep.max, |_| None);
         for (k, since) in &gone {
@@ -1093,7 +1142,7 @@ impl ModelCache {
                 }
             }
         }
-        drop.len() + gone.len() + fx.len()
+        dropped_models + gone.len() + fx.len()
     }
 }
 
@@ -1139,6 +1188,7 @@ fn model_in_use(m: &Arc<PreparedModel>) -> bool {
 /// The asset stores [`prepare_into`] puts a model's meshes, materials and skins into.
 pub(crate) trait ModelSink: TextureSource {
     fn data(&self) -> &GameData;
+    fn reload_texture(&mut self, key: &(String, TextureUsage)) -> Option<Handle<Image>>;
     fn mesh(&mut self, mesh: Mesh) -> Handle<Mesh>;
     fn material(&mut self, material: NifMaterial) -> Handle<NifMaterial>;
     fn bindposes(&mut self, binds: SkinnedMeshInverseBindposes) -> Handle<SkinnedMeshInverseBindposes>;
@@ -1184,6 +1234,10 @@ impl TextureSource for Stores<'_> {
 }
 
 impl ModelSink for Stores<'_> {
+    fn reload_texture(&mut self, key: &(String, TextureUsage)) -> Option<Handle<Image>> {
+        self.textures.textures.reload_key(key, self.textures.data, self.textures.images, self.textures.formats)
+    }
+
     fn data(&self) -> &GameData {
         self.textures.data
     }
@@ -1288,6 +1342,11 @@ impl TextureSource for Deferred {
 }
 
 impl ModelSink for Deferred {
+    fn reload_texture(&mut self, key: &(String, TextureUsage)) -> Option<Handle<Image>> {
+        crate::texture::worker_texture_key(key.clone(), &self.data, &self.cached, &self.workers, &self.providers.images, self.bc_supported)
+            .map(|(handle, _, _)| handle)
+    }
+
     fn data(&self) -> &GameData {
         &self.data
     }
@@ -1474,6 +1533,7 @@ pub struct ModelCtx<'w> {
     pub data: Res<'w, GameData>,
     pub formats: Option<Res<'w, CompressedImageFormatSupport>>,
     pub bindposes: ResMut<'w, Assets<SkinnedMeshInverseBindposes>>,
+    residency: Option<Res<'w, crate::release::ResidencyLimits>>,
 }
 
 impl ModelCtx<'_> {
@@ -1563,6 +1623,7 @@ impl ModelCtx<'_> {
     pub fn model_with_cpu_ready(&mut self, path: &str) -> Option<Option<Arc<PreparedModel>>> {
         let path = fnv_vfs::normalize(path);
         let key = model_key(&path, true, false, &[]);
+        self.touch_cpu(&key);
         if let Some(m) = self.cache.map.get(&key) {
             return Some(m.clone());
         }
@@ -1580,6 +1641,7 @@ impl ModelCtx<'_> {
     pub fn request_model_with_cpu(&mut self, path: &str) {
         let path = fnv_vfs::normalize(path);
         let key = model_key(&path, true, false, &[]);
+        self.touch_cpu(&key);
         let c = &self.cache;
         if !(c.map.contains_key(&key) || c.fetched.contains_key(&key) || c.fetching.contains_key(&key)) {
             self.fetch(key, path, true, Vec::new(), &mut None);
@@ -1599,6 +1661,12 @@ impl ModelCtx<'_> {
         self.load_as(path, false, first_person, swaps)
     }
 
+    fn touch_cpu(&mut self, key: &str) {
+        if self.residency.as_deref().is_some_and(|policy| policy.cpu_models.is_some()) {
+            self.cache.requested_cpu.insert(key.to_owned());
+        }
+    }
+
     fn load(&mut self, path: &str, keep_cpu: bool) -> Option<Arc<PreparedModel>> {
         self.load_as(path, keep_cpu, false, &[])
     }
@@ -1608,6 +1676,9 @@ impl ModelCtx<'_> {
         // The first-person copy is kept apart from the model's own, and so is each
         // retextured copy (by its list's hash).
         let key = model_key(&path, keep_cpu, first_person, swaps);
+        if keep_cpu {
+            self.touch_cpu(&key);
+        }
         if let Some(m) = self.cache.map.get(&key) {
             return m.clone();
         }
@@ -1617,7 +1688,8 @@ impl ModelCtx<'_> {
         if let Some(f) = self.cache.fetched.remove(&key) {
             return self.take_in(key, f);
         }
-        let m = match self.prepare(&path, keep_cpu, first_person, swaps) {
+        let reused = self.cache.cpu_models.remove(&key).and_then(|model| model.restore(&mut self.stores()));
+        let m = match reused.map_or_else(|| self.prepare(&path, keep_cpu, first_person, swaps), Ok) {
             Ok(m) => Some(Arc::new(m)),
             Err(e) => {
                 crate::guard::failed(&mut self.cache.failures, "model", format!("{key}: {e}"));
@@ -1665,8 +1737,10 @@ impl ModelCtx<'_> {
         }
         let (cached, providers) = shared.clone().expect("made above");
         let mut sink = self.deferred_with(cached, providers);
+        let template = self.cache.cpu_models.get(&key).cloned();
         let task = crate::read_pool::read_pool().spawn(async move {
-            let m = prepare_into(&mut sink, &path, keep_cpu, false, &swaps);
+            let reused = template.and_then(|model| model.restore(&mut sink));
+            let m = reused.map_or_else(|| prepare_into(&mut sink, &path, keep_cpu, false, &swaps), Ok);
             (m, sink.out)
         });
         self.cache.fetching.insert(key, task);
@@ -1784,6 +1858,10 @@ impl ModelCtx<'_> {
             return m.clone();
         }
         self.insert_deferred(out);
+        self.cache.cpu_models.remove(&key);
+        if m.as_ref().is_ok_and(residency::has_cpu) {
+            self.touch_cpu(&key);
+        }
         let m = match m {
             Ok(m) => Some(Arc::new(m)),
             Err(e) => {
@@ -2482,17 +2560,17 @@ mod tests {
         drop(shape);
         let (mut sweeps, mut hints) = (crate::release::ModelSweeps::default(), crate::release::ImageHints::default());
         // Drawn: kept however long.
-        assert_eq!(cache.release(&mut sweeps, &mut hints, &materials, 0.0, Default::default()), 0);
-        assert_eq!(cache.release(&mut sweeps, &mut hints, &materials, 500.0, Default::default()), 0);
+        assert_eq!(cache.release(&mut sweeps, &mut hints, &materials, 0.0, Default::default(), None), 0);
+        assert_eq!(cache.release(&mut sweeps, &mut hints, &materials, 500.0, Default::default(), None), 0);
         // A rig holding the Arc keeps it too.
         drop(spawned);
         let rig = cache.map["a.nif"].clone();
-        assert_eq!(cache.release(&mut sweeps, &mut hints, &materials, 600.0, Default::default()), 0);
+        assert_eq!(cache.release(&mut sweeps, &mut hints, &materials, 600.0, Default::default(), None), 0);
         drop(rig);
         // Unused: kept for the grace time, then dropped; the failure stays remembered.
-        assert_eq!(cache.release(&mut sweeps, &mut hints, &materials, 700.0, Default::default()), 0);
+        assert_eq!(cache.release(&mut sweeps, &mut hints, &materials, 700.0, Default::default(), None), 0);
         assert_eq!(cache.held(), 1);
-        assert_eq!(cache.release(&mut sweeps, &mut hints, &materials, 700.0 + crate::release::KEEP_UNUSED_SECS, Default::default()), 1);
+        assert_eq!(cache.release(&mut sweeps, &mut hints, &materials, 700.0 + crate::release::KEEP_UNUSED_SECS, Default::default(), None), 1);
         assert_eq!((cache.held(), cache.len()), (0, 1));
     }
 

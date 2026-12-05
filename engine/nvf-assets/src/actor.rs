@@ -311,12 +311,8 @@ pub struct ActorParts {
     preparing: HashMap<String, Task<PartPrepared>>,
     /// KF clips being read on a worker thread ([`ActorCtx::clip_ready`]).
     clip_reads: HashMap<String, Task<Result<Clip, String>>>,
-    /// Textures an actor's materials name beyond its parts' own (a part's or the race's
-    /// skin texture and the normal map beside it) being read on a worker thread
-    /// ([`ActorCtx::textures_ready`]), by resolved path; and those whose read gave
-    /// nothing (so an actor does not wait for them).
-    texture_reads: HashMap<String, Task<TextureFiles>>,
-    textures_unread: std::collections::HashSet<String>,
+    /// In-flight demand jobs for actor texture overrides, keyed by resolved path and role.
+    texture_reads: HashMap<(String, crate::texture::TextureUsage), Task<()>>,
     pub failures: Vec<String>,
 }
 
@@ -384,8 +380,6 @@ type Nif = Result<(NifFile, Vec<u8>, Decoded), String>;
 /// A part read off the main thread, with the bytes of the textures its texture sets name
 /// (for [`TextureCache::offer`]).
 /// Texture files read on a worker thread: (resolved path, bytes).
-type TextureFiles = Vec<(String, Vec<u8>)>;
-
 struct Fetched {
     nif: Nif,
     textures: Vec<(String, Vec<u8>)>,
@@ -469,22 +463,7 @@ impl ActorParts {
             self.fetched.insert(path, (f.nif, now));
         }
         self.fetched.retain(|_, (_, at)| now - *at < FETCHED_KEEP_SECS);
-        let mut read = Vec::new();
-        self.texture_reads.retain(|path, task| match check_ready(task) {
-            Some(files) => {
-                read.push((path.clone(), files));
-                false
-            }
-            None => true,
-        });
-        for (path, files) in read {
-            if !files.iter().any(|(p, _)| *p == path) {
-                self.textures_unread.insert(path);
-            }
-            for (t, bytes) in files {
-                textures.offer(t, bytes, now);
-            }
-        }
+        self.texture_reads.retain(|_, task| check_ready(task).is_none());
         // Harvest finished background KF clip prefetches into `self.clips` so subsequent
         // `ActorCtx::clip` calls hit cache with zero main-thread disk I/O [design].
         let mut clips_done = Vec::new();
@@ -849,28 +828,40 @@ impl ActorCtx<'_, '_> {
         ready
     }
 
-    /// Whether the textures at the NIF texture paths `paths` are loaded or read ahead, so
-    /// that a material made with one ([`Self::material_with_texture`]) reads no file on this
-    /// thread. The rest are read, with the normal map beside each, on a worker thread
-    /// (once), taken in by [`ActorParts::take_fetched`]. Missing files count as ready.
-    /// Reading a race's skin texture there cost an NPC 5-6 ms in the frame it was drawn
-    /// [observed 2026-11-07, #1429, Sierra Madre lobby].
+    /// Whether actor material overrides can load without reading their files here.
+    /// Decode on the shared worker pool as demand work, even with no speculative staging.
     pub fn textures_ready<'p>(&mut self, paths: impl IntoIterator<Item = &'p str>) -> bool {
+        use bevy::image::CompressedImageFormats;
+        use crate::texture::{TextureUsage, resolved_path};
+
+        // [design] Bound queued and in-flight demand work. Revisit waiting actors next frame.
+        const MAX_TEXTURE_JOBS: usize = 16;
         let mut ready = true;
         for raw in paths {
             let vfs = &self.models.data.vfs;
-            let path = crate::texture::resolved_path(raw, |p| vfs.exists(p));
-            if !vfs.exists(&path) || self.cache.textures_unread.contains(&path) || self.models.textures.has_or_ahead(&path) {
-                continue;
+            let path = resolved_path(raw, |p| vfs.exists(p));
+            let diffuse = vfs.exists(&path).then_some((path, TextureUsage::Color));
+            let normal = skin_normal_map(true, raw, |p| vfs.exists(p))
+                .map(|path| (resolved_path(&path, |p| vfs.exists(p)), TextureUsage::Normal));
+            for key in [diffuse, normal].into_iter().flatten() {
+                if self.models.textures.demand_ready(&key) {
+                    continue;
+                }
+                ready = false;
+                if self.cache.texture_reads.len() >= MAX_TEXTURE_JOBS || self.cache.texture_reads.contains_key(&key) {
+                    continue;
+                }
+                let job = key.clone();
+                let ahead = self.models.textures.take_read_ahead(&key.0);
+                let data = (*self.models.data).clone();
+                let workers = self.models.textures.worker_textures();
+                let images = self.models.images.get_handle_provider();
+                let bc = self.models.formats.as_deref().is_none_or(|f| f.0.contains(CompressedImageFormats::BC));
+                let task = crate::read_pool::read_pool().spawn(async move {
+                    workers.load_texture_file(job, &images, bc, |path| ahead.or_else(|| data.read(path)));
+                });
+                self.cache.texture_reads.insert(key, task);
             }
-            ready = false;
-            if self.cache.texture_reads.contains_key(&path) {
-                continue;
-            }
-            let normal = fnv_vfs::normal_map_beside(&path).filter(|n| vfs.exists(n) && !self.models.textures.has_or_ahead(n));
-            let (data, job) = ((*self.models.data).clone(), path.clone());
-            let task = crate::read_pool::read_pool().spawn(async move { [Some(job), normal].into_iter().flatten().filter_map(|p| data.read(&p).map(|b| (p, b))).collect() });
-            self.cache.texture_reads.insert(path, task);
         }
         ready
     }
@@ -2805,5 +2796,43 @@ mod upb_tests {
         assert_eq!(upb_bone(&strings, "Backpack", &by_name), Some(7));
         assert_eq!(upb_bone(&strings, "Minigun", &by_name), None);
         assert_eq!(upb_bone(&strings, "Barrel", &by_name), None);
+    }
+}
+
+#[cfg(test)]
+mod demand_texture_tests {
+    use super::*;
+    use bevy::ecs::system::SystemState;
+
+    #[test]
+    fn actor_texture_demand_load_stays_async_with_zero_read_ahead_budget() {
+        let files = crate::texture::bc5_tests::OwnedData::new();
+        let mut world = World::new();
+        world.insert_resource(files.data.clone());
+        world.init_resource::<crate::model::ModelCache>();
+        world.init_resource::<Assets<Mesh>>();
+        world.init_resource::<Assets<NifMaterial>>();
+        world.init_resource::<Assets<Image>>();
+        world.init_resource::<Assets<SkinnedMeshInverseBindposes>>();
+        world.init_resource::<crate::texture::TextureCache>();
+        world.resource_mut::<crate::texture::TextureCache>().set_residency(
+            crate::release::ResidencyLimits { read_ahead_bytes: 0, ..default() },
+            false,
+        );
+
+        let mut state = SystemState::<ModelCtx>::new(&mut world);
+        let mut models = state.get_mut(&mut world).unwrap();
+        let mut parts = ActorParts::default();
+        let mut actor = ActorCtx { models: &mut models, cache: &mut parts };
+        let path = r"textures\old.dds";
+        assert!(!actor.textures_ready([path]));
+        assert_eq!(actor.cache.texture_reads.len(), 1);
+        let (_, task) = actor.cache.texture_reads.drain().next().unwrap();
+        bevy::tasks::block_on(task);
+
+        assert!(actor.textures_ready([path]));
+        let models = &mut *actor.models;
+        assert_eq!(models.textures.take_workers(&mut models.images, 0.0), 1);
+        assert!(models.textures.get(path, true, &models.data, &mut models.images, None).is_some());
     }
 }

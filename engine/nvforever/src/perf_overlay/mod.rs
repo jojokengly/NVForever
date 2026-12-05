@@ -300,7 +300,7 @@ fn sample(
     let vram_mb = budget.as_ref().and_then(|b| b.vram_use_mb);
     let ram_share = budget.as_ref().and_then(|b| b.ram_share);
     let vram_share = vram_mb.map(|(used, b)| used as f64 / b.max(1) as f64);
-    let (vram_warn, ram_warn) = readings::pressed_rows(budget.as_ref().is_some_and(|b| b.pressed), vram_share, ram_share);
+    let (vram_warn, ram_warn) = readings::pressed_rows(budget.as_ref().is_some_and(|b| b.pressed()), vram_share, ram_share);
     let o = &mut *overlay;
     let upscale = o.readings.upscale.take();
     o.readings = Readings { frame, cpu: got.cpu, game_cores: got.cores, gpu: got.gpu, gpu_game: got.gpu_game, vram_mb, game_ram_mb: got.ram_mb, ram_share, vram_warn, ram_warn, split, loaded, upscale };

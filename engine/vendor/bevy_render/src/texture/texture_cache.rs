@@ -88,7 +88,8 @@ impl TextureCache {
                     }
                 }
 
-                let texture = render_device.create_texture(&entry.key().clone());
+                let texture = render_device.create_texture(entry.key());
+                tracing::trace!("render target residency: allocated {} estimated bytes for {:?}", texture_bytes(entry.key()), entry.key().label);
                 let default_view = texture.create_view(&TextureViewDescriptor::default());
                 let (depth_view, stencil_view) =
                     create_cached_aspect_views(&texture, entry.key().format);
@@ -109,6 +110,7 @@ impl TextureCache {
             }
             Entry::Vacant(entry) => {
                 let texture = render_device.create_texture(entry.key());
+                tracing::trace!("render target residency: allocated {} estimated bytes for {:?}", texture_bytes(entry.key()), entry.key().label);
                 let default_view = texture.create_view(&TextureViewDescriptor::default());
                 let (depth_view, stencil_view) =
                     create_cached_aspect_views(&texture, entry.key().format);
@@ -130,6 +132,32 @@ impl TextureCache {
         }
     }
 
+    /// Drop the pool's idle references under memory pressure. A texture requested by any
+    /// view this frame is excluded. Existing render passes still hold their own references.
+    /// Keep at least two idle frames of grace. Returns estimated bytes retired.
+    pub fn trim_idle(&mut self, keep_idle_frames: usize) -> u64 {
+        let keep_idle_frames = keep_idle_frames.max(2);
+        let mut bytes = 0u64;
+        self.textures.retain(|descriptor, textures| {
+            textures.retain(|entry| {
+                if entry.taken || entry.frames_since_last_use < keep_idle_frames {
+                    return true;
+                }
+                bytes = bytes.saturating_add(texture_bytes(descriptor));
+                false
+            });
+            !textures.is_empty()
+        });
+        bytes
+    }
+
+    /// Estimated bytes currently held by the pool.
+    pub fn estimated_bytes(&self) -> u64 {
+        self.textures.iter().map(|(descriptor, textures)| {
+            texture_bytes(descriptor).saturating_mul(textures.len() as u64)
+        }).sum()
+    }
+
     /// Returns `true` if the texture cache contains no textures.
     pub fn is_empty(&self) -> bool {
         self.textures.is_empty()
@@ -147,6 +175,19 @@ impl TextureCache {
             !textures.is_empty()
         });
     }
+}
+
+fn texture_bytes(descriptor: &TextureDescriptor<'_>) -> u64 {
+    let (bw, bh) = descriptor.format.block_dimensions();
+    let block_bytes = u64::from(descriptor.format.block_copy_size(None).unwrap_or(4));
+    (0..descriptor.mip_level_count).map(|level| {
+        let size = descriptor.size.mip_level_size(level, descriptor.dimension);
+        u64::from(size.width.div_ceil(bw))
+            * u64::from(size.height.div_ceil(bh))
+            * u64::from(size.depth_or_array_layers)
+            * block_bytes
+            * u64::from(descriptor.sample_count)
+    }).sum()
 }
 
 /// Updates the [`TextureCache`] to only retains recently used textures.
