@@ -396,6 +396,8 @@ pub fn check_views_need_specialization(
             Has<NvfSkinAlbedoBindings>,
             // NVForever Bend screen-space shadows.
             Has<NvfBendShadowsBindings>,
+            // NVForever RT effects.
+            Has<NvfRtEffectsBindings>,
         ),
     )>,
     mut seen_views: Local<HashSet<RetainedViewEntity>>,
@@ -425,6 +427,7 @@ pub fn check_views_need_specialization(
             nvf_rtgi_volume,
             nvf_skin_albedo,
             nvf_bend_shadows,
+            nvf_rt_effects,
         ),
     ) in views.iter_mut()
     {
@@ -509,6 +512,11 @@ pub fn check_views_need_specialization(
         // NVForever Bend screen-space shadows: as ambient occlusion above.
         if nvf_bend_shadows {
             view_key |= MeshPipelineKey::NVF_BEND_SHADOWS;
+        }
+
+        // NVForever RT effects: as the three above. No shader def follows from the bit.
+        if nvf_rt_effects {
+            view_key |= MeshPipelineKey::NVF_RT_EFFECTS;
         }
 
         if view.invert_culling {
@@ -3338,12 +3346,16 @@ bitflags::bitflags! {
         // them pushes its own.
         const NVF_RTGI_VOLUME                   = 1 << 30;
         // NVForever skin colour (engine/vendor/README.md): the view has
-        // `NvfSkinAlbedoBindings` (binding 51).
+        // `NvfSkinAlbedoBindings` (bindings 51-52).
         const NVF_SKIN_ALBEDO                   = 1 << 31;
         // NVForever Bend screen-space shadows: the view has
-        // `NvfBendShadowsBindings` (binding 53).
+        // `NvfBendShadowsBindings` (binding 57).
         const NVF_BEND_SHADOWS                  = 1 << 32;
-        const LAST_FLAG                         = Self::NVF_BEND_SHADOWS.bits();
+        // NVForever RT effects (engine/vendor/README.md): the view has
+        // `NvfRtEffectsBindings` (bindings 53-56). Sets no shader def: a material that
+        // traces pushes its own.
+        const NVF_RT_EFFECTS                    = 1 << 33;
+        const LAST_FLAG                         = Self::NVF_RT_EFFECTS.bits();
 
         const ALL_PREPASS_BITS                  = Self::DEPTH_PREPASS.bits()
                                                 | Self::NORMAL_PREPASS.bits()

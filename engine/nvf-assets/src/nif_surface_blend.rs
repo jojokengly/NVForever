@@ -823,6 +823,7 @@ impl MaterialExtension for NifSurfaceBlend {
         }
         // The landscape takes no bounce light, and this surface is partly the landscape's.
         rtgi_volume_opt_out(descriptor);
+        rt_effects_opt_out(descriptor);
         Ok(())
     }
 }

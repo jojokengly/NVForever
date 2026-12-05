@@ -222,7 +222,11 @@ mod talk_clips;
 mod readahead;
 mod reflection;
 mod reflection_sky;
+mod rtgi_collect;
 mod rtgi_volume;
+mod rtgi_window;
+mod rt_settings;
+mod rt_shadows;
 mod minimap_render;
 mod refraction;
 mod residents;
@@ -695,12 +699,14 @@ struct Args {
     /// Instead of --graphics: exactly these improvements on, by the settings page's keys
     /// (ambient-occlusion, fine-shadows, bloom, sharpen, anisotropic, light-shafts,
     /// water-reflections, water-effects, terrain-height-blend, terrain-anti-tiling, terrain-parallax, cloud-shadows, terrain-shadows, screen-space-shadows, heat-haze, desert-haze, volumetric-clouds, volumetric-light, interior-beams, aerial-perspective, night-sky-detail, distant-lights, physical-pbr,
-    /// subsurface-scattering, ssgi, and mesh-terrain-blend, which no look turns on) and choices (fxaa, smaa or taa instead of --msaa;
+    /// subsurface-scattering, ssgi, rt-bounce-light, rt-lamp-shadows, and mesh-terrain-blend, which no look turns on) and choices (fxaa, smaa or taa instead of --msaa;
     /// shadow-filter-hardware or shadow-filter-temporal; full-detail-7x7 or full-detail-9x9;
     /// distant-objects-8 or distant-objects-12; volumetric-clouds-performance or
-    /// volumetric-clouds-high instead of volumetric-clouds, which is Normal), for comparing them one at a time.
+    /// volumetric-clouds-high instead of volumetric-clouds, which is Normal; rt-bounce-look-softer or
+    /// rt-bounce-look-pronounced instead of the bounce light's Faithful look), for comparing them one at a time.
     /// The switches on in vanilla are left on unless named off: no-glow, no-eye-adaptation,
-    /// no-neon-glow, no-water-mirror, no-authored-materials, no-authored-reflections.
+    /// no-neon-glow, no-water-mirror, no-authored-materials, no-authored-reflections; the bounce
+    /// light's outdoor part, on in every preset, likewise: no-rt-bounce-light-outdoors.
     #[arg(long, value_delimiter = ',', conflicts_with = "graphics")]
     graphics_only: Option<Vec<String>>,
     /// Ambient occlusion on at this level whatever the look (--graphics, --graphics-only)
@@ -2240,6 +2246,12 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     nvf_assets::authored::set_screen_sss_off(nvf_assets::authored::screen_sss_env_off(dev_aids::var(nvf_assets::authored::SCREEN_SSS_ENV).as_deref()));
     app.add_systems(Startup, move || info!("subsurface scattering: {}", if !sss { "off" } else if nvf_assets::authored::sss_enabled() { "on" } else { "off (needs Physical lighting)" }));
     app.add_systems(Startup, move || info!("physical PBR: {}", if physical_pbr { "on" } else { "off" }));
+    // The ray-traced lighting rows (rt_settings.rs, #3009): the run's choice by the same rule,
+    // fixed before the bounce light and the RT effects are added (in play only) and
+    // before the lighting hooks are installed; the page's rows change the next start's.
+    let rt = rt_settings::decide(&graphics, play.is_some().then(|| settings::given_switches(&args, &command_line())).as_ref());
+    rt_settings::set(rt);
+    app.add_systems(Startup, move || info!("ray-traced lighting: {}", rt.words()));
     app.add_systems(Startup, move || info!("authored materials: {}", if authored { "on (sets under textures\\pbr\\ are used where a pack has them)" } else { "off (setting)" }));
     // Reflections on authored materials (#2981): the run's state by the same rule, fixed
     // before the first NIF pipeline (the opt-in def and the metallic factor); the world
@@ -2670,6 +2682,16 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         app.add_plugins(object_anims::ObjectAnimsPlugin);
         // The flashlight's light on the front of the player's body (flashlight.rs).
         app.add_plugins(flashlight::FlashlightPlugin);
+        // A room as the bounce light's solver takes it: only with its developer aid (rtgi_collect.rs).
+        rtgi_collect::add(&mut app, rtgi_collect::wanted());
+        // The bounce light solved on the GPU under the loading screen: only with its row or developer aid (rtgi_volume/entry.rs).
+        rtgi_volume::entry::add(&mut app);
+        // The exterior bounce light's window, solved a frame at a time: only with its row or developer aid (rtgi_window.rs).
+        rtgi_window::add(&mut app);
+        // The bounce light's budget: the driver's structure sizes and the ceiling's aid (rtgi_volume/budget.rs).
+        rtgi_volume::budget::configure();
+        // Ray-traced lamp shadows, slice S1a's plumbing: only with its developer aid (rt_shadows.rs).
+        rt_shadows::add(&mut app);
         // Textures scripts swap on references' shapes (texture_swap.rs).
         app.add_plugins(texture_swap::TextureSwapPlugin);
         // Effect shaders and actor alpha scripts and magic effects ask for (effect_shaders.rs).

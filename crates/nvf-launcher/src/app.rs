@@ -6911,6 +6911,33 @@ mod tests {
         assert!(rule_holds(&rule("frame-generation", &["DLSS"]), None, "dlss", "DLSS"));
         assert!(!rule_holds(&rule("upscaler", &["FSR 3.1", "DLSS"]), None, "Off", "Off"));
         assert!(rule_holds(&rule(nvf_settings_layout::DEVICE_ROW, &["Controller"]), None, "controller", "controller"));
+        // A switch on one of its choices, On or Off, as the game names them (#3009).
+        assert!(rule_holds(&rule("physical-pbr", &["Off"]), Some(&menu::Kind::Switch), "0", "0"));
+        assert!(!rule_holds(&rule("physical-pbr", &["Off"]), Some(&menu::Kind::Switch), "1", "1"));
+        assert!(rule_holds(&rule("physical-pbr", &["Off"]), None, "0", "0"));
+        assert!(!rule_holds(&rule("physical-pbr", &["Off"]), None, "1", "1"));
+        assert!(rule_holds(&rule("physical-pbr", &["On"]), None, "1", "1"));
+        // A built-in switch written by hand as the game also reads it (true/false, on/off,
+        // yes/no, any case): a switch all the same.
+        for on in ["true", "On", "yes"] {
+            assert!(!rule_holds(&rule("physical-pbr", &["Off"]), None, on, on), "{on}");
+            assert!(rule_holds(&rule("physical-pbr", &["On"]), None, on, on), "{on}");
+            assert!(rule_holds(&rule("glow", &[]), None, on, on), "{on}");
+        }
+        for off in ["false", "no", "FALSE"] {
+            assert!(rule_holds(&rule("physical-pbr", &["Off"]), None, off, off), "{off}");
+            assert!(!rule_holds(&rule("glow", &[]), None, off, off), "{off}");
+            assert!(!rule_holds(&rule("glow", &[]), Some(&menu::Kind::Switch), off, off), "{off}");
+        }
+        // The shared rules of #3009's rows under Physical lighting (built in, by the value): the
+        // lamp shadows and the bounce light outdoors greyed, the look not (it sets the bounce's
+        // gain there).
+        let live_under_physical = |key: &str| nvf_settings_layout::needs(key).into_iter().filter(|r| r.parent == "physical-pbr").all(|r| rule_holds(&menu::Rule::of(r, |w| w.to_string()), None, "1", "1"));
+        assert!(!live_under_physical("rt-lamp-shadows"), "greyed under Physical lighting");
+        assert!(!live_under_physical("rt-bounce-light-outdoors"), "greyed under Physical lighting");
+        let live_without_physical = |key: &str| nvf_settings_layout::needs(key).into_iter().filter(|r| r.parent == "physical-pbr").all(|r| rule_holds(&menu::Rule::of(r, |w| w.to_string()), None, "0", "0"));
+        assert!(live_without_physical("rt-lamp-shadows") && live_without_physical("rt-bounce-light-outdoors"), "live with Physical lighting off");
+        assert!(live_under_physical("rt-bounce-look"), "live under Physical lighting");
         // A switch on one of its choices, On or Off, as the INI keeps it (#5135).
         for kind in [Some(&menu::Kind::Switch), None] {
             assert!(rule_holds(&rule("terrain-anti-tiling", &["Off"]), kind, "0", "0"));

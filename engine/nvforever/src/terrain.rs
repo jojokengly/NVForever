@@ -696,6 +696,9 @@ impl MaterialExtension for TerrainLayers {
                 fragment.shader_defs.push("NVF_PHYSICAL_PBR".into());
             }
         }
+        // The exterior window's bounce volume (rtgi_volume.rs, #3009 exterior S3), in a view that
+        // has one: the ground beside a porch as the porch.
+        nvf_assets::nif_material::rtgi_ground_opt_in(descriptor, key.mesh_key, key.bind_group_data.surface_bake);
         Ok(())
     }
 }

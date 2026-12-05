@@ -34,6 +34,8 @@ fnv-font.workspace = true
 nvf-play.workspace = true
 # The bounce light volume the lighting reads, and its read on the CPU (rtgi_volume.rs, #3009).
 nvf-rtgi.workspace = true
+# The bounce light solved on the GPU with ray queries as a room is entered (rtgi_volume/entry.rs, #3009).
+nvf-rtgi-live.workspace = true
 nvf-coop.workspace = true
 # Online lobby codes as players type them (co-op's join screen, coop/connect.rs).
 nvf-signal = { path = "../../crates/nvf-signal" }

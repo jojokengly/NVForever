@@ -24,85 +24,104 @@ fn has_fn(compiled: &Compiled, needle: &str) -> bool {
         .any(|(_, f)| f.name.as_deref().is_some_and(|n| n.contains(needle)))
 }
 
+/// Every world material with the physical light loop as the game composes it (nvforever
+/// lights.rs): the bounce light's physical hook is in every Physical lighting run, ungated
+/// without authored reflections and gated, with the reflection gate after it, with them. Each
+/// compiles with and without an environment map, and where the game gives it `NVF_RTGI_VOLUME`
+/// (a NIF surface, nvf_assets `reads_rtgi_volume`; a landscape layer, `reads_rtgi_ground`; the
+/// folded landscape outdoors, `rtgi_ground_opt_in`) with the volume's def as well, reading the
+/// volume through `nvf_rtgi_physical`. Grass, trees and Bevy's own material never get the def,
+/// but compile with the hooked text all the same.
 #[test]
 fn every_world_material_compiles_with_physical_pbr() {
-    let mut compiler = Compiler::with_physical_pbr();
-    for (shader, extra) in [
-        ("nvf_assets/nif_material.wesl", &["NVF_PHYSICAL_PBR"][..]),
-        ("nvf_assets/nif_material.wesl", &["NVF_PHYSICAL_PBR", "MAY_DISCARD"][..]),
-        ("nvf_assets/nif_material.wesl", &["NVF_PHYSICAL_PBR", "FIRST_PERSON_DEPTH"][..]),
-        (
-            "nvf_assets/nif_material.wesl",
-            &["NVF_PHYSICAL_PBR", "FIRST_PERSON_DEPTH", "SHADE_LIGHT"][..],
-        ),
-        ("nvforever/terrain.wesl", &["NVF_PHYSICAL_PBR"][..]),
-        ("nvforever/grass.wesl", &[][..]),
-        // Canopy shading (part 3b of #3828's split).
-        ("nvforever/grass.wesl", &["NVF_PHYSICAL_PBR", "NVF_CANOPY", "VERTEX_UVS_B", "VERTEX_COLORS"][..]),
-        ("nvforever/tree.wesl", &["TREE_LEAVES"][..]),
-        ("nvforever/tree.wesl", &["TREE_LEAVES", "NVF_PHYSICAL_PBR", "NVF_CANOPY", "VERTEX_UVS_B", "VERTEX_COLORS"][..]),
-        ("nvforever/tree.wesl", &["TREE_LEAVES", "NVF_CROWN_SHADOW"][..]),
-        ("bevy_pbr/render/pbr.wesl", &[][..]),
-    ] {
-        for env_map in [false, true] {
-            for on in [false, true] {
-                let mut defs = extra.to_vec();
-                defs.push("DISTANCE_FOG");
-                if env_map {
-                    defs.push("ENVIRONMENT_MAP");
+    for gate in [false, true] {
+        let mut compiler = if gate { Compiler::with_physical_pbr_and_gate() } else { Compiler::with_physical_pbr() };
+        // (shader, defs, whether the game may give it the volume's def)
+        for (shader, extra, reads) in [
+            ("nvf_assets/nif_material.wesl", &["NVF_PHYSICAL_PBR"][..], true),
+            ("nvf_assets/nif_material.wesl", &["NVF_PHYSICAL_PBR", "MAY_DISCARD"][..], true),
+            ("nvf_assets/nif_material.wesl", &["NVF_PHYSICAL_PBR", "TERRAIN_LAYER", "BLEND_ALPHA"][..], true),
+            ("nvf_assets/nif_material.wesl", &["NVF_PHYSICAL_PBR", "FIRST_PERSON_DEPTH"][..], false),
+            (
+                "nvf_assets/nif_material.wesl",
+                &["NVF_PHYSICAL_PBR", "FIRST_PERSON_DEPTH", "SHADE_LIGHT"][..],
+                false,
+            ),
+            ("nvforever/terrain.wesl", &["NVF_PHYSICAL_PBR"][..], true),
+            ("nvforever/grass.wesl", &[][..], false),
+            // Canopy shading (part 3b of #3828's split).
+            ("nvforever/grass.wesl", &["NVF_PHYSICAL_PBR", "NVF_CANOPY", "VERTEX_UVS_B", "VERTEX_COLORS"][..], false),
+            ("nvforever/tree.wesl", &["TREE_LEAVES"][..], false),
+            ("nvforever/tree.wesl", &["TREE_LEAVES", "NVF_PHYSICAL_PBR", "NVF_CANOPY", "VERTEX_UVS_B", "VERTEX_COLORS"][..], false),
+            ("nvforever/tree.wesl", &["TREE_LEAVES", "NVF_CROWN_SHADOW"][..], false),
+            ("bevy_pbr/render/pbr.wesl", &[][..], false),
+        ] {
+            let nif = shader == "nvf_assets/nif_material.wesl";
+            for reflect in [false, true] {
+                // The opt-in def is a NIF surface's alone, and acts only with the gate.
+                if reflect && !(gate && nif) {
+                    continue;
                 }
-                if on {
-                    defs.push("NVF_AMBIENT_OCCLUSION");
+                for env_map in [false, true] {
+                    for rtgi in [false, true] {
+                        if rtgi && !reads {
+                            continue;
+                        }
+                        // The ambient occlusion's hook into the physical light loop (#3828's
+                        // split part 2, #4287).
+                        for on in [false, true] {
+                            let mut defs = extra.to_vec();
+                            defs.push("DISTANCE_FOG");
+                            if env_map {
+                                defs.push("ENVIRONMENT_MAP");
+                            }
+                            if on {
+                                defs.push("NVF_AMBIENT_OCCLUSION");
+                            }
+                            if reflect {
+                                defs.push("NVF_PBR_REFLECT");
+                            }
+                            if rtgi {
+                                defs.push("NVF_RTGI_VOLUME");
+                            }
+                            let compiled = compiler.compile(shader, &defs);
+                            let at = format!("{shader} {defs:?} (gate {gate})");
+                            assert_eq!(binds(&compiled, 43), on, "{at}: the uniform at binding 43");
+                            let first_person = defs.contains(&"FIRST_PERSON_DEPTH");
+                            assert_eq!(binds(&compiled, 44), on && !first_person, "{at}: the texture at binding 44");
+                            assert!(has_fn(&compiled, "Fd_OrenNayar"), "{at}: Fd_OrenNayar present in Naga module");
+                            assert!(has_fn(&compiled, "nvf_dielectric_E"), "{at}: nvf_dielectric_E present in Naga module");
+                            assert_eq!(
+                                has_fn(&compiled, "nvf_specular_ao"),
+                                // Behind the reflection gate only a surface that opts in reads the
+                                // cube, so only it keeps the cube's specular occlusion (#5131).
+                                env_map && on && (!gate || reflect),
+                                "{at}: nvf_specular_ao present iff ENVIRONMENT_MAP && NVF_AMBIENT_OCCLUSION, and behind the gate NVF_PBR_REFLECT"
+                            );
+                            assert_eq!(
+                                has_fn(&compiled, "nvf_physical_occlusion"),
+                                on && !first_person,
+                                "{at}: nvf_physical_occlusion present iff NVF_AMBIENT_OCCLUSION && !FIRST_PERSON_DEPTH"
+                            );
+                            // Physical lighting adds linear light: the plain multi-bounce fit, never the
+                            // display-value sum's decoded one (ssao_lighting.wesl, #5169).
+                            assert_eq!(has_fn(&compiled, "nvf_ao_multibounce_linear"), on, "{at}: the linear multi-bounce fit iff NVF_AMBIENT_OCCLUSION");
+                            assert!(!has_fn(&compiled, "nvf_ao_multibounce_display"), "{at}: no display-value multi-bounce under Physical lighting");
+                            // The hooked lines act only under the volume's def; with it the
+                            // physical bounce reads the volume (the uniform at 47, its texture
+                            // and sampler at 48 and 49), never the display-value light.
+                            assert_eq!(has_fn(&compiled, "nvf_rtgi_physical"), rtgi, "{at}: the physical bounce");
+                            assert!(!has_fn(&compiled, "nvf_rtgi_light"), "{at}: not the display-value light");
+                            for binding in [47, 48, 49] {
+                                assert_eq!(binds(&compiled, binding), rtgi, "{at}: binding {binding}");
+                            }
+                            assert!(
+                                compiled.module.entry_points.iter().any(|e| e.stage == naga::ShaderStage::Fragment),
+                                "{at}: a fragment entry point"
+                            );
+                        }
+                    }
                 }
-                let compiled = compiler.compile(shader, &defs);
-                assert_eq!(
-                    binds(&compiled, 43),
-                    on,
-                    "{shader} {defs:?}: the uniform at binding 43"
-                );
-                let first_person = defs.contains(&"FIRST_PERSON_DEPTH");
-                assert_eq!(
-                    binds(&compiled, 44),
-                    on && !first_person,
-                    "{shader} {defs:?}: the texture at binding 44"
-                );
-                assert!(
-                    has_fn(&compiled, "Fd_OrenNayar"),
-                    "{shader} {defs:?}: Fd_OrenNayar present in Naga module"
-                );
-                assert!(
-                    has_fn(&compiled, "nvf_dielectric_E"),
-                    "{shader} {defs:?}: nvf_dielectric_E present in Naga module"
-                );
-                assert_eq!(
-                    has_fn(&compiled, "nvf_specular_ao"),
-                    env_map && on,
-                    "{shader} {defs:?}: nvf_specular_ao present iff ENVIRONMENT_MAP && NVF_AMBIENT_OCCLUSION"
-                );
-                assert_eq!(
-                    has_fn(&compiled, "nvf_physical_occlusion"),
-                    on && !first_person,
-                    "{shader} {defs:?}: nvf_physical_occlusion present iff NVF_AMBIENT_OCCLUSION && !FIRST_PERSON_DEPTH"
-                );
-                // Physical lighting adds linear light: the plain multi-bounce fit, never the
-                // display-value sum's decoded one (ssao_lighting.wesl, #5169).
-                assert_eq!(
-                    has_fn(&compiled, "nvf_ao_multibounce_linear"),
-                    on,
-                    "{shader} {defs:?}: the linear multi-bounce fit iff NVF_AMBIENT_OCCLUSION"
-                );
-                assert!(
-                    !has_fn(&compiled, "nvf_ao_multibounce_display"),
-                    "{shader} {defs:?}: no display-value multi-bounce under Physical lighting"
-                );
-                assert!(
-                    compiled
-                        .module
-                        .entry_points
-                        .iter()
-                        .any(|e| e.stage == naga::ShaderStage::Fragment),
-                    "{shader} {defs:?}: a fragment entry point"
-                );
             }
         }
     }
@@ -200,6 +219,97 @@ fn the_gated_physical_light_loop_compiles_with_and_without_the_opt_in() {
                 compiled.module.entry_points.iter().any(|e| e.stage == naga::ShaderStage::Fragment),
                 "{defs:?}: a fragment entry point"
             );
+        }
+    }
+}
+
+#[test]
+fn split_skin_and_bounce_share_the_physical_light_loop() {
+    let mut compiler = Compiler::with_sss(true);
+    let defs = ["NVF_PHYSICAL_PBR", "ENVIRONMENT_MAP", "NVF_SKIN_SSS", "NVF_SKIN_SPLIT", "NVF_SKIN_ALBEDO", "DEPTH_PREPASS", "NVF_RTGI_VOLUME"];
+    let compiled = compiler.compile("nvf_assets/nif_material.wesl", &defs);
+    assert!(has_fn(&compiled, "nvf_rtgi_physical") && has_fn(&compiled, "nvf_skin_post_scatter"));
+    for binding in [47, 48, 49, 51, 52] {
+        assert!(binds(&compiled, binding), "binding {binding}");
+    }
+}
+
+/// Physical lighting without authored reflections, with the bounce light's physical hook
+/// (nvforever rtgi_volume/hook.rs `PHYSICAL_HOOK_EDITS`): a NIF material compiles with the
+/// volume's def, with and without an environment map in the view; where the view has a cube its
+/// diffuse light, and where it has none the flat ambient, goes through `nvf_rtgi_physical`,
+/// which reads the volume (bindings 47-49).
+#[test]
+fn the_physical_light_loop_compiles_with_the_rtgi_volume() {
+    let mut compiler = Compiler::with_physical_pbr_and_rtgi();
+    for extra in [&[][..], &["MAY_DISCARD"][..]] {
+        for env_map in [false, true] {
+            for rtgi in [false, true] {
+                let mut defs = vec!["NVF_PHYSICAL_PBR", "DISTANCE_FOG"];
+                defs.extend_from_slice(extra);
+                if env_map {
+                    defs.push("ENVIRONMENT_MAP");
+                }
+                if rtgi {
+                    defs.push("NVF_RTGI_VOLUME");
+                }
+                let compiled = compiler.compile("nvf_assets/nif_material.wesl", &defs);
+                assert!(
+                    compiled.module.entry_points.iter().any(|e| e.stage == naga::ShaderStage::Fragment),
+                    "{defs:?}: a fragment entry point"
+                );
+                // The uniform for F8's views wherever the def is; the texture and sampler
+                // where the cube's diffuse line or the flat ambient's reads the volume, which
+                // is with and without an environment map now.
+                assert_eq!(binds(&compiled, 47), rtgi, "{defs:?}: binding 47");
+                for binding in [48, 49] {
+                    assert_eq!(binds(&compiled, binding), rtgi, "{defs:?}: binding {binding}");
+                }
+                assert_eq!(has_fn(&compiled, "nvf_rtgi_physical"), rtgi, "{defs:?}: the physical bounce");
+                assert!(!has_fn(&compiled, "nvf_rtgi_light"), "{defs:?}: not the display-value light");
+            }
+        }
+    }
+}
+
+/// Physical lighting with authored reflections (the reflection gate, the default), with the
+/// bounce light's gated physical hook (nvforever rtgi_volume/hook.rs
+/// `PHYSICAL_GATED_HOOK_EDITS`) before the gate: a NIF material compiles with the volume's def
+/// for an authored material (the opt-in def `NVF_PBR_REFLECT`) and a plain surface, with and
+/// without an environment map in the view; in every one of them the flat ambient, which the gate
+/// gives every fragment of a world view (#5131), goes through `nvf_rtgi_physical`, which reads
+/// the volume (bindings 47-49).
+#[test]
+fn the_gated_physical_light_loop_compiles_with_the_rtgi_volume() {
+    let mut compiler = Compiler::with_physical_pbr_gate_and_rtgi();
+    for extra in [&[][..], &["MAY_DISCARD"][..]] {
+        for reflect in [false, true] {
+            for env_map in [false, true] {
+                for rtgi in [false, true] {
+                    let mut defs = vec!["NVF_PHYSICAL_PBR", "DISTANCE_FOG"];
+                    defs.extend_from_slice(extra);
+                    if reflect {
+                        defs.push("NVF_PBR_REFLECT");
+                    }
+                    if env_map {
+                        defs.push("ENVIRONMENT_MAP");
+                    }
+                    if rtgi {
+                        defs.push("NVF_RTGI_VOLUME");
+                    }
+                    let compiled = compiler.compile("nvf_assets/nif_material.wesl", &defs);
+                    assert!(
+                        compiled.module.entry_points.iter().any(|e| e.stage == naga::ShaderStage::Fragment),
+                        "{defs:?}: a fragment entry point"
+                    );
+                    assert_eq!(binds(&compiled, 47), rtgi, "{defs:?}: binding 47");
+                    for binding in [48, 49] {
+                        assert_eq!(binds(&compiled, binding), rtgi, "{defs:?}: binding {binding}");
+                    }
+                    assert_eq!(has_fn(&compiled, "nvf_rtgi_physical"), rtgi, "{defs:?}: the physical bounce");
+                    assert!(!has_fn(&compiled, "nvf_rtgi_light"), "{defs:?}: not the display-value light");
+                }
+            }
         }
     }
 }

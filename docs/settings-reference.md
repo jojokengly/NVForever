@@ -1569,6 +1569,79 @@ below cover them all.
 - Command-line switches: `--graphics-only`
 - More: docs/design/graphics-enhanced.md §3.27
 
+### `rt-bounce-light`: Ray-traced bounce light
+
+- On the page: On: lamp and Pip-Boy light bounce around rooms; outdoors, sheltered spots get
+  less sky light (not with Physical lighting yet). Needs ray tracing. Takes effect at the next
+  start.
+- In full: Indoors, each room's bounce light is solved on the GPU by ray tracing under its
+  loading screen (the screen waits for it up to 1.5 s, else the visit keeps the stock
+  light), and a lamp switched, moved or recoloured, or the Pip-Boy light, lights the room
+  again in play. Outdoors, with Bounce light outdoors on, a grid around the camera measures
+  how much of the sky each spot sees and takes the sky's light away where it is hidden
+  (alleys, porches, under roofs); not under Physical lighting yet. Needs a GPU and driver
+  with ray queries; on one without them, or short of a limit, the run keeps the stock light
+  and the row says the reason for the rest of the run (nothing is saved of it): while on it
+  can still be turned off, and once off it is greyed, so it cannot be turned on again on that
+  GPU (the same for the other three rows). Under Physical lighting it acts
+  with Reflections on authored materials on or off, and leaves a pack's reflections as they
+  are; with them on, in a view with the reflection cube a NIF surface that is not an authored
+  material gets no indirect light under Physical lighting, hence no bounce either. Read at the start. Off by default and in every preset; the original has no bounce light.
+- Command-line switches: `--graphics-only` (`rt-bounce-light`)
+- More: docs/design/rtgi-entry.md, docs/design/rtgi-live.md, docs/design/rtgi-volume.md
+- Registered in `engine/nvforever/src/rt_settings.rs`
+
+### `rt-bounce-light-outdoors`: Bounce light outdoors
+
+- On the page: On: alleys, porches and spots under roofs get less of the sky's light. Off:
+  the bounce light acts indoors only. Not with Physical lighting yet. Takes effect at the next
+  start.
+- In full: The exterior part of Ray-traced bounce light, on by default with it so it can be
+  turned off while it is new. Greyed while Ray-traced bounce light is off, while Physical
+  lighting is on (its light loop keeps the sky's own light outdoors, so the grid is not run
+  there), and with the reason when the device refused it in this run (while off: an On row
+  can still be turned off). Read at the start.
+- Command-line switches: `--graphics-only` (`no-rt-bounce-light-outdoors` turns it off)
+- More: docs/design/rtgi-volume.md "The exterior window"
+- Registered in `engine/nvforever/src/rt_settings.rs`
+
+### `rt-bounce-look`: Bounce light look
+
+- On the page: Faithful keeps each room's balance. Softer and Pronounced deepen the shade
+  under ledges, Pronounced most; with Physical lighting they make the bounce stronger
+  instead. Takes effect at the next start.
+- In full: Faithful (the default) is the bounce light as first tuned. Softer and Pronounced
+  let sheltered surfaces lose more of the cell's ambient light, keep the bounced light's
+  hue, and add short ray-traced contact shadows under overhangs (the counter's lip, shelves),
+  traced at half resolution; Pronounced traces five rays where Softer traces three, and
+  makes the Pip-Boy light's bounce 40% stronger. The contact rays use the same traced scene
+  as Ray-traced lamp shadows, which they build without casting lamp shadows unless that row
+  is on too. Under Physical lighting the look sets how strong the bounce light is and nothing
+  else: Faithful adds the single bounce as solved, Softer twice it (about what further
+  bounces would add in rooms of middling colour), Pronounced four times it; no contact
+  shadows, and the Pip-Boy light's bounce scales with the rest. Greyed while Ray-traced
+  bounce light is off. Read at the start.
+- A list kept in the INI by name (`Faithful`, `Softer`, `Pronounced`).
+- Command-line switches: `--graphics-only` (`rt-bounce-look-softer`,
+  `rt-bounce-look-pronounced`)
+- More: docs/design/rt-shadows.md
+- Registered in `engine/nvforever/src/rt_settings.rs`
+
+### `rt-lamp-shadows`: Ray-traced lamp shadows (experimental)
+
+- On the page: On: up to four lamps in view cast sharp shadows indoors, traced on the GPU.
+  Actors do not cast them yet. Takes effect at the next start. Not in the original.
+- In full: The four lamps that light the view most each trace a hard shadow ray a pixel at
+  half resolution, against the room with its doors and moved objects where they are now;
+  ALCS draws no maps for those lamps. Actors cast none of these shadows yet. Needs
+  Ray-traced bounce light (it traces the room the bounce light keeps); greyed while that is
+  off, while Physical lighting is on (it does not act there yet), and with the reason when
+  the device refused it in this run (while off: an On row can still be turned off). Read at
+  the start. Off by default and in every preset.
+- Command-line switches: `--graphics-only` (`rt-lamp-shadows`)
+- More: docs/design/rt-shadows.md
+- Registered in `engine/nvforever/src/rt_settings.rs`
+
 ### `tonemap-preset`: Tonemapping preset
 
 - On the page: Visual look preset: tonemapping, grading, bloom, post, lighting and

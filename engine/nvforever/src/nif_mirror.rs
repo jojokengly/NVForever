@@ -1058,6 +1058,13 @@ type Materials<'w, 's> = (Option<Res<'w, GameData>>, DrawnMaterials<'w, 's>, Opt
 /// item whose shapes hang straight from its root is drawn flat.
 type Dropped<'w, 's> = (Query<'w, 's, (&'static nvf_play::dropped::DroppedRoot, Option<&'static nvf_play::dropped::DroppedModel>, Option<&'static Children>)>, Query<'w, 's, (), With<Children>>);
 
+/// On the node of a light a script attached (JIP's AttachLight) to the player's or an actor's
+/// model: it goes with them, so the bounce light's capture leaves it out of the room
+/// (rtgi_collect/capture.rs) [design]. Said when it is attached, as the player's rigs hang under
+/// the world's root and not under its reference.
+#[derive(Component)]
+pub(crate) struct OnActor;
+
 /// Per-frame O(1) lookup index for [`mirror_game`], built with a single scan over
 /// `rigs`, `dropped`, and `visuals` instead of rescanning every `RefVisual` for each
 /// watched or edited reference (`O(V + R + D + W)` instead of `O(W * V)`).
@@ -1774,6 +1781,10 @@ fn mirror_game_with_nodes(
                 let Some(t) = entity else { continue };
                 let data = world.as_deref().and_then(|w| fnv_world::lighting::light_data(w.lo, w.schema, light.0));
                 let new = commands.spawn((Name::new(name), Transform::from_translation(Vec3::from(offset)), Visibility::Inherited)).id();
+                // Under the player's or an actor's node, said here: their rigs need not be above it.
+                if r.0 == FormId::PLAYER_REF.0 || index.rig_of(r.0, view).is_some() {
+                    commands.entity(new).insert(OnActor);
+                }
                 if let Some(l) = data.filter(|l| l.radius > 0.0) {
                     let color = crate::lights::display_color(l.color.map(|b| b as f32 / 255.0));
                     let intensity = crate::lights::lumens(l.fade.max(0.0), crate::sky::light_unit());

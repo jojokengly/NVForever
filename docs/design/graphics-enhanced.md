@@ -4830,7 +4830,9 @@ the run lights as with the row off, the sky's light reaching every surface (log 
 "authored reflections: on, but no authored set in the mount reads a cube ..." and
 "physical PBR: the sky's image-based light is attached to a world camera"). With the row off, authored metals keep the hold in views without a cube and
 `metal_gain` against the sky's light (nif_material.rs `METAL_DEF`). Two cubes at once (the
-sky's for all, the room's for authored materials) are a follow-up.
+sky's for all, the room's for authored materials) are a follow-up. The ray-traced bounce
+light acts in both cases, in the place of the cube's diffuse light and of the flat ambient,
+the reflections left as they are (rtgi-volume.md "Under Physical lighting").
 
 The reflection cube (reflection_sky.rs) is built in display values, as in the display-value
 look: its sun lobe, its ground and its room mix the directional light with the weather's or

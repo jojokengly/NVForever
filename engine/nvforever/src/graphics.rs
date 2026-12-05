@@ -288,6 +288,15 @@ pub struct Graphics {
     pub volumetric_light: bool,
     /// Depth-tested replacements for interior window cards [design, #4698].
     pub interior_beams: bool,
+    /// The ray-traced bounce light (rt_settings.rs; off in every preset, fixed at the start)
+    /// [design, #3009].
+    pub rt_bounce_light: bool,
+    /// Its exterior part (on in every preset: alone it does nothing) [design, #3009].
+    pub rt_bounce_outdoors: bool,
+    /// Its look (Faithful in every preset) [design, #3009].
+    pub rt_bounce_look: crate::rt_settings::Look,
+    /// The ray-traced lamp shadows (off in every preset) [design, #3009].
+    pub rt_lamp_shadows: bool,
 }
 
 /// The settings key of the Authored materials row (#2981).
@@ -297,9 +306,9 @@ pub const AUTHORED_MATERIALS_KEY: &str = "authored-materials";
 pub const AUTHORED_REFLECTIONS_KEY: &str = "authored-reflections";
 
 /// The keys of `--graphics-only`: the settings page's switches and the anti-aliasing,
-/// shadow-filter, full-detail, distant-object and cloud-level choices that are not vanilla's, in the
-/// order of [`Graphics::describe`].
-pub const KEYS: [&str; 36] = [
+/// shadow-filter, full-detail, distant-object, cloud-level and bounce-look choices that are not
+/// vanilla's, in the order of [`Graphics::describe`].
+pub const KEYS: [&str; 41] = [
     "ambient-occlusion",
     "fine-shadows",
     "bloom",
@@ -337,6 +346,10 @@ pub const KEYS: [&str; 36] = [
     "subsurface-scattering",
     "ssgi",
     "distant-lights",
+    "rt-bounce-light",
+    "rt-bounce-look-softer",
+    "rt-bounce-look-pronounced",
+    "rt-lamp-shadows",
 ];
 
 impl Graphics {
@@ -424,6 +437,12 @@ impl Graphics {
             // Off in every preset: a prototype of our own [design, #3032 stage 3].
             volumetric_light: false,
             interior_beams: false,
+            // Off in every preset: additions of our own that need ray tracing; the outdoors
+            // row is on, and does nothing while the bounce light is off [design, #3009].
+            rt_bounce_light: false,
+            rt_bounce_outdoors: true,
+            rt_bounce_look: crate::rt_settings::Look::Faithful,
+            rt_lamp_shadows: false,
         }
     }
 
@@ -462,6 +481,9 @@ impl Graphics {
             "distant-lights" => &mut self.distant_lights,
             "volumetric-light" => &mut self.volumetric_light,
             "interior-beams" => &mut self.interior_beams,
+            crate::rt_settings::BOUNCE_KEY => &mut self.rt_bounce_light,
+            crate::rt_settings::OUTDOORS_KEY => &mut self.rt_bounce_outdoors,
+            crate::rt_settings::LAMP_SHADOWS_KEY => &mut self.rt_lamp_shadows,
             _ => return None,
         })
     }
@@ -498,9 +520,12 @@ impl Graphics {
                 "no-water-mirror" => g.water_mirror = false,
                 "no-authored-materials" => g.authored_materials = false,
                 "no-authored-reflections" => g.authored_reflections = false,
+                "no-rt-bounce-light-outdoors" => g.rt_bounce_outdoors = false,
+                "rt-bounce-look-softer" => g.rt_bounce_look = crate::rt_settings::Look::Softer,
+                "rt-bounce-look-pronounced" => g.rt_bounce_look = crate::rt_settings::Look::Pronounced,
                 _ => match g.switch(k) {
                     Some(on) => *on = true,
-                    None => return Err(format!("--graphics-only {k}: expected one of {}, no-glow, no-eye-adaptation, no-neon-glow, no-water-mirror, no-authored-materials, no-authored-reflections", KEYS.join(", "))),
+                    None => return Err(format!("--graphics-only {k}: expected one of {}, no-glow, no-eye-adaptation, no-neon-glow, no-water-mirror, no-authored-materials, no-authored-reflections, no-rt-bounce-light-outdoors", KEYS.join(", "))),
                 },
             }
         }
@@ -549,6 +574,11 @@ impl Graphics {
             (self.subsurface_scattering, "subsurface scattering"),
             (self.ssgi, "screen-space global illumination"),
             (self.distant_lights, "distant lights"),
+            (self.rt_bounce_light, "ray-traced bounce light"),
+            (self.rt_bounce_light && !self.rt_bounce_outdoors, "no ray-traced bounce light outdoors"),
+            // The look and the lamp shadows need the bounce light (rt_settings.rs `Choice::any`).
+            (self.rt_bounce_light && self.rt_bounce_look != crate::rt_settings::Look::Faithful, self.rt_bounce_look.describe()),
+            (self.rt_bounce_light && self.rt_lamp_shadows, "ray-traced lamp shadows"),
         ];
         let mut on: Vec<&str> = names.iter().filter(|(on, _)| *on).map(|(_, n)| *n).collect();
         if self.fsr().is_some() {
@@ -1770,8 +1800,9 @@ mod tests {
     fn every_key_is_a_switch_and_enhanced_leaves_taa_off() {
         let all = Graphics::only(&KEYS.map(String::from)).expect("keys");
         // Of the three anti-aliasings, the two shadow filters, the two full-detail sizes, the
-        // two distant-object reaches and the clouds' three levels the last named is on.
-        assert_eq!(all.describe().split(", ").count(), KEYS.len() + 1 - 7);
+        // two distant-object reaches, the clouds' three levels and the bounce light's two looks
+        // the last named is on.
+        assert_eq!(all.describe().split(", ").count(), KEYS.len() + 1 - 8);
         assert_eq!(all.volumetric_clouds_level, crate::volumetric_clouds::CloudLevel::High);
         assert_eq!(all.full_detail, crate::full_detail::FullDetail::Nine);
         assert_eq!(all.distant_objects, crate::distant_objects::DistantObjects::Twelve);

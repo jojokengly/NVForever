@@ -201,8 +201,15 @@ after `resolution`: a list, so before the switch `borderless`), #3783's `occlusi
 `decal-limit` (Graphics › Detail and Distance, after `smooth-terrain`), #3843's
 `localized-dt-dr` (Gameplay › Combat), `physical-pbr` (Lighting and Effects, after
 `night-sky-detail`; read at the next start), `subsurface-scattering` (after
-`physical-pbr`; read at the next start), `ssgi` (after `subsurface-scattering`), #4690's
-`tonemap-preset` (after `ssgi`, a list of the presets found at the start), split screen's `split-layout`
+`physical-pbr`; read at the next start), `ssgi` (after `subsurface-scattering`), #3009's ray-traced rows
+`rt-bounce-light`, `rt-bounce-light-outdoors`, `rt-bounce-look` and `rt-lamp-shadows`
+(after `ssgi`, before `tonemap-preset`, read at the next start).
+Every preset starts with bounce light and lamp shadows off, outdoors on and the look set to Faithful.
+The last three rows are greyed while the bounce light is off. The outdoors row and lamp shadows
+also require Physical lighting to be `Off`. Under Physical lighting the look sets the bounce gain.
+If the device refuses a feature, its row explains why for the rest of the run. A switch that is
+on can still be turned off. Once off, it is greyed. See `engine/nvforever/src/rt_settings.rs`.
+Other additions include #4690's `tonemap-preset` (after `rt-lamp-shadows`, a list of the presets found at the start), split screen's `split-layout`
 (Display › Screen, after `borderless`; greyed while Co-op is off), and the Pip-Boy glance's
 `PipBoyGlance` (NVF Features › Gameplay, after `sprint`: the owner's word, 2026-11-27). The
 original puts the HUD and Pip-Boy colours and the crosshair in its Display category

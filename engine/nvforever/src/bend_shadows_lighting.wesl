@@ -7,7 +7,7 @@
 // Every texture read uses `textureLoad` (no implicit derivatives), safe in non-uniform control
 // flow inside `apply_pbr_lighting`.
 
-@group(0) @binding(53) var nvf_bend_shadow_texture: texture_2d<f32>;
+@group(0) @binding(57) var nvf_bend_shadow_texture: texture_2d<f32>;
 
 // Returns (shadow_factor, debug_flag) at fragment pixel coordinates `frag`.
 // `.x` is 1.0 lit .. 0.0 shadowed; `.y` > 0.5 when `NVF_PLAY_DEBUG_BEND_SHADOWS=1`.

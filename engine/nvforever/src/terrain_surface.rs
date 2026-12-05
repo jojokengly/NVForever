@@ -1606,6 +1606,7 @@ fn assemble_atlas(
         }
         if let Some(filter) = filter { filter.record(device.wgpu_device(), &mut encoder, &destination.texture, &plan.baked, plan.resolution); }
         queue.submit([encoder.finish()]);
+        crate::rtgi_volume::outside_frame_gpu();
         view.complete.store(true, Ordering::Release);
     }
 }

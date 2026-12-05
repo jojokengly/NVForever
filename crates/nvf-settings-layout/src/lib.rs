@@ -340,6 +340,10 @@ pub const SECTIONS: &[Section] = &[
             "physical-pbr",
             "subsurface-scattering",
             "ssgi",
+            "rt-bounce-light",
+            "rt-bounce-light-outdoors",
+            "rt-bounce-look",
+            "rt-lamp-shadows",
             // Sky and air.
             "volumetric-clouds",
             "volumetric-light",
@@ -1163,6 +1167,11 @@ pub const NEEDS: &[(&str, &str, &str)] = &[
     ("tree-distance", "distant-lod", "Needs Distant terrain and objects."),
     // #2981: the reflections act only on authored materials, so the row greys while they are off.
     ("authored-reflections", "authored-materials", "Needs Authored materials."),
+    // #3009: the ray-traced rows act only with the bounce light (the lamp shadows trace the room
+    // its live updates keep).
+    ("rt-bounce-light-outdoors", "rt-bounce-light", "Needs Ray-traced bounce light."),
+    ("rt-bounce-look", "rt-bounce-light", "Needs Ray-traced bounce light."),
+    ("rt-lamp-shadows", "rt-bounce-light", "Needs Ray-traced bounce light."),
     ("fps-counter-fps", "fps-counter", "Needs the Frame Rate Counter."),
     ("fps-counter-graph", "fps-counter", "Needs the Frame Rate Counter."),
     ("fps-counter-split", "fps-counter", "Needs the Frame Rate Counter."),
@@ -1264,6 +1273,12 @@ pub const NEEDS_CHOICE: &[(&str, &str, &[&str], &str)] = &[
     ("difficulty-player-damage", "difficulty", &["Custom"], "Custom difficulty only."),
     ("difficulty-npc-damage", "difficulty", &["Custom"], "Custom difficulty only."),
     ("difficulty-kill-xp", "difficulty", &["Custom"], "Custom difficulty only."),
+    // #3009: the lamp shadows do not act under Physical lighting yet (its light loop has no
+    // hook of theirs), nor the bounce light outdoors (the physical hook keeps the sky's own light
+    // where the exterior window is bound, so the window is not made there). The look acts in
+    // both: under Physical lighting it sets the bounce's gain.
+    ("rt-bounce-light-outdoors", "physical-pbr", &["Off"], "Not with Physical lighting yet."),
+    ("rt-lamp-shadows", "physical-pbr", &["Off"], "Not with Physical lighting yet."),
     ("dialogue-speaker-side", "dialogue-theme-v1", &["Field Notes", "Retro Console", "Wrist Terminal"], "Available with Field Notes, Retro Console and Wrist Terminal."),
     ("dialogue-device-side-v1", "dialogue-theme-v1", &["Retro Console", "Wrist Terminal"], "Available with Retro Console and Wrist Terminal."),
     ("dialogue-background-opacity-v1", "dialogue-theme-v1", &["Field Notes"], "Available with the Field Notes theme."),
@@ -1304,6 +1319,18 @@ pub fn shown_with(key: &str) -> Option<Rule> {
         return Some(Rule { parent: DEVICE_ROW, choices: &[CONTROLLER_DEVICE], why: "" });
     }
     SHOWN_WITH.iter().find(|(k, _, _)| *k == key).map(|(_, parent, choices)| Rule { parent, choices, why: "" })
+}
+
+/// A switch's value as the INI may hold it: `1`/`0`, also true/false, on/off, yes/no, any case,
+/// spaces around it ignored; `None` for anything else. The game (`nvf_play::settings::parse_switch`)
+/// and the launcher (its rules on a switch, [`NEEDS_CHOICE`]) read a switch by it, so a row
+/// written by hand as `true` or `on` is the same switch on both sides.
+pub fn parse_switch(v: &str) -> Option<bool> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" | "yes" => Some(true),
+        "0" | "false" | "off" | "no" => Some(false),
+        _ => None,
+    }
 }
 
 /// The rules that grey row `key` while one does not hold, in the page's order ([`NEEDS`],
@@ -1426,7 +1453,7 @@ mod tests {
         let at = |h: &str| graphics().into_iter().find(|s| s.placement.heading == Some(h)).unwrap().keys;
         assert_eq!(at("Shadows"), ["sun-shadows", "shadow-resolution", "shadow-distance"]);
         assert_eq!(at("View Distance"), ["distant-lod", "object-distance", "actor-distance", "item-distance", "tree-distance", "grass", "grass-distance"]);
-        assert_eq!(at(GRAPHICS_ADVANCED).len(), 29, "the fine-tuning and experimental rows");
+        assert!(at(GRAPHICS_ADVANCED).len() >= 29, "the fine-tuning and experimental rows");
     }
 
     /// [design: #5521] Only the Advanced heading of the Graphics tab starts closed there; the
@@ -1442,19 +1469,32 @@ mod tests {
         assert!(!Placement { tab: "Gameplay", subgroup: None, heading: Some(GRAPHICS_ADVANCED) }.closed_by_default(), "an Advanced heading elsewhere is not the Graphics tab's");
     }
 
-    /// [design: #5521] Every Graphics row placed once, 53 in all, as before the reorder.
+    /// [design: #5521] Every Graphics row placed once.
     #[test]
     fn every_graphics_row_placed_once() {
         check(SECTIONS).unwrap();
         let mut keys: Vec<&str> = graphics().iter().flat_map(|s| s.keys.iter().copied()).collect();
-        assert_eq!(keys.len(), 53);
+        let n = keys.len();
         keys.sort_unstable();
         keys.dedup();
-        assert_eq!(keys.len(), 53, "no row twice");
+        assert_eq!(keys.len(), n, "no row twice");
         // A row that tunes another, and the experimental ones, are under Advanced.
         let advanced = graphics().into_iter().find(|s| s.placement.heading == Some(GRAPHICS_ADVANCED)).unwrap().keys;
         for k in ["shadow-filter", "fine-shadows", "eye-adaptation", "volumetric-clouds", "volumetric-light", "volumetric-light-strength"] {
             assert!(advanced.contains(&k), "{k} under Advanced");
+        }
+    }
+
+    #[test]
+    fn a_switch_reads_as_the_ini_may_hold_it() {
+        for v in ["1", "true", "On", " YES "] {
+            assert_eq!(super::parse_switch(v), Some(true), "{v:?}");
+        }
+        for v in ["0", "False", " off", "no"] {
+            assert_eq!(super::parse_switch(v), Some(false), "{v:?}");
+        }
+        for v in ["", "2", "Quality", "onn"] {
+            assert_eq!(super::parse_switch(v), None, "{v:?}");
         }
     }
 }

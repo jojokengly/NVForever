@@ -1834,7 +1834,7 @@ fn shadow_lights(
     skinned: Query<Skinned, Without<NotShadowCaster>>,
     names: Query<&Name>,
     joints: Query<Ref<GlobalTransform>>,
-    (mut removed, every): (RemovedComponents<Mesh3d>, Query<EveryCaster, EveryCasterFilter>),
+    (mut removed, every, rt_slotted): (RemovedComponents<Mesh3d>, Query<EveryCaster, EveryCasterFilter>, Option<Res<crate::rt_shadows::RtSlottedLamps>>),
     mut logged: Local<Option<Logged>>,
 ) {
     let _timed = Timed::start(0);
@@ -1882,7 +1882,10 @@ fn shadow_lights(
                     if in_view(view, place.translation(), range) {
                         quick.push((e, r));
                     }
-                } else {
+                } else if !rt_slotted.as_deref().is_some_and(|s| s.contains(e)) {
+                    // A lamp the RT shadows trace (rt_shadows.rs, their hard arm, behind its aid)
+                    // casts no ALC map: its shadow is the traced one; it fades out as any light
+                    // no longer chosen.
                     placed.push((e, r));
                 }
             }
