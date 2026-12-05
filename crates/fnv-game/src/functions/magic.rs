@@ -74,8 +74,15 @@ pub fn remove_spell(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> 
 pub fn cast_immediate_on_self(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let r = ctx.subject()?;
     let s = magic_item(g, a)?;
-    g.apply_magic_item(r, s, Some(r), false);
-    g.spread_area(r, s, Some(r), false);
+    // [hypothesis: docs/spec-notes/scripts.md §7.6] Player self-casts made
+    // directly by a quest GameMode block apply when that block returns.
+    if r == FormId::PLAYER_REF && g.quest_self_cast_depth == Some(g.depth)
+        && matches!(ctx.inst, Some(InstKey::Quest { .. }))
+    {
+        g.quest_self_casts.push(s);
+    } else {
+        g.cast_on_self(r, s);
+    }
     none()
 }
 
