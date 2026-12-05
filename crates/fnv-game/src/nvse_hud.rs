@@ -139,7 +139,7 @@ impl Game<'_> {
         if self.hud.weapon_due.is_empty() {
             return;
         }
-        let frame = self.frame;
+        let frame = self.gameplay_frame;
         let (due, wait): (BTreeMap<_, _>, BTreeMap<_, _>) = std::mem::take(&mut self.hud.weapon_due).into_iter().partition(|(_, (_, f, _))| *f <= frame);
         self.hud.weapon_due = wait;
         for (a, (out, _, ask)) in due {
@@ -188,7 +188,7 @@ impl Game<'_> {
         } else if !out {
             self.showoff.unholster_pending.remove(&a);
         }
-        let due = self.frame + WEAPON_FRAMES;
+        let due = self.gameplay_frame + WEAPON_FRAMES;
         self.hud.weapon_due.insert(a, (out, due, ask_at_due));
     }
 }

@@ -637,6 +637,18 @@ fn hold(
     loading.cover = true;
 }
 
+#[cfg(test)]
+pub(crate) fn install_failed_pause_handoff(app: &mut App) {
+    let mut loading = app.world_mut().resource_mut::<Loading>();
+    loading.cover = true;
+    loading.cover_from = Some((PlayState::Menu, true));
+    app.init_resource::<Time<Virtual>>()
+        .init_resource::<Look>()
+        .add_message::<CoverRequest>()
+        .add_message::<Uncover>()
+        .add_systems(Update, hold.after(crate::script::run_scripts));
+}
+
 /// The picture's node: the whole window, whatever the picture's shape [observed: the
 /// original's frame at 1280x720 matches the 2:1 picture stretched, loading-screens.md §4].
 fn picture_node() -> Node {

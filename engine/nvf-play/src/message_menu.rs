@@ -338,10 +338,15 @@ struct BoxRoot;
 #[derive(Component)]
 struct Frame(usize);
 
+/// Modal boxes sit above Pause, its confirmation prompts, and the Mods surface.
+pub(crate) fn layer(paused: bool) -> i32 {
+    if paused { crate::tiles::mods::MODS_Z + 1 } else { 108 }
+}
+
 /// The view's logical size, its safe insets, the unit scale, and its physical height and
 /// scale factor (`crate::interface::view_px`): a new resolution or scale factor at the same
 /// logical size left the whole-pixel lines and the baked vector pictures stale.
-type BoxFrame = (Vec2, crate::touch_safe_area::SafeInsets, f32, (f32, f32));
+type BoxFrame = (Vec2, crate::touch_safe_area::SafeInsets, f32, (f32, f32), i32);
 
 fn spawn_box(
     commands: &mut Commands,
@@ -349,7 +354,7 @@ fn spawn_box(
     faces: &Faces,
     selected: usize,
     icon: Option<Handle<Image>>,
-    (view_px, safe, menu_scale, _): BoxFrame,
+    (view_px, safe, menu_scale, _, z): BoxFrame,
     images: &mut Assets<Image>,
 ) {
     let l = layout(view, &faces.body.font, &faces.title.font);
@@ -367,7 +372,7 @@ fn spawn_box(
     }
     let _units = fit.map(|(s, _)| crate::interface::units_at(s));
     let bright = amber(255.0);
-    commands.spawn((BoxRoot, screen, GlobalZIndex(108))).with_children(|root| {
+    commands.spawn((BoxRoot, screen, GlobalZIndex(z))).with_children(|root| {
         root.spawn(Node { width: u(l.width), height: u(l.height), ..default() }).with_children(|b| {
             if crate::vector_menu::on() {
                 // While Sharp: the backing and the outline in one drawing over the frame, the
@@ -471,6 +476,7 @@ fn draw(
     (mut shown, mut was_tiled, mut font_revision): (Local<Option<PanelView>>, Local<bool>, Local<u32>),
     mut last_frame: Local<Option<BoxFrame>>,
     (menus, script): (Option<Res<crate::tiles::vanilla::TileMenus>>, Option<Res<crate::script::ScriptState>>),
+    paused: Option<Res<crate::pause::Paused>>,
     (windows, safe): (Query<&Window, With<bevy::window::PrimaryWindow>>, Option<Res<crate::touch_safe_area::SafeInsets>>),
 ) {
     // T15a: the box drawn from its tiles spawns nothing here.
@@ -480,8 +486,11 @@ fn draw(
     let revision = crate::cjk_font::revision().wrapping_add(crate::vector_font::letters() << 12).wrapping_add(((crate::interface::box_backing() * 100.0).round() as u32) << 24);
     let view_px = windows.single().map_or(Vec2::new(1280.0, 720.0), |w| Vec2::new(w.width(), w.height()));
     let safe_insets = safe.as_deref().copied().unwrap_or_default();
-    let frame_key = (view_px, safe_insets, crate::interface::unit_scale(), crate::interface::view_px());
-    let frame_changed = panel.view.is_some() && !tiled && *last_frame != Some(frame_key);
+    let paused = paused.as_ref().is_some_and(|p| p.0);
+    let z = layer(paused);
+    let frame_key = (view_px, safe_insets, crate::interface::unit_scale(), crate::interface::view_px(), z);
+    let layer_changed = last_frame.is_some_and(|(_, _, _, _, old_z)| old_z != z);
+    let frame_changed = panel.view.is_some() && (layer_changed || (!tiled && *last_frame != Some(frame_key)));
     if panel.view != *shown || tiled != *was_tiled || *font_revision != revision || frame_changed {
         *was_tiled = tiled;
         *font_revision = revision;
@@ -492,8 +501,8 @@ fn draw(
         // Drawn from tiles, the box keeps the pointer from what is under it with a sheet
         // alone (`crate::tiles::menus::modal_sheet`; the hand-built box's rows take it
         // where they stand); it goes with the box.
-        if crate::tiles::menus::modal(panel.view.is_some(), tiled) == crate::tiles::menus::Modal::Sheet {
-            commands.spawn((BoxRoot, Node { position_type: PositionType::Absolute, width: Val::Percent(100.0), height: Val::Percent(100.0), ..default() }, GlobalZIndex(108))).with_children(|root| {
+        if panel.view.is_some() && (paused || crate::tiles::menus::modal(true, tiled) == crate::tiles::menus::Modal::Sheet) {
+            commands.spawn((BoxRoot, Node { position_type: PositionType::Absolute, width: Val::Percent(100.0), height: Val::Percent(100.0), ..default() }, GlobalZIndex(z))).with_children(|root| {
                 root.spawn(crate::tiles::menus::modal_sheet());
             });
         }

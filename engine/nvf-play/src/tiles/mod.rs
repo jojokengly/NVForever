@@ -88,7 +88,6 @@ pub(crate) struct MenuFiles<'w, 's> {
     paused: Option<Res<'w, crate::pause::Paused>>,
     main_menu: Option<Res<'w, crate::main_menu::MainMenu>>,
     menus: Option<Res<'w, vanilla::TileMenus>>,
-    page: Option<Res<'w, crate::pause::Page>>,
     pads: Query<'w, 's, (), With<Gamepad>>,
 }
 
@@ -173,6 +172,10 @@ impl MenuFiles<'_, '_> {
         self.windows.single().ok().map(|w| (w.width(), w.height()))
     }
 
+    pub(crate) fn main_menu_open(&self) -> bool {
+        self.main_menu.as_ref().is_some_and(|m| m.open)
+    }
+
     pub(crate) fn write(&self, game: &mut fnv_game::Game<'_>) {
         self.install_measure(game);
         if game.ui_files.is_none() {
@@ -182,17 +185,17 @@ impl MenuFiles<'_, '_> {
             // T15a: interface units only while a T15 menu is drawn from its file.
             // Also while the classic VATS screen is the game's file (`vats_menu`), which
             // places its pieces by `screen()` as those menus do.
-            // And while the start menu's Mods page is up (`mods`): MCM's window centres
-            // itself by `screen()` [observed: menu-xml.md §10.1].
-            let mods_page = self.menus.as_ref().is_some_and(|m| m.start) && self.paused.as_deref().zip(self.page.as_deref()).is_some_and(|(p, pg)| crate::pause::mods_open(p, pg));
-            let units = self.menus.as_ref().is_some_and(|m| interface_screen(**m)) || game.ui_vats || mods_page;
+            // Pause's StartMenu overlays use the same interface units as MCM.
+            let pause_start = self.menus.as_ref().is_some_and(|m| m.start)
+                && self.paused.as_ref().is_some_and(|p| p.0) && !self.main_menu_open();
+            let units = self.menus.as_ref().is_some_and(|m| interface_screen(**m)) || game.ui_vats || pause_start;
             if game.ui_vats {
                 write_screen_scaled(&mut game.ui_tree, window.width(), window.height(), crate::interface::menu_scale());
             } else {
                 write_screen(&mut game.ui_tree, window.width(), window.height(), units);
             }
         }
-        let report = ui_loading::sync(game, self.paused.as_ref().is_some_and(|p| p.0), self.main_menu.as_ref().is_some_and(|m| m.open));
+        let report = ui_loading::sync(game, self.paused.as_ref().is_some_and(|p| p.0), self.main_menu_open());
         write_has_controller(&mut game.ui_tree, !self.pads.is_empty());
         for line in report.changes {
             info!("ui: {line}");
@@ -213,7 +216,7 @@ impl MenuFiles<'_, '_> {
 /// them changes nothing more. The Pip-Boy's canvas is never written here. The original reports
 /// interface units [observed: hud_menus capture 2026-10-31, three window sizes]; applying them
 /// unconditionally is a follow-up. The start menu's switch is not one of them: it is on by
-/// default, and its Mods page asks for interface units only while it is up
+/// default, and asks for interface units while the pause menu is up
 /// ([`MenuFiles::write`]).
 pub fn interface_screen(menus: vanilla::TileMenus) -> bool {
     if menus.repair_services || menus.repair_menu || menus.item_mod {
@@ -1179,7 +1182,7 @@ impl Plugin for TilesPlugin {
             // the scripts, built, written and worked out by `update` before it is drawn.
             .add_systems(Update, vats_menu::write_system.after(PlaySet::Scripts).after(crate::vats_mode::VatsUpdate).before(update))
             // After the character menus' sync, so the trait menu's decision reads this frame's.
-            .add_systems(Update, (draw::draw, draw::scroll, model::animate).chain().in_set(PlaySet::Ui).after(crate::pipboy::frame::draw).after(crate::chargen::ChargenSet))
+            .add_systems(Update, (draw::draw, draw::scroll, model::animate).chain().in_set(PlaySet::Ui).after(crate::pipboy::frame::draw).after(crate::chargen::ChargenSet).after(crate::pause::ChoosePage))
             .add_systems(Update, projected_ui::draw.in_set(PlaySet::Ui).after(draw::draw))
             .add_systems(PostUpdate, vanilla::hide_hand_built.before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate));
     }

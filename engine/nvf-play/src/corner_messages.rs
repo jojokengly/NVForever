@@ -621,7 +621,11 @@ mod tests {
     }
 
     fn run_scripts_test_app() -> App {
-        use crate::script::{run_scripts, ScriptState};
+        run_scripts_test_app_with(crate::script::ScriptState::over_no_plugins())
+    }
+
+    fn run_scripts_test_app_with(script_state: crate::script::ScriptState) -> App {
+        use crate::script::run_scripts;
         use crate::sim::SimState;
         use std::sync::LazyLock;
 
@@ -632,7 +636,6 @@ mod tests {
         static LO: LazyLock<fnv_esm::LoadOrder<'static>> = LazyLock::new(|| fnv_esm::LoadOrder::new(&[]).unwrap());
         static INDEX: LazyLock<fnv_world::WorldIndex> = LazyLock::new(|| fnv_world::WorldIndex::build(&LO, &SCHEMA));
 
-        let script_state = ScriptState::over_no_plugins();
         let (forms, refs) = {
             let rt = script_state.rt.as_ref().unwrap();
             (rt.game.world.forms, rt.game.world.placed)
@@ -687,6 +690,250 @@ mod tests {
 
         let _ = app.world_mut().resource_mut::<crate::phys::PhysState>().place_player([0.0; 3], 60.0, 1000.0);
         app
+    }
+
+    #[test]
+    fn run_scripts_ticks_start_menu_on_pause_and_rebuilds_it_for_mods() {
+        use crate::codemods::{tests::{console, fixture, open_dev}, Session};
+        use crate::pause::{Page, Paused};
+        use crate::script::ScriptState;
+        use crate::tiles::{draw::start_draw_root, input::mods_input_root, mods::ModsPage};
+        use fnv_game::game::menus;
+
+        let hud = r"menus\main\hud_main_menu.xml";
+        let start = r"menus\options\start_menu.xml";
+        let files = fnv_ui::MemSource::default()
+            .with(hud, r#"<menu name="HUDMainMenu"><class>&HUDMainMenu;</class>
+                <_Opens>0</_Opens><_Ticks>0</_Ticks><_CloseVis>0</_CloseVis><_CloseMode>0</_CloseMode>
+                <_WorldTicks>0</_WorldTicks><_TitleAtOpen>1</_TitleAtOpen><_OpenMode>0</_OpenMode>
+            </menu>"#)
+            .with(start, r#"<menu name="StartMenu"><class>&StartMenu;</class><alpha>0</alpha>
+                <rect name="NOGLOW_BRANCH"><image name="main_title"/>
+                    <rect name="main_container"><_enabled>0</_enabled></rect>
+                </rect>
+            </menu>"#);
+        let mut app = run_scripts_test_app();
+        app.update();
+        // A real session faults if its gameplay-only tick runs before we resume.
+        let directory = tempfile::tempdir().unwrap();
+        let home = fnv_install::EngineHome::new(directory.path());
+        let (_, launch) = open_dev(&home, &fixture("", "", "unreachable"));
+        let world_time = {
+            let mut state = app.world_mut().resource_mut::<ScriptState>();
+            let rt = state.rt.as_mut().unwrap();
+            rt.codemods = Session::start(Some(&launch), Default::default(), &mut rt.game);
+            assert!(console(rt, "codemods").starts_with("codemod[hello]: 0.1.0 loaded, "));
+            let game = &mut rt.game;
+            fnv_game::ui_loading::load(game, Box::new(files), [hud.to_owned(), start.to_owned()]);
+            game.run_query(
+                r#"Begin Function {}
+                SetOnMenuOpenEventHandler (begin function {int menu}
+                    SetUIFloat "HUDMainMenu/_Opens" ((GetUIFloat "HUDMainMenu/_Opens") + 1)
+                    SetUIFloat "HUDMainMenu/_OpenMode" (MenuMode 1013)
+                    SetUIFloat "HUDMainMenu/_TitleAtOpen" (GetUIFloatAlt "StartMenu/NOGLOW_BRANCH/main_title/visible")
+                end) 1 1013
+                SetOnMenuCloseEventHandler (begin function {int menu}
+                    SetUIFloat "HUDMainMenu/_CloseVis" (GetUIFloatAlt "StartMenu/visible")
+                    SetUIFloat "HUDMainMenu/_CloseMode" (MenuMode 1013)
+                end) 1 1013
+                SetGameMainLoopCallback (begin function {}
+                    if MenuMode 1013
+                        SetUIFloat "HUDMainMenu/_Ticks" ((GetUIFloat "HUDMainMenu/_Ticks") + 1)
+                    endif
+                end) 1 1 2
+                SetGameMainLoopCallback (begin function {}
+                    SetUIFloat "HUDMainMenu/_WorldTicks" ((GetUIFloat "HUDMainMenu/_WorldTicks") + 1)
+                end) 1 1 1
+                End"#,
+                Default::default(),
+            ).unwrap();
+            game.time
+        };
+        app.insert_resource(Paused(true));
+        app.insert_resource(crate::pause::PlayClock::frozen_frame(0.125));
+        let counts = |app: &App| {
+            let game = &app.world().resource::<ScriptState>().rt.as_ref().unwrap().game;
+            assert_eq!(game.time, world_time, "Pause scripts cannot advance the world");
+            assert_eq!(game.ui_tree.get_float("HUDMainMenu/_WorldTicks"), Some(0.0));
+            assert!(!game.menu_open(menus::START), "MenuMode is scoped to the callback");
+            let read = |p| game.ui_tree.get_float(p).unwrap();
+            (read("HUDMainMenu/_Opens"), read("HUDMainMenu/_Ticks"))
+        };
+        app.update();
+        assert_eq!(counts(&app), (1.0, 1.0));
+        crate::loading::install_failed_pause_handoff(&mut app);
+        app.update();
+        {
+            let mut state = app.world_mut().resource_mut::<ScriptState>();
+            let rt = state.rt.as_mut().unwrap();
+            assert!(rt.initialized_start_menu(crate::tiles::mods::StartSurface::Pause).is_none());
+            let game = &mut rt.game;
+            assert!(game.loading);
+            assert_eq!(game.ui_tree.get_float("HUDMainMenu/_CloseMode"), Some(1.0), "StartMenu owns its close handler under the rising cover");
+            assert!(game.ui_tree.set_float("HUDMainMenu/_OpenMode", 0.0));
+        }
+        app.world_mut().write_message(crate::loading::Uncover);
+        app.update();
+        assert!(app.world().resource::<Paused>().0, "the failed handoff returns directly to Pause");
+        assert_eq!(counts(&app), (1.0, 1.0));
+        app.update();
+        assert_eq!(counts(&app), (2.0, 2.0), "the first uncovered frame runs MenuMode 1013");
+        assert!(!app.world().resource::<ScriptState>().rt.as_ref().unwrap().game.loading);
+        let old = {
+            let ui = &app.world().resource::<ScriptState>().rt.as_ref().unwrap().game.ui_tree;
+            assert_eq!(ui.get_float("StartMenu/NOGLOW_BRANCH/main_title/visible"), Some(0.0));
+            assert_eq!(ui.get_float("HUDMainMenu/_TitleAtOpen"), Some(0.0));
+            assert_eq!(ui.get_float("HUDMainMenu/_OpenMode"), Some(1.0));
+            assert_eq!(ui.get_float("StartMenu/visible"), Some(1.0));
+            assert_eq!(ui.get_float("StartMenu/alpha"), Some(255.0));
+            assert_eq!(ui.get_float("StartMenu/NOGLOW_BRANCH/main_container/_enabled"), Some(1.0));
+            ui.menu("StartMenu").unwrap()
+        };
+        app.update();
+        assert_eq!(counts(&app), (2.0, 3.0));
+        assert_eq!(app.world().resource::<ModsPage>().frames, 0);
+
+        let roots = |app: &App| {
+            let world = app.world();
+            let rt = world.resource::<ScriptState>().rt.as_ref().unwrap();
+            let page = *world.resource::<Page>();
+            (start_draw_root(rt, page), mods_input_root(rt, page == Page::Mods, false))
+        };
+        assert_eq!(roots(&app), (Some(old), None));
+        *app.world_mut().resource_mut::<Page>() = Page::Mods;
+        assert_eq!(roots(&app), (None, None), "the first input pass for Mods still sees the old Pause tree");
+        app.update();
+        let fresh_mods = roots(&app).0.unwrap();
+        assert_ne!(fresh_mods, old);
+        assert_eq!(roots(&app), (Some(fresh_mods), Some(fresh_mods)));
+        assert_eq!(counts(&app), (3.0, 4.0));
+        assert_eq!(app.world().resource::<ModsPage>().frames, 1);
+        {
+            let ui = &app.world().resource::<ScriptState>().rt.as_ref().unwrap().game.ui_tree;
+            assert!(!ui.is_live(old));
+            assert_eq!(ui.get_float("HUDMainMenu/_CloseVis"), Some(-999.0));
+            assert_eq!(ui.get_float("HUDMainMenu/_CloseMode"), Some(1.0));
+            assert_eq!(ui.get_float("StartMenu/NOGLOW_BRANCH/main_container/childcount"), Some(8.0));
+        }
+        *app.world_mut().resource_mut::<Page>() = Page::Main;
+        assert_eq!(roots(&app), (None, None), "Pause cannot draw the retiring Mods tree");
+        app.update();
+        let fresh_pause = roots(&app).0.unwrap();
+        assert_ne!(fresh_pause, fresh_mods);
+        assert_eq!(roots(&app), (Some(fresh_pause), None));
+        assert_eq!(counts(&app), (4.0, 5.0));
+        assert_eq!(*app.world().resource::<ModsPage>(), ModsPage::default());
+        {
+            let mut state = app.world_mut().resource_mut::<ScriptState>();
+            assert!(console(state.rt.as_mut().unwrap(), "codemods").starts_with("codemod[hello]: 0.1.0 loaded, "));
+        }
+
+        app.world_mut().resource_mut::<Paused>().0 = false;
+        app.update();
+        let mut state = app.world_mut().resource_mut::<ScriptState>();
+        let rt = state.rt.as_mut().unwrap();
+        assert!(console(rt, "codemods").starts_with("codemod[hello]: 0.1.0 faulted, "));
+        let game = &rt.game;
+        assert!(game.ui_tree.menu("StartMenu").is_none());
+        assert_eq!(game.ui_tree.get_float("HUDMainMenu/_Ticks"), Some(5.0));
+        assert_eq!(game.ui_tree.get_float("HUDMainMenu/_WorldTicks"), Some(1.0));
+    }
+
+    #[test]
+    fn pause_message_delivers_enter_and_click_to_menu_mode_before_dismissal() {
+        use crate::pause::{Page, Paused, PlayClock};
+        use crate::script::ScriptState;
+        use crate::script_draw::tests::{play_over, record, sub, top};
+        use crate::script_hud::BoxButton;
+        use crate::ui_pointer::PointerState;
+        use fnv_game::game::menus;
+        use fnv_sim::FormId;
+
+        let script_id = 0x900u32;
+        let quest_id = 0x901u32;
+        let source = b"scn TestPauseDialogScript
+string_var nvseSource
+short shown
+short answer
+short worldTicks
+Begin GameMode
+  set worldTicks to worldTicks + 1
+End
+Begin MenuMode 1013
+  if shown == 0
+    set shown to 1
+    set answer to -1
+    MessageBoxEx \"Owned box|First|Second|Third\"
+  endif
+End
+Begin MenuMode 1001
+  set answer to GetButtonPressed
+End
+";
+        let mut header = vec![0; 16];
+        header.extend([1u16.to_le_bytes(), 1u16.to_le_bytes()].concat());
+        let play = play_over(&[
+            top(b"SCPT", &record(b"SCPT", 0, script_id, &[
+                sub(b"EDID", b"TestPauseDialogScript\0".to_vec()),
+                sub(b"SCHR", header),
+                sub(b"SCDA", vec![]),
+                sub(b"SCTX", source.to_vec()),
+            ])),
+            top(b"QUST", &record(b"QUST", 0, quest_id, &[
+                sub(b"EDID", b"TestPauseDialogQuest\0".to_vec()),
+                sub(b"SCRI", script_id.to_le_bytes().to_vec()),
+                sub(b"DATA", [[1, 0, 0, 0], 0.0f32.to_le_bytes()].concat()),
+            ])),
+        ]);
+
+        for (click, button) in [(false, 1), (true, 2)] {
+            let mut script = ScriptState::over_plugins(play.lo.plugins);
+            let game = &mut script.rt.as_mut().unwrap().game;
+            assert!(game.start_quest(FormId(quest_id)));
+            let mut app = run_scripts_test_app_with(script);
+            app.update();
+            crate::pause::tests::install_resume_input(&mut app);
+            app.insert_resource(PlayClock::frozen_frame(0.125));
+            app.add_systems(Update, crate::script_hud::menu_keys.before(crate::script::run_scripts));
+            let start = r"menus\options\start_menu.xml";
+            let world_time = {
+                let mut state = app.world_mut().resource_mut::<ScriptState>();
+                let game = &mut state.rt.as_mut().unwrap().game;
+                let files = fnv_ui::MemSource::default()
+                    .with(start, r#"<menu name="StartMenu"><class>&StartMenu;</class></menu>"#);
+                fnv_game::ui_loading::load(game, Box::new(files), [start.to_owned()]);
+                game.time
+            };
+            let ticks = run_query_num(app.world_mut(), "SetFunctionValue TestPauseDialogQuest.worldTicks");
+            app.update();
+            assert_eq!(app.world().resource::<ScriptState>().rt.as_ref().unwrap().game.menu, Some(menus::MESSAGE));
+            assert_eq!(run_query_num(app.world_mut(), "SetFunctionValue TestPauseDialogQuest.answer"), -1.0);
+            crate::pause::close_pause(app.world_mut());
+            assert!(app.world().resource::<Paused>().0, "the box blocks an external resume request");
+
+            if click {
+                app.world_mut().spawn((PointerState::Pressed, BoxButton(button)));
+            } else {
+                app.world_mut().resource_mut::<MessagePanel>().choose(button);
+                app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Enter);
+            }
+            app.update();
+
+            assert_eq!(
+                run_query_num(app.world_mut(), "SetFunctionValue TestPauseDialogQuest.answer"),
+                button as f64,
+                "MenuMode 1001 must consume the selected button on the answer frame (click: {click})"
+            );
+            assert_eq!(run_query_num(app.world_mut(), "SetFunctionValue TestPauseDialogQuest.worldTicks"), ticks);
+            crate::pause::close_pause(app.world_mut());
+            let world = app.world();
+            let game = &world.resource::<ScriptState>().rt.as_ref().unwrap().game;
+            assert_eq!(game.time, world_time);
+            assert_eq!(game.menu, None);
+            assert!(world.resource::<Paused>().0);
+            assert_eq!(*world.resource::<Page>(), Page::Main);
+            assert!(matches!(world.resource::<NextState<crate::PlayState>>(), NextState::Unchanged));
+        }
     }
 
     #[test]

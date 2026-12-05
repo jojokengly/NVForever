@@ -344,6 +344,11 @@ impl ScriptState {
         self.mod_log = None;
         Ok(())
     }
+
+    /// A script message box owns Pause input through its answer frame.
+    pub fn pause_message_has_input(&self) -> bool {
+        self.rt.as_ref().is_some_and(Runtime::pause_message_has_input)
+    }
 }
 
 /// The running game and what the engine side remembers between frames.
@@ -364,6 +369,9 @@ pub struct Runtime {
     /// `MenuMode 1001` block still runs once with the button pressed). The menu and the
     /// box that was in front.
     closing: Option<(u16, Option<fnv_game::game::BoxIdentity>)>,
+    start_surface: Option<(crate::tiles::mods::StartSurface, fnv_ui::TileId)>,
+    /// A Pause message owned this frame's inputs, even if its answer closed it.
+    pause_message_input: bool,
     /// The game in place is a save's, not a new game's: its clock is the save's (the
     /// residents leave it alone, `Core::prepare` in `nvforever::residents`). A restore that
     /// fails installs no runtime ([`run_scripts`]), so `false` is always a new game.
@@ -791,6 +799,15 @@ fn inventory_sources(_data: &GameData, sim: &SimState, game: &Game<'_>) -> std::
 }
 
 impl Runtime {
+    pub(crate) fn initialized_start_menu(&self, surface: crate::tiles::mods::StartSurface) -> Option<fnv_ui::TileId> {
+        let (initialized, root) = self.start_surface?;
+        (initialized == surface && self.game.ui_tree.menu(crate::tiles::mods::START_MENU) == Some(root)).then_some(root)
+    }
+
+    pub(crate) fn pause_message_has_input(&self) -> bool {
+        self.pause_message_input || self.game.menu == Some(MENU_MESSAGE)
+    }
+
     fn new(
         data: &'static GameData,
         sim: &mut SimState,
@@ -826,6 +843,8 @@ impl Runtime {
             marked: BTreeSet::new(),
             skip: BTreeSet::new(),
             closing: None,
+            start_surface: None,
+            pause_message_input: false,
             restored_from_save: false,
             session_epoch: 0,
             opening_pending: new_game,
@@ -892,6 +911,8 @@ impl Runtime {
         // window bounds immediately before the next frame's refresh [design].
         restored.other.jip9.window = self.game.other.jip9.window;
         self.game = restored;
+        self.start_surface = None;
+        self.pause_message_input = false;
         // The engine's seats are not saved, so a load stands the player and every NPC up
         // (docs/design/save-load.md §3.4): `Game::restore` clears each saved furniture use,
         // or GetSitting and its kin go on reading the seat (#1573, #2797).
@@ -2575,10 +2596,11 @@ pub(crate) fn run_scripts(
     // Items the player used up in the inventory menu (the menu already removed them),
     // kept until the runtime runs.
     let st = &mut *script;
+    let world_runs = hold.as_deref().is_some_and(|h| h.world_runs());
     // Co-op: another player in play keeps game time and the GameMode blocks going under this
     // player's menu (`crate::coop_hold`).
     if let Some(rt) = st.rt.as_mut() {
-        rt.game.world_runs_in_menu = hold.as_deref().is_some_and(|h| h.world_runs());
+        rt.game.world_runs_in_menu = world_runs;
     }
     st.used.extend(used.read().map(|u| (FormId(u.item), u.limb)));
     if st.rt.is_none() {
@@ -2753,49 +2775,85 @@ pub(crate) fn run_scripts(
             }
         }
     }
-    // Activation, menu keys or a new runtime may have opened a menu since tiles' first
-    // write. Build it before this tick's MenuMode blocks [design: ui-tile-tree.md §4.1].
+    use crate::tiles::mods::{self, StartSurface};
+    let covered = screen.active();
+    let mut coop_pause_root = None;
+    let surface = (paused.0 && !tiles.main_menu_open() && !covered).then(|| StartSurface::for_page(*page));
     if let Some(rt) = st.rt.as_mut() {
+        rt.pause_message_input = false;
+        if let Some((before, _)) = rt.start_surface.filter(|(before, _)| Some(*before) != surface) {
+            rt.start_surface = None;
+            with_world(rt, &mut sim, |rt| match before {
+                StartSurface::Pause => mods::close_start_menu(&mut rt.game),
+                StartSurface::Mods => {
+                    info!("scripts: the Mods page closed after {} MenuMode frames", mods_ticks.frames);
+                    mods::close(&mut rt.game, &mut mods_ticks);
+                }
+            });
+        }
+        // Close handlers still see StartMenu as the cover rises. A failed handoff
+        // can also lift the cover directly into Pause before the next open handler.
+        if covered || surface.is_some() {
+            rt.game.loading = covered;
+        }
+        // Open handlers must see the new tree after the old surface's close handlers.
         tiles.write(&mut rt.game);
-    }
-    // Scripts wait until the player stands in the world (its cell is known), and do not
-    // run under the pause menu (`crate::pause`): no MenuMode code of the original's pause
-    // menu is known, so script time simply stops there [decision]. Nor do they run under
-    // a loading screen (`crate::loading`) [observed: loading-screen time does not count,
-    // layer5-captures.md §8.3 e].
-    // The exception: the pause menu's Mods page (`crate::tiles::mods`, T11), under which
-    // the start menu's MenuMode blocks run each frame, as under the original's start menu,
-    // so a mod's script fills in its page; nothing else of the frame runs [design].
-    if crate::pause::mods_open(&paused, &page) && !screen.active() {
-        if let Some(rt) = st.rt.as_mut() {
-            rt.game.cfg.frame_seconds = time.delta_secs_f64();
-            // In the played world, as every run of the game's scripts (`with_world`).
-            with_world(rt, &mut sim, |rt| with_ray_caster(&mut phys, &play.0, location.world, || crate::tiles::mods::tick(&mut rt.game, &mut mods_ticks)));
-            if mods_ticks.frames == 1 {
-                info!("scripts: MenuMode {} blocks run under the pause menu's Mods page", fnv_game::game::menus::START);
-            }
-            if let Some(log) = st.mod_log.as_mut() {
-                crate::mod_log::mods_page(log, &mut rt.game);
+        if let Some(surface) = surface {
+            rt.pause_message_input = rt.game.menu == Some(MENU_MESSAGE);
+            if let Some(root) = rt.game.ui_tree.menu(mods::START_MENU) {
+                let first_frame = rt.initialized_start_menu(surface) != Some(root);
+                let defer_pause_tick = world_runs && phys.player.is_some();
+                rt.game.cfg.frame_seconds = time.delta_secs_f64();
+                with_world(rt, &mut sim, |rt| {
+                    with_ray_caster(&mut phys, &play.0, location.world, || match surface {
+                        StartSurface::Pause => {
+                            mods::prepare_pause(&mut rt.game, first_frame);
+                            if defer_pause_tick {
+                                coop_pause_root = Some(root);
+                            } else {
+                                rt.game.page_tick(fnv_game::game::menus::START);
+                            }
+                        }
+                        StartSurface::Mods => {
+                            if first_frame {
+                                *mods_ticks = Default::default();
+                            }
+                            mods::tick(&mut rt.game, &mut mods_ticks);
+                        }
+                    });
+                    if coop_pause_root.is_none() {
+                        rt.finish_answer();
+                    }
+                });
+                // Publish only the tree that this script pass initialized.
+                if coop_pause_root.is_none() {
+                    rt.start_surface = (rt.game.ui_tree.menu(mods::START_MENU) == Some(root)).then_some((surface, root));
+                }
+                if surface == StartSurface::Mods {
+                    if first_frame {
+                        info!("scripts: MenuMode {} blocks run under the pause menu's Mods page", fnv_game::game::menus::START);
+                    }
+                    if let Some(log) = st.mod_log.as_mut() {
+                        crate::mod_log::mods_page(log, &mut rt.game);
+                    }
+                }
             }
         }
+    }
+    if surface != Some(StartSurface::Mods) && st.rt.is_none() {
+        *mods_ticks = Default::default();
+    }
+    if surface == Some(StartSurface::Mods) {
         return;
     }
-    if mods_ticks.frames > 0 {
-        info!("scripts: the Mods page closed after {} MenuMode frames", mods_ticks.frames);
-        if let Some(rt) = st.rt.as_mut() {
-            with_world(rt, &mut sim, |rt| crate::tiles::mods::close(&mut rt.game, &mut mods_ticks));
-        } else {
-            *mods_ticks = Default::default();
-        }
-    }
-    if (paused.0 && !hold.as_deref().is_some_and(|h| h.world_runs())) || screen.active() {
+    if (paused.0 && !world_runs) || covered {
         // Under a loading screen the game is held for everyone, not only for the
         // scripts: the AI (`nvforever` residents: packages, Dialogue packages' force
         // greets, hellos, combat) reads `Game::loading` and does nothing until the
         // screen is down [owner's playtest list 7 item 24: Johnson Nash's Dialogue
         // package greeted the player in the Vikki and Vance casino while the loading
         // screen was still up]. The frozen frames after it (below) clear it again.
-        if screen.active() {
+        if covered {
             let prewarm = !paused.0 && screen.starting() && !screen.travelling()
                 && screen.settling() && st.needs_settle_prewarm() && phys.player.is_some();
             if let Some(rt) = st.rt.as_mut() {
@@ -2984,7 +3042,13 @@ pub(crate) fn run_scripts(
             .filter(|(_, t)| *t > 0.0)
             .collect();
         with_ray_caster(&mut phys, &play.0, location.world, || {
-            rt.game.tick();
+            if let Some(root) = coop_pause_root {
+                rt.game.tick_with_page(fnv_game::game::menus::START);
+                rt.start_surface = (rt.game.ui_tree.menu(mods::START_MENU) == Some(root)).then_some((StartSurface::Pause, root));
+            } else {
+                rt.game.tick();
+            }
+            // Only the world-tick path reaches here, including Pause while a co-op peer is in play.
             if let Some(mods) = rt.codemods.as_deref_mut() {
                 mods.tick(&mut rt.game);
             }
@@ -3475,6 +3539,8 @@ impl ScriptState {
             marked: BTreeSet::new(),
             skip: BTreeSet::new(),
             closing: None,
+            start_surface: None,
+            pause_message_input: false,
             restored_from_save: false,
             session_epoch: 0,
             opening_pending: false,

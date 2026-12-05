@@ -1028,7 +1028,7 @@ fn rewards(mut p: ResMut<CoopProgress>, script: Option<ResMut<ScriptState>>, mut
         info!("co-op: {} {}: to the guests", rt.game.data.name(q), if failed { "failed" } else { "completed" });
         p.outbox.push(Shared::QuestEnded { quest: q.0, failed });
     }
-    for r in rt.game.coop_rewards.due(rt.game.frame) {
+    for r in rt.game.take_due_coop_rewards() {
         if r.quest == fnv_game::coop_rewards::SCRIPT_XP {
             info!("co-op: {} XP from the host's scripts, no quest completed: to the guests", r.xp);
         } else {

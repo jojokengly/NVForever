@@ -13,7 +13,7 @@
 //! takes: Sunny Smiles pays Back in the Saddle's caps in the end script of a VCG02 line
 //! and the quest completes some seconds later, after the next lines [observed: buckallobill, in game, FNV 1.4.0.525; caps paid 5 s before VCG02 completed; FalloutNV.esm INFO 0x0010B3DA's
 //! end script `Player.AddItem Caps001 50`] [design]. The engine takes the rewards that are due
-//! ([`RewardLedger::due`]) and sends them to the guests, which take them with
+//! ([`Game::take_due_coop_rewards`]) and sends them to the guests, which take them with
 //! [`Game::take_coop_reward`]. Item rewards stay the host's: they are for a later
 //! "synced progression" option [design].
 //!
@@ -328,6 +328,11 @@ impl RewardLedger {
 }
 
 impl Game<'_> {
+    /// Collect host rewards whose gameplay-frame windows have closed.
+    pub fn take_due_coop_rewards(&mut self) -> Vec<QuestReward> {
+        self.coop_rewards.due(self.gameplay_frame)
+    }
+
     /// Whether this guest leaves out the host's completion reward of `quest`: its own game
     /// completed it already and [`REPEAT_DONE_REWARDS`] is off. Script XP no completion
     /// claimed ([`SCRIPT_XP`]) names no quest and is always taken.

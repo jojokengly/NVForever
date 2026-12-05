@@ -1123,7 +1123,7 @@ impl Game<'_> {
                     .showoff
                     .unholster_pending
                     .get(&actor)
-                    .is_some_and(|ended| ended.is_some_and(|f| f < self.frame))
+                    .is_some_and(|ended| ended.is_some_and(|f| f < self.gameplay_frame))
             {
                 self.showoff.unholster_pending.remove(&actor);
             }

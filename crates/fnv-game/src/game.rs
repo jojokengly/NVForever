@@ -2741,6 +2741,8 @@ pub struct Game<'a> {
     /// response then lasts as long as its sound. Not part of the saved state.
     pub voice: Option<std::sync::Arc<dyn crate::voice::VoiceLengths>>,
     pub frame: u64,
+    /// Regular game ticks for transient deadlines, excluding held-page ticks.
+    pub(crate) gameplay_frame: u64,
     /// Game time in seconds: the frame steps that were not in a menu or a loading
     /// screen. GetSecondsPassed reads it.
     pub time: f64,
@@ -3870,6 +3872,7 @@ impl<'a> Game<'a> {
             farewell_said: None,
             voice: None,
             frame: 0,
+            gameplay_frame: 0,
             time: 0.0,
             pending_onload: Vec::new(),
             restored_onload: Vec::new(),
@@ -3954,7 +3957,7 @@ impl<'a> Game<'a> {
         }
         // Caps for the player: part of a completed quest's reward for co-op guests.
         match acquired {
-            Some((crate::coop_rewards::CAPS, count)) => self.coop_rewards.gain(self.frame, 0.0, count),
+            Some((crate::coop_rewards::CAPS, count)) => self.coop_rewards.gain(self.gameplay_frame, 0.0, count),
             // Anything else a result script hands the player goes to the guests too,
             // quest items included (`crate::coop_rewards`) [design].
             Some((item, count)) if self.coop_rewards.on => self.coop_rewards.hand_out(item, count),
@@ -6172,7 +6175,17 @@ impl<'a> Game<'a> {
     /// plugins' message boxes, which opened one at a time as their start-game quests
     /// ran, each after the previous one was closed, layer5-captures.md §10.1–10.2].
     pub fn tick(&mut self) {
+        self.tick_frame(None);
+    }
+
+    /// Tick a page and the world together when a co-op peer keeps the world running.
+    pub fn tick_with_page(&mut self, code: u16) {
+        self.tick_frame(Some(code));
+    }
+
+    fn tick_frame(&mut self, page: Option<u16>) {
         self.frame += 1;
+        self.gameplay_frame += 1;
         self.sync_knvse_ini();
         self.expire_temp_refs();
         self.sync_player_level();
@@ -6183,10 +6196,16 @@ impl<'a> Game<'a> {
         self.insert_runtime_nodes();
         // JIP's SetGameMainLoopCallback functions due this frame (task J6), then xNVSE's
         // delayed calls.
+        let previous_page = self.page_menu;
+        if let Some(code) = page {
+            self.page_menu = Some(code);
+            self.page_time += self.cfg.frame_seconds;
+        }
         self.run_main_loop();
         // JIP's key-down and key-up events of the keys the engine says are held.
         self.jip_keys();
         self.run_delayed();
+        self.page_menu = previous_page;
         self.dispatch_weather_changes();
         // CacheUI's loops, tile scripts and typewriters; vheyes-nvse's moon fade, deferred
         // 3D refreshes and queued console command; kNVSE's SetAnimCurrentTime calls.
@@ -6377,6 +6396,11 @@ impl<'a> Game<'a> {
                 self.tick_packages();
             }
             self.update_image_modifiers(dt);
+        }
+        if let Some(code) = page {
+            self.page_menu = Some(code);
+            self.side_blocks(code);
+            self.page_menu = previous_page;
         }
         self.run_code_mod_stage(Some(dt as f32));
     }
@@ -6570,8 +6594,8 @@ impl<'a> Game<'a> {
         inst.page_last = Some(now);
     }
 
-    /// Whether a page's blocks are running ([`Game::page_tick`]).
-    pub(crate) fn in_page(&self) -> bool {
+    /// Whether an engine page's menu context is active during its tick or event.
+    pub fn in_page(&self) -> bool {
         self.page_menu.is_some()
     }
 
@@ -6746,6 +6770,14 @@ impl<'a> Game<'a> {
         // edges, in the same menu context as its script blocks.
         self.jip_keys();
         self.run_delayed();
+        self.run_box_callback();
+        if code == menus::START && self.menu == Some(menus::MESSAGE)
+            && self.front_box_state().is_some_and(|box_state| !box_state.waiting())
+        {
+            // Let the answer's owner read GetButtonPressed before the engine dismisses
+            // the box. Run just its MenuMode blocks on the held page clock.
+            self.side_blocks(menus::MESSAGE);
+        }
         self.side_blocks(code);
         self.run_code_mod_stage(None);
         self.page_menu = before;

@@ -152,7 +152,7 @@ impl Game<'_> {
                 }
             }
         }
-        if self.vheyes.armed.is_some_and(|f| self.frame >= f) {
+        if self.vheyes.armed.is_some_and(|f| self.gameplay_frame >= f) {
             self.vheyes.armed = None;
             let text = self.mod_files.read_text("Config\\vheyes-nvse\\QueuedCommand.txt").unwrap_or_default();
             for line in text.lines().map(str::trim).filter(|l| !l.is_empty()).take(8) {
@@ -289,7 +289,7 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
         // layer first (`crate::mod_files`)].
         "armqueuedconsolecommand" => {
             let delay = num(args, 0, 2.0).max(0.0) as u64;
-            g.vheyes.armed = Some(g.frame + delay);
+            g.vheyes.armed = Some(g.gameplay_frame + delay);
             XVal::Num(1.0)
         }
         // [decision: NVForever keeps no Stewie's Tweaks "Remember Weapon Ammos" data]:

@@ -5,7 +5,7 @@ wit_bindgen::generate!({
     world: "code-mod-gameplay",
 });
 
-use nvforever::api::{actors, codemod, config, events, hooks, random, script, storage, types, ui};
+use nvforever::api::{actors, codemod, config, events, game_time, hooks, random, script, storage, types, ui};
 
 struct Fixture;
 
@@ -97,6 +97,16 @@ impl Guest for Fixture {
                 ui::show_message_box("Second box", &["OK".into()]).map_err(|e| e.message)?;
             }
         }
+        if id == "pause-menu-context" {
+            for kind in [events::Kind::MenuOpen, events::Kind::Tick] {
+                events::subscribe(events::Filter {
+                    kind,
+                    subject: None,
+                    form: None,
+                })
+                .map_err(|e| e.message)?;
+            }
+        }
         if id == "lifecycle-budget" {
             for kind in [
                 events::Kind::GameLoaded,
@@ -134,6 +144,9 @@ impl Guest for Fixture {
                     types::ErrorCode::WrongStage
                 );
                 record(b'T');
+            }
+            events::Event::Menu((events::Kind::MenuOpen, name)) if name == "StartMenu" => {
+                storage::set("start-menu-mode", &[u8::from(game_time::in_menu_mode())]).unwrap();
             }
             events::Event::MessageBoxAnswer((id, button)) => {
                 let mut answer = id.to_le_bytes().to_vec();

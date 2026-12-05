@@ -295,7 +295,7 @@ impl Game<'_> {
                 if next_action == Some(AnimAction::Unequip) {
                     self.showoff.unholster_pending.remove(&actor);
                 } else if let Some(slot) = self.showoff.unholster_pending.get_mut(&actor) {
-                    *slot = Some(self.frame);
+                    *slot = Some(self.gameplay_frame);
                 }
             }
             if let Some(action) = next_action {

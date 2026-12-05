@@ -4905,15 +4905,28 @@ fn a_page_tick_runs_menu_mode_main_loop_callbacks_and_delayed_calls() {
     g.page_tick(menus::START);
     assert_eq!(glob(&g), 0.0, "it runs on the page");
 
-    let mut g = start("SetGameMainLoopCallback TestSet 1 1 1");
-    g.page_tick(menus::START);
+    let mut g = start("SetGameMainLoopCallback TestSet 1 2 1");
+    for _ in 0..20 {
+        g.page_tick(menus::START);
+    }
     assert_eq!(glob(&g), 5.0, "a game-mode callback does not run on the page");
+    g.tick();
+    assert_eq!(glob(&g), 5.0, "the first gameplay frame does not use the elapsed Pause frames");
     g.tick();
     assert_eq!(glob(&g), 0.0, "it runs in play");
 
     let mut g = start("CallAfterFrames 1 TestSet 1");
     g.page_tick(menus::START);
     assert_eq!(glob(&g), 0.0, "a delayed call that runs always has its frame on the page");
+
+    let mut g = start("CallAfterFrames 2 TestSet 1");
+    g.world_runs_in_menu = true;
+    let frame = g.frame;
+    g.tick_with_page(menus::START);
+    assert_eq!(g.frame, frame + 1, "co-op game and page share one frame");
+    assert_eq!(glob(&g), 5.0, "the page does not advance delayed calls a second time");
+    g.tick_with_page(menus::START);
+    assert_eq!(glob(&g), 0.0);
 }
 
 #[test]
@@ -5852,10 +5865,18 @@ fn a_guest_takes_the_hosts_quest_reward() {
     // A host: the caps a script gives count.
     g.coop_rewards.on = true;
     paid(&mut g);
-    let frame = g.frame;
-    g.coop_rewards.completed(frame, FormId(QUEST));
-    let due = g.coop_rewards.due(frame + fnv_game::coop_rewards::AFTER);
-    assert_eq!(due, [fnv_game::coop_rewards::QuestReward { quest: FormId(QUEST), xp: 0.0, caps: 40 }]);
+    g.run_source("CompleteQuest Q", Default::default()).unwrap();
+    for _ in 0..fnv_game::coop_rewards::AFTER {
+        g.page_tick(fnv_game::game::menus::START);
+    }
+    assert!(g.take_due_coop_rewards().is_empty(), "Pause does not close the reward window");
+    paid(&mut g);
+    for _ in 1..fnv_game::coop_rewards::AFTER {
+        g.tick();
+        assert!(g.take_due_coop_rewards().is_empty());
+    }
+    g.tick();
+    assert_eq!(g.take_due_coop_rewards(), [fnv_game::coop_rewards::QuestReward { quest: FormId(QUEST), xp: 0.0, caps: 80 }]);
 }
 
 // ---- TTW's extender functions (issue #1408, crate::nvse_ttw) -------------------------

@@ -70,8 +70,13 @@ pub(super) struct Bridge<'w> {
     next: Option<Res<'w, NextState<nvf_play::PlayState>>>,
     retirements: Option<ResMut<'w, Retirements>>,
     paused: Option<Res<'w, nvf_play::pause::Paused>>,
+    scripts: Option<Res<'w, nvf_play::script::ScriptState>>,
 }
 impl Bridge<'_> {
+    pub(super) fn pause_message_has_input(&self) -> bool {
+        self.scripts.as_deref().is_some_and(nvf_play::script::ScriptState::pause_message_has_input)
+    }
+
     pub(super) fn refresh(&mut self) -> bool {
         for slot in &mut self.state.contacts { if slot.is_some_and(|c| c.ended) { *slot = None; } }
         let terminal = self

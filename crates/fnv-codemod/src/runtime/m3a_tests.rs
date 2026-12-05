@@ -167,6 +167,41 @@ fn package_ui_xml_is_read_only_bounded_and_sorted() {
 
 #[test]
 #[ignore = "run after building the M3a Wasm test fixture"]
+fn start_menu_event_observes_held_page_context() {
+    use fnv_game::game::menus;
+
+    let temp = tempfile::tempdir().unwrap();
+    let fixture = WorldFixture::combat();
+    let mut game = fixture.game();
+    let host = Arc::new(Mutex::new(super::tests::host()));
+    let id = "pause-menu-context";
+    let pkg = package(
+        temp.path(),
+        &manifest(id),
+        SETTINGS,
+        &component("NVF_M3A_COMPONENT"),
+    );
+    host.lock().unwrap().load_package_in_game(&pkg, temp.path(), None, &mut game).unwrap();
+    Host::attach_to_game(Arc::clone(&host), &mut game);
+
+    let world_time = game.time;
+    assert!(!game.in_menu());
+    game.page_menu_event(menus::START, true);
+    assert!(!host.lock().unwrap().snapshot()[id].storage.contains_key("start-menu-mode"));
+    game.page_tick(menus::START);
+    game.page_tick(menus::START);
+    let paused = host.lock().unwrap().snapshot();
+    assert_eq!(paused[id].storage["start-menu-mode"], [1]);
+    assert!(!paused[id].storage.contains_key("trace"), "the held page never delivers a gameplay tick");
+    assert_eq!(game.time, world_time);
+    assert!(!game.in_menu() && !game.in_page());
+
+    game.tick();
+    assert_eq!(host.lock().unwrap().snapshot()[id].storage["trace"], b"T");
+}
+
+#[test]
+#[ignore = "run after building the M3a Wasm test fixture"]
 fn m3a_wasm_permissions_events_hooks_config_and_ui() {
     let wasm = component("NVF_M3A_COMPONENT");
     let temp = tempfile::tempdir().unwrap();

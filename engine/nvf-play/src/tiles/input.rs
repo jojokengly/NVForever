@@ -890,6 +890,8 @@ pub(super) fn log_report(ui: &fnv_ui::Ui, report: &fnv_ui::input::Report) {
 pub(crate) struct Others<'w> {
     paused: Option<Res<'w, crate::pause::Paused>>,
     page: Option<Res<'w, crate::pause::Page>>,
+    main_menu: Option<Res<'w, crate::main_menu::MainMenu>>,
+    loading: Option<Res<'w, crate::loading::Loading>>,
     stats: Option<ResMut<'w, super::stats_menu::StatsTiles>>,
     inventory: Option<ResMut<'w, super::inventory_menu::InventoryTiles>>,
     map: Option<ResMut<'w, super::map_menu::MapTiles>>,
@@ -908,6 +910,14 @@ pub(super) fn hud_input_menu(game: &fnv_game::Game<'_>, tiled: bool, mods_page: 
     }
 }
 
+pub(crate) fn mods_input_root(rt: &crate::script::Runtime, requested: bool, modal: bool) -> Option<fnv_ui::TileId> {
+    if requested && !modal {
+        rt.initialized_start_menu(super::mods::StartSurface::Mods)
+    } else {
+        None
+    }
+}
+
 pub(crate) fn feed(
     mut script: ResMut<ScriptState>,
     menus: Res<super::vanilla::TileMenus>,
@@ -917,7 +927,7 @@ pub(crate) fn feed(
     mut inputs: MenuInputs,
     others: Others,
 ) {
-    let Others { paused, page, mut stats, mut inventory, mut map, repair, modding, mut item_mod, pip } = others;
+    let Others { paused, page, main_menu, loading, mut stats, mut inventory, mut map, repair, modding, mut item_mod, pip } = others;
     *inputs.normal_event=None;
     *inputs.normal_emitted=false;
     *inputs.service_event=None;*inputs.service_emitted=false;
@@ -961,14 +971,22 @@ pub(crate) fn feed(
     let mut taking = Vec::new();
     // T11: the pause menu's Mods page takes the pointer and keys for the start menu's
     // tiles (`super::mods`); the test aid's pointer is then the page's, not the HUD's.
-    let mods_page = menus.start && paused.as_ref().zip(page.as_ref()).is_some_and(|(p, pg)| crate::pause::mods_open(p, pg));
-    taking.extend(hud_input_menu(&rt.game, menus.hud, mods_page, aid_at.is_some()));
-    // The dialogue menu, under anything over the conversation (it does not take with one up).
-    let dialog_menu = inputs.dialog.as_ref().and_then(|d| d.taking(&rt.game, paused.as_ref().is_some_and(|p| p.0)));
-    taking.extend(dialog_menu);
-    taking.extend(inputs.taking(*menus, &rt.game, inventory.as_ref().is_some_and(|i| i.ready.is_some())));
-    if mods_page {
-        taking.extend(rt.game.ui_tree.menu(super::mods::START_MENU));
+    let paused_now = paused.as_ref().is_some_and(|p| p.0);
+    let mods_requested = menus.start && paused_now && page.as_deref() == Some(&crate::pause::Page::Mods)
+        && !main_menu.as_ref().is_some_and(|m| m.open) && !loading.as_ref().is_some_and(|l| l.active());
+    let modal = paused_now && rt.game.menu == Some(fnv_game::game::menus::MESSAGE);
+    let mods_root = mods_input_root(rt, mods_requested, modal);
+    let mods_page = mods_root.is_some();
+    let dialog_menu = inputs.dialog.as_ref().filter(|_| !modal).and_then(|d| d.taking(&rt.game, paused_now));
+    if modal {
+        if super::menus::message_tiled(menus.message, &rt.game) {
+            taking.extend(rt.game.ui_tree.menu(super::menus::MESSAGE_MENU));
+        }
+    } else {
+        taking.extend(hud_input_menu(&rt.game, menus.hud, mods_requested, aid_at.is_some()));
+        taking.extend(dialog_menu);
+        taking.extend(inputs.taking(*menus, &rt.game, inventory.as_ref().is_some_and(|i| i.ready.is_some())));
+        taking.extend(mods_root);
     }
     // MCM reads a click in two frames running (`fnv_ui::input::Pointer::click_steps`).
     rt.game.ui_pointer.click_steps = if mods_page { 2 } else { 1 };

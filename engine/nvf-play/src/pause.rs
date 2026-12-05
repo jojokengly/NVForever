@@ -1945,6 +1945,9 @@ impl Window {
     }
 }
 
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct ChoosePage;
+
 pub struct PausePlugin;
 
 impl Plugin for PausePlugin {
@@ -2056,8 +2059,8 @@ impl Plugin for PausePlugin {
                 // Esc pauses a conversation too; resuming goes back to it (`crate::dialogue`).
                 // Over a conversation, a barter menu takes Esc for itself (`crate::menu`).
                 (
-                    open.run_if(in_state(PlayState::Playing).or_else(in_state(PlayState::Dialogue)).and_then(crate::menu::no_menu)),
-                    (crate::settings_view::update_hidden_rows, (prepare_settings_input, choose).chain().run_if(no_form), finish_resume, show_status, draw).chain().run_if(in_state(PlayState::Menu)),
+                    open.run_if(in_state(PlayState::Playing).or_else(in_state(PlayState::Dialogue)).and_then(crate::menu::no_menu)).in_set(ChoosePage),
+                    (crate::settings_view::update_hidden_rows, (prepare_settings_input, choose.in_set(ChoosePage)).chain().run_if(no_form), finish_resume, show_status, draw).chain().run_if(in_state(PlayState::Menu)),
                 )
                     .in_set(PlaySet::Ui),
             )
@@ -2249,28 +2252,32 @@ fn spawn_page(commands: &mut Commands, d: &Drawn, look: &PauseLook, settings: &[
     let _units = matches!(d.page, Page::Settings { .. }).then(|| settings_units(d.scale()));
     // The settings list's place, clear of the categories.
     let lb = ListBox::of(d.view_w as f32, rail_width(f, &d.rail, d.device.1));
-    commands.spawn((PauseRoot, full(), GlobalZIndex(110))).with_children(|root| {
+    // The normal Pause controls sit above mod overlays and the backing sits below them.
+    let chrome_z = if d.page == Page::Main && !d.under_main { 112 } else { 110 };
+    commands.spawn((PauseRoot, full(), GlobalZIndex(chrome_z))).with_children(|root| {
         // The pause screen over the held world.
         if !d.under_main {
-            root.spawn((full(), BackgroundColor(Color::BLACK.with_alpha(WORLD_SHADE))));
-            if let Some(s) = &look.screen {
-                // Each half drawn larger than the view's half, its cropped parts off the view.
-                let width = 50.0 / (1.0 - SCREEN_CROP_SIDE);
-                let height = 100.0 / (1.0 - SCREEN_CROP_TOP - SCREEN_CROP_BOTTOM);
-                let half = |left: bool| Node {
-                    position_type: PositionType::Absolute,
-                    left: Val::Percent(if left { 50.0 - width } else { 50.0 }),
-                    top: Val::Percent(-SCREEN_CROP_TOP * height),
-                    width: Val::Percent(width),
-                    height: Val::Percent(height),
-                    ..default()
-                };
-                let img = |flip: bool| ImageNode { color: Color::WHITE.with_alpha(SCREEN_ALPHA), flip_x: flip, image_mode: NodeImageMode::Stretch, ..ImageNode::new(s.clone()) };
-                root.spawn((half(true), img(false)));
-                root.spawn((half(false), img(true)));
-            } else {
-                root.spawn((full(), BackgroundColor(Color::srgba(0.30, 0.24, 0.14, SCREEN_ALPHA))));
-            }
+            root.spawn((full(), GlobalZIndex(110), Pickable::IGNORE)).with_children(|root| {
+                root.spawn((full(), BackgroundColor(Color::BLACK.with_alpha(WORLD_SHADE))));
+                if let Some(s) = &look.screen {
+                    // Each half drawn larger than the view's half, its cropped parts off the view.
+                    let width = 50.0 / (1.0 - SCREEN_CROP_SIDE);
+                    let height = 100.0 / (1.0 - SCREEN_CROP_TOP - SCREEN_CROP_BOTTOM);
+                    let half = |left: bool| Node {
+                        position_type: PositionType::Absolute,
+                        left: Val::Percent(if left { 50.0 - width } else { 50.0 }),
+                        top: Val::Percent(-SCREEN_CROP_TOP * height),
+                        width: Val::Percent(width),
+                        height: Val::Percent(height),
+                        ..default()
+                    };
+                    let img = |flip: bool| ImageNode { color: Color::WHITE.with_alpha(SCREEN_ALPHA), flip_x: flip, image_mode: NodeImageMode::Stretch, ..ImageNode::new(s.clone()) };
+                    root.spawn((half(true), img(false)));
+                    root.spawn((half(false), img(true)));
+                } else {
+                    root.spawn((full(), BackgroundColor(Color::srgba(0.30, 0.24, 0.14, SCREEN_ALPHA))));
+                }
+            });
         }
         // The page at the UI scale, in the middle of the view (`crate::interface::menu_frame`,
         // #1631); the sheet and the screen above keep to the view.
@@ -4193,7 +4200,7 @@ fn choose(
     mut commands: Commands,
     mut sounds: MessageWriter<crate::ui_sounds::UiSound>,
     mut menu: SaveMenu,
-    (mut request, main_menu, intro, mut to_main, mouse, typed_in, mut input_aid, mut mods_page): (
+    (mut request, main_menu, intro, mut to_main, mouse, typed_in, mut input_aid, mut mods_page, script): (
         ResMut<PageRequest>,
         Option<Res<crate::main_menu::MainMenu>>,
         Option<Res<crate::intro::Intro>>,
@@ -4202,6 +4209,7 @@ fn choose(
         Option<Res<SearchKeys>>,
         Option<ResMut<PauseInputAid>>,
         Option<ResMut<crate::tiles::mods::ModsPage>>,
+        Option<Res<crate::script::ScriptState>>,
     ),
     (bindings, pads, sticks, pending, mods, mut listening, mut layout, colours, mut lobby, coop_switch, hidden): (
         Option<Res<crate::bindings::Bindings>>,
@@ -4239,6 +4247,11 @@ fn choose(
     use crate::ui_sounds::{UiEvent, UiMenu, UiSound};
     // Held for the intro film, which takes the keys (`crate::intro`).
     if !paused.0 || intro.is_some_and(|i| i.is_playing()) {
+        return;
+    }
+    // The box owns the input through the frame that accepts its answer.
+    if script.as_deref().is_some_and(crate::script::ScriptState::pause_message_has_input) {
+        touch.cancel();
         return;
     }
     // The lobby screen over it takes the keys (`crate::lobby`).
@@ -6435,6 +6448,9 @@ pub fn close_pause(world: &mut World) {
     if !world.get_resource::<Paused>().is_some_and(|p| p.0) {
         return;
     }
+    if pause_message_has_input(world) {
+        return;
+    }
     if let Some(mut page) = world.get_resource_mut::<Page>() {
         *page = Page::Main;
     }
@@ -6473,6 +6489,10 @@ fn release_resume(world: &mut World) {
     world.resource_mut::<NextState<PlayState>>().set(PlayState::Playing);
 }
 
+fn pause_message_has_input(world: &World) -> bool {
+    world.get_resource::<crate::script::ScriptState>().is_some_and(crate::script::ScriptState::pause_message_has_input)
+}
+
 fn finish_resume(world: &mut World) {
     // A cover/load may start earlier in this frame, before OnExit closes this menu.
     // Do not replace that pending transition with Playing [design: loading.rs].
@@ -6481,6 +6501,10 @@ fn finish_resume(world: &mut World) {
         || world.get_resource::<crate::loading::Loading>().is_some_and(|loading| loading.active())
     {
         reset_resume(world);
+        return;
+    }
+    if pause_message_has_input(world) {
+        cancel_resume(world);
         return;
     }
     // The wait belongs to the bare column Continue was chosen on. A page or the quit
@@ -6500,7 +6524,7 @@ fn finish_resume(world: &mut World) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #[test]
     fn report_progress_tracks_selection_and_confirmation_without_hover() {
         let mut view = super::PauseView::default();
@@ -6542,8 +6566,7 @@ mod tests {
         assert_eq!(back_label_as(Labels::PlayStation), format!("{}  [Circle]", tr("Back")));
     }
 
-    fn resume_app() -> App {
-        let mut app = App::new();
+    pub(crate) fn install_resume_input(app: &mut App) {
         app.init_resource::<ButtonInput<KeyCode>>().init_resource::<ButtonInput<MouseButton>>()
             .init_resource::<Time>().init_resource::<Time<Real>>().init_resource::<PlayClock>()
             .init_resource::<PauseAid>().insert_resource(Paused(true)).init_resource::<Page>()
@@ -6554,7 +6577,12 @@ mod tests {
             .init_resource::<Assets<Image>>().insert_resource(crate::save::SaveConfig::with_dir(None))
             .add_message::<crate::save::SaveRequest>().add_message::<crate::save::LoadRequest>()
             .add_message::<MainMenuRequest>().add_message::<AppExit>().add_message::<crate::ui_sounds::UiSound>()
-            .add_systems(Update, (choose, finish_resume).chain());
+            .add_systems(Update, (choose, finish_resume).chain().after(crate::script::run_scripts));
+    }
+
+    fn resume_app() -> App {
+        let mut app = App::new();
+        install_resume_input(&mut app);
         app
     }
 

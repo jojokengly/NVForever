@@ -12,7 +12,7 @@ impl Host {
         self.purge_faulted_boxes(Some(game));
         self.begin_frame(super::super::GameTime {
             frame: game.frame,
-            in_menu_mode: game.in_menu(),
+            in_menu_mode: game.in_menu() || game.in_page(),
             ..self.time
         });
         for _ in 0..game_api::MAX_LIFECYCLE_EVENTS_PER_STAGE {

@@ -134,7 +134,7 @@ impl Game<'_> {
     pub(crate) fn small_tick(&mut self) {
         let dt = self.cfg.frame_seconds;
         self.small.real_seconds += dt;
-        let frame = self.frame;
+        let frame = self.gameplay_frame;
         // SetFrameControllerLoop: the time counts down; at zero it starts again at once
         // and the call waits `frames` more frames [documented: "Time will be reseted when
         // reaching zero. It does not wait for the frame delay"].

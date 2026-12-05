@@ -87,6 +87,14 @@ pub(super) struct Input<'w, 's> {
 }
 
 impl Input<'_, '_> {
+    pub(super) fn cancel(&mut self) {
+        if let Some(state) = self.state.as_deref_mut() {
+            state.frame = None;
+            state.edges.clear();
+            state.contact = None;
+        }
+    }
+
     pub(super) fn scale(&self) -> f32 {
         self.scale.as_ref().map_or(1.0, |s| s.scale())
     }

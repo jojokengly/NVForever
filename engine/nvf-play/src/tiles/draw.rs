@@ -1957,9 +1957,11 @@ pub(crate) struct View<'w, 's> {
     active: Option<Res<'w, crate::menu::ActiveMenu>>,
     /// The dialogue menu's one decision (`super::dialog_menu`).
     dialog: Option<Res<'w, super::dialog_menu::DialogTiles>>,
-    /// The pause menu and its page, for the Mods page (T11, `super::mods`).
+    /// StartMenu overlays on Pause and Mods.
     paused: Option<Res<'w, crate::pause::Paused>>,
     page: Option<Res<'w, crate::pause::Page>>,
+    main_menu: Option<Res<'w, crate::main_menu::MainMenu>>,
+    loading: Option<Res<'w, crate::loading::Loading>>,
     /// The Pip-Boy's image and the STATS tiles' one decision (`super::stats_menu`).
     screen: Option<Res<'w, crate::pipboy::PipBoyScreen>>,
     /// The Pip-Boy's frame, for its pages' brightness on the device ([`pipboy_brightness`]).
@@ -2037,7 +2039,6 @@ pub(crate) struct MenusDrawn {
 /// The stacking levels of the menus drawn from tiles besides the HUD: their hand-built
 /// drawings' (the message box's 108, `crate::message_menu`; the prompt's 101 over the
 /// container menu's 100, `crate::menu`) [design].
-pub const MESSAGE_Z: i32 = 108;
 pub const QUANTITY_Z: i32 = 101;
 /// T15b: the Wait / Sleep menu's, its hand-built drawing's 105 (`crate::wait`) [design].
 pub const SLEEP_WAIT_Z: i32 = 105;
@@ -2249,7 +2250,7 @@ pub(crate) fn draw(mut commands: Commands, script: Res<ScriptState>, mut view: V
     let prompt_over_pipboy = view.active.as_ref().and_then(|a| a.0.as_ref()).is_some_and(|m| m.mode == crate::menu::model::Mode::Inventory);
     let mut blur_now = super::menus::TileMenuBlur::default();
     for (name, on, z, drawn) in [
-        (super::menus::MESSAGE_MENU, game.is_some_and(|g| super::menus::message_tiled(switch.message, g)), MESSAGE_Z, &mut others.message),
+        (super::menus::MESSAGE_MENU, game.is_some_and(|g| super::menus::message_tiled(switch.message, g)), crate::message_menu::layer(view.paused.as_ref().is_some_and(|p| p.0)), &mut others.message),
         (super::menus::QUANTITY_MENU, game.is_some_and(|g| super::menus::quantity_tiled(switch.quantity, g, prompt_open, container_on || barter_on || inventory_on)), QUANTITY_Z, &mut others.quantity),
         (super::wait_menu::SLEEP_WAIT_MENU, game.is_some_and(|g| super::wait_menu::tiled(switch.sleep_wait, g)), SLEEP_WAIT_Z, &mut others.sleep_wait),
         (super::tutorial_menu::TUTORIAL_MENU, game.is_some_and(|g| super::tutorial_menu::tiled(switch.tutorial, g)), TUTORIAL_Z, &mut others.tutorial),
@@ -2335,9 +2336,10 @@ pub(crate) fn draw(mut commands: Commands, script: Res<ScriptState>, mut view: V
     pipboy_pages(&mut commands, game, &mut view, &mut kit, (&mut others.stats, &mut others.inventory, &mut others.map), &mut nodes, heading, &glyphs);
     repair_page(&mut commands, game, &mut view, &mut kit, &mut others.repair_page, &mut nodes, heading, &glyphs);
     item_mod_page(&mut commands, game, &mut view, &mut kit, &mut others.item_mod, &mut nodes, heading, &glyphs);
-    // T11: the Mods page, the start menu's mod tiles over the pause menu.
-    let mods_on = switch.start && view.paused.as_ref().zip(view.page.as_ref()).is_some_and(|(p, page)| crate::pause::mods_open(p, page));
-    mods_page(&mut commands, &script, mods_on, &mut kit, &mut others.start, &mut nodes, scale * interface::menu_scale(), heading, &glyphs);
+    let start_page = view.page.as_deref().filter(|_| switch.start
+        && view.paused.as_ref().is_some_and(|p| p.0) && !view.main_menu.as_ref().is_some_and(|m| m.open)
+        && !view.loading.as_ref().is_some_and(|l| l.active()));
+    start_menu(&mut commands, &script, start_page, &mut kit, &mut others.start, &mut nodes, scale * interface::menu_scale(), heading, &glyphs);
     // The HUD at the UI scale (#1631): its places are written for a view 960 / scale units
     // high (`fnv_game::ui_hud::write`), a unit `scale` times the size it is in the menus.
     let _hud = crate::interface::hud_units();
@@ -2464,15 +2466,38 @@ fn item_mod_page(commands: &mut Commands, game: Option<&fnv_game::Game<'_>>, vie
     }
 }
 
-/// The pause menu's Mods page (T11, `super::mods`): the tiles mods added to `StartMenu`,
-/// drawn as T5 draws the HUD's ([`Select::Mods`]: a loose replacement's own tiles, not the
-/// archived file's), in interface units, at [`super::mods::MODS_Z`]; nothing while `on` is
-/// false.
+/// The injected and loose additions shared by the two StartMenu surfaces.
+fn start_pieces(ui: &Ui, menu: TileId, measured: &layout::Measure<'_>, resolve: &dyn Fn(f64) -> u8, vanilla: Option<&HashSet<String>>, mods: bool) -> (Vec<Piece>, usize) {
+    let (mut pieces, roots) = pieces_with_fonts(ui, menu, measured, resolve, Select::Mods { vanilla, by_locus: true }, true);
+    // NVForever's native Mods entry owns the trigger. The MCM window belongs to
+    // its own page even if a script made it visible during normal Pause.
+    let excluded = if mods { super::mods::MCM_TRIGGER } else { super::mods::MCM };
+    if let Some(tile) = ui.find_tile(excluded) {
+        pieces.retain(|p| !under(ui, p.tile, &[tile]));
+    }
+    (pieces, roots)
+}
+
+pub(crate) fn start_draw_root(rt: &crate::script::Runtime, page: crate::pause::Page) -> Option<fnv_ui::TileId> {
+    use crate::pause::Page;
+    match page {
+        Page::Main | Page::Mods => rt.initialized_start_menu(super::mods::StartSurface::for_page(page)),
+        _ => None,
+    }
+}
+
+/// Paint the StartMenu additions in the same interface frame as the pause chrome.
 #[allow(clippy::too_many_arguments)]
-fn mods_page(commands: &mut Commands, script: &ScriptState, on: bool, kit: &mut FontKit, drawn: &mut Drawn, nodes: &mut Nodes, scale: f32, heading: f32, glyphs: &crate::pad::PadGlyphs) {
-    let files = script.rt.as_ref().and_then(|rt| rt.game.ui_files.as_deref());
-    let ui = script.rt.as_ref().filter(|rt| rt.game.ui_files.is_some()).map(|rt| &rt.game.ui_tree);
-    let menu = ui.filter(|_| on).and_then(|ui| ui.menu(super::mods::START_MENU).map(|m| (ui, m)));
+fn start_menu(commands: &mut Commands, script: &ScriptState, page: Option<&crate::pause::Page>, kit: &mut FontKit, drawn: &mut Drawn, nodes: &mut Nodes, scale: f32, heading: f32, glyphs: &crate::pad::PadGlyphs) {
+    use crate::pause::Page;
+    let rt = script.rt.as_ref().filter(|rt| rt.game.ui_files.is_some());
+    let files = rt.and_then(|rt| rt.game.ui_files.as_deref());
+    let ui = rt.map(|rt| &rt.game.ui_tree);
+    let mods = page == Some(&Page::Mods);
+    let menu = rt.zip(page).and_then(|(rt, page)| {
+        let ui = &rt.game.ui_tree;
+        start_draw_root(rt, *page).filter(|&m| ui.has_mod_added_tiles(m)).map(|m| (ui, m))
+    });
     let (pieces, roots) = match menu {
         Some((ui, menu)) => {
             kit.ensure_xfonts();
@@ -2487,23 +2512,21 @@ fn mods_page(commands: &mut Commands, script: &ScriptState, on: bool, kit: &mut 
             let measured = |font: f64, text: &str, wrap: Option<f64>| kit.face(font).map_or((0.0, 0.0), |face| measure(&face.font, kit.font_number(font), text, wrap));
             let resolve = |font: f64| kit.font_number(font);
             let vanilla = files.and_then(|files| archived_names(ui, menu, files, &mut drawn.vanilla));
-            let (mut drawn, roots) = pieces_with_fonts(ui, menu, &measured, &resolve, Select::Mods { vanilla, by_locus: true }, true);
-            // MCM's trigger is its row in the original's pause column, which NVForever's
-            // column stands for (its Mods entry): not drawn over it [design: owner-review.md #34].
-            if let Some(trigger) = ui.find_tile(super::mods::MCM_TRIGGER) {
-                drawn.retain(|p| !under(ui, p.tile, &[trigger]));
-            }
-            (drawn, roots)
+            start_pieces(ui, menu, &measured, &resolve, vanilla, mods)
         }
         None => (Vec::new(), 0),
     };
     let counts = (roots, pieces.len());
     if counts != drawn.counts {
-        info!("tiles: {}: Mods page, {} mod tiles drawn ({} items)", super::mods::START_MENU, counts.0, counts.1);
+        if menu.is_some() {
+            let surface = if mods { "Mods page" } else { "Pause" };
+            info!("tiles: {}: {surface}, {} mod tiles drawn ({} items)", super::mods::START_MENU, counts.0, counts.1);
+        }
         drawn.counts = counts;
     }
     // In the middle of the view, as the pause menu's page under it (`crate::pause`).
-    paint(commands, drawn, pieces, Target::window(scale, super::mods::MODS_Z).in_frame(interface::MIDDLE), Brightness::File, heading, ui, kit, nodes, glyphs);
+    let z = if mods { super::mods::MODS_Z } else { super::mods::PAUSE_OVERLAY_Z };
+    paint(commands, drawn, pieces, Target::window(scale, z).in_frame(interface::MIDDLE), Brightness::File, heading, ui, kit, nodes, glyphs);
 }
 
 /// The fonts of `pieces`' texts that are not loaded (`loaded` says which are), each once:
@@ -3253,6 +3276,42 @@ mod tests {
         ui.load_menu(&src, "hud.xml").unwrap();
         ui.update();
         (ui, src)
+    }
+
+    #[test]
+    fn pause_tiles_include_mod_overlays_and_reserve_mcm_for_mods() {
+        let path = r"menus\options\start_menu.xml";
+        let stock = r#"<menu name="StartMenu"><text name="Continue"><string>Continue</string></text></menu>"#;
+        let loose = r#"<menu name="StartMenu">
+            <text name="Continue"><string>Reskinned Continue</string></text>
+            <text name="LooseOverlay"><string>Loose</string></text>
+        </menu>"#;
+        let files = MemSource::default().with_loose_over(path, loose, stock);
+        let mut ui = Ui::new();
+        let menu = ui.load_menu(&files, path).unwrap();
+        assert!(ui.inject_text(&files, "StartMenu", r#"
+            <text name="InjectedOverlay"><string>Injected</string></text>
+            <rect name="MCM">
+                <text name="MCM_Trigger"><string>Mods</string></text>
+                <text name="Window"><string>Configuration</string></text>
+            </rect>"#));
+        ui.update();
+
+        let vanilla = Ui::archived_name_paths(&files, path).unwrap();
+        let names = |mods| start_pieces(&ui, menu, &plain, &font_number, Some(&vanilla), mods).0
+            .into_iter().map(|p| ui.tile(p.tile).name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(false), ["LooseOverlay", "InjectedOverlay"]);
+        assert_eq!(names(true), ["LooseOverlay", "InjectedOverlay", "Window"]);
+    }
+
+    #[test]
+    fn a_stock_start_menu_supplies_no_pause_overlay() {
+        let src = MemSource::default().with("start.xml", r#"
+            <menu name="StartMenu"><text name="Continue"><string>Continue</string></text></menu>"#);
+        let mut ui = Ui::new();
+        let menu = ui.load_menu(&src, "start.xml").unwrap();
+        ui.update();
+        assert!(start_pieces(&ui, menu, &plain, &font_number, None, false).0.is_empty());
     }
 
     #[test]

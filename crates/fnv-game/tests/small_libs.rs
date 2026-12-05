@@ -492,6 +492,10 @@ fn vheyes_moon_stamps_and_queued_command() {
     assert_eq!(q(&mut g, "SetFunctionValue (TestBoxRef.GetStoredAmmoRounds)"), n(-1.0));
     // The queued console line runs two frames later, once.
     assert_eq!(q(&mut g, "SetFunctionValue (ArmQueuedConsoleCommand)"), n(1.0));
+    for _ in 0..20 {
+        g.page_tick(fnv_game::game::menus::START);
+    }
+    assert_eq!(q(&mut g, "SetFunctionValue (GetGlobalTimeMultiplier)"), n(1.0));
     g.tick();
     assert_eq!(q(&mut g, "SetFunctionValue (GetGlobalTimeMultiplier)"), n(1.0));
     g.tick();
@@ -507,6 +511,25 @@ fn interactive_console_evaluation_prints_compiled_results_before_cleanup() {
     assert_eq!(eval(&mut g, "GetModelPath TestBox"), r#""Test\\Box.nif""#);
     assert_eq!(eval(&mut g, "ar_List 1, 9"), "[0: 1, 1: 9]");
     assert!(g.eval_console_expression("5 +", Default::default()).is_err());
+}
+
+#[test]
+fn cacheui_pending_callback_keeps_its_gameplay_frames_through_pause() {
+    let fixture = fixture();
+    let mut game = game(&fixture);
+    let flag = "TypeMenu\\Line\\_flag";
+    assert!(game.ui_tree.set_float(flag, 0.0));
+    game.cfg.frame_seconds = 0.25;
+    q(&mut game, r#"SetFrameControllerLoop ({} => SetUIFloat "TypeMenu\Line\_flag" 1) 1 0.25 2"#);
+    game.tick();
+    for _ in 0..20 {
+        game.page_tick(fnv_game::game::menus::START);
+    }
+    assert_eq!(game.ui_tree.get_float(flag), Some(0.0));
+    game.tick();
+    assert_eq!(game.ui_tree.get_float(flag), Some(0.0));
+    game.tick();
+    assert_eq!(game.ui_tree.get_float(flag), Some(1.0));
 }
 
 #[test]

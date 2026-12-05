@@ -220,6 +220,12 @@ pub struct MainLoop {
 }
 
 impl MainLoop {
+    fn clock(flags: u32, frame: u64, gameplay_frame: u64) -> u64 {
+        // Menu-capable callbacks run on the shared script clock. GameMode-only
+        // callbacks keep their delay when a held menu advances that clock.
+        if flags & 2 != 0 { frame } else { gameplay_frame }
+    }
+
     fn failure_context(&self) -> String {
         let receiver = self.on.map_or_else(|| "none".into(), |r| format!("0x{:08X}", r.0));
         format!(
@@ -396,7 +402,7 @@ impl Game<'_> {
             on,
             delay,
             flags,
-            due: self.frame + delay,
+            due: MainLoop::clock(flags, self.frame, self.gameplay_frame) + delay,
             seq,
         });
         if let Some(registrar) = registrar {
@@ -944,12 +950,13 @@ impl Game<'_> {
             (true, false) => 2,
             (true, true) => 3,
         };
-        let frame = self.frame;
+        let (frame, gameplay_frame) = (self.frame, self.gameplay_frame);
+        let clock = |flags| MainLoop::clock(flags, frame, gameplay_frame);
         let due: Vec<(MainLoop, Option<Arc<Registrar>>)> = self
             .jip
             .main_loop
             .iter()
-            .filter(|m| m.due <= frame && m.flags & want != 0)
+            .filter(|m| m.due <= clock(m.flags) && m.flags & want != 0)
             .map(|m| (m.clone(), self.jip.registrars.get(&m.seq).cloned()))
             .collect();
         // Main-loop callbacks observe the single-frame delta, not accumulated time across
@@ -957,7 +964,7 @@ impl Game<'_> {
         let seconds = self.stateless_udf_seconds();
         for (m, registrar) in due {
             for x in self.jip.main_loop.iter_mut().filter(|x| x.func == m.func && x.on == m.on) {
-                x.due = frame + x.delay;
+                x.due = clock(x.flags) + x.delay;
             }
             let on = m.on.unwrap_or(FormId::PLAYER_REF);
             let ctx = RunCtx { self_ref: Some(on), ..RunCtx::default() };

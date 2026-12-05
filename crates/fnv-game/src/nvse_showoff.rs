@@ -461,7 +461,7 @@ impl Game<'_> {
         // If an earlier Equip ended on a prior frame without completing, treat this as a
         // fresh draw attempt.
         if let Some(Some(ended)) = self.showoff.unholster_pending.get(&actor).copied() {
-            if ended < self.frame {
+            if ended < self.gameplay_frame {
                 self.showoff.unholster_pending.remove(&actor);
             }
         }

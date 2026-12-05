@@ -1,7 +1,4 @@
-//! T11: the pause menu's Mods page, a mod's part of `StartMenu` drawn from its tiles
-//! (issue #976) [design: ui-tile-tree.md §7, owner-review.md #34: NVForever's column
-//! stays; a "Mods" entry joins it only when a mod added one, and opens the mod's page
-//! from tiles; docs/handoff/ui-tile-tree-tasks.md, T11].
+//! `StartMenu` overlays and script lifecycle for Pause and its Mods page.
 //!
 //! - **The switch**: `[UI] TileMenus=StartMenu` (`super::vanilla::TileMenus::start`), on
 //!   by default (`-StartMenu` in the list turns it off; `super::vanilla`). With it on and a
@@ -9,6 +6,8 @@
 //!   `fnv_ui::Ui::has_mod_added_tiles`), the column has a Mods entry
 //!   (`crate::pause::ModsEntry`, [`available`]). `StartMenu` itself is built from the files
 //!   whenever the pause menu is open (T3b, `fnv_game::ui_loading::sync`).
+//! - **Pause**: the normal page paints mod-added overlays behind the navigation and runs
+//!   StartMenu's menu scripts while the world is held ([`tick_pause`]).
 //! - **The page** (`crate::pause::Page::Mods`): the mod's tiles of `StartMenu` are drawn
 //!   over the pause menu (`super::draw`, [`MODS_Z`]; only the tiles mods added, as T5 draws
 //!   the HUD's: a loose replacement of the start menu's file draws its own tiles, not the
@@ -44,9 +43,24 @@ use std::collections::HashSet;
 /// The start menu's name [documented: start_menu.xml].
 pub const START_MENU: &str = "StartMenu";
 
+/// The surface that initialized a particular StartMenu tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StartSurface {
+    Pause,
+    Mods,
+}
+
+impl StartSurface {
+    pub(crate) fn for_page(page: crate::pause::Page) -> Self {
+        if page == crate::pause::Page::Mods { Self::Mods } else { Self::Pause }
+    }
+}
+
 /// The Mods page's stacking level: over the pause menu's (110 to 113, `crate::pause`)
 /// [design].
 pub const MODS_Z: i32 = 115;
+/// Normal Pause overlays paint between the backing and its navigation.
+pub const PAUSE_OVERLAY_Z: i32 = 111;
 
 /// The archived start menu file's tile names, kept per file path (`super::draw`).
 pub type KeptNames = Option<(String, Option<HashSet<String>>)>;
@@ -143,16 +157,42 @@ pub fn prepare_column(ui: &mut Ui, files: Option<&dyn fnv_ui::Source>) -> bool {
     true
 }
 
-/// Leave the Mods page: unload `StartMenu` so `OnMenuClose 1013` handlers see the start
-/// menu closed (and a subsequent Pause open or return to the Mods page rebuilds a fresh
-/// `StartMenu` tree without stale MCM or MCM Extender traits), send JIP's close handlers
-/// for `menus::START`, and reset [`ModsPage`] [design: issue #3916].
-pub fn close(game: &mut fnv_game::Game<'_>, page: &mut ModsPage) {
+/// Close a StartMenu surface before returning to the world or building the next surface.
+pub(crate) fn close_start_menu(game: &mut fnv_game::Game<'_>) {
     if let Some(root) = game.ui_tree.menu(START_MENU) {
         game.ui_tree.unload_tile(root);
     }
     game.page_menu_event(menus::START, false);
+}
+
+/// Retire the Mods page and its MCM state.
+pub fn close(game: &mut fnv_game::Game<'_>, page: &mut ModsPage) {
+    close_start_menu(game);
     *page = ModsPage::default();
+}
+
+/// Initialize the ordinary Pause surface and send its menu-open event.
+pub(crate) fn prepare_pause(game: &mut fnv_game::Game<'_>, first_frame: bool) {
+    use fnv_ui::value::Value;
+    let Some(root) = game.ui_tree.menu(START_MENU) else {
+        return;
+    };
+    if first_frame {
+        let ui = &mut game.ui_tree;
+        ui.set_trait(root, "visible", Value::Num(1.0));
+        ui.set_trait(root, "alpha", Value::Num(255.0));
+        // The title image stays in the shared XML. Pause mods read its explicit
+        // visibility to distinguish this surface from the main title screen.
+        if let Some(title) = ui.find_tile("StartMenu/NOGLOW_BRANCH/main_title") {
+            ui.set_trait(title, "visible", Value::Num(0.0));
+        }
+        if let Some(column) = ui.find_tile(COLUMN) {
+            ui.set_trait(column, "_enabled", Value::Num(1.0));
+        }
+        ui.update_values();
+        let ran = game.page_menu_event(menus::START, true);
+        info!("scripts: StartMenu opened on Pause ({ran} JIP handlers), running MenuMode {}", menus::START);
+    }
 }
 
 /// Drive the input to MCM's XML expression, which applies its own one-frame mask.
@@ -167,8 +207,7 @@ fn set_trigger_click(ui: &mut Ui, pressed: bool) {
 /// ([`prepare_column`]), MCM's trigger clicked at [`CLICK_AT`] if its window is not open,
 /// then only the `MenuMode 1013` blocks run (`Game::page_tick`; no GameMode block, no game
 /// time) and the open menu is left alone, so a box a block shows stays open [design: the
-/// original runs them under its start menu, as MCM's mods expect, menu-xml.md §10;
-/// NVForever's pause menu otherwise holds every script, `crate::script`]. The caller puts
+/// original runs them under its start menu, as MCM's mods expect, menu-xml.md §10]. The caller puts
 /// the played world in the game first (`crate::script::with_world`).
 pub fn tick(game: &mut fnv_game::Game<'_>, page: &mut ModsPage) {
     if page.frames == 0 {

@@ -783,7 +783,7 @@ impl Game<'_> {
         if self.anim_folders.entries.is_empty() {
             return;
         }
-        if self.frame % REFRESH_FRAMES == 1 {
+        if self.gameplay_frame % REFRESH_FRAMES == 1 {
             self.refresh_anim_folders();
         } else {
             let (_, index) = self.anim_folders.entries.indexed_polling();

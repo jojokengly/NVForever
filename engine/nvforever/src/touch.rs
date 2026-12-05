@@ -776,6 +776,17 @@ fn input(
         return;
     }
     let paused_now = paused.as_deref().is_some_and(|p| p.0);
+    let pause_message = paused_now && modal.pause_message_has_input();
+    let pause_can_close = paused_now && !pause_message;
+    let button_allowed = |i| match i {
+        TAB_BUTTON => !paused_now,
+        PAUSE_BUTTON => !pause_message,
+        _ => true,
+    };
+    if pause_message {
+        // Retire held Pause contacts even if the dialog closes before their release.
+        state.contacts.retain(|_, c| !matches!(c.role, Role::Button(PAUSE_BUTTON) | Role::SettingsOverlay(PAUSE_BUTTON)));
+    }
     if sheets.settings() && !controller && !modal_captures {
         // Settings has its own in-page controls. The overlay still owns and
         // paints its press; tapping Pause toggles the Pause menu closed cleanly.
@@ -799,7 +810,7 @@ fn input(
                             if matches!(c.role, Role::HideToggle) && !c.dragged && toggle_rect.contains(t.position) {
                                 state.controls_hidden = !state.controls_hidden;
                                 if state.controls_hidden { state.cancel_touch(); }
-                            } else if paused_now
+                            } else if pause_can_close
                                 && matches!(c.role, Role::SettingsOverlay(PAUSE_BUTTON))
                                 && !c.dragged
                                 && layout.config.button_hit(t.position, size, PAUSE_BUTTON, false)
@@ -818,7 +829,7 @@ fn input(
                 let p = t.position / size;
                 state.contacts.insert(t.id, Contact { origin: p, position: p,
                     role: Role::HideToggle, started: movement.now(), dragged: false });
-            } else if paused_now && !state.controls_hidden && t.phase == TouchPhase::Started
+            } else if pause_can_close && !state.controls_hidden && t.phase == TouchPhase::Started
                 && layout.config.opacity > 0.0
                 && layout.config.button_hit(t.position, size, PAUSE_BUTTON, false)
             {
@@ -827,7 +838,7 @@ fn input(
                 state.contacts.insert(t.id, Contact { origin: p, position: p,
                     role: Role::SettingsOverlay(PAUSE_BUTTON), started: movement.now(), dragged: false });
             } else if let Some(i) = (!state.controls_hidden && t.phase == TouchPhase::Started && layout.config.opacity > 0.0)
-                .then(|| layout.config.hit_filtered(t.position, size, false, false, |i| !(paused_now && i == TAB_BUTTON))).flatten()
+                .then(|| layout.config.hit_filtered(t.position, size, false, false, button_allowed)).flatten()
                 .and_then(|hit| match hit { Target::Button(i) => Some(i), _ => None })
             {
                 sheets.claim_overlay(t.id);
@@ -1089,10 +1100,10 @@ fn input(
                     None
                 } else if playing && options.run_lock && movement::lock_available(&layout, &state, size) && !bar.blocks(movement::lock_rect(&layout,&state,size)) && movement::lock_rect(&layout, &state, size).contains(t.position) {
                     Some(Role::RunLock)
-                } else if paused_now && layout.config.button_hit(t.position, size, PAUSE_BUTTON, false) {
+                } else if pause_can_close && layout.config.button_hit(t.position, size, PAUSE_BUTTON, false) {
                     Some(Role::Button(PAUSE_BUTTON))
                 } else { match layout.config.hit_filtered(t.position,size,playing,false,
-                    |i| (i != gyro::BUTTON || gyro_options.enabled) && !(paused_now && i == TAB_BUTTON)) {
+                    |i| (i != gyro::BUTTON || gyro_options.enabled) && button_allowed(i)) {
 
                     Some(Target::Button(i)) => Some(Role::Button(i)),
                     Some(Target::Stick) => Some(Role::Move),
@@ -1184,7 +1195,7 @@ fn input(
                                 held_sneak.active = false;
                             }
                         }
-                    } else if paused_now
+                    } else if pause_can_close
                         && matches!(c.role, Role::Button(PAUSE_BUTTON))
                         && interactive
                         && !dragged
@@ -4307,20 +4318,25 @@ mod tests {
         assert!(drawer_android.enabled && !drawer_desktop.enabled);
     }
 
+    fn paused_touch_scene(page: nvf_play::pause::Page) -> (App, Entity, Vec2) {
+        let (mut app, window) = scene();
+        app.insert_resource(nvf_play::pause::Paused(true));
+        app.insert_resource(page);
+        app.insert_resource(nvf_play::pause::PauseView::default());
+        app.insert_resource(State::new(nvf_play::PlayState::Menu));
+        app.init_resource::<NextState<nvf_play::PlayState>>();
+        app.update();
+        let pause_pos = app.world().resource::<Layout>().config.center(Target::Button(PAUSE_BUTTON), Vec2::splat(1000.0));
+        (app, window, pause_pos)
+    }
+
     #[test]
     fn pause_touch_button_stays_visible_while_paused_and_toggles_pause_closed() {
         assert!(button_active(PAUSE_BUTTON, false, true));
         assert!(!button_active(TAB_BUTTON, false, true));
         assert!(button_active(TAB_BUTTON, false, false), "Tab stays active in non-pause menus");
 
-        let (mut app, window) = scene();
-        app.insert_resource(nvf_play::pause::Paused(true));
-        app.insert_resource(nvf_play::pause::Page::Main);
-        app.insert_resource(nvf_play::pause::PauseView::default());
-        app.insert_resource(State::new(nvf_play::PlayState::Menu));
-        app.init_resource::<NextState<nvf_play::PlayState>>();
-        app.update();
-        let pause_pos = app.world().resource::<Layout>().config.center(Target::Button(PAUSE_BUTTON), Vec2::splat(1000.0));
+        let (mut app, window, pause_pos) = paused_touch_scene(nvf_play::pause::Page::Main);
         touch(&mut app, window, 950, TouchPhase::Started, pause_pos.x, pause_pos.y);
         app.update();
         touch(&mut app, window, 950, TouchPhase::Ended, pause_pos.x, pause_pos.y);
@@ -4333,6 +4349,45 @@ mod tests {
             ) || *app.world().resource::<State<nvf_play::PlayState>>().get() == nvf_play::PlayState::Playing,
             "tapping Pause button while paused must request or complete transition back to Playing"
         );
+    }
+
+    #[test]
+    fn a_script_dialog_retires_held_pause_touches_and_blocks_new_ones() {
+        use nvf_play::{pause::{Page, Paused}, script::{ScriptState, report_progress_fixture}};
+        for page in [Page::Main, Page::Settings { selected: None }] {
+            let (mut app, window, pos) = paused_touch_scene(page);
+            let settings = matches!(page, Page::Settings { .. });
+            if settings {
+                nvf_play::pause::use_touch_fixture(&mut app, "Touch fixture");
+            }
+            touch(&mut app, window, 951, TouchPhase::Started, pos.x, pos.y);
+            app.update();
+            let role = app.world().resource::<TouchState>().contacts.get(&951).map(|c| c.role);
+            if settings {
+                assert!(matches!(role, Some(Role::SettingsOverlay(PAUSE_BUTTON))));
+            } else {
+                assert!(matches!(role, Some(Role::Button(PAUSE_BUTTON))));
+            }
+
+            app.insert_resource(report_progress_fixture(fnv_game::game::menus::MESSAGE));
+            app.update();
+            assert!(!app.world().resource::<TouchState>().contacts.contains_key(&951));
+            touch(&mut app, window, 952, TouchPhase::Started, pos.x, pos.y);
+            touch(&mut app, window, 952, TouchPhase::Ended, pos.x, pos.y);
+            app.update();
+            assert!(app.world().resource::<Paused>().0);
+            assert_eq!(*app.world().resource::<Page>(), page);
+
+            app.world_mut().remove_resource::<ScriptState>();
+            touch(&mut app, window, 951, TouchPhase::Ended, pos.x, pos.y);
+            app.update();
+            assert!(app.world().resource::<Paused>().0, "the old release cannot close Pause after dismissal");
+
+            touch(&mut app, window, 953, TouchPhase::Started, pos.x, pos.y);
+            touch(&mut app, window, 953, TouchPhase::Ended, pos.x, pos.y);
+            app.update();
+            assert!(!app.world().resource::<Paused>().0, "a fresh tap after dismissal can resume");
+        }
     }
 
     #[test]
