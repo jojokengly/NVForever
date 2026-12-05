@@ -2308,6 +2308,8 @@ pub struct Game<'a> {
     /// The weather scripts forced or set, and the one the engine shows
     /// (`crate::weather`). Not part of the saved state yet.
     pub weather: crate::weather::WeatherState,
+    /// Session registrations and state for Drivables lifecycle commands.
+    pub drivables_lifecycle: crate::drivables_lifecycle::DrivablesLifecycle,
     /// What scripts asked of the Pip-Boy and the character-creation menus, and to end
     /// the game (`functions::ui`), for the engine to take. Not part of the saved state.
     pub ui: crate::functions::ui::UiRequests,
@@ -3342,6 +3344,7 @@ struct LambdaDef<'a> {
 
 /// What lasts for the session across a load ([`Game::take_session`]).
 pub struct Session {
+    drivables_lifecycle: crate::drivables_lifecycle::DrivablesLifecycle,
     handlers: Vec<Handler>,
     /// SetGameMainLoopCallback's callbacks of function scripts without flag 8
     /// [documented: SetGameMainLoopCallback, 8 "auto-remove on load game"; observed:
@@ -3702,6 +3705,7 @@ impl<'a> Game<'a> {
             senses: Default::default(),
             vats: Default::default(),
             weather: crate::weather::WeatherState::cold_start(data),
+            drivables_lifecycle: Default::default(),
             ui: Default::default(),
             console_requests: Vec::new(),
             mfg: Default::default(),
@@ -5556,6 +5560,8 @@ impl<'a> Game<'a> {
             .handlers
             .iter()
             .filter(|h| !h.alt)
+            // The Drivables author guide requires handlers to register again on load.
+            .filter(|h| !matches!(h.event.as_str(), "drv:onmount" | "drv:ondismount" | "drv:onvehiclewrecked"))
             .filter(|h| self.session_function(&h.func))
             .filter(|h| h.filters.iter().all(|(_, v)| !matches!(v, fnv_script::vm::XVal::Array(_))))
             .cloned()
@@ -5603,13 +5609,14 @@ impl<'a> Game<'a> {
                 None
             })
             .collect();
-        Session { handlers, main_loop, main_loop_registrars, jip_seq, restarted_seen: std::mem::take(&mut self.restarted_seen), handler_seq: self.handler_seq, pp, itr_kept: std::mem::take(&mut self.other.itr.kept), sr_registered, jip_kept: std::mem::take(&mut self.jip.kept), dialogue_edits: self.dialogue_edits.for_session(), save_files: std::mem::take(&mut self.save_files), kept_calls: self.take_kept_calls(), list_edits: std::mem::take(&mut self.list_edits), owner_ranks: std::mem::take(&mut self.other.owner_ranks), destruction: std::mem::take(&mut self.other.jip6.destruction), perk_edits: std::mem::take(&mut self.lu3.perk_edits), ref_radius: std::mem::take(&mut self.other.lutana.ref_radius), radiation: std::mem::take(&mut self.showoff.radiation), terminal_password_notes: std::mem::take(&mut self.terminals.password_notes), package_overrides, zone_changes: std::mem::take(&mut self.other.zone_changes), object_effect_overrides, weapon_crit_damage_overrides, drivables_status: std::mem::take(&mut self.drivables_status) }
+        Session { drivables_lifecycle: std::mem::take(&mut self.drivables_lifecycle), handlers, main_loop, main_loop_registrars, jip_seq, restarted_seen: std::mem::take(&mut self.restarted_seen), handler_seq: self.handler_seq, pp, itr_kept: std::mem::take(&mut self.other.itr.kept), sr_registered, jip_kept: std::mem::take(&mut self.jip.kept), dialogue_edits: self.dialogue_edits.for_session(), save_files: std::mem::take(&mut self.save_files), kept_calls: self.take_kept_calls(), list_edits: std::mem::take(&mut self.list_edits), owner_ranks: std::mem::take(&mut self.other.owner_ranks), destruction: std::mem::take(&mut self.other.jip6.destruction), perk_edits: std::mem::take(&mut self.lu3.perk_edits), ref_radius: std::mem::take(&mut self.other.lutana.ref_radius), radiation: std::mem::take(&mut self.showoff.radiation), terminal_password_notes: std::mem::take(&mut self.terminals.password_notes), package_overrides, zone_changes: std::mem::take(&mut self.other.zone_changes), object_effect_overrides, weapon_crit_damage_overrides, drivables_status: std::mem::take(&mut self.drivables_status) }
     }
 
     /// Take over what lasts for the session ([`Game::take_session`]).
     pub fn put_session(&mut self, s: Session) {
         self.invalidate_actor_effect_inputs();
         self.damage_stage_state.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).world = None;
+        self.drivables_lifecycle = s.drivables_lifecycle.for_world(&self.world);
         self.handlers = s.handlers;
         self.put_main_loop(s.main_loop, s.main_loop_registrars, s.jip_seq);
         self.restarted_seen = s.restarted_seen;
