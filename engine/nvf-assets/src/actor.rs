@@ -48,8 +48,12 @@ use bevy::prelude::*;
 use fnv_nif::scene::{scene_objects, Decoded, SceneObject};
 use fnv_nif::{NifFile, Value};
 use bevy::tasks::{futures::check_ready, Task};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+
+mod skin_attachment;
+pub use skin_attachment::{LiveBone, LiveSkeleton, PreparedSkinNode};
+use skin_attachment::SkinAttachment;
 
 /// The bone a rigid part without `Prn` hangs from [hypothesis, actors.md §1.2].
 pub const DEFAULT_RIGID_BONE: &str = "Bip01 Head";
@@ -85,6 +89,8 @@ pub struct PartShape {
     pub cpu: Arc<Mesh>,
     /// Inverse bind poses and the names of the bones, for skinned shapes.
     pub skin: Option<(Handle<SkinnedMeshInverseBindposes>, Vec<String>)>,
+    /// Part-local NIF block indices in skin joint order. Empty for synthetic shapes.
+    pub(crate) skin_blocks: Vec<usize>,
     /// Shape transform below the part's root node (the root's own transform excluded,
     /// see [`PreparedPart::root`]), NIF space; used for rigid shapes.
     pub transform: Affine3A,
@@ -201,6 +207,7 @@ impl PartShape {
             props: Props::default(),
             cpu,
             skin: Some((Handle::default(), bones)),
+            skin_blocks: Vec::new(),
             transform: Affine3A::IDENTITY,
             cap: false,
             partitions: Arc::new(partitions),
@@ -244,6 +251,10 @@ pub fn skin_normal_map(skin: bool, texture: &str, exists: impl Fn(&str) -> bool)
 #[derive(Debug, Clone, Default)]
 pub struct PreparedPart {
     pub shapes: Vec<PartShape>,
+    /// Skin joints and their ancestors by NIF block index, in the part's local space.
+    pub skin_nodes: Arc<HashMap<usize, PreparedSkinNode>>,
+    /// Typed extras from the source NIF, shared between prepared variants.
+    pub extra_data: Arc<crate::NifExtraData>,
     /// `Prn`: the bone rigid shapes hang from.
     pub prn: Option<String>,
     /// The root node's name, when the NIF gives it one (e.g. `"PipBoyArm"`).
@@ -1061,7 +1072,12 @@ pub(crate) fn prepare_part_into(sink: &mut impl ModelSink, path: &str, nif: Nif,
         dec.blocks[b].as_ref().ok().and_then(|s| s.int("flags")).unwrap_or(0) & 1 != 0
             || is_editor_marker(by_block.get(&b).and_then(|o| o.name.as_deref()))
     };
-    let mut out = PreparedPart::default();
+    let mut out = PreparedPart {
+        extra_data: Arc::new(crate::NifExtraData::from_decoded(&file, &dec)),
+        ..default()
+    };
+    let mut skin_nodes = HashMap::new();
+    let mut visited_skin_nodes = HashSet::new();
     let mut root_xml: Option<String> = None;
     let mut rejected = NumericRejections::default();
     // `Prn` on the root node (actors.md §1.2).
@@ -1193,9 +1209,35 @@ pub(crate) fn prepare_part_into(sink: &mut impl ModelSink, path: &str, nif: Nif,
             .collect();
         let smp = smp_extra(&extra, root_xml.as_deref()).map(Arc::new);
         let mut inverse_binds = None;
-        let skin = skin.and_then(|skin| {
+        let mut skin_blocks = Vec::new();
+        let skin = skin.and_then(|mut skin| {
             let names: Option<Vec<String>> = skin.bones.iter().map(|b| by_block.get(b).and_then(|o| o.name.clone())).collect();
             let names = names?;
+            for &bone in &skin.bones {
+                let mut next = Some(bone);
+                while let Some(node) = next.and_then(|b| by_block.get(&b)).filter(|o| o.is_node && visited_skin_nodes.insert(o.block)) {
+                    next = node.parent;
+                    let transform = &node.transform;
+                    let rotation = Mat3::from_cols_array(&transform.rotation).transpose();
+                    // Check the source basis before quaternion conversion. A small
+                    // determinant tolerance allows roundoff in a stored rigid basis.
+                    let local = (transform.scale.is_normal()
+                        && transform.translation.iter().all(|v| v.is_finite())
+                        && rotation.is_finite()
+                        && rotation.x_axis.is_normalized()
+                        && rotation.y_axis.is_normalized()
+                        && rotation.z_axis.is_normalized()
+                        && (rotation.determinant() - 1.0).abs() <= 1e-3)
+                        .then(|| to_bevy(transform))
+                        .filter(|local| local.rotation.is_normalized());
+                    skin_nodes.insert(node.block, PreparedSkinNode {
+                        name: node.name.clone().filter(|name| !name.is_empty()),
+                        parent_block: next,
+                        local,
+                    });
+                }
+            }
+            skin_blocks = std::mem::take(&mut skin.bones);
             let binds = skin.insert_into(&mut mesh);
             inverse_binds = Some(Arc::new(binds.clone()));
             Some((sink.bindposes(binds.into()), names))
@@ -1217,6 +1259,7 @@ pub(crate) fn prepare_part_into(sink: &mut impl ModelSink, path: &str, nif: Nif,
             props,
             cpu,
             skin,
+            skin_blocks,
             transform: t,
             cap,
             partitions,
@@ -1227,6 +1270,7 @@ pub(crate) fn prepare_part_into(sink: &mut impl ModelSink, path: &str, nif: Nif,
             smp,
         });
     }
+    out.skin_nodes = Arc::new(skin_nodes);
     // Controllers that run by themselves, on a part with no skin: the part moves by
     // itself (Mister Handy's jet, `fxmrhandyjetaddon.nif`: scrolling flames,
     // refraction clouds, billboards; #2228), so a creature draws it as a playing model
@@ -1534,6 +1578,7 @@ pub fn spawn_actor(commands: &mut Commands, parent: Entity, transform: Transform
         commands.entity(nodes[p.unwrap_or(0)]).add_child(nodes[i]);
     }
     let mut out = SpawnedActor { root: nodes[0], nodes, drawn: Vec::new(), part_of: Vec::new(), shape_of: Vec::new(), unbound: 0, part_nodes: Vec::new(), rigid_roots: Vec::new() };
+    commands.entity(out.root).insert(LiveSkeleton::new(skel, &out.nodes));
     spawn_parts(commands, skel, parts, &mut out);
     out
 }
@@ -1839,6 +1884,7 @@ pub fn spawn_parts(commands: &mut Commands, skel: &PreparedSkeleton, parts: &[Pa
     let mut chains: HashMap<(usize, Vec<Option<String>>), Entity> = HashMap::new();
     let mut shared: Option<(Arc<PreparedSkeleton>, Arc<Vec<Entity>>)> = None;
     for (pi, u) in parts.iter().enumerate() {
+        let mut skin_attachment = SkinAttachment::default();
         let bone = skel.by_name.get(u.part.attach_bone()).copied();
         let rigid_frame = bone.filter(|_| !u.by_ancestor).map(|b| rigid_part_frame(skel, b, &u.part));
         for (i, s) in u.part.shapes.iter().enumerate() {
@@ -1855,11 +1901,13 @@ pub fn spawn_parts(commands: &mut Commands, skel: &PreparedSkeleton, parts: &[Pa
             if s.smp.is_some() && s.name.as_deref().is_some_and(is_smp_proxy) {
                 continue;
             }
+            let binding = skin_attachment.bind(commands, skel, &nodes, &u.part, s, u.allow_partial_skin && !s.cap);
             // Caps are spawned with no triangles (`PartShape::cap`); a cap that cannot
-            // bind to the skeleton is left out.
-            if s.cap && s.skin.as_ref().is_none_or(|(_, names)| names.iter().any(|n| !skel.by_name.contains_key(n))) {
+            // bind all its joints is left out.
+            if s.cap && binding.is_none() {
                 continue;
             }
+            let (joints, uses_extra) = binding.map_or((None, false), |(joints, extra)| (Some(joints), extra));
             let bones = match &s.skin {
                 Some((_, names)) => names.clone(),
                 None => vec![u.part.attach_bone().to_string()],
@@ -1867,13 +1915,6 @@ pub fn spawn_parts(commands: &mut Commands, skel: &PreparedSkeleton, parts: &[Pa
             let limb = LimbShape { cap: s.cap, partitions: s.partitions.clone(), cpu: s.cpu.clone(), bones, binds: s.skin.as_ref().map(|(b, _)| b.clone()) };
             let (mesh, cpu) = u.meshes.get(i).cloned().flatten().unwrap_or_else(|| (s.mesh.clone(), s.cpu.clone()));
             let material = u.materials.get(i).cloned().unwrap_or_else(|| s.material.clone());
-            let joints: Option<Vec<Entity>> = s.skin.as_ref().and_then(|(_, names)| {
-                if u.allow_partial_skin && names.iter().any(|n| skel.by_name.contains_key(n)) {
-                    Some(names.iter().map(|n| skel.by_name.get(n).map_or(nodes[0], |&j| nodes[j])).collect())
-                } else {
-                    names.iter().map(|n| skel.by_name.get(n).map(|&j| nodes[j])).collect()
-                }
-            });
             if matches!((&s.skin, &joints), (Some(_), None)) {
                 out.unbound += 1;
             }
@@ -1965,11 +2006,15 @@ pub fn spawn_parts(commands: &mut Commands, skel: &PreparedSkeleton, parts: &[Pa
                 if u.no_shadow {
                     commands.entity(e).insert(bevy::light::NotShadowCaster);
                 }
+                if uses_extra {
+                    skin_attachment.owners.push(e);
+                }
                 out.drawn.push(e);
                 out.part_of.push(pi);
                 out.shape_of.push(i);
             }
         }
+        skin_attachment.finish(commands, out.root, skel, &nodes);
     }
 }
 
@@ -2038,7 +2083,7 @@ mod tests {
         mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, vertices);
         PartShape {
             name: Some("fixture cap".into()), mesh: Handle::default(), material: Handle::default(),
-            props: Props::default(), cpu: Arc::new(mesh), skin: None,
+            props: Props::default(), cpu: Arc::new(mesh), skin: None, skin_blocks: Vec::new(),
             transform: Affine3A::IDENTITY, cap: false, partitions: Arc::default(),
             ancestors: Vec::new(), own: Affine3A::IDENTITY, geometry_index: 0, inverse_binds: None, smp: None,
         }
@@ -2368,6 +2413,7 @@ mod tests {
             props: Props::default(),
             cpu: Arc::new(Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD)),
             skin: None,
+            skin_blocks: Vec::new(),
             transform: ancestors.iter().rev().fold(Affine3A::IDENTITY, |acc, a| acc * a.1) * own,
             cap: false,
             partitions: Arc::default(),
@@ -2414,6 +2460,7 @@ mod tests {
             props: Props::default(),
             cpu: Arc::new(Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD)),
             skin: None,
+            skin_blocks: Vec::new(),
             transform: ancestors.iter().rev().fold(Affine3A::IDENTITY, |acc, a| acc * a.1) * own,
             cap: false,
             partitions: Arc::default(),
@@ -2479,6 +2526,7 @@ mod tests {
             props: Props::default(),
             cpu: Arc::new(Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD)),
             skin: None,
+            skin_blocks: Vec::new(),
             transform: Affine3A::IDENTITY,
             cap: false,
             partitions: Arc::default(),
@@ -2567,6 +2615,7 @@ mod tests {
             props,
             cpu: Arc::new(tri(0.0)),
             skin: None,
+            skin_blocks: Vec::new(),
             transform: Affine3A::IDENTITY,
             cap: false,
             partitions: Arc::default(),

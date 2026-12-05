@@ -22,6 +22,7 @@ fn rigid_shape(
         props: Props::default(),
         cpu: Arc::new(mesh),
         skin: None,
+        skin_blocks: Vec::new(),
         transform,
         cap: false,
         partitions: Arc::default(),
