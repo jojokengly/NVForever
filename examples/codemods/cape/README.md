@@ -37,3 +37,23 @@ the repository root:
 ```sh
 cargo nextest run -p fnv-codemod --run-ignored all -E 'test(visual_tests::)'
 ```
+
+## Authored cape smoke fixture
+
+[cape.nif](cape.nif) is a procedural, skinned ribbon with four extra bones
+attached to the actor's spine. Its root holds the stiffness, damping and
+gravity values. Regenerate it with python examples/codemods/cape/make_fixture.py.
+The generator also stages a small armor plugin and the NIF in a fresh test home.
+It writes only to that home.
+
+Build NVForever with cargo quick --features dev-aids and build the cape
+component in place using the steps above. Stage a new home with
+python examples/codemods/cape/make_fixture.py --stage-home PATH,
+set NVF_SMOKE_CODEMOD_CAPE_HOME to its absolute path, then run
+python tools/smoke run --only codemod-cape --exe EXE --data DATA.
+The staged armor is equipped by the scenario. The test observes the recorded
+bind poses, movement on each of the four bones and restoration in first person.
+
+The engine integration test uses test-component.wasm, a build of this example
+with --locked --release --target wasm32-wasip2 and CARGO_PROFILE_RELEASE_STRIP=symbols.
+Refresh that file from release/cape.wasm after changing the guest.

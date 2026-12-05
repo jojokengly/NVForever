@@ -1,6 +1,7 @@
 //! Play-session ownership of the code-mod host (code-mods.md §9–10).
 
 use bevy::prelude::*;
+pub use fnv_codemod as host_api;
 use fnv_codemod::{Discovery, DiscoveryOptions, GameTime, Host, PinnedPackage, Plan, Settings};
 use fnv_game::{functions::codemod::ParamKind, game::RunCtx, Game};
 use fnv_install::EngineHome;
@@ -64,6 +65,7 @@ pub struct Launch {
     order: Vec<String>,
     plugins: Vec<String>,
     schemas: BTreeMap<String, fnv_codemod::ConfigSchema>,
+    visual: Option<Arc<dyn host_api::VisualHost>>,
 }
 
 impl Launch {
@@ -158,9 +160,29 @@ impl Launch {
             order: order.unwrap_or_default(),
             plugins: plugins.to_vec(),
             schemas,
+            visual: None,
         };
         launch.resolve();
         Some(launch)
+    }
+
+    /// Load order and frame budget when the plan includes a visual guest.
+    pub fn visual_plan(&self) -> Option<(&[String], Duration)> {
+        self.plan
+            .order
+            .iter()
+            .any(|id| {
+                self.discovery.packages[id]
+                    .manifest
+                    .permissions
+                    .contains("visual.bones")
+            })
+            .then_some((&self.plan.order, self.legacy.visual_budget()))
+    }
+
+    /// The engine supplies the render adapter before the play session starts.
+    pub fn set_visual_host(&mut self, visual: Arc<dyn host_api::VisualHost>) {
+        self.visual = Some(visual);
     }
 
     fn resolve(&mut self) {
@@ -325,6 +347,11 @@ pub(crate) fn change_config(
     Ok(())
 }
 
+/// The current play session's host, for the engine's render stage.
+pub fn visual_host(script: &crate::script::ScriptState) -> Option<Arc<Mutex<Host>>> {
+    script.rt.as_ref()?.codemods.as_deref()?.host.clone()
+}
+
 enum PlannedState {
     Enabled,
     Disabled(String),
@@ -388,6 +415,10 @@ impl Session {
             if !launch.plan.order.is_empty() {
                 match Host::new(None, game.world.config().seed, Duration::ZERO) {
                     Ok(mut host) => {
+                        if let Some(adapter) = &launch.visual {
+                            host.set_visual_host(Arc::clone(adapter))
+                                .expect("fresh code-mod host has no guests");
+                        }
                         host.begin_frame(game_time(game, &game.world));
                         match host.restore(session.parked.clone()) {
                             Ok(()) => {

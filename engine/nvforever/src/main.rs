@@ -49,6 +49,7 @@ mod stall_watch;
 mod native_crash_unix;
 mod camera_overlay;
 mod nif_mirror;
+mod codemod_visual;
 mod view_hold;
 mod nif_attachments;
 mod extra_camera;
@@ -3445,9 +3446,10 @@ fn install_code_mods(
         return;
     }
     let vfs = app.world().resource::<GameData>().vfs.clone();
-    if let Some(launch) = nvf_play::codemods::Launch::discover(
+    if let Some(mut launch) = nvf_play::codemods::Launch::discover(
         home().as_ref(), vfs, &args.plugins, args.codemod.as_deref(),
     ) {
+        codemod_visual::install(app, &mut launch);
         app.insert_resource(launch);
     }
 }
