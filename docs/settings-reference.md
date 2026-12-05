@@ -542,11 +542,8 @@ table in `crates/nvf-settings-layout/src/lib.rs`, which the launcher follows too
   ships none). With the files there when the game starts, every choice takes effect at once;
   files put there later are found at the next start, so DLSS chosen until then reads DLSS
   (restart) (loading a save starts the game again). Sharpening controls FSR and SGSR 2 sharpening.
-  Frame generation works with FSR 3.1 and DLSS according to its own requirements. MetalFX, listed
-  last, has Apple's MetalFX Temporal scaler rebuild the picture at FSR's render sizes; it needs
-  macOS and the Metal renderer and is held out of reach with that reason elsewhere. Sharpening then
-  runs as the separate pass it is without an upscaler.
-- Command-line switches: `--upscaler` (`off`, `fsr`, `dlss`, `sgsr2`, `metalfx`), `--upscaler-quality`, `--fsr`
+  Frame generation works with FSR 3.1 and DLSS according to its own requirements.
+- Command-line switches: `--upscaler`, `--upscaler-quality`, `--fsr`
 - More: docs/dlss.md, docs/design/fsr-upscaling.md, docs/design/dlss-upscaling.md, docs/design/sgsr2-upscaling.md
 - Registered in `engine/nvforever/src/settings.rs`
 
@@ -662,21 +659,6 @@ table in `crates/nvf-settings-layout/src/lib.rs`, which the launcher follows too
 - Command-line switches: `--latency-reduction`
 - Registered in `engine/nvforever/src/settings.rs`
 
-### `deferred-present`: Deferred present (experimental)
-
-- On the page: On: a thread of its own hands each finished frame to the window, so the renderer
-  does not wait for a free image. Up to one frame of delay.
-- In full: The window is drawn into a spare image of its own, and a thread of its own copies
-  that image into the window and shows it, so the render thread no longer waits for a free
-  window image between frames: 304 to 318 frames a second in the strip with the graphics
-  card's work unchanged, and 152 to 264 in Goodsprings, on the reference machine at 1080p.
-  The copy is bit for bit, so the picture is unchanged. The trade is up to one frame more
-  input delay. It is off while Frame generation or Latency reduction is on, and its rows
-  grey then. Desktop only. Not in the original.
-- Command-line switches: none (`NVF_TEST_DEFERRED_PRESENT` is a test aid)
-- More: docs/spec-notes/deferred-present.md
-- Registered in `engine/nvforever/src/settings.rs`, `engine/nvforever/src/deferred_present.rs`
-
 ## Display › Interface
 
 ### `language`: Language
@@ -688,9 +670,8 @@ table in `crates/nvf-settings-layout/src/lib.rs`, which the launcher follows too
 
 ### `menu-font`: Menu font
 
-- On the page: Letters of the menus, HUD and minigames (not the Pip-Boy or terminals).
-  Original: the game's font (Sharp for a language it lacks). Sharp: Roboto Condensed and vector
-  lines, sharp at any size.
+- On the page: The menus' letters. Original: the game's own font (Sharp for a language it
+  has no letters for). Sharp: Roboto Condensed, sharp at any resolution, titles bold.
 - In full: Sharp draws the main menu's entries and the pause menu's text (the column, the
   settings page, the load page) with Roboto Condensed (SIL Open Font License 1.1, Fallout 4's
   own interface font), laid out by Bevy's text at the screen's resolution, without kerning or
@@ -698,62 +679,15 @@ table in `crates/nvf-settings-layout/src/lib.rs`, which the launcher follows too
   the small print at 24, the titles (the column, the categories, the tab rail, Defaults and
   Back) bold (weight 700, measured from the font's `HVAR` table), each line over a dark glow
   and a drop shadow as the game's own fonts have in their pictures. Original keeps the game's
-  raster font, whose letters are stretched at high resolutions. Default Original [design: the
-  menu overhaul, #2803]. The game's font has only its code page's 256 letters: where the
-  chosen language's are not among them (Russian on an English install, whose page is
-  Windows-1252) the main and pause menus and Quick Loot draw sharp under Original too, else
-  the words would read as `?`.
-  Sharp also covers the rest of what is drawn over the view (`vector_font::screen_face`):
-  the HUD, the dialogue, message boxes, container and barter (and their "How many?" prompt,
-  drawn from the game's QuantityMenu file by default), crafting, repair, wait, lockpick,
-  character creation, level-up, the character creator, the tutorial, the loading screens'
-  tips, the credits, classic VATS, the weapon and companion wheels, photo mode, the co-op
-  banner and name tags, the frame rate overlay and the minigames (blackjack, roulette, slots,
-  Caravan, poker). Each game font is drawn at the em that gives its capitals font 7's size
-  relation (31 units for font 7's 30-unit 'H'), Futura Caps (font 8) bold and in capitals,
-  each line moved right by as much as the game font's letters start into their pictures
-  (their glow's margin, read from the pictures: about 6 units in font 7, 8 in font 8) so it
-  starts where the game's did [observed: the fonts' pictures in Fallout - Textures2.bsa].
-  Their decorations are drawn in vector at the screen's pixels (`crate::vector_hud`,
-  `crate::vector_menu`): lines 3 units thick (3 pixels at 4K and 50% scale), square ends,
-  one 90-degree triangle for every arrow, edges on the pixel grid, the letters' dark glow,
-  and backings that end on the lines' pixels; the game's pictures come back with Original
-  [design, docs/design/sharp-interface.md]. Original draws every one of these screens as the
-  game's font and pictures always have; only scaling fixes act in both. Left in the game's
-  font: the Pip-Boy's pages and the terminals (their letters are on a screen in the world),
-  the menus drawn from the game's menu files (`[UI] TileMenus`) but the quantity prompt and
-  VATS, and the controller buttons' labels (pictures) [design: menus, HUD and minigames only].
+  raster font, whose letters are stretched at high resolutions. Default Original [design: owner
+  2026-11-15, the menu overhaul and its second test; 2026-11-16: the vanilla font by default].
+  The game's font has only its code page's 256 letters: where the chosen language's are not
+  among them (Russian on an English install, whose page is Windows-1252) Original draws
+  sharp too, else the words would read as `?`; Sharp draws every letter the font has
+  (Latin and Cyrillic), whatever the install's code page (owner 2026-11-16). The other
+  menus keep the game's font.
 - Registered in `engine/nvf-play/src/pause.rs` (`MenuFont`), the font in
   `engine/nvf-play/src/vector_font.rs`
-
-### `box-background`: Box background
-
-- On the page: With Menu Font Sharp: how dark the box behind message boxes, the dialogue and
-  the menus is. Quick Loot has its own.
-- A slider: 0% to 100% in steps of 5%; 70% by default, as Quick Loot's. With Menu Font Sharp
-  the message boxes', the dialogue's and the menus' backing is plain black at this darkness
-  with sharp edges, set over the frame only (the game's is a soft dark picture, wider than
-  the box); the dialogue's spoken line and its Goodbye hint have none, only boxes with lines
-  round them do [design, docs/design/sharp-interface.md].
-- Greyed unless Menu Font is Sharp: with Original every box keeps the game's backing (its
-  picture at its own darkness).
-- Registered in `engine/nvf-play/src/interface.rs` (`box_rows`)
-
-### `subtitle-position`: Subtitle position
-
-- On the page: With Menu Font Sharp: where the subtitles and the dialogue's words stand, 0%
-  the bottom of the screen, 50% the middle, 100% the top.
-- A slider: 0% to 100% in steps of 1%; 20% by default. With Menu Font Sharp the middle of
-  the HUD's subtitles (their first line's capitals to their last line's foot) and of the
-  dialogue menu's line or choices stands that part of the view's height up from its foot,
-  the whole block, the speaker's name included, kept 15 units (the safe zone) inside the
-  view; the name is bold, centred over the spoken line with an empty line under it, and
-  over the choices box's left end [design, docs/design/sharp-interface.md]. The dialogue's
-  spoken line is centred line by line, as the HUD's subtitles are.
-- Greyed unless Menu Font is Sharp: with Original the subtitles and the dialogue menu keep
-  the game's places.
-- Registered in `engine/nvf-play/src/interface.rs` (`box_rows`)
-
 ### `sneak-gauges`: Light and noise gauges while sneaking
 
 - On the page: On: two bars under the sneak word show how lit you are and how much noise you
@@ -900,8 +834,7 @@ table in `crates/nvf-settings-layout/src/lib.rs`, which the launcher follows too
 
 - On the page: What a frame took on the main thread, the render thread (its wait for the
   window in brackets) and the GPU. The GPU part needs this row on at the start.
-- In full: What a frame took on the main thread (the game's own work and the handoff to the
-  render thread, the wait marked extract in brackets), on the render thread
+- In full: What a frame took on the main thread (the game's own work), on the render thread
   (preparing the picture, including the wait for the window's next image, shown in brackets:
   with vertical sync that wait is the display's time, not work) and on the graphics card
   (the render passes it times, from GPU timestamps), each the mean over half a second. A
@@ -917,7 +850,7 @@ table in `crates/nvf-settings-layout/src/lib.rs`, which the launcher follows too
 - On the page: Machine and game CPU use, read once a second. Game use is cores kept busy:
   1.0 is one full core.
 - In full: Machine and game CPU use, read once a second while shown. Windows uses
-  performance counters; Linux uses /proc; macOS uses Mach host statistics and getrusage. Missing machine readings say Not available. Game
+  performance counters; Linux uses /proc. Missing machine readings say Not available. Game
   use is cores kept busy: 1.0 is one full core.
 - More: docs/design/settings-page.md (Performance usage availability)
 - Registered in `engine/nvforever/src/settings.rs`
@@ -925,12 +858,10 @@ table in `crates/nvf-settings-layout/src/lib.rs`, which the launcher follows too
 ### `fps-counter-gpu`: Counter: GPU use
 
 - On the page: GPU use, read once a second: on Windows the busiest engine across programs;
-  on Linux the whole device's, or the game's own where the driver tells; on macOS the whole
-  GPU's.
+  on Linux the whole device's, or the game's own where the driver tells.
 - In full: GPU use, read once a second while shown. Windows: busiest engine across programs.
   Linux: NVIDIA NVML, then amdgpu, then DRM client time. DRM reads game use and says game;
-  the other Linux sources read whole-device use. macOS: the GPU driver's whole-GPU utilisation
-  (IORegistry `PerformanceStatistics`). Missing readings say Not available.
+  the other Linux sources read whole-device use. Missing readings say Not available.
 - More: docs/design/settings-page.md (Performance usage availability)
 - Registered in `engine/nvforever/src/settings.rs`
 
@@ -949,12 +880,11 @@ table in `crates/nvf-settings-layout/src/lib.rs`, which the launcher follows too
 ### `fps-counter-ram`: Counter: RAM
 
 - On the page: The game's RAM and the machine's RAM in use. Marked ! while under a tenth is
-  free and the game keeps fewer unused assets. Windows, Linux and macOS.
-- In full: The game's memory in RAM (once a second while the counter shows: its working set
-  on Windows, resident set on Linux, memory footprint on macOS) and the share of the
-  machine's RAM in use (read every 2 seconds; on macOS the kernel's available-memory level).
-  Marked ! while the game keeps fewer unused models and textures because the machine has
-  under a tenth of its RAM free.
+  free and the game keeps fewer unused assets. Windows only.
+- In full: The game's memory in RAM (its working set, from Windows once a second while the
+  counter shows) and the share of the machine's RAM in use (read every 2 seconds). Marked !
+  while the game keeps fewer unused models and textures because the machine has under a
+  tenth of its RAM free. Windows only.
 - Registered in `engine/nvforever/src/settings.rs`
 
 ### `fps-counter-loaded`: Counter: loaded
@@ -1211,28 +1141,10 @@ below cover them all.
 
 ## Graphics › Quality
 
-### `look`: Look preset
-
-- On the page: NVForever's effects: Vanilla turns all off (the original's look), Enhanced
-  turns its set on. Quality settings don't change it. Custom: a mix.
-- In full: The in-game form of `--graphics vanilla|enhanced` [design: #5806]. Taking a look
-  sets every effect row whose value the look decides to that look's value, each as a change
-  on the page would: Vanilla turns every addition of NVForever off; Enhanced turns the
-  enhanced effects on (Ambient occlusion at Quality, the 7 x 7 full-detail ring) and keeps
-  the additions that are off in both looks off. It never sets a Quality row (Light glow and
-  Mirrored reflections stay the Quality preset's), Anti-aliasing, Shadow filtering, the
-  upscaler or frame generation, so Look and Quality are two picks. Rows that apply at the
-  next start (Physical lighting, Subsurface scattering, Authored materials) still do, as
-  their notes say; a row greyed out takes no change and is not asked. Custom: the effect
-  rows match neither look; it is offered only then. Kept as `look=` in NVForever.ini; the
-  stored name sets nothing at the start (the effect rows are kept on their own).
-- More: docs/spec-notes/quality-presets.md
-- Registered in `engine/nvforever/src/quality.rs`
-
 ### `quality`: Quality preset
 
-- On the page: The game's own presets, low.ini to VeryHigh.ini. Smooth terrain off at Low,
-  Medium, Steam Deck (High, no sun shadows). Effects don't change it.
+- On the page: Uses the game folder's low.ini to VeryHigh.ini, plus Smooth terrain (Off at
+  Low, Medium, Deck). Steam Deck: High, no sun shadows. Custom: none match.
 - In full: Sets the rows the original's quality presets cover to the values of the game
   folder's low.ini, medium.ini, high.ini or VeryHigh.ini: Sun shadows, Shadow filtering,
   Light glow, Mirrored reflections and the object, actor, item, shadow and grass
@@ -1349,14 +1261,6 @@ below cover them all.
   shadows off too.
 - Command-line switches: `--graphics`, `--graphics-only`
 - More: docs/design/terrain-shadows.md, docs/design/sun-visibility.md
-
-### `screen-space-shadows`: Screen-space shadows (Bend)
-
-- On the page: On: wave-parallel Bend screen-space shadows for the sun add crisp contact shadows on grass, rocks, clutter and distant detail.
-- In full: Runs Bend Studio's wave-parallel screen-space shadow raymarch on the depth prepass (between the prepass and main pass, single-sampled or MSAA sample 0, ignoring squeezed first-person weapon depth) and multiplies the outdoor sun's direct shadow in both display-value and Physical PBR lighting. On in `--graphics enhanced`, off in `vanilla`.
-- Command-line switches: `--graphics`, `--graphics-only`, `--screen-space-shadows`
-- Registered in `engine/nvforever/src/settings.rs`
-
 ### `light-shadows`: ALCS (experimental)
 
 - On the page: ALCS (All Lights Cast Shadows): lamps, fires and spot lights cast shadows
@@ -1523,18 +1427,6 @@ below cover them all.
 - 0 % to 200 % in steps of 10 %, 100 % by default; greyed while Volumetric light is off.
 - Registered in `engine/nvforever/src/settings.rs`
 
-### `interior-beams`: Interior light beams (experimental)
-
-- On the page: Daylight through windows shows as soft beams in the air indoors, in place of the flat ray cards. Not in the original.
-- Choices: Off and High. Off is the default in every preset. The row takes effect in the current room.
-- In full: while the row is High, the whole view is drawn through the HDR picture (fp16),
-  indoors and outdoors alike, so going through a door does not switch the camera's picture
-  format; Off gives the view back to the other rows' choice [design, #4698]. So with High the
-  passes that run only on an HDR view (subsurface scattering's screen pass, when that row is
-  on) run outdoors too, as they do with the volumetric clouds or the light in the air.
-- Command line: `--graphics-only interior-beams` selects High for a run.
-- Registered in `engine/nvforever/src/settings.rs`
-
 ### `physical-pbr`: Physical lighting (experimental)
 
 - On the page: On: light, sky, fog and exposure follow physical rules instead of the
@@ -1575,97 +1467,18 @@ below cover them all.
 - Command-line switches: `--graphics-only`
 - More: docs/design/graphics-enhanced.md §3.27
 
-### `rt-bounce-light`: Ray-traced bounce light
-
-- On the page: On: lamp and Pip-Boy light bounce around rooms; outdoors, sheltered spots get
-  less sky light (not with Physical lighting yet). Needs ray tracing. Takes effect at the next
-  start.
-- In full: Indoors, each room's bounce light is solved on the GPU by ray tracing under its
-  loading screen (the screen waits for it up to 1.5 s, else the visit keeps the stock
-  light), and a lamp switched, moved or recoloured, or the Pip-Boy light, lights the room
-  again in play. Outdoors, with Bounce light outdoors on, a grid around the camera measures
-  how much of the sky each spot sees and takes the sky's light away where it is hidden
-  (alleys, porches, under roofs); not under Physical lighting yet. Needs a GPU and driver
-  with ray queries; on one without them, or short of a limit, the run keeps the stock light
-  and the row says the reason for the rest of the run (nothing is saved of it): while on it
-  can still be turned off, and once off it is greyed, so it cannot be turned on again on that
-  GPU (the same for the other three rows). Under Physical lighting it acts
-  with Reflections on authored materials on or off, and leaves a pack's reflections as they
-  are; with them on, in a view with the reflection cube a NIF surface that is not an authored
-  material gets no indirect light under Physical lighting, hence no bounce either. Read at the start. Off by default and in every preset; the original has no bounce light.
-- Command-line switches: `--graphics-only` (`rt-bounce-light`)
-- More: docs/design/rtgi-entry.md, docs/design/rtgi-live.md, docs/design/rtgi-volume.md
-- Registered in `engine/nvforever/src/rt_settings.rs`
-
-### `rt-bounce-light-outdoors`: Bounce light outdoors
-
-- On the page: On: alleys, porches and spots under roofs get less of the sky's light. Off:
-  the bounce light acts indoors only. Not with Physical lighting yet. Takes effect at the next
-  start.
-- In full: The exterior part of Ray-traced bounce light, on by default with it so it can be
-  turned off while it is new. Greyed while Ray-traced bounce light is off, while Physical
-  lighting is on (its light loop keeps the sky's own light outdoors, so the grid is not run
-  there), and with the reason when the device refused it in this run (while off: an On row
-  can still be turned off). Read at the start.
-- Command-line switches: `--graphics-only` (`no-rt-bounce-light-outdoors` turns it off)
-- More: docs/design/rtgi-volume.md "The exterior window"
-- Registered in `engine/nvforever/src/rt_settings.rs`
-
-### `rt-bounce-look`: Bounce light look
-
-- On the page: Faithful keeps each room's balance. Softer and Pronounced deepen the shade
-  under ledges, Pronounced most; with Physical lighting they make the bounce stronger
-  instead. Takes effect at the next start.
-- In full: Faithful (the default) is the bounce light as first tuned. Softer and Pronounced
-  let sheltered surfaces lose more of the cell's ambient light, keep the bounced light's
-  hue, and add short ray-traced contact shadows under overhangs (the counter's lip, shelves),
-  traced at half resolution; Pronounced traces five rays where Softer traces three, and
-  makes the Pip-Boy light's bounce 40% stronger. The contact rays use the same traced scene
-  as Ray-traced lamp shadows, which they build without casting lamp shadows unless that row
-  is on too. Under Physical lighting the look sets how strong the bounce light is and nothing
-  else: Faithful adds the single bounce as solved, Softer twice it (about what further
-  bounces would add in rooms of middling colour), Pronounced four times it; no contact
-  shadows, and the Pip-Boy light's bounce scales with the rest. Greyed while Ray-traced
-  bounce light is off. Read at the start.
-- A list kept in the INI by name (`Faithful`, `Softer`, `Pronounced`).
-- Command-line switches: `--graphics-only` (`rt-bounce-look-softer`,
-  `rt-bounce-look-pronounced`)
-- More: docs/design/rt-shadows.md
-- Registered in `engine/nvforever/src/rt_settings.rs`
-
-### `rt-lamp-shadows`: Ray-traced lamp shadows (experimental)
-
-- On the page: On: up to four lamps in view cast sharp shadows indoors, traced on the GPU.
-  Actors do not cast them yet. Takes effect at the next start. Not in the original.
-- In full: The four lamps that light the view most each trace a hard shadow ray a pixel at
-  half resolution, against the room with its doors and moved objects where they are now;
-  ALCS draws no maps for those lamps. Actors cast none of these shadows yet. Needs
-  Ray-traced bounce light (it traces the room the bounce light keeps); greyed while that is
-  off, while Physical lighting is on (it does not act there yet), and with the reason when
-  the device refused it in this run (while off: an On row can still be turned off). Read at
-  the start. Off by default and in every preset.
-- Command-line switches: `--graphics-only` (`rt-lamp-shadows`)
-- More: docs/design/rt-shadows.md
-- Registered in `engine/nvforever/src/rt_settings.rs`
-
 ### `tonemap-preset`: Tonemapping preset
 
-- On the page: Visual look preset: tonemapping, grading, bloom, post, lighting and
-  atmosphere. Default is the shipped look. Presets live in the Tonemapping folder. Not in
-  the original.
-- In full: Default, built-in opt-in looks (AgX Neutral, Mojave Filmic), and user TOML
-  presets found in `<NVForever home>\Tonemapping\` at the start
-  (docs/design/tonemapping-presets.md has the format). Applies tonemapping curve (under
-  Physical lighting), colour grading, bloom/halation scaling, post effects (sharpening,
-  warmth, vignette, film grain), time-of-day and interior/exterior lighting multipliers,
-  eye-adaptation bias/speed, atmosphere scaling, and an optional `.cube` 3D LUT live
-  without a restart. Editing an
-  active preset file on disk reloads it live; Toggle Visual Preset (Controls > Additional
-  Features) compares it against Default. Kept by name in `NVForever.ini`; a missing name
-  falls back to Default. HDR calibration stays the display's own.
+- On the page: A look on the tonemapper: exposure, contrast, highlight roll-off. Default is
+  the shipped look. Presets are files in NVForever's Tonemapping folder. Not in the
+  original.
+- In full: Default and the presets found in `<NVForever home>\Tonemapping\` at the start,
+  one TOML file each (docs/design/tonemapping-presets.md has the format). The pick takes
+  effect at once, in either lighting mode and with HDR output, and is kept by its name; a
+  name no longer on disk falls back to Default. The eye adaptation still applies on top.
+  HDR output's calibration stays the display's own.
 - Command-line switches: none
 - More: docs/design/tonemapping-presets.md (#4690)
-
 ### `bloom`: Bloom
 
 - On the page: On: light brighter than a sunlit white wall (the sun, lamps, windows) glows
