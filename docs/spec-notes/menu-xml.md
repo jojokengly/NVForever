@@ -886,6 +886,17 @@ pages]
 - With `*`, the first child that leads to a full match is taken [hypothesis].
 - GetUIFloat returns -999 when the trait is not found [documented: GetUIFloat];
   SetUIFloatAlt, ModUIFloat return 1 on a change and 0 otherwise [documented].
+- [design: T200] The script's numeric read of an omitted `visible` defaults to 1
+  on exactly one complete tile match in an eligible menu, including template clones.
+  A single script setter can make that slot. The lifetime check requires a closable
+  menu to be logically open even when its tiles stay resident, as with Pip-Boy tabs.
+  `HUDMainMenu` stays eligible throughout the run. Authored visibility takes precedence, including for
+  existing-slot reads and writes during the close callback. Bulk setters use existing
+  slots. Template declarations and the three pseudo-tiles have no default.
+  Barter Categories 0.1.8 writes `SetUIStringAlt …/visible "&false"` to hide the
+  VUI+ titles, which omit that trait. MAPMO tests cloned quest rows with
+  `GetUIFloatAlt …/visible` before adding them [documented: deployed
+  `BarterCategories/UnloadDefaultComponents.txt`, MAPMO callback SCTX and quest log XML].
 - [documented: deployed plain text, [Barter Categories Icons 0.1.8](https://www.nexusmods.com/newvegas/mods/87508)]
   `BarterCategories/SetVariables.txt` calls `SetUIFloatAlt "ContainerMenu/_BC_CategoryIconSize" iconSize`
   and `SetUIFloatAlt "ContainerMenu/_ActiveCategoryID" defaultCategory`.
