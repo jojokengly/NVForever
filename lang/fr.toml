@@ -7,6 +7,8 @@ name = "Français"
 
 [words]
 "Battery: 30 FPS at 33% (SGSR 2 Ultra Performance). Balanced: 30 FPS at 50% (SGSR 2 Performance). Quality: 60 FPS at native resolution (100%). Menus stay at display resolution." = "Battery à 30 FPS et 33 % (SGSR 2 Ultra Performance). Équilibré à 30 FPS et 50 % (SGSR 2 Performance). Qualité à 60 FPS en résolution native (100 %). Les menus restent à la résolution de l’écran."
+"Virtualize long menu lists" = "Virtualiser les longues listes des menus"
+"On: build only visible rows and nearby rows in long lists. Mods that read list rows may break. Off: keep every row available." = "Oui : les longues listes créent uniquement les lignes visibles et proches. Les mods qui lisent les lignes peuvent cesser de fonctionner. Non : toutes les lignes restent disponibles."
 # Load Game: original save import
 "Import original game save" = "Importer une sauvegarde originale"
 "Browse for save file..." = "Choisir un fichier..."
