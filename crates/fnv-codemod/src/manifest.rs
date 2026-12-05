@@ -6,6 +6,18 @@ use std::collections::BTreeSet;
 use std::path::{Component, Path};
 
 pub const API_VERSION: &str = "0.1";
+pub const MAX_SCRIPT_FILES: usize = 32;
+pub const MAX_SCRIPT_BYTES: usize = 128 * 1024;
+pub const MAX_TOTAL_SCRIPT_BYTES: usize = 512 * 1024;
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Runtime {
+    #[default]
+    Wasm,
+    ScriptHost,
+}
+
 const DEFAULT_MEMORY_MB: u32 = 32;
 const MAX_MEMORY_MB: u32 = 256;
 
@@ -30,7 +42,12 @@ pub struct Manifest {
     pub name: String,
     pub version: Version,
     pub api: String,
+    #[serde(default)]
+    pub runtime: Runtime,
+    #[serde(default)]
     pub component: String,
+    #[serde(default)]
+    pub scripts: Vec<String>,
     pub authors: Vec<String>,
     pub license: String,
     pub description: String,
@@ -89,6 +106,15 @@ pub fn validate_id(id: &str) -> Result<()> {
     Ok(())
 }
 
+fn relative_file(name: &str, extension: &str) -> bool {
+    let path = Path::new(name);
+    !name.contains([':', '\\'])
+        && path.components().all(|p| matches!(p, Component::Normal(_)))
+        && path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case(extension))
+}
+
 impl Manifest {
     pub fn read(folder: &Path) -> Result<Self> {
         let folder = folder.canonicalize()?;
@@ -129,15 +155,49 @@ impl Manifest {
                 && prefix.all(|b| b.is_ascii_alphanumeric() || b == b'_'),
             "function-prefix must be a script identifier"
         );
-        let path = Path::new(&manifest.component);
-        ensure!(
-            !manifest.component.contains([':', '\\'])
-                && path.components().all(|p| matches!(p, Component::Normal(_)))
-                && path
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("wasm")),
-            "component must be a relative .wasm path inside the mod folder"
-        );
+        match manifest.runtime {
+            Runtime::Wasm => {
+                ensure!(
+                    relative_file(&manifest.component, "wasm"),
+                    "component must be a relative .wasm path inside the mod folder"
+                );
+                ensure!(
+                    manifest.scripts.is_empty(),
+                    "scripts require runtime = \"script-host\""
+                );
+            }
+            Runtime::ScriptHost => {
+                ensure!(
+                    manifest.component.is_empty(),
+                    "script-host uses the bundled component"
+                );
+                ensure!(
+                    (1..=MAX_SCRIPT_FILES).contains(&manifest.scripts.len()),
+                    "scripts must list 1 to {MAX_SCRIPT_FILES} Lua files"
+                );
+                let mut seen = BTreeSet::new();
+                for script in &manifest.scripts {
+                    ensure!(
+                        relative_file(script, "lua")
+                            && script.split('/').all(|part| {
+                                !part.is_empty()
+                                    && !matches!(part, "." | "..")
+                                    && !part.eq_ignore_ascii_case("target")
+                                    && !part.eq_ignore_ascii_case(".git")
+                                    && !part.ends_with([' ', '.'])
+                                    && !part
+                                        .chars()
+                                        .any(|c| c.is_control() || "<>\"|?*".contains(c))
+                            }),
+                        "script {script:?} must be a relative .lua path inside the mod folder"
+                    );
+                    ensure!(
+                        seen.insert(script.to_ascii_lowercase()),
+                        "duplicate script {script:?}"
+                    );
+                }
+            }
+        }
         for permission in &manifest.permissions {
             if !PERMISSIONS.contains(&permission.as_str()) {
                 bail!("unknown permission {permission:?}");

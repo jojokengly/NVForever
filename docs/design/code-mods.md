@@ -267,9 +267,12 @@ cannot break a trace.
 
 ## 7. Permissions and tiers
 
-Each interface in §8 belongs to a permission. When the engine links a component, an
-import whose permission is not in the manifest **fails the load**, with a message naming
-it. Nothing traps at runtime. The settings page shows the permissions in words.
+Each restricted operation in §8 requires a declared permission. For regular Wasm
+mods, an import that requires an undeclared permission **fails the load** at link
+time with a message naming the permission. The trusted bundled Script Host (§12.1)
+links its shared imports. The runtime checks each script mod's manifest permissions
+in that mod's own instance whenever Lua calls a restricted API. The settings page
+shows the permissions in words.
 
 | Permission | Tier | Interfaces | Shown as |
 |---|---|---|---|
@@ -719,6 +722,10 @@ script function's do.
 
 ## 10. Integration with the engine
 
+M5 includes the headless runtime, SDK, and authoring tools. The sibling M2b engine
+change supplies in-game startup, save and load, console commands, and settings
+wiring. Play-session verification of both authoring routes follows M2b on `fork/main`.
+
 ### 10.1 Function registry
 
 - Today's registry is a static slice keyed by opcode
@@ -779,13 +786,13 @@ also serves the visual tier.
 - Target: `wasm32-wasip2`, which builds a component directly with stable Rust
   [documented: the Rust target's platform-support page]. No `cargo component` needed.
 - `nvforever-codemod` crate: the `wit-bindgen` output plus:
-  - `export!(MyMod)` and a `CodeMod` trait with default no-op methods;
+  - `export_codemod!(MyMod)` and a `CodeMod` trait with default no-op methods;
   - typed `Event` and hook input/output types;
   - `Value` conversions, and `FormId` helpers for `forms.resolve`.
 - Other languages: anything with a Component Model toolchain (C/C++ with
   `wit-bindgen c`, Go, JavaScript through `jco`). Only Rust is supported and tested by
   this project at first.
-- A template: `examples/codemods/hello` copied with a new id (`fnvtool codemod new`, §13).
+- A template: `fnvtool codemod new` creates a project with a copy of the SDK (§13).
 - A **GitHub template repository** whose Actions workflow builds the `.wasm`, runs
   `fnvtool codemod check` and attaches the packaged zip to every tag. Authors who never
   want a local toolchain can use it.
@@ -799,6 +806,10 @@ interpreter and runs the script files in an author's code mod folder.
 - **Manifest:** the author's mod names the host (`runtime = "script-host"`) and its
   script files. Each script mod is its own instance of the host component, with its own
   id, permissions, storage and limits.
+- **Permissions:** the engine links the trusted bundled interpreter's shared imports.
+  Each instance enforces its own manifest permissions on host API calls. For this
+  runtime, `fnvtool codemod check` validates the manifest and compiles Lua syntax.
+  Permission enforcement for Lua API calls happens when the script runs.
 - **Files:** the engine hands the host the mod's script files at `init`, as read-only
   bytes. No file-reading call is added, so the "no file system" rule of §7 stays as it is.
 - **Determinism:** the interpreter and its maths library are compiled into the
@@ -806,15 +817,20 @@ interpreter and runs the script files in an author's code mod folder.
   the interpreter's work.
 - **Scope:** events, hooks, quests, UI and config, the bulk of gameplay mods. Heavy
   per-frame work (cape physics) stays in Rust.
-- **Language:** open, owner decision §17 item 8.
+- **Language:** this implementation uses a Lua subset compiled and executed by the
+  bundled Piccolo interpreter. See [Script Host authoring](../codemods/script-host.md)
+  for the supported Lua features and the author workflow. The owner decision remains
+  recorded in §17 item 8.
 - **Phase:** M5, after the API has settled, so the host's bindings are written once.
   Example: `hello` again in the chosen script language.
 
 ## 13. Tooling and diagnostics
 
-- `fnvtool codemod check <folder>`: reads the manifest, compiles the component, lists its
-  imports and exports, compares them with the permissions and the API version, and
-  checks the function prefix.
+- `fnvtool codemod check <folder>`: validates the manifest and API version and lists
+  component imports and exports. It checks regular Wasm import permissions at link
+  time. For the Script Host it reads the declared Lua files and compiles their syntax
+  inside the bundled component. Function names are checked against the prefix when
+  a mod registers them.
 - `fnvtool codemod list`: what would load, in which order, and why each mod is off.
 - Authoring commands, so making a mod does not start with learning Cargo (review on
   #1399):
@@ -822,8 +838,8 @@ interpreter and runs the script files in an author's code mod folder.
     commands, or runs them when asked.
   - `new <id>`: a working project from the template.
   - `build`: compiles, then runs `check`.
-  - `watch`: rebuilds on save and reloads the mod in a running game (`--codemod` and the
-    console's `codemod reload`).
+  - `watch`: rebuilds and checks the guest on file changes. The M2b in-game
+    development workflow uses `--codemod` and the console's `codemod reload` command.
   - `package`: a zip laid out as `NVForever\CodeMods\<id>\`, ready for Mod Organizer 2
     or a mod site.
 - Log lines are prefixed `codemod[<id>]:` so smoke expectations can match them.
@@ -835,7 +851,9 @@ interpreter and runs the script files in an author's code mod folder.
 2. **bounty**: on `hit` by the player with damage above a `config` threshold, adds caps.
    Registers a `damage` hook that scales damage by a setting. Covers events, `game.write`,
    hooks and config.
-3. **cape**: bone-chain cloth. On `load-3d` and `equip` it reads a cape's `NiFloatExtraData`
+3. **hello-script**: a Lua version of hello with an addition function, a game-load
+   greeting, and a saved counter. It uses the bundled script host.
+4. **cape**: bone-chain cloth. On `load-3d` and `equip` it reads a cape's `NiFloatExtraData`
    settings (stiffness, damping, gravity) and finds bones `Cape1..CapeN`. Each visual
    tick it runs a Verlet chain with distance constraints and body capsules, then writes
    bone overrides. Turned off in first person and beyond a camera distance. Covers the

@@ -73,11 +73,11 @@ impl Host {
                 let data = tier.store.data_mut();
                 let (storage, rng) = match saved.get(&module.id) {
                     Some(state) => (state.storage.clone(), restore_rng(&state.rng)?),
-                    None => {
-                        let mut rng = super::rng(self.save_seed, &module.id, b"gameplay");
-                        let _ = super::wasi::insecure_seed(&mut rng);
-                        (BTreeMap::new(), rng)
-                    }
+                    None => (
+                        BTreeMap::new(),
+                        super::initial_rngs(self.save_seed, &module.id, module.runtime, false)
+                            .guest,
+                    ),
                 };
                 data.storage = storage;
                 *data.rng.lock().unwrap() = rng;

@@ -178,6 +178,10 @@ impl Package {
     }
 
     pub fn bytes(&self) -> Result<Vec<u8>> {
+        ensure!(
+            self.manifest.runtime == crate::Runtime::Wasm,
+            "script-host packages use the bundled component"
+        );
         if let Some(component) = &self.vfs_component {
             anyhow::bail!(
                 "VFS component {} requires the discovery VFS",
@@ -189,7 +193,15 @@ impl Package {
         Ok(crate::read_bounded_handle(file, meta, MAX_COMPONENT_BYTES)?)
     }
 
+    pub(crate) fn scripts(&self) -> Result<Vec<(String, Vec<u8>)>> {
+        read_script_files(&self.anchor()?, &self.manifest)
+    }
+
     pub(crate) fn read_bytes(&self, vfs: Option<&Vfs>) -> Result<Vec<u8>> {
+        ensure!(
+            self.manifest.runtime == crate::Runtime::Wasm,
+            "script-host packages use the bundled component"
+        );
         if let Some(component) = &self.vfs_component {
             let vfs = vfs.context("missing discovery VFS")?;
             let anchor = AnchoredDir::open(&component.root)?;
@@ -208,6 +220,30 @@ impl Package {
         }
         self.bytes()
     }
+}
+
+/// Read only the declared script files, in manifest order, from the package anchor.
+pub fn read_script_files(
+    root: &AnchoredDir,
+    manifest: &Manifest,
+) -> Result<Vec<(String, Vec<u8>)>> {
+    let mut remaining = crate::MAX_TOTAL_SCRIPT_BYTES;
+    manifest
+        .scripts
+        .iter()
+        .map(|path| {
+            let (file, metadata) = root
+                .open_relative_file(Path::new(path))
+                .with_context(|| format!("open script {path:?}"))?;
+            let bytes =
+                crate::read_bounded_handle(file, metadata, remaining.min(crate::MAX_SCRIPT_BYTES))
+                    .with_context(|| format!("read script {path:?}"))?;
+            std::str::from_utf8(&bytes)
+                .with_context(|| format!("script {path:?} must be UTF-8"))?;
+            remaining -= bytes.len();
+            Ok((path.clone(), bytes))
+        })
+        .collect()
 }
 
 #[derive(Debug, Default)]
@@ -351,6 +387,13 @@ pub fn resolve(
             plan.disabled
                 .insert(id.clone(), "code mods are disabled".into());
         } else if options.dev_override.is_some() || settings.mods.get(id) == Some(&true) {
+            let package = &discovery.packages[id];
+            if package.manifest.runtime == crate::Runtime::ScriptHost {
+                if let Err(error) = package.scripts() {
+                    plan.disabled.insert(id.clone(), format!("{error:#}"));
+                    continue;
+                }
+            }
             pending.insert(id.as_str());
         } else {
             plan.disabled.insert(

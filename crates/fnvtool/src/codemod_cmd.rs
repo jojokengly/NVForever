@@ -4,7 +4,8 @@ use crate::{install_cmd::home_from, HomeArg};
 use anyhow::{ensure, Context, Result};
 use clap::Subcommand;
 use fnv_codemod::{
-    discover, resolve, validate_id, DiscoveryOptions, Host, Manifest, Package, Plan, Settings,
+    discover, resolve, validate_id, DiscoveryOptions, Host, Manifest, Package, Plan, Runtime,
+    Settings,
 };
 use fnv_install::{guard_write, plugins::PluginList, Config, GameInstall};
 use fnv_vfs::{
@@ -18,6 +19,9 @@ use std::time::Duration;
 
 mod package;
 mod watch;
+
+#[cfg(test)]
+mod script_host_tests;
 
 const TARGET: &str = "wasm32-wasip2";
 
@@ -91,6 +95,7 @@ fn check(folder: &Path) -> Result<Value> {
     let info = Host::new(None, 0, Duration::ZERO)?.check(&package)?;
     Ok(json!({
         "id": package.manifest.id, "api": package.manifest.api,
+        "runtime": package.manifest.runtime, "scripts": package.manifest.scripts,
         "function_prefix": package.manifest.function_prefix,
         "permissions": package.manifest.permissions, "imports": info.imports, "exports": info.exports,
     }))
@@ -132,6 +137,9 @@ fn list(home: &HomeArg, data_dir: Option<PathBuf>, options: DiscoveryOptions) ->
     );
     Ok(json!({
         "load_order": plan.order, "disabled": plan.disabled,
+        "runtimes": found.packages.iter()
+            .map(|(id, package)| (id, package.manifest.runtime))
+            .collect::<std::collections::BTreeMap<_, _>>(),
         "warnings": plan.warnings, "diagnostics": found.diagnostics,
     }))
 }
@@ -168,45 +176,71 @@ fn scaffold(id: &str) -> Result<Value> {
     validate_id(id)?;
     let folder = std::env::current_dir()?.join(id);
     guard_write(&folder, None)?;
-    let template = include_str!("../../../examples/codemods/hello/codemod.toml");
+    let template = include_str!("../../../templates/codemod-rust-template/codemod.toml");
     // Prefix with an ASCII letter and encode hyphens for the script identifier.
     let prefix = format!("Mod_{}_", id.replace('-', "_"));
     let manifest = template
-        .replace("\"hello\"", &format!("\"{id}\""))
-        .replace("\"Hello\"", &format!("\"{id}\""))
-        .replace("Hello_", &prefix);
+        .replace("\"my-codemod\"", &format!("\"{id}\""))
+        .replace("\"My Code Mod\"", &format!("\"{id}\""))
+        .replace("MyMod_", &prefix);
     Manifest::parse(&manifest)?;
-    // The Cargo package name stays fixed. Code mod IDs may begin with a digit
-    // or a hyphen, both of which are invalid Cargo package names.
-    let guest = include_str!("../../../examples/codemods/hello/src/lib.rs")
-        .replace("../../../schemas/codemod/wit", "wit")
-        .replace("Hello_", &prefix);
-    let files = [
-        (
-            "Cargo.toml",
-            include_str!("../../../examples/codemods/hello/Cargo.toml"),
-        ),
-        (
-            "Cargo.lock",
-            include_str!("../../../examples/codemods/hello/Cargo.lock"),
-        ),
+    // Ship the matching SDK with fnvtool so new projects do not depend on a Git
+    // revision or on the SDK already being available in a registry.
+    let cargo = include_str!("../../../templates/codemod-rust-template/Cargo.toml").replace(
+        "git = \"https://github.com/jojokengly/NVForever\", branch = \"main\"",
+        "path = \"sdk\"",
+    );
+    let guest = include_str!("../../../templates/codemod-rust-template/src/lib.rs")
+        .replace("MyMod_", &prefix);
+    let readme = format!(
+        "# {id}\n\nRun `fnvtool codemod doctor --install`, then `fnvtool codemod build .`.\n\n\
+         Enable the mod and run `{prefix}Add 2 3` in the console. Use `fnvtool codemod package .` to create a Mod Organizer 2 ZIP.\n\n\
+         See the [Rust SDK guide](https://github.com/jojokengly/NVForever/blob/main/docs/codemods/rust-sdk.md).\n",
+    );
+    let files: &[(&str, &str)] = &[
+        ("Cargo.toml", &cargo),
         ("codemod.toml", &manifest),
         ("src/lib.rs", &guest),
         (
-            "wit/world.wit",
-            include_str!("../../../schemas/codemod/wit/world.wit"),
-        ),
-        (
             ".gitignore",
-            include_str!("../../../examples/codemods/hello/.gitignore"),
+            include_str!("../../../templates/codemod-rust-template/.gitignore"),
+        ),
+        ("README.md", &readme),
+        (
+            "sdk/Cargo.toml",
+            include_str!("../../nvforever-codemod/Cargo.toml"),
         ),
         (
-            "README.md",
-            include_str!("../../../examples/codemods/hello/README.md"),
+            "sdk/README.md",
+            include_str!("../../nvforever-codemod/README.md"),
+        ),
+        (
+            "sdk/LICENSE-MIT",
+            include_str!("../../nvforever-codemod/LICENSE-MIT"),
+        ),
+        (
+            "sdk/LICENSE-APACHE",
+            include_str!("../../nvforever-codemod/LICENSE-APACHE"),
+        ),
+        (
+            "sdk/src/lib.rs",
+            include_str!("../../nvforever-codemod/src/lib.rs"),
+        ),
+        (
+            "sdk/src/hook.rs",
+            include_str!("../../nvforever-codemod/src/hook.rs"),
+        ),
+        (
+            "sdk/wit/world.wit",
+            include_str!("../../nvforever-codemod/wit/world.wit"),
+        ),
+        (
+            "sdk/wit/sdk.wit",
+            include_str!("../../nvforever-codemod/wit/sdk.wit"),
         ),
     ];
     std::fs::create_dir(&folder).with_context(|| folder.display().to_string())?;
-    for (path, contents) in files {
+    for &(path, contents) in files {
         let path = folder.join(path);
         std::fs::create_dir_all(path.parent().context("scaffold has no parent")?)?;
         std::fs::write(path, contents)?;
@@ -217,6 +251,9 @@ fn scaffold(id: &str) -> Result<Value> {
 fn build(folder: &Path) -> Result<Value> {
     let folder = folder.canonicalize()?;
     let manifest = Manifest::read(&folder)?;
+    if manifest.runtime == Runtime::ScriptHost {
+        return check(&folder);
+    }
     let relative = Path::new(&manifest.component);
     let anchor = AnchoredDir::open(&folder)?;
     validate_output(&anchor, relative)?;

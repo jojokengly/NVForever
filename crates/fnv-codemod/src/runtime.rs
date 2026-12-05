@@ -1,5 +1,7 @@
 use crate::cache::Cache;
-use crate::{CacheTrust, Discovery, Manifest, Package, Plan, API_VERSION, MAX_COMPONENT_BYTES};
+use crate::{
+    CacheTrust, Discovery, Manifest, Package, Plan, Runtime, API_VERSION, MAX_COMPONENT_BYTES,
+};
 use anyhow::{bail, ensure, Context, Result};
 use fnv_game::{
     functions::{
@@ -28,6 +30,7 @@ mod epoch;
 mod extensions;
 mod gameplay;
 mod persistence;
+mod script_host;
 use bridge::{Bridge, GuestCall};
 pub use bridge::{ErrorCode, GuestError};
 pub use persistence::MAX_STORAGE_BYTES;
@@ -104,6 +107,25 @@ fn rng(seed: u64, id: &str, tier: &[u8]) -> RandomState {
     hash.update(seed.to_le_bytes());
     hash.update(id.as_bytes());
     ChaCha8Rng::from_seed(hash.finalize().into())
+}
+
+struct InitialRngs {
+    guest: RandomState,
+    wasi: Option<RandomState>,
+    wasi_seed: u128,
+}
+
+fn initial_rngs(seed: u64, id: &str, runtime: Runtime, visual: bool) -> InitialRngs {
+    let mut guest = rng(seed, id, if visual { b"visual" } else { b"gameplay" });
+    // Lua's internal table hashing uses WASI randomness independently of its
+    // saved gameplay stream. Regular Wasm guests share the two streams.
+    let mut wasi = (runtime == Runtime::ScriptHost).then(|| rng(seed, id, b"script-host-wasi"));
+    let wasi_seed = wasi::insecure_seed(wasi.as_mut().unwrap_or(&mut guest));
+    InitialRngs {
+        guest,
+        wasi,
+        wasi_seed,
+    }
 }
 
 type VisualSlot = Mutex<Option<Tier>>;
@@ -508,14 +530,16 @@ impl Host {
     fn prepare(
         &self,
         manifest: &Manifest,
-        bytes: &[u8],
+        source: script_host::Source<'_>,
     ) -> Result<(CodeModHostPre<Data>, ComponentInfo)> {
+        let bytes = source.component();
         ensure!(
             bytes.len() <= MAX_COMPONENT_BYTES,
             "component exceeds {MAX_COMPONENT_BYTES} bytes"
         );
         let (component, cache_hit) = match &self.cache {
             Some(cache) => cache.compile(self.engine, bytes)?,
+            None if source.scripts().is_some() => (script_host::component(self.engine)?, false),
             None => (Component::new(self.engine, bytes)?, false),
         };
         let ty = component.component_type();
@@ -540,32 +564,45 @@ impl Host {
             ) {
                 continue;
             }
-            let functions: Vec<_> = match item.ty {
+            let (functions, type_only): (Vec<_>, _) = match item.ty {
                 ComponentItem::ComponentInstance(instance) => {
                     if interface == "storage" {
-                        legacy_remove |= instance.get_export(self.engine, "remove").is_some_and(
-                            |export| matches!(export.ty, ComponentItem::ComponentFunc(func)
-                                if func.results().next().is_none()),
-                        );
+                        legacy_remove |=
+                            instance
+                                .get_export(self.engine, "remove")
+                                .is_some_and(|export| {
+                                    matches!(export.ty, ComponentItem::ComponentFunc(func)
+                                if func.results().next().is_none())
+                                });
                     }
-                    instance
-                        .exports(self.engine)
-                        .filter_map(|(name, item)| match item.ty {
-                            ComponentItem::ComponentFunc(_) => Some(Some(name.to_owned())),
-                            _ => None,
+                    let members: Vec<_> = instance.exports(self.engine).collect();
+                    // A guest may need a WIT type in an export signature
+                    // without importing a callable capability from that interface.
+                    let type_only = !members.is_empty()
+                        && members
+                            .iter()
+                            .all(|(_, item)| matches!(item.ty, ComponentItem::Type(_)));
+                    let functions = members
+                        .into_iter()
+                        .filter_map(|(name, item)| {
+                            matches!(item.ty, ComponentItem::ComponentFunc(_))
+                                .then(|| Some(name.to_owned()))
                         })
-                        .collect()
+                        .collect();
+                    (functions, type_only)
                 }
-                _ => Vec::new(),
+                _ => (Vec::new(), false),
             };
             for function in functions
                 .iter()
                 .map(|f| f.as_deref())
-                .chain(functions.is_empty().then_some(None))
+                .chain((functions.is_empty() && !type_only).then_some(None))
             {
                 if let Some(permission) = permission(interface, function) {
+                    // The bundled interpreter imports APIs for every script mod.
+                    // Every exposed operation still checks this store's permissions.
                     ensure!(
-                        manifest.permissions.contains(permission),
+                        source.scripts().is_some() || manifest.permissions.contains(permission),
                         "interface {interface} requires permission {permission}"
                     );
                 }
@@ -636,8 +673,31 @@ impl Host {
     }
 
     pub fn check(&self, package: &Package) -> Result<ComponentInfo> {
-        let bytes = package.bytes()?;
-        Ok(self.prepare(&package.manifest, &bytes)?.1)
+        let source = script_host::PackageSource::read(package, None)?;
+        let (pre, info) = self.prepare(&package.manifest, source.borrow())?;
+        if let Some(scripts) = source.borrow().scripts() {
+            let mut checker = Self::new(None, self.save_seed, self.start_time)?;
+            checker.instantiate(
+                &pre,
+                &package.manifest,
+                Limits {
+                    used: 0,
+                    total: Arc::new(MemoryBudget {
+                        used: AtomicUsize::new(0),
+                        cap: package.manifest.limits.memory_bytes(),
+                    }),
+                    reclaim: Some(Weak::new()),
+                },
+                None,
+                Default::default(),
+                script_host::GuestStart {
+                    instance_id: next_instance_id()?,
+                    scripts: Some(scripts),
+                    check_only: true,
+                },
+            )?;
+        }
+        Ok(info)
     }
 
     pub fn load_plan(
@@ -692,9 +752,10 @@ impl Host {
                         .is_some_and(|v| r.version.matches(&v));
                     ensure!(valid, "requirement {} {} did not load", r.id, r.version);
                 }
+                let source = script_host::PackageSource::read(package, vfs)?;
                 self.load_impl(
                     &package.manifest,
-                    &package.read_bytes(vfs)?,
+                    source.borrow(),
                     game.as_deref_mut(),
                     extensions::State::from_package(package, &ini)?,
                     |engine| TICKERS.acquire(engine),
@@ -718,9 +779,13 @@ impl Host {
         bytes: &[u8],
         game: &mut Game<'_>,
     ) -> Result<()> {
-        self.load_impl(manifest, bytes, Some(game), Default::default(), |engine| {
-            TICKERS.acquire(engine)
-        })
+        self.load_impl(
+            manifest,
+            script_host::Source::wasm(manifest, bytes)?,
+            Some(game),
+            Default::default(),
+            |engine| TICKERS.acquire(engine),
+        )
     }
 
     fn load_with_ticker(
@@ -729,13 +794,19 @@ impl Host {
         bytes: &[u8],
         acquire: impl FnOnce(&Engine) -> Result<TickerLease<'static>>,
     ) -> Result<()> {
-        self.load_impl(manifest, bytes, None, Default::default(), acquire)
+        self.load_impl(
+            manifest,
+            script_host::Source::wasm(manifest, bytes)?,
+            None,
+            Default::default(),
+            acquire,
+        )
     }
 
     fn load_impl(
         &mut self,
         manifest: &Manifest,
-        bytes: &[u8],
+        source: script_host::Source<'_>,
         mut game: Option<&mut Game<'_>>,
         extensions: extensions::State,
         acquire: impl FnOnce(&Engine) -> Result<TickerLease<'static>>,
@@ -760,7 +831,7 @@ impl Host {
             manifest.version.to_string().len() <= fnv_save::MAX_CODE_MOD_VERSION_BYTES,
             "code-mod version exceeds the save length limit"
         );
-        let (pre, info) = self.prepare(manifest, bytes)?;
+        let (pre, info) = self.prepare(manifest, source)?;
         let instance_id = next_instance_id()?;
         let total = Arc::new(MemoryBudget {
             used: AtomicUsize::new(0),
@@ -782,7 +853,11 @@ impl Host {
                 },
                 game.as_deref_mut(),
                 extensions,
-                instance_id,
+                script_host::GuestStart {
+                    instance_id,
+                    scripts: source.scripts(),
+                    check_only: false,
+                },
             )
         });
         let gameplay = match gameplay {
@@ -796,7 +871,8 @@ impl Host {
                 return Err(e).with_context(|| format!("codemod[{id}]: init failed"));
             }
         };
-        if manifest.permissions.contains("visual.bones")
+        if source.scripts().is_none()
+            && manifest.permissions.contains("visual.bones")
             && info.exports.iter().any(|name| name == "on-visual-tick")
         {
             let start = || -> Result<Tier> {
@@ -813,7 +889,11 @@ impl Host {
                     },
                     None,
                     gameplay.store.data().extensions.visual_config(),
-                    next_instance_id()?,
+                    script_host::GuestStart {
+                        instance_id: next_instance_id()?,
+                        scripts: None,
+                        check_only: false,
+                    },
                 )
             };
             match contain_host_panic(start) {
@@ -825,6 +905,7 @@ impl Host {
             id: id.clone(),
             name: manifest.name.clone(),
             version: manifest.version.to_string(),
+            runtime: manifest.runtime,
             gameplay: Some(gameplay),
             visual,
             frame_fuel: FRAME_FUEL,
@@ -839,20 +920,24 @@ impl Host {
         limits: Limits,
         mut game: Option<&mut Game<'_>>,
         extensions: extensions::State,
-        instance_id: u64,
+        start: script_host::GuestStart<'_>,
     ) -> Result<Tier> {
         let id = &manifest.id;
         let visual = limits.reclaim.is_none();
         let visual_log = visual.then(SharedLog::default);
-        let rng = Arc::new(Mutex::new(rng(
-            self.save_seed,
+        let initial = initial_rngs(self.save_seed, id, manifest.runtime, visual);
+        let rng = Arc::new(Mutex::new(initial.guest));
+        let wasi_rng = initial
+            .wasi
+            .map_or_else(|| Arc::clone(&rng), |rng| Arc::new(Mutex::new(rng)));
+        let wasi = wasi::State::new(
             id,
-            if visual { b"visual" } else { b"gameplay" },
-        )));
+            self.start_time,
+            wasi_rng,
+            initial.wasi_seed,
+            visual_log.clone(),
+        );
         let bridge = Bridge::default();
-        // Derive the instance's fixed WASI seed from the fresh stream before
-        // replacing its live RNG with the save's exact continuation.
-        let wasi = wasi::State::new(id, self.start_time, Arc::clone(&rng), visual_log.clone());
         let saved = if visual { None } else { self.saved.get(id) };
         let storage = match saved {
             Some(saved) => {
@@ -876,7 +961,7 @@ impl Host {
                 permissions: manifest.permissions.clone(),
                 prefix: manifest.function_prefix.clone(),
                 mod_index: self.mods.len(),
-                instance_id,
+                instance_id: start.instance_id,
                 init: false,
                 storage,
                 extensions,
@@ -922,7 +1007,18 @@ impl Host {
         store.data_mut().init = true;
         let outcome = {
             let frame = CallFrame::new(self, mod_index);
-            bridge.drive(frame.host, game, bindings.call_init(&mut store))
+            bridge.drive(frame.host, game, async {
+                if let Some(files) = start.scripts {
+                    if let Err(message) = script_host::prepare(&instance, &mut store, files).await?
+                    {
+                        return Ok(Err(message));
+                    }
+                }
+                if start.check_only {
+                    return Ok(Ok(()));
+                }
+                bindings.call_init(&mut store).await
+            })
         };
         store.data_mut().init = false;
         if let Some(state) = &mut store.data_mut().visual_state {
@@ -1265,6 +1361,7 @@ struct RunningMod {
     id: String,
     name: String,
     version: String,
+    runtime: Runtime,
     gameplay: Option<Tier>,
     visual: Arc<VisualSlot>,
     frame_fuel: u64,
@@ -1281,6 +1378,9 @@ mod reentry_tests;
 
 #[cfg(test)]
 mod m3a_tests;
+
+#[cfg(test)]
+mod script_host_tests;
 
 #[cfg(test)]
 mod visual_tests;

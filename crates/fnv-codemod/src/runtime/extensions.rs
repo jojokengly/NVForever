@@ -258,9 +258,10 @@ impl Host {
         game: &mut Game<'_>,
     ) -> anyhow::Result<()> {
         let ini = crate::config::overrides(home);
+        let source = super::script_host::PackageSource::read(package, vfs)?;
         self.load_impl(
             &package.manifest,
-            &package.read_bytes(vfs)?,
+            source.borrow(),
             Some(game),
             State::from_package(package, &ini)?,
             |engine| super::TICKERS.acquire(engine),
