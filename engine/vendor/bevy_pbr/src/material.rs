@@ -1221,6 +1221,11 @@ pub fn extract_entities_that_need_specializations_removed<M>(
     }
 }
 
+/// Set by runners that execute multiple main-world updates before one extraction.
+/// An absent resource has the usual one-update-per-extraction behavior.
+#[derive(Resource)]
+pub struct FirstRenderSubstep(pub bool);
+
 /// Temporarily stores entities that were determined to either need their
 /// specialized pipelines updated or to have their specialized pipelines
 /// removed.
@@ -1364,13 +1369,16 @@ pub fn check_entities_needing_specialization<M>(
     mut entities_needing_specialization: ResMut<EntitiesNeedingSpecialization<M>>,
     mut removed_mesh_3d_components: RemovedComponents<Mesh3d>,
     mut removed_mesh_material_3d_components: RemovedComponents<MeshMaterial3d<M>>,
+    first_render_substep: Option<Res<FirstRenderSubstep>>,
 ) where
     M: Material,
 {
-    entities_needing_specialization.changed.clear();
-    entities_needing_specialization.material_modified.clear();
-    entities_needing_specialization.removed.clear();
-    seen.clear();
+    if first_render_substep.is_none_or(|step| step.0) {
+        entities_needing_specialization.changed.clear();
+        entities_needing_specialization.material_modified.clear();
+        entities_needing_specialization.removed.clear();
+        seen.clear();
+    }
 
     if !index.initialized {
         index.initialized = true;
@@ -1384,6 +1392,7 @@ pub fn check_entities_needing_specialization<M>(
         }
         for (entity, mesh, mat) in &all_entities {
             index.upsert(entity, mesh.id(), mat.id());
+            seen.insert(entity);
             entities_needing_specialization.changed.push(entity);
         }
         return;
@@ -1422,7 +1431,6 @@ pub fn check_entities_needing_specialization<M>(
             }
         }
     }
-
     // Component-level changes use pure `Changed<...>` so Bevy's archetype-table change
     // ticks skip untouched tables in O(1) [design]. Suppress re-dirtying only when the
     // handles did not change AND the entity's material had a `Modified`-only asset event

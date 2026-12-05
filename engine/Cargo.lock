@@ -5415,6 +5415,7 @@ dependencies = [
  "rapier3d",
  "rayon",
  "rfd",
+ "same-file",
  "serde",
  "serde_json",
  "sysinfo",

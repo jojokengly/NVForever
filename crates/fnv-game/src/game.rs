@@ -146,6 +146,8 @@ fn stack_here() -> usize {
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct GameConfig {
+    /// Shorten spoken responses in an explicitly silent Quest Pilot run.
+    pub fast_silent_voice: bool,
     /// Fixed frame step in seconds (deterministic traces).
     pub frame_seconds: f64,
     /// Unknown opcodes and undecodable pieces stop a script (tests) instead of being
@@ -195,7 +197,7 @@ fn yes() -> bool {
 
 impl Default for GameConfig {
     fn default() -> Self {
-        GameConfig { frame_seconds: 1.0 / 60.0, strict: false, trace_locals: false, seed: 0, max_steps: 100_000, modal_message_boxes: true, package_interval: None, goodbye_at_once: false, answer_ok_boxes: false, resolve_scripted_dismemberment: false }
+        GameConfig { frame_seconds: 1.0 / 60.0, strict: false, trace_locals: false, seed: 0, max_steps: 100_000, modal_message_boxes: true, package_interval: None, goodbye_at_once: false, answer_ok_boxes: false, resolve_scripted_dismemberment: false, fast_silent_voice: false }
     }
 }
 
