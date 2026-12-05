@@ -605,6 +605,46 @@ pub fn predraw_busy(drew: bool, waiting: bool, secs: f32) -> bool {
 /// frames].
 pub const PREDRAW_UNSEEN_PER_FRAME: usize = 8;
 
+/// Maximum cubemap faces rendered across all non-predraw point lights in a single frame
+/// [design: bounds single-frame point-light shadow GPU bursts].
+pub const MAX_POINT_FACES_PER_FRAME: u32 = 12;
+
+/// Grants up to `*budget` faces from `want` (lowest bits first), decrementing `*budget` [design].
+pub fn cap_face_mask(want: u8, budget: &mut u32) -> u8 {
+    let mut granted = 0u8;
+    let mut rem = want;
+    while rem != 0 && *budget > 0 {
+        let bit = rem.isolate_lowest_one();
+        granted |= bit;
+        rem &= !bit;
+        *budget -= 1;
+    }
+    granted
+}
+
+/// Maximum cubemap faces any single light may pre-draw under one loading screen (one pass
+/// per face) [design: prevents a dynamic caster or flickering light under the loading
+/// cover from redrawing hundreds of static faces over and over while the cover stays up].
+pub const PREDRAW_MAX_FACES_PER_LIGHT: u8 = 6;
+
+/// Maximum non-transient lights allowed to draw in a single loading-screen pre-draw frame
+/// [design: bounds single-frame GPU work under the loading cover].
+pub const PREDRAW_LIGHTS_PER_FRAME: usize = 6;
+
+/// Maximum lights that may execute a full-cube reslot or post-`coc` static cube slot
+/// refresh in a single live frame [design: spreads interior-arrival cube bursts across
+/// frames instead of spiking 32 lights in one frame].
+pub const POST_COC_STATIC_LIGHTS_PER_FRAME: usize = 4;
+
+/// Remaining faces of `want` that a light may still pre-draw under the current loading
+/// screen, given the faces already pre-drawn (`drawn_mask`) and total faces pre-drawn so
+/// far (`drawn_count`), capped at [`PREDRAW_MAX_FACES_PER_LIGHT`] (6 faces, one pass each)
+/// [design].
+pub fn predraw_face_mask(want: u8, drawn_mask: u8, drawn_count: u8) -> u8 {
+    let mut rem = u32::from(PREDRAW_MAX_FACES_PER_LIGHT.saturating_sub(drawn_count));
+    cap_face_mask(want & !drawn_mask, &mut rem)
+}
+
 /// Which lamps the camera does not see are shown this frame of a pre-draw: none while a lamp
 /// in view still has maps to draw (`seen_waiting`: those go first), else the `cap` nearest of
 /// `unseen` (`(id, gap)`, the camera's distance to its light's edge) that have maps to draw.
@@ -810,6 +850,9 @@ struct Predraw {
     lights: EntityHashSet,
     faces: u64,
     static_faces: u64,
+    /// Per-light `(drawn_face_mask, drawn_face_count)` under this loading screen, enforcing
+    /// at most [`PREDRAW_MAX_FACES_PER_LIGHT`] faces (one pass per face) per light [design].
+    per_light: EntityHashMap<(u8, u8)>,
     /// Lights drawn while the camera did not see them (shown to Bevy's culling,
     /// [`shown_unseen`]).
     unseen: EntityHashSet,
@@ -1822,7 +1865,7 @@ type Logged = (usize, usize, usize, u32, u32, u32);
 fn shadow_lights(
     mut commands: Commands,
     time: Res<Time<Real>>,
-    settings: Res<LightShadows>,
+    (settings, pacing): (Res<LightShadows>, Option<Res<crate::settings::StreamingPacing>>),
     sky: Option<Res<crate::sky::SkyState>>,
     directional: Option<Res<DirectionalLightShadowMap>>,
     mut cube: ResMut<PointLightShadowMap>,
@@ -1845,6 +1888,7 @@ fn shadow_lights(
     state.frame += 1;
     let frame = state.frame;
     let hold_all = !holding();
+    let paced = pacing.is_some_and(|p| p.0);
     // The static shadow cache: point lamps' faces drawn from the static casters into a cache
     // and the dynamic casters drawn over a copy of it.
     let cache_on = static_cache_on() && tune.is_some();
@@ -2446,14 +2490,31 @@ fn shadow_lights(
     // are done: shown to Bevy's culling (vendored bevy_light `NvfShadowLightsShown`), which
     // finds their casters and marks them visible, so the renderer draws their maps; the
     // nearest few a frame. Their faces out of view go into the static cache as any.
-    let to_draw = |s: &LampShadowState, e: &Entity| s.lamps.get(e).is_some_and(|s| s.fresh || s.dirty != 0);
+    let predraw_remaining = |st: &LampShadowState, e: &Entity, spot: bool| -> u8 {
+        let Some(s) = st.lamps.get(e) else { return 0 };
+        let all = if spot { 1 } else { ALL_FACES };
+        let want = if s.fresh || s.reslot { all } else { s.dirty & all };
+        if paced {
+            let (mask, count) = st.predraw.per_light.get(e).copied().unwrap_or((0, 0));
+            predraw_face_mask(want, mask, count)
+        } else {
+            want
+        }
+    };
     let shown_now = if predraw {
-        // Only a lamp in view never drawn keeps the others waiting (it draws this frame,
-        // with no budget): one whose faces are marked again every frame (a fan, a flag in
-        // its light) kept them waiting for the whole of the pre-draw.
-        let seen_waiting = lamps.iter().any(|l| !l.transient && l.seen && state.lamps.get(&l.entity).is_some_and(|s| s.fresh));
-        let mut unseen: Vec<(Entity, f32)> = lamps.iter().filter(|l| !l.transient && !l.seen && to_draw(state, &l.entity)).map(|l| (l.entity, l.gap)).collect();
-        shown_unseen(&mut unseen, seen_waiting, PREDRAW_UNSEEN_PER_FRAME)
+        // Only a lamp in view still eligible for its 1-pass pre-draw keeps the others waiting.
+        let seen_waiting = lamps.iter().any(|l| !l.transient && l.seen && state.lamps.get(&l.entity).is_some_and(|s| s.fresh) && predraw_remaining(state, &l.entity, l.spot) != 0);
+        let mut unseen: Vec<(Entity, f32)> = lamps
+            .iter()
+            .filter(|l| !l.transient && !l.seen && if paced {
+                predraw_remaining(state, &l.entity, l.spot) != 0
+            } else {
+                state.lamps.get(&l.entity).is_some_and(|s| s.fresh || s.dirty != 0)
+            })
+            .map(|l| (l.entity, l.gap))
+            .collect();
+        let limit = if paced { PREDRAW_LIGHTS_PER_FRAME.min(PREDRAW_UNSEEN_PER_FRAME) } else { PREDRAW_UNSEEN_PER_FRAME };
+        shown_unseen(&mut unseen, seen_waiting, limit)
     } else {
         Vec::new()
     };
@@ -2504,6 +2565,10 @@ fn shadow_lights(
         )
     });
     let (mut draws, mut transient_draws) = tune.map_or((0, 0), |t| (t.draws, t.transient_draws));
+    let mut point_face_budget = MAX_POINT_FACES_PER_FRAME;
+    let mut predraw_lights_budget = PREDRAW_LIGHTS_PER_FRAME;
+    let mut reslot_lights_budget = POST_COC_STATIC_LIGHTS_PER_FRAME;
+    let mut static_refresh_budget = POST_COC_STATIC_LIGHTS_PER_FRAME;
     let mut drawing: EntityHashMap<u8> = EntityHashMap::default();
     out.held.clear();
     out.to_static.clear();
@@ -2527,7 +2592,7 @@ fn shadow_lights(
         // draws once and is held for the rest of its short life: a flash moved by the gun's
         // recoil was drawn 3.5 times on average, measured in the Prospector Saloon gunfight
         // [engineering choice, 2026-11-18].
-        let want = if hold_all || s.fresh || s.reslot {
+        let mut want = if hold_all || s.fresh || s.reslot {
             all
         } else if l.transient {
             0
@@ -2536,12 +2601,60 @@ fn shadow_lights(
             s.dirty & in_view[i]
         };
         s.deferred = s.dirty & !in_view[i];
+        // Under a loading screen, cap each non-transient light to at most 6 faces total
+        // (one pass per face) so dynamic casters or unready pipelines cannot re-draw the
+        // same static faces hundreds of times while the loading cover stays up [design].
+        if paced && predraw && !hold_all && !l.transient {
+            let (mask, count) = state.predraw.per_light.get(&l.entity).copied().unwrap_or((0, 0));
+            want = predraw_face_mask(want, mask, count);
+        }
         // Only a light the camera saw last frame (a transient: sees this frame) is drawn by
         // Bevy this frame.
         let budget = if l.transient { &mut transient_draws } else { &mut draws };
-        // A light that changed cube texture draws whatever the frame's draws: until it has,
-        // its new cubes cast nothing.
-        let draw = if want != 0 && l.seen && takes_budget(budget, hold_all || predraw || s.reslot) { want } else { 0 };
+        // Rate-limit loading-screen pre-draw, post-`coc` reslots, and static cache refreshes
+        // so interior arrivals never burst 32 lights in a single frame [design].
+        let draw = if want != 0 && l.seen {
+            if !paced {
+                if takes_budget(budget, hold_all || predraw || s.reslot) { want } else { 0 }
+            } else if hold_all {
+                want
+            } else if predraw && !l.transient {
+                if predraw_lights_budget > 0 {
+                    predraw_lights_budget -= 1;
+                    want
+                } else {
+                    0
+                }
+            } else if s.reslot {
+                if reslot_lights_budget > 0 {
+                    reslot_lights_budget -= 1;
+                    want
+                } else {
+                    0
+                }
+            } else if !l.spot {
+                let needs_static_refresh = !l.transient && (s.fresh || (!s.plain && (want & s.static_dirty & !s.pending) != 0));
+                // Give a fresh cube all its initialized faces in the same frame.
+                let min_faces = if s.fresh { want.count_ones() } else { 1 };
+                if (needs_static_refresh && static_refresh_budget == 0) || point_face_budget < min_faces {
+                    0
+                } else if takes_budget(budget, false) {
+                    let granted = cap_face_mask(want, &mut point_face_budget);
+                    if granted != 0 && needs_static_refresh {
+                        static_refresh_budget = static_refresh_budget.saturating_sub(1);
+                    }
+                    granted
+                } else {
+                    0
+                }
+            } else if takes_budget(budget, false) {
+                want
+            } else {
+                0
+            }
+        } else {
+            0
+        };
         s.waiting = if want != 0 && draw == 0 { s.waiting.saturating_add(1) } else { 0 };
         if s.waiting > 0 && l.seen {
             state.pass.waited += 1;
@@ -2577,6 +2690,11 @@ fn shadow_lights(
                 if shown_now.contains(&l.entity) {
                     state.predraw.unseen.insert(l.entity);
                 }
+                if paced {
+                    let entry = state.predraw.per_light.entry(l.entity).or_insert((0, 0));
+                    entry.0 |= draw;
+                    entry.1 = entry.1.saturating_add(draw.count_ones() as u8);
+                }
                 state.predraw.faces += u64::from(draw.count_ones());
                 state.predraw.static_faces += u64::from(to_static.count_ones());
             }
@@ -2604,12 +2722,17 @@ fn shadow_lights(
         }
     }
 
-    // The loading screen waits while the pre-draw draws: lamps drew this frame (their
-    // composites may follow) or lamps, seen or not, still have marked faces; at most
-    // PREDRAW_CAP_SECS. When the screen comes down, what was pre-drawn is logged.
+    // The loading screen waits while the pre-draw draws: lamps drew this frame (with
+    // remaining pre-draw budget) or lamps still have faces left within their 6-face
+    // pre-draw cap, at most PREDRAW_CAP_SECS. When the screen comes down, what was
+    // pre-drawn is logged.
     let busy = predraw && {
         let drew = lamps.iter().any(|l| !l.transient && drawing.contains_key(&l.entity));
-        let waiting = lamps.iter().any(|l| !l.transient && state.lamps.get(&l.entity).is_some_and(|s| s.fresh || s.dirty != 0 || s.settle_at != 0));
+        let waiting = lamps.iter().any(|l| !l.transient && if paced {
+            predraw_remaining(state, &l.entity, l.spot) != 0
+        } else {
+            state.lamps.get(&l.entity).is_some_and(|s| s.fresh || s.dirty != 0 || s.settle_at != 0)
+        });
         predraw_busy(drew, waiting, state.predraw.began.map_or(0.0, |b| time.elapsed_secs() - b))
     };
     if let Some(loading) = loading.as_mut() {
@@ -2822,6 +2945,11 @@ fn skip_fixtures(
                     (s.fresh, s.static_dirty) = (true, s.drew);
                 } else {
                     s.static_dirty |= s.to_static;
+                }
+                if let Some((mask, count)) = state.predraw.per_light.get_mut(&light) {
+                    let lost = *mask & s.drew;
+                    *mask &= !s.drew;
+                    *count = count.saturating_sub(lost.count_ones() as u8);
                 }
                 state.pass.lost += 1;
             }
@@ -3865,5 +3993,40 @@ mod tests {
         let wall = Aabb::from_min_max(Vec3::new(-128.0, -8.0, -128.0), Vec3::new(128.0, 8.0, 128.0));
         assert_eq!(fixture_gap(Vec3::new(0.0, 12.0, 0.0), &Affine3A::IDENTITY, &wall), None);
         assert!(!is_fixture(Vec3::new(0.0, 12.0, 0.0), &Affine3A::IDENTITY, &wall));
+    }
+    #[test]
+    fn cap_face_mask_enforces_12_face_frame_budget() {
+        assert_eq!(MAX_POINT_FACES_PER_FRAME, 12);
+        let mut budget = MAX_POINT_FACES_PER_FRAME;
+        // Two full 6-face lights consume the entire 12-face budget.
+        assert_eq!(cap_face_mask(0b11_1111, &mut budget), 0b11_1111);
+        assert_eq!(budget, 6);
+        assert_eq!(cap_face_mask(0b11_1111, &mut budget), 0b11_1111);
+        assert_eq!(budget, 0);
+        // Third light gets 0 faces this frame and defers to next frame.
+        assert_eq!(cap_face_mask(0b11_1111, &mut budget), 0);
+        // Partial budget grants only the lowest set face bits up to remaining budget.
+        let mut partial = 2;
+        assert_eq!(cap_face_mask(0b10_1010, &mut partial), 0b00_1010);
+        assert_eq!(partial, 0);
+    }
+
+    #[test]
+    fn predraw_face_mask_caps_each_light_to_six_faces_one_pass_each() {
+        let (mut mask, mut count) = (0u8, 0u8);
+        let first = predraw_face_mask(0b00_0111, mask, count);
+        assert_eq!(first, 0b00_0111);
+        mask |= first;
+        count += first.count_ones() as u8;
+        // Redrawing the same faces under the loading screen is blocked.
+        assert_eq!(predraw_face_mask(0b00_0111, mask, count), 0);
+        // The remaining 3 faces draw once.
+        let second = predraw_face_mask(ALL_FACES, mask, count);
+        assert_eq!(second, 0b11_1000);
+        mask |= second;
+        count += second.count_ones() as u8;
+        assert_eq!(count, PREDRAW_MAX_FACES_PER_LIGHT);
+        // Once all 6 faces have drawn under the loading cover, no further redraws happen.
+        assert_eq!(predraw_face_mask(ALL_FACES, mask, count), 0);
     }
 }

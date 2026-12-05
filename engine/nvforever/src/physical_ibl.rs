@@ -38,6 +38,8 @@ const SPECULAR_SIZE: u32 = 32;
 const SPECULAR_MIPS: u32 = 5;
 const SKY_LUT_SIZE: usize = 16;
 const BYTES_PER_TEXEL: u32 = 8;
+/// Minimum interval for routine rebuilds with Streaming Pacing on [design].
+const MIN_REBUILD_INTERVAL_SECS: f64 = 0.25;
 
 fn cubemap_total_bytes(size: u32, mips: u32) -> usize {
     (0..mips).map(|m| (size >> m).max(1).pow(2)).sum::<u32>() as usize * 6 * BYTES_PER_TEXEL as usize
@@ -136,6 +138,34 @@ impl IblParams {
                 Self::Indoors { ambient: a1, dir_color: d1, dir_to_light: l1 },
                 Self::Indoors { ambient: a2, dir_color: d2, dir_to_light: l2 },
             ) => (a1 - a2).abs().max_element() > 0.008 || (d1 - d2).abs().max_element() > 0.008 || l1.dot(l2) < 0.9985,
+            _ => true,
+        }
+    }
+
+    /// True for abrupt environment changes (interior↔exterior transition, lightning flash,
+    /// weather snap, or fast-travel/wait time jump) that bypass the `0.25s` routine rebuild
+    /// cooldown [design].
+    fn is_jump(self, prev: Option<Self>) -> bool {
+        let Some(prev) = prev else { return true };
+        match (self, prev) {
+            (
+                Self::Outdoors { zenith: z1, mid: m1, horizon: h1, ambient: a1, sun_color: sc1, sun_dir: sd1, flash: f1, clearness: c1 },
+                Self::Outdoors { zenith: z2, mid: m2, horizon: h2, ambient: a2, sun_color: sc2, sun_dir: sd2, flash: f2, clearness: c2 },
+            ) => {
+                let big = |x: Vec3, y: Vec3, tol: f32| (x - y).abs().max_element() > tol;
+                big(f1, f2, 0.05)
+                    || (c1 - c2).abs() > 0.15
+                    || sd1.dot(sd2) < 0.98
+                    || big(z1, z2, 0.12)
+                    || big(m1, m2, 0.12)
+                    || big(h1, h2, 0.12)
+                    || big(a1, a2, 0.12)
+                    || big(sc1, sc2, 0.12)
+            }
+            (
+                Self::Indoors { ambient: a1, dir_color: d1, dir_to_light: l1 },
+                Self::Indoors { ambient: a2, dir_color: d2, dir_to_light: l2 },
+            ) => (a1 - a2).abs().max_element() > 0.08 || (d1 - d2).abs().max_element() > 0.08 || l1.dot(l2) < 0.98,
             _ => true,
         }
     }
@@ -616,14 +646,16 @@ fn write_rgba16f(dst: &mut [u8], c: Vec3) {
 }
 
 fn cubemap_image(size: u32, mips: u32, data: Vec<u8>, label: &'static str) -> Image {
-    let mut img = Image::new(
+    // Image::new validates only the base level, while this data contains the full mip chain.
+    debug_assert_eq!(data.len(), cubemap_total_bytes(size, mips));
+    let mut img = Image::new_uninit(
         Extent3d { width: size, height: size, depth_or_array_layers: 6 },
         TextureDimension::D2,
-        data,
         TextureFormat::Rgba16Float,
         RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
     );
     img.texture_descriptor.mip_level_count = mips;
+    img.data = Some(data);
     img.texture_descriptor.usage |= TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST;
     img.texture_descriptor.label = Some(label);
     img.data_order = TextureDataOrder::LayerMajor;
@@ -864,6 +896,7 @@ fn ibl_intensity_needs_write(current: f32, target: f32, exact: bool) -> bool {
 fn update_physical_ibl(
     mut commands: Commands,
     sky: Res<SkyState>,
+    (time, pacing): (Option<Res<Time>>, Option<Res<crate::settings::StreamingPacing>>),
     emittance: Option<Res<crate::emittance::EmittanceState>>,
     presets: Option<Res<crate::tone_presets::TonePresets>>,
     creator: Option<Res<nvf_play::creator::CreatorMenu>>,
@@ -883,7 +916,10 @@ fn update_physical_ibl(
     }
     let daylight = emittance.as_deref().map_or(0.0, |e| e.weather_daylight_luma);
     let params = IblParams::from_sky_with_daylight(&sky, daylight);
-    if params.needs_rebuild(state.last) {
+    let now_secs = time.as_deref().map(Time::elapsed_secs_f64);
+    let cooling_down = pacing.is_some_and(|p| p.0)
+        && now_secs.zip(state.last_rebuild_secs).is_some_and(|(now, last)| now - last < MIN_REBUILD_INTERVAL_SECS);
+    if params.needs_rebuild(state.last) && (!cooling_down || params.is_jump(state.last)) {
         let state = &mut *state;
         let initial = state.diffuse.is_none() || state.specular.is_none();
         write_cubemap_bytes_with_scratch(params, &mut state.diff_bytes, &mut state.spec_bytes, &mut state.sky_lut);
@@ -904,6 +940,7 @@ fn update_physical_ibl(
             state.sent += 1;
         }
         state.last = Some(params);
+        state.last_rebuild_secs = now_secs;
     }
 
     let (Some(diffuse_map), Some(specular_map)) = (&state.diffuse, &state.specular) else {
@@ -948,6 +985,47 @@ fn update_physical_ibl(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streaming_pacing_cools_down_only_routine_synchronous_ibl_rebuilds() {
+        use std::time::Duration;
+
+        for paced in [false, true] {
+            let mut world = World::new();
+            let sky = SkyState::default();
+            let last = IblParams::from_sky_with_daylight(&sky, 0.0);
+            // Start from a published cube. This checks the rebuild path in isolation
+            // from the render world's texture allocation and upload.
+            world.insert_resource(PhysicalIblState {
+                last: Some(last),
+                diffuse: Some(Handle::default()),
+                specular: Some(Handle::default()),
+                last_rebuild_secs: Some(0.0),
+                ..default()
+            });
+            world.insert_resource(sky);
+            world.init_resource::<Time>();
+            world.init_resource::<Assets<Image>>();
+            world.insert_resource(crate::settings::StreamingPacing(paced));
+            let mut schedule = Schedule::default();
+            schedule.add_systems(update_physical_ibl);
+
+            world.resource_mut::<Time>().advance_by(Duration::from_millis(50));
+            world.resource_mut::<SkyState>().flash = [0.02; 3];
+            schedule.run(&mut world);
+            assert_eq!(world.resource::<PhysicalIblState>().sent, u64::from(!paced));
+
+            world.resource_mut::<Time>().advance_by(Duration::from_millis(200));
+            schedule.run(&mut world);
+            assert_eq!(world.resource::<PhysicalIblState>().sent, 1);
+
+            world.resource_mut::<SkyState>().flash = [0.5; 3];
+            schedule.run(&mut world);
+            let state = world.resource::<PhysicalIblState>();
+            assert_eq!(state.sent, 2, "an abrupt change rebuilds on the same frame");
+            assert!(!state.diff_bytes.is_empty() && !state.spec_bytes.is_empty());
+        }
+    }
 
     fn f16_to_f32(bits: u16) -> f32 {
         let exp = ((bits >> 10) & 0x1f) as i32;
@@ -1098,7 +1176,7 @@ mod tests {
             diff_bytes: vec![0; diff_len],
             spec_bytes: vec![0; spec_len],
             sent: 0,
-            attached_logged: false,
+            ..default()
         };
         let mut upload = PhysicalIblUpload::default();
 

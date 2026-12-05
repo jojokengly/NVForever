@@ -64,6 +64,9 @@ with the row they belong to:
 
 Group (rows) › category (rows): row labels in the page's order.
 
+Streaming Pacing is in Graphics › Detail and Distance (21 rows), after Blend
+Meshes into Ground. The switch defaults to Off and has no required parent.
+
 ### Gameplay (198)
 
 - **Character and Experience** (19): Perks per Level; Free Wild Wasteland; Frenzied Kills Earn Experience; No Skill Tags; Own Skill Points Rule; ↳ Skill Points: Base; ↳ Skill Points: per Intelligence; Skills Capped by S.P.E.C.I.A.L.; ↳ Skill Cap Spares Tagged Skills; ↳ Skill Cap Base; ↳ Skill Cap Most; ↳ Skill Cap per Attribute Point; ↳ Skill Cap per Luck Point; Experience Earned; Experience for Keys; Experience for Passwords; Kill XP by Level; Level Cap; S.P.E.C.I.A.L. Points

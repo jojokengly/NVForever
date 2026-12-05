@@ -361,6 +361,7 @@ pub const SECTIONS: &[Section] = &[
             "terrain-height-blend",
             "terrain-anti-tiling",
             "mesh-terrain-blend",
+            "streaming-pacing",
             "smooth-terrain",
             // The engine's own.
             "distant-objects",

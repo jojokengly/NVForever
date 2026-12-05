@@ -46,6 +46,10 @@ const GROUP_PICTURE: &str = "Display";
 const GROUP_DEVELOPER: &str = "Debug";
 const GROUP_GRAPHICS: &str = "Graphics";
 
+/// [design] Opt in to pacing terrain bakes, lamp shadows and routine sky IBL rebuilds.
+#[derive(Resource)]
+pub(crate) struct StreamingPacing(pub(crate) bool);
+
 /// The settings switches this run's command line gave (`nvf_play::settings::GivenSwitches`):
 /// the `--name` of each argument, without the `--size` a run taking over a load is given
 /// (the window's size then, handoff.rs). They win over the INI in a test run: a timed,
@@ -1863,6 +1867,16 @@ fn register_graphics_rows(app: &mut App, frame_generation: bool) {
     // The ray-traced lighting rows (#3009): read once at the start like Physical lighting, off in
     // every preset, greyed while the device refused their feature in this run (rt_settings.rs).
     crate::rt_settings::add_rows(app, GROUP_GRAPHICS);
+    add_setting(app, Setting {
+        key: "streaming-pacing",
+        group: GROUP_GRAPHICS,
+        label: "Streaming pacing",
+        note: "On: spreads mesh blending and placed-light shadow updates over frames and adds a cooldown to routine procedural sky lighting rebuilds. The scene may take longer to settle.",
+        switches: "",
+        get: |w| w.get_resource::<StreamingPacing>().is_some_and(|p| p.0),
+        set: |w, on| w.insert_resource(StreamingPacing(on)),
+        slider: None,
+    });
     // World decal limit (#3776; decals.rs).
     crate::decals::add_row(app, GROUP_GRAPHICS);
     // #5135: eye adaptation runs under the run's Physical lighting even with the light glow
@@ -4074,6 +4088,25 @@ dlss-model=Preset K
         assert_eq!(nvf_play::settings::flip(app.world_mut(), i), Some(false));
         assert!(!app.world().resource::<Graphics>().authored_reflections);
         assert!(app.world().resource::<Graphics>().authored_materials, "the materials row is its own");
+    }
+
+    #[test]
+    fn streaming_pacing_defaults_off_and_round_trips_without_a_required_parent() {
+        let dir = std::env::temp_dir().join(format!("nvf-streaming-pacing-ini-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("NVForever.ini");
+        let mut app = ini_app(&path, "[Settings]\n", UpscalerChoice::Off, GivenSwitches::default());
+        let i = row(&app, "streaming-pacing");
+        let settings = app.world().resource::<Settings>();
+        assert!(!(settings.list()[i].get)(app.world()));
+        assert_eq!(settings.disabled_status(app.world(), i), None);
+
+        assert_eq!(nvf_play::settings::flip(app.world_mut(), i), Some(true));
+        let ini = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(fnv_install::ini_get(&ini, nvf_play::settings::SECTION, "streaming-pacing").as_deref(), Some("1"));
+        let app = ini_app(&path, &ini, UpscalerChoice::Off, GivenSwitches::default());
+        assert!(app.world().resource::<StreamingPacing>().0);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A settings page with the INI at `path` holding `text`, `apply_stored` run once.

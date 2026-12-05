@@ -1753,6 +1753,17 @@ graphics preset leaves the switch off. Enhanced turns it on.
 - More: docs/design/graphics-enhanced.md §3.14
 - Registered in `engine/nvforever/src/settings.rs`
 
+### `streaming-pacing`: Streaming pacing
+
+- On the page: On: spreads mesh blending and placed-light shadow updates over frames and adds a cooldown to routine procedural sky lighting rebuilds. The scene may take longer to settle.
+- In full: [design, #4933] Off by default, with the existing terrain bake,
+  placed-light shadows and synchronous sky IBL schedules. The switch applies
+  immediately and has no required parent. On limits newly baked terrain blend
+  cells to two per publication, budgets placed-light shadows across frames,
+  and applies a 250 ms cooldown to routine procedural sky IBL rebuilds.
+  Initial creation and abrupt lighting changes bypass the cooldown.
+- Registered in `engine/nvforever/src/settings.rs`
+
 ### `occlusion-culling`: Occlusion culling
 
 - On the page: On: hidden objects are skipped before drawing. Helps when the GPU limits

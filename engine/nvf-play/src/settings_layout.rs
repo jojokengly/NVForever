@@ -494,6 +494,7 @@ mod shared_table_tests {
         ("terrain-anti-tiling", "Graphics"),
         ("terrain-parallax", "Graphics"),
         ("mesh-terrain-blend", "Graphics"),
+        ("streaming-pacing", "Graphics"),
         ("occlusion-culling", "Graphics"),
         ("full-detail", "Graphics"),
         ("distant-objects", "Graphics"),
@@ -818,6 +819,8 @@ mod shared_table_tests {
         assert_eq!(at("authored-materials"), "Graphics > Textures and Terrain", "beside anisotropic filtering, the other texture row (#2981, #5521)");
         assert_eq!(at("authored-reflections"), "Graphics > Advanced", "with the terrain and material rows (#2981 reflections, #5521)");
         assert_eq!(at("mesh-terrain-blend"), "Graphics > Advanced", "beside the terrain rows (#2661, #5521)");
+        assert_eq!(at("streaming-pacing"), "Graphics > Advanced");
+        assert!(needs("streaming-pacing").is_empty(), "streaming pacing has no required parent");
         assert_eq!(at("terrain-parallax"), "Graphics > Textures and Terrain", "after Authored materials, whose height maps it draws (#3322, #5521)");
         assert_eq!(nvf_settings_layout::needs("terrain-parallax").iter().map(|r| r.parent).collect::<Vec<_>>(), ["authored-materials", "terrain-anti-tiling"], "it draws the authored height maps, and never marches under anti-tiling (#5135)");
         assert!(needs("terrain-parallax").iter().any(|r| r.parent == "terrain-anti-tiling" && r.choices == ["Off"]), "greyed while anti-tiling is on");
