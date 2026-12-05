@@ -540,7 +540,7 @@ impl Game<'_> {
             .awareness
             .actors
             .iter()
-            .filter(|(id, a)| a.state.in_combat() && a.targets.contains_key(&FormId::PLAYER_REF) && !self.is_teammate(**id))
+            .filter(|(id, a)| a.state.in_combat() && a.targets.contains_key(&FormId::PLAYER_REF) && self.present(**id) && !self.is_teammate(**id))
             .filter_map(|(id, _)| pos(self, *id).map(|p| (*id, p)))
             .collect();
         if !player_foes.is_empty() {
@@ -565,7 +565,13 @@ impl Game<'_> {
         // 2026-11-07, #1799].
         let mut attacks: HashMap<(FormId, FormId), bool> = HashMap::new();
         for (victim, mut foes) in fights {
-            foes.retain(|&(foe, _)| !self.allies_stay_out(victim, foe));
+            foes.retain(|&(foe, _)| {
+                if victim == FormId::PLAYER_REF {
+                    !self.unprovoked_scripted_fight(foe, victim)
+                } else {
+                    !self.allies_stay_out(victim, foe)
+                }
+            });
             if foes.is_empty() {
                 continue;
             }
