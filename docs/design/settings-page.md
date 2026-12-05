@@ -27,8 +27,9 @@ one is broken. Read §1–§4 for how the page works.
    row there is (`KNOWN`), so a new row fails them until it is placed.
 2. **Tabs**: Gameplay, Display, Audio, Controls, Graphics, NVF Features, Tweaks, Debug.
    Display holds the screen, the frame rate, upscaling, anti-aliasing, frame generation and
-   latency; Graphics holds what the picture shows (shadows, lighting and effects, water,
-   detail and distance). No Graphics row or preset touches a Display row.
+   latency; Graphics holds what the picture shows (the quality preset, shadows, lighting,
+   water, view distance, textures and terrain, world and animation, then Advanced: §2a).
+   No Graphics row or preset touches a Display row.
 3. **NVF Features** holds only what the owner named (`NVF_FEATURES_KEYS`: Advanced Movement,
    Grass Fires, Quick Loot, Light Campfires: owner 2026-11-28, #4885; Poker tables and Pip-Boy glance:
    owner 2026-11-27). A bigger gameplay
@@ -63,7 +64,9 @@ one is broken. Read §1–§4 for how the page works.
    characters (§10).
 8. **Categories** are open by default and stay as the player leaves them (`[UI]
    SettingsCategories`); the Tweaks tab's are closed by default and it shows one group at a
-   time by its Category row.
+   time by its Category row, and the Graphics tab's Advanced heading is closed by default
+   too (`Placement::closed_by_default`, `GRAPHICS_ADVANCED`) [design: #5521]. A closed
+   heading hides its rows only on its tab: the search and the Changed list still list them.
 
 ## 1. The registry stays as it is
 
@@ -203,7 +206,8 @@ after `resolution`: a list, so before the switch `borderless`), #3783's `occlusi
 (Display › Screen, after `borderless`; greyed while Co-op is off), and the Pip-Boy glance's
 `PipBoyGlance` (NVF Features › Gameplay, after `sprint`: the owner's word, 2026-11-27). The
 original puts the HUD and Pip-Boy colours and the crosshair in its Display category
-[observed: #1953], hence Interface there.
+[observed: #1953], hence Interface there. The Graphics placements named in this paragraph are
+those of their time; #5521 reordered the tab (§2a).
 
 The glance's two page controls (Controls, Glance Previous Page and Next Page: STATS, ITEMS, DATA) are the one exception to
 "a new NVForever control ships unbound": they are Q and E, but only inside the glance's input
@@ -234,6 +238,45 @@ the Tweaks tab filled (88fbce1c4) and still catches a row another tab's table fo
 throughout today. The later change gives Tweaks rows a placement `Tweaks › <group> ›
 <heading>` in `SECTIONS` and draws the groups in place of the rail; neither the
 registrations nor `resolve_layout`'s interface change for it.
+
+### 2a. The Graphics tab [design: #5521]
+
+The rows most players change come first; the fine-tuning and experimental rows are under one
+Advanced heading, last on the tab and closed until the player opens it (no lock: a closed
+heading like the Tweaks tab's, kept open or closed in `[UI] SettingsCategories` once the
+player changes it). No row's key, label, note, default or stored value changed.
+
+| Heading | Rows (keys), in order |
+|---|---|
+| Quality | `quality` |
+| Shadows | `sun-shadows`, `shadow-resolution`, `shadow-distance` |
+| Lighting | `ambient-occlusion`, `bloom`, `light-shafts`, `tonemap-preset` |
+| Water | `water-reflections`, `water-mirror`, `water-effects` |
+| View Distance | `distant-lod`, `object-distance`, `actor-distance`, `item-distance`, `tree-distance`, `grass`, `grass-distance` |
+| Textures and Terrain | `anisotropic`, `authored-materials`, `terrain-parallax` |
+| World and Animation | `head-tracking`, `foot-ik`, `sky-clock` |
+| Advanced (closed by default) | `shadow-filter`, `fine-shadows`, `cloud-shadows`, `terrain-shadows`, `light-shadows`, `glow`, `eye-adaptation`, `neon-glow`, `grade`, `physical-pbr`, `subsurface-scattering`, `ssgi`, `volumetric-clouds`, `volumetric-light`, `volumetric-light-strength`, `aerial-perspective`, `night-sky-detail`, `heat-haze`, `desert-haze`, `distant-lights`, `authored-reflections`, `terrain-height-blend`, `terrain-anti-tiling`, `mesh-terrain-blend`, `smooth-terrain`, `distant-objects`, `full-detail`, `occlusion-culling`, `decal-limit` |
+
+The rules a new Graphics row is placed by:
+
+1. A row whose label says "(experimental)" goes under Advanced; a row that loses the mark
+   may move up in the change that removes it.
+2. A row that tunes another row goes under Advanced, the switch it tunes stays above
+   (`shadow-filter` and `fine-shadows` under `sun-shadows`, `eye-adaptation` under `glow`).
+   It still greys with its reason (`NEEDS`, `NEEDS_CHOICE`) across headings.
+3. In each heading, the switch first, then its sliders; the rows with the largest effect on
+   the picture or the frame time ahead of the rest.
+4. Inside Advanced the rows keep their topics' order: shadows, lighting, sky and air,
+   terrain and materials, then the engine's own (distant objects, the full-detail ring,
+   occlusion culling, the decal limit).
+5. A row that is neither experimental nor a tuning row goes under Advanced only where few
+   players change it: today the colour grade, `glow` and `neon-glow`, the terrain blends
+   and smoothing, `authored-reflections` and the engine's own rows. Otherwise it goes
+   under its topic's open heading.
+
+The layout crate's tests check the headings' order, that only Advanced starts closed on the
+tab, and that each of the 53 rows is placed once
+(`crates/nvf-settings-layout/src/lib.rs`, `tests`).
 
 ### Android mobile organization
 

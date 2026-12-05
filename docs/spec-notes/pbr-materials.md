@@ -285,7 +285,7 @@ beyond the field test below):
   `set_legacy_specular_tint`, `apply`, `LegacyLook::scripted_tint`]. Several edits of one
   shape in one mirror update go to one private copy [documented: `nif_mirror.rs`,
   `SceneEdit::Material`].
-- The setting Authored materials (Graphics > Detail and Distance) is read once at the start.
+- The setting Authored materials (Graphics > Textures and Terrain) is read once at the start.
   Off, the material path builds no index, loads no file under `textures\pbr\` and keeps no
   legacy look [documented: `authored.rs` `find`, `engine/nvf-assets/src/nif_spawn.rs`].
 - A set's scalar file is read and its warnings logged once per mount: by the first shape
@@ -624,7 +624,7 @@ shaders) [documented: `engine/nvforever/src/lights/reflection_gate.rs`]; that is
 the cube's direct contribution, not a pixel comparison with the build before the feature,
 which has not been made (water's own screen trace, for one, shows the authored pixels it
 reflects as they are now drawn). The setting Reflections on authored
-materials (`authored-reflections`, Graphics > Detail and Distance after Authored materials,
+materials (`authored-reflections`, Graphics > Advanced since #5521,
 on in both looks [design, owner 2026-11-21, #3237], `--graphics-only no-authored-reflections`) is read once at the start
 (`engine/nvforever/src/main.rs`, `engine/nvf-assets/src/reflection_cube.rs` `set_enabled`);
 it acts only with Authored materials on, and changes no picture without a pack.
@@ -1067,7 +1067,7 @@ and is off by default and in both presets [design].
   greyed while anti-tiling is on, in the game and in the launcher, and no height is read
   from a diffuse's alpha meanwhile (#5135; below).
 - [design] **The switch.** Settings row Terrain parallax (`terrain-parallax`, Graphics ›
-  Detail and Distance), off by default and in both presets until its cost is measured
+  Textures and Terrain), off by default and in both presets until its cost is measured
   (whether a look turns it on is the maintainer's call). In the game its availability follows
   the run's Authored materials state, not that row's saved value: free while the run has
   them (also after the row is turned off for the next start: the height maps stay loaded),

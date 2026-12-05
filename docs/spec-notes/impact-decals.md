@@ -126,7 +126,7 @@ while keeping the count bounded and non-persistent), `decals.rs` enforces:
 
 - **World decals**: stay until more than `DecalConfig::world_limit` non-fading world decals
   are alive (default `MAX_DECALS` = 100, matching `uMaxDecals` = 100 observed in
-  `FalloutPrefs.ini`; configurable via the Graphics › Detail and Distance `decal-limit` list:
+  `FalloutPrefs.ini`; configurable via the Graphics › Advanced `decal-limit` list:
   `100`, `200`, `300`, `500` [design, #3776]). Only once the count exceeds the limit do the
   oldest non-fading world decals start counting down `DECAL_LIFETIME` = 10 s (`fDecalLifetime`)
   and fade out over the last 1 s (`DECAL_FADE` [design]). Lowering the setting mid-game does

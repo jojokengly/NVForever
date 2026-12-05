@@ -4,7 +4,8 @@
 //! steps; nothing here draws or reads input.
 //!
 //! **A tab** lists its categories (`crate::settings_layout`): each a heading the player opens
-//! and closes ([`Folding`]; open by default, the Tweaks tab's closed), its rows while it is
+//! and closes ([`Folding`]; open by default, the Tweaks tab's and the Graphics tab's Advanced
+//! closed: [`Placement::closed_by_default`]), its rows while it is
 //! open, and an empty line after each open category ([`ViewEntry::Gap`]) [design: the owner's
 //! menu overhaul, 2026-11-15]. A heading is a line the keys can choose ([`RowId::Heading`]):
 //! Enter, A or a click open or close it, Left closes and Right opens it. The Tweaks tab
@@ -431,7 +432,8 @@ pub fn parent_of(list: &[Setting], i: usize, vis: &Visibility) -> Option<RowId> 
 }
 
 /// Which categories are open, and the Tweaks tab's group shown [design: the overhaul, owner
-/// 2026-11-15: open by default, the Tweaks tab's closed; each opens and closes on its own and
+/// 2026-11-15: open by default, the Tweaks tab's closed, and the Graphics tab's Advanced since
+/// #5521 ([`Placement::closed_by_default`]); each opens and closes on its own and
 /// stays as the player left it]. Only what differs from the default is kept (`crate::pause`
 /// keeps it in `[UI]` of the INI).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1183,6 +1185,23 @@ mod tests {
         f.group = Some("Combat".into());
         assert_eq!(f.group_of(&["Gameplay", "Combat"]), Some("Combat"));
         assert_eq!(f.group_of(&[]), None);
+    }
+
+    /// [design: #5521] The Graphics tab's Advanced heading starts closed, as a Tweaks
+    /// category does; the tab's other headings start open, and the player's choice is kept.
+    #[test]
+    fn graphics_advanced_starts_closed_and_keeps_the_players_choice() {
+        use crate::settings_layout::{GRAPHICS_ADVANCED, GRAPHICS_TAB};
+        let advanced = Placement { tab: GRAPHICS_TAB, subgroup: None, heading: Some(GRAPHICS_ADVANCED) };
+        let shadows = Placement { tab: GRAPHICS_TAB, subgroup: None, heading: Some("Shadows") };
+        let mut f = Folding::default();
+        assert!(!f.is_open(&advanced) && f.is_open(&shadows), "Advanced closed, the tab's other headings open");
+        assert!(f.put(&advanced, true));
+        assert_eq!(f.to_ini(), "+Graphics > Advanced");
+        let read = Folding { set: Folding::from_ini(&f.to_ini()), ..Folding::default() };
+        assert!(read.is_open(&advanced), "opened, it stays open in the next run");
+        assert!(f.put(&advanced, false));
+        assert!(f.to_ini().is_empty(), "closed again: the default, nothing kept");
     }
 
     #[test]

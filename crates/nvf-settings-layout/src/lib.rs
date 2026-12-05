@@ -35,10 +35,10 @@ impl Placement {
         [Some(self.tab), self.subgroup, self.heading].into_iter().flatten().collect::<Vec<_>>().join(" > ")
     }
 
-    /// A category of the Tweaks tab (closed until the player opens it) [design: owner
-    /// 2026-11-15].
+    /// A category of the Tweaks tab [design: owner 2026-11-15], or the Graphics tab's
+    /// Advanced heading [design: #5521]: closed until the player opens it.
     pub fn closed_by_default(&self) -> bool {
-        self.tab == TWEAKS_TAB
+        self.tab == TWEAKS_TAB || (self.tab == GRAPHICS_TAB && self.heading == Some(GRAPHICS_ADVANCED))
     }
 }
 
@@ -55,6 +55,11 @@ pub const TAB_ORDER: [&str; 8] = ["Gameplay", "Display", "Audio", "Controls", "G
 pub const CONTROLS_TAB: &str = "Controls";
 /// The tab #1892's tweaks register under.
 pub const TWEAKS_TAB: &str = "Tweaks";
+/// The tab of the renderer's rows.
+pub const GRAPHICS_TAB: &str = "Graphics";
+/// The Graphics tab's last heading: the fine-tuning and experimental rows, closed until the
+/// player opens it ([`Placement::closed_by_default`]) [design: #5521].
+pub const GRAPHICS_ADVANCED: &str = "Advanced";
 /// NVForever's own features the owner names [design: owner 2026-11-15].
 pub const NVF_FEATURES_TAB: &str = "NVF Features";
 /// A Controls row in the table: `controls:` and its name (`crate::settings_view::ControlRow`).
@@ -300,15 +305,62 @@ pub const SECTIONS: &[Section] = &[
             "controls:bind:Screenshot",
         ],
     ),
-    // The Look preset (#5806) first: which look, then the Quality preset over the distances.
-    section("Graphics", Some("Quality"), &["look", "quality"]),
+    // The Graphics tab [design: #5521]: the rows most players change first, each heading's
+    // switch before its sliders. Under Advanced, last and closed until the player opens it:
+    // the fine-tuning rows (a row that tunes another), every row labelled "(experimental)",
+    // and the rows the issue's table puts there as seldom changed (the colour grade and
+    // glow, the terrain blends, the engine's own), in their topics' order (shadows,
+    // lighting, sky and air, terrain and materials, the engine's own).
+    section(GRAPHICS_TAB, Some("Quality"), &["look", "quality"]),
     // Shadow resolution sizes the flashlight's maps too, so it needs no Sun shadows (no NEEDS
     // line) (#2843).
-    section("Graphics", Some("Shadows"), &["sun-shadows", "shadow-filter", "shadow-resolution", "shadow-distance", "fine-shadows", "cloud-shadows", "terrain-shadows", "screen-space-shadows", "light-shadows"]),
-    section("Graphics", Some("Lighting and Effects"), &["ambient-occlusion", "volumetric-clouds", "light-shafts", "heat-haze", "desert-haze", "volumetric-light", "volumetric-light-strength", "aerial-perspective", "night-sky-detail", "physical-pbr", "subsurface-scattering", "ssgi", "tonemap-preset", "bloom", "grade", "glow", "eye-adaptation", "neon-glow"]),
-    section("Graphics", Some("Water"), &["water-reflections", "water-mirror", "water-effects"]),
-    section("Graphics", Some("Detail and Distance"), &["distant-lod", "full-detail", "distant-objects", "grass", "anisotropic", "authored-materials", "authored-reflections", "terrain-height-blend", "terrain-anti-tiling", "terrain-parallax", "mesh-terrain-blend", "occlusion-culling", "smooth-terrain", "decal-limit", "object-distance", "actor-distance", "item-distance", "grass-distance", "tree-distance", "distant-lights"]),
-    section("Graphics", Some("World and Animation"), &["head-tracking", "foot-ik", "sky-clock"]),
+    section(GRAPHICS_TAB, Some("Shadows"), &["sun-shadows", "shadow-resolution", "shadow-distance"]),
+    section(GRAPHICS_TAB, Some("Lighting"), &["ambient-occlusion", "bloom", "light-shafts", "tonemap-preset"]),
+    section(GRAPHICS_TAB, Some("Water"), &["water-reflections", "water-mirror", "water-effects"]),
+    section(GRAPHICS_TAB, Some("View Distance"), &["distant-lod", "object-distance", "actor-distance", "item-distance", "tree-distance", "grass", "grass-distance"]),
+    section(GRAPHICS_TAB, Some("Textures and Terrain"), &["anisotropic", "authored-materials", "terrain-parallax"]),
+    section(GRAPHICS_TAB, Some("World and Animation"), &["head-tracking", "foot-ik", "sky-clock"]),
+    section(
+        GRAPHICS_TAB,
+        Some(GRAPHICS_ADVANCED),
+        &[
+            // Shadows: the filter and the fine cascade tune Sun shadows (#5521 rule 2).
+            "shadow-filter",
+            "fine-shadows",
+            "cloud-shadows",
+            "terrain-shadows",
+            "screen-space-shadows",
+            "light-shadows",
+            // Lighting: Eye adaptation tunes Glow.
+            "glow",
+            "eye-adaptation",
+            "neon-glow",
+            "grade",
+            "physical-pbr",
+            "subsurface-scattering",
+            "ssgi",
+            // Sky and air.
+            "volumetric-clouds",
+            "volumetric-light",
+            "volumetric-light-strength",
+            "aerial-perspective",
+            "night-sky-detail",
+            "heat-haze",
+            "desert-haze",
+            "distant-lights",
+            // Terrain and materials.
+            "authored-reflections",
+            "terrain-height-blend",
+            "terrain-anti-tiling",
+            "mesh-terrain-blend",
+            "smooth-terrain",
+            // The engine's own.
+            "distant-objects",
+            "full-detail",
+            "occlusion-culling",
+            "decal-limit",
+        ],
+    ),
     // The owner's own layout of the movement work (tech/movement-inertia, 2026-11-15).
     section(NVF_FEATURES_TAB, Some("Advanced Movement"), &["advanced-movement", "movement-weight"]),
     // Sprint after Advanced Recoil (#3000).
@@ -1349,4 +1401,54 @@ pub fn check(sections: &[Section]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn graphics() -> Vec<&'static Section> {
+        SECTIONS.iter().filter(|s| s.placement.tab == GRAPHICS_TAB).collect()
+    }
+
+    /// [design: #5521] The Graphics tab's headings in the page's order, Advanced last.
+    #[test]
+    fn the_graphics_headings_in_order() {
+        let headings: Vec<&str> = graphics().iter().map(|s| s.placement.heading.unwrap()).collect();
+        assert_eq!(headings, ["Quality", "Shadows", "Lighting", "Water", "View Distance", "Textures and Terrain", "World and Animation", GRAPHICS_ADVANCED]);
+        // The rows most players change first: the distances right under View Distance.
+        let at = |h: &str| graphics().into_iter().find(|s| s.placement.heading == Some(h)).unwrap().keys;
+        assert_eq!(at("Shadows"), ["sun-shadows", "shadow-resolution", "shadow-distance"]);
+        assert_eq!(at("View Distance"), ["distant-lod", "object-distance", "actor-distance", "item-distance", "tree-distance", "grass", "grass-distance"]);
+        assert_eq!(at(GRAPHICS_ADVANCED).len(), 29, "the fine-tuning and experimental rows");
+    }
+
+    /// [design: #5521] Only the Advanced heading of the Graphics tab starts closed there; the
+    /// Tweaks tab's headings still do, every other tab's start open.
+    #[test]
+    fn graphics_advanced_starts_closed_the_others_open() {
+        for s in SECTIONS {
+            let p = s.placement;
+            let closed = p.tab == TWEAKS_TAB || (p.tab == GRAPHICS_TAB && p.heading == Some(GRAPHICS_ADVANCED));
+            assert_eq!(p.closed_by_default(), closed, "{}", p.path());
+        }
+        assert!(Placement { tab: GRAPHICS_TAB, subgroup: None, heading: Some(GRAPHICS_ADVANCED) }.closed_by_default());
+        assert!(!Placement { tab: "Gameplay", subgroup: None, heading: Some(GRAPHICS_ADVANCED) }.closed_by_default(), "an Advanced heading elsewhere is not the Graphics tab's");
+    }
+
+    /// [design: #5521] Every Graphics row placed once, 53 in all, as before the reorder.
+    #[test]
+    fn every_graphics_row_placed_once() {
+        check(SECTIONS).unwrap();
+        let mut keys: Vec<&str> = graphics().iter().flat_map(|s| s.keys.iter().copied()).collect();
+        assert_eq!(keys.len(), 53);
+        keys.sort_unstable();
+        keys.dedup();
+        assert_eq!(keys.len(), 53, "no row twice");
+        // A row that tunes another, and the experimental ones, are under Advanced.
+        let advanced = graphics().into_iter().find(|s| s.placement.heading == Some(GRAPHICS_ADVANCED)).unwrap().keys;
+        for k in ["shadow-filter", "fine-shadows", "eye-adaptation", "volumetric-clouds", "volumetric-light", "volumetric-light-strength"] {
+            assert!(advanced.contains(&k), "{k} under Advanced");
+        }
+    }
 }

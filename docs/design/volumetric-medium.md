@@ -673,8 +673,8 @@ passes), `medium_air_compose.rs` with `medium_air_compose.wesl` (the composite),
 edits in `graphics.rs`, `terrain_shadows.rs` and `sun_visibility.rs` (below). It works with the
 Volumetric clouds row on or off.
 
-**How it is switched.** By the row "Volumetric light (experimental)" (Graphics > Lighting and
-Effects, after Volumetric clouds; `volumetric-light`, also `--graphics-only volumetric-light`)
+**How it is switched.** By the row "Volumetric light (experimental)" (Graphics > Advanced,
+after Volumetric clouds; `volumetric-light`, also `--graphics-only volumetric-light`)
 with its slider "Volumetric light strength" (`volumetric-light-strength`, 0 to 200 % in steps of
 10, 100 % by default, greyed while the row is off), or by the developer aid
 `NVF_PLAY_DEBUG_MEDIUM_LIGHT=<strength>` (not in release builds, "Debug aids" above), read once at the start (a

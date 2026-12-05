@@ -181,7 +181,7 @@ map's last 4 texels and is 1 outside it and over texels with no terrain. With a 
 published Vsolid = min(C, T) (§2): object shadows keep the cascades' cut-off line, past the
 cascades T alone shades (terrain-shadows.md, "Only terrain-scale shadows; the darker of the
 two"), and with Sun shadows off T acts alone. The switch is the
-row Terrain shadows (experimental) (`terrain-shadows`, Graphics › Shadows, after Cloud
+row Terrain shadows (experimental) (`terrain-shadows`, Graphics › Advanced, after Cloud
 shadows; off by default and in every preset; Continue waits for its pipelines), or
 `NVF_PLAY_DEBUG_TERRAIN_SHADOWS=1`, which wins; `graphics.rs` key `terrain-shadows`. The
 formulas, their reasons, what is unmeasured and what is open for tuning:
@@ -202,7 +202,7 @@ pipeline; the cost, on and off.
 
 ## 7. The switch (stage C2)
 
-- Settings row `cloud-shadows`, "Cloud shadows (experimental)", under Graphics › Shadows
+- Settings row `cloud-shadows`, "Cloud shadows (experimental)", under Graphics › Advanced
   after Longer sun shadows (`crates/nvf-settings-layout/src/lib.rs`; registered in
   `engine/nvforever/src/settings.rs`, docs/settings-reference.md). Off by default. It is
   among the rows Continue waits for (`register_pipeline_waits`): switching it rebuilds the

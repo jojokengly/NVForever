@@ -806,16 +806,16 @@ mod shared_table_tests {
         assert_eq!(at("light-campfires"), "NVF Features > World Interaction", "the owner's word, 2026-11-28 (#4885)");
         assert_eq!(at("quick-loot"), "NVF Features > Quick Loot");
         assert_eq!(at("button-style"), "Controls > Input");
-        assert_eq!(at("terrain-anti-tiling"), "Graphics > Detail and Distance", "beside terrain height blending (#2551)");
-        assert_eq!(at("authored-materials"), "Graphics > Detail and Distance", "beside anisotropic filtering, the other texture row (#2981)");
-        assert_eq!(at("authored-reflections"), "Graphics > Detail and Distance", "right after Authored materials (#2981 reflections)");
-        assert_eq!(at("mesh-terrain-blend"), "Graphics > Detail and Distance", "beside the terrain rows (#2661)");
-        assert_eq!(at("terrain-parallax"), "Graphics > Detail and Distance", "after terrain anti-tiling (#3322)");
+        assert_eq!(at("terrain-anti-tiling"), "Graphics > Advanced", "beside terrain height blending (#2551), under Advanced (#5521)");
+        assert_eq!(at("authored-materials"), "Graphics > Textures and Terrain", "beside anisotropic filtering, the other texture row (#2981, #5521)");
+        assert_eq!(at("authored-reflections"), "Graphics > Advanced", "with the terrain and material rows (#2981 reflections, #5521)");
+        assert_eq!(at("mesh-terrain-blend"), "Graphics > Advanced", "beside the terrain rows (#2661, #5521)");
+        assert_eq!(at("terrain-parallax"), "Graphics > Textures and Terrain", "after Authored materials, whose height maps it draws (#3322, #5521)");
         assert_eq!(nvf_settings_layout::needs("terrain-parallax").iter().map(|r| r.parent).collect::<Vec<_>>(), ["authored-materials", "terrain-anti-tiling"], "it draws the authored height maps, and never marches under anti-tiling (#5135)");
         assert!(needs("terrain-parallax").iter().any(|r| r.parent == "terrain-anti-tiling" && r.choices == ["Off"]), "greyed while anti-tiling is on");
-        assert_eq!(at("cloud-shadows"), "Graphics > Shadows", "after Longer sun shadows (#2670)");
-        assert_eq!(at("terrain-shadows"), "Graphics > Shadows", "after Cloud shadows (#2671)");
-        assert_eq!(at("light-shadows"), "Graphics > Shadows", "after Terrain shadows (light_shadows.rs)");
+        assert_eq!(at("cloud-shadows"), "Graphics > Advanced", "after Longer sun shadows (#2670, #5521)");
+        assert_eq!(at("terrain-shadows"), "Graphics > Advanced", "after Cloud shadows (#2671)");
+        assert_eq!(at("light-shadows"), "Graphics > Advanced", "after Terrain shadows (light_shadows.rs)");
         assert_eq!(at("sound-cover"), "Gameplay > Game", "#2688");
         assert_eq!(at("poker-tables"), "NVF Features > Gameplay");
         assert_eq!(at("caravan-tips"), "Display > Interface");
@@ -824,8 +824,8 @@ mod shared_table_tests {
         assert_eq!(at("npc-weapon-mods"), "Gameplay > Game", "#3876");
         assert_eq!(at("quantity-select-short-keys"), "Gameplay > Menus", "#3799");
         assert_eq!(at("sneak-bounding-box"), "Gameplay > Game", "#3845");
-        assert_eq!(at("volumetric-light"), "Graphics > Lighting and Effects", "with the other experimental effects (#3032)");
-        assert_eq!(at("volumetric-light-strength"), "Graphics > Lighting and Effects", "right after its switch");
+        assert_eq!(at("volumetric-light"), "Graphics > Advanced", "with the other experimental rows (#3032, #5521)");
+        assert_eq!(at("volumetric-light-strength"), "Graphics > Advanced", "right after its switch");
         // The strength is greyed while its switch is off; the volumetric rows run under
         // Physical lighting too (graphics-enhanced.md §3.25).
         assert_eq!(needs("volumetric-light-strength"), vec![Rule { parent: "volumetric-light", choices: &[], why: "Needs Volumetric Light." }]);
@@ -1190,7 +1190,7 @@ mod android_profile_tests {
         assert_eq!(at("light-campfires"), "NVF Features > World Interaction", "the owner's word, 2026-11-28 (#4885)");
         assert_eq!(at("quick-loot"), "NVF Features > Quick Loot");
         assert_eq!(at("button-style"), "Controls > Input");
-        assert_eq!(at("terrain-anti-tiling"), "Graphics > Detail and Distance", "beside terrain height blending (#2551)");
+        assert_eq!(at("terrain-anti-tiling"), "Graphics > Advanced", "beside terrain height blending (#2551), under Advanced (#5521)");
         assert_eq!(at("sound-cover"), "Gameplay > Game", "#2688");
         assert_eq!(l.control_placement("bind:Jump").unwrap().path(), "Controls > Movement");
         // The registry itself is left as it was: its order and each row's group.

@@ -60,7 +60,7 @@ highlights = 0.2
 - A file that does not parse is left out of the list, with a log line naming it and why.
 - `Default` is built in, never a file; a file named Default is left out.
 
-The active preset is the settings row `tonemap-preset` (Graphics › Lighting and Effects),
+The active preset is the settings row `tonemap-preset` (Graphics › Lighting),
 kept in `NVForever.ini` by its name, so the look comes back after a restart. A name no
 longer on disk falls back to Default.
 
