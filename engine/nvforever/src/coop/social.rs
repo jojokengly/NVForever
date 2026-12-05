@@ -23,7 +23,7 @@ use nvf_play::coop_social::duel::DELAY_MS;
 use nvf_play::coop_social::trade::{cost, PRICE_MAX};
 use nvf_play::coop_social::wire::Msg;
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use nvf_play::coop_tables::{game, Tables, R};
@@ -40,7 +40,7 @@ fn a_player(id: u32) -> bool {
 /// guard's rule ([`Social`]) and [`pump`] (the host's own invitations) [design: a guest
 /// cannot speak for a duel or a trade it is not in].
 #[derive(Clone, Default)]
-pub(super) struct Open(Arc<Mutex<OpenInner>>, Arc<AtomicBool>);
+pub(super) struct Open(Arc<Mutex<OpenInner>>, Arc<AtomicBool>, Arc<AtomicU32>);
 
 #[derive(Default)]
 struct OpenInner {
@@ -55,7 +55,7 @@ const OPEN_PER_INVITER: usize = 2;
 const INVITE_GAP: Duration = Duration::from_secs(1);
 
 impl Open {
-    /// The host's "Extra Co-op Games" row (`nvf_play::extra_games`), told each frame by
+    /// The host's "Extra co-op games" row (`nvf_play::extra_games`), told each frame by
     /// [`pump`]: off, the host takes no Caravan invitation or message from a guest.
     pub(super) fn set_extra(&self, on: bool) {
         self.1.store(on, Ordering::Relaxed);
@@ -63,6 +63,24 @@ impl Open {
 
     fn extra(&self) -> bool {
         self.1.load(Ordering::Relaxed)
+    }
+
+    /// The host's "Extra co-op games" row as [`pump`] last told it (for the other games'
+    /// rules, `arm.rs`).
+    pub(super) fn extra_on(&self) -> bool {
+        self.extra()
+    }
+
+    /// The key arm wrestling matches go under in the host's game (the saloon's cell, found
+    /// by editor ID: `nvf_play::armwrestle_coop::ArmBodies::table`), told each frame by
+    /// [`pump`]; `None` while the host is not at the table. A guest's message for any other
+    /// table is dropped (`arm.rs`).
+    pub(super) fn set_arm_table(&self, key: Option<u32>) {
+        self.2.store(key.unwrap_or(0), Ordering::Relaxed);
+    }
+
+    pub(super) fn arm_table(&self) -> Option<u32> {
+        Some(self.2.load(Ordering::Relaxed)).filter(|k| *k != 0)
     }
 
     fn lock(&self) -> MutexGuard<'_, OpenInner> {
@@ -126,7 +144,7 @@ impl GameRule for Social {
         }
         let to = table as u8;
         let nonce = m.nonce();
-        // Play Caravan is a game NVForever adds: with the Extra Co-op Games off nobody may
+        // Play Caravan is a game NVForever adds: with the Extra co-op games off nobody may
         // start one on this host's party; a game already begun is carried on, and its messages
         // still pass, whatever the row says now [design].
         let caravan = matches!(m, Msg::Invite { kind: nvf_play::coop_social::wire::Kind::Caravan, .. });
@@ -271,7 +289,7 @@ pub(super) fn host_rules(open: Open) -> Actions {
     let mut a = Actions::default();
     // [design: a wheel's exchange is a few messages a second; a trade's stock pages come
     // in a burst.]
-    a.register(game::SOCIAL, Rate { burst: 24.0, per_sec: 12.0 }, Box::new(Social(open)));
+    a.register(game::SOCIAL, Rate { burst: 24.0, per_sec: 12.0 }, Box::new(Social(open.clone())));
     // [design: a ping a second is plenty; a few at once to place one and clear it.]
     a.register(game::PING, Rate { burst: 4.0, per_sec: 1.0 }, Box::new(Ping));
     // [design: told on a change and again every few seconds.]
@@ -285,13 +303,20 @@ pub(super) fn host_rules(open: Open) -> Actions {
     a.register(game::AUDIO, Rate { burst: 8.0, per_sec: 2.0 }, Box::new(Audio));
     // The co-op matches' asks (`super::matches`).
     super::matches::register(&mut a);
+    // [design: a drinking contest's steering goes 12 times a second; answers, a leave and the rest are a
+    // few a minute.]
+    a.register(game::DRINK, Rate { burst: 30.0, per_sec: 20.0 }, Box::new(super::drink::Drink::new(open.clone())));
+    // [design: the count of taps goes every 0.08 s while tapping and again every few seconds; a
+    // seat, a leave and a call for the opponent are a few a minute.]
+    a.register(game::ARMWRESTLE, Rate { burst: 20.0, per_sec: 14.0 }, Box::new(super::arm::ArmWrestle::new(open)));
     a
 }
 
 /// The actions out and in (module notes), and the session [`Tables`] shows.
-pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard: Local<Vec<u8>>) {
+pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard: Local<Vec<u8>>, arm: Option<Res<nvf_play::armwrestle_coop::ArmBodies>>) {
     let coop = &mut *coop;
     coop.social_open.set_extra(coop.extra_games);
+    coop.social_open.set_arm_table(arm.and_then(|a| a.table));
     let inbox = std::mem::take(&mut coop.actions_in);
     let Some(link) = coop.link.as_ref() else {
         if tables.on {

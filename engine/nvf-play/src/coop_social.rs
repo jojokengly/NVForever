@@ -711,7 +711,7 @@ fn target(
         social.say(tr("Finish what you are doing first"), now);
         return;
     }
-    // Play Caravan is NVForever's own addition: on the wheel only while the Extra Co-op Games
+    // Play Caravan is NVForever's own addition: on the wheel only while the Extra co-op games
     // are on (the host's choice counts for the party).
     let extra_games = crate::extra_games::enabled(extra.as_deref());
     let mut w = Wheel::new(m.id, m.name.clone(), extra_games);
@@ -791,7 +791,7 @@ fn talk(real: Res<Time<Real>>, mut tables: ResMut<Tables>, mut social: ResMut<So
         let nonce = m.nonce();
         match m {
             Msg::Invite { kind, nonce } => {
-                // A game NVForever adds is not on this game while the Extra Co-op Games are off:
+                // A game NVForever adds is not on this game while the Extra co-op games are off:
                 // the invitation is declined without a prompt, as when busy.
                 let off = kind == Kind::Caravan && !crate::extra_games::enabled(extra.as_deref());
                 let busy = s.busy() || off;
@@ -801,7 +801,7 @@ fn talk(real: Res<Time<Real>>, mut tables: ResMut<Tables>, mut social: ResMut<So
                 } else if s.invites.asked.len() > shown_before {
                     info!("co-op social: player {} asks: {}", from + 1, invite::invite_line(&name_of(&mates, from), kind));
                 } else if busy {
-                    info!("co-op social: player {}'s invitation declined: {}", from + 1, if off { "the Extra Co-op Games are off" } else { "this player is busy" });
+                    info!("co-op social: player {}'s invitation declined: {}", from + 1, if off { "the Extra co-op games are off" } else { "this player is busy" });
                 }
             }
             Msg::Answer { nonce, yes } => match s.invites.answered(from, nonce, yes) {

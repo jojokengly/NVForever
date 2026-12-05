@@ -13,6 +13,11 @@
 
 pub mod after_combat;
 pub mod mem_status;
+pub mod armwrestle;
+pub mod armwrestle_coop;
+pub mod drink_coop;
+pub mod drink_contest;
+pub mod drink_world;
 pub mod game_files;
 pub mod activate;
 pub mod visual_root_cache;
@@ -583,6 +588,11 @@ impl Plugin for PlayPlugin {
             .add_plugins(save::SavePlugin)
             .add_plugins(main_menu::MainMenuPlugin)
             .add_plugins(lobby::LobbyPlugin)
+            // Arm wrestling at the saloon's table (an Extra co-op game, `extra_games`).
+            .add_plugins((armwrestle::ArmWrestlePlugin, armwrestle_coop::ArmCoopPlugin))
+            // The drinking contest at the saloon's bar (an Extra co-op game): the game, its stake page and
+            // co-op, and its bottle in the world.
+            .add_plugins((drink_contest::DrinkContestPlugin, drink_coop::DrinkCoopPlugin, drink_world::DrinkWorldPlugin))
             // Co-op's social layer: the interaction wheel, one conversation per NPC, name
             // tags and pings, emotes (nothing runs outside a session but the emote wheel).
             .add_plugins((coop_social::CoopSocialPlugin, coop_audio::CoopAudioPlugin, coop_talk::CoopTalkPlugin, extra_games::ExtraGamesPlugin, world_marks::WorldMarksPlugin, emotes::EmotesPlugin, safe_zone::SafeZonePlugin))

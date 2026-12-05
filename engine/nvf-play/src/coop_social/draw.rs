@@ -27,7 +27,7 @@ pub fn build(app: &mut App) {
 #[derive(Debug, Clone, PartialEq)]
 struct Shown {
     picked: usize,
-    /// The slices on the wheel (fewer while the Extra Co-op Games are off).
+    /// The slices on the wheel (fewer while the Extra co-op games are off).
     n: usize,
     name: String,
     refusals: [Option<String>; SLICES],

@@ -9,7 +9,7 @@ use bevy::math::Vec2;
 
 /// The most slices: every game on the wheel.
 pub const SLICES: usize = Kind::ALL.len();
-/// The slices while the Extra Co-op Games are off: only the games the original has (Duel
+/// The slices while the Extra co-op games are off: only the games the original has (Duel
 /// and Trade); Play Caravan is NVForever's own addition (`crate::extra_games`).
 pub const PLAIN_SLICES: usize = SLICES - 1;
 /// Each slice's span with `n` slices, degrees.
@@ -43,7 +43,7 @@ pub struct Wheel {
     pub name: String,
     pub picked: usize,
     /// How many slices are on the wheel: all of them, or [`PLAIN_SLICES`] while the Extra
-    /// Co-op Games are off (the last slice is not there at all).
+    /// co-op games are off (the last slice is not there at all).
     pub n: usize,
     pointer: Vec2,
     /// Why each slice cannot be chosen, if it cannot.
