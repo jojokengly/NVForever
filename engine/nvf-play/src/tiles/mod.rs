@@ -198,6 +198,7 @@ impl MenuFiles<'_, '_> {
         }
         let report = ui_loading::sync(game, self.paused.as_ref().is_some_and(|p| p.0), self.main_menu_open());
         write_has_controller(&mut game.ui_tree, !self.pads.is_empty());
+        modern_minimap::mark_window(&mut game.ui_tree);
         for line in report.changes {
             info!("ui: {line}");
         }

@@ -391,6 +391,7 @@ docs/handoff/ui-tile-tree-tasks.md]: `x` `y` `width` `height` `depth` `alpha` `v
   (`fnv_ui::input::mark_clip_windows`, the private trait `_NVFClipWindow`): today the
   tutorial menu alone, while drawn from tiles. Off, every menu lays out and takes the
   pointer as before. Reading it everywhere is a follow-up, with the other menus' checks.
+  Modern Minimap's HUD window reads it too, cropping only its `clips` tiles (§11, T211).
 - [design] `menu` and `hotrect` contribute layout to children but emit no drawing item;
   hotrect input is T8 (§3.2). `rect`, `image`, `text`, `nif`, `radial` and `window` retain
   distinct kinds; producing a layout item does not implement model or radial drawing.
@@ -956,10 +957,14 @@ XML or displayed warning text is included here.
 tile, read the number of direct child tiles. Includes, injected tiles and
 instantiated templates contribute their actual children; template definitions,
 traits and grandchildren do not. Existing explicit XML or code traits take
-precedence, including zero. Keep `Tile::get` and trait-presence APIs unchanged:
-the pause-menu column uses an absent explicit `childcount` as its initialization
-sentinel. This fallback does not add a trait or implement structural
-`GetUIFloat` queries.
+precedence, including zero. Keep `Tile::get` and `Ui::get_float` absence
+semantics unchanged: the pause-menu column uses an absent explicit `childcount`
+as its initialization sentinel. Script `GetUIFloat` / `GetUIFloatAlt` /
+`GetUIFloatInherited` queries (`fnv_game::ui_functions`) also fall back to the
+direct child count on unique live tiles in open or always-available menus
+(`HUDMainMenu`) when no explicit `childcount` trait is present (T211: Modern
+Minimap's icon loops query `GetUIFloatAlt "...\childcount"` on template-populated
+containers), without inventing a trait and while keeping closed menus at `-999`.
 
 [design] A per-tile value-generation stamp records actual child insertion and
 removal. Expression reads depend on that stamp as well as the existing tree
@@ -1590,6 +1595,38 @@ still apply in hosts without model projection. [design] A host that binds Projec
 textures admits the override so the wrist renderer samples the map at the viewport
 specified by the script. The loader tests use synthetic XML and trait values.
 No mod DLL or source code was consulted.
+
+[design] (T211) While that override is withheld, the Script Runner also leaves Realtime
+Pip-Boy Map's `ln_RealtimePipBoyMap.txt` unrun (any case of the name, at every new game
+and load), logging it as skipped (`fnv_game::ui_loading::realtime_pip_boy_map_withheld`).
+[documented: the installed `ln_RealtimePipBoyMap.txt`] The file is written for the
+override: on every load it sets `HUDMainMenu\ModernMinimap\_ToggleUpdate` to 0 (line 8)
+and later `_BackgroundPad` to 192, `_TileScale` to 1.5 and `Background\alpha` to 153
+(lines 116-118); [documented: Modern Minimap's `main.xml`] `_ToggleUpdate` gates both map
+pictures' `visible`, and `Background` draws `_width + 2 x _BackgroundPad` from
+`-_BackgroundPad`. Left to run against the HUD window, it hid the map and grew its
+background into a large dark box (the owner's 3440 x 1369 screenshot, 2026-12-05).
+Modern Minimap's own files and every other file run as before; with the override admitted
+the file runs as before. HoloMinimap's `gr_holominimap.txt` acts only while Realtime's
+`*PipMap_Anim` reads 1, which only Realtime's files write [documented: both files].
+
+[design] (T211) The window's `clipwindow` 1 is read, as a window that crops only the tiles
+below it with a true `clips` to its own box (`fnv_ui::input::CLIP_WINDOW_BY_CLIPS`, marked
+by `nvf_play::tiles::modern_minimap::mark_window` once a tree): [documented: `main.xml`]
+the local picture is twice the window's width and the world picture fourteen times, both
+turned and both `clips` 1, as are the compass lines, scan and icons; the padded background,
+frame lines and labels have no `clips`. [hypothesis] That `clipwindow` crops only the
+`clips` tiles below it is the reading §3.1.1 records for the trait menu. Unmarked, nothing
+cropped the pictures and they covered the screen (the owner's 3440 x 1369 screenshot,
+2026-12-05). The window's live `clipwindow` still decides, so Realtime's override (0)
+turns it off. Every other HUD tile lays out as before.
+
+[design] (T211) `modern_minimap::request` suppresses local 3D minimap camera renders while
+`_MapMode` is 0 (world-map mode, where `MapRender` is hidden and the mod's render callback
+returns before writing `_PlrX`/`_PlrY`/`_PlrZ`) or `_ToggleUpdate` is 0. In local mode,
+`nvforever::minimap_render` waits for the script's first pose write when `_PlrX`/`_PlrY`/`_PlrZ`
+are still at the XML's `(0, 0, 0)` defaults while the live player stands elsewhere (`> 1`
+unit from the origin), still allowing renders when the player genuinely stands at `(0, 0, 0)`.
 
 [hypothesis] The plugin's camera is orthographic with north up. This has not been observed
 in the original game. Open: the plugin's exact look (classic mode's shading, interiors

@@ -129,6 +129,34 @@ pub const CLIP_WINDOW_ON: &str = "_NVFClipWindow";
 /// below it, which the other menus' lists rely on, so a menu marks the exception.
 pub const OUTSIDE_CLIP: &str = "_NVFOutsideClip";
 
+/// The private trait of a window whose true `clipwindow` crops only the tiles below it
+/// with a true `clips` (and all below those), to the window's own box; tiles without
+/// `clips` stand outside it [design: an engine-written mark, in no game file, written by a
+/// mod's adapter (`nvf-play`'s `tiles::modern_minimap`), so nothing else changes].
+/// [hypothesis] The rule [`OUTSIDE_CLIP`] marks by hand for the trait menu: Modern Minimap's
+/// window (`clipwindow` 1) gives `clips` 1 to its map pictures, compass lines, scan and
+/// icons, which must stop at its edge, and none to its padded background, frame lines and
+/// labels, which stand on or past it [documented: Modern Minimap - ESPless,
+/// `menus\prefabs\stentorious\modernminimap\main.xml`; no DLL or plugin source consulted].
+/// The window's live `clipwindow` is still read, so a file turning it off turns this off.
+pub const CLIP_WINDOW_BY_CLIPS: &str = "_NVFClipWindowByClips";
+
+/// Whether a tile is a window of the [`CLIP_WINDOW_BY_CLIPS`] kind now.
+pub fn clips_window_by_clips(tile: &Tile) -> bool {
+    let on = |name: &str| tile.get(name).is_some_and(Value::truthy);
+    on("clipwindow") && on(CLIP_WINDOW_BY_CLIPS)
+}
+
+/// The crop a tile takes from a [`CLIP_WINDOW_BY_CLIPS`] window above it (`window`, that
+/// window's box within the crops above it), joined to the crop it inherits (`clip`): only a
+/// tile with a true `clips` takes it.
+pub fn window_clip<A: Copy>(tile: &Tile, clip: Option<A>, window: Option<A>, intersect: impl Fn(A, A) -> A) -> Option<A> {
+    match window {
+        Some(w) if tile.get("clips").is_some_and(Value::truthy) => Some(clip.map_or(w, |c| intersect(c, w))),
+        _ => clip,
+    }
+}
+
 /// Whether a tile crops its children to its own box, in the drawing (`nvf_play::tiles::layout`)
 /// and under the pointer ([`hit`]) alike: a true `clips` [hypothesis: menu-xml.md §3.1.1], or
 /// a true `clipwindow` in a menu whose model turned it on ([`mark_clip_windows`]).
@@ -219,6 +247,8 @@ struct Place {
     clip: Option<Area>,
     /// The crop without the parent's own window, for a tile marked [`OUTSIDE_CLIP`].
     clip_above: Option<Area>,
+    /// The box of the nearest [`CLIP_WINDOW_BY_CLIPS`] window above, for a tile with `clips`.
+    window: Option<Area>,
     /// A target hotrect above makes this a target [documented: Hotrect, "Hotrect with
     /// Target set to 1 will enforce it to its childs even if child Target is set 0";
     /// hypothesis: to all below it, not only its children].
@@ -256,8 +286,9 @@ fn place(ui: &Ui, t: TileId, parent: Place, measure: &Measure<'_>) -> Place {
     Place {
         area,
         depth: parent.depth + num(ui, t, "depth", 0.0),
-        clip: if flag(ui, t, OUTSIDE_CLIP) { parent.clip_above } else { parent.clip },
+        clip: window_clip(tile, if flag(ui, t, OUTSIDE_CLIP) { parent.clip_above } else { parent.clip }, parent.window, Area::intersect),
         clip_above: parent.clip_above,
+        window: parent.window,
         forced: parent.forced,
     }
 }
@@ -323,7 +354,7 @@ fn hit_candidates_in(ui: &Ui, menu: TileId, measure: &Measure<'_>, by_locus: boo
     if !ui.is_live(menu) || !shown(ui, menu) {
         return out;
     }
-    let root = Place { area: Area::default(), depth: 0.0, clip: None, clip_above: None, forced: false };
+    let root = Place { area: Area::default(), depth: 0.0, clip: None, clip_above: None, window: None, forced: false };
     let mut order = 0;
     let mut stack = vec![(menu, root)];
     let mut child_depths: Vec<(TileId, f64)> = Vec::new();
@@ -342,6 +373,9 @@ fn hit_candidates_in(ui: &Ui, menu: TileId, measure: &Measure<'_>, by_locus: boo
         let mut below = here;
         below.forced |= own && tile.kind == "hotrect";
         below.clip_above = here.clip;
+        if clips_window_by_clips(tile) {
+            below.window = Some(here.clip.map_or(here.area, |c| c.intersect(here.area)));
+        }
         if clips_children(tile) {
             below.clip = Some(below.clip.map_or(here.area, |c| c.intersect(here.area)));
         }
@@ -865,6 +899,34 @@ mod tests {
         assert_eq!(under(&ui, (150.0, 150.0)), Some(long));
         assert_eq!(under(&ui, (150.0, 300.0)), None, "below the window");
         assert_eq!(under(&ui, (150.0, 75.0)), None, "above the window");
+    }
+
+    #[test]
+    fn a_window_by_clips_crops_only_its_clips_tiles_under_the_pointer() {
+        let xml = r#"<menu name="M">
+  <hotrect name="Window"><x>100</x><y>100</y><width>200</width><height>100</height><clipwindow>1</clipwindow>
+    <hotrect name="Map"><target>&true;</target><x>-100</x><y>-100</y><width>400</width><height>300</height><clips>1</clips></hotrect>
+    <hotrect name="Pad"><target>&true;</target><x>-20</x><y>-20</y><width>240</width><height>140</height><depth>-1</depth></hotrect>
+  </hotrect></menu>"#;
+        let mut ui = Ui::new();
+        let menu = ui.load_menu(&MemSource::default().with("m.xml", xml), "m.xml").unwrap();
+        ui.update();
+        let window = id(&ui, "M/Window");
+        let (map, pad) = (id(&ui, "M/Window/Map"), id(&ui, "M/Window/Pad"));
+        let under = |ui: &Ui, at| hit(ui, &[menu], at, &no_measure).map(|h| h.tile);
+        // Unmarked: as before, the map takes the pointer past the window.
+        assert_eq!(under(&ui, (50.0, 50.0)), Some(map));
+        ui.set_trait(window, CLIP_WINDOW_BY_CLIPS, Value::Num(1.0));
+        ui.update();
+        assert!(clips_window_by_clips(ui.tile(window)) && !clips_children(ui.tile(window)));
+        // The map (clips) stops at the window; the padding (no clips) stands past it.
+        assert_eq!(under(&ui, (150.0, 150.0)), Some(map));
+        assert_eq!(under(&ui, (50.0, 50.0)), None, "the map is cropped outside the window");
+        assert_eq!(under(&ui, (90.0, 150.0)), Some(pad), "the padding is not");
+        // A file turning the window off turns the crop off with it.
+        ui.set_trait(window, "clipwindow", Value::Num(0.0));
+        ui.update();
+        assert_eq!(under(&ui, (50.0, 50.0)), Some(map));
     }
 
     #[test]

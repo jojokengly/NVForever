@@ -160,6 +160,10 @@ impl SrState<'_> {
     }
 }
 
+/// Realtime Pip-Boy Map's Script Runner file [documented: Realtime Pip-Boy Map, installed
+/// `Data\NVSE\plugins\scripts\ln_RealtimePipBoyMap.txt`; no DLL or plugin source consulted].
+const REALTIME_PIP_BOY_MAP: &str = "ln_RealtimePipBoyMap.txt";
+
 fn file_name(path: &str) -> &str {
     path.rsplit(['\\', '/']).next().unwrap_or(path)
 }
@@ -209,6 +213,11 @@ impl<'a> Game<'a> {
             if !file.prefix.runs_at(m) {
                 continue;
             }
+            if let Some(why) = self.sr_withheld(&file.path) {
+                self.emit(crate::trace::EventKind::Skipped { unit: format!("Script Runner {}", file.path), what: why.into() });
+                runs.push(SrRun { path: file.path, result: Err(why.into()) });
+                continue;
+            }
             let started = std::time::Instant::now();
             let unit = self.sr_unit(&file.path);
             let compiled = started.elapsed();
@@ -245,6 +254,14 @@ impl<'a> Game<'a> {
     /// files return an empty list with no script execution [design].
     pub fn run_exit_scripts(&mut self) -> Vec<SrRun> {
         self.run_script_runner(Moment::Exit)
+    }
+
+    /// Why a file is left unrun, when it is: Realtime Pip-Boy Map's file while this tree
+    /// withheld the window override it is written for
+    /// ([`crate::ui_loading::realtime_pip_boy_map_withheld`]) [design].
+    fn sr_withheld(&self, path: &str) -> Option<&'static str> {
+        (file_name(path).eq_ignore_ascii_case(REALTIME_PIP_BOY_MAP) && crate::ui_loading::realtime_pip_boy_map_withheld(&self.ui_tree))
+            .then_some("Realtime Pip-Boy Map's Modern Minimap override is withheld (Depth Resolve unavailable)")
     }
 
     /// Whether any discovered or registered Script Runner file matches `m`.

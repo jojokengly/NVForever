@@ -1139,6 +1139,29 @@ fn a_shape_changed_before_every_update_is_told_once() {
 }
 
 #[test]
+fn the_reshape_warning_names_every_kind_of_change_in_the_run() {
+    // [design: T211] A run kept up by one call, with another call last: both are named
+    // with their counts and tiles; a clean update in between starts the tally over.
+    let mut ui = loaded();
+    let menu = ui.menu("TestMenu").unwrap();
+    ui.set_trait(menu, "_before", Value::Num(1.0));
+    ui.update();
+    ui.update();
+    let src = MemSource::default();
+    let mut told = Vec::new();
+    for n in 0..130 {
+        assert!(ui.inject_text(&src, "TestMenu", &format!(r#"<rect name="Row{n}"/>"#)));
+        ui.update();
+        told.extend(ui.take_reshape_warning());
+    }
+    let [line] = told.as_slice() else { panic!("{told:?}") };
+    assert!(line.contains("changes in the run: inject_text at") && line.contains("(last on TestMenu/Row119)"), "{line}");
+    // The trait made before the clean updates belongs to no run of this warning.
+    let kinds = line.split_once("changes in the run: ").unwrap().1;
+    assert!(!kinds.split(", ").any(|k| k.starts_with("set_trait at") && k.contains("tests.rs")), "{line}");
+}
+
+#[test]
 fn a_nested_loose_uio_include_counts_every_tile_it_adds() {
     // [design: #1061] The loose include includes an archived file, which includes another.
     let src = MemSource::default()

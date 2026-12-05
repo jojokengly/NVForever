@@ -193,6 +193,18 @@ static NEXT_TREE: AtomicU32 = AtomicU32::new(1);
 /// loading a menu takes a few].
 const RESHAPED_RUN_WARNING: u32 = 120;
 
+/// Kinds of shape change kept for [`Ui::take_reshape_warning`] [design: a bound, so a
+/// run of many kinds costs no more].
+const RESHAPE_KINDS: usize = 8;
+
+/// One kind of shape change in a run of reshaped updates ([`Ui::take_reshape_warning`]).
+struct ReshapeKind {
+    what: &'static str,
+    at: &'static Location<'static>,
+    count: u32,
+    tile: TileId,
+}
+
 /// Sentinel id for [`DEAD`] tiles in `const` contexts [design].
 const DEAD_ID: TileId = TileId { tree: 0, index: 0, gen: 0 };
 
@@ -982,6 +994,11 @@ pub struct Ui {
     reshaped_run: u32,
     reshape_told: bool,
     reshaped_by: Option<(&'static str, &'static Location<'static>)>,
+    /// Each kind of shape change since the run of reshaped updates began: what did it,
+    /// from where, how often and the tile it last changed, at most [`RESHAPE_KINDS`] kinds;
+    /// named in [`Ui::take_reshape_warning`] [design: T211, a run's last change alone did
+    /// not say what kept the tree changing].
+    reshape_kinds: Vec<ReshapeKind>,
     /// The public call under way and where it was called from, for `reshaped_by`.
     op: Option<(&'static str, &'static Location<'static>)>,
     /// The loaded menus (and `globals()`, `screen()`, `strings()`), in load order.
@@ -1145,6 +1162,14 @@ impl Ui {
         self.shape += 1;
         self.value_gen += 1;
         self.reshaped_by = self.op;
+        if let Some((what, at)) = self.op {
+            if let Some(kind) = self.reshape_kinds.iter_mut().find(|k| k.what == what && k.at == at) {
+                kind.count += 1;
+                kind.tile = tile;
+            } else if self.reshape_kinds.len() < RESHAPE_KINDS {
+                self.reshape_kinds.push(ReshapeKind { what, at, count: 1, tile });
+            }
+        }
         self.dirty = true;
         if let Some(slot) = self.slot(root) {
             self.tiles[slot].root_shape = self.shape;
@@ -1290,7 +1315,17 @@ impl Ui {
             Some((what, at)) => format!("{what} called at {}:{}", at.file(), at.line()),
             None => "unknown".into(),
         };
-        Some(format!("ui tree: its shape changed before each of {} updates in a row; last change: {by}", self.reshaped_run))
+        let mut kinds: Vec<&ReshapeKind> = self.reshape_kinds.iter().collect();
+        kinds.sort_by_key(|k| std::cmp::Reverse(k.count));
+        let kinds: Vec<String> = kinds
+            .iter()
+            .map(|k| format!("{} at {}:{} x{} (last on {})", k.what, k.at.file(), k.at.line(), k.count, self.path_of(k.tile)))
+            .collect();
+        Some(format!(
+            "ui tree: its shape changed before each of {} updates in a row; last change: {by}; changes in the run: {}",
+            self.reshaped_run,
+            kinds.join(", ")
+        ))
     }
 
     pub fn screen(&self) -> TileId {
@@ -2225,6 +2260,14 @@ impl Ui {
         self.unique_missing_trait_target(path, count, |name| name.starts_with('_') && name.len() > 1)
     }
 
+    /// The live tile and its direct child count when `path` names a missing `childcount`
+    /// trait on a unique menu tile [design: T211, menu-xml.md §6.1]. Leaves `Tile::get` and
+    /// `Ui::get_float` absence semantics unchanged and does not check the menu's game lifetime.
+    pub fn missing_childcount_target(&self, path: &str, count: Count) -> Option<(TileId, usize)> {
+        let (tile, _) = self.unique_missing_trait_target(path, count, |name| name.eq_ignore_ascii_case("childcount"))?;
+        Some((tile, self.tile(tile).children.len()))
+    }
+
     fn unique_missing_trait_target<'a>(
         &self, path: &'a str, count: Count, accepts: impl FnOnce(&str) -> bool,
     ) -> Option<(TileId, &'a str)> {
@@ -3070,6 +3113,7 @@ impl Ui {
             self.reshaped_run += 1;
         } else {
             self.reshaped_run = 0;
+            self.reshape_kinds.clear();
         }
         self.update_values()
     }

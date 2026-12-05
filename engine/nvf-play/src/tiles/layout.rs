@@ -209,13 +209,16 @@ struct Context {
     clip: Option<Rect>,
     /// The crop without the parent's own window, for a tile marked outside it.
     clip_above: Option<Rect>,
+    /// The box of the nearest window above that crops only its `clips` tiles
+    /// (`fnv_ui::input::CLIP_WINDOW_BY_CLIPS`).
+    window: Option<Rect>,
     t15: bool,
     locus: Locus,
 }
 
 impl Default for Context {
     fn default() -> Self {
-        Self { rect: Rect::default(), depth: 0.0, alpha: 255.0, visible: true, clip: None, clip_above: None, t15: false, locus: Locus::Additive }
+        Self { rect: Rect::default(), depth: 0.0, alpha: 255.0, visible: true, clip: None, clip_above: None, window: None, t15: false, locus: Locus::Additive }
     }
 }
 
@@ -342,8 +345,14 @@ fn place(tile: &Tile, kind: &Kind, parent: Context, measure: &Measure<'_>) -> Co
             _ => parent.alpha * number(tile, "alpha", 255.0).clamp(0.0, 255.0) / 255.0,
         },
         visible: parent.visible && tile.get("visible").is_none_or(Value::truthy),
-        clip: if tile.get(fnv_ui::input::OUTSIDE_CLIP).is_some_and(Value::truthy) { parent.clip_above } else { parent.clip },
+        clip: fnv_ui::input::window_clip(
+            tile,
+            if tile.get(fnv_ui::input::OUTSIDE_CLIP).is_some_and(Value::truthy) { parent.clip_above } else { parent.clip },
+            parent.window,
+            Rect::intersect,
+        ),
         clip_above: parent.clip_above,
+        window: parent.window,
         t15: parent.t15,
         locus: parent.locus,
     }
@@ -352,6 +361,10 @@ fn place(tile: &Tile, kind: &Kind, parent: Context, measure: &Measure<'_>) -> Co
 /// What a tile's children stand in: `context` is the tile's own, `above` its parent's.
 fn children_context(tile: &Tile, mut context: Context, above: Context) -> Context {
     context.clip_above = context.clip;
+    // A window that crops only its `clips` tiles: the same rule as under the pointer.
+    if fnv_ui::input::clips_window_by_clips(tile) {
+        context.window = Some(context.clip.map_or(context.rect, |clip| clip.intersect(context.rect)));
+    }
     // `clips`, or a `clipwindow` its menu turned on: the same rule as under the pointer.
     if fnv_ui::input::clips_children(tile) {
         context.clip = Some(context.clip.map_or(context.rect, |clip| clip.intersect(context.rect)));
