@@ -891,6 +891,9 @@ impl<'t, 'h> Vm<'t, 'h> {
     fn call(&mut self, c: &Call) -> Result<Value, VmError> {
         self.step()?;
         if self.table.get(c.opcode).is_none() {
+            if let Some((name, _)) = self.table.classic_extender(c.opcode) {
+                return self.call_classic_extender(name.to_owned(), c);
+            }
             let e = VmError::UnknownOpcode(c.opcode);
             if self.opts.strict {
                 return Err(e);
@@ -919,6 +922,30 @@ impl<'t, 'h> Vm<'t, 'h> {
         self.host.call(c.opcode, on, &args).map_err(VmError::Host)
     }
 
+    fn call_classic_extender(&mut self, name: String, c: &Call) -> Result<Value, VmError> {
+        let Some(args) = c.args.iter().map(classic_extender_arg).collect::<Option<Vec<_>>>() else {
+            let error = VmError::Raw("parameter");
+            if self.opts.strict {
+                return Err(error);
+            }
+            self.skip(&error);
+            return Ok(Value::ZERO);
+        };
+        let call = XCall {
+            on: c.on.map(|r| Box::new(XExpr::Ref { r })),
+            func: FuncId::Name(name.clone()),
+            args,
+        };
+        if let Some(r) = c.on {
+            let on = self.host.ref_value(r).map_err(VmError::Host)?;
+            if on.as_form().is_none() {
+                self.host.no_reference_call(&name, Some(on), &call);
+                return Ok(Value::ZERO);
+            }
+        }
+        self.ext_function(&name, &call)?.value()
+    }
+
     fn arg(&mut self, a: &Arg) -> Result<Option<ArgValue>, VmError> {
         Ok(Some(match a {
             Arg::Int(i) => ArgValue::Value(Value::Num(*i as f64)),
@@ -943,6 +970,18 @@ impl<'t, 'h> Vm<'t, 'h> {
             Arg::Raw(_) => return Ok(None),
         }))
     }
+}
+
+fn classic_extender_arg(arg: &Arg) -> Option<XExpr> {
+    let num = |value: f64| XExpr::Num { value, text: value.to_string() };
+    Some(match arg {
+        Arg::Int(i) => num(*i as f64),
+        Arg::Float(f) => num(*f),
+        Arg::Ref(r) => XExpr::Ref { r: *r },
+        Arg::Var(var) => XExpr::Var { var: *var, form: false },
+        Arg::String(s) => XExpr::Str { s: s.clone() },
+        _ => return None,
+    })
 }
 
 /// A value of the extender's expressions (docs/spec-notes/ext-values.md §1): a number or a

@@ -437,3 +437,26 @@ fn quantity_and_text_input_menus() {
     assert_eq!(s(&mut g, "SetFunctionValue (PlayerREF.AuxVarGetStr \"*t\")"), "Typed");
 }
 
+
+#[test]
+fn move_to_cell_resolves_worldspace_coordinates_to_a_streamable_cell() {
+    let f = fixture();
+    let mut g = game(&f);
+    let reference = FormId(REF_OUT);
+
+    assert_eq!(n(&mut g, "TestRefOut.MoveToCell TestWorld -11000 17000 500"), 1.0);
+    let placed = g.world.peek(reference).unwrap();
+    assert_eq!(placed.cell, Some(FormId(EXT2)));
+    assert_eq!(placed.pos, [-11000.0, 17000.0, 500.0]);
+    assert_eq!(n(&mut g, "TestRefOut.GetInWorldspace TestWorld"), 1.0);
+
+    assert_eq!(n(&mut g, "TestRefOut.MoveToCell TestWorld 90000 90000 0"), 0.0);
+    let placed = g.world.peek(reference).unwrap();
+    assert_eq!(placed.cell, Some(FormId(EXT2)));
+    assert_eq!(placed.pos, [-11000.0, 17000.0, 500.0]);
+
+    assert_eq!(n(&mut g, "TestRefOut.MoveToCell TestExterior -11000 17000 10"), 1.0);
+    assert_eq!(g.world.peek(reference).unwrap().cell, Some(FormId(EXT2)));
+    assert_eq!(n(&mut g, "TestRefOut.MoveToCell TestRoom 1 2 3"), 1.0);
+    assert_eq!(g.world.peek(reference).unwrap().cell, Some(FormId(ROOM)));
+}

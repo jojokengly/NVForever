@@ -169,3 +169,19 @@ fn auto_compile_resolves_remote_variables_on_template_scripted_actor_refs() {
     let compiled = data.unit(data.scripts[&FormId(VIEWER)]);
     assert_eq!(compiled.unit.refs, [RefSlot::Form(QUEST), RefSlot::Form(TPL_REF)]);
 }
+
+#[test]
+fn an_unresolved_set_destination_is_reported_as_a_variable_even_with_an_extender_rhs() {
+    let (plugins, original) = plugins(
+        "set TargetQuest.neverDeclared to GetINIFloat \"Section:Key\" \"test.ini\"",
+        true,
+        true,
+    );
+    let data = build(&plugins);
+    let unit = source_result(&data);
+    let error = unit.error.as_ref().unwrap();
+    assert_eq!(error.kind, "unresolved_remote_variable");
+    assert_eq!(error.detail, "TargetQuest.neverDeclared");
+    assert!(unit.unknown_functions.is_empty(), "{unit:?}");
+    assert_eq!(data.unit(data.scripts[&FormId(VIEWER_SCRIPT)]).unit.bytes, original);
+}

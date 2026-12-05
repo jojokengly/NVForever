@@ -448,6 +448,31 @@ impl FunctionTable {
         function.encodings.get(position).cloned().unwrap_or(ParamEnc::Value)
     }
 
+    /// Classic extender calls with confirmed parameter layouts. A leading string is
+    /// length-prefixed; the remaining operands use the standard classic value tags.
+    /// Keep these separate from source compilation and extended expression decoding.
+    pub(crate) fn classic_extender(&self, opcode: u16) -> Option<(&str, usize)> {
+        let strings = match opcode {
+            // PrintToConsole, FileExists, AuxiliaryVariableSetFloat, EditorIDToFormID
+            0x14A0 | 0x2201 | 0x2694 | 0x3128 => 1,
+            // GetINIFloat
+            0x227A => 2,
+            // GetGameLoaded, Update3D, GetCellImageSpace, SetLightTraitNumeric,
+            // SetLightFlag, MoveToCell
+            0x14AC | 0x152D | 0x22EA | 0x2643 | 0x2645 | 0x2758 => 0,
+            _ => return None,
+        };
+        Some((self.ext_name(opcode)?, strings))
+    }
+
+    pub(crate) fn classic_param_enc(&self, opcode: u16, position: usize) -> ParamEnc {
+        if self.classic_extender(opcode).is_some_and(|(_, strings)| position < strings) {
+            ParamEnc::String
+        } else {
+            self.param_enc(opcode, position)
+        }
+    }
+
     pub fn trailer(&self, opcode: u16) -> &[TrailerEnc] {
         self.get(opcode).map(|f| f.trailer.as_slice()).unwrap_or(&[])
     }

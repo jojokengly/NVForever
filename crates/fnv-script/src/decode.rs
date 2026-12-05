@@ -372,7 +372,7 @@ fn params_from(
         out.truncate(save.1);
         return false;
     }
-    let enc = opcode.map(|o| table.param_enc(o, k)).unwrap_or(ParamEnc::Value);
+    let enc = opcode.map(|o| table.classic_param_enc(o, k)).unwrap_or(ParamEnc::Value);
     let tries: &[bool] = if enc == ParamEnc::Value && r.peek() == Some(b'r') && matches!(r.peek_at(3), Some(b's' | b'f'))
     {
         &[true, false]
@@ -416,7 +416,7 @@ fn params(c: &mut Ctx<'_>, blob: &[u8], opcode: Option<u16>) -> Option<Vec<Arg>>
     r.i = 2;
     let mut out = Vec::new();
     for k in 0..count as usize {
-        let enc = opcode.map(|o| c.table.param_enc(o, k)).unwrap_or(ParamEnc::Value);
+        let enc = opcode.map(|o| c.table.classic_param_enc(o, k)).unwrap_or(ParamEnc::Value);
         match one_param(&mut r, &enc, false) {
             Some(a) => out.push(a),
             None => break,
@@ -438,7 +438,7 @@ fn call(c: &mut Ctx<'_>, on: Option<RefIndex>, opcode: u16, blob: &[u8]) -> Call
             c.report.raw_args += 1;
             return Call { on, opcode, has_params: true, args: vec![Arg::Raw(blob.to_vec())] };
         }
-        None => c.issue("unknown_opcode", format!("0x{opcode:04X}")),
+        None if c.table.classic_extender(opcode).is_none() => c.issue("unknown_opcode", format!("0x{opcode:04X}")),
         _ => {}
     }
     if opcode == 0x40DE && c.table.get(opcode).is_none() {

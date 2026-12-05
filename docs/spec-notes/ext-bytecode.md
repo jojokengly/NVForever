@@ -211,3 +211,28 @@ read with no undecoded piece.
 
 The meaning of the `01` prefix and of `while`'s jump; operators `05`/`08`/`09` (§3); the
 operators not met; which functions take expression-style arguments (§3.1).
+
+## Classic extender calls in compiled fallback units
+
+[observed: read-only inspection of Megaton Illuminated TTW's shipped SCPT
+0x000808 through the plugin's record and NVForever's bytecode decoder] The unit
+has classic calls with a length-prefixed string followed by tagged arguments
+(PrintToConsole, FileExists, AuxiliaryVariableSetFloat, EditorIDToFormID), two
+length-prefixed strings (GetINIFloat), and classic tagged or empty arguments
+(GetGameLoaded, Update3D, GetCellImageSpace, SetLightTraitNumeric, SetLightFlag,
+MoveToCell). Opcode identities are the corresponding entries in
+`schemas/script/command_opcodes.json`. These are compiled game-script records.
+
+[design] For this set of opcodes, the classic decoder reads the observed layouts
+and dispatches the decoded arguments to the existing named implementations.
+Source selection is unchanged. A fallback unit can run its retained bytes even
+when its source names a remote variable absent from the target quest. An
+unresolved explicit receiver keeps its VM error, an empty explicit receiver
+returns zero, and a malformed parameter follows the VM's strict or lenient
+policy. An unresolved remote assignment in the source remains a compile error.
+
+[documented: MoveToCell, `cellOrWorldspace` parameter in
+`schemas/script/functions.json`] A worldspace can be used as the destination.
+[design] NVForever resolves that worldspace and the requested X/Y to a grid cell
+before moving the reference. A worldspace with no cell at that point returns
+failure without moving the reference.
