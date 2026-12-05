@@ -1,5 +1,7 @@
 use super::*;
 
+mod timing;
+
 /// The support lives in the western cell but reaches across the seam, as at a door
 /// placed near a cell boundary. It must be present before arrival is resolved.
 fn cell_with_neighbor_support(job: &Job) -> Prepared {
