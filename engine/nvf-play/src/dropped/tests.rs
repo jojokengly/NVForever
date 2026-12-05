@@ -516,3 +516,14 @@ fn cell_origin_changes_rebase_existing_roots_without_respawning() {
     assert!(stale.is_empty());
     assert_eq!(p, Plan { moved: vec![DROPPED], ..Default::default() });
 }
+
+#[test]
+fn ash_and_goo_piles_are_static_whatever_their_model_says() {
+    for pile in ["DefaultAshPile1", "DefaultAshPile2", "defaultgoopile01", "DEFAULTASHPILE3"] {
+        assert!(is_static_pile(Some(pile)), "{pile}");
+    }
+    for other in ["Ash", "AshPileClutter", "BottleCap", ""] {
+        assert!(!is_static_pile(Some(other)), "{other}");
+    }
+    assert!(!is_static_pile(None));
+}
