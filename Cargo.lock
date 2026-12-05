@@ -1163,6 +1163,7 @@ dependencies = [
  "fnv-util",
  "proptest",
  "rayon",
+ "same-file",
  "tempfile",
  "thiserror 2.0.21",
  "tracing",
@@ -1229,6 +1230,7 @@ dependencies = [
 name = "fnv-game"
 version = "0.9.1"
 dependencies = [
+ "fnv-bsa",
  "fnv-esm",
  "fnv-install",
  "fnv-save",

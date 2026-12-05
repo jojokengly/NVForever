@@ -42,6 +42,20 @@ pub trait Source {
     /// A file by its path under `Data`, e.g. `menus\prefabs\meter.xml`; any case, `\`
     /// or `/`.
     fn read(&self, path: &str) -> Option<Vec<u8>>;
+    /// [design] A prepared document before any per-load UIO edits.
+    fn parsed_doc(&self, _path: &str) -> Option<Arc<xml::Doc>> {
+        None
+    }
+    /// [design] A document with no per-load UIO edits, ready for the loader to mutate.
+    fn read_doc(&self, path: &str) -> Option<xml::Doc> {
+        Some(match self.parsed_doc(path) {
+            Some(prepared) => (*prepared).clone(),
+            None => xml::parse(&xml::decode(&self.read(path)?)),
+        })
+    }
+    /// [design] Startup may prepare documents reached by loading the selected menus,
+    /// using the already evaluated UIO decisions (including tile selectors).
+    fn warm_menu_documents(&mut self, _roots: Vec<String>, _decisions: &[crate::uio::Decision]) {}
     /// [design] Whether the winning file is loose; sources without provenance return false.
     fn is_loose(&self, _path: &str) -> bool {
         false
@@ -1458,8 +1472,7 @@ impl Ui {
     }
 
     fn read_doc(&mut self, src: &dyn Source, path: &str) -> Option<xml::Doc> {
-        let bytes = src.read(path)?;
-        let mut doc = xml::parse(&xml::decode(&bytes));
+        let mut doc = src.read_doc(path)?;
         for w in &doc.warnings {
             self.warnings.push(format!("{path}: {w}"));
         }
@@ -3275,7 +3288,7 @@ fn untargeted_nodes(nodes: &mut Vec<Node>) -> Option<&mut Vec<Node>> {
 /// file there; MCM's `MCM\MCM.xml` a file in a folder under it], collapsing `.` and
 /// `..` path segments so sibling paths under `menus\` (such as `..\sibling\file.xml`)
 /// match UIO's path resolution while preserving authored case [design].
-fn prefab_path(file: &str) -> String {
+pub fn prefab_path(file: &str) -> String {
     let raw = format!("menus\\prefabs\\{}", file.trim().replace('/', "\\"));
     let mut parts = Vec::new();
     for part in raw.split('\\') {
@@ -3435,6 +3448,47 @@ fn apply(kind: OpKind, acc: Value, a: Value, me: TileId, k: usize) -> Value {
 #[cfg(test)]
 #[path = "trait_hash_and_expr_index_tests.rs"]
 mod trait_hash_and_expr_index_tests;
+
+#[cfg(test)]
+mod prepared_document_tests {
+    use super::*;
+
+    #[test]
+    fn prepared_document_skips_read_and_rebuilds_tiles_with_the_same_warnings() {
+        struct Prepared(Arc<xml::Doc>);
+
+        impl Source for Prepared {
+            fn read(&self, _: &str) -> Option<Vec<u8>> {
+                panic!("parsed document should bypass the byte read");
+            }
+
+            fn parsed_doc(&self, _: &str) -> Option<Arc<xml::Doc>> {
+                Some(Arc::clone(&self.0))
+            }
+        }
+
+        let path = "menus/test.xml";
+        let text = r#"<menu name="Probe"><rect name="Child"><x>3</x></rect></menu><!--"#;
+        let mut files = MemSource::default();
+        files.files.insert(norm(path), text.as_bytes().to_vec());
+        let mut cold = Ui::new();
+        cold.load_menu(&files, path).unwrap();
+        assert!(!cold.warnings.is_empty());
+
+        let prepared = Prepared(Arc::new(xml::parse(text)));
+        let mut warm = Ui::new();
+        let first = warm.load_menu(&prepared, path).unwrap();
+        assert_eq!(warm.warnings, cold.warnings);
+        assert!(warm.set_float("Probe/Child/x", 42.0));
+
+        warm.unload_tile(first);
+        warm.warnings.clear();
+        let reopened = warm.load_menu(&prepared, path).unwrap();
+        assert_ne!(reopened, first);
+        assert_eq!(warm.get("Probe/Child/x"), cold.get("Probe/Child/x"));
+        assert_eq!(warm.warnings, cold.warnings);
+    }
+}
 
 #[cfg(test)]
 mod write_serial_tests {
