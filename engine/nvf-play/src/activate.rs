@@ -1264,12 +1264,12 @@ pub(crate) fn activate(
     if let (true, Outcome::PickedUp { item, .. }) = (quick, &a.outcome) {
         let armour = sim.forms.item(*item).is_some_and(|i| i.kind == ItemKind::Armor && i.armor_dt.is_some_and(|dt| dt > 0.0));
         if !armour {
-            let allowed = match script.and_then(|s| s.rt.as_mut()).filter(|rt| rt.game.has_pre_activate_inventory_handlers()) {
+            let allowed = match script.as_deref_mut().and_then(|s| s.rt.as_mut()).filter(|rt| rt.game.has_pre_activate_inventory_handlers()) {
                 Some(rt) => crate::script::with_world(rt, &mut sim, |rt| rt.game.pre_activate_inventory_item(FormId::PLAYER_REF, *item, 0, true)),
                 None => true,
             };
             if allowed {
-                let r = crate::hotkeys::use_slot(&mut sim.world, Some(crate::hotkeys::Slot { item: item.0, mods: 0 }));
+                let r = crate::hotkeys::use_live_slot(&mut sim, script, Some(crate::hotkeys::Slot { item: item.0, mods: 0 }));
                 if let crate::hotkeys::Used::UsedUp(u) = r {
                     if let Some(m) = used.as_mut() {
                         m.write(crate::ItemUsed { item: u.0, limb: None });

@@ -70,6 +70,7 @@ mod title_menu_group;
 mod jip_remove_filters;
 mod itr_eligible_perks_ex;
 mod key_button_events;
+mod itr_weapon_events;
 mod hit_effects_data;
 mod hit_effects;
 mod idles_holstered;

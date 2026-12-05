@@ -1362,6 +1362,21 @@ fn apply_input(
             let asking = m.quantity.is_some();
             let quantity_before=m.quantity;
             let folder_before = m.folder;
+            crate::script::with_itr_weapon_events(script.as_deref_mut(), &mut sim, |game| {
+                if inv_activating {
+                    let player = FormId::PLAYER_REF;
+                    if let Some(row) = m.selected_row(m.focus).filter(|r| r.kind == Some(fnv_sim::forms::ItemKind::Weapon)) {
+                        if row.equipped {
+                            game.itr_before_weapon_unequip(player, row.item);
+                        } else {
+                            game.itr_before_weapon_equip(player, row.item, row.pick(), false);
+                        }
+                    }
+                }
+                if let Some((item, count, pick)) = m.itr_inventory_drop(&game.world, cmd) {
+                    game.itr_before_weapon_stack_drop(FormId::PLAYER_REF, item, count, pick);
+                }
+            });
             let a = m.apply(&mut sim.world, cmd);
             let refreshed_rows = a.changed
                 || m.folder != folder_before

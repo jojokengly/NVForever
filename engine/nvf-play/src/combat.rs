@@ -2233,7 +2233,7 @@ impl Plugin for CombatPlugin {
             .add_systems(Update, sync_localized_dt_dr.before(PlaySet::Activation).run_if(resource_exists::<Combat>))
             .add_systems(
                 Update,
-                (track_limbs, (perk_speed, stat_speed), player_flinch, arm_sway, weapon_state, equip_sync, weapon_pace, reload_pace, weapon_sounds, fire, melee).chain().in_set(PlaySet::Activation).run_if(in_state(PlayState::Playing)).run_if(resource_exists::<Combat>),
+                (track_limbs, (perk_speed, stat_speed), player_flinch, arm_sway, weapon_state, equip_sync_with_scripts, weapon_pace, reload_pace, weapon_sounds, fire, melee).chain().in_set(PlaySet::Activation).run_if(in_state(PlayState::Playing)).run_if(resource_exists::<Combat>),
             )
             // The fights, shots in flight and their results are the world's: they go on behind
             // this player's menu while another co-op player is in play (`crate::coop_hold`).
@@ -2722,7 +2722,7 @@ fn disarm(
     mut sim: ResMut<SimState>,
     mut stats: ResMut<CombatStats>,
     parts: Res<ActorParts>,
-    (c, script): (Res<Combat>, Option<Res<ScriptState>>),
+    (c, mut script): (Res<Combat>, Option<ResMut<ScriptState>>),
     mut hud: Option<ResMut<HudMessage>>,
     mut broken: MessageWriter<WeaponBroken>,
 ) {
@@ -2745,6 +2745,9 @@ fn disarm(
         if sim.world.inventory_mut(actor).is_ok_and(|i| i.count(item) == 0) {
             let _ = sim.world.add_item(actor, item, 1);
         }
+        crate::script::with_itr_weapon_events(script.as_deref_mut(), &mut sim, |game| {
+            game.itr_before_weapon_drop(actor, item);
+        });
         let dropped = match sim.world.drop_equipped(actor, item) {
             Ok(refs) if !refs.is_empty() => Ok(refs),
             _ => sim.world.drop_item(actor, item, 1),
@@ -2830,7 +2833,7 @@ fn death_drops(
     mut sim: ResMut<SimState>,
     mut stats: ResMut<CombatStats>,
     parts: Res<ActorParts>,
-    script: Option<Res<ScriptState>>,
+    mut script: Option<ResMut<ScriptState>>,
     (mut c, mut fire): (ResMut<Combat>, MessageWriter<ActorFire>),
     mut broken: MessageWriter<WeaponBroken>,
 ) {
@@ -2878,8 +2881,16 @@ fn death_drops(
             info!("combat: {actor} died holding its {} ({item}): it can't be dropped and stays with the body", item_name(&sim, item));
             continue;
         }
-        if sim.world.inventory_mut(actor).is_ok_and(|i| i.count(item) == 0) {
+        let Ok(inventory) = sim.world.inventory_mut(actor) else { continue };
+        if inventory.count(item) == 0 {
             continue;
+        }
+        // Disarm may already have removed the held copy this frame. The cached
+        // form can still identify a spare that the death-drop fallback will take.
+        if inventory.is_equipped(item) {
+            crate::script::with_itr_weapon_events(script.as_deref_mut(), &mut sim, |game| {
+                game.itr_before_weapon_drop(actor, item);
+            });
         }
         let dropped = match sim.world.drop_equipped(actor, item) {
             Ok(refs) if !refs.is_empty() => Ok(refs),
@@ -3176,20 +3187,32 @@ pub fn install_player_attack_fixture(app: &mut App, lo: &fnv_esm::LoadOrder, sch
 }
 
 /// Follow the equipped weapon: a new weapon gets a new cycle, loaded from what is carried.
-/// Production ECS entry point exposed for authored headless integration fixtures.
+/// Four-parameter ECS entry point for callers without the script system.
 #[doc(hidden)]
 pub fn equip_sync(mut c: ResMut<Combat>, mut sim: ResMut<SimState>, mut anim: ResMut<WeaponAnim>, tweaks: Option<Res<crate::tweaks::TweakSettings>>) {
     let keep_chosen = tweaks.as_deref().is_some_and(|t| t.keep_chosen_ammo);
     equip_sync_step(&mut c, &mut sim, &mut anim, keep_chosen);
 }
 
+fn equip_sync_with_scripts(mut c: ResMut<Combat>, mut sim: ResMut<SimState>, mut anim: ResMut<WeaponAnim>, tweaks: Option<Res<crate::tweaks::TweakSettings>>, mut script: Option<ResMut<ScriptState>>) {
+    let keep_chosen = tweaks.as_deref().is_some_and(|t| t.keep_chosen_ammo);
+    sync_equipment(&mut c, &mut sim, &mut anim, keep_chosen, script.as_deref_mut());
+}
+
 fn equip_sync_step(c: &mut Combat, sim: &mut SimState, anim: &mut WeaponAnim, keep_chosen: bool) {
+    sync_equipment(c, sim, anim, keep_chosen, None);
+}
+
+fn sync_equipment(c: &mut Combat, sim: &mut SimState, anim: &mut WeaponAnim, keep_chosen: bool, script: Option<&mut ScriptState>) {
     let equipped = sim.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()).map(|i| i.equipped()).unwrap_or_default();
     let mut equipped = equipped.into_iter().find(|id| c.forms.weapons.contains_key(id));
     // A weapon at zero condition does not stay in the hand, however it got there (a
     // script's SetWeaponHealthPerc) (§17); under the player's Equip Broken Items or Keep
     // Broken Items Equipped tweak it does, and does not fire (`broken_in_hand`).
     if let Some(id) = equipped.filter(|&id| !broken_kept() && item_condition(sim, FormId::PLAYER_REF, id) <= 0.0) {
+        crate::script::with_itr_weapon_events(script, sim, |game| {
+            game.itr_before_weapon_unequip(FormId::PLAYER_REF, id);
+        });
         let _ = sim.world.unequip(FormId::PLAYER_REF, id);
         info!("combat: the player's {} ({id}) is broken: unequipped", item_name(sim, id));
         equipped = None;
@@ -4868,11 +4891,14 @@ pub fn wear_weapon(
     }
     stats.weapons_broken += 1;
     // Its owner says WeaponBroke (docs/spec-notes/combat-dialogue.md).
-    if let Some(rt) = script.and_then(|s| s.rt.as_mut()) {
+    if let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) {
         with_world(rt, sim, |rt| rt.game.combat_line(actor, None, "WeaponBroke"));
     }
     let name = item_name(sim, item);
     if actor != FormId::PLAYER_REF && sim.forms.item(item).is_some_and(|it| it.cant_drop) {
+        crate::script::with_itr_weapon_events(script.as_deref_mut(), sim, |game| {
+            game.itr_before_weapon_unequip(actor, item);
+        });
         let _ = sim.world.unequip(actor, item);
         info!("combat: {actor}'s {name} ({item}) broke: it can't be dropped, so it is unequipped and kept");
         if let Some(b) = broken {
@@ -4885,6 +4911,9 @@ pub fn wear_weapon(
         return Some(w);
     }
     if actor == FormId::PLAYER_REF {
+        crate::script::with_itr_weapon_events(script.as_deref_mut(), sim, |game| {
+            game.itr_before_weapon_unequip(actor, item);
+        });
         let _ = sim.world.unequip(actor, item);
         if let Some(h) = hud {
             h.show(format!("{name} is broken"));
@@ -4892,6 +4921,7 @@ pub fn wear_weapon(
         info!("combat: the player's {name} ({item}) broke: unequipped, it stays in the inventory until repaired");
         return Some(w);
     }
+    crate::script::with_itr_weapon_events(script, sim, |game| game.itr_before_weapon_drop(actor, item));
     let dropped = match sim.world.drop_equipped(actor, item) {
         Ok(refs) => refs.first().copied(),
         Err(e) => {
