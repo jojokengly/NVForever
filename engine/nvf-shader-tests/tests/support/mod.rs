@@ -107,7 +107,7 @@ impl Compiler {
     /// As [`Self::with_reflection_gate`], with the RT lamp shadows' hook before the gate (not
     /// under Physical lighting, where lights.rs installs neither the display-value RTGI hook nor the RT hook).
     pub fn with_rt_shadows_hook() -> Self {
-        Self::build_with(&[], true, true, false, true, false)
+        Self::build_with(&[], true, true, false, true, false, false)
     }
 
     /// The production sources with the subsurface scattering hook (nvforever sss.rs), on
@@ -130,7 +130,7 @@ impl Compiler {
         sss: bool,
         bend_shadows: bool,
     ) -> Self {
-        Self::build_with(remove_invariance, ambient_occlusion_hook, reflection_gate, physical_pbr, false, sss)
+        Self::build_with(remove_invariance, ambient_occlusion_hook, reflection_gate, physical_pbr, false, sss, bend_shadows)
     }
 
     fn build_with(
@@ -140,6 +140,7 @@ impl Compiler {
         physical_pbr: bool,
         rt_shadows_hook: bool,
         sss: bool,
+        bend_shadows: bool,
     ) -> Self {
         let mut compiler = Self {
             cache: ShaderCache::new((), |_, source, _| {

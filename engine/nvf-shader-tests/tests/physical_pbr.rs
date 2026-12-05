@@ -537,7 +537,7 @@ fn grass_and_tree_compile_bindless_with_physical_pbr() {
         let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), *caps)
             .validate(&module)
             .unwrap_or_else(|error| panic!("{}", error.emit_to_string(&wgsl)));
-        Ok(Compiled { module, info })
+        Ok(Compiled { module, info, wgsl: wgsl.to_string() })
     });
     let mut shaders: HashMap<String, AssetId<Shader>> = HashMap::new();
     let mut assets: Assets<Shader> = Assets::default();
