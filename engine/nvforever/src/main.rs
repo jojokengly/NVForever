@@ -3085,6 +3085,39 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     if let Some(job) = benchmark {
         benchmark::install(&mut app, job, launched);
     }
+    // The main app's other schedules and the render app's (ExtractSchedule, Render, the
+    // graph and the core passes) run one system at a time on their thread too, for the
+    // same reason: the multithreaded executor's own work (a task per system, woken on
+    // another thread, a park/unpark storm) cost more than they did (#5237). Systems that
+    // split their own work over the task pools (transform propagation, par_iter) still
+    // do. `NVF_TEST_ALL_EXECUTORS=multi` keeps Bevy's default for them, for measuring one
+    // against the other; not `NVF_PLAY_TEST_`, which the benchmark drops from its child.
+    if std::env::var("NVF_TEST_ALL_EXECUTORS").as_deref() != Ok("multi") {
+        fn one_at_a_time(world: &mut bevy::ecs::world::World) {
+            for (_, schedule) in world.resource_mut::<bevy::ecs::schedule::Schedules>().iter_mut() {
+                schedule.set_executor(bevy::ecs::schedule::SingleThreadedExecutor::new());
+            }
+        }
+        one_at_a_time(app.world_mut());
+        // The loop covers Update too: keep the Update-only aid meaning what it says.
+        if std::env::var("NVF_PLAY_TEST_UPDATE_EXECUTOR").as_deref() == Ok("multi") {
+            app.edit_schedule(Update, |s| {
+                s.set_executor(bevy::ecs::schedule::MultiThreadedExecutor::new());
+            });
+        }
+        // macOS and iOS keep Bevy's executor for the render app: its surface systems are
+        // non-send and must run on the main thread (bevy_render `create_surfaces`).
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        if let Some(render) = app.get_sub_app_mut(bevy::render::RenderApp) {
+            one_at_a_time(render.world_mut());
+            // A new executor flushes deferred commands at the schedule's end, but extract's
+            // must wait for the render thread's `ExtractCommands` (`ExtractPlugin` sets
+            // this; bevy_extract 0.20.1 extract_plugin.rs), or the render thread stalls.
+            render.edit_schedule(bevy::render::ExtractSchedule, |s| {
+                s.set_apply_final_deferred(false);
+            });
+        }
+    }
     let exit = app.run();
     // The device-polling thread ended and waited for before anything else (gpu_poll.rs, #1825):
     // on Linux a thread still polling while `main` returns faults inside the GPU driver's
