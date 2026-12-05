@@ -247,6 +247,7 @@ impl LoopFrame {
 
 struct Ctx<'t> {
     table: &'t FunctionTable,
+    from_source: bool,
     report: Report,
     stmt: usize,
     /// Read the extender's own bytes too (route 1, [`decode_ext`]).
@@ -431,8 +432,14 @@ fn params(c: &mut Ctx<'_>, blob: &[u8], opcode: Option<u16>) -> Option<Vec<Arg>>
 
 fn call(c: &mut Ctx<'_>, on: Option<RefIndex>, opcode: u16, blob: &[u8]) -> Call {
     c.report.calls += 1;
-    if c.table.get(opcode).is_none() {
-        c.issue("unknown_opcode", format!("0x{opcode:04X}"));
+    match c.table.get(opcode) {
+        Some(function) if !c.from_source && function.native_decode_deferred => {
+            c.issue("native_decode_deferred", format!("{} (0x{opcode:04X})", function.name));
+            c.report.raw_args += 1;
+            return Call { on, opcode, has_params: true, args: vec![Arg::Raw(blob.to_vec())] };
+        }
+        None => c.issue("unknown_opcode", format!("0x{opcode:04X}")),
+        _ => {}
     }
     let args = params(c, blob, Some(opcode));
     Call { on, opcode, has_params: args.is_some(), args: args.unwrap_or_default() }
@@ -654,17 +661,21 @@ impl Frame {
 
 /// Decode compiled script bytes.
 pub fn decode(bytes: &[u8], table: &FunctionTable) -> Decoded {
-    run(bytes, table, false)
+    run(bytes, table, false, false)
+}
+
+pub(crate) fn decode_source(bytes: &[u8], table: &FunctionTable) -> Decoded {
+    run(bytes, table, false, true)
 }
 
 /// Decode compiled script bytes, the extender's own statements, calls and lambdas too
 /// (route 1, docs/design/extender-compat.md §5.2): for units that ship no source text.
 pub fn decode_ext(bytes: &[u8], table: &FunctionTable) -> Decoded {
-    run(bytes, table, true)
+    run(bytes, table, true, false)
 }
 
-fn run(bytes: &[u8], table: &FunctionTable, ext: bool) -> Decoded {
-    let mut c = Ctx { table, report: Report::default(), stmt: 0, ext, lambdas: 0 };
+fn run(bytes: &[u8], table: &FunctionTable, ext: bool, from_source: bool) -> Decoded {
+    let mut c = Ctx { table, from_source, report: Report::default(), stmt: 0, ext, lambdas: 0 };
     let (program, statements) = program(&mut c, bytes);
     c.report.statements = statements;
     Decoded { program, report: c.report }

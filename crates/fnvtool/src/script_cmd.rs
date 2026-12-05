@@ -688,7 +688,7 @@ fn compile_all(
             let seed = (!fresh).then_some(Seed { variables: &u.variables, refs: &u.refs, unknown_calls: false });
             let c = compile(u.source.as_deref().unwrap_or(""), &l.table, &env, seed);
             let ours_unit = ScriptUnit { variables: c.variables.clone(), refs: c.refs.clone(), bytes: c.bytes.clone(), ..u.clone() };
-            let ours = decode(&c.bytes, &l.table);
+            let ours = c.decode(&l.table);
             // The shipped bytes read with route 1, so extender lines compare as trees.
             let theirs = fnv_script::decode_ext(&u.bytes, &l.table);
             let a = Decompiler { unit: &ours_unit, table: &l.table, names }.lines(&ours.program);
