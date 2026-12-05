@@ -811,6 +811,7 @@ pub struct Measured {
     font: f64,
     wrap: Option<f64>,
     scale: f64,
+    keep_empty_height: bool,
     size: (f64, f64),
 }
 
@@ -882,11 +883,16 @@ pub fn write_text_sizes_of(ui: &mut Ui, tiles: &[TileId], last: &mut SizesWritte
         let string = tile.get("string").map(Value::text).unwrap_or_default();
         let font = tile.get("font").map_or(0.0, Value::num);
         let wrap = tile.get("wrapwidth").map(Value::num).filter(|w| *w > 0.0);
-        let scale = super::layout::text_scale(ui, t);
+        let scale = super::layout::text_scale(ui, t, size);
+        let keep_empty_height = string.is_empty() && tile.name.eq_ignore_ascii_case("CI_ValueText")
+            && tile.parent.is_some_and(|parent| {
+                let parent = ui.tile(parent);
+                parent.name.eq_ignore_ascii_case("ConditionInfo") && parent.get("_VUI+CNDmax").is_some()
+            });
         let now = (tile.get("width").map(Value::num), tile.get("height").map(Value::num));
         if let Some(m) = last.get(&t) {
             let kept = (!own_width || now.0 == Some(m.size.0)) && (!own_height || now.1 == Some(m.size.1));
-            if m.string == string && m.font == font && m.wrap == wrap && m.scale == scale && kept {
+            if m.string == string && m.font == font && m.wrap == wrap && m.scale == scale && m.keep_empty_height == keep_empty_height && kept {
                 continue;
             }
         }
@@ -894,7 +900,10 @@ pub fn write_text_sizes_of(ui: &mut Ui, tiles: &[TileId], last: &mut SizesWritte
         // room) [observed: hud_menus capture 2026-10-31, 14 x 38]; another empty text
         // (the files', a mod's) measures nothing, as before [design: not captured].
         let measured = if string.is_empty() && Some(t) != title {
-            (0.0, 0.0)
+            // [design] Vanilla UI Plus computes the condition meter's height and
+            // position from this sibling. Keep one line high even though the
+            // value itself is displayed by the meter and has no text width.
+            (0.0, if keep_empty_height { size(font, " ", None).1 } else { 0.0 })
         } else {
             let (width, height) = size(font, &string, wrap.map(|w| w / scale));
             (width * scale, height * scale)
@@ -905,7 +914,7 @@ pub fn write_text_sizes_of(ui: &mut Ui, tiles: &[TileId], last: &mut SizesWritte
         if own_height {
             ui.set_trait(t, "height", Value::Num(measured.1));
         }
-        last.insert(t, Measured { string, font, wrap, scale, size: measured });
+        last.insert(t, Measured { string, font, wrap, scale, keep_empty_height, size: measured });
         written += 1;
     }
     written
@@ -1352,8 +1361,11 @@ mod tests {
 
         let source = MemSource::default().with("menu.xml", r#"
             <menu name="InventoryMenu">
-                <rect name="ConditionInfo"><user5>0.5</user5>
-                    <rect name="ConditionMeter"><width>120</width><height>20</height></rect>
+                <rect name="ConditionInfo"><user5>0.5</user5><_VUI+CNDmax>90</_VUI+CNDmax>
+                    <text name="CI_ValueText"><string></string></text>
+                    <rect name="ConditionMeter"><width>120</width>
+                      <height><copy src="sibling" trait="height"/><mul>0.3</mul><add>10</add></height>
+                    </rect>
                     <text name="ConditionLabel"><string><copy src="parent" trait="user5"/><mul>90</mul></string>
                       <zoom>80</zoom><brightness>0</brightness></text>
                     <text name="ConditionLabelDiv"><string>/</string>
@@ -1369,11 +1381,16 @@ mod tests {
         let menu = ui.load_menu(&source, "menu.xml").unwrap();
         let mut measured = SizesWritten::new();
         let size = |_: f64, s: &str, _: Option<f64>| (s.len() as f64 * 10.0, 20.0);
-        for (zoom, divider_left, max_left) in [(80.0, 16.0, 24.0), (50.0, 10.0, 15.0)] {
+        for (zoom, width, factor, divider_left, max_left) in
+            [(80.0, 120.0, 0.8, 16.0, 24.0), (50.0, 120.0, 0.5, 10.0, 15.0), (80.0, 33.0, 0.5, 10.0, 15.0)]
+        {
             ui.set_float("InventoryMenu/ConditionInfo/ConditionLabel/zoom", zoom);
+            ui.set_float("InventoryMenu/ConditionInfo/ConditionMeter/width", width);
             ui.update();
             write_text_sizes(&mut ui, menu, &mut measured, &size);
             ui.update();
+            assert_eq!(ui.get_float("InventoryMenu/ConditionInfo/CI_ValueText/width"), Some(0.0));
+            assert_eq!(ui.get_float("InventoryMenu/ConditionInfo/ConditionMeter/height"), Some(16.0));
             let (pieces, _) = pieces(&ui, menu, &size, Select::Whole { kept: &[], strip: None }, true);
             let check = |index: usize, text: &str, left: f64, factor: f32| {
                 let piece = &pieces[index];
@@ -1381,7 +1398,6 @@ mod tests {
                 assert_eq!(piece.rect.left, left);
                 assert_eq!(piece.rect.width, f64::from(factor * text.len() as f32 * 10.0));
             };
-            let factor = (zoom / 100.0) as f32;
             check(0, "45", 0.0, factor);
             check(1, "/", divider_left, factor);
             check(2, "90", max_left, factor);

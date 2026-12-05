@@ -1216,7 +1216,7 @@ fn is_map_head(on_map_marker: bool, name: &str) -> bool {
     on_map_marker && crate::coop_mates::is_head(name)
 }
 
-fn piece_from_item(ui: &Ui, item: &layout::DrawItem, whole: bool, strip: bool, resolve_font: &dyn Fn(f64) -> u8) -> Option<Piece> {
+fn piece_from_item(ui: &Ui, item: &layout::DrawItem, whole: bool, strip: bool, resolve_font: &dyn Fn(f64) -> u8, measure: &layout::Measure<'_>) -> Option<Piece> {
     if !item.visible || item.alpha <= 0.0 {
         return None;
     }
@@ -1240,7 +1240,7 @@ fn piece_from_item(ui: &Ui, item: &layout::DrawItem, whole: bool, strip: bool, r
             Look::Picture { name: image.filename.trim().to_string(), source, fit }
         }
         Kind::Text(text) if !text.string.is_empty() => {
-            Look::Text { string: text.string.clone(), font: resolve_font(text.font), wrap: text.wrapwidth.filter(|w| *w > 0.0), alignment: text.alignment, scale: layout::text_scale(ui, item.tile) as f32 }
+            Look::Text { string: text.string.clone(), font: resolve_font(text.font), wrap: text.wrapwidth.filter(|w| *w > 0.0), alignment: text.alignment, scale: layout::text_scale(ui, item.tile, measure) as f32 }
         }
         // A model with the whole menu drawn (T12 leftovers, `super::model`); the mods'
         // nif tiles with the switch off are not drawn, as in T5 [design].
@@ -1302,7 +1302,7 @@ pub(super) fn inventory_search_caret(ui: &Ui, bar: TileId, fonts: &mut FontKit<'
     let (width, height) = measure(font, &text.string, text.wrapwidth);
     item.rect.width = width;
     item.rect.height = height;
-    piece_from_item(ui, &item, true, false, &|_| number)
+    piece_from_item(ui, &item, true, false, &|_| number, &measure)
 }
 
 /// [`pieces`] with an explicit font-ID resolver (`resolve_font`), used when `xfonts`
@@ -1342,7 +1342,7 @@ pub fn pieces_with_fonts(
             continue;
         }
         let strip = matches!(select, Select::Whole { strip: Some(s), .. } if s == item.tile);
-        let Some(piece) = piece_from_item(ui, &item, whole, strip, resolve_font) else { continue };
+        let Some(piece) = piece_from_item(ui, &item, whole, strip, resolve_font, measure) else { continue };
         out.push(piece);
         if let Some(r) = root {
             drawn_roots.insert(r);
@@ -1370,7 +1370,7 @@ pub(crate) fn projected_pieces(
     }
     let mut out = Vec::new();
     for item in layout::layout_isolated(ui, root, measure, t15) {
-        let Some(mut piece) = piece_from_item(ui, &item, true, false, &font_number) else { continue };
+        let Some(mut piece) = piece_from_item(ui, &item, true, false, &font_number, measure) else { continue };
         piece.rect.left -= viewport.x;
         piece.rect.top -= viewport.y;
         if ![piece.rect.left, piece.rect.top, piece.rect.width, piece.rect.height].into_iter().all(f64::is_finite) {

@@ -239,25 +239,34 @@ fn text_zoom(tile: &Tile) -> f64 {
     if zoom > 0.0 && zoom.is_finite() { zoom / 100.0 } else { 1.0 }
 }
 
-/// [design] The TrueCondition prefab places three small runs over the meter and
-/// each run reads the width of the one before it. Honor its zoom in both the
-/// measured traits and the glyphs. Stock menu labels retain their native sizing.
-pub(super) fn text_scale(ui: &Ui, id: TileId) -> f64 {
+fn is_condition_run(tile: &Tile) -> bool {
+    ["ConditionLabel", "ConditionLabelDiv", "ConditionLabelMax"]
+        .iter().any(|name| tile.name.eq_ignore_ascii_case(name))
+}
+
+/// [design] The TrueCondition prefab lays three runs side by side on a dark
+/// screen, using the condition meter as backing. Use the same scale for authored
+/// width expressions and drawing, and keep the last glyph inside the backing.
+pub(super) fn text_scale(ui: &Ui, id: TileId, measure: &Measure<'_>) -> f64 {
     let tile = ui.tile(id);
-    let condition_name = ["ConditionLabel", "ConditionLabelDiv", "ConditionLabelMax"]
-        .iter().any(|name| tile.name.eq_ignore_ascii_case(name));
-    if condition_name && tile.parent.is_some_and(|parent| {
-        let parent = ui.tile(parent);
-        parent.name.eq_ignore_ascii_case("ConditionInfo")
-            && parent.children.iter().any(|&child| {
-                let child = ui.tile(child);
-                child.live && child.name.eq_ignore_ascii_case("ConditionMeter")
-            })
-    }) {
-        text_zoom(tile).clamp(0.01, 1.0)
-    } else {
-        1.0
+    let Some(parent) = tile.parent.map(|parent| ui.tile(parent))
+        .filter(|parent| is_condition_run(tile) && parent.name.eq_ignore_ascii_case("ConditionInfo")) else { return 1.0 };
+    let Some(meter) = parent.children.iter().map(|&child| ui.tile(child))
+        .find(|child| child.live && child.name.eq_ignore_ascii_case("ConditionMeter")) else { return 1.0 };
+    let authored = text_zoom(tile).clamp(0.01, 1.0);
+    // [design] Reserve room for the authored inset and a small gap after the digits.
+    let available = number(meter, "width", 0.0) - 8.0;
+    if available <= 0.0 {
+        return authored;
     }
+    let width: f64 = parent.children.iter().map(|&child| ui.tile(child))
+        .filter(|run| run.live && is_condition_run(run))
+        .map(|run| {
+            let text = run.get("string").map(Value::text).unwrap_or_default();
+            let (width, _) = measure(number(run, "font", 0.0), &text, None);
+            width * text_zoom(run).clamp(0.01, 1.0)
+        }).sum();
+    if width > available { authored * available / width } else { authored }
 }
 
 fn kind(tile: &Tile) -> Kind {
