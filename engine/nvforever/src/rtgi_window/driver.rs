@@ -247,6 +247,7 @@ pub(super) struct Frame<'w, 's> {
     world: Option<Res<'w, WorldData>>,
     data: Option<Res<'w, GameData>>,
     request: Option<Res<'w, RtgiRequest>>,
+    sky: Option<Res<'w, crate::sky::SkyState>>,
     camera: Query<'w, 's, &'static GlobalTransform, crate::fly::WorldCamera>,
 }
 
@@ -300,7 +301,7 @@ pub(super) fn drive(mut commands: Commands, mut driver: ResMut<Driver>, frame: F
         }),
         Some(_) => {}
     }
-    hand_sky(d, &capture);
+    hand_sky(d, &capture, frame.sky.as_deref());
     poll(d, here, &mut commands);
     if let Some(streamer) = frame.streamer.as_deref() {
         hand_lamps(d, here, &capture, streamer, shared_gen);
@@ -480,14 +481,36 @@ pub(super) fn writes(there: Option<(Place, u64)>, new: (Place, u64)) -> bool {
 /// directionals' few entities, read on the main thread) handed to the render world where they moved
 /// past schedule.rs `SKY_STEP` since the last handed on: it lights the window's kernel with them
 /// (render.rs), so that the bounce follows the sun and the weather without another scene [design].
-fn hand_sky(d: &mut Driver, capture: &Capture) {
+fn hand_sky(d: &mut Driver, capture: &Capture, sky_state: Option<&crate::sky::SkyState>) {
     let seen = match capture.lighting().sky(CaptureLimits::default().lamps) {
         Ok(seen) => seen,
         Err(why) => return d.say("sky", format!("rtgi window: the exterior's light not read ({why}); the kernel keeps the last")),
     };
     // In the order a scene's light has them (assemble.rs `light_of`).
-    let directionals = light_of(seen.ambient, Vec::new(), seen.directionals).0.directionals;
-    let ambient = nvf_rtgi::V3(seen.ambient);
+    let mut directionals = light_of(seen.ambient, Vec::new(), seen.directionals).0.directionals;
+    let mut ambient = nvf_rtgi::V3(seen.ambient);
+    if let Some(ov) = sky_state.and_then(|s| s.codemod_override.as_deref()) {
+        if let Some(tint) = ov.rtgi_tint {
+            ambient = nvf_rtgi::V3([ambient.0[0] * tint[0], ambient.0[1] * tint[1], ambient.0[2] * tint[2]]);
+            for dir in &mut directionals {
+                dir.display = nvf_rtgi::V3([
+                    dir.display.0[0] * tint[0],
+                    dir.display.0[1] * tint[1],
+                    dir.display.0[2] * tint[2],
+                ]);
+            }
+        }
+        if let Some(mult) = ov.rtgi_bounce_multiplier {
+            ambient = nvf_rtgi::V3([ambient.0[0] * mult, ambient.0[1] * mult, ambient.0[2] * mult]);
+            for dir in &mut directionals {
+                dir.display = nvf_rtgi::V3([
+                    dir.display.0[0] * mult,
+                    dir.display.0[1] * mult,
+                    dir.display.0[2] * mult,
+                ]);
+            }
+        }
+    }
     if d.sky.as_ref().is_some_and(|s| !schedule::sky_moved((s.ambient, &s.directionals), (ambient, &directionals))) {
         return;
     }
