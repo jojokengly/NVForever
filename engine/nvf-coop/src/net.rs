@@ -84,6 +84,7 @@ pub const MAGIC: [u8; 4] = *b"NVCO";
 /// 142: a player's state carries its flashlight's look ([`PlayerState::light`], while
 /// [`flag::LIGHT`] is set).
 /// 150 adds the explosion item (`repl::Blast`, item kind 0x13, both ways), on main.
+/// 159 adds the host's extra-games choice to the reliable effects ([`crate::repl::Effect::Games`], tag 9).
 /// 161: [`more_flag::LOADING`] (a state sent behind a loading screen) and the senders of
 /// [`more_flag::COMBAT`] and [`more_flag::NO_TRAVEL`] now mean something to the receiver.
 /// A game joins only a host of exactly its own version, so a build with the item and one
