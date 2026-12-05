@@ -16,6 +16,33 @@ use std::{
     time::Duration,
 };
 
+/// Pass a value already computed by the live engine through the M3a hook chain.
+pub(crate) fn hook(
+    script: Option<&mut crate::script::ScriptState>,
+    sim: &mut crate::sim::SimState,
+    hook: fnv_game::code_mod::Hook,
+    original: f32,
+) -> f32 {
+    let Some(rt) = script
+        .and_then(|state| state.rt.as_mut())
+        .filter(|rt| rt.codemods.as_ref().is_some_and(|mods| mods.host.is_some()))
+    else {
+        return original;
+    };
+    let base = f64::from(original);
+    let result = crate::script::with_world(rt, sim, |rt| rt.game.code_mod_hook(hook, base));
+    if result.to_bits() == base.to_bits() {
+        original
+    } else {
+        result as f32
+    }
+}
+
+mod preferences;
+mod ui_xml;
+pub(crate) use preferences::display as config_value_text;
+pub(crate) use ui_xml::MenuSource;
+
 type Records = BTreeMap<String, CodeModSaveState>;
 
 #[derive(Default)]
@@ -30,7 +57,13 @@ pub struct Launch {
     discovery: Discovery,
     plan: Plan,
     vfs: Arc<Vfs>,
-    dev_folder: Option<PathBuf>,
+    options: DiscoveryOptions,
+    home: Option<preferences::Home>,
+    legacy: Settings,
+    ini: preferences::Ini,
+    order: Vec<String>,
+    plugins: Vec<String>,
+    schemas: BTreeMap<String, fnv_codemod::ConfigSchema>,
 }
 
 impl Launch {
@@ -41,7 +74,7 @@ impl Launch {
         dev_folder: Option<&Path>,
     ) -> Option<Self> {
         let root = home.map(|home| home.root.as_path());
-        let settings = match root.map(Settings::read).transpose() {
+        let legacy = match root.map(Settings::read).transpose() {
             Ok(settings) => settings.unwrap_or_default(),
             Err(error) => {
                 warn!("codemod[host]: could not read settings: {error:#}");
@@ -83,20 +116,213 @@ impl Launch {
                 warn!("codemod[host]: could not read load order: {error:#}");
                 None
             });
-        let plan = fnv_codemod::resolve(
-            &discovery,
-            &settings,
-            &options,
-            order.as_deref().unwrap_or_default(),
-            plugins,
-        );
-        Some(Self {
+        let home = root.and_then(|path| match preferences::Home::open(path) {
+            Ok(home) => Some(home),
+            Err(error) => {
+                warn!("codemod[host]: could not anchor settings directory: {error}");
+                None
+            }
+        });
+        let ini = home
+            .as_ref()
+            .map_or_else(preferences::Ini::default, |home| {
+                home.read().unwrap_or_else(|error| {
+                    warn!("codemod[host]: could not read codemods.ini: {error}");
+                    preferences::Ini::default()
+                })
+            });
+        let schemas = discovery
+            .packages
+            .iter()
+            .filter_map(|(id, package)| {
+                if !package.manifest.permissions.contains("config") {
+                    return None;
+                }
+                match package.config_schema() {
+                    Ok(schema) => Some((id.clone(), schema)),
+                    Err(error) => {
+                        warn!("codemod[{id}]: could not read config.toml: {error:#}");
+                        None
+                    }
+                }
+            })
+            .collect();
+        let mut launch = Self {
             discovery,
-            plan,
+            plan: Plan::default(),
             vfs,
-            dev_folder,
-        })
+            options,
+            home,
+            legacy,
+            ini,
+            order: order.unwrap_or_default(),
+            plugins: plugins.to_vec(),
+            schemas,
+        };
+        launch.resolve();
+        Some(launch)
     }
+
+    fn resolve(&mut self) {
+        let mods = self
+            .discovery
+            .packages
+            .keys()
+            .map(|id| (id.clone(), self.enabled(id)))
+            .collect();
+        let settings = Settings {
+            mods,
+            enabled: self.legacy.enabled,
+            visual_budget_ms: self.legacy.visual_budget_ms,
+        };
+        self.plan = fnv_codemod::resolve(
+            &self.discovery,
+            &settings,
+            &self.options,
+            &self.order,
+            &self.plugins,
+        );
+        if settings.enabled {
+            for (id, reason) in &mut self.plan.disabled {
+                if settings.mods.get(id) == Some(&false) {
+                    *reason = "off in codemods.ini or permissions have not been approved".into();
+                }
+            }
+        }
+    }
+
+    pub(crate) fn packages(&self) -> impl Iterator<Item = (&str, &fnv_codemod::Package)> {
+        self.discovery
+            .packages
+            .iter()
+            .map(|(id, package)| (id.as_str(), package))
+    }
+
+    pub(crate) fn enabled(&self, id: &str) -> bool {
+        let Some(package) = self.discovery.packages.get(id) else {
+            return false;
+        };
+        self.legacy.enabled
+            && (self.discovery.dev_id() == Some(id)
+                || self.ini.enabled(id, &permissions(package)))
+    }
+
+    pub(crate) fn can_toggle(&self, id: &str) -> bool {
+        self.home.is_some() && self.legacy.enabled && self.discovery.dev_id() != Some(id)
+    }
+
+    pub(crate) fn can_configure(&self, id: &str) -> bool {
+        self.home.is_some()
+            && self.enabled(id)
+            && self.discovery.packages[id]
+                .manifest
+                .permissions
+                .contains("config")
+    }
+
+    pub(crate) fn disabled_reason(&self, id: &str) -> Option<&str> {
+        self.enabled(id)
+            .then(|| self.plan.disabled.get(id).map(String::as_str))
+            .flatten()
+    }
+
+    pub(crate) fn schema(&self, id: &str) -> Option<&fnv_codemod::ConfigSchema> {
+        self.schemas.get(id)
+    }
+
+    pub(crate) fn configurable_value(
+        &self,
+        id: &str,
+        key: &str,
+        row: &fnv_codemod::ConfigKey,
+    ) -> String {
+        self.ini.value(id, key, row)
+    }
+
+    pub(crate) fn set_enabled(&mut self, id: &str, approved: Option<&str>) -> std::io::Result<()> {
+        if !self.can_toggle(id) {
+            return Err(std::io::Error::other("code mod cannot be toggled"));
+        }
+        let package = self
+            .discovery
+            .packages
+            .get(id)
+            .ok_or_else(|| std::io::Error::other("unknown code mod"))?;
+        if approved.is_some_and(|summary| summary != permissions(package)) {
+            return Err(std::io::Error::other("code-mod permissions changed"));
+        }
+        self.ini =
+            preferences::Ini::enable(self.home.as_ref().expect("settings home"), id, approved)?;
+        self.resolve();
+        Ok(())
+    }
+
+    fn set_config(&mut self, id: &str, key: &str, text: &str) -> std::io::Result<PathBuf> {
+        if !self.can_configure(id) {
+            return Err(std::io::Error::other(
+                "code mod is disabled or has no settings home",
+            ));
+        }
+        let value = self
+            .schema(id)
+            .and_then(|schema| schema.keys.get(key))
+            .and_then(|row| preferences::validated_text(row, text))
+            .ok_or_else(|| std::io::Error::other("invalid code-mod setting value"))?;
+        let home = self.home.as_ref().expect("settings home");
+        self.ini = home.edit(&[(id, key, &value)])?;
+        Ok(home.path.clone())
+    }
+
+    pub(crate) fn xml(&self) -> Vec<(&str, Vec<fnv_codemod::UiXml>)> {
+        self.plan
+            .order
+            .iter()
+            .filter_map(|id| match self.discovery.packages[id].ui_xml() {
+                Ok(files) if !files.is_empty() => Some((id.as_str(), files)),
+                Ok(_) => None,
+                Err(error) => {
+                    warn!("codemod[{id}]: could not read UI XML: {error:#}");
+                    None
+                }
+            })
+            .collect()
+    }
+}
+
+pub(crate) fn permissions(package: &fnv_codemod::Package) -> String {
+    package
+        .manifest
+        .permissions
+        .iter()
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+pub(crate) fn change_config(
+    world: &mut World,
+    id: &str,
+    key: &str,
+    text: &str,
+) -> std::io::Result<()> {
+    let home = world.resource_mut::<Launch>().set_config(id, key, text)?;
+    if world.contains_resource::<crate::sim::SimState>() {
+        world.resource_scope(|world, mut sim: Mut<crate::sim::SimState>| {
+            if let Some(rt) = world
+                .get_resource_mut::<crate::script::ScriptState>()
+                .and_then(|state| state.into_inner().rt.as_mut())
+            {
+                crate::script::with_world(rt, &mut sim, |rt| {
+                    if let Some(host) = rt.codemods.as_ref().and_then(|mods| mods.host.as_ref()) {
+                        host.lock()
+                            .unwrap()
+                            .reload_config(&home, Some(&mut rt.game));
+                    }
+                });
+            }
+        });
+    }
+    Ok(())
 }
 
 enum PlannedState {
@@ -154,7 +380,7 @@ impl Session {
             if let Some(id) = launch.discovery.dev_id() {
                 if launch.plan.order.iter().any(|planned| planned == id) {
                     session.dev = launch
-                        .dev_folder
+                        .options.dev_override
                         .clone()
                         .map(|folder| (id.to_owned(), launch.discovery.packages[id].pin(folder)));
                 }
@@ -519,3 +745,6 @@ pub fn frame_times(script: &crate::script::ScriptState, frame: u32) -> BTreeMap<
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+#[cfg(test)]
+pub(crate) mod m3b_tests;

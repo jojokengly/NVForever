@@ -53,6 +53,10 @@ pub trait Source {
             None => xml::parse(&xml::decode(&self.read(path)?)),
         })
     }
+    /// [design] Whether UIO prefab rules may add includes to this document.
+    fn allows_uio_prefab_edits(&self, _path: &str) -> bool {
+        true
+    }
     /// [design] Startup may prepare documents reached by loading the selected menus,
     /// using the already evaluated UIO decisions (including tile selectors).
     fn warm_menu_documents(&mut self, _roots: Vec<String>, _decisions: &[crate::uio::Decision]) {}
@@ -1475,6 +1479,9 @@ impl Ui {
         let mut doc = src.read_doc(path)?;
         for w in &doc.warnings {
             self.warnings.push(format!("{path}: {w}"));
+        }
+        if !src.allows_uio_prefab_edits(path) {
+            return Some(doc);
         }
         // [design] Patch prefab syntax before fill/expansion, including named tiles in
         // template bodies that have no TileId until a template is instantiated.

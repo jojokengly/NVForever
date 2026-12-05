@@ -2617,7 +2617,7 @@ pub(crate) fn run_scripts(
                     // `Game::take_session`). Run after the restore, a mod whose timer the
                     // save holds at its end (Just Assorted Mods' fTimerStart) skipped it
                     // and MCM's list was empty after every load (issue #2944).
-                    tiles.load(&mut rt.game, &sim.world);
+                    tiles.load(&mut rt.game, &sim.world, code_mods.as_deref());
                     with_world(&mut rt, &mut sim, start_menu_frames);
                     rt.start_frames_before_load = true;
                     #[cfg(test)]
@@ -2641,7 +2641,7 @@ pub(crate) fn run_scripts(
                             if let Some(doors) = doors.as_deref_mut() {
                                 doors.rest_as_restored(&sim);
                             }
-                            tiles.load(&mut rt.game, &sim.world);
+                            tiles.load(&mut rt.game, &sim.world, code_mods.as_deref());
                             // The game's state the engine's part of the save holds goes
                             // back before the load's handlers run, so theirs wins: the
                             // custom map marker (`pipboy::data`, #1954).
@@ -2690,7 +2690,7 @@ pub(crate) fn run_scripts(
                     }
                 }
                 if rt.game.ui_files.is_none() {
-                    tiles.load(&mut rt.game, &sim.world);
+                    tiles.load(&mut rt.game, &sim.world, code_mods.as_deref());
                 }
                 if !restored {
                     if code_mods.is_some() {
