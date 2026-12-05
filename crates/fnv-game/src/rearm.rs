@@ -525,6 +525,7 @@ mod tests {
             kind: ItemKind::Weapon,
             value: None,
             money: None,
+            auto_worth: None,
             weight: None,
             slots: None,
             projectile: projectile.then_some(FormId(1)),
