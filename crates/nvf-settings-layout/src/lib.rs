@@ -344,6 +344,7 @@ pub const SECTIONS: &[Section] = &[
             "volumetric-clouds",
             "volumetric-light",
             "volumetric-light-strength",
+            "interior-beams",
             "aerial-perspective",
             "night-sky-detail",
             "heat-haze",

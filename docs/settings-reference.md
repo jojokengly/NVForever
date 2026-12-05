@@ -1517,6 +1517,18 @@ below cover them all.
 - 0 % to 200 % in steps of 10 %, 100 % by default; greyed while Volumetric light is off.
 - Registered in `engine/nvforever/src/settings.rs`
 
+### `interior-beams`: Interior light beams (experimental)
+
+- On the page: Daylight through windows shows as soft beams in the air indoors, in place of the flat ray cards. Not in the original.
+- Choices: Off and High. Off is the default in every preset. The row takes effect in the current room.
+- In full: while the row is High, the whole view is drawn through the HDR picture (fp16),
+  indoors and outdoors alike, so going through a door does not switch the camera's picture
+  format; Off gives the view back to the other rows' choice [design, #4698]. So with High the
+  passes that run only on an HDR view (subsurface scattering's screen pass, when that row is
+  on) run outdoors too, as they do with the volumetric clouds or the light in the air.
+- Command line: `--graphics-only interior-beams` selects High for a run.
+- Registered in `engine/nvforever/src/settings.rs`
+
 ### `physical-pbr`: Physical lighting (experimental)
 
 - On the page: On: light, sky, fog and exposure follow physical rules instead of the

@@ -1569,6 +1569,19 @@ fn register_graphics_rows(app: &mut App, frame_generation: bool) {
         Setting { key: CLOUDS_KEY, group: GROUP_GRAPHICS, label: "Volumetric clouds (experimental)", note: CLOUDS_NOTE, switches: "--graphics-only", get: |_| false, set: |_, _| {}, slider: None },
         ChoiceList { names: |_| CLOUD_CHOICES.iter().map(|c| (*c).to_string()).collect(), chosen: clouds_chosen, pick: take_clouds, save: clouds_chosen, load: take_clouds, ask_keep: false },
     );
+    add_choice_list(
+        app,
+        Setting {
+            key: "interior-beams", group: GROUP_GRAPHICS, label: "Interior light beams (experimental)",
+            note: "Daylight through windows shows as soft beams in the air indoors, in place of the flat ray cards. Not in the original.",
+            switches: "--graphics-only", get: |_| false, set: |_, _| {}, slider: None,
+        },
+        ChoiceList {
+            names: |_| ["Off", "High"].map(str::to_owned).into(),
+            chosen: interior_beams_chosen, pick: take_interior_beams,
+            save: interior_beams_chosen, load: take_interior_beams, ask_keep: false,
+        },
+    );
     let switches: [Switch; 29] = [
         (
             "fine-shadows",
@@ -2027,6 +2040,22 @@ fn take_ao(world: &mut World, text: &str) -> bool {
         g.ambient_occlusion = true;
         g.ambient_occlusion_level = level;
     }
+    true
+}
+
+/// The Interior light beams row's choice: High or Off (`Graphics::interior_beams`, #4698).
+fn interior_beams_chosen(world: &World) -> String {
+    if world.resource::<Graphics>().interior_beams { "High" } else { "Off" }.into()
+}
+
+/// Take the Interior light beams row's choice by its name, in any case; another name is refused.
+fn take_interior_beams(world: &mut World, text: &str) -> bool {
+    let want = match text.trim() {
+        text if text.eq_ignore_ascii_case("High") => true,
+        text if text.eq_ignore_ascii_case("Off") => false,
+        _ => return false,
+    };
+    world.resource_mut::<Graphics>().interior_beams = want;
     true
 }
 
