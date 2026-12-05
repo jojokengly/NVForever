@@ -1076,6 +1076,9 @@ impl FormCheck for HostForms {
     fn item(&self, form: u32) -> bool {
         self.sig(form).is_some_and(|s| ITEM_SIGS.contains(&s))
     }
+    fn caravan_card(&self, form: u32) -> bool {
+        self.sig(form) == Some(*b"CCRD")
+    }
     fn explosion(&self, form: u32) -> bool {
         self.sig(form) == Some(*b"EXPL")
     }
