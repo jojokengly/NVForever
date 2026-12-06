@@ -41,6 +41,7 @@ shipped in `FalloutNV.esm` (such as `fKnockbackForceMax`) are not seeded here.
 | `FCharacterDefaultTurningSpeed` | `Float` | `90.0` | `[documented: https://geckwiki.com/index.php?title=Complete_List_of_GameSettings, "fCharacterDefaultTurningSpeed, 90.000000"; setting name also on https://geckwiki.com/index.php?title=Settings, docs/spec-notes/actors.md §8.9]` | None yet (`actors.md §8.9` keeps `WALK_TURN_RATE`) |
 | `iAntiCheatDuration` | `Int` | `60` | `[documented: https://geckwiki.com/index.php?title=Complete_List_of_GameSettings, "iAntiCheatDuration, 60.000000"]` | None yet (script/console store parity) |
 | `fSeenDataUpdateRadius` | `Float` | `1024.0` | `[documented: https://geckwiki.com/index.php?title=Complete_List_of_GameSettings, "fSeenDataUpdateRadius, 1024.000000"]` | None yet (script/console store parity) |
+| `fPlayerPipBoyLightTimer` | `Float` | `0.8` | `[documented: https://geckwiki.com/index.php?title=Complete_List_of_GameSettings, "fPlayerPipBoyLightTimer, 0.800000"]` | `engine/nvf-play/src/flashlight.rs` (`menu_key` hold threshold via `World::setting_f32`) |
 
 ## 3. Vanilla impact
 

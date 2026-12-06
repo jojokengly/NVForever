@@ -335,3 +335,35 @@ fn in_memory_mod_files_session_writes_apply_modular_inis_and_game_settings() {
     assert_eq!(g.world.setting_value("sOwnedStringSetting"), Some(&Setting::Str("FromMemory".into())));
     assert_eq!(eval_expr(&mut g, r#"StewVal "bPowerArmorNeedsNoTraining:Tweaks""#), XVal::Num(1.0));
 }
+
+#[test]
+fn player_pipboy_light_timer_default_and_stewie_modular_gmst_override() {
+    let roots = TempDataRoots::new("fpbl");
+    let mut f = fixture();
+
+    // 1. Default without any modular INI: GetGameSetting "fPlayerPipBoyLightTimer" returns 0.8.
+    let mut g_default = Game::new(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), GameConfig::default());
+    let default_val = match eval_expr(&mut g_default, r#"GetGameSetting "fPlayerPipBoyLightTimer""#) {
+        XVal::Num(n) => n,
+        other => panic!("expected numeric fPlayerPipBoyLightTimer default, got {other:?}"),
+    };
+    assert!((default_val - 0.8).abs() < 1e-5, "expected default 0.8, got {default_val}");
+
+    // 2. With Faster Pip-Boy Light ESPless (`GameSettings\FPBL.ini`):
+    //    both FormStore (SimState::new path) and Game::new apply 1 override and report 0.3.
+    roots.write(
+        "NVSE/Plugins/Tweaks/GameSettings/FPBL.ini",
+        "[GameSettings]\n;Modify value below to your preference, mod's default value = 0.2\nfPlayerPipBoyLightTimer=0.3\n",
+    );
+
+    let (files, applied) = fnv_game::stewie_inis::apply_modular_game_settings_to_forms_from_roots(&mut f.forms, std::slice::from_ref(&roots.data));
+    assert_eq!((files, applied), (1, 1), "FPBL.ini must apply 1 built-in GMST override");
+    assert_eq!(f.forms.setting_f32("fPlayerPipBoyLightTimer"), Some(0.3));
+
+    let mut g_mod = Game::new(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), GameConfig::default());
+    let mod_val = match eval_expr(&mut g_mod, r#"GetGameSetting "fPlayerPipBoyLightTimer""#) {
+        XVal::Num(n) => n,
+        other => panic!("expected numeric fPlayerPipBoyLightTimer override, got {other:?}"),
+    };
+    assert!((mod_val - 0.3).abs() < 1e-5, "expected overridden 0.3, got {mod_val}");
+}
