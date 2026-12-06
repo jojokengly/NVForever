@@ -3104,7 +3104,10 @@ impl content::Host for Data {
         self.v02_stage("content", "content.define", false)?;
         let name = LayerName::new(&name).map_err(|e| invalid_arg(e.to_string()))?;
         let owner = self.scope.owner.clone();
-        let removed = self.scope.state().clear_layer(&owner, &name);
+        let removed = self
+            .scope
+            .state()
+            .clear_layer_prefix(&owner, "content.form:", &name);
         self.scope.state().record_phase2c_command(
             &owner,
             Phase2cCommand::ClearFormLayer {

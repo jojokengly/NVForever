@@ -2054,14 +2054,39 @@ fn parse_vec3(v: &Value, field: &str) -> Result<Vec3> {
 fn opt_u16(t: &Table, k: &str) -> Result<Option<u16>> {
     match t.get::<Value>(k)? {
         Value::Nil => Ok(None),
-        v => Ok(Some(num(&v, k)? as u16)),
+        v => {
+            let n = num(&v, k)?;
+            if !n.is_finite() || n.fract() != 0.0 || n < 0.0 || n > f32::from(u16::MAX) {
+                return Err(Error::RuntimeError(format!("{k} out of u16 range")));
+            }
+            Ok(Some(n as u16))
+        }
     }
 }
 
 fn opt_u8(t: &Table, k: &str) -> Result<Option<u8>> {
     match t.get::<Value>(k)? {
         Value::Nil => Ok(None),
-        v => Ok(Some(num(&v, k)? as u8)),
+        v => {
+            let n = num(&v, k)?;
+            if !n.is_finite() || n.fract() != 0.0 || n < 0.0 || n > f32::from(u8::MAX) {
+                return Err(Error::RuntimeError(format!("{k} out of u8 range")));
+            }
+            Ok(Some(n as u8))
+        }
+    }
+}
+
+fn opt_i8(t: &Table, k: &str) -> Result<Option<i8>> {
+    match t.get::<Value>(k)? {
+        Value::Nil => Ok(None),
+        v => {
+            let n = num(&v, k)?;
+            if !n.is_finite() || n.fract() != 0.0 || n < f32::from(i8::MIN) || n > f32::from(i8::MAX) {
+                return Err(Error::RuntimeError(format!("{k} out of i8 range")));
+            }
+            Ok(Some(n as i8))
+        }
     }
 }
 
@@ -2288,7 +2313,7 @@ fn install_content(lua: &Lua) -> Result<()> {
                     let f = pair?;
                     factions.push(NpcFactionRank {
                         faction: opt_u32(&f, "faction")?.unwrap_or(0),
-                        rank: opt_i32(&f, "rank")?.unwrap_or(0) as i8,
+                        rank: opt_i8(&f, "rank")?.unwrap_or(0),
                     });
                 }
             }

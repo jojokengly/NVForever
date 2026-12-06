@@ -267,7 +267,7 @@ pub struct SaveBody<G> {
     pub engine: EngineSnapshot,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "codemod_limits::records")]
     pub codemods: BTreeMap<String, CodeModSaveState>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_runtime_forms_v1")]
     pub runtime_forms_v1: Option<RuntimeFormsSection>,
 }
 
@@ -286,6 +286,58 @@ pub const CODEMOD_RUNTIME_FORM_END: u32 = 0xFE80_0000;
 /// Returns `true` if `id` is a Code Mods 0.2 runtime-defined FormID.
 pub const fn is_codemod_runtime_form(id: u32) -> bool {
     id >= CODEMOD_RUNTIME_FORM_BASE && id < CODEMOD_RUNTIME_FORM_END
+}
+
+/// Maximum bindings permitted in a `runtime_forms_v1` save section (matches the 32,768 FormID range).
+pub const MAX_RUNTIME_FORM_BINDINGS: usize = (CODEMOD_RUNTIME_FORM_END - CODEMOD_RUNTIME_FORM_BASE) as usize;
+const MAX_RUNTIME_MOD_ID_LEN: usize = 128;
+const MAX_RUNTIME_KEY_LEN: usize = 128;
+const MAX_RUNTIME_KIND_LEN: usize = 32;
+const MAX_RUNTIME_NAME_LEN: usize = 256;
+
+fn deserialize_runtime_forms_v1<'de, D>(deserializer: D) -> Result<Option<RuntimeFormsSection>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let Some(section) = Option::<RuntimeFormsSection>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    if section.version != RuntimeFormsSection::CURRENT_VERSION {
+        return Err(serde::de::Error::custom(format!(
+            "unsupported runtime_forms_v1 version {}",
+            section.version
+        )));
+    }
+    if section.bindings.len() > MAX_RUNTIME_FORM_BINDINGS {
+        return Err(serde::de::Error::custom(format!(
+            "runtime_forms_v1 bindings count {} exceeds cap {}",
+            section.bindings.len(),
+            MAX_RUNTIME_FORM_BINDINGS
+        )));
+    }
+    for (idx, b) in section.bindings.iter().enumerate() {
+        if b.mod_id.is_empty() || b.mod_id.len() > MAX_RUNTIME_MOD_ID_LEN {
+            return Err(serde::de::Error::custom(format!(
+                "runtime_forms_v1 binding[{idx}] invalid mod_id length"
+            )));
+        }
+        if b.content_key.is_empty() || b.content_key.len() > MAX_RUNTIME_KEY_LEN {
+            return Err(serde::de::Error::custom(format!(
+                "runtime_forms_v1 binding[{idx}] invalid content_key length"
+            )));
+        }
+        if b.kind.is_empty() || b.kind.len() > MAX_RUNTIME_KIND_LEN {
+            return Err(serde::de::Error::custom(format!(
+                "runtime_forms_v1 binding[{idx}] invalid kind length"
+            )));
+        }
+        if b.fallback_name.as_ref().is_some_and(|n| n.len() > MAX_RUNTIME_NAME_LEN) {
+            return Err(serde::de::Error::custom(format!(
+                "runtime_forms_v1 binding[{idx}] fallback_name exceeds {MAX_RUNTIME_NAME_LEN} bytes"
+            )));
+        }
+    }
+    Ok(Some(section))
 }
 
 /// One durable `(mod_id, content_key) <-> form_id` binding persisted in `runtime_forms_v1`.
@@ -424,11 +476,17 @@ pub fn rebind_runtime_forms_json(
                 for k in remove_keys {
                     map.remove(&k);
                 }
+                // Two-phase extraction prevents parallel swaps (A->B, B->A) or chains (A->B, B->C)
+                // from clobbering each other during map key rebinding.
+                let mut extracted = Vec::with_capacity(rename_keys.len());
                 for (old_k, new_k) in rename_keys {
                     if let Some(val) = map.remove(&old_k) {
                         report.rebound_ids += 1;
-                        map.insert(new_k, val);
+                        extracted.push((new_k, val));
                     }
+                }
+                for (new_k, val) in extracted {
+                    map.insert(new_k, val);
                 }
                 for val in map.values_mut() {
                     walk(val, rebind, tombstones, report);
@@ -1313,6 +1371,58 @@ mod tests {
         assert_eq!(back.format, BODY_FORMAT);
         assert_eq!(back.engine.format, ENGINE_FORMAT);
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn rebind_runtime_forms_json_swap_and_chain_no_clobber() {
+        let a = CODEMOD_RUNTIME_FORM_BASE;
+        let b = CODEMOD_RUNTIME_FORM_BASE + 1;
+        let c = CODEMOD_RUNTIME_FORM_BASE + 2;
+        let d = CODEMOD_RUNTIME_FORM_BASE + 3;
+        let mut val = serde_json::json!({
+            "forms": {
+                format!("0x{a:08X}"): { "tag": "from_a" },
+                format!("0x{b:08X}"): { "tag": "from_b" },
+                format!("0x{c:08X}"): { "tag": "from_c" }
+            }
+        });
+        // Swap A<->B and chain C->D (and verify B->A doesn't clobber A->B).
+        let rebind = BTreeMap::from([(a, b), (b, a), (c, d)]);
+        let report = rebind_runtime_forms_json(&mut val, &rebind, &std::collections::BTreeSet::new());
+        assert_eq!(report.rebound_ids, 3);
+        let forms = val["forms"].as_object().unwrap();
+        assert_eq!(forms.len(), 3);
+        assert_eq!(forms[&format!("0x{b:08X}")]["tag"], "from_a");
+        assert_eq!(forms[&format!("0x{a:08X}")]["tag"], "from_b");
+        assert_eq!(forms[&format!("0x{d:08X}")]["tag"], "from_c");
+    }
+
+    #[test]
+    fn runtime_forms_v1_rejects_bad_version_and_oversized_fields() {
+        let bad_ver = serde_json::json!({
+            "format": BODY_FORMAT,
+            "game": {},
+            "engine": EngineSnapshot::new(),
+            "runtime_forms_v1": { "version": 99, "bindings": [] }
+        });
+        assert!(serde_json::from_value::<SaveBody<serde_json::Value>>(bad_ver).is_err());
+
+        let long_mod = "m".repeat(MAX_RUNTIME_MOD_ID_LEN + 1);
+        let bad_mod = serde_json::json!({
+            "format": BODY_FORMAT,
+            "game": {},
+            "engine": EngineSnapshot::new(),
+            "runtime_forms_v1": {
+                "version": 1,
+                "bindings": [{
+                    "mod_id": long_mod,
+                    "content_key": "k",
+                    "kind": "weapon",
+                    "form_id": CODEMOD_RUNTIME_FORM_BASE
+                }]
+            }
+        });
+        assert!(serde_json::from_value::<SaveBody<serde_json::Value>>(bad_mod).is_err());
     }
 }
 

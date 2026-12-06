@@ -454,9 +454,13 @@ pub const BASE_SIGS: &[&[u8; 4]] = &[
 /// Editor IDs, and additive leveled-item injections with zero overhead when empty.
 #[derive(Default)]
 struct RuntimeFormOverlay {
-    /// Active runtime or layered-patched `BaseForm`s (`Box::leak`-backed only on
-    /// define/patch, removed cleanly on clear/unload so vanilla `bases` are untouched).
-    bases: HashMap<FormId, &'static BaseForm>,
+    /// Owned active runtime or layered-patched `BaseForm`s. Replaced/removed versions are
+    /// parked in `retired` and reclaimed at frame boundaries (zero `Box::leak`).
+    bases: HashMap<FormId, Box<BaseForm>>,
+    // Intentionally `Vec<Box<BaseForm>>` so each parked `BaseForm`'s heap address stays
+    // stable across `Vec` reallocations until frame-boundary reclamation.
+    #[allow(clippy::vec_box)]
+    retired: Vec<Box<BaseForm>>,
     sigs: HashMap<FormId, [u8; 4]>,
     edids: HashMap<String, FormId>,
     /// Additive leveled-item injections keyed by `(list_id -> [(handle_token, entry)])`.
@@ -558,10 +562,15 @@ impl FormStore {
     }
 
     pub fn get(&self, id: FormId) -> Option<&BaseForm> {
-        if self.has_runtime_overlay.load(Ordering::Relaxed) {
+        if self.has_runtime_overlay.load(Ordering::Acquire) {
             if let Ok(ov) = self.runtime_overlay.read() {
-                if let Some(&b) = ov.bases.get(&id) {
-                    return Some(b);
+                if let Some(b) = ov.bases.get(&id) {
+                    let ptr: *const BaseForm = b.as_ref();
+                    // SAFETY: `b` is heap-allocated inside a `Box<BaseForm>` owned by
+                    // `self.runtime_overlay` (either in `ov.bases` or parked in `ov.retired`
+                    // on replace/remove) and is only freed in `Drop` or at a top-level frame
+                    // boundary via `reclaim_retired_runtime_bases` when no `&BaseForm` is live.
+                    return Some(unsafe { &*ptr });
                 }
             }
         }
@@ -680,9 +689,13 @@ impl FormStore {
         let id = form.id;
         let sig = form.sig;
         let edid = form.edid.as_ref().map(|e| e.to_ascii_lowercase());
-        let leaked: &'static BaseForm = Box::leak(Box::new(form));
         if let Ok(mut ov) = self.runtime_overlay.write() {
-            ov.bases.insert(id, leaked);
+            if ov.bases.get(&id).is_some_and(|cur| cur.as_ref() == &form) {
+                return;
+            }
+            if let Some(prev) = ov.bases.insert(id, Box::new(form)) {
+                ov.retired.push(prev);
+            }
             ov.sigs.insert(id, sig);
             if let Some(e) = edid {
                 ov.edids.insert(e, id);
@@ -695,13 +708,27 @@ impl FormStore {
     /// reverting to the untouched vanilla base (if any).
     pub fn remove_runtime_base(&self, id: FormId) {
         if let Ok(mut ov) = self.runtime_overlay.write() {
-            ov.bases.remove(&id);
+            if let Some(prev) = ov.bases.remove(&id) {
+                ov.retired.push(prev);
+            }
             ov.sigs.remove(&id);
             ov.edids.retain(|_, v| *v != id);
             let active = !ov.bases.is_empty()
                 || !ov.sigs.is_empty()
                 || !ov.leveled_injections.is_empty();
             self.has_runtime_overlay.store(active, Ordering::Release);
+        }
+    }
+
+    /// Free retired previous `BaseForm` allocations at a frame boundary when no `&BaseForm`
+    /// references from an earlier frame remain alive.
+    ///
+    /// # Safety
+    /// Caller must ensure no `&BaseForm` reference returned by [`FormStore::get`] for a
+    /// replaced/removed runtime form is still live.
+    pub unsafe fn reclaim_retired_runtime_bases(&self) {
+        if let Ok(mut ov) = self.runtime_overlay.write() {
+            ov.retired.clear();
         }
     }
 

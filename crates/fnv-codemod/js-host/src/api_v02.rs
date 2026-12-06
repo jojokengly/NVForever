@@ -2184,11 +2184,30 @@ fn parse_vec3(ctx: &Ctx<'_>, v: &Value<'_>, field: &str) -> Result<Vec3> {
 }
 
 fn opt_u16_js(ctx: &Ctx<'_>, obj: &Object<'_>, key: &str) -> Result<Option<u16>> {
-    opt_u32(ctx, obj, key).map(|o| o.map(|v| v as u16))
+    let Some(v) = opt_u32(ctx, obj, key)? else {
+        return Ok(None);
+    };
+    u16::try_from(v)
+        .map(Some)
+        .map_err(|_| Exception::throw_range(ctx, &format!("{key} out of u16 range")))
 }
 
 fn opt_u8_js(ctx: &Ctx<'_>, obj: &Object<'_>, key: &str) -> Result<Option<u8>> {
-    opt_u32(ctx, obj, key).map(|o| o.map(|v| v as u8))
+    let Some(v) = opt_u32(ctx, obj, key)? else {
+        return Ok(None);
+    };
+    u8::try_from(v)
+        .map(Some)
+        .map_err(|_| Exception::throw_range(ctx, &format!("{key} out of u8 range")))
+}
+
+fn opt_i8_js(ctx: &Ctx<'_>, obj: &Object<'_>, key: &str) -> Result<Option<i8>> {
+    let Some(v) = opt_i32(ctx, obj, key)? else {
+        return Ok(None);
+    };
+    i8::try_from(v)
+        .map(Some)
+        .map_err(|_| Exception::throw_range(ctx, &format!("{key} out of i8 range")))
 }
 
 fn wrap_runtime_form_js<'js>(
@@ -2406,7 +2425,7 @@ fn js_define_npc<'js>(ctx: Ctx<'js>, obj: Object<'js>) -> Result<Object<'js>> {
             let f = item?;
             factions.push(NpcFactionRank {
                 faction: opt_u32(&ctx, &f, "faction")?.unwrap_or(0),
-                rank: opt_i32(&ctx, &f, "rank")?.unwrap_or(0) as i8,
+                rank: opt_i8_js(&ctx, &f, "rank")?.unwrap_or(0),
             });
         }
     }

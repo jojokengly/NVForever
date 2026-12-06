@@ -245,13 +245,15 @@ pub fn drive_codemod_content(
         return;
     }
 
-    // Restore any refs whose base form no longer has an active model swap (or whose swap changed).
+    // Restore any refs whose base form no longer has an active model swap, whose swap changed,
+    // or whose original `RefVisual` entities have all been despawned (e.g. cell unload).
     let mut to_restore = Vec::new();
-    for (&ref_id, (active_swap, _, _)) in &state.swapped_refs {
+    for (&ref_id, (active_swap, _, originals)) in &state.swapped_refs {
+        let all_unloaded = originals.iter().all(|e| ref_visuals.get(*e).is_err());
         let current_swap = sim
             .base_of(ref_id)
             .and_then(|b| swaps.get(&b.0));
-        if current_swap != Some(active_swap) {
+        if all_unloaded || current_swap != Some(active_swap) {
             to_restore.push(ref_id);
         }
     }
@@ -271,7 +273,7 @@ pub fn drive_codemod_content(
     }
 
     // Group matching visible `RefVisual` entities by `ref_id` so multi-shape refs swap once cleanly.
-    let mut candidates: BTreeMap<u32, (FormModelSwap, Vec3, Quat, Vec<Entity>)> = BTreeMap::new();
+    let mut candidates: BTreeMap<u32, (FormModelSwap, Vec3, Quat, Vec3, Vec<Entity>)> = BTreeMap::new();
     let already_swapped: BTreeSet<u32> = state.swapped_refs.keys().copied().collect();
     for (entity, rv, gt, _) in &ref_visuals {
         if already_swapped.contains(&rv.0) {
@@ -283,14 +285,14 @@ pub fn drive_codemod_content(
         let Some(swap) = swaps.get(&base.0) else {
             continue;
         };
-        let (_, rot, trans) = gt.to_scale_rotation_translation();
+        let (scale, rot, trans) = safe_decompose_transform(gt);
         candidates
             .entry(rv.0)
-            .and_modify(|e| e.3.push(entity))
-            .or_insert_with(|| (swap.clone(), trans, rot, vec![entity]));
+            .and_modify(|e| e.4.push(entity))
+            .or_insert_with(|| (swap.clone(), trans, rot, scale, vec![entity]));
     }
 
-    for (ref_id, (swap, trans, rot, originals)) in candidates {
+    for (ref_id, (swap, trans, rot, orig_scale, originals)) in candidates {
         for &orig in &originals {
             if let Ok((_, _, _, mut vis)) = ref_visuals.get_mut(orig) {
                 *vis = Visibility::Hidden;
@@ -302,7 +304,7 @@ pub fn drive_codemod_content(
         let transform = Transform {
             translation: trans,
             rotation: upright_rot,
-            scale: Vec3::ONE,
+            scale: orig_scale,
         };
         let glb_entity = spawn_model_entity(
             &mut commands,
@@ -316,5 +318,43 @@ pub fn drive_codemod_content(
             None,
         );
         state.swapped_refs.insert(ref_id, (swap, glb_entity, originals));
+    }
+}
+
+/// Safely decompose a `GlobalTransform`, guarding against singular/zero-scale matrices
+/// that would panic inside `to_scale_rotation_translation()`.
+fn safe_decompose_transform(gt: &GlobalTransform) -> (Vec3, Quat, Vec3) {
+    if gt.affine().matrix3.determinant().abs() > 1e-8 {
+        gt.to_scale_rotation_translation()
+    } else {
+        (Vec3::ONE, Quat::IDENTITY, gt.translation())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn safe_decompose_transform_handles_singular_and_scaled_matrices() {
+        let singular = GlobalTransform::from(Transform {
+            translation: Vec3::new(10.0, 20.0, 30.0),
+            rotation: Quat::IDENTITY,
+            scale: Vec3::ZERO,
+        });
+        let (s, r, t) = safe_decompose_transform(&singular);
+        assert_eq!(s, Vec3::ONE);
+        assert_eq!(r, Quat::IDENTITY);
+        assert_eq!(t, Vec3::new(10.0, 20.0, 30.0));
+
+        let valid = GlobalTransform::from(Transform {
+            translation: Vec3::new(1.0, 2.0, 3.0),
+            rotation: Quat::from_rotation_y(0.75),
+            scale: Vec3::new(1.5, 1.5, 1.5),
+        });
+        let (s2, r2, t2) = safe_decompose_transform(&valid);
+        assert!((s2 - Vec3::splat(1.5)).length() < 1e-4);
+        assert!((r2 * Vec3::X - Quat::from_rotation_y(0.75) * Vec3::X).length() < 1e-4);
+        assert!((t2 - Vec3::new(1.0, 2.0, 3.0)).length() < 1e-4);
     }
 }

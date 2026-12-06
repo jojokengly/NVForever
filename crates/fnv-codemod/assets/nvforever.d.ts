@@ -355,7 +355,8 @@ declare namespace NVForever {
     | "weather-tick"
     | "movement-tick"
     | "input-action"
-    | "radial-select";
+    | "radial-select"
+    | "custom-activate";
 
   export interface SweepHit {
     readonly point: Vec3;
@@ -546,6 +547,11 @@ declare namespace NVForever {
     readonly eventsV02?: EventsV02Api;
     readonly hudOverlay?: HudOverlayApi;
     readonly combat?: CombatPipelineApi;
+    readonly content?: ContentApi;
+    readonly aiPatrols?: AiPatrolsApi;
+    readonly ai?: AiPatrolsApi;
+    readonly dialogueAudio?: DialogueAudioApi;
+    readonly dialogue?: DialogueAudioApi;
   }
 
   export interface Rgba { r: number; g: number; b: number; a?: number; }

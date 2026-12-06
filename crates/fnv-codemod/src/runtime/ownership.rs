@@ -403,6 +403,30 @@ impl ScopeState {
         true
     }
 
+    /// Remove `owner`'s layers named `name` whose target starts with `prefix`
+    /// (for subsystem `clear-*-layer` calls without touching same-named layers in other subsystems).
+    pub(super) fn clear_layer_prefix(
+        &mut self,
+        owner: &OwnerScope,
+        prefix: &str,
+        name: &LayerName,
+    ) -> bool {
+        let removed = self
+            .layers
+            .remove_named_matching(owner, name, |t| t.starts_with(prefix));
+        if removed.is_empty() {
+            return false;
+        }
+        if let Some(transaction) = self.open.get_mut(owner) {
+            for (target, entry) in removed {
+                transaction
+                    .undo
+                    .push(Undo::LayerRestore(target, name.clone(), entry));
+            }
+        }
+        true
+    }
+
     /// Remove `owner`'s layers named `name` across targets.
     pub fn clear_layer(&mut self, owner: &OwnerScope, name: &LayerName) -> bool {
         let removed = self.layers.remove_named(owner, name);

@@ -533,7 +533,14 @@ pub fn validate_optional_model_path(model: Option<&str>) -> Result<(), String> {
         // `.glb`/`.gltf`/`.nif` assets under `assets/...`.
         let lower = path.to_ascii_lowercase();
         if lower.starts_with("meshes\\") || lower.starts_with("meshes/") {
-            if !lower.ends_with(".nif") || path.contains("..") {
+            if path.len() > 260
+                || !lower.ends_with(".nif")
+                || path.contains("..")
+                || path.contains(':')
+                || path
+                    .bytes()
+                    .any(|b| b < 0x20 || b == 0x7F || matches!(b, b'<' | b'>' | b'"' | b'|' | b'?' | b'*'))
+            {
                 return Err(format!("invalid vanilla NIF path `{path}`"));
             }
             return Ok(());
@@ -553,9 +560,15 @@ pub fn validate_optional_audio_path(audio: Option<&str>) -> Result<(), String> {
 pub fn validate_runtime_form_spec(spec: &RuntimeFormSpec) -> Result<(), String> {
     validate_content_key(spec.key())?;
     validate_display_name(spec.name(), "name")?;
+    if spec.clone_from() == Some(0) {
+        return Err("clone_from must be non-zero when provided".to_string());
+    }
     match spec {
         RuntimeFormSpec::Weapon(d) => {
             validate_optional_model_path(d.model.as_deref())?;
+            if d.ammo == Some(0) {
+                return Err("weapon ammo must be non-zero when provided".to_string());
+            }
             if let Some(v) = d.damage {
                 validate_range(v, 0.0, MAX_DAMAGE, "damage")?;
             }
@@ -623,8 +636,16 @@ pub fn validate_runtime_form_spec(spec: &RuntimeFormSpec) -> Result<(), String> 
                     "faction relations exceed {MAX_FACTION_RELATIONS}"
                 ));
             }
+            for rel in &d.relations {
+                if rel.other == 0 {
+                    return Err("faction relation target must be non-zero".to_string());
+                }
+            }
         }
         RuntimeFormSpec::Npc(d) => {
+            if d.race == Some(0) {
+                return Err("npc race must be non-zero when provided".to_string());
+            }
             if d.level == 0 {
                 return Err("npc level must be >= 1".to_string());
             }
@@ -633,6 +654,11 @@ pub fn validate_runtime_form_spec(spec: &RuntimeFormSpec) -> Result<(), String> 
             }
             if d.factions.len() > MAX_NPC_FACTIONS {
                 return Err(format!("npc factions exceed {MAX_NPC_FACTIONS}"));
+            }
+            for fac in &d.factions {
+                if fac.faction == 0 {
+                    return Err("npc faction FormID must be non-zero".to_string());
+                }
             }
             if d.inventory.len() > MAX_NPC_ITEMS {
                 return Err(format!("npc inventory exceeds {MAX_NPC_ITEMS}"));

@@ -1144,13 +1144,14 @@ pub(crate) fn activate(
     // Code Mods 0.2 Phase 2C: custom `[E]` activator prompts & programmatic dialogue roots.
     if let Some(ref bridge2c) = p2c {
         let base_id = sim.base_of(t.form_id).map(|f| f.0);
+        let guest_ref_id = bridge2c.resolve_bridge_ref(t.form_id);
         if let Some(prompt) = bridge2c.activator_prompt(t.form_id, base_id) {
             if let Some(rt) = script.as_mut().and_then(|s| s.rt.as_mut()) {
                 crate::codemods::dispatch_custom_activate(
                     rt,
                     &mut sim,
                     prompt.owner.mod_id.to_string(),
-                    t.form_id,
+                    guest_ref_id,
                     FormId::PLAYER_REF.0,
                 );
             }
@@ -1171,7 +1172,8 @@ pub(crate) fn activate(
                 });
                 bridge2c.set_active_dialogue(Some(crate::codemod_p2c::ActiveCodemodDialogue {
                     owner_mod_id: root.owner.mod_id.to_string(),
-                    npc: t.form_id,
+                    root_token: Some(root.token.get()),
+                    npc: guest_ref_id,
                     speaker_name,
                     node_id: root.node_id,
                     line_text: Some(root.greeting),

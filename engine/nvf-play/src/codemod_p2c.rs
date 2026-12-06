@@ -74,6 +74,7 @@ pub struct EvaluatedDialogueChoice {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ActiveCodemodDialogue {
     pub owner_mod_id: String,
+    pub root_token: Option<u64>,
     pub npc: u32,
     pub speaker_name: String,
     pub node_id: String,
@@ -97,6 +98,7 @@ pub struct CodemodVoiceRequest {
 /// Active subtitle + PCM jaw-motion state for a spoken `say-line` or dialogue response.
 #[derive(Clone, Debug)]
 pub struct ActiveCodemodVoice {
+    pub owner_mod_id: String,
     pub actor: u32,
     pub text: String,
     pub elapsed: f32,
@@ -206,6 +208,8 @@ struct Phase2cState {
     spawned_refs: BTreeMap<u32, SpawnedRefRecord>,
     /// Mapping from bridge-allocated ref IDs (`0xFF80_0000..`) to actual `World::place` ref IDs (`0xFF00_0001..`).
     bridge_to_world: BTreeMap<u32, u32>,
+    /// Reverse mapping from actual `World::place` ref IDs back to bridge-allocated ref IDs.
+    world_to_bridge: BTreeMap<u32, u32>,
     /// Retired world refs pending removal from `SimState::world`.
     pending_despawn_refs: Vec<u32>,
     /// Active leveled-list injections.
@@ -228,9 +232,13 @@ struct Phase2cState {
     /// Companion registrations owned by mods.
     companions: BTreeMap<u32, OwnerScope>,
     pending_companions: Vec<(u32, bool)>,
-    /// Layered aggression / confidence overrides.
+    /// Layered aggression / confidence overrides + dirty sets & snapshotted vanilla originals.
     aggression_layers: BTreeMap<u32, Vec<StatLayerEntry>>,
     confidence_layers: BTreeMap<u32, Vec<StatLayerEntry>>,
+    dirty_aggression: BTreeSet<u32>,
+    dirty_confidence: BTreeSet<u32>,
+    original_aggression: BTreeMap<u32, f32>,
+    original_confidence: BTreeMap<u32, f32>,
     /// Encounter spawners.
     spawners: BTreeMap<u64, EncounterSpawnerRecord>,
     /// Dialogue roots & active programmatic conversation.
@@ -308,7 +316,31 @@ impl Phase2cState {
             self.removed_forms.insert(id);
             self.dirty_forms.remove(&id);
         }
-        // Retire spawned world refs.
+        // Retire AI orders BEFORE clearing `bridge_to_world` so live world IDs resolve accurately.
+        let retired_ai: Vec<u32> = self
+            .ai_orders
+            .iter()
+            .filter(|(_, r)| &r.owner == owner)
+            .map(|(&actor, _)| actor)
+            .collect();
+        for actor in retired_ai {
+            self.ai_orders.remove(&actor);
+            let live = self.bridge_to_world.get(&actor).copied().unwrap_or(actor);
+            self.pending_ai_clear.push(live);
+        }
+        // Retire companions BEFORE clearing `bridge_to_world`.
+        let retired_comp: Vec<u32> = self
+            .companions
+            .iter()
+            .filter(|(_, o)| *o == owner)
+            .map(|(&actor, _)| actor)
+            .collect();
+        for actor in retired_comp {
+            self.companions.remove(&actor);
+            let live = self.bridge_to_world.get(&actor).copied().unwrap_or(actor);
+            self.pending_companions.push((live, false));
+        }
+        // Retire spawned world refs (clearing both forward and reverse ref maps).
         let retired_refs: Vec<u32> = self
             .spawned_refs
             .iter()
@@ -320,6 +352,7 @@ impl Phase2cState {
                 self.runtime_visuals.remove(&ref_id);
                 if let Some(actual) = rec.world_ref_id {
                     self.runtime_visuals.remove(&actual);
+                    self.world_to_bridge.remove(&actual);
                     self.pending_despawn_refs.push(actual);
                 } else {
                     self.pending_despawn_refs.push(ref_id);
@@ -360,35 +393,21 @@ impl Phase2cState {
                 }
             }
         }
-        // Retire AI orders.
-        let retired_ai: Vec<u32> = self
-            .ai_orders
-            .iter()
-            .filter(|(_, r)| &r.owner == owner)
-            .map(|(&actor, _)| actor)
-            .collect();
-        for actor in retired_ai {
-            self.ai_orders.remove(&actor);
-            self.pending_ai_clear.push(actor);
-        }
-        // Retire companions.
-        let retired_comp: Vec<u32> = self
-            .companions
-            .iter()
-            .filter(|(_, o)| *o == owner)
-            .map(|(&actor, _)| actor)
-            .collect();
-        for actor in retired_comp {
-            self.companions.remove(&actor);
-            self.pending_companions.push((actor, false));
-        }
-        // Retire aggression/confidence layers.
-        for layers in self.aggression_layers.values_mut() {
+        // Retire aggression/confidence layers and mark affected actors dirty for restoration.
+        for (&actor, layers) in self.aggression_layers.iter_mut() {
+            let before = layers.len();
             layers.retain(|e| &e.owner != owner);
+            if layers.len() != before {
+                self.dirty_aggression.insert(actor);
+            }
         }
         self.aggression_layers.retain(|_, v| !v.is_empty());
-        for layers in self.confidence_layers.values_mut() {
+        for (&actor, layers) in self.confidence_layers.iter_mut() {
+            let before = layers.len();
             layers.retain(|e| &e.owner != owner);
+            if layers.len() != before {
+                self.dirty_confidence.insert(actor);
+            }
         }
         self.confidence_layers.retain(|_, v| !v.is_empty());
         // Retire encounter spawners & their spawned refs.
@@ -412,8 +431,10 @@ impl Phase2cState {
         {
             self.active_dialogue = None;
         }
-        // Retire activator prompts.
+        // Retire activator prompts & purge pending/active voices for this mod.
         self.activator_prompts.retain(|_, p| &p.owner != owner);
+        self.pending_voice.retain(|v| v.owner_mod_id != *owner.mod_id);
+        self.active_voices.retain(|_, v| v.owner_mod_id != *owner.mod_id);
     }
 
     fn release_handle(&mut self, owner: &OwnerScope, token: HandleToken) {
@@ -440,6 +461,7 @@ impl Phase2cState {
                 self.runtime_visuals.remove(&ref_id);
                 if let Some(actual) = rec.world_ref_id {
                     self.runtime_visuals.remove(&actual);
+                    self.world_to_bridge.remove(&actual);
                     self.pending_despawn_refs.push(actual);
                 } else {
                     self.pending_despawn_refs.push(ref_id);
@@ -466,9 +488,20 @@ impl Phase2cState {
         if let Some(sp) = self.spawners.remove(&raw) {
             self.pending_despawn_refs.extend(sp.spawned_refs);
         }
-        // Dialogue root & activator prompt handles.
-        self.dialogue_roots.remove(&raw);
-        self.activator_prompts.remove(&raw);
+        // Dialogue root & activator prompt handles (verify owner before removing).
+        if self.dialogue_roots.get(&raw).is_some_and(|r| &r.owner == owner) {
+            self.dialogue_roots.remove(&raw);
+            if self
+                .active_dialogue
+                .as_ref()
+                .is_some_and(|d| d.root_token == Some(raw))
+            {
+                self.active_dialogue = None;
+            }
+        }
+        if self.activator_prompts.get(&raw).is_some_and(|p| &p.owner == owner) {
+            self.activator_prompts.remove(&raw);
+        }
     }
 }
 
@@ -513,6 +546,7 @@ impl Phase2cBridge {
         st.ensure_allocators();
         let mut rebind = BTreeMap::new();
         let mut tombstones = BTreeSet::new();
+        let mut occupied: BTreeSet<u32> = st.bindings.values().copied().collect();
         for b in &section.bindings {
             if !loaded_mod_ids.contains(&b.mod_id) {
                 tombstones.insert(b.form_id);
@@ -524,10 +558,24 @@ impl Phase2cBridge {
                     rebind.insert(b.form_id, live_id);
                 }
             } else if b.form_id >= CODEMOD_RUNTIME_FORM_BASE && b.form_id < CODEMOD_RUNTIME_FORM_END {
-                // Reserve the saved FormID for this `(mod_id, content_key)` so when the mod
-                // defines it on load, it gets the exact same FormID!
-                st.bindings.insert(key, b.form_id);
-                st.next_form_id = st.next_form_id.max(b.form_id.saturating_add(1));
+                if occupied.contains(&b.form_id) {
+                    // Saved FormID is already claimed by another `(mod_id, content_key)`:
+                    // allocate a fresh non-colliding FormID and record a rebind.
+                    while occupied.contains(&st.next_form_id) && st.next_form_id < CODEMOD_RUNTIME_FORM_END {
+                        st.next_form_id += 1;
+                    }
+                    if st.next_form_id < CODEMOD_RUNTIME_FORM_END {
+                        let fresh = st.next_form_id;
+                        st.next_form_id += 1;
+                        st.bindings.insert(key, fresh);
+                        occupied.insert(fresh);
+                        rebind.insert(b.form_id, fresh);
+                    }
+                } else {
+                    st.bindings.insert(key, b.form_id);
+                    occupied.insert(b.form_id);
+                    st.next_form_id = st.next_form_id.max(b.form_id.saturating_add(1));
+                }
             }
         }
         (rebind, tombstones)
@@ -557,14 +605,15 @@ impl Phase2cBridge {
     }
 
     /// Look up a custom `[E]` activator prompt for `(world_ref, base_form)`.
-    /// Prefers an exact `WorldRef` match over a `BaseForm` match.
+    /// Prefers an exact `WorldRef` match (checking both live world ref and bridge ref alias)
+    /// over a `BaseForm` match.
     pub fn activator_prompt(&self, world_ref: u32, base_form: Option<u32>) -> Option<ActivatorPromptEntry> {
         let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(p) = st
-            .activator_prompts
-            .values()
-            .find(|p| p.target == ActivatorTarget::WorldRef(world_ref))
-        {
+        let bridge_alias = st.world_to_bridge.get(&world_ref).copied();
+        if let Some(p) = st.activator_prompts.values().find(|p| {
+            p.target == ActivatorTarget::WorldRef(world_ref)
+                || bridge_alias.is_some_and(|b| p.target == ActivatorTarget::WorldRef(b))
+        }) {
             return Some(p.clone());
         }
         if let Some(base) = base_form {
@@ -600,26 +649,54 @@ impl Phase2cBridge {
     }
 
     /// Look up a programmatic dialogue root for `(actor_ref, actor_base, optional node_id)`.
+    /// Matches both live world ref and bridge ref alias.
     pub fn find_dialogue_root(
         &self,
         actor_ref: u32,
         actor_base: Option<u32>,
         node_id: Option<&str>,
     ) -> Option<DialogueRootEntry> {
+        self.find_dialogue_root_inner(None, actor_ref, actor_base, node_id)
+    }
+
+    /// Look up a programmatic dialogue root owned strictly by `owner_mod_id`.
+    pub fn find_dialogue_root_for_mod(
+        &self,
+        owner_mod_id: &str,
+        actor_ref: u32,
+        actor_base: Option<u32>,
+        node_id: Option<&str>,
+    ) -> Option<DialogueRootEntry> {
+        self.find_dialogue_root_inner(Some(owner_mod_id), actor_ref, actor_base, node_id)
+    }
+
+    fn find_dialogue_root_inner(
+        &self,
+        owner_mod_id: Option<&str>,
+        actor_ref: u32,
+        actor_base: Option<u32>,
+        node_id: Option<&str>,
+    ) -> Option<DialogueRootEntry> {
         let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let matches_node = |r: &DialogueRootEntry| node_id.is_none_or(|n| r.node_id == n);
-        if let Some(r) = st
-            .dialogue_roots
-            .values()
-            .find(|r| r.target == DialogueTarget::ActorRef(actor_ref) && matches_node(r))
-        {
+        let bridge_alias = st.world_to_bridge.get(&actor_ref).copied();
+        let world_alias = st.bridge_to_world.get(&actor_ref).copied();
+        let matches_meta = |r: &DialogueRootEntry| {
+            owner_mod_id.is_none_or(|m| &*r.owner.mod_id == m)
+                && node_id.is_none_or(|n| r.node_id == n)
+        };
+        if let Some(r) = st.dialogue_roots.values().find(|r| {
+            matches_meta(r)
+                && (r.target == DialogueTarget::ActorRef(actor_ref)
+                    || bridge_alias.is_some_and(|b| r.target == DialogueTarget::ActorRef(b))
+                    || world_alias.is_some_and(|w| r.target == DialogueTarget::ActorRef(w)))
+        }) {
             return Some(r.clone());
         }
         if let Some(base) = actor_base {
             if let Some(r) = st
                 .dialogue_roots
                 .values()
-                .find(|r| r.target == DialogueTarget::ActorBase(base) && matches_node(r))
+                .find(|r| matches_meta(r) && r.target == DialogueTarget::ActorBase(base))
             {
                 return Some(r.clone());
             }
@@ -654,13 +731,21 @@ impl Phase2cBridge {
     }
 
     /// Return active PCM amplitude jaw-open amount (`0.0..=1.0`) for `actor`, if speaking a
-    /// Code Mod `say-line` / dialogue response.
+    /// Code Mod `say-line` / dialogue response (resolving bridge/world ref aliases).
     pub fn jaw_open(&self, actor: u32) -> Option<f32> {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .active_voices
+        let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.active_voices
             .get(&actor)
+            .or_else(|| {
+                st.world_to_bridge
+                    .get(&actor)
+                    .and_then(|b| st.active_voices.get(b))
+            })
+            .or_else(|| {
+                st.bridge_to_world
+                    .get(&actor)
+                    .and_then(|w| st.active_voices.get(w))
+            })
             .map(ActiveCodemodVoice::jaw_open)
     }
 
@@ -675,22 +760,29 @@ impl Phase2cBridge {
             .map(|v| v.text.clone())
     }
 
-    /// Record an active voice line (called when `say-line` or a voiced dialogue response begins).
-    pub fn push_active_voice(&self, actor: u32, text: String, duration: f32, envelope: Vec<f32>) {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .active_voices
-            .insert(
-                actor,
-                ActiveCodemodVoice {
-                    actor,
-                    text,
-                    elapsed: 0.0,
-                    duration: duration.max(0.25),
-                    envelope,
-                },
-            );
+    /// Record an active voice line (called when `say-line` or a voiced dialogue response begins),
+    /// keyed by the live `World::place` ref ID when spawned.
+    pub fn push_active_voice(
+        &self,
+        owner_mod_id: String,
+        actor: u32,
+        text: String,
+        duration: f32,
+        envelope: Vec<f32>,
+    ) {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let live_actor = st.bridge_to_world.get(&actor).copied().unwrap_or(actor);
+        st.active_voices.insert(
+            live_actor,
+            ActiveCodemodVoice {
+                owner_mod_id,
+                actor: live_actor,
+                text,
+                elapsed: 0.0,
+                duration: duration.max(0.25),
+                envelope,
+            },
+        );
     }
 
     /// Advance active voice timers and retire finished lines.
@@ -713,20 +805,33 @@ impl Phase2cBridge {
         )
     }
 
-    /// Drain pending AI directive sets and clears for `fnv_ai::Ai`, translating bridge ref IDs
-    /// to live `World::place` ref IDs where spawned.
+    /// Drain pending AI directive sets and clears for `fnv_ai::Ai`, translating BOTH `actor`
+    /// and any `Follow`/`Attack` target ref IDs to live `World::place` ref IDs where spawned.
     pub fn drain_ai_updates(&self) -> (Vec<(u32, u64, AiOrderSpec)>, Vec<u32>) {
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let sets = std::mem::take(&mut st.pending_ai_set)
+        let map_ref = |id: u32, tbl: &BTreeMap<u32, u32>| tbl.get(&id).copied().unwrap_or(id);
+        let pending_set = std::mem::take(&mut st.pending_ai_set);
+        let pending_clear = std::mem::take(&mut st.pending_ai_clear);
+        let sets = pending_set
             .into_iter()
             .map(|(actor, tok, ord)| {
-                let live = st.bridge_to_world.get(&actor).copied().unwrap_or(actor);
-                (live, tok, ord)
+                let live_actor = map_ref(actor, &st.bridge_to_world);
+                let translated_ord = match ord {
+                    AiOrderSpec::Follow { target, distance } => AiOrderSpec::Follow {
+                        target: map_ref(target, &st.bridge_to_world),
+                        distance,
+                    },
+                    AiOrderSpec::Attack { target } => AiOrderSpec::Attack {
+                        target: map_ref(target, &st.bridge_to_world),
+                    },
+                    other => other,
+                };
+                (live_actor, tok, translated_ord)
             })
             .collect();
-        let clears = std::mem::take(&mut st.pending_ai_clear)
+        let clears = pending_clear
             .into_iter()
-            .map(|actor| st.bridge_to_world.get(&actor).copied().unwrap_or(actor))
+            .map(|actor| map_ref(actor, &st.bridge_to_world))
             .collect();
         (sets, clears)
     }
@@ -740,6 +845,17 @@ impl Phase2cBridge {
             .get(&ref_id)
             .copied()
             .unwrap_or(ref_id)
+    }
+
+    /// Translate a live `World::place` ref ID back to its bridge-allocated guest ref ID.
+    pub fn resolve_bridge_ref(&self, world_ref: u32) -> u32 {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .world_to_bridge
+            .get(&world_ref)
+            .copied()
+            .unwrap_or(world_ref)
     }
 }
 
@@ -822,12 +938,26 @@ impl Phase2cHost for Phase2cBridge {
                             }
                         }
                     }
-                    for layers in st.aggression_layers.values_mut() {
+                    let mut dirty_agg = Vec::new();
+                    for (&actor, layers) in st.aggression_layers.iter_mut() {
+                        let before = layers.len();
                         layers.retain(|e| !(&e.owner == owner && &e.name == name));
+                        if layers.len() != before {
+                            dirty_agg.push(actor);
+                        }
                     }
-                    for layers in st.confidence_layers.values_mut() {
+                    st.dirty_aggression.extend(dirty_agg);
+                    st.aggression_layers.retain(|_, v| !v.is_empty());
+                    let mut dirty_conf = Vec::new();
+                    for (&actor, layers) in st.confidence_layers.iter_mut() {
+                        let before = layers.len();
                         layers.retain(|e| !(&e.owner == owner && &e.name == name));
+                        if layers.len() != before {
+                            dirty_conf.push(actor);
+                        }
                     }
+                    st.dirty_confidence.extend(dirty_conf);
+                    st.confidence_layers.retain(|_, v| !v.is_empty());
                 }
                 Phase2cAction::Command(cmd) => match cmd {
                     Phase2cCommand::DefineRuntimeForm {
@@ -1041,6 +1171,7 @@ impl Phase2cHost for Phase2cBridge {
                             mode: *mode,
                             value: *value,
                         });
+                        st.dirty_aggression.insert(*actor);
                     }
                     Phase2cCommand::SetConfidenceLayer {
                         owner,
@@ -1063,6 +1194,7 @@ impl Phase2cHost for Phase2cBridge {
                             mode: *mode,
                             value: *value,
                         });
+                        st.dirty_confidence.insert(*actor);
                     }
                     Phase2cCommand::RegisterEncounterSpawner { owner, token, spec } => {
                         st.spawners.insert(
@@ -1251,6 +1383,23 @@ fn fold_f32(base: f32, value: f32, weight: f32, mode: BlendMode) -> f32 {
     }
 }
 
+fn fold_stat_layers(base: f32, entries: &[StatLayerEntry], max_val: f32) -> f32 {
+    let mut sorted = entries.to_vec();
+    sorted.sort_by(|a, b| {
+        (a.priority, a.load_ordinal, &*a.owner.mod_id, a.name.as_str()).cmp(&(
+            b.priority,
+            b.load_ordinal,
+            &*b.owner.mod_id,
+            b.name.as_str(),
+        ))
+    });
+    let mut cur = base;
+    for e in &sorted {
+        cur = fold_f32(cur, f32::from(e.value), e.weight, e.mode);
+    }
+    cur.round().clamp(0.0, max_val)
+}
+
 /// Compute a 30 Hz normalized amplitude envelope from decoded mono/stereo f32 PCM samples.
 pub fn compute_pcm_envelope(samples: &[f32], sample_rate: u32, channels: u16) -> Vec<f32> {
     if samples.is_empty() || sample_rate == 0 || channels == 0 {
@@ -1290,10 +1439,16 @@ fn sync_phase2c_world(
     bridge: Res<Phase2cBridge>,
     mut sim: ResMut<crate::sim::SimState>,
     mut script: ResMut<crate::script::ScriptState>,
-    combat: Option<Res<crate::combat::Combat>>,
+    mut combat: Option<ResMut<crate::combat::Combat>>,
     mut pcm_assets: Option<ResMut<Assets<crate::sfx::PcmSound>>>,
     bridge2a: Option<Res<crate::codemod_p2a::Phase2aBridge>>,
 ) {
+    // Reclaim any replaced/removed runtime `BaseForm` allocations from earlier frames safely
+    // at this top-level Bevy frame boundary.
+    // SAFETY: No `&BaseForm` reference returned by `FormStore::get` survives across Bevy systems.
+    unsafe {
+        sim.forms.reclaim_retired_runtime_bases();
+    }
     let dt = time.delta_secs().clamp(0.0, 0.25);
     bridge.tick_voices(dt);
 
@@ -1338,7 +1493,7 @@ fn sync_phase2c_world(
         if let Some(ref rt) = script.rt {
             rt.game.data.remove_runtime_form_meta(fid);
         }
-        if let Some(ref c) = combat {
+        if let Some(ref mut c) = combat {
             c.forms.remove_runtime_form(fid);
         }
     }
@@ -1406,8 +1561,8 @@ fn sync_phase2c_world(
             }
         }
 
-        // Mirror WEAP / AMMO / ARMO stats + layered patches into `CombatForms`.
-        if let Some(ref c) = combat {
+        // Mirror WEAP / AMMO / ARMO stats + layered patches into `CombatForms` (in-place, zero leaks).
+        if let Some(ref mut c) = combat {
             if sig == *b"WEAP" {
                 let mut ws = spec_opt
                     .as_ref()
@@ -1475,6 +1630,41 @@ fn sync_phase2c_world(
                     }
                 }
                 c.forms.upsert_runtime_armor(fid, ar);
+            } else if sig == *b"AMMO" {
+                let mut am = spec_opt
+                    .as_ref()
+                    .and_then(|s| match s {
+                        RuntimeFormSpec::Ammo(a) => a.clone_from.and_then(|src| c.forms.ammo.get(&FormId(src)).cloned()),
+                        _ => None,
+                    })
+                    .or_else(|| c.forms.ammo.get(&fid).cloned())
+                    .unwrap_or_default();
+                if let Some(RuntimeFormSpec::Ammo(a)) = &spec_opt {
+                    am.name = Some(a.name.clone());
+                    if let Some(ref sn) = a.short_name {
+                        am.short_name = Some(sn.clone());
+                    }
+                    if let Some(v) = a.value {
+                        am.value = v as i32;
+                    }
+                    if let Some(w) = a.weight {
+                        am.weight = w;
+                    }
+                }
+                for layer in &layers {
+                    if let Some(ref name) = layer.patch.name {
+                        am.name = Some(name.clone());
+                    }
+                    if let Some(v) = layer.patch.value {
+                        am.value = fold_f32(am.value as f32, v as f32, layer.weight, layer.mode)
+                            .round()
+                            .max(0.0) as i32;
+                    }
+                    if let Some(w) = layer.patch.weight {
+                        am.weight = fold_f32(am.weight, w, layer.weight, layer.mode).max(0.0);
+                    }
+                }
+                c.forms.upsert_runtime_ammo(fid, am);
             }
         }
     }
@@ -1514,18 +1704,37 @@ fn sync_phase2c_world(
         }
     }
 
-    // 3. Apply world spawns, despawns, and companion registrations.
+    // 3. Apply world spawns (with scale & bidirectional ref maps), despawns, companions,
+    //    aggression/confidence layered overrides, and encounter spawner ticking.
+    let (dirty_agg, dirty_conf) = {
+        let mut st = bridge.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let agg: Vec<(u32, Option<Vec<StatLayerEntry>>)> = std::mem::take(&mut st.dirty_aggression)
+            .into_iter()
+            .map(|a| (a, st.aggression_layers.get(&a).cloned()))
+            .collect();
+        let conf: Vec<(u32, Option<Vec<StatLayerEntry>>)> = std::mem::take(&mut st.dirty_confidence)
+            .into_iter()
+            .map(|a| (a, st.confidence_layers.get(&a).cloned()))
+            .collect();
+        (agg, conf)
+    };
     if let Some(rt) = script.rt.as_mut() {
         crate::script::with_world(rt, &mut sim, |rt| {
             let player_cell = rt.game.world.peek(FormId::PLAYER_REF).and_then(|s| s.cell);
             for (ref_id, spec) in spawns {
                 let cell = spec.cell.map(FormId).or(player_cell);
                 if let Ok(actual) = rt.game.create_at(FormId(spec.base), cell, spec.position, spec.rotation) {
+                    if (spec.scale - 1.0).abs() > 1e-4 {
+                        if let Ok(r) = rt.game.world.get(actual) {
+                            r.scale = Some(spec.scale);
+                        }
+                    }
                     let mut st = bridge.state.lock().unwrap_or_else(PoisonError::into_inner);
                     if let Some(rec) = st.spawned_refs.get_mut(&ref_id) {
                         rec.world_ref_id = Some(actual.0);
                     }
                     st.bridge_to_world.insert(ref_id, actual.0);
+                    st.world_to_bridge.insert(actual.0, ref_id);
                     if let Some(vis) = st.runtime_visuals.remove(&ref_id) {
                         st.runtime_visuals.insert(actual.0, vis);
                         st.visual_epoch = st.visual_epoch.wrapping_add(1);
@@ -1538,6 +1747,117 @@ fn sync_phase2c_world(
             for (actor, enabled) in companions {
                 let live = bridge.resolve_world_ref(actor);
                 rt.game.set_mod_companion(FormId(live), enabled);
+            }
+
+            // Apply or restore layered Aggression overrides (AV 0, range 0..=3).
+            for (actor, layers_opt) in dirty_agg {
+                let live = bridge.resolve_world_ref(actor);
+                let live_id = FormId(live);
+                let val = if let Some(layers) = layers_opt.filter(|l| !l.is_empty()) {
+                    let orig = {
+                        let mut st = bridge.state.lock().unwrap_or_else(PoisonError::into_inner);
+                        *st.original_aggression.entry(live).or_insert_with(|| {
+                            fnv_game::functions::actor_value(
+                                &mut rt.game,
+                                live_id,
+                                fnv_game::actor_values::AGGRESSION,
+                            )
+                            .unwrap_or(0.0) as f32
+                        })
+                    };
+                    Some(fold_stat_layers(orig, &layers, 3.0))
+                } else {
+                    bridge
+                        .state
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .original_aggression
+                        .remove(&live)
+                };
+                if let Some(v) = val {
+                    let _ = fnv_game::functions::console::call_words(
+                        &mut rt.game,
+                        Some(live_id),
+                        "SetActorValue",
+                        &["Aggression".to_string(), format!("{v}")],
+                        "codemod",
+                    );
+                }
+            }
+
+            // Apply or restore layered Confidence overrides (AV 1, range 0..=4).
+            for (actor, layers_opt) in dirty_conf {
+                let live = bridge.resolve_world_ref(actor);
+                let live_id = FormId(live);
+                let val = if let Some(layers) = layers_opt.filter(|l| !l.is_empty()) {
+                    let orig = {
+                        let mut st = bridge.state.lock().unwrap_or_else(PoisonError::into_inner);
+                        *st.original_confidence.entry(live).or_insert_with(|| {
+                            fnv_game::functions::actor_value(
+                                &mut rt.game,
+                                live_id,
+                                fnv_game::actor_values::CONFIDENCE,
+                            )
+                            .unwrap_or(2.0) as f32
+                        })
+                    };
+                    Some(fold_stat_layers(orig, &layers, 4.0))
+                } else {
+                    bridge
+                        .state
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .original_confidence
+                        .remove(&live)
+                };
+                if let Some(v) = val {
+                    let _ = fnv_game::functions::console::call_words(
+                        &mut rt.game,
+                        Some(live_id),
+                        "SetActorValue",
+                        &["Confidence".to_string(), format!("{v}")],
+                        "codemod",
+                    );
+                }
+            }
+
+            // Tick active encounter spawners: prune dead/disabled refs & spawn up to `max_alive`.
+            let spawner_work: Vec<(u64, u32, [f32; 3], f32)> = {
+                let mut st = bridge.state.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut to_spawn = Vec::new();
+                for (&tok, sp) in st.spawners.iter_mut() {
+                    sp.spawned_refs.retain(|&r| {
+                        let fid = FormId(r);
+                        rt.game.world.peek(fid).is_some_and(|s| s.enabled())
+                            && !rt.game.extra.get(&fid).is_some_and(|e| e.dead)
+                    });
+                    sp.cooldown = (sp.cooldown - dt).max(0.0);
+                    if sp.cooldown <= 0.0
+                        && sp.spawned_refs.len() < usize::from(sp.spec.max_alive)
+                        && !sp.spec.actor_bases.is_empty()
+                    {
+                        let idx = sp.spawned_refs.len() % sp.spec.actor_bases.len();
+                        let base = sp.spec.actor_bases[idx];
+                        let angle = (sp.spawned_refs.len() as f32) * 2.094_395_2;
+                        let r_off = (sp.spec.radius * 0.25).min(128.0);
+                        let pos = [
+                            sp.spec.center[0] + angle.cos() * r_off,
+                            sp.spec.center[1] + angle.sin() * r_off,
+                            sp.spec.center[2],
+                        ];
+                        sp.cooldown = sp.spec.respawn_secs.max(0.25);
+                        to_spawn.push((tok, base, pos, sp.spec.respawn_secs));
+                    }
+                }
+                to_spawn
+            };
+            for (tok, base, pos, _) in spawner_work {
+                if let Ok(actual) = rt.game.create_at(FormId(base), player_cell, pos, [0.0; 3]) {
+                    let mut st = bridge.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    if let Some(sp) = st.spawners.get_mut(&tok) {
+                        sp.spawned_refs.push(actual.0);
+                    }
+                }
             }
         });
     }
@@ -1573,7 +1893,7 @@ fn sync_phase2c_world(
                 }
             }
         }
-        bridge.push_active_voice(req.actor, req.text, req.duration_secs, envelope);
+        bridge.push_active_voice(req.owner_mod_id, req.actor, req.text, req.duration_secs, envelope);
     }
 }
 
@@ -1706,14 +2026,13 @@ fn codemod_dialogue_input(
     clicks: Query<(&crate::ui_pointer::PointerState, &crate::dialogue::ChoiceButton), Changed<crate::ui_pointer::PointerState>>,
 ) {
     let dt = time.delta_secs().clamp(0.0, 0.25);
-    // 1. Open any pending `open-dialogue(npc, node_id)` request.
+    // 1. Open any pending `open-dialogue(npc, node_id)` request (strictly scoped to caller mod).
     if let Some((owner_mod_id, npc, node_id)) = bridge.take_pending_open_dialogue() {
         let world_npc = bridge.resolve_world_ref(npc);
         let base_id = sim.base_of(world_npc).or_else(|| sim.base_of(npc)).map(|f| f.0);
-        if let Some(root) = bridge.find_dialogue_root(npc, base_id, Some(&node_id))
-            .or_else(|| bridge.find_dialogue_root(world_npc, base_id, Some(&node_id)))
-            .or_else(|| bridge.find_dialogue_root(npc, base_id, None))
-            .or_else(|| bridge.find_dialogue_root(world_npc, base_id, None))
+        if let Some(root) = bridge
+            .find_dialogue_root_for_mod(&owner_mod_id, npc, base_id, Some(&node_id))
+            .or_else(|| bridge.find_dialogue_root_for_mod(&owner_mod_id, npc, base_id, None))
         {
             if let Some(rt) = script.rt.as_mut() {
                 let speaker_name = base_id
@@ -1727,6 +2046,7 @@ fn codemod_dialogue_input(
                 });
                 bridge.set_active_dialogue(Some(ActiveCodemodDialogue {
                     owner_mod_id,
+                    root_token: Some(root.token.get()),
                     npc,
                     speaker_name,
                     node_id: root.node_id,
@@ -1855,6 +2175,10 @@ fn codemod_dialogue_draw(
     bridge: Res<Phase2cBridge>,
     mut menu: ResMut<crate::dialogue_menu::DialogueMenu>,
 ) {
+    // Never clobber an active vanilla conversation (`crate::dialogue::draw` runs immediately before us).
+    if menu.view.is_some() {
+        return;
+    }
     let Some(active) = bridge.active_dialogue() else {
         return;
     };
@@ -1898,7 +2222,289 @@ impl Plugin for Phase2cPlugin {
                 Update,
                 codemod_dialogue_draw
                     .in_set(crate::PlaySet::Ui)
+                    .after(crate::dialogue::draw)
                     .before(crate::dialogue_menu::DrawMenu),
             );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fnv_codemod::modifiers::{
+        BlendMode, InstanceGeneration, LayerName, OwnerScope, SessionEpoch, TierKind,
+    };
+    use fnv_codemod::owned_handles::HandleToken;
+    use fnv_codemod::phase2c::{
+        ActivatorTarget, AiOrderSpec, DialogueChoice, DialogueTarget, EncounterSpawnerSpec,
+        Phase2cAction, Phase2cCommand, Phase2cHost, SpawnRefSpec,
+    };
+    use fnv_codemod::{RetireReason, ScopeEvent};
+
+    fn test_owner(mod_id: &str, gen: u64) -> OwnerScope {
+        OwnerScope::new(
+            SessionEpoch(1),
+            mod_id.to_owned(),
+            InstanceGeneration(gen),
+            TierKind::Gameplay,
+        )
+    }
+
+    #[test]
+    fn bidirectional_ref_translation_for_activator_dialogue_voice_ai_and_retire() {
+        let bridge = Phase2cBridge::default();
+        let owner = test_owner("mod-a", 1);
+        let tok_ref = HandleToken::new(1).unwrap();
+        let tok_tgt = HandleToken::new(2).unwrap();
+        let tok_act = HandleToken::new(3).unwrap();
+        let tok_dlg = HandleToken::new(4).unwrap();
+        let tok_ai = HandleToken::new(5).unwrap();
+
+        let bridge_actor = bridge.allocate_world_ref(0xFE7F_8001).unwrap();
+        let bridge_target = bridge.allocate_world_ref(0xFE7F_8002).unwrap();
+        let live_actor = 0xFF00_0010;
+        let live_target = 0xFF00_0011;
+
+        // Spawn two refs and record bridge <-> world mapping as `sync_phase2c_world` does.
+        bridge.apply_actions(&[
+            Phase2cAction::Command(Phase2cCommand::SpawnWorldRef {
+                owner: owner.clone(),
+                token: tok_ref,
+                ref_id: bridge_actor,
+                spec: SpawnRefSpec {
+                    base: 0xFE7F_8001,
+                    cell: None,
+                    position: [0.0; 3],
+                    rotation: [0.0; 3],
+                    scale: 1.5,
+                },
+            }),
+            Phase2cAction::Command(Phase2cCommand::SpawnWorldRef {
+                owner: owner.clone(),
+                token: tok_tgt,
+                ref_id: bridge_target,
+                spec: SpawnRefSpec {
+                    base: 0xFE7F_8002,
+                    cell: None,
+                    position: [10.0, 0.0, 0.0],
+                    rotation: [0.0; 3],
+                    scale: 1.0,
+                },
+            }),
+        ]);
+        {
+            let mut st = bridge.state.lock().unwrap();
+            st.spawned_refs.get_mut(&bridge_actor).unwrap().world_ref_id = Some(live_actor);
+            st.spawned_refs.get_mut(&bridge_target).unwrap().world_ref_id = Some(live_target);
+            st.bridge_to_world.insert(bridge_actor, live_actor);
+            st.world_to_bridge.insert(live_actor, bridge_actor);
+            st.bridge_to_world.insert(bridge_target, live_target);
+            st.world_to_bridge.insert(live_target, bridge_target);
+        }
+
+        // Register activator prompt, dialogue root, companion, and Follow(bridge_actor -> bridge_target).
+        bridge.apply_actions(&[
+            Phase2cAction::Command(Phase2cCommand::RegisterActivatorPrompt {
+                owner: owner.clone(),
+                token: tok_act,
+                target: ActivatorTarget::WorldRef(bridge_actor),
+                prompt_text: "Beacon".into(),
+                verb: "Tune".into(),
+            }),
+            Phase2cAction::Command(Phase2cCommand::RegisterDialogueRoot {
+                owner: owner.clone(),
+                token: tok_dlg,
+                target: DialogueTarget::ActorRef(bridge_actor),
+                node_id: "root".into(),
+                greeting: "Hi".into(),
+                choices: vec![DialogueChoice {
+                    id: "bye".into(),
+                    text: "Bye".into(),
+                    check: None,
+                    goodbye: true,
+                }],
+            }),
+            Phase2cAction::Command(Phase2cCommand::SetCompanion {
+                owner: owner.clone(),
+                actor: bridge_actor,
+                enabled: true,
+            }),
+            Phase2cAction::Command(Phase2cCommand::SetAiOrder {
+                owner: owner.clone(),
+                token: tok_ai,
+                actor: bridge_actor,
+                order: AiOrderSpec::Follow {
+                    target: bridge_target,
+                    distance: 120.0,
+                },
+            }),
+        ]);
+
+        // Live world ref resolves activator prompt, dialogue root, and reverse bridge ref.
+        assert_eq!(bridge.resolve_bridge_ref(live_actor), bridge_actor);
+        assert!(bridge.activator_prompt(live_actor, None).is_some());
+        assert!(bridge.find_dialogue_root(live_actor, None, Some("root")).is_some());
+
+        // Cross-mod isolation: mod-b cannot look up mod-a's root.
+        assert!(bridge.find_dialogue_root_for_mod("mod-b", live_actor, None, Some("root")).is_none());
+        assert!(bridge.find_dialogue_root_for_mod("mod-a", live_actor, None, Some("root")).is_some());
+
+        // Voice lip-sync works when pushed with bridge_actor and queried with live_actor.
+        bridge.push_active_voice("mod-a".into(), bridge_actor, "Hello".into(), 2.0, vec![0.75]);
+        assert!((bridge.jaw_open(live_actor).unwrap() - 0.75).abs() < 1e-4);
+
+        // AI Follow translates BOTH actor and target to live world ref IDs.
+        let (sets, _) = bridge.drain_ai_updates();
+        assert_eq!(sets.len(), 1);
+        assert_eq!(sets[0].0, live_actor);
+        assert_eq!(
+            sets[0].2,
+            AiOrderSpec::Follow {
+                target: live_target,
+                distance: 120.0,
+            }
+        );
+
+        // Retiring owner pushes LIVE world IDs for AI clear & companion removal BEFORE clearing maps,
+        // and purges active voices for that mod.
+        bridge.apply_actions(&[Phase2cAction::Scope(ScopeEvent::OwnerRetired {
+            owner: owner.clone(),
+            reason: RetireReason::Unload,
+            targets: Vec::new(),
+            released: Vec::new(),
+        })]);
+        let (_, clears) = bridge.drain_ai_updates();
+        assert_eq!(clears, vec![live_actor]);
+        assert!(bridge.jaw_open(live_actor).is_none());
+        let st = bridge.state.lock().unwrap();
+        assert!(st.pending_companions.contains(&(live_actor, false)));
+    }
+
+    #[test]
+    fn plan_runtime_forms_restore_avoids_duplicate_form_id_collision() {
+        let bridge = Phase2cBridge::default();
+        // Mod A already owns CODEMOD_RUNTIME_FORM_BASE for ("mod-a", "sword").
+        let first = bridge
+            .allocate_runtime_form("mod-a", "sword", fnv_codemod::phase2c::RuntimeFormKind::Weapon)
+            .unwrap();
+        assert_eq!(first, CODEMOD_RUNTIME_FORM_BASE);
+
+        // A save claims ("mod-b", "rifle") ALSO had CODEMOD_RUNTIME_FORM_BASE.
+        let section = RuntimeFormsSection::new(vec![fnv_save::RuntimeFormBinding {
+            mod_id: "mod-b".into(),
+            content_key: "rifle".into(),
+            kind: "weapon".into(),
+            form_id: CODEMOD_RUNTIME_FORM_BASE,
+            fallback_name: Some("Rifle".into()),
+            fallback_base: None,
+        }]);
+        let loaded = BTreeSet::from(["mod-a".to_owned(), "mod-b".to_owned()]);
+        let (rebind, tombstones) = bridge.plan_runtime_forms_restore(&section, &loaded);
+        assert!(tombstones.is_empty());
+        let new_id = *rebind.get(&CODEMOD_RUNTIME_FORM_BASE).expect("collision must rebind");
+        assert_ne!(new_id, CODEMOD_RUNTIME_FORM_BASE);
+        assert_eq!(bridge.resolve_runtime_form("mod-a", "sword"), Some(CODEMOD_RUNTIME_FORM_BASE));
+        assert_eq!(bridge.resolve_runtime_form("mod-b", "rifle"), Some(new_id));
+    }
+
+    #[test]
+    fn release_dialogue_handle_checks_owner_and_closes_active_dialogue() {
+        let bridge = Phase2cBridge::default();
+        let owner_a = test_owner("mod-a", 1);
+        let owner_b = test_owner("mod-b", 1);
+        let tok_dlg = HandleToken::new(77).unwrap();
+
+        bridge.apply_actions(&[Phase2cAction::Command(Phase2cCommand::RegisterDialogueRoot {
+            owner: owner_a.clone(),
+            token: tok_dlg,
+            target: DialogueTarget::ActorRef(0x14),
+            node_id: "root".into(),
+            greeting: "Hi".into(),
+            choices: Vec::new(),
+        })]);
+        bridge.set_active_dialogue(Some(ActiveCodemodDialogue {
+            owner_mod_id: "mod-a".into(),
+            root_token: Some(tok_dlg.get()),
+            npc: 0x14,
+            speaker_name: "Vera".into(),
+            node_id: "root".into(),
+            line_text: None,
+            line_remaining: 0.0,
+            choices: Vec::new(),
+            selected: 0,
+            close_after_line: false,
+        }));
+
+        let dlg_res = fnv_codemod::owned_handles::OwnedResource::new(
+            fnv_codemod::owned_handles::HandleKind::DialogueTree,
+            tok_dlg.get(),
+        );
+        // Mod B releasing token 77 must NOT remove Mod A's dialogue root or close active dialogue.
+        bridge.apply_actions(&[Phase2cAction::Scope(ScopeEvent::HandlesReleased {
+            owner: owner_b,
+            released: vec![(tok_dlg, dlg_res)],
+        })]);
+        assert!(bridge.active_dialogue().is_some());
+        assert!(bridge.find_dialogue_root(0x14, None, Some("root")).is_some());
+
+        // Mod A releasing token 77 removes the root AND closes active dialogue.
+        bridge.apply_actions(&[Phase2cAction::Scope(ScopeEvent::HandlesReleased {
+            owner: owner_a,
+            released: vec![(tok_dlg, dlg_res)],
+        })]);
+        assert!(bridge.active_dialogue().is_none());
+        assert!(bridge.find_dialogue_root(0x14, None, Some("root")).is_none());
+    }
+
+    #[test]
+    fn fold_stat_layers_and_spawner_registration_mark_dirty_and_clean_on_retire() {
+        let bridge = Phase2cBridge::default();
+        let owner = test_owner("mod-ai", 1);
+        let tok_sp = HandleToken::new(91).unwrap();
+        let layer = LayerName::new("aggro-boost").unwrap();
+
+        bridge.apply_actions(&[
+            Phase2cAction::Command(Phase2cCommand::SetAggressionLayer {
+                owner: owner.clone(),
+                load_ordinal: 0,
+                actor: 0x100,
+                name: layer.clone(),
+                priority: 10,
+                weight: 1.0,
+                mode: BlendMode::Override,
+                value: 3,
+            }),
+            Phase2cAction::Command(Phase2cCommand::RegisterEncounterSpawner {
+                owner: owner.clone(),
+                token: tok_sp,
+                spec: EncounterSpawnerSpec {
+                    name: "raiders".into(),
+                    center: [0.0, 0.0, 0.0],
+                    radius: 256.0,
+                    actor_bases: vec![0x0010_4E83],
+                    max_alive: 2,
+                    respawn_secs: 5.0,
+                },
+            }),
+        ]);
+        {
+            let st = bridge.state.lock().unwrap();
+            assert!(st.dirty_aggression.contains(&0x100));
+            let folded = fold_stat_layers(0.0, &st.aggression_layers[&0x100], 3.0);
+            assert_eq!(folded, 3.0);
+            assert!(st.spawners.contains_key(&tok_sp.get()));
+        }
+
+        // Retiring owner clears layers, marks actor dirty for restoration, and retires spawner.
+        bridge.apply_actions(&[Phase2cAction::Scope(ScopeEvent::OwnerRetired {
+            owner,
+            reason: RetireReason::Unload,
+            targets: Vec::new(),
+            released: Vec::new(),
+        })]);
+        let st = bridge.state.lock().unwrap();
+        assert!(st.aggression_layers.is_empty());
+        assert!(st.dirty_aggression.contains(&0x100));
+        assert!(st.spawners.is_empty());
     }
 }

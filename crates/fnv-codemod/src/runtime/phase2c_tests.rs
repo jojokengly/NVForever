@@ -381,3 +381,122 @@ fn runtime_forms_v1_save_roundtrip_rebind_and_uninstall_tombstone() {
     assert_eq!(player_inv.len(), 1);
     assert_eq!(player_inv[0]["item"], "0x0000000F");
 }
+
+#[test]
+fn clear_form_layer_preserves_same_named_weather_layer() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.luau"),
+        r#"
+local layer = { name = "shared-name", priority = 10, weight = 1.0, mode = "override" }
+assert(weather.set_layer(layer, { fog_density = 0.5 }))
+assert(content.patch_form_layer(0x00004344, layer, { damage = 70.0 }))
+assert(content.clear_form_layer("shared-name") == true)
+-- Clearing the form layer must NOT remove the same-named weather layer!
+assert(weather.clear_layer("shared-name") == true)
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("codemod.toml"),
+        r#"id = "p2c-layer-iso"
+name = "Layer isolation test"
+version = "1.0.0"
+api = "0.2"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["Test"]
+license = "MIT"
+description = "Verify clear-form-layer only clears content.form:* targets"
+permissions = ["weather.write", "content.define"]
+function-prefix = "P2cL_"
+"#,
+    )
+    .unwrap();
+    let pkg = Package::open(dir.path()).unwrap();
+    let world = WorldFixture::new();
+    let mut game = world.game();
+    let mut h = host();
+    h.load_package_in_game(&pkg, dir.path(), None, &mut game)
+        .unwrap();
+}
+
+#[test]
+fn phase2c_validation_rejects_bad_nif_paths_and_zero_form_ids() {
+    use crate::phase2c::{
+        validate_optional_model_path, validate_runtime_form_spec, FactionDef, FactionDisposition,
+        FactionRelation, NpcDef, NpcFactionRank, RuntimeFormSpec, WeaponDef,
+    };
+
+    assert!(validate_optional_model_path(Some("meshes\\clutter\\crate01.nif")).is_ok());
+    assert!(validate_optional_model_path(Some("meshes\\bad\x07ctrl.nif")).is_err());
+    assert!(validate_optional_model_path(Some("meshes\\bad:drive.nif")).is_err());
+    assert!(validate_optional_model_path(Some(&format!("meshes\\{}.nif", "a".repeat(260)))).is_err());
+
+    assert!(validate_runtime_form_spec(&RuntimeFormSpec::Weapon(WeaponDef {
+        key: "w".into(),
+        clone_from: Some(0),
+        name: "W".into(),
+        model: None,
+        damage: None,
+        fire_rate: None,
+        spread: None,
+        clip_size: None,
+        ammo: None,
+        value: None,
+        weight: None,
+    }))
+    .is_err());
+
+    assert!(validate_runtime_form_spec(&RuntimeFormSpec::Weapon(WeaponDef {
+        key: "w".into(),
+        clone_from: None,
+        name: "W".into(),
+        model: None,
+        damage: None,
+        fire_rate: None,
+        spread: None,
+        clip_size: None,
+        ammo: Some(0),
+        value: None,
+        weight: None,
+    }))
+    .is_err());
+
+    assert!(validate_runtime_form_spec(&RuntimeFormSpec::Faction(FactionDef {
+        key: "f".into(),
+        name: "F".into(),
+        hidden: false,
+        relations: vec![FactionRelation {
+            other: 0,
+            disposition: FactionDisposition::Ally,
+        }],
+    }))
+    .is_err());
+
+    assert!(validate_runtime_form_spec(&RuntimeFormSpec::Npc(NpcDef {
+        key: "n".into(),
+        clone_from: None,
+        name: "N".into(),
+        race: Some(0),
+        female: false,
+        level: 1,
+        health: None,
+        factions: Vec::new(),
+        inventory: Vec::new(),
+    }))
+    .is_err());
+
+    assert!(validate_runtime_form_spec(&RuntimeFormSpec::Npc(NpcDef {
+        key: "n".into(),
+        clone_from: None,
+        name: "N".into(),
+        race: None,
+        female: false,
+        level: 1,
+        health: None,
+        factions: vec![NpcFactionRank { faction: 0, rank: 0 }],
+        inventory: Vec::new(),
+    }))
+    .is_err());
+}

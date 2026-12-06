@@ -762,12 +762,14 @@ pub struct ShotChain {
     pub ammo_effects: Vec<FormId>,
 }
 
+/// Snapshots of original vanilla entries overwritten by Code Mods 0.2 runtime forms
+/// or layered form patches, so reverting restores the exact pre-patch state with zero leaks.
 #[derive(Default)]
-struct CombatRuntimeOverlay {
-    weapons: HashMap<FormId, &'static WeaponStats>,
-    ammo: HashMap<FormId, &'static AmmoStats>,
-    armor: HashMap<FormId, &'static ArmorStats>,
-    sigs: HashMap<FormId, [u8; 4]>,
+struct CombatRuntimeOriginals {
+    weapons: BTreeMap<FormId, Option<WeaponStats>>,
+    ammo: BTreeMap<FormId, Option<AmmoStats>>,
+    armor: BTreeMap<FormId, Option<ArmorStats>>,
+    sigs: BTreeMap<FormId, Option<[u8; 4]>>,
 }
 
 #[derive(Default)]
@@ -793,8 +795,7 @@ pub struct CombatForms {
     pub sigs: HashMap<FormId, [u8; 4]>,
     pub edids: HashMap<String, FormId>,
     pub issues: Issues,
-    has_runtime_overlay: std::sync::atomic::AtomicBool,
-    runtime_overlay: std::sync::RwLock<CombatRuntimeOverlay>,
+    runtime_originals: CombatRuntimeOriginals,
 }
 
 /// IPDS is only registered (its signature), so references to it can be checked.
@@ -909,77 +910,105 @@ impl CombatForms {
         self.edids.get(&edid.to_ascii_lowercase()).copied()
     }
 
-    /// Look up weapon stats, checking the Code Mods 0.2 runtime/layered-patch overlay first.
+    /// Look up weapon stats (includes active Code Mods 0.2 runtime/layered-patch overlays).
     pub fn weapon(&self, id: FormId) -> Option<&WeaponStats> {
-        if self.has_runtime_overlay.load(std::sync::atomic::Ordering::Relaxed) {
-            if let Ok(ov) = self.runtime_overlay.read() {
-                if let Some(&w) = ov.weapons.get(&id) {
-                    return Some(w);
-                }
-            }
-        }
         self.weapons.get(&id)
     }
 
-    /// Look up ammo stats, checking the Code Mods 0.2 runtime overlay first.
+    /// Look up ammo stats (includes active Code Mods 0.2 runtime overlays).
     pub fn ammo_stats(&self, id: FormId) -> Option<&AmmoStats> {
-        if self.has_runtime_overlay.load(std::sync::atomic::Ordering::Relaxed) {
-            if let Ok(ov) = self.runtime_overlay.read() {
-                if let Some(&a) = ov.ammo.get(&id) {
-                    return Some(a);
-                }
-            }
-        }
         self.ammo.get(&id)
     }
 
-    /// Look up armor stats, checking the Code Mods 0.2 runtime/layered-patch overlay first.
+    /// Look up armor stats (includes active Code Mods 0.2 runtime/layered-patch overlays).
     pub fn armor_stats(&self, id: FormId) -> Option<&ArmorStats> {
-        if self.has_runtime_overlay.load(std::sync::atomic::Ordering::Relaxed) {
-            if let Ok(ov) = self.runtime_overlay.read() {
-                if let Some(&a) = ov.armor.get(&id) {
-                    return Some(a);
-                }
-            }
-        }
         self.armor.get(&id)
     }
 
-    pub fn upsert_runtime_weapon(&self, id: FormId, stats: WeaponStats) {
-        let leaked: &'static WeaponStats = Box::leak(Box::new(stats));
-        if let Ok(mut ov) = self.runtime_overlay.write() {
-            ov.weapons.insert(id, leaked);
-            ov.sigs.insert(id, *b"WEAP");
-            self.has_runtime_overlay.store(true, std::sync::atomic::Ordering::Release);
-        }
+    /// Insert or patch a weapon in place, snapshotting any original vanilla entry on first write.
+    pub fn upsert_runtime_weapon(&mut self, id: FormId, stats: WeaponStats) {
+        self.runtime_originals
+            .weapons
+            .entry(id)
+            .or_insert_with(|| self.weapons.get(&id).cloned());
+        self.runtime_originals
+            .sigs
+            .entry(id)
+            .or_insert_with(|| self.sigs.get(&id).copied());
+        self.weapons.insert(id, stats);
+        self.sigs.insert(id, *b"WEAP");
     }
 
-    pub fn upsert_runtime_ammo(&self, id: FormId, stats: AmmoStats) {
-        let leaked: &'static AmmoStats = Box::leak(Box::new(stats));
-        if let Ok(mut ov) = self.runtime_overlay.write() {
-            ov.ammo.insert(id, leaked);
-            ov.sigs.insert(id, *b"AMMO");
-            self.has_runtime_overlay.store(true, std::sync::atomic::Ordering::Release);
-        }
+    /// Insert or patch ammo in place, snapshotting any original vanilla entry on first write.
+    pub fn upsert_runtime_ammo(&mut self, id: FormId, stats: AmmoStats) {
+        self.runtime_originals
+            .ammo
+            .entry(id)
+            .or_insert_with(|| self.ammo.get(&id).cloned());
+        self.runtime_originals
+            .sigs
+            .entry(id)
+            .or_insert_with(|| self.sigs.get(&id).copied());
+        self.ammo.insert(id, stats);
+        self.sigs.insert(id, *b"AMMO");
     }
 
-    pub fn upsert_runtime_armor(&self, id: FormId, stats: ArmorStats) {
-        let leaked: &'static ArmorStats = Box::leak(Box::new(stats));
-        if let Ok(mut ov) = self.runtime_overlay.write() {
-            ov.armor.insert(id, leaked);
-            ov.sigs.insert(id, *b"ARMO");
-            self.has_runtime_overlay.store(true, std::sync::atomic::Ordering::Release);
-        }
+    /// Insert or patch armor in place, snapshotting any original vanilla entry on first write.
+    pub fn upsert_runtime_armor(&mut self, id: FormId, stats: ArmorStats) {
+        self.runtime_originals
+            .armor
+            .entry(id)
+            .or_insert_with(|| self.armor.get(&id).cloned());
+        self.runtime_originals
+            .sigs
+            .entry(id)
+            .or_insert_with(|| self.sigs.get(&id).copied());
+        self.armor.insert(id, stats);
+        self.sigs.insert(id, *b"ARMO");
     }
 
-    pub fn remove_runtime_form(&self, id: FormId) {
-        if let Ok(mut ov) = self.runtime_overlay.write() {
-            ov.weapons.remove(&id);
-            ov.ammo.remove(&id);
-            ov.armor.remove(&id);
-            ov.sigs.remove(&id);
-            let active = !ov.weapons.is_empty() || !ov.ammo.is_empty() || !ov.armor.is_empty();
-            self.has_runtime_overlay.store(active, std::sync::atomic::Ordering::Release);
+    /// Revert any runtime definition or layered patch on `id`, restoring the original vanilla
+    /// entry (if one existed) or removing the runtime-only entry cleanly.
+    pub fn remove_runtime_form(&mut self, id: FormId) {
+        if let Some(orig) = self.runtime_originals.weapons.remove(&id) {
+            match orig {
+                Some(w) => {
+                    self.weapons.insert(id, w);
+                }
+                None => {
+                    self.weapons.remove(&id);
+                }
+            }
+        }
+        if let Some(orig) = self.runtime_originals.ammo.remove(&id) {
+            match orig {
+                Some(a) => {
+                    self.ammo.insert(id, a);
+                }
+                None => {
+                    self.ammo.remove(&id);
+                }
+            }
+        }
+        if let Some(orig) = self.runtime_originals.armor.remove(&id) {
+            match orig {
+                Some(a) => {
+                    self.armor.insert(id, a);
+                }
+                None => {
+                    self.armor.remove(&id);
+                }
+            }
+        }
+        if let Some(orig) = self.runtime_originals.sigs.remove(&id) {
+            match orig {
+                Some(s) => {
+                    self.sigs.insert(id, s);
+                }
+                None => {
+                    self.sigs.remove(&id);
+                }
+            }
         }
     }
 
@@ -1703,5 +1732,53 @@ mod tests {
         assert!(p.lands_as_weapon());
         p.apply_flags((1 << 5) | (1 << 6));
         assert!(!p.lands_as_weapon(), "Can Be Disabled prevents lands_as_weapon");
+    }
+
+    #[test]
+    fn runtime_weapon_ammo_armor_overlays_mutate_in_place_and_restore_cleanly() {
+        let mut forms = CombatForms::default();
+        let vanilla_weap = FormId(0x0000_4344);
+        let vanilla_armor = FormId(0x0000_1234);
+        let runtime_ammo = FormId(0xFE7F_8005);
+
+        let mut orig_w = WeaponStats::default();
+        orig_w.base_damage = 30;
+        forms.weapons.insert(vanilla_weap, orig_w);
+        forms.sigs.insert(vanilla_weap, *b"WEAP");
+
+        let mut orig_ar = ArmorStats::default();
+        orig_ar.dt = 12.0;
+        forms.armor.insert(vanilla_armor, orig_ar);
+        forms.sigs.insert(vanilla_armor, *b"ARMO");
+
+        // Patch vanilla weapon + armor, and define new runtime ammo.
+        let mut patched_w = forms.weapons.get(&vanilla_weap).unwrap().clone();
+        patched_w.base_damage = 75;
+        forms.upsert_runtime_weapon(vanilla_weap, patched_w);
+
+        let mut patched_ar = forms.armor.get(&vanilla_armor).unwrap().clone();
+        patched_ar.dt = 28.0;
+        forms.upsert_runtime_armor(vanilla_armor, patched_ar);
+
+        let mut new_ammo = AmmoStats::default();
+        new_ammo.value = 12;
+        new_ammo.projectiles_per_shot = 3;
+        forms.upsert_runtime_ammo(runtime_ammo, new_ammo);
+
+        // Both direct map lookups (`weapons.get` / `ammo.get` / `armor.get`) and helper methods see the live overlay.
+        assert_eq!(forms.weapons.get(&vanilla_weap).unwrap().base_damage, 75);
+        assert_eq!(forms.weapon(vanilla_weap).unwrap().base_damage, 75);
+        assert_eq!(forms.armor.get(&vanilla_armor).unwrap().dt, 28.0);
+        assert_eq!(forms.ammo.get(&runtime_ammo).unwrap().projectiles_per_shot, 3);
+        assert_eq!(forms.ammo_stats(runtime_ammo).unwrap().value, 12);
+
+        // Reverting restores original vanilla values and removes runtime-only entries.
+        forms.remove_runtime_form(vanilla_weap);
+        forms.remove_runtime_form(vanilla_armor);
+        forms.remove_runtime_form(runtime_ammo);
+        assert_eq!(forms.weapons.get(&vanilla_weap).unwrap().base_damage, 30);
+        assert_eq!(forms.armor.get(&vanilla_armor).unwrap().dt, 12.0);
+        assert!(forms.ammo.get(&runtime_ammo).is_none());
+        assert!(forms.sigs.get(&runtime_ammo).is_none());
     }
 }
