@@ -144,9 +144,9 @@ pub const JIP_NAMES: [&str; 1] = ["JIP NVSE Plugin"];
 /// (`fnv_ui`), which is all the plugin does for a mod that asks whether it is there.
 /// Not reported, though the catalogue has functions of theirs: yUI (its two ySI trait
 /// functions are built, its menus are not, and a mod that finds it goes on to read its
-/// tiles), and the plugins whose registered name no page gives (ITR, One111, ppNVSE,
+/// tiles), and the plugins whose registered name no page gives (ITR, One111,
 /// vheyes-nvse and the smaller ones): ext-version.md §6.
-pub const PLUGINS: [(&str, f64); 20] = [
+pub const PLUGINS: [(&str, f64); 23] = [
     ("JIP NVSE Plugin", JIP_VERSION),
     ("JIP LN NVSE", JIP_VERSION),
     // Legacy Lutana NVSE alias (merged into JIP LN NVSE v40+; final standalone Lutana
@@ -175,6 +175,13 @@ pub const PLUGINS: [(&str, f64); 20] = [
     // "Engine Optimizations; version 100", "HighResLocalMaps; version 12" (#4491)].
     ("Engine Optimizations", 100.0),
     ("HighResLocalMaps", 12.0),
+    // ppNVSE / VanillaPlugins+ (ext-pp.md; ext-version.md §2a lists "Plugins+").
+    // NVForever implements the 42 catalogued ppNVSE functions and clean-room Devkit
+    // loader; register its documented name and common aliases at UNOBSERVED_VERSION
+    // pending an original-game capture [design].
+    ("Plugins+", UNOBSERVED_VERSION),
+    ("ppNVSE", UNOBSERVED_VERSION),
+    ("VanillaPluginsPlus", UNOBSERVED_VERSION),
 ];
 
 /// The version reported for a plugin the engine builds whose own number is neither
