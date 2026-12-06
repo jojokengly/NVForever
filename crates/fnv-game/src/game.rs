@@ -7426,7 +7426,7 @@ impl<'a> Game<'a> {
         let Some(reference) = self.open_book.as_ref().filter(|b| b.can_take).and_then(|b| b.reference) else {
             return Ok(false);
         };
-        let picked = self.run_default_activation(FormId::PLAYER_REF, reference, true, false)?;
+        let picked = self.run_default_activation(FormId::PLAYER_REF, reference, true, false, false)?;
         let taken = picked.is_some();
         if taken {
             self.close_menu();
@@ -8739,6 +8739,15 @@ impl<'a> Game<'a> {
     /// the player into the new cell and tells [`Game::player_entered`] when the player is
     /// there, so this does not. `None`: the activation was refused.
     pub fn default_activation_by_hand(&mut self, target: FormId) -> Result<Option<HandActivation>, String> {
+        self.default_activation_by_hand_with(target, false)
+    }
+
+    /// [`Game::default_activation_by_hand`]; `defer_door`: a load door's teleport is left
+    /// to the engine's seamless crossing (docs/design/seamless-doors.md) [design, #5771]:
+    /// the player stays where they are and nothing of the arrival happens until the
+    /// crossing calls [`Game::complete_door_crossing`]. The rest is as without it (the
+    /// `Activated` event, a lock, a key).
+    pub fn default_activation_by_hand_with(&mut self, target: FormId, defer_door: bool) -> Result<Option<HandActivation>, String> {
         let player = FormId::PLAYER_REF;
         // A form type or reference scripts closed to the player (`crate::nvse_jip9`).
         if self.player_interaction_disabled(target) {
@@ -8747,7 +8756,7 @@ impl<'a> Game<'a> {
         if !self.activation_begins(player, target) {
             return Ok(None);
         }
-        self.run_default_activation(player, target, true, false)
+        self.run_default_activation(player, target, true, false, defer_door)
     }
 
     /// The default action of an activation (Layer 4), with its Layer 5 consequences:
@@ -8758,7 +8767,7 @@ impl<'a> Game<'a> {
     /// have its inventory accessed by the player until the actor gets up again"]. An ash
     /// or goo pile opens the inventory of the actor it came from (`crate::ash_piles`).
     pub fn default_activation(&mut self, actor: FormId, target: FormId, by_hand: bool) -> Result<serde_json::Value, String> {
-        let Some(done) = self.run_default_activation(actor, target, by_hand, true)? else {
+        let Some(done) = self.run_default_activation(actor, target, by_hand, true, false)? else {
             return Ok(serde_json::json!({"result": "prevented"}));
         };
         serde_json::to_value(&done.activation).map_err(|e| e.to_string())
@@ -8782,7 +8791,7 @@ impl<'a> Game<'a> {
         ran.then_some(allowed)
     }
 
-    fn activate_world(&mut self, actor: FormId, target: FormId, by_hand: bool) -> Result<Option<fnv_sim::world::Activation>, fnv_sim::world::SimError> {
+    fn activate_world(&mut self, actor: FormId, target: FormId, by_hand: bool, defer_door: bool) -> Result<Option<fnv_sim::world::Activation>, fnv_sim::world::SimError> {
         if let Some(base) = functions::base_of(self, target).filter(|&base| {
             if by_hand {
                 self.world.can_take_item_by_hand(base)
@@ -8794,16 +8803,15 @@ impl<'a> Game<'a> {
                 return Ok(None);
             }
         }
-        if by_hand {
-            self.world.activate(actor, target).map(Some)
-        } else {
-            self.world.activate_scripted(actor, target).map(Some)
-        }
+        let opts = fnv_sim::world::ActivateOpts { scripted: !by_hand, defer_teleport: defer_door };
+        self.world.activate_with(actor, target, opts).map(Some)
     }
 
     /// [`Game::default_activation`]; `enter_cell`: a player sent through a door enters the
-    /// new cell now, else the caller sees to [`Game::player_entered`].
-    fn run_default_activation(&mut self, actor: FormId, target: FormId, by_hand: bool, enter_cell: bool) -> Result<Option<HandActivation>, String> {
+    /// new cell now, else the caller sees to [`Game::player_entered`]. `defer_door`: a load
+    /// door moves nobody and nothing of the arrival happens; the engine's seamless crossing
+    /// completes it ([`Game::complete_door_crossing`]) [design, #5771].
+    fn run_default_activation(&mut self, actor: FormId, target: FormId, by_hand: bool, enter_cell: bool, defer_door: bool) -> Result<Option<HandActivation>, String> {
         let base = functions::base_of(self, target);
         // Where the player was, for whoever follows them through a door
         // (`Game::bring_teammates`).
@@ -8819,7 +8827,7 @@ impl<'a> Game<'a> {
             let script = base.and_then(|b| self.world.forms.get(b)).and_then(|b| b.script);
             fnv_sim::world::Activation { outcome: Outcome::OpenedContainer { container: target }, unlocked_with: None, script }
         } else {
-            let Some(activation) = self.activate_world(actor, target, by_hand).map_err(|e| e.to_string())? else { return Ok(None) };
+            let Some(activation) = self.activate_world(actor, target, by_hand, defer_door).map_err(|e| e.to_string())? else { return Ok(None) };
             activation
         };
         let v = serde_json::to_value(&act).map_err(|e| e.to_string())?;
@@ -8866,15 +8874,14 @@ impl<'a> Game<'a> {
                 self.emit(EventKind::ItemAdded { to: actor, item, count, silent: false });
                 self.item_event_with(actor, item, event::ON_ADD, Some(Value::Ref(actor.0)), Some(target));
             }
+            // Deferred: nobody moved yet (`Game::complete_door_crossing`).
+            Outcome::Teleported { .. } if defer_door => {}
             Outcome::Teleported { cell, .. } if actor == FormId::PLAYER_REF => {
                 self.arrived_through(target, cell);
                 if enter_cell {
                     self.player_entered(cell);
                 }
-                let brought = self.bring_teammates(from);
-                if !brought.is_empty() {
-                    tracing::info!("script: {} teammate(s) or follower(s) come along through the door", brought.len());
-                }
+                self.bring_through_door(from);
             }
             Outcome::Teleported { cell, pos, .. } => self.note_relocated(actor, cell, pos),
             // A placed mine disarmed by the player gives its XP (`crate::experience`).
@@ -8883,7 +8890,7 @@ impl<'a> Game<'a> {
                 // The player's tweak picks the disarmed mine up [design: docs/design/tweaks.md].
                 if let (true, Outcome::Disarmed { placed: Some(p), .. }) = (self.tweaks.pick_up_disarmed, &act.outcome) {
                     let p = *p;
-                    match self.activate_world(actor, p, true) {
+                    match self.activate_world(actor, p, true, false) {
                         Ok(Some(_)) => tracing::info!("mines: disarmed {p} picked up (tweak)"),
                         Ok(None) => {},
                         Err(e) => tracing::info!("mines: disarmed {p} not picked up: {e}"),
@@ -8893,6 +8900,29 @@ impl<'a> Game<'a> {
             _ => {}
         }
         Ok(Some(HandActivation { activation: act, activated_event, item_added_event }))
+    }
+
+    /// The player crossed the load door `door` into `cell` with no travel, a seamless door
+    /// (docs/design/seamless-doors.md) [design, #5771]: what its activation left out
+    /// ([`Game::default_activation_by_hand_with`], `defer_door`) happens now that the
+    /// engine has moved the player: the door's arrival ([`Game::arrived_through`], its own
+    /// XTEL's No Alarm), the cell entered ([`Game::player_entered`]) and the teammates and
+    /// followers who come along from `from` ([`Game::bring_teammates`]: the player's cell and
+    /// position before the crossing), as through a door behind a loading screen. Returns how
+    /// many came along.
+    pub fn complete_door_crossing(&mut self, door: FormId, cell: Option<FormId>, from: Option<(Option<FormId>, [f32; 3])>) -> usize {
+        self.arrived_through(door, cell);
+        self.player_entered(cell);
+        self.bring_through_door(from)
+    }
+
+    /// [`Game::bring_teammates`] after the player went through a door, logged: how many came.
+    fn bring_through_door(&mut self, from: Option<(Option<FormId>, [f32; 3])>) -> usize {
+        let brought = self.bring_teammates(from).len();
+        if brought > 0 {
+            tracing::info!("script: {brought} teammate(s) or follower(s) come along through the door");
+        }
+        brought
     }
 
     /// The water an activator gives to drink (ACTI WNAM), when it names one.

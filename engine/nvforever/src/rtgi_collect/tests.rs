@@ -117,7 +117,7 @@ fn one_frame_is_taken_as_it_is() {
     // Made by a script: under no cell, and in.
     shape(&mut w, None, Some(0x109), &cpu, &opaque, 11.0);
     let (_, culled) = shape(&mut w, cell, Some(0x10A), &cpu, &opaque, 12.0);
-    w.entity_mut(culled).insert((crate::rooms::RoomHidden, bevy::camera::visibility::RenderLayers::layer(29)));
+    w.entity_mut(culled).insert((crate::rooms::RoomHidden(None), bevy::camera::visibility::RenderLayers::layer(29)));
     shape(&mut w, cell, Some(0x10B), &fresh, &opaque, 13.0);
 
     let (o, census) = take(&mut w, cell).unwrap();

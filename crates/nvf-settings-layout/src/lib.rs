@@ -135,7 +135,7 @@ pub const MOBILE_SECTIONS: &[Section] = &[
 /// The rows the NVF Features tab may hold: only what the owner named there [design: owner
 /// 2026-11-15]. Adding a key needs the owner's word; a bigger gameplay change is offered to
 /// the owner for this tab, never moved here unasked (docs/design/settings-page.md).
-pub const NVF_FEATURES_KEYS: [&str; 19] = [
+pub const NVF_FEATURES_KEYS: [&str; 20] = [
     "advanced-movement",
     "movement-weight",
     "movement-inertia",
@@ -150,6 +150,8 @@ pub const NVF_FEATURES_KEYS: [&str; 19] = [
     "grass-fire",
     // Lighting cold campfires (#4884) [owner 2026-11-28, #4885].
     "light-campfires",
+    // Seamless doors (#5771) [owner 2026-12-04].
+    "seamless-doors",
     // The Quick Loot menu and its columns [design, #2933].
     "quick-loot",
     "quick-loot-scale",
@@ -206,7 +208,7 @@ pub const SECTIONS: &[Section] = &[
         ],
     ),
     section("Audio", Some("Volume"), &["volume-master", "volume-music", "volume-footstep", "volume-voice", "volume-effects", "volume-radio"]),
-    section("Audio", Some("Sound"), &["music", "voice", "reverb", "voice-reverb"]),
+    section("Audio", Some("Sound"), &["music", "voice", "reverb", "voice-reverb", "sound-occlusion"]),
     // Hold time, Double-tap window and Combo window: the controller's binding kinds
     // (controller.md §2a).
     section("Controls", Some("Input"), &["controls:device", "button-style", "controls:automatic-input", "controls:rumble", "controls:hold-time", "controls:double-tap", "controls:combo-window"]),
@@ -375,7 +377,7 @@ pub const SECTIONS: &[Section] = &[
     // Sprint after Advanced Recoil (#3000).
     section(NVF_FEATURES_TAB, Some("Gameplay"), &["movement-inertia", "weapon-handling", "advanced-recoil", "sprint", "poker-tables", "PipBoyGlance"]),
     section(NVF_FEATURES_TAB, Some("Visual Only"), &["weapon-inertia", "animation-smoothing", "camera-motion"]),
-    section(NVF_FEATURES_TAB, Some("World Interaction"), &["grass-fire", "light-campfires"]),
+    section(NVF_FEATURES_TAB, Some("World Interaction"), &["grass-fire", "light-campfires", "seamless-doors"]),
     // The Quick Loot menu (docs/design/quick-loot.md) [design, #2933].
     section(NVF_FEATURES_TAB, Some("Quick Loot"), &["quick-loot", "quick-loot-scale", "quick-loot-background", "quick-loot-weight", "quick-loot-value", "quick-loot-value-per-weight"]),
     // The Tweaks tab (#1892), placed ahead of it: Stewie's Tweaks' groups, each in its

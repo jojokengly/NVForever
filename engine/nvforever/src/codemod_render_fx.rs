@@ -1046,6 +1046,7 @@ fn sync_render_fx(
                         ..default()
                     }),
                     RenderLayers::from_layers(&[0, WATER_LAYER, FLAT_CLOUD_LAYER]),
+                    crate::place_layers::SlotAware,
                     tf,
                 ));
                 if let Some(fog) = main_fog.clone() {

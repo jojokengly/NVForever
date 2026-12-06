@@ -4,7 +4,7 @@
 //! - Full retained widget set: `Label`, `Tabs` (with automatic `parent_tab` filtering),
 //!   `Button`, `Slider`, `Toggle`, `TextInput`, `ScrollList`, `InventoryGrid` (mouse
 //!   drag-and-drop + gamepad pick/move/drop), and embedded `Preview3d` (`.glb`/`.gltf`
-//!   turntable viewport rendered on isolated `RenderLayers` 27/28/30/31 with bounding-box
+//!   turntable viewport rendered on isolated `RenderLayers` 34/35/36/37 with bounding-box
 //!   camera framing and dedicated preview lighting).
 //! - Mouse, keyboard, and gamepad navigation with visible focus outlines.
 //! - Safe modal cursor/input capture (`CodemodUiMenusState::has_modal_open` synced to
@@ -34,8 +34,9 @@ use nvf_play::ui_pointer::{Button as UiButton, PointerState};
 use std::collections::BTreeMap;
 
 /// Isolated `RenderLayers` reserved exclusively for embedded `preview-3d` viewports
-/// (genuinely unused `< 32` layers across `nvf-assets`, `nvf-play`, and `nvforever`).
-pub const PREVIEW_3D_LAYERS: [usize; MAX_GLOBAL_PREVIEW_3D] = [5, 6, 24, 27];
+/// (genuinely unused `>= 34` layers, disjoint from `place_layers::Slot::ALL` and
+/// `TransmissionAnchor`'s `0..34` across `nvf-assets`, `nvf-play`, and `nvforever`).
+pub const PREVIEW_3D_LAYERS: [usize; MAX_GLOBAL_PREVIEW_3D] = [34, 35, 36, 37];
 
 /// Global Z-index above `CodemodHudRoot` (200) so interactive menus sit cleanly on top.
 const UI_MENUS_GLOBAL_Z: i32 = 260;
@@ -3159,5 +3160,17 @@ mod tests {
         app.world_mut().resource_mut::<ButtonInput<KeyCode>>().reset_all();
         assert!(bridge.drain_pending_events().is_empty());
         assert!(app.world().resource::<CodemodUiMenusState>().focused.is_none());
+    }
+
+    #[test]
+    fn preview_3d_layers_are_disjoint_from_place_layers_slots() {
+        for &preview_layer in &PREVIEW_3D_LAYERS {
+            for slot in crate::place_layers::Slot::ALL {
+                let (world, water, decals) = slot.layers();
+                assert_ne!(preview_layer, world, "preview layer {preview_layer} collides with {slot:?} world layer");
+                assert_ne!(preview_layer, water, "preview layer {preview_layer} collides with {slot:?} water layer");
+                assert_ne!(preview_layer, decals, "preview layer {preview_layer} collides with {slot:?} decal layer");
+            }
+        }
     }
 }

@@ -251,6 +251,49 @@ pub(crate) fn reticle_target_limb(
     (loc >= 0).then_some(loc)
 }
 
+/// [design, #5771] The current place picks keep to while a seamless door holds a second
+/// place live (`crate::seamless::Staged`): the crosshair's ([`find_target`]) and the
+/// console's and editor's clicks (`crate::console::pick_under`). The staged place is drawn
+/// too, under its own root in its own coordinates (an interior about the origin), so its
+/// references' render bounds can lie across a pick's ray though nothing of it is there.
+/// Only with the row on and a place staged: with the row off every pick is as before.
+#[derive(bevy::ecs::system::SystemParam)]
+pub struct PickPlace<'w> {
+    seamless: Option<Res<'w, crate::seamless::SeamlessSettings>>,
+    staged: Option<Res<'w, crate::seamless::Staged>>,
+    location: Option<Res<'w, crate::Location>>,
+}
+
+impl PickPlace<'_> {
+    /// The place picks keep to now: `None` while no place is staged (every reference counts).
+    pub fn here(&self) -> Option<crate::Location> {
+        let staged = self.seamless.as_deref().is_some_and(|s| s.on) && self.staged.as_deref().is_some_and(|s| s.place.is_some());
+        self.location.as_deref().copied().filter(|_| staged)
+    }
+
+    /// [`PickPlace::here`], its references' cells read from `sim`.
+    pub fn get<'s>(&self, sim: &'s SimState) -> Option<InPlace<'s>> {
+        self.here().map(|here| InPlace { here, sim })
+    }
+}
+
+/// The current place a pick keeps to ([`PickPlace`]).
+#[derive(Clone, Copy)]
+pub struct InPlace<'s> {
+    here: crate::Location,
+    sim: &'s SimState,
+}
+
+impl InPlace<'_> {
+    /// Whether reference `id` stands in the current place (`pick::in_place`): by its cell in
+    /// the simulation now (a reference moved or created in play), else where it was placed.
+    pub fn holds(&self, id: u32) -> bool {
+        let (r, sim) = (FormId(id), self.sim);
+        let cell = sim.world.peek(r).map_or_else(|| sim.refs.get(r).and_then(|p| p.cell), |s| s.cell);
+        pick::in_place(&self.here, cell.map(|c| c.0), |c| sim.refs.world_of(FormId(c)).map(|w| w.0))
+    }
+}
+
 /// The collision ray under the crosshair (the player's capsule and trigger volumes
 /// ignored), or a door just behind what it hits (`pick::door_behind`), then the
 /// render-bounds fallback (`pick`), then someone to talk to behind bars
@@ -277,18 +320,19 @@ pub(crate) fn find_target(
     parts: Option<Res<crate::hitvol::ActorParts>>,
     combat: Option<Res<crate::combat::Combat>>,
     mut scratch: Local<PickScratch>,
-    (mut p2b_hooks, p2c, p3b, location): (
+    (mut p2b_hooks, p2c, p3b, location, place): (
         Option<ResMut<crate::codemod_p2b::Phase2bEventQueue>>,
         Option<Res<crate::codemod_p2c::Phase2cBridge>>,
         Option<Res<crate::codemod_p3b::Phase3bBridge>>,
         Option<Res<crate::Location>>,
+        PickPlace,
     ),
 ) {
     let Some(player) = player else { return };
     let crosshair = control.as_deref().and_then(|c| c.crosshair);
     let (eye, dir) = crate::control::Crosshair::ray(crosshair.as_ref(), player.eye(), player.look_dir());
     let mut picker=TargetPicker {phys:phys.as_deref_mut(),sim:&mut sim,play:&play,
-        visuals:&visuals,script:script.as_deref_mut(),talkers:&mut talkers,parts:parts.as_deref(),combat:combat.as_deref(),talk:talk.as_deref(),bindings:Some(&*input.bindings),scratch:&mut scratch,p2b_hooks:p2b_hooks.as_deref_mut()};
+        visuals:&visuals,script:script.as_deref_mut(),talkers:&mut talkers,parts:parts.as_deref(),combat:combat.as_deref(),talk:talk.as_deref(),bindings:Some(&*input.bindings),scratch:&mut scratch,p2b_hooks:p2b_hooks.as_deref_mut(),here:place.here()};
     let (mut new, note)=picker.at(eye,dir,true);
     if let Some(touch)=touch.as_deref_mut() {
         if let Some(point)=touch.point() {
@@ -416,6 +460,8 @@ struct TargetPicker<'a,'w,'s>{
     bindings: Option<&'a crate::bindings::Bindings>,
     scratch: &'a mut PickScratch,
     p2b_hooks: Option<&'a mut crate::codemod_p2b::Phase2bEventQueue>,
+    /// The place picks keep to ([`PickPlace::here`]).
+    here:Option<crate::Location>,
 }
 impl TargetPicker<'_,'_,'_>{
     fn at(&mut self,eye:[f32;3],dir:[f32;3],publish_crosshair:bool)->(Option<Targeted>, Option<String>){
@@ -428,6 +474,7 @@ impl TargetPicker<'_,'_,'_>{
         let parts=self.parts;
         let combat=self.combat;
         let talk=self.talk;
+        let here=self.here;
     // The same ray, far: where PlaceAtReticle puts things (`fnv_game` senses `Reticle`).
     let mut far = None;
     let mut far_ref = None;
@@ -486,9 +533,12 @@ impl TargetPicker<'_,'_,'_>{
     let behind = behind.filter(|b| b.form_id.and_then(|id| sim.base_of(id)).and_then(|base| sim.forms.get(base)).is_some_and(|f| matches!(f.data, BaseData::Door(_))));
     // Render bounds are in Bevy space; distances are game units in both.
     let (o, d) = (space::to_bevy(eye), space::to_bevy(dir));
+    // [design, #5771] While a seamless door holds a second place live only the current
+    // place's boxes count ([`PickPlace`]); the collision rays above meet only its world.
+    let place = here.map(|here| InPlace { here, sim: &*sim });
     let bounds = &mut self.scratch.bounds;
     bounds.clear();
-    let spans = visuals.iter().filter(|(_, _, _, v)| v.get()).filter_map(|(r, aabb, gt, _)| {
+    let spans = visuals.iter().filter(|(r, _, _, v)| v.get() && place.is_none_or(|p| p.holds(r.0))).filter_map(|(r, aabb, gt, _)| {
         let t = gt.affine();
         let (c, h) = (Vec3::from(aabb.center), Vec3::from(aabb.half_extents));
         let (sc, sr) = pick::bounding_sphere(&t, c, h);
@@ -1041,6 +1091,11 @@ fn log_refused_activation(target: &Targeted, script: Option<&mut crate::script::
     }
 }
 
+/// The seamless doors' state, the place the player is in, the staged place's physics world,
+/// the crossing's clock, real time, and its hold on the controls (`crate::seamless`; absent
+/// in tests that build without them).
+type SeamlessDoor<'w> = (Option<ResMut<'w, crate::seamless::Staged>>, Option<Res<'w, crate::Location>>, Option<Res<'w, crate::phys::StagedPhys>>, Option<Res<'w, Time<Real>>>, Option<Res<'w, crate::seamless::fade::Held>>);
+
 /// Activate (E) activates the target; the outcome's effects go out as messages.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn activate(
@@ -1064,7 +1119,7 @@ pub(crate) fn activate(
     script: Option<ResMut<crate::script::ScriptState>>,
     locks: Option<Res<crate::control::ControlLocks>>,
     stats: Option<ResMut<crate::control::LockStats>>,
-    (mut mines, mut disarm_rolls, mut hold, mut used, mut sips, (match_tables, match_extra, mut bottles, p2c, p3b, player, location)): (Option<ResMut<crate::mines::Mines>>, Local<u64>, Local<Option<(u32, f32, bool)>>, Option<ResMut<Messages<crate::ItemUsed>>>, Local<SipPace>, (Option<Res<crate::coop_tables::Tables>>, Option<Res<crate::extra_games::ExtraGames>>, Option<MessageWriter<crate::drink_world::BottleUsed>>, Option<Res<crate::codemod_p2c::Phase2cBridge>>, Option<Res<crate::codemod_p3b::Phase3bBridge>>, Option<Res<Player>>, Option<Res<crate::Location>>)),
+    (mut mines, mut disarm_rolls, mut hold, mut used, mut sips, (match_tables, match_extra, mut bottles, p2c, p3b, player), (mut staged, location, staged_phys, real, crossing_hold)): (Option<ResMut<crate::mines::Mines>>, Local<u64>, Local<Option<(u32, f32, bool)>>, Option<ResMut<Messages<crate::ItemUsed>>>, Local<SipPace>, (Option<Res<crate::coop_tables::Tables>>, Option<Res<crate::extra_games::ExtraGames>>, Option<MessageWriter<crate::drink_world::BottleUsed>>, Option<Res<crate::codemod_p2c::Phase2cBridge>>, Option<Res<crate::codemod_p3b::Phase3bBridge>>, Option<Res<Player>>), SeamlessDoor),
 ) {
     // A reference queued by a lock just opened, or by the perks' choice list answered
     // with the default action: activated as if E were pressed on it.
@@ -1161,11 +1216,21 @@ pub(crate) fn activate(
     if wheel.is_some_and(|w| w.holds_input()) {
         return;
     }
+    // A seamless door is moving the player (`crate::seamless`): nothing is activated
+    // until the crossing is over [design, #5771]. Before the scripts' locks: the crossing
+    // holds the movement group too (`seamless::fade::HELD`), and E then is not a script's
+    // lock turning it down, nor counted as one.
+    if staged.as_deref().is_some_and(|s| s.crossing()) {
+        info!("activate: ignored, a seamless door is moving the player");
+        return;
+    }
     // Scripts turned the player's movement off: world objects cannot be activated
-    // [documented: GECK wiki DisablePlayerControls, MovementFlag].
+    // [documented: GECK wiki DisablePlayerControls, MovementFlag]. The crossing's hold may
+    // outlast it by a frame; that is the crossing's, not a script's (#5771).
     if locks.is_some_and(|l| l.movement) {
-        info!("activate: ignored, a script has disabled the player's controls (movement)");
-        if let Some(mut s) = stats {
+        let by = crate::seamless::fade::lock_holder(crossing_hold.as_deref(), crate::control::group::MOVEMENT);
+        info!("activate: ignored, {} (movement)", by.why());
+        if let (Some(mut s), crate::seamless::fade::LockHolder::Script) = (stats, by) {
             s.held[crate::control::group::MOVEMENT] += 1;
         }
         return;
@@ -1424,7 +1489,23 @@ pub(crate) fn activate(
     }
     let mut script = script.map(|s| s.into_inner());
     let recipes_before = recipe_request_count(script.as_deref());
-    let a = match crate::script::activate_by_hand(script.as_deref_mut(), &mut sim, t.form_id) {
+    // With seamless doors on (`crate::seamless`) a load door goes through with no loading
+    // screen [design, #5771]: one whose far side can be staged with its teleport deferred
+    // (the crossing moves the player: a cut when its far side is ready, else the black held
+    // until it is), any other behind black, as is one into a place the renderer does not
+    // draw ahead (`Staged::declined`).
+    let way = match (staged.as_deref().filter(|s| s.on), location.as_deref()) {
+        (Some(s), Some(here)) => crate::seamless::stage::stageable(&sim, &play, *here, t.form_id)
+            .map(|w| w.and_then(|l| if s.declined.contains(&l.dest) { Err("the renderer does not draw its far side ahead") } else { Ok(l) })),
+        _ => None,
+    };
+    let deferred = matches!(way, Some(Ok(_)));
+    let done = if deferred {
+        crate::script::activate_by_hand_deferred(script.as_deref_mut(), &mut sim, t.form_id)
+    } else {
+        crate::script::activate_by_hand(script.as_deref_mut(), &mut sim, t.form_id)
+    };
+    let a = match done {
         Ok(crate::script::ByHand::Default(a)) => {
             sounds.write(crate::world_sounds::Activated { reference: t.form_id });
             if t.action == Action::Drink {
@@ -1521,11 +1602,36 @@ pub(crate) fn activate(
     if t.action == Action::Drink {
         outcome::drank(&mut effects);
     }
+    // Deferred through a seamless door: the crossing moves the player, so no travel and
+    // no loading screen, and the pose stays as it was until then.
+    let crossing = deferred && matches!(a.outcome, Outcome::Teleported { .. });
+    if crossing {
+        effects.retain(|e| !matches!(e, Effect::Travel { .. }));
+    }
     let travels = effects.iter().any(|e| matches!(e, Effect::Travel { .. }));
     if matches!(a.outcome, Outcome::Teleported { .. }) && !travels {
         if let (Some((cell, pos, rot)), Ok(p)) = (before, sim.world.get(FormId::PLAYER_REF)) {
             (p.cell, p.pos, p.rot) = (cell, pos, rot);
         }
+    }
+    match (way, staged.as_deref_mut()) {
+        (Some(Ok(link)), Some(s)) if crossing => {
+            // A building's other door into the place staged and ready: a cut through it too
+            // when the staging holds its arrival (`Staged::pass_to`).
+            let physics = staged_phys.as_deref().and_then(|p| p.0.as_deref()).is_some_and(|p| p.ready_around(link.arrival.0));
+            s.pass_to(&link, physics);
+            match s.cross(link, real.as_ref().map_or(0.0, |clock| clock.elapsed_secs())) {
+                crate::seamless::SwapMode::Cut => info!("seamless: door 0x{:08X} cuts to {:?}", t.form_id, link.dest),
+                crate::seamless::SwapMode::Held => info!("seamless: door 0x{:08X} holds black into {:?} ({})", t.form_id, link.dest, s.why_held(t.form_id, link.dest)),
+            }
+        }
+        (Some(Err(why)), _) if travels => {
+            if let Some(s) = screen.as_deref_mut() {
+                s.black_next = true;
+            }
+            info!("seamless: door 0x{:08X} travels behind black ({why})", t.form_id);
+        }
+        _ => {}
     }
     for e in effects {
         match e {
