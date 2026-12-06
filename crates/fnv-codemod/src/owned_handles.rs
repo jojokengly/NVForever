@@ -70,10 +70,11 @@ pub enum HandleKind {
     PostShader,
     RenderCamera,
     HudRtt,
+    SkinnedRig,
 }
 
 impl HandleKind {
-    pub const ALL: [Self; 36] = [
+    pub const ALL: [Self; 37] = [
         Self::Light,
         Self::Beam,
         Self::Rope,
@@ -110,6 +111,7 @@ impl HandleKind {
         Self::PostShader,
         Self::RenderCamera,
         Self::HudRtt,
+        Self::SkinnedRig,
     ];
 
     /// WIT spelling.
@@ -151,6 +153,7 @@ impl HandleKind {
             Self::PostShader => "post-shader",
             Self::RenderCamera => "render-camera",
             Self::HudRtt => "hud-rtt",
+            Self::SkinnedRig => "skinned-rig",
         }
     }
 
@@ -175,7 +178,7 @@ impl HandleKind {
             | Self::Vendor
             | Self::Note
             | Self::StatusEffect => CleanupDomain::Content,
-            Self::Animation | Self::AttachedProp => CleanupDomain::Animation,
+            Self::Animation | Self::AttachedProp | Self::SkinnedRig => CleanupDomain::Animation,
             Self::AiOrder | Self::EncounterSpawner => CleanupDomain::Ai,
             Self::DialogueTree | Self::ActivatorPrompt => CleanupDomain::Dialogue,
             Self::Vehicle | Self::VehicleJoint => CleanupDomain::Vehicle,
