@@ -5707,6 +5707,7 @@ dependencies = [
  "infinitier_bik_decoder",
  "jiff",
  "nvf-assets",
+ "nvf-coop",
  "nvf-settings-layout",
  "png",
  "proptest",

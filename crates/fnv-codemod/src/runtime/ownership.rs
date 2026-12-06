@@ -21,6 +21,7 @@ use crate::phase2b1::{Phase2b1Action, Phase2b1Command, Phase2b1Host};
 use crate::phase2c::{Phase2cAction, Phase2cCommand, Phase2cHost};
 use crate::phase2c1::{Phase2c1Action, Phase2c1Command, Phase2c1Host};
 use crate::phase2d::{Phase2dAction, Phase2dCommand, Phase2dHost};
+use crate::phase3a::{ModRateLimiter, Phase3aAction, Phase3aCommand, Phase3aHost};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -129,6 +130,10 @@ enum ScopeAction {
         owner: OwnerScope,
         command: Phase2dCommand,
     },
+    Phase3a {
+        owner: OwnerScope,
+        command: Phase3aCommand,
+    },
     Scope(ScopeEvent),
 }
 
@@ -151,6 +156,8 @@ pub struct ScopeState {
     phase2c: Option<Arc<dyn Phase2cHost>>,
     phase2c1: Option<Arc<dyn Phase2c1Host>>,
     phase2d: Option<Arc<dyn Phase2dHost>>,
+    phase3a: Option<Arc<dyn Phase3aHost>>,
+    rate_limiter: ModRateLimiter,
     open: BTreeMap<OwnerScope, Transaction>,
     retired: BTreeSet<OwnerScope>,
 }
@@ -173,6 +180,8 @@ impl ScopeState {
             phase2c: None,
             phase2c1: None,
             phase2d: None,
+            phase3a: None,
+            rate_limiter: ModRateLimiter::default(),
             open: BTreeMap::new(),
             retired: BTreeSet::new(),
         }
@@ -224,6 +233,19 @@ impl ScopeState {
 
     pub(super) fn phase2d(&self) -> Option<Arc<dyn Phase2dHost>> {
         self.phase2d.clone()
+    }
+
+    pub(super) fn set_phase3a(&mut self, host: Arc<dyn Phase3aHost>) {
+        self.phase3a = Some(host);
+    }
+
+    pub(super) fn phase3a(&self) -> Option<Arc<dyn Phase3aHost>> {
+        self.phase3a.clone()
+    }
+
+    pub(super) fn check_net_rate(&mut self, mod_id: &str, bytes: usize) -> bool {
+        self.rate_limiter
+            .check_and_consume(mod_id, std::time::Instant::now(), bytes)
     }
 
     pub(super) fn weather_state(&self) -> WeatherStateSnapshot {
@@ -285,6 +307,11 @@ impl ScopeState {
                             phase2d.apply_actions(&[Phase2dAction::Command { owner, command }]);
                         }
                     }
+                    ScopeAction::Phase3a { owner, command } => {
+                        if let Some(phase3a) = &self.phase3a {
+                            phase3a.apply_actions(&[Phase3aAction::Command { owner, command }]);
+                        }
+                    }
                     ScopeAction::Scope(event) => {
                         self.adapter.apply(&event);
                         if let Some(phase2a) = &self.phase2a {
@@ -303,7 +330,10 @@ impl ScopeState {
                             phase2c1.apply_actions(&[Phase2c1Action::Scope(event.clone())]);
                         }
                         if let Some(phase2d) = &self.phase2d {
-                            phase2d.apply_actions(&[Phase2dAction::Scope(event)]);
+                            phase2d.apply_actions(&[Phase2dAction::Scope(event.clone())]);
+                        }
+                        if let Some(phase3a) = &self.phase3a {
+                            phase3a.apply_actions(&[Phase3aAction::Scope(event)]);
                         }
                     }
                 }
@@ -342,6 +372,11 @@ impl ScopeState {
         }
         if let Some(phase2d) = &self.phase2d {
             for (owner, token) in phase2d.drain_finished_handles() {
+                released_count += self.handles.release_any(&owner, token).len();
+            }
+        }
+        if let Some(phase3a) = &self.phase3a {
+            for (owner, token) in phase3a.drain_finished_handles() {
                 released_count += self.handles.release_any(&owner, token).len();
             }
         }
@@ -391,7 +426,10 @@ impl ScopeState {
                     phase2c1.apply_actions(&[Phase2c1Action::Scope(event.clone())]);
                 }
                 if let Some(phase2d) = &self.phase2d {
-                    phase2d.apply_actions(&[Phase2dAction::Scope(event)]);
+                    phase2d.apply_actions(&[Phase2dAction::Scope(event.clone())]);
+                }
+                if let Some(phase3a) = &self.phase3a {
+                    phase3a.apply_actions(&[Phase3aAction::Scope(event)]);
                 }
             }
         }
@@ -469,6 +507,27 @@ impl ScopeState {
             None => {
                 if let Some(phase2d) = &self.phase2d {
                     phase2d.apply_actions(&[Phase2dAction::Command {
+                        owner: owner.clone(),
+                        command,
+                    }]);
+                }
+            }
+        }
+    }
+
+    pub(super) fn record_phase3a_command(
+        &mut self,
+        owner: &OwnerScope,
+        command: Phase3aCommand,
+    ) {
+        match self.open.get_mut(owner) {
+            Some(transaction) => transaction.actions.push(ScopeAction::Phase3a {
+                owner: owner.clone(),
+                command,
+            }),
+            None => {
+                if let Some(phase3a) = &self.phase3a {
+                    phase3a.apply_actions(&[Phase3aAction::Command {
                         owner: owner.clone(),
                         command,
                     }]);
@@ -615,8 +674,12 @@ impl ScopeState {
             phase2c1.apply_actions(&[Phase2c1Action::Scope(event.clone())]);
         }
         if let Some(phase2d) = &self.phase2d {
-            phase2d.apply_actions(&[Phase2dAction::Scope(event)]);
+            phase2d.apply_actions(&[Phase2dAction::Scope(event.clone())]);
         }
+        if let Some(phase3a) = &self.phase3a {
+            phase3a.apply_actions(&[Phase3aAction::Scope(event)]);
+        }
+        self.rate_limiter.remove_mod(&owner.mod_id);
         true
     }
 
