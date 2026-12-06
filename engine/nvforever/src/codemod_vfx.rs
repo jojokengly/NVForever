@@ -16,7 +16,7 @@ use fnv_codemod::modifiers::{BlendMode, LayerName, OwnerScope};
 use fnv_codemod::owned_handles::{HandleKind, HandleToken};
 use fnv_codemod::phase2a::{
     BeamAnchor, BeamSpec, LayerMeta, LightKind, LightSpec, MeshTransform, ParticleEmitterSpec,
-    Phase2aAction, Phase2aCommand, PostProcessPatch, Rgb,
+    Phase2aAction, Phase2aCommand, PostProcessPatch, Rgb, VfxAnchor,
 };
 use fnv_codemod::ScopeEvent;
 use nvf_assets::actor::LiveSkeleton;
@@ -70,6 +70,7 @@ struct LightEntry {
 
 struct EmitterEntry {
     spec: ParticleEmitterSpec,
+    resolved_pos: Option<Vec3>,
     accumulator: f32,
     rng: u64,
 }
@@ -87,6 +88,7 @@ struct LiveParticle {
     color_start: Rgb,
     color_end: Rgb,
     alpha: f32,
+    additive: bool,
 }
 
 struct DecalEntry {
@@ -105,6 +107,7 @@ pub struct CodemodVfxState {
     ropes: BTreeMap<(OwnerScope, HandleToken), RopeEntry>,
     lights: BTreeMap<(OwnerScope, HandleToken), LightEntry>,
     emitters: BTreeMap<(OwnerScope, HandleToken), EmitterEntry>,
+    pending_bone_bursts: Vec<ParticleEmitterSpec>,
     particles: Vec<LiveParticle>,
     particle_mesh: Option<Handle<Mesh>>,
     particle_tex: Option<Handle<Image>>,
@@ -443,12 +446,12 @@ fn load_mod_texture(
     Some(handle)
 }
 
-fn resolve_anchor_world(
+fn resolve_anchor_world<F: bevy::ecs::query::QueryFilter>(
     anchor: &BeamAnchor,
     rigs: &Query<(Entity, &ActorRig, &LiveSkeleton)>,
     player_body: Option<&PlayerBody>,
     skeletons: &Query<&LiveSkeleton>,
-    globals: &Query<&GlobalTransform>,
+    globals: &Query<&GlobalTransform, F>,
 ) -> Option<Vec3> {
     match anchor {
         BeamAnchor::World(p) => Some(nvf_play::space::to_bevy(*p)),
@@ -469,6 +472,60 @@ fn resolve_anchor_world(
     }
 }
 
+fn resolve_vfx_anchor_world<F: bevy::ecs::query::QueryFilter>(
+    anchor: &VfxAnchor,
+    rigs: &Query<(Entity, &ActorRig, &LiveSkeleton)>,
+    player_body: Option<&PlayerBody>,
+    skeletons: &Query<&LiveSkeleton>,
+    globals: &Query<&GlobalTransform, F>,
+) -> Option<Vec3> {
+    match anchor {
+        VfxAnchor::World(p) => {
+            let v = nvf_play::space::to_bevy(*p);
+            v.is_finite().then_some(v)
+        }
+        VfxAnchor::Bone {
+            actor,
+            bone,
+            local_offset,
+        } => {
+            let skel = if *actor == fnv_sim::FormId::PLAYER_REF.0 {
+                player_body
+                    .and_then(PlayerBody::third_person_root)
+                    .and_then(|e| skeletons.get(e).ok())
+            } else {
+                rigs.iter()
+                    .find(|(_, rig, _)| rig.reference == *actor)
+                    .map(|(_, _, skel)| skel)
+            }?;
+            let idx = skel.bone(bone)?;
+            let bone_entity = skel.get(idx)?.entity;
+            let gt = globals.get(bone_entity).ok()?;
+            let (_, rot, trans) = gt.to_scale_rotation_translation();
+            let offset_bevy = nvf_play::space::to_bevy(*local_offset);
+            let pos = trans + rot * offset_bevy;
+            pos.is_finite().then_some(pos)
+        }
+    }
+}
+
+fn sample_sphere_offset(radius: f32, rng: &mut u64) -> Vec3 {
+    if radius <= 0.0 || !radius.is_finite() {
+        return Vec3::ZERO;
+    }
+    let u = next_lcg(rng).clamp(0.0, 1.0);
+    let cos_theta = next_lcg(rng) * 2.0 - 1.0;
+    let phi = next_lcg(rng) * std::f32::consts::TAU;
+    let r = radius * u.cbrt();
+    let sin_theta = (1.0 - cos_theta * cos_theta).max(0.0).sqrt();
+    Vec3::new(
+        r * sin_theta * phi.cos(),
+        r * cos_theta,
+        r * sin_theta * phi.sin(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn spawn_one_particle(
     commands: &mut Commands,
     state: &mut CodemodVfxState,
@@ -476,6 +533,7 @@ fn spawn_one_particle(
     images: &mut Assets<Image>,
     materials: &mut Assets<StandardMaterial>,
     cam_rot: Quat,
+    origin_bevy: Vec3,
     spec: &ParticleEmitterSpec,
     rng: &mut u64,
 ) {
@@ -490,23 +548,26 @@ fn spawn_one_particle(
         .particle_tex
         .get_or_insert_with(|| images.add(crate::codemod_weather::soft_radial_puff_image()))
         .clone();
-    let peak_alpha = spec.alpha.clamp(0.0, 0.85);
+    let peak_alpha = if spec.additive {
+        spec.alpha.clamp(0.0, 1.0)
+    } else {
+        spec.alpha.clamp(0.0, 0.85)
+    };
     let mat = materials.add(StandardMaterial {
-        base_color: Color::LinearRgba(LinearRgba::new(
-            spec.color_start.r.clamp(0.0, 1.0),
-            spec.color_start.g.clamp(0.0, 1.0),
-            spec.color_start.b.clamp(0.0, 1.0),
-            0.0,
-        )),
+        base_color: Color::LinearRgba(LinearRgba::new(0.0, 0.0, 0.0, 0.0)),
         base_color_texture: Some(tex),
         emissive: LinearRgba::BLACK,
-        alpha_mode: AlphaMode::Blend,
+        alpha_mode: if spec.additive {
+            AlphaMode::Add
+        } else {
+            AlphaMode::Blend
+        },
         unlit: true,
         double_sided: true,
         cull_mode: None,
         ..default()
     });
-    let base_pos = nvf_play::space::to_bevy(spec.position);
+    let base_pos = origin_bevy + sample_sphere_offset(spec.emit_radius, rng);
     let base_vel = nvf_play::space::to_bevy(spec.velocity);
     if !base_pos.is_finite() || !base_vel.is_finite() || !cam_rot.is_finite() {
         return;
@@ -542,12 +603,16 @@ fn spawn_one_particle(
         color_start: spec.color_start,
         color_end: spec.color_end,
         alpha: peak_alpha,
+        additive: spec.additive,
     });
     state.particles_emitted += 1;
 }
 
 fn spawn_light_entity(commands: &mut Commands, spec: &LightSpec, casts_shadows: bool) -> Entity {
-    let pos = nvf_play::space::to_bevy(spec.position);
+    let (pos, vis) = match &spec.anchor {
+        VfxAnchor::World(p) => (nvf_play::space::to_bevy(*p), Visibility::Inherited),
+        VfxAnchor::Bone { .. } => (Vec3::ZERO, Visibility::Hidden),
+    };
     let color = Color::LinearRgba(LinearRgba::rgb(spec.color.r, spec.color.g, spec.color.b));
     let lumens = (spec.intensity * 80.0).clamp(0.0, 5_000_000.0);
     match spec.kind {
@@ -561,6 +626,7 @@ fn spawn_light_entity(commands: &mut Commands, spec: &LightSpec, casts_shadows: 
                     ..default()
                 },
                 Transform::from_translation(pos),
+                vis,
             ))
             .id(),
         LightKind::Spot => {
@@ -580,6 +646,7 @@ fn spawn_light_entity(commands: &mut Commands, spec: &LightSpec, casts_shadows: 
                         ..default()
                     },
                     Transform::from_translation(pos).looking_to(dir, Vec3::Y),
+                    vis,
                 ))
                 .id()
         }
@@ -730,9 +797,11 @@ pub fn drive_vfx(
                             bridge.report_finished_handle(owner, token);
                             continue;
                         }
-                        if !nvf_play::space::to_bevy(spec.position).is_finite() {
-                            bridge.report_finished_handle(owner, token);
-                            continue;
+                        if let VfxAnchor::World(p) = spec.anchor {
+                            if !nvf_play::space::to_bevy(p).is_finite() {
+                                bridge.report_finished_handle(owner, token);
+                                continue;
+                            }
                         }
                         let casts_shadows = spec.casts_shadows
                             && state.shadow_light_count() < MAX_SHADOW_CASTING_LIGHTS;
@@ -750,23 +819,33 @@ pub fn drive_vfx(
                     }
                     Phase2aCommand::UpdateLight { owner, token, spec } => {
                         if let Some(entry) = state.lights.get_mut(&(owner, token)) {
-                            let pos = nvf_play::space::to_bevy(spec.position);
-                            if !pos.is_finite() {
-                                continue;
-                            }
-                            entry.spec = spec;
+                            let world_pos = match &spec.anchor {
+                                VfxAnchor::World(p) => {
+                                    let pos = nvf_play::space::to_bevy(*p);
+                                    if !pos.is_finite() {
+                                        continue;
+                                    }
+                                    Some(pos)
+                                }
+                                VfxAnchor::Bone { .. } => None,
+                            };
                             let color = Color::LinearRgba(LinearRgba::rgb(
                                 spec.color.r,
                                 spec.color.g,
                                 spec.color.b,
                             ));
                             let lumens = (spec.intensity * 80.0).clamp(0.0, 5_000_000.0);
-                            if let Ok((mut tf, _)) = transforms.get_mut(entry.entity) {
-                                tf.translation = pos;
-                                if let Some(dir) = spec.direction {
-                                    let d = nvf_play::space::to_bevy(dir).normalize_or(Vec3::NEG_Z);
-                                    if d.is_finite() {
-                                        *tf = Transform::from_translation(pos).looking_to(d, Vec3::Y);
+                            if let Ok((mut tf, mut vis)) = transforms.get_mut(entry.entity) {
+                                if let Some(pos) = world_pos {
+                                    *vis = Visibility::Inherited;
+                                    tf.translation = pos;
+                                    if let Some(dir) = spec.direction {
+                                        let d =
+                                            nvf_play::space::to_bevy(dir).normalize_or(Vec3::NEG_Z);
+                                        if d.is_finite() {
+                                            *tf = Transform::from_translation(pos)
+                                                .looking_to(d, Vec3::Y);
+                                        }
                                     }
                                 }
                             }
@@ -785,36 +864,66 @@ pub fn drive_vfx(
                                     .outer_angle
                                     .clamp(sl.inner_angle, std::f32::consts::FRAC_PI_2);
                             }
+                            entry.spec = spec;
                         }
                     }
                     Phase2aCommand::SpawnParticleEmitter { owner, token, spec } => {
                         let seed = token.get().wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA5A5_5A5A;
+                        let resolved_pos = match &spec.anchor {
+                            VfxAnchor::World(p) => {
+                                let v = nvf_play::space::to_bevy(*p);
+                                v.is_finite().then_some(v)
+                            }
+                            VfxAnchor::Bone { .. } => None,
+                        };
                         state.emitters.insert(
                             (owner, token),
                             EmitterEntry {
                                 spec,
+                                resolved_pos,
                                 accumulator: 0.0,
                                 rng: seed,
                             },
                         );
                     }
-                    Phase2aCommand::BurstParticles { spec, .. } => {
-                        let mut rng = 0xD1B5_4A32_D192_ED03_u64
-                            ^ (state.particles_emitted as u64).wrapping_mul(0x9E37_79B9);
-                        let count = spec.burst_count.min(256);
-                        for _ in 0..count {
-                            spawn_one_particle(
-                                &mut commands,
-                                &mut state,
-                                &mut meshes,
-                                &mut images,
-                                &mut materials,
-                                cam_rot,
-                                &spec,
-                                &mut rng,
-                            );
+                    Phase2aCommand::UpdateParticleEmitter { owner, token, spec } => {
+                        if let Some(entry) = state.emitters.get_mut(&(owner, token)) {
+                            if let VfxAnchor::World(p) = &spec.anchor {
+                                let v = nvf_play::space::to_bevy(*p);
+                                entry.resolved_pos = v.is_finite().then_some(v);
+                            }
+                            entry.spec = spec;
                         }
                     }
+                    Phase2aCommand::BurstParticles { spec, .. } => match &spec.anchor {
+                        VfxAnchor::World(p) => {
+                            let origin = nvf_play::space::to_bevy(*p);
+                            if !origin.is_finite() {
+                                continue;
+                            }
+                            let mut rng = 0xD1B5_4A32_D192_ED03_u64
+                                ^ (state.particles_emitted as u64).wrapping_mul(0x9E37_79B9);
+                            let count = spec.burst_count.min(256);
+                            for _ in 0..count {
+                                spawn_one_particle(
+                                    &mut commands,
+                                    &mut state,
+                                    &mut meshes,
+                                    &mut images,
+                                    &mut materials,
+                                    cam_rot,
+                                    origin,
+                                    &spec,
+                                    &mut rng,
+                                );
+                            }
+                        }
+                        VfxAnchor::Bone { .. } => {
+                            if state.pending_bone_bursts.len() < 32 {
+                                state.pending_bone_bursts.push(spec);
+                            }
+                        }
+                    },
                     Phase2aCommand::SpawnDecal { owner, token, spec } => {
                         if state.decals.len() >= MAX_CODEMOD_DECALS {
                             bridge.report_finished_handle(owner, token);
@@ -926,18 +1035,49 @@ pub fn drive_vfx(
                         } else {
                             Visibility::Hidden
                         };
-                        let Some(mesh) = procedural_mesh(&spec.asset) else {
-                            bridge.report_finished_handle(owner, token);
-                            continue;
+                        let entity = if let Some(mesh) = procedural_mesh(&spec.asset) {
+                            let tint = spec.tint.unwrap_or(Rgb::new(1.0, 1.0, 1.0));
+                            let mat = materials.add(StandardMaterial {
+                                base_color: Color::LinearRgba(LinearRgba::rgb(
+                                    tint.r, tint.g, tint.b,
+                                )),
+                                ..default()
+                            });
+                            commands
+                                .spawn((Mesh3d(meshes.add(mesh)), MeshMaterial3d(mat), tf, vis))
+                                .id()
+                        } else {
+                            let lower = spec.asset.to_ascii_lowercase();
+                            if lower.ends_with(".glb") || lower.ends_with(".gltf") {
+                                match crate::codemod_gltf::load_mod_gltf(
+                                    bridge,
+                                    &owner.mod_id,
+                                    &spec.asset,
+                                    spec.tint,
+                                ) {
+                                    Ok(parsed) => crate::codemod_gltf::spawn_parsed_gltf(
+                                        &mut commands,
+                                        &mut meshes,
+                                        &mut materials,
+                                        &mut images,
+                                        parsed,
+                                        tf,
+                                        vis,
+                                    ),
+                                    Err(err) => {
+                                        warn!(
+                                            "codemod[{}]: spawn-mesh-instance {:?} failed: {err}",
+                                            owner.mod_id, spec.asset
+                                        );
+                                        bridge.report_finished_handle(owner, token);
+                                        continue;
+                                    }
+                                }
+                            } else {
+                                bridge.report_finished_handle(owner, token);
+                                continue;
+                            }
                         };
-                        let tint = spec.tint.unwrap_or(Rgb::new(1.0, 1.0, 1.0));
-                        let mat = materials.add(StandardMaterial {
-                            base_color: Color::LinearRgba(LinearRgba::rgb(tint.r, tint.g, tint.b)),
-                            ..default()
-                        });
-                        let entity = commands
-                            .spawn((Mesh3d(meshes.add(mesh)), MeshMaterial3d(mat), tf, vis))
-                            .id();
                         state.meshes.insert((owner, token), MeshEntry { entity });
                         state.meshes_spawned += 1;
                     }
@@ -1073,21 +1213,26 @@ pub fn drive_vfx(
         }
     }
 
-    // Emit from retained particle emitters.
-    let mut to_spawn: Vec<(ParticleEmitterSpec, u64)> = Vec::new();
+    // Emit from retained particle emitters (world-anchored emitters use their world
+    // position immediately; bone-anchored emitters use the authoritative bone world
+    // position refreshed after `TransformSystems::Propagate`).
+    let mut to_spawn: Vec<(Vec3, ParticleEmitterSpec, u64)> = Vec::new();
     for emitter in state.emitters.values_mut() {
         if emitter.spec.rate <= 0.0 {
             continue;
         }
+        let Some(origin) = emitter.resolved_pos else {
+            continue;
+        };
         emitter.accumulator += emitter.spec.rate * dt;
         let count = (emitter.accumulator.floor() as u32).min(16);
         emitter.accumulator -= count as f32;
         for _ in 0..count {
             let _ = next_lcg(&mut emitter.rng);
-            to_spawn.push((emitter.spec.clone(), emitter.rng));
+            to_spawn.push((origin, emitter.spec.clone(), emitter.rng));
         }
     }
-    for (spec, mut seed) in to_spawn {
+    for (origin, spec, mut seed) in to_spawn {
         spawn_one_particle(
             &mut commands,
             &mut state,
@@ -1095,6 +1240,7 @@ pub fn drive_vfx(
             &mut images,
             &mut materials,
             cam_rot,
+            origin,
             &spec,
             &mut seed,
         );
@@ -1118,10 +1264,16 @@ pub fn drive_vfx(
         let size = p.size_start + (p.size_end - p.size_start) * t;
         let fade = (t * std::f32::consts::PI).sin().clamp(0.0, 1.0);
         if let Some(mut mat) = materials.get_mut(&p.material) {
-            let r = (p.color_start.r + (p.color_end.r - p.color_start.r) * t).clamp(0.0, 1.0);
-            let g = (p.color_start.g + (p.color_end.g - p.color_start.g) * t).clamp(0.0, 1.0);
-            let b = (p.color_start.b + (p.color_end.b - p.color_start.b) * t).clamp(0.0, 1.0);
-            mat.base_color = Color::LinearRgba(LinearRgba::new(r, g, b, p.alpha * fade));
+            let max_c = if p.additive { 10.0 } else { 1.0 };
+            let r = (p.color_start.r + (p.color_end.r - p.color_start.r) * t).clamp(0.0, max_c);
+            let g = (p.color_start.g + (p.color_end.g - p.color_start.g) * t).clamp(0.0, max_c);
+            let b = (p.color_start.b + (p.color_end.b - p.color_start.b) * t).clamp(0.0, max_c);
+            let gain = p.alpha * fade;
+            mat.base_color = if p.additive {
+                Color::LinearRgba(LinearRgba::new(r * gain, g * gain, b * gain, 1.0))
+            } else {
+                Color::LinearRgba(LinearRgba::new(r, g, b, gain))
+            };
         }
         if let Ok((mut tf, _)) = transforms.get_mut(p.entity) {
             if size.is_finite() && cam_rot.is_finite() {
@@ -1155,26 +1307,32 @@ pub fn drive_vfx(
     }
 }
 
-/// Update retained ropes (including bone-anchored ropes) in `PostUpdate` after
-/// `TransformSystems::Propagate` so bone world positions are authoritative.
+/// Update bone-anchored ropes, lights, particle emitters, and queued bone bursts
+/// in `PostUpdate` right after `TransformSystems::Propagate` so bone world
+/// transforms are authoritative and jitter-free.
+#[allow(clippy::too_many_arguments)]
 pub fn update_ropes_post_propagate(
-    state: Res<CodemodVfxState>,
+    mut commands: Commands,
+    mut state: ResMut<CodemodVfxState>,
     mut meshes: ResMut<Assets<Mesh>>,
+    mut images: ResMut<Assets<Image>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
     rigs: Query<(Entity, &ActorRig, &LiveSkeleton)>,
     player_body: Option<Res<PlayerBody>>,
     skeletons: Query<&LiveSkeleton>,
-    globals: Query<&GlobalTransform>,
+    cam: Query<&GlobalTransform, With<crate::FlyCam>>,
+    mut globals: Query<&mut GlobalTransform, Without<crate::FlyCam>>,
+    mut light_transforms: Query<(&mut Transform, &mut Visibility)>,
 ) {
-    if state.ropes.is_empty() {
-        return;
-    }
+    let readonly_globals = globals.as_readonly();
+
     for entry in state.ropes.values() {
         let Some(start) = resolve_anchor_world(
             &entry.spec.start,
             &rigs,
             player_body.as_deref(),
             &skeletons,
-            &globals,
+            &readonly_globals,
         ) else {
             continue;
         };
@@ -1183,7 +1341,7 @@ pub fn update_ropes_post_propagate(
             &rigs,
             player_body.as_deref(),
             &skeletons,
-            &globals,
+            &readonly_globals,
         ) else {
             continue;
         };
@@ -1195,6 +1353,100 @@ pub fn update_ropes_post_propagate(
                 entry.spec.sag,
                 entry.spec.segments,
             );
+        }
+    }
+
+    // Resolve bone-anchored lights (collect first so we can mutate GlobalTransform cleanly).
+    let mut resolved_lights: Vec<(Entity, Option<Transform>)> = Vec::new();
+    for entry in state.lights.values() {
+        if !matches!(entry.spec.anchor, VfxAnchor::Bone { .. }) {
+            continue;
+        }
+        let tf = resolve_vfx_anchor_world(
+            &entry.spec.anchor,
+            &rigs,
+            player_body.as_deref(),
+            &skeletons,
+            &readonly_globals,
+        )
+        .map(|pos| {
+            if let Some(dir) = entry.spec.direction {
+                let d = nvf_play::space::to_bevy(dir).normalize_or(Vec3::NEG_Z);
+                if d.is_finite() {
+                    return Transform::from_translation(pos).looking_to(d, Vec3::Y);
+                }
+            }
+            Transform::from_translation(pos)
+        });
+        resolved_lights.push((entry.entity, tf));
+    }
+
+    // Refresh bone-anchored emitter origins.
+    for emitter in state.emitters.values_mut() {
+        if matches!(emitter.spec.anchor, VfxAnchor::Bone { .. }) {
+            emitter.resolved_pos = resolve_vfx_anchor_world(
+                &emitter.spec.anchor,
+                &rigs,
+                player_body.as_deref(),
+                &skeletons,
+                &readonly_globals,
+            );
+        }
+    }
+
+    // Resolve queued bone-anchored bursts.
+    let bone_bursts: Vec<(Vec3, ParticleEmitterSpec)> = state
+        .pending_bone_bursts
+        .drain(..)
+        .filter_map(|spec| {
+            let origin = resolve_vfx_anchor_world(
+                &spec.anchor,
+                &rigs,
+                player_body.as_deref(),
+                &skeletons,
+                &readonly_globals,
+            )?;
+            Some((origin, spec))
+        })
+        .collect();
+
+    // Apply jitter-free bone-anchored light transforms (both Transform & GlobalTransform).
+    for (entity, tf_opt) in resolved_lights {
+        if let Ok((mut tf, mut vis)) = light_transforms.get_mut(entity) {
+            if let Some(next_tf) = tf_opt {
+                *tf = next_tf;
+                *vis = Visibility::Inherited;
+                if let Ok(mut gt) = globals.get_mut(entity) {
+                    *gt = GlobalTransform::from(next_tf);
+                }
+            } else {
+                *vis = Visibility::Hidden;
+            }
+        }
+    }
+
+    if !bone_bursts.is_empty() {
+        let cam_rot = cam
+            .single()
+            .ok()
+            .map_or(Quat::IDENTITY, |gt| gt.to_scale_rotation_translation().1);
+        for (origin, spec) in bone_bursts {
+            let mut rng = 0xD1B5_4A32_D192_ED03_u64
+                ^ (state.particles_emitted as u64).wrapping_mul(0x9E37_79B9);
+            let count = spec.burst_count.min(256);
+            for _ in 0..count {
+                spawn_one_particle(
+                    &mut commands,
+                    &mut state,
+                    &mut meshes,
+                    &mut images,
+                    &mut materials,
+                    cam_rot,
+                    origin,
+                    &spec,
+                    &mut rng,
+                );
+            }
         }
     }
 }
@@ -1327,5 +1579,59 @@ mod tests {
             &vec![0_u8; (MAX_DECAL_TEXTURE_DIM + 1) as usize],
         );
         assert!(decode_mod_texture_bytes("assets/decals/huge.png", &huge_header).is_none());
+    }
+
+    #[test]
+    fn volume_emit_radius_stays_within_sphere_and_additive_sets_alpha_mode_add() {
+        let mut rng = 0x1234_5678_9ABC_DEF0_u64;
+        for _ in 0..64 {
+            let off = sample_sphere_offset(25.0, &mut rng);
+            assert!(off.is_finite());
+            assert!(off.length() <= 25.0 + 1e-4, "offset {off:?} exceeded radius");
+        }
+        assert_eq!(sample_sphere_offset(0.0, &mut rng), Vec3::ZERO);
+
+        let mut app = App::new();
+        app.init_resource::<CodemodVfxState>()
+            .init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<Image>>()
+            .init_resource::<Assets<StandardMaterial>>();
+        let spec = ParticleEmitterSpec {
+            anchor: VfxAnchor::World([10.0, 20.0, 30.0]),
+            velocity: [0.0, 0.0, 15.0],
+            spread_angle: 0.4,
+            rate: 10.0,
+            lifetime: 1.0,
+            size_start: 4.0,
+            size_end: 1.0,
+            color_start: Rgb::new(1.0, 0.6, 0.2),
+            color_end: Rgb::new(0.5, 0.1, 0.0),
+            alpha: 0.9,
+            gravity: 0.0,
+            texture: None,
+            burst_count: 1,
+            additive: true,
+            emit_radius: 12.0,
+        };
+        let mut commands = app.world_mut().commands();
+        let mut state = CodemodVfxState::default();
+        let mut meshes = Assets::<Mesh>::default();
+        let mut images = Assets::<Image>::default();
+        let mut materials = Assets::<StandardMaterial>::default();
+        spawn_one_particle(
+            &mut commands,
+            &mut state,
+            &mut meshes,
+            &mut images,
+            &mut materials,
+            Quat::IDENTITY,
+            Vec3::new(1.0, 2.0, 3.0),
+            &spec,
+            &mut rng,
+        );
+        assert_eq!(state.particles.len(), 1);
+        assert!(state.particles[0].additive);
+        let mat = materials.get(&state.particles[0].material).unwrap();
+        assert_eq!(mat.alpha_mode, AlphaMode::Add);
     }
 }

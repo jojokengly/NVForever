@@ -51,7 +51,7 @@ pub use modifier_types::{BlendMode, HandleKind, LayerSpec, OwnedHandle};
 pub use weather_sky::{PrecipitationKind, PrecipitationSpec, Rgb, WeatherLayerPatch, WeatherState};
 pub use vfx_render::{
     BeamAnchor, BeamSpec, DecalSpec, LightKind, LightSpec, MeshInstanceSpec, ParticleEmitterSpec,
-    PostProcessPatch,
+    PostProcessPatch, VfxAnchor,
 };
 pub use audio_3d::{MusicLayerSpec, SoundSource};
 pub use physics_movement::{FalloffMode, GroundState, LedgeHit, SweepHit, SwingMode};

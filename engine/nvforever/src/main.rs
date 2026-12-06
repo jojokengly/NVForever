@@ -50,6 +50,7 @@ mod native_crash_unix;
 mod camera_overlay;
 mod nif_mirror;
 mod codemod_anim;
+mod codemod_gltf;
 mod codemod_vfx;
 mod codemod_visual;
 mod codemod_weather;
