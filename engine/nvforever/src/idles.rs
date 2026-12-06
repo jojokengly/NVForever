@@ -2665,7 +2665,7 @@ mod tests {
             ("Characters/_Male/IdleAnims/B42Inject/0/1/WaterPurified/Drink.kf", true),
         ] {
             idles.first.start_file(1, IdleSource::Script, None, clip.clone(), play(2.0, 0.1, Some(1)), Some(path.into()));
-            idles.first.cur.as_mut().unwrap().set_first_person_camera_policy(section);
+            idles.first.cur.as_mut().unwrap().set_first_person_camera_policy(section, true);
             idles.first.advance(0.5);
             let idle = idles.first.playing().unwrap();
             assert_eq!(idle.gameplay_overlay, overlay, "{path}");

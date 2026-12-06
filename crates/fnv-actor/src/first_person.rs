@@ -88,15 +88,6 @@ pub fn is_arm_body_part(bp: u16) -> bool {
     matches!(bp, 3..=6 | 3000 | 4000 | 5000 | 6000)
 }
 
-/// Whether a skeleton bone is one of an arm's, from the upper arm down: `Bip01 L UpperArm`,
-/// `Bip01 LUpArmTwistBone`, `Bip01 L Forearm`, `Bip01 L ForeTwist`, `Bip01 L Hand` and its
-/// fingers, and the right ones [observed: the bones the Riot Gear's `Arms2:0` is skinned
-/// to]. Clavicles are not.
-pub fn is_arm_bone(name: &str) -> bool {
-    let n = name.to_ascii_lowercase();
-    ["upperarm", "uparmtwist", "forearm", "foretwist", "hand", "finger"].iter().any(|k| n.contains(k))
-}
-
 /// Whether a body partition of a mixed `Arms…` shape ([`mixed_arms_shape`]) is an arm all
 /// the same: more than half its vertices weigh most on an arm bone ([`is_arm_bone`];
 /// `top_bones`: each vertex's heaviest bone). Lonesome Road's Riot Gear labels the arms of

@@ -657,7 +657,7 @@ impl Game<'_> {
         // The guest's character stands for the player's while it runs: the conditions and
         // scripts that read the player's values and perks read the guest's.
         let traits = self.coop_party.traits_of(leader).cloned();
-        let host_perks = traits.as_ref().map(|t| std::mem::replace(&mut self.player.perks, t.perks.clone()));
+        let host_perks = traits.as_ref().map(|t| std::mem::replace(&mut self.player.perks, t.perks.clone().into()));
         self.coop_party.acting = traits.as_ref().map(|t| t.stats.clone());
         let r = f(self);
         self.coop_party.acting = None;
@@ -1350,7 +1350,7 @@ mod tests {
             // Each player holds the others' perks and, through its own scripts, its own.
             let mut held: BTreeSet<FormId> = gives[me].iter().copied().collect();
             held.extend(want.iter().copied());
-            assert_eq!(held, [boone, ede, rex, veronica].into(), "player {me} holds all four");
+            assert_eq!(held, BTreeSet::from([boone, ede, rex, veronica]), "player {me} holds all four");
             assert_eq!(want.len(), want.iter().collect::<BTreeSet<_>>().len(), "once each");
         }
         // Rex leaves the second guest: the others' lists no longer give his perk, so the

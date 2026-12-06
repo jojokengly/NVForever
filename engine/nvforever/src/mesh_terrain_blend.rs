@@ -873,6 +873,7 @@ impl BlendReadiness {
     fn lock_ready(&self) -> std::sync::MutexGuard<'_, Arc<HashSet<AssetId<NifBlendMaterial>>>> {
         self.ready.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
+    #[cfg(test)]
     pub(crate) fn snapshot(&self) -> Arc<HashSet<AssetId<NifBlendMaterial>>> {
         Arc::clone(&self.lock_ready())
     }
@@ -4087,7 +4088,7 @@ mod tests {
         app.update();
         let h0 = app.world().get::<BlendShape>(entity).unwrap().enabled.clone().unwrap();
         let ready = BlendReadiness::default();
-        ready.ready.lock().unwrap().insert(h0.id());
+        ready.mark_ready(h0.id());
         app.world_mut().resource_mut::<Variants>().readiness = Some(ready.clone());
         go_quiet(&mut app);
 
@@ -4098,7 +4099,7 @@ mod tests {
         let h1 = app.world().resource::<Variants>().materials[&source.id()].handle.clone();
         assert_ne!(h1, h0, "double-buffer uses distinct replacement handle");
         assert_eq!(app.world().get::<BlendShape>(entity).unwrap().enabled.as_ref(), Some(&h0), "old handle stays bound while pending");
-        ready.ready.lock().unwrap().insert(h1.id());
+        ready.mark_ready(h1.id());
         runs(&mut app, "crossing 1 drained via pending_swaps");
         assert_eq!(app.world().get::<BlendShape>(entity).unwrap().enabled.as_ref(), Some(&h1));
         assert!(app.world().resource::<Variants>().back_pool.contains_key(&source.id()), "retired h0 parked in back_pool");
@@ -4113,7 +4114,7 @@ mod tests {
         assert_eq!(h2, h0, "recycled back-buffer handle h0");
         assert!(!ready.usable(h2.id()), "stale readiness invalidated on recycle");
         assert_eq!(app.world().get::<BlendShape>(entity).unwrap().enabled.as_ref(), Some(&h1), "h1 stays active until recycled h0 is re-acknowledged");
-        ready.ready.lock().unwrap().insert(h2.id());
+        ready.mark_ready(h2.id());
         runs(&mut app, "crossing 2 drained via pending_swaps");
         assert_eq!(app.world().get::<BlendShape>(entity).unwrap().enabled.as_ref(), Some(&h2));
         assert_eq!(app.world().resource::<Assets<NifBlendMaterial>>().get(&h2).unwrap().extension.mesh_terrain_origin.x, -16.0);
@@ -4162,7 +4163,7 @@ mod tests {
         let entity = app.world_mut().spawn((BlendShape::new(source.clone()), MeshMaterial3d(source.clone()))).id();
         app.update();
         let handle = app.world().resource::<Variants>().materials[&source.id()].handle.clone();
-        ready.ready.lock().unwrap().insert(handle.id());
+        ready.mark_ready(handle.id());
         app.update();
         assert!(app.world().get::<MeshMaterial3d<NifBlendMaterial>>(entity).is_none());
         ready.acknowledge_surface(7);

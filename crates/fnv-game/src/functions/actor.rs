@@ -316,8 +316,10 @@ pub fn actor_value(g: &mut Game, actor: FormId, code: u16) -> Result<f64, String
         }
     };
     let permanent = extra.and_then(|e| e.av_permanent.get(&code)).copied().unwrap_or(0.0);
-    let temporary = extra.and_then(|e| e.av_temporary.get(&code)).copied().unwrap_or(0.0)
-        + g.codemod_av_temporary.get(&(actor, code)).copied().unwrap_or(0.0);
+    let mut temporary = extra.and_then(|e| e.av_temporary.get(&code)).copied().unwrap_or(0.0);
+    if let Some(&codemod_mod) = g.codemod_av_temporary.get(&(actor, code)) {
+        temporary += codemod_mod;
+    }
     let damage = extra.and_then(|e| e.av_damage.get(&code)).copied().unwrap_or(0.0);
     // A stored SPECIAL value includes the permanent modifier. Keep the original
     // subtraction and addition, including their rounding.

@@ -2877,7 +2877,11 @@ fn prepare_first_person_upper_body(u: &mut PartUse, armour: bool, skel: &Prepare
             // hidden; unnamed shapes stay drawn as before.
             ArmsSource::ByName => {
                 if armour && !s.cap && s.name.as_deref().is_some_and(|n| mixed_arm_shape(n, &s.partitions)) {
-                    keep_split = Some(arm_partition_mesh(part_mesh(u, si), &s.partitions, true));
+                    let cpu = part_mesh(u, si);
+                    let is_arm = shape_arm_partitions(cpu, s);
+                    keep_split = Some(arm_partition_mesh(cpu, &s.partitions, &is_arm, true));
+                } else if armour && !s.cap && s.name.as_deref().is_some_and(|n| arm_only(n, &s.partitions)) {
+                    keep_whole = true;
                 } else {
                     keep_whole = s.name.as_deref().is_none_or(is_first_person_shape);
                 }

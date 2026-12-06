@@ -316,6 +316,7 @@ fn entity_matches_node(
     false
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_node_cached(
     slot: &mut CachedNode,
     r: u32,

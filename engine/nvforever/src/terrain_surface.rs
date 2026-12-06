@@ -1311,7 +1311,7 @@ impl Default for SharedTerrainGpu {
 fn terrain_origin_bytes(origin: (i32, i32), coverage: u32) -> [u8; 16] {
     let words = [origin.0 as f32, origin.1 as f32, coverage as f32, 0.0];
     let mut bytes = [0; 16];
-    for (slot, word) in bytes.chunks_exact_mut(4).zip(words) {
+    for (slot, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(words) {
         slot.copy_from_slice(&word.to_le_bytes());
     }
     bytes
@@ -1714,6 +1714,7 @@ fn stitched_dependents(inputs: &mut HashMap<Entity, u64>, captures: impl Iterato
 /// [design] Capture sources are retained separately from their unlit clones. Edits to
 /// source materials refresh those clones and dependencies before a new request is keyed.
 /// Diffuse image modifications are versioned per dependency in update_cache.
+#[allow(clippy::type_complexity)]
 pub fn refresh_captures(
     mut cells: ParamSet<(Query<&mut SurfaceCell>, Query<&mut SurfaceCell, Changed<SurfaceCell>>)>,
     folded: Res<Assets<TerrainMaterial>>,
@@ -1839,7 +1840,7 @@ pub struct CaptureEvents {
     ordinary: bevy::ecs::message::MessageCursor<AssetEvent<nvf_assets::NifMaterial>>,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn update_cache(
     mut commands: Commands,
     mut cache: ResMut<SurfaceCache>,

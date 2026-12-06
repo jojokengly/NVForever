@@ -468,11 +468,9 @@ impl SsssBindGroupCache {
         key: SsssBindGroupKey,
         create: impl FnOnce() -> BindGroup,
     ) -> BindGroup {
-        for slot in &self.blur_h {
-            if let Some((cached_key, bg)) = slot {
-                if *cached_key == key {
-                    return bg.clone();
-                }
+        for (cached_key, bg) in self.blur_h.iter().flatten() {
+            if *cached_key == key {
+                return bg.clone();
             }
         }
         let bg = create();

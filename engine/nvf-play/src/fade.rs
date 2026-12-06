@@ -700,7 +700,9 @@ mod tests {
             .add_plugins(FadePlugin)
             .add_systems(Update, (bind_rig_materials, animate_rig_materials).chain().after(step));
         let original = app.world_mut().resource_mut::<Assets<NifMaterial>>().add(nvf_assets::nif_material::nif_material(StandardMaterial::default()));
-        let mesh = app.world_mut().spawn((RefVisual(ID), MeshMaterial3d(original.clone()), Visibility::Inherited)).id();
+        let mut visible = ViewVisibility::default();
+        visible.set();
+        let mesh = app.world_mut().spawn((RefVisual(ID), MeshMaterial3d(original.clone()), Visibility::Inherited, visible)).id();
         let worn = |app: &App| app.world().get::<MeshMaterial3d<NifMaterial>>(mesh).unwrap().0.clone();
         let look = |app: &App, h: &Handle<NifMaterial>| {
             let m = app.world().resource::<Assets<NifMaterial>>().get(h).unwrap();
