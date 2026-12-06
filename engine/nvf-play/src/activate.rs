@@ -283,7 +283,7 @@ pub(crate) fn find_target(
     let crosshair = control.as_deref().and_then(|c| c.crosshair);
     let (eye, dir) = crate::control::Crosshair::ray(crosshair.as_ref(), player.eye(), player.look_dir());
     let mut picker=TargetPicker {phys:phys.as_deref_mut(),sim:&mut sim,play:&play,
-        visuals:&visuals,script:script.as_deref_mut(),talkers:&mut talkers,parts:parts.as_deref(),combat:combat.as_deref(),talk:talk.as_deref(),scratch:&mut scratch,p2b_hooks:p2b_hooks.as_deref_mut()};
+        visuals:&visuals,script:script.as_deref_mut(),talkers:&mut talkers,parts:parts.as_deref(),combat:combat.as_deref(),talk:talk.as_deref(),bindings:Some(&*input.bindings),scratch:&mut scratch,p2b_hooks:p2b_hooks.as_deref_mut()};
     let (new, note)=picker.at(eye,dir,true);
     if let Some(touch)=touch.as_deref_mut() {
         if let Some(point)=touch.point() {
@@ -373,6 +373,7 @@ struct TargetPicker<'a,'w,'s>{
     talkers:&'a mut HashMap<u32,(bool,f64)>,parts:Option<&'a crate::hitvol::ActorParts>,
     combat:Option<&'a crate::combat::Combat>,
     talk:Option<&'a crate::coop_talk::TalkGuard>,
+    bindings: Option<&'a crate::bindings::Bindings>,
     scratch: &'a mut PickScratch,
     p2b_hooks: Option<&'a mut crate::codemod_p2b::Phase2bEventQueue>,
 }
@@ -467,12 +468,49 @@ impl TargetPicker<'_,'_,'_>{
         // GetCrosshairRef: what is in activation reach; GetCrosshairRefEx: at any range.
         let now = hit.as_ref().and_then(|h| h.form_id).map(FormId);
         // Use the event's collision reference, even when the prompt picker below
-        // promotes a different reference. Avoid formatting on steady frames.
-        let figures = now.filter(|_| now != rt.game.senses.crosshair_ref).and_then(|id| {
-            let (_, action) = describe(sim, play.index, id.0)?;
-            crate::reticle::item_figures(sim, id.0, &action)
-        });
-        rt.game.set_crosshair_ref_with_item_figures(now, figures.as_ref());
+        // promotes a different reference. Avoid formatting on steady frames while
+        // still preserving `GetIsActivationPromptShown` for interactive targets.
+        let (prompt_shown, preview) = if now != rt.game.senses.crosshair_ref {
+            let preview = now.and_then(|id| {
+                let (mut name, action) = describe(sim, play.index, id.0)?;
+                if matches!(action, Action::Talk) {
+                    if let Some(shown) = sim.ref_shown_name(Some(&rt.game), id.0) {
+                        name = shown.to_string();
+                    }
+                }
+                let crime = owned_by_other(Some(&rt.game), sim, id.0, &action);
+                let empty = holds_nothing(Some(&rt.game), sim, id.0, &action);
+                let targeted = Targeted {
+                    form_id: id.0,
+                    name,
+                    action: action.clone(),
+                    distance: hit.as_ref().map_or(0.0, |h| h.distance),
+                    source: Source::Collision,
+                    crime,
+                    empty,
+                    through: None,
+                };
+                let prompt = crate::reticle::Prompt::bound(&targeted, sim, self.bindings);
+                let locked = matches!(action, Action::Locked { .. } | Action::UsePassword);
+                let lock_text = match action {
+                    Action::Locked { level } => format!("[Locked - {}]", outcome::lock_text(level)),
+                    Action::UsePassword => "[Locked - Use Password]".into(),
+                    _ => "Locked".into(),
+                };
+                let verb = if locked { "Open".into() } else { prompt.action.clone() };
+                Some(fnv_game::ui_hud::CrosshairPromptPreview {
+                    name: prompt.name.clone(),
+                    verb,
+                    key: prompt.key_text().to_string(),
+                    lock_text,
+                    figures: prompt.figures,
+                })
+            });
+            (preview.is_some(), preview)
+        } else {
+            (now.is_some_and(|id| describe(sim, play.index, id.0).is_some()), None)
+        };
+        rt.game.set_crosshair_ref_with_prompt(now, prompt_shown, preview.as_ref());
         rt.game.senses.crosshair_far = far_ref.map(FormId);
         if let Some(q) = self.p2b_hooks.as_deref_mut() {
             q.record_crosshair_change(now);

@@ -1,5 +1,6 @@
 //! Activation-range crosshair event delivery; see ext-events.md.
 use crate::game::Game;
+use crate::ui_hud::CrosshairPromptPreview;
 use fnv_script::vm::XVal;
 use fnv_sim::FormId;
 
@@ -8,17 +9,37 @@ impl Game<'_> {
     /// existing before-publication callback; OnCrosshairOff (for the previous
     /// reference) and OnCrosshairOn (for the new reference) see the current getter.
     pub fn set_crosshair_ref(&mut self, now: Option<FormId>) {
-        self.set_crosshair_ref_with_item_figures(now, None);
+        self.set_crosshair_ref_inner(now, None, None);
     }
 
     /// Publish formatted weight and value for the exact item passed to OnCrosshairOn.
     pub fn set_crosshair_ref_with_item_figures(&mut self, now: Option<FormId>, figures: Option<&[String; 2]>) {
+        let preview = figures.cloned().map(|f| CrosshairPromptPreview { figures: Some(f), ..Default::default() });
+        self.set_crosshair_ref_inner(now, preview.as_ref(), None);
+    }
+
+    /// Publish the full prompt preview (name, verb, key, lock text, and optional item
+    /// figures) onto `HUDMainMenu/Info` for the exact target passed to `OnCrosshairOn`.
+    /// `prompt_shown` records whether the current target has an interactive activation
+    /// prompt (preserving `GetIsActivationPromptShown` across steady frames when `preview`
+    /// is skipped).
+    pub fn set_crosshair_ref_with_prompt(&mut self, now: Option<FormId>, prompt_shown: bool, preview: Option<&CrosshairPromptPreview>) {
+        self.set_crosshair_ref_inner(now, preview, Some(prompt_shown));
+    }
+
+    fn set_crosshair_ref_inner(
+        &mut self,
+        now: Option<FormId>,
+        preview: Option<&CrosshairPromptPreview>,
+        prompt_shown: Option<bool>,
+    ) {
         let prev = self.senses.crosshair_ref;
         let changed = now != prev;
         if let Some(r) = now.filter(|_| changed) {
             self.jg8_crosshair(r);
         }
         self.senses.crosshair_ref = now;
+        self.senses.activation_prompt_shown = prompt_shown;
         self.sync_pc_target();
         if !changed {
             return;
@@ -27,11 +48,11 @@ impl Game<'_> {
             self.dispatch_crosshair_event("OnCrosshairOff", "oncrosshairoff", old, None);
         }
         if let Some(r) = now {
-            self.dispatch_crosshair_event("OnCrosshairOn", "oncrosshairon", r, figures);
+            self.dispatch_crosshair_event("OnCrosshairOn", "oncrosshairon", r, preview);
         }
     }
 
-    fn dispatch_crosshair_event(&mut self, event: &str, lower: &str, target: FormId, figures: Option<&[String; 2]>) {
+    fn dispatch_crosshair_event(&mut self, event: &str, lower: &str, target: FormId, preview: Option<&CrosshairPromptPreview>) {
         if !self.handlers.iter().any(|h| {
             h.event == lower
                 || (h.event.starts_with(lower)
@@ -39,8 +60,8 @@ impl Game<'_> {
         }) {
             return;
         }
-        if let Some([weight, value]) = figures {
-            crate::ui_hud::publish_item_figures(self, value, weight);
+        if let Some(preview) = preview {
+            crate::ui_hud::publish_prompt_preview(self, preview);
         }
         // Snapshot the type before callbacks can change the reference's data.
         let ty = crate::functions::base_of(self, target)

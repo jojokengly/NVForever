@@ -398,10 +398,32 @@ pub struct Bars {
     seq: u32,
 }
 
+/// Normalize a calling script's plugin name to its SUP HUD bar owner scope:
+/// - ESP/ESM plugins keep their own plugin name (isolated per mod index `0x00..=0xFE`).
+/// - Runtime-compiled scripts (`ScriptRunner\...`, `CompileScript ...`) share the runtime
+///   `0xFF` owner scope (`"runtime:ff"`), matching SUP NVSE where both JIP Script Runner
+///   and `CompileScript` UDFs run under mod index `0xFF` [design].
+/// - Empty (`""`, console/query) keeps `""` so console lookups match any bar.
+fn starts_with_ascii_ci(s: &str, prefix: &str) -> bool {
+    s.get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+fn owner_key(plugin: &str) -> &str {
+    if starts_with_ascii_ci(plugin, "scriptrunner\\")
+        || starts_with_ascii_ci(plugin, "scriptrunner/")
+        || plugin.eq_ignore_ascii_case("compilescript")
+        || starts_with_ascii_ci(plugin, "compilescript ")
+    {
+        "runtime:ff"
+    } else {
+        plugin
+    }
+}
+
 /// The calling plugin's bar of a name; from the console the first of the name.
 fn find(g: &Game, name: &str) -> Option<usize> {
-    let owner = &g.other.plugin;
-    g.ui_extra.bars.list.iter().position(|b| b.name.eq_ignore_ascii_case(name) && (owner.is_empty() || b.owner == *owner))
+    let owner = owner_key(&g.other.plugin);
+    g.ui_extra.bars.list.iter().position(|b| b.name.eq_ignore_ascii_case(name) && (owner.is_empty() || b.owner.eq_ignore_ascii_case(owner)))
 }
 
 /// The id of the calling plugin's bar of a name (from the console the first of the
@@ -492,8 +514,11 @@ fn apply_fade(g: &mut Game, i: usize) -> bool {
     true
 }
 
-/// A plugin's name by its load-order index, lower case.
+/// A plugin's name by its load-order index, lower case (`0xFF` = runtime scripts).
 fn plugin_at(g: &Game, index: f64) -> Option<String> {
+    if index as i64 == 0xFF {
+        return Some("runtime:ff".into());
+    }
     g.data.load_order.get(index.max(0.0) as usize).map(|p| p.to_ascii_lowercase())
 }
 
@@ -649,12 +674,13 @@ pub(crate) fn call(g: &mut Game, lname: &str, args: &[XVal]) -> Option<Result<XV
         // not one of 0-5 [hypothesis].
         "hudbarcreate" => {
             let kind = num(args, 3);
-            if found.is_some_and(|i| g.ui_extra.bars.list[i].owner == g.other.plugin) || !(0.0..=5.0).contains(&kind) {
+            let owner = owner_key(&g.other.plugin);
+            if found.is_some_and(|i| g.ui_extra.bars.list[i].owner.eq_ignore_ascii_case(owner)) || !(0.0..=5.0).contains(&kind) {
                 return Some(Ok(zero));
             }
             g.ui_extra.bars.seq += 1;
             let bar = Bar {
-                owner: g.other.plugin.clone(),
+                owner: owner.to_string(),
                 name,
                 id: g.ui_extra.bars.seq,
                 kind: kind as u8,
@@ -694,8 +720,8 @@ pub(crate) fn call(g: &mut Game, lname: &str, args: &[XVal]) -> Option<Result<XV
         }
         // The calling plugin's bars [documented: HudBarDestroyAllBars].
         "hudbardestroyallbars" => {
-            let owner = g.other.plugin.clone();
-            let (gone, kept): (Vec<Bar>, Vec<Bar>) = std::mem::take(&mut g.ui_extra.bars.list).into_iter().partition(|b| b.owner == owner);
+            let owner = owner_key(&g.other.plugin).to_string();
+            let (gone, kept): (Vec<Bar>, Vec<Bar>) = std::mem::take(&mut g.ui_extra.bars.list).into_iter().partition(|b| b.owner.eq_ignore_ascii_case(&owner));
             g.ui_extra.bars.list = kept;
             for b in gone {
                 if let Some(t) = g.ui_tree.find_tile(&b.path()) {
@@ -709,8 +735,8 @@ pub(crate) fn call(g: &mut Game, lname: &str, args: &[XVal]) -> Option<Result<XV
         // numbers -1 [hypothesis].
         "hudbargetallbars" => {
             let all = num(args, 0) != 0.0;
-            let owner = g.other.plugin.clone();
-            let bars: Vec<Bar> = g.ui_extra.bars.list.iter().filter(|b| all || b.owner == owner).cloned().collect();
+            let owner = owner_key(&g.other.plugin).to_string();
+            let bars: Vec<Bar> = g.ui_extra.bars.list.iter().filter(|b| all || b.owner.eq_ignore_ascii_case(&owner)).cloned().collect();
             let list = |g: &mut Game, items: Vec<XVal>| {
                 let entries = items.into_iter().enumerate().map(|(i, v)| (XKey::Num(i as f64), v)).collect();
                 XVal::Array(g.ext.new_array(ArrayKind::List, entries))
@@ -729,7 +755,7 @@ pub(crate) fn call(g: &mut Game, lname: &str, args: &[XVal]) -> Option<Result<XV
         // HudBarGetBarTrait]. 0 without the bar [hypothesis].
         "hudbargetbartrait" => {
             let i = match opt(args, 2).and_then(|m| plugin_at(g, m)) {
-                Some(owner) => g.ui_extra.bars.list.iter().position(|b| b.owner == owner && b.name.eq_ignore_ascii_case(&name)),
+                Some(owner) => g.ui_extra.bars.list.iter().position(|b| b.owner.eq_ignore_ascii_case(&owner) && b.name.eq_ignore_ascii_case(&name)),
                 None => found,
             };
             XVal::Num(i.map_or(0.0, |i| g.ui_extra.bars.list[i].bar_trait(num(args, 1) as i64)))
@@ -769,7 +795,7 @@ pub(crate) fn call(g: &mut Game, lname: &str, args: &[XVal]) -> Option<Result<XV
         // bar [hypothesis].
         "hudbargetvisible" => {
             let i = match opt(args, 2).and_then(|m| plugin_at(g, m)) {
-                Some(owner) => g.ui_extra.bars.list.iter().position(|b| b.owner == owner && b.name.eq_ignore_ascii_case(&name)),
+                Some(owner) => g.ui_extra.bars.list.iter().position(|b| b.owner.eq_ignore_ascii_case(&owner) && b.name.eq_ignore_ascii_case(&name)),
                 None => found,
             };
             XVal::Num(match (i, num(args, 1) as i64) {
