@@ -3363,7 +3363,7 @@ fn udf_fixture() -> Fixture {
             "scn TestMap\narray_var m\nBegin Function {m}\n  let TestGlobal := Sv_Length (m[\"eventName\"]) * 10 + Sv_Length (m[\"eventSender\"])\nEnd\n".to_string(),
         ),
         // A call on an empty reference behind a classic `&&` (EDEScript's shape, #1112).
-        (0x0000_0905u32, "TestEmpty", "scn TestEmpty\nref r\nint n\nBegin Function {n}\n  if n == 1 && r.GetDisabled == 0\n  endif\nEnd\n".to_string()),
+        (0x0000_0905u32, "TestEmpty", "scn TestEmpty\nref r\nint n\nBegin Function {n}\n  if n == 1 && r.GetPos X == 0\n  endif\nEnd\n".to_string()),
         // Functions that return a lambda (#1088): two in one unit, one in another.
         (0x0000_0906u32, "TestMaker", "scn TestMaker\nint k\nint w\nBegin Function {w}\n  if w\n    SetFunctionValue ({k} => k + 100)\n  else\n    SetFunctionValue ({k} => k * 2)\n  endif\nEnd\n".to_string()),
         (0x0000_0907u32, "TestMaker2", "scn TestMaker2\nint k\nBegin Function {}\n  SetFunctionValue ({k} => k - 1)\nEnd\n".to_string()),
@@ -3484,6 +3484,29 @@ endif"), 8.0);
     // Behind a classic `&&` (EDEScript's shape), the line after it runs too.
     assert_eq!(global_after(&f, "let TestGlobal := Call TestEmpty 1
 let TestGlobal := 9"), 9.0);
+}
+
+#[test]
+fn null_ref_queries_silently_return_zero_without_call_failed() {
+    let f = udf_fixture();
+    let mut g = game(&f);
+    g.cfg.strict = false;
+    let before = g.events.len();
+    g.run_source(
+        "ref r\n\
+         ref rList\n\
+         if r.GetDisabled == 0 && r.GetDead == 0 && r.GetLocked == 0 && r.GetDistance Player == 0 && Player.GetDistance r == 0 && r.IsInList rList == 0\n\
+           let TestGlobal := 42\n\
+         endif",
+        Default::default(),
+    )
+    .expect("compiles");
+    assert_eq!(g.world.global(f.data.by_edid("TestGlobal").unwrap()).unwrap(), 42.0);
+    let failed: Vec<_> = g.events[before..]
+        .iter()
+        .filter(|e| matches!(e.kind, EventKind::CallFailed { .. }))
+        .collect();
+    assert!(failed.is_empty(), "expected zero CallFailed on silent null-ref queries, got: {failed:?}");
 }
 
 #[test]
