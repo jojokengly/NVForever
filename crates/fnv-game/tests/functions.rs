@@ -571,6 +571,37 @@ fn activate_zero_arg_without_action_ref_is_a_silent_no_op() {
     assert_eq!(activations(&g), 1);
 }
 
+/// `[actor.]SkipAnim` (opcode `0x1015`) resolves from the function table and clears active
+/// and pending animation/idle state for the calling reference without disturbing others.
+#[test]
+fn skip_anim_clears_active_and_pending_animations() {
+    let f = fixture();
+    assert_eq!(f.data.table.get(0x1015).map(|e| e.name.as_str()), Some("SkipAnim"));
+    let mut g = game(&f);
+    let adult = FormId(ADULT_REF);
+    let player = FormId(PLAYER);
+    g.anims.driven = true;
+    call(&mut g, 0x1013, Some(ADULT_REF), &[ArgValue::Enum(2), n(1.0)]);
+    call(&mut g, 0x1013, Some(PLAYER), &[ArgValue::Enum(2), n(1.0)]);
+    g.set_idle_playing(adult, Some(FormId(0x9999)));
+    assert_eq!(g.anims.playing(adult), Some(2));
+    assert!(g.anims.requests.iter().any(|r| r.on == adult));
+    assert_eq!(g.idle_playing(adult), Some(FormId(0x9999)));
+    // Direct opcode call clears only the calling reference's animation state.
+    assert_eq!(call(&mut g, 0x1015, Some(ADULT_REF), &[]), 0.0);
+    assert_eq!(g.anims.playing(adult), None);
+    assert!(!g.anims.requests.iter().any(|r| r.on == adult));
+    assert_eq!(g.idle_playing(adult), None);
+    assert_eq!(g.anims.playing(player), Some(2));
+    assert!(g.anims.requests.iter().any(|r| r.on == player));
+    // Source-compiled invocation resolves `SkipAnim` cleanly.
+    assert_eq!(
+        g.run_query("Begin Function { }\nplayer.SkipAnim\nSetFunctionValue 7\nEnd\n", fnv_game::game::RunCtx::default()),
+        Ok(fnv_script::vm::XVal::Num(7.0))
+    );
+    assert_eq!(g.anims.playing(player), None);
+}
+
 /// No DATA in the record: its Health is only `max_health`'s stand-in of 1, nothing to run
 /// out of.
 #[test]

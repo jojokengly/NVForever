@@ -281,6 +281,20 @@ pub fn play_group(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     none()
 }
 
+/// `[actor.]SkipAnim`: skip the calling actor's current or next animation [documented:
+/// GECK wiki SkipAnim; opcode `0x1015` observed in compiled `SCDA` bytecode]. Clears any
+/// active or pending object animation group and idle animation state for the calling
+/// reference [design: Layer 5/6 rules record animation state and requests; engine-side
+/// skeletal skip is not separately queued].
+pub fn skip_anim(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, String> {
+    let on = ctx.subject()?;
+    g.anims.set_playing(on, None);
+    g.anims.requests.retain(|r| r.on != on);
+    g.set_idle_playing(on, None);
+    g.idle_requests.retain(|r| r.actor != on);
+    none()
+}
+
 /// The group code a PlayAnimSequence request carries: a sequence named by text, not an
 /// animation group [design: IsAnimPlaying with a group never matches it].
 pub const SEQUENCE: u16 = u16::MAX;

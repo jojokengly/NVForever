@@ -577,6 +577,7 @@ pub fn registry() -> &'static [(u16, &'static str, Kind)] {
             (0x1184, "SetDisposition", Impl(actor::set_disposition)),
             (0x115C, "SendTrespassAlarm", Impl(crate::crime::send_trespass_alarm)),
             (0x1013, "PlayGroup", Impl(crate::anims::play_group)),
+            (0x1015, "SkipAnim", Impl(crate::anims::skip_anim)),
             (0x1190, "PlayIdle", Impl(crate::idles::play_idle)),
             (0x105C, "Look", Impl(ai_state::look)),
             (0x105D, "StopLook", Impl(ai_state::stop_look)),
