@@ -2912,6 +2912,15 @@ pub(crate) fn run_scripts(
                     }
                 }
             }
+        } else if tiles.main_menu_open() && !covered {
+            // Startup Script Runner message boxes open under the main menu before any
+            // gameplay script frame runs; hold main-menu/pause input through the answer
+            // frame and finish closing the answered box so queued boxes advance and the
+            // main menu unblocks once the queue drains.
+            rt.pause_message_input = rt.game.menu == Some(MENU_MESSAGE);
+            if rt.closing.is_some() {
+                with_world(rt, &mut sim, |rt| rt.finish_answer());
+            }
         }
     }
     if surface != Some(StartSurface::Mods) && st.rt.is_none() {
@@ -4394,5 +4403,85 @@ End
         let p = *app.world().resource::<crate::player::Player>();
         assert!((p.pitch - crate::player::MAX_PITCH).abs() < 1e-6, "ViewDriven ignores script pitch write");
         assert_eq!(app.world_mut().resource_mut::<ScriptState>().rt.as_mut().unwrap().game.take_player_angles(), [None; 3]);
+    }
+
+    #[test]
+    fn main_menu_run_scripts_advances_queued_message_boxes_and_clears_input_hold() {
+        use bevy::ecs::system::RunSystemOnce;
+        use crate::loading::Loading;
+
+        let mut app = App::new();
+        let mut script = ScriptState::over_no_plugins();
+        {
+            let rt = script.rt.as_mut().unwrap();
+            for label in ["Startup Notice 1/3|Ok", "Startup Notice 2/3|Ok", "Startup Notice 3/3|Ok"] {
+                rt.game.run_source(&format!("MessageBoxEx \"{label}\"\n"), Default::default()).unwrap();
+            }
+            assert_eq!(rt.game.menu, Some(MENU_MESSAGE));
+            assert_eq!(rt.game.boxes.len(), 3);
+        }
+
+        let lo = Box::leak(Box::new(fnv_esm::LoadOrder::new(&[]).unwrap()));
+        let schema = Box::leak(Box::<fnv_esm::Schema>::default());
+        let index = Box::leak(Box::<fnv_world::WorldIndex>::default());
+        let sim = SimState::new_with_mod_roots(lo, schema, index, &[]);
+        let mut main_menu = crate::main_menu::MainMenu::default();
+        main_menu.open = true;
+        app.insert_resource(PlayWorld(crate::PlayData {
+                lo, schema, index, world: 0xDA726, interior: None, eye: [0.0; 3],
+                heading_deg: 0.0, pitch_deg: 0.0, auto_walk: 0.0,
+                start_at_cell_spot: false, packages: false,
+            }))
+            .insert_resource(sim)
+            .insert_resource(script)
+            .insert_resource(Loading::default())
+            .insert_resource(Location { world: 0xDA726, interior: None })
+            .insert_resource(main_menu)
+            .insert_resource(crate::pause::Paused(true))
+            .init_resource::<Time>()
+            .init_resource::<PhysState>()
+            .init_resource::<crate::pause::PlayClock>()
+            .init_resource::<crate::pause::Page>()
+            .init_resource::<crate::tiles::mods::ModsPage>()
+            .init_resource::<ScriptHud>()
+            .init_resource::<crate::corner_messages::CornerMessages>()
+            .init_resource::<crate::quest_messages::QuestMessages>()
+            .add_message::<RefChanged>()
+            .add_message::<TravelRequest>()
+            .add_message::<crate::fade::RefFade>()
+            .add_message::<crate::RefRepose>()
+            .add_message::<OpenContainer>()
+            .add_message::<ItemUsed>()
+            .add_message::<crate::furniture::UseFurniture>()
+            .add_message::<crate::terminal::OpenTerminal>()
+            .add_message::<crate::save::LoadRefused>();
+
+        // Frame with box 1 open, unanswered: holds main-menu/pause input and keeps 3 boxes.
+        app.world_mut().run_system_once(run_scripts).unwrap();
+        {
+            let st = app.world().resource::<ScriptState>();
+            assert!(st.pause_message_has_input());
+            let rt = st.rt.as_ref().unwrap();
+            assert_eq!(rt.game.menu, Some(MENU_MESSAGE));
+            assert_eq!(rt.game.boxes.len(), 3);
+        }
+
+        // Answer boxes 1, 2, 3 one by one: each run_scripts call closes the answered box and
+        // advances the queue while holding input through the answer frame itself.
+        for remaining in [2usize, 1, 0] {
+            assert!(app.world_mut().resource_mut::<ScriptState>().answer(Some(0), "click"));
+            app.world_mut().run_system_once(run_scripts).unwrap();
+            let st = app.world().resource::<ScriptState>();
+            assert!(st.pause_message_has_input(), "input stays held through the answer frame (remaining={remaining})");
+            let rt = st.rt.as_ref().unwrap();
+            assert_eq!(rt.game.boxes.len(), remaining);
+            assert_eq!(rt.game.menu, (remaining > 0).then_some(MENU_MESSAGE));
+        }
+
+        // Next frame after the last box closed: main-menu/pause input is completely unblocked.
+        app.world_mut().run_system_once(run_scripts).unwrap();
+        let st = app.world().resource::<ScriptState>();
+        assert!(!st.pause_message_has_input(), "input must unblock on the frame after the last box closes");
+        assert_eq!(st.rt.as_ref().unwrap().game.menu, None);
     }
 }
