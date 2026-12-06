@@ -468,3 +468,30 @@ end
     let non_engine = compile("scn NonEngine\nbegin GameMode\nlet fX := BaseNonEngineGlob\nend\n", &t, &ix.env(1), None);
     assert!(non_engine.errors().next().is_some(), "non-engine base form should remain invisible without MAST");
 }
+
+#[test]
+fn masterless_quest_stage_resolves_builtin_bobbypin_alias() {
+    use fnv_script::compile::{compile, env::LoadOrderIndex};
+
+    let base_misc = record(b"MISC", 0x0000_000A, &[sub(b"EDID", z("Lockpick"))]);
+    let base_bytes = [tes4(&[]), top(b"MISC", &base_misc)].concat();
+    let masterless_bytes = [
+        tes4(&[]),
+        top(b"QUST", &record(b"QUST", 0x0000_0ADE, &[sub(b"EDID", z("WmmQuest"))])),
+    ]
+    .concat();
+    let plugins = vec![
+        Plugin::parse(&base_bytes, "Base.esm".into()).unwrap(),
+        Plugin::parse(&masterless_bytes, "MasterlessWmm.esp".into()).unwrap(),
+    ];
+    let lo = LoadOrder::new(&plugins).unwrap();
+    let (units, _) = read_load_order(&lo, &schema());
+    let ix = LoadOrderIndex::build(&lo, &units);
+    let t = table();
+
+    // Quest-stage result script in a masterless plugin naming built-in alias BobbyPin.
+    let c = compile("Player.AddItem BobbyPin 1 1\nPlayer.RemoveItem BobbyPin 1 1\n", &t, &ix.env(1), None);
+    assert_eq!(c.errors().count(), 0, "{:?}", c.diags);
+    assert!(c.refs.contains(&RefSlot::Form(0x0000_0014)), "Player resolved: {:?}", c.refs);
+    assert!(c.refs.contains(&RefSlot::Form(0x0000_000A)), "BobbyPin resolved to 0x0000000A: {:?}", c.refs);
+}

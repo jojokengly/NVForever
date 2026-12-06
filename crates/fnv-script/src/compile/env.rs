@@ -179,10 +179,17 @@ impl<'a> LoadOrderIndex<'a> {
 
 /// Forms of the game itself that scripts name and no plugin defines: Editor ID, FormID
 /// (below 0x800, the game's own range), record type. Only what was read:
-/// `MapMarker` is 0x00000010 [observed: CASM with MCM 1.8's compiled script lists form
-/// 0x00000010 where its source says `rRef.gbo == MapMarker`; the base game's map marker
-/// references have that base, refs.md]; a static [hypothesis: nothing here reads the type].
-const BUILT_IN: [(&str, u32, [u8; 4]); 1] = [("MapMarker", 0x0000_0010, *b"STAT")];
+/// - `MapMarker` is `0x00000010` [observed: CASM with MCM 1.8's compiled script lists form
+///   `0x00000010` where its source says `rRef.gbo == MapMarker`; the base game's map marker
+///   references have that base, refs.md]; a static [hypothesis: nothing here reads the type].
+/// - `BobbyPin` is `0x0000000A` (`MISC`, whose `FalloutNV.esm` EDID is `Lockpick`)
+///   [observed: The Weapon Mod Menu.esp `QUST 0x01000ADE` stage 99 entry 0 compiled bytes
+///   reference `0x0000000A` where its source says `Player.AddItem BobbyPin 1 1` and
+///   `Player.RemoveItem BobbyPin 1 1`].
+const BUILT_IN: [(&str, u32, [u8; 4]); 2] = [
+    ("MapMarker", 0x0000_0010, *b"STAT"),
+    ("BobbyPin", 0x0000_000A, *b"MISC"),
+];
 
 fn built_in(editor_id: &str) -> Option<FormInfo> {
     BUILT_IN.iter().find(|b| b.0.eq_ignore_ascii_case(editor_id)).map(|b| FormInfo { form: b.1, sig: b.2 })
