@@ -562,13 +562,14 @@ pub fn prepare(
                 .map(|&(code, delta)| {
                     let t = forms.value(code);
                     let short_fallback = match code {
-                        12 => Some("AP"),
-                        16 => Some("HP"),
-                        20 => Some("CW"),
-                        21 => Some("SPD"),
-                        28 => Some("DT"),
-                        29 => Some("DR"),
-                        30 => Some("CRIT"),
+                        fnv_game::actor_values::ACTION_POINTS => Some("AP"),
+                        fnv_game::actor_values::CARRY_WEIGHT => Some("CW"),
+                        fnv_game::actor_values::CRITICAL_CHANCE => Some("CRIT"),
+                        fnv_game::actor_values::HEALTH => Some("HP"),
+                        fnv_game::actor_values::DAMAGE_RESISTANCE => Some("DR"),
+                        fnv_game::actor_values::RAD_RESISTANCE => Some("RAD RES"),
+                        fnv_game::actor_values::SPEED_MULTIPLIER => Some("SPD"),
+                        76 => Some("DT"), // DamageThreshold in fnv_script::table::AV_NAMES
                         _ => None,
                     };
                     let label = t
