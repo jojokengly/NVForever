@@ -64,10 +64,13 @@ pub enum HandleKind {
     StatusEffect,
     VehicleJoint,
     ReplicatedEntity,
+    InteriorCell,
+    DoorPortal,
+    NavmeshRegion,
 }
 
 impl HandleKind {
-    pub const ALL: [Self; 30] = [
+    pub const ALL: [Self; 33] = [
         Self::Light,
         Self::Beam,
         Self::Rope,
@@ -98,6 +101,9 @@ impl HandleKind {
         Self::StatusEffect,
         Self::VehicleJoint,
         Self::ReplicatedEntity,
+        Self::InteriorCell,
+        Self::DoorPortal,
+        Self::NavmeshRegion,
     ];
 
     /// WIT spelling.
@@ -133,6 +139,9 @@ impl HandleKind {
             Self::StatusEffect => "status-effect",
             Self::VehicleJoint => "vehicle-joint",
             Self::ReplicatedEntity => "replicated-entity",
+            Self::InteriorCell => "interior-cell",
+            Self::DoorPortal => "door-portal",
+            Self::NavmeshRegion => "navmesh-region",
         }
     }
 
@@ -164,6 +173,9 @@ impl HandleKind {
             Self::HudElement | Self::Terminal => CleanupDomain::Ui,
             Self::Projectile => CleanupDomain::Combat,
             Self::ReplicatedEntity => CleanupDomain::CoopNet,
+            Self::InteriorCell | Self::DoorPortal | Self::NavmeshRegion => {
+                CleanupDomain::WorldBuilder
+            }
         }
     }
 }
@@ -189,6 +201,7 @@ pub enum CleanupDomain {
     Ui,
     Combat,
     CoopNet,
+    WorldBuilder,
 }
 
 /// A backend registration behind a token. `backend` is private to the
