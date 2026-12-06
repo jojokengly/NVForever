@@ -1281,6 +1281,11 @@ impl PhysWorld {
         true
     }
 
+    /// Whether `target_ref` is currently held by a code-mod Gravity-Gun grab.
+    pub fn is_ref_mod_grabbed(&self, target_ref: u32) -> bool {
+        self.mod_grabs.values().any(|(spec, _)| spec.form_id == target_ref)
+    }
+
     /// Release every Gravity-Gun grab owned by `owner`.
     pub fn retire_grab_owner(&mut self, owner: &str) -> usize {
         let before = self.mod_grabs.len();

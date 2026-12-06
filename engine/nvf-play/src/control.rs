@@ -1061,6 +1061,7 @@ pub fn place_camera(
         } else {
             t.rotation = space::look_rotation(p.heading, p.pitch);
         }
+        control.crosshair = None;
         return;
     }
     let third_view = control.third_person_view();

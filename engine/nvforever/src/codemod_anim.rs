@@ -656,14 +656,149 @@ pub fn observe_weather_tick(
     );
 }
 
+/// Maps `(OwnerScope, HandleToken)` from `Phase2bBridge` to `CodemodAnimState` handles.
+#[derive(Resource, Default)]
+pub struct CodemodAnimBridgeMap {
+    anims: BTreeMap<(nvf_play::codemod_p2a::fnv_codemod::modifiers::OwnerScope, nvf_play::codemod_p2a::fnv_codemod::owned_handles::HandleToken), u64>,
+    props: BTreeMap<(nvf_play::codemod_p2a::fnv_codemod::modifiers::OwnerScope, nvf_play::codemod_p2a::fnv_codemod::owned_handles::HandleToken), u64>,
+}
+
+/// Drain `Phase2bBridge::drain_anim()` into `CodemodAnimState` and report finished
+/// non-looping animation handles back to the host for quota reclamation.
+pub fn sync_phase2b_anim_bridge(
+    bridge: Option<Res<nvf_play::codemod_p2b::Phase2bBridge>>,
+    mut state: ResMut<CodemodAnimState>,
+    mut map: ResMut<CodemodAnimBridgeMap>,
+) {
+    let Some(bridge) = bridge else {
+        return;
+    };
+    use nvf_play::codemod_p2a::fnv_codemod::owned_handles::HandleKind;
+    use nvf_play::codemod_p2a::fnv_codemod::phase2b::{Phase2bAction, Phase2bCommand};
+    use nvf_play::codemod_p2a::fnv_codemod::ScopeEvent;
+
+    for action in bridge.drain_anim() {
+        match action {
+            Phase2bAction::Command(cmd) => match cmd {
+                Phase2bCommand::PlayAnim {
+                    owner,
+                    token,
+                    target,
+                    asset_or_kf,
+                    layer,
+                    blend_in,
+                    speed,
+                    loop_anim,
+                } => {
+                    let okey = nvf_play::codemod_p2b::owner_scope_key(&owner);
+                    if let Ok(h) = state.play_anim(PlayAnimRequest {
+                        owner: okey,
+                        target_ref: FormId(target),
+                        asset_path: asset_or_kf,
+                        layer: i32::from(layer),
+                        blend_in,
+                        speed,
+                        looping: loop_anim,
+                    }) {
+                        map.anims.insert((owner, token), h);
+                    }
+                }
+                Phase2bCommand::StopAnim {
+                    owner,
+                    token,
+                    blend_out,
+                } => {
+                    if let Some(h) = map.anims.remove(&(owner.clone(), token)) {
+                        let okey = nvf_play::codemod_p2b::owner_scope_key(&owner);
+                        state.stop_anim(&okey, h, blend_out);
+                    }
+                }
+                Phase2bCommand::AttachPropToBone {
+                    owner,
+                    token,
+                    target,
+                    bone_name,
+                    mesh_asset,
+                    local_transform,
+                } => {
+                    let okey = nvf_play::codemod_p2b::owner_scope_key(&owner);
+                    let raw_q = Quat::from_array(local_transform.rotation);
+                    let rotation = if raw_q.length_squared() > 1e-12 {
+                        raw_q.normalize()
+                    } else {
+                        Quat::IDENTITY
+                    };
+                    let tf = Transform {
+                        translation: Vec3::from_array(local_transform.translation),
+                        rotation,
+                        scale: Vec3::splat(local_transform.scale),
+                    };
+                    if let Ok(h) = state.attach_prop_to_bone(AttachPropRequest {
+                        owner: okey,
+                        target_ref: FormId(target),
+                        bone_name,
+                        mesh_asset,
+                        local_transform: tf,
+                    }) {
+                        map.props.insert((owner, token), h);
+                    }
+                }
+                _ => {}
+            },
+            Phase2bAction::Scope(event) => match event {
+                ScopeEvent::HandlesReleased { owner, released } => {
+                    let okey = nvf_play::codemod_p2b::owner_scope_key(&owner);
+                    for (token, res) in released {
+                        match res.kind {
+                            HandleKind::Animation => {
+                                if let Some(h) = map.anims.remove(&(owner.clone(), token)) {
+                                    state.stop_anim(&okey, h, 0.0);
+                                }
+                            }
+                            HandleKind::AttachedProp => {
+                                if let Some(h) = map.props.remove(&(owner.clone(), token)) {
+                                    state.detach_prop(&okey, h);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                ScopeEvent::OwnerRetired { owner, .. } => {
+                    let okey = nvf_play::codemod_p2b::owner_scope_key(&owner);
+                    map.anims.retain(|(o, _), _| o != &owner);
+                    map.props.retain(|(o, _), _| o != &owner);
+                    state.retire_owner(&okey);
+                }
+                ScopeEvent::LayersCleared { .. } => {}
+            },
+        }
+    }
+
+    // Reclaim finished non-looping animation handles back to OwnedHandleRegistry.
+    let mut finished = Vec::new();
+    map.anims.retain(|(owner, token), h| {
+        if state.anims.contains_key(h) {
+            true
+        } else {
+            finished.push((owner.clone(), *token));
+            false
+        }
+    });
+    for (owner, token) in finished {
+        bridge.report_finished_handle(owner, token);
+    }
+}
+
 pub struct CodemodAnimPlugin;
 
 impl Plugin for CodemodAnimPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<CodemodAnimState>()
+            .init_resource::<CodemodAnimBridgeMap>()
             .add_systems(
                 PostUpdate,
-                (drive_codemod_anims, drive_codemod_props)
+                (sync_phase2b_anim_bridge, drive_codemod_anims, drive_codemod_props)
                     .chain()
                     .in_set(BoneOverrideSystems::BeforeRecord)
                     .run_if(resource_exists::<ActorParts>)

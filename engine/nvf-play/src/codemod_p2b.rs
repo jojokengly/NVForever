@@ -23,9 +23,19 @@ use crate::{PlaySet, PlayState, PlayerCamera};
 use bevy::input::mouse::AccumulatedMouseMotion;
 use bevy::prelude::*;
 use bevy::window::{PrimaryWindow, WindowFocused};
+use fnv_codemod::modifiers::{BlendMode, OwnerScope};
+use fnv_codemod::owned_handles::{HandleKind, HandleToken};
+use fnv_codemod::phase2b::{
+    AxisKind, CameraLayerPatch, EventKindV02, EventV02, FalloffMode, GroundInfo as HostGroundInfo,
+    LedgeHit as HostLedgeHit, Phase2bAction, Phase2bCommand, Phase2bHost, RayHit as HostRayHit,
+    SweepHit as HostSweepHit, SwingMode,
+};
+use fnv_codemod::ScopeEvent;
 use fnv_phys::{BlendOp, ModLayer, ModLayerKey, ScalarLayers};
 use fnv_sim::FormId;
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 // ---------------------------------------------------------------------------
 // 1. Dynamic Namespaced Input Registry (`input-camera`)
@@ -149,6 +159,8 @@ pub struct DynamicInputRegistry {
     axes: AxisSnapshot,
     /// Edge transitions recorded on the latest frame snapshot.
     events: Vec<DynamicInputEvent>,
+    /// Synthetic release events (e.g. from `retire_owner`) preserved across `snapshot_with`.
+    synthetic_events: Vec<DynamicInputEvent>,
     /// Whether the primary window is currently focused (defaults to true for headless tests).
     window_focused: bool,
     /// Track whether focus was ever explicitly initialized.
@@ -287,7 +299,7 @@ impl DynamicInputRegistry {
         for key in to_remove {
             if let Some(action) = self.actions.remove(&key) {
                 if action.pressed {
-                    self.push_event(DynamicInputEvent {
+                    self.push_synthetic_event(DynamicInputEvent {
                         owner: action.owner,
                         name: action.name,
                         namespaced_id: key,
@@ -327,11 +339,38 @@ impl DynamicInputRegistry {
     }
 
     pub fn drain_events(&mut self) -> Vec<DynamicInputEvent> {
-        std::mem::take(&mut self.events)
+        let mut out = std::mem::take(&mut self.synthetic_events);
+        out.append(&mut self.events);
+        out
     }
 
     pub fn peek_events(&self) -> &[DynamicInputEvent] {
         &self.events
+    }
+
+    /// Snapshot all currently registered action states `(pressed, just_pressed, just_released)`.
+    pub fn snapshot_action_states(&self) -> BTreeMap<String, (bool, bool, bool)> {
+        self.actions
+            .iter()
+            .map(|(k, a)| (k.clone(), (a.pressed, a.just_pressed, a.just_released)))
+            .collect()
+    }
+
+    /// Unregister one specific action owned by `owner` (used on `mod_scope.release_handle`).
+    pub fn unregister_action(&mut self, owner: &str, name: &str) -> bool {
+        let key = namespaced_action_key(owner, name);
+        let Some(action) = self.actions.remove(&key) else {
+            return false;
+        };
+        if action.pressed {
+            self.push_synthetic_event(DynamicInputEvent {
+                owner: action.owner,
+                name: action.name,
+                namespaced_id: key,
+                edge: InputEdge::Released,
+            });
+        }
+        true
     }
 
     pub fn set_window_focused(&mut self, focused: bool) {
@@ -352,6 +391,13 @@ impl DynamicInputRegistry {
             self.events.remove(0);
         }
         self.events.push(ev);
+    }
+
+    fn push_synthetic_event(&mut self, ev: DynamicInputEvent) {
+        if self.synthetic_events.len() >= MAX_INPUT_EVENTS {
+            self.synthetic_events.remove(0);
+        }
+        self.synthetic_events.push(ev);
     }
 
     /// Pure deterministic per-frame snapshot helper (used by the Bevy system and unit tests).
@@ -1803,11 +1849,17 @@ impl Plugin for CodemodPhase2bPlugin {
             .init_resource::<CameraLayerState>()
             .init_resource::<TimeScaleLayerState>()
             .init_resource::<Phase2bEventQueue>()
+            .init_resource::<Phase2bBridge>()
+            .init_resource::<Phase2bPlayRuntime>()
             .add_systems(PreUpdate, restore_camera_cosmetics)
             .add_systems(OnExit(PlayState::Playing), clear_consumed_controls)
             .add_systems(
                 Update,
-                snapshot_dynamic_input
+                (
+                    snapshot_dynamic_input,
+                    sync_phase2b_inputs_and_events,
+                )
+                    .chain()
                     .in_set(PlaySet::Input)
                     .after(crate::player::mouse_look),
             )
@@ -1819,8 +1871,10 @@ impl Plugin for CodemodPhase2bPlugin {
             )
             .add_systems(
                 Update,
-                drain_reload_hooks
-                    .in_set(PlaySet::Scripts),
+                (drain_reload_hooks, drive_phase2b_play)
+                    .chain()
+                    .in_set(PlaySet::Scripts)
+                    .after(crate::script::run_scripts),
             )
             .add_systems(
                 Update,
@@ -1829,6 +1883,1236 @@ impl Plugin for CodemodPhase2bPlugin {
                     .after(crate::aim_zoom::zoom)
                     .after(crate::dialogue_zoom::apply),
             );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. Live Engine Bridge (`Phase2bHost` -> `nvf-play` + `nvforever`)
+// ---------------------------------------------------------------------------
+
+/// Stable owner key isolating each mod instance generation & session epoch.
+pub fn owner_scope_key(owner: &OwnerScope) -> String {
+    format!(
+        "{}#{}#{:?}#{}",
+        owner.mod_id, owner.generation.0, owner.tier, owner.session.0
+    )
+}
+
+fn to_blend_op(mode: BlendMode) -> BlendOp {
+    match mode {
+        BlendMode::Add => BlendOp::Add,
+        BlendMode::Multiply => BlendOp::Multiply,
+        BlendMode::Override => BlendOp::Override,
+    }
+}
+
+fn to_p2b_hook(kind: EventKindV02) -> Option<Phase2bHook> {
+    Some(match kind {
+        EventKindV02::WeaponFire => Phase2bHook::WeaponFire,
+        EventKindV02::ProjectileHit => Phase2bHook::ProjectileHit,
+        EventKindV02::Jump => Phase2bHook::Jump,
+        EventKindV02::Reload => Phase2bHook::Reload,
+        EventKindV02::Footstep => Phase2bHook::Footstep,
+        EventKindV02::Craft => Phase2bHook::Craft,
+        EventKindV02::Lockpick => Phase2bHook::Lockpick,
+        EventKindV02::Hack => Phase2bHook::Hack,
+        EventKindV02::CrosshairTarget => Phase2bHook::CrosshairTarget,
+        EventKindV02::WeatherTick => Phase2bHook::WeatherTick,
+        EventKindV02::MovementTick => Phase2bHook::MovementTick,
+        EventKindV02::InputAction => return None,
+    })
+}
+
+fn to_event_v02(ev: Phase2bEvent) -> EventV02 {
+    match ev {
+        Phase2bEvent::WeaponFire {
+            shooter,
+            weapon,
+            projectile,
+            mods,
+            origin,
+            dir,
+        } => EventV02::WeaponFire {
+            shooter: shooter.0,
+            weapon: weapon.0,
+            projectile: projectile.0,
+            mods,
+            origin,
+            dir,
+        },
+        Phase2bEvent::ProjectileHit {
+            shooter,
+            weapon,
+            projectile,
+            hit_actor,
+            hit_object,
+            point,
+            normal,
+            material,
+            melee_ray,
+        } => EventV02::ProjectileHit {
+            shooter: shooter.0,
+            weapon: weapon.0,
+            projectile: projectile.map(|f| f.0),
+            hit_actor: hit_actor.map(|f| f.0),
+            hit_object: hit_object.map(|f| f.0),
+            point,
+            normal,
+            material,
+            melee_ray,
+        },
+        Phase2bEvent::Jump { actor, feet } => EventV02::Jump {
+            actor: actor.0,
+            feet,
+        },
+        Phase2bEvent::Reload {
+            actor,
+            weapon,
+            is_jam,
+        } => EventV02::Reload {
+            actor: actor.0,
+            weapon: weapon.0,
+            is_jam,
+        },
+        Phase2bEvent::Footstep {
+            actor,
+            feet,
+            left,
+            surface_material,
+            running,
+        } => EventV02::Footstep {
+            actor: actor.0,
+            feet,
+            left,
+            surface_material,
+            running,
+        },
+        Phase2bEvent::Craft {
+            recipe,
+            outputs,
+            times,
+        } => EventV02::Craft {
+            recipe: recipe.0,
+            outputs: outputs.into_iter().map(|(i, c)| (i.0, c)).collect(),
+            times,
+        },
+        Phase2bEvent::Lockpick {
+            reference,
+            owner,
+            forced,
+            success,
+            pin_broke,
+        } => EventV02::Lockpick {
+            target: reference.0,
+            owner: owner.map(|f| f.0),
+            forced,
+            success,
+            pin_broke,
+        },
+        Phase2bEvent::Hack {
+            reference,
+            granted,
+            locked_out,
+            guesses,
+        } => EventV02::Hack {
+            target: reference.0,
+            granted,
+            locked_out,
+            guesses,
+        },
+        Phase2bEvent::CrosshairTarget { previous, current } => EventV02::CrosshairTarget {
+            previous: previous.map(|f| f.0),
+            current: current.map(|f| f.0),
+        },
+        Phase2bEvent::WeatherTick {
+            worldspace,
+            weather,
+            outgoing_weather,
+            fade,
+            game_hour,
+            quantized_step,
+        } => EventV02::WeatherTick {
+            worldspace,
+            weather,
+            outgoing_weather,
+            fade,
+            game_hour,
+            quantized_step,
+        },
+        Phase2bEvent::MovementTick {
+            actor,
+            dt,
+            feet,
+            velocity,
+            grounded,
+            swimming,
+            sliding,
+            wall_normal,
+        } => EventV02::MovementTick {
+            actor: actor.0,
+            dt,
+            feet,
+            velocity,
+            grounded,
+            swimming,
+            sliding,
+            wall_normal,
+        },
+    }
+}
+
+/// Parse a string key/mouse/gamepad bind token (e.g. `"KeyE"`, `"Space"`, `"MouseRight"`, `"PadLB"`)
+/// into a [`DynamicBind`].
+pub fn parse_dynamic_bind(raw: &str) -> Option<DynamicBind> {
+    let norm = raw.trim().to_ascii_lowercase().replace(['-', '_', ' '], "");
+    if norm.is_empty() {
+        return None;
+    }
+    let key = match norm.as_str() {
+        "a" | "keya" => Some(KeyCode::KeyA),
+        "b" | "keyb" => Some(KeyCode::KeyB),
+        "c" | "keyc" => Some(KeyCode::KeyC),
+        "d" | "keyd" => Some(KeyCode::KeyD),
+        "e" | "keye" => Some(KeyCode::KeyE),
+        "f" | "keyf" => Some(KeyCode::KeyF),
+        "g" | "keyg" => Some(KeyCode::KeyG),
+        "h" | "keyh" => Some(KeyCode::KeyH),
+        "i" | "keyi" => Some(KeyCode::KeyI),
+        "j" | "keyj" => Some(KeyCode::KeyJ),
+        "k" | "keyk" => Some(KeyCode::KeyK),
+        "l" | "keyl" => Some(KeyCode::KeyL),
+        "m" | "keym" => Some(KeyCode::KeyM),
+        "n" | "keyn" => Some(KeyCode::KeyN),
+        "o" | "keyo" => Some(KeyCode::KeyO),
+        "p" | "keyp" => Some(KeyCode::KeyP),
+        "q" | "keyq" => Some(KeyCode::KeyQ),
+        "r" | "keyr" => Some(KeyCode::KeyR),
+        "s" | "keys" => Some(KeyCode::KeyS),
+        "t" | "keyt" => Some(KeyCode::KeyT),
+        "u" | "keyu" => Some(KeyCode::KeyU),
+        "v" | "keyv" => Some(KeyCode::KeyV),
+        "w" | "keyw" => Some(KeyCode::KeyW),
+        "x" | "keyx" => Some(KeyCode::KeyX),
+        "y" | "keyy" => Some(KeyCode::KeyY),
+        "z" | "keyz" => Some(KeyCode::KeyZ),
+        "0" | "digit0" => Some(KeyCode::Digit0),
+        "1" | "digit1" => Some(KeyCode::Digit1),
+        "2" | "digit2" => Some(KeyCode::Digit2),
+        "3" | "digit3" => Some(KeyCode::Digit3),
+        "4" | "digit4" => Some(KeyCode::Digit4),
+        "5" | "digit5" => Some(KeyCode::Digit5),
+        "6" | "digit6" => Some(KeyCode::Digit6),
+        "7" | "digit7" => Some(KeyCode::Digit7),
+        "8" | "digit8" => Some(KeyCode::Digit8),
+        "9" | "digit9" => Some(KeyCode::Digit9),
+        "space" => Some(KeyCode::Space),
+        "tab" => Some(KeyCode::Tab),
+        "enter" | "return" => Some(KeyCode::Enter),
+        "shiftleft" | "lshift" | "leftshift" => Some(KeyCode::ShiftLeft),
+        "shiftright" | "rshift" | "rightshift" => Some(KeyCode::ShiftRight),
+        "controlleft" | "lctrl" | "leftcontrol" | "ctrl" => Some(KeyCode::ControlLeft),
+        "controlright" | "rctrl" | "rightcontrol" => Some(KeyCode::ControlRight),
+        "altleft" | "lalt" | "leftalt" | "alt" => Some(KeyCode::AltLeft),
+        "altright" | "ralt" | "rightalt" => Some(KeyCode::AltRight),
+        "f1" => Some(KeyCode::F1),
+        "f2" => Some(KeyCode::F2),
+        "f3" => Some(KeyCode::F3),
+        "f4" => Some(KeyCode::F4),
+        "f5" => Some(KeyCode::F5),
+        "f6" => Some(KeyCode::F6),
+        "f7" => Some(KeyCode::F7),
+        "f8" => Some(KeyCode::F8),
+        "f9" => Some(KeyCode::F9),
+        "f10" => Some(KeyCode::F10),
+        "f11" => Some(KeyCode::F11),
+        "f12" => Some(KeyCode::F12),
+        _ => None,
+    };
+    if let Some(k) = key {
+        return Some(DynamicBind::key(k));
+    }
+    let mouse = match norm.as_str() {
+        "mouseleft" | "lmb" | "mouse0" => Some(MouseButton::Left),
+        "mouseright" | "rmb" | "mouse1" => Some(MouseButton::Right),
+        "mousemiddle" | "mmb" | "mouse2" => Some(MouseButton::Middle),
+        "mouseback" | "mouse3" => Some(MouseButton::Back),
+        "mouseforward" | "mouse4" => Some(MouseButton::Forward),
+        _ => None,
+    };
+    if let Some(m) = mouse {
+        return Some(DynamicBind::mouse(m));
+    }
+    let pad = match norm.as_str() {
+        "padsouth" | "pada" => Some(PadInput::Button(GamepadButton::South)),
+        "padeast" | "padb" => Some(PadInput::Button(GamepadButton::East)),
+        "padwest" | "padx" => Some(PadInput::Button(GamepadButton::West)),
+        "padnorth" | "pady" => Some(PadInput::Button(GamepadButton::North)),
+        "padlb" | "padlefttrigger" => Some(PadInput::Button(GamepadButton::LeftTrigger)),
+        "padrb" | "padrighttrigger" => Some(PadInput::Button(GamepadButton::RightTrigger)),
+        _ => None,
+    };
+    pad.map(DynamicBind::pad)
+}
+
+/// Thread-local live physics & spatial query handler lent during `run_scripts`
+/// (same pattern as `fnv_game::ray::with_caster`).
+pub trait LivePhase2bQueries {
+    fn get_velocity(&self, r: u32) -> Option<[f32; 3]>;
+    fn sweep_capsule(
+        &self,
+        from: [f32; 3],
+        to: [f32; 3],
+        radius: f32,
+        height: f32,
+    ) -> Option<HostSweepHit>;
+    fn find_ledge(
+        &self,
+        origin: [f32; 3],
+        forward: [f32; 3],
+        max_height: f32,
+        max_reach: f32,
+    ) -> Option<HostLedgeHit>;
+    fn ground_info(&self, r: u32) -> Option<HostGroundInfo>;
+    fn actors_in_radius(&self, pos: [f32; 3], radius: f32, max_count: u32) -> Vec<u32>;
+    fn refs_in_radius(
+        &self,
+        pos: [f32; 3],
+        radius: f32,
+        form_types: &[[u8; 4]],
+        max_count: u32,
+    ) -> Vec<u32>;
+    fn sample_terrain_height(&self, x: f32, y: f32) -> Option<f32>;
+    fn get_biome(&self, pos: [f32; 3]) -> Option<String>;
+    fn raycast(&self, from: [f32; 3], to: [f32; 3]) -> Option<HostRayHit>;
+    fn estimate_radial_count(&self, origin: [f32; 3], radius: f32, affect_actors: bool) -> u32;
+}
+
+thread_local! {
+    static LIVE_P2B_QUERIES: Cell<Option<*const (dyn LivePhase2bQueries + 'static)>> = const { Cell::new(None) };
+}
+
+/// Lend a live [`LivePhase2bQueries`] implementation on the current thread for the duration of `f`.
+pub fn with_live_phase2b_queries<R>(
+    queries: &dyn LivePhase2bQueries,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Restore(Option<*const (dyn LivePhase2bQueries + 'static)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LIVE_P2B_QUERIES.with(|c| c.set(self.0));
+        }
+    }
+    // SAFETY: pointer is cleared on return or unwind by `Restore`.
+    let ptr = unsafe {
+        std::mem::transmute::<*const dyn LivePhase2bQueries, *const (dyn LivePhase2bQueries + 'static)>(
+            queries as *const dyn LivePhase2bQueries,
+        )
+    };
+    let _restore = Restore(LIVE_P2B_QUERIES.with(|c| c.replace(Some(ptr))));
+    f()
+}
+
+fn with_lent_queries<R>(f: impl FnOnce(&dyn LivePhase2bQueries) -> R) -> Option<R> {
+    LIVE_P2B_QUERIES.with(|c| {
+        c.get().map(|ptr| {
+            // SAFETY: set by `with_live_phase2b_queries` for the duration of this call.
+            f(unsafe { &*ptr })
+        })
+    })
+}
+
+/// Live query implementation backed by a `RefCell<&mut PhysState>` and pre-collected
+/// spatial candidates + `RegionDef` map (zero double-borrow with `with_world`).
+pub struct ScriptTickPhase2bQueries<'a> {
+    phys: &'a std::cell::RefCell<&'a mut PhysState>,
+    candidates: &'a [SpatialCandidate],
+    worldspace: u32,
+    regions: Option<&'a HashMap<FormId, fnv_game::data::RegionDef>>,
+}
+
+impl<'a> ScriptTickPhase2bQueries<'a> {
+    pub fn new(
+        phys: &'a std::cell::RefCell<&'a mut PhysState>,
+        candidates: &'a [SpatialCandidate],
+        worldspace: u32,
+        regions: Option<&'a HashMap<FormId, fnv_game::data::RegionDef>>,
+    ) -> Self {
+        Self {
+            phys,
+            candidates,
+            worldspace,
+            regions,
+        }
+    }
+}
+
+fn phys_owner_ref(owner: fnv_phys::world::Owner) -> Option<u32> {
+    match owner {
+        fnv_phys::world::Owner::Ref { form_id, .. }
+        | fnv_phys::world::Owner::Actor { form_id, .. } => Some(form_id),
+        fnv_phys::world::Owner::Character { id } => Some(id),
+        fnv_phys::world::Owner::Terrain { .. } => None,
+    }
+}
+
+impl LivePhase2bQueries for ScriptTickPhase2bQueries<'_> {
+    fn get_velocity(&self, r: u32) -> Option<[f32; 3]> {
+        self.phys.borrow().codemod_get_velocity(r)
+    }
+
+    fn sweep_capsule(
+        &self,
+        from: [f32; 3],
+        to: [f32; 3],
+        radius: f32,
+        height: f32,
+    ) -> Option<HostSweepHit> {
+        let mut phys = self.phys.borrow_mut();
+        let hit = phys.codemod_sweep_capsule(from, to, radius, height, Some(FormId::PLAYER_REF.0))?;
+        Some(HostSweepHit {
+            point: hit.point,
+            normal: hit.normal,
+            distance: hit.distance,
+            hit_ref: phys_owner_ref(hit.owner),
+            material: hit.material.map(|m| format!("{m}")),
+        })
+    }
+
+    fn find_ledge(
+        &self,
+        _origin: [f32; 3],
+        forward: [f32; 3],
+        max_height: f32,
+        max_reach: f32,
+    ) -> Option<HostLedgeHit> {
+        let mut phys = self.phys.borrow_mut();
+        let hit = phys.codemod_find_ledge(
+            FormId::PLAYER_REF.0,
+            [forward[0], forward[1]],
+            max_height,
+            max_reach,
+        )?;
+        Some(HostLedgeHit {
+            target_point: hit.target_point,
+            surface_normal: hit.surface_normal,
+            ledge_height: hit.ledge_height,
+        })
+    }
+
+    fn ground_info(&self, r: u32) -> Option<HostGroundInfo> {
+        let phys = self.phys.borrow();
+        let g = phys.codemod_ground_info(r)?;
+        Some(HostGroundInfo {
+            grounded: g.grounded,
+            slope_angle_deg: g.slope_angle_deg,
+            ground_distance: g.ground_distance.unwrap_or(0.0),
+            surface_material: g.surface_material.map(|m| format!("{m}")),
+            wall_contact_normal: g.wall_contact_normal,
+        })
+    }
+
+    fn actors_in_radius(&self, pos: [f32; 3], radius: f32, max_count: u32) -> Vec<u32> {
+        filter_and_sort_spatial(
+            self.candidates.iter().copied(),
+            pos,
+            radius,
+            true,
+            None,
+            max_count as usize,
+        )
+        .into_iter()
+        .map(|h| h.form_id.0)
+        .collect()
+    }
+
+    fn refs_in_radius(
+        &self,
+        pos: [f32; 3],
+        radius: f32,
+        form_types: &[[u8; 4]],
+        max_count: u32,
+    ) -> Vec<u32> {
+        let filter = (!form_types.is_empty()).then_some(form_types);
+        filter_and_sort_spatial(
+            self.candidates.iter().copied(),
+            pos,
+            radius,
+            false,
+            filter,
+            max_count as usize,
+        )
+        .into_iter()
+        .map(|h| h.form_id.0)
+        .collect()
+    }
+
+    fn sample_terrain_height(&self, x: f32, y: f32) -> Option<f32> {
+        sample_terrain_height(&self.phys.borrow(), x, y)
+    }
+
+    fn get_biome(&self, pos: [f32; 3]) -> Option<String> {
+        let info = get_biome(self.worldspace, pos, &[], self.regions, None)?;
+        info.map_name
+            .or(info.edid)
+            .or_else(|| Some(format!("{:#010X}", info.region_id.0)))
+    }
+
+    fn raycast(&self, from: [f32; 3], to: [f32; 3]) -> Option<HostRayHit> {
+        let d = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
+        let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        if !len.is_finite() || len <= 1e-4 {
+            return None;
+        }
+        let dir = [d[0] / len, d[1] / len, d[2] / len];
+        let filter = fnv_phys::world::Filter {
+            exclude_layers: fnv_phys::layers::character_ignores()
+                .union(fnv_phys::layers::actor_volumes()),
+            ..Default::default()
+        };
+        let mut phys = self.phys.borrow_mut();
+        let hit = phys.ray(from, dir, len, filter)?;
+        Some(HostRayHit {
+            point: hit.point,
+            normal: hit.normal,
+            distance: hit.distance,
+            hit_ref: phys_owner_ref(hit.owner),
+            material: hit.material.map(|m| format!("{m}")),
+        })
+    }
+
+    fn estimate_radial_count(&self, origin: [f32; 3], radius: f32, affect_actors: bool) -> u32 {
+        filter_and_sort_spatial(
+            self.candidates.iter().copied(),
+            origin,
+            radius,
+            affect_actors,
+            None,
+            256,
+        )
+        .len() as u32
+    }
+}
+
+/// Collect loaded spatial candidates before entering `with_world` in `run_scripts`.
+pub fn collect_spatial_candidates(
+    sim: &SimState,
+    phys: &PhysState,
+    player: Option<&Player>,
+) -> Vec<SpatialCandidate> {
+    collect_loaded_candidates(sim, phys, player)
+}
+
+#[derive(Default)]
+struct Phase2bBridgeQueues {
+    play_actions: Vec<Phase2bAction>,
+    anim_actions: Vec<Phase2bAction>,
+    finished_handles: Vec<(OwnerScope, HandleToken)>,
+    pending_events: Vec<EventV02>,
+}
+
+#[derive(Default)]
+struct InputSnapshotMirror {
+    actions: BTreeMap<String, (bool, bool, bool)>,
+    axes: AxisSnapshot,
+}
+
+/// Shared lock-free-snapshot + queued-command bridge connecting `fnv_codemod::Host`
+/// to `nvf-play` (physics, input, camera, time-scale, events) and `nvforever` (animations).
+#[derive(Resource, Clone, Default)]
+pub struct Phase2bBridge {
+    queues: Arc<Mutex<Phase2bBridgeQueues>>,
+    input: Arc<RwLock<InputSnapshotMirror>>,
+}
+
+impl Phase2bBridge {
+    pub fn drain_play(&self) -> Vec<Phase2bAction> {
+        std::mem::take(
+            &mut self
+                .queues
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .play_actions,
+        )
+    }
+
+    pub fn drain_anim(&self) -> Vec<Phase2bAction> {
+        std::mem::take(
+            &mut self
+                .queues
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .anim_actions,
+        )
+    }
+
+    pub fn report_finished_handle(&self, owner: OwnerScope, token: HandleToken) {
+        self.queues
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .finished_handles
+            .push((owner, token));
+    }
+
+    pub fn push_events(&self, events: impl IntoIterator<Item = EventV02>) {
+        self.queues
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pending_events
+            .extend(events);
+    }
+
+    pub fn publish_input_snapshot(
+        &self,
+        actions: BTreeMap<String, (bool, bool, bool)>,
+        axes: AxisSnapshot,
+    ) {
+        let mut guard = self.input.write().unwrap_or_else(PoisonError::into_inner);
+        guard.actions = actions;
+        guard.axes = axes;
+    }
+}
+
+impl Phase2bHost for Phase2bBridge {
+    fn get_velocity(&self, target: u32) -> Result<[f32; 3], String> {
+        Ok(with_lent_queries(|q| q.get_velocity(target))
+            .flatten()
+            .unwrap_or([0.0; 3]))
+    }
+
+    fn sweep_capsule(
+        &self,
+        from: [f32; 3],
+        to: [f32; 3],
+        radius: f32,
+        height: f32,
+    ) -> Result<Option<HostSweepHit>, String> {
+        Ok(with_lent_queries(|q| q.sweep_capsule(from, to, radius, height)).flatten())
+    }
+
+    fn find_ledge(
+        &self,
+        origin: [f32; 3],
+        forward: [f32; 3],
+        max_height: f32,
+        max_reach: f32,
+    ) -> Result<Option<HostLedgeHit>, String> {
+        Ok(with_lent_queries(|q| q.find_ledge(origin, forward, max_height, max_reach)).flatten())
+    }
+
+    fn ground_info(&self, target: u32) -> Result<HostGroundInfo, String> {
+        Ok(with_lent_queries(|q| q.ground_info(target))
+            .flatten()
+            .unwrap_or_default())
+    }
+
+    fn estimate_radial_impulse_count(
+        &self,
+        origin: [f32; 3],
+        radius: f32,
+        affect_actors: bool,
+    ) -> u32 {
+        with_lent_queries(|q| q.estimate_radial_count(origin, radius, affect_actors)).unwrap_or(0)
+    }
+
+    fn is_action_pressed(&self, owner: &OwnerScope, name: &str) -> bool {
+        let key = namespaced_action_key(&owner.mod_id, name);
+        self.input
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .actions
+            .get(&key)
+            .is_some_and(|s| s.0)
+    }
+
+    fn just_pressed(&self, owner: &OwnerScope, name: &str) -> bool {
+        let key = namespaced_action_key(&owner.mod_id, name);
+        self.input
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .actions
+            .get(&key)
+            .is_some_and(|s| s.1)
+    }
+
+    fn just_released(&self, owner: &OwnerScope, name: &str) -> bool {
+        let key = namespaced_action_key(&owner.mod_id, name);
+        self.input
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .actions
+            .get(&key)
+            .is_some_and(|s| s.2)
+    }
+
+    fn axis(&self, kind: AxisKind) -> f32 {
+        let axes = self
+            .input
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .axes;
+        match kind {
+            AxisKind::MoveX => axes.move_x,
+            AxisKind::MoveY => axes.move_y,
+            AxisKind::LookX => axes.look_x,
+            AxisKind::LookY => axes.look_y,
+        }
+    }
+
+    fn actors_in_radius(
+        &self,
+        pos: [f32; 3],
+        radius: f32,
+        max_count: u32,
+    ) -> Result<Vec<u32>, String> {
+        Ok(with_lent_queries(|q| q.actors_in_radius(pos, radius, max_count)).unwrap_or_default())
+    }
+
+    fn refs_in_radius(
+        &self,
+        pos: [f32; 3],
+        radius: f32,
+        form_types: &[[u8; 4]],
+        max_count: u32,
+    ) -> Result<Vec<u32>, String> {
+        Ok(
+            with_lent_queries(|q| q.refs_in_radius(pos, radius, form_types, max_count))
+                .unwrap_or_default(),
+        )
+    }
+
+    fn sample_terrain_height(&self, x: f32, y: f32) -> Option<f32> {
+        with_lent_queries(|q| q.sample_terrain_height(x, y)).flatten()
+    }
+
+    fn get_biome(&self, pos: [f32; 3]) -> Option<String> {
+        with_lent_queries(|q| q.get_biome(pos)).flatten()
+    }
+
+    fn raycast(&self, from: [f32; 3], to: [f32; 3]) -> Result<Option<HostRayHit>, String> {
+        Ok(with_lent_queries(|q| q.raycast(from, to)).flatten())
+    }
+
+    fn apply_action(&self, action: Phase2bAction) {
+        let mut q = self.queues.lock().unwrap_or_else(PoisonError::into_inner);
+        match action {
+            Phase2bAction::Command(cmd) => match cmd {
+                Phase2bCommand::PlayAnim { .. }
+                | Phase2bCommand::StopAnim { .. }
+                | Phase2bCommand::AttachPropToBone { .. } => {
+                    q.anim_actions.push(Phase2bAction::Command(cmd));
+                }
+                other => {
+                    q.play_actions.push(Phase2bAction::Command(other));
+                }
+            },
+            Phase2bAction::Scope(event) => {
+                q.play_actions.push(Phase2bAction::Scope(event.clone()));
+                q.anim_actions.push(Phase2bAction::Scope(event));
+            }
+        }
+    }
+
+    fn drain_finished_handles(&self) -> Vec<(OwnerScope, HandleToken)> {
+        std::mem::take(
+            &mut self
+                .queues
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .finished_handles,
+        )
+    }
+
+    fn drain_events(&self) -> Vec<EventV02> {
+        std::mem::take(
+            &mut self
+                .queues
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pending_events,
+        )
+    }
+}
+
+/// Live handle-to-engine tracking for `nvf-play` Phase 2B commands.
+#[derive(Resource, Default)]
+pub struct Phase2bPlayRuntime {
+    tethers: BTreeMap<(OwnerScope, HandleToken), (u32, f32, f32, fnv_phys::TetherMode)>,
+    grabs: BTreeMap<(OwnerScope, HandleToken), u64>,
+    actions: BTreeMap<(OwnerScope, HandleToken), String>,
+}
+
+fn sync_phase2b_inputs_and_events(
+    bridge: Res<Phase2bBridge>,
+    mut input: ResMut<DynamicInputRegistry>,
+    mut hooks: ResMut<Phase2bEventQueue>,
+    mut phys: Option<ResMut<PhysState>>,
+) {
+    bridge.publish_input_snapshot(input.snapshot_action_states(), input.axes());
+    let mut out_events = Vec::new();
+    for ev in input.drain_events() {
+        out_events.push(EventV02::InputAction {
+            owner_mod_id: Some(ev.owner),
+            name: ev.name,
+            pressed: ev.edge == InputEdge::Pressed,
+        });
+    }
+    for ev in hooks.drain() {
+        out_events.push(to_event_v02(ev));
+    }
+    if !out_events.is_empty() {
+        bridge.push_events(out_events);
+    }
+    // Stage 1 polish: enable NPC `track_ground_info` only when `Footstep` is subscribed.
+    if let Some(phys) = phys.as_deref_mut() {
+        let wants_footstep = hooks.wants(Phase2bHook::Footstep);
+        for npc in phys.npcs.values_mut() {
+            npc.ch.set_track_ground_info(wants_footstep);
+        }
+    }
+}
+
+fn to_camera_spec(
+    load_ordinal: u32,
+    spec: &fnv_codemod::phase2a::LayerMeta,
+    patch: &CameraLayerPatch,
+) -> CameraLayerSpec {
+    CameraLayerSpec {
+        priority: spec.priority,
+        load_ordinal,
+        weight: spec.weight,
+        mode: to_blend_op(spec.mode),
+        orbit_distance: patch.orbit_distance,
+        orbit_distance_min: None,
+        orbit_distance_max: None,
+        pitch_min_rad: patch.pitch_min_deg.map(f32::to_radians),
+        pitch_max_rad: patch.pitch_max_deg.map(f32::to_radians),
+        local_offset: patch.local_offset,
+        world_target: patch.world_target,
+        override_pos: patch.override_pos,
+        look_at: patch.look_at,
+        lock_player_movement: patch.lock_player_movement.unwrap_or(false),
+        roll_rad: patch.roll_deg.map(f32::to_radians),
+        fov_offset_deg: patch.fov_offset,
+        fov_multiplier: patch.fov_multiplier,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drive_phase2b_play(
+    bridge: Res<Phase2bBridge>,
+    mut runtime: ResMut<Phase2bPlayRuntime>,
+    mut input: ResMut<DynamicInputRegistry>,
+    mut consumed: ResMut<ControlConsumeState>,
+    mut camera: ResMut<CameraLayerState>,
+    mut time_scale: ResMut<TimeScaleLayerState>,
+    mut hooks: ResMut<Phase2bEventQueue>,
+    mut phys: Option<ResMut<PhysState>>,
+    sim: Option<Res<SimState>>,
+    mut script: Option<ResMut<crate::script::ScriptState>>,
+    bindings: Option<Res<Bindings>>,
+) {
+    let actions = bridge.drain_play();
+    if actions.is_empty() {
+        return;
+    }
+    for action in actions {
+        match action {
+            Phase2bAction::Command(cmd) => match cmd {
+                Phase2bCommand::SetVelocity {
+                    target, velocity, ..
+                } => {
+                    if let Some(p) = phys.as_deref_mut() {
+                        p.codemod_set_velocity(target, velocity);
+                    }
+                }
+                Phase2bCommand::AddImpulse {
+                    target, impulse, ..
+                } => {
+                    if let Some(p) = phys.as_deref_mut() {
+                        p.codemod_add_impulse(target, impulse);
+                    }
+                }
+                Phase2bCommand::SetGravityScale {
+                    owner,
+                    load_ordinal,
+                    spec,
+                    target,
+                    scale,
+                } => {
+                    if let Some(p) = phys.as_deref_mut() {
+                        let okey = owner_scope_key(&owner);
+                        p.codemod_set_gravity_scale(
+                            &okey,
+                            spec.name.as_str(),
+                            target,
+                            spec.priority,
+                            load_ordinal,
+                            spec.weight,
+                            to_blend_op(spec.mode),
+                            scale,
+                        );
+                    }
+                }
+                Phase2bCommand::SetAirControl {
+                    owner,
+                    load_ordinal,
+                    spec,
+                    scale,
+                } => {
+                    if let Some(p) = phys.as_deref_mut() {
+                        let okey = owner_scope_key(&owner);
+                        p.codemod_set_air_control(
+                            &okey,
+                            spec.name.as_str(),
+                            FormId::PLAYER_REF.0,
+                            spec.priority,
+                            load_ordinal,
+                            spec.weight,
+                            to_blend_op(spec.mode),
+                            scale,
+                        );
+                    }
+                }
+                Phase2bCommand::SetSpeedMultiplier {
+                    owner,
+                    load_ordinal,
+                    spec,
+                    target,
+                    scale,
+                } => {
+                    if let Some(p) = phys.as_deref_mut() {
+                        let okey = owner_scope_key(&owner);
+                        p.codemod_set_speed_multiplier(
+                            &okey,
+                            spec.name.as_str(),
+                            target,
+                            spec.priority,
+                            load_ordinal,
+                            spec.weight,
+                            to_blend_op(spec.mode),
+                            scale,
+                        );
+                    }
+                }
+                Phase2bCommand::SetFrictionScale {
+                    owner,
+                    load_ordinal,
+                    spec,
+                    target,
+                    scale,
+                } => {
+                    if let Some(p) = phys.as_deref_mut() {
+                        let okey = owner_scope_key(&owner);
+                        p.codemod_set_friction_scale(
+                            &okey,
+                            spec.name.as_str(),
+                            target,
+                            spec.priority,
+                            load_ordinal,
+                            spec.weight,
+                            to_blend_op(spec.mode),
+                            scale,
+                        );
+                    }
+                }
+                Phase2bCommand::SetAirDrag {
+                    owner,
+                    load_ordinal,
+                    spec,
+                    target,
+                    drag,
+                    glide_lift,
+                } => {
+                    if let Some(p) = phys.as_deref_mut() {
+                        let okey = owner_scope_key(&owner);
+                        p.codemod_set_air_drag(
+                            &okey,
+                            spec.name.as_str(),
+                            target,
+                            spec.priority,
+                            load_ordinal,
+                            spec.weight,
+                            to_blend_op(spec.mode),
+                            drag,
+                            glide_lift,
+                        );
+                    }
+                }
+                Phase2bCommand::SetTimeScale {
+                    owner,
+                    load_ordinal,
+                    spec,
+                    world_scale,
+                    player_scale,
+                } => {
+                    let okey = owner_scope_key(&owner);
+                    time_scale.set_time_scale(
+                        &okey,
+                        spec.name.as_str(),
+                        spec.priority,
+                        load_ordinal,
+                        spec.weight,
+                        to_blend_op(spec.mode),
+                        Some(world_scale),
+                        Some(player_scale),
+                    );
+                }
+                Phase2bCommand::AttachTether {
+                    owner,
+                    token,
+                    target,
+                    anchor_pos,
+                    rest_length,
+                    stiffness,
+                    damping,
+                    mode,
+                } => {
+                    if let Some(p) = phys.as_deref_mut() {
+                        let okey = owner_scope_key(&owner);
+                        let pmode = match mode {
+                            SwingMode::Spring => fnv_phys::TetherMode::Spring,
+                            SwingMode::Pendulum => fnv_phys::TetherMode::Pendulum,
+                        };
+                        if p.codemod_attach_tether(
+                            &okey,
+                            target,
+                            anchor_pos,
+                            rest_length,
+                            stiffness,
+                            damping,
+                            pmode,
+                        )
+                        .is_ok()
+                        {
+                            runtime
+                                .tethers
+                                .insert((owner, token), (target, stiffness, damping, pmode));
+                        }
+                    }
+                }
+                Phase2bCommand::UpdateTether {
+                    owner,
+                    token,
+                    anchor_pos,
+                    rest_length,
+                } => {
+                    if let (Some(p), Some(&(target, stiffness, damping, pmode))) =
+                        (phys.as_deref_mut(), runtime.tethers.get(&(owner.clone(), token)))
+                    {
+                        let okey = owner_scope_key(&owner);
+                        let _ = p.codemod_update_tether(
+                            &okey,
+                            target,
+                            anchor_pos,
+                            rest_length,
+                            stiffness,
+                            damping,
+                            pmode,
+                        );
+                    }
+                }
+                Phase2bCommand::DetachTether { owner, token } => {
+                    if let Some((target, _, _, _)) = runtime.tethers.remove(&(owner.clone(), token))
+                    {
+                        if let Some(p) = phys.as_deref_mut() {
+                            let okey = owner_scope_key(&owner);
+                            p.codemod_detach_tether(&okey, target);
+                        }
+                    }
+                }
+                Phase2bCommand::ApplyRadialImpulse {
+                    origin,
+                    radius,
+                    force,
+                    falloff,
+                    upward_lift,
+                    affect_actors,
+                    ..
+                } => {
+                    if let Some(p) = phys.as_deref_mut() {
+                        let f = match falloff {
+                            FalloffMode::Linear => fnv_phys::RadialFalloff::Linear,
+                            FalloffMode::Quadratic => fnv_phys::RadialFalloff::Quadratic,
+                        };
+                        p.codemod_apply_radial_impulse(
+                            origin,
+                            radius,
+                            force,
+                            f,
+                            upward_lift,
+                            affect_actors,
+                        );
+                    }
+                }
+                Phase2bCommand::SetRagdoll {
+                    target, enabled, ..
+                } => {
+                    if let (Some(p), Some(s), Some(rt)) = (
+                        phys.as_deref(),
+                        sim.as_deref(),
+                        script.as_deref_mut().and_then(|st| st.rt.as_mut()),
+                    ) {
+                        let _ = p.codemod_set_ragdoll(s, &mut rt.game, FormId(target), enabled);
+                    }
+                }
+                Phase2bCommand::GrabRef {
+                    owner,
+                    token,
+                    target,
+                    hold_point,
+                    stiffness,
+                    damping,
+                } => {
+                    if let Some(p) = phys.as_deref_mut() {
+                        let okey = owner_scope_key(&owner);
+                        if let Ok(gh) =
+                            p.codemod_grab_ref(&okey, target, hold_point, stiffness, damping)
+                        {
+                            runtime.grabs.insert((owner, token), gh);
+                        }
+                    }
+                }
+                Phase2bCommand::UpdateGrab {
+                    owner,
+                    token,
+                    hold_point,
+                } => {
+                    if let (Some(p), Some(&gh)) =
+                        (phys.as_deref_mut(), runtime.grabs.get(&(owner.clone(), token)))
+                    {
+                        let okey = owner_scope_key(&owner);
+                        let _ = p.codemod_update_grab(&okey, gh, hold_point);
+                    }
+                }
+                Phase2bCommand::ReleaseGrab {
+                    owner,
+                    token,
+                    throw_impulse,
+                } => {
+                    if let Some(gh) = runtime.grabs.remove(&(owner.clone(), token)) {
+                        if let Some(p) = phys.as_deref_mut() {
+                            let okey = owner_scope_key(&owner);
+                            p.codemod_release_grab(&okey, gh, throw_impulse);
+                        }
+                    }
+                }
+                Phase2bCommand::RegisterAction {
+                    owner,
+                    token,
+                    name,
+                    default_bind,
+                } => {
+                    if let (Some(bind), Some(vanilla)) =
+                        (parse_dynamic_bind(&default_bind), bindings.as_deref())
+                    {
+                        if input
+                            .register_action(&owner.mod_id, &name, bind, vanilla)
+                            .is_ok()
+                        {
+                            runtime.actions.insert((owner, token), name);
+                        }
+                    }
+                }
+                Phase2bCommand::ConsumeControl {
+                    owner,
+                    control_name,
+                } => {
+                    let okey = owner_scope_key(&owner);
+                    consumed.consume_control(&okey, &control_name);
+                }
+                Phase2bCommand::SetCameraLayer {
+                    owner,
+                    load_ordinal,
+                    spec,
+                    patch,
+                } => {
+                    let okey = owner_scope_key(&owner);
+                    camera.set_layer(&okey, spec.name.as_str(), to_camera_spec(load_ordinal, &spec, &patch));
+                    if let Some(trauma) = patch.trauma_shake {
+                        if trauma > 0.0 {
+                            camera.add_trauma(&okey, trauma, 1.5, MAX_CAMERA_ROLL_RAD * 0.25);
+                        }
+                    }
+                }
+                Phase2bCommand::ClearCameraLayer { owner, name } => {
+                    let okey = owner_scope_key(&owner);
+                    camera.clear_layer(&okey, name.as_str());
+                }
+                Phase2bCommand::SubscribeEventV02 { owner, kind } => {
+                    if let Some(hook) = to_p2b_hook(kind) {
+                        let okey = owner_scope_key(&owner);
+                        hooks.subscribe(&okey, hook);
+                    }
+                }
+                Phase2bCommand::UnsubscribeEventV02 { owner, kind } => {
+                    if let Some(hook) = to_p2b_hook(kind) {
+                        let okey = owner_scope_key(&owner);
+                        hooks.unsubscribe(&okey, hook);
+                    }
+                }
+                Phase2bCommand::PlayAnim { .. }
+                | Phase2bCommand::StopAnim { .. }
+                | Phase2bCommand::AttachPropToBone { .. } => {}
+            },
+            Phase2bAction::Scope(event) => match event {
+                ScopeEvent::LayersCleared { owner, name, .. } => {
+                    let okey = owner_scope_key(&owner);
+                    let lname = name.as_str();
+                    camera.clear_layer(&okey, lname);
+                    time_scale.clear_layer(&okey, lname);
+                    if let Some(p) = phys.as_deref_mut() {
+                        if let Some(c) = p.player.as_mut() {
+                            c.modifiers.clear_layer(&okey, lname);
+                        }
+                        for npc in p.npcs.values_mut() {
+                            npc.ch.modifiers.clear_layer(&okey, lname);
+                        }
+                    }
+                }
+                ScopeEvent::HandlesReleased { owner, released } => {
+                    let okey = owner_scope_key(&owner);
+                    for (token, res) in released {
+                        match res.kind {
+                            HandleKind::Tether => {
+                                if let Some((target, _, _, _)) =
+                                    runtime.tethers.remove(&(owner.clone(), token))
+                                {
+                                    if let Some(p) = phys.as_deref_mut() {
+                                        p.codemod_detach_tether(&okey, target);
+                                    }
+                                }
+                                if let Some(gh) = runtime.grabs.remove(&(owner.clone(), token)) {
+                                    if let Some(p) = phys.as_deref_mut() {
+                                        p.codemod_release_grab(&okey, gh, None);
+                                    }
+                                }
+                            }
+                            HandleKind::InputBinding => {
+                                if let Some(name) = runtime.actions.remove(&(owner.clone(), token))
+                                {
+                                    input.unregister_action(&owner.mod_id, &name);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                ScopeEvent::OwnerRetired { owner, .. } => {
+                    let okey = owner_scope_key(&owner);
+                    runtime.tethers.retain(|(o, _), _| o != &owner);
+                    runtime.grabs.retain(|(o, _), _| o != &owner);
+                    runtime.actions.retain(|(o, _), _| o != &owner);
+                    input.retire_owner(&owner.mod_id);
+                    consumed.retire_owner(&okey);
+                    camera.retire_owner(&okey);
+                    time_scale.retire_owner(&okey);
+                    hooks.retire_owner(&okey);
+                    if let Some(p) = phys.as_deref_mut() {
+                        p.codemod_retire_owner(&okey);
+                    }
+                }
+            },
+        }
     }
 }
 

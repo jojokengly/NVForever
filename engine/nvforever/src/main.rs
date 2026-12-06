@@ -3479,6 +3479,13 @@ fn install_code_mods(
             .unwrap_or_default();
         launch.set_phase2a_bridge(bridge.clone());
         app.insert_resource(bridge);
+        let bridge2b = app
+            .world()
+            .get_resource::<nvf_play::codemod_p2b::Phase2bBridge>()
+            .cloned()
+            .unwrap_or_default();
+        launch.set_phase2b_bridge(bridge2b.clone());
+        app.insert_resource(bridge2b);
         codemod_visual::install(app, &mut launch);
         app.insert_resource(launch);
     }

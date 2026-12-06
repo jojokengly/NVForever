@@ -723,12 +723,24 @@ fn land_texture_at(play: &PlayData, world: u32, x: i32, y: i32, p: [f32; 3]) -> 
 }
 
 fn with_ray_caster<R>(phys: &mut PhysState, play: &PlayData, worldspace: u32, f: impl FnOnce() -> R) -> R {
+    with_ray_and_p2b(phys, play, worldspace, &[], None, f)
+}
+
+fn with_ray_and_p2b<R>(
+    phys: &mut PhysState,
+    play: &PlayData,
+    worldspace: u32,
+    p2b_candidates: &[crate::codemod_p2b::SpatialCandidate],
+    p2b_regions: Option<&std::collections::HashMap<FormId, fnv_game::data::RegionDef>>,
+    f: impl FnOnce() -> R,
+) -> R {
     let filter = fnv_phys::world::Filter { exclude: phys.player.as_ref().map(|c| vec![c.key()]).unwrap_or_default(), no_terrain: true, ..Default::default() };
-    let world = std::cell::RefCell::new(&mut phys.world);
+    let phys_cell = std::cell::RefCell::new(phys);
     let caster = |a: [f32; 3], b: [f32; 3], kind: fnv_game::ray::CastKind| {
         let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
         let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-        let mut w = world.borrow_mut();
+        let mut p = phys_cell.borrow_mut();
+        let w = &mut p.world;
         let hit = match kind {
             fnv_game::ray::CastKind::Scene => w.queries_for_ray(a, d, len, &filter).ray(a, d, len, &filter),
             fnv_game::ray::CastKind::World => {
@@ -769,7 +781,13 @@ fn with_ray_caster<R>(phys: &mut PhysState, play: &PlayData, worldspace: u32, f:
             fnv_game::ray::Hit { distance: h.distance, point: h.point, form, material: h.material }
         })
     };
-    fnv_game::ray::with_caster(&caster, f)
+    let queries = crate::codemod_p2b::ScriptTickPhase2bQueries::new(
+        &phys_cell,
+        p2b_candidates,
+        worldspace,
+        p2b_regions,
+    );
+    crate::codemod_p2b::with_live_phase2b_queries(&queries, || fnv_game::ray::with_caster(&caster, f))
 }
 
 pub(crate) fn with_itr_weapon_events(
@@ -2948,6 +2966,12 @@ pub(crate) fn run_scripts(
     if rt.game.events.is_empty() {
         rt.game.hud.sync_corner_queue(corner.total());
     }
+    let p2b_candidates = if rt.codemods.is_some() {
+        crate::codemod_p2b::collect_spatial_candidates(&sim, &phys, None)
+    } else {
+        Vec::new()
+    };
+    let p2b_data = rt.codemods.is_some().then_some(rt.game.data);
     with_world(rt, &mut sim, |rt| {
         if let Some(mods) = rt.codemods.as_deref_mut() {
             // Refresh gameplay time with the current world. The render-frame counter was
@@ -3003,7 +3027,7 @@ pub(crate) fn run_scripts(
                 "t": secs(rt.started), "gt": rt.game.time}));
         }
         due.clear();
-        with_ray_caster(&mut phys, &play.0, location.world, || {
+        with_ray_and_p2b(&mut phys, &play.0, location.world, &p2b_candidates, p2b_data.map(|d| &d.regions), || {
             for c in &console {
                 console_out.push(crate::console::run_call(rt, c));
             }
@@ -3046,7 +3070,7 @@ pub(crate) fn run_scripts(
             .chain(phys.npcs.iter().map(|(&r, b)| (FormId(r), b.ch.air_time)))
             .filter(|(_, t)| *t > 0.0)
             .collect();
-        with_ray_caster(&mut phys, &play.0, location.world, || {
+        with_ray_and_p2b(&mut phys, &play.0, location.world, &p2b_candidates, p2b_data.map(|d| &d.regions), || {
             if let Some(root) = coop_pause_root {
                 rt.game.tick_with_page(fnv_game::game::menus::START);
                 rt.start_surface = (rt.game.ui_tree.menu(mods::START_MENU) == Some(root)).then_some((StartSurface::Pause, root));

@@ -1779,6 +1779,7 @@ impl PhysState {
             self.repose_pending.remove(&r);
             if self.ref_cell.get(&r) == Some(&cell) {
                 self.ref_cell.remove(&r);
+                self.ref_gravity_layers.remove(&r);
                 self.bump_ref_cell_or_created();
             }
         }
@@ -2049,6 +2050,9 @@ impl PhysState {
             c.refs.retain(|&r| r != id);
         }
         self.ref_cell.remove(&id);
+        if to.is_none() {
+            self.ref_gravity_layers.remove(&id);
+        }
         if let Some(c) = to.and_then(|t| self.cells.get_mut(&t).map(|c| (t, c))) {
             c.1.refs.push(id);
             self.ref_cell.insert(id, c.0);
