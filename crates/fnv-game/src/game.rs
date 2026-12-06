@@ -3549,6 +3549,10 @@ pub struct Session {
     drivables_encounters: crate::drivables_encounters::DrivablesEncounters,
     /// Session `field_overrides` on loaded plugin base forms (excludes transient clones).
     base_field_overrides: Vec<((FormId, String), fnv_script::vm::XVal)>,
+    /// Session-only JIP `InsertNode` / `AttachModel` runtime node registrations on loaded
+    /// plugin forms (excluding transient `0xFF` dynamic references) so nodes inserted in
+    /// startup `Begin MenuMode 4` blocks survive save loads.
+    jippp_nodes: std::collections::HashMap<FormId, Vec<crate::nvse_jippp::RuntimeNode>>,
 }
 
 /// An event handler: the event (lower case), the function or lambda, the filters by
@@ -5876,7 +5880,11 @@ impl<'a> Game<'a> {
             .filter(|((form, _), _)| self.data.sigs.contains_key(form))
             .map(|((form, key), val)| ((*form, key.clone()), val.clone()))
             .collect();
-        Session { drivables_lifecycle: std::mem::take(&mut self.drivables_lifecycle), handlers, jip_handlers, main_loop, jip_registrars, jip_seq, jip_temp, restarted_seen: std::mem::take(&mut self.restarted_seen), handler_seq: self.handler_seq, pp, itr_kept: std::mem::take(&mut self.other.itr.kept), temp_particles: self.take_temp_particle_requests(), sr_registered, jip_kept: std::mem::take(&mut self.jip.kept), dialogue_edits: self.dialogue_edits.for_session(), save_files: std::mem::take(&mut self.save_files), kept_calls: self.take_kept_calls(), list_edits: std::mem::take(&mut self.list_edits), owner_ranks: std::mem::take(&mut self.other.owner_ranks), destruction: std::mem::take(&mut self.other.jip6.destruction), perk_edits: std::mem::take(&mut self.lu3.perk_edits), ref_radius: std::mem::take(&mut self.other.lutana.ref_radius), radiation: std::mem::take(&mut self.showoff.radiation), terminal_password_notes: std::mem::take(&mut self.terminals.password_notes), package_overrides, zone_changes: std::mem::take(&mut self.other.zone_changes), base_field_overrides, drivables_status: std::mem::take(&mut self.drivables_status), ..session }
+        let jippp_nodes: std::collections::HashMap<FormId, Vec<crate::nvse_jippp::RuntimeNode>> = std::mem::take(&mut self.jippp.nodes)
+            .into_iter()
+            .filter(|(id, _)| (id.0 >> 24) != 0xFF)
+            .collect();
+        Session { drivables_lifecycle: std::mem::take(&mut self.drivables_lifecycle), handlers, jip_handlers, main_loop, jip_registrars, jip_seq, jip_temp, restarted_seen: std::mem::take(&mut self.restarted_seen), handler_seq: self.handler_seq, pp, itr_kept: std::mem::take(&mut self.other.itr.kept), temp_particles: self.take_temp_particle_requests(), sr_registered, jip_kept: std::mem::take(&mut self.jip.kept), dialogue_edits: self.dialogue_edits.for_session(), save_files: std::mem::take(&mut self.save_files), kept_calls: self.take_kept_calls(), list_edits: std::mem::take(&mut self.list_edits), owner_ranks: std::mem::take(&mut self.other.owner_ranks), destruction: std::mem::take(&mut self.other.jip6.destruction), perk_edits: std::mem::take(&mut self.lu3.perk_edits), ref_radius: std::mem::take(&mut self.other.lutana.ref_radius), radiation: std::mem::take(&mut self.showoff.radiation), terminal_password_notes: std::mem::take(&mut self.terminals.password_notes), package_overrides, zone_changes: std::mem::take(&mut self.other.zone_changes), base_field_overrides, jippp_nodes, drivables_status: std::mem::take(&mut self.drivables_status), ..session }
     }
 
     /// Take over what lasts for the session ([`Game::take_session`]).
@@ -5915,6 +5923,7 @@ impl<'a> Game<'a> {
         for ((form, key), val) in s.base_field_overrides {
             self.field_overrides.insert((form, key), val);
         }
+        self.jippp.nodes = s.jippp_nodes;
     }
 
     /// Entry point handlers may query the same perk-derived value again.
