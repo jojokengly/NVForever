@@ -1,0 +1,384 @@
+//! Clean-room implementation of JIP LN's Companions Command & Control (`CCC*`) HUD bridge,
+//! plus `GetRespawn` and `ClearModNVSEVars` [design: trait indices and behaviour derived
+//! solely from public `JIP Companions Command & Control 2.60` GECK script sources,
+//! `menus/prefabs/jazzisparis/cccHUD.xml` + templates, and `config/ccc_avatars.ini`;
+//! zero DLL, PDB, or third-party C++ source consulted].
+
+use std::collections::HashMap;
+
+use fnv_script::vm::XVal;
+use fnv_sim::FormId;
+
+use crate::game::Game;
+
+/// Default avatar texture when a companion has no entry in `config/ccc_avatars.ini`
+/// [design].
+const DEFAULT_AVATAR: &str = "jazzisparis\\ccc\\avatars\\default.dds";
+
+/// Session state for JIP Companions Command & Control (`CCC*`) functions. Not saved.
+#[derive(Debug, Default)]
+pub struct CccState {
+    /// Lowercase companion display name -> avatar texture stem (loaded from
+    /// `config/ccc_avatars.ini` by `CCCOnLoad`).
+    pub avatars: HashMap<String, String>,
+    /// Per-companion follow state recorded by `CCCSetFollowState` (`1` follow, `0` wait).
+    pub follow_states: HashMap<FormId, i32>,
+}
+
+fn num(args: &[XVal], i: usize) -> Option<f64> {
+    match args.get(i)? {
+        XVal::Num(x) => Some(*x),
+        _ => None,
+    }
+}
+
+fn form(args: &[XVal], i: usize) -> Option<FormId> {
+    match args.get(i)? {
+        XVal::Ref(f) if *f != 0 => Some(FormId(*f)),
+        XVal::Num(x) if *x as u32 != 0 => Some(FormId(*x as u32)),
+        _ => None,
+    }
+}
+
+fn text(args: &[XVal], i: usize) -> Option<&str> {
+    match args.get(i)? {
+        XVal::Str(s) => Some(s.as_str()),
+        _ => None,
+    }
+}
+
+/// Parse `config/ccc_avatars.ini` (`Name=stem` lines, ignoring blank lines, `;` comments,
+/// and `[section]` headers) into lowercase-name -> stem pairs.
+pub(crate) fn parse_avatars_ini(contents: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for raw in contents.trim_start_matches('\u{feff}').lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with(';') || line.starts_with('[') {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            if !key.is_empty() && !val.is_empty() {
+                map.insert(key, val.to_string());
+            }
+        }
+    }
+    map
+}
+
+/// Map a `CCCSetFloat` index (`0..=118`) to its `HUDMainMenu` tile trait path
+/// [design: derived from `cccHUD.xml`, `AvatarBox.xml`, `Command.xml`, `StatBar.xml`,
+/// `JIPCCCMainScript`, `JIPCCCUIScript`, `JIPCCCMCMScript`, and `QUST JIPCCCMain`/`JIPCCCUI`].
+fn float_trait_path(g: &Game<'_>, idx: i64) -> Option<String> {
+    const P: &str = "HUDMainMenu\\JIPCCCHUDDisplay\\";
+    let s: &str = match idx {
+        0 => return Some(format!("{P}_AltStyle")),
+        1 => return Some(format!("{P}_SelectMode")),
+        2 => return Some(format!("{P}_Adjust")),
+        3 => return Some(format!("{P}AvatarsBar\\_TotalAvatars")),
+        4 => return Some(format!("{P}AvatarsBar\\_NumHired")),
+        5 => return Some(format!("{P}AvatarsBar\\_Layout")),
+        6 => return Some(format!("{P}AvatarsBar\\_Size")),
+        7 => return Some(format!("{P}AvatarsBar\\_Anchor")),
+        8 => return Some(format!("{P}AvatarsBar\\_Selected")),
+        9 => return Some(format!("{P}AvatarsBar\\visible")),
+        10..=19 => return Some(format!("{P}AvatarsBar\\AvatarBox{}\\_HealthFill", idx - 10)),
+        20..=29 => return Some(format!("{P}AvatarsBar\\AvatarBox{}\\_Distance", idx - 20)),
+        30..=39 => return Some(format!("{P}AvatarsBar\\AvatarBox{}\\_Action", idx - 30)),
+        60 => return Some(format!("{P}CommandsBar\\_Size")),
+        61 => return Some(format!("{P}CommandsBar\\_Selected")),
+        62 => return Some(format!("{P}CommandsBar\\_Anchor")),
+        63 => return Some(format!("{P}CommandsBar\\_IsWaiting")),
+        64 => return Some(format!("{P}CommandsBar\\_IsFollowingLong")),
+        65 => return Some(format!("{P}CommandsBar\\_IsUsingMelee")),
+        66 => return Some(format!("{P}CommandsBar\\_IsAggressive")),
+        67 => return Some(format!("{P}CommandsBar\\_LabelsON")),
+        68 => return Some(format!("{P}CommandsBar\\x")),
+        69..=73 => return Some(format!("{P}CommandsBar\\Command{}\\_CmdType", idx - 69)),
+        75 => return Some(format!("{P}SettingsMenu\\_Menu")),
+        76 => return Some(format!("{P}SettingsMenu\\_Selected")),
+        77 => return Some(format!("{P}SettingsMenu\\_HasHome")),
+        78 => return Some(format!("{P}SettingsMenu\\SettingsMain\\Setting0\\_Value")),
+        79 => return Some(format!("{P}SettingsMenu\\SettingsMain\\Setting1\\_Value")),
+        80 => return Some(format!("{P}SettingsMenu\\SettingsMain\\Setting2\\_Value")),
+        84 => "STRBar",
+        85 => "PERBar",
+        86 => "ENDBar",
+        87 => "CHABar",
+        88 => "INTBar",
+        89 => "AGIBar",
+        90 => "LUCBar",
+        91 => "BarterBar",
+        92 => "EnergyBar",
+        93 => "ExplosivesBar",
+        94 => "GunsBar",
+        95 => "LockpickBar",
+        96 => "MedicineBar",
+        97 => "MeleeBar",
+        98 => "RepairBar",
+        99 => "ScienceBar",
+        100 => "SneakBar",
+        101 => "SpeechBar",
+        102 => "SurvivalBar",
+        103 => "UnarmedBar",
+        104 => "HeadLimb",
+        105 => "TorsoLimb",
+        106 => "LHandLimb",
+        107 => "RHandLimb",
+        108 => "LLegLimb",
+        109 => "RLegLimb",
+        111 => return Some(format!("{P}Crosshair\\_Targeting")),
+        114 => return Some("HUDMainMenu\\SneakMeter\\y".into()),
+        115 => {
+            return Some(
+                if g.ui_tree.get_float("HUDMainMenu\\QuestWrap\\QuestReminder\\x").is_some() {
+                    "HUDMainMenu\\QuestWrap\\QuestReminder\\x"
+                } else {
+                    "HUDMainMenu\\QuestReminder\\x"
+                }
+                .into(),
+            );
+        }
+        116 => {
+            return Some(
+                if g.ui_tree.get_float("HUDMainMenu\\XPWrap\\x").is_some() {
+                    "HUDMainMenu\\XPWrap\\x"
+                } else {
+                    "HUDMainMenu\\XPMeter\\x"
+                }
+                .into(),
+            );
+        }
+        117 => {
+            return Some(
+                if g.ui_tree.get_float("HUDMainMenu\\InfoWrap\\Info\\y").is_some() {
+                    "HUDMainMenu\\InfoWrap\\Info\\y"
+                } else {
+                    "HUDMainMenu\\Info\\y"
+                }
+                .into(),
+            );
+        }
+        118 => {
+            return Some(
+                if g.ui_tree.get_float("HUDMainMenu\\EH_Wrap\\EnemyHealth\\y").is_some() {
+                    "HUDMainMenu\\EH_Wrap\\EnemyHealth\\y"
+                } else {
+                    "HUDMainMenu\\EnemyHealth\\y"
+                }
+                .into(),
+            );
+        }
+        _ => return None,
+    };
+    Some(format!("{P}SettingsMenu\\SettingsStats\\{s}\\_Value"))
+}
+
+/// Map a `CCCSetString` index to its `HUDMainMenu\\JIPCCCHUDDisplay` string trait path.
+fn string_trait_path(idx: i64) -> Option<String> {
+    const P: &str = "HUDMainMenu\\JIPCCCHUDDisplay\\";
+    match idx {
+        40..=49 => Some(format!("{P}AvatarsBar\\AvatarBox{}\\CompAvatar\\filename", idx - 40)),
+        50..=59 => Some(format!("{P}AvatarsBar\\AvatarBox{}\\CompName\\string", idx - 50)),
+        74 => Some(format!("{P}CommandsBar\\CommandLabel\\string")),
+        81 => Some(format!("{P}SettingsMenu\\SettingsMain\\Remove\\string")),
+        82 => Some(format!("{P}SettingsMenu\\SettingsStats\\CompLevel\\string")),
+        83 => Some(format!("{P}SettingsMenu\\SettingsStats\\CompDTREnc\\string")),
+        110 => Some(format!("{P}SettingsMenu\\SettingsStats\\CompLocation\\LocText\\string")),
+        112 => Some(format!("{P}Crosshair\\string")),
+        113 => Some(format!("{P}Help\\HelpText\\string")),
+        _ => None,
+    }
+}
+
+fn actor_display_name(g: &Game<'_>, actor: FormId) -> String {
+    let base = crate::functions::base_of(g, actor).unwrap_or(actor);
+    g.data.full_names.get(&base).cloned().or_else(|| g.data.edid_of.get(&base).cloned()).unwrap_or_default()
+}
+
+fn avatar_path_for(g: &Game<'_>, name: &str) -> String {
+    let key = name.trim().to_ascii_lowercase();
+    if let Some(stem) = g.other.ccc.avatars.get(&key) {
+        format!("jazzisparis\\ccc\\avatars\\{stem}.dds")
+    } else {
+        DEFAULT_AVATAR.to_string()
+    }
+}
+
+fn update_avatar_dynamic(g: &mut Game<'_>, actor: FormId, slot: i64) {
+    if !(0..=9).contains(&slot) {
+        return;
+    }
+    let prefix = format!("HUDMainMenu\\JIPCCCHUDDisplay\\AvatarsBar\\AvatarBox{slot}\\");
+    let health_fill = if g.is_dead(actor) || !g.world.is_enabled(actor).unwrap_or(true) {
+        -1.0
+    } else {
+        let cur = crate::functions::actor::actor_value(g, actor, crate::actor_values::HEALTH).unwrap_or(0.0);
+        let max = g.base_actor_value(actor, crate::actor_values::HEALTH).unwrap_or(0.0);
+        if cur <= 0.0 || max <= 0.0 {
+            -1.0
+        } else {
+            (cur / max).clamp(0.0, 1.0) * 64.0
+        }
+    };
+    let far = match (g.cell_of(FormId::PLAYER_REF), g.cell_of(actor)) {
+        (Some(pc_cell), Some(ac_cell)) if pc_cell != ac_cell => {
+            match (g.ref_pos_rot(FormId::PLAYER_REF), g.ref_pos_rot(actor)) {
+                (Some((a, _)), Some((b, _))) => {
+                    let dx = b[0] - a[0];
+                    let dy = b[1] - a[1];
+                    let dz = b[2] - a[2];
+                    if dx * dx + dy * dy + dz * dz > 4096.0 * 4096.0 { 1.0 } else { 0.0 }
+                }
+                _ => 1.0,
+            }
+        }
+        (Some(_), None) => 1.0,
+        _ => 0.0,
+    };
+    let action = compute_companion_action(g, actor);
+    g.ui_tree.set_float(&format!("{prefix}_HealthFill"), health_fill);
+    g.ui_tree.set_float(&format!("{prefix}_Distance"), far);
+    g.ui_tree.set_float(&format!("{prefix}_Action"), action);
+}
+
+fn compute_companion_action(g: &Game<'_>, actor: FormId) -> f64 {
+    if let Some(task_fac) = g.data.edids.get("jipccccurrenttask").copied() {
+        let rank = crate::functions::actor::faction_rank(g, actor, task_fac);
+        if (7..=13).contains(&rank) {
+            return f64::from(rank);
+        }
+    }
+    if g.awareness.state(actor).in_combat() {
+        return 5.0;
+    }
+    if let Some(&state) = g.other.ccc.follow_states.get(&actor) {
+        return if state == 0 { 2.0 } else { 1.0 };
+    }
+    if let Some(follow_fac) = g.data.edids.get("jipcccfollowstate").copied() {
+        let rank = crate::functions::actor::faction_rank(g, actor, follow_fac);
+        if rank == 0 {
+            return 2.0;
+        }
+    }
+    1.0
+}
+
+fn update_avatar_identity(g: &mut Game<'_>, subject: Option<FormId>, slot: i64) {
+    if !(0..=9).contains(&slot) {
+        return;
+    }
+    let prefix = format!("HUDMainMenu\\JIPCCCHUDDisplay\\AvatarsBar\\AvatarBox{slot}\\");
+    match subject {
+        Some(actor) => {
+            let name = actor_display_name(g, actor);
+            let avatar = avatar_path_for(g, &name);
+            g.ui_tree.set_string(&format!("{prefix}CompAvatar\\filename"), &avatar);
+            g.ui_tree.set_string(&format!("{prefix}CompName\\string"), &name);
+        }
+        None => {
+            g.ui_tree.set_string(&format!("{prefix}CompAvatar\\filename"), DEFAULT_AVATAR);
+            g.ui_tree.set_string(&format!("{prefix}CompName\\string"), "");
+        }
+    }
+}
+
+fn load_avatars_ini(g: &mut Game<'_>) {
+    if let Some(text) = g.mod_files.read_text("config\\ccc_avatars.ini") {
+        g.other.ccc.avatars = parse_avatars_ini(&text);
+    }
+}
+
+fn get_respawn(g: &Game<'_>, subject: Option<FormId>, args: &[XVal]) -> bool {
+    let target = form(args, 0).or(subject);
+    let Some(t) = target else { return false };
+    let base = crate::functions::base_of(g, t).unwrap_or(t);
+    match g.data.sig(base).as_ref() {
+        Some(b"CONT") => g.world.container_respawns(base),
+        _ if base != t => g.respawns(t),
+        Some(b"NPC_") | Some(b"CREA") => {
+            let src = g.data.base_template_source(base, |d| d.template_base);
+            g.data.actors.get(&src).is_some_and(|a| g.acbs_flag(src, a, crate::actor_values::acbs::RESPAWN, |d| d.respawn))
+        }
+        _ => false,
+    }
+}
+
+/// Dispatch JIP CC&C (`CCC*`) HUD/order functions, `GetRespawn`, and `ClearModNVSEVars`.
+pub(crate) fn call(g: &mut Game<'_>, name: &str, subject: Option<FormId>, args: &[XVal]) -> Option<Result<XVal, String>> {
+    let zero = XVal::Num(0.0);
+    let v = match name {
+        "ccconload" => {
+            load_avatars_ini(g);
+            zero
+        }
+        "cccsetfloat" => {
+            if let (Some(idx), Some(val)) = (num(args, 0), num(args, 1)) {
+                if let Some(path) = float_trait_path(g, idx as i64) {
+                    g.ui_tree.set_float(&path, val);
+                }
+            }
+            zero
+        }
+        "cccsetstring" => {
+            if let (Some(idx), Some(s)) = (num(args, 0), text(args, 1)) {
+                if let Some(path) = string_trait_path(idx as i64) {
+                    g.ui_tree.set_string(&path, s);
+                }
+            }
+            zero
+        }
+        "cccsettrait" => {
+            if let Some(idx) = num(args, 0).map(|x| x as i64) {
+                let slot = num(args, 1).unwrap_or(0.0) as i64;
+                match idx {
+                    0 => {
+                        if let Some(actor) = subject {
+                            update_avatar_dynamic(g, actor, slot);
+                        }
+                    }
+                    40 => update_avatar_identity(g, subject, slot),
+                    69 => {
+                        if (0..=4).contains(&slot) {
+                            let cmd_type = num(args, 2).unwrap_or(0.0);
+                            let path = format!("HUDMainMenu\\JIPCCCHUDDisplay\\CommandsBar\\Command{slot}\\_CmdType");
+                            g.ui_tree.set_float(&path, cmd_type);
+                        }
+                    }
+                    _ => {
+                        if let Some(val) = num(args, 1) {
+                            if let Some(path) = float_trait_path(g, idx) {
+                                g.ui_tree.set_float(&path, val);
+                            }
+                        }
+                    }
+                }
+            }
+            zero
+        }
+        "cccsetfollowstate" => {
+            if let Some(actor) = subject {
+                match num(args, 0) {
+                    Some(state) => {
+                        g.other.ccc.follow_states.insert(actor, state as i32);
+                    }
+                    None => {
+                        g.other.ccc.follow_states.remove(&actor);
+                    }
+                }
+            }
+            zero
+        }
+        "cccsavedform" => XVal::Ref(0),
+        "cccsetequipped" | "cccsetnccs" | "cccsms" | "cccsayto" | "cccrunresultscripts" | "cccloadnccs" => zero,
+        "getrespawn" => XVal::Num(if get_respawn(g, subject, args) { 1.0 } else { 0.0 }),
+        // `ClearModNVSEVars` clears leaked NVSE `array_var`/`string_var` allocations — NOT
+        // JIP `AuxVar`s/`RefMap`s (which `ClearJIPSavedData` handles separately). NVForever's
+        // `ExtStore::sweep` already reclaims unreachable arrays automatically, so this is a
+        // documented no-op returning 0.0 [design].
+        "clearmodnvsevars" => zero,
+        _ => return None,
+    };
+    Some(Ok(v))
+}

@@ -1,0 +1,284 @@
+//! Clean-room tests for JIP LN Companions Command & Control (`CCC*`) HUD bridge,
+//! `GetRespawn`, and `ClearModNVSEVars`.
+
+use crate::common::*;
+use fnv_esm::{LoadOrder, Plugin, Schema};
+use fnv_game::game::{Game, GameConfig};
+use fnv_game::GameData;
+use fnv_script::vm::XVal;
+use fnv_script::FunctionTable;
+use fnv_sim::{FormId, FormStore, RefTable, SimConfig, World};
+use fnv_ui::MemSource;
+use serde_json::Value as Json;
+
+const COMP_BASE: u32 = 0x810;
+const RESPAWN_NPC_BASE: u32 = 0x811;
+const CONT_PLAIN_BASE: u32 = 0x812;
+const CONT_RESPAWN_BASE: u32 = 0x813;
+const CELL: u32 = 0x200;
+const COMP_REF: u32 = 0x300;
+const RESPAWN_NPC_REF: u32 = 0x301;
+const CONT_PLAIN_REF: u32 = 0x302;
+const CONT_RESPAWN_REF: u32 = 0x303;
+const FAC_TASK: u32 = 0x820;
+const FAC_FOLLOW: u32 = 0x821;
+
+fn acbs(flags: u32, health: u16) -> Vec<u8> {
+    let mut b = vec![0u8; 24];
+    b[0..4].copy_from_slice(&flags.to_le_bytes());
+    b[4..6].copy_from_slice(&health.to_le_bytes());
+    b
+}
+
+fn placed(sig: &[u8; 4], fid: u32, edid: &str, base: u32) -> Vec<u8> {
+    record(sig, 0, fid, &[sub(b"EDID", z(edid)), sub(b"NAME", base.to_le_bytes().to_vec()), sub(b"DATA", vec![0; 24])])
+}
+
+fn plugin_bytes() -> Vec<u8> {
+    let facs = [
+        record(b"FACT", 0, FAC_TASK, &[sub(b"EDID", z("JIPCCCCurrentTask"))]),
+        record(b"FACT", 0, FAC_FOLLOW, &[sub(b"EDID", z("JIPCCCFollowState"))]),
+    ]
+    .concat();
+    let npcs = [
+        record(b"NPC_", 0, 0x7, &[sub(b"EDID", z("Player")), sub(b"ACBS", acbs(0, 100))]),
+        record(b"NPC_", 0, COMP_BASE, &[sub(b"EDID", z("CompBase")), sub(b"FULL", z("Boone")), sub(b"ACBS", acbs(0, 200))]),
+        // ACBS bit 3 (0x08) is Respawn in FNV [documented: xEdit NPC_ ACBS].
+        record(b"NPC_", 0, RESPAWN_NPC_BASE, &[sub(b"EDID", z("RespawnNpcBase")), sub(b"FULL", z("Raider")), sub(b"ACBS", acbs(1 << 3, 80))]),
+    ]
+    .concat();
+    let conts = [
+        record(b"CONT", 0, CONT_PLAIN_BASE, &[sub(b"EDID", z("PlainBox")), sub(b"DATA", vec![0, 0, 0, 0, 0])]),
+        // CONT DATA flags bit 1 (0x02) is Respawns [documented: xEdit CONT DATA].
+        record(b"CONT", 0, CONT_RESPAWN_BASE, &[sub(b"EDID", z("RespawnBox")), sub(b"DATA", vec![2, 0, 0, 0, 0])]),
+    ]
+    .concat();
+    let cell = record(b"CELL", 0, CELL, &[sub(b"EDID", z("TestCell")), sub(b"DATA", vec![1])]);
+    let refs = [
+        placed(b"ACHR", COMP_REF, "CompRef", COMP_BASE),
+        placed(b"ACHR", RESPAWN_NPC_REF, "RespawnNpcRef", RESPAWN_NPC_BASE),
+        placed(b"REFR", CONT_PLAIN_REF, "PlainBoxRef", CONT_PLAIN_BASE),
+        placed(b"REFR", CONT_RESPAWN_REF, "RespawnBoxRef", CONT_RESPAWN_BASE),
+    ]
+    .concat();
+    let children = group(CELL.to_le_bytes(), 6, &group(CELL.to_le_bytes(), 9, &refs));
+    [
+        tes4(),
+        top(b"FACT", &facs),
+        top(b"NPC_", &npcs),
+        top(b"CONT", &conts),
+        top(b"CELL", &group(0i32.to_le_bytes(), 2, &group(0i32.to_le_bytes(), 3, &[cell, children].concat()))),
+    ]
+    .concat()
+}
+
+const HUD_XML: &str = r#"<menu name="HUDMainMenu">
+  <rect name="SneakMeter"><y>100</y></rect>
+  <rect name="QuestReminder"><x>20</x></rect>
+  <rect name="XPMeter"><x>300</x></rect>
+  <rect name="Info"><y>200</y></rect>
+  <rect name="EnemyHealth"><y>240</y></rect>
+  <rect name="JIPCCCHUDDisplay">
+    <_AltStyle>0</_AltStyle>
+    <_SelectMode>0</_SelectMode>
+    <_Adjust>0</_Adjust>
+    <rect name="AvatarsBar">
+      <_TotalAvatars>0</_TotalAvatars>
+      <_NumHired>0</_NumHired>
+      <_Layout>0</_Layout>
+      <_Size>100</_Size>
+      <_Anchor>0</_Anchor>
+      <_Selected>0</_Selected>
+      <visible>0</visible>
+      <rect name="AvatarBox0">
+        <_HealthFill>0</_HealthFill>
+        <_Distance>0</_Distance>
+        <_Action>0</_Action>
+        <image name="CompAvatar"><filename></filename></image>
+        <text name="CompName"><string></string></text>
+      </rect>
+    </rect>
+    <rect name="CommandsBar">
+      <_Size>100</_Size>
+      <_Selected>0</_Selected>
+      <_Anchor>0</_Anchor>
+      <_IsWaiting>0</_IsWaiting>
+      <_IsFollowingLong>0</_IsFollowingLong>
+      <_IsUsingMelee>0</_IsUsingMelee>
+      <_IsAggressive>0</_IsAggressive>
+      <_LabelsON>1</_LabelsON>
+      <x>380</x>
+      <rect name="Command0"><_CmdType>0</_CmdType></rect>
+      <text name="CommandLabel"><string></string></text>
+    </rect>
+    <rect name="SettingsMenu">
+      <_Menu>0</_Menu>
+      <_Selected>0</_Selected>
+      <_HasHome>0</_HasHome>
+      <rect name="SettingsMain">
+        <rect name="Setting0"><_Value>0</_Value></rect>
+        <rect name="Setting1"><_Value>0</_Value></rect>
+        <rect name="Setting2"><_Value>0</_Value></rect>
+        <text name="Remove"><string></string></text>
+      </rect>
+      <rect name="SettingsStats">
+        <text name="CompLevel"><string></string></text>
+        <text name="CompDTREnc"><string></string></text>
+        <image name="STRBar"><_Value>0</_Value></image>
+        <rect name="HeadLimb"><_Value>0</_Value></rect>
+        <image name="CompLocation"><text name="LocText"><string></string></text></image>
+      </rect>
+    </rect>
+    <text name="Crosshair"><_Targeting>0</_Targeting><string></string></text>
+    <rect name="Help"><text name="HelpText"><string></string></text></rect>
+  </rect>
+</menu>"#;
+
+struct Fixture {
+    data: GameData,
+    forms: FormStore,
+    refs: RefTable,
+}
+
+fn fixture() -> Fixture {
+    let plugins = vec![Plugin::parse(&plugin_bytes(), "CccTest.esm".into()).unwrap()];
+    let lo = LoadOrder::new(&plugins).unwrap();
+    let schema = Schema::load_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/fnv")).unwrap();
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/script/functions.json");
+    let j: Json = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+    let table = FunctionTable::load(&p).unwrap();
+    let forms = FormStore::build(&lo, &schema);
+    let refs = RefTable::build(&lo, &schema);
+    let data = GameData::build(&lo, &schema, table, &j, &refs);
+    Fixture { data, forms, refs }
+}
+
+fn game(f: &Fixture) -> Game<'_> {
+    let world = World::new(&f.forms, &f.refs, SimConfig::default());
+    let mut g = Game::new(&f.data, world, GameConfig::default());
+    g.player_entered(Some(FormId(CELL)));
+    let src = MemSource::default().with("menus\\main\\hud_main_menu.xml", HUD_XML);
+    g.ui_tree.load_menu(&src, "menus\\main\\hud_main_menu.xml").unwrap();
+    g.ui_tree.update();
+    g
+}
+
+fn query(g: &mut Game<'_>, body: &str) -> XVal {
+    g.run_query(&format!("Begin Function {{ }}\n{body}\nEnd\n"), Default::default()).unwrap_or_else(|e| panic!("{body}: {e}"))
+}
+
+fn num(g: &mut Game<'_>, expr: &str) -> f64 {
+    match query(g, &format!("SetFunctionValue ({expr})")) {
+        XVal::Num(x) => x,
+        v => panic!("{expr}: {v:?}"),
+    }
+}
+
+#[test]
+fn get_respawn_reads_actor_and_container_flags_and_live_overrides() {
+    let f = fixture();
+    let mut g = game(&f);
+
+    assert_eq!(num(&mut g, "CompRef.GetRespawn"), 0.0);
+    assert_eq!(num(&mut g, "RespawnNpcRef.GetRespawn"), 1.0);
+    assert_eq!(num(&mut g, "GetRespawn CompBase"), 0.0);
+    assert_eq!(num(&mut g, "GetRespawn RespawnNpcBase"), 1.0);
+    assert_eq!(num(&mut g, "PlainBoxRef.GetRespawn"), 0.0);
+    assert_eq!(num(&mut g, "RespawnBoxRef.GetRespawn"), 1.0);
+
+    // Respects SetContainerRespawns runtime override.
+    query(&mut g, "PlainBoxRef.SetContainerRespawns 1");
+    assert_eq!(num(&mut g, "PlainBoxRef.GetRespawn"), 1.0);
+
+    // Respects SetActorBaseFlagsLow runtime override (ACBS bit 3 = Respawn) on both base and placed ref.
+    query(&mut g, "SetActorBaseFlagsLow 8 CompBase");
+    assert_eq!(num(&mut g, "GetRespawn CompBase"), 1.0);
+    assert_eq!(num(&mut g, "CompRef.GetRespawn"), 1.0);
+    query(&mut g, "SetActorBaseFlagsLow 0 CompBase");
+    assert_eq!(num(&mut g, "GetRespawn CompBase"), 0.0);
+    assert_eq!(num(&mut g, "CompRef.GetRespawn"), 0.0);
+
+    query(&mut g, "SetActorBaseFlagsLow 0 RespawnNpcBase");
+    assert_eq!(num(&mut g, "GetRespawn RespawnNpcBase"), 0.0);
+    assert_eq!(num(&mut g, "RespawnNpcRef.GetRespawn"), 0.0);
+}
+
+#[test]
+fn clear_mod_nvse_vars_is_noop_preserving_jip_stores_and_kept_arrays() {
+    let f = fixture();
+    let mut g = game(&f);
+
+    // Seed calling-mod private (`\u{1}` + plugin), other-mod private (`\u{1}other.esp`),
+    // and public (`_pubKey` / `_pubMap`) JIP AuxVar/RefMap entries; run_query executes
+    // with empty plugin "".
+    g.ext.jip.aux.entry(COMP_REF).or_default().insert("privkey\u{1}".into(), vec![XVal::Num(42.0)]);
+    g.ext.jip.aux.entry(COMP_REF).or_default().insert("otherkey\u{1}other.esp".into(), vec![XVal::Num(55.0)]);
+    g.ext.jip.aux.entry(COMP_REF).or_default().insert("_pubkey".into(), vec![XVal::Num(99.0)]);
+    g.ext.jip.refmaps.entry("homemarkers\u{1}".into()).or_default().push((COMP_REF, XVal::Num(7.0)));
+    g.ext.jip.refmaps.entry("othermap\u{1}other.esp".into()).or_default().push((COMP_REF, XVal::Num(6.0)));
+    g.ext.jip.refmaps.entry("_pubmap".into()).or_default().push((COMP_REF, XVal::Num(8.0)));
+
+    let kept_sum = query(
+        &mut g,
+        "array_var inner\narray_var keep\nlet inner := ar_List 10, 20\nlet keep := ar_List inner\nClearModNVSEVars keep\nSetFunctionValue (inner[0] + inner[1])",
+    );
+    assert_eq!(kept_sum, XVal::Num(30.0), "arrays in keep remain intact after ClearModNVSEVars");
+
+    assert_eq!(
+        g.ext.jip.aux.get(&COMP_REF).and_then(|m| m.get("privkey\u{1}")),
+        Some(&vec![XVal::Num(42.0)]),
+        "calling-mod private AuxVar preserved"
+    );
+    assert_eq!(
+        g.ext.jip.aux.get(&COMP_REF).and_then(|m| m.get("otherkey\u{1}other.esp")),
+        Some(&vec![XVal::Num(55.0)]),
+        "other-mod private AuxVar preserved"
+    );
+    assert_eq!(num(&mut g, "CompRef.AuxVarGetFlt \"_pubKey\""), 99.0, "public AuxVar preserved");
+    assert_eq!(
+        g.ext.jip.refmaps.get("homemarkers\u{1}"),
+        Some(&vec![(COMP_REF, XVal::Num(7.0))]),
+        "calling-mod private RefMap (e.g. homeMarkers) preserved"
+    );
+    assert!(g.ext.jip.refmaps.contains_key("othermap\u{1}other.esp"), "other-mod private RefMap preserved");
+    assert_eq!(num(&mut g, "CompRef.RefMapGetFlt \"_pubMap\""), 8.0, "public RefMap preserved");
+}
+
+#[test]
+fn ccc_hud_bridge_drives_avatar_bar_commands_settings_and_crosshair_tiles() {
+    let f = fixture();
+    let mut g = game(&f);
+
+    // Seed config/ccc_avatars.ini and run CCCOnLoad.
+    assert!(g.mod_files.write_bytes("config\\ccc_avatars.ini", b"; avatars\nBoone=boone\n"));
+    query(&mut g, "CCCOnLoad");
+
+    // Configure bar layout and visibility -> AvatarsBar\visible becomes 1.
+    query(&mut g, "CCCSetFloat 1 1\nCCCSetFloat 3 1\nCCCSetFloat 4 1\nCCCSetFloat 9 1");
+    assert_eq!(g.ui_tree.get_float("HUDMainMenu\\JIPCCCHUDDisplay\\_SelectMode"), Some(1.0));
+    assert_eq!(g.ui_tree.get_float("HUDMainMenu\\JIPCCCHUDDisplay\\AvatarsBar\\_TotalAvatars"), Some(1.0));
+    assert_eq!(g.ui_tree.get_float("HUDMainMenu\\JIPCCCHUDDisplay\\AvatarsBar\\_NumHired"), Some(1.0));
+    assert_eq!(g.ui_tree.get_float("HUDMainMenu\\JIPCCCHUDDisplay\\AvatarsBar\\visible"), Some(1.0));
+
+    // Companion identity (CCCSetTrait 40 slot) and dynamic health/action (CCCSetTrait 0 slot).
+    query(&mut g, "CompRef.CCCSetTrait 40 0\nCompRef.CCCSetFollowState 0\nCompRef.CCCSetTrait 0 0");
+    assert_eq!(g.ui_tree.get_string("HUDMainMenu\\JIPCCCHUDDisplay\\AvatarsBar\\AvatarBox0\\CompName\\string").as_deref(), Some("Boone"));
+    assert_eq!(
+        g.ui_tree.get_string("HUDMainMenu\\JIPCCCHUDDisplay\\AvatarsBar\\AvatarBox0\\CompAvatar\\filename").as_deref(),
+        Some("jazzisparis\\ccc\\avatars\\boone.dds")
+    );
+    assert_eq!(g.ui_tree.get_float("HUDMainMenu\\JIPCCCHUDDisplay\\AvatarsBar\\AvatarBox0\\_HealthFill"), Some(64.0));
+    assert_eq!(g.ui_tree.get_float("HUDMainMenu\\JIPCCCHUDDisplay\\AvatarsBar\\AvatarBox0\\_Action"), Some(2.0));
+
+    // CommandsBar slot, formatted Crosshair string, and SettingsStats values.
+    query(&mut g, "CCCSetTrait 69 0 7\nCCCSetString 74 \"Attack Target\"\nCCCSetFloat 111 4\nCCCSetString 112 \"Attack %n (%g ft.)\" CompRef 15");
+    query(&mut g, "CCCSetFloat 84 8\nCCCSetFloat 104 95\nCCCSetString 82 \"%g\" 12\nCCCSetFloat 114 150");
+    assert_eq!(g.ui_tree.get_float("HUDMainMenu\\JIPCCCHUDDisplay\\CommandsBar\\Command0\\_CmdType"), Some(7.0));
+    assert_eq!(g.ui_tree.get_string("HUDMainMenu\\JIPCCCHUDDisplay\\CommandsBar\\CommandLabel\\string").as_deref(), Some("Attack Target"));
+    assert_eq!(g.ui_tree.get_float("HUDMainMenu\\JIPCCCHUDDisplay\\Crosshair\\_Targeting"), Some(4.0));
+    assert_eq!(g.ui_tree.get_string("HUDMainMenu\\JIPCCCHUDDisplay\\Crosshair\\string").as_deref(), Some("Attack Boone (15 ft.)"));
+    assert_eq!(g.ui_tree.get_float("HUDMainMenu\\JIPCCCHUDDisplay\\SettingsMenu\\SettingsStats\\STRBar\\_Value"), Some(8.0));
+    assert_eq!(g.ui_tree.get_float("HUDMainMenu\\JIPCCCHUDDisplay\\SettingsMenu\\SettingsStats\\HeadLimb\\_Value"), Some(95.0));
+    assert_eq!(g.ui_tree.get_string("HUDMainMenu\\JIPCCCHUDDisplay\\SettingsMenu\\SettingsStats\\CompLevel\\string").as_deref(), Some("12"));
+    assert_eq!(g.ui_tree.get_float("HUDMainMenu\\SneakMeter\\y"), Some(150.0));
+}
