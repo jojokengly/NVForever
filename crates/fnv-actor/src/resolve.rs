@@ -34,6 +34,10 @@ pub mod slot {
     /// Biped slot 7 [documented: xEdit wbDefinitionsFNV.pas BMDT biped flags].
     pub const BACKPACK: u32 = 1 << 7;
     pub const HAT: u32 = 1 << 10;
+    /// Biped slots 17–19 (`BodyAddOn1`–`BodyAddOn3`) [documented: xEdit wbDefinitionsFNV.pas BMDT biped flags].
+    pub const BODY_ADDON_1: u32 = 1 << 17;
+    pub const BODY_ADDON_2: u32 = 1 << 18;
+    pub const BODY_ADDON_3: u32 = 1 << 19;
 }
 
 /// Template chains and nested leveled NPCs deeper than this are reported as cycles.
