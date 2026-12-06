@@ -271,6 +271,8 @@ pub struct SaveBody<G> {
     pub runtime_forms_v1: Option<RuntimeFormsSection>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_codemod_world_v1")]
     pub codemod_world_v1: Option<CodemodWorldSection>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_codemod_vehicles_v1")]
+    pub codemod_vehicles_v1: Option<CodemodVehiclesSection>,
 }
 
 impl<G> SaveBody<G> {
@@ -282,6 +284,7 @@ impl<G> SaveBody<G> {
             codemods: BTreeMap::new(),
             runtime_forms_v1: None,
             codemod_world_v1: None,
+            codemod_vehicles_v1: None,
         }
     }
 }
@@ -678,6 +681,85 @@ where
             || e.tick_accum < 0.0
         {
             return Err(serde::de::Error::custom("codemod_world_v1 invalid active effect"));
+        }
+    }
+    Ok(Some(section))
+}
+
+pub const MAX_CODEMOD_SAVED_VEHICLES: usize = 128;
+pub const MAX_CODEMOD_TRUNK_ITEMS: usize = 256;
+
+fn de_saved_vehicles<'de, D>(d: D) -> Result<Vec<SavedCodemodVehicle>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    de_bounded_vec(d, MAX_CODEMOD_SAVED_VEHICLES, "vehicles")
+}
+
+fn de_trunk_items<'de, D>(d: D) -> Result<Vec<SavedVehicleTrunkItem>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    de_bounded_vec(d, MAX_CODEMOD_TRUNK_ITEMS, "trunk_items")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedVehicleTrunkItem {
+    pub item: u32,
+    pub count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SavedCodemodVehicle {
+    #[serde(deserialize_with = "de_mod_id")]
+    pub mod_id: String,
+    #[serde(deserialize_with = "de_key")]
+    pub vehicle_key: String,
+    pub pos: [f32; 3],
+    pub rot: [f32; 4],
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "de_trunk_items")]
+    pub trunk_items: Vec<SavedVehicleTrunkItem>,
+}
+
+/// Versioned `codemod_vehicles_v1` section in `.nvfsave` for Phase 2D vehicle
+/// poses and persistent Highwayman trunk contents. Entries for uninstalled mods
+/// remain as inert tombstones without affecting gameplay.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct CodemodVehiclesSection {
+    pub version: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "de_saved_vehicles")]
+    pub vehicles: Vec<SavedCodemodVehicle>,
+}
+
+impl CodemodVehiclesSection {
+    pub const CURRENT_VERSION: u32 = 1;
+
+    pub fn is_empty(&self) -> bool {
+        self.vehicles.is_empty()
+    }
+}
+
+fn deserialize_codemod_vehicles_v1<'de, D>(deserializer: D) -> Result<Option<CodemodVehiclesSection>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let Some(section) = Option::<CodemodVehiclesSection>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    if section.version != CodemodVehiclesSection::CURRENT_VERSION {
+        return Err(serde::de::Error::custom(format!(
+            "unsupported codemod_vehicles_v1 version {}",
+            section.version
+        )));
+    }
+    for v in &section.vehicles {
+        if !v.pos.iter().all(|x| x.is_finite()) || !v.rot.iter().all(|x| x.is_finite()) {
+            return Err(serde::de::Error::custom("codemod_vehicles_v1 non-finite vehicle pose"));
+        }
+        for item in &v.trunk_items {
+            if item.item == 0 || item.count == 0 {
+                return Err(serde::de::Error::custom("codemod_vehicles_v1 zero trunk item or count"));
+            }
         }
     }
     Ok(Some(section))
@@ -1815,6 +1897,35 @@ mod tests {
             }]
         });
         assert!(serde_json::from_value::<CodemodWorldSection>(bad_ctrl).is_err());
+    }
+
+    #[test]
+    fn codemod_vehicles_v1_streaming_deserializer_enforces_all_bounds() {
+        let mut too_many = Vec::new();
+        for i in 0..=MAX_CODEMOD_SAVED_VEHICLES {
+            too_many.push(serde_json::json!({
+                "mod_id": "m",
+                "vehicle_key": format!("v{i}"),
+                "pos": [0.0, 0.0, 0.0],
+                "rot": [0.0, 0.0, 0.0, 1.0],
+            }));
+        }
+        let over_cap = serde_json::json!({ "version": 1, "vehicles": too_many });
+        assert!(serde_json::from_value::<CodemodVehiclesSection>(over_cap).is_err());
+
+        let ok = serde_json::json!({
+            "version": 1,
+            "vehicles": [{
+                "mod_id": "wasteland-buggy",
+                "vehicle_key": "buggy",
+                "pos": [1.0, 2.0, 3.0],
+                "rot": [0.0, 0.0, 0.0, 1.0],
+                "trunk_items": [{ "item": 15, "count": 42 }]
+            }]
+        });
+        let parsed: CodemodVehiclesSection = serde_json::from_value(ok).expect("valid vehicles section");
+        assert_eq!(parsed.vehicles.len(), 1);
+        assert_eq!(parsed.vehicles[0].trunk_items[0].count, 42);
     }
 }
 
