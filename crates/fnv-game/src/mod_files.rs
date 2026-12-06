@@ -409,6 +409,8 @@ fn list_files(rel: &str, deep: bool) -> Vec<String> {
 /// The host's loose files under `rel` ([`Roots::list`]), relative to it, lower case.
 fn host_listing(r: &Roots, rel: &str) -> Vec<String> {
     let Some(list) = &r.list else { return Vec::new() };
+    // [design] A trailing separator names the same folder: the cut stops right after the
+    // folder, so each name keeps its first character (scripts list "meshes\...\").
     let normalized = norm(rel);
     let folder = normalized.trim_end_matches('\\');
     let prefix = if folder.is_empty() { String::new() } else { format!("{folder}\\") };
@@ -2179,6 +2181,22 @@ mod hosted_roots_tests {
             assert_eq!(host_listing(&roots, input), ["waterclean.kf", "nested\\drink.kf"]);
         }
         assert_eq!(host_listing(&roots, ""), ["meshes\\b42inject\\waterclean.kf", "meshes\\b42inject\\nested\\drink.kf"]);
+    }
+
+    #[test]
+    fn a_host_listing_gives_the_same_names_with_or_without_a_trailing_separator() {
+        // [design] A folder written with a trailing separator lists the same, whole names.
+        let r = Roots {
+            list: Some(Arc::new(|pre: &str| {
+                assert_eq!(pre, "meshes");
+                vec!["meshes\\a.kf".to_string(), "meshes\\sub\\x.nif".to_string()]
+            })),
+            ..Roots::default()
+        };
+        let plain = vec!["a.kf".to_string(), "sub\\x.nif".to_string()];
+        assert_eq!(host_listing(&r, "meshes"), plain);
+        assert_eq!(host_listing(&r, "meshes\\"), plain);
+        assert_eq!(host_listing(&r, "meshes/"), plain);
     }
 
     #[test]

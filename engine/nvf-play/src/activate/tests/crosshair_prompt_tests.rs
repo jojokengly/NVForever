@@ -251,13 +251,14 @@ const MUG: u32 = 0x902;
 fn item_prompt_scene() -> App {
     let mut app = scene(&[]);
     let sim = app.world().resource::<SimState>();
-    let mut forms = FormStore::default();
-    forms.bases = sim.forms.bases.clone();
-    forms.sigs = sim.forms.sigs.clone();
+    let mut forms = FormStore {
+        bases: sim.forms.bases.clone(),
+        sigs: sim.forms.sigs.clone(),
+        ..Default::default()
+    };
+    // `RefTable` has private fields (its base-form index): no struct update from here.
     let mut refs = RefTable::default();
-    for (&id, placed) in sim.refs.refs.iter() {
-        refs.refs.insert(id, placed.clone());
-    }
+    refs.refs = sim.refs.refs.clone();
     for (id, name, value) in [(COLA, "Nuka-Cola", 20), (MUG, "Coffee Mug", 1)] {
         let mut data = item(ItemKind::Misc);
         if let BaseData::Item(item) = &mut data {

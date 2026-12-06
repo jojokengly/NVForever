@@ -1258,8 +1258,11 @@ fn nif_fragment(
     @if(MESH_TERRAIN_BLEND && !PREPASS_PIPELINE) let terrain_view = mesh_terrain_view(in.instance_index);
     @if(MESH_TERRAIN_BLEND && !PREPASS_PIPELINE) let terrain_unlit = mesh_terrain_unlit_view(terrain_view);
     // [design] Reflections (NVF_PBR_REFLECT, below): the mesh's share of the reflection, 1
-    // unless full mesh terrain shading moves the material towards the landscape's.
+    // unless full mesh terrain shading moves the material towards the landscape's, and the
+    // mesh's own ORM occlusion captured before full terrain shading blends diffuse_occlusion
+    // toward the landscape's 1.0.
     @if(!PREPASS_PIPELINE && NVF_PBR_REFLECT) var reflect_share = 1.0;
+    @if(!PREPASS_PIPELINE && NVF_PBR_REFLECT && ENVIRONMENT_MAP) let reflect_occ = pbr_input.diffuse_occlusion.x;
     @if(MESH_TERRAIN_BLEND && !PREPASS_PIPELINE) {
         let terrain_view_dist = distance(view.world_position, in.world_position.xyz);
         // [design] Fade the sub-pixel contact band out before skipping the lookup.
@@ -1289,6 +1292,9 @@ fn nif_fragment(
                         pbr_input.material.clearcoat *= 1.0 - w;
                         pbr_input.material.anisotropy_strength *= 1.0 - w;
                         pbr_input.anisotropy_strength *= 1.0 - w;
+                        // Authored PBR meshes carry baked ORM occlusion in diffuse_occlusion while the
+                        // landscape has none (1.0), so fade mesh occlusion out across the blend.
+                        pbr_input.diffuse_occlusion = mix(pbr_input.diffuse_occlusion, vec3(1.0), w);
                         // The reflection fades with the mesh's share, so the dielectric sheen is gone
                         // at w = 1 as well as the metal.
                         @if(NVF_PBR_REFLECT) reflect_share = 1.0 - w;
@@ -1322,7 +1328,7 @@ fn nif_fragment(
     // pbr_input.diffuse_occlusion holds it alone, Bevy's screen-space occlusion being unused)
     // and the mesh's share under the mesh terrain blend.
     @if(!PREPASS_PIPELINE && NVF_PBR_REFLECT && ENVIRONMENT_MAP) {
-        let reflect_weight = select(0.0, reflect_share * pbr_input.diffuse_occlusion.x, surface.emissive_rule.w > 0.5 && nvf_view_has_cube());
+        let reflect_weight = select(0.0, reflect_share * reflect_occ, surface.emissive_rule.w > 0.5 && nvf_view_has_cube());
         pbr_input.specular_occlusion = pbr_input.specular_occlusion * reflect_weight;
     }
     // An eye: the socket hides most of the sky from its cornea (eye_sky_share); the lids and

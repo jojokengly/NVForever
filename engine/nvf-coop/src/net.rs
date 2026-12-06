@@ -82,16 +82,22 @@ pub const MAGIC: [u8; 4] = *b"NVCO";
 /// the players' actions for each other on the reliable stream (item kind
 /// [`crate::action::ACTION`], the social layer's duels and trades), which a 140 host refuses.
 /// 142: a player's state carries its flashlight's look ([`PlayerState::light`], while
-/// [`flag::LIGHT`] is set).
-/// 150 adds the explosion item (`repl::Blast`, item kind 0x13, both ways), on main.
-/// 151: [`more_flag::MELTDOWN`], a state bit that says the player holds Meltdown.
-/// 156: [`more_flag::IN_MENU`] (bit 32 in mega-playtest to avoid colliding with MELTDOWN=8 and LOADING=16).
+/// [`flag::LIGHT`] is set). 156: a player's state carries whether it is in a menu
+/// ([`more_flag::IN_MENU`]); an older host drops it as an unknown bit, so 155 and 156 refuse
+/// each other.
 /// 159 adds the host's extra-games choice to the reliable effects ([`crate::repl::Effect::Games`], tag 9).
 /// 161: [`more_flag::LOADING`] (a state sent behind a loading screen) and the senders of
 /// [`more_flag::COMBAT`] and [`more_flag::NO_TRAVEL`] now mean something to the receiver.
+/// 162: [`more_flag::MELTDOWN`], a state bit that says the player holds Meltdown.
+/// 150: the explosion item (`repl::Blast`, item kind 0x13, both ways).
 /// A game joins only a host of exactly its own version, so a build with the item and one
 /// without it never meet.
-pub const VERSION: u8 = 161;
+/// 164: the story page gains a death count ([`crate::progress::StoryEntry::Dead`], tag 3),
+/// which a 162 guest cannot read and would drop the whole page for, quest states included.
+/// 171: the companions' action game (`nvf_play::coop_companions`, game 61 on the action
+/// item): a guest's requests to the host and the host's party, offers and answers; a 164
+/// host refuses it as an action of no known game.
+pub const VERSION: u8 = 171;
 pub const MAX_GUESTS: usize = 5;
 pub const SEND_HZ: u32 = 20;
 /// A peer that sends nothing for this long is lost (shown frozen, still in its slot).
@@ -548,16 +554,16 @@ pub mod more_flag {
     /// Somewhere no one may fast travel to this player: in a conversation, or with fast
     /// travel turned off by a script.
     pub const NO_TRAVEL: u8 = 4;
+    /// In a menu, the pause menu or a conversation: the shared world stops only while every
+    /// player has this set.
+    pub const IN_MENU: u8 = 8;
     /// The player has the Meltdown perk: the host gives off the Meltdown explosion for this
     /// player's Energy Weapons kills (its stand-in actor holds no perks of its own).
-    pub const MELTDOWN: u8 = 8;
+    pub const MELTDOWN: u8 = 0x10;
     /// Behind a loading screen (a fast travel, a door): the others' copies of this player
     /// are not in the place it was last seen in, so they are taken out of it at once, not
     /// left standing there until the load is over.
-    pub const LOADING: u8 = 16;
-    /// In a menu, the pause menu or a conversation: the shared world stops only while every
-    /// player has this set.
-    pub const IN_MENU: u8 = 32;
+    pub const LOADING: u8 = 0x20;
 }
 
 impl PlayerState {

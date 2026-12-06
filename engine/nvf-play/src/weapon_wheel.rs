@@ -162,6 +162,9 @@ impl WeaponWheel {
     pub(crate) fn cancel_input_hold(&mut self) {
         self.press = None;
         self.closed_now = self.open.take().is_some();
+        if self.closed_now {
+            info!("weapon wheel: closed: the input holds were cancelled (a device or binding change)");
+        }
     }
 
     /// Feed one frame; returns what happened.
@@ -414,8 +417,6 @@ type Extras<'w> = (Option<Res<'w, bevy::input::mouse::AccumulatedMouseScroll>>, 
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct WheelRead;
 
-/// The frame's keys, mouse and stick into the wheel; its outcomes carried out.
-#[allow(clippy::too_many_arguments)]
 /// Hotkeys held down while play was not running (a menu open): no press, and no hold,
 /// until let go, so a D-pad held in the container menu does not fire its hotkey or open
 /// the wheel the frame the menu closes (#5904).
@@ -440,10 +441,12 @@ impl StaleHolds {
     }
 }
 
+/// The frame's keys, mouse and stick into the wheel; its outcomes carried out.
+#[allow(clippy::too_many_arguments)]
 fn read(
     input: ControlInput,
-    (motion, mut touch_requests, touch_switch): (
-        Res<AccumulatedMouseMotion>, MessageReader<TouchHotkey>, Option<Res<crate::pad::TouchDeviceSwitch>>,
+    (motion, mut touch_requests, touch_switch, mut stale): (
+        Res<AccumulatedMouseMotion>, MessageReader<TouchHotkey>, Option<Res<crate::pad::TouchDeviceSwitch>>, Local<StaleHolds>,
     ),
     (real, clock, state): Clocks,
     windows: Query<&Window, With<PrimaryWindow>>,
@@ -455,7 +458,6 @@ fn read(
     tweaks: Option<Res<crate::tweaks::TweakSettings>>,
     mut script: Option<ResMut<crate::script::ScriptState>>,
     (scroll, scope, combat): Extras<'_>,
-    mut stale: Local<StaleHolds>,
 ) {
     // The player's Weapon Requirements Matter tweak: a slot whose weapon the player may
     // not equip says why instead [design: docs/design/tweaks.md].
