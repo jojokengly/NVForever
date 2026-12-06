@@ -425,12 +425,14 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         "getloadedtype" => {
             let Some(l) = form(args, 0) else { return Some(Ok(zero)) };
             let code = num(args, 1, -1.0) as i32;
-            let index = num(args, 2, -1.0) as i64;
             let keep = num(args, 3, 0.0) != 0.0;
-            let mut forms = g.data.forms_of_type(code);
-            if index >= 0 {
-                forms.retain(|f| i64::from(f.0 >> 24) == index);
-            }
+            let mut forms = match crate::data::loaded_type_mod_filter(num(args, 2, -1.0)) {
+                crate::data::LoadedTypeModFilter::Invalid => Vec::new(),
+                crate::data::LoadedTypeModFilter::All => g.data.forms_of_type(code),
+                crate::data::LoadedTypeModFilter::Plugin(p) => {
+                    g.data.forms_of_type(code).into_iter().filter(|f| f.0 >> 24 == p).collect()
+                }
+            };
             if code == 57 {
                 forms.retain(|c| g.world.placed.world_of(*c).is_none());
             }

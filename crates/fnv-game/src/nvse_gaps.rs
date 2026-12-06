@@ -1598,13 +1598,19 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             list(g, items)
         }
         // `typeCode [modIndex]`: the loaded forms of the type in the game's order
-        // (`GameData::forms_of_type`), of one plugin when given [observed: gaps1, weapons
-        // 496 in all, 265 of FalloutNV.esm; aid 226 and 189].
+        // (`GameData::forms_of_type`), of one plugin when `0 <= modIndex < 255` (omitted
+        // or negative returns all plugins; non-finite or `>= 255` returns empty)
+        // [documented: GECK wiki GetLoadedTypeArray; observed: gaps1, weapons 496 in all,
+        // 265 of FalloutNV.esm; aid 226 and 189].
         "getloadedtypearray" => {
             let code = num(args, 0, -1.0) as i32;
-            let plugin = args.get(1).map(|_| num(args, 1, 0.0) as u32);
-            let forms: Vec<FormId> = g.data.forms_of_type(code).into_iter().filter(|f| plugin.is_none_or(|p| f.0 >> 24 == p)).collect();
-            let forms = forms.into_iter().map(|f| XVal::Ref(f.0)).collect();
+            let forms: Vec<XVal> = match crate::data::loaded_type_mod_filter(num(args, 1, -1.0)) {
+                crate::data::LoadedTypeModFilter::Invalid => Vec::new(),
+                crate::data::LoadedTypeModFilter::All => g.data.forms_of_type(code).into_iter().map(|f| XVal::Ref(f.0)).collect(),
+                crate::data::LoadedTypeModFilter::Plugin(p) => {
+                    g.data.forms_of_type(code).into_iter().filter(|f| f.0 >> 24 == p).map(|f| XVal::Ref(f.0)).collect()
+                }
+            };
             list(g, forms)
         }
         // Carried weight over capacity, in percent [observed: gaps7, the player 46.50].

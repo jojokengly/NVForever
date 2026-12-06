@@ -200,3 +200,91 @@ fn xcll_less_interior_receives_set_interior_lighting_traits_and_idempotent_write
     assert_eq!(g.session_cell_lighting(f.lo, f.schema, EMPTY_CELL).unwrap().fog_clip_dist, 0.0);
     assert_eq!(g.session_cell_lighting(f.lo, f.schema, CELL).unwrap().fog_clip_dist, 20000.0);
 }
+
+#[test]
+fn get_loaded_type_array_returns_cells_and_lgtm_and_honors_mod_index() {
+    let f = fixture();
+    let mut g = game(&f);
+
+    // GLTA 57 -1 and GetLoadedTypeArray 57 return all loaded CELL forms (4 authored cells).
+    assert_eq!(
+        query(&mut g, "array_var a\nlet a := GLTA 57 -1\nSetFunctionValue (ar_Size a)"),
+        XVal::Num(4.0),
+    );
+    assert_eq!(
+        query(&mut g, "array_var a\nlet a := GetLoadedTypeArray 57\nSetFunctionValue (ar_Size a)"),
+        XVal::Num(4.0),
+    );
+    // Mod index 0 matches the base plugin's 4 cells; unused mod index 1 returns 0.
+    assert_eq!(
+        query(&mut g, "array_var a\nlet a := GLTA 57 0\nSetFunctionValue (ar_Size a)"),
+        XVal::Num(4.0),
+    );
+    assert_eq!(
+        query(&mut g, "array_var a\nlet a := GLTA 57 1\nSetFunctionValue (ar_Size a)"),
+        XVal::Num(0.0),
+    );
+    // Out-of-range mod indices (255, 1000, 2^32) must return empty rather than wrap or match 0xFF.
+    for bad_idx in ["255", "1000", "4294967296"] {
+        assert_eq!(
+            query(&mut g, &format!("array_var a\nlet a := GLTA 57 {bad_idx}\nSetFunctionValue (ar_Size a)")),
+            XVal::Num(0.0),
+            "GLTA 57 {bad_idx} must return empty",
+        );
+    }
+
+    // Sibling GetLoadedType honors -1, 0, and rejects out-of-range mod indices identically.
+    assert_eq!(
+        query(&mut g, "GetLoadedType OwnedLightList 57 -1\nSetFunctionValue (ListGetCount OwnedLightList)"),
+        XVal::Num(4.0),
+    );
+    assert_eq!(
+        query(&mut g, "GetLoadedType OwnedLightList 57 0\nSetFunctionValue (ListGetCount OwnedLightList)"),
+        XVal::Num(4.0),
+    );
+    for bad_idx in ["255", "1000", "4294967296"] {
+        assert_eq!(
+            query(&mut g, &format!("GetLoadedType OwnedLightList 57 {bad_idx}\nSetFunctionValue (ListGetCount OwnedLightList)")),
+            XVal::Num(0.0),
+            "GetLoadedType 57 {bad_idx} must add 0 forms",
+        );
+    }
+
+    // LGTM (101) is also returned by GLTA.
+    assert_eq!(
+        query(&mut g, "array_var a\nlet a := GLTA 101 -1\nSetFunctionValue (ar_Size a)"),
+        XVal::Num(2.0),
+    );
+
+    // Shifted plugin fixture (plugin 02) verifies -1 returns mod-02 cells rather than clamping to 0.
+    let sf = shifted_fixture();
+    let mut sg = game(&sf);
+    assert_eq!(
+        query(&mut sg, "array_var a\nlet a := GLTA 57 -1\nSetFunctionValue (ar_Size a)"),
+        XVal::Num(1.0),
+    );
+    assert_eq!(
+        query(&mut sg, "array_var a\nlet a := GLTA 57 -1\nSetFunctionValue a[0]"),
+        XVal::Ref(SHIFTED_CELL.0),
+    );
+    assert_eq!(
+        query(&mut sg, "array_var a\nlet a := GLTA 57 0\nSetFunctionValue (ar_Size a)"),
+        XVal::Num(0.0),
+    );
+    assert_eq!(
+        query(&mut sg, "array_var a\nlet a := GLTA 57 1\nSetFunctionValue (ar_Size a)"),
+        XVal::Num(0.0),
+    );
+    assert_eq!(
+        query(&mut sg, "array_var a\nlet a := GLTA 57 2\nSetFunctionValue (ar_Size a)"),
+        XVal::Num(1.0),
+    );
+    assert_eq!(
+        query(&mut sg, "array_var a\nlet a := GLTA 101 -1\nSetFunctionValue (ar_Size a)"),
+        XVal::Num(1.0),
+    );
+    assert_eq!(
+        query(&mut sg, "array_var a\nlet a := GLTA 101 2\nSetFunctionValue a[0]"),
+        XVal::Ref(SHIFTED_TEMPLATE.0),
+    );
+}

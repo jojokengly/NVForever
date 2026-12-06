@@ -2856,7 +2856,8 @@ impl GameData {
     }
 
     /// The loaded forms whose type has that form type code
-    /// (`functions::items::form_type_code`), in the game's order: the forms below 0x800
+    /// (`fnv_script::vm::form_type_code`, with `ARMA` kept at `96` so `ARMO` `24`
+    /// returns only armor records), in the game's order: the forms below 0x800
     /// first, highest first, then each plugin's records in file order, in load order;
     /// forms without a place in a file last [observed: glta-order, GasTrapDummy 1F6 then
     /// Fists 1F4, then FalloutNV.esm's WEAP records as the file has them, the last
@@ -2867,7 +2868,7 @@ impl GameData {
                 return hit.clone();
             }
         }
-        let mut out: Vec<FormId> = self.sigs.iter().filter(|(_, s)| crate::functions::items::form_type_code(s) == Some(code)).map(|(&f, _)| f).collect();
+        let mut out: Vec<FormId> = self.sigs.iter().filter(|(_, s)| loaded_form_type_code(s) == Some(code)).map(|(&f, _)| f).collect();
         out.sort_by_key(|f| {
             if f.0 < 0x800 {
                 (0u8, u8::MAX - (f.0 >> 8) as u8, u64::from(u32::MAX - f.0))
@@ -4442,6 +4443,37 @@ pub(crate) fn field_code(schema: &Schema, sig: &[u8; 4], sub: &[u8; 4], field: O
     }
 }
 
+/// Form-type code for [`GameData::forms_of_type`] (`GetLoadedTypeArray` / `GetLoadedType`).
+/// Uses `fnv_script::vm::form_type_code`, keeping `ARMA` at its own record type `96`
+/// rather than aliasing `ARMO` (`24`) so armor queries (`24`) return only `ARMO` records.
+fn loaded_form_type_code(sig: &[u8; 4]) -> Option<i32> {
+    if sig == b"ARMA" {
+        return Some(96);
+    }
+    fnv_script::vm::form_type_code(sig).map(i32::from)
+}
+
+/// Validated `modIndex` filter shared by `GetLoadedTypeArray` and `GetLoadedType`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LoadedTypeModFilter {
+    /// Omitted or negative (`raw < 0.0`): include all loaded plugins.
+    All,
+    /// Valid plugin index (`0..=254`): include only forms with `(id >> 24) == p`.
+    Plugin(u32),
+    /// Non-finite (`NaN`, `±Inf`) or `>= 255.0` (including `0xFF` runtime slot): match nothing.
+    Invalid,
+}
+
+pub(crate) fn loaded_type_mod_filter(raw: f64) -> LoadedTypeModFilter {
+    if !raw.is_finite() || raw >= 255.0 {
+        LoadedTypeModFilter::Invalid
+    } else if raw < 0.0 {
+        LoadedTypeModFilter::All
+    } else {
+        LoadedTypeModFilter::Plugin(raw as u32)
+    }
+}
+
 
 #[cfg(test)]
 mod unit_key_tests {
@@ -4592,5 +4624,31 @@ mod reads_nothing_tests {
         ];
         let labels: HashSet<String> = owners.iter().map(UnitOwner::label).collect();
         assert_eq!(labels.len(), owners.len());
+    }
+
+    #[test]
+    fn loaded_form_type_code_covers_non_inventory_records_without_aliasing_arma() {
+        assert_eq!(loaded_form_type_code(b"CELL"), Some(57));
+        assert_eq!(loaded_form_type_code(b"WRLD"), Some(65));
+        assert_eq!(loaded_form_type_code(b"IMGS"), Some(83));
+        assert_eq!(loaded_form_type_code(b"FLST"), Some(85));
+        assert_eq!(loaded_form_type_code(b"LGTM"), Some(101));
+        assert_eq!(loaded_form_type_code(b"ARMO"), Some(24));
+        assert_eq!(loaded_form_type_code(b"ARMA"), Some(96));
+        assert_eq!(loaded_form_type_code(b"LIGH"), Some(30));
+        assert_eq!(loaded_form_type_code(b"WEAP"), Some(40));
+    }
+
+    #[test]
+    fn loaded_type_mod_filter_rejects_non_finite_and_out_of_range_indices() {
+        assert_eq!(loaded_type_mod_filter(f64::NAN), LoadedTypeModFilter::Invalid);
+        assert_eq!(loaded_type_mod_filter(f64::INFINITY), LoadedTypeModFilter::Invalid);
+        assert_eq!(loaded_type_mod_filter(f64::NEG_INFINITY), LoadedTypeModFilter::Invalid);
+        assert_eq!(loaded_type_mod_filter(255.0), LoadedTypeModFilter::Invalid);
+        assert_eq!(loaded_type_mod_filter(1000.0), LoadedTypeModFilter::Invalid);
+        assert_eq!(loaded_type_mod_filter(4_294_967_296.0), LoadedTypeModFilter::Invalid);
+        assert_eq!(loaded_type_mod_filter(-1.0), LoadedTypeModFilter::All);
+        assert_eq!(loaded_type_mod_filter(0.0), LoadedTypeModFilter::Plugin(0));
+        assert_eq!(loaded_type_mod_filter(254.0), LoadedTypeModFilter::Plugin(254));
     }
 }

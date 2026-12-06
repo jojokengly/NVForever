@@ -13,6 +13,7 @@ pub const NO_TEMPLATE: FormId = FormId(0xA02);
 pub const EMPTY_CELL: FormId = FormId(0xA03);
 pub const A: FormId = FormId(0xB00);
 pub const B: FormId = FormId(0xB01);
+pub const LIST: FormId = FormId(0xC00);
 
 pub struct Fixture {
     pub lo: &'static LoadOrder<'static>,
@@ -54,6 +55,7 @@ pub fn fixture() -> Fixture {
         record(b"CELL", 0, EMPTY_CELL.0, &[sub(b"EDID", z("OwnedEmptyCell")), sub(b"DATA", vec![1])])].concat();
     let bytes = [tes4(), top(b"LGTM", &[template(A, "OwnedLightA", [7, 8, 9], 10000.0),
         template(B, "OwnedLightB", [70, 80, 90], 20000.0)].concat()),
+        top(b"FLST", &record(b"FLST", 0, LIST.0, &[sub(b"EDID", z("OwnedLightList"))])),
         top(b"CELL", &group(0_i32.to_le_bytes(), 2, &group(0_i32.to_le_bytes(), 3, &cells)))].concat();
     let plugins: &'static [Plugin] = Box::leak(vec![Plugin::parse(&bytes, "OwnedLighting.esm".into()).unwrap()].into_boxed_slice());
     let lo = Box::leak(Box::new(LoadOrder::new(plugins).unwrap()));
