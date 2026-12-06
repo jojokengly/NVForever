@@ -194,25 +194,67 @@ fn block_comments(line: &str, in_block: &mut bool) -> String {
 
 /// Every line that can produce a statement, with its tokens; `long` collects the numbers
 /// of lines over [`MAX_LINE`] characters.
+///
+/// A double-quoted string with no `;` comment on its line may wrap across a line break and
+/// close on a following line [observed: Animated Ingestibles.esp SCPT 0x0100E328 lines
+/// 100-101 ship a `SetUIString` string whose closing `"` is on the next line, with the
+/// embedded newline preserved in its compiled bytes].
 pub fn lines(src: &str, long: &mut Vec<usize>) -> Vec<Line> {
     let src = src.trim_end_matches('\0');
-    let mut out = Vec::new();
     let mut in_block = false;
-    for (n, raw) in src.split('\n').enumerate() {
-        let raw = raw.strip_suffix('\r').unwrap_or(raw);
-        let owned = block_comments(raw, &mut in_block);
-        let raw = owned.as_str();
+    let cleaned: Vec<String> = src
+        .split('\n')
+        .map(|raw| {
+            let raw = raw.strip_suffix('\r').unwrap_or(raw);
+            block_comments(raw, &mut in_block)
+        })
+        .collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < cleaned.len() {
+        let start_no = i + 1;
+        let raw = cleaned[i].as_str();
         if raw.chars().count() > MAX_LINE {
-            long.push(n + 1);
+            long.push(start_no);
         }
-        let text = strip_comment(raw).trim();
+        let has_semi = raw.contains(';');
+        let mut text = strip_comment(raw).trim().to_string();
+        if !has_semi && unclosed_quote(&text) {
+            let max_j = (i + 8).min(cleaned.len().saturating_sub(1));
+            for j in (i + 1)..=max_j {
+                let next_raw = cleaned[j].as_str();
+                let next = strip_comment(next_raw).trim_end();
+                let q = next.matches('"').count();
+                if q % 2 == 1 {
+                    for line in &cleaned[(i + 1)..=j] {
+                        text.push('\n');
+                        text.push_str(strip_comment(line).trim_end());
+                    }
+                    i = j;
+                    break;
+                }
+                if q > 0 || next_raw.contains(';') {
+                    break;
+                }
+                let head = next.split_whitespace().next().unwrap_or("");
+                if head.eq_ignore_ascii_case("end")
+                    || head.eq_ignore_ascii_case("endif")
+                    || head.eq_ignore_ascii_case("else")
+                    || head.eq_ignore_ascii_case("elseif")
+                {
+                    break;
+                }
+            }
+        }
         if !text.chars().any(|c| c.is_alphanumeric()) {
+            i += 1;
             continue;
         }
-        let toks = tokens(text);
+        let toks = tokens(&text);
         if !toks.is_empty() {
-            out.push(Line { no: n + 1, toks, text: text.to_string() });
+            out.push(Line { no: start_no, toks, text });
         }
+        i += 1;
     }
     out
 }

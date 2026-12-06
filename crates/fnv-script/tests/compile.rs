@@ -2512,6 +2512,66 @@ fn aim_anim_group_names_have_documented_codes() {
 }
 
 #[test]
+fn reload_and_pipboy_anim_group_names_have_documented_codes() {
+    // [documented: https://geckwiki.com/index.php?title=AnimGroups; observed: B42Bows.esp
+    // SCPT 0x010024C4 (#177/#178/#179) and Animated Ingestibles.esp SCPT 0x010279D6 (0x00E2)].
+    let t = table();
+    for (group, code) in [
+        ("ReloadWStart", 173u16),
+        ("ReloadZStart", 176),
+        ("ReloadA", 177),
+        ("ReloadB", 178),
+        ("ReloadC", 179),
+        ("ReloadS", 195),
+        ("ReloadW", 196),
+        ("ReloadZ", 199),
+        ("JamA", 200),
+        ("PipBoy", 226),
+        ("JumpLand", 229),
+        ("PipBoyChild", 240),
+    ] {
+        let play = compile(&format!("begin GameMode\nPlayGroup {group} 1\nend"), &t, &World, None);
+        assert_eq!(play.errors().count(), 0, "{group}: {:?}", play.diags);
+        assert!(warnings(&play, "unknown_enum_name").is_empty(), "{group}: {:?}", play.diags);
+        assert!(play.bytes.windows(8).any(|w| w[..2] == 0x1013u16.to_le_bytes() && w[6..8] == code.to_le_bytes()), "{group}: {:02X?}", play.bytes);
+        let check = compile(&format!("begin GameMode\nif IsAnimPlaying {group}\nendif\nend"), &t, &World, None);
+        assert_eq!(check.errors().count(), 0, "{group}: {:?}", check.diags);
+        assert!(warnings(&check, "unknown_enum_name").is_empty(), "{group}: {:?}", check.diags);
+        assert!(check.bytes.windows(8).any(|w| w[..2] == 0x1128u16.to_le_bytes() && w[6..8] == code.to_le_bytes()), "{group}: {:02X?}", check.bytes);
+    }
+}
+
+#[test]
+fn multiline_quoted_string_joins_closing_line_without_hiding_unclosed_quotes() {
+    let t = table();
+    // Valid multi-line string (closing quote on next line) compiles cleanly and keeps the newline.
+    let ok = compile(
+        "scn X\nbegin Function {}\nSetUIString \"StartMenu/MCM/*:9/string\" \"Line one.\n\"\nend",
+        &t,
+        &World,
+        None,
+    );
+    assert_eq!(ok.errors().count(), 0, "{:?}", ok.diags);
+    let (_, p) = build("begin Function {}\nSetUIString \"StartMenu/MCM/*:9/string\" \"Line one.\n\"\nend");
+    let Stmt::Eval { expr: XExpr::Call { call } } = &body(&p)[0] else { panic!("{:?}", body(&p)[0]) };
+    assert_eq!(x(&call.args[1]), "\"Line one.\\n\"");
+
+    // Genuinely unclosed quote before `end` or another quoted statement still fails.
+    let bad_end = compile("scn X\nstring_var s\nbegin GameMode\nlet s := \"unclosed\nend", &t, &World, None);
+    let kinds_end: Vec<&str> = bad_end.errors().map(|d| d.kind).collect();
+    assert!(kinds_end.contains(&"mismatched_quotes"), "{kinds_end:?}");
+
+    let bad_next = compile(
+        "scn X\nstring_var s\nbegin GameMode\nlet s := \"unclosed\nSetUIString \"a\" \"b\"\nend",
+        &t,
+        &World,
+        None,
+    );
+    let kinds_next: Vec<&str> = bad_next.errors().map(|d| d.kind).collect();
+    assert!(kinds_next.contains(&"mismatched_quotes"), "{kinds_next:?}");
+}
+
+#[test]
 fn plain_declaration_ignores_unseparated_trailing_words() {
     // A plain declaration without `=` declares only its variable (and any comma-separated
     // names); unseparated trailing words do not declare a function name as a local that
