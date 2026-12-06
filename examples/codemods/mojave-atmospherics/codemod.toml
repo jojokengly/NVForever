@@ -1,0 +1,22 @@
+id = "mojave-atmospherics"
+name = "Mojave Atmospherics 0.3"
+version = "0.3.0"
+api = "0.3"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["NVForever Contributors"]
+license = "MIT OR Apache-2.0"
+description = "Zero-ESP Code Mods 0.3 Volumetric Weather & Atmospherics Showcase: 6 camera-locked 3D volumetric cloudscape & Sierra Aurora presets powered by a Naga-validated WGSL post-shader, synchronized RTGI world lighting, forked 3D lightning, PBR wetness/frost layers, and procedural spatial audio."
+permissions = [
+    "events",
+    "config",
+    "game.read",
+    "weather.write",
+    "vfx.draw",
+    "audio.play",
+    "input.bind",
+    "ui.overlay",
+    "ui",
+    "render.shader",
+]
+function-prefix = "MojaveAtmo_"
