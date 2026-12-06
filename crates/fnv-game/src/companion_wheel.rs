@@ -196,6 +196,16 @@ pub enum Outcome {
     Refused,
 }
 
+/// Typed state for a Code Mod 0.2 companion (`ai-patrols.set-companion`) that has no
+/// authored dialogue topics or script variables.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ModCompanionState {
+    pub waiting: bool,
+    pub aggressive: bool,
+    pub following_long: bool,
+    pub ranged: bool,
+}
+
 /// The companions' state of this module, not saved: the open wheel, the back-up orders and
 /// who sneaks with the player.
 #[derive(Debug, Clone, Default)]
@@ -209,6 +219,8 @@ pub struct Companions {
     /// The companion whose inventory the wheel's Open Inventory asked for: its line goes
     /// on while the container menu is open ([`Game::line_goes_on_in_menu`]).
     pub trading: Option<FormId>,
+    /// Code Mod 0.2 companions registered via `ai-patrols.set-companion(actor, true)`.
+    pub mod_companions: BTreeMap<FormId, ModCompanionState>,
 }
 
 impl Game<'_> {
@@ -220,13 +232,27 @@ impl Game<'_> {
         Some(self.var(key, index).num())
     }
 
+    /// Register or unregister a Code Mod 0.2 companion (`ai-patrols.set-companion`).
+    pub fn set_mod_companion(&mut self, actor: FormId, enabled: bool) {
+        if enabled {
+            self.companions.mod_companions.entry(actor).or_default();
+            self.extra.entry(actor).or_default().teammate = true;
+        } else {
+            self.companions.mod_companions.remove(&actor);
+            if let Some(e) = self.extra.get_mut(&actor) {
+                e.teammate = false;
+            }
+        }
+    }
+
     /// Whether the player activating `actor` opens the wheel: a teammate, alive
     /// [documented: SetPlayerTeammate enables the Companion Wheel].
     pub fn has_companion_wheel(&self, actor: FormId) -> bool {
         // SetWheelDisabled switches it off [documented: GetWheelDisabled, "whether the
         // companion command wheel is disabled"; hypothesis: activating such a teammate
         // talks to it] (`crate::nvse_jip12`).
-        self.is_teammate(actor) && !self.wheel_disabled(actor)
+        (self.is_teammate(actor) || self.companions.mod_companions.contains_key(&actor))
+            && !self.wheel_disabled(actor)
     }
 
     /// Open the wheel on `companion`: the open menu from now on. False when it has none or
@@ -320,14 +346,25 @@ impl Game<'_> {
 
     /// The wheel's buttons for `companion`, in the file's order.
     pub fn wheel_buttons(&mut self, companion: FormId) -> Vec<State> {
+        let mod_state = self.companions.mod_companions.get(&companion).cloned();
         let mut out = Vec::new();
         for c in Command::ALL {
-            let alt = match c {
-                Command::AggressivePassive => self.var_on(companion, var::AGGRESSIVE),
-                Command::StayFollow => self.var_on(companion, var::WAITING),
-                Command::NearFar => self.var_on(companion, var::FOLLOWING_LONG),
-                Command::RangedMelee => self.var_on(companion, var::RANGED),
-                _ => false,
+            let alt = if let Some(ref ms) = mod_state {
+                match c {
+                    Command::AggressivePassive => ms.aggressive,
+                    Command::StayFollow => ms.waiting,
+                    Command::NearFar => ms.following_long,
+                    Command::RangedMelee => ms.ranged,
+                    _ => false,
+                }
+            } else {
+                match c {
+                    Command::AggressivePassive => self.var_on(companion, var::AGGRESSIVE),
+                    Command::StayFollow => self.var_on(companion, var::WAITING),
+                    Command::NearFar => self.var_on(companion, var::FOLLOWING_LONG),
+                    Command::RangedMelee => self.var_on(companion, var::RANGED),
+                    _ => false,
+                }
             };
             let mut context = None;
             let enabled = match c {
@@ -336,7 +373,7 @@ impl Game<'_> {
                     if let Ok(e) = self.world.encumbrance(companion) {
                         context = Some(format!("Wg {:.0}/{:.0}", e.weight.floor(), e.capacity));
                     }
-                    c.topic(alt).is_some_and(|t| self.can_say_topic(companion, t))
+                    mod_state.is_some() || c.topic(alt).is_some_and(|t| self.can_say_topic(companion, t))
                 }
                 Command::UseStimpak if self.wheel_scrap(companion).is_some() => {
                     let n = self.wheel_scrap(companion).map_or(0, |(_, n)| n);
@@ -351,7 +388,7 @@ impl Game<'_> {
 Stimpak {}", now.max(0.0).ceil(), full, carried.map_or(0, |(_, n)| n)));
                     carried.is_some() && now < full
                 }
-                _ => c.topic(alt).is_some_and(|t| self.can_say_topic(companion, t)),
+                _ => mod_state.is_some() || c.topic(alt).is_some_and(|t| self.can_say_topic(companion, t)),
             };
             out.push(State { command: c, alt, enabled, label: c.label(alt), context });
         }
@@ -449,6 +486,20 @@ Stimpak {}", now.max(0.0).ceil(), full, carried.map_or(0, |(_, n)| n)));
                 Ok(Outcome::Stimpak { item, line })
             }
             _ => {
+                if let Some(ms) = self.companions.mod_companions.get_mut(&c) {
+                    match command {
+                        Command::StayFollow => ms.waiting = !ms.waiting,
+                        Command::AggressivePassive => ms.aggressive = !ms.aggressive,
+                        Command::NearFar => ms.following_long = !ms.following_long,
+                        Command::RangedMelee => ms.ranged = !ms.ranged,
+                        Command::OpenInventory => {
+                            self.companions.trading = Some(c);
+                            self.teammate_containers.push(c);
+                        }
+                        _ => {}
+                    }
+                    return Ok(Outcome::Said { topic: FormId(0), info: FormId(0) });
+                }
                 let name = command.topic(state.alt).expect("a topic");
                 let topic = self.data.by_edid(name).ok_or_else(|| format!("the load order has no topic {name}"))?;
                 Ok(match self.say(c, player, topic, true) {

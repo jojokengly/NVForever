@@ -763,6 +763,14 @@ pub struct ShotChain {
 }
 
 #[derive(Default)]
+struct CombatRuntimeOverlay {
+    weapons: HashMap<FormId, &'static WeaponStats>,
+    ammo: HashMap<FormId, &'static AmmoStats>,
+    armor: HashMap<FormId, &'static ArmorStats>,
+    sigs: HashMap<FormId, [u8; 4]>,
+}
+
+#[derive(Default)]
 pub struct CombatForms {
     pub weapons: BTreeMap<FormId, WeaponStats>,
     pub ammo: HashMap<FormId, AmmoStats>,
@@ -785,6 +793,8 @@ pub struct CombatForms {
     pub sigs: HashMap<FormId, [u8; 4]>,
     pub edids: HashMap<String, FormId>,
     pub issues: Issues,
+    has_runtime_overlay: std::sync::atomic::AtomicBool,
+    runtime_overlay: std::sync::RwLock<CombatRuntimeOverlay>,
 }
 
 /// IPDS is only registered (its signature), so references to it can be checked.
@@ -897,6 +907,80 @@ impl CombatForms {
 
     pub fn by_edid(&self, edid: &str) -> Option<FormId> {
         self.edids.get(&edid.to_ascii_lowercase()).copied()
+    }
+
+    /// Look up weapon stats, checking the Code Mods 0.2 runtime/layered-patch overlay first.
+    pub fn weapon(&self, id: FormId) -> Option<&WeaponStats> {
+        if self.has_runtime_overlay.load(std::sync::atomic::Ordering::Relaxed) {
+            if let Ok(ov) = self.runtime_overlay.read() {
+                if let Some(&w) = ov.weapons.get(&id) {
+                    return Some(w);
+                }
+            }
+        }
+        self.weapons.get(&id)
+    }
+
+    /// Look up ammo stats, checking the Code Mods 0.2 runtime overlay first.
+    pub fn ammo_stats(&self, id: FormId) -> Option<&AmmoStats> {
+        if self.has_runtime_overlay.load(std::sync::atomic::Ordering::Relaxed) {
+            if let Ok(ov) = self.runtime_overlay.read() {
+                if let Some(&a) = ov.ammo.get(&id) {
+                    return Some(a);
+                }
+            }
+        }
+        self.ammo.get(&id)
+    }
+
+    /// Look up armor stats, checking the Code Mods 0.2 runtime/layered-patch overlay first.
+    pub fn armor_stats(&self, id: FormId) -> Option<&ArmorStats> {
+        if self.has_runtime_overlay.load(std::sync::atomic::Ordering::Relaxed) {
+            if let Ok(ov) = self.runtime_overlay.read() {
+                if let Some(&a) = ov.armor.get(&id) {
+                    return Some(a);
+                }
+            }
+        }
+        self.armor.get(&id)
+    }
+
+    pub fn upsert_runtime_weapon(&self, id: FormId, stats: WeaponStats) {
+        let leaked: &'static WeaponStats = Box::leak(Box::new(stats));
+        if let Ok(mut ov) = self.runtime_overlay.write() {
+            ov.weapons.insert(id, leaked);
+            ov.sigs.insert(id, *b"WEAP");
+            self.has_runtime_overlay.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    pub fn upsert_runtime_ammo(&self, id: FormId, stats: AmmoStats) {
+        let leaked: &'static AmmoStats = Box::leak(Box::new(stats));
+        if let Ok(mut ov) = self.runtime_overlay.write() {
+            ov.ammo.insert(id, leaked);
+            ov.sigs.insert(id, *b"AMMO");
+            self.has_runtime_overlay.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    pub fn upsert_runtime_armor(&self, id: FormId, stats: ArmorStats) {
+        let leaked: &'static ArmorStats = Box::leak(Box::new(stats));
+        if let Ok(mut ov) = self.runtime_overlay.write() {
+            ov.armor.insert(id, leaked);
+            ov.sigs.insert(id, *b"ARMO");
+            self.has_runtime_overlay.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    pub fn remove_runtime_form(&self, id: FormId) {
+        if let Ok(mut ov) = self.runtime_overlay.write() {
+            ov.weapons.remove(&id);
+            ov.ammo.remove(&id);
+            ov.armor.remove(&id);
+            ov.sigs.remove(&id);
+            let active = !ov.weapons.is_empty() || !ov.ammo.is_empty() || !ov.armor.is_empty();
+            self.has_runtime_overlay.store(active, std::sync::atomic::Ordering::Release);
+        }
     }
 
     /// A numeric game setting by Editor ID (any case).
