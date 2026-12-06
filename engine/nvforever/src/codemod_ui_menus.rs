@@ -34,8 +34,8 @@ use nvf_play::ui_pointer::{Button as UiButton, PointerState};
 use std::collections::BTreeMap;
 
 /// Isolated `RenderLayers` reserved exclusively for embedded `preview-3d` viewports
-/// (disjoint from main world 0, water 1, sky/body 2-4, minigames 7-17, overlays 18-26, cull 29).
-pub const PREVIEW_3D_LAYERS: [usize; MAX_GLOBAL_PREVIEW_3D] = [27, 28, 30, 31];
+/// (genuinely unused `< 32` layers across `nvf-assets`, `nvf-play`, and `nvforever`).
+pub const PREVIEW_3D_LAYERS: [usize; MAX_GLOBAL_PREVIEW_3D] = [5, 6, 24, 27];
 
 /// Global Z-index above `CodemodHudRoot` (200) so interactive menus sit cleanly on top.
 const UI_MENUS_GLOBAL_Z: i32 = 260;
@@ -218,6 +218,13 @@ struct PreviewOrbitDrag {
     widget_id: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SliderDragState {
+    owner: OwnerScope,
+    token: HandleToken,
+    widget_id: String,
+}
+
 #[derive(Resource, Default)]
 pub struct CodemodUiMenusState {
     ui_root: Option<Entity>,
@@ -227,6 +234,7 @@ pub struct CodemodUiMenusState {
     focused: Option<FocusTarget>,
     grid_drag: Option<GridDragState>,
     orbit_drag: Option<PreviewOrbitDrag>,
+    slider_drag: Option<SliderDragState>,
     pub panels_created: u32,
 }
 
@@ -234,6 +242,51 @@ impl CodemodUiMenusState {
     /// Whether any visible modal codemod UI panel is currently open.
     pub fn has_modal_open(&self) -> bool {
         self.panels.values().any(|p| p.spec.modal && p.visible)
+    }
+
+    fn clear_panel_interaction(&mut self, owner: &OwnerScope, token: HandleToken) {
+        if self.focused.as_ref().is_some_and(|f| f.owner == *owner && f.token == token) {
+            self.focused = None;
+        }
+        if self.grid_drag.as_ref().is_some_and(|d| d.owner == *owner && d.token == token) {
+            self.grid_drag = None;
+        }
+        if self.orbit_drag.as_ref().is_some_and(|d| d.owner == *owner && d.token == token) {
+            self.orbit_drag = None;
+        }
+        if self.slider_drag.as_ref().is_some_and(|d| d.owner == *owner && d.token == token) {
+            self.slider_drag = None;
+        }
+    }
+
+    fn clear_widget_interaction(&mut self, owner: &OwnerScope, token: HandleToken, widget_id: &str) {
+        if self.focused.as_ref().is_some_and(|f| f.owner == *owner && f.token == token && f.widget_id == widget_id) {
+            self.focused = None;
+        }
+        if self.grid_drag.as_ref().is_some_and(|d| d.owner == *owner && d.token == token && d.widget_id == widget_id) {
+            self.grid_drag = None;
+        }
+        if self.orbit_drag.as_ref().is_some_and(|d| d.owner == *owner && d.token == token && d.widget_id == widget_id) {
+            self.orbit_drag = None;
+        }
+        if self.slider_drag.as_ref().is_some_and(|d| d.owner == *owner && d.token == token && d.widget_id == widget_id) {
+            self.slider_drag = None;
+        }
+    }
+
+    fn clear_owner_interaction(&mut self, owner: &OwnerScope) {
+        if self.focused.as_ref().is_some_and(|f| f.owner == *owner) {
+            self.focused = None;
+        }
+        if self.grid_drag.as_ref().is_some_and(|d| d.owner == *owner) {
+            self.grid_drag = None;
+        }
+        if self.orbit_drag.as_ref().is_some_and(|d| d.owner == *owner) {
+            self.orbit_drag = None;
+        }
+        if self.slider_drag.as_ref().is_some_and(|d| d.owner == *owner) {
+            self.slider_drag = None;
+        }
     }
 
     /// Number of currently active 3D preview viewports across all panels.
@@ -1471,11 +1524,14 @@ fn apply_phase3f_ops_system(
                 token,
                 visible,
             } => {
-                if let Some(panel) = state.panels.get_mut(&(owner, token)) {
+                if let Some(panel) = state.panels.get_mut(&(owner.clone(), token)) {
                     if panel.visible != visible {
                         panel.visible = visible;
                         panel.dirty = true;
                     }
+                }
+                if !visible {
+                    state.clear_panel_interaction(&owner, token);
                 }
             }
             Phase3fEngineOp::UpsertWidget {
@@ -1587,13 +1643,7 @@ fn apply_phase3f_ops_system(
                         prev,
                     );
                 }
-                if state
-                    .focused
-                    .as_ref()
-                    .is_some_and(|f| f.owner == owner && f.token == token && f.widget_id == widget_id)
-                {
-                    state.focused = None;
-                }
+                state.clear_widget_interaction(&owner, token, &widget_id);
             }
             Phase3fEngineOp::SetWidgetValue {
                 owner,
@@ -1601,7 +1651,8 @@ fn apply_phase3f_ops_system(
                 widget_id,
                 value,
             } => {
-                if let Some(panel) = state.panels.get_mut(&(owner, token)) {
+                let mut tab_switched = false;
+                if let Some(panel) = state.panels.get_mut(&(owner.clone(), token)) {
                     if let Some(widget) = panel.widgets.get_mut(&widget_id) {
                         match (&mut widget.kind, value) {
                             (UiWidgetKind::Label(l), UiWidgetValue::Text(s)) => {
@@ -1627,6 +1678,9 @@ fn apply_phase3f_ops_system(
                             }
                             (UiWidgetKind::Tabs(t), UiWidgetValue::ActiveTab(idx)) => {
                                 let clamped = idx.min(t.labels.len().saturating_sub(1) as u32);
+                                if panel.active_tab != clamped {
+                                    tab_switched = true;
+                                }
                                 t.active_index = clamped;
                                 panel.active_tab = clamped;
                                 panel.dirty = true;
@@ -1654,6 +1708,9 @@ fn apply_phase3f_ops_system(
                         }
                     }
                 }
+                if tab_switched {
+                    state.clear_panel_interaction(&owner, token);
+                }
             }
             Phase3fEngineOp::DestroyPanel { owner, token } => {
                 if let Some(panel) = state.panels.remove(&(owner.clone(), token)) {
@@ -1664,27 +1721,7 @@ fn apply_phase3f_ops_system(
                         panel,
                     );
                 }
-                if state
-                    .focused
-                    .as_ref()
-                    .is_some_and(|f| f.owner == owner && f.token == token)
-                {
-                    state.focused = None;
-                }
-                if state
-                    .grid_drag
-                    .as_ref()
-                    .is_some_and(|d| d.owner == owner && d.token == token)
-                {
-                    state.grid_drag = None;
-                }
-                if state
-                    .orbit_drag
-                    .as_ref()
-                    .is_some_and(|d| d.owner == owner && d.token == token)
-                {
-                    state.orbit_drag = None;
-                }
+                state.clear_panel_interaction(&owner, token);
             }
             Phase3fEngineOp::RetireOwner { owner } => {
                 let keys: Vec<(OwnerScope, HandleToken)> = state
@@ -1703,15 +1740,7 @@ fn apply_phase3f_ops_system(
                         );
                     }
                 }
-                if state.focused.as_ref().is_some_and(|f| f.owner == owner) {
-                    state.focused = None;
-                }
-                if state.grid_drag.as_ref().is_some_and(|d| d.owner == owner) {
-                    state.grid_drag = None;
-                }
-                if state.orbit_drag.as_ref().is_some_and(|d| d.owner == owner) {
-                    state.orbit_drag = None;
-                }
+                state.clear_owner_interaction(&owner);
                 state.icon_cache.retain(|(m, _), _| m.as_str() != owner.mod_id.as_ref());
             }
         }
@@ -1773,11 +1802,13 @@ fn ui_menus_mouse_input_system(
     }
 
     // Close button clicks
+    let mut closed_panels = Vec::new();
     for (interaction, marker) in &close_q {
         if *interaction == PointerState::Pressed {
             if let Some(panel) = state.panels.get_mut(&(marker.owner.clone(), marker.token)) {
                 panel.visible = false;
                 panel.dirty = true;
+                closed_panels.push((marker.owner.clone(), marker.token));
                 push_ui_event(
                     &bridge,
                     &marker.owner,
@@ -1794,8 +1825,12 @@ fn ui_menus_mouse_input_system(
             }
         }
     }
+    for (owner, token) in closed_panels {
+        state.clear_panel_interaction(&owner, token);
+    }
 
     // Tab clicks
+    let mut switched_tab_panels = Vec::new();
     for (interaction, marker) in &tab_q {
         if *interaction == PointerState::Pressed {
             if let Some(panel) = state.panels.get_mut(&(marker.owner.clone(), marker.token)) {
@@ -1813,6 +1848,7 @@ fn ui_menus_mouse_input_system(
                         }
                     }
                     panel.dirty = true;
+                    switched_tab_panels.push((marker.owner.clone(), marker.token));
                     push_ui_event(
                         &bridge,
                         &marker.owner,
@@ -1829,6 +1865,9 @@ fn ui_menus_mouse_input_system(
                 }
             }
         }
+    }
+    for (owner, token) in switched_tab_panels {
+        state.clear_panel_interaction(&owner, token);
     }
 
     // Button clicks
@@ -1858,12 +1897,33 @@ fn ui_menus_mouse_input_system(
         }
     }
 
-    // Slider press/drag
-    let cursor_pos = windows.single().ok().and_then(Window::cursor_position);
-    if mouse_buttons.pressed(MouseButton::Left) {
-        if let Some(cursor) = cursor_pos {
-            for (interaction, marker, computed, global_tf) in &slider_q {
-                if *interaction == PointerState::Pressed {
+    // Slider press/continuous drag in physical pixels (HiDPI-safe across panel rebuilds).
+    if mouse_buttons.just_pressed(MouseButton::Left) {
+        for (interaction, marker, _, _) in &slider_q {
+            if matches!(*interaction, PointerState::Pressed | PointerState::Hovered) {
+                state.slider_drag = Some(SliderDragState {
+                    owner: marker.owner.clone(),
+                    token: marker.token,
+                    widget_id: marker.widget_id.clone(),
+                });
+                break;
+            }
+        }
+    }
+    if !mouse_buttons.pressed(MouseButton::Left) {
+        state.slider_drag = None;
+    }
+    if let Some(drag) = state.slider_drag.clone() {
+        let physical_cursor = windows
+            .single()
+            .ok()
+            .and_then(Window::physical_cursor_position);
+        if let Some(cursor) = physical_cursor {
+            for (_, marker, computed, global_tf) in &slider_q {
+                if marker.owner == drag.owner
+                    && marker.token == drag.token
+                    && marker.widget_id == drag.widget_id
+                {
                     let size = computed.size();
                     let center = global_tf.translation;
                     let left = center.x - size.x * 0.5;
@@ -1897,6 +1957,7 @@ fn ui_menus_mouse_input_system(
                             }
                         }
                     }
+                    break;
                 }
             }
         }
@@ -2150,8 +2211,7 @@ fn ui_menus_keyboard_gamepad_system(
                     0,
                 );
             }
-            state.focused = None;
-            state.grid_drag = None;
+            state.clear_panel_interaction(&modal_key.0, modal_key.1);
             key_events.clear();
             return;
         }
@@ -2159,6 +2219,7 @@ fn ui_menus_keyboard_gamepad_system(
 
     // LB / RB switches tabs on the active panel.
     if pad_lb || pad_rb {
+        let mut switched = false;
         if let Some(panel) = state.panels.get_mut(&panel_key) {
             let tab_wid = panel
                 .widgets
@@ -2178,6 +2239,7 @@ fn ui_menus_keyboard_gamepad_system(
                             t.active_index = next;
                             let lbl = t.labels.get(next as usize).cloned().unwrap_or_default();
                             panel.dirty = true;
+                            switched = true;
                             push_ui_event(
                                 &bridge,
                                 &panel_key.0,
@@ -2196,15 +2258,39 @@ fn ui_menus_keyboard_gamepad_system(
                 }
             }
         }
+        if switched {
+            state.clear_panel_interaction(&panel_key.0, panel_key.1);
+        }
     }
 
-    // Check if focused widget is a TextInput for printable character editing.
+    // Drop stale focus if its panel is hidden or its widget is not visible in the active tab.
+    if let Some(ref f) = state.focused {
+        let still_visible = state
+            .panels
+            .get(&(f.owner.clone(), f.token))
+            .is_some_and(|p| {
+                p.visible
+                    && p.widgets
+                        .get(&f.widget_id)
+                        .is_some_and(|w| p.is_widget_visible_in_tab(w))
+            });
+        if !still_visible {
+            state.focused = None;
+        }
+    }
+
+    // Check if focused widget is a visible TextInput for printable character editing.
     let focused_is_text = state.focused.as_ref().is_some_and(|f| {
         state
             .panels
             .get(&(f.owner.clone(), f.token))
-            .and_then(|p| p.widgets.get(&f.widget_id))
-            .is_some_and(|w| matches!(w.kind, UiWidgetKind::TextInput(_)))
+            .is_some_and(|p| {
+                p.visible
+                    && p.widgets.get(&f.widget_id).is_some_and(|w| {
+                        p.is_widget_visible_in_tab(w)
+                            && matches!(w.kind, UiWidgetKind::TextInput(_))
+                    })
+            })
     });
 
     if focused_is_text {
@@ -2310,7 +2396,7 @@ fn ui_menus_keyboard_gamepad_system(
         }
     }
 
-    // Left / Right adjusts focused slider or grid slot cursor.
+    // Left / Right adjusts focused slider, ScrollList selection, or InventoryGrid cursor.
     let step_left = keys.just_pressed(KeyCode::ArrowLeft) || pad_left;
     let step_right = keys.just_pressed(KeyCode::ArrowRight) || pad_right;
     if step_left || step_right {
@@ -2318,44 +2404,93 @@ fn ui_menus_keyboard_gamepad_system(
             let dir = if step_right { 1.0 } else { -1.0 };
             let mut updated_grid_slot = None;
             if let Some(panel) = state.panels.get_mut(&(focus.owner.clone(), focus.token)) {
-                if let Some(w) = panel.widgets.get_mut(&focus.widget_id) {
-                    match &mut w.kind {
-                        UiWidgetKind::Slider(s) => {
-                            let inc = if s.step > 1e-6 {
-                                s.step
-                            } else {
-                                (s.max - s.min) * 0.05
-                            };
-                            let next = snap_slider_value(s.min, s.max, s.step, s.value + dir * inc);
-                            if (next - s.value).abs() > 1e-4 {
-                                s.value = next;
-                                panel.dirty = true;
-                                push_ui_event(
-                                    &bridge,
-                                    &focus.owner,
-                                    focus.token,
-                                    &panel.spec.panel_key,
-                                    &focus.widget_id,
-                                    UiMenuEventKind::SliderChanged,
-                                    next.round() as i32,
-                                    next,
-                                    String::new(),
-                                    0,
-                                    0,
-                                );
+                let active_tab = panel.active_tab;
+                let panel_visible = panel.visible;
+                let panel_key_str = panel.spec.panel_key.clone();
+                if panel_visible {
+                    let mut list_scroll_update: Option<(String, usize)> = None;
+                    if let Some(w) = panel.widgets.get_mut(&focus.widget_id) {
+                        if w.parent_tab.is_none_or(|t| t == active_tab) {
+                            match &mut w.kind {
+                                UiWidgetKind::Slider(s) => {
+                                    let inc = if s.step > 1e-6 {
+                                        s.step
+                                    } else {
+                                        (s.max - s.min) * 0.05
+                                    };
+                                    let next = snap_slider_value(s.min, s.max, s.step, s.value + dir * inc);
+                                    if (next - s.value).abs() > 1e-4 {
+                                        s.value = next;
+                                        panel.dirty = true;
+                                        push_ui_event(
+                                            &bridge,
+                                            &focus.owner,
+                                            focus.token,
+                                            &panel_key_str,
+                                            &focus.widget_id,
+                                            UiMenuEventKind::SliderChanged,
+                                            next.round() as i32,
+                                            next,
+                                            String::new(),
+                                            0,
+                                            0,
+                                        );
+                                    }
+                                }
+                                UiWidgetKind::ScrollList(sl) if !sl.items.is_empty() => {
+                                    let len = sl.items.len();
+                                    let cur = sl
+                                        .selected_id
+                                        .as_deref()
+                                        .and_then(|id| sl.items.iter().position(|it| it.id == id));
+                                    let next_idx = match cur {
+                                        Some(i) if step_right => (i + 1) % len,
+                                        Some(i) => (i + len - 1) % len,
+                                        None => 0,
+                                    };
+                                    let next_id = sl.items[next_idx].id.clone();
+                                    sl.selected_id = Some(next_id.clone());
+                                    let visible_rows = ((sl.max_height_px / 34.0).floor() as usize).max(2);
+                                    let cur_off = panel.list_scroll.get(&focus.widget_id).copied().unwrap_or(0);
+                                    let new_off = if next_idx < cur_off {
+                                        next_idx
+                                    } else if next_idx >= cur_off + visible_rows {
+                                        next_idx + 1 - visible_rows
+                                    } else {
+                                        cur_off
+                                    };
+                                    list_scroll_update = Some((focus.widget_id.clone(), new_off));
+                                    panel.dirty = true;
+                                    push_ui_event(
+                                        &bridge,
+                                        &focus.owner,
+                                        focus.token,
+                                        &panel_key_str,
+                                        &focus.widget_id,
+                                        UiMenuEventKind::ListSelected,
+                                        next_idx as i32,
+                                        0.0,
+                                        next_id,
+                                        0,
+                                        0,
+                                    );
+                                }
+                                UiWidgetKind::InventoryGrid(g) => {
+                                    let total = (g.cols * g.rows).max(1);
+                                    let next_slot = if step_right {
+                                        (focus.grid_slot + 1) % total
+                                    } else {
+                                        (focus.grid_slot + total - 1) % total
+                                    };
+                                    updated_grid_slot = Some(next_slot);
+                                    panel.dirty = true;
+                                }
+                                _ => {}
                             }
                         }
-                        UiWidgetKind::InventoryGrid(g) => {
-                            let total = (g.cols * g.rows).max(1);
-                            let next_slot = if step_right {
-                                (focus.grid_slot + 1) % total
-                            } else {
-                                (focus.grid_slot + total - 1) % total
-                            };
-                            updated_grid_slot = Some(next_slot);
-                            panel.dirty = true;
-                        }
-                        _ => {}
+                    }
+                    if let Some((wid, new_off)) = list_scroll_update {
+                        panel.list_scroll.insert(wid, new_off);
                     }
                 }
             }
@@ -2374,80 +2509,110 @@ fn ui_menus_keyboard_gamepad_system(
             let mut new_drag = None;
             let mut drop_drag = false;
             if let Some(panel) = state.panels.get_mut(&(focus.owner.clone(), focus.token)) {
-                if let Some(w) = panel.widgets.get_mut(&focus.widget_id) {
-                    match &mut w.kind {
-                        UiWidgetKind::Button(b) if b.enabled => {
-                            push_ui_event(
-                                &bridge,
-                                &focus.owner,
-                                focus.token,
-                                &panel.spec.panel_key,
-                                &focus.widget_id,
-                                UiMenuEventKind::Clicked,
-                                1,
-                                0.0,
-                                b.label.clone(),
-                                0,
-                                0,
-                            );
-                        }
-                        UiWidgetKind::Toggle(t) => {
-                            t.checked = !t.checked;
-                            let checked = t.checked;
-                            panel.dirty = true;
-                            push_ui_event(
-                                &bridge,
-                                &focus.owner,
-                                focus.token,
-                                &panel.spec.panel_key,
-                                &focus.widget_id,
-                                UiMenuEventKind::ToggleChanged,
-                                i32::from(checked),
-                                if checked { 1.0 } else { 0.0 },
-                                String::new(),
-                                0,
-                                0,
-                            );
-                        }
-                        UiWidgetKind::InventoryGrid(g) => {
-                            if let Some(drag) = existing_drag.as_ref() {
-                                if drag.owner == focus.owner
-                                    && drag.token == focus.token
-                                    && drag.widget_id == focus.widget_id
-                                {
-                                    let cap = g.cols * g.rows;
-                                    if let Some(moved_id) =
-                                        apply_grid_drop(&mut g.slots, cap, drag.from_slot, focus.grid_slot)
-                                    {
-                                        push_ui_event(
-                                            &bridge,
-                                            &focus.owner,
-                                            focus.token,
-                                            &panel.spec.panel_key,
-                                            &focus.widget_id,
-                                            UiMenuEventKind::GridDropped,
-                                            focus.grid_slot as i32,
-                                            0.0,
-                                            moved_id,
-                                            drag.from_slot,
-                                            focus.grid_slot,
-                                        );
-                                    }
-                                    drop_drag = true;
-                                    panel.dirty = true;
+                let active_tab = panel.active_tab;
+                let panel_visible = panel.visible;
+                let panel_key_str = panel.spec.panel_key.clone();
+                if panel_visible {
+                    if let Some(w) = panel.widgets.get_mut(&focus.widget_id) {
+                        if w.parent_tab.is_none_or(|t| t == active_tab) {
+                            match &mut w.kind {
+                                UiWidgetKind::Button(b) if b.enabled => {
+                                    push_ui_event(
+                                        &bridge,
+                                        &focus.owner,
+                                        focus.token,
+                                        &panel_key_str,
+                                        &focus.widget_id,
+                                        UiMenuEventKind::Clicked,
+                                        1,
+                                        0.0,
+                                        b.label.clone(),
+                                        0,
+                                        0,
+                                    );
                                 }
-                            } else if let Some(slot) = g.slots.iter().find(|s| s.index == focus.grid_slot) {
-                                new_drag = Some(GridDragState {
-                                    owner: focus.owner.clone(),
-                                    token: focus.token,
-                                    widget_id: focus.widget_id.clone(),
-                                    from_slot: focus.grid_slot,
-                                    item_id: slot.item_id.clone(),
-                                });
-                                panel.dirty = true;
+                                UiWidgetKind::Toggle(t) => {
+                                    t.checked = !t.checked;
+                                    let checked = t.checked;
+                                    panel.dirty = true;
+                                    push_ui_event(
+                                        &bridge,
+                                        &focus.owner,
+                                        focus.token,
+                                        &panel_key_str,
+                                        &focus.widget_id,
+                                        UiMenuEventKind::ToggleChanged,
+                                        i32::from(checked),
+                                        if checked { 1.0 } else { 0.0 },
+                                        String::new(),
+                                        0,
+                                        0,
+                                    );
+                                }
+                                UiWidgetKind::ScrollList(sl) if !sl.items.is_empty() => {
+                                    let idx = sl
+                                        .selected_id
+                                        .as_deref()
+                                        .and_then(|id| sl.items.iter().position(|it| it.id == id))
+                                        .unwrap_or(0);
+                                    let id = sl.items[idx].id.clone();
+                                    sl.selected_id = Some(id.clone());
+                                    panel.dirty = true;
+                                    push_ui_event(
+                                        &bridge,
+                                        &focus.owner,
+                                        focus.token,
+                                        &panel_key_str,
+                                        &focus.widget_id,
+                                        UiMenuEventKind::ListSelected,
+                                        idx as i32,
+                                        0.0,
+                                        id,
+                                        0,
+                                        0,
+                                    );
+                                }
+                                UiWidgetKind::InventoryGrid(g) => {
+                                    if let Some(drag) = existing_drag.as_ref() {
+                                        if drag.owner == focus.owner
+                                            && drag.token == focus.token
+                                            && drag.widget_id == focus.widget_id
+                                        {
+                                            let cap = g.cols * g.rows;
+                                            if let Some(moved_id) =
+                                                apply_grid_drop(&mut g.slots, cap, drag.from_slot, focus.grid_slot)
+                                            {
+                                                push_ui_event(
+                                                    &bridge,
+                                                    &focus.owner,
+                                                    focus.token,
+                                                    &panel_key_str,
+                                                    &focus.widget_id,
+                                                    UiMenuEventKind::GridDropped,
+                                                    focus.grid_slot as i32,
+                                                    0.0,
+                                                    moved_id,
+                                                    drag.from_slot,
+                                                    focus.grid_slot,
+                                                );
+                                            }
+                                            drop_drag = true;
+                                            panel.dirty = true;
+                                        }
+                                    } else if let Some(slot) = g.slots.iter().find(|s| s.index == focus.grid_slot) {
+                                        new_drag = Some(GridDragState {
+                                            owner: focus.owner.clone(),
+                                            token: focus.token,
+                                            widget_id: focus.widget_id.clone(),
+                                            from_slot: focus.grid_slot,
+                                            item_id: slot.item_id.clone(),
+                                        });
+                                        panel.dirty = true;
+                                    }
+                                }
+                                _ => {}
                             }
                         }
-                        _ => {}
                     }
                 }
             }
@@ -2854,5 +3019,145 @@ mod tests {
         state.free_preview_slot(allocated[0]);
         assert_eq!(state.active_preview_count(), MAX_GLOBAL_PREVIEW_3D - 1);
         assert_eq!(state.alloc_preview_slot(), Some(allocated[0]));
+    }
+
+    #[test]
+    fn scroll_list_keyboard_navigation_and_hidden_tab_focus_rejection() {
+        use fnv_codemod::phase3f::{UiListItem, UiScrollListSpec};
+
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins);
+        app.init_resource::<Assets<Mesh>>();
+        app.init_resource::<Assets<StandardMaterial>>();
+        app.init_resource::<Assets<Image>>();
+        app.init_resource::<ButtonInput<KeyCode>>();
+        app.init_resource::<ButtonInput<MouseButton>>();
+        app.add_message::<KeyboardInput>();
+        app.add_message::<MouseMotion>();
+        app.add_message::<MouseWheel>();
+        let bridge = Phase3fBridge::new();
+        app.insert_resource(bridge.clone());
+        app.add_plugins(CodemodUiMenusPlugin);
+
+        let own = owner("cyberware");
+        let tok = HandleToken::new(2).unwrap();
+        bridge.apply_actions(&[
+            Phase3fAction::Command {
+                owner: own.clone(),
+                command: Phase3fCommand::CreatePanel {
+                    token: tok,
+                    spec: sample_panel_spec(true),
+                },
+            },
+            Phase3fAction::Command {
+                owner: own.clone(),
+                command: Phase3fCommand::UpsertWidget {
+                    token: tok,
+                    widget: UiWidgetSpec {
+                        widget_id: "tabs".into(),
+                        kind: UiWidgetKind::Tabs(UiTabsSpec {
+                            labels: vec!["TabA".into(), "TabB".into()],
+                            active_index: 0,
+                        }),
+                        parent_tab: None,
+                        order: 0,
+                        grid_span: 2,
+                    },
+                },
+            },
+            Phase3fAction::Command {
+                owner: own.clone(),
+                command: Phase3fCommand::UpsertWidget {
+                    token: tok,
+                    widget: UiWidgetSpec {
+                        widget_id: "list".into(),
+                        kind: UiWidgetKind::ScrollList(UiScrollListSpec {
+                            items: vec![
+                                UiListItem { id: "a".into(), label: "Item A".into(), sublabel: None, badge: None },
+                                UiListItem { id: "b".into(), label: "Item B".into(), sublabel: None, badge: None },
+                                UiListItem { id: "c".into(), label: "Item C".into(), sublabel: None, badge: None },
+                                UiListItem { id: "d".into(), label: "Item D".into(), sublabel: None, badge: None },
+                            ],
+                            selected_id: Some("a".into()),
+                            max_height_px: 70.0, // 2 visible rows
+                        }),
+                        parent_tab: Some(0),
+                        order: 1,
+                        grid_span: 1,
+                    },
+                },
+            },
+            Phase3fAction::Command {
+                owner: own.clone(),
+                command: Phase3fCommand::UpsertWidget {
+                    token: tok,
+                    widget: UiWidgetSpec {
+                        widget_id: "tab_b_btn".into(),
+                        kind: UiWidgetKind::Button(UiButtonSpec {
+                            label: "Tab B Action".into(),
+                            enabled: true,
+                            accent: true,
+                        }),
+                        parent_tab: Some(1),
+                        order: 2,
+                        grid_span: 1,
+                    },
+                },
+            },
+        ]);
+        app.update();
+
+        // Focus ScrollList via Tab, then step Right twice ("a" -> "b" -> "c") and confirm with Enter.
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Tab);
+        app.update();
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().reset_all();
+        for _ in 0..2 {
+            app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::ArrowRight);
+            app.update();
+            app.world_mut().resource_mut::<ButtonInput<KeyCode>>().reset_all();
+        }
+        let evs = bridge.drain_pending_events();
+        assert!(evs.iter().any(|e| e.widget_id == "list" && e.kind == UiMenuEventKind::ListSelected && e.text_value == "c" && e.int_value == 2));
+        // Scroll offset kept item index 2 ("c") visible in the 2-row viewport (offset >= 1).
+        let scroll_off = app
+            .world()
+            .resource::<CodemodUiMenusState>()
+            .panels
+            .get(&(own.clone(), tok))
+            .and_then(|p| p.list_scroll.get("list").copied())
+            .unwrap_or(0);
+        assert!(scroll_off >= 1, "expected scroll offset to track selected item, got {scroll_off}");
+
+        // Confirm with Enter emits ListSelected for "c".
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Enter);
+        app.update();
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().reset_all();
+        let confirm_evs = bridge.drain_pending_events();
+        assert!(confirm_evs.iter().any(|e| e.widget_id == "list" && e.kind == UiMenuEventKind::ListSelected && e.text_value == "c"));
+
+        // Switch to Tab 1 via SetWidgetValue::ActiveTab -> stale focus on Tab 0 "list" MUST clear!
+        bridge.apply_actions(&[Phase3fAction::Command {
+            owner: own.clone(),
+            command: Phase3fCommand::SetWidgetValue {
+                token: tok,
+                widget_id: "tabs".into(),
+                value: UiWidgetValue::ActiveTab(1),
+            },
+        }]);
+        app.update();
+        assert!(app.world().resource::<CodemodUiMenusState>().focused.is_none());
+
+        // Even if focus were stale on inactive Tab 0 widget, pressing ArrowRight/Enter must NOT emit events for it.
+        app.world_mut().resource_mut::<CodemodUiMenusState>().focused = Some(FocusTarget {
+            owner: own.clone(),
+            token: tok,
+            widget_id: "list".into(),
+            grid_slot: 0,
+        });
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::ArrowRight);
+        app.update();
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().reset_all();
+        assert!(bridge.drain_pending_events().is_empty());
+        assert!(app.world().resource::<CodemodUiMenusState>().focused.is_none());
     }
 }
