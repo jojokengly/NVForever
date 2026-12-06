@@ -1887,11 +1887,14 @@ fn spawn_unturned(p: &mut ChildSpawnerCommands, piece: &Piece, ctx: &Ctx<'_>, pi
         }
         Look::Model { .. } => Some(model::spawn(p, node, piece.tile, model?, colour)),
         Look::Text { string, font, wrap, alignment, scale } => {
+            let factor = ctx.text_scale * scale;
+            if factor < 0.01 {
+                return None;
+            }
             let face = ctx.fonts.text_face(*font, ctx.sharp)?;
             let id = p
                 .spawn((node, Pickable::IGNORE))
                 .with_children(|t| {
-                    let factor = ctx.text_scale * scale;
                     let _units=interface::units_at(interface::unit_scale()*factor);
                     let wrap=wrap.map(|w|w/f64::from(factor));
                     let width=piece.rect.width/f64::from(factor);
