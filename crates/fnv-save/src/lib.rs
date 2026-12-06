@@ -269,11 +269,20 @@ pub struct SaveBody<G> {
     pub codemods: BTreeMap<String, CodeModSaveState>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_runtime_forms_v1")]
     pub runtime_forms_v1: Option<RuntimeFormsSection>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_codemod_world_v1")]
+    pub codemod_world_v1: Option<CodemodWorldSection>,
 }
 
 impl<G> SaveBody<G> {
     pub fn new(game: G, engine: EngineSnapshot) -> Self {
-        Self { format: BODY_FORMAT.into(), game, engine, codemods: BTreeMap::new(), runtime_forms_v1: None }
+        Self {
+            format: BODY_FORMAT.into(),
+            game,
+            engine,
+            codemods: BTreeMap::new(),
+            runtime_forms_v1: None,
+            codemod_world_v1: None,
+        }
     }
 }
 
@@ -371,6 +380,151 @@ impl RuntimeFormsSection {
     pub fn is_empty(&self) -> bool {
         self.bindings.is_empty()
     }
+}
+
+pub const MAX_CODEMOD_WORLD_QUESTS: usize = 256;
+pub const MAX_CODEMOD_QUEST_OBJECTIVES: usize = 64;
+pub const MAX_CODEMOD_WORLD_MARKERS: usize = 512;
+pub const MAX_CODEMOD_ACTIVE_EFFECTS: usize = 256;
+const MAX_CODEMOD_LOG_LEN: usize = 4096;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SavedCodemodObjective {
+    pub obj_id: u32,
+    pub text: String,
+    /// 0 = active, 1 = completed, 2 = failed.
+    pub state: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_worldspace: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_pos: Option<[f32; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_ref: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SavedCodemodQuest {
+    pub mod_id: String,
+    pub quest_key: String,
+    pub stage: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_entry: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub objectives: Vec<SavedCodemodObjective>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedCodemodMarker {
+    pub mod_id: String,
+    pub marker_key: String,
+    pub discovered: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SavedCodemodEffect {
+    pub mod_id: String,
+    pub effect_key: String,
+    pub actor_ref: u32,
+    pub magnitude: f32,
+    pub remaining_secs: f32,
+    #[serde(default)]
+    pub tick_accum: f32,
+}
+
+/// Versioned `codemod_world_v1` section in `.nvfsave` for Phase 2C.1 quests,
+/// map markers, and active timed status effects. Entries for uninstalled mods
+/// are retained as inert tombstones without affecting gameplay.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct CodemodWorldSection {
+    pub version: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quests: Vec<SavedCodemodQuest>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub markers: Vec<SavedCodemodMarker>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_effects: Vec<SavedCodemodEffect>,
+}
+
+impl CodemodWorldSection {
+    pub const CURRENT_VERSION: u32 = 1;
+
+    pub fn is_empty(&self) -> bool {
+        self.quests.is_empty() && self.markers.is_empty() && self.active_effects.is_empty()
+    }
+}
+
+fn deserialize_codemod_world_v1<'de, D>(deserializer: D) -> Result<Option<CodemodWorldSection>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let Some(section) = Option::<CodemodWorldSection>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    if section.version != CodemodWorldSection::CURRENT_VERSION {
+        return Err(serde::de::Error::custom(format!(
+            "unsupported codemod_world_v1 version {}",
+            section.version
+        )));
+    }
+    if section.quests.len() > MAX_CODEMOD_WORLD_QUESTS {
+        return Err(serde::de::Error::custom("codemod_world_v1 quests count exceeds cap"));
+    }
+    if section.markers.len() > MAX_CODEMOD_WORLD_MARKERS {
+        return Err(serde::de::Error::custom("codemod_world_v1 markers count exceeds cap"));
+    }
+    if section.active_effects.len() > MAX_CODEMOD_ACTIVE_EFFECTS {
+        return Err(serde::de::Error::custom("codemod_world_v1 active_effects count exceeds cap"));
+    }
+    for q in &section.quests {
+        if q.mod_id.is_empty() || q.mod_id.len() > MAX_RUNTIME_MOD_ID_LEN {
+            return Err(serde::de::Error::custom("codemod_world_v1 quest invalid mod_id"));
+        }
+        if q.quest_key.is_empty() || q.quest_key.len() > MAX_RUNTIME_KEY_LEN {
+            return Err(serde::de::Error::custom("codemod_world_v1 quest invalid quest_key"));
+        }
+        if q.log_entry.as_ref().is_some_and(|l| l.len() > MAX_CODEMOD_LOG_LEN) {
+            return Err(serde::de::Error::custom("codemod_world_v1 quest log_entry too long"));
+        }
+        if q.objectives.len() > MAX_CODEMOD_QUEST_OBJECTIVES {
+            return Err(serde::de::Error::custom("codemod_world_v1 quest objectives count exceeds cap"));
+        }
+        for o in &q.objectives {
+            if o.text.len() > MAX_RUNTIME_NAME_LEN || o.state > 2 {
+                return Err(serde::de::Error::custom("codemod_world_v1 invalid objective"));
+            }
+            if let Some(p) = o.target_pos {
+                if !p.iter().all(|v| v.is_finite()) {
+                    return Err(serde::de::Error::custom("codemod_world_v1 non-finite objective pos"));
+                }
+            }
+        }
+    }
+    for m in &section.markers {
+        if m.mod_id.is_empty() || m.mod_id.len() > MAX_RUNTIME_MOD_ID_LEN {
+            return Err(serde::de::Error::custom("codemod_world_v1 marker invalid mod_id"));
+        }
+        if m.marker_key.is_empty() || m.marker_key.len() > MAX_RUNTIME_KEY_LEN {
+            return Err(serde::de::Error::custom("codemod_world_v1 marker invalid marker_key"));
+        }
+    }
+    for e in &section.active_effects {
+        if e.mod_id.is_empty() || e.mod_id.len() > MAX_RUNTIME_MOD_ID_LEN {
+            return Err(serde::de::Error::custom("codemod_world_v1 effect invalid mod_id"));
+        }
+        if e.effect_key.is_empty() || e.effect_key.len() > MAX_RUNTIME_KEY_LEN {
+            return Err(serde::de::Error::custom("codemod_world_v1 effect invalid effect_key"));
+        }
+        if e.actor_ref == 0
+            || !e.magnitude.is_finite()
+            || !e.remaining_secs.is_finite()
+            || !e.tick_accum.is_finite()
+            || e.remaining_secs < 0.0
+            || e.magnitude <= 0.0
+        {
+            return Err(serde::de::Error::custom("codemod_world_v1 invalid active effect"));
+        }
+    }
+    Ok(Some(section))
 }
 
 /// Summary of applying `runtime_forms_v1` bindings and tombstones to a loaded save body.

@@ -835,6 +835,8 @@ pub struct Game<'w> {
     holotape: Option<ResMut<'w, crate::holotape::Holotape>>,
     /// The other co-op players (nvforever `coop.rs`): their heads on the maps, travelled to.
     mates: Option<Res<'w, crate::coop_mates::SocialMates>>,
+    p2c1: Option<Res<'w, crate::codemod_p2c1::Phase2c1Bridge>>,
+    p2c: Option<Res<'w, crate::codemod_p2c::Phase2cBridge>>,
 }
 
 /// What the player presses.
@@ -1455,6 +1457,29 @@ impl DataState {
         self.markers.iter().flatten().filter(|m| m.world == world).map(|m| (m.form, m.pos, self.discovered.contains(&m.form))).collect()
     }
 
+    pub fn is_discovered(&self, form: u32) -> bool {
+        self.discovered.contains(&form)
+    }
+
+    pub fn set_codemod_active_quest(&mut self, form: u32) {
+        self.active_quest = Some(form);
+    }
+
+    /// Replace Code Mods 0.2 Phase 2C.1 synthetic map markers in `DataState` without
+    /// disturbing vanilla markers or vanilla discovery state.
+    pub fn sync_codemod_markers(&mut self, codemod_markers: Vec<read::Marker>, discovered: &[u32]) {
+        let base = fnv_codemod::phase2c1::CODEMOD_MARKER_FORM_BASE;
+        let end = fnv_codemod::phase2c1::CODEMOD_MARKER_FORM_END;
+        let list = self.markers.get_or_insert_with(Vec::new);
+        list.retain(|m| m.form < base || m.form >= end);
+        list.extend(codemod_markers);
+        self.discovered.retain(|&id| id < base || id >= end);
+        for &id in discovered {
+            self.discovered.insert(id);
+        }
+        self.marker_worlds = None;
+    }
+
     /// The markers of `world` not found yet that the map does not show either (no
     /// Visible flag, not shown by a script), for the compass's Hide Unmapped Places
     /// tweak [design: docs/design/tweaks.md].
@@ -1739,6 +1764,20 @@ fn lists(st: &mut DataState, game: &Game) -> Lists {
         st.active_quest = g.coop_host_quest.as_ref().map(|h| h.quest.0);
     } else {
         out.quests = player_quests(Some(st), g);
+        if let Some(p2c1) = game.p2c1.as_deref() {
+            if let Some(forced_q) = p2c1.take_force_active_quest() {
+                st.active_quest = Some(forced_q);
+            }
+            for q in p2c1.quests_snapshot() {
+                let done = q.is_done();
+                if g.tweaks.hide_completed_quests && done {
+                    continue;
+                }
+                let seen = st.seen.get(&q.form_id).copied().unwrap_or(st.seen_count + 1);
+                out.quests.push(QuestKey { seen, form: q.form_id, done });
+            }
+            model::sort_quests_with_top(&mut out.quests, g.top_ui_quest().map(|q| q.0));
+        }
     }
     // A script's ForceActiveQuest makes its quest the active one [documented: GECK wiki
     // ForceActiveQuest]; the player's pick afterwards wins again.
@@ -1763,8 +1802,19 @@ fn lists(st: &mut DataState, game: &Game) -> Lists {
             if g.tweaks.hide_read_notes && g.note_read(*n) && st.note_shown != Some(n.0) {
                 continue;
             }
-            let note = st.notes.entry(n.0).or_insert_with(|| read::note(w.lo, w.schema, n.0));
-            if let Some(note) = note {
+            let note = if let Some(cm_note) = game.p2c1.as_deref().and_then(|b| b.note_by_form(n.0)) {
+                Some(read::Note {
+                    form: cm_note.form_id,
+                    name: cm_note.spec.title,
+                    kind: 1,
+                    text: Some(cm_note.spec.text),
+                    image: None,
+                    quest: None,
+                })
+            } else {
+                st.notes.entry(n.0).or_insert_with(|| read::note(w.lo, w.schema, n.0)).clone()
+            };
+            if let Some(note) = note.as_ref() {
                 // The player's tweak takes in every quest under way [design: docs/design/tweaks.md].
                 let under_way = g.tweaks.notes_of_all_quests && note.quest.and_then(|q| g.quests.get_key_value(&FormId(q))).is_some_and(|(q, s)| listed(g, *q, s) && !s.completed && !s.failed);
                 if !st.notes_of_active || (note.quest.is_some() && note.quest == st.active_quest) || under_way {
@@ -2686,11 +2736,48 @@ fn tab_buttons(tab: usize, f: &HintFacts) -> Vec<Button> {
 const CHALLENGES: &str = "Challenges";
 
 fn quest_name(game: &Game, q: u32) -> String {
+    if let Some(cq) = game.p2c1.as_deref().and_then(|b| b.quest_by_form(q)) {
+        return cq.title;
+    }
     game.script.as_ref().and_then(|s| s.rt.as_ref()).and_then(|rt| rt.game.data.quests.get(&FormId(q))).and_then(|d| d.name.clone()).unwrap_or_default()
 }
 
 /// The quest's objectives shown or done, with text: on a co-op guest, the host's.
 fn objectives(game: &Game, q: u32) -> Vec<Row> {
+    if let Some(cq) = game.p2c1.as_deref().and_then(|b| b.quest_by_form(q)) {
+        let mut rows = Vec::new();
+        for o in cq.objectives.values() {
+            let done = matches!(
+                o.state,
+                fnv_codemod::phase2c1::ObjectiveState::Completed
+                    | fnv_codemod::phase2c1::ObjectiveState::Failed
+            );
+            let text = if matches!(o.state, fnv_codemod::phase2c1::ObjectiveState::Failed) {
+                format!("{} (Failed)", o.text)
+            } else {
+                o.text.clone()
+            };
+            rows.push(Row {
+                text,
+                mark: if done { Mark::Filled } else { Mark::Empty },
+                done,
+            });
+        }
+        if let Some(log) = cq.log_entry.as_deref().filter(|s| !s.trim().is_empty()) {
+            rows.push(Row {
+                text: log.trim().to_string(),
+                mark: Mark::None,
+                done: false,
+            });
+        } else if !cq.description.trim().is_empty() {
+            rows.push(Row {
+                text: cq.description.trim().to_string(),
+                mark: Mark::None,
+                done: false,
+            });
+        }
+        return rows;
+    }
     let Some(rt) = game.script.as_ref().and_then(|s| s.rt.as_ref()) else { return Vec::new() };
     let g = &rt.game;
     let Some(def) = g.data.quests.get(&FormId(q)) else { return Vec::new() };
@@ -3784,6 +3871,60 @@ fn quest_targets(st: &mut DataState, game: &Game) -> Vec<Target> {
 fn targets_of(st: &mut DataState, game: &Game, q: u32) -> Vec<Target> {
     let mut out = Vec::new();
     let Some(sim) = game.sim.as_ref() else { return out };
+    if let Some(cq) = game.p2c1.as_deref().and_then(|b| b.quest_by_form(q)) {
+        for o in cq.objectives.values() {
+            if o.state != fnv_codemod::phase2c1::ObjectiveState::Active {
+                continue;
+            }
+            match o.target {
+                fnv_codemod::phase2c1::ObjectiveTarget::None => {}
+                fnv_codemod::phase2c1::ObjectiveTarget::WorldPos {
+                    worldspace,
+                    position,
+                } => {
+                    out.push(Target {
+                        interior: None,
+                        world: worldspace,
+                        pos: position,
+                        form: q,
+                        world_map: true,
+                    });
+                }
+                fnv_codemod::phase2c1::ObjectiveTarget::RefTarget(raw_ref) => {
+                    let resolved = game
+                        .p2c
+                        .as_deref()
+                        .map(|b| b.resolve_world_ref(raw_ref))
+                        .unwrap_or(raw_ref);
+                    let r = FormId(resolved);
+                    if let Some((Some(cell), pos)) = sim
+                        .world
+                        .peek(r)
+                        .map(|s| (s.cell, s.pos))
+                        .or_else(|| sim.refs.get(r).map(|p| (p.cell, p.pos)))
+                    {
+                        match sim.refs.cell_world.get(&cell) {
+                            Some(w) => out.push(Target {
+                                interior: None,
+                                world: w.0,
+                                pos,
+                                form: resolved,
+                                world_map: true,
+                            }),
+                            None => out.push(Target {
+                                interior: Some(cell.0),
+                                world: 0,
+                                pos,
+                                form: resolved,
+                                world_map: true,
+                            }),
+                        }
+                    }
+                }
+            }
+        }
+        return out;
+    }
     let Some(rt) = game.script.as_ref().and_then(|s| s.rt.as_ref()) else { return out };
     let refs = sim.refs;
     let here = game.location.as_deref().map(|l| match l.interior {

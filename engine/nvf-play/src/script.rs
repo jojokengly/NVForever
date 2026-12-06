@@ -2667,6 +2667,18 @@ pub(crate) fn run_scripts(
                     rt.start_frames_before_load = true;
                     #[cfg(test)]
                     startup_tests::note(startup_tests::Hook::Title);
+                    // Phase 2C.1: hydrate `codemod_world_v1` (quests, discovered markers, active effects)
+                    // for loaded mods while keeping uninstalled mods as inert tombstones.
+                    if let Some(b2c1) = code_mods.as_deref().and_then(|l| l.phase2c1_bridge()) {
+                        let active_mods = code_mods
+                            .as_deref()
+                            .map(|l| l.enabled_mod_ids())
+                            .unwrap_or_default();
+                        b2c1.import_world_section(
+                            saved_code_mods.codemod_world_v1.clone(),
+                            &active_mods,
+                        );
+                    }
                     // Phase 2C: restore `runtime_forms_v1` bindings & inert tombstones BEFORE `World::restore`.
                     let snap = if let Some(ref rf_section) = saved_code_mods.runtime_forms_v1 {
                         let active_mods = code_mods

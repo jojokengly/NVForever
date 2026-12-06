@@ -395,6 +395,7 @@ pub struct Sources<'w> {
     sim: ResMut<'w, crate::sim::SimState>,
     script: Option<ResMut<'w, crate::script::ScriptState>>,
     play: Option<Res<'w, crate::PlayWorld>>,
+    p2c1: Option<Res<'w, crate::codemod_p2c1::Phase2c1Bridge>>,
 }
 
 #[derive(SystemParam)]
@@ -553,6 +554,33 @@ pub fn prepare(
     let forms = mem.forms.get_or_insert_with(|| read::Forms::new(play.lo, play.schema));
     let script = src.script.as_mut().map(|s| s.bypass_change_detection());
     let mut snap = read::snapshot(forms, src.sim.bypass_change_detection(), script);
+    if let Some(p2c1) = src.p2c1.as_deref() {
+        for eff in p2c1.player_effect_lines() {
+            let changes: Vec<model::Change> = eff
+                .modifiers
+                .iter()
+                .map(|&(code, delta)| {
+                    let t = forms.value(code);
+                    let label = t.short.filter(|s| !s.is_empty()).unwrap_or(t.name);
+                    model::Change {
+                        value: label,
+                        amount: delta.abs(),
+                        detrimental: delta < 0.0,
+                    }
+                })
+                .collect();
+            let text = model::changes_text(&changes);
+            let cat = match eff.category {
+                fnv_codemod::phase2c1::EffectCategory::Buff => "Buff",
+                fnv_codemod::phase2c1::EffectCategory::Debuff => "Debuff",
+                fnv_codemod::phase2c1::EffectCategory::Chem => "Chem",
+                fnv_codemod::phase2c1::EffectCategory::Disease => "Disease",
+            };
+            let name = format!("{} ({:.0}s)", eff.name, eff.remaining_secs.max(0.0));
+            let text = if text.is_empty() { cat.to_string() } else { text };
+            snap.effects.push(model::EffectLine { name, text });
+        }
+    }
     if mem.long {
         for row in &mut snap.special {
             row.description = long_description();
