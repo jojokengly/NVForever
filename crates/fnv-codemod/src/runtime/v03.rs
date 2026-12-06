@@ -328,6 +328,12 @@ impl coop_net::Host for Data {
         reliable: bool,
     ) -> Result<(), types::Error> {
         self.v03_stage("coop-net", "net.sync", true)?;
+        if peer_id > u32::from(u8::MAX) {
+            return Err(invalid_arg(format!(
+                "peer-id {peer_id} exceeds maximum valid peer id {}",
+                u8::MAX
+            )));
+        }
         phase3a::validate_net_key("channel", &channel).map_err(invalid_arg)?;
         phase3a::validate_channel_payload(&payload, reliable).map_err(invalid_arg)?;
         let cost = channel.len().saturating_add(payload.len());
@@ -417,16 +423,11 @@ impl coop_net::Host for Data {
             .saturating_add(value.len());
         let owner = self.scope.owner.clone();
         let mut state = self.scope.state();
-        if let Some(host) = state.phase3a() {
-            let exists = host
-                .get_replicated_state(&self.id, &table_key, &entry_key)
-                .is_some();
-            if !exists && host.replicated_state_count(&self.id) >= phase3a::MAX_REPLICATED_ENTRIES_PER_MOD {
-                return Err(failed(format!(
-                    "replicated state entry quota ({}) exceeded",
-                    phase3a::MAX_REPLICATED_ENTRIES_PER_MOD
-                )));
-            }
+        if !state.can_insert_replicated_state(&owner, &self.id, &table_key, &entry_key) {
+            return Err(failed(format!(
+                "replicated state entry quota ({}) exceeded",
+                phase3a::MAX_REPLICATED_ENTRIES_PER_MOD
+            )));
         }
         if !state.check_net_rate(&self.id, cost) {
             return Err(failed("co-op mod channel rate limit exceeded"));
@@ -451,8 +452,12 @@ impl coop_net::Host for Data {
         self.require_authoritative_host("delete-replicated-state")?;
         phase3a::validate_net_key("table-key", &table_key).map_err(invalid_arg)?;
         phase3a::validate_net_key("entry-key", &entry_key).map_err(invalid_arg)?;
+        let cost = table_key.len().saturating_add(entry_key.len());
         let owner = self.scope.owner.clone();
         let mut state = self.scope.state();
+        if !state.check_net_rate(&self.id, cost) {
+            return Err(failed("co-op mod channel rate limit exceeded"));
+        }
         state.record_phase3a_command(
             &owner,
             Phase3aCommand::DeleteReplicatedState {
@@ -518,13 +523,17 @@ impl coop_net::Host for Data {
                 phase3a::MAX_REPLICATED_ENTITIES_PER_MOD
             )));
         }
-        if let Some(host) = state.phase3a() {
-            if host.has_replicated_entity_key(&self.id, &validated.entity_key) {
-                return Err(invalid_arg(format!(
-                    "replicated entity key {:?} is already registered",
-                    validated.entity_key
-                )));
-            }
+        if state.has_effective_entity_key(&owner, &self.id, &validated.entity_key) {
+            return Err(invalid_arg(format!(
+                "replicated entity key {:?} is already registered",
+                validated.entity_key
+            )));
+        }
+        let cost = 40usize
+            .saturating_add(validated.entity_key.len())
+            .saturating_add(validated.meta.len());
+        if !state.check_net_rate(&self.id, cost) {
+            return Err(failed("co-op mod channel rate limit exceeded"));
         }
         let token = state
             .insert_handle(
@@ -592,6 +601,9 @@ impl coop_net::Host for Data {
         let token = self.check_replicated_entity_handle(handle)?;
         let owner = self.scope.owner.clone();
         let mut state = self.scope.state();
+        if !state.check_net_rate(&self.id, 16) {
+            return Err(failed("co-op mod channel rate limit exceeded"));
+        }
         state
             .release_handle(&owner, token, owned_handles::HandleKind::ReplicatedEntity)
             .map_err(|e| scope_error(ScopeError::Handle(e)))?;

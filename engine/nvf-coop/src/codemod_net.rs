@@ -8,6 +8,7 @@
 
 use crate::rel::ITEM_MAX;
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 /// Reliable stream item kind reserved for `coop-net` (free `0x60..=0x6F` range).
 pub const CODEMOD_REL: u8 = 0x60;
@@ -114,6 +115,11 @@ const TAG_ENTITY_UPDATE: u8 = 6;
 const TAG_ENTITY_REMOVE: u8 = 7;
 const TAG_MOD_RETIRED: u8 = 8;
 
+/// Whether `s` is a valid printable non-whitespace ASCII key (`1..=MAX_KEY_BYTES`).
+pub fn is_valid_net_key(s: &str) -> bool {
+    !s.is_empty() && s.len() <= MAX_KEY_BYTES && s.bytes().all(|b| (0x21..=0x7E).contains(&b))
+}
+
 fn write_str(out: &mut Vec<u8>, s: &str, max: usize) -> bool {
     if s.len() > max || s.len() > u16::MAX as usize {
         return false;
@@ -121,6 +127,13 @@ fn write_str(out: &mut Vec<u8>, s: &str, max: usize) -> bool {
     out.extend_from_slice(&(s.len() as u16).to_le_bytes());
     out.extend_from_slice(s.as_bytes());
     true
+}
+
+fn write_key(out: &mut Vec<u8>, s: &str) -> bool {
+    if !is_valid_net_key(s) {
+        return false;
+    }
+    write_str(out, s, MAX_KEY_BYTES)
 }
 
 fn write_bytes(out: &mut Vec<u8>, b: &[u8], max: usize) -> bool {
@@ -182,6 +195,11 @@ impl<'a> WireReader<'a> {
         std::str::from_utf8(bytes).ok().map(str::to_owned)
     }
 
+    fn key_bounded(&mut self) -> Option<String> {
+        let s = self.str_bounded(MAX_KEY_BYTES)?;
+        is_valid_net_key(&s).then_some(s)
+    }
+
     fn bytes_bounded(&mut self, max: usize) -> Option<Vec<u8>> {
         let len = usize::from(self.u16()?);
         if len > max {
@@ -203,7 +221,7 @@ impl CodemodWireMsg {
                 out.push(TAG_HANDSHAKE);
                 out.push(mods.len() as u8);
                 for m in mods {
-                    if !write_str(&mut out, &m.mod_id, MAX_KEY_BYTES)
+                    if !write_key(&mut out, &m.mod_id)
                         || !write_str(&mut out, &m.version, 32)
                         || !write_str(&mut out, &m.api, 16)
                     {
@@ -220,9 +238,7 @@ impl CodemodWireMsg {
                 payload,
             } => {
                 out.push(TAG_CHANNEL);
-                if !write_str(&mut out, mod_id, MAX_KEY_BYTES)
-                    || !write_str(&mut out, channel, MAX_KEY_BYTES)
-                {
+                if !write_key(&mut out, mod_id) || !write_key(&mut out, channel) {
                     return None;
                 }
                 match target_peer {
@@ -247,9 +263,9 @@ impl CodemodWireMsg {
                 value,
             } => {
                 out.push(TAG_STATE_SET);
-                if !write_str(&mut out, mod_id, MAX_KEY_BYTES)
-                    || !write_str(&mut out, table_key, MAX_KEY_BYTES)
-                    || !write_str(&mut out, entry_key, MAX_KEY_BYTES)
+                if !write_key(&mut out, mod_id)
+                    || !write_key(&mut out, table_key)
+                    || !write_key(&mut out, entry_key)
                     || !write_bytes(&mut out, value, MAX_VALUE_BYTES)
                 {
                     return None;
@@ -261,9 +277,9 @@ impl CodemodWireMsg {
                 entry_key,
             } => {
                 out.push(TAG_STATE_DELETE);
-                if !write_str(&mut out, mod_id, MAX_KEY_BYTES)
-                    || !write_str(&mut out, table_key, MAX_KEY_BYTES)
-                    || !write_str(&mut out, entry_key, MAX_KEY_BYTES)
+                if !write_key(&mut out, mod_id)
+                    || !write_key(&mut out, table_key)
+                    || !write_key(&mut out, entry_key)
                 {
                     return None;
                 }
@@ -273,13 +289,13 @@ impl CodemodWireMsg {
                     return None;
                 }
                 out.push(TAG_STATE_SNAPSHOT);
-                if !write_str(&mut out, mod_id, MAX_KEY_BYTES) {
+                if !write_key(&mut out, mod_id) {
                     return None;
                 }
                 out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
                 for (t, k, v) in entries {
-                    if !write_str(&mut out, t, MAX_KEY_BYTES)
-                        || !write_str(&mut out, k, MAX_KEY_BYTES)
+                    if !write_key(&mut out, t)
+                        || !write_key(&mut out, k)
                         || !write_bytes(&mut out, v, MAX_VALUE_BYTES)
                     {
                         return None;
@@ -300,9 +316,7 @@ impl CodemodWireMsg {
                     return None;
                 }
                 out.push(TAG_ENTITY_UPDATE);
-                if !write_str(&mut out, mod_id, MAX_KEY_BYTES)
-                    || !write_str(&mut out, entity_key, MAX_KEY_BYTES)
-                {
+                if !write_key(&mut out, mod_id) || !write_key(&mut out, entity_key) {
                     return None;
                 }
                 out.push(*kind);
@@ -319,15 +333,13 @@ impl CodemodWireMsg {
             }
             Self::EntityRemove { mod_id, entity_key } => {
                 out.push(TAG_ENTITY_REMOVE);
-                if !write_str(&mut out, mod_id, MAX_KEY_BYTES)
-                    || !write_str(&mut out, entity_key, MAX_KEY_BYTES)
-                {
+                if !write_key(&mut out, mod_id) || !write_key(&mut out, entity_key) {
                     return None;
                 }
             }
             Self::ModRetired { mod_id } => {
                 out.push(TAG_MOD_RETIRED);
-                if !write_str(&mut out, mod_id, MAX_KEY_BYTES) {
+                if !write_key(&mut out, mod_id) {
                     return None;
                 }
             }
@@ -354,7 +366,7 @@ impl CodemodWireMsg {
                 }
                 let mut mods = Vec::with_capacity(count);
                 for _ in 0..count {
-                    let mod_id = r.str_bounded(MAX_KEY_BYTES)?;
+                    let mod_id = r.key_bounded()?;
                     let version = r.str_bounded(32)?;
                     let api = r.str_bounded(16)?;
                     let hash = r.take(32)?;
@@ -370,8 +382,8 @@ impl CodemodWireMsg {
                 Self::ManifestHandshake { mods }
             }
             TAG_CHANNEL => {
-                let mod_id = r.str_bounded(MAX_KEY_BYTES)?;
-                let channel = r.str_bounded(MAX_KEY_BYTES)?;
+                let mod_id = r.key_bounded()?;
+                let channel = r.key_bounded()?;
                 let has_target = r.u8()?;
                 let target_val = r.u8()?;
                 let target_peer = match has_target {
@@ -390,9 +402,9 @@ impl CodemodWireMsg {
                 }
             }
             TAG_STATE_SET => {
-                let mod_id = r.str_bounded(MAX_KEY_BYTES)?;
-                let table_key = r.str_bounded(MAX_KEY_BYTES)?;
-                let entry_key = r.str_bounded(MAX_KEY_BYTES)?;
+                let mod_id = r.key_bounded()?;
+                let table_key = r.key_bounded()?;
+                let entry_key = r.key_bounded()?;
                 let value = r.bytes_bounded(MAX_VALUE_BYTES)?;
                 Self::StateSet {
                     mod_id,
@@ -402,9 +414,9 @@ impl CodemodWireMsg {
                 }
             }
             TAG_STATE_DELETE => {
-                let mod_id = r.str_bounded(MAX_KEY_BYTES)?;
-                let table_key = r.str_bounded(MAX_KEY_BYTES)?;
-                let entry_key = r.str_bounded(MAX_KEY_BYTES)?;
+                let mod_id = r.key_bounded()?;
+                let table_key = r.key_bounded()?;
+                let entry_key = r.key_bounded()?;
                 Self::StateDelete {
                     mod_id,
                     table_key,
@@ -412,23 +424,23 @@ impl CodemodWireMsg {
                 }
             }
             TAG_STATE_SNAPSHOT => {
-                let mod_id = r.str_bounded(MAX_KEY_BYTES)?;
+                let mod_id = r.key_bounded()?;
                 let count = usize::from(r.u16()?);
                 if count > MAX_SNAPSHOT_ENTRIES {
                     return None;
                 }
                 let mut entries = Vec::with_capacity(count);
                 for _ in 0..count {
-                    let t = r.str_bounded(MAX_KEY_BYTES)?;
-                    let k = r.str_bounded(MAX_KEY_BYTES)?;
+                    let t = r.key_bounded()?;
+                    let k = r.key_bounded()?;
                     let v = r.bytes_bounded(MAX_VALUE_BYTES)?;
                     entries.push((t, k, v));
                 }
                 Self::StateSnapshot { mod_id, entries }
             }
             TAG_ENTITY_UPDATE => {
-                let mod_id = r.str_bounded(MAX_KEY_BYTES)?;
-                let entity_key = r.str_bounded(MAX_KEY_BYTES)?;
+                let mod_id = r.key_bounded()?;
+                let entity_key = r.key_bounded()?;
                 let kind = r.u8()?;
                 if kind > 4 {
                     return None;
@@ -450,12 +462,12 @@ impl CodemodWireMsg {
                 }
             }
             TAG_ENTITY_REMOVE => {
-                let mod_id = r.str_bounded(MAX_KEY_BYTES)?;
-                let entity_key = r.str_bounded(MAX_KEY_BYTES)?;
+                let mod_id = r.key_bounded()?;
+                let entity_key = r.key_bounded()?;
                 Self::EntityRemove { mod_id, entity_key }
             }
             TAG_MOD_RETIRED => {
-                let mod_id = r.str_bounded(MAX_KEY_BYTES)?;
+                let mod_id = r.key_bounded()?;
                 Self::ModRetired { mod_id }
             }
             _ => return None,
@@ -463,15 +475,31 @@ impl CodemodWireMsg {
         r.0.is_empty().then_some(msg)
     }
 
-    /// Encode as an unreliable datagram payload (must fit within `CODEMOD_UNREL_MAX`).
+    /// Encode as an unreliable datagram payload. Only `ChannelMsg` (with
+    /// `payload.len() <= MAX_UNRELIABLE_PAYLOAD`) and `EntityUpdate` may travel
+    /// unreliably, and must fit within `CODEMOD_UNREL_MAX`.
     pub fn encode_unreliable(&self) -> Option<Vec<u8>> {
-        if let Self::ChannelMsg { payload, .. } = self {
-            if payload.len() > MAX_UNRELIABLE_PAYLOAD {
-                return None;
-            }
+        match self {
+            Self::ChannelMsg { payload, .. } if payload.len() <= MAX_UNRELIABLE_PAYLOAD => {}
+            Self::EntityUpdate { .. } => {}
+            _ => return None,
         }
         let encoded = self.encode()?;
         (encoded.len() <= CODEMOD_UNREL_MAX).then_some(encoded)
+    }
+
+    /// Decode an unreliable datagram payload, permitting only `ChannelMsg`
+    /// (`payload.len() <= MAX_UNRELIABLE_PAYLOAD`) and `EntityUpdate`.
+    pub fn decode_unreliable(bytes: &[u8]) -> Option<Self> {
+        if bytes.is_empty() || bytes.len() > CODEMOD_UNREL_MAX {
+            return None;
+        }
+        let msg = Self::decode(bytes)?;
+        match &msg {
+            Self::ChannelMsg { payload, .. } if payload.len() <= MAX_UNRELIABLE_PAYLOAD => Some(msg),
+            Self::EntityUpdate { .. } => Some(msg),
+            _ => None,
+        }
     }
 }
 
@@ -503,6 +531,7 @@ struct PartialStream {
     received: u8,
     chunks: Vec<Option<Vec<u8>>>,
     bytes: usize,
+    last_touch: Instant,
 }
 
 /// Bounded per-peer chunk reassembler for reliable `CODEMOD_REL` items.
@@ -520,9 +549,41 @@ impl ChunkReassembler {
         self.peers.clear();
     }
 
+    /// Evict incomplete streams whose last chunk arrived more than `max_age` ago.
+    pub fn prune_stale(&mut self, now: Instant, max_age: Duration) {
+        self.peers.retain(|_, streams| {
+            streams.retain(|_, s| now.saturating_duration_since(s.last_touch) <= max_age);
+            !streams.is_empty()
+        });
+    }
+
+    fn evict_oldest(peer_map: &mut HashMap<u16, PartialStream>, keep_id: Option<u16>) -> bool {
+        let oldest = peer_map
+            .iter()
+            .filter(|(&id, _)| Some(id) != keep_id)
+            .min_by_key(|(_, s)| s.last_touch)
+            .map(|(&id, _)| id);
+        if let Some(id) = oldest {
+            peer_map.remove(&id);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Feed one reliable item from `peer`. Returns `Some(msg)` when a complete,
     /// valid message is reassembled. Invalid or oversized chunks are dropped.
     pub fn push_item(&mut self, peer: u8, item: &[u8]) -> Option<CodemodWireMsg> {
+        self.push_item_at(peer, item, Instant::now())
+    }
+
+    /// As [`Self::push_item`], using explicit timestamp `now` for deterministic tests.
+    pub fn push_item_at(
+        &mut self,
+        peer: u8,
+        item: &[u8],
+        now: Instant,
+    ) -> Option<CodemodWireMsg> {
         if item.len() < CHUNK_HEADER || item[0] != CODEMOD_REL || item[1] != 0 {
             return None;
         }
@@ -542,12 +603,20 @@ impl ChunkReassembler {
         }
 
         let peer_map = self.peers.entry(peer).or_default();
-        let buffered_bytes: usize = peer_map.values().map(|s| s.bytes).sum();
         if !peer_map.contains_key(&stream_id) {
-            if peer_map.len() >= MAX_PARTIAL_STREAMS_PER_PEER
-                || buffered_bytes.saturating_add(data.len()) > MAX_PARTIAL_BYTES_PER_PEER
+            // Evict oldest incomplete streams if peer hit stream or byte caps so
+            // dropped/stalled streams can never permanently wedge a peer.
+            while peer_map.len() >= MAX_PARTIAL_STREAMS_PER_PEER {
+                if !Self::evict_oldest(peer_map, None) {
+                    return None;
+                }
+            }
+            while peer_map.values().map(|s| s.bytes).sum::<usize>().saturating_add(data.len())
+                > MAX_PARTIAL_BYTES_PER_PEER
             {
-                return None;
+                if !Self::evict_oldest(peer_map, None) {
+                    return None;
+                }
             }
             peer_map.insert(
                 stream_id,
@@ -556,8 +625,19 @@ impl ChunkReassembler {
                     received: 0,
                     chunks: vec![None; count],
                     bytes: 0,
+                    last_touch: now,
                 },
             );
+        }
+
+        // Check total peer budget before mutating; evict oldest OTHER stream if needed.
+        while peer_map.values().map(|s| s.bytes).sum::<usize>().saturating_add(data.len())
+            > MAX_PARTIAL_BYTES_PER_PEER
+        {
+            if !Self::evict_oldest(peer_map, Some(stream_id)) {
+                peer_map.remove(&stream_id);
+                return None;
+            }
         }
 
         let stream = peer_map.get_mut(&stream_id)?;
@@ -565,8 +645,9 @@ impl ChunkReassembler {
             peer_map.remove(&stream_id);
             return None;
         }
+        stream.last_touch = now;
         if stream.chunks[idx].is_none() {
-            if buffered_bytes.saturating_add(data.len()) > MAX_PARTIAL_BYTES_PER_PEER {
+            if stream.bytes.saturating_add(data.len()) > CODEMOD_REL_MAX_MSG {
                 peer_map.remove(&stream_id);
                 return None;
             }
@@ -637,5 +718,104 @@ mod tests {
         };
         assert!(too_big_unrel.encode_unreliable().is_none());
         assert!(too_big_unrel.encode().is_some());
+    }
+
+    #[test]
+    fn decode_unreliable_and_key_validation_reject_forged_frames() {
+        // Reliable-only variants must be rejected by encode_unreliable & decode_unreliable.
+        let state_set = CodemodWireMsg::StateSet {
+            mod_id: "m".into(),
+            table_key: "t".into(),
+            entry_key: "k".into(),
+            value: b"v".to_vec(),
+        };
+        assert!(state_set.encode_unreliable().is_none());
+        let raw_state = state_set.encode().unwrap();
+        assert!(CodemodWireMsg::decode_unreliable(&raw_state).is_none());
+
+        // ChannelMsg with >1200B payload must be rejected by decode_unreliable.
+        let big_ch = CodemodWireMsg::ChannelMsg {
+            mod_id: "m".into(),
+            channel: "c".into(),
+            target_peer: None,
+            sender_peer: 0,
+            payload: vec![1u8; MAX_UNRELIABLE_PAYLOAD + 1],
+        };
+        let raw_big = big_ch.encode().unwrap();
+        assert!(CodemodWireMsg::decode_unreliable(&raw_big).is_none());
+
+        // Valid ChannelMsg & EntityUpdate pass decode_unreliable.
+        let ok_ch = CodemodWireMsg::ChannelMsg {
+            mod_id: "m".into(),
+            channel: "c".into(),
+            target_peer: None,
+            sender_peer: 0,
+            payload: b"ok".to_vec(),
+        };
+        let raw_ok = ok_ch.encode_unreliable().unwrap();
+        assert_eq!(CodemodWireMsg::decode_unreliable(&raw_ok), Some(ok_ch));
+
+        // Empty / whitespace / control-char keys rejected on both encode & decode.
+        for bad_key in ["", "has space", "ctrl\nchar", "non\x7fascii"] {
+            let msg = CodemodWireMsg::ModRetired {
+                mod_id: bad_key.into(),
+            };
+            assert!(msg.encode().is_none());
+            // Hand-craft raw wire frame with invalid key to test decode rejection.
+            let mut raw = vec![TAG_MOD_RETIRED];
+            raw.extend_from_slice(&(bad_key.len() as u16).to_le_bytes());
+            raw.extend_from_slice(bad_key.as_bytes());
+            assert!(CodemodWireMsg::decode(&raw).is_none());
+        }
+    }
+
+    #[test]
+    fn reassembler_evicts_oldest_and_prunes_stale_without_wedging() {
+        let t0 = Instant::now();
+        let mut r = ChunkReassembler::default();
+        // Open MAX_PARTIAL_STREAMS_PER_PEER incomplete streams (chunk 0 of 2 each).
+        for sid in 1..=(MAX_PARTIAL_STREAMS_PER_PEER as u16) {
+            let mut item = vec![CODEMOD_REL, 0];
+            item.extend_from_slice(&sid.to_le_bytes());
+            item.push(0);
+            item.push(2);
+            item.extend_from_slice(&[0u8; 32]);
+            assert!(r.push_item_at(1, &item, t0 + Duration::from_millis(u64::from(sid))).is_none());
+        }
+        // A new complete 2-chunk message must evict the oldest incomplete stream and succeed!
+        let fresh = CodemodWireMsg::ChannelMsg {
+            mod_id: "coop-demo".into(),
+            channel: "chat".into(),
+            target_peer: None,
+            sender_peer: 1,
+            payload: vec![7u8; 1500],
+        };
+        let chunks = encode_reliable_chunks(99, &fresh).unwrap();
+        assert!(chunks.len() >= 2);
+        let mut decoded = None;
+        for c in chunks {
+            if let Some(m) = r.push_item_at(1, &c, t0 + Duration::from_secs(1)) {
+                decoded = Some(m);
+            }
+        }
+        assert_eq!(decoded, Some(fresh));
+
+        // Stale incomplete streams are pruned after max_age.
+        r.prune_stale(t0 + Duration::from_secs(20), Duration::from_secs(15));
+        assert!(r.peers.is_empty());
+
+        // Per-stream size cap: exceeding CODEMOD_REL_MAX_MSG (30 * 1094 = 32820 > 32768) drops the stream cleanly.
+        let mut big_stream = ChunkReassembler::default();
+        let mut dropped = false;
+        for idx in 0..32u8 {
+            let mut item = vec![CODEMOD_REL, 0, 1, 0, idx, 32];
+            item.extend_from_slice(&vec![0xAA; CHUNK_DATA_MAX]);
+            assert!(big_stream.push_item_at(2, &item, t0).is_none());
+            if idx >= 28 && !big_stream.peers.get(&2).is_some_and(|m| m.contains_key(&1)) {
+                dropped = true;
+                break;
+            }
+        }
+        assert!(dropped, "stream exceeding CODEMOD_REL_MAX_MSG must be dropped");
     }
 }

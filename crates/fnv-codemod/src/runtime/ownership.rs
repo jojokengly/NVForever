@@ -143,6 +143,9 @@ enum ScopeAction {
 struct Transaction {
     undo: Vec<Undo>,
     actions: Vec<ScopeAction>,
+    staged_state_sets: BTreeSet<(String, String)>,
+    staged_state_deletes: BTreeSet<(String, String)>,
+    staged_entities: BTreeMap<HandleToken, String>,
 }
 
 /// Registries and adapter shared by every store of one host.
@@ -246,6 +249,75 @@ impl ScopeState {
     pub(super) fn check_net_rate(&mut self, mod_id: &str, bytes: usize) -> bool {
         self.rate_limiter
             .check_and_consume(mod_id, std::time::Instant::now(), bytes)
+    }
+
+    /// Check whether `(table_key, entry_key)` can be inserted without exceeding
+    /// `MAX_REPLICATED_ENTRIES_PER_MOD`, accounting for both committed state and
+    /// same-turn staged sets/deletes.
+    pub(super) fn can_insert_replicated_state(
+        &self,
+        owner: &OwnerScope,
+        mod_id: &str,
+        table_key: &str,
+        entry_key: &str,
+    ) -> bool {
+        let key = (table_key.to_owned(), entry_key.to_owned());
+        let committed_exists = self
+            .phase3a
+            .as_deref()
+            .is_some_and(|h| h.get_replicated_state(mod_id, table_key, entry_key).is_some());
+        let tx = self.open.get(owner);
+        let staged_set = tx.is_some_and(|t| t.staged_state_sets.contains(&key));
+        let staged_del = tx.is_some_and(|t| t.staged_state_deletes.contains(&key));
+        if staged_set || (committed_exists && !staged_del) {
+            return true;
+        }
+        let committed_count = self
+            .phase3a
+            .as_deref()
+            .map_or(0, |h| h.replicated_state_count(mod_id));
+        let added = tx.map_or(0, |t| {
+            t.staged_state_sets
+                .iter()
+                .filter(|(tk, ek)| {
+                    self.phase3a
+                        .as_deref()
+                        .is_none_or(|h| h.get_replicated_state(mod_id, tk, ek).is_none())
+                })
+                .count()
+        });
+        let removed = tx.map_or(0, |t| {
+            t.staged_state_deletes
+                .iter()
+                .filter(|(tk, ek)| {
+                    self.phase3a
+                        .as_deref()
+                        .is_some_and(|h| h.get_replicated_state(mod_id, tk, ek).is_some())
+                })
+                .count()
+        });
+        let effective = committed_count.saturating_add(added).saturating_sub(removed);
+        effective < crate::phase3a::MAX_REPLICATED_ENTRIES_PER_MOD
+    }
+
+    /// Check whether `entity_key` is already registered in committed state or
+    /// earlier in the same guest call transaction.
+    pub(super) fn has_effective_entity_key(
+        &self,
+        owner: &OwnerScope,
+        mod_id: &str,
+        entity_key: &str,
+    ) -> bool {
+        if self
+            .open
+            .get(owner)
+            .is_some_and(|t| t.staged_entities.values().any(|k| k == entity_key))
+        {
+            return true;
+        }
+        self.phase3a
+            .as_deref()
+            .is_some_and(|h| h.has_replicated_entity_key(mod_id, entity_key))
     }
 
     pub(super) fn weather_state(&self) -> WeatherStateSnapshot {
@@ -521,10 +593,40 @@ impl ScopeState {
         command: Phase3aCommand,
     ) {
         match self.open.get_mut(owner) {
-            Some(transaction) => transaction.actions.push(ScopeAction::Phase3a {
-                owner: owner.clone(),
-                command,
-            }),
+            Some(transaction) => {
+                match &command {
+                    Phase3aCommand::SetReplicatedState {
+                        table_key,
+                        entry_key,
+                        ..
+                    } => {
+                        let k = (table_key.clone(), entry_key.clone());
+                        transaction.staged_state_deletes.remove(&k);
+                        transaction.staged_state_sets.insert(k);
+                    }
+                    Phase3aCommand::DeleteReplicatedState {
+                        table_key,
+                        entry_key,
+                    } => {
+                        let k = (table_key.clone(), entry_key.clone());
+                        transaction.staged_state_sets.remove(&k);
+                        transaction.staged_state_deletes.insert(k);
+                    }
+                    Phase3aCommand::RegisterReplicatedEntity { token, spec } => {
+                        transaction
+                            .staged_entities
+                            .insert(*token, spec.entity_key.clone());
+                    }
+                    Phase3aCommand::RemoveReplicatedEntity { token } => {
+                        transaction.staged_entities.remove(token);
+                    }
+                    _ => {}
+                }
+                transaction.actions.push(ScopeAction::Phase3a {
+                    owner: owner.clone(),
+                    command,
+                });
+            }
             None => {
                 if let Some(phase3a) = &self.phase3a {
                     phase3a.apply_actions(&[Phase3aAction::Command {

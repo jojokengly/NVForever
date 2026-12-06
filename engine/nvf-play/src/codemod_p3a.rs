@@ -2,16 +2,18 @@
 //! Co-op & Multiplayer Mod Sync (`coop-net` / `net.sync`) over `nvf-coop`.
 
 use bevy::prelude::*;
+use fnv_codemod::modifiers::OwnerScope;
 use fnv_codemod::owned_handles::HandleToken;
 use fnv_codemod::phase3a::{
-    EventV03, LobbyStatus, LocalModManifest, ModSyncEntry, ModSyncStatus, PeerInfo, Phase3aAction,
-    Phase3aCommand, Phase3aHost, ReplicatedEntityKind, ReplicatedEntityState,
-    MAX_REPLICATED_ENTITIES_PER_MOD, MAX_REPLICATED_ENTRIES_PER_MOD,
+    EventV03, LobbyStatus, LocalModManifest, ModRateBucket, ModSyncEntry, ModSyncStatus, PeerInfo,
+    Phase3aAction, Phase3aCommand, Phase3aHost, ReplicatedEntityKind, ReplicatedEntityState,
+    MAX_REPLICATED_ENTITIES_PER_MOD, MAX_REPLICATED_ENTRIES_PER_MOD, MAX_UNRELIABLE_PAYLOAD_BYTES,
 };
 use fnv_codemod::ScopeEvent;
-use nvf_coop::codemod_net::{CodemodWireMsg, ModManifestWire};
+use nvf_coop::codemod_net::{CodemodWireMsg, ModManifestWire, CODEMOD_REL_MAX_MSG};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
 
 /// Maximum outbound packets buffered before dropping oldest (prevents unbounded growth).
 const MAX_OUTBOUND_QUEUE: usize = 1024;
@@ -81,6 +83,12 @@ struct Phase3aInner {
     entities: BTreeMap<(String, String), InterpolatedEntity>,
     /// Handle token -> `(mod_id, entity_key)` for host-owned entities.
     entity_tokens: BTreeMap<HandleToken, (String, String)>,
+    /// Handle token -> owning `OwnerScope` for finished-handle reclamation.
+    entity_owners: BTreeMap<HandleToken, OwnerScope>,
+    /// Handles retired/evicted externally awaiting `ScopeState::drain_finished_handles`.
+    finished_handles: Vec<(OwnerScope, HandleToken)>,
+    /// Inbound per-`(sender_peer, mod_id)` rate/bandwidth limiter.
+    inbound_limiter: BTreeMap<(u8, String), ModRateBucket>,
     /// Outbound wire packets awaiting transmission by `coop::codemod_sync`.
     outbound: VecDeque<OutboundPacket>,
     /// Pending local events (e.g. from local host mutations or loopback).
@@ -250,6 +258,27 @@ impl Phase3aInner {
         }
     }
 
+    fn peer_matches_local_mod(&self, peer_id: u32, mod_id: &str) -> bool {
+        let Some(local) = self.local_manifests.iter().find(|m| m.mod_id == mod_id) else {
+            return false;
+        };
+        let Some(remote_mods) = self.peer_manifests.get(&peer_id) else {
+            return false;
+        };
+        remote_mods
+            .iter()
+            .any(|r| r.mod_id == local.mod_id && r.version == local.version && r.sha256 == local.sha256)
+    }
+
+    fn check_inbound_rate(&mut self, sender_peer: u8, mod_id: &str, bytes: usize) -> bool {
+        let now = Instant::now();
+        let bucket = self
+            .inbound_limiter
+            .entry((sender_peer, mod_id.to_owned()))
+            .or_insert_with(|| ModRateBucket::new(now));
+        bucket.try_consume(now, bytes)
+    }
+
     fn enqueue_full_snapshot_for(&mut self, peer_id: u8) {
         if !self.is_host {
             return;
@@ -262,12 +291,46 @@ impl Phase3aInner {
                 .or_default()
                 .push((t.clone(), k.clone(), v.clone()));
         }
+        // Pack as many entries as fit strictly within CODEMOD_REL_MAX_MSG into the
+        // initial clearing StateSnapshot, and stream any overflow entries as reliable
+        // StateSet packets so >32 KiB tables (up to 256 x 4 KiB) never drop silently.
+        const SNAPSHOT_BUDGET: usize = CODEMOD_REL_MAX_MSG - 512;
         for (mod_id, entries) in by_mod {
+            let mut initial = Vec::new();
+            let mut overflow = Vec::new();
+            let mut est_bytes = 16usize.saturating_add(mod_id.len());
+            for (t, k, v) in entries {
+                let entry_bytes = 6usize
+                    .saturating_add(t.len())
+                    .saturating_add(k.len())
+                    .saturating_add(v.len());
+                if overflow.is_empty() && est_bytes.saturating_add(entry_bytes) <= SNAPSHOT_BUDGET {
+                    est_bytes = est_bytes.saturating_add(entry_bytes);
+                    initial.push((t, k, v));
+                } else {
+                    overflow.push((t, k, v));
+                }
+            }
             self.push_outbound(OutboundPacket {
                 to: Some(peer_id),
                 reliable: true,
-                wire: CodemodWireMsg::StateSnapshot { mod_id, entries },
+                wire: CodemodWireMsg::StateSnapshot {
+                    mod_id: mod_id.clone(),
+                    entries: initial,
+                },
             });
+            for (table_key, entry_key, value) in overflow {
+                self.push_outbound(OutboundPacket {
+                    to: Some(peer_id),
+                    reliable: true,
+                    wire: CodemodWireMsg::StateSet {
+                        mod_id: mod_id.clone(),
+                        table_key,
+                        entry_key,
+                        value,
+                    },
+                });
+            }
         }
         // Send every replicated entity as a reliable EntityUpdate.
         let entity_wires: Vec<CodemodWireMsg> = self
@@ -312,7 +375,16 @@ impl Phase3aInner {
         for key in ent_keys {
             self.entities.remove(&key);
         }
-        self.entity_tokens.retain(|_, (m, _)| m != mod_id);
+        let retired_tokens: Vec<HandleToken> = self
+            .entity_tokens
+            .iter()
+            .filter(|(_, (m, _))| m == mod_id)
+            .map(|(&tok, _)| tok)
+            .collect();
+        for tok in retired_tokens {
+            self.entity_tokens.remove(&tok);
+            self.entity_owners.remove(&tok);
+        }
         if self.connected && self.is_host {
             self.push_outbound(OutboundPacket {
                 to: None,
@@ -401,11 +473,35 @@ impl Phase3aBridge {
         EventV03::PeerJoined { peer }
     }
 
+    /// Called when a peer's reliable stream resets: re-sends manifest handshake
+    /// and (when host) re-enqueues the full replicated state & entity snapshot.
+    pub fn on_rel_reset(&self, peer_id: u8) {
+        let mut inner = self.lock();
+        if !inner.connected {
+            return;
+        }
+        if !inner.local_manifests.is_empty() {
+            let wire = inner.handshake_wire();
+            let to = if inner.is_host { Some(peer_id) } else { None };
+            inner.push_outbound(OutboundPacket {
+                to,
+                reliable: true,
+                wire,
+            });
+        }
+        if inner.is_host {
+            inner.enqueue_full_snapshot_for(peer_id);
+        }
+    }
+
     /// Called when a peer leaves the lobby.
     pub fn on_peer_left(&self, peer_id: u32) -> EventV03 {
         let mut inner = self.lock();
         inner.peer_manifests.remove(&peer_id);
         inner.peers.retain(|p| p.peer_id != peer_id);
+        if let Ok(pid_u8) = u8::try_from(peer_id) {
+            inner.inbound_limiter.retain(|(p, _), _| *p != pid_u8);
+        }
         EventV03::PeerLeft { peer_id }
     }
 
@@ -419,10 +515,14 @@ impl Phase3aBridge {
         inner.local_peer_id = 0;
         inner.peers.clear();
         inner.peer_manifests.clear();
+        inner.inbound_limiter.clear();
         inner.outbound.clear();
         if was_client {
             inner.replicated_state.clear();
             inner.entities.clear();
+            for (tok, owner) in std::mem::take(&mut inner.entity_owners) {
+                inner.finished_handles.push((owner, tok));
+            }
             inner.entity_tokens.clear();
         }
     }
@@ -479,6 +579,69 @@ impl Phase3aBridge {
         let mut events = Vec::new();
         let authoritative_sender = u32::from(sender_peer);
 
+        // Unreliable channel strictly allows only ChannelMsg (<= 1200B) and EntityUpdate.
+        if !reliable {
+            match &wire {
+                CodemodWireMsg::ChannelMsg { payload, .. }
+                    if payload.len() <= MAX_UNRELIABLE_PAYLOAD_BYTES => {}
+                CodemodWireMsg::EntityUpdate { .. } => {}
+                _ => return events,
+            }
+        }
+
+        // Enforce inbound per-(sender_peer, mod_id) rate & bandwidth budget.
+        let (rate_mod, rate_bytes): (&str, usize) = match &wire {
+            CodemodWireMsg::ManifestHandshake { mods } => ("__handshake__", mods.len() * 64 + 16),
+            CodemodWireMsg::ChannelMsg {
+                mod_id,
+                channel,
+                payload,
+                ..
+            } => (mod_id.as_str(), channel.len().saturating_add(payload.len())),
+            CodemodWireMsg::StateSet {
+                mod_id,
+                table_key,
+                entry_key,
+                value,
+            } => (
+                mod_id.as_str(),
+                table_key
+                    .len()
+                    .saturating_add(entry_key.len())
+                    .saturating_add(value.len()),
+            ),
+            CodemodWireMsg::StateDelete {
+                mod_id,
+                table_key,
+                entry_key,
+            } => (mod_id.as_str(), table_key.len().saturating_add(entry_key.len())),
+            CodemodWireMsg::StateSnapshot { mod_id, entries } => {
+                let b: usize = entries
+                    .iter()
+                    .map(|(t, k, v)| t.len() + k.len() + v.len())
+                    .sum();
+                (mod_id.as_str(), b.min(65_536))
+            }
+            CodemodWireMsg::EntityUpdate {
+                mod_id,
+                entity_key,
+                meta,
+                ..
+            } => (
+                mod_id.as_str(),
+                40usize
+                    .saturating_add(entity_key.len())
+                    .saturating_add(meta.len()),
+            ),
+            CodemodWireMsg::EntityRemove { mod_id, entity_key } => {
+                (mod_id.as_str(), entity_key.len().saturating_add(16))
+            }
+            CodemodWireMsg::ModRetired { mod_id } => (mod_id.as_str(), 16),
+        };
+        if !inner.check_inbound_rate(sender_peer, rate_mod, rate_bytes) {
+            return events;
+        }
+
         match wire {
             CodemodWireMsg::ManifestHandshake { mods } => {
                 inner.peer_manifests.insert(authoritative_sender, mods);
@@ -490,12 +653,15 @@ impl Phase3aBridge {
                 sender_peer: wire_sender,
                 payload,
             } => {
+                if !inner.peer_matches_local_mod(authoritative_sender, &mod_id) {
+                    return events;
+                }
                 if inner.is_host {
                     // Anti-spoof: ALWAYS overwrite sender_peer with the transport peer ID!
                     let stamped_sender = authoritative_sender;
                     match target_peer {
                         None => {
-                            // Broadcast from guest: deliver locally to host AND relay to all other guests.
+                            // Broadcast from guest: deliver locally to host AND relay to matching guests.
                             events.push(EventV03::NetMessage {
                                 target_mod_id: mod_id.clone(),
                                 sender_peer: stamped_sender,
@@ -507,7 +673,11 @@ impl Phase3aBridge {
                                 .peers
                                 .iter()
                                 .filter_map(|p| u8::try_from(p.peer_id).ok())
-                                .filter(|&pid| pid != 0 && pid != sender_peer)
+                                .filter(|&pid| {
+                                    pid != 0
+                                        && pid != sender_peer
+                                        && inner.peer_matches_local_mod(u32::from(pid), &mod_id)
+                                })
                                 .collect();
                             for pid in relay_peers {
                                 inner.push_outbound(OutboundPacket {
@@ -534,8 +704,10 @@ impl Phase3aBridge {
                             });
                         }
                         Some(dst) => {
-                            // Relay to another guest with authoritative sender stamped.
-                            if inner.peers.iter().any(|p| p.peer_id == u32::from(dst)) {
+                            // Relay to another guest only if its manifest also matches `mod_id`.
+                            if inner.peers.iter().any(|p| p.peer_id == u32::from(dst))
+                                && inner.peer_matches_local_mod(u32::from(dst), &mod_id)
+                            {
                                 inner.push_outbound(OutboundPacket {
                                     to: Some(dst),
                                     reliable,
@@ -568,8 +740,11 @@ impl Phase3aBridge {
                 entry_key,
                 value,
             } => {
-                // Strictly host-authoritative: ignore if received on host from a guest!
-                if inner.is_host || sender_peer != 0 {
+                // Strictly host-authoritative and manifest-matched.
+                if inner.is_host
+                    || sender_peer != 0
+                    || !inner.peer_matches_local_mod(0, &mod_id)
+                {
                     return events;
                 }
                 let key = (mod_id.clone(), table_key.clone(), entry_key.clone());
@@ -591,7 +766,10 @@ impl Phase3aBridge {
                 table_key,
                 entry_key,
             } => {
-                if inner.is_host || sender_peer != 0 {
+                if inner.is_host
+                    || sender_peer != 0
+                    || !inner.peer_matches_local_mod(0, &mod_id)
+                {
                     return events;
                 }
                 let key = (mod_id.clone(), table_key.clone(), entry_key.clone());
@@ -605,7 +783,10 @@ impl Phase3aBridge {
                 }
             }
             CodemodWireMsg::StateSnapshot { mod_id, entries } => {
-                if inner.is_host || sender_peer != 0 {
+                if inner.is_host
+                    || sender_peer != 0
+                    || !inner.peer_matches_local_mod(0, &mod_id)
+                {
                     return events;
                 }
                 inner.replicated_state.retain(|(m, _, _), _| m != &mod_id);
@@ -634,7 +815,10 @@ impl Phase3aBridge {
                 meta,
                 seq,
             } => {
-                if inner.is_host || sender_peer != 0 {
+                if inner.is_host
+                    || sender_peer != 0
+                    || !inner.peer_matches_local_mod(0, &mod_id)
+                {
                     return events;
                 }
                 let Some(kind) = ReplicatedEntityKind::from_wire(kind) else {
@@ -684,7 +868,10 @@ impl Phase3aBridge {
                 }
             }
             CodemodWireMsg::EntityRemove { mod_id, entity_key } => {
-                if inner.is_host || sender_peer != 0 {
+                if inner.is_host
+                    || sender_peer != 0
+                    || !inner.peer_matches_local_mod(0, &mod_id)
+                {
                     return events;
                 }
                 let key = (mod_id.clone(), entity_key.clone());
@@ -698,7 +885,10 @@ impl Phase3aBridge {
                 }
             }
             CodemodWireMsg::ModRetired { mod_id } => {
-                if inner.is_host || sender_peer != 0 {
+                if inner.is_host
+                    || sender_peer != 0
+                    || !inner.peer_matches_local_mod(0, &mod_id)
+                {
                     return events;
                 }
                 let removed_state: Vec<_> = inner
@@ -758,18 +948,28 @@ impl Phase3aHost for Phase3aBridge {
                                 continue;
                             };
                             let sender = inner.local_peer_id;
-                            let to = if inner.is_host { Some(dst) } else { None };
-                            inner.push_outbound(OutboundPacket {
-                                to,
-                                reliable: *reliable,
-                                wire: CodemodWireMsg::ChannelMsg {
-                                    mod_id,
-                                    channel: channel.clone(),
-                                    target_peer: Some(dst),
+                            if inner.is_host && dst == 0 {
+                                inner.pending_events.push_back(EventV03::NetMessage {
+                                    target_mod_id: mod_id,
                                     sender_peer: sender,
+                                    channel: channel.clone(),
                                     payload: payload.clone(),
-                                },
-                            });
+                                    reliable: *reliable,
+                                });
+                            } else {
+                                let to = if inner.is_host { Some(dst) } else { None };
+                                inner.push_outbound(OutboundPacket {
+                                    to,
+                                    reliable: *reliable,
+                                    wire: CodemodWireMsg::ChannelMsg {
+                                        mod_id,
+                                        channel: channel.clone(),
+                                        target_peer: Some(dst),
+                                        sender_peer: sender,
+                                        payload: payload.clone(),
+                                    },
+                                });
+                            }
                         }
                         Phase3aCommand::SendToHost {
                             channel,
@@ -832,6 +1032,11 @@ impl Phase3aHost for Phase3aBridge {
                                 continue;
                             }
                             let key = (mod_id.clone(), table_key.clone(), entry_key.clone());
+                            if !inner.replicated_state.contains_key(&key)
+                                && inner.count_mod_state(&mod_id) >= MAX_REPLICATED_ENTRIES_PER_MOD
+                            {
+                                continue;
+                            }
                             inner.replicated_state.insert(key, value.clone());
                             if inner.connected {
                                 inner.push_outbound(OutboundPacket {
@@ -891,6 +1096,7 @@ impl Phase3aHost for Phase3aBridge {
                                 },
                             );
                             inner.entity_tokens.insert(*token, key);
+                            inner.entity_owners.insert(*token, owner.clone());
                             if inner.connected {
                                 inner.push_outbound(OutboundPacket {
                                     to: None,
@@ -964,6 +1170,7 @@ impl Phase3aHost for Phase3aBridge {
                                 continue;
                             }
                             if let Some((m, entity_key)) = inner.entity_tokens.remove(token) {
+                                inner.entity_owners.remove(token);
                                 inner.entities.remove(&(m.clone(), entity_key.clone()));
                                 if inner.connected {
                                     inner.push_outbound(OutboundPacket {
@@ -983,6 +1190,7 @@ impl Phase3aHost for Phase3aBridge {
                     ScopeEvent::HandlesReleased { released, .. } => {
                         for (token, _) in released {
                             if let Some((m, entity_key)) = inner.entity_tokens.remove(token) {
+                                inner.entity_owners.remove(token);
                                 inner.entities.remove(&(m.clone(), entity_key.clone()));
                                 if inner.connected && inner.is_host {
                                     inner.push_outbound(OutboundPacket {
@@ -1075,6 +1283,10 @@ impl Phase3aHost for Phase3aBridge {
         self.lock()
             .entities
             .contains_key(&(mod_id.to_owned(), entity_key.to_owned()))
+    }
+
+    fn drain_finished_handles(&self) -> Vec<(OwnerScope, HandleToken)> {
+        std::mem::take(&mut self.lock().finished_handles)
     }
 }
 
@@ -1535,5 +1747,211 @@ mod tests {
         // Disconnect clears client lobby state cleanly.
         client_bridge.on_disconnected();
         assert!(!client_bridge.lobby_status().connected);
+    }
+
+    #[test]
+    fn phase3a_r1_security_snapshot_pagination_rel_reset_and_loopback() {
+        let host_bridge = Phase3aBridge::new();
+        let client_bridge = Phase3aBridge::new();
+        let manifest_ok = LocalModManifest {
+            mod_id: "coop-demo".into(),
+            version: "1.0.0".into(),
+            api: "0.3".into(),
+            sha256: [0x42; 32],
+        };
+        let manifest_other = LocalModManifest {
+            mod_id: "other-mod".into(),
+            version: "1.0.0".into(),
+            api: "0.3".into(),
+            sha256: [0x77; 32],
+        };
+        host_bridge.set_local_manifests(vec![manifest_ok.clone(), manifest_other.clone()]);
+        client_bridge.set_local_manifests(vec![manifest_ok.clone()]);
+
+        host_bridge.update_lobby_meta(
+            true,
+            true,
+            0,
+            vec![
+                PeerInfo { peer_id: 0, name: "Host".into(), is_host: true, ping_ms: 0 },
+                PeerInfo { peer_id: 1, name: "P1".into(), is_host: false, ping_ms: 1 },
+                PeerInfo { peer_id: 2, name: "P2".into(), is_host: false, ping_ms: 1 },
+            ],
+        );
+        client_bridge.update_lobby_meta(
+            true,
+            false,
+            1,
+            vec![
+                PeerInfo { peer_id: 0, name: "Host".into(), is_host: true, ping_ms: 1 },
+                PeerInfo { peer_id: 1, name: "P1".into(), is_host: false, ping_ms: 0 },
+            ],
+        );
+
+        // Finding #1: Before handshake, client rejects StateSet & host rejects ChannelMsg.
+        assert!(client_bridge
+            .ingest_wire(
+                0,
+                true,
+                CodemodWireMsg::StateSet {
+                    mod_id: "coop-demo".into(),
+                    table_key: "t".into(),
+                    entry_key: "k".into(),
+                    value: b"v".to_vec(),
+                },
+            )
+            .is_empty());
+        assert!(host_bridge
+            .ingest_wire(
+                1,
+                true,
+                CodemodWireMsg::ChannelMsg {
+                    mod_id: "coop-demo".into(),
+                    channel: "c".into(),
+                    target_peer: Some(0),
+                    sender_peer: 1,
+                    payload: b"early".to_vec(),
+                },
+            )
+            .is_empty());
+
+        // Exchange matching handshakes for peer 1 (coop-demo matches; peer 2 has NO manifest -> never relayed!).
+        let _ = host_bridge.ingest_wire(
+            1,
+            true,
+            CodemodWireMsg::ManifestHandshake {
+                mods: vec![ModManifestWire {
+                    mod_id: "coop-demo".into(),
+                    version: "1.0.0".into(),
+                    api: "0.3".into(),
+                    sha256: [0x42; 32],
+                }],
+            },
+        );
+        let _ = client_bridge.ingest_wire(
+            0,
+            true,
+            CodemodWireMsg::ManifestHandshake {
+                mods: vec![ModManifestWire {
+                    mod_id: "coop-demo".into(),
+                    version: "1.0.0".into(),
+                    api: "0.3".into(),
+                    sha256: [0x42; 32],
+                }],
+            },
+        );
+
+        // Finding #1: Unreliable StateSet / ModRetired must be rejected in ingest_wire!
+        assert!(client_bridge
+            .ingest_wire(
+                0,
+                false,
+                CodemodWireMsg::StateSet {
+                    mod_id: "coop-demo".into(),
+                    table_key: "t".into(),
+                    entry_key: "k".into(),
+                    value: b"forged-unrel".to_vec(),
+                },
+            )
+            .is_empty());
+
+        // Finding #1: Host broadcast relay skips peer 2 (no matching manifest) and rejects mismatched mod_id.
+        let _ = host_bridge.drain_outbound();
+        let evs = host_bridge.ingest_wire(
+            1,
+            true,
+            CodemodWireMsg::ChannelMsg {
+                mod_id: "coop-demo".into(),
+                channel: "c".into(),
+                target_peer: None,
+                sender_peer: 1,
+                payload: b"ok".to_vec(),
+            },
+        );
+        assert_eq!(evs.len(), 1);
+        assert!(host_bridge.drain_outbound().is_empty(), "peer 2 without matching manifest must not receive relay");
+
+        // Finding #1: Inbound per-(peer, mod) rate limiter drops flood cleanly.
+        let mut accepted = 0usize;
+        for _ in 0..80 {
+            let e = host_bridge.ingest_wire(
+                1,
+                false,
+                CodemodWireMsg::ChannelMsg {
+                    mod_id: "coop-demo".into(),
+                    channel: "spam".into(),
+                    target_peer: Some(0),
+                    sender_peer: 1,
+                    payload: b"x".to_vec(),
+                },
+            );
+            accepted += e.len();
+        }
+        assert!(accepted <= 64, "inbound rate limiter must cap flood at <= 64 msgs/s, got {accepted}");
+
+        // Finding #4 & #6: >32 KiB replicated state (20 x 3000B = 60 KiB) syncs cleanly via
+        // paginated StateSnapshot + overflow StateSet on on_rel_reset!
+        let owner = OwnerScope {
+            session: SessionEpoch(1),
+            mod_id: Arc::from("coop-demo"),
+            tier: TierKind::Gameplay,
+            generation: InstanceGeneration(1),
+        };
+        for i in 0..20 {
+            host_bridge.apply_actions(&[Phase3aAction::Command {
+                owner: owner.clone(),
+                command: Phase3aCommand::SetReplicatedState {
+                    table_key: "big".into(),
+                    entry_key: format!("entry-{i:02}"),
+                    value: vec![i as u8; 3000],
+                },
+            }]);
+        }
+        let _ = host_bridge.drain_outbound();
+        host_bridge.on_rel_reset(1);
+        let reset_pkts = host_bridge.drain_outbound();
+        assert!(reset_pkts.len() >= 12, "60 KiB snapshot must split into snapshot + overflow StateSet packets");
+        for pkt in reset_pkts {
+            // Every single packet must encode cleanly within CODEMOD_REL_MAX_MSG!
+            assert!(pkt.wire.encode().is_some(), "every paginated snapshot packet must encode");
+            let _ = client_bridge.ingest_wire(0, true, pkt.wire);
+        }
+        for i in 0..20 {
+            assert_eq!(
+                client_bridge.get_replicated_state("coop-demo", "big", &format!("entry-{i:02}")),
+                Some(vec![i as u8; 3000]),
+                "overflow entry {i} must arrive intact"
+            );
+        }
+
+        // Finding #6: Host SendToPeer(0) loops back via pending_events.
+        host_bridge.apply_actions(&[Phase3aAction::Command {
+            owner: owner.clone(),
+            command: Phase3aCommand::SendToPeer {
+                peer_id: 0,
+                channel: "self".into(),
+                payload: b"loop".to_vec(),
+                reliable: true,
+            },
+        }]);
+        let pending = host_bridge.drain_pending_events();
+        assert!(pending.iter().any(|e| matches!(
+            e,
+            EventV03::NetMessage { sender_peer: 0, channel, payload, .. }
+            if channel == "self" && payload == b"loop"
+        )));
+
+        // Finding #5: apply_actions enforces MAX_REPLICATED_ENTRIES_PER_MOD (256 cap).
+        for i in 0..(MAX_REPLICATED_ENTRIES_PER_MOD + 20) {
+            host_bridge.apply_actions(&[Phase3aAction::Command {
+                owner: owner.clone(),
+                command: Phase3aCommand::SetReplicatedState {
+                    table_key: "cap".into(),
+                    entry_key: format!("k{i}"),
+                    value: b"1".to_vec(),
+                },
+            }]);
+        }
+        assert_eq!(host_bridge.replicated_state_count("coop-demo"), MAX_REPLICATED_ENTRIES_PER_MOD);
     }
 }

@@ -440,3 +440,95 @@ end
         "staged Phase 3A commands must roll back on init error"
     );
 }
+
+#[test]
+fn phase3a_r1_fixes_rate_limits_same_turn_quotas_and_peer_id_bounds() {
+    let dir = tempdir().unwrap();
+
+    // 1. peer_id > 255 rejected with invalid-arg; same-turn duplicate entity_key rejected with invalid-arg;
+    //    rate limit enforced on delete_replicated_state & register/remove_replicated_entity.
+    let script = format!(
+        r#"
+function on_init()
+    -- Finding #6: peer_id > 255 rejected
+    local ok_p, err_p = coop_net.send_to_peer(256, "ch", "hi", true)
+    assert(ok_p == nil and err_p.code == "invalid-arg", "expected invalid-arg for peer_id > 255")
+
+    -- Finding #5: same-turn duplicate entity_key rejected synchronously
+    local h1, e1 = coop_net.register_replicated_entity({{
+        entity_key = "dup-key",
+        kind = "prop",
+        pos = {{ x = 0, y = 0, z = 0 }},
+        rot = {{ x = 0, y = 0, z = 0, w = 1 }},
+    }})
+    assert(h1 ~= nil, "first register should succeed")
+    local h2, e2 = coop_net.register_replicated_entity({{
+        entity_key = "dup-key",
+        kind = "prop",
+        pos = {{ x = 1, y = 0, z = 0 }},
+        rot = {{ x = 0, y = 0, z = 0, w = 1 }},
+    }})
+    assert(h2 == nil and e2.code == "invalid-arg", "same-turn duplicate entity_key must be rejected")
+
+    -- Finding #2: delete_replicated_state & register_replicated_entity enforce outbound rate limit
+    local rejected = 0
+    for i = 1, {} do
+        local ok, err = coop_net.delete_replicated_state("t", "k" .. tostring(i))
+        if not ok then
+            assert(err.code == "failed", "expected failed on delete rate limit")
+            rejected = rejected + 1
+        end
+    end
+    assert(rejected >= 1, "delete_replicated_state must enforce outbound rate limit")
+    local h3, e3 = coop_net.register_replicated_entity({{
+        entity_key = "post-flood",
+        kind = "prop",
+        pos = {{ x = 0, y = 0, z = 0 }},
+        rot = {{ x = 0, y = 0, z = 0, w = 1 }},
+    }})
+    assert(h3 == nil and e3.code == "failed", "register_replicated_entity must enforce outbound rate limit")
+    local ok_r, e_r = coop_net.remove_replicated_entity(h1)
+    assert(ok_r == nil and e_r.code == "failed", "remove_replicated_entity must enforce outbound rate limit")
+end
+"#,
+        MAX_MSGS_PER_SEC + 5
+    );
+    let pkg = write_p3a_package(
+        dir.path(),
+        "p3a-r1-checks",
+        GuestKind::Luau,
+        "0.3",
+        r#""net.sync""#,
+        Some(&script),
+    );
+    let world = WorldFixture::new();
+    let mut game = world.game();
+    let mut host = Host::new(None, 9, Duration::ZERO).unwrap();
+    host.load_package_in_game(&pkg, dir.path(), None, &mut game)
+        .unwrap();
+
+    // 2. Finding #5: same-turn replicated state quota (256) enforced synchronously via ScopeState.
+    let mut scope = crate::runtime::ownership::ScopeState::default();
+    let owner = crate::modifiers::OwnerScope {
+        session: crate::modifiers::SessionEpoch(1),
+        mod_id: std::sync::Arc::from("quota-mod"),
+        tier: crate::modifiers::TierKind::Gameplay,
+        generation: crate::modifiers::InstanceGeneration(1),
+    };
+    scope.begin(&owner);
+    for i in 0..crate::phase3a::MAX_REPLICATED_ENTRIES_PER_MOD {
+        let k = format!("k{i}");
+        assert!(scope.can_insert_replicated_state(&owner, "quota-mod", "t", &k));
+        scope.record_phase3a_command(
+            &owner,
+            Phase3aCommand::SetReplicatedState {
+                table_key: "t".into(),
+                entry_key: k,
+                value: b"v".to_vec(),
+            },
+        );
+    }
+    // 257th distinct key in same turn must be rejected, while updating existing key is allowed!
+    assert!(!scope.can_insert_replicated_state(&owner, "quota-mod", "t", "k_overflow"));
+    assert!(scope.can_insert_replicated_state(&owner, "quota-mod", "t", "k0"));
+}

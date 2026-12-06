@@ -40,7 +40,11 @@ pub(super) fn pump(
     let inbound_unrel = std::mem::take(&mut coop.codemod.inbound_unrel);
     let rel_resets = std::mem::take(&mut coop.codemod.rel_resets);
 
-    let connected = coop.link.is_some();
+    let is_host = coop.is_host();
+    let guest_peer_id = coop.link.as_ref().and_then(nvf_coop::net::Link::id);
+    // Treat a guest as connected only once Welcomed (`link.id().is_some()`), so we
+    // never misreport `local_peer_id == 0` or skip host `pid == 0` before handshake.
+    let connected = coop.link.is_some() && (is_host || guest_peer_id.is_some());
     if !connected {
         if coop.codemod.was_connected {
             coop.codemod.was_connected = false;
@@ -55,14 +59,10 @@ pub(super) fn pump(
         return;
     }
 
-    let is_host = coop.is_host();
     let local_peer_id = if is_host {
         0u32
     } else {
-        coop.link
-            .as_ref()
-            .and_then(nvf_coop::net::Link::id)
-            .map_or(0, u32::from)
+        u32::from(guest_peer_id.expect("checked guest_peer_id"))
     };
     let rtts: HashMap<u8, u32> = coop
         .link
@@ -138,18 +138,21 @@ pub(super) fn pump(
 
     for peer_id in rel_resets {
         coop.codemod.reassembler.reset_peer(peer_id);
-        if bridge.has_net_sync_mods() {
-            bridge.send_handshake(if is_host { Some(peer_id) } else { None });
-        }
+        bridge.on_rel_reset(peer_id);
     }
 
+    let now = std::time::Instant::now();
+    coop.codemod
+        .reassembler
+        .prune_stale(now, std::time::Duration::from_secs(15));
+
     for (sender, item) in inbound_rel {
-        if let Some(wire) = coop.codemod.reassembler.push_item(sender, &item) {
+        if let Some(wire) = coop.codemod.reassembler.push_item_at(sender, &item, now) {
             events_to_dispatch.extend(bridge.ingest_wire(sender, true, wire));
         }
     }
     for (sender, payload) in inbound_unrel {
-        if let Some(wire) = CodemodWireMsg::decode(&payload) {
+        if let Some(wire) = CodemodWireMsg::decode_unreliable(&payload) {
             events_to_dispatch.extend(bridge.ingest_wire(sender, false, wire));
         }
     }
