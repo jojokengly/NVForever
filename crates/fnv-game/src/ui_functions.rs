@@ -76,11 +76,13 @@ fn set_script_value(g: &mut Game<'_>, path: &str, count: Count, value: Value) ->
         g.ui_tree.set_trait(tile, "visible", value);
         return true;
     }
-    let Value::Num(_) = &value else { return false };
-    let Some((tile, name)) = g.ui_tree.missing_user_trait_target(path, count)
-        .or_else(|| g.ui_tree.missing_builtin_numeric_trait_target(path, count))
-        .filter(|&(tile, _)| accepts_missing_trait(g, tile))
-    else {
+    let target = match &value {
+        Value::Num(_) => g.ui_tree.missing_user_trait_target(path, count)
+            .or_else(|| g.ui_tree.missing_builtin_numeric_trait_target(path, count)),
+        Value::Str(_) => g.ui_tree.missing_user_trait_target(path, count),
+        _ => None,
+    };
+    let Some((tile, name)) = target.filter(|&(tile, _)| accepts_missing_trait(g, tile)) else {
         return false;
     };
     g.ui_tree.set_trait(tile, name, value);
