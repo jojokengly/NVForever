@@ -1800,6 +1800,10 @@ pub struct TransmissionAnchorAssets {
     material: Handle<NifMaterial>,
 }
 
+/// Render layers the anchor is in: every layer a view of the game uses, up to the seamless
+/// doors places' slot C layers (32, 33; nvforever `place_layers.rs`) [design, #5771].
+const ANCHOR_LAYERS: usize = 34;
+
 impl FromWorld for TransmissionAnchorAssets {
     fn from_world(world: &mut World) -> Self {
         use bevy::asset::RenderAssetUsages;
