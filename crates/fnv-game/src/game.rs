@@ -3159,6 +3159,11 @@ pub struct GameSnapshot {
     /// ModExtraMiscStat, "Stats and their values are stored in the save"].
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra_misc_stats: BTreeMap<String, f64>,
+    /// ShowOff's persistent aux timers (`!name.starts_with('*')`), re-anchored to the
+    /// restored clock/frame counter on load [documented: GECK wiki `AuxTimerStart` /
+    /// `Auxiliary Variables`; design: `SavedAuxTimer`]. Absent in older saves.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aux_timers: Vec<crate::nvse_jip2::SavedAuxTimer>,
     /// JIP's variables added at run time and the references' extra data [documented:
     /// AddScriptVariable, SetRefExtraData, "saved with the game"] (`crate::nvse_jip10`).
     #[serde(default, skip_serializing_if = "crate::nvse_jip10::Jip10Saved::is_empty")]
@@ -9726,6 +9731,7 @@ impl<'a> Game<'a> {
             form_instances: self.pp.instances.iter().map(|(k, v)| (*k, v.clone())).collect(),
             object_groups: self.anims.asked_all().clone(),
             extra_misc_stats: self.jip2.misc_stats.iter().map(|(k, v)| (k.clone(), *v)).collect(),
+            aux_timers: self.saved_aux_timers(),
             jip10: self.jip10_saved(),
             script_worn: self.script_worn.clone(),
             coop_checked: self.coop_checked.clone(),
@@ -9846,6 +9852,7 @@ impl<'a> Game<'a> {
         g.pp_restore_instances(&s.form_instances);
         g.anims.restore_asked(s.object_groups.clone());
         g.jip2.misc_stats = s.extra_misc_stats.iter().map(|(k, v)| (k.clone(), *v)).collect();
+        g.restore_aux_timers(&s.aux_timers);
         g.restore_jip10(&s.jip10);
         g.awareness.actors = s.awareness.clone();
         g.awareness.forced = s.forced_combat.clone();
