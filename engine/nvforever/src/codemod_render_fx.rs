@@ -463,10 +463,8 @@ fn has_call_cycle(
         for &next in neighbors {
             match color.get(&next).copied().unwrap_or(0) {
                 1 => return true,
-                0 => {
-                    if has_call_cycle(next, graph, color) {
-                        return true;
-                    }
+                0 if has_call_cycle(next, graph, color) => {
+                    return true;
                 }
                 _ => {}
             }
@@ -955,7 +953,7 @@ fn sync_render_fx(
     let dt = time.delta_secs();
     state.elapsed_secs += dt;
 
-    let shown = hud_view.as_deref().map_or(true, |v| v.shown);
+    let shown = hud_view.as_deref().is_none_or(|v| v.shown);
     if let Some(root) = state.hud_root {
         if let Ok(mut vis) = hud_roots.get_mut(root) {
             let want = if shown {
@@ -1538,7 +1536,7 @@ fn sync_render_fx(
         // Snapshot & fold each targeted entity from its unpatched baseline.
         let elapsed = state.elapsed_secs;
         for (entity, specs) in entity_layers {
-            if !state.material_snapshots.contains_key(&entity) {
+            if let std::collections::hash_map::Entry::Vacant(e) = state.material_snapshots.entry(entity) {
                 let Ok(mat_comp) = mesh_mats.get(entity) else {
                     continue;
                 };
@@ -1558,7 +1556,7 @@ fn sync_render_fx(
                 commands
                     .entity(entity)
                     .insert(MeshMaterial3d(snap.cloned_handle.clone()));
-                state.material_snapshots.insert(entity, snap);
+                e.insert(snap);
             }
             if let Some(snap) = state.material_snapshots.get(&entity) {
                 if let Some(mut mat) = materials.get_mut(&snap.cloned_handle) {

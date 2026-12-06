@@ -246,6 +246,7 @@ pub struct TileFonts {
     mod_widths_last_gen: Option<(u64, u64, u64, usize)>,
     unmeasured_cache: Option<(u64, u64, Vec<TileId>)>,
     hud_widths: HashMap<TileId, HudWidth>,
+    #[allow(clippy::type_complexity)]
     widths_last_gen: Option<(u64, Option<(TileId, u64)>, TextMetricsRevision)>,
     width_cursor: Option<fnv_ui::tree::WidthTileCursor>,
     width_work: Vec<TileId>,

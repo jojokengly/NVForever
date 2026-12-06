@@ -1298,7 +1298,7 @@ where
             .get(tex_info.index)
             .ok_or_else(|| format!("glTF texture index {} out of bounds", tex_info.index))?;
         if let Some(img_idx) = tex.source {
-            if !decoded_images.contains_key(&img_idx) {
+            if let std::collections::btree_map::Entry::Vacant(e) = decoded_images.entry(img_idx) {
                 let img = decode_gltf_image(root, buffers, img_idx, parent_dir, read_sibling)?;
                 let img_bytes = img.data.as_deref().map_or(0, <[u8]>::len);
                 budget.texture_bytes = budget
@@ -1311,7 +1311,7 @@ where
                         budget.texture_bytes
                     ));
                 }
-                decoded_images.insert(img_idx, img);
+                e.insert(img);
             }
             Some(img_idx)
         } else {
@@ -1421,7 +1421,9 @@ fn decode_bounded_png(bytes: &[u8]) -> Result<Image, String> {
     let rgba: Vec<u8> = match info.color_type {
         png::ColorType::Rgba => buf[..info.buffer_size()].to_vec(),
         png::ColorType::Rgb => buf[..info.buffer_size()]
-            .chunks_exact(3)
+            .as_chunks::<3>()
+            .0
+            .iter()
             .flat_map(|c| [c[0], c[1], c[2], 255])
             .collect(),
         png::ColorType::Grayscale => buf[..info.buffer_size()]
@@ -1429,7 +1431,9 @@ fn decode_bounded_png(bytes: &[u8]) -> Result<Image, String> {
             .flat_map(|&g| [g, g, g, 255])
             .collect(),
         png::ColorType::GrayscaleAlpha => buf[..info.buffer_size()]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .flat_map(|c| [c[0], c[0], c[0], c[1]])
             .collect(),
         other => return Err(format!("unsupported glTF PNG color type {other:?}")),
@@ -1698,7 +1702,7 @@ fn read_indices(
 
 fn compute_smooth_normals(positions: &[[f32; 3]], indices: &[u32]) -> Vec<[f32; 3]> {
     let mut accum = vec![Vec3::ZERO; positions.len()];
-    for tri in indices.chunks_exact(3) {
+    for tri in indices.as_chunks::<3>().0 {
         let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
         let p0 = Vec3::from_array(positions[i0]);
         let p1 = Vec3::from_array(positions[i1]);

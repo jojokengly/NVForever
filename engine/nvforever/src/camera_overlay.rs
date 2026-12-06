@@ -648,7 +648,7 @@ fn sync_pre_ui_stage(
             }
         }
     } else if let Some(old) = state.pre_ui.take() {
-        teardown_pre_ui(commands, old, images.as_deref_mut());
+        teardown_pre_ui(commands, old, images);
     }
 }
 

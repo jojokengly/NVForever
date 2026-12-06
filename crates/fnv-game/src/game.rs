@@ -322,6 +322,12 @@ pub struct RefExtra {
     /// S.P.E.C.I.A.L. included.
     #[serde(skip_serializing_if = "BTreeMap::is_empty", default)]
     pub av_permanent: BTreeMap<u16, f64>,
+    /// What the script effects of its perk abilities added with ModActorValue, by the
+    /// ability (SPEL) and actor value code: Skilled's script effect adds +5 to each skill
+    /// in ScriptEffectStart and has no ScriptEffectFinish, so the character revision takes
+    /// a removed trait's back (`crate::revision::take_back_trait_mods`, #6142).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty", default)]
+    pub ability_mods: BTreeMap<FormId, BTreeMap<u16, f64>>,
     /// Damage taken per actor value code (DamageActorValue; RestoreActorValue heals it),
     /// S.P.E.C.I.A.L. included. The current value is the permanent value minus this.
     #[serde(skip_serializing_if = "BTreeMap::is_empty", default)]
@@ -2505,6 +2511,15 @@ pub struct Game<'a> {
     pub coop_replay_depth: u8,
     /// Which characters were there for each stage the host set (`crate::coop_joint`).
     pub coop_presence: crate::coop_joint::SessionPresence,
+    /// The companions co-op guests lead, with each leader's own copy of the party's limit
+    /// variables (`crate::coop_companions`): the host's; saved with its game.
+    pub coop_party: crate::coop_companions::Roster,
+    /// A co-op guest's view of its companions and what it asks the host for
+    /// (`crate::coop_companions::View`). Not saved.
+    pub coop_view: crate::coop_companions::View,
+    /// The companions' lines of this load order, found on first use
+    /// (`Game::coop_companion_lines`). Not part of the saved state.
+    pub(crate) coop_companion_cache: std::sync::OnceLock<crate::coop_companions::Lines>,
     /// This load order's unique quest rewards, computed on first use
     /// (`Game::coop_uniques`). Not part of the saved state.
     pub coop_uniques_cache: std::sync::OnceLock<crate::coop_uniques::Uniques>,
@@ -2600,6 +2615,12 @@ pub struct Game<'a> {
     /// A co-op guest's: the host's story, read by the world's scripts ([`crate::coop::HostStory`]).
     /// Not saved.
     pub coop_host_story: crate::coop::HostStory,
+    /// A co-op guest's: the (reading reference, written reference, variable) triples where
+    /// a placed-reference script has written another reference's variable; that same
+    /// reference's script reads its own value from then on, not the host's
+    /// ([`crate::coop::StoryReads`]), so a counter it keeps on another reference advances.
+    /// Another script's write leaves the host's value in place. Not saved.
+    pub(crate) guest_wrote: BTreeSet<(FormId, FormId, u16)>,
     /// On a guest: the host's character name, for "Wait for <host>".
     pub coop_host_name: Option<String>,
     /// On a co-op host: what its scripts gave the player around each completed quest, for
@@ -2663,6 +2684,12 @@ pub struct Game<'a> {
     pub face_from_base: std::collections::BTreeMap<FormId, FormId>,
     /// Inside [`Game::came_through_start_menu`]: MenuMode blocks for any menu run too.
     pub(crate) start_frames: bool,
+    /// While [`Game::came_through_start_menu_within`] runs: where its frames are, for a
+    /// watchdog thread, and the time each script took (#6102).
+    start_progress: Option<std::sync::Arc<crate::start_frames::StartFramesProgress>>,
+    start_frame: u32,
+    start_depth: u32,
+    start_times: Option<crate::start_frames::ScriptTimes>,
     /// The perks' choice list open for an activation (`crate::activate_choices`). Not
     /// saved.
     pub activate_menu: Option<crate::activate_choices::ActivateMenu>,
@@ -2849,6 +2876,16 @@ pub struct Game<'a> {
     /// Deaths during a script run (KillActor, a script's damage) whose OnDeath blocks wait
     /// for the outermost script to finish, with their killers ([`Game::kill`]).
     deferred_deaths: Vec<(FormId, Option<FormId>)>,
+    /// An NPC or creature leveled list changed during a script run, and the placed actors'
+    /// inventory sources have not been worked out again since
+    /// ([`Game::refresh_actor_inventory_sources`]). The refresh walks every placed actor,
+    /// so it runs once: when the outermost run ends, or before the next command that is
+    /// not a leveled-list function ([`Game::settle_actor_sources`]) [design: a mod that
+    /// edits every list in one loop took 25 s with a walk per edit].
+    pub(crate) actor_sources_stale: bool,
+    /// Tests: how many times every placed actor's inventory source was worked out again.
+    #[cfg(test)]
+    pub(crate) actor_source_walks: u32,
     /// The actors a hit is being applied to, from its effects until it has read their
     /// Health back after its script events ([`Game::health_lowered`]). Not part of the
     /// saved state.
@@ -3193,6 +3230,13 @@ pub struct GameSnapshot {
     /// a solo save and older saves.
     #[serde(default, skip_serializing_if = "crate::coop_joint::SessionPresence::is_empty")]
     pub coop_presence: crate::coop_joint::SessionPresence,
+    /// The companions co-op guests lead (`crate::coop_companions::Roster`); absent in a solo
+    /// save and older saves.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::coop_companions::Roster::is_empty"
+    )]
+    pub coop_party: crate::coop_companions::Roster,
     /// The checkpoints' gear the guest was handed ([`Game::coop_checkpoint_gear`]), saved
     /// with the above so it still leaves at the way out after a load.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -3902,6 +3946,9 @@ impl<'a> Game<'a> {
             coop_replaying: false,
             coop_replay_depth: 0,
             coop_presence: Default::default(),
+            coop_party: Default::default(),
+            coop_view: Default::default(),
+            coop_companion_cache: std::sync::OnceLock::new(),
             coop_uniques_cache: std::sync::OnceLock::new(),
             coop_joint_on: false,
             coop_prereqs_cache: std::sync::OnceLock::new(),
@@ -3922,6 +3969,7 @@ impl<'a> Game<'a> {
             coop_host_ended: Vec::new(),
             coop_host_objectives: BTreeMap::new(),
             coop_host_story: crate::coop::HostStory::default(),
+            guest_wrote: BTreeSet::new(),
             coop_host_name: None,
             coop_rewards: crate::coop_rewards::RewardLedger::default(),
             dead_through: None,
@@ -3943,6 +3991,10 @@ impl<'a> Game<'a> {
             appearance_changes: Vec::new(),
             face_from_base: std::collections::BTreeMap::new(),
             start_frames: false,
+            start_progress: None,
+            start_frame: 0,
+            start_depth: 0,
+            start_times: None,
             activate_menu: None,
             perk_acts: Vec::new(),
             story_guards: Default::default(),
@@ -3997,6 +4049,9 @@ impl<'a> Game<'a> {
             queued_ref_events: Vec::new(),
             action_refs: Default::default(),
             deferred_deaths: Vec::new(),
+            actor_sources_stale: false,
+            #[cfg(test)]
+            actor_source_walks: 0,
             hits_running: Vec::new(),
             door_open_seen: BTreeMap::new(),
             events: Vec::new(),
@@ -4579,8 +4634,16 @@ impl<'a> Game<'a> {
         self.runs_open += 1;
     }
 
+    /// Script runs open now ([`Game::open_run`]); 0 outside any script.
+    pub(crate) fn runs_open(&self) -> u32 {
+        self.runs_open
+    }
+
     fn close_run(&mut self) {
         self.runs_open = self.runs_open.saturating_sub(1);
+        if self.runs_open == 0 {
+            self.settle_actor_sources();
+        }
     }
 
     /// Tests: the stack the nesting may use before a nested run moves to a thread of its
@@ -5355,7 +5418,18 @@ impl<'a> Game<'a> {
     /// own clocks and result scripts continue to read zero.
     pub(crate) fn run_function_with_seconds(&mut self, f: &fnv_script::vm::XVal, on: Option<Value>, args: Vec<fnv_script::vm::XVal>, caller: Option<FormId>, (ctx, seconds): (RunCtx, Option<f64>)) -> Result<fnv_script::vm::XVal, String> {
         let seconds = seconds.or_else(|| Some(self.stateless_udf_seconds()));
-        self.nested(move |g| g.run_function_here(f, on, args, caller, (ctx, seconds)))
+        // A callback, key handler or delayed call the start menu's frames run (#6102).
+        let id = match f {
+            fnv_script::vm::XVal::Ref(id) => Some(FormId(*id)),
+            fnv_script::vm::XVal::Num(x) => Some(FormId(*x as u32)),
+            _ => None,
+        };
+        let began = id.and_then(|id| self.start_script_begins(id));
+        let result = self.nested(move |g| g.run_function_here(f, on, args, caller, (ctx, seconds)));
+        if let Some(id) = id {
+            self.start_script_ends(id, began);
+        }
+        result
     }
 
     fn run_function_here(&mut self, f: &fnv_script::vm::XVal, on: Option<Value>, args: Vec<fnv_script::vm::XVal>, caller: Option<FormId>, (ctx, seconds): (RunCtx, Option<f64>)) -> Result<fnv_script::vm::XVal, String> {
@@ -6682,7 +6756,9 @@ impl<'a> Game<'a> {
             if page {
                 self.mark_page_run(InstKey::Quest { quest: q }, Some(script));
             }
+            let began = self.start_script_begins(script);
             self.run_blocks(InstKey::Quest { quest: q }, script, event::MENU_MODE, subject, RunCtx { quest: Some(q), ..Default::default() }, !any);
+            self.start_script_ends(script, began);
         }
         let mut active = std::mem::take(&mut self.script_admission_scratch.active);
         self.active_refs_into(&mut active);
@@ -6694,7 +6770,9 @@ impl<'a> Game<'a> {
             if page {
                 self.mark_page_run(InstKey::Ref { reference: r }, Some(script));
             }
+            let began = self.start_script_begins(script);
             self.run_blocks(InstKey::Ref { reference: r }, script, event::MENU_MODE, subject, RunCtx { self_ref: Some(r), ..Default::default() }, !any);
+            self.start_script_ends(script, began);
         }
         self.script_admission_scratch.active = active;
     }
@@ -6740,14 +6818,78 @@ impl<'a> Game<'a> {
     /// These frames also admit the title-screen group 4, preserving the existing
     /// 1013/no-argument blocks. Ordinary held pause pages gain no title context.
     pub fn came_through_start_menu(&mut self, frames: u32, dt: f64) {
+        self.came_through_start_menu_within(frames, dt, std::time::Duration::MAX, None);
+    }
+
+    /// [`Game::came_through_start_menu`] that stops after the frame in which `limit` ran
+    /// out, the rest of its frames not run, and counts the time each script took. Those
+    /// frames run inside one engine frame before a save is read, and a mod list's script
+    /// there froze a load with nothing in the log to say which (#6102) [observed: a
+    /// player's 0.9.1 log, 2026-12-06]. `progress` tells a watchdog on another thread which
+    /// script is running ([`crate::start_frames`]). A limit that cuts the frames short can
+    /// leave a mod's MenuMode 1013 timer unfinished (an MCM mod not in MCM's list): the
+    /// caller says so in its warning [design].
+    pub fn came_through_start_menu_within(
+        &mut self,
+        frames: u32,
+        dt: f64,
+        limit: std::time::Duration,
+        progress: Option<std::sync::Arc<crate::start_frames::StartFramesProgress>>,
+    ) -> crate::start_frames::StartFramesReport {
+        let began = std::time::Instant::now();
         let keep = self.cfg.frame_seconds;
         self.cfg.frame_seconds = dt;
         self.start_frames = true;
-        for _ in 0..frames {
+        self.start_progress = progress;
+        self.start_times = Some(crate::start_frames::ScriptTimes::default());
+        let mut ran = 0;
+        for frame in 1..=frames {
+            self.start_frame = frame;
             self.page_tick(menus::START);
+            ran = frame;
+            if frame < frames && began.elapsed() >= limit {
+                break;
+            }
         }
         self.start_frames = false;
         self.cfg.frame_seconds = keep;
+        if let Some(p) = self.start_progress.take() {
+            p.set(None);
+        }
+        self.start_frame = 0;
+        let slowest = self.start_times.take().map(crate::start_frames::ScriptTimes::slowest).unwrap_or_default();
+        crate::start_frames::StartFramesReport { ran, asked: frames, elapsed: began.elapsed(), cut_short: ran < frames, slowest }
+    }
+
+    /// A script is about to run in a start-menu frame (a MenuMode block, a main-loop
+    /// callback, a key handler, a delayed call): the watchdog sees it and its time is
+    /// counted (#6102). Only the outermost run counts: a function it calls is part of
+    /// it. The time it started, none outside those frames or inside another run.
+    fn start_script_begins(&mut self, script: FormId) -> Option<(std::time::Instant, std::sync::Arc<str>)> {
+        if self.start_times.is_none() || self.start_depth > 0 {
+            return None;
+        }
+        self.start_depth += 1;
+        let plugin = self.data.script(script).map(|c| c.unit.plugin.clone()).unwrap_or_default();
+        let label: std::sync::Arc<str> = std::sync::Arc::from(format!("{} ({script}) in {}", self.data.name(script), if plugin.is_empty() { "no plugin" } else { &plugin }));
+        let now = std::time::Instant::now();
+        if let Some(p) = &self.start_progress {
+            p.set(Some(crate::start_frames::Running { frame: self.start_frame, script, label: label.clone(), since: now }));
+        }
+        Some((now, label))
+    }
+
+    /// The run [`Game::start_script_begins`] began returned.
+    fn start_script_ends(&mut self, script: FormId, began: Option<(std::time::Instant, std::sync::Arc<str>)>) {
+        let Some((began, label)) = began else { return };
+        self.start_depth -= 1;
+        let took = began.elapsed();
+        if let Some(p) = &self.start_progress {
+            p.set(None);
+        }
+        if let Some(t) = self.start_times.as_mut() {
+            t.add(script, &label, took);
+        }
     }
 
     /// A trigger is about to run its OnTrigger block for the actors inside it this frame:
@@ -7662,6 +7804,20 @@ impl<'a> Game<'a> {
             self.run_speech_result(u, speaker, def.quest, conversation_line);
         }
         self.jip_dialog_topic(speaker, topic, info);
+    }
+
+    /// A line `speaker` says to `target` that is only heard and read: its result scripts
+    /// have run already (`Game::run_info`), so none runs again. The co-op host says a
+    /// guest's companion line this way for the guest to hear (`crate::coop_companions`).
+    pub(crate) fn say_line_heard(&mut self, speaker: FormId, target: Option<FormId>, topic: FormId, info: FormId) {
+        if self.dialogue_view().info(&info).is_none() {
+            return;
+        }
+        self.cut_line(speaker);
+        self.mark_said(speaker, info, false);
+        let seconds = self.line_seconds(speaker, info);
+        self.emit(EventKind::LineStarted { speaker, target, topic, info, seconds });
+        self.speech.push(Speech { speaker, target, topic, info, remaining: seconds, say_to: true, greeting: false, farewell: false, conversation: None, earlier_topics: Vec::new(), hello: false, look: LineLook::Both, response: 0, force_subtitles: false, two_d: false, end_ran: true, remote: false, leads_on: false, through: None });
     }
 
     fn run_speech_result(&mut self, unit: UnitId, speaker: FormId, quest: Option<FormId>, conversation_line: Option<[FormId; 3]>) {
@@ -9819,6 +9975,7 @@ impl<'a> Game<'a> {
             script_worn: self.script_worn.clone(),
             coop_checked: self.coop_checked.clone(),
             coop_presence: self.coop_presence.clone(),
+            coop_party: self.coop_party.clone(),
             coop_checkpoint_gear: self.coop_checkpoint_gear.clone(),
         }
     }
@@ -9899,6 +10056,8 @@ impl<'a> Game<'a> {
         g.script_worn = s.script_worn.clone();
         g.coop_checked = s.coop_checked.clone();
         g.coop_presence = s.coop_presence.clone();
+        g.coop_party = s.coop_party.clone();
+        g.coop_party.session_ended();
         g.coop_checkpoint_gear = s.coop_checkpoint_gear.clone();
         if s.said_day_days_clock {
             g.said_day = s.said_day.clone();
@@ -10914,7 +11073,8 @@ impl Host for Exec<'_, '_> {
                 if let Locals::Instance(own) = &self.locals {
                     let on = match (key, own) {
                         (InstKey::Quest { quest }, _) => Some(quest),
-                        (InstKey::Ref { reference }, InstKey::Ref { reference: me }) if reference != *me => Some(reference),
+                        // Not where this reference's own script wrote the pair.
+                        (InstKey::Ref { reference }, InstKey::Ref { reference: me }) if reference != *me && !self.game.guest_wrote.contains(&(*me, reference, index)) => Some(reference),
                         _ => None,
                     };
                     if let Some(v) = on.and_then(|on| self.game.host_story(Some(*own))?.vars.get(&(on, index))) {
@@ -10968,6 +11128,11 @@ impl Host for Exec<'_, '_> {
                 let (key, script) = self.remote(r)?;
                 let unit = self.unit.key();
                 self.game.store(key, Some(script), index, value, &unit, short(letter));
+                // A guest's script's own write to a reference's variable is read back by
+                // that script, not the host's.
+                if let (true, InstKey::Ref { reference }, Locals::Instance(InstKey::Ref { reference: me })) = (self.game.coop_guest, key, &self.locals) {
+                    self.game.guest_wrote.insert((*me, reference, index));
+                }
                 let value = self.game.var(key, index);
                 let name = self.game.var_name(Some(script), index);
                 self.game.emit(EventKind::VarSet { owner: key.label(), index, name, value });
@@ -11024,6 +11189,13 @@ impl Host for Exec<'_, '_> {
             },
             None => None,
         };
+        if self.game.actor_sources_stale {
+            let game = &mut *self.game;
+            let lists_only = game.data.table.get(opcode).is_some_and(|f| crate::nvse_leveled::edits_lists_only(&f.name));
+            if !lists_only {
+                game.settle_actor_sources();
+            }
+        }
         let ctx = Ctx {
             // The unit's key, built once for the unit (#1389).
             unit: std::sync::Arc::clone(self.unit.shared_key()),
@@ -11403,6 +11575,9 @@ impl Host for Exec<'_, '_> {
     }
 
     fn ext_call(&mut self, name: &str, on: Option<Value>, args: &[fnv_script::vm::XVal]) -> Option<Result<fnv_script::vm::XVal, String>> {
+        if self.game.actor_sources_stale && !crate::nvse_leveled::edits_lists_only(name) {
+            self.game.settle_actor_sources();
+        }
         // JGLegacyWorldToScreen writes into locals of the calling script named by its
         // first three arguments. The extender chain sees only the game, so this runs
         // here where the running instance is known (#5151).

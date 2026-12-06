@@ -5351,7 +5351,7 @@ fn hit_actor_inner(
                         false,
                         None,
                     ) {
-                        if let Some(out) = reflected_hits.as_deref_mut() {
+                        if let Some(out) = reflected_hits.as_mut() {
                             out.push(rh);
                         }
                     }

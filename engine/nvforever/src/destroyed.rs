@@ -53,6 +53,7 @@ impl Plugin for DestroyedPlugin {
 }
 
 /// Show and hide staged shapes as their references' model damage stages change.
+#[allow(clippy::type_complexity)]
 fn staged_shapes(
     script: Option<Res<ScriptState>>,
     world: Option<Res<WorldData>>,

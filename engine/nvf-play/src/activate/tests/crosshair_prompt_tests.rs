@@ -254,6 +254,7 @@ fn item_prompt_scene() -> App {
     let mut forms = FormStore::default();
     forms.bases = sim.forms.bases.clone();
     forms.sigs = sim.forms.sigs.clone();
+    // `RefTable` has private fields (its base-form index): no struct update from here.
     let mut refs = RefTable::default();
     for (&id, placed) in sim.refs.refs.iter() {
         refs.refs.insert(id, placed.clone());

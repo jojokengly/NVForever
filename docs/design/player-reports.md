@@ -185,6 +185,18 @@ collection is still attempted when writing the text fails.
   `engine/nvforever/src/crash.rs` `KNOWN_OVERLAYS`, #4958: RTSS's `RTSSHooks64.dll` so
   far; more as the store shows them].
 
+  Code other programs put into the game (#6058): the handler unwinds the crashing
+  thread from the exception's context, and when none of its frames are in
+  `nvforever.exe` a further line says so and names the modules its frames were in, file
+  names only (`native crash on a thread that ran no NVForever code: its frames were in
+  bcrypt.dll, MochizukiNrRuntime.dll, …`). And from the start, every 10 s, the run log
+  names any DLL loaded from the program folder (or a folder under it) that NVForever does
+  not ship, once each, marking a file named as a Windows DLL as standing in for it
+  (`foreign modules: 3 loaded from the program folder that NVForever does not ship:
+  dxgi.dll (stands in for Windows' own), OptiScaler\libxess.dll, …`;
+  `engine/nvforever/src/foreign_modules.rs`). A report from a game with an upscaler or
+  overlay mod in its folder is told apart at once.
+
   Linux [documented: `engine/nvforever/src/native_crash_unix.rs`, #2167]: there is no
   minidump; a `sigaction` handler for `SIGSEGV`, `SIGBUS`, `SIGABRT`, `SIGFPE` and
   `SIGILL`, on a `sigaltstack` of its own (so a stack overflow is covered too), writes the
@@ -428,8 +440,13 @@ only under §2.
   `nvf::assets`, `nvf::save`, `nvf::quest`, `nvf::dialogue`, `nvf::render`, `nvf::audio`,
   `nvf::ui`), with levels settable in the INI (`[Log] script=debug`), so a player asked
   to reproduce a bug can turn one subsystem up.
-- Repeated lines are folded (`… repeated 312 times in 4 s`) so a spammed warning cannot
-  push the useful lines out of the caps.
+- Repeated lines are folded so a spammed warning cannot push the useful lines out of the
+  caps: a line that comes again is held back and counted (`… the line above repeated 312
+  more times`), and so is a cycle of up to 8 lines that comes again whole, once it has
+  been written twice running (`… the 3 lines above repeated 598 more times`, with `then
+  the first N of them once more` for a round cut short; `crash::Folding`, #6055: three
+  PlayGroup lines every frame, a guard's two patrol points in turn). The count is written
+  when a different line arrives, or before a crash's lines.
 
 ### 4.2 The flight recorder
 

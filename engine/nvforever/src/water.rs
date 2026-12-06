@@ -1135,6 +1135,7 @@ fn water_sky_changed(
 
 /// Keep the reflected sky in step with the sky dome (weather colours at the current hour;
 /// the fog colour indoors).
+#[allow(clippy::type_complexity)]
 pub fn update_water_sky(
     sky: Res<SkyState>,
     graphics: Option<Res<crate::graphics::Graphics>>,

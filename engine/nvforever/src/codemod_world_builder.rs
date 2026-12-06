@@ -200,12 +200,12 @@ fn extract_walkable_tris_from_node(
         };
         match prim.mesh.indices() {
             Some(Indices::U16(idx)) => {
-                for tri in idx.chunks_exact(3) {
+                for tri in idx.as_chunks::<3>().0 {
                     push_tri(tri[0] as usize, tri[1] as usize, tri[2] as usize);
                 }
             }
             Some(Indices::U32(idx)) => {
-                for tri in idx.chunks_exact(3) {
+                for tri in idx.as_chunks::<3>().0 {
                     push_tri(tri[0] as usize, tri[1] as usize, tri[2] as usize);
                 }
             }
@@ -271,12 +271,12 @@ fn extract_collision_trimesh_from_node(
         };
         match prim.mesh.indices() {
             Some(Indices::U16(idx)) => {
-                for tri in idx.chunks_exact(3) {
+                for tri in idx.as_chunks::<3>().0 {
                     push_idx(u32::from(tri[0]), u32::from(tri[1]), u32::from(tri[2]));
                 }
             }
             Some(Indices::U32(idx)) => {
-                for tri in idx.chunks_exact(3) {
+                for tri in idx.as_chunks::<3>().0 {
                     push_idx(tri[0], tri[1], tri[2]);
                 }
             }

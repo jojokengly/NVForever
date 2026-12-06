@@ -148,6 +148,7 @@ mod itr_radio_track;
 mod remove_script_package_flee;
 mod respawn;
 mod save_pairs;
+mod save_repairs;
 mod script_events;
 mod script_stack;
 mod short_hex_receivers;
@@ -249,10 +250,12 @@ mod worldspace_climate_imagespace;
 mod w6d_johnnyguitar_parity;
 
 // The co-op shared-progress test files.
+mod coop_companion_offers_data;
 mod coop_guest_doctor_data;
 mod coop_host_story;
 mod coop_joint;
 mod coop_quest_items_data;
+mod coop_companions_reach;
 mod coop_story_gate;
 mod coop_uniques;
 mod story_guards;
