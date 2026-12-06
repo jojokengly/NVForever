@@ -356,6 +356,18 @@ fn place(tile: &Tile, kind: &Kind, parent: Context, measure: &Measure<'_>) -> Co
             // Applying it unconditionally is a candidate for a separate PR.
             _ if tile.get(OWN_ALPHA).is_some_and(Value::truthy) => number(tile, "alpha", 255.0).clamp(0.0, 255.0),
             Kind::Hotrect if parent.t15 => parent.alpha,
+            // Under StartMenu / `Locus::Full` mod overlay screens (e.g. Dialogue History's
+            // `DHDateListTemplate` / `DHDialogueBoxTemplate` / `DHDropListTemplate`), an
+            // uncolored `<rect>` container matches `<hotrect>` non-inheriting alpha with no
+            // `alpha <= 0` discontinuity; non-`Locus::Full` menus (`VATSMenu`, `HUDMainMenu`,
+            // `DialogMenu`, `ContainerMenu`, `StatsMenu`, etc.) keep alpha products unchanged.
+            Kind::Rect
+                if parent.t15
+                    && matches!(parent.locus, Locus::Full)
+                    && !["red", "green", "blue"].iter().any(|n| tile.get(n).is_some()) =>
+            {
+                parent.alpha
+            }
             _ => parent.alpha * number(tile, "alpha", 255.0).clamp(0.0, 255.0) / 255.0,
         },
         visible: parent.visible && tile.get("visible").is_none_or(Value::truthy),
@@ -376,19 +388,37 @@ fn place(tile: &Tile, kind: &Kind, parent: Context, measure: &Measure<'_>) -> Co
 /// What a tile's children stand in: `context` is the tile's own, `above` its parent's.
 fn children_context(tile: &Tile, mut context: Context, above: Context) -> Context {
     context.clip_above = context.clip;
-    // A window that crops only its `clips` tiles: the same rule as under the pointer.
-    if fnv_ui::input::clips_window_by_clips(tile) {
+    // A window that crops only its `clips` tiles:
+    // - Under `ClipMode::ClipWindowOnly` (HUD overlays), only windows explicitly marked
+    //   with `CLIP_WINDOW_BY_CLIPS` (e.g. Modern Minimap) activate `context.window`.
+    // - Under `ClipMode::Legacy`, any `<clipwindow> 1 </clipwindow>` activates
+    //   `context.window` so descendant `<clips> 1 </clips>` tiles opt into the ancestor
+    //   clipwindow rather than self-clipping their own children to a collapsed self-rect
+    //   [documented: GECK wiki `clipwindow`].
+    let sets_window = match context.clip_mode {
+        ClipMode::Legacy => tile.get("clipwindow").is_some_and(Value::truthy),
+        ClipMode::ClipWindowOnly => fnv_ui::input::clips_window_by_clips(tile),
+    };
+    if sets_window {
         context.window = Some(context.clip.map_or(context.rect, |clip| clip.intersect(context.rect)));
     }
     // `clips`, or a `clipwindow` its menu turned on: the same rule as under the pointer.
     // On HUD mod overlays (`ClipMode::ClipWindowOnly`), bare `clips` opts into an enclosing
     // `clipwindow` rather than cropping the tile's own children (#5471).
+    // In `ClipMode::Legacy`, once an ancestor `<clipwindow> 1 </clipwindow>` is active
+    // (`above.window.is_some()`), bare `clips` likewise opts into that ancestor window
+    // (applied in `tile_context` via `window_clip`) rather than self-clipping children.
+    let clip_window_on = tile.get("clipwindow").is_some_and(Value::truthy)
+        && tile.get(fnv_ui::input::CLIP_WINDOW_ON).is_some_and(Value::truthy);
     let clips_self = match context.clip_mode {
-        ClipMode::Legacy => fnv_ui::input::clips_children(tile),
-        ClipMode::ClipWindowOnly => {
-            tile.get("clipwindow").is_some_and(Value::truthy)
-                && tile.get(fnv_ui::input::CLIP_WINDOW_ON).is_some_and(Value::truthy)
+        ClipMode::Legacy => {
+            if above.window.is_some() {
+                clip_window_on
+            } else {
+                fnv_ui::input::clips_children(tile)
+            }
         }
+        ClipMode::ClipWindowOnly => clip_window_on,
     };
     if clips_self {
         context.clip = Some(context.clip.map_or(context.rect, |clip| clip.intersect(context.rect)));
@@ -964,5 +994,69 @@ mod tests {
         let scaled = items.iter().find(|i| ui.tile(i.tile).name == "Scaled").unwrap();
         assert!((scaled.rect.width - 52.5).abs() < 1e-6);
         assert!((scaled.rect.height - 15.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn legacy_clips_descendant_inside_clipwindow_clips_to_ancestor_without_self_clipping_children() {
+        // Mirror Dialogue History's `WindowDate` (`<clipwindow>1</clipwindow>`) ->
+        // `DHDateListTemplate` -> `DHDateTemplate` (`<clips>1</clips>`, 0-width / 36-tall
+        // hotrect) -> `Title` text + `DHDropListTemplate` at y=36 (below row height).
+        let (ui, root) = tree(
+            r#"<menu name="M">
+              <hotrect name="WindowDate">
+                <x>10</x><y>20</y><width>300</width><height>400</height><locus>1</locus><clipwindow>1</clipwindow>
+                <rect name="DHDateListTemplate">
+                  <alpha>0</alpha><locus>1</locus>
+                  <hotrect name="DHDateTemplate">
+                    <x>10</x><y>0</y><width>0</width><height>36</height><alpha>0</alpha><locus>1</locus><clips>1</clips>
+                    <text name="Title"><x>25</x><y>4</y><string>Oct 18, 2281</string></text>
+                    <rect name="DHDropListTemplate">
+                      <x>0</x><y>36</y><alpha>0</alpha><locus>1</locus>
+                      <text name="Speaker"><x>25</x><y>0</y><string>Easy Pete</string></text>
+                    </rect>
+                  </hotrect>
+                </rect>
+              </hotrect>
+            </menu>"#,
+        );
+        let measure = |_: f64, s: &str, _: Option<f64>| (s.len() as f64 * 10.0, 20.0);
+        let items = layout_by_locus_visible(&ui, root, &measure, true);
+        let expected_window = Some(Rect { left: 10.0, top: 20.0, width: 300.0, height: 400.0 });
+        let at = |name: &str| items.iter().find(|i| ui.tile(i.tile).name == name).unwrap();
+        assert_eq!(at("Title").clip, expected_window, "Title must inherit ancestor WindowDate clipwindow, not 0-width DHDateTemplate self-rect");
+        assert_eq!(at("Speaker").clip, expected_window, "Dropdown Speaker at y=36 must inherit ancestor WindowDate clipwindow, not be clipped by DHDateTemplate height=36");
+        assert_eq!(at("Title").alpha, 255.0, "uncolored alpha-0 <rect> list container must not zero out child alpha under t15");
+        assert_eq!(at("Speaker").alpha, 255.0, "uncolored alpha-0 <rect> dropdown container must not zero out child alpha under t15");
+        assert_eq!(at("Title").rect.width, 120.0);
+        assert_eq!(at("Speaker").rect.top, 56.0);
+        // Non-t15 (HUD overlays) retains pre-T15 alpha product semantics.
+        let hud_items = layout(&ui, root, &measure, false);
+        assert_eq!(hud_items.iter().find(|i| ui.tile(i.tile).name == "Title").unwrap().alpha, 0.0);
+    }
+
+    #[test]
+    fn uncolored_rect_alpha_fade_has_no_zero_cliff_on_standard_menus_and_is_continuous_on_locus_full() {
+        let (mut ui, root) = tree(
+            r#"<menu name="M">
+              <rect name="Container"><alpha>2</alpha><locus>1</locus>
+                <text name="Label"><string>Fade</string></text>
+              </rect>
+            </menu>"#,
+        );
+        let container = ui.find_tile("M/Container").unwrap();
+        let measure = |_: f64, s: &str, _: Option<f64>| (s.len() as f64 * 10.0, 20.0);
+        let alpha_of = |ui: &Ui, items: &[DrawItem]| items.iter().find(|i| ui.tile(i.tile).name == "Label").unwrap().alpha;
+
+        // Standard menus (`layout`, e.g. VATSMenu / DialogMenu / ContainerMenu / StatsMenu)
+        // must fade smoothly 2 -> 1 -> 0 and NEVER snap back to 255 at 0.
+        for expected in [2.0, 1.0, 0.0] {
+            ui.set_trait(container, "alpha", Value::Num(expected));
+            ui.update();
+            assert!((alpha_of(&ui, &layout(&ui, root, &measure, true)) - expected).abs() < 1e-6);
+            assert!((alpha_of(&ui, &layout(&ui, root, &measure, false)) - expected).abs() < 1e-6);
+            // Under StartMenu `Locus::Full` (`layout_by_locus`), uncolored `<rect>` containers
+            // continuously inherit parent alpha (255) across 2 -> 1 -> 0 with no discontinuity.
+            assert!((alpha_of(&ui, &layout_by_locus(&ui, root, &measure, true)) - 255.0).abs() < 1e-6);
+        }
     }
 }

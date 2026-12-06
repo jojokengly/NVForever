@@ -373,10 +373,27 @@ fn hit_candidates_in(ui: &Ui, menu: TileId, measure: &Measure<'_>, by_locus: boo
         let mut below = here;
         below.forced |= own && tile.kind == "hotrect";
         below.clip_above = here.clip;
-        if clips_window_by_clips(tile) {
+        // Under `by_locus` (StartMenu / Mods pages such as Dialogue History), mirror
+        // `nvf_play::tiles::layout` (`ClipMode::Legacy`): any `<clipwindow> 1` activates
+        // `below.window` so descendant `<clips> 1` tiles opt into the ancestor clipwindow
+        // instead of self-clipping their own children to a collapsed self-rect. Standard
+        // non-locus menus keep requiring `CLIP_WINDOW_BY_CLIPS`.
+        let sets_window = if by_locus {
+            tile.get("clipwindow").is_some_and(Value::truthy)
+        } else {
+            clips_window_by_clips(tile)
+        };
+        if sets_window {
             below.window = Some(here.clip.map_or(here.area, |c| c.intersect(here.area)));
         }
-        if clips_children(tile) {
+        let clip_window_on = tile.get("clipwindow").is_some_and(Value::truthy)
+            && tile.get(CLIP_WINDOW_ON).is_some_and(Value::truthy);
+        let clips_self = if by_locus && parent.window.is_some() {
+            clip_window_on
+        } else {
+            clips_children(tile)
+        };
+        if clips_self {
             below.clip = Some(below.clip.map_or(here.area, |c| c.intersect(here.area)));
         }
         if flag(ui, id, NO_ORIGIN) || (by_locus && !flag(ui, id, "locus")) {
@@ -1300,5 +1317,58 @@ mod tests {
         ui.unload_tile(b);
         let r = p.step(&mut ui, &[menu], &Input { at: Some((2.0, 2.0)), press: true, resolved: Some(taken), ..Input::default() }, &no_measure);
         assert!(r.clicks.is_empty());
+    }
+
+    #[test]
+    fn legacy_clips_descendants_inside_clipwindow_are_hittable_in_date_and_dialogue_hierarchies() {
+        let src = MemSource::default().with(
+            "dh.xml",
+            r#"<menu name="StartMenu">
+              <hotrect name="WindowDate">
+                <x>10</x><y>20</y><width>300</width><height>400</height><locus>1</locus><clipwindow>1</clipwindow>
+                <rect name="DHDateListTemplate">
+                  <alpha>0</alpha><locus>1</locus>
+                  <hotrect name="DHDateTemplate">
+                    <x>10</x><y>0</y><width>260</width><height>36</height><target>1</target><locus>1</locus><clips>1</clips>
+                    <rect name="DHDropListTemplate">
+                      <x>0</x><y>36</y><alpha>0</alpha><locus>1</locus>
+                      <hotrect name="DHNameTemplate">
+                        <x>0</x><y>0</y><width>260</width><height>32</height><target>1</target><locus>1</locus><clips>1</clips>
+                      </hotrect>
+                    </rect>
+                  </hotrect>
+                </rect>
+              </hotrect>
+              <hotrect name="WindowDialogue">
+                <x>340</x><y>20</y><width>400</width><height>400</height><locus>1</locus><clipwindow>1</clipwindow>
+                <rect name="DHDialogueBoxTemplate">
+                  <alpha>0</alpha><locus>1</locus>
+                  <hotrect name="DHDialogueTemplate">
+                    <x>10</x><y>10</y><width>0</width><height>30</height><locus>1</locus><clips>1</clips>
+                    <text name="Dialog"><x>0</x><y>0</y><target>1</target><string>Easy Pete</string></text>
+                  </hotrect>
+                </rect>
+              </hotrect>
+            </menu>"#,
+        );
+        let mut ui = Ui::new();
+        let menu = ui.load_menu(&src, "dh.xml").unwrap();
+        ui.update();
+        let measure = |_: f64, s: &str, _: Option<f64>| (10.0 * s.len() as f64, 20.0);
+        let candidates = hit_candidates_by_locus(&ui, menu, &measure);
+        let date_row = ui.find_tile("StartMenu/WindowDate/DHDateListTemplate/DHDateTemplate").unwrap();
+        let name_row = ui.find_tile("StartMenu/WindowDate/DHDateListTemplate/DHDateTemplate/DHDropListTemplate/DHNameTemplate").unwrap();
+        let dialog_text = ui.find_tile("StartMenu/WindowDialogue/DHDialogueBoxTemplate/DHDialogueTemplate/Dialog").unwrap();
+
+        // Clicking DHDateTemplate inside WindowDate hits DHDateTemplate.
+        assert_eq!(top_hit(&ui, &candidates, (50.0, 35.0)).map(|h| h.tile), Some(date_row));
+        // Clicking DHNameTemplate at y=20+36+10=66 (below DHDateTemplate's height=36) must hit DHNameTemplate,
+        // NOT be clipped out by DHDateTemplate's <clips>1</clips>.
+        assert_eq!(top_hit(&ui, &candidates, (50.0, 66.0)).map(|h| h.tile), Some(name_row));
+        // Clicking Dialog text inside 0-width DHDialogueTemplate must hit Dialog, clipped to WindowDialogue.
+        assert_eq!(top_hit(&ui, &candidates, (365.0, 38.0)).map(|h| h.under), Some(dialog_text));
+        // Outside WindowDate / WindowDialogue remains clipped out.
+        assert_eq!(top_hit(&ui, &candidates, (50.0, 450.0)), None);
+        assert_eq!(top_hit(&ui, &candidates, (760.0, 38.0)), None);
     }
 }
