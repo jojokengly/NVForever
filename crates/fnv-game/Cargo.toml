@@ -171,3 +171,8 @@ path = "tests/jg8_file_hashes.rs"
 [[test]]
 name = "sound_extender"
 path = "tests/sound_extender.rs"
+
+# WriteToJSON/FileExists/SaveGame-LoadGame fixtures own and restore process-wide Data read roots.
+[[test]]
+name = "json_append_and_save_events"
+path = "tests/json_append_and_save_events.rs"
