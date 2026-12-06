@@ -7407,7 +7407,7 @@ impl<'a> Game<'a> {
         let Some(reference) = self.open_book.as_ref().filter(|b| b.can_take).and_then(|b| b.reference) else {
             return Ok(false);
         };
-        let picked = self.run_default_activation(FormId::PLAYER_REF, reference, true, false)?;
+        let picked = self.run_default_activation(FormId::PLAYER_REF, reference, true, false, false)?;
         let taken = picked.is_some();
         if taken {
             self.close_menu();
@@ -8871,7 +8871,7 @@ impl<'a> Game<'a> {
                 // The player's tweak picks the disarmed mine up [design: docs/design/tweaks.md].
                 if let (true, Outcome::Disarmed { placed: Some(p), .. }) = (self.tweaks.pick_up_disarmed, &act.outcome) {
                     let p = *p;
-                    match self.activate_world(actor, p, true) {
+                    match self.activate_world(actor, p, true, false) {
                         Ok(Some(_)) => tracing::info!("mines: disarmed {p} picked up (tweak)"),
                         Ok(None) => {},
                         Err(e) => tracing::info!("mines: disarmed {p} not picked up: {e}"),

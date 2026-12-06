@@ -1887,7 +1887,7 @@ type Logged = (usize, usize, usize, u32, u32, u32);
 
 /// Choose the lights that cast, mark what changed in their maps, choose which draw this
 /// frame, and set them up for Bevy and the patched renderer.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn shadow_lights(
     mut commands: Commands,
     time: Res<Time<Real>>,

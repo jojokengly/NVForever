@@ -535,7 +535,7 @@ impl TargetPicker<'_,'_,'_>{
     let (o, d) = (space::to_bevy(eye), space::to_bevy(dir));
     // [design, #5771] While a seamless door holds a second place live only the current
     // place's boxes count ([`PickPlace`]); the collision rays above meet only its world.
-    let place = self.here.map(|here| InPlace { here, sim: &*sim });
+    let place = here.map(|here| InPlace { here, sim: &*sim });
     let bounds = &mut self.scratch.bounds;
     bounds.clear();
     let spans = visuals.iter().filter(|(r, _, _, v)| v.get() && place.is_none_or(|p| p.holds(r.0))).filter_map(|(r, aabb, gt, _)| {

@@ -2717,14 +2717,18 @@ impl Core {
         let (mut classified, mut scans, mut points, mut changes) = (0usize, 0usize, 0usize, 0usize);
         self.simulated_cells.clear();
         let simulated_in_pass = |memo: &mut bevy::platform::collections::HashMap<_, _>, key: (Space, (i32, i32))| {
-            *memo.entry(key).or_insert_with(|| simulated_cell(world, streamer, key.0, key.1))
+            *memo.entry(key).or_insert_with(|| {
+                simulated_cell(world, streamer, key.0, key.1)
+                    || staged.is_some_and(|s| drawn_cell(world, s, key.0, key.1))
+            })
         };
         for r in self.list.iter_mut().filter(|r| r.joined && !r.failed) {
             let Some(a) = self.ai.agents.get(&r.actor) else { continue };
             classified += 1;
             let (space, feet) = (a.walker.space, a.walker.feet);
             let grid = fnv_world::cell_of(feet[0], feet[1]);
-            let high = simulated(world, streamer, staged, space, feet);
+            let key = (space, simulation_grid(space, feet));
+            let high = simulated_in_pass(&mut self.simulated_cells, key);
             r.been_loaded |= high;
             let level = if high {
                 self.loaded_at.insert(r.actor, self.clock_hours);
@@ -2754,9 +2758,8 @@ impl Core {
                         let _span = info_span!("ai::coming_scan").entered();
                         scans += 1;
                         f.path.legs.iter().skip(f.leg).any(|l| {
-                            l.points.iter().any(|p| {
-                                points += 1;
-                                simulated(world, streamer, staged, l.space, *p)
+                            any_simulated_point(l.space, &l.points, &mut points, |key| {
+                                simulated_in_pass(&mut self.simulated_cells, key)
                             })
                         })
                     });
@@ -4345,20 +4348,53 @@ fn describe(data: &GameData, world: &WorldData, e: &AiEvent) -> String {
     }
 }
 
+fn any_simulated_point(
+    space: Space,
+    leg: &[[f32; 3]],
+    points_tested: &mut usize,
+    mut simulated: impl FnMut((Space, (i32, i32))) -> bool,
+) -> bool {
+    let mut previous = None;
+    leg.iter().any(|&point| {
+        *points_tested += 1;
+        let key = (space, simulation_grid(space, point));
+        if previous == Some(key) {
+            return false;
+        }
+        let result = simulated(key);
+        previous = Some(key);
+        result
+    })
+}
+
+fn simulation_grid(space: Space, feet: [f32; 3]) -> (i32, i32) {
+    match space {
+        Space::Interior(_) => (0, 0),
+        Space::World(_) => fnv_world::cell_of(feet[0], feet[1]),
+    }
+}
+
+/// Whether a cell is drawn here or in a co-op guest's surroundings the host simulates
+/// (`Streamer::coop_areas`, empty outside co-op): its residents are in the high process.
+fn simulated_cell(world: &WorldData, streamer: &Streamer, space: Space, grid: (i32, i32)) -> bool {
+    drawn_cell(world, streamer, space, grid)
+        || streamer.coop_areas.iter().any(|area| {
+            area.space == space && (matches!(space, Space::Interior(_)) || area.cells.contains(&grid))
+        })
+}
+
+/// Whether a place is in the cells drawn now.
+#[cfg(test)]
+fn drawn(world: &WorldData, streamer: &Streamer, space: Space, feet: [f32; 3]) -> bool {
+    drawn_cell(world, streamer, space, simulation_grid(space, feet))
+}
+
 /// Under whose root a resident's body hangs: the current place's, or the staged place's
 /// (the far side of a seamless door, drawn ahead under `world::StagedRoot`; #5771).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Root {
     Current,
     Staged,
-}
-
-/// Whether a place is drawn here or in a co-op guest's surroundings the host simulates
-/// (`Streamer::coop_areas`, empty outside co-op): its residents are in the high process.
-/// So are the staged place's (`staged`): on the navmesh, with no physics character, as the
-/// co-op areas' are [design, #5771].
-fn simulated(world: &WorldData, streamer: &Streamer, staged: Option<&Streamer>, space: Space, feet: [f32; 3]) -> bool {
-    drawn_in(world, streamer, staged, space, feet).is_some() || streamer.coop_areas.iter().any(|a| a.holds(space, feet))
 }
 
 /// Whether a place is in the cells drawn now, and under which root: the current place's
@@ -4375,7 +4411,10 @@ fn drawn_in(world: &WorldData, streamer: &Streamer, staged: Option<&Streamer>, s
 
 /// Whether a place is in the cells `streamer` draws.
 fn in_cells(world: &WorldData, streamer: &Streamer, space: Space, feet: [f32; 3]) -> bool {
-    let grid = fnv_world::cell_of(feet[0], feet[1]);
+    drawn_cell(world, streamer, space, simulation_grid(space, feet))
+}
+
+fn drawn_cell(world: &WorldData, streamer: &Streamer, space: Space, grid: (i32, i32)) -> bool {
     match (space, streamer.interior) {
         (Space::Interior(c), Some(i)) => c == i,
         (Space::World(w), None) => w == world.world && streamer.loaded.contains_key(&grid),
@@ -5985,7 +6024,7 @@ pub(crate) mod tests {
             core.list.last_mut().unwrap().joined = true;
             core.ai.add(&game, actor).unwrap();
         }
-        core.process_levels(&game, &world, &streamer);
+        core.process_levels(&game, &world, &streamer, None);
         assert!(core
             .list
             .iter()
@@ -6032,7 +6071,7 @@ pub(crate) mod tests {
         a.walker.follower = Some(path(exterior));
         a.activity = Activity::Travelling;
 
-        core.process_levels(&game, &world, &streamer);
+        core.process_levels(&game, &world, &streamer, None);
         let levels = |core: &super::Core| {
             [leader, crossing, behind, far, following].map(|actor| core.ai.level(actor))
         };
@@ -6050,7 +6089,7 @@ pub(crate) mod tests {
         assert!(!streamer.buffer.holds(exterior, [-1.0, -1.0, 0.0]));
 
         streamer.interior = Some(away.0);
-        core.process_levels(&game, &world, &streamer);
+        core.process_levels(&game, &world, &streamer, None);
         assert_eq!(core.ai.level(behind), ProcessLevel::High);
         assert_eq!(core.loaded_at[&behind], core.clock_hours);
     }

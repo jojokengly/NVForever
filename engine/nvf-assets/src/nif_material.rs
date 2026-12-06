@@ -1835,7 +1835,7 @@ impl TransmissionAnchorAssets {
             Transform::IDENTITY,
             Visibility::Hidden,
             bevy::camera::visibility::NoFrustumCulling,
-            bevy::camera::visibility::RenderLayers::layer(0),
+            (0..ANCHOR_LAYERS).fold(bevy::camera::visibility::RenderLayers::none(), bevy::camera::visibility::RenderLayers::with),
             bevy::light::NotShadowCaster,
             bevy::light::NotShadowReceiver,
         )).id()

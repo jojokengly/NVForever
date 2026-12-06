@@ -645,8 +645,14 @@ pub fn stream(
     // Before the start square is in (or behind a loading screen) cells are drawn whole in
     // the frame they load, as before; after it, over frames within a time budget, hidden
     // until all their references are in, then faded in (module docs of `CellSpawn`).
-    let deadline = frame_start + if paced { pace.time(SPAWN_BUDGET) } else { LOADING_SCREEN_FRAME };
-    let frame = CellFrame { start: frame_start, deadline, budgeted: paced, behind_screen, pool_start };
+    let deadline = frame_start + if paced {
+        pace.time(SPAWN_BUDGET)
+    } else if behind_screen && (pool_start || pool_travel) {
+        INTERIOR_LOAD_SLICE
+    } else {
+        LOADING_SCREEN_FRAME
+    };
+    let frame = CellFrame { start: frame_start, deadline, budgeted: paced, behind_screen, pool_start, pool_travel };
     let radius = streamer.radius;
     stream_cells(&mut commands, &world, &mut streamer, root, (centre, radius), frame, &time, &mut models, &mut terrain, &mut water, &mut trees, &mut grass, &mut emittance, &mut actors);
     if paced {
@@ -667,6 +673,7 @@ struct CellFrame {
     budgeted: bool,
     behind_screen: bool,
     pool_start: bool,
+    pool_travel: bool,
 }
 
 /// The exterior cells within `r` steps of `centre` drawn by `streamer` under `root`: those
@@ -693,7 +700,8 @@ fn stream_cells(
     emittance: &mut crate::emittance::EmittanceState,
     actors: &mut Option<ActorDraw<'_, '_>>,
 ) {
-    let CellFrame { start: frame_start, deadline, budgeted, behind_screen, pool_start } = frame;
+    let CellFrame { start: frame_start, deadline, budgeted, behind_screen, pool_start, pool_travel } = frame;
+    let sliced = budgeted || (behind_screen && (pool_start || pool_travel));
     streamer.centre = Some(centre);
     let want: HashSet<(i32, i32)> =
         (-r..=r).flat_map(|dx| (-r..=r).map(move |dy| (centre.0 + dx, centre.1 + dy))).collect();
@@ -795,7 +803,7 @@ fn stream_cells(
         let ready = cell_ready(world, &mut streamer.ahead, c, models);
         let since = *streamer.ahead.waiting.entry(c).or_insert(now);
         let on_pool = (!budgeted && (pool_start || pool_travel)).then_some(pool_start);
-        let done = pool_progress(&models);
+        let done = pool_progress(models);
         let pool_wait = on_pool.map(|start| streamer.ahead.screen(start).pool_wait(frame_start, done, stream_pool_wait()));
         let forced = !ready && wait_over(budgeted, now - since, pool_wait);
         if !ready && !forced {
@@ -893,7 +901,7 @@ pub fn stream_staged(
         Some(id) => stream_staged_interior(&mut commands, &world, s, root, id, (deadline, time.elapsed_secs_f64()), &mut models, &mut terrain, &mut water, &mut trees, &mut emittance, &mut actors),
         None => {
             let [x, y, _] = p.link.arrival.0;
-            let frame = CellFrame { start: frame_start, deadline, budgeted: true, behind_screen: false, pool_start: false };
+            let frame = CellFrame { start: frame_start, deadline, budgeted: true, behind_screen: false, pool_start: false, pool_travel: false };
             stream_cells(&mut commands, &world, s, root, (cell_of(x, y), STAGED_RADIUS), frame, &time.as_generic(), &mut models, &mut terrain, &mut water, &mut trees, &mut grass, &mut emittance, &mut actors);
         }
     }
@@ -1487,7 +1495,10 @@ pub(crate) fn read_ahead_interior(world: &WorldData, ahead: &mut ReadAhead, id: 
         let Some(cell) = world.index.cells.get(&id) else { return true };
         let refs = cell.refs.clone();
         let (lo, schema, index, hide) = (world.lo, world.schema, world.index, hide.to_vec());
-        let task = nvf_assets::read_pool::read_pool().spawn(async move { CellAhead { models: cell_models(lo, schema, index, &refs, &hide, loaded_models), terrain: None, ready: false } });
+        let task = nvf_assets::read_pool::read_pool().spawn(async move {
+            let (models, _) = cell_plan(lo, schema, index, &refs, &hide, None, loaded_models);
+            CellAhead { models, terrain: None, ready: false, warm: None }
+        });
         ahead.listing.insert(INTERIOR_KEY, task);
     }
     if let Some(a) = ahead.listing.get_mut(&INTERIOR_KEY).and_then(check_ready) {
@@ -2222,6 +2233,7 @@ type CellLightingKey = (Option<u32>, Option<(u64, u64)>);
 /// `SetLightingTemplateTraitNumeric`, and `SetInteriorLightingTraitNumeric`). Unchanged
 /// frames neither resolve fields nor allocate; edits to unrelated cells/templates leave
 /// `SkyState` untouched.
+#[allow(clippy::too_many_arguments)]
 pub fn cell_lighting(
     mut travels: MessageReader<nvf_play::Travel>,
     swaps: Option<MessageReader<PlaceSwap>>,
