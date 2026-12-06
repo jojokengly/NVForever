@@ -206,6 +206,7 @@ struct CodemodMusicTag;
 
 struct LiveSound {
     entity: Entity,
+    is_spatial: bool,
     pos: Option<[f32; 3]>,
     target_ref: Option<u32>,
     volume: f32,
@@ -439,6 +440,7 @@ fn drive_codemod_audio(
                                 (owner, token),
                                 LiveSound {
                                     entity,
+                                    is_spatial: false,
                                     pos: None,
                                     target_ref: None,
                                     volume,
@@ -503,6 +505,7 @@ fn drive_codemod_audio(
                                 (owner, token),
                                 LiveSound {
                                     entity,
+                                    is_spatial: true,
                                     pos: Some(pos),
                                     target_ref: None,
                                     volume,
@@ -577,6 +580,7 @@ fn drive_codemod_audio(
                                 (owner, token),
                                 LiveSound {
                                     entity,
+                                    is_spatial: true,
                                     pos,
                                     target_ref: Some(target),
                                     volume,
@@ -604,9 +608,11 @@ fn drive_codemod_audio(
                     if let Some(live) = state.sounds.get_mut(&(owner, token)) {
                         live.volume = volume.clamp(0.0, 4.0);
                         live.pitch = pitch.clamp(0.1, 4.0);
-                        if let Some(new_pos) = pos {
-                            live.pos = Some(new_pos);
-                            live.target_ref = None;
+                        if live.is_spatial {
+                            if let Some(new_pos) = pos {
+                                live.pos = Some(new_pos);
+                                live.target_ref = None;
+                            }
                         }
                         live.dirty = true;
                     }
@@ -679,15 +685,19 @@ fn drive_codemod_audio(
                 continue;
             }
         }
-        let needs_update = live.dirty || live.pos.is_some();
+        let needs_update = live.dirty || (live.is_spatial && live.pos.is_some());
         if needs_update {
-            let atten = match (live.pos, listener_game) {
-                (Some(pos), Some(l)) => spatial_gain(
-                    Vec3::from_array(l).distance(Vec3::from_array(pos)),
-                    live.min_dist,
-                    live.max_dist,
-                ),
-                _ => 1.0,
+            let atten = if live.is_spatial {
+                match (live.pos, listener_game) {
+                    (Some(pos), Some(l)) => spatial_gain(
+                        Vec3::from_array(l).distance(Vec3::from_array(pos)),
+                        live.min_dist,
+                        live.max_dist,
+                    ),
+                    _ => 1.0,
+                }
+            } else {
+                1.0
             };
             audio_out::modulate_sound(
                 &mut settings,
@@ -969,6 +979,7 @@ mod tests {
             (m.clone(), tok),
             LiveSound {
                 entity,
+                is_spatial: true,
                 pos: Some([0.0, 0.0, 0.0]),
                 target_ref: Some(0x14),
                 volume: 0.5,
@@ -997,5 +1008,73 @@ mod tests {
         assert_eq!(live.pos, Some([10.0, 20.0, 30.0]));
         assert_eq!(live.target_ref, None);
         assert!(!live.dirty);
+    }
+
+    #[test]
+    fn update_sound_with_pos_on_2d_sound_does_not_mute() {
+        let mut app = App::new();
+        app.init_resource::<Phase2aBridge>()
+            .init_resource::<CodemodAudioState>()
+            .init_resource::<Assets<PcmSound>>()
+            .init_resource::<Assets<LayeredMusic>>()
+            .init_resource::<Time<Real>>()
+            .add_systems(Update, drive_codemod_audio);
+
+        // Spawn a camera listener far from the supplied pos.
+        app.world_mut()
+            .spawn((PlayerCamera, GlobalTransform::from_translation(Vec3::ZERO)));
+        let entity = app
+            .world_mut()
+            .spawn((
+                PlaybackSettings {
+                    mode: PlaybackMode::Loop,
+                    volume: Volume::Linear(0.8),
+                    speed: 1.0,
+                    ..default()
+                },
+                SoundCategory::Effects,
+                CodemodSoundTag,
+            ))
+            .id();
+
+        let m = owner("ui-sfx", 1);
+        let tok = HandleToken::new(99).unwrap();
+        app.world_mut().resource_mut::<CodemodAudioState>().sounds.insert(
+            (m.clone(), tok),
+            LiveSound {
+                entity,
+                is_spatial: false,
+                pos: None,
+                target_ref: None,
+                volume: 0.8,
+                pitch: 1.0,
+                min_dist: 0.0,
+                max_dist: 0.0,
+                dirty: false,
+            },
+        );
+        app.world()
+            .resource::<Phase2aBridge>()
+            .apply_action(Phase2aAction::Command(Phase2aCommand::UpdateSound {
+                owner: m.clone(),
+                token: tok,
+                volume: 1.25,
+                pitch: 1.4,
+                pos: Some([5000.0, 5000.0, 5000.0]),
+            }));
+
+        app.update();
+
+        let ps = app.world().get::<PlaybackSettings>(entity).unwrap();
+        assert!(
+            (ps.volume.to_linear() - 1.25).abs() < 1e-5,
+            "2D sound must not be attenuated/muted, got {}",
+            ps.volume.to_linear()
+        );
+        assert!((ps.speed - 1.4).abs() < 1e-5);
+        assert_eq!(
+            app.world().resource::<CodemodAudioState>().sounds[&(m, tok)].pos,
+            None
+        );
     }
 }

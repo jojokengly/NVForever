@@ -13,9 +13,12 @@ use bevy::prelude::*;
 use nvf_play::codemod_p2a::fnv_codemod::phase2a::Rgb;
 use nvf_play::codemod_p2a::{Phase2aBridge, MAX_MOD_ASSET_BYTES};
 use serde::Deserialize;
+use std::collections::BTreeMap;
 
 /// Maximum bytes for a single `.glb`, `.gltf`, `.bin`, or texture file.
 pub const MAX_GLTF_FILE_BYTES: usize = MAX_MOD_ASSET_BYTES;
+/// Maximum buffers in a single glTF asset.
+pub const MAX_GLTF_BUFFERS: usize = 64;
 /// Maximum cumulative buffer bytes across all buffers in one glTF asset.
 pub const MAX_GLTF_TOTAL_BUFFER_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum nodes in a single glTF asset.
@@ -28,6 +31,8 @@ pub const MAX_GLTF_VERTICES: usize = 200_000;
 pub const MAX_GLTF_INDICES: usize = 600_000;
 /// Maximum textures decoded per glTF asset.
 pub const MAX_GLTF_TEXTURES: usize = 32;
+/// Maximum cumulative decoded RGBA8 texture bytes across all unique images in one glTF asset.
+pub const MAX_GLTF_TOTAL_TEXTURE_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum width or height (in pixels) for any glTF texture.
 pub const MAX_GLTF_TEXTURE_DIM: u32 = 2048;
 /// Maximum node hierarchy nesting depth (guards against cycles / stack overflow).
@@ -198,7 +203,7 @@ struct GltfBuffer {
 pub struct ParsedGltfPrimitive {
     pub mesh: Mesh,
     pub material: StandardMaterial,
-    pub base_color_image: Option<Image>,
+    pub base_color_image_idx: Option<usize>,
 }
 
 /// Flattened, validated glTF node tree ready to spawn under a root entity.
@@ -210,6 +215,7 @@ pub struct ParsedGltfNode {
 
 pub struct ParsedGltfAsset {
     pub roots: Vec<ParsedGltfNode>,
+    pub images: BTreeMap<usize, Image>,
     #[cfg_attr(not(test), allow(dead_code))]
     pub total_vertices: usize,
     #[cfg_attr(not(test), allow(dead_code))]
@@ -250,9 +256,14 @@ pub fn spawn_parsed_gltf(
     root_transform: Transform,
     visibility: Visibility,
 ) -> Entity {
+    let uploaded: BTreeMap<usize, Handle<Image>> = asset
+        .images
+        .into_iter()
+        .map(|(idx, img)| (idx, images.add(img)))
+        .collect();
     let root = commands.spawn((root_transform, visibility)).id();
     for node in asset.roots {
-        spawn_node_recursive(commands, meshes, materials, images, root, node);
+        spawn_node_recursive(commands, meshes, materials, &uploaded, root, node);
     }
     root
 }
@@ -261,7 +272,7 @@ fn spawn_node_recursive(
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
-    images: &mut Assets<Image>,
+    uploaded: &BTreeMap<usize, Handle<Image>>,
     parent: Entity,
     node: ParsedGltfNode,
 ) {
@@ -269,8 +280,8 @@ fn spawn_node_recursive(
         .spawn((node.transform, Visibility::Inherited, ChildOf(parent)))
         .id();
     for mut prim in node.primitives {
-        if let Some(img) = prim.base_color_image.take() {
-            prim.material.base_color_texture = Some(images.add(img));
+        if let Some(img_idx) = prim.base_color_image_idx {
+            prim.material.base_color_texture = uploaded.get(&img_idx).cloned();
         }
         let mesh_h = meshes.add(prim.mesh);
         let mat_h = materials.add(prim.material);
@@ -283,7 +294,7 @@ fn spawn_node_recursive(
         ));
     }
     for child in node.children {
-        spawn_node_recursive(commands, meshes, materials, images, entity, child);
+        spawn_node_recursive(commands, meshes, materials, uploaded, entity, child);
     }
 }
 
@@ -314,6 +325,12 @@ where
     let root: GltfRoot =
         serde_json::from_slice(json_bytes).map_err(|e| format!("invalid glTF JSON: {e}"))?;
 
+    if root.buffers.len() > MAX_GLTF_BUFFERS {
+        return Err(format!(
+            "glTF buffer count {} exceeds budget {MAX_GLTF_BUFFERS}",
+            root.buffers.len()
+        ));
+    }
     if root.nodes.len() > MAX_GLTF_NODES {
         return Err(format!(
             "glTF node count {} exceeds budget {MAX_GLTF_NODES}",
@@ -385,7 +402,14 @@ where
             .collect()
     } else if !root.meshes.is_empty() {
         // Minimal mesh-only glTF without nodes/scenes: synthesize one root per mesh.
+        if root.meshes.len() > MAX_GLTF_NODES {
+            return Err(format!(
+                "glTF mesh count {} exceeds budget {MAX_GLTF_NODES}",
+                root.meshes.len()
+            ));
+        }
         let mut budget = BuildBudget::default();
+        let mut decoded_images = BTreeMap::new();
         let mut roots = Vec::new();
         for mesh_idx in 0..root.meshes.len() {
             let prims = build_mesh_primitives(
@@ -395,6 +419,7 @@ where
                 parent_dir,
                 tint,
                 read_sibling,
+                &mut decoded_images,
                 &mut budget,
             )?;
             roots.push(ParsedGltfNode {
@@ -403,8 +428,12 @@ where
                 children: Vec::new(),
             });
         }
+        if budget.primitives == 0 {
+            return Err("glTF asset contains no renderable triangle primitives".into());
+        }
         return Ok(ParsedGltfAsset {
             roots,
+            images: decoded_images,
             total_vertices: budget.vertices,
             total_indices: budget.indices,
             total_primitives: budget.primitives,
@@ -414,6 +443,7 @@ where
     };
 
     let mut budget = BuildBudget::default();
+    let mut decoded_images = BTreeMap::new();
     let mut visited = vec![false; root.nodes.len()];
     let mut roots = Vec::with_capacity(scene_roots.len());
     for &node_idx in &scene_roots {
@@ -426,6 +456,7 @@ where
             tint,
             read_sibling,
             &mut visited,
+            &mut decoded_images,
             &mut budget,
         )?);
     }
@@ -436,6 +467,7 @@ where
 
     Ok(ParsedGltfAsset {
         roots,
+        images: decoded_images,
         total_vertices: budget.vertices,
         total_indices: budget.indices,
         total_primitives: budget.primitives,
@@ -447,6 +479,7 @@ struct BuildBudget {
     primitives: usize,
     vertices: usize,
     indices: usize,
+    texture_bytes: usize,
 }
 
 fn split_glb_chunks(bytes: &[u8]) -> Result<(&[u8], Option<&[u8]>), String> {
@@ -580,6 +613,7 @@ fn build_node_recursive<F>(
     tint: Option<Rgb>,
     read_sibling: &F,
     visited: &mut [bool],
+    decoded_images: &mut BTreeMap<usize, Image>,
     budget: &mut BuildBudget,
 ) -> Result<ParsedGltfNode, String>
 where
@@ -608,6 +642,7 @@ where
             parent_dir,
             tint,
             read_sibling,
+            decoded_images,
             budget,
         )?,
         None => Vec::new(),
@@ -623,6 +658,7 @@ where
             tint,
             read_sibling,
             visited,
+            decoded_images,
             budget,
         )?);
     }
@@ -638,10 +674,27 @@ fn parse_node_transform(node: &GltfNode) -> Result<Transform, String> {
         if !m.iter().all(|v| v.is_finite()) {
             return Err("glTF node matrix has non-finite entry".into());
         }
+        if m[3].abs() > 1e-4
+            || m[7].abs() > 1e-4
+            || m[11].abs() > 1e-4
+            || (m[15] - 1.0).abs() > 1e-4
+        {
+            return Err("glTF node matrix is not affine".into());
+        }
         let mat = Mat4::from_cols_array(&m);
+        let det = mat.determinant();
+        if !det.is_finite() || det.abs() <= 1e-12 {
+            return Err("glTF node matrix is singular".into());
+        }
         let (scale, rotation, translation) = mat.to_scale_rotation_translation();
-        if !scale.is_finite() || !rotation.is_finite() || !translation.is_finite() {
-            return Err("glTF node matrix decomposition is non-finite".into());
+        if !scale.is_finite()
+            || !rotation.is_finite()
+            || !translation.is_finite()
+            || scale.x.abs() <= 1e-12
+            || scale.y.abs() <= 1e-12
+            || scale.z.abs() <= 1e-12
+        {
+            return Err("glTF node matrix decomposition is invalid".into());
         }
         return Ok(Transform {
             translation,
@@ -667,6 +720,7 @@ fn parse_node_transform(node: &GltfNode) -> Result<Transform, String> {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_mesh_primitives<F>(
     root: &GltfRoot,
     buffers: &[Vec<u8>],
@@ -674,6 +728,7 @@ fn build_mesh_primitives<F>(
     parent_dir: &str,
     tint: Option<Rgb>,
     read_sibling: &F,
+    decoded_images: &mut BTreeMap<usize, Image>,
     budget: &mut BuildBudget,
 ) -> Result<Vec<ParsedGltfPrimitive>, String>
 where
@@ -690,36 +745,32 @@ where
         if mode != 4 {
             return Err(format!("unsupported glTF primitive mode {mode} (only TRIANGLES=4 supported)"));
         }
+
+        let pos_acc_idx = *prim
+            .attributes
+            .get("POSITION")
+            .ok_or_else(|| "glTF primitive missing POSITION attribute".to_owned())?;
+        let remaining_verts = MAX_GLTF_VERTICES.saturating_sub(budget.vertices);
+        let positions = read_vec3_f32(root, buffers, pos_acc_idx, remaining_verts)?;
+        let vert_count = positions.len();
+        if vert_count == 0 {
+            continue;
+        }
         budget.primitives += 1;
         if budget.primitives > MAX_GLTF_PRIMITIVES {
             return Err(format!(
                 "glTF primitive count exceeds budget {MAX_GLTF_PRIMITIVES}"
             ));
         }
-
-        let pos_acc_idx = *prim
-            .attributes
-            .get("POSITION")
-            .ok_or_else(|| "glTF primitive missing POSITION attribute".to_owned())?;
-        let positions = read_vec3_f32(root, buffers, pos_acc_idx)?;
-        let vert_count = positions.len();
-        if vert_count == 0 {
-            continue;
-        }
         budget.vertices = budget
             .vertices
             .checked_add(vert_count)
             .ok_or_else(|| "glTF vertex count overflow".to_owned())?;
-        if budget.vertices > MAX_GLTF_VERTICES {
-            return Err(format!(
-                "glTF vertex count {} exceeds budget {MAX_GLTF_VERTICES}",
-                budget.vertices
-            ));
-        }
 
+        let remaining_indices = MAX_GLTF_INDICES.saturating_sub(budget.indices);
         let indices: Vec<u32> = match prim.indices {
             Some(idx_acc) => {
-                let raw = read_indices(root, buffers, idx_acc)?;
+                let raw = read_indices(root, buffers, idx_acc, remaining_indices)?;
                 for &i in &raw {
                     if (i as usize) >= vert_count {
                         return Err(format!(
@@ -729,7 +780,14 @@ where
                 }
                 raw
             }
-            None => (0..vert_count as u32).collect(),
+            None => {
+                if vert_count > remaining_indices {
+                    return Err(format!(
+                        "glTF index count exceeds budget {MAX_GLTF_INDICES}"
+                    ));
+                }
+                (0..vert_count as u32).collect()
+            }
         };
         if !indices.len().is_multiple_of(3) {
             return Err("glTF triangle index count is not a multiple of 3".into());
@@ -738,16 +796,10 @@ where
             .indices
             .checked_add(indices.len())
             .ok_or_else(|| "glTF index count overflow".to_owned())?;
-        if budget.indices > MAX_GLTF_INDICES {
-            return Err(format!(
-                "glTF index count {} exceeds budget {MAX_GLTF_INDICES}",
-                budget.indices
-            ));
-        }
 
         let normals = match prim.attributes.get("NORMAL") {
             Some(&norm_idx) => {
-                let n = read_vec3_f32(root, buffers, norm_idx)?;
+                let n = read_vec3_f32(root, buffers, norm_idx, vert_count)?;
                 if n.len() != vert_count {
                     return Err("glTF NORMAL count does not match POSITION count".into());
                 }
@@ -758,7 +810,7 @@ where
 
         let uvs = match prim.attributes.get("TEXCOORD_0") {
             Some(&uv_idx) => {
-                let u = read_vec2_f32(root, buffers, uv_idx)?;
+                let u = read_vec2_f32(root, buffers, uv_idx, vert_count)?;
                 if u.len() != vert_count {
                     return Err("glTF TEXCOORD_0 count does not match POSITION count".into());
                 }
@@ -769,7 +821,7 @@ where
 
         let colors = match prim.attributes.get("COLOR_0") {
             Some(&col_idx) => {
-                let c = read_color_rgba_f32(root, buffers, col_idx)?;
+                let c = read_color_rgba_f32(root, buffers, col_idx, vert_count)?;
                 if c.len() != vert_count {
                     return Err("glTF COLOR_0 count does not match POSITION count".into());
                 }
@@ -792,18 +844,27 @@ where
         }
         mesh.insert_indices(Indices::U32(indices));
 
-        let (material, base_color_image) =
-            build_material(root, buffers, prim.material, parent_dir, tint, read_sibling)?;
+        let (material, base_color_image_idx) = build_material(
+            root,
+            buffers,
+            prim.material,
+            parent_dir,
+            tint,
+            read_sibling,
+            decoded_images,
+            budget,
+        )?;
 
         out.push(ParsedGltfPrimitive {
             mesh,
             material,
-            base_color_image,
+            base_color_image_idx,
         });
     }
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_material<F>(
     root: &GltfRoot,
     buffers: &[Vec<u8>],
@@ -811,7 +872,9 @@ fn build_material<F>(
     parent_dir: &str,
     tint: Option<Rgb>,
     read_sibling: &F,
-) -> Result<(StandardMaterial, Option<Image>), String>
+    decoded_images: &mut BTreeMap<usize, Image>,
+    budget: &mut BuildBudget,
+) -> Result<(StandardMaterial, Option<usize>), String>
 where
     F: Fn(&str, &[&str]) -> Result<Vec<u8>, String>,
 {
@@ -857,13 +920,28 @@ where
         _ => AlphaMode::Opaque,
     };
 
-    let base_color_image = if let Some(tex_info) = pbr.and_then(|p| p.base_color_texture.as_ref()) {
+    let base_color_image_idx = if let Some(tex_info) = pbr.and_then(|p| p.base_color_texture.as_ref()) {
         let tex = root
             .textures
             .get(tex_info.index)
             .ok_or_else(|| format!("glTF texture index {} out of bounds", tex_info.index))?;
         if let Some(img_idx) = tex.source {
-            Some(decode_gltf_image(root, buffers, img_idx, parent_dir, read_sibling)?)
+            if !decoded_images.contains_key(&img_idx) {
+                let img = decode_gltf_image(root, buffers, img_idx, parent_dir, read_sibling)?;
+                let img_bytes = img.data.as_deref().map_or(0, <[u8]>::len);
+                budget.texture_bytes = budget
+                    .texture_bytes
+                    .checked_add(img_bytes)
+                    .ok_or_else(|| "glTF decoded texture size overflow".to_owned())?;
+                if budget.texture_bytes > MAX_GLTF_TOTAL_TEXTURE_BYTES {
+                    return Err(format!(
+                        "glTF cumulative decoded texture size {} exceeds budget {MAX_GLTF_TOTAL_TEXTURE_BYTES}",
+                        budget.texture_bytes
+                    ));
+                }
+                decoded_images.insert(img_idx, img);
+            }
+            Some(img_idx)
         } else {
             None
         }
@@ -894,7 +972,7 @@ where
         },
         ..default()
     };
-    Ok((mat, base_color_image))
+    Ok((mat, base_color_image_idx))
 }
 
 fn decode_gltf_image<F>(
@@ -958,7 +1036,17 @@ fn decode_bounded_png(bytes: &[u8]) -> Result<Image, String> {
     let info = reader
         .next_frame(&mut buf)
         .map_err(|e| format!("glTF PNG decode failed: {e}"))?;
-    let rgba = match info.color_type {
+    if info.width == 0
+        || info.height == 0
+        || info.width > MAX_GLTF_TEXTURE_DIM
+        || info.height > MAX_GLTF_TEXTURE_DIM
+    {
+        return Err(format!(
+            "glTF decoded PNG frame {}x{} exceeds {}x{} budget",
+            info.width, info.height, MAX_GLTF_TEXTURE_DIM, MAX_GLTF_TEXTURE_DIM
+        ));
+    }
+    let rgba: Vec<u8> = match info.color_type {
         png::ColorType::Rgba => buf[..info.buffer_size()].to_vec(),
         png::ColorType::Rgb => buf[..info.buffer_size()]
             .chunks_exact(3)
@@ -974,6 +1062,18 @@ fn decode_bounded_png(bytes: &[u8]) -> Result<Image, String> {
             .collect(),
         other => return Err(format!("unsupported glTF PNG color type {other:?}")),
     };
+    let expected = (info.width as usize)
+        .checked_mul(info.height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| "glTF PNG pixel count overflow".to_owned())?;
+    if rgba.len() != expected {
+        return Err(format!(
+            "glTF decoded PNG length {} does not match {}x{} RGBA8",
+            rgba.len(),
+            info.width,
+            info.height
+        ));
+    }
     Ok(Image::new(
         bevy::render::render_resource::Extent3d {
             width: info.width,
@@ -1014,15 +1114,25 @@ fn accessor_layout<'a>(
     buffers: &'a [Vec<u8>],
     acc_idx: usize,
     elem_size: usize,
+    max_count: usize,
 ) -> Result<(&'a GltfAccessor, &'a [u8], usize), String> {
     let acc = root
         .accessors
         .get(acc_idx)
         .ok_or_else(|| format!("glTF accessor {acc_idx} out of bounds"))?;
+    if acc.count > max_count {
+        return Err(format!(
+            "glTF accessor {acc_idx} count {} exceeds remaining budget {max_count}",
+            acc.count
+        ));
+    }
     let bv_idx = acc
         .buffer_view
         .ok_or_else(|| format!("glTF accessor {acc_idx} has no bufferView"))?;
-    let bv = &root.buffer_views[bv_idx];
+    let bv = root
+        .buffer_views
+        .get(bv_idx)
+        .ok_or_else(|| format!("glTF bufferView {bv_idx} out of bounds"))?;
     let slice = buffer_view_slice(root, buffers, bv_idx)?;
     let stride = bv.byte_stride.unwrap_or(elem_size);
     if stride < elem_size {
@@ -1041,8 +1151,13 @@ fn accessor_layout<'a>(
     Ok((acc, slice, stride))
 }
 
-fn read_vec3_f32(root: &GltfRoot, buffers: &[Vec<u8>], acc_idx: usize) -> Result<Vec<[f32; 3]>, String> {
-    let (acc, slice, stride) = accessor_layout(root, buffers, acc_idx, 12)?;
+fn read_vec3_f32(
+    root: &GltfRoot,
+    buffers: &[Vec<u8>],
+    acc_idx: usize,
+    max_count: usize,
+) -> Result<Vec<[f32; 3]>, String> {
+    let (acc, slice, stride) = accessor_layout(root, buffers, acc_idx, 12, max_count)?;
     if acc.accessor_type != "VEC3" || acc.component_type != COMP_F32 {
         return Err(format!(
             "glTF accessor {acc_idx}: expected VEC3 f32, got {} ({})",
@@ -1065,7 +1180,12 @@ fn read_vec3_f32(root: &GltfRoot, buffers: &[Vec<u8>], acc_idx: usize) -> Result
     Ok(out)
 }
 
-fn read_vec2_f32(root: &GltfRoot, buffers: &[Vec<u8>], acc_idx: usize) -> Result<Vec<[f32; 2]>, String> {
+fn read_vec2_f32(
+    root: &GltfRoot,
+    buffers: &[Vec<u8>],
+    acc_idx: usize,
+    max_count: usize,
+) -> Result<Vec<[f32; 2]>, String> {
     let acc = root
         .accessors
         .get(acc_idx)
@@ -1075,7 +1195,7 @@ fn read_vec2_f32(root: &GltfRoot, buffers: &[Vec<u8>], acc_idx: usize) -> Result
     }
     match acc.component_type {
         COMP_F32 => {
-            let (acc, slice, stride) = accessor_layout(root, buffers, acc_idx, 8)?;
+            let (acc, slice, stride) = accessor_layout(root, buffers, acc_idx, 8, max_count)?;
             let mut out = Vec::with_capacity(acc.count);
             for i in 0..acc.count {
                 let off = acc.byte_offset + i * stride;
@@ -1089,7 +1209,7 @@ fn read_vec2_f32(root: &GltfRoot, buffers: &[Vec<u8>], acc_idx: usize) -> Result
             Ok(out)
         }
         COMP_U8 if acc.normalized => {
-            let (acc, slice, stride) = accessor_layout(root, buffers, acc_idx, 2)?;
+            let (acc, slice, stride) = accessor_layout(root, buffers, acc_idx, 2, max_count)?;
             Ok((0..acc.count)
                 .map(|i| {
                     let off = acc.byte_offset + i * stride;
@@ -1098,7 +1218,7 @@ fn read_vec2_f32(root: &GltfRoot, buffers: &[Vec<u8>], acc_idx: usize) -> Result
                 .collect())
         }
         COMP_U16 if acc.normalized => {
-            let (acc, slice, stride) = accessor_layout(root, buffers, acc_idx, 4)?;
+            let (acc, slice, stride) = accessor_layout(root, buffers, acc_idx, 4, max_count)?;
             Ok((0..acc.count)
                 .map(|i| {
                     let off = acc.byte_offset + i * stride;
@@ -1116,6 +1236,7 @@ fn read_color_rgba_f32(
     root: &GltfRoot,
     buffers: &[Vec<u8>],
     acc_idx: usize,
+    max_count: usize,
 ) -> Result<Vec<[f32; 4]>, String> {
     let acc = root
         .accessors
@@ -1132,7 +1253,8 @@ fn read_color_rgba_f32(
         COMP_U8 => 1,
         other => return Err(format!("unsupported glTF COLOR_0 componentType {other}")),
     };
-    let (acc, slice, stride) = accessor_layout(root, buffers, acc_idx, comps * comp_bytes)?;
+    let (acc, slice, stride) =
+        accessor_layout(root, buffers, acc_idx, comps * comp_bytes, max_count)?;
     let mut out = Vec::with_capacity(acc.count);
     for i in 0..acc.count {
         let off = acc.byte_offset + i * stride;
@@ -1157,7 +1279,12 @@ fn read_color_rgba_f32(
     Ok(out)
 }
 
-fn read_indices(root: &GltfRoot, buffers: &[Vec<u8>], acc_idx: usize) -> Result<Vec<u32>, String> {
+fn read_indices(
+    root: &GltfRoot,
+    buffers: &[Vec<u8>],
+    acc_idx: usize,
+    max_count: usize,
+) -> Result<Vec<u32>, String> {
     let acc = root
         .accessors
         .get(acc_idx)
@@ -1167,13 +1294,13 @@ fn read_indices(root: &GltfRoot, buffers: &[Vec<u8>], acc_idx: usize) -> Result<
     }
     match acc.component_type {
         COMP_U8 => {
-            let (acc, slice, stride) = accessor_layout(root, buffers, acc_idx, 1)?;
+            let (acc, slice, stride) = accessor_layout(root, buffers, acc_idx, 1, max_count)?;
             Ok((0..acc.count)
                 .map(|i| u32::from(slice[acc.byte_offset + i * stride]))
                 .collect())
         }
         COMP_U16 => {
-            let (acc, slice, stride) = accessor_layout(root, buffers, acc_idx, 2)?;
+            let (acc, slice, stride) = accessor_layout(root, buffers, acc_idx, 2, max_count)?;
             Ok((0..acc.count)
                 .map(|i| {
                     let off = acc.byte_offset + i * stride;
@@ -1182,7 +1309,7 @@ fn read_indices(root: &GltfRoot, buffers: &[Vec<u8>], acc_idx: usize) -> Result<
                 .collect())
         }
         COMP_U32 => {
-            let (acc, slice, stride) = accessor_layout(root, buffers, acc_idx, 4)?;
+            let (acc, slice, stride) = accessor_layout(root, buffers, acc_idx, 4, max_count)?;
             Ok((0..acc.count)
                 .map(|i| {
                     let off = acc.byte_offset + i * stride;
@@ -1358,5 +1485,130 @@ mod tests {
         glb[len - 4] = 99;
         glb[len - 3] = 0;
         assert!(parse_gltf_bytes(&glb, true, "assets/meshes", None, &|_, _| Err("none".into())).is_err());
+    }
+
+    #[test]
+    fn rejects_oob_buffer_view_singular_matrix_buffer_cap_and_oversized_accessor() {
+        // Finding #1: OOB accessor.bufferView returns Err instead of panicking.
+        let oob_bv = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "scene": 0,
+            "scenes": [{ "nodes": [0] }],
+            "nodes": [{ "mesh": 0 }],
+            "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 } }] }],
+            "accessors": [{ "bufferView": 99, "componentType": 5126, "count": 3, "type": "VEC3" }],
+            "bufferViews": [],
+            "buffers": []
+        });
+        let err = parse_gltf_bytes(&serde_json::to_vec(&oob_bv).unwrap(), false, "assets", None, &|_, _| Err("none".into()))
+            .err()
+            .expect("OOB bufferView must return Err");
+        assert!(err.contains("bufferView"), "got: {err}");
+
+        // Finding #2: singular zero matrix returns Err without glam_assert panic.
+        let singular = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "scene": 0,
+            "scenes": [{ "nodes": [0] }],
+            "nodes": [{ "matrix": [0.0,0.0,0.0,0.0, 0.0,0.0,0.0,0.0, 0.0,0.0,0.0,0.0, 0.0,0.0,0.0,1.0] }]
+        });
+        let err = parse_gltf_bytes(&serde_json::to_vec(&singular).unwrap(), false, "assets", None, &|_, _| Err("none".into()))
+            .err()
+            .expect("singular matrix must return Err");
+        assert!(err.contains("singular"), "got: {err}");
+
+        // Finding #3a: > MAX_GLTF_BUFFERS rejected before reading.
+        let many_bufs = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "buffers": vec![serde_json::json!({"byteLength": 0}); MAX_GLTF_BUFFERS + 1]
+        });
+        assert!(parse_gltf_bytes(&serde_json::to_vec(&many_bufs).unwrap(), false, "assets", None, &|_, _| Err("none".into())).is_err());
+
+        // Finding #3b: oversized accessor.count rejected before Vec::with_capacity.
+        let huge_acc = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "scene": 0,
+            "scenes": [{ "nodes": [0] }],
+            "nodes": [{ "mesh": 0 }],
+            "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 } }] }],
+            "accessors": [{ "bufferView": 0, "componentType": 5126, "count": MAX_GLTF_VERTICES + 1, "type": "VEC3" }],
+            "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": 4 }],
+            "buffers": [{ "uri": "data:application/octet-stream;base64,AAAAAA==", "byteLength": 4 }]
+        });
+        let err = parse_gltf_bytes(&serde_json::to_vec(&huge_acc).unwrap(), false, "assets", None, &|_, _| Err("none".into()))
+            .err()
+            .expect("oversized accessor must fail before allocation");
+        assert!(err.contains("exceeds remaining budget"), "got: {err}");
+    }
+
+    #[test]
+    fn deduplicates_shared_images_across_multiple_primitives() {
+        let mut png_bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png_bytes, 2, 2);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header().unwrap();
+            w.write_image_data(&[255_u8; 16]).unwrap();
+        }
+        let positions: [[f32; 3]; 3] = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let mut bin = Vec::new();
+        for p in &positions {
+            for c in p {
+                bin.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let img_off = bin.len();
+        bin.extend_from_slice(&png_bytes);
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+        let json = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "scene": 0,
+            "scenes": [{ "nodes": [0] }],
+            "nodes": [{ "mesh": 0 }],
+            "meshes": [{
+                "primitives": [
+                    { "attributes": { "POSITION": 0 }, "material": 0 },
+                    { "attributes": { "POSITION": 0 }, "material": 0 }
+                ]
+            }],
+            "materials": [{
+                "pbrMetallicRoughness": {
+                    "baseColorTexture": { "index": 0 }
+                }
+            }],
+            "textures": [{ "source": 0 }],
+            "images": [{ "bufferView": 1, "mimeType": "image/png" }],
+            "accessors": [{ "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3" }],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": 0, "byteLength": 36 },
+                { "buffer": 0, "byteOffset": img_off, "byteLength": png_bytes.len() }
+            ],
+            "buffers": [{ "byteLength": bin.len() }]
+        });
+        let mut jb = serde_json::to_vec(&json).unwrap();
+        while !jb.len().is_multiple_of(4) {
+            jb.push(b' ');
+        }
+        let total = 12 + 8 + jb.len() + 8 + bin.len();
+        let mut glb = Vec::with_capacity(total);
+        glb.extend_from_slice(&GLB_MAGIC.to_le_bytes());
+        glb.extend_from_slice(&GLB_VERSION_2.to_le_bytes());
+        glb.extend_from_slice(&(total as u32).to_le_bytes());
+        glb.extend_from_slice(&(jb.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&GLB_CHUNK_JSON.to_le_bytes());
+        glb.extend_from_slice(&jb);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&GLB_CHUNK_BIN.to_le_bytes());
+        glb.extend_from_slice(&bin);
+
+        let parsed = parse_gltf_bytes(&glb, true, "assets/meshes", None, &|_, _| Err("none".into()))
+            .expect("shared texture GLB should parse");
+        assert_eq!(parsed.roots[0].primitives.len(), 2);
+        assert_eq!(parsed.images.len(), 1, "shared image must be decoded once");
+        assert_eq!(parsed.roots[0].primitives[0].base_color_image_idx, Some(0));
+        assert_eq!(parsed.roots[0].primitives[1].base_color_image_idx, Some(0));
     }
 }

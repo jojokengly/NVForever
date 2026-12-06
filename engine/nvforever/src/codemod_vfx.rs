@@ -315,7 +315,11 @@ fn game_transform_to_bevy(tf: MeshTransform) -> Transform {
     let pos = nvf_play::space::to_bevy(tf.translation);
     let q = Quat::from_xyzw(tf.rotation[0], tf.rotation[1], tf.rotation[2], tf.rotation[3])
         .normalize();
-    let bevy_rot = Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2) * q;
+    // Conjugate the Fallout Z-up rotation into Bevy/glTF Y-up space so an
+    // identity transform keeps +Y-up glTF/procedural meshes upright and a
+    // game-space yaw around +Z rotates cleanly around Bevy +Y.
+    let z_to_y = Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2);
+    let bevy_rot = (z_to_y * q * z_to_y.conjugate()).normalize();
     Transform {
         translation: pos,
         rotation: bevy_rot,
@@ -501,9 +505,11 @@ fn resolve_vfx_anchor_world<F: bevy::ecs::query::QueryFilter>(
             let idx = skel.bone(bone)?;
             let bone_entity = skel.get(idx)?.entity;
             let gt = globals.get(bone_entity).ok()?;
-            let (_, rot, trans) = gt.to_scale_rotation_translation();
-            let offset_bevy = nvf_play::space::to_bevy(*local_offset);
-            let pos = trans + rot * offset_bevy;
+            // Skeleton bones live under WorldRoot (which already carries the
+            // Fallout Z-up -> Bevy Y-up transform), so transform local_offset
+            // directly without double-rotating and without decomposing scale
+            // (which would trip glam_assert! on zero-scaled NIF bones).
+            let pos = gt.transform_point(Vec3::from_array(*local_offset));
             pos.is_finite().then_some(pos)
         }
     }
@@ -888,9 +894,24 @@ pub fn drive_vfx(
                     }
                     Phase2aCommand::UpdateParticleEmitter { owner, token, spec } => {
                         if let Some(entry) = state.emitters.get_mut(&(owner, token)) {
-                            if let VfxAnchor::World(p) = &spec.anchor {
-                                let v = nvf_play::space::to_bevy(*p);
-                                entry.resolved_pos = v.is_finite().then_some(v);
+                            match &spec.anchor {
+                                VfxAnchor::World(p) => {
+                                    let v = nvf_play::space::to_bevy(*p);
+                                    entry.resolved_pos = v.is_finite().then_some(v);
+                                }
+                                VfxAnchor::Bone { actor, bone, .. } => {
+                                    let same_bone = matches!(
+                                        &entry.spec.anchor,
+                                        VfxAnchor::Bone {
+                                            actor: prev_actor,
+                                            bone: prev_bone,
+                                            ..
+                                        } if prev_actor == actor && prev_bone == bone
+                                    );
+                                    if !same_bone {
+                                        entry.resolved_pos = None;
+                                    }
+                                }
                             }
                             entry.spec = spec;
                         }
@@ -1454,6 +1475,7 @@ pub fn update_ropes_post_propagate(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fnv_codemod::phase2a::Phase2aHost;
     use nvf_play::codemod_p2a::fnv_codemod::modifiers::{InstanceGeneration, SessionEpoch, TierKind};
 
     fn owner(id: &str, gen: u64) -> OwnerScope {
@@ -1633,5 +1655,122 @@ mod tests {
         assert!(state.particles[0].additive);
         let mat = materials.get(&state.particles[0].material).unwrap();
         assert_eq!(mat.alpha_mode, AlphaMode::Add);
+    }
+
+    #[test]
+    fn game_transform_keeps_yup_gltf_upright_and_maps_z_yaw_to_y_yaw() {
+        let id = game_transform_to_bevy(MeshTransform {
+            translation: [0.0, 0.0, 0.0],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            scale: 1.0,
+        });
+        assert!((id.rotation * Vec3::Y - Vec3::Y).length() < 1e-5);
+
+        let yaw_z = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
+        let turned = game_transform_to_bevy(MeshTransform {
+            translation: [0.0, 0.0, 0.0],
+            rotation: yaw_z.to_array(),
+            scale: 1.0,
+        });
+        // +Y stays vertical; +X rotates to -Z (90 deg around +Y).
+        assert!((turned.rotation * Vec3::Y - Vec3::Y).length() < 1e-5);
+        assert!((turned.rotation * Vec3::X - Vec3::NEG_Z).length() < 1e-5);
+    }
+
+    #[test]
+    fn bone_local_offset_avoids_double_rotation_and_zero_scale_panic() {
+        // Under WorldRoot (Rx(-90 deg)), bone-local +Z maps to Bevy +Y.
+        let world_root = GlobalTransform::from(Transform::from_rotation(
+            Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2),
+        ));
+        let pos = world_root.transform_point(Vec3::new(0.0, 0.0, 25.0));
+        assert!((pos - Vec3::new(0.0, 25.0, 0.0)).length() < 1e-4, "pos={pos:?}");
+
+        // Zero-scaled NIF bone must not panic when transforming local_offset.
+        let zero_scale = GlobalTransform::from(
+            Transform::from_translation(Vec3::new(10.0, 20.0, 30.0)).with_scale(Vec3::ZERO),
+        );
+        let zpos = zero_scale.transform_point(Vec3::new(1.0, 2.0, 3.0));
+        assert_eq!(zpos, Vec3::new(10.0, 20.0, 30.0));
+    }
+
+    #[test]
+    fn update_particle_emitter_clears_stale_pos_on_world_to_bone_switch() {
+        let mut app = App::new();
+        app.init_resource::<Phase2aBridge>()
+            .init_resource::<CodemodVfxState>()
+            .init_resource::<Time>()
+            .init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<StandardMaterial>>()
+            .init_resource::<Assets<ForwardDecalMaterial<StandardMaterial>>>()
+            .init_resource::<Assets<Image>>()
+            .add_systems(Update, drive_vfx);
+
+        let m = owner("vfx-test", 1);
+        let tok = HandleToken::new(7).unwrap();
+        let base_spec = ParticleEmitterSpec {
+            anchor: VfxAnchor::World([10.0, 20.0, 30.0]),
+            velocity: [0.0, 0.0, 10.0],
+            spread_angle: 0.2,
+            rate: 0.0,
+            lifetime: 1.0,
+            size_start: 2.0,
+            size_end: 1.0,
+            color_start: Rgb::new(1.0, 1.0, 1.0),
+            color_end: Rgb::new(1.0, 1.0, 1.0),
+            alpha: 1.0,
+            gravity: 0.0,
+            texture: None,
+            burst_count: 0,
+            additive: false,
+            emit_radius: 0.0,
+        };
+        let bridge = app.world().resource::<Phase2aBridge>().clone();
+        bridge.apply_action(Phase2aAction::Command(Phase2aCommand::SpawnParticleEmitter {
+            owner: m.clone(),
+            token: tok,
+            spec: base_spec.clone(),
+        }));
+        app.update();
+        assert!(app.world().resource::<CodemodVfxState>().emitters[&(m.clone(), tok)]
+            .resolved_pos
+            .is_some());
+
+        // Switching World -> Bone must clear resolved_pos until PostUpdate resolves the bone.
+        let mut bone_spec = base_spec.clone();
+        bone_spec.anchor = VfxAnchor::Bone {
+            actor: 0x14,
+            bone: "Weapon".into(),
+            local_offset: [0.0, 0.0, 5.0],
+        };
+        bridge.apply_action(Phase2aAction::Command(Phase2aCommand::UpdateParticleEmitter {
+            owner: m.clone(),
+            token: tok,
+            spec: bone_spec.clone(),
+        }));
+        app.update();
+        assert_eq!(
+            app.world().resource::<CodemodVfxState>().emitters[&(m.clone(), tok)].resolved_pos,
+            None
+        );
+
+        // Once resolved on the same bone, updating rate/color keeps resolved_pos gap-free.
+        app.world_mut()
+            .resource_mut::<CodemodVfxState>()
+            .emitters
+            .get_mut(&(m.clone(), tok))
+            .unwrap()
+            .resolved_pos = Some(Vec3::new(1.0, 2.0, 3.0));
+        bone_spec.rate = 30.0;
+        bridge.apply_action(Phase2aAction::Command(Phase2aCommand::UpdateParticleEmitter {
+            owner: m.clone(),
+            token: tok,
+            spec: bone_spec,
+        }));
+        app.update();
+        assert_eq!(
+            app.world().resource::<CodemodVfxState>().emitters[&(m, tok)].resolved_pos,
+            Some(Vec3::new(1.0, 2.0, 3.0))
+        );
     }
 }
