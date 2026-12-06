@@ -51,6 +51,9 @@ pub struct RuntimeNode {
 pub struct JipppState {
     /// The runtime node lists, by base form or reference.
     pub nodes: HashMap<FormId, Vec<RuntimeNode>>,
+    /// Base-WEAP `AttachModel` `(target, model)` entries currently replayed onto
+    /// `PLAYER_REF`'s drawn weapon hierarchy so unequipping/swapping detaches them cleanly.
+    replayed_weapon_attachments: Vec<(String, String)>,
     /// ClampToGround calls, for the engine (which knows the ground) to take.
     pub clamp: Vec<FormId>,
 }
@@ -98,6 +101,62 @@ impl Game<'_> {
                 self.scene.insert_node(FormId::PLAYER_REF, target, name, as_parent);
             }
         }
+        self.sync_equipped_weapon_attachments();
+    }
+
+    /// Replay `AttachModel` entries recorded on the player's currently equipped base `WEAP`
+    /// form onto `PLAYER_REF`'s drawn rigs (mapping an empty/root target to `"Weapon"`), and
+    /// detach previously replayed weapon attachments when unequipped or swapped [design].
+    pub(crate) fn sync_equipped_weapon_attachments(&mut self) {
+        use crate::nif_blocks::ModelView;
+        let equipped_weapon = crate::functions::items::equipped_weapon(self, FormId::PLAYER_REF)
+            .filter(|&w| w != FormId::PLAYER_REF);
+        let wanted: Vec<(String, String)> = equipped_weapon
+            .and_then(|w| self.jippp.nodes.get(&w))
+            .map(|list| {
+                list.iter()
+                    .filter(|n| n.attached)
+                    .filter_map(|n| {
+                        let (raw_target, what) = match n.spec.split_once('|') {
+                            Some((t, w)) => (t.trim(), w.trim()),
+                            None => ("", n.spec.trim()),
+                        };
+                        if what.is_empty() {
+                            return None;
+                        }
+                        let target = if raw_target.is_empty() { "Weapon" } else { raw_target };
+                        Some((target.to_string(), what.to_string()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let views: &[ModelView] = if self.scene.uses_separate_player_models() {
+            &[ModelView::ThirdPerson, ModelView::FirstPerson]
+        } else {
+            &[ModelView::Reference]
+        };
+
+        let prev = std::mem::take(&mut self.jippp.replayed_weapon_attachments);
+        for (target, model) in &prev {
+            if !wanted.iter().any(|w| w.0 == *target && w.1 == *model) {
+                for &v in views {
+                    self.scene.attachment_change(FormId::PLAYER_REF, v, target, model, 2);
+                }
+            }
+        }
+        for (target, model) in &wanted {
+            if !prev.iter().any(|p| p.0 == *target && p.1 == *model) {
+                self.scene.want_model(model);
+                for &v in views {
+                    self.scene.attachment_change(FormId::PLAYER_REF, v, target, model, 3);
+                }
+            }
+            for &v in views {
+                self.scene.attach_nodes_now(FormId::PLAYER_REF, v, target, model);
+            }
+        }
+        self.jippp.replayed_weapon_attachments = wanted;
     }
 }
 

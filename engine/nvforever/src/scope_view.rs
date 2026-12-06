@@ -202,10 +202,14 @@ fn is_lens_veil(name: &str, mode: AlphaMode) -> bool {
 /// Active off-screen scope overlay image handles extracted to the render world for
 /// [`scope_composite_pass`] [design, #3225].
 #[derive(Resource, Default, Clone, PartialEq, Eq)]
-struct ScopeCompositeTargets {
+pub(crate) struct ScopeCompositeTargets {
     over: Option<AssetId<Image>>,
     multiply: Option<AssetId<Image>>,
     add: Option<AssetId<Image>>,
+    /// True when the active 2D scope NIF carries zero drawable shapes (e.g. an empty
+    /// placeholder NIF used by scripted 3D PiP scopes to suppress vanilla's 2D mask),
+    /// so `player_body` keeps the 1st-person weapon rig visible instead of hiding it.
+    pub(crate) empty_model: bool,
 }
 
 impl ExtractResource<RenderApp> for ScopeCompositeTargets {
@@ -752,6 +756,7 @@ fn spawn_scope_overlay(
         over: Some(over_image.id()),
         multiply: mul_image.as_ref().map(Handle::id),
         add: add_image.as_ref().map(Handle::id),
+        empty_model: false,
     };
     let images = [Some(over_image), mul_image, add_image].into_iter().flatten().collect();
     Overlay { entities, targets, counts, half_width, images, cameras, shapes }
@@ -813,6 +818,18 @@ fn show(
         drawn.model = Some(path);
         drawn.lens = true;
         *composite = ScopeCompositeTargets::default();
+        return;
+    }
+    if model.shapes.is_empty() {
+        let targets = ScopeCompositeTargets { empty_model: true, ..default() };
+        *composite = targets.clone();
+        drawn.entities.clear();
+        drawn.images.clear();
+        drawn.targets = targets;
+        drawn.model = Some(path);
+        drawn.lens = false;
+        drawn.size = size;
+        info!("scope view: {} has 0 shapes; suppressing 2D overlay and keeping 1st-person rig visible", drawn.model.as_deref().unwrap_or(""));
         return;
     }
     let Overlay { entities, targets, counts, half_width, images, cameras, shapes } = spawn_scope_overlay(

@@ -1239,7 +1239,50 @@ impl Rig {
                 let sight = live_sight.or_else(|| self.weapon_node_at(Transform::IDENTITY, path))?;
                 Some((sight.translation.into(), model.transform_vector3(Vec3::X), true))
             }
-            (None, None) => None,
+            (None, None) => {
+                let node = entity?;
+                let weapon_node = self.weapon_node?;
+                let weapon_root = *self.animator.nodes.get(weapon_node)?;
+                let local = live_weapon_node_local(weapon_root, node, live.0, live.1)?;
+                let base = self.animator.model_space(self.weapon_parent?) * affine(self.animator.locals[weapon_node]);
+                let sight = base * local;
+                Some((sight.translation.into(), base.transform_vector3(Vec3::X), true))
+            }
+        }
+    }
+
+    /// Re-resolve `sighting_entity` under `Weapon` if it is missing or a script renamed the
+    /// cached entity away from `##SightingNode` (e.g. `RenameNifBlock "NewIS" "##SightingNode"`).
+    fn refresh_sighting_entity(&mut self, nodes: &Query<(Option<&Name>, Option<&Children>)>) {
+        let still_valid = self.sighting_entity.is_some_and(|e| {
+            nodes
+                .get(e)
+                .ok()
+                .and_then(|(n, _)| n)
+                .is_some_and(|n| n.as_str().eq_ignore_ascii_case("##SightingNode"))
+        });
+        if still_valid {
+            return;
+        }
+        let Some(weapon_root) = self.weapon_node.and_then(|i| self.animator.nodes.get(i).copied()) else {
+            return;
+        };
+        let mut stack = vec![weapon_root];
+        let mut visited = 0usize;
+        while let Some(e) = stack.pop() {
+            visited += 1;
+            if visited > 512 {
+                break;
+            }
+            if let Ok((name, children)) = nodes.get(e) {
+                if name.is_some_and(|n| n.as_str().eq_ignore_ascii_case("##SightingNode")) {
+                    self.sighting_entity = Some(e);
+                    return;
+                }
+                if let Some(ch) = children {
+                    stack.extend(ch.iter().rev());
+                }
+            }
         }
     }
 
@@ -4684,7 +4727,7 @@ fn drive_body(
     mut transforms: Query<&mut Transform>,
     mut visibility: Query<&mut Visibility>,
     mut anim: ResMut<WeaponAnim>,
-    (furniture, mut idles, mut seat, (pip, glance, mut check, glance_face), cams, first_fov, limbs, (death, knock), (zoom, combat, script, mut true_sights, scope, mut lens3d, lens_sway), (ahead, mut lunge, s1st, vats, inertia, mut blows, photo)): (
+    (furniture, mut idles, mut seat, (pip, glance, mut check, glance_face), cams, first_fov, limbs, (death, knock), (zoom, combat, script, mut true_sights, scope, scope_overlay, mut lens3d, lens_sway), (ahead, mut lunge, s1st, vats, inertia, mut blows, photo)): (
         Res<crate::furniture::BodyOverride>,
         ResMut<PlayerIdles>,
         ResMut<nvf_play::furniture::PlayerSeat>,
@@ -4693,10 +4736,10 @@ fn drive_body(
         (Option<Res<nvf_play::free_cam::FirstPersonFov>>, Option<Res<crate::Args>>, Option<Res<nvf_play::pipboy::touch_presentation::PipBoySize>>, Option<Res<crate::split::view::HalfAspect>>),
         Option<Res<nvf_play::combat::PlayerLimbs>>,
         (Res<crate::death_cam::DeathCam>, Res<crate::player_knockdown::PlayerKnockdown>),
-        (Option<Res<nvf_play::aim_zoom::AimZoom>>, Option<Res<nvf_play::combat::Combat>>, Option<Res<ScriptState>>, Option<ResMut<nvf_play::aim_zoom::TrueSights>>, Option<Res<nvf_play::aim_zoom::Scope>>, Option<ResMut<nvf_play::aim_zoom::Scope3d>>, Option<Res<nvf_play::aim_zoom::LensSway>>),
+        (Option<Res<nvf_play::aim_zoom::AimZoom>>, Option<Res<nvf_play::combat::Combat>>, Option<Res<ScriptState>>, Option<ResMut<nvf_play::aim_zoom::TrueSights>>, Option<Res<nvf_play::aim_zoom::Scope>>, Option<Res<crate::scope_view::ScopeCompositeTargets>>, Option<ResMut<nvf_play::aim_zoom::Scope3d>>, Option<Res<nvf_play::aim_zoom::LensSway>>),
         (Res<crate::weapon_lower::Ahead>, ResMut<nvf_play::player::Lunge>, Option<Res<nvf_play::console::ShowFirstPerson>>, Option<Res<nvf_play::vats_mode::VatsMode>>, Option<Res<nvf_play::inertia::MovementInertia>>, Option<ResMut<PlayerBlows>>, Option<Res<nvf_play::photo_mode::PhotoMode>>),
     ),
-    (mut driven, parents, mut toddler, weapon_pace): (ResMut<nvf_play::player::ViewDriven>, Query<&ChildOf>, Option<ResMut<nvf_play::player::PlayerToddler>>, Option<Res<nvf_play::player::WeaponPace>>),
+    (mut driven, parents, sighting_nodes, mut toddler, weapon_pace): (ResMut<nvf_play::player::ViewDriven>, Query<&ChildOf>, Query<(Option<&Name>, Option<&Children>)>, Option<ResMut<nvf_play::player::PlayerToddler>>, Option<Res<nvf_play::player::WeaponPace>>),
 ) {
     let state = &mut *state;
     // Photo mode's Hide Player: no rig is drawn (the shadow stays).
@@ -5292,8 +5335,9 @@ fn drive_body(
     let lens_aim = lens3d.as_deref().is_some_and(|l| l.on) && has_lens && combat.as_deref().is_some_and(|c| c.player_weapon_scoped(game));
     if let Some(f) = body.first.as_mut() {
         f.use_lens = lens_aim;
+        f.refresh_sighting_entity(&sighting_nodes);
     }
-    let sights_can = !third_view && idles.held.is_none() && !idles.first.covers() && pipboy.is_none() && combat.as_deref().is_some_and(|c| c.sight_fov().is_some()) && (lens_aim || (state.true_iron_sights && body.first.as_ref().is_some_and(|f| f.sighting.is_some())));
+    let sights_can = !third_view && idles.held.is_none() && !idles.first.covers() && pipboy.is_none() && combat.as_deref().is_some_and(|c| c.sight_fov().is_some()) && (lens_aim || (state.true_iron_sights && body.first.as_ref().is_some_and(|f| f.sighting.is_some() || f.sighting_entity.is_some())));
     // With movement inertia the gun's way up to the eye takes the aim clips' cross-over time
     // (`Frame::aim_fade`).
     let aimed = zoom.as_deref().is_some_and(|z| z.aimed);
@@ -5559,8 +5603,10 @@ fn drive_body(
         Seen { body: third_view || !has_first, head: third_view || has_first, arms: true, weapon: !(m.hands.in_hand && check.0.hides_weapon()) }
     };
     // Through a scope the arms rig is not drawn (docs/spec-notes/weapon-scopes.md §2),
-    // unless the scope is shown in its lens (3D scopes).
-    let scoped = scope.as_deref().is_some_and(|s| s.on && !s.lens_3d);
+    // unless the scope is shown in its lens (3D scopes) or the active scope NIF has zero
+    // drawable shapes (no 2D mask drawn, e.g. scripted 3D PiP scopes).
+    let scoped = scope.as_deref().is_some_and(|s| s.on && !s.lens_3d)
+        && !scope_overlay.as_deref().is_some_and(|c| c.empty_model);
     // The console's Show1stPerson shows it in third person too, at the eye.
     let s1st = s1st.is_some_and(|s| s.0);
     // Nor while the classic VATS style chooses targets: the view is on the target alone

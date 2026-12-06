@@ -31,12 +31,13 @@ use std::sync::Arc;
 /// lens `-4`, so projected textures are up to date before the main pass draws them) [design].
 const EXTRA_CAMERA_BASE_ORDER: isize = -10;
 
-/// NIF camera/anchor nodes look along local `+Y` with `+Z` up; Bevy `Camera3d` looks
-/// along local `-Z` with `+Y` up (`WorldRoot`'s `game_to_bevy` is `-FRAC_PI_2` around X,
-/// so `+FRAC_PI_2` around X recovers Bevy camera axes from a NIF node's world rotation)
-/// [hypothesis].
+/// Gamebryo `NiCamera` (created under the anchor node by JIP LN `AttachExtraCamera`)
+/// looks along local `+X` with `+Y` up and `+Z` right; Bevy `Camera3d` looks along
+/// local `-Z` with `+Y` up and `+X` right. Rotating by `-FRAC_PI_2` around local `+Y`
+/// maps Bevy's `(-Z, +Y, +X)` camera basis onto Gamebryo's `(+X, +Y, +Z)` `NiCamera`
+/// basis [documented: NetImmerse/Gamebryo NiCamera; observed: B42 Optics `ISCO`].
 fn nif_node_to_camera_rotation(anchor_rotation: Quat) -> Quat {
-    anchor_rotation * Quat::from_rotation_x(FRAC_PI_2)
+    anchor_rotation * Quat::from_rotation_y(-FRAC_PI_2)
 }
 
 /// Safely derive a unit-scale world camera transform from an anchor node's

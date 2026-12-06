@@ -102,3 +102,70 @@ fn base_weapon_insert_node_replays_into_equipped_player_weapon_and_pc_model_sele
         );
     });
 }
+
+#[test]
+fn base_weapon_attach_model_without_pipe_replays_into_equipped_player_weapon_and_detaches_on_unequip() {
+    with_game(|g| {
+        g.scene.set_tree_for(FormId::PLAYER_REF, ModelView::FirstPerson, tree("Weapon"));
+        g.scene.set_tree_for(FormId::PLAYER_REF, ModelView::ThirdPerson, tree("Weapon"));
+        g.scene.use_separate_player_models();
+        g.scene.set_model_nodes(
+            "opt/lens.nif",
+            vec![
+                fnv_game::nif_blocks::SceneNode {
+                    name: "LensRoot".into(),
+                    parent: None,
+                    translation: [0.0; 3],
+                    rotation: [0.0; 3],
+                    scale: 1.0,
+                    flags: 0,
+                    material: None,
+                    info: None,
+                },
+                fnv_game::nif_blocks::SceneNode {
+                    name: "NewIS".into(),
+                    parent: Some(0),
+                    translation: [0.0; 3],
+                    rotation: [0.0; 3],
+                    scale: 1.0,
+                    flags: 0,
+                    material: None,
+                    info: None,
+                },
+            ],
+        );
+
+        g.world.add_item(FormId::PLAYER_REF, RIFLE, 1).unwrap();
+        // Bare model path (no `|`) attaches to the weapon's root node ("Weapon" on PlayerREF).
+        query(g, "AttachModel OwnedRifle 1 \"opt\\lens.nif\"");
+        let _ = g.scene.take_attachment_changes();
+        assert_eq!(has(g, "PlayerREF", "LensRoot"), XVal::Num(0.0), "not equipped yet");
+
+        g.world.equip(FormId::PLAYER_REF, RIFLE).unwrap();
+        g.tick();
+        assert_eq!(query(g, "SetFunctionValue (ModelHasBlock PlayerREF \"LensRoot\" 2)"), XVal::Num(1.0));
+        assert_eq!(query(g, "SetFunctionValue (ModelHasBlock PlayerREF \"NewIS\" 2)"), XVal::Num(1.0));
+        let changes = g.scene.take_attachment_changes();
+        assert!(
+            changes.iter().any(|c| c.reference == FormId::PLAYER_REF
+                && c.view == ModelView::FirstPerson
+                && c.target == "Weapon"
+                && c.model == "opt\\lens.nif"
+                && c.mode == 3),
+            "expected FirstPerson Weapon attachment on equip, got {changes:?}"
+        );
+
+        // Unequipping detaches the replayed base-weapon model cleanly (mode = 2).
+        g.world.unequip(FormId::PLAYER_REF, RIFLE).unwrap();
+        g.tick();
+        let detach = g.scene.take_attachment_changes();
+        assert!(
+            detach.iter().any(|c| c.reference == FormId::PLAYER_REF
+                && c.view == ModelView::FirstPerson
+                && c.target == "Weapon"
+                && c.model == "opt\\lens.nif"
+                && c.mode == 2),
+            "expected FirstPerson Weapon detach on unequip, got {detach:?}"
+        );
+    });
+}
