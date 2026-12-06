@@ -135,6 +135,26 @@ fn normalize_commands(actions: &[Phase2dAction]) -> Vec<String> {
                     format!("dismount:{actor}")
                 }
                 Phase2dCommand::OpenVehicleTrunk { .. } => "trunk".to_owned(),
+                Phase2dCommand::AiDriveTo { spec, .. } => {
+                    format!(
+                        "ai-drive:{}:{:.0}:{}:{:.0}",
+                        spec.waypoints.len(),
+                        spec.max_speed,
+                        spec.loop_route,
+                        spec.arrival_radius
+                    )
+                }
+                Phase2dCommand::ClearAiDrive { .. } => "clear-ai-drive".to_owned(),
+                Phase2dCommand::AttachVehicleJoint { spec, .. } => {
+                    format!(
+                        "attach-joint:{:?}:{:.0}:{:.0}:{:.0}",
+                        spec.kind, spec.rest_length, spec.break_force, spec.winch_speed
+                    )
+                }
+                Phase2dCommand::DetachVehicleJoint { .. } => "detach-joint".to_owned(),
+                Phase2dCommand::SetWinchLength { rest_length, .. } => {
+                    format!("winch-len:{:.0}", rest_length)
+                }
             }),
             Phase2dAction::Scope(ScopeEvent::OwnerRetired { .. }) => Some("owner-retired".to_owned()),
             _ => None,
@@ -162,6 +182,24 @@ fn run_guest(guest: Guest) -> Vec<String> {
             normal: [0.0, -1.0, 0.0],
         },
     );
+    h.dispatch_event_v02(
+        Some(&mut game),
+        EventV02::VehicleAiArrived {
+            owner_mod_id: Some(ID.to_owned()),
+            handle_token: 1,
+            waypoint_index: 1,
+            completed: true,
+        },
+    );
+    h.dispatch_event_v02(
+        Some(&mut game),
+        EventV02::VehicleJointBroken {
+            owner_mod_id: Some(ID.to_owned()),
+            handle_token: 3,
+            vehicle_a_token: 1,
+            reason: "overstressed".to_owned(),
+        },
+    );
     let _ = h.unload_in_game(ID, &mut game);
     normalize_commands(&rec.snapshot())
 }
@@ -178,6 +216,7 @@ fn phase2d_three_way_rust_luau_js_parity() {
         vec![
             "define:desert-buggy:assets/buggy.glb:Wheeled:4:2",
             "spawn:desert-buggy:100,200,50",
+            "spawn:desert-buggy:100,0,50",
             "controls:0.80,-0.25,0.00,false",
             "force:0,5000,0",
             "torque:0,0,200",
@@ -185,10 +224,103 @@ fn phase2d_three_way_rust_luau_js_parity() {
             "mount:0:20",
             "trunk",
             "dismount:20",
+            "ai-drive:2:36:false:90",
+            "attach-joint:Winch:140:45000:64",
+            "winch-len:80",
+            "detach-joint",
+            "clear-ai-drive",
             "controls:0.00,0.00,1.00,true",
+            "clear-ai-drive",
+            "controls:0.00,0.00,0.50,false",
             "owner-retired",
         ]
     );
+}
+
+#[test]
+fn phase2d1_validation_rejects_bad_ai_drive_and_joint_specs() {
+    use crate::phase2d::{
+        validate_ai_drive_spec, validate_vehicle_joint_spec, validate_winch_length, AiDriveSpec,
+        VehicleJointKind, VehicleJointSpec, VehicleJointTarget,
+    };
+    let a = HandleToken::new(1).unwrap();
+    let b = HandleToken::new(2).unwrap();
+    // Empty waypoints rejected.
+    assert!(validate_ai_drive_spec(&AiDriveSpec {
+        waypoints: vec![],
+        max_speed: 30.0,
+        loop_route: false,
+        arrival_radius: 80.0,
+        cruise_altitude: None,
+    })
+    .is_err());
+    // Non-positive speed or arrival_radius rejected.
+    assert!(validate_ai_drive_spec(&AiDriveSpec {
+        waypoints: vec![[0.0, 100.0, 0.0]],
+        max_speed: 0.0,
+        loop_route: false,
+        arrival_radius: 80.0,
+        cruise_altitude: None,
+    })
+    .is_err());
+    assert!(validate_ai_drive_spec(&AiDriveSpec {
+        waypoints: vec![[0.0, 100.0, 0.0]],
+        max_speed: 30.0,
+        loop_route: false,
+        arrival_radius: -5.0,
+        cruise_altitude: None,
+    })
+    .is_err());
+    // Self-attachment rejected.
+    assert!(validate_vehicle_joint_spec(&VehicleJointSpec {
+        kind: VehicleJointKind::Hitch,
+        vehicle_a: a,
+        target: VehicleJointTarget::Vehicle(a),
+        anchor_a: [0.0; 3],
+        anchor_b: [0.0; 3],
+        rest_length: 0.0,
+        break_force: 0.0,
+        winch_speed: 0.0,
+    })
+    .is_err());
+    // Zero world_ref rejected.
+    assert!(validate_vehicle_joint_spec(&VehicleJointSpec {
+        kind: VehicleJointKind::TowChain,
+        vehicle_a: a,
+        target: VehicleJointTarget::WorldRef(0),
+        anchor_a: [0.0; 3],
+        anchor_b: [0.0; 3],
+        rest_length: 100.0,
+        break_force: 0.0,
+        winch_speed: 0.0,
+    })
+    .is_err());
+    // Negative break_force & non-positive tow-chain rest_length rejected.
+    assert!(validate_vehicle_joint_spec(&VehicleJointSpec {
+        kind: VehicleJointKind::TowChain,
+        vehicle_a: a,
+        target: VehicleJointTarget::Vehicle(b),
+        anchor_a: [0.0; 3],
+        anchor_b: [0.0; 3],
+        rest_length: 0.0,
+        break_force: 0.0,
+        winch_speed: 0.0,
+    })
+    .is_err());
+    assert!(validate_vehicle_joint_spec(&VehicleJointSpec {
+        kind: VehicleJointKind::Hitch,
+        vehicle_a: a,
+        target: VehicleJointTarget::Vehicle(b),
+        anchor_a: [0.0; 3],
+        anchor_b: [0.0; 3],
+        rest_length: 0.0,
+        break_force: -10.0,
+        winch_speed: 0.0,
+    })
+    .is_err());
+    assert!(validate_winch_length(-1.0).is_err());
+    assert!(validate_winch_length(f32::NAN).is_err());
+    assert!(validate_winch_length(50.0).is_ok());
 }
 
 #[test]
