@@ -205,3 +205,321 @@ fn a_load_starts_the_start_game_quests_of_plugins_added_since_the_save() {
     assert!(back.quests[&FormId(0xC00)].running, "a running quest stays running");
     assert!(!back.quests[&FormId(0xC02)].running, "a quest the save holds stopped stays stopped");
 }
+
+#[test]
+fn cold_load_session_preserves_jip_handlers_temp_auxvars_and_base_field_overrides() {
+    const RELOAD_HITS: u32 = 0xA20;
+    const CONTROL_HITS: u32 = 0xA21;
+    const RAGDOLL_HITS: u32 = 0xA22;
+    const LAMBDA_HITS: u32 = 0xA23;
+    const TEST_ITEM: u32 = 0xD10;
+
+    let globals = [
+        (RELOAD_HITS, "ReloadHits"),
+        (CONTROL_HITS, "ControlHits"),
+        (RAGDOLL_HITS, "RagdollHits"),
+        (LAMBDA_HITS, "LambdaHits"),
+    ]
+    .into_iter()
+    .map(|(id, name)| {
+        record(
+            b"GLOB",
+            0,
+            id,
+            &[sub(b"EDID", z(name)), sub(b"FNAM", vec![b'f']), sub(b"FLTV", 0f32.to_le_bytes().to_vec())],
+        )
+    })
+    .collect::<Vec<_>>()
+    .concat();
+    let item = record(
+        b"MISC",
+        0,
+        TEST_ITEM,
+        &[
+            sub(b"EDID", z("SessionTestItem")),
+            sub(b"DATA", [225i32.to_le_bytes().as_slice(), 1.0f32.to_le_bytes().as_slice()].concat()),
+        ],
+    );
+    let sources = [
+        source_record(
+            0xB20,
+            "ColdLoadBootScript",
+            1,
+            r#"
+Begin MenuMode
+  if GetGameRestarted
+    AuxVarSetStr "*mags" "meshes\b42\dropmag\0" 0 SessionTestItem
+    Player.AuxVarSetFlt "*_NumFiles" 42
+    SetValueAlt SessionTestItem 60
+    SetOnReloadWeaponEventHandler ColdReloadUdf 1
+    SetOnControlDownEventHandler ColdControlUdf 1 7
+    SetOnRagdollEventHandler ColdRagdollUdf 1
+    SetOnReloadWeaponEventHandler (Begin Function {ref rW}
+      set LambdaHits to LambdaHits + 1
+    End) 1
+  endif
+End"#,
+        ),
+        source_record(
+            0xB21,
+            "ColdReloadUdf",
+            0,
+            r#"
+ref rWeap
+string_var sMag
+Begin Function {rWeap}
+  let sMag := AuxVarGetStr "*mags" 0 rWeap
+  if eval (sv_Length sMag > 1)
+    set ReloadHits to ReloadHits + 1
+  endif
+End"#,
+        ),
+        source_record(
+            0xB22,
+            "ColdControlUdf",
+            0,
+            r#"
+int iCtrl
+Begin Function {iCtrl}
+  if iCtrl == 7
+    set ControlHits to ControlHits + 1
+  endif
+End"#,
+        ),
+        source_record(
+            0xB23,
+            "ColdRagdollUdf",
+            0,
+            r#"
+Begin Function {}
+  set RagdollHits to RagdollHits + 1
+End"#,
+        ),
+    ]
+    .concat();
+    let quest = record(
+        b"QUST",
+        0,
+        0xC20,
+        &[
+            sub(b"EDID", z("ColdLoadBootQuest")),
+            sub(b"SCRI", 0xB20u32.to_le_bytes().to_vec()),
+            sub(b"DATA", [vec![fnv_game::quest::START_GAME_ENABLED, 0, 0, 0], 0.01f32.to_le_bytes().to_vec()].concat()),
+        ],
+    );
+    let player = record(
+        b"NPC_",
+        0,
+        7,
+        &[sub(b"EDID", z("Player")), sub(b"DATA", [100i32.to_le_bytes().to_vec(), vec![5; 7]].concat())],
+    );
+    let bytes = [
+        tes4(),
+        top(b"NPC_", &player),
+        top(b"GLOB", &globals),
+        top(b"MISC", &item),
+        top(b"SCPT", &sources),
+        top(b"QUST", &quest),
+    ]
+    .concat();
+    let plugins = [Plugin::parse(&bytes, "ColdLoadSession.esm".into()).unwrap()];
+    let order = LoadOrder::new(&plugins).unwrap();
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas");
+    let schema = Schema::load_dir(root.join("fnv")).unwrap();
+    let functions = root.join("script/functions.json");
+    let catalogue = serde_json::from_slice(&std::fs::read(&functions).unwrap()).unwrap();
+    let forms = FormStore::build(&order, &schema);
+    let refs = RefTable::build(&order, &schema);
+    let data = GameData::build(&order, &schema, FunctionTable::load(&functions).unwrap(), &catalogue, &refs);
+    let f = Fixture { data, forms, refs };
+
+    // 1. Produce a clean save snapshot before startup session state exists.
+    let saved_game = game(&f);
+    let bytes = serde_json::to_vec(&saved_game.checked_snapshot().unwrap()).unwrap();
+    let snapshot: GameSnapshot = serde_json::from_slice(&bytes).unwrap();
+
+    // 2. Simulate cold --load: start-menu frames run Begin MenuMode / GetGameRestarted,
+    //    then restore_save restores the snapshot and hands over take_session -> put_session.
+    let mut startup = game(&f);
+    startup.came_through_start_menu(2, 0.02);
+    let session = startup.take_session();
+
+    let world = World::restore(&f.forms, &f.refs, &snapshot.sim).unwrap();
+    let mut restored = Game::restore(&f.data, world, GameConfig::default(), &snapshot).unwrap();
+    restored.put_session(session);
+
+    // 3. Fire reload, control-down, and ragdoll after cold load:
+    //    - Named JIP reload & control handlers survive and read preserved `*mags` AuxVar.
+    //    - SetOnRagdollEventHandler and lambda handlers are flushed on load.
+    restored.weapon_reloaded(FormId::PLAYER_REF, FormId(TEST_ITEM));
+    restored.jip_event("controldown", None, vec![XVal::Num(7.0)]);
+    restored.jip_event("ragdoll", Some(FormId::PLAYER_REF), Vec::new());
+
+    assert_eq!(value(&restored, RELOAD_HITS), 1.0, "named SetOnReloadWeaponEventHandler + *mags survive cold load");
+    assert_eq!(value(&restored, CONTROL_HITS), 1.0, "named SetOnControlDownEventHandler survives cold load");
+    assert_eq!(value(&restored, RAGDOLL_HITS), 0.0, "SetOnRagdollEventHandler is flushed on load");
+    assert_eq!(value(&restored, LAMBDA_HITS), 0.0, "lambda JIP handlers are flushed on load");
+
+    // 4. Temporary `*_NumFiles` AuxVar and SetValueAlt base-form override survive cold load.
+    let num_files = restored
+        .run_query("Begin Function {}\nSetFunctionValue (Player.AuxVarGetFlt \"*_NumFiles\")\nEnd\n", RunCtx::default())
+        .unwrap();
+    assert_eq!(num_files, XVal::Num(42.0), "temporary *_NumFiles AuxVar survives cold load");
+
+    let item_val = restored
+        .run_query("Begin Function {}\nSetFunctionValue (GetValueAlt SessionTestItem)\nEnd\n", RunCtx::default())
+        .unwrap();
+    assert_eq!(item_val, XVal::Num(60.0), "SetValueAlt base-form override survives cold load");
+
+    // 5. Fresh-process restore without put_session has neither temp AuxVars nor session overrides.
+    let fresh_world = World::restore(&f.forms, &f.refs, &snapshot.sim).unwrap();
+    let mut fresh = Game::restore(&f.data, fresh_world, GameConfig::default(), &snapshot).unwrap();
+    let fresh_val = fresh
+        .run_query("Begin Function {}\nSetFunctionValue (GetValueAlt SessionTestItem)\nEnd\n", RunCtx::default())
+        .unwrap();
+    assert_eq!(fresh_val, XVal::Num(225.0), "fresh restore without session handoff reverts to authored value");
+    let fresh_files = fresh
+        .run_query("Begin Function {}\nSetFunctionValue (Player.AuxVarGetFlt \"*_NumFiles\")\nEnd\n", RunCtx::default())
+        .unwrap();
+    assert_eq!(fresh_files, XVal::Num(0.0), "temporary * AuxVars are not serialized into snapshots");
+
+    clean(&restored);
+    clean(&fresh);
+}
+
+#[test]
+fn jip_session_handoff_drops_compile_script_handles_and_dynamic_ref_filters() {
+    const CS_HITS: u32 = 0xA30;
+    const DYN_HITS: u32 = 0xA31;
+    const PLAYER_HITS: u32 = 0xA32;
+    const TEST_WEAP: u32 = 0xD20;
+
+    let globals = [
+        (CS_HITS, "CompileScriptHits"),
+        (DYN_HITS, "DynamicFilterHits"),
+        (PLAYER_HITS, "PlayerFilterHits"),
+    ]
+    .into_iter()
+    .map(|(id, name)| {
+        record(
+            b"GLOB",
+            0,
+            id,
+            &[sub(b"EDID", z(name)), sub(b"FNAM", vec![b'f']), sub(b"FLTV", 0f32.to_le_bytes().to_vec())],
+        )
+    })
+    .collect::<Vec<_>>()
+    .concat();
+    let weap = record(b"MISC", 0, TEST_WEAP, &[sub(b"EDID", z("FilterTestItem"))]);
+    let sources = [
+        source_record(
+            0xB30,
+            "DynFilterUdf",
+            0,
+            r#"
+ref rWeap
+Begin Function {rWeap}
+  set DynamicFilterHits to DynamicFilterHits + 1
+End"#,
+        ),
+        source_record(
+            0xB31,
+            "PlayerFilterUdf",
+            0,
+            r#"
+ref rWeap
+Begin Function {rWeap}
+  set PlayerFilterHits to PlayerFilterHits + 1
+End"#,
+        ),
+    ]
+    .concat();
+    let player = record(
+        b"NPC_",
+        0,
+        7,
+        &[sub(b"EDID", z("Player")), sub(b"DATA", [100i32.to_le_bytes().to_vec(), vec![5; 7]].concat())],
+    );
+    let bytes = [tes4(), top(b"NPC_", &player), top(b"GLOB", &globals), top(b"MISC", &weap), top(b"SCPT", &sources)].concat();
+    let plugins = [Plugin::parse(&bytes, "JipSessionSafety.esm".into()).unwrap()];
+    let order = LoadOrder::new(&plugins).unwrap();
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas");
+    let schema = Schema::load_dir(root.join("fnv")).unwrap();
+    let functions = root.join("script/functions.json");
+    let catalogue = serde_json::from_slice(&std::fs::read(&functions).unwrap()).unwrap();
+    let forms = FormStore::build(&order, &schema);
+    let refs = RefTable::build(&order, &schema);
+    let data = GameData::build(&order, &schema, FunctionTable::load(&functions).unwrap(), &catalogue, &refs);
+    let f = Fixture { data, forms, refs };
+
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root_dir = std::env::temp_dir().join(format!("nvf-title-jip-safety-{}-{stamp}", std::process::id()));
+    let udf_dir = root_dir.join("nvse\\user_defined_functions");
+    std::fs::create_dir_all(&udf_dir).unwrap();
+    std::fs::write(
+        udf_dir.join("cs_save_a.txt"),
+        "int iCtrl\nBegin Function {iCtrl}\n  set CompileScriptHits to CompileScriptHits + 1\nEnd\n",
+    )
+    .unwrap();
+    std::fs::write(
+        udf_dir.join("cs_save_b.txt"),
+        "int iCtrl\nBegin Function {iCtrl}\n  set CompileScriptHits to CompileScriptHits + 100\nEnd\n",
+    )
+    .unwrap();
+    let mut prev_roots = fnv_game::mod_files::Roots::default();
+    fnv_game::mod_files::update_roots(|r| {
+        prev_roots = std::mem::replace(
+            r,
+            fnv_game::mod_files::Roots { read: vec![root_dir.clone()], ..Default::default() },
+        );
+    });
+
+    let mut save_a = game(&f);
+    let handle_a = save_a
+        .run_query("Begin Function {}\nSetFunctionValue (CompileScript \"cs_save_a.txt\")\nEnd\n", RunCtx::default())
+        .unwrap();
+    assert!(matches!(handle_a, XVal::Ref(id) if id != 0), "CompileScript allocates runtime handle: {handle_a:?}");
+
+    // Register a CompileScript JIP handler, a dynamic 0xFF-filtered JIP handler, and a PlayerRef-filtered JIP handler.
+    save_a
+        .run_query(
+            "Begin Function {}\n\
+             ref rCs\n\
+             let rCs := CompileScript \"cs_save_a.txt\"\n\
+             SetOnControlDownEventHandler rCs 1 9\n\
+             ref rClone\n\
+             let rClone := TempCloneForm FilterTestItem\n\
+             SetOnFireWeaponEventHandler DynFilterUdf 1 rClone\n\
+             SetOnFireWeaponEventHandler PlayerFilterUdf 1 PlayerRef\n\
+             End\n",
+            RunCtx::default(),
+        )
+        .unwrap();
+
+    // Transfer session from Save A to Save B.
+    let session = save_a.take_session();
+    let mut save_b = game(&f);
+    save_b.put_session(session);
+
+    // Compile a DIFFERENT script in Save B so the same 0xFE20_0000 handle slot is reused.
+    let handle_b = save_b
+        .run_query("Begin Function {}\nSetFunctionValue (CompileScript \"cs_save_b.txt\")\nEnd\n", RunCtx::default())
+        .unwrap();
+    assert_eq!(handle_b, handle_a, "Save B reuses the first CompileScript handle slot");
+
+    // Firing controldown 9 must NOT invoke cs_save_b.txt via stale handle aliasing.
+    save_b.jip_event("controldown", None, vec![XVal::Num(9.0)]);
+    assert_eq!(value(&save_b, CS_HITS), 0.0, "CompileScript JIP handler must be dropped across session handoff");
+
+    // Firing fireweapon for a dynamic 0xFF ref must NOT hit DynFilterUdf, while PlayerRef filter survives.
+    let dyn_ref = FormId(0xFF00_0001);
+    save_b.jip_event("fireweapon", Some(dyn_ref), vec![XVal::Ref(TEST_WEAP)]);
+    save_b.jip_event("fireweapon", Some(FormId::PLAYER_REF), vec![XVal::Ref(TEST_WEAP)]);
+    assert_eq!(value(&save_b, DYN_HITS), 0.0, "dynamic 0xFF ref-filtered JIP handler must be dropped across session handoff");
+    assert_eq!(value(&save_b, PLAYER_HITS), 1.0, "PlayerRef-filtered loaded-SCPT JIP handler survives session handoff");
+
+    fnv_game::mod_files::set_roots(prev_roots);
+    let _ = std::fs::remove_dir_all(&root_dir);
+    clean(&save_a);
+    clean(&save_b);
+}

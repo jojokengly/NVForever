@@ -294,15 +294,16 @@ fn showoff_on_fire_weapon_filters_dedup_god_mode_and_session_lifecycle() {
     assert_eq!(global(&g, HIT_COUNT), 2.0, "removed AltPlayerUdf no longer runs");
     assert_eq!(aux_size(&mut g, "*all_a"), 5.0);
 
-    // Session load flushes SetEventHandlerAlt registrations and keeps classic SetEventHandler.
+    // Session load flushes SetEventHandlerAlt registrations and keeps classic SetEventHandler
+    // (temporary `*` AuxVars persist across same-run loads, so counts are compared to pre-load).
     let session = g.take_session();
     let mut g2 = game(&f);
     g2.put_session(session);
     g2.weapon_fired(FormId::PLAYER_REF, FormId(SHOTGUN));
-    assert_eq!(aux_size(&mut g2, "*all_a"), 0.0, "SetEventHandlerAlt flushed on load");
-    assert_eq!(aux_size(&mut g2, "*_cls_a"), 1.0, "classic SetEventHandler survives load");
-    assert_eq!(aux_ref(&mut g2, "*_cls_a", 0), FormId::PLAYER_REF);
-    assert_eq!(aux_ref(&mut g2, "*_cls_w", 0), FormId(SHOTGUN));
+    assert_eq!(aux_size(&mut g2, "*all_a"), 5.0, "SetEventHandlerAlt flushed on load (no new entry)");
+    assert_eq!(aux_size(&mut g2, "*_cls_a"), 3.0, "classic SetEventHandler survives load");
+    assert_eq!(aux_ref(&mut g2, "*_cls_a", 2), FormId::PLAYER_REF);
+    assert_eq!(aux_ref(&mut g2, "*_cls_w", 2), FormId(SHOTGUN));
 }
 
 #[test]
