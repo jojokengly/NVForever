@@ -2123,7 +2123,16 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     pre_window.lod = t0.elapsed().as_secs_f64();
     let actors_t0 = (!args.no_actors).then(std::time::Instant::now);
     let actor_world = (!args.no_actors).then(|| {
-        let mut a = actors::ActorWorld::build(world.lo, world.schema);
+        let race_merge = if play.is_some() {
+            let stored = |key: &str| settings::stored_at_start(key).and_then(|v| nvf_play::settings::parse_switch(&v)).unwrap_or(false);
+            fnv_actor::RaceHairEyeMerge {
+                merge_overrides: stored("tweak-merge-race-hairs-and-eyes"),
+                share_playable: stored("tweak-share-playable-hairs-and-eyes"),
+            }
+        } else {
+            fnv_actor::RaceHairEyeMerge::default()
+        };
+        let mut a = actors::ActorWorld::build_with_race_merge(world.lo, world.schema, race_merge);
         a.facegen_enabled = !args.no_facegen;
         a.race_facegen = !args.no_race_facegen;
         a.show_disabled = args.show_disabled_actors;

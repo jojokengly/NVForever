@@ -750,6 +750,29 @@ pub struct Tweaks {
     /// off at `0.0` by default so unmodded vanilla crafting stays unchanged, clamped to
     /// `0.01..=1.0`, and `bRepairScalesCraftingCondition` keeps precedence when enabled].
     pub crafted_item_health_pct: f32,
+    /// Native multi-plugin `RACE` `HNAM`/`ENAM` additive union merging [design:
+    /// clean-room compatibility inspired by Hair Patcher Two
+    /// (`https://www.nexusmods.com/newvegas/mods/68016`), combining `RACE` `HNAM` and
+    /// `ENAM` lists across plugins instead of letting the last override wipe earlier
+    /// ones; zero mod DLL, PDB, or third-party source consulted; off by default so
+    /// unmodded vanilla behaviour is unchanged].
+    pub merge_race_hairs_and_eyes: bool,
+    /// Share live playable `HAIR` and `EYES` records across all playable `RACE` records
+    /// [design: clean-room compatibility inspired by Hair Patcher Two
+    /// (`https://www.nexusmods.com/newvegas/mods/68016`), keeping each race's own
+    /// entries first and deduplicating; off by default so unmodded vanilla behaviour is
+    /// unchanged].
+    pub share_playable_hairs_and_eyes: bool,
+}
+
+impl Tweaks {
+    /// Current `RACE` `HNAM`/`ENAM` merge and playable-sharing switches.
+    pub fn race_hair_eye_merge(&self) -> fnv_sim::race_merge::RaceHairEyeMerge {
+        fnv_sim::race_merge::RaceHairEyeMerge {
+            merge_overrides: self.merge_race_hairs_and_eyes,
+            share_playable: self.share_playable_hairs_and_eyes,
+        }
+    }
 }
 
 /// The factor on a vendor's repair price under the Barter Affects Repair Costs tweak:
@@ -1194,6 +1217,8 @@ impl Default for Tweaks {
             faster_sleep_wait: false,
             wasd_as_arrow_keys: false,
             crafted_item_health_pct: 0.0,
+            merge_race_hairs_and_eyes: false,
+            share_playable_hairs_and_eyes: false,
         }
     }
 }

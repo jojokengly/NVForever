@@ -242,6 +242,7 @@ mod pc_toddler_young;
 mod itr_pre_damage_death;
 mod preactivation_events;
 mod preactivation_mutation;
+mod race_hair_eye_merge;
 mod stewie_945_960_970_qualification;
 mod worldspace_climate_imagespace;
 mod w6d_johnnyguitar_parity;
