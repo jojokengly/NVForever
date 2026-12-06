@@ -126,8 +126,66 @@ jobs:
           name: ${{ matrix.target }}
           path: dist/*.${{ matrix.archive }}
 
+  build-android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: engine -> target-android
+          shared-key: android-arm64-release
+      - name: Java 17 and pinned Android SDK/NDK
+        shell: bash
+        run: |
+          echo "JAVA_HOME=$JAVA_HOME_17_X64" >> "$GITHUB_ENV"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-35' 'build-tools;35.0.1' 'ndk;28.2.13676358'
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+      - name: Verified Gradle 8.11.1
+        shell: bash
+        run: |
+          curl --fail --location --retry 3 https://services.gradle.org/distributions/gradle-8.11.1-bin.zip --output "$RUNNER_TEMP/gradle.zip"
+          echo "f397b287023acdba1e9f6fc5ea72d22dd63669d59ed4a289a29b1a76eee151c6  $RUNNER_TEMP/gradle.zip" | sha256sum --check
+          unzip -q "$RUNNER_TEMP/gradle.zip" -d "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/gradle-8.11.1/bin" >> "$GITHUB_PATH"
+      - name: Build release ARM64 Android APK
+        shell: bash
+        run: python3 tools/android/build.py --release --jobs 2
+      - name: Verify APK signature, privacy policy and JNI entry point
+        shell: bash
+        run: |
+          tools="$ANDROID_HOME/build-tools/35.0.1"
+          apk=android/app/build/outputs/apk/debug/app-debug.apk
+          "$tools/apksigner" verify --verbose "$apk"
+          manifest=$("$tools/aapt2" dump xmltree --file AndroidManifest.xml "$apk")
+          grep -Eq '^[[:space:]]*A: (http://schemas\.android\.com/apk/res/)?android:usesCleartextTraffic\(0x010104ec\)=false[[:space:]]*$' <<< "$manifest"
+          if grep -Eq 'android:networkSecurityConfig|DIAGNOSTICS_REQUESTED' <<< "$manifest"; then
+            echo "Unexpected network security override or private test metadata: $apk" >&2
+            exit 1
+          fi
+          python3 tools/android/verify_apk.py "$apk" > android-apk-verification.json
+          expected=$(sha256sum engine/nvf-play/assets/dialogue/classic.png | cut -d ' ' -f 1)
+          actual=$(python3 -c 'import json, sys; print(json.load(sys.stdin)["classicCasingSha256"])' < android-apk-verification.json)
+          if [[ "$actual" != "$expected" ]]; then
+            echo "Packaged Classic artwork SHA-256 $actual does not match source $expected" >&2
+            exit 1
+          fi
+          unzip -p "$apk" lib/arm64-v8a/libnvf_android.so > "$RUNNER_TEMP/libnvf-launcher-check.so"
+          "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm" --dynamic --defined-only "$RUNNER_TEMP/libnvf-launcher-check.so" |
+            grep -E ' T Java_org_nvforever_android_MobileLauncher_request$'
+          mkdir -p dist
+          cp "$apk" "dist/NVForever-${TAG}-android-arm64.apk"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: android-arm64
+          path: dist/*.apk
+
   publish:
-    needs: build
+    needs: [build, build-android]
     runs-on: ubuntu-latest
     permissions:
       contents: write
