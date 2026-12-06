@@ -1,0 +1,21 @@
+id = "titan-mech-drop"
+name = "Mojave Titan Mech Drop-In"
+version = "0.2.0"
+api = "0.2"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["NVForever Examples"]
+license = "MIT OR Apache-2.0"
+description = "100% Zero-ESP Code Mods 0.2 Titanfall-style mech drop-in showcase: orbital sky-strike drop-pod impact with shockwave dust ring, towering 4.2m articulated Mojave Vanguard Titan Mech, cockpit embark, world-to-screen red target lock-on brackets, shoulder missile salvo, and jump-jet boost."
+permissions = [
+    "vehicles.control",
+    "events",
+    "input.bind",
+    "vfx.draw",
+    "audio.play",
+    "ui.overlay",
+    "ui",
+    "game.read",
+    "script.functions",
+]
+function-prefix = "Titan_"

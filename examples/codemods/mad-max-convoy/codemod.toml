@@ -1,0 +1,21 @@
+id = "mad-max-convoy"
+name = "Mad Max Convoy Raid"
+version = "0.2.0"
+api = "0.2"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["NVForever Examples"]
+license = "MIT OR Apache-2.0"
+description = "100% Zero-ESP Code Mods 0.2 convoy raid showcase: drivable 6x6 armored War Rig towing a Rapier-hitched Fuel Tanker Trailer flanked by chasing Raider Interceptor Buggies, with exhaust flame stacks, roof twin autocannons, Harpoon Winch tether, War Horn audio, and live Convoy Raid HUD."
+permissions = [
+    "vehicles.control",
+    "events",
+    "input.bind",
+    "vfx.draw",
+    "audio.play",
+    "ui.overlay",
+    "ui",
+    "game.read",
+    "script.functions",
+]
+function-prefix = "Convoy_"
