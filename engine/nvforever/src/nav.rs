@@ -80,9 +80,23 @@ pub struct NavState {
 }
 
 impl NavState {
+    /// Construct a lightweight `NavState` wrapper around `graph` (zero-copy lending for
+    /// `Phase2bBridge::find_navmesh_path`).
+    pub(crate) fn from_graph(graph: NavGraph) -> Self {
+        Self {
+            graph,
+            travellers: Vec::new(),
+            show: false,
+            follow: false,
+            lead: None,
+            cam: None,
+            travel_asked: false,
+            startup: Vec::new(),
+        }
+    }
+
     /// Plan a deterministic navmesh path within `space` from `from` to `to` via
-    /// [`NavGraph::find_path`] (Code Mods 0.2 Phase 2B — `world-query.find-navmesh-path`).
-    #[allow(dead_code)]
+    /// [`NavGraph::find_path`] (Code Mods 0.2 Phase 2B — `spatial-query.find-navmesh-path`).
     pub fn find_navmesh_path(
         &self,
         space: Space,
@@ -106,6 +120,92 @@ impl NavState {
         }
         Ok(points)
     }
+}
+
+struct LentNavState {
+    state: NavState,
+    space: Space,
+}
+
+/// Zero-copy thread-safe slot lending `NavState::graph` into `Phase2bBridge` during
+/// `PlaySet::Scripts` so `spatial-query.find-navmesh-path` queries the live navmesh
+/// without cloning the ~77 MB graph.
+#[derive(Resource, Default, Clone)]
+pub struct Phase2bNavSlot {
+    lent: std::sync::Arc<std::sync::RwLock<Option<LentNavState>>>,
+}
+
+impl Phase2bNavSlot {
+    /// Build the thread-safe `NavPathProvider` callback backed by this slot.
+    pub fn provider(&self) -> nvf_play::codemod_p2b::NavPathProvider {
+        let lent = self.lent.clone();
+        std::sync::Arc::new(move |from, to| {
+            let guard = lent
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(active) = guard.as_ref() else {
+                return Ok(Vec::new());
+            };
+            active.state.find_navmesh_path(active.space, from, to)
+        })
+    }
+
+    pub(crate) fn lend(&self, nav: &mut NavState, space: Space) {
+        let mut guard = self
+            .lent
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.is_none() {
+            let graph = std::mem::take(&mut nav.graph);
+            *guard = Some(LentNavState {
+                state: NavState::from_graph(graph),
+                space,
+            });
+        }
+    }
+
+    pub(crate) fn reclaim(&self, nav: &mut NavState) {
+        let mut guard = self
+            .lent
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(active) = guard.take() {
+            nav.graph = active.state.graph;
+        }
+    }
+}
+
+/// Register the live navmesh pathfinder callback on `Phase2bBridge` at startup.
+pub fn install_phase2b_nav_provider(
+    bridge: Option<Res<nvf_play::codemod_p2b::Phase2bBridge>>,
+    slot: Res<Phase2bNavSlot>,
+) {
+    if let Some(bridge) = bridge {
+        bridge.set_nav_path_provider(Some(slot.provider()));
+    }
+}
+
+/// Lend `NavState::graph` into `Phase2bNavSlot` right before `PlaySet::Scripts` (O(1) swap).
+pub fn lend_phase2b_nav_graph(
+    mut nav: ResMut<NavState>,
+    slot: Res<Phase2bNavSlot>,
+    location: Option<Res<nvf_play::Location>>,
+    world: Res<WorldData>,
+    streamer: Res<Streamer>,
+) {
+    let space = match location {
+        Some(loc) => loc.interior.map(Space::Interior).unwrap_or(Space::World(loc.world)),
+        None => drawn_space(&world, &streamer),
+    };
+    slot.lend(&mut nav, space);
+}
+
+/// Reclaim `NavState::graph` from `Phase2bNavSlot` immediately after `PlaySet::Scripts` (O(1) swap).
+pub fn reclaim_phase2b_nav_graph(
+    mut nav: ResMut<NavState>,
+    slot: Res<Phase2bNavSlot>,
+) {
+    slot.reclaim(&mut nav);
 }
 
 pub(crate) fn space_of_cell(world: &WorldData, cell: u32) -> Option<Space> {
@@ -771,5 +871,69 @@ mod tests {
             let t = Transform::from_rotation(Quat::from_rotation_z(-h));
             assert!((tr_heading(&t) - h).abs() < 1e-5, "{h}");
         }
+    }
+
+    #[test]
+    fn phase2b_nav_slot_lends_real_navgraph_and_reclaims_cleanly() {
+        use fnv_nav::{NavMeshRecord, Triangle};
+        use nvf_play::codemod_p2a::fnv_codemod::phase2b::Phase2bHost;
+
+        let cell = 0x0001_0001u32;
+        let space = Space::Interior(cell);
+        let mesh = NavMeshRecord {
+            form_id: 0x0002_0001,
+            vertices: vec![
+                [0.0, 0.0, 0.0],
+                [200.0, 0.0, 0.0],
+                [200.0, 200.0, 0.0],
+                [0.0, 200.0, 0.0],
+            ],
+            triangles: vec![
+                Triangle {
+                    v: [0, 1, 2],
+                    edges: [-1, -1, 1],
+                    flags: 0,
+                    cover: 0,
+                },
+                Triangle {
+                    v: [0, 2, 3],
+                    edges: [0, -1, -1],
+                    flags: 0,
+                    cover: 0,
+                },
+            ],
+            ..Default::default()
+        };
+        let graph = NavGraph::assemble(&[(&mesh, Some(cell), Some(space))]);
+        assert_eq!(graph.tris.len(), 2);
+
+        let mut nav = NavState::from_graph(graph);
+        let slot = Phase2bNavSlot::default();
+        let bridge = nvf_play::codemod_p2b::Phase2bBridge::default();
+        bridge.set_nav_path_provider(Some(slot.provider()));
+
+        // Before lending: cleanly returns empty path.
+        assert_eq!(
+            bridge.find_navmesh_path([20.0, 20.0, 0.0], [180.0, 180.0, 0.0]),
+            Ok(Vec::new())
+        );
+
+        // While lent: returns real navmesh waypoints via `NavState::find_navmesh_path`.
+        slot.lend(&mut nav, space);
+        let pts = bridge
+            .find_navmesh_path([20.0, 20.0, 0.0], [180.0, 180.0, 0.0])
+            .expect("live navmesh path should succeed");
+        assert!(pts.len() >= 2, "expected start/end waypoints, got {pts:?}");
+        assert!((pts[0][0] - 20.0).abs() < 1.0 && (pts[0][1] - 20.0).abs() < 1.0);
+        let last = pts.last().copied().unwrap();
+        assert!((last[0] - 180.0).abs() < 1.0 && (last[1] - 180.0).abs() < 1.0);
+
+        // After reclaim: graph is restored intact in `NavState` and slot is empty.
+        slot.reclaim(&mut nav);
+        assert_eq!(nav.graph.tris.len(), 2);
+        assert_eq!(
+            bridge.find_navmesh_path([20.0, 20.0, 0.0], [180.0, 180.0, 0.0]),
+            Ok(Vec::new())
+        );
     }
 }

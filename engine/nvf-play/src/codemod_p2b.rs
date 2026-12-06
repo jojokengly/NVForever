@@ -2416,15 +2416,31 @@ struct InputSnapshotMirror {
     axes: AxisSnapshot,
 }
 
+/// Maximum number of navmesh waypoints returned by `spatial-query.find-navmesh-path`.
+pub const MAX_NAVMESH_WAYPOINTS: usize = 256;
+
+/// Thread-safe live navmesh pathfinder callback registered by `nvforever` (`nav.rs`).
+pub type NavPathProvider =
+    Arc<dyn Fn([f32; 3], [f32; 3]) -> Result<Vec<[f32; 3]>, String> + Send + Sync>;
+
 /// Shared lock-free-snapshot + queued-command bridge connecting `fnv_codemod::Host`
 /// to `nvf-play` (physics, input, camera, time-scale, events) and `nvforever` (animations).
 #[derive(Resource, Clone, Default)]
 pub struct Phase2bBridge {
     queues: Arc<Mutex<Phase2bBridgeQueues>>,
     input: Arc<RwLock<InputSnapshotMirror>>,
+    nav_provider: Arc<RwLock<Option<NavPathProvider>>>,
 }
 
 impl Phase2bBridge {
+    /// Register or clear the live navmesh pathfinder provider (wired by `nvforever::nav`).
+    pub fn set_nav_path_provider(&self, provider: Option<NavPathProvider>) {
+        *self
+            .nav_provider
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = provider;
+    }
+
     pub fn drain_play(&self) -> Vec<Phase2bAction> {
         std::mem::take(
             &mut self
@@ -2592,6 +2608,28 @@ impl Phase2bHost for Phase2bBridge {
         Ok(with_lent_queries(|q| q.raycast(from, to)).flatten())
     }
 
+    fn find_navmesh_path(
+        &self,
+        from: [f32; 3],
+        to: [f32; 3],
+    ) -> Result<Vec<[f32; 3]>, String> {
+        if !from.iter().all(|v| v.is_finite()) || !to.iter().all(|v| v.is_finite()) {
+            return Err("non-finite navmesh path coordinates".to_string());
+        }
+        let provider = self
+            .nav_provider
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let Some(provider) = provider else {
+            return Ok(Vec::new());
+        };
+        let mut points = provider(from, to)?;
+        points.retain(|pt| pt.iter().all(|v| v.is_finite()));
+        points.truncate(MAX_NAVMESH_WAYPOINTS);
+        Ok(points)
+    }
+
     fn apply_action(&self, action: Phase2bAction) {
         let mut q = self.queues.lock().unwrap_or_else(PoisonError::into_inner);
         match action {
@@ -2712,9 +2750,6 @@ fn drive_phase2b_play(
     bindings: Option<Res<Bindings>>,
 ) {
     let actions = bridge.drain_play();
-    if actions.is_empty() {
-        return;
-    }
     for action in actions {
         match action {
             Phase2bAction::Command(cmd) => match cmd {
@@ -2867,13 +2902,13 @@ fn drive_phase2b_play(
                     damping,
                     mode,
                 } => {
-                    if let Some(p) = phys.as_deref_mut() {
+                    let attached = if let Some(p) = phys.as_deref_mut() {
                         let okey = owner_scope_key(&owner);
                         let pmode = match mode {
                             SwingMode::Spring => fnv_phys::TetherMode::Spring,
                             SwingMode::Pendulum => fnv_phys::TetherMode::Pendulum,
                         };
-                        if p.codemod_attach_tether(
+                        p.codemod_attach_tether(
                             &okey,
                             target,
                             anchor_pos,
@@ -2883,11 +2918,16 @@ fn drive_phase2b_play(
                             pmode,
                         )
                         .is_ok()
-                        {
-                            runtime
-                                .tethers
-                                .insert((owner, token), (target, stiffness, damping, pmode));
-                        }
+                        .then_some(pmode)
+                    } else {
+                        None
+                    };
+                    if let Some(pmode) = attached {
+                        runtime
+                            .tethers
+                            .insert((owner, token), (target, stiffness, damping, pmode));
+                    } else {
+                        bridge.report_finished_handle(owner, token);
                     }
                 }
                 Phase2bCommand::UpdateTether {
@@ -2963,13 +3003,15 @@ fn drive_phase2b_play(
                     stiffness,
                     damping,
                 } => {
-                    if let Some(p) = phys.as_deref_mut() {
+                    let grabbed = phys.as_deref_mut().and_then(|p| {
                         let okey = owner_scope_key(&owner);
-                        if let Ok(gh) =
-                            p.codemod_grab_ref(&okey, target, hold_point, stiffness, damping)
-                        {
-                            runtime.grabs.insert((owner, token), gh);
-                        }
+                        p.codemod_grab_ref(&okey, target, hold_point, stiffness, damping)
+                            .ok()
+                    });
+                    if let Some(gh) = grabbed {
+                        runtime.grabs.insert((owner, token), gh);
+                    } else {
+                        bridge.report_finished_handle(owner, token);
                     }
                 }
                 Phase2bCommand::UpdateGrab {
@@ -3002,15 +3044,17 @@ fn drive_phase2b_play(
                     name,
                     default_bind,
                 } => {
-                    if let (Some(bind), Some(vanilla)) =
-                        (parse_dynamic_bind(&default_bind), bindings.as_deref())
-                    {
-                        if input
-                            .register_action(&owner.mod_id, &name, bind, vanilla)
-                            .is_ok()
-                        {
-                            runtime.actions.insert((owner, token), name);
-                        }
+                    let registered = matches!(
+                        (parse_dynamic_bind(&default_bind), bindings.as_deref()),
+                        (Some(bind), Some(vanilla))
+                            if input
+                                .register_action(&owner.mod_id, &name, bind, vanilla)
+                                .is_ok()
+                    );
+                    if registered {
+                        runtime.actions.insert((owner, token), name);
+                    } else {
+                        bridge.report_finished_handle(owner, token);
                     }
                 }
                 Phase2bCommand::ConsumeControl {
@@ -3061,12 +3105,7 @@ fn drive_phase2b_play(
                     camera.clear_layer(&okey, lname);
                     time_scale.clear_layer(&okey, lname);
                     if let Some(p) = phys.as_deref_mut() {
-                        if let Some(c) = p.player.as_mut() {
-                            c.modifiers.clear_layer(&okey, lname);
-                        }
-                        for npc in p.npcs.values_mut() {
-                            npc.ch.modifiers.clear_layer(&okey, lname);
-                        }
+                        p.codemod_clear_layer(&okey, lname);
                     }
                 }
                 ScopeEvent::HandlesReleased { owner, released } => {
@@ -3090,7 +3129,13 @@ fn drive_phase2b_play(
                             HandleKind::InputBinding => {
                                 if let Some(name) = runtime.actions.remove(&(owner.clone(), token))
                                 {
-                                    input.unregister_action(&owner.mod_id, &name);
+                                    let still_owned_by_other_tier = runtime
+                                        .actions
+                                        .iter()
+                                        .any(|((o, _), n)| o.mod_id == owner.mod_id && n == &name);
+                                    if !still_owned_by_other_tier {
+                                        input.unregister_action(&owner.mod_id, &name);
+                                    }
                                 }
                             }
                             _ => {}
@@ -3101,8 +3146,24 @@ fn drive_phase2b_play(
                     let okey = owner_scope_key(&owner);
                     runtime.tethers.retain(|(o, _), _| o != &owner);
                     runtime.grabs.retain(|(o, _), _| o != &owner);
-                    runtime.actions.retain(|(o, _), _| o != &owner);
-                    input.retire_owner(&owner.mod_id);
+                    let mut removed_actions = Vec::new();
+                    runtime.actions.retain(|(o, _), name| {
+                        if o == &owner {
+                            removed_actions.push(name.clone());
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    for name in removed_actions {
+                        let still_owned_by_other_tier = runtime
+                            .actions
+                            .iter()
+                            .any(|((o, _), n)| o.mod_id == owner.mod_id && n == &name);
+                        if !still_owned_by_other_tier {
+                            input.unregister_action(&owner.mod_id, &name);
+                        }
+                    }
                     consumed.retire_owner(&okey);
                     camera.retire_owner(&okey);
                     time_scale.retire_owner(&okey);
@@ -3112,6 +3173,22 @@ fn drive_phase2b_play(
                     }
                 }
             },
+        }
+    }
+
+    // Per-frame liveness sweep: reclaim Gravity-Gun grab handles dropped by cell unload
+    // or physics cleanup so `OwnedHandleRegistry` quota slots never leak.
+    if !runtime.grabs.is_empty() {
+        let mut dropped = Vec::new();
+        runtime.grabs.retain(|(owner, token), &mut gh| {
+            let alive = phys.as_deref().is_some_and(|p| p.codemod_has_grab(gh));
+            if !alive {
+                dropped.push((owner.clone(), *token));
+            }
+            alive
+        });
+        for (owner, token) in dropped {
+            bridge.report_finished_handle(owner, token);
         }
     }
 }
@@ -3580,6 +3657,243 @@ mod tests {
         assert_eq!(
             phys.codemod_set_ragdoll(&sim, game, unloaded, true),
             Err(RagdollError::InvalidOrUnloaded)
+        );
+    }
+
+    #[test]
+    fn bridge_find_navmesh_path_uses_live_provider_clamps_and_handles_unloaded() {
+        let bridge = Phase2bBridge::default();
+        assert_eq!(
+            bridge.find_navmesh_path([0.0, 0.0, 0.0], [100.0, 0.0, 0.0]),
+            Ok(Vec::new()),
+            "unloaded nav provider must cleanly return empty path"
+        );
+        assert!(
+            bridge
+                .find_navmesh_path([f32::NAN, 0.0, 0.0], [100.0, 0.0, 0.0])
+                .is_err(),
+            "non-finite coordinates must be rejected"
+        );
+
+        bridge.set_nav_path_provider(Some(Arc::new(|from, to| {
+            let mut pts = vec![from, [50.0, 10.0, 0.0], to];
+            for i in 0..(MAX_NAVMESH_WAYPOINTS + 20) {
+                pts.push([i as f32, 0.0, 0.0]);
+            }
+            Ok(pts)
+        })));
+        let pts = bridge
+            .find_navmesh_path([0.0, 0.0, 0.0], [100.0, 20.0, 5.0])
+            .expect("wired provider must return path");
+        assert_eq!(pts.len(), MAX_NAVMESH_WAYPOINTS);
+        assert_eq!(pts[0], [0.0, 0.0, 0.0]);
+        assert_eq!(pts[1], [50.0, 10.0, 0.0]);
+        assert_eq!(pts[2], [100.0, 20.0, 5.0]);
+
+        bridge.set_nav_path_provider(None);
+        assert_eq!(
+            bridge.find_navmesh_path([0.0, 0.0, 0.0], [100.0, 0.0, 0.0]),
+            Ok(Vec::new())
+        );
+    }
+
+    #[test]
+    fn owner_retired_is_tier_safe_and_failed_or_dropped_handles_reclaim() {
+        use fnv_codemod::modifiers::{InstanceGeneration, OwnerScope, SessionEpoch, TierKind};
+        use fnv_codemod::owned_handles::HandleToken;
+        use fnv_codemod::phase2b::{Phase2bAction, Phase2bCommand, SwingMode};
+        use fnv_codemod::{RetireReason, ScopeEvent};
+
+        let mut app = App::new();
+        app.init_resource::<Phase2bBridge>()
+            .init_resource::<Phase2bPlayRuntime>()
+            .init_resource::<DynamicInputRegistry>()
+            .init_resource::<ControlConsumeState>()
+            .init_resource::<CameraLayerState>()
+            .init_resource::<TimeScaleLayerState>()
+            .init_resource::<Phase2bEventQueue>()
+            .insert_resource(Bindings::game_defaults())
+            .insert_resource(PhysState::default())
+            .add_systems(Update, drive_phase2b_play);
+
+        let gameplay = OwnerScope::new(
+            SessionEpoch(1),
+            "dual_mod",
+            InstanceGeneration(1),
+            TierKind::Gameplay,
+        );
+        let visual = gameplay.with_tier(TierKind::Visual);
+        let tok_gp = HandleToken::new(1).unwrap();
+        let tok_vis = HandleToken::new(2).unwrap();
+        let tok_bad_tether = HandleToken::new(3).unwrap();
+        let tok_bad_grab = HandleToken::new(4).unwrap();
+        let tok_bad_bind = HandleToken::new(5).unwrap();
+
+        {
+            let bridge = app.world().resource::<Phase2bBridge>();
+            bridge.apply_action(Phase2bAction::Command(Phase2bCommand::RegisterAction {
+                owner: gameplay.clone(),
+                token: tok_gp,
+                name: "shoot_web".to_string(),
+                default_bind: "KeyG".to_string(),
+            }));
+            bridge.apply_action(Phase2bAction::Command(Phase2bCommand::RegisterAction {
+                owner: visual.clone(),
+                token: tok_vis,
+                name: "toggle_visor".to_string(),
+                default_bind: "KeyH".to_string(),
+            }));
+            // Unloaded targets / invalid bind must report finished handles immediately.
+            bridge.apply_action(Phase2bAction::Command(Phase2bCommand::AttachTether {
+                owner: gameplay.clone(),
+                token: tok_bad_tether,
+                target: 0x0009_9999,
+                anchor_pos: [0.0, 0.0, 500.0],
+                rest_length: 200.0,
+                stiffness: 10.0,
+                damping: 1.0,
+                mode: SwingMode::Pendulum,
+            }));
+            bridge.apply_action(Phase2bAction::Command(Phase2bCommand::GrabRef {
+                owner: gameplay.clone(),
+                token: tok_bad_grab,
+                target: 0x0008_8888,
+                hold_point: [0.0, 0.0, 100.0],
+                stiffness: 10.0,
+                damping: 1.0,
+            }));
+            bridge.apply_action(Phase2bAction::Command(Phase2bCommand::RegisterAction {
+                owner: gameplay.clone(),
+                token: tok_bad_bind,
+                name: "bad_action".to_string(),
+                default_bind: "NotAKey:ZZZ".to_string(),
+            }));
+        }
+
+        app.update();
+        let finished = app.world().resource::<Phase2bBridge>().drain_finished_handles();
+        assert_eq!(
+            finished,
+            vec![
+                (gameplay.clone(), tok_bad_tether),
+                (gameplay.clone(), tok_bad_grab),
+                (gameplay.clone(), tok_bad_bind),
+            ],
+            "failed async AttachTether/GrabRef/RegisterAction must reclaim handles"
+        );
+        {
+            let reg = app.world().resource::<DynamicInputRegistry>();
+            assert!(reg.snapshot_action_states().contains_key("dual_mod:shoot_web"));
+            assert!(reg.snapshot_action_states().contains_key("dual_mod:toggle_visor"));
+        }
+
+        // Retiring Visual tier must remove ONLY `toggle_visor` and keep `shoot_web` alive!
+        app.world().resource::<Phase2bBridge>().apply_action(Phase2bAction::Scope(
+            ScopeEvent::OwnerRetired {
+                owner: visual.clone(),
+                reason: RetireReason::VisualFault,
+                targets: Vec::new(),
+                released: Vec::new(),
+            },
+        ));
+        app.update();
+        {
+            let reg = app.world().resource::<DynamicInputRegistry>();
+            assert!(
+                reg.snapshot_action_states().contains_key("dual_mod:shoot_web"),
+                "retiring Visual tier must preserve Gameplay tier's dynamic input actions"
+            );
+            assert!(
+                !reg.snapshot_action_states().contains_key("dual_mod:toggle_visor"),
+                "retiring Visual tier must remove Visual tier's own actions"
+            );
+        }
+
+        // Seed a stale grab in `runtime.grabs` that is no longer present in `PhysWorld`;
+        // on the next frame with `actions.is_empty()`, the liveness sweep must reclaim it!
+        let tok_dropped_grab = HandleToken::new(9).unwrap();
+        app.world_mut()
+            .resource_mut::<Phase2bPlayRuntime>()
+            .grabs
+            .insert((gameplay.clone(), tok_dropped_grab), 4242);
+        app.update();
+        let swept = app.world().resource::<Phase2bBridge>().drain_finished_handles();
+        assert_eq!(
+            swept,
+            vec![(gameplay, tok_dropped_grab)],
+            "per-frame liveness sweep must reclaim dropped grabs even when actions queue is empty"
+        );
+        assert!(app.world().resource::<Phase2bPlayRuntime>().grabs.is_empty());
+    }
+
+    #[test]
+    fn clear_layer_restores_rigid_ref_gravity_scale_and_clears_map() {
+        use fnv_codemod::modifiers::{
+            InstanceGeneration, LayerName, OwnerScope, SessionEpoch, TierKind,
+        };
+        use fnv_codemod::phase2b::Phase2bAction;
+        use fnv_codemod::ScopeEvent;
+
+        let mut phys = PhysState::default();
+        let prop_ref = 0x0005_5555u32;
+        let owner = OwnerScope::new(
+            SessionEpoch(1),
+            "grav_mod",
+            InstanceGeneration(1),
+            TierKind::Gameplay,
+        );
+        let okey = owner_scope_key(&owner);
+
+        // Add two stacked gravity layers for a rigid-body prop (not player/NPC -> goes into ref_gravity_layers).
+        phys.codemod_set_gravity_scale(
+            &okey,
+            "base_low_g",
+            prop_ref,
+            10,
+            0,
+            1.0,
+            fnv_phys::BlendOp::Multiply,
+            0.5,
+        );
+        phys.codemod_set_gravity_scale(
+            &okey,
+            "zero_g",
+            prop_ref,
+            20,
+            1,
+            1.0,
+            fnv_phys::BlendOp::Override,
+            0.0,
+        );
+        assert_eq!(phys.codemod_clear_layer(&okey, "zero_g"), 1);
+
+        // Clearing the final layer via `ScopeEvent::LayersCleared` in `drive_phase2b_play`
+        // must remove the ref from `ref_gravity_layers` and restore gravity to 1.0.
+        let mut app = App::new();
+        app.init_resource::<Phase2bBridge>()
+            .init_resource::<Phase2bPlayRuntime>()
+            .init_resource::<DynamicInputRegistry>()
+            .init_resource::<ControlConsumeState>()
+            .init_resource::<CameraLayerState>()
+            .init_resource::<TimeScaleLayerState>()
+            .init_resource::<Phase2bEventQueue>()
+            .insert_resource(phys)
+            .add_systems(Update, drive_phase2b_play);
+
+        app.world().resource::<Phase2bBridge>().apply_action(Phase2bAction::Scope(
+            ScopeEvent::LayersCleared {
+                owner,
+                name: LayerName::new("base_low_g").unwrap(),
+                targets: Vec::new(),
+            },
+        ));
+        app.update();
+        assert_eq!(
+            app.world_mut()
+                .resource_mut::<PhysState>()
+                .codemod_clear_layer(&okey, "base_low_g"),
+            0,
+            "ScopeEvent::LayersCleared must clear ref_gravity_layers entries"
         );
     }
 }

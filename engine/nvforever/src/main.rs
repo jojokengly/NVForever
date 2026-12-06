@@ -3049,6 +3049,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     }
     if let Some(n) = nav_state {
         let follow = n.follow;
+        let has_residents = residents.is_some();
         app.insert_resource(n).add_systems(Startup, nav::log_startup).add_systems(
             Update,
             // After the read-ahead, which sets its loading-screen rule (`ReadAhead::unseen`) for this frame.
@@ -3057,6 +3058,34 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             Last,
             nav::report,
         );
+        if play.is_some() {
+            app.init_resource::<nav::Phase2bNavSlot>()
+                .add_systems(Startup, nav::install_phase2b_nav_provider)
+                .add_systems(
+                    Update,
+                    nav::lend_phase2b_nav_graph
+                        .after(nvf_play::PlaySet::Activation)
+                        .before(nvf_play::PlaySet::Scripts),
+                );
+            if has_residents {
+                app.add_systems(
+                    Update,
+                    nav::reclaim_phase2b_nav_graph
+                        .after(nvf_play::PlaySet::Scripts)
+                        .before(nvf_play::PlaySet::Ui)
+                        .before(residents::drive)
+                        .before(nav::drive),
+                );
+            } else {
+                app.add_systems(
+                    Update,
+                    nav::reclaim_phase2b_nav_graph
+                        .after(nvf_play::PlaySet::Scripts)
+                        .before(nvf_play::PlaySet::Ui)
+                        .before(nav::drive),
+                );
+            }
+        }
         if let Some(r) = residents {
             app.insert_resource(r)
                 .add_systems(Startup, residents::log_startup)

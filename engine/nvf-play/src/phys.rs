@@ -1460,6 +1460,46 @@ impl PhysState {
         self.world.release_grab(owner, handle, throw_impulse)
     }
 
+    /// Whether `handle` is still an active code-mod Gravity-Gun grab in the physics world.
+    pub fn codemod_has_grab(&self, handle: u64) -> bool {
+        self.world.has_mod_grab(handle)
+    }
+
+    /// Clear a named `(owner, name)` modifier layer across the player, loaded NPCs,
+    /// and rigid-ref gravity overrides, restoring effective gravity scales immediately.
+    pub fn codemod_clear_layer(&mut self, owner: &str, name: &str) -> usize {
+        let mut removed = 0;
+        if let Some(c) = self.player.as_mut() {
+            if c.modifiers.clear_layer(owner, name) {
+                removed += 1;
+            }
+        }
+        for npc in self.npcs.values_mut() {
+            if npc.ch.modifiers.clear_layer(owner, name) {
+                removed += 1;
+            }
+        }
+        let mut emptied = Vec::new();
+        for (&fid, layers) in &mut self.ref_gravity_layers {
+            if layers.clear_layer(owner, name) {
+                removed += 1;
+                let eff = layers.fold(
+                    1.0,
+                    fnv_phys::movement_mod::MIN_GRAVITY_SCALE,
+                    fnv_phys::movement_mod::MAX_GRAVITY_SCALE,
+                );
+                self.world.set_ref_gravity_scale(fid, eff);
+                if layers.is_empty() {
+                    emptied.push(fid);
+                }
+            }
+        }
+        for fid in emptied {
+            self.ref_gravity_layers.remove(&fid);
+        }
+        removed
+    }
+
     /// Retire every movement modifier layer, tether, Gravity-Gun grab, and rigid-ref gravity override owned by `owner`.
     pub fn codemod_retire_owner(&mut self, owner: &str) -> usize {
         let mut removed = self.world.retire_grab_owner(owner);

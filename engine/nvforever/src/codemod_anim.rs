@@ -701,6 +701,8 @@ pub fn sync_phase2b_anim_bridge(
                         looping: loop_anim,
                     }) {
                         map.anims.insert((owner, token), h);
+                    } else {
+                        bridge.report_finished_handle(owner, token);
                     }
                 }
                 Phase2bCommand::StopAnim {
@@ -741,6 +743,8 @@ pub fn sync_phase2b_anim_bridge(
                         local_transform: tf,
                     }) {
                         map.props.insert((owner, token), h);
+                    } else {
+                        bridge.report_finished_handle(owner, token);
                     }
                 }
                 _ => {}
@@ -1204,5 +1208,70 @@ mod tests {
             "failed .kf load must not retry on subsequent frames"
         );
         assert!(app.world().resource::<CodemodAnimState>().anims.is_empty());
+    }
+
+    #[test]
+    fn failed_play_anim_and_attach_prop_report_finished_handles() {
+        use nvf_play::codemod_p2a::fnv_codemod::modifiers::{
+            InstanceGeneration, OwnerScope, SessionEpoch, TierKind,
+        };
+        use nvf_play::codemod_p2a::fnv_codemod::owned_handles::HandleToken;
+        use nvf_play::codemod_p2a::fnv_codemod::phase2a::MeshTransform;
+        use nvf_play::codemod_p2a::fnv_codemod::phase2b::{
+            Phase2bAction, Phase2bCommand, Phase2bHost,
+        };
+
+        let mut app = App::new();
+        app.init_resource::<nvf_play::codemod_p2b::Phase2bBridge>()
+            .init_resource::<CodemodAnimState>()
+            .init_resource::<CodemodAnimBridgeMap>()
+            .add_systems(Update, sync_phase2b_anim_bridge);
+
+        let owner = OwnerScope::new(
+            SessionEpoch(1),
+            "anim_mod",
+            InstanceGeneration(1),
+            TierKind::Visual,
+        );
+        let tok_anim = HandleToken::new(11).unwrap();
+        let tok_prop = HandleToken::new(12).unwrap();
+        {
+            let bridge = app.world().resource::<nvf_play::codemod_p2b::Phase2bBridge>();
+            // Invalid empty asset path -> `play_anim` returns Err -> must report finished handle.
+            bridge.apply_action(Phase2bAction::Command(Phase2bCommand::PlayAnim {
+                owner: owner.clone(),
+                token: tok_anim,
+                target: 0x14,
+                asset_or_kf: String::new(),
+                layer: 1,
+                blend_in: 0.1,
+                speed: 1.0,
+                loop_anim: false,
+            }));
+            // Invalid empty bone name -> `attach_prop_to_bone` returns Err -> must report finished handle.
+            bridge.apply_action(Phase2bAction::Command(Phase2bCommand::AttachPropToBone {
+                owner: owner.clone(),
+                token: tok_prop,
+                target: 0x14,
+                bone_name: String::new(),
+                mesh_asset: "meshes/prop.nif".to_string(),
+                local_transform: MeshTransform {
+                    translation: [0.0; 3],
+                    rotation: [0.0, 0.0, 0.0, 1.0],
+                    scale: 1.0,
+                },
+            }));
+        }
+
+        app.update();
+        let finished = app
+            .world()
+            .resource::<nvf_play::codemod_p2b::Phase2bBridge>()
+            .drain_finished_handles();
+        assert_eq!(
+            finished,
+            vec![(owner.clone(), tok_anim), (owner, tok_prop)],
+            "failed PlayAnim and AttachPropToBone must reclaim handles immediately"
+        );
     }
 }

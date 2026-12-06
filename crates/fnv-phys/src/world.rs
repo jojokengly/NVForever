@@ -1300,6 +1300,11 @@ impl PhysWorld {
         count
     }
 
+    /// Whether `handle` is still an active Gravity-Gun grab in the physics world.
+    pub fn has_mod_grab(&self, handle: u64) -> bool {
+        self.mod_grabs.contains_key(&handle)
+    }
+
     /// Number of currently active owner-scoped Gravity-Gun grabs.
     pub fn mod_grab_count(&self) -> usize {
         self.mod_grabs.len()
