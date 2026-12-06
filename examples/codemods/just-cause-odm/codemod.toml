@@ -1,0 +1,25 @@
+id = "just-cause-odm"
+name = "Just Cause / ODM Gear + Wingsuit + Explosive Tether"
+version = "0.2.0"
+api = "0.2"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["NVForever Examples"]
+license = "MIT OR Apache-2.0"
+description = "100% Zero-ESP Code Mods 0.2 showcase: dual ODM grapple slings, high-altitude wingsuit glide over Goodsprings, and explosive barrel-to-drone tether reel-in detonation with feather-fall protection."
+permissions = [
+    "game.read",
+    "game.write",
+    "events",
+    "hooks",
+    "script.functions",
+    "vehicles.control",
+    "physics.write",
+    "input.bind",
+    "vfx.draw",
+    "audio.play",
+    "ui.overlay",
+    "ui",
+    "combat.write",
+]
+function-prefix = "Odm_"

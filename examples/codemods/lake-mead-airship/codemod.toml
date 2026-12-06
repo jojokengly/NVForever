@@ -1,0 +1,26 @@
+id = "lake-mead-airship"
+name = "Lake Mead Piracy & Flying Airship Mobile Base"
+version = "0.2.0"
+api = "0.2"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["NVForever Examples"]
+license = "MIT OR Apache-2.0"
+description = "100% Zero-ESP Code Mods 0.2 showcase at Lake Mead: pilot a water-skimming Pirate Hover-Skiff Gunboat and captain a massive Prydwen-style Mojave Sky-Barge Airship with 4 spinning rotors, deck crew, persistent cargo trunk, and broadside cannon barrage."
+permissions = [
+    "game.read",
+    "game.write",
+    "events",
+    "script.functions",
+    "content.define",
+    "dialogue.write",
+    "vehicles.control",
+    "physics.write",
+    "input.bind",
+    "vfx.draw",
+    "audio.play",
+    "ui.overlay",
+    "ui",
+    "combat.write",
+]
+function-prefix = "Airship_"
