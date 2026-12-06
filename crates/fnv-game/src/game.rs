@@ -3720,6 +3720,9 @@ impl<'a> Game<'a> {
         let (_, modular_tweaks) = crate::stewie_inis::load_modular_inis_from_data();
         crate::stewie_inis::apply_modular_tweaks_to_game(&modular_tweaks, &mut tweaks);
         crate::stewie_inis::apply_modular_game_settings_to_world(&mut world);
+        // ppNVSE / VanillaPlugins+ Devkit text files (`Data/Devkit/`): no-op when absent.
+        let mut pp = crate::nvse_pp::PpState::default();
+        crate::nvse_pp_devkit::load_devkit_from_data(data, &mut pp);
         let mut game = Game {
             data,
             code_mod_events: None,
@@ -3783,7 +3786,7 @@ impl<'a> Game<'a> {
             dialogue_edits: Default::default(),
             one111: Default::default(),
             ini: Default::default(),
-            pp: Default::default(),
+            pp,
             udf_value_set: false,
             package_overrides: std::collections::HashMap::new(),
             jip2: Default::default(),

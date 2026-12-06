@@ -391,3 +391,96 @@ fn evaluate_string_is_bounded() {
     assert_eq!(val(&mut g, "EvaluateString \"Counter < 100000\""), x(0.0));
 }
 
+#[test]
+fn ppnvse_plugin_registration_and_clean_room_devkit_loader() {
+    let f = fixture();
+    let mut g = game(&f);
+
+    // Plugin registration checks (case-insensitive).
+    assert_eq!(val(&mut g, "IsPluginInstalled \"ppNVSE\""), x(1.0));
+    assert_eq!(val(&mut g, "IsPluginInstalled \"vanillapluginsplus\""), x(1.0));
+    assert_eq!(val(&mut g, "IsPluginInstalled \"Plugins+\""), x(1.0));
+    assert_eq!(val(&mut g, "GetPluginVersion \"ppnvse\""), x(9999.0));
+    assert_eq!(val(&mut g, "GetPluginVersion \"VanillaPluginsPlus\""), x(9999.0));
+    assert_eq!(val(&mut g, "GetPluginVersion \"PLUGINS+\""), x(9999.0));
+
+    // Empty root (no Devkit directory): vanilla state untouched.
+    let tmp = std::env::temp_dir().join(format!("nvf_pp_devkit_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let empty_root = tmp.join("vanilla_data");
+    std::fs::create_dir_all(&empty_root).unwrap();
+    assert_eq!(fnv_game::nvse_pp_devkit::load_devkit_from_roots(&[empty_root], &f.data, &mut g.pp), 0);
+    assert!(g.pp.slots.is_empty());
+    assert!(g.pp.slot_mods.is_empty());
+    assert!(g.pp.traits.is_empty());
+    assert!(g.pp.akimbo_sets.is_empty());
+
+    // Populate a clean-room Data/Devkit tree with Pre-Processor/.trait and Mods/*.kit.
+    let mod_root = tmp.join("mod_data");
+    let pre = mod_root.join("Devkit").join("Pre-Processor");
+    let mods = mod_root.join("Devkit").join("Mods").join("TestKitMod");
+    std::fs::create_dir_all(&pre).unwrap();
+    std::fs::create_dir_all(&mods).unwrap();
+    std::fs::write(
+        pre.join("WeaponTraits.trait"),
+        "Type: 40\nRecoilAmount: int int\nMoveNode: *string float float float\n",
+    )
+    .unwrap();
+    std::fs::write(
+        mods.join("Gun.kit"),
+        r#"
+; Clean-room Devkit test definitions
+Link: Gun {
+    Slot: "Rail" {
+        Add: Silencer {
+            AttachedModel: "Weapon Smith\Attachments\Silencer.nif"
+        }
+    }
+    RecoilAmount: 8 2
+    MoveNode: "ProjectileNode" 0 52 54.2
+    LinkedMod: Scope
+}
+AkimboSet: Gun {
+    Left: RoundA
+    Right: RoundB
+}
+"#,
+    )
+    .unwrap();
+
+    let count = fnv_game::nvse_pp_devkit::load_devkit_from_roots(&[mod_root], &f.data, &mut g.pp);
+    let _ = std::fs::remove_dir_all(&tmp);
+    assert_eq!(count, 2);
+
+    // Pre-processor schema recorded.
+    assert_eq!(g.pp.trait_schemas.get("recoilamount").map(Vec::as_slice), Some(&["int".to_string(), "int".to_string()][..]));
+
+    // Extended slot + compatible mod + attached model path wired.
+    assert!(g.pp.slots.contains("rail"));
+    assert_eq!(val(&mut g, "HasExtendedMods Gun"), x(1.0));
+    assert_eq!(query(&mut g, "array_var a\nlet a := GetAllModsInSlot Gun \"Rail\"\nSetFunctionValue a[\"Rail\"]"), XVal::Ref(IMOD2));
+    assert_eq!(val(&mut g, "AttachMod Gun \"Rail\" Silencer"), x(1.0));
+    assert_eq!(val(&mut g, "GetAllAttachedWeaponMods Gun \"rail\""), XVal::Ref(IMOD2));
+    let slot_entry = &g.pp.slot_mods[&FormId(WEAP)]["rail"].1[0];
+    assert_eq!(slot_entry.item_mod, FormId(IMOD2));
+    assert_eq!(slot_entry.attached_model.as_deref(), Some("Weapon Smith\\Attachments\\Silencer.nif"));
+
+    // Form traits: numbers, strings, and resolved form refs.
+    assert_eq!(val(&mut g, "GetFormTrait 0 Gun \"RecoilAmount\""), x(8.0));
+    assert_eq!(val(&mut g, "GetFormTrait 1 Gun \"RecoilAmount\""), x(2.0));
+    assert_eq!(query(&mut g, "string_var t\nlet t := GetFormTrait 0 Gun \"MoveNode\"\nSetFunctionValue t"), s("ProjectileNode"));
+    assert_eq!(val(&mut g, "GetFormTrait 3 Gun \"MoveNode\""), x(54.2));
+    assert_eq!(val(&mut g, "GetFormTrait 0 Gun \"LinkedMod\""), XVal::Ref(IMOD));
+    assert_eq!(val(&mut g, "HasFormTrait 0 Gun \"RecoilAmount\""), x(1.0));
+    assert_eq!(val(&mut g, "HasFormTrait 9 Gun \"RecoilAmount\""), x(0.0));
+    assert_eq!(val(&mut g, "GetFormTrait 0 Gun \"MissingTrait\""), x(0.0));
+
+    // Akimbo sets: IsAkimboForm, HasAkimboSet, and GetAkimboWeaponsAlt out-params.
+    assert_eq!(val(&mut g, "IsAkimboForm Gun"), x(1.0));
+    assert_eq!(val(&mut g, "HasAkimboSet RoundA RoundB"), x(1.0));
+    assert_eq!(val(&mut g, "HasAkimboSet RoundB RoundA"), x(1.0));
+    assert_eq!(val(&mut g, "HasAkimboSet RoundA RoundC"), x(0.0));
+    assert_eq!(query(&mut g, "ref l\nref r\nGetAkimboWeaponsAlt Gun l r\nSetFunctionValue l"), XVal::Ref(AMMO_A));
+    assert_eq!(query(&mut g, "ref l\nref r\nGetAkimboWeaponsAlt Gun l r\nSetFunctionValue r"), XVal::Ref(AMMO_B));
+}
+
