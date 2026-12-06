@@ -1,0 +1,24 @@
+id = "mojave-mon"
+name = "Mojave-mon: Catch, Fly & Battle"
+version = "0.2.0"
+api = "0.2"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["NVForever Examples"]
+license = "MIT OR Apache-2.0"
+description = "100% Zero-ESP Code Mods 0.2 showcase: catch wild Sparkgecko with a Mojave Ball, mount and fly a wing-flapping Ignisaur flame drake over Goodsprings, battle Ace Trainer Rex and his Cactosaur with a 4-move 2D Battle HUD, and manage your roster in the RobCo PC Box."
+permissions = [
+    "game.read",
+    "events",
+    "script.functions",
+    "content.define",
+    "dialogue.write",
+    "vehicles.control",
+    "input.bind",
+    "vfx.draw",
+    "audio.play",
+    "ui.overlay",
+    "ui",
+    "combat.write",
+]
+function-prefix = "Mmon_"
