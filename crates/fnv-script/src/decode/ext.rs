@@ -527,16 +527,30 @@ pub(super) fn statement(c: &mut Ctx<'_>, f: &Flat<'_>) -> Option<Piece> {
                 }
                 let on = f.on.map(|r| Box::new(XExpr::Ref { r }));
                 let e = call(c, on, op, body)?;
-                // `Label n` / `GoTo n`, as the compiler holds them.
-                if let XExpr::Call { call: XCall { on: None, func: FuncId::Name(n), args } } = &e {
-                    if let [XExpr::Num { value, .. }] = args.as_slice() {
-                        if n.eq_ignore_ascii_case("Label") {
+                // `Label n` / `GoTo n` / `GoTo <expr>`, as the compiler holds them.
+                if let XExpr::Call { call: XCall { on: None, func: FuncId::Name(n), args } } = e {
+                    if n.eq_ignore_ascii_case("Label") {
+                        if args.is_empty() {
+                            return Some(Piece::Stmt(Stmt::Label { n: 0 }));
+                        }
+                        if let [XExpr::Num { value, .. }] = args.as_slice() {
                             return Some(Piece::Stmt(Stmt::Label { n: *value as i32 }));
                         }
-                        if n.eq_ignore_ascii_case("GoTo") {
-                            return Some(Piece::Stmt(Stmt::GoTo { n: *value as i32 }));
+                    } else if n.eq_ignore_ascii_case("GoTo") {
+                        if args.is_empty() {
+                            return Some(Piece::Stmt(Stmt::GoTo { n: 0 }));
+                        }
+                        if args.len() == 1 {
+                            let target = args.into_iter().next().unwrap();
+                            return Some(Piece::Stmt(match target {
+                                XExpr::Num { value, .. } => Stmt::GoTo { n: value as i32 },
+                                expr => Stmt::GoToExpr { expr },
+                            }));
                         }
                     }
+                    return Some(Piece::Stmt(Stmt::Eval {
+                        expr: XExpr::Call { call: XCall { on: None, func: FuncId::Name(n), args } },
+                    }));
                 }
                 Piece::Stmt(Stmt::Eval { expr: e })
             }

@@ -26,6 +26,7 @@ const SET_FUNCTION_VALUE: u16 = 0x1546;
 const AR_LIST: u16 = 0x1567;
 const GET_FORM_FROM_MOD: u16 = 0x2266;
 const LABEL: u16 = 0x149E;
+const GOTO: u16 = 0x149F;
 const SET_AV: u16 = 0x100F;
 const GET_DEAD: u16 = 0x102E;
 const GAME_MODE: u16 = 0x0000;
@@ -320,4 +321,29 @@ fn an_opcode_nothing_names_is_still_read_and_reported() {
         vec![Stmt::Eval { expr: XExpr::Call { call: XCall { on: None, func: FuncId::Opcode(0x7F10), args: vec![num(21.0)] } } }]
     );
     assert!(d.report.issues.iter().any(|i| i.kind == "unknown_opcode" && i.detail == "0x7F10"));
+}
+
+#[test]
+fn goto_with_variable_target_decodes_to_goto_expr() {
+    // Matches FlashlightNVSE `V86flMainScript` SCDA:
+    //   `goTo iStackPointer` -> opcode 0x149F, body `01 00 73 49 00`
+    //   `goTo 1`             -> opcode 0x149F, body `01 00 6e 01 00 00 00`
+    let bytes = script(&[block(
+        GAME_MODE,
+        &[],
+        &[
+            st(LABEL, &[le16(1), vec![b'n'], 1i32.to_le_bytes().to_vec()].concat()),
+            st(GOTO, &[le16(1), vec![b's'], le16(0x0049)].concat()),
+            st(GOTO, &[le16(1), vec![b'n'], 1i32.to_le_bytes().to_vec()].concat()),
+        ],
+    )]);
+    let (blk, _) = decode_one(&bytes);
+    assert_eq!(
+        blk.body,
+        vec![
+            Stmt::Label { n: 1 },
+            Stmt::GoToExpr { expr: int_var(0x0049) },
+            Stmt::GoTo { n: 1 },
+        ]
+    );
 }

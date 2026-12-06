@@ -244,7 +244,13 @@ no DLL or source consulted].
 **Label / GoTo** (FOSE1): `Label n` marks a place, `GoTo n` jumps back to it; `n` is
 0–255 (256 labels; other values do not work); the label must come before the GoTo. The
 pages call it outdated next to while/foreach [documented: Label; Goto]. GoTo to a label
-in a different block, or forwards: open.
+in a different block, or forwards: open. Computed targets (`GoTo var` / `GoTo <expr>`) are
+accepted by the original compiler and encoded as a normal argument to `GoTo` (`0x149F`),
+for example `goTo iStackPointer` in `FlashlightNVSE.esp` `V86flMainScript` [observed:
+`FlashlightNVSE.esp` v1.22 compiled `SCDA` bytecode encodes `goTo iStackPointer` as
+`0x149F` with `01 00 73 <var_idx>`]; NVForever evaluates the target expression as a number
+truncated to `i32` (ignoring non-finite or out-of-`i32` values) and resolves it with the
+same label lookup as literal `GoTo n` [design].
 
 ## 7. Blocks
 
