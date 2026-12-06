@@ -3463,6 +3463,13 @@ impl PhysView<'_> {
     }
 }
 
+/// Whether a combat ray excludes the player's character collider: empty `ignore`
+/// (blasts/picks) and any ignore list containing `PLAYER` (player shots, or a
+/// passing `Motion::Flame` projectile that has already struck the player).
+fn excludes_player(ignore: &[ActorId]) -> bool {
+    ignore.is_empty() || ignore.contains(&PLAYER)
+}
+
 impl CombatWorld for PhysView<'_> {
     fn ray(&self, from: V3, to: V3, ignore: &[ActorId]) -> Option<WorldHit> {
         let d = vec::sub(to, from);
@@ -3475,10 +3482,11 @@ impl CombatWorld for PhysView<'_> {
         // splash going into water (`water_surface`, `ProjEvent::Splash`) and fly on. A
         // melee view's rays stop on Transparent (`PhysView::for_melee`).
         let mut f = Filter { exclude_layers: self.passes, ..Default::default() };
-        // Another actor's shot can hit the player's character; the player's own and
-        // the rest (blasts, picks) pass it, as before.
-        let other_shoots = ignore.iter().any(|&a| a != PLAYER);
-        if !other_shoots {
+        // Another actor's shot can hit the player's character until the player is
+        // ignored (for instance, already struck by a passing Flame projectile); the
+        // player's own shots and the rest (blasts, picks) pass it, as before.
+        let can_hit_player = !excludes_player(ignore);
+        if !can_hit_player {
             f.exclude.extend(self.player);
         }
         // The shooter's own hit volume and character.
@@ -3505,7 +3513,7 @@ impl CombatWorld for PhysView<'_> {
             }
         }
         let h = physics.queries_for_ray(from, d, len, &f).ray(from, d, len, &f)?;
-        let player_hit = other_shoots && self.player == Some(h.owner.key());
+        let player_hit = can_hit_player && self.player == Some(h.owner.key());
         Some(WorldHit {
             point: h.point,
             normal: h.normal,
@@ -8384,6 +8392,14 @@ mod tests {
         assert_eq!(beam_strength(true, -0.01, 0.14), 0.0);
         assert_eq!(beam_strength(false, 0.0, 0.14), 1.0);
         assert_eq!(beam_strength(true, 0.0, 0.0), 1.0);
+    }
+
+    #[test]
+    fn phys_view_excludes_player_once_ignored_by_passing_flame() {
+        assert!(excludes_player(&[]), "empty ignore (blasts/picks) passes player");
+        assert!(excludes_player(&[PLAYER]), "player's own shot passes player");
+        assert!(!excludes_player(&[0xB000_0806]), "non-player shot can hit player initially");
+        assert!(excludes_player(&[0xB000_0806, PLAYER]), "non-player flame passes player after hitting player once");
     }
 
     /// A blast is its cause's hit: an NPC's Incinerator burst on a trooper is that NPC's
