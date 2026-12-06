@@ -2314,6 +2314,15 @@ impl Ui {
         self.unique_missing_trait_target(path, count, |name| name.starts_with('_') && name.len() > 1)
     }
 
+    /// The live tile and missing standard numeric tile trait (such as `alpha`, `depth`,
+    /// `x`, `y`, `width`, `height`, `user0`..`user29`) named by a path with exactly one
+    /// complete tile match under a menu root [design: menu-xml.md §5]. Excludes `visible`,
+    /// which is handled separately with default-visibility semantics, and does not check
+    /// the menu's game lifetime.
+    pub fn missing_builtin_numeric_trait_target<'a>(&self, path: &'a str, count: Count) -> Option<(TileId, &'a str)> {
+        self.unique_missing_trait_target(path, count, is_builtin_numeric_trait)
+    }
+
     /// The live tile and its direct child count when `path` names a missing `childcount`
     /// trait on a unique menu tile [design: T211, menu-xml.md §6.1]. Leaves `Tile::get` and
     /// `Ui::get_float` absence semantics unchanged and does not check the menu's game lifetime.
@@ -3562,6 +3571,25 @@ fn parse_seg(seg: &str) -> (&str, Option<usize>) {
         },
         None => (seg, None),
     }
+}
+
+fn is_builtin_numeric_trait(name: &str) -> bool {
+    const BUILTIN_NUMERIC_TRAITS: &[&str] = &[
+        "alpha", "depth", "x", "y", "width", "height",
+        "red", "green", "blue", "brightness",
+        "zoom", "rotateangle", "rotateaxisx", "rotateaxisy", "cropx", "cropy",
+        "locus", "clips", "clipwindow", "target", "wheelable", "wheelmoved",
+        "systemcolor", "justify", "font", "wrapwidth", "wraplines", "wraplimit",
+        "id", "listindex", "listclip", "clicked", "mouseover", "tile",
+        "dragstartx", "dragstarty", "dragx", "dragy", "dragoffsetx", "dragoffsety",
+    ];
+    if BUILTIN_NUMERIC_TRAITS.iter().any(|t| name.eq_ignore_ascii_case(t)) {
+        return true;
+    }
+    let bytes = name.as_bytes();
+    bytes.len() > 4
+        && bytes[..4].eq_ignore_ascii_case(b"user")
+        && bytes[4..].iter().all(u8::is_ascii_digit)
 }
 
 fn next_path_segment(mut path: &str) -> Option<(&str, &str)> {
