@@ -387,47 +387,232 @@ pub const MAX_CODEMOD_QUEST_OBJECTIVES: usize = 64;
 pub const MAX_CODEMOD_WORLD_MARKERS: usize = 512;
 pub const MAX_CODEMOD_ACTIVE_EFFECTS: usize = 256;
 const MAX_CODEMOD_LOG_LEN: usize = 4096;
+const MAX_CODEMOD_EFFECT_MAGNITUDE: f32 = 1000.0;
+const MAX_CODEMOD_EFFECT_DURATION_SECS: f32 = 86_400.0 * 7.0;
+
+fn check_no_ctrl(s: &str, allow_newlines: bool) -> bool {
+    !s.chars().any(|c| {
+        if allow_newlines && (c == '\n' || c == '\r' || c == '\t') {
+            false
+        } else {
+            c.is_control()
+        }
+    })
+}
+
+fn de_bounded_str<'de, D>(d: D, min: usize, max: usize, allow_newlines: bool) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct V {
+        min: usize,
+        max: usize,
+        allow_newlines: bool,
+    }
+    impl serde::de::Visitor<'_> for V {
+        type Value = String;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "a string of {}..={} bytes", self.min, self.max)
+        }
+        fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<String, E> {
+            if s.len() < self.min || s.len() > self.max {
+                return Err(E::invalid_length(s.len(), &self));
+            }
+            if !check_no_ctrl(s, self.allow_newlines) {
+                return Err(E::custom("string contains disallowed control characters"));
+            }
+            Ok(s.to_owned())
+        }
+    }
+    d.deserialize_str(V { min, max, allow_newlines })
+}
+
+fn de_key<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    de_bounded_str(d, 1, MAX_RUNTIME_KEY_LEN, false)
+}
+
+fn de_mod_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    de_bounded_str(d, 1, MAX_RUNTIME_MOD_ID_LEN, false)
+}
+
+fn de_obj_text<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    de_bounded_str(d, 0, MAX_RUNTIME_NAME_LEN, false)
+}
+
+fn de_opt_log<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    struct OptLog;
+    impl<'de> serde::de::Visitor<'de> for OptLog {
+        type Value = Option<String>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "null or string up to {MAX_CODEMOD_LOG_LEN} bytes")
+        }
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_some<D2: serde::Deserializer<'de>>(self, d: D2) -> Result<Self::Value, D2::Error> {
+            de_bounded_str(d, 0, MAX_CODEMOD_LOG_LEN, true).map(Some)
+        }
+    }
+    d.deserialize_option(OptLog)
+}
+
+fn de_bounded_vec<'de, T, D>(d: D, max: usize, label: &'static str) -> Result<Vec<T>, D::Error>
+where
+    T: serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    struct BoundedSeq<T> {
+        max: usize,
+        label: &'static str,
+        _marker: std::marker::PhantomData<T>,
+    }
+    impl<'de, T: serde::Deserialize<'de>> serde::de::Visitor<'de> for BoundedSeq<T> {
+        type Value = Vec<T>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "at most {} {} entries", self.max, self.label)
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<T>, A::Error> {
+            let mut out = Vec::new();
+            while out.len() < self.max {
+                let Some(elem) = seq.next_element()? else {
+                    return Ok(out);
+                };
+                out.push(elem);
+            }
+            if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                return Err(serde::de::Error::custom(format!(
+                    "codemod_world_v1 {} exceeds cap {}",
+                    self.label, self.max
+                )));
+            }
+            Ok(out)
+        }
+    }
+    d.deserialize_seq(BoundedSeq {
+        max,
+        label,
+        _marker: std::marker::PhantomData,
+    })
+}
+
+fn de_objectives<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<SavedCodemodObjective>, D::Error> {
+    de_bounded_vec(d, MAX_CODEMOD_QUEST_OBJECTIVES, "objectives")
+}
+
+fn de_quests<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<SavedCodemodQuest>, D::Error> {
+    de_bounded_vec(d, MAX_CODEMOD_WORLD_QUESTS, "quests")
+}
+
+fn de_markers<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<SavedCodemodMarker>, D::Error> {
+    de_bounded_vec(d, MAX_CODEMOD_WORLD_MARKERS, "markers")
+}
+
+fn de_active_effects<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<SavedCodemodEffect>, D::Error> {
+    de_bounded_vec(d, MAX_CODEMOD_ACTIVE_EFFECTS, "active_effects")
+}
+
+fn de_obj_state<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
+    let v = u8::deserialize(d)?;
+    if v > 2 {
+        return Err(serde::de::Error::custom(format!("invalid saved objective state {v}")));
+    }
+    Ok(v)
+}
+
+fn de_nonzero_u32<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    let v = u32::deserialize(d)?;
+    if v == 0 {
+        return Err(serde::de::Error::custom("saved FormID must be non-zero"));
+    }
+    Ok(v)
+}
+
+fn de_opt_nonzero_u32<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
+    let v = Option::<u32>::deserialize(d)?;
+    if v == Some(0) {
+        return Err(serde::de::Error::custom("saved optional FormID must be non-zero"));
+    }
+    Ok(v)
+}
+
+fn de_magnitude<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
+    let v = f32::deserialize(d)?;
+    if !v.is_finite() || v <= 0.0 || v > 1000.0 {
+        return Err(serde::de::Error::custom(format!("invalid saved effect magnitude {v}")));
+    }
+    Ok(v)
+}
+
+fn de_remaining_secs<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
+    let v = f32::deserialize(d)?;
+    if !v.is_finite() || v < 0.0 || v > 86_400.0 * 7.0 {
+        return Err(serde::de::Error::custom(format!("invalid saved effect remaining_secs {v}")));
+    }
+    Ok(v)
+}
+
+fn de_tick_accum<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
+    let v = f32::deserialize(d)?;
+    if !v.is_finite() || v < 0.0 || v > 86_400.0 {
+        return Err(serde::de::Error::custom(format!("invalid saved effect tick_accum {v}")));
+    }
+    Ok(v)
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SavedCodemodObjective {
     pub obj_id: u32,
+    #[serde(deserialize_with = "de_obj_text")]
     pub text: String,
     /// 0 = active, 1 = completed, 2 = failed.
+    #[serde(deserialize_with = "de_obj_state")]
     pub state: u8,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "de_opt_nonzero_u32")]
     pub target_worldspace: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_pos: Option<[f32; 3]>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "de_opt_nonzero_u32")]
     pub target_ref: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SavedCodemodQuest {
+    #[serde(deserialize_with = "de_mod_id")]
     pub mod_id: String,
+    #[serde(deserialize_with = "de_key")]
     pub quest_key: String,
     pub stage: u16,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "de_opt_log")]
     pub log_entry: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "de_objectives")]
     pub objectives: Vec<SavedCodemodObjective>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedCodemodMarker {
+    #[serde(deserialize_with = "de_mod_id")]
     pub mod_id: String,
+    #[serde(deserialize_with = "de_key")]
     pub marker_key: String,
     pub discovered: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SavedCodemodEffect {
+    #[serde(deserialize_with = "de_mod_id")]
     pub mod_id: String,
+    #[serde(deserialize_with = "de_key")]
     pub effect_key: String,
+    #[serde(deserialize_with = "de_nonzero_u32")]
     pub actor_ref: u32,
+    #[serde(deserialize_with = "de_magnitude")]
     pub magnitude: f32,
+    #[serde(deserialize_with = "de_remaining_secs")]
     pub remaining_secs: f32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_tick_accum")]
     pub tick_accum: f32,
 }
 
@@ -437,11 +622,11 @@ pub struct SavedCodemodEffect {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct CodemodWorldSection {
     pub version: u32,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "de_quests")]
     pub quests: Vec<SavedCodemodQuest>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "de_markers")]
     pub markers: Vec<SavedCodemodMarker>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "de_active_effects")]
     pub active_effects: Vec<SavedCodemodEffect>,
 }
 
@@ -466,31 +651,13 @@ where
             section.version
         )));
     }
-    if section.quests.len() > MAX_CODEMOD_WORLD_QUESTS {
-        return Err(serde::de::Error::custom("codemod_world_v1 quests count exceeds cap"));
-    }
-    if section.markers.len() > MAX_CODEMOD_WORLD_MARKERS {
-        return Err(serde::de::Error::custom("codemod_world_v1 markers count exceeds cap"));
-    }
-    if section.active_effects.len() > MAX_CODEMOD_ACTIVE_EFFECTS {
-        return Err(serde::de::Error::custom("codemod_world_v1 active_effects count exceeds cap"));
-    }
     for q in &section.quests {
-        if q.mod_id.is_empty() || q.mod_id.len() > MAX_RUNTIME_MOD_ID_LEN {
-            return Err(serde::de::Error::custom("codemod_world_v1 quest invalid mod_id"));
-        }
-        if q.quest_key.is_empty() || q.quest_key.len() > MAX_RUNTIME_KEY_LEN {
-            return Err(serde::de::Error::custom("codemod_world_v1 quest invalid quest_key"));
-        }
-        if q.log_entry.as_ref().is_some_and(|l| l.len() > MAX_CODEMOD_LOG_LEN) {
-            return Err(serde::de::Error::custom("codemod_world_v1 quest log_entry too long"));
-        }
-        if q.objectives.len() > MAX_CODEMOD_QUEST_OBJECTIVES {
-            return Err(serde::de::Error::custom("codemod_world_v1 quest objectives count exceeds cap"));
-        }
         for o in &q.objectives {
-            if o.text.len() > MAX_RUNTIME_NAME_LEN || o.state > 2 {
-                return Err(serde::de::Error::custom("codemod_world_v1 invalid objective"));
+            if o.state > 2 {
+                return Err(serde::de::Error::custom("codemod_world_v1 invalid objective state"));
+            }
+            if o.target_worldspace == Some(0) || o.target_ref == Some(0) {
+                return Err(serde::de::Error::custom("codemod_world_v1 zero objective target id"));
             }
             if let Some(p) = o.target_pos {
                 if !p.iter().all(|v| v.is_finite()) {
@@ -499,27 +666,16 @@ where
             }
         }
     }
-    for m in &section.markers {
-        if m.mod_id.is_empty() || m.mod_id.len() > MAX_RUNTIME_MOD_ID_LEN {
-            return Err(serde::de::Error::custom("codemod_world_v1 marker invalid mod_id"));
-        }
-        if m.marker_key.is_empty() || m.marker_key.len() > MAX_RUNTIME_KEY_LEN {
-            return Err(serde::de::Error::custom("codemod_world_v1 marker invalid marker_key"));
-        }
-    }
     for e in &section.active_effects {
-        if e.mod_id.is_empty() || e.mod_id.len() > MAX_RUNTIME_MOD_ID_LEN {
-            return Err(serde::de::Error::custom("codemod_world_v1 effect invalid mod_id"));
-        }
-        if e.effect_key.is_empty() || e.effect_key.len() > MAX_RUNTIME_KEY_LEN {
-            return Err(serde::de::Error::custom("codemod_world_v1 effect invalid effect_key"));
-        }
         if e.actor_ref == 0
             || !e.magnitude.is_finite()
             || !e.remaining_secs.is_finite()
             || !e.tick_accum.is_finite()
             || e.remaining_secs < 0.0
+            || e.remaining_secs > MAX_CODEMOD_EFFECT_DURATION_SECS
             || e.magnitude <= 0.0
+            || e.magnitude > MAX_CODEMOD_EFFECT_MAGNITUDE
+            || e.tick_accum < 0.0
         {
             return Err(serde::de::Error::custom("codemod_world_v1 invalid active effect"));
         }
@@ -1577,6 +1733,88 @@ mod tests {
             }
         });
         assert!(serde_json::from_value::<SaveBody<serde_json::Value>>(bad_mod).is_err());
+    }
+
+    #[test]
+    fn codemod_world_v1_streaming_deserializer_enforces_all_bounds() {
+        // Oversized quest list (> MAX_CODEMOD_WORLD_QUESTS) rejected during deserialization.
+        let mut quests = Vec::new();
+        for i in 0..=MAX_CODEMOD_WORLD_QUESTS {
+            quests.push(serde_json::json!({
+                "mod_id": "m",
+                "quest_key": format!("q{i}"),
+                "stage": 1
+            }));
+        }
+        let too_many_quests = serde_json::json!({
+            "version": 1,
+            "quests": quests
+        });
+        assert!(serde_json::from_value::<CodemodWorldSection>(too_many_quests).is_err());
+
+        // Negative tick_accum, excessive magnitude, excessive remaining_secs, and zero target_ref rejected.
+        let bad_tick = serde_json::json!({
+            "version": 1,
+            "active_effects": [{
+                "mod_id": "m",
+                "effect_key": "e",
+                "actor_ref": 20,
+                "magnitude": 1.0,
+                "remaining_secs": 10.0,
+                "tick_accum": -0.5
+            }]
+        });
+        assert!(serde_json::from_value::<CodemodWorldSection>(bad_tick).is_err());
+
+        let bad_mag = serde_json::json!({
+            "version": 1,
+            "active_effects": [{
+                "mod_id": "m",
+                "effect_key": "e",
+                "actor_ref": 20,
+                "magnitude": 1001.0,
+                "remaining_secs": 10.0
+            }]
+        });
+        assert!(serde_json::from_value::<CodemodWorldSection>(bad_mag).is_err());
+
+        let bad_rem = serde_json::json!({
+            "version": 1,
+            "active_effects": [{
+                "mod_id": "m",
+                "effect_key": "e",
+                "actor_ref": 20,
+                "magnitude": 1.0,
+                "remaining_secs": 86_400.0 * 8.0
+            }]
+        });
+        assert!(serde_json::from_value::<CodemodWorldSection>(bad_rem).is_err());
+
+        let bad_target_ref = serde_json::json!({
+            "version": 1,
+            "quests": [{
+                "mod_id": "m",
+                "quest_key": "q",
+                "stage": 10,
+                "objectives": [{
+                    "obj_id": 1,
+                    "text": "Go",
+                    "state": 0,
+                    "target_ref": 0
+                }]
+            }]
+        });
+        assert!(serde_json::from_value::<CodemodWorldSection>(bad_target_ref).is_err());
+
+        let bad_ctrl = serde_json::json!({
+            "version": 1,
+            "markers": [{
+                "mod_id": "m\u{0001}",
+                "marker_key": "k",
+                "discovered": true
+            }]
+        });
+        assert!(serde_json::from_value::<CodemodWorldSection>(bad_ctrl).is_err());
     }
 }
 

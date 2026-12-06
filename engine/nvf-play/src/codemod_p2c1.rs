@@ -94,7 +94,6 @@ pub struct CodemodNoteRecord {
     pub token: HandleToken,
     pub form_id: u32,
     pub spec: NoteSpec,
-    pub added_to_player: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -107,6 +106,7 @@ pub struct ActiveCodemodTerminal {
     pub body: String,
     pub entries: Vec<TerminalEntry>,
     pub selected: usize,
+    pub opened_in_menu: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -159,7 +159,6 @@ struct Phase2c1State {
 
     notes: BTreeMap<(String, String), CodemodNoteRecord>,
     note_by_form: BTreeMap<u32, (String, String)>,
-    removed_note_forms: Vec<u32>,
 
     active_terminal: Option<ActiveCodemodTerminal>,
     terminal_dirty: bool,
@@ -290,7 +289,11 @@ impl Phase2c1State {
                     self.force_active_quest = Some(form_id);
                 }
                 self.quest_by_form.insert(form_id, key.clone());
-                self.quests.insert(key, rec);
+                if let Some(prev) = self.quests.insert(key, rec) {
+                    if prev.token != token {
+                        self.finished_handles.push((prev.owner, prev.token));
+                    }
+                }
             }
             Phase2c1Command::SetQuestStage {
                 owner,
@@ -341,7 +344,7 @@ impl Phase2c1State {
                     .unwrap_or(spec.discovered)
                     || spec.discovered;
                 self.marker_by_form.insert(form_id, key.clone());
-                self.markers.insert(
+                if let Some(prev) = self.markers.insert(
                     key,
                     CodemodMarkerRecord {
                         owner,
@@ -350,7 +353,11 @@ impl Phase2c1State {
                         spec,
                         discovered,
                     },
-                );
+                ) {
+                    if prev.token != token {
+                        self.finished_handles.push((prev.owner, prev.token));
+                    }
+                }
                 self.markers_dirty = true;
             }
             Phase2c1Command::DefineRecipe { owner, token, spec } => {
@@ -361,7 +368,7 @@ impl Phase2c1State {
                     .map(|r| r.form_id)
                     .or_else(|| self.alloc_recipe_form());
                 let Some(form_id) = form_id else { return };
-                self.recipes.insert(
+                if let Some(prev) = self.recipes.insert(
                     key,
                     CodemodRecipeRecord {
                         owner,
@@ -370,7 +377,11 @@ impl Phase2c1State {
                         spec,
                         synced: false,
                     },
-                );
+                ) {
+                    if prev.token != token {
+                        self.finished_handles.push((prev.owner, prev.token));
+                    }
+                }
             }
             Phase2c1Command::RegisterVendor { owner, token, spec } => {
                 let raw_npc = spec.npc;
@@ -399,21 +410,32 @@ impl Phase2c1State {
                     .or_else(|| self.alloc_note_form());
                 let Some(form_id) = form_id else { return };
                 self.note_by_form.insert(form_id, key.clone());
-                self.notes.insert(
+                if let Some(prev) = self.notes.insert(
                     key,
                     CodemodNoteRecord {
                         owner,
                         token,
                         form_id,
                         spec,
-                        added_to_player: false,
                     },
-                );
+                ) {
+                    if prev.token != token {
+                        self.finished_handles.push((prev.owner, prev.token));
+                    }
+                }
             }
             Phase2c1Command::OpenTerminal { owner, token, spec } => {
-                // If this mod already had an active terminal open, finish its old handle.
+                // Reject cross-mod hijacking while another mod owns the open terminal.
+                if self.active_terminal.as_ref().is_some_and(|prev| prev.owner != owner) {
+                    self.finished_handles.push((owner, token));
+                    return;
+                }
+                // If this mod already had an active terminal open, finish its old handle
+                // and preserve its open-menu state across page navigation.
+                let mut already_open = false;
                 if let Some(prev) = self.active_terminal.take() {
-                    if prev.owner == owner && prev.token != token {
+                    already_open = prev.opened_in_menu;
+                    if prev.token != token {
                         self.finished_handles.push((prev.owner, prev.token));
                     }
                 }
@@ -431,6 +453,7 @@ impl Phase2c1State {
                     body: spec.body,
                     entries: spec.entries,
                     selected,
+                    opened_in_menu: already_open,
                 });
                 self.terminal_dirty = true;
                 self.terminal_just_closed = false;
@@ -448,14 +471,18 @@ impl Phase2c1State {
             }
             Phase2c1Command::DefineEffect { owner, token, spec } => {
                 let key = (owner.mod_id.to_string(), spec.effect_key.clone());
-                self.effect_defs.insert(
+                if let Some(prev) = self.effect_defs.insert(
                     key.clone(),
                     CodemodEffectDefRecord {
                         owner: owner.clone(),
                         token,
                         spec,
                     },
-                );
+                ) {
+                    if prev.token != token {
+                        self.finished_handles.push((prev.owner, prev.token));
+                    }
+                }
                 // Hydrate any saved active effects for this newly defined effect.
                 let mut remaining_saved = Vec::new();
                 for se in std::mem::take(&mut self.saved_effects) {
@@ -564,7 +591,6 @@ impl Phase2c1State {
         self.notes.retain(|_, n| {
             if n.owner == *owner && n.token == token {
                 self.note_by_form.remove(&n.form_id);
-                self.removed_note_forms.push(n.form_id);
                 false
             } else {
                 true
@@ -658,7 +684,6 @@ impl Phase2c1State {
         self.notes.retain(|_, n| {
             if n.owner == *owner {
                 self.note_by_form.remove(&n.form_id);
-                self.removed_note_forms.push(n.form_id);
                 false
             } else {
                 true
@@ -735,6 +760,11 @@ impl Phase2c1Bridge {
                 m.discovered = true;
             }
         }
+    }
+
+    /// Snapshot all currently registered codemod notes for Pip-Boy `DATA -> Notes`.
+    pub fn notes_snapshot(&self) -> Vec<CodemodNoteRecord> {
+        self.lock().notes.values().cloned().collect()
     }
 
     /// Look up a codemod note by its synthetic FormID.
@@ -875,6 +905,8 @@ impl Phase2c1Bridge {
         st.saved_quests.clear();
         st.saved_markers.clear();
         st.saved_effects.clear();
+        st.active_effects.clear();
+        st.applied_av_deltas.clear();
         let Some(sec) = section else { return };
 
         for sq in sec.quests {
@@ -1026,7 +1058,9 @@ fn station_category_form(data: &fnv_game::GameData, station: CraftingStation) ->
     };
     for edid in candidates {
         if let Some(&id) = data.edids.get(*edid) {
-            return Some(id);
+            if data.sig(id) == Some(*b"RCCT") {
+                return Some(id);
+            }
         }
     }
     None
@@ -1042,6 +1076,7 @@ pub fn sync_phase2c1_world(
     mut sim: Option<ResMut<crate::sim::SimState>>,
     mut data_state: Option<ResMut<crate::pipboy::data::DataState>>,
     mut active_menu: Option<ResMut<crate::menu::ActiveMenu>>,
+    vanilla_terminal: Option<Res<crate::terminal::TerminalScreen>>,
     mut barter_writer: MessageWriter<crate::menu::OpenBarter>,
     state: Res<State<crate::PlayState>>,
     mut next_state: ResMut<NextState<crate::PlayState>>,
@@ -1105,6 +1140,11 @@ pub fn sync_phase2c1_world(
     if let Some(ds) = data_state.as_deref_mut() {
         if let Some(forced_q) = st.force_active_quest.take() {
             ds.set_codemod_active_quest(forced_q);
+        } else if ds.active_quest_form().is_some_and(|f| {
+            (CODEMOD_QUEST_FORM_BASE..CODEMOD_QUEST_FORM_END).contains(&f)
+                && !st.quest_by_form.contains_key(&f)
+        }) {
+            ds.clear_codemod_active_quest();
         }
         if st.markers_dirty {
             let markers: Vec<crate::pipboy::data::read::Marker> = st
@@ -1191,32 +1231,36 @@ pub fn sync_phase2c1_world(
                 }
             }
 
-            // 3c. Removed notes.
-            for fid in st.removed_note_forms.drain(..) {
-                rt.game.player.notes.retain(|n| n.0 != fid);
-            }
-            // 3d. Active notes.
-            for note in st.notes.values_mut() {
-                if !note.added_to_player {
-                    rt.game.player.notes.insert(FormId(note.form_id));
-                    note.added_to_player = true;
-                }
-            }
+            // 3c/3d. Notes are kept exclusively in `Phase2c1Bridge` and merged into
+            // `pipboy/data.rs::lists()` without writing synthetic FormIDs to `player.notes`.
 
-            // 3e. Retired vendors: restore services & close open barter if this merchant is open.
-            for (world_npc, prev_services) in st.retired_vendors.drain(..) {
+            // 3e. Retired vendors: restore services (only if no other active vendor shares
+            // the same base form) & close open barter if this merchant is open.
+            let retired_vendors = std::mem::take(&mut st.retired_vendors);
+            for (world_npc, prev_services) in retired_vendors {
                 let base_opt = sim_st
                     .world
                     .peek(FormId(world_npc))
                     .map(|r| r.base)
                     .or_else(|| sim_st.refs.get(FormId(world_npc)).map(|p| p.base));
                 if let Some(base) = base_opt {
-                    match prev_services {
-                        Some(prev) => {
-                            rt.game.other.lutana.services.insert(base, prev);
-                        }
-                        None => {
-                            rt.game.other.lutana.services.remove(&base);
+                    let shared_by_active = st.vendors.values().any(|v| {
+                        let w = v.world_npc.unwrap_or_else(|| resolve_ref(v.raw_npc));
+                        let b = sim_st
+                            .world
+                            .peek(FormId(w))
+                            .map(|r| r.base)
+                            .or_else(|| sim_st.refs.get(FormId(w)).map(|p| p.base));
+                        b == Some(base)
+                    });
+                    if !shared_by_active {
+                        match prev_services {
+                            Some(prev) => {
+                                rt.game.other.lutana.services.insert(base, prev);
+                            }
+                            None => {
+                                rt.game.other.lutana.services.remove(&base);
+                            }
                         }
                     }
                 }
@@ -1231,7 +1275,7 @@ pub fn sync_phase2c1_world(
                 }
             }
 
-            // 3f. Active vendors: seed stock/caps & restock on schedule.
+            // 3f. Active vendors: seed stock/caps once the NPC exists in world & top up on restock.
             let game_hours = sim_st
                 .world
                 .forms
@@ -1247,48 +1291,72 @@ pub fn sync_phase2c1_world(
                     && vendor.spec.restock_hours > 0.0
                     && (game_hours - vendor.last_restock_hours) >= vendor.spec.restock_hours as f64;
                 if !vendor.seeded || needs_restock {
-                    let base_opt = sim_st
-                        .world
-                        .peek(FormId(world_npc))
-                        .map(|r| r.base)
-                        .or_else(|| sim_st.refs.get(FormId(world_npc)).map(|p| p.base));
-                    if let Some(base) = base_opt {
-                        if !vendor.seeded {
-                            vendor.prev_services = rt.game.other.lutana.services.get(&base).copied();
-                        }
-                        // Enable all standard merchant buy/sell categories (Weapons/Armor/Aid/Misc/Ammo).
-                        rt.game.other.lutana.services.insert(base, 0x0000_FFFF);
+                    let Some(npc_rec) = sim_st.world.peek(FormId(world_npc)) else {
+                        // NPC not spawned in world yet; retry on a subsequent frame.
+                        continue;
+                    };
+                    let base = npc_rec.base;
+                    if !vendor.seeded {
+                        vendor.prev_services = rt.game.other.lutana.services.get(&base).copied();
                     }
+                    // Enable all standard merchant buy/sell categories (Weapons/Armor/Aid/Misc/Ammo).
+                    rt.game.other.lutana.services.insert(base, 0x0000_FFFF);
                     for item in &vendor.spec.stock {
-                        let _ = sim_st.world.add_item(
-                            FormId(world_npc),
-                            FormId(item.item),
-                            item.count.min(i32::MAX as u32) as i32,
-                        );
+                        let have = sim_st
+                            .world
+                            .item_count(FormId(world_npc), FormId(item.item))
+                            .unwrap_or(0)
+                            .max(0) as u32;
+                        let add = item.count.saturating_sub(have);
+                        if add > 0 {
+                            let _ = sim_st.world.add_item(
+                                FormId(world_npc),
+                                FormId(item.item),
+                                add.min(i32::MAX as u32) as i32,
+                            );
+                        }
                     }
                     if vendor.spec.caps > 0 {
-                        let _ = sim_st.world.add_item(
-                            FormId(world_npc),
-                            caps_form,
-                            vendor.spec.caps.min(i32::MAX as u32) as i32,
-                        );
+                        let have_caps = sim_st
+                            .world
+                            .item_count(FormId(world_npc), caps_form)
+                            .unwrap_or(0)
+                            .max(0) as u32;
+                        let add_caps = vendor.spec.caps.saturating_sub(have_caps);
+                        if add_caps > 0 {
+                            let _ = sim_st.world.add_item(
+                                FormId(world_npc),
+                                caps_form,
+                                add_caps.min(i32::MAX as u32) as i32,
+                            );
+                        }
                     }
                     vendor.seeded = true;
                     vendor.last_restock_hours = game_hours;
                 }
             }
 
-            // 3g. Pending open-barter requests.
-            for (_owner, raw_npc) in st.pending_barter.drain(..) {
-                let merchant = resolve_ref(raw_npc);
-                barter_writer.write(crate::menu::OpenBarter {
-                    merchant,
-                    discount: 0,
-                    opened_in_game: false,
-                });
+            // 3g. Pending open-barter requests: hold until any codemod terminal finishes
+            // closing and PlayState is back in Playing or Dialogue.
+            if st.active_terminal.is_none()
+                && !st.terminal_just_closed
+                && matches!(
+                    *state.get(),
+                    crate::PlayState::Playing | crate::PlayState::Dialogue
+                )
+            {
+                for (_owner, raw_npc) in st.pending_barter.drain(..) {
+                    let merchant = resolve_ref(raw_npc);
+                    barter_writer.write(crate::menu::OpenBarter {
+                        merchant,
+                        discount: 0,
+                        opened_in_game: false,
+                    });
+                }
             }
 
-            // 3h. Non-destructive status-effect AV delta folding (ZERO compounding!).
+            // 3h. Non-destructive status-effect AV delta folding into non-serialized
+            // `Game::codemod_av_temporary` (ZERO compounding on save/load, ZERO save leak!).
             let mut desired_deltas: BTreeMap<(u32, u16), f64> = BTreeMap::new();
             for eff in st.active_effects.values() {
                 if eff.remaining_secs <= 0.0 {
@@ -1306,34 +1374,31 @@ pub fn sync_phase2c1_world(
                     *entry += (m.delta as f64) * (eff.magnitude as f64);
                 }
             }
-            let mut all_keys: BTreeSet<(u32, u16)> = st.applied_av_deltas.keys().copied().collect();
-            all_keys.extend(desired_deltas.keys().copied());
-            for key in all_keys {
-                let prev = st.applied_av_deltas.get(&key).copied().unwrap_or(0.0);
-                let next = desired_deltas.get(&key).copied().unwrap_or(0.0);
-                let diff = next - prev;
-                if diff.abs() > 1e-6 {
-                    let (actor, av) = key;
-                    let ex = rt.game.extra.entry(FormId(actor)).or_default();
-                    let cur = ex.av_temporary.get(&av).copied().unwrap_or(0.0) + diff;
-                    if cur.abs() > 1e-6 {
-                        ex.av_temporary.insert(av, cur);
-                    } else {
-                        ex.av_temporary.remove(&av);
-                    }
-                }
-                if next.abs() > 1e-6 {
-                    st.applied_av_deltas.insert(key, next);
-                } else {
-                    st.applied_av_deltas.remove(&key);
+            rt.game.codemod_av_temporary.clear();
+            for (&(actor, av), &val) in &desired_deltas {
+                if val.abs() > 1e-6 {
+                    rt.game.codemod_av_temporary.insert((FormId(actor), av), val);
                 }
             }
+            st.applied_av_deltas = desired_deltas;
         }
     }
 
-    // 4. Handle terminal state transitions (Playing <-> Menu).
-    if st.active_terminal.is_some() && *state.get() == crate::PlayState::Playing {
-        next_state.set(crate::PlayState::Menu);
+    // 4. Handle terminal state transitions (Playing <-> Menu) without clobbering vanilla menus.
+    if let Some(term) = st.active_terminal.as_mut() {
+        if !term.opened_in_menu {
+            let can_open = *state.get() == crate::PlayState::Playing
+                && vanilla_terminal.as_deref().is_none_or(|t| t.0.is_none())
+                && active_menu.as_deref().is_none_or(|m| m.0.is_none());
+            if can_open {
+                term.opened_in_menu = true;
+                next_state.set(crate::PlayState::Menu);
+            } else {
+                let rejected = st.active_terminal.take().unwrap();
+                st.finished_handles.push((rejected.owner, rejected.token));
+                st.terminal_dirty = true;
+            }
+        }
     } else if st.terminal_just_closed {
         st.terminal_just_closed = false;
         if *state.get() == crate::PlayState::Menu
@@ -1588,6 +1653,7 @@ fn codemod_terminal_draw(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fnv_codemod::phase2c1::QuestSpec;
     use fnv_codemod::modifiers::{InstanceGeneration, SessionEpoch, TierKind};
     use fnv_codemod::phase2c1::{EffectAvMod, StatusEffectSpec};
 
@@ -1727,5 +1793,153 @@ mod tests {
         assert_eq!(effs.len(), 1);
         assert_eq!(effs[0].name, "Mojave Overdrive");
         assert!((effs[0].remaining_secs - 45.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn import_world_section_clears_prior_session_effects() {
+        let bridge = Phase2c1Bridge::new();
+        let owner = test_owner("bounty-camp");
+        let e_tok = HandleToken::new(20).unwrap();
+        bridge.apply_actions(&[
+            Phase2c1Action::Command(Phase2c1Command::DefineEffect {
+                owner: owner.clone(),
+                token: e_tok,
+                spec: StatusEffectSpec {
+                    effect_key: "overdrive".into(),
+                    name: "Mojave Overdrive".into(),
+                    category: EffectCategory::Buff,
+                    icon: None,
+                    tint: None,
+                    modifiers: vec![EffectAvMod { av: 12, delta: 15.0 }],
+                    tick_interval_secs: None,
+                },
+            }),
+            Phase2c1Action::Command(Phase2c1Command::ApplyEffect {
+                owner: owner.clone(),
+                actor: FormId::PLAYER_REF.0,
+                effect_key: "overdrive".into(),
+                duration_secs: 60.0,
+                magnitude: 1.0,
+            }),
+        ]);
+        assert_eq!(bridge.player_effect_lines().len(), 1);
+
+        // Loading a fresh save with no codemod_world_v1 must clear prior-session active effects.
+        bridge.import_world_section(None, &BTreeSet::from(["bounty-camp".to_string()]));
+        assert!(
+            bridge.player_effect_lines().is_empty(),
+            "prior-session active effects must not bleed across save loads"
+        );
+    }
+
+    #[test]
+    fn open_terminal_rejects_cross_mod_hijack_and_reclaims_duplicate_key_handles() {
+        let bridge = Phase2c1Bridge::new();
+        let owner_a = test_owner("mod-a");
+        let owner_b = test_owner("mod-b");
+        let t_a = HandleToken::new(30).unwrap();
+        let t_b = HandleToken::new(31).unwrap();
+        let q_1 = HandleToken::new(32).unwrap();
+        let q_2 = HandleToken::new(33).unwrap();
+
+        bridge.apply_actions(&[
+            Phase2c1Action::Command(Phase2c1Command::OpenTerminal {
+                owner: owner_a.clone(),
+                token: t_a,
+                spec: fnv_codemod::phase2c1::TerminalSpec {
+                    page_id: "root".into(),
+                    title: "Mod A".into(),
+                    header: "H".into(),
+                    body: "B".into(),
+                    entries: vec![],
+                },
+            }),
+            Phase2c1Action::Command(Phase2c1Command::OpenTerminal {
+                owner: owner_b.clone(),
+                token: t_b,
+                spec: fnv_codemod::phase2c1::TerminalSpec {
+                    page_id: "hijack".into(),
+                    title: "Mod B".into(),
+                    header: "H".into(),
+                    body: "B".into(),
+                    entries: vec![],
+                },
+            }),
+            Phase2c1Action::Command(Phase2c1Command::RegisterQuest {
+                owner: owner_a.clone(),
+                token: q_1,
+                spec: fnv_codemod::phase2c1::QuestSpec {
+                    quest_key: "dup_q".into(),
+                    title: "First".into(),
+                    description: "".into(),
+                    priority: 50,
+                    active: false,
+                },
+            }),
+            Phase2c1Action::Command(Phase2c1Command::RegisterQuest {
+                owner: owner_a.clone(),
+                token: q_2,
+                spec: fnv_codemod::phase2c1::QuestSpec {
+                    quest_key: "dup_q".into(),
+                    title: "Second".into(),
+                    description: "".into(),
+                    priority: 50,
+                    active: false,
+                },
+            }),
+        ]);
+
+        let finished = bridge.drain_finished_handles();
+        assert!(
+            finished.contains(&(owner_b.clone(), t_b)),
+            "rejected cross-mod terminal handle must be reclaimed"
+        );
+        assert!(
+            finished.contains(&(owner_a.clone(), q_1)),
+            "superseded duplicate-key quest handle must be reclaimed"
+        );
+        assert!(bridge.has_active_terminal());
+    }
+
+    #[test]
+    fn codemod_markers_preserve_vanilla_lazy_load_and_notes_snapshot_exposes_audio() {
+        let mut ds = crate::pipboy::data::DataState::default();
+        let cm_form = fnv_codemod::phase2c1::CODEMOD_MARKER_FORM_BASE;
+        ds.sync_codemod_markers(
+            vec![crate::pipboy::data::read::Marker {
+                form: cm_form,
+                world: 0x000DA726,
+                pos: [-94500.0, 22400.0, 7400.0],
+                name: "Bounty Camp".into(),
+                kind: 4,
+                flags: 1, // visible, fast_travel_enabled = false
+                radius: 512.0,
+                reputation: None,
+            }],
+            &[cm_form],
+        );
+        // Codemod marker is discoverable and visible via find_marker, while vanilla lazy-load stays unpoisoned.
+        assert!(ds.find_marker(cm_form).is_some());
+        assert!(ds.is_discovered(cm_form));
+
+        let bridge = Phase2c1Bridge::new();
+        let owner = test_owner("bounty-camp");
+        let n_tok = HandleToken::new(40).unwrap();
+        bridge.apply_actions(&[Phase2c1Action::Command(Phase2c1Command::DefineNote {
+            owner,
+            token: n_tok,
+            spec: NoteSpec {
+                note_key: "briefing".into(),
+                title: "Briefing".into(),
+                text: "Audio briefing".into(),
+                audio_asset: Some("assets/audio/bounty_briefing.wav".into()),
+            },
+        })]);
+        let notes = bridge.notes_snapshot();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(
+            notes[0].spec.audio_asset.as_deref(),
+            Some("assets/audio/bounty_briefing.wav")
+        );
     }
 }

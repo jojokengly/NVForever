@@ -195,7 +195,7 @@ function on_init()
             { item = ITEM_BROC_FLOWER, count = 2 },
         },
         output = { item = ITEM_STIMPAK, count = 2 },
-        required_skill = { av = 39, level = 20 }, -- Medicine 20
+        required_skill = { av = 37, level = 20 }, -- Medicine 20
     })
 
     -- 4. Voiced Holotape Note (sandboxed .wav under assets/audio/)

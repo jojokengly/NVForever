@@ -517,7 +517,7 @@ fn scripts_open(
     info!(
         "recipe menu: open {name} ({} recipes listed of {} known, {} ready; station {}): {}",
         v.rows.len(),
-        rt.game.data.recipes.len(),
+        rt.game.data.total_recipes_len(),
         v.rows.iter().filter(|r| r.ready).count(),
         open.station.map_or("none".to_string(), |s| s.to_string()),
         first.join(", ")

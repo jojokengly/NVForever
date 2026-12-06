@@ -2898,7 +2898,8 @@ fn js_register_quest<'js>(ctx: Ctx<'js>, obj: Object<'js>) -> Result<Class<'js, 
             .ok_or_else(|| js_err(&ctx, "questKey is required"))?,
         title: req_str(&ctx, &obj, "title")?,
         description: opt_str(&ctx, &obj, "description")?.unwrap_or_default(),
-        priority: opt_u32(&ctx, &obj, "priority")?.unwrap_or(50).min(255) as u8,
+        priority: u8::try_from(opt_u32(&ctx, &obj, "priority")?.unwrap_or(50))
+            .map_err(|_| js_err(&ctx, "priority must be in 0..=255"))?,
         active: opt_bool(&ctx, &obj, "active")?.unwrap_or(false),
     };
     let h = quests_world::register_quest(&spec).map_err(|e| host_err(&ctx, e))?;
@@ -2916,6 +2917,9 @@ fn js_set_quest_objective<'js>(
     let target = if target_val.is_null() || target_val.is_undefined() {
         quests_world::ObjectiveTarget::None
     } else if let Some(n) = target_val.as_number() {
+        if !n.is_finite() || n < 0.0 || n > u32::MAX as f64 || n.fract() != 0.0 {
+            return Err(js_err(&ctx, "ref target must be a finite integer in 0..=4294967295"));
+        }
         quests_world::ObjectiveTarget::RefTarget(n as u32)
     } else if let Some(obj) = target_val.as_object() {
         if let Some(r) = opt_u32(&ctx, obj, "ref")? {
@@ -2946,10 +2950,12 @@ fn js_register_map_marker<'js>(ctx: Ctx<'js>, obj: Object<'js>) -> Result<Class<
         worldspace: req_u32(&ctx, &obj, "worldspace")?,
         position: parse_vec3(&ctx, &obj.get::<_, Value<'js>>("position")?, "position")?,
         name: req_str(&ctx, &obj, "name")?,
-        icon_kind: opt_u32(&ctx, &obj, "iconKind")?
-            .or(opt_u32(&ctx, &obj, "icon_kind")?)
-            .unwrap_or(4)
-            .min(14) as u8,
+        icon_kind: u8::try_from(
+            opt_u32(&ctx, &obj, "iconKind")?
+                .or(opt_u32(&ctx, &obj, "icon_kind")?)
+                .unwrap_or(4),
+        )
+        .map_err(|_| js_err(&ctx, "iconKind must be in 0..=255"))?,
         discovered: opt_bool(&ctx, &obj, "discovered")?.unwrap_or(false),
         fast_travel_enabled: opt_bool(&ctx, &obj, "fastTravelEnabled")?
             .or(opt_bool(&ctx, &obj, "fast_travel_enabled")?)
@@ -3009,9 +3015,14 @@ fn js_define_recipe<'js>(ctx: Ctx<'js>, obj: Object<'js>) -> Result<Class<'js, J
         item: req_u32(&ctx, &out_obj, "item")?,
         count: opt_u32(&ctx, &out_obj, "count")?.unwrap_or(1),
     };
-    let req_skill_val: Value<'js> = obj
-        .get::<_, Value<'js>>("requiredSkill")
-        .or_else(|_| obj.get("required_skill"))?;
+    let req_skill_val: Value<'js> = {
+        let v: Value<'js> = obj.get("requiredSkill")?;
+        if v.is_undefined() || v.is_null() {
+            obj.get("required_skill")?
+        } else {
+            v
+        }
+    };
     let required_skill = if let Some(so) = req_skill_val.as_object() {
         let av = u16::try_from(req_u32(&ctx, so, "av")?)
             .map_err(|_| js_err(&ctx, "requiredSkill.av out of u16 range"))?;

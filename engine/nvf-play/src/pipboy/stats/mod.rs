@@ -561,7 +561,21 @@ pub fn prepare(
                 .iter()
                 .map(|&(code, delta)| {
                     let t = forms.value(code);
-                    let label = t.short.filter(|s| !s.is_empty()).unwrap_or(t.name);
+                    let short_fallback = match code {
+                        12 => Some("AP"),
+                        16 => Some("HP"),
+                        20 => Some("CW"),
+                        21 => Some("SPD"),
+                        28 => Some("DT"),
+                        29 => Some("DR"),
+                        30 => Some("CRIT"),
+                        _ => None,
+                    };
+                    let label = t
+                        .short
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| short_fallback.map(str::to_string))
+                        .unwrap_or(t.name);
                     model::Change {
                         value: label,
                         amount: delta.abs(),
@@ -569,15 +583,20 @@ pub fn prepare(
                     }
                 })
                 .collect();
-            let text = model::changes_text(&changes);
+            let mods_text = model::changes_text(&changes);
             let cat = match eff.category {
                 fnv_codemod::phase2c1::EffectCategory::Buff => "Buff",
                 fnv_codemod::phase2c1::EffectCategory::Debuff => "Debuff",
                 fnv_codemod::phase2c1::EffectCategory::Chem => "Chem",
                 fnv_codemod::phase2c1::EffectCategory::Disease => "Disease",
             };
-            let name = format!("{} ({:.0}s)", eff.name, eff.remaining_secs.max(0.0));
-            let text = if text.is_empty() { cat.to_string() } else { text };
+            let secs = eff.remaining_secs.max(0.0);
+            let name = eff.name.clone();
+            let text = if mods_text.is_empty() {
+                format!("{cat} ({secs:.0}s)")
+            } else {
+                format!("{mods_text} ({secs:.0}s)")
+            };
             snap.effects.push(model::EffectLine { name, text });
         }
     }
@@ -1022,6 +1041,29 @@ fn radiation(p: &mut ChildSpawnerCommands, c: &mut Ctx, s: &Snapshot) {
     }
 }
 
+fn fit_text_width(c: &Ctx, font: usize, s: &str, max_w: f32) -> String {
+    if max_w <= 0.0 || c.width(font, s) <= max_w {
+        return s.to_string();
+    }
+    let ellipsis = "...";
+    let mut out = String::new();
+    for ch in s.chars() {
+        let mut cand = out.clone();
+        cand.push(ch);
+        cand.push_str(ellipsis);
+        if c.width(font, &cand) > max_w {
+            break;
+        }
+        out.push(ch);
+    }
+    if out.is_empty() {
+        ellipsis.to_string()
+    } else {
+        out.push_str(ellipsis);
+        out
+    }
+}
+
 /// EFF: one line per source of changes, the list in the middle of the status area.
 fn effects(p: &mut ChildSpawnerCommands, c: &mut Ctx, s: &Snapshot) {
     let th = c.line_height(2);
@@ -1036,12 +1078,19 @@ fn effects(p: &mut ChildSpawnerCommands, c: &mut Ctx, s: &Snapshot) {
     let height = EFF_ROW * s.effects.len() as f32;
     let mut y = STATUS.min.y + ((STATUS.height() - height) / 2.0).max(0.0);
     let line_w = EFF_WIDTH - SCROLLBAR - ITEM_OFFSET / 2.0 - HIGHLIGHT_END - EFF_ROW_X;
+    let gap = 24.0;
+    let max_name_w = (line_w * 0.55).max(EFF_CHANGES_X - gap);
     for (i, e) in s.effects.iter().enumerate() {
         if y + EFF_ROW > STATUS.max.y {
             break;
         }
-        c.text(p, 2, &e.name, x, y + EFF_TEXT_Y, Align::Left, c.bright());
-        c.text(p, 2, &e.text, x + EFF_CHANGES_X, y + EFF_TEXT_Y, Align::Left, c.bright());
+        let name_fit = fit_text_width(c, 2, &e.name, max_name_w);
+        let name_w = c.width(2, &name_fit);
+        let changes_offset = EFF_CHANGES_X.max(name_w + gap);
+        let avail_text_w = (line_w - changes_offset).max(40.0);
+        let text_fit = fit_text_width(c, 2, &e.text, avail_text_w);
+        c.text(p, 2, &name_fit, x, y + EFF_TEXT_Y, Align::Left, c.bright());
+        c.text(p, 2, &text_fit, x + changes_offset, y + EFF_TEXT_Y, Align::Left, c.bright());
         // A line under each but the last [hypothesis: none under the one line on the
         // screenshot].
         if i + 1 < s.effects.len() {

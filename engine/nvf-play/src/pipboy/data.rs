@@ -456,6 +456,9 @@ pub struct DataState {
     outdoors: Option<(u32, [f32; 3], f32)>,
     // The plugins' records, read when first wanted.
     markers: Option<Vec<read::Marker>>,
+    /// Code Mods 0.2 synthetic map markers, kept separate from `markers` so syncing
+    /// codemod markers never poisons `markers: Option<Vec<read::Marker>>` lazy loading.
+    codemod_markers: Vec<read::Marker>,
     marker_worlds: Option<HashMap<u32, Vec<usize>>>,
     notes: HashMap<u32, Option<read::Note>>,
     maps: HashMap<u32, Option<WorldMap>>,
@@ -1432,19 +1435,25 @@ impl DataState {
         let name = |f: u32| {
             game.and_then(|g| g.map_marker_name_override(FormId(f)))
                 .map(str::to_string)
-                .or_else(|| self.markers.as_ref().and_then(|ms| ms.iter().find(|m| m.form == f)).map(|m| m.name.clone()))
+                .or_else(|| self.find_marker(f).map(|m| m.name.clone()))
                 .unwrap_or_default()
         };
         new.into_iter().map(|f| (f, name(f))).collect()
+    }
+
+    pub(crate) fn all_markers(&self) -> impl Iterator<Item = &read::Marker> {
+        self.markers.iter().flatten().chain(self.codemod_markers.iter())
+    }
+
+    pub(crate) fn find_marker(&self, form: u32) -> Option<&read::Marker> {
+        self.all_markers().find(|m| m.form == form)
     }
 
     /// The named map markers of worldspace `world` the plugins place (read once the DATA
     /// page first tracked the player): reference, place, effective name, and whether the
     /// player found it.
     pub fn named_markers_of<'a>(&'a self, world: u32, game: Option<&'a fnv_game::Game>) -> Vec<(u32, [f32; 3], &'a str, bool)> {
-        self.markers
-            .iter()
-            .flatten()
+        self.all_markers()
             .filter(|m| m.world == world)
             .map(|m| {
                 let name = game.and_then(|g| g.map_marker_name_override(FormId(m.form))).unwrap_or(m.name.as_str());
@@ -1454,7 +1463,7 @@ impl DataState {
     }
 
     pub fn markers_of(&self, world: u32) -> Vec<(u32, [f32; 3], bool)> {
-        self.markers.iter().flatten().filter(|m| m.world == world).map(|m| (m.form, m.pos, self.discovered.contains(&m.form))).collect()
+        self.all_markers().filter(|m| m.world == world).map(|m| (m.form, m.pos, self.discovered.contains(&m.form))).collect()
     }
 
     pub fn is_discovered(&self, form: u32) -> bool {
@@ -1465,28 +1474,37 @@ impl DataState {
         self.active_quest = Some(form);
     }
 
-    /// Replace Code Mods 0.2 Phase 2C.1 synthetic map markers in `DataState` without
-    /// disturbing vanilla markers or vanilla discovery state.
-    pub fn sync_codemod_markers(&mut self, codemod_markers: Vec<read::Marker>, discovered: &[u32]) {
-        let base = fnv_codemod::phase2c1::CODEMOD_MARKER_FORM_BASE;
-        let end = fnv_codemod::phase2c1::CODEMOD_MARKER_FORM_END;
-        let list = self.markers.get_or_insert_with(Vec::new);
-        list.retain(|m| m.form < base || m.form >= end);
-        list.extend(codemod_markers);
-        self.discovered.retain(|&id| id < base || id >= end);
-        for &id in discovered {
-            self.discovered.insert(id);
+    pub fn active_quest_form(&self) -> Option<u32> {
+        self.active_quest
+    }
+
+    pub fn clear_codemod_active_quest(&mut self) {
+        if self.active_quest.is_some_and(|f| {
+            (fnv_codemod::phase2c1::CODEMOD_QUEST_FORM_BASE
+                ..fnv_codemod::phase2c1::CODEMOD_QUEST_FORM_END)
+                .contains(&f)
+        }) {
+            self.active_quest = None;
         }
-        self.marker_worlds = None;
+    }
+
+    /// Replace Code Mods 0.2 Phase 2C.1 synthetic map markers in `DataState` without
+    /// disturbing vanilla markers, lazy vanilla marker loading, or vanilla discovery state.
+    pub fn sync_codemod_markers(&mut self, codemod_markers: Vec<read::Marker>, discovered: &[u32]) {
+        self.codemod_markers = codemod_markers;
+        self.discovered.retain(|&id| !is_codemod_marker(id));
+        for &id in discovered {
+            if is_codemod_marker(id) {
+                self.discovered.insert(id);
+            }
+        }
     }
 
     /// The markers of `world` not found yet that the map does not show either (no
     /// Visible flag, not shown by a script), for the compass's Hide Unmapped Places
     /// tweak [design: docs/design/tweaks.md].
     pub fn unmapped_of(&self, world: u32, game: Option<&fnv_game::Game>) -> std::collections::HashSet<u32> {
-        self.markers
-            .iter()
-            .flatten()
+        self.all_markers()
             .filter(|m| {
                 if m.world != world || self.discovered.contains(&m.form) {
                     return false;
@@ -1500,6 +1518,10 @@ impl DataState {
             .map(|m| m.form)
             .collect()
     }
+}
+
+pub(crate) fn is_codemod_marker(form: u32) -> bool {
+    (fnv_codemod::phase2c1::CODEMOD_MARKER_FORM_BASE..fnv_codemod::phase2c1::CODEMOD_MARKER_FORM_END).contains(&form)
 }
 
 /// The custom map marker in a save (#1954), under `custom_map_marker`: the game's marker
@@ -1607,17 +1629,30 @@ fn track(st: &mut DataState, game: &Game) {
         // Disable) is not found: Fallout3.esm's 42 switched-off design markers (`DC23b`)
         // never are, a quest's marker is once enabled; a found marker disabled later stays
         // found (#3123) [hypothesis: as `known` leaves it off the map].
-        let present = |form: u32| game.sim.as_ref().is_none_or(|s| s.present(form));
+        let present = |form: u32| is_codemod_marker(form) || game.sim.as_ref().is_none_or(|s| s.present(form));
         if markers(st, game).is_none() {
             return;
         }
         let all = st.markers.as_deref().expect("map markers loaded");
         let worlds = st.marker_worlds.get_or_insert_with(|| marker_worlds(all));
-        let found = worlds.get(&world).into_iter().flatten().map(|&i| &all[i]).filter(|m| {
+        let mut newly_hit: Vec<u32> = worlds
+            .get(&world)
+            .into_iter()
+            .flatten()
+            .map(|&i| &all[i])
+            .filter(|m| {
+                let r = discovery_radius(m.radius, reveal);
+                r > 0.0 && (m.pos[0] - feet[0]).hypot(m.pos[1] - feet[1]) <= r && present(m.form)
+            })
+            .map(|m| m.form)
+            .collect();
+        for m in st.codemod_markers.iter().filter(|m| m.world == world) {
             let r = discovery_radius(m.radius, reveal);
-            r > 0.0 && (m.pos[0] - feet[0]).hypot(m.pos[1] - feet[1]) <= r && present(m.form)
-        });
-        for f in found.map(|m| m.form) {
+            if r > 0.0 && (m.pos[0] - feet[0]).hypot(m.pos[1] - feet[1]) <= r {
+                newly_hit.push(m.form);
+            }
+        }
+        for f in newly_hit {
             if st.discovered.insert(f) {
                 info!("pipboy data: map marker {} found", FormId(f));
                 st.newly_found.push(f);
@@ -1794,7 +1829,8 @@ fn lists(st: &mut DataState, game: &Game) -> Lists {
         let by_hand_only = g.tweaks.no_quest_set_on_objective || g.tweaks.no_quest_set_on_complete;
         st.active_quest = if by_hand_only { None } else { out.quests.iter().find(|q| !q.done).map(|q| q.form) };
     }
-    out.has_notes = !g.player.notes.is_empty();
+    let cm_notes = game.p2c1.as_deref().map(|b| b.notes_snapshot()).unwrap_or_default();
+    out.has_notes = !g.player.notes.is_empty() || !cm_notes.is_empty();
     if let Some(w) = game.world.as_ref() {
         for n in &g.player.notes {
             // The player's tweak: notes already read are left out, but for the one on
@@ -1802,18 +1838,7 @@ fn lists(st: &mut DataState, game: &Game) -> Lists {
             if g.tweaks.hide_read_notes && g.note_read(*n) && st.note_shown != Some(n.0) {
                 continue;
             }
-            let note = if let Some(cm_note) = game.p2c1.as_deref().and_then(|b| b.note_by_form(n.0)) {
-                Some(read::Note {
-                    form: cm_note.form_id,
-                    name: cm_note.spec.title,
-                    kind: 1,
-                    text: Some(cm_note.spec.text),
-                    image: None,
-                    quest: None,
-                })
-            } else {
-                st.notes.entry(n.0).or_insert_with(|| read::note(w.lo, w.schema, n.0)).clone()
-            };
+            let note = st.notes.entry(n.0).or_insert_with(|| read::note(w.lo, w.schema, n.0)).clone();
             if let Some(note) = note.as_ref() {
                 // The player's tweak takes in every quest under way [design: docs/design/tweaks.md].
                 let under_way = g.tweaks.notes_of_all_quests && note.quest.and_then(|q| g.quests.get_key_value(&FormId(q))).is_some_and(|(q, s)| listed(g, *q, s) && !s.completed && !s.failed);
@@ -1827,6 +1852,22 @@ fn lists(st: &mut DataState, game: &Game) -> Lists {
                     out.notes.push(note);
                 }
             }
+        }
+    }
+    for cm_note in cm_notes {
+        let fid = FormId(cm_note.form_id);
+        if g.tweaks.hide_read_notes && g.note_read(fid) && st.note_shown != Some(cm_note.form_id) {
+            continue;
+        }
+        if !st.notes_of_active {
+            out.notes.push(read::Note {
+                form: cm_note.form_id,
+                name: g.expand_codes(&cm_note.spec.title),
+                kind: if cm_note.spec.audio_asset.is_some() { 3 } else { 1 },
+                text: Some(g.expand_codes(&cm_note.spec.text)),
+                image: None,
+                quest: None,
+            });
         }
     }
     out.notes.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.form.cmp(&b.form)));
@@ -2997,7 +3038,8 @@ fn known(st: &DataState, game: &Game, m: &read::Marker) -> Option<bool> {
     let script_visible = rt.and_then(|rt| rt.game.marker_flag_override(id, fnv_game::nvse_lu2::MARKER_VISIBLE));
     let script_travel = rt.and_then(|rt| rt.game.marker_flag_override(id, fnv_game::nvse_lu2::MARKER_TRAVEL));
     let shown = rt.is_some_and(|rt| rt.game.map_marker_shown(id, hidden));
-    let enabled = game.sim.as_ref().is_none_or(|s| s.present(m.form));
+    let is_cm = is_codemod_marker(m.form);
+    let enabled = is_cm || game.sim.as_ref().is_none_or(|s| s.present(m.form));
     let discovered = st.discovered.contains(&m.form);
     let visible = match script_visible {
         Some(false) => shown,
@@ -3006,7 +3048,9 @@ fn known(st: &DataState, game: &Game, m: &read::Marker) -> Option<bool> {
     if !(enabled && visible) {
         return None;
     }
-    let travel = if let Some(rt) = rt.filter(|rt| rt.game.marker_flags(id).is_some()) {
+    let travel = if is_cm {
+        discovered && (m.flags & fnv_game::nvse_lu2::MARKER_TRAVEL != 0)
+    } else if let Some(rt) = rt.filter(|rt| rt.game.marker_flags(id).is_some()) {
         if script_travel == Some(false) {
             false
         } else {
@@ -3147,7 +3191,8 @@ fn world_map(st: &mut DataState, game: &Game, pointer: Option<Vec2>, aiming: boo
     let mut drawn_other = 0;
     let red_recent = rt.is_some_and(|rt| rt.game.tweaks.recent_markers_red);
     let rep_off = rt.is_some_and(|rt| rt.game.tweaks.hide_marker_reputation);
-    let all = markers(st, game).cloned().unwrap_or_default();
+    let _ = markers(st, game);
+    let all: Vec<read::Marker> = st.all_markers().cloned().collect();
     for mk in &all {
         let Some(projection) = map_for(st, game, mk.world).filter(|p| p.root == m.root) else { continue };
         total += 1;
@@ -3627,7 +3672,8 @@ fn local_map(st: &mut DataState, game: &Game, pointer: Option<Vec2>) -> MapShown
         }
     }
     if loc.interior.is_none() {
-        let all = markers(st, game).cloned().unwrap_or_default();
+        let _ = markers(st, game);
+        let all: Vec<read::Marker> = st.all_markers().cloned().collect();
         for mk in all.iter().filter(|mk| mk.world == loc.world) {
             let Some(found) = known(st, game, mk) else { continue };
             let at = on_map(mk.pos[0], mk.pos[1]);

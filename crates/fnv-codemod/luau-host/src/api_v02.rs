@@ -2752,7 +2752,8 @@ fn install_quests_world(lua: &Lua) -> Result<()> {
                 quest_key: req_str(&t, "quest_key")?,
                 title: req_str(&t, "title")?,
                 description: opt_str(&t, "description")?.unwrap_or_default(),
-                priority: opt_u32(&t, "priority")?.unwrap_or(50).min(255) as u8,
+                priority: u8::try_from(opt_u32(&t, "priority")?.unwrap_or(50))
+                    .map_err(|_| Error::runtime("priority must be in 0..=255"))?,
                 active: opt_bool(&t, "active")?.unwrap_or(false),
             };
             match quests_world::register_quest(&spec) {
@@ -2784,7 +2785,12 @@ fn install_quests_world(lua: &Lua) -> Result<()> {
                     Value::Integer(n) => quests_world::ObjectiveTarget::RefTarget(
                         u32::try_from(n).map_err(|_| Error::runtime("ref target out of u32 range"))?,
                     ),
-                    Value::Number(n) => quests_world::ObjectiveTarget::RefTarget(n as u32),
+                    Value::Number(n) => {
+                        if !n.is_finite() || n < 0.0 || n > u32::MAX as f64 || n.fract() != 0.0 {
+                            return Err(Error::runtime("ref target must be a finite integer in 0..=4294967295"));
+                        }
+                        quests_world::ObjectiveTarget::RefTarget(n as u32)
+                    }
                     Value::Table(t) => {
                         if let Some(r) = opt_u32(&t, "ref")? {
                             quests_world::ObjectiveTarget::RefTarget(r)
@@ -2823,7 +2829,8 @@ fn install_quests_world(lua: &Lua) -> Result<()> {
                 worldspace: req_u32(&t, "worldspace")?,
                 position: parse_vec3_value(&t.get::<Value>("position")?, "position")?,
                 name: req_str(&t, "name")?,
-                icon_kind: opt_u32(&t, "icon_kind")?.unwrap_or(4).min(14) as u8,
+                icon_kind: u8::try_from(opt_u32(&t, "icon_kind")?.unwrap_or(4))
+                    .map_err(|_| Error::runtime("icon_kind must be in 0..=255"))?,
                 discovered: opt_bool(&t, "discovered")?.unwrap_or(false),
                 fast_travel_enabled: opt_bool(&t, "fast_travel_enabled")?.unwrap_or(true),
             };

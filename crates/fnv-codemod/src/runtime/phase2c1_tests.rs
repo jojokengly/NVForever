@@ -305,3 +305,134 @@ fn codemod_world_v1_rejects_oversized_or_bad_version_payloads() {
     let res2: Result<fnv_save::SaveBody<serde_json::Value>, _> = serde_json::from_str(bad_eff);
     assert!(res2.is_err(), "zero actor_ref in codemod_world_v1 must fail");
 }
+
+#[test]
+fn js_v01_non_leak_and_v02_permission_and_input_validation() {
+    // 1. QuickJS api = "0.1" must NOT see Phase 2C.1 namespaces.
+    let dir1 = tempfile::tempdir().unwrap();
+    fs::write(
+        dir1.path().join("main.js"),
+        r#"
+function onInit() {
+    if (typeof nvforever.questsWorld !== "undefined") throw new Error("questsWorld leaked into 0.1");
+    if (typeof nvforever.rpgEconomy !== "undefined") throw new Error("rpgEconomy leaked into 0.1");
+    if (typeof nvforever.statusEffects !== "undefined") throw new Error("statusEffects leaked into 0.1");
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir1.path().join("codemod.toml"),
+        r#"id = "v01-js-noleak"
+name = "0.1 js noleak"
+version = "1.0.0"
+api = "0.1"
+runtime = "js"
+scripts = ["main.js"]
+authors = ["Test"]
+license = "MIT"
+description = "0.1 js non-leak"
+permissions = []
+function-prefix = "Jn_"
+"#,
+    )
+    .unwrap();
+    let pkg1 = Package::open(dir1.path()).unwrap();
+    let fixture = WorldFixture::new();
+    let mut h = host();
+    let p2c1 = Arc::new(RecordingPhase2c1Host::default());
+    h.set_phase2c1_host(p2c1.clone()).unwrap();
+    let mut g = fixture.game();
+    h.load_package_in_game(&pkg1, dir1.path(), None, &mut g)
+        .unwrap();
+
+    // 2. QuickJS api = "0.2" without permissions denies all three Phase 2C.1 namespaces.
+    let dir2 = tempfile::tempdir().unwrap();
+    fs::write(
+        dir2.path().join("main.js"),
+        r#"
+function onInit() {
+    let denied = 0;
+    try { nvforever.questsWorld.registerQuest({ questKey: "q", title: "Q" }); } catch (e) { denied++; }
+    try { nvforever.rpgEconomy.defineNote({ noteKey: "n", title: "N", text: "T" }); } catch (e) { denied++; }
+    try { nvforever.statusEffects.defineEffect({ effectKey: "e", name: "E", category: "buff", modifiers: [] }); } catch (e) { denied++; }
+    if (denied !== 3) throw new Error("expected 3 permission denials, got " + denied);
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir2.path().join("codemod.toml"),
+        r#"id = "v02-js-deny"
+name = "0.2 js deny"
+version = "1.0.0"
+api = "0.2"
+runtime = "js"
+scripts = ["main.js"]
+authors = ["Test"]
+license = "MIT"
+description = "0.2 js perm deny"
+permissions = []
+function-prefix = "Jd_"
+"#,
+    )
+    .unwrap();
+    let pkg2 = Package::open(dir2.path()).unwrap();
+    h.load_package_in_game(&pkg2, dir2.path(), None, &mut g)
+        .unwrap();
+
+    // 3. QuickJS api = "0.2" with permissions rejects out-of-range priority/iconKind/target
+    //    and accepts snake_case required_skill.
+    let dir3 = tempfile::tempdir().unwrap();
+    fs::write(
+        dir3.path().join("main.js"),
+        r#"
+function onInit() {
+    const qh = nvforever.questsWorld.registerQuest({ questKey: "q_ok", title: "OK" });
+    let rejected = 0;
+    try { nvforever.questsWorld.registerQuest({ questKey: "q_bad", title: "Bad", priority: 300 }); } catch (e) { rejected++; }
+    try { nvforever.questsWorld.registerMapMarker({ markerKey: "m_bad", worldspace: 0xDA726, position: [0,0,0], name: "Bad", iconKind: 99 }); } catch (e) { rejected++; }
+    try { nvforever.questsWorld.setQuestObjective("q_ok", 1, "Bad", -1.5, "active"); } catch (e) { rejected++; }
+    if (rejected !== 3) throw new Error("expected 3 input rejections, got " + rejected);
+
+    nvforever.rpgEconomy.defineRecipe({
+        recipe_key: "r_snake",
+        name: "Snake Skill Recipe",
+        station: "workbench",
+        ingredients: [{ item: 0x00015169, count: 1 }],
+        output: { item: 0x00015169, count: 1 },
+        required_skill: { av: 37, level: 25 },
+    });
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir3.path().join("codemod.toml"),
+        r#"id = "v02-js-val"
+name = "0.2 js validation"
+version = "1.0.0"
+api = "0.2"
+runtime = "js"
+scripts = ["main.js"]
+authors = ["Test"]
+license = "MIT"
+description = "0.2 js validation"
+permissions = ["content.define"]
+function-prefix = "Jv_"
+"#,
+    )
+    .unwrap();
+    let pkg3 = Package::open(dir3.path()).unwrap();
+    h.load_package_in_game(&pkg3, dir3.path(), None, &mut g)
+        .unwrap();
+    let acts = p2c1.actions.lock().unwrap();
+    assert!(
+        acts.iter().any(|a| matches!(
+            a,
+            Phase2c1Action::Command(Phase2c1Command::DefineRecipe { spec, .. })
+                if spec.recipe_key == "r_snake" && spec.required_skill == Some((37, 25))
+        )),
+        "expected snake_case required_skill to reach host"
+    );
+}

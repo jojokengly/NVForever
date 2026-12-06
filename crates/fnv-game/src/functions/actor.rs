@@ -242,9 +242,10 @@ pub(crate) fn sync_carry(g: &mut Game, actor: FormId, code: u16) {
     g.world.set_carry_bonus(actor, capacity - formula as f64);
 }
 
-/// The temporary modifier of an actor value (active effects).
+/// The temporary modifier of an actor value (active effects + non-serialized codemod effects).
 pub fn temporary(g: &Game, actor: FormId, code: u16) -> f64 {
     g.extra.get(&actor).and_then(|e| e.av_temporary.get(&code)).copied().unwrap_or(0.0)
+        + g.codemod_av_temporary.get(&(actor, code)).copied().unwrap_or(0.0)
 }
 
 /// Change an effect's modifier and commit its bookkeeping before notifying scripts.
@@ -300,7 +301,8 @@ pub fn actor_value(g: &mut Game, actor: FormId, code: u16) -> Result<f64, String
         }
     };
     let permanent = extra.and_then(|e| e.av_permanent.get(&code)).copied().unwrap_or(0.0);
-    let temporary = extra.and_then(|e| e.av_temporary.get(&code)).copied().unwrap_or(0.0);
+    let temporary = extra.and_then(|e| e.av_temporary.get(&code)).copied().unwrap_or(0.0)
+        + g.codemod_av_temporary.get(&(actor, code)).copied().unwrap_or(0.0);
     let damage = extra.and_then(|e| e.av_damage.get(&code)).copied().unwrap_or(0.0);
     // A stored SPECIAL value includes the permanent modifier. Keep the original
     // subtraction and addition, including their rounding.
