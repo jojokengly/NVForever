@@ -1517,3 +1517,30 @@ fn knvse_play_animation_path_pre_tick_neg_flt_max_and_frequency_scaled_delta() {
         assert!((last2 - (t1_l + dg)).abs() < 1e-6, "{path} lastTime must remain unscaled ({}), got {last2}", t1_l + dg);
     }
 }
+
+#[test]
+fn nvr_setting_shims_round_trip_without_claiming_nvr_installed() {
+    let f = fixture();
+    let mut g = game(&f);
+
+    // NewVegasReloaded must remain uninstalled.
+    assert_eq!(q(&mut g, r#"SetFunctionValue (IsPluginInstalled "NewVegasReloaded")"#), n(0.0));
+
+    // Unset numeric NVR settings default to 0.0.
+    assert_eq!(q(&mut g, r#"SetFunctionValue (NVRGetSetting "Fog" "fDensity")"#), n(0.0));
+
+    // NVRSetSetting / NVRGetSetting round-trip case-insensitively.
+    assert_eq!(q(&mut g, r#"SetFunctionValue (NVRSetSetting "Fog" "fDensity" 0.75)"#), n(1.0));
+    assert_eq!(q(&mut g, r#"SetFunctionValue (NVRGetSetting "fog" "FDENSITY")"#), n(0.75));
+
+    // NVRSetSettingS stores string settings without aborting scripts.
+    assert_eq!(q(&mut g, r#"SetFunctionValue (NVRSetSettingS "Main" "sPreset" "Default")"#), n(1.0));
+    assert_eq!(
+        g.small.nvr_string_settings.get(&("main".to_string(), "spreset".to_string())).map(String::as_str),
+        Some("Default")
+    );
+
+    // Empty section or key returns 0 cleanly without mutating state.
+    assert_eq!(q(&mut g, r#"SetFunctionValue (NVRSetSetting "" "fDensity" 2.0)"#), n(0.0));
+    assert_eq!(q(&mut g, r#"SetFunctionValue (NVRSetSettingS "Main" "" "Bad")"#), n(0.0));
+}

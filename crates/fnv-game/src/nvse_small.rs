@@ -83,6 +83,13 @@ pub struct SmallState {
     pub tile_scripts: Vec<(String, XVal)>,
     pub frame_loops: Vec<FrameLoop>,
     pub typewriters: Vec<Typewriter>,
+    /// Session-only in-memory shims for New Vegas Reloaded settings
+    /// (`NVRGetSetting`, `NVRSetSetting`, `NVRSetSettingS`) keyed by lower-cased
+    /// `(section, key)`. Keeps `IsPluginInstalled "NewVegasReloaded" == 0` untouched
+    /// while preventing multi-feature mods (such as Cartographer) from aborting before
+    /// running their non-NVR interior lighting handlers [design].
+    pub nvr_float_settings: HashMap<(String, String), f64>,
+    pub nvr_string_settings: HashMap<(String, String), String>,
     /// SetFOVRatio's `current fov` and `strength`, for the engine's aiming field of view
     /// (follow-up: the engine does not read it yet).
     pub fov_ratio: Option<(f64, f64)>,
@@ -951,6 +958,37 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
                     }
                     _ => String::new(),
                 })
+            }
+        }
+        // ---- New Vegas Reloaded settings shims ----
+        // Session-only in-memory map for `NVRGetSetting`, `NVRSetSetting`, and
+        // `NVRSetSettingS` (opcodes 0x3005..=0x3007, observed in Cartographer.esp
+        // CRTNVRSwapper bytecode); keeps `IsPluginInstalled "NewVegasReloaded" == 0`
+        // untouched while allowing mods that call NVR settings ahead of interior
+        // lighting setup to complete cleanly [design].
+        "nvrgetsetting" => {
+            let section = text(args, 0).to_ascii_lowercase();
+            let key = text(args, 1).to_ascii_lowercase();
+            XVal::Num(g.small.nvr_float_settings.get(&(section, key)).copied().unwrap_or(0.0))
+        }
+        "nvrsetsetting" => {
+            let section = text(args, 0).to_ascii_lowercase();
+            let key = text(args, 1).to_ascii_lowercase();
+            if section.is_empty() || key.is_empty() {
+                zero
+            } else {
+                g.small.nvr_float_settings.insert((section, key), num(args, 2, 0.0));
+                yes(true)
+            }
+        }
+        "nvrsetsettings" => {
+            let section = text(args, 0).to_ascii_lowercase();
+            let key = text(args, 1).to_ascii_lowercase();
+            if section.is_empty() || key.is_empty() {
+                zero
+            } else {
+                g.small.nvr_string_settings.insert((section, key), text(args, 2));
+                yes(true)
             }
         }
         _ => return None,
