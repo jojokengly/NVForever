@@ -214,6 +214,7 @@ impl Plugin for CodemodPhase2b1Plugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bevy::camera::CameraProjection;
 
     #[test]
     fn camera_projection_maps_center_and_behind_camera() {

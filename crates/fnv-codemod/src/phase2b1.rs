@@ -9,8 +9,8 @@
 use crate::modifiers::OwnerScope;
 use crate::owned_handles::HandleToken;
 use crate::phase2a::{
-    validate_asset_path, validate_finite, validate_nonzero_vec3, validate_positive_max,
-    validate_range, validate_vec3,
+    validate_asset_path, validate_nonzero_vec3, validate_positive_max, validate_range,
+    validate_vec3,
 };
 use crate::runtime::ScopeEvent;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -409,7 +409,7 @@ pub fn validate_hud_text_spec(spec: &HudTextSpec) -> Result<HudTextSpec, String>
 }
 
 pub fn validate_hud_icon_spec(spec: &HudIconSpec) -> Result<HudIconSpec, String> {
-    validate_asset_path(&spec.asset, &["png", "dds"], false, "icon asset")?;
+    validate_asset_path(&spec.asset, &[".png", ".dds"], false, "icon asset")?;
     Ok(HudIconSpec {
         asset: spec.asset.clone(),
         x: validate_hud_coord(spec.x, "x")?,
@@ -449,7 +449,7 @@ pub fn validate_radial_menu_spec(spec: &RadialMenuSpec) -> Result<RadialMenuSpec
             ));
         }
         if let Some(ref icon) = entry.icon {
-            validate_asset_path(icon, &["png", "dds"], false, "radial entry icon")?;
+            validate_asset_path(icon, &[".png", ".dds"], false, "radial entry icon")?;
         }
         entries.push(RadialEntry {
             id: entry.id.clone(),
@@ -476,7 +476,7 @@ pub fn validate_projectile_spec(spec: &ProjectileSpec) -> Result<ProjectileSpec,
             }
         }
         ProjectileVisual::Asset(path) => {
-            validate_asset_path(path, &["glb", "gltf", "nif"], true, "projectile asset")?;
+            validate_asset_path(path, &[".glb", ".gltf", ".nif"], true, "projectile asset")?;
         }
     }
     validate_vec3(spec.origin, "origin")?;
@@ -528,8 +528,6 @@ pub fn validate_projectile_spec(spec: &ProjectileSpec) -> Result<ProjectileSpec,
         MAX_PROJECTILE_LIFETIME_SECS,
         "lifetime-secs",
     )?;
-    // Sanity-check origin components are finite.
-    validate_finite(spec.origin[0], "origin.x")?;
     Ok(ProjectileSpec {
         visual: spec.visual.clone(),
         origin: spec.origin,
@@ -733,5 +731,77 @@ impl Phase2b1Host for RecordingPhase2b1Host {
                 .unwrap_or_else(PoisonError::into_inner)
                 .radial_events,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_missing_dot_asset_extensions() {
+        let bad_icon = HudIconSpec {
+            asset: "assets/icons/notpng".into(),
+            x: 0.1,
+            y: 0.1,
+            w: 0.1,
+            h: 0.1,
+            tint: Rgba::WHITE,
+            z_order: 0,
+            ttl_secs: None,
+        };
+        assert!(validate_hud_icon_spec(&bad_icon).is_err());
+
+        let good_icon = HudIconSpec {
+            asset: "assets/icons/ok.png".into(),
+            ..bad_icon
+        };
+        assert!(validate_hud_icon_spec(&good_icon).is_ok());
+
+        let bad_radial = RadialMenuSpec {
+            center_x: 0.5,
+            center_y: 0.5,
+            inner_radius: 0.05,
+            outer_radius: 0.2,
+            entries: vec![
+                RadialEntry {
+                    id: "a".into(),
+                    label: "A".into(),
+                    icon: Some("assets/icons/notdds".into()),
+                    color: Rgba::WHITE,
+                },
+                RadialEntry {
+                    id: "b".into(),
+                    label: "B".into(),
+                    icon: None,
+                    color: Rgba::WHITE,
+                },
+            ],
+            z_order: 0,
+        };
+        assert!(validate_radial_menu_spec(&bad_radial).is_err());
+
+        let bad_proj = ProjectileSpec {
+            visual: ProjectileVisual::Asset("assets/meshes/notglb".into()),
+            origin: [0.0, 0.0, 0.0],
+            direction: [0.0, 1.0, 0.0],
+            speed: 100.0,
+            gravity_scale: 0.0,
+            homing_target: None,
+            homing_turn_rate: 0.0,
+            max_bounces: 0,
+            damage: 10.0,
+            shooter: None,
+            impact_radius: 0.0,
+            impact_color: Rgba::WHITE,
+            lifetime_secs: 1.0,
+        };
+        assert!(validate_projectile_spec(&bad_proj).is_err());
+
+        let good_proj = ProjectileSpec {
+            visual: ProjectileVisual::Asset("assets/meshes/ok.glb".into()),
+            ..bad_proj
+        };
+        assert!(validate_projectile_spec(&good_proj).is_ok());
     }
 }

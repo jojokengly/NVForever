@@ -29,8 +29,12 @@ use std::collections::BTreeMap;
 const PROJECTILE_GRAVITY_UNITS: f32 = 600.0;
 /// Actor direct-hit proximity radius in game units.
 const PROJECTILE_ACTOR_HIT_RADIUS: f32 = 42.0;
+/// Actor torso vertical offset above feet in game units (matches homing aim).
+const ACTOR_TORSO_Z_OFFSET: f32 = 48.0;
 /// Grace time during which a projectile cannot immediately hit its own shooter.
 const SHOOTER_SELF_GRACE_SECS: f32 = 0.2;
+/// Maximum simultaneous impact flash entities.
+const MAX_IMPACT_FLASHES: usize = 64;
 
 struct LiveProjectile {
     entity: Entity,
@@ -182,6 +186,9 @@ fn spawn_impact_flash(
     radius: f32,
     color: Rgba,
 ) {
+    if state.flashes.len() >= MAX_IMPACT_FLASHES {
+        return;
+    }
     let flash_r = (radius * 0.25).clamp(18.0, 96.0);
     let mat = materials.add(StandardMaterial {
         base_color: Color::srgba(color.r, color.g, color.b, 0.85),
@@ -203,6 +210,31 @@ fn spawn_impact_flash(
         age: 0.0,
         lifetime: 0.25,
     });
+}
+
+/// Test whether segment `[seg_start, seg_end]` intersects an actor's torso sphere
+/// centered at `(feet.x, feet.y, feet.z + ACTOR_TORSO_Z_OFFSET)` with `hit_radius`.
+/// Returns the closest normalized parameter `t` in `0.0..=1.0` along the segment.
+fn segment_hits_actor_torso(
+    seg_start: Vec3,
+    seg_end: Vec3,
+    actor_feet: [f32; 3],
+    hit_radius: f32,
+) -> Option<f32> {
+    let torso = Vec3::new(
+        actor_feet[0],
+        actor_feet[1],
+        actor_feet[2] + ACTOR_TORSO_Z_OFFSET,
+    );
+    let ab = seg_end - seg_start;
+    let ab_len_sq = ab.length_squared();
+    let t = if ab_len_sq <= 1e-6 {
+        0.0
+    } else {
+        (torso - seg_start).dot(ab).clamp(0.0, ab_len_sq) / ab_len_sq
+    };
+    let closest = seg_start + ab * t;
+    (closest.distance_squared(torso) <= hit_radius * hit_radius).then_some(t)
 }
 
 fn steer_toward(vel: Vec3, to_target: Vec3, max_turn_rad: f32) -> Vec3 {
@@ -420,25 +452,42 @@ pub fn drive_codemod_projectiles(
             }
         }
 
-        // Check direct actor proximity hit.
+        // Check swept segment against loaded actor torsos (prevents high-speed tunneling
+        // and matches homing target aim at `z + ACTOR_TORSO_Z_OFFSET`).
         if !detonated {
             if let (Some(sim_ref), Some(phys_ref)) = (sim.as_deref(), phys.as_deref()) {
+                let mid = (proj.pos + next_pos) * 0.5;
+                let query_radius =
+                    step_len * 0.5 + PROJECTILE_ACTOR_HIT_RADIUS + ACTOR_TORSO_Z_OFFSET;
                 let near = actors_in_radius(
                     sim_ref,
                     phys_ref,
                     player.as_deref(),
-                    next_pos.to_array(),
-                    PROJECTILE_ACTOR_HIT_RADIUS,
-                    8,
+                    mid.to_array(),
+                    query_radius,
+                    16,
                 );
+                let mut best: Option<(f32, u32)> = None;
                 for hit in near {
                     let actor_id = hit.form_id.0;
                     if proj.spec.shooter == Some(actor_id) && proj.age < SHOOTER_SELF_GRACE_SECS {
                         continue;
                     }
+                    if let Some(t) = segment_hits_actor_torso(
+                        proj.pos,
+                        next_pos,
+                        hit.pos,
+                        PROJECTILE_ACTOR_HIT_RADIUS,
+                    ) {
+                        if best.is_none_or(|(best_t, _)| t < best_t) {
+                            best = Some((t, actor_id));
+                        }
+                    }
+                }
+                if let Some((best_t, actor_id)) = best {
+                    next_pos = proj.pos.lerp(next_pos, best_t);
                     direct_target = Some(actor_id);
                     detonated = true;
-                    break;
                 }
             }
         }
@@ -485,5 +534,62 @@ pub fn drive_codemod_projectiles(
             state.impacts_triggered += 1;
         }
         bridge.report_finished_handle(item.key.0, item.key.1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn segment_vs_torso_catches_high_speed_step_and_homing_aim() {
+        // High-speed 500-unit step passing through an actor's torso (z + 48) at x = 250.
+        let actor_feet = [250.0, 0.0, 100.0];
+        let seg_start = Vec3::new(0.0, 0.0, 100.0 + ACTOR_TORSO_Z_OFFSET);
+        let seg_end = Vec3::new(500.0, 0.0, 100.0 + ACTOR_TORSO_Z_OFFSET);
+        let hit_t = segment_hits_actor_torso(seg_start, seg_end, actor_feet, PROJECTILE_ACTOR_HIT_RADIUS)
+            .expect("high-speed step must not tunnel through actor torso");
+        assert!((hit_t - 0.5).abs() < 1e-4, "expected hit near midpoint, got {hit_t}");
+
+        // Far-off segment misses cleanly.
+        let miss = segment_hits_actor_torso(
+            Vec3::new(0.0, 200.0, 148.0),
+            Vec3::new(500.0, 200.0, 148.0),
+            actor_feet,
+            PROJECTILE_ACTOR_HIT_RADIUS,
+        );
+        assert!(miss.is_none());
+    }
+
+    #[test]
+    fn impact_flashes_respect_cap_of_64() {
+        let mut app = App::new();
+        app.init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<StandardMaterial>>()
+            .init_resource::<CodemodProjectileState>()
+            .add_systems(
+                Update,
+                |mut commands: Commands,
+                 mut state: ResMut<CodemodProjectileState>,
+                 mut meshes: ResMut<Assets<Mesh>>,
+                 mut materials: ResMut<Assets<StandardMaterial>>| {
+                    for _ in 0..80 {
+                        spawn_impact_flash(
+                            &mut commands,
+                            &mut state,
+                            &mut meshes,
+                            &mut materials,
+                            [0.0, 0.0, 0.0],
+                            100.0,
+                            Rgba::WHITE,
+                        );
+                    }
+                },
+            );
+        app.update();
+        assert_eq!(
+            app.world().resource::<CodemodProjectileState>().flashes.len(),
+            MAX_IMPACT_FLASHES
+        );
     }
 }

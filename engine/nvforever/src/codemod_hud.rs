@@ -121,7 +121,7 @@ fn load_hud_icon(
         warn!("codemod[{mod_id}]: hud icon cache limit ({MAX_HUD_ICONS_PER_MOD}) exceeded");
         return None;
     }
-    let bytes = match p2a.read_mod_asset(mod_id, asset, &["png", "dds"], MAX_MOD_ASSET_BYTES) {
+    let bytes = match p2a.read_mod_asset(mod_id, asset, &[".png", ".dds"], MAX_MOD_ASSET_BYTES) {
         Ok(b) => b,
         Err(e) => {
             warn!("codemod[{mod_id}]: failed to read hud icon {asset:?}: {e}");
@@ -433,7 +433,13 @@ pub fn publish_camera_projection(
         bridge.publish_camera(CameraProjectionSnapshot::default());
         return;
     };
-    let view_from_world = gt.to_matrix().inverse();
+    let m = gt.to_matrix();
+    let det = m.determinant();
+    if !det.is_finite() || det.abs() <= 1e-12 {
+        bridge.publish_camera(CameraProjectionSnapshot::default());
+        return;
+    }
+    let view_from_world = m.inverse();
     let view_proj = cam.clip_from_view() * view_from_world;
     let cam_pos = gt.translation();
     let cam_forward = gt.forward().as_vec3();
@@ -538,7 +544,7 @@ pub fn drive_codemod_hud(
                             *border = BorderColor::all(rgba_to_color(spec.border_color));
                             z.0 = spec.z_order;
                         }
-                        if let HudElementKind::Bar(ref refs) = entry.kind {
+                        if let HudElementKind::Bar(ref mut refs) = entry.kind {
                             if let Ok((mut fill_node, mut fill_bg, _, _)) =
                                 node_q.get_mut(refs.fill_entity)
                             {
@@ -546,12 +552,34 @@ pub fn drive_codemod_hud(
                                     Val::Percent(spec.value.clamp(0.0, 1.0) * 100.0);
                                 fill_bg.0 = rgba_to_color(spec.fill);
                             }
-                            if let (Some(label_e), Some(new_label)) =
-                                (refs.label_entity, spec.label.as_ref())
-                            {
-                                if let Ok((mut txt, _, _, _)) = text_q.get_mut(label_e) {
-                                    txt.0 = new_label.clone();
+                            match (refs.label_entity, spec.label.as_ref()) {
+                                (Some(label_e), Some(new_label)) => {
+                                    if let Ok((mut txt, _, _, _)) = text_q.get_mut(label_e) {
+                                        txt.0 = new_label.clone();
+                                    }
                                 }
+                                (None, Some(new_label)) => {
+                                    let label_e = commands
+                                        .spawn((
+                                            Text::new(new_label.clone()),
+                                            TextFont {
+                                                font_size: FontSize::Px(14.0),
+                                                ..default()
+                                            },
+                                            TextColor(Color::WHITE),
+                                            TextShadow::default(),
+                                            ZIndex(1),
+                                            Pickable::IGNORE,
+                                            ChildOf(entry.entity),
+                                        ))
+                                        .id();
+                                    refs.label_entity = Some(label_e);
+                                }
+                                (Some(label_e), None) => {
+                                    commands.entity(label_e).try_despawn();
+                                    refs.label_entity = None;
+                                }
+                                (None, None) => {}
                             }
                         }
                     }
@@ -584,6 +612,11 @@ pub fn drive_codemod_hud(
                             font.font_size = FontSize::Px(spec.font_size);
                             color.0 = rgba_to_color(spec.color);
                             layout.justify = justify_for(spec.align);
+                        }
+                        if spec.shadow {
+                            commands.entity(entry.entity).insert(TextShadow::default());
+                        } else {
+                            commands.entity(entry.entity).remove::<TextShadow>();
                         }
                     }
                 }
@@ -659,85 +692,99 @@ pub fn drive_codemod_hud(
                             commands.entity(entry.entity).try_despawn();
                         }
                     }
+                    let mod_id = owner.mod_id.as_ref();
+                    let mut evicted_bytes = 0usize;
+                    state.icon_cache.retain(|(m, _), (_, bytes)| {
+                        if m == mod_id {
+                            evicted_bytes = evicted_bytes.saturating_add(*bytes);
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    state.icon_cache_bytes = state.icon_cache_bytes.saturating_sub(evicted_bytes);
                 }
                 ScopeEvent::LayersCleared { .. } => {}
             },
         }
     }
 
-    // Drive radial menu hover/keyboard selection & confirmation.
-    let cursor_norm = window_q.single().ok().and_then(|win| {
-        let pos = win.cursor_position()?;
-        let w = win.width().max(1.0);
-        let h = win.height().max(1.0);
-        Some(Vec2::new(pos.x / w, pos.y / h))
-    });
-    let confirm_pressed = mouse
-        .as_deref()
-        .is_some_and(|m| m.just_pressed(MouseButton::Left))
-        || keys
+    // Drive radial menu hover/keyboard selection & confirmation only while HUD is visible.
+    if shown {
+        let cursor_norm = window_q.single().ok().and_then(|win| {
+            let pos = win.cursor_position()?;
+            let w = win.width().max(1.0);
+            let h = win.height().max(1.0);
+            Some(Vec2::new(pos.x / w, pos.y / h))
+        });
+        let confirm_pressed = mouse
             .as_deref()
-            .is_some_and(|k| k.just_pressed(KeyCode::Enter));
-    let step_next = keys
-        .as_deref()
-        .is_some_and(|k| k.just_pressed(KeyCode::ArrowRight));
-    let step_prev = keys
-        .as_deref()
-        .is_some_and(|k| k.just_pressed(KeyCode::ArrowLeft));
+            .is_some_and(|m| m.just_pressed(MouseButton::Left))
+            || keys
+                .as_deref()
+                .is_some_and(|k| k.just_pressed(KeyCode::Enter));
+        let step_next = keys
+            .as_deref()
+            .is_some_and(|k| k.just_pressed(KeyCode::ArrowRight));
+        let step_prev = keys
+            .as_deref()
+            .is_some_and(|k| k.just_pressed(KeyCode::ArrowLeft));
 
-    for ((owner, token), elem) in &mut state.elements {
-        if let HudElementKind::Radial(ref mut radial) = elem.kind {
-            let n = radial.spec.entries.len();
-            if n == 0 {
-                continue;
-            }
-            let prev_sel = radial.selected_index;
-            if let Some(cur) = cursor_norm {
-                let dx = cur.x - radial.spec.center_x;
-                let dy = cur.y - radial.spec.center_y;
-                let dist = (dx * dx + dy * dy).sqrt();
-                if dist >= radial.spec.inner_radius * 0.5 && dist <= radial.spec.outer_radius * 1.4
-                {
-                    // Angle from top (-PI/2), clockwise into [0, TAU).
-                    let raw = dy.atan2(dx) + std::f32::consts::FRAC_PI_2;
-                    let wrapped = raw.rem_euclid(std::f32::consts::TAU);
-                    let sector = std::f32::consts::TAU / (n as f32);
-                    let idx = ((wrapped + sector * 0.5) / sector).floor() as usize % n;
-                    radial.selected_index = idx;
+        for ((owner, token), elem) in &mut state.elements {
+            if let HudElementKind::Radial(ref mut radial) = elem.kind {
+                let n = radial.spec.entries.len();
+                if n == 0 {
+                    continue;
                 }
-            }
-            if step_next {
-                radial.selected_index = (radial.selected_index + 1) % n;
-            } else if step_prev {
-                radial.selected_index = (radial.selected_index + n - 1) % n;
-            }
-            if radial.selected_index != prev_sel {
-                for (i, &seg_e) in radial.segment_entities.iter().enumerate() {
-                    if let Ok((mut node, mut bg, mut border, _)) = node_q.get_mut(seg_e) {
-                        let entry = &radial.spec.entries[i];
-                        let is_sel = i == radial.selected_index;
-                        node.border = UiRect::all(Val::Px(if is_sel { 2.5 } else { 1.5 }));
-                        bg.0 = if is_sel {
-                            Color::srgba(
-                                (entry.color.r * 1.25).min(1.0),
-                                (entry.color.g * 1.25).min(1.0),
-                                (entry.color.b * 1.25).min(1.0),
-                                (entry.color.a + 0.15).min(1.0),
-                            )
-                        } else {
-                            rgba_to_color(entry.color)
-                        };
-                        *border = BorderColor::all(if is_sel {
-                            Color::srgba(1.0, 0.9, 0.4, 1.0)
-                        } else {
-                            Color::srgba(0.85, 0.85, 0.85, 0.45)
-                        });
+                let prev_sel = radial.selected_index;
+                if let Some(cur) = cursor_norm {
+                    let dx = cur.x - radial.spec.center_x;
+                    let dy = cur.y - radial.spec.center_y;
+                    let dist = (dx * dx + dy * dy).sqrt();
+                    if dist >= radial.spec.inner_radius * 0.5
+                        && dist <= radial.spec.outer_radius * 1.4
+                    {
+                        // Angle from top (-PI/2), clockwise into [0, TAU).
+                        let raw = dy.atan2(dx) + std::f32::consts::FRAC_PI_2;
+                        let wrapped = raw.rem_euclid(std::f32::consts::TAU);
+                        let sector = std::f32::consts::TAU / (n as f32);
+                        let idx = ((wrapped + sector * 0.5) / sector).floor() as usize % n;
+                        radial.selected_index = idx;
                     }
                 }
-            }
-            if shown && confirm_pressed {
-                let entry_id = radial.spec.entries[radial.selected_index].id.clone();
-                bridge.push_radial_select(owner.mod_id.to_string(), token.get(), entry_id);
+                if step_next {
+                    radial.selected_index = (radial.selected_index + 1) % n;
+                } else if step_prev {
+                    radial.selected_index = (radial.selected_index + n - 1) % n;
+                }
+                if radial.selected_index != prev_sel {
+                    for (i, &seg_e) in radial.segment_entities.iter().enumerate() {
+                        if let Ok((mut node, mut bg, mut border, _)) = node_q.get_mut(seg_e) {
+                            let entry = &radial.spec.entries[i];
+                            let is_sel = i == radial.selected_index;
+                            node.border = UiRect::all(Val::Px(if is_sel { 2.5 } else { 1.5 }));
+                            bg.0 = if is_sel {
+                                Color::srgba(
+                                    (entry.color.r * 1.25).min(1.0),
+                                    (entry.color.g * 1.25).min(1.0),
+                                    (entry.color.b * 1.25).min(1.0),
+                                    (entry.color.a + 0.15).min(1.0),
+                                )
+                            } else {
+                                rgba_to_color(entry.color)
+                            };
+                            *border = BorderColor::all(if is_sel {
+                                Color::srgba(1.0, 0.9, 0.4, 1.0)
+                            } else {
+                                Color::srgba(0.85, 0.85, 0.85, 0.45)
+                            });
+                        }
+                    }
+                }
+                if confirm_pressed {
+                    let entry_id = radial.spec.entries[radial.selected_index].id.clone();
+                    bridge.push_radial_select(owner.mod_id.to_string(), token.get(), entry_id);
+                }
             }
         }
     }
@@ -758,5 +805,211 @@ pub fn drive_codemod_hud(
             commands.entity(elem.entity).try_despawn();
             bridge.report_finished_handle(key.0, key.1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fnv_codemod::modifiers::{InstanceGeneration, SessionEpoch, TierKind};
+    use fnv_codemod::phase2b1::{Phase2b1Host, RadialEntry};
+    use fnv_codemod::RetireReason;
+
+    fn test_owner(mod_id: &str) -> OwnerScope {
+        OwnerScope::new(
+            SessionEpoch::FIRST,
+            mod_id,
+            InstanceGeneration(1),
+            TierKind::Gameplay,
+        )
+    }
+
+    fn setup_hud_app() -> App {
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .init_resource::<Assets<Image>>()
+            .init_resource::<Phase2b1Bridge>()
+            .init_resource::<CodemodHudState>()
+            .init_resource::<HudView>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .add_systems(Update, (publish_camera_projection, drive_codemod_hud));
+        app.world_mut().resource_mut::<HudView>().shown = true;
+        app
+    }
+
+    #[test]
+    fn owner_retired_evicts_icon_cache_and_reclaims_bytes() {
+        let mut app = setup_hud_app();
+        {
+            let mut state = app.world_mut().resource_mut::<CodemodHudState>();
+            state.icon_cache.insert(
+                ("mod-a".into(), "assets/a.png".into()),
+                (Handle::default(), 4096),
+            );
+            state.icon_cache.insert(
+                ("mod-b".into(), "assets/b.png".into()),
+                (Handle::default(), 8192),
+            );
+            state.icon_cache_bytes = 4096 + 8192;
+        }
+        let bridge = app.world().resource::<Phase2b1Bridge>().clone();
+        bridge.apply_action(Phase2b1Action::Scope(ScopeEvent::OwnerRetired {
+            owner: test_owner("mod-a"),
+            reason: RetireReason::Reload,
+            targets: Vec::new(),
+            released: Vec::new(),
+        }));
+        app.update();
+
+        let state = app.world().resource::<CodemodHudState>();
+        assert!(!state.icon_cache.contains_key(&("mod-a".into(), "assets/a.png".into())));
+        assert!(state.icon_cache.contains_key(&("mod-b".into(), "assets/b.png".into())));
+        assert_eq!(state.icon_cache_bytes, 8192);
+    }
+
+    #[test]
+    fn radial_menu_ignores_input_while_hidden() {
+        let mut app = setup_hud_app();
+        let owner = test_owner("mod-radial");
+        let token = HandleToken::new(1).unwrap();
+        let bridge = app.world().resource::<Phase2b1Bridge>().clone();
+        bridge.apply_action(Phase2b1Action::Command(Phase2b1Command::DrawRadialMenu {
+            owner: owner.clone(),
+            token,
+            spec: RadialMenuSpec {
+                center_x: 0.5,
+                center_y: 0.5,
+                inner_radius: 0.05,
+                outer_radius: 0.2,
+                entries: vec![
+                    RadialEntry {
+                        id: "one".into(),
+                        label: "One".into(),
+                        icon: None,
+                        color: Rgba::WHITE,
+                    },
+                    RadialEntry {
+                        id: "two".into(),
+                        label: "Two".into(),
+                        icon: None,
+                        color: Rgba::WHITE,
+                    },
+                ],
+                z_order: 1,
+            },
+        }));
+        app.update();
+
+        // Hide HUD and press ArrowRight + Enter: selection must NOT advance and no event emitted.
+        app.world_mut().resource_mut::<HudView>().shown = false;
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::ArrowRight);
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::Enter);
+        app.update();
+
+        let state = app.world().resource::<CodemodHudState>();
+        let elem = state.elements.get(&(owner.clone(), token)).unwrap();
+        let HudElementKind::Radial(ref r) = elem.kind else {
+            panic!("expected radial");
+        };
+        assert_eq!(r.selected_index, 0);
+        assert!(bridge.drain_radial_events().is_empty());
+    }
+
+    #[test]
+    fn publish_camera_projection_handles_singular_transform() {
+        let mut app = setup_hud_app();
+        // Zero-scale GlobalTransform produces a singular matrix (det == 0).
+        app.world_mut().spawn((
+            Camera3d::default(),
+            Camera::default(),
+            crate::fly::FlyCam {
+                yaw: 0.0,
+                pitch: 0.0,
+                speed: 0.0,
+            },
+            GlobalTransform::from(Transform::from_scale(Vec3::ZERO)),
+        ));
+        app.update();
+        let bridge = app.world().resource::<Phase2b1Bridge>();
+        assert!(bridge.world_to_screen([0.0, 100.0, 0.0]).is_none());
+    }
+
+    #[test]
+    fn update_bar_adds_updates_and_removes_label() {
+        let mut app = setup_hud_app();
+        let owner = test_owner("mod-bar");
+        let token = HandleToken::new(7).unwrap();
+        let bridge = app.world().resource::<Phase2b1Bridge>().clone();
+        let base_spec = HudBarSpec {
+            x: 0.1,
+            y: 0.1,
+            w: 0.2,
+            h: 0.04,
+            value: 0.5,
+            fill: Rgba::WHITE,
+            bg: Rgba::TRANSPARENT,
+            border_color: Rgba::WHITE,
+            label: None,
+            z_order: 1,
+            ttl_secs: None,
+        };
+
+        // 1. Spawn without label.
+        bridge.apply_action(Phase2b1Action::Command(Phase2b1Command::DrawBar {
+            owner: owner.clone(),
+            token,
+            spec: base_spec.clone(),
+        }));
+        app.update();
+        {
+            let state = app.world().resource::<CodemodHudState>();
+            let HudElementKind::Bar(ref refs) = state.elements[&(owner.clone(), token)].kind else {
+                panic!("expected bar");
+            };
+            assert!(refs.label_entity.is_none());
+        }
+
+        // 2. Update with label -> spawns label entity.
+        bridge.apply_action(Phase2b1Action::Command(Phase2b1Command::UpdateBar {
+            owner: owner.clone(),
+            token,
+            spec: HudBarSpec {
+                label: Some("SHIELD 50%".into()),
+                ..base_spec.clone()
+            },
+        }));
+        app.update();
+        let label_e = {
+            let state = app.world().resource::<CodemodHudState>();
+            let HudElementKind::Bar(ref refs) = state.elements[&(owner.clone(), token)].kind else {
+                panic!("expected bar");
+            };
+            refs.label_entity.expect("label should be spawned")
+        };
+        assert_eq!(app.world().get::<Text>(label_e).unwrap().0, "SHIELD 50%");
+
+        // 3. Update with None -> despawns label entity and clears ref.
+        bridge.apply_action(Phase2b1Action::Command(Phase2b1Command::UpdateBar {
+            owner: owner.clone(),
+            token,
+            spec: HudBarSpec {
+                label: None,
+                ..base_spec
+            },
+        }));
+        app.update();
+        {
+            let state = app.world().resource::<CodemodHudState>();
+            let HudElementKind::Bar(ref refs) = state.elements[&(owner.clone(), token)].kind else {
+                panic!("expected bar");
+            };
+            assert!(refs.label_entity.is_none());
+        }
+        assert!(app.world().get_entity(label_e).is_err());
     }
 }
