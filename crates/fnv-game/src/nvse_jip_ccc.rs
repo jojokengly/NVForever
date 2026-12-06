@@ -12,15 +12,22 @@ use fnv_sim::FormId;
 use crate::game::Game;
 
 /// Default avatar texture when a companion has no entry in `config/ccc_avatars.ini`
-/// [design].
-const DEFAULT_AVATAR: &str = "jazzisparis\\ccc\\avatars\\default.dds";
+/// [design: `textures/jazzisparis/ccc/avatar_male.dds` in `JIP Companions Command & Control - Assets.bsa`].
+const DEFAULT_AVATAR: &str = "jazzisparis\\ccc\\avatar_male.dds";
+
+/// Root tile path and prefab XML path for the JIP CC&C HUD extension
+/// [documented: `JIP Companions Command & Control.esp` `JIPCCCMain` stage 0].
+const CCC_HUD_ROOT: &str = "HUDMainMenu\\JIPCCCHUDDisplay";
+const CCC_HUD_XML: &str = "data\\menus\\prefabs\\jazzisparis\\cccHUD.xml";
 
 /// Session state for JIP Companions Command & Control (`CCC*`) functions. Not saved.
 #[derive(Debug, Default)]
 pub struct CccState {
     /// Lowercase companion display name -> avatar texture stem (loaded from
-    /// `config/ccc_avatars.ini` by `CCCOnLoad`).
+    /// `config/ccc_avatars.ini` by `CCCOnLoad` or lazily on cold save load).
     pub avatars: HashMap<String, String>,
+    /// Whether `config/ccc_avatars.ini` has been loaded in this session.
+    pub avatars_loaded: bool,
     /// Per-companion follow state recorded by `CCCSetFollowState` (`1` follow, `0` wait).
     pub follow_states: HashMap<FormId, i32>,
 }
@@ -200,7 +207,7 @@ fn actor_display_name(g: &Game<'_>, actor: FormId) -> String {
 fn avatar_path_for(g: &Game<'_>, name: &str) -> String {
     let key = name.trim().to_ascii_lowercase();
     if let Some(stem) = g.other.ccc.avatars.get(&key) {
-        format!("jazzisparis\\ccc\\avatars\\{stem}.dds")
+        format!("jazzisparis\\ccc\\avatar_{stem}.dds")
     } else {
         DEFAULT_AVATAR.to_string()
     }
@@ -285,8 +292,27 @@ fn update_avatar_identity(g: &mut Game<'_>, subject: Option<FormId>, slot: i64) 
 }
 
 fn load_avatars_ini(g: &mut Game<'_>) {
+    g.other.ccc.avatars_loaded = true;
     if let Some(text) = g.mod_files.read_text("config\\ccc_avatars.ini") {
         g.other.ccc.avatars = parse_avatars_ini(&text);
+    }
+}
+
+/// Ensure `HUDMainMenu\JIPCCCHUDDisplay` is injected when a save is cold-loaded
+/// directly into gameplay (`iJIPCCCStartup == 20`, bypassing the Main Menu startup
+/// stage that calls `InjectUIXML`) [design].
+fn ensure_ccc_hud_injected(g: &mut Game<'_>) {
+    if !g.ui_tree.is_loaded(CCC_HUD_ROOT) {
+        if let Some(src) = g.ui_files.as_deref() {
+            g.ui_tree.inject_file(src, "HUDMainMenu", CCC_HUD_XML);
+        }
+    }
+}
+
+fn ensure_ccc_ready(g: &mut Game<'_>) {
+    ensure_ccc_hud_injected(g);
+    if !g.other.ccc.avatars_loaded {
+        load_avatars_ini(g);
     }
 }
 
@@ -310,10 +336,12 @@ pub(crate) fn call(g: &mut Game<'_>, name: &str, subject: Option<FormId>, args: 
     let zero = XVal::Num(0.0);
     let v = match name {
         "ccconload" => {
+            ensure_ccc_hud_injected(g);
             load_avatars_ini(g);
             zero
         }
         "cccsetfloat" => {
+            ensure_ccc_ready(g);
             if let (Some(idx), Some(val)) = (num(args, 0), num(args, 1)) {
                 if let Some(path) = float_trait_path(g, idx as i64) {
                     g.ui_tree.set_float(&path, val);
@@ -322,6 +350,7 @@ pub(crate) fn call(g: &mut Game<'_>, name: &str, subject: Option<FormId>, args: 
             zero
         }
         "cccsetstring" => {
+            ensure_ccc_ready(g);
             if let (Some(idx), Some(s)) = (num(args, 0), text(args, 1)) {
                 if let Some(path) = string_trait_path(idx as i64) {
                     g.ui_tree.set_string(&path, s);
@@ -330,6 +359,7 @@ pub(crate) fn call(g: &mut Game<'_>, name: &str, subject: Option<FormId>, args: 
             zero
         }
         "cccsettrait" => {
+            ensure_ccc_ready(g);
             if let Some(idx) = num(args, 0).map(|x| x as i64) {
                 let slot = num(args, 1).unwrap_or(0.0) as i64;
                 match idx {

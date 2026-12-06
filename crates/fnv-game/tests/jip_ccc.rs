@@ -265,7 +265,7 @@ fn ccc_hud_bridge_drives_avatar_bar_commands_settings_and_crosshair_tiles() {
     assert_eq!(g.ui_tree.get_string("HUDMainMenu\\JIPCCCHUDDisplay\\AvatarsBar\\AvatarBox0\\CompName\\string").as_deref(), Some("Boone"));
     assert_eq!(
         g.ui_tree.get_string("HUDMainMenu\\JIPCCCHUDDisplay\\AvatarsBar\\AvatarBox0\\CompAvatar\\filename").as_deref(),
-        Some("jazzisparis\\ccc\\avatars\\boone.dds")
+        Some("jazzisparis\\ccc\\avatar_boone.dds")
     );
     assert_eq!(g.ui_tree.get_float("HUDMainMenu\\JIPCCCHUDDisplay\\AvatarsBar\\AvatarBox0\\_HealthFill"), Some(64.0));
     assert_eq!(g.ui_tree.get_float("HUDMainMenu\\JIPCCCHUDDisplay\\AvatarsBar\\AvatarBox0\\_Action"), Some(2.0));
@@ -281,4 +281,65 @@ fn ccc_hud_bridge_drives_avatar_bar_commands_settings_and_crosshair_tiles() {
     assert_eq!(g.ui_tree.get_float("HUDMainMenu\\JIPCCCHUDDisplay\\SettingsMenu\\SettingsStats\\HeadLimb\\_Value"), Some(95.0));
     assert_eq!(g.ui_tree.get_string("HUDMainMenu\\JIPCCCHUDDisplay\\SettingsMenu\\SettingsStats\\CompLevel\\string").as_deref(), Some("12"));
     assert_eq!(g.ui_tree.get_float("HUDMainMenu\\SneakMeter\\y"), Some(150.0));
+}
+
+#[test]
+fn ccc_cold_load_reinjects_hud_prefab_and_resolves_avatar_textures() {
+    const BASE_HUD_XML: &str = r#"<menu name="HUDMainMenu">
+  <rect name="SneakMeter"><y>100</y></rect>
+</menu>"#;
+    const CCC_PREFAB_XML: &str = r#"<rect name="JIPCCCHUDDisplay">
+  <rect name="AvatarsBar">
+    <_TotalAvatars>0</_TotalAvatars>
+    <visible>0</visible>
+    <rect name="AvatarBox0">
+      <_HealthFill>0</_HealthFill>
+      <_Distance>0</_Distance>
+      <_Action>0</_Action>
+      <image name="CompAvatar"><filename></filename></image>
+      <text name="CompName"><string></string></text>
+    </rect>
+    <rect name="AvatarBox1">
+      <_HealthFill>0</_HealthFill>
+      <_Distance>0</_Distance>
+      <_Action>0</_Action>
+      <image name="CompAvatar"><filename></filename></image>
+      <text name="CompName"><string></string></text>
+    </rect>
+  </rect>
+</rect>"#;
+
+    let f = fixture();
+    let world = World::new(&f.forms, &f.refs, SimConfig::default());
+    let mut g = Game::new(&f.data, world, GameConfig::default());
+    g.player_entered(Some(FormId(CELL)));
+    let src = MemSource::default()
+        .with("menus\\main\\hud_main_menu.xml", BASE_HUD_XML)
+        .with("menus\\prefabs\\jazzisparis\\cccHUD.xml", CCC_PREFAB_XML);
+    g.ui_tree.load_menu(&src, "menus\\main\\hud_main_menu.xml").unwrap();
+    g.ui_tree.update();
+    g.ui_files = Some(Box::new(src));
+    assert!(g.mod_files.write_bytes("config\\ccc_avatars.ini", b"Boone=boone\nED-E=eyebot\n"));
+
+    // Before any CCC* call (vanilla or cold-load start), prefab is not injected.
+    assert!(!g.ui_tree.is_loaded("HUDMainMenu\\JIPCCCHUDDisplay"));
+
+    // Simulate cold --load where JIPCCCMain's GetGameLoaded branch calls CCCSetFloat /
+    // CCCSetTrait without first calling InjectUIXML or CCCOnLoad.
+    query(&mut g, "CCCSetFloat 3 1\nCCCSetFloat 9 1\nCompRef.CCCSetTrait 40 0\nRespawnNpcRef.CCCSetTrait 40 1");
+    assert!(g.ui_tree.is_loaded("HUDMainMenu\\JIPCCCHUDDisplay"));
+    assert_eq!(g.ui_tree.get_float("HUDMainMenu\\JIPCCCHUDDisplay\\AvatarsBar\\visible"), Some(1.0));
+    assert_eq!(
+        g.ui_tree.get_string("HUDMainMenu\\JIPCCCHUDDisplay\\AvatarsBar\\AvatarBox0\\CompAvatar\\filename").as_deref(),
+        Some("jazzisparis\\ccc\\avatar_boone.dds")
+    );
+    // Unlisted companion falls back to avatar_male.dds.
+    assert_eq!(
+        g.ui_tree.get_string("HUDMainMenu\\JIPCCCHUDDisplay\\AvatarsBar\\AvatarBox1\\CompAvatar\\filename").as_deref(),
+        Some("jazzisparis\\ccc\\avatar_male.dds")
+    );
+
+    // Calling CCCOnLoad when already loaded is a clean idempotent refresh.
+    query(&mut g, "CCCOnLoad");
+    assert!(g.ui_tree.is_loaded("HUDMainMenu\\JIPCCCHUDDisplay"));
 }
