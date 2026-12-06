@@ -282,7 +282,7 @@ impl ScriptHost {
                                 {
                                     continue;
                                 }
-                                if cb == "onEventV03" && !is_v03 {
+                                if (cb == "onEventV03" || cb == "onInteropCall") && !is_v03 {
                                     continue;
                                 }
                                 if let Ok(val) = ns.get::<_, JsValue>(cb) {

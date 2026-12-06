@@ -518,3 +518,234 @@ nvforever.storage.set("ok", "js-strict");
     assert_eq!(snap["luau-gated"].storage.get("ok").map(Vec::as_slice), Some(b"gated".as_slice()));
     assert_eq!(snap["js-strict"].storage.get("ok").map(Vec::as_slice), Some(b"js-strict".as_slice()));
 }
+
+#[test]
+fn r1_low_fuel_caller_rejected_without_retiring_target() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rust_toml = manifest_toml(
+        "rust-core",
+        "1.0.0",
+        "0.3",
+        "wasm",
+        "p4_fixture.wasm",
+        r#""interop.export", "interop.call", "events", "save""#,
+        "",
+    );
+    let caller_code = br#"
+function on_init()
+    storage.set("calls", "0")
+end
+function on_config_changed(key)
+    if key == "starve" then
+        local r, e = mod_interop.call_mod("rust-core", "rust_transform", "low")
+        assert(r == nil and e ~= nil and e.code == "failed",
+            "expected failed on low fuel, got " .. tostring(r) .. " err=" .. tostring(e and e.code))
+        storage.set("starve_result", e.message)
+    elseif key == "healthy" then
+        local r, e = mod_interop.call_mod("rust-core", "rust_transform", "ok")
+        assert(r == "rust(caller-fuel):ok", "target should still be alive: " .. tostring(e and e.message))
+        storage.set("healthy_result", r)
+    end
+end
+"#;
+    let caller_toml = manifest_toml(
+        "caller-fuel",
+        "1.0.0",
+        "0.3",
+        "luau",
+        "main.luau",
+        r#""interop.call", "save""#,
+        "[dependencies]\nrust-core = \"^1.0\"\n",
+    );
+
+    let mut discovery = Discovery::default();
+    let mut settings = Settings::default();
+    discovery.packages.insert(
+        "rust-core".into(),
+        write_pkg(tmp.path(), "rust-core", &rust_toml, &[("p4_fixture.wasm", P4_RUST_WASM)]),
+    );
+    discovery.packages.insert(
+        "caller-fuel".into(),
+        write_pkg(tmp.path(), "caller-fuel", &caller_toml, &[("main.luau", caller_code)]),
+    );
+    settings.mods.insert("rust-core".into(), true);
+    settings.mods.insert("caller-fuel".into(), true);
+
+    let plan = resolve(&discovery, &settings, &DiscoveryOptions::default(), &[], &[]);
+    let mut host = Host::new(None, 23, Duration::ZERO).unwrap();
+    let failed = host.load_plan(&discovery, &plan, None);
+    assert!(failed.is_empty(), "load failures: {failed:?}");
+
+    // Cap caller's remaining frame fuel strictly below MIN_INTEROP_CALL_FUEL (250_000).
+    let caller_idx = host.mods.iter().position(|m| m.id == "caller-fuel").unwrap();
+    host.mods[caller_idx].frame_fuel = crate::phase3d::MIN_INTEROP_CALL_FUEL - 50_000;
+    host.config_changed("caller-fuel", "starve").unwrap();
+
+    // Target must remain alive and callable once caller has normal fuel again.
+    assert!(host.gameplay_active("rust-core"));
+    host.mods[caller_idx].frame_fuel = FRAME_FUEL;
+    host.config_changed("caller-fuel", "healthy").unwrap();
+
+    let snap = host.snapshot();
+    assert!(
+        String::from_utf8_lossy(snap["caller-fuel"].storage.get("starve_result").unwrap())
+            .contains("insufficient caller fuel")
+    );
+    assert_eq!(
+        snap["caller-fuel"].storage.get("healthy_result").map(Vec::as_slice),
+        Some(b"rust(caller-fuel):ok".as_slice())
+    );
+}
+
+#[test]
+fn r1_unsubscribe_v03_suppresses_interop_topic_and_restore_preserves_registry() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pub_code = br#"
+function on_init()
+    mod_interop.export_function("ping", "ping")
+end
+function on_interop_call(caller, fn_name, payload)
+    return "pong:" .. payload
+end
+function on_config_changed(key)
+    mod_interop.publish_topic("t.ev", key)
+end
+"#;
+    let sub_code = br#"
+local count = 0
+function on_init()
+    events_v03.subscribe("interop-topic")
+    mod_interop.subscribe_topic("pub-mod", "t.ev")
+    storage.set("received", "")
+end
+function on_event_v03(ev)
+    if ev.kind == "interop-topic" then
+        count = count + 1
+        storage.set("received", ev.payload .. ":" .. tostring(count))
+    end
+end
+function on_config_changed(key)
+    if key == "unsub_v03" then
+        events_v03.unsubscribe("interop-topic")
+    elseif key == "call_ping" then
+        local r, e = mod_interop.call_mod("pub-mod", "ping", "after-restore")
+        assert(r == "pong:after-restore", "call after restore failed: " .. tostring(e and e.message))
+        storage.set("post_restore_rpc", r)
+    end
+end
+"#;
+    let pub_toml = manifest_toml(
+        "pub-mod",
+        "1.0.0",
+        "0.3",
+        "luau",
+        "main.luau",
+        r#""interop.export", "events", "save""#,
+        "",
+    );
+    let sub_toml = manifest_toml(
+        "sub-mod",
+        "1.0.0",
+        "0.3",
+        "luau",
+        "main.luau",
+        r#""interop.call", "events", "save""#,
+        "[dependencies]\npub-mod = \"^1.0\"\n",
+    );
+
+    let mut discovery = Discovery::default();
+    let mut settings = Settings::default();
+    discovery.packages.insert(
+        "pub-mod".into(),
+        write_pkg(tmp.path(), "pub-mod", &pub_toml, &[("main.luau", pub_code)]),
+    );
+    discovery.packages.insert(
+        "sub-mod".into(),
+        write_pkg(tmp.path(), "sub-mod", &sub_toml, &[("main.luau", sub_code)]),
+    );
+    settings.mods.insert("pub-mod".into(), true);
+    settings.mods.insert("sub-mod".into(), true);
+
+    let plan = resolve(&discovery, &settings, &DiscoveryOptions::default(), &[], &[]);
+    let mut host = Host::new(None, 29, Duration::ZERO).unwrap();
+    let failed = host.load_plan(&discovery, &plan, None);
+    assert!(failed.is_empty(), "load failures: {failed:?}");
+
+    // 1. First topic delivered when subscribed via both mod_interop & events_v03.
+    host.config_changed("pub-mod", "msg1").unwrap();
+    host.drain_interop_topic_events(None);
+    assert_eq!(
+        host.snapshot()["sub-mod"].storage.get("received").map(Vec::as_slice),
+        Some(b"msg1:1".as_slice())
+    );
+
+    // 2. Queue a stale topic, then run Host::restore() (RetireReason::Restore):
+    //    stale pending_topics must be purged, while live exports & subscriptions stay intact!
+    host.config_changed("pub-mod", "stale-pre-restore").unwrap();
+    host.with_scope(|s| assert_eq!(s.interop().pending_topic_len(), 1));
+    let saved = host.snapshot();
+    host.restore(saved).unwrap();
+    host.with_scope(|s| {
+        assert_eq!(s.interop().pending_topic_len(), 0, "stale queued topics must be purged on restore");
+        assert!(s.interop().has_export("pub-mod", "ping"), "live exports must survive restore");
+        assert!(
+            s.interop().is_subscribed("sub-mod", "pub-mod", "t.ev"),
+            "live subscriptions must survive restore"
+        );
+    });
+    host.drain_interop_topic_events(None);
+    assert_eq!(
+        host.snapshot()["sub-mod"].storage.get("received").map(Vec::as_slice),
+        Some(b"msg1:1".as_slice())
+    );
+
+    // Post-restore RPC and pub-sub still work!
+    host.config_changed("sub-mod", "call_ping").unwrap();
+    assert_eq!(
+        host.snapshot()["sub-mod"].storage.get("post_restore_rpc").map(Vec::as_slice),
+        Some(b"pong:after-restore".as_slice())
+    );
+
+    // 3. Unsubscribing events_v03("interop-topic") suppresses subsequent delivery.
+    host.config_changed("sub-mod", "unsub_v03").unwrap();
+    host.config_changed("pub-mod", "msg2-suppressed").unwrap();
+    host.drain_interop_topic_events(None);
+    assert_eq!(
+        host.snapshot()["sub-mod"].storage.get("received").map(Vec::as_slice),
+        Some(b"msg1:1".as_slice()),
+        "unsubscribe_v03(interop-topic) must suppress interop-topic delivery"
+    );
+}
+
+#[test]
+fn r1_js_esm_v02_does_not_hoist_on_interop_call_onto_global_this() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mjs_v02 = br#"
+export function onInteropCall() {
+  return "should-not-hoist";
+}
+export function onInit() {
+  if (typeof globalThis.onInteropCall !== "undefined") {
+    throw new Error("onInteropCall leaked onto globalThis in api 0.2 .mjs");
+  }
+  nvforever.storage.set("ok", "mjs-v02-clean");
+}
+"#;
+    let toml = manifest_toml("mjs-v02", "1.0.0", "0.2", "js", "main.mjs", r#""save""#, "");
+    let mut discovery = Discovery::default();
+    let mut settings = Settings::default();
+    discovery.packages.insert(
+        "mjs-v02".into(),
+        write_pkg(tmp.path(), "mjs-v02", &toml, &[("main.mjs", mjs_v02)]),
+    );
+    settings.mods.insert("mjs-v02".into(), true);
+
+    let plan = resolve(&discovery, &settings, &DiscoveryOptions::default(), &[], &[]);
+    let mut host = Host::new(None, 31, Duration::ZERO).unwrap();
+    let failed = host.load_plan(&discovery, &plan, None);
+    assert!(failed.is_empty(), "mjs v02 load failures: {failed:?}");
+    assert_eq!(
+        host.snapshot()["mjs-v02"].storage.get("ok").map(Vec::as_slice),
+        Some(b"mjs-v02-clean".as_slice())
+    );
+}

@@ -1282,7 +1282,11 @@ impl ScopeState {
         }
         self.rate_limiter.remove_mod(&owner.mod_id);
         if owner.tier == TierKind::Gameplay {
-            self.interop.retire_mod(&owner.mod_id);
+            if reason == RetireReason::Restore {
+                self.interop.clear_pending_topics_for_mod(&owner.mod_id);
+            } else {
+                self.interop.retire_mod(&owner.mod_id);
+            }
         }
         true
     }

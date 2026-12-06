@@ -17,6 +17,9 @@ pub const MAX_EXPORTS_PER_MOD: usize = 32;
 pub const MAX_SUBSCRIPTIONS_PER_MOD: usize = 64;
 /// Maximum nested acyclic cross-mod `call-mod` depth.
 pub const MAX_INTEROP_CALL_DEPTH: usize = 8;
+/// Minimum remaining caller fuel required before initiating a cross-mod `call-mod`,
+/// preventing a nearly-exhausted caller from starving and permanently retiring an innocent callee.
+pub const MIN_INTEROP_CALL_FUEL: u64 = 250_000;
 /// Per-mod `publish-topic` message rate limit (messages per second).
 pub const MAX_TOPIC_MSGS_PER_SEC: u32 = 64;
 /// Per-mod `publish-topic` bandwidth rate limit (bytes per second).
@@ -433,6 +436,14 @@ impl InteropRegistry {
                 }
             }
         }
+    }
+
+    /// Purge only queued pending topic deliveries involving `mod_id` (used on
+    /// `RetireReason::Restore` so live `on-init` exports & subscriptions survive
+    /// save-session restores while stale queued topics from the previous session are dropped).
+    pub fn clear_pending_topics_for_mod(&mut self, mod_id: &str) {
+        self.pending_topics
+            .retain(|d| d.subscriber_mod_id != mod_id && d.publisher_mod_id != mod_id);
     }
 
     /// Remove all exports, subscriptions, queued deliveries, and rate-limiter state

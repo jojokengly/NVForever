@@ -701,6 +701,7 @@ type EventKindV03 =
     | "peer-joined"
     | "peer-left"
     | "portal-traversed"
+    | "interop-topic"
 
 type PeerInfo = {
     peer_id: number,

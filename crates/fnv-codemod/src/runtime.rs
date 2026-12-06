@@ -1496,7 +1496,7 @@ impl Host {
                     continue;
                 }
             }
-            if !is_interop_topic && (data.extensions.events_v03_mask & kind_bit) == 0 {
+            if (data.extensions.events_v03_mask & kind_bit) == 0 {
                 continue;
             }
             let _ = self.run_gameplay(
@@ -2009,6 +2009,15 @@ impl Host {
                 Err(gameplay::error(
                     ErrorCode::NotFound,
                     format!("target mod {target_mod_id:?} does not export on-interop-call"),
+                )),
+                0,
+            );
+        }
+        if !tier_ref.store.data().permissions.contains("interop.export") {
+            return (
+                Err(gameplay::error(
+                    ErrorCode::Denied,
+                    format!("target mod {target_mod_id:?} lacks interop.export permission"),
                 )),
                 0,
             );

@@ -782,7 +782,8 @@ declare namespace NVForever {
     | "replicated-entity-updated"
     | "peer-joined"
     | "peer-left"
-    | "portal-traversed";
+    | "portal-traversed"
+    | "interop-topic";
 
   export interface PeerInfo {
     peerId: number;
