@@ -186,3 +186,37 @@ fn actual_failure_context_bounds_unicode_strings_and_filters_without_reading_arr
     assert!(!context.contains("OMITTED-FILTER-SENTINEL"));
     assert_retained(&mut game, func, filters);
 }
+
+#[test]
+fn on_menu_close_exposes_closing_menu_id_to_get_active_menu_mode() {
+    let f = fixture();
+    let mut game = game(&f);
+    let handler = game.run_query(
+        "Begin Function { }\nSetFunctionValue (Begin Function { int menu }\nSetUIFloat \"HUDMainMenu/Probe/_calls\" (GetActiveMenuMode)\nEnd)\nEnd\n",
+        Default::default(),
+    ).unwrap();
+    assert_eq!(
+        game.event_call(
+            EventCall::JipSet {
+                event: "menuclose".into(),
+                func: handler,
+                add: true,
+                filters: vec![XVal::Num(1009.0)],
+            },
+            "OwnedHandlers.esm",
+        )
+        .unwrap(),
+        XVal::Num(1.0),
+    );
+    game.open_menu(1009);
+    assert_eq!(
+        game.run_query("Begin Function { }\nSetFunctionValue (GetActiveMenuMode)\nEnd\n", Default::default()).unwrap(),
+        XVal::Num(1009.0),
+    );
+    game.close_menu();
+    assert_eq!(game.ui_tree.get_float("HUDMainMenu/Probe/_calls"), Some(1009.0));
+    assert_eq!(
+        game.run_query("Begin Function { }\nSetFunctionValue (GetActiveMenuMode)\nEnd\n", Default::default()).unwrap(),
+        XVal::Num(0.0),
+    );
+}
