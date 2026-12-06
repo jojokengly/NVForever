@@ -1960,7 +1960,18 @@ impl ScopeState {
         if removed.is_empty() {
             return false;
         }
-        let targets = removed.iter().map(|(target, _)| target.clone()).collect();
+        let targets: Vec<ScopeTarget> = removed.iter().map(|(target, _)| target.clone()).collect();
+        if targets
+            .iter()
+            .any(|t| t.starts_with(crate::phase3h::REVERB_LAYER_TARGET_PREFIX))
+        {
+            if let Some(transaction) = self.open.get_mut(owner) {
+                transaction.staged_reverb_sets.remove(name.as_str());
+                transaction
+                    .staged_reverb_clears
+                    .insert(name.as_str().to_owned());
+            }
+        }
         let undo = removed
             .into_iter()
             .map(|(target, entry)| Undo::LayerRestore(target, name.clone(), entry))

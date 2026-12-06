@@ -2610,6 +2610,7 @@ impl world_sim::Host for Data {
         let validated = phase3h::validate_sim_agent_spec(&domain).map_err(invalid_arg)?;
         let owner = self.scope.owner.clone();
         let mut state = self.scope.state();
+        state.drain_finished_phase2a_handles();
         if state.has_sim_agent_key(&owner, &validated.agent_key) {
             return Err(failed(format!(
                 "duplicate sim-agent key {:?}",
@@ -2689,6 +2690,7 @@ impl world_sim::Host for Data {
         };
         let owner = self.scope.owner.clone();
         let mut state = self.scope.state();
+        state.drain_finished_phase2a_handles();
         state
             .handles()
             .get(&owner, token, owned_handles::HandleKind::SimAgent)
@@ -2746,6 +2748,7 @@ impl world_sim::Host for Data {
         let token = sim_agent_token(handle)?;
         let owner = self.scope.owner.clone();
         let mut state = self.scope.state();
+        state.drain_finished_phase2a_handles();
         state
             .release_handle(&owner, token, owned_handles::HandleKind::SimAgent)
             .map_err(|e| scope_error(ScopeError::Handle(e)))?;

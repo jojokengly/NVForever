@@ -193,9 +193,9 @@ impl Phase3hBridge {
         let mut global_ticks = 0usize;
 
         for agent in inner.agents.values_mut() {
-            // 1. Advance deterministically along route even when virtual-offscreen.
+            // 1. Advance deterministically along route even when virtual-offscreen (f64 prevents f32 overflow -> NaN).
             if dt > 0.0 && agent.spec.speed > 0.0 && !agent.spec.route.is_empty() {
-                let mut remaining = agent.spec.speed * dt;
+                let mut remaining = f64::from(agent.spec.speed) * f64::from(dt);
                 let route_len = agent.spec.route.len();
                 let max_iters = route_len.saturating_add(1);
                 for _ in 0..max_iters {
@@ -204,13 +204,17 @@ impl Phase3hBridge {
                     }
                     let idx = (agent.waypoint_index as usize) % route_len;
                     let target = agent.spec.route[idx];
-                    let dx = target[0] - agent.pos[0];
-                    let dy = target[1] - agent.pos[1];
-                    let dz = target[2] - agent.pos[2];
-                    let dist = (dx * dx + dy * dy + dz * dz).sqrt();
-                    if dx * dx + dy * dy > 1e-6 {
-                        agent.yaw = dx.atan2(dy);
+                    let dx = f64::from(target[0]) - f64::from(agent.pos[0]);
+                    let dy = f64::from(target[1]) - f64::from(agent.pos[1]);
+                    let dz = f64::from(target[2]) - f64::from(agent.pos[2]);
+                    let horiz = dx.hypot(dy);
+                    if horiz > 1e-6 {
+                        let y = dx.atan2(dy) as f32;
+                        if y.is_finite() {
+                            agent.yaw = y;
+                        }
                     }
+                    let dist = horiz.hypot(dz);
                     if dist <= remaining {
                         agent.pos = target;
                         remaining -= dist;
@@ -218,11 +222,14 @@ impl Phase3hBridge {
                         if route_len == 1 {
                             break;
                         }
-                    } else if dist > 1e-6 {
+                    } else if dist > 1e-6 && dist.is_finite() {
                         let t = remaining / dist;
-                        agent.pos[0] += dx * t;
-                        agent.pos[1] += dy * t;
-                        agent.pos[2] += dz * t;
+                        let nx = (f64::from(agent.pos[0]) + dx * t) as f32;
+                        let ny = (f64::from(agent.pos[1]) + dy * t) as f32;
+                        let nz = (f64::from(agent.pos[2]) + dz * t) as f32;
+                        if nx.is_finite() && ny.is_finite() && nz.is_finite() {
+                            agent.pos = [nx, ny, nz];
+                        }
                         break;
                     } else {
                         break;
@@ -233,11 +240,11 @@ impl Phase3hBridge {
             // 2. Streaming hysteresis: stream-in <= stream_in_radius, stream-out >= stream_out_radius.
             let same_world = !player_in_interior
                 && (agent.spec.world_id == 0 || agent.spec.world_id == player_world_id);
-            let dist_to_player = dist3(agent.pos, player_pos);
+            let dist_to_player = dist3_f64(agent.pos, player_pos);
 
             match agent.state {
                 SimAgentState::VirtualOffscreen => {
-                    if same_world && dist_to_player <= agent.spec.stream_in_radius {
+                    if same_world && dist_to_player <= f64::from(agent.spec.stream_in_radius) {
                         agent.state = SimAgentState::MaterializedOnline;
                         ops.push(Phase3hEngineOp::MaterializeAgent {
                             owner: agent.owner.clone(),
@@ -250,7 +257,7 @@ impl Phase3hBridge {
                     }
                 }
                 SimAgentState::MaterializedOnline => {
-                    if !same_world || dist_to_player >= agent.spec.stream_out_radius {
+                    if !same_world || dist_to_player >= f64::from(agent.spec.stream_out_radius) {
                         agent.state = SimAgentState::VirtualOffscreen;
                         agent.materialized_ref = None;
                         ops.push(Phase3hEngineOp::DematerializeAgent {
@@ -318,7 +325,7 @@ impl Phase3hBridge {
         for ((owner, layer), spec) in &inner.reverb_zones {
             let space_matches = match spec.cell_id {
                 Some(target_cell) => cell_id == Some(target_cell),
-                None => spec.world_id == 0 || spec.world_id == world_id,
+                None => cell_id.is_none() && (spec.world_id == 0 || spec.world_id == world_id),
             };
             if !space_matches {
                 continue;
@@ -369,34 +376,43 @@ impl Phase3hBridge {
 /// Compute `blend_factor` in `0.0..=1.0` for `listener_pos` against `spec`, or
 /// `None` if completely outside the zone + its `fade_distance`.
 pub fn evaluate_zone_blend(spec: &ReverbZoneSpec, listener_pos: [f32; 3]) -> Option<f32> {
-    let outside_dist = match spec.shape {
+    let outside_dist: f64 = match spec.shape {
         ReverbZoneShape::Box => {
-            let dx = ((listener_pos[0] - spec.center[0]).abs() - spec.half_extents[0]).max(0.0);
-            let dy = ((listener_pos[1] - spec.center[1]).abs() - spec.half_extents[1]).max(0.0);
-            let dz = ((listener_pos[2] - spec.center[2]).abs() - spec.half_extents[2]).max(0.0);
-            (dx * dx + dy * dy + dz * dz).sqrt()
+            let dx = ((f64::from(listener_pos[0]) - f64::from(spec.center[0])).abs()
+                - f64::from(spec.half_extents[0]))
+            .max(0.0);
+            let dy = ((f64::from(listener_pos[1]) - f64::from(spec.center[1])).abs()
+                - f64::from(spec.half_extents[1]))
+            .max(0.0);
+            let dz = ((f64::from(listener_pos[2]) - f64::from(spec.center[2])).abs()
+                - f64::from(spec.half_extents[2]))
+            .max(0.0);
+            dx.hypot(dy).hypot(dz)
         }
         ReverbZoneShape::Sphere => {
-            let radius = spec.half_extents[0]
-                .max(spec.half_extents[1])
-                .max(spec.half_extents[2]);
-            (dist3(listener_pos, spec.center) - radius).max(0.0)
+            let radius = f64::from(
+                spec.half_extents[0]
+                    .max(spec.half_extents[1])
+                    .max(spec.half_extents[2]),
+            );
+            (dist3_f64(listener_pos, spec.center) - radius).max(0.0)
         }
     };
+    let fade = f64::from(spec.fade_distance);
     if outside_dist <= 0.0 {
         Some(1.0)
-    } else if spec.fade_distance > 0.0 && outside_dist < spec.fade_distance {
-        Some((1.0 - outside_dist / spec.fade_distance).clamp(0.0, 1.0))
+    } else if fade > 0.0 && outside_dist < fade {
+        Some((1.0 - outside_dist / fade).clamp(0.0, 1.0) as f32)
     } else {
         None
     }
 }
 
-fn dist3(a: [f32; 3], b: [f32; 3]) -> f32 {
-    let dx = a[0] - b[0];
-    let dy = a[1] - b[1];
-    let dz = a[2] - b[2];
-    (dx * dx + dy * dy + dz * dz).sqrt()
+fn dist3_f64(a: [f32; 3], b: [f32; 3]) -> f64 {
+    let dx = f64::from(a[0]) - f64::from(b[0]);
+    let dy = f64::from(a[1]) - f64::from(b[1]);
+    let dz = f64::from(a[2]) - f64::from(b[2]);
+    dx.hypot(dy).hypot(dz)
 }
 
 impl Phase3hHost for Phase3hBridge {
@@ -480,13 +496,22 @@ impl Phase3hHost for Phase3hBridge {
                         inner
                             .reverb_zones
                             .remove(&(owner.clone(), layer.as_str().to_owned()));
-                        if inner.reverb_zones.is_empty() {
+                        if inner.reverb_zones.is_empty()
+                            || inner.active_reverb.as_ref().is_some_and(|a| {
+                                a.mod_id.as_str() == &*owner.mod_id && a.layer == layer.as_str()
+                            })
+                        {
                             inner.active_reverb = None;
                         }
                     }
                     Phase3hCommand::ClearAllReverbZones => {
                         inner.reverb_zones.retain(|(o, _), _| o != owner);
-                        if inner.reverb_zones.is_empty() {
+                        if inner.reverb_zones.is_empty()
+                            || inner
+                                .active_reverb
+                                .as_ref()
+                                .is_some_and(|a| a.mod_id.as_str() == &*owner.mod_id)
+                        {
                             inner.active_reverb = None;
                         }
                     }
@@ -519,7 +544,11 @@ impl Phase3hHost for Phase3hBridge {
                             inner
                                 .reverb_zones
                                 .remove(&(owner.clone(), name.as_str().to_owned()));
-                            if inner.reverb_zones.is_empty() {
+                            if inner.reverb_zones.is_empty()
+                                || inner.active_reverb.as_ref().is_some_and(|a| {
+                                    a.mod_id.as_str() == &*owner.mod_id && a.layer == name.as_str()
+                                })
+                            {
                                 inner.active_reverb = None;
                             }
                         }
@@ -535,7 +564,12 @@ impl Phase3hHost for Phase3hBridge {
                             inner.agents.remove(&(owner.clone(), tok));
                         }
                         inner.reverb_zones.retain(|(o, _), _| o != owner);
-                        if inner.reverb_zones.is_empty() {
+                        if inner.reverb_zones.is_empty()
+                            || inner
+                                .active_reverb
+                                .as_ref()
+                                .is_some_and(|a| a.mod_id.as_str() == &*owner.mod_id)
+                        {
                             inner.active_reverb = None;
                         }
                         inner
@@ -803,5 +837,185 @@ mod tests {
         assert_eq!(room.preset.map(|p| p.name), Some("Mountains"));
         assert_eq!(sfx.room_reverb.map(|p| p.name), Some("Mountains"));
         assert!((sfx.room_reverb_wet_scale - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn exterior_reverb_zones_never_leak_into_interior_cells() {
+        let bridge = Phase3hBridge::new();
+        let o = owner("ext-mod");
+        bridge.apply_actions(&[
+            Phase3hAction::Command {
+                owner: o.clone(),
+                command: Phase3hCommand::SetReverbZone {
+                    layer: LayerName::new("wild_ext").unwrap(),
+                    spec: ReverbZoneSpec {
+                        world_id: 0,
+                        cell_id: None,
+                        center: [0.0, 0.0, 0.0],
+                        half_extents: [500.0, 500.0, 500.0],
+                        shape: ReverbZoneShape::Box,
+                        preset: ReverbPreset::Canyon,
+                        wet_scale: 1.0,
+                        occlusion_boost: 0.2,
+                        priority: 5,
+                        fade_distance: 64.0,
+                    },
+                },
+            },
+            Phase3hAction::Command {
+                owner: o,
+                command: Phase3hCommand::SetReverbZone {
+                    layer: LayerName::new("mojave_ext").unwrap(),
+                    spec: ReverbZoneSpec {
+                        world_id: 0x000DA726,
+                        cell_id: None,
+                        center: [0.0, 0.0, 0.0],
+                        half_extents: [500.0, 500.0, 500.0],
+                        shape: ReverbZoneShape::Box,
+                        preset: ReverbPreset::Mountains,
+                        wet_scale: 1.0,
+                        occlusion_boost: 0.2,
+                        priority: 10,
+                        fade_distance: 64.0,
+                    },
+                },
+            },
+        ]);
+        // Exterior matches.
+        assert_eq!(
+            bridge
+                .evaluate_reverb(0x000DA726, None, [0.0, 0.0, 0.0])
+                .map(|r| r.preset),
+            Some(ReverbPreset::Mountains)
+        );
+        // Interior cell (even with Location.world still holding 0x000DA726) MUST NOT match exterior zones!
+        assert!(bridge
+            .evaluate_reverb(0x000DA726, Some(0x0010_0001), [0.0, 0.0, 0.0])
+            .is_none());
+    }
+
+    #[test]
+    fn clearing_or_retiring_winning_zone_clears_stale_active_reverb_with_second_mod_present() {
+        let bridge = Phase3hBridge::new();
+        let o_a = owner("mod-a");
+        let o_b = owner("mod-b");
+        bridge.apply_actions(&[
+            Phase3hAction::Command {
+                owner: o_a.clone(),
+                command: Phase3hCommand::SetReverbZone {
+                    layer: LayerName::new("winner").unwrap(),
+                    spec: ReverbZoneSpec {
+                        world_id: 0,
+                        cell_id: None,
+                        center: [0.0, 0.0, 0.0],
+                        half_extents: [200.0, 200.0, 200.0],
+                        shape: ReverbZoneShape::Box,
+                        preset: ReverbPreset::MetalVault,
+                        wet_scale: 1.5,
+                        occlusion_boost: 0.5,
+                        priority: 20,
+                        fade_distance: 32.0,
+                    },
+                },
+            },
+            Phase3hAction::Command {
+                owner: o_b.clone(),
+                command: Phase3hCommand::SetReverbZone {
+                    layer: LayerName::new("fallback").unwrap(),
+                    spec: ReverbZoneSpec {
+                        world_id: 0,
+                        cell_id: None,
+                        center: [0.0, 0.0, 0.0],
+                        half_extents: [200.0, 200.0, 200.0],
+                        shape: ReverbZoneShape::Box,
+                        preset: ReverbPreset::Cave,
+                        wet_scale: 1.0,
+                        occlusion_boost: 0.1,
+                        priority: 10,
+                        fade_distance: 32.0,
+                    },
+                },
+            },
+        ]);
+        assert_eq!(
+            bridge
+                .evaluate_reverb(0x000DA726, None, [0.0, 0.0, 0.0])
+                .unwrap()
+                .mod_id,
+            "mod-a"
+        );
+        // Clear mod-a's winning zone while mod-b still has a zone -> active_reverb must immediately clear (never stale!).
+        bridge.apply_actions(&[Phase3hAction::Command {
+            owner: o_a.clone(),
+            command: Phase3hCommand::ClearReverbZone {
+                layer: LayerName::new("winner").unwrap(),
+            },
+        }]);
+        assert!(bridge.get_active_reverb_zone().is_none());
+
+        // Re-evaluate picks mod-b; then retiring mod-b while mod-a holds another zone must clear active_reverb too.
+        assert_eq!(
+            bridge
+                .evaluate_reverb(0x000DA726, None, [0.0, 0.0, 0.0])
+                .unwrap()
+                .mod_id,
+            "mod-b"
+        );
+        bridge.apply_actions(&[Phase3hAction::Command {
+            owner: o_a,
+            command: Phase3hCommand::SetReverbZone {
+                layer: LayerName::new("other").unwrap(),
+                spec: ReverbZoneSpec {
+                    world_id: 0,
+                    cell_id: None,
+                    center: [9999.0, 0.0, 0.0],
+                    half_extents: [100.0, 100.0, 100.0],
+                    shape: ReverbZoneShape::Box,
+                    preset: ReverbPreset::City,
+                    wet_scale: 1.0,
+                    occlusion_boost: 0.0,
+                    priority: 1,
+                    fade_distance: 10.0,
+                },
+            },
+        }]);
+        bridge.apply_actions(&[Phase3hAction::Scope(ScopeEvent::OwnerRetired {
+            owner: o_b,
+            reason: fnv_codemod::RetireReason::Unload,
+            targets: vec![],
+            released: vec![],
+        })]);
+        assert!(bridge.get_active_reverb_zone().is_none());
+    }
+
+    #[test]
+    fn extreme_f32_coordinates_advance_without_nan_or_inf() {
+        let bridge = Phase3hBridge::new();
+        let o = owner("extreme-mod");
+        bridge.apply_actions(&[Phase3hAction::Command {
+            owner: o.clone(),
+            command: Phase3hCommand::RegisterSimAgent {
+                token: tok(99),
+                spec: SimAgentSpec {
+                    agent_key: "far-runner".into(),
+                    kind: SimAgentKind::Caravan,
+                    world_id: 0,
+                    pos: [-1.0e38, 0.0, 0.0],
+                    route: vec![[1.0e38, 0.0, 0.0]],
+                    speed: 500.0,
+                    stream_in_radius: 512.0,
+                    stream_out_radius: 1024.0,
+                    tick_interval_secs: 1.0,
+                    faction_id: None,
+                    actor_form: None,
+                    payload: vec![],
+                },
+            },
+        }]);
+        bridge.step_simulation(0.25, 0x000DA726, [1.0e38, 1.0e38, 0.0], false);
+        let snap = bridge.get_sim_agent(&o, tok(99)).unwrap();
+        assert!(snap.pos.iter().all(|v| v.is_finite()), "pos must stay finite: {:?}", snap.pos);
+        assert!(snap.yaw.is_finite(), "yaw must stay finite: {}", snap.yaw);
+        assert_eq!(snap.state, SimAgentState::VirtualOffscreen);
     }
 }

@@ -140,28 +140,28 @@ fn spawn_materialized_agent_visual(
                             .with_rotation(Quat::from_rotation_z(std::f32::consts::FRAC_PI_2)),
                     ));
                 }
-                // Front supply crate
+                // Front supply crate (forward is -Z for Quat::from_rotation_y(-yaw))
                 parent.spawn((
                     Mesh3d(meshes.add(Cuboid::new(42.0, 34.0, 38.0))),
                     MeshMaterial3d(wood.clone()),
-                    Transform::from_xyz(0.0, 74.0, 108.0),
+                    Transform::from_xyz(0.0, 74.0, -108.0),
                 ));
-                // Tall Crimson Caravan banner mast + pennant
+                // Tall Crimson Caravan banner mast + pennant at rear (+Z)
                 parent.spawn((
                     Mesh3d(meshes.add(Cylinder::new(3.0, 150.0))),
                     MeshMaterial3d(wood),
-                    Transform::from_xyz(48.0, 130.0, -82.0),
+                    Transform::from_xyz(48.0, 130.0, 82.0),
                 ));
                 parent.spawn((
                     Mesh3d(meshes.add(Cuboid::new(4.0, 46.0, 74.0))),
                     MeshMaterial3d(crimson),
-                    Transform::from_xyz(48.0, 182.0, -45.0),
+                    Transform::from_xyz(48.0, 182.0, 45.0),
                 ));
-                // Warm hanging lantern + soft point light
+                // Warm hanging lantern + soft point light at front (-Z)
                 parent.spawn((
                     Mesh3d(meshes.add(Sphere::new(9.5))),
                     MeshMaterial3d(lantern),
-                    Transform::from_xyz(-46.0, 102.0, 96.0),
+                    Transform::from_xyz(-46.0, 102.0, -96.0),
                 ));
                 parent.spawn((
                     PointLight {
@@ -171,7 +171,7 @@ fn spawn_materialized_agent_visual(
                         shadow_maps_enabled: false,
                         ..default()
                     },
-                    Transform::from_xyz(-46.0, 112.0, 102.0),
+                    Transform::from_xyz(-46.0, 112.0, -102.0),
                 ));
             });
         }
@@ -201,7 +201,7 @@ fn spawn_materialized_agent_visual(
                 parent.spawn((
                     Mesh3d(meshes.add(Cuboid::new(100.0, 38.0, 92.0))),
                     MeshMaterial3d(hull),
-                    Transform::from_xyz(0.0, 84.0, 22.0),
+                    Transform::from_xyz(0.0, 84.0, -22.0),
                 ));
                 let wheel = meshes.add(Cylinder::new(26.0, 18.0));
                 for (wx, wz) in [
@@ -221,7 +221,7 @@ fn spawn_materialized_agent_visual(
                     parent.spawn((
                         Mesh3d(meshes.add(Sphere::new(8.0))),
                         MeshMaterial3d(lamp.clone()),
-                        Transform::from_xyz(hx, 52.0, 112.0),
+                        Transform::from_xyz(hx, 52.0, -112.0),
                     ));
                 }
             });
@@ -285,13 +285,16 @@ fn step_and_apply_world_sim_system(
 ) {
     let Some(bridge) = bridge else { return };
     let is_exterior = location.as_deref().is_none_or(|l| l.interior.is_none());
-    let player_world_id = location.as_deref().map_or(0, |l| l.world);
-    let player_pos = player
-        .as_deref()
-        .map_or([0.0, 0.0, 0.0], |p| p.feet);
 
     if bridge.has_agents() {
-        bridge.step_simulation(time.delta_secs(), player_world_id, player_pos, !is_exterior);
+        if let (Some(player), Some(location)) = (player.as_deref(), location.as_deref()) {
+            bridge.step_simulation(
+                time.delta_secs(),
+                location.world,
+                player.feet,
+                location.interior.is_some(),
+            );
+        }
     }
 
     for op in bridge.drain_engine_ops() {
@@ -362,9 +365,12 @@ fn evaluate_reverb_zones_system(
     mut state: ResMut<WorldSimVisualState>,
 ) {
     let Some(bridge) = bridge else { return };
-    let world_id = location.as_deref().map_or(0, |l| l.world);
-    let cell_id = location.as_deref().and_then(|l| l.interior);
-    let listener_pos = player.as_deref().map_or([0.0, 0.0, 0.0], |p| p.eye());
+    let (Some(player), Some(location)) = (player.as_deref(), location.as_deref()) else {
+        return;
+    };
+    let world_id = location.world;
+    let cell_id = location.interior;
+    let listener_pos = player.eye();
 
     let active = if bridge.has_reverb_zones() {
         bridge.evaluate_reverb(world_id, cell_id, listener_pos)

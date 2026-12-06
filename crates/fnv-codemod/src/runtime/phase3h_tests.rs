@@ -25,6 +25,7 @@ struct RecordingPhase3hHost {
     agents: Mutex<BTreeMap<(OwnerScope, HandleToken), SimAgentSnapshot>>,
     active_reverb: Mutex<Option<ActiveReverbInfo>>,
     events: Mutex<Vec<SimAgentEvent>>,
+    finished: Mutex<Vec<(OwnerScope, HandleToken)>>,
 }
 
 impl RecordingPhase3hHost {
@@ -54,6 +55,11 @@ impl RecordingPhase3hHost {
 
     fn set_active_reverb(&self, info: Option<ActiveReverbInfo>) {
         *self.active_reverb.lock().unwrap() = info;
+    }
+
+    fn finish_handle(&self, owner: OwnerScope, token: HandleToken) {
+        self.agents.lock().unwrap().remove(&(owner.clone(), token));
+        self.finished.lock().unwrap().push((owner, token));
     }
 }
 
@@ -138,6 +144,10 @@ impl Phase3hHost for RecordingPhase3hHost {
 
     fn drain_events(&self) -> Vec<SimAgentEvent> {
         std::mem::take(&mut *self.events.lock().unwrap())
+    }
+
+    fn drain_finished_handles(&self) -> Vec<(OwnerScope, HandleToken)> {
+        std::mem::take(&mut *self.finished.lock().unwrap())
     }
 }
 
@@ -716,4 +726,82 @@ function onInit() {
     host.load_package_in_game(&js_pkg, dir.path(), None, &mut game)
         .unwrap();
     assert!(rec.commands().is_empty());
+}
+
+#[test]
+fn drain_finished_handles_reclaims_quota_and_agent_key() {
+    let dir = tempdir().unwrap();
+    let script = r#"
+function on_init()
+    events_v03.subscribe("sim-agent-tick")
+    for i = 1, 64 do
+        assert(world_sim.register_sim_agent({
+            agent_key = "slot-" .. tostring(i),
+            kind = "caravan",
+            pos = { x = i * 10, y = 0, z = 0 },
+        }))
+    end
+end
+function on_event_v03(ev)
+    if ev.kind == "sim-agent-tick" then
+        -- Slot 1 was finished on the engine side; registering the exact same agent_key
+        -- while previously at 64/64 quota must succeed after drain_finished_phase2a_handles().
+        local h, err = world_sim.register_sim_agent({
+            agent_key = "slot-1",
+            kind = "caravan",
+            pos = { x = 999, y = 0, z = 0 },
+        })
+        assert(h ~= nil, "expected reclaimed quota & agent_key, got: " .. tostring(err and err.message))
+    end
+end
+"#;
+    let pkg = write_p8_package(
+        dir.path(),
+        "reclaim-mod",
+        "0.3",
+        r#""world.sim", "events""#,
+        GuestKind::Luau,
+        Some(script),
+    );
+    let rec = RecordingPhase3hHost::new();
+    let mut host = host_with_recorder(Arc::clone(&rec));
+    let fixture = WorldFixture::new();
+    let mut game = fixture.game();
+    host.load_package_in_game(&pkg, dir.path(), None, &mut game)
+        .unwrap();
+    assert_eq!(rec.agents.lock().unwrap().len(), 64);
+
+    // Find slot-1's (owner, token) and report it finished from the engine side.
+    let (owner_1, token_1) = rec
+        .agents
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(_, s)| s.agent_key == "slot-1")
+        .map(|((o, t), _)| (o.clone(), *t))
+        .unwrap();
+    rec.finish_handle(owner_1, token_1);
+
+    // Deliver a tick event to trigger re-registration of "slot-1".
+    rec.push_event(SimAgentEvent {
+        target_mod_id: "reclaim-mod".into(),
+        event_kind: SimAgentEventKind::Tick,
+        token: token_1,
+        agent_key: "slot-1".into(),
+        kind: SimAgentKind::Caravan,
+        state: SimAgentState::VirtualOffscreen,
+        pos: [0.0, 0.0, 0.0],
+        yaw: 0.0,
+        waypoint_index: 0,
+        materialized_ref: None,
+        payload: vec![],
+    });
+    host.drain_phase3h_events(Some(&mut game));
+    assert_eq!(rec.agents.lock().unwrap().len(), 64);
+    assert!(rec
+        .agents
+        .lock()
+        .unwrap()
+        .values()
+        .any(|s| s.agent_key == "slot-1" && (s.pos[0] - 999.0).abs() < 1e-3));
 }
