@@ -3063,26 +3063,21 @@ fn run_with_args(line: Vec<String>) -> AppExit {
                 .add_systems(Startup, nav::install_phase2b_nav_provider)
                 .add_systems(
                     Update,
-                    nav::lend_phase2b_nav_graph
+                    nav::publish_phase2b_nav_graph
                         .after(nvf_play::PlaySet::Activation)
                         .before(nvf_play::PlaySet::Scripts),
                 );
             if has_residents {
                 app.add_systems(
                     Update,
-                    nav::reclaim_phase2b_nav_graph
+                    nav::clear_phase2b_nav_graph
                         .after(nvf_play::PlaySet::Scripts)
-                        .before(nvf_play::PlaySet::Ui)
-                        .before(residents::drive)
-                        .before(nav::drive),
+                        .before(residents::drive),
                 );
             } else {
                 app.add_systems(
                     Update,
-                    nav::reclaim_phase2b_nav_graph
-                        .after(nvf_play::PlaySet::Scripts)
-                        .before(nvf_play::PlaySet::Ui)
-                        .before(nav::drive),
+                    nav::clear_phase2b_nav_graph.after(nvf_play::PlaySet::Scripts),
                 );
             }
         }
