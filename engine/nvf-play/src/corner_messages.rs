@@ -237,7 +237,8 @@ struct Part(f32);
 #[derive(Component)]
 struct Fill;
 
-fn spawn_area(commands: &mut Commands, note: &Note, kit: &mut Kit, data: Option<&GameData>, images: &mut Assets<Image>, bc: bool, strength: f32) {
+#[allow(clippy::too_many_arguments)]
+fn spawn_area(commands: &mut Commands, note: &Note, kit: &mut Kit, data: Option<&GameData>, images: &mut Assets<Image>, bc: bool, strength: f32, hidden: bool) {
     let color = amber(255.0).with_alpha(strength);
     let faint = amber(255.0).with_alpha(strength * BRACKET_STRENGTH);
     let bracket = kit.picture(BRACKET_FILE, data, images, bc);
@@ -245,7 +246,8 @@ fn spawn_area(commands: &mut Commands, note: &Note, kit: &mut Kit, data: Option<
     let lines = layout(&note.text, &kit.face.font);
     let picture = |(image, rect): Picture, color: Color| ImageNode { rect, color, image_mode: NodeImageMode::Stretch, ..ImageNode::new(image) };
     let area = Node { position_type: PositionType::Absolute, left: u(AREA.0), top: u(AREA.1), ..default() };
-    commands.spawn((AreaRoot, area, GlobalZIndex(50))).with_children(|a| {
+    let vis = if hidden { Visibility::Hidden } else { Visibility::Inherited };
+    commands.spawn((AreaRoot, area, vis, GlobalZIndex(50))).with_children(|a| {
         let [x, y, w, h] = BRACKET;
         match bracket {
             Some(p) => {
@@ -282,6 +284,20 @@ fn spawn_area(commands: &mut Commands, note: &Note, kit: &mut Kit, data: Option<
 /// request #1034].
 pub(crate) fn held(panel_open: bool, state: Option<crate::PlayState>, driven: bool, kill_cam: bool) -> bool {
     panel_open || state.is_some_and(|s| s != crate::PlayState::Playing) || driven || kill_cam
+}
+
+/// Whether a mod has hidden the vanilla corner-message area (`HUDMainMenu\Messages`)
+/// off-screen via `SetUIFloat "HUDMainMenu\Messages\y" < -500` (e.g., B42 Notify's
+/// `-2000`) or `visible == 0`. Vanilla defaults leave `y` positive and `visible` non-zero,
+/// so unmodded play is unaffected [design].
+pub(crate) fn hud_messages_hidden(ui_tree: &fnv_ui::Ui) -> bool {
+    if ui_tree.get_float("HUDMainMenu\\Messages\\y").is_some_and(|y| y < -500.0) {
+        return true;
+    }
+    if ui_tree.get_float("HUDMainMenu\\Messages\\visible").is_some_and(|v| v == 0.0) {
+        return true;
+    }
+    false
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -323,10 +339,14 @@ fn draw(
     // Photo mode holds them as a menu does, hidden with their clocks stopped, like the
     // rest of the HUD (`crate::photo_mode`; its "Photo saved" is its own).
     let photo = photo.is_some_and(|p| p.on);
+    let mod_hidden = script
+        .as_deref()
+        .and_then(|s| s.rt.as_ref())
+        .is_some_and(|rt| hud_messages_hidden(&rt.game.ui_tree));
     let held = held(panel.view.is_some(), state.map(|s| *s.get()), driven.is_some_and(|d| d.0), cut || photo);
     if !despawned {
         for (_, mut v) in &mut roots {
-            v.set_if_neq(if held { Visibility::Hidden } else { Visibility::Inherited });
+            v.set_if_neq(if held || mod_hidden { Visibility::Hidden } else { Visibility::Inherited });
         }
     }
     let sync_count = |script: &mut Option<ResMut<crate::script::ScriptState>>, total: usize| {
@@ -368,7 +388,7 @@ fn draw(
                     corner.waiting()
                 );
             }
-            spawn_area(&mut commands, note, kit, data.as_deref(), &mut images, bc, strength);
+            spawn_area(&mut commands, note, kit, data.as_deref(), &mut images, bc, strength, mod_hidden);
         }
         return;
     }
@@ -391,7 +411,35 @@ mod tests {
     use super::*;
 
     fn note(text: &str, seconds: Option<f32>) -> Note {
-        Note { text: text.into(), icon: None, seconds }
+        Note { text: text.into(), seconds, ..Note::default() }
+    }
+
+    #[test]
+    fn hud_messages_hidden_honors_offscreen_y_and_preserves_vanilla() {
+        struct MemSource(&'static str);
+        impl fnv_ui::Source for MemSource {
+            fn read(&self, _path: &str) -> Option<Vec<u8>> {
+                Some(self.0.as_bytes().to_vec())
+            }
+        }
+        let xml = r#"<menu name="HUDMainMenu"><rect name="Messages"><y>55</y><visible>1</visible></rect></menu>"#;
+        let mut tree = fnv_ui::Ui::new();
+        assert!(!hud_messages_hidden(&tree), "empty tree must not hide vanilla messages");
+        tree.load_menu(&MemSource(xml), "menus\\main\\hud_main_menu.xml").unwrap();
+        tree.update();
+        assert!(!hud_messages_hidden(&tree), "vanilla y=55 visible=1 must stay visible");
+
+        assert!(tree.set_float("HUDMainMenu\\Messages\\y", -2000.0));
+        tree.update();
+        assert!(hud_messages_hidden(&tree), "B42 Notify y=-2000 must hide hand-built corner banner");
+
+        assert!(tree.set_float("HUDMainMenu\\Messages\\y", 55.0));
+        tree.update();
+        assert!(!hud_messages_hidden(&tree), "restoring vanilla y=55 restores visibility");
+
+        assert!(tree.set_float("HUDMainMenu\\Messages\\visible", 0.0));
+        tree.update();
+        assert!(hud_messages_hidden(&tree), "visible=0 must hide hand-built corner banner");
     }
 
     /// Letters that take 17, spaces 13, lines of 36: about the game's font 7.
