@@ -1126,12 +1126,10 @@ pub(crate) fn boundary(game: &mut fnv_game::Game<'_>, written: &mut Written) {
     }
 }
 
-/// With the switch on, the runtime tells [`boundary`] of its transitions. Before anything of the
-/// frame can start a conversation.
-pub(crate) fn install_hook(mut script: ResMut<crate::script::ScriptState>, switch: Res<super::vanilla::TileMenus>, shared: Res<SharedWritten>) {
-    if !switch.dialog {
-        return;
-    }
+/// The runtime tells [`boundary`] of its transitions so mod scripts can observe
+/// `DialogMenu` traits in `game.ui_tree` even when the vector dialogue renderer is active
+/// (`switch.dialog == false`). Before anything of the frame can start a conversation.
+pub(crate) fn install_hook(mut script: ResMut<crate::script::ScriptState>, shared: Res<SharedWritten>) {
     let Some(rt) = script.rt.as_mut().filter(|rt| rt.game.ui_dialogue_hook.is_none()) else { return };
     let shared = shared.0.clone();
     rt.game.ui_dialogue_hook = Some(Box::new(move |g| {
@@ -1151,14 +1149,23 @@ fn keep_speaker(game: &fnv_game::Game<'_>, view: Option<&MenuView>, written: &mu
     }
 }
 
-/// A frame's own first step, before its scripts: see the module notes. Nothing is decided here;
-/// [`write_system`] says what came of it.
+/// A frame's own first step, before its scripts: see the module notes. Runs regardless of
+/// `switch.dialog` so `DialogMenu` traits stay synced in `game.ui_tree` for mod scripts
+/// while `write_system` still gates tile rendering on `switch.dialog`.
 pub(crate) fn publish_system(mut script: ResMut<crate::script::ScriptState>, switch: Res<super::vanilla::TileMenus>, files: super::MenuFiles, sim: Res<crate::sim::SimState>, creator: Option<Res<crate::creator::CreatorMenu>>, shared: Res<SharedWritten>) {
-    if !switch.dialog {
+    let Ok(mut written) = shared.0.lock() else { return };
+    let Some(game) = script.rt.as_mut().map(|rt| &mut rt.game) else {
+        if !switch.dialog {
+            written.forget(None);
+        }
+        return;
+    };
+    if game.dialogue.is_none() || game.ui_files.is_none() {
+        if !switch.dialog {
+            written.forget(Some(&mut game.ui_tree));
+        }
         return;
     }
-    let Some(game) = script.rt.as_mut().map(|rt| &mut rt.game).filter(|g| g.dialogue.is_some() && g.ui_files.is_some()) else { return };
-    let Ok(mut written) = shared.0.lock() else { return };
     ask_for_menu(game, &files, &mut written);
     if !prepare(&mut game.ui_tree, &mut written).yes() {
         return;
@@ -2301,5 +2308,35 @@ mod tests {
         assert_eq!(pictures_drawn(&ui, "m.dds"), 0, "no bar for a list that fits");
         assert!(!pieces(&ui).is_empty());
         assert_eq!(describe(&ui, &shown(&ui, choosing(vec![row("A.")]), 1, 0)), "tiles: DialogMenu drawn from tiles: speaker \"Nora\", 1 choices, selected 0, row heights [52], list y 300 height 70, scroll 0 of 0, bar false, dim 0, frame plain, hint false");
+    }
+
+    #[test]
+    fn vector_mode_publishes_speaker_text_and_topic_visibility_and_forgets_on_close() {
+        let mut ui = menu();
+        let mut written = fresh();
+        let speaking = MenuView {
+            speaker: "Sunny Smiles".into(),
+            line: Some("Welcome to Goodsprings.".into()),
+            choices: Vec::new(),
+            goodbye: false,
+        };
+        publish(&mut ui, &speaking, &ListId::for_test(1, &[]), &mut written).unwrap();
+        ui.update();
+        assert_eq!(ui.get_string("DialogMenu/NOGLOW_BRANCH/DM_SpeakerNameLabel/string").as_deref(), Some("Sunny Smiles"));
+        assert_eq!(ui.get_string("DialogMenu/NOGLOW_BRANCH/DM_SpeakerText/string").as_deref(), Some("Welcome to Goodsprings."));
+        assert_eq!(f(&ui, DIALOG_MENU, "_ShowingText"), 1.0);
+        assert_eq!(f(&ui, DIALOG_MENU, "_ShowSubtitles"), 1.0);
+        assert_eq!(f(&ui, DIALOG_MENU, "_DialogVisible"), 1.0);
+        assert!(rows(&ui).is_empty(), "no topic rows while NPC speaks");
+
+        let topics = choosing(vec![row("Tell me about Goodsprings."), row("Goodbye.")]);
+        publish(&mut ui, &topics, &ListId::for_test(2, &[0x100, 0x101]), &mut written).unwrap();
+        ui.update();
+        assert_eq!(f(&ui, DIALOG_MENU, "_ShowingText"), 0.0);
+        assert_eq!(rows(&ui).len(), 2, "topic rows published while player chooses");
+
+        written.forget(Some(&mut ui));
+        assert!(written.published.is_none());
+        assert!(!written.build_asked);
     }
 }
