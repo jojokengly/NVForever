@@ -162,7 +162,9 @@ struct Transaction {
     staged_sculpt_sets: BTreeSet<String>,
     staged_sculpt_clears: BTreeSet<String>,
     staged_post_shaders: BTreeMap<HandleToken, String>,
+    staged_removed_post_shaders: BTreeSet<HandleToken>,
     staged_render_cameras: BTreeMap<HandleToken, String>,
+    staged_removed_render_cameras: BTreeSet<HandleToken>,
     staged_material_sets: BTreeSet<String>,
     staged_material_clears: BTreeSet<String>,
 }
@@ -283,16 +285,18 @@ impl ScopeState {
         mod_id: &str,
         shader_key: &str,
     ) -> bool {
-        if self
-            .open
-            .get(owner)
-            .is_some_and(|t| t.staged_post_shaders.values().any(|k| k == shader_key))
-        {
+        let tx = self.open.get(owner);
+        if tx.is_some_and(|t| t.staged_post_shaders.values().any(|k| k == shader_key)) {
             return true;
         }
-        self.phase3c
+        if let Some(tok) = self
+            .phase3c
             .as_deref()
-            .is_some_and(|h| h.has_post_shader_key(mod_id, shader_key))
+            .and_then(|h| h.post_shader_token(mod_id, shader_key))
+        {
+            return !tx.is_some_and(|t| t.staged_removed_post_shaders.contains(&tok));
+        }
+        false
     }
 
     pub(super) fn has_effective_render_camera(
@@ -301,16 +305,18 @@ impl ScopeState {
         mod_id: &str,
         camera_key: &str,
     ) -> bool {
-        if self
-            .open
-            .get(owner)
-            .is_some_and(|t| t.staged_render_cameras.values().any(|k| k == camera_key))
-        {
+        let tx = self.open.get(owner);
+        if tx.is_some_and(|t| t.staged_render_cameras.values().any(|k| k == camera_key)) {
             return true;
         }
-        self.phase3c
+        if let Some(tok) = self
+            .phase3c
             .as_deref()
-            .is_some_and(|h| h.has_render_camera_key(mod_id, camera_key))
+            .and_then(|h| h.render_camera_token(mod_id, camera_key))
+        {
+            return !tx.is_some_and(|t| t.staged_removed_render_cameras.contains(&tok));
+        }
+        false
     }
 
     pub(super) fn can_insert_material_layer(
@@ -930,20 +936,24 @@ impl ScopeState {
             Some(transaction) => {
                 match &command {
                     Phase3cCommand::RegisterPostShader { token, spec } => {
+                        transaction.staged_removed_post_shaders.remove(token);
                         transaction
                             .staged_post_shaders
                             .insert(*token, spec.shader_key.clone());
                     }
                     Phase3cCommand::RemovePostShader { token } => {
                         transaction.staged_post_shaders.remove(token);
+                        transaction.staged_removed_post_shaders.insert(*token);
                     }
                     Phase3cCommand::CreateRenderCamera { token, spec } => {
+                        transaction.staged_removed_render_cameras.remove(token);
                         transaction
                             .staged_render_cameras
                             .insert(*token, spec.camera_key.clone());
                     }
                     Phase3cCommand::DestroyRenderCamera { token } => {
                         transaction.staged_render_cameras.remove(token);
+                        transaction.staged_removed_render_cameras.insert(*token);
                     }
                     Phase3cCommand::SetMaterialOverrideLayer { layer, .. } => {
                         let name = layer.as_str().to_owned();
@@ -1052,6 +1062,21 @@ impl ScopeState {
         kind: HandleKind,
     ) -> Result<(), HandleError> {
         let released = self.handles.release(owner, token, kind)?;
+        if let Some(transaction) = self.open.get_mut(owner) {
+            for (rel_tok, entry) in &released {
+                match entry.resource.kind {
+                    HandleKind::PostShader => {
+                        transaction.staged_post_shaders.remove(rel_tok);
+                        transaction.staged_removed_post_shaders.insert(*rel_tok);
+                    }
+                    HandleKind::RenderCamera => {
+                        transaction.staged_render_cameras.remove(rel_tok);
+                        transaction.staged_removed_render_cameras.insert(*rel_tok);
+                    }
+                    _ => {}
+                }
+            }
+        }
         let summary = released
             .iter()
             .map(|(token, entry)| (*token, entry.resource))

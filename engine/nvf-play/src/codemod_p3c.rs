@@ -68,6 +68,10 @@ pub enum Phase3cEngineOp {
         mesh_token: HandleToken,
         part_name: Option<String>,
     },
+    UnbindMeshRtt {
+        owner: OwnerScope,
+        mesh_token: HandleToken,
+    },
     DestroyRenderCamera {
         owner: OwnerScope,
         token: HandleToken,
@@ -342,6 +346,10 @@ impl Phase3cHost for Phase3cBridge {
                                     }
                                 }
                                 HandleKind::MeshInstance => {
+                                    inner.engine_ops.push(Phase3cEngineOp::UnbindMeshRtt {
+                                        owner: owner.clone(),
+                                        mesh_token: *token,
+                                    });
                                     // Remove any material override layers specifically targeting this mesh.
                                     let before = inner.material_layers.len();
                                     inner.material_layers.retain(|(o, _), spec| {
@@ -384,18 +392,20 @@ impl Phase3cHost for Phase3cBridge {
         }
     }
 
-    fn has_post_shader_key(&self, mod_id: &str, shader_key: &str) -> bool {
+    fn post_shader_token(&self, mod_id: &str, shader_key: &str) -> Option<HandleToken> {
         self.lock()
             .post_shaders
             .iter()
-            .any(|((o, _), k)| o.mod_id.as_ref() == mod_id && k == shader_key)
+            .find(|((o, _), k)| o.mod_id.as_ref() == mod_id && k.as_str() == shader_key)
+            .map(|((_, tok), _)| *tok)
     }
 
-    fn has_render_camera_key(&self, mod_id: &str, camera_key: &str) -> bool {
+    fn render_camera_token(&self, mod_id: &str, camera_key: &str) -> Option<HandleToken> {
         self.lock()
             .render_cameras
             .iter()
-            .any(|((o, _), k)| o.mod_id.as_ref() == mod_id && k == camera_key)
+            .find(|((o, _), k)| o.mod_id.as_ref() == mod_id && k.as_str() == camera_key)
+            .map(|((_, tok), _)| *tok)
     }
 
     fn material_layer_count(&self, mod_id: &str) -> usize {
@@ -415,5 +425,36 @@ impl Phase3cHost for Phase3cBridge {
 
     fn drain_finished_handles(&self) -> Vec<(OwnerScope, HandleToken)> {
         std::mem::take(&mut self.lock().finished_handles)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fnv_codemod::modifiers::{InstanceGeneration, SessionEpoch, TierKind};
+    use fnv_codemod::owned_handles::OwnedResource;
+
+    #[test]
+    fn mesh_instance_release_emits_unbind_mesh_rtt() {
+        let bridge = Phase3cBridge::new();
+        let owner = OwnerScope::new(
+            SessionEpoch::FIRST,
+            "m",
+            InstanceGeneration(1),
+            TierKind::Gameplay,
+        );
+        let mesh_tok = HandleToken::new(42).unwrap();
+        bridge.apply_actions(&[Phase3cAction::Scope(ScopeEvent::HandlesReleased {
+            owner: owner.clone(),
+            released: vec![(mesh_tok, OwnedResource::new(HandleKind::MeshInstance, 0))],
+        })]);
+        let ops = bridge.drain_engine_ops();
+        assert_eq!(
+            ops,
+            vec![Phase3cEngineOp::UnbindMeshRtt {
+                owner,
+                mesh_token: mesh_tok,
+            }]
+        );
     }
 }

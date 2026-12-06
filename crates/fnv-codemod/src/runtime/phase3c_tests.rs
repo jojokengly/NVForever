@@ -16,8 +16,8 @@ use tempfile::tempdir;
 #[derive(Default)]
 struct RecordingPhase3cHost {
     actions: Mutex<Vec<Phase3cAction>>,
-    shaders: Mutex<BTreeSet<(String, String)>>,
-    cameras: Mutex<BTreeSet<(String, String)>>,
+    shaders: Mutex<BTreeMap<(String, String), HandleToken>>,
+    cameras: Mutex<BTreeMap<(String, String), HandleToken>>,
     mat_layers: Mutex<BTreeSet<(String, String)>>,
     finished: Mutex<Vec<(OwnerScope, HandleToken)>>,
 }
@@ -49,17 +49,23 @@ impl Phase3cHost for RecordingPhase3cHost {
             if let Phase3cAction::Command { owner, command } = action {
                 let m = owner.mod_id.to_string();
                 match command {
-                    Phase3cCommand::RegisterPostShader { spec, .. } => {
+                    Phase3cCommand::RegisterPostShader { token, spec } => {
                         self.shaders
                             .lock()
                             .unwrap()
-                            .insert((m, spec.shader_key.clone()));
+                            .insert((m, spec.shader_key.clone()), *token);
                     }
-                    Phase3cCommand::CreateRenderCamera { spec, .. } => {
+                    Phase3cCommand::RemovePostShader { token } => {
+                        self.shaders.lock().unwrap().retain(|_, t| t != token);
+                    }
+                    Phase3cCommand::CreateRenderCamera { token, spec } => {
                         self.cameras
                             .lock()
                             .unwrap()
-                            .insert((m, spec.camera_key.clone()));
+                            .insert((m, spec.camera_key.clone()), *token);
+                    }
+                    Phase3cCommand::DestroyRenderCamera { token } => {
+                        self.cameras.lock().unwrap().retain(|_, t| t != token);
                     }
                     Phase3cCommand::SetMaterialOverrideLayer { layer, .. } => {
                         self.mat_layers
@@ -79,18 +85,20 @@ impl Phase3cHost for RecordingPhase3cHost {
         }
     }
 
-    fn has_post_shader_key(&self, mod_id: &str, shader_key: &str) -> bool {
+    fn post_shader_token(&self, mod_id: &str, shader_key: &str) -> Option<HandleToken> {
         self.shaders
             .lock()
             .unwrap()
-            .contains(&(mod_id.to_owned(), shader_key.to_owned()))
+            .get(&(mod_id.to_owned(), shader_key.to_owned()))
+            .copied()
     }
 
-    fn has_render_camera_key(&self, mod_id: &str, camera_key: &str) -> bool {
+    fn render_camera_token(&self, mod_id: &str, camera_key: &str) -> Option<HandleToken> {
         self.cameras
             .lock()
             .unwrap()
-            .contains(&(mod_id.to_owned(), camera_key.to_owned()))
+            .get(&(mod_id.to_owned(), camera_key.to_owned()))
+            .copied()
     }
 
     fn material_layer_count(&self, mod_id: &str) -> usize {
@@ -453,4 +461,105 @@ fn wit_v03_sdk_mirror_is_byte_identical_after_p3c() {
     let schema = std::fs::read(root.join("schemas/codemod/wit-v03/world.wit")).unwrap();
     let mirror = std::fs::read(root.join("crates/nvforever-codemod/wit-v03/world.wit")).unwrap();
     assert_eq!(schema, mirror, "wit-v03 mirror drifted from schema");
+}
+
+#[test]
+fn p3c_same_tick_remove_and_reregister_committed_shader_and_camera_keys() {
+    let tmp = tempdir().unwrap();
+    let pkg = write_p3c_package(
+        tmp.path(),
+        "hotswap-mod",
+        "0.3",
+        r#""render.shader", "events""#,
+        GuestKind::Luau,
+        Some(
+            r#"
+local shader_h = nil
+local cam_h = nil
+
+function on_init()
+    events_v03.subscribe("peer-left")
+    shader_h = assert(render_fx.register_post_shader({
+        shader_key = "visor",
+        wgsl_source = "fn mod_post(uv: vec2<f32>, scene: vec4<f32>, u: ModPostUniforms) -> vec4<f32> { return scene; }",
+        priority = 1,
+        params = { 0.5 },
+    }))
+    cam_h = assert(render_fx.create_render_camera({
+        camera_key = "drone",
+        pos = { x = 0, y = 0, z = 100 },
+        rot = { x = 0, y = 0, z = 0, w = 1 },
+        fov_deg = 60,
+        width = 128,
+        height = 128,
+        update_hz = 15,
+    }))
+end
+
+function on_event_v03(ev)
+    if ev.kind == "peer-left" and shader_h ~= nil then
+        -- Same-tick remove + immediate re-register of previously committed keys must succeed!
+        assert(render_fx.remove_post_shader(shader_h))
+        shader_h = assert(render_fx.register_post_shader({
+            shader_key = "visor",
+            wgsl_source = "fn mod_post(uv: vec2<f32>, scene: vec4<f32>, u: ModPostUniforms) -> vec4<f32> { return scene; }",
+            priority = 2,
+            params = { 0.8 },
+        }))
+        assert(render_fx.destroy_render_camera(cam_h))
+        cam_h = assert(render_fx.create_render_camera({
+            camera_key = "drone",
+            pos = { x = 10, y = 20, z = 120 },
+            rot = { x = 0, y = 0, z = 0, w = 1 },
+            fov_deg = 70,
+            width = 256,
+            height = 256,
+            update_hz = 30,
+        }))
+    end
+end
+"#,
+        ),
+    );
+    let fixture = WorldFixture::new();
+    let mut game = fixture.game();
+    let p3c = RecordingPhase3cHost::new();
+    let mut host = Host::new(None, 7, Duration::ZERO).unwrap();
+    host.set_phase3c_host(Arc::clone(&p3c) as Arc<dyn Phase3cHost>)
+        .unwrap();
+    host.load_package_in_game(&pkg, tmp.path(), None, &mut game)
+        .unwrap();
+    host.begin_frame(GameTime {
+        frame: 1,
+        ..GameTime::default()
+    });
+    host.dispatch_event_v03(Some(&mut game), crate::phase3a::EventV03::PeerLeft { peer_id: 1 });
+    let reg_shaders = p3c
+        .snapshot()
+        .into_iter()
+        .filter(|a| {
+            matches!(
+                a,
+                Phase3cAction::Command {
+                    command: Phase3cCommand::RegisterPostShader { .. },
+                    ..
+                }
+            )
+        })
+        .count();
+    let create_cams = p3c
+        .snapshot()
+        .into_iter()
+        .filter(|a| {
+            matches!(
+                a,
+                Phase3cAction::Command {
+                    command: Phase3cCommand::CreateRenderCamera { .. },
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(reg_shaders, 2, "expected initial + same-tick re-registered post-shader");
+    assert_eq!(create_cams, 2, "expected initial + same-tick re-registered render-camera");
 }

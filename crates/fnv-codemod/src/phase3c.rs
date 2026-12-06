@@ -151,14 +151,14 @@ pub enum Phase3cAction {
 pub trait Phase3cHost: Send + Sync {
     fn apply_actions(&self, actions: &[Phase3cAction]);
 
-    /// Whether `mod_id` already has an active post-shader with `shader_key`.
-    fn has_post_shader_key(&self, _mod_id: &str, _shader_key: &str) -> bool {
-        false
+    /// Return the committed handle token if `mod_id` has an active post-shader with `shader_key`.
+    fn post_shader_token(&self, _mod_id: &str, _shader_key: &str) -> Option<HandleToken> {
+        None
     }
 
-    /// Whether `mod_id` already has an active RTT camera with `camera_key`.
-    fn has_render_camera_key(&self, _mod_id: &str, _camera_key: &str) -> bool {
-        false
+    /// Return the committed handle token if `mod_id` has an active RTT camera with `camera_key`.
+    fn render_camera_token(&self, _mod_id: &str, _camera_key: &str) -> Option<HandleToken> {
+        None
     }
 
     /// Number of currently active material override layers owned by `mod_id`.

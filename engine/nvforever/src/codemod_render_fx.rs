@@ -57,7 +57,10 @@ use crate::volumetric_clouds::FLAT_CLOUD_LAYER;
 /// Maximum Naga IR complexity bounds for mod post-process shaders.
 pub const MAX_NAGA_FUNCTIONS: usize = 8;
 pub const MAX_NAGA_STATEMENTS: usize = 512;
+pub const MAX_NAGA_DYNAMIC_STATEMENTS: usize = 1024;
 pub const MAX_NAGA_EXPRESSIONS: usize = 2048;
+pub const MAX_NAGA_LOCAL_ARRAY_LEN: u32 = 64;
+pub const MAX_NAGA_VAR_BYTES: u32 = 4096;
 
 /// Uniform buffer size in bytes for `ModPostUniforms`:
 /// `time: f32` (4) + `dt: f32` (4) + `resolution: vec2<f32>` (8) + `params: array<vec4<f32>, 8>` (128) = 144.
@@ -163,14 +166,19 @@ pub fn validate_and_wrap_mod_post_wgsl(snippet: &str) -> Result<String, String> 
         return Err("mod post-shader must not declare custom entry points".into());
     }
 
+    // 1b. Reject pipeline-overridable constants (`override`).
+    if !module.overrides.is_empty() {
+        return Err("pipeline overrides (`override`) are forbidden in mod post-shaders".into());
+    }
+
     // 2. Global variables: only the 3 engine-owned bindings (`scene_tex`, `scene_sampler`, `mod_uniforms`).
+    //    Disallow `AddressSpace::Private` as well as `Storage`/`WorkGroup`/etc. to prevent
+    //    private-array memory bombs.
     let mut allowed_globals = 0usize;
     for (_, gv) in module.global_variables.iter() {
         if !matches!(
             gv.space,
-            naga::AddressSpace::Uniform
-                | naga::AddressSpace::Handle
-                | naga::AddressSpace::Private
+            naga::AddressSpace::Uniform | naga::AddressSpace::Handle
         ) {
             return Err(format!("forbidden global address space {:?}", gv.space));
         }
@@ -183,8 +191,8 @@ pub fn validate_and_wrap_mod_post_wgsl(snippet: &str) -> Result<String, String> 
         );
         if is_engine_global {
             allowed_globals += 1;
-        } else if gv.binding.is_some() {
-            return Err("mod post-shader cannot declare @group/@binding globals".into());
+        } else {
+            return Err("mod post-shader cannot declare custom global variables".into());
         }
     }
     if allowed_globals != 3 {
@@ -208,27 +216,33 @@ pub fn validate_and_wrap_mod_post_wgsl(snippet: &str) -> Result<String, String> 
 
     // 4. Verify `mod_post` exists with exact signature:
     //    `(vec2<f32>, vec4<f32>, ModPostUniforms) -> vec4<f32>`.
-    let mod_post_fn = module
+    let (mod_post_handle, mod_post_fn) = module
         .functions
         .iter()
         .find(|(_, f)| f.name.as_deref() == Some("mod_post"))
-        .map(|(_, f)| f)
         .ok_or_else(|| "mod post-shader must define `fn mod_post(uv: vec2<f32>, scene: vec4<f32>, uniforms: ModPostUniforms) -> vec4<f32>`".to_owned())?;
     verify_mod_post_signature(&module, mod_post_fn)?;
 
-    // 5. Walk every function body (and `fs_main`) to reject loops, measure IR complexity,
-    //    and collect call edges for recursion cycle detection.
+    // 5. Walk every function body (and `fs_main`) to reject loops/discard/barrier/image-store,
+    //    bound local variable arrays/bytes, measure IR complexity (including global & entry-point
+    //    expressions), and collect call edges for recursion + DAG cost checks.
     let mut total_statements = 0usize;
-    let mut total_expressions = 0usize;
+    let mut total_expressions =
+        module.global_expressions.len() + module.entry_points[0].function.expressions.len();
+    let mut local_stmts: HashMap<naga::Handle<naga::Function>, usize> = HashMap::new();
     let mut call_graph: HashMap<naga::Handle<naga::Function>, Vec<naga::Handle<naga::Function>>> =
         HashMap::new();
 
     for (fn_handle, func) in module.functions.iter() {
+        validate_local_variables(&module, func)?;
         total_expressions += func.expressions.len();
+        let before = total_statements;
         let mut callees = Vec::new();
         walk_block(&func.body, &mut total_statements, &mut callees)?;
+        local_stmts.insert(fn_handle, total_statements - before);
         call_graph.insert(fn_handle, callees);
     }
+    validate_local_variables(&module, &module.entry_points[0].function)?;
     let mut ep_callees = Vec::new();
     walk_block(
         &module.entry_points[0].function.body,
@@ -250,14 +264,96 @@ pub fn validate_and_wrap_mod_post_wgsl(snippet: &str) -> Result<String, String> 
     // 6. Reject any direct or mutual recursion via DFS 3-color cycle detection.
     let mut color: HashMap<naga::Handle<naga::Function>, u8> = HashMap::new();
     for (fn_handle, _) in module.functions.iter() {
-        if color.get(&fn_handle).copied().unwrap_or(0) == 0 {
-            if has_call_cycle(fn_handle, &call_graph, &mut color) {
-                return Err("recursion is forbidden in mod post-shaders".into());
-            }
+        if color.get(&fn_handle).copied().unwrap_or(0) == 0
+            && has_call_cycle(fn_handle, &call_graph, &mut color)
+        {
+            return Err("recursion is forbidden in mod post-shaders".into());
         }
     }
 
+    // 7. Compute memoized DAG expanded statement cost to prevent exponential call-graph TDR bombs.
+    let mut cost_memo: HashMap<naga::Handle<naga::Function>, usize> = HashMap::new();
+    let expanded_cost = dag_statement_cost(mod_post_handle, &local_stmts, &call_graph, &mut cost_memo);
+    if expanded_cost > MAX_NAGA_DYNAMIC_STATEMENTS {
+        return Err(format!(
+            "mod post-shader expanded DAG statement cost {expanded_cost} exceeds max {MAX_NAGA_DYNAMIC_STATEMENTS}"
+        ));
+    }
+
     Ok(wrapped)
+}
+
+fn validate_type_bounds(module: &naga::Module, ty: naga::Handle<naga::Type>) -> Result<u32, String> {
+    let inner = &module.types[ty].inner;
+    match inner {
+        naga::TypeInner::Array { base, size, stride } => {
+            let elem_count = match size {
+                naga::ArraySize::Constant(n) => n.get(),
+                naga::ArraySize::Pending(_) | naga::ArraySize::Dynamic => {
+                    return Err("dynamic/pending arrays are forbidden in mod post-shaders".into());
+                }
+            };
+            if elem_count > MAX_NAGA_LOCAL_ARRAY_LEN {
+                return Err(format!(
+                    "array length {elem_count} exceeds maximum {MAX_NAGA_LOCAL_ARRAY_LEN} in mod post-shader"
+                ));
+            }
+            let _ = validate_type_bounds(module, *base)?;
+            let total = elem_count.saturating_mul(*stride);
+            if total > MAX_NAGA_VAR_BYTES {
+                return Err(format!(
+                    "array byte size {total} exceeds maximum {MAX_NAGA_VAR_BYTES} in mod post-shader"
+                ));
+            }
+            Ok(total)
+        }
+        naga::TypeInner::Struct { members, span } => {
+            for m in members {
+                let _ = validate_type_bounds(module, m.ty)?;
+            }
+            if *span > MAX_NAGA_VAR_BYTES {
+                return Err(format!(
+                    "struct byte size {span} exceeds maximum {MAX_NAGA_VAR_BYTES} in mod post-shader"
+                ));
+            }
+            Ok(*span)
+        }
+        _ => Ok(inner.size(module.to_ctx())),
+    }
+}
+
+fn validate_local_variables(module: &naga::Module, func: &naga::Function) -> Result<(), String> {
+    let mut total_bytes = 0u32;
+    for (_, lv) in func.local_variables.iter() {
+        let sz = validate_type_bounds(module, lv.ty)?;
+        total_bytes = total_bytes.saturating_add(sz);
+        if total_bytes > MAX_NAGA_VAR_BYTES {
+            return Err(format!(
+                "local variable memory {total_bytes} B exceeds maximum {MAX_NAGA_VAR_BYTES} B"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn dag_statement_cost(
+    node: naga::Handle<naga::Function>,
+    local_stmts: &HashMap<naga::Handle<naga::Function>, usize>,
+    graph: &HashMap<naga::Handle<naga::Function>, Vec<naga::Handle<naga::Function>>>,
+    memo: &mut HashMap<naga::Handle<naga::Function>, usize>,
+) -> usize {
+    if let Some(&cached) = memo.get(&node) {
+        return cached;
+    }
+    let mut cost = local_stmts.get(&node).copied().unwrap_or(0);
+    if let Some(callees) = graph.get(&node) {
+        for &callee in callees {
+            let sub = dag_statement_cost(callee, local_stmts, graph, memo);
+            cost = cost.saturating_add(sub);
+        }
+    }
+    memo.insert(node, cost);
+    cost
 }
 
 fn type_contains_atomic(module: &naga::Module, ty: naga::Handle<naga::Type>) -> bool {
@@ -340,8 +436,16 @@ fn walk_block(
             naga::Statement::Call { function, .. } => {
                 callees.push(*function);
             }
-            naga::Statement::Atomic { .. } | naga::Statement::WorkGroupUniformLoad { .. } => {
-                return Err("atomic/workgroup operations are forbidden in mod post-shaders".into());
+            naga::Statement::Atomic { .. }
+            | naga::Statement::WorkGroupUniformLoad { .. }
+            | naga::Statement::ControlBarrier(_)
+            | naga::Statement::MemoryBarrier(_)
+            | naga::Statement::ImageStore { .. }
+            | naga::Statement::Kill => {
+                return Err(
+                    "atomic/workgroup/barrier/image-store/discard operations are forbidden in mod post-shaders"
+                        .into(),
+                );
             }
             _ => {}
         }
@@ -613,6 +717,7 @@ pub struct CodemodRenderFxState {
     mesh_rtt_bindings: Vec<MeshRttBinding>,
     material_snapshots: HashMap<Entity, MaterialSnapshot>,
     materials_dirty: bool,
+    pending_mesh_layers: bool,
     elapsed_secs: f32,
 }
 
@@ -816,8 +921,12 @@ fn sync_render_fx(
     mut commands: Commands,
     bridge: Option<Res<Phase3cBridge>>,
     mut state: ResMut<CodemodRenderFxState>,
-    vfx_state: Option<Res<CodemodVfxState>>,
-    hud_view: Option<Res<HudView>>,
+    (vfx_state, hud_view, sim, p2c): (
+        Option<Res<CodemodVfxState>>,
+        Option<Res<HudView>>,
+        Option<Res<nvf_play::sim::SimState>>,
+        Option<Res<nvf_play::codemod_p2c::Phase2cBridge>>,
+    ),
     time: Res<Time>,
     mut shaders: ResMut<Assets<Shader>>,
     mut images: ResMut<Assets<Image>>,
@@ -832,13 +941,13 @@ fn sync_render_fx(
         (With<CodemodRttCamera>, Without<FlyCam>),
     >,
     mut hud_roots: Query<&mut Visibility, With<CodemodHudRttRoot>>,
-    (children_q, names_q, mesh_mats, ref_visuals): (
+    (children_q, names_q, mesh_mats, ref_visuals, added_refs): (
         Query<&Children>,
         Query<&Name>,
         Query<&MeshMaterial3d<StandardMaterial>>,
         Query<(Entity, &RefVisual)>,
+        Query<(), Added<RefVisual>>,
     ),
-    sim: Option<Res<nvf_play::sim::SimState>>,
 ) {
     let Some(bridge) = bridge else {
         return;
@@ -1098,6 +1207,19 @@ fn sync_render_fx(
                     applied_entities: Vec::new(),
                 });
             }
+            Phase3cEngineOp::UnbindMeshRtt { owner, mesh_token } => {
+                let mut i = 0;
+                while i < state.mesh_rtt_bindings.len() {
+                    if state.mesh_rtt_bindings[i].owner == owner
+                        && state.mesh_rtt_bindings[i].mesh_token == mesh_token
+                    {
+                        let mut old = state.mesh_rtt_bindings.remove(i);
+                        restore_mesh_rtt_binding(&mut old, &mut commands);
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
             Phase3cEngineOp::DestroyRenderCamera { owner, token } => {
                 if let Some(live) = state.rtt_cameras.remove(&(owner.clone(), token)) {
                     commands.entity(live.camera_entity).try_despawn();
@@ -1298,13 +1420,34 @@ fn sync_render_fx(
         }
     }
 
-    // Layered PBR material overrides: fold from unpatched snapshots when dirty or pulsing.
+    // Always prune despawned entities from `material_snapshots` so cloned materials never leak.
+    let dead_snapshots: Vec<Entity> = state
+        .material_snapshots
+        .keys()
+        .copied()
+        .filter(|&e| mesh_mats.get(e).is_err())
+        .collect();
+    for dead in dead_snapshots {
+        if let Some(snap) = state.material_snapshots.remove(&dead) {
+            materials.remove(snap.cloned_handle.id());
+        }
+    }
+
+    // Layered PBR material overrides: fold from unpatched snapshots when dirty, pulsing,
+    // waiting on a late-spawned mesh, or when newly streamed `RefVisual`s appear.
     let active_layers: Vec<ActiveMaterialLayer> = bridge.active_material_layers();
     let has_pulsing = active_layers
         .iter()
         .any(|l| l.spec.emissive_pulse_hz.is_some_and(|hz| hz > 0.0));
-    if state.materials_dirty || has_pulsing || (!active_layers.is_empty() && state.material_snapshots.is_empty()) {
+    let has_new_refs = !active_layers.is_empty() && !added_refs.is_empty();
+    if state.materials_dirty
+        || has_pulsing
+        || state.pending_mesh_layers
+        || has_new_refs
+        || (!active_layers.is_empty() && state.material_snapshots.is_empty())
+    {
         state.materials_dirty = false;
+        state.pending_mesh_layers = false;
         let mut entity_layers: HashMap<Entity, Vec<&MaterialOverrideSpec>> = HashMap::new();
 
         for layer in &active_layers {
@@ -1322,10 +1465,14 @@ fn sync_render_fx(
                             ));
                         }
                     }
+                    if matched.is_empty() {
+                        state.pending_mesh_layers = true;
+                    }
                 }
                 MaterialTarget::WorldRef(ref_id) => {
+                    let resolved = p2c.as_deref().map_or(ref_id, |b| b.resolve_world_ref(ref_id));
                     for (e, rv) in &ref_visuals {
-                        if rv.0 == ref_id {
+                        if rv.0 == resolved {
                             matched.extend(collect_mesh_descendants(
                                 e,
                                 None,
@@ -1597,5 +1744,176 @@ fn mod_post(uv: vec2<f32>) -> vec4<f32> {
         assert_eq!(mat.metallic, orig.metallic);
         assert_eq!(mat.emissive, orig.emissive);
         assert_eq!(mat.alpha_mode, orig.alpha_mode);
+    }
+
+    #[test]
+    fn naga_validator_rejects_exponential_dag_call_bomb() {
+        // 8 functions where each calls the next 4 times => 4^7 = 16,384 leaf calls!
+        let dag_bomb = r#"
+fn f7(x: vec4<f32>) -> vec4<f32> { return x * 1.01 + vec4<f32>(0.01); }
+fn f6(x: vec4<f32>) -> vec4<f32> { return f7(f7(f7(f7(x)))); }
+fn f5(x: vec4<f32>) -> vec4<f32> { return f6(f6(f6(f6(x)))); }
+fn f4(x: vec4<f32>) -> vec4<f32> { return f5(f5(f5(f5(x)))); }
+fn f3(x: vec4<f32>) -> vec4<f32> { return f4(f4(f4(f4(x)))); }
+fn f2(x: vec4<f32>) -> vec4<f32> { return f3(f3(f3(f3(x)))); }
+fn f1(x: vec4<f32>) -> vec4<f32> { return f2(f2(f2(f2(x)))); }
+fn mod_post(uv: vec2<f32>, scene: vec4<f32>, u: ModPostUniforms) -> vec4<f32> {
+    return f1(f1(f1(f1(scene))));
+}
+"#;
+        let err = validate_and_wrap_mod_post_wgsl(dag_bomb)
+            .expect_err("exponential DAG call bomb must be rejected");
+        assert!(
+            err.contains("DAG statement cost"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn naga_validator_rejects_private_global_and_oversized_local_array() {
+        let priv_global = r#"
+var<private> scratch: array<vec4<f32>, 16>;
+fn mod_post(uv: vec2<f32>, scene: vec4<f32>, u: ModPostUniforms) -> vec4<f32> {
+    scratch[0] = scene;
+    return scratch[0];
+}
+"#;
+        let err = validate_and_wrap_mod_post_wgsl(priv_global)
+            .expect_err("var<private> must be rejected");
+        assert!(
+            err.contains("address space") || err.contains("global"),
+            "unexpected error: {err}"
+        );
+
+        let big_local = r#"
+fn mod_post(uv: vec2<f32>, scene: vec4<f32>, u: ModPostUniforms) -> vec4<f32> {
+    var huge: array<vec4<f32>, 128>;
+    huge[0] = scene;
+    return huge[0];
+}
+"#;
+        let err2 = validate_and_wrap_mod_post_wgsl(big_local)
+            .expect_err("oversized local array must be rejected");
+        assert!(
+            err2.contains("array length") || err2.contains("byte size"),
+            "unexpected error: {err2}"
+        );
+    }
+
+    #[test]
+    fn naga_validator_rejects_pipeline_override_and_discard() {
+        let with_override = r#"
+override gain: f32 = 1.0;
+fn mod_post(uv: vec2<f32>, scene: vec4<f32>, u: ModPostUniforms) -> vec4<f32> {
+    return scene * gain;
+}
+"#;
+        let err = validate_and_wrap_mod_post_wgsl(with_override)
+            .expect_err("override must be rejected");
+        assert!(err.contains("override"), "unexpected error: {err}");
+
+        let with_discard = r#"
+fn mod_post(uv: vec2<f32>, scene: vec4<f32>, u: ModPostUniforms) -> vec4<f32> {
+    if (uv.x < 0.5) { discard; }
+    return scene;
+}
+"#;
+        let err2 = validate_and_wrap_mod_post_wgsl(with_discard)
+            .expect_err("discard must be rejected");
+        assert!(err2.contains("discard"), "unexpected error: {err2}");
+    }
+
+    #[test]
+    fn sync_render_fx_prunes_despawned_snapshots_and_applies_to_late_ref_visual() {
+        use fnv_codemod::modifiers::{InstanceGeneration, LayerName, SessionEpoch, TierKind};
+        use fnv_codemod::phase3c::{Phase3cAction, Phase3cCommand, Phase3cHost};
+
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .init_resource::<Assets<Shader>>()
+            .init_resource::<Assets<Image>>()
+            .init_resource::<Assets<StandardMaterial>>()
+            .init_resource::<CodemodRenderFxState>();
+        let bridge = Phase3cBridge::new();
+        let owner = OwnerScope::new(
+            SessionEpoch::FIRST,
+            "m",
+            InstanceGeneration(1),
+            TierKind::Gameplay,
+        );
+        // Set a material override targeting WorldRef(0x1234) BEFORE the RefVisual exists!
+        bridge.apply_actions(&[Phase3cAction::Command {
+            owner: owner.clone(),
+            command: Phase3cCommand::SetMaterialOverrideLayer {
+                layer: LayerName::new("wet_ref").unwrap(),
+                spec: MaterialOverrideSpec {
+                    target: MaterialTarget::WorldRef(0x1234),
+                    roughness_scale: None,
+                    metallic_override: Some(0.9),
+                    wetness: None,
+                    snow_amount: None,
+                    emissive_color: None,
+                    emissive_pulse_hz: None,
+                    hologram_dissolve: None,
+                },
+            },
+        }]);
+        app.insert_resource(bridge.clone());
+        app.add_systems(Update, sync_render_fx);
+
+        // Tick 1: RefVisual not spawned yet -> 0 snapshots.
+        app.update();
+        assert_eq!(
+            app.world().resource::<CodemodRenderFxState>().material_snapshots.len(),
+            0
+        );
+
+        // Tick 2: RefVisual(0x1234) streams in late -> Added<RefVisual> triggers fold!
+        let orig_mat = app
+            .world_mut()
+            .resource_mut::<Assets<StandardMaterial>>()
+            .add(StandardMaterial {
+                metallic: 0.1,
+                ..default()
+            });
+        let e = app
+            .world_mut()
+            .spawn((RefVisual(0x1234), MeshMaterial3d(orig_mat.clone())))
+            .id();
+        app.update();
+        {
+            let st = app.world().resource::<CodemodRenderFxState>();
+            assert_eq!(st.material_snapshots.len(), 1);
+            let snap = st.material_snapshots.get(&e).unwrap();
+            let cloned = app
+                .world()
+                .resource::<Assets<StandardMaterial>>()
+                .get(&snap.cloned_handle)
+                .unwrap();
+            assert!((cloned.metallic - 0.9).abs() < 1e-4);
+        }
+
+        // Tick 3: Despawn entity -> snapshot & cloned StandardMaterial asset are pruned!
+        let cloned_id = app
+            .world()
+            .resource::<CodemodRenderFxState>()
+            .material_snapshots
+            .get(&e)
+            .unwrap()
+            .cloned_handle
+            .id();
+        app.world_mut().despawn(e);
+        app.update();
+        assert_eq!(
+            app.world().resource::<CodemodRenderFxState>().material_snapshots.len(),
+            0
+        );
+        assert!(
+            app.world()
+                .resource::<Assets<StandardMaterial>>()
+                .get(cloned_id)
+                .is_none(),
+            "despawned entity's cloned StandardMaterial must be removed from Assets"
+        );
     }
 }
