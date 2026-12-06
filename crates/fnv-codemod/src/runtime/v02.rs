@@ -4418,9 +4418,17 @@ impl vehicles::Host for Data {
             winch_speed: spec.winch_speed,
         };
         crate::phase2d::validate_vehicle_joint_spec(&domain).map_err(invalid_arg)?;
+        const VEHICLE_JOINT_SUBKIND_HITCH: u64 = 0;
+        const VEHICLE_JOINT_SUBKIND_TOW_CHAIN: u64 = 1;
+        const VEHICLE_JOINT_SUBKIND_WINCH: u64 = 2;
+        let subkind = match domain.kind {
+            crate::phase2d::VehicleJointKind::Hitch => VEHICLE_JOINT_SUBKIND_HITCH,
+            crate::phase2d::VehicleJointKind::TowChain => VEHICLE_JOINT_SUBKIND_TOW_CHAIN,
+            crate::phase2d::VehicleJointKind::Winch => VEHICLE_JOINT_SUBKIND_WINCH,
+        };
         let (token, out_handle) = self.mint_bounded_handle(
             owned_handles::HandleKind::VehicleJoint,
-            0,
+            subkind,
             crate::phase2d::MAX_VEHICLE_JOINTS_PER_MOD,
             "vehicle-joints",
         )?;
@@ -4461,7 +4469,19 @@ impl vehicles::Host for Data {
         self.v02_stage("vehicles", "vehicles.control", true)?;
         let token = self.check_handle(handle, owned_handles::HandleKind::VehicleJoint)?;
         let rest_length = crate::phase2d::validate_winch_length(rest_length).map_err(invalid_arg)?;
+        const VEHICLE_JOINT_SUBKIND_WINCH: u64 = 2;
         let owner = self.scope.owner.clone();
+        let is_winch = self
+            .scope
+            .state()
+            .handles()
+            .get(&owner, token, owned_handles::HandleKind::VehicleJoint)
+            .is_ok_and(|e| e.resource.backend == VEHICLE_JOINT_SUBKIND_WINCH);
+        if !is_winch {
+            return Err(invalid_arg(
+                "set_winch_length requires a winch joint".to_string(),
+            ));
+        }
         if let Some(host) = self.scope.state().phase2d() {
             host.validate_winch_joint(&owner, token)
                 .map_err(invalid_arg)?;

@@ -1436,15 +1436,19 @@ impl PhysWorld {
                     }
                 }
                 VehicleJointKind::TowChain | VehicleJointKind::Winch => {
-                    if matches!(spec.kind, VehicleJointKind::Winch) && spec.winch_speed > 0.0 {
-                        let max_delta = spec.winch_speed * dt;
-                        let diff = target_rest_u - curr_rest_u;
-                        curr_rest_u = if diff.abs() <= max_delta {
-                            target_rest_u
+                    if matches!(spec.kind, VehicleJointKind::Winch) {
+                        if spec.winch_speed > 0.0 {
+                            let max_delta = spec.winch_speed * dt;
+                            let diff = target_rest_u - curr_rest_u;
+                            curr_rest_u = if diff.abs() <= max_delta {
+                                target_rest_u
+                            } else {
+                                curr_rest_u + diff.signum() * max_delta
+                            }
+                            .max(0.0);
                         } else {
-                            curr_rest_u + diff.signum() * max_delta
+                            curr_rest_u = target_rest_u.max(0.0);
                         }
-                        .max(0.0);
                         if let Some(j) = self.vehicle_joints.get_mut(&jid) {
                             j.current_rest_length_u = curr_rest_u;
                         }
@@ -2340,5 +2344,66 @@ mod tests {
             w.step();
         }
         assert!(w.vehicle_state(a).is_some());
+    }
+
+    #[test]
+    fn winch_with_zero_speed_snaps_rest_length_and_reels_immediately() {
+        let mut w = flat_ground_world();
+        let tractor = VEHICLE_PHYS_ID_BASE + 21;
+        let towed = VEHICLE_PHYS_ID_BASE + 22;
+        w.add_vehicle(
+            tractor,
+            VehicleSpawnSpec {
+                drive_kind: DriveKind::Wheeled,
+                mass: 1500.0,
+                half_extents: [52.0, 96.0, 28.0],
+                com_offset: [0.0, 0.0, -8.0],
+                wheels: buggy_wheels(),
+                tuning: VehicleTuning::default(),
+                position: [0.0, 400.0, 50.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+            },
+        )
+        .expect("spawn tractor");
+        w.add_vehicle(
+            towed,
+            VehicleSpawnSpec {
+                drive_kind: DriveKind::Wheeled,
+                mass: 350.0,
+                half_extents: [42.0, 64.0, 22.0],
+                com_offset: [0.0, 0.0, -6.0],
+                wheels: trailer_wheels(),
+                tuning: VehicleTuning::default(),
+                position: [0.0, 0.0, 48.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+            },
+        )
+        .expect("spawn towed");
+
+        w.set_vehicle_controls(tractor, VehicleControls { handbrake: true, brake: 1.0, ..Default::default() });
+        w.add_vehicle_joint(
+            200,
+            VehicleJointSpec {
+                kind: VehicleJointKind::Winch,
+                vehicle_a: tractor,
+                target: VehicleJointTarget::Vehicle(towed),
+                anchor_a: [0.0, -96.0, 0.0],
+                anchor_b: [0.0, 64.0, 0.0],
+                rest_length: 250.0,
+                break_force: 0.0,
+                winch_speed: 0.0,
+            },
+        )
+        .expect("attach zero-speed winch");
+        w.set_vehicle_winch_length(200, 60.0).expect("set target length");
+        let start_dist = (w.vehicle_state(tractor).unwrap().pos[1] - w.vehicle_state(towed).unwrap().pos[1]).abs();
+        for _ in 0..180 {
+            w.step();
+        }
+        let end_dist = (w.vehicle_state(tractor).unwrap().pos[1] - w.vehicle_state(towed).unwrap().pos[1]).abs();
+        assert!(
+            end_dist < start_dist - 100.0,
+            "winch with winch_speed==0 should snap rest length and reel body closer: start={start_dist}, end={end_dist}"
+        );
     }
 }

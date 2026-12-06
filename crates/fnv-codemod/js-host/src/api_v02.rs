@@ -3582,11 +3582,17 @@ fn install_vehicles<'js>(ctx: &Ctx<'js>, nv: &Object<'js>) -> Result<()> {
                             .ok()
                             .filter(|v| !v.is_undefined() && !v.is_null())
                     });
+                let wr_opt =
+                    opt_u32(&ctx, &obj, "worldRef")?.or(opt_u32(&ctx, &obj, "world_ref")?);
+                if vb_val.is_some() && wr_opt.is_some() {
+                    return Err(js_err(
+                        &ctx,
+                        "attachVehicleJoint cannot specify both vehicleB and worldRef",
+                    ));
+                }
                 let target = if let Some(vb) = vb_val {
                     vehicles::VehicleJointTarget::Vehicle(extract_handle(&ctx, vb)?)
-                } else if let Some(wr) =
-                    opt_u32(&ctx, &obj, "worldRef")?.or(opt_u32(&ctx, &obj, "world_ref")?)
-                {
+                } else if let Some(wr) = wr_opt {
                     vehicles::VehicleJointTarget::WorldRef(wr)
                 } else {
                     return Err(js_err(
@@ -3625,6 +3631,11 @@ fn install_vehicles<'js>(ctx: &Ctx<'js>, nv: &Object<'js>) -> Result<()> {
                 } else {
                     128.0
                 };
+                let default_winch_speed = if matches!(kind, vehicles::VehicleJointKind::Winch) {
+                    64.0
+                } else {
+                    0.0
+                };
                 let spec = vehicles::VehicleJointSpec {
                     kind,
                     vehicle_a,
@@ -3636,7 +3647,7 @@ fn install_vehicles<'js>(ctx: &Ctx<'js>, nv: &Object<'js>) -> Result<()> {
                     break_force: opt_f32_any(&ctx, &obj, "breakForce", "break_force")?
                         .unwrap_or(0.0),
                     winch_speed: opt_f32_any(&ctx, &obj, "winchSpeed", "winch_speed")?
-                        .unwrap_or(0.0),
+                        .unwrap_or(default_winch_speed),
                 };
                 let h = vehicles::attach_vehicle_joint(spec).map_err(|e| host_err(&ctx, e))?;
                 wrap_handle(ctx, h)

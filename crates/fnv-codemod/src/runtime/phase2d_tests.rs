@@ -383,3 +383,118 @@ function-prefix = "P2d_"
             .unwrap_or_else(|e| panic!("api 0.1 {runtime} non-leak failed: {e:#}"));
     }
 }
+
+#[test]
+fn phase2d1_same_turn_winch_subkind_and_ambiguous_target_rejected() {
+    let luau_src = r#"
+function on_init()
+    assert(vehicles.define_vehicle({
+        vehicle_key = "b",
+        name = "B",
+        asset = "assets/b.glb",
+        drive_kind = "wheeled",
+        mass = 900,
+        half_extents = { x = 40, y = 80, z = 20 },
+        wheels = {},
+        seats = { { role = "driver", local_pos = { x = 0, y = 0, z = 10 }, exit_offset = { x = -80, y = 0, z = 20 } } },
+    }))
+    local a = assert(vehicles.spawn_vehicle("b", { x = 0, y = 200, z = 40 }, { x = 0, y = 0, z = 0, w = 1 }))
+    local b = assert(vehicles.spawn_vehicle("b", { x = 0, y = 0, z = 40 }, { x = 0, y = 0, z = 0, w = 1 }))
+
+    -- Same-turn Hitch and TowChain must synchronously reject set_winch_length.
+    local hitch = assert(vehicles.attach_vehicle_joint({ kind = "hitch", vehicle_a = a, vehicle_b = b }))
+    local ok_h, err_h = vehicles.set_winch_length(hitch, 50)
+    assert(ok_h == nil and err_h ~= nil, "Hitch must reject set_winch_length in same turn")
+    assert(vehicles.detach_vehicle_joint(hitch))
+
+    local chain = assert(vehicles.attach_vehicle_joint({ kind = "tow-chain", vehicle_a = a, vehicle_b = b, rest_length = 120 }))
+    local ok_c, err_c = vehicles.set_winch_length(chain, 50)
+    assert(ok_c == nil and err_c ~= nil, "TowChain must reject set_winch_length in same turn")
+    assert(vehicles.detach_vehicle_joint(chain))
+
+    -- Ambiguous target (both vehicle_b and world_ref) must error.
+    local ok_amb = pcall(function()
+        vehicles.attach_vehicle_joint({ kind = "tow-chain", vehicle_a = a, vehicle_b = b, world_ref = 0x1234, rest_length = 120 })
+    end)
+    assert(not ok_amb, "ambiguous vehicle_b + world_ref must be rejected")
+
+    -- Winch with omitted winch_speed defaults to 64.0 and accepts set_winch_length in same turn.
+    local winch = assert(vehicles.attach_vehicle_joint({ kind = "winch", vehicle_a = a, vehicle_b = b, rest_length = 120 }))
+    assert(vehicles.set_winch_length(winch, 60))
+    assert(vehicles.detach_vehicle_joint(winch))
+end
+"#;
+    let js_src = r#"
+function onInit() {
+    nvforever.vehicles.defineVehicle({
+        vehicleKey: "b",
+        name: "B",
+        asset: "assets/b.glb",
+        driveKind: "wheeled",
+        mass: 900,
+        halfExtents: { x: 40, y: 80, z: 20 },
+        wheels: [],
+        seats: [{ role: "driver", localPos: { x: 0, y: 0, z: 10 }, exitOffset: { x: -80, y: 0, z: 20 } }],
+    });
+    const a = nvforever.vehicles.spawnVehicle("b", { x: 0, y: 200, z: 40 }, { x: 0, y: 0, z: 0, w: 1 });
+    const b = nvforever.vehicles.spawnVehicle("b", { x: 0, y: 0, z: 40 }, { x: 0, y: 0, z: 0, w: 1 });
+
+    const hitch = nvforever.vehicles.attachVehicleJoint({ kind: "hitch", vehicleA: a, vehicleB: b });
+    let threw = false;
+    try { nvforever.vehicles.setWinchLength(hitch, 50); } catch (_) { threw = true; }
+    if (!threw) throw new Error("Hitch must reject setWinchLength in same turn");
+    nvforever.vehicles.detachVehicleJoint(hitch);
+
+    const chain = nvforever.vehicles.attachVehicleJoint({ kind: "tow-chain", vehicleA: a, vehicleB: b, restLength: 120 });
+    threw = false;
+    try { nvforever.vehicles.setWinchLength(chain, 50); } catch (_) { threw = true; }
+    if (!threw) throw new Error("TowChain must reject setWinchLength in same turn");
+    nvforever.vehicles.detachVehicleJoint(chain);
+
+    threw = false;
+    try {
+        nvforever.vehicles.attachVehicleJoint({ kind: "tow-chain", vehicleA: a, vehicleB: b, worldRef: 0x1234, restLength: 120 });
+    } catch (_) { threw = true; }
+    if (!threw) throw new Error("ambiguous vehicleB + worldRef must be rejected");
+
+    const winch = nvforever.vehicles.attachVehicleJoint({ kind: "winch", vehicleA: a, vehicleB: b, restLength: 120 });
+    nvforever.vehicles.setWinchLength(winch, 60);
+    nvforever.vehicles.detachVehicleJoint(winch);
+}
+"#;
+    for (runtime, file, src) in [("luau", "main.luau", luau_src), ("js", "main.js", js_src)] {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(file), src).unwrap();
+        fs::write(
+            dir.path().join("codemod.toml"),
+            format!(
+                r#"id = "p2d1-subkind-{runtime}"
+name = "Phase 2D.1 subkind check"
+version = "1.0.0"
+api = "0.2"
+runtime = "{runtime}"
+scripts = ["{file}"]
+authors = ["Test"]
+license = "MIT"
+description = "Verifies same-turn winch subkind & ambiguous target rejection"
+permissions = ["vehicles.control"]
+function-prefix = "P2d1_"
+"#
+            ),
+        )
+        .unwrap();
+        let pkg = Package::open(dir.path()).unwrap();
+        let world = WorldFixture::new();
+        let mut h = host();
+        let rec = Arc::new(RecordingPhase2dHost::default());
+        h.set_phase2d_host(Arc::clone(&rec) as Arc<dyn Phase2dHost>).unwrap();
+        let mut game = world.game();
+        h.load_package_in_game(&pkg, dir.path(), None, &mut game)
+            .unwrap_or_else(|e| panic!("same-turn subkind/ambiguous test failed for {runtime}: {e:#}"));
+        let cmds = normalize_commands(&rec.snapshot());
+        assert!(
+            cmds.iter().any(|c| c == "attach-joint:Winch:120:0:64"),
+            "expected omitted winch_speed to default to 64 for {runtime}, got {cmds:?}"
+        );
+    }
+}

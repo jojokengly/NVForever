@@ -3388,6 +3388,11 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
             let target = {
                 let vb_val = t.get::<Value>("vehicle_b")?;
                 let wr_opt = opt_u32(&t, "world_ref")?;
+                if !vb_val.is_nil() && wr_opt.is_some() {
+                    return Err(Error::runtime(
+                        "attach_vehicle_joint cannot specify both vehicle_b and world_ref",
+                    ));
+                }
                 if !vb_val.is_nil() {
                     vehicles::VehicleJointTarget::Vehicle(handle(&vb_val)?)
                 } else if let Some(wr) = wr_opt {
@@ -3415,6 +3420,11 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
             } else {
                 128.0
             };
+            let default_winch_speed = if matches!(kind, vehicles::VehicleJointKind::Winch) {
+                64.0
+            } else {
+                0.0
+            };
             let spec = vehicles::VehicleJointSpec {
                 kind,
                 vehicle_a,
@@ -3423,7 +3433,7 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
                 anchor_b,
                 rest_length: opt_f32(&t, "rest_length")?.unwrap_or(default_rest),
                 break_force: opt_f32(&t, "break_force")?.unwrap_or(0.0),
-                winch_speed: opt_f32(&t, "winch_speed")?.unwrap_or(0.0),
+                winch_speed: opt_f32(&t, "winch_speed")?.unwrap_or(default_winch_speed),
             };
             match vehicles::attach_vehicle_joint(spec) {
                 Ok(h) => wrap_handle(lua, h),
