@@ -87,8 +87,8 @@ struct Phase3aInner {
     entity_owners: BTreeMap<HandleToken, OwnerScope>,
     /// Handles retired/evicted externally awaiting `ScopeState::drain_finished_handles`.
     finished_handles: Vec<(OwnerScope, HandleToken)>,
-    /// Inbound per-`(sender_peer, mod_id)` rate/bandwidth limiter.
-    inbound_limiter: BTreeMap<(u8, String), ModRateBucket>,
+    /// Inbound per-`(peer_id, mod_id)` rate/bandwidth limiter.
+    inbound_limiter: BTreeMap<(u32, String), ModRateBucket>,
     /// Outbound wire packets awaiting transmission by `coop::codemod_sync`.
     outbound: VecDeque<OutboundPacket>,
     /// Pending local events (e.g. from local host mutations or loopback).
@@ -270,11 +270,11 @@ impl Phase3aInner {
             .any(|r| r.mod_id == local.mod_id && r.version == local.version && r.sha256 == local.sha256)
     }
 
-    fn check_inbound_rate(&mut self, sender_peer: u8, mod_id: &str, bytes: usize) -> bool {
+    fn check_inbound_rate(&mut self, peer_key: u32, mod_id: &str, bytes: usize) -> bool {
         let now = Instant::now();
         let bucket = self
             .inbound_limiter
-            .entry((sender_peer, mod_id.to_owned()))
+            .entry((peer_key, mod_id.to_owned()))
             .or_insert_with(|| ModRateBucket::new(now));
         bucket.try_consume(now, bytes)
     }
@@ -499,9 +499,7 @@ impl Phase3aBridge {
         let mut inner = self.lock();
         inner.peer_manifests.remove(&peer_id);
         inner.peers.retain(|p| p.peer_id != peer_id);
-        if let Ok(pid_u8) = u8::try_from(peer_id) {
-            inner.inbound_limiter.retain(|(p, _), _| *p != pid_u8);
-        }
+        inner.inbound_limiter.retain(|(p, _), _| *p != peer_id);
         EventV03::PeerLeft { peer_id }
     }
 
@@ -589,57 +587,98 @@ impl Phase3aBridge {
             }
         }
 
-        // Enforce inbound per-(sender_peer, mod_id) rate & bandwidth budget.
-        let (rate_mod, rate_bytes): (&str, usize) = match &wire {
-            CodemodWireMsg::ManifestHandshake { mods } => ("__handshake__", mods.len() * 64 + 16),
-            CodemodWireMsg::ChannelMsg {
-                mod_id,
-                channel,
-                payload,
-                ..
-            } => (mod_id.as_str(), channel.len().saturating_add(payload.len())),
-            CodemodWireMsg::StateSet {
-                mod_id,
-                table_key,
-                entry_key,
-                value,
-            } => (
-                mod_id.as_str(),
-                table_key
-                    .len()
-                    .saturating_add(entry_key.len())
-                    .saturating_add(value.len()),
-            ),
-            CodemodWireMsg::StateDelete {
-                mod_id,
-                table_key,
-                entry_key,
-            } => (mod_id.as_str(), table_key.len().saturating_add(entry_key.len())),
-            CodemodWireMsg::StateSnapshot { mod_id, entries } => {
-                let b: usize = entries
-                    .iter()
-                    .map(|(t, k, v)| t.len() + k.len() + v.len())
-                    .sum();
-                (mod_id.as_str(), b.min(65_536))
+        // Enforce inbound per-(peer, mod_id) rate & bandwidth budget:
+        // - On host: ALL guest-to-host packets are rate-limited by `(authoritative_sender, mod_id)`.
+        // - On client: `ChannelMsg` is rate-limited by `(wire_sender, mod_id)` so one relayed guest
+        //   cannot starve another guest or the host; `ManifestHandshake` is limited on peer 0;
+        //   authoritative host replication packets (`State*`, `Entity*`, `ModRetired`) from host
+        //   peer 0 are exempt from the 64 KiB/s channel bucket (bounded by 256 state / 128 entity
+        //   caps and host outbound rate limiting) so >64 KiB join/RelReset snapshots never drop.
+        let rate_check: Option<(u32, &str, usize)> = if inner.is_host {
+            let (rate_mod, rate_bytes): (&str, usize) = match &wire {
+                CodemodWireMsg::ManifestHandshake { mods } => {
+                    ("__handshake__", mods.len() * 64 + 16)
+                }
+                CodemodWireMsg::ChannelMsg {
+                    mod_id,
+                    channel,
+                    payload,
+                    ..
+                } => (mod_id.as_str(), channel.len().saturating_add(payload.len())),
+                CodemodWireMsg::StateSet {
+                    mod_id,
+                    table_key,
+                    entry_key,
+                    value,
+                } => (
+                    mod_id.as_str(),
+                    table_key
+                        .len()
+                        .saturating_add(entry_key.len())
+                        .saturating_add(value.len()),
+                ),
+                CodemodWireMsg::StateDelete {
+                    mod_id,
+                    table_key,
+                    entry_key,
+                } => (mod_id.as_str(), table_key.len().saturating_add(entry_key.len())),
+                CodemodWireMsg::StateSnapshot { mod_id, entries } => {
+                    let b: usize = entries
+                        .iter()
+                        .map(|(t, k, v)| t.len() + k.len() + v.len())
+                        .sum();
+                    (mod_id.as_str(), b.min(65_536))
+                }
+                CodemodWireMsg::EntityUpdate {
+                    mod_id,
+                    entity_key,
+                    meta,
+                    ..
+                } => (
+                    mod_id.as_str(),
+                    40usize
+                        .saturating_add(entity_key.len())
+                        .saturating_add(meta.len()),
+                ),
+                CodemodWireMsg::EntityRemove { mod_id, entity_key } => {
+                    (mod_id.as_str(), entity_key.len().saturating_add(16))
+                }
+                CodemodWireMsg::ModRetired { mod_id } => (mod_id.as_str(), 16),
+            };
+            Some((authoritative_sender, rate_mod, rate_bytes))
+        } else {
+            match &wire {
+                CodemodWireMsg::ChannelMsg {
+                    mod_id,
+                    channel,
+                    sender_peer: wire_sender,
+                    payload,
+                    ..
+                } => Some((
+                    *wire_sender,
+                    mod_id.as_str(),
+                    channel.len().saturating_add(payload.len()),
+                )),
+                CodemodWireMsg::ManifestHandshake { mods } => {
+                    Some((authoritative_sender, "__handshake__", mods.len() * 64 + 16))
+                }
+                CodemodWireMsg::StateSet { .. }
+                | CodemodWireMsg::StateDelete { .. }
+                | CodemodWireMsg::StateSnapshot { .. }
+                | CodemodWireMsg::EntityUpdate { .. }
+                | CodemodWireMsg::EntityRemove { .. }
+                | CodemodWireMsg::ModRetired { .. }
+                    if sender_peer == 0 =>
+                {
+                    None
+                }
+                _ => Some((authoritative_sender, "__invalid__", 64)),
             }
-            CodemodWireMsg::EntityUpdate {
-                mod_id,
-                entity_key,
-                meta,
-                ..
-            } => (
-                mod_id.as_str(),
-                40usize
-                    .saturating_add(entity_key.len())
-                    .saturating_add(meta.len()),
-            ),
-            CodemodWireMsg::EntityRemove { mod_id, entity_key } => {
-                (mod_id.as_str(), entity_key.len().saturating_add(16))
-            }
-            CodemodWireMsg::ModRetired { mod_id } => (mod_id.as_str(), 16),
         };
-        if !inner.check_inbound_rate(sender_peer, rate_mod, rate_bytes) {
-            return events;
+        if let Some((peer_key, rate_mod, rate_bytes)) = rate_check {
+            if !inner.check_inbound_rate(peer_key, rate_mod, rate_bytes) {
+                return events;
+            }
         }
 
         match wire {
@@ -1889,15 +1928,16 @@ mod tests {
         }
         assert!(accepted <= 64, "inbound rate limiter must cap flood at <= 64 msgs/s, got {accepted}");
 
-        // Finding #4 & #6: >32 KiB replicated state (20 x 3000B = 60 KiB) syncs cleanly via
-        // paginated StateSnapshot + overflow StateSet on on_rel_reset!
+        // Finding #4 & #6 & R2: >75 KiB replicated state (26 x 3000B = 78 KiB) AND 80 replicated
+        // entities sync 100% intact on client join / on_rel_reset without hitting the 64 KiB/s
+        // channel rate limiter!
         let owner = OwnerScope {
             session: SessionEpoch(1),
             mod_id: Arc::from("coop-demo"),
             tier: TierKind::Gameplay,
             generation: InstanceGeneration(1),
         };
-        for i in 0..20 {
+        for i in 0..26 {
             host_bridge.apply_actions(&[Phase3aAction::Command {
                 owner: owner.clone(),
                 command: Phase3aCommand::SetReplicatedState {
@@ -1907,22 +1947,88 @@ mod tests {
                 },
             }]);
         }
+        for i in 1..=80u64 {
+            host_bridge.apply_actions(&[Phase3aAction::Command {
+                owner: owner.clone(),
+                command: Phase3aCommand::RegisterReplicatedEntity {
+                    token: HandleToken::new(100 + i).unwrap(),
+                    spec: ReplicatedEntitySpec {
+                        entity_key: format!("ent-{i:03}"),
+                        kind: ReplicatedEntityKind::Prop,
+                        pos: [i as f32, 0.0, 0.0],
+                        rot: [0.0, 0.0, 0.0, 1.0],
+                        vel: [0.0; 3],
+                        meta: b"ok".to_vec(),
+                    },
+                },
+            }]);
+        }
         let _ = host_bridge.drain_outbound();
         host_bridge.on_rel_reset(1);
         let reset_pkts = host_bridge.drain_outbound();
-        assert!(reset_pkts.len() >= 12, "60 KiB snapshot must split into snapshot + overflow StateSet packets");
+        assert!(reset_pkts.len() >= 95, "78 KiB KV + 80 entities must split cleanly");
         for pkt in reset_pkts {
-            // Every single packet must encode cleanly within CODEMOD_REL_MAX_MSG!
             assert!(pkt.wire.encode().is_some(), "every paginated snapshot packet must encode");
             let _ = client_bridge.ingest_wire(0, true, pkt.wire);
         }
-        for i in 0..20 {
+        for i in 0..26 {
             assert_eq!(
                 client_bridge.get_replicated_state("coop-demo", "big", &format!("entry-{i:02}")),
                 Some(vec![i as u8; 3000]),
-                "overflow entry {i} must arrive intact"
+                "78 KiB overflow entry {i} must arrive intact"
             );
         }
+        for i in 1..=80u64 {
+            assert!(
+                client_bridge
+                    .get_replicated_entity("coop-demo", &format!("ent-{i:03}"))
+                    .is_some(),
+                "replicated entity {i} of 80 must arrive intact"
+            );
+        }
+
+        // R2: Client ChannelMsg rate limiting isolates distinct wire_sender peers so a flood
+        // from relayed peer 2 cannot starve peer 3 or host peer 0!
+        let mut p2_accepted = 0usize;
+        for _ in 0..80 {
+            let e = client_bridge.ingest_wire(
+                0,
+                false,
+                CodemodWireMsg::ChannelMsg {
+                    mod_id: "coop-demo".into(),
+                    channel: "spam".into(),
+                    target_peer: Some(1),
+                    sender_peer: 2,
+                    payload: b"flood".to_vec(),
+                },
+            );
+            p2_accepted += e.len();
+        }
+        assert!(p2_accepted <= 64, "peer 2 flood must be capped at <= 64, got {p2_accepted}");
+        let p3_ev = client_bridge.ingest_wire(
+            0,
+            false,
+            CodemodWireMsg::ChannelMsg {
+                mod_id: "coop-demo".into(),
+                channel: "chat".into(),
+                target_peer: Some(1),
+                sender_peer: 3,
+                payload: b"hello-from-p3".to_vec(),
+            },
+        );
+        assert_eq!(p3_ev.len(), 1, "peer 3 must not be starved by peer 2 flood");
+        let host_ev = client_bridge.ingest_wire(
+            0,
+            true,
+            CodemodWireMsg::ChannelMsg {
+                mod_id: "coop-demo".into(),
+                channel: "chat".into(),
+                target_peer: Some(1),
+                sender_peer: 0,
+                payload: b"hello-from-host".to_vec(),
+            },
+        );
+        assert_eq!(host_ev.len(), 1, "host channel must not be starved by peer 2 flood");
 
         // Finding #6: Host SendToPeer(0) loops back via pending_events.
         host_bridge.apply_actions(&[Phase3aAction::Command {
