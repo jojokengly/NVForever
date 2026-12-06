@@ -721,15 +721,29 @@ pub fn menu_code(page: Page, repairing: bool, modding: bool) -> u16 {
 /// While the Pip-Boy is up, the scripts' open menu is its page's code ([`menu_code`];
 /// it opens as the inventory, 1002, `crate::script::engine_menu_opened`). Logged:
 /// `pipboy: menu code <code>`.
-fn report_menu(pip: Res<PipBoy>, repair: Res<repair::PipRepair>, modding: Res<item_mod::PipItemMod>, script: Option<ResMut<crate::script::ScriptState>>) {
+fn report_menu(
+    pip: Res<PipBoy>,
+    repair: Res<repair::PipRepair>,
+    modding: Res<item_mod::PipItemMod>,
+    mut sim: Option<ResMut<crate::sim::SimState>>,
+    script: Option<ResMut<crate::script::ScriptState>>,
+) {
     if !pip.opening() || pip.live {
         return;
     }
     let Some(rt) = script.and_then(|s| s.into_inner().rt.as_mut()) else { return };
+    crate::menu::publish_pipboy_sub_menu_picks(&mut rt.game, Some(&repair), Some(&modding), false);
     let code = menu_code(pip.page, repair.is_open(), modding.is_open());
-    if rt.game.menu != Some(code) && rt.game.set_pipboy_menu(code) {
-        info!("pipboy: menu code {code}");
+    if rt.game.menu != Some(code) {
+        let changed = match sim.as_deref_mut() {
+            Some(sim) => crate::script::with_world(rt, sim, |rt| rt.game.set_pipboy_menu(code)),
+            None => rt.game.set_pipboy_menu(code),
+        };
+        if changed {
+            info!("pipboy: menu code {code}");
+        }
     }
+    crate::menu::publish_pipboy_sub_menu_picks(&mut rt.game, Some(&repair), Some(&modding), true);
 }
 
 /// The `GetPipBoyMode` transition override for the current Pip-Boy animation phase:
@@ -1590,6 +1604,99 @@ mod tests {
             world.resource_mut::<PipBoy>().warming.as_mut().unwrap().covered = true;
             world.run_system_once(report_menu).unwrap();
             assert_eq!(world.resource::<crate::script::ScriptState>().rt.as_ref().unwrap().game.menu, None);
+        }
+    }
+
+    #[test]
+    fn item_mod_menu_open_handler_sees_target_weapon_ref_and_live_world() {
+        use bevy::ecs::system::RunSystemOnce;
+        use fnv_game::game::RunCtx;
+        use fnv_script::vm::XVal;
+        use fnv_sim::inventory::Extra;
+        use fnv_sim::FormId;
+
+        const GUN: FormId = FormId(0x0000_434F);
+        let mut script = crate::script::ScriptState::over_no_plugins();
+        {
+            let rt = script.rt.as_mut().unwrap();
+            let files = fnv_ui::MemSource::default().with(
+                "menus/hud.xml",
+                r#"<menu name="HUDMainMenu"><class>&HUDMainMenu;</class><_OpenRef>0</_OpenRef><_OpenStr>-1</_OpenStr><_OpenMods>-1</_OpenMods><_CloseRef>0</_CloseRef></menu>"#,
+            );
+            fnv_game::ui_loading::load(&mut rt.game, Box::new(files), ["menus/hud.xml".to_owned()]);
+            rt.game.run_query(
+                &format!(
+                    r#"Begin Function {{}}
+                        SetWeaponRequiredStrength 3 {id:#x}
+                        SetOnMenuOpenEventHandler (Begin Function {{int menu}}
+                            ref rWeap
+                            rWeap = GetMenuTargetRef 1061
+                            SetUIFloat "HUDMainMenu/_OpenRef" (IsFormValid rWeap)
+                            SetUIFloat "HUDMainMenu/_OpenStr" (rWeap.GetWeaponRequiredStrength)
+                            SetUIFloat "HUDMainMenu/_OpenMods" (rWeap.GetWeaponRefModFlags)
+                        End) 1 1061
+                        SetOnMenuCloseEventHandler (Begin Function {{int menu}}
+                            ref rWeap
+                            rWeap = GetMenuTargetRef 1061
+                            SetUIFloat "HUDMainMenu/_CloseRef" (IsFormValid rWeap)
+                        End) 1 1061
+                    End"#,
+                    id = GUN.0
+                ),
+                RunCtx::default(),
+            ).unwrap();
+            rt.game.open_menu(menus::INVENTORY);
+        }
+
+        let mut gun = crate::sim::test_world::item_base(GUN.0);
+        if let fnv_sim::forms::BaseData::Item(item) = &mut gun.data {
+            item.kind = fnv_sim::forms::ItemKind::Weapon;
+        }
+        let mut sim = crate::sim::test_world::sim(vec![gun], vec![]);
+        sim.world.add_item(FormId::PLAYER_REF, GUN, 1).unwrap();
+        assert!(sim.world.inventory_mut(FormId::PLAYER_REF).unwrap().set_mods_one(GUN, Extra::default(), 5));
+
+        let mut world = World::new();
+        world.insert_resource(sim);
+        world.insert_resource(script);
+        world.insert_resource(repair::PipRepair::default());
+        world.insert_resource(item_mod::PipItemMod(Some(item_mod::Session {
+            offer: item_mod::Offer {
+                item: GUN,
+                extra: Extra { mods: 5, ..Extra::default() },
+                name: "10mm Pistol +".into(),
+                icon: None,
+                choices: Vec::new(),
+            },
+            first: 0,
+            selected: 0,
+        })));
+        world.insert_resource(PipBoy { page: Page::Items, phase: Phase::Up, ..default() });
+
+        // Opening ItemModMenu (1061) must publish the target weapon ref and swap the live world
+        // BEFORE OnMenuOpen(1061) fires, even when publish_menu_picks has not run yet.
+        world.run_system_once(report_menu).unwrap();
+        {
+            let rt = world.resource::<crate::script::ScriptState>().rt.as_ref().unwrap();
+            assert_eq!(rt.game.menu, Some(menus::ITEM_MOD));
+            assert_eq!(rt.game.ui_tree.get_float("HUDMainMenu/_OpenRef"), Some(1.0));
+            assert_eq!(rt.game.ui_tree.get_float("HUDMainMenu/_OpenStr"), Some(3.0));
+            assert_eq!(rt.game.ui_tree.get_float("HUDMainMenu/_OpenMods"), Some(5.0));
+        }
+
+        // Closing ItemModMenu must let OnMenuClose(1061) still read GetMenuTargetRef 1061,
+        // then clear the closed menu's picks afterwards.
+        world.resource_mut::<item_mod::PipItemMod>().0 = None;
+        world.run_system_once(report_menu).unwrap();
+        {
+            let mut state = world.resource_mut::<crate::script::ScriptState>();
+            let rt = state.rt.as_mut().unwrap();
+            assert_eq!(rt.game.menu, Some(menus::INVENTORY));
+            assert_eq!(rt.game.ui_tree.get_float("HUDMainMenu/_CloseRef"), Some(1.0));
+            assert_eq!(
+                rt.game.run_query("Begin Function {}\nSetFunctionValue (GetMenuTargetRef 1061)\nEnd", RunCtx::default()).unwrap(),
+                XVal::Ref(0)
+            );
         }
     }
 
