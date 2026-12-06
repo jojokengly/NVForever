@@ -1928,8 +1928,15 @@ impl Combat {
     }
 
     pub fn sight_fov(&self) -> Option<(FormId, f32)> {
+        self.sight_fov_with(None)
+    }
+
+    /// The weapon in use and its effective Sight FOV (degrees), honoring live
+    /// `SetSightFOV` / `SetWeaponSightFOV` (`DNAM/sight_fov`) overrides when `game` is given.
+    pub fn sight_fov_with(&self, game: Option<&fnv_game::Game<'_>>) -> Option<(FormId, f32)> {
         let w = self.weapon.filter(|_| !self.melee)?;
-        let fov = self.player_stats(w)?.sight_fov;
+        let base = self.player_stats(w)?.sight_fov;
+        let fov = game.and_then(|g| g.weapon_sight_fov_override(w)).unwrap_or(base);
         (fov > 0.0).then_some((w, fov))
     }
 

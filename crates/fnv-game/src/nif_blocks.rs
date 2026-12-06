@@ -329,6 +329,50 @@ impl SceneMirror {
         true
     }
 
+    /// Remove an attached model's root subtree from `r`'s `view` mirror tree when detached
+    /// so subsequent re-attaches (e.g. swapping between two weapons that share an
+    /// `AttachModel` NIF) immediately expose fresh unmodified node names [design].
+    pub(crate) fn detach_nodes_now(&mut self, r: FormId, view: ModelView, what: &str) {
+        let Some((suffix, path)) = attach_spec(what) else { return };
+        let Some(root_name) = self
+            .model_nodes
+            .get(&path)
+            .and_then(|nodes| nodes.iter().find(|n| n.parent.is_none()))
+            .map(|n| format!("{}{suffix}", n.name))
+        else {
+            return;
+        };
+        let view = self.resolve_view(r, view);
+        let Some(t) = self.trees.get_mut(&(r, view)) else { return };
+        let Some(root_idx) = find(t, &root_name) else { return };
+        let mut drop_node = vec![false; t.len()];
+        drop_node[root_idx] = true;
+        loop {
+            let mut changed = false;
+            for (i, n) in t.iter().enumerate() {
+                if !drop_node[i] && n.parent.is_some_and(|p| p < drop_node.len() && drop_node[p]) {
+                    drop_node[i] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let mut remap = vec![None; t.len()];
+        let mut next = Vec::with_capacity(t.len());
+        for (i, n) in t.drain(..).enumerate() {
+            if !drop_node[i] {
+                remap[i] = Some(next.len());
+                next.push(n);
+            }
+        }
+        for n in &mut next {
+            n.parent = n.parent.and_then(|p| remap.get(p).copied().flatten());
+        }
+        *t = next;
+    }
+
     /// Whether the engine should tell the player's tree and those of the references
     /// scripts created (actors placed with PlaceAtMe, dropped items) every frame, watched
     /// or not, so a script's first read finds them: decided from the load order when the

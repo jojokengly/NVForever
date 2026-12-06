@@ -300,3 +300,26 @@ fn remove_and_set_scope_model_path_drive_player_scope() {
     assert!(scope.on);
     assert_eq!(scope.model.as_deref(), Some("interface/hud/custom_scope.nif"));
 }
+
+#[test]
+fn set_sight_fov_overrides_aim_zoom_and_get_sight_fov() {
+    let mut app = fixture();
+    equip(&mut app, SCOPED);
+    check(&mut app, SCOPED, true);
+    let baseline = app.world().resource::<Scope>().sight_fov;
+    assert!((baseline - 25.0).abs() < 1e-4, "baseline sight_fov should match ESM stats (25.0), got {baseline}");
+
+    // SetSightFOV / GetSightFOV (JIP aliases for DNAM/sight_fov) drive aim_zoom::zoom live.
+    query(&mut app, "SetSightFOV 75.0 ScopedGun");
+    assert_eq!(query(&mut app, "SetFunctionValue (GetSightFOV ScopedGun)"), XVal::Num(75.0));
+    let world = app.world_mut();
+    world.resource_mut::<Time<Real>>().advance_by(Duration::from_secs_f32(ZOOM_SECONDS));
+    world.run_system_once(zoom).unwrap();
+    let scope = world.resource::<Scope>();
+    assert!(scope.on);
+    assert!(
+        (scope.sight_fov - 75.0).abs() < 1e-4,
+        "expected SetSightFOV 75.0 to update Scope::sight_fov, got {}",
+        scope.sight_fov
+    );
+}

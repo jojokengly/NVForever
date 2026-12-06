@@ -251,7 +251,7 @@ fn weapon_field(name: &str) -> Option<(&'static str, &'static str)> {
         "getweaponrumbleleftmotor" => ("DNAM", "rumble_left_motor_strength"),
         "getweaponrumblerightmotor" => ("DNAM", "rumble_right_motor_strength"),
         "getweaponrumblewavelength" => ("DNAM", "rumble_wavelength"),
-        "getweaponsightfov" => ("DNAM", "sight_fov"),
+        "getsightfov" | "getweaponsightfov" => ("DNAM", "sight_fov"),
         "getweaponsightusage" => ("DNAM", "sight_usage"),
         "getweaponskill" => ("DNAM", "skill"),
         "getweaponspread" => ("DNAM", "spread"),
@@ -361,6 +361,23 @@ impl Game<'_> {
             .or_else(|| self.field_overrides.get(&(original, key.into())))?;
         match value {
             XVal::Num(n) if n.is_finite() => Some((n.trunc() as i64 as u64 & 0xFFFF_FFFF) as u32),
+            _ => None,
+        }
+    }
+
+    /// Session `DNAM/sight_fov` override for a `WEAP` (clone-first, original fallback),
+    /// from `SetSightFOV` / `SetWeaponSightFOV`. Returns `None` for non-weapons, absent
+    /// edits, or non-finite values [design].
+    pub fn weapon_sight_fov_override(&self, weapon: FormId) -> Option<f32> {
+        let original = self.unclone(weapon);
+        if self.data.sig(original) != Some(*b"WEAP") {
+            return None;
+        }
+        let key = "DNAM/sight_fov";
+        let value = self.field_overrides.get(&(weapon, key.into()))
+            .or_else(|| self.field_overrides.get(&(original, key.into())))?;
+        match value {
+            XVal::Num(n) if n.is_finite() => Some(*n as f32),
             _ => None,
         }
     }

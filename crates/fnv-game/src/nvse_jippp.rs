@@ -51,6 +51,10 @@ pub struct RuntimeNode {
 pub struct JipppState {
     /// The runtime node lists, by base form or reference.
     pub nodes: HashMap<FormId, Vec<RuntimeNode>>,
+    /// Base `WEAP` form whose `AttachModel` entries were last replayed onto `PLAYER_REF`,
+    /// so swapping between two weapons that attach the same NIF still tears down the
+    /// previous weapon's mutated instance and spawns a fresh one.
+    replayed_weapon: Option<FormId>,
     /// Base-WEAP `AttachModel` `(target, model)` entries currently replayed onto
     /// `PLAYER_REF`'s drawn weapon hierarchy so unequipping/swapping detaches them cleanly.
     replayed_weapon_attachments: Vec<(String, String)>,
@@ -137,16 +141,18 @@ impl Game<'_> {
             &[ModelView::Reference]
         };
 
+        let weapon_changed = equipped_weapon != self.jippp.replayed_weapon;
         let prev = std::mem::take(&mut self.jippp.replayed_weapon_attachments);
         for (target, model) in &prev {
-            if !wanted.iter().any(|w| w.0 == *target && w.1 == *model) {
+            if weapon_changed || !wanted.iter().any(|w| w.0 == *target && w.1 == *model) {
                 for &v in views {
                     self.scene.attachment_change(FormId::PLAYER_REF, v, target, model, 2);
+                    self.scene.detach_nodes_now(FormId::PLAYER_REF, v, model);
                 }
             }
         }
         for (target, model) in &wanted {
-            if !prev.iter().any(|p| p.0 == *target && p.1 == *model) {
+            if weapon_changed || !prev.iter().any(|p| p.0 == *target && p.1 == *model) {
                 self.scene.want_model(model);
                 for &v in views {
                     self.scene.attachment_change(FormId::PLAYER_REF, v, target, model, 3);
@@ -156,6 +162,7 @@ impl Game<'_> {
                 self.scene.attach_nodes_now(FormId::PLAYER_REF, v, target, model);
             }
         }
+        self.jippp.replayed_weapon = equipped_weapon;
         self.jippp.replayed_weapon_attachments = wanted;
     }
 }
