@@ -415,90 +415,89 @@ fn sample_quat_track(
 /// Evaluate multi-clip blend tree for a rig and return per-node blended local `Transform`s.
 pub fn evaluate_rig_blend_tree(rig: &LiveSkinnedRig) -> BTreeMap<usize, Transform> {
     let mut out = rig.node_base_transforms.clone();
-    if rig.active_clips.is_empty() {
-        return out;
-    }
 
-    // Accumulate weighted translation, rotation (shortest-arc hemisphere), and scale per node.
-    struct Accum {
-        t_sum: Vec3,
-        t_w: f32,
-        r_ref: Option<Quat>,
-        r_sum: Vec4,
-        r_w: f32,
-        s_sum: Vec3,
-        s_w: f32,
-    }
-    let mut accums: BTreeMap<usize, Accum> = BTreeMap::new();
-
-    for layer in &rig.active_clips {
-        let w = layer.current_weight.clamp(0.0, 1.0);
-        if w <= 1e-5 {
-            continue;
+    if !rig.active_clips.is_empty() {
+        // Accumulate weighted translation, rotation (shortest-arc hemisphere), and scale per node.
+        struct Accum {
+            t_sum: Vec3,
+            t_w: f32,
+            r_ref: Option<Quat>,
+            r_sum: Vec4,
+            r_w: f32,
+            s_sum: Vec3,
+            s_w: f32,
         }
-        let Some(anim) = rig.animations.get(layer.clip_index) else {
-            continue;
-        };
-        for ch in &anim.channels {
-            let (t, r, s) = evaluate_channel(ch, layer.time);
-            let entry = accums.entry(ch.target_node).or_insert(Accum {
-                t_sum: Vec3::ZERO,
-                t_w: 0.0,
-                r_ref: None,
-                r_sum: Vec4::ZERO,
-                r_w: 0.0,
-                s_sum: Vec3::ZERO,
-                s_w: 0.0,
-            });
-            if let Some(tv) = t {
-                entry.t_sum += tv * w;
-                entry.t_w += w;
+        let mut accums: BTreeMap<usize, Accum> = BTreeMap::new();
+
+        for layer in &rig.active_clips {
+            let w = layer.current_weight.clamp(0.0, 1.0);
+            if w <= 1e-5 {
+                continue;
             }
-            if let Some(mut rv) = r {
-                if let Some(r_ref) = entry.r_ref {
-                    if r_ref.dot(rv) < 0.0 {
-                        rv = -rv;
-                    }
-                } else {
-                    entry.r_ref = Some(rv);
+            let Some(anim) = rig.animations.get(layer.clip_index) else {
+                continue;
+            };
+            for ch in &anim.channels {
+                let (t, r, s) = evaluate_channel(ch, layer.time);
+                let entry = accums.entry(ch.target_node).or_insert(Accum {
+                    t_sum: Vec3::ZERO,
+                    t_w: 0.0,
+                    r_ref: None,
+                    r_sum: Vec4::ZERO,
+                    r_w: 0.0,
+                    s_sum: Vec3::ZERO,
+                    s_w: 0.0,
+                });
+                if let Some(tv) = t {
+                    entry.t_sum += tv * w;
+                    entry.t_w += w;
                 }
-                entry.r_sum += Vec4::new(rv.x, rv.y, rv.z, rv.w) * w;
-                entry.r_w += w;
+                if let Some(mut rv) = r {
+                    if let Some(r_ref) = entry.r_ref {
+                        if r_ref.dot(rv) < 0.0 {
+                            rv = -rv;
+                        }
+                    } else {
+                        entry.r_ref = Some(rv);
+                    }
+                    entry.r_sum += Vec4::new(rv.x, rv.y, rv.z, rv.w) * w;
+                    entry.r_w += w;
+                }
+                if let Some(sv) = s {
+                    entry.s_sum += sv * w;
+                    entry.s_w += w;
+                }
             }
-            if let Some(sv) = s {
-                entry.s_sum += sv * w;
-                entry.s_w += w;
+        }
+
+        for (node_idx, acc) in accums {
+            let Some(base) = rig.node_base_transforms.get(&node_idx).copied() else {
+                continue;
+            };
+            let mut tf = base;
+            if acc.t_w > 1e-5 {
+                let blended = acc.t_sum / acc.t_w;
+                tf.translation = base.translation.lerp(blended, acc.t_w.clamp(0.0, 1.0));
             }
+            if acc.r_w > 1e-5 {
+                let q = Quat::from_xyzw(acc.r_sum.x, acc.r_sum.y, acc.r_sum.z, acc.r_sum.w);
+                if q.length_squared() > 1e-12 {
+                    let blended = q.normalize();
+                    tf.rotation = base
+                        .rotation
+                        .slerp(blended, acc.r_w.clamp(0.0, 1.0))
+                        .normalize();
+                }
+            }
+            if acc.s_w > 1e-5 {
+                let blended = acc.s_sum / acc.s_w;
+                tf.scale = base.scale.lerp(blended, acc.s_w.clamp(0.0, 1.0));
+            }
+            out.insert(node_idx, tf);
         }
     }
 
-    for (node_idx, acc) in accums {
-        let Some(base) = rig.node_base_transforms.get(&node_idx).copied() else {
-            continue;
-        };
-        let mut tf = base;
-        if acc.t_w > 1e-5 {
-            let blended = acc.t_sum / acc.t_w;
-            tf.translation = base.translation.lerp(blended, acc.t_w.clamp(0.0, 1.0));
-        }
-        if acc.r_w > 1e-5 {
-            let q = Quat::from_xyzw(acc.r_sum.x, acc.r_sum.y, acc.r_sum.z, acc.r_sum.w);
-            if q.length_squared() > 1e-12 {
-                let blended = q.normalize();
-                tf.rotation = base
-                    .rotation
-                    .slerp(blended, acc.r_w.clamp(0.0, 1.0))
-                    .normalize();
-            }
-        }
-        if acc.s_w > 1e-5 {
-            let blended = acc.s_sum / acc.s_w;
-            tf.scale = base.scale.lerp(blended, acc.s_w.clamp(0.0, 1.0));
-        }
-        out.insert(node_idx, tf);
-    }
-
-    // Apply per-joint procedural overrides on top of blended clip poses.
+    // Apply per-joint procedural overrides on top of blended (or base) poses.
     for (&node_idx, ov) in &rig.joint_overrides {
         if let Some(tf) = out.get_mut(&node_idx) {
             let w = ov.weight.clamp(0.0, 1.0);
@@ -733,10 +732,17 @@ fn ragdoll_group_bones(group: RagdollBoneGroup) -> &'static [(&'static str, f32)
     }
 }
 
+type LivingActorRigQuery<'w, 's> = Query<
+    'w,
+    's,
+    (Entity, &'static ActorRig),
+    (With<LiveSkeleton>, Without<DrawOnly>, Without<Corpse>),
+>;
+
 fn resolve_actor_entity(
     actor_ref: u32,
     p2c: Option<&Phase2cBridge>,
-    rigs: &Query<(Entity, &ActorRig), (With<LiveSkeleton>, Without<DrawOnly>, Without<Corpse>)>,
+    rigs: &LivingActorRigQuery,
     player: Option<&PlayerBody>,
     skeletons: &Query<(), (With<LiveSkeleton>, Without<Corpse>)>,
 ) -> Option<Entity> {
@@ -828,6 +834,8 @@ fn drain_anim_ik_ops(
                     rig.root_transform = tf;
                     if let Ok(mut root_tf) = transforms.get_mut(rig.root) {
                         *root_tf = tf;
+                    } else {
+                        commands.entity(rig.root).insert(tf);
                     }
                 }
             }
@@ -990,20 +998,20 @@ fn apply_ik_to_rig(
     };
 
     let deltas = chain_world_deltas(&orig_pos, &solved_pos);
+    let mut accum_world_rot = Quat::IDENTITY;
     for (i, &delta_world) in deltas.iter().enumerate() {
         let node_idx = node_chain[i];
-        let parent_world_rot = rig
-            .node_parents
-            .get(&node_idx)
-            .copied()
-            .flatten()
-            .map(|p| compute_rig_node_world(rig, local_poses, p).rotation)
-            .unwrap_or(rig.root_transform.rotation);
-        let local_delta = (parent_world_rot.inverse() * delta_world * parent_world_rot).normalize();
         if let Some(tf) = local_poses.get_mut(&node_idx) {
-            let target_rot = (local_delta * tf.rotation).normalize();
-            tf.rotation = tf.rotation.slerp(target_rot, weight).normalize();
+            let base_local_rot = tf.rotation;
+            let base_parent_world_rot =
+                (world_tfs[i].rotation * base_local_rot.inverse()).normalize();
+            let parent_world_rot = (accum_world_rot * base_parent_world_rot).normalize();
+            let local_delta =
+                (parent_world_rot.inverse() * delta_world * parent_world_rot).normalize();
+            let target_rot = (local_delta * base_local_rot).normalize();
+            tf.rotation = base_local_rot.slerp(target_rot, weight).normalize();
         }
+        accum_world_rot = (delta_world * accum_world_rot).normalize();
     }
 }
 
@@ -1109,6 +1117,10 @@ fn advance_skinned_rigs_and_springs(
             }
         }
 
+        if let Ok(mut root_tf) = transforms.get_mut(rig.root) {
+            root_tf.set_if_neq(rig.root_transform);
+        }
+
         for (node_idx, tf) in local_poses {
             if let Some(&ent) = rig.node_entities.get(&node_idx) {
                 if let Ok(mut cur) = transforms.get_mut(ent) {
@@ -1124,12 +1136,12 @@ fn prepare_anim_ik_actors(
     bridge: Option<Res<Phase3eBridge>>,
     p2c: Option<Res<Phase2cBridge>>,
     mut runtime: ResMut<AnimIkRuntime>,
-    rigs: Query<(Entity, &ActorRig), (With<LiveSkeleton>, Without<DrawOnly>, Without<Corpse>)>,
+    rigs: LivingActorRigQuery,
     player: Option<Res<PlayerBody>>,
     skeletons: Query<(), (With<LiveSkeleton>, Without<Corpse>)>,
     mut overrides: ResMut<BoneOverrides>,
 ) {
-    let retired: Vec<String> = runtime.retired_override_mods.drain(..).collect();
+    let retired = std::mem::take(&mut runtime.retired_override_mods);
     for retired_mod in retired {
         overrides.clear_mod(&retired_mod);
         runtime.active_override_mods.remove(&retired_mod);
@@ -1183,7 +1195,7 @@ fn apply_anim_ik_actor_overrides(
     bridge: Option<Res<Phase3eBridge>>,
     p2c: Option<Res<Phase2cBridge>>,
     mut runtime: ResMut<AnimIkRuntime>,
-    rigs: Query<(Entity, &ActorRig), (With<LiveSkeleton>, Without<DrawOnly>, Without<Corpse>)>,
+    rigs: LivingActorRigQuery,
     player: Option<Res<PlayerBody>>,
     live_skels: Query<&LiveSkeleton, Without<Corpse>>,
     skeletons_flag: Query<(), (With<LiveSkeleton>, Without<Corpse>)>,
@@ -1203,6 +1215,10 @@ fn apply_anim_ik_actor_overrides(
     if ik_layers.is_empty() && ragdoll_layers.is_empty() {
         return;
     }
+
+    // Frame-local staging map so overlapping same-mod IK and active ragdoll layers
+    // compose cleanly on shared bones instead of clobbering each other.
+    let mut staged: HashMap<(String, Entity, u32), Transform> = HashMap::new();
 
     // 1. Apply actor-targeted procedural IK layers.
     for layer in &ik_layers {
@@ -1272,18 +1288,25 @@ fn apply_anim_ik_actor_overrides(
         let mod_key = format!("{ANIM_IK_OVERRIDE_PREFIX}{}", layer.owner.mod_id);
         runtime.active_override_mods.insert(mod_key.clone());
 
+        let mut accum_world_rot = Quat::IDENTITY;
         for (i, &delta_world) in deltas.iter().enumerate() {
             let bone_idx = bone_indices[i];
-            let Some(mut local_tf) = overrides.local_transform(root, bone_idx) else {
+            let Some(base_local_tf) = overrides.local_transform(root, bone_idx) else {
+                accum_world_rot = (delta_world * accum_world_rot).normalize();
                 continue;
             };
-            let world_rot = world_tfs[i].rotation;
-            let parent_world_rot = (world_rot * local_tf.rotation.inverse()).normalize();
+            let key = (mod_key.clone(), root, bone_idx);
+            let mut local_tf = staged.get(&key).copied().unwrap_or(base_local_tf);
+            let base_parent_world_rot =
+                (world_tfs[i].rotation * base_local_tf.rotation.inverse()).normalize();
+            let parent_world_rot = (accum_world_rot * base_parent_world_rot).normalize();
             let local_delta =
                 (parent_world_rot.inverse() * delta_world * parent_world_rot).normalize();
             let target_rot = (local_delta * local_tf.rotation).normalize();
             local_tf.rotation = local_tf.rotation.slerp(target_rot, weight).normalize();
+            staged.insert(key, local_tf);
             overrides.set_local_override(&mod_key, 1000, root, bone_idx, local_tf);
+            accum_world_rot = (delta_world * accum_world_rot).normalize();
         }
     }
 
@@ -1318,7 +1341,12 @@ fn apply_anim_ik_actor_overrides(
             let Some(bone_idx) = find_live_bone_index(skel, bone_name) else {
                 continue;
             };
-            let Some(mut local_tf) = overrides.local_transform(root, bone_idx) else {
+            let key = (mod_key.clone(), root, bone_idx);
+            let Some(mut local_tf) = staged
+                .get(&key)
+                .copied()
+                .or_else(|| overrides.local_transform(root, bone_idx))
+            else {
                 continue;
             };
             let w = (layer.spec.blend_weight * bone_share).clamp(0.0, 1.0);
@@ -1327,6 +1355,7 @@ fn apply_anim_ik_actor_overrides(
             }
             let target_rot = (deflection * local_tf.rotation).normalize();
             local_tf.rotation = local_tf.rotation.slerp(target_rot, w).normalize();
+            staged.insert(key, local_tf);
             overrides.set_local_override(&mod_key, 1100, root, bone_idx, local_tf);
         }
     }
@@ -1496,6 +1525,107 @@ mod tests {
             spring.theta.length() < 0.01,
             "spring should decay toward rest, got {:?}",
             spring.theta
+        );
+    }
+
+    #[test]
+    fn ik_3d_out_of_plane_local_rotation_composition_hits_target() {
+        let owner = OwnerScope::new(
+            fnv_codemod::modifiers::SessionEpoch(1),
+            "test",
+            fnv_codemod::modifiers::InstanceGeneration(1),
+            fnv_codemod::modifiers::TierKind::Gameplay,
+        );
+        // 3-joint chain at Bevy world positions (0,0,0) -> (0,1,0) -> (0,2,0).
+        let rig = LiveSkinnedRig {
+            owner: owner.clone(),
+            root: Entity::PLACEHOLDER,
+            root_transform: Transform::IDENTITY,
+            node_entities: BTreeMap::new(),
+            node_base_transforms: BTreeMap::from([
+                (0, Transform::from_translation(Vec3::ZERO)),
+                (1, Transform::from_translation(Vec3::new(0.0, 1.0, 0.0))),
+                (2, Transform::from_translation(Vec3::new(0.0, 1.0, 0.0))),
+            ]),
+            node_parents: BTreeMap::from([(0, None), (1, Some(0)), (2, Some(1))]),
+            named_nodes: BTreeMap::from([
+                ("Shoulder".into(), 0),
+                ("Elbow".into(), 1),
+                ("Hand".into(), 2),
+            ]),
+            animations: Vec::new(),
+            active_clips: Vec::new(),
+            joint_overrides: BTreeMap::new(),
+        };
+
+        // Target in Bevy world space: (1, 0, 1) -> in game space: to_game((1, 0, 1)) = [1, -1, 0].
+        let target_bevy = Vec3::new(1.0, 0.0, 1.0);
+        let target_game = nvf_play::space::to_game(target_bevy);
+        let layer = ActiveIkLayer {
+            owner,
+            layer: fnv_codemod::modifiers::LayerName::new("reach").unwrap(),
+            spec: fnv_codemod::phase3e::IkTargetSpec {
+                subject: IkSubject::Rig(HandleToken::new(1).unwrap()),
+                solver: IkSolver::TwoBone,
+                limb: IkLimb::CustomChain,
+                chain_bones: vec!["Shoulder".into(), "Elbow".into(), "Hand".into()],
+                target_pos: target_game,
+                pole_vec: Some(nvf_play::space::to_game(Vec3::new(0.0, 2.0, 0.5))),
+                weight: 1.0,
+                iterations: 6,
+            },
+        };
+
+        let mut local_poses = rig.node_base_transforms.clone();
+        apply_ik_to_rig(&rig, &layer, &mut local_poses);
+
+        let end_world = compute_rig_node_world(&rig, &local_poses, 2).translation;
+        assert!(
+            (end_world - target_bevy).length() < 1e-2,
+            "3D out-of-plane FK end={end_world:?} missed target={target_bevy:?}"
+        );
+    }
+
+    #[test]
+    fn joint_override_applies_when_active_clips_is_empty() {
+        let mut rig = LiveSkinnedRig {
+            owner: OwnerScope::new(
+                fnv_codemod::modifiers::SessionEpoch(1),
+                "test",
+                fnv_codemod::modifiers::InstanceGeneration(1),
+                fnv_codemod::modifiers::TierKind::Gameplay,
+            ),
+            root: Entity::PLACEHOLDER,
+            root_transform: Transform::IDENTITY,
+            node_entities: BTreeMap::new(),
+            node_base_transforms: BTreeMap::from([(0, Transform::IDENTITY)]),
+            node_parents: BTreeMap::from([(0, None)]),
+            named_nodes: BTreeMap::from([("Head".into(), 0)]),
+            animations: Vec::new(),
+            active_clips: Vec::new(),
+            joint_overrides: BTreeMap::new(),
+        };
+        rig.joint_overrides.insert(
+            0,
+            RigJointOverride {
+                rot_euler_deg: [0.0, 90.0, 0.0],
+                pos_offset: [0.0, 2.0, 0.0],
+                weight: 1.0,
+            },
+        );
+
+        let poses = evaluate_rig_blend_tree(&rig);
+        let tf = poses[&0];
+        assert!(
+            (tf.translation - Vec3::new(0.0, 2.0, 0.0)).length() < 1e-4,
+            "expected pos_offset applied, got {:?}",
+            tf.translation
+        );
+        let expected_rot = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
+        assert!(
+            tf.rotation.angle_between(expected_rot) < 1e-3,
+            "expected 90deg Y rotation applied, got {:?}",
+            tf.rotation
         );
     }
 }

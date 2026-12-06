@@ -505,6 +505,8 @@ pub fn spawn_parsed_gltf_skinned(
             if let Some(img_idx) = prim.base_color_image_idx {
                 prim.material.base_color_texture = uploaded.get(&img_idx).cloned();
             }
+            let is_skinned = prim.mesh.contains_attribute(Mesh::ATTRIBUTE_JOINT_INDEX)
+                && prim.mesh.contains_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT);
             let mesh_h = meshes.add(prim.mesh);
             let mat_h = materials.add(prim.material);
             let prim_entity = commands
@@ -516,8 +518,10 @@ pub fn spawn_parsed_gltf_skinned(
                     ChildOf(entity),
                 ))
                 .id();
-            if let Some(skin_idx) = node.skin {
-                skinned_prims.push((prim_entity, skin_idx));
+            if is_skinned {
+                if let Some(skin_idx) = node.skin {
+                    skinned_prims.push((prim_entity, skin_idx));
+                }
             }
         }
         for child in node.children {
@@ -1192,15 +1196,23 @@ where
         if let Some(c) = colors {
             mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, c);
         }
-        if let (Some(j), Some(w)) = (joint_indices, joint_weights) {
-            mesh.insert_attribute(
-                Mesh::ATTRIBUTE_JOINT_INDEX,
-                VertexAttributeValues::Uint16x4(j),
-            );
-            mesh.insert_attribute(
-                Mesh::ATTRIBUTE_JOINT_WEIGHT,
-                VertexAttributeValues::Float32x4(w),
-            );
+        match (joint_indices, joint_weights) {
+            (Some(j), Some(w)) => {
+                mesh.insert_attribute(
+                    Mesh::ATTRIBUTE_JOINT_INDEX,
+                    VertexAttributeValues::Uint16x4(j),
+                );
+                mesh.insert_attribute(
+                    Mesh::ATTRIBUTE_JOINT_WEIGHT,
+                    VertexAttributeValues::Float32x4(w),
+                );
+            }
+            (None, None) => {}
+            _ => {
+                return Err(
+                    "glTF primitive must define both JOINTS_0 and WEIGHTS_0 or neither".into(),
+                );
+            }
         }
         mesh.insert_indices(Indices::U32(indices));
 
@@ -2640,5 +2652,134 @@ mod tests {
             .err()
             .expect("OOB JOINTS_0 must fail");
         assert!(err.contains("JOINTS_0 index 5 out of bounds"), "err={err}");
+    }
+
+    #[test]
+    fn rejects_partial_skin_attributes_and_skips_unskinned_primitive_in_skinned_node() {
+        // 1. Primitive with JOINTS_0 but missing WEIGHTS_0 must be rejected.
+        let positions: [[f32; 3]; 3] = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let joints: [[u8; 4]; 3] = [[0, 0, 0, 0]; 3];
+        let mut bin = Vec::new();
+        for p in &positions {
+            for c in p {
+                bin.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let j_off = bin.len();
+        for j in &joints {
+            bin.extend_from_slice(j);
+        }
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+        let json_partial = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "scene": 0,
+            "scenes": [{ "nodes": [0, 1] }],
+            "nodes": [
+                { "name": "MeshNode", "mesh": 0, "skin": 0 },
+                { "name": "RootJoint" }
+            ],
+            "skins": [{ "joints": [1] }],
+            "meshes": [{
+                "primitives": [{ "attributes": { "POSITION": 0, "JOINTS_0": 1 } }]
+            }],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3" },
+                { "bufferView": 1, "componentType": 5121, "count": 3, "type": "VEC4" }
+            ],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": 0, "byteLength": 36 },
+                { "buffer": 0, "byteOffset": j_off, "byteLength": 12 }
+            ],
+            "buffers": [{ "byteLength": bin.len() }]
+        });
+        let make_glb = |val: serde_json::Value| {
+            let mut jb = serde_json::to_vec(&val).unwrap();
+            while !jb.len().is_multiple_of(4) {
+                jb.push(b' ');
+            }
+            let total = 12 + 8 + jb.len() + 8 + bin.len();
+            let mut glb = Vec::with_capacity(total);
+            glb.extend_from_slice(&GLB_MAGIC.to_le_bytes());
+            glb.extend_from_slice(&GLB_VERSION_2.to_le_bytes());
+            glb.extend_from_slice(&(total as u32).to_le_bytes());
+            glb.extend_from_slice(&(jb.len() as u32).to_le_bytes());
+            glb.extend_from_slice(&GLB_CHUNK_JSON.to_le_bytes());
+            glb.extend_from_slice(&jb);
+            glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+            glb.extend_from_slice(&GLB_CHUNK_BIN.to_le_bytes());
+            glb.extend_from_slice(&bin);
+            glb
+        };
+        let err = parse_gltf_bytes(&make_glb(json_partial), true, "assets", None, &|_, _| {
+            Err("none".into())
+        })
+        .err()
+        .expect("partial JOINTS_0 without WEIGHTS_0 must fail");
+        assert!(err.contains("JOINTS_0 and WEIGHTS_0"), "err={err}");
+
+        // 2. Primitive with neither JOINTS_0 nor WEIGHTS_0 inside a node with skin: Some(0)
+        // must spawn WITHOUT SkinnedMesh attached.
+        let json_unskinned = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "scene": 0,
+            "scenes": [{ "nodes": [0, 1] }],
+            "nodes": [
+                { "name": "MeshNode", "mesh": 0, "skin": 0 },
+                { "name": "RootJoint" }
+            ],
+            "skins": [{ "joints": [1] }],
+            "meshes": [{
+                "primitives": [{ "attributes": { "POSITION": 0 } }]
+            }],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3" }
+            ],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": 0, "byteLength": 36 }
+            ],
+            "buffers": [{ "byteLength": bin.len() }]
+        });
+        let parsed =
+            parse_gltf_bytes(&make_glb(json_unskinned), true, "assets", None, &|_, _| {
+                Err("none".into())
+            })
+            .expect("unskinned primitive in skinned node should parse");
+
+        let mut world = World::new();
+        world.insert_resource(Assets::<Mesh>::default());
+        world.insert_resource(Assets::<StandardMaterial>::default());
+        world.insert_resource(Assets::<Image>::default());
+        world.insert_resource(Assets::<SkinnedMeshInverseBindposes>::default());
+        world.resource_scope(|world, mut meshes: Mut<Assets<Mesh>>| {
+            world.resource_scope(|world, mut materials: Mut<Assets<StandardMaterial>>| {
+                world.resource_scope(|world, mut images: Mut<Assets<Image>>| {
+                    world.resource_scope(
+                        |world, mut ibps: Mut<Assets<SkinnedMeshInverseBindposes>>| {
+                            let mut commands = world.commands();
+                            let _ = spawn_parsed_gltf_skinned(
+                                &mut commands,
+                                &mut meshes,
+                                &mut materials,
+                                &mut images,
+                                &mut ibps,
+                                parsed,
+                                Transform::IDENTITY,
+                                Visibility::Visible,
+                            );
+                        },
+                    );
+                });
+            });
+        });
+        world.flush();
+        let mesh_count = world.query::<&Mesh3d>().iter(&world).count();
+        let skinned_count = world.query::<&SkinnedMesh>().iter(&world).count();
+        assert_eq!(mesh_count, 1);
+        assert_eq!(
+            skinned_count, 0,
+            "unskinned primitive must not receive SkinnedMesh"
+        );
     }
 }
