@@ -42,6 +42,10 @@ shipped in `FalloutNV.esm` (such as `fKnockbackForceMax`) are not seeded here.
 | `iAntiCheatDuration` | `Int` | `60` | `[documented: https://geckwiki.com/index.php?title=Complete_List_of_GameSettings, "iAntiCheatDuration, 60.000000"]` | None yet (script/console store parity) |
 | `fSeenDataUpdateRadius` | `Float` | `1024.0` | `[documented: https://geckwiki.com/index.php?title=Complete_List_of_GameSettings, "fSeenDataUpdateRadius, 1024.000000"]` | None yet (script/console store parity) |
 | `fPlayerPipBoyLightTimer` | `Float` | `0.8` | `[documented: https://geckwiki.com/index.php?title=Complete_List_of_GameSettings, "fPlayerPipBoyLightTimer, 0.800000"]` | `engine/nvf-play/src/flashlight.rs` (`menu_key` hold threshold via `World::setting_f32`) |
+| `sSneakCaution` | `Str` | `"CAUTION"` | `[documented: GECK wiki Game Settings]` | HUD sneak-state string GMST (`con_SetGameSetting` / `GetGameSetting` / Stewie modular INI parity) |
+| `sSneakDanger` | `Str` | `"DANGER"` | `[documented: GECK wiki Game Settings]` | HUD sneak-state string GMST (`con_SetGameSetting` / `GetGameSetting` / Stewie modular INI parity) |
+| `sSneakDetected` | `Str` | `"DETECTED"` | `[documented: GECK wiki Game Settings]` | HUD sneak-state string GMST (`con_SetGameSetting` / `GetGameSetting` / Stewie modular INI parity) |
+| `sSneakHidden` | `Str` | `"HIDDEN"` | `[documented: GECK wiki Game Settings]` | HUD sneak-state string GMST (`con_SetGameSetting` / `GetGameSetting` / Stewie modular INI parity) |
 
 ## 3. Vanilla impact
 

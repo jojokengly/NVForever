@@ -64,13 +64,29 @@ pub const BUILTIN_DEFAULTS: &[(&str, Setting)] = &[
 
 /// Look up a built-in engine-default GMST by Editor ID (ASCII case-insensitive).
 pub fn builtin_default(edid: &str) -> Option<&'static Setting> {
-    // English Pip-Boy label used by MAPMO. The English masters omit its GMST
-    // [observed: docs/spec-notes/pipboy.md].
-    static LEVEL_ABBREV: std::sync::LazyLock<Setting> =
-        std::sync::LazyLock::new(|| Setting::Str("Level".into()));
+    static STRING_DEFAULTS: std::sync::LazyLock<[(&'static str, Setting); 5]> =
+        std::sync::LazyLock::new(|| [
+            // English Pip-Boy label used by MAPMO. The English masters omit its GMST
+            // [observed: docs/spec-notes/pipboy.md].
+            ("sLevelAbbrev", Setting::Str("Level".into())),
+            // Vanilla HUD sneak-state labels omitted from FalloutNV.esm
+            // [documented: GECK wiki Game Settings].
+            ("sSneakCaution", Setting::Str("CAUTION".into())),
+            ("sSneakDanger", Setting::Str("DANGER".into())),
+            ("sSneakDetected", Setting::Str("DETECTED".into())),
+            ("sSneakHidden", Setting::Str("HIDDEN".into())),
+        ]);
 
-    BUILTIN_DEFAULTS.iter().find(|(name, _)| name.eq_ignore_ascii_case(edid)).map(|(_, value)| value)
-        .or_else(|| edid.eq_ignore_ascii_case("sLevelAbbrev").then(|| &*LEVEL_ABBREV))
+    BUILTIN_DEFAULTS
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(edid))
+        .map(|(_, value)| value)
+        .or_else(|| {
+            STRING_DEFAULTS
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(edid))
+                .map(|(_, value)| value)
+        })
 }
 
 impl Setting {
@@ -143,7 +159,21 @@ mod tests {
         assert_eq!(builtin_default("fCharacterDefaultTurningSpeed"), Some(&Setting::Float(90.0)));
         assert_eq!(builtin_default("iAntiCheatDuration"), Some(&Setting::Int(60)));
         assert_eq!(builtin_default("fSeenDataUpdateRadius"), Some(&Setting::Float(1024.0)));
+        assert_eq!(builtin_default("sLevelAbbrev"), Some(&Setting::Str("Level".into())));
+        assert_eq!(builtin_default("sSneakCaution"), Some(&Setting::Str("CAUTION".into())));
+        assert_eq!(builtin_default("ssneakdanger"), Some(&Setting::Str("DANGER".into())));
+        assert_eq!(builtin_default("SSNEAKDETECTED"), Some(&Setting::Str("DETECTED".into())));
+        assert_eq!(builtin_default("sSneakHidden"), Some(&Setting::Str("HIDDEN".into())));
         assert_eq!(builtin_default("uSyntheticUnknownSetting"), None);
         assert_eq!(builtin_default("fOwnedUnknownSetting"), None);
+    }
+
+    #[test]
+    fn sneak_string_gmst_override_enforces_string_kind() {
+        let mut forms = crate::FormStore::default();
+        assert!(!forms.apply_setting_override("sSneakHidden", Setting::Int(1)));
+        assert!(!forms.apply_setting_override("sSneakHidden", Setting::Float(1.0)));
+        assert!(forms.apply_setting_override("sSneakHidden", Setting::Str("UNSEEN".into())));
+        assert_eq!(forms.settings.get("ssneakhidden"), Some(&Setting::Str("UNSEEN".into())));
     }
 }
