@@ -534,6 +534,43 @@ fn remove_item_of_none_is_a_no_op() {
     assert!(!g.events.iter().any(|e| matches!(e.kind, EventKind::ItemRemoved { .. })));
 }
 
+/// `AddItem` and `AddItemHealthPercent` with non-positive counts (`<= 0`) add nothing and
+/// do not log a failed call; positive counts continue to add items normally.
+#[test]
+fn add_item_non_positive_count_is_a_silent_no_op() {
+    let f = fixture();
+    let mut g = game(&f);
+    call(&mut g, 0x1002, Some(ADULT_REF), &[r(MISC), n(3.0)]);
+    let events_before = g.events.len();
+    // `call` panics on a failed call.
+    call(&mut g, 0x1002, Some(ADULT_REF), &[r(MISC), n(0.0)]);
+    call(&mut g, 0x1002, Some(ADULT_REF), &[r(MISC), n(-3.0)]);
+    call(&mut g, 0x11BC, Some(ADULT_REF), &[r(MISC), n(0.0), n(0.5)]);
+    call(&mut g, 0x11BC, Some(ADULT_REF), &[r(MISC), n(-2.0), n(0.5)]);
+    assert_eq!(call(&mut g, 0x102F, Some(ADULT_REF), &[r(MISC)]), 3.0);
+    assert!(!g.events[events_before..].iter().any(|e| matches!(e.kind, EventKind::ItemAdded { .. })));
+    // Positive count still adds normally.
+    call(&mut g, 0x1002, Some(ADULT_REF), &[r(MISC), n(2.0)]);
+    assert_eq!(call(&mut g, 0x102F, Some(ADULT_REF), &[r(MISC)]), 5.0);
+    assert!(g.events[events_before..].iter().any(|e| matches!(e.kind, EventKind::ItemAdded { item, count: 2, .. } if item == FormId(MISC))));
+}
+
+/// `Activate` with 0 arguments on a reference that has no action reference is a silent
+/// no-op (no failed call, no activation event), while an explicit `ActionRef` activates.
+#[test]
+fn activate_zero_arg_without_action_ref_is_a_silent_no_op() {
+    let f = fixture();
+    let mut g = game(&f);
+    let acti = FormId(ACTI_REF);
+    let activations = |g: &Game| g.events.iter().filter(|e| matches!(e.kind, EventKind::Activated { reference, .. } if reference == acti)).count();
+    // `call` panics on a failed call.
+    call(&mut g, 0x100D, Some(ACTI_REF), &[]);
+    assert_eq!(activations(&g), 0);
+    // Explicit ActionRef activates normally.
+    call(&mut g, 0x100D, Some(ACTI_REF), &[r(PLAYER)]);
+    assert_eq!(activations(&g), 1);
+}
+
 /// No DATA in the record: its Health is only `max_health`'s stand-in of 1, nothing to run
 /// out of.
 #[test]

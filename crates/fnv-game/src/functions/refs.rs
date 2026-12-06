@@ -641,7 +641,9 @@ pub fn get_is_lock_broken(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, S
 pub fn activate(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let target = ctx.subject()?;
     let kept = || g.action_refs.get(&target).copied();
-    let actor = a.opt_form(0).or(ctx.action_ref).or_else(kept).ok_or("no action reference")?;
+    let Some(actor) = a.opt_form(0).or(ctx.action_ref).or_else(kept) else {
+        return none();
+    };
     // "Disabled actors cannot be forced to activate objects via Activate" [documented:
     // GECK wiki Disable notes].
     if matches!(base_sig(g, actor).as_ref(), Some(b"NPC_") | Some(b"CREA")) && !g.world.is_enabled(actor).unwrap_or(true) {
