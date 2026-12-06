@@ -218,6 +218,24 @@ pub trait Phase2dHost: Send + Sync {
         token: HandleToken,
     ) -> Result<VehicleState, String>;
 
+    fn validate_mount(
+        &self,
+        _owner: &OwnerScope,
+        _token: HandleToken,
+        _seat_index: u32,
+        _actor: u32,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn validate_open_trunk(
+        &self,
+        _owner: &OwnerScope,
+        _token: HandleToken,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
     fn drain_finished_handles(&self) -> Vec<(OwnerScope, HandleToken)> {
         Vec::new()
     }
@@ -290,8 +308,8 @@ pub fn validate_vehicle_spec(spec: &VehicleSpec) -> Result<(), String> {
     }
     if let Some(cap) = spec.trunk_capacity {
         validate_finite(cap, "trunk_capacity")?;
-        if !(0.0..=MAX_TRUNK_CAPACITY).contains(&cap) {
-            return Err(format!("trunk_capacity must be in 0..={MAX_TRUNK_CAPACITY}"));
+        if cap <= 0.0 || cap > MAX_TRUNK_CAPACITY {
+            return Err(format!("trunk_capacity must be in (0, {MAX_TRUNK_CAPACITY}]"));
         }
     }
     if let Some(t) = spec.tuning {

@@ -705,7 +705,9 @@ where
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedVehicleTrunkItem {
+    #[serde(deserialize_with = "de_nonzero_u32")]
     pub item: u32,
+    #[serde(deserialize_with = "de_nonzero_u32")]
     pub count: u32,
 }
 
@@ -1926,6 +1928,30 @@ mod tests {
         let parsed: CodemodVehiclesSection = serde_json::from_value(ok).expect("valid vehicles section");
         assert_eq!(parsed.vehicles.len(), 1);
         assert_eq!(parsed.vehicles[0].trunk_items[0].count, 42);
+
+        let zero_item = serde_json::json!({
+            "version": 1,
+            "vehicles": [{
+                "mod_id": "wasteland-buggy",
+                "vehicle_key": "buggy",
+                "pos": [0.0, 0.0, 0.0],
+                "rot": [0.0, 0.0, 0.0, 1.0],
+                "trunk_items": [{ "item": 0, "count": 1 }]
+            }]
+        });
+        assert!(serde_json::from_value::<CodemodVehiclesSection>(zero_item).is_err());
+
+        let zero_count = serde_json::json!({
+            "version": 1,
+            "vehicles": [{
+                "mod_id": "wasteland-buggy",
+                "vehicle_key": "buggy",
+                "pos": [0.0, 0.0, 0.0],
+                "rot": [0.0, 0.0, 0.0, 1.0],
+                "trunk_items": [{ "item": 15, "count": 0 }]
+            }]
+        });
+        assert!(serde_json::from_value::<CodemodVehiclesSection>(zero_count).is_err());
     }
 }
 

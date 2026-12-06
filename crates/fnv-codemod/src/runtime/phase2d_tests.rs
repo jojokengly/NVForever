@@ -193,14 +193,61 @@ fn phase2d_three_way_rust_luau_js_parity() {
 
 #[test]
 fn phase2d_permission_denied_without_vehicles_control() {
-    let dir = tempfile::tempdir().unwrap();
-    let pkg = p2d_package(dir.path(), ID, Guest::Luau, r#""events""#);
-    let world = WorldFixture::new();
-    let mut h = host();
-    let rec = Arc::new(RecordingPhase2dHost::default());
-    h.set_phase2d_host(Arc::clone(&rec) as Arc<dyn Phase2dHost>).unwrap();
-    let mut game = world.game();
-    // Script calls assert(vehicles.define_vehicle(...)) without vehicles.control -> fails cleanly.
-    let res = h.load_package_in_game(&pkg, dir.path(), None, &mut game);
-    assert!(res.is_err(), "expected permission denial without vehicles.control");
+    for guest in [Guest::Luau, Guest::Js] {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg = p2d_package(dir.path(), ID, guest, r#""events""#);
+        let world = WorldFixture::new();
+        let mut h = host();
+        let rec = Arc::new(RecordingPhase2dHost::default());
+        h.set_phase2d_host(Arc::clone(&rec) as Arc<dyn Phase2dHost>).unwrap();
+        let mut game = world.game();
+        let res = h.load_package_in_game(&pkg, dir.path(), None, &mut game);
+        assert!(
+            res.is_err(),
+            "expected permission denial without vehicles.control for {guest:?}"
+        );
+    }
+}
+
+#[test]
+fn phase2d_api_01_non_leak_luau_and_js() {
+    for (runtime, file, src) in [
+        (
+            "luau",
+            "main.luau",
+            "function on_init()\n  assert(vehicles == nil, 'vehicles leaked into api 0.1')\nend\n",
+        ),
+        (
+            "js",
+            "main.js",
+            "function onInit() {\n  if (nvforever.vehicles !== undefined) throw new Error('vehicles leaked into api 0.1');\n}\n",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(file), src).unwrap();
+        fs::write(
+            dir.path().join("codemod.toml"),
+            format!(
+                r#"id = "p2d-v01-nonleak"
+name = "Phase 2D v0.1 non-leak"
+version = "1.0.0"
+api = "0.1"
+runtime = "{runtime}"
+scripts = ["{file}"]
+authors = ["Test"]
+license = "MIT"
+description = "Ensures vehicles API is absent under api = 0.1"
+permissions = []
+function-prefix = "P2d_"
+"#
+            ),
+        )
+        .unwrap();
+        let pkg = Package::open(dir.path()).unwrap();
+        let world = WorldFixture::new();
+        let mut h = host();
+        let mut game = world.game();
+        h.load_package_in_game(&pkg, dir.path(), None, &mut game)
+            .unwrap_or_else(|e| panic!("api 0.1 {runtime} non-leak failed: {e:#}"));
+    }
 }

@@ -559,6 +559,7 @@ declare namespace NVForever {
     readonly questsWorld?: QuestsWorldApi;
     readonly rpgEconomy?: RpgEconomyApi;
     readonly statusEffects?: StatusEffectsApi;
+    readonly vehicles?: VehiclesApi;
   }
 
   export interface Rgba { r: number; g: number; b: number; a?: number; }

@@ -118,16 +118,8 @@ pub fn drive_vehicles(
                             "codemod[vehicles]: failed to load glTF {} for mod {}: {e}",
                             item.asset, item.mod_id
                         );
-                        let mesh_h = meshes.add(Mesh::from(Cuboid::new(96.0, 48.0, 180.0)));
-                        let mat_h = materials.add(StandardMaterial {
-                            base_color: Color::srgb(0.65, 0.35, 0.18),
-                            perceptual_roughness: 0.7,
-                            ..default()
-                        });
-                        let e = commands
-                            .spawn((Mesh3d(mesh_h), MeshMaterial3d(mat_h), tf, Visibility::Visible))
-                            .id();
-                        (e, BTreeMap::new())
+                        bridge2d.report_load_failed(item.token);
+                        continue;
                     }
                 }
             } else {

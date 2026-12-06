@@ -4239,6 +4239,10 @@ impl vehicles::Host for Data {
             )));
         }
         let owner = self.scope.owner.clone();
+        if let Some(host) = self.scope.state().phase2d() {
+            host.validate_mount(&owner, token, seat_index, actor)
+                .map_err(invalid_arg)?;
+        }
         self.scope.state().record_phase2d_command(
             &owner,
             crate::phase2d::Phase2dCommand::MountActor {
@@ -4275,6 +4279,10 @@ impl vehicles::Host for Data {
         self.v02_stage("vehicles", "vehicles.control", true)?;
         let token = self.check_handle(handle, owned_handles::HandleKind::Vehicle)?;
         let owner = self.scope.owner.clone();
+        if let Some(host) = self.scope.state().phase2d() {
+            host.validate_open_trunk(&owner, token)
+                .map_err(invalid_arg)?;
+        }
         self.scope.state().record_phase2d_command(
             &owner,
             crate::phase2d::Phase2dCommand::OpenVehicleTrunk { token },

@@ -82,6 +82,7 @@ struct Phase2dState {
     pending_despawn_phys: Vec<u32>,
     pending_cleanup_trunks: Vec<u32>,
     pending_dismount_actors: Vec<PendingDismount>,
+    pending_npc_dismount_poses: Vec<(u32, [f32; 3])>,
     saved_vehicles: Vec<SavedCodemodVehicle>,
     finished_handles: Vec<(OwnerScope, HandleToken)>,
     next_phys_offset: u32,
@@ -91,16 +92,26 @@ struct Phase2dState {
 
 impl Phase2dState {
     fn alloc_phys_id(&mut self) -> u32 {
-        let id = VEHICLE_PHYS_ID_BASE + (self.next_phys_offset % MAX_PHYS_SLOTS);
-        self.next_phys_offset = self.next_phys_offset.wrapping_add(1);
-        id
+        for _ in 0..MAX_PHYS_SLOTS {
+            let id = VEHICLE_PHYS_ID_BASE + (self.next_phys_offset % MAX_PHYS_SLOTS);
+            self.next_phys_offset = self.next_phys_offset.wrapping_add(1);
+            if !self.phys_to_token.contains_key(&id) {
+                return id;
+            }
+        }
+        VEHICLE_PHYS_ID_BASE
     }
 
     fn alloc_trunk_id(&mut self) -> u32 {
         let span = CODEMOD_VEHICLE_TRUNK_FORM_END - CODEMOD_VEHICLE_TRUNK_FORM_BASE;
-        let id = CODEMOD_VEHICLE_TRUNK_FORM_BASE + (self.next_trunk_offset % span);
-        self.next_trunk_offset = self.next_trunk_offset.wrapping_add(1);
-        id
+        for _ in 0..span {
+            let id = CODEMOD_VEHICLE_TRUNK_FORM_BASE + (self.next_trunk_offset % span);
+            self.next_trunk_offset = self.next_trunk_offset.wrapping_add(1);
+            if !self.vehicles.values().any(|v| v.trunk_id == Some(id)) {
+                return id;
+            }
+        }
+        CODEMOD_VEHICLE_TRUNK_FORM_BASE
     }
 
     fn retire_vehicle(&mut self, token: HandleToken) {
@@ -318,13 +329,23 @@ impl Phase2dBridge {
             .collect()
     }
 
+    pub fn report_load_failed(&self, token: HandleToken) {
+        let mut st = self.lock();
+        if let Some(owner) = st.vehicles.get(&token).map(|v| v.owner.clone()) {
+            st.finished_handles.push((owner, token));
+            st.retire_vehicle(token);
+        }
+    }
+
     pub fn build_save_section(&self, sim: &crate::sim::SimState) -> Option<CodemodVehiclesSection> {
         let st = self.lock();
         let mut vehicles: Vec<SavedCodemodVehicle> = Vec::new();
         for v in st.vehicles.values() {
             let mut trunk_items = Vec::new();
             if let Some(tid) = v.trunk_id {
-                if let Ok(inv) = sim.world.inspect_inventory(FormId(tid)) {
+                if !v.trunk_initialized {
+                    trunk_items = v.restored_trunk_items.clone();
+                } else if let Ok(inv) = sim.world.inspect_inventory(FormId(tid)) {
                     for (item_id, count) in inv.iter() {
                         if item_id.0 != 0 && count > 0 {
                             trunk_items.push(SavedVehicleTrunkItem {
@@ -363,6 +384,17 @@ impl Phase2dBridge {
 
     pub fn restore_from_save(&self, section: Option<CodemodVehiclesSection>) {
         let mut st = self.lock();
+        let active: Vec<HandleToken> = st.vehicles.keys().copied().collect();
+        for tok in active {
+            st.retire_vehicle(tok);
+        }
+        st.defs.clear();
+        st.pending_mount.clear();
+        st.pending_dismount.clear();
+        st.pending_trunk_open.clear();
+        st.pending_dismount_actors.clear();
+        st.pending_npc_dismount_poses.clear();
+        st.holding_player_seat = false;
         st.saved_vehicles = section.map(|s| s.vehicles).unwrap_or_default();
     }
 }
@@ -392,6 +424,44 @@ impl Phase2dHost for Phase2dBridge {
             .filter(|v| &v.owner == owner)
             .ok_or_else(|| format!("vehicle handle {} not found", token.get()))?;
         Ok(v.last_state.clone())
+    }
+
+    fn validate_mount(
+        &self,
+        owner: &OwnerScope,
+        token: HandleToken,
+        seat_index: u32,
+        actor: u32,
+    ) -> Result<(), String> {
+        let st = self.lock();
+        let Some(v) = st.vehicles.get(&token).filter(|v| &v.owner == owner) else {
+            // Vehicle may have been spawned in the same still-open transaction.
+            return Ok(());
+        };
+        let Some(slot) = v.seats.get(seat_index as usize) else {
+            return Err(format!(
+                "seat_index {seat_index} out of range for vehicle '{}' ({} seats)",
+                v.vehicle_key,
+                v.seats.len()
+            ));
+        };
+        if let Some(existing) = *slot {
+            if existing != actor {
+                return Err(format!("seat {seat_index} is already occupied"));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_open_trunk(&self, owner: &OwnerScope, token: HandleToken) -> Result<(), String> {
+        let st = self.lock();
+        let Some(v) = st.vehicles.get(&token).filter(|v| &v.owner == owner) else {
+            return Ok(());
+        };
+        if v.trunk_id.is_none() {
+            return Err(format!("vehicle '{}' has no trunk configured", v.vehicle_key));
+        }
+        Ok(())
     }
 
     fn drain_finished_handles(&self) -> Vec<(OwnerScope, HandleToken)> {
@@ -550,10 +620,19 @@ pub(crate) fn pre_physics_vehicles(
         }
     }
 
-    // 3. Process pending mounts.
+    // 3. Process pending mounts (refuse overwriting an already-occupied seat).
     let pending_mounts = std::mem::take(&mut st.pending_mount);
     for (owner, tok, seat_idx, raw_actor) in pending_mounts {
         let actor = resolve_actor(raw_actor);
+        let seat_available = st
+            .vehicles
+            .get(&tok)
+            .filter(|v| v.owner == owner)
+            .and_then(|v| v.seats.get(seat_idx as usize))
+            .is_some_and(|slot| slot.is_none() || *slot == Some(actor));
+        if !seat_available {
+            continue;
+        }
         // Remove actor from any other vehicle seat first.
         for other in st.vehicles.values_mut() {
             for slot in &mut other.seats {
@@ -615,11 +694,11 @@ pub(crate) fn pre_physics_vehicles(
         }
     }
 
-    // 5. Execute all queued dismounts (including from vehicle despawn / mod unload / reload!).
+    // 5. Execute all queued dismounts (player AND companion/NPCs, including on despawn/unload/reload!).
     let dismounts = std::mem::take(&mut st.pending_dismount_actors);
     for d in dismounts {
+        let spot = find_safe_dismount_spot(&mut phys, d.veh_pos, d.veh_rot, d.exit_offset);
         if d.actor == PLAYER_REF {
-            let spot = find_safe_dismount_spot(&mut phys, d.veh_pos, d.veh_rot, d.exit_offset);
             seat.hold = None;
             seat.game = false;
             seat.seated = false;
@@ -633,6 +712,14 @@ pub(crate) fn pre_physics_vehicles(
                 c.ground_gap = Some(0.0);
             }
             p.prev_feet = spot;
+        } else {
+            let p = &mut *phys;
+            if let Some(npc_ch) = p.npcs.get_mut(&d.actor) {
+                p.world.place_character(&mut npc_ch.ch, spot);
+                npc_ch.ch.grounded = true;
+                npc_ch.ch.ground_gap = Some(0.0);
+            }
+            st.pending_npc_dismount_poses.push((d.actor, spot));
         }
     }
 
@@ -669,6 +756,7 @@ pub(crate) fn pre_physics_vehicles(
 /// actor poses, dispatch `events-v02::vehicle-impact`, and service trunk open/cleanup.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn post_physics_vehicles(
+    time: Res<Time>,
     bridge: Option<Res<Phase2dBridge>>,
     p2c: Option<Res<crate::codemod_p2c::Phase2cBridge>>,
     mut phys: Option<ResMut<crate::phys::PhysState>>,
@@ -687,6 +775,7 @@ pub(crate) fn post_physics_vehicles(
     let mut trunks_to_open: Vec<(u32, String, [f32; 3], Vec<SavedVehicleTrunkItem>)> = Vec::new();
     let trunks_to_cleanup: Vec<u32>;
     let mut npc_seat_updates: Vec<(u32, [f32; 3])> = Vec::new();
+    let npc_dismount_updates: Vec<(u32, [f32; 3])>;
 
     {
         let mut st = bridge.lock();
@@ -782,11 +871,12 @@ pub(crate) fn post_physics_vehicles(
             }
         }
         trunks_to_cleanup = std::mem::take(&mut st.pending_cleanup_trunks);
+        npc_dismount_updates = std::mem::take(&mut st.pending_npc_dismount_poses);
     }
 
-    // 4. Apply NPC seat positions, trunk creation/opening, and trunk cleanup in SimState.
+    // 4. Apply NPC seat/dismount positions, trunk creation/opening, and trunk cleanup in SimState.
     if let Some(sim) = sim.as_deref_mut() {
-        for (npc, pos) in npc_seat_updates {
+        for (npc, pos) in npc_seat_updates.into_iter().chain(npc_dismount_updates) {
             let _ = sim.world.set_actor_pose(FormId(npc), None, pos, 0.0);
         }
         for (tid, title, pos, items) in trunks_to_open {
@@ -826,12 +916,16 @@ pub(crate) fn post_physics_vehicles(
                     }
                 }
             }
+            let _ = sim.world.remove_all_items(fid);
+            let _ = sim.world.set_deleted(fid, true);
             sim.forms.remove_runtime_base(fid);
         }
     }
 
-    // 5. Dispatch vehicle-impact events and seated player movement-tick to mods.
-    if !impacts_to_dispatch.is_empty() || seated_player_tick.is_some() {
+    // 5. Dispatch vehicle-impact events and seated player movement-tick (only while Playing!).
+    let playing = *state.get() == crate::PlayState::Playing;
+    let dt = time.delta_secs().clamp(0.0, 0.25);
+    if !impacts_to_dispatch.is_empty() || (playing && seated_player_tick.is_some()) {
         if let (Some(rt), Some(sim)) = (
             script.as_deref_mut().and_then(|s| s.rt.as_mut()),
             sim.as_deref_mut(),
@@ -839,21 +933,23 @@ pub(crate) fn post_physics_vehicles(
             for ev in impacts_to_dispatch {
                 crate::codemods::dispatch_event_v02(rt, sim, ev);
             }
-            if let Some((feet, velocity, grounded)) = seated_player_tick {
-                crate::codemods::dispatch_event_v02(
-                    rt,
-                    sim,
-                    EventV02::MovementTick {
-                        actor: PLAYER_REF,
-                        dt: 1.0 / 60.0,
-                        feet,
-                        velocity,
-                        grounded,
-                        swimming: false,
-                        sliding: false,
-                        wall_normal: None,
-                    },
-                );
+            if playing {
+                if let Some((feet, velocity, grounded)) = seated_player_tick {
+                    crate::codemods::dispatch_event_v02(
+                        rt,
+                        sim,
+                        EventV02::MovementTick {
+                            actor: PLAYER_REF,
+                            dt,
+                            feet,
+                            velocity,
+                            grounded,
+                            swimming: false,
+                            sliding: false,
+                            wall_normal: None,
+                        },
+                    );
+                }
             }
         }
     }
@@ -873,5 +969,149 @@ impl Plugin for CodemodPhase2dPlugin {
                     .after(crate::PlaySet::Physics),
             ),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fnv_codemod::modifiers::{InstanceGeneration, SessionEpoch, TierKind};
+    use fnv_codemod::phase2d::{SeatRole, SeatSpec};
+
+    fn owner(mod_id: &str) -> OwnerScope {
+        OwnerScope::new(SessionEpoch(1), mod_id, InstanceGeneration(1), TierKind::Gameplay)
+    }
+
+    fn sample_spec(with_trunk: bool) -> VehicleSpec {
+        VehicleSpec {
+            vehicle_key: "buggy".into(),
+            name: "Buggy".into(),
+            asset: "assets/buggy.glb".into(),
+            drive_kind: DriveKind::Wheeled,
+            mass: 900.0,
+            half_extents: [42.0, 84.0, 14.0],
+            com_offset: [0.0, 0.0, -8.0],
+            wheels: vec![],
+            seats: vec![SeatSpec {
+                role: SeatRole::Driver,
+                local_pos: [-16.0, -6.0, 16.0],
+                exit_offset: [-98.0, 0.0, 28.0],
+            }],
+            trunk_capacity: with_trunk.then_some(250.0),
+            tuning: None,
+        }
+    }
+
+    #[test]
+    fn mount_validation_rejects_occupied_seat_oob_and_missing_trunk() {
+        let bridge = Phase2dBridge::new();
+        let own = owner("test-mod");
+        let tok = HandleToken::new(1).unwrap();
+        bridge.apply_actions(&[
+            Phase2dAction::Command {
+                owner: own.clone(),
+                command: Phase2dCommand::DefineVehicle {
+                    spec: sample_spec(false),
+                },
+            },
+            Phase2dAction::Command {
+                owner: own.clone(),
+                command: Phase2dCommand::SpawnVehicle {
+                    token: tok,
+                    vehicle_key: "buggy".into(),
+                    pos: [0.0, 0.0, 40.0],
+                    rot: [0.0, 0.0, 0.0, 1.0],
+                },
+            },
+        ]);
+        // Out-of-bounds seat index rejected.
+        assert!(bridge.validate_mount(&own, tok, 1, 0x14).is_err());
+        // Missing trunk rejected.
+        assert!(bridge.validate_open_trunk(&own, tok).is_err());
+        // Seat 0 valid initially, then occupied by 0x14 -> another actor 0x99 rejected.
+        assert!(bridge.validate_mount(&own, tok, 0, 0x14).is_ok());
+        bridge.lock().vehicles.get_mut(&tok).unwrap().seats[0] = Some(0x14);
+        assert!(bridge.validate_mount(&own, tok, 0, 0x99).is_err());
+        assert!(bridge.validate_mount(&own, tok, 0, 0x14).is_ok());
+    }
+
+    #[test]
+    fn save_reload_resave_without_opening_trunk_preserves_items_and_clears_prior_session() {
+        let bridge = Phase2dBridge::new();
+        let own = owner("wasteland-buggy");
+        let tok1 = HandleToken::new(1).unwrap();
+        // Restore saved vehicle with trunk items.
+        bridge.restore_from_save(Some(CodemodVehiclesSection {
+            version: 1,
+            vehicles: vec![SavedCodemodVehicle {
+                mod_id: "wasteland-buggy".into(),
+                vehicle_key: "buggy".into(),
+                pos: [10.0, 20.0, 30.0],
+                rot: [0.0, 0.0, 0.0, 1.0],
+                trunk_items: vec![SavedVehicleTrunkItem { item: 0x00015169, count: 7 }],
+            }],
+        }));
+        bridge.apply_actions(&[
+            Phase2dAction::Command {
+                owner: own.clone(),
+                command: Phase2dCommand::DefineVehicle {
+                    spec: sample_spec(true),
+                },
+            },
+            Phase2dAction::Command {
+                owner: own.clone(),
+                command: Phase2dCommand::SpawnVehicle {
+                    token: tok1,
+                    vehicle_key: "buggy".into(),
+                    pos: [0.0, 0.0, 0.0],
+                    rot: [0.0, 0.0, 0.0, 1.0],
+                },
+            },
+        ]);
+        // Trunk was NEVER opened (`trunk_initialized == false`), yet restored_trunk_items must survive!
+        let st = bridge.lock();
+        let v = st.vehicles.get(&tok1).unwrap();
+        assert_eq!(v.last_state.pos, [10.0, 20.0, 30.0]);
+        assert!(!v.trunk_initialized);
+        assert_eq!(v.restored_trunk_items.len(), 1);
+        assert_eq!(v.restored_trunk_items[0].count, 7);
+        drop(st);
+
+        // Restoring a new save retires prior-session vehicles cleanly.
+        bridge.restore_from_save(None);
+        assert!(bridge.lock().vehicles.is_empty());
+    }
+
+    #[test]
+    fn retire_vehicle_queues_npc_dismount_and_load_failure_reclaims_handle() {
+        let bridge = Phase2dBridge::new();
+        let own = owner("test-mod");
+        let tok = HandleToken::new(42).unwrap();
+        bridge.apply_actions(&[
+            Phase2dAction::Command {
+                owner: own.clone(),
+                command: Phase2dCommand::DefineVehicle {
+                    spec: sample_spec(true),
+                },
+            },
+            Phase2dAction::Command {
+                owner: own.clone(),
+                command: Phase2dCommand::SpawnVehicle {
+                    token: tok,
+                    vehicle_key: "buggy".into(),
+                    pos: [5.0, 6.0, 7.0],
+                    rot: [0.0, 0.0, 0.0, 1.0],
+                },
+            },
+        ]);
+        // Seat an NPC (non-player actor 0x104E83).
+        bridge.lock().vehicles.get_mut(&tok).unwrap().seats[0] = Some(0x0010_4E83);
+        bridge.report_load_failed(tok);
+        let finished = bridge.drain_finished_handles();
+        assert_eq!(finished, vec![(own, tok)]);
+        let st = bridge.lock();
+        assert!(st.vehicles.is_empty());
+        assert_eq!(st.pending_dismount_actors.len(), 1);
+        assert_eq!(st.pending_dismount_actors[0].actor, 0x0010_4E83);
     }
 }

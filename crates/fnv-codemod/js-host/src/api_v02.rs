@@ -3211,6 +3211,12 @@ fn parse_quat_js(ctx: &Ctx<'_>, v: &Value<'_>, field: &str) -> Result<vehicles::
         return Ok(vehicles::Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 });
     }
     if let Some(arr) = v.as_array() {
+        if arr.len() != 4 {
+            return Err(js_err(
+                ctx,
+                &format!("{field} array must have exactly 4 elements"),
+            ));
+        }
         return Ok(vehicles::Quat {
             x: val_f32(ctx, &arr.get::<Value<'_>>(0)?, "x")?,
             y: val_f32(ctx, &arr.get::<Value<'_>>(1)?, "y")?,

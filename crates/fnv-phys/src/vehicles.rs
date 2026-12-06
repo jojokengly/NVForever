@@ -306,10 +306,17 @@ impl PhysWorld {
             .build();
         let body_handle = self.insert_body(rb);
 
+        let groups = InteractionGroups::new(
+            Group::ALL,
+            Group::ALL.difference(crate::character::CHARACTER_SOLVER),
+            InteractionTestMode::And,
+        );
         let collider = ColliderBuilder::cuboid(hx, hy, hz)
             .density(0.0)
             .friction(0.35)
             .restitution(0.05)
+            .collision_groups(groups)
+            .solver_groups(groups)
             .user_data(owner.encode())
             .build();
         let collider_handle = self.w.insert_collider(collider, Some(body_handle));
@@ -1217,5 +1224,40 @@ mod tests {
         assert!(saw_wall_hit, "vehicle colliding with wall ref 99 should emit VehicleImpact");
         assert!(w.remove_vehicle(vid));
         assert!(w.vehicle_state(vid).is_none());
+    }
+
+    #[test]
+    fn wheeled_vehicle_accelerates_smoothly_with_character_in_seat() {
+        let mut w = flat_ground_world();
+        let vid = VEHICLE_PHYS_ID_BASE + 6;
+        w.add_vehicle(
+            vid,
+            VehicleSpawnSpec {
+                drive_kind: DriveKind::Wheeled,
+                mass: 900.0,
+                half_extents: [52.0, 96.0, 28.0],
+                com_offset: [0.0, 0.0, -8.0],
+                wheels: buggy_wheels(),
+                tuning: VehicleTuning::default(),
+                position: [0.0, 0.0, 50.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+            },
+        )
+        .expect("spawn buggy");
+
+        let mut ch = w.add_character(0x14, crate::CharacterParams::default(), [0.0, 0.0, 50.0]);
+        w.set_vehicle_occupants(vid, [0x14]);
+        w.set_vehicle_controls(vid, VehicleControls { throttle: 1.0, ..Default::default() });
+        for _ in 0..120 {
+            if let Some(st) = w.vehicle_state(vid) {
+                // Place kinematic character capsule directly inside the chassis seat every substep.
+                w.place_character(&mut ch, st.pos);
+            }
+            w.step();
+        }
+        let st = w.vehicle_state(vid).expect("driving state with occupant");
+        assert!(st.pos[1] > 150.0, "occupant capsule must not impede forward drive, y={}", st.pos[1]);
+        assert!(st.speed_kmh > 15.0, "speed_kmh should exceed 15 with occupant seated, got {}", st.speed_kmh);
+        assert!(st.pos[2] > 15.0 && st.pos[2] < 80.0, "occupant capsule must not catapult vehicle, z={}", st.pos[2]);
     }
 }
