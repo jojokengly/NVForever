@@ -2,17 +2,21 @@
 //!
 //! Connects `nvf_play::codemod_p3b::Phase3bBridge` to:
 //! - `NavState::graph_mut()` for runtime local navmesh region baking & clean removal
-//! - `codemod_gltf` for Zero-ESP interior `.glb` shells and `[E]` door portal visuals
+//! - `codemod_gltf` for Zero-ESP interior `.glb` shells (with static Rapier trimesh colliders) and `[E]` door portal visuals
+//! - `AudioOut` / `PcmSound` for looping Zero-ESP interior `ambient_audio`
 //! - `SkyState` interior `CellLighting` (ambient + fog) for synthetic interior cells
 //! - `Travel` + `events-v03::portal-traversed` dispatch (including safe player return on unload)
-//! - Conforming sculpted terrain visual + static Rapier ground collider patches (auto-reverts on clear/unload)
+//! - Conforming sculpted terrain visual + static Rapier ground collider patches (auto-reverts on clear/unload & rebuilds across exterior travels)
 
 use bevy::asset::RenderAssetUsages;
+use bevy::audio::{AudioPlayer, PlaybackMode, PlaybackSettings, Volume};
 use bevy::mesh::{Indices, PrimitiveTopology, VertexAttributeValues};
 use bevy::prelude::*;
 use fnv_nav::{RuntimeNavRegion, Space, MAX_RUNTIME_REGION_TRIS};
 use fnv_world::lighting::CellLighting;
-use nvf_play::codemod_p2a::Phase2aBridge;
+use nvf_play::audio_out::{stop_sound, SoundCategory, StopReason};
+use nvf_play::sfx::PcmSound;
+use nvf_play::codemod_p2a::{decode_asset_bytes, Phase2aBridge, MAX_MOD_ASSET_BYTES};
 use nvf_play::codemod_p3b::{NavmeshPatchOp, Phase3bBridge};
 use nvf_play::phys::PhysState;
 use nvf_play::player::Player;
@@ -24,9 +28,16 @@ use crate::codemod_gltf::{load_mod_gltf, spawn_parsed_gltf, ParsedGltfAsset, Par
 use crate::nav::NavState;
 use crate::world::WorldData;
 
-/// Synthetic physics collider ID base for active terrain sculpt ground patches
-/// (strictly inside `0xFE7F_E000..0xFE7F_F000`, below `LAMBDA_BASE = 0xFE80_0000`).
-const SCULPT_COLLIDER_FORM_BASE: u32 = 0xFE7F_E000;
+/// Synthetic physics collider ID window for active terrain sculpt ground patches
+/// (`0xFE7F_E000..0xFE7F_EFFF`), leaving the last slot `0xFE7F_EFFF` for the active
+/// Zero-ESP interior `.glb` shell static trimesh collider.
+const SCULPT_COLLIDER_FORM_BASE: u32 =
+    nvf_play::codemods::host_api::phase3b::CODEMOD_SCULPT_COLLIDER_FORM_BASE;
+const MAX_SCULPT_COLLIDERS: usize = (nvf_play::codemods::host_api::phase3b::CODEMOD_SCULPT_COLLIDER_FORM_END
+    - nvf_play::codemods::host_api::phase3b::CODEMOD_SCULPT_COLLIDER_FORM_BASE
+    - 1) as usize;
+const INTERIOR_SHELL_COLLIDER_FORM_ID: u32 =
+    nvf_play::codemods::host_api::phase3b::CODEMOD_SCULPT_COLLIDER_FORM_END - 1;
 
 /// Grid resolution per side for each conforming terrain sculpt pad visual & collider.
 const SCULPT_GRID_STEPS: usize = 20;
@@ -36,10 +47,13 @@ struct WorldBuilderVisuals {
     last_visual_gen: u64,
     last_interior: Option<u32>,
     spawned_interior_root: Option<Entity>,
+    spawned_interior_collider: Option<u32>,
+    spawned_interior_audio: Option<Entity>,
     spawned_portal_roots: Vec<Entity>,
 
     last_sculpt_gen: u64,
     last_sculpt_exterior: bool,
+    last_travel_serial: u64,
     spawned_sculpt_roots: Vec<Entity>,
     sculpt_collider_ids: Vec<u32>,
 }
@@ -81,12 +95,14 @@ pub struct WorldBuilderPlugin;
 
 impl Plugin for WorldBuilderPlugin {
     fn build(&self, app: &mut App) {
+        // Note: `sync_runtime_navmesh_regions` is scheduled directly in `main.rs`
+        // strictly `.after(nav::clear_phase2b_nav_graph)` (and `.before(residents::drive)`
+        // when residents are enabled) so `NavState::graph_mut()` always gets exclusive access.
         app.init_resource::<WorldBuilderVisuals>().add_systems(
             Update,
             (
                 track_exterior_position,
                 drive_world_builder_travels_and_events,
-                sync_runtime_navmesh_regions,
                 sync_world_builder_visuals,
                 sync_terrain_sculpt_patches,
             )
@@ -218,7 +234,83 @@ fn extract_walkable_tris_from_asset(
     }
 }
 
-fn sync_runtime_navmesh_regions(
+/// Extract game-space static trimesh collision (`vertices`, `indices`) from a parsed
+/// `.glb`/`.gltf` interior shell so the player collides cleanly with `.glb` walls,
+/// floors, desks, and terminals.
+fn extract_collision_trimesh_from_node(
+    node: &ParsedGltfNode,
+    parent_xform: Mat4,
+    verts: &mut Vec<[f32; 3]>,
+    indices: &mut Vec<[u32; 3]>,
+) {
+    const MAX_COLLISION_TRIS: usize = 65_536;
+    if indices.len() >= MAX_COLLISION_TRIS {
+        return;
+    }
+    let world_xform = parent_xform * node.transform.to_matrix();
+    for prim in &node.primitives {
+        let Some(VertexAttributeValues::Float32x3(positions)) =
+            prim.mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+        else {
+            continue;
+        };
+        let base_v = verts.len() as u32;
+        for &p in positions {
+            let v = world_xform.transform_point3(Vec3::from_array(p));
+            verts.push([v.x, -v.z, v.y]);
+        }
+        let max_v = verts.len() as u32;
+        let mut push_idx = |a: u32, b: u32, c: u32| {
+            if indices.len() >= MAX_COLLISION_TRIS {
+                return;
+            }
+            let (ia, ib, ic) = (base_v + a, base_v + b, base_v + c);
+            if ia < max_v && ib < max_v && ic < max_v && ia != ib && ib != ic && ic != ia {
+                indices.push([ia, ib, ic]);
+            }
+        };
+        match prim.mesh.indices() {
+            Some(Indices::U16(idx)) => {
+                for tri in idx.chunks_exact(3) {
+                    push_idx(u32::from(tri[0]), u32::from(tri[1]), u32::from(tri[2]));
+                }
+            }
+            Some(Indices::U32(idx)) => {
+                for tri in idx.chunks_exact(3) {
+                    push_idx(tri[0], tri[1], tri[2]);
+                }
+            }
+            None => {
+                for base in (0..positions.len() as u32).step_by(3) {
+                    if base + 2 < positions.len() as u32 {
+                        push_idx(base, base + 1, base + 2);
+                    }
+                }
+            }
+        }
+    }
+    for child in &node.children {
+        extract_collision_trimesh_from_node(child, world_xform, verts, indices);
+    }
+}
+
+fn extract_collision_trimesh_from_asset(
+    asset: &ParsedGltfAsset,
+) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+    let mut verts = Vec::new();
+    let mut indices = Vec::new();
+    for root in &asset.roots {
+        extract_collision_trimesh_from_node(root, Mat4::IDENTITY, &mut verts, &mut indices);
+    }
+    (verts, indices)
+}
+
+/// Apply queued runtime navmesh region upserts/removals to `NavState::graph_mut()`.
+///
+/// Must run strictly after `nav::clear_phase2b_nav_graph` (when `Phase2bNavSlot` has
+/// dropped its transient `Arc<NavGraph>`). Never drains queued ops unless `graph_mut()`
+/// succeeds, so ops are retained and retried automatically if ever busy.
+pub(crate) fn sync_runtime_navmesh_regions(
     p3b: Option<Res<Phase3bBridge>>,
     p2a: Option<Res<Phase2aBridge>>,
     nav: Option<ResMut<NavState>>,
@@ -228,13 +320,13 @@ fn sync_runtime_navmesh_regions(
     let (Some(p3b), Some(mut nav)) = (p3b, nav) else {
         return;
     };
-    let ops = p3b.drain_navmesh_ops();
-    if ops.is_empty() {
+    if !p3b.has_pending_navmesh_ops() {
         return;
     }
     let Some(graph) = nav.graph_mut() else {
         return;
     };
+    let ops = p3b.drain_navmesh_ops();
     let default_world = location
         .as_deref()
         .map(|l| l.world)
@@ -301,10 +393,12 @@ fn sync_world_builder_visuals(
     p3b: Option<Res<Phase3bBridge>>,
     p2a: Option<Res<Phase2aBridge>>,
     location: Option<Res<Location>>,
+    mut phys: Option<ResMut<PhysState>>,
     mut state: ResMut<WorldBuilderVisuals>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
+    mut pcm_assets: Option<ResMut<Assets<PcmSound>>>,
 ) {
     let (Some(p3b), Some(p2a)) = (p3b, p2a) else {
         return;
@@ -317,38 +411,98 @@ fn sync_world_builder_visuals(
     state.last_visual_gen = vis_gen;
     state.last_interior = current_interior;
 
-    // Despawn previous interior shell & portal visuals.
+    // Despawn previous interior shell, trimesh collider, ambient audio, & portal visuals.
     if let Some(root) = state.spawned_interior_root.take() {
         commands.entity(root).try_despawn();
+    }
+    if let Some(fid) = state.spawned_interior_collider.take() {
+        if let Some(ref mut phys) = phys {
+            phys.world.remove_ref(fid);
+        }
+    }
+    if let Some(audio_e) = state.spawned_interior_audio.take() {
+        stop_sound(&mut commands, audio_e, StopReason::Script);
     }
     for e in state.spawned_portal_roots.drain(..) {
         commands.entity(e).try_despawn();
     }
 
-    // Spawn active Zero-ESP interior cell shell + practical interior lighting.
+    // Spawn active Zero-ESP interior cell shell, static Rapier trimesh collider, ambient audio, & lighting.
     let mut current_cell_key: Option<(String, String)> = None;
     if let Some(int_id) = current_interior {
         if let Some(cell) = p3b.interior_cell_by_form(int_id) {
             current_cell_key = Some((cell.owner.mod_id.to_string(), cell.spec.cell_key.clone()));
             let root = if let Some(ref shell) = cell.spec.shell_asset {
                 match load_mod_gltf(&p2a, &cell.owner.mod_id, shell, None) {
-                    Ok(asset) => spawn_parsed_gltf(
-                        &mut commands,
-                        &mut meshes,
-                        &mut materials,
-                        &mut images,
-                        asset,
-                        Transform::IDENTITY,
-                        Visibility::Visible,
-                    ),
+                    Ok(asset) => {
+                        if let Some(ref mut phys) = phys {
+                            let (verts, indices) = extract_collision_trimesh_from_asset(&asset);
+                            if !indices.is_empty()
+                                && phys.world.add_static_trimesh(
+                                    INTERIOR_SHELL_COLLIDER_FORM_ID,
+                                    &verts,
+                                    &indices,
+                                )
+                            {
+                                state.spawned_interior_collider =
+                                    Some(INTERIOR_SHELL_COLLIDER_FORM_ID);
+                            }
+                        }
+                        spawn_parsed_gltf(
+                            &mut commands,
+                            &mut meshes,
+                            &mut materials,
+                            &mut images,
+                            asset,
+                            Transform::IDENTITY,
+                            Visibility::Visible,
+                        )
+                    }
                     Err(err) => {
                         warn!("world-builder: failed to load interior shell {shell:?}: {err}");
-                        commands.spawn((Transform::IDENTITY, Visibility::Visible)).id()
+                        p3b.report_load_failed(cell.token);
+                        return;
                     }
                 }
             } else {
                 commands.spawn((Transform::IDENTITY, Visibility::Visible)).id()
             };
+
+            // Play looping package-confined `ambient_audio` if configured on the interior cell.
+            if let (Some(ref audio_path), Some(ref mut pcm_assets)) =
+                (&cell.spec.ambient_audio, &mut pcm_assets)
+            {
+                match p2a
+                    .read_mod_asset(
+                        &cell.owner.mod_id,
+                        audio_path,
+                        &[".wav", ".ogg"],
+                        MAX_MOD_ASSET_BYTES,
+                    )
+                    .and_then(|bytes| decode_asset_bytes(audio_path, bytes))
+                {
+                    Ok(pcm) => {
+                        let handle = pcm_assets.add(pcm);
+                        let audio_e = commands
+                            .spawn((
+                                AudioPlayer(handle),
+                                PlaybackSettings {
+                                    mode: PlaybackMode::Loop,
+                                    volume: Volume::Linear(0.55),
+                                    ..default()
+                                },
+                                SoundCategory::Effects,
+                            ))
+                            .id();
+                        state.spawned_interior_audio = Some(audio_e);
+                    }
+                    Err(err) => {
+                        warn!(
+                            "world-builder: failed to load interior ambient_audio {audio_path:?}: {err}"
+                        );
+                    }
+                }
+            }
 
             // Add a soft ceiling fill light centered above the spawn so Zero-ESP PBR interiors are crisp.
             let light_pos = nvf_play::space::to_bevy([
@@ -406,6 +560,7 @@ fn sync_world_builder_visuals(
             }
             Err(err) => {
                 warn!("world-builder: failed to load portal visual {visual:?}: {err}");
+                p3b.report_load_failed(portal.token);
             }
         }
     }
@@ -423,12 +578,17 @@ fn sync_terrain_sculpt_patches(
 ) {
     let Some(p3b) = p3b else { return };
     let is_exterior = location.as_deref().is_none_or(|l| l.interior.is_none());
+    let travel_serial = phys.as_deref().map_or(0, |p| p.travel_serial);
     let (sculpt_gen, layers) = p3b.snapshot_sculpt_layers();
-    if sculpt_gen == state.last_sculpt_gen && is_exterior == state.last_sculpt_exterior {
+    if sculpt_gen == state.last_sculpt_gen
+        && is_exterior == state.last_sculpt_exterior
+        && travel_serial == state.last_travel_serial
+    {
         return;
     }
     state.last_sculpt_gen = sculpt_gen;
     state.last_sculpt_exterior = is_exterior;
+    state.last_travel_serial = travel_serial;
 
     // Cleanly remove previous sculpt visuals & static Rapier ground colliders.
     for e in state.spawned_sculpt_roots.drain(..) {
@@ -497,14 +657,16 @@ fn sync_terrain_sculpt_patches(
             continue;
         }
 
-        // Static Rapier ground collider patch (auto-removed when cleared or unloaded).
-        if let Some(ref mut phys) = phys {
-            let collider_id = SCULPT_COLLIDER_FORM_BASE + idx as u32;
-            if phys
-                .world
-                .add_static_trimesh(collider_id, &game_positions, &phys_indices)
-            {
-                state.sculpt_collider_ids.push(collider_id);
+        // Static Rapier ground collider patch (bounded strictly inside `SCULPT_COLLIDER_FORM_BASE..INTERIOR_SHELL_COLLIDER_FORM_ID`).
+        if idx < MAX_SCULPT_COLLIDERS {
+            if let Some(ref mut phys) = phys {
+                let collider_id = SCULPT_COLLIDER_FORM_BASE + idx as u32;
+                if phys
+                    .world
+                    .add_static_trimesh(collider_id, &game_positions, &phys_indices)
+                {
+                    state.sculpt_collider_ids.push(collider_id);
+                }
             }
         }
 

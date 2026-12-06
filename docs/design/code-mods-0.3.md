@@ -63,7 +63,7 @@ Code Mods `0.3` (`api = "0.3"`) extends NVForever's sandboxed WebAssembly Compon
   - Approval label: `"Build interior cells, door portals, navmesh regions, and terrain sculpts"`.
   - Unlocks `nvforever:api/world-builder@0.3.0`.
 - **Events:** extends `nvforever:api/events-v03@0.3.0` with `portal-traversed(portal-handle, actor, dst-cell)` (gated by `events` + `api = "0.3"`).
-- **Collision-free synthetic FormID windows** (all strictly below `LAMBDA_BASE = 0xFE80_0000`):
+- **Collision-free synthetic FormID windows** (all strictly below `LAMBDA_BASE = 0xFE80_0000`, disjoint from Phase 2C `CODEMOD_RUNTIME_FORM` `0xFE7F_8000..0xFE7F_B000` with compile-time assertions):
   - Zero-ESP interior cells: `0xFE7F_B000..0xFE7F_C000`
   - Zero-ESP door portals: `0xFE7F_C000..0xFE7F_D000`
   - Runtime navmesh regions: `0xFE7F_D000..0xFE7F_E000`

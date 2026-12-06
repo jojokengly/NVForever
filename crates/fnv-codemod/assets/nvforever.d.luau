@@ -700,6 +700,7 @@ type EventKindV03 =
     | "replicated-entity-updated"
     | "peer-joined"
     | "peer-left"
+    | "portal-traversed"
 
 type PeerInfo = {
     peer_id: number,

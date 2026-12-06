@@ -114,6 +114,7 @@ struct Phase3bState {
     portal_by_token: BTreeMap<HandleToken, (String, String)>,
 
     navmesh_regions: BTreeMap<(String, String), NavmeshRegionRecord>,
+    navmesh_by_form: BTreeMap<u32, (String, String)>,
     navmesh_by_token: BTreeMap<HandleToken, (String, String)>,
 
     sculpt_layers: BTreeMap<(String, String), TerrainSculptRecord>,
@@ -161,9 +162,14 @@ impl Phase3bState {
 
     fn alloc_navmesh_form_id(&mut self) -> Option<u32> {
         let span = CODEMOD_NAVMESH_REGION_FORM_END - CODEMOD_NAVMESH_REGION_FORM_BASE;
-        let id = CODEMOD_NAVMESH_REGION_FORM_BASE + (self.next_navmesh_offset % span);
-        self.next_navmesh_offset = self.next_navmesh_offset.wrapping_add(1);
-        Some(id)
+        for _ in 0..span {
+            let id = CODEMOD_NAVMESH_REGION_FORM_BASE + (self.next_navmesh_offset % span);
+            self.next_navmesh_offset = self.next_navmesh_offset.wrapping_add(1);
+            if !self.navmesh_by_form.contains_key(&id) {
+                return Some(id);
+            }
+        }
+        None
     }
 
     fn enqueue_safe_exterior_return(&mut self) {
@@ -193,6 +199,7 @@ impl Phase3bState {
         match command {
             Phase3bCommand::DefineInteriorCell { token, spec } => {
                 let Some(form_id) = self.alloc_interior_form_id() else {
+                    self.finished_handles.push((owner.clone(), *token));
                     return;
                 };
                 let key = (owner.mod_id.to_string(), spec.cell_key.clone());
@@ -211,6 +218,7 @@ impl Phase3bState {
             }
             Phase3bCommand::RegisterDoorPortal { token, spec } => {
                 let Some(form_id) = self.alloc_portal_form_id() else {
+                    self.finished_handles.push((owner.clone(), *token));
                     return;
                 };
                 let key = (owner.mod_id.to_string(), spec.portal_key.clone());
@@ -250,12 +258,17 @@ impl Phase3bState {
                 });
             }
             Phase3bCommand::ExitInterior => {
-                if self.active_interior.is_some() {
+                if self
+                    .active_interior
+                    .as_ref()
+                    .is_some_and(|(m, _)| m == owner.mod_id.as_ref())
+                {
                     self.enqueue_safe_exterior_return();
                 }
             }
             Phase3bCommand::BakeNavmeshRegion { token, spec } => {
                 let Some(form_id) = self.alloc_navmesh_form_id() else {
+                    self.finished_handles.push((owner.clone(), *token));
                     return;
                 };
                 let cell_form_id = spec.cell.as_ref().and_then(|c| {
@@ -274,6 +287,7 @@ impl Phase3bState {
                         spec: spec.clone(),
                     },
                 );
+                self.navmesh_by_form.insert(form_id, key.clone());
                 self.navmesh_by_token.insert(*token, key);
                 self.pending_navmesh_ops.push_back(NavmeshPatchOp::Upsert {
                     form_id,
@@ -309,6 +323,7 @@ impl Phase3bState {
     fn remove_navmesh_by_token(&mut self, token: HandleToken) {
         if let Some(key) = self.navmesh_by_token.remove(&token) {
             if let Some(rec) = self.navmesh_regions.remove(&key) {
+                self.navmesh_by_form.remove(&rec.form_id);
                 self.pending_navmesh_ops.push_back(NavmeshPatchOp::Remove {
                     form_id: rec.form_id,
                 });
@@ -384,6 +399,7 @@ impl Phase3bState {
             .collect();
         for k in nav_keys {
             if let Some(rec) = self.navmesh_regions.remove(&k) {
+                self.navmesh_by_form.remove(&rec.form_id);
                 self.navmesh_by_token.remove(&rec.token);
                 self.pending_navmesh_ops.push_back(NavmeshPatchOp::Remove {
                     form_id: rec.form_id,
@@ -497,6 +513,7 @@ impl Phase3bBridge {
         look_dir: [f32; 3],
         feet: [f32; 3],
         picked_ref: Option<u32>,
+        picked_bridge_ref: Option<u32>,
     ) -> Option<TargetedPortal> {
         let s = self.lock();
         if s.door_portals.is_empty() {
@@ -514,9 +531,9 @@ impl Phase3bBridge {
             if !space_matches {
                 continue;
             }
-            // Match via explicit src_ref first.
-            if let (Some(want_ref), Some(got_ref)) = (portal.spec.src_ref, picked_ref) {
-                if want_ref == got_ref {
+            // Match via explicit src_ref first (supporting both raw world FormID and Phase 2C bridge ref ID).
+            if let Some(want_ref) = portal.spec.src_ref {
+                if picked_ref == Some(want_ref) || picked_bridge_ref == Some(want_ref) {
                     return Some(TargetedPortal {
                         form_id: portal.form_id,
                         prompt_text: portal.spec.prompt_text.clone(),
@@ -626,9 +643,37 @@ impl Phase3bBridge {
         self.lock().pending_travels.drain(..).collect()
     }
 
+    /// Whether any runtime navmesh patch operations are queued.
+    pub fn has_pending_navmesh_ops(&self) -> bool {
+        !self.lock().pending_navmesh_ops.is_empty()
+    }
+
     /// Drain queued runtime navmesh patch operations.
     pub fn drain_navmesh_ops(&self) -> Vec<NavmeshPatchOp> {
         self.lock().pending_navmesh_ops.drain(..).collect()
+    }
+
+    /// Report that a `.glb` visual/shell asset failed to load for `token` so the
+    /// failed portal or interior cell record is removed and its quota handle reclaimed.
+    pub fn report_load_failed(&self, token: HandleToken) {
+        let mut s = self.lock();
+        if let Some(key) = s.portal_by_token.remove(&token) {
+            if let Some(rec) = s.door_portals.remove(&key) {
+                s.portal_by_form.remove(&rec.form_id);
+                s.finished_handles.push((rec.owner, token));
+                s.visual_generation = s.visual_generation.wrapping_add(1);
+            }
+        }
+        if let Some(key) = s.interior_by_token.remove(&token) {
+            if let Some(rec) = s.interior_cells.remove(&key) {
+                s.interior_by_form.remove(&rec.form_id);
+                if s.active_interior.as_ref() == Some(&key) {
+                    s.enqueue_safe_exterior_return();
+                }
+                s.finished_handles.push((rec.owner, token));
+                s.visual_generation = s.visual_generation.wrapping_add(1);
+            }
+        }
     }
 
     /// Queue a `portal-traversed` event for dispatch on the next codemod tick.
@@ -859,5 +904,101 @@ mod tests {
         assert_eq!(returns.len(), 1);
         assert_eq!(returns[0].travel.interior, None);
         assert_eq!(returns[0].travel.feet, [-94750.0, -14550.0, 2120.0]);
+    }
+
+    #[test]
+    fn cross_mod_exit_interior_is_blocked_and_load_failure_reclaims_handle() {
+        let bridge = Phase3bBridge::new();
+        let mod_a = test_owner("mod.alpha");
+        let mod_b = test_owner("mod.beta");
+        bridge.record_exterior_position(0x000D_A726, [-67200.0, 3000.0, 8344.0], 300.0);
+
+        let cell_tok = HandleToken::new(10).unwrap();
+        let portal_tok = HandleToken::new(11).unwrap();
+        bridge.apply_actions(&[
+            Phase3bAction::Command {
+                owner: mod_a.clone(),
+                command: Phase3bCommand::DefineInteriorCell {
+                    token: cell_tok,
+                    spec: InteriorCellSpec {
+                        cell_key: "alpha_room".into(),
+                        name: "Alpha Room".into(),
+                        bounds_min: [-256.0, -256.0, -64.0],
+                        bounds_max: [256.0, 256.0, 256.0],
+                        ambient_color: Rgba { r: 0.2, g: 0.3, b: 0.4, a: 1.0 },
+                        ambient_intensity: 1.0,
+                        fog_color: Rgba { r: 0.05, g: 0.08, b: 0.1, a: 1.0 },
+                        fog_near: 64.0,
+                        fog_far: 512.0,
+                        ambient_audio: None,
+                        default_spawn: SpawnPoint { pos: [0.0, 0.0, 4.0], yaw: 0.0 },
+                        shell_asset: None,
+                        allow_fast_travel: false,
+                    },
+                },
+            },
+            Phase3bAction::Command {
+                owner: mod_a.clone(),
+                command: Phase3bCommand::RegisterDoorPortal {
+                    token: portal_tok,
+                    spec: fnv_codemod::phase3b::DoorPortalSpec {
+                        portal_key: "alpha_door".into(),
+                        src_cell: None,
+                        src_pos: [100.0, 200.0, 0.0],
+                        src_radius: 64.0,
+                        src_ref: Some(0xFE7F_8042),
+                        dst_cell: Some("alpha_room".into()),
+                        dst_pos: [0.0, 0.0, 4.0],
+                        dst_yaw: 0.0,
+                        prompt_text: "Enter Alpha".into(),
+                        visual_asset: Some("assets/missing.glb".into()),
+                    },
+                },
+            },
+            Phase3bAction::Command {
+                owner: mod_a.clone(),
+                command: Phase3bCommand::TeleportToInterior {
+                    cell_key: "alpha_room".into(),
+                    pos: None,
+                    yaw: None,
+                },
+            },
+        ]);
+        assert_eq!(bridge.drain_pending_travels().len(), 1);
+
+        // src_ref matches via picked_bridge_ref (Phase 2C spawned ref resolution).
+        let targeted = bridge
+            .find_targeted_portal(
+                None,
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0],
+                Some(0xFF00_0001),
+                Some(0xFE7F_8042),
+            )
+            .expect("src_ref must match via picked_bridge_ref");
+        assert_eq!(targeted.prompt_text, "Enter Alpha");
+
+        // Mod B calling ExitInterior must NOT eject the player from Mod A's interior!
+        bridge.apply_actions(&[Phase3bAction::Command {
+            owner: mod_b,
+            command: Phase3bCommand::ExitInterior,
+        }]);
+        assert!(
+            bridge.drain_pending_travels().is_empty(),
+            "Mod B must not be able to exit Mod A's Zero-ESP interior"
+        );
+
+        // Mod A calling ExitInterior succeeds.
+        bridge.apply_actions(&[Phase3bAction::Command {
+            owner: mod_a.clone(),
+            command: Phase3bCommand::ExitInterior,
+        }]);
+        assert_eq!(bridge.drain_pending_travels().len(), 1);
+
+        // report_load_failed removes the broken portal and queues (owner, token) for handle reclaim.
+        bridge.report_load_failed(portal_tok);
+        assert!(!bridge.has_door_portal("mod.alpha", "alpha_door"));
+        assert_eq!(bridge.drain_finished_handles(), vec![(mod_a, portal_tok)]);
     }
 }

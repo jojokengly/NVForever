@@ -661,6 +661,11 @@ pub fn install<'js>(ctx: &Ctx<'js>, nv: &Object<'js>) -> Result<()> {
                         p3: parse_vec3(&ctx, &q.get::<_, Value<'js>>("p3")?, "p3")?,
                     });
                 }
+            } else if !surf_v.is_undefined() && !surf_v.is_null() {
+                return Err(Exception::throw_type(
+                    &ctx,
+                    "expected array, null, or undefined for surfaces",
+                ));
             }
             let h = world_builder::bake_navmesh_region(&NavmeshRegionSpec {
                 region_key,

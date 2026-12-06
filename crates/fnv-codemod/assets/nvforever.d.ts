@@ -781,7 +781,8 @@ declare namespace NVForever {
     | "replicated-state-changed"
     | "replicated-entity-updated"
     | "peer-joined"
-    | "peer-left";
+    | "peer-left"
+    | "portal-traversed";
 
   export interface PeerInfo {
     peerId: number;
@@ -849,8 +850,8 @@ declare namespace NVForever {
   }
 
   export interface EventsV03Api {
-    subscribe(kind: EventKindV03 | "portal-traversed"): void;
-    unsubscribe(kind: EventKindV03 | "portal-traversed"): void;
+    subscribe(kind: EventKindV03): void;
+    unsubscribe(kind: EventKindV03): void;
   }
 
   // API 0.3 Pillar 2 (world.build): Zero-ESP Interiors, Door Portals, Navmesh & Terrain Sculpting

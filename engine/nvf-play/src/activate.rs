@@ -321,12 +321,16 @@ pub(crate) fn find_target(
     if let Some(ref bridge3b) = p3b {
         let cur_interior = location.as_deref().and_then(|l| l.interior);
         let picked_ref = new.as_ref().map(|t| t.form_id);
+        let picked_bridge_ref = picked_ref
+            .and_then(|id| p2c.as_deref().map(|b| b.resolve_bridge_ref(id)))
+            .filter(|&b| Some(b) != picked_ref);
         if let Some(portal) = bridge3b.find_targeted_portal(
             cur_interior,
             eye,
             dir,
             player.feet,
             picked_ref,
+            picked_bridge_ref,
         ) {
             new = Some(Targeted {
                 form_id: portal.form_id,

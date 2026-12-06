@@ -411,4 +411,43 @@ fn p3b_permission_denied_subkind_isolation_and_trap_rollback() {
             .any(|a| matches!(a, Phase3bAction::Command { .. })),
         "trapped guest must roll back all staged world-builder commands"
     );
+
+    // 4. QuickJS bakeNavmeshRegion rejects non-array surfaces with TypeError
+    let dir4 = tempdir().unwrap();
+    let pkg4 = write_p3b_package(
+        dir4.path(),
+        "test-p3b-js-surfaces",
+        GuestKind::Js,
+        "0.3",
+        r#""world.build""#,
+        Some(
+            r#"
+            function onInit() {
+                let threw = false;
+                try {
+                    nvforever.worldBuilder.bakeNavmeshRegion({
+                        regionKey: "bad_surf",
+                        cell: null,
+                        boundsMin: { x: 0, y: 0, z: 0 },
+                        boundsMax: { x: 64, y: 64, z: 64 },
+                        surfaces: "not-an-array",
+                    });
+                } catch (e) {
+                    threw = (e instanceof TypeError);
+                }
+                if (!threw) throw new Error("expected TypeError for non-array surfaces");
+            }
+            "#,
+        ),
+    );
+    let fixture4 = WorldFixture::new();
+    let mut game4 = fixture4.game();
+    let mut host4 = Host::new(None, 7, Duration::ZERO).unwrap();
+    let rec4 = RecordingPhase3bHost::new();
+    host4
+        .set_phase3b_host(Arc::clone(&rec4) as Arc<dyn Phase3bHost>)
+        .unwrap();
+    host4
+        .load_package_in_game(&pkg4, dir4.path(), None, &mut game4)
+        .unwrap();
 }
