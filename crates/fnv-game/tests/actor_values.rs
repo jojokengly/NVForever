@@ -525,3 +525,32 @@ fn speed_mult_scales_the_players_speed() {
     call(&mut g, MOD, PLAYER, &[code(av::SPEED_MULTIPLIER), n(-500.0)]);
     assert_eq!(g.move_speed_mult(p), 0.0);
 }
+
+#[test]
+fn heal_rate_derives_from_endurance_tiers_and_gmsts() {
+    let mut f = fixture();
+    // Override Endurance 8 bonus to verify GMST lookup alongside default tiers.
+    f.forms.settings.insert("favdhealrateendurance8bonus".into(), fnv_sim::settings::Setting::Float(7.5));
+    let mut g = game(&f);
+
+    for (end, expected) in [
+        (1.0, 0.0),
+        (5.0, 0.0),
+        (6.0, 5.0),
+        (7.0, 5.0),
+        (8.0, 7.5),
+        (9.0, 10.0),
+        (10.0, 10.0),
+    ] {
+        call(&mut g, SET, PLAYER, &[code(av::ENDURANCE), n(end)]);
+        assert_eq!(call(&mut g, GET_BASE, PLAYER, &[code(av::HEAL_RATE)]), expected, "base HealRate at END {end}");
+        assert_eq!(get(&mut g, PLAYER, av::HEAL_RATE), expected, "current HealRate at END {end}");
+    }
+
+    // Permanent modifier stacks on top of the derived base, and Hardcore does not zero the AV.
+    call(&mut g, SET, PLAYER, &[code(av::ENDURANCE), n(9.0)]);
+    call(&mut g, MOD, PLAYER, &[code(av::HEAL_RATE), n(2.0)]);
+    g.set_hardcore(true);
+    assert_eq!(call(&mut g, GET_BASE, PLAYER, &[code(av::HEAL_RATE)]), 10.0);
+    assert_eq!(get(&mut g, PLAYER, av::HEAL_RATE), 12.0);
+}
