@@ -226,6 +226,18 @@ pub fn pipboy_clip_at(clip: &Clip, t: f32) -> f32 {
     pipboy_time_in(clip.start, clip.stop, hit, t)
 }
 
+/// Authored raise/lower durations of `clip` (`pipboy.kf` / `pipboyfemale.kf`), matching
+/// [`pipboy_clip_at`]'s `start..Hit` / `Hit..stop` split and accounting for `clip.frequency`.
+pub fn pipboy_clip_timing(clip: &Clip) -> nvf_play::pipboy::PipBoyTiming {
+    let hit = clip.text_keys.iter().find(|(_, k)| k.trim().eq_ignore_ascii_case("hit")).map(|(at, _)| *at);
+    let mut timing = nvf_play::pipboy::PipBoyTiming::from_clip(clip.start, clip.stop, hit);
+    if clip.frequency.is_finite() && clip.frequency > 0.0 && (clip.frequency - 1.0).abs() > f32::EPSILON {
+        timing.raise_seconds = (timing.raise_seconds / clip.frequency).max(nvf_play::pipboy::MIN_PHASE_SECONDS);
+        timing.lower_seconds = (timing.lower_seconds / clip.frequency).max(nvf_play::pipboy::MIN_PHASE_SECONDS);
+    }
+    timing
+}
+
 /// [`pipboy_clip_at`] for a clip from `start` to `stop` with its `Hit` key at `hit`.
 fn pipboy_time_in(start: f32, stop: f32, hit: Option<f32>, t: f32) -> f32 {
     use nvf_play::pipboy::{CLIP_SECONDS, HOLD_SECONDS};
@@ -2284,6 +2296,11 @@ fn draw_warm_pose(
         clear_unculled(&mut commands);
         return;
     };
+    let next_timing = pipboy_clip_timing(&clip.clip);
+    if pip.timing != next_timing {
+        info!("pipboy: clip timing raise {:.3} s, lower {:.3} s ({})", next_timing.raise_seconds, next_timing.lower_seconds, clip.path);
+        pip.timing = next_timing;
+    }
     // [design: this file] Capture descendants, including extra weapon nodes and the lens.
     let outer = rig.lens.map_or(rig.root, |l| l[0]);
     for e in std::iter::once(outer).chain(children.iter_descendants(outer)) {
@@ -4727,11 +4744,11 @@ fn drive_body(
     mut transforms: Query<&mut Transform>,
     mut visibility: Query<&mut Visibility>,
     mut anim: ResMut<WeaponAnim>,
-    (furniture, mut idles, mut seat, (pip, glance, mut check, glance_face), cams, first_fov, limbs, (death, knock), (zoom, combat, script, mut true_sights, scope, scope_overlay, mut lens3d, lens_sway), (ahead, mut lunge, s1st, vats, inertia, mut blows, photo)): (
+    (furniture, mut idles, mut seat, (mut pip, glance, mut check, glance_face), cams, first_fov, limbs, (death, knock), (zoom, combat, script, mut true_sights, scope, scope_overlay, mut lens3d, lens_sway), (ahead, mut lunge, s1st, vats, inertia, mut blows, photo)): (
         Res<crate::furniture::BodyOverride>,
         ResMut<PlayerIdles>,
         ResMut<nvf_play::furniture::PlayerSeat>,
-        (Res<nvf_play::pipboy::PipBoy>, Res<nvf_play::pipboy::glance::Glance>, ResMut<crate::pipboy_check::PlayerCheck>, Res<nvf_play::pipboy::glance::GlanceFace>),
+        (ResMut<nvf_play::pipboy::PipBoy>, Res<nvf_play::pipboy::glance::Glance>, ResMut<crate::pipboy_check::PlayerCheck>, Res<nvf_play::pipboy::glance::GlanceFace>),
         Query<&Projection, With<nvf_play::PlayerCamera>>,
         (Option<Res<nvf_play::free_cam::FirstPersonFov>>, Option<Res<crate::Args>>, Option<Res<nvf_play::pipboy::touch_presentation::PipBoySize>>, Option<Res<crate::split::view::HalfAspect>>),
         Option<Res<nvf_play::combat::PlayerLimbs>>,
@@ -5397,6 +5414,13 @@ fn drive_body(
         f.animator.smooth_seams(smooth.then_some(SEAM_SECONDS));
     }
     let first = body.first.as_mut().and_then(|f| pose_rig(f, &frame, &events, first, &mut ctx, (&mut transforms, &parents)));
+    if let Some(clip) = body.first.as_ref().and_then(|f| f.clips.get(&ClipKey::PipBoy(body.female))).and_then(|c| c.as_ref()) {
+        let next_timing = pipboy_clip_timing(&clip.clip);
+        if pip.timing != next_timing {
+            info!("pipboy: clip timing raise {:.3} s, lower {:.3} s ({})", next_timing.raise_seconds, next_timing.lower_seconds, clip.path);
+            pip.timing = next_timing;
+        }
+    }
     if let Some(l) = body.first.as_ref().map(|f| f.sights_line) {
         m.sights_peak = [m.sights_peak[0].max(l.gun_off_hold), m.sights_peak[1].max(l.arms_off_hold)];
     }
@@ -6060,6 +6084,45 @@ mod tests {
         // No Hit key (or one outside the clip): the original's share of the clip.
         assert!((pipboy_time_in(0.0, stop, None, HOLD_SECONDS) - stop * HOLD_SECONDS / CLIP_SECONDS).abs() < 1e-6);
         assert!((pipboy_time_in(0.0, stop, Some(5.0), HOLD_SECONDS) - stop * HOLD_SECONDS / CLIP_SECONDS).abs() < 1e-6);
+    }
+
+    #[test]
+    fn pipboy_clip_timing_reads_authored_hit_and_stop_durations() {
+        use nvf_play::pipboy::{CLIP_SECONDS, HOLD_SECONDS, PipBoyTiming};
+        let faster = Clip {
+            name: "Pipboy".into(),
+            start: 0.0,
+            stop: CLIP_SECONDS / 3.0,
+            frequency: 1.0,
+            cycle_type: 2,
+            tracks: Vec::new(),
+            priorities: Vec::new(),
+            skipped: 0,
+            accum_root: None,
+            text_keys: vec![(0.0, "start".into()), (HOLD_SECONDS / 3.0, "Hit".into()), (CLIP_SECONDS / 3.0, "end".into())],
+            visibility: Vec::new(),
+            emitters: Vec::new(),
+            materials: Vec::new(),
+            lights: Vec::new(),
+            free: Vec::new(),
+            free_visibility: Vec::new(),
+        };
+        let t = pipboy_clip_timing(&faster);
+        assert!((t.raise_seconds - HOLD_SECONDS / 3.0).abs() < 1e-5);
+        assert!((t.lower_seconds - (CLIP_SECONDS - HOLD_SECONDS) / 3.0).abs() < 1e-5);
+        // Frequency-scaled clips (vanilla stop/Hit with frequency 3.0) also finish 3x faster.
+        let freq_fast = Clip {
+            stop: CLIP_SECONDS,
+            frequency: 3.0,
+            text_keys: vec![(0.0, "start".into()), (HOLD_SECONDS, "Hit".into()), (CLIP_SECONDS, "end".into())],
+            ..faster.clone()
+        };
+        let tf = pipboy_clip_timing(&freq_fast);
+        assert!((tf.raise_seconds - HOLD_SECONDS / 3.0).abs() < 1e-5);
+        assert!((tf.lower_seconds - (CLIP_SECONDS - HOLD_SECONDS) / 3.0).abs() < 1e-5);
+        // Zero-duration clip falls back safely to vanilla defaults.
+        let zero = Clip { stop: 0.0, text_keys: Vec::new(), ..faster };
+        assert_eq!(pipboy_clip_timing(&zero), PipBoyTiming::default());
     }
 
     #[test]
