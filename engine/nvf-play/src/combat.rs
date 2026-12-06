@@ -2251,6 +2251,7 @@ impl Plugin for CombatPlugin {
             // the conversation (`fnv_game::Game::update_dialogue`). Without co-op no
             // [`RemoteHit`] is ever written, so this does nothing [design].
             .add_systems(Update, remote_hits.in_set(PlaySet::Activation).after(fly).before(crate::dismember::resolve).run_if(remote_hits_land).run_if(resource_exists::<Combat>))
+            .add_systems(Update, apply_codemod_projectile_impacts.in_set(PlaySet::Activation).after(fly).before(crate::dismember::resolve).run_if(resource_exists::<Combat>))
             .add_systems(Update, (draw_marks, watch_hit_effects, leave_space_shots).run_if(resource_exists::<Combat>))
             .add_systems(Last, report);
     }
@@ -5212,11 +5213,30 @@ fn hit_actor(
     info: HitInfo,
     stats: &mut CombatStats,
     feedback: &mut HitFeedback,
+    hud: Option<&mut HudMessage>,
+    effects: &[FormId],
+    guard_broken: bool,
+    crit: Option<(FormId, bool)>,
+    blast: &[LimbHit],
+) -> Option<(HitResult, Option<ActorHit>)> {
+    hit_actor_inner(script, sim, target, dealt, info, stats, feedback, hud, effects, guard_broken, crit, blast, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hit_actor_inner(
+    mut script: Option<&mut ScriptState>,
+    sim: &mut SimState,
+    target: FormId,
+    mut dealt: f32,
+    info: HitInfo,
+    stats: &mut CombatStats,
+    feedback: &mut HitFeedback,
     mut hud: Option<&mut HudMessage>,
     effects: &[FormId],
     guard_broken: bool,
     crit: Option<(FormId, bool)>,
     blast: &[LimbHit],
+    allow_pre_damage: bool,
 ) -> Option<(HitResult, Option<ActorHit>)> {
     let mine = info.attacker == Some(FormId::PLAYER_REF);
     // A co-op guest's ([`CombatStats::relay`]): the player's hits on others go to the
@@ -5229,11 +5249,72 @@ fn hit_actor(
             return None;
         }
     }
-    let rt = script.and_then(|s| s.rt.as_mut())?;
+    let rt = script.as_deref_mut().and_then(|s| s.rt.as_mut())?;
     if target == FormId::PLAYER_REF && info.attacker.is_some_and(|a| friendly_fire_spares(stats.coop_friendly_fire_off, rt.game.is_coop_actor(a))) {
         info!("combat: a hit on the player by {} dropped: friendly fire is off", info.attacker.map_or(String::new(), |a| a.to_string()));
         return Some((HitResult { immune: true, ..HitResult::default() }, None));
     }
+    // Code Mods 0.2 Phase 2B.1: authoritative `on-pre-damage` hook before any HP subtraction.
+    // Skipped for reflected hits (`allow_pre_damage == false`) to prevent infinite reflection loops.
+    if allow_pre_damage && dealt > 0.0 {
+        let damage_kind = if info.explosion || !blast.is_empty() {
+            fnv_codemod::phase2b1::DamageKind::Explosion
+        } else if info.projectile.is_some() {
+            fnv_codemod::phase2b1::DamageKind::Projectile
+        } else if info.weapon.is_some() {
+            if info.blocking {
+                fnv_codemod::phase2b1::DamageKind::Melee
+            } else {
+                fnv_codemod::phase2b1::DamageKind::Ballistic
+            }
+        } else if info.attacker.is_some() {
+            fnv_codemod::phase2b1::DamageKind::Melee
+        } else {
+            fnv_codemod::phase2b1::DamageKind::Fall
+        };
+        let is_headshot = info.limb.is_some_and(|l| l.condition == fnv_game::combat::HEAD) || info.location == 1;
+        let pre_event = fnv_codemod::phase2b1::PreDamageEvent {
+            attacker: info.attacker.map(|f| f.0),
+            target: target.0,
+            base_damage: dealt,
+            weapon: info.weapon.map(|f| f.0),
+            damage_kind,
+            is_critical: info.critical,
+            is_headshot,
+            hit_pos: ref_pos(sim, target),
+        };
+        if let Some(folded) = crate::codemods::run_pre_damage(rt, sim, &pre_event) {
+            dealt = folded.effective_damage;
+            if folded.reflect_to_attacker > 0.0 {
+                if let Some(attacker) = info.attacker.filter(|&a| a != target) {
+                    let reflect_info = HitInfo {
+                        attacker: Some(target),
+                        weapon: info.weapon,
+                        ..HitInfo::default()
+                    };
+                    let _ = hit_actor_inner(
+                        script.as_deref_mut(),
+                        sim,
+                        attacker,
+                        folded.reflect_to_attacker,
+                        reflect_info,
+                        stats,
+                        feedback,
+                        hud.as_deref_mut(),
+                        &[],
+                        false,
+                        None,
+                        &[],
+                        false,
+                    );
+                }
+            }
+            if folded.cancelled {
+                return Some((HitResult { immune: true, ..HitResult::default() }, None));
+            }
+        }
+    }
+    let rt = script.and_then(|s| s.rt.as_mut())?;
     if target == FormId::PLAYER_REF {
         // While the classic VATS style plays its queued attacks the player takes a share
         // of a hit, `fVATSPlayerDamageMult` (`crate::vats_mode`, vats-classic.md §7).
@@ -5443,6 +5524,97 @@ fn hit_player(rt: &mut crate::script::Runtime, sim: &mut SimState, dealt: f32, i
         }
     }
     Some(r)
+}
+
+/// Apply authoritative impact & radial splash damage from Code Mods 0.2
+/// `combat-pipeline.spawn-projectile` hits.
+#[allow(clippy::too_many_arguments)]
+fn apply_codemod_projectile_impacts(
+    bridge: Option<Res<crate::codemod_p2b1::Phase2b1Bridge>>,
+    mut script: Option<ResMut<ScriptState>>,
+    mut sim: ResMut<SimState>,
+    phys: Res<PhysState>,
+    player: Option<Res<Player>>,
+    mut stats: ResMut<CombatStats>,
+    mut feedback: ResMut<HitFeedback>,
+    mut hud: Option<ResMut<HudMessage>>,
+    mut messages: MessageWriter<ActorHit>,
+) {
+    let Some(bridge) = bridge else {
+        return;
+    };
+    let impacts = bridge.drain_projectile_impacts();
+    if impacts.is_empty() {
+        return;
+    }
+    for impact in impacts {
+        if impact.damage <= 0.0 || !impact.damage.is_finite() {
+            continue;
+        }
+        let shooter = impact.shooter.map(FormId);
+        let mut hit_targets = Vec::new();
+        if let Some(direct) = impact.direct_target {
+            let target = FormId(direct);
+            let info = HitInfo {
+                attacker: shooter,
+                projectile: Some(FormId(1)),
+                ..HitInfo::default()
+            };
+            let _ = apply_hit(
+                script.as_deref_mut(),
+                &mut sim,
+                target,
+                impact.damage,
+                info,
+                &mut stats,
+                &mut feedback,
+                hud.as_deref_mut(),
+                &mut messages,
+                &[],
+                false,
+                None,
+            );
+            hit_targets.push(target);
+        }
+        if impact.impact_radius > 0.0 {
+            let candidates = crate::codemod_p2b::actors_in_radius(
+                &sim,
+                &phys,
+                player.as_deref(),
+                impact.game_pos,
+                impact.impact_radius,
+                32,
+            );
+            for hit in candidates {
+                let target = hit.form_id;
+                if hit_targets.contains(&target) || shooter == Some(target) {
+                    continue;
+                }
+                let dist = hit.distance;
+                let falloff = (1.0 - (dist / impact.impact_radius).clamp(0.0, 1.0)).max(0.15);
+                let splash_dmg = impact.damage * falloff;
+                let info = HitInfo {
+                    attacker: shooter,
+                    explosion: true,
+                    ..HitInfo::default()
+                };
+                let _ = apply_hit(
+                    script.as_deref_mut(),
+                    &mut sim,
+                    target,
+                    splash_dmg,
+                    info,
+                    &mut stats,
+                    &mut feedback,
+                    hud.as_deref_mut(),
+                    &mut messages,
+                    &[],
+                    false,
+                    None,
+                );
+            }
+        }
+    }
 }
 
 /// Convert reach from the body to the player's actual swing distance.
