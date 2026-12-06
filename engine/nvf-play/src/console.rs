@@ -324,36 +324,58 @@ impl Console {
     }
 
     /// [design] The console appends at the end of its input. Completion therefore
-    /// applies only while the input ends in its first word, including a reference prefix.
+    /// applies while the trailing statement (after any unquoted `;`) ends in its first
+    /// word, including an optional `reference.` prefix. Bare commands also include
+    /// console-only built-ins handled directly by this module.
     fn complete(&mut self, table: &fnv_script::FunctionTable, reverse: bool) {
+        const CONSOLE_BUILTINS: &[&str] = &[
+            "AdvancePCLevel", "AdvLevel", "back", "bat", "CenterOnWorld",
+            "clear", "cls", "clr", "coc", "cow", "delhome", "editor",
+            "help", "home", "load", "poker", "prid", "rbat", "save",
+            "saves", "scof", "SetConsoleOuputFile", "sethome", "tcg",
+            "tgm", "ToggleCollisionGeometry",
+        ];
         let cycle = if let Some(cycle) = &mut self.completion {
             let len = cycle.names.len();
             cycle.index = if reverse { (cycle.index + len - 1) % len } else { (cycle.index + 1) % len };
             cycle
         } else {
-            let word = self.input.trim_start();
+            let mut in_quotes = false;
+            let mut stmt_start = 0usize;
+            for (i, ch) in self.input.char_indices() {
+                if ch == '"' {
+                    in_quotes = !in_quotes;
+                } else if ch == ';' && !in_quotes {
+                    stmt_start = i + 1;
+                }
+            }
+            if in_quotes {
+                return;
+            }
+            let word = self.input[stmt_start..].trim_start();
             if word.is_empty() || !word.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.') {
                 return;
             }
             // Execution splits on the last dot. Keep the spelling of the reference.
-            let prefix = match word.rsplit_once('.') {
-                Some((target, command)) if !target.is_empty() => command,
+            let (has_target, prefix) = match word.rsplit_once('.') {
+                Some((target, command)) if !target.is_empty() => (true, command),
                 Some(_) => return,
-                None => word,
+                None => (false, word),
             };
             if prefix.is_empty() || word.parse::<f64>().is_ok() {
                 return;
             }
             let numbered = table.functions.values().flat_map(|function| {
-                std::iter::once(&function.name).chain(&function.aliases)
+                std::iter::once(function.name.as_str()).chain(function.aliases.iter().map(String::as_str))
             });
             // Commands such as GetNVSEVersion are dispatched by name without an opcode.
             // For their aliases the catalogue stores only the folded spelling.
             let unnumbered = table.unnumbered.iter().map(|(key, function)| {
-                if key.eq_ignore_ascii_case(&function.name) { &function.name } else { key }
+                if key.eq_ignore_ascii_case(&function.name) { function.name.as_str() } else { key.as_str() }
             });
+            let builtins = (!has_target).then_some(CONSOLE_BUILTINS.iter().copied()).into_iter().flatten();
             let mut names = std::collections::BTreeMap::new();
-            for name in numbered.chain(unnumbered) {
+            for name in numbered.chain(unnumbered).chain(builtins) {
                 if name.get(..prefix.len()).is_some_and(|part| part.eq_ignore_ascii_case(prefix)) {
                     names.entry(name.to_ascii_lowercase()).or_insert(name);
                 }
@@ -364,7 +386,7 @@ impl Console {
             let index = if reverse { names.len() - 1 } else { 0 };
             self.completion.insert(Completion {
                 start: self.input.len() - prefix.len(),
-                names: names.into_values().cloned().collect(),
+                names: names.into_values().map(str::to_owned).collect(),
                 index,
             })
         };
@@ -2368,6 +2390,30 @@ mod tests {
             let mut c = Console { input: input.into(), ..Default::default() };
             c.complete(table, false);
             assert_eq!(c.input, expected);
+        }
+    }
+
+    #[test]
+    fn console_completion_includes_builtins_trailing_statements_and_utf8_safety() {
+        let st = ScriptState::over_no_plugins();
+        let table = &st.rt.as_ref().unwrap().game.data.table;
+        for (input, expected) in [
+            ("advlev", "advlevel"),
+            ("advancepcl", "AdvancePCLevel"),
+            ("sethom", "sethome"),
+            ("togglecollisiongeo", "ToggleCollisionGeometry"),
+            ("tgm; getnvsev", "tgm; GetNVSEVersion"),
+            ("help \"a;b\"; getnvsev", "help \"a;b\"; GetNVSEVersion"),
+            // Console-only built-ins are excluded after a reference prefix, and empty/unknown/non-ASCII stay unchanged.
+            ("player.sethom", "player.sethom"),
+            ("", ""),
+            ("zzzznotacmd", "zzzznotacmd"),
+            ("caf\u{00e9}", "caf\u{00e9}"),
+            ("player.caf\u{00e9}", "player.caf\u{00e9}"),
+        ] {
+            let mut c = Console { input: input.into(), ..Default::default() };
+            c.complete(table, false);
+            assert_eq!(c.input, expected, "{input}");
         }
     }
 

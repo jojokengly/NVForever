@@ -345,6 +345,7 @@ pub fn real_input(rest: &str) -> Result<(RealInput, f32), String> {
         "shift" => RealInput::Key(KeyCode::ShiftLeft),
         "alt" => RealInput::Key(KeyCode::AltLeft),
         "space" => RealInput::Key(KeyCode::Space),
+        "backquote" => RealInput::Key(KeyCode::Backquote),
         "tab" => RealInput::Key(KeyCode::Tab),
         "esc" => RealInput::Key(KeyCode::Escape),
         "enter" => RealInput::Key(KeyCode::Enter),
@@ -391,6 +392,7 @@ pub(crate) fn real_presses(
     time: crate::pause::AidTime,
     mut p: ResMut<RealPresses>,
     mut keys: ResMut<ButtonInput<KeyCode>>,
+    mut keyboard: MessageWriter<bevy::input::keyboard::KeyboardInput>,
     mut mouse: ResMut<ButtonInput<MouseButton>>,
     mut wheel: MessageWriter<bevy::input::mouse::MouseWheel>,
     primary: Query<Entity, With<bevy::window::PrimaryWindow>>,
@@ -399,6 +401,7 @@ pub(crate) fn real_presses(
 ) {
     let Some(now) = time.world_secs() else { return };
     let p = &mut *p;
+    let window = primary.single().unwrap_or(Entity::PLACEHOLDER);
     let mut pad = p.pad.and_then(|e| pads.get_mut(e).ok());
     if let Some(g) = pad.as_mut() {
         g.digital_mut().clear();
@@ -410,6 +413,7 @@ pub(crate) fn real_presses(
         match input {
             RealInput::Key(k) => {
                 keys.release(k);
+                keyboard.write(synthetic_key_event(k, bevy::input::ButtonState::Released, window));
                 if let Some(s) = switching.as_mut() {
                     s.keyboard_input(k, false);
                 }
@@ -434,6 +438,7 @@ pub(crate) fn real_presses(
         match input {
             RealInput::Key(k) => {
                 keys.press(k);
+                keyboard.write(synthetic_key_event(k, bevy::input::ButtonState::Pressed, window));
                 if let Some(s) = switching.as_mut() {
                     s.keyboard_input(k, true);
                 }
@@ -451,7 +456,6 @@ pub(crate) fn real_presses(
                 }
             }
             RealInput::Wheel(y) => {
-                let window = primary.single().unwrap_or(Entity::PLACEHOLDER);
                 wheel.write(bevy::input::mouse::MouseWheel { unit: bevy::input::mouse::MouseScrollUnit::Line, x: 0.0, y, window, phase: bevy::input::touch::TouchPhase::Moved });
             }
         }
@@ -459,6 +463,58 @@ pub(crate) fn real_presses(
         // At least one frame down.
         p.down.push((input, now + hold.max(1e-4)));
     }
+}
+
+fn synthetic_key_event(
+    key_code: KeyCode,
+    state: bevy::input::ButtonState,
+    window: Entity,
+) -> bevy::input::keyboard::KeyboardInput {
+    use bevy::input::keyboard::{Key, KeyboardInput};
+    let (logical_key, text) = match key_code {
+        KeyCode::Tab => (Key::Tab, None),
+        KeyCode::Enter => (Key::Enter, None),
+        KeyCode::Escape => (Key::Escape, None),
+        KeyCode::Space => (Key::Space, Some(" ")),
+        KeyCode::Backquote => (Key::Character("`".into()), Some("`")),
+        KeyCode::ArrowUp => (Key::ArrowUp, None),
+        KeyCode::ArrowDown => (Key::ArrowDown, None),
+        KeyCode::ArrowLeft => (Key::ArrowLeft, None),
+        KeyCode::ArrowRight => (Key::ArrowRight, None),
+        KeyCode::PageUp => (Key::PageUp, None),
+        KeyCode::PageDown => (Key::PageDown, None),
+        KeyCode::ControlLeft | KeyCode::ControlRight => (Key::Control, None),
+        KeyCode::ShiftLeft | KeyCode::ShiftRight => (Key::Shift, None),
+        KeyCode::AltLeft | KeyCode::AltRight => (Key::Alt, None),
+        _ => match synthetic_key_char(key_code) {
+            Some(ch) => (Key::Character(ch.into()), Some(ch)),
+            None => (Key::Unidentified(bevy::input::keyboard::NativeKey::Unidentified), None),
+        },
+    };
+    KeyboardInput {
+        key_code,
+        logical_key,
+        state,
+        text: text.filter(|_| state.is_pressed()).map(Into::into),
+        repeat: false,
+        window,
+    }
+}
+
+fn synthetic_key_char(code: KeyCode) -> Option<&'static str> {
+    Some(match code {
+        KeyCode::KeyA => "a", KeyCode::KeyB => "b", KeyCode::KeyC => "c", KeyCode::KeyD => "d",
+        KeyCode::KeyE => "e", KeyCode::KeyF => "f", KeyCode::KeyG => "g", KeyCode::KeyH => "h",
+        KeyCode::KeyI => "i", KeyCode::KeyJ => "j", KeyCode::KeyK => "k", KeyCode::KeyL => "l",
+        KeyCode::KeyM => "m", KeyCode::KeyN => "n", KeyCode::KeyO => "o", KeyCode::KeyP => "p",
+        KeyCode::KeyQ => "q", KeyCode::KeyR => "r", KeyCode::KeyS => "s", KeyCode::KeyT => "t",
+        KeyCode::KeyU => "u", KeyCode::KeyV => "v", KeyCode::KeyW => "w", KeyCode::KeyX => "x",
+        KeyCode::KeyY => "y", KeyCode::KeyZ => "z",
+        KeyCode::Digit0 => "0", KeyCode::Digit1 => "1", KeyCode::Digit2 => "2", KeyCode::Digit3 => "3",
+        KeyCode::Digit4 => "4", KeyCode::Digit5 => "5", KeyCode::Digit6 => "6", KeyCode::Digit7 => "7",
+        KeyCode::Digit8 => "8", KeyCode::Digit9 => "9",
+        _ => return None,
+    })
 }
 
 /// The left stick's axis a push one way moves, and its value there.
