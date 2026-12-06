@@ -925,6 +925,30 @@ impl CombatForms {
         self.armor.get(&id)
     }
 
+    /// Return the unpatched original vanilla weapon stats (bypassing any active runtime/layered patch).
+    pub fn original_weapon(&self, id: FormId) -> Option<&WeaponStats> {
+        match self.runtime_originals.weapons.get(&id) {
+            Some(orig) => orig.as_ref(),
+            None => self.weapons.get(&id),
+        }
+    }
+
+    /// Return the unpatched original vanilla armor stats (bypassing any active runtime/layered patch).
+    pub fn original_armor(&self, id: FormId) -> Option<&ArmorStats> {
+        match self.runtime_originals.armor.get(&id) {
+            Some(orig) => orig.as_ref(),
+            None => self.armor.get(&id),
+        }
+    }
+
+    /// Return the unpatched original vanilla ammo stats (bypassing any active runtime/layered patch).
+    pub fn original_ammo(&self, id: FormId) -> Option<&AmmoStats> {
+        match self.runtime_originals.ammo.get(&id) {
+            Some(orig) => orig.as_ref(),
+            None => self.ammo.get(&id),
+        }
+    }
+
     /// Insert or patch a weapon in place, snapshotting any original vanilla entry on first write.
     pub fn upsert_runtime_weapon(&mut self, id: FormId, stats: WeaponStats) {
         self.runtime_originals
@@ -1765,12 +1789,16 @@ mod tests {
         new_ammo.projectiles_per_shot = 3;
         forms.upsert_runtime_ammo(runtime_ammo, new_ammo);
 
-        // Both direct map lookups (`weapons.get` / `ammo.get` / `armor.get`) and helper methods see the live overlay.
+        // Both direct map lookups (`weapons.get` / `ammo.get` / `armor.get`) and helper methods see the live overlay,
+        // while `original_*` always returns the unpatched vanilla baseline (or `None` for runtime-only forms).
         assert_eq!(forms.weapons.get(&vanilla_weap).unwrap().base_damage, 75);
         assert_eq!(forms.weapon(vanilla_weap).unwrap().base_damage, 75);
+        assert_eq!(forms.original_weapon(vanilla_weap).unwrap().base_damage, 30);
         assert_eq!(forms.armor.get(&vanilla_armor).unwrap().dt, 28.0);
+        assert_eq!(forms.original_armor(vanilla_armor).unwrap().dt, 12.0);
         assert_eq!(forms.ammo.get(&runtime_ammo).unwrap().projectiles_per_shot, 3);
         assert_eq!(forms.ammo_stats(runtime_ammo).unwrap().value, 12);
+        assert!(forms.original_ammo(runtime_ammo).is_none());
 
         // Reverting restores original vanilla values and removes runtime-only entries.
         forms.remove_runtime_form(vanilla_weap);

@@ -1561,111 +1561,10 @@ fn sync_phase2c_world(
             }
         }
 
-        // Mirror WEAP / AMMO / ARMO stats + layered patches into `CombatForms` (in-place, zero leaks).
+        // Mirror WEAP / AMMO / ARMO stats + layered patches into `CombatForms` (in-place, zero leaks,
+        // always folding from unpatched `original_*` baselines so Add/Multiply layers never compound).
         if let Some(ref mut c) = combat {
-            if sig == *b"WEAP" {
-                let mut ws = spec_opt
-                    .as_ref()
-                    .and_then(|s| match s {
-                        RuntimeFormSpec::Weapon(w) => w.clone_from.and_then(|src| c.forms.weapons.get(&FormId(src)).cloned()),
-                        _ => None,
-                    })
-                    .or_else(|| c.forms.weapons.get(&fid).cloned())
-                    .unwrap_or_default();
-                if let Some(RuntimeFormSpec::Weapon(w)) = &spec_opt {
-                    if let Some(d) = w.damage {
-                        ws.base_damage = d.round().max(0.0) as i32;
-                    }
-                    if let Some(fr) = w.fire_rate {
-                        ws.fire_rate = fr;
-                    }
-                    if let Some(sp) = w.spread {
-                        ws.min_spread = sp;
-                    }
-                    if let Some(clip) = w.clip_size {
-                        ws.clip_size = u32::from(clip);
-                    }
-                    if let Some(ammo) = w.ammo {
-                        ws.ammo = Some(FormId(ammo));
-                    }
-                }
-                for layer in &layers {
-                    if let Some(d) = layer.patch.damage {
-                        ws.base_damage = fold_f32(ws.base_damage as f32, d, layer.weight, layer.mode)
-                            .round()
-                            .max(0.0) as i32;
-                    }
-                    if let Some(fr) = layer.patch.fire_rate {
-                        ws.fire_rate = fold_f32(ws.fire_rate, fr, layer.weight, layer.mode).max(0.05);
-                    }
-                    if let Some(sp) = layer.patch.spread {
-                        ws.min_spread = fold_f32(ws.min_spread, sp, layer.weight, layer.mode).max(0.0);
-                    }
-                }
-                c.forms.upsert_runtime_weapon(fid, ws);
-            } else if sig == *b"ARMO" {
-                let mut ar = spec_opt
-                    .as_ref()
-                    .and_then(|s| match s {
-                        RuntimeFormSpec::Armor(a) => a.clone_from.and_then(|src| c.forms.armor.get(&FormId(src)).cloned()),
-                        _ => None,
-                    })
-                    .or_else(|| c.forms.armor.get(&fid).cloned())
-                    .unwrap_or_default();
-                if let Some(RuntimeFormSpec::Armor(a)) = &spec_opt {
-                    if let Some(dt) = a.dt {
-                        ar.dt = dt;
-                    }
-                    if let Some(dr) = a.dr {
-                        ar.dr_raw = (dr * 100.0).round() as i32;
-                    }
-                }
-                for layer in &layers {
-                    if let Some(dt) = layer.patch.dt {
-                        ar.dt = fold_f32(ar.dt, dt, layer.weight, layer.mode).max(0.0);
-                    }
-                    if let Some(dr) = layer.patch.dr {
-                        let cur_dr = ar.dr_raw as f32 / 100.0;
-                        ar.dr_raw = (fold_f32(cur_dr, dr, layer.weight, layer.mode).clamp(0.0, 100.0) * 100.0).round() as i32;
-                    }
-                }
-                c.forms.upsert_runtime_armor(fid, ar);
-            } else if sig == *b"AMMO" {
-                let mut am = spec_opt
-                    .as_ref()
-                    .and_then(|s| match s {
-                        RuntimeFormSpec::Ammo(a) => a.clone_from.and_then(|src| c.forms.ammo.get(&FormId(src)).cloned()),
-                        _ => None,
-                    })
-                    .or_else(|| c.forms.ammo.get(&fid).cloned())
-                    .unwrap_or_default();
-                if let Some(RuntimeFormSpec::Ammo(a)) = &spec_opt {
-                    am.name = Some(a.name.clone());
-                    if let Some(ref sn) = a.short_name {
-                        am.short_name = Some(sn.clone());
-                    }
-                    if let Some(v) = a.value {
-                        am.value = v as i32;
-                    }
-                    if let Some(w) = a.weight {
-                        am.weight = w;
-                    }
-                }
-                for layer in &layers {
-                    if let Some(ref name) = layer.patch.name {
-                        am.name = Some(name.clone());
-                    }
-                    if let Some(v) = layer.patch.value {
-                        am.value = fold_f32(am.value as f32, v as f32, layer.weight, layer.mode)
-                            .round()
-                            .max(0.0) as i32;
-                    }
-                    if let Some(w) = layer.patch.weight {
-                        am.weight = fold_f32(am.weight, w, layer.weight, layer.mode).max(0.0);
-                    }
-                }
-                c.forms.upsert_runtime_ammo(fid, am);
-            }
+            apply_combat_form_overlay(&mut c.forms, fid, sig, spec_opt.as_ref(), &layers);
         }
     }
 
@@ -1894,6 +1793,121 @@ fn sync_phase2c_world(
             }
         }
         bridge.push_active_voice(req.owner_mod_id, req.actor, req.text, req.duration_secs, envelope);
+    }
+}
+
+fn apply_combat_form_overlay(
+    forms: &mut fnv_combat::CombatForms,
+    fid: FormId,
+    sig: [u8; 4],
+    spec_opt: Option<&RuntimeFormSpec>,
+    layers: &[FormLayerEntry],
+) {
+    if sig == *b"WEAP" {
+        let mut ws = spec_opt
+            .and_then(|s| match s {
+                RuntimeFormSpec::Weapon(w) => {
+                    w.clone_from.and_then(|src| forms.original_weapon(FormId(src)).cloned())
+                }
+                _ => None,
+            })
+            .or_else(|| forms.original_weapon(fid).cloned())
+            .unwrap_or_default();
+        if let Some(RuntimeFormSpec::Weapon(w)) = spec_opt {
+            if let Some(d) = w.damage {
+                ws.base_damage = d.round().max(0.0) as i32;
+            }
+            if let Some(fr) = w.fire_rate {
+                ws.fire_rate = fr;
+            }
+            if let Some(sp) = w.spread {
+                ws.min_spread = sp;
+            }
+            if let Some(clip) = w.clip_size {
+                ws.clip_size = u32::from(clip);
+            }
+            if let Some(ammo) = w.ammo {
+                ws.ammo = Some(FormId(ammo));
+            }
+        }
+        for layer in layers {
+            if let Some(d) = layer.patch.damage {
+                ws.base_damage = fold_f32(ws.base_damage as f32, d, layer.weight, layer.mode)
+                    .round()
+                    .max(0.0) as i32;
+            }
+            if let Some(fr) = layer.patch.fire_rate {
+                ws.fire_rate = fold_f32(ws.fire_rate, fr, layer.weight, layer.mode).max(0.05);
+            }
+            if let Some(sp) = layer.patch.spread {
+                ws.min_spread = fold_f32(ws.min_spread, sp, layer.weight, layer.mode).max(0.0);
+            }
+        }
+        forms.upsert_runtime_weapon(fid, ws);
+    } else if sig == *b"ARMO" {
+        let mut ar = spec_opt
+            .and_then(|s| match s {
+                RuntimeFormSpec::Armor(a) => {
+                    a.clone_from.and_then(|src| forms.original_armor(FormId(src)).cloned())
+                }
+                _ => None,
+            })
+            .or_else(|| forms.original_armor(fid).cloned())
+            .unwrap_or_default();
+        if let Some(RuntimeFormSpec::Armor(a)) = spec_opt {
+            if let Some(dt) = a.dt {
+                ar.dt = dt;
+            }
+            if let Some(dr) = a.dr {
+                ar.dr_raw = (dr * 100.0).round() as i32;
+            }
+        }
+        for layer in layers {
+            if let Some(dt) = layer.patch.dt {
+                ar.dt = fold_f32(ar.dt, dt, layer.weight, layer.mode).max(0.0);
+            }
+            if let Some(dr) = layer.patch.dr {
+                let cur_dr = ar.dr_raw as f32 / 100.0;
+                ar.dr_raw = (fold_f32(cur_dr, dr, layer.weight, layer.mode).clamp(0.0, 100.0) * 100.0).round() as i32;
+            }
+        }
+        forms.upsert_runtime_armor(fid, ar);
+    } else if sig == *b"AMMO" {
+        let mut am = spec_opt
+            .and_then(|s| match s {
+                RuntimeFormSpec::Ammo(a) => {
+                    a.clone_from.and_then(|src| forms.original_ammo(FormId(src)).cloned())
+                }
+                _ => None,
+            })
+            .or_else(|| forms.original_ammo(fid).cloned())
+            .unwrap_or_default();
+        if let Some(RuntimeFormSpec::Ammo(a)) = spec_opt {
+            am.name = Some(a.name.clone());
+            if let Some(ref sn) = a.short_name {
+                am.short_name = Some(sn.clone());
+            }
+            if let Some(v) = a.value {
+                am.value = v as i32;
+            }
+            if let Some(w) = a.weight {
+                am.weight = w;
+            }
+        }
+        for layer in layers {
+            if let Some(ref name) = layer.patch.name {
+                am.name = Some(name.clone());
+            }
+            if let Some(v) = layer.patch.value {
+                am.value = fold_f32(am.value as f32, v as f32, layer.weight, layer.mode)
+                    .round()
+                    .max(0.0) as i32;
+            }
+            if let Some(w) = layer.patch.weight {
+                am.weight = fold_f32(am.weight, w, layer.weight, layer.mode).max(0.0);
+            }
+        }
+        forms.upsert_runtime_ammo(fid, am);
     }
 }
 
@@ -2506,5 +2520,56 @@ mod tests {
         assert!(st.aggression_layers.is_empty());
         assert!(st.dirty_aggression.contains(&0x100));
         assert!(st.spawners.is_empty());
+    }
+
+    #[test]
+    fn combat_form_layer_refold_does_not_compound_add_or_multiply() {
+        let mut forms = fnv_combat::CombatForms::default();
+        let fid = FormId(0x0000_4344);
+        let mut base = fnv_combat::data::WeaponStats::default();
+        base.base_damage = 30;
+        forms.weapons.insert(fid, base);
+        forms.sigs.insert(fid, *b"WEAP");
+
+        let layer_mul = FormLayerEntry {
+            owner: test_owner("mod-a", 1),
+            load_ordinal: 0,
+            name: LayerName::new("double-dmg").unwrap(),
+            priority: 10,
+            weight: 1.0,
+            mode: BlendMode::Multiply,
+            patch: FormLayerPatch {
+                damage: Some(2.0),
+                ..Default::default()
+            },
+        };
+        let layer_add = FormLayerEntry {
+            owner: test_owner("mod-b", 1),
+            load_ordinal: 1,
+            name: LayerName::new("bonus-dmg").unwrap(),
+            priority: 20,
+            weight: 1.0,
+            mode: BlendMode::Add,
+            patch: FormLayerPatch {
+                damage: Some(15.0),
+                ..Default::default()
+            },
+        };
+
+        // First fold with Multiply(2.0) -> 30 * 2 = 60.
+        apply_combat_form_overlay(&mut forms, fid, *b"WEAP", None, std::slice::from_ref(&layer_mul));
+        assert_eq!(forms.weapons[&fid].base_damage, 60);
+
+        // Repeated re-fold with the exact same Multiply(2.0) must stay 60 (NOT compound to 120!).
+        apply_combat_form_overlay(&mut forms, fid, *b"WEAP", None, std::slice::from_ref(&layer_mul));
+        assert_eq!(forms.weapons[&fid].base_damage, 60);
+
+        // Adding a second layer Add(15.0) folds from vanilla 30 -> (30 * 2) + 15 = 75.
+        apply_combat_form_overlay(&mut forms, fid, *b"WEAP", None, &[layer_mul.clone(), layer_add.clone()]);
+        assert_eq!(forms.weapons[&fid].base_damage, 75);
+
+        // Removing layer_mul while keeping layer_add drops Multiply cleanly: 30 + 15 = 45!
+        apply_combat_form_overlay(&mut forms, fid, *b"WEAP", None, &[layer_add]);
+        assert_eq!(forms.weapons[&fid].base_damage, 45);
     }
 }
