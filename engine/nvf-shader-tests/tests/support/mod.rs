@@ -87,11 +87,16 @@ impl Compiler {
         Self::build(&[], true, false, true, false, false)
     }
 
-<<<<<<< HEAD
-    /// The physical PBR patches with the bounce light's gated physical hook and the reflection
-    /// gate after them, as lights.rs makes them in every Physical lighting run with authored
-    /// reflections (`gating`).
+    /// The physical PBR patches with the bounce light's physical hook and the reflection
+    /// pairing after them, as lights.rs makes them in every Physical lighting run with authored
+    /// reflections (`pairing`; #5367).
     pub fn with_physical_pbr_and_gate() -> Self {
+        Self::build(&[], true, true, true, false, false)
+    }
+
+    /// The physical PBR patches with the reflection pairing after them (Physical lighting in
+    /// a run whose world camera gets the reflection cube, nvforever lights.rs `pairing`; #5367).
+    pub fn with_physical_pbr_and_pairing() -> Self {
         Self::build(&[], true, true, true, false, false)
     }
 
@@ -100,8 +105,8 @@ impl Compiler {
         Self::with_physical_pbr()
     }
 
-    /// [`Self::with_physical_pbr_and_gate`]: the gated physical hook is in every Physical
-    /// lighting run with the gate.
+    /// [`Self::with_physical_pbr_and_gate`]: the physical hook is in every Physical
+    /// lighting run with the reflection pairing.
     pub fn with_physical_pbr_gate_and_rtgi() -> Self {
         Self::with_physical_pbr_and_gate()
     }
@@ -110,12 +115,6 @@ impl Compiler {
     /// under Physical lighting, where lights.rs installs neither the display-value RTGI hook nor the RT hook).
     pub fn with_rt_shadows_hook() -> Self {
         Self::build_with(&[], true, true, false, true, false, false)
-=======
-    /// The physical PBR patches with the reflection pairing after them (Physical lighting in
-    /// a run whose world camera gets the reflection cube, nvforever lights.rs `pairing`; #5367).
-    pub fn with_physical_pbr_and_pairing() -> Self {
-        Self::build(&[], true, true, true, false)
->>>>>>> 791e6f8dc229fd2a778e9652f5588024c9e3ee04
     }
 
     /// The production sources with the subsurface scattering hook (nvforever sss.rs), on
