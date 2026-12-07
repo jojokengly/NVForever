@@ -59,6 +59,7 @@ import bevy_pbr::{
     render::pbr_types::{StandardMaterial, STANDARD_MATERIAL_FLAGS_TWO_COMPONENT_NORMAL_MAP},
 };
 @if(SURFACE_BAKE) import nvforever::terrain_surface::surface_bake;
+@if(NVF_PHYSICAL_PBR && !SURFACE_BAKE) import nvf_assets::terrain_macro::terrain_macro_apply;
 @if(VISIBILITY_RANGE_DITHER) import bevy_pbr::render::pbr_functions::visibility_range_dither;
 @if(BINDLESS) import bevy_render::bindless::{bindless_textures_2d, bindless_samplers_filtering};
 @if(BINDLESS) import bevy_pbr::render::pbr_bindings::{material_indices, material_array};
@@ -1069,6 +1070,18 @@ fn fragment(
         pbr_input.material.base_color = vec4(pbr_input.material.base_color.rgb * mix(1.0, SCORCHED, s), 1.0);
     }
     pbr_input.material.base_color.a = 1.0;
+    @if(NVF_PHYSICAL_PBR) {
+        let tm = terrain_macro_apply(
+            in.world_position.xyz,
+            view.world_position.xyz,
+            pbr_input.material.base_color.rgb,
+            pbr_input.N,
+            pbr_input.material.perceptual_roughness,
+        );
+        pbr_input.material.base_color = vec4(tm.albedo, 1.0);
+        pbr_input.N = tm.normal;
+        pbr_input.material.perceptual_roughness = tm.roughness;
+    }
 
     @if(TERRAIN_PARALLAX && NVF_PHYSICAL_PBR && VERTEX_UVS_A && VERTEX_TANGENTS) {
         pbr_input.directional_shadow_factor *= parallax_self_shadow(in.instance_index, pom_shadow_taps, in.world_position, calculate_tbn_mikktspace(in.world_normal, in.world_tangent), pom_shadow_w, min(counts.x, 6u), pom_shadow_footprint);

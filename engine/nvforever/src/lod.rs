@@ -1290,11 +1290,13 @@ fn spawn_terrain(
         // in model space (green = north, module docs), so it must not get the
         // green flip that tangent-space NIF normal maps need. Under Physical lighting,
         // align unflagged terrain chunks with loaded and generated terrain roughness
-        // and reflectance (#6158).
+        // and reflectance (#6158), and mark it as LOD terrain for Physical macro/strata
+        // breakup (#6176).
         let physical = nvf_assets::authored::physical_pbr();
-        if models.materials.get(&s.material).is_some_and(|m| lod_terrain_material_needs_setup(m, physical)) {
+        if models.materials.get(&s.material).is_some_and(|m| lod_terrain_material_needs_setup(m, physical) || !m.extension.lod_terrain) {
             if let Some(mut mat) = models.materials.get_mut(&s.material) {
                 apply_lod_terrain_surface(&mut mat, physical);
+                mat.extension.lod_terrain = true;
             }
         }
         // A missing diffuse would draw white: the fallback colour instead (#3096). The gate
@@ -1561,14 +1563,16 @@ fn poll_generated(lod: &mut LodState, models: &mut ModelCtx) {
             gen.skip.insert(chunk);
             continue;
         };
-        let material = models.materials.add(nif_material(StandardMaterial {
+        let mut terrain_mat = nif_material(StandardMaterial {
             base_color_texture: Some(models.images.add(d)),
             normal_map_texture: Some(models.images.add(n)),
             // As the loaded terrain's materials (terrain.rs).
             perceptual_roughness: LOD_TERRAIN_ROUGHNESS,
             reflectance: LOD_TERRAIN_REFLECTANCE,
             ..default()
-        }));
+        });
+        terrain_mat.extension.lod_terrain = true;
+        let material = models.materials.add(terrain_mat);
         let hs: Vec<Option<&[f32]>> = baked.heights.iter().map(|h| h.as_deref()).collect();
         let full = lodgen::chunk_mesh(&hs, &[true; 16], gen.job.params.step).map(|m| models.meshes.add(m));
         if baked.baked {

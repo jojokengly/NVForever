@@ -635,3 +635,46 @@ fn grass_and_tree_compile_bindless_with_physical_pbr() {
         );
     }
 }
+
+#[test]
+fn terrain_macro_strata_validates_on_loaded_and_lod_terrain_under_physical_pbr() {
+    let mut compiler = Compiler::with_physical_pbr();
+    let nif_lod = compiler.compile("nvf_assets/nif_material.wesl", &["NVF_PHYSICAL_PBR", "NVF_TERRAIN_MACRO"]);
+    assert!(
+        nif_lod.module.entry_points.iter().any(|e| e.stage == naga::ShaderStage::Fragment),
+        "nif_material.wesl with NVF_TERRAIN_MACRO validates"
+    );
+    assert!(
+        nif_lod.module.functions.iter().any(|(_, f)| f.name.as_deref().is_some_and(|n| n.contains("terrain_macro_apply"))),
+        "terrain_macro_apply linked into LOD/single-layer terrain fragment shader"
+    );
+
+    let terrain = compiler.compile("nvforever/terrain.wesl", &["NVF_PHYSICAL_PBR"]);
+    assert!(
+        terrain.module.entry_points.iter().any(|e| e.stage == naga::ShaderStage::Fragment),
+        "terrain.wesl with NVF_PHYSICAL_PBR validates"
+    );
+    assert!(
+        terrain.module.functions.iter().any(|(_, f)| f.name.as_deref().is_some_and(|n| n.contains("terrain_macro_apply"))),
+        "terrain_macro_apply linked into multi-layer terrain fragment shader"
+    );
+
+    // Negative / interaction checks: plain NIFs under Physical, display-value terrain, and
+    // SURFACE_BAKE never link terrain_macro_apply.
+    let nif_plain = compiler.compile("nvf_assets/nif_material.wesl", &["NVF_PHYSICAL_PBR"]);
+    assert!(
+        !nif_plain.module.functions.iter().any(|(_, f)| f.name.as_deref().is_some_and(|n| n.contains("terrain_macro_apply"))),
+        "non-terrain NIF must not link terrain_macro_apply"
+    );
+    let terrain_bake = compiler.compile("nvforever/terrain.wesl", &["NVF_PHYSICAL_PBR", "SURFACE_BAKE"]);
+    assert!(
+        !terrain_bake.module.functions.iter().any(|(_, f)| f.name.as_deref().is_some_and(|n| n.contains("terrain_macro_apply"))),
+        "SURFACE_BAKE must not link terrain_macro_apply"
+    );
+    let mut display_compiler = Compiler::with_ambient_occlusion_hook();
+    let terrain_disp = display_compiler.compile("nvforever/terrain.wesl", &[]);
+    assert!(
+        !terrain_disp.module.functions.iter().any(|(_, f)| f.name.as_deref().is_some_and(|n| n.contains("terrain_macro_apply"))),
+        "display-value terrain must not link terrain_macro_apply"
+    );
+}
