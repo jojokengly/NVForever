@@ -264,6 +264,11 @@ pub(crate) struct RtgiRequest {
     exterior: bool,
 }
 
+/// Whether an interior RTGI probe volume is currently solved and contributing bounce light.
+pub(crate) fn is_active(req: Option<&RtgiRequest>) -> bool {
+    req.is_some_and(|r| r.solved.as_ref().is_some_and(|s| s.share > 0.01))
+}
+
 /// The sides of the empty texture: one point and its shell.
 const EMPTY: [u32; 3] = [3, 3, 12];
 
