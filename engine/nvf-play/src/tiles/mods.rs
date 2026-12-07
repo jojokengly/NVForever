@@ -106,8 +106,18 @@ pub const WAIT_FOR: u64 = 180;
 /// MCM's list of the mods registered with it [observed: The Mod Configuration Menu.esp].
 pub const MCM_MODS: &str = "MCMMods";
 
+/// MCM Extender's search-focus trait: `1` while the player is typing into its Ctrl+F bar
+/// [observed: MCMExtender\MenuSearchInput.gek].
+pub const MCM_SEARCH_ACTIVE: &str = "StartMenu/_MCMExt+Search";
+
+/// Whether a StartMenu mod currently holds keyboard focus for text entry (e.g. MCM Extender
+/// Ctrl+F search).
+pub fn text_input_active(ui: &Ui) -> bool {
+    ui.get_float(MCM_SEARCH_ACTIVE) == Some(1.0)
+}
+
 /// The Mods page's state over its frames (`crate::script` keeps it; `crate::pause` reads
-/// [`ModsPage::closed`]).
+/// [`ModsPage::closed`] and [`ModsPage::text_input`]).
 #[derive(bevy::prelude::Resource, Default, Debug, Clone, PartialEq, Eq)]
 pub struct ModsPage {
     /// Frames of the page so far (0 before its first).
@@ -120,6 +130,9 @@ pub struct ModsPage {
     pub clicking: bool,
     /// The page's frame the trigger was clicked on (one click a page).
     pub clicked_at: Option<u64>,
+    /// True while a mod on the Mods page (e.g. MCM Extender Ctrl+F search) is capturing
+    /// keyboard text input, so Backspace edits text instead of closing the Mods page.
+    pub text_input: bool,
 }
 
 /// Whether the page clicks MCM's trigger on this frame: its first frames done, MCM's
@@ -271,6 +284,7 @@ pub fn tick(game: &mut fnv_game::Game<'_>, page: &mut ModsPage) {
         page.closed = true;
         info!("tiles: MCM's window closed: the Mods page closes");
     }
+    page.text_input = text_input_active(&game.ui_tree);
     page.frames += 1;
 }
 
@@ -351,7 +365,7 @@ mod tests {
         )
         .unwrap();
 
-        let mut page = ModsPage { frames: 5, mcm_open: true, closed: false, clicking: true, clicked_at: Some(3) };
+        let mut page = ModsPage { frames: 5, mcm_open: true, closed: false, clicking: true, clicked_at: Some(3), text_input: true };
         close(game, &mut page);
 
         assert!(game.ui_tree.menu(START_MENU).is_none(), "StartMenu must be unloaded on close");
@@ -361,5 +375,37 @@ mod tests {
             Some(-999.0),
             "OnMenuClose 1013 handler must observe StartMenu already unloaded"
         );
+    }
+
+    #[test]
+    fn text_input_tracks_mcm_extender_search_focus() {
+        let mut state = crate::script::ScriptState::over_no_plugins();
+        let game = &mut state.rt.as_mut().unwrap().game;
+        let src = MemSource::default().with(
+            r"menus\options\start_menu.xml",
+            r#"<menu name="StartMenu"><class>&StartMenu;</class><_MCMExt+Search>0</_MCMExt+Search></menu>"#,
+        );
+        game.ui_tree.load_menu(&src, r"menus\options\start_menu.xml").unwrap();
+        game.ui_tree.update();
+
+        let mut page = ModsPage::default();
+        tick(game, &mut page);
+        assert!(!page.text_input, "search inactive when trait is 0");
+
+        let root = game.ui_tree.menu(START_MENU).unwrap();
+        game.ui_tree.set_trait(root, "_MCMExt+Search", fnv_ui::value::Value::Num(1.0));
+        game.ui_tree.update();
+        tick(game, &mut page);
+        assert!(page.text_input, "search active when StartMenu/_MCMExt+Search == 1");
+
+        game.ui_tree.set_trait(root, "_MCMExt+Search", fnv_ui::value::Value::Num(2.0));
+        game.ui_tree.update();
+        tick(game, &mut page);
+        assert!(!page.text_input, "search inactive again after Enter sets trait to 2");
+
+        // Home/End/Delete scancodes used by MCMExtender\MenuSearchInput.gek must resolve.
+        assert_eq!(crate::bindings::dik_key(199), Some(bevy::prelude::KeyCode::Home));
+        assert_eq!(crate::bindings::dik_key(207), Some(bevy::prelude::KeyCode::End));
+        assert_eq!(crate::bindings::dik_key(211), Some(bevy::prelude::KeyCode::Delete));
     }
 }

@@ -229,7 +229,19 @@ fn travel_ap_and_removing_items() {
     // The pistol's AP: fActionPointsAttackPistol, 20 without the setting.
     assert_eq!(n(&mut g, "GetCalculatedAPCost 0 TestPistol"), 20.0);
     assert_eq!(n(&mut g, "GetCalculatedAPCost 1 TestPistol") + n(&mut g, "GetCalculatedAPCost 2 TestPistol"), 0.0, "a gun's 1 and 2 [observed]");
-    assert_eq!(s(&mut g, "string_var t\nlet t := ToANSIChar 16\nSetFunctionValue t"), "");
+    assert_eq!(s(&mut g, "string_var t\nlet t := ToANSIChar 16\nSetFunctionValue t"), "q");
+    assert_eq!(s(&mut g, "string_var t\nlet t := ToANSIChar 2\nSetFunctionValue t"), "1");
+    assert_eq!(s(&mut g, "string_var t\nlet t := ToANSIChar 57\nSetFunctionValue t"), " ");
+    // Shift held (scancode 42) produces uppercase/shifted characters unless bIgnoreModifiers=1.
+    g.input.held.insert(42);
+    assert_eq!(s(&mut g, "string_var t\nlet t := ToANSIChar 16 0\nSetFunctionValue t"), "Q");
+    assert_eq!(s(&mut g, "string_var t\nlet t := ToANSIChar 2 0\nSetFunctionValue t"), "!");
+    assert_eq!(s(&mut g, "string_var t\nlet t := ToANSIChar 16 1\nSetFunctionValue t"), "q");
+    assert_eq!(s(&mut g, "string_var t\nlet t := ToANSIChar 2 1\nSetFunctionValue t"), "1");
+    g.input.held.remove(&42);
+    // Non-printable / modifier scancodes return empty string.
+    assert_eq!(s(&mut g, "string_var t\nlet t := ToANSIChar 1\nSetFunctionValue t"), "");
+    assert_eq!(s(&mut g, "string_var t\nlet t := ToANSIChar 29\nSetFunctionValue t"), "");
     // RemoveAllItemsShowOff: the non-playable item stays unless flag 8.
     let inv = g.world.inventory_mut(FormId::PLAYER_REF).unwrap();
     inv.add(FormId(PIP), 1);

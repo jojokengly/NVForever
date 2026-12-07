@@ -627,11 +627,17 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             let actor = matches!(g.world.placed.get(r).map(|p| &p.sig), Some(b"ACHR" | b"ACRE"));
             yes(if actor { !g.is_dead(r) && crate::functions::refs::in_loaded_cell(g, r) } else { g.vats_targetable(r) })
         }
-        // A key's character on the user's keyboard layout [documented: ToANSIChar]: the
-        // layout is the operating system's, which no game→engine channel carries, so ""
-        // [decision: the owner's 2026-11-08 rule for the user's language; ext-showoff.md
-        // §8 follow-ups].
-        "toansichar" => XVal::Str(String::new()),
+        // A key's printable ASCII character [documented: ToANSIChar dxScancode [bIgnoreModifiers]]:
+        // maps DirectX scancodes using standard US-QWERTY layout, applying live Shift (`42`/`54`)
+        // state unless `bIgnoreModifiers` is non-zero [design: restores MCM Extender Ctrl+F search
+        // and other script text inputs without requiring an OS keyboard-layout channel].
+        "toansichar" => {
+            let code = num(args, 0, -1.0) as i64;
+            let ignore_mods = num(args, 1, 0.0) != 0.0;
+            let shifted = !ignore_mods && (g.input.held.contains(&42) || g.input.held.contains(&54));
+            let ch = dx_scancode_to_ascii(code, shifted);
+            XVal::Str(ch.map_or_else(String::new, |c| c.to_string()))
+        }
         // GetHitLocation already keeps the last hit's location until the next hit
         // [documented: GetHitLocationLingering, a location that lingers;
         // `functions::actor::get_hit_location`].
@@ -710,4 +716,75 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         _ => return None,
     };
     Some(Ok(v))
+}
+
+/// Map a DirectX keyboard scancode to its printable ASCII character under standard US-QWERTY.
+fn dx_scancode_to_ascii(code: i64, shifted: bool) -> Option<char> {
+    let pair = match code {
+        2 => ('1', '!'),
+        3 => ('2', '@'),
+        4 => ('3', '#'),
+        5 => ('4', '$'),
+        6 => ('5', '%'),
+        7 => ('6', '^'),
+        8 => ('7', '&'),
+        9 => ('8', '*'),
+        10 => ('9', '('),
+        11 => ('0', ')'),
+        12 => ('-', '_'),
+        13 => ('=', '+'),
+        16 => ('q', 'Q'),
+        17 => ('w', 'W'),
+        18 => ('e', 'E'),
+        19 => ('r', 'R'),
+        20 => ('t', 'T'),
+        21 => ('y', 'Y'),
+        22 => ('u', 'U'),
+        23 => ('i', 'I'),
+        24 => ('o', 'O'),
+        25 => ('p', 'P'),
+        26 => ('[', '{'),
+        27 => (']', '}'),
+        30 => ('a', 'A'),
+        31 => ('s', 'S'),
+        32 => ('d', 'D'),
+        33 => ('f', 'F'),
+        34 => ('g', 'G'),
+        35 => ('h', 'H'),
+        36 => ('j', 'J'),
+        37 => ('k', 'K'),
+        38 => ('l', 'L'),
+        39 => (';', ':'),
+        40 => ('\'', '"'),
+        41 => ('`', '~'),
+        43 => ('\\', '|'),
+        44 => ('z', 'Z'),
+        45 => ('x', 'X'),
+        46 => ('c', 'C'),
+        47 => ('v', 'V'),
+        48 => ('b', 'B'),
+        49 => ('n', 'N'),
+        50 => ('m', 'M'),
+        51 => (',', '<'),
+        52 => ('.', '>'),
+        53 => ('/', '?'),
+        55 => ('*', '*'),
+        57 => (' ', ' '),
+        71 => ('7', '7'),
+        72 => ('8', '8'),
+        73 => ('9', '9'),
+        74 => ('-', '-'),
+        75 => ('4', '4'),
+        76 => ('5', '5'),
+        77 => ('6', '6'),
+        78 => ('+', '+'),
+        79 => ('1', '1'),
+        80 => ('2', '2'),
+        81 => ('3', '3'),
+        82 => ('0', '0'),
+        83 => ('.', '.'),
+        181 => ('/', '/'),
+        _ => return None,
+    };
+    Some(if shifted { pair.1 } else { pair.0 })
 }
