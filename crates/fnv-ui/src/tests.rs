@@ -2628,3 +2628,42 @@ fn omitted_builtin_alpha_brightness_and_visible_read_live_defaults_and_track_wri
         assert_eq!(ui.get_float(&format!("StatsMenu/probe/user{u}")), Some(0.0), "probe/user{u}");
     }
 }
+
+#[test]
+fn missing_builtin_string_trait_target_matches_standard_omitted_string_traits_only() {
+    let src = MemSource::default().with(
+        "barter.xml",
+        r#"<menu name="BarterMenu">
+          <rect name="NOGLOW_BRANCH">
+            <text name="BM_Items_CapsLabel_Text"><font>2</font></text>
+            <image name="Icon"><filename>already.dds</filename></image>
+          </rect>
+        </menu>"#,
+    );
+    let mut ui = Ui::new();
+    ui.load_menu(&src, "barter.xml").unwrap();
+    ui.update();
+    let label = ui.find_tile("BarterMenu/NOGLOW_BRANCH/BM_Items_CapsLabel_Text").unwrap();
+    let icon = ui.find_tile("BarterMenu/NOGLOW_BRANCH/Icon").unwrap();
+    for count in [crate::Count::FromFirst, crate::Count::FromLast] {
+        assert_eq!(
+            ui.missing_builtin_string_trait_target("BarterMenu/NOGLOW_BRANCH/BM_Items_CapsLabel_Text/string", count),
+            Some((label, "string"))
+        );
+        assert_eq!(
+            ui.missing_builtin_string_trait_target("BarterMenu/NOGLOW_BRANCH/BM_Items_CapsLabel_Text/STRING", count),
+            Some((label, "STRING"))
+        );
+        assert_eq!(
+            ui.missing_builtin_string_trait_target("BarterMenu/NOGLOW_BRANCH/Icon/texatlas", count),
+            Some((icon, "texatlas"))
+        );
+        // Existing traits, wrong tile kinds, non-string built-ins, bogus names, and pseudo-roots are rejected.
+        assert_eq!(ui.missing_builtin_string_trait_target("BarterMenu/NOGLOW_BRANCH/Icon/filename", count), None);
+        assert_eq!(ui.missing_builtin_string_trait_target("BarterMenu/NOGLOW_BRANCH/Icon/string", count), None);
+        assert_eq!(ui.missing_builtin_string_trait_target("BarterMenu/NOGLOW_BRANCH/BM_Items_CapsLabel_Text/filename", count), None);
+        assert_eq!(ui.missing_builtin_string_trait_target("BarterMenu/NOGLOW_BRANCH/BM_Items_CapsLabel_Text/alpha", count), None);
+        assert_eq!(ui.missing_builtin_string_trait_target("BarterMenu/NOGLOW_BRANCH/BM_Items_CapsLabel_Text/bogus", count), None);
+        assert_eq!(ui.missing_builtin_string_trait_target("globals()/string", count), None);
+    }
+}

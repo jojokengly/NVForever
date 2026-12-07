@@ -2323,6 +2323,16 @@ impl Ui {
         self.unique_missing_trait_target(path, count, is_builtin_numeric_trait)
     }
 
+    /// The live tile and missing standard string tile trait matching the tile's kind
+    /// (`string` on `<text>`, `filename`/`texatlas` on `<image>`, `filename`/`animation`
+    /// on `<nif>`, and `clicksound`/`mouseoversound` on any tile) named by a path with
+    /// exactly one complete tile match under a menu root [design: menu-xml.md §5].
+    pub fn missing_builtin_string_trait_target<'a>(&self, path: &'a str, count: Count) -> Option<(TileId, &'a str)> {
+        let (tile, name) = self.unique_missing_trait_target(path, count, is_builtin_string_trait)?;
+        let kind = self.tile(tile).kind.as_str();
+        is_builtin_string_trait_for_kind(kind, name).then_some((tile, name))
+    }
+
     /// The live tile and its direct child count when `path` names a missing `childcount`
     /// trait on a unique menu tile [design: T211, menu-xml.md §6.1]. Leaves `Tile::get` and
     /// `Ui::get_float` absence semantics unchanged and does not check the menu's game lifetime.
@@ -3608,6 +3618,27 @@ fn is_builtin_numeric_trait(name: &str) -> bool {
     bytes.len() > 4
         && bytes[..4].eq_ignore_ascii_case(b"user")
         && bytes[4..].iter().all(u8::is_ascii_digit)
+}
+
+fn is_builtin_string_trait(name: &str) -> bool {
+    const BUILTIN_STRING_TRAITS: &[&str] = &[
+        "string", "filename", "texatlas", "animation", "clicksound", "mouseoversound",
+    ];
+    BUILTIN_STRING_TRAITS.iter().any(|t| name.eq_ignore_ascii_case(t))
+}
+
+fn is_builtin_string_trait_for_kind(kind: &str, name: &str) -> bool {
+    if name.eq_ignore_ascii_case("string") {
+        kind.eq_ignore_ascii_case("text")
+    } else if name.eq_ignore_ascii_case("filename") {
+        kind.eq_ignore_ascii_case("image") || kind.eq_ignore_ascii_case("nif")
+    } else if name.eq_ignore_ascii_case("texatlas") {
+        kind.eq_ignore_ascii_case("image")
+    } else if name.eq_ignore_ascii_case("animation") {
+        kind.eq_ignore_ascii_case("nif")
+    } else {
+        name.eq_ignore_ascii_case("clicksound") || name.eq_ignore_ascii_case("mouseoversound")
+    }
 }
 
 fn next_path_segment(mut path: &str) -> Option<(&str, &str)> {

@@ -830,3 +830,28 @@ End) 1 "ChildMenu/Main/ActionBtn""#,
     assert_eq!(g.ui_tree.get_float("ChildMenu/_id"), Some(7.0));
     assert_eq!(g.ui_tree.get_string("ChildMenu/_name").as_deref(), Some("actionbtn"));
 }
+
+#[test]
+fn set_ui_string_creates_omitted_builtin_string_traits_like_barter_caps_clone() {
+    let f = fixture();
+    let mut g = game(&f);
+    let src = MemSource::default().with(
+        "menus\\barter_menu.xml",
+        r#"<menu name="BarterMenu"> <class> &BarterMenu; </class>
+           <rect name="NOGLOW_BRANCH">
+             <rect name="BM_ItemsRect">
+               <text name="BM_Items_CapsLabel_Text"> <font> 2 </font> </text>
+               <image name="BM_Items_CapsLabel_Icon"> <width> 24 </width> </image>
+             </rect>
+           </rect> </menu>"#,
+    );
+    g.ui_tree.load_menu(&src, "menus\\barter_menu.xml").unwrap();
+    g.ui_tree.update();
+    g.menu = Some(fnv_game::game::menus::BARTER);
+    assert_eq!(n(run(&mut g, "SetUIStringAlt", &[s("BarterMenu\\NOGLOW_BRANCH\\BM_ItemsRect\\BM_Items_CapsLabel_Text\\string"), s("1560")])), 1.0);
+    assert_eq!(n(run(&mut g, "SetUIStringAlt", &[s("BarterMenu\\NOGLOW_BRANCH\\BM_ItemsRect\\BM_Items_CapsLabel_Icon\\filename"), s("interface\\icons\\Misc_BottleCap.dds")])), 1.0);
+    assert_eq!(n(run(&mut g, "SetUIStringAlt", &[s("BarterMenu\\NOGLOW_BRANCH\\BM_ItemsRect\\BM_Items_CapsLabel_Icon\\string"), s("nope")])), 0.0);
+    assert_eq!(n(run(&mut g, "SetUIStringAlt", &[s("BarterMenu\\NOGLOW_BRANCH\\BM_ItemsRect\\BM_Items_CapsLabel_Text\\bogus"), s("nope")])), 0.0);
+    assert_eq!(g.ui_tree.get_string("BarterMenu/NOGLOW_BRANCH/BM_ItemsRect/BM_Items_CapsLabel_Text/string").as_deref(), Some("1560"));
+    assert_eq!(g.ui_tree.get_string("BarterMenu/NOGLOW_BRANCH/BM_ItemsRect/BM_Items_CapsLabel_Icon/filename").as_deref(), Some("interface\\icons\\Misc_BottleCap.dds"));
+}
