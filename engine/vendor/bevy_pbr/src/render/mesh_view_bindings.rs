@@ -116,6 +116,8 @@ bitflags::bitflags! {
         const NVF_BEND_SHADOWS                 = 1 << 22;
         // NVForever RT effects: bindings 53-56 ([`NvfRtEffectsBindings`]).
         const NVF_RT_EFFECTS                   = 1 << 23;
+        // NVForever patch (#6073), physical aerial perspective LUT: bindings 59-61 ([`NvfAerialLutBindings`]).
+        const NVF_AERIAL_LUT                   = 1 << 24;
     }
 }
 
@@ -171,6 +173,7 @@ pub struct NvfSunVisibilityBindings {
 pub struct NvfAmbientOcclusionBindings {
     pub uniform: Buffer,
     pub texture: TextureView,
+    pub bent_normal: TextureView,
 }
 
 /// NVForever RTGI volume (2026-11-25, engine/vendor/README.md): what a view's mesh view bind
@@ -285,17 +288,18 @@ pub struct NvfSkinAlbedoBindings {
     pub spec: TextureView,
 }
 
-/// NVForever Bend screen-space shadows (nvforever `bend_shadows.rs`): what a view's mesh view
-/// bind group holds for the sun's wave-parallel screen-space shadow mask, at binding 53 (an
-/// unfilterable float 2D texture read with `textureLoad`, `.r` = 1 lit .. 0 shadowed, `.g` > 0.5
-/// for the debug view). A view with it gets [`MeshPipelineViewLayoutKey::NVF_BEND_SHADOWS`] and
-/// binding 53, and its depth-writing pipelines `MeshPipelineKey::NVF_BEND_SHADOWS` with the
-/// shader def of the same name. As [`NvfAmbientOcclusionBindings`]: inserted or removed only
-/// during extraction; the texture view may change before `RenderSystems::PrepareBindGroups`.
-/// Bevy inserts none; without it views are as upstream's.
 #[derive(Component, Clone)]
 pub struct NvfBendShadowsBindings {
     pub texture: TextureView,
+}
+
+/// NVForever patch (#6073), physical aerial perspective LUT (nvforever `physical_aerial.rs`):
+/// bindings 59 (uniform), 60 (32×16×32 filterable float 3D LUT) and 61 (filtering sampler).
+#[derive(Component, Clone)]
+pub struct NvfAerialLutBindings {
+    pub uniform: Buffer,
+    pub texture: TextureView,
+    pub sampler: Sampler,
 }
 
 impl MeshPipelineViewLayoutKey {
@@ -404,6 +408,10 @@ impl From<MeshPipelineKey> for MeshPipelineViewLayoutKey {
         // NVForever RT effects.
         if value.contains(MeshPipelineKey::NVF_RT_EFFECTS) {
             result |= MeshPipelineViewLayoutKey::NVF_RT_EFFECTS;
+        }
+        // NVForever patch (#6073), physical aerial perspective LUT.
+        if value.contains(MeshPipelineKey::NVF_AERIAL_LUT) {
+            result |= MeshPipelineViewLayoutKey::NVF_AERIAL_LUT;
         }
 
         result
@@ -819,6 +827,10 @@ fn layout_entries(
                 44,
                 texture_2d(TextureSampleType::Float { filterable: false }),
             ),
+            (
+                58,
+                texture_2d(TextureSampleType::Float { filterable: false }),
+            ),
         ));
     }
     // NVForever RTGI volume ([`NvfRtgiVolumeBindings`]).
@@ -848,6 +860,17 @@ fn layout_entries(
     // NVForever RT effects ([`NvfRtEffectsBindings`]).
     for (binding, entry) in nvf_rt_effects_layout_entries(layout_key) {
         entries = entries.extend_with_indices(((binding, entry),));
+    }
+    // NVForever patch (#6073), physical aerial perspective LUT ([`NvfAerialLutBindings`]).
+    if layout_key.contains(MeshPipelineViewLayoutKey::NVF_AERIAL_LUT) {
+        entries = entries.extend_with_indices((
+            (59, uniform_buffer_sized(false, None)),
+            (
+                60,
+                texture_3d(TextureSampleType::Float { filterable: true }),
+            ),
+            (61, sampler(SamplerBindingType::Filtering)),
+        ));
     }
 
     let mut binding_array_entries = DynamicBindGroupLayoutEntries::new(ShaderStages::FRAGMENT);
@@ -1201,6 +1224,8 @@ pub fn prepare_mesh_view_bind_groups(
             Option<&NvfBendShadowsBindings>,
             // NVForever RT effects.
             Option<&NvfRtEffectsBindings>,
+            // NVForever patch (#6073), physical aerial perspective LUT.
+            Option<&NvfAerialLutBindings>,
         ),
         Has<ExtractedAtmosphere>,
         (
@@ -1286,6 +1311,7 @@ pub fn prepare_mesh_view_bind_groups(
                 nvf_skin_albedo,
                 nvf_bend_shadows,
                 nvf_rt_effects,
+                nvf_aerial_lut, // NVForever patch (#6073)
             ),
             has_atmosphere,
             (
@@ -1505,8 +1531,11 @@ pub fn prepare_mesh_view_bind_groups(
             // `MeshPipelineKey::NVF_AMBIENT_OCCLUSION`.
             if let Some(ao) = nvf_ambient_occlusion {
                 layout_key |= MeshPipelineViewLayoutKey::NVF_AMBIENT_OCCLUSION;
-                entries = entries
-                    .extend_with_indices(((43, ao.uniform.as_entire_binding()), (44, &ao.texture)));
+                entries = entries.extend_with_indices((
+                    (43, ao.uniform.as_entire_binding()),
+                    (44, &ao.texture),
+                    (58, &ao.bent_normal),
+                ));
             }
 
             // NVForever RTGI volume: present exactly when `check_views_need_specialization`
@@ -1548,6 +1577,16 @@ pub fn prepare_mesh_view_bind_groups(
             if let Some(bend) = nvf_bend_shadows {
                 layout_key |= MeshPipelineViewLayoutKey::NVF_BEND_SHADOWS;
                 entries = entries.extend_with_indices(((57, &bend.texture),));
+            }
+
+            // NVForever patch (#6073), physical aerial perspective LUT: bindings 59-61.
+            if let Some(aerial) = nvf_aerial_lut {
+                layout_key |= MeshPipelineViewLayoutKey::NVF_AERIAL_LUT;
+                entries = entries.extend_with_indices((
+                    (59, aerial.uniform.as_entire_binding()),
+                    (60, &aerial.texture),
+                    (61, &aerial.sampler),
+                ));
             }
 
             let environment_map_bind_group_entries =

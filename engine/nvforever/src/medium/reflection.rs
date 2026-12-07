@@ -197,7 +197,12 @@ pub(super) fn install(render: &mut SubApp) {
         .init_resource::<MirrorGpu>()
         .add_systems(ExtractSchedule, extract)
         .add_systems(Render, prepare.in_set(RenderSystems::PrepareBindGroups))
-        .add_systems(Core3d, draw.after(Core3dSystems::Prepass).before(Core3dSystems::MainPass))
+        .add_systems(
+            Core3d,
+            draw.after(Core3dSystems::Prepass)
+                .after(crate::cloud_archetypes::compute_cloud_shadow_field)
+                .before(Core3dSystems::MainPass),
+        )
         .add_systems(Render, report.in_set(RenderSystems::Cleanup));
 }
 
@@ -249,6 +254,8 @@ enum MirrorPassMode {
         far: TextureView,
         pipeline: RenderPipeline,
         group: BindGroup,
+        group1: Option<BindGroup>,
+        group2: Option<BindGroup>,
         scissor: [u32; 4],
     },
 }
@@ -298,6 +305,9 @@ struct MirrorGpu {
     legacy: Option<CachedRenderPipelineId>,
     /// Single-target light-volume mirror pipeline (`medium_trace_mirror` + `LIGHT_VOLUME`).
     volume: Option<(BindGroupLayoutDescriptor, CachedRenderPipelineId)>,
+    /// Physical-lighting archetype cloud mirror pipeline (Bauer 2019 slides 71-72):
+    /// binds `@group(1)` physical aerial + `@group(2)` cloud archetypes & blurred shadow field.
+    archetype: Option<CachedRenderPipelineId>,
     /// 8x8 workgroup-compacted compute mirror pipelines (0: legacy, 1: `LIGHT_VOLUME`) [R6-A2].
     compute_out_layout: Option<BindGroupLayoutDescriptor>,
     compute: [Option<CachedComputePipelineId>; 2],
@@ -555,6 +565,8 @@ fn prepare(
     (device, queue, cache, fullscreen, assets): (Res<RenderDevice>, Res<RenderQueue>, Res<PipelineCache>, Res<FullscreenShader>, Res<AssetServer>),
     (images, materials, specialized): (Res<RenderAssets<GpuImage>>, Option<Res<ErasedRenderAssets<PreparedMaterial>>>, Option<Res<SpecializedMaterialPipelineCache>>),
     reader: Option<Res<LightVolumeReader>>,
+    aerial_gpu: Option<Res<crate::physical_aerial::PhysicalAerialGpu>>,
+    arch_gpu: Option<Res<crate::cloud_archetypes::CloudArchetypeGpu>>,
     views: Query<(&ExtractedView, Option<&ViewPrepassTextures>)>,
 ) {
     let (Some(target), Some(source)) = (frame.target, main_frame.0.as_ref()) else {
@@ -582,8 +594,32 @@ fn prepare(
     u.dshape.w = 1.0; // One reflected ray per texel; no tile reconstruction.
     let mut fronts = None;
     let mut lv_levels: Option<[TextureView; 2]> = None;
+    let mut physical_groups: Option<(RenderPipeline, BindGroup, BindGroup)> = None;
+    if nvf_assets::authored::physical_pbr() {
+        if let (Some(bg1), Some(bg2)) = (
+            aerial_gpu.as_deref().and_then(|g| g.cloud_trace_bind_group()),
+            arch_gpu.as_deref().and_then(|g| g.trace_bind_group()),
+        ) {
+            let id = *mirror.archetype.get_or_insert_with(|| {
+                let desc = with_aerial_trace(
+                    trace_mirror_pipeline(
+                        &pl.trace_layout,
+                        assets.load("embedded://nvforever/medium_trace.wesl"),
+                        "mirror_cloud_archetype",
+                        &fullscreen,
+                    ),
+                    &crate::physical_aerial::cloud_aerial_layout(),
+                );
+                cache.queue_render_pipeline(desc)
+            });
+            if let Some(pipeline) = cache.get_render_pipeline(id) {
+                physical_groups = Some((pipeline.clone(), bg1.clone(), bg2.clone()));
+            }
+        }
+    }
     // Use completed sets guaranteed not to be overwritten during either camera.
     // Shift last frame's reader node offsets to this frame's mirror xz while inside guard bounds.
+    if physical_groups.is_none() {
     if let Some((reader, window)) = reader
         .as_deref()
         .and_then(|r| mirror_lightvol_window(r, target.world_from_view.w_axis.xz()).map(|w| (r, w)))
@@ -617,20 +653,22 @@ fn prepare(
             }
         }
     }
+    }
     let prepared = materials.as_ref().is_some_and(|m| m.get(target.material).is_some());
     let proxy_pipeline = specialized.as_ref().and_then(|s| s.get(&view.retained_view_entity)?.get(&MainEntity::from(target.proxy)).copied());
     if !prepared || proxy_pipeline.and_then(|id| cache.get_render_pipeline(id)).is_none() {
         return;
     }
-    let compute_pipeline = if image.texture_descriptor.usage.contains(TextureUsages::STORAGE_BINDING) {
+    let compute_pipeline = if physical_groups.is_none() && image.texture_descriptor.usage.contains(TextureUsages::STORAGE_BINDING) {
         mirror.compute[usize::from(lv_levels.is_some())].and_then(|id| cache.get_compute_pipeline(id)).cloned()
     } else {
         None
     };
     let frag_fallback = if compute_pipeline.is_none() {
-        match fronts {
-            Some((layout, pipeline)) => Some((layout, pipeline)),
-            None => cache.get_render_pipeline(legacy).map(|p| (pl.trace_layout.clone(), p.clone())),
+        match (physical_groups, fronts) {
+            (Some((pipeline, bg1, bg2)), _) => Some((pl.trace_layout.clone(), pipeline, Some(bg1), Some(bg2))),
+            (None, Some((layout, pipeline))) => Some((layout, pipeline, None, None)),
+            (None, None) => cache.get_render_pipeline(legacy).map(|p| (pl.trace_layout.clone(), p.clone(), None, None)),
         }
     } else {
         None
@@ -772,7 +810,7 @@ fn prepare(
             dispatch,
         }
     } else {
-        let Some((layout, pipeline)) = frag_fallback else { return };
+        let Some((layout, pipeline, group1, group2)) = frag_fallback else { return };
         if buf.group.as_ref().is_none_or(|(k, _)| *k != key) {
             let layout = cache.get_bind_group_layout(&layout);
             let (Some(tb), Some(cb)) = (buf.trace.binding(), buf.clouds.binding()) else { return };
@@ -786,6 +824,8 @@ fn prepare(
             far: image.texture_view.clone(),
             pipeline,
             group: buf.group.as_ref().unwrap().1.clone(),
+            group1,
+            group2,
             scissor: drawn_scissor,
         }
     };
@@ -814,8 +854,14 @@ fn draw(view: ViewQuery<&MirrorPass>, mut frame: ResMut<MirrorFrame>, mut ctx: R
                 pass.dispatch_workgroups(dispatch.x, dispatch.y, 1);
             }
         }
-        MirrorPassMode::Fragment { far, pipeline, group, scissor } => {
-            fullscreen_pass_ext(&mut ctx, "mirror_cloud_trace", &[(far, CLEAR_LIGHT)], Some((pipeline, group)), None, Some(*scissor));
+        MirrorPassMode::Fragment { far, pipeline, group, group1, group2, scissor } => {
+            fullscreen_pass_with_groups_ext(
+                &mut ctx,
+                "mirror_cloud_trace",
+                &[(far, CLEAR_LIGHT)],
+                Some((pipeline, group, group1.as_ref(), group2.as_ref())),
+                Some(*scissor),
+            );
         }
     }
     span.end(ctx.command_encoder());

@@ -710,11 +710,11 @@ pub const CLOUD_VOLUME_ROOM_MARGIN: u32 = 4;
 /// shadow maps (5), the depth, normal and motion prepasses (20, 21, 22), the view transmission
 /// texture every 3D camera has (24, nvf-assets nif_material.rs), the sun visibility's cloud and
 /// terrain maps (40, 41), the ambient occlusion (44), the light volume's arrays (45, 46), the RTGI
-/// volume (48), the RT effects' visibility and its distances (55, 56; #3009) and, on a device
-/// without binding arrays, [`REFLECTION_CUBE_TEXTURES`]. The skin colour's bindings (51, 52) are
-/// storage textures, counted against another limit
+/// volume (48), the RT effects' visibility and its distances (55, 56; #3009), the bent-normal
+/// map (58, ssao.rs) and, on a device without binding arrays, [`REFLECTION_CUBE_TEXTURES`]. The skin
+/// colour's bindings (51, 52) are storage textures, counted against another limit
 /// [verified against the code: the test `fullest_view_textures_are_the_layouts`].
-pub const FULLEST_VIEW_TEXTURES: u32 = 16 + REFLECTION_CUBE_TEXTURES;
+pub const FULLEST_VIEW_TEXTURES: u32 = 18 + REFLECTION_CUBE_TEXTURES;
 /// A view's reflection cube (nvf-assets reflection_cube.rs: Bevy's `ENVIRONMENT_MAP`) without
 /// binding arrays: the diffuse and the specular cube (bevy_pbr environment_map.rs
 /// `get_bind_group_layout_entries`; with them they are arrays, counted against another limit).
@@ -801,7 +801,8 @@ pub fn fullest_view_key() -> MeshPipelineViewLayoutKey {
             | MeshPipelineKey::NVF_RTGI_VOLUME
             | MeshPipelineKey::NVF_SKIN_ALBEDO
             | MeshPipelineKey::NVF_BEND_SHADOWS
-            | MeshPipelineKey::NVF_RT_EFFECTS,
+            | MeshPipelineKey::NVF_RT_EFFECTS
+            | MeshPipelineKey::NVF_AERIAL_LUT,
     )
 }
 
@@ -1839,21 +1840,21 @@ pub(crate) mod tests {
         let nif = standard + textures(&unix_lines(include_str!("../../nvf-assets/src/nif_material.rs")), "pub struct NifSurface {", "\n}\n");
         let folded = standard + textures(&unix_lines(include_str!("terrain.rs")), "pub struct TerrainLayers {", "\n}\n");
         let sky = standard + textures(&unix_lines(include_str!("sky.rs")), "pub struct SkyDisplay {", "\n}\n");
-        assert_eq!((standard, nif, folded, sky), (8, 12, 28, 10));
+        assert_eq!((standard, nif, folded, sky), (8, 12, 28, 11));
         // Not bindless: the folded terrain is not drawn; with a reflection cube (no binding arrays)
         // 29 with the arrays, 33 with the margin.
         let others = [nif, standard + 2, standard, sky];
         let material = most_textures((folded, false), &others);
-        assert_eq!((FULLEST_VIEW_TEXTURES, material), (18, 12));
+        assert_eq!((FULLEST_VIEW_TEXTURES, material), (20, 12));
         assert!(!CloudVolumeRoom::new(16, FULLEST_VIEW_TEXTURES, material, false).fits, "WebGPU's default 16");
-        assert!(!CloudVolumeRoom::new(33, FULLEST_VIEW_TEXTURES, material, false).fits, "one short of the margin");
-        assert!(CloudVolumeRoom::new(34, FULLEST_VIEW_TEXTURES, material, false).fits);
-        assert!(CloudVolumeRoom::new(32, FULLEST_VIEW_TEXTURES - REFLECTION_CUBE_TEXTURES, material, false).fits, "the cube takes two of them");
-        // Bindless, the cubes in binding arrays: 26 with the arrays, 30 with the margin. A bindless
+        assert!(!CloudVolumeRoom::new(35, FULLEST_VIEW_TEXTURES, material, false).fits, "one short of the margin");
+        assert!(CloudVolumeRoom::new(36, FULLEST_VIEW_TEXTURES, material, false).fits);
+        assert!(CloudVolumeRoom::new(34, FULLEST_VIEW_TEXTURES - REFLECTION_CUBE_TEXTURES, material, false).fits, "the cube takes two of them");
+        // Bindless, the cubes in binding arrays: 29 with the arrays, 33 with the margin. A bindless
         // terrain counts with what it keeps outside them.
-        assert_eq!((most_textures((0, true), &[0, 0, 0, sky]), most_textures((folded, true), &others)), (10, 28));
+        assert_eq!((most_textures((0, true), &[0, 0, 0, sky]), most_textures((folded, true), &others)), (11, 28));
         let view = FULLEST_VIEW_TEXTURES - REFLECTION_CUBE_TEXTURES;
-        assert!(!CloudVolumeRoom::new(29, view, sky, true).fits && CloudVolumeRoom::new(30, view, sky, true).fits);
+        assert!(!CloudVolumeRoom::new(32, view, sky, true).fits && CloudVolumeRoom::new(33, view, sky, true).fits);
         assert!(CloudVolumeRoom::new(1 << 20, FULLEST_VIEW_TEXTURES, 28, false).fits, "a desktop adapter's limit");
         // The views that take the arrays are HDR, so none tonemaps in the shader; the cube is
         // counted with the others.
@@ -1942,9 +1943,9 @@ pub(crate) mod tests {
         assert!(cube == 0 || cube == REFLECTION_CUBE_TEXTURES, "the cube's {cube}");
         assert_eq!(textures(full) - cube + REFLECTION_CUBE_TEXTURES, FULLEST_VIEW_TEXTURES, "the fallback is the layout's count");
         // The three bits #5077 added: the normal prepass and the RTGI volume one sampled texture
-        // each, the skin colour none (storage textures, another limit); and the RT effects two,
-        // their visibility and its distances (55, 56; #3009).
-        for (bit, more) in [(K::NORMAL_PREPASS, 1), (K::NVF_RTGI_VOLUME, 1), (K::NVF_SKIN_ALBEDO, 0), (K::NVF_RT_EFFECTS, 2)] {
+        // each, the skin colour none (storage textures, another limit); the RT effects two,
+        // their visibility and its distances (55, 56; #3009); and the aerial LUT one (60).
+        for (bit, more) in [(K::NORMAL_PREPASS, 1), (K::NVF_RTGI_VOLUME, 1), (K::NVF_SKIN_ALBEDO, 0), (K::NVF_RT_EFFECTS, 2), (K::NVF_AERIAL_LUT, 1)] {
             assert!(full.contains(bit), "{bit:?}");
             assert_eq!(textures(full) - textures(full.difference(bit)), more, "{bit:?}");
         }

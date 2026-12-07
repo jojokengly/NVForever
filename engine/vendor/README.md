@@ -848,6 +848,15 @@ docs/design/graphics-enhanced.md §3.17 "Rewrite of 2026-11-24"):
   without a soft size: with size 0 there is no search, a fixed filter of
   `NVF_SOFT_FILTER_MIN` texels and `NVF_PLAIN_FILTER_TAPS` taps (the camera's filter spans
   a fraction of a texel of the lamps' maps, whose texels then showed as blocks).
+- **Physical directional PCSS** (#6076, docs/design/graphics-enhanced.md §3.25), in
+  `src/render/shadow_sampling.wesl` (`nvf_load_directional_depth`,
+  `nvf_sample_directional_pcss`) and `src/render/shadows.wesl` (`sample_directional_cascade`):
+  when `soft_shadow_size > 0` on cascades 0 and 1, runs a world-unit orthographic blocker
+  search (1 centre tap + 8 rotated Vogel taps via point-sampled `textureLoad`, with uphill
+  receiver-plane depth adjustment `dz_dtexel` and open-sky early-out) followed by a 16-tap
+  (12 under `TEMPORAL_JITTER` or `SHADOW_FILTER_METHOD_TEMPORAL`) IGN-rotated Vogel-disk
+  PCF held to the search radius. `src/render/mesh_view_bindings.rs` also adds binding 56
+  (`bent_normal`) to `NvfAmbientOcclusionBindings` for Physical GTAO bent normals.
 - **ALCS soft sizes**, marked `NVForever ALCS soft sizes`, in `src/render/light.rs`:
   `HoldLightShadowMaps::soft_size` gives a light's soft-shadow size while the hold is
   active, in place of `soft_shadows_enabled` and `radius` (upstream takes the size from the
@@ -949,13 +958,11 @@ the same way as ambient occlusion's:
 
 - `src/render/mesh_view_bindings.rs`: the render-world view component `NvfBendShadowsBindings`
   (an unfilterable float 2D shadow-mask texture read with `textureLoad`), the layout key
-  bit `MeshPipelineViewLayoutKey::NVF_BEND_SHADOWS` (22) and binding 53 of the mesh view
+  bit `MeshPipelineViewLayoutKey::NVF_BEND_SHADOWS` (22) and binding 57 of the mesh view
   bind group, present only for a view with it.
-- `src/render/mesh.rs`: `MeshPipelineKey::NVF_BEND_SHADOWS` (bit 32, after skin colour's 31,
-  so the last flag; the packed fields above it move up by one more and end at bit 53, still
-  below the base mesh key's bits from 58, which the file's `const_assert_eq!` checks), set by
-  `check_views_need_specialization` from the same component, and the shader def of the same
-  name, pushed only for a pipeline that writes depth (explicitly opted out for refracting
+- `src/render/mesh.rs`: `MeshPipelineKey::NVF_BEND_SHADOWS` (bit 32, after skin colour's 31),
+  set by `check_views_need_specialization` from the same component, and the shader def of the
+  same name, pushed only for a pipeline that writes depth (explicitly opted out for refracting
   surfaces and opted in for landscape layers and NIF surface decals in `nif_material.rs`).
 - `src/decal/forward.rs`: `ForwardDecalMaterialExt::specialize` pushes `NVF_BEND_SHADOWS` to
   vertex and fragment shader defs (when not already present and not `PREPASS_PIPELINE`)
@@ -965,6 +972,26 @@ the same way as ambient occlusion's:
 The shader that reads the binding is nvforever's (`bend_shadows_lighting.wesl`, patched into
 `apply_pbr_lighting` at run time by `bend_shadows/hook.rs`). Bevy inserts no such component;
 without it the layouts and shader defs are upstream's, and a meshlet view must not get it.
+
+Another change (the physical aerial perspective table, #6073, docs/design/graphics-enhanced.md
+§3.25), each part marked `NVForever patch (#6073)`, for nvforever's `physical_aerial.rs`,
+built the same way as the skin colour's:
+
+- `src/render/mesh_view_bindings.rs`: the render-world view component
+  `NvfAerialLutBindings` (the aerial uniform at binding 59, the 32×16×32 `Rgba16Float`
+  frustum table as a filterable float 3D texture at binding 60 and a filtering sampler at
+  binding 61), the layout key bit `MeshPipelineViewLayoutKey::NVF_AERIAL_LUT` (24), set from
+  `MeshPipelineKey::NVF_AERIAL_LUT` in `From<MeshPipelineKey>`, and bindings 59–61 of the
+  mesh view bind group (`layout_entries`, `prepare_mesh_view_bind_groups`), present only for
+  a view with it.
+- `src/render/mesh.rs`: `MeshPipelineKey::NVF_AERIAL_LUT` (bit 34, after RT effects' 33, so
+  `LAST_FLAG` is it now), set by `check_views_need_specialization` from the same component,
+  and the shader def of the same name.
+
+The shader that reads the bindings is nvforever's (`physical_aerial.wesl`
+`nvf_apply_physical_aerial`, reached from `physical_aerial.rs`'s edits of
+`pbr_functions.wesl` `apply_fog` under `DISTANCE_FOG` and `NVF_AERIAL_LUT`). Bevy inserts no
+such component; without it the layouts and shader defs are upstream's.
 
 Graphics pass 2026-11-23, four more changes:
 
