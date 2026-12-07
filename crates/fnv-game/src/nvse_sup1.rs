@@ -210,7 +210,8 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         // [documented: IsPlayerOverencumbered points there].
         "isplayeroverencumbered" => {
             let w = g.world.carried_weight(FormId::PLAYER_REF).unwrap_or(0.0);
-            let cap = crate::functions::actor::actor_value(g, FormId::PLAYER_REF, crate::actor_values::CARRY_WEIGHT).unwrap_or(0.0);
+            let base_cap = crate::functions::actor::actor_value(g, FormId::PLAYER_REF, crate::actor_values::CARRY_WEIGHT).unwrap_or(0.0);
+            let cap = g.entry_point(FormId::PLAYER_REF, crate::perks::GET_MAX_CARRY_WEIGHT, base_cap).0;
             yes(w > cap)
         }
         // `x y z [dead] [teammates] [distance]`, or on a reference `[dead] [teammates]
