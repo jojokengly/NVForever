@@ -398,6 +398,8 @@ pub fn check_views_need_specialization(
             Has<NvfBendShadowsBindings>,
             // NVForever RT effects.
             Has<NvfRtEffectsBindings>,
+            // NVForever patch (#6073), physical aerial perspective LUT.
+            Has<NvfAerialLutBindings>,
         ),
     )>,
     mut seen_views: Local<HashSet<RetainedViewEntity>>,
@@ -428,6 +430,7 @@ pub fn check_views_need_specialization(
             nvf_skin_albedo,
             nvf_bend_shadows,
             nvf_rt_effects,
+            nvf_aerial_lut, // NVForever patch (#6073)
         ),
     ) in views.iter_mut()
     {
@@ -517,6 +520,11 @@ pub fn check_views_need_specialization(
         // NVForever RT effects: as the three above. No shader def follows from the bit.
         if nvf_rt_effects {
             view_key |= MeshPipelineKey::NVF_RT_EFFECTS;
+        }
+
+        // NVForever patch (#6073), physical aerial perspective LUT: likewise.
+        if nvf_aerial_lut {
+            view_key |= MeshPipelineKey::NVF_AERIAL_LUT;
         }
 
         if view.invert_culling {
@@ -3355,7 +3363,10 @@ bitflags::bitflags! {
         // `NvfRtEffectsBindings` (bindings 53-56). Sets no shader def: a material that
         // traces pushes its own.
         const NVF_RT_EFFECTS                    = 1 << 33;
-        const LAST_FLAG                         = Self::NVF_RT_EFFECTS.bits();
+        // NVForever patch (#6073), physical aerial perspective LUT: the view has
+        // `NvfAerialLutBindings` (bindings 59-61).
+        const NVF_AERIAL_LUT                    = 1 << 34;
+        const LAST_FLAG                         = Self::NVF_AERIAL_LUT.bits();
 
         const ALL_PREPASS_BITS                  = Self::DEPTH_PREPASS.bits()
                                                 | Self::NORMAL_PREPASS.bits()
@@ -3981,9 +3992,14 @@ impl SpecializedMeshPipeline for MeshPipeline {
 
         // NVForever Bend screen-space shadows: as ambient occlusion above, only for pipelines
         // that write depth (what is not in the depth prepass has no mask entry there); the
-        // layout keeps binding 53 either way.
+        // layout keeps binding 57 either way.
         if key.contains(MeshPipelineKey::NVF_BEND_SHADOWS) && depth_write_enabled {
             shader_defs.push("NVF_BEND_SHADOWS".into());
+        }
+
+        // NVForever patch (#6073), physical aerial perspective LUT: bindings 59-61 are in the layout.
+        if key.contains(MeshPipelineKey::NVF_AERIAL_LUT) {
+            shader_defs.push("NVF_AERIAL_LUT".into());
         }
 
         if self.binding_arrays_are_usable {

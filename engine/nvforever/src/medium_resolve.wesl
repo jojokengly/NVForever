@@ -319,7 +319,8 @@ fn medium_resolve(in: FullscreenVertexOutput) -> ResolveOutput {
             if resolve.clamp_mode.z >= 1.0 && motion > 0.02 {
                 h = medium_history_cubic(prev_uv, fsize, fraction, h, lo, hi);
             }
-            let ramp = smoothstep(resolve.params.y, resolve.params.z, motion);
+            let flash_boost = clamp(resolve.clamp_mode.w, 0.0, 1.0);
+            let ramp = max(smoothstep(resolve.params.y, resolve.params.z, motion), flash_boost);
             let clamp_id = u32(resolve.clamp_mode.x);
             if clamp_id == 2u || (clamp_id == 3u && ramp <= 0.0) {
                 hist = h;
