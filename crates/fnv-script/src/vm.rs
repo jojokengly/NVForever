@@ -501,7 +501,7 @@ impl<'t, 'h> Vm<'t, 'h> {
     /// [`Vm::take_wait`]). The `If` arms on the way are not tested again; a place that no
     /// longer names an `If` arm ends the run.
     pub fn resume(&mut self, stmts: &[Stmt], at: &[(usize, usize)]) -> Result<Exit, VmError> {
-        Ok(Self::exit(self.list_resume(stmts, false, at)?))
+        Ok(Self::exit(self.list_resume(stmts, false, at, true)?))
     }
 
     fn exit(f: Flow) -> Exit {
@@ -512,10 +512,13 @@ impl<'t, 'h> Vm<'t, 'h> {
         }
     }
 
-    fn list_resume(&mut self, stmts: &[Stmt], in_else: bool, at: &[(usize, usize)]) -> Result<Flow, VmError> {
-        let Some(&(i, arm)) = at.first() else { return Ok(Flow::Normal) };
-        if at.len() == 1 {
-            return self.list_from(stmts, in_else, i + 1);
+    /// Enter a nested `If` branch path produced by [`find_nested_label`] and run from the
+    /// target `Label` statement onward, unwinding `Flow::GoTo` to the block root when a
+    /// jump leaves this branch.
+    fn list_at_nested(&mut self, stmts: &[Stmt], in_else: bool, path: &[(usize, usize)]) -> Result<Flow, VmError> {
+        let Some(&(i, arm)) = path.first() else { return Ok(Flow::Normal) };
+        if path.len() == 1 {
+            return self.list_from(stmts, in_else, i, false);
         }
         let Some(Stmt::If { arms, otherwise }) = stmts.get(i) else { return Ok(Flow::Normal) };
         let body = match arms.get(arm) {
@@ -523,11 +526,8 @@ impl<'t, 'h> Vm<'t, 'h> {
             None => otherwise.as_ref().map(|o| (o, true)),
         };
         let Some((b, is_else)) = body else { return Ok(Flow::Normal) };
-        match self.list_resume(b, is_else, &at[1..])? {
-            Flow::GoTo(n) => match resolve_label(stmts, &[], i, n) {
-                Some(to) => return self.list_from(stmts, in_else, to),
-                None => return Ok(Flow::GoTo(n)),
-            },
+        match self.list_at_nested(b, is_else, &path[1..])? {
+            Flow::GoTo(n) => return Ok(Flow::GoTo(n)),
             Flow::Wait => {
                 if let Some(w) = self.wait.as_mut() {
                     w.1.push((i, arm));
@@ -537,7 +537,82 @@ impl<'t, 'h> Vm<'t, 'h> {
             f @ (Flow::Return | Flow::Break | Flow::Continue) => return Ok(f),
             Flow::Normal | Flow::Leave => {}
         }
-        self.list_from(stmts, in_else, i + 1)
+        self.list_from(stmts, in_else, i + 1, false)
+    }
+
+    /// Resolve a `GoTo` target at the block root: same-level via [`resolve_label`] first,
+    /// then nested inside an `If`/`ElseIf`/`Else` branch via [`find_nested_label`], looping
+    /// cleanly on cross-branch jumps without growing the Rust call stack.
+    fn follow_goto(&mut self, stmts: &[Stmt], seen_labels: &[(i32, usize)], mut ip: usize, mut target: i32) -> Result<Result<usize, Flow>, VmError> {
+        loop {
+            if let Some(at) = resolve_label(stmts, seen_labels, ip, target) {
+                return Ok(Ok(at));
+            }
+            let Some(path) = find_nested_label(stmts, ip, target) else {
+                return Ok(Err(Flow::GoTo(target)));
+            };
+            let (stmt_idx, arm) = path[0];
+            let Some(Stmt::If { arms, otherwise }) = stmts.get(stmt_idx) else {
+                return Ok(Err(Flow::GoTo(target)));
+            };
+            let body = match arms.get(arm) {
+                Some(a) => Some((&a.body, false)),
+                None => otherwise.as_ref().map(|o| (o, true)),
+            };
+            let Some((b, is_else)) = body else {
+                return Ok(Err(Flow::GoTo(target)));
+            };
+            match self.list_at_nested(b, is_else, &path[1..])? {
+                Flow::GoTo(next) => {
+                    ip = stmt_idx;
+                    target = next;
+                }
+                Flow::Wait => {
+                    if let Some(w) = self.wait.as_mut() {
+                        w.1.push((stmt_idx, arm));
+                    }
+                    return Ok(Err(Flow::Wait));
+                }
+                f @ (Flow::Return | Flow::Break | Flow::Continue) => return Ok(Err(f)),
+                Flow::Normal | Flow::Leave => return Ok(Ok(stmt_idx + 1)),
+            }
+        }
+    }
+
+    fn list_resume(&mut self, stmts: &[Stmt], in_else: bool, at: &[(usize, usize)], allow_nested: bool) -> Result<Flow, VmError> {
+        let Some(&(i, arm)) = at.first() else { return Ok(Flow::Normal) };
+        if at.len() == 1 {
+            return self.list_from(stmts, in_else, i + 1, allow_nested);
+        }
+        let Some(Stmt::If { arms, otherwise }) = stmts.get(i) else { return Ok(Flow::Normal) };
+        let body = match arms.get(arm) {
+            Some(a) => Some((&a.body, false)),
+            None => otherwise.as_ref().map(|o| (o, true)),
+        };
+        let Some((b, is_else)) = body else { return Ok(Flow::Normal) };
+        match self.list_resume(b, is_else, &at[1..], false)? {
+            Flow::GoTo(n) => {
+                if allow_nested {
+                    match self.follow_goto(stmts, &[], i, n)? {
+                        Ok(to) => return self.list_from(stmts, in_else, to, true),
+                        Err(flow) => return Ok(flow),
+                    }
+                }
+                match resolve_label(stmts, &[], i, n) {
+                    Some(to) => return self.list_from(stmts, in_else, to, false),
+                    None => return Ok(Flow::GoTo(n)),
+                }
+            }
+            Flow::Wait => {
+                if let Some(w) = self.wait.as_mut() {
+                    w.1.push((i, arm));
+                }
+                return Ok(Flow::Wait);
+            }
+            f @ (Flow::Return | Flow::Break | Flow::Continue) => return Ok(f),
+            Flow::Normal | Flow::Leave => {}
+        }
+        self.list_from(stmts, in_else, i + 1, allow_nested)
     }
 
     /// Statements executed so far by this run (not counting the runs nested under it).
@@ -547,7 +622,7 @@ impl<'t, 'h> Vm<'t, 'h> {
 
     /// Run a statement list (a block body, or the top of a result script).
     pub fn run(&mut self, stmts: &[Stmt]) -> Result<Exit, VmError> {
-        Ok(Self::exit(self.list(stmts, false)?))
+        Ok(Self::exit(self.list_from(stmts, false, 0, true)?))
     }
 
     /// Run a statement list and return the value produced by the last value-producing
@@ -557,7 +632,7 @@ impl<'t, 'h> Vm<'t, 'h> {
     pub fn run_capturing_last(&mut self, stmts: &[Stmt]) -> Result<(Exit, Option<XVal>), VmError> {
         let prev_capture = std::mem::replace(&mut self.capture_last, true);
         let prev_value = self.last_value.take();
-        let res = self.list(stmts, false);
+        let res = self.list_from(stmts, false, 0, true);
         self.capture_last = prev_capture;
         let captured = std::mem::replace(&mut self.last_value, prev_value);
         match res {
@@ -664,11 +739,14 @@ impl<'t, 'h> Vm<'t, 'h> {
     ///   the same chain, §2.6): one branch of the chain has run, so reaching it ends the
     ///   chain, as running into the next marker of an ordinary chain does [hypothesis].
     fn list(&mut self, stmts: &[Stmt], in_else: bool) -> Result<Flow, VmError> {
-        self.list_from(stmts, in_else, 0)
+        self.list_from(stmts, in_else, 0, false)
     }
 
-    /// [`Vm::list`] from the statement at `start`.
-    fn list_from(&mut self, stmts: &[Stmt], in_else: bool, start: usize) -> Result<Flow, VmError> {
+    /// [`Vm::list`] from the statement at `start`. When `allow_nested` is true (at the
+    /// block root), a `GoTo` that misses all same-level labels falls back to
+    /// [`find_nested_label`] via [`Vm::follow_goto`]. Inner scopes keep `allow_nested`
+    /// false so all enclosing same-level labels take precedence first.
+    fn list_from(&mut self, stmts: &[Stmt], in_else: bool, start: usize, allow_nested: bool) -> Result<Flow, VmError> {
         let mut i = start;
         let mut seen_labels: Vec<(i32, usize)> = Vec::new();
         while i < stmts.len() {
@@ -703,13 +781,24 @@ impl<'t, 'h> Vm<'t, 'h> {
                     let body = taken.or(otherwise.as_ref().map(|o| (o, true, arms.len())));
                     if let Some((b, is_else, k)) = body {
                         match self.list(b, is_else)? {
-                            Flow::GoTo(n) => match resolve_label(stmts, &seen_labels, i, n) {
-                                Some(at) => {
-                                    i = at;
-                                    continue;
+                            Flow::GoTo(n) => {
+                                if allow_nested {
+                                    match self.follow_goto(stmts, &seen_labels, i, n)? {
+                                        Ok(at) => {
+                                            i = at;
+                                            continue;
+                                        }
+                                        Err(flow) => return Ok(flow),
+                                    }
                                 }
-                                None => return Ok(Flow::GoTo(n)),
-                            },
+                                match resolve_label(stmts, &seen_labels, i, n) {
+                                    Some(at) => {
+                                        i = at;
+                                        continue;
+                                    }
+                                    None => return Ok(Flow::GoTo(n)),
+                                }
+                            }
                             Flow::Wait => {
                                 if let Some(w) = self.wait.as_mut() {
                                     w.1.push((i, k));
@@ -751,7 +840,7 @@ impl<'t, 'h> Vm<'t, 'h> {
                 // stops the script there [decision: what the original does is to be
                 // observed, extender-core-tasks.md B4].
                 Stmt::While { cond, body } => {
-                    let mut goto_target = None;
+                    let mut goto_label = None;
                     loop {
                         self.step()?;
                         let go = match self.xeval_truthy(cond) {
@@ -774,19 +863,30 @@ impl<'t, 'h> Vm<'t, 'h> {
                         match f? {
                             Flow::Return => return Ok(Flow::Return),
                             Flow::Break => break,
-                            Flow::GoTo(n) => match resolve_label(stmts, &seen_labels, i, n) {
-                                Some(at) => {
-                                    goto_target = Some(at);
-                                    break;
-                                }
-                                None => return Ok(Flow::GoTo(n)),
-                            },
+                            Flow::GoTo(n) => {
+                                goto_label = Some(n);
+                                break;
+                            }
                             Flow::Normal | Flow::Leave | Flow::Continue | Flow::Wait => {}
                         }
                     }
-                    if let Some(at) = goto_target {
-                        i = at;
-                        continue;
+                    if let Some(n) = goto_label {
+                        if allow_nested {
+                            match self.follow_goto(stmts, &seen_labels, i, n)? {
+                                Ok(at) => {
+                                    i = at;
+                                    continue;
+                                }
+                                Err(flow) => return Ok(flow),
+                            }
+                        }
+                        match resolve_label(stmts, &seen_labels, i, n) {
+                            Some(at) => {
+                                i = at;
+                                continue;
+                            }
+                            None => return Ok(Flow::GoTo(n)),
+                        }
                     }
                 }
                 Stmt::ForEach { head, body } => {
@@ -795,24 +895,46 @@ impl<'t, 'h> Vm<'t, 'h> {
                     self.no_wait -= 1;
                     match f? {
                         Flow::Return => return Ok(Flow::Return),
-                        Flow::GoTo(n) => match resolve_label(stmts, &seen_labels, i, n) {
-                            Some(at) => {
-                                i = at;
-                                continue;
+                        Flow::GoTo(n) => {
+                            if allow_nested {
+                                match self.follow_goto(stmts, &seen_labels, i, n)? {
+                                    Ok(at) => {
+                                        i = at;
+                                        continue;
+                                    }
+                                    Err(flow) => return Ok(flow),
+                                }
                             }
-                            None => return Ok(Flow::GoTo(n)),
-                        },
+                            match resolve_label(stmts, &seen_labels, i, n) {
+                                Some(at) => {
+                                    i = at;
+                                    continue;
+                                }
+                                None => return Ok(Flow::GoTo(n)),
+                            }
+                        }
                         _ => {}
                     }
                 }
                 Stmt::Label { n } => record_label(&mut seen_labels, *n, i),
-                Stmt::GoTo { n } => match resolve_label(stmts, &seen_labels, i, *n) {
-                    Some(at) => {
-                        i = at;
-                        continue;
+                Stmt::GoTo { n } => {
+                    if allow_nested {
+                        match self.follow_goto(stmts, &seen_labels, i, *n)? {
+                            Ok(at) => {
+                                i = at;
+                                continue;
+                            }
+                            Err(flow) => return Ok(flow),
+                        }
                     }
-                    None => return Ok(Flow::GoTo(*n)),
-                },
+                    match resolve_label(stmts, &seen_labels, i, *n) {
+                        Some(at) => {
+                            i = at;
+                            continue;
+                        }
+                        None => return Ok(Flow::GoTo(*n)),
+                    }
+                }
                 Stmt::GoToExpr { expr } => {
                     let target = match self.xeval(expr).and_then(|v| v.num()) {
                         Ok(n) => {
@@ -833,6 +955,15 @@ impl<'t, 'h> Vm<'t, 'h> {
                         return Ok(Flow::Return);
                     }
                     if let Some(n) = target {
+                        if allow_nested {
+                            match self.follow_goto(stmts, &seen_labels, i, n)? {
+                                Ok(at) => {
+                                    i = at;
+                                    continue;
+                                }
+                                Err(flow) => return Ok(flow),
+                            }
+                        }
                         match resolve_label(stmts, &seen_labels, i, n) {
                             Some(at) => {
                                 i = at;
@@ -4262,6 +4393,64 @@ fn resolve_label(stmts: &[Stmt], seen: &[(i32, usize)], ip: usize, n: i32) -> Op
         .get(ip + 1..)
         .and_then(|tail| tail.iter().position(|s| matches!(s, Stmt::Label { n: m } if *m == n)))
         .map(|k| ip + 1 + k)
+}
+
+/// Find `Label n` nested inside any `Stmt::If` branch under `stmts`, searching backward
+/// in `stmts[..=ip]` first and then forward in `stmts[ip + 1..]`, returning the descent
+/// path `[(if_stmt_idx, arm_idx), ..., (label_stmt_idx, 0)]` [documented: NVSE
+/// `Label`/`GoTo` jump across nested `If` blocks in the same block].
+fn find_nested_label(stmts: &[Stmt], ip: usize, n: i32) -> Option<Vec<(usize, usize)>> {
+    fn search_stmt(stmt: &Stmt, idx: usize, n: i32, depth: usize, out: &mut Vec<(usize, usize)>) -> bool {
+        match stmt {
+            Stmt::Label { n: m } if *m == n && depth > 0 => {
+                out.push((idx, 0));
+                true
+            }
+            Stmt::If { arms, otherwise } => {
+                for (arm_idx, arm) in arms.iter().enumerate() {
+                    out.push((idx, arm_idx));
+                    if search_list(&arm.body, n, depth + 1, out) {
+                        return true;
+                    }
+                    out.pop();
+                }
+                if let Some(else_body) = otherwise {
+                    out.push((idx, arms.len()));
+                    if search_list(else_body, n, depth + 1, out) {
+                        return true;
+                    }
+                    out.pop();
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+    fn search_list(stmts: &[Stmt], n: i32, depth: usize, out: &mut Vec<(usize, usize)>) -> bool {
+        for (idx, stmt) in stmts.iter().enumerate() {
+            if search_stmt(stmt, idx, n, depth, out) {
+                return true;
+            }
+        }
+        false
+    }
+    if stmts.is_empty() {
+        return None;
+    }
+    let split = ip.min(stmts.len() - 1);
+    let mut path = Vec::new();
+    for idx in (0..=split).rev() {
+        if search_stmt(&stmts[idx], idx, n, 0, &mut path) {
+            return Some(path);
+        }
+    }
+    for (offset, stmt) in stmts[split + 1..].iter().enumerate() {
+        let idx = split + 1 + offset;
+        if search_stmt(stmt, idx, n, 0, &mut path) {
+            return Some(path);
+        }
+    }
+    None
 }
 
 /// The binary operator of a compound assignment.
