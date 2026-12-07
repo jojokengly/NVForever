@@ -59,7 +59,7 @@ const SUBTITLE: &str = "ContainerMenu/NOGLOW_BRANCH/CM_Subtitle";
 const WEIGHT: &str = "ContainerMenu/NOGLOW_BRANCH/CM_ItemsRect/CM_Items_CapsLabel";
 const ARROW: &str = "ContainerMenu/NOGLOW_BRANCH/CM_ArrowIcon";
 const ICON: &str = "ContainerMenu/NOGLOW_BRANCH/CM_ItemIcon";
-const CARD: &str = "ContainerMenu/NOGLOW_BRANCH/CM_ItemData";
+pub(super) const CARD: &str = "ContainerMenu/NOGLOW_BRANCH/CM_ItemData";
 const TAKE_ALL: &str = "ContainerMenu/NOGLOW_BRANCH/CM_ButtonRect/CM_TakeAllButton";
 const EXIT: &str = "ContainerMenu/NOGLOW_BRANCH/CM_ButtonRect/CM_ExitButton";
 const TEMPLATE: &str = "CM_list_template";
@@ -186,6 +186,7 @@ pub fn write(ui: &mut Ui, s: &Snapshot, st: &mut ContainerTiles) {
     set(ui, ICON, "visible", on(s.card.is_some() && s.icon.is_some()));
     set(ui, ICON, "filename", Value::Str(s.icon.clone().unwrap_or_default()));
     super::item_card::write(ui, CARD, s.card.as_ref());
+    super::item_card::write_tight_titles(ui, CARD);
     // The file's own one blank without a note [documented].
     set(ui, SUBTITLE, "string", Value::Str(s.note.clone().unwrap_or_else(|| " ".into())));
     set(ui, TAKE_ALL, "target", on(s.take_all));

@@ -137,12 +137,11 @@ pub struct BarterTiles {
     pub(super) view: MenuTiles,
     shown: Option<Snapshot>,
     last_focus: Option<Side>,
-    last_key_focus: Option<(Side, usize, fnv_ui::TileId, u32)>,
     normal_quote: Option<crate::menu::model::Trade>,
 }
 
 impl Default for BarterTiles {
-    fn default() -> Self { Self { view: MenuTiles::new(&PATHS), shown: None, last_focus: None, last_key_focus: None, normal_quote: None } }
+    fn default() -> Self { Self { view: MenuTiles::new(&PATHS), shown: None, last_focus: None, normal_quote: None } }
 }
 
 impl BarterTiles {
@@ -262,7 +261,7 @@ impl BarterTiles {
         self.view.close();
         self.shown = None;
         self.last_focus = None;
-        self.last_key_focus = None;
+        self.view.last_key_focus = None;
     }
 }
 
@@ -331,6 +330,7 @@ fn write(ui: &mut Ui, s: &Snapshot, st: &mut BarterTiles) {
     set(ui, ICON, "visible", on(s.common.card.is_some() && s.common.icon.is_some()));
     set(ui, ICON, "filename", Value::Str(s.common.icon.clone().unwrap_or_default()));
     super::item_card::write(ui, CARD, s.common.card.as_ref());
+    super::item_card::write_tight_titles(ui, CARD);
     // [hypothesis] Container backing measurement reused until the barter capture arrives.
     set(ui, BACKGROUND, "alpha", Value::Num(super::container_menu::BACKGROUND_ALPHA));
 }
@@ -408,25 +408,8 @@ pub(super) fn write_system(
             crate::menu::readability::measured(&size,scale,font,text,wrap))
     });
     mark_tiles(ui);
-    if !m.pointer_pick && m.quantity.is_none() {
-        if m.selected_row(m.focus).is_some() {
-            let sel = m.selected[m.focus as usize];
-            if let Some(row) = st.view.row_tile(m.focus, sel) {
-                let target = row.tile;
-                let key = (m.focus, sel, target, m.navigated);
-                if st.last_key_focus != Some(key) {
-                    let nav_changed = st.last_key_focus.is_some_and(|(_, _, _, prev_nav)| prev_nav != m.navigated);
-                    let has_hover = rt.game.ui_pointer.active(&rt.game.ui_tree).is_some();
-                    if nav_changed || !has_hover {
-                        fnv_game::ui_input::focus_tile(&mut rt.game, target, true);
-                    }
-                    st.last_key_focus = Some(key);
-                }
-            }
-        }
-    } else if m.pointer_pick {
-        st.last_key_focus = None;
-    }
+    sync_crit_clean_background(ui);
+    st.view.sync_focus(m, CARD, &mut rt.game);
     let ui = &rt.game.ui_tree;
     if let (true, Some(s)) = (told, st.shown.as_ref()) {
         let picked = s.common.lists[s.common.focus as usize].selected;
@@ -439,6 +422,41 @@ pub(super) fn write_system(
 }
 
 pub fn mark_tiles(ui: &mut Ui) { item_menu::mark_tiles(ui, &PATHS); }
+
+/// [design] `PipBoyUITweaks/OpenBarterMenu.gek` runs synchronously at `OnMenuOpen 1053`
+/// (before MAPMO's main-loop callback injects `BM_BottomBracket/CleanBackground`), so its
+/// `ModUIFloat` expansion of `CleanBackground/height` (+`CritInfo/height`) and `y`
+/// (-`CritInfo/height`) misses the not-yet-injected backdrop. When both mod tiles are present
+/// and `CleanBackground`'s top still sits below `CritInfo`'s top, apply that single expansion
+/// once so the upper stat cards (`CHD`/`CHC`/`Skill`) stay cleanly inside the lower bracket
+/// backdrop; strictly a no-op on vanilla trees and whenever `CleanBackground` is already tall
+/// enough.
+pub(super) fn sync_crit_clean_background(ui: &mut Ui) {
+    const BRACKET: &str = "BarterMenu/NOGLOW_BRANCH/BM_BottomBracket";
+    const BG: &str = "BarterMenu/NOGLOW_BRANCH/BM_BottomBracket/CleanBackground";
+    const CRIT: &str = "BarterMenu/NOGLOW_BRANCH/BM_ItemData/CritInfo";
+    let (Some(card), Some(crit), Some(bracket), Some(bg)) = (
+        ui.find_tile(CARD),
+        ui.find_tile(CRIT),
+        ui.find_tile(BRACKET),
+        ui.find_tile(BG),
+    ) else {
+        return;
+    };
+    let num = |tile, name| ui.tile(tile).get(name).map_or(0.0, Value::num);
+    let crit_h = num(crit, "height");
+    let bg_h = num(bg, "height");
+    if crit_h <= 0.0 || bg_h <= 0.0 {
+        return;
+    }
+    let crit_top = num(card, "y") + num(crit, "y");
+    let bg_top = num(bracket, "y") + num(bg, "y");
+    if bg_top > crit_top + 4.0 {
+        ui.mod_float_by_script(&format!("{BG}/height"), crit_h);
+        ui.mod_float_by_script(&format!("{BG}/y"), -crit_h);
+        ui.update();
+    }
+}
 
 /// [design: tiles/input.rs, fnv_ui::input] A focus rect stands over disabled rows. Resolve
 /// this pointer step with that side enabled, then restore the written focus: the usual
@@ -916,5 +934,162 @@ pub(crate) mod tests {
         game.ui_tree.unload_tile(caps);
         assert!(!tiled(true, game, true));
         assert!(!super::super::menus::quantity_tiled(false, game, true, tiled(true, game, true)));
+    }
+
+    #[test]
+    fn barter_crit_clean_background_expands_once_and_skips_vanilla_or_settled() {
+        // Vanilla fixture (no CritInfo / CleanBackground): no-op.
+        let mut vanilla = fixture(|s| s);
+        sync_crit_clean_background(&mut vanilla);
+
+        // Modded fixture where MAPMO CleanBackground arrived after OpenBarterMenu.gek.
+        let src = MemSource::default().with(
+            "barter_crit.xml",
+            r#"<menu name="BarterMenu">
+              <rect name="NOGLOW_BRANCH">
+                <rect name="BM_ItemData">
+                  <y>680</y>
+                  <rect name="CritInfo"><y>-40</y><height>40</height></rect>
+                </rect>
+                <rect name="BM_BottomBracket">
+                  <y>960</y>
+                  <rect name="CleanBackground"><y>-280</y><height>280</height></rect>
+                </rect>
+              </rect>
+            </menu>"#,
+        );
+        let mut ui = Ui::new();
+        ui.load_menu(&src, "barter_crit.xml").unwrap();
+        ui.update();
+        // Before guard: CleanBackground top (680) sits one CritInfo row below CritInfo top (640).
+        sync_crit_clean_background(&mut ui);
+        assert_eq!(ui.get_float("BarterMenu/NOGLOW_BRANCH/BM_BottomBracket/CleanBackground/height"), Some(320.0));
+        assert_eq!(ui.get_float("BarterMenu/NOGLOW_BRANCH/BM_BottomBracket/CleanBackground/y"), Some(-320.0));
+        // Second call is strictly idempotent once bg_top (640) <= crit_top + 4.
+        sync_crit_clean_background(&mut ui);
+        assert_eq!(ui.get_float("BarterMenu/NOGLOW_BRANCH/BM_BottomBracket/CleanBackground/height"), Some(320.0));
+        assert_eq!(ui.get_float("BarterMenu/NOGLOW_BRANCH/BM_BottomBracket/CleanBackground/y"), Some(-320.0));
+    }
+
+    #[test]
+    fn barter_focus_sync_refreshes_picks_and_clears_stale_aid_across_transitions() {
+        use crate::menu::model::{Listing, MenuModel, Mode, Row, Trade};
+        use fnv_game::game::MenuPick;
+
+        let mut state = crate::script::ScriptState::over_no_plugins();
+        let game = &mut state.rt.as_mut().unwrap().game;
+        game.menu = Some(crate::script::MENU_BARTER);
+        game.ui_tree = fixture(|s| {
+            s.replace(
+                "<rect name=\"EffectsInfo\">",
+                "<rect name=\"AddictionInfo\"><visible>1</visible></rect><rect name=\"EffectsInfo\">",
+            )
+        });
+        let aid = FormId(0x101);
+        let gun = FormId(0x202);
+        let stock = FormId(0x0010_4C7A);
+        let also_from = FormId(0x0500_09F3);
+        let merchant = FormId(0x0010_4C79);
+        let make_row = |item: FormId, name: &str, bartered: bool, source: Option<FormId>| Row {
+            item,
+            at: None,
+            name: name.into(),
+            count: 1,
+            weight: Some(1.0),
+            value: Some(10),
+            kind: None,
+            equipped: false,
+            quest: false,
+            condition: None,
+            icon: None,
+            price: Some(10.0),
+            bartered,
+            loaded: false,
+            dim: false,
+            mods: 0,
+            mods_value: 0,
+            folder: None,
+            reference: None,
+            live: false,
+            source,
+            ysi: None,
+        };
+        let mut m = MenuModel::empty(Mode::Barter(merchant), "Chet".into());
+        m.trade = Some(Trade {
+            merchant,
+            stock,
+            also_from: vec![also_from],
+            caps: FormId(0xF),
+            discount: 0,
+            skill: 50.0,
+            purse: [500, 100],
+            balance: 0,
+            offered: Default::default(),
+            prices: crate::menu::barter::Prices::default(),
+            sells: None,
+            withheld: Default::default(),
+            mult_set: Default::default(),
+            hidden: Default::default(),
+        });
+        m.lists = [
+            Listing { rows: vec![make_row(gun, ".22 Derringer", false, Some(also_from))], ..Default::default() },
+            Listing { rows: vec![make_row(aid, "Moonshine", false, Some(FormId::PLAYER_REF))], ..Default::default() },
+        ];
+        m.focus = Side::Player;
+        m.selected = [0, 0];
+
+        let mut st = BarterTiles::default();
+        let snap = Snapshot::of(&m, None, "Items".into(), "Caps".into(), ["A".into(), "X".into()]);
+        frame(&mut game.ui_tree, &snap, &mut st);
+        // 1. Initial player aid focus publishes player owner + focuses player row 0.
+        st.view.sync_focus(&m, CARD, game);
+        let player_tile = st.view.row_tile(Side::Player, 0).unwrap().tile;
+        let merchant_tile = st.view.row_tile(Side::Container, 0).unwrap().tile;
+        assert_eq!(game.ui_pointer.active(&game.ui_tree), Some(player_tile));
+        assert_eq!(
+            game.menu_picks(crate::script::MENU_BARTER).selected,
+            Some(MenuPick::Item { owner: FormId::PLAYER_REF, item: aid })
+        );
+
+        // 2. Synthetic Command::Hover onto merchant's `also_from` weapon sets `pointer_pick = true`
+        //    without hardware pointer hover on `merchant_tile`: focus MUST move to `merchant_tile`
+        //    and publish the `also_from` container (not `t.stock`)!
+        m.pointer_pick = true;
+        m.focus = Side::Container;
+        m.selected[Side::Container as usize] = 0;
+        st.view.sync_focus(&m, CARD, game);
+        assert_eq!(game.ui_pointer.active(&game.ui_tree), Some(merchant_tile));
+        assert_eq!(
+            game.menu_picks(crate::script::MENU_BARTER).selected,
+            Some(MenuPick::Item { owner: also_from, item: gun })
+        );
+
+        // 3. Staged offer (player's Moonshine offered onto merchant's column) still resolves player owner.
+        m.lists[Side::Container as usize].rows[0] = make_row(aid, "Moonshine", true, Some(FormId::PLAYER_REF));
+        let snap2 = Snapshot::of(&m, None, "Items".into(), "Caps".into(), ["A".into(), "X".into()]);
+        frame(&mut game.ui_tree, &snap2, &mut st);
+        st.view.sync_focus(&m, CARD, game);
+        assert_eq!(
+            game.menu_picks(crate::script::MENU_BARTER).selected,
+            Some(MenuPick::Item { owner: FormId::PLAYER_REF, item: aid })
+        );
+
+        // 4. Genuine hardware pointer hover on player row 0 is preserved without forcing keyed=true.
+        assert!(game.ui_pointer.focus_tile(&mut game.ui_tree, player_tile, false));
+        m.pointer_pick = true;
+        m.focus = Side::Player;
+        m.selected[Side::Player as usize] = 0;
+        st.view.sync_focus(&m, CARD, game);
+        assert_eq!(game.ui_pointer.active(&game.ui_tree), Some(player_tile));
+        assert!(!game.ui_pointer.is_keyed());
+
+        // 5. Empty-side transition clears pointer focus, clears selected pick, and hides stale AddictionInfo.
+        m.lists[Side::Container as usize].rows.clear();
+        m.pointer_pick = false;
+        m.focus = Side::Container;
+        st.view.sync_focus(&m, CARD, game);
+        assert_eq!(game.ui_pointer.active(&game.ui_tree), None);
+        assert_eq!(game.menu_picks(crate::script::MENU_BARTER).selected, None);
+        assert_eq!(game.ui_tree.get_float("BarterMenu/NOGLOW_BRANCH/BM_ItemData/AddictionInfo/visible"), Some(0.0));
     }
 }

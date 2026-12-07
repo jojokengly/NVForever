@@ -71,6 +71,7 @@ const RIGHT_BRACKET: &str = "ItemModMenu/GLOW_BRANCH/IMM_MainRect/IMM_ItemModLis
 const ICON: &str = "ItemModMenu/GLOW_BRANCH/IMM_MainRect/IMM_ItemIcon";
 const DESC: &str = "ItemModMenu/GLOW_BRANCH/IMM_MainRect/IMM_ModDesc";
 const COMPARE: &str = "ItemModMenu/GLOW_BRANCH/IMM_MainRect/IMM_CompareRect";
+const MOD_COMPARE: &str = "ItemModMenu/GLOW_BRANCH/IMM_MainRect/IMM_ModCompare";
 const CHOOSE: &str = "ItemModMenu/GLOW_BRANCH/IMM_MainRect/IMM_CompareRect/IMM_ChooseItemText";
 const MOD: &str = "ItemModMenu/GLOW_BRANCH/IMM_MainRect/IMM_ButtonRect/IMM_ItemModButton";
 const CANCEL: &str = "ItemModMenu/GLOW_BRANCH/IMM_MainRect/IMM_ButtonRect/IMM_CancelButton";
@@ -392,6 +393,7 @@ fn write(ui: &mut Ui, s: &Shown, w: &mut Written) {
     set(ui, ICON, "filename", Value::Str(s.icon.clone().unwrap_or_default()));
     set(ui, DESC, "string", Value::Str(s.desc.clone()));
     repair_cards::write_values(ui, &cards(), s.cards.as_ref());
+    super::item_card::write_tight_titles(ui, MOD_COMPARE);
     // The hand-built menu has no such line, and what the original shows there was not seen: it
     // stays hidden [design], so the arrow follows the after cards alone (the file's rule).
     set(ui, CHOOSE, "visible", on(false));

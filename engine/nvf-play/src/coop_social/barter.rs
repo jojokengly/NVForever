@@ -77,6 +77,7 @@ pub fn row_of(forms: &FormStore, item: u32, units: Units, count: u16) -> Row {
         folder: None,
         reference: None,
         live: false,
+        source: None,
         ysi: None,
     }
 }

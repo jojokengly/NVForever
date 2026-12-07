@@ -1197,6 +1197,39 @@ pub(crate) fn publish_pipboy_sub_menu_picks(
 /// Tell the scripts' game what the open item menus are about and have highlighted, for
 /// GetMenuTargetRef and GetSelectedItemRef (`fnv_game::game::MenuPicks`, #983): the
 /// container or merchant and the focused column's row (container 1008, inventory 1002,
+/// Resolve the active item-menu picks (target container/merchant and selected item/placed
+/// reference), honoring each row's true source container (`also_from`, staged `bartered` offers)
+/// and loose/dropped placed references (`Row::reference`) [design].
+pub(crate) fn active_menu_picks(m: &MenuModel) -> (u16, fnv_game::game::MenuPicks) {
+    use fnv_game::game::{MenuPick, MenuPicks};
+    let player = FormId::PLAYER_REF;
+    let other = match m.mode {
+        Mode::Container(c) | Mode::Barter(c) => Some(c),
+        Mode::Inventory => None,
+    };
+    // The merchant's default column is what its merchant container holds (`Trade::stock`), not
+    // the merchant actor: the item reference names that container; the target stays the merchant.
+    let column = m.trade.as_ref().map(|t| t.stock).or(other);
+    let default_owner = |side: Side| if side == Side::Player { Some(player) } else { column };
+    let selected = m.selected_row(m.focus).and_then(|r| {
+        if let Some(placed) = r.reference {
+            return Some(MenuPick::Form(placed));
+        }
+        let owner = r.source.or_else(|| default_owner(if r.bartered { m.focus.other() } else { m.focus }))?;
+        Some(MenuPick::Item { owner, item: r.item })
+    });
+    (crate::script::menu_code(m.mode), MenuPicks { target: other.map(MenuPick::Form), selected })
+}
+
+/// Immediately publish `m`'s picks into `game` before firing synchronous `mouseoverchange`
+/// callbacks so `GetSelectedItemRef` never lags a frame behind focus changes [design].
+pub(crate) fn publish_active_menu_picks(m: &MenuModel, game: &mut fnv_game::Game<'_>) {
+    if !m.coop {
+        let (code, picks) = active_menu_picks(m);
+        game.set_menu_picks(code, picks);
+    }
+}
+
 /// barter 1053), the item being repaired and the part (1035), the weapon being modded and
 /// the mod (1061). A closed menu's picks are cleared.
 fn publish_menu_picks(
@@ -1205,10 +1238,8 @@ fn publish_menu_picks(
     repairing: Option<Res<crate::pipboy::repair::PipRepair>>,
     script: Option<ResMut<crate::script::ScriptState>>,
 ) {
-    use fnv_game::game::{MenuPick, MenuPicks};
+    use fnv_game::game::MenuPicks;
     let Some(rt) = script.and_then(|s| s.into_inner().rt.as_mut()) else { return };
-    let player = FormId::PLAYER_REF;
-    let item = |owner, item| Some(MenuPick::Item { owner, item });
     let mut picks: Vec<(u16, MenuPicks)> = [crate::script::MENU_CONTAINER, crate::script::MENU_INVENTORY, crate::script::MENU_BARTER]
         .into_iter()
         .map(|c| (c, MenuPicks::default()))
@@ -1219,17 +1250,8 @@ fn publish_menu_picks(
         }
     };
     if let Some(m) = active.0.as_ref().filter(|m| !m.coop) {
-        let other = match m.mode {
-            Mode::Container(c) | Mode::Barter(c) => Some(c),
-            Mode::Inventory => None,
-        };
-        // The merchant's column is what its merchant container holds (`Trade::stock`), not
-        // the merchant: the item reference names that container; the target stays the
-        // merchant.
-        let column = m.trade.as_ref().map(|t| t.stock).or(other);
-        let owner = if m.focus == Side::Player { Some(player) } else { column };
-        let selected = m.selected_row(m.focus).zip(owner).and_then(|(r, o)| item(o, r.item));
-        put(crate::script::menu_code(m.mode), MenuPicks { target: other.map(MenuPick::Form), selected });
+        let (code, p) = active_menu_picks(m);
+        put(code, p);
     }
     for (code, p) in picks {
         rt.game.set_menu_picks(code, p);

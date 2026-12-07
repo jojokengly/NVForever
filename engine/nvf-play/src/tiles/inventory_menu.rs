@@ -3323,6 +3323,7 @@ mod tests {
             folder: None,
             reference: None,
             live: false,
+            source: None,
             ysi: None,
         };
         let run_lmb = |script_left: bool, main_rect_visible: bool| -> Vec<Command> {
