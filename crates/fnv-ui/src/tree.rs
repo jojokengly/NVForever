@@ -3327,12 +3327,18 @@ impl Ui {
                 let p = parent(me)?;
                 Self::record_dep(&mut struct_deps, StructDep::Children { tile: p, seen: self.tile(p).children_changed });
                 let kids = &self.tile(p).children;
+                let at = kids.iter().position(|&c| c == me)?;
                 match n {
-                    Some(n) => kids.iter().copied().find(|&c| c != me && self.tile(c).name.eq_ignore_ascii_case(n)),
-                    None => {
-                        let at = kids.iter().position(|&c| c == me)?;
-                        at.checked_sub(1).map(|k| kids[k])
+                    // For same-name list rows (`sibling(Entry)` on `Entry` tiles added
+                    // via `AddTileFromTemplate`, e.g. Modern Help Menu), resolve to the
+                    // immediately preceding sibling of that name (never a following one,
+                    // which would form a cycle between `Entry[0]` and `Entry[1]` and
+                    // push `y` off-screen). Different-name siblings keep forward order.
+                    Some(n) if self.tile(me).name.eq_ignore_ascii_case(n) => {
+                        kids[..at].iter().rev().copied().find(|&c| self.tile(c).name.eq_ignore_ascii_case(n))
                     }
+                    Some(n) => kids.iter().copied().find(|&c| c != me && self.tile(c).name.eq_ignore_ascii_case(n)),
+                    None => at.checked_sub(1).map(|k| kids[k]),
                 }
             }
             Src::Screen => self.screen,

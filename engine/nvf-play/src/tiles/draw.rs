@@ -4925,17 +4925,22 @@ mod tests {
             ui.set_trait(e, "_index", Value::Num(i as f64));
             ui.set_trait(e, "_string", Value::Str((*cat).to_string()));
         }
-        ui.update();
+        for _ in 0..5 {
+            ui.update();
+        }
         let measure = |_: f64, s: &str, _: Option<f64>| (s.len() as f64 * 10.0, 20.0);
         let resolve = |f: f64| f as u8;
         let (pieces, _) = start_pieces(&ui, menu, &measure, &resolve, None, false);
-        let texts: Vec<&str> = pieces.iter().filter_map(|p| match &p.look {
-            Look::Text { string, .. } => Some(string.as_str()),
+        let texts: Vec<(&str, f64)> = pieces.iter().filter_map(|p| match &p.look {
+            Look::Text { string, .. } => Some((string.as_str(), p.rect.top)),
             _ => None,
         }).collect();
         let arrows = pieces.iter().filter(|p| matches!(&p.look, Look::Picture { name, .. } if name.contains("Arrow.dds"))).count();
         assert_eq!(texts.len(), 3, "expected 3 category titles, got {texts:?} (pieces={})", pieces.len());
         assert_eq!(arrows, 3, "expected 3 category arrows, got {arrows}");
+        // ModernHelpMenu (y=100) + WindowEntry (y=60) + ListBox (y=-9) + Entry (y=0,36,72) + Title (y=11) = 162, 198, 234.
+        let tops: Vec<f64> = texts.iter().map(|(_, top)| *top).collect();
+        assert_eq!(tops, vec![162.0, 198.0, 234.0], "entries must stack cleanly inside WindowEntry, not cycle-diverge");
     }
 
 }

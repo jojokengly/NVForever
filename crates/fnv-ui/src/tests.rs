@@ -2523,3 +2523,44 @@ fn missing_builtin_numeric_trait_target_matches_standard_omitted_traits_only() {
         assert_eq!(ui.missing_builtin_numeric_trait_target("globals()/alpha", count), None);
     }
 }
+
+#[test]
+fn same_name_sibling_resolves_preceding_row_without_cycle_drift() {
+    let src = MemSource::default().with(
+        "m.xml",
+        r#"<menu name="StartMenu">
+          <rect name="ListBox"/>
+          <template name="RowTpl">
+            <hotrect name="RowTpl">
+              <_height>36</_height>
+              <_total_height>
+                <copy src="me()" trait="_height"/>
+                <add src="sibling(Entry)" trait="_total_height"/>
+              </_total_height>
+              <y>
+                <copy src="sibling(Entry)" trait="y"/>
+                <add src="sibling(Entry)" trait="_height"/>
+                <max>0</max>
+              </y>
+            </hotrect>
+          </template>
+        </menu>"#,
+    );
+    let mut ui = Ui::new();
+    ui.load_menu(&src, "m.xml").unwrap();
+    for _ in 0..4 {
+        ui.add_from_template(&src, "StartMenu/ListBox", "RowTpl", Some("Entry")).unwrap();
+    }
+    // Multiple update passes must converge stably to 0, 36, 72, 108 (never cycle-diverge).
+    for _ in 0..8 {
+        ui.update();
+    }
+    let lb = ui.find_tile("StartMenu/ListBox").unwrap();
+    let kids = ui.tile(lb).children.clone();
+    assert_eq!(kids.len(), 4);
+    let ys: Vec<f64> = kids.iter().map(|&k| ui.tile(k).get("y").unwrap().num()).collect();
+    let totals: Vec<f64> = kids.iter().map(|&k| ui.tile(k).get("_total_height").unwrap().num()).collect();
+    assert_eq!(ys, vec![0.0, 36.0, 72.0, 108.0]);
+    assert_eq!(totals, vec![36.0, 72.0, 108.0, 144.0]);
+    assert_eq!(ui.get_float("StartMenu/ListBox/Entry:0/_total_height"), Some(144.0));
+}
