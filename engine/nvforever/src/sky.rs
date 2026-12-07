@@ -3454,6 +3454,9 @@ pub fn update_sky(
             let base_display = PI * unit * l.directional_fade.clamp(0.0, 1.0) * INTERIOR_DIRECTIONAL_SHARE;
             let display = if preset_light.sun == 1.0 { base_display } else { base_display * preset_light.sun };
             light.illuminance = display * gain;
+            if light.soft_shadow_size.is_some() {
+                light.soft_shadow_size = None;
+            }
             (sky.display_lights.sun_color, sky.display_lights.sun_illuminance) = (display_color, display);
         }
         apply_cell_fog_scaled(&sky, &mut fog, emissive_mod, tweaks.as_ref().is_some_and(|t| t.no_interior_fog), preset_atmo.fog_density, 1.0, 1.0);
@@ -3646,10 +3649,35 @@ pub(crate) fn aim_sun(light: &mut Mut<DirectionalLight>, t: &mut Mut<Transform>,
     // weather's night "sunlight") [hypothesis].
     let from = if sun_dir.y >= 0.0 { sun_dir } else { -sun_dir };
     t.set_if_neq(Transform::IDENTITY.looking_to(-from, axis));
-    let illuminance = sun_illuminance(sun_dir.y, full, moon_mult, nvf_assets::authored::physical_pbr());
+    let physical = nvf_assets::authored::physical_pbr();
+    let illuminance = sun_illuminance(sun_dir.y, full, moon_mult, physical);
     if light.illuminance != illuminance {
         light.illuminance = illuminance;
     }
+    let pcss = physical_sun_pcss_size(sun_dir.y, physical);
+    let pcss_changed = match (light.soft_shadow_size, pcss) {
+        (Some(a), Some(b)) => (a - b).abs() > 1e-4,
+        (None, None) => false,
+        _ => true,
+    };
+    if pcss_changed {
+        light.soft_shadow_size = pcss;
+    }
+}
+
+/// Physical lighting contact-hardening PCSS penumbra slope (`tan(angular_radius)`) for the
+/// outdoor sun/moon directional light: crisp at high noon (`0.018`), softer and more velvety
+/// at low golden-hour elevations (`0.032`), a smoothstep of the elevation's sine from 0.18 to
+/// 0.70 [design: look choices of ours, fitted by picture; docs/design/graphics-enhanced.md
+/// §3.25]. Returns `None` outside Physical lighting so Default/Enhanced shadow filtering
+/// stays bit-identical.
+pub(crate) fn physical_sun_pcss_size(sun_y: f32, physical: bool) -> Option<f32> {
+    if !physical {
+        return None;
+    }
+    let elev = sun_y.abs().clamp(0.0, 1.0);
+    let t = smoothstep(0.18, 0.70, elev);
+    Some(0.032 + (0.018 - 0.032) * t)
 }
 
 /// The outdoor sun (or moon) light's illuminance for a direction toward the sun of height
@@ -5062,7 +5090,6 @@ mod tests {
         assert_eq!(fog.color.alpha(), 1.0);
         assert_fog_falloff(&fog.falloff, &crate::fog::falloff(27.0, NO_FOG_FAR, 1.7, false, 1.0));
     }
-
     #[test]
     fn visual_preset_sky_color_and_fog_density_keep_default_exact() {
         let c = [0.25, 0.5, 0.8];
@@ -5204,5 +5231,18 @@ mod tests {
         let pos1 = app.world().entity(moon).get::<Transform>().unwrap().translation;
         assert!((pos1 - dir1 * SUN_DISTANCE).length() < 1e-2);
         assert!((pos1 - pos0).length() > 1.0, "moon disc must advance between half-minute steps");
+    }
+
+    #[test]
+    fn physical_sun_pcss_size_is_none_off_physical_and_softens_at_golden_hour() {
+        assert_eq!(physical_sun_pcss_size(0.5, false), None);
+        assert_eq!(physical_sun_pcss_size(0.1, false), None);
+        let low = physical_sun_pcss_size(0.15, true).expect("physical low sun");
+        let mid = physical_sun_pcss_size(0.45, true).expect("physical mid sun");
+        let high = physical_sun_pcss_size(0.85, true).expect("physical noon sun");
+        assert!(low > mid && mid > high, "golden hour penumbra softens smoothly: {low} > {mid} > {high}");
+        assert!((low - 0.032).abs() < 1e-5 && (high - 0.018).abs() < 1e-5);
+        // Moon (negative sun_y) uses symmetric elevation magnitude.
+        assert_eq!(physical_sun_pcss_size(-0.5, true), physical_sun_pcss_size(0.5, true));
     }
 }

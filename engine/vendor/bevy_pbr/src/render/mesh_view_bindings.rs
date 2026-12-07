@@ -171,6 +171,7 @@ pub struct NvfSunVisibilityBindings {
 pub struct NvfAmbientOcclusionBindings {
     pub uniform: Buffer,
     pub texture: TextureView,
+    pub bent_normal: TextureView,
 }
 
 /// NVForever RTGI volume (2026-11-25, engine/vendor/README.md): what a view's mesh view bind
@@ -817,6 +818,10 @@ fn layout_entries(
             (43, uniform_buffer_sized(false, None)),
             (
                 44,
+                texture_2d(TextureSampleType::Float { filterable: false }),
+            ),
+            (
+                58,
                 texture_2d(TextureSampleType::Float { filterable: false }),
             ),
         ));
@@ -1505,8 +1510,11 @@ pub fn prepare_mesh_view_bind_groups(
             // `MeshPipelineKey::NVF_AMBIENT_OCCLUSION`.
             if let Some(ao) = nvf_ambient_occlusion {
                 layout_key |= MeshPipelineViewLayoutKey::NVF_AMBIENT_OCCLUSION;
-                entries = entries
-                    .extend_with_indices(((43, ao.uniform.as_entire_binding()), (44, &ao.texture)));
+                entries = entries.extend_with_indices((
+                    (43, ao.uniform.as_entire_binding()),
+                    (44, &ao.texture),
+                    (58, &ao.bent_normal),
+                ));
             }
 
             // NVForever RTGI volume: present exactly when `check_views_need_specialization`
