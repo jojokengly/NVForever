@@ -41,7 +41,7 @@ PrintC "before other"
 endif
 End)"#, Default::default()).unwrap();
     let run = |rt: &mut Runtime, line: &str, selected, origin| {
-        run_call(rt, &ConsoleCall { line: line.into(), selected, active_quest: None, origin });
+        run_call(rt, &ConsoleCall { line: line.into(), selected, active_quest: None, repl_mode: false, origin });
         std::mem::take(&mut rt.game.console_out)
     };
     let direct = run(rt, "Player.SetAV Health 70", None, CommandOrigin::Typed);

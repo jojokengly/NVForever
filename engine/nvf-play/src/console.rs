@@ -169,12 +169,15 @@ pub struct ConsoleCall {
     pub selected: Option<u32>,
     /// The Pip-Boy's active quest (`sqt`, `movetoqt`).
     pub active_quest: Option<u32>,
+    /// When true (`REPL>` mode), prefer compiled OBScript/NVSE evaluation over vanilla
+    /// word-splitting dispatch while still honoring `eval` and console-only print commands.
+    pub repl_mode: bool,
     origin: CommandOrigin,
 }
 
 impl ConsoleCall {
     pub(crate) fn programmatic(line: String, selected: Option<u32>) -> Self {
-        Self { line, selected, active_quest: None, origin: CommandOrigin::Programmatic }
+        Self { line, selected, active_quest: None, repl_mode: false, origin: CommandOrigin::Programmatic }
     }
 }
 
@@ -202,6 +205,9 @@ const SEL_FG: Color = Color::WHITE;
 const INPUT_FONT_PX: f32 = 16.0;
 const SCROLL_FONT_PX: f32 = 14.0;
 const PROMPT_TEXT: &str = "> ";
+const REPL_PROMPT_TEXT: &str = "REPL> ";
+const DEFAULT_PROMPT_COLOR: Color = Color::srgb(0.85, 0.95, 1.0);
+const REPL_PROMPT_COLOR: Color = Color::srgb(0.45, 0.95, 1.0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CharClass {
@@ -436,6 +442,8 @@ pub struct Console {
     panel_height_px: f32,
     /// Whether the top-edge resize handle is currently hovered.
     resize_hovered: bool,
+    /// Whether OBScript REPL mode (`REPL>` prompt; toggled via `repl` or `Ctrl+Space`) is active.
+    pub repl_mode: bool,
     completion: Option<Completion>,
     history: Vec<String>,
     runs: VecDeque<(String, CommandOrigin)>,
@@ -480,6 +488,27 @@ impl Console {
     /// text stays in the hash; no command or output is attached to a report.
     pub fn progress(&self) -> Option<impl std::fmt::Debug + '_> {
         self.open.then_some((&self.input, self.recall, self.scroll, self.selected, &self.lines))
+    }
+
+    fn prompt_text(&self) -> &'static str {
+        if self.repl_mode {
+            REPL_PROMPT_TEXT
+        } else {
+            PROMPT_TEXT
+        }
+    }
+
+    fn toggle_repl_mode(&mut self) {
+        self.set_repl_mode(!self.repl_mode);
+    }
+
+    fn set_repl_mode(&mut self, on: bool) {
+        self.repl_mode = on;
+        if on {
+            self.print("OBScript REPL mode on (prompt: REPL>; Ctrl+Space or 'repl' to toggle, 'repl vars', 'repl reset')");
+        } else {
+            self.print("OBScript REPL mode off");
+        }
     }
 
     fn cursor_pos(&self) -> usize {
@@ -903,6 +932,10 @@ impl Console {
                         }
                         continue;
                     }
+                    Space if !event.repeat => {
+                        self.toggle_repl_mode();
+                        continue;
+                    }
                     _ => {}
                 }
             }
@@ -935,7 +968,7 @@ impl Console {
         const CONSOLE_BUILTINS: &[&str] = &[
             "AdvancePCLevel", "AdvLevel", "back", "bat", "CenterOnWorld",
             "clear", "cls", "clr", "coc", "cow", "delhome", "editor",
-            "help", "home", "load", "poker", "prid", "rbat", "save",
+            "help", "home", "load", "poker", "prid", "rbat", "repl", "save",
             "saves", "scof", "SetConsoleOuputFile", "sethome", "tcg",
             "tgm", "ToggleCollisionGeometry",
         ];
@@ -1659,7 +1692,7 @@ fn toggle(
             c.open_asked = false;
             // Already `Menu` under the free camera: no change of state, which would close it.
             NextState::set_if_different(&mut *next, PlayState::Menu);
-            spawn(&mut commands, tweaks.as_ref().is_some_and(|t| t.console_text_shadow), c.panel_height());
+            spawn(&mut commands, tweaks.as_ref().is_some_and(|t| t.console_text_shadow), c.panel_height(), c.repl_mode);
             info!("console: open");
         }
         return;
@@ -1795,7 +1828,8 @@ fn typing(
         return;
     }
     while let Some((line, origin)) = c.runs.pop_front() {
-        c.print(format!("> {line}"));
+        let prompt = c.prompt_text();
+        c.print(format!("{prompt}{line}"));
         let (head, rest) = line.split_once(char::is_whitespace).map_or((line.as_str(), ""), |(h, r)| (h, r.trim()));
         let lower = head.to_ascii_lowercase();
         if lower != "rbat" {
@@ -1824,6 +1858,32 @@ fn typing(
                 c.output_sel = None;
                 c.scroll = 0;
             }
+            "repl" => match rest.to_ascii_lowercase().as_str() {
+                "" | "toggle" => c.toggle_repl_mode(),
+                "on" => c.set_repl_mode(true),
+                "off" => c.set_repl_mode(false),
+                "vars" | "list" => match script.as_deref().and_then(|s| s.rt.as_ref()) {
+                    None => c.print("repl vars: scripts are not running"),
+                    Some(rt) => {
+                        let vars = rt.game.console_repl_vars();
+                        if vars.is_empty() {
+                            c.print("No REPL variables set");
+                        } else {
+                            for entry in vars {
+                                c.print(entry);
+                            }
+                        }
+                    }
+                },
+                "reset" | "clear" => match script.as_deref_mut().and_then(|s| s.rt.as_mut()) {
+                    None => c.print("repl reset: scripts are not running"),
+                    Some(rt) => {
+                        let n = rt.game.reset_console_repl();
+                        c.print(format!("Cleared {n} REPL variable(s)"));
+                    }
+                },
+                _ => c.print("repl [on|off|vars|reset]: toggle OBScript REPL mode (or Ctrl+Space), list, or reset session variables"),
+            },
             // Joint progression's debug words (`fnv_game::coop_joint`, coop-shared-progress.md §3.2).
             "coop.presence" | "coop.ledger" => match script.as_deref().and_then(|s| s.rt.as_ref()) {
                 None => c.print(format!("{head}: scripts are not running")),
@@ -1909,6 +1969,7 @@ fn typing(
                 if terms.is_empty() {
                     c.print("A line is a script function, declaration, or expression: [reference.]Function argument ..., int x = 5, player.GetAV Health + 10");
                     c.print("eval <script expression>: print a number, form, quoted string, or array preview (bare expressions print results directly too)");
+                    c.print("repl [on|off|vars|reset] (or Ctrl+Space): toggle OBScript REPL mode (REPL> prompt), list, or reset persistent session variables");
                     c.print("help <text>: records and functions whose name or Editor ID contains it (not case sensitive); \"two words\" for a phrase, several words must all match");
                     c.print("prid <ref>, coc <cell>, cow <world> <x> <y>, coe <x> <y>, tgm, cls, save <name>, load [name], saves, set <var> to <value>, editor (editor mode on/off), editor select|move|turn|place|delete|undo, editor save <Name.esp>, editor why [topic] (why the selected actor says what it says). Click something to select it; calls without a reference run on it.");
                     c.print("Quests and info: sq, sqt, movetoqt [n], sqs <quest>, sqv <quest>, sv, caqs, inv, getavinfo <av>, setgs <setting> <value>, cam, qqq, advlevel (level up), poker [casino] (a poker table)");
@@ -2072,7 +2133,7 @@ fn typing(
             _ => match script.as_deref_mut() {
                 Some(st) if st.rt.is_some() => {
                     let active_quest = pipboy.as_ref().and_then(|p| p.active_quest(st.rt.as_ref().map(|rt| &rt.game)));
-                    st.console.push(ConsoleCall { line, selected: c.selected, active_quest, origin });
+                    st.console.push(ConsoleCall { line, selected: c.selected, active_quest, repl_mode: c.repl_mode, origin });
                     break;
                 }
                 _ => c.print("Scripts are not running: only cls, tgm and coc work"),
@@ -2091,7 +2152,7 @@ fn typing(
 fn overlay_command(word: &str, homes_on: bool) -> bool {
     match word {
         "sethome" | "delhome" | "home" | "back" => homes_on,
-        "cls" | "clear" | "clr" | "coop.presence" | "coop.ledger" | "rbat" | "setconsoleouputfile"
+        "cls" | "clear" | "clr" | "coop.presence" | "coop.ledger" | "rbat" | "repl" | "setconsoleouputfile"
         | "scof" | "help" | "close" | "editor" | "bat" | "save" | "load" | "saves" | "tcg"
         | "togglecollisiongeometry" | "click" | "wheel" | "poker" | "coc" | "cow" | "centeronworld"
         | "coe" | "centeronexterior" => true,
@@ -2524,9 +2585,10 @@ fn panel_pointer(
             Part::Selected => {}
         }
     }
+    let prompt = c.prompt_text();
     let scroll_char_w = input_node
         .map(|(n, _, l)| {
-            let (_, cw) = input_metrics(PROMPT_TEXT, l, n.inverse_scale_factor());
+            let (_, cw) = input_metrics(prompt, l, n.inverse_scale_factor());
             cw * (SCROLL_FONT_PX / INPUT_FONT_PX)
         })
         .unwrap_or_else(|| {
@@ -2558,7 +2620,7 @@ fn panel_pointer(
 
         if let Some((node, tf, layout)) = input_node.filter(|(n, tf, _)| n.contains_point(**tf, cursor_phys)) {
             let local = local_in_node(cursor_phys, node, tf);
-            let offset = input_byte_at_x(local.x, PROMPT_TEXT, &c.input, layout, node.inverse_scale_factor());
+            let offset = input_byte_at_x(local.x, prompt, &c.input, layout, node.inverse_scale_factor());
             c.select_input_click(offset, streak, shift);
             return;
         }
@@ -2590,7 +2652,7 @@ fn panel_pointer(
             Some(DragTarget::Input) => {
                 if let Some((node, tf, layout)) = input_node {
                     let local = local_in_node(cursor_phys, node, tf);
-                    let offset = input_byte_at_x(local.x, PROMPT_TEXT, &c.input, layout, node.inverse_scale_factor());
+                    let offset = input_byte_at_x(local.x, prompt, &c.input, layout, node.inverse_scale_factor());
                     c.drag_input_to(offset);
                 }
             }
@@ -2836,12 +2898,14 @@ fn console_root_node(soft_keyboard: bool, panel_height_px: f32) -> Node {
     node
 }
 
-fn spawn(commands: &mut Commands, shadow: bool, panel_height_px: f32) {
+fn spawn(commands: &mut Commands, shadow: bool, panel_height_px: f32, repl_mode: bool) {
     let font = |size: f32| TextFont { font_size: FontSize::Px(size), ..default() };
     // The player's tweak: the scrollback a darker green over a faint shadow [design: docs/design/tweaks.md].
     let green = if shadow { Color::srgb(0.6, 0.85, 0.6) } else { Color::srgb(0.75, 1.0, 0.75) };
     let shade = TextShadow { offset: Vec2::splat(1.5), color: Color::srgba(0.0, 0.0, 0.0, if shadow { 0.8 } else { 0.0 }) };
     let fixed_row = || Node { width: Val::Percent(100.0), flex_shrink: 0.0, ..default() };
+    let initial_prompt = if repl_mode { REPL_PROMPT_TEXT } else { PROMPT_TEXT };
+    let initial_prompt_color = if repl_mode { REPL_PROMPT_COLOR } else { DEFAULT_PROMPT_COLOR };
     commands.spawn((
         ConsoleRoot,
         PointerState::None,
@@ -2924,7 +2988,7 @@ fn spawn(commands: &mut Commands, shadow: bool, panel_height_px: f32) {
                 font(INPUT_FONT_PX),
                 TextColor(Color::WHITE),
                 children![
-                    (InputSpan::Prompt, TextSpan::new(PROMPT_TEXT), font(INPUT_FONT_PX), TextColor(Color::srgb(0.85, 0.95, 1.0))),
+                    (InputSpan::Prompt, TextSpan::new(initial_prompt), font(INPUT_FONT_PX), TextColor(initial_prompt_color)),
                     (InputSpan::Before, TextSpan::new(""), font(INPUT_FONT_PX), TextColor(Color::WHITE)),
                     (InputSpan::Selected, TextSpan::new(""), font(INPUT_FONT_PX), TextColor(SEL_FG), TextBackgroundColor(SEL_BG)),
                     (InputSpan::Caret, TextSpan::new("|"), font(INPUT_FONT_PX), TextColor(Color::WHITE)),
@@ -3021,12 +3085,17 @@ fn draw(
         }
     }
 
+    let prompt = c.prompt_text();
+    let prompt_color = if c.repl_mode { REPL_PROMPT_COLOR } else { DEFAULT_PROMPT_COLOR };
     let (in_before, in_sel, in_after, show_caret) = c.input_display_parts();
     for (span, mut t, mut color) in &mut input_spans {
         match span {
             InputSpan::Prompt => {
-                if t.0 != PROMPT_TEXT {
-                    t.0 = PROMPT_TEXT.to_string();
+                if t.0 != prompt {
+                    t.0 = prompt.to_string();
+                }
+                if color.0 != prompt_color {
+                    color.0 = prompt_color;
                 }
             }
             InputSpan::Before => {
@@ -3315,13 +3384,19 @@ fn run_line(rt: &mut Runtime, call: &ConsoleCall) -> Result<ConsoleReply, String
     // `Game::call_function` as every function does.
     let console_fn = fnv_game::functions::console::lookup_word(&g.data.table, &func);
     if let Some((name, run)) = console_fn {
-        let r = run(g, &console_ctx, args);
-        let requests = std::mem::take(&mut g.console_requests);
-        let lines = r.map_err(|e| format!("{name}: {e}"))?;
-        return Ok(ConsoleReply { lines, requests, ..Default::default() });
+        if !call.repl_mode || !fnv_game::functions::console::has_expression_operator(line) {
+            let r = run(g, &console_ctx, args);
+            let requests = std::mem::take(&mut g.console_requests);
+            let lines = r.map_err(|e| format!("{name}: {e}"))?;
+            return Ok(ConsoleReply { lines, requests, ..Default::default() });
+        }
     }
     if let Some(result) = rt.codemods.as_deref().and_then(|mods| mods.call(g, &func, args, on)) {
         return result.map(|line| ConsoleReply { lines: vec![line], ..Default::default() });
+    }
+    let tai_alias = on_name.is_none() && args.is_empty() && func.eq_ignore_ascii_case("ToggleActorsAI");
+    if call.repl_mode && !tai_alias {
+        return compiled(g, call, on);
     }
     // Decide before calling any host function so a runtime failure never retries a side effect.
     let use_compiler = fnv_game::functions::console::call_has_expression(g, line, &func, args)
@@ -4116,7 +4191,7 @@ mod tests {
         assert_eq!(line, "GetNVSEVersion");
         assert!(c.input.is_empty() && c.completion.is_none());
         assert_eq!(c.history, ["tgm"]);
-        let reply = run_call(rt, &ConsoleCall { line, selected: None, active_quest: None, origin });
+        let reply = run_call(rt, &ConsoleCall { line, selected: None, active_quest: None, repl_mode: false, origin });
         assert_eq!(reply.lines.len(), 1);
         let (name, value) = reply.lines[0].split_once(" >> ").unwrap();
         assert_eq!(name, "GetNVSEVersion");
@@ -4419,5 +4494,128 @@ mod tests {
         c.scroll = 5;
         c.scroll_to_track_fraction(f32::NAN);
         assert_eq!(c.scroll, 5);
+    }
+
+    #[test]
+    fn repl_mode_ctrl_space_commands_and_vanilla_dispatch_coexist() {
+        // Ctrl+Space toggles REPL mode and prompt without typing a space.
+        let mut c = Console::default();
+        assert!(!c.repl_mode);
+        assert_eq!(c.prompt_text(), "> ");
+        let mut keys = ButtonInput::<KeyCode>::default();
+        keys.press(KeyCode::ControlLeft);
+        let space = key_press(KeyCode::Space, Key::Space, Some(" "));
+        let mut clip = MockClipboard::default();
+        c.type_keys_with_clipboard(&[&space], None, &keys, None, &mut Vec::new(), &mut clip);
+        assert!(c.repl_mode);
+        assert_eq!(c.prompt_text(), "REPL> ");
+        assert!(c.input.is_empty());
+        c.type_keys_with_clipboard(&[&space], None, &keys, None, &mut Vec::new(), &mut clip);
+        assert!(!c.repl_mode);
+        assert_eq!(c.prompt_text(), "> ");
+
+        // REPL evaluation + persistent implicit locals + vanilla commands coexist cleanly.
+        let mut st = ScriptState::over_no_plugins();
+        let rt = st.rt.as_mut().unwrap();
+        let call_repl = |rt: &mut Runtime, line: &str, repl_mode: bool| {
+            run_call(
+                rt,
+                &ConsoleCall {
+                    line: line.into(),
+                    selected: Some(FormId::PLAYER_REF.0),
+                    active_quest: None,
+                    repl_mode,
+                    origin: CommandOrigin::Typed,
+                },
+            )
+            .lines
+        };
+
+        // Implicit `let`, `sv_Construct`, `ar_Construct` + indexing work in both default and REPL modes.
+        assert_eq!(call_repl(rt, "let count := 10", false), ["let count := 10 >> 10"]);
+        assert_eq!(call_repl(rt, r#"let tag := sv_Construct "v%g" count"#, true), [r#"let tag := sv_Construct "v%g" count >> "v10""#]);
+        assert_eq!(call_repl(rt, r#"let bag := ar_Construct "array""#, true), [r#"let bag := ar_Construct "array" >> []"#]);
+        assert_eq!(call_repl(rt, "ar_Append bag 42", true), ["ar_Append bag 42 >> 0"]);
+        assert_eq!(call_repl(rt, "bag[0] + count", true), ["bag[0] + count >> 52"]);
+        assert_eq!(call_repl(rt, "player.SetAV Health 65", false), ["SetActorValue on player >> 0.00"]);
+        assert_eq!(call_repl(rt, "player.GetAV Health + count", true), ["player.GetAV Health + count >> 75"]);
+        assert_eq!(call_repl(rt, "eval count * 3", true), ["count * 3 >> 30"]);
+        // Console-only command `prid` and rewritten alias `tai` still work in REPL mode.
+        let prid = run_call(
+            rt,
+            &ConsoleCall {
+                line: "prid player".into(),
+                selected: None,
+                active_quest: None,
+                repl_mode: true,
+                origin: CommandOrigin::Typed,
+            },
+        );
+        assert!(prid.requests.contains(&ConsoleRequest::Select(FormId::PLAYER_REF)));
+        let tai = run_call(
+            rt,
+            &ConsoleCall {
+                line: "tai".into(),
+                selected: None,
+                active_quest: None,
+                repl_mode: true,
+                origin: CommandOrigin::Typed,
+            },
+        );
+        assert!(tai.lines.is_empty());
+        assert!(rt.game.toggles.actors_ai_off);
+
+        // `repl`, `repl vars`, `repl reset` through the full `typing` overlay system.
+        let (forms, refs) = (rt.game.world.forms, rt.game.world.placed);
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .insert_resource(crate::script_draw::tests::play_over(&[]))
+            .insert_resource(SimState { forms, refs, world: fnv_sim::World::new(forms, refs, Default::default()) })
+            .insert_resource(st)
+            .insert_resource(Console { open: true, ..Default::default() })
+            .insert_resource(crate::save::SaveConfig::with_dir(None))
+            .init_resource::<NextState<PlayState>>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<crate::pause::PlayClock>()
+            .init_resource::<ConsoleAid>()
+            .init_resource::<SearchIndex>()
+            .init_resource::<crate::save::SaveLog>()
+            .init_resource::<crate::collision_view::CollisionView>()
+            .init_resource::<crate::editor::Editor>()
+            .add_message::<KeyboardInput>()
+            .add_message::<crate::loading::TravelRequest>()
+            .add_message::<crate::poker::OpenPoker>()
+            .add_message::<crate::save::SaveRequest>()
+            .add_message::<crate::save::LoadRequest>()
+            .add_systems(Update, typing);
+
+        let submit_line = |app: &mut App, line: &str| {
+            {
+                let mut console = app.world_mut().resource_mut::<Console>();
+                console.input = line.into();
+                console.cursor = Some(line.len());
+            }
+            app.world_mut().write_message(key_press(KeyCode::Enter, Key::Enter, None));
+            app.update();
+        };
+
+        submit_line(&mut app, "repl on");
+        assert!(app.world().resource::<Console>().repl_mode);
+
+        submit_line(&mut app, "repl vars");
+        let lines = &app.world().resource::<Console>().lines;
+        assert!(lines.iter().any(|l| l == "float count = 10"), "{lines:?}");
+        assert!(lines.iter().any(|l| l == "string_var tag = \"v10\""), "{lines:?}");
+        assert!(lines.iter().any(|l| l == "array_var bag = [0: 42]"), "{lines:?}");
+
+        submit_line(&mut app, "repl reset");
+        assert!(app.world().resource::<Console>().lines.iter().any(|l| l.contains("Cleared 3 REPL variable(s)")));
+        assert_eq!(app.world().resource::<ScriptState>().rt.as_ref().unwrap().game.console_repl_count(), 0);
+
+        submit_line(&mut app, "repl vars");
+        assert!(app.world().resource::<Console>().lines.iter().any(|l| l == "No REPL variables set"));
+
+        submit_line(&mut app, "repl off");
+        assert!(!app.world().resource::<Console>().repl_mode);
     }
 }
