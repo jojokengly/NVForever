@@ -8,8 +8,8 @@
 //! in its own save) and its emotes (the Social tab's button, `crate::emotes`, kept in the
 //! player's own home). Extra co-op games, the games options, are the host's and sit on the
 //! Social tab, where future settings go. Each setting is only a row of the table below, in the
-//! tab (section) it belongs to; party mode, when it lands, is a host row of Progression of its
-//! own, and requires nothing.
+//! tab (section) it belongs to; party mode is a host row of Social of its own, and
+//! requires nothing.
 //!
 //! **Kept past a lobby.** The options a host chooses for a session (friendly fire, extra
 //! co-op games, who may kill NPCs in conversation, asking before players join) and a player's
@@ -189,6 +189,12 @@ lobby_rows! {
         switch "extra-coop-games" {
             label: "Extra co-op games",
             note: "Not used yet: no extra games are in this build, so nothing reads this. The host's choice will count for all.",
+            default: false,
+            requires: []
+        },
+        switch "party-mode" {
+            label: "Party mode",
+            note: "Everyone plays as equals: any player can talk to anyone and move the shared quests on.",
             default: false,
             requires: []
         }
@@ -754,7 +760,7 @@ mod tests {
         let keys = |h: &str| SECTIONS.iter().find(|(s, _)| *s == h).map(|(_, k)| k.to_vec()).unwrap();
         assert_eq!(keys("Gameplay"), ["friendly-fire", "kill-in-conversation", "coop-ask", "coop-voice-range"]);
         assert_eq!(keys("Progression"), ["quest-sync"]);
-        assert_eq!(keys("Social"), ["extra-coop-games"]);
+        assert_eq!(keys("Social"), ["extra-coop-games", "party-mode"]);
         for r in ROWS {
             assert!(SECTIONS.iter().any(|(h, k)| *h == r.section && k.contains(&r.key)), "{} is under its own section", r.key);
         }

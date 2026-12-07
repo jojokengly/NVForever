@@ -109,7 +109,7 @@ pub fn talk_ends(down: bool, loading: bool, fought: bool, apart: Option<f32>, be
 }
 
 #[allow(clippy::too_many_arguments)]
-fn share(
+pub(crate) fn share(
     time: Res<Time<Real>>,
     mut script: Option<ResMut<ScriptState>>,
     mut tables: Option<ResMut<Tables>>,

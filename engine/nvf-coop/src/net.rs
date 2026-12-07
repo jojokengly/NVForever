@@ -103,6 +103,9 @@ pub const MAGIC: [u8; 4] = *b"NVCO";
 /// tags 16-17), which an older host does not answer.
 /// 198 adds the host's lobby settings, every row by key ([`crate::repl::Effect::Lobby`],
 /// tag 11), which an older guest cannot unpack.
+/// 200: the party talk's actions (`nvf_play::coop_tables::game::PARTY`, a game rule), which a
+/// 198 guest cannot unpack. The host's Party mode choice itself is the `party-mode` row of the
+/// lobby settings, carried by [`crate::repl::Effect::Lobby`] (tag 11), not an effect of its own.
 /// 201: the voice lane, an unreliable kind 32 packet ([`crate::voice`]) beside the reliable
 /// stream; an older host drops it as an unknown kind.
 pub const VERSION: u8 = 201;
