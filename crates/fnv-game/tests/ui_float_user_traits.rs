@@ -381,6 +381,36 @@ End
 }
 
 #[test]
+fn startup_numeric_setter_materializes_child_visible_on_closed_resident_pipboy_menu() {
+    let fixture = fixture();
+    let mut game = game(&fixture);
+    let source = MemSource::default().with("stats.xml", r#"
+        <menu name="StatsMenu">
+            <class>&StatsMenu;</class>
+            <rect name="Card">
+                <text name="CI_ValueText"><string>130/655</string></text>
+                <text name="CI_ValueText_Clone">
+                    <visible><not src="sibling(CI_ValueText)" trait="visible"/></visible>
+                    <string><copy src="sibling(CI_ValueText)" trait="string"/></string>
+                </text>
+            </rect>
+        </menu>
+    "#);
+    game.ui_tree.load_menu(&source, "stats.xml").unwrap();
+    game.ui_tree.update();
+    // Before startup script runs, omitted `CI_ValueText/visible` defaults to 1 so the clone is hidden.
+    assert_eq!(game.ui_tree.get_float("StatsMenu/Card/CI_ValueText_Clone/visible"), Some(0.0));
+    // Menu root omitted visibility remains unreadable/unwritable while closed.
+    assert_eq!(call(&mut game, "GetUIFloatAlt", &[path("StatsMenu/visible")]), -999.0);
+    assert_eq!(call(&mut game, "SetUIFloatAlt", &[path("StatsMenu/visible"), XVal::Num(0.0)]), 0.0);
+    // Non-root child omitted visibility can be materialized by startup `SetUIFloatAlt`, flipping the clone visible.
+    assert_eq!(call(&mut game, "SetUIFloatAlt", &[path("StatsMenu/Card/CI_ValueText/visible"), XVal::Num(0.0)]), 1.0);
+    game.ui_tree.update();
+    assert_eq!(game.ui_tree.get_float("StatsMenu/Card/CI_ValueText/visible"), Some(0.0));
+    assert_eq!(game.ui_tree.get_float("StatsMenu/Card/CI_ValueText_Clone/visible"), Some(1.0));
+}
+
+#[test]
 fn numeric_setters_materialize_omitted_builtin_depth_and_alpha_traits() {
     let fixture = fixture();
     let mut game = game(&fixture);

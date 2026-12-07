@@ -76,6 +76,18 @@ fn set_script_value(g: &mut Game<'_>, path: &str, count: Count, value: Value) ->
         g.ui_tree.set_trait(tile, "visible", value);
         return true;
     }
+    // Startup scripts (e.g. PipBoyUITweaks hiding `CI_ValueText/visible` on `StatsMenu` /
+    // `InventoryMenu` at LoadGame so `ColorStatHP.xml` takes over) write numeric `visible` on
+    // child tiles of always-loaded resident menus while the menu is closed; keep menu roots
+    // and synchronous `OnMenuClose` callbacks gated by `default_visibility_tile` [design].
+    if matches!(value, Value::Num(_)) && g.closing_menu.is_none() {
+        if let Some(tile) = g.ui_tree.missing_visibility_target(path, count)
+            .filter(|&tile| g.ui_tree.tile(tile).parent.is_some() && accepts_missing_trait(g, tile))
+        {
+            g.ui_tree.set_trait(tile, "visible", value);
+            return true;
+        }
+    }
     let target = match &value {
         Value::Num(_) => g.ui_tree.missing_user_trait_target(path, count)
             .or_else(|| g.ui_tree.missing_builtin_numeric_trait_target(path, count)),
