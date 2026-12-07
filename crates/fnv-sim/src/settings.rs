@@ -60,11 +60,26 @@ pub const BUILTIN_DEFAULTS: &[(&str, Setting)] = &[
     ("fSandboxDurationMultWandering", Setting::Float(0.5)),
     ("iMinSandboxRescanSeconds", Setting::Int(3)),
     ("iMaxSandboxRescanSeconds", Setting::Int(6)),
+    // [documented: https://geckwiki.com/index.php?title=Complete_List_of_GameSettings]
+    // Activation, hacking, combat search, stealth, and weapon sound defaults absent
+    // from FalloutNV.esm.
+    ("iActivatePickLength", Setting::Int(150)),
+    ("iHackingMinWords", Setting::Int(5)),
+    ("fCombatSearchSightRadius", Setting::Float(1536.0)),
+    ("fDetectionSneakLightMod", Setting::Float(0.0)),
+    ("fSneakAlertMod", Setting::Float(0.2)),
+    ("fSneakLightMoveMult", Setting::Float(0.01)),
+    ("fSneakLightRunMult", Setting::Float(0.2)),
+    ("fSneakLostMin", Setting::Float(-20.0)),
+    ("fSneakSleepBonus", Setting::Float(-0.2)),
+    ("fSneakSoundsMult", Setting::Float(1.6)),
+    ("iSoundLevelLoud", Setting::Int(100)),
+    ("iSoundLevelNormal", Setting::Int(50)),
 ];
 
 /// Look up a built-in engine-default GMST by Editor ID (ASCII case-insensitive).
 pub fn builtin_default(edid: &str) -> Option<&'static Setting> {
-    static STRING_DEFAULTS: std::sync::LazyLock<[(&'static str, Setting); 6]> =
+    static STRING_DEFAULTS: std::sync::LazyLock<[(&'static str, Setting); 12]> =
         std::sync::LazyLock::new(|| [
             // Vanilla StartMenu Help button label omitted from FalloutNV.esm
             // [documented: GECK wiki Game Settings].
@@ -72,6 +87,14 @@ pub fn builtin_default(edid: &str) -> Option<&'static Setting> {
             // English Pip-Boy label used by MAPMO. The English masters omit its GMST
             // [observed: docs/spec-notes/pipboy.md].
             ("sLevelAbbrev", Setting::Str("Level".into())),
+            // Vanilla fast-travel refusal messages omitted from FalloutNV.esm
+            // [documented: GECK wiki Complete_List_of_GameSettings].
+            ("sNoFastTravelAlarm", Setting::Str("You cannot fast travel while guards are pursuing you.".into())),
+            ("sNoFastTravelCell", Setting::Str("You cannot fast travel from this location.".into())),
+            ("sNoFastTravelCombat", Setting::Str("You cannot fast travel during combat!".into())),
+            ("sNoFastTravelHostileActorsNear", Setting::Str("You cannot fast travel when enemies are nearby.".into())),
+            ("sNoFastTravelInAir", Setting::Str("You can't fast travel while jumping or falling.".into())),
+            ("sNoFastTravelOverencumbered", Setting::Str("You cannot fast travel while overencumbered.".into())),
             // Vanilla HUD sneak-state labels omitted from FalloutNV.esm
             // [documented: GECK wiki Game Settings].
             ("sSneakCaution", Setting::Str("CAUTION".into())),
@@ -165,6 +188,24 @@ mod tests {
         assert_eq!(builtin_default("sHelp"), Some(&Setting::Str("Help".into())));
         assert_eq!(builtin_default("shelp"), Some(&Setting::Str("Help".into())));
         assert_eq!(builtin_default("SHELP"), Some(&Setting::Str("Help".into())));
+        assert_eq!(builtin_default("iActivatePickLength"), Some(&Setting::Int(150)));
+        assert_eq!(builtin_default("ihackingminwords"), Some(&Setting::Int(5)));
+        assert_eq!(builtin_default("fCombatSearchSightRadius"), Some(&Setting::Float(1536.0)));
+        assert_eq!(builtin_default("fDetectionSneakLightMod"), Some(&Setting::Float(0.0)));
+        assert_eq!(builtin_default("fSneakAlertMod"), Some(&Setting::Float(0.2)));
+        assert_eq!(builtin_default("fSneakLightMoveMult"), Some(&Setting::Float(0.01)));
+        assert_eq!(builtin_default("fSneakLightRunMult"), Some(&Setting::Float(0.2)));
+        assert_eq!(builtin_default("fSneakLostMin"), Some(&Setting::Float(-20.0)));
+        assert_eq!(builtin_default("fSneakSleepBonus"), Some(&Setting::Float(-0.2)));
+        assert_eq!(builtin_default("fSneakSoundsMult"), Some(&Setting::Float(1.6)));
+        assert_eq!(builtin_default("iSoundLevelLoud"), Some(&Setting::Int(100)));
+        assert_eq!(builtin_default("isoundlevelnormal"), Some(&Setting::Int(50)));
+        assert_eq!(builtin_default("sNoFastTravelAlarm"), Some(&Setting::Str("You cannot fast travel while guards are pursuing you.".into())));
+        assert_eq!(builtin_default("snofasttravelcell"), Some(&Setting::Str("You cannot fast travel from this location.".into())));
+        assert_eq!(builtin_default("SNOFASTTRAVELCOMBAT"), Some(&Setting::Str("You cannot fast travel during combat!".into())));
+        assert_eq!(builtin_default("sNoFastTravelHostileActorsNear"), Some(&Setting::Str("You cannot fast travel when enemies are nearby.".into())));
+        assert_eq!(builtin_default("sNoFastTravelInAir"), Some(&Setting::Str("You can't fast travel while jumping or falling.".into())));
+        assert_eq!(builtin_default("sNoFastTravelOverencumbered"), Some(&Setting::Str("You cannot fast travel while overencumbered.".into())));
         assert_eq!(builtin_default("sLevelAbbrev"), Some(&Setting::Str("Level".into())));
         assert_eq!(builtin_default("sSneakCaution"), Some(&Setting::Str("CAUTION".into())));
         assert_eq!(builtin_default("ssneakdanger"), Some(&Setting::Str("DANGER".into())));
@@ -195,5 +236,23 @@ mod tests {
         let overridden = crate::World::new(&forms, &refs, crate::SimConfig::default());
         assert_eq!(overridden.setting_value("sHelp"), Some(&Setting::Str("Guide".into())));
         assert_eq!(overridden.setting_value("shelp"), Some(&Setting::Str("Guide".into())));
+    }
+
+    #[test]
+    fn stealth_fast_travel_hacking_defaults_yield_to_plugin_overrides() {
+        let mut forms = crate::FormStore::default();
+        let refs = crate::RefTable::default();
+        let world = crate::World::new(&forms, &refs, crate::SimConfig::default());
+        assert_eq!(world.setting_value("iHackingMinWords"), Some(&Setting::Int(5)));
+        assert_eq!(world.setting_value("fSneakSoundsMult"), Some(&Setting::Float(1.6)));
+        assert_eq!(world.setting_value("sNoFastTravelCombat"), Some(&Setting::Str("You cannot fast travel during combat!".into())));
+
+        forms.settings.insert("ihackingminwords".into(), Setting::Int(3));
+        forms.settings.insert("fsneaksoundsmult".into(), Setting::Float(2.5));
+        forms.settings.insert("snofasttravelcombat".into(), Setting::Str("Blocked!".into()));
+        let overridden = crate::World::new(&forms, &refs, crate::SimConfig::default());
+        assert_eq!(overridden.setting_value("iHackingMinWords"), Some(&Setting::Int(3)));
+        assert_eq!(overridden.setting_value("fSneakSoundsMult"), Some(&Setting::Float(2.5)));
+        assert_eq!(overridden.setting_value("sNoFastTravelCombat"), Some(&Setting::Str("Blocked!".into())));
     }
 }
