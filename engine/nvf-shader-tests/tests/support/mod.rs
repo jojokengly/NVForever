@@ -45,7 +45,8 @@ pub struct Compiler {
     /// as lights.rs makes it in the game after the display-value patch.
     ambient_occlusion_hook: bool,
     /// `pbr_functions` also takes the reflection gate (nvforever lights/reflection_gate.rs)
-    /// after the ambient occlusion's hook, as lights.rs makes it in the game.
+    /// after the ambient occlusion's hook, as lights.rs makes it in the game; with the
+    /// physical patches, the reflection pairing in its place.
     reflection_gate: bool,
     /// `pbr_functions` also takes the RT lamp shadows' hook (nvforever rt_shadows/hook.rs) after
     /// the ambient occlusion's and before the gate, as lights.rs makes it in a run with their
@@ -86,6 +87,7 @@ impl Compiler {
         Self::build(&[], true, false, true, false, false)
     }
 
+<<<<<<< HEAD
     /// The physical PBR patches with the bounce light's gated physical hook and the reflection
     /// gate after them, as lights.rs makes them in every Physical lighting run with authored
     /// reflections (`gating`).
@@ -108,6 +110,12 @@ impl Compiler {
     /// under Physical lighting, where lights.rs installs neither the display-value RTGI hook nor the RT hook).
     pub fn with_rt_shadows_hook() -> Self {
         Self::build_with(&[], true, true, false, true, false, false)
+=======
+    /// The physical PBR patches with the reflection pairing after them (Physical lighting in
+    /// a run whose world camera gets the reflection cube, nvforever lights.rs `pairing`; #5367).
+    pub fn with_physical_pbr_and_pairing() -> Self {
+        Self::build(&[], true, true, true, false)
+>>>>>>> 791e6f8dc229fd2a778e9652f5588024c9e3ee04
     }
 
     /// The production sources with the subsurface scattering hook (nvforever sss.rs), on
@@ -255,20 +263,18 @@ impl Compiler {
                             .expect("the subsurface scattering hook's anchors match the selected shader");
                     }
                     if self.physical_pbr {
-                        if self.reflection_gate {
-                            source = production_rtgi_hook::physical_gated_hook_patched(&source)
-                                .expect("the gated physical RTGI volume hook's anchors match the selected shader");
-                        } else {
-                            source = production_rtgi_hook::physical_hook_patched(&source)
-                                .expect("the physical RTGI volume hook's anchors match the selected shader");
-                        }
+                        source = production_rtgi_hook::physical_hook_patched(&source)
+                            .expect("the physical RTGI volume hook's anchors match the selected shader");
                     } else if self.rt_shadows_hook {
                         source = production_rtgi_hook::hook_patched(&source)
                             .expect("the RTGI volume hook precedes RT shadows in the game");
                         source = production_rt_shadows_hook::hook_patched(&source)
                             .expect("the RT lamp shadows hook's anchors match the selected shader");
                     }
-                    if self.reflection_gate {
+                    if self.reflection_gate && self.physical_pbr {
+                        source = production_reflection_gate::physical_pair_patched(&source)
+                            .expect("the reflection pairing's anchor matches the selected shader");
+                    } else if self.reflection_gate {
                         source = production_reflection_gate::gate_patched(&source)
                             .expect("the reflection gate's anchors match the selected shader");
                     }
