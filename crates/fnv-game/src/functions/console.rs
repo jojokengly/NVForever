@@ -1128,12 +1128,7 @@ mod tests {
         let (console, other) = unhandled_unused(&j);
         eprintln!("unhandled console functions: {console:?}
 unhandled other vanilla functions: {other:?}");
-        // #5258 and #5444 land as independent registrations; fork also registers ChallengeLocked and GetAmountSoldStolen.
-        let implemented = ["GetWindSpeed", "GetIsPlayableRace", "GetArmorRatingUpperBody", "ChallengeLocked", "GetAmountSoldStolen"]
-            .into_iter()
-            .filter(|name| super::super::lookup_name(name).is_some())
-            .count();
-        assert_eq!((console.len(), other.len()), (33, 75 - implemented), "docs/design/console.md, What the console does not handle, sorts them");
+        assert_eq!((console.len(), other.len()), (33, 70), "docs/design/console.md, What the console does not handle, sorts them");
         // `killall` reaches KillAllActors by its alias.
         assert_eq!(lookup_word(&t, "killall").map(|r| r.0).as_deref(), Some("KillAllActors"));
         assert_eq!(lookup_word(&t, "cam").map(|r| r.0).as_deref(), Some("CloseAllMenus"));

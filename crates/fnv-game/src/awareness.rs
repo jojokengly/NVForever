@@ -1837,9 +1837,7 @@ impl Game<'_> {
         if let Some(detection) = ambush {
             a.observe(target, &detection, at, now, &t);
         } else {
-            if self.awareness.forced.insert((actor, target)) && target == FormId::PLAYER_REF {
-                self.awareness.hit_player_under_order.remove(&actor);
-            }
+            self.awareness.forced.insert((actor, target));
             a.targets.insert(target, Target { band: Band::Detected, value: STARTED_VALUE, at, detected: Some(now), hidden_since: None });
             a.scripted.insert(target);
         }

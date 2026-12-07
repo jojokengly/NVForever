@@ -5890,7 +5890,7 @@ impl<'a> Game<'a> {
         let base_field_overrides: Vec<((FormId, String), fnv_script::vm::XVal)> = self
             .field_overrides
             .iter()
-            .filter(|((form, _), _)| self.data.sigs.contains_key(form))
+            .filter(|((form, _), _)| self.data.sigs.get(form).is_some_and(|sig| sig != b"CSTY"))
             .map(|((form, key), val)| ((*form, key.clone()), val.clone()))
             .collect();
         let jippp_nodes: std::collections::HashMap<FormId, Vec<crate::nvse_jippp::RuntimeNode>> = std::mem::take(&mut self.jippp.nodes)
