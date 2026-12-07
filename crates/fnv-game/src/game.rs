@@ -11213,11 +11213,13 @@ impl Host for Exec<'_, '_> {
             Some(v) => match v.as_form() {
                 Some(f) => Some(FormId(f)),
                 None => {
-                    // Read-only query functions routinely called on uninitialized/null
-                    // ref variables in vanilla & mod scripts (`GetDistance` 0x1001,
-                    // `GetLocked` 0x1005, `GetDisabled` 0x1023, `GetDead` 0x102E,
-                    // `IsInList` 0x1174): silently return 0 without emitting CallFailed.
-                    if matches!(opcode, 0x1001 | 0x1005 | 0x1023 | 0x102E | 0x1174) {
+                    // Read-only query and safe no-op functions routinely called on
+                    // uninitialized/null ref variables in vanilla & mod scripts
+                    // (`GetDistance` 0x1001, `GetLocked` 0x1005, `GetActorValue` 0x100E,
+                    // `GetDisabled` 0x1023, `GetDead` 0x102E, `IsInInterior` 0x112C,
+                    // `IsInList` 0x1174, `CastImmediateOnSelf` 0x11D9): silently return 0
+                    // without emitting CallFailed.
+                    if matches!(opcode, 0x1001 | 0x1005 | 0x100E | 0x1023 | 0x102E | 0x112C | 0x1174 | 0x11D9) {
                         return Ok(Value::ZERO);
                     }
                     // A call on an empty reference variable is skipped: it gives 0 and

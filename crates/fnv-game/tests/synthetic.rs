@@ -3495,7 +3495,8 @@ fn null_ref_queries_silently_return_zero_without_call_failed() {
     g.run_source(
         "ref r\n\
          ref rList\n\
-         if r.GetDisabled == 0 && r.GetDead == 0 && r.GetLocked == 0 && r.GetDistance Player == 0 && Player.GetDistance r == 0 && r.IsInList rList == 0\n\
+         r.CastImmediateOnSelf rList\n\
+         if r.GetDisabled == 0 && r.GetDead == 0 && r.GetLocked == 0 && r.GetDistance Player == 0 && Player.GetDistance r == 0 && r.IsInList rList == 0 && r.GetActorValue Health == 0 && r.IsInInterior == 0\n\
            let TestGlobal := 42\n\
          endif",
         Default::default(),
@@ -3507,6 +3508,53 @@ fn null_ref_queries_silently_return_zero_without_call_failed() {
         .filter(|e| matches!(e.kind, EventKind::CallFailed { .. }))
         .collect();
     assert!(failed.is_empty(), "expected zero CallFailed on silent null-ref queries, got: {failed:?}");
+}
+
+#[test]
+fn get_actor_aggro_radius_violated_reports_violation_state() {
+    let f = udf_fixture();
+    let mut g = game(&f);
+    let actor = FormId::PLAYER_REF;
+    let ctx = fnv_game::functions::Ctx {
+        unit: std::sync::Arc::from("test"),
+        opcode: 0x1076,
+        on: Some(actor),
+        self_ref: None,
+        action_ref: None,
+        quest: None,
+        inst: None,
+        in_condition: false,
+    };
+    let args = fnv_game::functions::Args(&[]);
+    assert!(fnv_game::functions::lookup(0x1076).is_some(), "GetActorAggroRadiusViolated (0x1076) must be registered");
+    assert_eq!(fnv_game::aggro::get_actor_aggro_radius_violated(&mut g, &ctx, &args).unwrap(), Value::ZERO);
+    g.provocations.aggro_inside.insert(actor);
+    assert_eq!(fnv_game::aggro::get_actor_aggro_radius_violated(&mut g, &ctx, &args).unwrap(), Value::Num(1.0));
+}
+
+#[test]
+fn con_setgamesetting_resolves_gmst_form_ref_edid() {
+    let gmst = record(
+        b"GMST",
+        0,
+        0x0003_3BC2,
+        &[sub(b"EDID", z("fSneakBaseValue")), sub(b"DATA", (-25.0f32).to_le_bytes().to_vec())],
+    );
+    let plugin = [tes4(), top(b"GMST", &gmst)].concat();
+    let plugins = vec![Plugin::parse(&plugin, "Gmst.esm".into()).unwrap()];
+    let lo = LoadOrder::new(&plugins).unwrap();
+    let schema = schema();
+    let (table, j) = catalogue();
+    let forms = FormStore::build(&lo, &schema);
+    let refs = RefTable::build(&lo, &schema);
+    let data = GameData::build(&lo, &schema, table, &j, &refs);
+    let f = Fixture { data, forms, refs };
+    let mut g = game(&f);
+    g.cfg.strict = false;
+    g.run_source("con_SetGameSetting fSneakBaseValue -10", Default::default()).expect("compiles");
+    assert_eq!(g.world.setting_f32("fSneakBaseValue"), Some(-10.0));
+    let errs: Vec<_> = g.events.iter().filter(|e| matches!(e.kind, EventKind::ScriptError { .. })).collect();
+    assert!(errs.is_empty(), "expected zero script errors, got: {errs:?}");
 }
 
 #[test]
