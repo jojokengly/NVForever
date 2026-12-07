@@ -147,6 +147,7 @@ pub fn fill(m: &mut MenuModel, book: &Trade, name: &str, mine: &[(u32, u16)], fo
         sells: None,
         withheld: Vec::new(),
         mult_set: [None; 2],
+        also_from: Vec::new(),
     };
     let mut changed = false;
     // The selection stays on the same item when the rows move (as the barter menu's).
