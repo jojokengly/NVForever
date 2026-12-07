@@ -2861,7 +2861,7 @@ fn physical_sun_hue(input: VolumeInputs, physical: bool) -> VolumeInputs {
 fn inputs(sky: &SkyState, c: &CloudCoverOutput, blended: &BlendedCover, temporal: bool, sky_preset: [f32; 2]) -> VolumeInputs {
     let [sky_mult, sky_sat] = sky_preset;
     let graded = |rgb: [f32; 3]| crate::sky::apply_sky_color_preset(rgb, sky_mult, sky_sat);
-    let (light_dir, light_strength) = direct_light(sky.sun_dir(), sky.sun_elevation(), sky.climate.has_moon());
+    let (light_dir, light_strength) = direct_light(sky.sun_light_dir(), sky.sun_light_elevation(), sky.climate.has_moon());
     // Under Physical lighting the clouds are lit as the dome they lie on is drawn: the
     // surfaces' sun colour and the physical sky's, in linear light (sky.rs
     // `physical_cloud_light`; graphics-enhanced.md §3.25), and composed without the
