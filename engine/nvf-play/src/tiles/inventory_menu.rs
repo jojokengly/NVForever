@@ -872,6 +872,9 @@ pub struct InventoryTiles {
     pub modal: bool,
     /// Another menu took this frame's tile input (`super::input::feed`).
     pub others: bool,
+    /// Last `(tab, selected_index, row_tile, navigated)` synced into `ui_pointer` by non-pointer
+    /// navigation so repeated frames never steal hover/clicks from tabs, buttons, or modals.
+    last_key_focus: Option<(usize, usize, TileId, u32)>,
     written: Written,
 }
 
@@ -879,7 +882,7 @@ impl Default for InventoryTiles {
     fn default() -> Self {
         let mut view = MenuTiles::new(&PATHS);
         view.prepare_rows = true;
-        InventoryTiles { navigation_scroll:None,ready: None, shown: None, pieces: Vec::new(), view, cut: None, cut_until: None, modal: false, others: false, written: Written::default() }
+        InventoryTiles { navigation_scroll:None,ready: None, shown: None, pieces: Vec::new(), view, cut: None, cut_until: None, modal: false, others: false, last_key_focus: None, written: Written::default() }
     }
 }
 impl InventoryTiles {
@@ -1226,19 +1229,32 @@ fn pass(p: &mut ItemsPage<'_, '_>, late: bool) -> Option<Result<TileId, String>>
     let rt = script.rt.as_mut()?;
     let ui = &mut rt.game.ui_tree;
     let result = page(ui, new, late, &mut p.tiles, &mut p.fonts);
-    if result.is_ok() {
-        // Sync `ui_pointer` focus onto the selected row when keyboard/script navigation moved
-        // selection (and the pointer is not hovering another tile), so `GetActiveUIComponentID`
-        // and `mouseoverchange` / `SetOnKBCTrlUIDeltaHandler` scripts (e.g. PipBoyUITweaks
-        // `MouseDefaultMenu.gek`) see the newly selected item row.
-        if let Some(m) = model.filter(|m| !m.pointer_pick && m.selected_row(Side::Player).is_some()) {
-            let sel = m.selected[Side::Player as usize];
-            if let Some(row) = p.tiles.view.row_tile(Side::Player, sel) {
-                let target = row.tile;
-                if rt.game.ui_pointer.active(&rt.game.ui_tree) != Some(target) {
-                    fnv_game::ui_input::focus_tile(&mut rt.game, target, true);
+    if !late {
+        match model {
+            Some(m) if !m.pointer_pick && result.is_ok() && !p.tiles.modal && !p.tiles.others && m.quantity.is_none() => {
+                if m.selected_row(Side::Player).is_some() {
+                    let sel = m.selected[Side::Player as usize];
+                    if let Some(row) = p.tiles.view.row_tile(Side::Player, sel) {
+                        let target = row.tile;
+                        let key = (tab, sel, target, m.navigated);
+                        if p.tiles.last_key_focus != Some(key) {
+                            let nav_changed = p.tiles.last_key_focus.is_some_and(|(_, _, _, prev_nav)| prev_nav != m.navigated);
+                            let has_hover = rt.game.ui_pointer.active(&rt.game.ui_tree).is_some();
+                            if nav_changed || !has_hover {
+                                fnv_game::ui_input::focus_tile(&mut rt.game, target, true);
+                            }
+                            p.tiles.last_key_focus = Some(key);
+                        }
+                    }
                 }
             }
+            Some(m) if m.pointer_pick => {
+                p.tiles.last_key_focus = None;
+            }
+            None => {
+                p.tiles.last_key_focus = None;
+            }
+            _ => {}
         }
     }
     let ui = &mut rt.game.ui_tree;
