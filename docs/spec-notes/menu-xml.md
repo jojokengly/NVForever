@@ -1173,9 +1173,13 @@ What the original can settle (copied to docs/handoff/observer-checks.md):
    hides its HUD bar with `SetUIFloat … visible 0` while the bar's `visible` copies HUD
    pieces that the original writes to 0 under every menu (hud.md §14.3); the bar stays
    hidden there after a menu closes, so the script's value outlasts the change.] Since
-   then the script setters (`SetUIFloat`, `SetUIFloatAlt`, `SetUIString`, `SetUIStringEx`,
-   `SetUIStringAlt`, `ModUIFloat`) drop the trait's expression (`fnv_ui::Ui::set_by_script`);
-   the engine's own writes keep it. Still worth the capture to confirm.
+   then the direct script setters (`SetUIFloat`, `SetUIFloatAlt`, `SetUIString`,
+   `SetUIStringEx`, `SetUIStringAlt`) drop the trait's expression
+   (`fnv_ui::Ui::set_by_script`), while `ModUIFloat` appends/coalesces an additive
+   constant offset (`fnv_ui::Ui::mod_float_by_script`) so reactive XML expressions (such
+   as Pip-Boy UI Tweaks' `OpenBarterMenu` shifting `BM_ItemData/y` and
+   `BM_BottomBracket/y` while `BM_ItemsRect` is still settling) remain live [design]; the
+   engine's own writes also keep expressions. Still worth the capture to confirm.
 4. **Whether SetUIFloat makes a missing trait.** `SetUIFloat "HUDMainMenu/_NewTrait" 5`
    then `GetUIFloat` on it.
 5. **What the deprecated forms' "children tiles bug" is.** The wiki says SetUIFloat,
