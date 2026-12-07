@@ -493,29 +493,6 @@ fn reflection_gate_failed() {
     error!("{PBR_FUNCTIONS}: the reflection gate's anchors not found (Bevy changed?); reflections on authored materials stay off (no cube is attached)");
 }
 
-/// Under physical PBR: the bounce light's physical hook on `source` (the light loop with the
-/// patches before it made), then, where `gating`, the reflection gate by `gate` (lights.rs passes
-/// `reflection_gate::gate_patched`): (the text, whether the hook went in, whether the gate went
-/// in). With the gate the hook is the gated one (rtgi_volume/hook.rs `PHYSICAL_GATED_HOOK_EDITS`:
-/// the flat ambient alone, which the gate gives every fragment). Should the gate then not go in,
-/// that text would leave the cube's diffuse line of Bevy's ungated environment block without the
-/// bounce: the hook is then made again from `source` (`PHYSICAL_HOOK_EDITS`), as in a run without
-/// the gate (rtgi-volume.md "Under Physical lighting").
-fn physical_hook_and_gate(source: &str, gating: bool, gate: impl Fn(&str) -> Option<String>) -> (String, bool, bool) {
-    let ungated = || match crate::rtgi_volume::physical_hook_patched(source) {
-        Some(hooked) => (hooked, true, false),
-        None => (source.to_string(), false, false),
-    };
-    if !gating {
-        return ungated();
-    }
-    let hooked = crate::rtgi_volume::physical_gated_hook_patched(source);
-    match gate(hooked.as_deref().unwrap_or(source)) {
-        Some(gated) => (gated, hooked.is_some(), true),
-        None => ungated(),
-    }
-}
-
 /// How a light's brightness moves by itself: LIGH DATA flags 3 "Flicker", 6 "Flicker
 /// Slow", 7 "Pulse" and 8 "Pulse Slow" [documented: xEdit LIGH DATA flags; GECK wiki
 /// Light: "Pulse and Pulse Slow makes the light pulsate, growing brighter and dimming.
@@ -1287,33 +1264,19 @@ mod tests {
     /// Under physical PBR the bounce light's hook and the reflection gate go in together: with the
     /// gate, the gated hook (the flat ambient alone: the gate gives it to every fragment, so the
     /// cube's line is not hooked as well); without it, or should the gate fail, the ungated hook
-    /// made again from the text before it (the cube's line and the flat ambient). The text before
-    /// it is the game's: the physical light loop, the sun's hook and the ambient occlusion's.
+    /// Under physical PBR (#5367), the sky's diffuse IBL stays ungated even with authored
+    /// reflection pairing installed, so the ungated physical RTGI hook composes cleanly
+    /// before `physical_pair_patched` and keeps both the cube's diffuse line and flat ambient hooked.
     #[test]
-    fn a_failed_gate_takes_the_gated_physical_hook_back() {
-        use crate::rtgi_volume::hook::{PHYSICAL_DIFFUSE_LINE, PHYSICAL_DIFFUSE_LINE_HOOKED, PHYSICAL_FLAT_LINE_HOOKED};
+    fn physical_rtgi_hook_composes_with_reflection_pairing() {
+        use crate::rtgi_volume::hook::{PHYSICAL_DIFFUSE_LINE_HOOKED, PHYSICAL_FLAT_LINE_HOOKED};
         let functions_src = unix_lines(&std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../vendor/bevy_pbr/src/render/pbr_functions.wesl")).expect("vendored pbr_functions.wesl"));
         let sun = crate::sun_visibility::hook_patched(&physical_patched(&functions_src).expect("physical_patched")).expect("the sun's hook");
         let pre = crate::ssao_lighting::physical_hook_patched(&sun).expect("the ambient occlusion's physical hook");
-        let ungated = crate::rtgi_volume::physical_hook_patched(&pre).expect("the ungated physical hook");
-        // The gate made: the gated hook under it.
-        let (text, hooked, gated) = physical_hook_and_gate(&pre, true, reflection_gate::gate_patched);
-        assert!(hooked && gated);
-        assert_eq!(Some(text.clone()), reflection_gate::gate_patched(&crate::rtgi_volume::physical_gated_hook_patched(&pre).unwrap()));
-        assert!(text.contains(PHYSICAL_FLAT_LINE_HOOKED), "behind the gate the flat ambient is hooked");
-        assert!(!text.contains(PHYSICAL_DIFFUSE_LINE_HOOKED) && text.matches(PHYSICAL_DIFFUSE_LINE).count() == 1, "and not the cube's line, which runs with it");
-        // The gate refused: the ungated hook.
-        let (text, hooked, gated) = physical_hook_and_gate(&pre, true, |_| None);
-        assert!(hooked && !gated);
-        assert_eq!(text, ungated, "the hook made again without the gate's line");
-        assert!(text.contains(PHYSICAL_DIFFUSE_LINE_HOOKED) && text.contains(PHYSICAL_FLAT_LINE_HOOKED), "the cube's line and the flat ambient hooked");
-        // No gate asked for: the ungated hook, the gate not called.
-        let (text, hooked, gated) = physical_hook_and_gate(&pre, false, |_| panic!("no gate without gating"));
-        assert_eq!((text, hooked, gated), (ungated, true, false));
-        // A text the hook does not fit: left as it is, nothing hooked.
-        assert_eq!(physical_hook_and_gate("fn x() {}
-", true, |_| None), ("fn x() {}
-".to_string(), false, false));
+        let hooked = crate::rtgi_volume::physical_hook_patched(&pre).expect("the ungated physical RTGI hook");
+        assert!(hooked.contains(PHYSICAL_DIFFUSE_LINE_HOOKED) && hooked.contains(PHYSICAL_FLAT_LINE_HOOKED));
+        let paired = reflection_gate::physical_pair_patched(&hooked).expect("physical reflection pairing after RTGI hook");
+        assert!(paired.contains(PHYSICAL_DIFFUSE_LINE_HOOKED) && paired.contains(PHYSICAL_FLAT_LINE_HOOKED));
     }
 
     /// CPU white-furnace check for EON (`Fd_OrenNayar` without dielectric coupling):

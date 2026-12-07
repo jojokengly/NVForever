@@ -155,6 +155,7 @@ pub const PHYSICAL_HOOK_EDITS: [(&str, &str); 4] = [
 /// fail), and nothing here is written under an `ENVIRONMENT_MAP` condition, which the gate
 /// rewrites. lights.rs makes the gate last, so its check for a plain `@if(ENVIRONMENT_MAP)` covers
 /// this text too.
+#[cfg_attr(not(test), allow(dead_code))]
 pub const PHYSICAL_GATED_HOOK_EDITS: [(&str, &str); 3] = [
     (IMPORT_LINE, PHYSICAL_IMPORT_LINE_HOOKED),
     (PHYSICAL_FLAT_LINE, PHYSICAL_FLAT_LINE_HOOKED),
@@ -195,6 +196,7 @@ pub fn physical_hook_patched(source: &str) -> Option<String> {
 
 /// The same with [`PHYSICAL_GATED_HOOK_EDITS`], for a run with the reflection gate (made before
 /// the gate, lights.rs).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn physical_gated_hook_patched(source: &str) -> Option<String> {
     each_once(source, &PHYSICAL_GATED_HOOK_EDITS)
 }

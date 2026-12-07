@@ -33,7 +33,7 @@ pub mod hook;
 mod made;
 mod plan;
 pub(crate) use gpu::{Held, RtgiGpu};
-pub(crate) use hook::{hook_patched, physical_gated_hook_patched, physical_hook_patched};
+pub(crate) use hook::{hook_patched, physical_hook_patched};
 
 /// rtgi_volume.wesl, imported by the patched `apply_pbr_lighting` and by nvf_assets
 /// nif_material.wesl as `nvforever::rtgi_volume`.

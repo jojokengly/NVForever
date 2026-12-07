@@ -1197,6 +1197,20 @@ pub fn image_bytes_with_mips(heights: &[f32], valid: &[u8], side: usize) -> (Vec
     (out, pyramid.len() as u32)
 }
 
+/// Writes [`IMAGE_FORMAT`] texels (height, then 1.0 valid / 0.0 invalid, little-endian)
+/// directly into `out`, reusing its capacity when it already fits.
+#[cfg_attr(not(test), allow(dead_code))]
+fn write_image_bytes(heights: &[f32], valid: &[u8], out: &mut Vec<u8>) {
+    let n = heights.len().min(valid.len());
+    out.resize(n * 8, 0);
+    let (chunks, _) = out.as_chunks_mut::<8>();
+    for ((dst, &h), &v) in chunks.iter_mut().zip(&heights[..n]).zip(&valid[..n]) {
+        let hb = h.to_le_bytes();
+        let vb = (if v != 0 { 1.0f32 } else { 0.0f32 }).to_le_bytes();
+        *dst = [hb[0], hb[1], hb[2], hb[3], vb[0], vb[1], vb[2], vb[3]];
+    }
+}
+
 /// The [`IMAGE_FORMAT`] texels: height, then 1.0 valid / 0.0 invalid, little-endian.
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn image_bytes(heights: &[f32], valid: &[u8]) -> Vec<u8> {

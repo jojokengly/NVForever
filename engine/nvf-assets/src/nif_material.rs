@@ -1420,7 +1420,7 @@ impl MaterialExtension for NifSurface {
         // World-space macro variation and biplanar cliff strata on loaded single-layer terrain
         // and distant LOD terrain chunks under Physical lighting (#6176).
         let terrain_macro_def: &[&str] = if crate::authored::physical_pbr()
-            && (key.bind_group_data.terrain_layer || key.bind_group_data.lod_terrain)
+            && (key.bind_group_data.surface.terrain_layer || key.bind_group_data.surface.lod_terrain)
         {
             &[crate::terrain_macro::TERRAIN_MACRO_DEF]
         } else {
