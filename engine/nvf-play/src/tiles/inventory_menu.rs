@@ -395,7 +395,19 @@ pub fn write_model(ui: &mut Ui, s: &Shown, view: &mut MenuTiles, file_repair_wor
     // [design: `crate::pipboy::hotkey_panel`'s notes].
     let panel = s.panel.is_some();
     let card = s.list.card.as_ref();
-    let (icon_x, icon_side) = if s.ammo { ICON_PLACE_AMMO } else { ICON_PLACE };
+    let (mut icon_x, mut icon_side) = if s.ammo { ICON_PLACE_AMMO } else { ICON_PLACE };
+    // PipBoyUITweaks injects supplemental stat cards (`ValWGInfo`, `CritInfo`, `SkillInfo`)
+    // above the base card grid; shrink and horizontally re-center the item icon only when
+    // those mod tiles are present so Vault Boy's feet never cross their top rule (vanilla
+    // has none of these tiles and keeps `ICON_PLACE` / `ICON_PLACE_AMMO` unchanged).
+    let has_upper_cards = ["ValWGInfo", "CritInfo", "SkillInfo"]
+        .iter()
+        .any(|name| resolve_tile(ui, &format!("{CARD}/{name}")).is_some());
+    if has_upper_cards && icon_side > 300.0 {
+        let prev = icon_side;
+        icon_side = 300.0;
+        icon_x += (prev - icon_side) * 0.5;
+    }
     put(ui, ICON, "x", Value::Num(icon_x));
     put(ui, ICON, "width", Value::Num(icon_side));
     put(ui, ICON, "height", Value::Num(icon_side));
@@ -1205,11 +1217,31 @@ fn pass(p: &mut ItemsPage<'_, '_>, late: bool) -> Option<Result<TileId, String>>
         let game = &script.rt.as_ref()?.game;
         let enter = labels != crate::pad::Labels::Keys && selected.is_some_and(|row| model::enter_acts(&sim.world, row));
         let words = (hints_of(game, selected, enter, labels), fnv_game::ui_loading::game_string(game, CONDITION_TITLE));
-        Some(Shown::of(m, card, tab, device, figures, repair, words, panel))
+        let mut shown = Shown::of(m, card, tab, device, figures, repair, words, panel);
+        if tab == 0 {
+            shown.modify_lit = crate::pipboy::item_mod::current(active, sim, combat).is_some();
+        }
+        Some(shown)
     });
     let rt = script.rt.as_mut()?;
     let ui = &mut rt.game.ui_tree;
     let result = page(ui, new, late, &mut p.tiles, &mut p.fonts);
+    if result.is_ok() {
+        // Sync `ui_pointer` focus onto the selected row when keyboard/script navigation moved
+        // selection (and the pointer is not hovering another tile), so `GetActiveUIComponentID`
+        // and `mouseoverchange` / `SetOnKBCTrlUIDeltaHandler` scripts (e.g. PipBoyUITweaks
+        // `MouseDefaultMenu.gek`) see the newly selected item row.
+        if let Some(m) = model.filter(|m| !m.pointer_pick && m.selected_row(Side::Player).is_some()) {
+            let sel = m.selected[Side::Player as usize];
+            if let Some(row) = p.tiles.view.row_tile(Side::Player, sel) {
+                let target = row.tile;
+                if rt.game.ui_pointer.active(&rt.game.ui_tree) != Some(target) {
+                    fnv_game::ui_input::focus_tile(&mut rt.game, target, true);
+                }
+            }
+        }
+    }
+    let ui = &mut rt.game.ui_tree;
     if late && result.is_ok() && rt.game.tweaks.menu_search && p.search.as_ref().is_some_and(|s| s.focused) {
         if let Some(bar) = ui.find_tile(search_input::BAR) {
             if let Some(caret) = super::draw::inventory_search_caret(ui, bar, &mut p.fonts) {
