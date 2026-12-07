@@ -2322,9 +2322,18 @@ fn spawn_page(commands: &mut Commands, d: &Drawn, look: &PauseLook, settings: &[
     // The normal Pause controls sit above mod overlays and the backing sits below them.
     let chrome_z = if d.page == Page::Main && !d.under_main { 112 } else { 110 };
     commands.spawn((PauseRoot, full(), GlobalZIndex(chrome_z))).with_children(|root| {
-        // The pause screen over the held world.
+        // The pause screen over the held world. Only give it a separate `GlobalZIndex(110)`
+        // when `PauseRoot` is raised to `112` (Main page, so `PAUSE_OVERLAY_Z == 111` draws
+        // between the backing and Main controls); when `PauseRoot` itself is `110` (Settings,
+        // Save, Load, Mods), a duplicate `GlobalZIndex(110)` on the backing child makes Bevy
+        // sort the backing stacking context AFTER `PauseRoot`'s siblings, painting the pause
+        // screen over the entire menu.
         if !d.under_main {
-            root.spawn((full(), GlobalZIndex(110), Pickable::IGNORE)).with_children(|root| {
+            let mut backing = root.spawn((full(), Pickable::IGNORE));
+            if chrome_z != 110 {
+                backing.insert(GlobalZIndex(110));
+            }
+            backing.with_children(|root| {
                 root.spawn((full(), BackgroundColor(Color::BLACK.with_alpha(WORLD_SHADE))));
                 if let Some(s) = &look.screen {
                     // Each half drawn larger than the view's half, its cropped parts off the view.
@@ -8780,5 +8789,44 @@ pub(crate) mod tests {
         assert!(buttons.contains(&PauseButton::OverwriteAnswer(false)));
         let details: Vec<String> = app.world_mut().query_filtered::<&Text, With<DetailLine>>().iter(app.world()).map(|t| t.0.clone()).collect();
         assert!(details.contains(&"Overwrite this save?".to_string()), "{details:?}");
+    }
+
+    #[test]
+    fn settings_pause_backing_does_not_create_shadowing_global_z_index() {
+        // Regression test: on Settings/Save/Load (`PauseRoot` at GlobalZIndex(110)), giving the
+        // pause screen backing child its own GlobalZIndex(110) caused Bevy's UI stack to paint
+        // the 82%-opaque pause screen ON TOP of the entire Settings/Save/Load menu.
+        for page in [Page::Settings { selected: None }, Page::Save { selected: 0 }, Page::Load { selected: 0 }] {
+            let mut app = settings_app(&[("difficulty", "Gameplay")], page);
+            app.update();
+            let root = app
+                .world_mut()
+                .query_filtered::<(Entity, &GlobalZIndex, &Children), With<PauseRoot>>()
+                .single(app.world())
+                .expect("PauseRoot must exist");
+            assert_eq!(root.1.0, 110, "{page:?} PauseRoot keeps GlobalZIndex(110)");
+            let backing = root.2[0];
+            assert!(
+                app.world().entity(backing).get::<GlobalZIndex>().is_none(),
+                "{page:?} pause backing must inherit PauseRoot's stacking context instead of declaring GlobalZIndex(110)"
+            );
+        }
+
+        // On Page::Main (not under_main), PauseRoot sits at 112 and the backing keeps 110 so
+        // mod overlays at PAUSE_OVERLAY_Z (111) still paint cleanly between them.
+        let mut main_app = settings_app(&[("difficulty", "Gameplay")], Page::Main);
+        main_app.update();
+        let root = main_app
+            .world_mut()
+            .query_filtered::<(Entity, &GlobalZIndex, &Children), With<PauseRoot>>()
+            .single(main_app.world())
+            .expect("Main PauseRoot must exist");
+        assert_eq!(root.1.0, 112);
+        let backing = root.2[0];
+        assert_eq!(
+            main_app.world().entity(backing).get::<GlobalZIndex>().map(|z| z.0),
+            Some(110),
+            "Main page pause backing must keep GlobalZIndex(110) below PAUSE_OVERLAY_Z(111)"
+        );
     }
 }

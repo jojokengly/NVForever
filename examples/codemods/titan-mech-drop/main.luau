@@ -880,12 +880,6 @@ local function tick_mech(dt)
         local tst = vehicles.get_vehicle_state(titan)
         if tst == nil then return end
 
-        -- Active bipedal gyro-stabilizer: up x (0,0,1) = (+up.y, -up.x, 0) keeps the 4.2m Titan 100% bolt upright!
-        local up = rotate_vec(tst.rot, 0.0, 0.0, 1.0)
-        local gx = up.y * 550000.0 - tst.angular_vel.x * 120000.0
-        local gy = -up.x * 550000.0 - tst.angular_vel.y * 120000.0
-        vehicles.apply_torque(titan, { x = gx, y = gy, z = 0.0 })
-
         local move_y = 0.0
         local steer_x = 0.0
         if embarked then
@@ -894,24 +888,36 @@ local function tick_mech(dt)
             vehicles.set_controls(titan, {
                 throttle = move_y,
                 steer = steer_x,
-                brake = (math.abs(move_y) < 0.05) and 0.65 or 0.0,
+                brake = (math.abs(move_y) < 0.05 and math.abs(steer_x) < 0.05) and 0.70 or 0.0,
                 handbrake = false,
             })
         else
             vehicles.set_controls(titan, { throttle = 0.0, steer = 0.0, brake = 1.0, handbrake = true })
         end
 
+        -- Active bipedal gyro-stabilizer + crisp bipedal yaw pivot torque so the 4.2m Titan
+        -- stays bolt upright and turns smoothly both in place and while striding.
+        local up = rotate_vec(tst.rot, 0.0, 0.0, 1.0)
+        local gx = up.y * 550000.0 - tst.angular_vel.x * 120000.0
+        local gy = -up.x * 550000.0 - tst.angular_vel.y * 120000.0
+        local gz = if embarked and math.abs(steer_x) > 0.05
+            then (-steer_x * 260000.0 - tst.angular_vel.z * 95000.0)
+            else (-tst.angular_vel.z * 110000.0)
+        vehicles.apply_torque(titan, { x = gx, y = gy, z = gz })
+
         -- Bipedal leg & arm articulation!
         local speed_factor = math.min(1.0, tst.speed_kmh / 18.0)
-        if speed_factor > 0.08 then
-            walk_phase = walk_phase + dt * (4.5 + speed_factor * 3.5)
+        local turn_factor = math.min(1.0, math.abs(tst.angular_vel.z) / 1.2)
+        local stride_factor = math.max(speed_factor, turn_factor * 0.6)
+        if stride_factor > 0.08 then
+            walk_phase = walk_phase + dt * (4.5 + stride_factor * 3.5)
             stomp_cooldown = stomp_cooldown - dt
             if stomp_cooldown <= 0.0 then
                 stomp_cooldown = 0.65
                 audio.play_sound_3d({ asset = "assets/audio/mech_stomp.wav" }, tst.pos, 0.72, 1.0, 120.0, 1200.0)
             end
         end
-        local leg_swing = (speed_factor > 0.08) and (math.sin(walk_phase) * 0.42 * speed_factor) or 0.0
+        local leg_swing = (stride_factor > 0.08) and (math.sin(walk_phase) * 0.42 * stride_factor) or 0.0
         local arm_idle = math.sin(sim_time * 1.8) * 0.05
         local pod_pitch = (salvo_timer > 0.0) and 0.28 or 0.06
 
@@ -1083,12 +1089,12 @@ function on_init()
             { role = "driver", local_pos = { x = 0.0, y = 10.0, z = 96.0 }, exit_offset = { x = 0.0, y = 145.0, z = -40.0 } },
         },
         tuning = {
-            engine_force = 82000.0,
-            brake_force = 95000.0,
+            engine_force = 155000.0,
+            brake_force = 110000.0,
             max_speed_units = 720.0,
             anti_roll = 140000.0,
             linear_drag = 0.35,
-            angular_drag = 12.0,
+            angular_drag = 3.5,
         },
     }))
 

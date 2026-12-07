@@ -563,3 +563,95 @@ end
     assert_eq!(reg_shaders, 2, "expected initial + same-tick re-registered post-shader");
     assert_eq!(create_cams, 2, "expected initial + same-tick re-registered render-camera");
 }
+
+#[test]
+fn mojave_atmospherics_survives_full_cycle_and_gc_yields() {
+    let example_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/codemods/mojave-atmospherics");
+    let pkg = Package::open(&example_dir).expect("open mojave-atmospherics");
+    let tmp = tempdir().unwrap();
+    std::fs::write(
+        tmp.path().join("codemods.ini"),
+        "[mojave-atmospherics]\npreset=golden_cumulus\nauto_cycle=true\ncycle_interval_secs=28\nlightning_showcase=true\n",
+    )
+    .unwrap();
+    let world = WorldFixture::combat();
+    let mut game = world.game();
+    let p2a = Arc::new(crate::phase2a::RecordingPhase2aHost::default());
+    p2a.set_weather_state(crate::phase2a::WeatherStateSnapshot {
+        current_weather_id: Some(0x0010_A245),
+        outgoing_weather_id: None,
+        transition: 0.0,
+        effective_wind: [10.0, 0.0, 0.0],
+        effective_fog_start: 500.0,
+        effective_fog_end: 5000.0,
+        effective_fog_density: 0.2,
+        effective_cloud_coverage: 0.3,
+        effective_precipitation: crate::phase2a::PrecipitationKind::None,
+        is_interior: false,
+        is_underwater: false,
+    });
+    let p2b = Arc::new(crate::phase2b::RecordingPhase2bHost::default());
+    let p2b1 = Arc::new(crate::phase2b1::RecordingPhase2b1Host::default());
+    let p3c = RecordingPhase3cHost::new();
+    let mut h = super::tests::host();
+    h.set_phase2a_host(p2a.clone()).unwrap();
+    h.set_phase2b_host(p2b.clone()).unwrap();
+    h.set_phase2b1_host(p2b1.clone()).unwrap();
+    h.set_phase3c_host(Arc::clone(&p3c) as Arc<dyn Phase3cHost>).unwrap();
+    h.load_package_in_game(&pkg, tmp.path(), None, &mut game).unwrap();
+    game.queue_code_mod_event(fnv_game::code_mod::Event::GameLoaded);
+    for frame in 1..=1200u64 {
+        game.frame = frame;
+        h.gameplay_stage(&mut game, Some(0.05));
+        assert!(
+            h.gameplay_active("mojave-atmospherics"),
+            "mojave-atmospherics stopped at frame {frame}"
+        );
+    }
+}
+
+#[test]
+fn luau_repeated_pcall_exceptions_survive_wasmtime_gc_yields() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path().join("pcall-gc");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("codemod.toml"),
+        "id = \"pcall-gc\"\nname = \"PCall GC Test\"\nversion = \"0.1.0\"\napi = \"0.3\"\nruntime = \"luau\"\nscripts = [\"main.luau\"]\nauthors = [\"NVForever Contributors\"]\nlicense = \"MIT\"\ndescription = \"Repeated pcall GC yield regression test.\"\nfunction-prefix = \"PcallGc_\"\npermissions = [\"events\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("main.luau"),
+        r#"
+local count = 0
+function on_init()
+    events.subscribe("tick")
+end
+function on_event(kind, _data)
+    if kind == "tick" then
+        for _ = 1, 50 do
+            local ok = pcall(error, "forced-exnref")
+            assert(not ok)
+            count += 1
+        end
+    end
+end
+"#,
+    )
+    .unwrap();
+    let pkg = Package::open(&dir).expect("open pcall-gc");
+    let world = WorldFixture::combat();
+    let mut game = world.game();
+    let mut h = super::tests::host();
+    h.load_package_in_game(&pkg, tmp.path(), None, &mut game).unwrap();
+    // 60 ticks * 50 thrown Wasm exceptions = 3000 exnrefs -> triggers Wasmtime async GC yield_now().
+    for frame in 1..=60u64 {
+        game.frame = frame;
+        h.gameplay_stage(&mut game, Some(0.05));
+        assert!(
+            h.gameplay_active("pcall-gc"),
+            "pcall-gc stopped at frame {frame} during Wasmtime GC yield"
+        );
+    }
+}

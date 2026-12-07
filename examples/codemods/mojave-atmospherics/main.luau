@@ -19,7 +19,9 @@ local AUDIO_AURORA = "assets/audio/aurora_shimmer.wav"
 
 -- ============================================================================
 -- Naga-Validated Sandboxed WGSL Volumetric Weather & Atmospherics Shader
--- Budget: 7 functions (<=8), ~180 static stmts (<=512), ~390 DAG stmts (<=1024), ~6.8 KiB (<=16 KiB)
+-- Uses engine-provided `mod_depth(uv)` (reversed-Z depth, 0 = sky) and
+-- `mod_view_ray(uv)` (exact world-space Game Z-up ray) for zero cloud drift
+-- and pixel-exact sky masking with zero geometry glow halo.
 -- ============================================================================
 local VOLUMETRIC_ATMO_WGSL = [[
 fn vnoise(p: vec2<f32>) -> f32 {
@@ -31,30 +33,6 @@ fn fbm(p: vec2<f32>) -> f32 {
  let m=mat2x2<f32>(0.8,-0.6,0.6,0.8);
  let q=m*p*2.04+vec2<f32>(17.3,9.2);
  return vnoise(p)*0.52+vnoise(q)*0.30+(1.0-abs(2.0*vnoise(m*q*2.02+vec2<f32>(31.7,13.5))-1.0))*0.18;
-}
-fn sky_mask_at(uv: vec2<f32>, sc: vec3<f32>, rz: f32, u: ModPostUniforms) -> f32 {
- let px=1.25/max(u.resolution,vec2<f32>(1.0));
- let cL=textureSample(scene_tex,scene_sampler,uv-vec2<f32>(px.x,0.0)).rgb;
- let cR=textureSample(scene_tex,scene_sampler,uv+vec2<f32>(px.x,0.0)).rgb;
- let cU=textureSample(scene_tex,scene_sampler,uv-vec2<f32>(0.0,px.y)).rgb;
- let cD=textureSample(scene_tex,scene_sampler,uv+vec2<f32>(0.0,px.y)).rgb;
- let g=length(cR-cL)+length(cD-cU);
- let w=vec3<f32>(0.299,0.587,0.114);
- let lum=dot(sc,w);
- let m=u.params[2].w;let mx=max(sc.r,max(sc.g,sc.b));
- let is_aur=smoothstep(4.5,4.9,m);
- let sm=mix(1.0-smoothstep(0.055,0.16,g),1.0-smoothstep(0.012,0.036,g),is_aur);
- let tone=mix(mix(mix(mix(
-  smoothstep(0.54,0.68,lum),
-  smoothstep(0.28,0.40,lum)*smoothstep(-0.01,0.035,sc.b-sc.r*0.88),
-  smoothstep(0.5,0.9,m)*(1.0-smoothstep(1.5,1.9,m))),
-  smoothstep(0.28,0.42,lum),
-  clamp(smoothstep(1.5,1.9,m)*(1.0-smoothstep(2.5,2.9,m))+smoothstep(3.5,3.9,m)*(1.0-smoothstep(4.5,4.9,m)),0.0,1.0)),
-  smoothstep(0.22,0.36,lum)*smoothstep(-0.01,0.04,sc.g-sc.r*0.90),
-  smoothstep(2.5,2.9,m)*(1.0-smoothstep(3.5,3.9,m))),
-  smoothstep(0.03,0.07,sc.b-sc.g)*smoothstep(0.045,0.095,sc.b-sc.r)*(1.0-smoothstep(0.32,0.46,mx))*smoothstep(0.135,0.20,rz),
-  is_aur);
- return clamp(smoothstep(0.018,0.068,rz)*sm*tone,0.0,1.0);
 }
 fn cslab(p: vec2<f32>, sxy: vec2<f32>, th: f32, dm: f32, lit: vec3<f32>, drk: vec3<f32>, slv: f32, fl: vec3<f32>, lava: vec3<f32>, hm: f32) -> vec4<f32> {
  let d=clamp((fbm(p)-th)*3.35*dm,0.0,1.0);
@@ -95,12 +73,15 @@ fn eval_aurora(ray: vec3<f32>, u: ModPostUniforms) -> vec3<f32> {
  return cur*smoothstep(0.05,0.22,rz)*(1.0-smoothstep(0.76,0.96,rz)*0.25)+stars*smoothstep(0.04,0.16,rz);
 }
 fn mod_post(uv: vec2<f32>, scene: vec4<f32>, u: ModPostUniforms) -> vec4<f32> {
- let asp=max(u.params[1].w,0.5);let tf=max(u.params[0].w,0.25);let m=u.params[2].w;
- let ndc=vec2<f32>(uv.x*2.0-1.0,1.0-uv.y*2.0);
- let ray=normalize(u.params[0].xyz+u.params[1].xyz*(ndc.x*tf*asp)+u.params[2].xyz*(ndc.y*tf));
+ let ray=mod_view_ray(uv);
+ let depth=mod_depth(uv);
+ let has_d=mod_camera.up.w>0.5;
+ let is_sky=select(0.0,step(depth,1e-5),has_d);
+ let sm=is_sky*smoothstep(0.004,0.045,ray.z);
+ let far_t=select(0.0,1.0-smoothstep(0.0005,0.015,depth),has_d);
+ let m=u.params[2].w;
  let sdir=normalize(u.params[3].xyz+vec3<f32>(0.0,0.0,0.0001));
  let fdir=normalize(vec3<f32>(sin(u.params[7].x)*cos(u.params[7].y),cos(u.params[7].x)*cos(u.params[7].y),sin(u.params[7].y)));
- let sm=sky_mask_at(uv,scene.rgb,ray.z,u);
  let is_gld=1.0-smoothstep(0.1,0.5,m);let is_sup=smoothstep(0.5,0.9,m)*(1.0-smoothstep(1.5,1.9,m));
  let is_hab=smoothstep(1.5,1.9,m)*(1.0-smoothstep(2.5,2.9,m));let is_rad=smoothstep(2.5,2.9,m)*(1.0-smoothstep(3.5,3.9,m));
  let is_ash=smoothstep(3.5,3.9,m)*(1.0-smoothstep(4.5,4.9,m));let is_aur=smoothstep(4.5,4.9,m);
@@ -108,25 +89,30 @@ fn mod_post(uv: vec2<f32>, scene: vec4<f32>, u: ModPostUniforms) -> vec4<f32> {
  let a_grad=mix(vec3<f32>(0.03,0.08,0.18),vec3<f32>(0.012,0.025,0.085),smoothstep(0.04,0.42,ray.z));
  let sky0=mix(mix(scene.rgb,g_grad,sm*is_gld*0.92),a_grad,sm*is_aur*0.94);
  let cld=eval_clouds(ray,sdir,fdir,u);let cw=sm*cld.a*(1.0-is_aur*0.80);let scos=max(dot(ray,sdir),0.0);
+ let sf=dot(sdir,mod_camera.forward.xyz);let svis=smoothstep(0.08,0.45,sf);
+ let tf=max(mod_camera.forward.w,0.05);let asp=max(mod_camera.right.w,0.1);
+ let sden=max(sf,0.05);
+ let suv=vec2<f32>(0.5+0.5*dot(sdir,mod_camera.right.xyz)/(sden*tf*asp),0.5-0.5*dot(sdir,mod_camera.up.xyz)/(sden*tf));
  let jit=fract(sin(dot(floor(uv*u.resolution),vec2<f32>(12.0,78.0)))*43758.5453);
- let suv=u.params[4].xy;let gd=(suv-uv)*0.052;let lw=vec3<f32>(0.3,0.59,0.11);let c0=vec2<f32>(0.01);let c1=vec2<f32>(0.99);
- let sh=smoothstep(0.40,0.72,dot(textureSample(scene_tex,scene_sampler,clamp(uv+gd*(1.0+jit),c0,c1)).rgb,lw))*0.32
-  +smoothstep(0.40,0.72,dot(textureSample(scene_tex,scene_sampler,clamp(uv+gd*(2.0+jit),c0,c1)).rgb,lw))*0.27
-  +smoothstep(0.40,0.72,dot(textureSample(scene_tex,scene_sampler,clamp(uv+gd*(3.0+jit),c0,c1)).rgb,lw))*0.23
-  +smoothstep(0.40,0.72,dot(textureSample(scene_tex,scene_sampler,clamp(uv+gd*(4.0+jit),c0,c1)).rgb,lw))*0.18;
- let gr=u.params[5].xyz*(pow(scos,5.0)*0.44+pow(scos,18.0)*0.42)*sh*u.params[4].w*u.params[4].z*0.24*(1.0-cw*0.58)*(0.25+0.75*sm);
+ let gd=(suv-uv)*0.045;let c0=vec2<f32>(0.01);let c1=vec2<f32>(0.99);
+ let sh=select(0.0,
+  step(mod_depth(clamp(uv+gd*(1.0+jit),c0,c1)),1e-5)*0.32
+  +step(mod_depth(clamp(uv+gd*(2.0+jit),c0,c1)),1e-5)*0.27
+  +step(mod_depth(clamp(uv+gd*(3.0+jit),c0,c1)),1e-5)*0.23
+  +step(mod_depth(clamp(uv+gd*(4.0+jit),c0,c1)),1e-5)*0.18,has_d);
+ let gr=u.params[5].xyz*(pow(scos,5.0)*0.40+pow(scos,18.0)*0.38)*sh*u.params[4].w*svis*0.22*(1.0-cw*0.58)*mix(0.14*far_t,1.0,sm);
  let ep=vec2<f32>(uv.x*42.0-u.time*0.95,uv.y*24.0-u.time*0.55);let ecell=floor(ep);
  let eh=fract(sin(ecell.x*127.0+ecell.y*311.0)*43758.5453);
  let emb=smoothstep(0.955,0.998,eh)*smoothstep(0.28,0.04,length(fract(ep)-vec2<f32>(0.5)))*is_ash;
  let comp=mix(sky0,cld.rgb,cw)
-  +u.params[5].xyz*(pow(scos,110.0)*0.65+pow(scos,16.0)*0.12)*u.params[4].z*(1.0-is_aur)*sm*(1.0-cld.a*0.72)
+  +u.params[5].xyz*(pow(scos,110.0)*0.65+pow(scos,16.0)*0.12)*svis*(1.0-is_aur)*sm*(1.0-cld.a*0.72)
   +eval_aurora(ray,u)*sm*is_aur*(1.0-cw*0.65)
   +gr
-  +vec3<f32>(0.52,0.66,0.84)*pow(vnoise(vec2<f32>(uv.x*170.0+uv.y*32.0,uv.y*14.0-u.time*12.0)),8.0)*is_sup*0.18
-  +vec3<f32>(0.08,0.34,0.14)*(0.05+u.params[7].z*0.18)*is_rad*(0.28+0.72*sm)
+  +vec3<f32>(0.52,0.66,0.84)*pow(vnoise(vec2<f32>(uv.x*170.0+uv.y*32.0,uv.y*14.0-u.time*12.0)),8.0)*is_sup*0.18*far_t
+  +vec3<f32>(0.08,0.34,0.14)*(0.05+u.params[7].z*0.18)*is_rad*mix(0.18*far_t,1.0,sm)
   +vec3<f32>(1.35,0.48,0.10)*emb*1.15
-  +vec3<f32>(0.012,0.06,0.055)*is_aur*(1.0-sm*0.5);
- let hab=mix(comp,mix(vec3<f32>(0.68,0.38,0.16),vec3<f32>(0.96,0.62,0.28),pow(scos,3.0)),smoothstep(0.85,0.12,uv.y)*(0.14+0.16*vnoise(vec2<f32>(uv.x*4.5-u.time*0.42,uv.y*3.0+sin(uv.x*3.0)*0.25)))*is_hab*(0.38+0.62*sm));
+  +vec3<f32>(0.012,0.06,0.055)*is_aur*far_t*(1.0-sm*0.5);
+ let hab=mix(comp,mix(vec3<f32>(0.68,0.38,0.16),vec3<f32>(0.96,0.62,0.28),pow(scos,3.0)),smoothstep(0.85,0.12,uv.y)*(0.12+0.14*vnoise(vec2<f32>(uv.x*4.5-u.time*0.42,uv.y*3.0+sin(uv.x*3.0)*0.25)))*is_hab*mix(0.32*far_t,1.0,sm));
  let de=uv-vec2<f32>(0.5);let vig=hab*(1.0-0.11*clamp(dot(de,de)*2.0,0.0,1.0));
  return vec4<f32>(clamp(vig,vec3<f32>(0.0),vec3<f32>(1.0)),scene.a);
 }
@@ -629,76 +615,36 @@ local function read_config()
     end
 end
 
+local can_query_script_pose = true
+
 local function refresh_player_angles()
+    if not can_query_script_pose then
+        return
+    end
     local ok_yaw, yaw = pcall(script.call, "GetAngle", PLAYER_REF, { "Z" })
+    if not ok_yaw then
+        can_query_script_pose = false
+        return
+    end
     local ok_pit, pit = pcall(script.call, "GetAngle", PLAYER_REF, { "X" })
-    if ok_yaw and type(yaw) == "number" then cached_yaw = yaw end
+    if type(yaw) == "number" then cached_yaw = yaw end
     if ok_pit and type(pit) == "number" then cached_pit = pit end
 end
 
 local function refresh_player_pos()
+    if not can_query_script_pose then
+        return
+    end
     local ok_x, px = pcall(script.call, "GetPos", PLAYER_REF, { "X" })
+    if not ok_x then
+        can_query_script_pose = false
+        return
+    end
     local ok_y, py = pcall(script.call, "GetPos", PLAYER_REF, { "Y" })
     local ok_z, pz = pcall(script.call, "GetPos", PLAYER_REF, { "Z" })
-    if ok_x and type(px) == "number" then cached_px = px end
+    if type(px) == "number" then cached_px = px end
     if ok_y and type(py) == "number" then cached_py = py end
     if ok_z and type(pz) == "number" then cached_pz = pz end
-end
-
-local function compute_camera_basis(yaw_deg: number, pit_deg: number, p_sign: number): (
-    number, number, number,
-    number, number, number,
-    number, number, number
-)
-    local yr = math.rad(yaw_deg)
-    local pr = math.rad(pit_deg * p_sign)
-    local cp = math.cos(pr)
-    local sp = math.sin(pr)
-    local sy = math.sin(yr)
-    local cy = math.cos(yr)
-    local fx, fy, fz = sy * cp, cy * cp, sp
-    local rx, ry, rz = cy, -sy, 0.0
-    local ux, uy, uz = -sy * sp, -cy * sp, cp
-    return fx, fy, fz, rx, ry, rz, ux, uy, uz
-end
-
-local function calibrate_camera_projection()
-    refresh_player_pos()
-    refresh_player_angles()
-    local eye_z = cached_pz + 115.0
-    local d = 40000.0
-    local fx1, fy1, fz1, _, _, _, ux1, uy1, uz1 = compute_camera_basis(cached_yaw, cached_pit, 1.0)
-    local fx2, fy2, fz2, _, _, _, ux2, uy2, uz2 = compute_camera_basis(cached_yaw, cached_pit, -1.0)
-    local s1 = hud_overlay.world_to_screen({ x = cached_px + fx1 * d, y = cached_py + fy1 * d, z = eye_z + fz1 * d })
-    local s2 = hud_overlay.world_to_screen({ x = cached_px + fx2 * d, y = cached_py + fy2 * d, z = eye_z + fz2 * d })
-    if s1 ~= nil and s2 ~= nil then
-        local e1 = (s1.x - 0.5) * (s1.x - 0.5) + (s1.y - 0.5) * (s1.y - 0.5)
-        local e2 = (s2.x - 0.5) * (s2.x - 0.5) + (s2.y - 0.5) * (s2.y - 0.5)
-        local cfx, cfy, cfz, cux, cuy, cuz
-        if e2 < e1 then
-            pitch_sign = -1.0
-            cfx, cfy, cfz, cux, cuy, cuz = fx2, fy2, fz2, ux2, uy2, uz2
-        else
-            pitch_sign = 1.0
-            cfx, cfy, cfz, cux, cuy, cuz = fx1, fy1, fz1, ux1, uy1, uz1
-        end
-        local ang = math.rad(12.0)
-        local tx = cfx * math.cos(ang) + cux * math.sin(ang)
-        local ty = cfy * math.cos(ang) + cuy * math.sin(ang)
-        local tz = cfz * math.cos(ang) + cuz * math.sin(ang)
-        local su = hud_overlay.world_to_screen({ x = cached_px + tx * d, y = cached_py + ty * d, z = eye_z + tz * d })
-        if su ~= nil and su.on_screen and su.y < 0.48 then
-            local ndc_y = (0.5 - su.y) * 2.0
-            if ndc_y > 0.05 then
-                tan_half_fov = math.clamp(math.tan(ang) / ndc_y, 0.30, 1.25)
-                calibrated_cam = true
-                log.info(string.format(
-                    "mojave-atmospherics: calibrated camera (yaw=%.1f pit=%.1f sign=%.0f tan_half_fov=%.4f)",
-                    cached_yaw, cached_pit, pitch_sign, tan_half_fov
-                ))
-            end
-        end
-    end
 end
 
 -- ============================================================================
@@ -1070,38 +1016,16 @@ local function apply_preset_layers(preset: WeatherPreset, phase: number, refresh
     end
 end
 
-local function push_shader_uniforms(preset: WeatherPreset, update_sun_proj: boolean)
+local function push_shader_uniforms(preset: WeatherPreset)
     if shader_handle == nil then
         return
     end
-    local fx, fy, fz, rx, ry, rz, ux, uy, uz = compute_camera_basis(cached_yaw, cached_pit, pitch_sign)
     local sx, sy, sz = vec3_norm(preset.sun_dir.x, preset.sun_dir.y, preset.sun_dir.z)
-
-    if update_sun_proj then
-        local sun_dot = fx * sx + fy * sy + fz * sz
-        if sun_dot > 0.05 then
-            local sp = hud_overlay.world_to_screen({
-                x = cached_px + sx * 45000.0,
-                y = cached_py + sy * 45000.0,
-                z = cached_pz + 115.0 + sz * 45000.0,
-            })
-            if sp ~= nil then
-                cached_sun_uv_x = sp.x
-                cached_sun_uv_y = sp.y
-                cached_sun_vis = math.clamp((sun_dot - 0.05) / 0.45, 0.0, 1.0)
-            end
-        else
-            cached_sun_vis = 0.0
-        end
-    end
-
     local flash_strength = if flash_ticks_left > 0 then math.clamp((flash_ticks_left / flash_max_ticks) * 1.15, 0.0, 1.15) else 0.0
 
-    shader_params[1] = fx; shader_params[2] = fy; shader_params[3] = fz; shader_params[4] = tan_half_fov
-    shader_params[5] = rx; shader_params[6] = ry; shader_params[7] = rz; shader_params[8] = 1.777778
-    shader_params[9] = ux; shader_params[10] = uy; shader_params[11] = uz; shader_params[12] = preset.mode_index
+    shader_params[12] = preset.mode_index
     shader_params[13] = sx; shader_params[14] = sy; shader_params[15] = sz; shader_params[16] = preset.cloud_coverage
-    shader_params[17] = cached_sun_uv_x; shader_params[18] = cached_sun_uv_y; shader_params[19] = cached_sun_vis; shader_params[20] = preset.godray_strength * cfg_godray_intensity
+    shader_params[20] = preset.godray_strength * cfg_godray_intensity
     shader_params[21] = preset.cloud_lit.r; shader_params[22] = preset.cloud_lit.g; shader_params[23] = preset.cloud_lit.b; shader_params[24] = preset.cloud_density_mult
     shader_params[25] = preset.cloud_dark.r; shader_params[26] = preset.cloud_dark.g; shader_params[27] = preset.cloud_dark.b; shader_params[28] = preset.cloud_wind_speed
     shader_params[29] = flash_az_rad; shader_params[30] = flash_el_rad; shader_params[31] = flash_strength; shader_params[32] = cfg_cloud_detail
@@ -1117,7 +1041,7 @@ local function switch_to_preset(new_idx: number, announce: boolean)
     lightning_cooldown = if cfg_lightning_showcase then 20 else 65
     weather_applied_idx = active_idx
     apply_preset_layers(preset, tick_count, true)
-    push_shader_uniforms(preset, true)
+    push_shader_uniforms(preset)
     if announce then
         ui.show_message(string.format("Mojave Atmospherics [%d/6]: %s", active_idx, preset.title))
     end
@@ -1180,11 +1104,6 @@ function on_event(kind: EventKind, _data: any)
             weather_applied_idx = 0
         end
 
-        if not calibrated_cam and tick_count == 3 then
-            calibrate_camera_projection()
-            return
-        end
-
         if input.just_pressed("mojave_atmo.cycle") then
             switch_to_preset(active_idx + 1, true)
             return
@@ -1235,7 +1154,7 @@ function on_event(kind: EventKind, _data: any)
             end
         end
 
-        push_shader_uniforms(preset, (tick_count % 4 == 0))
+        push_shader_uniforms(preset)
     end
 end
 
