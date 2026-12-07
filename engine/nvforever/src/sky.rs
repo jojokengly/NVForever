@@ -2649,11 +2649,11 @@ pub fn prepare_sun_slice_hulls(
 pub fn sun_casters_over_slice(
     mut suns: Query<(Entity, &mut bevy::camera::visibility::CascadesVisibleEntities, &bevy::light::Cascades, &CascadeShadowConfig, &GlobalTransform), With<Sun>>,
     views: Query<(&GlobalTransform, &Projection)>,
-    casters: Query<(&bevy::camera::primitives::Aabb, &GlobalTransform)>,
+    casters: Query<(&bevy::camera::primitives::Aabb, &GlobalTransform, Has<crate::grass::GrassChunk>)>,
     share: Option<Res<crate::shadow_rate::MirrorShadowShare>>,
     hold: Option<Res<bevy::pbr::HoldDirectionalShadowMaps>>,
     slice_hulls: Option<Res<bevy::light::NvfDirLightSliceHulls>>,
-    mut projected_cache: Local<bevy::ecs::entity::EntityHashMap<Option<(Vec2, Vec2)>>>,
+    mut projected_cache: Local<bevy::ecs::entity::EntityHashMap<Option<(Vec2, Vec2, bool)>>>,
 ) {
     let shared_mirror = share.as_ref().and_then(|s| s.0).map(|(_, mirror)| mirror);
     let held_mask = hold.as_ref().map_or(0, |h| h.0);
@@ -2713,6 +2713,9 @@ pub fn sun_casters_over_slice(
                 }
                 // Already slice-culled inline during `check_dir_light_mesh_visibility` [design].
                 if pre_culled.and_then(|p| p.get(cascade_idx)).is_some_and(Option::is_some) {
+                    if cascade_idx > 0 {
+                        list.entities.retain(|e| !casters.get(*e).is_ok_and(|(_, _, is_grass)| is_grass));
+                    }
                     continue;
                 }
                 let outline = hull(projection.get_frustum_corners(-near, -far).map(|p| {
@@ -2724,14 +2727,25 @@ pub fn sun_casters_over_slice(
                 if use_cache {
                     list.entities.retain(|e| {
                         let projected = *projected_cache.entry(*e).or_insert_with(|| {
-                            casters.get(*e).ok().map(|(aabb, at)| project_caster_bounds(aabb, at, lx, ly))
+                            casters.get(*e).ok().map(|(aabb, at, is_grass)| {
+                                let (centre, base_reach) = project_caster_bounds(aabb, at, lx, ly);
+                                (centre, base_reach, is_grass)
+                            })
                         });
-                        let Some((centre, base_reach)) = projected else { return true };
+                        let Some((centre, base_reach, is_grass)) = projected else { return true };
+                        // Grass casts shadows only into near-field Cascade 0 (bounded shadow cost,
+                        // crisp foreground tuft grounding under Physical lighting).
+                        if is_grass && cascade_idx > 0 {
+                            return false;
+                        }
                         overlaps_edges(&edges, centre, base_reach + Vec2::splat(margin))
                     });
                 } else {
                     list.entities.retain(|e| {
-                        let Ok((aabb, at)) = casters.get(*e) else { return true };
+                        let Ok((aabb, at, is_grass)) = casters.get(*e) else { return true };
+                        if is_grass && cascade_idx > 0 {
+                            return false;
+                        }
                         let (centre, base_reach) = project_caster_bounds(aabb, at, lx, ly);
                         overlaps_edges(&edges, centre, base_reach + Vec2::splat(margin))
                     });
