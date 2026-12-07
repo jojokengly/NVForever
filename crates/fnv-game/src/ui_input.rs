@@ -63,6 +63,23 @@ pub fn step(g: &mut Game, menus: &[TileId], input: &Input, measure: &Measure<'_>
     report
 }
 
+/// Move tile `mouseover` focus onto `tile` (when keyboard/script list navigation selects a
+/// row) and fire `mouseoverchange` (+ `SetOnKBCTrlUIDeltaHandler` when `by_key` is true) so
+/// scripts calling `GetActiveUIComponentID` see the active row tile identically to mouse hover.
+pub fn focus_tile(g: &mut Game, tile: TileId, by_key: bool) -> bool {
+    if !g.ui_pointer.focus_tile(&mut g.ui_tree, tile, by_key) {
+        return false;
+    }
+    if g.ui_tree.is_live(tile) {
+        let id = menu_id(&g.ui_tree, tile);
+        g.jip_event("mouseoverchange", None, vec![XVal::Num(id)]);
+        if by_key {
+            g.jg8_keyboard_selection(id);
+        }
+    }
+    true
+}
+
 /// A frame with no menu taking tile input. A highlight left from the last menu that took
 /// it goes (mouseover back to 0, its event fired), and the clicks left over (`clicked`
 /// pulses, the scripts' ClickMenuButton and ClickMenuTile) end and fire their events, so a

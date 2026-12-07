@@ -289,7 +289,7 @@ pub(super) fn text_scale(ui: &Ui, id: TileId, measure: &Measure<'_>) -> f64 {
 fn kind(tile: &Tile) -> Kind {
     match tile.kind.as_str() {
         "image" => Kind::Image(Image {
-            filename: tile.get("filename").map(Value::text).unwrap_or_default(),
+            filename: tile.get("filename").map(Value::text).map(|s| s.trim_matches('"').to_string()).unwrap_or_default(),
             zoom: number(tile, "zoom", 100.0),
             tile: optional(tile, "tile"),
             cropx: optional(tile, "cropx"),
@@ -310,7 +310,7 @@ fn kind(tile: &Tile) -> Kind {
         }),
         "hotrect" => Kind::Hotrect,
         "nif" => Kind::Nif(Nif {
-            filename: tile.get("filename").map(Value::text).unwrap_or_default(),
+            filename: tile.get("filename").map(Value::text).map(|s| s.trim_matches('"').to_string()).unwrap_or_default(),
             animation: tile.get("animation").map(|v| v.text().trim().to_string()).filter(|a| !a.is_empty()),
         }),
         "radial" => Kind::Radial,

@@ -567,6 +567,23 @@ impl Pointer {
         self.over.filter(|&t| ui.is_live(t))
     }
 
+    /// Move `mouseover` focus directly onto `tile` (e.g. when keyboard/script list navigation
+    /// changes the selected row outside `<xdown>`/`<xup>`). Returns `true` if the active tile
+    /// changed.
+    pub fn focus_tile(&mut self, ui: &mut Ui, tile: TileId, keyed: bool) -> bool {
+        if !ui.is_live(tile) || self.over == Some(tile) {
+            return false;
+        }
+        if let Some(old) = self.over.filter(|&t| ui.is_live(t)) {
+            ui.set_trait(old, "mouseover", Value::Num(0.0));
+        }
+        ui.set_trait(tile, "mouseover", Value::Num(1.0));
+        self.over = Some(tile);
+        self.keyed = keyed;
+        ui.update();
+        true
+    }
+
     /// Whether a step has work left over from the last: `clicked` pulses to end or the
     /// scripts' clicks to report. The engine steps for these even with no menu taking
     /// input, so a script's click lasts one frame and fires its event once [design: the
