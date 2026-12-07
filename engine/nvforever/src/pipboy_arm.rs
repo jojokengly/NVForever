@@ -562,11 +562,13 @@ fn claim_screen(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn show_screen(
+    mut commands: Commands,
     mut pip: ResMut<PipBoy>,
     screen: Option<Res<PipBoyScreen>>,
     body: Res<PlayerBody>,
     mut field: ResMut<StealthField>,
     mut parts: Query<(Entity, &PipBoyPart, &mut MeshMaterial3d<NifMaterial>)>,
+    parents: Query<(Option<&ChildOf>, Option<&Name>)>,
     mut visibility: Query<(&mut Visibility, Option<&mut BipedShape>, Has<nvf_assets::NifHidden>)>,
     mask: Option<Res<FrameBipedMask>>,
     mut materials: ResMut<Assets<NifMaterial>>,
@@ -606,6 +608,12 @@ pub(crate) fn show_screen(
         }
     }
     // The glows and the lit copy of the screen (hidden while the menus are on it).
+    let glow_parent_name = |page: Page| match page {
+        Page::Stats => "statsglow",
+        Page::Items => "itemsglow",
+        Page::Data => "dataglow",
+    };
+    let on_arm = pip.on_arm();
     let mut lit: [bool; 3] = default();
     for (e, p, _) in &parts {
         let shown = match *p {
@@ -613,9 +621,38 @@ pub(crate) fn show_screen(
             PipBoyPart::ScreenLit => !screen.on_model,
             _ => continue,
         };
+        // Mods such as Pip-Boy Screen Always On call `SetNifBlockFlag "ItemsGlow"/"DataGlow" 0 1`
+        // while the Pip-Boy is down, leaving `NifHidden` + `Visibility::Hidden` on the parent
+        // `NiNode`. In the original game, opening the Pip-Boy and switching pages toggles those
+        // glow nodes directly; clear any stale hidden flag on the lit page's glow ancestor while
+        // the Pip-Boy is raised so ITEMS and DATA bezel lamps light up cleanly.
+        if let (PipBoyPart::Glow(page), true, true) = (*p, shown, on_arm) {
+            let want_name = glow_parent_name(page);
+            let mut cur = e;
+            while let Ok((parent, _)) = parents.get(cur) {
+                let Some(parent) = parent else { break };
+                let anc = parent.parent();
+                if let Ok((_, Some(name))) = parents.get(anc) {
+                    if name.as_str().eq_ignore_ascii_case(want_name) {
+                        if let Ok((mut av, _, anc_hidden)) = visibility.get_mut(anc) {
+                            if anc_hidden {
+                                commands.entity(anc).remove::<nvf_assets::NifHidden>();
+                            }
+                            av.set_if_neq(Visibility::Inherited);
+                        }
+                        break;
+                    }
+                }
+                cur = anc;
+            }
+        }
         let want = if shown { Visibility::Inherited } else { Visibility::Hidden };
         if let Ok((mut v, shape, nif_hidden)) = visibility.get_mut(e) {
-            let want = if shape.is_some() && nif_hidden { Visibility::Hidden } else { want };
+            let keep_nif_hidden = nif_hidden && !(matches!(*p, PipBoyPart::Glow(_)) && shown && on_arm);
+            if nif_hidden && !keep_nif_hidden {
+                commands.entity(e).remove::<nvf_assets::NifHidden>();
+            }
+            let want = if shape.is_some() && keep_nif_hidden { Visibility::Hidden } else { want };
             if !shape.is_some_and(|mut shape| shape.remember_visibility(want)) {
                 v.set_if_neq(want);
             }
@@ -1690,5 +1727,47 @@ pub(crate) mod tests {
         assert!(!stale.complete_for(Some(new), since));
         let fresh = crate::pipboy_ready::Status { warming_draw: Some((new, since)), ..stale };
         assert!(fresh.complete_for(Some(new), since));
+    }
+
+    #[test]
+    fn glow_parent_nif_hidden_clears_when_pipboy_raises_and_switches_pages() {
+        let mut app = App::new();
+        app.init_resource::<PipBoy>()
+            .init_resource::<PlayerBody>()
+            .init_resource::<StealthField>()
+            .init_resource::<Assets<NifMaterial>>()
+            .insert_resource(PipBoyScreen { image: Handle::default(), camera: Entity::PLACEHOLDER, on_model: true, pointer: None, scale: 1.0 })
+            .add_systems(Update, show_screen);
+
+        let world = app.world_mut();
+        let stats_node = world.spawn((Name::new("StatsGlow"), Visibility::Inherited)).id();
+        let items_node = world.spawn((Name::new("ItemsGlow"), nvf_assets::NifHidden, Visibility::Hidden)).id();
+        let data_node = world.spawn((Name::new("DataGlow"), nvf_assets::NifHidden, Visibility::Hidden)).id();
+        let stats_mesh = world.spawn((PipBoyPart::Glow(Page::Stats), MeshMaterial3d::<NifMaterial>::default(), Visibility::Inherited, ChildOf(stats_node))).id();
+        let items_mesh = world.spawn((PipBoyPart::Glow(Page::Items), MeshMaterial3d::<NifMaterial>::default(), Visibility::Inherited, ChildOf(items_node))).id();
+        let data_mesh = world.spawn((PipBoyPart::Glow(Page::Data), MeshMaterial3d::<NifMaterial>::default(), Visibility::Inherited, ChildOf(data_node))).id();
+
+        // While down, PBSAO's parent NifHidden on ItemsGlow/DataGlow stays intact.
+        app.update();
+        assert!(app.world().get::<nvf_assets::NifHidden>(items_node).is_some());
+        assert_eq!(*app.world().get::<Visibility>(items_node).unwrap(), Visibility::Hidden);
+
+        // Raised on ITEMS: ItemsGlow parent clears NifHidden and unhides; STATS/DATA meshes hide.
+        app.world_mut().resource_mut::<PipBoy>().phase = Phase::Up;
+        app.world_mut().resource_mut::<PipBoy>().page = Page::Items;
+        app.update();
+        assert!(app.world().get::<nvf_assets::NifHidden>(items_node).is_none());
+        assert_eq!(*app.world().get::<Visibility>(items_node).unwrap(), Visibility::Inherited);
+        assert_eq!(*app.world().get::<Visibility>(items_mesh).unwrap(), Visibility::Inherited);
+        assert_eq!(*app.world().get::<Visibility>(stats_mesh).unwrap(), Visibility::Hidden);
+        assert_eq!(*app.world().get::<Visibility>(data_mesh).unwrap(), Visibility::Hidden);
+
+        // Switch to DATA: DataGlow parent clears NifHidden and unhides; ITEMS mesh hides.
+        app.world_mut().resource_mut::<PipBoy>().page = Page::Data;
+        app.update();
+        assert!(app.world().get::<nvf_assets::NifHidden>(data_node).is_none());
+        assert_eq!(*app.world().get::<Visibility>(data_node).unwrap(), Visibility::Inherited);
+        assert_eq!(*app.world().get::<Visibility>(data_mesh).unwrap(), Visibility::Inherited);
+        assert_eq!(*app.world().get::<Visibility>(items_mesh).unwrap(), Visibility::Hidden);
     }
 }
