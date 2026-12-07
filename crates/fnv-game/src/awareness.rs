@@ -719,9 +719,6 @@ pub struct Awarenesses {
     /// Scripted hostility, including orders whose target is temporarily out of sight
     /// or unable to fight.
     pub forced: std::collections::BTreeSet<(FormId, FormId)>,
-    /// Actors that hit the player during their current scripted order against the player.
-    /// Kept in the session, for companion defense.
-    pub(crate) hit_player_under_order: BTreeSet<FormId>,
     /// Combat groups' state: strengths, posts, flights, searches (`crate::combat_group`).
     pub tactics: crate::combat_group::Tactics,
     /// `(actor, target) -> Game::time` until which an unreachable `Cause::Noticed` alarm
@@ -915,7 +912,7 @@ impl Game<'_> {
         self.keep_kin_facts(actor);
         self.keep_kin_facts(other);
         let aggression = |r: FormId| (r == actor).then_some(of_actor).or((r == other).then_some(of_other));
-        self.hostility(actor, other, &aggression, false).is_some_and(Hostile::is)
+        self.hostility(actor, other, &aggression).is_some_and(Hostile::is)
     }
 
     /// Why `actor` would attack `other` now, for the log ([`Hostile`]); `None` when it
@@ -926,7 +923,7 @@ impl Game<'_> {
         }
         let (of_actor, of_other) = (self.aggression_kept(actor), self.aggression_kept(other));
         let aggression = |r: FormId| (r == actor).then_some(of_actor).or((r == other).then_some(of_other));
-        self.hostility(actor, other, &aggression, false).filter(|h| h.is())
+        self.hostility(actor, other, &aggression).filter(|h| h.is())
     }
 
     /// [`Game::hostility_reason`] in words, for the `hostility:` log line: the rule, and for a
@@ -1045,7 +1042,7 @@ impl Game<'_> {
     /// The rule of [`Game::hostile_to`], read-only: `aggression` gives an actor's
     /// Aggression; `None` when it gives none for an actor the rule asks about. Another
     /// player's actor (co-op) is never hostile by this rule.
-    fn hostility(&self, actor: FormId, other: FormId, aggression: &dyn Fn(FormId) -> Option<i64>, ignore_player_order: bool) -> Option<Hostile> {
+    fn hostility(&self, actor: FormId, other: FormId, aggression: &dyn Fn(FormId) -> Option<i64>) -> Option<Hostile> {
         if actor == other || actor == FormId::PLAYER_REF || self.is_coop_actor(actor) || !self.world.is_enabled(actor).unwrap_or(false) {
             return Some(Hostile::No);
         }
@@ -1060,7 +1057,7 @@ impl Game<'_> {
         if out(self, actor) || restrained(actor) || (out(self, other) && !player_down) || self.is_dead(other) {
             return Some(Hostile::No);
         }
-        if !(ignore_player_order && other == FormId::PLAYER_REF) && self.awareness.forced.contains(&(actor, other)) {
+        if self.awareness.forced.contains(&(actor, other)) {
             return Some(Hostile::Forced);
         }
         if restrained(other) {
@@ -1072,7 +1069,7 @@ impl Game<'_> {
         // Another player of a co-op game is attacked whenever the player would be
         // (`crate::coop`) [design].
         if self.is_coop_actor(other) {
-            return self.hostility(actor, FormId::PLAYER_REF, aggression, ignore_player_order);
+            return self.hostility(actor, FormId::PLAYER_REF, aggression);
         }
         // The player's teammates "act and react as if in the player faction for the
         // purposes of combat. Other actors will treat the actor as if he were in the
@@ -1086,27 +1083,17 @@ impl Game<'_> {
             return Some(Hostile::No);
         }
         if other_mate {
-            if self.unprovoked_player_order(actor, aggression)? {
-                return Some(Hostile::No);
-            }
-            return Some(Hostile::of(self.hostility(actor, FormId::PLAYER_REF, aggression, false)?.is(), Hostile::AsAgainstThePlayer));
+            return Some(Hostile::of(self.hostility(actor, FormId::PLAYER_REF, aggression)?.is(), Hostile::AsAgainstThePlayer));
         }
         // A companion set passive on the wheel (`FollowerSwitchAggressive` 0) leaves alone
         // whoever does not fight the player's side, its own enmities too; a grudge (a hit)
         // counted above [hypothesis: the wheel's Passive "follows your lead",
         // docs/spec-notes/companion-wheel.md §4].
-        if mate {
-            let defends_player = self.hit_player_under_order(other)
-                || !self.unprovoked_player_order(other, aggression)?;
-            if self.is_passive_teammate(actor) {
-                return Some(Hostile::of(
-                    self.fights_player_side(other, defends_player),
-                    Hostile::FightsThePlayersSide,
-                ));
-            }
-            if defends_player && self.hostility(other, FormId::PLAYER_REF, aggression, false)?.is() {
-                return Some(Hostile::DefendsThePlayer);
-            }
+        if mate && self.is_passive_teammate(actor) {
+            return Some(Hostile::of(self.fights_the_players_side(other), Hostile::FightsThePlayersSide));
+        }
+        if mate && self.hostility(other, FormId::PLAYER_REF, aggression)?.is() {
+            return Some(Hostile::DefendsThePlayer);
         }
         if other == FormId::PLAYER_REF {
             if self.extra.get(&actor).is_some_and(|e| e.teammate) {
@@ -1472,7 +1459,6 @@ impl Game<'_> {
             self.present(actor) && !self.is_dead(actor) && !self.is_fixture(actor) && !self.combat_disabled(actor)
                 && (target == FormId::PLAYER_REF || self.present(target)) && !self.is_dead(target)
         });
-        self.awareness.hit_player_under_order.retain(|&actor| forced.contains(&(actor, FormId::PLAYER_REF)));
         self.awareness.forced = forced;
         self.awareness.unreachable_noticed.retain(|_, until| *until > now);
         self.share_sightings();
@@ -1710,7 +1696,7 @@ impl Game<'_> {
         if let Some(&h) = kept.get(&crate::detection::hostility_key(actor, other)) {
             return Some(h);
         }
-        self.hostility(actor, other, &|r| round.aggression.get(&r).copied(), false).map(Hostile::is)
+        self.hostility(actor, other, &|r| round.aggression.get(&r).copied()).map(Hostile::is)
     }
 
     /// Keep answers of [`Game::round_hostility`] for the rest of the round's hostility.
@@ -1851,9 +1837,7 @@ impl Game<'_> {
         if let Some(detection) = ambush {
             a.observe(target, &detection, at, now, &t);
         } else {
-            if self.awareness.forced.insert((actor, target)) && target == FormId::PLAYER_REF {
-                self.awareness.hit_player_under_order.remove(&actor);
-            }
+            self.awareness.forced.insert((actor, target));
             a.targets.insert(target, Target { band: Band::Detected, value: STARTED_VALUE, at, detected: Some(now), hidden_since: None });
             a.scripted.insert(target);
         }
@@ -1875,42 +1859,17 @@ impl Game<'_> {
     /// him run out and whose OnHit player alone sets the Van Graffs against the player,
     /// FalloutNV.esm SCPT 0x0012424C, #2520; observer-checks.md question 180].
     pub fn unprovoked_scripted_fight(&mut self, actor: FormId, foe: FormId) -> bool {
-        let player = FormId::PLAYER_REF;
-        if foe != player
-            && (!self.is_teammate(foe) || self.awareness.forced.contains(&(actor, foe)) || self.provoked_by(actor, foe))
-        {
+        // A dead actor's fight is over; it calls no allies either way.
+        if foe != FormId::PLAYER_REF || self.is_dead(actor) || !self.awareness.forced.contains(&(actor, foe)) || self.provocations.holds(actor, foe) {
             return false;
         }
-        if !self.player_order_needs_check(actor) {
+        if self.awareness.get(actor).is_some_and(|a| a.alarms.iter().any(|x| x.cause == Cause::Hurt && x.owner == foe)) {
             return false;
         }
-        let aggression = self.aggression_kept(actor);
-        self.keep_kin_facts(actor);
-        self.unprovoked_player_order(actor, &|id| (id == actor).then_some(aggression)).unwrap_or(false)
-    }
-
-    fn provoked_by(&self, actor: FormId, foe: FormId) -> bool {
-        self.provocations.holds(actor, foe)
-            || self.awareness.get(actor).is_some_and(|a| a.alarms.iter().any(|x| x.cause == Cause::Hurt && x.owner == foe))
-    }
-
-    pub(crate) fn hit_player_under_order(&self, actor: FormId) -> bool {
-        self.awareness.hit_player_under_order.contains(&actor)
-            && self.awareness.forced.contains(&(actor, FormId::PLAYER_REF))
-    }
-
-    fn player_order_needs_check(&self, actor: FormId) -> bool {
-        let player = FormId::PLAYER_REF;
-        self.awareness.forced.contains(&(actor, player)) && !self.is_dead(actor) && !self.provoked_by(actor, player)
-    }
-
-    /// Check the ordinary player relation without changing the forced pair. Both
-    /// the individual and parallel-round hostility readers use this rule.
-    fn unprovoked_player_order(&self, actor: FormId, aggression: &dyn Fn(FormId) -> Option<i64>) -> Option<bool> {
-        if !self.player_order_needs_check(actor) {
-            return Some(false);
-        }
-        self.hostility(actor, FormId::PLAYER_REF, aggression, true).map(|hostility| !hostility.is())
+        self.awareness.forced.remove(&(actor, foe));
+        let own = self.hostile_to_now(actor, foe);
+        self.awareness.forced.insert((actor, foe));
+        !own
     }
 
     /// `actor.StopCombat`: the actor leaves its combat state [documented: catalogue
@@ -1918,7 +1877,6 @@ impl Game<'_> {
     /// StartCombat forced on it is undone. It may start again on what it perceives next.
     pub fn stop_combat(&mut self, actor: FormId) {
         self.awareness.forced.retain(|(a, _)| *a != actor);
-        self.awareness.hit_player_under_order.remove(&actor);
         self.awareness.unreachable_noticed.retain(|&(a, _), _| a != actor);
         self.provocations.calm(actor);
         self.awareness.tactics.calm(actor);

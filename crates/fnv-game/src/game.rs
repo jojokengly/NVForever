@@ -365,6 +365,12 @@ pub struct RefExtra {
     /// ([`Game::package_held`], issue #3041). Cleared when a new package is chosen.
     #[serde(skip_serializing_if = "std::ops::Not::not", default)]
     pub package_relocated: bool,
+    /// The actor reached the location of a current package whose type has no done state
+    /// (Guard, Sandbox, Sleep, ...): Must Reach Location no longer holds it, Must
+    /// Complete still does ([`Game::package_held`], issue #6045). Cleared when a package
+    /// is chosen.
+    #[serde(skip_serializing_if = "std::ops::Not::not", default)]
+    pub package_reached: bool,
     /// Once Per Day packages: GameDaysPassed when the actor last chose each.
     #[serde(skip_serializing_if = "BTreeMap::is_empty", default)]
     pub package_chosen_at: BTreeMap<FormId, f32>,
@@ -5884,7 +5890,7 @@ impl<'a> Game<'a> {
         let base_field_overrides: Vec<((FormId, String), fnv_script::vm::XVal)> = self
             .field_overrides
             .iter()
-            .filter(|((form, _), _)| self.data.sigs.contains_key(form))
+            .filter(|((form, _), _)| self.data.sigs.get(form).is_some_and(|sig| sig != b"CSTY"))
             .map(|((form, key), val)| ((*form, key.clone()), val.clone()))
             .collect();
         let jippp_nodes: std::collections::HashMap<FormId, Vec<crate::nvse_jippp::RuntimeNode>> = std::mem::take(&mut self.jippp.nodes)

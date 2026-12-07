@@ -48,11 +48,16 @@ struct SkyLight {
 @group(constants::MATERIAL_BIND_GROUP) @binding(102) var sun_sampler: sampler;
 @group(constants::MATERIAL_BIND_GROUP) @binding(103) var glare_texture: texture_2d<f32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(104) var glare_sampler: sampler;
+@group(constants::MATERIAL_BIND_GROUP) @binding(105) var<storage, read> smooth_sun: vec4<f32>;
+
+fn live_sun_dir() -> vec3<f32> {
+    return normalize(select(sky.sun_dir.xyz, smooth_sun.xyz, smooth_sun.w > 0.5));
+}
 
 // A texture spread over the angular square of half-size atan(half_tan) around the sun
 // (as on a billboard facing the camera), added as colour × alpha.
 fn sun_texel(t: texture_2d<f32>, s: sampler, dir: vec3<f32>, half_tan: f32, disc: vec3<f32>) -> vec3<f32> {
-    let sd = normalize(sky.sun_dir.xyz);
+    let sd = live_sun_dir();
     let c = dot(dir, sd);
     if c <= 0.0 {
         return vec3(0.0);
@@ -302,7 +307,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let dir = normalize(in.world_position.xyz - view.world_position.xyz);
     let clearness = sky.sun_dir.w;
     if clearness > 0.0 {
-        let sd = normalize(sky.sun_dir.xyz);
+        let sd = live_sun_dir();
         let day_vis = smoothstep(-0.04, 0.25, sd.y);
         let phys_weight = smoothstep(0.10, 0.85, clearness);
         var out: FragmentOutput;
@@ -356,7 +361,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         // eye sees the glow round the disc. The clouds' own colour without the lightning flash
         // in `glow` (the flash lights the sky once, not again through the moon).
         if sky.night.w > 0.0 {
-            let to_moon = night_centre(in.instance_index) + sky.moon.xyz - view.world_position.xyz;
+            let moon_offset = select(sky.moon.xyz, -live_sun_dir() * length(sky.moon.xyz), smooth_sun.w > 0.5);
+            let to_moon = night_centre(in.instance_index) + moon_offset - view.world_position.xyz;
             let own = pbr_input.material.base_color.rgb * sky.params.x;
             add += night_moon(select(own, vec3(1.0), sky.params.w > 1.5), dir, to_moon);
         }

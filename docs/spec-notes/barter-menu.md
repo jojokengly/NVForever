@@ -275,6 +275,55 @@ menus from their files: §8.
   Blake has 23, the merchant reference 0x000E6822 has 21 and Genaro (Freeside) 18;
   the other eight have one to four each.
 
+### 5.2 Containers an Allow Sell faction owns, or a script moved (#6167)
+
+- A FACT record's Allow Sell flag (DATA bit 0x200) means "vendors of the faction may
+  sell items the faction owns" [documented: GECK Category:Factions;
+  docs/spec-notes/actor-behaviour.md §3].
+- Gun Runners' Arsenal (GunRunnersArsenal.esm) stocks its vendors only through containers
+  of its own [observed: `fnvtool esm` and `script decompile`, #6167]:
+  - 22 CONT records (`NVDLC05VendorContainerGunrunners` 0x01000981 and others), one
+    persistent reference each. Some are owned by the vendor NPC (`…MickAndRalphREF`
+    by `VFSMick`). Some are owned by a new faction with Allow Sell and no merchant
+    container (`…GunRunnersREF` by `NVDLC05VendortronFaction` 0x0100095E).
+  - Its setup quest adds the Vendortron to that faction and moves each container beside
+    its vendor (MoveTo, SetPos). No vanilla merchant container or vendor leveled list is
+    changed, and the Vendortron's XMRC stays the vanilla chest.
+  - So for its goods to be sold at all, the original's barter must read such containers.
+- Mick's chest [observed: fnvtool on the owner's GunRunnersArsenal.esm, 2026-12-06]:
+  - The CONT `NVDLC05VendorContainerMickAndRalph` has no script; it has a model, five
+    items and the Respawns flag.
+  - Its reference `NVDLC05VendorContainerMickAndRalphREF` 0x010009ED is persistent, owned
+    by `VFSMick` and placed in the holding cell `NVDLC05VendorChestsCell` 0x010009E5,
+    with all 15 of the add-on's vendor containers.
+  - The quest script `NVDLC05MQ00SCRIPT` moves them out. With Mick alive, his chest goes
+    to `SecretSalesMarkerREF` in his shop. With Mick dead, it is given to
+    `NVDLC05VendortronFaction` and moved to the Vendortron.
+  - Mick's own stock is his merchant container 0x00113216, a different container, which
+    the add-on does not change.
+- NVForever adds to the merchant's column the goods of each container reference now in
+  the merchant's cell, enabled and not deleted, apart from its stock, that is
+  (`menu::model::owned_stock`, `fnv_game::Game::allow_sell_factions`):
+  - owned by one of the merchant's factions with Allow Sell (`factions_of`, AddToFaction
+    included) [documented: the flag, above]; or
+  - owned by the merchant (its base or its reference) and in a cell other than the one
+    the plugin places it in, that is, moved there by a script [hypothesis: this is how
+    the original reaches Mick's chest, which no Allow Sell faction owns while he lives].
+    The cell now is the reference's saved state and the placed cell is the plugin's, so
+    this holds after a save and load.
+  - Rows of the same units are one row, with the stock's.
+  - Buying takes the stock's units first, then these containers', then owned loose items.
+  - What the player sells goes into the stock, and the caps are the stock's.
+- A container the merchant owns personally that is still where the plugin placed it is
+  not sold from: taking from it stays a theft [hypothesis: maintainer decision
+  2026-12-06 on #6193, until question 3 of observer check 6167-allow-sell-containers
+  answers]. Blake's five stand boxes at the Crimson Caravan Company (owned by him, XOWN
+  0x000F1863) are such containers [observed: smoke run of #6193 before the narrowing,
+  `barter: 0x000F1866 also sells from 5 owned container(s)`]; he no longer sells them.
+- [hypothesis] The reach is the merchant's cell, as for owned loose items (§5.1).
+  Whether a vanilla shop's other owned containers count, and whether one in another cell
+  does, is observer check `docs/handoff/observer-checks/6167-allow-sell-containers.md`.
+
 ## 6. Looking at one
 
 - `NVF_PLAY_TEST_BARTER=<merchant reference>[:discount]` opens the barter menu with that

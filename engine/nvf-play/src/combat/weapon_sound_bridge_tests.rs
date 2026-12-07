@@ -628,7 +628,7 @@ End)"#);
         sim.world.add_item(player, WEAP_PISTOL, 1).unwrap();
         sim.world.add_item(player, WEAP_RIFLE, 1).unwrap();
         sim.world.equip(player, WEAP_PISTOL).unwrap();
-        let slot = Some(crate::hotkeys::Slot { item: WEAP_RIFLE.0, mods: 0 });
+        let slot = Some(crate::hotkeys::Slot::new(WEAP_RIFLE.0, 0));
         assert_eq!(crate::hotkeys::use_live_slot(&mut sim, Some(&mut script), slot), crate::hotkeys::Used::Equipped);
         assert_eq!(crate::hotkeys::use_live_slot(&mut sim, Some(&mut script), slot), crate::hotkeys::Used::InHand);
 

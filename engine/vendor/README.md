@@ -180,6 +180,18 @@ contents for subsequent passes. wgpu 30.0.1 documents
 and the single-pass restrictions on
 [`TRANSIENT_ATTACHMENT`](https://docs.rs/wgpu/30.0.1/wgpu/struct.TextureUsages.html#associatedconstant.TRANSIENT_ATTACHMENT).
 
+Sectional colour grading (#6072), marked `NVForever patch (#6072)`: `src/tonemapping.wesl`
+`sectional_color_grading`, the band where shadows blend into midtones (the branch
+`level < midtone_range.x + LEVEL_MARGIN`). 0.20.1 gives what the midtones do not take there
+to the highlights (`levels.z = 1.0 - levels.y`); it belongs to the shadows (`levels.x`).
+With the three sections graded alike the picture is the same either way, so the default
+look is unchanged; a preset that grades the highlights differently put that grade on a band
+of dark tones, with a hard step at its lower edge. Upstream reported it as bevy#26460 and
+fixed it in bevy#26477 (merged 2026-11-10), which is not in 0.20.1: drop this patch when
+the vendored crate is upgraded to a release that has it. The test
+`sectional_color_grading_blends_shadows_into_midtones` (nvforever `tone_presets.rs`) guards
+the line.
+
 Source: crates.io `bevy_core_pipeline` 0.20.1, archive SHA-256
 `2463cf477b683bfe8567c43142295d00ed980f8e2a293c0a69e2f9e10e9c0aaf`.
 

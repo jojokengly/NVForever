@@ -493,8 +493,6 @@ fn the_reason_a_stranger_attacks_the_companion_names_the_player() {
     assert_eq!(g.would_attack(c, other), g.hostility_reason(c, other).is_some());
 }
 
-mod scripted_combat_tests;
-
 /// A guest's companion: hired by the host's script as a teammate, led by `GUEST`.
 const GUEST: u64 = 2;
 

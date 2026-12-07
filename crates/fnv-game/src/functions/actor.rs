@@ -263,8 +263,11 @@ pub(crate) fn sync_carry(g: &mut Game, actor: FormId, code: u16) {
 
 /// The temporary modifier of an actor value (active effects + non-serialized codemod effects).
 pub fn temporary(g: &Game, actor: FormId, code: u16) -> f64 {
-    g.extra.get(&actor).and_then(|e| e.av_temporary.get(&code)).copied().unwrap_or(0.0)
-        + g.codemod_av_temporary.get(&(actor, code)).copied().unwrap_or(0.0)
+    let mut v = g.extra.get(&actor).and_then(|e| e.av_temporary.get(&code)).copied().unwrap_or(0.0);
+    if let Some(&codemod_mod) = g.codemod_av_temporary.get(&(actor, code)) {
+        v += codemod_mod;
+    }
+    v
 }
 
 /// Change an effect's modifier and commit its bookkeeping before notifying scripts.
@@ -331,7 +334,8 @@ pub fn actor_value(g: &mut Game, actor: FormId, code: u16) -> Result<f64, String
     // A stored SPECIAL value includes the permanent modifier. Keep the original
     // subtraction and addition, including their rounding.
     let base = if stored_special.is_some() { base - permanent } else { base };
-    Ok(base + permanent + temporary + damage_signed(code, damage))
+    let current = base + permanent + temporary;
+    Ok(if crate::aid::grows(code) { current + damage } else { current - damage })
 }
 
 /// The current value within the range the game calculates with (S.P.E.C.I.A.L. 1–10,
@@ -1625,6 +1629,7 @@ pub fn add_script_package(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, St
     // still runs changes nothing, so a script adding it every frame does not restart it.
     if e.current_package == Some(p) && e.package_goal_met {
         e.package_goal_met = false;
+        e.package_reached = false;
         e.ai_reset = true;
     }
     e.script_package = Some(p);
