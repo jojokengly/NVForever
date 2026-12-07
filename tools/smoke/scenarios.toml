@@ -43062,6 +43062,7 @@ order = [[
   { re = 'drink coop: a lone contest at FF7FA102 against [12] NPC\(s\), stake 0 caps', label = "a contest against the NPCs" },
   { re = 'drink contest: starts at FF7FA102, seed \d+, stake 0, pot 0', label = "the contest's screen opens" },
   { re = 'drink world: goodsprings: this player drinks in slot 0 of [23], at mark \(-125, -620, 345\d\) facing 24 deg', label = "the player steps onto its mark, facing the counter" },
+  { re = 'drink world: a sip on .+: the drink idle is asked', label = "a sip at a shrink asks the standing drink idle" },
   { re = 'drink contest: You passes out', label = "the drifting player passes out" },
   { re = 'drink world: goodsprings: this player passes out \(\w+\): laid down and held', label = "its body is laid down and held" },
   { text = "drink contest: closed", label = "the screen closes" },

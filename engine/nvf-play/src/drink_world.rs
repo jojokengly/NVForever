@@ -21,8 +21,14 @@
 //!   the contest's end [design: the game camera is not on
 //!   the drinkers' backs but faces them, so everyone drinking is seen].
 //! - **A drink at each shrink**: this player's `Shrink` sends [`ContestDrink`] (the whiskey,
-//!   on the body only: nothing used up and no effect). [stub: this tree has no consume
-//!   animation for a body to play it, so nothing reads the message yet.]
+//!   on the body only: nothing used up and no effect), and the same shrink of any slot sends
+//!   [`Sip`], which plays the standing drink idle (`DRINK_IDLE_EDID`: observed FalloutNV.esm
+//!   IDLE `BeerDrinkingStanding`; its animated objects `aoDrinkingStandingA`/`B` put the glass or
+//!   bottle in the hand while it plays, `fnv_actor::idle::AnimObject`) on that drinker's
+//!   body: an NPC drinker, this player, or another player's puppet (nvforever's
+//!   `coop::drink::player_sips`). Every game runs the same contest, so each shows every
+//!   sip without a message of its own. First person never shows it: the contest holds the
+//!   view in third person [design].
 //! - **Passing out**: this player's `PassedOut` lays the body down where it stands as a
 //!   knockdown does (`fnv_game::Game::knock_down`, nvforever `player_knockdown`: the
 //!   ragdoll, the controls held), tipped backwards away from the counter, and holds it down
@@ -90,6 +96,53 @@ pub struct ContestDrink {
     pub item: u32,
 }
 
+/// A drinker at the table takes a sip: the body plays the standing drink idle.
+#[derive(Message, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sip {
+    pub who: SipTarget,
+}
+
+/// Whose body sips.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SipTarget {
+    /// This player's own.
+    Me,
+    /// An NPC drinker's, by reference.
+    Npc(u32),
+    /// Another player's puppet, by co-op id (nvforever resolves its reference).
+    Player(u8),
+}
+
+/// The idle a drinker at the counter plays at each sip [observed: FalloutNV.esm IDLE
+/// `BeerDrinkingStanding`, in the `EatIdles` group beside `SodaDrinkingStanding`; both play
+/// `DrinkingStandingA.kf` in the male idle animations. The beer one is the one whose
+/// condition (the item used is in the `AlchoholicDrinks` list) the contest's whiskey meets,
+/// `Whiskey` being on that list; the soda one has no condition and is the group's fallback
+/// for every other drink]. `DrinkingStandingA` alone is no IDLE: it is the animated
+/// object `aoDrinkingStandingA` and the animation file's name.
+pub const DRINK_IDLE_EDID: &str = "BeerDrinkingStanding";
+
+/// The sip idle's form through `lookup` (an editor id to a form), or `None` when the load
+/// order has no IDLE of [`DRINK_IDLE_EDID`].
+fn sip_idle(lookup: impl Fn(&str) -> Option<FormId>) -> Option<FormId> {
+    lookup(DRINK_IDLE_EDID)
+}
+
+/// Set once the missing sip idle has been logged, so a load order without it says so once.
+static MISSING_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Ask `actor` to play the sip idle. False when the load order has no such idle or the
+/// game will not play it (the sip is then not shown, the contest goes on).
+pub fn ask_sip(game: &mut fnv_game::Game, actor: FormId) -> bool {
+    let Some(idle) = sip_idle(|e| game.data.by_edid(e)) else {
+        if !MISSING_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            warn!("drink world: no IDLE record `{DRINK_IDLE_EDID}` in the load order: no sip will be shown");
+        }
+        return false;
+    };
+    game.ask_idle(actor, idle, fnv_game::idles::IdleSource::Script)
+}
+
 /// This player's contest drink still playing ends now: the
 /// winner's dance starts at once instead of under the end of the last drink.
 #[derive(Message, Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,6 +183,8 @@ pub struct AtTable {
     /// The contest's slots that are players (bit `i` for slot `i`): a player's win is
     /// danced on the stage.
     pub players: u8,
+    /// Who drinks in each slot (`None`: the slot is empty), for each sip.
+    pub whos: [Option<Who>; dt::MARKS],
 }
 
 /// The win shot while a player's win is danced: the camera every drinker at the table
@@ -169,8 +224,9 @@ impl Plugin for DrinkWorldPlugin {
         app.add_message::<BottleUsed>()
             .add_message::<ContestDrink>()
             .add_message::<ContestDrinkStop>()
+            .add_message::<Sip>()
             .init_resource::<DrinkWorld>()
-            .add_systems(Update, (props, test_aid, activated, started, events, ended).chain().after(PlaySet::Activation))
+            .add_systems(Update, (props, test_aid, activated, started, events, sips, ended).chain().after(PlaySet::Activation))
             .add_systems(Last, report);
     }
 }
@@ -242,6 +298,22 @@ fn pulled_in(camera: [f32; 3], look_at: [f32; 3], phys: Option<&mut PhysState>) 
     (dir, reach)
 }
 
+/// A sip of this player's own body or an NPC drinker's: its idle asked of the game (an
+/// actor not drawn plays nothing). Another player's puppet is nvforever's
+/// (`coop::drink::player_sips`).
+fn sips(mut sips: MessageReader<Sip>, mut script: Option<ResMut<ScriptState>>, mut sim: ResMut<SimState>) {
+    for s in sips.read() {
+        let actor = match s.who {
+            SipTarget::Me => FormId::PLAYER_REF,
+            SipTarget::Npc(r) => FormId(r),
+            SipTarget::Player(_) => continue,
+        };
+        let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) else { continue };
+        let asked = with_world(rt, &mut sim, |rt| ask_sip(&mut rt.game, actor));
+        info!("drink world: a sip on {actor:?}: {}", if asked { "the drink idle is asked" } else { "no drink idle to play" });
+    }
+}
+
 /// E on a bottle: the stake page (`drink_coop`).
 fn activated(mut used: MessageReader<BottleUsed>, mut out: MessageWriter<crate::drink_coop::DrinkActivate>, world: Res<DrinkWorld>, extra: Option<Res<ExtraGames>>) {
     for u in used.read() {
@@ -289,7 +361,11 @@ fn started(
         control.weapon_out = false;
         control.pov = Pov::Third;
         let players = s.drinkers.iter().enumerate().filter(|(_, d)| matches!(d.who, Who::Player(_))).fold(0u8, |m, (i, _)| m | 1 << i);
-        world.at = Some(AtTable { bottle: s.bottle, bar, slot, pov, held: false, over: false, dancing: false, players });
+        let mut whos = [None; dt::MARKS];
+        for (i, d) in s.drinkers.iter().enumerate().take(dt::MARKS) {
+            whos[i] = Some(d.who);
+        }
+        world.at = Some(AtTable { bottle: s.bottle, bar, slot, pov, held: false, over: false, dancing: false, players, whos });
         world.joined += 1;
         // Every drinker sees the contest from across the counter, the drinkers' fronts.
         let view = contest_view(bar, s.drinkers.len(), phys.as_deref_mut());
@@ -314,7 +390,7 @@ fn started(
 fn events(
     mut events: MessageReader<DrinkEvent>,
     mut world: ResMut<DrinkWorld>,
-    (mut drinks, mut stop): (MessageWriter<ContestDrink>, MessageWriter<ContestDrinkStop>),
+    (mut drinks, mut stop, mut sip): (MessageWriter<ContestDrink>, MessageWriter<ContestDrinkStop>, MessageWriter<Sip>),
     mut emotes: MessageWriter<crate::emotes::EmoteAsk>,
     mut script: Option<ResMut<ScriptState>>,
     mut sim: ResMut<SimState>,
@@ -323,14 +399,33 @@ fn events(
     time: Res<Time>,
 ) {
     let w = &mut *world;
-    for e in events.read() {
+    let batch: Vec<DrinkEvent> = events.read().copied().collect();
+    for e in &batch {
         let Some(at) = w.at.as_mut().filter(|a| a.bottle == e.bottle && !a.over) else { continue };
+        // A drinker that passes out in the same tick as its last shrink does not sip: its
+        // body is laid down, not lifting a glass.
+        let passes_out = |slot: usize| batch.iter().any(|x| x.bottle == e.bottle && matches!(x.event, Event::PassedOut { slot: s, .. } if s == slot));
         match e.event {
             Event::Shrink { slot, step, .. } if slot == at.slot && !at.held => {
+                if !passes_out(slot) {
+                    sip.write(Sip { who: SipTarget::Me });
+                }
                 let Some(item) = sim.forms.by_edid(dt::BOTTLE_EDID) else { continue };
                 drinks.write(ContestDrink { item: item.0 });
                 w.drinks += 1;
                 info!("drink world: {}: drink {step}: this player drinks", at.bar.key);
+            }
+            // Another drinker's sip, shown on its body by every game at the table.
+            Event::Shrink { slot, .. } if slot != at.slot && !passes_out(slot) => {
+                match at.whos.get(slot).copied().flatten() {
+                    Some(Who::Npc(r)) => {
+                        sip.write(Sip { who: SipTarget::Npc(r) });
+                    }
+                    Some(Who::Player(id)) => {
+                        sip.write(Sip { who: SipTarget::Player(id) });
+                    }
+                    None => {}
+                }
             }
             Event::PassedOut { slot, why } if slot == at.slot && !at.held => {
                 let shove = tip(dt::mark(at.bar, at.slot).1);
@@ -572,6 +667,27 @@ fn report(mut exit: MessageReader<AppExit>, world: Res<DrinkWorld>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The sip idle is looked up by an editor id that is an IDLE record of FalloutNV.esm
+    /// [observed: `BeerDrinkingStanding` and `SodaDrinkingStanding` are the standing drink
+    /// IDLEs; `DrinkingStandingA` is an ANIO and the animation's file name, no IDLE].
+    #[test]
+    fn sip_idle_is_an_observed_idle_edid() {
+        assert!(matches!(DRINK_IDLE_EDID, "BeerDrinkingStanding" | "SodaDrinkingStanding"));
+        assert_ne!(DRINK_IDLE_EDID, "DrinkingStandingA");
+    }
+
+    #[test]
+    fn sip_idle_resolves_through_the_lookup() {
+        let seen = std::cell::RefCell::new(Vec::new());
+        let found = sip_idle(|e| {
+            seen.borrow_mut().push(e.to_string());
+            (e == "BeerDrinkingStanding").then_some(FormId(0x3bea))
+        });
+        assert_eq!(found, Some(FormId(0x3bea)));
+        assert_eq!(*seen.borrow(), vec![DRINK_IDLE_EDID.to_string()]);
+        assert_eq!(sip_idle(|_| None), None);
+    }
 
     /// The Prospector Saloon's bar end as `fnvtool phys cell` measured it, 2026-11-13
     /// [observed]: the side wall `NVGSWallONLY`, its face at x -19.8 from its

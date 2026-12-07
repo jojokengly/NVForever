@@ -105,6 +105,7 @@ pub const MAGIC: [u8; 4] = *b"NVCO";
 /// guest's pickup of a player's dropped item is held until the host confirms it
 /// (`Loose::Granted`), and a trade's buy, sale and refusal name their deal (a number the
 /// buyer makes once per buy), so a resent message settles nothing twice.
+/// 184: game bytes 15 (arm wrestling) and 16 (drinking contest).
 /// 185: the host's answer to a guest's join choice with the place its save kept for that
 /// character ([`progress::Progress::Spawn`], inside a `For`, host to guest).
 /// 188 adds the host's extra-games choice to the reliable effects
