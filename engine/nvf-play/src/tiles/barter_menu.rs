@@ -137,11 +137,12 @@ pub struct BarterTiles {
     pub(super) view: MenuTiles,
     shown: Option<Snapshot>,
     last_focus: Option<Side>,
+    last_key_focus: Option<(Side, usize, fnv_ui::TileId, u32)>,
     normal_quote: Option<crate::menu::model::Trade>,
 }
 
 impl Default for BarterTiles {
-    fn default() -> Self { Self { view: MenuTiles::new(&PATHS), shown: None, last_focus: None, normal_quote: None } }
+    fn default() -> Self { Self { view: MenuTiles::new(&PATHS), shown: None, last_focus: None, last_key_focus: None, normal_quote: None } }
 }
 
 impl BarterTiles {
@@ -261,6 +262,7 @@ impl BarterTiles {
         self.view.close();
         self.shown = None;
         self.last_focus = None;
+        self.last_key_focus = None;
     }
 }
 
@@ -406,6 +408,26 @@ pub(super) fn write_system(
             crate::menu::readability::measured(&size,scale,font,text,wrap))
     });
     mark_tiles(ui);
+    if !m.pointer_pick && m.quantity.is_none() {
+        if m.selected_row(m.focus).is_some() {
+            let sel = m.selected[m.focus as usize];
+            if let Some(row) = st.view.row_tile(m.focus, sel) {
+                let target = row.tile;
+                let key = (m.focus, sel, target, m.navigated);
+                if st.last_key_focus != Some(key) {
+                    let nav_changed = st.last_key_focus.is_some_and(|(_, _, _, prev_nav)| prev_nav != m.navigated);
+                    let has_hover = rt.game.ui_pointer.active(&rt.game.ui_tree).is_some();
+                    if nav_changed || !has_hover {
+                        fnv_game::ui_input::focus_tile(&mut rt.game, target, true);
+                    }
+                    st.last_key_focus = Some(key);
+                }
+            }
+        }
+    } else if m.pointer_pick {
+        st.last_key_focus = None;
+    }
+    let ui = &rt.game.ui_tree;
     if let (true, Some(s)) = (told, st.shown.as_ref()) {
         let picked = s.common.lists[s.common.focus as usize].selected;
         let selected = picked.and_then(|i| s.common.lists[s.common.focus as usize].rows.get(i));

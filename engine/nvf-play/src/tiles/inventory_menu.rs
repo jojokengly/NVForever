@@ -3418,4 +3418,15 @@ mod tests {
         let err = usable(&ui, menu, &t.view, &t.written.tabs, 0, &[]).expect_err("visible IM_MainRect with no visible rows must fail");
         assert_eq!(err, "no row shows whole");
     }
+
+    #[test]
+    fn inventory_list_rows_receive_builtin_tile_id_29_when_template_omits_id() {
+        let mut ui = tree();
+        let mut t = InventoryTiles::default();
+        run(&mut ui, Some(shown(2, 0)), &mut t).unwrap();
+        let row0 = t.view.row_tile(Side::Player, 0).expect("row 0");
+        let row1 = t.view.row_tile(Side::Player, 1).expect("row 1");
+        assert_eq!(ui.tile(row0.tile).get("id").map(Value::num), Some(29.0));
+        assert_eq!(ui.tile(row1.tile).get("id").map(Value::num), Some(29.0));
+    }
 }

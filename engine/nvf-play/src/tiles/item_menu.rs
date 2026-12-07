@@ -316,6 +316,12 @@ fn refresh_rows(ui: &mut Ui, s: &Snapshot, st: &mut MenuTiles) -> bool {
             let wanted: Vec<Wanted<'_, RowKey>> = next_rows.iter().map(|r| Wanted { key: &r.key, name: &r.name }).collect();
             list::reconcile_keyed_at(ui, st.paths.lists[i], st.paths.template, &mut st.rows[i], &wanted, start, st.prepare_rows);
             for (row, shown) in st.rows[i].iter().zip(next_rows) {
+                // Original C++ `InventoryMenu` assigns tile ID 29 to `IM_InventoryListTemplateRect`
+                // rows even though stock and VUI+ XML omit `<id>` on the template; scripts such as
+                // PipBoyUITweaks check `GetActiveUIComponentID == 29` and `"InventoryMenu#29"`.
+                if st.paths.menu == super::inventory_menu::INVENTORY_MENU && ui.tile(row.tile).get("id").is_none() {
+                    ui.set_trait(row.tile, "id", Value::Num(29.0));
+                }
                 let prev_row = prev_by_tile.get(&row.tile).and_then(|&idx| st.written_rows[i].1.get(idx));
                 if st.virtualize && prev_ysi == s.ysi_icons && prev_row == Some(shown) {
                     continue;
