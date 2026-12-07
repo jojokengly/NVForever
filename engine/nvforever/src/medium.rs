@@ -2924,6 +2924,9 @@ fn resolve_pipeline(layout: &BindGroupLayoutDescriptor, shader: Handle<Shader>, 
 
 /// Add `@group(1)` physical aerial LUT layout and `NVF_AERIAL_LUT` shader def to a trace pipeline.
 pub(crate) fn with_aerial_trace(mut desc: RenderPipelineDescriptor, aerial_layout: &BindGroupLayoutDescriptor) -> RenderPipelineDescriptor {
+    // Drop any non-aerial group 1 layout (e.g. `depth_pyramid`) before binding aerial at group 1
+    // and cloud archetypes at group 2; `medium_trace.wesl` guards `depth_pyramid` with `@if(!NVF_AERIAL_LUT)`.
+    desc.layout.truncate(1);
     desc.layout.push(aerial_layout.clone());
     desc.layout.push(crate::cloud_archetypes::cloud_archetype_layout());
     if let Some(label) = desc.label.as_deref() {
