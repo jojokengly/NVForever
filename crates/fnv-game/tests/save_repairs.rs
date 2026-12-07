@@ -100,3 +100,92 @@ fn a_save_whose_door_was_opened_by_victor_is_left_alone() {
     assert!(save_repairs::after_restore(&mut g).is_empty());
     assert!(!door_open(&mut g), "a door the player's own game left closed again stays closed");
 }
+
+const MCM_QUEST: FormId = FormId(0x900);
+const OTHER_QUEST: FormId = FormId(0x901);
+const MCM_MODS_LIST: FormId = FormId(0x902);
+
+fn mcm_fixture(include_mcm_mods: bool) -> Fixture {
+    let player = record(b"NPC_", 0, 7, &[sub(b"EDID", z("Player"))]);
+    let mcm = record(
+        b"QUST",
+        0,
+        MCM_QUEST.0,
+        &[sub(b"EDID", z("MCM")), sub(b"DATA", [vec![1, 50, 0, 0], 0f32.to_le_bytes().to_vec()].concat())],
+    );
+    let other = record(
+        b"QUST",
+        0,
+        OTHER_QUEST.0,
+        &[sub(b"EDID", z("OtherStartQuest")), sub(b"DATA", [vec![1, 50, 0, 0], 0f32.to_le_bytes().to_vec()].concat())],
+    );
+    let mut parts = vec![tes4(), top(b"NPC_", &player), top(b"QUST", &[mcm, other].concat())];
+    if include_mcm_mods {
+        let flst = record(b"FLST", 0, MCM_MODS_LIST.0, &[sub(b"EDID", z("MCMMods"))]);
+        parts.push(top(b"FLST", &flst));
+    }
+    let bytes = parts.concat();
+    let plugins = vec![Plugin::parse(&bytes, "SaveRepairsMcmTest.esm".into()).unwrap()];
+    let order = LoadOrder::new(&plugins).unwrap();
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas");
+    let schema = Schema::load_dir(root.join("fnv")).unwrap();
+    let path = root.join("script/functions.json");
+    let catalogue = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let forms = FormStore::build(&order, &schema);
+    let refs = RefTable::build(&order, &schema);
+    let data = GameData::build(&order, &schema, FunctionTable::load(&path).unwrap(), &catalogue, &refs);
+    Fixture { data, forms, refs }
+}
+
+#[test]
+fn a_restored_save_with_stopped_mcm_quest_restarts_mcm_and_leaves_other_quests_stopped() {
+    let f = mcm_fixture(true);
+    let mut g = game(&f);
+    g.new_game();
+    assert!(g.quest_state(MCM_QUEST).running);
+    assert!(g.quest_state(OTHER_QUEST).running);
+
+    assert!(g.stop_quest(MCM_QUEST));
+    assert!(g.stop_quest(OTHER_QUEST));
+    let snap = g.snapshot();
+    assert!(!snap.quests[&MCM_QUEST].running);
+    assert!(!snap.quests[&OTHER_QUEST].running);
+
+    let mut restored = Game::restore(
+        &f.data,
+        World::new(&f.forms, &f.refs, SimConfig::default()),
+        GameConfig { strict: true, ..Default::default() },
+        &snap,
+    )
+    .unwrap();
+    assert!(!restored.quest_state(MCM_QUEST).running, "snapshot restore preserves stopped MCM before after_restore");
+    assert!(!restored.quest_state(OTHER_QUEST).running);
+
+    assert!(save_repairs::after_restore(&mut restored).is_empty());
+    assert!(restored.quest_state(MCM_QUEST).running, "stopped Start-Game-Enabled MCM quest is restarted on load");
+    assert!(!restored.quest_state(OTHER_QUEST).running, "legitimately stopped non-MCM quest stays stopped");
+
+    // Idempotent on subsequent calls.
+    assert!(save_repairs::after_restore(&mut restored).is_empty());
+    assert!(restored.quest_state(MCM_QUEST).running);
+    assert!(!restored.quest_state(OTHER_QUEST).running);
+}
+
+#[test]
+fn a_stopped_quest_named_mcm_without_mcm_mods_is_left_alone() {
+    let f = mcm_fixture(false);
+    let mut g = game(&f);
+    g.new_game();
+    assert!(g.stop_quest(MCM_QUEST));
+    let snap = g.snapshot();
+
+    let mut restored = Game::restore(
+        &f.data,
+        World::new(&f.forms, &f.refs, SimConfig::default()),
+        GameConfig { strict: true, ..Default::default() },
+        &snap,
+    )
+    .unwrap();
+    assert!(save_repairs::after_restore(&mut restored).is_empty());
+    assert!(!restored.quest_state(MCM_QUEST).running, "without MCMMods, a quest named MCM is not touched");
+}

@@ -302,6 +302,40 @@ fn set_trigger_click(ui: &mut Ui, pressed: bool) {
     }
 }
 
+/// Actionable diagnostic for when MCM's window fails to open after clicking its trigger:
+/// includes the tile visibility/column state plus MCM's quest running flag, `MCMInstalled`
+/// global, quest script `iInstallCheck`/`iMenu` variables, and script-disabled state so a
+/// single log line distinguishes a stopped quest from a failed install check or disabled script.
+fn mcm_not_open_diagnostic(game: &fnv_game::Game<'_>) -> String {
+    let read_ui = |p: &str| game.ui_tree.get_float(p).map_or_else(|| "none".to_string(), |v| v.to_string());
+    let opt_f64 = |v: Option<f64>| v.map_or_else(|| "none".to_string(), |n| n.to_string());
+    let opt_bool = |v: Option<bool>| v.map_or_else(|| "none".to_string(), |b| b.to_string());
+
+    let mcm_quest = game.data.by_edid("MCM");
+    let quest_running = mcm_quest.map(|q| game.quest_state(q).running);
+    let mcm_installed = game.data.by_edid("MCMInstalled").and_then(|id| game.world.global(id).ok()).map(f64::from);
+    let mcm_script = mcm_quest.and_then(|q| game.data.quests.get(&q)?.script);
+    let script_disabled = mcm_script.map(|s| game.other.jip10.disabled_scripts.contains(&s));
+    let quest_var = |name: &str| {
+        let q = mcm_quest?;
+        let s = mcm_script?;
+        let idx = game.data.script(s)?.var_index(name)?;
+        Some(game.var(fnv_game::game::InstKey::Quest { quest: q }, idx).num())
+    };
+
+    format!(
+        "tiles: MCM's window did not open: MCM visible {}, its trigger visible {}, {COLUMN} childcount {}, MCM quest running {}, MCMInstalled {}, iInstallCheck {}, iMenu {}, script disabled {}",
+        read_ui(&format!("{MCM}/visible")),
+        read_ui(&format!("{MCM_TRIGGER}/visible")),
+        read_ui(&format!("{COLUMN}/childcount")),
+        opt_bool(quest_running),
+        opt_f64(mcm_installed),
+        opt_f64(quest_var("iInstallCheck")),
+        opt_f64(quest_var("iMenu")),
+        opt_bool(script_disabled),
+    )
+}
+
 /// One frame of the start menu's scripts under the Mods page: the column made ready
 /// ([`prepare_column`]), MCM's trigger clicked at [`CLICK_AT`] if its window is not open,
 /// then only the `MenuMode 1013` blocks run (`Game::page_tick`; no GameMode block, no game
@@ -322,15 +356,16 @@ pub fn tick(game: &mut fnv_game::Game<'_>, page: &mut ModsPage) {
         info!("tiles: {COLUMN}: the original's column traits written for MCM");
     }
     let listed = game.data.by_edid(MCM_MODS).map_or(0, |l| fnv_game::functions::list_members(game, l).len());
-    let ui = &mut game.ui_tree;
     let open = |ui: &Ui| ui.get_float(&format!("{MCM}/_Menu")) == Some(1.0);
+    let has_trigger = game.ui_tree.find_tile(MCM_TRIGGER).is_some();
+    let is_open = open(&game.ui_tree);
     // The click is held until MCM's window is open, at most [`CLICK_FOR`] frames: MCM skips
     // a click in the frame after it reset itself (its `_UnClick`) [observed: MCM's script
     // source; the original opened with `_clicked` left at 1, menu-xml.md §10.1]. Keep
     // asserting the native input while holding so UI reads can reevaluate the expression
     // with the current mask before MCM consumes it [design: mcm.md, First visit to Mods].
-    if click_now(page, ui.find_tile(MCM_TRIGGER).is_some(), open(ui), listed) {
-        set_trigger_click(ui, true);
+    if click_now(page, has_trigger, is_open, listed) {
+        set_trigger_click(&mut game.ui_tree, true);
         page.clicking = true;
         page.clicked_at = Some(page.frames);
         if listed > 0 {
@@ -338,20 +373,14 @@ pub fn tick(game: &mut fnv_game::Game<'_>, page: &mut ModsPage) {
         } else {
             info!("tiles: MCM's trigger clicked with no mod in MCM's list after {WAIT_FOR} frames: its window opens with the Mods page");
         }
-    } else if page.clicking && (open(ui) || page.clicked_at.is_some_and(|at| page.frames >= at + CLICK_FOR)) {
-        if !open(ui) {
-            let read = |p: &str| ui.get_float(p).map_or("none".to_string(), |v| v.to_string());
-            bevy::prelude::warn!(
-                "tiles: MCM's window did not open: MCM visible {}, its trigger visible {}, {COLUMN} childcount {}",
-                read(&format!("{MCM}/visible")),
-                read(&format!("{MCM_TRIGGER}/visible")),
-                read(&format!("{COLUMN}/childcount"))
-            );
+    } else if page.clicking && (is_open || page.clicked_at.is_some_and(|at| page.frames >= at + CLICK_FOR)) {
+        if !is_open {
+            bevy::prelude::warn!("{}", mcm_not_open_diagnostic(game));
         }
-        set_trigger_click(ui, false);
+        set_trigger_click(&mut game.ui_tree, false);
         page.clicking = false;
     } else if page.clicking {
-        set_trigger_click(ui, true);
+        set_trigger_click(&mut game.ui_tree, true);
     }
     game.page_tick(menus::START);
     // Let go as soon as the window is open: a click held into the next frame is a second
