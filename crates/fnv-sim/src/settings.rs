@@ -76,6 +76,15 @@ pub const BUILTIN_DEFAULTS: &[(&str, Setting)] = &[
     ("fSneakSoundsMult", Setting::Float(1.6)),
     ("iSoundLevelLoud", Setting::Int(100)),
     ("iSoundLevelNormal", Setting::Int(50)),
+    // [documented: https://geckwiki.com/index.php?title=Complete_List_of_GameSettings]
+    // Weapon condition jam curve slots 5..10 omitted from FalloutNV.esm (slots 1..4 are
+    // present in FalloutNV.esm; all default to 0.0 in the engine, docs/spec-notes/combat-rules.md).
+    ("fWeaponConditionJam5", Setting::Float(0.0)),
+    ("fWeaponConditionJam6", Setting::Float(0.0)),
+    ("fWeaponConditionJam7", Setting::Float(0.0)),
+    ("fWeaponConditionJam8", Setting::Float(0.0)),
+    ("fWeaponConditionJam9", Setting::Float(0.0)),
+    ("fWeaponConditionJam10", Setting::Float(0.0)),
 ];
 
 /// Look up a built-in engine-default GMST by Editor ID (ASCII case-insensitive).
@@ -203,6 +212,12 @@ mod tests {
         assert_eq!(builtin_default("fSneakSoundsMult"), Some(&Setting::Float(1.6)));
         assert_eq!(builtin_default("iSoundLevelLoud"), Some(&Setting::Int(100)));
         assert_eq!(builtin_default("isoundlevelnormal"), Some(&Setting::Int(50)));
+        assert_eq!(builtin_default("fWeaponConditionJam5"), Some(&Setting::Float(0.0)));
+        assert_eq!(builtin_default("fweaponconditionjam6"), Some(&Setting::Float(0.0)));
+        assert_eq!(builtin_default("FWEAPONCONDITIONJAM7"), Some(&Setting::Float(0.0)));
+        assert_eq!(builtin_default("fWeaponConditionJam8"), Some(&Setting::Float(0.0)));
+        assert_eq!(builtin_default("fWeaponConditionJam9"), Some(&Setting::Float(0.0)));
+        assert_eq!(builtin_default("fWeaponConditionJam10"), Some(&Setting::Float(0.0)));
         assert_eq!(builtin_default("sNoFastTravelAlarm"), Some(&Setting::Str("You cannot fast travel while guards are pursuing you.".into())));
         assert_eq!(builtin_default("snofasttravelcell"), Some(&Setting::Str("You cannot fast travel from this location.".into())));
         assert_eq!(builtin_default("SNOFASTTRAVELCOMBAT"), Some(&Setting::Str("You cannot fast travel during combat!".into())));
@@ -260,5 +275,22 @@ mod tests {
         assert_eq!(overridden.setting_value("iHackingMinWords"), Some(&Setting::Int(3)));
         assert_eq!(overridden.setting_value("fSneakSoundsMult"), Some(&Setting::Float(2.5)));
         assert_eq!(overridden.setting_value("sNoFastTravelCombat"), Some(&Setting::Str("Blocked!".into())));
+    }
+
+    #[test]
+    fn weapon_condition_jam_defaults_yield_to_plugin_overrides() {
+        let mut forms = crate::FormStore::default();
+        let refs = crate::RefTable::default();
+        let world = crate::World::new(&forms, &refs, crate::SimConfig::default());
+        for slot in 5..=10 {
+            let name = format!("fWeaponConditionJam{slot}");
+            assert_eq!(world.setting_value(&name), Some(&Setting::Float(0.0)));
+            assert_eq!(world.setting_value(&name.to_ascii_lowercase()), Some(&Setting::Float(0.0)));
+        }
+
+        forms.settings.insert("fweaponconditionjam5".into(), Setting::Float(0.15));
+        let overridden = crate::World::new(&forms, &refs, crate::SimConfig::default());
+        assert_eq!(overridden.setting_value("fWeaponConditionJam5"), Some(&Setting::Float(0.15)));
+        assert_eq!(overridden.setting_value("fWeaponConditionJam6"), Some(&Setting::Float(0.0)));
     }
 }
