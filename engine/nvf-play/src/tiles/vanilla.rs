@@ -179,15 +179,55 @@ impl TileMenus {
         let text = std::fs::read_to_string(path).ok()?;
         ini_get(&text, SECTION, KEY).map(|list| (list, path.display().to_string()))
     }
+    /// Opt-in auto-enable for mod-overridden `HUDMainMenu`, `DialogMenu`, and `InventoryMenu`
+    /// XMLs when the user did not supply an explicit `[UI] TileMenus=` list [design].
+    /// Unmodded vanilla XMLs live inside `Fallout - Misc.bsa` (never `"loose"`), so vanilla
+    /// behavior remains 100% unchanged.
+    pub fn auto_enable_mod_overrides(&mut self, hud_overridden: bool, dialog_overridden: bool, inventory_overridden: bool) -> Vec<&'static str> {
+        let mut enabled = Vec::new();
+        if hud_overridden && !self.hud {
+            self.hud = true;
+            enabled.push(super::draw::HUD_MENU);
+        }
+        if dialog_overridden && !self.dialog {
+            self.dialog = true;
+            enabled.push(super::dialog_menu::DIALOG_MENU);
+        }
+        if inventory_overridden && !self.inventory {
+            self.inventory = true;
+            enabled.push(super::inventory_menu::INVENTORY_MENU);
+        }
+        enabled
+    }
+
+    /// Detect loose (mod-overridden) XMLs or UIO prefab includes for `HUDMainMenu`,
+    /// `DialogMenu`, and `InventoryMenu`. Returns `(false, false, false)` on unmodded vanilla.
+    pub fn detect_mod_xml_overrides(vfs: &fnv_vfs::Vfs) -> (bool, bool, bool) {
+        let is_loose = |path: &str| vfs.source_of(path) == Some("loose");
+        let hud = is_loose("menus/main/hud_main_menu.xml") || is_loose("menus/prefabs/includes_HUDMainMenu.xml");
+        let dialog = is_loose("menus/dialog/dialog_menu.xml") || is_loose("menus/prefabs/includes_DialogMenu.xml");
+        let inventory = is_loose("menus/main/inventory_menu.xml") || is_loose("menus/prefabs/includes_InventoryMenu.xml");
+        (hud, dialog, inventory)
+    }
 }
 
 /// Read the switch once at start and tell it.
 pub(crate) fn setup(app: &mut App) {
     let unattended = crate::test_aid::Unattended::from_env().0;
     let list = TileMenus::list_for_run(std::env::var(AID).ok(), &SettingsFile::for_run(unattended));
+    let explicit = list.is_some();
     let (menus, other) = TileMenus::for_run(list.as_ref().map(|(l, _)| l.as_str()));
     app.insert_resource(menus);
-    app.add_systems(Startup, move || {
+    app.add_systems(Startup, move |mut menus: ResMut<TileMenus>, data: Option<Res<nvf_assets::GameData>>| {
+        if !explicit {
+            if let Some(data) = data.as_deref() {
+                let (hud, dialog, inventory) = TileMenus::detect_mod_xml_overrides(&data.vfs);
+                let enabled = menus.auto_enable_mod_overrides(hud, dialog, inventory);
+                if !enabled.is_empty() {
+                    info!("tiles: auto-enabled mod-overridden tile menus: {}", enabled.join(", "));
+                }
+            }
+        }
         let (list, from) = list.as_ref().map(|(l, f)| (l.as_str(), f.as_str()))
             .unwrap_or((DEFAULT_PIPBOY_MENUS, "default"));
         info!("tiles: [{SECTION}] {KEY}={list} (from {from}): {}", menus.line());
@@ -754,5 +794,28 @@ mod tests {
         c.condition = false;
         write_corners(&mut ui, &c);
         assert_eq!((f(&ui, "ActionPoints/MeterBackground/alpha"), f(&ui, "ActionPoints/justify_right_text:0/alpha"), f(&ui, "CNDArrows/alpha")), (0.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn auto_enable_mod_overrides_leaves_vanilla_unchanged_and_enables_mod_xmls() {
+        let (mut vanilla, _) = TileMenus::for_run(None);
+        let before = vanilla;
+        assert!(vanilla.auto_enable_mod_overrides(false, false, false).is_empty());
+        assert_eq!(vanilla, before, "unmodded vanilla stays 100% unchanged");
+        assert!(!vanilla.hud);
+        assert!(!vanilla.dialog);
+        assert!(vanilla.inventory);
+
+        let enabled = vanilla.auto_enable_mod_overrides(true, true, true);
+        assert_eq!(enabled, vec!["HUDMainMenu", "DialogMenu"]);
+        assert!(vanilla.hud);
+        assert!(vanilla.dialog);
+        assert!(vanilla.inventory);
+
+        // When starting from empty/custom defaults where inventory is off, loose inventory XML enables it.
+        let mut custom = TileMenus::default();
+        let enabled_all = custom.auto_enable_mod_overrides(true, true, true);
+        assert_eq!(enabled_all, vec!["HUDMainMenu", "DialogMenu", "InventoryMenu"]);
+        assert!(custom.hud && custom.dialog && custom.inventory);
     }
 }
