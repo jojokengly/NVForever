@@ -64,6 +64,7 @@ pub const BUILTIN_DEFAULTS: &[(&str, Setting)] = &[
     // Activation, hacking, combat search, stealth, and weapon sound defaults absent
     // from FalloutNV.esm.
     ("iActivatePickLength", Setting::Int(150)),
+    ("iHackingMaxWords", Setting::Int(20)),
     ("iHackingMinWords", Setting::Int(5)),
     ("fCombatSearchSightRadius", Setting::Float(1536.0)),
     ("fDetectionSneakLightMod", Setting::Float(0.0)),
@@ -189,6 +190,8 @@ mod tests {
         assert_eq!(builtin_default("shelp"), Some(&Setting::Str("Help".into())));
         assert_eq!(builtin_default("SHELP"), Some(&Setting::Str("Help".into())));
         assert_eq!(builtin_default("iActivatePickLength"), Some(&Setting::Int(150)));
+        assert_eq!(builtin_default("iHackingMaxWords"), Some(&Setting::Int(20)));
+        assert_eq!(builtin_default("IHACKINGMAXWORDS"), Some(&Setting::Int(20)));
         assert_eq!(builtin_default("ihackingminwords"), Some(&Setting::Int(5)));
         assert_eq!(builtin_default("fCombatSearchSightRadius"), Some(&Setting::Float(1536.0)));
         assert_eq!(builtin_default("fDetectionSneakLightMod"), Some(&Setting::Float(0.0)));
@@ -243,14 +246,17 @@ mod tests {
         let mut forms = crate::FormStore::default();
         let refs = crate::RefTable::default();
         let world = crate::World::new(&forms, &refs, crate::SimConfig::default());
+        assert_eq!(world.setting_value("iHackingMaxWords"), Some(&Setting::Int(20)));
         assert_eq!(world.setting_value("iHackingMinWords"), Some(&Setting::Int(5)));
         assert_eq!(world.setting_value("fSneakSoundsMult"), Some(&Setting::Float(1.6)));
         assert_eq!(world.setting_value("sNoFastTravelCombat"), Some(&Setting::Str("You cannot fast travel during combat!".into())));
 
+        forms.settings.insert("ihackingmaxwords".into(), Setting::Int(12));
         forms.settings.insert("ihackingminwords".into(), Setting::Int(3));
         forms.settings.insert("fsneaksoundsmult".into(), Setting::Float(2.5));
         forms.settings.insert("snofasttravelcombat".into(), Setting::Str("Blocked!".into()));
         let overridden = crate::World::new(&forms, &refs, crate::SimConfig::default());
+        assert_eq!(overridden.setting_value("iHackingMaxWords"), Some(&Setting::Int(12)));
         assert_eq!(overridden.setting_value("iHackingMinWords"), Some(&Setting::Int(3)));
         assert_eq!(overridden.setting_value("fSneakSoundsMult"), Some(&Setting::Float(2.5)));
         assert_eq!(overridden.setting_value("sNoFastTravelCombat"), Some(&Setting::Str("Blocked!".into())));
