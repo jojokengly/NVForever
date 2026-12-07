@@ -5267,6 +5267,7 @@ pub(crate) mod tests {
         residents.core.ai.add(game, actor).unwrap();
         residents
     }
+
     use super::{carries_cell, drawn_twice, level_for, newly_loaded, package_cells, recently_loaded, RunEnd, StopRun, RECENTLY_LOADED_HOURS};
     use crate::world::CellKey;
     use fnv_ai::ProcessLevel;

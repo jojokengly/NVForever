@@ -565,13 +565,7 @@ impl Game<'_> {
         // 2026-11-07, #1799].
         let mut attacks: HashMap<(FormId, FormId), bool> = HashMap::new();
         for (victim, mut foes) in fights {
-            foes.retain(|&(foe, _)| {
-                if victim == FormId::PLAYER_REF {
-                    !self.unprovoked_scripted_fight(foe, victim)
-                } else {
-                    !self.allies_stay_out(victim, foe)
-                }
-            });
+            foes.retain(|&(foe, _)| !self.allies_stay_out(victim, foe));
             if foes.is_empty() {
                 continue;
             }

@@ -19037,7 +19037,7 @@ order = [[
   { re = 'fast travel: to Primm \(0x000CDF46\): arrive at its linked reference 0x00169225', label = "the destination is the marker's linked reference" },
   "pipboy: down",
   { re = 'fast travel: \d+\.\d\d hours passed', label = "the clock moved on by the travel time" },
-  { re = 'travel: memory before it: process private \d+ MB, system commit \d+ of \d+ MB, RAM \d+ of \d+ MB free', label = "the memory before the travel is in the log (#5687)" },
+  { re = 'travel: memory before it: process private (\d+ MB|unknown), system commit (\d+ of \d+ MB|unknown), RAM (\d+ of \d+ MB free|unknown)', label = "the memory before the travel is in the log, its figures or 'unknown' where the platform has none (#5687)" },
   { re = 'travel to worldspace 000DA726 \(WastelandNV\): feet \(-564\d\d, -531\d\d', label = "the player stands at Primm's arrival marker" },
 ]]
 
@@ -43024,7 +43024,7 @@ manual = "pitch_level.png, pitch_up60.png, pitch_down60.png, walk_up60.png, walk
 
 [[scenario]]
 name = "patrol-ends-on-a-bench"
-source = "#5912 (report R-U9X24742): Pvt. Christina Morales (PrivateMoralesRef 0x000E8F64) runs a default patrol (DefaultPatrolCasual in the report, DefaultPatrolWeaponDrawn at noon) to her linked reference, the bench 0x000FC46F (VBench01, no patrol idle time), in the Camp McCarran terminal; a patrol that ends at furniture uses it (fnv_ai::carry::Ai::patrol_on) [hypothesis; observer check 5912-patrol-ending-at-a-bench]"
+source = "#5912 (report R-U9X24742): Pvt. Christina Morales (PrivateMoralesRef 0x000E8F64) runs a default patrol (DefaultPatrolCasual in the report, DefaultPatrolWeaponDrawn at noon) to her linked reference, the bench 0x000FC46F (VBench01, no patrol idle time), in the Camp McCarran terminal; a patrol that ends at furniture uses it (fnv_ai::carry::Ai::patrol_on) [observed in the original: she sits, capture o36d_morales_5912]"
 note = "Before the fix she walked to the bench (`walks to ... (patrol point 0x000FC46F)`) and stood beside it."
 areas = ["ai", "packages"]
 paths = ["crates/fnv-ai/src/carry.rs"]
