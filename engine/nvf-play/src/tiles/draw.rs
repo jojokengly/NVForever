@@ -1265,8 +1265,10 @@ fn piece_from_item(ui: &Ui, item: &layout::DrawItem, whole: bool, strip: bool, r
     let mut alpha = (item.alpha / 255.0).clamp(0.0, 1.0) as f32;
     // A faint fill reads as the hand-built highlights' does, whose alpha is put through
     // the same curve (`crate::menu::look`, `crate::message_menu`) [design: not compared
-    // with a shot of the original, none shows a highlight yet].
-    if matches!(item.kind, Kind::Hotrect) {
+    // with a shot of the original, none shows a highlight yet]. Explicit-alpha background
+    // hotrects (e.g. MAPMO `CleanBackground/Background`) keep linear alpha so their fill
+    // matches adjacent `<image>` fade strips seamlessly.
+    if matches!(item.kind, Kind::Hotrect) && tile.get(layout::HOTRECT_FILL).is_some_and(Value::truthy) {
         alpha = alpha.powf(2.2);
     }
     let turn = match &look {
@@ -1771,7 +1773,7 @@ pub fn turned(piece: &Piece) -> UiTransform {
     match piece.turn {
         Some(turn) => {
             let (x, y) = turn.shift(piece.rect.width, piece.rect.height);
-            UiTransform { translation: Val2::new(u(f(x)), u(f(y))), rotation: Rot2::radians(f(turn.angle)), ..default() }
+            UiTransform { translation: Val2::new(u(f(x)), u(f(y))), rotation: Rot2::radians(f(-turn.angle)), ..default() }
         }
         None => UiTransform::IDENTITY,
     }
@@ -4089,11 +4091,11 @@ mod tests {
         assert_eq!(of("Word").turn, None, "texts are not turned");
         assert_eq!(of("Still").turn, None);
         assert_eq!(turned(of("Still")), UiTransform::IDENTITY);
-        // About its top left a quarter: moved by the shift the layout works out.
+        // About its top left a quarter (+pi/2 CCW): moved by the shift the layout works out.
         let mut corner = arrow.clone();
         corner.turn = Some(layout::Turn { angle: std::f64::consts::FRAC_PI_2, pivot: (0.0, 0.0) });
         let (x, y) = corner.turn.unwrap().shift(20.0, 30.0);
-        assert!((x - -25.0).abs() < 1e-9 && (y - -5.0).abs() < 1e-9, "({x}, {y})");
+        assert!((x - 5.0).abs() < 1e-9 && (y - -25.0).abs() < 1e-9, "({x}, {y})");
         assert_eq!(turned(&corner).translation, Val2::new(u(f(x)), u(f(y))));
         // Turned further, same look and size: in place.
         assert_eq!(change(arrow, &corner), Change::InPlace);
@@ -5071,6 +5073,58 @@ mod tests {
             let tid = ui.find_tile(&format!("StatsMenu/SM_MainRect/stats_headline_v1/{child}")).unwrap();
             assert!(hidden.iter().all(|p| p.tile != tid), "alpha=0 must suppress {child}");
         }
+    }
+
+    #[test]
+    fn mapmo_clean_background_paints_dark_hotrect_fill_and_aligns_ccw_fuzzy_edges() {
+        let xml = r#"<menu name="BarterMenu">
+            <rect name="CleanBackground">
+                <locus>1</locus><x>100</x><y>80</y><width>400</width><height>300</height><alpha>255</alpha>
+                <hotrect name="Background">
+                    <x>0</x><y>0</y><width>400</width><height>300</height>
+                    <alpha><copy src="parent" trait="alpha"/><div>2</div></alpha>
+                    <brightness>0</brightness>
+                </hotrect>
+                <image name="FuzzyL">
+                    <filename>mapmo\fuzzy.dds</filename>
+                    <alpha><copy src="sibling(Background)" trait="alpha"/></alpha>
+                    <brightness>0</brightness>
+                    <width>300</width><height>15</height>
+                    <x>-15</x><y>300</y>
+                    <rotateangle>1.5707963267948966</rotateangle>
+                </image>
+                <image name="FuzzyR">
+                    <filename>mapmo\fuzzy.dds</filename>
+                    <alpha><copy src="sibling(Background)" trait="alpha"/></alpha>
+                    <brightness>0</brightness>
+                    <width>300</width><height>15</height>
+                    <x>415</x><y>0</y>
+                    <rotateangle>-1.5707963267948966</rotateangle>
+                </image>
+            </rect>
+        </menu>"#;
+        let src = MemSource::default().with("barter.xml", xml);
+        let mut ui = Ui::new();
+        let menu = ui.load_menu(&src, "barter.xml").unwrap();
+        ui.update();
+        let measure = |_: f64, _: &str, _: Option<f64>| (0.0, 0.0);
+        let drawn = pieces(&ui, menu, &measure, Select::Whole { kept: &[], strip: None }, true).0;
+        let bg = drawn.iter().find(|p| ui.tile(p.tile).name == "Background").expect("Background fill box");
+        assert_eq!(bg.look, Look::Box);
+        assert!((bg.colour[3] - 0.5).abs() < 1e-4, "linear alpha matches fuzzy border: {}", bg.colour[3]);
+        assert_eq!(bg.colour[..3], [0.0, 0.0, 0.0], "darkened by brightness 0");
+
+        let fuzzy_l = drawn.iter().find(|p| ui.tile(p.tile).name == "FuzzyL").expect("FuzzyL");
+        let corners_l = fuzzy_l.turn.expect("FuzzyL turned").corners(fuzzy_l.rect);
+        let min_y_l = corners_l.iter().map(|c| c.1).fold(f64::INFINITY, f64::min);
+        let max_y_l = corners_l.iter().map(|c| c.1).fold(f64::NEG_INFINITY, f64::max);
+        assert!((min_y_l - 80.0).abs() < 1e-4 && (max_y_l - 380.0).abs() < 1e-4, "FuzzyL must span Background height [80, 380], got [{min_y_l}, {max_y_l}]");
+
+        let fuzzy_r = drawn.iter().find(|p| ui.tile(p.tile).name == "FuzzyR").expect("FuzzyR");
+        let corners_r = fuzzy_r.turn.expect("FuzzyR turned").corners(fuzzy_r.rect);
+        let min_y_r = corners_r.iter().map(|c| c.1).fold(f64::INFINITY, f64::min);
+        let max_y_r = corners_r.iter().map(|c| c.1).fold(f64::NEG_INFINITY, f64::max);
+        assert!((min_y_r - 80.0).abs() < 1e-4 && (max_y_r - 380.0).abs() < 1e-4, "FuzzyR must span Background height [80, 380], got [{min_y_r}, {max_y_r}]");
     }
 
 }
