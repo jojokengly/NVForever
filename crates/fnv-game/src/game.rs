@@ -8608,6 +8608,11 @@ impl<'a> Game<'a> {
                 // OnActivate set was read on the next line of the script that called
                 // `Activate player 1`, `L5.quest.ref_activation`].
                 let ran = self.ref_event(target, event::ON_ACTIVATE, Some(Value::Ref(actor.0)), Some(actor));
+                // A control panel's door opens from its GameMode block, which a guest's game
+                // does not run for a world reference (`crate::coop_services`).
+                if mode == ActMode::Hand && actor == FormId::PLAYER_REF {
+                    self.guest_panel_activated(target);
+                }
                 Ok(serde_json::json!({"result": "script", "ran": ran}))
             }
             ActMode::Hand | ActMode::Block | ActMode::Default => self.default_activation(actor, target, mode == ActMode::Hand),
