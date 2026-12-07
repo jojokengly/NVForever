@@ -2630,3 +2630,7 @@ name = "한국어"
 "{name} challenges anyone to five finger fillet for {n} caps" = "{name}이 판돈 {n} 캡의 손가락 게임 상대를 모집합니다"
 "{name} races {foe} at five finger fillet for {n} caps: {state}, {s} s" = "{name}이 {foe}와 판돈 {n} 캡의 손가락 게임 대결 중: {state}, {s} 초"
 "{name}'s darts{stake}:" = "{name}의 다트{stake}:"
+
+# [design; engine/nvforever/src/upscaler.rs] MetalFX unavailable reasons (#4937).
+"MetalFX needs macOS and the Metal renderer" = "MetalFX에는 macOS와 Metal 렌더러가 필요합니다"
+"MetalFX could not start on this GPU; FSR 3.1 draws instead" = "이 GPU에서 MetalFX를 시작할 수 없어 대신 FSR 3.1로 렌더링합니다"

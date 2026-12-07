@@ -513,7 +513,7 @@ mod tests {
                 Window { resolution: bevy::window::WindowResolution::new(1280, 720), ..default() },
                 PrimaryWindow,
             ));
-            let old_layout = (WIDE, crate::cjk_font::revision().wrapping_sub(1));
+            let old_layout = (WIDE.extend(1.0), crate::cjk_font::revision().wrapping_sub(1));
             let tip = app.world_mut().spawn(Tip {
                 text: "Loading tip".into(),
                 style: TipStyle::FALLBACK,
@@ -523,7 +523,7 @@ mod tests {
             app.update();
             assert!(app.world().get_entity(old).is_err());
             let new_layout = app.world().get::<Tip>(tip).unwrap().drawn_for.unwrap();
-            assert_eq!(new_layout.0, WIDE);
+            assert_eq!(new_layout.0.truncate(), WIDE);
             assert_ne!(new_layout, old_layout);
         });
     }
