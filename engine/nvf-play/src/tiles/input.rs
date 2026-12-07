@@ -934,6 +934,14 @@ pub(crate) fn mods_input_root(rt: &crate::script::Runtime, requested: bool, moda
     }
 }
 
+pub(crate) fn pause_overlay_input_root(rt: &crate::script::Runtime, requested: bool, modal: bool) -> Option<fnv_ui::TileId> {
+    if requested && !modal && super::mods::pause_overlay_active(&rt.game.ui_tree) {
+        rt.initialized_start_menu(super::mods::StartSurface::Pause)
+    } else {
+        None
+    }
+}
+
 pub(crate) fn feed(
     mut script: ResMut<ScriptState>,
     menus: Res<super::vanilla::TileMenus>,
@@ -988,10 +996,16 @@ pub(crate) fn feed(
     // T11: the pause menu's Mods page takes the pointer and keys for the start menu's
     // tiles (`super::mods`); the test aid's pointer is then the page's, not the HUD's.
     let paused_now = paused.as_ref().is_some_and(|p| p.0);
-    let mods_requested = menus.start && paused_now && page.as_deref() == Some(&crate::pause::Page::Mods)
-        && !main_menu.as_ref().is_some_and(|m| m.open) && !loading.as_ref().is_some_and(|l| l.active());
+    let pause_visible = menus.start
+        && paused_now
+        && !main_menu.as_ref().is_some_and(|m| m.open)
+        && !loading.as_ref().is_some_and(|l| l.active());
+    let mods_requested = pause_visible && page.as_deref() == Some(&crate::pause::Page::Mods);
+    let pause_overlay_requested = pause_visible && page.as_deref() == Some(&crate::pause::Page::Main);
     let modal = paused_now && rt.game.menu == Some(fnv_game::game::menus::MESSAGE);
     let mods_root = mods_input_root(rt, mods_requested, modal);
+    let pause_overlay_root = pause_overlay_input_root(rt, pause_overlay_requested, modal);
+    let start_root = mods_root.or(pause_overlay_root);
     let mods_page = mods_root.is_some();
     let dialog_menu = inputs.dialog.as_ref().filter(|_| !modal).and_then(|d| d.taking(&rt.game, paused_now));
     if modal {
@@ -999,10 +1013,10 @@ pub(crate) fn feed(
             taking.extend(rt.game.ui_tree.menu(super::menus::MESSAGE_MENU));
         }
     } else {
-        taking.extend(hud_input_menu(&rt.game, menus.hud, mods_requested, aid_at.is_some()));
+        taking.extend(hud_input_menu(&rt.game, menus.hud, mods_requested || pause_overlay_root.is_some(), aid_at.is_some()));
         taking.extend(dialog_menu);
         taking.extend(inputs.taking(*menus, &rt.game, inventory.as_ref().is_some_and(|i| i.ready.is_some())));
-        taking.extend(mods_root);
+        taking.extend(start_root);
     }
     // MCM reads a click in two frames running (`fnv_ui::input::Pointer::click_steps`).
     rt.game.ui_pointer.click_steps = if mods_page { 2 } else { 1 };
@@ -1179,7 +1193,7 @@ pub(crate) fn feed(
     // input, do not route keyboard letters/arrows into tile `_PCButton_*` / `xleft`/`xright`
     // bindings (script key-down handlers still receive every physical scancode via
     // `script_input`).
-    if mods_page && super::mods::text_input_active(&rt.game.ui_tree) {
+    if start_root.is_some() && super::mods::text_input_active(&rt.game.ui_tree) {
         input.keys.clear();
         input.pads.retain(|p| !matches!(p.as_str(), "xup" | "xdown" | "xleft" | "xright"));
     }
@@ -1194,7 +1208,7 @@ pub(crate) fn feed(
     }
     // The Mods page is drawn by the `locus` rule (`super::layout::layout_by_locus`): the
     // pointer is matched against the same places.
-    if let (true, [menu]) = (mods_page, taking.as_slice()) {
+    if let (true, [menu]) = (start_root.is_some(), taking.as_slice()) {
         input.resolved = Some(fnv_ui::input::hit_candidates_by_locus(&rt.game.ui_tree, *menu, &no_measure));
     }
     // A frame's own clicks are for the screen up now; a script's kept theirs when queued.
@@ -1961,5 +1975,27 @@ End"#
                 assert_eq!(game.other.jip12.item_menus.get(&code).map(|v| v.filter), Some([1, 1]));
             }
         }
+    }
+
+    #[test]
+    fn pause_overlay_input_root_activates_only_when_start_menu_overlay_takes_over_pause() {
+        let mut state = ScriptState::over_no_plugins();
+        let rt = state.rt.as_mut().unwrap();
+        let src = fnv_ui::MemSource::default().with(
+            r"menus\options\start_menu.xml",
+            r#"<menu name="StartMenu"><class>&StartMenu;</class><_HelpMenu+Visible>0</_HelpMenu+Visible><rect name="NOGLOW_BRANCH"><rect name="main_container"><_enabled>1</_enabled></rect></rect></menu>"#,
+        );
+        let root = rt.game.ui_tree.load_menu(&src, r"menus\options\start_menu.xml").unwrap();
+        rt.game.ui_tree.update();
+        rt.start_surface = Some((super::super::mods::StartSurface::Pause, root));
+
+        assert_eq!(pause_overlay_input_root(rt, true, false), None, "inactive overlay leaves Pause column in control");
+        assert_eq!(mods_input_root(rt, true, false), None, "Pause surface never triggers Mods auto-click root");
+
+        rt.game.ui_tree.set_float("StartMenu/_HelpMenu+Visible", 1.0);
+        rt.game.ui_tree.update_values();
+        assert_eq!(pause_overlay_input_root(rt, true, false), Some(root), "active Help overlay routes StartMenu pointer input on Page::Main");
+        assert_eq!(pause_overlay_input_root(rt, true, true), None, "modal MessageBox still overrides overlay");
+        assert_eq!(pause_overlay_input_root(rt, false, false), None, "unrequested surface stays None");
     }
 }

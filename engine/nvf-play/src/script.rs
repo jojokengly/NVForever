@@ -369,7 +369,7 @@ pub struct Runtime {
     /// `MenuMode 1001` block still runs once with the button pressed). The menu and the
     /// box that was in front.
     closing: Option<(u16, Option<fnv_game::game::BoxIdentity>)>,
-    start_surface: Option<(crate::tiles::mods::StartSurface, fnv_ui::TileId)>,
+    pub(crate) start_surface: Option<(crate::tiles::mods::StartSurface, fnv_ui::TileId)>,
     /// A Pause message owned this frame's inputs, even if its answer closed it.
     pause_message_input: bool,
     /// The game in place is a save's, not a new game's: its clock is the save's (the

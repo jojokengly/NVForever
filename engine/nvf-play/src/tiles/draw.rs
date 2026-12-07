@@ -2520,7 +2520,7 @@ fn start_menu(commands: &mut Commands, script: &ScriptState, page: Option<&crate
         drawn.counts = counts;
     }
     // In the middle of the view, as the pause menu's page under it (`crate::pause`).
-    let z = if mods { super::mods::MODS_Z } else { super::mods::PAUSE_OVERLAY_Z };
+    let z = super::mods::pause_overlay_z(ui, mods);
     paint(commands, drawn, pieces, Target::window(scale, z).in_frame(interface::MIDDLE), Brightness::File, heading, ui, kit, nodes, glyphs);
 }
 

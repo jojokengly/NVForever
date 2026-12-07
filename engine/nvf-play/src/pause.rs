@@ -1021,6 +1021,9 @@ enum Entry {
     /// session's rules), between Co-op and Photo Mode [design, 2026-11-30].
     LobbyPage,
     Settings,
+    /// The original's Help entry: fires `OnMenuClick` on `StartMenu/NOGLOW_BRANCH/main_container/lb_item_hotrect`
+    /// so help-menu mods (e.g. Modern Help Menu) open cleanly; harmless no-op when unmodded.
+    Help,
     /// Where the original has Help, under the player's Replace Help With Console tweak: the
     /// game goes on and the console opens [design: docs/design/tweaks.md].
     Console,
@@ -1042,6 +1045,8 @@ fn entries(mods: bool, console: bool, coop: bool) -> Vec<Entry> {
     v.push(Entry::Settings);
     if console {
         v.push(Entry::Console);
+    } else {
+        v.push(Entry::Help);
     }
     if mods {
         v.push(Entry::Mods);
@@ -1060,6 +1065,7 @@ impl Entry {
             Entry::Lobby => "Co-op",
             Entry::LobbyPage => "Lobby",
             Entry::Settings => "Settings",
+            Entry::Help => "Help",
             Entry::Console => CONSOLE_LABEL,
             Entry::Mods => MODS_LABEL,
             Entry::Quit => "Quit",
@@ -4348,6 +4354,12 @@ fn choose(
     // Under the main menu the first page is the main menu's own (`crate::main_menu`): its
     // pages come from here, and going back shows it again.
     let under_main = main_menu.as_ref().is_some_and(|m| m.open);
+    let pause_overlay = *page == Page::Main
+        && !under_main
+        && script
+            .as_deref()
+            .and_then(|s| s.rt.as_ref())
+            .is_some_and(|rt| crate::tiles::mods::pause_overlay_active(&rt.game.ui_tree));
     let mods = mods.is_some_and(|m| m.0);
     let coop_on = coop_switch.is_some_and(|s| s.on);
     let entries = entries(mods, console_entry, coop_on);
@@ -4882,7 +4894,7 @@ fn choose(
                 }
             }
             (PointerState::Hovered, PauseButton::LoadRow(i), Page::Load { selected }) if moved && view.delete_ask.is_none() => *selected = *i,
-            (PointerState::Hovered, PauseButton::Column(i), Page::Main) if moved && view.confirm.is_none() && !under_main => view.main_selected = *i,
+            (PointerState::Hovered, PauseButton::Column(i), Page::Main) if moved && view.confirm.is_none() && !under_main && !pause_overlay => view.main_selected = *i,
             (PointerState::Hovered, PauseButton::Confirm(i), Page::Main) if moved && view.confirm.is_some() => view.confirm = Some(*i),
             _ => {}
         }
@@ -5135,6 +5147,29 @@ fn choose(
                 sounds.write(UiSound { menu: UiMenu::Pause, event: UiEvent::Picked });
             }
         }
+        Page::Main if pause_overlay => {
+            if keys.just_pressed(KeyCode::Escape) || act("back") {
+                info!("pause menu: closing StartMenu overlay");
+                sounds.write(UiSound { menu: UiMenu::Pause, event: UiEvent::Back });
+                commands.queue(|w: &mut World| {
+                    if w.contains_resource::<crate::script::ScriptState>() {
+                        w.resource_scope(|w, mut script: Mut<crate::script::ScriptState>| {
+                            if let Some(rt) = script.rt.as_mut() {
+                                if w.contains_resource::<crate::sim::SimState>() {
+                                    w.resource_scope(|_, mut sim: Mut<crate::sim::SimState>| {
+                                        crate::script::with_world(rt, &mut sim, |rt| {
+                                            crate::tiles::mods::close_pause_overlay(&mut rt.game);
+                                        });
+                                    });
+                                } else {
+                                    crate::tiles::mods::close_pause_overlay(&mut rt.game);
+                                }
+                            }
+                        });
+                    }
+                });
+            }
+        }
         Page::Main => {
             let n = entries.len();
             let mut take = match clicked {
@@ -5160,6 +5195,8 @@ fn choose(
                 take = Some(Entry::Photo);
             } else if act("mods") && mods {
                 take = Some(Entry::Mods);
+            } else if act("help") && entries.contains(&Entry::Help) {
+                take = Some(Entry::Help);
             } else if act("lobby-page") && entries.contains(&Entry::LobbyPage) {
                 take = Some(Entry::LobbyPage);
             } else if (act("lobby") || act("coop")) && entries.contains(&Entry::Lobby) {
@@ -5219,6 +5256,27 @@ fn choose(
                     Some(l) => l.open(crate::lobby::Mode::Options),
                     None => warn!("pause menu: co-op is not in this build"),
                 },
+                Some(Entry::Help) => {
+                    info!("pause menu: help");
+                    commands.queue(|w: &mut World| {
+                        if w.contains_resource::<crate::script::ScriptState>() {
+                            w.resource_scope(|w, mut script: Mut<crate::script::ScriptState>| {
+                                if let Some(rt) = script.rt.as_mut() {
+                                    let ran = if w.contains_resource::<crate::sim::SimState>() {
+                                        w.resource_scope(|_, mut sim: Mut<crate::sim::SimState>| {
+                                            crate::script::with_world(rt, &mut sim, |rt| {
+                                                crate::tiles::mods::click_pause_help(&mut rt.game)
+                                            })
+                                        })
+                                    } else {
+                                        crate::tiles::mods::click_pause_help(&mut rt.game)
+                                    };
+                                    info!("pause menu: help click dispatched ({ran} JIP handlers)");
+                                }
+                            });
+                        }
+                    });
+                }
                 Some(Entry::Console) => {
                     info!("pause menu: console (tweak)");
                     commands.queue(|w: &mut World| {
@@ -7638,11 +7696,11 @@ pub(crate) mod tests {
     #[test]
     fn the_mods_entry_stands_before_quit_only_when_a_mod_added_one() {
         let labels = |mods| entries(mods, false, true).iter().map(|e| e.label()).collect::<Vec<_>>();
-        assert_eq!(labels(false), ["Continue", "Save", "Load", "Co-op", "Lobby", "Photo Mode", "Settings", "Quit"]);
-        assert_eq!(labels(true), ["Continue", "Save", "Load", "Co-op", "Lobby", "Photo Mode", "Settings", "Mods", "Quit"]);
+        assert_eq!(labels(false), ["Continue", "Save", "Load", "Co-op", "Lobby", "Photo Mode", "Settings", "Help", "Quit"]);
+        assert_eq!(labels(true), ["Continue", "Save", "Load", "Co-op", "Lobby", "Photo Mode", "Settings", "Help", "Mods", "Quit"]);
         // The Co-op switch off: the column has nothing of co-op.
         let off: Vec<&str> = entries(false, false, false).iter().map(|e| e.label()).collect();
-        assert_eq!(off, ["Continue", "Save", "Load", "Photo Mode", "Settings", "Quit"]);
+        assert_eq!(off, ["Continue", "Save", "Load", "Photo Mode", "Settings", "Help", "Quit"]);
         assert!(Page::Mods.opened_by("Mods"));
         assert!(!Page::Mods.opened_by("Settings"));
         assert_eq!(Page::Mods.settings_row(), None);
