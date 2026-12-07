@@ -357,13 +357,15 @@ fn place(tile: &Tile, kind: &Kind, parent: Context, measure: &Measure<'_>) -> Co
             _ if tile.get(OWN_ALPHA).is_some_and(Value::truthy) => number(tile, "alpha", 255.0).clamp(0.0, 255.0),
             Kind::Hotrect if parent.t15 => parent.alpha,
             // Under StartMenu / `Locus::Full` mod overlay screens (e.g. Dialogue History's
-            // `DHDateListTemplate` / `DHDialogueBoxTemplate` / `DHDropListTemplate`), an
+            // `DHDateListTemplate` / `DHDialogueBoxTemplate` / `DHDropListTemplate`) and
+            // HUD mod overlays (`ClipMode::ClipWindowOnly`, e.g. Loot Menu's `Item1..Item8`
+            // `<rect>` containers including `text_box.xml`'s `<alpha> 0 </alpha>`), an
             // uncolored `<rect>` container matches `<hotrect>` non-inheriting alpha with no
-            // `alpha <= 0` discontinuity; non-`Locus::Full` menus (`VATSMenu`, `HUDMainMenu`,
+            // `alpha <= 0` discontinuity; standard menus (`VATSMenu`, vanilla `HUDMainMenu`,
             // `DialogMenu`, `ContainerMenu`, `StatsMenu`, etc.) keep alpha products unchanged.
             Kind::Rect
-                if parent.t15
-                    && matches!(parent.locus, Locus::Full)
+                if ((parent.t15 && matches!(parent.locus, Locus::Full))
+                    || matches!(parent.clip_mode, ClipMode::ClipWindowOnly))
                     && !["red", "green", "blue"].iter().any(|n| tile.get(n).is_some()) =>
             {
                 parent.alpha
@@ -1058,5 +1060,49 @@ mod tests {
             // continuously inherit parent alpha (255) across 2 -> 1 -> 0 with no discontinuity.
             assert!((alpha_of(&ui, &layout_by_locus(&ui, root, &measure, true)) - 255.0).abs() < 1e-6);
         }
+    }
+
+    #[test]
+    fn hud_overlay_preserves_child_alpha_under_uncolored_alpha_zero_rect_while_honoring_visible_and_color() {
+        // Mirror Loot Menu's `Item1..Item8` `<rect>` rows including `text_box.xml` (`<alpha>0</alpha>`)
+        // wrapping `<text name="lm_button_text">` (`<alpha>255</alpha>`).
+        let (mut ui, root) = tree(
+            r#"<menu name="HUDMainMenu">
+              <rect name="lootmenu"><locus>1</locus><visible>1</visible>
+                <rect name="Item1"><visible>1</visible><alpha>0</alpha>
+                  <text name="lm_button_text"><alpha>255</alpha><string>Stimpak (2)</string></text>
+                </rect>
+                <rect name="ItemHidden"><visible>0</visible><alpha>0</alpha>
+                  <text name="hidden_text"><alpha>255</alpha><string>Hidden</string></text>
+                </rect>
+                <rect name="Colored"><visible>1</visible><red>255</red><green>255</green><blue>255</blue><alpha>0</alpha>
+                  <text name="colored_text"><alpha>255</alpha><string>Muted</string></text>
+                </rect>
+              </rect>
+            </menu>"#,
+        );
+        let measure = |_: f64, s: &str, _: Option<f64>| (s.len() as f64 * 10.0, 20.0);
+        let lootmenu = ui.find_tile("HUDMainMenu/lootmenu").unwrap();
+        let items = layout_hud_overlay(&ui, lootmenu, &measure, false);
+
+        // (a) Uncolored alpha-0 `<rect>` in `layout_hud_overlay` preserves child `<text>` alpha 255.
+        let row = items.iter().find(|i| ui.tile(i.tile).name == "lm_button_text").expect("Item1 text drawn");
+        assert_eq!(row.alpha, 255.0);
+
+        // (b) `<visible>0</visible>` still hides descendants.
+        assert!(items.iter().all(|i| ui.tile(i.tile).name != "hidden_text"));
+
+        // (c) Colored `<rect>` retains alpha multiplication (0.0), and standard `layout()` is unchanged.
+        let colored = items.iter().find(|i| ui.tile(i.tile).name == "colored_text").expect("colored child present");
+        assert_eq!(colored.alpha, 0.0);
+        let standard = layout(&ui, root, &measure, false);
+        assert_eq!(standard.iter().find(|i| ui.tile(i.tile).name == "lm_button_text").unwrap().alpha, 0.0);
+
+        // Toggling Item1 visible to 0 hides its text immediately.
+        let item1 = ui.find_tile("HUDMainMenu/lootmenu/Item1").unwrap();
+        ui.set_trait(item1, "visible", Value::Num(0.0));
+        ui.update();
+        let after_hide = layout_hud_overlay(&ui, lootmenu, &measure, false);
+        assert!(after_hide.iter().all(|i| ui.tile(i.tile).name != "lm_button_text"));
     }
 }
