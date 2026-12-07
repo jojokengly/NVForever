@@ -1136,9 +1136,11 @@ fn system_colour(v: &Value) -> Option<[f32; 3]> {
             // `&terminal;`, `&mainmenu;` and unknown names: the HUD's colour [hypothesis].
             _ => Some(rgb(interface::hud_rgb())),
         },
-        // [observed: private jobs hud_jip file_0032, hud_hardcore2 hc4-hc5]
+        // [observed: private jobs hud_jip file_0032, hud_hardcore2 hc4-hc5; documented: GECK wiki
+        // Color UI directives: 1=HUDMain, 2=HUDAlt, 4=PipBoy]
         Value::Num(n) if *n == 1.0 => Some(rgb(interface::hud_rgb())),
         Value::Num(n) if *n == 2.0 => Some(alt()),
+        Value::Num(n) if *n == 4.0 => Some(rgb(interface::pipboy_rgb())),
         // Other nonzero IDs retain the HUD colour [hypothesis: menu-xml.md §3.1.2].
         Value::Num(n) if *n != 0.0 => Some(rgb(interface::hud_rgb())),
         _ => None,
@@ -1835,12 +1837,30 @@ fn spawn_piece(p: &mut ChildSpawnerCommands, piece: &Piece, ctx: &Ctx<'_>, pictu
     Some(outer)
 }
 
+/// [design] A positive hairline box/picture (`>= 0.1` interface units, e.g. VUI+
+/// `_line_thickness = 960/1080 = 0.8889` on the 1:1 Pip-Boy device canvas) can collapse to
+/// 0 physical pixels under Taffy's edge rounding when its origin sits on a half-pixel
+/// (`round(917.5) == round(918.389) == 918`, as on `stats_icon_separator_vert/fade`). Keep
+/// unturned authored hairlines at least 1 pixel thick while preserving `0.0` segments.
+fn painted_extent(extent: f64, scale: f32) -> f64 {
+    if extent >= 0.1 && scale.is_finite() && scale > 0.0 {
+        extent.max(1.0 / f64::from(scale))
+    } else {
+        extent
+    }
+}
+
 fn spawn_unturned(p: &mut ChildSpawnerCommands, piece: &Piece, ctx: &Ctx<'_>, picture: Option<SizedPicture>, baked: Option<Baked>, strip: Option<StripWindow>, model: Option<model::Prepared>) -> Option<Entity> {
     let r = piece.rect;
     let (dx, dy) = piece.clip.map_or((0.0, 0.0), |c| (c.left, c.top));
     let [cr, cg, cb, ca] = piece.colour;
     let colour = Color::srgba(cr, cg, cb, ca);
-    let node = at(f(r.left - dx), f(r.top - dy), f(r.width), f(r.height));
+    let (w, h) = if piece.turn.is_none() && matches!(piece.look, Look::Box | Look::Picture { .. }) {
+        (painted_extent(r.width, ctx.scale), painted_extent(r.height, ctx.scale))
+    } else {
+        (r.width, r.height)
+    };
+    let node = at(f(r.left - dx), f(r.top - dy), f(w), f(h));
     match &piece.look {
         Look::Box => Some(p.spawn((node, BackgroundColor(colour), Ink::Fill, Pickable::IGNORE)).id()),
         Look::Picture { fit, .. } => {
@@ -5125,6 +5145,23 @@ mod tests {
         let min_y_r = corners_r.iter().map(|c| c.1).fold(f64::INFINITY, f64::min);
         let max_y_r = corners_r.iter().map(|c| c.1).fold(f64::NEG_INFINITY, f64::max);
         assert!((min_y_r - 80.0).abs() < 1e-4 && (max_y_r - 380.0).abs() < 1e-4, "FuzzyR must span Background height [80, 380], got [{min_y_r}, {max_y_r}]");
+    }
+
+    #[test]
+    fn hairline_pictures_preserve_at_least_one_pixel_so_half_pixel_corners_do_not_collapse() {
+        // VUI+ 1080p `_line_thickness = 960/1080 = 0.8889` on the 1:1 Pip-Boy device canvas
+        // (`scale = 1.0`): `stats_icon_separator_vert/fade` sits at `left = 917.5`, where
+        // unguarded Taffy rounding (`round(917.5) == round(918.389) == 918`) collapsed its
+        // width to 0 px.
+        let w = painted_extent(960.0 / 1080.0, 1.0);
+        assert!((w - 1.0).abs() < 1e-9);
+        assert_eq!((917.5_f64 + w).round() - 917.5_f64.round(), 1.0);
+        // Zero-length segments (such as `stats_icon_separator_vert/line` when height == fade)
+        // remain 0, and vanilla thickness (2.0) is unchanged.
+        assert_eq!(painted_extent(0.0, 1.0), 0.0);
+        assert_eq!(painted_extent(2.0, 1.0), 2.0);
+        // At 1080p desktop scale (1.125 px/unit), 960/1080 is already 1.0 px.
+        assert!((painted_extent(960.0 / 1080.0, 1.125) - (960.0 / 1080.0)).abs() < 1e-6);
     }
 
 }

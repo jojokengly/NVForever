@@ -552,13 +552,16 @@ fn walk_subtree(ui: &Ui, root: TileId, context: Context, measure: &Measure<'_>, 
         }
         let kind = kind(tile);
         let context = place(tile, &kind, parent, measure);
-        // Leaf non-target `<hotrect>` tiles with explicit `<alpha>` and no `<filename>`
-        // (e.g. MAPMO `CleanBackground/Background`) paint as filled boxes [design].
+        // Leaf non-target `<hotrect>` tiles with explicit `<alpha>`, no `<filename>`, and either
+        // their own `<systemcolor>` or dark `<brightness>0</brightness>` (e.g. MAPMO
+        // `CleanBackground/Background`, both dark and colorized) paint as filled boxes while
+        // ordinary unmarked highlight hotrects keep drawing nothing until `HOTRECT_FILL` [design].
         let explicit_fill = matches!(kind, Kind::Hotrect)
             && tile.get("alpha").is_some()
             && tile.get("filename").is_none()
             && !tile.get("target").is_some_and(Value::truthy)
-            && !tile.children.iter().any(|&c| ui.tile(c).live);
+            && !tile.children.iter().any(|&c| ui.tile(c).live)
+            && (tile.get("systemcolor").is_some() || number(tile, "brightness", 255.0) == 0.0);
         let fill = matches!(kind, Kind::Hotrect) && (tile.get(HOTRECT_FILL).is_some_and(Value::truthy) || explicit_fill);
         if fill || !matches!(kind, Kind::Menu | Kind::Hotrect) {
             let alpha = if explicit_fill && !tile.get(OWN_ALPHA).is_some_and(Value::truthy) {
