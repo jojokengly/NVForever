@@ -205,6 +205,7 @@ struct GlobalsWidthMeasurement {
     wrap: f64,
     font: f64,
     width_write: Option<fnv_ui::TraitWriteSerial>,
+    height_write: Option<fnv_ui::TraitWriteSerial>,
 }
 
 impl GlobalsWidths {
@@ -717,14 +718,16 @@ impl FontKit<'_> {
         }
     }
 
-    /// Hidden Globals samples can supply font metrics to any menu's expressions.
+    /// Hidden Globals samples can supply font metrics (`width` and `height`) to any menu's expressions.
     pub(super) fn write_globals_widths(&mut self, ui: &mut Ui) {
         let mut widths = std::mem::take(&mut self.fonts.globals_widths);
         widths.refresh(ui, || {
             super::menus::texts(ui, ui.globals()).into_iter()
                 .filter(|&id| {
                     let tile = ui.tile(id);
-                    tile.get("width").is_none() || tile.get(fnv_game::ui_hud::MEASURED_MARK).is_some()
+                    tile.get("width").is_none()
+                        || tile.get("height").is_none()
+                        || tile.get(fnv_game::ui_hud::MEASURED_MARK).is_some()
                 })
                 .collect()
         });
@@ -732,9 +735,14 @@ impl FontKit<'_> {
             let tile = ui.tile(id);
             let previous = widths.measured.get(&id);
             let has_width = tile.get("width").is_some();
+            let has_height = tile.get("height").is_some();
             let owns_width = previous.and_then(|m| m.width_write)
                 .is_some_and(|serial| ui.trait_write_serial(id, "width") == Some(serial));
-            if has_width && !owns_width {
+            let owns_height = previous.and_then(|m| m.height_write)
+                .is_some_and(|serial| ui.trait_write_serial(id, "height") == Some(serial));
+            let can_write_width = !has_width || owns_width;
+            let can_write_height = !has_height || owns_height;
+            if !can_write_width && !can_write_height {
                 continue;
             }
             let Some(value) = tile.get("string") else { continue };
@@ -744,24 +752,34 @@ impl FontKit<'_> {
             };
             let font = tile.get("font").map_or(0.0, Value::num);
             let wrap = tile.get("wrapwidth").map_or(0.0, Value::num);
-            if has_width && previous.is_some_and(|m| m.string == string.as_ref() && m.wrap == wrap && m.font == font) {
+            let inputs_unchanged = previous.is_some_and(|m| m.string == string.as_ref() && m.wrap == wrap && m.font == font);
+            if inputs_unchanged && (!can_write_width || has_width) && (!can_write_height || has_height) {
                 continue;
             }
-            let Some(width) = self.automatic_width(font, &string, wrap) else { continue };
+            let Some((width, height)) = self.automatic_size(font, &string, wrap) else { continue };
             let string = string.into_owned();
-            ui.set_trait(id, "width", Value::Num(width));
+            if can_write_width {
+                ui.set_trait(id, "width", Value::Num(width));
+            }
+            if can_write_height {
+                ui.set_trait(id, "height", Value::Num(height));
+            }
             ui.set_trait(id, fnv_game::ui_hud::MEASURED_MARK, Value::Num(1.0));
             widths.measured.insert(id, GlobalsWidthMeasurement {
-                string, wrap, font, width_write: ui.trait_write_serial(id, "width"),
+                string,
+                wrap,
+                font,
+                width_write: can_write_width.then(|| ui.trait_write_serial(id, "width")).flatten(),
+                height_write: can_write_height.then(|| ui.trait_write_serial(id, "height")).flatten(),
             });
         }
         self.fonts.globals_widths = widths;
     }
 
-    fn automatic_width(&mut self, font: f64, string: &str, wrap: f64) -> Option<f64> {
+    fn automatic_size(&mut self, font: f64, string: &str, wrap: f64) -> Option<(f64, f64)> {
         self.load(font);
         let face = self.face(font).filter(|f| f.image.is_some())?;
-        Some(measure(&face.font, self.font_number(font), string, Some(wrap).filter(|w| *w > 0.0)).0)
+        Some(measure(&face.font, self.font_number(font), string, Some(wrap).filter(|w| *w > 0.0)))
     }
 
     /// Write the tile HUD's notice texts' widths (`super::notices::write_widths`), after
