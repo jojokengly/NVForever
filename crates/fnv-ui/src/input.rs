@@ -567,6 +567,11 @@ impl Pointer {
         self.over.filter(|&t| ui.is_live(t))
     }
 
+    /// Whether the current highlight was placed by keyboard/script focus rather than pointer hover.
+    pub fn is_keyed(&self) -> bool {
+        self.keyed
+    }
+
     /// Move `mouseover` focus directly onto `tile` (e.g. when keyboard/script list navigation
     /// changes the selected row outside `<xdown>`/`<xup>`). Returns `true` if the active tile
     /// changed.
@@ -582,6 +587,23 @@ impl Pointer {
         self.keyed = keyed;
         ui.update();
         true
+    }
+
+    /// Clear `mouseover` focus (for example when a list selection transitions to an empty side).
+    /// Returns `true` if a live tile lost focus.
+    pub fn clear_focus(&mut self, ui: &mut Ui) -> bool {
+        let Some(old) = self.over.take() else {
+            self.keyed = false;
+            return false;
+        };
+        self.keyed = false;
+        if ui.is_live(old) {
+            ui.set_trait(old, "mouseover", Value::Num(0.0));
+            ui.update();
+            true
+        } else {
+            false
+        }
     }
 
     /// Whether a step has work left over from the last: `clicked` pulses to end or the

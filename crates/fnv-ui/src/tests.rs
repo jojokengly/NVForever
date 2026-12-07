@@ -2667,3 +2667,183 @@ fn missing_builtin_string_trait_target_matches_standard_omitted_string_traits_on
         assert_eq!(ui.missing_builtin_string_trait_target("globals()/string", count), None);
     }
 }
+
+#[test]
+fn stats_icon_separator_vert_evaluates_exact_vui_prefabs() {
+    let line_xml = r#"
+        <_length> <copy src="globals" trait="_line_thickness"/> </_length>
+        <_width> <copy src="globals" trait="_line_thickness"/> </_width>
+        <_horizontal> 1 </_horizontal>
+        <width>
+            <copy src="me" trait="_length"/>
+            <onlyif src="me" trait="_horizontal"/>
+            <add>
+                <copy src="me" trait="_width"/>
+                <onlyifnot src="me" trait="_horizontal"/>
+            </add>
+        </width>
+        <height>
+            <copy src="me" trait="_length"/>
+            <onlyifnot src="me" trait="_horizontal"/>
+            <add>
+                <copy src="me" trait="_width"/>
+                <onlyif src="me" trait="_horizontal"/>
+            </add>
+        </height>
+        <brightness> <copy src="globals" trait="_text_brightness"/> </brightness>
+        <filename> solid.dds </filename>
+        <texatlas> Interface\InterfaceShared.tai </texatlas>
+    "#;
+    let vfade_xml = r#"
+        <_bottom_to_top> 0 </_bottom_to_top>
+        <height> 60 </height>
+        <_VUI+Fade> 40 </_VUI+Fade>
+        <_x> 0 </_x>
+        <_y> 0 </_y>
+        <brightness> <copy src="globals" trait="_text_brightness"/> </brightness>
+        <width> <copy src="globals" trait="_line_thickness"/> </width>
+        <filename> empty.dds </filename>
+        <texatlas> Interface\InterfaceShared.tai </texatlas>
+        <x> <copy src="me" trait="_x"/> </x>
+        <y>
+            <copy src="me" trait="_y"/>
+            <sub>
+                <copy src="me" trait="height"/>
+                <onlyif src="me" trait="_bottom_to_top"/>
+            </sub>
+        </y>
+        <locus> 1 </locus>
+        <image name="line">
+            <filename> solid.dds </filename>
+            <texatlas> Interface\InterfaceShared.tai </texatlas>
+            <y>
+                <copy src="sibling(fade)" trait="height"/>
+                <onlyif src="parent" trait="_bottom_to_top"/>
+            </y>
+            <width> <copy src="parent" trait="width" /> </width>
+            <height>
+                <copy src="parent" trait="height" />
+                <sub src="sibling(fade)" trait="height" />
+            </height>
+            <alpha> <copy src="parent" trait="alpha" /> </alpha>
+            <brightness> <copy src="parent" trait="brightness" /> </brightness>
+            <red> <copy src="parent" trait="red"/> </red>
+            <green> <copy src="parent" trait="green"/> </green>
+            <blue> <copy src="parent" trait="blue"/> </blue>
+        </image>
+        <image name="fade">
+            <_filename_0> fade_to_bottom.dds </_filename_0>
+            <_filename_1> fade_to_top.dds </_filename_1>
+            <filename>
+                <copy src="parent" trait="_bottom_to_top"/>
+                <copy src="me" trait="_filename_"/>
+            </filename>
+            <texatlas> Interface\InterfaceShared.tai </texatlas>
+            <y>
+                <copy src="sibling" trait="height" />
+                <onlyifnot src="parent" trait="_bottom_to_top"/>
+            </y>
+            <width> <copy src="parent" trait="width" /> </width>
+            <height>
+                <copy src="parent" trait="height" />
+                <min src="parent" trait="_VUI+Fade" />
+            </height>
+            <alpha> <copy src="parent" trait="alpha" /> </alpha>
+            <brightness> <copy src="parent" trait="brightness" /> </brightness>
+            <red> <copy src="parent" trait="red"/> </red>
+            <green> <copy src="parent" trait="green"/> </green>
+            <blue> <copy src="parent" trait="blue"/> </blue>
+        </image>
+    "#;
+    let menu_xml = r#"<menu name="StatsMenu">
+        <rect name="GLOW_BRANCH">
+            <rect name="stats_display_rect">
+                <locus>1</locus><x>400</x><y>80</y><width>500</width><height>500</height>
+                <image name="stats_icon"><visible>0</visible><x>50</x><y>-48</y><width>384</width><height>384</height></image>
+                <image name="stats_icon_separator">
+                    <include src="line.xml"/>
+                    <locus>1</locus>
+                    <visible><copy src="sibling(stats_icon)" trait="visible"/></visible>
+                    <x>15</x>
+                    <y><copy src="sibling(stats_icon)" trait="height"/><mul>0.982</mul><add src="sibling(stats_icon)" trait="y"/></y>
+                    <_length><copy src="parent" trait="width"/><sub>17.5</sub></_length>
+                    <image name="stats_icon_separator_vert">
+                        <include src="vertical_fade_line.xml"/>
+                        <height>40</height>
+                        <_x><copy src="parent" trait="width"/></_x>
+                    </image>
+                </image>
+            </rect>
+        </rect>
+    </menu>"#;
+    let globals = r#"<rect name="Globals"><_line_thickness>3</_line_thickness><_text_brightness>255</_text_brightness></rect>"#;
+    let src = MemSource::default()
+        .with("menus\\globals.xml", globals)
+        .with("menus\\prefabs\\line.xml", line_xml)
+        .with("menus\\prefabs\\vertical_fade_line.xml", vfade_xml)
+        .with("menus\\main\\stats_menu.xml", menu_xml);
+    let mut ui = Ui::new();
+    assert!(ui.load_globals(&src));
+    ui.load_menu(&src, "menus\\main\\stats_menu.xml").unwrap();
+    ui.update();
+    let icon = ui.find_tile("StatsMenu/GLOW_BRANCH/stats_display_rect/stats_icon").unwrap();
+    ui.set_trait(icon, "visible", Value::Num(1.0));
+    ui.update();
+    let base = "StatsMenu/GLOW_BRANCH/stats_display_rect/stats_icon_separator";
+    let vert = format!("{base}/stats_icon_separator_vert");
+    let fade = format!("{vert}/fade");
+    let line = format!("{vert}/line");
+    eprintln!("sep width={:?} height={:?} vis={:?}", ui.get_float(&format!("{base}/width")), ui.get_float(&format!("{base}/height")), ui.get_float(&format!("{base}/visible")));
+    eprintln!("vert _x={:?} x={:?} y={:?} w={:?} h={:?} br={:?}", ui.get_float(&format!("{vert}/_x")), ui.get_float(&format!("{vert}/x")), ui.get_float(&format!("{vert}/y")), ui.get_float(&format!("{vert}/width")), ui.get_float(&format!("{vert}/height")), ui.get_float(&format!("{vert}/brightness")));
+    eprintln!("line y={:?} w={:?} h={:?} a={:?}", ui.get_float(&format!("{line}/y")), ui.get_float(&format!("{line}/width")), ui.get_float(&format!("{line}/height")), ui.get_float(&format!("{line}/alpha")));
+    eprintln!("fade fn={:?} y={:?} w={:?} h={:?} a={:?} br={:?}", ui.get_string(&format!("{fade}/filename")), ui.get_float(&format!("{fade}/y")), ui.get_float(&format!("{fade}/width")), ui.get_float(&format!("{fade}/height")), ui.get_float(&format!("{fade}/alpha")), ui.get_float(&format!("{fade}/brightness")));
+    assert_eq!(ui.get_float(&format!("{vert}/x")), Some(482.5));
+    assert_eq!(ui.get_float(&format!("{fade}/y")), Some(0.0));
+    assert_eq!(ui.get_float(&format!("{fade}/width")), Some(3.0));
+    assert_eq!(ui.get_float(&format!("{fade}/height")), Some(40.0));
+    assert_eq!(ui.get_float(&format!("{fade}/alpha")), Some(255.0));
+    assert_eq!(ui.get_string(&format!("{fade}/filename")).as_deref().map(str::trim), Some("fade_to_bottom.dds"));
+}
+
+#[test]
+fn mod_float_by_script_preserves_expression_reactivity_while_set_drops_it() {
+    let src = MemSource::default().with(
+        "barter.xml",
+        r#"<menu name="BarterMenu">
+          <rect name="Items"><y>100</y><height>400</height></rect>
+          <rect name="Card">
+            <y><copy src="sibling(Items)" trait="y"/><add src="sibling(Items)" trait="height"/><add>5</add></y>
+          </rect>
+          <rect name="Bracket">
+            <y><copy src="sibling(Card)" trait="y"/><add>60</add></y>
+          </rect>
+        </menu>"#,
+    );
+    let mut ui = Ui::new();
+    ui.load_menu(&src, "barter.xml").unwrap();
+    ui.update();
+    assert_eq!(ui.get_float("BarterMenu/Card/y"), Some(505.0));
+    assert_eq!(ui.get_float("BarterMenu/Bracket/y"), Some(565.0));
+
+    // Script offsets `Card/y` before `Items/height` finishes settling via text measurement.
+    assert!(ui.mod_float_by_script("BarterMenu/Card/y", 25.0));
+    assert_eq!(ui.get_float("BarterMenu/Card/y"), Some(530.0));
+    assert!(ui.mod_float_by_script("BarterMenu/Card/y", 10.0));
+    assert_eq!(ui.get_float("BarterMenu/Card/y"), Some(540.0));
+    ui.update();
+    assert_eq!(ui.get_float("BarterMenu/Card/y"), Some(540.0));
+    assert_eq!(ui.get_float("BarterMenu/Bracket/y"), Some(600.0));
+
+    // When `Items/height` grows later, the expression + script offset stays reactive.
+    ui.set_float("BarterMenu/Items/height", 440.0);
+    ui.update();
+    assert_eq!(ui.get_float("BarterMenu/Card/y"), Some(580.0));
+    assert_eq!(ui.get_float("BarterMenu/Bracket/y"), Some(640.0));
+
+    // Explicit `SetUIFloat` still flattens the expression, and a subsequent `ModUIFloat` stays plain.
+    assert!(ui.set_by_script("BarterMenu/Card/y", crate::Count::FromLast, Value::Num(200.0)));
+    assert!(ui.mod_float_by_script("BarterMenu/Card/y", 15.0));
+    ui.set_float("BarterMenu/Items/height", 500.0);
+    ui.update();
+    assert_eq!(ui.get_float("BarterMenu/Card/y"), Some(215.0));
+}

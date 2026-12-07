@@ -2383,12 +2383,29 @@ impl Ui {
             .all(|child| self.record_unique_match(child, rest, count, found))
     }
 
-    /// `ModUIFloat`: adds to a trait by path as [`Ui::mod_float`], the trait kept as a
-    /// script's write ([`Ui::set_by_script`]).
+    /// `ModUIFloat`: adds to a trait by path as [`Ui::mod_float`], preserving an active XML
+    /// expression by appending a constant `+ by` offset (coalesced with any trailing constant
+    /// add) so upstream layout/measurement changes still propagate after script nudges such as
+    /// `OpenBarterMenu.gek`'s `ModUIFloat` on `BM_ItemData/y` and `BM_BottomBracket/y` [design].
+    /// Plain traits (including those previously flattened by `SetUIFloat`) stay plain numbers.
     pub fn mod_float_by_script(&mut self, path: &str, by: f64) -> bool {
         let Some((t, k)) = self.find_trait_counted_cached(path, Count::FromLast) else { return false };
         let v = self.tile(t).traits[k].value.num() + by;
-        self.drop_expression(t, k);
+        if let Some(ops) = self.tiles[t.index as usize].traits[k].expr.as_mut() {
+            if let Some(Op { kind: OpKind::Add, arg: Arg::Const(Value::Num(prev)) }) = ops.last_mut() {
+                *prev += by;
+            } else {
+                ops.push(Op { kind: OpKind::Add, arg: Arg::Const(Value::Num(by)) });
+            }
+            self.set_at(t, k, Value::Num(v));
+            // Force the modified expression to re-evaluate on the next `update()` even if its
+            // upstream sources were updated prior to this script call.
+            let tr = &mut self.tiles[t.index as usize].traits[k];
+            tr.evaluated = 0;
+            self.dirty = true;
+            self.dirty_exprs.push((t, k as u32));
+            return true;
+        }
         self.set_at(t, k, Value::Num(v));
         true
     }
