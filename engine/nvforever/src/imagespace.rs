@@ -107,6 +107,11 @@ pub struct ImageSpaceGrade {
     /// Code Mods 0.2 post-process overrides: x chromatic aberration (0..1),
     /// y night-vision grade intensity (0..1), z/w reserved (all 0 when inactive).
     pub codemod: Vec4,
+    /// IMAD shader parity extensions: x DoF blur radius scale (0 = default 1.0, >0 scales
+    /// `DOF_BLUR_RADIUS` for `fDOFDistanceMult` mods), y IMAD film-grain / sensor noise
+    /// intensity (0..1), z IMAD nightvision phosphor shadow lift (0..1), w IMAD thermal
+    /// heat-contrast highlight boost (0..1). Exact `Vec4::ZERO` when no IMAD is active.
+    pub imad_fx: Vec4,
 }
 
 /// VATS mode's grade for the interface's colour `rgb` (the settings page's HUD colour):
@@ -148,6 +153,7 @@ impl Default for ImageSpaceGrade {
             photo: Vec4::ZERO,
             bokeh: Vec4::ZERO,
             codemod: Vec4::ZERO,
+            imad_fx: Vec4::ZERO,
         }
     }
 }
@@ -652,6 +658,41 @@ fn effective_grade_base(base: fnv_world::imagespace::Cinematic, physical: bool, 
     }
 }
 
+/// Derive IMAD shader parity parameters (`ImageSpaceGrade::imad_fx`) from the active
+/// screen effect and live `fDOFDistanceMult` game setting [design]:
+/// - `x`: DoF blur radius scale (`0.0` when inactive -> shader uses `1.0`; scales smoothly
+///   above `1.0` when an active DoF IMAD runs with `fDOFDistanceMult > 1.0`, e.g. DYNAVISION 3).
+/// - `y`: subtle film-grain / sensor noise intensity (`0.0` when inactive).
+/// - `z`: nightvision phosphor shadow lift (`0.0` when inactive; engages for high-gain
+///   tinted nightvision IMADs with `brightness.add >= 2.0` and `tint.a >= 0.5`).
+/// - `w`: thermal heat-contrast highlight boost (`0.0` when inactive; engages for high-saturation
+///   tinted thermal IMADs with `saturation.mult >= 5.0` and `tint.a >= 0.5`).
+///
+/// Returns exact `Vec4::ZERO` whenever `effect.is_identity()` so unmodded vanilla is a 100% no-op.
+pub(crate) fn derive_imad_fx(effect: &ScreenEffect, dof_distance_mult: f32) -> Vec4 {
+    if effect.is_identity() {
+        return Vec4::ZERO;
+    }
+    let dof_scale = if effect.dof.strength > 0.0 && dof_distance_mult > 1.0 && dof_distance_mult.is_finite() {
+        1.0 + (dof_distance_mult - 1.0).clamp(0.0, 6.0) * 0.35
+    } else {
+        0.0
+    };
+    let tint_a = effect.tint[3].clamp(0.0, 1.0);
+    let nightvision = if effect.cinematic.brightness.add >= 2.0 && tint_a >= 0.5 {
+        ((effect.cinematic.brightness.add - 1.5) / 2.5).clamp(0.0, 1.0) * tint_a
+    } else {
+        0.0
+    };
+    let thermal = if effect.cinematic.saturation.mult >= 5.0 && tint_a >= 0.5 {
+        ((effect.cinematic.saturation.mult - 4.0) / 16.0).clamp(0.0, 1.0) * tint_a
+    } else {
+        0.0
+    };
+    let grain = (nightvision * 0.22 + thermal * 0.16).clamp(0.0, 0.35);
+    Vec4::new(dof_scale, grain, nightvision, thermal)
+}
+
 /// Combine a visual preset's `[post]` finish (`[warmth, vignette, film_grain]`) with Photo
 /// Mode's finish (`[warmth, vignette, film_grain, letterbox]`) for `ImageSpaceGrade.photo`.
 /// Zero inputs stay exact zero so Default is bit-identical.
@@ -793,6 +834,13 @@ pub(crate) fn update_grade(
     // while its camera moves for the shot [design].
     let (photo_b, photo_s, photo_c) = photo.as_deref().and_then(|p| p.look()).unwrap_or((1.0, 1.0, 1.0));
     let motion = if photo.as_deref().is_some_and(|p| p.on) { 0.0 } else { motion };
+    let dof_distance_mult = script
+        .as_deref()
+        .and_then(|s| s.rt.as_ref())
+        .and_then(|rt| rt.game.world.setting_f32("fDOFDistanceMult"))
+        .or_else(|| sim.as_deref().and_then(|s| s.forms.setting_f32("fDOFDistanceMult")))
+        .unwrap_or(0.0);
+    let imad_fx = derive_imad_fx(&effect, dof_distance_mult);
     let g = ImageSpaceGrade {
         tint: Vec4::new(c.tint[0], c.tint[1], c.tint[2], c.tint_amount),
         fade: Vec4::from_array(effect.fade),
@@ -827,6 +875,7 @@ pub(crate) fn update_grade(
         ),
         bokeh,
         codemod: Vec4::ZERO,
+        imad_fx,
     };
     let g = if let Some(p) = codemod_vfx.as_deref().and_then(|v| v.resolved_post) {
         let mut g = g;
@@ -1291,6 +1340,54 @@ mod tests {
         assert_eq!(out.w, 1.85);
         // Clamps to valid shader bounds.
         assert_eq!(combine_post_look([0.8, 0.8, 0.8], [0.8, 0.8, 0.8, 0.0]), Vec4::new(1.0, 1.0, 1.0, 0.0));
+    }
+
+    #[test]
+    fn derive_imad_fx_identity_is_exact_zero_for_vanilla_noop() {
+        use super::derive_imad_fx;
+        let id = fnv_world::image_modifier::ScreenEffect::default();
+        assert_eq!(derive_imad_fx(&id, 0.0), Vec4::ZERO);
+        assert_eq!(derive_imad_fx(&id, 5.0), Vec4::ZERO);
+    }
+
+    #[test]
+    fn derive_imad_fx_scales_dof_for_dynavision_and_keeps_grain_off() {
+        use super::derive_imad_fx;
+        let mut e = fnv_world::image_modifier::ScreenEffect::default();
+        e.dof.strength = 0.7;
+        e.dof.range = 250.0;
+        // Default mult <= 1.0 leaves x = 0.0 (shader uses 1.0).
+        assert_eq!(derive_imad_fx(&e, 1.0), Vec4::ZERO);
+        // DYNAVISION 3 fDOFDistanceMult = 5.0 scales DoF radius cleanly.
+        let fx = derive_imad_fx(&e, 5.0);
+        assert!((fx.x - 2.4).abs() < 1e-5, "expected 2.4 DoF scale, got {}", fx.x);
+        assert_eq!(fx.y, 0.0);
+        assert_eq!(fx.z, 0.0);
+        assert_eq!(fx.w, 0.0);
+    }
+
+    #[test]
+    fn derive_imad_fx_extracts_nightvision_and_thermal_shader_parity() {
+        use super::derive_imad_fx;
+        // AdvReconNightvisionISFX profile: brightness.add = 3.7, green tint.a = 1.0
+        let mut nv = fnv_world::image_modifier::ScreenEffect::default();
+        nv.cinematic.brightness.add = 3.7;
+        nv.tint = [0.29, 0.776, 0.294, 1.0];
+        let nv_fx = derive_imad_fx(&nv, 0.0);
+        assert_eq!(nv_fx.x, 0.0);
+        assert!(nv_fx.z > 0.85, "expected strong nightvision lift, got {}", nv_fx.z);
+        assert!(nv_fx.y > 0.15, "expected subtle sensor grain, got {}", nv_fx.y);
+        assert_eq!(nv_fx.w, 0.0);
+
+        // AdvReconThermalISFX profile: saturation.mult = 25.0, purple tint.a = 0.706
+        let mut th = fnv_world::image_modifier::ScreenEffect::default();
+        th.cinematic.saturation.mult = 25.0;
+        th.tint = [0.235, 0.0, 0.627, 0.706];
+        let th_fx = derive_imad_fx(&th, 0.0);
+        assert_eq!(th_fx.x, 0.0);
+        assert_eq!(th_fx.z, 0.0);
+        assert!(th_fx.w > 0.65, "expected strong thermal boost, got {}", th_fx.w);
+        assert!(th_fx.y > 0.10, "expected subtle thermal sensor grain, got {}", th_fx.y);
     }
 }
 

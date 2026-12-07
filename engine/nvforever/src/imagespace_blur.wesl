@@ -36,6 +36,10 @@ struct Grade {
     // Photo mode's lens blur (bokeh.rs): the aperture (0: off), the focus (game units),
     // the largest disc (a part of the screen height).
     bokeh: vec4<f32>,
+    // Code Mods 0.2 post-process overrides (imagespace.rs).
+    codemod: vec4<f32>,
+    // IMAD shader parity extensions: x DoF blur radius scale (0 = 1.0) (imagespace.rs).
+    imad_fx: vec4<f32>,
 }
 
 @group(0) @binding(0) var screen: texture_2d<f32>;
@@ -151,7 +155,8 @@ fn blur(uv: vec2<f32>, dir: vec2<f32>) -> vec4<f32> {
         return base;
     }
     // Not clamped: past 1 the mix goes beyond the blur (§8.5).
-    let blurred = gauss(uv, dir, max(DOF_BLUR_RADIUS, grade.blur), centre);
+    let dof_scale = select(1.0, grade.imad_fx.x, grade.imad_fx.x > 0.0);
+    let blurred = gauss(uv, dir, max(DOF_BLUR_RADIUS * dof_scale, grade.blur), centre);
     return vec4(max(mix(base.rgb, blurred.rgb, w), vec3(0.0)), centre.a);
 }
 

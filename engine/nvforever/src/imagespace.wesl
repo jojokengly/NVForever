@@ -40,6 +40,9 @@ struct Grade {
     // Code Mods 0.2 post-process overrides: x chromatic aberration (0..1),
     // y night-vision grade intensity (0..1).
     codemod: vec4<f32>,
+    // IMAD shader parity extensions: x DoF scale, y film-grain/sensor noise,
+    // z nightvision phosphor lift, w thermal heat-contrast boost (all 0 when inactive).
+    imad_fx: vec4<f32>,
 }
 
 @group(0) @binding(0) var screen: texture_2d<f32>;
@@ -154,10 +157,25 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
         c = mix(c, lum * grade.tint.rgb, grade.tint.a);
         c = c * grade.brightness;
         c = mix(vec3(grade.contrast_avg_lum), c, grade.contrast);
+        if grade.imad_fx.z > 0.0 {
+            let lift = pow(clamp(lum, 0.0, 1.0), 0.65) * 0.35 * grade.imad_fx.z;
+            c = c + lift * max(grade.tint.rgb, vec3(0.25, 0.85, 0.35));
+        }
+        if grade.imad_fx.w > 0.0 {
+            let heat = smoothstep(0.42, 0.90, clamp(lum, 0.0, 1.0)) * grade.imad_fx.w;
+            let thermal_hot = mix(vec3(1.0, 0.45, 0.05), vec3(1.0, 0.96, 0.72), smoothstep(0.65, 0.95, clamp(lum, 0.0, 1.0)));
+            c = mix(c, thermal_hot, heat * 0.75);
+        }
         if grade.codemod.y > 0.0 {
             let nv_lum = clamp(dot(c, vec3(0.2125, 0.7154, 0.0721)) * 2.2 + 0.08, 0.0, 1.0);
             let nv_col = vec3(nv_lum * 0.25, nv_lum, nv_lum * 0.35);
             c = mix(c, nv_col, clamp(grade.codemod.y, 0.0, 1.0));
+        }
+        if grade.imad_fx.y > 0.0 {
+            let dims = vec2<f32>(textureDimensions(screen));
+            let px = floor(in.uv * dims);
+            let n = fract(sin(dot(px + vec2(fract(grade.time * 7.13) * 431.0, fract(grade.time * 3.71) * 173.0), vec2(12.9898, 78.233))) * 43758.547);
+            c = c + vec3((n - 0.5) * 0.18 * grade.imad_fx.y);
         }
         c = clamp(c, vec3(0.0), vec3(1.0));
         let le = dot(excess, vec3(0.2125, 0.7154, 0.0721));
