@@ -697,8 +697,13 @@ impl MenuTiles {
         }
         crate::menu::publish_active_menu_picks(m, game);
         let Some(selected) = m.selected_row(m.focus) else {
-            if self.last_key_focus.take().is_some() || game.ui_pointer.active(&game.ui_tree).is_some() {
-                fnv_game::ui_input::clear_focus(game);
+            if let Some(prev) = self.last_key_focus.take() {
+                let active = game.ui_pointer.active(&game.ui_tree);
+                // Only clear focus if it still points at the stale row; never steal hover
+                // away from a non-row button (`Exit`, `Accept`, `Take All`).
+                if active.is_none_or(|t| t == prev.5) {
+                    fnv_game::ui_input::clear_focus(game);
+                }
             }
             // `MouseDefaultMenu.gek` returns early when `GetSelectedItemRef == 0`; clear any stale
             // mod-injected `AddictionInfo` banner so switching onto an empty list leaves none behind.
@@ -714,20 +719,24 @@ impl MenuTiles {
         };
         let target = row.tile;
         let key: FocusSyncKey = (m.focus, sel, selected.item, selected.bartered, selected.reference, target);
+        if self.last_key_focus == Some(key) {
+            // Model selection and row contents are unchanged: never pull hardware pointer hover
+            // back off empty space or non-row controls (`Exit`, `Accept`, `Take All`) [design].
+            return;
+        }
         let active = game.ui_pointer.active(&game.ui_tree);
         let genuine_pointer_hover = !game.ui_pointer.is_keyed() && active == Some(target);
         if m.pointer_pick && genuine_pointer_hover {
             // Real hardware pointer already moved `mouseover` onto `target` in `tiles::input::feed`.
             // Only re-notify if a different item slid into that same row slot (e.g. after offering).
-            let replaced_under_cursor = self.last_key_focus.is_some_and(|prev| prev.5 == target && prev != key);
+            let replaced_under_cursor = self.last_key_focus.is_some_and(|prev| prev.5 == target);
             if replaced_under_cursor {
                 fnv_game::ui_input::notify_focus_tile(game, target, false);
             }
-            self.last_key_focus = Some(key);
-        } else if self.last_key_focus != Some(key) || active != Some(target) {
+        } else {
             fnv_game::ui_input::notify_focus_tile(game, target, !m.pointer_pick);
-            self.last_key_focus = Some(key);
         }
+        self.last_key_focus = Some(key);
     }
 }
 

@@ -1092,4 +1092,151 @@ pub(crate) mod tests {
         assert_eq!(game.menu_picks(crate::script::MENU_BARTER).selected, None);
         assert_eq!(game.ui_tree.get_float("BarterMenu/NOGLOW_BRANCH/BM_ItemData/AddictionInfo/visible"), Some(0.0));
     }
+
+    #[test]
+    fn barter_stationary_blank_and_button_clicks_never_activate_keyboard_selected_row() {
+        use crate::menu::model::{Listing, MenuModel, Mode, Row, Side, Trade};
+        use fnv_sim::FormId;
+        use fnv_ui::input::{no_measure, Input};
+
+        let mut state = crate::script::ScriptState::over_no_plugins();
+        let game = &mut state.rt.as_mut().unwrap().game;
+        game.menu = Some(crate::script::MENU_BARTER);
+        game.ui_tree = fixture(|xml| {
+            xml.replace(
+                r#"<rect name="BM_ButtonRect"><image name="BM_ButtonX">"#,
+                r#"<rect name="BM_ButtonRect"><x>600</x><y>400</y><image name="BM_ButtonX"><x>0</x><y>0</y><width>120</width><height>30</height><target>1</target>"#,
+            )
+            .replace(
+                r#"<image name="BM_ButtonB">"#,
+                r#"<image name="BM_ButtonB"><x>0</x><y>40</y><width>120</width><height>30</height><target>1</target>"#,
+            )
+            .replace(
+                r#"<hotrect name="BM_list_template_container"><width>220</width><target>1</target>"#,
+                r#"<hotrect name="BM_list_template_container"><width>220</width><height>30</height><target>1</target>"#,
+            )
+        });
+        let menu = game.ui_tree.menu(BARTER_MENU).unwrap();
+        let merchant = FormId(0x0010_4C79);
+        let stock = FormId(0x0010_4C80);
+        let stimpak = FormId(0x0001_5169);
+        let gun = FormId(0x0000_434F);
+        let make_row = |item, name: &str, source| Row {
+            item,
+            at: None,
+            name: name.into(),
+            count: 3,
+            weight: Some(0.0),
+            value: Some(39),
+            kind: None,
+            equipped: false,
+            quest: false,
+            condition: None,
+            icon: None,
+            price: Some(39.0),
+            bartered: false,
+            loaded: false,
+            dim: false,
+            mods: 0,
+            mods_value: 0,
+            folder: None,
+            reference: None,
+            live: false,
+            source,
+            ysi: None,
+        };
+        let mut m = MenuModel::empty(Mode::Barter(merchant), "Chet".into());
+        m.trade = Some(Trade {
+            merchant,
+            stock,
+            also_from: Vec::new(),
+            caps: FormId(0xF),
+            discount: 0,
+            skill: 50.0,
+            purse: [500, 100],
+            balance: 0,
+            offered: Default::default(),
+            prices: crate::menu::barter::Prices::default(),
+            sells: None,
+            withheld: Default::default(),
+            mult_set: Default::default(),
+            hidden: Default::default(),
+        });
+        m.lists = [
+            Listing { rows: vec![make_row(gun, ".22 Derringer", Some(stock))], ..Default::default() },
+            Listing { rows: vec![make_row(stimpak, "Stimpak", Some(FormId::PLAYER_REF))], ..Default::default() },
+        ];
+        m.focus = Side::Player;
+        m.selected = [0, 0];
+
+        let mut st = BarterTiles::default();
+        let mut snap = Snapshot::of(&m, None, "Items".into(), "Caps".into(), ["A".into(), "X".into()]);
+        snap.chosen = true;
+        frame(&mut game.ui_tree, &snap, &mut st);
+        let player_tile = st.view.row_tile(Side::Player, 0).unwrap().tile;
+        let accept_tile = game.ui_tree.find_tile(ACCEPT).unwrap();
+        let exit_tile = game.ui_tree.find_tile(EXIT).unwrap();
+
+        let step = |game: &mut fnv_game::Game<'_>, at: (f64, f64), press: bool| {
+            let input = Input { at: Some(at), press, ..Input::default() };
+            game.ui_pointer.step(&mut game.ui_tree, &[menu], &input, &no_measure)
+        };
+
+        // 1. Opening Barter focuses player row 0 (keyed).
+        st.view.sync_focus(&m, CARD, game);
+        assert_eq!(game.ui_pointer.active(&game.ui_tree), Some(player_tile));
+        assert!(game.ui_pointer.is_keyed());
+
+        // 2. Move hardware pointer to blank space (5, 5), idle a frame with writer running, then click (5, 5).
+        let moved = step(game, (5.0, 5.0), false);
+        assert_eq!(moved.over, Some((Some(player_tile), None)));
+        st.view.sync_focus(&m, CARD, game);
+        let idle = step(game, (5.0, 5.0), false);
+        assert_eq!(idle.over, None, "stationary pointer on blank space must not thrash focus");
+        st.view.sync_focus(&m, CARD, game);
+        let blank_click = step(game, (5.0, 5.0), true);
+        assert!(blank_click.clicks.is_empty(), "blank click at (5,5) must not click selected row: {:?}", blank_click.clicks);
+
+        // 3. Keyboard switch onto merchant row while pointer stays parked at (5, 5), then stationary blank click.
+        m.focus = Side::Container;
+        st.view.sync_focus(&m, CARD, game);
+        let merchant_tile = st.view.row_tile(Side::Container, 0).unwrap().tile;
+        assert_eq!(game.ui_pointer.active(&game.ui_tree), Some(merchant_tile));
+        assert!(game.ui_pointer.is_keyed());
+        let blank_after_key = step(game, (5.0, 5.0), true);
+        assert!(blank_after_key.clicks.is_empty(), "blank click after keyboard selection must not fire on row");
+
+        // 4. Hover Exit and Accept, idle across writer frames, then click -> activates buttons, not row.
+        step(game, (650.0, 455.0), false);
+        st.view.sync_focus(&m, CARD, game);
+        let exit_click = step(game, (650.0, 455.0), true);
+        assert_eq!(exit_click.clicks.len(), 1);
+        assert_eq!(exit_click.clicks[0].tile, exit_tile);
+        assert_eq!(st.view.clicked(&game.ui_tree, exit_tile), Some(MenuTile::Exit));
+
+        step(game, (650.0, 415.0), false);
+        st.view.sync_focus(&m, CARD, game);
+        let accept_click = step(game, (650.0, 415.0), true);
+        assert_eq!(accept_click.clicks.len(), 1);
+        assert_eq!(accept_click.clicks[0].tile, accept_tile);
+        assert_eq!(st.view.clicked(&game.ui_tree, accept_tile), Some(MenuTile::Accept));
+
+        // 5. Real click directly over player row 0 still clicks that row.
+        step(game, (100.0, 15.0), false);
+        st.view.sync_focus(&m, CARD, game);
+        let row_click = step(game, (100.0, 15.0), true);
+        assert_eq!(row_click.clicks.len(), 1);
+        assert_eq!(row_click.clicks[0].tile, player_tile);
+        assert_eq!(st.view.clicked(&game.ui_tree, player_tile), Some(MenuTile::Row(Side::Player, 0)));
+
+        // 6. Empty side keeps Exit hover/click intact.
+        m.lists[Side::Container as usize].rows.clear();
+        m.focus = Side::Container;
+        step(game, (650.0, 455.0), false);
+        st.view.sync_focus(&m, CARD, game);
+        assert_eq!(game.ui_pointer.active(&game.ui_tree), Some(exit_tile));
+        let empty_exit = step(game, (650.0, 455.0), true);
+        assert_eq!(empty_exit.clicks.len(), 1);
+        assert_eq!(empty_exit.clicks[0].tile, exit_tile);
+    }
 }
