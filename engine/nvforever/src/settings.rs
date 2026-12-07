@@ -2844,8 +2844,10 @@ mod fsr_settings_tests {
     fn the_shared_rules_name_real_choices() {
         let upscalers: Vec<&str> = UPSCALERS.iter().map(|(n, _)| *n).collect();
         let frame_gen: Vec<&str> = crate::frame_gen::FrameGenKind::ALL.iter().map(|k| k.name()).collect();
+        let voice_modes = vec!["Push to Talk", "Open Mic"];
         for (row, parent, choices) in nvf_play::settings_layout::SHOWN_WITH {
             let names = match *parent {
+                "coop-voice-mode" => &voice_modes,
                 UPSCALER_KEY => &upscalers,
                 FRAME_GENERATION_KEY => &frame_gen,
                 other => panic!("{row}: a rule on {other}; name its choices here"),

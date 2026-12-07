@@ -837,7 +837,7 @@ fn actor_action_in(g: &mut fnv_game::Game, creature: bool, id: u32, talkers: &mu
     }
     // A co-op guest talks only to trade, to play and to change chips at a cashier
     // (`fnv_game::Game::guest_lines`); the host's world runs the rest [design].
-    if g.coop_guest {
+    if g.coop_guest && !g.party.remote {
         let now = g.time;
         let talks = match talkers.get(&id) {
             Some(&(t, at)) if (now - at).abs() < TALKER_SECONDS => t,

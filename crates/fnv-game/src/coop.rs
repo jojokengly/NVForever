@@ -959,7 +959,7 @@ impl Game<'_> {
     }
 
     /// Where `r` is: its cell's space (worldspace or interior) and position.
-    pub(crate) fn space_pos(&self, r: FormId) -> Option<(FormId, [f32; 3])> {
+    pub fn space_pos(&self, r: FormId) -> Option<(FormId, [f32; 3])> {
         // A reference nothing has changed (a seated NPC on its furniture, one on its
         // package's spot) has no state of its own yet: it is where the plugin placed it.
         let (c, pos) = match self.world.peek(r) {

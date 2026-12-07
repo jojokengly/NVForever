@@ -781,6 +781,10 @@ impl<'a> Game<'a> {
             if forced {
                 return Err(format!("{} does not start conversations with a co-op guest", data.name(actor)));
             }
+            // Party mode: the host's world runs the conversation (`crate::coop_party`).
+            if self.party.remote {
+                return self.party_ask_open(actor);
+            }
             let choices = self.guest_opening(actor, topic);
             if !choices.iter().any(|c| Some(c.topic) != data.goodbye) {
                 if self.coop_view.lost {
@@ -875,7 +879,7 @@ impl<'a> Game<'a> {
     /// generated instead of when the line is spoken; hypothesis: for a line the player
     /// asked for, that moment is when the line is picked; the masters set the flag only
     /// on Radio and Conversation lines].
-    fn speak(&mut self, actor: FormId, topic: FormId, info: FormId) {
+    pub(crate) fn speak(&mut self, actor: FormId, topic: FormId, info: FormId) {
         self.speak_from(actor, topic, info, 0);
     }
 
@@ -883,7 +887,7 @@ impl<'a> Game<'a> {
     /// before it are passed over ([`repeated_responses`]). With every response passed
     /// over the line is still said, silently: its scripts run, it counts as said, and it
     /// ends on the next frame with its follow-ups or choices.
-    fn speak_from(&mut self, actor: FormId, topic: FormId, info: FormId, skip: usize) {
+    pub(crate) fn speak_from(&mut self, actor: FormId, topic: FormId, info: FormId, skip: usize) {
         let dv = self.dialogue_view();
         let Some(def) = dv.info(&info) else { return };
         // A SayTo line the actor was saying stops [hypothesis, as for a second SayTo].
@@ -952,7 +956,12 @@ impl<'a> Game<'a> {
         ], None);
     }
 
-    fn run_line_result(&mut self, actor: FormId, def: &InfoDef, info: FormId, end: bool) {
+    pub(crate) fn run_line_result(&mut self, actor: FormId, def: &InfoDef, info: FormId, end: bool) {
+        // A talk the host runs: its result scripts ran there. Only a line of this game's
+        // own (trade, Caravan, chips) runs its script here (`crate::coop_party`).
+        if self.party.guest.as_ref().is_some_and(|t| !t.is_local()) {
+            return;
+        }
         let data = self.data;
         if let Some(u) = if end { def.end } else { def.begin } {
             // An end script runs as the line goes: what it reads is up by then. A begin script
@@ -1074,7 +1083,12 @@ impl<'a> Game<'a> {
     /// A `StartConversation player` in the end script of a line that ends the
     /// conversation (Goodbye, or nothing to offer) starts once it has closed
     /// ([`Game::hold_force_greet`]) [design, issue #1107; observer check 39].
-    fn finish_line(&mut self, actor: FormId, topic: FormId, info: FormId) {
+    pub(crate) fn finish_line(&mut self, actor: FormId, topic: FormId, info: FormId) {
+        // A talk the host runs: it says what comes next (`crate::coop_party`).
+        if self.party.guest.is_some() {
+            self.party_line_over(actor, topic, info);
+            return;
+        }
         let dv = self.dialogue_view();
         let Some(def) = dv.info(&info) else { return };
         if let Some(c) = self.dialogue.as_mut() {
@@ -1518,6 +1532,10 @@ impl<'a> Game<'a> {
     /// conversation at once and goes on in the world ([`Game::say_farewell`]); a line of
     /// the GOODBYE topic without the flag is held until it is over with the switch too.
     pub fn choose(&mut self, index: usize) -> Result<FormId, String> {
+        // A talk the host runs for this guest (party mode, `crate::coop_party`).
+        if self.party.guest.is_some() {
+            return self.party_choose(index);
+        }
         let c = self.dialogue.as_ref().ok_or("no conversation is running")?;
         if c.line.is_some() {
             return Err("the actor is still speaking".into());
@@ -1853,9 +1871,13 @@ impl<'a> Game<'a> {
         self.end_dialogue_as(ended::LEFT)
     }
 
-    fn end_dialogue_as(&mut self, reason: &'static str) -> bool {
+    pub(crate) fn end_dialogue_as(&mut self, reason: &'static str) -> bool {
         let Some(c) = self.dialogue.take() else { return false };
         self.dead_through = None;
+        // A talk the host runs: it is told this one is over unless it ended it itself.
+        if self.party.guest.take().is_some() && !self.party.closing_now() {
+            self.party.out.push(crate::coop_party::Request::Leave);
+        }
         if let Some(l) = c.line {
             self.emit(EventKind::LineEnded { speaker: c.actor, info: l.info, cut: true });
         }

@@ -16789,6 +16789,23 @@ expect = [
 ]
 
 [[scenario]]
+name = "coop-voice-settings"
+source = "#5224: co-op proximity voice chat's settings rows (Gameplay, Co-op): off until chosen, then the Co-op switch, Voice chat, Talk mode, Mic volume are taken from the page and stored; with no co-op game running the microphone is never opened"
+areas = ["settings", "coop"]
+paths = ["engine/nvf-play/src/coop_voice/settings.rs", "engine/nvf-play/src/coop_voice/mod.rs", "crates/nvf-settings-layout/src/lib.rs", "engine/nvf-play/src/settings.rs"]
+env = { NVFOREVER_HOME = "coop-voice-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "10:22", NVF_PLAY_TEST_SETTINGS = "11:page,12:coop,13:coop-voice,14:coop-voice-mode=Open Mic,15:coop-voice-mic=0.8,17:coop-voice-input,18:layout" }
+args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--pos=-68375,4800,8700"]
+run_seconds = 24
+expect = [
+  { text = "settings: coop on", label = "the Co-op switch is on, which the voice rows need" },
+  { text = "co-op voice: on", label = "Voice chat is turned on from its row (it starts off)" },
+  { text = "co-op voice: talk mode Open Mic", label = "Talk mode takes Open Mic" },
+  { text = "settings layout: coop-voice-mic -> Gameplay > Co-op", label = "every row stands in Gameplay, Co-op" },
+]
+order = [["settings: coop on", "co-op voice: on", "co-op voice: talk mode Open Mic"]]
+forbid = [{ text = "co-op voice: microphone", label = "no co-op game is running, so the microphone is never opened" }]
+
+[[scenario]]
 name = "settings-switch-write"
 source = "#1382: the first half of the command line against NVForever.ini (settings-switch-wins starts in the same home): a run given --fps turns the settings page's Frame rate counter off, which is stored"
 areas = ["settings"]
@@ -42123,6 +42140,38 @@ forbid = [
 ]
 
 [[scenario]]
+name = "split-screen-opens-to-online-players"
+source = "[design] docs/design/split-screen.md (the lobby for this PC only, opened to online players on its own action): split screen's lobby asks the matchmaking service for no code; the Co-op page's Open to online players (`LobbyRequest::OpenOnline`) asks for one the normal online way, an online guest joins beside player 2, and Close to online players (`CloseOnline`) closes it again with player 2 staying"
+note = "The in-game matchmaking service (NVF_COOP_SIGNAL=local), its own online port (NVF_COOP_ONLINE_PORT) and a test guest (NVF_COOP_TEST_GUEST). Player 1's log only. The lobby aid opens the page at 20 s, the action runs at 30 s, the host admits the guest at 36 s and the close runs at 45 s; the guest joins in between and is told when the lobby closes online. Windows only, as split-screen-p2-joins"
+areas = ["coop", "split"]
+paths = ["engine/nvforever/src/coop.rs", "engine/nvforever/src/coop/connect.rs", "engine/nvf-coop/src/seam.rs", "engine/nvf-coop/src/net.rs", "engine/nvf-play/src/lobby.rs"]
+platforms = ["windows"]
+env = { NVFOREVER_HOME = "split-screen-online-home", NVF_PLAY_TEST_COOP = "on", NVF_COOP_SIGNAL = "local", NVF_COOP_ONLINE_PORT = "27973", NVF_COOP_TEST_GUEST = "SmokeGuest", NVF_PLAY_TEST_LOBBY = "20:open,30:open-online,36:admit,45:close-online" }
+args = ["--cell", "GSDocMitchellHouse", "--play", "--no-voice", "--split"]
+run_seconds = 75
+expect = [
+  { re = 'co-op: hosting for this PC only \(127\.0\.0\.1:\d+, split screen\)', label = "the lobby for player 2 is local" },
+  { text = "co-op: Player 2 joined", label = "player 2 joins the loopback lobby" },
+  { text = "co-op: split screen's lobby opened to online players", label = "the action asks for a code", count = 1 },
+  { re = 'co-op: lobby code [A-Z0-9-]+ \(online', label = "the service gives a code" },
+  { text = "co-op test guest: SmokeGuest welcomed as player", label = "an online guest joins beside player 2" },
+  { text = "co-op: split screen's lobby closed to online players (player 2 stays)", label = "closed to online again" },
+  { re = '''split: player 2's game \(pid \d+\) exited''', label = "player 2's game quits only when the game does" },
+]
+order = [[
+  { text = "co-op: Player 2 joined", label = "player 2 joins first" },
+  { text = "co-op: split screen's lobby opened to online players", label = "then the lobby opens online" },
+  { text = "co-op test guest: SmokeGuest welcomed as player", label = "the online guest joins" },
+  { text = "co-op: split screen's lobby closed to online players (player 2 stays)", label = "then it closes online" },
+  { re = '''split: player 2's game \(pid \d+\) exited''', label = "player 2 stayed until the end" },
+]]
+forbid = [
+  { text = "panicked", label = "no panic" },
+  { text = "co-op: online code:", label = "the service did not fail" },
+  { text = "split: no lobby for player 2", label = "the loopback lobby opens" },
+]
+
+[[scenario]]
 name = "nelson-explorers-stay"
 source = "#4919 (observer check 45 and its follow-up, 2026-11-28): Nelson's Legion explorers call StartConversation Player and then evp on their first GameMode (nvNelsonExplorerBarkSCRIPT); in the original the evp drops the walk-up, so with the player 1,200 units off nobody comes over. EvaluatePackage now drops a pending walk-up (crates/fnv-game/src/functions/actor.rs evaluate_package)"
 note = "a fresh game 1,200 units east of nvNelsonExplorer01REF (0x0014F408), VDeadSea below 10; before the change he walked over and stopped the player"
@@ -42868,22 +42917,48 @@ expect = [
 
 [[scenario]]
 name = "coop-lobby-page"
-source = "the pause menu's Lobby page between Co-op and Photo Mode [design, 2026-11-30]: the emote loadout, the progression options and who may kill NPCs in conversation, moved here from Settings, and the Extra co-op games row (engine/nvf-play/src/lobby.rs, pause.rs, coop_talk.rs)"
+source = "the Lobby menu, opened by the pause menu's Lobby entry between Co-op and Photo Mode [design, 2026-12-05]: three tabs (Gameplay, Progression, Social); the emote loadout on Social, who may kill NPCs in conversation on Gameplay, and the Extra co-op games row on Social (engine/nvf-play/src/lobby.rs, lobby_settings.rs, coop_talk.rs)"
 areas = ["coop", "menus"]
-paths = ["engine/nvf-play/src/lobby.rs", "engine/nvf-play/src/pause.rs", "engine/nvf-play/src/coop_talk.rs", "engine/nvf-play/src/extra_games.rs", "engine/nvf-play/src/emotes.rs"]
-note = "A hosted co-op session (UDP port 27981, the matchmaking service in the game, no guest): the Lobby page opened as the pause menu's entry opens it (aid: options), the Emotes menu (aid: emotes), slot 3 chosen and given the wave, back to the page, and the host's rule \"Players can kill NPCs in conversation\" turned off, then the host's \"Extra co-op games\" turned on (neither row is on the Settings page any more). The page is shot at the end. Each launch gets a fresh home under the smoke output directory, so both rules start at their defaults even on consecutive runs."
-env = { NVFOREVER_HOME = "{temp_home}", NVF_PLAY_TEST_COOP = "on", NVF_COOP_HOST = "27981", NVF_COOP_SIGNAL = "local", NVF_PLAY_TEST_LOBBY = "12:options,14:emotes,15:slot=3,16:equip=wave,18:back,20:kill-talk,21:extra-games,23:shot=lobby_page.png" }
+paths = ["engine/nvf-play/src/lobby.rs", "engine/nvf-play/src/lobby_settings.rs", "engine/nvf-play/src/coop_talk.rs", "engine/nvf-play/src/extra_games.rs", "engine/nvf-play/src/emotes.rs", "tools/smoke/fixtures/coop-lobby-home/"]
+note = "A hosted co-op session (UDP port 27981, the matchmaking service in the game, no guest): the pause menu's Lobby entry taken (aid: lobby, which opens the menu directly), the Social tab (aid: tab=), its Emotes menu (aid: emotes), slot 3 chosen and given the wave, back to the tab, the host's rule \"Players can kill NPCs in conversation\" turned off and the host's \"Extra co-op games\" turned on (aid: setting=, which sets a row as a press on the menu does; neither row is on the Settings page any more, both are kept in coop-lobby.ini), then the Progression and Gameplay tabs. The menu is shot at the end. Each launch gets a fresh home under the smoke output directory, so both rules start at their defaults even on consecutive runs."
+env = { NVFOREVER_HOME = "{temp_home}", NVF_PLAY_TEST_COOP = "on", NVF_COOP_HOST = "27981", NVF_COOP_SIGNAL = "local", NVF_PLAY_TEST_LOBBY = "12:lobby,13:tab=social,14:emotes,15:slot=3,16:equip=wave,18:back,20:setting=kill-in-conversation=0,21:setting=extra-coop-games=1,22:tab=progression,23:tab=gameplay,24:shot=lobby_page.png" }
 args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--hour", "12"]
 run_seconds = 26
 expect = [
   { re = 'co-op: hosting on UDP port 27981 \(encrypted', label = "the lobby opens: a co-op session" },
-  { text = "lobby: Options screen", label = "the Lobby page opens" },
+  { text = "lobby: Lobby", label = "the pause menu's Lobby entry is taken" },
+  { text = "lobby: Options screen", label = "the Lobby menu opens" },
   { text = "lobby: Emotes", label = "its Emotes menu opens" },
   { re = 'emotes: slot 3 is now wave', label = "slot 3 is given the wave" },
-  { text = "lobby: KillTalk", label = "the host's rule is taken" },
+  { text = "lobby settings: kill-in-conversation 0", label = "the host's rule is taken" },
   { text = "co-op talk: players cannot kill NPCs in conversation", label = "the rule turned off, kept in the settings" },
-  { text = "lobby: ExtraGames", label = "the host's Extra co-op games row is taken" },
+  { text = "lobby settings: extra-coop-games 1", label = "the host's Extra co-op games row is taken" },
   { text = "co-op: extra games on", label = "off by default, turned on by the host, kept in the settings" },
+  { text = "lobby: Pane(Progression)", label = "the Progression tab opens" },
+  { text = "lobby: Pane(Gameplay)", label = "the Gameplay tab opens" },
+]
+
+[[scenario]]
+name = "coop-lobby-settings-page"
+source = "the co-op Lobby menu's settings [design, 2026-12-05]: the host's rules kept past a lobby in coop-lobby.ini beside NVForever.ini, the old [Settings] lines of the rows that moved read once as their starting values (engine/nvf-play/src/lobby_settings.rs)"
+areas = ["coop", "menus", "settings"]
+paths = ["engine/nvf-play/src/lobby_settings.rs", "engine/nvf-play/src/lobby.rs", "engine/nvf-play/src/extra_games.rs", "engine/nvf-play/src/coop_talk.rs", "tools/smoke/fixtures/coop-lobby-settings-home/"]
+note = "No lobby is opened. The run's own home (tools/smoke/fixtures/coop-lobby-settings-home) holds an NVForever.ini whose [Settings] lines still hold the three rows that moved (kill-in-conversation=0, extra-coop-games=1, coop-ask=0) and no coop-lobby.ini: the start moves them (read once as the rows' values), the Lobby entry opens the menu, and two rows are set as a press sets them; each change writes coop-lobby.ini at once and the log says it read the file back with the same rows. A rerun reads the coop-lobby.ini the last run kept and moves nothing, so delete that file from the folder first."
+env = { NVFOREVER_HOME = "{repo}/tools/smoke/fixtures/coop-lobby-settings-home", NVF_PLAY_TEST_COOP = "on", NVF_PLAY_TEST_LOBBY = "10:lobby,12:setting=friendly-fire=1,13:setting=extra-coop-games=0,15:shot=lobby_settings_page.png" }
+args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--hour", "12"]
+run_seconds = 18
+expect = [
+  { re = 'lobby settings: 3 row\(s\) moved from the old \[Settings\] lines of .*NVForever\.ini: kill-in-conversation=0, extra-coop-games=1, coop-ask=0', label = "the old [Settings] lines are read once as the starting values" },
+  { re = 'lobby settings: 3 row\(s\) of \d+ read from .*coop-lobby\.ini', label = "the moved rows are the lobby file's rows" },
+  { text = "lobby: Lobby", label = "the Lobby entry opens the menu" },
+  { text = "lobby settings: friendly-fire 1", label = "a row set on the menu is taken" },
+  { text = "lobby settings: extra-coop-games 0", label = "a moved row set on the menu overrides its old line" },
+  { re = 'lobby settings: 4 row\(s\) written to .*coop-lobby\.ini and read back', label = "coop-lobby.ini is written at once and reads back with the same rows" },
+]
+forbid = [
+  { re = 'lobby settings: .*is not a value of its row', label = "no line of the file is refused" },
+  { text = "lobby settings: not saved", label = "the file is written" },
+  { re = 'lobby settings: .* read back differs', label = "the file reads back as written" },
 ]
 
 [[scenario]]

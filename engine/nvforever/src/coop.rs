@@ -194,6 +194,7 @@ mod tables;
 mod casino_tables;
 mod traps;
 mod matches;
+pub(crate) mod voice;
 
 pub use connect::set_load_order;
 pub use leave::HoldLeave;
@@ -283,6 +284,8 @@ pub struct CoopPlugin(pub Config);
 pub(crate) struct Coop {
     /// None while no lobby is open or joined.
     link: Option<Link>,
+    /// Voice frames taken from other players, waiting for `voice::pump`.
+    voice_heard: Vec<nvf_coop::voice::VoiceFrame>,
     /// The loopback port and secret of the lobby this game opened for split screen's player 2
     /// ([`Coop::host_local`]).
     local: Option<(u16, u64)>,
@@ -373,6 +376,10 @@ pub(crate) struct Coop {
     pub(crate) extra_games: bool,
     /// What a guest heard the host choose for the extra games.
     pub(crate) host_extra: Option<bool>,
+    /// The host's lobby settings as a host sends them (every row by key,
+    /// `nvf_play::lobby_settings`), and what a guest heard the host's to be.
+    pub(crate) lobby_rows: Vec<(String, String)>,
+    pub(crate) host_lobby: Option<Vec<(String, String)>>,
     /// The downed player this one was last told it can revive.
     revive_offer: Option<u8>,
     /// Revived by this player (name), shown on the black until it lifts.
@@ -455,6 +462,7 @@ impl Coop {
     fn new(name: String) -> Coop {
         Coop {
             link: None,
+            voice_heard: Vec::new(),
             local: None,
             name,
             peers: BTreeMap::new(),
@@ -504,6 +512,8 @@ impl Coop {
             friendly_fire: std::env::var(FRIENDLY_FIRE_ENV).is_ok_and(|v| v == "1"),
             extra_games: false,
             host_extra: None,
+            lobby_rows: Vec::new(),
+            host_lobby: None,
             revive_offer: None,
             revived_by: None,
             strays: Vec::new(),
@@ -578,6 +588,8 @@ impl Plugin for CoopPlugin {
         app.insert_resource(coop)
             .init_resource::<HoldLeave>()
             .add_message::<PuppetShot>()
+            .add_message::<nvf_play::coop_voice::VoiceOut>()
+            .add_message::<nvf_play::coop_voice::VoiceIn>()
             .add_plugins(nvf_play::coop_progress::CoopProgressPlugin)
             .add_systems(
                 PostStartup,
@@ -598,7 +610,7 @@ impl Plugin for CoopPlugin {
                     lobby,
                     send,
                     take_events,
-                    (social::pump, matches::near, matches::mirror_extra).chain(),
+                    (social::pump, voice::pump, matches::near, matches::mirror_extra).chain(),
                     share_doors,
                     social_mates,
                     share_npcs,
@@ -606,7 +618,7 @@ impl Plugin for CoopPlugin {
                     replication::replicate,
                     follow_looks,
                     follow_npcs,
-                    (leash, rejoin::rejoin_host, syncing::syncing, games::sync_extra_games, checkpoint::guest_checkout, checkpoint::guest_casino).chain(),
+                    (leash, rejoin::rejoin_host, syncing::syncing, games::sync_extra_games, games::sync_lobby_settings, checkpoint::guest_checkout, checkpoint::guest_casino).chain(),
                     scene::share_scene,
                     downed,
                     revive::bodies,
@@ -945,11 +957,65 @@ impl Coop {
         };
         let transport = loopback::Udp::host(0).map_err(|e| format!("no loopback port: {e}"))?;
         let port = transport.local_addr().map_err(|e| e.to_string())?.port();
-        let link = Link::new(Session::host_on(Box::new(transport), Box::new(secret))).map_err(|e| format!("no network thread: {e}"))?;
+        // Together: the network's side can be opened beside it later ([`Coop::open_online`]).
+        let session = Session::host_on(Box::new(nvf_coop::seam::Together::new(Box::new(transport))), Box::new(nvf_coop::seam::TogetherAdmission::new(Box::new(secret))));
+        let link = Link::new(session).map_err(|e| format!("no network thread: {e}"))?;
         self.link = Some(link);
         self.local = Some((port, secret.value()));
         info!("co-op: hosting for this PC only (127.0.0.1:{port}, split screen): no router port, no firewall prompt");
         Ok((port, secret.value()))
+    }
+
+    /// Split screen's lobby opened to online players: a code is asked of the matchmaking
+    /// service the normal way (join approval as the host's choices say), and guests join
+    /// beside player 2. A failure is shown as the page's note, and the lobby stays local.
+    pub(crate) fn open_online(&mut self, o: HostOptions) {
+        if !self.local_only() || self.control.is_some() {
+            return;
+        }
+        let Some(service) = test_service::service() else {
+            self.note = Some(tr("Co-op connection is set to LAN only: change it in Settings to open this lobby to online players.").into());
+            return;
+        };
+        self.host_options = o;
+        match connect::network_side(&service, connect::online_port(), &self.name, &self.host_options, &self.place, self.friendly_fire) {
+            Ok((transport, admission, control)) => {
+                if self.link.as_ref().is_some_and(|l| l.open_network(transport, admission)) {
+                    self.control = Some(control);
+                    self.online_pending = true;
+                    self.code = None;
+                    self.note = None;
+                    self.listing_sent = None;
+                    info!("co-op: split screen's lobby opened to online players: asking {service} for a code");
+                } else {
+                    self.note = Some(tr("This lobby cannot be opened to online players.").into());
+                }
+            }
+            Err(why) => {
+                warn!("co-op: {why}");
+                self.note = Some(why);
+            }
+        }
+    }
+
+    /// Split screen's lobby closed to online players again: its online guests are told, the
+    /// code is given back, player 2 stays. `why`: shown as the page's note (a failure).
+    pub(crate) fn close_online(&mut self, why: Option<String>) {
+        if !self.local_only() || self.control.is_none() {
+            return;
+        }
+        if let Some(l) = &self.link {
+            l.close_network();
+        }
+        self.control = None;
+        self.online_pending = false;
+        self.asking.clear();
+        self.code = None;
+        self.secret = None;
+        self.listing_sent = None;
+        connect::forget_code();
+        self.note = why;
+        info!("co-op: split screen's lobby closed to online players (player 2 stays)");
     }
 
     /// Whether this game hosts a lobby for this PC only ([`Coop::host_local`]).
@@ -1051,6 +1117,17 @@ impl Coop {
         for (id, p) in std::mem::take(&mut self.peers) {
             self.strays.extend(p.references(id));
         }
+    }
+}
+
+/// What the Co-op page shows of this game's lobby. Split screen's lobby for this PC only
+/// (`local_only`) asks for no code until it is opened to online players.
+fn hosting_of(coop: &Coop) -> Hosting {
+    match (&coop.code, coop.is_host()) {
+        (Some(code), true) => Hosting::Open { code: code.clone(), note: coop.note.clone() },
+        (None, true) if coop.local_only() && coop.control.is_none() => Hosting::Local { note: coop.note.clone() },
+        (None, true) => Hosting::Open { code: tr("(asking for a code...)").into(), note: coop.note.clone() },
+        _ => Hosting::Off,
     }
 }
 
@@ -1196,6 +1273,10 @@ fn lobby(
                     }
                 }
             }
+            LobbyRequest::OpenOnline(o) if coop.local_only() => coop.open_online(o.clone()),
+            LobbyRequest::OpenOnline(_) => {}
+            LobbyRequest::CloseOnline if coop.local_only() => coop.close_online(None),
+            LobbyRequest::CloseOnline => {}
             LobbyRequest::Close if coop.is_host() => {
                 coop.stop_hosting();
                 info!("co-op: lobby closed");
@@ -1287,11 +1368,7 @@ fn lobby(
             coop.fail(tr("No answer from the host: check the code, and that their lobby is open."));
         }
     }
-    let hosting = match (&coop.code, coop.is_host()) {
-        (Some(code), true) => Hosting::Open { code: code.clone(), note: coop.note.clone() },
-        (None, true) => Hosting::Open { code: tr("(asking for a code...)").into(), note: coop.note.clone() },
-        _ => Hosting::Off,
-    };
+    let hosting = hosting_of(coop);
     let mut players = Vec::new();
     if coop.link.is_some() {
         // Who shares quest progress and the questlines each sits out
@@ -2333,6 +2410,13 @@ fn take_events(
                     }
                 }
                 coop.doors_in.push((id, reference, open));
+            }
+            // A voice frame (`voice`): a guest's goes on to the others once the guard took it.
+            Event::Voice(f) => {
+                if is_host {
+                    voice::relay(coop, &f);
+                }
+                coop.voice_heard.push(f);
             }
             Event::Scene(v) => coop.scene.heard = Some((v, now)),
             Event::Clock(c) => {
@@ -4533,6 +4617,28 @@ mod tests {
         guest.start_joining(&crate::split::join_text(port, secret));
         assert!(guest.link.as_ref().unwrap().local_addr().unwrap().ip().is_loopback());
         assert!(guest.control.is_none() && coop.control.is_none());
+    }
+
+    /// Split screen's lobby for this PC only asks for no online code and says so on the page
+    /// (it used to show "(asking for a code...)" for ever); opened to the network it asks;
+    /// a lobby on the network with no code yet asks as before. Closing it online again does
+    /// nothing while it is not open, and player 2's lobby stays.
+    #[test]
+    fn split_screens_lobby_shows_no_code_request_until_it_is_opened_online() {
+        let mut coop = Coop::new("Courier".into());
+        assert_eq!(hosting_of(&coop), Hosting::Off);
+        coop.host_local(None).expect("a loopback lobby");
+        assert_eq!(hosting_of(&coop), Hosting::Local { note: None });
+        coop.close_online(Some("x".into()));
+        assert!(coop.local_only() && coop.note.is_none(), "nothing was open online");
+        coop.code = Some("K7Q-M2X".into());
+        assert_eq!(hosting_of(&coop), Hosting::Open { code: "K7Q-M2X".into(), note: None });
+        coop.code = None;
+        // A game hosting on the network (not split screen's): asking, as ever.
+        let mut net = Coop::new("Courier".into());
+        net.link = coop.link.take();
+        assert!(!net.local_only());
+        assert!(matches!(hosting_of(&net), Hosting::Open { code, .. } if code.contains("asking")));
     }
 
     /// Split screen's lobby is on this PC's loopback: a guest that has its secret is let in

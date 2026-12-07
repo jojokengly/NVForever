@@ -71,13 +71,14 @@ pub fn av_code(g: &Game, name: &str) -> Result<u16, String> {
     AV_NAMES.iter().position(|n| squash(n) == want).map(|i| i as u16).ok_or_else(|| format!("no actor value named {name:?}"))
 }
 
-/// While the host runs a guest's companion line or command, the guest's own value stands for
-/// the player's where the guest told it (`crate::coop_companions::Traits`).
+/// While the host runs a guest's talk (Party mode) or a guest's companion line or command,
+/// the guest's own value stands for the player's where the guest told it
+/// (`crate::coop_party`, `crate::coop_companions::Traits`).
 fn acting_value(g: &Game, actor: FormId, code: u16) -> Option<f64> {
     if actor != FormId::PLAYER_REF {
         return None;
     }
-    g.coop_party.acting_stats()?.get(&code).copied()
+    g.party.stats.as_ref().or_else(|| g.coop_party.acting_stats())?.get(&code).copied()
 }
 
 /// The permanent modifier of an actor value (ModActorValue, ForceActorValue).
