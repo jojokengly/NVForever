@@ -25,14 +25,36 @@ use bevy::render::{Extract, ExtractSchedule, RenderApp};
 use bevy_egui::render::EguiCameraView;
 use bevy_egui::{egui, EguiContexts, EguiGlobalSettings, EguiPlugin, EguiPrimaryContextPass, PrimaryEguiContext};
 
-/// Whether a tool's panel is open. Tools set `open`; the plugin does the rest.
+/// Whether a tool's panel is open. Tools set `open` (or their dedicated owner flag);
+/// the plugin attaches `PrimaryEguiContext` iff any tool is open and removes it on close.
 #[derive(Resource, Default)]
 pub struct ToolPanel {
     pub open: bool,
+    /// Spike aid (`NVF_PLAY_TEST_TOOL_PANEL`) open flag.
+    spike_open: bool,
+    /// Pillar 7 (`F9`) Code Mod DevTools open flag.
+    devtools_open: bool,
     /// The camera carrying the egui context while open.
     on: Option<Entity>,
     /// Passes drawn since it opened (the first only installs the font).
     passes: u32,
+}
+
+impl ToolPanel {
+    /// Open or close the `F9` Code Mod DevTools owner without clobbering other tool owners.
+    pub fn set_devtools_open(&mut self, open: bool) {
+        self.devtools_open = open;
+        self.open = self.spike_open || self.devtools_open;
+    }
+
+    pub fn is_devtools_open(&self) -> bool {
+        self.devtools_open
+    }
+
+    /// True once a panel is open and pass-1 `"nvf"` font installation has completed.
+    pub fn is_ready(&self) -> bool {
+        self.open && self.passes >= 2
+    }
 }
 
 /// `NVF_PLAY_TEST_TOOL_PANEL`: when to open and close, in seconds.
@@ -78,8 +100,9 @@ impl Plugin for ToolPanelPlugin {
 fn run_aid(aid: Res<PanelAid>, time: nvf_play::pause::AidTime, mut panel: ResMut<ToolPanel>) {
     let now = time.elapsed_secs();
     let want = now >= aid.open && now < aid.close;
-    if panel.open != want {
-        panel.open = want;
+    if panel.spike_open != want {
+        panel.spike_open = want;
+        panel.open = panel.spike_open || panel.devtools_open;
     }
 }
 
@@ -125,7 +148,7 @@ fn fonts() -> egui::FontDefinitions {
     f
 }
 
-fn draw(mut contexts: EguiContexts, mut panel: ResMut<ToolPanel>) -> Result {
+pub(crate) fn draw(mut contexts: EguiContexts, mut panel: ResMut<ToolPanel>) -> Result {
     let ctx = contexts.ctx_mut()?;
     panel.passes += 1;
     if panel.passes == 1 {
@@ -134,9 +157,11 @@ fn draw(mut contexts: EguiContexts, mut panel: ResMut<ToolPanel>) -> Result {
         ctx.set_fonts(fonts());
         return Ok(());
     }
-    egui::Window::new("NVForever tools").default_pos([40.0, 40.0]).show(ctx, |ui| {
-        ui.label("bevy_egui spike (#5831)");
-    });
+    if panel.spike_open || (panel.open && !panel.devtools_open) {
+        egui::Window::new("NVForever tools").default_pos([40.0, 40.0]).show(ctx, |ui| {
+            ui.label("bevy_egui spike (#5831)");
+        });
+    }
     if panel.passes == 2 {
         info!("tool panel: drawn");
     }
@@ -163,5 +188,32 @@ mod tests {
         assert_eq!(f.font_data.len(), 1);
         assert_eq!(f.families[&egui::FontFamily::Proportional], vec!["nvf".to_string()]);
         assert_eq!(f.families[&egui::FontFamily::Monospace], vec!["nvf".to_string()]);
+    }
+
+    #[test]
+    fn multi_owner_coordination_opens_and_closes_cleanly() {
+        let mut p = ToolPanel::default();
+        assert!(!p.open);
+        assert!(!p.is_ready());
+
+        p.set_devtools_open(true);
+        assert!(p.open);
+        assert!(p.is_devtools_open());
+        p.passes = 1;
+        assert!(!p.is_ready(), "pass 1 only installs fonts");
+        p.passes = 2;
+        assert!(p.is_ready());
+
+        // Spike owner opens while DevTools is open; closing DevTools keeps panel open.
+        p.spike_open = true;
+        p.set_devtools_open(false);
+        assert!(p.open);
+        assert!(!p.is_devtools_open());
+
+        // Closing spike owner closes panel completely.
+        p.spike_open = false;
+        p.set_devtools_open(false);
+        assert!(!p.open);
+        assert!(!p.is_ready());
     }
 }

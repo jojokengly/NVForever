@@ -29,6 +29,7 @@ mod bindings {
         world sandbox {
             include nvforever:api/rust-sdk-v03@0.3.0;
             export prepare-scripts: func(files: list<tuple<string, list<u8>>>) -> result<_, string>;
+            export eval-repl: func(source: string) -> result<string, string>;
         }
     "#,
         world: "sandbox",
@@ -532,6 +533,64 @@ impl Guest for GuestHost {
         }
         HOST.set(None);
     }
+
+    fn eval_repl(source: String) -> Result<String, String> {
+        HOST.with_borrow_mut(|slot| {
+            if slot.is_none() {
+                *slot = Some(ScriptHost::prepare(Vec::new())?);
+            }
+            let host = slot.as_mut().expect("repl host initialized");
+            host.context.with(|ctx| {
+                let value: JsValue<'_> = ctx
+                    .eval(source.as_bytes())
+                    .catch(&ctx)
+                    .map_err(format_caught)?;
+                Ok(truncate_repl_str(format_js_repl_value(&ctx, value)))
+            })
+        })
+    }
+}
+
+fn format_js_repl_value<'js>(ctx: &Ctx<'js>, val: JsValue<'js>) -> String {
+    if val.is_undefined() {
+        return "undefined".into();
+    }
+    if val.is_null() {
+        return "null".into();
+    }
+    if let Some(b) = val.as_bool() {
+        return b.to_string();
+    }
+    if let Some(n) = val.as_number() {
+        if n.fract() == 0.0 && n.abs() < 1e15 {
+            return format!("{:.0}", n);
+        }
+        return format!("{n}");
+    }
+    if let Some(s) = val.as_string().and_then(|s| s.to_string().ok()) {
+        return format!("{s:?}");
+    }
+    if let Ok(Some(json)) = ctx.json_stringify(val.clone()) {
+        if let Ok(s) = json.to_string() {
+            return s;
+        }
+    }
+    format!("{val:?}")
+}
+
+fn truncate_repl_str(mut s: String) -> String {
+    const MAX: usize = 4096;
+    if s.len() <= MAX {
+        return s;
+    }
+    let suffix = "... [truncated]";
+    let mut end = MAX.saturating_sub(suffix.len()).min(s.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s.truncate(end);
+    s.push_str(suffix);
+    s
 }
 
 bindings::export!(GuestHost with_types_in bindings);

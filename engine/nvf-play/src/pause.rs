@@ -3493,7 +3493,10 @@ fn open(
     wheel: Option<Res<crate::weapon_wheel::WeaponWheel>>,
     (script, mut seen, mut request): (Option<Res<crate::script::ScriptState>>, Local<u64>, ResMut<PageRequest>),
     photo: Option<Res<crate::photo_mode::PhotoMode>>,
-    phase3f: Option<Res<crate::codemod_p3f::Phase3fBridge>>,
+    (phase3f, phase3g): (
+        Option<Res<crate::codemod_p3f::Phase3fBridge>>,
+        Option<Res<crate::codemod_p3g::Phase3gBridge>>,
+    ),
 ) {
     let keys = keys.snapshot();
     // The stage's clock: nothing is due before it starts (`AidTime::stage_secs`).
@@ -3524,7 +3527,8 @@ fn open(
     // or an open modal `ui-menus` panel (`crate::codemod_p3f`), not the game.
     if (wheel.is_some_and(|w| w.holds_input())
         || photo.is_some_and(|p| p.on)
-        || phase3f.is_some_and(|b| b.has_modal_open()))
+        || phase3f.is_some_and(|b| b.has_modal_open())
+        || phase3g.is_some_and(|b| b.is_devtools_open()))
         && !by_aid
         && by_script.is_none()
     {
