@@ -1965,6 +1965,18 @@ pub(crate) struct ActorEffectInputs {
     zones_lock: bool,
 }
 
+/// What the host told a co-op guest of one actor's health (`Game::coop_vitals`): its
+/// current and full Health, the DT and DR of the armour it wears, and whether it fights
+/// this guest's player.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CoopVitals {
+    pub health: f32,
+    pub full: f32,
+    pub dt: f32,
+    pub dr: f32,
+    pub fighting: bool,
+}
+
 pub struct Game<'a> {
     pub data: &'a GameData,
     pub(crate) code_mod_events: Option<crate::code_mod::State>,
@@ -2447,6 +2459,11 @@ pub struct Game<'a> {
     /// host's world (fighting one or ready to attack one), which this game's compass marks
     /// hostile as its own would be; this game runs none of the scripts that turned them.
     pub coop_hostile: BTreeSet<FormId>,
+    /// A co-op replication guest's: the host's word on its hurt actors' health (`CoopVitals`),
+    /// which every reader of an actor's Health here takes in place of this game's own: the
+    /// host owns the actors' health, and this game runs no fight. Never saved; empty outside
+    /// co-op (and for a host).
+    pub coop_vitals: BTreeMap<FormId, CoopVitals>,
     /// A co-op guest's: deaths of each base this game counts (`PlayerState::dead_count`)
     /// that the host's world doesn't have, taken back by [`Game::coop_revive`] while in
     /// the host's world, so GetDeadCount reads as there. Never saved: the count itself is
@@ -2531,6 +2548,8 @@ pub struct Game<'a> {
     /// The companions' lines of this load order, found on first use
     /// (`Game::coop_companion_lines`). Not part of the saved state.
     pub(crate) coop_companion_cache: std::sync::OnceLock<crate::coop_companions::Lines>,
+    /// Where each guest character last was in this host's world (`crate::coop_joint::SavedPlaces`).
+    pub coop_places: crate::coop_joint::SavedPlaces,
     /// This load order's unique quest rewards, computed on first use
     /// (`Game::coop_uniques`). Not part of the saved state.
     pub coop_uniques_cache: std::sync::OnceLock<crate::coop_uniques::Uniques>,
@@ -3248,6 +3267,10 @@ pub struct GameSnapshot {
         skip_serializing_if = "crate::coop_companions::Roster::is_empty"
     )]
     pub coop_party: crate::coop_companions::Roster,
+    /// A co-op host's record of where each guest character last was
+    /// (`crate::coop_joint::SavedPlaces`); absent in a solo save and older saves.
+    #[serde(default, skip_serializing_if = "crate::coop_joint::SavedPlaces::is_empty")]
+    pub coop_places: crate::coop_joint::SavedPlaces,
     /// The checkpoints' gear the guest was handed ([`Game::coop_checkpoint_gear`]), saved
     /// with the above so it still leaves at the way out after a load.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -3942,6 +3965,7 @@ impl<'a> Game<'a> {
             arm_opponent: std::sync::OnceLock::new(),
             party: Default::default(),
             coop_hostile: BTreeSet::new(),
+            coop_vitals: BTreeMap::new(),
             coop_deaths_taken_back: BTreeMap::new(),
             world_logic_off: false,
             guest_own_quests: BTreeSet::new(),
@@ -3972,6 +3996,7 @@ impl<'a> Game<'a> {
             coop_party: Default::default(),
             coop_view: Default::default(),
             coop_companion_cache: std::sync::OnceLock::new(),
+            coop_places: Default::default(),
             coop_uniques_cache: std::sync::OnceLock::new(),
             coop_joint_on: false,
             coop_prereqs_cache: std::sync::OnceLock::new(),
@@ -8583,6 +8608,11 @@ impl<'a> Game<'a> {
                 // OnActivate set was read on the next line of the script that called
                 // `Activate player 1`, `L5.quest.ref_activation`].
                 let ran = self.ref_event(target, event::ON_ACTIVATE, Some(Value::Ref(actor.0)), Some(actor));
+                // A control panel's door opens from its GameMode block, which a guest's game
+                // does not run for a world reference (`crate::coop_services`).
+                if mode == ActMode::Hand && actor == FormId::PLAYER_REF {
+                    self.guest_panel_activated(target);
+                }
                 Ok(serde_json::json!({"result": "script", "ran": ran}))
             }
             ActMode::Hand | ActMode::Block | ActMode::Default => self.default_activation(actor, target, mode == ActMode::Hand),
@@ -10036,6 +10066,7 @@ impl<'a> Game<'a> {
             coop_checked: self.coop_checked.clone(),
             coop_presence: self.coop_presence.clone(),
             coop_party: self.coop_party.clone(),
+            coop_places: self.coop_places.clone(),
             coop_checkpoint_gear: self.coop_checkpoint_gear.clone(),
         }
     }
@@ -10118,6 +10149,7 @@ impl<'a> Game<'a> {
         g.coop_presence = s.coop_presence.clone();
         g.coop_party = s.coop_party.clone();
         g.coop_party.session_ended();
+        g.coop_places = s.coop_places.clone();
         g.coop_checkpoint_gear = s.coop_checkpoint_gear.clone();
         if s.said_day_days_clock {
             g.said_day = s.said_day.clone();

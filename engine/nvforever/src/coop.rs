@@ -182,6 +182,7 @@ pub(crate) mod checks;
 mod codemod_sync;
 mod far_combat;
 pub(crate) mod leave;
+mod places;
 mod progress;
 mod rejoin;
 mod replication;
@@ -628,9 +629,12 @@ impl Plugin for CoopPlugin {
                     .after(nvf_play::PlaySet::Physics),
             )
             .add_systems(Update, hold_joining_world.before(nvf_play::PlaySet::Scripts))
+            .add_systems(Update, test_service::test_pickup.run_if(test_service::pickup_wanted))
             .add_systems(Update, hold_from_peers.before(nvf_play::PlaySet::Input))
             // The host's own drinking contest messages, noted for its checks (drink.rs).
             .add_systems(Update, drink::observe_own.before(social::pump))
+            // Another player's sip at a drinking contest, on its puppet.
+            .add_systems(Update, drink::player_sips.after(nvf_play::PlaySet::Activation))
             .add_systems(Update, (track_place, hand_over_on_load))
             .add_systems(Update, traps::traps.after(replication::replicate))
             .add_systems(Update, (replication::dismember_out.before(replication::replicate), replication::dismember_in.after(replication::replicate)))
@@ -671,6 +675,9 @@ const NPC_DELAY: f32 = 2.0 / net::NPC_HZ as f32;
 /// A guest stops following an NPC the host has not drawn for this long (seconds); it
 /// stays where it was last drawn.
 const NPC_FORGET: f32 = 3.0;
+/// Seconds between the readings of the host's NPCs' Health for the guests ([`share_npcs`]):
+/// five a second, enough for a health bar to follow a fight without a read every frame [design].
+const HEALTH_EVERY: f32 = 0.2;
 /// Between two of the host's states of an NPC, a move longer than this (units) and
 /// faster than it runs (at most [`NPC_JUMP_SPEED`], units/s) is a script's move, put there at once, not
 /// walked [design: no actor of the game runs near 2000 units/s; a sprinting player is
@@ -1131,6 +1138,21 @@ fn hosting_of(coop: &Coop) -> Hosting {
     }
 }
 
+/// The guest an event starts over for the host: one that joined, left, or came back as a
+/// game started again (a crash or restart within the grace keeps its slot, with a new
+/// token: `Event::Restarted`) numbers its invitations and deals from the start again. A
+/// known token's Hello (the host was silent a while) is not that: its session goes on.
+fn guest_started_over(e: &Event, is_host: bool) -> Option<u8> {
+    match *e {
+        Event::Joined { id, .. } | Event::Left(id) | Event::Restarted { id } if is_host && id != 0 => Some(id),
+        _ => None,
+    }
+}
+
+/// A player left or joined: the host forgets its duels, trades and deals (`social::Open`).
+fn forget_player(open: &social::Open, id: u8) {
+    open.forget(id);
+}
 /// The host's own load order, for the checks of what guests send (`nvf_coop::guard`): a
 /// weapon must be a weapon, a worn item armour, furniture a placed furniture reference,
 /// a place a cell or worldspace the host has, and an item one a player can carry.
@@ -1171,6 +1193,14 @@ impl FormCheck for HostForms {
     }
     fn caravan_card(&self, form: u32) -> bool {
         self.sig(form) == Some(*b"CCRD")
+    }
+    fn item_data(&self, form: u32, data: &nvf_coop::repl::ItemData) -> bool {
+        // A mod only in a slot the weapon has (WMI1 to WMI3, bits 1, 2, 4); an owner the
+        // host's data has [design].
+        let slots = nvf_play::coop_social::mod_slots(self.forms, FormId(form));
+        // A magazine only in a weapon.
+        let weapon = self.forms.item(FormId(form)).is_some_and(|i| i.weapon_traits.is_some());
+        data.mods & !slots == 0 && (data.magazine.is_none() || weapon) && data.owner.is_none_or(|o| self.sig(o).is_some())
     }
     fn explosion(&self, form: u32) -> bool {
         self.sig(form) == Some(*b"EXPL")
@@ -2110,6 +2140,9 @@ fn take_events(
     let mut notes = Vec::new();
     let mut refused_full = false;
     for e in link.events() {
+        if let Some(id) = guest_started_over(&e, is_host) {
+            forget_player(&coop.social_open, id);
+        }
         match e {
             Event::Welcomed(id) => {
                 // Keep this game as the guest's own before the host's world reaches it,
@@ -2127,6 +2160,8 @@ fn take_events(
                 notes.push(tr("The host's game is full").into());
                 refused_full = true;
             }
+            // (A guest's restart: `guest_started_over` forgot its sessions above.)
+            Event::Restarted { .. } => {}
             Event::Joined { id, name } => {
                 let p = coop.peers.entry(id).or_default();
                 if !name.is_empty() && p.character.is_none() {
@@ -2854,7 +2889,7 @@ fn share_npcs(
     fighters: Res<Fighters>,
     mut attacks: MessageReader<PlayAttack>,
     (mut told, mut sent_at): (Local<usize>, Local<HashMap<u32, [f32; 3]>>),
-    (mut sim, actor_world, time): (Option<ResMut<nvf_play::sim::SimState>>, Option<Res<ActorWorld>>, Res<Time>),
+    (mut sim, actor_world, time, combat): (Option<ResMut<nvf_play::sim::SimState>>, Option<Res<ActorWorld>>, Res<Time>, Option<Res<nvf_play::combat::Combat>>),
     (residents, streamer, world, mut script): (Option<Res<Residents>>, Res<Streamer>, Option<Res<WorldData>>, Option<ResMut<nvf_play::script::ScriptState>>),
 ) {
     let coop = &mut *coop;
@@ -2868,6 +2903,7 @@ fn share_npcs(
     }
     if coop.peers.is_empty() {
         coop.repl.host_npcs.clear();
+        coop.repl.host_vitals.clear();
         return;
     }
     // The other players' actors are drawn as puppets here (the puppet only says so once
@@ -2889,6 +2925,13 @@ fn share_npcs(
     // the combat AI's pose has none for it, so a guest drew its shots as punches with no
     // gun in its hands [observed: buckallobill, in game, FNV 1.4.0.525].
     let mut using: HashMap<u32, FormId> = HashMap::new();
+    // The hurt ones (reference, Health now, its full value, whom it fights): the guests'
+    // enemy health bars read it (`Value::Health`).
+    // Read a few times a second, not every frame; between, the last reading stands.
+    let mut hurt: Vec<(u32, f32, f32, Option<u32>)> = Vec::new();
+    let read_health = time.elapsed_secs() - coop.repl.vitals_at >= HEALTH_EVERY;
+    // Hurt at the last reading: a one that dies since still goes with Health 0.
+    let was_hurt: HashSet<u32> = coop.repl.host_vitals.keys().copied().collect();
     if let (Some(rt), Some(sim)) = (script.as_deref_mut().and_then(|s| s.rt.as_mut()), sim.as_deref_mut()) {
         let refs: Vec<u32> = actors.iter().map(|(v, ..)| v.0).filter(|r| !is_puppet(*r) && !players.contains(r)).chain(undrawn.iter().map(|u| u.0)).collect();
         let others: Vec<FormId> = players.iter().map(|&p| FormId(p)).collect();
@@ -2897,6 +2940,14 @@ fn share_npcs(
             for r in refs {
                 let id = FormId(r);
                 if g.is_dead(id) {
+                    // A killed actor keeps Health 0 on the guests, not its full value.
+                    if read_health {
+                        let full = g.max_health(id);
+                        let cur = fnv_game::functions::actor_health(g, id).unwrap_or(full);
+                        if let Some(now) = replication::vitals_reading(true, was_hurt.contains(&r), cur as f32, full as f32) {
+                            hurt.push((r, now, full as f32, None));
+                        }
+                    }
                     continue;
                 }
                 let fighting = g.awareness.get(id).and_then(|a| a.combat_target()).is_some_and(|(t, _)| t == FormId::PLAYER_REF || others.contains(&t));
@@ -2906,8 +2957,32 @@ fn share_npcs(
                 if let Some(w) = g.active_weapon_use(id).and_then(|u| u.weapon) {
                     using.insert(r, w);
                 }
+                if read_health {
+                    let full = g.max_health(id);
+                    let cur = fnv_game::functions::actor_health(g, id).unwrap_or(full);
+                    if let Some(now) = replication::vitals_reading(false, false, cur as f32, full as f32) {
+                        hurt.push((r, now, full as f32, g.awareness.get(id).and_then(|a| a.combat_target()).map(|(t, _)| t.0)));
+                    }
+                }
             }
         });
+    }
+    // The DT and DR each wears (Living Anatomy's line on a guest).
+    if read_health {
+        coop.repl.vitals_at = time.elapsed_secs();
+    }
+    let vitals: HashMap<u32, replication::Vitals> = hurt
+        .into_iter()
+        .map(|(r, cur, full, target)| {
+            let (dt, dr) = match (combat.as_deref(), sim.as_deref_mut()) {
+                (Some(c), Some(sim)) => nvf_play::combat::target_armor(c, script.as_deref_mut(), sim, FormId(r)),
+                _ => (0.0, 0.0),
+            };
+            (r, replication::Vitals { cur, full, dt, dr, target })
+        })
+        .collect();
+    if read_health {
+        coop.repl.host_vitals = vitals;
     }
     // What decides each one's look: its base, and the level and rolls its leveled picks
     // were drawn with ([`follow_looks`]).
@@ -3286,6 +3361,7 @@ fn follow_npcs(
                 g.coop_guest = false;
                 g.world_logic_off = false;
                 g.set_remote_speech(Vec::new(), |_| false);
+                g.coop_vitals.clear();
             }
             // What the host's world hid of this one's is back.
             if let Some(sim) = sim.as_deref_mut() {

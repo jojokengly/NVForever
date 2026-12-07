@@ -97,6 +97,17 @@ pub const MAGIC: [u8; 4] = *b"NVCO";
 /// 171: the companions' action game (`nvf_play::coop_companions`, game 61 on the action
 /// item): a guest's requests to the host and the host's party, offers and answers; a 164
 /// host refuses it as an action of no known game.
+/// 176: a hurt actor's health goes to the guests (`repl::Value::Health`, component 10), for
+/// their enemy health bar.
+/// 179: a player's dropped item carries what its inventory entry does (`repl::ItemData`:
+/// condition, mods, saved magazine, owner) in `Loose::Dropped`, `Loose::Refused` and
+/// `Value::Item`, and the trade's messages name the units they mean (condition, mods); a
+/// guest's pickup of a player's dropped item is held until the host confirms it
+/// (`Loose::Granted`), and a trade's buy, sale and refusal name their deal (a number the
+/// buyer makes once per buy), so a resent message settles nothing twice.
+/// 184: game bytes 15 (arm wrestling) and 16 (drinking contest).
+/// 185: the host's answer to a guest's join choice with the place its save kept for that
+/// character ([`progress::Progress::Spawn`], inside a `For`, host to guest).
 /// 188 adds the host's extra-games choice to the reliable effects
 /// ([`crate::repl::Effect::Games`], tag 12), which an older guest cannot unpack.
 /// 189 adds the shared blackjack table (action game 1: its asks, tags 1-5, and its tells,
@@ -108,7 +119,8 @@ pub const MAGIC: [u8; 4] = *b"NVCO";
 /// lobby settings, carried by [`crate::repl::Effect::Lobby`] (tag 11), not an effect of its own.
 /// 201: the voice lane, an unreliable kind 32 packet ([`crate::voice`]) beside the reliable
 /// stream; an older host drops it as an unknown kind.
-pub const VERSION: u8 = 201;
+/// 202: Wave 2D-2 combined protocol (item data/deals, enemy health, saved guest place, body sips).
+pub const VERSION: u8 = 202;
 pub const MAX_GUESTS: usize = 5;
 pub const SEND_HZ: u32 = 20;
 /// A peer that sends nothing for this long is lost (shown frozen, still in its slot).
@@ -573,13 +585,13 @@ pub mod more_flag {
     /// In a menu, the pause menu or a conversation: the shared world stops only while every
     /// player has this set.
     pub const IN_MENU: u8 = 8;
-    /// The player has the Meltdown perk: the host gives off the Meltdown explosion for this
-    /// player's Energy Weapons kills (its stand-in actor holds no perks of its own).
-    pub const MELTDOWN: u8 = 0x10;
     /// Behind a loading screen (a fast travel, a door): the others' copies of this player
     /// are not in the place it was last seen in, so they are taken out of it at once, not
     /// left standing there until the load is over.
     pub const LOADING: u8 = 0x20;
+    /// The player has the Meltdown perk: the host gives off the Meltdown explosion for this
+    /// player's Energy Weapons kills (its stand-in actor holds no perks of its own).
+    pub const MELTDOWN: u8 = 0x10;
 }
 
 impl PlayerState {
@@ -739,6 +751,10 @@ pub enum Event {
     /// a new stream from the host on a guest, id 0): what was sent on it before may be
     /// lost, so the layer above sends its whole state again.
     RelReset { id: u8 },
+    /// Guest `id`'s game started again (the host's: a Hello with a new token at the guest's
+    /// address, within the grace): its counters start over. A known token coming back
+    /// (the host was silent a while) is not this: nothing of its was lost.
+    Restarted { id: u8 },
     /// Some of the host's NPCs, as it draws them (guests only).
     Npcs(Vec<NpcState>),
     /// Player `id` hit something: on the host, guest `id`'s hit on its world (`by` 0);
@@ -787,7 +803,7 @@ impl Event {
     fn about(&self) -> Option<u8> {
         match self {
             Event::Welcomed(id) | Event::Lost(id) | Event::Back(id) | Event::Left(id) => Some(*id),
-            Event::Joined { id, .. } | Event::State { id, .. } | Event::Look { id, .. } | Event::Named { id, .. } | Event::Reliable { id, .. } | Event::RelReset { id } | Event::CodemodUnreliable { id, .. } => Some(*id),
+            Event::Joined { id, .. } | Event::State { id, .. } | Event::Look { id, .. } | Event::Named { id, .. } | Event::Reliable { id, .. } | Event::RelReset { id } | Event::Restarted { id } | Event::CodemodUnreliable { id, .. } => Some(*id),
             Event::Refused | Event::HostLost | Event::HostBack | Event::HostGone | Event::Kicked { .. } => Some(0),
             Event::Npcs(_) | Event::Hit { .. } | Event::Unlocked { .. } | Event::Clock(_) | Event::Scene(_) | Event::Lines(_) | Event::Presence { .. } | Event::Wear(_) | Event::Door { .. } | Event::Revived { .. } | Event::ReviveAsked { .. } | Event::Actors { .. } | Event::Voice(_) => None,
         }
@@ -1688,6 +1704,7 @@ impl Session {
                 // (it keeps its slot: one address never holds two).
                 let slot = self.peers.iter().position(|p| p.token == token).or_else(|| peer.and_then(|id| self.peers.iter().position(|p| p.id == id)));
                 if let Some(p) = slot.map(|i| &mut self.peers[i]) {
+                    let restarted = p.token != token;
                     p.token = token;
                     p.addr = Some(from);
                     p.last_heard = now;
@@ -1708,6 +1725,9 @@ impl Session {
                     // A game started again numbers its voice frames from 0 (voice::Sender), so the order check forgets the old run.
                     self.voice_in.forget(id);
                     self.push_event(Event::RelReset { id });
+                    if restarted {
+                        self.push_event(Event::Restarted { id });
+                    }
                     if back {
                         self.push_event(Event::Back(id));
                     }
@@ -3022,6 +3042,18 @@ mod tests {
     use crate::seam::memory::{pair, Hub};
     use crate::seam::SharedSecret;
 
+    /// Every `more_flag` bit is its own single bit; two features sharing one would read as each other.
+    #[test]
+    fn more_flag_bits_are_pairwise_distinct() {
+        let bits = [more_flag::SWIMMING, more_flag::COMBAT, more_flag::NO_TRAVEL, more_flag::IN_MENU, more_flag::LOADING, more_flag::MELTDOWN];
+        let mut seen = 0u8;
+        for b in bits {
+            assert_eq!(b.count_ones(), 1, "{b:#x} is not a single bit");
+            assert_eq!(seen & b, 0, "{b:#x} is used twice");
+            seen |= b;
+        }
+    }
+
     /// The three copies of one door, unlock or revive are taken once; the other way, or
     /// the same again after the window, is new.
     #[test]
@@ -3395,6 +3427,29 @@ mod tests {
         clock += Duration::from_millis(10);
         host.tick(clock);
         assert!(!host.take_events().iter().any(|e| matches!(e, Event::Hit { .. })));
+    }
+
+    /// A known token's Hello (the host was silent a while) starts the stream again but is
+    /// not a game started again; a new token at the guest's address is.
+    #[test]
+    fn only_a_new_token_is_a_restarted_game() {
+        let (hub, mut host, a, mut clock) = host_with_raw_guest();
+        let raw = hub.endpoint(addr(2));
+        host.take_events();
+        let Role::Guest { token, .. } = &a.role else { panic!("a guest") };
+        let token = *token;
+        let hello = |token| encode(&Msg::Hello { token, lobby: 0, proof: a.admission.hello(), name: "A".into() });
+        raw.send_to(&hello(token), addr(1)).unwrap();
+        clock += Duration::from_millis(10);
+        host.tick(clock);
+        let seen = host.take_events();
+        assert!(seen.contains(&Event::RelReset { id: 1 }));
+        assert!(!seen.iter().any(|e| matches!(e, Event::Restarted { .. })), "a known token coming back is no restart: {seen:?}");
+        raw.send_to(&hello(token ^ 0x5555), addr(1)).unwrap();
+        clock += Duration::from_millis(10);
+        host.tick(clock);
+        let seen = host.take_events();
+        assert!(seen.contains(&Event::Restarted { id: 1 }), "a game started again: {seen:?}");
     }
 
     /// Ten steps of every session, with what each heard.

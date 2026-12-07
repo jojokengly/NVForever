@@ -118,6 +118,44 @@ impl Compiled {
         self.program.blocks.iter().filter(|b| b.event == crate::game::event::GAME_MODE).any(|b| rec(&b.body))
     }
 
+    /// Whether a GameMode block of the script finishes a panel's work by activating the
+    /// reference it is linked to, with the player as the activator: a call of `Activate`
+    /// on a local reference variable, naming the player, in a script that reads its
+    /// `GetLinkedRef` (`<link>.Activate player`, Vault 3's control pad: its OnActivate
+    /// starts the animation, its GameMode then opens the door). Read from the program,
+    /// never from a name (`crate::coop_services`).
+    pub fn game_mode_activates_link_with_player(&self) -> bool {
+        use fnv_script::ir::{Arg, Stmt};
+        use fnv_script::unit::RefSlot;
+        const ACTIVATE: u16 = 0x100D;
+        const GET_LINKED_REF: u16 = 0x116B;
+        let mut calls = std::collections::BTreeMap::new();
+        crate::intro::calls(&self.program, &mut calls);
+        if !calls.contains_key(&GET_LINKED_REF) {
+            return false;
+        }
+        let player = fnv_sim::FormId::PLAYER_REF.0;
+        let hit = |st: &Stmt| match st {
+            Stmt::Call { call } if call.opcode == ACTIVATE => {
+                let on_local = call.on.is_some_and(|r| matches!(self.unit.slot(r), Some(RefSlot::Local(_))));
+                let names_player = matches!(call.args.first(), Some(Arg::Ref(r)) if self.unit.slot(*r) == Some(RefSlot::Form(player)));
+                on_local && names_player
+            }
+            _ => false,
+        };
+        fn rec(body: &[Stmt], hit: &dyn Fn(&Stmt) -> bool) -> bool {
+            body.iter().any(|st| {
+                hit(st)
+                    || match st {
+                        Stmt::If { arms, otherwise } => arms.iter().any(|a| rec(&a.body, hit)) || otherwise.as_deref().is_some_and(|o| rec(o, hit)),
+                        Stmt::While { body, .. } | Stmt::ForEach { body, .. } => rec(body, hit),
+                        _ => false,
+                    }
+            })
+        }
+        self.program.blocks.iter().filter(|b| b.event == crate::game::event::GAME_MODE).any(|b| rec(&b.body, &hit))
+    }
+
     /// Declared type of a local variable.
     pub fn var_type(&self, index: u16) -> Option<&VarType> {
         self.unit.var(index as u32).map(|v| &v.ty)

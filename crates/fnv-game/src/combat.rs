@@ -381,6 +381,10 @@ impl Game<'_> {
 
     /// Maximum health before any script changed it (see the module notes).
     pub fn max_health(&self, r: FormId) -> f64 {
+        // A co-op guest: the host's figure for a hurt actor (its level is the host's).
+        if let Some(v) = self.coop_vitals.get(&r).filter(|v| v.full > 0.0) {
+            return f64::from(v.full);
+        }
         let level = self.actor_level(r);
         let Some((id, d)) = self.stats_source(r) else { return 100.0 };
         // The permanent value, as before the other actor values were read

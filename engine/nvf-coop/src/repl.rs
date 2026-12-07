@@ -35,6 +35,86 @@ pub mod kind {
     pub const TRAP: u8 = 0x14;
 }
 
+/// What an inventory entry carries beyond its base form, as the game's inventory keeps it
+/// and a drop or a pickup moves it unchanged: the condition (a fraction of full health),
+/// the attached weapon mods (flag bits 1, 2, 4: slots 1 to 3), the loaded-magazine round
+/// count a weapon was put away with, and the owner (a form). The default is a plain item
+/// (nothing set), which is one flag byte on the wire.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ItemData {
+    pub condition: Option<f32>,
+    pub mods: u8,
+    pub magazine: Option<u16>,
+    pub owner: Option<u32>,
+}
+
+impl ItemData {
+    const HAS_CONDITION: u8 = 1;
+    const HAS_MODS: u8 = 2;
+    const HAS_MAGAZINE: u8 = 4;
+    const HAS_OWNER: u8 = 8;
+    /// The weapon mod slots there are (flag bits of [`ItemData::mods`]).
+    pub const MODS_MASK: u8 = 7;
+    /// The most rounds a saved magazine may hold [design: well above any clip, a drum
+    /// with its mods].
+    pub const MAGAZINE_MAX: u16 = 4096;
+
+    /// Nothing set: a plain item.
+    pub fn is_plain(&self) -> bool {
+        *self == ItemData::default()
+    }
+
+    /// Whether every value is one a player's game keeps: the condition within 0 and 1,
+    /// only the three mod slots, a magazine within [`ItemData::MAGAZINE_MAX`]. (Whether
+    /// the mods fit the weapon is the game side's.)
+    pub fn in_bounds(&self) -> bool {
+        self.condition.is_none_or(|c| (0.0..=1.0).contains(&c)) && self.mods & !Self::MODS_MASK == 0 && self.magazine.is_none_or(|m| m <= Self::MAGAZINE_MAX)
+    }
+
+    /// The nearest values that are in bounds (a condition clamped to 0 to 1, unknown mod
+    /// bits dropped, a magazine cut to its most).
+    pub fn clamped(self) -> ItemData {
+        ItemData {
+            condition: self.condition.filter(|c| c.is_finite()).map(|c| c.clamp(0.0, 1.0)),
+            mods: self.mods & Self::MODS_MASK,
+            magazine: self.magazine.map(|m| m.min(Self::MAGAZINE_MAX)),
+            owner: self.owner,
+        }
+    }
+
+    pub fn write(&self, b: &mut Vec<u8>) {
+        let flags = u8::from(self.condition.is_some()) | u8::from(self.mods != 0) << 1 | u8::from(self.magazine.is_some()) << 2 | u8::from(self.owner.is_some()) << 3;
+        b.push(flags);
+        if let Some(c) = self.condition {
+            b.extend_from_slice(&c.to_le_bytes());
+        }
+        if self.mods != 0 {
+            b.push(self.mods);
+        }
+        if let Some(m) = self.magazine {
+            b.extend_from_slice(&m.to_le_bytes());
+        }
+        if let Some(o) = self.owner {
+            b.extend_from_slice(&o.to_le_bytes());
+        }
+    }
+
+    /// Read one (None: it does not parse, a flag is unknown or the condition is not
+    /// finite). Values out of bounds parse: the check is [`ItemData::in_bounds`].
+    pub fn read(r: &mut Reader) -> Option<ItemData> {
+        let flags = r.u8()?;
+        if flags & !(Self::HAS_CONDITION | Self::HAS_MODS | Self::HAS_MAGAZINE | Self::HAS_OWNER) != 0 {
+            return None;
+        }
+        Some(ItemData {
+            condition: if flags & Self::HAS_CONDITION != 0 { Some(r.finite()?) } else { None },
+            mods: if flags & Self::HAS_MODS != 0 { r.u8()? } else { 0 },
+            magazine: if flags & Self::HAS_MAGAZINE != 0 { Some(r.u16()?) } else { None },
+            owner: if flags & Self::HAS_OWNER != 0 { Some(r.u32()?) } else { None },
+        })
+    }
+}
+
 /// The components of a reference.
 pub mod comp {
     pub const ENABLED: u8 = 0;
@@ -47,7 +127,8 @@ pub mod comp {
     pub const ANIM: u8 = 7;
     pub const ITEM: u8 = 8;
     pub const POSE: u8 = 9;
-    pub const COUNT: usize = 10;
+    pub const HEALTH: u8 = 10;
+    pub const COUNT: usize = 11;
 }
 
 /// A component's value.
@@ -75,8 +156,9 @@ pub enum Value {
     /// (`crate::net::NpcState::space`; 0: not told).
     Anim { furniture: u32, weapon: u32, hostile: bool, space: u32 },
     /// An item a player dropped, lying in the host's world: its base, how many, and
-    /// where it was made. Every player sees it and any one can take it.
-    Item { base: u32, count: i32, cell: u32, pos: [f32; 3], rot: [f32; 3] },
+    /// where it was made, and what it carries (`data`: condition, mods), so a pickup gets
+    /// the item as it was dropped. Every player sees it and any one can take it.
+    Item { base: u32, count: i32, cell: u32, pos: [f32; 3], rot: [f32; 3], data: ItemData },
     /// A dead actor's body as it lies at rest in the host's world: per ragdoll body (in
     /// the ragdoll's body order), its bone's place and turn (None: a body without a
     /// pose). A guest lays its copy down in it, at rest, instead of dropping it from a
@@ -84,6 +166,12 @@ pub enum Value {
     /// bodies knelt upright, or fell from the sky one by one, on a guest that came by
     /// after the deaths].
     Pose { bones: Vec<Option<PoseBone>> },
+    /// An actor's health in the host's world, for the enemy health bar and the rest that
+    /// reads it on a guest (the host owns it): its current and full Health, the DT and DR
+    /// of the armour it wears (Living Anatomy's line), and whether it fights this guest's
+    /// player (its combat target is the guest's stand-in). Sent for an actor that is hurt,
+    /// and once more, with `full` 0, when it no longer is (the guest forgets it).
+    Health { cur: f32, full: f32, dt: f32, dr: f32, fighting: bool },
 }
 
 /// One ragdoll body of a [`Value::Pose`]: its bone's place (game units, game space) and
@@ -130,6 +218,7 @@ impl Value {
             Value::Anim { .. } => comp::ANIM,
             Value::Item { .. } => comp::ITEM,
             Value::Pose { .. } => comp::POSE,
+            Value::Health { .. } => comp::HEALTH,
         }
     }
 
@@ -172,13 +261,20 @@ impl Value {
                 b.push(u8::from(*hostile));
                 b.extend_from_slice(&space.to_le_bytes());
             }
-            Value::Item { base, count, cell, pos, rot } => {
+            Value::Item { base, count, cell, pos, rot, data } => {
                 b.extend_from_slice(&base.to_le_bytes());
                 b.extend_from_slice(&count.to_le_bytes());
                 b.extend_from_slice(&cell.to_le_bytes());
                 for v in pos.iter().chain(rot.iter()) {
                     b.extend_from_slice(&v.to_le_bytes());
                 }
+                data.write(b);
+            }
+            Value::Health { cur, full, dt, dr, fighting } => {
+                for v in [cur, full, dt, dr] {
+                    b.extend_from_slice(&v.to_le_bytes());
+                }
+                b.push(u8::from(*fighting));
             }
             Value::Pose { bones } => {
                 let n = bones.len().min(MAX_POSE_BONES);
@@ -244,7 +340,8 @@ impl Value {
                 let count = r.i32()?;
                 let cell = r.u32()?;
                 let pos = r.finite3()?;
-                Value::Item { base, count, cell, pos, rot: r.finite3()? }
+                let rot = r.finite3()?;
+                Value::Item { base, count, cell, pos, rot, data: ItemData::read(r)? }
             }
             comp::POSE => {
                 let n = r.u8()? as usize;
@@ -265,6 +362,7 @@ impl Value {
                 }
                 Value::Pose { bones }
             }
+            comp::HEALTH => Value::Health { cur: r.finite()?, full: r.finite()?, dt: r.finite()?, dr: r.finite()?, fighting: r.u8()? != 0 },
             _ => return None,
         })
     }
@@ -410,16 +508,21 @@ pub fn unpack_carry(item: &[u8]) -> Option<Carry> {
 /// everyone and a pickup takes it away for everyone.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Loose {
-    /// Guest to host: the guest dropped `count` of `base`; its own reference `local` has
-    /// come to rest there. The host makes it in its world.
-    Dropped { local: u32, base: u32, count: i32, cell: u32, pos: [f32; 3], rot: [f32; 3] },
+    /// Guest to host: the guest dropped `count` of `base` with `data` (the units of one
+    /// entry of its inventory: one condition, one set of mods); its own reference `local`
+    /// has come to rest there. The host makes it in its world.
+    Dropped { local: u32, base: u32, count: i32, cell: u32, pos: [f32; 3], rot: [f32; 3], data: ItemData },
     /// Host to the dropping guest: its `local` reference is `host` in the host's world.
     Made { local: u32, host: u32 },
     /// Guest to host: the guest took the host's `reference`.
     Took { reference: u32 },
     /// Host to guest: someone took `reference` first: the guest gives back the `count` of
-    /// `base` its own game put in its inventory.
-    Refused { reference: u32, base: u32, count: i32 },
+    /// `base` (the units with `data`) its own game put in its inventory.
+    Refused { reference: u32, base: u32, count: i32, data: ItemData },
+    /// Host to guest: the guest's `Took` of `reference` was first and in reach: the pickup
+    /// is the guest's, and only now does the item go into its inventory (the guest holds
+    /// the units its game picked up until this or a [`Loose::Refused`] comes).
+    Granted { reference: u32 },
 }
 
 pub fn pack_loose(l: &Loose) -> Vec<u8> {
@@ -427,7 +530,7 @@ pub fn pack_loose(l: &Loose) -> Vec<u8> {
     // A tag, then whole words.
     let mut u = |v: u32| b.extend_from_slice(&v.to_le_bytes());
     match *l {
-        Loose::Dropped { local, base, count, cell, pos, rot } => {
+        Loose::Dropped { local, base, count, cell, pos, rot, data } => {
             u(0);
             u(local);
             u(base);
@@ -436,6 +539,7 @@ pub fn pack_loose(l: &Loose) -> Vec<u8> {
             for v in pos.iter().chain(rot.iter()) {
                 u(v.to_bits());
             }
+            data.write(&mut b);
         }
         Loose::Made { local, host } => {
             u(1);
@@ -446,11 +550,16 @@ pub fn pack_loose(l: &Loose) -> Vec<u8> {
             u(2);
             u(reference);
         }
-        Loose::Refused { reference, base, count } => {
+        Loose::Refused { reference, base, count, data } => {
             u(3);
             u(reference);
             u(base);
             u(count as u32);
+            data.write(&mut b);
+        }
+        Loose::Granted { reference } => {
+            u(4);
+            u(reference);
         }
     }
     b
@@ -467,11 +576,13 @@ pub fn unpack_loose(item: &[u8]) -> Option<Loose> {
         0 => {
             let (local, base, count, cell) = (r.u32()?, r.u32()?, r.i32()?, r.u32()?);
             let pos = r.finite3()?;
-            Loose::Dropped { local, base, count, cell, pos, rot: r.finite3()? }
+            let rot = r.finite3()?;
+            Loose::Dropped { local, base, count, cell, pos, rot, data: ItemData::read(&mut r)? }
         }
         1 => Loose::Made { local: r.u32()?, host: r.u32()? },
         2 => Loose::Took { reference: r.u32()? },
-        3 => Loose::Refused { reference: r.u32()?, base: r.u32()?, count: r.i32()? },
+        3 => Loose::Refused { reference: r.u32()?, base: r.u32()?, count: r.i32()?, data: ItemData::read(&mut r)? },
+        4 => Loose::Granted { reference: r.u32()? },
         _ => return None,
     };
     r.0.is_empty().then_some(l)
@@ -831,6 +942,11 @@ impl Shadow {
         self.held.retain(|(r, _), _| *r != reference);
     }
 
+    /// The references the guest holds a value of component `comp` for, as sent.
+    pub fn refs_with(&self, comp: u8) -> Vec<u32> {
+        self.held.keys().filter(|(_, c)| *c == comp).map(|(r, _)| *r).collect()
+    }
+
     /// What the guest holds of `reference`, as sent.
     pub fn of(&self, reference: u32) -> impl Iterator<Item = &Value> {
         self.held.iter().filter(move |((r, _), _)| *r == reference).map(|(_, v)| v)
@@ -1073,7 +1189,8 @@ mod tests {
             Change { reference: 0x9, value: Value::Look { base: 0x1F, level: 12, all_levels: true, rolls: 2, worn: vec![0x10, 0x11, 0x12] } },
             Change { reference: 0xFF00_0001, value: Value::Exists { base: 0x22, cell: 0x33, pos: [1.0; 3], rot: [0.5; 3] } },
             Change { reference: 0xA, value: Value::Anim { furniture: 0x44, weapon: 0x55, hostile: true, space: 0x0010_4C00 } },
-            Change { reference: 0xFF00_0002, value: Value::Item { base: 0x15169, count: 3, cell: 0x33, pos: [1.0, 2.0, 3.0], rot: [0.0, 0.0, 1.5] } },
+            Change { reference: 0xFF00_0002, value: Value::Item { base: 0x15169, count: 3, cell: 0x33, pos: [1.0, 2.0, 3.0], rot: [0.0, 0.0, 1.5], data: ItemData::default() } },
+            Change { reference: 0xB, value: Value::Health { cur: 37.5, full: 120.0, dt: 15.0, dr: 0.25, fighting: true } },
             Change { reference: 0xFF00_0003, value: Value::Pose { bones: vec![Some(PoseBone::new([10.0, -20.5, 300.0], [0.0, 0.0, 0.70710677, 0.70710677])), None, Some(PoseBone { at: [1.0, 2.0, 3.0], turn: [-32767, 0, 0, 1] })] } },
         ]
     }
@@ -1129,6 +1246,30 @@ mod tests {
         assert!(unpack_changes(&item).is_none());
     }
 
+    /// A health goes as 17 bytes after its reference and component, its floats are finite,
+    /// and the shadow sends it once until it differs.
+    #[test]
+    fn a_health_round_trips_and_goes_once_until_it_differs() {
+        let v = Value::Health { cur: 37.5, full: 120.0, dt: 15.0, dr: 0.25, fighting: true };
+        let item = pack_changes(&[Change { reference: 0xA, value: v.clone() }], 1100).remove(0);
+        // kind, reference (u32), component, then four floats and a flag.
+        assert_eq!(item.len(), 1 + 4 + 1 + 17, "compact");
+        assert_eq!(unpack_changes(&item).unwrap(), vec![Change { reference: 0xA, value: v.clone() }]);
+        for at in 0..4 {
+            let f = |i: usize| if i == at { f32::NAN } else { 1.0 };
+            let bad = Value::Health { cur: f(0), full: f(1), dt: f(2), dr: f(3), fighting: false };
+            assert!(unpack_changes(&pack_changes(&[Change { reference: 1, value: bad }], 1100).remove(0)).is_none(), "float {at} not finite");
+        }
+        assert!(unpack_changes(&item[..item.len() - 1]).is_none(), "cut");
+        let mut s = Shadow::default();
+        assert!(s.take(0xA, &v));
+        assert!(!s.take(0xA, &v), "unchanged: not again");
+        assert!(s.take(0xA, &Value::Health { cur: 30.0, full: 120.0, dt: 15.0, dr: 0.25, fighting: true }), "hurt more");
+        assert!(s.take(0xA, &Value::Health { cur: 30.0, full: 120.0, dt: 15.0, dr: 0.25, fighting: false }), "out of the fight");
+        assert_eq!(v.comp(), comp::HEALTH);
+        assert_ne!(v.hash(), Value::Health { cur: 38.0, full: 120.0, dt: 15.0, dr: 0.25, fighting: true }.hash());
+    }
+
     /// The world components' lists keep to their bounds, and their floats are finite.
     #[test]
     fn world_components_out_of_bounds_do_not_parse() {
@@ -1140,7 +1281,7 @@ mod tests {
         item.push(0);
         assert!(unpack_changes(&item).is_none());
         for bad in [f32::NAN, f32::INFINITY] {
-            let item = pack_changes(&[Change { reference: 1, value: Value::Item { base: 1, count: 1, cell: 2, pos: [0.0, bad, 0.0], rot: [0.0; 3] } }], 1100).remove(0);
+            let item = pack_changes(&[Change { reference: 1, value: Value::Item { base: 1, count: 1, cell: 2, pos: [0.0, bad, 0.0], rot: [0.0; 3], data: ItemData::default() } }], 1100).remove(0);
             assert!(unpack_changes(&item).is_none());
             let item = pack_changes(&[Change { reference: 1, value: Value::Pose { bones: vec![Some(PoseBone { at: [bad, 0.0, 0.0], turn: [0; 4] })] } }], 1100).remove(0);
             assert!(unpack_changes(&item).is_none());
@@ -1156,14 +1297,91 @@ mod tests {
         assert!(back.iter().zip(&unit).all(|(a, b)| (a - b).abs() < 1e-4), "{back:?}");
     }
 
+    /// A weapon at 41 %, with its first and third mod, put away with 7 rounds, owned.
+    const DAMAGED: ItemData = ItemData { condition: Some(0.41), mods: 5, magazine: Some(7), owner: Some(0x0001_3BA3) };
+
+    #[test]
+    fn what_an_item_carries_comes_back_whole_and_a_plain_one_costs_a_byte() {
+        for data in [ItemData::default(), DAMAGED, ItemData { condition: Some(0.0), ..Default::default() }, ItemData { mods: 2, ..Default::default() }, ItemData { condition: Some(1.0), magazine: Some(0), ..Default::default() }] {
+            let mut b = Vec::new();
+            data.write(&mut b);
+            let mut r = Reader(&b);
+            assert_eq!(ItemData::read(&mut r), Some(data));
+            assert!(r.0.is_empty(), "{data:?} read in full");
+            for cut in 0..b.len() {
+                assert_eq!(ItemData::read(&mut Reader(&b[..cut])), None, "{data:?} cut at {cut}");
+            }
+        }
+        let mut b = Vec::new();
+        ItemData::default().write(&mut b);
+        assert_eq!(b, [0], "a plain item: one flag byte");
+        let mut b = Vec::new();
+        ItemData { condition: Some(0.5), ..Default::default() }.write(&mut b);
+        assert_eq!(b.len(), 5, "a condition alone: the flag and the float");
+        // An unknown flag, and a condition that is not a number, do not parse.
+        assert_eq!(ItemData::read(&mut Reader(&[0x10])), None);
+        let mut nan = vec![1u8];
+        nan.extend_from_slice(&f32::NAN.to_le_bytes());
+        assert_eq!(ItemData::read(&mut Reader(&nan)), None);
+    }
+
+    #[test]
+    fn what_an_item_carries_has_bounds() {
+        assert!(ItemData::default().in_bounds() && DAMAGED.in_bounds());
+        assert!(ItemData { condition: Some(1.0), ..Default::default() }.in_bounds());
+        for bad in [ItemData { condition: Some(1.5), ..Default::default() }, ItemData { condition: Some(-0.1), ..Default::default() }, ItemData { mods: 8, ..Default::default() }, ItemData { magazine: Some(ItemData::MAGAZINE_MAX + 1), ..Default::default() }] {
+            assert!(!bad.in_bounds(), "{bad:?}");
+            assert!(bad.clamped().in_bounds(), "{bad:?} clamped");
+        }
+        assert_eq!(ItemData { condition: Some(1.5), ..DAMAGED }.clamped().condition, Some(1.0));
+        assert_eq!(ItemData { condition: Some(-3.0), ..DAMAGED }.clamped().condition, Some(0.0));
+        assert_eq!(DAMAGED.clamped(), DAMAGED, "in bounds: unchanged");
+    }
+
+    #[test]
+    fn a_players_dropped_item_carries_its_data_to_every_player() {
+        let c = Change { reference: 0xFF00_0002, value: Value::Item { base: 0x15169, count: 1, cell: 0x33, pos: [1.0, 2.0, 3.0], rot: [0.0; 3], data: DAMAGED } };
+        let plain = Change { value: Value::Item { base: 0x15169, count: 1, cell: 0x33, pos: [1.0, 2.0, 3.0], rot: [0.0; 3], data: ItemData::default() }, ..c.clone() };
+        for ch in [&c, &plain] {
+            let item = pack_changes(std::slice::from_ref(ch), 1100).remove(0);
+            assert_eq!(unpack_changes(&item), Some(vec![ch.clone()]));
+        }
+        // The data is part of the value a digest compares: a copy at full health differs.
+        assert_ne!(c.value.hash(), plain.value.hash());
+        let (a, b) = (pack_changes(&[c], 1100).remove(0), pack_changes(&[plain], 1100).remove(0));
+        assert_eq!(a.len(), b.len() + 4 + 1 + 2 + 4, "condition, mods, magazine and owner: 11 bytes over a plain one");
+    }
+
+    #[test]
+    fn an_empty_magazine_is_not_no_magazine() {
+        let none = ItemData { condition: Some(0.5), ..Default::default() };
+        let empty = ItemData { magazine: Some(0), ..none };
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        none.write(&mut a);
+        empty.write(&mut b);
+        assert_ne!(a, b);
+        assert_eq!(b.len(), a.len() + 2);
+        assert_eq!(ItemData::read(&mut Reader(&a)), Some(none));
+        assert_eq!(ItemData::read(&mut Reader(&b)), Some(empty));
+        assert!(!empty.is_plain() && empty.in_bounds());
+        assert!(!ItemData { magazine: Some(0), ..Default::default() }.is_plain(), "a plain item has no data; an empty magazine is data");
+        let (x, y) = (Value::Item { base: 1, count: 1, cell: 0, pos: [0.0; 3], rot: [0.0; 3], data: none }, Value::Item { base: 1, count: 1, cell: 0, pos: [0.0; 3], rot: [0.0; 3], data: empty });
+        assert_ne!(x.hash(), y.hash(), "a copy with a refilled magazine is not the host's");
+    }
+
     #[test]
     fn every_loose_message_round_trips() {
         let all = [
-            Loose::Dropped { local: 0xFF80_0001, base: 0x15169, count: 3, cell: 0x33, pos: [1.5, -2.0, 300.0], rot: [0.0, 0.1, 3.0] },
-            Loose::Dropped { local: 1, base: 2, count: -5, cell: 0, pos: [0.0; 3], rot: [0.0; 3] },
+            Loose::Dropped { local: 0xFF80_0001, base: 0x15169, count: 3, cell: 0x33, pos: [1.5, -2.0, 300.0], rot: [0.0, 0.1, 3.0], data: ItemData::default() },
+            Loose::Dropped { local: 1, base: 2, count: -5, cell: 0, pos: [0.0; 3], rot: [0.0; 3], data: ItemData::default() },
             Loose::Made { local: 0xFF80_0001, host: 0xFF00_0042 },
             Loose::Took { reference: 0xFF00_0042 },
-            Loose::Refused { reference: 0xFF00_0042, base: 0x15169, count: 3 },
+            Loose::Refused { reference: 0xFF00_0042, base: 0x15169, count: 3, data: ItemData::default() },
+            Loose::Dropped { local: 3, base: 0x15169, count: 1, cell: 0x33, pos: [1.0; 3], rot: [0.0; 3], data: DAMAGED },
+            Loose::Refused { reference: 0xFF00_0042, base: 0x15169, count: 1, data: DAMAGED },
+            Loose::Granted { reference: 0xFF00_0042 },
+            // An empty magazine is a magazine of 0, not no magazine.
+            Loose::Dropped { local: 4, base: 0x15169, count: 1, cell: 0, pos: [1.0; 3], rot: [0.0; 3], data: ItemData { magazine: Some(0), ..DAMAGED } },
         ];
         for l in all {
             let b = pack_loose(&l);
@@ -1175,9 +1393,9 @@ mod tests {
             assert!(unpack_carry(&b).is_none() && unpack_changes(&b).is_none());
         }
         for bad in [f32::NAN, f32::NEG_INFINITY] {
-            let l = Loose::Dropped { local: 1, base: 2, count: 1, cell: 0, pos: [0.0, 0.0, bad], rot: [0.0; 3] };
+            let l = Loose::Dropped { local: 1, base: 2, count: 1, cell: 0, pos: [0.0, 0.0, bad], rot: [0.0; 3], data: ItemData::default() };
             assert_eq!(unpack_loose(&pack_loose(&l)), None);
-            let l = Loose::Dropped { local: 1, base: 2, count: 1, cell: 0, pos: [0.0; 3], rot: [bad, 0.0, 0.0] };
+            let l = Loose::Dropped { local: 1, base: 2, count: 1, cell: 0, pos: [0.0; 3], rot: [bad, 0.0, 0.0], data: ItemData::default() };
             assert_eq!(unpack_loose(&pack_loose(&l)), None);
         }
     }

@@ -22,7 +22,7 @@
 //! Log: `co-op: joined: beside the host at …`, `co-op: joined: already beside the host`,
 //! `co-op: back after everyone was down: beside the host at …`.
 
-use super::{at_main_menu, place_of, scene, Coop};
+use super::{at_main_menu, place_of, Coop};
 use bevy::prelude::*;
 use nvf_coop::net::Place;
 use nvf_play::loading::{Loading, TravelRequest};
@@ -53,6 +53,8 @@ fn already_near(mine: Option<(Place, [f32; 3])>, host: Place, host_feet: [f32; 3
 pub(super) struct Trip {
     rejoin: Option<bool>,
     done: bool,
+    /// When the guest began waiting for the host's answer about its saved place.
+    waiting_since: Option<f32>,
 }
 
 /// A guest, each time this run is welcomed by a host: beside the host, once (module
@@ -66,7 +68,7 @@ pub(super) fn rejoin_host(
     solo: Option<Res<nvf_play::save::SoloBase>>,
     (loc, player): (Option<Res<Location>>, Option<Res<Player>>),
     mut travel: MessageWriter<TravelRequest>,
-    mut trip: Local<Trip>,
+    (progress, mut trip): (Option<Res<nvf_play::coop_progress::CoopProgress>>, Local<Trip>),
 ) {
     // Read once, and taken out of the environment so a later load of this run does not
     // say so again.
@@ -82,7 +84,10 @@ pub(super) fn rejoin_host(
     let welcomed = coop.is_guest() && coop.link.as_ref().and_then(|l| l.id()).is_some();
     if !welcomed {
         trip.done = false;
+        trip.waiting_since = None;
         coop.join_trip = false;
+        coop.progress.places.reply = None;
+        coop.progress.places.answered = false;
         return;
     }
     if trip.done {
@@ -98,26 +103,45 @@ pub(super) fn rejoin_host(
         return;
     }
     let Some(host) = coop.host else { return };
+    // A guest that shares quest progress asks the host where its character was: the host's
+    // answer comes with the join choice, so it is waited for a moment (`super::places`).
+    if !rejoin && progress.as_deref().is_some_and(|p| p.joint_on == Some(true)) && !coop.progress.places.answered {
+        let since = *trip.waiting_since.get_or_insert(now);
+        if now - since < super::places::SPAWN_WAIT {
+            return;
+        }
+        info!("co-op: place: no answer from the host in {} s: beside the host", super::places::SPAWN_WAIT);
+    }
     trip.done = true;
     coop.join_trip = false;
     let mine = loc.as_deref().map(place_of).zip(player.as_deref().map(|p| p.feet));
-    if !rejoin && already_near(mine, host.place, host.feet) {
-        info!("co-op: joined: already beside the host at {:?}: not moved", host.place);
+    // Where the host's save kept this character, else beside the host, each guest its own
+    // place (`scene::beside_slot`).
+    let slot = coop.link.as_ref().and_then(|l| l.id()).unwrap_or(1);
+    // (After everyone was down, the whole party goes back beside the host.)
+    let reply = coop.progress.places.reply.filter(|_| !rejoin);
+    let (place, feet, yaw, saved) = super::places::target(reply, host.place, host.feet, host.yaw, slot);
+    if !rejoin && already_near(mine, place, if saved { feet } else { host.feet }) {
+        if saved {
+            info!("co-op: joined: already at its saved place {place:?}: not moved");
+        } else {
+            info!("co-op: joined: already beside the host at {:?}: not moved", host.place);
+        }
         return;
     }
-    // Each guest its own place beside the host (`scene::beside_slot`).
-    let feet = scene::beside_slot(host.feet, host.yaw, coop.link.as_ref().and_then(|l| l.id()).unwrap_or(1));
-    let (world, interior) = match host.place {
+    let (world, interior) = match place {
         Place::Interior(c) => (None, Some(c)),
         Place::Exterior(w) => (Some(w), None),
     };
     let from = mine.map_or_else(|| "nowhere yet".to_string(), |(p, f)| format!("{p:?} ({:.0}, {:.0}, {:.0})", f[0], f[1], f[2]));
     if rejoin {
         info!("co-op: back after everyone was down: beside the host at {:?} {feet:?} (from {from})", host.place);
+    } else if saved {
+        info!("co-op: joined: back at its saved place {place:?} {feet:?} (from its own save's place, {from})");
     } else {
         info!("co-op: joined: beside the host at {:?} {feet:?} (from its own save's place, {from})", host.place);
     }
-    travel.write(TravelRequest(Travel { world, interior, feet, heading_deg: host.yaw.to_degrees(), pitch_deg: None }));
+    travel.write(TravelRequest(Travel { world, interior, feet, heading_deg: yaw.to_degrees(), pitch_deg: None }));
     coop.last_leash = Some(now);
 }
 

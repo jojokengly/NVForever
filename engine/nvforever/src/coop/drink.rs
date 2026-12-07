@@ -65,6 +65,23 @@ pub(super) fn observe_own(tables: Res<Tables>) {
     }
 }
 
+/// Another player's sip at a drinking contest, shown on its puppet: its idle asked of the game
+/// by the puppet's reference (the same contest runs in every game, so no message carries it).
+pub(super) fn player_sips(
+    mut sips: MessageReader<nvf_play::drink_world::Sip>,
+    coop: Res<super::Coop>,
+    mut script: Option<ResMut<nvf_play::script::ScriptState>>,
+    mut sim: ResMut<nvf_play::sim::SimState>,
+) {
+    for s in sips.read() {
+        let nvf_play::drink_world::SipTarget::Player(id) = s.who else { continue };
+        let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) else { continue };
+        let puppet = fnv_sim::FormId(coop.puppet_reference(id));
+        let asked = nvf_play::script::with_world(rt, &mut sim, |rt| nvf_play::drink_world::ask_sip(&mut rt.game, puppet));
+        info!("co-op: a sip on player {id}'s puppet: {}", if asked { "the drink idle is asked" } else { "no drink idle to play" });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

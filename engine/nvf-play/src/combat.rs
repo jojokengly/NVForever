@@ -1026,6 +1026,10 @@ pub struct CombatStats {
     /// are not applied here. The player's own are kept here for the host; others (none
     /// should land, the guest's NPCs not fighting) are dropped. `None` in any other game.
     pub relay: Option<Vec<RelayedHit>>,
+    /// A co-op guest's: the actors the player's relayed hits landed on since the HUD last
+    /// looked (`crate::hud_target`: the enemy health bar counts the player's own hits, which
+    /// are not applied here, so no [`ActorHit`] says so). Capped.
+    pub relayed_on: Vec<FormId>,
     /// A co-op host's: hits on the other players' actors (`fnv_game::Game::coop_actors`),
     /// each with who dealt it, for their own games to take; they do nothing here.
     pub coop_hits: Vec<(Option<FormId>, RelayedHit)>,
@@ -1819,6 +1823,14 @@ impl Combat {
     pub fn magazine_for_save(&self) -> Option<(u32, u32)> {
         let cy = self.cycle.as_ref().filter(|c| !c.no_ammo)?;
         Some((self.weapon?.0, cy.magazine))
+    }
+
+    /// Write the rounds in the weapon in hand onto its equipped unit in the player's
+    /// inventory, so what takes that unit out (a drop) carries them
+    /// ([`stash_magazine`], undone by [`unstash_magazine`] once the command is done).
+    pub fn stash_loaded(&self, world: &mut fnv_sim::World) -> Option<FormId> {
+        let (weapon, rounds) = self.magazine_for_save()?;
+        stash_magazine(world, FormId(weapon), rounds).then_some(FormId(weapon))
     }
 
     /// The type of round in the magazine of the weapon in hand, for a save (#1574).
@@ -3171,6 +3183,21 @@ pub(crate) fn player_count(sim: &SimState, item: Option<FormId>) -> u32 {
 /// chance rolls) and whether hitscan shots are drawn (`fnv_game::nvse_showoff5`).
 fn shot_switches(script: Option<&ScriptState>) -> (Option<bool>, bool) {
     script.and_then(|s| s.rt.as_ref()).map_or((None, false), |rt| (rt.game.showoff.b5.tracer_override, rt.game.showoff.b5.force_draw_hitscan))
+}
+
+/// Put `rounds` on the player's equipped unit of `weapon` as its saved magazine, so a drop
+/// of that unit keeps them (the loaded rounds live in the combat cycle, not the inventory,
+/// while the weapon is in hand; a drop of it lost them, a pair run found).
+pub fn stash_magazine(world: &mut fnv_sim::World, weapon: FormId, rounds: u32) -> bool {
+    world.inventory_mut(FormId::PLAYER_REF).is_ok_and(|inv| inv.map_equipped(weapon, |e| fnv_sim::inventory::Extra { magazine: Some(rounds), ..e }))
+}
+
+/// Take the saved magazine off what [`stash_magazine`] marked and is still equipped (the
+/// cycle has the rounds; a stale count must not come back on the next equip).
+pub fn unstash_magazine(world: &mut fnv_sim::World, weapon: FormId) {
+    if let Ok(inv) = world.inventory_mut(FormId::PLAYER_REF) {
+        inv.map_equipped(weapon, |e| fnv_sim::inventory::Extra { magazine: None, ..e });
+    }
 }
 
 fn magazine_in_hand(magazine: u32, carried: u32, no_ammo: bool, regenerates: bool, god: bool) -> u32 {
@@ -4760,7 +4787,7 @@ fn apply_forced_player_jam(
 /// The target's DT and DR from the armour it wears (its carried ARMO by the wearing rule).
 /// The simulation creates an actor's inventory on first touch (`World::inventory_mut`).
 /// Each piece protects by its condition (§17).
-pub(crate) fn target_armor(c: &Combat, script: Option<&mut ScriptState>, sim: &mut SimState, target: FormId) -> (f32, f32) {
+pub fn target_armor(c: &Combat, script: Option<&mut ScriptState>, sim: &mut SimState, target: FormId) -> (f32, f32) {
     target_armor_for_zone(c, script, sim, target, None)
 }
 
@@ -4773,6 +4800,13 @@ pub(crate) fn target_armor(c: &Combat, script: Option<&mut ScriptState>, sim: &m
 /// `w4e_c02_jip_localized_dtdr_explosions_innate`, 2026-11-24]. When `localized_dt_dr` is off
 /// (default) or `zone` is `None`, sums all worn armour identically to vanilla.
 pub(crate) fn target_armor_for_zone(c: &Combat, mut script: Option<&mut ScriptState>, sim: &mut SimState, target: FormId, zone: Option<Zone>) -> (f32, f32) {
+    // A co-op guest: the host's figures for a hurt actor (what it wears there, its own DT and DR),
+    // for the whole body [design].
+    if zone.is_none() {
+        if let Some(v) = script.as_deref().and_then(|s| s.rt.as_ref()).and_then(|rt| rt.game.coop_vitals.get(&target)) {
+            return (v.dt, v.dr);
+        }
+    }
     // The player's tweak: how fast worn-down armour loses its DT and DR [design: docs/design/tweaks.md].
     let penalty = script.as_deref().and_then(|s| s.rt.as_ref()).map_or(1.0, |rt| rt.game.tweaks.armor_condition_penalty as f32);
     let localized = zone.filter(|_| c.localized_dt_dr);
@@ -5306,6 +5340,10 @@ fn hit_actor_inner(
         if let Some(out) = stats.relay.as_mut() {
             if mine {
                 out.push(RelayedHit { target, dealt, weapon: info.weapon, location: info.location, critical: info.critical, limb: info.limb });
+                // At most 64 pending, a bound on a list the HUD empties each look [design].
+                if info.location != OBJECT_LOCATION && stats.relayed_on.len() < 64 {
+                    stats.relayed_on.push(target);
+                }
             }
             return None;
         }
