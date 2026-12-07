@@ -16,6 +16,11 @@
 //! - `NVF_COOP_TEST_GUEST_RELOAD=<seconds>`: that long after it was let in, the test guest
 //!   restarts and joins again with the same key (a guest's load restarts its game): the host
 //!   must let it back in without asking again.
+//! - `NVF_COOP_TEST_GUEST_CHARACTER=<hex>`: the test guest shares quest progress as that
+//!   character (a join choice, `nvf_coop::progress::Progress::JointChoice`) and stands in the
+//!   host's place, `NVF_COOP_TEST_GUEST_OFFSET=<x>,<y>` units from the host's feet (default
+//!   800,0), so a host that saves and loads again can be seen giving the character its place
+//!   back (`super::places`).
 //! - `NVF_COOP_TEST_GUEST_EMOTE=<world hex>,<x>,<y>,<z>,<from s>,<to s>,<emote id>,<phase>,<step>`:
 //!   the test guest stands at that place and plays that emote from `from` to `to` seconds
 //!   after it is welcomed (its clip time runs on), so the host's smoke run can check the
@@ -32,7 +37,7 @@
 //!
 //! Log: `co-op test pickup: ...`, `co-op: test aid NVF_COOP_SIGNAL=local: the matchmaking service runs in this game at
 //! <url>`, `co-op test guest: <name> welcomed as player <n>[ again]`, `co-op test guest: <name> restarts, as a guest's load does`, `co-op test guest: <name>
-//! failed to join: <why>`.
+//! failed to join: <why>`, `co-op test guest: <name> was told its place: <what>`.
 
 use std::sync::OnceLock;
 #[cfg(test)]
@@ -62,6 +67,9 @@ fn guest_state(spec: &str) -> Option<nvf_coop::net::PlayerState> {
 /// `NVF_COOP_TEST_GUEST_RELOAD=<seconds>`: the test guest restarts that long after it was let in
 /// and joins again with the same key, as a guest whose load restarts its game does.
 const RELOAD_ENV: &str = "NVF_COOP_TEST_GUEST_RELOAD";
+/// The character the test guest shares quest progress as, and where it stands.
+const CHARACTER_ENV: &str = "NVF_COOP_TEST_GUEST_CHARACTER";
+const OFFSET_ENV: &str = "NVF_COOP_TEST_GUEST_OFFSET";
 /// `NVF_COOP_TEST_GUEST_EMOTE`: where the test guest stands and which emote it plays.
 const GUEST_EMOTE_ENV: &str = "NVF_COOP_TEST_GUEST_EMOTE";
 /// `NVF_COOP_TEST_PICKUP`: which reference this game's player picks up, and when.
@@ -194,6 +202,11 @@ pub(super) fn join_as_test_guest(code: &str, password: &str, load_order: &str) {
     let Some(code) = nvf_signal::code::Code::parse(code) else { return };
     let (password, load_order) = (password.to_string(), load_order.to_string());
     let reload_after = std::env::var(RELOAD_ENV).ok().and_then(|v| v.trim().parse::<u64>().ok()).map(Duration::from_secs);
+    let character = std::env::var(CHARACTER_ENV).ok().and_then(|v| u64::from_str_radix(v.trim(), 16).ok()).filter(|c| *c != 0);
+    let offset: [f32; 2] = std::env::var(OFFSET_ENV)
+        .ok()
+        .and_then(|v| v.split_once(',').and_then(|(x, y)| Some([x.trim().parse().ok()?, y.trim().parse().ok()?])))
+        .unwrap_or([800.0, 0.0]);
     let spawned = std::thread::Builder::new().name("coop-test-guest".into()).spawn(move || {
         let me = Identity::generate();
         let token = stack::token_of(&me.public());
@@ -222,6 +235,8 @@ pub(super) fn join_as_test_guest(code: &str, password: &str, load_order: &str) {
             let mut guest = Session::join_on(Box::new(st), Box::new(admission), &[stack::ONLINE_HOST], 0, &name, token);
             let start = Instant::now();
             let mut welcomed: Option<Instant> = None;
+            let mut host_at: Option<nvf_coop::net::PlayerState> = None;
+            let mut chosen = false;
             let mut last_walk = Instant::now();
             let mut sent: Option<bool> = None;
             loop {
@@ -230,7 +245,28 @@ pub(super) fn join_as_test_guest(code: &str, password: &str, load_order: &str) {
                     guest.set_state(state);
                 }
                 guest.tick(now);
-                guest.take_events();
+                for e in guest.take_events() {
+                    match e {
+                        nvf_coop::net::Event::State { id: 0, state } => host_at = Some(state),
+                        nvf_coop::net::Event::Reliable { id: 0, item } => {
+                            if let Some(nvf_coop::progress::Item::Progress(nvf_coop::progress::Progress::For { what, .. })) =
+                                nvf_coop::progress::from_host(0, &item)
+                            {
+                                info!("co-op test guest: {name} was told its place: {what:?}");
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                // Stands near the host's place, as a guest that was there would be seen.
+                if let (Some(h), Some(_)) = (host_at, character) {
+                    let feet = [h.feet[0] + offset[0], h.feet[1] + offset[1], h.feet[2]];
+                    guest.set_state(nvf_coop::net::PlayerState::at(h.place, feet, h.yaw));
+                }
+                if let (Some(c), Some(_), false, Some(_)) = (character, welcomed, chosen, host_at) {
+                    let choice = nvf_coop::progress::Progress::JointChoice { character: c, on: true, sat_out: 0 };
+                    chosen = guest.send_reliable(None, choice.encode());
+                }
                 for e in control.events() {
                     if let OnlineEvent::Failed(why) = e {
                         match welcomed {

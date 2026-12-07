@@ -105,6 +105,8 @@ pub const MAGIC: [u8; 4] = *b"NVCO";
 /// guest's pickup of a player's dropped item is held until the host confirms it
 /// (`Loose::Granted`), and a trade's buy, sale and refusal name their deal (a number the
 /// buyer makes once per buy), so a resent message settles nothing twice.
+/// 185: the host's answer to a guest's join choice with the place its save kept for that
+/// character ([`progress::Progress::Spawn`], inside a `For`, host to guest).
 /// 188 adds the host's extra-games choice to the reliable effects
 /// ([`crate::repl::Effect::Games`], tag 12), which an older guest cannot unpack.
 /// 189 adds the shared blackjack table (action game 1: its asks, tags 1-5, and its tells,

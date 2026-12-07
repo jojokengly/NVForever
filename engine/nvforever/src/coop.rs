@@ -182,6 +182,7 @@ pub(crate) mod checks;
 mod codemod_sync;
 mod far_combat;
 pub(crate) mod leave;
+mod places;
 mod progress;
 mod rejoin;
 mod replication;
