@@ -113,13 +113,14 @@ fn parallaxed_uv(
     // resulting in a singularity.
     let layer_count = mix(max_layer_count, 1.0, view_steepness);
     let layer_depth = 1.0 / layer_count;
-    // NVForever grazing clamp (#2979): upstream divides by `view_steepness` unbounded, so a
-    // shallow view shifts the samples several texture repeats away and a view along the
-    // surface (|Vt.z| = 0) gives non-finite coordinates. The divisor stops at 0.15 (a view
-    // about 81 degrees from the normal), so the full-depth shift is at most about 6.6 x the
-    // depth scale [design]. Mirrored on the CPU by nvf-assets `authored::Parallax::full_depth_shift`,
-    // whose test reads this line.
-    var delta_uv = depth_scale * layer_depth * Vt.xy * vec2(1.0, -1.0) / max(view_steepness, 0.15);
+    // NVForever grazing attenuation & clamp (#2979, playtest2): upstream divides by
+    // `view_steepness` unbounded, and a hard clamp at 0.15 still allows 6.67x depth_scale UV
+    // shifts across curved rock edges and silhouettes. Keep exact parallax above 0.45 (~63 deg),
+    // cap the divisor at 0.35, and smoothly taper to zero across grazing angles (0.45 -> 0.10)
+    // so rock silhouettes never swim or stretch [design]. Mirrored on the CPU by nvf-assets
+    // `authored::Parallax::full_depth_shift`, whose test reads these lines.
+    let grazing_fade = smoothstep(0.10, 0.45, view_steepness);
+    var delta_uv = depth_scale * grazing_fade * layer_depth * Vt.xy * vec2(1.0, -1.0) / max(view_steepness, 0.35);
 
     // NVForever sub-pixel early-out [design]: when the maximum possible parallax shift
     // across the full depth range projects to < 0.25 screen pixels, skip the multi-step

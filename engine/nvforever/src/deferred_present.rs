@@ -22,6 +22,7 @@ use bevy::render::render_resource::Texture;
 use bevy::render::renderer::{render_system, RenderDevice, RenderQueue};
 use bevy::render::view::{prepare_windows, DeferredSwapchain, SharedSurface, SurfaceData};
 use bevy::render::{Extract, ExtractSchedule, Render, RenderApp, RenderSystems};
+use bevy::window::{PresentMode, PrimaryWindow};
 use std::sync::mpsc;
 
 /// The settings row `deferred-present` (`settings.rs`): the render app's extraction reads it
@@ -43,8 +44,28 @@ struct Wanted {
     on: bool,
     /// Frame generation owns the window's present (its presenter, or DLSS-G's swapchain).
     frame_gen: bool,
+    /// True when the primary window presents in a VSync mode where `acquire()` can block.
+    vsync: bool,
     /// `NVF_TEST_DEFERRED_PRESENT=1`/`=0`: wins over the row ([`DeferredPresent`]).
     forced: Option<bool>,
+}
+
+/// Whether `mode` is a VSync present mode where offloading `acquire()`/`present()` hides
+/// vblank wait. Under non-VSync modes (`AutoNoVsync`, `Immediate`, `Mailbox`), `acquire()` does
+/// not block on vblank, so deferred present only adds a full-screen copy and cross-thread queue
+/// contention/judder.
+pub(crate) fn present_mode_benefits(mode: PresentMode) -> bool {
+    matches!(mode, PresentMode::AutoVsync | PresentMode::Fifo | PresentMode::FifoRelaxed)
+}
+
+/// Pure enable predicate for [`extract`]: honors `NVF_TEST_DEFERRED_PRESENT=1`/`=0` for A/B
+/// runs, otherwise requires the settings row on, latency reduction off, and a VSync present mode.
+pub(crate) fn should_enable(row_on: bool, forced: Option<bool>, latency_on: bool, vsync: bool) -> bool {
+    let requested = match forced {
+        Some(v) => v,
+        None => row_on && vsync,
+    };
+    requested && !latency_on
 }
 
 /// A presenter thread that stopped or could not start: no more threads this run, as
@@ -84,7 +105,7 @@ pub fn install(app: &mut App) {
         _ => None,
     };
     render
-        .insert_resource(Wanted { on: false, frame_gen: false, forced })
+        .insert_resource(Wanted { on: false, frame_gen: false, vsync: true, forced })
         .init_resource::<Failed>()
         .add_systems(ExtractSchedule, extract)
         .add_systems(Render, manage.in_set(RenderSystems::PrepareViews).before(prepare_windows))
@@ -92,17 +113,24 @@ pub fn install(app: &mut App) {
 }
 
 /// The rows, less the modes that cannot have this path: latency reduction's markers describe
-/// the render thread's own present, and frame generation has its own presenter or swapchain.
+/// the render thread's own present, frame generation has its own presenter or swapchain, and
+/// non-VSync present modes (`display-sync=off` / `AutoNoVsync` / `Immediate` / `Mailbox`) gain
+/// zero acquire-wait overlap while suffering extra full-screen copy + cross-thread queue judder.
 fn extract(
     row: Extract<Option<Res<DeferredPresent>>>,
     latency: Extract<Option<Res<crate::anti_lag::LatencyReduction>>>,
     frame_gen: Extract<Option<Res<crate::frame_gen::FrameGeneration>>>,
+    pace: Extract<Option<Res<crate::frame_pace::FramePace>>>,
+    primary_window: Extract<Query<&Window, With<PrimaryWindow>>>,
     mut wanted: ResMut<Wanted>,
 ) {
     let row_on = row.as_ref().is_none_or(|row| row.on);
     let latency_on = latency.as_ref().is_some_and(|latency| latency.active());
+    let window_vsync = primary_window.single().ok().map(|w| present_mode_benefits(w.present_mode));
+    let pace_vsync = pace.as_ref().is_none_or(|p| p.sync.vsync());
+    wanted.vsync = window_vsync.unwrap_or(pace_vsync) && pace_vsync;
     wanted.frame_gen = frame_gen.as_ref().is_some_and(|frame_gen| frame_gen.kind != crate::frame_gen::FrameGenKind::Off);
-    wanted.on = wanted.forced.unwrap_or(row_on) && !latency_on;
+    wanted.on = should_enable(row_on, wanted.forced, latency_on, wanted.vsync);
 }
 
 /// Start, keep or stop the presenter so the window follows [`Wanted`] and frame generation.
@@ -136,6 +164,8 @@ fn manage(
                 "frame generation took the window"
             } else if state.is_none() {
                 "the window closed"
+            } else if !wanted.vsync && wanted.forced.is_none() {
+                "display sync is off (non-VSync present mode)"
             } else {
                 "the row or latency reduction"
             };
@@ -218,5 +248,35 @@ fn run(received: &mpsc::Receiver<Frame>, surface: &SharedSurface, device: &wgpu:
         }
         queue.submit([encoder.finish()]);
         guard.present(queue, image);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{present_mode_benefits, should_enable};
+    use bevy::window::PresentMode;
+
+    #[test]
+    fn only_vsync_present_modes_benefit_from_deferred_present() {
+        assert!(present_mode_benefits(PresentMode::AutoVsync));
+        assert!(present_mode_benefits(PresentMode::Fifo));
+        assert!(present_mode_benefits(PresentMode::FifoRelaxed));
+        assert!(!present_mode_benefits(PresentMode::AutoNoVsync));
+        assert!(!present_mode_benefits(PresentMode::Immediate));
+        assert!(!present_mode_benefits(PresentMode::Mailbox));
+    }
+
+    #[test]
+    fn should_enable_bypasses_non_vsync_unless_forced_and_respects_latency_reduction() {
+        // Normal play: VSync on -> active; DisplaySync::Off (non-VSync) -> bypassed cleanly.
+        assert!(should_enable(true, None, false, true));
+        assert!(!should_enable(true, None, false, false));
+        assert!(!should_enable(false, None, false, true));
+        // Latency reduction always disables deferred present.
+        assert!(!should_enable(true, None, true, true));
+        assert!(!should_enable(true, Some(true), true, false));
+        // A/B test aid overrides the row/vsync gating when latency reduction is off.
+        assert!(should_enable(false, Some(true), false, false));
+        assert!(!should_enable(true, Some(false), false, true));
     }
 }
