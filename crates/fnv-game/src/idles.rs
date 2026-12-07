@@ -318,6 +318,15 @@ impl<'a> Game<'a> {
         self.extra.get(&actor).and_then(|e| e.idle)
     }
 
+    /// The latest special idle queued for `actor` this frame before the animating layer
+    /// drains [`Game::idle_requests`]. Used by JIP LN's `IsIdlePlayingEx` so same-frame
+    /// `PlayIdleEx` -> `IsIdlePlayingEx` chains (such as Animated Weapon Repair's main-loop
+    /// callbacks) see the latest requested idle as active while vanilla `IsIdlePlaying`
+    /// keeps its strict animating-layer check.
+    pub fn pending_idle_request(&self, actor: FormId) -> Option<FormId> {
+        self.idle_requests.iter().rev().find(|r| r.actor == actor).map(|r| r.idle)
+    }
+
     /// The actor's current package and its idle collection, when it has one with idles
     /// in it (the package the actor last chose; nothing is evaluated).
     pub fn package_idles(&self, actor: FormId) -> Option<(FormId, &'a IdleCollection)> {

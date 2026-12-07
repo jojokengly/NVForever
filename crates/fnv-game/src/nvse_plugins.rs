@@ -700,7 +700,10 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
                 };
                 match pov {
                     Some(p) => g.gaps.idle_stop_pov.push((a, p)),
-                    None => g.gaps.idle_stops.push(a),
+                    None => {
+                        g.idle_requests.retain(|r| r.actor != a);
+                        g.gaps.idle_stops.push(a);
+                    }
                 }
             }
             zero
