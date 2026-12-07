@@ -405,25 +405,66 @@ fn write_cubes(mut uploads: ResMut<CubeUploads>, images: Res<RenderAssets<GpuIma
 
 /// Put the `EnvironmentMapLight` of each [`ReflectionCube`] on its entity once its last fill
 /// is in the texture and the reflection gate is installed (module notes). With the gate
-/// failed, never (one log line).
-pub fn attach_lights(mut commands: Commands, cubes: Query<(Entity, &ReflectionCube), Without<EnvironmentMapLight>>, mut told: Local<bool>) {
-    for (entity, cube) in &cubes {
-        match gate_state() {
-            GateState::Pending => return,
-            GateState::Failed => {
-                if !*told {
-                    *told = true;
-                    error!("reflection cube: the reflection gate is not installed; no cube is attached in this run");
-                }
-                return;
-            }
-            GateState::Installed => {}
-        }
-        if cube.ready() {
-            commands.entity(entity).insert(cube.light());
-            info!("reflection cube: attached to {entity} (generation {}, intensity {:.4})", cube.generation(), light_unit());
+/// failed, never (one log line). Under Physical lighting (#5367), when `PhysicalIblPlugin`
+/// already placed an `EnvironmentMapLight` on the camera, pair this cube's specular map with
+/// the existing physical diffuse irradiance map instead of overwriting `diffuse_map`. The
+/// camera's light is taken mutably only when it is written, so it is not marked changed on
+/// the frames that leave it as it is.
+pub fn attach_lights(
+    mut commands: Commands,
+    mut cubes: Query<(Entity, &ReflectionCube, Option<Mut<EnvironmentMapLight>>)>,
+    mut told: Local<bool>,
+) {
+    let gate = gate_state();
+    let physical = crate::authored::physical_pbr();
+    for (entity, cube, existing) in &mut cubes {
+        if !attach_one(entity, cube, existing, gate, physical, &mut commands, &mut told) {
+            return;
         }
     }
+}
+
+/// [`attach_lights`] for one cube; false when the gate is not installed (stop for this frame).
+pub(crate) fn attach_one(
+    entity: Entity,
+    cube: &ReflectionCube,
+    existing: Option<Mut<EnvironmentMapLight>>,
+    gate: GateState,
+    physical: bool,
+    commands: &mut Commands,
+    told: &mut bool,
+) -> bool {
+    match gate {
+        GateState::Pending => return false,
+        GateState::Failed => {
+            if !*told {
+                *told = true;
+                error!("reflection cube: the reflection gate is not installed; no cube is attached in this run");
+            }
+            return false;
+        }
+        GateState::Installed => {}
+    }
+    if !cube.ready() {
+        return true;
+    }
+    if let Some(mut env) = existing {
+        // The test reads through `Mut`'s shared deref; the writes below (`DerefMut`, which marks
+        // the light changed) happen only when the specular map differs.
+        if physical && env.specular_map != cube.specular {
+            env.specular_map = cube.specular.clone();
+            env.intensity = light_unit();
+            info!(
+                "reflection cube: attached to {entity} (generation {}, intensity {:.4}; paired with physical diffuse IBL)",
+                cube.generation(),
+                light_unit()
+            );
+        }
+    } else {
+        commands.entity(entity).insert(cube.light());
+        info!("reflection cube: attached to {entity} (generation {}, intensity {:.4})", cube.generation(), light_unit());
+    }
+    true
 }
 
 /// The cubes' render-world upload and the main world's attachment (module notes).

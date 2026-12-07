@@ -341,6 +341,7 @@ fn which_surfaces_read() {
             add_linear: on(3),
             depth_write: on(4),
             terrain_layer: on(5),
+            lod_terrain: false,
             decal: on(6),
             hard_edges: on(7),
             shade_light: on(8),

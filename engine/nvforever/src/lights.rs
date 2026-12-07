@@ -285,20 +285,25 @@ fn patch_display_sum(mut state: ResMut<FunctionsShader>, mut shaders: ResMut<Ass
     let Some(shader) = shaders.get(&state.handle) else { return };
     state.patched = true;
     let physical = nvf_assets::authored::physical_pbr();
-    // The reflection gate goes in with the display-value sum, and under Physical lighting when
-    // this run's world camera gets the reflection cube (main.rs fixes `reflection_cube::enabled`
-    // under Physical lighting only where the mount has authored sets): then the cube keeps the
-    // view's environment map, authored materials alone read its reflection, and every surface
-    // takes the light loop's flat ambient (reflection_gate.rs `PHYSICAL_GATE_EDITS`).
-    // Otherwise the sky's image-based light reaches every surface (physical_ibl.rs;
-    // graphics-enhanced.md §3.25).
-    let gating = !physical || nvf_assets::reflection_cube::enabled();
+    // Display-value lighting gates the environment map behind `NVF_PBR_REFLECT` so only authored
+    // materials read the reflection cube. Under Physical lighting (#5367), `PhysicalIblPlugin`
+    // always puts the sky's diffuse light on `EnvironmentMapLight.diffuse_map`, and in a run
+    // whose world camera gets the reflection cube (main.rs fixes `reflection_cube::enabled`
+    // under Physical lighting only where the mount has authored sets) it pairs the cube's
+    // specular onto `specular_map`. Then the pairing goes in (reflection_gate.rs
+    // `PHYSICAL_PAIR_EDITS`): every surface keeps the sky's diffuse light, authored materials
+    // alone read the cube's specular, and every other surface takes the sky's linear diffuse
+    // cube along its reflection. Without the cube the sky's light reaches every surface as it
+    // is (graphics-enhanced.md §3.25).
+    let gate_shader = !physical;
+    let pairing = physical && nvf_assets::reflection_cube::enabled();
+    let report_gate = !physical || pairing;
     let bevy::shader::Source::Wesl(source) = &shader.source else {
         error!("{PBR_FUNCTIONS}: not WESL; surfaces keep Bevy's linear lighting sum");
         crate::ssao_lighting::set_hook_state(crate::ssao_lighting::HookState::Failed);
         crate::bend_shadows::set_hook_state(crate::bend_shadows::HookState::Failed);
         crate::rtgi_volume::set_hook_state(crate::rtgi_volume::HookState::Failed);
-        if gating {
+        if report_gate {
             reflection_gate_failed();
         }
         return;
@@ -309,7 +314,7 @@ fn patch_display_sum(mut state: ResMut<FunctionsShader>, mut shaders: ResMut<Ass
         crate::ssao_lighting::set_hook_state(crate::ssao_lighting::HookState::Failed);
         crate::bend_shadows::set_hook_state(crate::bend_shadows::HookState::Failed);
         crate::rtgi_volume::set_hook_state(crate::rtgi_volume::HookState::Failed);
-        if gating {
+        if report_gate {
             reflection_gate_failed();
         }
         return;
@@ -364,26 +369,24 @@ fn patch_display_sum(mut state: ResMut<FunctionsShader>, mut shaders: ResMut<Ass
     // The bounce light's hook goes in after the ambient occlusion's, whose names it uses; it
     // too acts only under its shader def (rtgi_volume.rs).
     // Under physical PBR its own hook goes into the lines that add the room's ambient diffuse
-    // light (rtgi_volume/hook.rs `PHYSICAL_HOOK_EDITS`), which need no occlusion names; with the
-    // reflection gate (`PHYSICAL_GATED_HOOK_EDITS`) the flat ambient alone, which the gate gives
-    // every fragment of a world view (#5131). It goes in before the gate, which then still finds every anchor and checks the hook's text too. Under
-    // physical PBR the two go in together ([`physical_hook_and_gate`]): a gate that fails takes the
-    // gated hook back with it. Nothing goes in between them there (the RT lamp shadows' hook is not
-    // made under physical PBR, below).
-    let (patched, rtgi_hooked, physical_gated) = if physical {
-        let (text, hooked, gated) = physical_hook_and_gate(&patched, gating, reflection_gate::gate_patched);
-        if !hooked {
-            error!("{PBR_FUNCTIONS}: the physical RTGI volume hook's anchors not found (Bevy or an earlier patch changed?); no view gets a bounce light volume");
-            crate::rtgi_volume::set_hook_state(crate::rtgi_volume::HookState::Failed);
+    // light (rtgi_volume/hook.rs `PHYSICAL_HOOK_EDITS`), which stays ungated even with authored
+    // reflections paired (#5367).
+    let (patched, rtgi_hooked) = if physical {
+        match crate::rtgi_volume::physical_hook_patched(&patched) {
+            Some(hooked) => (hooked, true),
+            None => {
+                error!("{PBR_FUNCTIONS}: the physical RTGI volume hook's anchors not found (Bevy or an earlier patch changed?); no view gets a bounce light volume");
+                crate::rtgi_volume::set_hook_state(crate::rtgi_volume::HookState::Failed);
+                (patched, false)
+            }
         }
-        (text, hooked, Some(gated))
     } else {
         match crate::rtgi_volume::hook_patched(&patched) {
-            Some(hooked) => (hooked, true, None),
+            Some(hooked) => (hooked, true),
             None => {
                 error!("{PBR_FUNCTIONS}: the RTGI volume hook's anchors not found (Bevy or an earlier patch changed?); no view gets a bounce light volume");
                 crate::rtgi_volume::set_hook_state(crate::rtgi_volume::HookState::Failed);
-                (patched, false, None)
+                (patched, false)
             }
         }
     };
@@ -407,18 +410,22 @@ fn patch_display_sum(mut state: ResMut<FunctionsShader>, mut shaders: ResMut<Ass
     } else {
         (patched, false)
     };
-    // The reflection gate last (lights/reflection_gate.rs): the view's environment map light
-    // reaches only fragments that opt in. Made whether or not reflections are on in this run;
-    // without the opt-in def its text compiles to what Bevy's did without a cube. Under
-    // physical PBR (the Physical lighting row), PhysicalIblPlugin provides full-scene IBL directly;
-    // there the gate went in with the bounce light's hook, above.
-    let (patched, gated) = match physical_gated {
-        _ if !gating => (patched, false),
-        Some(gated) => (patched, gated),
-        None => match reflection_gate::gate_patched(&patched) {
+    // The reflection gate last (lights/reflection_gate.rs): in display-value mode, the view's
+    // environment map light reaches only fragments that opt in. Under physical PBR (#5367),
+    // the diffuse light stays ungated and the pairing keeps the cube's specular to the
+    // fragments that opt in; without a cube in the run nothing is edited.
+    let (patched, gated) = if pairing {
+        match reflection_gate::physical_pair_patched(&patched) {
+            Some(paired) => (paired, true),
+            None => (patched, false),
+        }
+    } else if !gate_shader {
+        (patched, true)
+    } else {
+        match reflection_gate::gate_patched(&patched) {
             Some(gated) => (gated, true),
             None => (patched, false),
-        },
+        }
     };
     let patched = crate::fog::with_source(shader, patched);
     // Nothing is published as installed unless the patched shader is in place: a gate
@@ -431,7 +438,7 @@ fn patch_display_sum(mut state: ResMut<FunctionsShader>, mut shaders: ResMut<Ass
         if rt_hooked {
             crate::rt_shadows::set_shadows_hook_state(crate::rt_shadows::ShadowsHookState::Failed);
         }
-        if gating {
+        if report_gate {
             reflection_gate_failed();
         }
         return;
@@ -464,10 +471,14 @@ fn patch_display_sum(mut state: ResMut<FunctionsShader>, mut shaders: ResMut<Ass
         crate::rt_shadows::set_shadows_hook_state(crate::rt_shadows::ShadowsHookState::Installed);
         info!("lights: RT lamp shadows hook installed");
     }
-    if gating {
+    if report_gate {
         if gated {
             nvf_assets::reflection_cube::set_gate_state(nvf_assets::reflection_cube::GateState::Installed);
-            info!("lights: reflection gate installed (the environment map light reaches opted-in fragments only)");
+            if gate_shader {
+                info!("lights: reflection gate installed (the environment map light reaches opted-in fragments only)");
+            } else {
+                info!("lights: physical PBR reflection pairing installed (the sky's diffuse light on every surface; the cube's specular on opted-in fragments only, the sky's diffuse cube along the reflection on the rest)");
+            }
         } else {
             reflection_gate_failed();
         }
@@ -480,29 +491,6 @@ fn patch_display_sum(mut state: ResMut<FunctionsShader>, mut shaders: ResMut<Ass
 fn reflection_gate_failed() {
     nvf_assets::reflection_cube::set_gate_state(nvf_assets::reflection_cube::GateState::Failed);
     error!("{PBR_FUNCTIONS}: the reflection gate's anchors not found (Bevy changed?); reflections on authored materials stay off (no cube is attached)");
-}
-
-/// Under physical PBR: the bounce light's physical hook on `source` (the light loop with the
-/// patches before it made), then, where `gating`, the reflection gate by `gate` (lights.rs passes
-/// `reflection_gate::gate_patched`): (the text, whether the hook went in, whether the gate went
-/// in). With the gate the hook is the gated one (rtgi_volume/hook.rs `PHYSICAL_GATED_HOOK_EDITS`:
-/// the flat ambient alone, which the gate gives every fragment). Should the gate then not go in,
-/// that text would leave the cube's diffuse line of Bevy's ungated environment block without the
-/// bounce: the hook is then made again from `source` (`PHYSICAL_HOOK_EDITS`), as in a run without
-/// the gate (rtgi-volume.md "Under Physical lighting").
-fn physical_hook_and_gate(source: &str, gating: bool, gate: impl Fn(&str) -> Option<String>) -> (String, bool, bool) {
-    let ungated = || match crate::rtgi_volume::physical_hook_patched(source) {
-        Some(hooked) => (hooked, true, false),
-        None => (source.to_string(), false, false),
-    };
-    if !gating {
-        return ungated();
-    }
-    let hooked = crate::rtgi_volume::physical_gated_hook_patched(source);
-    match gate(hooked.as_deref().unwrap_or(source)) {
-        Some(gated) => (gated, hooked.is_some(), true),
-        None => ungated(),
-    }
 }
 
 /// How a light's brightness moves by itself: LIGH DATA flags 3 "Flicker", 6 "Flicker
@@ -1219,48 +1207,54 @@ mod tests {
         // multi-bounce fit, never the display-value sum's decoded one (#5169).
         assert_eq!(ao.matches("nvf_ao_multibounce_linear(").count(), 3, "the lamps, nvf_ibl_diff_ao, nvf_ambient_lin");
         assert!(!ao.contains("nvf_ao_multibounce_display"), "no display-value fit under Physical lighting");
-        // Authored reflections under physical lighting: the reflection gate goes in after them.
-        assert!(reflection_gate::gate_patched(&ao).is_some(), "the reflection gate applies after the physical hooks");
+        // Under physical lighting (#5367) the display-value gate never applies; the pairing
+        // does, after the physical hooks.
+        assert!(reflection_gate::gate_patched(&ao).is_none(), "display-mode reflection gate does not rewrite physical hooks");
+        assert!(reflection_gate::physical_pair_patched(&ao).is_some(), "the reflection pairing applies after the physical hooks");
     }
 
-    /// Physical lighting with the reflection cube (#5131): the gate after the physical light
-    /// loop, with and without the subsurface scattering hook between them, leaves the ambient
-    /// paths under no environment-map condition, so a NIF fragment with the opt-in takes the
-    /// flat ambient (Bevy's ambient call and the display weights' flat diffuse) as terrain
-    /// does; the cube's reflection stays behind the opt-in, and an opted-in fragment that reads
-    /// it drops the ambient call's highlight. Braces stay balanced and the gate goes in once.
+    /// Physical lighting with the reflection cube on the world camera (#5367): the pairing
+    /// after the physical light loop and its hooks (the sun's, the ambient occlusion's, with
+    /// and without the subsurface scattering hook, lights.rs's order) leaves the sky's diffuse
+    /// light on every fragment, reads the cube's specular only in an opted-in fragment with a
+    /// weight above 0, and gives every other fragment the sky's diffuse cube along its
+    /// reflection. The display-value gate never applies to the physical loop.
     #[test]
-    fn physical_gate_gives_every_fragment_the_flat_ambient() {
-        use reflection_gate::{gate_patched, ungated_blocks, PHYSICAL_GATE_EDITS};
+    fn physical_pairing_keeps_the_cube_to_authored_fragments() {
+        use reflection_gate::{gate_patched, physical_pair_patched, ungated_blocks, PHYSICAL_PAIR_EDITS};
         let functions_src = unix_lines(&std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../vendor/bevy_pbr/src/render/pbr_functions.wesl")).expect("vendored pbr_functions.wesl"));
         let physical = crate::sun_visibility::hook_patched(&physical_patched(&functions_src).expect("physical_patched succeeds")).expect("sun hook");
-        let with_sss = crate::sss::hook_patched(&physical, true).expect("the physical sss hook applies");
-        for input in [physical, with_sss] {
-            let gated = gate_patched(&input).expect("the gate applies after the physical light loop");
-            assert!(ungated_blocks(&gated).is_empty());
-            assert!(crate::sun_visibility::tests::balanced(&gated));
-            let body = &gated[gated.find("fn nvf_apply_pbr_lighting(").expect("the physical light loop")..];
+        let ao = crate::ssao_lighting::physical_hook_patched(&physical).expect("the physical ambient occlusion hook applies");
+        let with_sss = crate::sss::hook_patched(&ao, true).expect("the physical sss hook applies");
+        for input in [physical, ao, with_sss] {
+            assert!(crate::sun_visibility::tests::balanced(&input));
+            assert!(!ungated_blocks(&input).is_empty(), "physical loop retains full ENVIRONMENT_MAP IBL");
+            assert!(gate_patched(&input).is_none(), "display-mode reflection gate does not rewrite physical loop");
+            let paired = physical_pair_patched(&input).expect("the pairing's anchor matches");
+            assert!(crate::sun_visibility::tests::balanced(&paired));
+            let body = &paired[paired.find("fn nvf_apply_pbr_lighting(").expect("the physical light loop")..];
             let body = &body[..body.find("\nfn ").unwrap_or(body.len())];
-            // Only the two environment blocks and the cube reader's highlight test are gated.
-            assert_eq!(body.matches("@if(ENVIRONMENT_MAP && NVF_PBR_REFLECT) {").count(), 2, "the reflection and the transmitted light");
-            assert_eq!(body.matches("@if(ENVIRONMENT_MAP && NVF_PBR_REFLECT)\n    if specular_occlusion > 0.0 { nvf_ambient_f0 = vec3(0.0); }").count(), 1);
-            assert!(!body.contains("@if(ENVIRONMENT_MAP)") && !body.contains("@if(!ENVIRONMENT_MAP"), "no ambient path depends on the environment map");
-            assert!(!body.contains("view_cubemap_index"), "no fallback keyed on the cube's index");
-            // The ambient call, once, unconditional, with the cube reader's F0.
-            let ambient = "    if (enable_ambient) {\n        indirect_light += ambient::ambient_light(in.world_position, in.N, in.V, NdotV, select(diffuse_color, vec3(0.0), nvf_display), nvf_ambient_f0, perceptual_roughness, diffuse_occlusion) * select(vec3(1.0), nvf_ambient_ratio(), nvf_display);\n    }";
-            assert_eq!(body.matches(ambient).count(), 1);
-            assert_eq!(body.matches("indirect_light += ambient::ambient_light(").count(), 1, "the ambient light is added once");
-            // The flat diffuse ambient in the display weights' block, once, in a plain block.
-            assert_eq!(body.matches("// nvf_physical_fallback_ambient").count(), 1);
-            let flat = body.find("// nvf_physical_fallback_ambient").unwrap();
-            let opened = body[..flat].rfind("        {\n").expect("the flat ambient's block");
-            assert!(body[..opened].ends_with("(the reflection cube, black diffuse light).\n"), "{}", &body[opened.saturating_sub(200)..flat]);
+            // The sky's diffuse light: once, before the pairing and outside it. With the
+            // subsurface scattering hook the line stays under `@if(!NVF_SKIN_SSS)` beside the
+            // skin's and the outfit's lines (sss/hook.rs `ENV_DIFFUSE_SKIN_TEXT`), so it is not
+            // followed by the specular block there.
+            let diffuse = "    indirect_light += environment_light.diffuse * nvf_ibl_diff_ao;\n";
+            assert_eq!(body.matches(diffuse).count(), 1, "the sky's diffuse light, once");
+            assert!(body.find(diffuse) < body.find("        var nvf_reads_cube = false;\n"), "the diffuse light before the pairing");
+            // The cube's specular: once, behind the reader test, which only the opt-in sets.
+            assert_eq!(body.matches("+= environment_light.specular").count(), 1, "the cube's specular is added once");
+            assert_eq!(body.matches("        if nvf_reads_cube {\n            indirect_light += environment_light.specular * nvf_ibl_spec_ao;\n").count(), 1);
+            assert_eq!(body.matches("        var nvf_reads_cube = false;\n        @if(NVF_PBR_REFLECT)\n        nvf_reads_cube = specular_occlusion > 0.0;\n").count(), 1);
+            // Every other fragment: the sky's diffuse cube along the reflection, once.
+            assert_eq!(body.matches("// nvf_physical_sky_specular").count(), 1);
+            assert_eq!(body.matches("nvf_sky_layer.N = R;").count(), 1);
+            assert_eq!(body.matches("environment_map::compute_radiances(").count(), 1);
             // Applied twice it refuses: never doubled.
-            assert!(gate_patched(&gated).is_none());
-            // Undo: each replacement back to its anchor gives the input.
-            let mut undone = gated.clone();
-            for (anchor, text) in PHYSICAL_GATE_EDITS {
-                let at = undone.find(text).expect("each replacement present");
+            assert!(physical_pair_patched(&paired).is_none());
+            // Undo: the replacement back to its anchor gives the input.
+            let mut undone = paired.clone();
+            for (anchor, text) in PHYSICAL_PAIR_EDITS {
+                let at = undone.find(text).expect("the replacement present");
                 undone.replace_range(at..at + text.len(), anchor);
             }
             assert_eq!(undone, input);
@@ -1270,33 +1264,19 @@ mod tests {
     /// Under physical PBR the bounce light's hook and the reflection gate go in together: with the
     /// gate, the gated hook (the flat ambient alone: the gate gives it to every fragment, so the
     /// cube's line is not hooked as well); without it, or should the gate fail, the ungated hook
-    /// made again from the text before it (the cube's line and the flat ambient). The text before
-    /// it is the game's: the physical light loop, the sun's hook and the ambient occlusion's.
+    /// Under physical PBR (#5367), the sky's diffuse IBL stays ungated even with authored
+    /// reflection pairing installed, so the ungated physical RTGI hook composes cleanly
+    /// before `physical_pair_patched` and keeps both the cube's diffuse line and flat ambient hooked.
     #[test]
-    fn a_failed_gate_takes_the_gated_physical_hook_back() {
-        use crate::rtgi_volume::hook::{PHYSICAL_DIFFUSE_LINE, PHYSICAL_DIFFUSE_LINE_HOOKED, PHYSICAL_FLAT_LINE_HOOKED};
+    fn physical_rtgi_hook_composes_with_reflection_pairing() {
+        use crate::rtgi_volume::hook::{PHYSICAL_DIFFUSE_LINE_HOOKED, PHYSICAL_FLAT_LINE_HOOKED};
         let functions_src = unix_lines(&std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../vendor/bevy_pbr/src/render/pbr_functions.wesl")).expect("vendored pbr_functions.wesl"));
         let sun = crate::sun_visibility::hook_patched(&physical_patched(&functions_src).expect("physical_patched")).expect("the sun's hook");
         let pre = crate::ssao_lighting::physical_hook_patched(&sun).expect("the ambient occlusion's physical hook");
-        let ungated = crate::rtgi_volume::physical_hook_patched(&pre).expect("the ungated physical hook");
-        // The gate made: the gated hook under it.
-        let (text, hooked, gated) = physical_hook_and_gate(&pre, true, reflection_gate::gate_patched);
-        assert!(hooked && gated);
-        assert_eq!(Some(text.clone()), reflection_gate::gate_patched(&crate::rtgi_volume::physical_gated_hook_patched(&pre).unwrap()));
-        assert!(text.contains(PHYSICAL_FLAT_LINE_HOOKED), "behind the gate the flat ambient is hooked");
-        assert!(!text.contains(PHYSICAL_DIFFUSE_LINE_HOOKED) && text.matches(PHYSICAL_DIFFUSE_LINE).count() == 1, "and not the cube's line, which runs with it");
-        // The gate refused: the ungated hook.
-        let (text, hooked, gated) = physical_hook_and_gate(&pre, true, |_| None);
-        assert!(hooked && !gated);
-        assert_eq!(text, ungated, "the hook made again without the gate's line");
-        assert!(text.contains(PHYSICAL_DIFFUSE_LINE_HOOKED) && text.contains(PHYSICAL_FLAT_LINE_HOOKED), "the cube's line and the flat ambient hooked");
-        // No gate asked for: the ungated hook, the gate not called.
-        let (text, hooked, gated) = physical_hook_and_gate(&pre, false, |_| panic!("no gate without gating"));
-        assert_eq!((text, hooked, gated), (ungated, true, false));
-        // A text the hook does not fit: left as it is, nothing hooked.
-        assert_eq!(physical_hook_and_gate("fn x() {}
-", true, |_| None), ("fn x() {}
-".to_string(), false, false));
+        let hooked = crate::rtgi_volume::physical_hook_patched(&pre).expect("the ungated physical RTGI hook");
+        assert!(hooked.contains(PHYSICAL_DIFFUSE_LINE_HOOKED) && hooked.contains(PHYSICAL_FLAT_LINE_HOOKED));
+        let paired = reflection_gate::physical_pair_patched(&hooked).expect("physical reflection pairing after RTGI hook");
+        assert!(paired.contains(PHYSICAL_DIFFUSE_LINE_HOOKED) && paired.contains(PHYSICAL_FLAT_LINE_HOOKED));
     }
 
     /// CPU white-furnace check for EON (`Fd_OrenNayar` without dielectric coupling):

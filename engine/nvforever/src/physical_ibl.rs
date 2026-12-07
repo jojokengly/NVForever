@@ -52,8 +52,13 @@ impl Plugin for PhysicalIblPlugin {
         if !nvf_assets::authored::physical_pbr() {
             return;
         }
-        app.init_resource::<PhysicalIblState>()
-            .add_systems(Update, update_physical_ibl.after(crate::sky::update_sky).after(crate::emittance::update_emittance));
+        app.init_resource::<PhysicalIblState>().add_systems(
+            Update,
+            update_physical_ibl
+                .after(crate::sky::update_sky)
+                .after(crate::emittance::update_emittance)
+                .after(crate::reflection_sky::produce),
+        );
         if let Some(render) = app.get_sub_app_mut(RenderApp) {
             render
                 .init_resource::<PhysicalIblUpload>()
@@ -867,6 +872,20 @@ fn write_physical_ibl(mut upload: ResMut<PhysicalIblUpload>, images: Res<RenderA
     write_cubemap_texture(&queue, spec_gpu, spec_bytes, SPECULAR_SIZE, SPECULAR_MIPS);
 }
 
+/// Choose the specular cubemap handle for a world camera under Physical lighting: when the
+/// camera carries a ready authored `ReflectionCube` (#5367) and the reflection pairing is in
+/// the light loop (`gate_installed`, nvforever lights.rs, lights/reflection_gate.rs
+/// `PHYSICAL_PAIR_EDITS`), pair its specular cube with the sky's physical diffuse irradiance
+/// cube; otherwise keep the sky's own specular cube. Without the pairing every fragment would
+/// read the cube's specular, so the cube stays off then.
+fn select_specular_map<'a>(
+    physical_specular: &'a Handle<Image>,
+    cube: Option<&'a nvf_assets::reflection_cube::ReflectionCube>,
+    gate_installed: bool,
+) -> &'a Handle<Image> {
+    cube.filter(|c| gate_installed && c.ready()).map_or(physical_specular, |c| &c.specular)
+}
+
 fn ibl_preset_scale(slot: crate::tone_presets::LightingSlot, interior: bool) -> f32 {
     if slot.is_default() {
         return 1.0;
@@ -903,17 +922,14 @@ fn update_physical_ibl(
     mut images: ResMut<Assets<Image>>,
     mut state: ResMut<PhysicalIblState>,
     mut cameras: Query<
-        (Entity, Option<&mut EnvironmentMapLight>),
+        (
+            Entity,
+            Option<&mut EnvironmentMapLight>,
+            Option<&nvf_assets::reflection_cube::ReflectionCube>,
+        ),
         (With<Camera3d>, Or<(With<FlyCam>, With<ReflectionCamera>, With<LensCamera>)>),
     >,
 ) {
-    // When this run's world camera gets the reflection cube (under Physical lighting only where
-    // the mount has authored sets, main.rs, reflection_sky.rs `run_switch`), the cube keeps the
-    // view's environment map (lights.rs `gating`): the sky's light is not made or attached.
-    // Otherwise (no pack, reflections or Authored materials off) it is, on every world camera.
-    if nvf_assets::reflection_cube::enabled() {
-        return;
-    }
     let daylight = emittance.as_deref().map_or(0.0, |e| e.weather_daylight_luma);
     let params = IblParams::from_sky_with_daylight(&sky, daylight);
     let now_secs = time.as_deref().map(Time::elapsed_secs_f64);
@@ -953,14 +969,16 @@ fn update_physical_ibl(
     let scale = ibl_preset_scale(slot, sky.interior.is_some());
     let intensity = if scale == 1.0 { light_unit() } else { light_unit() * scale };
 
+    let gate_installed = nvf_assets::reflection_cube::gate_state() == nvf_assets::reflection_cube::GateState::Installed;
     let mut attached = false;
-    for (entity, existing) in &mut cameras {
+    for (entity, existing, cube) in &mut cameras {
+        let want_spec = select_specular_map(specular_map, cube, gate_installed);
         if let Some(mut env) = existing {
             if env.diffuse_map != *diffuse_map {
                 env.diffuse_map = diffuse_map.clone();
             }
-            if env.specular_map != *specular_map {
-                env.specular_map = specular_map.clone();
+            if env.specular_map != *want_spec {
+                env.specular_map = want_spec.clone();
             }
             if ibl_intensity_needs_write(env.intensity, intensity, scale == 1.0) {
                 env.intensity = intensity;
@@ -968,7 +986,7 @@ fn update_physical_ibl(
         } else {
             commands.entity(entity).insert(EnvironmentMapLight {
                 diffuse_map: diffuse_map.clone(),
-                specular_map: specular_map.clone(),
+                specular_map: want_spec.clone(),
                 intensity,
                 rotation: Quat::IDENTITY,
                 affects_lightmapped_mesh_diffuse: true,
@@ -1493,6 +1511,22 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn select_specular_map_falls_back_until_reflection_cube_is_ready() {
+        let mut images = Assets::<Image>::default();
+        let phys_spec = images.add(Image::default());
+        let mut cube = nvf_assets::reflection_cube::ReflectionCube::new(&mut images);
+        for gate_installed in [false, true] {
+            assert_eq!(select_specular_map(&phys_spec, None, gate_installed), &phys_spec);
+            assert!(!cube.ready());
+            assert_eq!(select_specular_map(&phys_spec, Some(&cube), gate_installed), &phys_spec);
+        }
+        // Filled but not yet written to the GPU: still the sky's specular.
+        cube.fill(|_, _| Vec3::splat(0.5));
+        assert!(!cube.ready());
+        assert_eq!(select_specular_map(&phys_spec, Some(&cube), true), &phys_spec);
     }
 
     /// A visual preset's blend moves the intensity a little each step: written only past a

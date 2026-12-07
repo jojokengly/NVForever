@@ -562,6 +562,7 @@ impl From<&NifSurfaceBlendColour> for NifSurfaceBlendKey {
             // An object blended into the landscape, not a landscape layer: bevy_pbr's rule
             // decides its ambient occlusion.
             terrain_layer: false,
+            lod_terrain: false,
             skin: s.skin,
             foliage: s.foliage,
             eye: false,

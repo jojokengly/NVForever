@@ -73,6 +73,7 @@ import bevy_pbr::{
 };
 @if(VISIBILITY_RANGE_DITHER) import bevy_pbr::render::pbr_functions::visibility_range_dither;
 @if(TERRAIN_ANTI_TILING) import nvf_assets::terrain_pbr::{terrain_footprint, terrain_pbr_standard};
+@if(NVF_TERRAIN_MACRO && !PREPASS_PIPELINE) import nvf_assets::terrain_macro::terrain_macro_apply;
 
 @if(PREPASS_PIPELINE) import bevy_pbr::{
     prepass::io::{VertexOutput, FragmentOutput},
@@ -1326,7 +1327,10 @@ fn nif_fragment(
     // specular_occlusion, set here for the lighting call below: the authored mark (every other
     // material gets 0, and the gate then skips the cube lookup), the ORM's occlusion (red;
     // pbr_input.diffuse_occlusion holds it alone, Bevy's screen-space occlusion being unused)
-    // and the mesh's share under the mesh terrain blend.
+    // and the mesh's share under the mesh terrain blend. Under Physical lighting the same 0
+    // keeps a material that is not authored off the cube's specular: the physical light loop's
+    // pairing (nvforever lights/reflection_gate.rs `PHYSICAL_PAIR_EDITS`, #5367) gives such a
+    // fragment the sky's linear diffuse cube along its reflection instead.
     @if(!PREPASS_PIPELINE && NVF_PBR_REFLECT && ENVIRONMENT_MAP) {
         let reflect_weight = select(0.0, reflect_share * reflect_occ, surface.emissive_rule.w > 0.5 && nvf_view_has_cube());
         pbr_input.specular_occlusion = pbr_input.specular_occlusion * reflect_weight;
@@ -1393,6 +1397,18 @@ fn nif_fragment(
         // Hot light source (hot_light): the emitted light is added after the lighting.
         @if(!PREPASS_PIPELINE && !TONEMAP_IN_SHADER && !BLEND_MULTIPLY) let hot_e = pbr_input.material.emissive.rgb;
         @if(!PREPASS_PIPELINE && !TONEMAP_IN_SHADER && !BLEND_MULTIPLY) pbr_input.material.emissive = vec4(vec3(0.0), pbr_input.material.emissive.a);
+        @if(!PREPASS_PIPELINE && NVF_TERRAIN_MACRO) {
+            let tm = terrain_macro_apply(
+                in.world_position.xyz,
+                view.world_position.xyz,
+                pbr_input.material.base_color.rgb,
+                pbr_input.N,
+                pbr_input.material.perceptual_roughness,
+            );
+            pbr_input.material.base_color = vec4(tm.albedo, pbr_input.material.base_color.a);
+            pbr_input.N = tm.normal;
+            pbr_input.material.perceptual_roughness = tm.roughness;
+        }
         @if(!PREPASS_PIPELINE && SHADE_LIGHT) pbr_input = apply_shade_light(pbr_input);
         out.color = apply_pbr_lighting(pbr_input);
         // Bevy's ambient specular, with the same inputs as in apply_pbr_lighting and
