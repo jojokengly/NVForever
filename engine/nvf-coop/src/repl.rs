@@ -127,7 +127,8 @@ pub mod comp {
     pub const ANIM: u8 = 7;
     pub const ITEM: u8 = 8;
     pub const POSE: u8 = 9;
-    pub const COUNT: usize = 10;
+    pub const HEALTH: u8 = 10;
+    pub const COUNT: usize = 11;
 }
 
 /// A component's value.
@@ -165,6 +166,12 @@ pub enum Value {
     /// bodies knelt upright, or fell from the sky one by one, on a guest that came by
     /// after the deaths].
     Pose { bones: Vec<Option<PoseBone>> },
+    /// An actor's health in the host's world, for the enemy health bar and the rest that
+    /// reads it on a guest (the host owns it): its current and full Health, the DT and DR
+    /// of the armour it wears (Living Anatomy's line), and whether it fights this guest's
+    /// player (its combat target is the guest's stand-in). Sent for an actor that is hurt,
+    /// and once more, with `full` 0, when it no longer is (the guest forgets it).
+    Health { cur: f32, full: f32, dt: f32, dr: f32, fighting: bool },
 }
 
 /// One ragdoll body of a [`Value::Pose`]: its bone's place (game units, game space) and
@@ -211,6 +218,7 @@ impl Value {
             Value::Anim { .. } => comp::ANIM,
             Value::Item { .. } => comp::ITEM,
             Value::Pose { .. } => comp::POSE,
+            Value::Health { .. } => comp::HEALTH,
         }
     }
 
@@ -261,6 +269,12 @@ impl Value {
                     b.extend_from_slice(&v.to_le_bytes());
                 }
                 data.write(b);
+            }
+            Value::Health { cur, full, dt, dr, fighting } => {
+                for v in [cur, full, dt, dr] {
+                    b.extend_from_slice(&v.to_le_bytes());
+                }
+                b.push(u8::from(*fighting));
             }
             Value::Pose { bones } => {
                 let n = bones.len().min(MAX_POSE_BONES);
@@ -348,6 +362,7 @@ impl Value {
                 }
                 Value::Pose { bones }
             }
+            comp::HEALTH => Value::Health { cur: r.finite()?, full: r.finite()?, dt: r.finite()?, dr: r.finite()?, fighting: r.u8()? != 0 },
             _ => return None,
         })
     }
@@ -927,6 +942,11 @@ impl Shadow {
         self.held.retain(|(r, _), _| *r != reference);
     }
 
+    /// The references the guest holds a value of component `comp` for, as sent.
+    pub fn refs_with(&self, comp: u8) -> Vec<u32> {
+        self.held.keys().filter(|(_, c)| *c == comp).map(|(r, _)| *r).collect()
+    }
+
     /// What the guest holds of `reference`, as sent.
     pub fn of(&self, reference: u32) -> impl Iterator<Item = &Value> {
         self.held.iter().filter(move |((r, _), _)| *r == reference).map(|(_, v)| v)
@@ -1170,6 +1190,7 @@ mod tests {
             Change { reference: 0xFF00_0001, value: Value::Exists { base: 0x22, cell: 0x33, pos: [1.0; 3], rot: [0.5; 3] } },
             Change { reference: 0xA, value: Value::Anim { furniture: 0x44, weapon: 0x55, hostile: true, space: 0x0010_4C00 } },
             Change { reference: 0xFF00_0002, value: Value::Item { base: 0x15169, count: 3, cell: 0x33, pos: [1.0, 2.0, 3.0], rot: [0.0, 0.0, 1.5], data: ItemData::default() } },
+            Change { reference: 0xB, value: Value::Health { cur: 37.5, full: 120.0, dt: 15.0, dr: 0.25, fighting: true } },
             Change { reference: 0xFF00_0003, value: Value::Pose { bones: vec![Some(PoseBone::new([10.0, -20.5, 300.0], [0.0, 0.0, 0.70710677, 0.70710677])), None, Some(PoseBone { at: [1.0, 2.0, 3.0], turn: [-32767, 0, 0, 1] })] } },
         ]
     }
@@ -1223,6 +1244,30 @@ mod tests {
         let mut item = pack_changes(&[Change { reference: 1, value: Value::Open(true) }], 1100).remove(0);
         item[5] = comp::COUNT as u8;
         assert!(unpack_changes(&item).is_none());
+    }
+
+    /// A health goes as 17 bytes after its reference and component, its floats are finite,
+    /// and the shadow sends it once until it differs.
+    #[test]
+    fn a_health_round_trips_and_goes_once_until_it_differs() {
+        let v = Value::Health { cur: 37.5, full: 120.0, dt: 15.0, dr: 0.25, fighting: true };
+        let item = pack_changes(&[Change { reference: 0xA, value: v.clone() }], 1100).remove(0);
+        // kind, reference (u32), component, then four floats and a flag.
+        assert_eq!(item.len(), 1 + 4 + 1 + 17, "compact");
+        assert_eq!(unpack_changes(&item).unwrap(), vec![Change { reference: 0xA, value: v.clone() }]);
+        for at in 0..4 {
+            let f = |i: usize| if i == at { f32::NAN } else { 1.0 };
+            let bad = Value::Health { cur: f(0), full: f(1), dt: f(2), dr: f(3), fighting: false };
+            assert!(unpack_changes(&pack_changes(&[Change { reference: 1, value: bad }], 1100).remove(0)).is_none(), "float {at} not finite");
+        }
+        assert!(unpack_changes(&item[..item.len() - 1]).is_none(), "cut");
+        let mut s = Shadow::default();
+        assert!(s.take(0xA, &v));
+        assert!(!s.take(0xA, &v), "unchanged: not again");
+        assert!(s.take(0xA, &Value::Health { cur: 30.0, full: 120.0, dt: 15.0, dr: 0.25, fighting: true }), "hurt more");
+        assert!(s.take(0xA, &Value::Health { cur: 30.0, full: 120.0, dt: 15.0, dr: 0.25, fighting: false }), "out of the fight");
+        assert_eq!(v.comp(), comp::HEALTH);
+        assert_ne!(v.hash(), Value::Health { cur: 38.0, full: 120.0, dt: 15.0, dr: 0.25, fighting: true }.hash());
     }
 
     /// The world components' lists keep to their bounds, and their floats are finite.

@@ -1026,6 +1026,10 @@ pub struct CombatStats {
     /// are not applied here. The player's own are kept here for the host; others (none
     /// should land, the guest's NPCs not fighting) are dropped. `None` in any other game.
     pub relay: Option<Vec<RelayedHit>>,
+    /// A co-op guest's: the actors the player's relayed hits landed on since the HUD last
+    /// looked (`crate::hud_target`: the enemy health bar counts the player's own hits, which
+    /// are not applied here, so no [`ActorHit`] says so). Capped.
+    pub relayed_on: Vec<FormId>,
     /// A co-op host's: hits on the other players' actors (`fnv_game::Game::coop_actors`),
     /// each with who dealt it, for their own games to take; they do nothing here.
     pub coop_hits: Vec<(Option<FormId>, RelayedHit)>,
@@ -4783,7 +4787,7 @@ fn apply_forced_player_jam(
 /// The target's DT and DR from the armour it wears (its carried ARMO by the wearing rule).
 /// The simulation creates an actor's inventory on first touch (`World::inventory_mut`).
 /// Each piece protects by its condition (§17).
-pub(crate) fn target_armor(c: &Combat, script: Option<&mut ScriptState>, sim: &mut SimState, target: FormId) -> (f32, f32) {
+pub fn target_armor(c: &Combat, script: Option<&mut ScriptState>, sim: &mut SimState, target: FormId) -> (f32, f32) {
     target_armor_for_zone(c, script, sim, target, None)
 }
 
@@ -4796,6 +4800,13 @@ pub(crate) fn target_armor(c: &Combat, script: Option<&mut ScriptState>, sim: &m
 /// `w4e_c02_jip_localized_dtdr_explosions_innate`, 2026-11-24]. When `localized_dt_dr` is off
 /// (default) or `zone` is `None`, sums all worn armour identically to vanilla.
 pub(crate) fn target_armor_for_zone(c: &Combat, mut script: Option<&mut ScriptState>, sim: &mut SimState, target: FormId, zone: Option<Zone>) -> (f32, f32) {
+    // A co-op guest: the host's figures for a hurt actor (what it wears there, its own DT and DR),
+    // for the whole body [design].
+    if zone.is_none() {
+        if let Some(v) = script.as_deref().and_then(|s| s.rt.as_ref()).and_then(|rt| rt.game.coop_vitals.get(&target)) {
+            return (v.dt, v.dr);
+        }
+    }
     // The player's tweak: how fast worn-down armour loses its DT and DR [design: docs/design/tweaks.md].
     let penalty = script.as_deref().and_then(|s| s.rt.as_ref()).map_or(1.0, |rt| rt.game.tweaks.armor_condition_penalty as f32);
     let localized = zone.filter(|_| c.localized_dt_dr);
@@ -5329,6 +5340,10 @@ fn hit_actor_inner(
         if let Some(out) = stats.relay.as_mut() {
             if mine {
                 out.push(RelayedHit { target, dealt, weapon: info.weapon, location: info.location, critical: info.critical, limb: info.limb });
+                // At most 64 pending, a bound on a list the HUD empties each look [design].
+                if info.location != OBJECT_LOCATION && stats.relayed_on.len() < 64 {
+                    stats.relayed_on.push(target);
+                }
             }
             return None;
         }

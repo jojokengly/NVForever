@@ -313,6 +313,12 @@ pub fn actor_value(g: &mut Game, actor: FormId, code: u16) -> Result<f64, String
     if let Some(v) = acting_value(g, actor, code) {
         return Ok(v);
     }
+    // A co-op guest: the host's word on a hurt actor's Health (`Game::coop_vitals`).
+    if code == crate::combat::HEALTH {
+        if let Some(v) = g.coop_vitals.get(&actor) {
+            return Ok(f64::from(v.health));
+        }
+    }
     if actor == FormId::PLAYER_REF && code == crate::actor_values::XP {
         return Ok(g.player.xp);
     }

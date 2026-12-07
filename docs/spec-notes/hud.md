@@ -359,6 +359,7 @@ follows the actor shown: systemcolor 1 (HUD main) for a non-hostile, 2 (alternat
 for a hostile. [design] The hand-built bracket, ticks, name, Living Anatomy line and
 fallback blocks follow that flag, including a hostility change without a name change.
 History: §8 previously generalised the hostile screenshot to always red [hypothesis].
+[design] On a co-op guest the same rules run on the host's word: the guest's AI is off and its hits are the host's to apply, so the host sends each hurt actor's Health now and full, its DT and DR, and whether it fights this guest's player (its combat target is the guest's stand-in) (`repl::Value::Health`, net `VERSION` 176); "in combat with the player" there is the last, and the player's hits it relayed to the host count as its hits (`hud_target::note_relayed_hits`). Nothing is sent for an actor at full health.
 [design: #2696] The hand-built ticks are drawn at the meters' brightness 175 (§14.8's
 enemy meter read), in the main or the alternative colour, with the tick picture's own
 fade (its alpha rising from 34 at the top to 255 by row 17 [observed: the texture]), as

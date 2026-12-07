@@ -97,6 +97,8 @@ pub const MAGIC: [u8; 4] = *b"NVCO";
 /// 171: the companions' action game (`nvf_play::coop_companions`, game 61 on the action
 /// item): a guest's requests to the host and the host's party, offers and answers; a 164
 /// host refuses it as an action of no known game.
+/// 176: a hurt actor's health goes to the guests (`repl::Value::Health`, component 10), for
+/// their enemy health bar.
 /// 179: a player's dropped item carries what its inventory entry does (`repl::ItemData`:
 /// condition, mods, saved magazine, owner) in `Loose::Dropped`, `Loose::Refused` and
 /// `Value::Item`, and the trade's messages name the units they mean (condition, mods); a
