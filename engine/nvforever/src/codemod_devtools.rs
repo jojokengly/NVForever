@@ -298,20 +298,62 @@ fn is_watched_file(path: &Path) -> bool {
         })
 }
 
+const MAX_WATCH_DEPTH: usize = 4;
+const MAX_WATCH_ENTRIES: usize = 256;
+
+fn is_skipped_watch_dir(name: &str) -> bool {
+    name.eq_ignore_ascii_case("assets")
+        || name.eq_ignore_ascii_case("target")
+        || name.eq_ignore_ascii_case(".git")
+        || name.eq_ignore_ascii_case("node_modules")
+}
+
 fn scan_mod_dir(dir: &Path) -> BTreeMap<PathBuf, (Option<SystemTime>, u64)> {
     let mut out = BTreeMap::new();
+    scan_mod_dir_rec(dir, 0, &mut out);
+    out
+}
+
+fn scan_mod_dir_rec(
+    dir: &Path,
+    depth: usize,
+    out: &mut BTreeMap<PathBuf, (Option<SystemTime>, u64)>,
+) {
+    if depth > MAX_WATCH_DEPTH || out.len() >= MAX_WATCH_ENTRIES {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return out;
+        return;
     };
     for entry in entries.flatten() {
+        if out.len() >= MAX_WATCH_ENTRIES {
+            break;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
         let path = entry.path();
-        if path.is_file() && is_watched_file(&path) {
-            if let Ok(meta) = entry.metadata() {
-                out.insert(path, (meta.modified().ok(), meta.len()));
+        if ft.is_dir() {
+            if depth < MAX_WATCH_DEPTH {
+                let skip = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(is_skipped_watch_dir);
+                if !skip {
+                    scan_mod_dir_rec(&path, depth + 1, out);
+                }
+            }
+        } else if ft.is_file() && is_watched_file(&path) {
+            if let Ok(meta) = std::fs::symlink_metadata(&path) {
+                if !meta.file_type().is_symlink() {
+                    out.insert(path, (meta.modified().ok(), meta.len()));
+                }
             }
         }
     }
-    out
 }
 
 /// Plugin registering Pillar 7 (`3G`) Code Mod DevTools (`F9` overlay, hot-reload
@@ -338,7 +380,8 @@ impl Plugin for CodemodDevToolsPlugin {
                     draw_devtools_gizmos_system,
                 )
                     .chain()
-                    .after(nvf_play::PlaySet::Scripts),
+                    .after(nvf_play::PlaySet::Ui)
+                    .before(crate::tool_panel::attach),
             )
             .add_systems(
                 EguiPrimaryContextPass,
@@ -1068,48 +1111,87 @@ fn draw_devtools_gizmos_system(
         }
     }
 
-    // 3. Tethers & Joints (magenta)
+    // 3. Tethers & Joints (magenta: real 2D.1 vehicle joints + 2B physics tethers)
     if state.gizmos.tethers_and_joints {
         let magenta = Color::srgb(0.96, 0.22, 0.86);
         if let Some(p2d) = phase2d.as_deref() {
-            let vehicles = p2d.render_snapshot();
-            for pair in vehicles.windows(2) {
-                let a = nvf_play::space::to_bevy(pair[0].pos) + Vec3::new(0.0, 48.0, 0.0);
-                let b = nvf_play::space::to_bevy(pair[1].pos) + Vec3::new(0.0, 48.0, 0.0);
-                if a.distance(b) < 2048.0 {
-                    gizmos.line(a, b, magenta);
-                }
+            for (pa, pb) in p2d.snapshot_joint_segments() {
+                let a = nvf_play::space::to_bevy(pa);
+                let b = nvf_play::space::to_bevy(pb);
+                gizmos.line(a, b, magenta);
+                gizmos.sphere(Isometry3d::from_translation(a), 8.0, magenta);
+                gizmos.sphere(Isometry3d::from_translation(b), 8.0, magenta);
+            }
+        }
+        if let Some(phys) = phys.as_deref() {
+            for (attach, anchor) in phys.codemod_tether_segments() {
+                let a = nvf_play::space::to_bevy(attach);
+                let b = nvf_play::space::to_bevy(anchor);
+                gizmos.line(a, b, magenta);
+                gizmos.sphere(Isometry3d::from_translation(b), 10.0, magenta);
             }
         }
     }
 
-    // 4. Navmesh Regions (lime green)
+    // 4. Navmesh Regions (lime green: real 3B runtime baked navmesh regions & quads)
+    let current_interior = location.as_deref().and_then(|l| l.interior);
+    let current_world = location.as_deref().map_or(0, |l| l.world);
     if state.gizmos.navmesh_regions {
         let lime = Color::srgb(0.38, 0.96, 0.24);
         if let Some(p3b) = phase3b.as_deref() {
-            for cell in p3b.snapshot_interiors().1 {
-                let min = nvf_play::space::to_bevy(cell.spec.bounds_min);
-                let max = nvf_play::space::to_bevy(cell.spec.bounds_max);
+            for region in p3b.snapshot_navmesh_regions() {
+                if region.cell_form_id != current_interior {
+                    continue;
+                }
+                let min = nvf_play::space::to_bevy(region.spec.bounds_min);
+                let max = nvf_play::space::to_bevy(region.spec.bounds_max);
                 let center = (min + max) * 0.5;
                 let size = (max - min).abs().max(Vec3::splat(32.0));
                 gizmos.cube(
                     Transform::from_translation(center).with_scale(size),
                     lime,
                 );
+                for quad in &region.spec.surfaces {
+                    let q0 = nvf_play::space::to_bevy(quad.p0);
+                    let q1 = nvf_play::space::to_bevy(quad.p1);
+                    let q2 = nvf_play::space::to_bevy(quad.p2);
+                    let q3 = nvf_play::space::to_bevy(quad.p3);
+                    gizmos.line(q0, q1, lime);
+                    gizmos.line(q1, q2, lime);
+                    gizmos.line(q2, q3, lime);
+                    gizmos.line(q3, q0, lime);
+                    gizmos.line(q0, q2, lime);
+                }
             }
         }
     }
 
-    // 5. Triggers & Reverb Zones (sky blue 3B door portals & 3H reverb boxes/spheres)
+    // 5. Triggers & Reverb Zones (sky blue 3B portals & 3H reverb boxes/spheres,
+    //    filtered to current (location.world, location.interior) at true 3D centers)
     if state.gizmos.triggers_and_reverb {
         let sky = Color::srgb(0.24, 0.78, 1.0);
         let portal_blue = Color::srgb(0.42, 0.92, 1.0);
         if let Some(p3h) = phase3h.as_deref() {
             for (_mod_id, _layer, spec) in p3h.snapshot_reverb_zones() {
-                let c = to_grounded_bevy(spec.center) + Vec3::new(0.0, 96.0, 0.0);
+                let in_space = match spec.cell_id {
+                    Some(cell_id) => current_interior == Some(cell_id),
+                    None => {
+                        current_interior.is_none()
+                            && (spec.world_id == 0
+                                || current_world == 0
+                                || spec.world_id == current_world)
+                    }
+                };
+                if !in_space {
+                    continue;
+                }
+                let c = nvf_play::space::to_bevy(spec.center);
                 match spec.shape {
                     ReverbZoneShape::Sphere => {
-                        let radius = spec.half_extents[0].clamp(32.0, 4096.0);
+                        let radius = spec.half_extents[0]
+                            .max(spec.half_extents[1])
+                            .max(spec.half_extents[2])
+                            .clamp(32.0, 4096.0);
                         gizmos.sphere(Isometry3d::from_translation(c), radius, sky);
                     }
                     ReverbZoneShape::Box => {
@@ -1124,7 +1206,18 @@ fn draw_devtools_gizmos_system(
             }
         }
         if let Some(p3b) = phase3b.as_deref() {
+            let current_interior_key = current_interior
+                .and_then(|id| p3b.interior_cell_by_form(id))
+                .map(|c| c.spec.cell_key);
             for portal in p3b.snapshot_portals().1 {
+                let in_space = match (&portal.spec.src_cell, &current_interior_key) {
+                    (None, None) => current_interior.is_none(),
+                    (Some(src_key), Some(cur_key)) => src_key == cur_key,
+                    _ => false,
+                };
+                if !in_space {
+                    continue;
+                }
                 let p = to_grounded_bevy(portal.spec.src_pos) + Vec3::new(0.0, 64.0, 0.0);
                 gizmos.cube(
                     Transform::from_translation(p).with_scale(Vec3::new(88.0, 128.0, 24.0)),
@@ -1183,5 +1276,42 @@ mod tests {
         assert!(sub.triggers_and_reverb);
         assert!(!sub.capsules_and_agents);
         assert!(!sub.navmesh_regions);
+    }
+
+    #[test]
+    fn watcher_recurses_nested_scripts_and_skips_assets_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let scripts_dir = dir.path().join("scripts");
+        let assets_dir = dir.path().join("assets");
+        std::fs::create_dir_all(&scripts_dir).unwrap();
+        std::fs::create_dir_all(&assets_dir).unwrap();
+
+        let nested = scripts_dir.join("main.luau");
+        let ignored = assets_dir.join("ignored.luau");
+        std::fs::write(&nested, "local v = 1\n").unwrap();
+        std::fs::write(&ignored, "local x = 1\n").unwrap();
+
+        let mut watcher = CodemodDevWatcher::new(Duration::from_millis(10), Duration::from_millis(20));
+        watcher.sync_roots(&[("nested-mod".into(), dir.path().to_path_buf())]);
+
+        let t0 = Instant::now();
+        assert!(watcher.poll_at(t0).is_empty());
+
+        // Edits inside excluded assets/ must NOT trigger reload.
+        std::fs::write(&ignored, "local x = 999999\n").unwrap();
+        let t1 = t0 + Duration::from_millis(15);
+        assert!(watcher.poll_at(t1).is_empty());
+        let t2 = t1 + Duration::from_millis(30);
+        assert!(
+            watcher.poll_at(t2).is_empty(),
+            "files under assets/ must be excluded from watching"
+        );
+
+        // Edits inside nested scripts/main.luau MUST trigger reload after debounce.
+        std::fs::write(&nested, "local v = 2000\n").unwrap();
+        let t3 = t2 + Duration::from_millis(15);
+        assert!(watcher.poll_at(t3).is_empty());
+        let t4 = t3 + Duration::from_millis(25);
+        assert_eq!(watcher.poll_at(t4), vec!["nested-mod".to_string()]);
     }
 }

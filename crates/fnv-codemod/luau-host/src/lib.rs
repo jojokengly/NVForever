@@ -364,7 +364,24 @@ impl Guest for GuestHost {
                     .into_function()
                     .map_err(|e| e.to_string())?,
             };
-            let values: MultiValue = func.call(()).map_err(|e| e.to_string())?;
+            // Bounded Luau VM interrupt so infinite loops unwind cleanly inside the
+            // guest without trapping Wasmtime or retiring a live targeted mod.
+            const REPL_MAX_INTERRUPTS: u32 = 1_000;
+            let ticks = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let ticks_cb = std::sync::Arc::clone(&ticks);
+            host.lua.set_interrupt(move |_| {
+                if ticks_cb.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    >= REPL_MAX_INTERRUPTS
+                {
+                    return Err(mlua::Error::RuntimeError(
+                        "REPL execution limit exceeded".into(),
+                    ));
+                }
+                Ok(mlua::VmState::Continue)
+            });
+            let call_res: mlua::Result<MultiValue> = func.call(());
+            host.lua.remove_interrupt();
+            let values = call_res.map_err(|e| e.to_string())?;
             if values.is_empty() {
                 return Ok("nil".into());
             }

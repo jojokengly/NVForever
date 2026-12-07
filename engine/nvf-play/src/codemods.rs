@@ -718,7 +718,9 @@ impl Session {
                     }
                 }
             }
-            if !launch.plan.order.is_empty() {
+            if !launch.plan.order.is_empty()
+                || launch.phase3g.as_ref().is_some_and(|b| b.is_dev_mode())
+            {
                 match Host::new(None, game.world.config().seed, Duration::ZERO) {
                     Ok(mut host) => {
                         if let Some(adapter) = &launch.visual {

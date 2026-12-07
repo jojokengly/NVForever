@@ -226,16 +226,23 @@ end
     );
     let err = host.reload_in_game_timed(&pkg_broken, &mut game);
     assert!(err.is_err(), "broken script must fail reload cleanly");
-    assert!(host.devtools_snapshot().mods[0].total_faults >= 1);
+    let snap_fault = host.devtools_snapshot();
+    assert!(snap_fault.mods[0].total_faults >= 1);
+    assert!(
+        matches!(snap_fault.mods[0].status, ModRuntimeStatus::Faulted(_)),
+        "syntax-error hot-reload must surface as Faulted in Profiler even while prior generation runs"
+    );
 
-    // 3. Save valid v3 edit -> recovers cleanly and preserves storage ("2" -> "3")!
+    // 3. Save valid v3 edit -> recovers cleanly, resets rolling window, and preserves storage ("2" -> "3")!
     let script_v3 = script_v1.replace("\"v1\"", "\"v3\"");
     let pkg_v3 = write_luau_package(dir.path(), "hot-reload-luau", &["save", "world.sim"], &script_v3);
     let _ms3 = host.reload_in_game_timed(&pkg_v3, &mut game).unwrap();
     let saved3 = host.snapshot();
     assert_eq!(saved3["hot-reload-luau"].storage["counter"], b"3");
     assert_eq!(saved3["hot-reload-luau"].storage["tag"], b"v3");
-    assert_eq!(host.devtools_snapshot().mods[0].status, ModRuntimeStatus::Active);
+    let snap3 = host.devtools_snapshot();
+    assert_eq!(snap3.mods[0].status, ModRuntimeStatus::Active);
+    assert_eq!(snap3.mods[0].peak_us, 0.0, "rolling telemetry window must reset on reload");
 }
 
 #[test]
@@ -306,26 +313,167 @@ fn repl_is_gated_by_dev_mode_and_contains_infinite_loops() {
     assert!(!js_err.ok);
     assert!(!js_err.output.is_empty());
 
-    // 4. Infinite loops trap cleanly under REPL_FUEL_BUDGET (zero hang!).
+    // 4. Infinite loops unwind cleanly under VM interrupt / fuel budget (zero hang!).
     let lua_loop = host
         .eval_repl(ReplRuntime::Luau, None, "while true do end", None)
         .unwrap();
-    assert!(!lua_loop.ok, "infinite Luau loop must trap");
+    assert!(!lua_loop.ok, "infinite Luau loop must terminate cleanly");
     assert!(
-        lua_loop.output.contains("fuel") || lua_loop.output.contains("trapped"),
-        "expected fuel trap diagnostic, got: {}",
+        lua_loop.output.contains("limit")
+            || lua_loop.output.contains("fuel")
+            || lua_loop.output.contains("trapped"),
+        "expected execution/fuel limit diagnostic, got: {}",
         lua_loop.output
     );
 
     let js_loop = host
         .eval_repl(ReplRuntime::QuickJs, None, "while (true) {}", None)
         .unwrap();
-    assert!(!js_loop.ok, "infinite JS loop must trap");
+    assert!(!js_loop.ok, "infinite JS loop must terminate cleanly");
     assert!(
-        js_loop.output.contains("fuel") || js_loop.output.contains("trapped"),
-        "expected fuel trap diagnostic, got: {}",
+        js_loop.output.contains("limit")
+            || js_loop.output.contains("fuel")
+            || js_loop.output.contains("trapped"),
+        "expected execution/fuel limit diagnostic, got: {}",
         js_loop.output
     );
+}
+
+#[test]
+fn targeted_repl_survives_infinite_loop_rolls_back_errors_and_supports_script_host_js() {
+    let dir = tempdir().unwrap();
+    // 1. Luau targeted mod: infinite loop must NOT retire the live mod, and an error
+    //    after registering a handle must roll back the staged scope mutation!
+    let lua_dir = dir.path().join("lua-target");
+    std::fs::create_dir_all(&lua_dir).unwrap();
+    let lua_pkg = write_luau_package(
+        &lua_dir,
+        "lua-target",
+        &["events", "world.sim"],
+        r#"
+local counter = 10
+function on_init()
+    events.subscribe("tick")
+end
+function on_event(kind, _data)
+    if kind == "tick" then
+        counter = counter + 1
+    end
+end
+function read_counter()
+    return counter
+end
+"#,
+    );
+
+    // 2. Runtime::ScriptHost with a .js script: must be classified as QuickJS, not Luau!
+    let js_dir = dir.path().join("js-script-host");
+    std::fs::create_dir_all(&js_dir).unwrap();
+    std::fs::write(
+        js_dir.join("codemod.toml"),
+        r#"
+id = "js-script-host"
+name = "JS ScriptHost"
+version = "1.0.0"
+api = "0.3"
+runtime = "script-host"
+scripts = ["main.js"]
+authors = ["Test"]
+license = "MIT"
+description = "Test"
+function-prefix = "Jsh"
+permissions = []
+"#,
+    )
+    .unwrap();
+    std::fs::write(js_dir.join("main.js"), "globalThis.magicVal = 99;\n").unwrap();
+    let js_pkg = Package::open(&js_dir).unwrap();
+
+    let fx = WorldFixture::new();
+    let mut host = Host::new(None, 77, Duration::ZERO).unwrap();
+    host.set_dev_mode(true);
+    let mut game = fx.game();
+    host.load_package_in_game(&lua_pkg, &lua_dir, None, &mut game)
+        .unwrap();
+    host.load_package_in_game(&js_pkg, &js_dir, None, &mut game)
+        .unwrap();
+
+    // Infinite loop in targeted Luau REPL must unwind cleanly and leave mod ACTIVE & ticking.
+    let loop_res = host
+        .eval_repl(ReplRuntime::Luau, Some("lua-target"), "while true do end", Some(&mut game))
+        .unwrap();
+    assert!(!loop_res.ok);
+    assert!(
+        loop_res.output.contains("limit"),
+        "expected VM interrupt diagnostic, got: {}",
+        loop_res.output
+    );
+    assert!(host.gameplay_active("lua-target"), "target mod must remain active after REPL loop");
+    game.frame = 1;
+    host.gameplay_stage(&mut game, Some(0.016));
+    let after_tick = host
+        .eval_repl(ReplRuntime::Luau, Some("lua-target"), "read_counter()", Some(&mut game))
+        .unwrap();
+    assert!(after_tick.ok, "got: {}", after_tick.output);
+    assert_eq!(after_tick.output, "11");
+
+    // Staged handle mutation followed by an error must roll back cleanly.
+    let err_res = host
+        .eval_repl(
+            ReplRuntime::Luau,
+            Some("lua-target"),
+            r#"
+world_sim.register_sim_agent({
+    agent_key = "rolled_back_agent",
+    kind = "caravan",
+    worldspace = 0x000DA726,
+    pos = { x = 0, y = 0, z = 0 },
+    waypoints = { { x = 0, y = 0, z = 0 }, { x = 100, y = 0, z = 0 } },
+    speed = 25.0,
+    stream_in_radius = 256.0,
+    stream_out_radius = 512.0,
+    tick_interval_secs = 1.0,
+    payload = ""
+})
+error("intentional repl boom")
+"#,
+            Some(&mut game),
+        )
+        .unwrap();
+    assert!(!err_res.ok);
+    assert_eq!(
+        host.devtools_snapshot().total_handles,
+        0,
+        "staged handle must roll back on REPL error"
+    );
+
+    // Runtime::ScriptHost with .js script must accept QuickJS REPL and reject Luau REPL.
+    let js_res = host
+        .eval_repl(
+            ReplRuntime::QuickJs,
+            Some("js-script-host"),
+            "globalThis.magicVal + 1",
+            Some(&mut game),
+        )
+        .unwrap();
+    assert!(js_res.ok, "expected QuickJS eval ok, got: {}", js_res.output);
+    assert_eq!(js_res.output, "100");
+    assert!(
+        host.eval_repl(ReplRuntime::Luau, Some("js-script-host"), "1 + 1", Some(&mut game))
+            .is_err(),
+        "Luau REPL must reject a ScriptHost .js mod"
+    );
+    // Infinite loop in targeted QuickJS mod also leaves it alive!
+    let js_loop = host
+        .eval_repl(
+            ReplRuntime::QuickJs,
+            Some("js-script-host"),
+            "while (true) {}",
+            Some(&mut game),
+        )
+        .unwrap();
+    assert!(!js_loop.ok);
+    assert!(host.gameplay_active("js-script-host"));
 }
 
 #[test]

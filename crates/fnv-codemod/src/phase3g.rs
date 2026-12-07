@@ -139,6 +139,13 @@ impl ModTelemetryTracker {
         self.reloads = self.reloads.saturating_add(1);
         self.last_reload_ms = Some(elapsed_ms.max(0.0));
         self.fault_reason = None;
+        self.samples_us.clear();
+        self.sum_us = 0.0;
+        self.last_us = 0.0;
+        self.peak_us = 0.0;
+        self.last_fuel_used = 0;
+        self.frame_fuel_used = 0;
+        self.last_frame_fuel_used = 0;
     }
 
     /// Roll per-frame fuel counter over at the start of a new gameplay frame.

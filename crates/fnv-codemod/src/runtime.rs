@@ -1260,6 +1260,7 @@ impl Host {
             version: manifest.version.to_string(),
             api: api_version,
             runtime: manifest.runtime,
+            script_language: source.script_language(),
             gameplay: Some(gameplay),
             visual,
             frame_fuel: existing.map_or(FRAME_FUEL, |i| self.mods[i].frame_fuel),
@@ -1502,10 +1503,10 @@ impl Host {
             .mods
             .iter()
             .map(|module| {
-                let status = if module.gameplay.is_some() {
-                    crate::phase3g::ModRuntimeStatus::Active
-                } else if let Some(reason) = &module.telemetry.fault_reason {
+                let status = if let Some(reason) = &module.telemetry.fault_reason {
                     crate::phase3g::ModRuntimeStatus::Faulted(reason.clone())
+                } else if module.gameplay.is_some() {
+                    crate::phase3g::ModRuntimeStatus::Active
                 } else {
                     crate::phase3g::ModRuntimeStatus::Faulted("stopped".into())
                 };
@@ -1589,15 +1590,12 @@ impl Host {
                 ReplRuntime::Luau => crate::ScriptLanguage::Luau,
                 ReplRuntime::QuickJs => crate::ScriptLanguage::Js,
             };
-            let mod_lang = match self.mods[index].runtime {
-                Runtime::Luau | Runtime::ScriptHost => Some(crate::ScriptLanguage::Luau),
-                Runtime::Js => Some(crate::ScriptLanguage::Js),
-                Runtime::Wasm => None,
-            };
+            let mod_lang = self.mods[index].script_language;
             if mod_lang != Some(expected_lang) {
                 return Err(format!(
-                    "mod '{target_id}' uses {:?}, not {}",
+                    "mod '{target_id}' uses {:?} ({:?}), not {}",
                     self.mods[index].runtime,
+                    mod_lang,
                     runtime.label()
                 ));
             }
@@ -1615,9 +1613,17 @@ impl Host {
                 tier: Some(tier),
             };
             let tier = running.tier.as_mut().expect("running tier");
+            // QuickJS polls its interrupt handler every 10,000 bytecode ops (~600k Wasm
+            // instructions), so targeted QuickJS uses a 4x outer Wasmtime backstop
+            // (2,000,000 fuel, ~2 ms) so the guest interrupt always unwinds cleanly
+            // without retiring the live mod.
+            let fuel_budget = match runtime {
+                ReplRuntime::Luau => REPL_FUEL_BUDGET,
+                ReplRuntime::QuickJs => REPL_FUEL_BUDGET * 4,
+            };
             let start = Instant::now();
             let result = contain_host_panic(|| {
-                tier.store.set_fuel(REPL_FUEL_BUDGET)?;
+                tier.store.set_fuel(fuel_budget)?;
                 let bridge = tier.store.data().bridge.clone();
                 let func = tier
                     .eval_repl
@@ -1631,11 +1637,15 @@ impl Host {
                     game.as_deref_mut(),
                     func.call_async(&mut tier.store, (source.to_owned(),)),
                 )?;
-                tier.store.data().scope.commit();
+                if res.0.is_ok() {
+                    tier.store.data().scope.commit();
+                } else {
+                    tier.store.data().scope.rollback();
+                }
                 Ok(res.0)
             });
             let elapsed_us = start.elapsed().as_secs_f64() * 1_000_000.0;
-            let fuel_used = REPL_FUEL_BUDGET.saturating_sub(tier.store.get_fuel().unwrap_or(0));
+            let fuel_used = fuel_budget.saturating_sub(tier.store.get_fuel().unwrap_or(0));
             return match result {
                 Ok(Ok(output)) => {
                     running.frame.host.mods[index].gameplay = running.tier.take();
@@ -2757,6 +2767,7 @@ struct RunningMod {
     version: String,
     api: ApiVersion,
     runtime: Runtime,
+    script_language: Option<crate::ScriptLanguage>,
     gameplay: Option<Tier>,
     visual: Arc<VisualSlot>,
     frame_fuel: u64,

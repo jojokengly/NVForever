@@ -540,13 +540,30 @@ impl Guest for GuestHost {
                 *slot = Some(ScriptHost::prepare(Vec::new())?);
             }
             let host = slot.as_mut().expect("repl host initialized");
-            host.context.with(|ctx| {
+            // Bounded QuickJS interrupt handler so infinite loops unwind cleanly
+            // without trapping Wasmtime or retiring a live targeted mod.
+            // QuickJS invokes its interrupt handler every 10,000 bytecode ops.
+            // Normal REPL snippets never reach 10,000 ops; interrupting on the very
+            // first callback unwinds infinite loops cleanly inside QuickJS before
+            // Wasmtime's 500,000 fuel outer safety backstop.
+            let tripped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let tripped_cb = std::sync::Arc::clone(&tripped);
+            host._runtime.set_interrupt_handler(Some(Box::new(move || {
+                tripped_cb.store(true, std::sync::atomic::Ordering::Relaxed);
+                true
+            })));
+            let result = host.context.with(|ctx| {
                 let value: JsValue<'_> = ctx
                     .eval(source.as_bytes())
                     .catch(&ctx)
                     .map_err(format_caught)?;
                 Ok(truncate_repl_str(format_js_repl_value(&ctx, value)))
-            })
+            });
+            host._runtime.set_interrupt_handler(None);
+            if tripped.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err("REPL execution limit exceeded".into());
+            }
+            result
         })
     }
 }

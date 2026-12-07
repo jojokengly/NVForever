@@ -108,7 +108,7 @@ fn run_aid(aid: Res<PanelAid>, time: nvf_play::pause::AidTime, mut panel: ResMut
 
 /// Puts the egui context on the player's camera while a panel is open and takes it off
 /// when it closes, so a game with no tool open runs no egui at all.
-fn attach(mut commands: Commands, mut panel: ResMut<ToolPanel>, cams: Query<Entity, With<nvf_play::PlayerCamera>>) {
+pub(crate) fn attach(mut commands: Commands, mut panel: ResMut<ToolPanel>, cams: Query<Entity, With<nvf_play::PlayerCamera>>) {
     match (panel.open, panel.on) {
         (true, None) => {
             let Ok(cam) = cams.single() else { return };
