@@ -790,14 +790,14 @@ fn distant_lights_shader_compiles_all_permutations() {
                         defs.push("DISTANCE_FOG");
                     }
                     let compiled = compiler.compile("nvforever/distant_lights.wesl", &defs);
-                    // `nvf_aerial` binding 53 is declared iff `NVF_AERIAL_LUT` is active and
+                    // `nvf_aerial` binding 59 is declared iff `NVF_AERIAL_LUT` is active and
                     // either `NVF_PHYSICAL_PBR` reads it directly or `DISTANCE_FOG` invokes
                     // `nvf_apply_physical_aerial`.
                     let expects_aerial = aerial && (physical || fog);
                     assert_eq!(
-                        binds(&compiled, 53),
+                        binds(&compiled, 59),
                         expects_aerial,
-                        "distant_lights.wesl {defs:?}: binding 53"
+                        "distant_lights.wesl {defs:?}: binding 59"
                     );
                     assert_eq!(
                         binds(&compiled, 24),

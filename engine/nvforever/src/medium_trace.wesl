@@ -44,7 +44,8 @@ struct MediumTrace {
 @group(0) @binding(4) var noise_erosion: texture_3d<f32>;
 // Main-view Hi-Z min-depth pyramid (Reverse-Z, 0.0 = sky, 1x1 zero fallback when absent).
 // Referenced only by `medium_trace_tiles_refined`; group 1 keeps group 0 free for light-volume bindings.
-@if(!NVF_AERIAL_LUT) @group(1) @binding(0) var depth_pyramid: texture_2d<f32>;
+@if(!NVF_AERIAL_LUT)
+@group(1) @binding(0) var depth_pyramid: texture_2d<f32>;
 
 @if(NVF_AERIAL_LUT)
 struct NvfCloudAerial {
@@ -225,7 +226,8 @@ fn medium_trace_tiles_refined(in: FullscreenVertexOutput) -> TraceOutput {
     let size = vec2<u32>(max(medium.grid.xy, vec2<f32>(1.0)));
     let phase = u32(medium.tiles.x);
     let side = clamp(u32(medium.tiles.z), 1u, 3u);
-    @if(!NVF_AERIAL_LUT) {
+    @if(!NVF_AERIAL_LUT)
+    {
     let pyr_base = textureDimensions(depth_pyramid, 0);
     if pyr_base.x > 1u {
         let fsize = max(medium.grid.xy, vec2<f32>(1.0));

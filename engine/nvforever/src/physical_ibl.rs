@@ -200,12 +200,14 @@ impl IblParams {
         let Some(prev) = prev else { return true };
         match (self, prev) {
             (
-                Self::Outdoors { zenith: z1, mid: m1, horizon: h1, ambient: a1, sun_color: sc1, sun_dir: sd1, flash: f1, clearness: c1 },
-                Self::Outdoors { zenith: z2, mid: m2, horizon: h2, ambient: a2, sun_color: sc2, sun_dir: sd2, flash: f2, clearness: c2 },
+                Self::Outdoors { zenith: z1, mid: m1, horizon: h1, ambient: a1, sun_color: sc1, sun_dir: sd1, flash: f1, clearness: c1, twilight: t1 },
+                Self::Outdoors { zenith: z2, mid: m2, horizon: h2, ambient: a2, sun_color: sc2, sun_dir: sd2, flash: f2, clearness: c2, twilight: t2 },
             ) => {
                 let big = |x: Vec3, y: Vec3, tol: f32| (x - y).abs().max_element() > tol;
                 big(f1, f2, 0.05)
                     || (c1 - c2).abs() > 0.15
+                    || big(t1.horizon, t2.horizon, 0.12)
+                    || big(t1.upper, t2.upper, 0.12)
                     || sd1.dot(sd2) < 0.98
                     || big(z1, z2, 0.12)
                     || big(m1, m2, 0.12)
@@ -847,6 +849,7 @@ fn write_face_bytes(
     }
 }
 
+#[cfg(test)]
 fn write_cubemap_bytes_with_scratch(
     params: IblParams,
     diff_bytes: &mut Vec<u8>,
@@ -899,26 +902,28 @@ fn write_cubemap_bytes_with_base(
     base_sky_bytes: Option<&mut Vec<u8>>,
     sky_lut_scratch: &mut Option<Box<[[Vec3; 256]; 6]>>,
 ) -> (Vec4, Vec4, bool) {
-    let env = CompiledEnvironment::new_with_scratch(params, sky_lut_scratch);
+    let tables = ibl_tables();
+    let env = CompiledEnvironment::new_with_scratch(params, tables, sky_lut_scratch);
     let diff_boost = if env.sky_lut.is_some() { 0.85 } else { 1.0 };
 
     if let Some(base_bytes) = base_sky_bytes {
-        base_bytes.clear();
-        base_bytes.reserve(cubemap_total_bytes(SPECULAR_SIZE, 1));
+        let total = cubemap_total_bytes(SPECULAR_SIZE, 1);
+        base_bytes.resize(total, 0);
         let inv = 1.0 / SPECULAR_SIZE as f32;
+        let mut off = 0usize;
         for face in 0..6 {
             for y in 0..SPECULAR_SIZE {
                 let v = (y as f32 + 0.5) * inv;
                 for x in 0..SPECULAR_SIZE {
                     let u = (x as f32 + 0.5) * inv;
                     let dir = cube_to_world(sample_cube_dir(u, v, face));
-                    push_rgba16f(base_bytes, env.eval_sky_with_boost(dir, 1.0));
+                    write_rgba16f(&mut base_bytes[off..off + 8], env.eval_sky_with_boost(tables, dir, 1.0));
+                    off += 8;
                 }
             }
         }
     }
 
-    let tables = ibl_tables();
     let diff_face_len = cubemap_total_bytes(DIFFUSE_SIZE, 1) / 6;
     let spec_face_len = cubemap_total_bytes(SPECULAR_SIZE, SPECULAR_MIPS) / 6;
     diff_bytes.resize(diff_face_len * 6, 0);
@@ -928,7 +933,7 @@ fn write_cubemap_bytes_with_base(
         .zip(spec_bytes.chunks_exact_mut(spec_face_len))
         .enumerate()
     {
-        write_face_bytes(face, &env, tables, diff_face, spec_face);
+        write_face_bytes(&env, tables, face, diff_face, spec_face);
     }
 
     let ret = (
@@ -2256,11 +2261,13 @@ mod tests {
         assert!(spec.texture_descriptor.usage.contains(TextureUsages::STORAGE_BINDING));
 
         let (mut d, mut s, mut base) = (Vec::new(), Vec::new(), Vec::new());
+        let mut scratch = None;
         let (_, sun_dir, outdoors) = write_cubemap_bytes_with_base(
             IblParams::from_sky(&SkyState::default()),
             &mut d,
             &mut s,
             Some(&mut base),
+            &mut scratch,
         );
         assert!(outdoors && sun_dir.w > 0.5);
         assert_eq!(base.len(), cubemap_total_bytes(SPECULAR_SIZE, 1));
@@ -2372,6 +2379,7 @@ mod tests {
                 sun_dir: Vec3::new(0.2, 0.75, -0.63).normalize(),
                 flash: Vec3::ZERO,
                 clearness: 1.0,
+                twilight: crate::atmo_luts::TwilightColours::default(),
             },
             // Sunset transition
             IblParams::Outdoors {
@@ -2383,6 +2391,7 @@ mod tests {
                 sun_dir: Vec3::new(-0.95, 0.06, -0.30).normalize(),
                 flash: Vec3::ZERO,
                 clearness: 0.7,
+                twilight: crate::atmo_luts::TwilightColours::default(),
             },
             // Overcast (clearness == 0.0, no sky_lut)
             IblParams::Outdoors {
@@ -2394,6 +2403,7 @@ mod tests {
                 sun_dir: Vec3::new(0.0, 0.45, -0.89).normalize(),
                 flash: Vec3::ZERO,
                 clearness: 0.0,
+                twilight: crate::atmo_luts::TwilightColours::default(),
             },
             // Indoors
             IblParams::Indoors {

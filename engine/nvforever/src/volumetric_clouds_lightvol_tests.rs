@@ -403,6 +403,9 @@ fn lv_plain_trace(light_volume: bool, views: bool) -> String {
         if line.starts_with("import ") {
             continue;
         }
+        if line.trim() == "@if(!NVF_AERIAL_LUT)" {
+            continue;
+        }
         if line.trim() == "@if(NVF_AERIAL_LUT)" {
             if let Some(next_line) = lines.next() {
                 let mut depth = next_line.matches('{').count() as i32 - next_line.matches('}').count() as i32;

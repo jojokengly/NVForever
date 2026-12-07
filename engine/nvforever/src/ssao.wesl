@@ -821,6 +821,8 @@ fn gtao_visibility_and_bent(
         // the slices weighted by their visible arc (at least 0.02). Our own construction on
         // the paper's horizon angles, not its bent-normal formula [design].
         let h_mid = 0.5 * (h_neg + h_pos);
+        let tangent = sg.tangent;
+        let nt = dot(n, tangent);
         let n_perp = n - (nt * tangent + nv * v);
         let slice_bent = n_perp + np_len * (sin(h_mid) * tangent + cos(h_mid) * v);
         bent_acc += slice_bent * max(slice_vis, 0.02);

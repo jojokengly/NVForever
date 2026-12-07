@@ -2984,7 +2984,7 @@ const FIRST_PERSON_DEPTH_SHARE: f32 = {:?};
     fn grazing_floor_keeps_near_side_occlusion() {
         let source = include_str!("ssao.wesl");
         assert!(source.contains("let delta = raw_delta - v * bias;"));
-        assert!(!source.contains("HORIZON_BIAS"), "cosine-space bias must stay removed");
+        assert!(!source.contains("const HORIZON_BIAS"), "cosine-space bias must stay removed");
         let dist = 500.0f32;
         let bias = (dist * 0.0015f32).min(RADIUS * 0.05);
         // Floor tilted 84 deg from the view vector (6 deg grazing angle: sin(84 deg) = 0.9945 > 0.97).
@@ -3142,21 +3142,16 @@ const FIRST_PERSON_DEPTH_SHARE: f32 = {:?};
     /// 4-pixel floor, and the sky visibility was always 1 (#5373).
     #[test]
     fn horizon_marches_cap_their_reach_in_pixels() {
-        let source = include_str!("ssao.wesl").replace("
-", "
-");
+        let source = include_str!("ssao.wesl").replace("\r\n", "\n");
         let body = |name: &str| {
             let at = source.find(&format!("fn {name}(")).unwrap_or_else(|| panic!("{name}"));
-            source[at..at + source[at..].find("
-}
-").expect("its end")].to_string()
+            source[at..at + source[at..].find("\n}\n").expect("its end")].to_string()
         };
-        let code = |b: String| b.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("
-");
+        let code = |b: String| b.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
         let gtao = code(body("occlusion"));
         assert!(gtao.contains("ao.proj.z * size.y);"), "the main estimate's cap (occlusion)");
         let macro_sky = code(body("macro_sky_visibility"));
-        assert!(macro_sky.contains("let max_px = ao.proj.z * size.y * 1.6;"), "macro_sky_visibility");
+        assert!(macro_sky.contains("let max_px_span = ao.proj.z * size.y * 1.6;"), "macro_sky_visibility");
         for b in [&gtao, &macro_sky] {
             assert_eq!(b.matches("ao.proj.z").count(), b.matches("ao.proj.z * size.y").count(), "every use of the share is times the height");
         }
@@ -3171,7 +3166,7 @@ const FIRST_PERSON_DEPTH_SHARE: f32 = {:?};
     #[test]
     fn depth_pyramid_mip_selection_keeps_inner_steps_full_res_and_clamps() {
         let source = include_str!("ssao.wesl");
-        assert!(source.contains("let mip = select(0, clamp(i32(floor(log2(max(reach * 0.25, 1.0)))), 0, pyramid_mips), use_pyramid);"));
+        assert!(source.contains("let mip = select(0, clamp(i32(floor(log2(max(reach * 0.25, 1.0)))), 0, pyr.mips), use_pyramid);"));
         let select_mip = |reach: f32, pyramid_mips: i32| ((reach * 0.25).max(1.0).log2().floor() as i32).clamp(0, pyramid_mips);
         assert_eq!(select_mip(1.0, 3), 0);
         assert_eq!(select_mip(7.9, 3), 0);

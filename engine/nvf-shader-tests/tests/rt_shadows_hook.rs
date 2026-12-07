@@ -208,8 +208,8 @@ fn faithful_keeps_its_composed_text() {
     // value the base gives, so a moved base is pinned again in one run.
     let mut wrong = Vec::new();
     for (ao, shadows, baseline) in [
-        (false, false, 0xeefa_e414_333d_8c5fu64), (true, false, 0x0622_24ae_05d8_a7ce),
-        (false, true, 0x0d60_5242_7827_a6c8), (true, true, 0x7823_d898_9ee5_317d),
+        (false, false, 0x4514_2844_d778_1298u64), (true, false, 0x57cd_fb31_0724_0495),
+        (false, true, 0xc717_35a6_42da_8269), (true, true, 0x8748_d05a_db0d_b098),
     ] {
         let mut defs = vec!["NVF_RTGI_VOLUME"];
         if ao { defs.push("NVF_AMBIENT_OCCLUSION"); }

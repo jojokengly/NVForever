@@ -3008,12 +3008,6 @@ fn fullscreen_pass_with_groups_ext(
     }
 }
 
-/// A full-screen pass into up to three `targets` (each cleared to its colour), kept in a fixed
-/// array (no allocation per pass).
-fn fullscreen_pass(ctx: &mut RenderContext, label: &'static str, targets: &[(&TextureView, wgpu::Color)], draw: Option<(&RenderPipeline, &BindGroup)>) {
-    fullscreen_pass_ext(ctx, label, targets, draw, None, None);
-}
-
 /// What draws the trace: the light volume's variant with its group when it drew (it needs nothing of the
 /// legacy one, which a live change of the view may have left compiling), else the legacy one
 /// when ready.
@@ -3876,21 +3870,22 @@ mod tests {
             if line.starts_with("import ") {
                 continue;
             }
-            if line.trim() == "@if(NVF_AERIAL_LUT)" {
+            if line.trim() == "@if(NVF_AERIAL_LUT)" || line.trim() == "@if(!NVF_AERIAL_LUT)" {
+                let include_block = if line.trim() == "@if(NVF_AERIAL_LUT)" { aerial } else { !aerial };
                 // Skip or include the single annotated declaration/statement or brace block.
                 if let Some(next_line) = lines.next() {
                     if next_line.starts_with("import ") {
                         continue;
                     }
                     let mut depth = next_line.matches('{').count() as i32 - next_line.matches('}').count() as i32;
-                    if aerial {
+                    if include_block {
                         out.push_str(next_line);
                         out.push('\n');
                     }
                     while depth > 0 {
                         if let Some(body) = lines.next() {
                             depth += body.matches('{').count() as i32 - body.matches('}').count() as i32;
-                            if aerial {
+                            if include_block {
                                 out.push_str(body);
                                 out.push('\n');
                             }
@@ -3950,8 +3945,8 @@ mod tests {
                 naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
                     .validate(&module)
                     .unwrap_or_else(|e| panic!("{e:?}"));
-                assert_eq!(module.entry_points.len(), 2);
-                for name in ["medium_trace_refined", "medium_trace_tiles_refined"] {
+                assert_eq!(module.entry_points.len(), 3);
+                for name in ["medium_trace_refined", "medium_trace_tiles_refined", "medium_trace_mirror"] {
                     let entry = module.entry_points.iter().find(|e| e.name == name).expect("the entry points the pipelines name");
                     assert_eq!(entry.stage, naga::ShaderStage::Fragment);
                 }
