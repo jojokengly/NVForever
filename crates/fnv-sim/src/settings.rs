@@ -64,8 +64,11 @@ pub const BUILTIN_DEFAULTS: &[(&str, Setting)] = &[
 
 /// Look up a built-in engine-default GMST by Editor ID (ASCII case-insensitive).
 pub fn builtin_default(edid: &str) -> Option<&'static Setting> {
-    static STRING_DEFAULTS: std::sync::LazyLock<[(&'static str, Setting); 5]> =
+    static STRING_DEFAULTS: std::sync::LazyLock<[(&'static str, Setting); 6]> =
         std::sync::LazyLock::new(|| [
+            // Vanilla StartMenu Help button label omitted from FalloutNV.esm
+            // [documented: GECK wiki Game Settings].
+            ("sHelp", Setting::Str("Help".into())),
             // English Pip-Boy label used by MAPMO. The English masters omit its GMST
             // [observed: docs/spec-notes/pipboy.md].
             ("sLevelAbbrev", Setting::Str("Level".into())),
@@ -159,6 +162,9 @@ mod tests {
         assert_eq!(builtin_default("fCharacterDefaultTurningSpeed"), Some(&Setting::Float(90.0)));
         assert_eq!(builtin_default("iAntiCheatDuration"), Some(&Setting::Int(60)));
         assert_eq!(builtin_default("fSeenDataUpdateRadius"), Some(&Setting::Float(1024.0)));
+        assert_eq!(builtin_default("sHelp"), Some(&Setting::Str("Help".into())));
+        assert_eq!(builtin_default("shelp"), Some(&Setting::Str("Help".into())));
+        assert_eq!(builtin_default("SHELP"), Some(&Setting::Str("Help".into())));
         assert_eq!(builtin_default("sLevelAbbrev"), Some(&Setting::Str("Level".into())));
         assert_eq!(builtin_default("sSneakCaution"), Some(&Setting::Str("CAUTION".into())));
         assert_eq!(builtin_default("ssneakdanger"), Some(&Setting::Str("DANGER".into())));
@@ -175,5 +181,19 @@ mod tests {
         assert!(!forms.apply_setting_override("sSneakHidden", Setting::Float(1.0)));
         assert!(forms.apply_setting_override("sSneakHidden", Setting::Str("UNSEEN".into())));
         assert_eq!(forms.settings.get("ssneakhidden"), Some(&Setting::Str("UNSEEN".into())));
+    }
+
+    #[test]
+    fn shelp_builtin_default_yields_to_plugin_override() {
+        let mut forms = crate::FormStore::default();
+        let refs = crate::RefTable::default();
+        let world = crate::World::new(&forms, &refs, crate::SimConfig::default());
+        assert_eq!(world.setting_value("sHelp"), Some(&Setting::Str("Help".into())));
+        assert_eq!(world.setting_value("SHELP"), Some(&Setting::Str("Help".into())));
+
+        forms.settings.insert("shelp".into(), Setting::Str("Guide".into()));
+        let overridden = crate::World::new(&forms, &refs, crate::SimConfig::default());
+        assert_eq!(overridden.setting_value("sHelp"), Some(&Setting::Str("Guide".into())));
+        assert_eq!(overridden.setting_value("shelp"), Some(&Setting::Str("Guide".into())));
     }
 }
