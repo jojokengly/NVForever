@@ -3416,6 +3416,18 @@ fn local_scale(interior: bool) -> f32 {
 const OUTLINE_BUDGET: std::time::Duration = std::time::Duration::from_millis(6);
 const OUTLINE_BATCH: usize = 256;
 
+/// Per-frame raycast budget for Local Map outline generation.
+/// Leaves vanilla (`res_scale == 1`) at [`OUTLINE_BUDGET`] (6 ms), and scales up while cold
+/// (no previous outline on screen yet) when `HighResLocalMaps` (`iResScale > 1`) multiplies
+/// the sample count by `res_scale²` so the map does not sit blank black for dozens of frames.
+pub(crate) fn outline_budget(res_scale: u32, cold: bool) -> std::time::Duration {
+    if !cold || res_scale <= 1 {
+        return OUTLINE_BUDGET;
+    }
+    let mult = res_scale.saturating_mul(res_scale).clamp(1, 6);
+    OUTLINE_BUDGET * mult
+}
+
 fn outline_window(viewport: Rect, interior: Option<u32>) -> Vec2 {
     // [design] Cover the snapped centre's maximum offset with room for a pan while
     // the next grid is building. The image is still mapped in game coordinates.
@@ -3484,8 +3496,9 @@ fn advance_outline(st: &mut DataState, game: &mut Game, images: &mut Assets<Imag
         }
         st.outline_last = st.outline_last.take().filter(|o| same_place(&o.key, &frame.key));
     }
+    let cold = st.outline_last.is_none();
     let Some(o) = st.outline.as_mut().filter(|o| !o.done()) else { return };
-    cast_outline(o, &mut st.outline_land, game, OUTLINE_BUDGET);
+    cast_outline(o, &mut st.outline_land, game, outline_budget(res_scale, cold));
     if o.done() {
         o.image = Some(images.add(o.picture()));
         st.outline_last = None;
@@ -7611,5 +7624,14 @@ mod tests {
             assert_eq!(names, vec!["Scout Alpha", "Scout Bravo", "Close Scout"]);
             assert_eq!(shown.world.as_ref().unwrap().companion_font, LOCATION_FONT as u8);
         }
+    }
+
+    #[test]
+    fn outline_budget_preserves_vanilla_and_scales_cold_high_res() {
+        assert_eq!(outline_budget(1, true), OUTLINE_BUDGET);
+        assert_eq!(outline_budget(1, false), OUTLINE_BUDGET);
+        assert_eq!(outline_budget(2, false), OUTLINE_BUDGET);
+        assert_eq!(outline_budget(2, true), OUTLINE_BUDGET * 4);
+        assert_eq!(outline_budget(4, true), OUTLINE_BUDGET * 6);
     }
 }
