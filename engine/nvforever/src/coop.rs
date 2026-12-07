@@ -194,6 +194,7 @@ mod tables;
 mod casino_tables;
 mod traps;
 mod matches;
+pub(crate) mod voice;
 
 pub use connect::set_load_order;
 pub use leave::HoldLeave;
@@ -283,6 +284,8 @@ pub struct CoopPlugin(pub Config);
 pub(crate) struct Coop {
     /// None while no lobby is open or joined.
     link: Option<Link>,
+    /// Voice frames taken from other players, waiting for `voice::pump`.
+    voice_heard: Vec<nvf_coop::voice::VoiceFrame>,
     /// The loopback port and secret of the lobby this game opened for split screen's player 2
     /// ([`Coop::host_local`]).
     local: Option<(u16, u64)>,
@@ -373,6 +376,10 @@ pub(crate) struct Coop {
     pub(crate) extra_games: bool,
     /// What a guest heard the host choose for the extra games.
     pub(crate) host_extra: Option<bool>,
+    /// The host's lobby settings as a host sends them (every row by key,
+    /// `nvf_play::lobby_settings`), and what a guest heard the host's to be.
+    pub(crate) lobby_rows: Vec<(String, String)>,
+    pub(crate) host_lobby: Option<Vec<(String, String)>>,
     /// The downed player this one was last told it can revive.
     revive_offer: Option<u8>,
     /// Revived by this player (name), shown on the black until it lifts.
@@ -455,6 +462,7 @@ impl Coop {
     fn new(name: String) -> Coop {
         Coop {
             link: None,
+            voice_heard: Vec::new(),
             local: None,
             name,
             peers: BTreeMap::new(),
@@ -504,6 +512,8 @@ impl Coop {
             friendly_fire: std::env::var(FRIENDLY_FIRE_ENV).is_ok_and(|v| v == "1"),
             extra_games: false,
             host_extra: None,
+            lobby_rows: Vec::new(),
+            host_lobby: None,
             revive_offer: None,
             revived_by: None,
             strays: Vec::new(),
@@ -578,6 +588,8 @@ impl Plugin for CoopPlugin {
         app.insert_resource(coop)
             .init_resource::<HoldLeave>()
             .add_message::<PuppetShot>()
+            .add_message::<nvf_play::coop_voice::VoiceOut>()
+            .add_message::<nvf_play::coop_voice::VoiceIn>()
             .add_plugins(nvf_play::coop_progress::CoopProgressPlugin)
             .add_systems(
                 PostStartup,
@@ -598,7 +610,7 @@ impl Plugin for CoopPlugin {
                     lobby,
                     send,
                     take_events,
-                    (social::pump, matches::near, matches::mirror_extra).chain(),
+                    (social::pump, voice::pump, matches::near, matches::mirror_extra).chain(),
                     share_doors,
                     social_mates,
                     share_npcs,
@@ -606,7 +618,7 @@ impl Plugin for CoopPlugin {
                     replication::replicate,
                     follow_looks,
                     follow_npcs,
-                    (leash, rejoin::rejoin_host, syncing::syncing, games::sync_extra_games, checkpoint::guest_checkout, checkpoint::guest_casino).chain(),
+                    (leash, rejoin::rejoin_host, syncing::syncing, games::sync_extra_games, games::sync_lobby_settings, checkpoint::guest_checkout, checkpoint::guest_casino).chain(),
                     scene::share_scene,
                     downed,
                     revive::bodies,
@@ -2333,6 +2345,13 @@ fn take_events(
                     }
                 }
                 coop.doors_in.push((id, reference, open));
+            }
+            // A voice frame (`voice`): a guest's goes on to the others once the guard took it.
+            Event::Voice(f) => {
+                if is_host {
+                    voice::relay(coop, &f);
+                }
+                coop.voice_heard.push(f);
             }
             Event::Scene(v) => coop.scene.heard = Some((v, now)),
             Event::Clock(c) => {
