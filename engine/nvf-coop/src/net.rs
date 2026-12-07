@@ -119,6 +119,7 @@ pub const MAGIC: [u8; 4] = *b"NVCO";
 /// lobby settings, carried by [`crate::repl::Effect::Lobby`] (tag 11), not an effect of its own.
 /// 201: the voice lane, an unreliable kind 32 packet ([`crate::voice`]) beside the reliable
 /// stream; an older host drops it as an unknown kind.
+/// 202: Wave 2D-2 combined protocol (item data/deals, enemy health, saved guest place, body sips).
 pub const VERSION: u8 = 202;
 pub const MAX_GUESTS: usize = 5;
 pub const SEND_HZ: u32 = 20;
@@ -584,13 +585,13 @@ pub mod more_flag {
     /// In a menu, the pause menu or a conversation: the shared world stops only while every
     /// player has this set.
     pub const IN_MENU: u8 = 8;
-    /// The player has the Meltdown perk: the host gives off the Meltdown explosion for this
-    /// player's Energy Weapons kills (its stand-in actor holds no perks of its own).
-    pub const MELTDOWN: u8 = 0x10;
     /// Behind a loading screen (a fast travel, a door): the others' copies of this player
     /// are not in the place it was last seen in, so they are taken out of it at once, not
     /// left standing there until the load is over.
     pub const LOADING: u8 = 0x20;
+    /// The player has the Meltdown perk: the host gives off the Meltdown explosion for this
+    /// player's Energy Weapons kills (its stand-in actor holds no perks of its own).
+    pub const MELTDOWN: u8 = 0x10;
 }
 
 impl PlayerState {
@@ -3040,6 +3041,18 @@ mod tests {
     use super::*;
     use crate::seam::memory::{pair, Hub};
     use crate::seam::SharedSecret;
+
+    /// Every `more_flag` bit is its own single bit; two features sharing one would read as each other.
+    #[test]
+    fn more_flag_bits_are_pairwise_distinct() {
+        let bits = [more_flag::SWIMMING, more_flag::COMBAT, more_flag::NO_TRAVEL, more_flag::IN_MENU, more_flag::LOADING, more_flag::MELTDOWN];
+        let mut seen = 0u8;
+        for b in bits {
+            assert_eq!(b.count_ones(), 1, "{b:#x} is not a single bit");
+            assert_eq!(seen & b, 0, "{b:#x} is used twice");
+            seen |= b;
+        }
+    }
 
     /// The three copies of one door, unlock or revive are taken once; the other way, or
     /// the same again after the window, is new.
