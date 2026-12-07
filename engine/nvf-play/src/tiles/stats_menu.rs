@@ -814,6 +814,16 @@ fn write_rows(ui: &mut Ui, rows: &[MadeRow], data: &[Row]) {
         ui.write_changed(made.tile, "user1", number.map_or(Value::Num(made.empty_number), Value::Str));
         ui.write_changed(made.tile, "user0", flag(row.mark.is_some()));
         ui.write_changed(made.tile, "user2", Value::Str(row.mark.clone().unwrap_or_default()));
+        // PipBoyUITweaks injects `stats_list_template_extra` whose `_Modifier` defaults to 0
+        // (red) until `OpenStatsMenu.gek` runs; since StatsMenu opens on Tab 0 before Tab 1/2
+        // rows are instantiated, seed `_Modifier` from the row's signed mark when that tile
+        // exists (`write_changed` preserves any subsequent script override; no-op on vanilla).
+        if let Some(extra) = find_named(ui, made.tile, "stats_list_template_extra") {
+            if ui.tile(extra).get("_Modifier").is_some() {
+                let positive = row.mark.as_deref().is_some_and(|m| m.contains('+'));
+                ui.write_changed(extra, "_Modifier", flag(positive));
+            }
+        }
     }
 }
 
