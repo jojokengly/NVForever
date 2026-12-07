@@ -2794,3 +2794,32 @@ end";
     let h = run(miss_src);
     assert_eq!(h.0.get(&2).copied().unwrap_or(Value::Num(0.0)), Value::Num(0.0));
 }
+
+#[test]
+fn multiline_open_paren_before_begin_function_lambda() {
+    let src = "scn TestMultilineLambda
+begin function {}
+\tref rPromptUDF = (
+\t\tbegin function { int iButton }
+\t\t\tif (iButton == 0)
+\t\t\t\treturn
+\t\t\tendif
+\t\tend)
+end
+";
+    let c = fnv_script::compile::compile_mod_runtime(src, &table(), &World);
+    assert_eq!(c.errors().count(), 0, "unexpected compile errors: {:?}", c.diags);
+}
+
+#[test]
+fn get_is_used_item_equip_type_resolves_equip_type_enum() {
+    let src = "scn TestEquipType
+begin GameMode
+\tif player.GetIsUsedItemEquipType UnarmedWeapons != 1
+\t\treturn
+\tendif
+end
+";
+    let c = fnv_script::compile::compile_mod_runtime(src, &table(), &World);
+    assert_eq!(c.errors().count(), 0, "unexpected compile errors: {:?}", c.diags);
+}
