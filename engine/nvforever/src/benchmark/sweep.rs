@@ -792,18 +792,22 @@ fn upscaler_reach(world: &World, name: &str) -> Option<String> {
         Some(status) => status.session,
         // A support not decided yet counts as there: the plan does not claim what it cannot see.
         None => {
-            let fsr_ok = world.get_resource::<crate::fsr::FsrSupport>().is_none_or(|s| s.0);
-            crate::upscaler::session_now(
-                fsr_ok,
-                world.get_resource::<crate::upscaler::sgsr2::Support>().is_none_or(|s| s.0),
-                crate::fsr::metalfx_unavailable(fsr_ok, world.get_resource::<crate::fsr::MetalFxSupport>()),
-            )
+            let fsr = world.get_resource::<crate::fsr::FsrSupport>().is_none_or(|s| s.0);
+            // MetalFX only ever runs on macOS; there, a support not decided yet counts as there.
+            let metalfx = if crate::upscaler::metalfx_platform() {
+                let support = world.get_resource::<crate::fsr::MetalFxSupport>().map_or(crate::fsr::MetalFxSupport(true), |s| crate::fsr::MetalFxSupport(s.0));
+                crate::fsr::metalfx_unavailable(fsr, Some(&support))
+            } else {
+                Some(crate::upscaler::Unavailable::MetalFxUnsupported)
+            };
+            crate::upscaler::session_now(fsr, world.get_resource::<crate::upscaler::sgsr2::Support>().is_none_or(|s| s.0), metalfx)
         }
     };
     match crate::settings::upscaler_named(name)? {
         Upscaler::Off => None,
         Upscaler::Fsr => session.fsr.map(|why| why.words().to_owned()),
         Upscaler::Sgsr2 => session.sgsr2.map(|why| why.words().to_owned()),
+        // Where MetalFX can't run, FSR 3.1 draws on a Mac and nothing off one: either way not MetalFX.
         Upscaler::MetalFx => session.metalfx.map(|why| why.words().to_owned()),
         Upscaler::Dlss => match session.dlss {
             DlssState::Ready => None,

@@ -64,12 +64,13 @@ Russian install showed is in "Seen in a Russian install" below.
   terminal word list) is read in one code page per run, and a character is set with the
   glyph at its single-byte code (`fnv_util::text`, `fnv_font::code_of`). Typed
   text (console, character name, settings search) takes only characters with a
-  single-byte glyph code. With 936 those slots cover ASCII [design]. Archive
+  single-byte glyph code. With 936 those slots cover ASCII. UTF-8 uses the existing
+  Windows-1252 bitmap slots for the original fonts [design]. Archive
   and model names use the same code page as the plugins, so a path in a plugin still
   finds its file [hypothesis: that a localized install's file names use the plugins'
   code page; every vanilla English name is ASCII, the same in all supported code pages].
 - **How it is chosen.** `NVF_CODE_PAGE`, else `[Text] CodePage=` in NVForever's own
-  `NVForever.ini` (1252, 1251, 1250 or 936), else read from the plugins' text, else
+  `NVForever.ini` (1252, 1251, 1250, 936 or UTF-8), else read from the plugins' text, else
   Windows-1252 (the English install's, the release this engine targets) [hypothesis].
   No setting of the install names it: a Russian install's `Fallout_default.ini` says
   `sLanguage=ENGLISH` [observed: the owner's Russian install, 2026-11-08]. So the text
@@ -113,6 +114,21 @@ with authored Chinese and Russian samples]. Set `CodePage=936` if the sample is
 short, ambiguous, or mostly four-byte characters. Also set it for plugins with GBK
 or GB18030 master filenames containing non-ASCII characters. The loader reads master
 names from plugin headers before it can guess the code page [design].
+
+**UTF-8.** Microsoft assigns 65001 to UTF-8 [documented: [code-page
+identifiers](https://learn.microsoft.com/en-us/windows/win32/intl/code-page-identifiers)].
+[design] Select UTF-8 explicitly with `65001` or `utf-8`. The legacy sampler and
+setting precedence stay the same. In this mode, the game text reader decodes the
+valid UTF-8 portions of a string as Unicode and any invalid bytes as Windows-1252.
+This lets legacy text in the same load order display without a second setting.
+A legacy byte sequence that is also valid UTF-8 is ambiguous and reads as UTF-8.
+Strict decoding rejects malformed UTF-8. New text writes as UTF-8, record sizes
+and length prefixes count bytes, and unmodified raw plugin bytes stay intact.
+This is a decoding policy after explicit selection, not per-plugin encoding
+detection. Re-encoding a legacy field in this mode changes its bytes to UTF-8;
+it does not guarantee a byte-for-byte round trip for legacy text [design].
+UTF-8 selects no UI language automatically and does not enable a CJK font in
+this change. Font rendering is a separate concern [design].
 
 **Seen in a Russian install** [observed: the owner's Russian install, 2026-11-08, read
 with `fnvtool` and looked at as pictures; one install, not a Steam download]:
@@ -193,18 +209,23 @@ SimSun (`simsun.ttc`) among its [Windows fonts](https://learn.microsoft.com/en-u
 Apple lists PingFang and Hiragino in its [macOS font list](https://support.apple.com/en-us/127491).
 
 [design] NVForever enables CJK fallback and wrapping when the game's text uses
-code page 936, the current interface language is `zh`, or `[Interface] CjkFontPath`
+code page 936 or UTF-8, the current interface language is `ko` or `zh`, or `[Interface] CjkFontPath`
 in `NVForever.ini` names a font. Otherwise the interface uses its original fonts
-and wrapping.
+and wrapping. The Original menu font can use this fallback when the language name
+contains CJK characters. Sharp remains the fallback for names with letters outside
+both the raster code page and the active CJK fallback.
 
 `CjkFontPath` can name a TrueType or OpenType font or collection. A relative path
 is resolved next to the INI. When fallback is enabled without that setting,
-NVForever tries the Windows fonts above, Noto Sans CJK or WenQuanYi on Linux, and
+NVForever tries the Windows fonts above and Malgun Gothic, Noto Sans CJK or WenQuanYi on Linux, and
 PingFang or Hiragino on macOS. The first missing CJK character queues a read and
 parse on the engine's read pool. Layout and drawing use `?` while waiting and
 when no font provides the character. When the font is ready, visible text is measured
 and redrawn. The same cached glyph supplies the advance and image on the primary
 face's baseline, preserving line spacing.
+
+[design] The same outline fallback can supply U+2605 BLACK STAR and U+2606 WHITE
+STAR when the original font has no slot for these item-name symbols.
 
 ## 3. Setting text
 
@@ -220,8 +241,11 @@ face's baseline, preserving line spacing.
 - [design] With CJK fallback enabled (§2.3), NVForever also wraps at character
   boundaries in unspaced CJK text. It keeps opening punctuation with the following
   character and closing punctuation with the preceding character. Spaces and line breaks retain
-  their existing behavior.
-  [Unicode Standard Annex #14, §6.1](https://www.unicode.org/reports/tr14/) [documented]
+  their existing behavior. Conjoining Hangul jamo stay together when wrapping.
+  [Unicode Standard Annex #14, LB26](https://www.unicode.org/reports/tr14/#LB26) [documented]
+- [design] Adjacent Hangul and digits or brackets get a small extra gap in the shared
+  layout. It is included in measurement and wrapping and disappears at a line break.
+  An authored space already separates the pair.
 - How far apart the lines are, and where a text's first line stands under its top, is
   with the menu that was measured (`message-menu.md` §3). The interface files' text
   tiles: menu-xml.md §3.1.2, hud.md §14.10 (a line per font, #979).

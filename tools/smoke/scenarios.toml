@@ -14956,6 +14956,19 @@ order = [[
 ]]
 
 [[scenario]]
+name = "code-page-65001"
+source = "docs/spec-notes/fonts.md §2.1: explicit UTF-8 starts the engine with code page 65001"
+areas = ["main-menu", "settings"]
+paths = ["crates/fnv-util/src/lib.rs", "crates/fnv-esm/src/encode.rs", "engine/nvforever/src/setup.rs"]
+env = { NVFOREVER_HOME = "code-page-65001-home", NVF_CODE_PAGE = "65001" }
+args = ["--play", "--menu", "--no-voice"]
+run_seconds = 8
+order = [[
+  "setup: game text read as UTF-8 (65001)",
+  { re = 'main menu: open \(', label = "the main menu opens with UTF-8" },
+]]
+
+[[scenario]]
 name = "menus-look"
 source = "owner todo 5 items 8, 19, 51: the pause menu in the original's look (column, highlight box, settings categories, quit question, load page), the game's pointer, the wait menu in the HUD's colour and fonts; frames pause_main/quit/settings/load.png and wait_menu.png in the working folder"
 areas = ["main-menu", "save"]
@@ -32791,6 +32804,21 @@ forbid = ["interface: CjkFontPath cannot be read as a font:"]
 manual = "cjk-original.png and cjk-sharp.png: the settings rail reads 'Aa 字形检查，继续。' with visible CJK and Latin glyphs on the same baseline"
 
 [[scenario]]
+name = "korean-font-fallback"
+source = "[design] docs/spec-notes/fonts.md §§2.3 and 3: Hangul, jamo and adjacent digits/brackets use the shared CJK fallback in Original and Sharp modes."
+note = "After UTF-8 support is merged, set NVF_CJK_SMOKE_HOME to a disposable home whose [Interface] CjkFontPath points to a font covering Hangul and jamo (e.g. Noto Sans CJK KR). Keep screenshots outside the checkout. The language file is authored test text."
+areas = ["settings", "ui"]
+paths = ["crates/fnv-font/", "engine/nvf-play/src/cjk_font.rs", "engine/nvf-play/src/loading_look.rs", "engine/nvf-play/src/pause.rs", "tools/smoke/fixtures/korean-lang/"]
+requires = ["NVF_CJK_SMOKE_HOME"]
+env = { NVFOREVER_HOME = "{env:NVF_CJK_SMOKE_HOME}", NVF_CODE_PAGE = "65001", NVF_LANG_DIR = "{repo}/tools/smoke/fixtures/korean-lang", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "10:20", NVF_PLAY_TEST_SETTINGS = "10.5:menu-font=Sharp,11:menu-font=Original,12:language=한국어,15:menu-font=Sharp", NVF_PLAY_TEST_SHOTS = "14:korean-original.png,17:korean-sharp.png" }
+args = ["--cell", "GSDocMitchellHouse", "--play", "--no-voice", "--no-messages"]
+run_seconds = 20
+expect = [{ text = "interface: CJK fallback font ", count = 1, label = "the configured Korean font is reused across menu modes" }]
+order = [["setup: game text read as UTF-8 (65001)", "settings: menu-font Original", "language: ko", "settings: menu-font Sharp"]]
+forbid = ["interface: CjkFontPath cannot be read as a font:"]
+manual = "korean-original.png and korean-sharp.png: 'Aa 한글1 (퀘스트2) ㄱ가' is visible with digits and brackets separated from Hangul and no missing-glyph placeholders"
+
+[[scenario]]
 name = "language-choice"
 source = "#1443: the settings page's Language row lists the languages found in the lang folders (NVF_LANG_DIR here, a made-up one), takes one at once and draws the page again; a broken language file is skipped with a warning"
 areas = ["settings"]
@@ -43263,8 +43291,8 @@ expect = [
 
 [[scenario]]
 name = "weather-release-not-held"
-source = "issue #6097 (report R-3HWQEC9A): Lonesome Road's finale trigger (LonesomeRoad.esm SCPT 0x0100C479) runs ForceWeather NVDLC04WastelandClear without the override flag and later ReleaseWeatherOverride; the Mojave, whose NVDefaultClimate has volatility 0, kept that weather for good. A release now ends a script's weather held or not, and the climate's shows again (sky.rs release_script_weather)"
-note = "The same calls in Goodsprings with a vanilla weather (NVHooverDamWeather), so the check needs no add-on: forced at 6 s without the flag, still shown at 9 s (nothing rolls under volatility 0), released at 10 s, gone at 14 s"
+source = "issue #6097 (report R-3HWQEC9A): Lonesome Road's finale trigger (LonesomeRoad.esm SCPT 0x0100C479) runs ForceWeather NVDLC04WastelandClear without the override flag and later ReleaseWeatherOverride; the Mojave, whose NVDefaultClimate has volatility 0, kept that weather for good. In the original a release leaves a weather forced without the flag (it was still shown 2.3 game hours later) and a teleport into another region ends it [observed: captures o36b/o36f_weather_6097, world.md §6]; sky.rs release_script_weather does the same"
+note = "The same calls in Goodsprings with a vanilla weather (NVHooverDamWeather), so the check needs no add-on: forced at 6 s without the flag, still shown at 9 s (nothing rolls under volatility 0), released at 10 s, still shown at 14 s"
 areas = ["sky", "weather"]
 paths = ["engine/nvforever/src/sky.rs", "crates/fnv-game/src/weather.rs"]
 env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_CONSOLE = "6:ForceWeather NVHooverDamWeather;6.3:close;9:GetIsCurrentWeather NVHooverDamWeather;9.3:close;10:ReleaseWeatherOverride;10.3:close;14:GetIsCurrentWeather NVHooverDamWeather;14.3:close" }
@@ -43273,9 +43301,27 @@ run_seconds = 18
 order = [[
   { re = 'weather: NVHooverDamWeather by a script \(at once\)', label = "ForceWeather without the flag" },
   { re = 'console: GetIsCurrentWeather >> 1\.00', label = "still shown 3 s later: volatility 0 rolls nothing" },
-  { re = 'weather: a script releases its weather \(not held\)', label = "the release ends it all the same (#6097)" },
-  { re = 'console: GetIsCurrentWeather >> 0\.00', label = "the climate's weather is back" },
+  { re = 'weather: a script releases the weather, which is not held: it stays until the next roll', label = "the release leaves a weather not held (#6097)" },
+  { re = 'console: GetIsCurrentWeather >> 1\.00', label = "still shown after the release, as in the original" },
 ]]
+
+[[scenario]]
+name = "lockpick-scripted-door"
+source = "#6146: a locked door whose OnActivate ends in `Activate` opens the lockpicking menu as pressing E on an unscripted one does (docs/spec-notes/lockpicking.md §4); before, it only said it was locked"
+note = "AerotechOfficeInterior01: door 0x000F81B4 (IndDoorSmAnim01, Easy lock, level 25, no key) has SCPT 0x001777EC, `begin OnActivate player` / `Activate` [observed: fnvtool script decompile; the door of player report R-X2QYUFGT]. The player stands by it with 3 bobby pins and Lockpick 30 and activates it at 12 s"
+areas = ["lockpick"]
+paths = ["engine/nvf-play/src/script_events.rs", "engine/nvf-play/src/lockpick.rs"]
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_NEAR = "000F81B4", NVF_PLAY_TEST_GIVE = "0000000A:3", NVF_PLAY_TEST_ACTIVATE = "12", NVF_PLAY_TEST_LOCKPICK = "1:skill:30" }
+args = ["--cell", "AerotechOfficeInterior01", "--play", "--no-voice", "--no-messages"]
+run_seconds = 20
+order = [[
+  { re = 'its script.s OnActivate ran', label = "the door's script runs its OnActivate" },
+  { re = 'script: lock of 000F81B4: the lockpicking menu is asked for', label = "the script's Activate asks for the lockpicking menu" },
+  { re = 'lockpick: open 0x000F81B4 \S+: Easy lock', label = "the lockpicking menu opens on the door" },
+]]
+expect = [
+  { re = 'on screen: .*is locked \(Easy\)', count = 0, label = "not the bare locked line" },
+]
 
 [[scenario]]
 name = "companion-trade-rearms"

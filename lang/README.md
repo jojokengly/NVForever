@@ -6,7 +6,7 @@ hacking log. The original game's text is not copied (LEGAL.md). The game's own t
 already shows it in its language. Only NVForever's own words need a translation, and
 this folder holds them, one file per language (#1443). Shipped (#1948): `de.toml`
 (Deutsch), `es.toml` (Español), `fr.toml` (Français), `it.toml` (Italiano), `ru.toml`
-(Русский) and `zh.toml` (简体中文).
+(Русский), `zh.toml` (简体中文) and `ko.toml` (한국어).
 
 ## A language file
 
@@ -39,6 +39,13 @@ name = "Deutsch"
   of a row listed for others (its `{rows}` the rows it stands for).
 
 ## Where NVForever looks
+
+Korean (`ko`) uses the CJK outline fallback for Hangul. Install a font with Korean
+coverage (such as Noto Sans CJK KR), or set `[Interface] CjkFontPath` to a local
+TrueType/OpenType font. No font is included here. This interface translation is
+independent of plugin text: UTF-8 plugins require `[Text] CodePage=65001`.
+Adding the file does not change the default language or the plugin code page.
+Choose Korean on the Language row or keep an existing `language=ko` setting.
 
 1. This `lang` folder beside `nvforever.exe` (the translations that come with NVForever).
 2. `lang` in NVForever's home (`Documents\My Games\NVForever\lang`), for your own.
