@@ -4943,5 +4943,117 @@ mod tests {
         assert_eq!(tops, vec![162.0, 198.0, 234.0], "entries must stack cleanly inside WindowEntry, not cycle-diverge");
     }
 
+    #[test]
+    fn vui_vertical_fade_lines_emit_solid_and_fade_pieces_with_default_and_overridden_alpha() {
+        let xml = r#"<menu name="StatsMenu">
+            <rect name="SM_MainRect">
+                <x>10</x><y>20</y><width>800</width><height>600</height><locus>1</locus>
+                <image name="stats_headline_v1">
+                    <locus>1</locus><x>0</x><y>0</y><width>2</width><height>60</height>
+                    <image name="line">
+                        <filename>Interface\Shared\Line\solid.dds</filename>
+                        <alpha><copy src="parent" trait="alpha"/></alpha>
+                        <width><copy src="parent" trait="width"/></width>
+                        <height><copy src="parent" trait="height"/><div>2</div></height>
+                    </image>
+                    <image name="fade">
+                        <filename>Interface\Shared\Line\fade_to_bottom.dds</filename>
+                        <alpha><copy src="parent" trait="alpha"/></alpha>
+                        <y><copy src="sibling(line)" trait="height"/></y>
+                        <width><copy src="parent" trait="width"/></width>
+                        <height><copy src="parent" trait="height"/><div>2</div></height>
+                    </image>
+                </image>
+                <image name="stats_tailline_vleft">
+                    <locus>1</locus><x>0</x><y>550</y><width>2</width><height>50</height>
+                    <image name="fade">
+                        <filename>Interface\Shared\Line\fade_to_top.dds</filename>
+                        <alpha><copy src="parent" trait="alpha"/></alpha>
+                        <width><copy src="parent" trait="width"/></width>
+                        <height><copy src="parent" trait="height"/><div>2</div></height>
+                    </image>
+                    <image name="line">
+                        <filename>Interface\Shared\Line\solid.dds</filename>
+                        <alpha><copy src="parent" trait="alpha"/></alpha>
+                        <y><copy src="sibling(fade)" trait="height"/></y>
+                        <width><copy src="parent" trait="width"/></width>
+                        <height><copy src="parent" trait="height"/><div>2</div></height>
+                    </image>
+                </image>
+                <image name="stats_tailline_vright">
+                    <locus>1</locus><x>798</x><y>550</y><width>2</width><height>50</height>
+                    <image name="fade">
+                        <filename>Interface\Shared\Line\fade_to_top.dds</filename>
+                        <alpha><copy src="parent" trait="alpha"/></alpha>
+                        <width><copy src="parent" trait="width"/></width>
+                        <height><copy src="parent" trait="height"/><div>2</div></height>
+                    </image>
+                    <image name="line">
+                        <filename>Interface\Shared\Line\solid.dds</filename>
+                        <alpha><copy src="parent" trait="alpha"/></alpha>
+                        <y><copy src="sibling(fade)" trait="height"/></y>
+                        <width><copy src="parent" trait="width"/></width>
+                        <height><copy src="parent" trait="height"/><div>2</div></height>
+                    </image>
+                </image>
+            </rect>
+        </menu>"#;
+        let src = MemSource::default().with("stats_menu.xml", xml);
+        let mut ui = Ui::new();
+        let menu = ui.load_menu(&src, "stats_menu.xml").unwrap();
+        ui.update();
+        let measure = |_: f64, _: &str, _: Option<f64>| (0.0, 0.0);
+
+        let drawn = pieces(&ui, menu, &measure, Select::Whole { kept: &[], strip: None }, false).0;
+        let by_path = |path: &str| {
+            let tid = ui.find_tile(path).unwrap();
+            drawn.iter().find(|p| p.tile == tid).cloned()
+        };
+        let top_line = by_path("StatsMenu/SM_MainRect/stats_headline_v1/line").expect("descending solid");
+        let top_fade = by_path("StatsMenu/SM_MainRect/stats_headline_v1/fade").expect("descending fade");
+        assert!((top_line.colour[3] - 1.0).abs() < 1e-6);
+        assert!((top_fade.colour[3] - 1.0).abs() < 1e-6);
+        assert_eq!((top_line.rect.left, top_line.rect.top, top_line.rect.width, top_line.rect.height), (10.0, 20.0, 2.0, 30.0));
+        assert_eq!((top_fade.rect.left, top_fade.rect.top, top_fade.rect.width, top_fade.rect.height), (10.0, 50.0, 2.0, 30.0));
+        assert!(matches!(&top_line.look, Look::Picture { name, .. } if name.ends_with("solid.dds")));
+        assert!(matches!(&top_fade.look, Look::Picture { name, .. } if name.ends_with("fade_to_bottom.dds")));
+
+        let tail_left_fade = by_path("StatsMenu/SM_MainRect/stats_tailline_vleft/fade").expect("rising left fade");
+        let tail_left_line = by_path("StatsMenu/SM_MainRect/stats_tailline_vleft/line").expect("rising left solid");
+        let tail_right_fade = by_path("StatsMenu/SM_MainRect/stats_tailline_vright/fade").expect("rising right fade");
+        let tail_right_line = by_path("StatsMenu/SM_MainRect/stats_tailline_vright/line").expect("rising right solid");
+        for p in [&tail_left_fade, &tail_left_line, &tail_right_fade, &tail_right_line] {
+            assert!((p.colour[3] - 1.0).abs() < 1e-6);
+        }
+        assert_eq!((tail_left_fade.rect.left, tail_left_fade.rect.top, tail_left_fade.rect.width, tail_left_fade.rect.height), (10.0, 570.0, 2.0, 25.0));
+        assert_eq!((tail_left_line.rect.left, tail_left_line.rect.top, tail_left_line.rect.width, tail_left_line.rect.height), (10.0, 595.0, 2.0, 25.0));
+        assert_eq!((tail_right_fade.rect.left, tail_right_fade.rect.top, tail_right_fade.rect.width, tail_right_fade.rect.height), (808.0, 570.0, 2.0, 25.0));
+        assert_eq!((tail_right_line.rect.left, tail_right_line.rect.top, tail_right_line.rect.width, tail_right_line.rect.height), (808.0, 595.0, 2.0, 25.0));
+        assert!(matches!(&tail_left_fade.look, Look::Picture { name, .. } if name.ends_with("fade_to_top.dds")));
+
+        // Explicit parent alpha=128 propagates 128 to both children (semitransparent piece);
+        // explicit alpha=0 suppresses both.
+        let top = ui.find_tile("StatsMenu/SM_MainRect/stats_headline_v1").unwrap();
+        ui.set_trait(top, "alpha", Value::Num(128.0));
+        ui.update();
+        let half = pieces(&ui, menu, &measure, Select::Whole { kept: &[], strip: None }, false).0;
+        let expected_half = ((128.0 / 255.0) * (128.0 / 255.0)) as f32;
+        for child in ["line", "fade"] {
+            let path = format!("StatsMenu/SM_MainRect/stats_headline_v1/{child}");
+            assert_eq!(ui.get_float(&format!("{path}/alpha")), Some(128.0));
+            let tid = ui.find_tile(&path).unwrap();
+            let p = half.iter().find(|p| p.tile == tid).expect("semitransparent child");
+            assert!((p.colour[3] - expected_half).abs() < 1e-5, "got {}", p.colour[3]);
+        }
+
+        ui.set_trait(top, "alpha", Value::Num(0.0));
+        ui.update();
+        let hidden = pieces(&ui, menu, &measure, Select::Whole { kept: &[], strip: None }, false).0;
+        for child in ["line", "fade"] {
+            let tid = ui.find_tile(&format!("StatsMenu/SM_MainRect/stats_headline_v1/{child}")).unwrap();
+            assert!(hidden.iter().all(|p| p.tile != tid), "alpha=0 must suppress {child}");
+        }
+    }
+
 }
 

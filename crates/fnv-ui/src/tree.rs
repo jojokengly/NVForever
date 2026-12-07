@@ -3438,12 +3438,24 @@ impl Ui {
                 *deps = (*deps).max(tile.children_changed);
                 Value::Num(tile.children.len() as f64)
             }
-            // A trait not there reads 0 [hypothesis].
+            // A trait not there reads 0 [hypothesis], except omitted built-in
+            // visibility/opacity/brightness traits on real UI tiles, which default
+            // to their live painter values (alpha=255, brightness=255, visible=1)
+            // so `<copy src="parent" trait="alpha" />` and VUI+ fade-line / outline
+            // prefabs inherit full visibility without clobbering systemcolor RGB [design].
             None => {
                 let tile = self.tile(t);
                 Self::record_dep(&mut struct_deps, StructDep::MissingTrait { tile: t, seen_traits: tile.trait_list_rev });
                 if *src == Src::Strings && name.starts_with('&') && expr::PLAYER_TEXT_CODES.contains(&name) {
                     Value::Str(name.into())
+                } else if ![self.screen, self.strings, self.globals].contains(&Some(t)) {
+                    if name.eq_ignore_ascii_case("alpha") || name.eq_ignore_ascii_case("brightness") {
+                        Value::Num(255.0)
+                    } else if name.eq_ignore_ascii_case("visible") {
+                        Value::Num(1.0)
+                    } else {
+                        Value::default()
+                    }
                 } else {
                     Value::default()
                 }

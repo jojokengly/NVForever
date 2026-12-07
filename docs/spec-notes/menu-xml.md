@@ -824,7 +824,14 @@ marked]:
 | `strings()` | 10 | interface strings (`_weapons`, `_apparel`, `_button`, …); which ones, and from where, is not known |
 | a bare name | ~1100 | the first tile of that name in the same menu, else the menu of that name (`StatsMenu`, `MM_Tabline`) |
 
-A trait that is not there reads 0 [hypothesis].
+A trait that is not there reads 0 [hypothesis], except omitted built-in `alpha` (255),
+`brightness` (255), and `visible` (1) on real UI tiles (excluding `screen`, `strings`,
+and `globals`), which read their live painter defaults so child expressions such as
+`<copy src="parent" trait="alpha" />` and `<copy src="sibling" trait="visible" />`
+(e.g., Vanilla UI Plus `vertical_fade_line.xml`, `outline.xml`, and `MapMarker` shadow
+prefabs) inherit full opacity/visibility while preserving `StructDep::MissingTrait`
+invalidation and keeping `red`/`green`/`blue` at 0 for `<systemcolor>` inheritance
+[design].
 
 [design] Named expression sources keep their existing precedence: the first
 descendant in file order, then a menu of that name, then a bare built-in source

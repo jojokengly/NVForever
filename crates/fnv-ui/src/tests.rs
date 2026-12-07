@@ -2564,3 +2564,67 @@ fn same_name_sibling_resolves_preceding_row_without_cycle_drift() {
     assert_eq!(totals, vec![36.0, 72.0, 108.0, 144.0]);
     assert_eq!(ui.get_float("StartMenu/ListBox/Entry:0/_total_height"), Some(144.0));
 }
+
+#[test]
+fn omitted_builtin_alpha_brightness_and_visible_read_live_defaults_and_track_writes() {
+    let src = MemSource::default().with(
+        "m.xml",
+        r#"<menu name="StatsMenu">
+          <image name="stats_headline_v1">
+            <x>0</x><y>0</y><width>2</width><height>60</height>
+            <image name="line">
+              <alpha><copy src="parent" trait="alpha"/></alpha>
+              <brightness><copy src="parent" trait="brightness"/></brightness>
+              <visible><copy src="parent" trait="visible"/></visible>
+            </image>
+            <image name="fade">
+              <alpha><copy src="parent" trait="ALPHA"/></alpha>
+              <brightness><copy src="parent" trait="BRIGHTNESS"/></brightness>
+              <visible><copy src="parent" trait="VISIBLE"/></visible>
+            </image>
+          </image>
+          <rect name="probe">
+            <user0><copy src="sibling(stats_headline_v1)" trait="red"/></user0>
+            <user1><copy src="sibling(stats_headline_v1)" trait="_missing"/></user1>
+            <user2><copy src="sibling(nonexistent)" trait="alpha"/></user2>
+            <user3><copy src="screen" trait="alpha"/></user3>
+            <user4><copy src="strings" trait="alpha"/></user4>
+            <user5><copy src="globals" trait="alpha"/></user5>
+            <user6><copy src="globals" trait="visible"/></user6>
+            <user7><copy src="globals" trait="brightness"/></user7>
+          </rect>
+        </menu>"#,
+    );
+    let mut ui = Ui::new();
+    ui.load_menu(&src, "m.xml").unwrap();
+    ui.update();
+
+    // Omitted built-in traits on real UI tiles read their live painter defaults (case-insensitive).
+    for child in ["line", "fade"] {
+        assert_eq!(ui.get_float(&format!("StatsMenu/stats_headline_v1/{child}/alpha")), Some(255.0));
+        assert_eq!(ui.get_float(&format!("StatsMenu/stats_headline_v1/{child}/brightness")), Some(255.0));
+        assert_eq!(ui.get_float(&format!("StatsMenu/stats_headline_v1/{child}/visible")), Some(1.0));
+    }
+
+    // Mutating parent traits after initial evaluation must invalidate StructDep::MissingTrait.
+    let parent = ui.find_tile("StatsMenu/stats_headline_v1").unwrap();
+    ui.set_trait(parent, "alpha", Value::Num(128.0));
+    ui.set_trait(parent, "brightness", Value::Num(64.0));
+    ui.set_trait(parent, "visible", Value::Num(0.0));
+    ui.update();
+    for child in ["line", "fade"] {
+        assert_eq!(ui.get_float(&format!("StatsMenu/stats_headline_v1/{child}/alpha")), Some(128.0));
+        assert_eq!(ui.get_float(&format!("StatsMenu/stats_headline_v1/{child}/brightness")), Some(64.0));
+        assert_eq!(ui.get_float(&format!("StatsMenu/stats_headline_v1/{child}/visible")), Some(0.0));
+    }
+    ui.set_trait(parent, "alpha", Value::Num(0.0));
+    ui.update();
+    for child in ["line", "fade"] {
+        assert_eq!(ui.get_float(&format!("StatsMenu/stats_headline_v1/{child}/alpha")), Some(0.0));
+    }
+
+    // RGB, custom missing traits, unresolved sources, and special root tiles remain 0.0.
+    for u in 0..=7 {
+        assert_eq!(ui.get_float(&format!("StatsMenu/probe/user{u}")), Some(0.0), "probe/user{u}");
+    }
+}
