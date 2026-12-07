@@ -21,6 +21,7 @@ pub(crate) struct ScriptInputSet;
 impl Plugin for ScriptInputPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<ScriptBlocked>()
+            .init_resource::<ScriptMousePress>()
             .add_message::<MouseWheel>()
             .configure_sets(PreUpdate, ScriptInputSet.after(bevy::input::InputSystems))
             // [design, #2200] Scripts see consumed switching presses as absent too.
@@ -41,6 +42,15 @@ impl Plugin for ScriptInputPlugin {
 pub struct ScriptBlocked {
     pub keys: Vec<KeyCode>,
     pub mouse: Vec<MouseButton>,
+}
+
+/// Synthetic mouse button presses injected by scripts (`HoldKey`/`TapKey` 256..263)
+/// during the current frame's `PreUpdate::script_input`, so tile menus can distinguish a
+/// script-synthesized press from a manual physical click even after `ReleaseKey` runs in
+/// `PlaySet::Scripts` [design].
+#[derive(Resource, Default, Debug, Clone, Copy)]
+pub struct ScriptMousePress {
+    pub left: bool,
 }
 
 /// The actual non-key movement view used by IsControlPressed, without inventing
@@ -163,6 +173,7 @@ fn script_input(
     mut wheel: MessageReader<MouseWheel>,
     primary: Query<Entity, With<PrimaryWindow>>,
     mut blocked: ResMut<ScriptBlocked>,
+    mut script_mouse: Option<ResMut<ScriptMousePress>>,
     switching: Option<Res<crate::pad::SwitchingInput>>,
     pads: crate::pad::ActionPads,
     (sticks, resolver): (Option<Res<crate::pad::StickButtons>>, Option<Res<crate::pad::resolver::PadResolver>>),
@@ -170,6 +181,9 @@ fn script_input(
     mut script_held: Local<Vec<u16>>,
     console: Option<Res<crate::console::Console>>,
 ) {
+    if let Some(m) = script_mouse.as_deref_mut() {
+        m.left = false;
+    }
     // Last frame's taps end.
     for c in tapped.drain(..) {
         release(c, &mut keys, &mut mouse);
@@ -237,7 +251,15 @@ fn script_input(
     blocked.mouse = codes.iter().filter_map(|&c| mouse_of(c)).collect();
     for c in std::mem::take(&mut input.taps).into_iter().chain(input.script_held.iter().copied()) {
         match c.checked_sub(MOUSE_BASE) {
-            Some(_) => mouse_of(c).into_iter().for_each(|b| mouse.press(b)),
+            Some(_) => mouse_of(c).into_iter().for_each(|b| {
+                let was_pressed = mouse.pressed(b);
+                mouse.press(b);
+                if b == MouseButton::Left && !was_pressed {
+                    if let Some(m) = script_mouse.as_deref_mut() {
+                        m.left = true;
+                    }
+                }
+            }),
             None => dik_key(c as u8).into_iter().for_each(|k| keys.press(k)),
         }
         if !input.script_held.contains(&c) {

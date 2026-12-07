@@ -194,6 +194,7 @@ pub fn to_menu_units(at: Vec2, window: Vec2, anchor: Vec2) -> (f64, f64) {
 pub(crate) struct Devices<'w, 's> {
     pub(super) keys: crate::pad::ActionButtons<'w, KeyCode>,
     pub(super) mouse: crate::pad::ActionButtons<'w, MouseButton>,
+    pub(super) script_mouse: Option<Res<'w, crate::script_input::ScriptMousePress>>,
     pads: crate::pad::ActionPads<'w, 's>,
     windows: Query<'w, 's, &'static Window, With<PrimaryWindow>>,
     /// The window's pointer asleep under the controller is on nothing (#2310).

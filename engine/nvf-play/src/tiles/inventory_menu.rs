@@ -1618,6 +1618,26 @@ pub(crate) fn feed(mut script: ResMut<ScriptState>, switch: Res<TileMenus>, from
             }
         }
     }
+    // A script's synthetic LMB (`HoldKey 256` / `TapKey 256`, e.g. The Weapon Mod Menu's
+    // equip-probe after pressing X on a keyboard-selected weapon row) hits no tile when the
+    // pointer is absent or parked off the list; activate the currently selected list row
+    // while `IM_MainRect` is visible, leaving manual clicks on empty space unchanged [design].
+    if !row_acted
+        && report.clicks.is_empty()
+        && devices.script_mouse.as_deref().is_some_and(|s| s.left)
+        && devices.mouse.just_pressed(MouseButton::Left)
+        && !mobile.press()
+        && !aid_press
+        && out.hold.slot.is_none()
+        && ui.get_float(glow!("IM_MainRect/visible")).unwrap_or(1.0) != 0.0
+    {
+        let index = m.selected[Side::Player as usize];
+        if index < m.list(Side::Player).rows.len() {
+            row_acted = true;
+            info!("tiles: {INVENTORY_MENU} synthetic script LMB activates selected row {index}");
+            send_on_row(&mut out, &tiles.view, index, true, &[Command::Select(Side::Player, index)]);
+        }
+    }
     // A drag: the scroll under the pointer while the press holds.
     if let (false, Some(drag), Some((_, y))) = (pressed_marker, tiles.view.drag, at) {
         if let Some(v) = list::value_under(ui, drag, y) {
@@ -3218,5 +3238,95 @@ mod tests {
         assert_eq!(check(Some(Folder::Cards), 3), (0.0, 1.0, 1.0));
         // Tab root: Repair shown, Cancel/_KeyringOpen hidden.
         assert_eq!(check(None, 0), (1.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn synthetic_script_lmb_activates_selected_row_without_affecting_manual_clicks() {
+        let make_row = |id: u32, name: &str| crate::menu::model::Row {
+            item: FormId(id),
+            at: None,
+            name: name.into(),
+            count: 1,
+            weight: None,
+            value: None,
+            kind: None,
+            equipped: false,
+            quest: false,
+            condition: None,
+            icon: None,
+            price: None,
+            bartered: false,
+            loaded: false,
+            dim: false,
+            mods: 0,
+            mods_value: 0,
+            folder: None,
+            reference: None,
+            live: false,
+            ysi: None,
+        };
+        let run_lmb = |script_left: bool, main_rect_visible: bool| -> Vec<Command> {
+            let mut state = ScriptState::over_no_plugins();
+            let game = &mut state.rt.as_mut().unwrap().game;
+            game.ui_files = Some(Box::new(MemSource::default()));
+            game.ui_tree = tree_changed(|xml| {
+                xml.replace(
+                    r#"<rect name="IM_MainRect">"#,
+                    r#"<rect name="IM_MainRect"><visible>1</visible>"#,
+                )
+            });
+            let mut model = MenuModel::empty_inventory();
+            model.lists[Side::Player as usize].rows = vec![
+                make_row(1, "9mm Pistol"),
+                make_row(2, "10mm Pistol"),
+            ];
+            model.selected[Side::Player as usize] = 1;
+            let mut t = InventoryTiles::default();
+            let s = Shown::of(&model, None, 0, false, Default::default(), RepairButton::default(), (Hints::default(), String::new()), None);
+            let menu = run(&mut game.ui_tree, Some(s), &mut t).unwrap();
+            t.ready = Some(menu);
+            t.shown = Some(menu);
+            assert!(game.ui_tree.set_float(glow!("IM_MainRect/visible"), if main_rect_visible { 1.0 } else { 0.0 }));
+            game.open_menu(fnv_game::game::menus::INVENTORY);
+
+            let mut pip = PipBoy::default();
+            pip.page = Page::Items;
+            pip.phase = crate::pipboy::Phase::Up;
+            let mut mouse = ButtonInput::<MouseButton>::default();
+            mouse.press(MouseButton::Left);
+
+            let mut app = App::new();
+            app.insert_resource(state)
+                .insert_resource(TileMenus { inventory: true, ..Default::default() })
+                .insert_resource(pip)
+                .insert_resource(PipBoyScreen { image: Handle::default(), camera: Entity::PLACEHOLDER, on_model: true, pointer: None, scale: 1.0 })
+                .insert_resource(PipBoyAid::default())
+                .insert_resource(ActiveMenu(Some(model)))
+                .insert_resource(t)
+                .insert_resource(crate::script_input::ScriptMousePress { left: script_left })
+                .init_resource::<HotkeyHold>()
+                .init_resource::<Hotkeys>()
+                .init_resource::<crate::pipboy::KeysTaken>()
+                .insert_resource(mouse)
+                .init_resource::<ButtonInput<KeyCode>>()
+                .add_message::<PipBoyInput>()
+                .add_message::<TabHovered>()
+                .add_message::<MenuInput>()
+                .add_message::<RepairInput>()
+                .add_message::<ModInput>()
+                .add_systems(Update, feed);
+
+            app.update();
+            let mut reader = app.world_mut().resource_mut::<Messages<MenuInput>>().get_cursor();
+            let messages = app.world().resource::<Messages<MenuInput>>();
+            reader.read(messages).map(|m| m.0).filter(|c| !matches!(c, Command::Expect(_))).collect()
+        };
+
+        // Synthetic script LMB with pointer absent activates the keyboard-selected weapon row (index 1).
+        assert_eq!(run_lmb(true, true), vec![Command::Select(Side::Player, 1)]);
+        // Manual physical LMB on empty space must NOT activate any row.
+        assert_eq!(run_lmb(false, true), Vec::<Command>::new());
+        // Synthetic script LMB while IM_MainRect is hidden (e.g. WMM overlay open) must NOT activate list row.
+        assert_eq!(run_lmb(true, false), Vec::<Command>::new());
     }
 }
