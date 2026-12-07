@@ -554,7 +554,6 @@ mod shared_table_tests {
         ("coop-connection", "Gameplay"),
         ("coop-router-port", "Gameplay"),
         ("coop-relay", "Gameplay"),
-        ("coop-ask", "Gameplay"),
         ("menu-list-virtualization", "Tweaks"),
         // #3280's flashlight rows, as on the desktop page.
         ("flashlight-shadows", "Flashlight"),

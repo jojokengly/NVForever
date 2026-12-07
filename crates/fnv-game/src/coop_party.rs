@@ -382,7 +382,7 @@ impl Game<'_> {
         let host_inv = self.world.get(FormId::PLAYER_REF).ok().and_then(|s| s.inventory.replace(inv));
         // The guest's character reads for the player's where the host knows it.
         let traits = self.party.traits.get(&guest).cloned();
-        let host_perks = traits.as_ref().map(|t| std::mem::replace(&mut self.player.perks, t.perks.clone()));
+        let host_perks = traits.as_ref().map(|t| std::mem::replace(&mut self.player.perks, t.perks.clone().into()));
         let host_reps = traits.as_ref().map(|t| (std::mem::replace(&mut self.player.reputation, t.reps.clone()), std::mem::take(&mut self.player.reputation_hidden)));
         self.party.stats = traits.map(|t| t.stats);
         self.party.acting = Some(guest);
