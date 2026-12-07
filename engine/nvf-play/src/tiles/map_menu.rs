@@ -877,33 +877,42 @@ fn map_companion_pieces(ui: &Ui, s: &WorldShown) -> Vec<Piece> {
             let cx = f64::from(window.min.x + at.x);
             let min_top = cut.top + 4.0;
             let max_top = (cut.top + cut.height - ROW_STEP).max(min_top);
-            let base_top = f64::from(window.min.y + at.y - data::COMPANION_NAME_RISE).clamp(min_top, max_top);
+            let raw_top = f64::from(window.min.y + at.y - data::COMPANION_NAME_RISE);
             let half_w = (name.chars().count().max(1) as f64) * 7.0 + 6.0;
-            let collides = |y: f64| {
-                placed.iter().any(|&(px, phw, py)| (cx - px).abs() < half_w + phw && (y - py).abs() < ROW_STEP)
-            };
-            // Stack colliding nearby/coincident companion labels vertically (upward first, then
-            // downward if near the top clip edge) so every teammate stays legible [design].
-            let mut top = base_top;
-            if collides(top) {
-                let mut found = None;
-                for k in 1..=s.companions.len() {
-                    let up = base_top - (k as f64) * ROW_STEP;
-                    if up >= min_top && !collides(up) {
-                        found = Some(up);
-                        break;
+            // Only stack companion labels whose natural position intersects the visible map
+            // clip window; leave off-screen companions at their true projected coordinates so
+            // panning never pins off-screen names onto the viewport edges [design].
+            let visible_in_window = cx + half_w > cut.left
+                && cx - half_w < cut.left + cut.width
+                && raw_top + ROW_STEP > cut.top
+                && raw_top < cut.top + cut.height;
+            let mut top = raw_top;
+            if visible_in_window {
+                let collides = |y: f64| {
+                    placed.iter().any(|&(px, phw, py)| (cx - px).abs() < half_w + phw && (y - py).abs() < ROW_STEP)
+                };
+                // Stack colliding nearby/coincident companion labels vertically (upward first, then
+                // downward if near the top clip edge) so every visible teammate stays legible [design].
+                if collides(top) {
+                    let mut found = None;
+                    for k in 1..=s.companions.len() {
+                        let up = raw_top - (k as f64) * ROW_STEP;
+                        if up >= min_top && !collides(up) {
+                            found = Some(up);
+                            break;
+                        }
+                        let down_y = raw_top + (k as f64) * ROW_STEP;
+                        if down_y <= max_top && !collides(down_y) {
+                            found = Some(down_y);
+                            break;
+                        }
                     }
-                    let down_y = base_top + (k as f64) * ROW_STEP;
-                    if down_y <= max_top && !collides(down_y) {
-                        found = Some(down_y);
-                        break;
+                    if let Some(y) = found {
+                        top = y;
                     }
                 }
-                if let Some(y) = found {
-                    top = y;
-                }
+                placed.push((cx, half_w, top));
             }
-            placed.push((cx, half_w, top));
             let colour = if *down { [1.0, 0.25, 0.2, 1.0] } else { [r, g, bl, 1.0] };
             Piece {
                 tile: clip,
@@ -4393,6 +4402,36 @@ mod tests {
             let c = p.clip.expect("clipped to world window");
             assert!(p.rect.top >= c.top && p.rect.top < c.top + c.height, "stacked label stays inside map clip");
         }
+
+        // Zoomed & panned World Map: companions above the top edge or below the bottom edge
+        // must keep their natural off-screen projected Y so the clip window culls them rather
+        // than pinning their labels onto the viewport border.
+        let mut panned = world(3.0, [0.5, 0.5], vec![marker(10, [0.5, 0.5], false)]);
+        {
+            let w = panned.world.as_mut().unwrap();
+            w.companions = vec![
+                (0x201, [0.5, 0.05], "NorthScout".into(), false),
+                (0x202, [0.5, 0.95], "SouthScout".into(), false),
+                (0x203, [0.5, 0.5], "Dogmeat".into(), false),
+                (0x204, [0.5, 0.5], "Reilly".into(), false),
+            ];
+            w.companion_font = 2;
+        }
+        run(&mut ui, Some(panned), &mut t).unwrap();
+        let by_name = |want: &str| {
+            t.pieces
+                .iter()
+                .find(|p| p.tile == clip && matches!(&p.look, Look::Text { string, .. } if string == want))
+                .unwrap_or_else(|| panic!("missing companion piece {want}"))
+        };
+        let north = by_name("NorthScout");
+        let south = by_name("SouthScout");
+        let dogmeat = by_name("Dogmeat");
+        let reilly = by_name("Reilly");
+        let c = north.clip.expect("clipped to world window");
+        assert!(north.rect.top + 24.0 <= c.top, "off-screen north companion must not clamp into top edge: top={}, clip.top={}", north.rect.top, c.top);
+        assert!(south.rect.top >= c.top + c.height, "off-screen south companion must not clamp into bottom edge: top={}, clip.bottom={}", south.rect.top, c.top + c.height);
+        assert!((dogmeat.rect.top - reilly.rect.top).abs() >= 20.0, "centered Dogmeat & Reilly still de-overlap");
     }
 
     #[test]
