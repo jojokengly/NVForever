@@ -129,6 +129,7 @@ pub struct MenuTiles {
     pub menu: Option<TileId>,
     pub(super) rows: [Vec<RowTile<RowKey>>; 2],
     pub(super) prepare_rows: bool,
+    pub(super) last_key_focus: Option<(Side, usize, TileId, u32)>,
     windows: [Option<list::RowWindow>; 2],
     virtualize: bool,
     row_offsets: [Option<list::RowOffsets>; 2],
@@ -195,7 +196,7 @@ impl MenuTiles {
     pub fn name(&self) -> &'static str { self.paths.menu }
 
     pub fn new(paths: &'static Paths) -> Self {
-        Self { paths, menu: None, rows: Default::default(), prepare_rows: false, windows: Default::default(), virtualize: false, row_offsets: Default::default(), failed_measurements: Default::default(), views: Default::default(), shown: None,
+        Self { paths, menu: None, rows: Default::default(), prepare_rows: false, last_key_focus: None, windows: Default::default(), virtualize: false, row_offsets: Default::default(), failed_measurements: Default::default(), views: Default::default(), shown: None,
             written_in: None, sizes: Default::default(), text_scale:1.0, drag: None, drawn: [None; 2],
             written_rows: [(false, Vec::new()), (false, Vec::new())], written_titles: [None, None],
             written_filtered: [None, None], warned: false }

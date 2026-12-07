@@ -224,6 +224,14 @@ fn console_legacy_and_numeric_neighbors_share_readback_and_session_transfer() {
         value(&mut g, "GetStringSetting \"sMissingSetting\""),
         XVal::Str(String::new())
     );
+    assert_eq!(
+        value(&mut g, "GetStringSetting \"sInventoryWeight\""),
+        XVal::Str("Weight".into())
+    );
+    assert_eq!(
+        value(&mut g, "GetStringSetting \"sInventoryCaps\""),
+        XVal::Str("Caps".into())
+    );
     let saved = g.world.snapshot();
     let session = g.world.take_session();
     let mut restored = World::restore(&f.forms, &f.refs, &saved).unwrap();

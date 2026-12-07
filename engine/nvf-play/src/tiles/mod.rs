@@ -1066,6 +1066,26 @@ fn write_container(
         menus::write_text_sizes_of(ui, &texts, sizes, &size)
     };
     st.settle_shown(ui, &mut write_sizes);
+    if !m.pointer_pick && m.quantity.is_none() {
+        if m.selected_row(m.focus).is_some() {
+            let sel = m.selected[m.focus as usize];
+            if let Some(row) = st.row_tile(m.focus, sel) {
+                let target = row.tile;
+                let key = (m.focus, sel, target, m.navigated);
+                if st.last_key_focus != Some(key) {
+                    let nav_changed = st.last_key_focus.is_some_and(|(_, _, _, prev_nav)| prev_nav != m.navigated);
+                    let has_hover = rt.game.ui_pointer.active(&rt.game.ui_tree).is_some();
+                    if nav_changed || !has_hover {
+                        fnv_game::ui_input::focus_tile(&mut rt.game, target, true);
+                    }
+                    st.last_key_focus = Some(key);
+                }
+            }
+        }
+    } else if m.pointer_pick {
+        st.last_key_focus = None;
+    }
+    let ui = &mut rt.game.ui_tree;
     if let (true, Some(s)) = (told, st.shown()) {
         // New rows are marked before this frame's input (the clip) too.
         container_menu::mark_tiles(ui);
