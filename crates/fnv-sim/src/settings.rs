@@ -102,7 +102,7 @@ pub const BUILTIN_DEFAULTS: &[(&str, Setting)] = &[
 
 /// Look up a built-in engine-default GMST by Editor ID (ASCII case-insensitive).
 pub fn builtin_default(edid: &str) -> Option<&'static Setting> {
-    static STRING_DEFAULTS: std::sync::LazyLock<[(&'static str, Setting); 12]> =
+    static STRING_DEFAULTS: std::sync::LazyLock<[(&'static str, Setting); 19]> =
         std::sync::LazyLock::new(|| [
             // Vanilla StartMenu Help button label omitted from FalloutNV.esm
             // [documented: GECK wiki Game Settings].
@@ -124,6 +124,16 @@ pub fn builtin_default(edid: &str) -> Option<&'static Setting> {
             ("sSneakDanger", Setting::Str("DANGER".into())),
             ("sSneakDetected", Setting::Str("DETECTED".into())),
             ("sSneakHidden", Setting::Str("HIDDEN".into())),
+            // Vanilla crosshair activation verbs omitted from English FalloutNV.esm
+            // [documented: GECK wiki Complete_List_of_GameSettings;
+            // observed: localized language plugins override these GMSTs, activate/outcome.rs].
+            ("sTargetTypeActivate", Setting::Str("Activate".into())),
+            ("sTargetTypeCrown", Setting::Str("Talk".into())),
+            ("sTargetTypeDrink", Setting::Str("Drink".into())),
+            ("sTargetTypeOpen", Setting::Str("Open".into())),
+            ("sTargetTypeOpenDoor", Setting::Str("Open".into())),
+            ("sTargetTypeTake", Setting::Str("Take".into())),
+            ("sTargetTypeTalk", Setting::Str("Talk".into())),
         ]);
 
     BUILTIN_DEFAULTS
@@ -347,5 +357,35 @@ mod tests {
         assert_eq!(overridden.setting_value("fWeaponConditionReloadJam1"), Some(&Setting::Float(0.8)));
         assert_eq!(overridden.setting_value("fWeaponConditionReloadJam6"), Some(&Setting::Float(0.05)));
         assert_eq!(overridden.setting_value("fWeaponConditionReloadJam7"), Some(&Setting::Float(0.0)));
+    }
+
+    #[test]
+    fn target_type_string_defaults_yield_to_plugin_and_session_overrides() {
+        let mut forms = crate::FormStore::default();
+        let refs = crate::RefTable::default();
+        let mut world = crate::World::new(&forms, &refs, crate::SimConfig::default());
+        for (name, expected) in [
+            ("sTargetTypeActivate", "Activate"),
+            ("sTargetTypeCrown", "Talk"),
+            ("sTargetTypeDrink", "Drink"),
+            ("sTargetTypeOpen", "Open"),
+            ("sTargetTypeOpenDoor", "Open"),
+            ("sTargetTypeTake", "Take"),
+            ("sTargetTypeTalk", "Talk"),
+        ] {
+            assert_eq!(world.setting_value(name), Some(&Setting::Str(expected.into())));
+            assert_eq!(world.setting_value(&name.to_ascii_lowercase()), Some(&Setting::Str(expected.into())));
+        }
+
+        // Session override wins over built-in default.
+        world.change_setting("sTargetTypeTalk", Setting::Str("Trade".into())).unwrap();
+        assert_eq!(world.setting_value("sTargetTypeTalk"), Some(&Setting::Str("Trade".into())));
+        assert_eq!(world.setting_value("sTargetTypeCrown"), Some(&Setting::Str("Talk".into())));
+
+        // Plugin GMST record wins over built-in default in a fresh session.
+        forms.settings.insert("stargettypetalk".into(), Setting::Str("Speak".into()));
+        let overridden = crate::World::new(&forms, &refs, crate::SimConfig::default());
+        assert_eq!(overridden.setting_value("sTargetTypeTalk"), Some(&Setting::Str("Speak".into())));
+        assert_eq!(overridden.setting_value("sTargetTypeCrown"), Some(&Setting::Str("Talk".into())));
     }
 }
