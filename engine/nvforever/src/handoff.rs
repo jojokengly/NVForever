@@ -533,9 +533,13 @@ fn end_now(world: &mut World) {
     };
     if let Some(file) = handed_over {
         crate::frame_telemetry::finish_for_exit(world);
-        // Before Streamline's shutdown, as in `main`: no Vulkan call alongside it.
+        // Before Streamline/ANR shutdown, as in `main`: no Vulkan call alongside them.
+        // `dlss::end_now` also shuts down any active ANR session while the render thread and
+        // poll gate are quiesced; `anr_fg::end_now` handles the FSR + ANR case when Streamline
+        // is not loaded (and is a no-op otherwise).
         crate::gpu_poll::stop();
         crate::dlss::end_now(world, "the run hands over to a new one");
+        crate::anr_fg::end_now(world);
         // Remove the ready file right before exiting so the new run does not take
         // exclusive full screen or restore its save while this run is still shutting down
         // (#3393).
