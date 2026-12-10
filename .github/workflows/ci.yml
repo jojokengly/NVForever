@@ -250,7 +250,7 @@ jobs:
           unset LUAU_CXXFLAGS CXXFLAGS_wasm32_wasip2 CFLAGS_wasm32_wasip2
           export CARGO_TARGET_DIR="$RUNNER_TEMP/t220-probe-target"
           export RUSTFLAGS="$base_flags"
-          cargo build -vv --manifest-path crates/fnv-codemod/tests/fixtures/rust-sdk-v02/Cargo.toml --target wasm32-wasip2 --release --locked 2>&1 | tee "$evidence/probe/fixture-probe-build.log"
+          CARGO_TARGET_WASM32_WASIP2_LINKER="$wrapper" cargo build -vv --manifest-path crates/fnv-codemod/tests/fixtures/rust-sdk-v02/Cargo.toml --target wasm32-wasip2 --release --locked 2>&1 | tee "$evidence/probe/fixture-probe-build.log"
           probe_out="$CARGO_TARGET_DIR/wasm32-wasip2/release/rust_sdk_v02_fixture.wasm"
           test -s "$probe_out"
           printf '%s  %s\n' "$EXPECTED_FIXTURE_SHA256" "$probe_out" | sha256sum --check
