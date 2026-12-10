@@ -41,7 +41,7 @@ impl PackageSource {
                 for script in &package.manifest.scripts {
                     ensure!(
                         crate::manifest::is_luau_script_path(script),
-                        "script {script:?} must be a relative {allowed} path inside the mod folder"
+                        "script {script:?} must be a relative {allowed} path inside the mod folder (Luau-only; JavaScript is unsupported)"
                     );
                 }
                 let scripts = package.scripts()?;

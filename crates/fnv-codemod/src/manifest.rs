@@ -191,7 +191,12 @@ impl Manifest {
     }
 
     pub fn parse(toml: &str) -> Result<Self> {
-        let manifest: Self = toml::from_str(toml)?;
+        let value: toml::Value = toml::from_str(toml)?;
+        ensure!(
+            value.get("runtime").and_then(toml::Value::as_str) != Some("js"),
+            "script runtime is Luau-only; runtime = \"js\" is unsupported"
+        );
+        let manifest: Self = value.try_into()?;
         validate_id(&manifest.id)?;
         let api = manifest.api_version()?;
         for (key, value) in [
@@ -242,7 +247,7 @@ impl Manifest {
                 for script in &manifest.scripts {
                     ensure!(
                         is_luau_script_path(script),
-                        "script {script:?} must be a relative {allowed} path inside the mod folder"
+                        "script {script:?} must be a relative {allowed} path inside the mod folder (Luau-only; JavaScript is unsupported)"
                     );
                     ensure!(
                         safe_relative_script_path(script),
