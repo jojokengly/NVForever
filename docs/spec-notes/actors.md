@@ -229,6 +229,31 @@ actor meshes`]:
   The third-person body drawn in first person (`--first-person-body`, off by default)
   still hides only the shapes the arms rig draws by name, so with such an outfit it keeps
   its own arm partitions while its arms are hidden [open].
+  A model with `Arms…` shapes can still keep a sleeve in a shape named for something
+  else. Leather Armor, Reinforced (`leatherarmor\m\mark2leather.nif`) [observed:
+  `fnvtool nif decode`, each partition's heaviest bones and extent]: `Arms01:0` holds a
+  collar (0: Spine2, clavicles, Neck1; x −9.5…9.5, z 101…111) and a wrist cuff (5: R
+  ForeTwist; x 39…45); `body:0` the left sleeve (3000, 3; #5442); `Armor:0` the right sleeve
+  (5: R UpperArm to R ForeTwist, 484 vertices; x 18…47), both shoulder pads (5000: x 11…22,
+  3000: x −24…−12) and 7 torso vertices (0). Plain Leather Armor's `outfitm.nif` names the
+  same right sleeve `Arms` (5000, 5) and keeps its pads in `Upperbody`. Drawn by name the
+  reinforced armour had a cuff and no right sleeve in first person, and with the body in
+  first person on the body kept all of `Armor:0`, sleeve and pads, before the eye (#5839).
+  Rule since #5839 (`fnv_actor::first_person::limb_in_other_shape`): of a worn shape not
+  named `Arms…` or for a forearm sleeve, that has an arm partition itself (3–6) beside
+  others, the arms rig draws those arm partitions alone, for each arm no shape drawn by
+  name sleeves (some vertex of its partition hangs most on the upper arm or forearm, not
+  all on the twist bone or hand: `Arms01:0`'s 5 is a cuff), and the body keeps the rest;
+  the pads (the arms' torso sections 3000–6000) stay on the body as plain Leather Armor's
+  do [hypothesis: the original shows the sleeve and no pads; observer check
+  5839-reinforced-leather-first-person-sleeve]. Over the upper-body models of the base game
+  and its DLC, 18 shapes have such a partition (`fnvtool actor meshes`,
+  `upper_body_limb_in_other_shapes`); in 11 it doubles an arm already sleeved by name (the
+  radiation suit, the Enclave scientist, the Vault suit, Boone's, the Powder Gangers' and
+  others), so the arms take only the right sleeve of this armour and of the centurion
+  armour (`centbattlearmor.nif` `upperbody:1`), and both sleeves of the four NCR civilian
+  shirts (`NCR_Shirt:0`, whose `Arms01:0` is only a collar) and of Dead Money's hologram
+  outfit [observed 2026-12-10].
 - Hair-shader shapes (BSShaderFlags bit 18) carry a mask in their vertex colours, not a
   colour: red 0.04–0.39 with green and blue at 1 in `hairbase.nif` and
   `beardmustachecurly.nif` [observed]; multiplied in, hair turns cyan. They are not
@@ -1019,7 +1044,10 @@ and VNovacDoctorMerc2 to distinguish those alternatives [design, #2714].
   `on only`, `off only`), `armor_light_effect` (models with the Pip-Boy light's glow).
   Over the worn models of the ARMO covering Upper Body: `upper_body_first_person` (how
   the arms rig draws them, §1.2: `Arms shapes`, `arm partitions`, `neither`) and
-  `upper_body_by_partition` (the models drawn by their arm partitions).
+  `upper_body_by_partition` (the models drawn by their arm partitions) and
+  `upper_body_limb_in_other_shapes` (of models with `Arms…` shapes, each shape not named
+  for the arms that has an arm partition beside others: `model`, `shape`, `body_parts`;
+  §1.2, #5839).
 
 ## 6. Captures wanted
 

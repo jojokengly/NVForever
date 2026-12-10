@@ -1358,8 +1358,14 @@ fn damaged_archives(broken: &[(String, String)]) -> Option<(String, String)> {
 /// that combination draws the weapon's plain model, held, holstered and in first person
 /// (`fnv_actor::records::Weapon::forget_missing_mod_models`, #6087); one warning each.
 /// A dropped weapon is checked where it is drawn (`nvf_play::dropped::drawn_mods`).
+/// Before that, a combination model that is a ground object is held as the file without
+/// `GO` where one is shipped (`fnv_actor::records::held_mod_model`, #6040: the Flamer's
+/// Expanded Fuel Tanks); a dropped weapon keeps the ground object.
 fn forget_missing_mod_models(data: Res<GameData>, world: Option<ResMut<actors::ActorWorld>>) {
     let Some(mut world) = world else { return };
+    for (id, go, held) in world.actors.hold_ground_object_mod_models(|p| data.vfs.exists(p)) {
+        info!("weapon {id}: its mods' model {go} is a ground object; held as {held} (#6040)");
+    }
     for (id, path) in world.actors.forget_missing_mod_models(|p| data.vfs.exists(p)) {
         warn!("weapon {id}: its mods' model {path} is in no archive or folder; that combination draws the plain model (#6087)");
     }

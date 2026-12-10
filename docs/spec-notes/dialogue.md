@@ -285,7 +285,12 @@ foremost.
 Runtime: the pass or fail line is simply the line of the topic the actor can say
 (§4); the choice carries the tag (`Challenge`: the form, the difficulty, and the needed
 and current level taken from the line's first GetActorValue-family condition run on
-the target) [hypothesis for where the game takes the two numbers from]. Choosing a
+the target, else from the first run on Reference PlayerREF) [hypothesis for where the
+game takes the two numbers from]. Of FalloutNV.esm's 1,097 lines with KNAM, 859 test
+the skill on the target, 113 on Reference PlayerREF only (Bill Ronte's Speech 50, INFO
+0x0011C0D9) and 18 on the subject only [observed: `fnvtool dialogue lines --all`,
+#7218]; a check on the subject tests the speaker and gives no level [hypothesis: data
+mistakes; what the original shows for them is not known]. Choosing a
 Speech check's line counts Speech Successes when the player meets the level and Speech
 Failures otherwise; other skills and perks count nothing [hypothesis; misc-stats.md §3,
 observer-checks.md item 70].

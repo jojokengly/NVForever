@@ -67,6 +67,11 @@ own rules are not known]:
   `<_VUI+ScreenRatio>…</_VUI+ScreenHeight>`, `vats_menu.xml`'s `<add>…</suaddb>`, and Just
   Assorted Mods `jlm.xml`'s `<_JLMAction1..3>…</_JLMInteract1..3>` [observed: public XML
   files; no third-party DLL or source code consulted]]; with nothing open it is dropped.
+  A stray end tag that names no tile kind never closes a tile: with none of its name open
+  and a tile innermost, it is dropped [hypothesis, from what works in the original: True
+  Condition's `TrueCondition\ConditionLabel.xml` writes `</x>` twice inside its `<text>`
+  and the original shows its label in place; closing the `<text>` there moved the
+  injected-into `ConditionInfo` card over the CHC card];
   Both MCM spots need this pair of rules to come out as MCM evidently works in the
   original (one needs each rule);
 - [hypothesis] an attributeless non-empty start tag `<T>` that is neither a tile/template

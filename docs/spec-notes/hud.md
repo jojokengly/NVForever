@@ -1637,6 +1637,14 @@ width, height, alpha, visible, depth); hud_jip for the strings, §14.2]
   own value changes. Following that same `Ui::write_changed` pattern for
   `HUDMainMenu/Info` and `ReticleCenter` coordinates preserves startup and runtime script
   relocations without needing per-frame script re-writes.
+- [hypothesis] **The prompt flag before the crosshair events**: DIP's OnCrosshairOn handler
+  (`DIP_HandlerUDF.gek`) draws its prompt only when `GetIsActivationPromptShown` is 1 (or
+  the target is the one it last prompted for), so the original must have the flag for
+  the new target when the event runs. `activate::find_target` therefore sets
+  `senses.activation_prompt_shown` for this frame's target first and only then publishes
+  the crosshair reference (OnCrosshairOff/On). Before, the handler read the last frame's
+  flag: a look from nothing to a door read 0 and DIP's prompt never showed. Test:
+  `activate::tests::crosshair_prompt_tests::on_crosshair_on_handlers_read_the_new_targets_prompt_flag`.
 
 ## 15. The grenade indicator (2026-11-13, #1891)
 

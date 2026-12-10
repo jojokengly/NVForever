@@ -1524,9 +1524,19 @@ impl<'a> Game<'a> {
     }
 
     /// The needed and current level of a KNAM line and the actor value its condition
-    /// tests ([`Challenge::needed`], [`Challenge::skill`]).
+    /// tests ([`Challenge::needed`], [`Challenge::skill`]). The condition tests the player:
+    /// run on the target (the player in the player's conversation), or on Reference
+    /// PlayerREF, a condition on the target first. FalloutNV.esm has 113 KNAM lines whose
+    /// skill check runs on Reference PlayerREF only, Bill Ronte's Speech 50 (INFO
+    /// 0x0011C0D9) among them [observed: `fnvtool dialogue lines --all`, #7218]; they showed
+    /// a bare `[Speech]` and counted no Speech success or failure. A check run on the
+    /// subject (18 lines) tests the speaker, not the player, and gives no level
+    /// [hypothesis: data mistakes; what the original shows for them is not known].
     fn challenge_levels(&mut self, def: &InfoDef) -> (Option<f64>, Option<f64>, Option<u16>) {
-        let Some(c) = def.conditions.iter().find(|c| c.run_on == RunOn::Target && ACTOR_VALUE_OPCODES.contains(&c.opcode())) else {
+        let tests_av = |c: &&crate::cond::Condition| ACTOR_VALUE_OPCODES.contains(&c.opcode());
+        let on_player = RunOn::Reference(Some(FormId::PLAYER_REF.0));
+        let found = def.conditions.iter().filter(tests_av).find(|c| c.run_on == RunOn::Target).or_else(|| def.conditions.iter().filter(tests_av).find(|c| c.run_on == on_player));
+        let Some(c) = found else {
             return (None, None, None);
         };
         let skill = match c.params.first() {

@@ -505,6 +505,14 @@ impl TargetPicker<'_,'_,'_>{
     });
     // An actor's box is rough (`pick::choose_precise_first`, #3125).
     let bounds: Vec<pick::BoxSpan> = bounds.map(|(id, entry, exit)| (id, entry, exit, sim.is_actor(id))).collect();
+    // The crosshair reference and its prompt preview, published (OnCrosshairOff/On run)
+    // only once the prompt's target is known below, so a handler's
+    // GetIsActivationPromptShown answers for this frame's target, not the last frame's
+    // [hypothesis: Dynamic Interaction Prompts' `DIP_HandlerUDF.gek` (Nexus #91449) gates
+    // its prompt on `GetIsActivationPromptShown` inside its OnCrosshairOn handler, which
+    // only works if the original has the answer ready then. design: with the events first,
+    // a look from nothing to a door read last frame's 0 and the mod's prompt never showed].
+    let mut publish: Option<(Option<FormId>, Option<fnv_game::ui_hud::CrosshairPromptPreview>)> = None;
     if let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()).filter(|_| publish_crosshair) {
         rt.game.senses.reticle = Some(fnv_game::functions::senses::Reticle { start: eye, dir, hit: far, limb: far_limb });
         if rt.game.other.jip13.reticle_node != far_node {
@@ -549,7 +557,7 @@ impl TargetPicker<'_,'_,'_>{
                 figures: prompt.figures,
             })
         });
-        rt.game.set_crosshair_ref_with_prompt(now, preview.as_ref());
+        publish = Some((now, preview));
         rt.game.senses.crosshair_far = far_ref.map(FormId);
         if let Some(q) = self.p2b_hooks.as_deref_mut() {
             q.record_crosshair_change(now);
@@ -711,6 +719,10 @@ impl TargetPicker<'_,'_,'_>{
             // resolved target (covering promoted targets like door_behind/boxes/beds
             // and excluding refused, culled, interaction-disabled, or hostile targets).
             rt.game.senses.activation_prompt_shown = Some(chosen.as_ref().is_some_and(Targeted::prompted));
+            // The events after the flag (see `publish` above).
+            if let Some((now, preview)) = publish {
+                rt.game.set_crosshair_ref_with_prompt(now, preview.as_ref());
+            }
         }
     }
     (chosen, note)

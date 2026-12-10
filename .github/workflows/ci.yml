@@ -114,7 +114,7 @@ jobs:
           # (docs/adr/0002-engine-workspace-and-world-rendering.md).
           workspaces: engine -> target
       - name: Linux system libraries for Bevy
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libudev-dev libwayland-dev libxkbcommon-dev
+        run: bash .github/scripts/linux-libs.sh
       # On 2026-12-02, 9 of about 125 runs of this job lost their hosted runner at 57-65
       # minutes ("lost communication with the server"; the log is gone), while green runs
       # take 23-38 (build about 23, tests about 2). The same command on a 4-core, 15 GB
@@ -176,7 +176,7 @@ jobs:
         with:
           workspaces: engine -> target
       - name: Linux system libraries for Bevy
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libudev-dev libwayland-dev libxkbcommon-dev
+        run: bash .github/scripts/linux-libs.sh
       # At the engine job's priority and limit, for the same reasons (its comments above).
       - name: Game library tests
         run: cargo test --release --locked -p nvforever --lib --timings
@@ -217,7 +217,7 @@ jobs:
         with:
           workspaces: engine -> target
       - name: Linux system libraries for Bevy
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libudev-dev libwayland-dev libxkbcommon-dev
+        run: bash .github/scripts/linux-libs.sh
       # At the engine job's priority and limit, for the same reasons (its comments above).
       - name: Play library tests
         run: cargo test --release --locked -p nvf-play --lib --features nvf-play/test-support,nvf-play/report-test-support,nvf-play/test-fixtures,nvf-play/dev-aids,nvf-assets/test-support --timings
@@ -254,7 +254,7 @@ jobs:
         with:
           workspaces: engine -> target
       - name: Linux system libraries for Bevy
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libudev-dev libwayland-dev libxkbcommon-dev
+        run: bash .github/scripts/linux-libs.sh
       - name: Engine clippy
         run: cargo clippy --release --locked --all-targets -- -D warnings
         working-directory: engine

@@ -3071,6 +3071,43 @@ fn a_speech_check_counts_a_success_or_a_failure() {
     assert_eq!((g.misc_stat(SPEECH_SUCCESSES), g.misc_stat(SPEECH_FAILURES)), (0.0, 0.0));
 }
 
+/// A skill check whose condition runs on Reference PlayerREF instead of the target gives
+/// its level and counts as a Speech check too (#7218: Bill Ronte's Speech 50 showed a bare
+/// `[Speech]`); one run on the subject tests the speaker and gives none.
+#[test]
+fn a_skill_check_run_on_the_player_reference_gives_its_level() {
+    use fnv_game::cond::RunOn;
+    use fnv_game::misc_stats::SPEECH_SUCCESSES;
+    let mut f = fixture();
+    let set_run_on = |f: &mut Fixture, run_on: RunOn| {
+        for id in [H_PASS, H_FAIL] {
+            f.data.infos.get_mut(&FormId(id)).unwrap().conditions[0].run_on = run_on;
+        }
+    };
+    set_run_on(&mut f, RunOn::Reference(Some(FormId::PLAYER_REF.0)));
+    let mut g = at_topic_list(&f);
+    fnv_game::functions::set_actor_value_current(&mut g, FormId::PLAYER_REF, SPEECH as u16, 20.0).unwrap();
+    pick(&mut g, T_TOP2);
+    listen(&mut g);
+    let c = g.dialogue_choices().iter().find(|c| c.topic == FormId(T_SKILL)).cloned().unwrap();
+    let ch = c.challenge.unwrap();
+    assert_eq!((ch.needed, ch.have, ch.skill), (Some(35.0), Some(20.0), Some(SPEECH as u16)));
+    assert_eq!(c.info, FormId(H_FAIL));
+    fnv_game::functions::set_actor_value_current(&mut g, FormId::PLAYER_REF, SPEECH as u16, 50.0).unwrap();
+    pick(&mut g, T_TOP2);
+    listen(&mut g);
+    assert_eq!(pick(&mut g, T_SKILL), FormId(H_PASS));
+    assert_eq!(g.misc_stat(SPEECH_SUCCESSES), 1.0);
+    // Run on the subject: no level.
+    set_run_on(&mut f, RunOn::Subject);
+    let mut g = at_topic_list(&f);
+    pick(&mut g, T_TOP2);
+    listen(&mut g);
+    if let Some(c) = g.dialogue_choices().iter().find(|c| c.topic == FormId(T_SKILL)) {
+        assert_eq!(c.challenge.as_ref().unwrap().needed, None);
+    }
+}
+
 /// Issue #4919: a StartConversation from far off leaves the speaker to walk up to the
 /// player (`Game::walk_up_greet`); an EvaluatePackage on it after the call drops the
 /// walk-up (the original's settler stayed in his sandbox, and Nelson's explorers, which

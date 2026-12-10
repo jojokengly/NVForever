@@ -14880,6 +14880,23 @@ expect = [
 order = [["its mods' model", "player weapon: mods 2 on"]]
 
 [[scenario]]
+name = "modded-flamer-tank-on-back"
+source = "#6040 (player report R-2LM4MCHE): the Flamer with Expanded Fuel Tanks (WeapFlamer 0000432D, mod 1) held its MWD1 flamerExpandedTanksGO.nif, a ground object with the tank fused to the gun, so in third person the tank floated beside the player. A combination model that is a ground object is held as the file without GO (flamerExpandedTanks.nif, the model of the record's own WNM1 form), whose Backpack node hangs the tank from Bip01 Spine2 (fnv_actor::records::held_mod_model; weapon-mods.md §3)"
+note = "Goodsprings, the player given the Flamer at 6 s, equips it at 6.3 s, mod 1 put on by NVSE SetEquippedWeaponModFlags 1 at 8 s, turned round at 8.5 s (the wall behind the start pulls the third-person camera into the head), third person at 9 s, drawn at 10 s; shot third_modded_flamer.png at 13 s shows the red expanded tank on the back and the gun in the hands"
+areas = ["combat", "player-body"]
+paths = ["crates/fnv-actor/src/records.rs", "engine/nvforever/src/main.rs", "engine/nvforever/src/player_body.rs"]
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_SCRIPT = "6:call:player:AddItem:WeapFlamer:1,6.3:call:player:EquipItem:WeapFlamer,8:call:player:SetEquippedWeaponModFlags:1", NVF_PLAY_TEST_CONTROL = "9:view,10:weapon", NVF_PLAY_TEST_LOOK = "8.5:180:-10", NVF_PLAY_TEST_SHOTS = "13:third_modded_flamer.png" }
+args = ["--cell", "Goodsprings", "--play", "--pos=-68375,4800,8700", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 14
+expect = [
+  { re = '(?i)weapon \S+: its mods. model weapons\W+2handhandle\W+flamerExpandedTanksGO\.nif is a ground object; held as weapons\W+2handhandle\W+flamerExpandedTanks\.nif', min = 1, label = "the Expanded Fuel Tanks ground object is held as the file without GO" },
+  { re = '(?i)player weapon: mods 1 on, models Some\("weapons\W+2handhandle\W+flamerExpandedTanks\.nif"\)', label = "with the mod on, third person holds flamerExpandedTanks.nif" },
+  { re = '(?i)player weapon model \(Third person\): meshes\W+weapons\W+2handhandle\W+flamerexpandedtanks\.nif: shape\(s\) hung from bones of their own: 3 on Bip01 Spine2', label = "its three tank shapes hang from the spine" },
+  { re = '(?i)player weapon model \(Third person\): \S*flamerexpandedtanksgo\.nif', count = 0, label = "the ground object is not held (before #6040: the tank floated beside the player)" },
+  { re = 'player weapon .*: model not loaded', count = 0, label = "no weapon model fails to load" },
+]
+
+[[scenario]]
 name = "pipboy-item-mod"
 source = "outstanding.md §2 Interface (2026-10-20; docs/spec-notes/weapon-mods.md §4-§5): the weapon mod menu: an equipped 10mm Pistol (Weap10mmPistol, first in the Weapons tab by name) and a 10mm Pistol Extended Mags (ModNV10mmPistolExtMags, its slot 1, Increase Clip Capacity 4); the ITEMS page's Mod X) bright, X lists the mod, MenuMode 1061 while open, attaching it uses it up and sets flag 1; the menu stays open, so Enter again removes it (flag 0, the mod back) and a third time puts it back on (owner's rule 2026-10-27); the pistol in hand then has a 16-round clip; frame pipboy_item_mod.png in the working folder"
 areas = ["pipboy", "combat"]
@@ -38360,6 +38377,39 @@ expect = [
   { re = 'player body: armour drawn \[[^\]]*"ArmorLeatherReinforced"', label = "the reinforced leather armour is worn" },
   { re = '(?i)player First rig part \S+ \S*mark2leather\.nif: body:0 is a sleeve by its arm partitions alone: drawn whole', label = "its left sleeve body:0 is drawn on the arms" },
   { re = '(?i)player First rig part armor \S+ \S*mark2leather\.nif: shapes \[[^\]]*"body:0"', label = "among the arms rig's shapes" },
+]
+
+[[scenario]]
+name = "fp-sights-reinforced-leather-pads"
+source = "#5839 (player report): with Leather Armor, Reinforced worn, aiming the 9mm Pistol down its sights showed a brown leather piece filling the bottom of the view. Its model mark2leather.nif keeps the right sleeve as partition 5 of Armor:0, beside both shoulder pads (5000, 3000) and torso (0); the arms rig drew none of Armor:0 (no right sleeve) and the third-person body kept all of it, sleeve and pads, in front of the eye with the body in first person on (first_person::limb_in_other_shape: the arms now draw that shape's partition 5 alone). The log says whether the body in first person is on"
+note = "the player wears Leather Armor, Reinforced (0x001264FE) in Goodsprings with the 9mm Pistol (0x000E3778, the report's gun) down its sights from 6 s; frames at 9 and 10 s: the rear sight and, under it across the bottom middle, the two leather-gloved hands on the grip (LeatherArmorGloveR/L), no shoulder pad. The same frame with plain Leather Armor shows the same gloves the same way (2026-12-10): the brown piece of the report is most likely the gloves (observer check 5839-reinforced-leather-first-person-sleeve)"
+areas = ["actors", "player-body"]
+paths = ["crates/fnv-actor/src/first_person.rs", "engine/nvforever/src/player_body.rs"]
+env = { RUST_LOG = "info,nvforever::player_body=debug", NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_EQUIP = "001264FE,000E3778", NVF_PLAY_TEST_CONTROL = "3:weapon,6:aim", NVF_PLAY_TEST_SHOTS = "9:fp_sights_reinforced_leather.png,10:fp_sights_reinforced_leather_b.png" }
+args = ["--cell", "Goodsprings", "--pos=-61000,4500,8500", "--play", "--hour", "12", "--no-voice", "--no-messages", "--plugins", "FalloutNV.esm"]
+run_seconds = 11
+expect = [
+  { text = "first-person body: off", label = "the log says the body in first person is off" },
+  { re = 'player body: armour drawn \[[^\]]*"ArmorLeatherReinforced"', label = "the reinforced leather armour is worn" },
+  { re = '(?i)player First rig part \S+ \S*mark2leather\.nif: Armor:0 keeps a sleeve beside other pieces: its arm partition\(s\) \[5\] alone are drawn', label = "of Armor:0 the arms draw the right sleeve (partition 5) alone, not the pads" },
+  { re = '(?i)player First rig part armor \S+ \S*mark2leather\.nif: shapes \[[^\]]*"Armor:0"', label = "the right sleeve is among the arms rig's shapes" },
+  { text = "true iron sights: the sights are on the eye", label = "the pistol is down its sights for the frames" },
+]
+
+[[scenario]]
+name = "fp-sights-reinforced-leather-pads-body"
+source = "#5839 (player report), as fp-sights-reinforced-leather-pads with the body in first person on (--first-person-body): the third-person body keeps Armor:0's shoulder pads and torso, its right sleeve (partition 5) goes to the arms rig, so no sleeve of the body's own aiming arm comes up in front of the eye"
+note = "the player wears Leather Armor, Reinforced (0x001264FE) in Goodsprings with the 9mm Pistol (0x000E3778) down its sights from 6 s, the body in first person on; frames at 9 and 10 s: the same as with the body off, the gloved hands under the rear sight and nothing of the body's shoulders or arms"
+areas = ["actors", "player-body"]
+paths = ["crates/fnv-actor/src/first_person.rs", "engine/nvforever/src/player_body.rs"]
+env = { RUST_LOG = "info,nvforever::player_body=debug", NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_EQUIP = "001264FE,000E3778", NVF_PLAY_TEST_CONTROL = "3:weapon,6:aim", NVF_PLAY_TEST_SHOTS = "9:fp_sights_reinforced_leather_body.png,10:fp_sights_reinforced_leather_body_b.png" }
+args = ["--cell", "Goodsprings", "--pos=-61000,4500,8500", "--play", "--hour", "12", "--no-voice", "--no-messages", "--plugins", "FalloutNV.esm", "--first-person-body"]
+run_seconds = 11
+expect = [
+  { text = "first-person body: on", label = "the log says the body in first person is on" },
+  { re = 'player body: armour drawn \[[^\]]*"ArmorLeatherReinforced"', label = "the reinforced leather armour is worn" },
+  { re = '(?i)player First rig part \S+ \S*mark2leather\.nif: Armor:0 keeps a sleeve beside other pieces: its arm partition\(s\) \[5\] alone are drawn', label = "of Armor:0 the arms draw the right sleeve alone" },
+  { text = "true iron sights: the sights are on the eye", label = "the pistol is down its sights for the frames" },
 ]
 
 [[scenario]]
