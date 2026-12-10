@@ -273,9 +273,17 @@ cannot break a trace.
 
 ## 7. Permissions and tiers
 
-Each interface in §8 belongs to a permission. When the engine links a component, an
-import whose permission is not in the manifest **fails the load**, with a message naming
-it. Nothing traps at runtime. The settings page shows the permissions in words.
+Not every interface in §8 belongs to a permission: the always-available interfaces
+(`types`, `log`, `game-time`, `random`, `codemod`, and the 0.2-only `modifier-types`
+and `mod-scope`) are ungated. For a gated interface in a raw Wasm component, preflight
+checks each callable member against the manifest permission mapped to that member, and
+an ungranted callable import **fails the load** with a message naming the interface and
+permission. A non-empty import instance of a gated interface that contains only types
+is type-only and needs no permission; an empty or otherwise unclassified gated import
+instance still receives the conservative interface check. Runtime checks are retained
+for every path: per-call permission and stage checks in the mod's store still deny or
+trap disallowed calls at execution (for Luau, `error.denied`), in addition to the
+load-time checks in the next paragraph. The settings page shows the permissions in words.
 
 For the bundled Luau script host (§12.1), the shared host component imports the
 superset of supported APIs for all script mods, so its component imports are not

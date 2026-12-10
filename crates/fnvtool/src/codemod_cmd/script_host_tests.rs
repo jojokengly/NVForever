@@ -246,7 +246,7 @@ fn luau_runtime_checks_and_packages_cleanly() {
     assert_eq!(scaffold_checked["runtime"], "luau");
     assert_eq!(
         scaffold_checked["script_permissions"],
-        json!(["events", "save", "script.functions"])
+        json!(["events", "script.functions"])
     );
 
     // Ungranted declared `script-permissions` fails `fnvtool codemod check`.

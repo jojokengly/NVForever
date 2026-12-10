@@ -207,8 +207,8 @@ fn scaffold_in(parent: &Path, id: &str, runtime: ScaffoldRuntime) -> Result<Valu
                  authors = [\"Code mod author\"]\n\
                  license = \"MIT OR Apache-2.0\"\n\
                  description = \"Luau code mod\"\n\
-                 permissions = [\"events\", \"script.functions\", \"save\"]\n\
-                 script-permissions = [\"events\", \"script.functions\", \"save\"]\n\
+                 permissions = [\"events\", \"script.functions\"]\n\
+                 script-permissions = [\"events\", \"script.functions\"]\n\
                  function-prefix = \"{prefix}\"\n"
             );
             Manifest::parse(&manifest)?;
