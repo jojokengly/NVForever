@@ -1,4 +1,8 @@
-use super::{gameplay_tests::WorldFixture, tests::host, *};
+use super::{
+    gameplay_tests::WorldFixture,
+    tests::{fixture, host, visual_manifest},
+    *,
+};
 use crate::{discover, resolve, DiscoveryOptions, Settings};
 use fnv_game::{code_mod::Event, game::RunCtx};
 use std::{fs, path::Path};
@@ -440,4 +444,88 @@ fn compiled_rust_sdk_template_handles_game_events_and_vm_calls() {
     game.run_code_mod_stage(None);
     assert!(String::from_utf8_lossy(&log.0.lock().unwrap()).contains("Hello from the Rust SDK"));
     add(&mut game, "MyMod_Add");
+}
+
+#[test]
+fn bundled_luau_uses_dedicated_exception_engine_and_coexists_with_raw_wasm() {
+    assert!(!Engine::same(
+        engine().unwrap(),
+        script_host_engine().unwrap()
+    ));
+    assert!(Component::new(engine().unwrap(), script_host::bundled()).is_err());
+    assert!(script_host::component(script_host_engine().unwrap()).is_ok());
+
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = HELLO.replace("\"save\"", "\"save\", \"visual.bones\"");
+    let lua = format!(
+        "{LUA}\nfunction on_config_changed(k)\n\
+         local ok, err = pcall(error, 'boom')\n\
+         assert(not ok and string.find(tostring(err), 'boom', 1, true) ~= nil)\n\
+         storage.set(k, 'luau-ok')\n\
+         end\n"
+    );
+    let pkg = package(dir.path(), &manifest, &lua);
+
+    let cache_dir = tempfile::tempdir().unwrap();
+    let world = WorldFixture::combat();
+    let mut game = world.game();
+    let h1 = Arc::new(Mutex::new(
+        Host::new(
+            Some(CacheTrust::ephemeral(cache_dir.path()).unwrap()),
+            777,
+            Duration::from_secs(123),
+        )
+        .unwrap(),
+    ));
+    {
+        let mut host = h1.lock().unwrap();
+        let info1 = host.check(&pkg).unwrap();
+        assert!(!info1.cache_hit);
+        let source = script_host::PackageSource::read(&pkg, None).unwrap();
+        let (_, info2) = host.prepare(&pkg.manifest, source.borrow()).unwrap();
+        assert!(info2.cache_hit);
+
+        host.load_package_in_game(&pkg, dir.path(), None, &mut game)
+            .unwrap();
+        assert!(host.gameplay_active("hello-script"));
+        assert!(!host.visual_active("hello-script"));
+        assert!(host.ticker.is_none());
+
+        // Coexist with a raw Wasm visual mod on the same Host: only raw Wasm
+        // starts the single raw epoch ticker and runs visual ticks.
+        let raw_wasm = fixture("", "", "", "nop", "(loop br 0)");
+        host.load(&visual_manifest("raw-mod"), &raw_wasm).unwrap();
+        assert!(host.ticker.is_some());
+        assert!(host.visual_active("raw-mod"));
+        assert!(!host.visual_active("hello-script"));
+        host.visual_frame_with_clock(0.016, Duration::from_millis(2), || Duration::ZERO);
+        assert!(!host.visual_active("raw-mod"));
+        assert!(host.gameplay_active("raw-mod"));
+        assert!(host.gameplay_active("hello-script"));
+
+        host.config_changed("hello-script", "exn").unwrap();
+        assert_eq!(host.snapshot()["hello-script"].storage["exn"], b"luau-ok");
+    }
+    Host::attach_to_game(Arc::clone(&h1), &mut game);
+    add(&mut game, "HelloScript_Add");
+
+    // A second Host sharing the cache root gets a cache hit on script_host_engine.
+    let mut game2 = world.game();
+    let h2 = Arc::new(Mutex::new(
+        Host::new(
+            Some(CacheTrust::ephemeral(cache_dir.path()).unwrap()),
+            777,
+            Duration::from_secs(123),
+        )
+        .unwrap(),
+    ));
+    {
+        let mut host = h2.lock().unwrap();
+        assert!(host.check(&pkg).unwrap().cache_hit);
+        host.load_package_in_game(&pkg, dir.path(), None, &mut game2)
+            .unwrap();
+        assert!(host.gameplay_active("hello-script"));
+    }
+    Host::attach_to_game(Arc::clone(&h2), &mut game2);
+    add(&mut game2, "HelloScript_Add");
 }

@@ -328,12 +328,12 @@ impl codemod::Host for Data {
     }
 }
 
-fn engine_config(fuel: bool) -> Config {
+fn engine_config(fuel: bool, exceptions: bool) -> Config {
     let mut config = Config::new();
     config
         .strategy(Strategy::Cranelift)
         .wasm_component_model(true)
-        .wasm_exceptions(true)
+        .wasm_exceptions(exceptions)
         .wasm_gc(false)
         .cranelift_nan_canonicalization(true)
         .wasm_simd(true)
@@ -348,9 +348,24 @@ fn engine_config(fuel: bool) -> Config {
 fn engine() -> Result<&'static Engine> {
     static ENGINE: OnceLock<Result<Engine, wasmtime::Error>> = OnceLock::new();
     ENGINE
-        .get_or_init(|| Engine::new(&engine_config(true)))
+        .get_or_init(|| Engine::new(&engine_config(true, false)))
         .as_ref()
         .map_err(|e| anyhow::anyhow!("{e:#}"))
+}
+
+fn script_host_engine() -> Result<&'static Engine> {
+    static ENGINE: OnceLock<Result<Engine, wasmtime::Error>> = OnceLock::new();
+    ENGINE
+        .get_or_init(|| Engine::new(&engine_config(true, true)))
+        .as_ref()
+        .map_err(|e| anyhow::anyhow!("{e:#}"))
+}
+
+fn v02_linker(engine: &Engine) -> Result<Linker<Data>> {
+    let mut linker = Linker::new(engine);
+    v02::CodeModHostV02::add_to_linker::<_, HasSelf<_>>(&mut linker, |data| data)?;
+    wasi::link(&mut linker)?;
+    Ok(linker)
 }
 
 /// A linked, export-checked component for one manifest API version.
@@ -380,8 +395,10 @@ pub struct ComponentInfo {
 pub struct Host {
     config_home: Option<PathBuf>,
     engine: &'static Engine,
+    script_engine: &'static Engine,
     linker: Linker<Data>,
     linker_v02: Linker<Data>,
+    script_linker_v02: Linker<Data>,
     cache: Option<Cache>,
     loaded: Loaded,
     save_seed: u64,
@@ -529,9 +546,9 @@ impl Host {
         let mut linker = Linker::new(engine);
         CodeModHost::add_to_linker::<_, HasSelf<_>>(&mut linker, |data| data)?;
         wasi::link(&mut linker)?;
-        let mut linker_v02 = Linker::new(engine);
-        v02::CodeModHostV02::add_to_linker::<_, HasSelf<_>>(&mut linker_v02, |data| data)?;
-        wasi::link(&mut linker_v02)?;
+        let linker_v02 = v02_linker(engine)?;
+        let script_engine = script_host_engine()?;
+        let script_linker_v02 = v02_linker(script_engine)?;
         let cache = cache_trust.and_then(|trust| match Cache::open(trust) {
             Ok(cache) => Some(cache),
             Err(e) => {
@@ -542,8 +559,10 @@ impl Host {
         Ok(Self {
             config_home: None,
             engine,
+            script_engine,
             linker,
             linker_v02,
+            script_linker_v02,
             cache,
             save_seed,
             start_time,
@@ -597,12 +616,17 @@ impl Host {
             bytes.len() <= MAX_COMPONENT_BYTES,
             "component exceeds {MAX_COMPONENT_BYTES} bytes"
         );
-        let (component, cache_hit) = match &self.cache {
-            Some(cache) => cache.compile(self.engine, bytes)?,
-            None if source.scripts().is_some() => (script_host::component(self.engine)?, false),
-            None => (Component::new(self.engine, bytes)?, false),
-        };
         let is_script_host = source.scripts().is_some();
+        let engine = if is_script_host {
+            self.script_engine
+        } else {
+            self.engine
+        };
+        let (component, cache_hit) = match &self.cache {
+            Some(cache) => cache.compile(engine, bytes)?,
+            None if is_script_host => (script_host::component(engine)?, false),
+            None => (Component::new(engine, bytes)?, false),
+        };
         // Trusted bundled script hosts import the unified 0.2 world and gate 0.2
         // APIs at runtime on `codemod.api-version()` (with host defense-in-depth).
         // Untrusted Wasm components are strictly checked against their manifest API.
@@ -610,7 +634,7 @@ impl Host {
         let ty = component.component_type();
         let mut imports = Vec::new();
         let mut legacy_remove = false;
-        for (name, item) in ty.imports(self.engine) {
+        for (name, item) in ty.imports(engine) {
             imports.push(name.to_owned());
             let Some(name) = name.strip_prefix("nvforever:api/") else {
                 continue;
@@ -633,13 +657,13 @@ impl Host {
                     if interface == "storage" {
                         legacy_remove |=
                             instance
-                                .get_export(self.engine, "remove")
+                                .get_export(engine, "remove")
                                 .is_some_and(|export| {
                                     matches!(export.ty, ComponentItem::ComponentFunc(func)
                                 if func.results().next().is_none())
                                 });
                     }
-                    let members: Vec<_> = instance.exports(self.engine).collect();
+                    let members: Vec<_> = instance.exports(engine).collect();
                     // A guest may need a WIT type in an export signature
                     // without importing a callable capability from that interface.
                     let type_only = !members.is_empty()
@@ -673,7 +697,7 @@ impl Host {
             }
         }
         let mut exports = Vec::new();
-        for (name, item) in ty.exports(self.engine) {
+        for (name, item) in ty.exports(engine) {
             if name == "on-visual-tick" {
                 ensure!(
                     matches!(item.ty, ComponentItem::ComponentFunc(func)
@@ -711,9 +735,13 @@ impl Host {
                         .map_err(|e| e.context("validate code-mod lifecycle exports"))?,
                 )
             }
-            (ApiVersion::V02, _) | (ApiVersion::V01, true) => {
-                let pre = self
-                    .linker_v02
+            (ApiVersion::V02, false) | (_, true) => {
+                let linker = if is_script_host {
+                    &self.script_linker_v02
+                } else {
+                    &self.linker_v02
+                };
+                let pre = linker
                     .instantiate_pre(&component)
                     .map_err(|e| e.context("link component imports"))?;
                 Prepared::V02(
@@ -1059,7 +1087,7 @@ impl Host {
             None => BTreeMap::new(),
         };
         let mut store = Store::new(
-            self.engine,
+            pre.instance_pre().engine(),
             Data {
                 id: id.clone(),
                 api: manifest.api_version()?,

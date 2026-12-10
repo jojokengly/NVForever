@@ -102,12 +102,18 @@ type Cell = OnceLock<Result<Component, wasmtime::Error>>;
 
 pub(super) fn component(engine: &Engine) -> Result<Component> {
     // The untrusted bytes path never uses this cell. All Hosts share one
-    // Engine; the bundled script host has its own compiled component cell.
+    // script-host Engine; the bundled Luau script host has its own compiled component cell.
     static LUAU: Cell = OnceLock::new();
-    LUAU.get_or_init(|| Component::new(engine, bundled()))
+    let component = LUAU
+        .get_or_init(|| Component::new(engine, bundled()))
         .as_ref()
         .cloned()
-        .map_err(|e| anyhow::anyhow!("compile bundled script host: {e:#}"))
+        .map_err(|e| anyhow::anyhow!("compile bundled script host: {e:#}"))?;
+    ensure!(
+        Engine::same(component.engine(), engine),
+        "bundled script host engine mismatch"
+    );
+    Ok(component)
 }
 
 pub(super) async fn prepare(
