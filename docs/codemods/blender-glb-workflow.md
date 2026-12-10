@@ -54,8 +54,8 @@ FBX2glTF --binary --input input.fbx --output assets/meshes/output.glb
 
 ## Scale & Axis Conventions
 
-- **NVForever game-unit scale:** **`70` game units = `1.0` meter** (the same
-  scale used by `fnv-phys` and Fallout: New Vegas world coordinates).
+- **NVForever mesh authoring scale [design]:** use **`70` game units per metre**.
+  See [Code Mod mesh input](../spec-notes/codemod-mesh-input.md).
 - If you model in meters in Blender (`1.0` Blender unit = `1 m`), either scale
   the mesh by `70.0` before exporting OR pass `scale = 70.0` in
   `spawn_mesh_instance`'s `transform` (note `transform.scale` is validated in
