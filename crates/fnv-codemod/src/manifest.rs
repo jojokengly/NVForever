@@ -109,6 +109,8 @@ pub struct Manifest {
     pub description: String,
     #[serde(default)]
     pub permissions: BTreeSet<String>,
+    #[serde(default)]
+    pub script_permissions: BTreeSet<String>,
     pub function_prefix: String,
     #[serde(default)]
     pub load: Load,
@@ -228,6 +230,10 @@ impl Manifest {
                     manifest.scripts.is_empty(),
                     "scripts require runtime = \"script-host\" or \"luau\""
                 );
+                ensure!(
+                    manifest.script_permissions.is_empty(),
+                    "script-permissions require runtime = \"script-host\" or \"luau\""
+                );
             }
             Runtime::ScriptHost | Runtime::Luau => {
                 ensure!(
@@ -260,7 +266,11 @@ impl Manifest {
                 }
             }
         }
-        for permission in &manifest.permissions {
+        for permission in manifest
+            .permissions
+            .iter()
+            .chain(&manifest.script_permissions)
+        {
             crate::capabilities::validate_permission(api, permission)?;
         }
         for id in manifest
