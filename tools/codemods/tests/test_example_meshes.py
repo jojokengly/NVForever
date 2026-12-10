@@ -31,8 +31,11 @@ class ExampleMeshes(unittest.TestCase):
                 size, kind = struct.unpack_from("<I4s", data, 12)
                 self.assertEqual(kind, b"JSON")
                 document = json.loads(data[20:20 + size])
-                if "images" in document:
+                if path.name in {"bounty_kiosk.glb", "camp_beacon.glb", "mojave_buggy.glb"}:
                     self.assertEqual(document["images"][0]["mimeType"], "image/png")
+                elif path.name == "automaton.glb":
+                    self.assertNotIn("images", document)
+                    self.assertNotIn("textures", document)
                 nodes = {node["name"]: node for node in document["nodes"]}
                 if path.name == "bounty_kiosk.glb":
                     self.assertGreater(nodes["screen"]["translation"][1], nodes["pedestal"]["translation"][1])
@@ -63,6 +66,8 @@ class ExampleMeshes(unittest.TestCase):
         self.assertEqual(joint_names, ["Root", "Torso", "Head", "ShoulderR", "ElbowR", "HandR", "LegL", "LegR", "ArmL"])
         self.assertEqual({a["name"] for a in document["animations"]}, {"idle_sway", "arm_wave"})
         self.assertEqual([m["name"] for m in document["materials"]], ["SteelTeal", "CyanVisor", "AmberIkArm"])
+        self.assertNotIn("images", document)
+        self.assertNotIn("textures", document)
         for prim in document["meshes"][0]["primitives"]:
             self.assertIn("JOINTS_0", prim["attributes"])
             self.assertIn("WEIGHTS_0", prim["attributes"])
