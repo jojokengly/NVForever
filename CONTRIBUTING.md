@@ -126,6 +126,7 @@ people building the same thing:
    (cd engine && cargo clippy --release --locked --all-targets -- -D warnings)
    cargo deny check licenses advisories bans sources
    cargo deny --manifest-path engine/Cargo.toml check licenses advisories bans sources
+   python -m unittest discover -s tools/codemod_wasm
    python -m unittest discover -s parity-lab/tests
    python -m unittest discover -s tools/capture/tests
    python -m unittest discover -s tools/smoke/tests

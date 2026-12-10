@@ -234,6 +234,11 @@ cmd = ["cargo", "clippy", "--release", "--locked", "--all-targets", "--", "-D", 
 cwd = "engine"
 
 [[check]]
+name = "code mod wasm verification tests"
+paths = ["tools/codemod_wasm/", ".github/workflows/ci.yml"]
+cmd = ["python", "-m", "unittest", "discover", "-s", "tools/codemod_wasm"]
+
+[[check]]
 name = "parity-lab tests"
 paths = ["parity-lab/"]
 cmd = ["python", "-m", "unittest", "discover", "-s", "parity-lab/tests"]

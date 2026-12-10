@@ -3,12 +3,13 @@
 NVForever ships two unified `wasm32-wasip2` script-host components serving both
 `api = "0.1"` and `api = "0.2"` code mods:
 
-- `luau_host.wasm`: built from [the Luau Script Host guest](../luau-host/) (`mlua 0.12.3`, `luau0-src 0.24.1+luau748`, `wit-bindgen 0.64.0`)
-- `js_host.wasm`: built from [the QuickJS Script Host guest](../js-host/) (`rquickjs 0.15.0`, `rquickjs-sys 0.15.0`, `wit-bindgen 0.64.0`)
+- `luau_host.wasm`: corresponding source: [the Luau Script Host guest](../luau-host/) (`mlua 0.12.3`, `luau0-src 0.24.1+luau748`, `wit-bindgen 0.64.0`)
+- `js_host.wasm`: corresponding source: [the QuickJS Script Host guest](../js-host/) (`rquickjs 0.15.0`, `rquickjs-sys 0.15.0`, `wit-bindgen 0.64.0`)
 
-Each guest package's `Cargo.lock` pins its exact dependency tree. This file records
-the third-party license notices for the libraries linked into the checked-in
-`wasm32-wasip2` binaries.
+Each guest package's `Cargo.lock` pins its exact dependency tree. This file records third-party notices for components in the locked host dependency
+graphs and candidate toolchain runtime inputs. The exact linked contents and
+provenance of the checked-in binaries have not yet been fully established; see
+the linked-coverage limitation below.
 
 The [Apache-2.0 text](../../nvforever-codemod/LICENSE-APACHE) accompanies the SDK.
 
@@ -124,7 +125,64 @@ SOFTWARE.
 
 Licensed under MIT OR Apache-2.0 (see [Apache-2.0](../../nvforever-codemod/LICENSE-APACHE) and [MIT](../../nvforever-codemod/LICENSE-MIT)).
 
-## WASI SDK Runtime Libraries (`wasi-libc`, `libc++`, `libc++abi`, `libunwind` — WASI SDK 34.0)
 
-`wasi-libc` is licensed under Apache-2.0 WITH LLVM-exception, Apache-2.0, MIT, and BSD-2-Clause (musl / CloudABI portions).
-LLVM `libc++`, `libc++abi`, and `libunwind` are licensed under Apache-2.0 WITH LLVM-exception.
+## foldhash 0.2.0
+
+The locked QuickJS host dependency graph includes `foldhash 0.2.0` (Zlib). Its source notice follows.
+
+```text
+Copyright (c) 2024 Orson Peters
+
+This software is provided 'as-is', without any express or implied warranty. In
+no event will the authors be held liable for any damages arising from the use of
+this software.
+
+Permission is granted to anyone to use this software for any purpose, including
+commercial applications, and to alter it and redistribute it freely, subject to
+the following restrictions:
+
+1. The origin of this software must not be misrepresented; you must not claim
+    that you wrote the original software. If you use this software in a product,
+    an acknowledgment in the product documentation would be appreciated but is
+    not required.
+
+2. Altered source versions must be plainly marked as such, and must not be
+    misrepresented as being the original software.
+
+3. This notice may not be removed or altered from any source distribution.
+```
+
+## WASI SDK runtime source notices (candidate inputs)
+
+The documented SDK 34 rebuild environment identifies wasi-libc revision
+`2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13` and LLVM revision
+`895aa2c896ada719451be2e3673c83da8ddf1141`. It is not established that the
+checked-in Wasm was made with that environment. The pinned source texts are
+included here to preserve the applicable copyright, license and exception
+language; inclusion does not assert that any particular component was linked.
+
+- wasi-libc: [license overview](script-host-licenses/wasi-LICENSE),
+  [Apache-2.0 with LLVM exceptions](script-host-licenses/wasi-LICENSE-APACHE-LLVM),
+  [Apache-2.0](script-host-licenses/wasi-LICENSE-APACHE), and
+  [MIT](script-host-licenses/wasi-LICENSE-MIT).
+- wasi-libc third-party components: [cloudlibc BSD-2-Clause](script-host-licenses/wasi-cloudlibc-LICENSE),
+  [musl MIT copyright and notice](script-host-licenses/wasi-musl-COPYRIGHT),
+  [musl-fts BSD-3-Clause](script-host-licenses/wasi-musl-fts-COPYING) and
+  [its wasi-libc notice](script-host-licenses/wasi-musl-fts-NOTICE).
+  The upstream overview also identifies dlmalloc as CC0 and emmalloc as MIT;
+  their source-file notices require attribution assessment if included.
+- LLVM: [project license, including LLVM exception](script-host-licenses/llvm-LICENSE),
+  [libc++](script-host-licenses/llvm-libcxx-LICENSE),
+  [libc++abi](script-host-licenses/llvm-libcxxabi-LICENSE),
+  [libunwind](script-host-licenses/llvm-libunwind-LICENSE), and
+  [compiler-rt](script-host-licenses/llvm-compiler-rt-LICENSE).
+
+## Linked-coverage limitation
+
+Cargo lockfiles and target metadata identify resolved packages, including build
+and proc-macro dependencies; they do not establish the contents of the checked-in
+Wasm. Reconcile package-specific copyright and license notices with attributable
+build inputs and link maps, including Rust target support, before asserting that
+these notices are complete. Matching clean CI builds are intended to replace the current hosts and fixture.
+Do not claim complete linked coverage until build inputs and notices are reconciled. See the project's release
+evidence for the versioned inventory and verification status.
