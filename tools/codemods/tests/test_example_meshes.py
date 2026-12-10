@@ -22,7 +22,7 @@ class ExampleMeshes(unittest.TestCase):
                 subprocess.run([sys.executable, str(GENERATOR), "--output-root", out], check=True)
             a, b = Path(first), Path(second)
             outputs = sorted(a.rglob("*.glb"))
-            self.assertEqual(len(outputs), 3)
+            self.assertEqual(len(outputs), 4)
             for path in outputs:
                 data = path.read_bytes()
                 self.assertEqual(hashlib.sha256(data).digest(), hashlib.sha256((b / path.relative_to(a)).read_bytes()).digest())
@@ -31,7 +31,8 @@ class ExampleMeshes(unittest.TestCase):
                 size, kind = struct.unpack_from("<I4s", data, 12)
                 self.assertEqual(kind, b"JSON")
                 document = json.loads(data[20:20 + size])
-                self.assertEqual(document["images"][0]["mimeType"], "image/png")
+                if "images" in document:
+                    self.assertEqual(document["images"][0]["mimeType"], "image/png")
                 nodes = {node["name"]: node for node in document["nodes"]}
                 if path.name == "bounty_kiosk.glb":
                     self.assertGreater(nodes["screen"]["translation"][1], nodes["pedestal"]["translation"][1])
@@ -45,6 +46,26 @@ class ExampleMeshes(unittest.TestCase):
                     self.assertLess(nodes["wheel_fl"]["translation"][2], nodes["wheel_rl"]["translation"][2])
                     self.assertEqual(nodes["wheel_fl"]["translation"][1], nodes["wheel_rr"]["translation"][1])
 
+    def test_automaton_matches_checked_in_rig_asset(self):
+        import subprocess
+        import sys
+        root = Path(__file__).resolve().parents[3]
+        tracked = root / "examples/codemods/automaton-rig-showcase/assets/automaton.glb"
+        with tempfile.TemporaryDirectory() as out:
+            subprocess.run([sys.executable, str(GENERATOR), "--output-root", out], check=True)
+            generated = Path(out) / "automaton-rig-showcase/assets/automaton.glb"
+            data = generated.read_bytes()
+            self.assertEqual(hashlib.sha256(data).hexdigest(), hashlib.sha256(tracked.read_bytes()).hexdigest())
+        size = int.from_bytes(data[12:16], "little")
+        document = json.loads(data[20:20 + size])
+        skin = document["skins"][0]
+        joint_names = [document["nodes"][j]["name"] for j in skin["joints"]]
+        self.assertEqual(joint_names, ["Root", "Torso", "Head", "ShoulderR", "ElbowR", "HandR", "LegL", "LegR", "ArmL"])
+        self.assertEqual({a["name"] for a in document["animations"]}, {"idle_sway", "arm_wave"})
+        self.assertEqual([m["name"] for m in document["materials"]], ["SteelTeal", "CyanVisor", "AmberIkArm"])
+        for prim in document["meshes"][0]["primitives"]:
+            self.assertIn("JOINTS_0", prim["attributes"])
+            self.assertIn("WEIGHTS_0", prim["attributes"])
 
 if __name__ == "__main__":
     unittest.main()

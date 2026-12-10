@@ -1,3 +1,4 @@
+-- SPDX-License-Identifier: GPL-3.0-or-later
 -- Automaton Rig & IK Showcase (Code Mods 0.3 Pillar 5: anim-ik)
 -- Spawns a skinned & animated .glb automaton upright in Goodsprings right in
 -- front of the player, blends "idle_sway" + "arm_wave" clips, drives its amber
