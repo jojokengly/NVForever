@@ -558,7 +558,14 @@ mod tests {
 
     #[test]
     fn names_round_trip_in_wit_order() {
-        assert_eq!(HandleKind::ALL.len(), 21);
+        assert_eq!(HandleKind::ALL.map(HandleKind::name), [
+            "light", "beam", "rope", "particle-emitter", "decal", "mesh-instance",
+            "sound", "input-binding", "tether", "runtime-form", "world-reference",
+            "leveled-list-injection", "animation", "attached-prop", "ai-order",
+            "encounter-spawner", "dialogue-tree", "vehicle", "hud-element", "projectile",
+            "activator-prompt", "quest", "map-marker", "recipe", "vendor", "note",
+            "terminal", "status-effect", "vehicle-joint",
+        ]);
         for kind in HandleKind::ALL {
             assert_eq!(HandleKind::from_name(kind.name()), Some(kind));
         }

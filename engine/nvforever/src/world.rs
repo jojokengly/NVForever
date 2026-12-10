@@ -2025,6 +2025,7 @@ type CellLightingKey = (Option<u32>, Option<(u64, u64)>);
 /// `SetLightingTemplateTraitNumeric`, and `SetInteriorLightingTraitNumeric`). Unchanged
 /// frames neither resolve fields nor allocate; edits to unrelated cells/templates leave
 /// `SkyState` untouched.
+#[allow(clippy::too_many_arguments)]
 pub fn cell_lighting(
     mut travels: MessageReader<nvf_play::Travel>,
     swaps: Option<MessageReader<PlaceSwap>>,
