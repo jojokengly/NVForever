@@ -13,6 +13,7 @@ use std::ffi::CString;
 
 mod api;
 mod api_v02;
+mod api_v03;
 mod payload;
 
 #[allow(
@@ -21,12 +22,12 @@ mod payload;
 )]
 mod bindings {
     wit_bindgen::generate!({
-        path: "../../nvforever-codemod/wit-v02",
+        path: "../../nvforever-codemod/wit-v03",
         inline: r#"
         package nvforever:script-host;
 
         world sandbox {
-            include nvforever:api/rust-sdk-v02@0.2.0;
+            include nvforever:api/rust-sdk-v03@0.3.0;
             export prepare-scripts: func(files: list<tuple<string, list<u8>>>) -> result<_, string>;
         }
     "#,
@@ -71,6 +72,12 @@ mod bindings {
             "nvforever:api/rpg-economy@0.2.0": nvforever_codemod::v02::rpg_economy,
             "nvforever:api/status-effects@0.2.0": nvforever_codemod::v02::status_effects,
             "nvforever:api/vehicles@0.2.0": nvforever_codemod::v02::vehicles,
+            "nvforever:api/coop-net@0.3.0": nvforever_codemod::v03::coop_net,
+            "nvforever:api/world-builder@0.3.0": nvforever_codemod::v03::world_builder,
+            "nvforever:api/render-fx@0.3.0": nvforever_codemod::v03::render_fx,
+            "nvforever:api/mod-interop@0.3.0": nvforever_codemod::v03::mod_interop,
+            "nvforever:api/anim-ik@0.3.0": nvforever_codemod::v03::anim_ik,
+            "nvforever:api/events-v03@0.3.0": nvforever_codemod::v03::events_v03,
         },
     });
 }
@@ -81,6 +88,8 @@ const LIFECYCLE_EXPORTS: &[&str] = &[
     "onInit",
     "onEvent",
     "onEventV02",
+    "onEventV03",
+    "onInteropCall",
     "onPreDamage",
     "onDialogueChoice",
     "onCall",
@@ -88,6 +97,14 @@ const LIFECYCLE_EXPORTS: &[&str] = &[
     "onConfigChanged",
     "onShutdown",
 ];
+
+fn is_v02_or_newer() -> bool {
+    matches!(nvforever_codemod::codemod::api_version().as_str(), "0.2" | "0.3")
+}
+
+fn is_v03() -> bool {
+    nvforever_codemod::codemod::api_version() == "0.3"
+}
 
 /// Bounded QuickJS heap (Wasmtime StoreLimits enforces each mod's manifest memory-mb).
 const JS_MAX_MEMORY_BYTES: usize = 240 * 1024 * 1024;
@@ -178,7 +195,8 @@ impl ScriptHost {
         runtime.set_memory_limit(JS_MAX_MEMORY_BYTES);
         runtime.set_max_stack_size(JS_MAX_STACK_BYTES);
         let context = Context::full(&runtime).map_err(|e| e.to_string())?;
-        let is_v02 = nvforever_codemod::codemod::api_version() == "0.2";
+        let is_v02 = is_v02_or_newer();
+        let is_v03 = is_v03();
 
         let chunks = context.with(|ctx| -> Result<Vec<(String, CompiledChunk)>, String> {
             let nv = api::install(&ctx)
@@ -186,6 +204,11 @@ impl ScriptHost {
                 .map_err(format_caught)?;
             if is_v02 {
                 api_v02::install(&ctx, &nv)
+                    .catch(&ctx)
+                    .map_err(format_caught)?;
+            }
+            if is_v03 {
+                api_v03::install(&ctx, &nv)
                     .catch(&ctx)
                     .map_err(format_caught)?;
             }
@@ -249,7 +272,8 @@ impl ScriptHost {
                             .map_err(|e| format!("{name}: {}", format_caught(e)))?;
                         if let Ok(ns) = evaluated.namespace() {
                             let globals = ctx.globals();
-                            let is_v02 = nvforever_codemod::codemod::api_version() == "0.2";
+                            let is_v02 = is_v02_or_newer();
+                            let is_v03 = is_v03();
                             for &cb in LIFECYCLE_EXPORTS {
                                 if (cb == "onShutdown"
                                     || cb == "onEventV02"
@@ -257,6 +281,9 @@ impl ScriptHost {
                                     || cb == "onDialogueChoice")
                                     && !is_v02
                                 {
+                                    continue;
+                                }
+                                if (cb == "onEventV03" || cb == "onInteropCall") && !is_v03 {
                                     continue;
                                 }
                                 if let Ok(val) = ns.get::<_, JsValue>(cb) {
@@ -341,7 +368,7 @@ impl Guest for GuestHost {
     }
 
     fn on_event_v02(event: nvforever_codemod::v02::EventV02) {
-        if nvforever_codemod::codemod::api_version() == "0.2" {
+        if is_v02_or_newer() {
             log_error(with_host(|host| {
                 host.callback(
                     "onEventV02",
@@ -349,6 +376,45 @@ impl Guest for GuestHost {
                     |_, _| Ok(()),
                 )
             }));
+        }
+    }
+
+    fn on_event_v03(event: nvforever_codemod::v03::EventV03) {
+        if is_v03() {
+            log_error(with_host(|host| {
+                host.callback(
+                    "onEventV03",
+                    |ctx| api_v03::event_v03_args(ctx, event),
+                    |_, _| Ok(()),
+                )
+            }));
+        }
+    }
+
+    fn on_interop_call(
+        caller_mod_id: String,
+        fn_name: String,
+        payload: Vec<u8>,
+    ) -> Result<Vec<u8>, nvforever_codemod::types::Error> {
+        if !is_v03() {
+            return Err(nvforever_codemod::types::Error {
+                code: nvforever_codemod::types::ErrorCode::Denied,
+                message: "onInteropCall requires api = \"0.3\"".into(),
+            });
+        }
+        match with_host(|host| {
+            host.context.with(|ctx| {
+                api_v03::invoke_interop_call(&ctx, &caller_mod_id, &fn_name, &payload)
+                    .catch(&ctx)
+                    .map_err(format_caught)
+            })
+        }) {
+            Ok(Ok(bytes)) => Ok(bytes),
+            Ok(Err(err)) => Err(err),
+            Err(msg) => Err(nvforever_codemod::types::Error {
+                code: nvforever_codemod::types::ErrorCode::Failed,
+                message: msg,
+            }),
         }
     }
 
@@ -361,7 +427,7 @@ impl Guest for GuestHost {
             cancel: false,
             reflect_to_attacker: 0.0,
         };
-        if nvforever_codemod::codemod::api_version() != "0.2" {
+        if !is_v02_or_newer() {
             return pass;
         }
         match with_host(|host| {
@@ -390,7 +456,7 @@ impl Guest for GuestHost {
             audio_asset: None,
             duration_secs: 0.0,
         };
-        if nvforever_codemod::codemod::api_version() != "0.2" {
+        if !is_v02_or_newer() {
             return close;
         }
         match with_host(|host| {
@@ -457,7 +523,7 @@ impl Guest for GuestHost {
     fn on_visual_tick(_: f32) {}
 
     fn on_shutdown() {
-        if nvforever_codemod::codemod::api_version() == "0.2" {
+        if is_v02_or_newer() {
             log_error(with_host(|host| {
                 host.callback("onShutdown", |_| Ok(Vec::new()), |_, _| Ok(()))
             }));

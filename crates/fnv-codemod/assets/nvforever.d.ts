@@ -768,6 +768,313 @@ declare namespace NVForever {
     detachVehicleJoint(handle: OwnedHandle): void;
     setWinchLength(handle: OwnedHandle, restLength: number): void;
   }
+
+  // API 0.3 Pillar 1 (net.sync / events): Co-op & Multiplayer Mod Sync
+  export interface NetOwnedHandle {
+    readonly __netOwnedHandleBrand: unique symbol;
+  }
+
+  export type ModSyncStatus = "matching" | "missing" | "version-mismatch";
+  export type ReplicatedEntityKind = "weather" | "quest" | "vehicle" | "prop" | "custom";
+  export type EventKindV03 =
+    | "net-message"
+    | "replicated-state-changed"
+    | "replicated-entity-updated"
+    | "peer-joined"
+    | "peer-left"
+    | "portal-traversed"
+    | "interop-topic";
+
+  export interface PeerInfo {
+    peerId: number;
+    name: string;
+    isHost: boolean;
+    pingMs: number;
+  }
+
+  export interface ModSyncEntry {
+    peerId: number;
+    modId: string;
+    version: string;
+    sha256: string;
+    status: ModSyncStatus;
+  }
+
+  export interface LobbyStatus {
+    connected: boolean;
+    isHost: boolean;
+    localPeerId: number;
+    peers: PeerInfo[];
+    modSync: ModSyncEntry[];
+  }
+
+  export interface ReplicatedEntitySpec {
+    entityKey: string;
+    kind: ReplicatedEntityKind;
+    pos: Vec3;
+    rot: { x: number; y: number; z: number; w: number };
+    vel?: Vec3;
+    meta?: Uint8Array | number[] | string;
+  }
+
+  export interface ReplicatedEntityState {
+    entityKey: string;
+    ownerMod: string;
+    kind: ReplicatedEntityKind;
+    pos: Vec3;
+    rot: { x: number; y: number; z: number; w: number };
+    vel: Vec3;
+    meta: Uint8Array;
+    seq: number;
+  }
+
+  export interface CoopNetApi {
+    getLobbyStatus(): LobbyStatus;
+    sendToPeer(peerId: number, channel: string, payload: Uint8Array | number[] | string, reliable: boolean): void;
+    sendToHost(channel: string, payload: Uint8Array | number[] | string, reliable: boolean): void;
+    broadcast(channel: string, payload: Uint8Array | number[] | string, reliable: boolean): void;
+    setReplicatedState(tableKey: string, entryKey: string, value: Uint8Array | number[] | string): void;
+    deleteReplicatedState(tableKey: string, entryKey: string): void;
+    getReplicatedState(tableKey: string, entryKey: string): Uint8Array | null;
+    listReplicatedKeys(tableKey: string): string[];
+    registerReplicatedEntity(spec: ReplicatedEntitySpec): NetOwnedHandle;
+    updateReplicatedEntity(
+      handle: NetOwnedHandle,
+      pos: Vec3,
+      rot: { x: number; y: number; z: number; w: number },
+      vel: Vec3,
+      meta?: Uint8Array | number[] | string | null,
+    ): void;
+    removeReplicatedEntity(handle: NetOwnedHandle): void;
+    getReplicatedEntity(entityKey: string): ReplicatedEntityState | null;
+    listReplicatedEntities(): ReplicatedEntityState[];
+  }
+
+  export interface EventsV03Api {
+    subscribe(kind: EventKindV03): void;
+    unsubscribe(kind: EventKindV03): void;
+  }
+
+  // API 0.3 Pillar 2 (world.build): Zero-ESP Interiors, Door Portals, Navmesh & Terrain Sculpting
+  export interface WorldOwnedHandle { readonly __worldHandleBrand: unique symbol; }
+  export type TerrainBrushKind = "raise" | "lower" | "flatten" | "smooth";
+
+  export interface SpawnPoint { pos: Vec3; yaw: number; }
+
+  export interface InteriorCellSpec {
+    cellKey: string;
+    name: string;
+    boundsMin: Vec3;
+    boundsMax: Vec3;
+    ambientColor: Rgba;
+    ambientIntensity: number;
+    fogColor: Rgba;
+    fogNear: number;
+    fogFar: number;
+    ambientAudio?: string | null;
+    defaultSpawn: SpawnPoint;
+    shellAsset?: string | null;
+    allowFastTravel?: boolean;
+  }
+
+  export interface DoorPortalSpec {
+    portalKey: string;
+    srcCell?: string | null;
+    srcPos: Vec3;
+    srcRadius: number;
+    srcRef?: number | null;
+    dstCell?: string | null;
+    dstPos: Vec3;
+    dstYaw: number;
+    promptText: string;
+    visualAsset?: string | null;
+  }
+
+  export interface NavmeshQuad { p0: Vec3; p1: Vec3; p2: Vec3; p3: Vec3; }
+
+  export interface NavmeshRegionSpec {
+    regionKey: string;
+    cell?: string | null;
+    boundsMin: Vec3;
+    boundsMax: Vec3;
+    surfaces: NavmeshQuad[];
+  }
+
+  export interface TerrainSculptSpec {
+    brush: TerrainBrushKind;
+    center: Vec3;
+    radius: number;
+    deltaHeight: number;
+    falloff: number;
+    splatColor?: Rgba | null;
+  }
+
+  export interface WorldBuilderApi {
+    defineInteriorCell(spec: InteriorCellSpec): WorldOwnedHandle;
+    registerDoorPortal(spec: DoorPortalSpec): WorldOwnedHandle;
+    teleportToInterior(cellKey: string, pos?: Vec3 | null, yaw?: number | null): void;
+    exitInterior(): void;
+    bakeNavmeshRegion(spec: NavmeshRegionSpec): WorldOwnedHandle;
+    clearNavmeshRegion(handle: WorldOwnedHandle): void;
+    setTerrainSculptLayer(layer: string, spec: TerrainSculptSpec): void;
+    clearTerrainSculptLayer(layer: string): void;
+  }
+
+  // API 0.3 Pillar 3 (render.shader): Naga-Validated Post-Process Shaders, RTT Cameras & PBR Material Overrides
+  export interface RenderFxOwnedHandle { readonly __renderFxHandleBrand: unique symbol; }
+
+  export interface PostShaderSpec {
+    shaderKey: string;
+    wgslSource: string;
+    priority?: number;
+    params?: number[];
+  }
+
+  export interface RenderCameraSpec {
+    cameraKey: string;
+    pos: Vec3;
+    rot: Quat;
+    fovDeg: number;
+    width: number;
+    height: number;
+    updateHz: number;
+  }
+
+  export interface HudRttSpec {
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+    borderColor?: Rgba | null;
+    borderWidth?: number;
+    zOrder?: number;
+    label?: string | null;
+  }
+
+  export type MaterialTarget =
+    | { kind: "world-ref"; id: number }
+    | { kind: "mesh-handle"; handle: OwnedHandle }
+    | { kind: "form"; id: number }
+    | { kind: "global-wetness" };
+
+  export interface MaterialOverrideSpec {
+    target: MaterialTarget;
+    roughnessScale?: number | null;
+    metallicOverride?: number | null;
+    wetness?: number | null;
+    snowAmount?: number | null;
+    emissiveColor?: Rgba | null;
+    emissivePulseHz?: number | null;
+    hologramDissolve?: number | null;
+  }
+
+  export interface RenderFxApi {
+    registerPostShader(spec: PostShaderSpec): RenderFxOwnedHandle;
+    updatePostShaderUniforms(handle: RenderFxOwnedHandle, params: number[], enabled: boolean): void;
+    removePostShader(handle: RenderFxOwnedHandle): void;
+    createRenderCamera(spec: RenderCameraSpec): RenderFxOwnedHandle;
+    updateRenderCamera(handle: RenderFxOwnedHandle, pos: Vec3, rot: Quat, fovDeg: number, enabled: boolean): void;
+    bindRenderCameraToHud(camHandle: RenderFxOwnedHandle, rect: HudRttSpec): RenderFxOwnedHandle;
+    bindRenderCameraToMesh(camHandle: RenderFxOwnedHandle, meshHandle: OwnedHandle, partName?: string | null): void;
+    destroyRenderCamera(handle: RenderFxOwnedHandle): void;
+    setMaterialOverrideLayer(layer: string, spec: MaterialOverrideSpec): void;
+    clearMaterialOverrideLayer(layer: string): void;
+  }
+
+  // API 0.3 Pillar 4 (interop.export / interop.call): Mod-to-Mod Public Interop
+  export interface ExportedFnInfo {
+    modId: string;
+    fnName: string;
+    schemaHint: string;
+  }
+
+  export interface LoadedModInfo {
+    modId: string;
+    version: string;
+    api: string;
+  }
+
+  export interface ModInteropApi {
+    exportFunction(fnName: string, schemaHint?: string | null): void;
+    unexportFunction(fnName: string): void;
+    publishTopic(topic: string, payload: Uint8Array | string): number;
+    subscribeTopic(publisherModId: string, topic: string): void;
+    unsubscribeTopic(publisherModId: string, topic: string): void;
+    callMod(targetModId: string, fnName: string, payload: Uint8Array | string): Uint8Array;
+    listModExports(targetModId?: string | null): ExportedFnInfo[];
+    listLoadedMods(): LoadedModInfo[];
+    onInteropCall(
+      handler: ((callerModId: string, fnName: string, payload: Uint8Array) => Uint8Array | string) | null | undefined,
+    ): void;
+  }
+
+  // API 0.3 Pillar 5 (anim.rig): Skinned glTF Rigs, Procedural IK & Active Ragdolls
+  export interface AnimIkOwnedHandle {
+    readonly __brand: "AnimIkOwnedHandle";
+  }
+
+  export interface SkinnedRigSpec {
+    assetPath: string;
+    pos: Vec3;
+    rot?: Quat;
+    scale?: number;
+    initialClip?: string | null;
+    looping?: boolean;
+    speed?: number;
+  }
+
+  export type IkSolver = "two-bone" | "fabrik";
+  export type IkLimb = "left-arm" | "right-arm" | "left-leg" | "right-leg" | "head-look" | "custom-chain";
+  export type IkSubject =
+    | { kind: "actor"; id: number }
+    | { kind: "rig"; handle: AnimIkOwnedHandle };
+
+  export interface IkTargetSpec {
+    subject: IkSubject;
+    solver: IkSolver;
+    limb: IkLimb;
+    chainBones?: string[];
+    targetPos: Vec3;
+    poleVec?: Vec3 | null;
+    weight?: number;
+    iterations?: number;
+  }
+
+  export type RagdollBoneGroup = "upper-body" | "head" | "left-arm" | "right-arm" | "torso" | "full-body";
+
+  export interface ActiveRagdollSpec {
+    actor: number;
+    boneGroup: RagdollBoneGroup;
+    blendWeight: number;
+    stiffness: number;
+    damping: number;
+    maxAngleDeg: number;
+  }
+
+  export interface AnimIkApi {
+    spawnSkinnedRig(spec: SkinnedRigSpec): AnimIkOwnedHandle;
+    setRigTransform(handle: AnimIkOwnedHandle, pos: Vec3, rot: Quat, scale: number): void;
+    playRigClip(handle: AnimIkOwnedHandle, clipName: string, weight: number, speed: number, looping: boolean, blendSecs: number): void;
+    stopRigClip(handle: AnimIkOwnedHandle, clipName: string, blendOutSecs: number): void;
+    setRigJointOverride(handle: AnimIkOwnedHandle, jointName: string, rotEulerDeg: Vec3, posOffset: Vec3, weight: number): void;
+    clearRigJointOverride(handle: AnimIkOwnedHandle, jointName: string): void;
+    destroySkinnedRig(handle: AnimIkOwnedHandle): void;
+    setIkTarget(layer: string, spec: IkTargetSpec): void;
+    clearIkTarget(layer: string): void;
+    clearAllIkTargets(): void;
+    setActiveRagdoll(layer: string, spec: ActiveRagdollSpec): void;
+    impulseActiveRagdoll(actor: number, boneGroup: RagdollBoneGroup, impulse: Vec3, durationSecs: number): void;
+    clearActiveRagdoll(layer: string): void;
+  }
+
+  export interface Api {
+    readonly coopNet?: CoopNetApi;
+    readonly worldBuilder?: WorldBuilderApi;
+    readonly renderFx?: RenderFxApi;
+    readonly modInterop?: ModInteropApi;
+    readonly animIk?: AnimIkApi;
+    readonly eventsV03?: EventsV03Api;
+  }
 }
 
 declare const nvforever: NVForever.Api;
@@ -777,6 +1084,12 @@ declare const nvf: NVForever.Api;
 declare function onInit(): void;
 declare function onEvent(kind: NVForever.EventKind, data: Record<string, unknown>): void;
 declare function onEventV02(kind: NVForever.EventKindV02, data: Record<string, unknown>): void;
+declare function onEventV03(event: Record<string, unknown>): void;
+declare function onInteropCall(
+  callerModId: string,
+  fnName: string,
+  payload: Uint8Array,
+): Uint8Array | string;
 declare function onPreDamage(event: NVForever.PreDamageEvent): NVForever.DamageDecision | void;
 declare function onDialogueChoice(event: NVForever.DialogueChoiceEvent): NVForever.DialogueResponse | void;
 declare function onCall(

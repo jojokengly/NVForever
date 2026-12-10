@@ -688,3 +688,293 @@ declare vehicles: {
     detach_vehicle_joint: (handle: OwnedHandle) -> (boolean?, HostError?),
     set_winch_length: (handle: OwnedHandle, rest_length: number) -> (boolean?, HostError?),
 }
+
+--- API 0.3 Pillar 1 (net.sync / events): Co-op & Multiplayer Mod Sync ---
+declare class NetOwnedHandle end
+
+type ModSyncStatus = "matching" | "missing" | "version-mismatch"
+type ReplicatedEntityKind = "weather" | "quest" | "vehicle" | "prop" | "custom"
+type EventKindV03 =
+    | "net-message"
+    | "replicated-state-changed"
+    | "replicated-entity-updated"
+    | "peer-joined"
+    | "peer-left"
+    | "portal-traversed"
+    | "interop-topic"
+
+type PeerInfo = {
+    peer_id: number,
+    name: string,
+    is_host: boolean,
+    ping_ms: number,
+}
+
+type ModSyncEntry = {
+    peer_id: number,
+    mod_id: string,
+    version: string,
+    sha256: string,
+    status: ModSyncStatus,
+}
+
+type LobbyStatus = {
+    connected: boolean,
+    is_host: boolean,
+    local_peer_id: number,
+    peers: { PeerInfo },
+    mod_sync: { ModSyncEntry },
+}
+
+type ReplicatedEntitySpec = {
+    entity_key: string,
+    kind: ReplicatedEntityKind,
+    pos: Vec3,
+    rot: { x: number, y: number, z: number, w: number },
+    vel: Vec3?,
+    meta: string?,
+}
+
+type ReplicatedEntityState = {
+    entity_key: string,
+    owner_mod: string,
+    kind: ReplicatedEntityKind,
+    pos: Vec3,
+    rot: { x: number, y: number, z: number, w: number },
+    vel: Vec3,
+    meta: string,
+    seq: number,
+}
+
+declare coop_net: {
+    get_lobby_status: () -> LobbyStatus,
+    send_to_peer: (peer_id: number, channel: string, payload: string, reliable: boolean) -> (boolean?, HostError?),
+    send_to_host: (channel: string, payload: string, reliable: boolean) -> (boolean?, HostError?),
+    broadcast: (channel: string, payload: string, reliable: boolean) -> (boolean?, HostError?),
+    set_replicated_state: (table_key: string, entry_key: string, value: string) -> (boolean?, HostError?),
+    delete_replicated_state: (table_key: string, entry_key: string) -> (boolean?, HostError?),
+    get_replicated_state: (table_key: string, entry_key: string) -> string?,
+    list_replicated_keys: (table_key: string) -> { string },
+    register_replicated_entity: (spec: ReplicatedEntitySpec) -> (NetOwnedHandle?, HostError?),
+    update_replicated_entity: (handle: NetOwnedHandle, pos: Vec3, rot: { x: number, y: number, z: number, w: number }, vel: Vec3, meta: string?) -> (boolean?, HostError?),
+    remove_replicated_entity: (handle: NetOwnedHandle) -> (boolean?, HostError?),
+    get_replicated_entity: (entity_key: string) -> ReplicatedEntityState?,
+    list_replicated_entities: () -> { ReplicatedEntityState },
+}
+
+declare events_v03: {
+    subscribe: (kind: EventKindV03) -> (),
+    unsubscribe: (kind: EventKindV03) -> (),
+}
+
+--- API 0.3 Pillar 2 (world.build): Zero-ESP Interiors, Door Portals, Navmesh & Terrain Sculpting ---
+
+export type WorldOwnedHandle = typeof(newproxy())
+export type TerrainBrushKind = "raise" | "lower" | "flatten" | "smooth"
+
+type SpawnPoint = { pos: Vec3, yaw: number }
+
+type InteriorCellSpec = {
+    cell_key: string,
+    name: string,
+    bounds_min: Vec3,
+    bounds_max: Vec3,
+    ambient_color: Rgba,
+    ambient_intensity: number,
+    fog_color: Rgba,
+    fog_near: number,
+    fog_far: number,
+    ambient_audio: string?,
+    default_spawn: SpawnPoint,
+    shell_asset: string?,
+    allow_fast_travel: boolean?,
+}
+
+type DoorPortalSpec = {
+    portal_key: string,
+    src_cell: string?,
+    src_pos: Vec3,
+    src_radius: number,
+    src_ref: number?,
+    dst_cell: string?,
+    dst_pos: Vec3,
+    dst_yaw: number,
+    prompt_text: string,
+    visual_asset: string?,
+}
+
+type NavmeshQuad = { p0: Vec3, p1: Vec3, p2: Vec3, p3: Vec3 }
+
+type NavmeshRegionSpec = {
+    region_key: string,
+    cell: string?,
+    bounds_min: Vec3,
+    bounds_max: Vec3,
+    surfaces: { NavmeshQuad },
+}
+
+type TerrainSculptSpec = {
+    brush: TerrainBrushKind,
+    center: Vec3,
+    radius: number,
+    delta_height: number,
+    falloff: number,
+    splat_color: Rgba?,
+}
+
+declare world_builder: {
+    define_interior_cell: (spec: InteriorCellSpec) -> (WorldOwnedHandle?, HostError?),
+    register_door_portal: (spec: DoorPortalSpec) -> (WorldOwnedHandle?, HostError?),
+    teleport_to_interior: (cell_key: string, pos: Vec3?, yaw: number?) -> (boolean?, HostError?),
+    exit_interior: () -> (boolean?, HostError?),
+    bake_navmesh_region: (spec: NavmeshRegionSpec) -> (WorldOwnedHandle?, HostError?),
+    clear_navmesh_region: (handle: WorldOwnedHandle) -> (boolean?, HostError?),
+    set_terrain_sculpt_layer: (layer: string, spec: TerrainSculptSpec) -> (boolean?, HostError?),
+    clear_terrain_sculpt_layer: (layer: string) -> (boolean?, HostError?),
+}
+
+--- API 0.3 Pillar 3 (render.shader): Naga-Validated Post-Process Shaders, RTT Cameras & PBR Material Overrides ---
+
+export type RenderFxOwnedHandle = typeof(newproxy())
+
+type PostShaderSpec = {
+    shader_key: string,
+    wgsl_source: string,
+    priority: number?,
+    params: { number }?,
+}
+
+type RenderCameraSpec = {
+    camera_key: string,
+    pos: Vec3,
+    rot: Quat,
+    fov_deg: number,
+    width: number,
+    height: number,
+    update_hz: number,
+}
+
+type HudRttSpec = {
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    border_color: Rgba?,
+    border_width: number?,
+    z_order: number?,
+    label: string?,
+}
+
+type MaterialTarget =
+    { kind: "world-ref", id: number }
+    | { kind: "mesh-handle", handle: OwnedHandle }
+    | { kind: "form", id: number }
+    | { kind: "global-wetness" }
+
+type MaterialOverrideSpec = {
+    target: MaterialTarget,
+    roughness_scale: number?,
+    metallic_override: number?,
+    wetness: number?,
+    snow_amount: number?,
+    emissive_color: Rgba?,
+    emissive_pulse_hz: number?,
+    hologram_dissolve: number?,
+}
+
+declare render_fx: {
+    register_post_shader: (spec: PostShaderSpec) -> (RenderFxOwnedHandle?, HostError?),
+    update_post_shader_uniforms: (handle: RenderFxOwnedHandle, params: { number }, enabled: boolean) -> (boolean?, HostError?),
+    remove_post_shader: (handle: RenderFxOwnedHandle) -> (boolean?, HostError?),
+    create_render_camera: (spec: RenderCameraSpec) -> (RenderFxOwnedHandle?, HostError?),
+    update_render_camera: (handle: RenderFxOwnedHandle, pos: Vec3, rot: Quat, fov_deg: number, enabled: boolean) -> (boolean?, HostError?),
+    bind_render_camera_to_hud: (cam_handle: RenderFxOwnedHandle, rect: HudRttSpec) -> (RenderFxOwnedHandle?, HostError?),
+    bind_render_camera_to_mesh: (cam_handle: RenderFxOwnedHandle, mesh_handle: OwnedHandle, part_name: string?) -> (boolean?, HostError?),
+    destroy_render_camera: (handle: RenderFxOwnedHandle) -> (boolean?, HostError?),
+    set_material_override_layer: (layer: string, spec: MaterialOverrideSpec) -> (boolean?, HostError?),
+    clear_material_override_layer: (layer: string) -> (boolean?, HostError?),
+}
+
+--- API 0.3 Pillar 4 (interop.export / interop.call): Mod-to-Mod Public Interop ---
+
+type ExportedFnInfo = {
+    mod_id: string,
+    fn_name: string,
+    schema_hint: string,
+}
+
+type LoadedModInfo = {
+    mod_id: string,
+    version: string,
+    api: string,
+}
+
+declare mod_interop: {
+    export_function: (fn_name: string, schema_hint: string?) -> (boolean?, HostError?),
+    unexport_function: (fn_name: string) -> (boolean?, HostError?),
+    publish_topic: (topic: string, payload: string | { number }) -> (number?, HostError?),
+    subscribe_topic: (publisher_mod_id: string, topic: string) -> (boolean?, HostError?),
+    unsubscribe_topic: (publisher_mod_id: string, topic: string) -> (boolean?, HostError?),
+    call_mod: (target_mod_id: string, fn_name: string, payload: string | { number }) -> (string?, HostError?),
+    list_mod_exports: (target_mod_id: string?) -> { ExportedFnInfo },
+    list_loaded_mods: () -> { LoadedModInfo },
+    on_interop_call: (handler: ((caller_mod_id: string, fn_name: string, payload: string) -> (string | { number } | nil, string?))?) -> (),
+}
+
+--- API 0.3 Pillar 5 (anim.rig): Skinned glTF Rigs, Procedural IK & Active Ragdolls ---
+
+type AnimIkOwnedHandle = any
+
+type SkinnedRigSpec = {
+    asset_path: string,
+    pos: Vec3,
+    rot: Quat?,
+    scale: number?,
+    initial_clip: string?,
+    looping: boolean?,
+    speed: number?,
+}
+
+type IkSolver = "two-bone" | "fabrik"
+type IkLimb = "left-arm" | "right-arm" | "left-leg" | "right-leg" | "head-look" | "custom-chain"
+type IkSubject =
+    { kind: "actor", id: number }
+    | { kind: "rig", handle: AnimIkOwnedHandle }
+
+type IkTargetSpec = {
+    subject: IkSubject,
+    solver: IkSolver,
+    limb: IkLimb,
+    chain_bones: { string }?,
+    target_pos: Vec3,
+    pole_vec: Vec3?,
+    weight: number?,
+    iterations: number?,
+}
+
+type RagdollBoneGroup = "upper-body" | "head" | "left-arm" | "right-arm" | "torso" | "full-body"
+
+type ActiveRagdollSpec = {
+    actor: number,
+    bone_group: RagdollBoneGroup,
+    blend_weight: number,
+    stiffness: number,
+    damping: number,
+    max_angle_deg: number,
+}
+
+declare anim_ik: {
+    spawn_skinned_rig: (spec: SkinnedRigSpec) -> (AnimIkOwnedHandle?, HostError?),
+    set_rig_transform: (handle: AnimIkOwnedHandle, pos: Vec3, rot: Quat, scale: number) -> (boolean?, HostError?),
+    play_rig_clip: (handle: AnimIkOwnedHandle, clip_name: string, weight: number, speed: number, looping: boolean, blend_secs: number) -> (boolean?, HostError?),
+    stop_rig_clip: (handle: AnimIkOwnedHandle, clip_name: string, blend_out_secs: number) -> (boolean?, HostError?),
+    set_rig_joint_override: (handle: AnimIkOwnedHandle, joint_name: string, rot_euler_deg: Vec3, pos_offset: Vec3, weight: number) -> (boolean?, HostError?),
+    clear_rig_joint_override: (handle: AnimIkOwnedHandle, joint_name: string) -> (boolean?, HostError?),
+    destroy_skinned_rig: (handle: AnimIkOwnedHandle) -> (boolean?, HostError?),
+    set_ik_target: (layer: string, spec: IkTargetSpec) -> (boolean?, HostError?),
+    clear_ik_target: (layer: string) -> (boolean?, HostError?),
+    clear_all_ik_targets: () -> (boolean?, HostError?),
+    set_active_ragdoll: (layer: string, spec: ActiveRagdollSpec) -> (boolean?, HostError?),
+    impulse_active_ragdoll: (actor: number, bone_group: RagdollBoneGroup, impulse: Vec3, duration_secs: number) -> (boolean?, HostError?),
+    clear_active_ragdoll: (layer: string) -> (boolean?, HostError?),
+}

@@ -1972,6 +1972,7 @@ pub fn travel(
     args: Res<crate::Args>,
     script: Option<Res<nvf_play::script::ScriptState>>,
     (seamless, slots, current, children, layered): TravelSlots,
+    p3b: Option<Res<nvf_play::codemod_p3b::Phase3bBridge>>,
 ) {
     let Some(t) = msgs.read().last().copied() else { return };
     streamer.travels += 1;
@@ -1999,7 +2000,10 @@ pub fn travel(
     streamer.interior = t.interior;
     streamer.arrival = t.interior.is_none().then(|| cell_of(t.feet[0], t.feet[1]));
     let game = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game);
-    sky.set_interior(t.interior.and_then(|id| effective_cell_lighting(&world, game, id)));
+    sky.set_interior(t.interior.and_then(|id| {
+        effective_cell_lighting(&world, game, id)
+            .or_else(|| p3b.as_deref().and_then(|b| crate::codemod_world_builder::zero_esp_cell_lighting(b, id)))
+    }));
     sky.interior_grade = t.interior.and_then(|id| crate::sky::SkyState::cell_grade(world.lo, world.schema, id));
     lod.set_enabled(&mut commands, t.interior.is_none() && !args.no_lod);
 }
@@ -2027,6 +2031,7 @@ pub fn cell_lighting(
     streamer: Res<Streamer>,
     world: Res<WorldData>,
     script: Option<Res<nvf_play::script::ScriptState>>,
+    p3b: Option<Res<nvf_play::codemod_p3b::Phase3bBridge>>,
     mut sky: ResMut<crate::sky::SkyState>,
     mut seen: Local<Option<CellLightingKey>>,
 ) {
@@ -2038,7 +2043,10 @@ pub fn cell_lighting(
         return;
     }
     *seen = Some(key);
-    let light = streamer.interior.and_then(|cell| effective_cell_lighting(&world, game, cell));
+    let light = streamer.interior.and_then(|cell| {
+        effective_cell_lighting(&world, game, cell)
+            .or_else(|| p3b.as_deref().and_then(|b| crate::codemod_world_builder::zero_esp_cell_lighting(b, cell)))
+    });
     if sky.interior != light {
         sky.set_interior(light);
     }

@@ -1765,13 +1765,17 @@ mod tests {
         let vanilla_armor = FormId(0x0000_1234);
         let runtime_ammo = FormId(0xFE7F_8005);
 
-        let mut orig_w = WeaponStats::default();
-        orig_w.base_damage = 30;
+        let orig_w = WeaponStats {
+            base_damage: 30,
+            ..Default::default()
+        };
         forms.weapons.insert(vanilla_weap, orig_w);
         forms.sigs.insert(vanilla_weap, *b"WEAP");
 
-        let mut orig_ar = ArmorStats::default();
-        orig_ar.dt = 12.0;
+        let orig_ar = ArmorStats {
+            dt: 12.0,
+            ..Default::default()
+        };
         forms.armor.insert(vanilla_armor, orig_ar);
         forms.sigs.insert(vanilla_armor, *b"ARMO");
 
@@ -1784,9 +1788,11 @@ mod tests {
         patched_ar.dt = 28.0;
         forms.upsert_runtime_armor(vanilla_armor, patched_ar);
 
-        let mut new_ammo = AmmoStats::default();
-        new_ammo.value = 12;
-        new_ammo.projectiles_per_shot = 3;
+        let new_ammo = AmmoStats {
+            value: 12,
+            projectiles_per_shot: 3,
+            ..Default::default()
+        };
         forms.upsert_runtime_ammo(runtime_ammo, new_ammo);
 
         // Both direct map lookups (`weapons.get` / `ammo.get` / `armor.get`) and helper methods see the live overlay,
@@ -1806,7 +1812,7 @@ mod tests {
         forms.remove_runtime_form(runtime_ammo);
         assert_eq!(forms.weapons.get(&vanilla_weap).unwrap().base_damage, 30);
         assert_eq!(forms.armor.get(&vanilla_armor).unwrap().dt, 12.0);
-        assert!(forms.ammo.get(&runtime_ammo).is_none());
-        assert!(forms.sigs.get(&runtime_ammo).is_none());
+        assert!(!forms.ammo.contains_key(&runtime_ammo));
+        assert!(!forms.sigs.contains_key(&runtime_ammo));
     }
 }

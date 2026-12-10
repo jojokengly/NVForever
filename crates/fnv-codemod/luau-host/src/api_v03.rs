@@ -1,0 +1,1499 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Luau API 0.3 Pillar 1 modules (`coop_net`, `events_v03`), installed strictly
+//! when `codemod.api-version() == "0.3"`.
+//!
+//! Host errors return `nil, { code = "...", message = "..." }` with the WIT
+//! error-code spelling. Wrong Luau argument types raise a Luau error.
+
+use mlua::{AnyUserData, Error, Lua, LuaString, MultiValue, Result, Table, UserData, Value};
+use nvforever_codemod::types::{Error as HostError, ErrorCode, Vec3};
+use nvforever_codemod::v02::{Quat, Rgba};
+use nvforever_codemod::v03::{
+    anim_ik, coop_net, events_v03, mod_interop, render_fx, world_builder, ActiveRagdollSpec,
+    AnimIkOwnedHandle, DoorPortalSpec, EventKindV03, EventV03, ExportedFnInfo, HudRttSpec,
+    IkLimb, IkSolver, IkSubject, IkTargetSpec, InteriorCellSpec, LoadedModInfo, LobbyStatus,
+    MaterialOverrideSpec, MaterialTarget, ModSyncEntry, NavmeshQuad, NavmeshRegionSpec,
+    NetOwnedHandle, PeerInfo, PostShaderSpec, RagdollBoneGroup, RenderCameraSpec,
+    RenderFxOwnedHandle, ReplicatedEntityKind, ReplicatedEntitySpec, ReplicatedEntityState,
+    SkinnedRigSpec, SpawnPoint, TerrainBrushKind, TerrainSculptSpec, WorldOwnedHandle,
+};
+
+#[derive(Clone, Copy)]
+struct NetHandle(NetOwnedHandle);
+
+impl UserData for NetHandle {}
+
+#[derive(Clone, Copy)]
+struct WorldHandle(WorldOwnedHandle);
+
+impl UserData for WorldHandle {}
+
+#[derive(Clone, Copy)]
+struct RenderFxHandle(RenderFxOwnedHandle);
+
+impl UserData for RenderFxHandle {}
+
+#[derive(Clone, Copy)]
+struct AnimIkHandle(AnimIkOwnedHandle);
+
+impl UserData for AnimIkHandle {}
+
+fn wrap_anim_ik_handle(lua: &Lua, h: AnimIkOwnedHandle) -> Result<MultiValue> {
+    let ud: AnyUserData = lua.create_userdata(AnimIkHandle(h))?;
+    Ok(MultiValue::from_iter([Value::UserData(ud)]))
+}
+
+fn extract_anim_ik_handle(value: &Value) -> Result<AnimIkOwnedHandle> {
+    match value {
+        Value::UserData(ud) => ud
+            .borrow::<AnimIkHandle>()
+            .map(|h| h.0)
+            .map_err(|_| Error::runtime("expected an anim_ik handle")),
+        _ => Err(Error::runtime("expected an anim_ik handle")),
+    }
+}
+
+fn parse_ik_solver(name: &str) -> Result<IkSolver> {
+    match name {
+        "two-bone" => Ok(IkSolver::TwoBone),
+        "fabrik" => Ok(IkSolver::Fabrik),
+        _ => Err(Error::runtime(format!("unknown ik solver {name:?}"))),
+    }
+}
+
+fn parse_ik_limb(name: &str) -> Result<IkLimb> {
+    match name {
+        "left-arm" => Ok(IkLimb::LeftArm),
+        "right-arm" => Ok(IkLimb::RightArm),
+        "left-leg" => Ok(IkLimb::LeftLeg),
+        "right-leg" => Ok(IkLimb::RightLeg),
+        "head-look" => Ok(IkLimb::HeadLook),
+        "custom-chain" => Ok(IkLimb::CustomChain),
+        _ => Err(Error::runtime(format!("unknown ik limb {name:?}"))),
+    }
+}
+
+fn parse_ragdoll_bone_group(name: &str) -> Result<RagdollBoneGroup> {
+    match name {
+        "upper-body" => Ok(RagdollBoneGroup::UpperBody),
+        "head" => Ok(RagdollBoneGroup::Head),
+        "left-arm" => Ok(RagdollBoneGroup::LeftArm),
+        "right-arm" => Ok(RagdollBoneGroup::RightArm),
+        "torso" => Ok(RagdollBoneGroup::Torso),
+        "full-body" => Ok(RagdollBoneGroup::FullBody),
+        _ => Err(Error::runtime(format!("unknown ragdoll bone group {name:?}"))),
+    }
+}
+
+fn parse_string_list(v: &Value, field: &str) -> Result<Vec<String>> {
+    match v {
+        Value::Nil => Ok(Vec::new()),
+        Value::Table(t) => {
+            let mut out = Vec::new();
+            for item in t.clone().sequence_values::<Value>() {
+                match item? {
+                    Value::String(s) => out.push(s.to_str()?.to_owned()),
+                    _ => return Err(Error::runtime(format!("expected string element in {field}"))),
+                }
+            }
+            Ok(out)
+        }
+        _ => Err(Error::runtime(format!("expected array table for {field}"))),
+    }
+}
+
+fn wrap_render_fx_handle(lua: &Lua, h: RenderFxOwnedHandle) -> Result<MultiValue> {
+    let ud: AnyUserData = lua.create_userdata(RenderFxHandle(h))?;
+    Ok(MultiValue::from_iter([Value::UserData(ud)]))
+}
+
+fn extract_render_fx_handle(value: &Value) -> Result<RenderFxOwnedHandle> {
+    match value {
+        Value::UserData(ud) => ud
+            .borrow::<RenderFxHandle>()
+            .map(|h| h.0)
+            .map_err(|_| Error::runtime("expected a render_fx handle")),
+        _ => Err(Error::runtime("expected a render_fx handle")),
+    }
+}
+
+fn checked_i32(v: &Value, field: &str) -> Result<i32> {
+    match v {
+        Value::Integer(n) => i32::try_from(*n)
+            .map_err(|_| Error::runtime(format!("{field} must be an i32 integer"))),
+        Value::Number(n) => {
+            if !n.is_finite() || n.fract() != 0.0 || *n < f64::from(i32::MIN) || *n > f64::from(i32::MAX) {
+                return Err(Error::runtime(format!("{field} must be an i32 integer")));
+            }
+            Ok(*n as i32)
+        }
+        _ => Err(Error::runtime(format!("expected integer for {field}"))),
+    }
+}
+
+fn parse_f32_list(v: &Value, field: &str) -> Result<Vec<f32>> {
+    match v {
+        Value::Nil => Ok(Vec::new()),
+        Value::Table(t) => {
+            let mut out = Vec::new();
+            for item in t.clone().sequence_values::<Value>() {
+                let val = item?;
+                out.push(checked_f32(&val, field)?);
+            }
+            Ok(out)
+        }
+        _ => Err(Error::runtime(format!("expected array table for {field}"))),
+    }
+}
+
+fn opt_checked_f32(t: &Table, key: &str) -> Result<Option<f32>> {
+    match t.get::<Value>(key)? {
+        Value::Nil => Ok(None),
+        v => Ok(Some(checked_f32(&v, key)?)),
+    }
+}
+
+fn code(code: ErrorCode) -> &'static str {
+    match code {
+        ErrorCode::NotFound => "not-found",
+        ErrorCode::WrongType => "wrong-type",
+        ErrorCode::NotLoaded => "not-loaded",
+        ErrorCode::InvalidArg => "invalid-arg",
+        ErrorCode::Denied => "denied",
+        ErrorCode::WrongStage => "wrong-stage",
+        ErrorCode::Failed => "failed",
+    }
+}
+
+fn error_table(lua: &Lua, error: HostError) -> Result<Table> {
+    let table = lua.create_table()?;
+    table.set("code", code(error.code))?;
+    table.set("message", error.message)?;
+    Ok(table)
+}
+
+fn multi_err(lua: &Lua, error: HostError) -> Result<MultiValue> {
+    Ok(MultiValue::from_iter([
+        Value::Nil,
+        Value::Table(error_table(lua, error)?),
+    ]))
+}
+
+fn multi_ok_unit() -> Result<MultiValue> {
+    Ok(MultiValue::from_iter([Value::Boolean(true)]))
+}
+
+fn wrap_handle(lua: &Lua, h: NetOwnedHandle) -> Result<MultiValue> {
+    let ud: AnyUserData = lua.create_userdata(NetHandle(h))?;
+    Ok(MultiValue::from_iter([Value::UserData(ud)]))
+}
+
+fn extract_handle(value: &Value) -> Result<NetOwnedHandle> {
+    match value {
+        Value::UserData(ud) => ud
+            .borrow::<NetHandle>()
+            .map(|h| h.0)
+            .map_err(|_| Error::runtime("expected a coop_net replicated-entity handle")),
+        _ => Err(Error::runtime("expected a coop_net replicated-entity handle")),
+    }
+}
+
+fn checked_u32(v: &Value, field: &str) -> Result<u32> {
+    match v {
+        Value::Integer(n) => u32::try_from(*n)
+            .map_err(|_| Error::runtime(format!("{field} must be a non-negative u32 integer"))),
+        Value::Number(n) => {
+            if !n.is_finite() || n.fract() != 0.0 || *n < 0.0 || *n > f64::from(u32::MAX) {
+                return Err(Error::runtime(format!(
+                    "{field} must be a non-negative u32 integer"
+                )));
+            }
+            Ok(*n as u32)
+        }
+        _ => Err(Error::runtime(format!("expected integer for {field}"))),
+    }
+}
+
+fn checked_f32(v: &Value, field: &str) -> Result<f32> {
+    match v {
+        Value::Number(n) => {
+            if !n.is_finite() || *n < f64::from(f32::MIN) || *n > f64::from(f32::MAX) {
+                return Err(Error::runtime(format!("{field} must be a finite f32")));
+            }
+            Ok(*n as f32)
+        }
+        Value::Integer(n) => Ok(*n as f32),
+        _ => Err(Error::runtime(format!("expected number for {field}"))),
+    }
+}
+
+fn parse_bytes(v: &Value, field: &str) -> Result<Vec<u8>> {
+    match v {
+        Value::String(s) => Ok(s.as_bytes().to_vec()),
+        Value::Table(t) => {
+            let mut out = Vec::new();
+            for item in t.sequence_values::<Value>() {
+                let b = checked_u32(&item?, field)?;
+                let byte = u8::try_from(b)
+                    .map_err(|_| Error::runtime(format!("{field} byte out of 0..=255 range")))?;
+                out.push(byte);
+            }
+            Ok(out)
+        }
+        _ => Err(Error::runtime(format!(
+            "expected string or byte array for {field}"
+        ))),
+    }
+}
+
+fn parse_vec3(v: &Value, field: &str) -> Result<Vec3> {
+    let Value::Table(t) = v else {
+        return Err(Error::runtime(format!("expected vec3 table for {field}")));
+    };
+    let x = checked_f32(&t.get::<Value>("x")?, "x")?;
+    let y = checked_f32(&t.get::<Value>("y")?, "y")?;
+    let z = checked_f32(&t.get::<Value>("z")?, "z")?;
+    Ok(Vec3 { x, y, z })
+}
+
+fn parse_quat(v: &Value, field: &str) -> Result<Quat> {
+    let Value::Table(t) = v else {
+        return Err(Error::runtime(format!("expected quat table for {field}")));
+    };
+    let x = checked_f32(&t.get::<Value>("x")?, "x")?;
+    let y = checked_f32(&t.get::<Value>("y")?, "y")?;
+    let z = checked_f32(&t.get::<Value>("z")?, "z")?;
+    let w = checked_f32(&t.get::<Value>("w")?, "w")?;
+    Ok(Quat { x, y, z, w })
+}
+
+fn vec3_table(lua: &Lua, v: Vec3) -> Result<Table> {
+    let t = lua.create_table()?;
+    t.set("x", f64::from(v.x))?;
+    t.set("y", f64::from(v.y))?;
+    t.set("z", f64::from(v.z))?;
+    Ok(t)
+}
+
+fn quat_table(lua: &Lua, q: Quat) -> Result<Table> {
+    let t = lua.create_table()?;
+    t.set("x", f64::from(q.x))?;
+    t.set("y", f64::from(q.y))?;
+    t.set("z", f64::from(q.z))?;
+    t.set("w", f64::from(q.w))?;
+    Ok(t)
+}
+
+fn peer_table(lua: &Lua, p: &PeerInfo) -> Result<Table> {
+    let t = lua.create_table()?;
+    t.set("peer_id", p.peer_id)?;
+    t.set("name", p.name.as_str())?;
+    t.set("is_host", p.is_host)?;
+    t.set("ping_ms", p.ping_ms)?;
+    Ok(t)
+}
+
+fn mod_sync_table(lua: &Lua, e: &ModSyncEntry) -> Result<Table> {
+    let t = lua.create_table()?;
+    t.set("peer_id", e.peer_id)?;
+    t.set("mod_id", e.mod_id.as_str())?;
+    t.set("version", e.version.as_str())?;
+    t.set("sha256", e.sha256.as_str())?;
+    t.set("status", e.status.name())?;
+    Ok(t)
+}
+
+fn lobby_status_table(lua: &Lua, s: &LobbyStatus) -> Result<Table> {
+    let t = lua.create_table()?;
+    t.set("connected", s.connected)?;
+    t.set("is_host", s.is_host)?;
+    t.set("local_peer_id", s.local_peer_id)?;
+    let peers = lua.create_table()?;
+    for (i, p) in s.peers.iter().enumerate() {
+        peers.set(i + 1, peer_table(lua, p)?)?;
+    }
+    t.set("peers", peers)?;
+    let sync = lua.create_table()?;
+    for (i, e) in s.mod_sync.iter().enumerate() {
+        sync.set(i + 1, mod_sync_table(lua, e)?)?;
+    }
+    t.set("mod_sync", sync)?;
+    Ok(t)
+}
+
+fn entity_state_table(lua: &Lua, s: &ReplicatedEntityState) -> Result<Table> {
+    let t = lua.create_table()?;
+    t.set("entity_key", s.entity_key.as_str())?;
+    t.set("owner_mod", s.owner_mod.as_str())?;
+    t.set("kind", s.kind.name())?;
+    t.set("pos", vec3_table(lua, s.pos)?)?;
+    t.set("rot", quat_table(lua, s.rot)?)?;
+    t.set("vel", vec3_table(lua, s.vel)?)?;
+    t.set("meta", lua.create_string(&s.meta)?)?;
+    t.set("seq", s.seq)?;
+    Ok(t)
+}
+
+fn wrap_world_handle(lua: &Lua, h: WorldOwnedHandle) -> Result<MultiValue> {
+    let ud: AnyUserData = lua.create_userdata(WorldHandle(h))?;
+    Ok(MultiValue::from_iter([Value::UserData(ud)]))
+}
+
+fn extract_world_handle(value: &Value) -> Result<WorldOwnedHandle> {
+    match value {
+        Value::UserData(ud) => ud
+            .borrow::<WorldHandle>()
+            .map(|h| h.0)
+            .map_err(|_| Error::runtime("expected a world_builder handle")),
+        _ => Err(Error::runtime("expected a world_builder handle")),
+    }
+}
+
+fn parse_rgba(v: &Value, field: &str) -> Result<Rgba> {
+    let Value::Table(t) = v else {
+        return Err(Error::runtime(format!("expected rgba table for {field}")));
+    };
+    let r = checked_f32(&t.get::<Value>("r")?, "r")?;
+    let g = checked_f32(&t.get::<Value>("g")?, "g")?;
+    let b = checked_f32(&t.get::<Value>("b")?, "b")?;
+    let a = match t.get::<Value>("a")? {
+        Value::Nil => 1.0,
+        av => checked_f32(&av, "a")?,
+    };
+    Ok(Rgba { r, g, b, a })
+}
+
+fn opt_string(t: &Table, key: &str) -> Result<Option<String>> {
+    match t.get::<Value>(key)? {
+        Value::Nil => Ok(None),
+        Value::String(s) => Ok(Some(s.to_str()?.to_owned())),
+        _ => Err(Error::runtime(format!("expected string or nil for {key}"))),
+    }
+}
+
+fn parse_event_kind_v03(name: &str) -> Result<EventKindV03> {
+    match name {
+        "net-message" => Ok(EventKindV03::NetMessage),
+        "replicated-state-changed" => Ok(EventKindV03::ReplicatedStateChanged),
+        "replicated-entity-updated" => Ok(EventKindV03::ReplicatedEntityUpdated),
+        "peer-joined" => Ok(EventKindV03::PeerJoined),
+        "peer-left" => Ok(EventKindV03::PeerLeft),
+        "portal-traversed" => Ok(EventKindV03::PortalTraversed),
+        "interop-topic" => Ok(EventKindV03::InteropTopic),
+        _ => Err(Error::runtime(format!("unknown events_v03 kind {name:?}"))),
+    }
+}
+
+pub fn event_v03_args(lua: &Lua, event: EventV03) -> Result<MultiValue> {
+    let t = lua.create_table()?;
+    match event {
+        EventV03::NetMessage(info) => {
+            t.set("kind", "net-message")?;
+            t.set("sender_peer", info.sender_peer)?;
+            t.set("channel", info.channel)?;
+            t.set("payload", lua.create_string(&info.payload)?)?;
+            t.set("reliable", info.reliable)?;
+        }
+        EventV03::ReplicatedStateChanged(info) => {
+            t.set("kind", "replicated-state-changed")?;
+            t.set("table_key", info.table_key)?;
+            t.set("entry_key", info.entry_key)?;
+            match info.value {
+                Some(v) => t.set("value", lua.create_string(&v)?)?,
+                None => t.set("value", Value::Nil)?,
+            }
+        }
+        EventV03::ReplicatedEntityUpdated(info) => {
+            t.set("kind", "replicated-entity-updated")?;
+            t.set("entity_key", info.entity_key)?;
+            t.set("removed", info.removed)?;
+            match info.state {
+                Some(s) => t.set("state", entity_state_table(lua, &s)?)?,
+                None => t.set("state", Value::Nil)?,
+            }
+        }
+        EventV03::PeerJoined(info) => {
+            t.set("kind", "peer-joined")?;
+            t.set("peer", peer_table(lua, &info.peer)?)?;
+        }
+        EventV03::PeerLeft(info) => {
+            t.set("kind", "peer-left")?;
+            t.set("peer_id", info.peer_id)?;
+        }
+        EventV03::PortalTraversed(info) => {
+            t.set("kind", "portal-traversed")?;
+            t.set("portal_handle", info.portal_handle)?;
+            t.set("actor", info.actor)?;
+            match info.dst_cell {
+                Some(c) => t.set("dst_cell", c)?,
+                None => t.set("dst_cell", Value::Nil)?,
+            }
+        }
+        EventV03::InteropTopic(info) => {
+            t.set("kind", "interop-topic")?;
+            t.set("publisher_mod_id", info.publisher_mod_id)?;
+            t.set("topic", info.topic)?;
+            t.set("payload", lua.create_string(&info.payload)?)?;
+        }
+    }
+    Ok(MultiValue::from_iter([Value::Table(t)]))
+}
+
+const INTEROP_HANDLER_KEY: &str = "__nvf_interop_call_handler";
+
+pub fn invoke_interop_call(
+    lua: &Lua,
+    caller_mod_id: &str,
+    fn_name: &str,
+    payload: &[u8],
+) -> std::result::Result<std::result::Result<Vec<u8>, HostError>, String> {
+    let handler: Value = match lua.named_registry_value::<Value>(INTEROP_HANDLER_KEY) {
+        Ok(Value::Function(f)) => Value::Function(f),
+        _ => lua
+            .globals()
+            .get::<Value>("on_interop_call")
+            .map_err(|e| e.to_string())?,
+    };
+    let Value::Function(func) = handler else {
+        return Ok(Err(HostError {
+            code: ErrorCode::NotFound,
+            message: "on_interop_call handler is not registered".into(),
+        }));
+    };
+    let caller_str = lua.create_string(caller_mod_id).map_err(|e| e.to_string())?;
+    let fn_str = lua.create_string(fn_name).map_err(|e| e.to_string())?;
+    let payload_str = lua.create_string(payload).map_err(|e| e.to_string())?;
+    match func.call::<MultiValue>((caller_str, fn_str, payload_str)) {
+        Ok(values) => {
+            let first = values.get(0).cloned().unwrap_or(Value::Nil);
+            if matches!(first, Value::Nil) {
+                let err_msg = match values.get(1) {
+                    Some(Value::String(s)) => s.to_string_lossy(),
+                    Some(Value::Table(t)) => t
+                        .get::<String>("message")
+                        .unwrap_or_else(|_| "interop call failed".into()),
+                    _ => "on_interop_call returned nil".into(),
+                };
+                return Ok(Err(HostError {
+                    code: ErrorCode::Failed,
+                    message: err_msg,
+                }));
+            }
+            match parse_bytes(&first, "on_interop_call return") {
+                Ok(bytes) => Ok(Ok(bytes)),
+                Err(e) => Ok(Err(HostError {
+                    code: ErrorCode::WrongType,
+                    message: e.to_string(),
+                })),
+            }
+        }
+        Err(e) => Ok(Err(HostError {
+            code: ErrorCode::Failed,
+            message: e.to_string(),
+        })),
+    }
+}
+
+fn exported_fn_table(lua: &Lua, info: &ExportedFnInfo) -> Result<Table> {
+    let t = lua.create_table()?;
+    t.set("mod_id", info.mod_id.as_str())?;
+    t.set("fn_name", info.fn_name.as_str())?;
+    t.set("schema_hint", info.schema_hint.as_str())?;
+    Ok(t)
+}
+
+fn loaded_mod_table(lua: &Lua, info: &LoadedModInfo) -> Result<Table> {
+    let t = lua.create_table()?;
+    t.set("mod_id", info.mod_id.as_str())?;
+    t.set("version", info.version.as_str())?;
+    t.set("api", info.api.as_str())?;
+    Ok(t)
+}
+
+pub fn install(lua: &Lua) -> Result<()> {
+    let coop = lua.create_table()?;
+
+    coop.set(
+        "get_lobby_status",
+        lua.create_function(|lua, ()| lobby_status_table(lua, &coop_net::get_lobby_status()))?,
+    )?;
+
+    coop.set(
+        "send_to_peer",
+        lua.create_function(
+            |lua, (peer_id, channel, payload, reliable): (Value, LuaString, Value, bool)| {
+                let peer_id = checked_u32(&peer_id, "peer_id")?;
+                let channel = channel.to_str()?.to_owned();
+                let payload = parse_bytes(&payload, "payload")?;
+                match coop_net::send_to_peer(peer_id, &channel, &payload, reliable) {
+                    Ok(()) => multi_ok_unit(),
+                    Err(e) => multi_err(lua, e),
+                }
+            },
+        )?,
+    )?;
+
+    coop.set(
+        "send_to_host",
+        lua.create_function(|lua, (channel, payload, reliable): (LuaString, Value, bool)| {
+            let channel = channel.to_str()?.to_owned();
+            let payload = parse_bytes(&payload, "payload")?;
+            match coop_net::send_to_host(&channel, &payload, reliable) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+
+    coop.set(
+        "broadcast",
+        lua.create_function(|lua, (channel, payload, reliable): (LuaString, Value, bool)| {
+            let channel = channel.to_str()?.to_owned();
+            let payload = parse_bytes(&payload, "payload")?;
+            match coop_net::broadcast(&channel, &payload, reliable) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+
+    coop.set(
+        "set_replicated_state",
+        lua.create_function(|lua, (table_key, entry_key, value): (LuaString, LuaString, Value)| {
+            let table_key = table_key.to_str()?.to_owned();
+            let entry_key = entry_key.to_str()?.to_owned();
+            let value = parse_bytes(&value, "value")?;
+            match coop_net::set_replicated_state(&table_key, &entry_key, &value) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+
+    coop.set(
+        "delete_replicated_state",
+        lua.create_function(|lua, (table_key, entry_key): (LuaString, LuaString)| {
+            let table_key = table_key.to_str()?.to_owned();
+            let entry_key = entry_key.to_str()?.to_owned();
+            match coop_net::delete_replicated_state(&table_key, &entry_key) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+
+    coop.set(
+        "get_replicated_state",
+        lua.create_function(|lua, (table_key, entry_key): (LuaString, LuaString)| {
+            let table_key = table_key.to_str()?.to_owned();
+            let entry_key = entry_key.to_str()?.to_owned();
+            match coop_net::get_replicated_state(&table_key, &entry_key) {
+                Some(bytes) => Ok(Value::String(lua.create_string(&bytes)?)),
+                None => Ok(Value::Nil),
+            }
+        })?,
+    )?;
+
+    coop.set(
+        "list_replicated_keys",
+        lua.create_function(|lua, table_key: LuaString| {
+            let keys = coop_net::list_replicated_keys(&table_key.to_str()?);
+            let out = lua.create_table()?;
+            for (i, k) in keys.into_iter().enumerate() {
+                out.set(i + 1, k)?;
+            }
+            Ok(out)
+        })?,
+    )?;
+
+    coop.set(
+        "register_replicated_entity",
+        lua.create_function(|lua, spec: Table| {
+            let entity_key: String = spec.get("entity_key")?;
+            let kind_str: String = spec.get("kind")?;
+            let kind = ReplicatedEntityKind::from_name(&kind_str).ok_or_else(|| {
+                Error::runtime(format!("unknown replicated entity kind {kind_str:?}"))
+            })?;
+            let pos = parse_vec3(&spec.get::<Value>("pos")?, "pos")?;
+            let rot = parse_quat(&spec.get::<Value>("rot")?, "rot")?;
+            let vel = match spec.get::<Value>("vel")? {
+                Value::Nil => Vec3 {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.0,
+                },
+                v => parse_vec3(&v, "vel")?,
+            };
+            let meta = match spec.get::<Value>("meta")? {
+                Value::Nil => Vec::new(),
+                v => parse_bytes(&v, "meta")?,
+            };
+            match coop_net::register_replicated_entity(&ReplicatedEntitySpec {
+                entity_key,
+                kind,
+                pos,
+                rot,
+                vel,
+                meta,
+            }) {
+                Ok(h) => wrap_handle(lua, h),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+
+    coop.set(
+        "update_replicated_entity",
+        lua.create_function(
+            |lua, (handle_val, pos_v, rot_v, vel_v, meta_v): (Value, Value, Value, Value, Value)| {
+                let h = extract_handle(&handle_val)?;
+                let pos = parse_vec3(&pos_v, "pos")?;
+                let rot = parse_quat(&rot_v, "rot")?;
+                let vel = parse_vec3(&vel_v, "vel")?;
+                let meta = match meta_v {
+                    Value::Nil => None,
+                    v => Some(parse_bytes(&v, "meta")?),
+                };
+                match coop_net::update_replicated_entity(h, pos, rot, vel, meta.as_deref()) {
+                    Ok(()) => multi_ok_unit(),
+                    Err(e) => multi_err(lua, e),
+                }
+            },
+        )?,
+    )?;
+
+    coop.set(
+        "remove_replicated_entity",
+        lua.create_function(|lua, handle_val: Value| {
+            let h = extract_handle(&handle_val)?;
+            match coop_net::remove_replicated_entity(h) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+
+    coop.set(
+        "get_replicated_entity",
+        lua.create_function(|lua, entity_key: LuaString| {
+            match coop_net::get_replicated_entity(&entity_key.to_str()?) {
+                Some(state) => Ok(Value::Table(entity_state_table(lua, &state)?)),
+                None => Ok(Value::Nil),
+            }
+        })?,
+    )?;
+
+    coop.set(
+        "list_replicated_entities",
+        lua.create_function(|lua, ()| {
+            let out = lua.create_table()?;
+            for (i, state) in coop_net::list_replicated_entities().iter().enumerate() {
+                out.set(i + 1, entity_state_table(lua, state)?)?;
+            }
+            Ok(out)
+        })?,
+    )?;
+
+    let ev = lua.create_table()?;
+    ev.set(
+        "subscribe",
+        lua.create_function(|_, kind: LuaString| {
+            let k = parse_event_kind_v03(&kind.to_str()?)?;
+            events_v03::subscribe_v03(k);
+            Ok(())
+        })?,
+    )?;
+    ev.set(
+        "unsubscribe",
+        lua.create_function(|_, kind: LuaString| {
+            let k = parse_event_kind_v03(&kind.to_str()?)?;
+            events_v03::unsubscribe_v03(k);
+            Ok(())
+        })?,
+    )?;
+
+    let wb = lua.create_table()?;
+
+    wb.set(
+        "define_interior_cell",
+        lua.create_function(|lua, spec: Table| {
+            let cell_key: String = spec.get("cell_key")?;
+            let name: String = spec.get("name")?;
+            let bounds_min = parse_vec3(&spec.get::<Value>("bounds_min")?, "bounds_min")?;
+            let bounds_max = parse_vec3(&spec.get::<Value>("bounds_max")?, "bounds_max")?;
+            let ambient_color = parse_rgba(&spec.get::<Value>("ambient_color")?, "ambient_color")?;
+            let ambient_intensity =
+                checked_f32(&spec.get::<Value>("ambient_intensity")?, "ambient_intensity")?;
+            let fog_color = parse_rgba(&spec.get::<Value>("fog_color")?, "fog_color")?;
+            let fog_near = checked_f32(&spec.get::<Value>("fog_near")?, "fog_near")?;
+            let fog_far = checked_f32(&spec.get::<Value>("fog_far")?, "fog_far")?;
+            let ambient_audio = opt_string(&spec, "ambient_audio")?;
+            let spawn_tbl: Table = spec.get("default_spawn")?;
+            let default_spawn = SpawnPoint {
+                pos: parse_vec3(&spawn_tbl.get::<Value>("pos")?, "default_spawn.pos")?,
+                yaw: checked_f32(&spawn_tbl.get::<Value>("yaw")?, "default_spawn.yaw")?,
+            };
+            let shell_asset = opt_string(&spec, "shell_asset")?;
+            let allow_fast_travel = match spec.get::<Value>("allow_fast_travel")? {
+                Value::Nil => false,
+                Value::Boolean(b) => b,
+                _ => return Err(Error::runtime("expected boolean for allow_fast_travel")),
+            };
+            match world_builder::define_interior_cell(&InteriorCellSpec {
+                cell_key,
+                name,
+                bounds_min,
+                bounds_max,
+                ambient_color,
+                ambient_intensity,
+                fog_color,
+                fog_near,
+                fog_far,
+                ambient_audio,
+                default_spawn,
+                shell_asset,
+                allow_fast_travel,
+            }) {
+                Ok(h) => wrap_world_handle(lua, h),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+
+    wb.set(
+        "register_door_portal",
+        lua.create_function(|lua, spec: Table| {
+            let portal_key: String = spec.get("portal_key")?;
+            let src_cell = opt_string(&spec, "src_cell")?;
+            let src_pos = parse_vec3(&spec.get::<Value>("src_pos")?, "src_pos")?;
+            let src_radius = checked_f32(&spec.get::<Value>("src_radius")?, "src_radius")?;
+            let src_ref = match spec.get::<Value>("src_ref")? {
+                Value::Nil => None,
+                v => Some(checked_u32(&v, "src_ref")?),
+            };
+            let dst_cell = opt_string(&spec, "dst_cell")?;
+            let dst_pos = parse_vec3(&spec.get::<Value>("dst_pos")?, "dst_pos")?;
+            let dst_yaw = checked_f32(&spec.get::<Value>("dst_yaw")?, "dst_yaw")?;
+            let prompt_text: String = spec.get("prompt_text")?;
+            let visual_asset = opt_string(&spec, "visual_asset")?;
+            match world_builder::register_door_portal(&DoorPortalSpec {
+                portal_key,
+                src_cell,
+                src_pos,
+                src_radius,
+                src_ref,
+                dst_cell,
+                dst_pos,
+                dst_yaw,
+                prompt_text,
+                visual_asset,
+            }) {
+                Ok(h) => wrap_world_handle(lua, h),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+
+    wb.set(
+        "teleport_to_interior",
+        lua.create_function(
+            |lua, (cell_key, pos_v, yaw_v): (LuaString, Value, Value)| {
+                let pos = match pos_v {
+                    Value::Nil => None,
+                    v => Some(parse_vec3(&v, "pos")?),
+                };
+                let yaw = match yaw_v {
+                    Value::Nil => None,
+                    v => Some(checked_f32(&v, "yaw")?),
+                };
+                match world_builder::teleport_to_interior(&cell_key.to_str()?, pos, yaw) {
+                    Ok(()) => multi_ok_unit(),
+                    Err(e) => multi_err(lua, e),
+                }
+            },
+        )?,
+    )?;
+
+    wb.set(
+        "exit_interior",
+        lua.create_function(|lua, ()| match world_builder::exit_interior() {
+            Ok(()) => multi_ok_unit(),
+            Err(e) => multi_err(lua, e),
+        })?,
+    )?;
+
+    wb.set(
+        "bake_navmesh_region",
+        lua.create_function(|lua, spec: Table| {
+            let region_key: String = spec.get("region_key")?;
+            let cell = opt_string(&spec, "cell")?;
+            let bounds_min = parse_vec3(&spec.get::<Value>("bounds_min")?, "bounds_min")?;
+            let bounds_max = parse_vec3(&spec.get::<Value>("bounds_max")?, "bounds_max")?;
+            let mut surfaces = Vec::new();
+            if let Value::Table(list) = spec.get::<Value>("surfaces")? {
+                for item in list.sequence_values::<Table>() {
+                    let q = item?;
+                    surfaces.push(NavmeshQuad {
+                        p0: parse_vec3(&q.get::<Value>("p0")?, "p0")?,
+                        p1: parse_vec3(&q.get::<Value>("p1")?, "p1")?,
+                        p2: parse_vec3(&q.get::<Value>("p2")?, "p2")?,
+                        p3: parse_vec3(&q.get::<Value>("p3")?, "p3")?,
+                    });
+                }
+            }
+            match world_builder::bake_navmesh_region(&NavmeshRegionSpec {
+                region_key,
+                cell,
+                bounds_min,
+                bounds_max,
+                surfaces,
+            }) {
+                Ok(h) => wrap_world_handle(lua, h),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+
+    wb.set(
+        "clear_navmesh_region",
+        lua.create_function(|lua, handle_val: Value| {
+            let h = extract_world_handle(&handle_val)?;
+            match world_builder::clear_navmesh_region(h) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+
+    wb.set(
+        "set_terrain_sculpt_layer",
+        lua.create_function(|lua, (layer, spec): (LuaString, Table)| {
+            let brush_str: String = spec.get("brush")?;
+            let brush = TerrainBrushKind::from_name(&brush_str)
+                .ok_or_else(|| Error::runtime(format!("unknown terrain brush {brush_str:?}")))?;
+            let center = parse_vec3(&spec.get::<Value>("center")?, "center")?;
+            let radius = checked_f32(&spec.get::<Value>("radius")?, "radius")?;
+            let delta_height = checked_f32(&spec.get::<Value>("delta_height")?, "delta_height")?;
+            let falloff = checked_f32(&spec.get::<Value>("falloff")?, "falloff")?;
+            let splat_color = match spec.get::<Value>("splat_color")? {
+                Value::Nil => None,
+                v => Some(parse_rgba(&v, "splat_color")?),
+            };
+            match world_builder::set_terrain_sculpt_layer(
+                &layer.to_str()?,
+                TerrainSculptSpec {
+                    brush,
+                    center,
+                    radius,
+                    delta_height,
+                    falloff,
+                    splat_color,
+                },
+            ) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+
+    wb.set(
+        "clear_terrain_sculpt_layer",
+        lua.create_function(|lua, layer: LuaString| {
+            match world_builder::clear_terrain_sculpt_layer(&layer.to_str()?) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+
+    let rfx = lua.create_table()?;
+
+    rfx.set(
+        "register_post_shader",
+        lua.create_function(|lua, spec: Table| {
+            let shader_key: String = spec.get("shader_key")?;
+            let wgsl_source: String = spec.get("wgsl_source")?;
+            let priority = match spec.get::<Value>("priority")? {
+                Value::Nil => 0,
+                v => checked_i32(&v, "priority")?,
+            };
+            let params = parse_f32_list(&spec.get::<Value>("params")?, "params")?;
+            match render_fx::register_post_shader(&PostShaderSpec {
+                shader_key,
+                wgsl_source,
+                priority,
+                params,
+            }) {
+                Ok(h) => wrap_render_fx_handle(lua, h),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+
+    rfx.set(
+        "update_post_shader_uniforms",
+        lua.create_function(|lua, (handle_val, params_val, enabled): (Value, Value, bool)| {
+            let h = extract_render_fx_handle(&handle_val)?;
+            let params = parse_f32_list(&params_val, "params")?;
+            match render_fx::update_post_shader_uniforms(h, &params, enabled) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+
+    rfx.set(
+        "remove_post_shader",
+        lua.create_function(|lua, handle_val: Value| {
+            let h = extract_render_fx_handle(&handle_val)?;
+            match render_fx::remove_post_shader(h) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+
+    rfx.set(
+        "create_render_camera",
+        lua.create_function(|lua, spec: Table| {
+            let camera_key: String = spec.get("camera_key")?;
+            let pos = parse_vec3(&spec.get::<Value>("pos")?, "pos")?;
+            let rot = parse_quat(&spec.get::<Value>("rot")?, "rot")?;
+            let fov_deg = checked_f32(&spec.get::<Value>("fov_deg")?, "fov_deg")?;
+            let width = checked_u32(&spec.get::<Value>("width")?, "width")?;
+            let height = checked_u32(&spec.get::<Value>("height")?, "height")?;
+            let update_hz = checked_f32(&spec.get::<Value>("update_hz")?, "update_hz")?;
+            match render_fx::create_render_camera(&RenderCameraSpec {
+                camera_key,
+                pos,
+                rot,
+                fov_deg,
+                width,
+                height,
+                update_hz,
+            }) {
+                Ok(h) => wrap_render_fx_handle(lua, h),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+
+    rfx.set(
+        "update_render_camera",
+        lua.create_function(
+            |lua, (handle_val, pos_v, rot_v, fov_v, enabled): (Value, Value, Value, Value, bool)| {
+                let h = extract_render_fx_handle(&handle_val)?;
+                let pos = parse_vec3(&pos_v, "pos")?;
+                let rot = parse_quat(&rot_v, "rot")?;
+                let fov_deg = checked_f32(&fov_v, "fov_deg")?;
+                match render_fx::update_render_camera(h, pos, rot, fov_deg, enabled) {
+                    Ok(()) => multi_ok_unit(),
+                    Err(e) => multi_err(lua, e),
+                }
+            },
+        )?,
+    )?;
+
+    rfx.set(
+        "bind_render_camera_to_hud",
+        lua.create_function(|lua, (cam_val, rect): (Value, Table)| {
+            let cam = extract_render_fx_handle(&cam_val)?;
+            let x = checked_f32(&rect.get::<Value>("x")?, "x")?;
+            let y = checked_f32(&rect.get::<Value>("y")?, "y")?;
+            let w = checked_f32(&rect.get::<Value>("w")?, "w")?;
+            let h = checked_f32(&rect.get::<Value>("h")?, "h")?;
+            let border_color = match rect.get::<Value>("border_color")? {
+                Value::Nil => None,
+                v => Some(parse_rgba(&v, "border_color")?),
+            };
+            let border_width = match rect.get::<Value>("border_width")? {
+                Value::Nil => 2.0,
+                v => checked_f32(&v, "border_width")?,
+            };
+            let z_order = match rect.get::<Value>("z_order")? {
+                Value::Nil => 0,
+                v => checked_i32(&v, "z_order")?,
+            };
+            let label = match rect.get::<Value>("label")? {
+                Value::Nil => None,
+                Value::String(s) => Some(s.to_str()?.to_owned()),
+                _ => return Err(Error::runtime("expected string or nil for label")),
+            };
+            match render_fx::bind_render_camera_to_hud(
+                cam,
+                &HudRttSpec {
+                    x,
+                    y,
+                    w,
+                    h,
+                    border_color,
+                    border_width,
+                    z_order,
+                    label,
+                },
+            ) {
+                Ok(h) => wrap_render_fx_handle(lua, h),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+
+    rfx.set(
+        "bind_render_camera_to_mesh",
+        lua.create_function(
+            |lua, (cam_val, mesh_val, part_val): (Value, Value, Value)| {
+                let cam = extract_render_fx_handle(&cam_val)?;
+                let mesh = crate::api_v02::handle(&mesh_val)?;
+                let part_name = match part_val {
+                    Value::Nil => None,
+                    Value::String(s) => Some(s.to_str()?.to_owned()),
+                    _ => return Err(Error::runtime("expected string or nil for part_name")),
+                };
+                match render_fx::bind_render_camera_to_mesh(cam, mesh, part_name.as_deref()) {
+                    Ok(()) => multi_ok_unit(),
+                    Err(e) => multi_err(lua, e),
+                }
+            },
+        )?,
+    )?;
+
+    rfx.set(
+        "destroy_render_camera",
+        lua.create_function(|lua, handle_val: Value| {
+            let h = extract_render_fx_handle(&handle_val)?;
+            match render_fx::destroy_render_camera(h) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+
+    rfx.set(
+        "set_material_override_layer",
+        lua.create_function(|lua, (layer, spec): (LuaString, Table)| {
+            let target_tbl: Table = spec.get("target")?;
+            let kind: String = target_tbl.get("kind")?;
+            let target = match kind.as_str() {
+                "world-ref" => MaterialTarget::WorldRef(checked_u32(
+                    &target_tbl.get::<Value>("id")?,
+                    "target.id",
+                )?),
+                "mesh-handle" => MaterialTarget::MeshHandle(crate::api_v02::handle(
+                    &target_tbl.get::<Value>("handle")?,
+                )?),
+                "form" => MaterialTarget::Form(checked_u32(
+                    &target_tbl.get::<Value>("id")?,
+                    "target.id",
+                )?),
+                "global-wetness" => MaterialTarget::GlobalWetness,
+                _ => {
+                    return Err(Error::runtime(format!(
+                        "unknown material target kind {kind:?}"
+                    )))
+                }
+            };
+            let emissive_color = match spec.get::<Value>("emissive_color")? {
+                Value::Nil => None,
+                v => Some(parse_rgba(&v, "emissive_color")?),
+            };
+            match render_fx::set_material_override_layer(
+                &layer.to_str()?,
+                MaterialOverrideSpec {
+                    target,
+                    roughness_scale: opt_checked_f32(&spec, "roughness_scale")?,
+                    metallic_override: opt_checked_f32(&spec, "metallic_override")?,
+                    wetness: opt_checked_f32(&spec, "wetness")?,
+                    snow_amount: opt_checked_f32(&spec, "snow_amount")?,
+                    emissive_color,
+                    emissive_pulse_hz: opt_checked_f32(&spec, "emissive_pulse_hz")?,
+                    hologram_dissolve: opt_checked_f32(&spec, "hologram_dissolve")?,
+                },
+            ) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+
+    rfx.set(
+        "clear_material_override_layer",
+        lua.create_function(|lua, layer: LuaString| {
+            match render_fx::clear_material_override_layer(&layer.to_str()?) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+
+    let interop = lua.create_table()?;
+
+    interop.set(
+        "export_function",
+        lua.create_function(|lua, (fn_name, schema_hint): (LuaString, Value)| {
+            let fn_name = fn_name.to_str()?.to_owned();
+            let hint = match schema_hint {
+                Value::Nil => String::new(),
+                Value::String(s) => s.to_str()?.to_owned(),
+                _ => return Err(Error::runtime("expected string or nil for schema_hint")),
+            };
+            match mod_interop::export_function(&fn_name, &hint) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+
+    interop.set(
+        "unexport_function",
+        lua.create_function(|lua, fn_name: LuaString| {
+            match mod_interop::unexport_function(&fn_name.to_str()?) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+
+    interop.set(
+        "publish_topic",
+        lua.create_function(|lua, (topic, payload): (LuaString, Value)| {
+            let topic = topic.to_str()?.to_owned();
+            let bytes = parse_bytes(&payload, "payload")?;
+            match mod_interop::publish_topic(&topic, &bytes) {
+                Ok(count) => Ok(MultiValue::from_iter([Value::Number(f64::from(count))])),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+
+    interop.set(
+        "subscribe_topic",
+        lua.create_function(|lua, (publisher_mod_id, topic): (LuaString, LuaString)| {
+            match mod_interop::subscribe_topic(&publisher_mod_id.to_str()?, &topic.to_str()?) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+
+    interop.set(
+        "unsubscribe_topic",
+        lua.create_function(|lua, (publisher_mod_id, topic): (LuaString, LuaString)| {
+            match mod_interop::unsubscribe_topic(&publisher_mod_id.to_str()?, &topic.to_str()?) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+
+    interop.set(
+        "call_mod",
+        lua.create_function(|lua, (target_mod_id, fn_name, payload): (LuaString, LuaString, Value)| {
+            let target = target_mod_id.to_str()?.to_owned();
+            let func = fn_name.to_str()?.to_owned();
+            let bytes = parse_bytes(&payload, "payload")?;
+            match mod_interop::call_mod(&target, &func, &bytes) {
+                Ok(resp) => Ok(MultiValue::from_iter([Value::String(
+                    lua.create_string(&resp)?,
+                )])),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+
+    interop.set(
+        "list_mod_exports",
+        lua.create_function(|lua, target_mod_id: Value| {
+            let filter = match target_mod_id {
+                Value::Nil => None,
+                Value::String(s) => Some(s.to_str()?.to_owned()),
+                _ => return Err(Error::runtime("expected string or nil for target_mod_id")),
+            };
+            let list = mod_interop::list_mod_exports(filter.as_deref());
+            let out = lua.create_table()?;
+            for (i, item) in list.iter().enumerate() {
+                out.set(i + 1, exported_fn_table(lua, item)?)?;
+            }
+            Ok(out)
+        })?,
+    )?;
+
+    interop.set(
+        "list_loaded_mods",
+        lua.create_function(|lua, ()| {
+            let list = mod_interop::list_loaded_mods();
+            let out = lua.create_table()?;
+            for (i, item) in list.iter().enumerate() {
+                out.set(i + 1, loaded_mod_table(lua, item)?)?;
+            }
+            Ok(out)
+        })?,
+    )?;
+
+    interop.set(
+        "on_interop_call",
+        lua.create_function(|lua, handler: Value| match handler {
+            Value::Function(_) | Value::Nil => {
+                lua.set_named_registry_value(INTEROP_HANDLER_KEY, handler)?;
+                Ok(())
+            }
+            _ => Err(Error::runtime("on_interop_call expects a function or nil")),
+        })?,
+    )?;
+
+    // --- Pillar 5: anim_ik ---
+    let aik = lua.create_table()?;
+
+    aik.set(
+        "spawn_skinned_rig",
+        lua.create_function(|lua, spec: Table| {
+            let asset_path: String = spec.get("asset_path")?;
+            let pos = parse_vec3(&spec.get::<Value>("pos")?, "pos")?;
+            let rot = match spec.get::<Value>("rot")? {
+                Value::Nil => Quat {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.0,
+                    w: 1.0,
+                },
+                v => parse_quat(&v, "rot")?,
+            };
+            let scale = match spec.get::<Value>("scale")? {
+                Value::Nil => 1.0,
+                v => checked_f32(&v, "scale")?,
+            };
+            let initial_clip = opt_string(&spec, "initial_clip")?;
+            let looping = match spec.get::<Value>("looping")? {
+                Value::Nil => true,
+                Value::Boolean(b) => b,
+                _ => return Err(Error::runtime("expected boolean for looping")),
+            };
+            let speed = match spec.get::<Value>("speed")? {
+                Value::Nil => 1.0,
+                v => checked_f32(&v, "speed")?,
+            };
+            match anim_ik::spawn_skinned_rig(&SkinnedRigSpec {
+                asset_path,
+                pos,
+                rot,
+                scale,
+                initial_clip,
+                looping,
+                speed,
+            }) {
+                Ok(h) => wrap_anim_ik_handle(lua, h),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+
+    aik.set(
+        "set_rig_transform",
+        lua.create_function(|lua, (handle, pos, rot, scale): (Value, Value, Value, Value)| {
+            let h = extract_anim_ik_handle(&handle)?;
+            let pos = parse_vec3(&pos, "pos")?;
+            let rot = parse_quat(&rot, "rot")?;
+            let scale = checked_f32(&scale, "scale")?;
+            match anim_ik::set_rig_transform(h, pos, rot, scale) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+
+    aik.set(
+        "play_rig_clip",
+        lua.create_function(
+            |lua, (handle, clip_name, weight, speed, looping, blend_secs): (Value, LuaString, Value, Value, Value, Value)| {
+                let h = extract_anim_ik_handle(&handle)?;
+                let weight = checked_f32(&weight, "weight")?;
+                let speed = checked_f32(&speed, "speed")?;
+                let looping = match looping {
+                    Value::Boolean(b) => b,
+                    _ => return Err(Error::runtime("expected boolean for looping")),
+                };
+                let blend_secs = checked_f32(&blend_secs, "blend_secs")?;
+                match anim_ik::play_rig_clip(h, &clip_name.to_str()?, weight, speed, looping, blend_secs) {
+                    Ok(()) => multi_ok_unit(),
+                    Err(e) => multi_err(lua, e),
+                }
+            },
+        )?,
+    )?;
+
+    aik.set(
+        "stop_rig_clip",
+        lua.create_function(|lua, (handle, clip_name, blend_out_secs): (Value, LuaString, Value)| {
+            let h = extract_anim_ik_handle(&handle)?;
+            let blend_out_secs = checked_f32(&blend_out_secs, "blend_out_secs")?;
+            match anim_ik::stop_rig_clip(h, &clip_name.to_str()?, blend_out_secs) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+
+    aik.set(
+        "set_rig_joint_override",
+        lua.create_function(
+            |lua, (handle, joint_name, rot_euler_deg, pos_offset, weight): (Value, LuaString, Value, Value, Value)| {
+                let h = extract_anim_ik_handle(&handle)?;
+                let rot_euler_deg = parse_vec3(&rot_euler_deg, "rot_euler_deg")?;
+                let pos_offset = parse_vec3(&pos_offset, "pos_offset")?;
+                let weight = checked_f32(&weight, "weight")?;
+                match anim_ik::set_rig_joint_override(h, &joint_name.to_str()?, rot_euler_deg, pos_offset, weight) {
+                    Ok(()) => multi_ok_unit(),
+                    Err(e) => multi_err(lua, e),
+                }
+            },
+        )?,
+    )?;
+
+    aik.set(
+        "clear_rig_joint_override",
+        lua.create_function(|lua, (handle, joint_name): (Value, LuaString)| {
+            let h = extract_anim_ik_handle(&handle)?;
+            match anim_ik::clear_rig_joint_override(h, &joint_name.to_str()?) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+
+    aik.set(
+        "destroy_skinned_rig",
+        lua.create_function(|lua, handle: Value| {
+            let h = extract_anim_ik_handle(&handle)?;
+            match anim_ik::destroy_skinned_rig(h) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+
+    aik.set(
+        "set_ik_target",
+        lua.create_function(|lua, (layer, spec): (LuaString, Table)| {
+            let subj_tbl: Table = spec.get("subject")?;
+            let kind: String = subj_tbl.get("kind")?;
+            let subject = match kind.as_str() {
+                "actor" => IkSubject::Actor(checked_u32(&subj_tbl.get::<Value>("id")?, "subject.id")?),
+                "rig" => IkSubject::Rig(extract_anim_ik_handle(&subj_tbl.get::<Value>("handle")?)?),
+                _ => return Err(Error::runtime(format!("unknown ik subject kind {kind:?}"))),
+            };
+            let solver_str: String = spec.get("solver")?;
+            let solver = parse_ik_solver(&solver_str)?;
+            let limb_str: String = spec.get("limb")?;
+            let limb = parse_ik_limb(&limb_str)?;
+            let chain_bones = parse_string_list(&spec.get::<Value>("chain_bones")?, "chain_bones")?;
+            let target_pos = parse_vec3(&spec.get::<Value>("target_pos")?, "target_pos")?;
+            let pole_vec = match spec.get::<Value>("pole_vec")? {
+                Value::Nil => None,
+                v => Some(parse_vec3(&v, "pole_vec")?),
+            };
+            let weight = match spec.get::<Value>("weight")? {
+                Value::Nil => 1.0,
+                v => checked_f32(&v, "weight")?,
+            };
+            let iterations = match spec.get::<Value>("iterations")? {
+                Value::Nil => 6,
+                v => checked_u32(&v, "iterations")?,
+            };
+            match anim_ik::set_ik_target(
+                &layer.to_str()?,
+                &IkTargetSpec {
+                    subject,
+                    solver,
+                    limb,
+                    chain_bones,
+                    target_pos,
+                    pole_vec,
+                    weight,
+                    iterations,
+                },
+            ) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+
+    aik.set(
+        "clear_ik_target",
+        lua.create_function(|lua, layer: LuaString| {
+            match anim_ik::clear_ik_target(&layer.to_str()?) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+
+    aik.set(
+        "clear_all_ik_targets",
+        lua.create_function(|lua, ()| match anim_ik::clear_all_ik_targets() {
+            Ok(()) => multi_ok_unit(),
+            Err(e) => multi_err(lua, e),
+        })?,
+    )?;
+
+    aik.set(
+        "set_active_ragdoll",
+        lua.create_function(|lua, (layer, spec): (LuaString, Table)| {
+            let actor = checked_u32(&spec.get::<Value>("actor")?, "actor")?;
+            let group_str: String = spec.get("bone_group")?;
+            let bone_group = parse_ragdoll_bone_group(&group_str)?;
+            let blend_weight = checked_f32(&spec.get::<Value>("blend_weight")?, "blend_weight")?;
+            let stiffness = checked_f32(&spec.get::<Value>("stiffness")?, "stiffness")?;
+            let damping = checked_f32(&spec.get::<Value>("damping")?, "damping")?;
+            let max_angle_deg = checked_f32(&spec.get::<Value>("max_angle_deg")?, "max_angle_deg")?;
+            match anim_ik::set_active_ragdoll(
+                &layer.to_str()?,
+                ActiveRagdollSpec {
+                    actor,
+                    bone_group,
+                    blend_weight,
+                    stiffness,
+                    damping,
+                    max_angle_deg,
+                },
+            ) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+
+    aik.set(
+        "impulse_active_ragdoll",
+        lua.create_function(
+            |lua, (actor, bone_group, impulse, duration_secs): (Value, LuaString, Value, Value)| {
+                let actor = checked_u32(&actor, "actor")?;
+                let bone_group = parse_ragdoll_bone_group(&bone_group.to_str()?)?;
+                let impulse = parse_vec3(&impulse, "impulse")?;
+                let duration_secs = checked_f32(&duration_secs, "duration_secs")?;
+                match anim_ik::impulse_active_ragdoll(actor, bone_group, impulse, duration_secs) {
+                    Ok(()) => multi_ok_unit(),
+                    Err(e) => multi_err(lua, e),
+                }
+            },
+        )?,
+    )?;
+
+    aik.set(
+        "clear_active_ragdoll",
+        lua.create_function(|lua, layer: LuaString| {
+            match anim_ik::clear_active_ragdoll(&layer.to_str()?) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+
+    let globals = lua.globals();
+    globals.set("coop_net", coop)?;
+    globals.set("world_builder", wb)?;
+    globals.set("render_fx", rfx)?;
+    globals.set("mod_interop", interop)?;
+    globals.set("anim_ik", aik)?;
+    globals.set("events_v03", ev)?;
+    Ok(())
+}
