@@ -12,10 +12,12 @@ that must not be conflated:
 
 - **Build-host preparation:** packages compiled for the build machine
   (for example `unicode-ident`, `wit-bindgen-rust-macro`, `cc`,
-  `autocfg` and `find-msvc-tools`; `luau0-src` and `mlua-sys` are also
-  host crates, while the vendored Luau C++ sources are compiled separately
-  for Wasm). Their licences are enumerated under "Locked Luau host graph"
-  below and covered by the texts linked or printed here.
+  `autocfg` and `find-msvc-tools`; `luau0-src` is also a host crate,
+  while its vendored Luau C++ sources are compiled separately for
+  Wasm, and `mlua-sys` contributes a build-host build script and a
+  target Rust binding library). Their licences are enumerated under
+  "Locked Luau host graph" below and covered by the texts linked or
+  printed here.
 - **Target inputs:** packages whose target compilation the verified guest
   build logs show for `wasm32-wasip2` (see "Target-input packages").
 - **Runtime/linked contents:** what survives in the stripped shipped
@@ -57,11 +59,24 @@ and Aleksandr Orlenko for the `luau0-src` wrapper.
 ## mlua 0.12.3, mlua-sys 0.14.0
 
 [Exact licence text](script-host-licenses/mlua-0.12.3-LICENSE) (MIT) is
-the `mlua` package text. `mlua-sys` declares MIT in its locked manifest
-but its locked archive has no top-level licence file, so this link is
-not treated as `mlua-sys` evidence; its actual notice source still
-needs confirmation. `mlua-sys` has a build script compiled for the
-build host and a target Rust library compiled for `wasm32-wasip2`.
+the `mlua` package text. It is also the pinned workspace attribution
+for `mlua-sys 0.14.0` (lock checksum
+`8db86de232224cf3909104dd1a2b46eaf94f0f31e137dd15f1ff185a1e54a31f`):
+`mlua-sys` declares MIT in its locked manifest, but its locked archive
+contains no licence file and the `mlua-sys/` subcrate carries no
+separate licence file. Provenance is the registry archive's
+`.cargo_vcs_info.json`, which pins git `cbd45a79ffdcf424314eaf43b51dcb6807ef5297`
+with `path_in_vcs` `mlua-sys`; at that revision `mlua-sys/Cargo.toml`
+declares `license = "MIT"` for version 0.14.0, and the workspace-root
+MIT `LICENSE` at that revision is byte-identical to the text linked
+here (SHA-256
+`63b61a30d3e3abcfcb1bda4b99f4eea9fdb7d6ab05fbc513461fef6cf89baf29`).
+The shared text is therefore explicitly associated with `mlua-sys` as
+a generic/shared pinned workspace text, not as a licence file from
+its locked archive. `mlua-sys` contributes a build script compiled
+for the build host and a target Rust binding library compiled for
+`wasm32-wasip2`; the vendored Luau C++ sources are attributed to
+`luau0-src` (see Luau above), not to `mlua-sys`.
 
 ## foldhash 0.2.0
 
@@ -161,10 +176,13 @@ text is linked):
   wit-bindgen CABI archive requested; its retained membership is a
   linking question, not asserted here.
 - `mlua 0.12.3` (target Rust library; MIT text above) and
-  `mlua-sys 0.14.0` (build script on host, target Rust library; MIT
-  declared, no top-level licence file in its locked archive — see
-  mlua section). `luau0-src` is a build-host crate whose vendored
-  Luau C++ sources were compiled separately for Wasm (see Luau section).
+  `mlua-sys 0.14.0` (build-host build script, target Rust binding
+  library; MIT declared, no licence file in its locked archive):
+  [shared pinned workspace MIT](script-host-licenses/mlua-0.12.3-LICENSE)
+  (generic/shared — see mlua section for the `.cargo_vcs_info.json`
+  provenance). `luau0-src` is a build-host crate whose vendored Luau
+  C++ sources were compiled separately for Wasm and are attributed
+  there (see Luau section), not via `mlua-sys`.
 
 Build-host only (exact texts kept, not target inputs):
 
@@ -204,8 +222,10 @@ packages (compiled for the build machine, including proc-macro inputs
 such as `unicode-ident`, `proc-macro2`, `quote`, `syn`, `serde_derive`
 and `wit-bindgen-rust-macro`, and build scripts such as `cc`, `autocfg`,
 `find-msvc-tools`, `shlex` and `jobserver`) are distinguished in the
-scope note at the top; `luau0-src` and `mlua-sys` are host crates whose
-vendored sources are compiled for the target separately. The optional
+scope note at the top; `luau0-src` is a host crate whose vendored
+Luau C++ sources are compiled separately for Wasm, while `mlua-sys`
+contributes a build-host build script and a target Rust binding
+library. The optional
 Lua/LuaJIT backends (`lua-src`, `luajit-src`) are in the lock graph as
 build inputs but are not the compiled Luau backend. Four lockfile
 entries (`getrandom 0.4.3`, `r-efi 6.0.0`, `redox_syscall 0.5.18`,
@@ -300,14 +320,37 @@ from that lock include `compiler_builtins 0.1.160`,
 `rustc-demangle 0.1.28`, `wasip2 2.0.1+wasi-0.2.12`, sysroot
 `libc 0.2.189` (and `0.2.184` also listed in the HTML), and sysroot
 `wit-bindgen 0.62.0` — distinct from the guest lock's `wit-bindgen
-0.64.0` and `libc 0.2.191`. Exact texts available in that installed
-HTML include MIT/Apache-2.0 for `rustc-demangle` and for the Rust
-library-lock crate `dlmalloc 0.2.14`, and Apache-2.0 WITH
-LLVM-exception OR Apache-2.0 OR MIT for `wasip2`/`wit-bindgen` sysroot
-versions (standard texts already linked above / shared LLVM file).
-`compiler_builtins` has no separate crate entry in that HTML; its
-attribution remains part of the reconciliation below. No final
-retention of any sysroot component in the stripped guest is asserted.
+0.64.0` and `libc 0.2.191`. Source-level disposition of those plausible
+sysroot inputs (final retention is asserted for none of them):
+
+- `compiler_builtins 0.1.160`: no separate crate entry in that HTML
+  inventory; its exact pinned notice is carried here:
+  [rust-compiler-builtins-0.1.160-LICENSE.txt](script-host-licenses/rust-compiler-builtins-0.1.160-LICENSE.txt),
+  `library/compiler-builtins/LICENSE.txt` of Rust 1.100.1 (15,078
+  bytes, SHA-256
+  `ab6eec6caf0fa5775e411c7a8bc6a45c4ef2956b0980b157ab74fc5cd62a928b`).
+  Its in-tree manifest (`library/compiler-builtins/compiler-builtins/Cargo.toml`)
+  declares `MIT AND Apache-2.0 WITH LLVM-exception AND (MIT OR
+  Apache-2.0)`; the notice text itself states MIT AND Apache-2.0 WITH
+  LLVM-exception, with a libm MIT note. Plausible sysroot input only.
+- `rustc-demangle 0.1.28` and the library-lock crate `dlmalloc 0.2.14`:
+  their exact MIT/Apache-2.0 texts are entries in the supplied HTML
+  inventory named above; this bundle carries the Rust top-level
+  MIT/Apache-2.0 texts linked above, not the HTML inventory itself.
+  The `dlmalloc` crate is separate from the wasi-libc dlmalloc member
+  (see scope note below).
+- `wasip2 2.0.1+wasi-0.2.12` and sysroot `wit-bindgen 0.62.0`:
+  Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT; the exact
+  LLVM-exception text is the shared file linked above, with the
+  standard Apache-2.0/MIT texts linked at the top of this file.
+- sysroot `libc 0.2.189` (and `0.2.184` also listed in the HTML):
+  distinct from the guest lock's `libc 0.2.191`, whose exact texts are
+  carried under "Target-input packages"; the sysroot versions fall
+  under the standard MIT/Apache-2.0 texts linked at the top, with
+  the version distinction retained here.
+
+No final retention of any sysroot component in the stripped guest is
+asserted.
 
 Scope boundary: the retained core function names of the test fixture
 (`tests/fixtures/rust-sdk-v02/scope_fixture.wasm`, consumed only by tests)
