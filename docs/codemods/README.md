@@ -5,8 +5,10 @@ shipped tools. Use the [Rust SDK](rust-sdk.md) to build a WebAssembly component
 with typed access to API 0.1, including the visual tier.
 
 Each code mod has a `codemod.toml` with a unique ID, API version, permissions,
-and function prefix. A package contains either a `.wasm` component or the Lua
-sources listed in the manifest. Install it in the NVForever home's
+and function prefix. A package contains either a `.wasm` component or the Luau
+sources listed in the manifest (with `script-permissions` declaring its needed
+capability tokens for load/check admission against `permissions`, plus per-call
+enforcement at runtime). Install it in the NVForever home's
 `codemods/<id>/` folder, or package it for Mod Organizer 2 under
 `NVForever/CodeMods/<id>/` in the mod's Data tree. New mods start disabled.
 Enable the mod in NVForever and review its permission prompt.

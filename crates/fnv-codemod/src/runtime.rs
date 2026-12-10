@@ -617,6 +617,24 @@ impl Host {
             "component exceeds {MAX_COMPONENT_BYTES} bytes"
         );
         let is_script_host = source.scripts().is_some();
+        if is_script_host {
+            ensure!(
+                manifest.runtime.is_script(),
+                "script source requires runtime = \"script-host\" or \"luau\""
+            );
+            for permission in &manifest.script_permissions {
+                capabilities::validate_permission(api, permission)?;
+                ensure!(
+                    manifest.permissions.contains(permission),
+                    "script declaration requires permission {permission}"
+                );
+            }
+        } else {
+            ensure!(
+                manifest.script_permissions.is_empty(),
+                "script-permissions require runtime = \"script-host\" or \"luau\""
+            );
+        }
         let engine = if is_script_host {
             self.script_engine
         } else {
@@ -681,18 +699,22 @@ impl Host {
                 }
                 _ => (Vec::new(), false),
             };
-            for function in functions
-                .iter()
-                .map(|f| f.as_deref())
-                .chain((functions.is_empty() && !type_only).then_some(None))
-            {
-                if let Some(permission) = capabilities::import_permission(interface, function) {
-                    // The bundled interpreter imports APIs for every script mod.
-                    // Every exposed operation still checks this store's permissions.
-                    ensure!(
-                        source.scripts().is_some() || manifest.permissions.contains(permission),
-                        "interface {interface} requires permission {permission}"
-                    );
+            // The bundled interpreter imports APIs for every script mod, so its
+            // shared superset is not per-package declarations. Script packages check
+            // declared `script-permissions` against `manifest.permissions` above, and
+            // every exposed operation enforces this store's permissions per call.
+            if !is_script_host {
+                for function in functions
+                    .iter()
+                    .map(|f| f.as_deref())
+                    .chain((functions.is_empty() && !type_only).then_some(None))
+                {
+                    if let Some(permission) = capabilities::import_permission(interface, function) {
+                        ensure!(
+                            manifest.permissions.contains(permission),
+                            "interface {interface} requires permission {permission}"
+                        );
+                    }
                 }
             }
         }

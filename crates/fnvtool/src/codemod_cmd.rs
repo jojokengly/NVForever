@@ -108,7 +108,9 @@ fn check(folder: &Path) -> Result<Value> {
         "id": package.manifest.id, "api": package.manifest.api,
         "runtime": package.manifest.runtime, "scripts": package.manifest.scripts,
         "function_prefix": package.manifest.function_prefix,
-        "permissions": package.manifest.permissions, "imports": info.imports, "exports": info.exports,
+        "permissions": package.manifest.permissions,
+        "script_permissions": package.manifest.script_permissions,
+        "imports": info.imports, "exports": info.exports,
     }))
 }
 
@@ -184,8 +186,12 @@ fn doctor(install: bool) -> Result<Value> {
 }
 
 fn scaffold(id: &str, runtime: ScaffoldRuntime) -> Result<Value> {
+    scaffold_in(&std::env::current_dir()?, id, runtime)
+}
+
+fn scaffold_in(parent: &Path, id: &str, runtime: ScaffoldRuntime) -> Result<Value> {
     validate_id(id)?;
-    let folder = std::env::current_dir()?.join(id);
+    let folder = parent.join(id);
     guard_write(&folder, None)?;
     // Prefix with an ASCII letter and encode hyphens for the script identifier.
     let prefix = format!("Mod_{}_", id.replace('-', "_"));
@@ -202,6 +208,7 @@ fn scaffold(id: &str, runtime: ScaffoldRuntime) -> Result<Value> {
                  license = \"MIT OR Apache-2.0\"\n\
                  description = \"Luau code mod\"\n\
                  permissions = [\"events\", \"script.functions\", \"save\"]\n\
+                 script-permissions = [\"events\", \"script.functions\", \"save\"]\n\
                  function-prefix = \"{prefix}\"\n"
             );
             Manifest::parse(&manifest)?;

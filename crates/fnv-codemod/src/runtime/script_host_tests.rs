@@ -232,7 +232,7 @@ fn script_host_permissions_are_enforced_in_the_mod_store() {
 
     let allowed = package(
         temp.path(),
-        &manifest.replace("permissions = []", "permissions = [\"game.write\"]"),
+        &manifest.replace("\npermissions = []", "\npermissions = [\"game.write\"]"),
         script,
     );
     let error = host
@@ -528,4 +528,220 @@ fn bundled_luau_uses_dedicated_exception_engine_and_coexists_with_raw_wasm() {
     }
     Host::attach_to_game(Arc::clone(&h2), &mut game2);
     add(&mut game2, "HelloScript_Add");
+}
+
+#[test]
+fn script_host_declared_needs_fail_check_prepare_and_load_before_init() {
+    for (runtime, file, api) in [
+        ("luau", "main.luau", "0.2"),
+        ("script-host", "main.lua", "0.1"),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let mod_dir = root.path().join("codemods/decl-mod");
+        fs::create_dir_all(&mod_dir).unwrap();
+        let manifest = format!(
+            "id = \"decl-mod\"\nname = \"Declared\"\nversion = \"0.1.0\"\napi = \"{api}\"\n\
+             runtime = \"{runtime}\"\nscripts = [\"{file}\"]\nauthors = [\"Test\"]\n\
+             license = \"MIT\"\ndescription = \"d\"\npermissions = [\"events\"]\n\
+             script-permissions = [\"events\", \"save\"]\nfunction-prefix = \"Decl_\"\n"
+        );
+        // If `init` or top-level chunk execution ever ran, `init` would register a
+        // function or error with "init must not run" instead of failing admission.
+        let script = r#"
+error("top-level must not run")
+function on_init()
+    error("init must not run")
+end
+"#;
+        fs::write(mod_dir.join("codemod.toml"), &manifest).unwrap();
+        fs::write(mod_dir.join(file), script).unwrap();
+        let pkg = Package::open(&mod_dir).unwrap();
+
+        let check_err = host().check(&pkg).unwrap_err();
+        let check_msg = format!("{check_err:#}");
+        assert!(
+            check_msg.contains("script declaration requires permission save"),
+            "{runtime}: {check_msg}"
+        );
+        assert!(
+            !check_msg.contains("must not run"),
+            "{runtime}: {check_msg}"
+        );
+
+        let world = WorldFixture::combat();
+        let mut game = world.game();
+        let mut h = host();
+        let load_err = h
+            .load_package_in_game(&pkg, root.path(), None, &mut game)
+            .unwrap_err();
+        let load_msg = format!("{load_err:#}");
+        assert!(
+            load_msg.contains("script declaration requires permission save"),
+            "{runtime}: {load_msg}"
+        );
+        assert!(!load_msg.contains("must not run"), "{runtime}: {load_msg}");
+        assert!(!h.gameplay_active("decl-mod"));
+        assert!(h.snapshot().is_empty());
+
+        let settings = Settings {
+            mods: BTreeMap::from([("decl-mod".into(), true)]),
+            ..Settings::default()
+        };
+        let options = DiscoveryOptions::default();
+        let found = discover(root.path(), None, &options).unwrap();
+        let plan = resolve(&found, &settings, &options, &[], &[]);
+        assert_eq!(plan.order, ["decl-mod"]);
+        let failed = h.load_plan_in_game(&found, &plan, None, &mut game);
+        assert!(
+            failed["decl-mod"].contains("script declaration requires permission save"),
+            "{runtime}: {:?}",
+            failed
+        );
+        assert!(!h.gameplay_active("decl-mod"));
+
+        // Granting the declared capability allows check and load when script init is valid.
+        let granted_manifest = manifest.replace(
+            "permissions = [\"events\"]",
+            "permissions = [\"events\", \"save\"]",
+        );
+        fs::write(mod_dir.join("codemod.toml"), &granted_manifest).unwrap();
+        fs::write(
+            mod_dir.join(file),
+            "function on_init() storage.set('ok', '1') end\n",
+        )
+        .unwrap();
+        let granted_pkg = Package::open(&mod_dir).unwrap();
+        h.check(&granted_pkg).unwrap();
+        h.load_package_in_game(&granted_pkg, root.path(), None, &mut game)
+            .unwrap();
+        assert!(h.gameplay_active("decl-mod"));
+        assert_eq!(h.snapshot()["decl-mod"].storage["ok"], b"1");
+    }
+}
+
+#[test]
+fn script_host_rejected_reload_preserves_running_guest_and_registrations() {
+    let temp = tempfile::tempdir().unwrap();
+    let pkg = package(temp.path(), HELLO, LUA);
+    let world = WorldFixture::combat();
+    let mut game = world.game();
+    let runtime = Arc::new(Mutex::new(host()));
+    {
+        let mut h = runtime.lock().unwrap();
+        h.load_package_in_game(&pkg, temp.path(), None, &mut game)
+            .unwrap();
+        assert_eq!(
+            h.scope_owner("hello-script", TierKind::Gameplay)
+                .unwrap()
+                .generation,
+            InstanceGeneration(1)
+        );
+    }
+    Host::attach_to_game(Arc::clone(&runtime), &mut game);
+    add(&mut game, "HelloScript_Add");
+
+    // Add an ungranted declared need to `script-permissions`; reload must fail in
+    // `prepare` before retiring generation 1 or clearing its registrations.
+    let ungranted = HELLO.replace(
+        "script-permissions = [\"events\", \"script.functions\", \"save\"]",
+        "script-permissions = [\"events\", \"script.functions\", \"save\", \"game.write\"]",
+    );
+    let bad_pkg = package(temp.path(), &ungranted, LUA);
+    {
+        let mut h = runtime.lock().unwrap();
+        let err = h.reload_in_game(&bad_pkg, &mut game).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("script declaration requires permission game.write"),
+            "{err:#}"
+        );
+        assert!(h.gameplay_active("hello-script"));
+        assert_eq!(
+            h.scope_owner("hello-script", TierKind::Gameplay)
+                .unwrap()
+                .generation,
+            InstanceGeneration(1)
+        );
+        assert_eq!(h.snapshot()["hello-script"].storage["calls"], b"1");
+    }
+    add(&mut game, "HelloScript_Add");
+    assert_eq!(
+        runtime.lock().unwrap().snapshot()["hello-script"].storage["calls"],
+        b"2"
+    );
+
+    // Granting the declared need allows reload and preserves saved storage.
+    let granted = ungranted.replace(
+        "\npermissions = [\"events\", \"script.functions\", \"save\"]",
+        "\npermissions = [\"events\", \"script.functions\", \"save\", \"game.write\"]",
+    );
+    let good_pkg = package(temp.path(), &granted, LUA);
+    let mut h = runtime.lock().unwrap();
+    h.reload_in_game(&good_pkg, &mut game).unwrap();
+    assert_eq!(
+        h.scope_owner("hello-script", TierKind::Gameplay)
+            .unwrap()
+            .generation,
+        InstanceGeneration(2)
+    );
+    assert_eq!(h.snapshot()["hello-script"].storage["calls"], b"2");
+}
+
+#[test]
+fn manifest_and_prepare_validate_script_permissions_tokens_and_runtime() {
+    let wasm_with_script_perms = format!(
+        "{}\nscript-permissions = [\"save\"]",
+        super::tests::MANIFEST
+    );
+    let err = Manifest::parse(&wasm_with_script_perms).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("script-permissions require runtime = \"script-host\" or \"luau\""),
+        "{err:#}"
+    );
+
+    for (api, bad_token, expected) in [
+        ("0.1", "net.http", "unknown permission"),
+        ("0.1", "vfx.draw", "requires api = \"0.2\""),
+        ("0.2", "weather.write", "reserved and not yet available"),
+    ] {
+        let toml = HELLO
+            .replace("api = \"0.1\"", &format!("api = \"{api}\""))
+            .replace(
+                "script-permissions = [\"events\", \"script.functions\", \"save\"]",
+                &format!("script-permissions = [\"{bad_token}\"]"),
+            );
+        let err = Manifest::parse(&toml).unwrap_err();
+        assert!(
+            err.to_string().contains(expected),
+            "{api} / {bad_token}: {err:#}"
+        );
+    }
+
+    // Mutated-manifest bypasses past `Manifest::parse` are caught at `prepare`/`check`/`load`.
+    let dir = tempfile::tempdir().unwrap();
+    let mut pkg = package(dir.path(), HELLO, LUA);
+    pkg.manifest.script_permissions.insert("game.write".into());
+    let err = host().check(&pkg).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("script declaration requires permission game.write"),
+        "{err:#}"
+    );
+
+    let mut invalid_pkg = package(dir.path(), HELLO, LUA);
+    invalid_pkg
+        .manifest
+        .script_permissions
+        .insert("net.http".into());
+    let err = host().check(&invalid_pkg).unwrap_err();
+    assert!(format!("{err:#}").contains("unknown permission"), "{err:#}");
+
+    let mut wasm_manifest = Manifest::parse(super::tests::MANIFEST).unwrap();
+    wasm_manifest.script_permissions.insert("save".into());
+    let empty_wasm = super::tests::fixture("", "", "", "", "");
+    let err = host().load(&wasm_manifest, &empty_wasm).unwrap_err();
+    assert!(
+        format!("{err:#}")
+            .contains("script-permissions require runtime = \"script-host\" or \"luau\""),
+        "{err:#}"
+    );
 }

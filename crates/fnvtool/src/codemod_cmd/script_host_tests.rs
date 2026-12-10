@@ -13,6 +13,10 @@ fn script_host_check_list_and_package() {
     .unwrap();
     assert_eq!(checked["runtime"], "script-host");
     assert_eq!(checked["scripts"], json!(["main.lua"]));
+    assert_eq!(
+        checked["script_permissions"],
+        json!(["events", "save", "script.functions"])
+    );
     assert!(checked["exports"]
         .as_array()
         .unwrap()
@@ -232,4 +236,37 @@ fn luau_runtime_checks_and_packages_cleanly() {
             ]
         );
     }
+
+    // Scaffolded Luau project declares `script-permissions` and passes `check`.
+    scaffold_in(temp.path(), "scaffold-luau", ScaffoldRuntime::Luau).unwrap();
+    let scaffold_checked = run(Cmd::Check {
+        folder: temp.path().join("scaffold-luau"),
+    })
+    .unwrap();
+    assert_eq!(scaffold_checked["runtime"], "luau");
+    assert_eq!(
+        scaffold_checked["script_permissions"],
+        json!(["events", "save", "script.functions"])
+    );
+
+    // Ungranted declared `script-permissions` fails `fnvtool codemod check`.
+    let ungranted_dir = temp.path().join("ungranted-luau");
+    std::fs::create_dir_all(&ungranted_dir).unwrap();
+    std::fs::write(
+        ungranted_dir.join("codemod.toml"),
+        "id = \"ungranted-luau\"\nname = \"Ungranted\"\nversion = \"0.1.0\"\napi = \"0.1\"\n\
+         runtime = \"luau\"\nscripts = [\"main.luau\"]\nauthors = [\"Test\"]\n\
+         license = \"MIT\"\ndescription = \"d\"\npermissions = []\n\
+         script-permissions = [\"save\"]\nfunction-prefix = \"Ungranted_\"\n",
+    )
+    .unwrap();
+    std::fs::write(ungranted_dir.join("main.luau"), "function on_init() end\n").unwrap();
+    let err = run(Cmd::Check {
+        folder: ungranted_dir,
+    })
+    .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("script declaration requires permission save"),
+        "{err:#}"
+    );
 }

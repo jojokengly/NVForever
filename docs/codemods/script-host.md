@@ -10,6 +10,8 @@ to a folder named `hello-script`. For the first run, keep the manifest ID
 api = "0.1"
 runtime = "script-host"
 scripts = ["main.lua"]
+permissions = ["events", "script.functions", "save"]
+script-permissions = ["events", "script.functions", "save"]
 ```
 
 Write UTF-8 Luau/Lua (`.luau` / `.lua`) scripts. Set `runtime = "luau"`, or
@@ -20,8 +22,9 @@ slashes for paths within the package. A package can list 32 scripts with up to
 bundled host (`crates/fnv-codemod/assets/nvforever.d.luau`), and
 `fnvtool codemod init` with `--runtime luau` scaffolds a starter project with them.
 
-1. Run `fnvtool codemod check <folder>` to check manifest fields and compile
-   Lua syntax in the bundled component.
+1. Run `fnvtool codemod check <folder>` to check manifest fields (including
+   `script-permissions` against `permissions`) and compile Luau syntax in the
+   bundled component before `init`.
 2. For development, run NVForever with `--codemod <absolute-folder>`. For
    installation, copy the folder to `<NVForever-home>/codemods/<id>/` or run
    `fnvtool codemod package <folder>` and install the ZIP with Mod Organizer 2.
@@ -62,6 +65,19 @@ and wall-clock/OS/I/O globals removed. Use `random.next_u32()` or `random.next_f
 the mod's deterministic random stream.
 
 ## Host bindings and permissions
+
+Declare the capability tokens your package needs in `codemod.toml` under
+`script-permissions = [...]` alongside the granted `permissions = [...]`.
+`fnvtool codemod check`, session load, and `codemod reload` check every
+declared capability in `script-permissions` against `permissions` before
+initializing the mod or retiring an active guest on reload, failing with a
+diagnostic naming any missing permission. Installed mods still require matching
+approval in `codemods.ini` (`[CodeMods]` and `[CodeModPermissions]`), while
+`--codemod` loads the explicit development folder directly. Because Luau is
+dynamic and NVForever does not scan arbitrary Lua source, undeclared dynamic
+calls are not preflighted at load and remain enforced per call at runtime in the
+mod's store (`Denied: permission <token> is required`; this is not equivalent to
+Wasm link-time import completeness).
 
 - Log with `log.info(text)` and `log.warn(text)`.
 - Request `save` for `storage.get(key)`, `storage.set(key, bytes)`, and

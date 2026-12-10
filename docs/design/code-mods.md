@@ -273,12 +273,21 @@ cannot break a trace.
 
 ## 7. Permissions and tiers
 
-Each restricted operation in §8 requires a declared permission. For regular Wasm
-mods, an import that requires an undeclared permission **fails the load** at link
-time with a message naming the permission. The trusted bundled Script Host (§12.1)
-links its shared imports. The runtime checks each script mod's manifest permissions
-in that mod's own instance whenever Lua calls a restricted API. The settings page
-shows the permissions in words.
+Each interface in §8 belongs to a permission. When the engine links a component, an
+import whose permission is not in the manifest **fails the load**, with a message naming
+it. Nothing traps at runtime. The settings page shows the permissions in words.
+
+For the bundled Luau script host (§12.1), the shared host component imports the
+superset of supported APIs for all script mods, so its component imports are not
+per-package declarations and the host does not scan arbitrary Lua source. Instead, a
+Luau package declares its needed capability tokens in `codemod.toml` via
+`script-permissions = [...]`. When preparing `check`, `load`, or `reload` (before
+`init` or retiring an existing guest), any declared capability not granted in
+`permissions` (and, for installed mods, approved in `codemods.ini`) **fails the
+load** with a message naming the permission. Because undeclared dynamic API calls in
+Lua are not preflightable from `script-permissions`, per-call permission checks in the
+mod's store remain active at runtime (`error.denied`); this does not claim equivalence
+to Wasm link-time import completeness.
 
 | Permission | Tier | Interfaces | Shown as |
 |---|---|---|---|
@@ -843,13 +852,19 @@ Most Fallout: New Vegas modders come from GECK and xNVSE script, not Rust (revie
 interpreter and runs the script files in an author's code mod folder.
 
 - **Manifest:** the author's mod names a script runtime (`runtime = "luau"` or
-  `runtime = "script-host"`, both selecting the bundled Luau host) and its
-  script files. Each script mod is its own instance of the host component, with its own
-  id, permissions, storage and limits.
-- **Permissions:** the engine links the trusted bundled interpreter's shared imports.
-  Each instance enforces its own manifest permissions on host API calls. For script
-  runtimes, `fnvtool codemod check` validates the manifest and compiles script syntax.
-  Permission enforcement for script API calls happens when the script runs.
+  `runtime = "script-host"`, both selecting the bundled Luau host), its
+  script files, and any declared `script-permissions` capability tokens. Each script
+  mod is its own instance of the host component, with its own id, permissions,
+  storage and limits.
+- **Permissions:** the engine links the trusted bundled interpreter's shared imports on
+  its dedicated Wasmtime engine, and checks each script package's declared
+  `script-permissions` against `permissions` at `check`, `load`, and `reload` (before
+  `init` or retiring an existing guest), failing with a message naming any ungranted
+  permission. Undeclared dynamic Lua calls cannot be preflighted without scanning
+  arbitrary scripts, so each instance also enforces its granted manifest permissions
+  per call at runtime (`error.denied`). `fnvtool codemod check` validates the manifest
+  (including `script-permissions`), rejects ungranted declared capabilities, and
+  compiles script syntax.
 - **Files:** the engine hands the host the mod's script files at `init`, as read-only
   bytes. No file-reading call is added, so the "no file system" rule of §7 stays as it is.
 - **Determinism:** the interpreter and its maths library are compiled into the
@@ -869,11 +884,13 @@ interpreter and runs the script files in an author's code mod folder.
 
 ## 13. Tooling and diagnostics
 
-- `fnvtool codemod check <folder>`: validates the manifest and API version and lists
-  component imports and exports. It checks regular Wasm import permissions at link
-  time. For the Script Host it reads the declared Lua files and compiles their syntax
-  inside the bundled component. Function names are checked against the prefix when
-  a mod registers them.
+- `fnvtool codemod check <folder>`: reads the manifest, compiles the component, lists its
+  imports and exports, compares them (or a Luau package's declared
+  `script-permissions`) with the granted `permissions` and the API version, and
+  checks the function prefix. For the Script Host it also reads the declared Luau
+  files and compiles their syntax inside the bundled component before `init` (while
+  retaining per-call checks at runtime for undeclared dynamic Lua calls). Function
+  names are checked against the prefix when a mod registers them.
 - `fnvtool codemod list`: what would load, in which order, and why each mod is off.
 - Authoring commands, so making a mod does not start with learning Cargo (review on
   #1399):
