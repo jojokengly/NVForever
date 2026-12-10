@@ -259,6 +259,11 @@ paths = ["tools/profile/", "tools/stress/"]
 cmd = ["python", "-m", "unittest", "discover", "-s", "tools/profile/tests"]
 
 [[check]]
+name = "codemod tool tests"
+paths = ["tools/codemods/"]
+cmd = ["python", "-m", "unittest", "discover", "-s", "tools/codemods/tests"]
+
+[[check]]
 name = "workflow permissions and pins"
 paths = [".github/workflows/", "tools/release/"]
 cmd = ["python", "-m", "unittest", "discover", "-s", "tools/release/tests"]
