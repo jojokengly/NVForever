@@ -226,7 +226,7 @@ def render(pkgs: list[dict], rustc: str, notices: tuple[Notice, ...] = NOTICES) 
         texts.setdefault(text, []).append(f"{n.name} ({n.file.relative_to(REPO).as_posix()})")
     # The embedded script-host guest (crates/fnv-codemod) is built from the guest
     # workspace, not the two above; its bundle travels with the programs.
-    lines += ["", "The programs embed the script-host guest (crates/fnv-codemod/assets/luau_host.wasm).", "Its notice bundle (index and every linked licence text) follows with the texts:", ""]
+    lines += ["", "The release includes the embedded Luau guest (crates/fnv-codemod/assets/luau_host.wasm).", "Its notice bundle (index and every linked licence text) follows with the texts:", ""]
     for label, text in script_host_bundle():
         texts.setdefault(text, []).append(label)
     for text, users in texts.items():

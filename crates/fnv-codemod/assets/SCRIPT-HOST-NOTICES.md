@@ -25,9 +25,19 @@ that must not be conflated:
 The Luau C++ sources were compiled for the target by the target compiler
 and archive commands in the verified build logs, against the SDK sysroot.
 
-The CI `codemod-wasm` job rebuilds `luau_host.wasm` from the locked sources
-and byte-matches the checked-in file, which proves which source build is
-shipped. It does not map which object sections survived the stripped link.
+Historical byte evidence (not a prospective exact-head guarantee): the
+earlier public head `5c8d3446fef8600dbf22829d7a7f0bbb8594a5f0` hosted jobs
+reproduced byte-identical outputs — `luau_host.wasm` (1,513,117 bytes,
+SHA-256 `5867b86a83dc09fc179f37acd74b4bd4ccdbcb89c26d2d8e6854c2da65ec893a`)
+and the scope fixture (70,475 bytes, SHA-256
+`a64b38fd15d2f825ebc62d4b6168bee2b212535ec841f032ca9eaae635f3940a`) —
+with pinned Rust 1.100.1 and SDK 34.0. That proves the checked-in bytes
+for those surviving hashes. No run of the revised Luau-only recipe on
+this candidate or the eventual integrated head has been observed; a
+fresh passing exact-head run must be linked when the integrated head
+exists. The optional Wasm result is independent of the required
+aggregate. A byte match does not map which object sections survived
+the stripped link.
 
 The [Apache-2.0 text](../../nvforever-codemod/LICENSE-APACHE) and the
 [MIT text](../../nvforever-codemod/LICENSE-MIT) accompany the SDK and are
@@ -46,11 +56,18 @@ and Aleksandr Orlenko for the `luau0-src` wrapper.
 
 ## mlua 0.12.3, mlua-sys 0.14.0
 
-[Exact licence text](script-host-licenses/mlua-0.12.3-LICENSE) (MIT).
+[Exact licence text](script-host-licenses/mlua-0.12.3-LICENSE) (MIT) is
+the `mlua` package text. `mlua-sys` declares MIT in its locked manifest
+but its locked archive has no top-level licence file, so this link is
+not treated as `mlua-sys` evidence; its actual notice source still
+needs confirmation. `mlua-sys` has a build script compiled for the
+build host and a target Rust library compiled for `wasm32-wasip2`.
 
 ## foldhash 0.2.0
 
-The locked Luau host dependency graph includes `foldhash 0.2.0` (Zlib). Its
+The locked Luau host dependency graph includes `foldhash 0.2.0` (Zlib).
+The earlier Luau `cargo build -vv` log shows it compiled only on the
+build host (proc-macro/build chain), not for the Wasm target. Its
 source notice is printed in full here, as the existing Wasm verifier
 requires; the same exact text is also carried in the release bundle as
 [foldhash-0.2.0-LICENSE](script-host-licenses/foldhash-0.2.0-LICENSE).
@@ -77,18 +94,34 @@ the following restrictions:
 3. This notice may not be removed or altered from any source distribution.
 ```
 
-## Target-input packages
+## Target-input and build-host packages (observed roles)
 
-The verified guest build logs show target compilation and `--extern`
-chains for the following locked packages. Their exact package licence
-texts are linked; where a package offers alternatives, all alternatives
-are kept. Every linked file below is also printed in full in the release
-`THIRD-PARTY-LICENSES.txt` bundle.
+The complete observed Luau Rust target compile set from the earlier
+`cargo build -vv` log is `bitflags`, `bstr`, `cfg-if`, `either`, `libc`,
+`lock_api`, `maybe-dangling`, `memchr`, `mlua`, `mlua-sys`, `num-traits`,
+`nvforever-codemod`, `nvforever-luau-host`, `parking_lot`,
+`parking_lot_core`, `rustc-hash`, `scopeguard`, `smallvec`, and
+`wit-bindgen` (19 including the two local crates). Exact texts are
+kept for these plausible target inputs; final retention in the
+stripped link is not asserted (see limitation below). Packages
+compiled only on the build host are labelled as such and are not
+target inputs.
 
-- `equivalent 1.0.3` (Apache-2.0 OR MIT):
-  [Apache-2.0](script-host-licenses/equivalent-1.0.3-LICENSE-APACHE) and
-  [MIT](script-host-licenses/equivalent-1.0.3-LICENSE-MIT).
-- `libc 0.2.191` (MIT OR Apache-2.0):
+Target-compiled (exact package MIT texts carried where the package
+MIT file differs from the SDK substitute; Apache-2.0 alternative is
+the standard text linked at the top unless a package-exact Apache
+text is linked):
+
+- `bitflags 2.13.2` (MIT OR Apache-2.0):
+  [MIT](script-host-licenses/bitflags-2.13.2-LICENSE-MIT).
+- `bstr 1.14.0` (MIT OR Apache-2.0; MIT names Andrew Gallant):
+  [MIT](script-host-licenses/bstr-1.14.0-LICENSE-MIT).
+- `cfg-if 1.0.5` (MIT OR Apache-2.0; MIT names Alex Crichton):
+  [MIT](script-host-licenses/cfg-if-1.0.5-LICENSE-MIT).
+- `either 1.19.0` (MIT OR Apache-2.0; MIT file names only
+  "Copyright (c) 2015"):
+  [MIT](script-host-licenses/either-1.19.0-LICENSE-MIT).
+- `libc 0.2.191` (MIT OR Apache-2.0; both sides — target and build host):
   [MIT](script-host-licenses/libc-0.2.191-LICENSE-MIT) and
   [Apache-2.0](script-host-licenses/libc-0.2.191-LICENSE-APACHE).
 - `maybe-dangling 0.1.2` (Zlib OR MIT OR Apache-2.0, all three kept):
@@ -101,38 +134,67 @@ are kept. Every linked file below is also printed in full in the release
   `parking_lot 0.12.5` and `parking_lot_core 0.9.12` (MIT OR Apache-2.0)
   carry the same exact MIT and Apache-2.0 texts (identical file hashes in
   the locked packages), so the same two links serve all three packages.
+- `memchr 2.8.3` is Unlicense OR MIT (not MIT OR Apache-2.0; both sides):
+  [Unlicense](script-host-licenses/memchr-2.8.3-COPYING) and
+  [MIT](script-host-licenses/memchr-2.8.3-LICENSE-MIT).
+- `num-traits 0.2.19` (MIT OR Apache-2.0):
+  [MIT](script-host-licenses/num-traits-0.2.19-LICENSE-MIT).
+- `rustc-hash 2.1.4` (Apache-2.0 OR MIT; its own exact texts, MIT file
+  carries no copyright line):
+  [MIT](script-host-licenses/rustc-hash-2.1.4-LICENSE-MIT) and
+  [Apache-2.0](script-host-licenses/rustc-hash-2.1.4-LICENSE-APACHE).
 - `scopeguard 1.2.0` (MIT OR Apache-2.0):
   [MIT](script-host-licenses/scopeguard-1.2.0-LICENSE-MIT) and
   [Apache-2.0](script-host-licenses/scopeguard-1.2.0-LICENSE-APACHE).
+- `smallvec 1.16.6` (MIT OR Apache-2.0; MIT names The Servo Project
+  Developers): [MIT](script-host-licenses/smallvec-1.16.6-LICENSE-MIT).
+- `wit-bindgen 0.64.0` (target) is Apache-2.0 WITH LLVM-exception OR Apache-2.0
+  OR MIT. The LLVM-exception text is the shared byte-identical file
+  [wasi-LICENSE-APACHE-LLVM](script-host-licenses/wasi-LICENSE-APACHE-LLVM),
+  serving both the wit-bindgen and pinned WASI labels; the Apache-2.0
+  and MIT alternatives are the SDK texts linked at the top of this file.
+  The same three alternatives apply to the locked `wit-bindgen-core`,
+  `wit-bindgen-rust`, `wit-bindgen-rust-macro`, `wasm-encoder`,
+  `wasm-metadata`, `wasmparser`, `wit-component` and `wit-parser`
+  packages (build-host/proc-macro roles except where the target CABI
+  archive was requested). The verified build logs show the target
+  wit-bindgen CABI archive requested; its retained membership is a
+  linking question, not asserted here.
+- `mlua 0.12.3` (target Rust library; MIT text above) and
+  `mlua-sys 0.14.0` (build script on host, target Rust library; MIT
+  declared, no top-level licence file in its locked archive — see
+  mlua section). `luau0-src` is a build-host crate whose vendored
+  Luau C++ sources were compiled separately for Wasm (see Luau section).
+
+Build-host only (exact texts kept, not target inputs):
+
+- `equivalent 1.0.3` (Apache-2.0 OR MIT):
+  [Apache-2.0](script-host-licenses/equivalent-1.0.3-LICENSE-APACHE) and
+  [MIT](script-host-licenses/equivalent-1.0.3-LICENSE-MIT).
 - `log 0.4.35` (MIT OR Apache-2.0):
   [MIT](script-host-licenses/log-0.4.35-LICENSE-MIT) and
   [Apache-2.0](script-host-licenses/log-0.4.35-LICENSE-APACHE).
-- `memchr 2.8.3` is Unlicense OR MIT (not MIT OR Apache-2.0):
-  [Unlicense](script-host-licenses/memchr-2.8.3-COPYING) and
-  [MIT](script-host-licenses/memchr-2.8.3-LICENSE-MIT).
 - `unicode-ident 1.0.27` is (MIT OR Apache-2.0) AND Unicode-3.0:
   [MIT](script-host-licenses/unicode-ident-1.0.27-LICENSE-MIT) and
   [Unicode-3.0](script-host-licenses/unicode-ident-1.0.27-LICENSE-UNICODE);
   its Apache-2.0 alternative is the standard text linked at the top of
-  this file. This is a build-host/proc-macro input (see scopes above).
-- `wit-bindgen 0.64.0` is Apache-2.0 WITH LLVM-exception OR Apache-2.0
-  OR MIT. The exact package text of the LLVM-exception alternative is
-  [wit-bindgen-0.64.0-LICENSE-APACHE-LLVM](script-host-licenses/wit-bindgen-0.64.0-LICENSE-APACHE-LLVM);
-  the Apache-2.0 and MIT alternatives are the SDK texts linked at the top
-  of this file. The same three alternatives apply to the locked
-  `wit-bindgen-core`, `wit-bindgen-rust`, `wit-bindgen-rust-macro`,
-  `wasm-encoder`, `wasm-metadata`, `wasmparser`, `wit-component` and
-  `wit-parser` packages. The verified build logs show the target
-  wit-bindgen CABI archive requested.
+  this file. Proc-macro chain inputs (`proc-macro2`, `quote`, `syn`,
+  `serde_derive`, `wit-bindgen-rust-macro`) are build-host preparation.
+- `foldhash 0.2.0` (Zlib): see its section above (inline + file).
+- `lua-src 551.1.1` and `luajit-src 210.7.5+63c8f1a`: Rust build
+  helpers compiled for the build host; the recorded native compilation
+  selected Luau, so they are not the compiled guest backend.
 
 The remaining locked packages are MIT OR Apache-2.0 (or MIT only, for
-`which 8.0.7` and `zmij 1.0.23`), covered by the standard MIT and
-Apache-2.0 texts linked at the top of this file and carried, labelled by
-their `crates/nvforever-codemod/` paths, in the release bundle. They are
-enumerated, with roles, below; none adds a licence expression beyond
-MIT, Apache-2.0, Zlib, Unlicense, Unicode-3.0 and the LLVM exception
-already printed or linked above, except the four platform-only lockfile
-entries named at the end of the enumeration.
+`which 8.0.7`, `zmij 1.0.23`, `lua-src`, and `luajit-src`), covered by
+the standard MIT and Apache-2.0 texts linked at the top of this file
+and carried, labelled by their `crates/nvforever-codemod/` paths, in
+the release bundle. They are enumerated, with roles, below; none adds
+a licence expression beyond MIT, Apache-2.0, Zlib, Unlicense,
+Unicode-3.0 and the LLVM exception already printed or linked above,
+except the four platform-only lockfile entries named at the end of
+the enumeration. Carrying exact texts for plausible target inputs
+above does not assert final retention or completeness.
 
 ## Locked Luau host graph
 
@@ -229,31 +291,63 @@ toolchain runtime attribution is the official
 [COPYRIGHT](script-host-licenses/rust-COPYRIGHT),
 [LICENSE-MIT](script-host-licenses/rust-LICENSE-MIT) and
 [LICENSE-APACHE](script-host-licenses/rust-LICENSE-APACHE) of the Rust
-1.100.1 release. Additional library-specific notices of retained standard
-library components remain part of the linked-coverage reconciliation
-below and are not claimed complete here.
+1.100.1 release. Those top-level texts are distinct from the installed
+distribution's `COPYRIGHT-library.html` (Rust 1.100.1, 1,512,086 bytes,
+SHA-256 `626556344c12679d7cab2c1aa2ce80de01937b62c2c88c62f0650a469be18799`),
+which was reconciled against the pinned Rust 1.100.1 library lock
+(`library/Cargo.lock`). Plausible sysroot inputs for `wasm32-wasip2`
+from that lock include `compiler_builtins 0.1.160`,
+`rustc-demangle 0.1.28`, `wasip2 2.0.1+wasi-0.2.12`, sysroot
+`libc 0.2.189` (and `0.2.184` also listed in the HTML), and sysroot
+`wit-bindgen 0.62.0` — distinct from the guest lock's `wit-bindgen
+0.64.0` and `libc 0.2.191`. Exact texts available in that installed
+HTML include MIT/Apache-2.0 for `rustc-demangle` and for the Rust
+library-lock crate `dlmalloc 0.2.14`, and Apache-2.0 WITH
+LLVM-exception OR Apache-2.0 OR MIT for `wasip2`/`wit-bindgen` sysroot
+versions (standard texts already linked above / shared LLVM file).
+`compiler_builtins` has no separate crate entry in that HTML; its
+attribution remains part of the reconciliation below. No final
+retention of any sysroot component in the stripped guest is asserted.
 
 Scope boundary: the retained core function names of the test fixture
 (`tests/fixtures/rust-sdk-v02/scope_fixture.wasm`, consumed only by tests)
 include Rust standard-library functions, `__wasilibc_write`,
-`__wasilibc_init_stdio`, `dlmalloc`, `malloc` and `free`. The pinned
-wasi-libc `libc.a` contains `dlmalloc.c.obj`, whose source header
-attributes dlmalloc to Doug Lea, released to the public domain under
-CC0; see [wasi-dlmalloc-NOTICE](script-host-licenses/wasi-dlmalloc-NOTICE).
-That attribution is recorded for the fixture. The stripped Luau host
-artifact needs separate linker evidence before attributing its exact
-allocator members; Rust 1.100.1 selects C-backed allocation for WASI,
-and neither fact is asserted here for the shipped host. This file does
-not claim that the shipped host is fully linked-attributed.
+`__wasilibc_init_stdio`, `dlmalloc`, `malloc` and `free`. Doug Lea's
+dlmalloc attribution (CC0) is therefore a confirmed fixture
+attribution: the pinned wasi-libc `libc.a` contains `dlmalloc.c.obj`
+whose source header attributes dlmalloc to Doug Lea, released to the
+public domain under CC0; see
+[wasi-dlmalloc-NOTICE](script-host-licenses/wasi-dlmalloc-NOTICE).
+It is also a plausible shipped input: the exact Rust 1.100.1
+self-contained WASI `libc.a` available locally hashes to
+`1087f58858769919ab507f8e20dd811dad6d9baf34f0bcec287ab3d7853d82a3`
+(the hosted SDK 34.0 build-record value), its 878 members include
+`dlmalloc.c.obj` and no emmalloc member, and the matching
+self-contained `libunwind.a` matches the recorded SDK EH archive
+(`43d96d5550f19eaac292fda609a19b07bd7bc6f5a9bbc8cdf8c4e624a2b3ef4e`).
+Rust's pinned `wasm32-wasip2` target defaults to its bundled CRT and
+`wasm-component-ld`, and the wasi-libc revision defaults to dlmalloc.
+The Rust crate named `dlmalloc 0.2.14` in Rust's library lock is a
+separate crate; it does not establish use of that crate in either
+component. The stripped Luau host still needs linker evidence before
+asserting its exact allocator member or absence; Rust 1.100.1 selects
+C-backed allocation for WASI. This file does not claim that the
+shipped host is fully linked-attributed.
 
 ## WASI SDK runtime source notices (candidate inputs)
 
 The documented SDK 34 rebuild environment identifies wasi-libc revision
 `2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13` and LLVM revision
-`895aa2c896ada719451be2e3673c83da8ddf1141`. It is not established that the
-checked-in Wasm was made with that environment. The pinned source texts are
-included here to preserve the applicable copyright, license and exception
-language; inclusion does not assert that any particular component was linked.
+`895aa2c896ada719451be2e3673c83da8ddf1141`. The historical `5c8d3446`
+hosted run reproduced the checked-in bytes with pinned Rust 1.100.1
+and SDK 34.0 (see surviving hashes above); its evidence applies to
+those identical bytes. There is no observed run of the revised
+Luau-only recipe on this candidate or the eventual integrated head —
+prospective exact-head verification is still required and must be
+linked when that head exists. The pinned source texts are included
+here to preserve the applicable copyright, license and exception
+language; inclusion does not assert that any particular component
+was linked or retained.
 
 - wasi-libc: [license overview](script-host-licenses/wasi-LICENSE),
   [Apache-2.0 with LLVM exceptions](script-host-licenses/wasi-LICENSE-APACHE-LLVM),
@@ -264,9 +358,11 @@ language; inclusion does not assert that any particular component was linked.
   [musl-fts BSD-3-Clause](script-host-licenses/wasi-musl-fts-COPYING),
   [its wasi-libc notice](script-host-licenses/wasi-musl-fts-NOTICE), and
   [dlmalloc CC0 source attribution](script-host-licenses/wasi-dlmalloc-NOTICE)
-  (fixture scope, above).
-  The upstream overview also identifies emmalloc as MIT; its source-file
-  notice requires attribution assessment if included.
+  (confirmed fixture attribution and plausible shipped input, above).
+  Emmalloc is absent from the hash-matched libc input above (no
+  emmalloc member); if evidence identifies a different input carrying
+  it, preserve the pinned emmalloc source-file attribution (Emscripten
+  authors, MIT and NCSA alternatives) from that source.
 - LLVM: [project license, including LLVM exception](script-host-licenses/llvm-LICENSE),
   [libc++](script-host-licenses/llvm-libcxx-LICENSE),
   [libc++abi](script-host-licenses/llvm-libcxxabi-LICENSE),
@@ -284,7 +380,24 @@ build inputs and link maps — per-output linker arguments and maps through
 the existing `wasm-component-ld` boundary, resolved toolchain and archive
 hashes, and generated code carrying input-derived terms if identified —
 including Rust target support, before asserting that these notices are
-complete. The CI byte-match proves the checked-in hosts are the locked-source
-rebuilds; it does not by itself prove which notices the stripped link retained.
-Do not claim complete linked coverage until build inputs and notices are reconciled. See the project's release
-evidence for the versioned inventory and verification status.
+complete. Historical byte evidence for `5c8d3446` (above) proves those
+identical checked-in bytes are locked-source rebuilds; it does not by
+itself prove which notices the stripped link retained, and no
+prospective exact-head run of the revised recipe has been observed.
+Do not claim complete linked coverage until build inputs and notices
+are reconciled. See the project's release evidence for the versioned
+inventory and verification status.
+
+### Future clean hosted evidence recipe (blocker remains open)
+
+For the eventual integrated head, in a clean hosted job: (1) record
+per-output `wasm-component-ld` linker arguments and resolved archive
+identities/hashes (including the matching `libc.a`/`libunwind.a`
+above); (2) capture archive/member inventory with extraction and
+GC/map evidence showing which members were retained in the final
+Luau output, bound to that output's exact hash; (3) account for
+C/C++/EH libraries, WASI CRT and allocator, compiler-rt, wit-bindgen
+CABI and generated terms where present, and Rust sysroot components
+reconciled above. Until that evidence (or an explicitly accepted
+conservative inventory covering all plausible inputs) exists, owner
+finding #4 and Clause 6 remain open and completeness is not asserted.
