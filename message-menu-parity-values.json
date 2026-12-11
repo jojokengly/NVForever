@@ -1,0 +1,94 @@
+{
+  "candidate": {
+    "sha256": "33c6a07186f3b4d49b63e8c64d76c57ac913c12ea70d5f20cdb162d621ce7185",
+    "head": "e137c2e9a8b233cfef9e8e5513f356e241e155c8"
+  },
+  "fixture_sha256": "93af879107c20104b3719dbc01b6b75e8667c4e6ff9e57e5f64bda09d4f1472f",
+  "original_game": "Fallout: New Vegas 1.4.0.525",
+  "baseline_head": "b1a78081b2fa67a68f5cabe28c96cd5bcf0de61f",
+  "candidate_observer_samples": [
+    {
+      "active_menu": 0,
+      "Phase": 0,
+      "Marker": 0,
+      "GameInline": 0,
+      "GameSaw": 0,
+      "GameCount": 0,
+      "GameBlock": 0,
+      "GameNext": 0,
+      "MenuInline": 0,
+      "MenuSaw": 0,
+      "MenuCount": 0
+    },
+    {
+      "active_menu": 1001,
+      "Phase": 3,
+      "Marker": 4,
+      "GameInline": 0,
+      "GameSaw": 2,
+      "GameCount": 1,
+      "GameBlock": 2,
+      "GameNext": 2,
+      "MenuInline": 0,
+      "MenuSaw": -1,
+      "MenuCount": 0
+    },
+    {
+      "active_menu": 1001,
+      "Phase": 3,
+      "Marker": 4,
+      "GameInline": 0,
+      "GameSaw": 2,
+      "GameCount": 1,
+      "GameBlock": 2,
+      "GameNext": 2,
+      "MenuInline": 0,
+      "MenuSaw": -1,
+      "MenuCount": 0
+    },
+    {
+      "active_menu": 0,
+      "Phase": 3,
+      "Marker": 4,
+      "GameInline": 0,
+      "GameSaw": 2,
+      "GameCount": 1,
+      "GameBlock": 2,
+      "GameNext": 2,
+      "MenuInline": 0,
+      "MenuSaw": 4,
+      "MenuCount": 1
+    }
+  ],
+  "original_held": {
+    "effect_count": 0.0,
+    "effect_marker": -1.0
+  },
+  "original_dismissed": {
+    "effect_count": 1.0,
+    "effect_marker": 4.0
+  },
+  "baseline_held": {
+    "effect_count": 1,
+    "effect_marker": 3
+  },
+  "baseline_dismissed": {
+    "effect_count": 1,
+    "effect_marker": 3
+  },
+  "pr_head": "88738d465fa8fe5147e7ab13f8332d8c4a4f57e2",
+  "original_rerun": {
+    "activeMenu": 1001.0,
+    "heldMenu": 1001.0,
+    "heldMenuCount": 0.0,
+    "heldMenuSaw": -1.0,
+    "afterMenu": 0.0,
+    "afterMenuCount": 1.0,
+    "afterMenuSaw": 4.0,
+    "GameInline": 0.0,
+    "GameSaw": 2.0,
+    "GameCount": 1.0,
+    "GameBlock": -1.0,
+    "GameNext": 2.0
+  }
+}
