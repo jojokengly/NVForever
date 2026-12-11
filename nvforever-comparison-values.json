@@ -1,0 +1,104 @@
+{
+  "nvforever_head": "b1a78081b2fa67a68f5cabe28c96cd5bcf0de61f",
+  "nvforever_executable_sha256": "7af069d62e32720d31387a8481a650d746ceae0185bd6a36f89b42890b55a91d",
+  "timing_fixture_sha256": "93af879107c20104b3719dbc01b6b75e8667c4e6ff9e57e5f64bda09d4f1472f",
+  "start_cell": "00103DF9",
+  "timing_nvforever_samples": [
+    {
+      "active_menu": 0,
+      "Phase": 0,
+      "Marker": 0,
+      "GameInline": 0,
+      "GameSaw": 0,
+      "GameCount": 0,
+      "GameBlock": 0,
+      "GameNext": 0,
+      "MenuInline": 0,
+      "MenuSaw": 0,
+      "MenuCount": 0
+    },
+    {
+      "active_menu": 1001,
+      "Phase": 3,
+      "Marker": 4,
+      "GameInline": 0,
+      "GameSaw": 2,
+      "GameCount": 1,
+      "GameBlock": 2,
+      "GameNext": 2,
+      "MenuInline": 1,
+      "MenuSaw": 3,
+      "MenuCount": 1
+    },
+    {
+      "active_menu": 1001,
+      "Phase": 3,
+      "Marker": 4,
+      "GameInline": 0,
+      "GameSaw": 2,
+      "GameCount": 1,
+      "GameBlock": 2,
+      "GameNext": 2,
+      "MenuInline": 1,
+      "MenuSaw": 3,
+      "MenuCount": 1
+    },
+    {
+      "active_menu": 0,
+      "Phase": 3,
+      "Marker": 4,
+      "GameInline": 0,
+      "GameSaw": 2,
+      "GameCount": 1,
+      "GameBlock": 2,
+      "GameNext": 2,
+      "MenuInline": 1,
+      "MenuSaw": 3,
+      "MenuCount": 1
+    }
+  ],
+  "timing_original_source": "timing-values.json",
+  "nvforever_quickthrow": {
+    "version": "B42 Quickthrow 3.1b",
+    "plugins": [
+      "FalloutNV.esm",
+      "The Mod Configuration Menu.esp",
+      "Quickthrow.esp"
+    ],
+    "gameplay_start_from_original_save_position": true,
+    "queued_key_hold_seconds": 0.65,
+    "grenades_before_after": [
+      5,
+      4
+    ],
+    "equipped_weapon_before_after": [
+      "000E3778",
+      "000E3778"
+    ],
+    "events_from_key_down_seconds": {
+      "key_down": 0.0,
+      "key_up": 0.7,
+      "animation_start": 0.734,
+      "projectile_first_drawn": 1.197,
+      "projectile_impact": 1.735,
+      "projectile_explosion": 3.585
+    },
+    "log_events": {
+      "key_down": "2026-12-11T17:01:37.348845Z  INFO nvf_play::test_aid: test aid: real input Key(KeyG) pressed",
+      "key_up": "2026-12-11T17:01:38.049033Z  INFO nvf_play::test_aid: test aid: real input Key(KeyG) let go",
+      "animation_start": "2026-12-11T17:01:38.083174Z  INFO nvforever::idles: idle: the player plays xlrQTAnim2HA (0.60 s, fades 0.20 / 0.20 s) on the first-person rig (Script), at (2352.0, 1603.6, 7360.7) facing 270 degrees, pitch 0",
+      "projectile_first_drawn": "2026-12-11T17:01:38.545723Z  INFO nvforever::shot_fx: shot fx: projectile GrenadeFragProjectile meshes\\weapons\\1handgrenadethrow\\grenadefrag.nif drawn along its flight: its +y 0.0 degrees off the shot's direction, its long axis y",
+      "projectile_impact": "2026-12-11T17:01:39.083718Z  INFO nvf_play::combat: combat: projectile GrenadeFragProjectile left (2279, 1590, 7474) at 1212 units/s, 2.5 deg up; first touched (1483, 1601, 7360) after 0.66 s, 796 units across the ground and 114 below where it left",
+      "projectile_explosion": "2026-12-11T17:01:40.934294Z  INFO nvf_play::combat: combat: projectile GrenadeFragProjectile went off after 2.51 s at (904, 1609, 7360), 1375 units across the ground from where it left, after rolling"
+    }
+  },
+  "original_quickthrow_input_attempt": {
+    "completed_throw": false,
+    "g_tap_and_hold_samples": 139,
+    "g_seen": false,
+    "grenades_before_after": [
+      5,
+      5
+    ]
+  }
+}
