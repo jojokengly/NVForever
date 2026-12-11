@@ -1,33 +1,28 @@
 name: release
 
-# Builds every program NVForever has (fnvtool, nvforever, nvf-viewer) for Windows and
-# Linux and publishes them as a GitHub release. Runs when a version tag (v*) is pushed,
-# or by hand (Actions tab > release > Run workflow, naming the tag): a hand run builds
-# the chosen branch's head and creates the tag there if it does not exist yet.
-# No game data is packaged: the archives hold our programs, the schemas they read and
-# the licence files only (CLAUDE.md charter), with THIRD-PARTY-LICENSES.txt listing the
-# notices of every package the programs are built from (tools/release/third_party_licenses.py).
+# PRIVATE NEVER-MERGE ENVELOPE (T220 Cut 1 package evidence): disposable
+# fork-only dispatch vehicle for branch ci/t220-cut1-package-evidence.
+# It reuses this workflow's tools/engine recording and package steps at
+# the exact candidate pinned below to build the Windows ZIP and Linux
+# tar.gz archives as workflow artifacts only, proving that the actual
+# release packaging carries the link-verified notices. Dispatch-only:
+# no version-tag trigger, no release creation or file upload to a
+# release, and no player-report sending (the engine build sets neither
+# official-build nor origin env vars). Never merge to a default branch.
 on:
-  push:
-    tags: ["v*"]
   workflow_dispatch:
-    inputs:
-      tag:
-        description: "Tag to publish (e.g. v0.1.0); created at the branch head if new"
-        required: true
 
-# Read only for every job; the publish job alone may write (it creates the release and
-# uploads its files). The build jobs run every dependency's build script, so they hold no
-# token that can push or change a release (#1999). Third-party actions are pinned to
-# commit SHAs, their tag in a comment (Dependabot moves tag pins; rust-toolchain's follows
-# its `stable` branch, which may need a hand update). tools/release/check_workflows.py
-# checks both rules.
+# Read only for every job and there is no job that may write: the build
+# jobs run every dependency's build script, so they hold no token that
+# can push or change a release (#1999). Third-party actions are pinned
+# to commit SHAs, their tag in a comment (Dependabot moves tag pins;
+# rust-toolchain's follows its `stable` branch, which may need a hand
+# update). tools/release/check_workflows.py checks both rules.
 permissions:
   contents: read
 
 env:
   CARGO_TERM_COLOR: always
-  TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
   # The two Cargo workspaces build at the same time, each on a runner of its own (#6927):
@@ -38,6 +33,7 @@ jobs:
   # No rust-cache here: a cache saved by a tag's run can be restored by that tag alone,
   # so every release found none and then spent up to 1m44s saving one [observed, same run].
   tools:
+    if: github.repository == 'jojokengly/NVForever' && github.ref == 'refs/heads/ci/t220-cut1-package-evidence' && github.event_name == 'workflow_dispatch'
     strategy:
       fail-fast: false
       matrix:
@@ -58,6 +54,17 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: 7ed154fa30cd3eabc7044d27fbf876bb29e26c61
+      - name: Verify exact candidate checkout
+        shell: bash
+        run: |
+          head=$(git rev-parse HEAD)
+          tree=$(git rev-parse 'HEAD^{tree}')
+          echo "candidate head=$head tree=$tree"
+          test "$head" = "7ed154fa30cd3eabc7044d27fbf876bb29e26c61"
+          test "$tree" = "d70510460e81aa5ddeab4bda2dcc00ebbb8495f5"
+          test -z "$(git status --porcelain)"
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: stable
@@ -77,6 +84,7 @@ jobs:
           retention-days: 1
 
   engine:
+    if: github.repository == 'jojokengly/NVForever' && github.ref == 'refs/heads/ci/t220-cut1-package-evidence' && github.event_name == 'workflow_dispatch'
     strategy:
       fail-fast: false
       matrix:
@@ -93,6 +101,17 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: 7ed154fa30cd3eabc7044d27fbf876bb29e26c61
+      - name: Verify exact candidate checkout
+        shell: bash
+        run: |
+          head=$(git rev-parse HEAD)
+          tree=$(git rev-parse 'HEAD^{tree}')
+          echo "candidate head=$head tree=$tree"
+          test "$head" = "7ed154fa30cd3eabc7044d27fbf876bb29e26c61"
+          test "$tree" = "d70510460e81aa5ddeab4bda2dcc00ebbb8495f5"
+          test -z "$(git status --porcelain)"
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: stable
@@ -102,13 +121,6 @@ jobs:
       - name: Build nvforever and nvf-viewer
         run: cargo build --release --locked -p nvforever -p nvf-viewer
         working-directory: engine
-        # Only builds made here may send player reports to the project's server
-        # (engine/nvforever/src/reports/mod.rs); local builds never do.
-        env:
-          NVF_OFFICIAL_BUILD: "1"
-          # What the build tells the co-op service it came from (#4939): this repository,
-          # or a fork's own name when a fork runs this workflow. Self-reported, a label only.
-          NVF_BUILD_ORIGIN: ${{ github.repository }}
       # The notices of every third-party package the programs are built from, both
       # workspaces. Written here, where cargo and most of the packages already are, so
       # the package job needs no Rust; it travels with the programs.
@@ -129,6 +141,7 @@ jobs:
   # engine/target/release) and packs the archive. An artifact drops the executable bit;
   # the Package step sets it again on Linux.
   package:
+    if: github.repository == 'jojokengly/NVForever' && github.ref == 'refs/heads/ci/t220-cut1-package-evidence' && github.event_name == 'workflow_dispatch'
     needs: [tools, engine]
     strategy:
       fail-fast: false
@@ -146,6 +159,17 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: 7ed154fa30cd3eabc7044d27fbf876bb29e26c61
+      - name: Verify exact candidate checkout
+        shell: bash
+        run: |
+          head=$(git rev-parse HEAD)
+          tree=$(git rev-parse 'HEAD^{tree}')
+          echo "candidate head=$head tree=$tree"
+          test "$head" = "7ed154fa30cd3eabc7044d27fbf876bb29e26c61"
+          test "$tree" = "d70510460e81aa5ddeab4bda2dcc00ebbb8495f5"
+          test -z "$(git status --porcelain)"
       - uses: actions/download-artifact@v8
         with:
           name: bin-tools-${{ matrix.target }}
@@ -177,7 +201,7 @@ jobs:
       - name: Package
         shell: bash
         run: |
-          name="NVForever-${TAG}-${{ matrix.target }}"
+          name="NVForever-t220-cut1-package-evidence-${{ matrix.target }}"
           mkdir -p "dist/$name"
           cp "target/release/fnvtool${{ matrix.exe }}" "dist/$name/"
           cp "target/release/nvforever-launcher${{ matrix.exe }}" "dist/$name/"
@@ -201,27 +225,4 @@ jobs:
           name: archive-${{ matrix.target }}
           path: dist/*.${{ matrix.archive }}
           if-no-files-found: error
-
-  publish:
-    needs: package
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
-        with:
-          # The archives only, not the build jobs' loose programs.
-          pattern: archive-*
-          path: dist
-          merge-multiple: true
-      - name: Checksums
-        run: cd dist && sha256sum * > SHA256SUMS.txt
-      - uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3
-        with:
-          tag_name: ${{ env.TAG }}
-          target_commitish: ${{ github.sha }}
-          name: NVForever ${{ env.TAG }}
-          body_path: tools/release/notes/${{ env.TAG }}.md
-          prerelease: true
-          files: dist/*
+          retention-days: 7
