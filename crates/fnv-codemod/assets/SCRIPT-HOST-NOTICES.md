@@ -56,6 +56,21 @@ every text it links — resolved and labelled by repository path — to
 That text names Roblox Corporation and Lua.org, PUC-Rio for Luau itself,
 and Aleksandr Orlenko for the `luau0-src` wrapper.
 
+Leaf text for the Lua-derived sources: retained sources such as
+`VM/src/lapi.cpp` state "This code is based on Lua 5.x implementation
+licensed under MIT License; see lua_LICENSE.txt for details". The exact
+pinned leaf text is carried as
+[luau-0.748-lua_LICENSE.txt](script-host-licenses/luau-0.748-lua_LICENSE.txt)
+(1,068 bytes, SHA-256
+`8fc3b1ad94d6ca69763e5553eed4551dfacfd49785a76680fd4e5f1c1518c656`),
+from `lua_LICENSE.txt` at luau-lang/luau tag `0.748` (commit
+`3d91c9d5c280c95bfc4be63aac46012cf861d394`), the upstream release the
+vendored `luau748` sources correspond to. It is distinct from, and does
+not replace, the `luau0-src` wrapper text above. Link-map evidence for
+the byte-identical shipped guest (see "Link-map verified associations"
+below) positively retains 62 of the 63 extracted `mlua-sys` native
+members in the shipped Luau output.
+
 ## mlua 0.12.3, mlua-sys 0.14.0
 
 [Exact licence text](script-host-licenses/mlua-0.12.3-LICENSE) (MIT) is
@@ -320,8 +335,8 @@ from that lock include `compiler_builtins 0.1.160`,
 `rustc-demangle 0.1.28`, `wasip2 2.0.1+wasi-0.2.12`, sysroot
 `libc 0.2.189` (and `0.2.184` also listed in the HTML), and sysroot
 `wit-bindgen 0.62.0` — distinct from the guest lock's `wit-bindgen
-0.64.0` and `libc 0.2.191`. Source-level disposition of those plausible
-sysroot inputs (final retention is asserted for none of them):
+0.64.0` and `libc 0.2.191`. Source-level disposition of those sysroot
+inputs (positively retained ones are marked as such below):
 
 - `compiler_builtins 0.1.160`: no separate crate entry in that HTML
   inventory; its exact pinned notice is carried here:
@@ -332,50 +347,90 @@ sysroot inputs (final retention is asserted for none of them):
   Its in-tree manifest (`library/compiler-builtins/compiler-builtins/Cargo.toml`)
   declares `MIT AND Apache-2.0 WITH LLVM-exception AND (MIT OR
   Apache-2.0)`; the notice text itself states MIT AND Apache-2.0 WITH
-  LLVM-exception, with a libm MIT note. Plausible sysroot input only.
-- `rustc-demangle 0.1.28` and the library-lock crate `dlmalloc 0.2.14`:
-  their exact MIT/Apache-2.0 texts are entries in the supplied HTML
-  inventory named above; this bundle carries the Rust top-level
-  MIT/Apache-2.0 texts linked above, not the HTML inventory itself.
-  The `dlmalloc` crate is separate from the wasi-libc dlmalloc member
-  (see scope note below).
+  LLVM-exception, with a libm MIT note. Positively retained in the
+  shipped Luau guest: the single retained member of
+  `libcompiler_builtins-2d1e55458d4db21e.rlib` defines `__multi3`.
+  No standalone SDK `libclang_rt.*`/compiler-rt input or retained row
+  was identified; the `llvm-compiler-rt-LICENSE` text below is
+  preserved conservatively.
+- `rustc-demangle 0.1.28`: positively retained in both the shipped
+  Luau guest and the test fixture — the pinned sysroot symbol
+  comparison confirms the v0 code-suffix `CsjLBEaTCAnoJ_14rustc_demangle`
+  instantiations in both link maps. It is explicitly associated with
+  the already carried exact texts: its MIT text (Alex Crichton) is
+  byte-identical to [cfg-if-1.0.5-LICENSE-MIT](script-host-licenses/cfg-if-1.0.5-LICENSE-MIT)
+  and its Apache-2.0 text is byte-identical (after CRLF/LF
+  normalization) to [wasi-LICENSE-APACHE](script-host-licenses/wasi-LICENSE-APACHE).
+  The library-lock crate `dlmalloc 0.2.14` is separate: no positive
+  Rust `dlmalloc` attribution in either output (see scope note below).
 - `wasip2 2.0.1+wasi-0.2.12` and sysroot `wit-bindgen 0.62.0`:
-  Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT; the exact
-  LLVM-exception text is the shared file linked above, with the
-  standard Apache-2.0/MIT texts linked at the top of this file.
+  positively retained in both outputs — both maps define
+  `wasip2::proxy::___link_custom_section_describing_imports` (identical
+  to the pinned `libwasip2-76618f872c1be10c.rlib` symbol) and carry
+  custom sections naming `wasip2 2.0.1+wasi-0.2.12` and wit-bindgen
+  0.62.0. The guest lock's `wit-bindgen 0.64.0` is a distinct version,
+  likewise target-compiled (see above). All are Apache-2.0 WITH
+  LLVM-exception OR Apache-2.0 OR MIT; the exact LLVM-exception text
+  is the shared file linked above, with the standard Apache-2.0/MIT
+  texts at the top of this file. The exported `cabi_realloc` in both
+  outputs is Rust standard-library code
+  (`library/std/src/sys/pal/wasi/cabi_realloc.rs` at Rust 1.100.1,
+  weak definition with its force-codegen static in the merged
+  objects). The requested native `libwit_bindgen_cabi_wasip3_0_64_0.a`
+  build input has no proven extraction here and is not claimed as
+  retained.
 - sysroot `libc 0.2.189` (and `0.2.184` also listed in the HTML):
   distinct from the guest lock's `libc 0.2.191`, whose exact texts are
   carried under "Target-input packages"; the sysroot versions fall
   under the standard MIT/Apache-2.0 texts linked at the top, with
-  the version distinction retained here.
+  the version distinction retained here. Neither inventory identifies
+  which `libc` Rust code fat LTO inlined into the merged objects.
 
-No final retention of any sysroot component in the stripped guest is
-asserted.
+Positively retained for the byte-identical outputs above: the
+`__multi3` member, the `rustc-demangle` instantiations, both
+wit-bindgen bindings versions (guest 0.64.0 distinct from sysroot
+0.62.0), the `wasip2` bindings, and Rust std `cabi_realloc`. The
+precise allocation of other inlined third-party Rust code remains
+beyond the post-fat-LTO map; conservative texts for plausible inputs
+are preserved regardless.
 
 Scope boundary: the retained core function names of the test fixture
 (`tests/fixtures/rust-sdk-v02/scope_fixture.wasm`, consumed only by tests)
 include Rust standard-library functions, `__wasilibc_write`,
 `__wasilibc_init_stdio`, `dlmalloc`, `malloc` and `free`. Doug Lea's
 dlmalloc attribution (CC0) is therefore a confirmed fixture
-attribution: the pinned wasi-libc `libc.a` contains `dlmalloc.c.obj`
-whose source header attributes dlmalloc to Doug Lea, released to the
-public domain under CC0; see
-[wasi-dlmalloc-NOTICE](script-host-licenses/wasi-dlmalloc-NOTICE).
-It is also a plausible shipped input: the exact Rust 1.100.1
-self-contained WASI `libc.a` available locally hashes to
-`1087f58858769919ab507f8e20dd811dad6d9baf34f0bcec287ab3d7853d82a3`
-(the hosted SDK 34.0 build-record value), its 878 members include
-`dlmalloc.c.obj` and no emmalloc member, and the matching
-self-contained `libunwind.a` matches the recorded SDK EH archive
-(`43d96d5550f19eaac292fda609a19b07bd7bc6f5a9bbc8cdf8c4e624a2b3ef4e`).
-Rust's pinned `wasm32-wasip2` target defaults to its bundled CRT and
-`wasm-component-ld`, and the wasi-libc revision defaults to dlmalloc.
+attribution, and — per the production link maps for the
+byte-identical shipped Luau guest — a positively shipped attribution
+as well: the retained `dlmalloc.c.obj` supplies `malloc`, `dlmalloc`,
+`free`, `dlfree` and `realloc` in the shipped output. The pinned
+wasi-libc `libc.a` contains `dlmalloc.c.obj` whose source header
+attributes dlmalloc to Doug Lea, released to the public domain under
+CC0; see
+[wasi-dlmalloc-NOTICE](script-host-licenses/wasi-dlmalloc-NOTICE)
+(that file's earlier "plausible shipped input" annotation is
+superseded by this link-map association; its quoted attribution is
+unchanged). The hash-matched Rust 1.100.1 self-contained WASI
+`libc.a`
+(SHA-256 `1087f58858769919ab507f8e20dd811dad6d9baf34f0bcec287ab3d7853d82a3`,
+878 members) contains `dlmalloc.c.obj` and no emmalloc member.
 The Rust crate named `dlmalloc 0.2.14` in Rust's library lock is a
-separate crate; it does not establish use of that crate in either
-component. The stripped Luau host still needs linker evidence before
-asserting its exact allocator member or absence; Rust 1.100.1 selects
-C-backed allocation for WASI. This file does not claim that the
-shipped host is fully linked-attributed.
+separate crate with no positive attribution in either output.
+
+Retained WASI CRT: both outputs positively retain the Rust target
+`self-contained/crt1-reactor.o` (`_initialize`). Its pinned source at
+wasi-libc `2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13`
+(`libc-bottom-half/crt/crt1-reactor.c`, 589 bytes, SHA-256
+`3e0aa2ca736544ac386861b85f01b53aa3cacffa7325fe578419cc838a93c28f`)
+carries no copyright/license header; its terms are the pinned
+`wasi-LICENSE` set above, which is the existing association.
+
+Retained SDK C++/EH libraries in the shipped Luau guest: members of
+`libc++.a`, `libc++abi.a` and `libunwind.a` under
+`wasm32-wasip2/eh/` are positively retained (7, 13 and 2 members;
+including `chrono.cpp.o`, `cxa_exception*.cpp.o`,
+`Unwind-wasm.c.o`/`libunwind.cpp.o`). Keep their component-specific
+texts alongside the LLVM exception in the WASI SDK section below.
+The test fixture links no Luau or SDK C++/EH members.
 
 ## WASI SDK runtime source notices (candidate inputs)
 
@@ -389,8 +444,9 @@ Luau-only recipe on this candidate or the eventual integrated head —
 prospective exact-head verification is still required and must be
 linked when that head exists. The pinned source texts are included
 here to preserve the applicable copyright, license and exception
-language; inclusion does not assert that any particular component
-was linked or retained.
+language; inclusion alone does not assert that any particular component
+was linked or retained — retained components are marked above and in
+the link-map verified associations section below.
 
 - wasi-libc: [license overview](script-host-licenses/wasi-LICENSE),
   [Apache-2.0 with LLVM exceptions](script-host-licenses/wasi-LICENSE-APACHE-LLVM),
@@ -398,38 +454,93 @@ was linked or retained.
   [MIT](script-host-licenses/wasi-LICENSE-MIT).
 - wasi-libc third-party components: [cloudlibc BSD-2-Clause](script-host-licenses/wasi-cloudlibc-LICENSE),
   [musl MIT copyright and notice](script-host-licenses/wasi-musl-COPYRIGHT),
+  [musl per-file math notices](script-host-licenses/wasi-musl-math-NOTICE),
   [musl-fts BSD-3-Clause](script-host-licenses/wasi-musl-fts-COPYING),
   [its wasi-libc notice](script-host-licenses/wasi-musl-fts-NOTICE), and
   [dlmalloc CC0 source attribution](script-host-licenses/wasi-dlmalloc-NOTICE)
-  (confirmed fixture attribution and plausible shipped input, above).
+  (confirmed fixture attribution and positively shipped input, above).
   Emmalloc is absent from the hash-matched libc input above (no
   emmalloc member); if evidence identifies a different input carrying
   it, preserve the pinned emmalloc source-file attribution (Emscripten
   authors, MIT and NCSA alternatives) from that source.
+- Retained musl math units: of the 37 retained vendored-musl
+  `src/math/` units in the shipped guest, 22 carry a per-file copyright
+  block (Sun Microsystems 1993 variants incl. the `__rem_pio2.c` Bruce
+  D. Evans line, Sun Microsystems 2004 for `__tan.c`, and Arm Limited
+  2018 MIT/SPDX for the exp/log/pow families); the verbatim blocks are
+  carried in [wasi-musl-math-NOTICE](script-host-licenses/wasi-musl-math-NOTICE).
+  The other 15 carry no per-file header and fall under the musl MIT
+  terms in `wasi-musl-COPYRIGHT`, as that file states.
+- Generated WASI C and WIT producer terms: the retained `wasip2.c` at
+  the pinned wasi-libc revision
+  (`libc-bottom-half/sources/wasip2.c`, SHA-256
+  `9e4e1e8fd749e344aebb5ce67eb733514d8992b93dc09d279f4b71bd8b65d087`)
+  begins "Generated by `wit-bindgen` 0.60.0" and carries no embedded
+  license header. Its generator terms are those of the pinned
+  `wit-bindgen-c 0.60.0` crate (Apache-2.0 WITH LLVM-exception OR
+  Apache-2.0 OR MIT; crate SHA-256
+  `0bb1b730c85c0431daa330b597be6c0b226c31054ceea6c4fea50531827d2a88`).
+  Producer labels in the final components record `wit-component
+  0.254.0` (inner cores, alongside `wit-bindgen-c 0.60.0` and
+  `wit-bindgen-rust 0.62.0`) and `wit-component 0.257.1` (the two
+  small outer generated modules). Both `wit-component` versions are
+  Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT (crate SHA-256
+  `b0e65bb94c369b3c4741ce3d1d2704b1fec93db7c540df0e521a097e7ceeb5be`
+  for 0.254.0 and
+  `2e8b7d04a4c9491ffea354923ed70c8826d52c699fe20a52e8ceca95017dddb8`
+  for 0.257.1; their three license texts are byte-identical between
+  versions and, across all three producer crates above, normalized-
+  equal (CRLF/LF) to the carried `wasi-LICENSE-*` set, which therefore
+  serves as their exact carried notice texts). The guest lock's
+  `wit-component 0.264.0` (build-host/componentization input) keeps
+  the same three alternatives via the same carried set. Producer
+  fields are provenance for generated output; they do not establish
+  that any generator executable was included as runtime code.
 - LLVM: [project license, including LLVM exception](script-host-licenses/llvm-LICENSE),
   [libc++](script-host-licenses/llvm-libcxx-LICENSE),
   [libc++abi](script-host-licenses/llvm-libcxxabi-LICENSE),
   [libunwind](script-host-licenses/llvm-libunwind-LICENSE), and
   [compiler-rt](script-host-licenses/llvm-compiler-rt-LICENSE).
 
+## Link-map verified associations
+
+Production link maps bound to the byte-identical checked-in outputs
+(hashes at the top of this file) positively verify, for the shipped
+Luau guest: retained `mlua-sys` native Luau members (62 of 63 extracted;
+`lgcdebug.o` extracted with no positive row); retained SDK C++/EH
+members (above); retained `libc.a` members including the Doug Lea
+allocator, musl/cloudlibc/wasip2 bottom-half sources and the retained
+`wasip2.c.obj`; the retained `crt1-reactor.o`; the retained
+`compiler_builtins` `__multi3` member; and, in the merged Rust object,
+`rustc-demangle` instantiations, both wit-bindgen bindings versions,
+the `wasip2` bindings symbol/custom sections, and Rust std
+`cabi_realloc`. The test-only fixture independently confirms the
+allocator, CRT, demangle instantiations and bindings for its own
+bytes, and links no Luau or C++/EH members. These associations are
+recorded in the sections above; all previously carried texts are
+preserved, including conservative build-host and compiler-rt terms
+with no positive retention evidence.
+
+Bounds: map rows attribute archive members to the repacked inputs;
+they do not apportion individual instructions merged by fat LTO
+(`-C lto=fat -C codegen-units=1`), and no source association is
+claimed for inlined third-party Rust code beyond the positively
+named symbols above. Requested-but-unproven inputs (the native
+wasip3 CABI archive) are not claimed as retained. Completeness for
+every retained byte is not asserted.
+
 ## Linked-coverage limitation
 
 Cargo lockfiles and target metadata identify resolved packages, including build
-and proc-macro dependencies; they do not establish the contents of the checked-in
-Wasm. The shipped host is stripped, and the logs distinguish target
-compilation from host preparation but do not show final section retention.
-Reconcile package-specific copyright and license notices with attributable
-build inputs and link maps — per-output linker arguments and maps through
-the existing `wasm-component-ld` boundary, resolved toolchain and archive
-hashes, and generated code carrying input-derived terms if identified —
-including Rust target support, before asserting that these notices are
-complete. Historical byte evidence for `5c8d3446` (above) proves those
-identical checked-in bytes are locked-source rebuilds; it does not by
-itself prove which notices the stripped link retained, and no
+and proc-macro dependencies; they do not by themselves establish the contents
+of the checked-in Wasm. The shipped host is stripped. Historical byte
+evidence (above) proves the checked-in bytes are locked-source rebuilds;
+the link-map associations above now bind the named retained members to
+those identical bytes, within the fat-LTO bounds stated there. No
 prospective exact-head run of the revised recipe has been observed.
 Do not claim complete linked coverage until build inputs and notices
-are reconciled. See the project's release evidence for the versioned
-inventory and verification status.
+are reconciled for the integrated head. See the project's release
+evidence for the versioned inventory and verification status.
 
 ### Future clean hosted evidence recipe (blocker remains open)
 
@@ -441,6 +552,7 @@ GC/map evidence showing which members were retained in the final
 Luau output, bound to that output's exact hash; (3) account for
 C/C++/EH libraries, WASI CRT and allocator, compiler-rt, wit-bindgen
 CABI and generated terms where present, and Rust sysroot components
-reconciled above. Until that evidence (or an explicitly accepted
-conservative inventory covering all plausible inputs) exists, owner
-finding #4 and Clause 6 remain open and completeness is not asserted.
+reconciled above. The link-map verified associations above cover the
+byte-identical outputs they were measured on; a new exact head needs
+its own binding before completeness is asserted there. Owner
+finding #4 and Clause 6 disposition remains with the owner.

@@ -176,6 +176,7 @@ class ScriptHostBundle(unittest.TestCase):
         self.assertIn("script-host-licenses/luau0-src-0.24.1+luau748-LICENSE", out)
         for needle in ("Aleksandr Orlenko (luau-src crate)",
                        "Copyright (c) 2024 Orson Peters", "Doug Lea",
+                       "Optimized by Bruce D. Evans", "lua_LICENSE.txt",
                        "The Rust Project Contributors", "maybe-dangling 0.1.2",
                        "lock_api 0.4.14", "parking_lot_core 0.9.12", "log 0.4.35",
                        "scopeguard 1.2.0", "allocator-api2"):
@@ -183,8 +184,9 @@ class ScriptHostBundle(unittest.TestCase):
         for needle in ("Unlicense OR MIT", "Apache-2.0 WITH LLVM-exception OR Apache-2.0\n  OR MIT",
                        "Zlib OR MIT OR Apache-2.0", "Unicode-3.0"):
             self.assertIn(needle.replace("\n  ", " "), out.replace("\n  ", " "))
-        # No claim of exact linked coverage from the resolve graph, and no JS host.
-        self.assertIn("do not establish the contents of the checked-in", out)
+        # No claim of complete linked coverage beyond the link-map bounds, and no JS host.
+        self.assertIn("do not by themselves establish the contents", out)
+        self.assertIn("Completeness for", out)
         self.assertNotIn("js_host.wasm", out)
         self.assertNotIn("script-host-licenses/quickjs-LICENSE", out)
 
