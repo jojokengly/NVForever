@@ -179,6 +179,7 @@ pub struct Launch {
     phase2c1: Option<crate::codemod_p2c1::Phase2c1Bridge>,
     phase2d: Option<crate::codemod_p2d::Phase2dBridge>,
     phase3_1_assets: Option<crate::codemod_p3_1_assets::Phase3_1AssetsBridge>,
+    phase3a: Option<crate::codemod_p3a::Phase3aBridge>,
     phase3b: Option<crate::codemod_p3b::Phase3bBridge>,
     phase3c: Option<crate::codemod_p3c::Phase3cBridge>,
     phase3e: Option<crate::codemod_p3e::Phase3eBridge>,
@@ -288,6 +289,7 @@ impl Launch {
             phase2c1: None,
             phase2d: None,
             phase3_1_assets: None,
+            phase3a: None,
             phase3b: None,
             phase3c: None,
             phase3e: None,
@@ -361,6 +363,30 @@ impl Launch {
         bridge: crate::codemod_p3_1_assets::Phase3_1AssetsBridge,
     ) {
         self.phase3_1_assets = Some(bridge);
+    }
+
+    pub fn set_phase3a_bridge(&mut self, bridge: crate::codemod_p3a::Phase3aBridge) {
+        let mut manifests = Vec::new();
+        for id in &self.plan.order {
+            if let Some(package) = self.discovery.packages.get(id) {
+                if package.manifest.permissions.contains("net.sync") {
+                    if let Ok(sha256) = package.package_digest(Some(&self.vfs)) {
+                        manifests.push(fnv_codemod::phase3a::LocalModManifest {
+                            mod_id: package.manifest.id.clone(),
+                            version: package.manifest.version.to_string(),
+                            api: package.manifest.api.clone(),
+                            sha256,
+                        });
+                    }
+                }
+            }
+        }
+        bridge.set_local_manifests(manifests);
+        self.phase3a = Some(bridge);
+    }
+
+    pub fn phase3a_bridge(&self) -> Option<&crate::codemod_p3a::Phase3aBridge> {
+        self.phase3a.as_ref()
     }
 
     pub fn set_phase3b_bridge(&mut self, bridge: crate::codemod_p3b::Phase3bBridge) {
@@ -797,6 +823,10 @@ impl Session {
                         }
                         if let Some(bridge) = &launch.phase3_1_assets {
                             host.set_phase3_1_assets_host(Arc::new(bridge.clone()))
+                                .expect("fresh code-mod host has no guests");
+                        }
+                        if let Some(bridge) = &launch.phase3a {
+                            host.set_phase3a_host(Arc::new(bridge.clone()))
                                 .expect("fresh code-mod host has no guests");
                         }
                         if let Some(bridge) = &launch.phase3b {
