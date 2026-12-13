@@ -599,6 +599,7 @@ mod shared_table_tests {
         ("navmesh", "Debug"),
         ("terrain-wireframe", "Debug"),
         ("codemod-asset-budget", "Code Mods"),
+        ("codemod-legacy-gltf-import", "Code Mods"),
         ("codemod-gltf-max-texture-dim", "Code Mods"),
         ("codemod-gltf-max-file-mb", "Code Mods"),
         ("codemod-gltf-max-texture-mb", "Code Mods"),
