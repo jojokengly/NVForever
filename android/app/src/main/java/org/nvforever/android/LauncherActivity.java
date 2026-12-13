@@ -305,7 +305,7 @@ public final class LauncherActivity extends Activity {
                                 startActivity(new Intent(this, GameActivity.class).putExtra("args", nextArgs));
                             }
                         };
-                        suiteHandler.postDelayed(pendingSuiteLaunch, 600);
+                        suiteHandler.postDelayed(pendingSuiteLaunch, 2500);
                     } else {
                         getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
                         launcher.onSuiteCompleted();

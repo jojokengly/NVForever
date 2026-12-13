@@ -447,12 +447,12 @@ final class MobileLauncher {
     }
 
     private void addSuiteCard() {
-        LinearLayout box = card("PR Test Suite (#5137 + #5101 + #5026)");
+        LinearLayout box = card("PR Test Suite v2 (#5137 + #5101 + #5026)");
         boolean hasGame = !state.isNull("folder");
         boolean suiteRunning = AndroidTestSuite.isRunning(activity);
         add(box, label(AndroidTestSuite.currentStatusLabel(activity), 15, suiteRunning ? gold : text));
         add(box, label(
-            "Runs 11 automated passes (telemetry overlay + memory budget, native & upscaled water, and Battery/Balanced SGSR 2 vs FSR 3.1 A/B preset + uncapped headroom) and bundles PNGs, logs, JSON & Markdown into a ZIP.",
+            "Runs 13 automated passes (telemetry overlay + memory budget, #5101 TBDR discard off/on A/B on Colorado River water, and Goodsprings Battery/Balanced SGSR 2 vs FSR 3.1 A/B preset + uncapped headroom) and bundles PNGs, logs, crash reports, JSON & Markdown into a ZIP.",
             13, weak
         ));
         EditText urlInput = field(AndroidTestSuite.uploadUrl(activity), "Optional Upload URL (blank by default)");
@@ -461,7 +461,7 @@ final class MobileLauncher {
             add(box, tap("Stop Suite", false, true, activity::stopSuite));
         } else {
             add(box, tap(
-                "Run PR Test Suite (#5137 + #5101 + #5026)",
+                "Run PR Test Suite v2 (#5137 + #5101 + #5026)",
                 true,
                 editable() && hasGame,
                 () -> {

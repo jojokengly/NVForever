@@ -4,12 +4,14 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.os.Build;
 import java.io.BufferedInputStream;
+import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
@@ -28,9 +30,9 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 /**
- * Orchestrates the all-in-one Android PR playtest suite (#5137 + #5101 + #5026),
- * packages screenshots, logs, JSON and Markdown reports into a ZIP, and supports
- * Android Share Sheet export plus optional user-entered HTTP PUT upload.
+ * Orchestrates the all-in-one Android PR playtest suite v2 (#5137 + #5101 + #5026),
+ * packages screenshots, logs, crash reports, JSON and Markdown reports into a ZIP,
+ * and supports Android Share Sheet export plus optional user-entered HTTP PUT upload.
  */
 final class AndroidTestSuite {
     private static final String PREFS = "android_suite";
@@ -42,6 +44,16 @@ final class AndroidTestSuite {
     private static final String KEY_LAST_SUMMARY = "last_summary";
     private static final String KEY_UPLOAD_URL = "upload_url";
     private static final String KEY_UPLOAD_TOKEN = "upload_token";
+
+    private static final String GOODSPRINGS_CELL = "Goodsprings";
+    private static final String GOODSPRINGS_POS = "-68650,2450,8800";
+    private static final String GOODSPRINGS_HEADING = "15";
+    private static final String GOODSPRINGS_PITCH = "-5";
+
+    private static final String WATER_CELL = "17,-23";
+    private static final String WATER_POS = "66800,-90750,-2100";
+    private static final String WATER_HEADING = "120";
+    private static final String WATER_PITCH = "-18";
 
     static final class PassSpec {
         final String id;
@@ -60,10 +72,11 @@ final class AndroidTestSuite {
         final String overlayMode;
         final float warmupSecs;
         final float measureSecs;
+        final boolean tbdrDiscard;
 
         PassSpec(String id, String title, String pr, String cell, String pos, String heading, String pitch,
                  String hour, String upscaler, String quality, String shadowFilter, int frameCap,
-                 boolean vsync, String overlayMode, float warmupSecs, float measureSecs) {
+                 boolean vsync, String overlayMode, float warmupSecs, float measureSecs, boolean tbdrDiscard) {
             this.id = id;
             this.title = title;
             this.pr = pr;
@@ -80,90 +93,105 @@ final class AndroidTestSuite {
             this.overlayMode = overlayMode;
             this.warmupSecs = warmupSecs;
             this.measureSecs = measureSecs;
+            this.tbdrDiscard = tbdrDiscard;
         }
     }
 
     static final PassSpec[] PASSES = new PassSpec[]{
-        // PR #5137: Telemetry overlay (CPU, GPU, RAM, VRAM) + startup memory budget log
+        // 01: PR #5137 Telemetry overlay (Goodsprings town, tbdr_discard=off)
         new PassSpec(
             "01_5137_telemetry_overlay",
             "#5137 Telemetry Overlay (CPU/GPU/RAM/VRAM)",
             "#5137",
-            "Goodsprings", "-68375,4800,8700", "180", "-5", "12",
-            "sgsr2", "performance", "gaussian", 60, true, "full", 4.0f, 3.0f
+            GOODSPRINGS_CELL, GOODSPRINGS_POS, GOODSPRINGS_HEADING, GOODSPRINGS_PITCH, "12",
+            "sgsr2", "performance", "gaussian", 60, true, "full", 4.0f, 3.0f, false
         ),
-        // PR #5101: TBDR water + transparency + HUD intact (native + upscaled)
+        // 02-05: PR #5101 4-pass stability & visual A/B matrix on Cottonwood Cove water
         new PassSpec(
-            "02_5101_water_native",
-            "#5101 Water Native (100%)",
+            "02_5101_water_native_tbdr_off",
+            "#5101 Water Native (100%, TBDR off)",
             "#5101",
-            "17,-23", "65664,-90752,-2178", "107", "-15", "12",
-            "off", "", "gaussian", 60, true, "minimal", 4.0f, 2.0f
+            WATER_CELL, WATER_POS, WATER_HEADING, WATER_PITCH, "12",
+            "off", "", "gaussian", 60, true, "minimal", 4.0f, 2.0f, false
         ),
         new PassSpec(
-            "03_5101_water_upscaled",
-            "#5101 Water Upscaled (SGSR 2 50%)",
+            "03_5101_water_native_tbdr_on",
+            "#5101 Water Native (100%, TBDR on)",
             "#5101",
-            "17,-23", "65664,-90752,-2178", "107", "-15", "12",
-            "sgsr2", "performance", "gaussian", 60, true, "minimal", 4.0f, 2.0f
+            WATER_CELL, WATER_POS, WATER_HEADING, WATER_PITCH, "12",
+            "off", "", "gaussian", 60, true, "minimal", 4.0f, 2.0f, true
         ),
-        // PR #5026: Battery A/B (FSR 3.1 50% vs SGSR 2 33% Ultra Perf) - Actual 30 FPS preset + Uncapped
         new PassSpec(
-            "04_5026_battery_fsr31_50pct_preset",
+            "04_5101_water_upscaled_tbdr_off",
+            "#5101 Water Upscaled (SGSR 2 50%, TBDR off)",
+            "#5101",
+            WATER_CELL, WATER_POS, WATER_HEADING, WATER_PITCH, "12",
+            "sgsr2", "performance", "gaussian", 60, true, "minimal", 4.0f, 2.0f, false
+        ),
+        new PassSpec(
+            "05_5101_water_upscaled_tbdr_on",
+            "#5101 Water Upscaled (SGSR 2 50%, TBDR on)",
+            "#5101",
+            WATER_CELL, WATER_POS, WATER_HEADING, WATER_PITCH, "12",
+            "sgsr2", "performance", "gaussian", 60, true, "minimal", 4.0f, 2.0f, true
+        ),
+        // 06-09: PR #5026 Battery A/B (FSR 3.1 50% vs SGSR 2 33% Ultra Perf, tbdr_discard=off)
+        new PassSpec(
+            "06_5026_battery_fsr31_50pct_preset",
             "#5026 Battery Preset — FSR 3.1 (50%, 30 FPS)",
             "#5026",
-            "Goodsprings", "-68375,4800,8700", "180", "-5", "12",
-            "fsr", "performance", "hardware2x2", 30, true, "full", 4.0f, 8.0f
+            GOODSPRINGS_CELL, GOODSPRINGS_POS, GOODSPRINGS_HEADING, GOODSPRINGS_PITCH, "12",
+            "fsr", "performance", "hardware2x2", 30, true, "full", 4.0f, 8.0f, false
         ),
         new PassSpec(
-            "05_5026_battery_sgsr2_33pct_preset",
+            "07_5026_battery_sgsr2_33pct_preset",
             "#5026 Battery Preset — SGSR 2 (33% Ultra Perf, 30 FPS)",
             "#5026",
-            "Goodsprings", "-68375,4800,8700", "180", "-5", "12",
-            "sgsr2", "ultra-performance", "hardware2x2", 30, true, "full", 4.0f, 8.0f
+            GOODSPRINGS_CELL, GOODSPRINGS_POS, GOODSPRINGS_HEADING, GOODSPRINGS_PITCH, "12",
+            "sgsr2", "ultra-performance", "hardware2x2", 30, true, "full", 4.0f, 8.0f, false
         ),
         new PassSpec(
-            "06_5026_battery_fsr31_50pct_uncapped",
+            "08_5026_battery_fsr31_50pct_uncapped",
             "#5026 Battery Headroom — FSR 3.1 (50%, Uncapped)",
             "#5026",
-            "Goodsprings", "-68375,4800,8700", "180", "-5", "12",
-            "fsr", "performance", "hardware2x2", 0, false, "full", 4.0f, 8.0f
+            GOODSPRINGS_CELL, GOODSPRINGS_POS, GOODSPRINGS_HEADING, GOODSPRINGS_PITCH, "12",
+            "fsr", "performance", "hardware2x2", 0, false, "full", 4.0f, 8.0f, false
         ),
         new PassSpec(
-            "07_5026_battery_sgsr2_33pct_uncapped",
+            "09_5026_battery_sgsr2_33pct_uncapped",
             "#5026 Battery Headroom — SGSR 2 (33% Ultra Perf, Uncapped)",
             "#5026",
-            "Goodsprings", "-68375,4800,8700", "180", "-5", "12",
-            "sgsr2", "ultra-performance", "hardware2x2", 0, false, "full", 4.0f, 8.0f
+            GOODSPRINGS_CELL, GOODSPRINGS_POS, GOODSPRINGS_HEADING, GOODSPRINGS_PITCH, "12",
+            "sgsr2", "ultra-performance", "hardware2x2", 0, false, "full", 4.0f, 8.0f, false
         ),
-        // PR #5026: Balanced A/B (FSR 3.1 67% vs SGSR 2 50%) - Actual 30 FPS preset + Uncapped
+        // 10-13: PR #5026 Balanced A/B (FSR 3.1 67% vs SGSR 2 50%, tbdr_discard=off)
         new PassSpec(
-            "08_5026_balanced_fsr31_67pct_preset",
+            "10_5026_balanced_fsr31_67pct_preset",
             "#5026 Balanced Preset — FSR 3.1 (67%, 30 FPS)",
             "#5026",
-            "Goodsprings", "-68375,4800,8700", "180", "-5", "12",
-            "fsr", "quality", "gaussian", 30, true, "full", 4.0f, 8.0f
+            GOODSPRINGS_CELL, GOODSPRINGS_POS, GOODSPRINGS_HEADING, GOODSPRINGS_PITCH, "12",
+            "fsr", "quality", "gaussian", 30, true, "full", 4.0f, 8.0f, false
         ),
         new PassSpec(
-            "09_5026_balanced_sgsr2_50pct_preset",
+            "11_5026_balanced_sgsr2_50pct_preset",
             "#5026 Balanced Preset — SGSR 2 (50% Perf, 30 FPS)",
             "#5026",
-            "Goodsprings", "-68375,4800,8700", "180", "-5", "12",
-            "sgsr2", "performance", "gaussian", 30, true, "full", 4.0f, 8.0f
+            GOODSPRINGS_CELL, GOODSPRINGS_POS, GOODSPRINGS_HEADING, GOODSPRINGS_PITCH, "12",
+            "sgsr2", "performance", "gaussian", 30, true, "full", 4.0f, 8.0f, false
         ),
         new PassSpec(
-            "10_5026_balanced_fsr31_67pct_uncapped",
+            "12_5026_balanced_fsr31_67pct_uncapped",
             "#5026 Balanced Headroom — FSR 3.1 (67%, Uncapped)",
             "#5026",
-            "Goodsprings", "-68375,4800,8700", "180", "-5", "12",
-            "fsr", "quality", "gaussian", 0, false, "full", 4.0f, 8.0f
+            GOODSPRINGS_CELL, GOODSPRINGS_POS, GOODSPRINGS_HEADING, GOODSPRINGS_PITCH, "12",
+            "fsr", "quality", "gaussian", 0, false, "full", 4.0f, 8.0f, false
         ),
         new PassSpec(
-            "11_5026_balanced_sgsr2_50pct_uncapped",
+            "13_5026_balanced_sgsr2_50pct_uncapped",
             "#5026 Balanced Headroom — SGSR 2 (50% Perf, Uncapped)",
             "#5026",
-            "Goodsprings", "-68375,4800,8700", "180", "-5", "12",
-            "sgsr2", "performance", "gaussian", 0, false, "full", 4.0f, 8.0f
+            GOODSPRINGS_CELL, GOODSPRINGS_POS, GOODSPRINGS_HEADING, GOODSPRINGS_PITCH, "12",
+            "sgsr2", "performance", "gaussian", 0, false, "full", 4.0f, 8.0f, false
         )
     };
 
@@ -185,7 +213,7 @@ final class AndroidTestSuite {
         if (!isRunning(ctx)) {
             File zip = lastZip(ctx);
             if (zip != null) return "Latest bundle ready: " + zip.getName();
-            return "Ready · 11 automated passes (~2 min)";
+            return "Ready · 13 automated passes (~2.5-3 min)";
         }
         int idx = Math.max(0, Math.min(currentIndex(ctx), PASSES.length - 1));
         return String.format(Locale.ROOT, "Running pass %d/%d: %s", idx + 1, PASSES.length, PASSES[idx].title);
@@ -235,8 +263,13 @@ final class AndroidTestSuite {
         prefs(ctx).edit().putBoolean(KEY_ACTIVE, false).apply();
     }
 
+    private static final class PassLogs {
+        final List<String> crashFiles = new ArrayList<>();
+        String firstError = "";
+    }
+
     /**
-     * Collects the finished pass's log/result and returns either:
+     * Collects the finished pass's log/crash reports/result and returns either:
      * - JSON args string to launch the next pass, or
      * - null if all passes are complete (after finalizing the summary & ZIP).
      */
@@ -252,17 +285,32 @@ final class AndroidTestSuite {
         }
         File dir = runDir(ctx, runId);
         PassSpec spec = PASSES[idx];
-        copyLatestEngineLog(ctx, dir, spec.id, startedMs);
+        PassLogs logs = copyPassLogsAndCrashes(ctx, dir, spec.id, startedMs);
         File resultFile = new File(new File(dir, "results"), spec.id + ".json");
         if (!resultFile.isFile()) {
             JSONObject fallback = new JSONObject();
             fallback.put("id", spec.id);
             fallback.put("title", spec.title);
             fallback.put("pr", spec.pr);
+            fallback.put("tbdr_discard", spec.tbdrDiscard);
             fallback.put("status", "error");
-            fallback.put("error", (errorFromGame != null && !errorFromGame.isEmpty())
-                ? errorFromGame : "Game process exited without writing result JSON");
+            String msg = (errorFromGame != null && !errorFromGame.isEmpty())
+                ? errorFromGame : "Game process exited without writing result JSON";
+            fallback.put("error", msg);
+            if (!logs.firstError.isEmpty()) {
+                fallback.put("first_error", logs.firstError);
+            }
+            if (!logs.crashFiles.isEmpty()) {
+                fallback.put("crash_files", new JSONArray(logs.crashFiles));
+            }
             writeUtf8(resultFile, fallback.toString(2));
+        } else if (!logs.crashFiles.isEmpty() || !logs.firstError.isEmpty()) {
+            try {
+                JSONObject existing = new JSONObject(readUtf8(resultFile));
+                if (!logs.firstError.isEmpty()) existing.put("first_error", logs.firstError);
+                if (!logs.crashFiles.isEmpty()) existing.put("crash_files", new JSONArray(logs.crashFiles));
+                writeUtf8(resultFile, existing.toString(2));
+            } catch (Exception ignored) {}
         }
 
         int next = idx + 1;
@@ -286,12 +334,15 @@ final class AndroidTestSuite {
         for (PassSpec spec : PASSES) {
             File f = new File(new File(dir, "results"), spec.id + ".json");
             if (f.isFile()) {
-                results.add(new JSONObject(readUtf8(f)));
+                JSONObject r = new JSONObject(readUtf8(f));
+                if (!r.has("tbdr_discard")) r.put("tbdr_discard", spec.tbdrDiscard);
+                results.add(r);
             } else {
                 JSONObject missing = new JSONObject();
                 missing.put("id", spec.id);
                 missing.put("title", spec.title);
                 missing.put("pr", spec.pr);
+                missing.put("tbdr_discard", spec.tbdrDiscard);
                 missing.put("status", "missing");
                 results.add(missing);
             }
@@ -341,6 +392,7 @@ final class AndroidTestSuite {
         cfg.put("frame_cap", spec.frameCap);
         cfg.put("vsync", spec.vsync);
         cfg.put("overlay_mode", spec.overlayMode);
+        cfg.put("tbdr_discard", spec.tbdrDiscard);
         cfg.put("result_json", resultFile.getAbsolutePath());
         writeUtf8(configFile, cfg.toString(2));
 
@@ -368,28 +420,82 @@ final class AndroidTestSuite {
             args.put("--upscaler-quality");
             args.put(spec.quality);
         }
+        args.put("--tbdr-discard=" + (spec.tbdrDiscard ? "on" : "off"));
         args.put("--android-player-start");
         args.put("--android-suite");
         args.put(configFile.getAbsolutePath());
         return args.toString();
     }
 
-    private static void copyLatestEngineLog(Context ctx, File dir, String passId, long minModifiedMs) {
+    private static PassLogs copyPassLogsAndCrashes(Context ctx, File dir, String passId, long minModifiedMs) {
+        PassLogs out = new PassLogs();
         File logsHome = new File(new File(ctx.getFilesDir(), "home"), "logs");
-        File[] files = logsHome.listFiles((d, name) -> name.startsWith("nvforever-") && name.endsWith(".log"));
-        if (files == null || files.length == 0) return;
-        Arrays.sort(files, Comparator.comparingLong(File::lastModified).reversed());
-        File newest = files[0];
-        if (newest.lastModified() + 5000L < minModifiedMs) return;
-        File dest = new File(new File(dir, "logs"), passId + ".log");
-        try {
-            copyFile(newest, dest);
+        File logsDestDir = new File(dir, "logs");
+
+        File[] logFiles = logsHome.listFiles((d, name) -> name.startsWith("nvforever-") && name.endsWith(".log"));
+        if (logFiles != null && logFiles.length > 0) {
+            Arrays.sort(logFiles, Comparator.comparingLong(File::lastModified).reversed());
+            File newest = logFiles[0];
+            if (newest.lastModified() >= minModifiedMs - 1000L) {
+                File dest = new File(logsDestDir, passId + ".log");
+                try {
+                    copyFile(newest, dest);
+                    out.firstError = extractFirstErrorFromLog(dest);
+                } catch (IOException ignored) {}
+            }
+        }
+
+        File[] crashFiles = logsHome.listFiles((d, name) -> name.startsWith("crash-") && name.endsWith(".txt"));
+        if (crashFiles != null && crashFiles.length > 0) {
+            Arrays.sort(crashFiles, Comparator.comparingLong(File::lastModified).reversed());
+            for (File crash : crashFiles) {
+                if (crash.lastModified() < minModifiedMs - 1000L) continue;
+                String relName = "logs/" + passId + "_" + crash.getName();
+                File dest = new File(logsDestDir, passId + "_" + crash.getName());
+                try {
+                    copyFile(crash, dest);
+                    out.crashFiles.add(relName);
+                    if (out.firstError.isEmpty()) {
+                        out.firstError = extractCrashSummary(dest);
+                    }
+                } catch (IOException ignored) {}
+            }
+        }
+        return out;
+    }
+
+    private static String extractFirstErrorFromLog(File logFile) {
+        try (BufferedReader br = new BufferedReader(new InputStreamReader(new FileInputStream(logFile), StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = br.readLine()) != null) {
+                if (line.contains(" ERROR ") || line.contains("Caught DeviceLost") || line.contains("panicked at")) {
+                    return line.trim();
+                }
+            }
         } catch (IOException ignored) {}
+        return "";
+    }
+
+    private static String extractCrashSummary(File crashFile) {
+        try (BufferedReader br = new BufferedReader(new InputStreamReader(new FileInputStream(crashFile), StandardCharsets.UTF_8))) {
+            StringBuilder sb = new StringBuilder();
+            String line;
+            int lines = 0;
+            while ((line = br.readLine()) != null && lines < 6) {
+                String t = line.trim();
+                if (t.isEmpty()) continue;
+                if (sb.length() > 0) sb.append(" | ");
+                sb.append(t);
+                lines++;
+            }
+            return sb.toString();
+        } catch (IOException ignored) {}
+        return "";
     }
 
     private static JSONObject buildSummaryJson(String appVersion, String runId, List<JSONObject> results) throws JSONException {
         JSONObject root = new JSONObject();
-        root.put("suite_version", 1);
+        root.put("suite_version", 2);
         root.put("run_id", runId);
         root.put("app_version", appVersion);
         root.put("device_manufacturer", Build.MANUFACTURER);
@@ -414,12 +520,16 @@ final class AndroidTestSuite {
         root.put("passes", arr);
 
         JSONArray pairs = new JSONArray();
-        addPair(pairs, results, "Battery Preset (30 FPS, Fast shadows)", "04_5026_battery_fsr31_50pct_preset", "05_5026_battery_sgsr2_33pct_preset");
-        addPair(pairs, results, "Battery Uncapped (VSync Off, Fast shadows)", "06_5026_battery_fsr31_50pct_uncapped", "07_5026_battery_sgsr2_33pct_uncapped");
-        addPair(pairs, results, "Balanced Preset (30 FPS, Smooth shadows)", "08_5026_balanced_fsr31_67pct_preset", "09_5026_balanced_sgsr2_50pct_preset");
-        addPair(pairs, results, "Balanced Uncapped (VSync Off, Smooth shadows)", "10_5026_balanced_fsr31_67pct_uncapped", "11_5026_balanced_sgsr2_50pct_uncapped");
+        addPair(pairs, results, "Battery Preset (30 FPS, Fast shadows)", "06_5026_battery_fsr31_50pct_preset", "07_5026_battery_sgsr2_33pct_preset");
+        addPair(pairs, results, "Battery Uncapped (VSync Off, Fast shadows)", "08_5026_battery_fsr31_50pct_uncapped", "09_5026_battery_sgsr2_33pct_uncapped");
+        addPair(pairs, results, "Balanced Preset (30 FPS, Smooth shadows)", "10_5026_balanced_fsr31_67pct_preset", "11_5026_balanced_sgsr2_50pct_preset");
+        addPair(pairs, results, "Balanced Uncapped (VSync Off, Smooth shadows)", "12_5026_balanced_fsr31_67pct_uncapped", "13_5026_balanced_sgsr2_50pct_uncapped");
         root.put("ab_comparisons", pairs);
         return root;
+    }
+
+    private static boolean isPassOk(JSONObject r) {
+        return r != null && "ok".equals(r.optString("status")) && r.optInt("frames", 0) > 0 && r.optDouble("median_fps", 0.0) > 0.0;
     }
 
     private static void addPair(JSONArray pairs, List<JSONObject> results, String label, String fsrId, String sgsrId) throws JSONException {
@@ -430,16 +540,22 @@ final class AndroidTestSuite {
         p.put("label", label);
         p.put("fsr_id", fsrId);
         p.put("sgsr2_id", sgsrId);
-        double fsrFps = fsr.optDouble("median_fps", 0.0);
-        double sgsrFps = sgsr.optDouble("median_fps", 0.0);
-        double fsrMs = fsr.optDouble("avg_ms", 0.0);
-        double sgsrMs = sgsr.optDouble("avg_ms", 0.0);
+        boolean fsrOk = isPassOk(fsr);
+        boolean sgsrOk = isPassOk(sgsr);
+        p.put("fsr_ok", fsrOk);
+        p.put("sgsr2_ok", sgsrOk);
+        double fsrFps = fsrOk ? fsr.optDouble("median_fps", 0.0) : 0.0;
+        double sgsrFps = sgsrOk ? sgsr.optDouble("median_fps", 0.0) : 0.0;
+        double fsrMs = fsrOk ? fsr.optDouble("avg_ms", 0.0) : 0.0;
+        double sgsrMs = sgsrOk ? sgsr.optDouble("avg_ms", 0.0) : 0.0;
         p.put("fsr_median_fps", fsrFps);
         p.put("sgsr2_median_fps", sgsrFps);
         p.put("fsr_avg_ms", fsrMs);
         p.put("sgsr2_avg_ms", sgsrMs);
-        if (fsrFps > 0.0) p.put("fps_delta_pct", ((sgsrFps - fsrFps) / fsrFps) * 100.0);
-        if (fsrMs > 0.0) p.put("frametime_delta_pct", ((sgsrMs - fsrMs) / fsrMs) * 100.0);
+        if (fsrOk && sgsrOk && fsrFps > 0.0 && fsrMs > 0.0) {
+            p.put("fps_delta_pct", ((sgsrFps - fsrFps) / fsrFps) * 100.0);
+            p.put("frametime_delta_pct", ((sgsrMs - fsrMs) / fsrMs) * 100.0);
+        }
         pairs.put(p);
     }
 
@@ -450,9 +566,13 @@ final class AndroidTestSuite {
         return null;
     }
 
+    private static String tbdrLabel(JSONObject r) {
+        return r != null && r.optBoolean("tbdr_discard", true) ? "on" : "off";
+    }
+
     private static String buildSummaryMarkdown(JSONObject summary, List<JSONObject> results) {
         StringBuilder sb = new StringBuilder();
-        sb.append("# NVForever Android All-3 PR Playtest Report\n\n");
+        sb.append("# NVForever Android All-3 PR Playtest Report (v2)\n\n");
         sb.append("- **Run ID:** `").append(summary.optString("run_id")).append("`\n");
         sb.append("- **App Version:** `").append(summary.optString("app_version")).append("`\n");
         sb.append("- **Device:** ").append(summary.optString("device_manufacturer")).append(" ")
@@ -461,13 +581,14 @@ final class AndroidTestSuite {
             .append(summary.optInt("android_sdk")).append(")\n");
         sb.append("- **GPU:** ").append(summary.optString("gpu_name", "unknown"))
             .append(" (").append(summary.optString("gpu_backend", "unknown")).append(" · ")
-            .append(summary.optString("gpu_driver_info", "unknown")).append(")\n");
+            .append(summary.optString("gpu_driver_info", "unknown").replace('\n', ' ').trim()).append(")\n");
         sb.append("- **Startup Memory Budget:** `").append(summary.optString("memory_budget_line", "not captured")).append("`\n\n");
 
         sb.append("## PR #5137 — Android Telemetry (RAM, Unified GPU Memory, CPU & GPU)\n\n");
         JSONObject p1 = findResult(results, "01_5137_telemetry_overlay");
         if (p1 != null) {
-            sb.append("- Screenshot: `screenshots/01_5137_telemetry_overlay.png` (saved=")
+            sb.append("- Status: `").append(p1.optString("status", "unknown")).append("` · TBDR discard: `")
+                .append(tbdrLabel(p1)).append("` · Screenshot: `screenshots/01_5137_telemetry_overlay.png` (saved=")
                 .append(p1.optBoolean("screenshot_saved")).append(")\n");
             sb.append("- CPU avg: ").append(fmtOpt(p1, "cpu_pct_avg", "%.1f%%"))
                 .append(" (").append(fmtOpt(p1, "game_cores_avg", "%.2f cores")).append(")\n");
@@ -481,37 +602,42 @@ final class AndroidTestSuite {
                 .append(p1.isNull("vram_capacity_mb") ? "n/a" : p1.optLong("vram_capacity_mb")).append("\n\n");
         }
 
-        sb.append("## PR #5101 — TBDR Discard Terminal 3D Depth & MSAA Writebacks\n\n");
-        for (String id : new String[]{"02_5101_water_native", "03_5101_water_upscaled"}) {
-            JSONObject r = findResult(results, id);
-            if (r != null) {
-                sb.append("- **").append(r.optString("title")).append(":** ")
-                    .append(r.optString("drawn_upscaler")).append(" · ")
-                    .append(fmtSize(r.optJSONArray("render_size"))).append(" -> ")
-                    .append(fmtSize(r.optJSONArray("output_size")))
-                    .append(" · screenshot=`screenshots/").append(id).append(".png` (saved=")
-                    .append(r.optBoolean("screenshot_saved")).append(")\n");
-            }
+        sb.append("## PR #5101 — TBDR Discard Stability & Visual Matrix (Cottonwood Cove Water)\n\n");
+        sb.append("| Pass | TBDR | Status | Upscaler | Render -> Output | Median FPS | Avg ms | Screenshot |\n");
+        sb.append("|---|---|---|---|---|---:|---:|---|\n");
+        for (JSONObject r : results) {
+            if (!"#5101".equals(r.optString("pr"))) continue;
+            boolean ok = isPassOk(r);
+            sb.append("| ").append(r.optString("title"))
+                .append(" | `").append(tbdrLabel(r)).append("`")
+                .append(" | `").append(r.optString("status", "unknown")).append("`")
+                .append(" | ").append(ok ? r.optString("drawn_upscaler") : "n/a")
+                .append(" | ").append(ok ? (fmtSize(r.optJSONArray("render_size")) + " -> " + fmtSize(r.optJSONArray("output_size"))) : "? -> ?")
+                .append(" | ").append(ok ? fmtDouble(r.optDouble("median_fps", 0.0), "%.1f") : "FAILED")
+                .append(" | ").append(ok ? fmtDouble(r.optDouble("avg_ms", 0.0), "%.2f") : "n/a")
+                .append(" | `screenshots/").append(r.optString("id")).append(".png` (saved=").append(r.optBoolean("screenshot_saved")).append(")")
+                .append(" |\n");
         }
         sb.append("\n");
 
         sb.append("## PR #5026 — SGSR 2 vs FSR 3.1 Real-Phone A/B Benchmark (Goodsprings)\n\n");
-        sb.append("| Pass | Upscaler | Render -> Output | Cap / VSync | Median FPS | Avg ms | p95 ms | p99 ms | 1% Low FPS | CPU % | GPU % |\n");
-        sb.append("|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|\n");
+        sb.append("| Pass | TBDR | Upscaler | Render -> Output | Cap / VSync | Median FPS | Avg ms | p95 ms | p99 ms | 1% Low FPS | CPU % | GPU % |\n");
+        sb.append("|---|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|\n");
         for (JSONObject r : results) {
             if (!"#5026".equals(r.optString("pr"))) continue;
+            boolean ok = isPassOk(r);
             sb.append("| ").append(r.optString("title"))
-                .append(" | ").append(r.optString("drawn_upscaler"))
-                .append(" | ").append(fmtSize(r.optJSONArray("render_size"))).append(" -> ").append(fmtSize(r.optJSONArray("output_size")))
-                .append(" | ").append(r.optInt("frame_cap") == 0 ? "Uncapped" : r.optInt("frame_cap") + " FPS")
-                .append(r.optBoolean("vsync") ? " / VSync" : " / NoVSync")
-                .append(" | ").append(fmtDouble(r.optDouble("median_fps", 0.0), "%.1f"))
-                .append(" | ").append(fmtDouble(r.optDouble("avg_ms", 0.0), "%.2f"))
-                .append(" | ").append(fmtDouble(r.optDouble("p95_ms", 0.0), "%.2f"))
-                .append(" | ").append(fmtDouble(r.optDouble("p99_ms", 0.0), "%.2f"))
-                .append(" | ").append(fmtDouble(r.optDouble("one_percent_low_fps", 0.0), "%.1f"))
-                .append(" | ").append(fmtOpt(r, "cpu_pct_avg", "%.0f%%"))
-                .append(" | ").append(fmtOpt(r, "gpu_pct_avg", "%.0f%%"))
+                .append(" | `").append(tbdrLabel(r)).append("`")
+                .append(" | ").append(ok ? r.optString("drawn_upscaler") : "FAILED")
+                .append(" | ").append(ok ? (fmtSize(r.optJSONArray("render_size")) + " -> " + fmtSize(r.optJSONArray("output_size"))) : "? -> ?")
+                .append(" | ").append(ok ? ((r.optInt("frame_cap") == 0 ? "Uncapped" : r.optInt("frame_cap") + " FPS") + (r.optBoolean("vsync") ? " / VSync" : " / NoVSync")) : "n/a")
+                .append(" | ").append(ok ? fmtDouble(r.optDouble("median_fps", 0.0), "%.1f") : "FAILED")
+                .append(" | ").append(ok ? fmtDouble(r.optDouble("avg_ms", 0.0), "%.2f") : "n/a")
+                .append(" | ").append(ok ? fmtDouble(r.optDouble("p95_ms", 0.0), "%.2f") : "n/a")
+                .append(" | ").append(ok ? fmtDouble(r.optDouble("p99_ms", 0.0), "%.2f") : "n/a")
+                .append(" | ").append(ok ? fmtDouble(r.optDouble("one_percent_low_fps", 0.0), "%.1f") : "n/a")
+                .append(" | ").append(ok ? fmtOpt(r, "cpu_pct_avg", "%.0f%%") : "n/a")
+                .append(" | ").append(ok ? fmtOpt(r, "gpu_pct_avg", "%.0f%%") : "n/a")
                 .append(" |\n");
         }
         sb.append("\n### A/B Summary Deltas (SGSR 2 vs FSR 3.1)\n\n");
@@ -520,14 +646,48 @@ final class AndroidTestSuite {
             for (int i = 0; i < pairs.length(); i++) {
                 JSONObject p = pairs.optJSONObject(i);
                 if (p == null) continue;
-                sb.append("- **").append(p.optString("label")).append(":** FSR ")
-                    .append(fmtDouble(p.optDouble("fsr_median_fps", 0.0), "%.1f")).append(" FPS (")
-                    .append(fmtDouble(p.optDouble("fsr_avg_ms", 0.0), "%.2f")).append(" ms) vs SGSR 2 ")
-                    .append(fmtDouble(p.optDouble("sgsr2_median_fps", 0.0), "%.1f")).append(" FPS (")
-                    .append(fmtDouble(p.optDouble("sgsr2_avg_ms", 0.0), "%.2f")).append(" ms)");
-                if (!p.isNull("fps_delta_pct")) {
+                boolean fsrOk = p.optBoolean("fsr_ok", false);
+                boolean sgsrOk = p.optBoolean("sgsr2_ok", false);
+                sb.append("- **").append(p.optString("label")).append(":** FSR ");
+                if (fsrOk) {
+                    sb.append(fmtDouble(p.optDouble("fsr_median_fps", 0.0), "%.1f")).append(" FPS (")
+                        .append(fmtDouble(p.optDouble("fsr_avg_ms", 0.0), "%.2f")).append(" ms)");
+                } else {
+                    sb.append("FAILED");
+                }
+                sb.append(" vs SGSR 2 ");
+                if (sgsrOk) {
+                    sb.append(fmtDouble(p.optDouble("sgsr2_median_fps", 0.0), "%.1f")).append(" FPS (")
+                        .append(fmtDouble(p.optDouble("sgsr2_avg_ms", 0.0), "%.2f")).append(" ms)");
+                } else {
+                    sb.append("FAILED");
+                }
+                if (fsrOk && sgsrOk && !p.isNull("fps_delta_pct")) {
                     sb.append(String.format(Locale.ROOT, " -> **%+.1f%% FPS, %+.1f%% frame time**",
                         p.optDouble("fps_delta_pct"), p.optDouble("frametime_delta_pct")));
+                } else {
+                    sb.append(" -> **n/a (pass failed)**");
+                }
+                sb.append("\n");
+            }
+        }
+
+        boolean anyError = false;
+        for (JSONObject r : results) {
+            if (!"ok".equals(r.optString("status")) || !r.optString("first_error", "").isEmpty() || r.has("crash_files")) {
+                if (!anyError) {
+                    sb.append("\n## Errors & Crash Reports\n\n");
+                    anyError = true;
+                }
+                sb.append("- **").append(r.optString("id")).append("** (`").append(r.optString("status")).append("`, tbdr=`")
+                    .append(tbdrLabel(r)).append("`): ");
+                String err = r.optString("error", "");
+                String firstErr = r.optString("first_error", "");
+                if (!err.isEmpty()) sb.append(err);
+                if (!firstErr.isEmpty()) sb.append(err.isEmpty() ? "" : " · ").append("`").append(firstErr).append("`");
+                JSONArray crashes = r.optJSONArray("crash_files");
+                if (crashes != null && crashes.length() > 0) {
+                    sb.append(" · crash=`").append(crashes.optString(0)).append("`");
                 }
                 sb.append("\n");
             }

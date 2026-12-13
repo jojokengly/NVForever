@@ -28,6 +28,10 @@ const WORLD_WAIT_TIMEOUT_SECS: f32 = 90.0;
 const SCREENSHOT_SETTLE_TIMEOUT_SECS: f32 = 5.0;
 const TELEMETRY_SAMPLE_INTERVAL_SECS: f32 = 0.5;
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct SuitePassConfig {
     pub id: String,
@@ -40,6 +44,8 @@ pub(crate) struct SuitePassConfig {
     pub frame_cap: u32,
     pub vsync: bool,
     pub overlay_mode: String,
+    #[serde(default = "default_true")]
+    pub tbdr_discard: bool,
     pub result_json: PathBuf,
 }
 
@@ -78,6 +84,7 @@ pub(crate) struct SuitePassResult {
     pub shadow_filter: String,
     pub frame_cap: u32,
     pub vsync: bool,
+    pub tbdr_discard: bool,
     pub warmup_secs: f32,
     pub measure_secs: f32,
     #[serde(flatten)]
@@ -168,6 +175,12 @@ fn read_config(path: &Path) -> Result<SuitePassConfig, String> {
 pub(crate) fn is_no_vsync(path: Option<&Path>) -> bool {
     let Some(path) = path else { return false };
     read_config(path).is_ok_and(|cfg| !cfg.vsync)
+}
+
+/// Optional `#5101` TBDR attachment discard override from `--android-suite` config JSON.
+pub(crate) fn tbdr_discard(path: Option<&Path>) -> Option<bool> {
+    let path = path?;
+    read_config(path).ok().map(|cfg| cfg.tbdr_discard)
 }
 
 pub(crate) struct AndroidSuitePlugin(pub PathBuf);
@@ -480,6 +493,7 @@ fn finish_pass(world: &mut World, cfg: &SuitePassConfig, state: &SuiteState, err
         shadow_filter: cfg.shadow_filter.clone(),
         frame_cap: cfg.frame_cap,
         vsync: cfg.vsync,
+        tbdr_discard: cfg.tbdr_discard,
         warmup_secs: cfg.warmup_secs,
         measure_secs: cfg.measure_secs,
         stats: stats.clone(),
@@ -614,6 +628,7 @@ mod tests {
             frame_cap: 60,
             vsync: true,
             overlay_mode: "full".into(),
+            tbdr_discard: false,
             result_json: PathBuf::from("result.json"),
         };
         let raw = serde_json::to_string(&cfg).unwrap();

@@ -1497,7 +1497,7 @@ fn labels(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn show_labels(
     (state, mut layout, mut hint_fade, time, practice, modal, gyro_options, gyro_state, overlay_clearance): (Res<TouchState>, ResMut<Layout>, ResMut<HintFade>, Res<Time<Real>>, Res<practice::Practice>, Res<modal::Capture>, Res<gyro::Options>, Res<gyro::State>, Option<ResMut<crate::perf_overlay::TopRightOverlayClearance>>),
-    (control, creator, paused, safe): (Option<Res<nvf_play::control::PlayerControl>>, Option<Res<nvf_play::creator::CreatorMenu>>, Option<Res<nvf_play::pause::Paused>>, Option<Res<nvf_play::touch_safe_area::SafeInsets>>),
+    (control, creator, paused, safe, args): (Option<Res<nvf_play::control::PlayerControl>>, Option<Res<nvf_play::creator::CreatorMenu>>, Option<Res<nvf_play::pause::Paused>>, Option<Res<nvf_play::touch_safe_area::SafeInsets>>, Option<Res<crate::Args>>),
     window: Query<&Window, With<PrimaryWindow>>,
     bindings: Option<Res<Bindings>>,
     pads: Query<&Gamepad>,
@@ -1694,7 +1694,11 @@ fn show_labels(
                 if let Some(tc) = text_color.as_deref_mut() {
                     tc.0 = Color::srgba(1.0, 1.0, 1.0, hint_alpha);
                 }
-                !state.controls_hidden && !editing && layout.config.hints && hint_alpha > 0.0
+                !state.controls_hidden
+                    && !editing
+                    && layout.config.hints
+                    && hint_alpha > 0.0
+                    && !args.as_deref().is_some_and(|a| a.android_suite.is_some())
             }
             TouchVisual::EditorPanel => {
                 rect = Some(if tray_page {tray_editor::panel(size,layout.tray_safe)} else if aiming_page {

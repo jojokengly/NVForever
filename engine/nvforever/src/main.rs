@@ -409,6 +409,10 @@ struct Args {
     /// Run an automated Android PR playtest suite pass from this JSON config file.
     #[arg(long, hide = true)]
     android_suite: Option<PathBuf>,
+    /// Control Android TBDR terminal attachment discard (`on` or `off`, #5101).
+    /// Also respects `NVF_TBDR_DISCARD=1|0` and `--android-suite` config JSON.
+    #[arg(long, value_enum, require_equals = true, hide = true)]
+    tbdr_discard: Option<TbdrDiscardMode>,
     /// The game's folder or its Data folder (read-only). Defaults to $NVFOREVER_DATA, else
     /// the folder stored in NVForever.ini, else it is asked for (setup.rs). After start-up
     /// it is always the Data folder.
@@ -2788,6 +2792,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         overlay: !args.no_overlay,
         play: play.is_some(),
         msaa,
+        tbdr_discard: tbdr_discard_enabled(&args),
     })
     .insert_resource(args.clone())
     .init_resource::<codemod_weather::CodemodWeather>()
@@ -3825,6 +3830,31 @@ fn restart_args(args: &[String]) -> Vec<String> {
     out
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum TbdrDiscardMode {
+    On,
+    Off,
+}
+
+fn tbdr_discard_enabled(args: &Args) -> bool {
+    if let Some(mode) = args.tbdr_discard {
+        return mode == TbdrDiscardMode::On;
+    }
+    if let Some(suite) = android_suite::tbdr_discard(args.android_suite.as_deref()) {
+        return suite;
+    }
+    if let Ok(raw) = std::env::var("NVF_TBDR_DISCARD") {
+        let v = raw.trim().to_ascii_lowercase();
+        if matches!(v.as_str(), "0" | "false" | "off" | "no") {
+            return false;
+        }
+        if matches!(v.as_str(), "1" | "true" | "on" | "yes") {
+            return true;
+        }
+    }
+    cfg!(target_os = "android")
+}
+
 /// `--graphics`, or its default: vanilla for the test runs, whose pictures, timings and
 /// expectations were made with it, the play default otherwise (graphics.rs).
 fn graphics_preset(args: &Args) -> graphics::Preset {
@@ -3844,6 +3874,8 @@ struct StartPose {
     play: bool,
     /// Anti-aliasing samples of the main view (`--msaa`).
     msaa: Msaa,
+    /// Android TBDR terminal attachment discard (#5101).
+    tbdr_discard: bool,
 }
 
 /// Vertical field of view (radians) for the game's FOV setting (degrees): the setting is the
@@ -3883,7 +3915,14 @@ fn setup(mut commands: Commands, start: Res<StartPose>) {
     // Android's main path uses the prepass depth snapshot and resolved color after
     // transparency. Terrain wireframe is an opaque material, not a late attachment pass.
     #[cfg(target_os = "android")]
-    commands.entity(cam).insert(bevy::core_pipeline::core_3d::DiscardUnusedMainPassAttachments);
+    {
+        info!("tbdr discard: {} (#5101)", if start.tbdr_discard { "on" } else { "off" });
+        if start.tbdr_discard {
+            commands.entity(cam).insert(bevy::core_pipeline::core_3d::DiscardUnusedMainPassAttachments);
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = start.tbdr_discard;
     if start.play {
         commands.entity(cam).insert(nvf_play::PlayerCamera);
     }
