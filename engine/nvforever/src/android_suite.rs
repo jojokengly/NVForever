@@ -15,12 +15,13 @@ use bevy::render::view::screenshot::{save_to_disk, Screenshot, ScreenshotCapture
 use bevy::window::PrimaryWindow;
 use serde::{Deserialize, Serialize};
 
+use crate::fsr::FsrSupport;
 use crate::frame_pace::{DisplaySync, FramePace};
 use crate::graphics::Graphics;
 use crate::lod::LodState;
 use crate::memory_budget::MemoryBudget;
 use crate::perf_overlay::{self, FpsCounter, Low, Rows};
-use crate::upscaler::{self, DrawnUpscale, FsrSupport, UpscaleDrawn, UpscalerStatus};
+use crate::upscaler::{self, DrawnUpscale, UpscaleDrawn, UpscalerStatus};
 use crate::world::Streamer;
 
 const WORLD_WAIT_TIMEOUT_SECS: f32 = 90.0;
@@ -322,7 +323,7 @@ fn tick(world: &mut World) {
             let world_ready = {
                 let streamer = world.get_resource::<Streamer>();
                 let lod = world.get_resource::<LodState>();
-                let cover = world.get_resource::<nvf_play::loading::StartCover>();
+                let cover = world.get_resource::<nvf_play::loading::Loading>();
                 let cells_ok = streamer.is_some_and(|s| {
                     let side = (2 * s.radius + 1) as usize;
                     let want = if s.interior.is_some() { 1 } else { side * side };
@@ -466,10 +467,10 @@ fn finish_pass(world: &mut World, cfg: &SuitePassConfig, state: &SuiteState, err
         pr: cfg.pr.clone(),
         status: if error.is_some() { "error".into() } else { "ok".into() },
         error,
-        adapter_name: adapter.map(|a| a.0.name.clone()),
-        adapter_backend: adapter.map(|a| format!("{:?}", a.0.backend)),
-        adapter_driver: adapter.map(|a| a.0.driver.clone()),
-        adapter_driver_info: adapter.map(|a| a.0.driver_info.clone()),
+        adapter_name: adapter.map(|a| a.name.clone()),
+        adapter_backend: adapter.map(|a| format!("{:?}", a.backend)),
+        adapter_driver: adapter.map(|a| a.driver.clone()),
+        adapter_driver_info: adapter.map(|a| a.driver_info.clone()),
         memory_budget_line: budget.and_then(|b| b.startup_line.clone()),
         requested_upscaler: requested.describe(),
         effective_upscaler: effective.describe(),
