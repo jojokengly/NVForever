@@ -79,6 +79,13 @@ use crate::upscaler::{UpscaleDrawn, UpscalerStatus};
 pub use readings::{Low, Rows};
 use readings::{Frames, Readings};
 
+/// Vertical top-edge clearance (in viewport height percent) published by touch controls
+/// when top-right touch buttons (`Pause`, `Pip-Boy`, `V.A.T.S.`) are visible [#7982].
+#[derive(Resource, Default, Debug, Clone, Copy, PartialEq)]
+pub(crate) struct TopRightOverlayClearance {
+    pub(crate) top_vh: f32,
+}
+
 /// Whether the overlay is shown, and its rows.
 #[derive(Resource, Clone, Copy, Debug, Default)]
 pub struct FpsCounter {
@@ -437,12 +444,13 @@ struct Drawn {
     kit: Option<draw::Kit>,
     width: f32,
     rgb: [u8; 3],
+    top_vh: f32,
     graph: Option<Handle<Image>>,
     columns: Vec<f32>,
 }
 
-/// Set the panel again when the readings or the switches changed, or the HUD colour did
-/// (the settings page's colour rows: `nvf_play::ui_colour`).
+/// Set the panel again when the readings, switches, HUD colour, or top-right touch
+/// clearance changed (the settings page's colour rows: `nvf_play::ui_colour`).
 #[allow(clippy::too_many_arguments)]
 fn draw(
     mut commands: Commands,
@@ -453,14 +461,17 @@ fn draw(
     formats: Option<Res<CompressedImageFormatSupport>>,
     panels: Query<Entity, With<draw::PanelRoot>>,
     windows: Query<&Window, With<PrimaryWindow>>,
+    clearance: Option<Res<TopRightOverlayClearance>>,
     mut drawn: Local<Drawn>,
 ) {
     let rgb = nvf_play::interface::hud_rgb();
-    if !overlay.dirty && (!counter.show || rgb == drawn.rgb) {
+    let top_vh = clearance.as_deref().map_or(0.0, |c| c.top_vh);
+    if !overlay.dirty && (!counter.show || (rgb == drawn.rgb && (top_vh - drawn.top_vh).abs() <= 0.05)) {
         return;
     }
     overlay.dirty = false;
     drawn.rgb = rgb;
+    drawn.top_vh = top_vh;
     if std::mem::take(&mut overlay.fresh) {
         drawn.width = 0.0;
     }
@@ -497,7 +508,7 @@ fn draw(
         }
         handle
     });
-    draw::spawn(&mut commands, kit, &rows, &measured, *width, graph);
+    draw::spawn(&mut commands, kit, &rows, &measured, *width, graph, top_vh);
 }
 
 #[cfg(test)]
