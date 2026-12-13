@@ -119,16 +119,23 @@ pub(super) fn graph_pixels(kit: &Kit, width: f32, view_height: u32) -> (u32, u32
     (side(width - PAD.0 - PAD_BRACKET), side(kit.face.font.size * GRAPH_PITCHES))
 }
 
+/// Resolve the panel's top edge, clearing any visible top-right touch cluster on mobile
+/// while preserving the exact `EDGE.0` desktop anchor when `top_clearance_vh` is zero.
+pub(super) fn top_edge(top_clearance_vh: f32, scale: f32) -> Val {
+    let base_vh = EDGE.0 * scale / 9.6;
+    Val::Vh(base_vh.max(top_clearance_vh))
+}
+
 /// Spawn the panel of `rows` at the top right, `width` wide ([`measure`]); the graph row
-/// shows `graph`.
-pub(super) fn spawn(commands: &mut Commands, kit: &Kit, rows: &[Row], measured: &Measured, width: f32, graph: Option<Handle<Image>>) {
+/// shows `graph`, and `top_clearance_vh` clears any visible top-right touch controls.
+pub(super) fn spawn(commands: &mut Commands, kit: &Kit, rows: &[Row], measured: &Measured, width: f32, graph: Option<Handle<Image>>, top_clearance_vh: f32) {
     if rows.is_empty() {
         return;
     }
     let (top, side) = {
         // In the HUD's lengths at the UI scale, as the corner messages'.
         let _hud = units_at(ui_scale());
-        (u(EDGE.0), u(EDGE.1))
+        (top_edge(top_clearance_vh, ui_scale()), u(EDGE.1))
     };
     let _text = units_at(ui_scale() * TEXT_SCALE);
     let font = &kit.face.font;
@@ -268,5 +275,13 @@ mod tests {
         // Cells of 12: the 1 (advance 6) starts 3 into the second cell.
         assert_eq!(line.width, 24.0);
         assert_eq!(line.glyphs[1].x, 12.0 + 3.0);
+    }
+
+    #[test]
+    fn top_edge_preserves_desktop_anchor_and_clears_touch_cluster() {
+        assert_eq!(top_edge(0.0, 1.0), Val::Vh(EDGE.0 / 9.6));
+        assert_eq!(top_edge(0.0, 1.5), Val::Vh(EDGE.0 * 1.5 / 9.6));
+        assert_eq!(top_edge(20.5, 1.0), Val::Vh(20.5));
+        assert_eq!(top_edge(1.0, 1.5), Val::Vh(EDGE.0 * 1.5 / 9.6));
     }
 }

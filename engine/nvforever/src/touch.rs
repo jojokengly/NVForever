@@ -38,6 +38,71 @@ use layout::{Layout, Target};
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct TouchInputSystems;
 
+const TOP_RIGHT_CLUSTER_LEFT_FRAC: f32 = 0.48;
+const TOP_RIGHT_CLUSTER_BOTTOM_FRAC: f32 = 0.45;
+const CAPTION_CLEARANCE_PX: f32 = 22.0;
+const BUTTON_CLEARANCE_PX: f32 = 8.0;
+
+#[allow(clippy::too_many_arguments)]
+fn compute_top_right_overlay_clearance_vh(
+    config: &layout::Config,
+    size: Vec2,
+    playing: bool,
+    paused_now: bool,
+    editing: bool,
+    controls_hidden: bool,
+    aiming_page: bool,
+    controller: bool,
+    creator_open: bool,
+    ui_capture: bool,
+    practice_blocking: bool,
+    modal_hides_overlay: bool,
+    gyro_enabled: bool,
+    captions_visible: bool,
+) -> f32 {
+    if controls_hidden
+        || aiming_page
+        || creator_open
+        || ui_capture
+        || practice_blocking
+        || modal_hides_overlay
+        || (controller && !editing)
+        || config.opacity <= 0.0
+        || size.x <= 0.0
+        || size.y <= 0.0
+    {
+        return 0.0;
+    }
+    let gap = if captions_visible {
+        CAPTION_CLEARANCE_PX
+    } else {
+        BUTTON_CLEARANCE_PX
+    };
+    let mut max_bottom_px = 0.0_f32;
+    for i in 0..BUTTONS.len() {
+        let visible = button_active(i, playing, paused_now)
+            && (editing || (config.buttons[i].visible && (i != gyro::BUTTON || gyro_enabled)));
+        if !visible {
+            continue;
+        }
+        let target = Target::Button(i);
+        let d = config.diameter(target, size);
+        let geometry = config.appearance.geometry(d);
+        let center = config.center(target, size);
+        let rect = Rect::from_center_size(center, Vec2::new(geometry.width, geometry.height));
+        if rect.max.x >= size.x * TOP_RIGHT_CLUSTER_LEFT_FRAC
+            && rect.min.y < size.y * TOP_RIGHT_CLUSTER_BOTTOM_FRAC
+        {
+            max_bottom_px = max_bottom_px.max((rect.max.y + gap).min(size.y));
+        }
+    }
+    if max_bottom_px > 0.0 {
+        (max_bottom_px / size.y) * 100.0
+    } else {
+        0.0
+    }
+}
+
 pub struct TouchControlsPlugin;
 impl Plugin for TouchControlsPlugin {
     fn build(&self, app: &mut App) {
@@ -61,6 +126,7 @@ impl Plugin for TouchControlsPlugin {
         menu_sheets::install(app);
 
         app.init_resource::<TouchState>()
+            .init_resource::<crate::perf_overlay::TopRightOverlayClearance>()
             .init_resource::<HintFade>()
             .add_message::<CursorMoved>()
             .init_resource::<Layout>()
@@ -1430,7 +1496,7 @@ fn labels(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
 }
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn show_labels(
-    (state, mut layout, mut hint_fade, time, practice, modal, gyro_options, gyro_state): (Res<TouchState>, ResMut<Layout>, ResMut<HintFade>, Res<Time<Real>>, Res<practice::Practice>, Res<modal::Capture>, Res<gyro::Options>, Res<gyro::State>),
+    (state, mut layout, mut hint_fade, time, practice, modal, gyro_options, gyro_state, overlay_clearance): (Res<TouchState>, ResMut<Layout>, ResMut<HintFade>, Res<Time<Real>>, Res<practice::Practice>, Res<modal::Capture>, Res<gyro::Options>, Res<gyro::State>, Option<ResMut<crate::perf_overlay::TopRightOverlayClearance>>),
     (control, creator, paused, safe): (Option<Res<nvf_play::control::PlayerControl>>, Option<Res<nvf_play::creator::CreatorMenu>>, Option<Res<nvf_play::pause::Paused>>, Option<Res<nvf_play::touch_safe_area::SafeInsets>>),
     window: Query<&Window, With<PrimaryWindow>>,
     bindings: Option<Res<Bindings>>,
@@ -1480,6 +1546,29 @@ fn show_labels(
         |c| c.origin * size,
     );
     let stick_diameter = layout.config.diameter(Target::Stick, size);
+    let paused_now = !editing && paused.as_deref().is_some_and(|p| p.0);
+    let captions_visible = !state.controls_hidden && (editing || (layout.config.hints && hint_alpha > 0.0));
+    let want_clearance_vh = compute_top_right_overlay_clearance_vh(
+        &layout.config,
+        size,
+        playing,
+        paused_now,
+        editing,
+        state.controls_hidden,
+        aiming_page,
+        controller,
+        creator_open,
+        state.ui_capture,
+        practice.blocking(),
+        modal.hides_overlay(),
+        gyro_options.enabled,
+        captions_visible,
+    );
+    if let Some(mut overlay_clearance) = overlay_clearance {
+        if (overlay_clearance.top_vh - want_clearance_vh).abs() > 0.05 {
+            overlay_clearance.top_vh = want_clearance_vh;
+        }
+    }
     let dialogue_camera = dialogue_camera.single().ok().filter(|(_, camera)| camera.is_active)
         .map(|(entity, _)| entity);
     for (entity, target, visual, mut node, mut visibility, mut background, text, image, mut border, mut text_color) in
@@ -4356,6 +4445,48 @@ mod tests {
         state.contacts.clear();
         sync_touch(&mut state, None, false);
         assert!(state.keys.is_empty());
+    }
+
+    #[test]
+    fn top_right_overlay_clearance_avoids_pause_pipboy_vats_when_visible() {
+        let cfg = layout::Config::default();
+        for size in [Vec2::new(924.0, 424.0), Vec2::new(1280.0, 720.0)] {
+            let vh = compute_top_right_overlay_clearance_vh(
+                &cfg, size, true, false, false, false, false, false, false, false, false, false, false, true,
+            );
+            let top_px = vh * 0.01 * size.y;
+            for idx in [0, 1, 2] {
+                let target = Target::Button(idx);
+                let g = cfg.appearance.geometry(cfg.diameter(target, size));
+                let bottom = cfg.center(target, size).y + g.height * 0.5;
+                assert!(top_px > bottom, "overlay top {top_px} must clear button {idx} bottom {bottom} at {size}");
+            }
+            // Also leaves plenty of headroom above Reload/Jump at y=0.56.
+            assert!(vh < 35.0, "clearance {vh} vh must stay well above lower-right buttons at {size}");
+
+            assert_eq!(
+                compute_top_right_overlay_clearance_vh(
+                    &cfg, size, true, false, false, true, false, false, false, false, false, false, false, true,
+                ),
+                0.0,
+                "hidden touch controls keep default top-right corner"
+            );
+            assert_eq!(
+                compute_top_right_overlay_clearance_vh(
+                    &cfg, size, true, false, false, false, false, true, false, false, false, false, false, true,
+                ),
+                0.0,
+                "controller input hides touch controls and keeps default corner"
+            );
+            let southpaw = layout::Config::preset(true);
+            assert_eq!(
+                compute_top_right_overlay_clearance_vh(
+                    &southpaw, size, true, false, false, false, false, false, false, false, false, false, false, true,
+                ),
+                0.0,
+                "southpaw moves Pause/Pip-Boy/V.A.T.S. to top-left so top-right stays clear"
+            );
+        }
     }
 
     include!("touch/menu_sheet_router_tests.rs");
