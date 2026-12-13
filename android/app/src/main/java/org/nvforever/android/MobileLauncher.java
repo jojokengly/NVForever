@@ -69,7 +69,8 @@ final class MobileLauncher {
     private String message = "";
     private String updateProgress = "";
     private boolean busy, running, newsFetching, resumed;
-    private boolean updateChecked, updateChecking, updatePrompted, updateDownloading;
+    private boolean updateChecked, updateChecking, updatePrompted, updateDownloading, suiteUploading;
+    private String suiteUploadStatus = "";
     private final AtomicBoolean updateCancel = new AtomicBoolean(false);
     private volatile HttpsURLConnection activeDownload;
     private int newsEpoch;
@@ -223,7 +224,58 @@ final class MobileLauncher {
         root.removeCallbacks(checkGameExit);
         if (!resumed || !running) return;
         if (activity.runningGame()) root.postDelayed(checkGameExit, 500);
-        else refresh(busy, false, null);
+        else {
+            refresh(busy, false, null);
+            activity.advanceSuiteIfNeeded(null);
+        }
+    }
+
+    void onSuiteCompleted() {
+        String statusMsg = "PR test suite complete! ZIP ready to share or upload.";
+        refresh(false, false, statusMsg);
+        String url = AndroidTestSuite.uploadUrl(activity);
+        if (!url.isEmpty() && AndroidTestSuite.lastZip(activity) != null) {
+            uploadSuiteZip(url, AndroidTestSuite.uploadToken(activity));
+        }
+    }
+
+    private void uploadSuiteZip(String url, String token) {
+        if (suiteUploading) return;
+        File zip = AndroidTestSuite.lastZip(activity);
+        if (zip == null) {
+            suiteUploadStatus = "No suite ZIP is ready to upload.";
+            message(suiteUploadStatus);
+            if (page == Page.HOME) render();
+            return;
+        }
+        AndroidTestSuite.saveUploadConfig(activity, url, token);
+        String trimmedUrl = url == null ? "" : url.trim();
+        if (trimmedUrl.isEmpty()) {
+            suiteUploadStatus = "Enter an Upload URL first, or use Share Results ZIP.";
+            message(suiteUploadStatus);
+            if (page == Page.HOME) render();
+            return;
+        }
+        suiteUploading = true;
+        suiteUploadStatus = "Uploading " + zip.getName() + "…";
+        message(suiteUploadStatus);
+        if (page == Page.HOME) render();
+        new Thread(() -> {
+            String result;
+            try {
+                result = "Upload succeeded: " + AndroidTestSuite.uploadZip(zip, trimmedUrl, token);
+            } catch (Exception e) {
+                result = "Upload failed: " + e.getMessage();
+            }
+            String finalStatus = result;
+            activity.runOnUiThread(() -> {
+                suiteUploading = false;
+                suiteUploadStatus = finalStatus;
+                if (activity.isDestroyed()) return;
+                message(finalStatus);
+                if (page == Page.HOME) render();
+            });
+        }, "nvf-suite-upload").start();
     }
     void validateImport(String path) throws IOException, JSONException { send("validate_import", "path", path); }
     String startArgs(boolean resume) throws IOException, JSONException {
@@ -341,6 +393,7 @@ final class MobileLauncher {
     }
 
     private void homePage() throws JSONException {
+        addSuiteCard();
         LinearLayout about = card("NVForever for Android");
         add(about, label("Experimental build (" + activity.installedVersion() + ") · play with touch, a controller, or a keyboard and mouse.", 15, weak));
         if (state.isNull("folder")) add(about, tap("Set up a game folder", true, true, () -> showGameFolder("Import a complete game folder to enable Play.")));
@@ -390,6 +443,74 @@ final class MobileLauncher {
             add(box, label(post.getString("date") + " · " + post.getString("author"), 14, weak));
             addMarkdown(box, post.getString("body"), 700);
             if (!post.isNull("url")) add(box, tap("Open in browser", false, true, () -> openLink(post.optString("url"))));
+        }
+    }
+
+    private void addSuiteCard() {
+        LinearLayout box = card("PR Test Suite (#5137 + #5101 + #5026)");
+        boolean hasGame = !state.isNull("folder");
+        boolean suiteRunning = AndroidTestSuite.isRunning(activity);
+        add(box, label(AndroidTestSuite.currentStatusLabel(activity), 15, suiteRunning ? gold : text));
+        add(box, label(
+            "Runs 11 automated passes (telemetry overlay + memory budget, native & upscaled water, and Battery/Balanced SGSR 2 vs FSR 3.1 A/B preset + uncapped headroom) and bundles PNGs, logs, JSON & Markdown into a ZIP.",
+            13, weak
+        ));
+        EditText urlInput = field(AndroidTestSuite.uploadUrl(activity), "Optional Upload URL (blank by default)");
+        EditText tokenInput = field(AndroidTestSuite.uploadToken(activity), "Optional X-NVF-Token header (blank by default)");
+        if (suiteRunning) {
+            add(box, tap("Stop Suite", false, true, activity::stopSuite));
+        } else {
+            add(box, tap(
+                "Run PR Test Suite (#5137 + #5101 + #5026)",
+                true,
+                editable() && hasGame,
+                () -> {
+                    AndroidTestSuite.saveUploadConfig(activity, urlInput.getText().toString(), tokenInput.getText().toString());
+                    activity.startSuite();
+                }
+            ));
+            if (!hasGame) {
+                add(box, label("Import a complete Fallout: New Vegas game folder first to enable the PR suite.", 13, weak));
+            }
+        }
+        add(box, urlInput);
+        add(box, tokenInput);
+        File zip = AndroidTestSuite.lastZip(activity);
+        LinearLayout uploadRow = row();
+        add(box, uploadRow);
+        addBar(uploadRow, tap(
+            "Save URL",
+            false,
+            !suiteUploading,
+            () -> {
+                AndroidTestSuite.saveUploadConfig(activity, urlInput.getText().toString(), tokenInput.getText().toString());
+                suiteUploadStatus = urlInput.getText().toString().trim().isEmpty()
+                    ? "Upload URL cleared."
+                    : "Upload URL saved on device.";
+                message(suiteUploadStatus);
+            }
+        ), true);
+        if (zip != null) {
+            addBar(uploadRow, tap(
+                suiteUploading ? "Uploading…" : "Upload ZIP (PUT)",
+                false,
+                !suiteUploading && !suiteRunning,
+                () -> uploadSuiteZip(urlInput.getText().toString(), tokenInput.getText().toString())
+            ), true);
+            add(box, label("Saved ZIP: " + zip.getAbsolutePath(), 12, weak));
+            add(box, tap("Share Results ZIP", true, !suiteRunning, () -> activity.shareSuiteZip(zip)));
+        }
+        if (!suiteUploadStatus.isEmpty()) {
+            add(box, label(suiteUploadStatus, 13, suiteUploadStatus.startsWith("Upload failed") ? gold : text));
+        }
+        if (zip != null) {
+            String summaryText = AndroidTestSuite.lastSummary(activity);
+            if (!summaryText.isEmpty()) {
+                TextView summaryView = label(summaryText, 12, text);
+                summaryView.setTypeface(Typeface.MONOSPACE);
+                summaryView.setTextIsSelectable(true);
+                add(box, summaryView);
+            }
         }
     }
 
