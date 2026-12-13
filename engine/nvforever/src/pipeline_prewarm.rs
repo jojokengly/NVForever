@@ -38,6 +38,15 @@
 use bevy::camera::visibility::NoFrustumCulling;
 use bevy::prelude::*;
 use nvf_play::loading::Loading;
+use std::collections::VecDeque;
+
+/// Maximum newly unculled meshes queued per frame under an Android loading screen so a
+/// multi-cell load never submits thousands of unculled draws in one Vulkan frame [design,
+/// #7981].
+const ANDROID_PREWARM_SLICE: usize = 256;
+/// Frames each sliced Android batch keeps `NoFrustumCulling` before returning to normal
+/// frustum culling while keeping [`Prewarmed`] until the screen settles [design, #7981].
+const ANDROID_PREWARM_HOLD_FRAMES: u8 = 2;
 
 /// A mesh drawn unculled under the loading screen by this module.
 #[derive(Component)]
@@ -68,6 +77,8 @@ struct PrewarmState {
     marked: usize,
     /// The screen now up settled once and its marks came off: none again until it is down.
     released: bool,
+    /// Sliced Android entities currently holding `NoFrustumCulling` with their frame age.
+    active: VecDeque<(Entity, u8)>,
 }
 
 /// The screen as prewarming sees it: whether one that warms is up (a start's or a
@@ -86,11 +97,28 @@ fn screen_up(loading: Option<Res<Loading>>, staged: Option<Res<nvf_play::seamles
 /// draw everything unculled once more [observed 2026-11-20: without this, the marks came
 /// off and went back on one frame apart at the `GSDocMitchellHouse` start of smoke's
 /// pipeline-cache scenarios, two "pipeline prewarm" lines 12 ms apart].
+type UnmarkedMeshFilter = (With<Mesh3d>, Without<NoFrustumCulling>, Without<Prewarmed>);
+
 fn prewarm(
     In((screen, settling)): In<(bool, bool)>,
+    commands: Commands,
+    state: ResMut<PrewarmState>,
+    unmarked: Query<Entity, UnmarkedMeshFilter>,
+    marked: Query<Entity, With<Prewarmed>>,
+    gate: Option<Res<crate::pipeline_gate::PipelineGate>>,
+) {
+    let slice = cfg!(target_os = "android").then_some(ANDROID_PREWARM_SLICE);
+    apply_prewarm(screen, settling, slice, commands, state, unmarked, marked, gate);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_prewarm(
+    screen: bool,
+    settling: bool,
+    android_slice: Option<usize>,
     mut commands: Commands,
     mut state: ResMut<PrewarmState>,
-    unmarked: Query<Entity, (With<Mesh3d>, Without<NoFrustumCulling>)>,
+    unmarked: Query<Entity, UnmarkedMeshFilter>,
     marked: Query<Entity, With<Prewarmed>>,
     gate: Option<Res<crate::pipeline_gate::PipelineGate>>,
 ) {
@@ -101,15 +129,33 @@ fn prewarm(
         state.released = true;
     }
     if screen && !state.released {
-        for e in &unmarked {
-            // A solid core (solid_cores.rs) may go before this is applied.
-            commands.entity(e).try_insert((NoFrustumCulling, Prewarmed));
-            state.marked += 1;
+        if let Some(limit) = android_slice {
+            for (_, age) in &mut state.active {
+                *age = age.saturating_add(1);
+            }
+            while state.active.front().is_some_and(|&(_, age)| age >= ANDROID_PREWARM_HOLD_FRAMES) {
+                if let Some((e, _)) = state.active.pop_front() {
+                    commands.entity(e).try_remove::<NoFrustumCulling>();
+                }
+            }
+            for e in unmarked.iter().take(limit) {
+                // A solid core (solid_cores.rs) may go before this is applied.
+                commands.entity(e).try_insert((NoFrustumCulling, Prewarmed));
+                state.active.push_back((e, 0));
+                state.marked += 1;
+            }
+        } else {
+            for e in &unmarked {
+                // A solid core (solid_cores.rs) may go before this is applied.
+                commands.entity(e).try_insert((NoFrustumCulling, Prewarmed));
+                state.marked += 1;
+            }
         }
-    } else if state.marked > 0 {
+    } else if state.marked > 0 || !state.active.is_empty() {
         for e in &marked {
             commands.entity(e).try_remove::<(NoFrustumCulling, Prewarmed)>();
         }
+        state.active.clear();
         info!(
             "pipeline prewarm: {} meshes drawn unculled under the screen; {} pipelines asked by then",
             state.marked,
@@ -208,5 +254,63 @@ mod tests {
         assert_eq!(look(&mut app), (true, false), "black after the swap: warming");
         app.world_mut().resource_mut::<Staged>().crossing.as_mut().expect("crossing").drawn = Some(1.4);
         assert_eq!(look(&mut app), (true, true), "its place drawn: settling");
+    }
+
+    #[test]
+    fn android_prewarm_slices_and_retires_unculled_window_across_frames() {
+        let mut app = App::new();
+        app.init_resource::<PrewarmState>()
+            .insert_resource(Screen(true, false))
+            .add_systems(
+                Update,
+                (|s: Res<Screen>| (s.0, s.1)).pipe(
+                    |In((screen, settling)): In<(bool, bool)>,
+                     commands: Commands,
+                     state: ResMut<PrewarmState>,
+                     unmarked: Query<Entity, UnmarkedMeshFilter>,
+                     marked: Query<Entity, With<Prewarmed>>,
+                     gate: Option<Res<crate::pipeline_gate::PipelineGate>>| {
+                        apply_prewarm(screen, settling, Some(2), commands, state, unmarked, marked, gate);
+                    },
+                ),
+            );
+        let meshes: Vec<Entity> = (0..5).map(|_| app.world_mut().spawn(Mesh3d::default()).id()).collect();
+
+        let count_unculled = |w: &World| meshes.iter().filter(|&&e| w.entity(e).contains::<NoFrustumCulling>()).count();
+        let count_prewarmed = |w: &World| meshes.iter().filter(|&&e| w.entity(e).contains::<Prewarmed>()).count();
+
+        app.update();
+        assert_eq!(count_unculled(app.world()), 2);
+        assert_eq!(count_prewarmed(app.world()), 2);
+
+        app.update();
+        assert_eq!(count_unculled(app.world()), 4);
+        assert_eq!(count_prewarmed(app.world()), 4);
+
+        // Frame 3 retires the first 2 from NoFrustumCulling (keeping Prewarmed) and adds the 5th.
+        app.update();
+        assert_eq!(count_unculled(app.world()), 3);
+        assert_eq!(count_prewarmed(app.world()), 5);
+
+        app.update();
+        assert_eq!(count_unculled(app.world()), 1);
+        assert_eq!(count_prewarmed(app.world()), 5);
+
+        app.update();
+        assert_eq!(count_unculled(app.world()), 0);
+        assert_eq!(count_prewarmed(app.world()), 5);
+
+        // Settling clears Prewarmed so the next screen warms again.
+        app.insert_resource(Screen(true, true));
+        app.update();
+        assert_eq!(count_unculled(app.world()), 0);
+        assert_eq!(count_prewarmed(app.world()), 0);
+
+        app.insert_resource(Screen(false, false));
+        app.update();
+        app.insert_resource(Screen(true, false));
+        app.update();
+        assert_eq!(count_unculled(app.world()), 2);
+        assert_eq!(count_prewarmed(app.world()), 2);
     }
 }
