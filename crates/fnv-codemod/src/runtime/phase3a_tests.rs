@@ -491,6 +491,7 @@ end
     // 2. Finding #5: same-turn replicated state quota (256) enforced synchronously via ScopeState.
     let mut scope = crate::runtime::ownership::ScopeState::default();
     let owner = crate::modifiers::OwnerScope {
+        worker: 0,
         session: crate::modifiers::SessionEpoch(1),
         mod_id: std::sync::Arc::from("quota-mod"),
         tier: crate::modifiers::TierKind::Gameplay,

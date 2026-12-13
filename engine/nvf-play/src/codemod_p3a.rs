@@ -1582,6 +1582,7 @@ mod tests {
 
         // Host pre-populates replicated state before client joins (tests full join snapshot!).
         let owner = OwnerScope {
+            worker: 0,
             session: SessionEpoch(1),
             mod_id: Arc::from("coop-demo"),
             tier: TierKind::Gameplay,
@@ -1947,6 +1948,7 @@ mod tests {
         // entities sync 100% intact on client join / on_rel_reset without hitting the 64 KiB/s
         // channel rate limiter!
         let owner = OwnerScope {
+            worker: 0,
             session: SessionEpoch(1),
             mod_id: Arc::from("coop-demo"),
             tier: TierKind::Gameplay,
