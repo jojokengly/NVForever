@@ -413,16 +413,16 @@ fn tick(world: &mut World) {
 
 fn finish_pass(world: &mut World, cfg: &SuitePassConfig, state: &SuiteState, error: Option<String>, exit: AppExit) {
     let stats = compute_frame_stats(&state.frame_times_ms);
+    let window_size = {
+        let mut q = world.query_filtered::<&Window, With<PrimaryWindow>>();
+        q.iter(world).next().map(Window::physical_size)
+    };
     let adapter = world.get_resource::<RenderAdapterInfo>();
     let budget = world.get_resource::<MemoryBudget>();
     let graphics = world.get_resource::<Graphics>();
     let fsr_supported = world.get_resource::<FsrSupport>().is_some_and(|s| s.0);
     let upscaler_status = world.get_resource::<UpscalerStatus>();
     let drawn = world.get_resource::<UpscaleDrawn>().and_then(UpscaleDrawn::get);
-    let window_size = {
-        let mut q = world.query_filtered::<&Window, With<PrimaryWindow>>();
-        q.iter(world).next().map(Window::physical_size)
-    };
 
     let requested = graphics.map(|g| g.upscaler).unwrap_or_default();
     let effective = upscaler::effective_temporal(requested, fsr_supported, upscaler_status);
