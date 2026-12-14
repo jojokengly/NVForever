@@ -104,29 +104,29 @@ final class AndroidTestSuite {
     private static final String TOUCH_HUD_CELL = "GSDocMitchellHouse";
 
     static final PassSpec[] PASSES = new PassSpec[]{
-        // Scene 1: #7981 Goodsprings exterior — ONLY 1 run (NOT 9!), single load + settle + LateMeshes/upload slice telemetry
-        new PassSpec(
-            "01_7981_goodsprings_tdr_slice",
-            "#7981 Goodsprings Exterior (Single Load + TDR Slice)",
-            "#7981",
-            GOODSPRINGS_CELL, GOODSPRINGS_POS, GOODSPRINGS_HEADING, GOODSPRINGS_PITCH, "12",
-            "sgsr2", "performance", "gaussian", 60, true, "full", 3.0f, 2.0f, true
-        ),
-        // Scene 2: #7982 Touch Overlay & Perf HUD — fast interior verifying FPS clears Pip-Boy & touch buttons
+        // Scene 1: #7982 Touch Overlay & Perf HUD — fast interior first (warms pipeline cache + TBDR-OFF control)
         new PassSpec(
             "02_7982_touch_overlay_hud",
             "#7982 Touch Overlay & Perf HUD (Pip-Boy vs FPS)",
             "#7982",
             TOUCH_HUD_CELL, "", "", "", "12",
-            "sgsr2", "performance", "gaussian", 60, true, "full", 2.0f, 1.5f, true
+            "sgsr2", "performance", "gaussian", 60, true, "full", 2.0f, 1.5f, false
         ),
-        // Scene 3: #7983 Cottonwood Cove Water — single capture with Probes A/B/C + screenshot
+        // Scene 2: #7983 Cottonwood Cove Water — warm cache + SGSR 2 + TBDR OFF to capture Probes A/B/C cleanly
         new PassSpec(
             "03_7983_cottonwood_cove_water",
             "#7983 Cottonwood Cove Water (Probes A/B/C)",
             "#7983",
             WATER_CELL, WATER_POS, WATER_HEADING, WATER_PITCH, "12",
-            "off", "", "gaussian", 60, true, "minimal", 3.0f, 2.0f, true
+            "sgsr2", "performance", "gaussian", 60, true, "minimal", 3.0f, 2.0f, false
+        ),
+        // Scene 3: #7981 Goodsprings exterior — runs last on warm cache with TBDR OFF + LateMeshes/upload slicing
+        new PassSpec(
+            "01_7981_goodsprings_tdr_slice",
+            "#7981 Goodsprings Exterior (Single Load + TDR Slice)",
+            "#7981",
+            GOODSPRINGS_CELL, GOODSPRINGS_POS, GOODSPRINGS_HEADING, GOODSPRINGS_PITCH, "12",
+            "sgsr2", "performance", "gaussian", 60, true, "full", 3.0f, 2.0f, false
         )
     };
 
@@ -548,7 +548,7 @@ final class AndroidTestSuite {
 
     private static String buildSummaryMarkdown(JSONObject summary, List<JSONObject> results) {
         StringBuilder sb = new StringBuilder();
-        sb.append("# NVForever Android v4 Lean Phone-Safe Playtest Report (#7981 + #7982 + #7983)\n\n");
+        sb.append("# NVForever Android v4.1 Lean Phone-Safe Playtest Report (TBDR OFF Control: #7982 + #7983 + #7981)\n\n");
         sb.append("- **Run ID:** `").append(summary.optString("run_id")).append("`\n");
         sb.append("- **App Version:** `").append(summary.optString("app_version")).append("`\n");
         sb.append("- **Device:** ").append(summary.optString("device_manufacturer")).append(" ")
