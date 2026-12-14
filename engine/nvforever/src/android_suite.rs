@@ -6,22 +6,37 @@
 //! and writes a JSON result before exiting cleanly.
 
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 
+use bevy::camera::visibility::RenderLayers;
+use bevy::core_pipeline::core_3d::DiscardUnusedMainPassAttachments;
+use bevy::core_pipeline::prepass::{DepthPrepass, ViewPrepassTextures};
 use bevy::light::ShadowFilteringMethod;
+use bevy::pbr::{MeshMaterial3d, ScreenSpaceTransmission, Transmissive3d, ViewTransmissionTexture};
 use bevy::prelude::*;
-use bevy::render::renderer::RenderAdapterInfo;
+use bevy::render::camera::ExtractedCamera;
+use bevy::render::gpu_readback::{ReadbackComplete, ReadbackOnce};
+use bevy::render::render_phase::ViewSortedRenderPhases;
+use bevy::render::render_resource::{
+    CachedPipelineState, PipelineCache, PipelineDescriptor,
+};
+use bevy::render::renderer::{RenderAdapter, RenderAdapterInfo, RenderDevice};
 use bevy::render::view::screenshot::{save_to_disk, Screenshot, ScreenshotCaptured};
+use bevy::render::view::ExtractedView;
+use bevy::render::{Render, RenderApp, RenderSystems};
 use bevy::window::PrimaryWindow;
 use serde::{Deserialize, Serialize};
 
+use crate::fly::WorldCamera;
 use crate::fsr::FsrSupport;
 use crate::frame_pace::{DisplaySync, FramePace};
 use crate::graphics::Graphics;
 use crate::lod::LodState;
 use crate::memory_budget::MemoryBudget;
 use crate::perf_overlay::{self, FpsCounter, Low, Rows};
+use crate::reflection::WATER_LAYER;
 use crate::upscaler::{self, DrawnUpscale, UpscaleDrawn, UpscalerStatus};
+use crate::water::{WaterCache, WaterMaterial};
 use crate::world::Streamer;
 
 const WORLD_WAIT_TIMEOUT_SECS: f32 = 90.0;
@@ -101,7 +116,29 @@ pub(crate) struct SuitePassResult {
     pub screenshot_path: Option<String>,
     pub screenshot_saved: bool,
     pub overlay_rows_snapshot: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub water_diag: Option<String>,
 }
+
+#[derive(Clone, Debug, Default)]
+struct WaterRenderDiag {
+    transmissive_items: usize,
+    has_transmission_comp: bool,
+    has_transmission_tex: bool,
+    has_prepass_depth: bool,
+    has_msaa: bool,
+    has_tbdr_discard: bool,
+    water_pipelines_ok: usize,
+    water_pipelines_queued: usize,
+    water_pipelines_creating: usize,
+    water_pipelines_err: usize,
+    first_pipeline_err: Option<String>,
+    downlevel_flags: String,
+    max_storage_per_stage: u32,
+}
+
+#[derive(Resource, Clone, Default)]
+struct WaterDiagShared(Arc<Mutex<WaterRenderDiag>>);
 
 #[derive(Resource, Clone)]
 struct LoadedConfig(SuitePassConfig);
@@ -132,6 +169,10 @@ struct SuiteState {
     overlay_snapshot: Vec<String>,
     screenshot_triggered: bool,
     screenshot_captured: bool,
+    water_readback_triggered: bool,
+    water_diag_logged: bool,
+    water_readback_summary: Option<String>,
+    water_diag_summary: Option<String>,
 }
 
 impl Default for SuiteState {
@@ -152,6 +193,10 @@ impl Default for SuiteState {
             overlay_snapshot: Vec::new(),
             screenshot_triggered: false,
             screenshot_captured: false,
+            water_readback_triggered: false,
+            water_diag_logged: false,
+            water_readback_summary: None,
+            water_diag_summary: None,
         }
     }
 }
@@ -189,13 +234,26 @@ impl Plugin for AndroidSuitePlugin {
     fn build(&self, app: &mut App) {
         match read_config(&self.0) {
             Ok(cfg) => {
+                let water_pass = is_water_pass(&cfg);
+                let shared = WaterDiagShared::default();
                 app.insert_resource(LoadedConfig(cfg))
+                    .insert_resource(shared.clone())
                     .init_resource::<SuiteState>()
                     .add_systems(
                         PostStartup,
                         apply_pass_settings.after(nvf_play::settings::apply_stored),
                     )
                     .add_systems(Update, (enforce_pass_settings, tick).chain());
+                if water_pass {
+                    if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
+                        render_app
+                            .insert_resource(shared)
+                            .add_systems(
+                                Render,
+                                capture_water_render_diag.in_set(RenderSystems::Cleanup),
+                            );
+                    }
+                }
             }
             Err(err) => {
                 error!("android-suite: {err}");
@@ -205,6 +263,232 @@ impl Plugin for AndroidSuitePlugin {
             }
         }
     }
+}
+
+fn is_water_pass(cfg: &SuitePassConfig) -> bool {
+    cfg.id.contains("water") || cfg.pr == "#7983"
+}
+
+#[allow(clippy::type_complexity)]
+fn capture_water_render_diag(
+    shared: Res<WaterDiagShared>,
+    views: Query<(
+        &ExtractedView,
+        &ExtractedCamera,
+        Has<ScreenSpaceTransmission>,
+        Option<&ViewTransmissionTexture>,
+        Option<&ViewPrepassTextures>,
+        Has<Msaa>,
+        Has<DiscardUnusedMainPassAttachments>,
+    )>,
+    phases: Option<Res<ViewSortedRenderPhases<Transmissive3d>>>,
+    pipeline_cache: Option<Res<PipelineCache>>,
+    adapter: Option<Res<RenderAdapter>>,
+    device: Option<Res<RenderDevice>>,
+) {
+    let mut diag = WaterRenderDiag {
+        downlevel_flags: adapter.as_ref().map_or_else(
+            || "none".into(),
+            |a| format!("{:?}", a.get_downlevel_capabilities().flags),
+        ),
+        max_storage_per_stage: device
+            .as_ref()
+            .map_or(0, |d| d.limits().max_storage_buffers_per_shader_stage),
+        ..Default::default()
+    };
+
+    if let Some((
+        view,
+        _cam,
+        has_tx_comp,
+        tx_tex,
+        prepass_tex,
+        has_msaa,
+        has_tbdr,
+    )) = views.iter().find(|(_, cam, ..)| cam.order == 0)
+    {
+        diag.has_transmission_comp = has_tx_comp;
+        diag.has_transmission_tex = tx_tex.is_some();
+        diag.has_prepass_depth = prepass_tex.is_some_and(|t| t.depth.is_some());
+        diag.has_msaa = has_msaa;
+        diag.has_tbdr_discard = has_tbdr;
+        if let Some(phases) = phases.as_ref() {
+            diag.transmissive_items = phases
+                .get(&view.retained_view_entity)
+                .map_or(0, |p| p.items.len());
+        }
+    }
+
+    if let Some(cache) = pipeline_cache.as_ref() {
+        for p in cache.pipelines() {
+            let is_water = match &p.descriptor {
+                PipelineDescriptor::RenderPipelineDescriptor(r) => r
+                    .fragment
+                    .as_ref()
+                    .and_then(|f| f.shader.path())
+                    .is_some_and(|path| path.path().to_string_lossy().contains("water")),
+                _ => false,
+            };
+            if !is_water {
+                continue;
+            }
+            match &p.state {
+                CachedPipelineState::Ok(_) => diag.water_pipelines_ok += 1,
+                CachedPipelineState::Queued => diag.water_pipelines_queued += 1,
+                CachedPipelineState::Creating(_) => diag.water_pipelines_creating += 1,
+                CachedPipelineState::Err(err) => {
+                    diag.water_pipelines_err += 1;
+                    if diag.first_pipeline_err.is_none() {
+                        diag.first_pipeline_err = Some(format!("{err}"));
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(mut guard) = shared.0.lock() {
+        *guard = diag;
+    }
+}
+
+fn trigger_water_readback(world: &mut World) {
+    let Some(counter) = world
+        .get_resource::<WaterCache>()
+        .and_then(|c| c.seen_counter().cloned())
+    else {
+        info!("android-suite-water: seen_counter=None (no WaterMaterial built yet)");
+        return;
+    };
+    world
+        .commands()
+        .spawn((Name::new("Suite water pixel readback"), ReadbackOnce::buffer(counter)))
+        .observe(|ev: On<ReadbackComplete>, mut st: ResMut<SuiteState>| {
+            let bytes = ev.data.as_slice();
+            let msg = if bytes.len() >= 16 {
+                let count = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                let gen = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+                let frame = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+                let time = f32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+                format!("count={count} gen={gen} frame={frame} time={time:.2}")
+            } else {
+                format!("short_len={}", bytes.len())
+            };
+            info!("android-suite-water: seen_readback {msg}");
+            st.water_readback_summary = Some(msg);
+        });
+}
+
+struct WaterMainDiag {
+    cache_mats: usize,
+    has_seen_buf: bool,
+    water_entities: usize,
+    visible_water_entities: usize,
+    cam_summary: String,
+}
+
+fn format_water_diag(
+    id: &str,
+    main: &WaterMainDiag,
+    render: &WaterRenderDiag,
+    readback: Option<&str>,
+) -> String {
+    format!(
+        "{id}: cache_mats={} has_seen={} entities={}/{} cam=[{}] render=[tx_items={} tx_comp={} tx_tex={} prepass_depth={} msaa={} tbdr={} pipelines={}/{}/{}/{} downlevel={} max_sb={} err={:?}] readback=[{}]",
+        main.cache_mats,
+        main.has_seen_buf,
+        main.visible_water_entities,
+        main.water_entities,
+        main.cam_summary,
+        render.transmissive_items,
+        render.has_transmission_comp,
+        render.has_transmission_tex,
+        render.has_prepass_depth,
+        render.has_msaa,
+        render.has_tbdr_discard,
+        render.water_pipelines_ok,
+        render.water_pipelines_queued,
+        render.water_pipelines_creating,
+        render.water_pipelines_err,
+        render.downlevel_flags,
+        render.max_storage_per_stage,
+        render.first_pipeline_err,
+        readback.unwrap_or("pending"),
+    )
+}
+
+fn collect_water_diag(world: &mut World, cfg: &SuitePassConfig, state: &SuiteState) -> String {
+    let (cache_mats, has_seen_buf) = world
+        .get_resource::<WaterCache>()
+        .map_or((0, false), |c| (c.len(), c.seen_counter().is_some()));
+
+    let (water_entities, visible_water_entities) = {
+        let mut q = world.query::<(&MeshMaterial3d<WaterMaterial>, Option<&ViewVisibility>)>();
+        let mut total = 0usize;
+        let mut vis = 0usize;
+        for (_, vv) in q.iter(world) {
+            total += 1;
+            if vv.is_some_and(|v| v.get()) {
+                vis += 1;
+            }
+        }
+        (total, vis)
+    };
+
+    let gfx = world.get_resource::<Graphics>();
+    let water_fx = gfx.is_some_and(|g| g.water_effects);
+    let water_refl = gfx.is_some_and(|g| g.water_reflections);
+
+    let cam_summary = {
+        let mut q = world.query_filtered::<(
+            &Camera,
+            &GlobalTransform,
+            Option<&ScreenSpaceTransmission>,
+            Has<DepthPrepass>,
+            Option<&Msaa>,
+            Option<&RenderLayers>,
+            Has<DiscardUnusedMainPassAttachments>,
+        ), WorldCamera>();
+        if let Some((cam, gt, tx, prepass, msaa, layers, tbdr)) = q.iter(world).next() {
+            let p = gt.translation();
+            let has_water_layer = layers.is_some_and(|l| l.intersects(&RenderLayers::layer(WATER_LAYER)));
+            format!(
+                "pos=({:.1},{:.1},{:.1}) active={} water_layer={} tx_steps={:?} prepass={} msaa={:?} tbdr={} fx={} refl={}",
+                p.x,
+                p.y,
+                p.z,
+                cam.is_active,
+                has_water_layer,
+                tx.map(|t| t.steps),
+                prepass,
+                msaa,
+                tbdr,
+                water_fx,
+                water_refl,
+            )
+        } else {
+            format!("none fx={water_fx} refl={water_refl}")
+        }
+    };
+
+    let render = world
+        .get_resource::<WaterDiagShared>()
+        .and_then(|s| s.0.lock().ok().map(|g| g.clone()))
+        .unwrap_or_default();
+
+    let main_diag = WaterMainDiag {
+        cache_mats,
+        has_seen_buf,
+        water_entities,
+        visible_water_entities,
+        cam_summary,
+    };
+
+    format_water_diag(
+        &cfg.id,
+        &main_diag,
+        &render,
+        state.water_readback_summary.as_deref(),
+    )
 }
 
 fn overlay_rows_for(mode: &str) -> Rows {
@@ -395,6 +679,16 @@ fn tick(world: &mut World) {
                     state.screenshot_captured = true;
                 }
             }
+            if !state.water_readback_triggered && is_water_pass(&cfg) && state.phase_elapsed >= 0.4 {
+                state.water_readback_triggered = true;
+                trigger_water_readback(world);
+            }
+            if !state.water_diag_logged && is_water_pass(&cfg) && state.phase_elapsed >= 1.25_f32.min(cfg.measure_secs * 0.8) {
+                state.water_diag_logged = true;
+                let summary = collect_water_diag(world, &cfg, &state);
+                info!("android-suite-water: {summary}");
+                state.water_diag_summary = Some(summary);
+            }
             if state.phase_elapsed >= cfg.measure_secs.max(0.5) {
                 let rows = overlay_rows_for(&cfg.overlay_mode);
                 sample_telemetry(world, &mut state, &rows);
@@ -426,6 +720,16 @@ fn tick(world: &mut World) {
 
 fn finish_pass(world: &mut World, cfg: &SuitePassConfig, state: &SuiteState, error: Option<String>, exit: AppExit) {
     let stats = compute_frame_stats(&state.frame_times_ms);
+    let water_diag = if is_water_pass(cfg) {
+        Some(
+            state
+                .water_diag_summary
+                .clone()
+                .unwrap_or_else(|| collect_water_diag(world, cfg, state)),
+        )
+    } else {
+        None
+    };
     let window_size = {
         let mut q = world.query_filtered::<&Window, With<PrimaryWindow>>();
         q.iter(world).next().map(Window::physical_size)
@@ -509,6 +813,7 @@ fn finish_pass(world: &mut World, cfg: &SuitePassConfig, state: &SuiteState, err
         screenshot_path: cfg.screenshot.as_ref().map(|p| p.display().to_string()),
         screenshot_saved,
         overlay_rows_snapshot: state.overlay_snapshot.clone(),
+        water_diag,
     };
 
     if let Some(parent) = cfg.result_json.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -636,5 +941,41 @@ mod tests {
         assert_eq!(parsed.id, "01_5137");
         assert_eq!(parsed.frame_cap, 60);
         assert!(parsed.vsync);
+    }
+
+    #[test]
+    fn water_diag_formats_expected_fields() {
+        let diag = WaterRenderDiag {
+            transmissive_items: 4,
+            has_transmission_comp: true,
+            has_transmission_tex: true,
+            has_prepass_depth: true,
+            has_msaa: false,
+            has_tbdr_discard: false,
+            water_pipelines_ok: 2,
+            water_pipelines_queued: 0,
+            water_pipelines_creating: 0,
+            water_pipelines_err: 0,
+            first_pipeline_err: None,
+            downlevel_flags: "FRAGMENT_WRITABLE_STORAGE".into(),
+            max_storage_per_stage: 8,
+        };
+        let main = WaterMainDiag {
+            cache_mats: 3,
+            has_seen_buf: true,
+            water_entities: 12,
+            visible_water_entities: 4,
+            cam_summary: "pos=(65664.0,-90752.0,-2178.0)".into(),
+        };
+        let line = format_water_diag(
+            "02_5101_water_native_tbdr_off",
+            &main,
+            &diag,
+            Some("count=42 gen=1 frame=12 time=4.50"),
+        );
+        assert!(line.contains("tx_items=4"));
+        assert!(line.contains("pipelines=2/0/0/0"));
+        assert!(line.contains("downlevel=FRAGMENT_WRITABLE_STORAGE"));
+        assert!(line.contains("count=42"));
     }
 }

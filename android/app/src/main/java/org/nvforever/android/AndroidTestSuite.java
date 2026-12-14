@@ -30,7 +30,7 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 /**
- * Orchestrates the all-in-one Android PR playtest suite v2 (#5137 + #5101 + #5026),
+ * Orchestrates the all-in-one Android PR playtest suite v3 (#7981 + #7982 + #7983 + #5101 + #5026),
  * packages screenshots, logs, crash reports, JSON and Markdown reports into a ZIP,
  * and supports Android Share Sheet export plus optional user-entered HTTP PUT upload.
  */
@@ -51,9 +51,9 @@ final class AndroidTestSuite {
     private static final String GOODSPRINGS_PITCH = "-5";
 
     private static final String WATER_CELL = "17,-23";
-    private static final String WATER_POS = "66800,-90750,-2100";
-    private static final String WATER_HEADING = "120";
-    private static final String WATER_PITCH = "-18";
+    private static final String WATER_POS = "65664,-90752,-2178";
+    private static final String WATER_HEADING = "107";
+    private static final String WATER_PITCH = "-22";
 
     static final class PassSpec {
         final String id;
@@ -572,7 +572,7 @@ final class AndroidTestSuite {
 
     private static String buildSummaryMarkdown(JSONObject summary, List<JSONObject> results) {
         StringBuilder sb = new StringBuilder();
-        sb.append("# NVForever Android All-3 PR Playtest Report (v2)\n\n");
+        sb.append("# NVForever Android All-3 PR Playtest Report (v3)\n\n");
         sb.append("- **Run ID:** `").append(summary.optString("run_id")).append("`\n");
         sb.append("- **App Version:** `").append(summary.optString("app_version")).append("`\n");
         sb.append("- **Device:** ").append(summary.optString("device_manufacturer")).append(" ")

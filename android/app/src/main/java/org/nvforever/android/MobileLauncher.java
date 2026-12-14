@@ -447,7 +447,7 @@ final class MobileLauncher {
     }
 
     private void addSuiteCard() {
-        LinearLayout box = card("PR Test Suite v2 (#5137 + #5101 + #5026)");
+        LinearLayout box = card("PR Test Suite v3 (#7981 + #7982 + #7983 + #5101 + #5026)");
         boolean hasGame = !state.isNull("folder");
         boolean suiteRunning = AndroidTestSuite.isRunning(activity);
         add(box, label(AndroidTestSuite.currentStatusLabel(activity), 15, suiteRunning ? gold : text));
@@ -461,7 +461,7 @@ final class MobileLauncher {
             add(box, tap("Stop Suite", false, true, activity::stopSuite));
         } else {
             add(box, tap(
-                "Run PR Test Suite v2 (#5137 + #5101 + #5026)",
+                "Run PR Test Suite v3 (#7981 + #7982 + #7983 + #5101 + #5026)",
                 true,
                 editable() && hasGame,
                 () -> {
