@@ -45,12 +45,12 @@ use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 /// Maximum newly unculled meshes queued per frame under an Android loading screen so a
-/// multi-cell load never submits thousands of unculled draws in one Vulkan frame [design,
+/// multi-cell load never submits hundreds of unculled draws in one Vulkan frame [design,
 /// #7981].
-const ANDROID_PREWARM_SLICE: usize = 256;
+pub(crate) const ANDROID_PREWARM_SLICE: usize = 64;
 /// Maximum active unculled sliced meshes retained simultaneously if asset uploads lag behind
 /// prewarm slices [design, #7981].
-const ANDROID_PREWARM_MAX_IN_FLIGHT: usize = ANDROID_PREWARM_SLICE * 2;
+pub(crate) const ANDROID_PREWARM_MAX_IN_FLIGHT: usize = ANDROID_PREWARM_SLICE * 2;
 /// Frames each uploaded Android batch keeps `NoFrustumCulling` before returning to normal
 /// frustum culling while keeping [`Prewarmed`] until the screen settles [design, #7981].
 const ANDROID_PREWARM_HOLD_FRAMES: u8 = 2;

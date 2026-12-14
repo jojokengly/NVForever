@@ -683,7 +683,9 @@ fn stream_cells(
     // references are in, then faded in. Behind a loading screen with pool wait active,
     // slice exterior spawns to `COVERED_LOAD_SLICE` so no single frame freezes the screen
     // [design].
-    let sliced = budgeted || (behind_screen && (pool_start || pool_travel));
+    let sliced = budgeted
+        || (behind_screen && (pool_start || pool_travel))
+        || (cfg!(target_os = "android") && !streamer.settled);
     let deadline = if budgeted {
         deadline
     } else if sliced {
@@ -1724,8 +1726,13 @@ const TAKE_IN_BUDGET: std::time::Duration = std::time::Duration::from_millis(2);
 const UPLOAD_BYTES_PER_FRAME: usize = 24 << 20;
 
 /// GPU asset upload cap behind a loading screen on Android so initial exterior bursts do
-/// not trip mobile Vulkan's ~2 s TDR watchdog [design, #7981].
-const ANDROID_COVERED_UPLOAD_BYTES_PER_FRAME: usize = 32 << 20;
+/// not trip mobile Vulkan's ~2 s Adreno KGSL watchdog [design, #7981].
+pub(crate) const ANDROID_COVERED_UPLOAD_BYTES_PER_FRAME: usize = 8 << 20;
+
+/// Maximum `LateMeshes` re-specialization marks emitted per frame on Android so initial
+/// exterior cell spawns never trigger a 20k+ single-frame pipeline/extraction burst
+/// [design, #7981].
+pub(crate) const ANDROID_LATE_MESH_MARKS_PER_FRAME: usize = 128;
 
 /// Select the per-frame GPU asset upload cap: bounded during normal play, unbounded behind
 /// a loading screen on desktop, and capped at [`ANDROID_COVERED_UPLOAD_BYTES_PER_FRAME`]
@@ -1738,6 +1745,12 @@ pub(crate) fn upload_bytes_limit(free: bool, is_android: bool, active_limit: usi
     } else {
         None
     }
+}
+
+/// Per-frame cap on `LateMeshes` re-specialization marks: unbounded on desktop, capped on
+/// Android so large exterior cell bursts drain smoothly across frames [#7981].
+pub(crate) fn late_mesh_mark_budget(is_android: bool) -> Option<usize> {
+    is_android.then_some(ANDROID_LATE_MESH_MARKS_PER_FRAME)
 }
 
 /// The upload limit while playing: [`UPLOAD_BYTES_PER_FRAME`], or the test aid
@@ -1776,9 +1789,9 @@ pub fn take_cell_work(
         Some(INTERIOR_LOAD_SLICE / 4)
     } else if !free {
         Some(pace.time(TAKE_IN_BUDGET))
-    } else if stream_pool_wait() && unseen {
-        // Behind a loading screen: bound per-frame asset insertions so draining a large
-        // read-pool burst never freezes a frame [design].
+    } else if (stream_pool_wait() && unseen) || cfg!(target_os = "android") {
+        // Behind a loading screen (or on Android during initial settle): bound per-frame
+        // asset insertions so draining a large read-pool burst never freezes a frame [design].
         Some(COVERED_LOAD_SLICE / 4)
     } else {
         None
@@ -1799,13 +1812,48 @@ pub fn take_cell_work(
 /// assets, and each mark costs the entity one more pipeline lookup].
 const LATE_MESH_FRAMES: [u32; 7] = [2, 4, 8, 16, 32, 64, 128];
 
+#[derive(Clone, Copy, Debug)]
+struct LateMeshEntry {
+    entity: Entity,
+    added_frame: u32,
+    next_step: u8,
+}
+
 /// Entities given a mesh while the upload limit was on, with the frame they got it.
 #[derive(Resource, Default)]
 pub struct LateMeshes {
     frame: u32,
-    waiting: Vec<(Entity, u32)>,
+    waiting: Vec<LateMeshEntry>,
     /// Marks made, for the exit summary.
     marked: u64,
+    /// Peak waiting queue length observed.
+    peak_waiting: usize,
+    /// Peak marks emitted in any single frame.
+    peak_marked_in_frame: u64,
+    /// Frames where per-frame Android mark budgeting deferred remaining due entries.
+    deferred_frames: u64,
+}
+
+impl LateMeshes {
+    pub fn waiting_len(&self) -> usize {
+        self.waiting.len()
+    }
+
+    pub fn peak_waiting(&self) -> usize {
+        self.peak_waiting
+    }
+
+    pub fn peak_marked_in_frame(&self) -> u64 {
+        self.peak_marked_in_frame
+    }
+
+    pub fn total_marked(&self) -> u64 {
+        self.marked
+    }
+
+    pub fn deferred_frames(&self) -> u64 {
+        self.deferred_frames
+    }
 }
 
 /// Mark the meshes of new entities changed again over the next frames while the upload
@@ -1818,29 +1866,68 @@ pub struct LateMeshes {
 /// showed only its glows (owner report 2026-10-26). A mark makes Bevy try again.
 #[allow(clippy::type_complexity)]
 pub fn respecialize_late_meshes(
+    late: ResMut<LateMeshes>,
+    bytes: Option<Res<bevy::render::render_asset::RenderAssetBytesPerFrame>>,
+    meshes: ParamSet<(Query<Entity, Added<Mesh3d>>, Query<&mut Mesh3d>)>,
+) {
+    respecialize_late_meshes_with_budget(
+        late,
+        bytes,
+        meshes,
+        late_mesh_mark_budget(cfg!(target_os = "android")),
+    );
+}
+
+#[allow(clippy::type_complexity)]
+fn respecialize_late_meshes_with_budget(
     mut late: ResMut<LateMeshes>,
     bytes: Option<Res<bevy::render::render_asset::RenderAssetBytesPerFrame>>,
     mut meshes: ParamSet<(Query<Entity, Added<Mesh3d>>, Query<&mut Mesh3d>)>,
+    mark_budget: Option<usize>,
 ) {
     let late = &mut *late;
     late.frame = late.frame.wrapping_add(1);
     if bytes.is_some_and(|b| b.max_bytes.is_some()) {
         let frame = late.frame;
-        late.waiting.extend(meshes.p0().iter().map(|e| (e, frame)));
+        late.waiting.extend(
+            meshes
+                .p0()
+                .iter()
+                .map(|entity| LateMeshEntry { entity, added_frame: frame, next_step: 0 }),
+        );
     }
+    late.peak_waiting = late.peak_waiting.max(late.waiting.len());
     let mut meshes = meshes.p1();
     let now = late.frame;
-    let mut marked = 0;
-    late.waiting.retain(|&(e, at)| {
-        let age = now.wrapping_sub(at);
-        if LATE_MESH_FRAMES.contains(&age) {
-            let Ok(mut m) = meshes.get_mut(e) else { return false };
+    let mut marked: usize = 0;
+    let mut deferred_any = false;
+    late.waiting.retain_mut(|entry| {
+        let step = entry.next_step as usize;
+        let Some(&target_age) = LATE_MESH_FRAMES.get(step) else {
+            return false;
+        };
+        let age = now.wrapping_sub(entry.added_frame);
+        if age >= target_age {
+            if mark_budget.is_some_and(|cap| marked >= cap) {
+                deferred_any = true;
+                return true;
+            }
+            let Ok(mut m) = meshes.get_mut(entry.entity) else {
+                return false;
+            };
             m.set_changed();
             marked += 1;
+            entry.next_step += 1;
+            return (entry.next_step as usize) < LATE_MESH_FRAMES.len();
         }
-        age < LATE_MESH_FRAMES[LATE_MESH_FRAMES.len() - 1]
+        true
     });
-    late.marked += marked;
+    let marked_u64 = marked as u64;
+    late.marked += marked_u64;
+    late.peak_marked_in_frame = late.peak_marked_in_frame.max(marked_u64);
+    if deferred_any {
+        late.deferred_frames += 1;
+    }
 }
 
 /// Log what streaming did at the exit (stress runs read it).
@@ -1850,8 +1937,8 @@ pub fn report(mut exit: MessageReader<AppExit>, streamer: Res<Streamer>, models:
     }
     let s = &streamer.stats;
     info!(
-        "streaming summary: {} cells loaded ({:.0} ms on the main thread), spread over {} frames; {} waited for their read-ahead, {} drawn before it was done; {} models cached, {} in flight; {} late-mesh marks",
-        s.cells_loaded, s.load_ms, s.spawn_frames, s.cells_waited, s.cells_forced, models.held(), models.in_flight(), late.marked
+        "streaming summary: {} cells loaded ({:.0} ms on the main thread), spread over {} frames; {} waited for their read-ahead, {} drawn before it was done; {} models cached, {} in flight; {} late-mesh marks (peak_waiting={}, peak_per_frame={}, deferred_frames={}, remaining={})",
+        s.cells_loaded, s.load_ms, s.spawn_frames, s.cells_waited, s.cells_forced, models.held(), models.in_flight(), late.total_marked(), late.peak_waiting(), late.peak_marked_in_frame(), late.deferred_frames(), late.waiting_len()
     );
     // How long the streaming reads waited for a read-pool thread since the last such line
     // (the cell listings, read-ahead and model reads: `read_pool::spawn_at`).
@@ -4718,15 +4805,66 @@ mod late_mesh_tests {
         }
 
         let late = app.world().resource::<LateMeshes>();
-        assert!(late.waiting.iter().any(|&(waiting, _)| waiting == entity));
-        assert_eq!(late.marked, 1);
+        assert!(late.waiting.iter().any(|entry| entry.entity == entity));
+        assert_eq!(late.total_marked(), 1);
     }
 
     #[test]
     fn android_loading_screen_bounds_gpu_upload_bytes_while_desktop_stays_unbounded() {
         assert_eq!(upload_bytes_limit(true, false, 24 << 20), None);
         assert_eq!(upload_bytes_limit(true, true, 24 << 20), Some(ANDROID_COVERED_UPLOAD_BYTES_PER_FRAME));
+        assert_eq!(ANDROID_COVERED_UPLOAD_BYTES_PER_FRAME, 8 << 20);
         assert_eq!(upload_bytes_limit(false, false, 16 << 20), Some(16 << 20));
         assert_eq!(upload_bytes_limit(false, true, 16 << 20), Some(16 << 20));
+        assert_eq!(late_mesh_mark_budget(false), None);
+        assert_eq!(late_mesh_mark_budget(true), Some(ANDROID_LATE_MESH_MARKS_PER_FRAME));
+    }
+
+    #[test]
+    fn android_late_meshes_are_throttled_per_frame_and_drain_without_dropping() {
+        let mut app = App::new();
+        app.add_plugins((TaskPoolPlugin::default(), AssetPlugin::default()))
+            .init_asset::<Mesh>()
+            .init_resource::<LateMeshes>()
+            .insert_resource(bevy::render::render_asset::RenderAssetBytesPerFrame {
+                max_bytes: Some(ANDROID_COVERED_UPLOAD_BYTES_PER_FRAME),
+            })
+            .add_systems(
+                PreUpdate,
+                |late: ResMut<LateMeshes>,
+                 bytes: Option<Res<bevy::render::render_asset::RenderAssetBytesPerFrame>>,
+                 meshes: ParamSet<(Query<Entity, Added<Mesh3d>>, Query<&mut Mesh3d>)>| {
+                    respecialize_late_meshes_with_budget(late, bytes, meshes, late_mesh_mark_budget(true));
+                },
+            );
+
+        let cached = app.world_mut().resource_mut::<Assets<Mesh>>().add(Mesh::from(Cuboid::default()));
+        let count = ANDROID_LATE_MESH_MARKS_PER_FRAME * 3 + 17;
+        for _ in 0..count {
+            app.world_mut().spawn(Mesh3d(cached.clone()));
+        }
+
+        // First update registers all spawned meshes; subsequent updates drain all 7 retry stages
+        // without ever exceeding ANDROID_LATE_MESH_MARKS_PER_FRAME in a single frame.
+        for _ in 0..200 {
+            app.update();
+            let late = app.world().resource::<LateMeshes>();
+            assert!(
+                late.peak_marked_in_frame() <= ANDROID_LATE_MESH_MARKS_PER_FRAME as u64,
+                "single-frame late-mesh marks {} exceeded cap {}",
+                late.peak_marked_in_frame(),
+                ANDROID_LATE_MESH_MARKS_PER_FRAME
+            );
+        }
+
+        let late = app.world().resource::<LateMeshes>();
+        assert_eq!(late.peak_waiting(), count);
+        assert_eq!(late.waiting_len(), 0, "all throttled late meshes must drain cleanly");
+        assert!(late.deferred_frames() > 0, "burst exceeding cap must spread across multiple frames");
+        assert_eq!(
+            late.total_marked(),
+            (count * LATE_MESH_FRAMES.len()) as u64,
+            "every entity must complete all retry stages without dropping"
+        );
     }
 }
