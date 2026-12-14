@@ -408,6 +408,16 @@ struct ThermalSettings {
     automatic: bool,
 }
 
+pub(crate) fn disable_thermal(world: &mut World) {
+    if let Some(mut settings) = world.get_resource_mut::<ThermalSettings>() {
+        settings.automatic = false;
+    }
+    if let Some(mut runtime) = world.get_resource_mut::<ThermalRuntime>() {
+        runtime.policy = Policy::default();
+        runtime.sample = None;
+    }
+}
+
 #[derive(Resource)]
 pub(crate) struct ThermalRuntime {
     policy: Policy,

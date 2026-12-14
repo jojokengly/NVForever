@@ -335,6 +335,8 @@ pub struct MemoryBudget {
     pub shed: Vec<Shed>,
     /// The step just taken and the use before it (MB), said with the next check's use.
     shed_before: Option<(Shed, u64)>,
+    /// Exact startup `memory budget: ...` log line for diagnostics/test suites.
+    pub startup_line: Option<String>,
 }
 
 pub struct MemoryBudgetPlugin;
@@ -760,7 +762,8 @@ fn read_budgets(mut commands: Commands, device: Option<Res<RenderDevice>>, adapt
     };
     let bound = texture_bound_for(vram_mb);
     let bound_text = bound.0.map_or("no byte bound on unused textures".to_string(), |b| format!("unused textures at most {} MB", b / MB));
-    info!("memory budget: {ram_text}, {vram_text}; caches keep unused models and textures {:.0} s, at most {} per cache; {bound_text}", base.secs, base.max);
+    let startup_line = format!("memory budget: {ram_text}, {vram_text}; caches keep unused models and textures {:.0} s, at most {} per cache; {bound_text}", base.secs, base.max);
+    info!("{startup_line}");
     if let Ok(v) = &vram {
         if let Some(detail) = &v.detail {
             info!("memory budget: {detail}");
@@ -782,7 +785,7 @@ fn read_budgets(mut commands: Commands, device: Option<Res<RenderDevice>>, adapt
         .filter(|v| cfg!(target_os = "android") && v.used_mb.is_none())
         .map(|v| v.budget_mb);
     let ram_in_use = ram.map(|r| ram_share(r, aid_ram));
-    *budget = MemoryBudget { vram_mb, vram_use_mb, vram_capacity_mb, ram_share: ram_in_use, aid_vram, aid_ram, base, pressed: false, told: false, vram_peak_mb: vram_use_mb.map_or(0, |u| u.0), ..default() };
+    *budget = MemoryBudget { vram_mb, vram_use_mb, vram_capacity_mb, ram_share: ram_in_use, aid_vram, aid_ram, base, pressed: false, told: false, vram_peak_mb: vram_use_mb.map_or(0, |u| u.0), startup_line: Some(startup_line), ..default() };
     commands.insert_resource(base);
     commands.insert_resource(bound);
 }

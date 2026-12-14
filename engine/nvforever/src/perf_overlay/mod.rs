@@ -153,6 +153,20 @@ impl Overlay {
     }
 }
 
+/// Last sampled overlay readings, if the overlay resource is present.
+pub(crate) fn last_readings(world: &World) -> Option<Readings> {
+    world.get_resource::<Overlay>().map(|o| o.readings.clone())
+}
+
+/// Format the current overlay rows as `[label: value]` strings for suite reports.
+pub(crate) fn snapshot_rows(readings: &Readings, rows: &Rows) -> Vec<String> {
+    readings::rows(readings, rows)
+        .into_iter()
+        .filter(|r| !r.graph)
+        .map(|r| format!("{}{}: {}", r.label, if r.warn { draw::MARK } else { "" }, r.value.trim()))
+        .collect()
+}
+
 /// The overlay: shown from the start by `--fps` (the first field); the second, the
 /// command-line switches the settings page weighs against the INI
 /// (`settings::given_switches`), `None` when the run has no settings page.

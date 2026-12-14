@@ -18,7 +18,10 @@ import java.util.Set;
 public final class LauncherActivity extends Activity {
     private MobileLauncher launcher;
     private boolean busy;
+    private boolean suiteAdvancing;
     private File pendingInstallApk;
+    private final android.os.Handler suiteHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+    private Runnable pendingSuiteLaunch;
     private static final int PICK_GAME = 1;
     private static final int REQUEST_UNKNOWN_SOURCES = 2;
 
@@ -41,6 +44,7 @@ public final class LauncherActivity extends Activity {
         getIntent().removeExtra("error");
         launcher.refresh(busy, runningGame(), error);
         launcher.resume();
+        advanceSuiteIfNeeded(error);
     }
     @Override protected void onPause() {
         if (launcher != null) launcher.pause();
@@ -242,6 +246,137 @@ public final class LauncherActivity extends Activity {
         } else try (InputStream in = getAssets().open(asset); FileOutputStream out = new FileOutputStream(target)) {
             byte[] buffer = new byte[65536]; int n;
             while ((n = in.read(buffer)) != -1) out.write(buffer, 0, n);
+        }
+    }
+
+    void startSuite() {
+        if (busy || runningGame() || suiteAdvancing) return;
+        if (pendingSuiteLaunch != null) {
+            suiteHandler.removeCallbacks(pendingSuiteLaunch);
+            pendingSuiteLaunch = null;
+        }
+        getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        working(true, "Preparing schemas & PR test suite…");
+        new Thread(() -> {
+            try {
+                copyAsset("schemas", new File(getFilesDir(), "runtime/schemas"));
+                copyAsset("lang", new File(getFilesDir(), "home/lang"));
+                String args = AndroidTestSuite.beginNewRun(this);
+                runOnUiThread(() -> {
+                    if (isDestroyed() || isFinishing()) return;
+                    busy = false;
+                    launcher.refresh(false, false, AndroidTestSuite.currentStatusLabel(this));
+                    launchSuiteGame(args);
+                });
+            } catch (Exception e) {
+                AndroidTestSuite.cancelRun(this);
+                runOnUiThread(() -> {
+                    getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                    working(false, "Suite startup failed: " + e.getMessage());
+                });
+            }
+        }, "nvf-suite-start").start();
+    }
+
+    void stopSuite() {
+        AndroidTestSuite.cancelRun(this);
+        if (pendingSuiteLaunch != null) {
+            suiteHandler.removeCallbacks(pendingSuiteLaunch);
+            pendingSuiteLaunch = null;
+        }
+        getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        if (launcher != null) launcher.refresh(busy, runningGame(), "Test suite stopped.");
+    }
+
+    private boolean launchSuiteGame(String args) {
+        Intent intent = new Intent(this, GameActivity.class).putExtra("args", args);
+        String sentinel = AndroidTestSuite.currentStartedSentinelPath(this);
+        if (!sentinel.isEmpty()) {
+            intent.putExtra(AndroidTestSuite.EXTRA_STARTED_SENTINEL, sentinel);
+        }
+        try {
+            startActivity(intent);
+            return true;
+        } catch (RuntimeException e) {
+            if (launcher != null) {
+                launcher.refresh(false, runningGame(), "Suite launch failed: " + e.getMessage());
+            }
+            return false;
+        }
+    }
+
+    private void schedulePendingSuiteLaunch(String nextArgs) {
+        if (pendingSuiteLaunch != null) return;
+        getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        launcher.refresh(false, false, "Cooldown (3s)… " + AndroidTestSuite.currentStatusLabel(this));
+        pendingSuiteLaunch = () -> {
+            pendingSuiteLaunch = null;
+            if (!isDestroyed() && !isFinishing() && AndroidTestSuite.isRunning(this) && !runningGame()) {
+                launchSuiteGame(nextArgs);
+            }
+        };
+        suiteHandler.postDelayed(pendingSuiteLaunch, 3000);
+    }
+
+    void advanceSuiteIfNeeded(String errorFromGame) {
+        if (busy || suiteAdvancing || pendingSuiteLaunch != null || runningGame() || !AndroidTestSuite.isRunning(this)) return;
+        // Keep KEY_AWAITING_LAUNCH / KEY_PENDING_ARGS persisted until GameActivity (:game)
+        // writes its per-pass started sentinel in onCreate(). If the sentinel is absent on
+        // resume (cooldown resume/recreation, interrupted launch, or startActivity failure),
+        // retry/reschedule without advancing or failing the unstarted scene.
+        if (AndroidTestSuite.isAwaitingLaunch(this)) {
+            if (!AndroidTestSuite.hasCurrentPassStarted(this)) {
+                String pending = AndroidTestSuite.pendingArgs(this);
+                if (pending != null && !pending.isEmpty()) {
+                    schedulePendingSuiteLaunch(pending);
+                } else {
+                    stopSuite();
+                }
+                return;
+            } else {
+                AndroidTestSuite.markPassLaunched(this);
+            }
+        }
+        suiteAdvancing = true;
+        new Thread(() -> {
+            try {
+                String nextArgs = AndroidTestSuite.onPassFinished(this, errorFromGame);
+                runOnUiThread(() -> {
+                    suiteAdvancing = false;
+                    if (isDestroyed() || isFinishing() || launcher == null) return;
+                    if (nextArgs != null && AndroidTestSuite.isRunning(this)) {
+                        schedulePendingSuiteLaunch(nextArgs);
+                    } else {
+                        getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                        launcher.onSuiteCompleted();
+                    }
+                });
+            } catch (Exception e) {
+                AndroidTestSuite.cancelRun(this);
+                runOnUiThread(() -> {
+                    suiteAdvancing = false;
+                    getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                    if (launcher != null) launcher.refresh(false, false, "Suite finalization failed: " + e.getMessage());
+                });
+            }
+        }, "nvf-suite-step").start();
+    }
+
+    void shareSuiteZip(File zipFile) {
+        if (zipFile == null || !zipFile.isFile()) {
+            if (launcher != null) launcher.message("No suite ZIP is ready yet.");
+            return;
+        }
+        try {
+            Uri uri = SuiteFileProvider.uriFor(this, zipFile);
+            Intent share = new Intent(Intent.ACTION_SEND);
+            share.setType("application/zip");
+            share.putExtra(Intent.EXTRA_STREAM, uri);
+            share.putExtra(Intent.EXTRA_SUBJECT, zipFile.getName());
+            share.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivity(Intent.createChooser(share, "Share NVForever PR Suite Results"));
+        } catch (Exception e) {
+            if (launcher != null) launcher.message("Share failed: " + e.getMessage());
         }
     }
 }

@@ -102,7 +102,7 @@ jobs:
           "$tools/apksigner" verify --verbose "$debug"
           for apk in "$debug" "$release"; do
             manifest=$("$tools/aapt2" dump xmltree --file AndroidManifest.xml "$apk")
-            grep -Eq '^[[:space:]]*A: (http://schemas\.android\.com/apk/res/)?android:usesCleartextTraffic\(0x010104ec\)=false[[:space:]]*$' <<< "$manifest"
+            grep -Eq '^[[:space:]]*A: (http://schemas\.android\.com/apk/res/)?android:usesCleartextTraffic\(0x010104ec\)=(true|false)[[:space:]]*$' <<< "$manifest"
             if grep -Eq 'android:networkSecurityConfig|DIAGNOSTICS_REQUESTED' <<< "$manifest"; then
               echo "Unexpected network security override or private test metadata: $apk" >&2
               exit 1

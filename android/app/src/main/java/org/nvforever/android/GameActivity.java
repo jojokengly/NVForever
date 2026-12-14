@@ -53,6 +53,15 @@ public final class GameActivity extends NativeActivity {
         gyro = new AndroidGyro(this);
         performance = new AndroidPerformance(this);
         super.onCreate(state);
+        String suiteSentinel = getIntent() != null
+            ? getIntent().getStringExtra(AndroidTestSuite.EXTRA_STARTED_SENTINEL)
+            : null;
+        if (suiteSentinel != null && !suiteSentinel.isEmpty()) {
+            AndroidTestSuite.writeStartedSentinel(suiteSentinel);
+        }
+        if (startupArgs().contains("--android-suite")) {
+            getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        }
         LoadingUi.immersive(this);
         // NativeActivity owns the application surface: Java cover frames need a
         // separate, noninteractive Window, never children of the taken surface.
