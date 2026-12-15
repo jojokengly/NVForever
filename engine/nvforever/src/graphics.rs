@@ -432,7 +432,7 @@ impl Graphics {
             light_shafts: on,
             water_reflections: on,
             water_effects: on,
-            water_mirror: true,
+            water_mirror: default_water_mirror_for(cfg!(target_os = "android")),
             shadow_filter: ShadowFilteringMethod::Gaussian,
             // Off in both looks, so `enhanced` (quality.rs `enhanced_keys`) leaves it out.
             mesh_terrain_blend: false,
@@ -687,6 +687,13 @@ const SHADOW_MAP: usize = if cfg!(target_os = "android") { 1024 } else { 2048 };
 #[cfg_attr(not(test), allow(dead_code))]
 fn default_shadow_map_for(is_android: bool) -> usize {
     if is_android { 1024 } else { 2048 }
+}
+
+/// Default planar water mirror pass per platform: enabled on Desktop, disabled by default
+/// on Android so water keeps hardware TBDR Early-Z without binding the fragment SSBO
+/// visibility counter [design, #7983].
+fn default_water_mirror_for(is_android: bool) -> bool {
+    !is_android
 }
 
 /// The settings page's Shadow resolution choices, in its order: the side of
@@ -2213,6 +2220,8 @@ mod tests {
     #[test]
     fn water_mirror_is_vanilla_and_can_be_switched_off() {
         assert!(Graphics::preset(Preset::Vanilla).water_mirror && Graphics::preset(Preset::Enhanced).water_mirror);
+        assert!(default_water_mirror_for(false));
+        assert!(!default_water_mirror_for(true));
         let off = Graphics::only(&["no-water-mirror".into()]).expect("no-water-mirror");
         assert!(!off.water_mirror);
         assert_eq!(off.describe(), "light glow, no mirrored water");
