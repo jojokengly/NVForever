@@ -62,7 +62,7 @@ pub(crate) fn given_switches(args: &Args, line: &[String]) -> nvf_play::settings
         .map(|a| a.split('=').next().unwrap_or(a).to_string())
         .filter(|a| !(handoff && a == "--size"))
         .collect();
-    let win = args.run_seconds.is_some() || args.pilot_batch.is_some() || args.log_frame_times.is_some() || args.screenshot.is_some() || args.timelapse.is_some() || args.frame_json.is_some();
+    let win = args.run_seconds.is_some() || args.pilot_batch.is_some() || args.log_frame_times.is_some() || args.screenshot.is_some() || args.timelapse.is_some() || args.frame_json.is_some() || args.android_suite.is_some();
     nvf_play::settings::GivenSwitches { given, win }
 }
 

@@ -1310,15 +1310,19 @@ mod lamp_tests {
         let on = compose(&modules, "embedded://nvforever/water.wesl", &desktop_defs);
         assert!(on.contains("lamps_through_water"), "the lamps' loss is drawn");
         assert!(on.contains("water_seen"), "Desktop water keeps visibility counter SSBO");
-        if let Some(frag_idx) = on.find("fn fragment(") {
-            let frag_body = &on[frag_idx..];
-            if let Some(discard_idx) = frag_body.find("discard;") {
-                let after_discard = &frag_body[discard_idx..];
-                assert!(!after_discard.contains("dpdx("), "no dpdx() allowed after discard");
-                assert!(!after_discard.contains("dpdy("), "no dpdy() allowed after discard");
-                assert!(!after_discard.contains("apply_pbr_lighting("), "no apply_pbr_lighting() allowed after discard");
-            }
-        }
+        let frag_idx = on.find("fn fragment(").expect("composed WGSL contains fragment()");
+        let rest = &on[frag_idx..];
+        let frag_end = rest.find("\n}\n").map_or(rest.len(), |i| i + 2);
+        let frag_body = &rest[..frag_end];
+        let discard_idx = frag_body.find("discard;").expect("Desktop water keeps software discard");
+        let before_discard = &frag_body[..discard_idx];
+        let after_discard = &frag_body[discard_idx..];
+        assert!(before_discard.contains("dpdx("), "dpdx() hoisted above discard");
+        assert!(before_discard.contains("dpdy("), "dpdy() hoisted above discard");
+        assert!(before_discard.contains("apply_pbr_lighting("), "apply_pbr_lighting() hoisted above discard");
+        assert!(!after_discard.contains("dpdx("), "no dpdx() allowed after discard in fragment()");
+        assert!(!after_discard.contains("dpdy("), "no dpdy() allowed after discard in fragment()");
+        assert!(!after_discard.contains("apply_pbr_lighting("), "no apply_pbr_lighting() allowed after discard in fragment()");
         desktop_defs.push(WATER_PHYSICAL_DEF.into());
         let off = compose(&modules, "embedded://nvforever/water.wesl", &desktop_defs);
         assert!(!off.contains("lamps_through_water"), "the Physical row keeps the bed's lamps");

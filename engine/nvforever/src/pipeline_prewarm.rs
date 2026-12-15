@@ -315,15 +315,15 @@ mod tests {
             .insert_resource(Screen(true, false))
             .add_systems(
                 Update,
-                (|s: Res<Screen>,
-                  commands: Commands,
-                  state: ResMut<PrewarmState>,
-                  pending: Option<ResMut<PrewarmPending>>,
-                  unmarked: Query<Entity, (With<Mesh3d>, Without<NoFrustumCulling>)>,
-                  marked: Query<Entity, With<Prewarmed>>,
-                  gate: Option<Res<crate::pipeline_gate::PipelineGate>>| {
+                |s: Res<Screen>,
+                 commands: Commands,
+                 state: ResMut<PrewarmState>,
+                 pending: Option<ResMut<PrewarmPending>>,
+                 unmarked: Query<Entity, (With<Mesh3d>, Without<NoFrustumCulling>)>,
+                 marked: Query<Entity, With<Prewarmed>>,
+                 gate: Option<Res<crate::pipeline_gate::PipelineGate>>| {
                     prewarm_with_mode((s.0, s.1), commands, state, pending, unmarked, marked, gate, true);
-                }),
+                },
             );
 
         let total = ANDROID_PREWARM_SLICE * 2 + 10;
