@@ -1,0 +1,79 @@
+[mode]
+type = "text"
+default = "natural"
+description = "Weather engine mode: 'natural' (follows vanilla Mojave with rare hourly storm rolls) or 'cycle' (continuous preset showcase)."
+
+[auto_cycle]
+type = "bool"
+default = false
+description = "When true, automatically cycles through all 5 Mojave weather stages instead of natural hourly rolls."
+
+[stage_duration_secs]
+type = "float"
+default = 45.0
+min = 10.0
+max = 300.0
+description = "Seconds spent in each weather stage when auto_cycle = true."
+
+[storm_cooldown_hours]
+type = "float"
+default = 6.0
+min = 1.0
+max = 48.0
+description = "Minimum in-game hours of calm vanilla Mojave between natural storm events."
+
+[wetness_accumulate_rate]
+type = "float"
+default = 0.12
+min = 0.02
+max = 1.0
+description = "Global PBR surface wetness gain per second during heavy rain."
+
+[wetness_dry_rate]
+type = "float"
+default = 0.045
+min = 0.01
+max = 1.0
+description = "Base global PBR surface drying rate per second (faster in daylight sun, slower at night)."
+
+[lens_raindrops]
+type = "bool"
+default = true
+description = "Enable refractive camera-lens raindrops & wet-screen streaks when exposed to rain outdoors."
+
+[ground_puddles]
+type = "bool"
+default = true
+description = "Drive native PBR wetness, reflective ground puddles and rain ripples. Disable to fade out this mod's surface layer."
+
+[lightning_frequency]
+type = "float"
+default = 0.55
+min = 0.0
+max = 1.0
+description = "Frequency of jagged lightning bolts, sky flashes, and delayed 3D thunder during storms."
+
+[storm_audio]
+type = "bool"
+default = true
+description = "Play layered rain loops, howling wind gusts, and delayed 3D thunder SFX."
+
+[spatial_reverb]
+type = "bool"
+default = true
+description = "Apply spatial I3DL2 acoustic reverb zones matched to active storms and overhead shelter."
+
+[show_panel_on_start]
+type = "bool"
+default = false
+description = "Display the compact non-modal HUD strip on game load (default false keeps the screen clean until F10)."
+
+[panel_hotkey]
+type = "text"
+default = "F10"
+description = "Key bind used to toggle the interactive Weather & Wetness Control Panel."
+
+[start_demo_on_load]
+type = "bool"
+default = false
+description = "Immediately run the 20-second showcase cycle (Sun -> Gathering Storm -> Downpour -> Clearing and Evaporation) on game load."

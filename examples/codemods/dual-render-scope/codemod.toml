@@ -1,0 +1,36 @@
+id = "dual-render-scope"
+name = "B42 Dual-Render 3D Scopes"
+version = "0.3.1"
+api = "0.3.1"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["NVForever Showcase"]
+license = "MIT OR Apache-2.0"
+description = "Live first-person 3D scope with a circular RTT lens, 2x to 12x wheel zoom, projected reticle, range readout and lens-only color modes."
+function-prefix = "DualScope_"
+permissions = [
+    "audio.play",
+    "config",
+    "events",
+    "game.read",
+    "input.bind",
+    "render.rtt",
+    "render.shader",
+    "script.functions",
+    "ui.menus",
+    "ui.overlay",
+    "vfx.draw",
+]
+script-permissions = [
+    "audio.play",
+    "config",
+    "events",
+    "game.read",
+    "input.bind",
+    "render.rtt",
+    "render.shader",
+    "script.functions",
+    "ui.menus",
+    "ui.overlay",
+    "vfx.draw",
+]

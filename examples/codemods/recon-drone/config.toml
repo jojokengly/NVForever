@@ -1,0 +1,60 @@
+[orbit_radius]
+type = "float"
+default = 240.0
+min = 100.0
+max = 800.0
+description = "Orbit radius around the player in Orbit Recon Mode (game units; 70 units = 1 m)."
+
+[orbit_altitude]
+type = "float"
+default = 210.0
+min = 80.0
+max = 650.0
+description = "Hover altitude above player height in Orbit Recon Mode (game units)."
+
+[orbit_speed_deg]
+type = "float"
+default = 38.0
+min = 10.0
+max = 120.0
+description = "Angular orbit speed in degrees per second."
+
+[pilot_speed]
+type = "float"
+default = 320.0
+min = 80.0
+max = 900.0
+description = "Flight speed in Manual Pilot Mode (game units per second)."
+
+[camera_fov_deg]
+type = "float"
+default = 68.0
+min = 30.0
+max = 110.0
+description = "Vertical field of view of the wrist feed (degrees)."
+
+[pip_resolution]
+type = "int"
+default = 512
+min = 128
+max = 512
+description = "Width of the 4:3 Pip-Boy feed in pixels. Applies on next link."
+
+[scan_radius]
+type = "float"
+default = 1800.0
+min = 400.0
+max = 4000.0
+description = "Base radius in game units. Pilot travel is limited to 1.4 times this radius."
+
+[battery_drain_per_min]
+type = "float"
+default = 6.0
+min = 0.0
+max = 30.0
+description = "Drone battery drain per minute while deployed (recharges when recalled; 0 disables drain)."
+
+[auto_demo_deploy]
+type = "bool"
+default = false
+description = "Automatically deploy the Recon Drone in Orbit Mode after entering the world."

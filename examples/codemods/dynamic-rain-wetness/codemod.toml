@@ -1,0 +1,38 @@
+id = "dynamic-rain-wetness"
+name = "Dynamic Rain & Wetness Overhaul"
+version = "0.3.1"
+api = "0.3.1"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["NVForever Contributors"]
+license = "MIT OR Apache-2.0"
+description = "Follow Mojave weather with native PBR puddles and rain ripples, a three-layer refractive lens, shadow-casting lightning, delayed thunder and camera shock. F10 opens the amber weather panel."
+permissions = [
+    "events",
+    "config",
+    "game.read",
+    "script.functions",
+    "weather.write",
+    "render.material",
+    "render.shader",
+    "vfx.draw",
+    "audio.play",
+    "world.sim",
+    "input.bind",
+    "ui.menus",
+]
+script-permissions = [
+    "events",
+    "config",
+    "game.read",
+    "script.functions",
+    "weather.write",
+    "render.material",
+    "render.shader",
+    "vfx.draw",
+    "audio.play",
+    "world.sim",
+    "input.bind",
+    "ui.menus",
+]
+function-prefix = "RainOverhaul_"
