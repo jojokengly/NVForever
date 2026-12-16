@@ -991,9 +991,9 @@ fn drive(
                 taken = sp.emotion_share(now);
                 w[s] += full * taken;
             }
-        } else if let Some(jaw) = p2c.as_deref().and_then(|b| b.jaw_open(reference)) {
-            speech = jaw;
-            w[0] = jaw;
+        } else if let Some(ph) = p2c.as_deref().and_then(|b| b.phoneme_weights(reference)) {
+            w[..PHONEMES].copy_from_slice(&ph);
+            speech = ph.iter().copied().fold(0.0_f32, f32::max).clamp(0.0, 1.0);
         }
         let far = cam.is_none_or(|c| g.translation().distance(c) > IDLE_RELEASE);
         let asks = st.enabled && face.held.is_none() && !far && morphs.is_some_and(|m| !m.is_empty());

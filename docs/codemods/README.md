@@ -42,3 +42,18 @@ under [§17 item 1](../design/code-mods.md#17-owner-decisions-items-1-7-ruled-20
 The character motion tier (API 0.4: pose and movement claims, physical rigs on living
 actors, motion kernels) is designed in [code-mods-0.4-animation](../design/code-mods-0.4-animation.md);
 its smoke example is [motion-lean](../../examples/codemods/motion-lean/README.md).
+
+### Dialogue voice animation
+
+[design] Place a sibling `foo.lip.json` beside `foo.ogg` or `foo.wav`.
+Use [Rhubarb Lip Sync JSON](https://github.com/DanielSWolf/rhubarb-lip-sync#json)
+[documented: Rhubarb Lip Sync 1.13.0 README, JSON output, "mouthCues" array
+with "start", "end" and "value"]. Only the README was consulted, no source code.
+For example, `{"mouthCues":[{"start":0,"end":0.2,"value":"D"}]}` opens the mouth.
+
+[design] Shapes A through H target BMP, K, Eh, BigAah, Oh, OohQ, FV and DST
+respectively. X rests. Transitions crossfade over 45 ms. Keep files within
+1 MiB. The engine takes up to 8,192 valid cues in the first hour. It skips
+cues starting at or beyond the playback duration (minimum 0.25 seconds)
+and clips crossing cues to that boundary. Without usable cues
+the engine blends Aah, BigAah, Eh and OohQ from the interpolated RMS envelope.
