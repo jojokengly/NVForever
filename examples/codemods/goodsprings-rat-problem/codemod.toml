@@ -1,0 +1,57 @@
+id = "goodsprings-rat-problem"
+name = "Goodsprings: A Rat Problem"
+version = "0.1.0"
+api = "0.4"
+runtime = "luau"
+scripts = [
+    "src/state.luau",
+    "src/cellar.luau",
+    "src/encounter.luau",
+    "src/dialogue.luau",
+    "src/quest.luau",
+    "main.luau",
+]
+authors = ["NVForever Community"]
+license = "MIT OR Apache-2.0"
+description = "Zero-ESP Oblivion-homage mini-DLC beneath Goodsprings' Prospector Saloon featuring a persistent cellar interior, Trudy dialogue checks, real quest tracking, a destructible bootlegger tunnel, custom VATS weakpoints, and adaptive music."
+function-prefix = "GSRat_"
+
+permissions = [
+    "audio.play",
+    "audio.radio",
+    "camera.cinematic",
+    "combat.vats",
+    "content.define",
+    "dialogue.scene",
+    "dialogue.write",
+    "events",
+    "game.read",
+    "game.write",
+    "save",
+    "script.functions",
+    "ui",
+    "vfx.draw",
+    "vfx.procedural",
+    "world.build",
+    "world.destruct",
+]
+
+script-permissions = [
+    "audio.play",
+    "audio.radio",
+    "camera.cinematic",
+    "combat.vats",
+    "content.define",
+    "dialogue.scene",
+    "dialogue.write",
+    "events",
+    "game.read",
+    "game.write",
+    "save",
+    "script.functions",
+    "ui",
+    "vfx.draw",
+    "vfx.procedural",
+    "world.build",
+    "world.destruct",
+]
