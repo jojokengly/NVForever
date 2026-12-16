@@ -160,6 +160,7 @@ pub(crate) fn menu_key(
     mut inventory: MessageWriter<OpenInventory>,
     tweaks: Option<Res<crate::tweaks::TweakSettings>>,
     sim: Option<Res<crate::sim::SimState>>,
+    phase2c: Option<Res<crate::codemod_p2c::Phase2cBridge>>,
     (phase3f, phase3g): (
         Option<Res<crate::codemod_p3f::Phase3fBridge>>,
         Option<Res<crate::codemod_p3g::Phase3gBridge>>,
@@ -176,6 +177,7 @@ pub(crate) fn menu_key(
         None => light.toggle(),
     };
     let playing = *state.get() == PlayState::Playing
+        && !phase2c.is_some_and(|b| b.dialogue_focus().is_some())
         && !phase3f.is_some_and(|b| b.has_modal_open())
         && !phase3g.is_some_and(|b| b.is_devtools_open());
     let light_on_hold = !input.bindings.split_moved(Control::ToggleLight);
@@ -309,4 +311,40 @@ mod tests {
         // At 0.0s, the first held frame toggles immediately.
         assert_eq!(hold_for_threshold(0.02, 0.0), vec![KeyOutcome::ToggleLight]);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn codemod_tab_release_opens_no_inventory() {
+    let mut app = App::new();
+    crate::codemod_p2c::install_dialogue_test(&mut app);
+    app.init_resource::<ButtonInput<KeyCode>>()
+        .init_resource::<ButtonInput<MouseButton>>()
+        .init_resource::<crate::bindings::Bindings>()
+        .init_resource::<Time<Real>>()
+        .init_resource::<Time>()
+        .insert_resource(State::new(PlayState::Playing))
+        .init_resource::<Flashlight>()
+        .init_resource::<MenuKeyHold>()
+        .add_message::<OpenInventory>()
+        .add_systems(Update, menu_key.before(PlaySet::Scripts));
+    let tap = |app: &mut App| {
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::Tab);
+        app.update();
+        let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        keys.clear();
+        keys.release(KeyCode::Tab);
+        app.update();
+        app.world().resource::<Messages<OpenInventory>>().len()
+    };
+    assert_eq!(tap(&mut app), 0);
+    assert!(app
+        .world()
+        .resource::<crate::codemod_p2c::Phase2cBridge>()
+        .dialogue_focus()
+        .is_none());
+    assert!(!app.world().resource::<Flashlight>().on);
+    assert_eq!(tap(&mut app), 1);
 }

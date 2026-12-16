@@ -1810,9 +1810,6 @@ fn apply_phase3f_ops_system(
                 );
             }
         }
-        bridge.set_modal_open(state_ref.has_modal_open());
-    } else {
-        bridge.set_modal_open(state.has_modal_open());
     }
 }
 
@@ -2779,43 +2776,44 @@ fn sync_dialogue_v04_overlay(
     mut script: Option<ResMut<nvf_play::script::ScriptState>>,
     mut sim: Option<ResMut<nvf_play::sim::SimState>>,
 ) {
-    let Some(p4c) = p4c else { return };
-
-    // 1. Forward any optional 0.3.1 voice lip-sync cues into Phase2cBridge.
-    let cues = p4c.drain_voice_cues();
-    if !cues.is_empty() {
-        if let Some(p2c_ref) = p2c.as_deref() {
-            p2c_ref.ingest_dialogue_v04_voice_cues(cues);
+    if let Some(p4c) = p4c.as_deref() {
+        // 1. Forward any optional 0.3.1 voice lip-sync cues into Phase2cBridge.
+        let cues = p4c.drain_voice_cues();
+        if !cues.is_empty() {
+            if let Some(p2c_ref) = p2c.as_deref() {
+                p2c_ref.ingest_dialogue_v04_voice_cues(cues);
+            }
         }
-    }
 
-    // 2. Process choice clicks and Escape dismissal.
-    for (pointer, marker) in &choice_buttons {
-        if *pointer == PointerState::Pressed {
-            p4c.select_dialogue_choice(marker.scene, &marker.choice_id);
+        // 2. Process choice clicks and Escape dismissal.
+        for (pointer, marker) in &choice_buttons {
+            if *pointer == PointerState::Pressed {
+                p4c.select_dialogue_choice(marker.scene, &marker.choice_id);
+            }
         }
-    }
-    if keys
-        .as_deref()
-        .is_some_and(|k| k.just_pressed(KeyCode::Escape))
-    {
-        if let Some(active) = p4c.active_dialogue_scene() {
-            if active.spec.allow_escape {
-                p4c.close_dialogue_scene_with_reason(
-                    active.token,
-                    fnv_codemod::phase4b::DialogueCloseReason::Escaped,
-                );
+        if keys.as_deref().is_some_and(|k| k.just_pressed(KeyCode::Escape)) {
+            if let Some(active) = p4c.active_dialogue_scene() {
+                if active.spec.allow_escape {
+                    p4c.close_dialogue_scene_with_reason(
+                        active.token,
+                        fnv_codemod::phase4b::DialogueCloseReason::Escaped,
+                    );
+                }
             }
         }
     }
 
     // 3. Synchronize modal input lease with `Phase3fBridge` so modal dialogue
-    // acquires and releases cursor/input cleanly alongside UI panels.
-    let any_modal = ui_state.has_modal_open() || p4c.has_modal_dialogue_open();
+    // (both 0.4 `dialogue-v04` and 0.2 `dialogue-audio`) acquires and releases
+    // cursor/input cleanly alongside UI panels.
+    let any_modal = ui_state.has_modal_open()
+        || p4c.as_deref().is_some_and(|b| b.has_modal_dialogue_open())
+        || p2c.as_deref().is_some_and(|b| b.dialogue_focus().is_some());
     if let Some(p3f_ref) = p3f.as_deref() {
         p3f_ref.set_modal_open(any_modal);
     }
 
+    let Some(p4c) = p4c else { return };
     // 4. Rebuild or despawn live dialogue UI overlay when scene/stage changes.
     let active = p4c.active_dialogue_scene();
     let rev = p4c.dialogue_revision();

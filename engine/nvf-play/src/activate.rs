@@ -1258,6 +1258,9 @@ pub(crate) fn activate(
     if wheel.is_some_and(|w| w.holds_input()) {
         return;
     }
+    if p2c.as_deref().is_some_and(|b| b.dialogue_focus().is_some()) {
+        return;
+    }
     // A seamless door is moving the player (`crate::seamless`): nothing is activated
     // until the crossing is over [design, #5771]. Before the scripts' locks: the crossing
     // holds the movement group too (`seamless::fade::HELD`), and E then is not a script's

@@ -95,6 +95,17 @@ pub struct CodemodVoiceRequest {
     pub duration_secs: f32,
 }
 
+#[derive(Component)]
+pub(crate) struct CodemodVoiceAudio(u32);
+
+fn stop_audio(commands: &mut Commands, voices: &Query<(Entity, &CodemodVoiceAudio)>, actor: u32) {
+    for (entity, voice) in voices {
+        if voice.0 == actor {
+            commands.entity(entity).try_despawn();
+        }
+    }
+}
+
 /// Active subtitle + PCM jaw-motion state for a spoken `say-line` or dialogue response.
 #[derive(Clone, Debug)]
 pub struct ActiveCodemodVoice {
@@ -257,6 +268,8 @@ struct Phase2cState {
     dialogue_roots: BTreeMap<u64, DialogueRootEntry>,
     pending_open_dialogue: Option<(String, u32, String)>,
     active_dialogue: Option<ActiveCodemodDialogue>,
+    escape_consumed: bool,
+    reset_audio: bool,
     /// Custom `[E]` activator prompts & custom-activate event queue.
     activator_prompts: BTreeMap<u64, ActivatorPromptEntry>,
     custom_activate_events: Vec<(String, u32, u32)>,
@@ -560,6 +573,7 @@ impl Phase2cBridge {
 
     fn reset_world_state(st: &mut Phase2cState, world_instance: u64) {
         st.world_instance = Some(world_instance);
+        st.reset_audio = true;
         st.spawned_refs.clear();
         st.bridge_to_world.clear();
         st.world_to_bridge.clear();
@@ -780,7 +794,30 @@ impl Phase2cBridge {
         None
     }
 
-    /// Return a clone of the active programmatic dialogue conversation, if any.
+    /// [design] Shared modal gate and camera target (live speaker, choosing).
+    pub fn dialogue_focus(&self) -> Option<(u32, bool)> {
+        let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.active_dialogue.as_ref().map(|d| {
+            let live = st.bridge_to_world.get(&d.npc).copied().unwrap_or(d.npc);
+            (live, d.line_remaining <= 0.0 && !d.choices.is_empty())
+        })
+    }
+
+    pub(crate) fn blocks_pause(&self) -> bool {
+        let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.escape_consumed || st.active_dialogue.is_some()
+    }
+
+    fn stop_voice(&self, actor: u32, commands: &mut Commands, voices: &Query<(Entity, &CodemodVoiceAudio)>) {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let live = st.bridge_to_world.get(&actor).copied().unwrap_or(actor);
+        let alias = st.world_to_bridge.get(&live).copied().unwrap_or(actor);
+        st.pending_voice.retain(|r| r.actor != live && r.actor != alias);
+        st.active_voices.remove(&live);
+        st.active_voices.remove(&alias);
+        stop_audio(commands, voices, live);
+    }
+
     pub fn active_dialogue(&self) -> Option<ActiveCodemodDialogue> {
         self.state
             .lock()
@@ -1592,6 +1629,7 @@ pub(crate) fn sync_phase2c_world(
     mut combat: Option<ResMut<crate::combat::Combat>>,
     mut pcm_assets: Option<ResMut<Assets<crate::sfx::PcmSound>>>,
     bridge2a: Option<Res<crate::codemod_p2a::Phase2aBridge>>,
+    existing_voices: Query<(Entity, &CodemodVoiceAudio)>,
 ) {
     {
         let mut st = bridge.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1600,6 +1638,11 @@ pub(crate) fn sync_phase2c_world(
             Some(previous) if previous != world_instance => Phase2cBridge::reset_world_state(&mut st, world_instance),
             None => st.world_instance = Some(world_instance),
             _ => {}
+        }
+        if std::mem::take(&mut st.reset_audio) {
+            for (entity, _) in &existing_voices {
+                commands.entity(entity).try_despawn();
+            }
         }
     }
     let dt = time.delta_secs().clamp(0.0, 0.25);
@@ -1946,7 +1989,20 @@ pub(crate) fn sync_phase2c_world(
     }
 
     // 4. Play any queued `say-line` voice clips + compute PCM amplitude envelope for `lips.rs`.
-    for req in voices {
+    // [design] Deferred spawns are invisible to the query until commands flush.
+    // Keep the last line per live actor, including bridge aliases, in queue order.
+    let mut voices = voices;
+    {
+        let st = bridge.state.lock().unwrap_or_else(PoisonError::into_inner);
+        for req in &mut voices {
+            req.actor = st.bridge_to_world.get(&req.actor).copied().unwrap_or(req.actor);
+        }
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    voices.reverse();
+    voices.retain(|r| seen.insert(r.actor));
+    for req in voices.into_iter().rev() {
+        stop_audio(&mut commands, &existing_voices, req.actor);
         let mut envelope = Vec::new();
         if let (Some(ref asset_path), Some(ref b2a)) = (&req.audio_asset, &bridge2a) {
             if let Ok(bytes) = b2a.read_mod_asset(
@@ -1965,6 +2021,7 @@ pub(crate) fn sync_phase2c_world(
                     if let Some(ref mut assets) = pcm_assets {
                         let handle = assets.add(pcm);
                         commands.spawn((
+                            CodemodVoiceAudio(req.actor),
                             bevy::audio::AudioPlayer(handle),
                             bevy::audio::PlaybackSettings {
                                 mode: bevy::audio::PlaybackMode::Despawn,
@@ -2217,11 +2274,15 @@ fn apply_spec_to_base_form(base: &mut BaseForm, spec: &RuntimeFormSpec) {
 fn codemod_dialogue_input(
     time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
+    mouse: Option<Res<ButtonInput<MouseButton>>>,
     bridge: Res<Phase2cBridge>,
     mut sim: ResMut<crate::sim::SimState>,
     mut script: ResMut<crate::script::ScriptState>,
     mut menu: ResMut<crate::dialogue_menu::DialogueMenu>,
     clicks: Query<(&crate::ui_pointer::PointerState, &crate::dialogue::ChoiceButton), Changed<crate::ui_pointer::PointerState>>,
+    existing_voices: Query<(Entity, &CodemodVoiceAudio)>,
+    hold: Option<ResMut<crate::flashlight::MenuKeyHold>>,
+    mut commands: Commands,
 ) {
     let dt = time.delta_secs().clamp(0.0, 0.25);
     // 1. Open any pending `open-dialogue(npc, node_id)` request (strictly scoped to caller mod).
@@ -2262,11 +2323,35 @@ fn codemod_dialogue_input(
         return;
     };
 
-    // 2. Advance spoken line timer if a voiced response line is playing.
+    let (exit, skip) = dialogue_actions(&keys, mouse.as_deref(), active.line_remaining);
+    if exit {
+        if keys.just_pressed(KeyCode::Escape) {
+            bridge
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .escape_consumed = true;
+        }
+        if keys.just_pressed(KeyCode::Tab) {
+            if let Some(mut hold) = hold {
+                hold.consume();
+            }
+        }
+        bridge.stop_voice(active.npc, &mut commands, &existing_voices);
+        bridge.set_active_dialogue(None);
+        menu.view = None;
+        return;
+    }
     if active.line_remaining > 0.0 {
-        active.line_remaining = (active.line_remaining - dt).max(0.0);
+        if skip {
+            bridge.stop_voice(active.npc, &mut commands, &existing_voices);
+            active.line_remaining = 0.0;
+        } else {
+            active.line_remaining = (active.line_remaining - dt).max(0.0);
+        }
         if active.line_remaining <= 0.0 {
             if active.close_after_line {
+                bridge.stop_voice(active.npc, &mut commands, &existing_voices);
                 bridge.set_active_dialogue(None);
                 menu.view = None;
                 return;
@@ -2277,12 +2362,7 @@ fn codemod_dialogue_input(
         return;
     }
 
-    // 3. Handle Escape / Tab to close, Up/Down to navigate, Enter/Space or click to pick.
-    if keys.just_pressed(KeyCode::Escape) || keys.just_pressed(KeyCode::Tab) {
-        bridge.set_active_dialogue(None);
-        menu.view = None;
-        return;
-    }
+    // 4. Up/Down/Hover to navigate, Enter/Space or click to pick.
     let count = active.choices.len();
     if count > 0 {
         if keys.just_pressed(KeyCode::ArrowUp) || keys.just_pressed(KeyCode::KeyW) {
@@ -2294,8 +2374,9 @@ fn codemod_dialogue_input(
     }
     let mut picked: Option<usize> = None;
     for (ptr, btn) in &clicks {
-        if *ptr == crate::ui_pointer::PointerState::Pressed && btn.0 < count {
+        if select_pointer(ptr, btn.0, count, &mut active.selected) {
             picked = Some(btn.0);
+            break;
         }
     }
     if picked.is_none()
@@ -2310,6 +2391,7 @@ fn codemod_dialogue_input(
     if let Some(idx) = picked {
         let choice = active.choices[idx].clone();
         if choice.goodbye {
+            bridge.stop_voice(active.npc, &mut commands, &existing_voices);
             bridge.set_active_dialogue(None);
             menu.view = None;
             return;
@@ -2338,6 +2420,7 @@ fn codemod_dialogue_input(
                 );
             }
             if resp.close && resp.duration_secs <= 0.0 {
+                bridge.stop_voice(active.npc, &mut commands, &existing_voices);
                 bridge.set_active_dialogue(None);
                 menu.view = None;
                 return;
@@ -2362,6 +2445,7 @@ fn codemod_dialogue_input(
             active.close_after_line = resp.close;
             bridge.set_active_dialogue(Some(active));
         } else {
+            bridge.stop_voice(active.npc, &mut commands, &existing_voices);
             bridge.set_active_dialogue(None);
             menu.view = None;
         }
@@ -2407,12 +2491,22 @@ fn codemod_dialogue_draw(
     });
 }
 
+// [design] Scripts dismiss dialogue before the pause system reads the same key.
+fn clear_dialogue_escape(bridge: Res<Phase2cBridge>) {
+    bridge
+        .state
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .escape_consumed = false;
+}
+
 pub struct Phase2cPlugin;
 
 impl Plugin for Phase2cPlugin {
     fn build(&self, app: &mut App) {
         crate::ScriptStep::CodeModForms.configure(app);
         app.init_resource::<Phase2cBridge>()
+            .add_systems(First, clear_dialogue_escape)
             .add_systems(
                 Update,
                 (sync_phase2c_world, codemod_dialogue_input)
@@ -3335,4 +3429,137 @@ function-prefix = "AiOwn_"
             assert_eq!(actor_value(&mut rt.game, npc, CONFIDENCE).unwrap(), 2.0);
         });
     }
+}
+
+// [design] Closing takes precedence over skipping. A skip never picks a choice.
+fn dialogue_actions(
+    keys: &ButtonInput<KeyCode>,
+    mouse: Option<&ButtonInput<MouseButton>>,
+    remaining: f32,
+) -> (bool, bool) {
+    let exit = keys.any_just_pressed([KeyCode::Escape, KeyCode::Tab]);
+    let skip = !exit
+        && remaining > 0.0
+        && (keys.any_just_pressed([KeyCode::Space, KeyCode::Enter, KeyCode::NumpadEnter])
+            || mouse.is_some_and(|m| m.just_pressed(MouseButton::Left)));
+    (exit, skip)
+}
+
+fn select_pointer(ptr: &crate::ui_pointer::PointerState, idx: usize, count: usize, selected: &mut usize) -> bool {
+    use crate::ui_pointer::PointerState::{Hovered, Pressed};
+    if idx >= count || !matches!(ptr, Hovered | Pressed) {
+        return false;
+    }
+    *selected = idx;
+    *ptr == Pressed
+}
+
+#[cfg(test)]
+mod codemod_dialogue_tests {
+    use super::*;
+
+    #[test]
+    fn modal_cursor_controls_and_camera_share_immediate_focus() {
+        let b = Phase2cBridge::default();
+        assert_eq!(b.dialogue_focus(), None);
+        b.set_active_dialogue(Some(ActiveCodemodDialogue {
+            owner_mod_id: "demo".into(),
+            root_token: None,
+            npc: 42,
+            speaker_name: String::new(),
+            node_id: "start".into(),
+            line_text: None,
+            line_remaining: 1.0,
+            choices: vec![],
+            selected: 0,
+            close_after_line: false,
+        }));
+        assert_eq!(b.dialogue_focus(), Some((42, false)));
+        b.state.lock().unwrap().bridge_to_world.insert(42, 0xff00_0005);
+        assert_eq!(b.dialogue_focus(), Some((0xff00_0005, false)));
+        b.set_active_dialogue(None);
+        assert_eq!(b.dialogue_focus(), None);
+    }
+
+    #[test]
+    fn exit_beats_mid_sentence_skip() {
+        for key in [KeyCode::Escape, KeyCode::Tab] {
+            let mut keys = ButtonInput::default();
+            keys.press(KeyCode::Space);
+            keys.press(key);
+            assert_eq!(dialogue_actions(&keys, None, 1.0), (true, false));
+        }
+    }
+
+    #[test]
+    fn skip_only_during_speech() {
+        for key in [KeyCode::Space, KeyCode::Enter] {
+            let mut keys = ButtonInput::default();
+            keys.press(key);
+            assert_eq!(dialogue_actions(&keys, None, 1.0), (false, true));
+            assert_eq!(dialogue_actions(&keys, None, 0.0), (false, false));
+        }
+        let mut mouse = ButtonInput::default();
+        mouse.press(MouseButton::Left);
+        assert_eq!(
+            dialogue_actions(&ButtonInput::default(), Some(&mouse), 1.0),
+            (false, true)
+        );
+    }
+
+    #[test]
+    fn hover_highlights_and_press_picks() {
+        use crate::ui_pointer::PointerState::{Hovered, Pressed};
+        let mut selected = 0;
+        assert!(!select_pointer(&Hovered, 1, 2, &mut selected));
+        assert_eq!(selected, 1);
+        assert!(!select_pointer(&Pressed, 2, 2, &mut selected));
+        assert!(select_pointer(&Pressed, 0, 2, &mut selected));
+        assert_eq!(selected, 0);
+    }
+
+    #[test]
+    fn replacement_despawns_only_previous_speaker_audio() {
+        let mut app = App::new();
+        let old = app.world_mut().spawn(CodemodVoiceAudio(1)).id();
+        let other = app.world_mut().spawn(CodemodVoiceAudio(2)).id();
+        app.add_systems(
+            Update,
+            |mut commands: Commands, voices: Query<(Entity, &CodemodVoiceAudio)>| {
+                stop_audio(&mut commands, &voices, 1);
+                commands.spawn(CodemodVoiceAudio(1));
+            },
+        );
+        app.update();
+        let world = app.world_mut();
+        assert!(world.get_entity(old).is_err());
+        assert!(world.get_entity(other).is_ok());
+        assert_eq!(world.query::<&CodemodVoiceAudio>().iter(world).count(), 2);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn install_dialogue_test(app: &mut App) {
+    let b = Phase2cBridge::default();
+    b.set_active_dialogue(Some(ActiveCodemodDialogue {
+        owner_mod_id: "demo".into(),
+        root_token: None,
+        npc: 42,
+        speaker_name: String::new(),
+        node_id: "start".into(),
+        line_text: None,
+        line_remaining: 1.0,
+        choices: vec![],
+        selected: 0,
+        close_after_line: false,
+    }));
+
+    let play = crate::script_draw::tests::play_over(&[]);
+    let index = fnv_world::WorldIndex::build(play.lo, play.schema);
+    app.insert_resource(crate::script::ScriptState::over_plugins(play.lo.plugins))
+        .insert_resource(crate::sim::SimState::new(play.lo, play.schema, &index))
+        .insert_resource(b)
+        .init_resource::<crate::dialogue_menu::DialogueMenu>()
+        .add_systems(First, clear_dialogue_escape)
+        .add_systems(Update, codemod_dialogue_input.in_set(crate::PlaySet::Scripts));
 }
