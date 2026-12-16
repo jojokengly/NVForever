@@ -611,14 +611,17 @@ fn push_rgba16f(out: &mut Vec<u8>, c: Vec3) {
 }
 
 fn cubemap_image(size: u32, mips: u32, data: Vec<u8>, label: &'static str) -> Image {
-    let mut img = Image::new(
+    // Image::new checks a single level. This buffer includes all mips
+    // for each face, so validate the entire chain before attaching it.
+    assert_eq!(data.len(), cubemap_total_bytes(size, mips));
+    let mut img = Image::new_uninit(
         Extent3d { width: size, height: size, depth_or_array_layers: 6 },
         TextureDimension::D2,
-        data,
         TextureFormat::Rgba16Float,
         RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
     );
     img.texture_descriptor.mip_level_count = mips;
+    img.data = Some(data);
     img.texture_descriptor.usage |=
         TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST | TextureUsages::STORAGE_BINDING;
     img.texture_descriptor.label = Some(label);
@@ -1490,7 +1493,7 @@ fn update_physical_ibl(
             Has<FlyCam>,
             Option<&nvf_assets::reflection_cube::ReflectionCube>,
         ),
-        (With<Camera3d>, Or<(With<FlyCam>, With<ReflectionCamera>, With<LensCamera>)>),
+        (With<Camera3d>, Or<(With<FlyCam>, With<ReflectionCamera>, With<LensCamera>, With<crate::codemod_render_fx::CodemodRttCamera>)>),
     >,
 ) {
     let daylight = emittance.as_deref().map_or(0.0, |e| e.weather_daylight_luma);
@@ -1614,6 +1617,8 @@ mod tests {
         let diff_len = diff.data.as_ref().unwrap().len();
         let spec_len = spec.data.as_ref().unwrap().len();
         assert_eq!(diff_len, (DIFFUSE_SIZE * DIFFUSE_SIZE * 6 * 8) as usize);
+        assert_eq!(spec.texture_descriptor.mip_level_count, SPECULAR_MIPS);
+        assert_eq!(spec.data_order, TextureDataOrder::LayerMajor);
         let expected_spec_texels: u32 = (0..SPECULAR_MIPS).map(|m| (SPECULAR_SIZE >> m).pow(2)).sum::<u32>() * 6;
         assert_eq!(spec_len, expected_spec_texels as usize * 8);
         let indoor_env = CompiledEnvironment::new(uniform);

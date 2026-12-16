@@ -329,6 +329,11 @@ impl Launch {
         Some(launch)
     }
 
+    /// Only prewarm offscreen world pipelines for a selected RTT guest.
+    pub fn uses_render_cameras(&self) -> bool {
+        self.plan.order.iter().any(|id| self.discovery.packages[id].manifest.permissions.contains("render.rtt"))
+    }
+
     /// Load order and frame budget when the plan includes a visual guest.
     pub fn visual_plan(&self) -> Option<(&[String], Duration)> {
         self.plan
@@ -919,6 +924,7 @@ pub(crate) struct Session {
     dependents: BTreeMap<String, Vec<String>>,
     phase3g: Option<crate::codemod_p3g::Phase3gBridge>,
     phase4c_world: Option<crate::codemod_p4c_world::Phase4cWorldBridge>,
+    pub(crate) live_pipboy_page: Option<u16>,
     engine_frame: Option<u32>,
 }
 
@@ -955,6 +961,7 @@ impl Session {
             dependents: BTreeMap::new(),
             phase3g: launch.and_then(|l| l.phase3g.clone()),
             phase4c_world: launch.and_then(|l| l.phase4c_world.clone()),
+            live_pipboy_page: None,
             engine_frame: None,
         });
         if let Some(launch) = launch {

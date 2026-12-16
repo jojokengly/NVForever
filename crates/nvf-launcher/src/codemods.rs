@@ -20,7 +20,7 @@ const MAX_DOWNLOAD: u64 = 32 * 1024 * 1024;
 /// The code-mod APIs and permissions the game takes (`fnv_codemod::API_VERSIONS` and
 /// `capabilities::tokens`). The index schema lists the same ones: a test here compares these
 /// with it, and one in fnv-codemod compares it with the game.
-const APIS: &[&str] = &["0.1", "0.2", "0.3", "0.3.1", "0.4"];
+const APIS: &[&str] = &["0.1", "0.2", "0.3", "0.3.1", "0.4", "0.4.1"];
 
 const PERMISSIONS: &[(&str, &str)] = &[
     ("game.read", "Reads the game world"),

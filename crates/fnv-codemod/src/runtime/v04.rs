@@ -83,6 +83,8 @@ mod wit_v04 {
             "nvforever:api/audio-3d-ext@0.3.1": crate::runtime::v031::audio_3d_ext,
             "nvforever:api/spatial-query-ext@0.3.1": crate::runtime::v031::spatial_query_ext,
             "nvforever:api/world-sim-ext@0.3.1": crate::runtime::v031::world_sim_ext,
+            "nvforever:api/actor-query@0.3.1": crate::runtime::v031::actor_query,
+            "nvforever:api/render-ext@0.3.1": crate::runtime::v031::render_ext,
             "nvforever:api/audio-live@0.3.1": crate::runtime::v031::audio_live,
         },
     });

@@ -19,9 +19,10 @@ import bevy_pbr::{
     render::pbr_types::{PbrInput, StandardMaterial, STANDARD_MATERIAL_FLAGS_DOUBLE_SIDED_BIT, STANDARD_MATERIAL_FLAGS_BASE_COLOR_TEXTURE_BIT, STANDARD_MATERIAL_FLAGS_TWO_COMPONENT_NORMAL_MAP, STANDARD_MATERIAL_FLAGS_FLIP_NORMAL_MAP_Y, STANDARD_MATERIAL_FLAGS_ALPHA_MODE_RESERVED_BITS, STANDARD_MATERIAL_FLAGS_ALPHA_MODE_BLEND},
     render::pbr_functions::{winding_corrected_front_facing, calculate_tbn_mikktspace},
     render::pbr_lighting::perceptualRoughnessToRoughness,
-    render::mesh_view_bindings::view,
+    render::mesh_view_bindings::{view, globals, lights},
     render::mesh_bindings::mesh,
 };
+@if(DISTANCE_FOG) import bevy_pbr::render::mesh_view_bindings::fog;
 @if(SCREEN_SPACE_AMBIENT_OCCLUSION) import bevy_pbr::render::mesh_view_bindings::screen_space_ambient_occlusion_texture;
 @if(SCREEN_SPACE_AMBIENT_OCCLUSION) import bevy_pbr::ssao::utils::ssao_multibounce;
 @if(BINDLESS) import bevy_render::bindless::{bindless_textures_2d, bindless_samplers_filtering};
@@ -194,4 +195,85 @@ fn terrain_pbr_standard(in: VertexOutput, is_front: bool, fp: TerrainFootprint) 
         p.N = terrain_world_normal(tbn, terrain_base_normal(in.instance_index, standard.flags, taps, fp), terrain_back_face(p, is_front));
     }
     return terrain_pbr_occlusion(p, n_pre);
+}
+
+// [design] Stable ground-space basins. The water line moves, the noise field
+// does not. Both LAND and road meshes use the same XZ domain at their seams.
+fn wet_hash(cell: vec2<f32>) -> f32 {
+    let p = fract(vec3(cell.xyx) * vec3(0.1031, 0.1030, 0.0973));
+    let q = p + dot(p, p.yzx + 33.33);
+    return fract((q.x + q.y) * q.z);
+}
+
+fn wet_noise(at: vec2<f32>) -> f32 {
+    let cell = floor(at);
+    let f = fract(at);
+    let t = f * f * (3.0 - 2.0 * f);
+    let lo = mix(wet_hash(cell), wet_hash(cell + vec2(1.0, 0.0)), t.x);
+    let hi = mix(wet_hash(cell + vec2(0.0, 1.0)), wet_hash(cell + vec2(1.0)), t.x);
+    return mix(lo, hi, t.y);
+}
+
+// Keep the entire impact inside its cell. Zero slope at the centre and a
+// smooth fade at both ends of the life cycle avoid seams and phase resets.
+fn rain_slope(at: vec2<f32>, phase: f32) -> vec2<f32> {
+    let cell = floor(at);
+    let seed = wet_hash(cell);
+    let centre = vec2(seed, wet_hash(cell + 19.0)) * 0.32 + 0.34;
+    let delta = fract(at) - centre;
+    let r = length(delta);
+    let age = fract(phase + seed);
+    let wave = r - 0.28 * age;
+    let envelope = smoothstep(0.0, 0.12, age) * (1.0 - smoothstep(0.55, 1.0, age))
+        * (1.0 - smoothstep(0.27, 0.33, r)) * exp(-350.0 * wave * wave);
+    return delta / max(r, 0.02) * sin(115.0 * wave) * envelope;
+}
+
+// [design] Change the light inputs only, preserving the layer's alpha and
+// coverage. The caller supplies the view's reflection weight for a wet film.
+fn wet_ground(dry: PbrInput, sky_weight: f32) -> PbrInput {
+    var pbr_input = dry;
+    let weather = unpack2x16unorm(globals.surface_weather);
+    // [design] Only pool on level ground. Fade to the dry distant LOD
+    // before sub-pixel basins turn into a bright sheet at grazing angles.
+    let range = distance(view.world_position, pbr_input.world_position.xyz);
+    let level_ground = smoothstep(0.85, 0.995, normalize(pbr_input.world_normal).y);
+    let flat = level_ground * level_ground * (1.0 - smoothstep(650.0, 1950.0, range));
+    if flat > 0.0 && weather.x > 0.25 {
+        let xz = pbr_input.world_position.xz;
+        let basin = 0.60 * wet_noise(xz / 190.0) + 0.29 * wet_noise(xz / 73.0 + 11.0)
+            + 0.11 * wet_noise(xz / 25.0 - 17.0);
+        let fill = (weather.x - 0.25) / 0.75;
+        let level = 0.10 + fill * 0.34;
+        let water = flat * smoothstep(0.0, 0.25, fill) * (1.0 - smoothstep(level - 0.065, level + 0.065, basin));
+        if water > 0.0 {
+            var slope = vec2(0.0);
+            let near_rain = weather.y * (1.0 - smoothstep(450.0, 1500.0, range));
+            if near_rain > 0.0 {
+                slope = 0.072 * near_rain * (rain_slope(xz / 46.0, globals.time * 1.25)
+                    + rain_slope(xz / 33.0 + 5.0, globals.time * 1.5));
+            }
+            pbr_input.N = normalize(mix(pbr_input.N, vec3(slope.x, 1.0, slope.y), 0.96 * water));
+            pbr_input.material.perceptual_roughness = mix(pbr_input.material.perceptual_roughness, 0.075, water);
+            pbr_input.material.reflectance = mix(pbr_input.material.reflectance, vec3(0.36), water);
+            pbr_input.material.metallic *= 1.0 - water;
+            pbr_input.material.base_color = vec4(pbr_input.material.base_color.rgb * (1.0 - 0.32 * water), pbr_input.material.base_color.a);
+            // [design] Stock views without an environment cube use the scene's
+            // horizon and ambient light. Fade the sky reflection at normal incidence.
+            @if(!ENVIRONMENT_MAP) {
+                let ndv = saturate(dot(pbr_input.N, pbr_input.V));
+                let fresnel = 0.021 + 0.979 * pow(1.0 - ndv, 5.0);
+                let reflected = reflect(-pbr_input.V, pbr_input.N);
+                let zenith = max(lights.ambient_color.rgb * view.exposure, vec3(0.0));
+                @if(DISTANCE_FOG) let horizon = max(fog.base_color.rgb, vec3(0.0));
+                @if(!DISTANCE_FOG) let horizon = zenith;
+                let sky = mix(horizon, zenith, smoothstep(0.0, 0.8, reflected.y));
+                let gain = mix(1.0, view.exposure, pbr_input.material.emissive.a);
+                let reflection = min(sky, vec3(0.6)) * water * (0.32 * fresnel) / max(gain, 0.0001);
+                pbr_input.material.emissive = vec4(pbr_input.material.emissive.rgb + reflection, pbr_input.material.emissive.a);
+            }
+            pbr_input.specular_occlusion = mix(pbr_input.specular_occlusion, sky_weight, water);
+        }
+    }
+    return pbr_input;
 }

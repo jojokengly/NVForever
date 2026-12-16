@@ -632,7 +632,11 @@ pub enum Phase2bCommand {
         token: HandleToken,
         blend_out: f32,
     },
+    ConsumeAction { owner: OwnerScope, name: String, consumed: bool },
+    CameraTrauma { owner: OwnerScope, intensity: f32, duration: f32 },
+    BlendTimeScale { owner: OwnerScope, key: String, scale: f32, duration: f32 },
     AttachPropToBone {
+        first_person: bool,
         owner: OwnerScope,
         token: HandleToken,
         target: u32,

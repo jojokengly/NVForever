@@ -221,6 +221,14 @@ impl Game<'_> {
         if let Err(error) = validate_extender_numbers(&self.data.table, &name, args) {
             return Some(Err(error));
         }
+        // [design] Admit only the Pip-Boy toggle from this family. Its existing
+        // handler updates the menu and queues the engine request together.
+        if name == "togglepipboy" {
+            if !matches!(args, [] | [XVal::Num(_)]) {
+                return Some(Err("TogglePipBoy expects one optional numeric tab".into()));
+            }
+            return crate::nvse_jg7::call(self, &crate::game::RunCtx::default(), &name, subject, args);
+        }
         crate::nvse_actor_queries::call(self, &name, subject, args)
             .or_else(|| crate::nvse_faction_modifiers::call(self, &name, args))
             .or_else(|| crate::nvse_refs::call(self, &name, subject, args))

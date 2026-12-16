@@ -612,6 +612,31 @@ pub fn enable_foliage_canopy(descriptor: &mut RenderPipelineDescriptor) {
 /// takes it by [`reads_rtgi_volume`].
 pub const RTGI_VOLUME_DEF: &str = "NVF_RTGI_VOLUME";
 
+// [design] Faithful keeps the original global layout and composed shader.
+// The other looks can use wet ground even without the contact-ray pass.
+const SURFACE_WEATHER_DEF: &str = "NVF_SURFACE_WEATHER";
+static RTGI_WEATHER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Fix the bounce look before specializing NIF or landscape pipelines.
+pub fn set_rtgi_surface_weather(enabled: bool) {
+    let _ = RTGI_WEATHER.set(enabled);
+}
+
+/// Select wet ground independently after the material has chosen its bounce path.
+pub fn surface_weather_opt_in(descriptor: &mut RenderPipelineDescriptor) {
+    if descriptor.vertex.shader_defs.contains(&ShaderDefVal::from("PREPASS_PIPELINE")) {
+        return;
+    }
+    if let Some(fragment) = descriptor.fragment.as_mut() {
+        let defs = &mut fragment.shader_defs;
+        if (!defs.contains(&RTGI_VOLUME_DEF.into()) || RTGI_WEATHER.get() == Some(&true))
+            && !defs.contains(&SURFACE_WEATHER_DEF.into())
+        {
+            defs.push(SURFACE_WEATHER_DEF.into());
+        }
+    }
+}
+
 /// Whether the main-pass pipeline of a NIF surface reads the probe volume of a view that has
 /// one ([`MeshPipelineKey::NVF_RTGI_VOLUME`]): every opaque or alpha-tested shape of the world,
 /// solid decals and actors among them. Told by the material and the blend bits, not by the
@@ -1372,6 +1397,7 @@ impl MaterialExtension for NifSurface {
         // draws out of the depth prepass.
         apply_ambient_occlusion_policy(descriptor, &key.bind_group_data, key.mesh_key);
         rtgi_volume_opt_in(descriptor, &key.bind_group_data, key.mesh_key);
+        surface_weather_opt_in(descriptor);
         rt_effects_opt_in(descriptor, &key.bind_group_data, key.mesh_key);
         if key.bind_group_data.refract {
             refraction_pipeline(descriptor);
@@ -2201,6 +2227,23 @@ mod tests {
 
     /// #3009: the bounce light's def goes to the fragment of a main-pass pipeline that reads the
     /// volume, once, and to nothing else; the blend's opt-out leaves the descriptor as it was.
+    #[test]
+    fn wet_ground_tracks_the_final_bounce_path() {
+        let mut d = main_pipeline(1, None);
+        d.fragment.as_mut().unwrap().shader_defs.push(RTGI_VOLUME_DEF.into());
+        surface_weather_opt_in(&mut d);
+        assert_eq!(d.fragment.as_ref().unwrap().shader_defs, vec![ShaderDefVal::from(RTGI_VOLUME_DEF)]);
+        rtgi_volume_opt_out(&mut d);
+        surface_weather_opt_in(&mut d);
+        surface_weather_opt_in(&mut d);
+        assert_eq!(d.fragment.unwrap().shader_defs, vec![ShaderDefVal::from(SURFACE_WEATHER_DEF)]);
+        let mut prepass = prepass_pipeline(1);
+        prepass.fragment = main_pipeline(1, None).fragment;
+        let before = prepass.clone();
+        surface_weather_opt_in(&mut prepass);
+        assert_eq!(prepass, before);
+    }
+
     #[test]
     fn the_rtgi_def_is_the_main_pass_fragments_alone() {
         let key = NifSurfaceKey::with_hdr(&NifSurface::default(), false);

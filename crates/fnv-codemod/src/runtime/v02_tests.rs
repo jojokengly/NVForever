@@ -107,7 +107,12 @@ function-prefix = "LuaTwo_"
     // Script runtimes support 0.1..=0.4 (0.4 motion-tier tokens still require a compiled component).
     for spelling in crate::API_VERSIONS {
         let parsed = Manifest::parse(&script.replace("api = \"0.2\"", &format!("api = {spelling:?}")));
-        assert_eq!(parsed.unwrap().api_version().unwrap().as_str(), *spelling);
+        // The playground presentation extensions share the 0.4 WIT world.
+        let canonical = match *spelling {
+            "0.4.1" => "0.4",
+            other => other,
+        };
+        assert_eq!(parsed.unwrap().api_version().unwrap().as_str(), canonical);
     }
     let motion_in_luau = script
         .replace("api = \"0.2\"", "api = \"0.4\"")

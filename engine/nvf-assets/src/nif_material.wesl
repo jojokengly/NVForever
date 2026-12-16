@@ -79,6 +79,7 @@ import bevy_pbr::{
 };
 @if(VISIBILITY_RANGE_DITHER) import bevy_pbr::render::pbr_functions::visibility_range_dither;
 @if(PREPASS_COVERAGE) import nvf_assets::coverage::{edge_share, sample_mask};
+@if(NVF_SURFACE_WEATHER && !PREPASS_PIPELINE) import nvf_assets::terrain_pbr::wet_ground;
 @if(TERRAIN_ANTI_TILING) import nvf_assets::terrain_pbr::{terrain_footprint, terrain_pbr_standard};
 @if(NVF_TERRAIN_MACRO && !PREPASS_PIPELINE) import nvf_assets::terrain_macro::terrain_macro_apply;
 
@@ -1568,6 +1569,12 @@ fn nif_fragment(
             pbr_input.material.perceptual_roughness = tm.roughness;
         }
         @if(!PREPASS_PIPELINE && SHADE_LIGHT) pbr_input = apply_shade_light(pbr_input);
+        // [design] Puddles share the landscape coordinates and the live view cube.
+        @if(NVF_SURFACE_WEATHER && !FIRST_PERSON_DEPTH && !SKINNED && !NVF_SKIN_SSS && !NVF_OUTFIT && !NVF_EYE && !NVF_HAIR && (!NVF_BLENDED || TERRAIN_LAYER) && !PIPBOY_SCREEN && !PREPASS_PIPELINE) if globals.surface_weather != 0u {
+            var sky_weight = pbr_input.specular_occlusion;
+            @if(NVF_PBR_REFLECT && ENVIRONMENT_MAP) if nvf_view_has_cube() { sky_weight = reflect_occ; }
+            pbr_input = wet_ground(pbr_input, sky_weight);
+        }
         out.color = apply_pbr_lighting(pbr_input);
         // [design, #6151] The thin surface buffer (nvf_assets surface_buffer.wesl), where the
         // reflection gate let the call above read the cube (its weight above 0): the normal,

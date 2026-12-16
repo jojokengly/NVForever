@@ -1071,6 +1071,10 @@ impl ScopeState {
         self.interop.drain_pending_topics()
     }
 
+    pub(super) fn player_view(&self) -> Option<crate::phase3c::PlayerView> {
+        self.phase3c.as_deref()?.player_view()
+    }
+
     pub(super) fn shader_budget(&self) -> crate::phase3c::ShaderBudget {
         self.phase3c.as_deref().map(|host| host.shader_budget()).unwrap_or_default()
     }
@@ -2037,6 +2041,13 @@ impl ScopeState {
                     Phase3cCommand::UpdatePostShaderUniforms { .. }
                     | Phase3cCommand::UpdateRenderCamera { .. }
                     | Phase3cCommand::BindRenderCameraToHud { .. }
+                    | Phase3cCommand::CameraVision { .. }
+                    | Phase3cCommand::CameraShader { .. }
+                    | Phase3cCommand::CapturePipboy(_)
+                    | Phase3cCommand::HudHidden { .. }
+                    | Phase3cCommand::PipboyCamera(_)
+                    | Phase3cCommand::ViewmodelOffset { .. }
+                    | Phase3cCommand::SuppressVanillaScope(_)
                     | Phase3cCommand::BindRenderCameraToMesh { .. } => {}
                 }
                 transaction.actions.push(ScopeAction::Phase3c {
