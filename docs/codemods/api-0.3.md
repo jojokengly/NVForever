@@ -288,6 +288,12 @@ decided this frame (a pose's inputs, say), as bytes the mod encodes itself.
   take priority. Subscribe to `interactable-activated` with `events` to receive handle,
   key, player and position. Remove with `unregister_interactable(handle)`. Up to
   128 registrations per owner.
+  [design] For a zero-ESP interior, use `world = 0, interior = 0` and the key
+  `"@cell/bunker/switch"` for a prompt named `switch` in your cell with
+  `cell_key = "bunker"`. The last slash separates the prompt name. The full
+  key is returned in the event. The engine matches only the registering owner's
+  live cell, even when you register before the cell definition is committed.
+  Ordinary interior FormIDs and exterior registrations are unchanged.
 - **Motion** (`anim.rig`): `anim_ik.move_rig_to(rig, destination, speed, ground)`
   takes game units per second; pass false for direct motion or true for ground
   checks (18 up, 32 down). `motion_status(ticket)` returns moving, arrived,
