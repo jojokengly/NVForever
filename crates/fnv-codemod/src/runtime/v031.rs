@@ -82,6 +82,8 @@ mod wit_v031 {
             "nvforever:api/world-sim@0.3.0": crate::runtime::v03::world_sim,
             "nvforever:api/events-v03@0.3.0": crate::runtime::v03::events_v03,
             "nvforever:api/pad-input@0.3.0": crate::runtime::v03::pad_input,
+            "nvforever:api/player-facing@0.3.0": crate::runtime::v03::player_facing,
+            "nvforever:api/visual-share@0.3.0": crate::runtime::v03::visual_share,
         },
     });
 }

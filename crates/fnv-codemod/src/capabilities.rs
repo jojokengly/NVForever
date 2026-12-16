@@ -120,7 +120,7 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     v01("save", "Store data in saves", &["storage"]),
     v01("config", "Read its settings", &["config"]),
     v01("ui", "Show messages and menus", &["ui"]),
-    v01("visual.bones", "Pose skeleton bones", &["visual-bones"]),
+    v01("visual.bones", "Pose skeleton bones", &["visual-bones", "visual-share"]),
     v01("visual.nif-data", "Read model metadata", &["nif-data"]),
     v01("visual.world", "Query the visible world", &["world-query"]),
     v02("weather.write", "Change weather and sky", &["weather-sky"]),
@@ -129,7 +129,7 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     v02(
         "physics.write",
         "Change movement and physics",
-        &["physics-movement"],
+        &["physics-movement", "player-facing"],
     ),
     v02(
         "input.bind",
@@ -326,6 +326,8 @@ const V03_GATED: &[&str] = &[
     "world-sim",
     "events-v03",
     "pad-input",
+    "player-facing",
+    "visual-share",
 ];
 
 /// Gated interfaces in `nvforever:api@0.3.1`.
@@ -487,6 +489,8 @@ pub(crate) fn import_permission(interface: &str, function: Option<&str>) -> Opti
         "world-sim" => Some("world.sim"),
         "events-v03" => Some("events"),
         "pad-input" => Some("input.bind"),
+        "player-facing" => Some("physics.write"),
+        "visual-share" => Some("visual.bones"),
         "input-camera-ext" => Some("input.bind"),
         "world-builder-ext" => Some("world.build"),
         "assets" => Some("assets.preload"),
@@ -509,6 +513,13 @@ pub(crate) fn import_permission(interface: &str, function: Option<&str>) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn visual_share_is_a_gated_0_3_interface_under_visual_bones() {
+        assert_eq!(import_permission("visual-share", Some("publish")), Some("visual.bones"));
+        assert_eq!(import_permission("visual-share", Some("latest")), Some("visual.bones"));
+        assert!(V03_GATED.contains(&"visual-share"));
+    }
 
     #[test]
     fn token_tables_match_the_design() {
