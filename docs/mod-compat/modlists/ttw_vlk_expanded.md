@@ -1,6 +1,6 @@
 # TTW VLK Expanded — Installed Modlist & NVForever Verification Index
 
-Snapshot date: **2026-12-08** | Target build: [`jojokengly/NVForever:main`](https://github.com/jojokengly/NVForever) | Back to [Full Compatibility Index](../MODPACK-COMPAT-INDEX.md)
+Snapshot date: **2026-12-16** | Target build: [`jojokengly/NVForever:main`](https://github.com/jojokengly/NVForever) (`67d76edf03c`, upstream `origin/main` `93be213d596`) | Back to [Full Compatibility Index](../MODPACK-COMPAT-INDEX.md)
 
 > **Sanitized public reference** of the full **TTW VLK Expanded** playtest & regression modlist (**1,128 enabled mod packages**, **255 active `.esm`/`.esp` plugins**), built on top of **VeryLastKiss's Tale of Two Wastelands (VLK TTW, rev 66)** and tested live on NVForever (RTX-class Vulkan desktop + Pip-Boy/UI parity & automated mod regression suite).
 
@@ -183,10 +183,10 @@ Compared directly against the baseline **VeryLastKiss's TTW (rev 66)** collectio
 | [ATrailOfCrumbs](https://www.nexusmods.com/newvegas/mods/66267) | `1.8` | `ESP / ESM Plugin` | `Verified in Live 255-Plugin TTW` | Active plugin(s): A Trail of Crumbs.esm |
 | [aWRP resources](https://www.nexusmods.com/newvegas/mods/82558) | `2.1` | `Textures / Meshes / Audio` | `Native VFS / Asset Support (Live TTW)` | Loose/BSA textures, meshes, audio, or LOD loaded natively via NVForever VFS/NIF/DDS renderer |
 | [aWRP WTH TTW scripts](https://www.nexusmods.com/newvegas/mods/93494) | `1.0` | `ESPless / ScriptRunner / INI` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
-| [B42 Optics](https://www.nexusmods.com/newvegas/mods/81641) | `0.21b` | `UI / HUD XML` | `Verified Live (Action-Parity)` |  |
-| [B42 True Leaning - Q E](https://www.nexusmods.com/newvegas/mods/81872) | `0.20b` | `ESPless / ScriptRunner / INI` | `Verified Live (Action-Parity)` |  |
+| [B42 Optics](https://www.nexusmods.com/newvegas/mods/81641) | `0.21b` | `UI / HUD XML` | `Verified Live (Action-Parity)` | |
+| [B42 True Leaning - Q E](https://www.nexusmods.com/newvegas/mods/81872) | `0.20b` | `ESPless / ScriptRunner / INI` | `Verified Live (Action-Parity)` | |
 | [Barter Categories Icons](https://www.nexusmods.com/newvegas/mods/87508) | `0.1.8` | `UI / HUD XML` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
-| [Better Flashlight NVSE](https://www.nexusmods.com/newvegas/mods/98905) | `1.1.6` | `NVSE / Engine DLL` | `Verified Live (Action-Parity)` |  |
+| [Better Flashlight NVSE](https://www.nexusmods.com/newvegas/mods/98905) | `1.1.6` | `NVSE / Engine DLL` | `Verified Live (Action-Parity)` | |
 | [Bittercup Black Rose](https://www.nexusmods.com/newvegas/mods/99257) | `1` | `Textures / Meshes / Audio` | `Native VFS / Asset Support (Live TTW)` | Loose/BSA textures, meshes, audio, or LOD loaded natively via NVForever VFS/NIF/DDS renderer |
 | [Bread And Clutter](https://www.nexusmods.com/newvegas/mods/99574) | `1.02` | `ESPless / ScriptRunner / INI` | `Native Asset / PBR-Parallax (Live TTW)` | Parallax/PBR textures & meshes rendered natively via NVForever Physical Lighting / parallax pipeline |
 | [Bread And Clutter Bad Touch And Lumen Patch](https://www.nexusmods.com/newvegas/mods/99574) | `1.02` | `Config / Patch / Utility` | `Native VFS / Asset Support (Live TTW)` | Loose/BSA textures, meshes, audio, or LOD loaded natively via NVForever VFS/NIF/DDS renderer |
@@ -261,12 +261,12 @@ Compared directly against the baseline **VeryLastKiss's TTW (rev 66)** collectio
 | [Lucy West Companion Replacer](https://www.nexusmods.com/newvegas/mods/89391) | `1.1` | `Textures / Meshes / Audio` | `Native VFS / Asset Support (Live TTW)` | Loose/BSA textures, meshes, audio, or LOD loaded natively via NVForever VFS/NIF/DDS renderer |
 | MAC-10 (Meshes and Collision) — Custom Package | `—` | `Textures / Meshes / Audio` | `Native VFS / Asset Support (Live TTW)` | Loose/BSA textures, meshes, audio, or LOD loaded natively via NVForever VFS/NIF/DDS renderer |
 | MAC-10 TTW Patch — Custom Package | `—` | `Textures / Meshes / Audio` | `Native VFS / Asset Support (Live TTW)` | Loose/BSA textures, meshes, audio, or LOD loaded natively via NVForever VFS/NIF/DDS renderer |
-| [Man On Fire NVSE](https://www.nexusmods.com/newvegas/mods/94962) | `1.0.1` | `NVSE / Engine DLL` | `Verified Live (Action-Parity)` |  |
+| [Man On Fire NVSE](https://www.nexusmods.com/newvegas/mods/94962) | `1.0.1` | `NVSE / Engine DLL` | `Verified Live (Action-Parity)` | |
 | [Megaton Radio Revision](https://www.nexusmods.com/newvegas/mods/99351) | `1` | `ESP / ESM Plugin` | `Verified in Live 255-Plugin TTW` | Active plugin(s): Megaton Illuminated.esp |
 | [MJ 12 - Satellite Radio](https://www.nexusmods.com/newvegas/mods/98966) | `1` | `ESP / ESM Plugin` | `Verified Live (Action-Parity)` | SATRStation tuned in Pip-Boy Radio + live MP3 playback (RMS 0.081) + oscilloscope waveform + cold --load (0 errors) |
 | MMTV Trail of Crumbs Bunker Redux-v1.0 | `1.0` | `ESPless / ScriptRunner / INI` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
 | MMTV_RivetCityLoft_TTW_v1.0 | `1.0` | `ESPless / ScriptRunner / INI` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
-| [Modern Minimap](https://www.nexusmods.com/newvegas/mods/90574) | `4.2.1` | `NVSE / Engine DLL` | `Verified Live (Action-Parity)` |  |
+| [Modern Minimap](https://www.nexusmods.com/newvegas/mods/90574) | `4.2.1` | `NVSE / Engine DLL` | `Verified Live (Action-Parity)` | |
 | [Modern Night Vision](https://www.nexusmods.com/newvegas/mods/84991) | `5.1.2` | `UI / HUD XML` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
 | [Moira Brown Companion](https://www.nexusmods.com/newvegas/mods/85989) | `1.1.1` | `ESP / ESM Plugin` | `Verified in Live 255-Plugin TTW` | Active plugin(s): MoiraCompanion.esp |
 | [Mojave Music Radio Extended](https://www.nexusmods.com/newvegas/mods/98967) | `1` | `ESP / ESM Plugin` | `Verified Live (Action-Parity)` | Mojave Music Radio Extended tuned in Pip-Boy with active audio waveform & 0 missing tracks live & cold --load (0 errors) |
@@ -305,7 +305,7 @@ Compared directly against the baseline **VeryLastKiss's TTW (rev 66)** collectio
 | Personal TTW Navigation and Reference Repairs | `1.0` | `ESP / ESM Plugin` | `Verified in Live 255-Plugin TTW` | Active plugin(s): ArmoredWastelands.esp, Glow when Irradiated.esp, Party Banter 2.esm |
 | Personal TTW October 8 Content Integration | `1.1` | `ESP / ESM Plugin` | `Verified in Live 255-Plugin TTW` | Active plugin(s): Capital Additions Core.esp, Personal TTW Compatibility.esp |
 | Personal TTW October 9 menu and controls | `1.0` | `ESP / ESM Plugin` | `Verified in Live 255-Plugin TTW` | Active plugin(s): Personal TTW Compatibility.esp |
-| [Pip-Boy UI Tweaks](https://www.nexusmods.com/newvegas/mods/85343) | `5.2.4` | `UI / HUD XML` | `Verified Live (Action-Parity)` |  |
+| [Pip-Boy UI Tweaks](https://www.nexusmods.com/newvegas/mods/85343) | `5.2.4` | `UI / HUD XML` | `Verified Live (Action-Parity)` | |
 | [Pipboy Holo Panel x Titans of The New West Patch](https://www.nexusmods.com/newvegas/mods/99418) | `1` | `ESPless / ScriptRunner / INI` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
 | [PM HD Troopers 2K](https://www.nexusmods.com/newvegas/mods/96613) | `1.0` | `Textures / Meshes / Audio` | `Native VFS / Asset Support (Live TTW)` | Loose/BSA textures, meshes, audio, or LOD loaded natively via NVForever VFS/NIF/DDS renderer |
 | Psycho Engine Fixes 2.0.8 - Root Loader | `2026.10.19.1` | `NVSE / Engine DLL` | `Native Built-In (64-bit Bevy)` | 32-bit FalloutNV.exe crash guard / memory helper natively obsolete on 64-bit Rust/Bevy NVForever |
@@ -396,10 +396,10 @@ Compared directly against the baseline **VeryLastKiss's TTW (rev 66)** collectio
 | [ySI - Contextual Prompts](https://www.nexusmods.com/newvegas/mods/85117) | `2.9` | `UI / HUD XML` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
 | [ySI - Crafting Recipe Tracking](https://www.nexusmods.com/newvegas/mods/96836) | `1.0.1` | `UI / HUD XML` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
 | [ySI - Recipe Menu Support](https://www.nexusmods.com/newvegas/mods/95988) | `1.0` | `UI / HUD XML` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
-| [ySI - Sorting Icons](https://www.nexusmods.com/newvegas/mods/74358) | `1.4b` | `UI / HUD XML` | `Verified Live (Action-Parity)` |  |
+| [ySI - Sorting Icons](https://www.nexusmods.com/newvegas/mods/74358) | `1.4b` | `UI / HUD XML` | `Verified Live (Action-Parity)` | |
 | [ySI Ammo HUD Icon](https://www.nexusmods.com/newvegas/mods/96281) | `1.1.0` | `UI / HUD XML` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
 | [ySI Sorting - Extended NV-TTW](https://www.nexusmods.com/newvegas/mods/84352) | `1.38` | `UI / HUD XML` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
-| [yUI](https://www.nexusmods.com/newvegas/mods/74357) | `1.4d` | `NVSE / Engine DLL` | `Verified Live (Action-Parity)` |  |
+| [yUI](https://www.nexusmods.com/newvegas/mods/74357) | `1.4d` | `NVSE / Engine DLL` | `Verified Live (Action-Parity)` | |
 | [ZL Armaments Remastered](https://www.nexusmods.com/newvegas/mods/84213) | `2.601` | `UI / HUD + Plugin` | `Verified Live (Action-Parity)` | 40/40 NVSE + Jericho 941 3D 1P mesh with tritium sights + live shot + cold --load (0 errors) |
 
 </details>
@@ -420,51 +420,51 @@ Every package below passed dedicated live gameplay + save/reload action-parity t
 | [Another Millenia - TTW Unique Placements](https://www.nexusmods.com/newvegas/mods/76133) | `TTW1.9` | `VLK Base` | `ESP / ESM Plugin` | 16/16 NVSE + 2/2 SR + 5/5 UDF + Beretta 92FS 3D 1P mesh + live shot + cold --load (0 errors) |
 | [Another Millenia - Update 2.7a](https://www.nexusmods.com/newvegas/mods/76133) | `2.7a` | `VLK Base` | `UI / HUD XML` | 16/16 NVSE + 2/2 SR + 5/5 UDF + Beretta 92FS 3D 1P mesh + live shot + cold --load (0 errors) |
 | [ATMOS Ambience Overhaul - Master - Hi-Fi](https://www.nexusmods.com/newvegas/mods/85939) | `1.9` | `VLK Base` | `ESP / ESM Plugin` | Custom acoustic space INTRuralHouseATMOSAlt + 153 spaces / 3,816 markers + ATMOS .wav loops live & cold --load (0 errors) |
-| [B42 Descriptions](https://www.nexusmods.com/newvegas/mods/68049) | `0.3` | `VLK Base` | `UI / HUD + Plugin` |  |
-| [B42 Dropmag and One in the Chamber](https://www.nexusmods.com/newvegas/mods/75461) | `1.2b` | `VLK Base` | `ESP / ESM Plugin` |  |
-| [B42 Dropmag and One in the Chamber - CFWR Patch](https://www.nexusmods.com/newvegas/mods/75461) | `1.0` | `VLK Base` | `ESPless / ScriptRunner / INI` |  |
+| [B42 Descriptions](https://www.nexusmods.com/newvegas/mods/68049) | `0.3` | `VLK Base` | `UI / HUD + Plugin` | |
+| [B42 Dropmag and One in the Chamber](https://www.nexusmods.com/newvegas/mods/75461) | `1.2b` | `VLK Base` | `ESP / ESM Plugin` | |
+| [B42 Dropmag and One in the Chamber - CFWR Patch](https://www.nexusmods.com/newvegas/mods/75461) | `1.0` | `VLK Base` | `ESPless / ScriptRunner / INI` | |
 | [B42 Dynamic Pip-Boy](https://www.nexusmods.com/newvegas/mods/90847) | `1.3` | `VLK Base` | `ESPless / ScriptRunner / INI` | ln_DynaBoy.txt + dynaboyN node + verified Pip-Boy bezel sway (50x-79x vs static) + cold --load (0 errors) |
-| [B42 Inject - Animated Item Use - ESPless](https://www.nexusmods.com/newvegas/mods/80437) | `0.15b` | `VLK Base` | `ESPless / ScriptRunner / INI` |  |
-| [B42 Inspect](https://www.nexusmods.com/newvegas/mods/71624) | `1.02` | `VLK Base` | `UI / HUD + Plugin` |  |
+| [B42 Inject - Animated Item Use - ESPless](https://www.nexusmods.com/newvegas/mods/80437) | `0.15b` | `VLK Base` | `ESPless / ScriptRunner / INI` | |
+| [B42 Inspect](https://www.nexusmods.com/newvegas/mods/71624) | `1.02` | `VLK Base` | `UI / HUD + Plugin` | |
 | [B42 Loot - Animated Physical Item Pickup - ESPless](https://www.nexusmods.com/newvegas/mods/82369) | `0.16b` | `VLK Base` | `ESPless / ScriptRunner / INI` | B42 Loot 0.16b physical [E] pickup animation 0x00FE0002 (0.43 s) grabbing 10mm Pistol + post-F5 cold --load verified (0 errors) |
-| [B42 Melee Bash](https://www.nexusmods.com/newvegas/mods/68055) | `0.6b` | `VLK Base` | `UI / HUD + Plugin` |  |
+| [B42 Melee Bash](https://www.nexusmods.com/newvegas/mods/68055) | `0.6b` | `VLK Base` | `UI / HUD + Plugin` | |
 | [B42 Notify - Corner Messages Overhaul - ESPless](https://www.nexusmods.com/newvegas/mods/80085) | `0.2b` | `VLK Base` | `UI / HUD XML` | gl_B42Notify.txt hides vanilla banner + renders stacked green Vault Boy icons & full item text + clean dismiss (0 errors) |
-| [B42 Optics](https://www.nexusmods.com/newvegas/mods/81641) | `0.21b` | `Added` | `UI / HUD XML` |  |
-| [B42 Quickthrow](https://www.nexusmods.com/newvegas/mods/66686) | `3.1b` | `VLK Base` | `UI / HUD + Plugin` |  |
-| [B42 True Leaning - Q E](https://www.nexusmods.com/newvegas/mods/81872) | `0.20b` | `Added` | `ESPless / ScriptRunner / INI` |  |
-| [B42 Weapon Inertia](https://www.nexusmods.com/newvegas/mods/64335) | `1.5` | `VLK Updated` | `ESPless / ScriptRunner / INI` |  |
-| [Base Object Swapper (BOS)](https://www.nexusmods.com/newvegas/mods/83934) | `2.0.0` | `VLK Updated` | `NVSE / Engine DLL` |  |
-| [Basic Console Autocomplete](https://www.nexusmods.com/newvegas/mods/82098) | `1.0` | `VLK Base` | `NVSE / Engine DLL` |  |
-| [Better Caravan](https://www.nexusmods.com/newvegas/mods/81002) | `1.9` | `VLK Updated` | `NVSE / Engine DLL` |  |
-| [Better Flashlight NVSE](https://www.nexusmods.com/newvegas/mods/98905) | `1.1.6` | `Added` | `NVSE / Engine DLL` |  |
+| [B42 Optics](https://www.nexusmods.com/newvegas/mods/81641) | `0.21b` | `Added` | `UI / HUD XML` | |
+| [B42 Quickthrow](https://www.nexusmods.com/newvegas/mods/66686) | `3.1b` | `VLK Base` | `UI / HUD + Plugin` | |
+| [B42 True Leaning - Q E](https://www.nexusmods.com/newvegas/mods/81872) | `0.20b` | `Added` | `ESPless / ScriptRunner / INI` | |
+| [B42 Weapon Inertia](https://www.nexusmods.com/newvegas/mods/64335) | `1.5` | `VLK Updated` | `ESPless / ScriptRunner / INI` | |
+| [Base Object Swapper (BOS)](https://www.nexusmods.com/newvegas/mods/83934) | `2.0.0` | `VLK Updated` | `NVSE / Engine DLL` | |
+| [Basic Console Autocomplete](https://www.nexusmods.com/newvegas/mods/82098) | `1.0` | `VLK Base` | `NVSE / Engine DLL` | |
+| [Better Caravan](https://www.nexusmods.com/newvegas/mods/81002) | `1.9` | `VLK Updated` | `NVSE / Engine DLL` | |
+| [Better Flashlight NVSE](https://www.nexusmods.com/newvegas/mods/98905) | `1.1.6` | `Added` | `NVSE / Engine DLL` | |
 | [Book Menu Restored](https://www.nexusmods.com/newvegas/mods/67278) | `1.3` | `VLK Base` | `NVSE / Engine DLL` | Standalone BookMenu (1026) viewer & note reading verified live on 255-plugin TTW |
 | [Bullet Snap - ReRedux](https://www.nexusmods.com/newvegas/mods/89474) | `1.2` | `VLK Base` | `NVSE / Engine DLL` | Bullet Snap near-miss audio cues (General & HighCaliber) verified live on 255-plugin TTW |
 | [Classic Fallout Weapons Remastered (CFWR)](https://www.nexusmods.com/newvegas/mods/73805) | `1.9.2` | `VLK Base` | `Animation + Plugin` | 9/9 NVSE + 1/1 SR + 14mm Pistol 3D 1P mesh + live shot (6/42->5/42) + cold --load (0 errors) |
 | [Classical Radio Redux](https://www.nexusmods.com/newvegas/mods/82490) | `2.55` | `VLK Base` | `ESP / ESM Plugin` | Classical Radio in Pip-Boy Radio + live Offenbach & cold --load Brahms playback with active waveforms (0 errors) |
 | [Clean Pip-Boy 2022](https://www.nexusmods.com/newvegas/mods/75414) | `1.1` | `VLK Base` | `Textures / Meshes / Audio` | Clean Pip-Boy 2022 glare-free screen texture verified live & post-F5 cold --load (0 errors) |
 | [Clean Vanilla Hud](https://www.nexusmods.com/newvegas/mods/70001) | `1.01` | `VLK Base` | `UI / HUD XML` | Loose XML/DDS HUD overrides + Pip-Boy + F5 cold --load verified live in 3/3 PNGs (0 engine errors) |
-| [Climate Control - NVSE](https://www.nexusmods.com/newvegas/mods/77205) | `1.0` | `VLK Base` | `NVSE / Engine DLL` |  |
-| [Cloud Upgrade](https://www.nexusmods.com/newvegas/mods/79612) | `1.0` | `VLK Base` | `NVSE / Engine DLL` |  |
-| [CONELRAD 640-1240  -  Civil Defense Radio](https://www.nexusmods.com/newvegas/mods/35061) | `1.4` | `VLK Base` | `ESP / ESM Plugin` | 175 scripts (0 errors) + Pip-Boy RadioCRAD tuned + live DJ OGG & MP3 playback + oscilloscope waveform live & post-cold-load |
+| [Climate Control - NVSE](https://www.nexusmods.com/newvegas/mods/77205) | `1.0` | `VLK Base` | `NVSE / Engine DLL` | |
+| [Cloud Upgrade](https://www.nexusmods.com/newvegas/mods/79612) | `1.0` | `VLK Base` | `NVSE / Engine DLL` | |
+| [CONELRAD 640-1240 - Civil Defense Radio](https://www.nexusmods.com/newvegas/mods/35061) | `1.4` | `VLK Base` | `ESP / ESM Plugin` | 175 scripts (0 errors) + Pip-Boy RadioCRAD tuned + live DJ OGG & MP3 playback + oscilloscope waveform live & post-cold-load |
 | [Consistent Pip-Boy Icons (CPI) - Clean Companion Wheel - 512x512](https://www.nexusmods.com/newvegas/mods/70486) | `1.0` | `VLK Base` | `Textures / Meshes / Audio` | 512x512 HD Clean Companion Wheel textures verified over Veronica live & post-F5 cold --load (0 errors) |
-| [Consistent Pip-Boy Icons (CPI) - Mod Patches](https://www.nexusmods.com/newvegas/mods/65046) | `4.01` | `VLK Base` | `Textures / Meshes / Audio` |  |
-| [Consistent Pip-boy Icons v4 (CPI)](https://www.nexusmods.com/newvegas/mods/65046) | `4.5` | `VLK Base` | `Textures / Meshes / Audio` |  |
+| [Consistent Pip-Boy Icons (CPI) - Mod Patches](https://www.nexusmods.com/newvegas/mods/65046) | `4.01` | `VLK Base` | `Textures / Meshes / Audio` | |
+| [Consistent Pip-boy Icons v4 (CPI)](https://www.nexusmods.com/newvegas/mods/65046) | `4.5` | `VLK Base` | `Textures / Meshes / Audio` | |
 | [Crafting and Repair Animations](https://www.nexusmods.com/newvegas/mods/92599) | `1.7` | `VLK Updated` | `ESPless / ScriptRunner / INI` | RepairMenu Enter commit + Pip-Boy lower + AWR 1P repair idle 0x00FE0001 (2.53 s) & post-F5 cold --load verified (0 errors) |
 | [Dead Money - Longer Lasting Christine Dialogue](https://www.nexusmods.com/newvegas/mods/87708) | `1.0` | `VLK Base` | `ESPless / ScriptRunner / INI` | Christine (01001307) in NVDLC01ClinicMainFloor played extended 9.99 s loose .ogg voice override + cold --load (0 errors) |
 | [Death Throes](https://www.nexusmods.com/newvegas/mods/81591) | `1.8` | `VLK Base` | `ESPless / ScriptRunner / INI` | Reactive Ragdolls INI loader + physics consumer verified on live kill & ragdoll collapse + cold --load (Landings #93/#99, 0 errors) |
 | [Death Throes - Modified Ragdolls.esm TTW version](https://www.nexusmods.com/newvegas/mods/81591) | `2.0` | `VLK Base` | `ESP / ESM Plugin` | Reactive Ragdolls INI loader + physics consumer verified on live kill & ragdoll collapse + cold --load (Landings #93/#99, 0 errors) |
 | [Death Throes - Modified Ragdolls.esm Turret Crash Fix](https://www.nexusmods.com/newvegas/mods/81591) | `1.0` | `VLK Base` | `ESP / ESM Plugin` | Reactive Ragdolls INI loader + physics consumer verified on live kill & ragdoll collapse + cold --load (Landings #93/#99, 0 errors) |
 | [Death Throes - Projectile Forces](https://www.nexusmods.com/newvegas/mods/81591) | `2.0.` | `VLK Base` | `ESPless / ScriptRunner / INI` | Reactive Ragdolls INI loader + physics consumer verified on live kill & ragdoll collapse + cold --load (Landings #93/#99, 0 errors) |
-| [Desert Natural Weathers (DNW) - TTW](https://www.nexusmods.com/newvegas/mods/75437) | `7.9.2` | `VLK Base` | `ESP / ESM Plugin` |  |
-| [Diagonal Movement](https://www.nexusmods.com/newvegas/mods/64333) | `0.6b` | `VLK Base` | `Animation + Plugin` |  |
+| [Desert Natural Weathers (DNW) - TTW](https://www.nexusmods.com/newvegas/mods/75437) | `7.9.2` | `VLK Base` | `ESP / ESM Plugin` | |
+| [Diagonal Movement](https://www.nexusmods.com/newvegas/mods/64333) | `0.6b` | `VLK Base` | `Animation + Plugin` | |
 | [Dialogue History](https://www.nexusmods.com/newvegas/mods/93405) | `2.5.1` | `Added` | `UI / HUD XML` | DialogMenu sync + OnMenuClose + WriteToJSON /- persistence + live click-to-expand Easy Pete row live & cold --load (0 errors) |
 | [Dialogue History - INI](https://www.nexusmods.com/newvegas/mods/93405) | `2.5.1` | `Added` | `ESPless / ScriptRunner / INI` | DialogMenu sync + OnMenuClose + WriteToJSON /- persistence + live click-to-expand Easy Pete row live & cold --load (0 errors) |
 | [Dinner Bell Reworked - ESPless](https://www.nexusmods.com/newvegas/mods/88538) | `1.01` | `VLK Base` | `ESPless / ScriptRunner / INI` | 1/1 SR mutated Dinner Bell stats (clip=7, dmg=85, proj=8) + live shot (24->23) + cold --load (0 errors) |
 | [DLC Companions - All-In-One](https://www.nexusmods.com/newvegas/mods/74426) | `1.1.1` | `VLK Base` | `ESP / ESM Plugin` | 1,548 scripts + Dean Domino custom recruitment dialogue, Unclean Living perk & follower package live & cold --load (0 errors) |
 | [Dry Wells - Legion Expansion](https://www.nexusmods.com/newvegas/mods/88180) | `1.2` | `VLK Base` | `ESP / ESM Plugin` | 1,566 scripts (25/25 NVSE) + Dry Wells custom interiors/NPCs + Blood Oath quest + cold --load (0 errors) |
 | [Enhanced Animations - Pip-Boy](https://www.nexusmods.com/newvegas/mods/96088) | `1.21` | `VLK Updated` | `ESPless / ScriptRunner / INI` | gr_EAPipboy.txt + kNVSE EAPipboy pipboy.kf clip override (0.767s/1.233s) live & post-F5 cold --load (0 errors) |
-| [Enhanced Movement](https://www.nexusmods.com/newvegas/mods/85459) | `1.43` | `VLK Base` | `Animation + Plugin` |  |
-| [Enhanced Movement - INI](https://www.nexusmods.com/newvegas/mods/85459) | `1.41` | `VLK Base` | `ESPless / ScriptRunner / INI` |  |
+| [Enhanced Movement](https://www.nexusmods.com/newvegas/mods/85459) | `1.43` | `VLK Base` | `Animation + Plugin` | |
+| [Enhanced Movement - INI](https://www.nexusmods.com/newvegas/mods/85459) | `1.41` | `VLK Base` | `ESPless / ScriptRunner / INI` | |
 | [Essential DLC Enhancements Merged](https://www.nexusmods.com/newvegas/mods/73803) | `1.5.4` | `VLK Updated` | `ESP / ESM Plugin` | 214 scripts (4/4 NVSE) + Gecko-Backed Armor 1P custom sleeve texture + DT/resists + cold --load verified live (0 errors) |
 | [Expanded Mojave - Mojave Outpost](https://www.nexusmods.com/newvegas/mods/82713) | `1.1` | `VLK Base` | `ESP / ESM Plugin` | 501 new REFRs (military tents, lockers, lanterns, campfire, traveler) live & post-F5 cold --load (0 errors) |
 | [F4NV Stealth Suits - integrated](https://www.nexusmods.com/newvegas/mods/76673) | `V1.03` | `Added` | `Textures / Meshes / Audio` | Custom FO4 Stealth Suit Mk II 3D 3P & 1P mesh + suit AI voice line live & post-F5 cold --load (0 errors) |
@@ -472,47 +472,47 @@ Every package below passed dedicated live gameplay + save/reload action-parity t
 | [Fallout NV Cheat Terminal Redux](https://www.nexusmods.com/newvegas/mods/49152) | `2.1.3` | `VLK Base` | `ESP / ESM Plugin` | 3,277 scripts (0 errors) + interactive Cheat Terminal UI + live SPECIAL=10 / HP 300 mutation + cold --load restore |
 | [Faster Pip-Boy Light ESPless - 0.3s](https://www.nexusmods.com/newvegas/mods/93842) | `1.0` | `VLK Base` | `Config / Patch / Utility` | FPBL.ini Stewie GMST override (0.8->0.3s) + 0.45s Tab hold toggling Pip-Boy light ON at night + cold --load (0 errors) |
 | [Freeside - Nightlife Expansion](https://www.nexusmods.com/newvegas/mods/90914) | `1.1` | `VLK Base` | `ESP / ESM Plugin` | Custom FreesideDunes01 casino floor with Dunes Pit Boss walked cleanly live & post-F5 cold --load (0 errors) |
-| [Functional Post Game Ending (FPGE)](https://www.nexusmods.com/newvegas/mods/66726) | `8.8.1` | `VLK Updated` | `ESP / ESM Plugin` |  |
+| [Functional Post Game Ending (FPGE)](https://www.nexusmods.com/newvegas/mods/66726) | `8.8.1` | `VLK Updated` | `ESP / ESM Plugin` | |
 | [Harder New Vegas Strip Access](https://www.nexusmods.com/newvegas/mods/71643) | `2.1.2` | `VLK Updated` | `ESP / ESM Plugin` | 29/29 NVSE + INI globals (4000/8000) + Strip Gate Securitron dialogue live & post-F5 cold --load (0 errors) |
 | [Helmet Overlay](https://www.nexusmods.com/newvegas/mods/67870) | `1.10` | `VLK Base` | `UI / HUD + Plugin` | Landing #80 (0 skipped statements) + UIO + 1P NCR Ranger visor overlay live & post-F5 cold --load (0 errors) |
 | [High Res Local Maps](https://www.nexusmods.com/newvegas/mods/77963) | `1.2` | `VLK Updated` | `NVSE / Engine DLL` | HighResLocalMaps.ini iResScale & scaled cold Local Map outline budget verified live on 255-plugin TTW |
 | [High Res Local Maps](https://www.nexusmods.com/newvegas/mods/77963) | `1.2` | `VLK Base` | `NVSE / Engine DLL` | HighResLocalMaps.ini iResScale & scaled cold Local Map outline budget verified live on 255-plugin TTW |
-| [Hit - B42 Interact Animation Pack](https://www.nexusmods.com/newvegas/mods/83096) | `1.01` | `VLK Base` | `Textures / Meshes / Audio` |  |
+| [Hit - B42 Interact Animation Pack](https://www.nexusmods.com/newvegas/mods/83096) | `1.01` | `VLK Base` | `Textures / Meshes / Audio` | |
 | [Hit - Crafting Animations](https://www.nexusmods.com/newvegas/mods/95249) | `1.0` | `VLK Base` | `Textures / Meshes / Audio` | Campfire RecipeMenu -> QuantityMenu QM_OKButton played Hit's custom CookHealingPowder.kf (4.63 s) on 1P rig live & post-F5 cold --load (0 errors) |
-| [hNVSE](https://www.nexusmods.com/newvegas/mods/85748) | `1.2` | `VLK Base` | `NVSE / Engine DLL` |  |
+| [hNVSE](https://www.nexusmods.com/newvegas/mods/85748) | `1.2` | `VLK Base` | `NVSE / Engine DLL` | |
 | [Hopper Weapon Pack V 0.94](https://www.nexusmods.com/newvegas/mods/95142) | `0.94` | `Added` | `Animation + Plugin` | 36/36 NVSE + custom Gauss Shotgun 1P 3D mesh + 5-projectile live blast (50->45) + cold --load (0 errors) |
 | [I'm Not Done Crafting](https://www.nexusmods.com/newvegas/mods/86826) | `1.0` | `VLK Base` | `ESPless / ScriptRunner / INI` | gl_SD_CraftingRedraw.txt + CRAFT_CAT=0013B2C0 + live Antivenom craft keeping RecipeMenu open + cold --load (0 errors) |
-| [Immersive Recoil](https://www.nexusmods.com/newvegas/mods/61973) | `2.4.1` | `VLK Base` | `ESP / ESM Plugin` |  |
+| [Immersive Recoil](https://www.nexusmods.com/newvegas/mods/61973) | `2.4.1` | `VLK Base` | `ESP / ESM Plugin` | |
 | [Imperium Radio - New Vegas Only](https://www.nexusmods.com/newvegas/mods/85830) | `1.3` | `VLK Base` | `ESP / ESM Plugin` | Imperium Radio tuned in Pip-Boy Radio + active oscilloscope waveform + DJ playback + cold --load (0 errors) |
-| [Improved Console - NVSE](https://www.nexusmods.com/newvegas/mods/70801) | `3` | `VLK Base` | `NVSE / Engine DLL` |  |
+| [Improved Console - NVSE](https://www.nexusmods.com/newvegas/mods/70801) | `3` | `VLK Base` | `NVSE / Engine DLL` | |
 | [Improved Sunny Smiles Companion with Normal Armor](https://www.nexusmods.com/newvegas/mods/47329) | `1.4` | `VLK Base` | `ESP / ESM Plugin` | 150 scripts + custom recruitment dialogue + live Sunny recruitment + Companion Wheel post-cold-load (0 errors) |
 | [Inviting Vaults](https://www.nexusmods.com/newvegas/mods/80872) | `3.0` | `VLK Updated` | `Textures / Meshes / Audio` | 224 DDS Vault textures in Vault 21 Hotel verified live & post-F5 cold --load (0 errors) |
-| [Iron Sights Aligned](https://www.nexusmods.com/newvegas/mods/81933) | `5.4` | `VLK Base` | `ESPless / ScriptRunner / INI` |  |
-| [Iron Sights Aligned - Mod Support](https://www.nexusmods.com/newvegas/mods/81933) | `2.4` | `VLK Updated` | `ESPless / ScriptRunner / INI` |  |
-| [ISControl Enabler and Ironsights Adjuster (ESPless)](https://www.nexusmods.com/newvegas/mods/75417) | `2.3` | `VLK Base` | `UI / HUD XML` |  |
+| [Iron Sights Aligned](https://www.nexusmods.com/newvegas/mods/81933) | `5.4` | `VLK Base` | `ESPless / ScriptRunner / INI` | |
+| [Iron Sights Aligned - Mod Support](https://www.nexusmods.com/newvegas/mods/81933) | `2.4` | `VLK Updated` | `ESPless / ScriptRunner / INI` | |
+| [ISControl Enabler and Ironsights Adjuster (ESPless)](https://www.nexusmods.com/newvegas/mods/75417) | `2.3` | `VLK Base` | `UI / HUD XML` | |
 | [JIP Improved Recipe Menu ESPless](https://www.nexusmods.com/newvegas/mods/75920) | `1.20` | `VLK Base` | `ESPless / ScriptRunner / INI` | EnableImprovedRecipeMenu + ToggleCraftingMessages 0: remembers selection across re-open vs Stock reset + cold --load (0 errors) |
-| [JIP LN NVSE Plugin](https://www.nexusmods.com/newvegas/mods/58277) | `57.30` | `VLK Base` | `NVSE / Engine DLL` |  |
-| [JIP LN NVSE Plugin - INI](https://www.nexusmods.com/newvegas/mods/58277) | `56.24` | `VLK Base` | `ESPless / ScriptRunner / INI` |  |
-| [JohnnyGuitar - NVSE](https://www.nexusmods.com/newvegas/mods/66927) | `5.28` | `VLK Updated` | `NVSE / Engine DLL` |  |
-| [Just Assorted Mods (JAM)](https://www.nexusmods.com/newvegas/mods/66666) | `4.6` | `VLK Base` | `UI / HUD + Plugin` |  |
+| [JIP LN NVSE Plugin](https://www.nexusmods.com/newvegas/mods/58277) | `57.30` | `VLK Base` | `NVSE / Engine DLL` | |
+| [JIP LN NVSE Plugin - INI](https://www.nexusmods.com/newvegas/mods/58277) | `56.24` | `VLK Base` | `ESPless / ScriptRunner / INI` | |
+| [JohnnyGuitar - NVSE](https://www.nexusmods.com/newvegas/mods/66927) | `5.28` | `VLK Updated` | `NVSE / Engine DLL` | |
+| [Just Assorted Mods (JAM)](https://www.nexusmods.com/newvegas/mods/66666) | `4.6` | `VLK Base` | `UI / HUD + Plugin` | |
 | [Karma Perks](https://www.nexusmods.com/newvegas/mods/54056) | `1.22` | `VLK Base` | `ESP / ESM Plugin` | KarmaPerksQuest live karma grant + custom Drifter perk & Vault 21 icon in Pip-Boy + cold --load (0 errors) |
 | [KEYWORDS](https://www.nexusmods.com/newvegas/mods/83088) | `1.01` | `VLK Base` | `ESPless / ScriptRunner / INI` | KEYWORDS script runner executed cleanly at startup (KEYWORDS v1.0 loaded) live & cold --load (0 errors) |
-| [kNVSE Animation Plugin](https://www.nexusmods.com/newvegas/mods/71336) | `37` | `VLK Base` | `NVSE / Engine DLL` |  |
+| [kNVSE Animation Plugin](https://www.nexusmods.com/newvegas/mods/71336) | `37` | `VLK Base` | `NVSE / Engine DLL` | |
 | [Legion Arena Expanded](https://www.nexusmods.com/newvegas/mods/86481) | `1.2` | `VLK Base` | `ESP / ESM Plugin` | 101 scripts + Otho custom arena dialogue -> mod-script spawned fighters dueling in pit w/ spectators live & cold --load (0 errors) |
-| [LStewieAL's Tweaks and Engine Fixes](https://www.nexusmods.com/newvegas/mods/66347) | `10.05` | `VLK Updated` | `NVSE / Engine DLL` |  |
-| [Main And Pause Menus Overhaul (MAPMO)](https://www.nexusmods.com/newvegas/mods/74365) | `6.4` | `VLK Updated` | `UI / HUD + Plugin` |  |
-| [Man On Fire NVSE](https://www.nexusmods.com/newvegas/mods/94962) | `1.0.1` | `Added` | `NVSE / Engine DLL` |  |
-| [Menu Search](https://www.nexusmods.com/newvegas/mods/81743) | `1.0` | `VLK Base` | `Config / Patch / Utility` |  |
+| [LStewieAL's Tweaks and Engine Fixes](https://www.nexusmods.com/newvegas/mods/66347) | `10.05` | `VLK Updated` | `NVSE / Engine DLL` | |
+| [Main And Pause Menus Overhaul (MAPMO)](https://www.nexusmods.com/newvegas/mods/74365) | `6.4` | `VLK Updated` | `UI / HUD + Plugin` | |
+| [Man On Fire NVSE](https://www.nexusmods.com/newvegas/mods/94962) | `1.0.1` | `Added` | `NVSE / Engine DLL` | |
+| [Menu Search](https://www.nexusmods.com/newvegas/mods/81743) | `1.0` | `VLK Base` | `Config / Patch / Utility` | |
 | [MJ 12 - Satellite Radio](https://www.nexusmods.com/newvegas/mods/98966) | `1` | `Added` | `ESP / ESM Plugin` | SATRStation tuned in Pip-Boy Radio + live MP3 playback (RMS 0.081) + oscilloscope waveform + cold --load (0 errors) |
 | [Modern Help Menu](https://www.nexusmods.com/newvegas/mods/94135) | `1.0.6` | `VLK Updated` | `UI / HUD XML` | Modern Help Menu 6 category rows + Search/Back overlay rendered cleanly with Esc close & F5 cold --load (0 errors) |
-| [Modern Minimap](https://www.nexusmods.com/newvegas/mods/90574) | `4.2.1` | `Added` | `NVSE / Engine DLL` |  |
+| [Modern Minimap](https://www.nexusmods.com/newvegas/mods/90574) | `4.2.1` | `Added` | `NVSE / Engine DLL` | |
 | [Mojave Music Radio Extended](https://www.nexusmods.com/newvegas/mods/98967) | `1` | `Added` | `ESP / ESM Plugin` | Mojave Music Radio Extended tuned in Pip-Boy with active audio waveform & 0 missing tracks live & cold --load (0 errors) |
-| [Moonlight - NVSE](https://www.nexusmods.com/newvegas/mods/77683) | `2.00` | `VLK Base` | `NVSE / Engine DLL` |  |
+| [Moonlight - NVSE](https://www.nexusmods.com/newvegas/mods/77683) | `2.00` | `VLK Base` | `NVSE / Engine DLL` | |
 | [More Perks Reimagined](https://www.nexusmods.com/newvegas/mods/76584) | `3.2.1` | `VLK Base` | `ESP / ESM Plugin` | 125 scripts (38/38 NVSE) + custom perks/Vault Boy icon in Pip-Boy + cold --load verified live (0 errors) |
 | [New Vegas Script Extender (xNVSE)](https://www.nexusmods.com/newvegas/mods/67883) | `6.4.9` | `VLK Updated` | `NVSE / Engine DLL` | xNVSE 6.4.9 script compiler, VM, UDFs, arrays, string_vars, and plugin APIs verified live |
 | [Nova Arizona - A Legion Lands Expansion](https://www.nexusmods.com/newvegas/mods/85915) | `0.27` | `VLK Base` | `UI / HUD + Plugin` | 198,797 records + custom AZBaseCampWarRoomINT with Centurion Thrax & Red Rivers live & post-F5 cold --load (0 errors) |
 | Custom TTW Inventory Search & Engine Helper Pack | `2026.10.19.1` | `Added` | `NVSE / Engine DLL` | Tiled Pip-Boy Ctrl+F inventory search verified live; bundled 32-bit engine helper DLLs are natively obsolete on 64-bit NVForever |
-| [Pip-Boy UI Tweaks](https://www.nexusmods.com/newvegas/mods/85343) | `5.2.4` | `Added` | `UI / HUD XML` |  |
+| [Pip-Boy UI Tweaks](https://www.nexusmods.com/newvegas/mods/85343) | `5.2.4` | `Added` | `UI / HUD XML` | |
 | [Pipboy Holo Panel ESPless](https://www.nexusmods.com/newvegas/mods/86483) | `1.36` | `VLK Updated` | `ESPless / ScriptRunner / INI` | Floating holographic Pip-Boy Holo Panel rendered over T-45d PA live & post-F5 cold --load (Landing #97, 0 errors) |
 | [Pipboy Holo Panel ESPless - INI](https://www.nexusmods.com/newvegas/mods/86483) | `1.34` | `VLK Base` | `ESPless / ScriptRunner / INI` | Floating holographic Pip-Boy Holo Panel rendered over T-45d PA live & post-F5 cold --load (Landing #97, 0 errors) |
 | [Platinum Perks](https://www.nexusmods.com/newvegas/mods/78537) | `2.1.0` | `VLK Base` | `ESP / ESM Plugin` | 16/16 NVSE + Big Gunner & Lone Wanderer perks with custom Vault Boy icon in Pip-Boy + cold --load (0 errors) |
@@ -522,13 +522,13 @@ Every package below passed dedicated live gameplay + save/reload action-parity t
 | [Rockbiter Animation Preset](https://www.nexusmods.com/newvegas/mods/95142) | `0.94` | `Added` | `Config / Patch / Utility` | 36/36 NVSE + custom Gauss Shotgun 1P 3D mesh + 5-projectile live blast (50->45) + cold --load (0 errors) |
 | [Save Cass Updated](https://www.nexusmods.com/newvegas/mods/87381) | `2.4` | `VLK Base` | `ESP / ESM Plugin` | SaveCass.esp 11 scripts + VMS32 quest/dialogue overrides + Cass at Mojave Outpost + cold --load (0 errors) |
 | [Saxxons Quest Collection 0_85](https://www.nexusmods.com/newvegas/mods/52197) | `0.85` | `VLK Base` | `ESP / ESM Plugin` | 7,620 records + custom SQPWildmansSafehouse with Derek Wildman & SQPIKnowItHurts live & cold --load (0 errors) |
-| [ShowOff xNVSE](https://www.nexusmods.com/newvegas/mods/72541) | `1.84` | `VLK Updated` | `NVSE / Engine DLL` |  |
-| [ShowOff xNVSE - INI](https://www.nexusmods.com/newvegas/mods/72541) | `--` | `VLK Base` | `ESPless / ScriptRunner / INI` |  |
+| [ShowOff xNVSE](https://www.nexusmods.com/newvegas/mods/72541) | `1.84` | `VLK Updated` | `NVSE / Engine DLL` | |
+| [ShowOff xNVSE - INI](https://www.nexusmods.com/newvegas/mods/72541) | `--` | `VLK Base` | `ESPless / ScriptRunner / INI` | |
 | [Simple Open Strip](https://www.nexusmods.com/newvegas/mods/73127) | `2.1` | `VLK Base` | `ESP / ESM Plugin` | Walked straight South past The Tops toward Ultra-Luxe with zero Strip divider gate live & post-F5 cold --load (0 errors) |
 | [Snow Globe Perks](https://www.nexusmods.com/newvegas/mods/38548) | `1.4` | `VLK Base` | `ESP / ESM Plugin` | Goodspeed, Courier! & Big Dam Hero perks with custom Snowglobe icon in Pip-Boy live & post-F5 cold --load (0 errors) |
-| [Sound Extender](https://www.nexusmods.com/newvegas/mods/78637) | `1.0` | `VLK Base` | `NVSE / Engine DLL` |  |
+| [Sound Extender](https://www.nexusmods.com/newvegas/mods/78637) | `1.0` | `VLK Base` | `NVSE / Engine DLL` | |
 | [Strip Cinematic Lighting Overhaul](https://www.nexusmods.com/newvegas/mods/86501) | `2.1` | `VLK Base` | `ESP / ESM Plugin` | StripCinematicLighting.esp night marquee & cinematic street lighting verified live & cold --load (0 errors) |
-| [SUP NVSE Plugin](https://www.nexusmods.com/newvegas/mods/73160) | `8.55` | `VLK Base` | `NVSE / Engine DLL` |  |
+| [SUP NVSE Plugin](https://www.nexusmods.com/newvegas/mods/73160) | `8.55` | `VLK Base` | `NVSE / Engine DLL` | |
 | [Supplementary Weapons Pack](https://www.nexusmods.com/newvegas/mods/75890) | `1.3` | `Added` | `ESPless / ScriptRunner / INI` | 7/7 NVSE + 1/1 SR + custom 3D 1P Sub Machine Gun live shot (30->27) + cold --load (0 errors) |
 | [Supplementary Weapons Pack - TTW Patch](https://www.nexusmods.com/newvegas/mods/75890) | `1.0` | `Added` | `Config / Patch / Utility` | 7/7 NVSE + 1/1 SR + custom 3D 1P Sub Machine Gun live shot (30->27) + cold --load (0 errors) |
 | [The Great Mojave Interior Overhaul (TGMIO)](https://www.nexusmods.com/newvegas/mods/70165) | `1.10.2` | `VLK Updated` | `ESP / ESM Plugin` | 7,013 records + overhauled Prospector Saloon & Dino Bite Gift Shop interiors + cold --load (0 errors) |
@@ -536,16 +536,16 @@ Every package below passed dedicated live gameplay + save/reload action-parity t
 | [The Living Desert - Travelers Patrols Consequences Increased Population and more](https://www.nexusmods.com/newvegas/mods/64623) | `2.7.3` | `VLK Base` | `ESP / ESM Plugin` | 486 scripts (25/25 NVSE) + TLDQuest + Prospector Merchant & Robobrain highway patrol + cold --load verified live (0 errors) |
 | [The Long 15 - Idle Variety Patch](https://www.nexusmods.com/newvegas/mods/94306) | `1.0` | `VLK Base` | `Config / Patch / Utility` | The Long 15 NCR Expansion worldspace/quests + BookMenuRestored support verified live |
 | [The Long 15 - NCR Expansion](https://www.nexusmods.com/newvegas/mods/94306) | `1.4` | `VLK Updated` | `NVSE / Engine DLL` | The Long 15 NCR Expansion worldspace/quests + BookMenuRestored support verified live |
-| [The Mod Configuration Menu (MCM) - FOMOD](https://www.nexusmods.com/newvegas/mods/42507) | `1.5.1` | `VLK Base` | `NVSE / Engine DLL` |  |
-| [Titans of The New West (TOTNW)](https://www.nexusmods.com/newvegas/mods/78688) | `2.1.51d` | `VLK Updated` | `UI / HUD + Plugin` |  |
-| [Titans of The New West (TOTNW) - INI](https://www.nexusmods.com/newvegas/mods/78688) | `2.1.50` | `VLK Base` | `ESPless / ScriptRunner / INI` |  |
+| [The Mod Configuration Menu (MCM) - FOMOD](https://www.nexusmods.com/newvegas/mods/42507) | `1.5.1` | `VLK Base` | `NVSE / Engine DLL` | |
+| [Titans of The New West (TOTNW)](https://www.nexusmods.com/newvegas/mods/78688) | `2.1.51d` | `VLK Updated` | `UI / HUD + Plugin` | |
+| [Titans of The New West (TOTNW) - INI](https://www.nexusmods.com/newvegas/mods/78688) | `2.1.50` | `VLK Base` | `ESPless / ScriptRunner / INI` | |
 | [Tops Casino Restored](https://www.nexusmods.com/newvegas/mods/73412) | `1.0` | `VLK Base` | `ESP / ESM Plugin` | Restored Tops Casino upper mezzanine lounge overlooking tables & patrons live & post-F5 cold --load (0 errors) |
-| [UIO - User Interface Organizer](https://www.nexusmods.com/newvegas/mods/57174) | `2.30` | `VLK Base` | `NVSE / Engine DLL` |  |
+| [UIO - User Interface Organizer](https://www.nexusmods.com/newvegas/mods/57174) | `2.30` | `VLK Base` | `NVSE / Engine DLL` | |
 | [Ulysses Companion Mod](https://www.nexusmods.com/newvegas/mods/48600) | `1.31` | `VLK Base` | `ESP / ESM Plugin` | 206 scripts + Ulysses post-LR recruitment dialogue, Shadow of the Bull perk & follow package live & cold --load (0 errors) |
 | [Wasteland Flora Overhaul](https://www.nexusmods.com/newvegas/mods/39856) | `3.85` | `VLK Base` | `ESP / ESM Plugin` | Custom WFO desert trees, Joshua trees & flowering bushes rendered live & post-F5 cold --load (0 errors) |
 | [Wasteland Flora Overhaul - Honest Hearts](https://www.nexusmods.com/newvegas/mods/39856) | `1.1` | `VLK Base` | `ESP / ESM Plugin` | Custom WFO desert trees, Joshua trees & flowering bushes rendered live & post-F5 cold --load (0 errors) |
-| [ySI - Sorting Icons](https://www.nexusmods.com/newvegas/mods/74358) | `1.4b` | `Added` | `UI / HUD XML` |  |
-| [yUI](https://www.nexusmods.com/newvegas/mods/74357) | `1.4d` | `Added` | `NVSE / Engine DLL` |  |
+| [ySI - Sorting Icons](https://www.nexusmods.com/newvegas/mods/74358) | `1.4b` | `Added` | `UI / HUD XML` | |
+| [yUI](https://www.nexusmods.com/newvegas/mods/74357) | `1.4d` | `Added` | `NVSE / Engine DLL` | |
 | [ZL Armaments Remastered](https://www.nexusmods.com/newvegas/mods/84213) | `2.601` | `Added` | `UI / HUD + Plugin` | 40/40 NVSE + Jericho 941 3D 1P mesh with tritium sights + live shot + cold --load (0 errors) |
 
 ---
@@ -556,21 +556,21 @@ These 32-bit/D3D9 patches and external shader injectors are present in the Vorte
 
 | Mod | Version | Origin | Status | How NVForever Handles It |
 |---|---|---|---|---|
-| [ActorCause Save Bloat Fix](https://www.nexusmods.com/newvegas/mods/80666) | `1.0` | `VLK Base` | `Native Built-In (64-bit Bevy)` |  |
+| [ActorCause Save Bloat Fix](https://www.nexusmods.com/newvegas/mods/80666) | `1.0` | `VLK Base` | `Native Built-In (64-bit Bevy)` | |
 | [Audio Region Fix - NVSE](https://www.nexusmods.com/newvegas/mods/91241) | `1.3.2` | `VLK Base` | `Native Built-In (64-bit Bevy)` | Audio region handling superseded natively by NVForever audio engine |
 | CastImmediate Spell Context Compatibility Guard | `2026.10.21.1` | `Added` | `Native Built-In (64-bit Bevy)` | 32-bit FalloutNV.exe crash guard / memory helper natively obsolete on 64-bit Rust/Bevy NVForever |
 | [Cell Offset Generator - NVSE](https://www.nexusmods.com/newvegas/mods/92182) | `1.08` | `VLK Base` | `Native Built-In (64-bit Bevy)` | Cell offset streaming superseded natively by NVForever 64-bit world streaming |
 | [Combat Lag Fix](https://www.nexusmods.com/newvegas/mods/71973) | `1.0` | `VLK Base` | `Native Built-In (64-bit Bevy)` | 32-bit/D3D9 engine patch natively superseded by NVForever's 64-bit Bevy/Vulkan runtime |
-| [Console Paste Support](https://www.nexusmods.com/newvegas/mods/65906) | `2.3` | `VLK Base` | `Native Built-In (64-bit Bevy)` |  |
+| [Console Paste Support](https://www.nexusmods.com/newvegas/mods/65906) | `2.3` | `VLK Base` | `Native Built-In (64-bit Bevy)` | |
 | [Crash Logger](https://www.nexusmods.com/newvegas/mods/82540) | `5.17a` | `Added` | `Native Built-In (64-bit Bevy)` | 32-bit/D3D9 engine patch natively superseded by NVForever's 64-bit Bevy/Vulkan runtime |
 | [Cursor Unilaterally Matched (NVSE) - Vanilla](https://www.nexusmods.com/newvegas/mods/72934) | `1.0` | `VLK Base` | `Native Built-In (64-bit Bevy)` | Consistent cursor scaling handled natively by NVForever UI/window input |
-| [Depth of Field Fix](https://www.nexusmods.com/newvegas/mods/81200) | `1.2` | `VLK Base` | `Native Built-In (64-bit Bevy)` |  |
+| [Depth of Field Fix](https://www.nexusmods.com/newvegas/mods/81200) | `1.2` | `VLK Base` | `Native Built-In (64-bit Bevy)` | |
 | [Depth Resolve - NVSE](https://www.nexusmods.com/newvegas/mods/93991) | `1.3.1` | `VLK Updated` | `Native Built-In (64-bit Bevy)` | 32-bit/D3D9 engine patch natively superseded by NVForever's 64-bit Bevy/Vulkan runtime |
 | [Dramatic Main Menu Theme (Requires New Vegas Reloaded (NVR))](https://www.nexusmods.com/newvegas/mods/89859) | `1.1` | `VLK Base` | `Out of Scope (Native Alt)` | D3D9 shader injector superseded by NVForever native Physical Lighting (RTGI/SSGI/GTAO/Froxel/Clouds); NVR*Setting* script shims keep NVR-aware mods running cleanly |
-| [Engine Optimizations](https://www.nexusmods.com/newvegas/mods/80993) | `1.0` | `VLK Base` | `Native Built-In (64-bit Bevy)` |  |
+| [Engine Optimizations](https://www.nexusmods.com/newvegas/mods/80993) | `1.0` | `VLK Base` | `Native Built-In (64-bit Bevy)` | |
 | [Exterior Emittance Fix - NVSE](https://www.nexusmods.com/newvegas/mods/80443) | `1.31` | `VLK Updated` | `Native Built-In (64-bit Bevy)` | 32-bit/D3D9 engine patch natively superseded by NVForever's 64-bit Bevy/Vulkan runtime |
-| [FNV Mod Limit Fix - MLF](https://www.nexusmods.com/newvegas/mods/68714) | `7` | `VLK Updated` | `Native Built-In (64-bit Bevy)` |  |
-| [Fog-based Object Culling](https://www.nexusmods.com/newvegas/mods/79516) | `2` | `VLK Base` | `Native Built-In (64-bit Bevy)` |  |
+| [FNV Mod Limit Fix - MLF](https://www.nexusmods.com/newvegas/mods/68714) | `7` | `VLK Updated` | `Native Built-In (64-bit Bevy)` | |
+| [Fog-based Object Culling](https://www.nexusmods.com/newvegas/mods/79516) | `2` | `VLK Base` | `Native Built-In (64-bit Bevy)` | |
 | [High Resolution Bloom](https://www.nexusmods.com/newvegas/mods/77933) | `6` | `VLK Base` | `Native Built-In (64-bit Bevy)` | High-resolution bloom handled natively by NVForever Bevy HDR bloom pipeline |
 | [High Resolution Screens](https://www.nexusmods.com/newvegas/mods/77989) | `1.2` | `VLK Updated` | `Native Built-In (64-bit Bevy)` | 32-bit/D3D9 engine patch natively superseded by NVForever's 64-bit Bevy/Vulkan runtime |
 | [High Resolution Water Fog](https://www.nexusmods.com/newvegas/mods/78400) | `1.2` | `VLK Updated` | `Native Built-In (64-bit Bevy)` | 32-bit/D3D9 engine patch natively superseded by NVForever's 64-bit Bevy/Vulkan runtime |
@@ -578,9 +578,9 @@ These 32-bit/D3D9 patches and external shader injectors are present in the Vorte
 | [LOD Fixes and Improvements - NVSE - Main File](https://www.nexusmods.com/newvegas/mods/84171) | `1.33` | `VLK Base` | `Native Built-In (64-bit Bevy)` | LOD rendering & precision handled natively by NVForever 64-bit Bevy terrain/LOD renderer |
 | [LOD Flicker Fix - NVSE](https://www.nexusmods.com/newvegas/mods/91705) | `1.2.1` | `VLK Base` | `Native Built-In (64-bit Bevy)` | 32-bit/D3D9 engine patch natively superseded by NVForever's 64-bit Bevy/Vulkan runtime |
 | [Main Menu Volume Fix](https://www.nexusmods.com/newvegas/mods/94470) | `1` | `VLK Base` | `Native Built-In (64-bit Bevy)` | Main menu volume scaling handled natively by NVForever audio mixer |
-| [Muzzle Flash Light Fix](https://www.nexusmods.com/newvegas/mods/81201) | `2` | `VLK Updated` | `Native Built-In (64-bit Bevy)` |  |
+| [Muzzle Flash Light Fix](https://www.nexusmods.com/newvegas/mods/81201) | `2` | `VLK Updated` | `Native Built-In (64-bit Bevy)` | |
 | New Vegas Reloaded 4.4.1 | `4.4.1` | `Added` | `Out of Scope (Native Alt)` | D3D9 shader injector superseded by NVForever native Physical Lighting (RTGI/SSGI/GTAO/Froxel/Clouds); NVR*Setting* script shims keep NVR-aware mods running cleanly |
-| [New Vegas Tick Fix (NVTF)](https://www.nexusmods.com/newvegas/mods/66537) | `10.61` | `VLK Base` | `Native Built-In (64-bit Bevy)` |  |
+| [New Vegas Tick Fix (NVTF)](https://www.nexusmods.com/newvegas/mods/66537) | `10.61` | `VLK Base` | `Native Built-In (64-bit Bevy)` | |
 | NVR 4.4.0 | `—` | `VLK Base` | `Out of Scope (Native Alt)` | D3D9 shader injector superseded by NVForever native Physical Lighting (RTGI/SSGI/GTAO/Froxel/Clouds); NVR*Setting* script shims keep NVR-aware mods running cleanly |
 | OneTweak But Really Updated | `2.1.0.4` | `VLK Base` | `Native Built-In (64-bit Bevy)` | 32-bit/D3D9 engine patch natively superseded by NVForever's 64-bit Bevy/Vulkan runtime |
 | [Preferred Pathing Combat Fix](https://www.nexusmods.com/newvegas/mods/84178) | `1.0` | `VLK Base` | `Native Built-In (64-bit Bevy)` | Combat pathing handled natively by NVForever fnv-nav / fnv-ai pathfinder |
@@ -596,7 +596,7 @@ These 32-bit/D3D9 patches and external shader injectors are present in the Vorte
 | [Ultrawide Black Box Fix](https://www.nexusmods.com/newvegas/mods/68621) | `1.0` | `VLK Base` | `Native Built-In (64-bit Bevy)` | Native ultrawide / arbitrary aspect-ratio viewport support built into NVForever |
 | [Vanilla Plus Particles](https://www.nexusmods.com/newvegas/mods/94073) | `1.0.3` | `VLK Base` | `Native Built-In (64-bit Bevy)` | Particle shading & lighting handled natively by NVForever Bevy renderer |
 | [Vanilla Plus Terrain](https://www.nexusmods.com/newvegas/mods/92519) | `1.0.2` | `VLK Base` | `Native Built-In (64-bit Bevy)` | Terrain shading & biplanar/parallax blending handled natively by NVForever terrain renderer |
-| [VATS Lag Fix](https://www.nexusmods.com/newvegas/mods/84823) | `1.0` | `VLK Base` | `Native Built-In (64-bit Bevy)` |  |
+| [VATS Lag Fix](https://www.nexusmods.com/newvegas/mods/84823) | `1.0` | `VLK Base` | `Native Built-In (64-bit Bevy)` | |
 | [Viewmodel Shading Fix - NVSE](https://www.nexusmods.com/newvegas/mods/84781) | `2.2` | `VLK Base` | `Native Built-In (64-bit Bevy)` | First-person viewmodel lighting handled natively by NVForever Bevy PBR/Physical Lighting |
 | [Viewmodel Shake Fix - NVSE](https://www.nexusmods.com/newvegas/mods/84443) | `1.21` | `VLK Updated` | `Native Built-In (64-bit Bevy)` | 32-bit/D3D9 engine patch natively superseded by NVForever's 64-bit Bevy/Vulkan runtime |
 | [zlib Updated - NVSE](https://www.nexusmods.com/newvegas/mods/85267) | `1.1` | `VLK Base` | `Native Built-In (64-bit Bevy)` | 32-bit/D3D9 engine patch natively superseded by NVForever's 64-bit Bevy/Vulkan runtime |
@@ -612,50 +612,50 @@ Grouped by mod payload type so every installed package, its origin relative to V
 
 | Mod | Version | Origin | Mod Type | Support & Verification Status | Notes |
 |---|---|---|---|---|---|
-| [ActorCause Save Bloat Fix](https://www.nexusmods.com/newvegas/mods/80666) | `1.0` | `VLK Base` | `NVSE / Engine DLL` | `Native Built-In (64-bit Bevy)` |  |
+| [ActorCause Save Bloat Fix](https://www.nexusmods.com/newvegas/mods/80666) | `1.0` | `VLK Base` | `NVSE / Engine DLL` | `Native Built-In (64-bit Bevy)` | |
 | [Anh - NVSE](https://www.nexusmods.com/newvegas/mods/74012) | `v1.3.1` | `VLK Base` | `NVSE / Engine DLL` | `Verified Live (Action-Parity)` | AnhNVSE math & utility functions + GetPluginVersion verified live on 255-plugin TTW |
 | [Audio Region Fix - NVSE](https://www.nexusmods.com/newvegas/mods/91241) | `1.3.2` | `VLK Base` | `NVSE / Engine DLL` | `Native Built-In (64-bit Bevy)` | Audio region handling superseded natively by NVForever audio engine |
-| [Base Object Swapper (BOS)](https://www.nexusmods.com/newvegas/mods/83934) | `2.0.0` | `VLK Updated` | `NVSE / Engine DLL` | `Verified Live (Action-Parity)` |  |
-| [Basic Console Autocomplete](https://www.nexusmods.com/newvegas/mods/82098) | `1.0` | `VLK Base` | `NVSE / Engine DLL` | `Verified Live (Action-Parity)` |  |
-| [Better Caravan](https://www.nexusmods.com/newvegas/mods/81002) | `1.9` | `VLK Updated` | `NVSE / Engine DLL` | `Verified Live (Action-Parity)` |  |
-| [Better Flashlight NVSE](https://www.nexusmods.com/newvegas/mods/98905) | `1.1.6` | `Added` | `NVSE / Engine DLL` | `Verified Live (Action-Parity)` |  |
+| [Base Object Swapper (BOS)](https://www.nexusmods.com/newvegas/mods/83934) | `2.0.0` | `VLK Updated` | `NVSE / Engine DLL` | `Verified Live (Action-Parity)` | |
+| [Basic Console Autocomplete](https://www.nexusmods.com/newvegas/mods/82098) | `1.0` | `VLK Base` | `NVSE / Engine DLL` | `Verified Live (Action-Parity)` | |
+| [Better Caravan](https://www.nexusmods.com/newvegas/mods/81002) | `1.9` | `VLK Updated` | `NVSE / Engine DLL` | `Verified Live (Action-Parity)` | |
+| [Better Flashlight NVSE](https://www.nexusmods.com/newvegas/mods/98905) | `1.1.6` | `Added` | `NVSE / Engine DLL` | `Verified Live (Action-Parity)` | |
 | [Book Menu Restored](https://www.nexusmods.com/newvegas/mods/67278) | `1.3` | `VLK Base` | `NVSE / Engine DLL` | `Verified Live (Action-Parity)` | Standalone BookMenu (1026) viewer & note reading verified live on 255-plugin TTW |
 | [Bullet Snap - ReRedux](https://www.nexusmods.com/newvegas/mods/89474) | `1.2` | `VLK Base` | `NVSE / Engine DLL` | `Verified Live (Action-Parity)` | Bullet Snap near-miss audio cues (General & HighCaliber) verified live on 255-plugin TTW |
 | CastImmediate Spell Context Compatibility Guard | `2026.10.21.1` | `Added` | `NVSE / Engine DLL` | `Native Built-In (64-bit Bevy)` | 32-bit FalloutNV.exe crash guard / memory helper natively obsolete on 64-bit Rust/Bevy NVForever |
 | [Cell Offset Generator - NVSE](https://www.nexusmods.com/newvegas/mods/92182) | `1.08` | `VLK Base` | `NVSE / Engine DLL` | `Native Built-In (64-bit Bevy)` | Cell offset streaming superseded natively by NVForever 64-bit world streaming |
-| [Climate Control - NVSE](https://www.nexusmods.com/newvegas/mods/77205) | `1.0` | `VLK Base` | `NVSE / Engine DLL` | `Verified Live (Action-Parity)` |  |
-| [Cloud Upgrade](https://www.nexusmods.com/newvegas/mods/79612) | `1.0` | `VLK Base` | `NVSE / Engine DLL` | `Verified Live (Action-Parity)` |  |
+| [Climate Control - NVSE](https://www.nexusmods.com/newvegas/mods/77205) | `1.0` | `VLK Base` | `NVSE / Engine DLL` | `Verified Live (Action-Parity)` | |
+| [Cloud Upgrade](https://www.nexusmods.com/newvegas/mods/79612) | `1.0` | `VLK Base` | `NVSE / Engine DLL` | `Verified Live (Action-Parity)` | |
 | [Combat Lag Fix](https://www.nexusmods.com/newvegas/mods/71973) | `1.0` | `VLK Base` | `NVSE / Engine DLL` | `Native Built-In (64-bit Bevy)` | 32-bit/D3D9 engine patch natively superseded by NVForever's 64-bit Bevy/Vulkan runtime |
-| [Console Paste Support](https://www.nexusmods.com/newvegas/mods/65906) | `2.3` | `VLK Base` | `NVSE / Engine DLL` | `Native Built-In (64-bit Bevy)` |  |
+| [Console Paste Support](https://www.nexusmods.com/newvegas/mods/65906) | `2.3` | `VLK Base` | `NVSE / Engine DLL` | `Native Built-In (64-bit Bevy)` | |
 | [Crash Logger](https://www.nexusmods.com/newvegas/mods/82540) | `5.17a` | `Added` | `NVSE / Engine DLL` | `Native Built-In (64-bit Bevy)` | 32-bit/D3D9 engine patch natively superseded by NVForever's 64-bit Bevy/Vulkan runtime |
 | [Cursor Unilaterally Matched (NVSE) - Vanilla](https://www.nexusmods.com/newvegas/mods/72934) | `1.0` | `VLK Base` | `NVSE / Engine DLL` | `Native Built-In (64-bit Bevy)` | Consistent cursor scaling handled natively by NVForever UI/window input |
-| [Depth of Field Fix](https://www.nexusmods.com/newvegas/mods/81200) | `1.2` | `VLK Base` | `NVSE / Engine DLL` | `Native Built-In (64-bit Bevy)` |  |
+| [Depth of Field Fix](https://www.nexusmods.com/newvegas/mods/81200) | `1.2` | `VLK Base` | `NVSE / Engine DLL` | `Native Built-In (64-bit Bevy)` | |
 | [Depth Resolve - NVSE](https://www.nexusmods.com/newvegas/mods/93991) | `1.3.1` | `VLK Updated` | `NVSE / Engine DLL` | `Native Built-In (64-bit Bevy)` | 32-bit/D3D9 engine patch natively superseded by NVForever's 64-bit Bevy/Vulkan runtime |
-| [Engine Optimizations](https://www.nexusmods.com/newvegas/mods/80993) | `1.0` | `VLK Base` | `NVSE / Engine DLL` | `Native Built-In (64-bit Bevy)` |  |
+| [Engine Optimizations](https://www.nexusmods.com/newvegas/mods/80993) | `1.0` | `VLK Base` | `NVSE / Engine DLL` | `Native Built-In (64-bit Bevy)` | |
 | [Exterior Emittance Fix - NVSE](https://www.nexusmods.com/newvegas/mods/80443) | `1.31` | `VLK Updated` | `NVSE / Engine DLL` | `Native Built-In (64-bit Bevy)` | 32-bit/D3D9 engine patch natively superseded by NVForever's 64-bit Bevy/Vulkan runtime |
-| [FNV Mod Limit Fix - MLF](https://www.nexusmods.com/newvegas/mods/68714) | `7` | `VLK Updated` | `NVSE / Engine DLL` | `Native Built-In (64-bit Bevy)` |  |
-| [Fog-based Object Culling](https://www.nexusmods.com/newvegas/mods/79516) | `2` | `VLK Base` | `NVSE / Engine DLL` | `Native Built-In (64-bit Bevy)` |  |
+| [FNV Mod Limit Fix - MLF](https://www.nexusmods.com/newvegas/mods/68714) | `7` | `VLK Updated` | `NVSE / Engine DLL` | `Native Built-In (64-bit Bevy)` | |
+| [Fog-based Object Culling](https://www.nexusmods.com/newvegas/mods/79516) | `2` | `VLK Base` | `NVSE / Engine DLL` | `Native Built-In (64-bit Bevy)` | |
 | [High Res Local Maps](https://www.nexusmods.com/newvegas/mods/77963) | `1.2` | `VLK Updated` | `NVSE / Engine DLL` | `Verified Live (Action-Parity)` | HighResLocalMaps.ini iResScale & scaled cold Local Map outline budget verified live on 255-plugin TTW |
 | [High Res Local Maps](https://www.nexusmods.com/newvegas/mods/77963) | `1.2` | `VLK Base` | `NVSE / Engine DLL` | `Verified Live (Action-Parity)` | HighResLocalMaps.ini iResScale & scaled cold Local Map outline budget verified live on 255-plugin TTW |
 | [High Resolution Bloom](https://www.nexusmods.com/newvegas/mods/77933) | `6` | `VLK Base` | `NVSE / Engine DLL` | `Native Built-In (64-bit Bevy)` | High-resolution bloom handled natively by NVForever Bevy HDR bloom pipeline |
 | [High Resolution Screens](https://www.nexusmods.com/newvegas/mods/77989) | `1.2` | `VLK Updated` | `NVSE / Engine DLL` | `Native Built-In (64-bit Bevy)` | 32-bit/D3D9 engine patch natively superseded by NVForever's 64-bit Bevy/Vulkan runtime |
 | [High Resolution Water Fog](https://www.nexusmods.com/newvegas/mods/78400) | `1.2` | `VLK Updated` | `NVSE / Engine DLL` | `Native Built-In (64-bit Bevy)` | 32-bit/D3D9 engine patch natively superseded by NVForever's 64-bit Bevy/Vulkan runtime |
-| [hNVSE](https://www.nexusmods.com/newvegas/mods/85748) | `1.2` | `VLK Base` | `NVSE / Engine DLL` | `Verified Live (Action-Parity)` |  |
-| [Improved Console - NVSE](https://www.nexusmods.com/newvegas/mods/70801) | `3` | `VLK Base` | `NVSE / Engine DLL` | `Verified Live (Action-Parity)` |  |
-| [JIP LN NVSE Plugin](https://www.nexusmods.com/newvegas/mods/58277) | `57.30` | `VLK Base` | `NVSE / Engine DLL` | `Verified Live (Action-Parity)` |  |
-| [JohnnyGuitar - NVSE](https://www.nexusmods.com/newvegas/mods/66927) | `5.28` | `VLK Updated` | `NVSE / Engine DLL` | `Verified Live (Action-Parity)` |  |
-| [kNVSE Animation Plugin](https://www.nexusmods.com/newvegas/mods/71336) | `37` | `VLK Base` | `NVSE / Engine DLL` | `Verified Live (Action-Parity)` |  |
+| [hNVSE](https://www.nexusmods.com/newvegas/mods/85748) | `1.2` | `VLK Base` | `NVSE / Engine DLL` | `Verified Live (Action-Parity)` | |
+| [Improved Console - NVSE](https://www.nexusmods.com/newvegas/mods/70801) | `3` | `VLK Base` | `NVSE / Engine DLL` | `Verified Live (Action-Parity)` | |
+| [JIP LN NVSE Plugin](https://www.nexusmods.com/newvegas/mods/58277) | `57.30` | `VLK Base` | `NVSE / Engine DLL` | `Verified Live (Action-Parity)` | |
+| [JohnnyGuitar - NVSE](https://www.nexusmods.com/newvegas/mods/66927) | `5.28` | `VLK Updated` | `NVSE / Engine DLL` | `Verified Live (Action-Parity)` | |
+| [kNVSE Animation Plugin](https://www.nexusmods.com/newvegas/mods/71336) | `37` | `VLK Base` | `NVSE / Engine DLL` | `Verified Live (Action-Parity)` | |
 | [LOD Fixes and Improvements - NVSE - Main File](https://www.nexusmods.com/newvegas/mods/84171) | `1.33` | `VLK Base` | `NVSE / Engine DLL` | `Native Built-In (64-bit Bevy)` | LOD rendering & precision handled natively by NVForever 64-bit Bevy terrain/LOD renderer |
 | [LOD Flicker Fix - NVSE](https://www.nexusmods.com/newvegas/mods/91705) | `1.2.1` | `VLK Base` | `NVSE / Engine DLL` | `Native Built-In (64-bit Bevy)` | 32-bit/D3D9 engine patch natively superseded by NVForever's 64-bit Bevy/Vulkan runtime |
-| [LStewieAL's Tweaks and Engine Fixes](https://www.nexusmods.com/newvegas/mods/66347) | `10.05` | `VLK Updated` | `NVSE / Engine DLL` | `Verified Live (Action-Parity)` |  |
+| [LStewieAL's Tweaks and Engine Fixes](https://www.nexusmods.com/newvegas/mods/66347) | `10.05` | `VLK Updated` | `NVSE / Engine DLL` | `Verified Live (Action-Parity)` | |
 | [Main Menu Volume Fix](https://www.nexusmods.com/newvegas/mods/94470) | `1` | `VLK Base` | `NVSE / Engine DLL` | `Native Built-In (64-bit Bevy)` | Main menu volume scaling handled natively by NVForever audio mixer |
-| [Man On Fire NVSE](https://www.nexusmods.com/newvegas/mods/94962) | `1.0.1` | `Added` | `NVSE / Engine DLL` | `Verified Live (Action-Parity)` |  |
-| [Modern Minimap](https://www.nexusmods.com/newvegas/mods/90574) | `4.2.1` | `Added` | `NVSE / Engine DLL` | `Verified Live (Action-Parity)` |  |
-| [Moonlight - NVSE](https://www.nexusmods.com/newvegas/mods/77683) | `2.00` | `VLK Base` | `NVSE / Engine DLL` | `Verified Live (Action-Parity)` |  |
-| [Muzzle Flash Light Fix](https://www.nexusmods.com/newvegas/mods/81201) | `2` | `VLK Updated` | `NVSE / Engine DLL` | `Native Built-In (64-bit Bevy)` |  |
+| [Man On Fire NVSE](https://www.nexusmods.com/newvegas/mods/94962) | `1.0.1` | `Added` | `NVSE / Engine DLL` | `Verified Live (Action-Parity)` | |
+| [Modern Minimap](https://www.nexusmods.com/newvegas/mods/90574) | `4.2.1` | `Added` | `NVSE / Engine DLL` | `Verified Live (Action-Parity)` | |
+| [Moonlight - NVSE](https://www.nexusmods.com/newvegas/mods/77683) | `2.00` | `VLK Base` | `NVSE / Engine DLL` | `Verified Live (Action-Parity)` | |
+| [Muzzle Flash Light Fix](https://www.nexusmods.com/newvegas/mods/81201) | `2` | `VLK Updated` | `NVSE / Engine DLL` | `Native Built-In (64-bit Bevy)` | |
 | New Vegas Reloaded 4.4.1 | `4.4.1` | `Added` | `NVSE / Engine DLL` | `Out of Scope (Native Alt)` | D3D9 shader injector superseded by NVForever native Physical Lighting (RTGI/SSGI/GTAO/Froxel/Clouds); NVR*Setting* script shims keep NVR-aware mods running cleanly |
 | [New Vegas Script Extender (xNVSE)](https://www.nexusmods.com/newvegas/mods/67883) | `6.4.9` | `VLK Updated` | `NVSE / Engine DLL` | `Verified Live (Action-Parity)` | xNVSE 6.4.9 script compiler, VM, UDFs, arrays, string_vars, and plugin APIs verified live |
-| [New Vegas Tick Fix (NVTF)](https://www.nexusmods.com/newvegas/mods/66537) | `10.61` | `VLK Base` | `NVSE / Engine DLL` | `Native Built-In (64-bit Bevy)` |  |
+| [New Vegas Tick Fix (NVTF)](https://www.nexusmods.com/newvegas/mods/66537) | `10.61` | `VLK Base` | `NVSE / Engine DLL` | `Native Built-In (64-bit Bevy)` | |
 | NVR 4.4.0 | `—` | `VLK Base` | `NVSE / Engine DLL` | `Out of Scope (Native Alt)` | D3D9 shader injector superseded by NVForever native Physical Lighting (RTGI/SSGI/GTAO/Froxel/Clouds); NVR*Setting* script shims keep NVR-aware mods running cleanly |
 | OneTweak But Really Updated | `2.1.0.4` | `VLK Base` | `NVSE / Engine DLL` | `Native Built-In (64-bit Bevy)` | 32-bit/D3D9 engine patch natively superseded by NVForever's 64-bit Bevy/Vulkan runtime |
 | Custom TTW Inventory Search & Engine Helper Pack | `2026.10.19.1` | `Added` | `NVSE / Engine DLL` | `Verified Live (Action-Parity)` | Tiled Pip-Boy Ctrl+F inventory search verified live; bundled 32-bit engine helper DLLs are natively obsolete on 64-bit NVForever |
@@ -665,23 +665,23 @@ Grouped by mod payload type so every installed package, its origin relative to V
 | Queued Texture Type Compatibility Guard | `2026.10.26.1` | `Added` | `NVSE / Engine DLL` | `Native Built-In (64-bit Bevy)` | 32-bit FalloutNV.exe crash guard / memory helper natively obsolete on 64-bit Rust/Bevy NVForever |
 | [Real Time Reflections](https://www.nexusmods.com/newvegas/mods/82343) | `1.3.8` | `Added` | `NVSE / Engine DLL` | `Native Built-In (64-bit Bevy)` | Screen-space & planar reflections handled natively by NVForever Physical Lighting SSR/water |
 | [Shader Loader - NVSE](https://www.nexusmods.com/newvegas/mods/87814) | `1.40` | `VLK Updated` | `NVSE / Engine DLL` | `Native Built-In (64-bit Bevy)` | 32-bit/D3D9 engine patch natively superseded by NVForever's 64-bit Bevy/Vulkan runtime |
-| [ShowOff xNVSE](https://www.nexusmods.com/newvegas/mods/72541) | `1.84` | `VLK Updated` | `NVSE / Engine DLL` | `Verified Live (Action-Parity)` |  |
+| [ShowOff xNVSE](https://www.nexusmods.com/newvegas/mods/72541) | `1.84` | `VLK Updated` | `NVSE / Engine DLL` | `Verified Live (Action-Parity)` | |
 | [Slow Motion Physics Fix - NVSE](https://www.nexusmods.com/newvegas/mods/94865) | `1.1.0` | `VLK Base` | `NVSE / Engine DLL` | `Native Built-In (64-bit Bevy)` | Time-scaled physics stepping handled natively by NVForever Rapier3D physics |
-| [Sound Extender](https://www.nexusmods.com/newvegas/mods/78637) | `1.0` | `VLK Base` | `NVSE / Engine DLL` | `Verified Live (Action-Parity)` |  |
-| [SUP NVSE Plugin](https://www.nexusmods.com/newvegas/mods/73160) | `8.55` | `VLK Base` | `NVSE / Engine DLL` | `Verified Live (Action-Parity)` |  |
+| [Sound Extender](https://www.nexusmods.com/newvegas/mods/78637) | `1.0` | `VLK Base` | `NVSE / Engine DLL` | `Verified Live (Action-Parity)` | |
+| [SUP NVSE Plugin](https://www.nexusmods.com/newvegas/mods/73160) | `8.55` | `VLK Base` | `NVSE / Engine DLL` | `Verified Live (Action-Parity)` | |
 | Texture Lifetime Diagnostic Observer | `2026.10.26.1` | `Added` | `NVSE / Engine DLL` | `Native Built-In (64-bit Bevy)` | 32-bit FalloutNV.exe crash guard / memory helper natively obsolete on 64-bit Rust/Bevy NVForever |
 | [The Long 15 - NCR Expansion](https://www.nexusmods.com/newvegas/mods/94306) | `1.4` | `VLK Updated` | `NVSE / Engine DLL` | `Verified Live (Action-Parity)` | The Long 15 NCR Expansion worldspace/quests + BookMenuRestored support verified live |
-| [The Mod Configuration Menu (MCM) - FOMOD](https://www.nexusmods.com/newvegas/mods/42507) | `1.5.1` | `VLK Base` | `NVSE / Engine DLL` | `Verified Live (Action-Parity)` |  |
+| [The Mod Configuration Menu (MCM) - FOMOD](https://www.nexusmods.com/newvegas/mods/42507) | `1.5.1` | `VLK Base` | `NVSE / Engine DLL` | `Verified Live (Action-Parity)` | |
 | [TTW NVSE Plugin](https://www.nexusmods.com/newvegas/mods/77415) | `3.3.3b` | `VLK Base` | `NVSE / Engine DLL` | `Native Built-In (64-bit Bevy)` | Covered & audited verified_live in Wave 1 (ttw_nvse); duplicate Wave 2 extender entry |
 | TTW Twin Hideouts, Redux, Sigma Squads and NVSE Menu Integration | `2026.10.21.1` | `Added` | `NVSE / Engine DLL` | `Verified in Live 255-Plugin TTW` | ESP/asset integration active in live 255-plugin TTW; 32-bit NVSEModMenu.dll superseded by NVForever's native MCM/Settings UI |
-| [UIO - User Interface Organizer](https://www.nexusmods.com/newvegas/mods/57174) | `2.30` | `VLK Base` | `NVSE / Engine DLL` | `Verified Live (Action-Parity)` |  |
+| [UIO - User Interface Organizer](https://www.nexusmods.com/newvegas/mods/57174) | `2.30` | `VLK Base` | `NVSE / Engine DLL` | `Verified Live (Action-Parity)` | |
 | [Ultrawide Black Box Fix](https://www.nexusmods.com/newvegas/mods/68621) | `1.0` | `VLK Base` | `NVSE / Engine DLL` | `Native Built-In (64-bit Bevy)` | Native ultrawide / arbitrary aspect-ratio viewport support built into NVForever |
 | [Vanilla Plus Particles](https://www.nexusmods.com/newvegas/mods/94073) | `1.0.3` | `VLK Base` | `NVSE / Engine DLL` | `Native Built-In (64-bit Bevy)` | Particle shading & lighting handled natively by NVForever Bevy renderer |
 | [Vanilla Plus Terrain](https://www.nexusmods.com/newvegas/mods/92519) | `1.0.2` | `VLK Base` | `NVSE / Engine DLL` | `Native Built-In (64-bit Bevy)` | Terrain shading & biplanar/parallax blending handled natively by NVForever terrain renderer |
-| [VATS Lag Fix](https://www.nexusmods.com/newvegas/mods/84823) | `1.0` | `VLK Base` | `NVSE / Engine DLL` | `Native Built-In (64-bit Bevy)` |  |
+| [VATS Lag Fix](https://www.nexusmods.com/newvegas/mods/84823) | `1.0` | `VLK Base` | `NVSE / Engine DLL` | `Native Built-In (64-bit Bevy)` | |
 | [Viewmodel Shading Fix - NVSE](https://www.nexusmods.com/newvegas/mods/84781) | `2.2` | `VLK Base` | `NVSE / Engine DLL` | `Native Built-In (64-bit Bevy)` | First-person viewmodel lighting handled natively by NVForever Bevy PBR/Physical Lighting |
 | [Viewmodel Shake Fix - NVSE](https://www.nexusmods.com/newvegas/mods/84443) | `1.21` | `VLK Updated` | `NVSE / Engine DLL` | `Native Built-In (64-bit Bevy)` | 32-bit/D3D9 engine patch natively superseded by NVForever's 64-bit Bevy/Vulkan runtime |
-| [yUI](https://www.nexusmods.com/newvegas/mods/74357) | `1.4d` | `Added` | `NVSE / Engine DLL` | `Verified Live (Action-Parity)` |  |
+| [yUI](https://www.nexusmods.com/newvegas/mods/74357) | `1.4d` | `Added` | `NVSE / Engine DLL` | `Verified Live (Action-Parity)` | |
 | [zlib Updated - NVSE](https://www.nexusmods.com/newvegas/mods/85267) | `1.1` | `VLK Base` | `NVSE / Engine DLL` | `Native Built-In (64-bit Bevy)` | 32-bit/D3D9 engine patch natively superseded by NVForever's 64-bit Bevy/Vulkan runtime |
 
 </details>
@@ -698,12 +698,12 @@ Grouped by mod payload type so every installed package, its origin relative to V
 | [Another Millenia](https://www.nexusmods.com/newvegas/mods/76133) | `2.7` | `VLK Base` | `UI / HUD + Plugin` | `Verified Live (Action-Parity)` | 16/16 NVSE + 2/2 SR + 5/5 UDF + Beretta 92FS 3D 1P mesh + live shot + cold --load (0 errors) |
 | [Another Millenia - Update 2.7a](https://www.nexusmods.com/newvegas/mods/76133) | `2.7a` | `VLK Base` | `UI / HUD XML` | `Verified Live (Action-Parity)` | 16/16 NVSE + 2/2 SR + 5/5 UDF + Beretta 92FS 3D 1P mesh + live shot + cold --load (0 errors) |
 | [Assorted ySI Ex Mod Patches](https://www.nexusmods.com/newvegas/mods/84352) | `1.02` | `Added` | `UI / HUD XML` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
-| [B42 Descriptions](https://www.nexusmods.com/newvegas/mods/68049) | `0.3` | `VLK Base` | `UI / HUD + Plugin` | `Verified Live (Action-Parity)` |  |
-| [B42 Inspect](https://www.nexusmods.com/newvegas/mods/71624) | `1.02` | `VLK Base` | `UI / HUD + Plugin` | `Verified Live (Action-Parity)` |  |
-| [B42 Melee Bash](https://www.nexusmods.com/newvegas/mods/68055) | `0.6b` | `VLK Base` | `UI / HUD + Plugin` | `Verified Live (Action-Parity)` |  |
+| [B42 Descriptions](https://www.nexusmods.com/newvegas/mods/68049) | `0.3` | `VLK Base` | `UI / HUD + Plugin` | `Verified Live (Action-Parity)` | |
+| [B42 Inspect](https://www.nexusmods.com/newvegas/mods/71624) | `1.02` | `VLK Base` | `UI / HUD + Plugin` | `Verified Live (Action-Parity)` | |
+| [B42 Melee Bash](https://www.nexusmods.com/newvegas/mods/68055) | `0.6b` | `VLK Base` | `UI / HUD + Plugin` | `Verified Live (Action-Parity)` | |
 | [B42 Notify - Corner Messages Overhaul - ESPless](https://www.nexusmods.com/newvegas/mods/80085) | `0.2b` | `VLK Base` | `UI / HUD XML` | `Verified Live (Action-Parity)` | gl_B42Notify.txt hides vanilla banner + renders stacked green Vault Boy icons & full item text + clean dismiss (0 errors) |
-| [B42 Optics](https://www.nexusmods.com/newvegas/mods/81641) | `0.21b` | `Added` | `UI / HUD XML` | `Verified Live (Action-Parity)` |  |
-| [B42 Quickthrow](https://www.nexusmods.com/newvegas/mods/66686) | `3.1b` | `VLK Base` | `UI / HUD + Plugin` | `Verified Live (Action-Parity)` |  |
+| [B42 Optics](https://www.nexusmods.com/newvegas/mods/81641) | `0.21b` | `Added` | `UI / HUD XML` | `Verified Live (Action-Parity)` | |
+| [B42 Quickthrow](https://www.nexusmods.com/newvegas/mods/66686) | `3.1b` | `VLK Base` | `UI / HUD + Plugin` | `Verified Live (Action-Parity)` | |
 | [Barter Categories Icons](https://www.nexusmods.com/newvegas/mods/87508) | `0.1.8` | `Added` | `UI / HUD XML` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
 | [Clean Vanilla Hud](https://www.nexusmods.com/newvegas/mods/70001) | `1.01` | `VLK Base` | `UI / HUD XML` | `Verified Live (Action-Parity)` | Loose XML/DDS HUD overrides + Pip-Boy + F5 cold --load verified live in 3/3 PNGs (0 engine errors) |
 | [Colorful Icons Support](https://www.nexusmods.com/newvegas/mods/85075) | `2.3` | `Added` | `UI / HUD XML` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
@@ -721,11 +721,11 @@ Grouped by mod payload type so every installed package, its origin relative to V
 | [Hit - Misc - Animated Instruments and More](https://www.nexusmods.com/newvegas/mods/94995) | `1.03` | `VLK Base` | `UI / HUD + Plugin` | `Verified in Live 255-Plugin TTW` | Active plugin(s): HitMisc.esp |
 | [hkyss Realtime Pipboy HUD 1.4](https://www.nexusmods.com/newvegas/mods/98839) | `1.4` | `Added` | `UI / HUD XML` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
 | [hkyss Realtime Pipboy Quests 1.4](https://www.nexusmods.com/newvegas/mods/98837) | `1.4` | `Added` | `UI / HUD XML` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
-| [ISControl Enabler and Ironsights Adjuster (ESPless)](https://www.nexusmods.com/newvegas/mods/75417) | `2.3` | `VLK Base` | `UI / HUD XML` | `Verified Live (Action-Parity)` |  |
+| [ISControl Enabler and Ironsights Adjuster (ESPless)](https://www.nexusmods.com/newvegas/mods/75417) | `2.3` | `VLK Base` | `UI / HUD XML` | `Verified Live (Action-Parity)` | |
 | [Item Cards](https://www.nexusmods.com/newvegas/mods/85868) | `3.3.5` | `Added` | `UI / HUD XML` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
-| [Just Assorted Mods (JAM)](https://www.nexusmods.com/newvegas/mods/66666) | `4.6` | `VLK Base` | `UI / HUD + Plugin` | `Verified Live (Action-Parity)` |  |
+| [Just Assorted Mods (JAM)](https://www.nexusmods.com/newvegas/mods/66666) | `4.6` | `VLK Base` | `UI / HUD + Plugin` | `Verified Live (Action-Parity)` | |
 | [Local Map Overhaul](https://www.nexusmods.com/newvegas/mods/88533) | `3.1.0` | `Added` | `UI / HUD XML` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
-| [Main And Pause Menus Overhaul (MAPMO)](https://www.nexusmods.com/newvegas/mods/74365) | `6.4` | `VLK Updated` | `UI / HUD + Plugin` | `Verified Live (Action-Parity)` |  |
+| [Main And Pause Menus Overhaul (MAPMO)](https://www.nexusmods.com/newvegas/mods/74365) | `6.4` | `VLK Updated` | `UI / HUD + Plugin` | `Verified Live (Action-Parity)` | |
 | [Modern Help Menu](https://www.nexusmods.com/newvegas/mods/94135) | `1.0.6` | `VLK Updated` | `UI / HUD XML` | `Verified Live (Action-Parity)` | Modern Help Menu 6 category rows + Search/Back overlay rendered cleanly with Esc close & F5 cold --load (0 errors) |
 | [Modern Night Vision](https://www.nexusmods.com/newvegas/mods/84991) | `5.1.2` | `Added` | `UI / HUD XML` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
 | [Nova Arizona - A Legion Lands Expansion](https://www.nexusmods.com/newvegas/mods/85915) | `0.27` | `VLK Base` | `UI / HUD + Plugin` | `Verified Live (Action-Parity)` | 198,797 records + custom AZBaseCampWarRoomINT with Centurion Thrax & Red Rivers live & post-F5 cold --load (0 errors) |
@@ -734,7 +734,7 @@ Grouped by mod payload type so every installed package, its origin relative to V
 | Personal TTW Crafting Icon Fix | `1.0` | `Added` | `UI / HUD XML` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
 | Personal TTW Detailed Categories and Night Vision | `1.0` | `Added` | `UI / HUD XML` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
 | Personal TTW Fallout Categories and Controls | `2.1` | `Added` | `UI / HUD XML` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
-| [Pip-Boy UI Tweaks](https://www.nexusmods.com/newvegas/mods/85343) | `5.2.4` | `Added` | `UI / HUD XML` | `Verified Live (Action-Parity)` |  |
+| [Pip-Boy UI Tweaks](https://www.nexusmods.com/newvegas/mods/85343) | `5.2.4` | `Added` | `UI / HUD XML` | `Verified Live (Action-Parity)` | |
 | [Quality of Life (QOL)](https://www.nexusmods.com/newvegas/mods/87280) | `1.20d` | `VLK Updated` | `UI / HUD XML` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
 | [Quick Select](https://www.nexusmods.com/newvegas/mods/82249) | `2.2.3-hotfix` | `Added` | `UI / HUD XML` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
 | [Quickthrow Stylized FNV Icons](https://www.nexusmods.com/newvegas/mods/66876) | `1.1` | `VLK Base` | `UI / HUD XML` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
@@ -743,7 +743,7 @@ Grouped by mod payload type so every installed package, its origin relative to V
 | [Sierra Madre Vending Machine Quest](https://www.nexusmods.com/newvegas/mods/77512) | `2.1` | `VLK Base` | `UI / HUD + Plugin` | `Verified in Live 255-Plugin TTW` | Active plugin(s): SinkDeadMoneyMachineUpgrade.esp |
 | [Sleep Wait Hardcore Needs](https://www.nexusmods.com/newvegas/mods/85148) | `3.0.1` | `VLK Base` | `UI / HUD XML` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
 | [The Mod Configuration Menu (MCM) - Extender](https://www.nexusmods.com/newvegas/mods/93642) | `1.6.3` | `VLK Updated` | `UI / HUD XML` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
-| [Titans of The New West (TOTNW)](https://www.nexusmods.com/newvegas/mods/78688) | `2.1.51d` | `VLK Updated` | `UI / HUD + Plugin` | `Verified Live (Action-Parity)` |  |
+| [Titans of The New West (TOTNW)](https://www.nexusmods.com/newvegas/mods/78688) | `2.1.51d` | `VLK Updated` | `UI / HUD + Plugin` | `Verified Live (Action-Parity)` | |
 | [True Condition](https://www.nexusmods.com/newvegas/mods/78796) | `2.0` | `VLK Base` | `UI / HUD XML` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
 | Vanilla UI+ (VUI+) v9.48 | `—` | `VLK Base` | `UI / HUD + Plugin` | `Verified in Live 255-Plugin TTW` | Active plugin(s): Vanilla UI Plus.esp |
 | [ySI - Additional Icons](https://www.nexusmods.com/newvegas/mods/92324) | `2.1` | `Added` | `UI / HUD XML` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
@@ -751,7 +751,7 @@ Grouped by mod payload type so every installed package, its origin relative to V
 | [ySI - Contextual Prompts](https://www.nexusmods.com/newvegas/mods/85117) | `2.9` | `Added` | `UI / HUD XML` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
 | [ySI - Crafting Recipe Tracking](https://www.nexusmods.com/newvegas/mods/96836) | `1.0.1` | `Added` | `UI / HUD XML` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
 | [ySI - Recipe Menu Support](https://www.nexusmods.com/newvegas/mods/95988) | `1.0` | `Added` | `UI / HUD XML` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
-| [ySI - Sorting Icons](https://www.nexusmods.com/newvegas/mods/74358) | `1.4b` | `Added` | `UI / HUD XML` | `Verified Live (Action-Parity)` |  |
+| [ySI - Sorting Icons](https://www.nexusmods.com/newvegas/mods/74358) | `1.4b` | `Added` | `UI / HUD XML` | `Verified Live (Action-Parity)` | |
 | [ySI Ammo HUD Icon](https://www.nexusmods.com/newvegas/mods/96281) | `1.1.0` | `Added` | `UI / HUD XML` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
 | [ySI Sorting - Extended NV-TTW](https://www.nexusmods.com/newvegas/mods/84352) | `1.38` | `Added` | `UI / HUD XML` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
 | [ZL Armaments Remastered](https://www.nexusmods.com/newvegas/mods/84213) | `2.601` | `Added` | `UI / HUD + Plugin` | `Verified Live (Action-Parity)` | 40/40 NVSE + Jericho 941 3D 1P mesh with tritium sights + live shot + cold --load (0 errors) |
@@ -774,15 +774,15 @@ Grouped by mod payload type so every installed package, its origin relative to V
 | [Ascended Microscope](https://www.nexusmods.com/newvegas/mods/85956) | `1.2` | `VLK Base` | `ESPless / ScriptRunner / INI` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
 | [Assorted Securitron Upgrades](https://www.nexusmods.com/newvegas/mods/87934) | `5.0` | `VLK Base` | `ESPless / ScriptRunner / INI` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
 | [aWRP WTH TTW scripts](https://www.nexusmods.com/newvegas/mods/93494) | `1.0` | `Added` | `ESPless / ScriptRunner / INI` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
-| [B42 Dropmag and One in the Chamber - CFWR Patch](https://www.nexusmods.com/newvegas/mods/75461) | `1.0` | `VLK Base` | `ESPless / ScriptRunner / INI` | `Verified Live (Action-Parity)` |  |
+| [B42 Dropmag and One in the Chamber - CFWR Patch](https://www.nexusmods.com/newvegas/mods/75461) | `1.0` | `VLK Base` | `ESPless / ScriptRunner / INI` | `Verified Live (Action-Parity)` | |
 | [B42 Dropmag Another Millenia Patch](https://www.nexusmods.com/newvegas/mods/79678) | `2.3b` | `VLK Base` | `ESPless / ScriptRunner / INI` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
 | [B42 Dropmag TTW Patches](https://www.nexusmods.com/newvegas/mods/78998) | `1.4` | `VLK Base` | `ESPless / ScriptRunner / INI` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
 | [B42 Dynamic Pip-Boy](https://www.nexusmods.com/newvegas/mods/90847) | `1.3` | `VLK Base` | `ESPless / ScriptRunner / INI` | `Verified Live (Action-Parity)` | ln_DynaBoy.txt + dynaboyN node + verified Pip-Boy bezel sway (50x-79x vs static) + cold --load (0 errors) |
-| [B42 Inject - Animated Item Use - ESPless](https://www.nexusmods.com/newvegas/mods/80437) | `0.15b` | `VLK Base` | `ESPless / ScriptRunner / INI` | `Verified Live (Action-Parity)` |  |
+| [B42 Inject - Animated Item Use - ESPless](https://www.nexusmods.com/newvegas/mods/80437) | `0.15b` | `VLK Base` | `ESPless / ScriptRunner / INI` | `Verified Live (Action-Parity)` | |
 | [B42 Interact](https://www.nexusmods.com/newvegas/mods/83119) | `0.17b` | `VLK Base` | `ESPless / ScriptRunner / INI` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
 | [B42 Loot - Animated Physical Item Pickup - ESPless](https://www.nexusmods.com/newvegas/mods/82369) | `0.16b` | `VLK Base` | `ESPless / ScriptRunner / INI` | `Verified Live (Action-Parity)` | B42 Loot 0.16b physical [E] pickup animation 0x00FE0002 (0.43 s) grabbing 10mm Pistol + post-F5 cold --load verified (0 errors) |
-| [B42 True Leaning - Q E](https://www.nexusmods.com/newvegas/mods/81872) | `0.20b` | `Added` | `ESPless / ScriptRunner / INI` | `Verified Live (Action-Parity)` |  |
-| [B42 Weapon Inertia](https://www.nexusmods.com/newvegas/mods/64335) | `1.5` | `VLK Updated` | `ESPless / ScriptRunner / INI` | `Verified Live (Action-Parity)` |  |
+| [B42 True Leaning - Q E](https://www.nexusmods.com/newvegas/mods/81872) | `0.20b` | `Added` | `ESPless / ScriptRunner / INI` | `Verified Live (Action-Parity)` | |
+| [B42 Weapon Inertia](https://www.nexusmods.com/newvegas/mods/64335) | `1.5` | `VLK Updated` | `ESPless / ScriptRunner / INI` | `Verified Live (Action-Parity)` | |
 | [Baseball Bats Ratified - TTW](https://www.nexusmods.com/newvegas/mods/94305) | `1.2` | `VLK Updated` | `ESPless / ScriptRunner / INI` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
 | [Beautiful Brains](https://www.nexusmods.com/newvegas/mods/88583) | `v1.1` | `VLK Base` | `ESPless / ScriptRunner / INI` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
 | [Begin Again - Dead Money Furniture Mesh Replacers](https://www.nexusmods.com/newvegas/mods/89174) | `v1.0` | `VLK Base` | `ESPless / ScriptRunner / INI` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
@@ -830,7 +830,7 @@ Grouped by mod payload type so every installed package, its origin relative to V
 | [Enhanced Animations - Pip-Boy](https://www.nexusmods.com/newvegas/mods/96088) | `1.21` | `VLK Updated` | `ESPless / ScriptRunner / INI` | `Verified Live (Action-Parity)` | gr_EAPipboy.txt + kNVSE EAPipboy pipboy.kf clip override (0.767s/1.233s) live & post-F5 cold --load (0 errors) |
 | [Enhanced Creatures](https://www.nexusmods.com/newvegas/mods/92824) | `1.11a` | `VLK Base` | `ESPless / ScriptRunner / INI` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
 | [Enhanced FOV - INI](https://www.nexusmods.com/newvegas/mods/92406) | `1.1` | `VLK Base` | `ESPless / ScriptRunner / INI` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
-| [Enhanced Movement - INI](https://www.nexusmods.com/newvegas/mods/85459) | `1.41` | `VLK Base` | `ESPless / ScriptRunner / INI` | `Verified Live (Action-Parity)` |  |
+| [Enhanced Movement - INI](https://www.nexusmods.com/newvegas/mods/85459) | `1.41` | `VLK Base` | `ESPless / ScriptRunner / INI` | `Verified Live (Action-Parity)` | |
 | [ETJ Miniguns - Vanilla Stats](https://www.nexusmods.com/newvegas/mods/78325) | `1.0` | `VLK Base` | `ESPless / ScriptRunner / INI` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
 | [Explosion Reactions](https://www.nexusmods.com/newvegas/mods/92667) | `1.5.0` | `VLK Base` | `ESPless / ScriptRunner / INI` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
 | [Fallout 4 style Mutant Ranks](https://www.nexusmods.com/newvegas/mods/93605) | `1.3` | `Added` | `ESPless / ScriptRunner / INI` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
@@ -855,10 +855,10 @@ Grouped by mod payload type so every installed package, its origin relative to V
 | [Hitman Wester Eggs - NVAO-G Vanilla](https://www.nexusmods.com/newvegas/mods/85488) | `1.1.2a` | `VLK Base` | `ESPless / ScriptRunner / INI` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
 | [Holo Panel Map](https://www.nexusmods.com/newvegas/mods/94922) | `1.081` | `Added` | `ESPless / ScriptRunner / INI` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
 | [I'm Not Done Crafting](https://www.nexusmods.com/newvegas/mods/86826) | `1.0` | `VLK Base` | `ESPless / ScriptRunner / INI` | `Verified Live (Action-Parity)` | gl_SD_CraftingRedraw.txt + CRAFT_CAT=0013B2C0 + live Antivenom craft keeping RecipeMenu open + cold --load (0 errors) |
-| [Iron Sights Aligned](https://www.nexusmods.com/newvegas/mods/81933) | `5.4` | `VLK Base` | `ESPless / ScriptRunner / INI` | `Verified Live (Action-Parity)` |  |
-| [Iron Sights Aligned - Mod Support](https://www.nexusmods.com/newvegas/mods/81933) | `2.4` | `VLK Updated` | `ESPless / ScriptRunner / INI` | `Verified Live (Action-Parity)` |  |
+| [Iron Sights Aligned](https://www.nexusmods.com/newvegas/mods/81933) | `5.4` | `VLK Base` | `ESPless / ScriptRunner / INI` | `Verified Live (Action-Parity)` | |
+| [Iron Sights Aligned - Mod Support](https://www.nexusmods.com/newvegas/mods/81933) | `2.4` | `VLK Updated` | `ESPless / ScriptRunner / INI` | `Verified Live (Action-Parity)` | |
 | [JIP Improved Recipe Menu ESPless](https://www.nexusmods.com/newvegas/mods/75920) | `1.20` | `VLK Base` | `ESPless / ScriptRunner / INI` | `Verified Live (Action-Parity)` | EnableImprovedRecipeMenu + ToggleCraftingMessages 0: remembers selection across re-open vs Stock reset + cold --load (0 errors) |
-| [JIP LN NVSE Plugin - INI](https://www.nexusmods.com/newvegas/mods/58277) | `56.24` | `VLK Base` | `ESPless / ScriptRunner / INI` | `Verified Live (Action-Parity)` |  |
+| [JIP LN NVSE Plugin - INI](https://www.nexusmods.com/newvegas/mods/58277) | `56.24` | `VLK Base` | `ESPless / ScriptRunner / INI` | `Verified Live (Action-Parity)` | |
 | [JLM Grab Tweak](https://www.nexusmods.com/newvegas/mods/83847) | `1.1.0` | `VLK Base` | `ESPless / ScriptRunner / INI` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
 | [JSRS Sound Mod 2.0 - DC Arsenal Patch](https://www.nexusmods.com/newvegas/mods/81167) | `2.0` | `VLK Base` | `ESPless / ScriptRunner / INI` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
 | [Just Assorted Mods (JAM) - VLK Settings](https://www.nexusmods.com/newvegas/mods/77434) | `1.03` | `VLK Base` | `ESPless / ScriptRunner / INI` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
@@ -939,7 +939,7 @@ Grouped by mod payload type so every installed package, its origin relative to V
 | [Sandstone Desert TTW alpha fixes](https://www.nexusmods.com/newvegas/mods/88796) | `1.03` | `Added` | `ESPless / ScriptRunner / INI` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
 | [Shot Up Signs](https://www.nexusmods.com/newvegas/mods/86128) | `2.0` | `VLK Base` | `ESPless / ScriptRunner / INI` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
 | [Shovel and Friend](https://www.nexusmods.com/newvegas/mods/80846) | `1.1a` | `VLK Base` | `ESPless / ScriptRunner / INI` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
-| [ShowOff xNVSE - INI](https://www.nexusmods.com/newvegas/mods/72541) | `--` | `VLK Base` | `ESPless / ScriptRunner / INI` | `Verified Live (Action-Parity)` |  |
+| [ShowOff xNVSE - INI](https://www.nexusmods.com/newvegas/mods/72541) | `--` | `VLK Base` | `ESPless / ScriptRunner / INI` | `Verified Live (Action-Parity)` | |
 | [Sierra Madre Grand Entrance - Desert Natural Weathers (DNW) Patch](https://www.nexusmods.com/newvegas/mods/88690) | `1.0` | `VLK Base` | `ESPless / ScriptRunner / INI` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
 | [Slideshow FOV Fix](https://www.nexusmods.com/newvegas/mods/87119) | `0.1.1` | `VLK Base` | `ESPless / ScriptRunner / INI` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
 | [SMAC - Simple Melee Attack Cancelling and Parry](https://www.nexusmods.com/newvegas/mods/82732) | `1.2c` | `Added` | `ESPless / ScriptRunner / INI` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
@@ -955,7 +955,7 @@ Grouped by mod payload type so every installed package, its origin relative to V
 | [TGDCIO - GirderShade Reborn Patch](https://www.nexusmods.com/newvegas/mods/90919) | `1.0` | `VLK Updated` | `ESPless / ScriptRunner / INI` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
 | [The Living Desert (TLD) - INI](https://www.nexusmods.com/newvegas/mods/64623) | `2.7` | `VLK Base` | `ESPless / ScriptRunner / INI` | `Verified Live (Action-Parity)` | 486 scripts (25/25 NVSE) + TLDQuest + Prospector Merchant & Robobrain highway patrol + cold --load verified live (0 errors) |
 | [The Long 15 - TOTNW Patch](https://www.nexusmods.com/newvegas/mods/95174) | `1.0` | `VLK Base` | `ESPless / ScriptRunner / INI` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
-| [Titans of The New West (TOTNW) - INI](https://www.nexusmods.com/newvegas/mods/78688) | `2.1.50` | `VLK Base` | `ESPless / ScriptRunner / INI` | `Verified Live (Action-Parity)` |  |
+| [Titans of The New West (TOTNW) - INI](https://www.nexusmods.com/newvegas/mods/78688) | `2.1.50` | `VLK Base` | `ESPless / ScriptRunner / INI` | `Verified Live (Action-Parity)` | |
 | [TOTNW One Hand Animations For Another Millenia Plus Addon Patch](https://www.nexusmods.com/newvegas/mods/83616) | `1.3A1` | `VLK Base` | `ESPless / ScriptRunner / INI` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
 | [Toy Cars Ratified - Blue](https://www.nexusmods.com/newvegas/mods/93980) | `1.0` | `VLK Base` | `ESPless / ScriptRunner / INI` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
 | [TTW - Wasteland Supplements - Hardcore Perk Every Level](https://www.nexusmods.com/newvegas/mods/79005) | `1.0` | `VLK Base` | `ESPless / ScriptRunner / INI` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
@@ -1012,12 +1012,12 @@ Grouped by mod payload type so every installed package, its origin relative to V
 | [ATMOS Ambient Sound Overhaul - TTW](https://www.nexusmods.com/newvegas/mods/84054) | `1.4` | `VLK Base` | `ESP / ESM Plugin` | `Verified in Live 255-Plugin TTW` | Active plugin(s): ATMOS Sound Overhaul - TTW.esp |
 | [ATrailOfCrumbs](https://www.nexusmods.com/newvegas/mods/66267) | `1.8` | `Added` | `ESP / ESM Plugin` | `Verified in Live 255-Plugin TTW` | Active plugin(s): A Trail of Crumbs.esm |
 | [Automatic Console Commands List](https://www.nexusmods.com/newvegas/mods/81141) | `1.01` | `VLK Base` | `ESP / ESM Plugin` | `Verified in Live 255-Plugin TTW` | Active plugin(s): Automatic Console Commands List.esp |
-| [B42 Dropmag and One in the Chamber](https://www.nexusmods.com/newvegas/mods/75461) | `1.2b` | `VLK Base` | `ESP / ESM Plugin` | `Verified Live (Action-Parity)` |  |
+| [B42 Dropmag and One in the Chamber](https://www.nexusmods.com/newvegas/mods/75461) | `1.2b` | `VLK Base` | `ESP / ESM Plugin` | `Verified Live (Action-Parity)` | |
 | [Bathroom Doors Overhaul - TTW](https://www.nexusmods.com/newvegas/mods/69486) | `1.5` | `VLK Base` | `ESP / ESM Plugin` | `Verified in Live 255-Plugin TTW` | Active plugin(s): Bathroom Doors Overhaul.esm |
 | [Better Sunset Sarsaparilla HQ](https://www.nexusmods.com/newvegas/mods/94990) | `1.0` | `VLK Base` | `ESP / ESM Plugin` | `Verified in Live 255-Plugin TTW` | Active plugin(s): BetterSunsetSarsaparillaHQ.esm |
 | [Beyond the Beef Tweaks - TTW](https://www.nexusmods.com/newvegas/mods/64093) | `1.4` | `VLK Base` | `ESP / ESM Plugin` | `Verified in Live 255-Plugin TTW` | Active plugin(s): Beyond The Beef Tweaks.esp |
 | [Breakdown and Craft Mininukes and Fat Man Ammo](https://www.nexusmods.com/newvegas/mods/74583) | `1` | `VLK Base` | `ESP / ESM Plugin` | `Installed (Plugin Merged/Inactive)` | Assets active; plugin(s) merged or superseded (breakingdownnuclearwarheads.esp) |
-| [Canvas Backpacks -  OleksAdm's Extra TTW Patch](https://www.nexusmods.com/newvegas/mods/93620) | `1.0` | `VLK Base` | `ESP / ESM Plugin` | `Verified in Live 255-Plugin TTW` | Active plugin(s): QwibNewBackpacks.esp |
+| [Canvas Backpacks - OleksAdm's Extra TTW Patch](https://www.nexusmods.com/newvegas/mods/93620) | `1.0` | `VLK Base` | `ESP / ESM Plugin` | `Verified in Live 255-Plugin TTW` | Active plugin(s): QwibNewBackpacks.esp |
 | [Canvas Backpacks - NV](https://www.nexusmods.com/newvegas/mods/71510) | `v2` | `VLK Base` | `ESP / ESM Plugin` | `Verified in Live 255-Plugin TTW` | Active plugin(s): QwibNewBackpacks.esp |
 | [Canvas Backpacks - TTW Patch](https://www.nexusmods.com/newvegas/mods/71510) | `v1` | `VLK Base` | `ESP / ESM Plugin` | `Verified in Live 255-Plugin TTW` | Active plugin(s): QwibNewBackpacksTTWAddon.esp |
 | Capital Content Compatibility | `1.0` | `Added` | `ESP / ESM Plugin` | `Installed (Plugin Merged/Inactive)` | Assets active; plugin(s) merged or superseded (Capital Content Compatibility.esp) |
@@ -1031,7 +1031,7 @@ Grouped by mod payload type so every installed package, its origin relative to V
 | [Climate Control - 3D Rain](https://www.nexusmods.com/newvegas/mods/79661) | `1.0` | `VLK Base` | `ESP / ESM Plugin` | `Installed (Plugin Merged/Inactive)` | Assets active; plugin(s) merged or superseded (CC - 3D Rain.esp) |
 | [Climate Control - Rain](https://www.nexusmods.com/newvegas/mods/79661) | `1.0` | `VLK Base` | `ESP / ESM Plugin` | `Installed (Plugin Merged/Inactive)` | Assets active; plugin(s) merged or superseded (CC - Rain.esp) |
 | [Cloud Shadows](https://www.nexusmods.com/newvegas/mods/79147) | `1.0.2` | `VLK Base` | `ESP / ESM Plugin` | `Installed (Plugin Merged/Inactive)` | Assets active; plugin(s) merged or superseded (Cloud Shadows.esp) |
-| [CONELRAD 640-1240  -  Civil Defense Radio](https://www.nexusmods.com/newvegas/mods/35061) | `1.4` | `VLK Base` | `ESP / ESM Plugin` | `Verified Live (Action-Parity)` | 175 scripts (0 errors) + Pip-Boy RadioCRAD tuned + live DJ OGG & MP3 playback + oscilloscope waveform live & post-cold-load |
+| [CONELRAD 640-1240 - Civil Defense Radio](https://www.nexusmods.com/newvegas/mods/35061) | `1.4` | `VLK Base` | `ESP / ESM Plugin` | `Verified Live (Action-Parity)` | 175 scripts (0 errors) + Pip-Boy RadioCRAD tuned + live DJ OGG & MP3 playback + oscilloscope waveform live & post-cold-load |
 | [Courier Head Bandage](https://www.nexusmods.com/newvegas/mods/80476) | `v1` | `VLK Base` | `ESP / ESM Plugin` | `Verified in Live 255-Plugin TTW` | Active plugin(s): QwibHeadBandage.esp |
 | [D.C NPCs - Fallout 3 Anniversary Patch (TTW)](https://www.nexusmods.com/newvegas/mods/25834) | `2.0.4.1` | `Added` | `ESP / ESM Plugin` | `Verified in Live 255-Plugin TTW` | Active plugin(s): D.C NPCs - Fallout 3 Anniversary Patch.esm |
 | [D.C NPCs TTW](https://www.nexusmods.com/newvegas/mods/25834) | `2.0.4.4` | `Added` | `ESP / ESM Plugin` | `Verified in Live 255-Plugin TTW` | Active plugin(s): D.C NPCs.esm |
@@ -1043,7 +1043,7 @@ Grouped by mod payload type so every installed package, its origin relative to V
 | [Death Throes - Modified Ragdolls.esm Turret Crash Fix](https://www.nexusmods.com/newvegas/mods/81591) | `1.0` | `VLK Base` | `ESP / ESM Plugin` | `Verified Live (Action-Parity)` | Reactive Ragdolls INI loader + physics consumer verified on live kill & ragdoll collapse + cold --load (Landings #93/#99, 0 errors) |
 | [Decent LOD Kit](https://www.nexusmods.com/newvegas/mods/88979) | `1.12` | `VLK Base` | `ESP / ESM Plugin` | `Installed (Plugin Merged/Inactive)` | Assets active; plugin(s) merged or superseded (Decent LOD Kit.esp) |
 | [Decent LOD Kit - A Little More Lamplight Patch](https://www.nexusmods.com/newvegas/mods/88979) | `1.02` | `VLK Base` | `ESP / ESM Plugin` | `Installed (Plugin Merged/Inactive)` | Assets active; plugin(s) merged or superseded (Decent LOD Kit -- LML Patch.esp) |
-| [Desert Natural Weathers (DNW) - TTW](https://www.nexusmods.com/newvegas/mods/75437) | `7.9.2` | `VLK Base` | `ESP / ESM Plugin` | `Verified Live (Action-Parity)` |  |
+| [Desert Natural Weathers (DNW) - TTW](https://www.nexusmods.com/newvegas/mods/75437) | `7.9.2` | `VLK Base` | `ESP / ESM Plugin` | `Verified Live (Action-Parity)` | |
 | [DLC Companions - All-In-One](https://www.nexusmods.com/newvegas/mods/74426) | `1.1.1` | `VLK Base` | `ESP / ESM Plugin` | `Verified Live (Action-Parity)` | 1,548 scripts + Dean Domino custom recruitment dialogue, Unclean Living perk & follower package live & cold --load (0 errors) |
 | [DLC Enemies De-Leveled](https://www.nexusmods.com/newvegas/mods/77883) | `1.0` | `VLK Base` | `ESP / ESM Plugin` | `Installed (Plugin Merged/Inactive)` | Assets active; plugin(s) merged or superseded (DLCdeleveled.esp) |
 | [DM's Jacobstown](https://www.nexusmods.com/newvegas/mods/92068) | `1.0` | `VLK Base` | `ESP / ESM Plugin` | `Verified in Live 255-Plugin TTW` | Active plugin(s): DM's JacobsTown.esm |
@@ -1081,7 +1081,7 @@ Grouped by mod payload type so every installed package, its origin relative to V
 | [Freeside - Nightlife Expansion](https://www.nexusmods.com/newvegas/mods/90914) | `1.1` | `VLK Base` | `ESP / ESM Plugin` | `Verified Live (Action-Parity)` | Custom FreesideDunes01 casino floor with Dunes Pit Boss walked cleanly live & post-F5 cold --load (0 errors) |
 | [Friend of the Night and Atomic Perk Removal](https://www.nexusmods.com/newvegas/mods/77434) | `1.01` | `VLK Base` | `ESP / ESM Plugin` | `Installed (Plugin Merged/Inactive)` | Assets active; plugin(s) merged or superseded (Friend of the Night and Atomic Perk Removal.esp) |
 | [Friends With Benefits Perk Pack](https://www.nexusmods.com/newvegas/mods/74682) | `2.10` | `VLK Base` | `ESP / ESM Plugin` | `Verified in Live 255-Plugin TTW` | Active plugin(s): Friends With Benefits Perk Pack.esp |
-| [Functional Post Game Ending (FPGE)](https://www.nexusmods.com/newvegas/mods/66726) | `8.8.1` | `VLK Updated` | `ESP / ESM Plugin` | `Verified Live (Action-Parity)` |  |
+| [Functional Post Game Ending (FPGE)](https://www.nexusmods.com/newvegas/mods/66726) | `8.8.1` | `VLK Updated` | `ESP / ESM Plugin` | `Verified Live (Action-Parity)` | |
 | [Galaxy News Radio Extended](https://www.nexusmods.com/newvegas/mods/99354) | `1` | `Added` | `ESP / ESM Plugin` | `Verified in Live 255-Plugin TTW` | Active plugin(s): Galaxy News Radio.esp |
 | [Galaxy News Radio Extended - Update 1.2](https://www.nexusmods.com/newvegas/mods/99354) | `1.2` | `Added` | `ESP / ESM Plugin` | `Verified in Live 255-Plugin TTW` | Active plugin(s): Galaxy News Radio.esp |
 | [Girdershade Reborn TTW](https://www.nexusmods.com/newvegas/mods/86600) | `1.06` | `Added` | `ESP / ESM Plugin` | `Verified in Live 255-Plugin TTW` | Active plugin(s): Girdershade Reborn TTW.esm |
@@ -1102,7 +1102,7 @@ Grouped by mod payload type so every installed package, its origin relative to V
 | [Immersive Hit Reactions](https://www.nexusmods.com/newvegas/mods/66646) | `2.2` | `VLK Base` | `ESP / ESM Plugin` | `Verified in Live 255-Plugin TTW` | Active plugin(s): Immersive Hit Reactions.esp |
 | [Immersive Pickup Sound - Remastered](https://www.nexusmods.com/newvegas/mods/61815) | `1.0` | `VLK Base` | `ESP / ESM Plugin` | `Verified in Live 255-Plugin TTW` | Active plugin(s): ImmersivePickupSoundsRemastered.esp |
 | [Immersive Pickup Sounds - TTW Patch](https://www.nexusmods.com/newvegas/mods/89062) | `2.0` | `VLK Base` | `ESP / ESM Plugin` | `Installed (Plugin Merged/Inactive)` | Assets active; plugin(s) merged or superseded (Immersive Pickup Sounds Remastered TTW.esp) |
-| [Immersive Recoil](https://www.nexusmods.com/newvegas/mods/61973) | `2.4.1` | `VLK Base` | `ESP / ESM Plugin` | `Verified Live (Action-Parity)` |  |
+| [Immersive Recoil](https://www.nexusmods.com/newvegas/mods/61973) | `2.4.1` | `VLK Base` | `ESP / ESM Plugin` | `Verified Live (Action-Parity)` | |
 | [Immersive Recoil NPC](https://www.nexusmods.com/newvegas/mods/69971) | `1.4.1` | `VLK Base` | `ESP / ESM Plugin` | `Verified in Live 255-Plugin TTW` | Active plugin(s): IRNPC.esp |
 | [Imperium Radio - New Vegas Only](https://www.nexusmods.com/newvegas/mods/85830) | `1.3` | `VLK Base` | `ESP / ESM Plugin` | `Verified Live (Action-Parity)` | Imperium Radio tuned in Pip-Boy Radio + active oscilloscope waveform + DJ playback + cold --load (0 errors) |
 | [Improved Quest Objectives (IQO)](https://www.nexusmods.com/newvegas/mods/66411) | `3.0.1` | `VLK Base` | `ESP / ESM Plugin` | `Installed (Plugin Merged/Inactive)` | Assets active; plugin(s) merged or superseded (IQO4FNV [EVEM].esp, IQO4FNV [FNV].esp) |
@@ -1242,7 +1242,7 @@ Grouped by mod payload type so every installed package, its origin relative to V
 | [Trooper's Patch Page - Less Empty Nellis - FPGE Patch](https://www.nexusmods.com/newvegas/mods/78465) | `--` | `VLK Base` | `ESP / ESM Plugin` | `Installed (Plugin Merged/Inactive)` | Assets active; plugin(s) merged or superseded (Less Empty Nellis - FPGE Patch.esp) |
 | [Trooper's Patch Page - Lux Aeterna - The True Revival of Luxury - FPGE](https://www.nexusmods.com/newvegas/mods/78465) | `--` | `VLK Base` | `ESP / ESM Plugin` | `Installed (Plugin Merged/Inactive)` | Assets active; plugin(s) merged or superseded (Lux Aeterna - The True Revival of Luxury - An Ultra-Luxe Overhaul - FPGE Patch.esp) |
 | [Trooper's Patch Page - Simple Open Strip - FPGE Patch](https://www.nexusmods.com/newvegas/mods/78465) | `--` | `VLK Base` | `ESP / ESM Plugin` | `Verified in Live 255-Plugin TTW` | Active plugin(s): Simple Open Strip - FPGE Patch.esp |
-| [Trooper's Patch Page - The Town of Vice  - FPGE Patch](https://www.nexusmods.com/newvegas/mods/78465) | `--` | `VLK Base` | `ESP / ESM Plugin` | `Installed (Plugin Merged/Inactive)` | Assets active; plugin(s) merged or superseded (The Town of Vice - A Gomorrah Overhaul - FPGE Patch.esp) |
+| [Trooper's Patch Page - The Town of Vice - FPGE Patch](https://www.nexusmods.com/newvegas/mods/78465) | `--` | `VLK Base` | `ESP / ESM Plugin` | `Installed (Plugin Merged/Inactive)` | Assets active; plugin(s) merged or superseded (The Town of Vice - A Gomorrah Overhaul - FPGE Patch.esp) |
 | [Trophies for Megaton Player Home (TTW)](https://www.nexusmods.com/newvegas/mods/88844) | `2.1` | `VLK Base` | `ESP / ESM Plugin` | `Verified in Live 255-Plugin TTW` | Active plugin(s): MegatonHouseTrophies.esp |
 | [TTW (D.I.E.O.) Dialogue and Interactions Expansion](https://www.nexusmods.com/newvegas/mods/78189) | `2.5` | `Added` | `ESP / ESM Plugin` | `Verified in Live 255-Plugin TTW` | Active plugin(s): TTW Dialogue and Interactions Expansion Overhaul.esp |
 | [TTW - Butch Overhaul](https://www.nexusmods.com/newvegas/mods/74058) | `1.2` | `Added` | `ESP / ESM Plugin` | `Verified in Live 255-Plugin TTW` | Active plugin(s): DMButchOverhaul.esp |
@@ -1303,12 +1303,12 @@ Grouped by mod payload type so every installed package, its origin relative to V
 | [Character Kit Remake (CKR) - Teeth (VLK Body)](https://www.nexusmods.com/newvegas/mods/82146) | `1.0` | `VLK Base` | `kNVSE / Animation` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
 | [Classic Fallout Weapons Remastered (CFWR)](https://www.nexusmods.com/newvegas/mods/73805) | `1.9.2` | `VLK Base` | `Animation + Plugin` | `Verified Live (Action-Parity)` | 9/9 NVSE + 1/1 SR + 14mm Pistol 3D 1P mesh + live shot (6/42->5/42) + cold --load (0 errors) |
 | [Consistent Spread](https://www.nexusmods.com/newvegas/mods/77974) | `1.3` | `VLK Base` | `kNVSE / Animation` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
-| [Diagonal Movement](https://www.nexusmods.com/newvegas/mods/64333) | `0.6b` | `VLK Base` | `Animation + Plugin` | `Verified Live (Action-Parity)` |  |
+| [Diagonal Movement](https://www.nexusmods.com/newvegas/mods/64333) | `0.6b` | `VLK Base` | `Animation + Plugin` | `Verified Live (Action-Parity)` | |
 | [ED-E Sneak Animations](https://www.nexusmods.com/newvegas/mods/94901) | `1.0` | `VLK Base` | `kNVSE / Animation` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
 | [Elijah's Prototype Holorifle](https://www.nexusmods.com/newvegas/mods/45126) | `1.3` | `VLK Base` | `Animation + Plugin` | `Verified in Live 255-Plugin TTW` | Active plugin(s): PrototypeHolorifle.esp |
 | [Enhanced Animations - 3rd Person Movement - TOTNW Patch](https://www.nexusmods.com/newvegas/mods/95967) | `1.0` | `VLK Base` | `kNVSE / Animation` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
 | [Enhanced Locomotion](https://www.nexusmods.com/newvegas/mods/88446) | `1.22` | `VLK Base` | `kNVSE / Animation` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
-| [Enhanced Movement](https://www.nexusmods.com/newvegas/mods/85459) | `1.43` | `VLK Base` | `Animation + Plugin` | `Verified Live (Action-Parity)` |  |
+| [Enhanced Movement](https://www.nexusmods.com/newvegas/mods/85459) | `1.43` | `VLK Base` | `Animation + Plugin` | `Verified Live (Action-Parity)` | |
 | [FNV Anim Set - Jatimatic](https://www.nexusmods.com/newvegas/mods/94610) | `1.0` | `Added` | `kNVSE / Animation` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
 | [Hit - B42 Inject - Assorted Items 1](https://www.nexusmods.com/newvegas/mods/84439) | `1` | `VLK Base` | `kNVSE / Animation` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
 | [Hit - B42 Inject - Liquid Courage](https://www.nexusmods.com/newvegas/mods/85641) | `1` | `VLK Base` | `kNVSE / Animation` | `Verified in Live 255-Plugin TTW` | Loaded and active in live 255-plugin TTW playtest & UI/gameplay regression suite |
@@ -1476,10 +1476,10 @@ Grouped by mod payload type so every installed package, its origin relative to V
 | [Consistent Pip-Boy Icons (CPI) - Clean Companion Wheel - 512x512](https://www.nexusmods.com/newvegas/mods/70486) | `1.0` | `VLK Base` | `Textures / Meshes / Audio` | `Verified Live (Action-Parity)` | 512x512 HD Clean Companion Wheel textures verified over Veronica live & post-F5 cold --load (0 errors) |
 | [Consistent Pip-Boy Icons (CPI) - Clean Vault Boy Paper Doll](https://www.nexusmods.com/newvegas/mods/76966) | `5.0` | `VLK Base` | `Textures / Meshes / Audio` | `Native VFS / Asset Support (Live TTW)` | Loose/BSA textures, meshes, audio, or LOD loaded natively via NVForever VFS/NIF/DDS renderer |
 | [Consistent Pip-Boy Icons (CPI) - HD Missing Item Icon](https://www.nexusmods.com/newvegas/mods/73375) | `1.0` | `VLK Base` | `Textures / Meshes / Audio` | `Native VFS / Asset Support (Live TTW)` | Loose/BSA textures, meshes, audio, or LOD loaded natively via NVForever VFS/NIF/DDS renderer |
-| [Consistent Pip-Boy Icons (CPI) - Mod Patches](https://www.nexusmods.com/newvegas/mods/65046) | `4.01` | `VLK Base` | `Textures / Meshes / Audio` | `Verified Live (Action-Parity)` |  |
+| [Consistent Pip-Boy Icons (CPI) - Mod Patches](https://www.nexusmods.com/newvegas/mods/65046) | `4.01` | `VLK Base` | `Textures / Meshes / Audio` | `Verified Live (Action-Parity)` | |
 | [Consistent Pip-Boy Icons (CPI) - Vanilla Fonts Revisited](https://www.nexusmods.com/newvegas/mods/85136) | `6FONTS-5BETA` | `VLK Base` | `Textures / Meshes / Audio` | `Native VFS / Asset Support (Live TTW)` | Loose/BSA textures, meshes, audio, or LOD loaded natively via NVForever VFS/NIF/DDS renderer |
 | [Consistent Pip-Boy Icons - My Mommie Says I'm Special](https://www.nexusmods.com/newvegas/mods/85858) | `4` | `VLK Base` | `Textures / Meshes / Audio` | `Native VFS / Asset Support (Live TTW)` | Loose/BSA textures, meshes, audio, or LOD loaded natively via NVForever VFS/NIF/DDS renderer |
-| [Consistent Pip-boy Icons v4 (CPI)](https://www.nexusmods.com/newvegas/mods/65046) | `4.5` | `VLK Base` | `Textures / Meshes / Audio` | `Verified Live (Action-Parity)` |  |
+| [Consistent Pip-boy Icons v4 (CPI)](https://www.nexusmods.com/newvegas/mods/65046) | `4.5` | `VLK Base` | `Textures / Meshes / Audio` | `Verified Live (Action-Parity)` | |
 | [Consistent Pip-Boy Icons v5 (CPI) - Apparel](https://www.nexusmods.com/newvegas/mods/83248) | `5.06` | `VLK Base` | `Textures / Meshes / Audio` | `Native VFS / Asset Support (Live TTW)` | Loose/BSA textures, meshes, audio, or LOD loaded natively via NVForever VFS/NIF/DDS renderer |
 | [Consistent Pip-Boy Icons v5 (CPI) - DLC Items](https://www.nexusmods.com/newvegas/mods/83629) | `1.6` | `VLK Base` | `Textures / Meshes / Audio` | `Native VFS / Asset Support (Live TTW)` | Loose/BSA textures, meshes, audio, or LOD loaded natively via NVForever VFS/NIF/DDS renderer |
 | [Consistent Pip-Boy Icons v5 (CPI) - Items](https://www.nexusmods.com/newvegas/mods/82074) | `5.06` | `VLK Base` | `Textures / Meshes / Audio` | `Native VFS / Asset Support (Live TTW)` | Loose/BSA textures, meshes, audio, or LOD loaded natively via NVForever VFS/NIF/DDS renderer |
@@ -1494,7 +1494,7 @@ Grouped by mod payload type so every installed package, its origin relative to V
 | Custom Meshes Patch (Local Archive) | `—` | `Added` | `Textures / Meshes / Audio` | `Native VFS / Asset Support (Live TTW)` | Loose/BSA textures, meshes, audio, or LOD loaded natively via NVForever VFS/NIF/DDS renderer |
 | [DCRaiderArmorDistribution(TTW)](https://www.nexusmods.com/newvegas/mods/99759) | `1` | `Added` | `Config / Patch / Utility` | `Native VFS / Asset Support (Live TTW)` | Loose/BSA textures, meshes, audio, or LOD loaded natively via NVForever VFS/NIF/DDS renderer |
 | [Dead Money DLC Sierra Madre Misc Texture Pack](https://www.nexusmods.com/newvegas/mods/67768) | `0.1b-hf` | `VLK Base` | `Textures / Meshes / Audio` | `Native VFS / Asset Support (Live TTW)` | Loose/BSA textures, meshes, audio, or LOD loaded natively via NVForever VFS/NIF/DDS renderer |
-| [Decayed Ghost People - Fixed](https://www.nexusmods.com/newvegas/mods/82941) | `1` | `VLK Base` | `Textures / Meshes / Audio` | `Loads in Live TTW (Code-Ready)` |  |
+| [Decayed Ghost People - Fixed](https://www.nexusmods.com/newvegas/mods/82941) | `1` | `VLK Base` | `Textures / Meshes / Audio` | `Loads in Live TTW (Code-Ready)` | |
 | [Decaying Ferals](https://www.nexusmods.com/newvegas/mods/83726) | `0.01` | `VLK Base` | `Textures / Meshes / Audio` | `Native VFS / Asset Support (Live TTW)` | Loose/BSA textures, meshes, audio, or LOD loaded natively via NVForever VFS/NIF/DDS renderer |
 | [Deimos Loading Screens Optimized](https://www.nexusmods.com/newvegas/mods/93948) | `2.6` | `VLK Updated` | `Textures / Meshes / Audio` | `Native VFS / Asset Support (Live TTW)` | Loose/BSA textures, meshes, audio, or LOD loaded natively via NVForever VFS/NIF/DDS renderer |
 | [Dogs and Coyote Overhaul](https://www.nexusmods.com/newvegas/mods/89187) | `1.1` | `VLK Base` | `Textures / Meshes / Audio` | `Native VFS / Asset Support (Live TTW)` | Loose/BSA textures, meshes, audio, or LOD loaded natively via NVForever VFS/NIF/DDS renderer |
@@ -1561,7 +1561,7 @@ Grouped by mod payload type so every installed package, its origin relative to V
 | [Higher Quality Tranquility Lane Assets](https://www.nexusmods.com/newvegas/mods/25479) | `1.00` | `VLK Base` | `Textures / Meshes / Audio` | `Native VFS / Asset Support (Live TTW)` | Loose/BSA textures, meshes, audio, or LOD loaded natively via NVForever VFS/NIF/DDS renderer |
 | [HiRes Weapons v3](https://www.nexusmods.com/newvegas/mods/481) | `—` | `VLK Base` | `Textures / Meshes / Audio` | `Native VFS / Asset Support (Live TTW)` | Loose/BSA textures, meshes, audio, or LOD loaded natively via NVForever VFS/NIF/DDS renderer |
 | [Hit - B42 Interact - Weapons](https://www.nexusmods.com/newvegas/mods/91522) | `1.04` | `VLK Base` | `Textures / Meshes / Audio` | `Native VFS / Asset Support (Live TTW)` | Loose/BSA textures, meshes, audio, or LOD loaded natively via NVForever VFS/NIF/DDS renderer |
-| [Hit - B42 Interact Animation Pack](https://www.nexusmods.com/newvegas/mods/83096) | `1.01` | `VLK Base` | `Textures / Meshes / Audio` | `Verified Live (Action-Parity)` |  |
+| [Hit - B42 Interact Animation Pack](https://www.nexusmods.com/newvegas/mods/83096) | `1.01` | `VLK Base` | `Textures / Meshes / Audio` | `Verified Live (Action-Parity)` | |
 | [Hit - B42 Interact Skinning](https://www.nexusmods.com/newvegas/mods/83161) | `1` | `VLK Base` | `Textures / Meshes / Audio` | `Native VFS / Asset Support (Live TTW)` | Loose/BSA textures, meshes, audio, or LOD loaded natively via NVForever VFS/NIF/DDS renderer |
 | [Hit - B42 Interact Skinning - Human Addon](https://www.nexusmods.com/newvegas/mods/83161) | `1` | `VLK Base` | `Textures / Meshes / Audio` | `Native VFS / Asset Support (Live TTW)` | Loose/BSA textures, meshes, audio, or LOD loaded natively via NVForever VFS/NIF/DDS renderer |
 | [Hit - Crafting Animations](https://www.nexusmods.com/newvegas/mods/95249) | `1.0` | `VLK Base` | `Textures / Meshes / Audio` | `Verified Live (Action-Parity)` | Campfire RecipeMenu -> QuantityMenu QM_OKButton played Hit's custom CookHealingPowder.kf (4.63 s) on 1P rig live & post-F5 cold --load (0 errors) |
@@ -1619,7 +1619,7 @@ Grouped by mod payload type so every installed package, its origin relative to V
 | [McCarran Main Terminal Transparent Glass - NMC](https://www.nexusmods.com/newvegas/mods/69041) | `1.5` | `VLK Base` | `Textures / Meshes / Audio` | `Native VFS / Asset Support (Live TTW)` | Loose/BSA textures, meshes, audio, or LOD loaded natively via NVForever VFS/NIF/DDS renderer |
 | [Medical Clinic Sign](https://www.nexusmods.com/newvegas/mods/82696) | `1.1` | `VLK Base` | `Textures / Meshes / Audio` | `Native VFS / Asset Support (Live TTW)` | Loose/BSA textures, meshes, audio, or LOD loaded natively via NVForever VFS/NIF/DDS renderer |
 | [Megaton Signs HD (TTW)](https://www.nexusmods.com/newvegas/mods/83424) | `1.0` | `VLK Base` | `Textures / Meshes / Audio` | `Native VFS / Asset Support (Live TTW)` | Loose/BSA textures, meshes, audio, or LOD loaded natively via NVForever VFS/NIF/DDS renderer |
-| [Menu Search](https://www.nexusmods.com/newvegas/mods/81743) | `1.0` | `VLK Base` | `Config / Patch / Utility` | `Verified Live (Action-Parity)` |  |
+| [Menu Search](https://www.nexusmods.com/newvegas/mods/81743) | `1.0` | `VLK Base` | `Config / Patch / Utility` | `Verified Live (Action-Parity)` | |
 | [Mesh Replacer - Cazador Nest](https://www.nexusmods.com/newvegas/mods/87976) | `1.02` | `VLK Base` | `Textures / Meshes / Audio` | `Native VFS / Asset Support (Live TTW)` | Loose/BSA textures, meshes, audio, or LOD loaded natively via NVForever VFS/NIF/DDS renderer |
 | [Metal Armors Metalized - Khaki Leather](https://www.nexusmods.com/newvegas/mods/57813) | `1.1` | `VLK Base` | `Textures / Meshes / Audio` | `Native VFS / Asset Support (Live TTW)` | Loose/BSA textures, meshes, audio, or LOD loaded natively via NVForever VFS/NIF/DDS renderer |
 | [MGs Neat Clutter Retextures - MGs NCR Pack 7](https://www.nexusmods.com/newvegas/mods/42551) | `7.0` | `VLK Base` | `LOD / World Assets` | `Native VFS / Asset Support (Live TTW)` | Loose/BSA textures, meshes, audio, or LOD loaded natively via NVForever VFS/NIF/DDS renderer |
@@ -1642,7 +1642,7 @@ Grouped by mod payload type so every installed package, its origin relative to V
 | [NillaPlus Rebar McEntire - 2K](https://www.nexusmods.com/newvegas/mods/85281) | `1.0` | `VLK Base` | `Textures / Meshes / Audio` | `Native VFS / Asset Support (Live TTW)` | Loose/BSA textures, meshes, audio, or LOD loaded natively via NVForever VFS/NIF/DDS renderer |
 | [NillaPlus Vault Doors 4K](https://www.nexusmods.com/newvegas/mods/86110) | `2.1` | `VLK Base` | `Textures / Meshes / Audio` | `Native VFS / Asset Support (Live TTW)` | Loose/BSA textures, meshes, audio, or LOD loaded natively via NVForever VFS/NIF/DDS renderer |
 | [NillaPlus Wood - Vanilla Upscaled 2K](https://www.nexusmods.com/newvegas/mods/85008) | `1.0` | `VLK Base` | `Textures / Meshes / Audio` | `Native VFS / Asset Support (Live TTW)` | Loose/BSA textures, meshes, audio, or LOD loaded natively via NVForever VFS/NIF/DDS renderer |
-| [NMCs Texture Pack -  Large Part 3](https://www.nexusmods.com/newvegas/mods/43135) | `1.0` | `VLK Base` | `Textures / Meshes / Audio` | `Native VFS / Asset Support (Live TTW)` | Loose/BSA textures, meshes, audio, or LOD loaded natively via NVForever VFS/NIF/DDS renderer |
+| [NMCs Texture Pack - Large Part 3](https://www.nexusmods.com/newvegas/mods/43135) | `1.0` | `VLK Base` | `Textures / Meshes / Audio` | `Native VFS / Asset Support (Live TTW)` | Loose/BSA textures, meshes, audio, or LOD loaded natively via NVForever VFS/NIF/DDS renderer |
 | [No Barking TTW](https://www.nexusmods.com/newvegas/mods/76807) | `1.0` | `Added` | `Textures / Meshes / Audio` | `Native VFS / Asset Support (Live TTW)` | Loose/BSA textures, meshes, audio, or LOD loaded natively via NVForever VFS/NIF/DDS renderer |
 | [No Moaning](https://www.nexusmods.com/newvegas/mods/85179) | `1.0` | `VLK Base` | `Textures / Meshes / Audio` | `Native VFS / Asset Support (Live TTW)` | Loose/BSA textures, meshes, audio, or LOD loaded natively via NVForever VFS/NIF/DDS renderer |
 | [No Pickpocket Hard Cap](https://www.nexusmods.com/newvegas/mods/79831) | `1` | `VLK Base` | `Config / Patch / Utility` | `Native VFS / Asset Support (Live TTW)` | Loose/BSA textures, meshes, audio, or LOD loaded natively via NVForever VFS/NIF/DDS renderer |
@@ -1799,261 +1799,261 @@ Grouped by mod payload type so every installed package, its origin relative to V
 <summary>Expand all 255 active `.esm`/`.esp` plugins</summary>
 
 ```text
-00  FalloutNV.esm
-01  DeadMoney.esm
-02  HonestHearts.esm
-03  OldWorldBlues.esm
-04  LonesomeRoad.esm
-05  GunRunnersArsenal.esm
-06  Fallout3.esm
-07  Anchorage.esm
-08  ThePitt.esm
-09  BrokenSteel.esm
-0A  PointLookout.esm
-0B  Zeta.esm
-0C  CaravanPack.esm
-0D  ClassicPack.esm
-0E  MercenaryPack.esm
-0F  TribalPack.esm
-10  TaleOfTwoWastelands.esm
-11  YUPTTW.esm
-12  Scripted Two Wastelands Redesigned.esm
-13  Placement Fixes.esm
-14  PerformanceOfTheTitans.esm
-15  Functional Post Game Ending.esm
-16  Vanilla Enhancements.esm
-17  DLC Enhancements.esp
-18  Functional Post Game Ending - TTW Patch.esm
-19  NovaArizona.esm
-1A  Mojave Scenery Overhaul.esm
-1B  Vurt's WFO.esp
-1C  TaleOfTwoLandscapes.esm
-1D  Goodies.esp
-1E  TGMIO.esm
-1F  DCAnniversary.esm
-20  StreetLights.esm
-21  Capital Landscapes.esm
-22  Capital Wasteland Settlements Redesign.esm
-23  TGDCIO.esm
-24  SSTRemasteredQuarries.esm
-25  TTW Reputations.esm
-26  Bathroom Doors Overhaul.esm
-27  MoreMojave.esm
-28  TLD_Travelers.esm
-29  Factions Reloaded Legion.esp
-2A  Essential Capital Enhancements Merged.esm
-2B  FO3_Optimization.esm
-2C  DC13Exploration.esp
-2D  SUPER Lively New Vegas.esm
-2E  Capital Wasteland Landscape.esp
-2F  3DNPCFO3Bundle.esm
-30  Vikki and Vance Improvements.esm
-31  DC Anniversary TTW Expansion.esm
-32  The True Revival of Luxury - An Ultra-Luxe Overhaul.esp
-33  Freeside Nightlife Expansion 1.1.esm
-34  AnotherInteriorMod.esm
-35  SaxxonsQuestPack.esm
-36  Simple Open Strip.esm
-37  TGDCIO - CWSR Patch.esm
-38  District of Columbia Optimization.esm
-39  Goodies - FPGE Patch.esp
-3A  mil.esp
-3B  mil-TTWPlacements.esp
-3C  Party Banter 2.esm
-3D  DM's JacobsTown.esm
-3E  3DNPCFNVBundle.esm
-3F  HiddenValleyOverhauled.esm
-40  Novac Apartment Revised.esp
-41  Long15Reloaded.esm
-42  Mojave Scenery Overhaul - TTW.esm
-43  BetterSunsetSarsaparillaHQ.esm
-44  Revitalized Mojave Outpost.esm
-45  SUPER Lively Travels.esm
-46  More Perks v3.esm
-47  CIBS-Customizable-Integrated-Backpack-System.esm
-48  TTW New Vegas Speech Checks.esm
-49  StripCinematicLighting.esp
-4A  WindowsAmbientLightAtNightExpanded.esp
-4B  TweaksTTW.esm
-4C  AfterglowNeonIllumination.esp
-4D  RagdollsTTW.esm
-4E  Ragdolls.esm
-4F  SpringvaleGarage.esm
-50  DLC Enhancements TTW Patch.esp
-51  Harder New Vegas Strip Access.esm
-52  SSTScrapyardServiceBuildings.esm
-53  LegionRadio.esp
-54  DryWellsReloaded.esm
-55  MegatonHouseTrophies.esp
-56  Dupont Circle Interiors.esp
-57  Alton, IL.esm
-58  Lone Wanderer's Secret Stash.esm
-59  TTWInteriors_Core.esm
-5A  TTWInteriorsProject_Combo.esm
-5B  Helmet Overlay.esm
-5C  Walking_Inertia.esm
-5D  KidClothing.esm
-5E  Main And Pause Menus Overhaul.esm
-5F  PhysicallyBasedTexturing.esp
-60  Platinum Perks.esm
-61  PrimmReputationRestored.esp
-62  Securitrons On Alert.esm
-63  Sierra Madre.esp
-64  Sierra Madre Suite Windows.esp
-65  SinkDeadMoneyMachineUpgrade.esp
-66  TheThornOverhauled.esm
-67  The Town of Vice - A Gomorrah Overhaul.esp
-68  A Trail of Crumbs.esm
-69  WWM.esm
-6A  D.C NPCs.esm
-6B  D.C NPCs - Fallout 3 Anniversary Patch.esm
-6C  Regulators.esm
-6D  Evergreen.esm
-6E  Evergreen 3DNPC Patch.esm
-6F  ATMOS Ambient Overhaul.esp
-70  TTW Dialogue and Interactions Expansion Overhaul.esp
-71  Girdershade Reborn TTW.esm
-72  mil_Add-On.esp
-73  RedLineNorth.esm
-74  NS Weapons AIO TTW - Script Version.esm
-75  ZL_Armaments_Remastered.esm
-76  There's No Such Thing As Bad Publicity.esp
-77  TiesThatBind.esm
-78  BelowtheDepthTTW332.esp
-79  Anya.esp
-7A  Sydney Follower.esm
-7B  RRC-TTW.esm
-7C  HopperWeaponPack.esm
-7D  Tactapack.esp
-7E  Tammer's NIF-Bashed Armor Mega-Pack.esm
-7F  Tammer's NIF-Bashed Weapons Mega-Pack.esm
-80  FollowerAmata.esm
-81  FollowerAmataScriptedEncounters.esm
-82  Ammo Vending Machine.esp
-83  return_deadmoney.esp
-84  Immersive Abolitionism.esp
-85  S6S's Prodlimen Creature Pack.esp
-86  TFRP - L38 Control Room Overhaul.esp
-87  Home is Where the Heart Aches.esp
-88  Capital Additions Core.esp
-89  Personal DC Navigation Repair.esm
-8A  AmmoScriptFixes.esp
-8B  Lucky38ExtRemasterNew.esp
-8C  DLC Followers All-In-One.esp
-8D  Zion landscape enhanced.esp
-8E  ExRB-TTW.esp
-8F  NVCollectiblesMerged.esp
-90  Less Empty Nellis.esp
-91  Little More Lamplight.esp
-92  DeadMoneyAnnoyanceReducer.esp
-93  Flora Overhaul.esp
-94  TTW Music Addition.esp
-95  Immersion Mods Merged.esp
-96  RadioactiveMuck.esp
-97  CCO - Ulysses Companion.esp
-98  FalloutNVCheatTerminal.esp
-99  TTWCollectiblesMerged.esp
-9A  Megaton Illuminated.esp
-9B  LegionArenaExpanded.esp
-9C  Simple Open Strip - FPGE Patch.esp
-9D  SunnyCompanion.esp
-9E  Classic Fallout Weapons Remastered v1.2.esp
-9F  QwibNewBackpacks.esp
-A0  Ghost People back to Dead Money.esp
-A1  L38SuiteExtraUpgrades.esp
-A2  Lazarus - Interesting GunRunners.esp
-A3  The Bible.esp
-A4  HitExplosives.esp
-A5  SaveCass.esp
-A6  Joshua Graham's Revenge.esp
-A7  AC_RadioClassicalREDUX.esp
-A8  MJ-12 Satellite Radio.esp
-A9  Ultra-Luxe slot machines - v1.1.esp
-AA  UnderwaterFX.esp
-AB  ATMOS Sound Overhaul - TTW.esp
-AC  Automatic Console Commands List.esp
-AD  B42Descriptions.esp
-AE  B42Dropmag.esp
-AF  B42Inspect.esp
-B0  B42Bash.esp
-B1  Quickthrow.esp
-B2  BetterArchimedesII.esp
-B3  Beyond The Beef Tweaks.esp
-B4  QwibNewBackpacksTTWAddon.esp
-B5  HitMisc.esp
-B6  QwibHeadBandage.esp
-B7  DC Arsenal 2.esp
-B8  Distributed Necklaces and Chains.esp
-B9  Economy Overhaul.esp
-BA  PrototypeHolorifle.esp
-BB  hz_Empty Clicks.esp
-BC  TTW - Energy Visuals Plus.esp
-BD  Enhanced Movement.esp
-BE  Friends With Benefits Perk Pack.esp
-BF  Glow when Irradiated.esp
-C0  GoreToItems.esp
-C1  HitDrugsTTW.esp
-C2  Idle Variety.esp
-C3  Immersive Hit Reactions.esp
-C4  ImmersivePickupSoundsRemastered.esp
-C5  ImmersiveRecoil.esp
-C6  IRNPC.esp
-C7  Interior Rain.esp
-C8  JSRS.esp
-C9  JustAssortedMods.esp
-CA  Karma Perks.esp
-CB  LumenSkinnedTTW.esp
-CC  Martialize.esp
-CD  MigPerkSorter.esp
-CE  Player Headtracking.esp
-CF  Playing Hercules and Zeus.esp
-D0  Progressive Needs.esp
-D1  Rainier AK.esp
-D2  TTWUSMarker.esp
-D3  scripture.esp
-D4  STDG.esp
-D5  DrugVisualsTTW.esp
-D6  lockpicky.esp
-D7  SnowglobeDisplay.esp
-D8  SnowGlobePerks.esp
-D9  S6S Perks.esp
-DA  CourierPatientClothing.esp
-DB  Lucky38Overhaul.esp
-DC  ToDoList.esp
-DD  TTW - Robco Lights.esp
-DE  Even More Accurate Geiger Clicking.esp
-DF  Vanilla UI Plus.esp
-E0  The Mod Configuration Menu.esp
-E1  Titans of The New West.esp
-E2  TTW Quick Start.esp
-E3  DNWeathers.esp
-E4  Galaxy News Radio.esp
-E5  Enclave Radio.esp
-E6  Mojave Music Radio.esp
-E7  Mysterious Broadcast.esp
-E8  EvergreenDCNPCsPatch.esp
-E9  LucyWestCompanion.esp
-EA  RAP-FollowersGoHome_Lucy.esp
-EB  CarlZeeWeaponPack.esp
-EC  TTWCompanionPack.esp
-ED  Raven.esp
-EE  B42Retrievables.esp
-EF  BittercupRedux.esp
-F0  HarknessCompanion.esp
-F1  ReillyCompanion.esp
-F2  MoiraCompanion.esp
-F3  NovaCompanion.esp
-F4  DMButchOverhaul.esp
-F5  SarahLyonsCompanion.esp
-F6  ArmoredWastelands.esp
-F7  JatiMatic.esp
-F8  TammersUniques.esp
-F9  FollowerAmataIdleChat.esp
-FA  Conelrad 640-1240.esp
-FB  Stash Organizer.esp
-FC  Cartographer.esp
-FD  Hunted.esp
-FE  Personal TTW Compatibility.esp
+00 FalloutNV.esm
+01 DeadMoney.esm
+02 HonestHearts.esm
+03 OldWorldBlues.esm
+04 LonesomeRoad.esm
+05 GunRunnersArsenal.esm
+06 Fallout3.esm
+07 Anchorage.esm
+08 ThePitt.esm
+09 BrokenSteel.esm
+0A PointLookout.esm
+0B Zeta.esm
+0C CaravanPack.esm
+0D ClassicPack.esm
+0E MercenaryPack.esm
+0F TribalPack.esm
+10 TaleOfTwoWastelands.esm
+11 YUPTTW.esm
+12 Scripted Two Wastelands Redesigned.esm
+13 Placement Fixes.esm
+14 PerformanceOfTheTitans.esm
+15 Functional Post Game Ending.esm
+16 Vanilla Enhancements.esm
+17 DLC Enhancements.esp
+18 Functional Post Game Ending - TTW Patch.esm
+19 NovaArizona.esm
+1A Mojave Scenery Overhaul.esm
+1B Vurt's WFO.esp
+1C TaleOfTwoLandscapes.esm
+1D Goodies.esp
+1E TGMIO.esm
+1F DCAnniversary.esm
+20 StreetLights.esm
+21 Capital Landscapes.esm
+22 Capital Wasteland Settlements Redesign.esm
+23 TGDCIO.esm
+24 SSTRemasteredQuarries.esm
+25 TTW Reputations.esm
+26 Bathroom Doors Overhaul.esm
+27 MoreMojave.esm
+28 TLD_Travelers.esm
+29 Factions Reloaded Legion.esp
+2A Essential Capital Enhancements Merged.esm
+2B FO3_Optimization.esm
+2C DC13Exploration.esp
+2D SUPER Lively New Vegas.esm
+2E Capital Wasteland Landscape.esp
+2F 3DNPCFO3Bundle.esm
+30 Vikki and Vance Improvements.esm
+31 DC Anniversary TTW Expansion.esm
+32 The True Revival of Luxury - An Ultra-Luxe Overhaul.esp
+33 Freeside Nightlife Expansion 1.1.esm
+34 AnotherInteriorMod.esm
+35 SaxxonsQuestPack.esm
+36 Simple Open Strip.esm
+37 TGDCIO - CWSR Patch.esm
+38 District of Columbia Optimization.esm
+39 Goodies - FPGE Patch.esp
+3A mil.esp
+3B mil-TTWPlacements.esp
+3C Party Banter 2.esm
+3D DM's JacobsTown.esm
+3E 3DNPCFNVBundle.esm
+3F HiddenValleyOverhauled.esm
+40 Novac Apartment Revised.esp
+41 Long15Reloaded.esm
+42 Mojave Scenery Overhaul - TTW.esm
+43 BetterSunsetSarsaparillaHQ.esm
+44 Revitalized Mojave Outpost.esm
+45 SUPER Lively Travels.esm
+46 More Perks v3.esm
+47 CIBS-Customizable-Integrated-Backpack-System.esm
+48 TTW New Vegas Speech Checks.esm
+49 StripCinematicLighting.esp
+4A WindowsAmbientLightAtNightExpanded.esp
+4B TweaksTTW.esm
+4C AfterglowNeonIllumination.esp
+4D RagdollsTTW.esm
+4E Ragdolls.esm
+4F SpringvaleGarage.esm
+50 DLC Enhancements TTW Patch.esp
+51 Harder New Vegas Strip Access.esm
+52 SSTScrapyardServiceBuildings.esm
+53 LegionRadio.esp
+54 DryWellsReloaded.esm
+55 MegatonHouseTrophies.esp
+56 Dupont Circle Interiors.esp
+57 Alton, IL.esm
+58 Lone Wanderer's Secret Stash.esm
+59 TTWInteriors_Core.esm
+5A TTWInteriorsProject_Combo.esm
+5B Helmet Overlay.esm
+5C Walking_Inertia.esm
+5D KidClothing.esm
+5E Main And Pause Menus Overhaul.esm
+5F PhysicallyBasedTexturing.esp
+60 Platinum Perks.esm
+61 PrimmReputationRestored.esp
+62 Securitrons On Alert.esm
+63 Sierra Madre.esp
+64 Sierra Madre Suite Windows.esp
+65 SinkDeadMoneyMachineUpgrade.esp
+66 TheThornOverhauled.esm
+67 The Town of Vice - A Gomorrah Overhaul.esp
+68 A Trail of Crumbs.esm
+69 WWM.esm
+6A D.C NPCs.esm
+6B D.C NPCs - Fallout 3 Anniversary Patch.esm
+6C Regulators.esm
+6D Evergreen.esm
+6E Evergreen 3DNPC Patch.esm
+6F ATMOS Ambient Overhaul.esp
+70 TTW Dialogue and Interactions Expansion Overhaul.esp
+71 Girdershade Reborn TTW.esm
+72 mil_Add-On.esp
+73 RedLineNorth.esm
+74 NS Weapons AIO TTW - Script Version.esm
+75 ZL_Armaments_Remastered.esm
+76 There's No Such Thing As Bad Publicity.esp
+77 TiesThatBind.esm
+78 BelowtheDepthTTW332.esp
+79 Anya.esp
+7A Sydney Follower.esm
+7B RRC-TTW.esm
+7C HopperWeaponPack.esm
+7D Tactapack.esp
+7E Tammer's NIF-Bashed Armor Mega-Pack.esm
+7F Tammer's NIF-Bashed Weapons Mega-Pack.esm
+80 FollowerAmata.esm
+81 FollowerAmataScriptedEncounters.esm
+82 Ammo Vending Machine.esp
+83 return_deadmoney.esp
+84 Immersive Abolitionism.esp
+85 S6S's Prodlimen Creature Pack.esp
+86 TFRP - L38 Control Room Overhaul.esp
+87 Home is Where the Heart Aches.esp
+88 Capital Additions Core.esp
+89 Personal DC Navigation Repair.esm
+8A AmmoScriptFixes.esp
+8B Lucky38ExtRemasterNew.esp
+8C DLC Followers All-In-One.esp
+8D Zion landscape enhanced.esp
+8E ExRB-TTW.esp
+8F NVCollectiblesMerged.esp
+90 Less Empty Nellis.esp
+91 Little More Lamplight.esp
+92 DeadMoneyAnnoyanceReducer.esp
+93 Flora Overhaul.esp
+94 TTW Music Addition.esp
+95 Immersion Mods Merged.esp
+96 RadioactiveMuck.esp
+97 CCO - Ulysses Companion.esp
+98 FalloutNVCheatTerminal.esp
+99 TTWCollectiblesMerged.esp
+9A Megaton Illuminated.esp
+9B LegionArenaExpanded.esp
+9C Simple Open Strip - FPGE Patch.esp
+9D SunnyCompanion.esp
+9E Classic Fallout Weapons Remastered v1.2.esp
+9F QwibNewBackpacks.esp
+A0 Ghost People back to Dead Money.esp
+A1 L38SuiteExtraUpgrades.esp
+A2 Lazarus - Interesting GunRunners.esp
+A3 The Bible.esp
+A4 HitExplosives.esp
+A5 SaveCass.esp
+A6 Joshua Graham's Revenge.esp
+A7 AC_RadioClassicalREDUX.esp
+A8 MJ-12 Satellite Radio.esp
+A9 Ultra-Luxe slot machines - v1.1.esp
+AA UnderwaterFX.esp
+AB ATMOS Sound Overhaul - TTW.esp
+AC Automatic Console Commands List.esp
+AD B42Descriptions.esp
+AE B42Dropmag.esp
+AF B42Inspect.esp
+B0 B42Bash.esp
+B1 Quickthrow.esp
+B2 BetterArchimedesII.esp
+B3 Beyond The Beef Tweaks.esp
+B4 QwibNewBackpacksTTWAddon.esp
+B5 HitMisc.esp
+B6 QwibHeadBandage.esp
+B7 DC Arsenal 2.esp
+B8 Distributed Necklaces and Chains.esp
+B9 Economy Overhaul.esp
+BA PrototypeHolorifle.esp
+BB hz_Empty Clicks.esp
+BC TTW - Energy Visuals Plus.esp
+BD Enhanced Movement.esp
+BE Friends With Benefits Perk Pack.esp
+BF Glow when Irradiated.esp
+C0 GoreToItems.esp
+C1 HitDrugsTTW.esp
+C2 Idle Variety.esp
+C3 Immersive Hit Reactions.esp
+C4 ImmersivePickupSoundsRemastered.esp
+C5 ImmersiveRecoil.esp
+C6 IRNPC.esp
+C7 Interior Rain.esp
+C8 JSRS.esp
+C9 JustAssortedMods.esp
+CA Karma Perks.esp
+CB LumenSkinnedTTW.esp
+CC Martialize.esp
+CD MigPerkSorter.esp
+CE Player Headtracking.esp
+CF Playing Hercules and Zeus.esp
+D0 Progressive Needs.esp
+D1 Rainier AK.esp
+D2 TTWUSMarker.esp
+D3 scripture.esp
+D4 STDG.esp
+D5 DrugVisualsTTW.esp
+D6 lockpicky.esp
+D7 SnowglobeDisplay.esp
+D8 SnowGlobePerks.esp
+D9 S6S Perks.esp
+DA CourierPatientClothing.esp
+DB Lucky38Overhaul.esp
+DC ToDoList.esp
+DD TTW - Robco Lights.esp
+DE Even More Accurate Geiger Clicking.esp
+DF Vanilla UI Plus.esp
+E0 The Mod Configuration Menu.esp
+E1 Titans of The New West.esp
+E2 TTW Quick Start.esp
+E3 DNWeathers.esp
+E4 Galaxy News Radio.esp
+E5 Enclave Radio.esp
+E6 Mojave Music Radio.esp
+E7 Mysterious Broadcast.esp
+E8 EvergreenDCNPCsPatch.esp
+E9 LucyWestCompanion.esp
+EA RAP-FollowersGoHome_Lucy.esp
+EB CarlZeeWeaponPack.esp
+EC TTWCompanionPack.esp
+ED Raven.esp
+EE B42Retrievables.esp
+EF BittercupRedux.esp
+F0 HarknessCompanion.esp
+F1 ReillyCompanion.esp
+F2 MoiraCompanion.esp
+F3 NovaCompanion.esp
+F4 DMButchOverhaul.esp
+F5 SarahLyonsCompanion.esp
+F6 ArmoredWastelands.esp
+F7 JatiMatic.esp
+F8 TammersUniques.esp
+F9 FollowerAmataIdleChat.esp
+FA Conelrad 640-1240.esp
+FB Stash Organizer.esp
+FC Cartographer.esp
+FD Hunted.esp
+FE Personal TTW Compatibility.esp
 ```
 
 </details>
