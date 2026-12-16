@@ -1,7 +1,7 @@
 # Bundled Script Host Notices
 
 NVForever ships one unified `wasm32-wasip2` script-host component serving API versions
-0.1, 0.2, 0.3 and 0.3.1:
+0.1, 0.2, 0.3, 0.3.1 and 0.4:
 
 - `luau_host.wasm`: corresponding source: [the Luau Script Host guest](../luau-host/) (`mlua 0.12.3`, `luau0-src 0.24.1+luau748`, `wit-bindgen 0.64.0`)
 
@@ -27,25 +27,32 @@ that must not be conflated:
 The Luau C++ sources were compiled for the target by the target compiler
 and archive commands in the verified build logs, against the SDK sysroot.
 
-The bundled API 0.3.1 `luau_host.wasm` was built on Linux for `wasm32-wasip2`
-with Rust 1.100.1 and WASI SDK 34.0 by `tools/codemod_wasm/build.sh` at the
-`codemod-wasm` CI runner's paths, on the merge of main into #8078 (adding the 0.3
-world's `player-facing` and `visual-share` imports, #8078, to main's API 0.3.1
-host below; every other tracked guest rebuilt in the same run matched its
-tracked bytes). It contains 2,556,911 bytes (SHA-256
-`e3d9242ff5cabe918bbd6c686a295ed58d5bb547bb166985339fe6bbb3d24a73`). The
-`main` bytes it replaces were built on Linux (`codemod-wasm` CI,
-Ubuntu 24.04) for `wasm32-wasip2` with Rust 1.100.1 and WASI SDK 34.0 in run
+The bundled API 0.4 `luau_host.wasm` was built on Linux (`codemod-wasm` CI,
+Ubuntu 24.04.5 LTS, runner image `ubuntu24` `20261129.29.1`) for
+`wasm32-wasip2` with Rust 1.100.1 (`20ddd0171`) and WASI SDK 34.0 (`wasi-libc`
+`2e6fb9d8ee0c`, LLVM/Clang `23.1.0-wasi-sdk` `895aa2c896ad`) from the unchanged
+locked dependency graph (`--locked`, `incremental=0`, remapped repository
+`/nvf-src` and registry `/cargo-registry`) in run
+<https://github.com/LootJunkieAzza/NVForever/actions/runs/49637567829> (after
+merging the `coop-net` Luau bindings from #7620 with the non-motion API 0.4 Luau
+bindings (`api_v04`); supersedes the interim local Windows build of
+2,746,468 bytes, SHA-256
+`ecbe014e6ab0df0b9bf73d1c997cac6d75a697545654fada9f144eee67e5ed10`). It
+contains 2,747,309 bytes (SHA-256
+`b71feff91a85f6e136a958cf08b4641d28008996a738977e4784d4af89d56985`).
+
+The prior `main` API 0.3.1 `luau_host.wasm` baseline was built on Linux
+(`codemod-wasm` CI, Ubuntu 24.04) for `wasm32-wasip2` with Rust 1.100.1 and
+WASI SDK 34.0 in run
 <https://github.com/LootJunkieAzza/NVForever/actions/runs/49536126511>
 (combining the API 0.3.1 world, acoustics, and rig extensions from #7509–#7511,
 the `pad-input` import from #8005, and the `coop-net` Luau bindings from
-#7620): 2,556,895 bytes (SHA-256
-`a38ada8a3a16a4ca8be101a356cdb81c62cb019145da55d32a84413debcccd59`). The prior
-`main` baseline (`3a89aa1b509`,
-#7511, 2,510,188 bytes, SHA-256
-`c6e047c2b9484389eb00cfc949561a4c57e6793e7f070bb3bff07e69139fe2f4`) was built on
-Linux (`codemod-wasm` CI, Ubuntu 24.04) for `wasm32-wasip2` with Rust 1.100.1
-and WASI SDK 34.0 in run
+#7620). It contains 2,556,895 bytes (SHA-256
+`a38ada8a3a16a4ca8be101a356cdb81c62cb019145da55d32a84413debcccd59`). The
+earlier pre-#7620 `main` baseline (`3a89aa1b509`, #7511, 2,510,188 bytes,
+SHA-256 `c6e047c2b9484389eb00cfc949561a4c57e6793e7f070bb3bff07e69139fe2f4`) was
+built on Linux (`codemod-wasm` CI, Ubuntu 24.04) for `wasm32-wasip2` with Rust
+1.100.1 and WASI SDK 34.0 in run
 <https://github.com/LootJunkieAzza/NVForever/actions/runs/49506311024>,
 incorporating the 0.3 world's `pad-input` import (#8005, earlier Linux CI bytes
 from <https://github.com/LootJunkieAzza/NVForever/actions/runs/49241295619/attempts/1>
@@ -53,7 +60,11 @@ and <https://github.com/LootJunkieAzza/NVForever/actions/runs/49241295619/attemp
 and the API 0.3.1 world, acoustics, and rig extensions (prior #7620 Linux CI
 runs before the 0.3.1 merge:
 <https://github.com/LootJunkieAzza/NVForever/actions/runs/49516622418> and
-<https://github.com/LootJunkieAzza/NVForever/actions/runs/49187198097>).
+<https://github.com/LootJunkieAzza/NVForever/actions/runs/49187198097>; prior
+pre-#7620 API 0.4 Linux CI run:
+<https://github.com/LootJunkieAzza/NVForever/actions/runs/49557999270>,
+2,700,556 bytes, SHA-256
+`b8e865de89913f5ad3cf8717b927b708ca0826473ef1f1c12bafe32bfdbe6a75`).
 The locked dependency graph is unchanged. The earlier link-map observations
 below apply to the earlier API 0.3 baseline.
 

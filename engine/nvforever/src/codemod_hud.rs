@@ -65,6 +65,41 @@ pub struct CodemodHudState {
     pub elements_spawned: u32,
 }
 
+impl CodemodHudState {
+    pub fn element_entity(
+        &self,
+        mod_id: &str,
+        owner_gen: u64,
+        token: HandleToken,
+    ) -> Option<Entity> {
+        self.elements
+            .iter()
+            .find(|((owner, tok), _)| {
+                owner.mod_id.as_ref() == mod_id
+                    && owner.generation.0 == owner_gen
+                    && *tok == token
+            })
+            .map(|(_, e)| e.entity)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_test_element(
+        &mut self,
+        owner: OwnerScope,
+        token: HandleToken,
+        entity: Entity,
+    ) {
+        self.elements.insert(
+            (owner, token),
+            LiveHudElement {
+                entity,
+                kind: HudElementKind::Rect,
+                remaining_ttl: None,
+            },
+        );
+    }
+}
+
 fn rgba_to_color(c: Rgba) -> Color {
     Color::srgba(c.r, c.g, c.b, c.a)
 }

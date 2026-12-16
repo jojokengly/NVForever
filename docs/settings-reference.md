@@ -3408,3 +3408,23 @@ asks for consent to the permission list. Load a game or start a new game to appl
 selection. Config rows for enabled packages come from their `config.toml`. Values are
 saved to `codemods.ini` and delivered to running mods when changed. Only the asset, shader and motion budget
 rows belong to the game-wide settings registry.
+
+[design, #8110] An enabled API 0.4 code mod that requests `net.localhost` or `net.http`
+(`external-bridge`, [code-mods-0.4.md](design/code-mods-0.4.md)) also shows a per-mod
+**Network access** row, **Off** by default even after the mod is enabled. Its detail
+lists the exact `host:port` entries declared in `[network].allow_hosts` inside
+`codemod.toml`. Turning **Network access** on opens a confirmation prompt showing that
+host list and writes a canonical signature of `allow_hosts` to `[CodeModNetworkApproved]`
+in `codemods.ini`; if a mod update changes `allow_hosts`, the saved approval lapses
+automatically and returns to **Off** until re-confirmed. Only cleartext `http://` and
+`ws://` are supported (no automatic redirects). `net.localhost` permits loopback only
+(`127.0.0.0/8`, `::1`, IPv4-mapped `::ffff:127.0.0.0/104`, and loopback UDP telemetry).
+`net.http` permits public hosts only and blocks every non-public IP range after DNS
+resolution: IPv4 `0.0.0.0/8`, `127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`,
+`192.168.0.0/16`, `169.254.0.0/16`, `100.64.0.0/10`, `192.0.0.0/24` (RFC 6890),
+`198.18.0.0/15` (RFC 2544), `224.0.0.0/4`, `240.0.0.0/4` (RFC 1112), and
+`255.255.255.255`; and IPv6 `::1`, `::`, `ff00::/8`, `fc00::/7`, `fe80::/10`,
+`fec0::/10`, `2001:db8::/32`, IPv4-mapped `::ffff:0:0/96` and IPv4-compatible `::/96`
+when the embedded IPv4 is non-public, IPv4-translated `::ffff:0:0:0/96`, 6to4
+`2002::/16`, NAT64 well-known `64:ff9b::/96` and local-use `64:ff9b:1::/48`, and Teredo
+`2001::/32`.

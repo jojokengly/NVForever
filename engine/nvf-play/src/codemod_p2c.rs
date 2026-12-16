@@ -891,6 +891,29 @@ impl Phase2cBridge {
         )
     }
 
+    /// Ingest optional `dialogue-v04` voice lip-sync cues into the live voice/jaw queue.
+    pub fn ingest_dialogue_v04_voice_cues(
+        &self,
+        cues: Vec<crate::codemod_p4c_world::DialogueVoiceCue>,
+    ) {
+        if cues.is_empty() {
+            return;
+        }
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        for cue in cues {
+            push_pending_voice_bounded(
+                &mut st.pending_voice,
+                CodemodVoiceRequest {
+                    owner_mod_id: cue.owner_mod_id,
+                    actor: cue.actor,
+                    text: cue.text,
+                    audio_asset: Some(cue.voice_asset),
+                    duration_secs: cue.duration_secs,
+                },
+            );
+        }
+    }
+
     /// Drain pending AI directive sets and clears for `fnv_ai::Ai`, translating BOTH `actor`
     /// and any `Follow`/`Attack` target ref IDs to live `World::place` ref IDs where spawned.
     pub fn drain_ai_updates(&self) -> (Vec<(u32, u64, AiOrderSpec)>, Vec<u32>) {

@@ -736,7 +736,8 @@ fn manifest_and_prepare_validate_script_permissions_tokens_and_runtime() {
     );
 
     for (api, bad_token, expected) in [
-        ("0.1", "net.http", "unknown permission"),
+        ("0.1", "net.bogus", "unknown permission"),
+        ("0.1", "net.http", "requires api = \"0.4\""),
         ("0.1", "vfx.draw", "requires api = \"0.2\""),
         ("0.1", "weather.write", "requires api = \"0.2\""),
     ] {
@@ -767,7 +768,7 @@ fn manifest_and_prepare_validate_script_permissions_tokens_and_runtime() {
     invalid_pkg
         .manifest
         .script_permissions
-        .insert("net.http".into());
+        .insert("net.bogus".into());
     let err = host().check(&invalid_pkg).unwrap_err();
     assert!(format!("{err:#}").contains("unknown permission"), "{err:#}");
 

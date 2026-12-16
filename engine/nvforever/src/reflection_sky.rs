@@ -1440,7 +1440,10 @@ pub fn produce(
     lights: PlacedLights,
     tweaks: Option<Res<nvf_play::tweaks::TweakSettings>>,
     mut probes: Query<(Entity, &mut room_probes::RoomProbe)>,
-    shown_room: Option<Res<ShownCaptureRoom>>,
+    (shown_room, p4c_world): (
+        Option<Res<ShownCaptureRoom>>,
+        Option<Res<nvf_play::codemod_p4c_world::Phase4cWorldBridge>>,
+    ),
 ) {
     if matches!(state.phase, Phase::Off(_)) {
         return;
@@ -1512,7 +1515,13 @@ pub fn produce(
     let fallback = DomeProfile::fallback();
     room_probes::update(&mut state, &mut commands, &mut probes, light.as_ref(), &wanted, served, eye, &lamps, profile.as_deref().unwrap_or(&fallback));
     let surroundings = Surroundings { eye, cell, rooms: rooms.as_deref(), phys: phys.as_deref_mut(), lamps, no_interior_fog };
-    let inputs = gather(&sky, sun.single().ok(), surroundings);
+    let mut inputs = gather(&sky, sun.single().ok(), surroundings);
+    if let Some(probe) = p4c_world
+        .as_deref()
+        .and_then(|b| b.sample_reflection_probe(crate::world::bevy_to_game(eye).to_array()))
+    {
+        apply_codemod_reflection_probe(&mut inputs, probe);
+    }
     let reason = state.last.as_ref()
         .and_then(|last| inputs.change(last).or(profile_changed.then_some(Refill::Profile)));
     if !target_changed && reason.is_none() {
@@ -1532,6 +1541,47 @@ pub fn produce(
     state.profile_revision = profile_revision;
     state.phase = Phase::On;
     state.slowest_gather_ms = state.slowest_gather_ms.max(started.elapsed().as_secs_f32() * 1000.0);
+}
+
+/// Blend an active Code Mods 0.4 `vfx-render-v04::register-reflection-probe`
+/// override into the world camera's reflection cube inputs.
+pub(crate) fn apply_codemod_reflection_probe(
+    inputs: &mut Inputs,
+    probe: nvf_play::codemod_p4c_world::BlendedReflectionProbe,
+) {
+    let w = probe.weight.clamp(0.0, 1.0);
+    if w <= 1e-4 {
+        return;
+    }
+    let sky_tint = Vec3::new(
+        probe.sky_tint.r.clamp(0.0, 4.0),
+        probe.sky_tint.g.clamp(0.0, 4.0),
+        probe.sky_tint.b.clamp(0.0, 4.0),
+    ) * probe.intensity.clamp(0.0, 8.0);
+    let ground_tint = Vec3::new(
+        probe.ground_tint.r.clamp(0.0, 4.0),
+        probe.ground_tint.g.clamp(0.0, 4.0),
+        probe.ground_tint.b.clamp(0.0, 4.0),
+    ) * probe.intensity.clamp(0.0, 8.0);
+    let mix = |orig: Vec3, tint: Vec3| orig.lerp(orig * tint, w);
+    match inputs {
+        Inputs::Outdoors {
+            horizon,
+            lower,
+            upper,
+            ambient,
+            ..
+        } => {
+            *horizon = mix(*horizon, sky_tint);
+            *lower = mix(*lower, sky_tint);
+            *upper = mix(*upper, sky_tint);
+            *ambient = mix(*ambient, ground_tint);
+        }
+        Inputs::Indoors { ambient, fog, .. } => {
+            *ambient = mix(*ambient, sky_tint);
+            *fog = mix(*fog, ground_tint);
+        }
+    }
 }
 
 /// Move a finished fill into the camera's cube (a new cube when it has none), drop a light

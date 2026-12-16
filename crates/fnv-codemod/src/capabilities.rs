@@ -114,7 +114,11 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
         "Change the game world",
         &["refs", "actors", "inventory", "quests", "globals", "script"],
     ),
-    v01("events", "Receive game events", &["events", "events-v02", "events-v03", "events-v031"]),
+    v01(
+        "events",
+        "Receive game events",
+        &["events", "events-v02", "events-v03", "events-v031", "events-v04"],
+    ),
     v01("script.functions", "Add script functions", &["script"]),
     v01("hooks", "Adjust game calculations", &["hooks"]),
     v01("save", "Store data in saves", &["storage"]),
@@ -124,8 +128,12 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     v01("visual.nif-data", "Read model metadata", &["nif-data"]),
     v01("visual.world", "Query the visible world", &["world-query"]),
     v02("weather.write", "Change weather and sky", &["weather-sky"]),
-    v02("vfx.draw", "Draw lights and effects", &["vfx-render"]),
-    v02("audio.play", "Play sounds and music", &["audio-3d", "audio-3d-ext"]),
+    v02("vfx.draw", "Draw lights and effects", &["vfx-render", "vfx-render-v04"]),
+    v02(
+        "audio.play",
+        "Play sounds and music",
+        &["audio-3d", "audio-3d-ext"],
+    ),
     v02(
         "physics.write",
         "Change movement and physics",
@@ -159,7 +167,7 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     v03(
         "world.build",
         "Build interior cells, door portals, navmesh regions, and terrain sculpts",
-        &["world-builder", "world-builder-ext"],
+        &["world-builder", "world-builder-ext", "world-builder-v04"],
     ),
     v03(
         "render.rtt",
@@ -169,7 +177,7 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     v03(
         "render.material",
         "Override material properties",
-        &["render-fx"],
+        &["render-fx", "vfx-render-v04"],
     ),
     v03(
         "interop.export",
@@ -184,7 +192,7 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     v03(
         "anim.rig",
         "Load skinned glTF rigs, procedural IK targets, and active physics ragdoll blends",
-        &["anim-ik", "anim-ik-ext"],
+        &["anim-ik", "anim-ik-ext", "anim-ik-v04"],
     ),
     v03(
         "ui.menus",
@@ -205,7 +213,7 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     v031(
         "assets.preload",
         "Preload code-mod assets in the background and inspect per-mod asset budgets",
-        &["assets"],
+        &["assets", "vfx-render-v04"],
     ),
     v031(
         "audio.control",
@@ -237,7 +245,55 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
         "Read its own animation data files",
         &["anim-assets"],
     ),
+    v04(
+        "audio.radio",
+        "Register Zero-ESP Pip-Boy radio stations, DJ hooks, and adaptive multi-stem music",
+        &["radio-audio"],
+    ),
+    v04(
+        "combat.vats",
+        "Register custom VATS weakpoints on actors, vehicles, and glTF rigs",
+        &["combat-vats", "anim-ik-v04"],
+    ),
+    v04(
+        "camera.cinematic",
+        "Play declarative multi-track cutscenes with guaranteed state restore",
+        &["camera-cinematic"],
+    ),
+    v04(
+        "world.destruct",
+        "Register destructible props, fracture stages, and bounded physics debris",
+        &["world-destruct"],
+    ),
+    v04(
+        "vfx.procedural",
+        "Create dynamic canvas textures and procedural triangle meshes",
+        &["procedural-gfx"],
+    ),
+    v04(
+        "net.localhost",
+        "Communicate with local loopback services on this computer (off by default)",
+        &["external-bridge"],
+    ),
+    v04(
+        "net.http",
+        "Make outbound HTTP and WebSocket requests to approved hosts (off by default)",
+        &["external-bridge"],
+    ),
+    v04(
+        "dialogue.scene",
+        "Open authored modal dialogue scenes with choices and voice lip-sync",
+        &["dialogue-v04"],
+    ),
 ];
+
+/// Whether a permission token belongs to the compiled-Wasm-only 0.4 motion tier.
+pub fn is_motion_tier_token(token: &str) -> bool {
+    matches!(
+        token,
+        "anim.pose" | "anim.movement" | "physics.rig" | "debug.draw" | "anim.assets"
+    )
+}
 
 /// Look up a token regardless of API version.
 pub fn capability(token: &str) -> Option<&'static CapabilityDescriptor> {
@@ -356,6 +412,17 @@ const V04_GATED: &[&str] = &[
     "anim-events",
     "physical-rig",
     "motion-debug",
+    "radio-audio",
+    "combat-vats",
+    "camera-cinematic",
+    "world-destruct",
+    "procedural-gfx",
+    "external-bridge",
+    "world-builder-v04",
+    "vfx-render-v04",
+    "anim-ik-v04",
+    "dialogue-v04",
+    "events-v04",
 ];
 
 /// How preflight treats one `nvforever:api/<interface>@<version>` import.
@@ -363,7 +430,7 @@ const V04_GATED: &[&str] = &[
 pub(crate) enum ImportRule {
     /// Always linkable.
     Ungated,
-    /// Linkable; callable members are checked against [`import_permission`].
+    /// Linkable; callable members are checked against [`import_any_permissions`].
     Gated,
 }
 
@@ -426,86 +493,127 @@ pub(crate) fn import_rule(
     }
 }
 
-/// The token a callable 0.1 import member needs. `function` is `None` for an
-/// interface whose members are unknown.
-pub(crate) fn import_permission(interface: &str, function: Option<&str>) -> Option<&'static str> {
+/// Preflight capability tokens that satisfy importing `(interface, function)`.
+///
+/// Most interfaces require a single token (`&["..."]`). For `external-bridge`:
+/// - `telemetry-broadcast` is strictly loopback UDP and requires `net.localhost`.
+/// - All other `external-bridge` HTTP/WebSocket functions require **at least one**
+///   of `net.localhost` or `net.http` at load time (§6: importing with neither
+///   fails the load), while runtime enforces the exact per-target token
+///   (`net.localhost` for loopback hosts, `net.http` for public hosts) on top of
+///   the per-mod opt-in approval in `codemods.ini`.
+pub(crate) fn import_any_permissions(
+    interface: &str,
+    function: Option<&str>,
+) -> &'static [&'static str] {
     match interface {
-        "forms" => Some("game.read"),
+        "forms" => &["game.read"],
         "refs" | "actors" | "inventory" | "quests" | "globals" => match function {
             Some(
                 "move-to" | "set-position" | "enable" | "disable" | "place-at" | "set-av"
                 | "mod-av" | "damage-av" | "restore-av" | "equip" | "unequip" | "kill"
                 | "start-combat" | "add" | "remove" | "set-stage" | "set-variable" | "start"
                 | "stop" | "set",
-            ) => Some("game.write"),
-            _ => Some("game.read"),
+            ) => &["game.write"],
+            _ => &["game.read"],
         },
-        "script" => Some(if function == Some("call") {
-            "game.write"
-        } else {
-            "script.functions"
-        }),
-        "events" => Some("events"),
-        "hooks" => Some("hooks"),
-        "storage" => Some("save"),
-        "config" => Some("config"),
-        "ui" => Some("ui"),
-        "visual-bones" | "visual-tick" => Some("visual.bones"),
-        "nif-data" => Some("visual.nif-data"),
-        "world-query" => Some("visual.world"),
-        "weather-sky" => Some("weather.write"),
-        "vfx-render" => Some("vfx.draw"),
-        "audio-3d" => Some("audio.play"),
-        "physics-movement" => Some("physics.write"),
-        "input-camera" => Some("input.bind"),
-        "animations" => Some("anim.play"),
-        "spatial-query" => Some("game.read"),
-        "events-v02" => Some("events"),
-        "hud-overlay" => Some("ui.overlay"),
-        "combat-pipeline" => Some("combat.write"),
-        "content" | "quests-world" | "rpg-economy" | "status-effects" => Some("content.define"),
-        "ai-patrols" => Some("ai.control"),
-        "dialogue-audio" => Some("dialogue.write"),
-        "vehicles" => Some("vehicles.control"),
-        "coop-net" => Some("net.sync"),
-        "world-builder" => Some("world.build"),
+        "script" => {
+            if function == Some("call") {
+                &["game.write"]
+            } else {
+                &["script.functions"]
+            }
+        }
+        "events" => &["events"],
+        "hooks" => &["hooks"],
+        "storage" => &["save"],
+        "config" => &["config"],
+        "ui" => &["ui"],
+        "visual-bones" | "visual-tick" => &["visual.bones"],
+        "nif-data" => &["visual.nif-data"],
+        "world-query" => &["visual.world"],
+        "weather-sky" => &["weather.write"],
+        "vfx-render" => &["vfx.draw"],
+        "audio-3d" => &["audio.play"],
+        "physics-movement" => &["physics.write"],
+        "input-camera" => &["input.bind"],
+        "animations" => &["anim.play"],
+        "spatial-query" => &["game.read"],
+        "events-v02" => &["events"],
+        "hud-overlay" => &["ui.overlay"],
+        "combat-pipeline" => &["combat.write"],
+        "content" | "quests-world" | "rpg-economy" | "status-effects" => &["content.define"],
+        "ai-patrols" => &["ai.control"],
+        "dialogue-audio" => &["dialogue.write"],
+        "vehicles" => &["vehicles.control"],
+        "coop-net" => &["net.sync"],
+        "world-builder" => &["world.build"],
         "render-fx" => match function {
             Some("register-post-shader" | "update-post-shader-uniforms" | "remove-post-shader") => {
-                Some("render.shader")
+                &["render.shader"]
             }
             Some("set-material-override-layer" | "clear-material-override-layer") => {
-                Some("render.material")
+                &["render.material"]
             }
-            _ => Some("render.rtt"),
+            _ => &["render.rtt"],
         },
         "mod-interop" => match function {
-            Some("export-function" | "unexport-function" | "publish-topic") => {
-                Some("interop.export")
-            }
-            _ => Some("interop.call"),
+            Some("export-function" | "unexport-function" | "publish-topic") => &["interop.export"],
+            _ => &["interop.call"],
         },
-        "anim-ik" | "anim-ik-ext" => Some("anim.rig"),
-        "ui-menus" => Some("ui.menus"),
-        "world-sim" => Some("world.sim"),
-        "events-v03" => Some("events"),
-        "pad-input" => Some("input.bind"),
-        "player-facing" => Some("physics.write"),
-        "visual-share" => Some("visual.bones"),
-        "input-camera-ext" => Some("input.bind"),
-        "world-builder-ext" => Some("world.build"),
-        "assets" => Some("assets.preload"),
-        "events-v031" => Some("events"),
-        "audio-3d-ext" => Some("audio.play"),
-        "spatial-query-ext" => Some("game.read"),
-        "world-sim-ext" => Some("world.sim"),
-        "audio-live" => Some("audio.control"),
-        "pose-control" => Some("anim.pose"),
-        "movement-control" => Some("anim.movement"),
-        "anim-assets" => Some("anim.assets"),
-        "motion-kernels" => Some("anim.pose"),
-        "anim-events" => Some("anim.pose"),
-        "physical-rig" => Some("physics.rig"),
-        "motion-debug" => Some("debug.draw"),
+        "player-facing" => &["physics.write"],
+        "visual-share" => &["visual.bones"],
+        "anim-ik" | "anim-ik-ext" => &["anim.rig"],
+        "ui-menus" => &["ui.menus"],
+        "world-sim" => &["world.sim"],
+        "events-v03" => &["events"],
+        "pad-input" => &["input.bind"],
+        "input-camera-ext" => &["input.bind"],
+        "world-builder-ext" => &["world.build"],
+        "assets" => &["assets.preload"],
+        "events-v031" => &["events"],
+        "audio-3d-ext" => &["audio.play"],
+        "spatial-query-ext" => &["game.read"],
+        "world-sim-ext" => &["world.sim"],
+        "audio-live" => &["audio.control"],
+        "pose-control" => &["anim.pose"],
+        "movement-control" => &["anim.movement"],
+        "anim-assets" => &["anim.assets"],
+        "motion-kernels" => &["anim.pose"],
+        "anim-events" => &["anim.pose"],
+        "physical-rig" => &["physics.rig"],
+        "motion-debug" => &["debug.draw"],
+        "radio-audio" => &["audio.radio"],
+        "combat-vats" => &["combat.vats"],
+        "camera-cinematic" => &["camera.cinematic"],
+        "world-destruct" => &["world.destruct"],
+        "procedural-gfx" => &["vfx.procedural"],
+        "external-bridge" => match function {
+            Some("telemetry-broadcast") => &["net.localhost"],
+            _ => &["net.localhost", "net.http"],
+        },
+        "world-builder-v04" => &["world.build"],
+        "vfx-render-v04" => match function {
+            Some("register-reflection-probe") => &["render.material"],
+            Some("texture-capabilities") => &["assets.preload", "vfx.draw", "render.material"],
+            _ => &["vfx.draw"],
+        },
+        "anim-ik-v04" => match function {
+            Some("attach-rig-proxy") => &["anim.rig", "combat.vats"],
+            _ => &["anim.rig"],
+        },
+        "dialogue-v04" => &["dialogue.scene"],
+        "events-v04" => &["events"],
+        _ => &[],
+    }
+}
+
+/// Convenience helper for single-token interfaces; returns `None` when an interface
+/// accepts multiple alternative tokens (use [`import_any_permissions`] instead).
+#[cfg(test)]
+pub(crate) fn import_permission(interface: &str, function: Option<&str>) -> Option<&'static str> {
+    match import_any_permissions(interface, function) {
+        [only] => Some(*only),
         _ => None,
     }
 }
@@ -568,10 +676,33 @@ mod tests {
             tokens(ApiVersion::V031).skip(32).collect::<Vec<_>>(),
             ["render.shader", "assets.preload", "audio.control"]
         );
+        for token in ["render.shader", "assets.preload", "audio.control"] {
+            validate_permission(ApiVersion::V04, token).unwrap();
+        }
+        for interface in V031_GATED {
+            assert_eq!(
+                import_rule(ApiVersion::V04, (0, 3, 1), interface).unwrap(),
+                ImportRule::Gated
+            );
+        }
         let added_v04: Vec<_> = tokens(ApiVersion::V04).skip(35).collect();
         assert_eq!(
             added_v04,
-            ["anim.pose", "anim.movement", "physics.rig", "debug.draw", "anim.assets"]
+            [
+                "anim.pose",
+                "anim.movement",
+                "physics.rig",
+                "debug.draw",
+                "anim.assets",
+                "audio.radio",
+                "combat.vats",
+                "camera.cinematic",
+                "world.destruct",
+                "vfx.procedural",
+                "net.localhost",
+                "net.http",
+                "dialogue.scene",
+            ]
         );
         let mut unique: Vec<_> = CAPABILITIES.iter().map(|c| c.token).collect();
         unique.sort_unstable();
@@ -625,10 +756,21 @@ mod tests {
         let ac_err = validate_permission(ApiVersion::V03, "audio.control").unwrap_err();
         assert!(ac_err.to_string().contains("requires api = \"0.3.1\""));
         validate_permission(ApiVersion::V031, "audio.control").unwrap();
-        assert!(validate_permission(ApiVersion::V03, "net.http")
-            .unwrap_err()
-            .to_string()
-            .contains("unknown permission"));
+        assert!(
+            validate_permission(ApiVersion::V03, "net.http")
+                .unwrap_err()
+                .to_string()
+                .contains("requires api = \"0.4\"")
+        );
+        validate_permission(ApiVersion::V04, "net.http").unwrap();
+        validate_permission(ApiVersion::V04, "net.localhost").unwrap();
+        validate_permission(ApiVersion::V04, "vfx.procedural").unwrap();
+        assert!(
+            validate_permission(ApiVersion::V04, "net.raw-socket")
+                .unwrap_err()
+                .to_string()
+                .contains("unknown permission")
+        );
     }
 
     #[test]
@@ -687,9 +829,33 @@ mod tests {
                 ImportRule::Gated
             );
             assert!(import_rule(ApiVersion::V03, (0, 4, 0), interface).is_err());
-            let token = import_permission(interface, None).unwrap();
-            assert!(capability(token).unwrap().interfaces.contains(interface));
+            let tokens = import_any_permissions(interface, None);
+            assert!(!tokens.is_empty(), "V04 gated interface {interface} must map to >=1 token");
+            for &token in tokens {
+                assert!(capability(token).unwrap().interfaces.contains(interface));
+            }
         }
+        assert_eq!(
+            import_any_permissions("external-bridge", None),
+            &["net.localhost", "net.http"]
+        );
+        assert_eq!(
+            import_any_permissions("external-bridge", Some("http-request")),
+            &["net.localhost", "net.http"]
+        );
+        assert_eq!(
+            import_any_permissions("external-bridge", Some("ws-connect")),
+            &["net.localhost", "net.http"]
+        );
+        assert_eq!(
+            import_any_permissions("external-bridge", Some("telemetry-broadcast")),
+            &["net.localhost"]
+        );
+        assert_eq!(import_permission("external-bridge", None), None);
+        assert_eq!(
+            import_permission("external-bridge", Some("telemetry-broadcast")),
+            Some("net.localhost")
+        );
         assert_eq!(
             import_rule(ApiVersion::V04, (0, 4, 0), "motion-types").unwrap(),
             ImportRule::Ungated

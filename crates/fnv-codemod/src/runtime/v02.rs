@@ -131,7 +131,24 @@ impl From<owned_handles::HandleKind> for modifier_types::HandleKind {
             | H::SimAgent
             | H::PoseClaim
             | H::MovementClaim
-            | H::PhysicalRig => {
+            | H::PhysicalRig
+            | H::RadioStation
+            | H::MusicStems
+            | H::VatsPart
+            | H::Cutscene
+            | H::Destructible
+            | H::DynamicTexture
+            | H::ProceduralMesh
+            | H::WebSocket
+            | H::Worldspace
+            | H::WorldCell
+            | H::StaticChunk
+            | H::Heightfield
+            | H::LightingVolume
+            | H::StaticBatch
+            | H::ReflectionProbe
+            | H::RigHitProxy
+            | H::DialogueScene => {
                 unreachable!("API 0.3/0.4 handle is not part of API 0.2 modifier-types")
             }
         }

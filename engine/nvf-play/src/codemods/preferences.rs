@@ -14,6 +14,7 @@ const MAX_INI_BYTES: usize = 256 * 1024;
 const MAX_TEXT_BYTES: usize = 4096;
 const ENABLED: &str = "CodeMods";
 const APPROVED: &str = "CodeModPermissions";
+const NET_APPROVED: &str = "CodeModNetworkApproved";
 
 pub(super) struct Home {
     pub(super) path: PathBuf,
@@ -128,6 +129,18 @@ impl Ini {
         } else {
             home.edit(&[(ENABLED, id, "0")])
         }
+    }
+
+    pub(super) fn network_approved(&self, id: &str, expected_sig: &str) -> bool {
+        !expected_sig.is_empty() && self.get(NET_APPROVED, id) == Some(expected_sig)
+    }
+
+    pub(super) fn set_network_approved(
+        home: &Home,
+        id: &str,
+        approved_sig: Option<&str>,
+    ) -> io::Result<Self> {
+        home.edit(&[(NET_APPROVED, id, approved_sig.unwrap_or(""))])
     }
 
     pub(super) fn value(&self, id: &str, key: &str, row: &ConfigKey) -> String {
