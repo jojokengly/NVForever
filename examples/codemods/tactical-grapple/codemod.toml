@@ -1,0 +1,36 @@
+id = "tactical-grapple"
+name = "Tactical Grapple & Parkour Pack"
+version = "0.4.0"
+api = "0.3"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["NVForever Contributors"]
+license = "MIT OR Apache-2.0"
+description = "A cable rig for rooftop travel. Zip to a ledge, swing across streets and tune the rig with F8."
+function-prefix = "Grapple_"
+permissions = [
+    "events",
+    "hooks",
+    "config",
+    "game.read",
+    "script.functions",
+    "physics.write",
+    "input.bind",
+    "vfx.draw",
+    "audio.play",
+    "ui.overlay",
+    "ui.menus",
+]
+script-permissions = [
+    "events",
+    "hooks",
+    "config",
+    "game.read",
+    "script.functions",
+    "physics.write",
+    "input.bind",
+    "vfx.draw",
+    "audio.play",
+    "ui.overlay",
+    "ui.menus",
+]

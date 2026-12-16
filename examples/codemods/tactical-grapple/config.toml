@@ -1,0 +1,56 @@
+[default_mode]
+type = "text"
+default = "spring"
+description = "Initial grapple mode: 'spring' (Zip-Pull) or 'pendulum' (Swing)."
+
+[max_range]
+type = "float"
+default = 2400.0
+min = 700.0
+max = 4500.0
+description = "Maximum grapple lock-on range in game units (70 units ~ 1 meter; 2400 ~ 34 m)."
+
+[pull_strength]
+type = "float"
+default = 125.0
+min = 30.0
+max = 250.0
+description = "Zip-Pull (spring) tether stiffness and reel-in pull strength."
+
+[swing_stiffness]
+type = "float"
+default = 65.0
+min = 15.0
+max = 160.0
+description = "Pendulum Swing tether stiffness."
+
+[cooldown_secs]
+type = "float"
+default = 0.75
+min = 0.1
+max = 5.0
+description = "Cooldown in seconds after detaching before firing the grapple again."
+
+[fall_cushion_secs]
+type = "float"
+default = 3.5
+min = 0.0
+max = 10.0
+description = "Fall-damage immunity duration (seconds) after releasing a grapple."
+
+[fov_boost_deg]
+type = "float"
+default = 14.0
+min = 0.0
+max = 28.0
+description = "Dynamic camera FOV boost (degrees) applied while zipping or swinging."
+
+[show_hud]
+type = "bool"
+default = true
+description = "Show lock brackets, distance and the temporary landing cushion gauge."
+
+[auto_demo]
+type = "bool"
+default = false
+description = "Automatically fire a showcase grapple shortly after loading into the world."

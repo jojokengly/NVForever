@@ -1,0 +1,42 @@
+[ping_duration_secs]
+type = "float"
+default = 18.0
+min = 4.0
+max = 120.0
+description = "Lifetime in seconds before a dropped tactical ping beacon expires."
+
+[ping_range_units]
+type = "float"
+default = 4800.0
+min = 500.0
+max = 12000.0
+description = "Maximum raycast distance (game units) when placing a tactical ping."
+
+[beam_height_units]
+type = "float"
+default = 185.0
+min = 100.0
+max = 1200.0
+description = "Maximum length of the faint light column above the marker."
+
+[sound_volume]
+type = "float"
+default = 0.85
+min = 0.0
+max = 1.0
+description = "Playback volume for tactical ping chimes and bounty fanfare cues."
+
+[show_hud_telemetry]
+type = "bool"
+default = true
+description = "Show fading radio notices and distance labels above world markers."
+
+[auto_demo_on_boot]
+type = "bool"
+default = false
+description = "Automatically trigger the TacticalPing_Demo showcase sequence shortly after load."
+
+[callsign]
+type = "text"
+default = "Courier-1"
+description = "Local squad callsign shown on co-op pings and the squad bounty leaderboard."

@@ -1,0 +1,38 @@
+id = "coop-tactical-ping-bounties"
+name = "Co-op Tactical Ping & Shared Bounty Board"
+version = "0.4.0"
+api = "0.3"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["NVForever Showcase"]
+license = "MIT OR Apache-2.0"
+description = "Mark threats, supplies and routes in the world. Take Mojave contracts and collect verified cap rewards in solo or co-op play."
+permissions = [
+    "net.sync",
+    "ui.menus",
+    "ui.overlay",
+    "vfx.draw",
+    "audio.play",
+    "events",
+    "input.bind",
+    "game.read",
+    "game.write",
+    "script.functions",
+    "save",
+    "config",
+]
+script-permissions = [
+    "net.sync",
+    "ui.menus",
+    "ui.overlay",
+    "vfx.draw",
+    "audio.play",
+    "events",
+    "input.bind",
+    "game.read",
+    "game.write",
+    "script.functions",
+    "save",
+    "config",
+]
+function-prefix = "TacticalPing_"
