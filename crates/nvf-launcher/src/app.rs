@@ -11644,13 +11644,13 @@ fn backup_stamp() -> String {
     format!("{y:04}-{m:02}-{d:02}-{h:02}{min:02}{sec:02}")
 }
 
-/// Opt-in gate for the Code Mods launcher tab until M2 enables code-mod execution (#5957).
+/// Shown by default on the fork Code Mods playground; set `NVF_LAUNCHER_CODEMODS_UI=0` to hide.
 const CODEMODS_UI_ENV: &str = "NVF_LAUNCHER_CODEMODS_UI";
 
 fn code_mods_tab_enabled_from(value: Option<&str>) -> bool {
-    matches!(
+    !matches!(
         value.map(str::trim),
-        Some(v) if v == "1" || v.eq_ignore_ascii_case("true")
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("no")
     )
 }
 
@@ -11680,18 +11680,18 @@ mod codemods_gate_tests {
     use super::*;
 
     #[test]
-    fn code_mods_tab_is_hidden_by_default_and_opt_in_gated() {
-        for off in [None, Some(""), Some("0"), Some("false"), Some("no")] {
+    fn code_mods_tab_is_shown_by_default_and_can_be_disabled() {
+        for off in [Some("0"), Some(" 0 "), Some("false"), Some("FALSE"), Some("no")] {
             assert!(!code_mods_tab_enabled_from(off), "expected off for {off:?}");
         }
-        for on in [Some("1"), Some(" 1 "), Some("true"), Some("TRUE")] {
+        for on in [None, Some(""), Some("1"), Some(" 1 "), Some("true"), Some("TRUE")] {
             assert!(code_mods_tab_enabled_from(on), "expected on for {on:?}");
         }
-        let default_nav = nav_pages(false);
-        assert!(!default_nav.iter().any(|(page, _)| *page == Page::CodeMods));
-        assert!(!default_nav.iter().any(|(_, label)| *label == "CODE MODS"));
+        let hidden_nav = nav_pages(false);
+        assert!(!hidden_nav.iter().any(|(page, _)| *page == Page::CodeMods));
+        assert!(!hidden_nav.iter().any(|(_, label)| *label == "CODE MODS"));
 
-        let gated_nav = nav_pages(true);
-        assert!(gated_nav.contains(&(Page::CodeMods, "CODE MODS")));
+        let default_nav = nav_pages(true);
+        assert!(default_nav.contains(&(Page::CodeMods, "CODE MODS")));
     }
 }
