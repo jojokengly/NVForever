@@ -10801,7 +10801,9 @@ impl<'a> Game<'a> {
         mut layers: Vec<crate::code_mod::AvLayer>,
     ) {
         if layers.is_empty() {
-            self.codemod_av_layers.remove(&(actor, code));
+            if self.codemod_av_layers.remove(&(actor, code)).is_some() {
+                self.invalidate_aggression(actor, code);
+            }
             return;
         }
         layers.sort_by(|a, b| {
@@ -10813,6 +10815,7 @@ impl<'a> Game<'a> {
             ))
         });
         self.codemod_av_layers.insert((actor, code), layers);
+        self.invalidate_aggression(actor, code);
     }
 
     /// Fold active non-serialized Code Mods 0.2 actor-value layers onto `base_val`.
