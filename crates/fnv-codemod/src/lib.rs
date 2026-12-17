@@ -29,6 +29,7 @@ pub mod phase3g;
 pub mod phase3h;
 pub mod phase4a;
 pub mod phase4b;
+pub mod surface_weather;
 mod plan;
 mod runtime;
 mod ui_files;
