@@ -394,6 +394,8 @@ mod shared_table_tests {
         ("caravan-tips", "Gameplay"),
         ("npc-weapon-mods", "Gameplay"),
         ("quantity-select-short-keys", "Gameplay"),
+        // #5091's restart question.
+        ("restart-prompt", "Gameplay"),
         ("sneak-bounding-box", "Gameplay"),
         ("light-campfires", "Gameplay"),
         ("seamless-doors", "Gameplay"),
@@ -578,6 +580,7 @@ mod shared_table_tests {
         ("heat-haze", "Graphics"),
         ("desert-haze", "Graphics"),
         ("volumetric-clouds", "Graphics"),
+        ("cloud-height", "Graphics"),
         ("aerial-perspective", "Graphics"),
         ("night-sky-detail", "Graphics"),
         ("physical-pbr", "Graphics"),
@@ -1022,6 +1025,7 @@ mod shared_table_tests {
         assert_eq!(at("location-load-screens"), "Display > Interface", "#3844");
         assert_eq!(at("npc-weapon-mods"), "Gameplay > Game", "#3876");
         assert_eq!(at("quantity-select-short-keys"), "Gameplay > Menus", "#3799");
+        assert_eq!(at("restart-prompt"), "Gameplay > Menus", "#5091");
         assert_eq!(at("sneak-bounding-box"), "Gameplay > Game", "#3845");
         assert_eq!(at("volumetric-light"), "Graphics > Lighting and Effects", "with the other experimental effects (#3032)");
         assert_eq!(at("volumetric-light-strength"), "Graphics > Lighting and Effects", "right after its switch");
@@ -1030,6 +1034,18 @@ mod shared_table_tests {
         assert_eq!(needs("volumetric-light-strength"), vec![Rule { parent: "volumetric-light", choices: &[], why: "Needs Volumetric Light." }]);
         assert_eq!(needs("volumetric-light"), vec![]);
         assert_eq!(needs("volumetric-clouds"), vec![]);
+        // #4727 part B: Cloud height right after Volumetric clouds, greyed unless the archetype
+        // clouds are drawn (Volumetric clouds on, Physical lighting on).
+        let lighting = nvf_settings_layout::SECTIONS.iter().find(|s| s.keys.contains(&"cloud-height")).unwrap().keys;
+        assert_eq!(at("cloud-height"), "Graphics > Lighting and Effects");
+        assert_eq!(lighting.iter().position(|k| *k == "cloud-height"), lighting.iter().position(|k| *k == "volumetric-clouds").map(|i| i + 1));
+        assert_eq!(
+            needs("cloud-height"),
+            vec![
+                Rule { parent: "volumetric-clouds", choices: &[], why: "Needs Volumetric Clouds." },
+                Rule { parent: "physical-pbr", choices: &[], why: "Needs Physical Lighting." },
+            ]
+        );
         // Sun shafts have no shared rule: whether Volumetric light replaces them depends on its
         // strength (nvforever settings.rs `shafts_status`, the game's page alone).
         assert_eq!(needs("light-shafts"), vec![]);
