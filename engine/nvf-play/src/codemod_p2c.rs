@@ -1271,6 +1271,11 @@ impl Phase2cBridge {
 }
 
 impl Phase2cHost for Phase2cBridge {
+    fn resolve_world_ref(&self, ref_id: u32) -> u32 {
+        // The inherent lookup: its map from the ids `spawn-world-ref` hands out (#8461).
+        Phase2cBridge::resolve_world_ref(self, ref_id)
+    }
+
     fn allocate_runtime_form(
         &self,
         mod_id: &str,

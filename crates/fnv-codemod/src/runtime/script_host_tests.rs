@@ -1056,3 +1056,42 @@ end
     assert!(h.gameplay_active("v04-v031"));
     assert_eq!(h.snapshot()["v04-v031"].storage["v031"], b"1");
 }
+
+fn call(game: &mut Game<'_>, name: &str, args: Vec<XVal>) -> XVal {
+    game.run_function(&XVal::Str(name.into()), None, args, None, RunCtx::default())
+        .unwrap()
+}
+
+/// The round-based example (#8460) passes the preflight check, loads (its two Luau
+/// files), starts idle and answers its console functions.
+#[test]
+fn bunker_rounds_example_loads_and_answers_its_functions() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/codemods/bunker-rounds");
+    let pkg = Package::open(&dir).expect("open the bunker-rounds example");
+    assert_eq!(pkg.manifest.id, "bunker-rounds");
+    let (log, _guard) = capture_logs();
+    let fixture = WorldFixture::combat();
+    let mut game = fixture.game();
+    let shared = Arc::new(Mutex::new(host()));
+    shared.lock().unwrap().check(&pkg).expect("bunker-rounds passes the preflight check");
+    shared
+        .lock()
+        .unwrap()
+        .load_package_in_game(&pkg, &dir, None, &mut game)
+        .expect("bunker-rounds loads with zero ESP");
+    Host::attach_to_game(Arc::clone(&shared), &mut game);
+    game.queue_code_mod_event(Event::GameLoaded);
+    game.run_code_mod_stage(None);
+    let text = String::from_utf8_lossy(&log.0.lock().unwrap()).into_owned();
+    assert!(text.contains("codemod[bunker-rounds]: bunker-rounds: ready"), "{text}");
+
+    assert_eq!(
+        call(&mut game, "Rounds_Status", vec![]),
+        XVal::Str("round 0, 0 points, 0 zombies up, 0 to come, phase idle".into())
+    );
+    assert_eq!(call(&mut game, "Rounds_Points", vec![XVal::Num(250.0)]), XVal::Num(250.0));
+    // Nothing is built before a run: no door, wall weapon, window or crate by that key.
+    assert_eq!(call(&mut game, "Rounds_Use", vec![XVal::Str("pump-radio".into())]), XVal::Num(0.0));
+    assert_eq!(call(&mut game, "Rounds_Warp", vec![XVal::Str("crate".into())]), XVal::Num(0.0));
+    assert_eq!(call(&mut game, "Rounds_KillAll", vec![]), XVal::Num(0.0));
+}

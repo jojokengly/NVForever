@@ -2317,6 +2317,14 @@ impl PhysState {
         } else {
             objects
         };
+        // A static made at run time never moves either, as a placed one (#8470).
+        let objects = match created_static_fixed(ctx.sim.forms.sig(original), &objects) {
+            Some(fixed) => {
+                *self.stats.counts.entry("created_static_fixed").or_default() += 1;
+                Arc::new(fixed)
+            }
+            None => objects,
+        };
         let joined = one_dynamic_body(&objects).map(|o| (objects.len(), o));
         let objects = match &joined {
             Some((_, o)) => Arc::new(vec![o.clone()]),
@@ -3789,6 +3797,16 @@ fn pose_doors(sim: Res<SimState>, mut doors: ResMut<crate::doors::Doors>, mut ph
             d.solid = Some(solid);
         }
     }
+}
+
+/// A created reference of a static (STAT or SCOL) base keeps its model's dynamic bodies
+/// fixed, as a placed one does ([`prepare::fix_static_base`]); `None` when nothing changes
+/// (#8470: a code mod's `1stPerson…` weapon static hung on a wall fell to the floor).
+fn created_static_fixed(base_sig: Option<[u8; 4]>, objects: &[fnv_collide::CollisionObject]) -> Option<Vec<fnv_collide::CollisionObject>> {
+    let mut fixed = objects.to_vec();
+    let mut tallies = Vec::new();
+    prepare::fix_static_base(base_sig, &mut fixed, &mut tallies);
+    (!tallies.is_empty()).then_some(fixed)
 }
 
 /// One dynamic body for a created reference's model whose collision is several dynamic

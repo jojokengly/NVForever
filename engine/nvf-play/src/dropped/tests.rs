@@ -95,6 +95,20 @@ fn cells_of_a_created_reference() {
 }
 
 #[test]
+fn a_reference_in_a_zero_esp_interior_is_drawn_and_collided_there() {
+    // A code mod's interior is not in the plugins' index (#8463).
+    let ix = index();
+    let zero_esp = fnv_codemod::phase3b::CODEMOD_INTERIOR_CELL_FORM_BASE + 3;
+    let s = state(Some(zero_esp), [256.0, -128.0, 0.0]);
+    assert_eq!(render_cell(&ix, &s), Some(RenderCell::Interior(zero_esp)));
+    assert_eq!(phys_cell(&ix, WORLD, Space::Interior(zero_esp), &s), Some(PhysCell::Interior(zero_esp)));
+    assert_eq!(phys_cell(&ix, WORLD, Space::Interior(CELL_INT), &s), None, "not while the player is elsewhere");
+    assert_eq!(phys_cell(&ix, WORLD, Space::Exterior, &s), None);
+    let past = state(Some(fnv_codemod::phase3b::CODEMOD_INTERIOR_CELL_FORM_END), [0.0; 3]);
+    assert_eq!(render_cell(&ix, &past), None, "past the range: an unknown cell");
+}
+
+#[test]
 fn a_drop_becomes_a_spawn_and_a_take_a_despawn() {
     let ix = index();
     let int = RenderCell::Interior(CELL_INT);

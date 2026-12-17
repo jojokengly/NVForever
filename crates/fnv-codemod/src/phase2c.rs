@@ -1022,6 +1022,13 @@ pub trait Phase2cHost: Send + Sync {
     /// Deliver committed commands and scope events in exact chronological order.
     fn apply_actions(&self, actions: &[Phase2cAction]);
 
+    /// The live reference that a `spawn-world-ref` id became, for the gameplay calls
+    /// (`script.call`, `actors`, `inventory`, `refs`; #8461). Ids this host did not
+    /// allocate, or not yet made into a reference, come back unchanged.
+    fn resolve_world_ref(&self, ref_id: u32) -> u32 {
+        ref_id
+    }
+
     /// Drain transient handles that expired or failed asynchronously on the engine side.
     fn drain_finished_handles(&self) -> Vec<(OwnerScope, HandleToken)> {
         Vec::new()

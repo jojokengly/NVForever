@@ -366,6 +366,8 @@ and `nvf.hud_overlay`/`nvf.combat`):
     interactive wedges firing `events-v02::radial-select`) are bounded at `128` active handles
     per mod and retired automatically on TTL expiry, failed icon decode, `release-handle`,
     reload, or unload.
+  - A text's `x` is where its `align` puts it: its left edge (`left`), its middle (`center`,
+    lines centered there) or its right edge (`right`); `y` is its top (#8467).
 - **`combat-pipeline` (`combat.write`):**
   - `on-pre-damage(event) -> damage-decision` runs at the authoritative pre-HP-subtraction
     boundary (`engine/nvf-play/src/combat.rs` `hit_actor`) with a zero-overhead fast path when
