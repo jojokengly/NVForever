@@ -54,6 +54,33 @@ motion tier design and budgets.
 All API `0.1`–`0.3.1` tokens (including `net.sync` and consent-gated
 `render.shader`) remain available under `api = "0.4"`.
 
+### Luau package
+
+Use a matching engine and `fnvtool` build with Luau API 0.4 support. A build
+that requires a compiled component for 0.4 cannot load this example.
+
+[design] Save this as `codemod.toml` beside `main.luau`. The example requests
+radio and event access. Keep `script-permissions` in sync with the capabilities
+your scripts use and include each one in `permissions`. Leave out `component`
+for a Luau package. See [script host permissions](script-host.md#host-bindings-and-permissions).
+
+```toml
+id = "example-v04-luau"
+name = "Example 0.4 Luau Radio"
+version = "0.1.0"
+api = "0.4"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["Example Author"]
+license = "MIT"
+description = "A Luau radio station with event callbacks"
+function-prefix = "ExampleRadio_"
+permissions = ["events", "audio.radio"]
+script-permissions = ["events", "audio.radio"]
+```
+
+### Wasm component
+
 ```toml
 id = "example-v04-radio"
 name = "Example 0.4 Radio"
