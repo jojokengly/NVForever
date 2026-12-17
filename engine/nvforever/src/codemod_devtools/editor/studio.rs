@@ -10,6 +10,7 @@ enum Page {
     Library,
     Project,
     Properties,
+    Build,
 }
 #[derive(Clone)]
 enum Action {
@@ -276,6 +277,7 @@ impl Studio {
                 ("Place", Page::Library),
                 ("Project", Page::Project),
                 ("Inspector", Page::Properties),
+                ("Build", Page::Build),
             ] {
                 ui.selectable_value(&mut self.page, page, name);
             }
@@ -336,6 +338,7 @@ impl Studio {
         }
         match self.page {
             Page::Library => return false,
+            Page::Build => self.data.construction.ui(ui, selected, owner),
             Page::Properties => self.data.properties.ui(ui, selected, owner),
             Page::Project => {
                 ui.label(format!(
@@ -628,6 +631,24 @@ impl Studio {
                 return Ok("Loaded project data. Apply the current area when ready.".into());
             }
             Action::Rooms => {
+                let owner = &ed.author.owner;
+                for construction::Definition {
+                    key, code, outside, ..
+                } in self.data.construction.rooms(owner)?
+                {
+                    let bridge = scene.builder.as_deref().ok_or("Room bridge unavailable")?;
+                    if !bridge
+                        .snapshot_interiors()
+                        .1
+                        .iter()
+                        .any(|r| r.owner.mod_id.as_ref() == owner && r.spec.cell_key == key)
+                    {
+                        author::eval(scene, owner, &code)?;
+                        if outside {
+                            construction::open_air(scene, owner, &key)?;
+                        }
+                    }
+                }
                 for room in self.data.rooms.values() {
                     let bridge = scene.builder.as_deref().ok_or("No room bridge")?.clone();
                     if bridge.snapshot_interiors().1.iter().any(|r| {
@@ -850,11 +871,26 @@ impl Studio {
                     .properties
                     .tick(scene, at, ed.selected.as_ref(), owner, gizmos)?
             }
+            Page::Build => {
+                self.data
+                    .construction
+                    .tick(scene, at, ed.selected.as_ref(), owner, gizmos)?
+            }
             _ => None,
         };
         if let Some(note) = feedback {
             self.dirty = true;
             ed.status = note
+        }
+        for (asset, pose) in self.data.construction.drain() {
+            self.queue.push_back(Request {
+                object: Object {
+                    asset,
+                    pose,
+                    reference: None,
+                },
+                id: None,
+            });
         }
         if let Some(mut pending) = self.pending.take() {
             let id = scene

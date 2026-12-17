@@ -124,6 +124,7 @@ pub(super) struct Project {
     pub areas: BTreeMap<String, Area>,
     pub prefabs: BTreeMap<String, Vec<Object>>,
     pub properties: properties::Tool,
+    pub construction: construction::Tool,
     pub next: u64,
 }
 pub(super) fn area(scene: &Scene) -> String {
@@ -194,6 +195,7 @@ impl Project {
             }
             room.code()?;
         }
+        self.construction.rooms("")?;
         let mut unique = std::collections::BTreeSet::new();
         for a in self.areas.values() {
             if a.objects.keys().any(|id| *id == 0 || !unique.insert(*id)) {
@@ -330,6 +332,30 @@ impl Project {
                 ))
             }
         }
+        let mut copied = BTreeMap::new();
+        for super::construction::Definition {
+            key,
+            code: cmd,
+            shell,
+            outside,
+        } in self.construction.rooms(owner)?
+        {
+            if let Some(path) = shell {
+                assets.push(path);
+            }
+            let id = format!("room/{owner}/{key}");
+            if self.rooms.contains_key(&id) {
+                return Err("Duplicate room key".into());
+            }
+            init += &format!("  rooms[{}] = {cmd}\n", author::literal(&key));
+            if outside {
+                jobs.push(format!(
+                    "assert(world_builder.set_cell_environment(rooms[{}], {{kind=\"exterior\"}}))",
+                    author::literal(&key)
+                ));
+            }
+            copied.insert(id, key);
+        }
         for (area, group) in &self.areas {
             let world = area
                 .strip_prefix("world/")
@@ -340,6 +366,7 @@ impl Project {
                 .rooms
                 .get(area)
                 .map(|r| &r.key)
+                .or_else(|| copied.get(area))
             {
                 Some(format!(
                     "tonumber((assert(mod_interop.call_mod(\":live-layout\", \"cell\", {}))))",
@@ -379,6 +406,7 @@ impl Project {
                 }
             }
         }
+        jobs.extend(self.construction.jobs(owner)?);
         let properties = self.properties.source(owner)?;
         if !properties.trim().is_empty() {
             jobs.push(properties);

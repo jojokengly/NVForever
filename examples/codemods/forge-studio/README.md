@@ -16,6 +16,7 @@ Open **F8 → Edit Mode → Live world editor**. Under **Place**, choose `forge-
 - Shift-click additional references. Group them with Ctrl+G. Edits use the current selection as the pivot. Ctrl+C copies the selection, Ctrl+V places it ahead and Ctrl+D offsets a duplicate. Named prefabs are stored in the project.
 - Ctrl+Z and Ctrl+Y undo and redo placement and transform edits in the current area. Delete removes editor-created objects. Existing game references keep their identity and can be returned to the pose they had when selected. Changing area resets the live history.
 - **Inspector** shows controls for the selected type. Session-only effects such as vehicle tuning, lights and material tint are for testing. Inventory, equipment, aggression and patrol changes support replay for stable placed references.
+- **Build** repeats a selected module as a wall, floor or ceiling. Duplicate a room shell and its settings, mark and link a one-way entrance, sculpt a runtime terrain patch or bake a walkable region and preview a path. Create a reverse portal for the return trip. These operations do not rewrite plugin terrain or navmesh files.
 
 ## Save, play and export
 

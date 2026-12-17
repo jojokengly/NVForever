@@ -467,6 +467,7 @@ impl Editor {
 
 #[derive(bevy::ecs::system::SystemParam)]
 pub(super) struct Scene<'w, 's> {
+    nav: Option<Res<'w, crate::nav::NavState>>,
     inspector: properties::Inspector<'w, 's>,
     visibility: MessageWriter<'w, nvf_play::RefChanged>,
     sim: Option<ResMut<'w, SimState>>,
