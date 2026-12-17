@@ -85,6 +85,8 @@ pub mod bindings {
             "nvforever:api/actor-query@0.3.1": crate::v031::actor_query,
             "nvforever:api/render-ext@0.3.1": crate::v031::render_ext,
             "nvforever:api/audio-live@0.3.1": crate::v031::audio_live,
+            "nvforever:api/actor-query@0.3.1": crate::v031::actor_query,
+            "nvforever:api/render-ext@0.3.1": crate::v031::render_ext,
         },
     });
 }
@@ -247,6 +249,8 @@ pub trait CodeModV04 {
         Vec::new()
     }
 
+    fn on_pipboy_input(_action: &str) {}
+
     fn on_event_v031(_event: ExtensionEvent) {}
 
     fn on_sounds_start(items: Vec<SoundStartItem>) -> Vec<AudioDecision> {
@@ -334,6 +338,9 @@ macro_rules! export_codemod_v04 {
                 posts: Vec<$crate::v04::ActorPost>,
             ) -> Vec<$crate::v04::PoseOut> {
                 <$guest as $crate::v04::CodeModV04>::on_pose_finalize(dt, posts)
+            }
+            fn on_pipboy_input(action: String) {
+                <$guest as $crate::v04::CodeModV04>::on_pipboy_input(&action);
             }
             fn on_event_v031(event: $crate::v031::ExtensionEvent) {
                 <$guest as $crate::v04::CodeModV04>::on_event_v031(event);

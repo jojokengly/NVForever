@@ -633,7 +633,6 @@ fn cubemap_image(size: u32, mips: u32, data: Vec<u8>, label: &'static str) -> Im
         RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
     );
     img.texture_descriptor.mip_level_count = mips;
-    img.data = Some(data);
     img.texture_descriptor.usage |=
         TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST | TextureUsages::STORAGE_BINDING;
     img.texture_descriptor.label = Some(label);

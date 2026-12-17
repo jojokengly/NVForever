@@ -86,6 +86,8 @@ mod wit_v04 {
             "nvforever:api/actor-query@0.3.1": crate::runtime::v031::actor_query,
             "nvforever:api/render-ext@0.3.1": crate::runtime::v031::render_ext,
             "nvforever:api/audio-live@0.3.1": crate::runtime::v031::audio_live,
+            "nvforever:api/actor-query@0.3.1": crate::runtime::v031::actor_query,
+            "nvforever:api/render-ext@0.3.1": crate::runtime::v031::render_ext,
         },
     });
 }
