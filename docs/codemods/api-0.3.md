@@ -225,11 +225,33 @@ the player and leaves edits in place. Changing areas clears the selection and co
   its source's world mesh. Choose a model when the source has none.
   Placement uses the owning Luau mod's permissions and quotas. Select the new
   model in the scene to adjust it.
-- Copy the selected placement or the latest edits for up to 1,024 objects
-  as Luau before leaving the area. These calls spawn copies in the active
-  scene. They use this load order's form IDs and the defining mods' vehicle
-  keys. Adapt IDs and split calls by owner before using them in another mod.
-  This tool does not write plugins or modify source files.
+- Copy a selection or up to 1,024 recent edits as Luau before leaving the
+  area. Edits to placed game references use their reference and base IDs.
+  Newly placed assets use spawn calls. Keep the same load order and split
+  calls by owner when adapting them for another mod.
+
+**Forge Studio projects.** Try the [starter package and controls](../../examples/codemods/forge-studio/README.md).
+Choose an active Luau owner. Use **Place** for search, favorites, mesh
+previews and placement rotation. Preview meshes use static silhouettes.
+Shift-click to select multiple objects and Ctrl+G to group them. Drag an
+axis handle or use precision controls to snap, lock axes or drop to ground.
+Ctrl+Z and Ctrl+Y undo and redo placement and transform changes in this area.
+The inspector identifies session-only changes. Use **Build** for arrays,
+room copies, directional portals, terrain patches and navigation regions.
+**Weather** controls regional effects, masks, lighting and simulation speed.
+
+**Project → Save** keeps a project across areas. **Open** loads project
+data. In a fresh session use **Restore rooms**, travel to the desired area,
+then **Apply current area**. **Playtest** releases controls to the player.
+**Validate** checks the selected package and generated commands. **Build ZIP**
+writes a new copy under `Forge/Exports`, leaving author files untouched.
+Use the staged copy by itself. Its layout script defines rooms on startup
+and runs up to 256 jobs over subsequent ticks. Exterior placements target
+the cell at the authored position. Vehicles wait for the matching world.
+The editor uses the engine's `:live-layout` interop endpoint for placed
+references (`game.write`), room IDs (`world.build`) and the active world
+(`game.read`). These calls also require `interop.call`. The engine does
+not write plugin files.
 
 **Cells and model files.** Start with an active Luau package or run
 `nvforever --play --codemod-dev --codemod examples/codemods/live-layout`

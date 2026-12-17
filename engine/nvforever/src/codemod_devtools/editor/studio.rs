@@ -11,6 +11,7 @@ enum Page {
     Project,
     Properties,
     Build,
+    Weather,
 }
 #[derive(Clone)]
 enum Action {
@@ -278,6 +279,7 @@ impl Studio {
                 ("Project", Page::Project),
                 ("Inspector", Page::Properties),
                 ("Build", Page::Build),
+                ("Weather", Page::Weather),
             ] {
                 ui.selectable_value(&mut self.page, page, name);
             }
@@ -340,6 +342,7 @@ impl Studio {
             Page::Library => return false,
             Page::Build => self.data.construction.ui(ui, selected, owner),
             Page::Properties => self.data.properties.ui(ui, selected, owner),
+            Page::Weather => self.data.environment.ui(ui, selected, owner),
             Page::Project => {
                 ui.label(format!(
                     "{}  ·  {} objects across {} areas",
@@ -869,6 +872,11 @@ impl Studio {
             Page::Properties => {
                 self.data
                     .properties
+                    .tick(scene, at, ed.selected.as_ref(), owner, gizmos)?
+            }
+            Page::Weather => {
+                self.data
+                    .environment
                     .tick(scene, at, ed.selected.as_ref(), owner, gizmos)?
             }
             Page::Build => {

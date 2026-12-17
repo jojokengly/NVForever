@@ -2,6 +2,7 @@
 //! borrowed only for rendering. The simulation keeps the player's real pose.
 mod author;
 mod construction;
+mod environment;
 mod files;
 mod package;
 mod precision;
