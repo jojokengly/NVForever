@@ -26,12 +26,13 @@ pub(crate) fn objective_teleport_links(g: &mut Game, flat: bool) -> XVal {
         let here = g.cell_of(FormId::PLAYER_REF).map(|c| Place::of_cell(g.world.placed, c));
         if let (Some(current), Some(here)) = (current, here) {
             let targets = g.check_quest_targets(quest);
+            let destroyed = g.destroyed_refs();
             g.other.objective_doors.get_or_insert_with(|| DoorGraph::build(g.world.placed));
             let graph = g.other.objective_doors.as_ref().expect("initialized above");
             let mut ways = DoorWays::new(graph, here);
             for target in targets.into_iter().filter(|t| t.objective == current && t.shown) {
                 let Some(there) = g.cell_of(target.target).map(|c| Place::of_cell(g.world.placed, c)) else { continue; };
-                let Some(mut path) = ways.path(&g.world, there, target.ignores_locks) else { continue; };
+                let Some(mut path) = ways.path(&g.world, &destroyed, there, target.ignores_locks) else { continue; };
                 path.push(target.target);
                 paths.push(path);
             }
@@ -316,7 +317,7 @@ impl<'a> Game<'a> {
     /// A base form's script, RemoveScript's and SetScript's changes first.
     pub fn base_script(&self, base: FormId) -> Option<FormId> {
         match self.other.scripts.get(&base) {
-            Some(s) => *s,
+            Some(s) => (*s).filter(|&id| self.data.enabled_script(id).is_some()),
             None => self.data.script_of_base(base),
         }
     }
@@ -610,7 +611,7 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             let at = usize::from(name == "getnthexplicitref");
             let s = form(args, at).map(|f| if g.data.sig(f) == Some(*b"SCPT") { f } else { g.data.script_of_base(base(g, f)).unwrap_or(f) }).or(g.other.script);
             let refs: Vec<u32> = s
-                .and_then(|s| g.data.script(s))
+                .and_then(|s| g.data.enabled_script(s))
                 .map(|c| c.unit.refs.iter().map(|r| if let fnv_script::unit::RefSlot::Form(f) = r { *f } else { 0 }).collect())
                 .unwrap_or_default();
             if at == 0 {
@@ -652,7 +653,7 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             let s = if g.data.sig(f) == Some(*b"SCPT") { Some(f) } else { g.data.script_of_base(base(g, f)) };
             let event = args.get(2).map(|_| num(args, 2, -1.0));
             let found = op >= 0.0
-                && s.and_then(|s| g.data.script(s)).is_some_and(|c| {
+                && s.and_then(|s| g.data.enabled_script(s)).is_some_and(|c| {
                     c.program.blocks.iter().filter(|b| event.is_none_or(|e| f64::from(b.event) == e)).any(|b| serde_json::to_value(b).is_ok_and(|v| calls_opcode(&v, op as u64)))
                 });
             yes(found)
