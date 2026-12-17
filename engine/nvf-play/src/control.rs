@@ -873,6 +873,12 @@ fn read_stance(input: &ControlInput, stance: Option<&crate::inertia::MovementIne
     c.sprint_held = stance.is_some_and(crate::inertia::MovementInertia::sprint_on) && input.pressed(Control::Sprint);
 }
 
+type ModalBridges<'w> = (
+    Option<Res<'w, crate::codemod_p2c::Phase2cBridge>>,
+    Option<Res<'w, crate::codemod_p3f::Phase3fBridge>>,
+    Option<Res<'w, crate::codemod_p3g::Phase3gBridge>>,
+);
+
 /// Toggles, holds, the third-person zoom; see the module notes.
 #[allow(clippy::too_many_arguments)]
 pub fn read_controls(
@@ -888,10 +894,7 @@ pub fn read_controls(
     campfire: Option<Res<crate::campfire::SecondAction>>,
     weapon_wheel: Option<Res<crate::weapon_wheel::WeaponWheel>>,
     vats: Option<Res<crate::vats_mode::VatsMode>>,
-    (phase3f, phase3g): (
-        Option<Res<crate::codemod_p3f::Phase3fBridge>>,
-        Option<Res<crate::codemod_p3g::Phase3gBridge>>,
-    ),
+    (phase2c, phase3f, phase3g): ModalBridges<'_>,
     aim: AimContext<'_, '_>,
 ) {
     control.holstered_by_input = false;
@@ -899,6 +902,7 @@ pub fn read_controls(
         control.sneak = held.base(control.sneak);
     }
     if *state.get() != PlayState::Playing
+        || phase2c.as_deref().is_some_and(|b| b.dialogue_focus().is_some())
         || phase3f.as_deref().is_some_and(|b| b.has_modal_open())
         || phase3g.as_deref().is_some_and(|b| b.is_devtools_open())
     {

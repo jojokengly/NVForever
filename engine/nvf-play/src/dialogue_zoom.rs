@@ -452,6 +452,7 @@ pub(crate) fn track(
     (settings, vats, kill_cam): (Res<ZoomSettings>, Option<Res<crate::vats_mode::VatsMode>>, Option<Res<crate::kill_cam::KillCam>>),
     (mode, paused): (Res<MenuPause>, Res<Paused>),
     script: Option<Res<ScriptState>>,
+    p2c: Option<Res<crate::codemod_p2c::Phase2cBridge>>,
     face: Res<SpeakerFace>,
     (phys, sim): (Res<PhysState>, Res<SimState>),
     free: Option<Res<FreeCam>>,
@@ -470,12 +471,20 @@ pub(crate) fn track(
     let base = zoom.underlying(base);
     let game = script.as_ref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game);
     let conv = game.and_then(|g| g.dialogue.as_ref());
+    let codemod_npc = p2c.as_deref().and_then(|b| b.dialogue_focus()).map(|d| FormId(d.0));
+    let no_dialogue = conv.is_none() && codemod_npc.is_none();
     // The Vigor Tester has the field of view for itself (`crate::chargen::vigor`).
     let vigor = game.is_some_and(|g| g.menu == Some(menus::LOVE_TESTER));
     // Something else has the camera.
     let taken = vigor || free.is_some_and(|f| f.on) || control.portrait.is_some() || control.cinematic;
     let found = match conv.filter(|_| settings.enabled && !taken) {
-        None => Err(None),
+        None => match codemod_npc.filter(|_| settings.enabled && !taken) {
+            Some(actor) if !is_dead(script.as_deref(), actor.0) => match speaker_face(actor, face.0, &phys, &sim) {
+                Some((_, FaceFrom::Reference)) | None => Err(None),
+                Some(found) => Ok((actor, found)),
+            },
+            _ => Err(None),
+        },
         Some(c) if c.through.is_some() => Err(Some("it goes through a talking activator")),
         Some(c) if is_dead(script.as_deref(), c.actor.0) => Err(Some("the speaker is dead")),
         Some(c) => match speaker_face(c.actor, face.0, &phys, &sim) {
@@ -484,12 +493,15 @@ pub(crate) fn track(
         },
     };
     // The classic VATS style's selected target, framed whole (the module notes).
-    let vats_target = vats.as_deref().and_then(|v| v.classic_target_point(&phys)).filter(|_| conv.is_none() && !taken);
+    let vats_target = vats
+        .as_deref()
+        .and_then(|v| v.classic_target_point(&phys))
+        .filter(|_| no_dialogue && !taken);
     let found = match vats_target.map(|(id, p)| (id, (p, FaceFrom::Volume))) {
         Some(t) => Ok(t),
         None => found,
     };
-    if conv.is_none() {
+    if no_dialogue {
         zoom.told_none = None;
     }
     if let (Err(Some(why)), Some(c), Some(g)) = (&found, conv, game) {
@@ -502,7 +514,7 @@ pub(crate) fn track(
     let instant = vigor || control.cinematic || classic_firing || (*mode == MenuPause::Original && vats_target.is_none());
     // A VATS target's ease is in real time and at its own pace: the world's clock may
     // stand still. The ease out after it is real time too, until it is over.
-    let vats_ease = vats_target.is_some() || (zoom.vats && conv.is_none());
+    let vats_ease = vats_target.is_some() || (zoom.vats && no_dialogue);
     let dt = if vats_ease { real.delta_secs().min(0.25) * if vats_target.is_some() { IN_SECONDS / VATS_IN_SECONDS } else { OUT_SECONDS / VATS_OUT_SECONDS } } else { time.delta_secs() };
     let mut said = None;
     let mut seen = None;

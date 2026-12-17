@@ -4069,6 +4069,7 @@ struct DetailLine;
 
 
 type PauseOpenBlocks<'w> = (
+    Option<Res<'w, crate::codemod_p2c::Phase2cBridge>>,
     Option<Res<'w, crate::photo_mode::PhotoMode>>,
     Option<Res<'w, crate::live_tool::LiveTool>>,
     Option<Res<'w, crate::codemod_p3f::Phase3fBridge>>,
@@ -4087,7 +4088,7 @@ fn open(
     mut next: ResMut<NextState<PlayState>>,
     wheel: Option<Res<crate::weapon_wheel::WeaponWheel>>,
     (script, mut seen, mut request): (Option<Res<crate::script::ScriptState>>, Local<u64>, ResMut<PageRequest>),
-    (photo, live_tool, phase3f, phase3g): PauseOpenBlocks<'_>,
+    (phase2c, photo, live_tool, phase3f, phase3g): PauseOpenBlocks<'_>,
 ) {
     let keys = keys.snapshot();
     // The stage's clock: nothing is due before it starts (`AidTime::stage_secs`).
@@ -4120,6 +4121,7 @@ fn open(
     if (wheel.is_some_and(|w| w.holds_input())
         || photo.is_some_and(|p| p.on)
         || live_tool.is_some_and(|t| t.holds())
+        || phase2c.is_some_and(|b| b.blocks_pause())
         || phase3f.is_some_and(|b| b.has_modal_open())
         || phase3g.is_some_and(|b| b.is_devtools_open()))
         && !by_aid
@@ -7533,6 +7535,44 @@ mod tests {
                 assert!(!app.world().resource::<crate::graphics_resume::GraphicsResume>().pending());
             }
         }
+    }
+
+    #[test]
+    fn codemod_escape_dismisses_only_dialogue_then_next_escape_pauses() {
+        let mut app = App::new();
+        crate::codemod_p2c::install_dialogue_test(&mut app);
+        app.init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<Time>()
+            .init_resource::<PlayClock>()
+            .init_resource::<PauseAid>()
+            .init_resource::<Paused>()
+            .init_resource::<Page>()
+            .init_resource::<PauseView>()
+            .init_resource::<PauseStatus>()
+            .init_resource::<NextState<PlayState>>()
+            .init_resource::<PageRequest>()
+            .add_systems(Update, open.after(crate::PlaySet::Scripts));
+        let escape = |app: &mut App| {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.release(KeyCode::Escape);
+            keys.clear();
+            keys.press(KeyCode::Escape);
+        };
+        escape(&mut app);
+        app.update();
+        assert!(app
+            .world()
+            .resource::<crate::codemod_p2c::Phase2cBridge>()
+            .dialogue_focus()
+            .is_none());
+        assert!(!app.world().resource::<Paused>().0);
+        assert!(matches!(
+            app.world().resource::<NextState<PlayState>>(),
+            NextState::Unchanged
+        ));
+        escape(&mut app);
+        app.update();
+        assert!(app.world().resource::<Paused>().0);
     }
 
     /// Esc over a live tool (`crate::live_tool`) is the tool's: no pause menu, also in the
