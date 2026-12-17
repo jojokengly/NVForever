@@ -6750,9 +6750,22 @@ fn drive_body(
     if let Some(f) = body.first.as_mut() {
         f.use_lens = lens_aim;
     }
-    let sights_can = !third_view && idles.held.is_none() && !idles.first.covers() && pipboy.is_none()
-        && ((mod_lens && scoped) || combat.as_deref().is_some_and(|c| c.sight_fov_with(game).is_some()))
-        && alignment != crate::iron_sights::Alignment::None;
+    let sights_can = if mod_lens && scoped {
+        !third_view && idles.held.is_none() && !idles.first.covers() && pipboy.is_none()
+            && alignment != crate::iron_sights::Alignment::None
+    } else {
+        can_use_true_sights(
+            third_view,
+            idles.held.is_some(),
+            idles.first.covers(),
+            pipboy.is_some(),
+            combat.as_deref(),
+            game,
+            lens_aim,
+            state.true_iron_sights,
+            body.first.as_ref(),
+        )
+    };
     // With movement inertia the gun's way up to the eye takes the aim clips' cross-over time
     // (`Frame::aim_fade`).
     let aimed = zoom.as_deref().is_some_and(|z| z.aimed);
