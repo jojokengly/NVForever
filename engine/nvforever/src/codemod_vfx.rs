@@ -194,6 +194,23 @@ impl CodemodVfxState {
         allowed
     }
 
+    pub fn mesh_root_by_token(&self, token: HandleToken) -> Option<Entity> {
+        self.meshes
+            .iter()
+            .find(|((_, tok), _)| *tok == token)
+            .map(|(_, entry)| entry.entity)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_test_mesh_root(
+        &mut self,
+        owner: OwnerScope,
+        token: HandleToken,
+        entity: Entity,
+    ) {
+        self.meshes.insert((owner, token), MeshEntry { entity, requested_visibility: Visibility::Inherited });
+    }
+
     fn mod_light_count(&self, mod_id: &str) -> usize {
         self.lights
             .keys()

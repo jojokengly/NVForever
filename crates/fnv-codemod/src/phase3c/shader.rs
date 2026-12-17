@@ -14,10 +14,15 @@ const MAX_NAGA_VAR_BYTES: u32 = 4096;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SandboxedModPostWgsl {
+    heat: bool,
     single: String,
     msaa: String,
 }
 impl SandboxedModPostWgsl {
+    pub fn uses_heat(&self) -> bool {
+        self.heat
+    }
+
     pub fn into_sources(self) -> (String, String) {
         (self.single, self.msaa)
     }
@@ -132,19 +137,43 @@ fn fs_main(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
 }
 "#;
 
+// [design] R32Uint stores two positive truncated float depths. The low bit
+// distinguishes emitters. Only expose the scalar at the visible surface.
+const HEAT: &str = r#"
+@group(0) @binding(5) var heat_tex: texture_2d<u32>;
+fn mod_heat(uv: vec2<f32>) -> f32 {
+    let dims = vec2<i32>(textureDimensions(heat_tex));
+    let coord = clamp(vec2<i32>(uv * vec2<f32>(dims)), vec2<i32>(0), dims - vec2<i32>(1));
+    let word = textureLoad(heat_tex, coord, 0).x;
+    let front = bitcast<f32>(word & 0xffff0000u);
+    let back = bitcast<f32>((word & 0xfffeu) << 16u);
+    let raw = mod_depth(uv);
+    let z = mod_camera.position.w / max(raw, 0.0000001);
+    let visible = raw > 0.0 && z >= front && z <= back;
+    return select(0.0, select(1.0, 0.6, (word & 1u) != 0u), visible);
+}
+"#;
+
 pub(super) fn validate_and_sandbox_mod_post_wgsl(
     snippet: &str,
     budget: ShaderBudget,
 ) -> Result<SandboxedModPostWgsl, String> {
     validate_snippet_lexical_sandbox(snippet)?;
+    // Try the original prelude first. Comments and similarly named functions
+    // must not switch an ordinary pass to the heat layout.
+    let heat = if snippet.contains("mod_heat") && naga::front::wgsl::parse_str(
+        &format!("{WGSL_PRELUDE_SINGLE}\n{snippet}\n{WGSL_EPILOGUE}")
+    ).is_err() { HEAT } else { "" };
     let compile = |prelude: &str, variant| {
         validate_wrapped_wgsl_variant(
-            &format!("{prelude}\n{snippet}\n{WGSL_EPILOGUE}"),
+            &format!("{prelude}{heat}\n{snippet}\n{WGSL_EPILOGUE}"),
             variant,
             budget,
+            !heat.is_empty(),
         )
     };
     Ok(SandboxedModPostWgsl {
+        heat: !heat.is_empty(),
         single: compile(WGSL_PRELUDE_SINGLE, "single-sample")?,
         msaa: compile(WGSL_PRELUDE_MSAA, "msaa")?,
     })
@@ -197,6 +226,7 @@ fn validate_wrapped_wgsl_variant(
     wrapped: &str,
     variant: &str,
     budget: ShaderBudget,
+    heat_enabled: bool,
 ) -> Result<String, String> {
     let module = naga::front::wgsl::parse_str(wrapped).map_err(|err| {
         format!(
@@ -235,10 +265,11 @@ fn validate_wrapped_wgsl_variant(
         ));
     }
 
-    // 2. Global variables: only the 5 engine-owned bindings (`scene_tex`, `scene_sampler`,
-    //    `mod_uniforms`, `depth_tex`, `mod_camera`). Disallow `AddressSpace::Private` as well
+    // 2. Global variables: only engine-owned bindings (`scene_tex`, `scene_sampler`,
+    //    `mod_uniforms`, `depth_tex`, `mod_camera`, optional `heat_tex`). Disallow `AddressSpace::Private` as well
     //    as `Storage`/`WorkGroup`/etc. to prevent private-array memory bombs.
     let mut allowed_globals = 0usize;
+    let mut heat_tex_handle = None;
     let mut depth_tex_handle: Option<naga::Handle<naga::GlobalVariable>> = None;
     for (gv_handle, gv) in module.global_variables.iter() {
         if !matches!(
@@ -254,6 +285,10 @@ fn validate_wrapped_wgsl_variant(
             Some("scene_tex" | "scene_sampler" | "mod_uniforms" | "mod_camera") => {
                 allowed_globals += 1;
             }
+            Some("heat_tex") if heat_enabled && gv.binding.as_ref().is_some_and(|b| b.group == 0 && b.binding == 5) => {
+                allowed_globals += 1;
+                heat_tex_handle = Some(gv_handle);
+            }
             Some("depth_tex") => {
                 allowed_globals += 1;
                 depth_tex_handle = Some(gv_handle);
@@ -263,7 +298,7 @@ fn validate_wrapped_wgsl_variant(
             }
         }
     }
-    if allowed_globals != 5 {
+    if allowed_globals != 5 + usize::from(heat_enabled) {
         return Err("mod post-shader tampered with engine-owned bindings".into());
     }
 
@@ -280,7 +315,8 @@ fn validate_wrapped_wgsl_variant(
 
     // 3. Function count cap (`module.functions` excludes entry points and engine prelude helpers).
     let is_engine_helper =
-        |f: &naga::Function| matches!(f.name.as_deref(), Some("mod_depth" | "mod_view_ray"));
+        |f: &naga::Function| matches!(f.name.as_deref(), Some("mod_depth" | "mod_view_ray"))
+            || (heat_tex_handle.is_some() && f.name.as_deref() == Some("mod_heat"));
     let mod_fn_count = module
         .functions
         .iter()
@@ -308,7 +344,9 @@ fn validate_wrapped_wgsl_variant(
             costs.push(Cost {
                 statements: 1,
                 expressions: 8,
-                textures: if f.name.as_deref() == Some("mod_depth") {
+                textures: if f.name.as_deref() == Some("mod_heat") {
+                    3
+                } else if f.name.as_deref() == Some("mod_depth") {
                     2
                 } else {
                     0
@@ -319,6 +357,9 @@ fn validate_wrapped_wgsl_variant(
             continue;
         }
         validate_local_variables(&module, f)?;
+        if heat_tex_handle.is_some() && f.expressions.iter().any(|(_, e)| matches!(e, E::GlobalVariable(h) if Some(*h) == heat_tex_handle)) {
+            return Err("use mod_heat(uv) instead of heat_tex".into());
+        }
         validate_expressions(&f.expressions, depth_tex_handle, true)?;
         expressions += f.expressions.len();
         let mut audit = Audit {
@@ -759,6 +800,16 @@ mod tests {
     fn check(s: &str) -> Result<SandboxedModPostWgsl, String> {
         validate_and_sandbox_mod_post_wgsl(s, ShaderBudget::default())
     }
+    #[test]
+    fn heat_is_optional_and_private_in_both_variants() {
+        assert!(!check(VALID_CRT_SHADER).unwrap().uses_heat());
+        assert!(!check(&format!("{VALID_CRT_SHADER}\n// mod_heat(uv)")).unwrap().uses_heat());
+        let src = "fn mod_post(uv:vec2f,scene:vec4f,u:ModPostUniforms)->vec4f {return vec4f(mod_heat(uv));}";
+        let program = check(src).unwrap();
+        assert!(program.uses_heat() && program.msaa.contains("fn mod_heat("));
+        assert!(check(&src.replace("mod_heat(uv)", "mod_heat(uv)+f32(textureLoad(heat_tex,vec2i(0),0).x)")).is_err());
+    }
+
     const VALID_CRT_SHADER: &str = r#"
 fn mod_post(uv: vec2<f32>, scene: vec4<f32>, u: ModPostUniforms) -> vec4<f32> {
     let strength = clamp(u.params[0].x, 0.0, 1.0);
@@ -789,7 +840,7 @@ fn mod_post(uv: vec2<f32>, scene: vec4<f32>, u: ModPostUniforms) -> vec4<f32> {
     return vec4<f32>(tint, scene.a);
 }
 "#;
-        let SandboxedModPostWgsl { single, msaa } = check(depth_shader)
+        let SandboxedModPostWgsl { single, msaa, .. } = check(depth_shader)
             .expect("depth + view_ray shader must validate in single-sample mode");
         assert!(single.contains("texture_depth_2d"));
 

@@ -1072,6 +1072,7 @@ declare render_fx: {
     -- Prefix a node name with "viewmodel:" for first-person depth, or use the prefix alone for the whole mesh.
     bind_render_camera_to_mesh: (cam_handle: RenderFxOwnedHandle, mesh_handle: OwnedHandle | "pipboy-screen", part_name: string?) -> (boolean?, HostError?),
     -- API 0.3.1, render.rtt and render.shader
+    set_camera_vision: (camera: RenderFxOwnedHandle, heat: boolean, exposure_ev: number?) -> (boolean?, HostError?),
     set_camera_post_shader: (camera: RenderFxOwnedHandle, shader: RenderFxOwnedHandle) -> (boolean?, HostError?),
     -- API 0.3.1, render.rtt
     bind_render_camera_to_pipboy: (camera: RenderFxOwnedHandle) -> (boolean?, HostError?),

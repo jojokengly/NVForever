@@ -2058,6 +2058,7 @@ impl ScopeState {
                     Phase3cCommand::UpdatePostShaderUniforms { .. }
                     | Phase3cCommand::UpdateRenderCamera { .. }
                     | Phase3cCommand::BindRenderCameraToHud { .. }
+                    | Phase3cCommand::CameraVision { .. }
                     | Phase3cCommand::CameraShader { .. }
                     | Phase3cCommand::CapturePipboy(_)
                     | Phase3cCommand::HudHidden { .. }

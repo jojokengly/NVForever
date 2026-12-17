@@ -399,6 +399,12 @@ pub fn install(lua: &Lua) -> Result<()> {
         }
     })?)?;
     let fx: Table = globals.get("render_fx")?;
+    fx.set("set_camera_vision", lua.create_function(|lua, (cam, heat, exposure_ev): (Value, bool, Option<f32>)| {
+        match render_ext::set_camera_vision(extract_render_fx_handle(&cam)?, heat, exposure_ev) {
+            Ok(()) => multi_ok_unit(),
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
     fx.set("set_camera_post_shader", lua.create_function(|lua, (cam, shader): (Value, Value)| {
         match render_ext::set_camera_post_shader(extract_render_fx_handle(&cam)?, extract_render_fx_handle(&shader)?) {
             Ok(()) => multi_ok_unit(),

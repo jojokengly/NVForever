@@ -384,6 +384,24 @@ impl render_ext::Host for Data {
         Ok(())
     }
 
+    fn set_camera_vision(&mut self, camera: v03::render_fx::OwnedHandle, heat: bool, exposure_ev: Option<f32>) -> Result<(), types::Error> {
+        self.v031_stage("render-ext", "render.rtt", true)?;
+        if heat { self.permit("render.shader")?; }
+        if camera.kind != v03::render_fx::RenderFxHandleKind::RenderCamera {
+            return Err(invalid_arg("expected render camera"));
+        }
+        let camera = HandleToken::new(camera.token).ok_or_else(|| invalid_arg("invalid camera"))?;
+        let exposure_ev = exposure_ev.unwrap_or_default();
+        if !exposure_ev.is_finite() { return Err(invalid_arg("expected finite exposure")); }
+        let owner = self.scope.owner.clone();
+        let mut state = self.scope.state();
+        state.handles().get(&owner, camera, HandleKind::RenderCamera).map_err(|e| scope_error(ScopeError::Handle(e)))?;
+        state.record_phase3c_command(&owner, Phase3cCommand::CameraVision {
+            camera, heat, exposure_ev: exposure_ev.clamp(-8.0, 8.0),
+        });
+        Ok(())
+    }
+
     fn set_camera_post_shader(&mut self, camera: v03::render_fx::OwnedHandle, shader: v03::render_fx::OwnedHandle) -> Result<(), types::Error> {
         use v03::render_fx::RenderFxHandleKind as Kind;
         self.v031_stage("render-ext", "render.shader", true)?;

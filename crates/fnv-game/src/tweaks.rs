@@ -796,15 +796,21 @@ pub fn crafted_output_condition(tweaks: &Tweaks, repair: f32) -> Option<f32> {
     None
 }
 
+/// Check effective upper-body armour in the caller's world. Between script
+/// turns the renderer holds the live world separately from the game.
+pub fn world_wears_power_armor(world: &fnv_sim::World<'_>, r: fnv_sim::FormId) -> bool {
+    use fnv_sim::forms::ItemKind;
+    world.equipment(r).unwrap_or_default().into_iter().any(|i| {
+        world.resolve_item(i).is_some_and(|it| it.kind == ItemKind::Armor)
+            && world.effective_power_armor(i)
+            && world.effective_slots(i).is_some_and(|s| s & crate::detection::UPPER_BODY != 0)
+    })
+}
+
 impl crate::game::Game<'_> {
     /// `r` wears power armour on the upper body (for the tweaks).
     pub fn wears_power_armor(&self, r: fnv_sim::FormId) -> bool {
-        use fnv_sim::forms::ItemKind;
-        self.world.equipment(r).unwrap_or_default().into_iter().any(|i| {
-            self.world.resolve_item(i).is_some_and(|it| it.kind == ItemKind::Armor)
-                && self.world.effective_power_armor(i)
-                && self.world.effective_slots(i).is_some_and(|s| s & crate::detection::UPPER_BODY != 0)
-        })
+        world_wears_power_armor(&self.world, r)
     }
 
     /// Whether the player's own explosion spares `target` under `bNoSelfExplosionDamage`

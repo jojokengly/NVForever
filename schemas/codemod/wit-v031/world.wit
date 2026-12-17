@@ -402,6 +402,8 @@ interface render-ext {
     unbind-pipboy-camera: func() -> result<_, error>;
     set-suppress-vanilla-scope: func(suppress: bool) -> result<_, error>;
     /// render.shader + render.rtt. Move a pass off the main camera.
+    /// [design] Camera-local heat and exposure compensation in stops.
+    set-camera-vision: func(camera: camera-handle, heat: bool, exposure-ev: option<f32>) -> result<_, error>;
     set-camera-post-shader: func(camera: camera-handle, shader: camera-handle) -> result<_, error>;
     /// input.bind. Name is a registered action of this owner.
     set-input-consumed: func(name: string, consumed: bool) -> result<_, error>;

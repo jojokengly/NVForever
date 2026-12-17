@@ -22,6 +22,62 @@ render_fx.set_suppress_vanilla_scope(suppress: boolean) -> Status
 - `events` delivers `on_event(kind, data)` after `events.subscribe("menu-open")` and `events.subscribe("menu-close")`. The payload is `{code: number, name: string}`. Items is InventoryMenu (1002), Stats is StatsMenu (1003), Data is MapMenu (1023), repair is 1035 and item mods is 1061. A page switch closes the old code and opens the new one.
 - With `events` and `render.rtt`, bind the camera first, then call `pipboy.capture_input(true)`. Capture itself subscribes the active device owner to `on_event("pipboy-input", {action = ...})`. Rust receives `on_pipboy_input(action: String)`. Actions are `up`, `down`, `left`, `right`, `accept`, `back`, `scroll-up`, `scroll-down`, `prev-tab`, `next-tab`. Use arrows/WASD, Enter/Space/E, Backspace, the wheel, PageUp/Q and PageDown/R. Tab and Escape stay with the engine. Capture is limited to the full wrist menu. It ends on close, unbind or owner retirement.
 
+## Thermal and low-light camera feeds
+
+[design] Use the gameplay API `0.3.1`. The original camera records stay unchanged.
+Luau exposes `render_fx.set_camera_vision(camera, heat, exposure_ev?) -> Status`.
+The Rust SDK exposes `v031::set_camera_vision` with an optional f32 for exposure.
+Both replace the settings on one owned render camera. Pose and FOV updates
+preserve them. A shader handle or another owner's camera is invalid.
+
+With `render.rtt`, positive exposure compensation brightens the linear scene
+before tone mapping. Each stop doubles exposure. Finite values clamp to
+[-8, 8]. NaN and infinities are refused. Omission means zero. For example,
+use `render_fx.set_camera_vision(cam, false, 3)` for eight times the exposure.
+A color pass can then tint the feed. Gain cannot recover a zero light signal.
+
+Heat also requires `render.shader`. Register a pass like this and use
+`set_camera_post_shader(cam, pass)` to select its camera.
+
+```wgsl
+fn mod_post(uv: vec2f, scene: vec4f, u: ModPostUniforms) -> vec4f {
+    let h = mod_heat(uv);
+    return vec4f(h, h * h, 0.2 * h, 1.0);
+}
+```
+
+Call `render_fx.set_camera_vision(cam, true, 0)` to enable the pass.
+A heat pass stays dormant without an opted-in camera. Calling
+`render_fx.set_camera_vision(cam, false, 0)` restores normal exposure
+and stops mask generation. Removing or moving the last heat pass also
+releases its mask. A camera can feed multiple displays, so detaching a
+display alone does not disable the camera. Destroy the camera when finished.
+
+[design] The scalar sample uses the visible scene depth at normalized UV.
+It returns 1 for living posed actors, 0.6 for robots, synthetic actors,
+power armor and warm emitters, and 0 for dead actors, background and
+unmatched surfaces. Without depth the result is zero. Both single-sample
+and MSAA shaders charge three texture operations per call.
+
+[design] This is a geometric approximation. The engine projects posed body
+segments, active grass fire origins, fire model emitters and visible point
+and spot light sources. A single R32Uint texel encodes the nearest proxy's
+depth interval and class. A wall closer than that interval stays cold.
+Overlapping proxies, transparent particles, thin surfaces and missing poses
+can give incomplete silhouettes. Actors use the existing robot classification
+and power armor query. Synthetic base editor IDs may start with Synth, Android
+or Robot. Fire model basenames containing campfire or flame or starting with
+fire qualify unless marked unlit or extinguished. These naming rules are
+NVForever conventions.
+
+[design] The mask follows the camera dimensions (at most 512 by 512).
+Per update the limits are 256 posed actors, 32 segments per actor, eight
+subdivisions per segment, 64 burning origins, 256 model emitters, 256 lights
+and 1,048,576 candidate pixels. Segment radii clamp to 2–96 game units
+with a nominal body size of 128. Fire proxies use 32 units and light proxies
+use 5% of range clamped to 2–24 units. Multiple passes share the upload.
+Ordinary passes keep the original layout and allocate no mask.
+
 ## Camera, actors and picking
 
 ```luau

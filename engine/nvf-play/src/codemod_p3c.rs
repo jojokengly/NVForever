@@ -40,6 +40,7 @@ pub enum Phase3cEngineOp {
         owner: OwnerScope,
         token: HandleToken,
     },
+    CameraVision { owner: OwnerScope, camera: HandleToken, heat: bool, exposure_ev: f32 },
     CameraShader { owner: OwnerScope, camera: HandleToken, shader: HandleToken },
     CreateRenderCamera {
         owner: OwnerScope,
@@ -335,6 +336,11 @@ impl Phase3cHost for Phase3cBridge {
                                 cam_token: *cam_token,
                                 rect: rect.clone(),
                             });
+                    }
+                    Phase3cCommand::CameraVision { camera, heat, exposure_ev } => {
+                        inner.engine_ops.push(Phase3cEngineOp::CameraVision {
+                            owner: owner.clone(), camera: *camera, heat: *heat, exposure_ev: *exposure_ev,
+                        });
                     }
                     Phase3cCommand::CameraShader { camera, shader } => {
                         inner.engine_ops.push(Phase3cEngineOp::CameraShader {

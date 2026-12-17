@@ -170,6 +170,7 @@ pub enum Phase3cCommand {
         cam_token: HandleToken,
         rect: HudRttSpec,
     },
+    CameraVision { camera: HandleToken, heat: bool, exposure_ev: f32 },
     CameraShader { camera: HandleToken, shader: HandleToken },
     CapturePipboy(bool),
     HudHidden { element: &'static str, hidden: bool },

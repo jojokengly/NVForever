@@ -25,6 +25,15 @@ Unbinding the camera can reveal another owner's live binding.
 | Motion (9) | Add short camera impulses or blend keyed time scales. Time scaling requires `physics.write`. |
 | Lights (15) | Request shadows with `cast_shadows`. Up to two lights per owner and four overall receive shadows. Excess lights still illuminate. |
 
+## Owned camera vision
+
+[design] The optional [camera vision controls](code-mods-render-extensions.md#thermal-and-low-light-camera-feeds)
+separate linear exposure from display color. A night viewer can increase
+exposure without a thermal pass. A thermal viewer samples a depth-tested
+scalar mask from posed actors and emitters instead of estimating heat from
+brightness. Both settings start off and belong to the camera. A thermal
+pass cannot fall back to the main view when its camera goes away.
+
 ## Wave 2 proposals
 
 [design] These are future directions. No manifest grant or new API is

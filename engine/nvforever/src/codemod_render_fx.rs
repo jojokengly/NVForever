@@ -80,6 +80,7 @@ pub struct CodemodHudRttRoot;
 
 #[derive(Clone)]
 struct ActivePostPass {
+    heat: bool,
     slot: usize,
     shader: Handle<Shader>,
     shader_msaa: Handle<Shader>,
@@ -93,7 +94,19 @@ struct ActivePostPass {
 #[derive(Component, Clone, Default, ExtractComponent)]
 #[extract_app(RenderApp)]
 struct CodemodPostShaders {
+    mask: Option<std::sync::Arc<vision::Mask>>,
     passes: Vec<ActivePostPass>,
+}
+
+mod vision;
+
+fn heat_layout(base: &BindGroupLayoutDescriptor) -> BindGroupLayoutDescriptor {
+    let mut layout = base.clone();
+    let extra = BindGroupLayoutEntries::sequential(ShaderStages::FRAGMENT, (texture_2d(TextureSampleType::Uint),));
+    let mut entry = extra[0];
+    entry.binding = 5;
+    layout.entries.push(entry);
+    layout
 }
 
 #[derive(Resource)]
@@ -221,7 +234,7 @@ fn prepare_codemod_post_pipelines(
                 };
                 let desc = RenderPipelineDescriptor {
                     label: Some("codemod_post_fx_pipeline".into()),
-                    layout: vec![layout],
+                    layout: vec![if pass.heat { heat_layout(&layout) } else { layout }],
                     vertex: pipelines.vertex.clone(),
                     fragment: Some(FragmentState {
                         shader: shader.clone(),
@@ -324,11 +337,13 @@ fn codemod_post_pass(
         Some((view, msaa)) => (view, msaa, true),
         None => (&pipelines.fallback_depth_view, false, false),
     };
-    let layout = cache.get_bind_group_layout(if multisampled {
+    let base_layout = if multisampled {
         &pipelines.layout_msaa
     } else {
         &pipelines.layout_single
-    });
+    };
+    let layout = cache.get_bind_group_layout(base_layout);
+    let mut thermal = None;
     let cam_bytes = build_mod_post_camera_bytes(extracted, has_depth);
     // Slot numbers are global: writes queued for a second camera must never
     // overwrite the uniforms of the first before submission.
@@ -365,18 +380,38 @@ fn codemod_post_pass(
         }
         queue.write_buffer(buf, 0, &bytes);
 
+        if pass_spec.heat && post.mask.is_none() { continue; }
         let post_write = target.post_process_write();
-        let bind_group = device.create_bind_group(
-            "codemod_post_fx_bind_group",
-            &layout,
-            &BindGroupEntries::sequential((
-                post_write.source,
-                &pipelines.sampler,
-                buf.as_entire_binding(),
-                depth_view,
-                camera_buf.as_entire_binding(),
-            )),
-        );
+        let bind_group = if pass_spec.heat {
+            let (layout, mask) = thermal.get_or_insert_with(|| {
+                let mask = post.mask.as_ref().expect("heat pass requires a mask").upload(&device, &queue);
+                (cache.get_bind_group_layout(&heat_layout(base_layout)), mask)
+            });
+            device.create_bind_group(
+                "codemod_thermal_post",
+                layout,
+                &BindGroupEntries::sequential((
+                    post_write.source,
+                    &pipelines.sampler,
+                    buf.as_entire_binding(),
+                    depth_view,
+                    camera_buf.as_entire_binding(),
+                    &*mask,
+                )),
+            )
+        } else {
+            device.create_bind_group(
+                "codemod_post_fx_bind_group",
+                &layout,
+                &BindGroupEntries::sequential((
+                    post_write.source,
+                    &pipelines.sampler,
+                    buf.as_entire_binding(),
+                    depth_view,
+                    camera_buf.as_entire_binding(),
+                )),
+            )
+        };
         let mut rpass = ctx.command_encoder().begin_render_pass(&RenderPassDescriptor {
             label: Some("codemod_post_fx_pass"),
             color_attachments: &[Some(RenderPassColorAttachment {
@@ -401,6 +436,7 @@ fn codemod_post_pass(
 // ---------------------------------------------------------------------------
 
 struct LivePostShader {
+    heat: bool,
     target: Option<HandleToken>,
     shader_key: String,
     priority: i32,
@@ -411,6 +447,7 @@ struct LivePostShader {
 }
 
 struct LiveRttCamera {
+    vision: vision::Vision,
     camera_entity: Entity,
     image: Handle<Image>,
     update_hz: f32,
@@ -934,12 +971,13 @@ fn sync_render_fx(
     mut commands: Commands,
     bridge: Option<Res<Phase3cBridge>>,
     mut state: ResMut<CodemodRenderFxState>,
-    (vfx_state, hud_view, sim, p2c, real): (
+    (vfx_state, hud_view, sim, p2c, real, sources): (
         Option<Res<CodemodVfxState>>,
         Option<Res<HudView>>,
         Option<Res<nvf_play::sim::SimState>>,
         Option<Res<nvf_play::codemod_p2c::Phase2cBridge>>,
         Option<Res<Time<Real>>>,
+        vision::Sources,
     ),
     time: Res<Time>,
     mut shaders: ResMut<Assets<Shader>>,
@@ -992,6 +1030,7 @@ fn sync_render_fx(
     for op in ops {
         match op {
             Phase3cEngineOp::RegisterPostShader { owner, token, spec } => {
+                let heat = spec.program.uses_heat();
                 let (wrapped_wgsl, wrapped_msaa) = std::sync::Arc::unwrap_or_clone(spec.program).into_sources();
                 let path = format!("codemod://{}/{}", owner.mod_id, spec.shader_key);
                 let path_msaa =
@@ -1006,6 +1045,7 @@ fn sync_render_fx(
                 state.post_shaders.insert(
                     (owner, token),
                     LivePostShader {
+                        heat,
                         target: None,
                         shader_key: spec.shader_key,
                         priority: spec.priority,
@@ -1033,6 +1073,15 @@ fn sync_render_fx(
                     shaders.remove(live.shader_handle_msaa.id());
                 }
             }
+            Phase3cEngineOp::CameraVision { owner, camera, heat, exposure_ev } => {
+                if let Some(live) = state.rtt_cameras.get_mut(&(owner, camera)) {
+                    let next = vision::Vision { heat, stops: exposure_ev };
+                    if live.vision.stops != next.stops {
+                        commands.entity(live.camera_entity).insert(next.exposure());
+                    }
+                    live.vision = next;
+                }
+            }
             Phase3cEngineOp::CameraShader { owner, camera, shader } => {
                 if let Some(pass) = state.post_shaders.get_mut(&(owner, shader)) {
                     // A retired camera leaves the pass dormant, never fullscreen.
@@ -1055,6 +1104,7 @@ fn sync_render_fx(
                 state.rtt_cameras.insert(
                     (owner, token),
                     LiveRttCamera {
+                        vision: vision::Vision::default(),
                         camera_entity,
                         image,
                         update_hz: spec.update_hz,
@@ -1329,12 +1379,16 @@ fn sync_render_fx(
     for (slot, ((owner, _), shader)) in sorted.into_iter().take(MAX_GLOBAL_POST_SHADERS).enumerate() {
         let (target, resolution) = if let Some(token) = shader.target {
             let Some(cam) = state.rtt_cameras.get(&(owner.clone(), token)) else { continue };
+            if shader.heat && !cam.vision.heat { continue; }
             let Some(image) = images.get(&cam.image) else { continue };
             (Some(cam.camera_entity), [image.width() as f32, image.height() as f32])
         } else {
+            // Never run a heat shader on the main view while awaiting a binding.
+            if shader.heat { continue; }
             (None, windows.iter().next().map_or([1280.0, 720.0], |w| [w.width().max(1.0), w.height().max(1.0)]))
         };
         passes.entry(target).or_default().push(ActivePostPass {
+            heat: shader.heat,
             slot,
             shader: shader.shader_handle.clone(),
             shader_msaa: shader.shader_handle_msaa.clone(),
@@ -1349,18 +1403,24 @@ fn sync_render_fx(
             if let Some(mut comp) = existing {
                 comp.passes.clone_from(active);
             } else {
-                commands.entity(entity).insert(CodemodPostShaders { passes: active.clone() });
+                commands.entity(entity).insert(CodemodPostShaders { passes: active.clone(), mask: None });
             }
         } else if existing.is_some() {
             commands.entity(entity).remove::<CodemodPostShaders>();
         }
     }
     for live in state.rtt_cameras.values() {
-        let existing = rtt_cams.get_mut(live.camera_entity).ok().and_then(|(_, _, _, post)| post);
-        match (existing, passes.remove(&Some(live.camera_entity))) {
-            (Some(mut post), Some(active)) => post.passes = active,
-            (None, Some(active)) => {
-                commands.entity(live.camera_entity).insert(CodemodPostShaders { passes: active });
+        let active = passes.remove(&Some(live.camera_entity));
+        let Ok((cam, projection, pose, existing)) = rtt_cams.get_mut(live.camera_entity) else { continue };
+        let mask = if live.vision.heat && cam.is_active && active.as_ref().is_some_and(|v| v.iter().any(|p| p.heat)) {
+            images.get(&live.image).and_then(|image| sources.build(&pose, &projection, image.size())).map(std::sync::Arc::new)
+        } else {
+            None
+        };
+        match (existing, active) {
+            (Some(mut post), Some(passes)) => *post = CodemodPostShaders { passes, mask },
+            (None, Some(passes)) => {
+                commands.entity(live.camera_entity).insert(CodemodPostShaders { passes, mask });
             }
             (Some(_), None) => {
                 commands.entity(live.camera_entity).remove::<CodemodPostShaders>();

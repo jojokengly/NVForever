@@ -270,6 +270,7 @@ fn run_p3c_parity(kind: GuestKind) -> Vec<String> {
                 Phase3cCommand::BindRenderCameraToHud { rect, .. } => {
                     format!("bind_hud:{:?}", rect.label)
                 }
+                Phase3cCommand::CameraVision { .. } => "camera_vision".into(),
                 Phase3cCommand::CameraShader { .. } => "camera_shader".into(),
                 Phase3cCommand::CapturePipboy(_) => "capture_pipboy".into(),
                 Phase3cCommand::HudHidden { .. } => "hud_hidden".into(),
@@ -748,7 +749,13 @@ function on_init()
     local weapon, err = actors.get_equipped_weapon(20)
     assert(weapon == nil and err == nil)
     local cam = assert(render_fx.create_render_camera({camera_key="demo",pos=pos,rot={x=0,y=0,z=0,w=1},fov_deg=70,width=128,height=128,update_hz=10}))
-    local pass = assert(render_fx.register_post_shader({shader_key="color",wgsl_source="fn mod_post(uv:vec2f,scene:vec4f,u:ModPostUniforms)->vec4f { return scene; }"}))
+    local pass = assert(render_fx.register_post_shader({shader_key="color",wgsl_source="fn mod_post(uv:vec2f,scene:vec4f,u:ModPostUniforms)->vec4f { return vec4f(mod_heat(uv)); }"}))
+    assert(not render_fx.set_camera_vision(pass, true, 1))
+    assert(not render_fx.set_camera_vision(cam, true, 0/0))
+    assert(not render_fx.set_camera_vision(cam, false, math.huge))
+    assert(render_fx.set_camera_vision(cam, true, 20))
+    assert(render_fx.set_camera_vision(cam, false, -20))
+    assert(render_fx.set_camera_vision(cam, false))
     assert(not render_fx.set_camera_post_shader(pass, cam))
     assert(render_fx.set_camera_post_shader(cam, pass))
     assert(render_fx.bind_render_camera_to_mesh(cam, "pipboy-screen"))
@@ -786,6 +793,11 @@ end
     let owner = host.scope_owner("display-test", crate::modifiers::TierKind::Gameplay).unwrap();
     host.pipboy_input(&mut game, &owner, "accept");
     let actions = fx.snapshot();
+    let settings: Vec<_> = actions.iter().filter_map(|a| match a {
+        Phase3cAction::Command { command: Phase3cCommand::CameraVision { heat, exposure_ev, .. }, .. } => Some((*heat, *exposure_ev)),
+        _ => None,
+    }).collect();
+    assert_eq!(settings, [(true, 8.0), (false, -8.0), (false, 0.0)]);
     assert!(actions.iter().any(|a| matches!(a, Phase3cAction::Command { command: Phase3cCommand::CameraShader { .. }, .. })));
     assert!(actions.iter().any(|a| matches!(a, Phase3cAction::Command { command: Phase3cCommand::HudHidden { element: "crosshair", hidden: true }, .. })));
     assert_eq!(hud.commands().iter().filter(|c| matches!(c, Phase2b1Command::DrawStroke { .. })).count(), 2);

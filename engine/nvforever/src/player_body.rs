@@ -6720,7 +6720,7 @@ fn drive_body(
     if let Some(f) = body.first.as_mut() {
         f.refresh_sighting_entity_gated(&sighting_nodes, !sighting_changed.is_empty());
     }
-    let has_node = body.first.as_ref().is_some_and(Rig::has_sighting);
+    let has_node = body.first.as_ref().is_some_and(|f| f.sighting.is_some() || f.sighting_entity.is_some());
     // A scoped model can also carry a separate iron sight. Use the
     // measured glass for optics and the live node for other sights.
     let alignment = crate::iron_sights::alignment(
