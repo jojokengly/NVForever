@@ -1,0 +1,982 @@
+//! [design] A project is separate from live entity bindings. Re-opening a
+//! project only loads data. Applying the current area is an explicit action.
+use super::project::{Object, Project};
+use super::*;
+use std::collections::{BTreeSet, VecDeque};
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum Page {
+    #[default]
+    Library,
+    Project,
+}
+#[derive(Clone)]
+enum Action {
+    New,
+    Save,
+    Open(bool),
+    Apply,
+    Rooms,
+    Undo,
+    Redo,
+    Delete,
+    Copy,
+    Duplicate,
+    Paste,
+    Group,
+    Ungroup,
+    Store,
+    Load(String),
+    Select(u64),
+}
+#[derive(Clone)]
+struct Delta {
+    id: u64,
+    untracked: bool,
+    before: Option<Object>,
+    after: Option<Object>,
+}
+struct Request {
+    object: Object,
+    id: Option<u64>,
+}
+struct Pending {
+    alias: u32,
+    remaining: u8,
+    id: Option<u64>,
+}
+#[derive(Default)]
+pub(super) struct Studio {
+    pub data: Project,
+    pub area: String,
+    pub play: bool,
+    pub testing: bool,
+    issued: BTreeSet<u64>,
+    pub dirty: bool,
+    page: Page,
+    name: String,
+    prefab: String,
+    action: Option<Action>,
+    bindings: BTreeMap<u64, Target>,
+    releases: BTreeMap<u64, String>,
+    undo: Vec<Vec<Delta>>,
+    redo: Vec<Vec<Delta>>,
+    group: BTreeSet<Target>,
+    clipboard: Vec<Object>,
+    queue: VecDeque<Request>,
+    pending: Option<Pending>,
+    dragging: bool,
+    last_save: Option<std::time::Instant>,
+    last_error: String,
+    current_name: String,
+}
+pub(super) enum Placed {
+    Live(Selection, Option<String>),
+    Alias(u32),
+}
+
+impl Studio {
+    fn room(&self) -> Option<&project::Area> {
+        self.data.areas.get(&self.area)
+    }
+    fn objects(&mut self) -> &mut BTreeMap<u64, Object> {
+        &mut self
+            .data
+            .areas
+            .entry(self.area.clone())
+            .or_default()
+            .objects
+    }
+    fn id(&self, t: Target) -> Option<u64> {
+        self.bindings
+            .iter()
+            .find_map(|(i, b)| (*b == t).then_some(*i))
+    }
+    fn alloc(&mut self, t: Target) -> u64 {
+        if let Some(i) = self.id(t) {
+            return i;
+        }
+        self.data.next += 1;
+        self.bindings.insert(self.data.next, t);
+        self.data.next
+    }
+    fn record(&mut self, deltas: Vec<Delta>, drag: bool) {
+        if deltas.is_empty() {
+            return;
+        }
+        let merge = self.dragging
+            && drag
+            && self
+                .undo
+                .last()
+                .is_some_and(|old| old.iter().map(|d| d.id).eq(deltas.iter().map(|d| d.id)));
+        if merge {
+            for (prev, next) in self.undo.last_mut().unwrap().iter_mut().zip(deltas) {
+                prev.after = next.after
+            }
+        } else {
+            if self.undo.len() >= 128 {
+                self.undo.remove(0);
+            }
+            self.undo.push(deltas)
+        }
+        self.redo.clear();
+        self.dragging = drag;
+        self.dirty = true
+    }
+    pub fn reset_area(&mut self, key: String) {
+        self.area = key;
+        self.undo.clear();
+        self.redo.clear();
+        self.group.clear();
+        self.queue.clear();
+        self.pending = None;
+        self.dragging = false;
+        self.action = None;
+    }
+    fn targets(&self, primary: &Selection) -> BTreeSet<Target> {
+        let mut group = self.group.clone();
+        group.insert(primary.target);
+        if let Some(ids) = self.id(primary.target).and_then(|id| {
+            self.room()
+                .and_then(|r| r.groups.iter().find(|ids| ids.contains(&id)))
+        }) {
+            group.extend(ids.iter().filter_map(|i| self.bindings.get(i)).copied());
+        }
+        group
+    }
+    pub fn select(&mut self, old: Option<&Selection>, new: Option<&Selection>, extend: bool) {
+        self.dragging = false;
+        if !extend {
+            self.group.clear()
+        } else if let Some(next) = new {
+            if let Some(s) = old {
+                self.group.insert(s.target);
+            }
+            self.group.remove(&next.target);
+        }
+    }
+    pub fn group_guides(&self, scene: &Scene, s: &Selection, g: &mut Gizmos) {
+        for target in self.targets(s) {
+            if let Some(other) = scene.read(target).filter(|_| target != s.target) {
+                let at = to_bevy(other.pose.pos);
+                g.line(to_bevy(s.pose.pos), at, Color::srgb(0.99, 0.7, 0.2));
+                g.sphere(at, 6., Color::srgb(1., 0.8, 0.1));
+            }
+        }
+    }
+    fn object(s: &Selection) -> Object {
+        Object {
+            asset: s.asset.clone(),
+            pose: s.pose,
+            reference: match s.target {
+                Target::Ref(id) if id != 0 && !FormId(id).is_dynamic() => Some(id),
+                _ => None,
+            },
+        }
+    }
+    fn group_pose(primary: Pose, to: Pose, other: Pose) -> Pose {
+        let a = Quat::from_array(primary.quaternion());
+        let b = Quat::from_array(to.quaternion());
+        let q = b * a.inverse();
+        let k = to.scale / primary.scale;
+        let p = Vec3::from_array(to.pos)
+            + q * (Vec3::from_array(other.pos) - Vec3::from_array(primary.pos)) * k;
+        let (x, y, z) = (q * Quat::from_array(other.quaternion())).to_euler(EulerRot::XYZ);
+        Pose {
+            pos: p.to_array(),
+            rot: [x, y, z],
+            scale: other.scale * k,
+        }
+    }
+    pub fn transform(
+        &mut self,
+        scene: &mut Scene,
+        primary: &Selection,
+        p: Pose,
+        drag: bool,
+    ) -> Result<Vec<Selection>, String> {
+        let mut moves = Vec::new();
+        for target in self.targets(primary) {
+            let old = scene
+                .read(target)
+                .ok_or("Selection changed. Select the group again.")?;
+            let mut next = old.clone();
+            next.pose = if target == primary.target {
+                p
+            } else {
+                Self::group_pose(primary.pose, p, old.pose)
+            };
+            if !next.pose.valid() || matches!(target, Target::Vehicle(_)) && next.pose.scale != 1. {
+                return Err("Group transform out of range".into());
+            }
+            moves.push((old, next));
+        }
+        for (i, (old, next)) in moves.iter().enumerate() {
+            if let Err(err) = scene.apply(old, next.pose) {
+                for (before, after) in moves[..i].iter().rev() {
+                    let _ = scene.apply(after, before.pose);
+                }
+                return Err(err);
+            }
+        }
+        let mut changes = Vec::new();
+        for (old, next) in &moves {
+            let id = self.alloc(old.target);
+            let after = Self::object(next);
+            let untracked = self.objects().insert(id, after.clone()).is_none();
+            changes.push(Delta {
+                id,
+                untracked,
+                before: Some(Self::object(old)),
+                after: Some(after),
+            });
+        }
+        self.record(changes, drag);
+        Ok(moves.into_iter().map(|(_, n)| n).collect())
+    }
+    fn bind(&mut self, s: &Selection, id: Option<u64>, release: Option<String>) {
+        let key = if let Some(id) = id {
+            self.bindings.insert(id, s.target);
+            id
+        } else {
+            self.alloc(s.target)
+        };
+        self.issued.insert(key);
+        if let Some(name) = release {
+            self.releases.insert(key, name);
+        }
+        let obj = Self::object(s);
+        self.objects().insert(key, obj.clone());
+        if id.is_none() {
+            self.record(
+                vec![Delta {
+                    id: key,
+                    untracked: false,
+                    before: None,
+                    after: Some(obj),
+                }],
+                false,
+            );
+        }
+    }
+    pub fn ui(&mut self, ui: &mut egui::Ui, selected: Option<&Selection>, _owner: &str) -> bool {
+        if self.name.is_empty() && !ui.ctx().egui_wants_keyboard_input() {
+            self.name = "Workshop".into();
+            if self.current_name.is_empty() {
+                self.current_name = self.name.clone();
+            }
+        }
+        ui.horizontal_wrapped(|ui| {
+            for (name, page) in [
+                ("Place", Page::Library),
+                ("Project", Page::Project),
+            ] {
+                ui.selectable_value(&mut self.page, page, name);
+            }
+            if ui
+                .button("Playtest")
+                .on_hover_text("Return to the player. Reopen DevTools to continue editing.")
+                .clicked()
+            {
+                self.play = true;
+                self.testing = true;
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(!self.undo.is_empty(), egui::Button::new("Undo"))
+                .clicked()
+            {
+                self.action = Some(Action::Undo)
+            }
+            if ui
+                .add_enabled(!self.redo.is_empty(), egui::Button::new("Redo"))
+                .clicked()
+            {
+                self.action = Some(Action::Redo)
+            }
+            ui.add_enabled_ui(selected.is_some(), |ui| {
+                for (t, cmd) in [
+                    ("Duplicate", Action::Duplicate),
+                    ("Copy", Action::Copy),
+                    ("Delete", Action::Delete),
+                    ("Group", Action::Group),
+                    ("Ungroup", Action::Ungroup),
+                ] {
+                    if ui.button(t).clicked() {
+                        self.action = Some(cmd)
+                    }
+                }
+            });
+            if ui
+                .add_enabled(!self.clipboard.is_empty(), egui::Button::new("Paste"))
+                .clicked()
+            {
+                self.action = Some(Action::Paste)
+            }
+            ui.weak("Shift-click to add to selection");
+        });
+        if self.pending.is_some() || !self.queue.is_empty() {
+            ui.label(format!(
+                "Placing {} remaining",
+                self.queue.len() + usize::from(self.pending.is_some())
+            ));
+        }
+        match self.page {
+            Page::Library => return false,
+            Page::Project => {
+                ui.label(format!(
+                    "{}  ·  {} objects across {} areas",
+                    self.area,
+                    self.data.place_count(),
+                    self.data.areas.len()
+                ));
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Project");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.name)
+                            .char_limit(48)
+                            .desired_width(145.),
+                    );
+                    for (label, a) in [
+                        ("New", Action::New),
+                        ("Save", Action::Save),
+                        ("Open", Action::Open(false)),
+                        ("Recover autosave", Action::Open(true)),
+                    ] {
+                        if ui.button(label).clicked() {
+                            self.action = Some(a)
+                        }
+                    }
+                });
+                ui.weak("Open loads the project data. Restore rooms before applying a saved area in a fresh session. Existing world objects stay in place.");
+                ui.horizontal_wrapped(|ui| {
+                    for (label, a) in [
+                        ("Restore rooms", Action::Rooms),
+                        ("Apply current area", Action::Apply),
+                    ] {
+                        if ui.button(label).clicked() {
+                            self.action = Some(a)
+                        }
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.prefab)
+                            .hint_text("Prefab name")
+                            .char_limit(48)
+                            .desired_width(140.),
+                    );
+                    if ui.button("Save selection").clicked() {
+                        self.action = Some(Action::Store)
+                    }
+                    for name in self.data.prefabs.keys() {
+                        if ui.button(format!("+ {name}")).clicked() {
+                            self.action = Some(Action::Load(name.clone()))
+                        }
+                    }
+                });
+                ui.separator();
+                if let Some(a) = self.data.areas.get(&self.area) {
+                    egui::ScrollArea::vertical()
+                        .max_height(170.)
+                        .id_salt("layout-list")
+                        .show(ui, |ui| {
+                            for (id, o) in &a.objects {
+                                if ui
+                                    .selectable_label(
+                                        self.bindings.get(id).is_some_and(|t| {
+                                            selected.is_some_and(|s| s.target == *t)
+                                        }),
+                                        format!("#{id}  {}", o.asset.label()),
+                                    )
+                                    .clicked()
+                                {
+                                    self.action = Some(Action::Select(*id))
+                                }
+                            }
+                        });
+                }
+            }
+        }
+        true
+    }
+}
+
+impl Studio {
+    fn set_present(&mut self, scene: &mut Scene, id: u64, yes: bool) -> Result<(), String> {
+        let target = *self.bindings.get(&id).ok_or("No live placement")?;
+        match target {
+            Target::Ref(r) => {
+                let sim = scene.sim.as_deref_mut().ok_or("World unavailable")?;
+                if !FormId(r).is_dynamic() {
+                    return Err(
+                        "Delete only removes created objects. Restore a game reference instead."
+                            .into(),
+                    );
+                }
+                let state = sim
+                    .world
+                    .peek(FormId(r))
+                    .ok_or("Placement no longer exists")?;
+                if state.deleted() || state.shot {
+                    return Err("Placement no longer exists".into());
+                }
+                sim.world
+                    .set_enabled(FormId(r), yes)
+                    .map_err(|e| e.to_string())?;
+                scene.visibility.write(nvf_play::RefChanged::new(r));
+                if let (Some(phys), Some(play)) =
+                    (scene.physics.as_deref_mut(), scene.play.as_deref())
+                {
+                    phys.sync_ref(
+                        &nvf_play::phys::LoadCtx {
+                            d: &play.0,
+                            sim,
+                            data: scene.data.as_deref(),
+                        },
+                        r,
+                    );
+                }
+            }
+            Target::Vehicle(_) => {
+                let var = self
+                    .releases
+                    .get(&id)
+                    .ok_or("Delete only removes vehicles created by this tool")?
+                    .clone();
+                let current = scene.read(target).ok_or("Vehicle unavailable")?;
+                let Asset::Vehicle(owner, _) = &current.asset else {
+                    return Err("Vehicle changed".into());
+                };
+                if yes {
+                    return Err("Restore the vehicle with a new spawn".into());
+                }
+                scene.apply(&current, current.pose)?;
+                author::eval(
+                    scene,
+                    owner,
+                    &format!("assert(mod_scope.release_handle({var}))\n{var}=nil"),
+                )?;
+                self.bindings.remove(&id);
+                self.releases.remove(&id);
+            }
+        }
+        Ok(())
+    }
+    fn replay(
+        &mut self,
+        scene: &mut Scene,
+        changes: &[Delta],
+        forward: bool,
+    ) -> Result<(), String> {
+        let mut applied = Vec::new();
+        for d in changes {
+            let (from, to) = if forward {
+                (&d.before, &d.after)
+            } else {
+                (&d.after, &d.before)
+            };
+            let result = (|| -> Result<(), String> {
+                if let Some(obj) = to {
+                    if from.is_none() && matches!(obj.asset, Asset::Vehicle(..)) {
+                        let Placed::Live(s, release) = scene.place(obj.asset.clone(), obj.pose)?
+                        else {
+                            return Err("Vehicle was not created".into());
+                        };
+                        self.bind(&s, Some(d.id), release);
+                    } else {
+                        if from.is_none() {
+                            self.set_present(scene, d.id, true)?;
+                        }
+                        let target = *self
+                            .bindings
+                            .get(&d.id)
+                            .ok_or("Object no longer available")?;
+                        let current = scene.read(target).ok_or("Placement no longer present")?;
+                        scene.apply(&current, obj.pose)?;
+                    }
+                    if !forward && d.untracked {
+                        self.objects().remove(&d.id);
+                    } else {
+                        self.objects().insert(d.id, obj.clone());
+                    }
+                } else {
+                    self.set_present(scene, d.id, false)?;
+                    self.objects().remove(&d.id);
+                }
+                Ok(())
+            })();
+            if let Err(msg) = result {
+                for prior in applied.iter().rev() {
+                    let _ = self.replay(scene, std::slice::from_ref(prior), !forward);
+                }
+                return Err(msg);
+            }
+            applied.push(d.clone());
+        }
+        self.dirty = true;
+        Ok(())
+    }
+    fn capture(&mut self, scene: &Scene, primary: &Selection) -> Result<Vec<Object>, String> {
+        let targets = self.targets(primary);
+        if targets.len() > 256 {
+            return Err("Select at most 256 objects".into());
+        }
+        let mut items = vec![];
+        for t in targets {
+            let s = scene.read(t).ok_or("Object no longer available")?;
+            let mut item = Self::object(&s);
+            item.reference = None;
+            item.pose.pos =
+                (Vec3::from_array(item.pose.pos) - Vec3::from_array(primary.pose.pos)).to_array();
+            items.push(item)
+        }
+        Ok(items)
+    }
+    fn paste(&mut self, items: Vec<Object>, origin: [f32; 3]) {
+        for mut object in items {
+            object.reference = None;
+            object.pose.pos =
+                (Vec3::from_array(origin) + Vec3::from_array(object.pose.pos)).to_array();
+            self.queue.push_back(Request { object, id: None });
+        }
+    }
+    fn command(
+        &mut self,
+        action: Action,
+        scene: &mut Scene,
+        at: Pose,
+        ed: &mut Editor,
+    ) -> Result<String, String> {
+        let primary = || {
+            ed.selected
+                .as_ref()
+                .ok_or_else(|| "Select an object".to_string())
+        };
+        match action {
+            Action::New => {
+                if !project::valid_name(&self.name) {
+                    return Err("Enter a project name".into());
+                }
+                if self.name == self.current_name {
+                    return Err("Choose a different name before starting a new project".into());
+                }
+                if project::exists(&self.name)? {
+                    return Err("Project exists. Open or recover it instead.".into());
+                }
+                self.autosave(&ed.preview, &mut ed.status, true);
+                if self.dirty {
+                    return Err("Save the current project before switching".into());
+                }
+                self.detach();
+                self.reset_area(self.area.clone());
+                self.current_name = self.name.clone();
+                self.data = Project::default();
+                ed.selected = None;
+                ed.layout.clear();
+                ed.author.cancel();
+                return Ok("New project. Earlier world edits remain in the game.".into());
+            }
+            Action::Save => {
+                let msg = self.data.save(&ed.preview, &self.name, false)?;
+                self.current_name = self.name.clone();
+                self.dirty = false;
+                return Ok(msg);
+            }
+            Action::Open(auto) => {
+                let (data, preview) = Project::open(&self.name, auto)?;
+                if self.dirty && self.name != self.current_name {
+                    self.autosave(&ed.preview, &mut ed.status, true);
+                    if self.dirty {
+                        return Err("Save the current project before switching".into());
+                    }
+                }
+                ed.author.cancel();
+                self.reset_area(self.area.clone());
+                if self.current_name != self.name {
+                    self.detach();
+                } else {
+                    self.bindings
+                        .retain(|id, _| data.areas.values().any(|a| a.objects.contains_key(id)));
+                    self.releases.retain(|id, _| self.bindings.contains_key(id));
+                }
+                self.current_name = self.name.clone();
+                self.data = data;
+                self.dirty = false;
+                ed.preview = preview;
+                ed.selected = None;
+                ed.layout.clear();
+                ed.filter = None;
+                ed.refresh = true;
+                return Ok("Loaded project data. Apply the current area when ready.".into());
+            }
+            Action::Rooms => {
+                for room in self.data.rooms.values() {
+                    let bridge = scene.builder.as_deref().ok_or("No room bridge")?.clone();
+                    if bridge.snapshot_interiors().1.iter().any(|r| {
+                        r.owner.mod_id.as_ref() == room.owner && r.spec.cell_key == room.key
+                    }) {
+                        continue;
+                    }
+                    author::eval(scene, &room.owner, &room.code()?)?;
+                    if room.outside {
+                        construction::open_air(scene, &room.owner, &room.key)?;
+                    }
+                }
+                return Ok("Room definitions restored".into());
+            }
+            Action::Apply => {
+                if self.pending.is_some() || !self.queue.is_empty() {
+                    return Err("Finish the current batch first".into());
+                }
+                let objs = self
+                    .room()
+                    .ok_or("No placements in this area")?
+                    .objects
+                    .clone();
+                for (id, object) in objs {
+                    self.queue.push_back(Request {
+                        object,
+                        id: Some(id),
+                    })
+                }
+                return Ok(format!("Applying {} objects", self.queue.len()));
+            }
+            Action::Select(id) => {
+                ed.selected = self.bindings.get(&id).and_then(|t| scene.read(*t));
+                if ed.selected.is_none() {
+                    return Err("Apply this area to select its placements".into());
+                }
+            }
+            Action::Undo | Action::Redo => {
+                let forward = matches!(action, Action::Redo);
+                let v = if forward {
+                    &mut self.redo
+                } else {
+                    &mut self.undo
+                }
+                .pop()
+                .ok_or("No history in this area")?;
+                let result = self.replay(scene, &v, forward);
+                let dest = if forward == result.is_ok() {
+                    &mut self.undo
+                } else {
+                    &mut self.redo
+                };
+                dest.push(v);
+                result?;
+                self.dragging = false;
+                self.group.clear();
+                ed.selected = None;
+                ed.grab = None;
+                ed.layout.clear();
+                ed.scaled
+                    .extend(self.bindings.values().filter_map(|t| match t {
+                        Target::Ref(id) if FormId(*id).is_dynamic() => Some(*id),
+                        _ => None,
+                    }));
+                if let Some(a) = self.room() {
+                    for (id, obj) in &a.objects {
+                        if let Some(t) = self.bindings.get(id) {
+                            ed.layout.insert(*t, obj.line(None)?);
+                        }
+                    }
+                }
+            }
+            Action::Delete => {
+                let mut changes = vec![];
+                for target in self.targets(primary()?) {
+                    let id = self.id(target).ok_or("Only placed items can be removed")?;
+                    let obj = self.objects().get(&id).ok_or("Missing placement")?.clone();
+                    if obj.reference.is_some() || !self.issued.contains(&id) {
+                        return Err("Restore the original game reference instead".into());
+                    }
+                    changes.push(Delta {
+                        id,
+                        untracked: false,
+                        before: Some(obj),
+                        after: None,
+                    });
+                }
+                self.replay(scene, &changes, true)?;
+                for target in self.targets(primary()?) {
+                    ed.layout.remove(&target);
+                }
+                self.record(changes, false);
+                ed.selected = None;
+                self.group.clear();
+            }
+            Action::Group | Action::Ungroup => {
+                let targets = self.targets(primary()?);
+                let mut ids = vec![];
+                for t in targets {
+                    let s = scene.read(t).ok_or("Selection changed")?;
+                    let id = self.alloc(t);
+                    self.objects().entry(id).or_insert_with(|| Self::object(&s));
+                    ids.push(id);
+                }
+                let area = self.data.areas.get_mut(&self.area).unwrap();
+                area.groups.retain(|g| !g.iter().any(|id| ids.contains(id)));
+                if matches!(action, Action::Group) && ids.len() > 1 {
+                    area.groups.push(ids);
+                }
+                self.group.clear();
+                self.dirty = true;
+            }
+            Action::Copy => {
+                self.clipboard = self.capture(scene, primary()?)?;
+                return Ok(format!("Copied {} objects", self.clipboard.len()));
+            }
+            Action::Paste => self.paste(self.clipboard.clone(), at.pos),
+            Action::Duplicate => {
+                let s = primary()?;
+                let mut pos = s.pose.pos;
+                pos[0] += ed.step;
+                let items = self.capture(scene, s)?;
+                self.paste(items, pos)
+            }
+            Action::Store => {
+                if !project::valid_name(&self.prefab) {
+                    return Err("Enter a prefab name using letters, numbers, - or _".into());
+                }
+                let items = self.capture(scene, primary()?)?;
+                self.data.prefabs.insert(self.prefab.clone(), items);
+                self.dirty = true;
+            }
+            Action::Load(key) => {
+                let items = self.data.prefabs.get(&key).ok_or("Prefab missing")?.clone();
+                self.paste(items, at.pos)
+            }
+        }
+        Ok(String::new())
+    }
+    fn process(
+        &mut self,
+        scene: &mut Scene,
+        ed: &mut Editor,
+        at: Pose,
+        _gizmos: &mut Gizmos,
+    ) -> Result<(), String> {
+        if (self.pending.is_some() || !self.queue.is_empty()) && self.action.take().is_some() {
+            ed.status = "Finish placing objects before editing the project".into();
+        }
+        if let Some(action) = self.action.take() {
+            ed.status = self.command(action, scene, at, ed)?;
+        }
+        if let Some(mut pending) = self.pending.take() {
+            let id = scene
+                .content
+                .as_deref()
+                .ok_or("Content unavailable")?
+                .resolve_world_ref(pending.alias);
+            if let Some(s) = scene.read(Target::Ref(id)).filter(|_| id != pending.alias) {
+                self.placed(s, pending.id, None, ed);
+            } else if pending.remaining > 0 {
+                pending.remaining -= 1;
+                self.pending = Some(pending);
+                return Ok(());
+            } else {
+                return Err("Placement did not reach this area".into());
+            }
+        }
+        if let Some(asset) = ed.spawn.take() {
+            let mut pose = at;
+            pose.rot[2] = ed.preview.yaw(&asset);
+            self.queue.push_back(Request {
+                object: Object {
+                    asset,
+                    pose,
+                    reference: None,
+                },
+                id: None,
+            });
+        }
+        if let Some(Request { object, id }) = self.queue.pop_front() {
+            if !object.pose.valid() {
+                return Err("Invalid saved transform".into());
+            }
+            if id.is_none()
+                && (self.room().is_some_and(|a| a.objects.len() >= 1024)
+                    || self.data.place_count() >= 4096)
+            {
+                return Err("Project placement limit reached".into());
+            }
+            let existing = object
+                .reference
+                .map(Target::Ref)
+                .or_else(|| id.and_then(|k| self.bindings.get(&k).copied()));
+            if let Some(mut current) = existing.and_then(|t| scene.read(t)) {
+                if current.asset != object.asset {
+                    return Err("Reference no longer matches the project".into());
+                }
+                scene.apply(&current, object.pose)?;
+                current.pose = object.pose;
+                if let Some(key) = id {
+                    self.bindings.insert(key, current.target);
+                }
+                if let Target::Ref(id) = current.target {
+                    if FormId(id).is_dynamic() {
+                        ed.scaled.insert(id);
+                    }
+                }
+                ed.remember(&current);
+                ed.selected = Some(current)
+            } else if object.reference.is_some() {
+                return Err("The original reference is unavailable".into());
+            } else {
+                let mut asset = object.asset;
+                if let Asset::Mod(ref mut base, ref owner, ref key) = asset {
+                    *base = scene
+                        .content
+                        .as_deref()
+                        .ok_or("Content unavailable")?
+                        .editor_forms()
+                        .iter()
+                        .find(|(_, o, k, _)| o == owner && k == key)
+                        .map(|r| r.0)
+                        .ok_or("Refresh the owner's definitions")?;
+                }
+                match scene.place(asset, object.pose)? {
+                    Placed::Live(s, release) => self.placed(s, id, release, ed),
+                    Placed::Alias(alias) => {
+                        self.pending = Some(Pending {
+                            alias,
+                            remaining: 120,
+                            id,
+                        })
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    fn placed(&mut self, s: Selection, id: Option<u64>, release: Option<String>, ed: &mut Editor) {
+        self.group.clear();
+        if let Target::Ref(id) = s.target {
+            if FormId(id).is_dynamic() {
+                ed.scaled.insert(id);
+            }
+        }
+        self.bind(&s, id, release);
+        ed.preview.picked(&s.asset);
+        ed.status.clear();
+        ed.remember(&s);
+        ed.selected = Some(s)
+    }
+    pub(super) fn tick(ed: &mut Editor, scene: &mut Scene, at: Pose, gizmos: &mut Gizmos) {
+        let mut studio = std::mem::take(&mut ed.studio);
+        if let Some(room) = ed.author.made.take() {
+            studio.data.rooms.insert(room.id(), room);
+            studio.dirty = true;
+        }
+        if let Err(e) = studio.process(scene, ed, at, gizmos) {
+            ed.status = e;
+            studio.queue.clear()
+        }
+        studio.autosave(&ed.preview, &mut ed.status, false);
+        ed.studio = studio;
+    }
+    pub(super) fn autosave(&mut self, b: &preview::Browser, status: &mut String, force: bool) {
+        let target = if self.current_name.is_empty() {
+            &self.name
+        } else {
+            &self.current_name
+        };
+        if !self.dirty
+            || target.is_empty()
+            || (!force && self.last_save.is_some_and(|i| i.elapsed().as_secs() < 5))
+        {
+            return;
+        }
+        self.last_save = Some(std::time::Instant::now());
+        match self.data.save(b, target, true) {
+            Ok(_) => {
+                self.dirty = false;
+                self.last_error.clear()
+            }
+            Err(msg) => {
+                if self.last_error != msg {
+                    *status = format!("Autosave: {msg}");
+                    self.last_error = msg
+                }
+            }
+        }
+    }
+    pub(super) fn raw(&mut self, s: &Selection) {
+        self.bind(s, None, None);
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn group_rotation_and_scale_preserve_pivot() {
+        let a = Pose::at([0.; 3]);
+        let mut b = Pose::at([5., 4., 0.]);
+        b.rot[2] = std::f32::consts::FRAC_PI_2;
+        b.scale = 2.;
+        let p = Studio::group_pose(a, b, Pose::at([1., 0., 0.]));
+        assert!((Vec3::from_array(p.pos) - Vec3::new(5., 6., 0.)).length() < 0.001);
+    }
+    #[test]
+    fn history_coalesces_one_drag_and_resets_on_area_change() {
+        let mut st = Studio::default();
+        for _ in 0..3 {
+            st.record(
+                vec![Delta {
+                    id: 1,
+                    untracked: false,
+                    before: None,
+                    after: None,
+                }],
+                true,
+            )
+        }
+        assert_eq!(st.undo.len(), 1);
+        st.reset_area("world/1".into());
+        assert!(st.undo.is_empty());
+    }
+}
+
+pub(super) fn line(s: &Selection) -> String {
+    Studio::object(s)
+        .line(None)
+        .unwrap_or_else(|_| "-- Cannot export this reference".to_owned())
+}
+impl Studio {
+    pub fn detach(&mut self) {
+        self.bindings.clear();
+        self.releases.clear();
+        self.issued.clear();
+    }
+    pub fn shortcuts(&mut self, c: &Controls, interactive: bool) {
+        if c.buttons.just_released(MouseButton::Left) {
+            self.dragging = false
+        }
+        if !interactive {
+            return;
+        }
+        if c.keys.just_pressed(KeyCode::Delete) {
+            self.action = Some(Action::Delete)
+        }
+        if c.keys
+            .any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight])
+        {
+            for (key, cmd) in [
+                (KeyCode::KeyZ, Action::Undo),
+                (KeyCode::KeyY, Action::Redo),
+                (KeyCode::KeyD, Action::Duplicate),
+                (KeyCode::KeyS, Action::Save),
+                (KeyCode::KeyC, Action::Copy),
+                (KeyCode::KeyV, Action::Paste),
+                (KeyCode::KeyG, Action::Group),
+            ] {
+                if c.keys.just_pressed(key) {
+                    self.action = Some(cmd)
+                }
+            }
+        }
+    }
+}

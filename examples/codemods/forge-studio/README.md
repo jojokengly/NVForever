@@ -1,0 +1,23 @@
+# Forge Studio
+
+This is an opt-in Luau workspace for the live Code Mod editor. Use a disposable single-player save. Editing an existing game reference can change that save. The example registers a procedural block and requests the grants needed for the editing tools. Remove unused permissions from the final package after testing it.
+
+Run from the checkout root with a build containing Forge Studio.
+
+```sh
+nvforever --play --codemod-dev --codemod examples/codemods/forge-studio
+```
+
+Open **F8 → Edit Mode → Live world editor**. Under **Place**, choose `forge-studio` as the author. Search Code Mods for **Studio block** or put your own meshes under `assets/` and rescan **Model files**. Game meshes are referenced by their mounted paths. Do not copy game assets into a package.
+
+## Arrange a scene
+
+- Fly with WASD and Q/E. Right-drag to look. Left-drag an object to carry it and use the wheel for reach. Grab a colored handle to move along one axis. **Precision and snapping** offers locks, grid spacing, angle increments, a ground guide and a drop action.
+- Shift-click additional references. Group them with Ctrl+G. Edits use the current selection as the pivot. Ctrl+C copies the selection, Ctrl+V places it ahead and Ctrl+D offsets a duplicate. Named prefabs are stored in the project.
+- Ctrl+Z and Ctrl+Y undo and redo placement and transform edits in the current area. Delete removes editor-created objects. Existing game references keep their identity and can be returned to the pose they had when selected. Changing area resets the live history.
+
+## Save and play
+
+**Project → Save** or Ctrl+S writes a named project in the engine home's `Forge/Projects` folder. Recovery uses a separate autosave. Open an existing project by name, restore its room definitions, enter the intended area and apply that area. Live objects from unrelated sessions are not automatically removed. Keep the same load order for game FormIDs.
+
+**Playtest** returns control to the player. Use F8 to resume editing. The simulation keeps running during edits. AI, scripts and gravity can change poses.

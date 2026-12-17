@@ -1068,6 +1068,10 @@ impl Phase3bHost for Phase3bBridge {
         }
     }
 
+    fn layout_cell(&self, mod_id: &str, cell_key: &str) -> Option<u32> {
+        self.lock().interior_cells.get(&(mod_id.to_owned(), cell_key.to_owned())).map(|cell| cell.form_id)
+    }
+
     fn has_interior_cell(&self, mod_id: &str, cell_key: &str) -> bool {
         self.lock()
             .interior_cells

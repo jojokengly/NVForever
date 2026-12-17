@@ -1,9 +1,12 @@
 //! [design] Live layout editing uses game coordinates throughout. The camera is
 //! borrowed only for rendering. The simulation keeps the player's real pose.
 mod author;
+mod construction;
 mod files;
 mod precision;
 mod preview;
+mod project;
+mod studio;
 pub(super) fn install_preview(app: &mut App) {
     preview::install(app)
 }
@@ -56,7 +59,7 @@ enum Target {
     Vehicle(HandleToken),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Pose {
     pos: [f32; 3],
     rot: [f32; 3],
@@ -101,14 +104,15 @@ impl Asset {
         let vec = |[x, y, z]: [f32; 3]| format!("{{x={x}, y={y}, z={z}}}");
         let at = vec(p.pos);
         match self {
-            Self::File(_,_,path)=>files::source(path,p),
+            Self::File(_, _, path) => files::source(path, p),
             Self::Vehicle(_, key) => {
                 let [x, y, z, w] = p.quaternion();
                 format!("vehicles.spawn_vehicle({key:?}, {at}, {{x={x}, y={y}, z={z}, w={w}}})")
             }
             Self::Game(id) | Self::Mod(id, ..) => format!(
                 "content.spawn_world_ref({{base=0x{id:08X}, position={at}, rotation={}, scale={}}})",
-                vec(p.rot), p.scale
+                vec(p.rot),
+                p.scale
             ),
         }
     }
@@ -156,6 +160,7 @@ impl Grab {
 #[derive(Default, Resource)]
 pub(super) struct Editor {
     active: bool,
+    studio: studio::Studio,
     preview: preview::Browser,
     precision: precision::Precision,
     author: author::Author,
@@ -188,7 +193,16 @@ impl Editor {
         self.over_ui = ctx.is_pointer_over_egui() || ctx.egui_is_using_pointer();
         self.typing = ctx.egui_wants_keyboard_input();
     }
+    pub(super) fn play_requested(&mut self) -> bool {
+        if std::mem::take(&mut self.studio.play) {
+            self.close();
+            true
+        } else {
+            false
+        }
+    }
     fn close(&mut self) {
+        self.studio.autosave(&self.preview, &mut self.status, true);
         self.active = false;
         self.flight = None;
         self.grab = None;
@@ -253,7 +267,7 @@ impl Editor {
                     "-- {} · {:?}\n{}",
                     s.asset.label().replace(['\r', '\n'], " "),
                     s.target,
-                    s.asset.source(s.pose)
+                    studio::line(s)
                 ),
             );
         } else {
@@ -261,6 +275,11 @@ impl Editor {
         }
     }
     pub(super) fn ui(&mut self, ui: &mut egui::Ui, snapshot: &super::DevToolsSnapshot) {
+        if std::mem::take(&mut self.studio.testing) {
+            self.active = true;
+            self.refresh = true;
+            self.status = "Playtest finished. Editing resumed.".into();
+        }
         ui.horizontal_wrapped(|ui| {
             if ui
                 .toggle_value(&mut self.active, "Live world editor")
@@ -297,8 +316,15 @@ impl Editor {
         }
         ui.label("WASD fly · Q/E down/up · Shift fast · Right drag look · Left drag move · Wheel adjusts reach");
         ui.label("Pad · Sticks fly/look · LB/RB down/up · Hold A to grab at center · D-pad adjusts reach");
-        ui.colored_label(egui::Color32::LIGHT_YELLOW,"Live edits can enter saves. Use a test save. Copied Luau spawns copies using this load order.");
+        ui.colored_label(egui::Color32::LIGHT_YELLOW,"Use a test save. Edits can persist. Exports move existing game references and spawn new placements.");
         self.author.owner_ui(ui, snapshot);
+        if self
+            .studio
+            .ui(ui, self.selected.as_ref(), &self.author.owner)
+        {
+            ui.label(&self.status);
+            return;
+        }
         if let Some(s) = &self.selected {
             ui.collapsing("Precision and snapping", |ui| self.precision.ui(ui));
             ui.separator();
@@ -313,7 +339,7 @@ impl Editor {
                     p = s.original;
                 }
                 if ui.button("Copy Luau").clicked() {
-                    ui.ctx().copy_text(s.asset.source(s.pose));
+                    ui.ctx().copy_text(studio::line(s));
                 }
             });
             egui::Grid::new("live_pose").show(ui, |ui| {
@@ -371,6 +397,7 @@ impl Editor {
         ui.label(&self.status);
         if self.preview.filters(ui) {
             self.filter = None;
+            self.studio.dirty = true;
         }
         let needle = self.search.trim().to_lowercase();
         let rows = if self.show_mods {
@@ -438,6 +465,7 @@ impl Editor {
 
 #[derive(bevy::ecs::system::SystemParam)]
 pub(super) struct Scene<'w, 's> {
+    visibility: MessageWriter<'w, nvf_play::RefChanged>,
     sim: Option<ResMut<'w, SimState>>,
     script: Option<ResMut<'w, ScriptState>>,
     physics: Option<ResMut<'w, PhysState>>,
@@ -521,7 +549,11 @@ impl Scene<'_, '_> {
             &self.visuals,
             |id| id != FormId::PLAYER_REF.0,
             place,
-            |id| self.rendered.as_ref().is_some_and(|r| r.editor_collider(id).is_some()),
+            |id| {
+                self.rendered
+                    .as_ref()
+                    .is_some_and(|r| r.editor_collider(id).is_some())
+            },
         );
         let mut limit = hit.pick_limit(reach);
         let mut best = hit.picked.map(|id| {
@@ -551,7 +583,10 @@ impl Scene<'_, '_> {
                 continue;
             };
             if let Target::Ref(id) = target {
-                if id == FormId::PLAYER_REF.0 || place.is_some_and(|p| !p.holds(id)) {
+                if id == FormId::PLAYER_REF.0
+                    || !sim.present(id)
+                    || place.is_some_and(|p| !p.holds(id))
+                {
                     continue;
                 }
             }
@@ -655,7 +690,11 @@ impl Scene<'_, '_> {
         }
         Ok(())
     }
-    fn place(&mut self, asset: Asset, p: Pose) -> Result<Option<Selection>, String> {
+    fn place(&mut self, asset: Asset, p: Pose) -> Result<studio::Placed, String> {
+        use studio::Placed;
+        if let Asset::File(_, owner, path) = &asset {
+            return files::Browser::replay(self, owner, path, p).map(Placed::Alias);
+        }
         if !p.valid() {
             return Err("Invalid camera position".into());
         }
@@ -687,12 +726,19 @@ impl Scene<'_, '_> {
                 let id = with_world(rt, sim, |rt| {
                     rt.game.create_at(base, Some(cell), p.pos, p.rot)
                 })?;
-                Ok(Some(Selection {
-                    target: Target::Ref(id.0),
-                    asset,
-                    pose: p,
-                    original: p,
-                }))
+                if p.scale != 1. {
+                    Phase2cBridge::editor_move_ref(script, sim, id.0, p.pos, p.rot, p.scale)?;
+                    self.messages.write(RefRepose { form_id: id.0 });
+                }
+                Ok(Placed::Live(
+                    Selection {
+                        target: Target::Ref(id.0),
+                        asset,
+                        pose: p,
+                        original: p,
+                    },
+                    None,
+                ))
             }
             Asset::Mod(_, owner, _) | Asset::Vehicle(owner, _) => {
                 // Use the owner's normal quotas, validation, handles and retirement.
@@ -706,27 +752,65 @@ impl Scene<'_, '_> {
                             .as_ref()
                             != Some(&(owner.clone(), key.clone())) =>
                     {
-                        return Err("Definition changed. Refresh the library.".into())
+                        return Err("Definition changed. Refresh the library.".into());
                     }
                     Asset::Vehicle(_, key)
                         if !key
                             .bytes()
                             .all(|b| b.is_ascii_alphanumeric() || b" _-./:".contains(&b)) =>
                     {
-                        return Err("Unsupported vehicle key".into())
+                        return Err("Unsupported vehicle key".into());
                     }
                     _ => {}
                 }
-                let result = nvf_play::codemods::eval_layout(
-                    script,
-                    sim,
-                    owner,
-                    &format!("assert({})", asset.source(p)),
-                )?;
+                let expr = asset.source(p);
+                let slot = format!("_forge_vehicle_{}", uuid::Uuid::new_v4().simple());
+                let source = match &asset {
+                    Asset::Mod(..) => format!("return assert({expr}).ref_id"),
+                    _ => format!("{slot} = assert({expr})"),
+                };
+                let before = self
+                    .vehicles
+                    .as_ref()
+                    .map(|v| v.render_snapshot())
+                    .unwrap_or_default();
+                let result = nvf_play::codemods::eval_layout(script, sim, owner, &source)?;
                 if !result.ok {
                     return Err(result.output);
                 }
-                Ok(None)
+                if let Asset::Vehicle(_, key) = &asset {
+                    let bridge = self
+                        .vehicles
+                        .as_deref()
+                        .ok_or("Vehicle bridge unavailable")?;
+                    let token = bridge
+                        .render_snapshot()
+                        .into_iter()
+                        .find(|v| {
+                            v.mod_id == *owner
+                                && !before.iter().any(|x| x.token == v.token)
+                                && bridge
+                                    .editor_vehicle(v.token)
+                                    .is_some_and(|row| row.key == *key)
+                        })
+                        .ok_or("The vehicle was not registered")?
+                        .token;
+                    return Ok(Placed::Live(
+                        Selection {
+                            target: Target::Vehicle(token),
+                            asset,
+                            pose: p,
+                            original: p,
+                        },
+                        Some(slot),
+                    ));
+                }
+                result
+                    .output
+                    .trim()
+                    .parse()
+                    .map(Placed::Alias)
+                    .map_err(|_| "No reference ID returned".into())
             }
         }
     }
@@ -796,7 +880,7 @@ fn fly(t: &mut Transform, controls: &Controls, mouse: bool, pad: Option<&Gamepad
     let dt = controls.time.delta_secs().min(0.1);
     let mut d = Vec2::ZERO;
     let mut axis = Vec3::ZERO;
-    if mouse {
+    if mouse && !keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight]) {
         if controls.buttons.pressed(MouseButton::Right) {
             d = controls.motion.delta * 0.003;
         }
@@ -866,6 +950,8 @@ pub(super) fn update(
     let loc = *loc;
     let session = (sim.world.instance_id(), loc);
     if ed.session != Some(session) {
+        ed.studio.autosave(&ed.preview, &mut ed.status, true);
+        ed.studio.reset_area(project::area(&scene));
         if let Some(previous) = ed.session {
             ed.layout.clear();
             ed.session = Some(session);
@@ -877,6 +963,7 @@ pub(super) fn update(
                 ed.mods.clear();
                 ed.filter = None;
                 ed.author = default();
+                ed.studio.detach();
                 ed.status = "New game or save loaded. Re-enable to edit here.".into();
                 return;
             }
@@ -920,6 +1007,7 @@ pub(super) fn update(
     match ed.author.resolve(&scene) {
         Ok(Some(s)) => {
             ed.status.clear();
+            ed.studio.raw(&s);
             ed.preview.picked(&s.asset);
             ed.remember(&s);
             ed.selected = Some(s);
@@ -956,24 +1044,8 @@ pub(super) fn update(
             }
         }
     }
-    if let Some(asset) = ed.spawn.take() {
-        let mut p = Pose::at(to_game(flight.translation + flight.forward() * 240.));
-        p.rot[2] = ed.preview.yaw(&asset);
-        ed.status.clear();
-        match scene.place(asset.clone(), p) {
-            Ok(Some(s)) => {
-                ed.preview.picked(&s.asset);
-                ed.remember(&s);
-                ed.selected = Some(s);
-            }
-            Ok(None) => {
-                ed.preview.picked(&asset);
-                ed.selected = None;
-                ed.status = "Requested from mod. Click the new object to edit.".into();
-            }
-            Err(msg) => ed.status = msg,
-        }
-    }
+    ed.studio.shortcuts(&controls, interactive);
+    studio::Studio::tick(ed, &mut scene, at, &mut gizmos);
     let cursor = if pad_grab {
         camera.logical_viewport_rect().map(|r| r.center())
     } else {
@@ -1004,6 +1076,13 @@ pub(super) fn update(
         {
             ed.status.clear();
             let selected = scene.pick(ray);
+            ed.studio.select(
+                ed.selected.as_ref(),
+                selected.as_ref(),
+                controls
+                    .keys
+                    .any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]),
+            );
             ed.grab = selected
                 .as_ref()
                 .map(|s| Grab::start(ray, to_bevy(s.pose.pos)));
@@ -1025,16 +1104,21 @@ pub(super) fn update(
     if let Some(mut s) = ed.selected.take() {
         if let Some(p) = ed.change.take() {
             let p = ed.precision.constrain(s.pose, p, &mut scene);
-            match scene.apply(&s, p) {
-                Ok(()) => {
-                    if let Target::Ref(id) = s.target {
-                        if FormId(id).is_dynamic() && s.pose.scale != p.scale {
-                            ed.scaled.insert(id);
-                        }
-                    }
+            match ed
+                .studio
+                .transform(&mut scene, &s, p, handle || ed.grab.is_some())
+            {
+                Ok(moved) => {
                     s.pose = p;
                     ed.status.clear();
-                    ed.remember(&s);
+                    for item in moved {
+                        if let Target::Ref(id) = item.target {
+                            if FormId(id).is_dynamic() {
+                                ed.scaled.insert(id);
+                            }
+                        }
+                        ed.remember(&item);
+                    }
                 }
                 Err(msg) => {
                     ed.grab = None;
@@ -1047,6 +1131,7 @@ pub(super) fn update(
             ed.grab = None;
             return;
         }
+        ed.studio.group_guides(&scene, &s, &mut gizmos);
         ed.selected = Some(s);
     }
 }
@@ -1078,6 +1163,7 @@ mod tests {
         app.insert_resource(SimState { forms, refs, world })
             .insert_resource(nvf_play::script::fixtures::over_plugins(&[]))
             .insert_resource(ed)
+            .add_message::<nvf_play::RefChanged>()
             .add_message::<RefRepose>();
         let w = app.world_mut();
         w.spawn((

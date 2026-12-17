@@ -300,6 +300,11 @@ pub trait Phase3bHost: Send + Sync {
     }
 
     /// Whether a committed interior cell with `(mod_id, cell_key)` currently exists.
+    /// [design] Resolve a committed room for a layout by its stable owner/key.
+    fn layout_cell(&self, _mod_id: &str, _cell_key: &str) -> Option<u32> {
+        None
+    }
+
     fn has_interior_cell(&self, _mod_id: &str, _cell_key: &str) -> bool {
         false
     }

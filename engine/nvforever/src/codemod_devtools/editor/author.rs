@@ -30,6 +30,7 @@ pub(super) struct Author {
     sources: BTreeMap<HandleToken, String>,
     action: Option<Action>,
     pending: Option<(u32, u8)>,
+    pub(super) made: Option<super::project::Room>,
     files: super::files::Browser,
 }
 
@@ -308,6 +309,14 @@ impl Author {
                         },
                     )?;
                 }
+                self.made = Some(super::project::Room {
+                    owner: owner.clone(),
+                    key: key.to_string(),
+                    name: name.to_string(),
+                    width: self.size,
+                    shell: self.shell.clone(),
+                    outside: self.outside,
+                });
                 let mut export = format!("local cell = {source}");
                 if self.outside {
                     export.push_str("\n-- Run after the definition commits, e.g. from the next frame:\n-- assert(world_builder.set_cell_environment(cell, {kind=\"exterior\"}))");

@@ -956,6 +956,7 @@ fn draw_devtools_window_system(
                     egui::ScrollArea::vertical().id_salt("layout-inspector").max_height(ui.ctx().content_rect().height()*0.67).show(ui, |ui|{
                         editor.ui(ui,&state.cached_snapshot);
                     });
+                    if editor.play_requested(){state.open=false;}
                     ui.collapsing("Door portals", |ui| {
                         draw_edit_mode_tab(ui, &mut state, phase3b.as_deref(), phase3g.as_deref());
                     });

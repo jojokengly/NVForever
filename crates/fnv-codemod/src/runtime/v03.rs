@@ -317,6 +317,58 @@ pub(super) fn to_wit_event_v03(event: &EventV03) -> events_v03::EventV03 {
 impl Data {
     // [design] A colon cannot occur in a valid mod ID. This is a local host
     // request, with no nested guest execution or fuel transfer.
+    fn layout_call(&self, op: &str, payload: &[u8]) -> Result<Vec<u8>, types::Error> {
+        if op == "world" && payload.is_empty() {
+            self.v03_stage("live-layout", "game.read", false)?;
+            self.permit("interop.call")?;
+            let mut state = self.scope.state();
+            if !state.interop_mut().check_call_rate(&self.id, op.len()) {
+                return Err(failed("layout rate limit exceeded"));
+            }
+            return Ok(state.phase2c().and_then(|host| host.layout_world())
+                .map_or_else(String::new, |id| id.to_string()).into_bytes());
+        }
+        if op == "cell" {
+            self.v03_stage("live-layout", "world.build", false)?;
+            self.permit("interop.call")?;
+            if payload.len() > 128 {
+                return Err(invalid_arg("invalid layout cell key"));
+            }
+            let key = std::str::from_utf8(payload).map_err(|_| invalid_arg("invalid cell key"))?;
+            let mut state = self.scope.state();
+            if !state.interop_mut().check_call_rate(&self.id, payload.len() + op.len()) {
+                return Err(failed("layout rate limit exceeded"));
+            }
+            let cell = state.phase3b().and_then(|host| host.layout_cell(&self.id, key))
+                .ok_or_else(|| failed("layout cell unavailable"))?;
+            return Ok(cell.to_string().into_bytes());
+        }
+        self.v03_stage("live-layout", "game.write", true)?;
+        self.permit("interop.call")?;
+        if op != "pose" || payload.len() > 512 {
+            return Err(invalid_arg("invalid layout operation"));
+        }
+        let (reference, base, position, rotation, scale): (u32, u32, [f32; 3], [f32; 3], f32) =
+            serde_json::from_slice(payload).map_err(|_| invalid_arg("invalid layout pose"))?;
+        if reference == 0 || reference == 0x14 || reference >> 24 == 0xff
+            || !(0.05..=50.).contains(&scale)
+            || position.iter().any(|v| v.abs() > 10_000_000.)
+        {
+            return Err(invalid_arg("invalid layout target or scale"));
+        }
+        let spec = crate::phase2c::SpawnRefSpec { base, cell: None, position, rotation, scale };
+        crate::phase2c::validate_spawn_ref_spec(&spec).map_err(invalid_arg)?;
+        let mut scope = self.scope.state();
+        if !scope.interop_mut().check_call_rate(&self.id, payload.len() + op.len()) {
+            return Err(failed("layout rate limit exceeded"));
+        }
+        let owner = &self.scope.owner;
+        scope.record_phase2c_command(owner, crate::phase2c::Phase2cCommand::LayoutPose {
+            owner: owner.clone(), reference, spec,
+        });
+        Ok(b"ok".to_vec())
+    }
+
     fn surface_call(&self, op: &str, payload: &[u8]) -> Result<Vec<u8>, types::Error> {
         self.v03_stage("surface-weather", "weather.write", !matches!(op, "available" | "sample"))?;
         self.permit("interop.call")?;
@@ -1608,6 +1660,9 @@ impl mod_interop::Host for Data {
         fn_name: String,
         payload: Vec<u8>,
     ) -> Result<Vec<u8>, types::Error> {
+        if target_mod_id == ":live-layout" {
+            return self.layout_call(&fn_name, &payload);
+        }
         if target_mod_id == ":surface-weather" {
             return self.surface_call(&fn_name, &payload);
         }
@@ -1688,6 +1743,9 @@ pub(super) async fn call_mod_with_fuel(
     fn_name: String,
     payload: Vec<u8>,
 ) -> Result<Vec<u8>, types::Error> {
+    if target_mod_id == ":live-layout" {
+        return store.data().layout_call(&fn_name, &payload);
+    }
     if target_mod_id == ":surface-weather" {
         return store.data().surface_call(&fn_name, &payload);
     }

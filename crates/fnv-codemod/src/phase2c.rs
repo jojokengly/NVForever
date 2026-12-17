@@ -883,6 +883,12 @@ pub fn validate_say_line(
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Phase2cCommand {
+    /// [design] A layout edit targets an authored reference, never a spawn.
+    LayoutPose {
+        owner: OwnerScope,
+        reference: u32,
+        spec: SpawnRefSpec,
+    },
     DefineRuntimeForm {
         owner: OwnerScope,
         token: HandleToken,
@@ -1003,6 +1009,9 @@ pub enum Phase2cAction {
 
 /// Engine bridge for Code Mods 0.2 Phase 2C.
 pub trait Phase2cHost: Send + Sync {
+    /// Current exterior for deferred vehicle placement. None until the first sync or while indoors.
+    fn layout_world(&self) -> Option<u32> { None }
+
     /// Allocate or return the existing durable runtime FormID for `(mod_id, key)`.
     /// Called during `define-*` before committing the transaction; if the transaction
     /// rolls back, the FormID binding remains reserved cleanly without publishing the form.

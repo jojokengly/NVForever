@@ -388,6 +388,8 @@ fn push_pending_voice_bounded(queue: &mut Vec<CodemodVoiceRequest>, req: Codemod
 
 #[derive(Default)]
 struct Phase2cState {
+    layout_world: Option<u32>,
+    layout_poses: BTreeMap<u32, (OwnerScope, SpawnRefSpec)>,
     next_form_id: u32,
     next_ref_id: u32,
     world_instance: Option<u64>,
@@ -537,6 +539,7 @@ impl Phase2cState {
     }
 
     fn retire_owner(&mut self, owner: &OwnerScope) {
+        self.layout_poses.retain(|_, (o, _)| o != owner);
         // Retire runtime forms.
         let retired_forms: Vec<u32> = self
             .runtime_forms
@@ -743,6 +746,8 @@ impl Phase2cBridge {
         st.world_instance = Some(world_instance);
         st.reset_audio = true;
         st.spawned_refs.clear();
+        st.layout_poses.clear();
+        st.layout_world = None;
         st.bridge_to_world.clear();
         st.world_to_bridge.clear();
         st.pending_despawn_refs.clear();
@@ -1275,6 +1280,10 @@ impl Phase2cBridge {
 }
 
 impl Phase2cHost for Phase2cBridge {
+    fn layout_world(&self) -> Option<u32> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).layout_world
+    }
+
     fn resolve_world_ref(&self, ref_id: u32) -> u32 {
         // The inherent lookup: its map from the ids `spawn-world-ref` hands out (#8461).
         Phase2cBridge::resolve_world_ref(self, ref_id)
@@ -1406,6 +1415,9 @@ impl Phase2cHost for Phase2cBridge {
                         );
                         st.removed_forms.remove(form_id);
                         st.dirty_forms.insert(*form_id);
+                    }
+                    Phase2cCommand::LayoutPose { owner, reference, spec } => {
+                        st.layout_poses.insert(*reference, (owner.clone(), *spec));
                     }
                     Phase2cCommand::SpawnWorldRef {
                         owner,
@@ -1880,6 +1892,8 @@ pub fn compute_pcm_envelope(samples: &[f32], sample_rate: u32, channels: u16) ->
 /// injections, companion registrations, and `say-line` voice playback into live engine state.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn sync_phase2c_world(
+    mut layout_physics: Option<ResMut<crate::phys::PhysState>>,
+    layout_data: Option<Res<nvf_assets::GameData>>,
     play: Option<Res<crate::PlayWorld>>,
     mut commands: Commands,
     time: Res<Time>,
@@ -1899,6 +1913,8 @@ pub(crate) fn sync_phase2c_world(
             None => st.world_instance = Some(world_instance),
             _ => {}
         }
+        st.layout_world = sim.world.peek(FormId::PLAYER_REF).and_then(|p| p.cell)
+            .and_then(|cell| sim.refs.world_of(cell)).map(|world| world.0);
         if std::mem::take(&mut st.reset_audio) {
             for (entity, _) in &existing_voices {
                 commands.entity(entity).try_despawn();
@@ -2061,8 +2077,30 @@ pub(crate) fn sync_phase2c_world(
 
     // 3. Apply world spawns (with scale & bidirectional ref maps), despawns, companions,
     //    nonpersistent aggression/confidence layered overrides, and encounter spawner ticking.
+    let mut resized = Vec::new();
     if let Some(rt) = script.rt.as_mut() {
         crate::script::with_world(rt, &mut sim, |rt| {
+            // [design] Verify the authored identity against the active load order.
+            // Never turn an unresolved override into a second object.
+            let poses = std::mem::take(&mut bridge.state.lock().unwrap_or_else(PoisonError::into_inner).layout_poses);
+            for (reference, (owner, pose)) in poses {
+                let id = FormId(reference);
+                if id == FormId::PLAYER_REF || id.is_dynamic()
+                    || rt.game.world.placed.get(id).is_none_or(|r| r.base.0 != pose.base)
+                {
+                    warn!("codemod[{}]: layout reference {reference:08X} unavailable or base changed", owner.mod_id);
+                    continue;
+                }
+                if let Err(err) = rt.game.set_ref_position_by_script(id, pose.position) {
+                    warn!("codemod[{}]: layout move failed: {err}", owner.mod_id);
+                    continue;
+                }
+                if let Ok(state) = rt.game.world.get(id) {
+                    state.rot = pose.rotation;
+                    state.scale = Some(pose.scale);
+                    resized.push(reference);
+                }
+            }
             let player_cell = rt.game.world.peek(FormId::PLAYER_REF).and_then(|s| s.cell);
             for (ref_id, spec) in spawns {
                 let cell = spec.cell.map(FormId).or(player_cell);
@@ -2261,6 +2299,13 @@ pub(crate) fn sync_phase2c_world(
     if let Some(changed) = changed.as_mut() {
         for &ref_id in &despawns {
             changed.write(crate::RefChanged::new(ref_id));
+        }
+    }
+
+    if let (Some(phys), Some(data)) = (layout_physics.as_deref_mut(), play.as_deref()) {
+        let ctx = crate::phys::LoadCtx { d: &data.0, sim: &sim, data: layout_data.as_deref() };
+        for id in resized {
+            phys.editor_repose(&ctx, id, true);
         }
     }
 
