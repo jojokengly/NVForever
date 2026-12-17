@@ -59,6 +59,7 @@ fnv-sim.workspace = true
 fnv-combat.workspace = true
 fnv-collide.workspace = true
 fnv-phys.workspace = true
+fnv-bsa = { path = "../../crates/fnv-bsa" }
 # The Caravan pot falls as rigid bodies (caravan_pot.rs): the same pinned rapier as fnv-phys.
 rapier3d = { version = "=0.36.1", features = ["enhanced-determinism"] }
 fnv-nav.workspace = true
@@ -79,6 +80,7 @@ toml = { version = "1", default-features = false, features = ["parse", "serde", 
 uuid = { version = "1", features = ["v4"] }
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 png = "0.18"
+zip = { version = "9.9.0", default-features = false }
 # Owned SVG touch icons at actual physical UI dimensions; already locked, BSD-3-Clause.
 # No runtime XML parser or PNG encoder. See docs/design/android-svg-icons.md.
 tiny-skia = { version = "=0.11.4", default-features = false, features = ["std", "simd"] }

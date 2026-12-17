@@ -6006,6 +6006,7 @@ dependencies = [
  "flate2",
  "fnv-actor",
  "fnv-ai",
+ "fnv-bsa",
  "fnv-collide",
  "fnv-combat",
  "fnv-dds",
@@ -6064,6 +6065,7 @@ dependencies = [
  "windows-sys 0.61.2",
  "winit",
  "winresource",
+ "zip",
 ]
 
 [[package]]

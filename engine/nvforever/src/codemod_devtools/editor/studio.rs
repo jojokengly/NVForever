@@ -27,6 +27,8 @@ enum Action {
     Ungroup,
     Store,
     Load(String),
+    Validate,
+    Build,
     Select(u64),
 }
 #[derive(Clone)]
@@ -68,6 +70,7 @@ pub(super) struct Studio {
     dragging: bool,
     last_save: Option<std::time::Instant>,
     last_error: String,
+    build: Option<package::Build>,
     current_name: String,
 }
 pub(super) enum Placed {
@@ -317,6 +320,12 @@ impl Studio {
             }
             ui.weak("Shift-click to add to selection");
         });
+        if self.build.is_some() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Checking package…");
+            });
+        }
         if self.pending.is_some() || !self.queue.is_empty() {
             ui.label(format!(
                 "Placing {} remaining",
@@ -355,12 +364,15 @@ impl Studio {
                     for (label, a) in [
                         ("Restore rooms", Action::Rooms),
                         ("Apply current area", Action::Apply),
+                        ("Validate", Action::Validate),
+                        ("Build ZIP", Action::Build),
                     ] {
                         if ui.button(label).clicked() {
                             self.action = Some(a)
                         }
                     }
                 });
+                ui.weak("Creates a separate package copy. Include all required grants in the selected Luau owner.");
                 ui.horizontal_wrapped(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.prefab)
@@ -650,6 +662,61 @@ impl Studio {
                     return Err("Apply this area to select its placements".into());
                 }
             }
+            Action::Validate | Action::Build => {
+                if !project::valid_name(&self.name) {
+                    return Err("Invalid project name".into());
+                }
+                let owner = &ed.author.owner;
+                for obj in self.data.areas.values().flat_map(|a| a.objects.values()) {
+                    match &obj.asset {
+                        Asset::Game(base) => {
+                            let sim = scene.sim.as_deref().ok_or("World unavailable")?;
+                            if let Some(r) = obj.reference {
+                                if sim.refs.get(FormId(r)).is_none_or(|s| s.base.0 != *base) {
+                                    return Err(format!("Missing or changed reference {r:08X}"));
+                                }
+                            } else if sim.forms.sig(FormId(*base)).is_none() {
+                                return Err(format!("Missing base form {base:08X}"));
+                            }
+                        }
+                        Asset::Vehicle(o, k)
+                            if scene
+                                .vehicles
+                                .as_ref()
+                                .and_then(|v| v.editor_vehicle_model(o, k))
+                                .is_none() =>
+                        {
+                            return Err(format!("Missing vehicle {o}/{k}"));
+                        }
+                        Asset::Mod(_, o, k)
+                            if scene.content.as_ref().is_none_or(|c| {
+                                !c.editor_forms()
+                                    .iter()
+                                    .any(|(_, m, key, _)| o == m && key == k)
+                            }) =>
+                        {
+                            return Err(format!("Missing asset {o}/{k}"));
+                        }
+                        _ => {}
+                    }
+                }
+                let sim = scene.sim.as_deref().ok_or("World unavailable")?;
+                let (code, assets) = self.data.export(owner, |world, pos| {
+                    sim.refs.world_cell_at(FormId(world), pos).map(|c| c.0)
+                })?;
+                if self.build.is_some() {
+                    return Err("A package check is already running".into());
+                }
+                self.build = Some(package::build(
+                    scene,
+                    owner,
+                    &self.name,
+                    &code,
+                    &assets,
+                    matches!(action, Action::Build),
+                )?);
+                return Ok("Checking files and dependencies…".into());
+            }
             Action::Undo | Action::Redo => {
                 let forward = matches!(action, Action::Redo);
                 let v = if forward {
@@ -759,6 +826,14 @@ impl Studio {
         at: Pose,
         _gizmos: &mut Gizmos,
     ) -> Result<(), String> {
+        if self.build.as_ref().is_some_and(|job| job.is_finished()) {
+            ed.status = self
+                .build
+                .take()
+                .unwrap()
+                .join()
+                .map_err(|_| "Package worker interrupted")??;
+        }
         if (self.pending.is_some() || !self.queue.is_empty()) && self.action.take().is_some() {
             ed.status = "Finish placing objects before editing the project".into();
         }

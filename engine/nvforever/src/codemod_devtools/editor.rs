@@ -3,6 +3,7 @@
 mod author;
 mod construction;
 mod files;
+mod package;
 mod precision;
 mod preview;
 mod project;
