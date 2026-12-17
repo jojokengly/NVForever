@@ -1523,6 +1523,63 @@ end
     }
 
     #[test]
+    fn named_interaction_tracks_only_its_owners_live_interior() {
+        let bridge = Phase3bBridge::new();
+        let owner = test_owner("mod.bunker");
+        let prompt = || Interaction {
+            key: "@cell/bunker/switch".into(),
+            label: "Switch".into(),
+            action: "Use".into(),
+            world: 0,
+            interior: Some(0),
+            rig: None,
+            position: [4., 0., 0.],
+            radius: 2.,
+        };
+        let foreign = bridge.register_interactable(&test_owner("other"), prompt()).unwrap();
+        let id = bridge.register_interactable(&owner, prompt()).unwrap();
+        let location = |interior| Location { world: 0, interior };
+        let pick = |cell| bridge.pick_interaction(location(cell), [0.; 3], [1., 0., 0.], 10., |_| true).map(|p| p.0);
+        assert_eq!(pick(None), None);
+        assert_eq!(pick(Some(CODEMOD_INTERIOR_CELL_FORM_BASE)), None);
+        let cell_tok = HandleToken::new(1).unwrap();
+        bridge.apply_actions(&[
+            Phase3bAction::Command {
+                owner: owner.clone(),
+                command: Phase3bCommand::DefineInteriorCell {
+                    token: cell_tok,
+                    spec: InteriorCellSpec {
+                        cell_key: "bunker".into(),
+                        name: "Vault Bunker".into(),
+                        bounds_min: [-256.0, -256.0, -64.0],
+                        bounds_max: [256.0, 256.0, 256.0],
+                        ambient_color: Rgba { r: 0.2, g: 0.3, b: 0.4, a: 1.0 },
+                        ambient_intensity: 1.0,
+                        fog_color: Rgba { r: 0.05, g: 0.08, b: 0.1, a: 1.0 },
+                        fog_near: 64.0,
+                        fog_far: 512.0,
+                        ambient_audio: None,
+                        default_spawn: SpawnPoint { pos: [0.0, 0.0, 4.0], yaw: 45.0 },
+                        shell_asset: None,
+                        allow_fast_travel: false,
+                    },
+                },
+            },
+        ]);
+        let cell = bridge.snapshot_interiors().1[0].form_id;
+        assert_eq!(pick(Some(cell)), Some(id));
+        assert_eq!(pick(Some(cell + 1)), None);
+        bridge.activate_interaction(foreign, location(Some(cell)), [0.; 3], 10.);
+        bridge.activate_interaction(id, location(None), [0.; 3], 10.);
+        assert!(bridge.drain_v031_events().is_empty());
+        bridge.activate_interaction(id, location(Some(cell)), [0.; 3], 10.);
+        assert!(matches!(bridge.drain_v031_events().as_slice(),
+            [ExtensionEvent::InteractableActivated { handle, .. }] if *handle == id));
+        bridge.lock().remove_handle(cell_tok);
+        assert_eq!(pick(Some(cell)), None);
+    }
+
+    #[test]
     fn safe_player_return_on_owner_retired_while_inside_zero_esp_interior() {
         let bridge = Phase3bBridge::new();
         let owner = test_owner("mod.bunker");
