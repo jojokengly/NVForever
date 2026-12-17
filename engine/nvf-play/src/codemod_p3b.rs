@@ -674,6 +674,20 @@ impl Phase3bBridge {
         (s.visual_generation, s.door_portals.values().cloned().collect())
     }
 
+    /// Move a registered door portal's exterior/source position live (used by DevTools Edit Mode).
+    pub fn set_portal_src_pos(&self, token: u64, pos: [f32; 3]) -> bool {
+        let mut s = self.lock();
+        if !pos.iter().all(|v| v.is_finite()) { return false; }
+        if let Some(p) = s.door_portals.values_mut().find(|p| p.token.get() == token) {
+            if p.spec.src_pos == pos { return true; }
+            p.spec.src_pos = pos;
+            s.visual_generation = s.visual_generation.wrapping_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Snapshot all currently registered interior cells.
     pub fn snapshot_interiors(&self) -> (u64, Vec<InteriorCellRecord>) {
         let s = self.lock();
@@ -1624,6 +1638,22 @@ end
             },
         ]);
         assert_eq!(bridge.drain_pending_travels().len(), 1);
+
+        let (generation, before) = bridge.snapshot_portals();
+        let token = portal_tok.get();
+        assert!(!bridge.set_portal_src_pos(0, [0.0; 3]));
+        for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(!bridge.set_portal_src_pos(token, [1.0, invalid, 2.0]));
+        }
+        assert_eq!(bridge.snapshot_portals().0, generation);
+        assert_eq!(bridge.snapshot_portals().1[0].spec.src_pos, before[0].spec.src_pos);
+        let moved = [125.0, 200.0, 0.0];
+        assert!(bridge.set_portal_src_pos(token, moved));
+        assert!(bridge.set_portal_src_pos(token, moved));
+        let (updated, portals) = bridge.snapshot_portals();
+        assert_eq!(updated, generation.wrapping_add(1));
+        assert_eq!(portals[0].spec.src_pos, moved);
+        assert!(bridge.set_portal_src_pos(token, before[0].spec.src_pos));
 
         // src_ref matches via picked_bridge_ref (Phase 2C spawned ref resolution).
         let targeted = bridge
