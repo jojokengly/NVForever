@@ -4373,7 +4373,9 @@ mod tests {
         let mut w = conditional_wizard();
         let ctx = egui::Context::default();
         let frame = |w: &mut Wizard| {
-            let _ = ctx.run_ui(egui::RawInput::default(), |ui| assert!(draw(ui.ctx(), w).is_none()));
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| assert!(draw(ui.ctx(), w).is_none()));
+            // This headless frame has no renderer to consume font texture updates.
+            output.textures_delta.clear();
         };
         frame(&mut w);
         assert!(w.needs_choice());
