@@ -144,9 +144,9 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     v02(
         "input.bind",
         "Add controls and camera changes",
-        &["input-camera", "pad-input", "input-camera-ext", "render-ext"],
+        &["input-camera", "pad-input", "input-camera-ext", "game-controls", "render-ext"],
     ),
-    v02("anim.play", "Play animations", &["animations", "render-ext"]),
+    v02("anim.play", "Play animations", &["animations", "viewmodel", "render-ext"]),
     v02("ui.overlay", "Draw 2D HUD overlays", &["hud-overlay", "render-ext"]),
     v02(
         "combat.write",
@@ -169,7 +169,7 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     v03(
         "world.build",
         "Build interior cells, door portals, navmesh regions, and terrain sculpts",
-        &["world-builder", "world-builder-ext", "greybox", "world-builder-v04"],
+        &["world-builder", "world-builder-ext", "player-barrier", "greybox", "world-builder-v04"],
     ),
     v03(
         "render.rtt",
@@ -511,7 +511,7 @@ pub(crate) fn import_rule(
 /// Most interfaces require a single token (`&["..."]`). For `external-bridge`:
 /// - `telemetry-broadcast` is strictly loopback UDP and requires `net.localhost`.
 /// - All other `external-bridge` HTTP/WebSocket functions require **at least one**
-///   of `net.localhost` or `net.http` at load time (§6: importing with neither
+///   of `net.localhost` or `net.http` at load time (Â§6: importing with neither
 ///   fails the load), while runtime enforces the exact per-target token
 ///   (`net.localhost` for loopback hosts, `net.http` for public hosts) on top of
 ///   the per-mod opt-in approval in `codemods.ini`.
@@ -587,6 +587,12 @@ pub(crate) fn import_any_permissions(
             Some("export-function" | "unexport-function" | "publish-topic") => &["interop.export"],
             _ => &["interop.call"],
         },
+        "game-controls" => &["input.bind"],
+        "player-melee" => &["combat.write"],
+        "viewmodel" => &["anim.play"],
+        "ai-pursuit" => &["ai.control"],
+        "player-barrier" => &["world.build"],
+        "player-weapons" => &["game.write"],
         "greybox" => &["world.build"],
         "first-person" => &["anim.pose"],
         "box-queries" => &["physics.write"],

@@ -106,6 +106,9 @@ mod bindings {
             "nvforever:api/motion-kernels@0.4.0": nvforever_codemod::v04::motion_kernels,
             "nvforever:api/anim-events@0.4.0": nvforever_codemod::v04::anim_events,
             "nvforever:api/physical-rig@0.4.0": nvforever_codemod::v04::physical_rig,
+            "nvforever:api/box-queries@0.4.0": nvforever_codemod::v04::box_queries,
+            "nvforever:api/greybox@0.4.0": nvforever_codemod::v04::greybox,
+            "nvforever:api/first-person@0.4.0": nvforever_codemod::v04::first_person,
             "nvforever:api/motion-debug@0.4.0": nvforever_codemod::v04::motion_debug,
             "nvforever:api/radio-audio@0.4.0": nvforever_codemod::v04::radio_audio,
             "nvforever:api/combat-vats@0.4.0": nvforever_codemod::v04::combat_vats,
@@ -175,7 +178,7 @@ fn is_v031_or_newer() -> bool {
 }
 
 fn is_v04() -> bool {
-    nvforever_codemod::codemod::api_version() == "0.4"
+    api_version_tuple() >= (0, 4, 0)
 }
 
 impl ScriptHost {
@@ -297,7 +300,7 @@ impl Guest for GuestHost {
     }
 
     fn on_pipboy_input(action: String) {
-        if is_v031() {
+        if is_v031_or_newer() {
             log_error(with_host(|host| {
                 host.callback("on_event", |lua| {
                     let data = lua.create_table()?;

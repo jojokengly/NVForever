@@ -83,6 +83,12 @@ mod wit_v04 {
             "nvforever:api/audio-3d-ext@0.3.1": crate::runtime::v031::audio_3d_ext,
             "nvforever:api/spatial-query-ext@0.3.1": crate::runtime::v031::spatial_query_ext,
             "nvforever:api/world-sim-ext@0.3.1": crate::runtime::v031::world_sim_ext,
+            "nvforever:api/game-controls@0.3.1": crate::runtime::v031::game_controls,
+            "nvforever:api/player-melee@0.3.1": crate::runtime::v031::player_melee,
+            "nvforever:api/viewmodel@0.3.1": crate::runtime::v031::viewmodel,
+            "nvforever:api/ai-pursuit@0.3.1": crate::runtime::v031::ai_pursuit,
+            "nvforever:api/player-barrier@0.3.1": crate::runtime::v031::player_barrier,
+            "nvforever:api/player-weapons@0.3.1": crate::runtime::v031::player_weapons,
             "nvforever:api/actor-query@0.3.1": crate::runtime::v031::actor_query,
             "nvforever:api/render-ext@0.3.1": crate::runtime::v031::render_ext,
             "nvforever:api/audio-live@0.3.1": crate::runtime::v031::audio_live,
@@ -368,7 +374,7 @@ impl movement_control::Host for Data {
         self.claim_movement_in(actor, mode)
     }
 
-    /// `mod-velocity` (§32): a new function, not a mode, so 0.4 components built
+    /// `mod-velocity` (Â§32): a new function, not a mode, so 0.4 components built
     /// before it still link.
     fn claim_full_movement(
         &mut self,
@@ -1097,7 +1103,7 @@ pub(super) fn from_wit_pose_out(p: motion_types::PoseOut) -> (u32, Vec<BonePose>
 }
 
 // ---------------------------------------------------------------------------
-// Cut 4A (Pillars 1–3): radio-audio, combat-vats, camera-cinematic,
+// Cut 4A (Pillars 1â€“3): radio-audio, combat-vats, camera-cinematic,
 // world-destruct, events-v04
 // ---------------------------------------------------------------------------
 
