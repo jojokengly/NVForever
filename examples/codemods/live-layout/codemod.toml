@@ -1,0 +1,11 @@
+id = "live-layout"
+name = "Live Layout"
+version = "0.1.0"
+api = "0.3.1"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["NVForever Examples"]
+license = "MIT OR Apache-2.0"
+description = "A blank package for the DevTools live world editor."
+permissions = ["world.build", "content.define"]
+function-prefix = "Layout_"

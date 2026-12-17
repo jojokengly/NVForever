@@ -1937,6 +1937,24 @@ pub fn eval_repl(
     target_mod: Option<&str>,
     source: &str,
 ) -> Result<fnv_codemod::phase3g::ReplResult, String> {
+    with_dev_host(script, sim, |host, game| host.eval_repl(runtime, target_mod, source, Some(game)))
+}
+
+/// Evaluate a generated, owner-scoped world editor command.
+pub fn eval_layout(
+    script: &mut crate::script::ScriptState,
+    sim: &mut crate::sim::SimState,
+    owner: &str,
+    source: &str,
+) -> Result<fnv_codemod::phase3g::ReplResult, String> {
+    with_dev_host(script, sim, |host, game| host.eval_layout(owner, source, game))
+}
+
+fn with_dev_host(
+    script: &mut crate::script::ScriptState,
+    sim: &mut crate::sim::SimState,
+    run: impl FnOnce(&mut Host, &mut fnv_game::Game<'_>) -> Result<fnv_codemod::phase3g::ReplResult, String>,
+) -> Result<fnv_codemod::phase3g::ReplResult, String> {
     let Some(rt) = script.rt.as_mut() else {
         return Err("script runtime unavailable".into());
     };
@@ -1947,7 +1965,7 @@ pub fn eval_repl(
         return Err("code-mod host is busy".into());
     };
     crate::script::with_world(rt, sim, |rt| {
-        guard.eval_repl(runtime, target_mod, source, Some(&mut rt.game))
+        run(&mut guard, &mut rt.game)
     })
 }
 

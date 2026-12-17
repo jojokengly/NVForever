@@ -1992,7 +1992,30 @@ impl Host {
         runtime: crate::phase3g::ReplRuntime,
         target_mod: Option<&str>,
         source: &str,
+        game: Option<&mut Game<'_>>,
+    ) -> std::result::Result<crate::phase3g::ReplResult, String> {
+        self.eval_dev_command(runtime, target_mod, source, game, crate::phase3g::REPL_FUEL_BUDGET)
+    }
+
+    /// [design] Generated layout commands compile structured tables and invoke
+    /// several world imports. Give them one normal gameplay call, still under
+    /// the developer gate, owning mod's permissions, and VM interrupt limit.
+    pub fn eval_layout(
+        &mut self,
+        owner: &str,
+        source: &str,
+        game: &mut Game<'_>,
+    ) -> std::result::Result<crate::phase3g::ReplResult, String> {
+        self.eval_dev_command(crate::phase3g::ReplRuntime::Luau, Some(owner), source, Some(game), CALL_FUEL)
+    }
+
+    fn eval_dev_command(
+        &mut self,
+        runtime: crate::phase3g::ReplRuntime,
+        target_mod: Option<&str>,
+        source: &str,
         mut game: Option<&mut Game<'_>>,
+        fuel_budget: u64,
     ) -> std::result::Result<crate::phase3g::ReplResult, String> {
         use crate::phase3g::{
             truncate_repl_output, ReplResult, REPL_FUEL_BUDGET, REPL_MAX_SOURCE_BYTES,
@@ -2041,7 +2064,6 @@ impl Host {
                 tier: Some(tier),
             };
             let tier = running.tier.as_mut().expect("running tier");
-            let fuel_budget = REPL_FUEL_BUDGET;
             let start = Instant::now();
             let result = contain_host_panic(|| {
                 tier.store.set_fuel(fuel_budget)?;
@@ -2088,7 +2110,7 @@ impl Host {
                 }
                 Err(trap) => {
                     let msg = format!(
-                        "REPL trapped (fuel budget {REPL_FUEL_BUDGET} / fault): {trap}"
+                        "REPL trapped (fuel budget {fuel_budget} / fault): {trap}"
                     );
                     running.frame.host.mods[index]
                         .telemetry

@@ -2057,6 +2057,22 @@ impl PhysState {
         }
     }
 
+    /// [design] Editing is explicit. Created statics have no dynamic pose to
+    /// compare and a scale-only change has no displacement. Rebuild those
+    /// bodies at the edited transform, respecting loaded-cell membership.
+    pub fn editor_repose(&mut self, ctx: &LoadCtx, id: u32, resized: bool) {
+        if FormId(id).is_dynamic() {
+            if self.created.get(&id).is_some_and(|b| !b.dynamic || resized) {
+                self.sync_created(ctx, id);
+                if self.created.contains_key(&id) {
+                    self.rebuild_moved(ctx, id, 0.);
+                }
+            }
+        } else if resized && self.has_collision(id) {
+            self.sync_ref(ctx, id);
+        }
+    }
+
     /// Build again the collision of the references [`Self::repose_ref`] held back that
     /// no script has moved for [`REPOSE_SETTLE`] by time `now` (seconds).
     pub fn flush_reposes(&mut self, ctx: &LoadCtx, now: f64) {

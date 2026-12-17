@@ -43,12 +43,22 @@ pub struct PartTransform {
 
 #[derive(Clone, Debug)]
 pub struct VehicleRenderItem {
+    /// Chassis collider owner, also used for editor picks and VATS.
+    pub phys_id: u32,
     pub token: HandleToken,
     pub mod_id: String,
     pub asset: String,
     pub pos: [f32; 3],
     pub rot: [f32; 4],
     pub part_transforms: BTreeMap<String, PartTransform>,
+}
+
+/// [design] A single selected chassis, without cloning every vehicle's parts.
+pub struct EditorVehicle {
+    pub owner: String,
+    pub key: String,
+    pub pos: [f32; 3],
+    pub rot: [f32; 4],
 }
 
 #[derive(Clone, Debug)]
@@ -442,11 +452,52 @@ impl Phase2dBridge {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// [design] Only definitions registered by currently loaded mods.
+    pub fn editor_vehicles(&self) -> Vec<(String, String)> {
+        self.lock().defs.keys().cloned().collect()
+    }
+
+    pub fn editor_vehicle(&self, token: HandleToken) -> Option<EditorVehicle> {
+        let st = self.lock();
+        let v = st.vehicles.get(&token)?;
+        Some(EditorVehicle {
+            owner: v.owner.mod_id.to_string(),
+            key: v.vehicle_key.clone(),
+            pos: v.last_state.pos,
+            rot: v.last_state.rot,
+        })
+    }
+
+    /// [design] A vehicle with occupants or a constraint cannot be moved independently.
+    pub fn editor_move_vehicle(&self, phys: &mut crate::phys::PhysState, token: HandleToken, pos: [f32; 3], rot: [f32; 4]) -> bool {
+        if !is_valid_saved_vehicle_pose(pos, rot) || Quat::from_array(rot).length_squared() < 1e-8 {
+            return false;
+        }
+        let mut st = self.lock();
+        if st.joints.values().any(|j| j.spec.vehicle_a == token || j.spec.target == VehicleJointTarget::Vehicle(token)) {
+            return false;
+        }
+        let Some(v) = st.vehicles.get_mut(&token) else { return false };
+        let rot = Quat::from_array(rot).normalize().to_array();
+        if v.seats.iter().any(Option::is_some) || !v.spawned_in_phys || !phys.world.place_vehicle(v.phys_id, pos, rot) {
+            return false;
+        }
+        v.pending_forces.clear();
+        v.pending_torques.clear();
+        v.last_state.pos = pos;
+        v.last_state.rot = rot;
+        v.last_state.linear_vel = [0.; 3];
+        v.last_state.angular_vel = [0.; 3];
+        v.last_state.speed_kmh = 0.;
+        true
+    }
+
     pub fn render_snapshot(&self) -> Vec<VehicleRenderItem> {
         let st = self.lock();
         st.vehicles
             .values()
             .map(|v| VehicleRenderItem {
+                phys_id: v.phys_id,
                 token: v.token,
                 mod_id: v.owner.mod_id.to_string(),
                 asset: v.spec.asset.clone(),
@@ -1391,6 +1442,34 @@ mod tests {
             trunk_capacity: with_trunk.then_some(250.0),
             tuning: None,
         }
+    }
+
+    #[test]
+    fn editor_moves_vehicle_body_and_snapshot_but_refuses_riders() {
+        let b = Phase2dBridge::new();
+        let mut phys = crate::phys::PhysState::default();
+        let token = HandleToken::new(1).unwrap();
+        let rot = [0., 0., 0., 1.];
+        let spec = sample_spec(false);
+        b.apply_actions(&[
+            Phase2dAction::Command { owner: owner("test"), command: Phase2dCommand::DefineVehicle { spec: spec.clone() } },
+            Phase2dAction::Command { owner: owner("test"), command: Phase2dCommand::SpawnVehicle {
+                token, vehicle_key: "buggy".into(), pos: [0.; 3], rot,
+            }},
+        ]);
+        assert_eq!(b.editor_vehicles(), vec![("test".to_owned(), "buggy".to_owned())]);
+        let id = {
+            let mut st = b.lock();
+            let v = st.vehicles.get_mut(&token).unwrap();
+            v.spawned_in_phys = true;
+            v.phys_id
+        };
+        phys.world.add_vehicle(id, to_phys_spawn_spec(&spec, [0.; 3], rot)).unwrap();
+        assert!(b.editor_move_vehicle(&mut phys, token, [20.; 3], rot));
+        b.lock().vehicles.get_mut(&token).unwrap().seats[0] = Some(123);
+        assert!(!b.editor_move_vehicle(&mut phys, token, [10.; 3], rot));
+        assert_eq!(b.render_snapshot()[0].pos, [20.; 3]);
+        assert!((phys.world.vehicle_state(id).unwrap().pos[0] - 20.).abs() < 0.001);
     }
 
     #[test]

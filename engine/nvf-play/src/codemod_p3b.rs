@@ -688,6 +688,11 @@ impl Phase3bBridge {
         }
     }
 
+    /// [design] Avoid cloning the cell collection on an unchanged editor frame.
+    pub fn editor_generation(&self) -> u64 {
+        self.lock().visual_generation
+    }
+
     /// Snapshot all currently registered interior cells.
     pub fn snapshot_interiors(&self) -> (u64, Vec<InteriorCellRecord>) {
         let s = self.lock();
