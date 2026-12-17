@@ -433,6 +433,40 @@ on fixture folders and a fixture zip/tar.gz (no real release is downloaded by an
   no xattr), `flate2` on zlib-rs and `sha2`, both already in the workspace; `cargo deny`
   passes.
 
+## Add Source links (#8454)
+
+[design] At startup the installed desktop launcher registers `nvforever://` for
+the current user in the background. Windows uses the URL Protocol marker under
+`HKCU\Software\Classes\nvforever`. Linux installs a hidden desktop entry in
+the XDG user applications directory and asks xdg-mime to select it. Matching
+values and files stay untouched. Registration failure never blocks startup.
+
+[design] Channel switches preserve `--add-source`. With the Code Mods UI enabled,
+the first launcher holds a file lock in the home and checks its inbox once a
+second. Other invocations atomically queue validated repository names. The
+receiver validates again and requests focus for one confirmation at a time.
+A link alone neither saves a source nor fetches its catalog. The OS releases
+the lock on exit, including after a crash.
+
+[design] Release the lock before a channel switch, rollback or update restart
+and reclaim it if spawning fails. Defer delivery during manual source entry.
+Reject symlinks and Windows reparse points at the inbox, lock and message paths.
+Scan in filename order, skipping non-files and discarding malformed messages
+or messages larger than 512 bytes so later links can still reach the user.
+
+[design] Only absolute Windows executable paths without percent placeholders,
+trailing backslashes, quotes or control characters qualify. Request registry
+query and set access only. On Linux, if the desktop entry is unchanged, query
+the scheme default before setting it. Neither command inherits terminal I/O.
+
+[documented: Microsoft, Registering an Application to a URI Scheme,
+https://learn.microsoft.com/en-us/previous-versions/windows/internet-explorer/ie-developer/platform-apis/aa767914(v=vs.85)]
+The Windows open command quotes both the executable and `%1`.
+[documented: freedesktop.org Desktop Entry Specification 1.5, The Exec key,
+https://specifications.freedesktop.org/desktop-entry-spec/latest/exec-variables.html]
+The Linux entry escapes the quoted executable for both parsing layers and
+passes one URL with `%u`.
+
 ## Not yet
 
 - What kind a row is, its default and a list's choices come from the INI and a short table, not

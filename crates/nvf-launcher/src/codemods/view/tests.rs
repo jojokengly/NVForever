@@ -4,7 +4,25 @@ use super::*;
 fn deep_link_opens_a_confirmation_in_the_browser_before_persisting_or_fetching() {
     let uri = std::ffi::OsString::from("nvforever://add-source?github=Community/CodeMods");
     let handoff = cli_source(["--add-source".into(), uri]).unwrap();
-    let mut browser = Browser::from_cli(handoff);
+    assert_link_confirmation(Browser::from_cli(handoff.clone()));
+    let mut running = Browser::default();
+    running.receive_cli(handoff.unwrap());
+    assert!(!running.can_receive_cli());
+    assert_link_confirmation(running);
+}
+
+#[test]
+fn incoming_link_waits_for_manual_source_entry() {
+    let mut browser = Browser {
+        enter_source: Some("draft".into()),
+        ..Browser::default()
+    };
+    assert!(!browser.can_receive_cli());
+    browser.enter_source = None;
+    assert!(browser.can_receive_cli());
+}
+
+fn assert_link_confirmation(mut browser: Browser) {
     let ctx = egui::Context::default();
     let home = EngineHome::new(
         std::env::temp_dir().join(format!("nvf-codemod-ui-{}", uuid::Uuid::new_v4())),

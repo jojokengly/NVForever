@@ -92,6 +92,14 @@ impl Browser {
         }
     }
 
+    pub(crate) fn can_receive_cli(&self) -> bool {
+        self.confirmation.is_none() && self.operation.is_none() && self.enter_source.is_none()
+    }
+
+    pub(crate) fn receive_cli(&mut self, repo: String) {
+        self.confirmation = Self::from_cli(Ok(repo)).confirmation;
+    }
+
     pub(crate) fn open(&mut self) {
         // Re-read the plugin list and installed mods when returning to the page.
         self.local = None;

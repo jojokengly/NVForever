@@ -708,7 +708,7 @@ fn string(error: impl std::fmt::Display) -> String {
     error.to_string()
 }
 
-fn metadata(path: &Path) -> io::Result<Option<fs::Metadata>> {
+pub(crate) fn metadata(path: &Path) -> io::Result<Option<fs::Metadata>> {
     match fs::symlink_metadata(path) {
         Ok(data) => {
             #[cfg(windows)]

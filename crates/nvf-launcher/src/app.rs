@@ -179,7 +179,11 @@ pub fn hand_over_to_wanted_channel() -> bool {
     let text = std::fs::read_to_string(home.config_file()).unwrap_or_default();
     let Some(here) = std::env::current_exe().ok().and_then(|e| e.parent().map(PathBuf::from)) else { return false };
     let Some(dir) = chan::handoff(Channel::this(), chan::wanted(&text), &here, chan::installed) else { return false };
-    update::restart(&dir, chan::HANDOFF_ARG).is_ok()
+    std::process::Command::new(dir.join(update::launcher_exe()))
+        .args(crate::protocol::channel_args(std::env::args_os().skip(1)))
+        .current_dir(dir)
+        .spawn()
+        .is_ok()
 }
 
 /// The test aid `NVF_LAUNCHER_UPDATE=now` (debug builds and tests only, like the other updater
@@ -217,6 +221,7 @@ struct NewestSave {
 
 pub struct App {
     page: Page,
+    inbox: Option<crate::protocol::Inbox>,
     code_mods: crate::codemods::view::Browser,
     home: Option<EngineHome>,
     ini_text: String,
@@ -985,6 +990,7 @@ impl App {
         let backup_max = read_backup_max(home.as_ref());
         let mut app = App {
             page: Page::Home,
+            inbox: None,
             code_mods: crate::codemods::view::Browser::default(),
             home,
             ini_text: String::new(),
@@ -1315,6 +1321,20 @@ impl App {
             app.page = Page::CodeMods;
         }
         app
+    }
+
+    fn restart_launcher(&mut self, dir: &Path, reason: &str) -> std::io::Result<()> {
+        self.inbox = None;
+        let result = update::restart(dir, reason);
+        if result.is_err() {
+            self.inbox = self.home.as_ref().and_then(crate::protocol::reacquire);
+        }
+        result
+    }
+
+    pub fn with_inbox(mut self, inbox: Option<crate::protocol::Inbox>) -> Self {
+        self.inbox = inbox;
+        self
     }
 
     // ---- The INI ----
@@ -1997,6 +2017,16 @@ impl eframe::App for App {
             theme::scanlines(ctx, self.scanlines);
         }
         self.background_picture(ctx);
+        if let Some(inbox) = &mut self.inbox {
+            ctx.request_repaint_after(Duration::from_secs(1));
+            if self.code_mods.can_receive_cli() {
+                if let Some(repo) = inbox.poll() {
+                    self.code_mods.receive_cli(repo);
+                    self.page = Page::CodeMods;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+            }
+        }
         self.poll_news();
         self.poll_keeps(ctx);
         self.poll_install(ctx);
@@ -9817,7 +9847,7 @@ impl App {
             self.message = Some((format!("The switch could not be saved: {e}"), true));
             return;
         }
-        match update::restart(&dir, chan::HANDOFF_ARG) {
+        match self.restart_launcher(&dir, chan::HANDOFF_ARG) {
             Ok(()) => self.close_self(ctx, "The other build's launcher is open, so this one closes.", true),
             Err(e) => self.message = Some((format!("Switched; start the launcher in {} ({e}).", dir.display()), true)),
         }
@@ -10147,7 +10177,7 @@ impl App {
             return;
         }
         match update::roll_back(&dir, version(), self.game().as_ref()) {
-            Ok(v) => match update::restart(&dir, "--rolled-back") {
+            Ok(v) => match self.restart_launcher(&dir, "--rolled-back") {
                 Ok(()) => self.close_self(ctx, "The older version is back and its launcher is open, so this one closes.", true),
                 Err(e) => self.message = Some((format!("Rolled back to {}; start the launcher again ({e}).", shown_version(&v)), false)),
             },
@@ -10180,7 +10210,7 @@ impl App {
                 }
                 Msg::Installed(Ok(v)) => {
                     self.upd_rx = None;
-                    let restarted = install_dir(self.game().as_ref()).and_then(|d| update::restart(&d, "--updated").map_err(|e| e.to_string()));
+                    let restarted = install_dir(self.game().as_ref()).and_then(|d| self.restart_launcher(&d, "--updated").map_err(|e| e.to_string()));
                     self.upd = Upd::installed(&restarted);
                     match restarted {
                         Ok(()) => self.close_self(ctx, "The update is in and the new launcher is open, so this one closes.", true),
