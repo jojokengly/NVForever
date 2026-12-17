@@ -15,6 +15,7 @@ Open **F8 → Edit Mode → Live world editor**. Under **Place**, choose `forge-
 - Fly with WASD and Q/E. Right-drag to look. Left-drag an object to carry it and use the wheel for reach. Grab a colored handle to move along one axis. **Precision and snapping** offers locks, grid spacing, angle increments, a ground guide and a drop action.
 - Shift-click additional references. Group them with Ctrl+G. Edits use the current selection as the pivot. Ctrl+C copies the selection, Ctrl+V places it ahead and Ctrl+D offsets a duplicate. Named prefabs are stored in the project.
 - Ctrl+Z and Ctrl+Y undo and redo placement and transform edits in the current area. Delete removes editor-created objects. Existing game references keep their identity and can be returned to the pose they had when selected. Changing area resets the live history.
+- **Inspector** shows controls for the selected type. Session-only effects such as vehicle tuning, lights and material tint are for testing. Inventory, equipment, aggression and patrol changes support replay for stable placed references.
 
 ## Save, play and export
 

@@ -482,6 +482,23 @@ impl PhysWorld {
         true
     }
 
+    /// [design] Live editor limits in Newtons. Update both forces atomically
+    /// without replacing the rigid body, controls, occupants or AI route.
+    pub fn set_vehicle_forces(&mut self, vehicle_id: u32, engine: f32, brake: f32) -> bool {
+        if ![engine, brake].into_iter().all(|v| (0.0..=1_000_000.0).contains(&v)) {
+            return false;
+        }
+        let Some(v) = self.vehicles.get_mut(&vehicle_id) else {
+            return false;
+        };
+        v.spec.tuning.engine_force = engine;
+        v.spec.tuning.brake_force = brake;
+        if let Some(body) = self.w.bodies.get_mut(v.body) {
+            body.wake_up(true);
+        }
+        true
+    }
+
     pub fn set_vehicle_controls(&mut self, vehicle_id: u32, controls: VehicleControls) -> bool {
         let Some(v) = self.vehicles.get_mut(&vehicle_id) else {
             return false;
@@ -1919,6 +1936,34 @@ mod tests {
         assert!(saw_wall_hit, "vehicle colliding with wall ref 99 should emit VehicleImpact");
         assert!(w.remove_vehicle(vid));
         assert!(w.vehicle_state(vid).is_none());
+    }
+
+    #[test]
+    fn live_vehicle_forces_reject_invalid_pairs_atomically() {
+        let mut w = flat_ground_world();
+        let id = VEHICLE_PHYS_ID_BASE + 6;
+        assert!(!w.set_vehicle_forces(id, 1.0, 1.0));
+        w.add_vehicle(
+            id,
+            VehicleSpawnSpec {
+                drive_kind: DriveKind::Wheeled,
+                mass: 900.0,
+                half_extents: [52.0, 96.0, 28.0],
+                com_offset: [0.0, 0.0, -8.0],
+                wheels: buggy_wheels(),
+                tuning: VehicleTuning::default(),
+                position: [0.0, 0.0, 50.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+            },
+        )
+        .unwrap();
+        assert!(w.set_vehicle_forces(id, 0.0, 1_000_000.0));
+        for bad in [f32::NAN, f32::INFINITY, -1.0, 1_000_001.0] {
+            assert!(!w.set_vehicle_forces(id, 10.0, bad));
+            assert!(!w.set_vehicle_forces(id, bad, 10.0));
+        }
+        let t = w.vehicles[&id].spec.tuning;
+        assert_eq!((t.engine_force, t.brake_force), (0.0, 1_000_000.0));
     }
 
     #[test]

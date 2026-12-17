@@ -7,6 +7,7 @@ mod package;
 mod precision;
 mod preview;
 mod project;
+mod properties;
 mod studio;
 pub(super) fn install_preview(app: &mut App) {
     preview::install(app)
@@ -466,6 +467,7 @@ impl Editor {
 
 #[derive(bevy::ecs::system::SystemParam)]
 pub(super) struct Scene<'w, 's> {
+    inspector: properties::Inspector<'w, 's>,
     visibility: MessageWriter<'w, nvf_play::RefChanged>,
     sim: Option<ResMut<'w, SimState>>,
     script: Option<ResMut<'w, ScriptState>>,

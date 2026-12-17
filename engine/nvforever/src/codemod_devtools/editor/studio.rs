@@ -9,6 +9,7 @@ enum Page {
     #[default]
     Library,
     Project,
+    Properties,
 }
 #[derive(Clone)]
 enum Action {
@@ -263,7 +264,7 @@ impl Studio {
             );
         }
     }
-    pub fn ui(&mut self, ui: &mut egui::Ui, selected: Option<&Selection>, _owner: &str) -> bool {
+    pub fn ui(&mut self, ui: &mut egui::Ui, selected: Option<&Selection>, owner: &str) -> bool {
         if self.name.is_empty() && !ui.ctx().egui_wants_keyboard_input() {
             self.name = "Workshop".into();
             if self.current_name.is_empty() {
@@ -274,6 +275,7 @@ impl Studio {
             for (name, page) in [
                 ("Place", Page::Library),
                 ("Project", Page::Project),
+                ("Inspector", Page::Properties),
             ] {
                 ui.selectable_value(&mut self.page, page, name);
             }
@@ -334,6 +336,7 @@ impl Studio {
         }
         match self.page {
             Page::Library => return false,
+            Page::Properties => self.data.properties.ui(ui, selected, owner),
             Page::Project => {
                 ui.label(format!(
                     "{}  ·  {} objects across {} areas",
@@ -824,7 +827,7 @@ impl Studio {
         scene: &mut Scene,
         ed: &mut Editor,
         at: Pose,
-        _gizmos: &mut Gizmos,
+        gizmos: &mut Gizmos,
     ) -> Result<(), String> {
         if self.build.as_ref().is_some_and(|job| job.is_finished()) {
             ed.status = self
@@ -839,6 +842,19 @@ impl Studio {
         }
         if let Some(action) = self.action.take() {
             ed.status = self.command(action, scene, at, ed)?;
+        }
+        let owner = &ed.author.owner;
+        let feedback = match self.page {
+            Page::Properties => {
+                self.data
+                    .properties
+                    .tick(scene, at, ed.selected.as_ref(), owner, gizmos)?
+            }
+            _ => None,
+        };
+        if let Some(note) = feedback {
+            self.dirty = true;
+            ed.status = note
         }
         if let Some(mut pending) = self.pending.take() {
             let id = scene

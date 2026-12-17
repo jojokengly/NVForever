@@ -123,6 +123,7 @@ pub(super) struct Project {
     pub rooms: BTreeMap<String, Room>,
     pub areas: BTreeMap<String, Area>,
     pub prefabs: BTreeMap<String, Vec<Object>>,
+    pub properties: properties::Tool,
     pub next: u64,
 }
 pub(super) fn area(scene: &Scene) -> String {
@@ -377,6 +378,10 @@ impl Project {
                     return Err("Unrecognized project area".into());
                 }
             }
+        }
+        let properties = self.properties.source(owner)?;
+        if !properties.trim().is_empty() {
+            jobs.push(properties);
         }
         if jobs.len() > 256 {
             return Err("Split the project to fit the mod's 256-reference quota".into());

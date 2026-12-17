@@ -2127,3 +2127,5 @@ mod tests {
         assert_eq!(rt.vehicles[0].vehicle_key, "good");
     }
 }
+
+mod inspector;
