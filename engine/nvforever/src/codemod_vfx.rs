@@ -171,13 +171,6 @@ impl CodemodVfxState {
         self.meshes.get(&(owner.clone(), token)).map(|e| e.requested_visibility)
     }
 
-    pub fn mesh_root_by_token(&self, token: HandleToken) -> Option<Entity> {
-        self.meshes
-            .iter()
-            .find(|((_, tok), _)| *tok == token)
-            .map(|(_, entry)| entry.entity)
-    }
-
     #[cfg(test)]
     pub(crate) fn insert_test_mesh_root(
         &mut self,
