@@ -165,7 +165,7 @@ fn is_v031_or_newer() -> bool {
 }
 
 fn is_v04() -> bool {
-    api_version_tuple() >= (0, 4, 0)
+    nvforever_codemod::codemod::api_version() == "0.4"
 }
 
 impl ScriptHost {
