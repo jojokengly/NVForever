@@ -6751,7 +6751,7 @@ fn drive_body(
         f.use_lens = lens_aim;
     }
     let sights_can = !third_view && idles.held.is_none() && !idles.first.covers() && pipboy.is_none()
-        && ((mod_lens && scoped) || combat.as_deref().is_some_and(|c| c.sight_fov().is_some()))
+        && ((mod_lens && scoped) || combat.as_deref().is_some_and(|c| c.sight_fov_with(game).is_some()))
         && alignment != crate::iron_sights::Alignment::None;
     // With movement inertia the gun's way up to the eye takes the aim clips' cross-over time
     // (`Frame::aim_fade`).

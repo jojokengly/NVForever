@@ -1064,6 +1064,8 @@ interface dialogue-v04 {
     open-dialogue-scene: func(spec: dialogue-scene-spec) -> result<u64, error>;
     set-dialogue-stage: func(scene: u64, stage: dialogue-stage-spec) -> result<bool, error>;
     close-dialogue-scene: func(scene: u64) -> result<bool, error>;
+}
+
 // Gated by `physics.write` (api = "0.4"). Axis-aligned box queries against the
 // world's collision, the player's own body left out, with an engine's extent
 // trace rules: what lets a mod's own movement controller find the world as its
