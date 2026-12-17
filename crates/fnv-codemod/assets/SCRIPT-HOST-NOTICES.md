@@ -1,7 +1,7 @@
 # Bundled Script Host Notices
 
 NVForever ships one unified `wasm32-wasip2` script-host component serving API versions
-0.1, 0.2, 0.3 and 0.3.1:
+0.1, 0.2, 0.3, 0.3.1, 0.4 and 0.4.1:
 
 - `luau_host.wasm`: corresponding source: [the Luau Script Host guest](../luau-host/) (`mlua 0.12.3`, `luau0-src 0.24.1+luau748`, `wit-bindgen 0.64.0`)
 
@@ -29,8 +29,8 @@ and archive commands in the verified build logs, against the SDK sysroot.
 
 The bundled playground Luau host combines API 0.4 with the presentation extensions.
 Built for `wasm32-wasip2` on Windows with Rust 1.100.1 and WASI SDK 34.0,
-it contains 2,811,409 bytes (SHA-256
-`c5f90410d4d8dea5f78cd8090ed604b423ea5ced1913e80b21ad3ce7e2b70350`).
+it contains 2,854,470 bytes (SHA-256
+`96cef42a6231b78a203ef20115d6826fad8b67e3b2280789b9b917da26eee9e3`).
 The historical linked-content audit below was not repeated for this build.
 
 The earlier API 0.3.1 `luau_host.wasm` with camera vision was built

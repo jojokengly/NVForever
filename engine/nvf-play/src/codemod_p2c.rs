@@ -1892,6 +1892,7 @@ pub fn compute_pcm_envelope(samples: &[f32], sample_rate: u32, channels: u16) ->
 /// injections, companion registrations, and `say-line` voice playback into live engine state.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn sync_phase2c_world(
+    mut changed: Option<ResMut<Messages<crate::RefChanged>>>,
     mut layout_physics: Option<ResMut<crate::phys::PhysState>>,
     layout_data: Option<Res<nvf_assets::GameData>>,
     play: Option<Res<crate::PlayWorld>>,
