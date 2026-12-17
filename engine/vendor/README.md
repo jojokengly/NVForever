@@ -1620,6 +1620,16 @@ wetness and rainfall as two packed UNORM16 values. Keep the matching
 original WebGL2 padding. Ordinary views and non-Faithful RTGI looks set
 `NVF_SURFACE_WEATHER` on the material fragment pipeline.
 
+[design] The shared CPU buffer also reserves 4,288 bytes after the 16-byte
+prefix for an optional weather grid. Keep two vec4s for parameters and
+origin, 256 packed uvec4 cells, eight vec4 impulses and two vec4 radius
+groups in that order. The uniform is 4,304 bytes in total even on dry
+frames. Dry frames update only the 16-byte prefix after allocation and
+after a one-time reset on deactivation. Only shaders with the weather
+definition read the additional data.
+The resource defaults to zero and a zero enable flag selects the original
+packed wetness path. The grid takes 16 rows of 16 cells in world XZ.
+
 [documented: `Cargo.toml`, `src/settings.rs`, `src/view/window/mod.rs`]
 macOS and iPadOS default to Metal; `WGPU_BACKEND` still overrides it. Only Apple targets enable
 wgpu's `vulkan-portability` so the shared `raw_vulkan_init` code compiles there. On Apple, the

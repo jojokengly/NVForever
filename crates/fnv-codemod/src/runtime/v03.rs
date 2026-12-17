@@ -315,6 +315,25 @@ pub(super) fn to_wit_event_v03(event: &EventV03) -> events_v03::EventV03 {
 }
 
 impl Data {
+    // [design] A colon cannot occur in a valid mod ID. This is a local host
+    // request, with no nested guest execution or fuel transfer.
+    fn surface_call(&self, op: &str, payload: &[u8]) -> Result<Vec<u8>, types::Error> {
+        self.v03_stage("surface-weather", "weather.write", !matches!(op, "available" | "sample"))?;
+        self.permit("interop.call")?;
+        if payload.len() > 2048 || op.len() > 16 {
+            return Err(invalid_arg("surface weather request too large"));
+        }
+        let mut scope = self.scope.state();
+        if !scope.interop_mut().check_call_rate(&self.id, payload.len() + op.len()) {
+            return Err(failed("surface weather rate limit exceeded"));
+        }
+        scope.surface_request(&self.scope.owner, op, payload).map_err(|message| match message {
+            "no active guest transaction" => gameplay::error(ErrorCode::WrongStage, message),
+            "invalid surface weather request" => invalid_arg(message),
+            _ => failed(message),
+        })
+    }
+
     fn v03_stage(
         &self,
         interface: &str,
@@ -1589,6 +1608,9 @@ impl mod_interop::Host for Data {
         fn_name: String,
         payload: Vec<u8>,
     ) -> Result<Vec<u8>, types::Error> {
+        if target_mod_id == ":surface-weather" {
+            return self.surface_call(&fn_name, &payload);
+        }
         // Fuel-carved override is installed via `linker_v03` `func_wrap_async`;
         // this fallback keeps the trait impl complete and safe.
         self.v03_stage("mod-interop", "interop.call", true)?;
@@ -1666,6 +1688,9 @@ pub(super) async fn call_mod_with_fuel(
     fn_name: String,
     payload: Vec<u8>,
 ) -> Result<Vec<u8>, types::Error> {
+    if target_mod_id == ":surface-weather" {
+        return store.data().surface_call(&fn_name, &payload);
+    }
     store
         .data()
         .v03_stage("mod-interop", "interop.call", true)?;

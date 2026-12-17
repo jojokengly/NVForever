@@ -2,6 +2,9 @@
 
 use bevy::prelude::*;
 pub use fnv_codemod as host_api;
+pub use fnv_codemod::surface_weather::{SurfaceWeatherLayer, SurfaceWeatherSample, WaterImpulse};
+mod surface_weather;
+pub use surface_weather::SurfaceWeatherBridge;
 use fnv_codemod::{Discovery, DiscoveryOptions, GameTime, Host, PinnedPackage, Plan, Settings};
 use fnv_game::{functions::codemod::ParamKind, game::RunCtx, Game};
 use fnv_install::EngineHome;
@@ -205,6 +208,7 @@ pub struct Launch {
     phase3h: Option<crate::codemod_p3h::Phase3hBridge>,
     audio_live: Option<crate::codemod_audio_live::AudioLiveBridge>,
     phase4a: Option<crate::codemod_p4a::Phase4aBridge>,
+    surface_weather: Option<SurfaceWeatherBridge>,
     phase4b: Option<crate::codemod_p4b::Phase4bBridge>,
     phase4c_procedural: Option<crate::codemod_p4c_procedural::Phase4cProceduralBridge>,
     phase4c_bridge: Option<crate::codemod_p4c_bridge::Phase4cBridge>,
@@ -320,6 +324,7 @@ impl Launch {
             phase3h: None,
             audio_live: None,
             phase4a: None,
+            surface_weather: None,
             phase4b: None,
             phase4c_procedural: None,
             phase4c_bridge: None,
@@ -488,6 +493,10 @@ impl Launch {
 
     pub fn phase4a_bridge(&self) -> Option<&crate::codemod_p4a::Phase4aBridge> {
         self.phase4a.as_ref()
+    }
+
+    pub fn set_surface_weather_bridge(&mut self, bridge: SurfaceWeatherBridge) {
+        self.surface_weather = Some(bridge);
     }
 
     pub fn set_phase4b_bridge(&mut self, bridge: crate::codemod_p4b::Phase4bBridge) {
@@ -1074,6 +1083,10 @@ impl Session {
                         if let Some(bridge) = &launch.phase4a {
                             host.set_motion_workers(bridge.motion_workers());
                             host.set_phase4a_host(Arc::new(bridge.clone()))
+                                .expect("fresh code-mod host has no guests");
+                        }
+                        if let Some(bridge) = &launch.surface_weather {
+                            host.set_surface_weather(bridge.0.clone())
                                 .expect("fresh code-mod host has no guests");
                         }
                         if let Some(bridge) = &launch.phase4b {
