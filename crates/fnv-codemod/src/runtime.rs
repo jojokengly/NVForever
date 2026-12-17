@@ -916,6 +916,32 @@ impl Host {
         Ok(())
     }
 
+    /// Attach the engine's 0.4 Cut 4B Pillar 4 (`procedural-gfx`) bridge.
+    pub fn set_phase4c_procedural_host(
+        &mut self,
+        adapter: Arc<dyn crate::phase4c_procedural::Phase4cProceduralHost>,
+    ) -> Result<()> {
+        ensure!(
+            self.mods.is_empty(),
+            "phase 4C procedural host must be configured before loading mods"
+        );
+        ownership::lock(&self.scope).set_phase4c_procedural(adapter);
+        Ok(())
+    }
+
+    /// Attach the engine's 0.4 Cut 4B Pillar 5 (`external-bridge`) bridge.
+    pub fn set_phase4c_bridge_host(
+        &mut self,
+        adapter: Arc<dyn crate::phase4c_bridge::Phase4cBridgeHost>,
+    ) -> Result<()> {
+        ensure!(
+            self.mods.is_empty(),
+            "phase 4C external-bridge host must be configured before loading mods"
+        );
+        ownership::lock(&self.scope).set_phase4c_bridge(adapter);
+        Ok(())
+    }
+
     pub fn set_phase3h_host(
         &mut self,
         adapter: Arc<dyn crate::phase3h::Phase3hHost>,
@@ -1099,11 +1125,15 @@ impl Host {
                     .map(|f| f.as_deref())
                     .chain((functions.is_empty() && !type_only).then_some(None))
                 {
-                    if let Some(permission) = capabilities::import_permission(interface, function) {
-                        capabilities::validate_permission(api, permission)?;
+                    let perms = capabilities::import_any_permissions(interface, function);
+                    if !perms.is_empty() {
+                        for &permission in perms {
+                            capabilities::validate_permission(api, permission)?;
+                        }
                         ensure!(
-                            manifest.permissions.contains(permission),
-                            "interface {interface} requires permission {permission}"
+                            perms.iter().any(|p| manifest.permissions.contains(*p)),
+                            "interface {interface} requires permission {}",
+                            perms.join(" or ")
                         );
                     }
                 }

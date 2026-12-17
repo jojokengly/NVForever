@@ -15,6 +15,8 @@ use crate::phase4a::{
     SkeletonInfo, SpeedClass, Stance,
 };
 use crate::phase4b::{self, Phase4bCommand};
+use crate::phase4c_bridge::{self, Phase4cBridgeHost};
+use crate::phase4c_procedural::{self, Phase4cProceduralCommand, Phase4cProceduralHost};
 
 mod wit_v04 {
     wasmtime::component::bindgen!({
@@ -83,9 +85,9 @@ mod wit_v04 {
     });
 }
 pub(super) use wit_v04::nvforever::api0_4_0::{
-    anim_assets, anim_events, camera_cinematic, combat_vats, events_v04, motion_debug,
-    motion_kernels, motion_types, movement_control, physical_rig, pose_control, radio_audio,
-    world_destruct,
+    anim_assets, anim_events, camera_cinematic, combat_vats, events_v04, external_bridge,
+    motion_debug, motion_kernels, motion_types, movement_control, physical_rig, pose_control,
+    procedural_gfx, radio_audio, world_destruct,
 };
 pub(super) use wit_v04::{CodeModHostV04, CodeModHostV04Pre};
 
@@ -1010,6 +1012,9 @@ fn from_wit_event_kind_v04(kind: events_v04::EventV04Kind) -> phase4b::EventV04K
         events_v04::EventV04Kind::CutsceneFinished => phase4b::EventV04Kind::CutsceneFinished,
         events_v04::EventV04Kind::PropStageChanged => phase4b::EventV04Kind::PropStageChanged,
         events_v04::EventV04Kind::PropFractured => phase4b::EventV04Kind::PropFractured,
+        events_v04::EventV04Kind::NetHttpResponse => phase4b::EventV04Kind::NetHttpResponse,
+        events_v04::EventV04Kind::NetWsMessage => phase4b::EventV04Kind::NetWsMessage,
+        events_v04::EventV04Kind::NetWsClosed => phase4b::EventV04Kind::NetWsClosed,
     }
 }
 
@@ -1102,6 +1107,39 @@ pub(super) fn to_wit_event_v04(event: &phase4b::EventV04) -> events_v04::EventV0
             remaining_hp: *remaining_hp,
             breached: *breached,
             impact_point: to_wit_vec3(*impact_point),
+        }),
+        phase4b::EventV04::NetHttpResponse {
+            ticket,
+            status,
+            headers,
+            body,
+            error,
+            ..
+        } => events_v04::EventV04::NetHttpResponse(events_v04::NetHttpResponseEvent {
+            ticket: *ticket,
+            status: *status,
+            headers: headers.clone(),
+            body: body.clone(),
+            error: error.clone(),
+        }),
+        phase4b::EventV04::NetWsMessage {
+            handle, payload, ..
+        } => events_v04::EventV04::NetWsMessage(events_v04::NetWsMessageEvent {
+            handle: handle.get(),
+            payload: match payload {
+                phase4b::NetWsPayload::Text(t) => events_v04::NetWsPayload::Text(t.clone()),
+                phase4b::NetWsPayload::Binary(b) => events_v04::NetWsPayload::Binary(b.clone()),
+            },
+        }),
+        phase4b::EventV04::NetWsClosed {
+            handle,
+            code,
+            reason,
+            ..
+        } => events_v04::EventV04::NetWsClosed(events_v04::NetWsClosedEvent {
+            handle: handle.get(),
+            code: *code,
+            reason: reason.clone(),
         }),
     }
 }
@@ -1597,6 +1635,373 @@ impl events_v04::Host for Data {
             return;
         }
         self.extensions.events_v04_mask &= !from_wit_event_kind_v04(kind).bit();
+    }
+}
+
+impl Data {
+    fn phase4c_procedural_host(&self) -> Result<std::sync::Arc<dyn Phase4cProceduralHost>, String> {
+        self.scope
+            .state()
+            .phase4c_procedural()
+            .ok_or_else(|| "procedural-gfx host is not attached".to_owned())
+    }
+
+    fn phase4c_bridge_host(&self) -> Result<std::sync::Arc<dyn Phase4cBridgeHost>, String> {
+        self.scope
+            .state()
+            .phase4c_bridge()
+            .ok_or_else(|| "external-bridge host is not attached".to_owned())
+    }
+}
+
+fn from_wit_rgba8(c: procedural_gfx::Rgba8) -> phase4c_procedural::Rgba8 {
+    phase4c_procedural::Rgba8 {
+        r: c.r,
+        g: c.g,
+        b: c.b,
+        a: c.a,
+    }
+}
+
+fn from_wit_canvas_op(op: procedural_gfx::CanvasOp) -> phase4c_procedural::CanvasOp {
+    match op {
+        procedural_gfx::CanvasOp::Clear(c) => phase4c_procedural::CanvasOp::Clear(from_wit_rgba8(c)),
+        procedural_gfx::CanvasOp::FillRect(r) => {
+            phase4c_procedural::CanvasOp::FillRect(phase4c_procedural::RectOp {
+                x: r.x,
+                y: r.y,
+                width: r.width,
+                height: r.height,
+                color: from_wit_rgba8(r.color),
+                stroke_width: r.stroke_width,
+            })
+        }
+        procedural_gfx::CanvasOp::StrokeRect(r) => {
+            phase4c_procedural::CanvasOp::StrokeRect(phase4c_procedural::RectOp {
+                x: r.x,
+                y: r.y,
+                width: r.width,
+                height: r.height,
+                color: from_wit_rgba8(r.color),
+                stroke_width: r.stroke_width,
+            })
+        }
+        procedural_gfx::CanvasOp::Line(l) => {
+            phase4c_procedural::CanvasOp::Line(phase4c_procedural::LineOp {
+                x0: l.x0,
+                y0: l.y0,
+                x1: l.x1,
+                y1: l.y1,
+                color: from_wit_rgba8(l.color),
+                thickness: l.thickness,
+            })
+        }
+        procedural_gfx::CanvasOp::FillCircle(c) => {
+            phase4c_procedural::CanvasOp::FillCircle(phase4c_procedural::CircleOp {
+                cx: c.cx,
+                cy: c.cy,
+                radius: c.radius,
+                color: from_wit_rgba8(c.color),
+                stroke_width: c.stroke_width,
+            })
+        }
+        procedural_gfx::CanvasOp::StrokeCircle(c) => {
+            phase4c_procedural::CanvasOp::StrokeCircle(phase4c_procedural::CircleOp {
+                cx: c.cx,
+                cy: c.cy,
+                radius: c.radius,
+                color: from_wit_rgba8(c.color),
+                stroke_width: c.stroke_width,
+            })
+        }
+        procedural_gfx::CanvasOp::Blit(b) => {
+            phase4c_procedural::CanvasOp::Blit(phase4c_procedural::BlitOp {
+                dst_x: b.dst_x,
+                dst_y: b.dst_y,
+                src_width: b.src_width,
+                src_height: b.src_height,
+                pixels: b.pixels,
+            })
+        }
+        procedural_gfx::CanvasOp::BitmapText(t) => {
+            phase4c_procedural::CanvasOp::BitmapText(phase4c_procedural::TextOp {
+                x: t.x,
+                y: t.y,
+                text: t.text,
+                color: from_wit_rgba8(t.color),
+                scale: t.scale,
+            })
+        }
+    }
+}
+
+fn from_wit_proc_mesh(spec: procedural_gfx::ProceduralMeshSpec) -> phase4c_procedural::ProceduralMeshSpec {
+    phase4c_procedural::ProceduralMeshSpec {
+        positions: spec.positions.into_iter().map(wit_vec3).collect(),
+        normals: spec.normals.into_iter().map(wit_vec3).collect(),
+        uvs: spec.uvs.into_iter().map(|v| [v.x, v.y]).collect(),
+        indices: spec.indices,
+        world_pos: spec.world_pos.map(wit_vec3),
+        double_sided: spec.double_sided,
+    }
+}
+
+impl procedural_gfx::Host for Data {
+    fn create_dynamic_texture(&mut self, width: u32, height: u32) -> Result<u64, String> {
+        self.v04_api("procedural-gfx").map_err(|e| e.message)?;
+        self.permit_mutation("vfx.procedural").map_err(|e| e.message)?;
+        phase4c_procedural::validate_texture_dims(width, height)?;
+        let token = self
+            .alloc_phase4b_handle(
+                HandleKind::DynamicTexture,
+                phase4c_procedural::MAX_DYNAMIC_TEXTURES_PER_MOD,
+            )
+            .map_err(|e| e.message)?;
+        let host = self.phase4c_procedural_host()?;
+        if let Err(err) = host.execute(Phase4cProceduralCommand::CreateDynamicTexture {
+            owner: self.scope.owner.clone(),
+            token,
+            width,
+            height,
+        }) {
+            let _ = self.release_phase4b_handle(token.get(), HandleKind::DynamicTexture);
+            return Err(err);
+        }
+        Ok(token.get())
+    }
+
+    fn draw_canvas_ops(
+        &mut self,
+        tex: u64,
+        ops: Vec<procedural_gfx::CanvasOp>,
+    ) -> Result<(), String> {
+        self.v04_api("procedural-gfx").map_err(|e| e.message)?;
+        self.permit_mutation("vfx.procedural").map_err(|e| e.message)?;
+        let token = self
+            .check_phase4b_handle(tex, HandleKind::DynamicTexture)
+            .map_err(|e| e.message)?;
+        let ops: Vec<_> = ops.into_iter().map(from_wit_canvas_op).collect();
+        phase4c_procedural::validate_canvas_ops(&ops)?;
+        let host = self.phase4c_procedural_host()?;
+        host.execute(Phase4cProceduralCommand::DrawCanvasOps {
+            owner: self.scope.owner.clone(),
+            token,
+            ops,
+        })
+    }
+
+    fn bind_dynamic_texture(
+        &mut self,
+        target: procedural_gfx::TextureBindTarget,
+        tex: u64,
+    ) -> Result<(), String> {
+        self.v04_api("procedural-gfx").map_err(|e| e.message)?;
+        self.permit_mutation("vfx.procedural").map_err(|e| e.message)?;
+        let tex_tok = self
+            .check_phase4b_handle(tex, HandleKind::DynamicTexture)
+            .map_err(|e| e.message)?;
+        let target = match target {
+            procedural_gfx::TextureBindTarget::PropHandle(h) => {
+                let tok = self
+                    .check_phase4b_handle(h, HandleKind::MeshInstance)
+                    .map_err(|e| e.message)?;
+                phase4c_procedural::TextureBindTarget::PropHandle(tok)
+            }
+            procedural_gfx::TextureBindTarget::ProceduralMesh(h) => {
+                let tok = self
+                    .check_phase4b_handle(h, HandleKind::ProceduralMesh)
+                    .map_err(|e| e.message)?;
+                phase4c_procedural::TextureBindTarget::ProceduralMesh(tok)
+            }
+            procedural_gfx::TextureBindTarget::HudElement(h) => {
+                let tok = self
+                    .check_phase4b_handle(h, HandleKind::HudElement)
+                    .map_err(|e| e.message)?;
+                phase4c_procedural::TextureBindTarget::HudElement(tok)
+            }
+        };
+        let host = self.phase4c_procedural_host()?;
+        host.execute(Phase4cProceduralCommand::BindDynamicTexture {
+            owner: self.scope.owner.clone(),
+            target,
+            tex: tex_tok,
+        })
+    }
+
+    fn create_procedural_mesh(
+        &mut self,
+        spec: procedural_gfx::ProceduralMeshSpec,
+    ) -> Result<u64, String> {
+        self.v04_api("procedural-gfx").map_err(|e| e.message)?;
+        self.permit_mutation("vfx.procedural").map_err(|e| e.message)?;
+        let spec = from_wit_proc_mesh(spec);
+        phase4c_procedural::validate_procedural_mesh(&spec)?;
+        let token = self
+            .alloc_phase4b_handle(
+                HandleKind::ProceduralMesh,
+                phase4c_procedural::MAX_PROCEDURAL_MESHES_PER_MOD,
+            )
+            .map_err(|e| e.message)?;
+        let host = self.phase4c_procedural_host()?;
+        if let Err(err) = host.execute(Phase4cProceduralCommand::CreateProceduralMesh {
+            owner: self.scope.owner.clone(),
+            token,
+            spec,
+        }) {
+            let _ = self.release_phase4b_handle(token.get(), HandleKind::ProceduralMesh);
+            return Err(err);
+        }
+        Ok(token.get())
+    }
+
+    fn update_procedural_mesh(
+        &mut self,
+        mesh: u64,
+        spec: procedural_gfx::ProceduralMeshSpec,
+    ) -> Result<(), String> {
+        self.v04_api("procedural-gfx").map_err(|e| e.message)?;
+        self.permit_mutation("vfx.procedural").map_err(|e| e.message)?;
+        let token = self
+            .check_phase4b_handle(mesh, HandleKind::ProceduralMesh)
+            .map_err(|e| e.message)?;
+        let spec = from_wit_proc_mesh(spec);
+        phase4c_procedural::validate_procedural_mesh(&spec)?;
+        let host = self.phase4c_procedural_host()?;
+        host.execute(Phase4cProceduralCommand::UpdateProceduralMesh {
+            owner: self.scope.owner.clone(),
+            token,
+            spec,
+        })
+    }
+
+    fn destroy_dynamic_texture(&mut self, tex: u64) -> Result<(), String> {
+        self.v04_api("procedural-gfx").map_err(|e| e.message)?;
+        self.permit_mutation("vfx.procedural").map_err(|e| e.message)?;
+        let Some(token) = self
+            .release_phase4b_handle(tex, HandleKind::DynamicTexture)
+            .map_err(|e| e.message)?
+        else {
+            return Err(format!("dynamic texture handle {tex} not found"));
+        };
+        let host = self.phase4c_procedural_host()?;
+        host.execute(Phase4cProceduralCommand::DestroyDynamicTexture {
+            owner: self.scope.owner.clone(),
+            token,
+        })
+    }
+
+    fn destroy_procedural_mesh(&mut self, mesh: u64) -> Result<(), String> {
+        self.v04_api("procedural-gfx").map_err(|e| e.message)?;
+        self.permit_mutation("vfx.procedural").map_err(|e| e.message)?;
+        let Some(token) = self
+            .release_phase4b_handle(mesh, HandleKind::ProceduralMesh)
+            .map_err(|e| e.message)?
+        else {
+            return Err(format!("procedural mesh handle {mesh} not found"));
+        };
+        let host = self.phase4c_procedural_host()?;
+        host.execute(Phase4cProceduralCommand::DestroyProceduralMesh {
+            owner: self.scope.owner.clone(),
+            token,
+        })
+    }
+}
+
+impl external_bridge::Host for Data {
+    fn http_request(&mut self, req: external_bridge::HttpRequestSpec) -> Result<u64, String> {
+        self.v04_api("external-bridge").map_err(|e| e.message)?;
+        let has_localhost = self.permissions.contains("net.localhost");
+        let has_http = self.permissions.contains("net.http");
+        if !has_localhost && !has_http {
+            return Err("external-bridge requires net.localhost or net.http permission".into());
+        }
+        if self.in_hook || self.in_shutdown || self.motion || self.visual_state.is_some() {
+            return Err("external-bridge is only available on the gameplay tier outside hooks/shutdown".into());
+        }
+        let spec = phase4c_bridge::HttpRequestSpec {
+            method: match req.method {
+                external_bridge::HttpMethod::Get => phase4c_bridge::HttpMethod::Get,
+                external_bridge::HttpMethod::Post => phase4c_bridge::HttpMethod::Post,
+                external_bridge::HttpMethod::Put => phase4c_bridge::HttpMethod::Put,
+                external_bridge::HttpMethod::Patch => phase4c_bridge::HttpMethod::Patch,
+                external_bridge::HttpMethod::Delete => phase4c_bridge::HttpMethod::Delete,
+                external_bridge::HttpMethod::Head => phase4c_bridge::HttpMethod::Head,
+            },
+            url: req.url,
+            headers: req
+                .headers
+                .into_iter()
+                .map(|h| phase4c_bridge::HttpHeader {
+                    name: h.name,
+                    value: h.value,
+                })
+                .collect(),
+            body: req.body,
+            timeout_ms: req.timeout_ms,
+        };
+        let host = self.phase4c_bridge_host()?;
+        host.http_request(&self.scope.owner, has_localhost, has_http, spec)
+    }
+
+    fn ws_connect(&mut self, url: String) -> Result<u64, String> {
+        self.v04_api("external-bridge").map_err(|e| e.message)?;
+        let has_localhost = self.permissions.contains("net.localhost");
+        let has_http = self.permissions.contains("net.http");
+        if !has_localhost && !has_http {
+            return Err("external-bridge requires net.localhost or net.http permission".into());
+        }
+        if self.in_hook || self.in_shutdown || self.motion || self.visual_state.is_some() {
+            return Err("external-bridge is only available on the gameplay tier outside hooks/shutdown".into());
+        }
+        let token = self
+            .alloc_phase4b_handle(HandleKind::WebSocket, phase4c_bridge::MAX_OPEN_WS_PER_MOD)
+            .map_err(|e| e.message)?;
+        let host = self.phase4c_bridge_host()?;
+        if let Err(err) =
+            host.ws_connect(&self.scope.owner, token, has_localhost, has_http, url)
+        {
+            let _ = self.release_phase4b_handle(token.get(), HandleKind::WebSocket);
+            return Err(err);
+        }
+        Ok(token.get())
+    }
+
+    fn ws_send(&mut self, ws: u64, msg: external_bridge::WsMessage) -> Result<(), String> {
+        self.v04_api("external-bridge").map_err(|e| e.message)?;
+        if !self.permissions.contains("net.localhost") && !self.permissions.contains("net.http") {
+            return Err("external-bridge requires net.localhost or net.http permission".into());
+        }
+        let token = self
+            .check_phase4b_handle(ws, HandleKind::WebSocket)
+            .map_err(|e| e.message)?;
+        let msg = match msg {
+            external_bridge::WsMessage::Text(t) => phase4c_bridge::WsMessage::Text(t),
+            external_bridge::WsMessage::Binary(b) => phase4c_bridge::WsMessage::Binary(b),
+        };
+        let host = self.phase4c_bridge_host()?;
+        host.ws_send(&self.scope.owner, token, msg)
+    }
+
+    fn ws_close(&mut self, ws: u64) -> Result<(), String> {
+        self.v04_api("external-bridge").map_err(|e| e.message)?;
+        if !self.permissions.contains("net.localhost") && !self.permissions.contains("net.http") {
+            return Err("external-bridge requires net.localhost or net.http permission".into());
+        }
+        let Some(token) = self
+            .release_phase4b_handle(ws, HandleKind::WebSocket)
+            .map_err(|e| e.message)?
+        else {
+            return Err(format!("WebSocket handle {ws} not found"));
+        };
+        let host = self.phase4c_bridge_host()?;
+        host.ws_close(&self.scope.owner, token)
+    }
+
+    fn telemetry_broadcast(&mut self, channel: String, payload: Vec<u8>) -> Result<(), String> {
+        self.v04_api("external-bridge").map_err(|e| e.message)?;
+        self.permit_mutation("net.localhost").map_err(|e| e.message)?;
+        let host = self.phase4c_bridge_host()?;
+        host.telemetry_broadcast(&self.scope.owner, channel, payload)
     }
 }
 

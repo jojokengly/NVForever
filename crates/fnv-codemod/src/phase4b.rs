@@ -176,6 +176,9 @@ pub enum EventV04Kind {
     CutsceneFinished,
     PropStageChanged,
     PropFractured,
+    NetHttpResponse,
+    NetWsMessage,
+    NetWsClosed,
 }
 
 impl EventV04Kind {
@@ -188,8 +191,17 @@ impl EventV04Kind {
             Self::CutsceneFinished => 1 << 4,
             Self::PropStageChanged => 1 << 5,
             Self::PropFractured => 1 << 6,
+            Self::NetHttpResponse => 1 << 7,
+            Self::NetWsMessage => 1 << 8,
+            Self::NetWsClosed => 1 << 9,
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NetWsPayload {
+    Text(String),
+    Binary(Vec<u8>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -245,6 +257,25 @@ pub enum EventV04 {
         breached: bool,
         impact_point: [f32; 3],
     },
+    NetHttpResponse {
+        owner_mod_id: String,
+        ticket: u64,
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+        error: Option<String>,
+    },
+    NetWsMessage {
+        owner_mod_id: String,
+        handle: HandleToken,
+        payload: NetWsPayload,
+    },
+    NetWsClosed {
+        owner_mod_id: String,
+        handle: HandleToken,
+        code: u16,
+        reason: String,
+    },
 }
 
 impl EventV04 {
@@ -257,6 +288,9 @@ impl EventV04 {
             Self::CutsceneFinished { .. } => EventV04Kind::CutsceneFinished,
             Self::PropStageChanged { .. } => EventV04Kind::PropStageChanged,
             Self::PropFractured { .. } => EventV04Kind::PropFractured,
+            Self::NetHttpResponse { .. } => EventV04Kind::NetHttpResponse,
+            Self::NetWsMessage { .. } => EventV04Kind::NetWsMessage,
+            Self::NetWsClosed { .. } => EventV04Kind::NetWsClosed,
         }
     }
 
@@ -268,7 +302,10 @@ impl EventV04 {
             | Self::VatsPartDestroyed { owner_mod_id, .. }
             | Self::CutsceneFinished { owner_mod_id, .. }
             | Self::PropStageChanged { owner_mod_id, .. }
-            | Self::PropFractured { owner_mod_id, .. } => owner_mod_id,
+            | Self::PropFractured { owner_mod_id, .. }
+            | Self::NetHttpResponse { owner_mod_id, .. }
+            | Self::NetWsMessage { owner_mod_id, .. }
+            | Self::NetWsClosed { owner_mod_id, .. } => owner_mod_id,
         }
     }
 }

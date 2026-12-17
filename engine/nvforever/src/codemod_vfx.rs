@@ -135,6 +135,22 @@ impl CodemodVfxState {
             .map(|(_, entry)| entry.entity)
     }
 
+    pub fn mesh_root_by_owner_token(
+        &self,
+        mod_id: &str,
+        owner_gen: u64,
+        token: HandleToken,
+    ) -> Option<Entity> {
+        self.meshes
+            .iter()
+            .find(|((owner, tok), _)| {
+                owner.mod_id.as_ref() == mod_id
+                    && owner.generation.0 == owner_gen
+                    && *tok == token
+            })
+            .map(|(_, entry)| entry.entity)
+    }
+
     #[cfg(test)]
     pub(crate) fn insert_test_mesh_root(
         &mut self,

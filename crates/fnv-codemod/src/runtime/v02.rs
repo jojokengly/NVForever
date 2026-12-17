@@ -136,7 +136,10 @@ impl From<owned_handles::HandleKind> for modifier_types::HandleKind {
             | H::MusicStems
             | H::VatsPart
             | H::Cutscene
-            | H::Destructible => {
+            | H::Destructible
+            | H::DynamicTexture
+            | H::ProceduralMesh
+            | H::WebSocket => {
                 unreachable!("API 0.3/0.4 handle is not part of API 0.2 modifier-types")
             }
         }

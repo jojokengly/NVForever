@@ -186,7 +186,98 @@ Tags follow the charter: **[documented]** and **[observed]** cite their source;
 - **WIT surface (`world-destruct`):** `register-destructible`,
   `unregister-destructible`, `fracture-prop`, `get-destructible-hp`.
 
-## 6. `0.4` Gameplay Events (`events-v04`) [design]
+## 6. Pillar 4 (`vfx.procedural`): Dynamic Textures & Procedural Meshes [design]
+
+### Capability, Handles & Limits
+- **Permission token:** `vfx.procedural` (`api = "0.4"`).
+  - Approval label: `"Creates procedural textures and runtime triangle meshes"`.
+  - Unlocks `nvforever:api/procedural-gfx@0.4.0`.
+- **Owned handle kinds (`OwnedHandleRegistry`, `CleanupDomain::Render`):**
+  - `HandleKind::DynamicTexture` (`MAX_DYNAMIC_TEXTURES_PER_MOD = 32`)
+  - `HandleKind::ProceduralMesh` (`MAX_PROCEDURAL_MESHES_PER_MOD = 64`)
+- **Canvas & geometry bounds (`crates/fnv-codemod/src/phase4c_procedural.rs`):**
+  - Dynamic RGBA8 texture dimensions: `1..=MAX_DYNAMIC_TEXTURE_DIM` (`2048` px),
+    counted against `CodeModAssetBudget` (`codemod-asset-budget` /
+    `codemod-gltf-max-texture-mb`).
+  - 2D canvas drawing: `<= MAX_CANVAS_OPS_PER_CALL` (`512`) ops per call,
+    `<= MAX_CANVAS_OPS_PER_FRAME_PER_MOD` (`2048`) ops/frame/mod,
+    `<= MAX_CANVAS_UPLOAD_BYTES_PER_FRAME_PER_MOD` (`16 MiB`) uploaded/frame/mod,
+    `<= MAX_BLIT_PIXELS_BYTES` (`4 MiB`) per raw RGBA8 blit, bitmap text
+    `<= MAX_BITMAP_TEXT_LEN` (`256`) chars at scale `1..=8`, stroke thickness
+    `<= 64` px.
+  - Procedural triangle meshes: `<= MAX_PROCEDURAL_VERTICES` (`65_536`)
+    vertices, `<= MAX_PROCEDURAL_INDICES` (`196_608`) indices, with finite
+    bounds-checked attributes.
+  - Target bindings (HUD images, `.glb` mesh materials) snapshot and restore
+    original materials/images cleanly on unbind, destroy, or `OwnerRetired`.
+
+## 7. Pillar 5 (`net.localhost`, `net.http`): Opt-In External Bridge [design]
+
+*Maintainer decision (2026-12-15, #8110): `net.http` is allowed behind its
+capability token plus per-mod `allow_hosts` approval in `codemods.ini` that
+lapses whenever `allow_hosts` changes.*
+
+### Threat Model, Consent Flow & Preflight (§6)
+- **Off by default — two-layer opt-in:** Declaring `net.localhost` or `net.http`
+  and enabling a mod in Settings -> Code Mods does **not** grant network access.
+  Every mod must list exact `host:port` endpoints under `[network].allow_hosts`
+  in `codemod.toml` (wildcards, credentials, whitespace, and control characters
+  are rejected). In **Settings -> Code Mods**, enabled network mods display a
+  separate **`Network access`** row (`Off by default. Allowed hosts: ...`).
+  Turning it on opens a confirmation modal listing the exact `Network hosts`
+  string.
+- **Tamper-evident approval signature (`codemods.ini`):** Confirmed approvals
+  are saved under `[CodeModNetworkApproved]` in `codemods.ini` keyed by a
+  canonical signature of the mod's `[network].allow_hosts` list. If a mod
+  update adds, removes, or alters any entry in `allow_hosts`, the signature no
+  longer matches and network access automatically reverts to **Off** until the
+  player explicitly approves the updated host list.
+- **Cleartext-only transport notice:** The built-in worker supports plain
+  `http://` and `ws://` only (`https://` and `wss://` are rejected). Anything a
+  mod transmits over `net.http` to a public host travels unencrypted over the
+  network; mods must never send secrets or credentials over it.
+- **Strict preflight & per-target token separation:**
+  - `telemetry-broadcast` (loopback UDP) requires `net.localhost` at load time
+    and at runtime.
+  - HTTP and WebSocket functions (`http-request`, `ws-connect`, `ws-send`,
+    `ws-close`) require **at least one** of `net.localhost` or `net.http` at
+    load-time preflight (§6: importing `external-bridge` with neither fails the
+    load).
+  - At runtime, `net.localhost` permits loopback targets only (rejects LAN and
+    public hosts), and `net.http` permits public hosts only (rejects loopback
+    and all non-public ranges). A mod that needs both must declare both tokens.
+
+### Limits, Timeouts, Redirects & SSRF / DNS-Rebinding Guards
+- **Worker & payload limits (`crates/fnv-codemod/src/phase4c_bridge.rs`):**
+  - HTTP/1.1: URL `<= 2048` B, `<= 32` headers (names `<= 128` B ASCII token,
+    values `<= 4096` B with CR/LF/NUL rejected), request body `<= 1 MiB`,
+    response body `<= 4 MiB`, timeout clamped `250..=30_000` ms (default
+    `5_000` ms), `MAX_INFLIGHT_HTTP_PER_MOD = 8`. **Automatic 3xx redirects are
+    never followed** (the 3xx response is returned directly to the mod).
+  - WebSockets (`HandleKind::WebSocket`, `CleanupDomain::Gameplay`):
+    `MAX_OPEN_WS_PER_MOD = 4`, `MAX_WS_MESSAGE_BYTES = 256 KiB`,
+    `MAX_WS_OUTBOUND_QUEUE = 64`.
+  - Loopback UDP telemetry (`net.localhost` only): channel `<= 64` B, payload
+    `<= 8192` B, `MAX_TELEMETRY_PER_SEC_PER_MOD = 120`.
+- **Every resolved IP checked before connecting:** DNS resolution runs on the
+  background worker and validates **every** returned `SocketAddr` before
+  opening the TCP socket, preventing DNS-rebinding TOCTOU.
+- **Blocked IP ranges under `net.http` (`is_non_public_ip`):**
+  - **IPv4:** `0.0.0.0/8` ("this network"; routes to localhost on Linux),
+    `127.0.0.0/8` (loopback), `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`
+    (RFC 1918 private LAN), `169.254.0.0/16` (link-local / cloud metadata),
+    `100.64.0.0/10` (RFC 6598 CGNAT), `192.0.0.0/24` (IETF protocol
+    assignments), `198.18.0.0/15` (benchmarking), `224.0.0.0/4` (multicast),
+    `240.0.0.0/4` (reserved), and `255.255.255.255` (broadcast).
+  - **IPv6:** `::1` (loopback), `::` (unspecified), `ff00::/8` (multicast),
+    `fc00::/7` (ULA), `fe80::/10` (link-local), `fec0::/10` (deprecated
+    site-local), `2001:db8::/32` (documentation), IPv4-mapped `::ffff:0:0/96`
+    when the embedded IPv4 is non-public, IPv4-compatible `::/96` when the
+    embedded IPv4 is non-public, IPv4-translated `::ffff:0:0:0/96`, 6to4
+    `2002::/16`, NAT64 well-known `64:ff9b::/96` and local-use `64:ff9b:1::/48`,
+    and Teredo `2001::/32`.
+
+## 8. `0.4` Gameplay Events (`events-v04`) [design]
 
 Gated by `events` (`api = "0.4"`). Mods subscribe/unsubscribe via
 `subscribe-v04` / `unsubscribe-v04` and receive deliveries on `on-event-v04`:
@@ -194,3 +285,4 @@ Gated by `events` (`api = "0.4"`). Mods subscribe/unsubscribe via
 - `vats-part-hit`, `vats-part-destroyed`
 - `cutscene-finished`
 - `prop-stage-changed`, `prop-fractured`
+- `net-http-response`, `net-ws-message`, `net-ws-closed`

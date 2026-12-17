@@ -29,6 +29,9 @@ checks.
 | `combat.vats` | `combat-vats` | Custom VATS weak points on actors, vehicles, and skinned rigs |
 | `camera.cinematic` | `camera-cinematic` | Declarative multi-track cutscene sequencer with `Esc` skip and state restore |
 | `world.destruct` | `world-destruct` | Destructible props, glTF fracture stages, Rapier debris, collision/navmesh breach |
+| `vfx.procedural` | `procedural-gfx` | Dynamic RGBA8 canvas textures (`<= 2048` px) and runtime triangle meshes |
+| `net.localhost` | `external-bridge` | Opt-in loopback HTTP/1.1, `ws://`, and UDP telemetry (off by default) |
+| `net.http` | `external-bridge` | Opt-in cleartext public HTTP/1.1 and `ws://` to approved `[network].allow_hosts` (off by default) |
 | `events` *(0.1+)* | `events-v04` | Subscribe to `0.4` events (`on-event-v04`) |
 
 ### Character motion tier capabilities (`api = "0.4"`, Wasm-only)
@@ -102,3 +105,56 @@ permissions = ["events", "audio.radio"]
   prop's Rapier collider and `invalidate-navmesh` removes matching runtime
   navmesh regions, emitting `events-v04::prop-stage-changed` and
   `prop-fractured`.
+
+### 5. Procedural textures & meshes (`procedural-gfx`, `vfx.procedural`)
+- Allocate up to `32` dynamic RGBA8 textures (`1..=2048` px, counted against
+  `CodeModAssetBudget`) with bounded 2D canvas drawing (`<= 512` ops/call,
+  `<= 2048` ops/frame, `<= 16 MiB` upload/frame, `<= 4 MiB` raw RGBA8 blit) and
+  bind them to HUD images or `.glb` mesh materials with automatic restore on
+  destroy or mod unload.
+- Build up to `64` runtime triangle meshes per mod (`<= 65_536` vertices,
+  `<= 196_608` indices).
+
+### 6. Opt-in external bridge (`external-bridge`, `net.localhost` & `net.http`)
+- Both tokens are **strictly off by default** even after the player enables the
+  mod. Declare exact `host:port` targets (no wildcards or credentials) in
+  `codemod.toml`:
+
+  ```toml
+  permissions = ["events", "net.localhost", "net.http"]
+
+  [network]
+  allow_hosts = ["127.0.0.1:8080", "api.example.com:80"]
+  ```
+
+- **What the player is asked:** In **Settings -> Code Mods**, enabled mods with
+  network permissions show a dedicated **`Network access`** row (`Off` by
+  default) displaying the exact `[network].allow_hosts` list. Enabling it opens
+  a confirmation prompt naming the mod and its host list. Approval is stored in
+  `codemods.ini` (`[CodeModNetworkApproved]`) with a signature of `allow_hosts`
+  and automatically lapses whenever a mod update changes `allow_hosts`.
+- **Cleartext only & limits:** Only `http://` and `ws://` are supported
+  (`https://` and `wss://` are refused; traffic over `net.http` is
+  unencrypted). Requests never follow 3xx redirects, enforce timeouts
+  (`250..=30_000` ms, default `5_000` ms), cap bodies (`1 MiB` request, `4 MiB`
+  response, `<= 32` headers, `<= 8` in-flight HTTP, `<= 4` open WebSockets at
+  `<= 256 KiB`/msg), and deliver responses via `events-v04`
+  (`net-http-response`, `net-ws-message`, `net-ws-closed`).
+- **What is blocked:** `net.localhost` allows loopback only (`127.0.0.0/8`,
+  `::1`, IPv4-mapped `::ffff:127.0.0.0/104`, plus loopback UDP
+  `telemetry-broadcast` at `<= 120` msgs/s, `<= 8192` B). `net.http` allows
+  public hosts only and blocks every non-public IP range after DNS resolution:
+  - **IPv4:** `0.0.0.0/8` ("this network"; routes to localhost on Linux),
+    `127.0.0.0/8` (loopback), `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`
+    (RFC 1918 private LAN), `169.254.0.0/16` (link-local / cloud metadata),
+    `100.64.0.0/10` (RFC 6598 CGNAT), `192.0.0.0/24` (RFC 6890 IETF protocol
+    assignments), `198.18.0.0/15` (RFC 2544 benchmarking), `224.0.0.0/4`
+    (multicast), `240.0.0.0/4` (RFC 1112 reserved), and `255.255.255.255`
+    (broadcast).
+  - **IPv6:** `::1` (loopback), `::` (unspecified), `ff00::/8` (multicast),
+    `fc00::/7` (ULA), `fe80::/10` (link-local), `fec0::/10` (deprecated
+    site-local), `2001:db8::/32` (documentation), IPv4-mapped `::ffff:0:0/96`
+    when the embedded IPv4 is non-public, IPv4-compatible `::/96` when the
+    embedded IPv4 is non-public, IPv4-translated `::ffff:0:0:0/96`, 6to4
+    `2002::/16`, NAT64 well-known `64:ff9b::/96` and local-use `64:ff9b:1::/48`,
+    and Teredo `2001::/32`.

@@ -60,6 +60,8 @@ pub mod codemod_p3h;
 pub mod codemod_audio_live;
 pub mod codemod_p4a;
 pub mod codemod_p4b;
+pub mod codemod_p4c_bridge;
+pub mod codemod_p4c_procedural;
 pub mod console;
 pub mod soft_keyboard;
 pub mod editor;
@@ -731,7 +733,8 @@ impl Plugin for PlayPlugin {
             .add_plugins(codemod_p2c::Phase2cPlugin)
             .add_plugins(codemod_p2c1::CodemodPhase2c1Plugin)
             .add_plugins(codemod_p2d::CodemodPhase2dPlugin)
-            .add_plugins(codemod_p4b::CodemodPhase4bPlugin);
+            .add_plugins(codemod_p4b::CodemodPhase4bPlugin)
+            .add_plugins(codemod_p4c_bridge::CodemodPhase4cBridgePlugin);
         test_aid::setup(app);
         stress::setup(app);
         if benchmark {
