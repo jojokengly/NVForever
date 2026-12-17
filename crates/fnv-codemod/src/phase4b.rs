@@ -179,6 +179,8 @@ pub enum EventV04Kind {
     NetHttpResponse,
     NetWsMessage,
     NetWsClosed,
+    DialogueChoice,
+    DialogueClosed,
 }
 
 impl EventV04Kind {
@@ -194,8 +196,19 @@ impl EventV04Kind {
             Self::NetHttpResponse => 1 << 7,
             Self::NetWsMessage => 1 << 8,
             Self::NetWsClosed => 1 << 9,
+            Self::DialogueChoice => 1 << 10,
+            Self::DialogueClosed => 1 << 11,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DialogueCloseReason {
+    ChoiceClosed,
+    ModClosed,
+    Escaped,
+    OwnerRetired,
+    Interrupted,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -276,6 +289,16 @@ pub enum EventV04 {
         code: u16,
         reason: String,
     },
+    DialogueChoice {
+        owner_mod_id: String,
+        scene: HandleToken,
+        choice_id: String,
+    },
+    DialogueClosed {
+        owner_mod_id: String,
+        scene: HandleToken,
+        reason: DialogueCloseReason,
+    },
 }
 
 impl EventV04 {
@@ -291,6 +314,8 @@ impl EventV04 {
             Self::NetHttpResponse { .. } => EventV04Kind::NetHttpResponse,
             Self::NetWsMessage { .. } => EventV04Kind::NetWsMessage,
             Self::NetWsClosed { .. } => EventV04Kind::NetWsClosed,
+            Self::DialogueChoice { .. } => EventV04Kind::DialogueChoice,
+            Self::DialogueClosed { .. } => EventV04Kind::DialogueClosed,
         }
     }
 
@@ -305,7 +330,9 @@ impl EventV04 {
             | Self::PropFractured { owner_mod_id, .. }
             | Self::NetHttpResponse { owner_mod_id, .. }
             | Self::NetWsMessage { owner_mod_id, .. }
-            | Self::NetWsClosed { owner_mod_id, .. } => owner_mod_id,
+            | Self::NetWsClosed { owner_mod_id, .. }
+            | Self::DialogueChoice { owner_mod_id, .. }
+            | Self::DialogueClosed { owner_mod_id, .. } => owner_mod_id,
         }
     }
 }

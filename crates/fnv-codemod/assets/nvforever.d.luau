@@ -1462,6 +1462,155 @@ export type EventV04Kind =
     | "cutscene-finished"
     | "prop-stage-changed"
     | "prop-fractured"
+    | "net-http-response"
+    | "net-ws-message"
+    | "net-ws-closed"
+    | "dialogue-choice"
+    | "dialogue-closed"
+
+export type PlaceKey = {
+    mod_id: string,
+    world_key: string,
+    cell_key: string,
+    chunk_key: string?,
+}
+
+export type WorldspaceSpec = {
+    key: string,
+    name: string,
+    parent_world_key: string?,
+    climate: string?,
+    default_cell_key: string?,
+}
+
+export type CellDefSpec = {
+    world_key: string,
+    key: string,
+    aliases: { string }?,
+    name: string,
+    grid_x: number?,
+    grid_y: number?,
+    is_interior: boolean?,
+    spawn_pos: Vec3?,
+    spawn_yaw_deg: number?,
+}
+
+export type StaticChunkSpec = {
+    world_key: string,
+    cell_key: string,
+    chunk_key: string,
+    placement_key: string,
+    visual_asset: string,
+    collision_asset: string?,
+    position: Vec3?,
+    rotation_deg: Vec3?,
+    scale: number?,
+    stream_radius: number?,
+}
+
+export type HeightfieldSpec = {
+    world_key: string,
+    cell_key: string,
+    chunk_key: string,
+    tile_x: number?,
+    tile_y: number?,
+    cols: number,
+    rows: number,
+    cell_size: number?,
+    origin: Vec3?,
+    heights: { number },
+    register_collision: boolean?,
+}
+
+export type LightingVolumeSpec = {
+    key: string,
+    shape: "box" | "sphere",
+    center: Vec3?,
+    half_extents: Vec3?,
+    radius: number?,
+    priority: number?,
+    feather: number?,
+    ambient_color: Rgb?,
+    ambient_intensity: number?,
+    fog_color: Rgb?,
+    fog_near: number?,
+    fog_far: number?,
+    probe_tint: Rgb?,
+    probe_intensity: number?,
+}
+
+export type BatchInstance = {
+    position: Vec3,
+    rotation_deg: Vec3?,
+    scale: number?,
+}
+
+export type StaticBatchSpec = {
+    key: string,
+    asset: string,
+    instances: { BatchInstance },
+    cast_shadows: boolean?,
+    max_draw_distance: number?,
+}
+
+export type ReflectionProbeSpec = {
+    key: string,
+    center: Vec3,
+    half_extents: Vec3,
+    priority: number?,
+    feather: number?,
+    sky_tint: Rgb?,
+    ground_tint: Rgb?,
+    intensity: number?,
+}
+
+export type TextureCaps = {
+    bc7: boolean,
+    astc: boolean,
+    etc2: boolean,
+    ktx2: boolean,
+    dds: boolean,
+    max_texture_dim: number,
+}
+
+export type RigProxySpec = {
+    part_id: string,
+    display_name: string,
+    joint: string,
+    shape: "box" | "capsule",
+    local_offset: Vec3?,
+    half_extents: Vec3?,
+    radius: number?,
+    half_height: number?,
+    damage_mult: number?,
+    hit_chance_mod: number?,
+    max_hp: number?,
+    vats_part: boolean?,
+}
+
+export type DialogueChoiceSpec = {
+    id: string,
+    label: string,
+    enabled: boolean?,
+    closes_scene: boolean?,
+}
+
+export type DialogueStageSpec = {
+    speaker: string,
+    lines: { string },
+    layout: "list" | "wheel"?,
+    choices: { DialogueChoiceSpec }?,
+    voice_asset: string?,
+    voice_actor: number?,
+    voice_duration_secs: number?,
+}
+
+export type DialogueSceneSpec = {
+    key: string,
+    stage: DialogueStageSpec,
+    modal_input: boolean?,
+    allow_escape: boolean?,
+}
 
 declare radio_audio: {
     register_radio_station: (spec: RadioStationSpec) -> number,
@@ -1491,7 +1640,54 @@ declare world_destruct: {
     get_destructible_hp: (handle: number) -> number,
 }
 
+declare procedural_gfx: {
+    create_dynamic_texture: (width: number, height: number) -> (number?, string?),
+    draw_canvas_ops: (tex: number, ops: { any }) -> (boolean?, string?),
+    bind_dynamic_texture: (target_kind: "prop" | "mesh" | "hud", target: number, tex: number) -> (boolean?, string?),
+    create_procedural_mesh: (spec: { positions: { Vec3 }, normals: { Vec3 }?, uvs: { { x: number, y: number } }?, indices: { number }, world_pos: Vec3?, double_sided: boolean? }) -> (number?, string?),
+    update_procedural_mesh: (mesh: number, spec: { positions: { Vec3 }, normals: { Vec3 }?, uvs: { { x: number, y: number } }?, indices: { number }, world_pos: Vec3?, double_sided: boolean? }) -> (boolean?, string?),
+    destroy_dynamic_texture: (tex: number) -> (boolean?, string?),
+    destroy_procedural_mesh: (mesh: number) -> (boolean?, string?),
+}
+
+declare external_bridge: {
+    http_request: (req: { method: string?, url: string, headers: { [string]: string }?, body: string?, timeout_ms: number? }) -> (number?, string?),
+    ws_connect: (url: string) -> (number?, string?),
+    ws_send: (ws: number, payload: string, is_binary: boolean?) -> (boolean?, string?),
+    ws_close: (ws: number) -> (boolean?, string?),
+    telemetry_broadcast: (channel: string, payload: string) -> (boolean?, string?),
+}
+
+declare world_builder_v04: {
+    define_worldspace: (spec: WorldspaceSpec) -> (number?, HostError?),
+    define_cell: (spec: CellDefSpec) -> (number?, HostError?),
+    register_static_chunk: (spec: StaticChunkSpec) -> (number?, HostError?),
+    register_heightfield: (spec: HeightfieldSpec) -> (number?, HostError?),
+    register_lighting_volume: (spec: LightingVolumeSpec) -> (number?, HostError?),
+    current_place: () -> PlaceKey,
+}
+
+declare vfx_render_v04: {
+    spawn_static_batch: (spec: StaticBatchSpec) -> (number?, HostError?),
+    register_reflection_probe: (spec: ReflectionProbeSpec) -> (number?, HostError?),
+    texture_capabilities: () -> TextureCaps,
+}
+
+declare anim_ik_v04: {
+    move_rig_to_navmesh: (rig: number, goal: Vec3, speed: number, max_replans: number?) -> (boolean?, HostError?),
+    stop_rig_locomotion: (rig: number) -> (boolean?, HostError?),
+    attach_rig_proxy: (rig: number, spec: RigProxySpec) -> (number?, HostError?),
+}
+
+declare dialogue_v04: {
+    open_dialogue_scene: (spec: DialogueSceneSpec) -> (number?, HostError?),
+    set_dialogue_stage: (scene: number, stage: DialogueStageSpec) -> (boolean?, HostError?),
+    close_dialogue_scene: (scene: number) -> (boolean?, HostError?),
+}
+
 declare events_v04: {
+    subscribe: (kind: EventV04Kind) -> (),
+    unsubscribe: (kind: EventV04Kind) -> (),
     subscribe_v04: (kind: EventV04Kind) -> (),
     unsubscribe_v04: (kind: EventV04Kind) -> (),
 }

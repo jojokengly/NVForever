@@ -84,10 +84,19 @@ pub enum HandleKind {
     DynamicTexture,
     ProceduralMesh,
     WebSocket,
+    Worldspace,
+    WorldCell,
+    StaticChunk,
+    Heightfield,
+    LightingVolume,
+    StaticBatch,
+    ReflectionProbe,
+    RigHitProxy,
+    DialogueScene,
 }
 
 impl HandleKind {
-    pub const ALL: [Self; 50] = [
+    pub const ALL: [Self; 59] = [
         Self::Light,
         Self::Beam,
         Self::Rope,
@@ -138,6 +147,15 @@ impl HandleKind {
         Self::DynamicTexture,
         Self::ProceduralMesh,
         Self::WebSocket,
+        Self::Worldspace,
+        Self::WorldCell,
+        Self::StaticChunk,
+        Self::Heightfield,
+        Self::LightingVolume,
+        Self::StaticBatch,
+        Self::ReflectionProbe,
+        Self::RigHitProxy,
+        Self::DialogueScene,
     ];
 
     /// WIT spelling.
@@ -193,6 +211,15 @@ impl HandleKind {
             Self::DynamicTexture => "dynamic-texture",
             Self::ProceduralMesh => "procedural-mesh",
             Self::WebSocket => "web-socket",
+            Self::Worldspace => "worldspace",
+            Self::WorldCell => "world-cell",
+            Self::StaticChunk => "static-chunk",
+            Self::Heightfield => "heightfield",
+            Self::LightingVolume => "lighting-volume",
+            Self::StaticBatch => "static-batch",
+            Self::ReflectionProbe => "reflection-probe",
+            Self::RigHitProxy => "rig-hit-proxy",
+            Self::DialogueScene => "dialogue-scene",
         }
     }
 
@@ -205,7 +232,8 @@ impl HandleKind {
         match self {
             Self::Light | Self::Beam | Self::Rope | Self::ParticleEmitter | Self::Decal
             | Self::MeshInstance | Self::PostShader | Self::RenderCamera | Self::HudRtt
-            | Self::DynamicTexture | Self::ProceduralMesh => CleanupDomain::Render,
+            | Self::DynamicTexture | Self::ProceduralMesh | Self::StaticBatch
+            | Self::ReflectionProbe => CleanupDomain::Render,
             Self::Sound | Self::RadioStation | Self::MusicStems => CleanupDomain::Audio,
             Self::InputBinding | Self::Cutscene => CleanupDomain::Input,
             Self::Tether | Self::Destructible => CleanupDomain::Physics,
@@ -223,16 +251,24 @@ impl HandleKind {
             | Self::SkinnedRig
             | Self::PoseClaim
             | Self::MovementClaim
-            | Self::PhysicalRig => CleanupDomain::Animation,
+            | Self::PhysicalRig
+            | Self::RigHitProxy => CleanupDomain::Animation,
             Self::AiOrder | Self::EncounterSpawner => CleanupDomain::Ai,
-            Self::DialogueTree | Self::ActivatorPrompt => CleanupDomain::Dialogue,
+            Self::DialogueTree | Self::ActivatorPrompt | Self::DialogueScene => {
+                CleanupDomain::Dialogue
+            }
             Self::Vehicle | Self::VehicleJoint => CleanupDomain::Vehicle,
             Self::HudElement | Self::Terminal | Self::UiPanel => CleanupDomain::Ui,
             Self::Projectile | Self::VatsPart => CleanupDomain::Combat,
             Self::ReplicatedEntity => CleanupDomain::CoopNet,
-            Self::InteriorCell | Self::DoorPortal | Self::NavmeshRegion => {
-                CleanupDomain::WorldBuilder
-            }
+            Self::InteriorCell
+            | Self::DoorPortal
+            | Self::NavmeshRegion
+            | Self::Worldspace
+            | Self::WorldCell
+            | Self::StaticChunk
+            | Self::Heightfield
+            | Self::LightingVolume => CleanupDomain::WorldBuilder,
             Self::SimAgent | Self::WebSocket => CleanupDomain::Gameplay,
         }
     }
@@ -835,7 +871,7 @@ mod tests {
 
     #[test]
     fn every_kind_has_a_cleanup_domain_and_round_trips_its_name() {
-        assert_eq!(HandleKind::ALL.len(), 50);
+        assert_eq!(HandleKind::ALL.len(), 59);
         for kind in HandleKind::ALL {
             assert_eq!(HandleKind::from_name(kind.name()), Some(kind));
             assert_eq!(OwnedResource::new(kind, 0).domain, kind.domain());

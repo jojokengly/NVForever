@@ -575,6 +575,37 @@ impl Phase3bBridge {
         s.interior_cells.get(key).cloned()
     }
 
+    /// Build a canonical persistent `PlaceKey` from the active engine `Location`
+    /// and any occupied Zero-ESP interior cell.
+    pub fn active_place_key(
+        &self,
+        location: &Location,
+        chunk_key: Option<String>,
+    ) -> fnv_codemod::phase4c_world::PlaceKey {
+        if let Some(cell_id) = location.interior {
+            if let Some(rec) = self.interior_cell_by_form(cell_id) {
+                return fnv_codemod::phase4c_world::PlaceKey {
+                    mod_id: rec.owner.mod_id.to_string(),
+                    world_key: "interior".to_owned(),
+                    cell_key: rec.spec.cell_key,
+                    chunk_key,
+                };
+            }
+            return fnv_codemod::phase4c_world::PlaceKey {
+                mod_id: "vanilla".to_owned(),
+                world_key: "interior".to_owned(),
+                cell_key: format!("{cell_id:#010x}"),
+                chunk_key,
+            };
+        }
+        fnv_codemod::phase4c_world::PlaceKey {
+            mod_id: "vanilla".to_owned(),
+            world_key: format!("{:#010x}", location.world),
+            cell_key: "exterior".to_owned(),
+            chunk_key,
+        }
+    }
+
     /// Return the explicit environment/sky policy configured on `cell_form_id` (`A4`).
     pub fn environment_of(&self, cell_form_id: u32) -> EnvironmentSpec {
         let s = self.lock();

@@ -31,6 +31,7 @@ pub mod phase4a;
 pub mod phase4b;
 pub mod phase4c_bridge;
 pub mod phase4c_procedural;
+pub mod phase4c_world;
 mod plan;
 mod runtime;
 mod ui_files;

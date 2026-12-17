@@ -11,6 +11,7 @@ mod api;
 mod api_v02;
 mod api_v03;
 mod api_v031;
+mod api_v04;
 mod payload;
 
 #[allow(
@@ -19,12 +20,12 @@ mod payload;
 )]
 mod bindings {
     wit_bindgen::generate!({
-        path: "../../nvforever-codemod/wit-v031",
+        path: "../../nvforever-codemod/wit-v04",
         inline: r#"
         package nvforever:script-host;
 
         world sandbox {
-            include nvforever:api/rust-sdk-v031@0.3.1;
+            include nvforever:api/rust-sdk-v04@0.4.0;
             export prepare-scripts: func(files: list<tuple<string, list<u8>>>) -> result<_, string>;
             export eval-repl: func(source: string) -> result<string, string>;
         }
@@ -88,6 +89,25 @@ mod bindings {
             "nvforever:api/spatial-query-ext@0.3.1": nvforever_codemod::v031::spatial_query_ext,
             "nvforever:api/world-sim-ext@0.3.1": nvforever_codemod::v031::world_sim_ext,
             "nvforever:api/audio-live@0.3.1": nvforever_codemod::v031::audio_live,
+            "nvforever:api/motion-types@0.4.0": nvforever_codemod::v04::motion_types,
+            "nvforever:api/pose-control@0.4.0": nvforever_codemod::v04::pose_control,
+            "nvforever:api/movement-control@0.4.0": nvforever_codemod::v04::movement_control,
+            "nvforever:api/anim-assets@0.4.0": nvforever_codemod::v04::anim_assets,
+            "nvforever:api/motion-kernels@0.4.0": nvforever_codemod::v04::motion_kernels,
+            "nvforever:api/anim-events@0.4.0": nvforever_codemod::v04::anim_events,
+            "nvforever:api/physical-rig@0.4.0": nvforever_codemod::v04::physical_rig,
+            "nvforever:api/motion-debug@0.4.0": nvforever_codemod::v04::motion_debug,
+            "nvforever:api/radio-audio@0.4.0": nvforever_codemod::v04::radio_audio,
+            "nvforever:api/combat-vats@0.4.0": nvforever_codemod::v04::combat_vats,
+            "nvforever:api/camera-cinematic@0.4.0": nvforever_codemod::v04::camera_cinematic,
+            "nvforever:api/world-destruct@0.4.0": nvforever_codemod::v04::world_destruct,
+            "nvforever:api/procedural-gfx@0.4.0": nvforever_codemod::v04::procedural_gfx,
+            "nvforever:api/external-bridge@0.4.0": nvforever_codemod::v04::external_bridge,
+            "nvforever:api/world-builder-v04@0.4.0": nvforever_codemod::v04::world_builder_v04,
+            "nvforever:api/vfx-render-v04@0.4.0": nvforever_codemod::v04::vfx_render_v04,
+            "nvforever:api/anim-ik-v04@0.4.0": nvforever_codemod::v04::anim_ik_v04,
+            "nvforever:api/dialogue-v04@0.4.0": nvforever_codemod::v04::dialogue_v04,
+            "nvforever:api/events-v04@0.4.0": nvforever_codemod::v04::events_v04,
         },
     });
 }
@@ -140,8 +160,12 @@ fn is_v03_or_newer() -> bool {
     api_version_tuple() >= (0, 3, 0)
 }
 
-fn is_v031() -> bool {
+fn is_v031_or_newer() -> bool {
     api_version_tuple() >= (0, 3, 1)
+}
+
+fn is_v04() -> bool {
+    nvforever_codemod::codemod::api_version() == "0.4"
 }
 
 impl ScriptHost {
@@ -155,8 +179,11 @@ impl ScriptHost {
         if is_v03_or_newer() {
             api_v03::install(&lua).map_err(|e| e.to_string())?;
         }
-        if is_v031() {
+        if is_v031_or_newer() {
             api_v031::install(&lua).map_err(|e| e.to_string())?;
+        }
+        if is_v04() {
+            api_v04::install(&lua).map_err(|e| e.to_string())?;
         }
         // Freeze standard libraries and installed API tables before compiling/running
         // untrusted mod scripts. Top-level script globals stay writable in the
@@ -260,7 +287,7 @@ impl Guest for GuestHost {
     }
 
     fn on_event_v031(event: nvforever_codemod::v031::ExtensionEvent) {
-        if is_v031() {
+        if is_v031_or_newer() {
             log_error(with_host(|host| {
                 host.callback(
                     "on_event_v031",
@@ -391,7 +418,7 @@ impl Guest for GuestHost {
     fn on_sounds_start(
         items: Vec<nvforever_codemod::v031::SoundStartItem>,
     ) -> Vec<nvforever_codemod::v031::AudioDecision> {
-        if !is_v031() || items.is_empty() {
+        if !is_v031_or_newer() || items.is_empty() {
             return items.into_iter().map(|i| i.built_in).collect();
         }
         let defaults: Vec<_> = items.iter().map(|i| i.built_in).collect();
@@ -405,7 +432,7 @@ impl Guest for GuestHost {
     }
 
     fn on_audio_tick(dt: f32) {
-        if is_v031() {
+        if is_v031_or_newer() {
             log_error(with_host(|host| {
                 host.callback(
                     "on_audio_tick",
@@ -417,7 +444,7 @@ impl Guest for GuestHost {
     }
 
     fn on_sounds_stop(ids: Vec<nvforever_codemod::v031::SoundId>) {
-        if is_v031() && !ids.is_empty() {
+        if is_v031_or_newer() && !ids.is_empty() {
             log_error(with_host(|host| {
                 host.callback(
                     "on_sounds_stop",
@@ -441,6 +468,35 @@ impl Guest for GuestHost {
             }));
         }
         HOST.set(None);
+    }
+
+    fn on_motion_prepare(
+        _dt: f32,
+        _frames: Vec<nvforever_codemod::v04::ActorFrameIn>,
+    ) -> Vec<nvforever_codemod::v04::MotionOut> {
+        Vec::new()
+    }
+
+    fn on_pose_finalize(
+        _dt: f32,
+        _posts: Vec<nvforever_codemod::v04::ActorPost>,
+    ) -> Vec<nvforever_codemod::v04::PoseOut> {
+        Vec::new()
+    }
+
+    fn on_event_v04(e: nvforever_codemod::v04::EventV04) {
+        if is_v04() {
+            log_error(with_host(|host| {
+                host.callback(
+                    "on_event_v04",
+                    move |lua| {
+                        let t = api_v04::event_v04_to_lua(lua, e)?;
+                        Ok(MultiValue::from_iter([LuaValue::Table(t)]))
+                    },
+                    |_, _| Ok(()),
+                )
+            }));
+        }
     }
 
     fn eval_repl(source: String) -> Result<String, String> {

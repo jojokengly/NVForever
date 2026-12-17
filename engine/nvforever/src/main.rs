@@ -4023,6 +4023,9 @@ fn install_code_mods(
         let bridge4c_net = nvf_play::codemod_p4c_bridge::Phase4cBridge::new();
         launch.set_phase4c_bridge(bridge4c_net.clone());
         app.insert_resource(bridge4c_net);
+        let bridge4c_world = nvf_play::codemod_p4c_world::Phase4cWorldBridge::new();
+        launch.set_phase4c_world_bridge(bridge4c_world.clone());
+        app.insert_resource(bridge4c_world);
         codemod_visual::install(app, &mut launch);
         app.insert_resource(launch);
     }

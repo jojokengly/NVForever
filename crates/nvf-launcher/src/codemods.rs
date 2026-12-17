@@ -73,6 +73,7 @@ const PERMISSIONS: &[(&str, &str)] = &[
     ("vfx.procedural", "Creates dynamic canvas textures and procedural meshes"),
     ("net.localhost", "Talks to local services on this computer (off by default)"),
     ("net.http", "Makes web requests to approved hosts (off by default)"),
+    ("dialogue.scene", "Opens authored modal dialogue scenes with choices"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

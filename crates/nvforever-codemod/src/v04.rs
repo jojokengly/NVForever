@@ -87,14 +87,20 @@ pub mod bindings {
 
 pub use anim_events::AnimKey;
 pub use bindings::nvforever::api0_4_0::{
-    anim_assets, anim_events, camera_cinematic, combat_vats, events_v04, external_bridge,
-    motion_debug, motion_kernels, motion_types, movement_control, physical_rig, pose_control,
-    procedural_gfx, radio_audio, world_destruct,
+    anim_assets, anim_events, anim_ik_v04, camera_cinematic, combat_vats, dialogue_v04,
+    events_v04, external_bridge, motion_debug, motion_kernels, motion_types, movement_control,
+    physical_rig, pose_control, procedural_gfx, radio_audio, vfx_render_v04, world_builder_v04,
+    world_destruct,
 };
+pub use anim_ik_v04::{ProxyShape, RigProxySpec};
 pub use camera_cinematic::{ActorCue, CameraKeyframe, CutsceneSpec, CutsceneState, SubtitleCue};
 pub use combat_vats::{VatsPartSpec, VatsTarget};
+pub use dialogue_v04::{
+    DialogueChoiceSpec, DialogueLayout, DialogueSceneSpec, DialogueStageSpec,
+};
 pub use events_v04::{
-    CutsceneFinishedEvent, EventV04, EventV04Kind, NetHttpResponseEvent, NetWsClosedEvent,
+    CutsceneFinishedEvent, DialogueChoiceEvent as DialogueV04ChoiceEvent, DialogueCloseReason,
+    DialogueClosedEvent, EventV04, EventV04Kind, NetHttpResponseEvent, NetWsClosedEvent,
     NetWsMessageEvent, NetWsPayload, PropFractureEvent, RadioQuestNewsEvent, RadioTrackEvent,
     VatsPartHitEvent,
 };
@@ -105,6 +111,11 @@ pub use procedural_gfx::{
 };
 pub use radio_audio::{
     MusicStem, MusicStemsSpec, RadioStationSpec, RadioTrack, RadioTransmitter,
+};
+pub use vfx_render_v04::{BatchInstance, ReflectionProbeSpec, StaticBatchSpec, TextureCaps};
+pub use world_builder_v04::{
+    CellDefSpec, HeightfieldSpec, LightingVolumeShape, LightingVolumeSpec, PlaceKey,
+    StaticChunkSpec, WorldspaceSpec,
 };
 pub use world_destruct::{DebrisSpec, DestructTarget, DestructibleSpec, FractureStage};
 pub use motion_debug::Rgba;

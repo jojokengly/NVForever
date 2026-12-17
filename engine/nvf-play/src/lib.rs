@@ -62,6 +62,7 @@ pub mod codemod_p4a;
 pub mod codemod_p4b;
 pub mod codemod_p4c_bridge;
 pub mod codemod_p4c_procedural;
+pub mod codemod_p4c_world;
 pub mod console;
 pub mod soft_keyboard;
 pub mod editor;

@@ -32,6 +32,10 @@ checks.
 | `vfx.procedural` | `procedural-gfx` | Dynamic RGBA8 canvas textures (`<= 2048` px) and runtime triangle meshes |
 | `net.localhost` | `external-bridge` | Opt-in loopback HTTP/1.1, `ws://`, and UDP telemetry (off by default) |
 | `net.http` | `external-bridge` | Opt-in cleartext public HTTP/1.1 and `ws://` to approved `[network].allow_hosts` (off by default) |
+| `world.build` *(0.3+)* | `world-builder-v04` | Streaming worldspaces/cells, static chunks, heightfields, lighting volumes, save-only `PlaceKey` |
+| `vfx.draw` / `render.material` / `assets.preload` *(0.2+/0.3+/0.3.1+)* | `vfx-render-v04` | Static prop batches, local reflection probes, GPU texture capability queries |
+| `anim.rig` / `combat.vats` *(0.3+/0.4)* | `anim-ik-v04` | `NavGraph` rig locomotion and joint-bound physics/VATS hit proxies |
+| `dialogue.scene` | `dialogue-v04` | Authored modal dialogue scenes (list/wheel choices, optional voice lip-sync) |
 | `events` *(0.1+)* | `events-v04` | Subscribe to `0.4` events (`on-event-v04`) |
 
 ### Character motion tier capabilities (`api = "0.4"`, Wasm-only)
@@ -62,6 +66,27 @@ description = "Minimal API 0.4 code mod"
 function-prefix = "ExampleV04_"
 permissions = ["events", "audio.radio"]
 ```
+
+## Language bindings (`0.4` modules & callbacks)
+
+| WIT interface (`0.4.0`) | Luau global (`runtime = "luau"`) | Rust SDK (`nvforever_codemod::v04`) |
+| --- | --- | --- |
+| `radio-audio` | `radio_audio` | `v04::radio_audio` |
+| `combat-vats` | `combat_vats` | `v04::combat_vats` |
+| `camera-cinematic` | `camera_cinematic` | `v04::camera_cinematic` |
+| `world-destruct` | `world_destruct` | `v04::world_destruct` |
+| `procedural-gfx` | `procedural_gfx` | `v04::procedural_gfx` |
+| `external-bridge` | `external_bridge` | `v04::external_bridge` |
+| `world-builder-v04` | `world_builder_v04` | `v04::world_builder_v04` |
+| `vfx-render-v04` | `vfx_render_v04` | `v04::vfx_render_v04` |
+| `anim-ik-v04` | `anim_ik_v04` | `v04::anim_ik_v04` |
+| `dialogue-v04` | `dialogue_v04` | `v04::dialogue_v04` |
+| `events-v04` | `events_v04` | `v04::events_v04` |
+
+API `0.4` adds the `on_event_v04(event)` Luau callback (`CodeModV04::on_event_v04`
+in Rust). Motion-tier interfaces (`pose-control`, `movement-control`,
+`physical-rig`, `anim-assets`, `motion-kernels`, `anim-events`, `motion-debug`)
+are Wasm-only.
 
 ## Extensions overview
 
@@ -158,3 +183,38 @@ permissions = ["events", "audio.radio"]
     embedded IPv4 is non-public, IPv4-translated `::ffff:0:0:0/96`, 6to4
     `2002::/16`, NAT64 well-known `64:ff9b::/96` and local-use `64:ff9b:1::/48`,
     and Teredo `2001::/32`.
+
+### 7. Streaming worlds & `PlaceKey` saves (`world-builder-v04`, `world.build`)
+- Define up to `16` worldspaces (`define-worldspace`), `256` cells
+  (`define-cell`, `<= 16` aliases each), `512` static visual/collision chunks
+  (`register-static-chunk`), `128` tiled heightfields (`register-heightfield`,
+  grid dim `<= 129`, `<= 32 MiB` collision per mod), and `128` blending
+  lighting volumes (`register-lighting-volume`).
+- Query the player's current location with `current-place()`, which returns a
+  versioned `PlaceKey` persisted in NVForever's save (`__nvf_world_v04__` /
+  `place_v1`). Co-op `PlaceKey` sync is not part of this API cut.
+
+### 8. Render/VFX extensions (`vfx-render-v04`)
+- Spawn up to `128` instanced static prop batches (`spawn-static-batch`,
+  `vfx.draw`, up to `2048` instances/batch).
+- Register up to `64` local reflection probes (`register-reflection-probe`,
+  `render.material`), wired into `reflection_sky`.
+- Query live GPU texture format capabilities via `texture-capabilities()`
+  (`assets.preload`, `vfx.draw`, or `render.material`); uncompressed RGBA8 KTX2
+  and DDS images inside `.glb`/`.gltf` assets decode within
+  `CodeModAssetBudget`.
+
+### 9. Rig locomotion & joint hit proxies (`anim-ik-v04`)
+- Navigate skinned `.glb` rigs along `NavGraph` with `move-rig-to-navmesh`
+  (`max-replans <= 16`) and `stop-rig-locomotion` (`anim.rig`).
+- Attach up to `128` box/capsule joint hit proxies per mod (`<= 16` per rig)
+  via `attach-rig-proxy` (`anim.rig` or `combat.vats`), wired into combat hits
+  and optional VATS targeting (`vats-part = true`).
+
+### 10. Modal dialogue scenes (`dialogue-v04`, `dialogue.scene`)
+- Open up to `4` authored dialogue scenes per mod via `open-dialogue-scene`,
+  update stages with `set-dialogue-stage` (`<= 16` lines, `<= 12` list or wheel
+  choices, optional `0.3.1` voice lip-sync cue), and close with
+  `close-dialogue-scene`.
+- Subscribe to `events-v04::dialogue-choice` and `dialogue-closed`. Modal input
+  leases always release cleanly on close, `Esc`, interrupt, or mod unload.

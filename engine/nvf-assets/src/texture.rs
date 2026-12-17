@@ -190,6 +190,36 @@ impl TextureCache {
     }
 }
 
+/// Decode a bounded DDS texture payload into tightly packed RGBA8 pixels for
+/// Code Mods 0.4 `vfx-render-v04` / `codemod_gltf`.
+pub fn decode_dds_rgba8(bytes: &[u8], max_dim: u32) -> Result<(u32, u32, Vec<u8>), String> {
+    let dds = Dds::parse(bytes).map_err(|e| format!("DDS parse failed: {e}"))?;
+    let (w, h) = (dds.header.width, dds.header.height);
+    if w == 0 || h == 0 || w > max_dim || h > max_dim {
+        return Err(format!(
+            "DDS texture {w}x{h} exceeds {max_dim}x{max_dim} budget"
+        ));
+    }
+    let top = *dds
+        .levels
+        .first()
+        .and_then(|face| face.first())
+        .ok_or_else(|| "DDS texture has no mip level 0".to_owned())?;
+    let rgba = to_rgba8(dds.format, top)
+        .ok_or_else(|| format!("DDS format {:?} cannot be decoded to RGBA8", dds.format))?;
+    let expected = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "DDS RGBA8 size overflow".to_owned())?;
+    if rgba.len() != expected {
+        return Err(format!(
+            "DDS RGBA8 byte length {} != expected {expected}",
+            rgba.len()
+        ));
+    }
+    Ok((w, h, rgba))
+}
+
 /// Seconds a texture read ahead waits to be loaded before it is dropped.
 const AHEAD_KEEP_SECS: f64 = 30.0;
 

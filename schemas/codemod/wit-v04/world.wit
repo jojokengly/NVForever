@@ -656,6 +656,24 @@ interface events-v04 {
         reason: string,
     }
 
+    enum dialogue-close-reason {
+        choice-closed,
+        mod-closed,
+        escaped,
+        owner-retired,
+        interrupted,
+    }
+
+    record dialogue-choice-event {
+        scene: u64,
+        choice-id: string,
+    }
+
+    record dialogue-closed-event {
+        scene: u64,
+        reason: dialogue-close-reason,
+    }
+
     enum event-v04-kind {
         radio-track-finished,
         radio-quest-news,
@@ -667,6 +685,8 @@ interface events-v04 {
         net-http-response,
         net-ws-message,
         net-ws-closed,
+        dialogue-choice,
+        dialogue-closed,
     }
 
     variant event-v04 {
@@ -680,6 +700,8 @@ interface events-v04 {
         net-http-response(net-http-response-event),
         net-ws-message(net-ws-message-event),
         net-ws-closed(net-ws-closed-event),
+        dialogue-choice(dialogue-choice-event),
+        dialogue-closed(dialogue-closed-event),
     }
 
     subscribe-v04: func(kind: event-v04-kind);
@@ -823,6 +845,219 @@ interface external-bridge {
     telemetry-broadcast: func(channel: string, payload: list<u8>) -> result<_, string>;
 }
 
+// Gated by `world.build` (api = "0.4"). Gameplay tier (Wasm & Luau).
+// Streaming worlds, stable persistent place keys, static visual/collision chunks,
+// tiled heightfields with shared-edge consistency, and blending lighting volumes.
+interface world-builder-v04 {
+    use nvforever:api/types@0.1.0.{vec3, error};
+    use nvforever:api/weather-sky@0.2.0.{rgb};
+
+    record place-key {
+        mod-id: string,
+        world-key: string,
+        cell-key: string,
+        chunk-key: option<string>,
+    }
+
+    record worldspace-spec {
+        key: string,
+        name: string,
+        parent-world-key: option<string>,
+        climate: option<string>,
+        default-cell-key: option<string>,
+    }
+
+    record cell-def-spec {
+        world-key: string,
+        key: string,
+        aliases: list<string>,
+        name: string,
+        grid-x: s32,
+        grid-y: s32,
+        is-interior: bool,
+        spawn-pos: vec3,
+        spawn-yaw-deg: f32,
+    }
+
+    record static-chunk-spec {
+        world-key: string,
+        cell-key: string,
+        chunk-key: string,
+        placement-key: string,
+        visual-asset: string,
+        collision-asset: option<string>,
+        position: vec3,
+        rotation-deg: vec3,
+        scale: f32,
+        stream-radius: f32,
+    }
+
+    record heightfield-spec {
+        world-key: string,
+        cell-key: string,
+        chunk-key: string,
+        tile-x: s32,
+        tile-y: s32,
+        cols: u32,
+        rows: u32,
+        cell-size: f32,
+        origin: vec3,
+        heights: list<f32>,
+        register-collision: bool,
+    }
+
+    enum lighting-volume-shape {
+        box-volume,
+        sphere-volume,
+    }
+
+    record lighting-volume-spec {
+        key: string,
+        shape: lighting-volume-shape,
+        center: vec3,
+        half-extents: vec3,
+        radius: f32,
+        priority: s32,
+        feather: f32,
+        ambient-color: option<rgb>,
+        ambient-intensity: option<f32>,
+        fog-color: option<rgb>,
+        fog-near: option<f32>,
+        fog-far: option<f32>,
+        probe-tint: option<rgb>,
+        probe-intensity: option<f32>,
+    }
+
+    define-worldspace: func(spec: worldspace-spec) -> result<u64, error>;
+    define-cell: func(spec: cell-def-spec) -> result<u64, error>;
+    register-static-chunk: func(spec: static-chunk-spec) -> result<u64, error>;
+    register-heightfield: func(spec: heightfield-spec) -> result<u64, error>;
+    register-lighting-volume: func(spec: lighting-volume-spec) -> result<u64, error>;
+    current-place: func() -> place-key;
+}
+
+// Gated by `vfx.draw` / `render.material` / `assets.preload` (api = "0.4").
+// Static instanced/merged prop batching, reflection probes wired into
+// `reflection_sky`, and real GPU compressed texture capability queries.
+interface vfx-render-v04 {
+    use nvforever:api/types@0.1.0.{vec3, error};
+    use nvforever:api/weather-sky@0.2.0.{rgb};
+
+    record batch-instance {
+        position: vec3,
+        rotation-deg: vec3,
+        scale: f32,
+    }
+
+    record static-batch-spec {
+        key: string,
+        asset: string,
+        instances: list<batch-instance>,
+        cast-shadows: bool,
+        max-draw-distance: f32,
+    }
+
+    record reflection-probe-spec {
+        key: string,
+        center: vec3,
+        half-extents: vec3,
+        priority: s32,
+        feather: f32,
+        sky-tint: rgb,
+        ground-tint: rgb,
+        intensity: f32,
+    }
+
+    record texture-caps {
+        bc7: bool,
+        astc: bool,
+        etc2: bool,
+        ktx2: bool,
+        dds: bool,
+        max-texture-dim: u32,
+    }
+
+    spawn-static-batch: func(spec: static-batch-spec) -> result<u64, error>;
+    register-reflection-probe: func(spec: reflection-probe-spec) -> result<u64, error>;
+    texture-capabilities: func() -> texture-caps;
+}
+
+// Gated by `anim.rig` / `combat.vats` (api = "0.4"). Gameplay tier (Wasm & Luau).
+// Generation-tagged NavGraph rig locomotion with bounded replans and joint-bound
+// physics hit proxies wired into combat and VATS targeting.
+interface anim-ik-v04 {
+    use nvforever:api/types@0.1.0.{vec3, error};
+
+    enum proxy-shape {
+        box-shape,
+        capsule-shape,
+    }
+
+    record rig-proxy-spec {
+        part-id: string,
+        display-name: string,
+        joint: string,
+        shape: proxy-shape,
+        local-offset: vec3,
+        half-extents: vec3,
+        radius: f32,
+        half-height: f32,
+        damage-mult: f32,
+        hit-chance-mod: f32,
+        max-hp: f32,
+        vats-part: bool,
+    }
+
+    move-rig-to-navmesh: func(
+        rig: u64,
+        goal: vec3,
+        speed: f32,
+        max-replans: u32,
+    ) -> result<bool, error>;
+    stop-rig-locomotion: func(rig: u64) -> result<bool, error>;
+    attach-rig-proxy: func(rig: u64, spec: rig-proxy-spec) -> result<u64, error>;
+}
+
+// Gated by `dialogue.scene` (api = "0.4"). Gameplay tier (Wasm & Luau).
+// Authored modal dialogue scenes with list/wheel choices, optional 0.3.1 voice
+// lip-sync cues, and guaranteed modal input-lease cleanup.
+interface dialogue-v04 {
+    use nvforever:api/types@0.1.0.{ref-id, error};
+
+    enum dialogue-layout {
+        list-layout,
+        wheel-layout,
+    }
+
+    record dialogue-choice-spec {
+        id: string,
+        label: string,
+        enabled: bool,
+        closes-scene: bool,
+    }
+
+    record dialogue-stage-spec {
+        speaker: string,
+        lines: list<string>,
+        layout: dialogue-layout,
+        choices: list<dialogue-choice-spec>,
+        voice-asset: option<string>,
+        voice-actor: option<ref-id>,
+        voice-duration-secs: option<f32>,
+    }
+
+    record dialogue-scene-spec {
+        key: string,
+        stage: dialogue-stage-spec,
+        modal-input: bool,
+        allow-escape: bool,
+    }
+
+    open-dialogue-scene: func(spec: dialogue-scene-spec) -> result<u64, error>;
+    set-dialogue-stage: func(scene: u64, stage: dialogue-stage-spec) -> result<bool, error>;
+    close-dialogue-scene: func(scene: u64) -> result<bool, error>;
+}
+
 // Host link surface. Optional exports are resolved separately.
 world code-mod-host-v04 {
     include nvforever:api/code-mod-host-v031@0.3.1;
@@ -840,6 +1075,10 @@ world code-mod-host-v04 {
     import world-destruct;
     import procedural-gfx;
     import external-bridge;
+    import world-builder-v04;
+    import vfx-render-v04;
+    import anim-ik-v04;
+    import dialogue-v04;
     import events-v04;
 }
 
@@ -859,6 +1098,10 @@ world code-mod-v04 {
     import world-destruct;
     import procedural-gfx;
     import external-bridge;
+    import world-builder-v04;
+    import vfx-render-v04;
+    import anim-ik-v04;
+    import dialogue-v04;
     import events-v04;
     use motion-types.{actor-frame-in, motion-out, actor-post, pose-out};
     use events-v04.{event-v04};
