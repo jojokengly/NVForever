@@ -1761,6 +1761,12 @@ impl Residents {
             self.core.ai.set_codemod_directive(FormId(actor), directive);
         }
     }
+    /// Code Mods 0.3.1 `ai-pursuit` rings (#8668), actors as world references.
+    pub fn apply_codemod_approaches(&mut self, rings: Vec<(u32, f32)>) {
+        for (actor, ring) in rings {
+            self.core.ai.set_codemod_approach(FormId(actor), ring);
+        }
+    }
     /// A game places actor `id` itself from now on, here: its AI does not walk it until
     /// [`Residents::release_pose`] (a darts opponent, `darts_world.rs`) [design].
     pub fn hold_pose(&mut self, id: u32, pose: RemotePose) {

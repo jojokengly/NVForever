@@ -242,6 +242,26 @@ pub(crate) fn show_current_cell(
 
 /// Sync Phase 2C AI directives, runtime `.glb` world objects, and layered `.glb` model swaps.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+/// `ai-pursuit.set-approach` (#8668): the mods' rings onto their actors, the ids a mod
+/// holds for spawned references made world references first. After
+/// [`drive_codemod_content`], so a ring asked for with an order lands with it.
+pub fn apply_codemod_approaches(
+    bridge1: Option<Res<nvf_play::codemod_p2b1::Phase2b1Bridge>>,
+    bridge2c: Option<Res<Phase2cBridge>>,
+    residents: Option<ResMut<crate::residents::Residents>>,
+) {
+    let (Some(bridge1), Some(mut residents)) = (bridge1, residents) else { return };
+    let rings = bridge1.drain_ai_approaches();
+    if rings.is_empty() {
+        return;
+    }
+    let rings = rings
+        .into_iter()
+        .map(|(actor, ring)| (bridge2c.as_deref().map_or(actor, |b| b.resolve_world_ref(actor)), ring))
+        .collect();
+    residents.apply_codemod_approaches(rings);
+}
+
 pub fn drive_codemod_content(
     mut commands: Commands,
     bridge2c: Option<Res<Phase2cBridge>>,

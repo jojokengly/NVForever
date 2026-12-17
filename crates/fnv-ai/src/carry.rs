@@ -909,6 +909,9 @@ pub struct Ai {
     pub agents: BTreeMap<FormId, Agent>,
     /// Session-owned Code Mods 0.2 `ai-patrols` directives keyed by actor FormID.
     pub codemod_directives: BTreeMap<FormId, CodemodDirective>,
+    /// Code Mods 0.3.1 `ai-pursuit` rings: an actor with a code mod attack order closes
+    /// in on its own place on a ring of this radius around the target ([`ring_place`]).
+    pub codemod_approach: BTreeMap<FormId, f32>,
     pub events: Vec<Logged>,
     /// Furniture kept for an actor or in use by it: the actor and the reference. One
     /// piece per actor; a piece may be several actors' where it has a seat for each
@@ -1173,7 +1176,7 @@ fn usable_bearing(from: [f32; 3], to: [f32; 3]) -> bool {
 
 impl Ai {
     pub fn new(cfg: AiConfig) -> Ai {
-        Ai { cfg, agents: BTreeMap::new(), codemod_directives: BTreeMap::new(), events: Vec::new(), taken: BTreeMap::new(), markers: BTreeMap::new(), furniture: Default::default(), social: Default::default(), low: BTreeMap::new(), process_stats: Default::default(), far: Default::default(), coming: Default::default(), loaded: None, speeds: BTreeMap::new(), paces: BTreeMap::new(), nav_bodies: BTreeMap::new(), applied_switches: None, applied_locks: None, withheld_locks: Vec::new(), applied_obstacles: None, applied_presence: None, applied_minimal_use: None, presence_index: None, closing_doors: Vec::new(), locked_doors: Vec::new(), unseen_greets: Default::default(), awaiting_trigger: Default::default(), talk_ended: BTreeMap::new(), restrained: Default::default(), woken: Default::default(), unseated: Default::default(), columns: BTreeMap::new(), script_moved: BTreeMap::new(), restored: BTreeMap::new(), stalled: BTreeMap::new() }
+        Ai { cfg, agents: BTreeMap::new(), codemod_directives: BTreeMap::new(), codemod_approach: BTreeMap::new(), events: Vec::new(), taken: BTreeMap::new(), markers: BTreeMap::new(), furniture: Default::default(), social: Default::default(), low: BTreeMap::new(), process_stats: Default::default(), far: Default::default(), coming: Default::default(), loaded: None, speeds: BTreeMap::new(), paces: BTreeMap::new(), nav_bodies: BTreeMap::new(), applied_switches: None, applied_locks: None, withheld_locks: Vec::new(), applied_obstacles: None, applied_presence: None, applied_minimal_use: None, presence_index: None, closing_doors: Vec::new(), locked_doors: Vec::new(), unseen_greets: Default::default(), awaiting_trigger: Default::default(), talk_ended: BTreeMap::new(), restrained: Default::default(), woken: Default::default(), unseated: Default::default(), columns: BTreeMap::new(), script_moved: BTreeMap::new(), restored: BTreeMap::new(), stalled: BTreeMap::new() }
     }
 
     /// Give the AI what the assets say about furniture and skeletons ([`crate::furniture`]),
@@ -4623,6 +4626,7 @@ impl Ai {
 
     /// Clear any active Code Mods 0.2 directive on `actor`, resuming authored `PACK` progress.
     pub fn clear_codemod_directive(&mut self, actor: FormId) -> bool {
+        self.codemod_approach.remove(&actor);
         self.codemod_directives.remove(&actor).is_some()
     }
 
@@ -4630,12 +4634,25 @@ impl Ai {
     pub fn clear_codemod_directive_by_token(&mut self, token: u64) -> bool {
         let before = self.codemod_directives.len();
         self.codemod_directives.retain(|_, d| d.handle_token != token);
+        let left = &self.codemod_directives;
+        self.codemod_approach.retain(|a, _| left.contains_key(a));
         self.codemod_directives.len() != before
     }
 
     /// Clear all active Code Mods 0.2 directives.
     pub fn clear_all_codemod_directives(&mut self) {
         self.codemod_directives.clear();
+        self.codemod_approach.clear();
+    }
+
+    /// Set (`ring` > 0) or clear the ring `actor` closes in on its attack target by
+    /// (Code Mods 0.3.1 `ai-pursuit`, [`ring_place`]).
+    pub fn set_codemod_approach(&mut self, actor: FormId, ring: f32) {
+        if ring > 0.0 && ring.is_finite() {
+            self.codemod_approach.insert(actor, ring);
+        } else {
+            self.codemod_approach.remove(&actor);
+        }
     }
 
     fn step_codemod_directive(
@@ -4672,6 +4689,8 @@ impl Ai {
         };
         let mut keep = true;
         let mut move_target: Option<(Place, f32, f32)> = None;
+        // Where to go when `move_target` has no path (a ring place off the navmesh).
+        let mut fallback: Option<Place> = None;
         match &mut directive.kind {
             CodemodDirectiveKind::Follow { target, distance } => {
                 if let Some(target_place) = goal::place_of_ref(game, *target)
@@ -4756,7 +4775,29 @@ impl Ai {
                     .filter(|_| game.present(*target) && !game.extra.get(target).is_some_and(|e| e.dead))
                 {
                     game.start_combat(actor, *target);
-                    move_target = Some((target_place, 96.0, (run_speed * pace).max(10.0)));
+                    let speed = (run_speed * pace).max(10.0);
+                    let ring = self.codemod_approach.get(&actor).copied().unwrap_or(0.0);
+                    let tp = [target_place.pos[0], target_place.pos[1]];
+                    let far = (pos[0] - tp[0]).hypot(pos[1] - tp[1]) > APPROACH_STRAIGHT_IN * ring;
+                    if ring > 0.0 && far {
+                        // Everyone closing on the same target with a ring, this actor too.
+                        let mut pursuers = vec![(actor, [pos[0], pos[1]])];
+                        for (other, d) in &self.codemod_directives {
+                            if matches!(d.kind, CodemodDirectiveKind::Attack { target: t } if t == *target)
+                                && self.codemod_approach.contains_key(other)
+                            {
+                                if let Ok(st) = game.world.get(*other) {
+                                    pursuers.push((*other, [st.pos[0], st.pos[1]]));
+                                }
+                            }
+                        }
+                        let p = ring_place(tp, actor, &pursuers, ring);
+                        let dest = Place { space: target_place.space, pos: [p[0], p[1], target_place.pos[2]] };
+                        fallback = Some(target_place);
+                        move_target = Some((dest, 24.0, speed));
+                    } else {
+                        move_target = Some((target_place, 96.0, speed));
+                    }
                 } else {
                     keep = false;
                 }
@@ -4779,8 +4820,15 @@ impl Ai {
                         t.to.space != dest.space
                             || (t.to.pos[0] - dest.pos[0]).hypot(t.to.pos[1] - dest.pos[1]) > 24.0
                     });
-                let has_path = if needs_replan {
+                // A ring place off the navmesh: straight at the target instead (#8668).
+                let on_fallback = fallback.is_some_and(|f| {
+                    a.walker.trip.as_ref().is_some_and(|t| {
+                        t.to.space == f.space && (t.to.pos[0] - f.pos[0]).hypot(t.to.pos[1] - f.pos[1]) <= 24.0
+                    })
+                });
+                let has_path = if needs_replan && !(on_fallback && a.walker.follower.is_some()) {
                     a.walker.go_to(nav, dest, &params).is_ok()
+                        || fallback.is_some_and(|f| a.walker.go_to(nav, f, &params).is_ok())
                 } else {
                     true
                 };
@@ -4818,6 +4866,79 @@ impl Ai {
         if keep {
             self.codemod_directives.insert(actor, directive);
         }
+    }
+}
+
+/// An actor with an approach ring goes straight at its target once within this many
+/// rings of it (Code Mods 0.3.1 `ai-pursuit`, #8668) [design].
+pub const APPROACH_STRAIGHT_IN: f32 = 2.0;
+
+/// The place on a ring of radius `ring` around `target` that `me` closes in on, when
+/// `pursuers` (positions on the ground plane, `me` among them) all close on the same
+/// target [design, #8668]: their places are spaced evenly round the ring, in the order of
+/// their bearings from the target, centred on the bearings' mean, so a group that came
+/// in one way fans out round the target and each keeps its side. One alone takes the
+/// ring's point on its own side.
+pub fn ring_place(target: [f32; 2], me: FormId, pursuers: &[(FormId, [f32; 2])], ring: f32) -> [f32; 2] {
+    use std::f32::consts::{PI, TAU};
+    let bearing = |p: [f32; 2]| (p[1] - target[1]).atan2(p[0] - target[0]);
+    let (sx, sy) = pursuers.iter().fold((0.0f32, 0.0f32), |(x, y), (_, p)| {
+        let b = bearing(*p);
+        (x + b.cos(), y + b.sin())
+    });
+    let mean = if sx.abs() + sy.abs() > 1e-4 { sy.atan2(sx) } else { 0.0 };
+    let wrap = |a: f32| (a + PI).rem_euclid(TAU) - PI;
+    let mut order: Vec<(f32, FormId)> = pursuers.iter().map(|(id, p)| (wrap(bearing(*p) - mean), *id)).collect();
+    order.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    order.dedup_by_key(|o| o.1);
+    let n = order.len().max(1);
+    let i = order.iter().position(|o| o.1 == me).unwrap_or(0);
+    let angle = mean + (i as f32 - (n as f32 - 1.0) / 2.0) * TAU / n as f32;
+    [target[0] + ring * angle.cos(), target[1] + ring * angle.sin()]
+}
+
+#[cfg(test)]
+mod ring_tests {
+    use super::*;
+
+    fn angle_of(t: [f32; 2], p: [f32; 2]) -> f32 {
+        (p[1] - t[1]).atan2(p[0] - t[0])
+    }
+
+    #[test]
+    fn one_pursuer_takes_its_own_side() {
+        let p = ring_place([0.0, 0.0], FormId(1), &[(FormId(1), [500.0, 0.0])], 100.0);
+        assert!((p[0] - 100.0).abs() < 1e-3 && p[1].abs() < 1e-3, "{p:?}");
+    }
+
+    #[test]
+    fn a_file_of_pursuers_fans_out_evenly_round_the_target() {
+        // Four in single file from the east, a few units apart sideways.
+        let ps: Vec<(FormId, [f32; 2])> =
+            (0..4).map(|i| (FormId(10 + i), [400.0 + 60.0 * i as f32, -6.0 + 4.0 * i as f32])).collect();
+        let mut angles: Vec<f32> = ps.iter().map(|(id, _)| angle_of([0.0, 0.0], ring_place([0.0, 0.0], *id, &ps, 120.0))).collect();
+        for (id, _) in &ps {
+            let p = ring_place([0.0, 0.0], *id, &ps, 120.0);
+            assert!((p[0].hypot(p[1]) - 120.0).abs() < 1e-2, "on the ring");
+        }
+        angles.sort_by(f32::total_cmp);
+        for w in angles.windows(2) {
+            assert!((w[1] - w[0] - std::f32::consts::FRAC_PI_2).abs() < 1e-3, "quarter turns apart: {angles:?}");
+        }
+        // Stable: asking again gives the same places.
+        assert_eq!(ring_place([0.0, 0.0], FormId(11), &ps, 120.0), ring_place([0.0, 0.0], FormId(11), &ps, 120.0));
+    }
+
+    #[test]
+    fn approach_rings_are_set_cleared_and_dropped_with_all_directives() {
+        let mut ai = Ai::default();
+        ai.set_codemod_approach(FormId(5), 150.0);
+        assert_eq!(ai.codemod_approach.get(&FormId(5)), Some(&150.0));
+        ai.set_codemod_approach(FormId(5), 0.0);
+        assert!(ai.codemod_approach.is_empty());
+        ai.set_codemod_approach(FormId(6), 90.0);
+        ai.clear_all_codemod_directives();
+        assert!(ai.codemod_approach.is_empty());
     }
 }
 

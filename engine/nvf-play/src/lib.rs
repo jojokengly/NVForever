@@ -31,6 +31,7 @@ pub mod audio_probe;
 pub mod audio_out;
 pub mod bindings;
 pub mod blocking;
+pub mod codemod_barrier;
 pub mod bullet_snap;
 pub mod campfire;
 pub mod chargen;

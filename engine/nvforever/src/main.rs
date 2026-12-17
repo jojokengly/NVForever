@@ -77,6 +77,7 @@ mod codemod_greybox;
 mod codemod_hud;
 mod codemod_probe;
 mod codemod_projectiles;
+mod codemod_viewmodel;
 mod codemod_vfx;
 mod codemod_vehicles;
 mod codemod_visual;
@@ -1691,6 +1692,12 @@ fn register_codemod_asset_consumers(app: &mut App) {
         )
             .after(nvf_play::PlaySet::Scripts)
             .run_if(nvf_play::codemods::host_active),
+    )
+    .add_systems(
+        Update,
+        codemod_viewmodel::drive_codemod_view_motions
+            .before(nvf_play::player::BodySet)
+            .run_if(nvf_play::codemods::host_active),
     );
 }
 
@@ -2964,6 +2971,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     .init_resource::<codemod_vfx::CodemodVfxState>()
     .init_resource::<codemod_vehicles::CodemodVehiclesRenderState>()
     .init_resource::<codemod_hud::CodemodHudState>()
+    .init_resource::<codemod_viewmodel::CodemodViewMotions>()
     .init_resource::<codemod_projectiles::CodemodProjectileState>()
     .init_resource::<codemod_content::CodemodContentState>()
     .init_resource::<codemod_greybox::GreyboxVisuals>()

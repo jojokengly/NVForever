@@ -2320,6 +2320,9 @@ fn step(
             b.steps_pushing[2] += u64::from(pushed != [0.0, 0.0]);
             b.pushes.extend(pushes);
             go = [go[0] + pushed[0] / dt, go[1] + pushed[1] / dt];
+            // Code mods' walls stop the player only (#8670): listed after the actors'
+            // clip, gone again with the truncate below.
+            all.extend(b.player_walls.iter().copied());
             let (asked, before) = (go, b.pushes.len());
             go = clip(PLAYER, go, c.feet, c.params.radius, c.params.height, dt, &mut all, &mut b.pushes);
             b.steps_blocked += u64::from(go != asked);

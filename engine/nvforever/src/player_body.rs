@@ -6721,6 +6721,9 @@ fn drive_body(
     let sprint_pose = m.sprint.pose_share(sprint_share, idles.held.is_none() && !idles.first.covers() && pipboy.is_none(), dt);
     let sprint_weight = if prefix == UNARMED { crate::sprint_view::FISTS } else { crate::weapon_lower::weight(prefix) };
     let sway = crate::weapon_lower::then(sway, crate::sprint_view::pose(sprint_pose, sprint_weight));
+    // A code mod's viewmodel motions (a rifle bash, a pistol whip) move the arms and the
+    // weapon last (`codemod_viewmodel`, #8654).
+    let sway = crate::weapon_lower::then(sway, view_motions.as_deref().map_or(SwayPose::NONE, |m| m.pose));
     // True iron sights: brought up at their own pace while the view zooms in, for the
     // guns whose model has a sighting node, while the player looks through the arms rig
     // by themself.

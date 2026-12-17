@@ -1,0 +1,45 @@
+[[scenario]]
+name = "codemod-bunker-rounds"
+source = "[design] The round-based zombie survival example, a Luau code mod that builds its map at run time (#8460); with the engine fixes it found: spawned-reference ids in gameplay calls (#8461), references drawn in a Zero-ESP interior (#8463), HUD text align (#8467), created statics fixed (#8470); and the quick melee it asked for (`combat.melee_strike`, #8651) and its weapon motion (`viewmodel.play_motion`, #8654); the game's hotkeys and Pip-Boy held shut during a run (`input.set_control_blocked`, #8669), walls at the windows only the player is stopped by (`player_barrier`, #8670) and the loadout's weapons brought out as a hotkey does (`player_weapons.swap_to`, #8671)."
+note = "The example needs no build. The console starts a run in its Zero-ESP interior, kills round 1's zombies (Rounds_KillAll, the kills credited to the player), then spends points on a wall weapon, the crate and a doorway. God mode keeps the player alive while the zombies break in. 6 kills at 60 points over the starting 500 make 860; with 5000 added, the Varmint Rifle (300), the crate (950) and the doorway (750) leave 3860. Rounds_Bash then makes the quick melee blow through the engine, and Rounds_Drop drops each power-up at the player's feet, where it is taken at once."
+areas = ["codemod", "console", "ai"]
+paths = ["crates/fnv-codemod/**", "engine/nvf-play/src/codemod_p2b1.rs", "engine/nvforever/src/codemod_viewmodel.rs", "engine/nvf-play/src/codemod_barrier.rs", "engine/nvforever/src/codemod_content.rs", "engine/nvf-play/src/codemod_p2c.rs", "engine/nvf-play/src/codemod_p3b.rs", "engine/nvf-play/src/dropped.rs", "engine/nvf-play/src/phys.rs", "engine/nvforever/src/codemod_hud.rs", "engine/nvforever/src/codemod_world_builder.rs", "examples/codemods/bunker-rounds/**"]
+env = { NVFOREVER_HOME = "codemod-bunker-rounds-home", NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_CONSOLE = "12:Rounds_Start;13:close;22:Rounds_KillAll;23:close;26:Rounds_KillAll;27:close;30:Rounds_KillAll;31:close;34:Rounds_KillAll;35:close;36:Rounds_Status;37:Rounds_Points 5000;38:Rounds_Warp varmint;39:close;42:Rounds_Use varmint;43:Rounds_Warp crate;44:close;47:Rounds_Use crate;48:close;53:Rounds_Use crate;54:Rounds_Warp pump-radio;55:close;58:Rounds_Use pump-radio;59:close;62:Rounds_Status;63:close;64:Rounds_Bash;65:close;67:Rounds_Drop ammo;68:Rounds_Drop insta;69:Rounds_Drop double;70:close;72:Rounds_Drop rebuild;73:Rounds_Drop cleanse;74:close" }
+args = ["--play", "--cell", "Goodsprings", "--pos=-68375,4800,8700", "--codemod", "{repo}/examples/codemods/bunker-rounds"]
+run_seconds = 80
+expect = [
+  { text = "bunker-rounds: built the bunker: 53 room, doorway and window pieces, 4 doors, 9 windows, 8 wall weapons", count = 1, label = "the map is built in the bunker" },
+  { re = 'world-builder: baked navmesh region "room-', count = 4, label = "each room gets its navmesh" },
+  { text = "bunker-rounds: round 1: 6 zombies, 30 health", count = 1, label = "round 1 starts" },
+  { re = 'bunker-rounds: a zombie comes in at pump-', min = 6, label = "round 1's zombies spawn at the start room's windows" },
+  { re = 'CrFeralGhoul1A 0xFF[0-9A-F]{6}: created by a script', min = 6, label = "the zombies are made in the world" },
+  { text = "bunker-rounds: round 1 cleared (6 kills)", count = 1, label = "killing them all clears the round" },
+  { text = "Rounds_Status >> \"round 1, 860 points, 0 zombies up, 0 to come, phase between\"", count = 1, label = "kills pay points" },
+  { text = "bunker-rounds: round 2: 10 zombies, 55 health", count = 1, label = "round 2 is bigger and tougher" },
+  { text = "bunker-rounds: bought Varmint Rifle", count = 1, label = "a wall weapon is bought" },
+  { re = 'bunker-rounds: the crate offers the ', count = 1, label = "the crate spins up a weapon" },
+  { re = 'bunker-rounds: took the .* from the crate', count = 1, label = "the crate's weapon is taken" },
+  { text = "bunker-rounds: bought the doorway pump-radio", count = 1, label = "a doorway is bought" },
+  { text = "world-builder: baked navmesh region \"door-pump-radio\"", count = 1, label = "the doorway gets its navmesh" },
+  { re = 'Rounds_Status >> "round 2, 3860 points', count = 1, label = "the purchases cost their prices" },
+  { re = "bunker-rounds: bash 1 \\((pistol whip|rifle bash)\\)", count = 1, label = "the quick melee key's blow is asked for (#8651)" },
+  { re = 'codemod\[bunker-rounds\]: viewmodel motion: 3 keys', count = 1, label = "the bash moves the first-person weapon (#8654)" },
+  { re = 'combat: code mod melee strike \(damage 50, reach \d+\) lands on \d+ actors', count = 1, label = "the engine resolves the blow with the player's swing (#8651)" },
+  { re = 'codemod\[bunker-rounds\]: game control "Menu Mode" blocked', count = 1, label = "a run holds the Pip-Boy shut (#8669)" },
+  { text = "codemod: 9 player walls", min = 1, label = "each window gets a wall only the player is stopped by (#8670)" },
+  { re = 'codemod: weapon swap to 000E3778: ', min = 1, label = "the starting pistol comes out through the hotkeys' swap (#8671)" },
+  { text = "bunker-rounds: took Full Ammo", count = 1, label = "a power-up dropped at the player's feet is taken: Full Ammo" },
+  { text = "bunker-rounds: took One-Hit Kills", count = 1, label = "One-Hit Kills is taken" },
+  { text = "bunker-rounds: took Double Points", count = 1, label = "Double Points is taken" },
+  { text = "bunker-rounds: took Rebuild", count = 1, label = "Rebuild is taken" },
+  { text = "bunker-rounds: took Cleanse", count = 1, label = "Cleanse is taken" },
+  { re = 'collision of dropped 0xFF[0-9A-F]{6} added: meshes\\weapons\\.*\(not dynamic\)', min = 8, label = "the wall weapons (statics) stay on the wall (#8470)" },
+  { re = 'dropped reference 0xFF[0-9A-F]{6} drawn: .* in Interior\(', min = 50, label = "the spawned pieces are drawn in the Zero-ESP interior (#8463)" },
+]
+forbid = ["codemod[bunker-rounds]: gameplay stopped", "codemod[bunker-rounds]: init failed", "bunker-rounds: spawn failed", "bunker-rounds: never arrived", "bunker-rounds: no piece for walls", "bunker-rounds: building failed", "bunker-rounds: swap refused", "bunker-rounds: could not block", "bunker-rounds: no player wall", "bunker-rounds: no power-up model"]
+order = [[
+  { text = "bunker-rounds: built the bunker", label = "the map is built" },
+  { text = "bunker-rounds: round 1 cleared (6 kills)", label = "round 1 is cleared" },
+  { text = "bunker-rounds: bought Varmint Rifle", label = "then the wall weapon" },
+  { text = "bunker-rounds: bought the doorway pump-radio", label = "then the doorway" },
+]]

@@ -85,6 +85,9 @@ pub use audio_live::{
     AudioDecision, CategoryAudioRule, ListenerInfo, SoundId, SoundInfo, SoundStartItem,
 };
 pub use events_v031::{ExtensionEvent, ExtensionEventKind};
+pub use game_controls::ControlState;
+pub use player_melee::MeleeStrike;
+pub use viewmodel::{MotionKey, MotionSpec};
 pub use input_camera_ext::BodyVisibility;
 pub use spatial_query_ext::{Ray, RayFilter};
 pub use world_builder_ext::{Arrival, EnvironmentKind, EnvironmentSpec, TravelState, TravelTicket};

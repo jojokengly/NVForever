@@ -412,3 +412,24 @@ fn picking_the_weapon_in_hand_while_a_swap_waits_calls_it_off() {
     scene.app.update();
     assert_eq!(scene.equipped(), [FIRST]);
 }
+
+/// `player-weapons.swap-to` (#8671): a code mod's swap waits for the weapon in hand to
+/// be put away, as a hotkey's does, and brings its item out drawn.
+#[test]
+fn a_code_mod_swap_puts_the_weapon_away_then_draws_its_item() {
+    let mut scene = Scene::new(true, true);
+    scene.app.world_mut().resource_mut::<WeaponWheel>().mod_swaps.push(SECOND.0);
+    scene.app.update();
+    assert!(!scene.control().weapon_out, "the weapon in hand goes away first");
+    assert_eq!(scene.equipped(), [FIRST]);
+    scene.animation(WeaponAnim { holstering: true, ..default() });
+    scene.app.update();
+    assert_eq!(scene.equipped(), [FIRST], "not while the holster plays");
+    scene.animation(WeaponAnim::default());
+    scene.app.update();
+    assert_eq!(scene.equipped(), [SECOND]);
+    assert!(scene.control().weapon_out, "drawn before the swap, drawn after");
+    // Hotkey 1 still names its own weapon: the mod's item did not take its slot.
+    let hotkeys = scene.app.world().resource::<Hotkeys>();
+    assert_eq!(hotkeys.0[0].map(|s| s.item), Some(FIRST.0));
+}

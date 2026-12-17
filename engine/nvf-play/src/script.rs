@@ -3780,8 +3780,15 @@ pub(crate) fn apply_script_player_heading(
 /// The control groups scripts turned off or on this frame reach the player's controls
 /// (`control::ControlLocks`; the next frame's input obeys them), the log and the trace
 /// (a `controls` line with the groups now disabled).
-fn sync_locks(mut script: ResMut<ScriptState>, mut locks: ResMut<ControlLocks>, mut stats: ResMut<crate::control::LockStats>) {
-    let now = script.locks();
+fn sync_locks(
+    mut script: ResMut<ScriptState>,
+    mut locks: ResMut<ControlLocks>,
+    mut stats: ResMut<crate::control::LockStats>,
+    mods: Option<Res<crate::codemod_p2b::ControlConsumeState>>,
+) {
+    let mut now = script.locks();
+    // A code mod holding Menu Mode shut closes the Pip-Boy's other ways in too (#8669).
+    now.pipboy |= mods.is_some_and(|m| m.is_blocked(crate::bindings::Control::MenuMode));
     if *locks == now {
         return;
     }

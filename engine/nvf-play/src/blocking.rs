@@ -126,6 +126,9 @@ pub struct ActorBlocks {
     /// they were when the attack began, so a lunge moves nobody [design; owner
     /// 2026-10-11: a dog gets into range and bites, it does not push the player around].
     pub attacking: std::collections::HashSet<u32>,
+    /// Code mods' walls only the player is stopped by (`crate::codemod_barrier`, #8670):
+    /// clipped against after the walking actors, before the player.
+    pub player_walls: Vec<Block>,
     /// Actors their attack clip carries (nvforever `attack_anims`, `residents`): their
     /// characters are stopped by the blocks as any walk is, but push nobody aside
     /// ([`clip_pushing_nobody`]) [design: a lunge stops at the player, as a bite does

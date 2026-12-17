@@ -1271,6 +1271,11 @@ impl Phase2cBridge {
 }
 
 impl Phase2cHost for Phase2cBridge {
+    fn resolve_world_ref(&self, ref_id: u32) -> u32 {
+        // The inherent lookup: its map from the ids `spawn-world-ref` hands out (#8461).
+        Phase2cBridge::resolve_world_ref(self, ref_id)
+    }
+
     fn allocate_runtime_form(
         &self,
         mod_id: &str,
@@ -2104,7 +2109,7 @@ pub(crate) fn sync_phase2c_world(
                     st.retire_spawned_ref(ref_id);
                 }
             }
-            for ref_id in despawns {
+            for &ref_id in &despawns {
                 let actor = FormId(ref_id);
                 let _ = rt.game.world.set_enabled(actor, false);
                 rt.game.set_mod_companion(actor, false);
@@ -2246,6 +2251,13 @@ pub(crate) fn sync_phase2c_world(
                 }
             }
         });
+    }
+    // A released reference is gone from physics too, not only from the drawing, which polls
+    // what is present: its collision follows a `RefChanged` (`phys::sync_ref`, #8647).
+    if let Some(changed) = changed.as_mut() {
+        for &ref_id in &despawns {
+            changed.write(crate::RefChanged::new(ref_id));
+        }
     }
 
     // 4. Play any queued `say-line` voice clips + load optional sibling Rhubarb `.lip.json`
@@ -2821,6 +2833,25 @@ mod tests {
             InstanceGeneration(generation),
             TierKind::Gameplay,
         )
+    }
+
+    /// A reference the sync disables for a released handle is reported changed, so physics
+    /// drops its collision too (#8647: released window planks left an invisible wall).
+    #[test]
+    fn released_references_are_reported_changed_for_their_collision() {
+        use bevy::ecs::system::RunSystemOnce;
+        let dir = tempfile::tempdir().unwrap();
+        let bridge = Phase2cBridge::default();
+        let mut world = build_actor_play_world(dir.path(), &bridge);
+        world.init_resource::<Messages<crate::RefChanged>>();
+        bridge.state.lock().unwrap().pending_despawn_refs.push(SYNC_NPC_REF);
+        world.run_system_once(sync_phase2c_world).unwrap();
+        let changed: Vec<u32> = world
+            .resource::<Messages<crate::RefChanged>>()
+            .iter_current_update_messages()
+            .map(|m| m.form_id)
+            .collect();
+        assert_eq!(changed, [SYNC_NPC_REF]);
     }
 
     #[test]

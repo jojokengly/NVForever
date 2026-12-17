@@ -157,6 +157,9 @@ pub struct WeaponWheel {
     closed_now: bool,
     /// The clock's full slowing was logged since it opened.
     told_slow: bool,
+    /// Weapons code mods asked the player to swap to (`player-weapons.swap-to`, #8671),
+    /// taken by the next `read`.
+    mod_swaps: Vec<u32>,
 }
 
 impl WeaponWheel {
@@ -355,7 +358,7 @@ impl Plugin for WeaponWheelPlugin {
             .init_resource::<Hotkeys>()
             .init_resource::<WheelStats>()
             .insert_resource(WheelAid { steps, ..default() })
-            .add_systems(Update, (run_aid, read).chain().in_set(PlaySet::Input).in_set(WheelRead).before(crate::control::read_controls))
+            .add_systems(Update, (run_aid, take_codemod_swaps, read).chain().in_set(PlaySet::Input).in_set(WheelRead).before(crate::control::read_controls))
             .add_systems(Last, report);
         crate::save::add_save_hook(app, hotkeys::SAVE_HOOK);
         draw::build(app);
@@ -487,12 +490,16 @@ fn read(
     // A swap waiting for the weapon in hand to go away: the clips of the last frame say
     // whether it has (`crate::combat::WeaponAnim`; no body to time it: at once).
     let away = anim.as_deref().is_none_or(|a| !a.ready && !a.drawing && !a.holstering);
+    // A code mod's swap waits as a hotkey's does, its item in a slot of its own (#8671).
+    let mod_item = wheel.swap.item;
+    let mod_slots = mod_item.map(mod_hotkeys);
+    let hotkeys_now: &Hotkeys = mod_slots.as_ref().unwrap_or(&hotkeys);
     match wheel.swap.step(clock.delta_secs(), control.weapon_out, away) {
         Some(SwapStep::Equip(n, redraw)) => {
-            match slot_unmet(&hotkeys, n, &mut sim, script.as_deref_mut()) {
+            match slot_unmet(hotkeys_now, n, &mut sim, script.as_deref_mut()) {
                 Some(why) => info!("hotkeys: slot {}: refused, {why} (tweak)", n + 1),
                 None => {
-                    act(n, &hotkeys, &mut sim, &mut control, &mut used, &mut sounds, &mut wheel.swap, script.as_deref_mut(), true, away, toggle_in_hand, quiet);
+                    act(n, hotkeys_now, &mut sim, &mut control, &mut used, &mut sounds, &mut wheel.swap, script.as_deref_mut(), true, away, toggle_in_hand, quiet);
                 }
             }
             // A weapon drawn at the press stays drawn across the swap: the new one, or
@@ -508,6 +515,14 @@ fn read(
             info!("hotkeys: slot {}: the weapon in hand drawn during the swap: put away again, the new one drawn after", n + 1);
         }
         None => {}
+    }
+    for item in std::mem::take(&mut wheel.mod_swaps) {
+        let slots = mod_hotkeys(item);
+        let line = act(0, &slots, &mut sim, &mut control, &mut used, &mut sounds, &mut wheel.swap, script.as_deref_mut(), false, away, false, quiet);
+        if wheel.swap.slot.is_some() {
+            wheel.swap.item = Some(item);
+        }
+        info!("codemod: weapon swap to {item:08X}: {line}");
     }
     // The player's tweak: holding a hotkey does not open the wheel [design: docs/design/tweaks.md].
     let mut f = Frame { dt: real.delta_secs(), no_hold_open: tweaks.as_ref().is_some_and(|t| t.no_hotkey_wheel), ..default() };
@@ -682,6 +697,20 @@ fn sound_of(slot: Option<Slot>, outcome: &Used) -> Option<UiEvent> {
     }
 }
 
+/// The slots a code mod's swap uses: its item alone, in slot 1 (#8671).
+fn mod_hotkeys(item: u32) -> Hotkeys {
+    let mut slots = [None; SLOTS];
+    slots[0] = Some(hotkeys::Slot::new(item, 0));
+    Hotkeys(slots, true)
+}
+
+/// `player-weapons.swap-to` (#8671): the mods' swaps, for the next `read`.
+fn take_codemod_swaps(bridge: Option<Res<crate::codemod_p2b1::Phase2b1Bridge>>, mut wheel: ResMut<WeaponWheel>) {
+    if let Some(bridge) = bridge {
+        wheel.mod_swaps.extend(bridge.drain_weapon_swaps().into_iter().map(|(_, item)| item));
+    }
+}
+
 /// Use slot `n` (a tap, or the wheel let go on it); returns what happened. `put_away`:
 /// a waiting swap whose weapon in hand has just gone away (`SwapWait`).
 #[allow(clippy::too_many_arguments)]
@@ -786,6 +815,8 @@ const SWAP_WAIT_MAX: f32 = 4.0;
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 struct SwapWait {
     slot: Option<usize>,
+    /// The waiting swap is a code mod's, to this item, not a hotkey slot's (#8671).
+    item: Option<u32>,
     /// Game seconds since the first pick of this swap: a later pick does not restart it,
     /// so pressing again cannot keep a swap waiting past [`SWAP_WAIT_MAX`] (#5419).
     waited: f32,
@@ -817,6 +848,7 @@ impl SwapWait {
         let waiting = self.slot.is_some();
         *self = SwapWait {
             slot: Some(n),
+            item: None,
             waited: if waiting { self.waited } else { 0.0 },
             redraw: drawn || (waiting && self.redraw),
             ready_pressed: false,

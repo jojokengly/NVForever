@@ -251,6 +251,14 @@ impl EventKindV02 {
     }
 }
 
+/// A game control's state this frame (`game-controls.control-state`, #8650).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ControlState {
+    pub pressed: bool,
+    pub just_pressed: bool,
+    pub just_released: bool,
+}
+
 /// Maximum rays accepted by a single `spatial-query.raycast-batch` call.
 pub const MAX_RAYCAST_BATCH: usize = 64;
 
@@ -720,6 +728,12 @@ pub trait Phase2bHost: Send + Sync {
         0
     }
 
+    /// A game control's state this frame, by its INI name (`game-controls.control-state`,
+    /// #8650). `None`: no game control has that name. Without an engine nothing is pressed.
+    fn control_state(&self, _name: &str) -> Option<ControlState> {
+        Some(ControlState::default())
+    }
+
     fn is_action_pressed(&self, _owner: &OwnerScope, _name: &str) -> bool {
         false
     }
@@ -824,6 +838,8 @@ pub struct RecordingPhase2bHost {
 
 #[derive(Debug, Default)]
 struct RecordingState {
+    /// The game controls `control_state` knows, by name (case ignored).
+    controls: Vec<(String, ControlState)>,
     velocity: [f32; 3],
     sweep_hit: Option<SweepHit>,
     ledge_hit: Option<LedgeHit>,
@@ -846,6 +862,13 @@ struct RecordingState {
 }
 
 impl RecordingPhase2bHost {
+    /// A game control `control_state` answers for; any other name is unknown.
+    pub fn set_control(&self, name: &str, state: ControlState) {
+        let mut g = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        g.controls.retain(|(n, _)| !n.eq_ignore_ascii_case(name));
+        g.controls.push((name.to_string(), state));
+    }
+
     pub fn set_velocity_fixture(&self, v: [f32; 3]) {
         self.state.lock().unwrap_or_else(PoisonError::into_inner).velocity = v;
     }
@@ -1019,6 +1042,11 @@ impl Phase2bHost for RecordingPhase2bHost {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .radial_count
+    }
+
+    fn control_state(&self, name: &str) -> Option<ControlState> {
+        let g = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        g.controls.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, st)| *st)
     }
 
     fn is_action_pressed(&self, _owner: &OwnerScope, _name: &str) -> bool {

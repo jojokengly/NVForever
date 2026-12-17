@@ -1,0 +1,42 @@
+id = "bunker-rounds"
+name = "Bunker Rounds"
+version = "0.1.0"
+api = "0.3.1"
+runtime = "luau"
+scripts = ["layout.luau", "main.luau"]
+authors = ["NVForever Examples"]
+license = "MIT OR Apache-2.0"
+description = "Round-based zombie survival in a small bunker built at run time from the game's own Utility kit pieces: barriers to rebuild, doors to buy, wall weapons, a mystery crate, rounds and points. Start a run with Rounds_Start in the console."
+permissions = [
+    "events",
+    "game.read",
+    "game.write",
+    "content.define",
+    "world.build",
+    "ai.control",
+    "ui.overlay",
+    "input.bind",
+    "combat.write",
+    "audio.play",
+    "anim.play",
+    "vfx.draw",
+    "script.functions",
+    "net.sync",
+]
+script-permissions = [
+    "events",
+    "game.read",
+    "game.write",
+    "content.define",
+    "world.build",
+    "ai.control",
+    "ui.overlay",
+    "input.bind",
+    "combat.write",
+    "audio.play",
+    "anim.play",
+    "vfx.draw",
+    "script.functions",
+    "net.sync",
+]
+function-prefix = "Rounds_"

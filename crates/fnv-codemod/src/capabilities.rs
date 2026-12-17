@@ -114,7 +114,7 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     v01(
         "game.write",
         "Change the game world",
-        &["refs", "actors", "inventory", "quests", "globals", "script"],
+        &["refs", "actors", "inventory", "quests", "globals", "script", "player-weapons"],
     ),
     v01(
         "events",
@@ -151,14 +151,14 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     v02(
         "combat.write",
         "Modify combat damage and spawn projectiles",
-        &["combat-pipeline"],
+        &["combat-pipeline", "player-melee"],
     ),
     v02(
         "content.define",
         "Add items, actors and world objects",
         &["content", "quests-world", "rpg-economy", "status-effects"],
     ),
-    v02("ai.control", "Direct actors and companions", &["ai-patrols"]),
+    v02("ai.control", "Direct actors and companions", &["ai-patrols", "ai-pursuit"]),
     v02("dialogue.write", "Add dialogue", &["dialogue-audio"]),
     v02("vehicles.control", "Spawn and drive vehicles", &["vehicles"]),
     v03(
@@ -401,6 +401,12 @@ const V031_GATED: &[&str] = &[
     "actor-query",
     "render-ext",
     "audio-live",
+    "game-controls",
+    "player-melee",
+    "viewmodel",
+    "ai-pursuit",
+    "player-barrier",
+    "player-weapons",
 ];
 
 /// Interfaces in `nvforever:api@0.4.0` that need no manifest token

@@ -114,6 +114,21 @@ fn justify_for(align: TextAlign) -> Justify {
     }
 }
 
+/// Places a text's node: `x` is where the align puts the text, its left edge, its middle
+/// or its right edge (#8467). The node of a centered text spans the screen's width round
+/// `x`, so its lines are centered there.
+fn place_text(node: &mut Node, spec: &HudTextSpec) {
+    let (left, right, width) = match spec.align {
+        TextAlign::Left => (Val::Percent(spec.x * 100.0), Val::Auto, Val::Auto),
+        TextAlign::Center => (Val::Percent(spec.x * 100.0 - 50.0), Val::Auto, Val::Percent(100.0)),
+        TextAlign::Right => (Val::Auto, Val::Percent((1.0 - spec.x) * 100.0), Val::Auto),
+    };
+    node.left = left;
+    node.right = right;
+    node.width = width;
+    node.top = Val::Percent(spec.y * 100.0);
+}
+
 fn ensure_root(commands: &mut Commands, state: &mut CodemodHudState, shown: bool) -> Entity {
     if let Some(root) = state.root {
         return root;
@@ -296,13 +311,13 @@ fn spawn_bar(commands: &mut Commands, root: Entity, spec: &HudBarSpec) -> (Entit
 }
 
 fn spawn_text(commands: &mut Commands, root: Entity, spec: &HudTextSpec) -> Entity {
+    let mut node = Node {
+        position_type: PositionType::Absolute,
+        ..default()
+    };
+    place_text(&mut node, spec);
     let mut e = commands.spawn((
-        Node {
-            position_type: PositionType::Absolute,
-            left: Val::Percent(spec.x * 100.0),
-            top: Val::Percent(spec.y * 100.0),
-            ..default()
-        },
+        node,
         Text::new(spec.text.clone()),
         TextFont {
             font_size: FontSize::Px(spec.font_size),
@@ -694,8 +709,7 @@ pub fn drive_codemod_hud(
                     if let Some(entry) = state.elements.get_mut(&(owner, token)) {
                         entry.remaining_ttl = spec.ttl_secs;
                         if let Ok((mut node, _, _, mut z)) = node_q.get_mut(entry.entity) {
-                            node.left = Val::Percent(spec.x * 100.0);
-                            node.top = Val::Percent(spec.y * 100.0);
+                            place_text(&mut node, &spec);
                             z.0 = spec.z_order;
                         }
                         if let Ok((mut txt, mut font, mut color, mut layout)) =
@@ -764,7 +778,15 @@ pub fn drive_codemod_hud(
                     );
                     state.elements_spawned += 1;
                 }
-                Phase2b1Command::SpawnProjectile { .. } => {}
+                Phase2b1Command::SpawnProjectile { .. }
+                | Phase2b1Command::MeleeStrike { .. }
+                | Phase2b1Command::PlayViewMotion { .. }
+                | Phase2b1Command::StopViewMotions { .. }
+                | Phase2b1Command::SetAiApproach { .. }
+                | Phase2b1Command::SetControlBlocked { .. }
+                | Phase2b1Command::SetPlayerWall { .. }
+                | Phase2b1Command::RemovePlayerWall { .. }
+                | Phase2b1Command::SwapWeapon { .. } => {}
             },
             Phase2b1Action::Scope(event) => match event {
                 ScopeEvent::HandlesReleased { owner, released } => {

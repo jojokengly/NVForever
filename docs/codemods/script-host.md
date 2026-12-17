@@ -41,6 +41,12 @@ are unstable until a named release freezes them.
    `HelloScript_Add 2 3` in the console to get `5`. Its call count follows
    the save. Use `fnvtool codemod list` to inspect discovery.
 
+For a larger example on `api = "0.3.1"`, read
+[bunker-rounds](../../examples/codemods/bunker-rounds/). It is a round-based zombie
+mode that builds its map at run time from the game's own pieces, in a Zero-ESP interior
+with baked navmesh. It uses spawned creatures under AI orders, a key bound by the mod and
+HUD prompts.
+
 After the example works, set your mod's ID, name, author, and description.
 Rename the folder to match the new ID. If you change `function-prefix` to
 `MyScript_`, register `MyScript_Add` in `main.lua` and run
@@ -124,10 +130,11 @@ Wasm link-time import completeness).
   actor reference after spawning. Aggression changes do not cancel forced
   combat or erase grudges.
 - Request `game.read` for read operations on `globals`, `quests`,
-  `actors`, and `inventory`, and for `forms.resolve(plugin, local_id)`
+  `actors`, `inventory` and `refs` (`refs.position(id)` and the rest, #8681), and for `forms.resolve(plugin, local_id)`
   and `forms.by_editor_id(name)`. Request `game.write` for operations
   such as `globals.set(id, value)`, `quests.set_stage(id, stage)`,
-  `actors.set_av(id, av, value)`, or `inventory.add(holder, item, count)`.
+  `actors.set_av(id, av, value)`, `refs.set_position(id, {x, y, z})` or
+  `inventory.add(holder, item, count)`.
   Member names follow the [WIT interfaces](../../schemas/codemod/wit/world.wit)
   with underscores in place of hyphens. `forms.value(id)` constructs a
   tagged form value for passing through the script boundary.

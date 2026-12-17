@@ -2,8 +2,8 @@
 use crate::payload;
 use mlua::{BorrowedStr, Error, Lua, LuaString, Result, Table, Value};
 use nvforever_codemod::{
-    actors, config, events, globals, hooks, inventory, log, quests, random, script, storage, types,
-    ui,
+    actors, config, events, globals, hooks, inventory, log, quests, random, refs, script, storage,
+    types, ui,
 };
 
 fn host<T>(result: std::result::Result<T, types::Error>) -> Result<T> {
@@ -371,6 +371,55 @@ fn install_game(lua: &Lua, env: &Table) -> Result<()> {
         lua.create_function(|_, (id, target): (u32, u32)| host(actors::start_combat(id, target)))?,
     )?;
     env.set("actors", actors_tbl)?;
+
+    // `refs` (#8681): the WIT interface, positions and angles as `{x, y, z}`.
+    fn vec3_out(lua: &Lua, v: types::Vec3) -> Result<Table> {
+        let t = lua.create_table()?;
+        t.set("x", v.x)?;
+        t.set("y", v.y)?;
+        t.set("z", v.z)?;
+        Ok(t)
+    }
+    fn vec3_in(t: &Table) -> Result<types::Vec3> {
+        let get = |k: &str| -> Result<f32> {
+            let v: f64 = t.get(k)?;
+            if !v.is_finite() {
+                return Err(Error::runtime(format!("{k} must be finite")));
+            }
+            Ok(v as f32)
+        };
+        Ok(types::Vec3 { x: get("x")?, y: get("y")?, z: get("z")? })
+    }
+    let refs_tbl = lua.create_table()?;
+    refs_tbl.set("base", lua.create_function(|_, r: u32| host(refs::base(r)))?)?;
+    refs_tbl.set("position", lua.create_function(|lua, r: u32| vec3_out(lua, host(refs::position(r))?))?)?;
+    refs_tbl.set("angle", lua.create_function(|lua, r: u32| vec3_out(lua, host(refs::angle(r))?))?)?;
+    refs_tbl.set("cell", lua.create_function(|_, r: u32| host(refs::cell(r)))?)?;
+    refs_tbl.set("is_disabled", lua.create_function(|_, r: u32| Ok(refs::is_disabled(r)))?)?;
+    refs_tbl.set("is_3d_loaded", lua.create_function(|_, r: u32| Ok(refs::is_3d_loaded(r)))?)?;
+    refs_tbl.set("distance", lua.create_function(|_, (a, b): (u32, u32)| host(refs::distance(a, b)))?)?;
+    refs_tbl.set(
+        "move_to",
+        lua.create_function(|_, (r, target, offset): (u32, u32, Option<Table>)| {
+            let offset = match offset {
+                Some(t) => vec3_in(&t)?,
+                None => types::Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+            };
+            host(refs::move_to(r, target, offset))
+        })?,
+    )?;
+    refs_tbl.set(
+        "set_position",
+        lua.create_function(|_, (r, p): (u32, Table)| host(refs::set_position(r, vec3_in(&p)?)))?,
+    )?;
+    refs_tbl.set("enable", lua.create_function(|_, (r, fade): (u32, Option<bool>)| host(refs::enable(r, fade.unwrap_or(false))))?)?;
+    refs_tbl.set("disable", lua.create_function(|_, (r, fade): (u32, Option<bool>)| host(refs::disable(r, fade.unwrap_or(false))))?)?;
+    refs_tbl.set(
+        "place_at",
+        lua.create_function(|_, (base, at, count): (u32, u32, Option<i32>)| host(refs::place_at(base, at, count.unwrap_or(1))))?,
+    )?;
+    refs_tbl.set("player", lua.create_function(|_, ()| Ok(refs::player()))?)?;
+    env.set("refs", refs_tbl)?;
 
     let inv_tbl = lua.create_table()?;
     inv_tbl.set(

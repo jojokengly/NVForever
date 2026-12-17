@@ -18,8 +18,9 @@ use mlua::{
 use nvforever_codemod::v02::{audio_3d, SoundSource};
 use nvforever_codemod::v03::{world_sim, ReverbZoneShape, ReverbZoneSpec};
 use nvforever_codemod::v031::{
-    anim_ik_ext, assets, audio_3d_ext, audio_live, events_v031, input_camera_ext,
-    spatial_query_ext, world_builder_ext, world_sim_ext, Arrival, AssetBudgetSnapshot, AssetKind,
+    anim_ik_ext, assets, audio_3d_ext, audio_live, events_v031, game_controls, input_camera_ext,
+    player_melee, spatial_query_ext, viewmodel, world_builder_ext, world_sim_ext, ai_pursuit,
+    player_barrier, player_weapons, Arrival, AssetBudgetSnapshot, AssetKind,
     AssetRequest, AssetState, AssetTicket, AudioDecision, BodyVisibility, CategoryAudioRule,
     CustomReverbZoneSpec, EnvironmentKind, EnvironmentSpec, ExtensionEvent, ExtensionEventKind,
     FailureReason, InitialAudioDecision, ListenerInfo, PlaySoundOptions, Ray, RayFilter,
@@ -813,6 +814,7 @@ pub fn install(lua: &Lua) -> Result<()> {
 
     install_audio_v031(lua, &globals)?;
     install_spatial_v031(lua, &globals)?;
+    install_controls_and_melee_v031(lua, &globals)?;
     install_world_sim_v031(lua, &globals)?;
     install_audio_live_v031(lua, &globals)?;
 
@@ -1244,6 +1246,127 @@ fn install_audio_v031(lua: &Lua, globals: &Table) -> Result<()> {
             }
         })?,
     )?;
+    Ok(())
+}
+
+/// `input.control_state(name)` (`game-controls.state`, #8650) and
+/// `combat.melee_strike{damage, reach?}` (`player-melee.strike`, #8651).
+fn install_controls_and_melee_v031(lua: &Lua, globals: &Table) -> Result<()> {
+    let input: Table = globals.get("input")?;
+    input.set(
+        "control_state",
+        lua.create_function(|lua, name: String| match game_controls::state(&name) {
+            Ok(st) => {
+                let out = lua.create_table()?;
+                out.set("pressed", st.pressed)?;
+                out.set("just_pressed", st.just_pressed)?;
+                out.set("just_released", st.just_released)?;
+                Ok(MultiValue::from_iter([Value::Table(out)]))
+            }
+            Err(error) => multi_err(lua, error),
+        })?,
+    )?;
+    let combat: Table = globals.get("combat")?;
+    combat.set(
+        "melee_strike",
+        lua.create_function(|lua, t: Table| {
+            let damage = checked_f32(&t.get::<Value>("damage")?, "damage")?;
+            let reach = match t.get::<Value>("reach")? {
+                Value::Nil => None,
+                v => Some(checked_f32(&v, "reach")?),
+            };
+            let delay = match t.get::<Value>("delay")? {
+                Value::Nil => None,
+                v => Some(checked_f32(&v, "delay")?),
+            };
+            match player_melee::strike(player_melee::MeleeStrike { damage, reach, delay }) {
+                Ok(()) => multi_ok_unit(),
+                Err(error) => multi_err(lua, error),
+            }
+        })?,
+    )?;
+    // `viewmodel.play_motion{keys = {{time, offset, turn}, ...}, settle}` and
+    // `viewmodel.stop_motions()` (#8654).
+    let vm = lua.create_table()?;
+    vm.set(
+        "play_motion",
+        lua.create_function(|lua, t: Table| {
+            let mut keys = Vec::new();
+            for item in t.get::<Table>("keys")?.sequence_values::<Table>() {
+                let k = item?;
+                keys.push(viewmodel::MotionKey {
+                    time: checked_f32(&k.get::<Value>("time")?, "time")?,
+                    offset: parse_vec3_value(&k.get::<Value>("offset")?, "offset")?,
+                    turn: parse_vec3_value(&k.get::<Value>("turn")?, "turn")?,
+                });
+            }
+            let settle = match t.get::<Value>("settle")? {
+                Value::Nil => 0.0,
+                v => checked_f32(&v, "settle")?,
+            };
+            match viewmodel::play_motion(&viewmodel::MotionSpec { keys, settle }) {
+                Ok(()) => multi_ok_unit(),
+                Err(error) => multi_err(lua, error),
+            }
+        })?,
+    )?;
+    vm.set(
+        "stop_motions",
+        lua.create_function(|lua, ()| match viewmodel::stop_motions() {
+            Ok(()) => multi_ok_unit(),
+            Err(error) => multi_err(lua, error),
+        })?,
+    )?;
+    globals.set("viewmodel", vm)?;
+    // `input.set_control_blocked(name, blocked)` (#8669).
+    input.set(
+        "set_control_blocked",
+        lua.create_function(|lua, (name, blocked): (String, bool)| match game_controls::set_blocked(&name, blocked) {
+            Ok(()) => multi_ok_unit(),
+            Err(error) => multi_err(lua, error),
+        })?,
+    )?;
+    // `ai.set_approach(actor, ring)` (#8668), beside the 0.2 orders.
+    let set_approach = lua.create_function(|lua, (actor, ring): (u32, f32)| match ai_pursuit::set_approach(actor, ring) {
+        Ok(()) => multi_ok_unit(),
+        Err(error) => multi_err(lua, error),
+    })?;
+    for name in ["ai", "ai_patrols"] {
+        if let Some(t) = globals.get::<Option<Table>>(name)? {
+            t.set("set_approach", set_approach.clone())?;
+        }
+    }
+    // `player_barrier.set_wall(key, a, b, bottom, top)` / `remove_wall(key)` (#8670).
+    let barrier = lua.create_table()?;
+    barrier.set(
+        "set_wall",
+        lua.create_function(|lua, (key, a, b, bottom, top): (String, Value, Value, f32, f32)| {
+            let a = parse_vec3_value(&a, "a")?;
+            let b = parse_vec3_value(&b, "b")?;
+            match player_barrier::set_wall(&key, a, b, bottom, top) {
+                Ok(()) => multi_ok_unit(),
+                Err(error) => multi_err(lua, error),
+            }
+        })?,
+    )?;
+    barrier.set(
+        "remove_wall",
+        lua.create_function(|lua, key: String| match player_barrier::remove_wall(&key) {
+            Ok(()) => multi_ok_unit(),
+            Err(error) => multi_err(lua, error),
+        })?,
+    )?;
+    globals.set("player_barrier", barrier)?;
+    // `player_weapons.swap_to(item)` (#8671).
+    let weapons = lua.create_table()?;
+    weapons.set(
+        "swap_to",
+        lua.create_function(|lua, item: u32| match player_weapons::swap_to(item) {
+            Ok(()) => multi_ok_unit(),
+            Err(error) => multi_err(lua, error),
+        })?,
+    )?;
+    globals.set("player_weapons", weapons)?;
     Ok(())
 }
 

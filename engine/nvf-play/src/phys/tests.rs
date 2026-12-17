@@ -925,6 +925,18 @@ fn statics_never_move_whatever_their_model_says() {
     assert_eq!(tallies.len(), 1);
 }
 
+/// A static made at run time is fixed as a placed one is (#8470); a moveable static or an
+/// item made at run time stays loose, and a static with nothing dynamic is left alone.
+#[test]
+fn created_statics_never_move_either() {
+    let model = || vec![object(10.0, Motion::Dynamic), object(5.0, Motion::Keyframed)];
+    let fixed = super::created_static_fixed(Some(*b"STAT"), &model()).expect("a STAT's dynamic body is fixed");
+    assert_eq!(fixed.iter().map(|o| o.motion).collect::<Vec<_>>(), [Motion::Static, Motion::Keyframed]);
+    assert!(super::created_static_fixed(Some(*b"MSTT"), &model()).is_none());
+    assert!(super::created_static_fixed(Some(*b"WEAP"), &model()).is_none());
+    assert!(super::created_static_fixed(Some(*b"STAT"), &[object(5.0, Motion::Static)]).is_none());
+}
+
 /// A clutter skeleton's collision lies in the pose its `XRGD` stores, as its drawing does
 /// (playtest list 5 item 71): a torso standing 69 up with a skull 45 above it, laid on its
 /// back 10 above the floor, puts the skull 45 along the floor, not over the torso.

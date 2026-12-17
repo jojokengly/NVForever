@@ -49,6 +49,29 @@ pub const MAX_PROJECTILE_IMPACT_RADIUS: f32 = 2_000.0;
 pub const MIN_PROJECTILE_LIFETIME_SECS: f32 = 0.05;
 pub const MAX_PROJECTILE_LIFETIME_SECS: f32 = 60.0;
 pub const MAX_PROJECTILES_PER_MOD: usize = 64;
+/// Most damage one `player-melee.strike` blow may deal [design].
+pub const MAX_MELEE_STRIKE_DAMAGE: f32 = 10_000.0;
+/// Longest reach a `player-melee.strike` may ask for, in game units [design].
+pub const MAX_MELEE_STRIKE_REACH: f32 = 1_000.0;
+/// Most `player-melee.strike` calls one mod may queue between two combat steps [design].
+pub const MAX_MELEE_STRIKES_PER_STEP: usize = 4;
+/// Longest wait a `player-melee.strike` may ask for before its blow lands, seconds [design].
+pub const MAX_MELEE_STRIKE_DELAY: f32 = 2.0;
+/// `viewmodel.play-motion` limits [design]: keys, the last key's time (s), how far the
+/// arms may move (game units), how far they may turn (degrees, each axis), the settle (s),
+/// and how many of one mod's motions play at once.
+pub const MAX_VIEW_MOTION_KEYS: usize = 16;
+pub const MAX_VIEW_MOTION_SECONDS: f32 = 5.0;
+pub const MAX_VIEW_MOTION_OFFSET: f32 = 64.0;
+pub const MAX_VIEW_MOTION_TURN_DEG: f32 = 90.0;
+pub const MAX_VIEW_MOTION_SETTLE: f32 = 2.0;
+pub const MAX_VIEW_MOTIONS_PER_MOD: usize = 4;
+/// `ai-pursuit.set-approach`: the widest ring, game units (#8668).
+pub const MAX_APPROACH_RING: f32 = 1000.0;
+/// `player-barrier`: walls per mod, the longest wall and key (#8670).
+pub const MAX_PLAYER_WALLS_PER_MOD: usize = 256;
+pub const MAX_PLAYER_WALL_LENGTH: f32 = 2000.0;
+pub const MAX_PLAYER_WALL_KEY: usize = 64;
 
 // ---------------------------------------------------------------------------
 // Domain Types — `hud-overlay`
@@ -468,6 +491,149 @@ pub fn validate_radial_menu_spec(spec: &RadialMenuSpec) -> Result<RadialMenuSpec
     })
 }
 
+/// A `player-melee.strike` request: the player strikes once, with no weapon (#8651).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MeleeStrikeSpec {
+    pub damage: f32,
+    /// None: the player's own melee reach.
+    pub reach: Option<f32>,
+    /// Seconds before the blow lands; None: at once.
+    pub delay: Option<f32>,
+}
+
+/// Damage finite and in `0..=10000`; a reach, when given, finite and in `1..=1000`.
+pub fn validate_melee_strike(spec: &MeleeStrikeSpec) -> Result<(), String> {
+    if !spec.damage.is_finite() || !(0.0..=MAX_MELEE_STRIKE_DAMAGE).contains(&spec.damage) {
+        return Err(format!("melee strike damage must be finite and in 0..={MAX_MELEE_STRIKE_DAMAGE}"));
+    }
+    if let Some(r) = spec.reach {
+        if !r.is_finite() || !(1.0..=MAX_MELEE_STRIKE_REACH).contains(&r) {
+            return Err(format!("melee strike reach must be finite and in 1..={MAX_MELEE_STRIKE_REACH}"));
+        }
+    }
+    if let Some(d) = spec.delay {
+        if !d.is_finite() || !(0.0..=MAX_MELEE_STRIKE_DELAY).contains(&d) {
+            return Err(format!("melee strike delay must be finite and in 0..={MAX_MELEE_STRIKE_DELAY}"));
+        }
+    }
+    Ok(())
+}
+
+/// One pose of a `viewmodel.play-motion` motion (#8654).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ViewMotionKey {
+    /// Seconds from the motion's start.
+    pub time: f32,
+    /// Game units in the view's frame: x right, y ahead, z up.
+    pub offset: [f32; 3],
+    /// Degrees about the eye: x pitch (up), y roll, z yaw (to the left).
+    pub turn: [f32; 3],
+}
+
+/// A `viewmodel.play-motion` motion: from rest through the keys, then `settle` seconds
+/// back to rest (#8654).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ViewMotionSpec {
+    pub keys: Vec<ViewMotionKey>,
+    pub settle: f32,
+}
+
+impl ViewMotionSpec {
+    /// The motion's whole length, seconds: the last key's time plus the settle.
+    pub fn length(&self) -> f32 {
+        self.keys.last().map_or(0.0, |k| k.time) + self.settle
+    }
+
+    /// The pose at `t` seconds in: (offset, turn in degrees), eased (smoothstep) between
+    /// rest at 0, each key, and rest again `settle` after the last key.
+    pub fn pose_at(&self, t: f32) -> ([f32; 3], [f32; 3]) {
+        let rest = ViewMotionKey { time: 0.0, offset: [0.0; 3], turn: [0.0; 3] };
+        let end = ViewMotionKey { time: self.length(), ..rest };
+        let mut prev = rest;
+        for next in self.keys.iter().copied().chain(std::iter::once(end)) {
+            if t <= next.time {
+                let span = next.time - prev.time;
+                let u = if span > 0.0 { ((t - prev.time) / span).clamp(0.0, 1.0) } else { 1.0 };
+                let e = u * u * (3.0 - 2.0 * u);
+                let mix = |a: [f32; 3], b: [f32; 3]| [a[0] + (b[0] - a[0]) * e, a[1] + (b[1] - a[1]) * e, a[2] + (b[2] - a[2]) * e];
+                return (mix(prev.offset, next.offset), mix(prev.turn, next.turn));
+            }
+            prev = next;
+        }
+        ([0.0; 3], [0.0; 3])
+    }
+}
+
+/// An approach ring: 0 (clears) up to [`MAX_APPROACH_RING`], finite (#8668).
+pub fn validate_approach_ring(ring: f32) -> Result<(), String> {
+    if !ring.is_finite() || !(0.0..=MAX_APPROACH_RING).contains(&ring) {
+        return Err(format!("ring must be 0..={MAX_APPROACH_RING}"));
+    }
+    Ok(())
+}
+
+/// A wall only the player is stopped by (`player-barrier.set-wall`, #8670): its ends'
+/// x and y, its bottom and top heights. Game units.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlayerWallSpec {
+    pub a: [f32; 2],
+    pub b: [f32; 2],
+    pub bottom: f32,
+    pub top: f32,
+}
+
+/// A wall key of 1..=[`MAX_PLAYER_WALL_KEY`] characters.
+pub fn validate_player_wall_key(key: &str) -> Result<(), String> {
+    if key.is_empty() || key.chars().count() > MAX_PLAYER_WALL_KEY {
+        return Err(format!("wall key must be 1..={MAX_PLAYER_WALL_KEY} characters"));
+    }
+    Ok(())
+}
+
+/// Finite; at most [`MAX_PLAYER_WALL_LENGTH`] long; top above bottom.
+pub fn validate_player_wall(key: &str, wall: &PlayerWallSpec) -> Result<(), String> {
+    validate_player_wall_key(key)?;
+    let all = [wall.a[0], wall.a[1], wall.b[0], wall.b[1], wall.bottom, wall.top];
+    if all.iter().any(|v| !v.is_finite()) {
+        return Err("wall values must be finite".into());
+    }
+    if (wall.b[0] - wall.a[0]).hypot(wall.b[1] - wall.a[1]) > MAX_PLAYER_WALL_LENGTH {
+        return Err(format!("a wall is at most {MAX_PLAYER_WALL_LENGTH} units long"));
+    }
+    if wall.top <= wall.bottom {
+        return Err("a wall's top must be above its bottom".into());
+    }
+    Ok(())
+}
+
+/// 1..=16 keys at increasing times above 0 and at most 5 s; each offset at most 64
+/// units long, each turn within ±90°; settle 0..=2 s; everything finite.
+pub fn validate_view_motion(spec: &ViewMotionSpec) -> Result<(), String> {
+    if spec.keys.is_empty() || spec.keys.len() > MAX_VIEW_MOTION_KEYS {
+        return Err(format!("a motion needs 1..={MAX_VIEW_MOTION_KEYS} keys"));
+    }
+    if !spec.settle.is_finite() || !(0.0..=MAX_VIEW_MOTION_SETTLE).contains(&spec.settle) {
+        return Err(format!("settle must be finite and in 0..={MAX_VIEW_MOTION_SETTLE}"));
+    }
+    let mut last = 0.0;
+    for (i, k) in spec.keys.iter().enumerate() {
+        if !k.time.is_finite() || k.time <= last || k.time > MAX_VIEW_MOTION_SECONDS {
+            return Err(format!("key {i}: time must be above the previous key's (or 0) and at most {MAX_VIEW_MOTION_SECONDS}"));
+        }
+        last = k.time;
+        if !k.offset.iter().chain(&k.turn).all(|v| v.is_finite()) {
+            return Err(format!("key {i}: offset and turn must be finite"));
+        }
+        if k.offset.iter().map(|v| v * v).sum::<f32>().sqrt() > MAX_VIEW_MOTION_OFFSET {
+            return Err(format!("key {i}: offset must be at most {MAX_VIEW_MOTION_OFFSET} units long"));
+        }
+        if k.turn.iter().any(|v| v.abs() > MAX_VIEW_MOTION_TURN_DEG) {
+            return Err(format!("key {i}: each turn must be within ±{MAX_VIEW_MOTION_TURN_DEG}°"));
+        }
+    }
+    Ok(())
+}
+
 pub fn validate_projectile_spec(spec: &ProjectileSpec) -> Result<ProjectileSpec, String> {
     match &spec.visual {
         ProjectileVisual::Form(id) => {
@@ -601,6 +767,48 @@ pub enum Phase2b1Command {
         owner: OwnerScope,
         token: HandleToken,
         spec: ProjectileSpec,
+    },
+    /// `player-melee.strike` (#8651): no handle; the blow is resolved at the next combat step.
+    MeleeStrike {
+        owner: OwnerScope,
+        spec: MeleeStrikeSpec,
+    },
+    /// `viewmodel.play-motion` (#8654).
+    PlayViewMotion {
+        owner: OwnerScope,
+        spec: ViewMotionSpec,
+    },
+    /// `viewmodel.stop-motions` (#8654).
+    StopViewMotions {
+        owner: OwnerScope,
+    },
+    /// `ai-pursuit.set-approach` (#8668): `actor` as the mod names it.
+    SetAiApproach {
+        owner: OwnerScope,
+        actor: u32,
+        ring: f32,
+    },
+    /// `game-controls.set-blocked` (#8669): `name` is a game control's INI name.
+    SetControlBlocked {
+        owner: OwnerScope,
+        name: String,
+        blocked: bool,
+    },
+    /// `player-barrier.set-wall` (#8670).
+    SetPlayerWall {
+        owner: OwnerScope,
+        key: String,
+        wall: PlayerWallSpec,
+    },
+    /// `player-barrier.remove-wall` (#8670).
+    RemovePlayerWall {
+        owner: OwnerScope,
+        key: String,
+    },
+    /// `player-weapons.swap-to` (#8671).
+    SwapWeapon {
+        owner: OwnerScope,
+        item: u32,
     },
 }
 
@@ -809,5 +1017,50 @@ mod tests {
             ..bad_proj
         };
         assert!(validate_projectile_spec(&good_proj).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod view_motion_tests {
+    use super::*;
+
+    fn key(time: f32, y: f32, pitch: f32) -> ViewMotionKey {
+        ViewMotionKey { time, offset: [0.0, y, 0.0], turn: [pitch, 0.0, 0.0] }
+    }
+
+    /// A motion starts at rest, passes through each key, eases between them, and is back
+    /// at rest `settle` after the last key (#8654).
+    #[test]
+    fn view_motions_ease_from_rest_through_their_keys_back_to_rest() {
+        let m = ViewMotionSpec { keys: vec![key(0.1, 10.0, 20.0), key(0.3, 4.0, 0.0)], settle: 0.2 };
+        assert_eq!(m.length(), 0.5);
+        assert_eq!(m.pose_at(0.0), ([0.0; 3], [0.0; 3]));
+        assert_eq!(m.pose_at(0.1), ([0.0, 10.0, 0.0], [20.0, 0.0, 0.0]));
+        // Halfway between rest and the first key: smoothstep(0.5) = 0.5.
+        assert_eq!(m.pose_at(0.05), ([0.0, 5.0, 0.0], [10.0, 0.0, 0.0]));
+        // A quarter of the way: smoothstep(0.25) = 0.15625, eased in.
+        let (o, _) = m.pose_at(0.025);
+        assert!((o[1] - 1.5625).abs() < 1e-4, "{o:?}");
+        assert_eq!(m.pose_at(0.3), ([0.0, 4.0, 0.0], [0.0; 3]));
+        assert_eq!(m.pose_at(0.5), ([0.0; 3], [0.0; 3]));
+        assert_eq!(m.pose_at(9.0), ([0.0; 3], [0.0; 3]));
+    }
+
+    #[test]
+    fn view_motions_are_checked() {
+        let ok = ViewMotionSpec { keys: vec![key(0.1, 10.0, 20.0)], settle: 0.2 };
+        assert!(validate_view_motion(&ok).is_ok());
+        let bad = |m: ViewMotionSpec| validate_view_motion(&m).is_err();
+        assert!(bad(ViewMotionSpec { keys: vec![], settle: 0.1 }));
+        assert!(bad(ViewMotionSpec { keys: vec![key(0.0, 1.0, 0.0)], settle: 0.1 }), "a key at 0 is rest");
+        assert!(bad(ViewMotionSpec { keys: vec![key(0.2, 1.0, 0.0), key(0.1, 1.0, 0.0)], settle: 0.1 }));
+        assert!(bad(ViewMotionSpec { keys: vec![key(6.0, 1.0, 0.0)], settle: 0.1 }));
+        assert!(bad(ViewMotionSpec { keys: vec![key(0.1, 65.0, 0.0)], settle: 0.1 }));
+        assert!(bad(ViewMotionSpec { keys: vec![key(0.1, 1.0, 91.0)], settle: 0.1 }));
+        assert!(bad(ViewMotionSpec { keys: vec![key(0.1, f32::NAN, 0.0)], settle: 0.1 }));
+        assert!(bad(ViewMotionSpec { keys: vec![key(0.1, 1.0, 0.0)], settle: 3.0 }));
+        assert!(bad(ViewMotionSpec { keys: (1..=17).map(|i| key(i as f32 * 0.1, 0.0, 0.0)).collect(), settle: 0.0 }));
+        assert!(validate_melee_strike(&MeleeStrikeSpec { damage: 1.0, reach: None, delay: Some(2.5) }).is_err());
+        assert!(validate_melee_strike(&MeleeStrikeSpec { damage: 1.0, reach: None, delay: Some(0.15) }).is_ok());
     }
 }
