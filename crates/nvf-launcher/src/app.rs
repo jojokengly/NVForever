@@ -15,6 +15,7 @@ use crate::tools::{self, Tool};
 use crate::update::{self, Msg, Phase};
 
 mod pictures;
+mod scan;
 mod themes;
 use nvf_settings_layout::menu;
 use eframe::egui::{self, load::Bytes, Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, Sense, Stroke, Vec2};
@@ -271,6 +272,23 @@ pub struct App {
     mod_missing: HashSet<String>,
     /// Plugins (lower case) of the missing mods, kept in the load order.
     kept_plugins: HashSet<String>,
+    /// The window had focus at the last frame.
+    was_focused: bool,
+    /// A refresh by itself is due (the window got focus back); it waits while something holds it.
+    auto_wanted: bool,
+    /// The scan a refresh by itself is running on a thread of its own.
+    auto_scan: Option<Receiver<scan::Scan>>,
+    /// `notes_gen` when that scan was started.
+    auto_gen: u64,
+    /// The Mods page was open at the last frame.
+    was_mods: bool,
+    /// Scans of a refresh by itself that failed in a row (a thread that sent nothing, or a
+    /// mods folder that could not be read); at the limit the refresh waits for the next focus.
+    auto_retries: u8,
+    /// Frames to wait before a failed scan is tried again.
+    auto_retry_in: u32,
+    /// What the last scan put on the page said; a scan that says the same changes nothing.
+    scan_print: u64,
     /// Plugin name, then the ticked mods that contain it, top of the mod list first.
     plugin_folders: HashMap<String, Vec<String>>,
     /// What the header of each plugin the game would open says about its masters, by
@@ -1017,6 +1035,14 @@ impl App {
             mods_present: HashSet::new(),
             mod_missing: HashSet::new(),
             kept_plugins: HashSet::new(),
+            was_focused: true,
+            auto_wanted: false,
+            auto_scan: None,
+            auto_gen: 0,
+            was_mods: false,
+            auto_retries: 0,
+            auto_retry_in: 0,
+            scan_print: 0,
             plugin_folders: HashMap::new(),
             plugin_masters: HashMap::new(),
             plugin_files: HashSet::new(),
@@ -2003,6 +2029,7 @@ impl eframe::App for App {
         self.poll_news();
         self.poll_keeps(ctx);
         self.poll_install(ctx);
+        self.auto_refresh(ctx);
         #[cfg(windows)]
         self.poll_ffx();
         let running = self.running();
@@ -2844,7 +2871,7 @@ fn download_files(dir: &Path) -> Vec<(String, u64)> {
     out
 }
 
-/// The file a mod's install record names: `from <file> · <when>` ([`App::mod_source_line`]).
+/// The file a mod's install record names: `from <file> · <when>` ([`scan::source_line`]).
 fn source_file(source: &str) -> Option<&str> {
     source.strip_prefix("from ")?.split(" · ").next()
 }
@@ -4239,79 +4266,12 @@ impl App {
     }
 
     fn refresh_plugin_notes(&mut self) {
-        self.plugin_folders.clear();
-        self.plugin_masters.clear();
-        self.plugin_home.clear();
-        self.folder_counts.clear();
-        self.folder_files.clear();
-        self.folder_types.clear();
-        self.mod_notes.clear();
-        self.mod_sources.clear();
-        self.row_plugins.clear();
-        self.loose_plugins.clear();
-        self.mod_missing.clear();
-        self.kept_plugins.clear();
-        let Some(home) = self.home.clone() else { return };
-        let mods = home.mods();
-        self.loose_plugins = loose_plugins(&mods);
-        let record_path = home.root.join(crate::modlist::MOD_PLUGINS);
-        let recorded = std::fs::read_to_string(&record_path).unwrap_or_default();
-        let before = crate::modlist::read_mod_plugins(&recorded);
-        // Only removing a mod forgets it: the rows of another profile may still list it.
-        let mut record = before.clone();
-        for row in &self.mod_rows {
-            if row.separator {
-                continue;
-            }
-            // Read once per scan: the table's Type column, a tooltip and the search use them.
-            let folder = mods.join(&row.name);
-            let key = row.name.to_ascii_lowercase();
-            if std::fs::read_dir(&folder).is_err() {
-                for plugin in before.get(&key).into_iter().flatten() {
-                    let plugin = plugin.to_ascii_lowercase();
-                    // A mod that is there wins the name; this only fills a gap, for the tick box.
-                    self.plugin_home.entry(plugin.clone()).or_insert_with(|| row.name.clone());
-                    self.kept_plugins.insert(plugin);
-                }
-                self.mod_missing.insert(key);
-                continue;
-            }
-            let files = mod_file_keys(&folder);
-            let kind = if folder.is_symlink() { "linked" } else { crate::modlist::folder_type(&files, &top_level_names(&folder)) };
-            let note = std::fs::read_to_string(home.root.join("mod-meta").join(&row.name).join("note.txt")).unwrap_or_default();
-            let source = self.mod_source_line(&row.name);
-            let listed = plugins::plugins_in_tree(&folder);
-            if listed.is_empty() {
-                record.remove(&key);
-            } else {
-                record.insert(key, listed.iter().map(|(name, _)| name.clone()).collect());
-            }
-            self.folder_counts.insert(row.name.clone(), listed.len());
-            self.folder_types.insert(row.name.clone(), kind);
-            self.mod_notes.insert(row.name.clone(), note);
-            if let Some(source) = source {
-                self.mod_sources.insert(row.name.clone(), source);
-            }
-            self.row_plugins.insert(row.name.clone(), listed.iter().map(|(name, _)| name.to_ascii_lowercase()).collect());
-            self.folder_files.insert(row.name.clone(), files);
-            for (name, _) in listed {
-                let key = name.to_ascii_lowercase();
-                self.plugin_home.insert(key.clone(), row.name.clone());
-                if row.on {
-                    self.plugin_folders.entry(key).or_default().push(row.name.clone());
-                }
-            }
-        }
-        let text = crate::modlist::mod_plugins_text(&record);
-        if text != recorded && guard_write(&record_path, self.game().as_ref()).is_ok() {
-            if let Err(e) = write_whole(&record_path, text.as_bytes()) {
-                self.message = Some((e.to_string(), true));
-            }
-        }
-        self.data_plugins = self.game().map(|g| data_plugin_files(&g.data)).unwrap_or_default();
-        self.master_cache.clear();
-        self.notes_gen = self.notes_gen.wrapping_add(1);
-        self.recompute_clashes();
+        let Some(home) = self.home.clone() else {
+            self.apply_scan(scan::Scan::default());
+            return;
+        };
+        let found = scan::scan(&home, self.game().as_ref(), &self.scan_names(), false);
+        self.apply_scan(found);
     }
 
     fn recompute_clashes(&mut self) {
@@ -8285,11 +8245,7 @@ impl App {
             },
             None => return,
         };
-        if let Some(list) = &mut self.mods {
-            list.add_new(&present);
-        }
-        self.mods_present = present.into_iter().map(|s| s.to_ascii_lowercase()).collect();
-        self.drop_gone_plugins();
+        self.adopt_present(Some(present));
     }
 
     /// Reads the profile folders again. Returns the open profile's name when its folder went
@@ -8314,13 +8270,7 @@ impl App {
 
     fn merge_found_mods(&mut self, home: &EngineHome) {
         let first = !home.root.join("mod-order.txt").is_file();
-        for name in crate::modlist::mod_folders(&home.mods()).unwrap_or_default() {
-            match self.mod_rows.iter_mut().find(|r| !r.separator && r.name.eq_ignore_ascii_case(&name)) {
-                // It may have come back in another letter case.
-                Some(row) => row.name = name,
-                None => self.mod_rows.push(ModRow::module(name, first)),
-            }
-        }
+        scan::add_found_rows(&mut self.mod_rows, &crate::modlist::mod_folders(&home.mods()).unwrap_or_default(), first);
         self.refresh_plugin_notes();
     }
 
@@ -8608,19 +8558,6 @@ impl App {
             return None;
         }
         Some(self.home.as_ref()?.root.join("mod-meta").join(name).join("note.txt"))
-    }
-
-    fn mod_source_line(&self, name: &str) -> Option<String> {
-        if Self::one_name(name).is_err() {
-            return None;
-        }
-        let path = self.home.as_ref()?.root.join("mod-meta").join(name).join("source.txt");
-        let text = std::fs::read_to_string(path).ok()?;
-        let mut lines = text.lines();
-        let file = lines.next()?;
-        let when = lines.next().unwrap_or("");
-        let file = Path::new(file).file_name().and_then(|n| n.to_str()).unwrap_or(file);
-        Some(format!("from {file} · {when}"))
     }
 
     /// The Tags window of a mod: its tags as typed, and what its files suggest in grey.
