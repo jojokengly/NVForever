@@ -59,11 +59,12 @@ import bevy_pbr::{
     render::pbr_fragment::pbr_input_from_standard_material,
     render::pbr_functions::{apply_pbr_lighting, main_pass_post_lighting_processing, calculate_F0, calculate_tbn_mikktspace, apply_normal_mapping},
     render::pbr_lighting::{EnvBRDFApprox, F_AB},
-    render::mesh_view_bindings::{lights, view},
+    render::mesh_view_bindings::{lights, view, globals},
     render::mesh_bindings::mesh,
     render::mesh_functions::get_local_from_world,
     render::pbr_types::{StandardMaterial, STANDARD_MATERIAL_FLAGS_TWO_COMPONENT_NORMAL_MAP},
 };
+@if(NVF_SURFACE_WEATHER && !SURFACE_BAKE) import nvf_assets::terrain_pbr::wet_ground;
 @if(SURFACE_BAKE) import nvforever::terrain_surface::surface_bake;
 @if(NVF_PHYSICAL_PBR && !SURFACE_BAKE) import nvf_assets::terrain_macro::terrain_macro_apply;
 @if(VISIBILITY_RANGE_DITHER) import bevy_pbr::render::pbr_functions::visibility_range_dither;
@@ -1225,6 +1226,9 @@ fn fragment(
         pbr_input.directional_shadow_factor *= parallax_self_shadow(in.instance_index, pom_shadow_taps, in.world_position, calculate_tbn_mikktspace(in.world_normal, in.world_tangent), pom_shadow_w, min(counts.x, 6u), pom_shadow_footprint);
     }
     var out: FragmentOutput;
+    @if(NVF_SURFACE_WEATHER && !SURFACE_BAKE) if globals.surface_weather != 0u {
+        pbr_input = wet_ground(pbr_input, pbr_input.specular_occlusion);
+    }
     out.color = apply_pbr_lighting(pbr_input);
     // Bevy's ambient specular out again in display-value mode, as in nif_material.wesl
     // (the game's ambient light is a flat colour; highlights come from lights).

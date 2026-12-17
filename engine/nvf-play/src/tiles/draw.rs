@@ -1478,6 +1478,7 @@ pub(crate) struct Drawn {
     /// Fast-path cache key for `hud()` when UI tree values/shape, fonts, runtime images,
     /// ITR texture transforms, and scale are all unchanged (compass strip heading updates
     /// separately via `scroll()`) [design].
+    hidden_parts: [bool; 6],
     hud_cache: Option<HudCacheKey>,
     /// True when the last `paint()` deferred a `texmod::shift_in_place` bake to the next
     /// frame, preventing `hud()` from skipping the retry [design].
@@ -1801,6 +1802,7 @@ fn origins(ui: &Ui, menu: TileId) -> (usize, usize) {
 
 #[derive(SystemParam)]
 pub(crate) struct View<'w, 's> {
+    render_fx: Option<Res<'w, crate::codemod_p3c::Phase3cBridge>>,
     menus: Option<Res<'w, TileMenus>>,
     readability: Option<Res<'w, crate::menu_readability::MenuReadability>>,
     hud: Option<Res<'w, HudView>>,
@@ -2474,12 +2476,15 @@ fn hud(commands: &mut Commands, script: &ScriptState, view: &View, kit: &mut Fon
     let hud_key = menu.map(|(ui, m)| {
         HudCacheKey::build(ui, m, whole, t15, itr_rev, kit.fonts.faces.len(), crate::cjk_font::revision(), kit.runtime.as_deref(), glyphs_key, scale)
     });
-    if hud_key.is_some() && !drawn.tex_waiting && drawn.hud_cache == hud_key {
+    let hidden = ["hp", "ap", "ammo", "compass", "sneak", "crosshair"]
+        .map(|part| view.render_fx.as_deref().is_some_and(|b| b.hud_hidden(part)));
+    let filtered = hidden.contains(&true);
+    if drawn.hidden_parts == hidden && hud_key.is_some() && !drawn.tex_waiting && drawn.hud_cache == hud_key {
         return;
     }
     // With the tile HUD off and no mod tiles in the HUD (the default game), nothing to
     // walk or lay out (`fnv_ui::Ui::has_mod_added_tiles`, a kept count) [design: #938].
-    let (pieces, roots) = match menu {
+    let (mut pieces, roots) = match menu {
         Some((ui, menu)) if whole || ui.has_mod_added_tiles(menu) => {
             kit.ensure_xfonts();
             // The fonts of the visible text tiles drawn, read before measuring.
@@ -2511,6 +2516,24 @@ fn hud(commands: &mut Commands, script: &ScriptState, view: &View, kit: &mut Fon
         }
         _ => (Vec::new(), 0),
     };
+    if let Some(ui) = ui.filter(|_| filtered && whole) {
+        pieces.retain(|piece| {
+            let path = ui.path_of(piece.tile);
+            let local = path.strip_prefix("HUDMainMenu/").unwrap_or(&path);
+            let part = match local {
+                s if s.starts_with("AmmoTypeLabel") || s.starts_with("ActionPoints/justify_right_text:1") => 2,
+                s if s.starts_with("SneakMeter") => 4,
+                s if s.starts_with("ReticleCenter") => 5,
+                s if s.starts_with("ActionPoints/meter:1") || s.starts_with("ActionPoints/justify_right_text:2") => 1,
+                _ => match crate::hud_readability::tile_part(&path) {
+                    Some(crate::hud_readability::Part::Health) => 0,
+                    Some(crate::hud_readability::Part::Compass) => 3,
+                    _ => return true,
+                },
+            };
+            !hidden[part]
+        });
+    }
     // The whole menu's pieces come and go with the HUD's states; only the mods' count is
     // told then [design].
     let counts = (roots, if whole { 0 } else { pieces.len() });
@@ -2543,6 +2566,7 @@ fn hud(commands: &mut Commands, script: &ScriptState, view: &View, kit: &mut Fon
             }
         }
     }
+    drawn.hidden_parts = hidden;
     drawn.hud_cache = menu.map(|(ui, m)| {
         HudCacheKey::build(ui, m, whole, t15, itr_rev, kit.fonts.faces.len(), crate::cjk_font::revision(), kit.runtime.as_deref(), glyphs_key, scale)
     });

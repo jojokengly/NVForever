@@ -71,7 +71,7 @@ pub mod bindings {
 }
 
 pub use bindings::nvforever::api0_3_1::{
-    anim_ik_ext, assets, audio_3d_ext, audio_live, events_v031, input_camera_ext, spatial_query_ext,
+    anim_ik_ext, assets, audio_3d_ext, audio_live, events_v031, input_camera_ext, render_ext, actor_query, spatial_query_ext,
     world_builder_ext, world_sim_ext,
 };
 pub use assets::{
@@ -105,6 +105,7 @@ pub trait CodeModV031 {
 
     fn on_event_v03(_event: EventV03) {}
 
+    fn on_pipboy_input(_action: String) {}
     fn on_event_v031(_event: ExtensionEvent) {}
 
     fn on_interop_call(
@@ -180,6 +181,9 @@ macro_rules! export_codemod_v031 {
             }
             fn on_event_v03(event: $crate::v03::EventV03) {
                 <$guest as $crate::v031::CodeModV031>::on_event_v03(event);
+            }
+            fn on_pipboy_input(action: String) {
+                <$guest as $crate::v031::CodeModV031>::on_pipboy_input(action);
             }
             fn on_event_v031(event: $crate::v031::ExtensionEvent) {
                 <$guest as $crate::v031::CodeModV031>::on_event_v031(event);

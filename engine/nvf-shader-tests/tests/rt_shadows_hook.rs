@@ -74,6 +74,23 @@ fn the_nif_main_pass_with_the_def_reads_the_slots_visibility_and_distances() {
 }
 
 #[test]
+fn wet_ground_is_available_outside_faithful_bounce() {
+    let mut compiler = Compiler::with_rt_shadows_hook();
+    for shader in [NIF, "nvforever/terrain.wesl"] {
+        for (defs, wet) in [
+            (&[][..], false),
+            (&["NVF_SURFACE_WEATHER"][..], true),
+            (&["NVF_RTGI_VOLUME"][..], false),
+            (&["NVF_RTGI_VOLUME", "NVF_SURFACE_WEATHER"][..], true),
+        ] {
+            let compiled = compiler.compile(shader, defs);
+            assert_eq!(compiled.wgsl.contains("surface_weather"), wet, "{shader} {defs:?}");
+            assert_eq!(compiled.wgsl.contains("wet_ground"), wet, "{shader} {defs:?}");
+        }
+    }
+}
+
+#[test]
 fn contact_reads_the_room_only_in_the_opt_in_bounce_variant() {
     let mut compiler = Compiler::with_rt_shadows_hook();
     let faithful = compiler.compile(NIF, &["NVF_RT_SHADOWS", "NVF_RTGI_VOLUME"]);

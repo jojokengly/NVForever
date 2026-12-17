@@ -121,6 +121,7 @@ declare config: {
 
 declare script: {
     register_function: (name: string, params: { ScriptParam }, returns: ParamKind) -> number,
+    -- API 0.2 and newer. Calling gameplay functions requires game.write.
     call: (name: string, on_ref: FormId?, args: { ScriptValue }?) -> ScriptValue,
 }
 
@@ -154,6 +155,9 @@ declare quests: {
 }
 
 declare actors: {
+    get_position: (actor: FormId) -> (Vec3?, HostError?),
+    get_heading: (actor: FormId) -> (number?, HostError?),
+    get_equipped_weapon: (actor: FormId) -> (FormId?, HostError?),
     get_av: (id: FormId, av: string) -> number,
     get_base_av: (id: FormId, av: string) -> number,
     is_dead: (id: FormId) -> boolean,
@@ -275,6 +279,7 @@ export type LightSpec = {
     radius: number,
     inner_angle: number?,
     outer_angle: number?,
+    cast_shadows: boolean?,
     casts_shadows: boolean?,
     flicker_amplitude: number?,
     flicker_hz: number?,
@@ -374,10 +379,13 @@ declare vfx: {
     draw_beam: (spec: BeamSpec) -> (boolean?, HostError?),
     set_rope: (handle: OwnedHandle?, spec: BeamSpec) -> (OwnedHandle?, HostError?),
     spawn_dynamic_light: (spec: LightSpec) -> (OwnedHandle?, HostError?),
+    update_dynamic_light: (handle: OwnedHandle, spec: LightSpec) -> (boolean?, HostError?),
     update_light: (handle: OwnedHandle, spec: LightSpec) -> (boolean?, HostError?),
     spawn_particle_emitter: (spec: ParticleEmitterSpec) -> (OwnedHandle?, HostError?),
     update_particle_emitter: (handle: OwnedHandle, spec: ParticleEmitterSpec) -> (boolean?, HostError?),
     burst_particles: (spec: ParticleEmitterSpec) -> (boolean?, HostError?),
+    -- API 0.3.1, vfx.draw. Absolute alpha, scale relative to spawn size, rotation in radians.
+    update_decal: (handle: OwnedHandle, patch: { alpha: number?, scale: number?, position: Vec3?, rotation: number? }) -> (boolean?, HostError?),
     spawn_decal: (spec: DecalSpec) -> (OwnedHandle?, HostError?),
     set_post_process_layer: (spec: LayerSpec, patch: PostProcessPatch) -> (boolean?, HostError?),
     clear_post_process_layer: (name: string) -> (boolean?, HostError?),
@@ -486,6 +494,8 @@ declare physics: {
 }
 
 declare input: {
+    set_input_consumed: (name: string, consumed: boolean) -> (boolean?, HostError?),
+    set_bind_consumed: (name: string, consumed: boolean) -> (boolean?, HostError?),
     register_action: (name: string, default_bind: string) -> (OwnedHandle?, HostError?),
     is_pressed: (name: string) -> boolean,
     just_pressed: (name: string) -> boolean,
@@ -496,19 +506,40 @@ declare input: {
 
 export type BodyVisibility = "inherit" | "hide-third-person" | "hide-all"
 
+export type NodePose = { pos: Vec3, forward: Vec3, right: Vec3, up: Vec3 }
+export type AimTarget = { crosshair_ref: FormId, crosshair_dist: number, crosshair_point: Vec3 }
+export type PlayerView = {
+    crosshair_ref: FormId?, crosshair_dist: number?, crosshair_point: Vec3?,
+    eye: Vec3, forward: Vec3, right: Vec3, up: Vec3, fov_deg: number,
+    is_aiming: boolean, aim_blend: number, weapon_drawn: boolean,
+    weapon_form: number?, weapon_editor_id: string?, has_scope: boolean,
+    scope_fov_deg: number?, sighting_node: NodePose?,
+}
 declare camera: {
+    -- API 0.3.1, input.bind. Local right, forward, up. Blend is a weight in [0, 1].
+    set_viewmodel_offset_layer: (key: string, spec: { offset: Vec3, rotation_deg: Vec3?, blend: number? }) -> (boolean?, HostError?),
+    clear_viewmodel_offset_layer: (key: string) -> (boolean?, HostError?),
+    add_camera_trauma: (intensity: number, duration_secs: number) -> (boolean?, HostError?),
+    set_time_scale_layer: (key: string, scale: number, blend_secs: number) -> (boolean?, HostError?),
+    -- API 0.3.1, game.read. Game coordinates, vertical camera FOV.
+    player_view: () -> (PlayerView?, HostError?),
     set_layer: (spec: LayerSpec, patch: CameraLayerPatch) -> (boolean?, HostError?),
     set_layer_with_body: (spec: LayerSpec, patch: CameraLayerPatch, visibility: BodyVisibility) -> (boolean?, HostError?),
     clear_layer: (name: string) -> (boolean?, HostError?),
 }
 
+declare input_camera: typeof(camera)
+
 declare anim: {
     play: (r: FormId, asset_or_kf: string, layer: number?, blend_in: number?, speed: number?, loop_anim: boolean?) -> (OwnedHandle?, HostError?),
     stop: (handle: OwnedHandle, blend_out: number?) -> (boolean?, HostError?),
-    attach_prop_to_bone: (r: FormId, bone_name: string, mesh_asset: string, local_transform: Transform) -> (OwnedHandle?, HostError?),
+    attach_prop_to_bone: (r: FormId, bone_name: string, mesh_asset: string, local_transform: Transform, first_person: boolean?) -> (OwnedHandle?, HostError?),
 }
 
+declare animations: typeof(anim)
+declare pipboy: { capture_input: (captured: boolean) -> (boolean?, HostError?) }
 declare spatial: {
+    aim_target: () -> (AimTarget?, HostError?),
     actors_in_radius: (pos: Vec3, radius: number, max_count: number?) -> ({ FormId }?, HostError?),
     refs_in_radius: (pos: Vec3, radius: number, form_types: { string }?, max_count: number?) -> ({ FormId }?, HostError?),
     find_navmesh_path: (from: Vec3, to: Vec3) -> ({ Vec3 }?, HostError?),
@@ -563,7 +594,13 @@ export type ProjectileSpec = {
     lifetime_secs: number?,
 }
 
+export type HudStroke = { x: number, y: number, color: Rgba, width: number?, z_order: number?, ttl_secs: number? }
+export type VanillaHudElement = "crosshair" | "compass" | "hp" | "ap" | "ammo" | "sneak"
 declare hud_overlay: {
+    set_vanilla_hud_hidden: (element: VanillaHudElement, hidden: boolean) -> (boolean?, HostError?),
+    draw_image: (spec: HudIconSpec) -> (OwnedHandle?, HostError?),
+    draw_line: (spec: HudStroke & { x2: number, y2: number }) -> (OwnedHandle?, HostError?),
+    draw_circle: (spec: HudStroke & { radius: number }) -> (OwnedHandle?, HostError?),
     world_to_screen: (pos: Vec3) -> ScreenPoint?,
     draw_rect: (spec: HudRectSpec) -> (OwnedHandle?, HostError?),
     update_rect: (handle: OwnedHandle, spec: HudRectSpec) -> (boolean?, HostError?),
@@ -987,14 +1024,21 @@ type MaterialOverrideSpec = {
 }
 
 declare render_fx: {
-    -- These legacy post-shader calls always return denied; mod WGSL is unavailable.
+    -- API 0.3.1, render.shader. The host validates the WGSL before registration.
     register_post_shader: (spec: PostShaderSpec) -> (RenderFxOwnedHandle?, HostError?),
     update_post_shader_uniforms: (handle: RenderFxOwnedHandle, params: { number }, enabled: boolean) -> (boolean?, HostError?),
     remove_post_shader: (handle: RenderFxOwnedHandle) -> (boolean?, HostError?),
     create_render_camera: (spec: RenderCameraSpec) -> (RenderFxOwnedHandle?, HostError?),
     update_render_camera: (handle: RenderFxOwnedHandle, pos: Vec3, rot: Quat, fov_deg: number, enabled: boolean) -> (boolean?, HostError?),
     bind_render_camera_to_hud: (cam_handle: RenderFxOwnedHandle, rect: HudRttSpec) -> (RenderFxOwnedHandle?, HostError?),
-    bind_render_camera_to_mesh: (cam_handle: RenderFxOwnedHandle, mesh_handle: OwnedHandle, part_name: string?) -> (boolean?, HostError?),
+    -- Prefix a node name with "viewmodel:" for first-person depth, or use the prefix alone for the whole mesh.
+    bind_render_camera_to_mesh: (cam_handle: RenderFxOwnedHandle, mesh_handle: OwnedHandle | "pipboy-screen", part_name: string?) -> (boolean?, HostError?),
+    -- API 0.3.1, render.rtt and render.shader
+    set_camera_post_shader: (camera: RenderFxOwnedHandle, shader: RenderFxOwnedHandle) -> (boolean?, HostError?),
+    -- API 0.3.1, render.rtt
+    bind_render_camera_to_pipboy: (camera: RenderFxOwnedHandle) -> (boolean?, HostError?),
+    unbind_pipboy_camera: () -> (boolean?, HostError?),
+    set_suppress_vanilla_scope: (suppress: boolean) -> (boolean?, HostError?),
     destroy_render_camera: (handle: RenderFxOwnedHandle) -> (boolean?, HostError?),
     set_material_override_layer: (layer: string, spec: MaterialOverrideSpec) -> (boolean?, HostError?),
     clear_material_override_layer: (layer: string) -> (boolean?, HostError?),

@@ -101,6 +101,8 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
         &[
             "forms",
             "refs",
+            "actor-query",
+            "render-ext",
             "actors",
             "inventory",
             "quests",
@@ -124,11 +126,11 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     v01("save", "Store data in saves", &["storage"]),
     v01("config", "Read its settings", &["config"]),
     v01("ui", "Show messages and menus", &["ui"]),
-    v01("visual.bones", "Pose skeleton bones", &["visual-bones"]),
+    v01("visual.bones", "Pose skeleton bones", &["visual-bones", "visual-share"]),
     v01("visual.nif-data", "Read model metadata", &["nif-data"]),
     v01("visual.world", "Query the visible world", &["world-query"]),
     v02("weather.write", "Change weather and sky", &["weather-sky"]),
-    v02("vfx.draw", "Draw lights and effects", &["vfx-render", "vfx-render-v04"]),
+    v02("vfx.draw", "Draw lights and effects", &["vfx-render", "vfx-render-v04", "render-ext"]),
     v02(
         "audio.play",
         "Play sounds and music",
@@ -137,15 +139,15 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     v02(
         "physics.write",
         "Change movement and physics",
-        &["physics-movement"],
+        &["physics-movement", "box-queries", "player-facing", "render-ext"],
     ),
     v02(
         "input.bind",
         "Add controls and camera changes",
-        &["input-camera", "pad-input", "input-camera-ext"],
+        &["input-camera", "pad-input", "input-camera-ext", "render-ext"],
     ),
-    v02("anim.play", "Play animations", &["animations"]),
-    v02("ui.overlay", "Draw 2D HUD overlays", &["hud-overlay"]),
+    v02("anim.play", "Play animations", &["animations", "render-ext"]),
+    v02("ui.overlay", "Draw 2D HUD overlays", &["hud-overlay", "render-ext"]),
     v02(
         "combat.write",
         "Modify combat damage and spawn projectiles",
@@ -167,12 +169,12 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     v03(
         "world.build",
         "Build interior cells, door portals, navmesh regions, and terrain sculpts",
-        &["world-builder", "world-builder-ext", "world-builder-v04"],
+        &["world-builder", "world-builder-ext", "greybox", "world-builder-v04"],
     ),
     v03(
         "render.rtt",
         "Create render-to-texture cameras and bind their images",
-        &["render-fx"],
+        &["render-fx", "render-ext"],
     ),
     v03(
         "render.material",
@@ -208,7 +210,7 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
         token: "render.shader",
         since: ApiVersion::V031,
         label: "Run bounded fullscreen post-processing on the main camera",
-        interfaces: &["render-fx"],
+        interfaces: &["render-fx", "render-ext"],
     },
     v031(
         "assets.preload",
@@ -223,7 +225,7 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     v04(
         "anim.pose",
         "Animate characters in place of the game",
-        &["pose-control", "motion-kernels", "anim-events"],
+        &["pose-control", "motion-kernels", "anim-events", "first-person"],
     ),
     v04(
         "anim.movement",
@@ -382,6 +384,8 @@ const V03_GATED: &[&str] = &[
     "world-sim",
     "events-v03",
     "pad-input",
+    "player-facing",
+    "visual-share",
 ];
 
 /// Gated interfaces in `nvforever:api@0.3.1`.
@@ -394,6 +398,8 @@ const V031_GATED: &[&str] = &[
     "audio-3d-ext",
     "spatial-query-ext",
     "world-sim-ext",
+    "actor-query",
+    "render-ext",
     "audio-live",
 ];
 
@@ -421,6 +427,9 @@ const V04_GATED: &[&str] = &[
     "anim-ik-v04",
     "dialogue-v04",
     "events-v04",
+    "box-queries",
+    "greybox",
+    "first-person",
 ];
 
 /// How preflight treats one `nvforever:api/<interface>@<version>` import.
@@ -546,6 +555,19 @@ pub(crate) fn import_any_permissions(
         "vehicles" => &["vehicles.control"],
         "coop-net" => &["net.sync"],
         "world-builder" => &["world.build"],
+        "actor-query" => &["game.read"],
+        "render-ext" => match function {
+            Some("player-view") => &["game.read"],
+            Some("menu-code") => &["events"],
+            Some("set-camera-post-shader") => &["render.shader"],
+            Some("set-input-consumed" | "add-camera-trauma"
+                | "set-viewmodel-offset-layer" | "clear-viewmodel-offset-layer") => &["input.bind"],
+            Some("set-time-scale-layer") => &["physics.write"],
+            Some("attach-prop-to-bone") => &["anim.play"],
+            Some("set-vanilla-hud-hidden" | "draw-image" | "draw-line" | "draw-circle") => &["ui.overlay"],
+            Some("update-decal") => &["vfx.draw"],
+            _ => &["render.rtt"],
+        },
         "render-fx" => match function {
             Some("register-post-shader" | "update-post-shader-uniforms" | "remove-post-shader") => {
                 &["render.shader"]
@@ -559,6 +581,11 @@ pub(crate) fn import_any_permissions(
             Some("export-function" | "unexport-function" | "publish-topic") => &["interop.export"],
             _ => &["interop.call"],
         },
+        "greybox" => &["world.build"],
+        "first-person" => &["anim.pose"],
+        "box-queries" => &["physics.write"],
+        "player-facing" => &["physics.write"],
+        "visual-share" => &["visual.bones"],
         "anim-ik" | "anim-ik-ext" => &["anim.rig"],
         "ui-menus" => &["ui.menus"],
         "world-sim" => &["world.sim"],
@@ -617,6 +644,13 @@ pub(crate) fn import_permission(interface: &str, function: Option<&str>) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn visual_share_is_a_gated_0_3_interface_under_visual_bones() {
+        assert_eq!(import_permission("visual-share", Some("publish")), Some("visual.bones"));
+        assert_eq!(import_permission("visual-share", Some("latest")), Some("visual.bones"));
+        assert!(V03_GATED.contains(&"visual-share"));
+    }
 
     #[test]
     fn token_tables_match_the_design() {

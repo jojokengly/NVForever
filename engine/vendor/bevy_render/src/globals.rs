@@ -33,12 +33,13 @@ fn extract_frame_count(mut commands: Commands, frame_count: Extract<Res<FrameCou
     commands.insert_resource(**frame_count);
 }
 
-fn extract_time(mut commands: Commands, time: Extract<Res<Time>>) {
+fn extract_time(mut commands: Commands, time: Extract<Res<Time>>, weather: Extract<Option<Res<SurfaceWeather>>>) {
+    commands.insert_resource(weather.as_deref().copied().unwrap_or_default());
     commands.insert_resource(**time);
 }
 
 /// Contains global values useful when writing shaders.
-/// Currently only contains values related to time.
+/// NVForever uses the fourth word for per-frame surface weather.
 #[derive(Default, Clone, Resource, ExtractResource, Reflect, ShaderType)]
 #[reflect(Resource, Default, Clone)]
 #[extract_app(RenderApp)]
@@ -51,10 +52,12 @@ pub struct GlobalsUniform {
     /// Frame count since the start of the app.
     /// It wraps to zero when it reaches `u32::MAX`.
     frame_count: u32,
-    /// WebGL2 structs must be 16 byte aligned.
-    #[cfg(all(feature = "webgl", target_arch = "wasm32", not(feature = "webgpu")))]
-    _webgl2_padding: f32,
+    surface_weather: u32,
 }
+
+/// [design] Wetness and rainfall packed as two UNORM16 values. Zero for dry views.
+#[derive(Resource, Clone, Copy, Default)]
+pub struct SurfaceWeather(pub u32);
 
 /// The buffer containing the [`GlobalsUniform`]
 #[derive(Resource, Default)]
@@ -68,11 +71,13 @@ fn prepare_globals_buffer(
     mut globals_buffer: ResMut<GlobalsBuffer>,
     time: Res<Time>,
     frame_count: Res<FrameCount>,
+    weather: Res<SurfaceWeather>,
 ) {
     let buffer = globals_buffer.buffer.get_mut();
     buffer.time = time.elapsed_secs_wrapped();
     buffer.delta_time = time.delta_secs();
     buffer.frame_count = frame_count.0;
+    buffer.surface_weather = weather.0;
 
     globals_buffer
         .buffer

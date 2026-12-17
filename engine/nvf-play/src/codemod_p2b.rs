@@ -71,23 +71,24 @@ pub struct DynamicBind {
     pub key: Option<KeyCode>,
     pub mouse: Option<MouseButton>,
     pub pad: Option<PadInput>,
+    pub wheel: i8,
 }
 
 impl DynamicBind {
     pub const fn key(key: KeyCode) -> Self {
-        Self { key: Some(key), mouse: None, pad: None }
+        Self { wheel: 0, key: Some(key), mouse: None, pad: None }
     }
 
     pub const fn mouse(mouse: MouseButton) -> Self {
-        Self { key: None, mouse: Some(mouse), pad: None }
+        Self { wheel: 0, key: None, mouse: Some(mouse), pad: None }
     }
 
     pub const fn pad(pad: PadInput) -> Self {
-        Self { key: None, mouse: None, pad: Some(pad) }
+        Self { wheel: 0, key: None, mouse: None, pad: Some(pad) }
     }
 
     pub const fn is_empty(&self) -> bool {
-        self.key.is_none() && self.mouse.is_none() && self.pad.is_none()
+        self.key.is_none() && self.mouse.is_none() && self.pad.is_none() && self.wheel == 0
     }
 }
 
@@ -120,6 +121,7 @@ pub struct DynamicInputEvent {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RegisteredAction {
+    consumed: bool,
     owner: String,
     name: String,
     default_bind: DynamicBind,
@@ -239,6 +241,7 @@ impl DynamicInputRegistry {
         };
         let conflict = vanilla_conflict(vanilla_bindings, active_bind);
         let entry = self.actions.entry(key.clone()).or_insert_with(|| RegisteredAction {
+            consumed: false,
             owner: owner.to_string(),
             name: name.to_string(),
             default_bind,
@@ -430,7 +433,7 @@ impl DynamicInputRegistry {
         let mut pending_events = Vec::new();
         for (key, action) in &mut self.actions {
             let now_pressed = active && sample_bind(action.active_bind);
-            action.just_pressed = now_pressed && !action.pressed;
+            action.just_pressed = now_pressed && (!action.pressed || action.active_bind.wheel != 0);
             action.just_released = !now_pressed && action.pressed;
             action.pressed = now_pressed;
             if action.just_pressed {
@@ -470,6 +473,7 @@ fn snapshot_dynamic_input(
     mut focus_events: MessageReader<WindowFocused>,
     windows: Query<&Window, With<PrimaryWindow>>,
     // Optional: an app without the gamepad plugin (tests, tools) has no such messages.
+    scroll: Option<Res<bevy::input::mouse::AccumulatedMouseScroll>>,
     raw_pad: Option<MessageReader<RawGamepadEvent>>,
     mut raw_sticks: Local<RawStickState>,
 ) {
@@ -522,7 +526,8 @@ fn snapshot_dynamic_input(
     registry.snapshot_with(allowed, axes, |bind| {
         let km = allow_keys
             && (bind.key.is_some_and(|k| keys.pressed(k))
-                || bind.mouse.is_some_and(|m| mouse.pressed(m)));
+                || bind.mouse.is_some_and(|m| mouse.pressed(m))
+                || scroll.as_ref().is_some_and(|s| s.delta.y * f32::from(bind.wheel) > 0.0));
         let pad_hit = is_pad
             && bind.pad.is_some_and(|p| match p {
                 PadInput::Button(b) => pads.iter().any(|g| g.pressed(b)),
@@ -1754,6 +1759,7 @@ pub const MAX_TIME_SCALE: f32 = 4.0;
 /// Empty-layer fast path preserves vanilla `sgtm` / Turbo / VATS untouched!
 #[derive(Resource, Debug, Default, Clone)]
 pub struct TimeScaleLayerState {
+    ramps: BTreeMap<(String, String), (f32, f32, f32)>,
     pub world_scale: ScalarLayers,
     pub player_scale: ScalarLayers,
 }
@@ -1791,6 +1797,7 @@ impl TimeScaleLayerState {
         if !valid_scale(world_scale) || !valid_scale(player_scale) {
             return false;
         }
+        self.ramps.remove(&(owner.to_owned(), layer_name.to_owned()));
         let key = ModLayerKey::new(owner, layer_name);
         if let Some(ws) = world_scale {
             self.world_scale.set(
@@ -1809,6 +1816,23 @@ impl TimeScaleLayerState {
             self.player_scale.clear_layer(owner, layer_name);
         }
         true
+    }
+
+    fn advance_blends(&mut self, dt: f32) {
+        for ((owner, name), (value, target, remaining)) in &mut self.ramps {
+            let t = if *remaining > 0.0 { (dt / *remaining).clamp(0.0, 1.0) } else { 1.0 };
+            *value += (*target - *value) * t;
+            *remaining = (*remaining - dt).max(0.0);
+            if *remaining == 0.0 && *target == 1.0 {
+                self.world_scale.clear_layer(owner, name);
+                self.player_scale.clear_layer(owner, name);
+                continue;
+            }
+            let layer = ModLayer { priority: 0, load_ordinal: 0, weight: 1.0, mode: BlendOp::Multiply, value: *value };
+            self.world_scale.set(ModLayerKey::new(owner, name), layer);
+            self.player_scale.set(ModLayerKey::new(owner, name), layer);
+        }
+        self.ramps.retain(|_, (_, target, remaining)| *target != 1.0 || *remaining > 0.0);
     }
 
     pub fn effective_world_scale(&self) -> f32 {
@@ -1836,6 +1860,7 @@ impl TimeScaleLayerState {
     }
 
     pub fn clear_layer(&mut self, owner: &str, layer_name: &str) -> bool {
+        self.ramps.remove(&(owner.to_owned(), layer_name.to_owned()));
         let mut removed = false;
         removed |= self.world_scale.clear_layer(owner, layer_name);
         removed |= self.player_scale.clear_layer(owner, layer_name);
@@ -1843,6 +1868,7 @@ impl TimeScaleLayerState {
     }
 
     pub fn retire_owner(&mut self, owner: &str) -> usize {
+        self.ramps.retain(|(o, _), _| o != owner);
         self.world_scale.retire_owner(owner) + self.player_scale.retire_owner(owner)
     }
 }
@@ -1892,12 +1918,17 @@ pub fn parse_control_name(name: &str) -> Option<Control> {
 /// control can ever remain permanently suppressed!
 #[derive(Resource, Debug, Default, Clone)]
 pub struct ControlConsumeState {
+    wheel: [bool; 2],
     entries: Vec<(String, Control)>,
 }
 
 impl ControlConsumeState {
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.entries.is_empty() && !self.wheel.contains(&true)
+    }
+
+    pub fn wheel_consumed(&self, delta: f32) -> bool {
+        delta != 0.0 && self.wheel[usize::from(delta > 0.0)]
     }
 
     /// Suppress a named vanilla [`Control`] for the current frame only.
@@ -1926,6 +1957,7 @@ impl ControlConsumeState {
 
     /// Clear all per-frame suppressions (runs automatically every `PreUpdate`).
     pub fn clear_frame(&mut self) {
+        self.wheel = [false; 2];
         self.entries.clear();
     }
 
@@ -1935,6 +1967,22 @@ impl ControlConsumeState {
         self.entries.retain(|(o, _)| o != owner);
         before - self.entries.len()
     }
+}
+
+fn publish_consumed(input: &DynamicInputRegistry, consumed: &mut ControlConsumeState) {
+    for action in input.actions.values().filter(|a| a.consumed) {
+        if action.active_bind.wheel != 0 {
+            consumed.wheel[usize::from(action.active_bind.wheel > 0)] = true;
+        }
+        if let Some(c) = action.conflicts_with_vanilla {
+            consumed.consume(&action.owner, c);
+        }
+    }
+
+}
+
+fn restore_consumed(input: Res<DynamicInputRegistry>, mut consumed: ResMut<ControlConsumeState>) {
+    publish_consumed(&input, &mut consumed);
 }
 
 fn clear_consumed_controls(mut consumed: ResMut<ControlConsumeState>) {
@@ -2028,6 +2076,7 @@ impl Plugin for CodemodPhase2bPlugin {
                 PreUpdate,
                 restore_camera_cosmetics.run_if(crate::codemods::host_active_or_standalone),
             )
+            .add_systems(OnEnter(PlayState::Playing), restore_consumed)
             .add_systems(OnExit(PlayState::Playing), clear_consumed_controls)
             .add_systems(
                 Update,
@@ -2277,6 +2326,14 @@ pub fn parse_dynamic_bind(raw: &str) -> Option<DynamicBind> {
         return None;
     }
     let key = match norm.as_str() {
+        "mousewheelup" => return Some(DynamicBind { wheel: 1, ..default() }),
+        "mousewheeldown" => return Some(DynamicBind { wheel: -1, ..default() }),
+        "arrowup" => Some(KeyCode::ArrowUp),
+        "arrowdown" => Some(KeyCode::ArrowDown),
+        "arrowleft" => Some(KeyCode::ArrowLeft),
+        "arrowright" => Some(KeyCode::ArrowRight),
+        "pageup" => Some(KeyCode::PageUp),
+        "pagedown" => Some(KeyCode::PageDown),
         "a" | "keya" => Some(KeyCode::KeyA),
         "b" | "keyb" => Some(KeyCode::KeyB),
         "c" | "keyc" => Some(KeyCode::KeyC),
@@ -3190,6 +3247,8 @@ fn to_camera_spec(
 
 #[allow(clippy::too_many_arguments)]
 fn drive_phase2b_play(
+    shake: Option<Res<crate::shake::ShakeScale>>,
+    clock: Option<Res<Time<Real>>>,
     bridge: Res<Phase2bBridge>,
     mut runtime: ResMut<Phase2bPlayRuntime>,
     mut input: ResMut<DynamicInputRegistry>,
@@ -3510,6 +3569,24 @@ fn drive_phase2b_play(
                         bridge.report_finished_handle(owner, token);
                     }
                 }
+                Phase2bCommand::ConsumeAction { owner, name, consumed } => {
+                    if runtime.actions.iter().any(|((o, _), n)| *o == owner && *n == name) {
+                        if let Some(action) = input.actions.get_mut(&namespaced_action_key(&owner.mod_id, &name)) {
+                            action.consumed = consumed;
+                        }
+                    }
+                }
+                Phase2bCommand::CameraTrauma { owner, intensity, duration } => {
+                    let amount = intensity * shake.as_deref().map_or(1.0, |s| s.0.clamp(0.0, 1.0));
+                    camera.add_trauma(&owner_scope_key(&owner), amount, amount / duration, MAX_CAMERA_ROLL_RAD * 0.25);
+                }
+                Phase2bCommand::BlendTimeScale { owner, key, scale, duration } => {
+                    let ramp = time_scale.ramps.entry((owner_scope_key(&owner), key)).or_insert((1.0, 1.0, 0.0));
+                    if ramp.1 != scale || duration == 0.0 {
+                        ramp.1 = scale;
+                        ramp.2 = duration;
+                    }
+                }
                 Phase2bCommand::ConsumeControl {
                     owner,
                     control_name,
@@ -3628,6 +3705,9 @@ fn drive_phase2b_play(
             },
         }
     }
+
+    time_scale.advance_blends(clock.map_or(0.0, |t| t.delta_secs()));
+    publish_consumed(&input, &mut consumed);
 
     // Per-frame liveness sweep: reclaim spring-damped grab handles dropped by cell unload
     // or physics cleanup so `OwnedHandleRegistry` quota slots never leak.
@@ -3909,6 +3989,30 @@ mod tests {
         assert!(!hooks.wants(Phase2bHook::MovementTick));
         assert!(phys.codemod_tether_state(FormId::PLAYER_REF.0).is_none());
         assert!(phys.player.as_ref().unwrap().modifiers.is_empty());
+    }
+
+    #[test]
+    fn wheel_pulses_repeat_and_blended_time_retires() {
+        let mut registry = DynamicInputRegistry::default();
+        for key in ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "PageUp", "PageDown"] {
+            assert!(parse_dynamic_bind(key).unwrap().key.is_some());
+        }
+        assert_eq!(parse_dynamic_bind("MouseWheelDown").unwrap().wheel, -1);
+        let up = parse_dynamic_bind("MouseWheelUp").unwrap();
+        registry.register_action("demo", "zoom", up, &Bindings::default()).unwrap();
+        for _ in 0..2 {
+            registry.snapshot_with(true, AxisSnapshot::default(), |b| b.wheel > 0);
+            assert!(registry.just_pressed("demo", "zoom"));
+        }
+        let mut scale = TimeScaleLayerState::default();
+        scale.ramps.insert(("demo".into(), "slow".into()), (1.0, 0.5, 1.0));
+        scale.advance_blends(0.5);
+        assert_eq!(scale.effective_world_scale(), 0.75);
+        scale.advance_blends(0.5);
+        assert_eq!(scale.effective_player_scale(), 0.5);
+        scale.retire_owner("demo");
+        scale.advance_blends(1.0);
+        assert_eq!(scale.effective_world_scale(), 1.0);
     }
 
     #[test]

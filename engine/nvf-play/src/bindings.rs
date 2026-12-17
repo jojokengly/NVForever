@@ -2395,6 +2395,10 @@ impl ControlInput<'_, '_> {
 
     /// [`Self::held`] but for a code mod's consumption: what holds `c` from everyone,
     /// the mod that consumed it included.
+    pub(crate) fn wheel_consumed(&self, delta: f32) -> bool {
+        self.ask.1.as_ref().is_some_and(|m| m.wheel_consumed(delta))
+    }
+
     fn held_by_game(&self, c: Control) -> bool {
         (self.kill_cam.as_ref().is_some_and(|k| k.active())
             && !matches!(c, Control::MenuMode | Control::Rest | Control::QuickSave | Control::QuickLoad)

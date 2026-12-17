@@ -418,6 +418,12 @@ impl PipBoy {
         !self.manual_pose && matches!(self.phase, Phase::Raising | Phase::Up) && !self.warming.as_ref().is_some_and(|w| w.covered)
     }
 
+    /// The menu-open callback can run during the held raise. Preserve its
+    /// capture until lowering, excluding hidden startup warm-up.
+    fn app_open(&self) -> bool {
+        !self.live && self.opening() && self.on_arm()
+    }
+
     /// Whether to draw the device on the arm, including hidden warming [design: this file].
     pub fn on_arm(&self) -> bool {
         self.warming.as_ref().map_or(self.shown() && self.frame == Frame::Device, |w| w.device)
@@ -635,6 +641,53 @@ impl KeysTaken {
     }
 }
 
+/// [design] Frame-local capture only. Leave the exit keys with the engine even
+/// when an app has captured navigation or stops responding.
+#[allow(clippy::too_many_arguments)]
+fn route_app_input(
+    bridge: Option<Res<crate::codemod_p3c::Phase3cBridge>>,
+    pip: Res<PipBoy>,
+    keys: crate::pad::PageKeys,
+    scroll: Option<Res<bevy::input::mouse::AccumulatedMouseScroll>>,
+    mut taken: ResMut<KeysTaken>,
+    mut script: ResMut<crate::script::ScriptState>,
+    mut sim: ResMut<crate::sim::SimState>,
+    mut menu: MessageWriter<crate::menu::MenuInput>,
+) {
+    let Some(bridge) = bridge else { return };
+    let Some(owner) = bridge.captured_owner(pip.app_open()) else { return };
+    let Some(rt) = script.rt.as_mut() else { return };
+    if box_holds_keys(Some(&rt.game), None) { return; }
+    let keys = keys.snapshot();
+    use KeyCode::*;
+    if keys.any_just_pressed([Tab, Escape]) {
+        bridge.captured_owner(false);
+        menu.write(crate::menu::MenuInput(crate::menu::model::Command::Close));
+        taken.take();
+        return;
+    }
+    let Some(host) = rt.codemods.as_ref().and_then(|s| s.host.clone()) else { return };
+    let Ok(mut host) = host.try_lock() else { return };
+    taken.hold_for_message();
+    let wheel = scroll.as_ref().map_or(0.0, |s| s.delta.y);
+    let inputs = [
+        (keys.any_just_pressed([ArrowUp, KeyW]), "up"),
+        (keys.any_just_pressed([ArrowDown, KeyS]), "down"),
+        (keys.any_just_pressed([ArrowLeft, KeyA]), "left"),
+        (keys.any_just_pressed([ArrowRight, KeyD]), "right"),
+        (keys.any_just_pressed([Enter, Space, KeyE]), "accept"),
+        (keys.just_pressed(Backspace), "back"),
+        (wheel > 0.0, "scroll-up"), (wheel < 0.0, "scroll-down"),
+        (keys.any_just_pressed([PageUp, KeyQ]), "prev-tab"),
+        (keys.any_just_pressed([PageDown, KeyR]), "next-tab"),
+    ];
+    for (pressed, action) in inputs {
+        if pressed && bridge.captured_owner(true).as_ref() == Some(&owner) {
+            crate::script::with_world(rt, &mut sim, |rt| host.pipboy_input(&mut rt.game, &owner, action));
+        }
+    }
+}
+
 /// [design, #2553] First runs once per frame, before any Update key handler.
 pub(crate) fn clear_keys_taken(mut taken: ResMut<KeysTaken>) {
     *taken = KeysTaken::default();
@@ -675,6 +728,8 @@ impl Plugin for PipBoyPlugin {
             .init_resource::<data::WaveScope>()
             .init_resource::<script_toggle::UnshownHold>()
             .add_systems(Startup, setup_screen)
+            .add_systems(Update, route_app_input.before(crate::menu::MenuSystems)
+                .before(PlaySet::Input).before(PointerSet).before(PlaySet::Ui).run_if(crate::codemods::host_active))
             .add_systems(First, clear_keys_taken)
             // Before the menus open this frame's requests (`crate::menu::open_menus`).
             // The scripts' requests in the frame they were made, before the menus act on
@@ -789,10 +844,24 @@ fn report_menu(
     mut sim: Option<ResMut<crate::sim::SimState>>,
     script: Option<ResMut<crate::script::ScriptState>>,
 ) {
+    let Some(rt) = script.and_then(|s| s.into_inner().rt.as_mut()) else { return };
+    // The regular menus already emit through Game::open_menu / set_pipboy_menu.
+    // A live glance bypasses MenuMode, so report only its real visible page edges
+    // to Code Mods without pausing gameplay or firing script menu handlers.
+    if let Some(mods) = rt.codemods.as_mut() {
+        let page = (pip.live && pip.open()).then(|| menu_code(pip.page, repair.is_open(), modding.is_open()));
+        if page != mods.live_pipboy_page {
+            for (code, open) in [(mods.live_pipboy_page, false), (page, true)] {
+                if let Some(code) = code {
+                    rt.game.queue_code_mod_event(fnv_game::code_mod::Event::Menu { code, open });
+                }
+            }
+            mods.live_pipboy_page = page;
+        }
+    }
     if !pip.opening() || pip.live {
         return;
     }
-    let Some(rt) = script.and_then(|s| s.into_inner().rt.as_mut()) else { return };
     crate::menu::publish_pipboy_sub_menu_picks(&mut rt.game, Some(&repair), Some(&modding), false);
     let code = menu_code(pip.page, repair.is_open(), modding.is_open());
     if rt.game.menu != Some(code) {
@@ -1203,7 +1272,11 @@ pub(crate) fn keys(keys: crate::pad::PageKeys, prompt: Res<crate::menu::PromptKe
     }
 }
 
-pub(crate) fn apply_input(mut input: MessageReader<PipBoyInput>, mut pip: ResMut<PipBoy>, tweaks: Option<Res<crate::tweaks::TweakSettings>>, mut hud: Option<ResMut<crate::activate::HudMessage>>) {
+pub(crate) fn apply_input(bridge: Option<Res<crate::codemod_p3c::Phase3cBridge>>, mut input: MessageReader<PipBoyInput>, mut pip: ResMut<PipBoy>, tweaks: Option<Res<crate::tweaks::TweakSettings>>, mut hud: Option<ResMut<crate::activate::HudMessage>>) {
+    if bridge.is_some_and(|b| b.captured_owner(pip.app_open()).is_some()) {
+        input.clear();
+        return;
+    }
     for &i in input.read() {
         // The player's tweak: a click on the ITEMS tab already open changes the list's
         // order [design: docs/design/tweaks.md].
@@ -1647,6 +1720,20 @@ mod tests {
         assert_eq!((p.phase, p.clip_time, p.saved_pov), (Phase::Down, 0.0, None));
         p.warming = None;
         assert!(!p.shown() && !p.on_arm());
+    }
+
+    #[test]
+    fn capture_survives_the_real_held_raise_but_not_lowering_or_startup() {
+        let mut pip = PipBoy { phase: Phase::Raising, frame: Frame::Device, warming: Some(warming(false, true)), ..default() };
+        assert!(!pip.open());
+        assert!(pip.app_open());
+        pip.warming = None;
+        assert!(pip.app_open());
+        pip.lower();
+        assert!(!pip.app_open());
+        pip.phase = Phase::Raising;
+        pip.warming = Some(warming(true, true));
+        assert!(!pip.app_open());
     }
 
     #[test]

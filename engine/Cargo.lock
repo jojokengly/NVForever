@@ -3653,6 +3653,7 @@ dependencies = [
  "fnv-save",
  "fnv-script",
  "fnv-sim",
+ "fnv-ui",
  "fnv-vfs",
  "getrandom 0.4.3",
  "hex",
