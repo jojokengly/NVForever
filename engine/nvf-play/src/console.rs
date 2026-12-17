@@ -2827,12 +2827,43 @@ pub struct Under {
     bounds: Vec<(u32, f32)>,
 }
 
+impl Under {
+    /// [design] A second picker (e.g. for owned mod models) may only select
+    /// geometry in front of this choice or the first blocking collision.
+    pub fn pick_limit(&self, reach: f32) -> f32 {
+        self.choice.as_ref().map(|p| p.distance)
+            .or_else(|| self.hits.first().map(|h| h.1))
+            .unwrap_or(reach)
+    }
+}
+
 /// The reference a ray from `o` along `d` (Bevy space) picks within `reach` game units:
 /// the first collision hit, else the render bounds it enters, as the console's click and
 /// the crosshair pick. With `place` (a seamless door holds a second place live,
 /// [`crate::activate::PickPlace`]) only the current place's render bounds count, as for
 /// the crosshair; the collision hits are the current place's physics world's alone.
 pub fn pick_under(o: Vec3, d: Vec3, reach: f32, phys: Option<&mut PhysState>, visuals: &crate::PickVisuals, pickable: impl Fn(u32) -> bool + Copy, place: Option<crate::activate::InPlace>) -> Under {
+    pick_under_with_chassis(o, d, reach, phys, visuals, pickable, place, |_| false)
+}
+
+// [design] A large scenery box can surround the hit point on a nearer
+// vehicle. Keep foreground items and real blocking collisions authoritative.
+fn encloses_chassis(span: (f32, f32), chassis: Option<f32>) -> bool {
+    chassis.is_some_and(|t| span.0 < t && t < span.1)
+}
+
+/// Like [`pick_under`], but the layout tool can identify vehicle colliders.
+#[allow(clippy::too_many_arguments)]
+pub fn pick_under_with_chassis(
+    o: Vec3,
+    d: Vec3,
+    reach: f32,
+    phys: Option<&mut PhysState>,
+    visuals: &crate::PickVisuals,
+    pickable: impl Fn(u32) -> bool + Copy,
+    place: Option<crate::activate::InPlace>,
+    is_chassis: impl Fn(u32) -> bool,
+) -> Under {
     let (eye, dir) = (space::to_game(o), {
         let p = space::to_game(o + d);
         let e = space::to_game(o);
@@ -2857,13 +2888,15 @@ pub fn pick_under(o: Vec3, d: Vec3, reach: f32, phys: Option<&mut PhysState>, vi
         })
         .collect();
     let hit = hits.iter().find(|(f, _)| f.is_none_or(pickable)).map(|&(form_id, distance)| RayHit { form_id, distance });
+    let chassis = hit.filter(|h| h.form_id.is_some_and(is_chassis)).map(|h| h.distance);
     let bounds: Vec<(u32, f32)> = visuals
         .iter()
         .filter(|(r, _, _, v)| v.get() && place.is_none_or(|p| p.holds(r.0)))
         .filter_map(|(r, aabb, gt, _)| {
             let t = gt.affine();
             let (ce, he) = (Vec3::from(aabb.center), Vec3::from(aabb.half_extents));
-            Some((r.0, pick::ray_box(o, d, &t, ce, he)?))
+            let span = pick::ray_box_span(o, d, &t, ce, he)?;
+            (!encloses_chassis(span, chassis)).then_some((r.0, span.0))
         })
         .collect();
     let choice = pick::choose(hit, bounds.iter().copied(), reach, pickable);
@@ -3517,6 +3550,37 @@ pub fn report_progress_fixture(step: usize) -> Console {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn layout_chassis_only_displaces_bounds_that_enclose_its_hit() {
+        use bevy::camera::primitives::Aabb;
+        use bevy::ecs::system::RunSystemOnce;
+
+        let mut app = App::new();
+        let world = app.world_mut();
+        world.init_resource::<PhysState>();
+        world.spawn((
+            crate::RefVisual(7),
+            Aabb::from_min_max(Vec3::splat(-80.), Vec3::splat(80.)),
+            GlobalTransform::from_translation(Vec3::new(0., 0., -100.)),
+            InheritedVisibility::VISIBLE,
+        ));
+        let query = |mut phys: ResMut<PhysState>, visuals: crate::PickVisuals| {
+            let pick = |phys: &mut PhysState, chassis: bool| {
+                pick_under_with_chassis(
+                    Vec3::ZERO, Vec3::NEG_Z, 500., Some(phys), &visuals,
+                    |_| true, None, |id| chassis && id == 9,
+                ).picked
+            };
+            assert!(phys.world.add_static_box(9, [0., 100., 0.], [10.; 3]));
+            assert_eq!(pick(&mut phys, false), Some(7));
+            assert_eq!(pick(&mut phys, true), Some(9));
+            assert!(phys.world.add_static_box(11, [0., 10., 0.], [3.; 3]));
+            assert_eq!(pick(&mut phys, true), Some(11));
+        };
+        world.run_system_once(query).unwrap();
+        assert!(!encloses_chassis((10., 30.), Some(100.)));
+    }
 
     #[test]
     fn the_tweaks_count_repeats_and_stamp_lines() {

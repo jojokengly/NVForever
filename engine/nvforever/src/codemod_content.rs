@@ -64,6 +64,11 @@ pub fn to_ai_directive(
 #[derive(Component)]
 pub struct CodemodContentVisual;
 
+/// [design] Link a replacement back to its reference without adding a
+/// second RefVisual to the gameplay registries.
+#[derive(Component)]
+pub(crate) struct SwappedModel(pub u32);
+
 #[derive(Resource, Default)]
 pub struct CodemodContentState {
     last_epoch: u64,
@@ -89,6 +94,13 @@ fn spawn_model_entity(
     attach_ref_visual: Option<u32>,
 ) -> Entity {
     let lower = model_asset.to_ascii_lowercase();
+    if let Some(id) = attach_ref_visual.filter(|_| lower.ends_with(".nif")) {
+        return commands.spawn((
+            transform, Visibility::Inherited, CodemodContentVisual,
+            RefVisual(id),
+            PendingNif { owner: mod_id.to_owned(), path: model_asset.to_owned() },
+        )).id();
+    }
     if let Some(rest) = lower.strip_prefix("procedural:") {
         let mesh = match rest {
             "sphere" => meshes.add(Sphere::new(32.0)),
@@ -164,6 +176,70 @@ fn spawn_model_entity(
     e.id()
 }
 
+/// [design] ModelCtx owns mesh/material access. Defer NIF preparation until
+/// after the glTF system has released those stores.
+#[derive(Component)]
+pub(crate) struct PendingNif {
+    owner: String,
+    path: String,
+}
+
+pub(crate) fn attach_nifs(
+    mut commands: Commands,
+    pending: Query<(Entity, &PendingNif)>,
+    mut models: nvf_assets::model::ModelCtx,
+    bridge: Option<Res<Phase2aBridge>>,
+) {
+    use nvf_play::codemod_p2a::MAX_MOD_ASSET_BYTES;
+    for (root, nif) in &pending {
+        commands.entity(root).remove::<PendingNif>();
+        let path = &nif.path;
+        let result = if path.starts_with("assets/") {
+            bridge.as_deref().ok_or_else(|| "package unavailable".to_owned())
+                .and_then(|b| b.read_mod_asset(&nif.owner, path, &[".nif"], MAX_MOD_ASSET_BYTES))
+                .and_then(|bytes| models.model_from_bytes(path, &bytes))
+                .map(std::sync::Arc::new)
+        } else {
+            models.model(path).ok_or_else(|| "mesh unavailable".to_owned())
+        };
+        match result {
+            Ok(model) => {
+                // NIF geometry is Z up. The shared content root is Y up.
+                let basis = Mat4::from_rotation_x(-std::f32::consts::FRAC_PI_2);
+                for shape in &model.shapes {
+                    commands.spawn((
+                        Mesh3d(shape.mesh.clone()),
+                        MeshMaterial3d(shape.material.clone()),
+                        Transform::from_matrix(basis * Mat4::from(shape.transform)),
+                        ChildOf(root),
+                    ));
+                }
+            }
+            Err(err) => warn!("codemod[{}]: could not load NIF {path}: {err}", nif.owner),
+        }
+    }
+}
+
+/// [design] A runtime model belongs to the cell of its live reference. Two
+/// interiors can legitimately use identical local coordinates.
+pub(crate) fn show_current_cell(
+    location: Option<Res<nvf_play::Location>>,
+    sim: Option<Res<SimState>>,
+    mut roots: Query<(&RefVisual, &mut Visibility), With<CodemodContentVisual>>,
+) {
+    let (Some(location), Some(sim)) = (location, sim) else {return};
+    for (reference, mut visibility) in &mut roots {
+        let Some(r) = sim.world.peek(fnv_sim::FormId(reference.0)) else { continue };
+        let Some(cell) = r.cell else {continue};
+        let here = match location.interior {
+            Some(id) => id == cell.0,
+            None => sim.refs.world_of(cell).is_some_and(|world| world.0 == location.world),
+        };
+        let next = if here && r.enabled() && !r.deleted() {Visibility::Inherited} else {Visibility::Hidden};
+        if *visibility != next { *visibility = next; }
+    }
+}
+
 /// Sync Phase 2C AI directives, runtime `.glb` world objects, and layered `.glb` model swaps.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn drive_codemod_content(
@@ -173,6 +249,7 @@ pub fn drive_codemod_content(
     sim: Option<Res<SimState>>,
     mut residents: Option<ResMut<crate::residents::Residents>>,
     mut state: ResMut<CodemodContentState>,
+    mut roots: Query<&mut Transform, With<CodemodContentVisual>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
@@ -206,7 +283,10 @@ pub fn drive_codemod_content(
             .runtime_entities
             .keys()
             .copied()
-            .filter(|id| wanted.get(id) != state.runtime_entities.get(id).map(|(v, _)| v))
+            .filter(|id| {
+                let old = &state.runtime_entities[id].0;
+                wanted.get(id).is_none_or(|v| v.mod_id != old.mod_id || v.model_asset != old.model_asset)
+            })
             .collect();
         for ref_id in retired {
             if let Some((_, entity)) = state.runtime_entities.remove(&ref_id) {
@@ -215,9 +295,6 @@ pub fn drive_codemod_content(
         }
         // Spawn new runtime visuals upright (`space::view_rotation`).
         for (ref_id, entry) in wanted {
-            if state.runtime_entities.contains_key(&ref_id) {
-                continue;
-            }
             let pos = space::to_bevy(entry.position);
             let game_rot = Quat::from_euler(
                 EulerRot::ZYX,
@@ -231,6 +308,16 @@ pub fn drive_codemod_content(
                 rotation: rot,
                 scale: Vec3::splat(entry.scale),
             };
+            // A transform-only change must not reload a model on every drag frame.
+            if let Some((old, root)) = state.runtime_entities.get_mut(&ref_id) {
+                if *old != entry {
+                    if let Ok(mut current) = roots.get_mut(*root) {
+                        *current = transform;
+                    }
+                    *old = entry;
+                }
+                continue;
+            }
             let entity = spawn_model_entity(
                 &mut commands,
                 &mut meshes,
@@ -261,13 +348,22 @@ pub fn drive_codemod_content(
     // Restore any refs whose base form no longer has an active model swap, whose swap changed,
     // or whose original `RefVisual` entities have all been despawned (e.g. cell unload).
     let mut to_restore = Vec::new();
-    for (&ref_id, (active_swap, _, originals)) in &state.swapped_refs {
+    for (&ref_id, (active_swap, root, originals)) in &state.swapped_refs {
         let all_unloaded = originals.iter().all(|e| ref_visuals.get(*e).is_err());
         let current_swap = sim
             .base_of(ref_id)
             .and_then(|b| swaps.get(&b.0));
         if all_unloaded || current_swap != Some(active_swap) {
             to_restore.push(ref_id);
+        } else if let Some(gt) = originals.iter().find_map(|e| ref_visuals.get(*e).ok().map(|(_, _, gt, _)| *gt)) {
+            if let Ok(mut t) = roots.get_mut(*root) {
+                let (scale, rot, translation) = safe_decompose_transform(&gt);
+                let rotation = rot * Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
+                let next = Transform { translation, rotation, scale };
+                if *t != next {
+                    *t = next;
+                }
+            }
         }
     }
     for ref_id in to_restore {
@@ -333,6 +429,7 @@ pub fn drive_codemod_content(
             transform,
             None,
         );
+        commands.entity(glb_entity).insert(SwappedModel(ref_id));
         state.swapped_refs.insert(ref_id, (swap, glb_entity, originals));
     }
 }

@@ -5,6 +5,8 @@
 //! Built directly on `tool_panel.rs` (`bevy_egui 0.43.1`, `"nvf"` bundled font,
 //! zero-cost-when-closed `PrimaryEguiContext` lifecycle + `drop_stale_view`).
 
+mod editor;
+
 use bevy::prelude::*;
 use bevy_egui::{egui, EguiContexts, EguiPrimaryContextPass};
 use nvf_play::bindings::Bindings;
@@ -423,6 +425,19 @@ impl Plugin for CodemodDevToolsPlugin {
         app.insert_resource(self.config.clone())
             .insert_resource(initial_state)
             .init_resource::<CodemodDevWatcher>()
+            .init_resource::<editor::Editor>()
+            .init_resource::<nvf_play::live_tool::LiveTool>()
+            .add_systems(PostUpdate, editor::hold_controls
+                .after(bevy_egui::EguiPostUpdateSet::EndPass)
+                .before(editor::update))
+            .add_systems(First, editor::restore)
+            .add_systems(PostUpdate, editor::scale_created
+                .after(editor::update)
+                .before(bevy::transform::TransformSystems::Propagate))
+            .add_systems(PostUpdate, editor::update
+                .run_if(editor::active)
+                .after(bevy_egui::EguiPostUpdateSet::EndPass)
+                .before(bevy::transform::TransformSystems::Propagate))
             .add_systems(
                 Update,
                 (
@@ -725,6 +740,7 @@ fn refresh_devtools_snapshot_system(
 }
 
 fn draw_devtools_window_system(
+    mut editor: ResMut<editor::Editor>,
     mut contexts: EguiContexts,
     panel: Res<crate::tool_panel::ToolPanel>,
     config: Res<CodemodDevToolsConfig>,
@@ -804,11 +820,17 @@ fn draw_devtools_window_system(
                 DevToolsTab::Registries => draw_registries_tab(ui, &state),
                 DevToolsTab::Repl => draw_repl_tab(ui, &config, &mut state),
                 DevToolsTab::Gizmos => draw_gizmos_tab(ui, &mut state),
-                DevToolsTab::Edit => draw_edit_mode_tab(ui, &mut state, phase3b.as_deref(), phase3g.as_deref()),
+                DevToolsTab::Edit => {
+                    editor.ui(ui, &state.cached_snapshot);
+                    ui.collapsing("Door portals", |ui| {
+                        draw_edit_mode_tab(ui, &mut state, phase3b.as_deref(), phase3g.as_deref());
+                    });
+                }
                 DevToolsTab::Logs => draw_logs_tab(ui, &mut state, phase3g.as_deref()),
             }
         });
 
+    editor.focus(ctx);
     Ok(())
 }
 

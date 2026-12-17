@@ -464,6 +464,24 @@ impl PhysWorld {
         self.vehicle_bodies.contains_key(&h)
     }
 
+    /// [design] Reposition an existing chassis in game units, keeping its body,
+    /// suspension and identity. An editor drop starts at rest.
+    pub fn place_vehicle(&mut self, id: u32, pos: [f32; 3], rotation: [f32; 4]) -> bool {
+        let Some(rot) = sanitize_quat(rotation) else { return false };
+        let Some(vehicle) = self.vehicles.get(&id) else { return false };
+        let Some(body) = self.w.bodies.get_mut(vehicle.body) else { return false };
+        let at = Vector::new(pos[0], pos[1], pos[2]) * self.k;
+        if !at.is_finite() {
+            return false;
+        }
+        body.set_position(Pose::from_parts(at, rot), true);
+        body.set_linvel(Vector::ZERO, true);
+        self.before.forget(vehicle.body);
+        body.set_angvel(Vector::ZERO, true);
+        self.mark_dirty(crate::world::DirtyBy::Transform);
+        true
+    }
+
     pub fn set_vehicle_controls(&mut self, vehicle_id: u32, controls: VehicleControls) -> bool {
         let Some(v) = self.vehicles.get_mut(&vehicle_id) else {
             return false;
@@ -1642,6 +1660,39 @@ mod tests {
             mk(-46.0, -68.0, false, true),
             mk(46.0, -68.0, false, true),
         ]
+    }
+
+    #[test]
+    fn editor_places_existing_chassis_and_rejects_invalid_input() {
+        let mut w = flat_ground_world();
+        let vid = VEHICLE_PHYS_ID_BASE + 1;
+        w.add_vehicle(
+            vid,
+            VehicleSpawnSpec {
+                drive_kind: DriveKind::Wheeled,
+                mass: 900.0,
+                half_extents: [52.0, 96.0, 28.0],
+                com_offset: [0.0, 0.0, -8.0],
+                wheels: buggy_wheels(),
+                tuning: VehicleTuning::default(),
+                position: [0.0, 0.0, 60.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+            },
+        )
+        .expect("spawn buggy");
+
+        w.step();
+        let target = [120., -50., 90.];
+        let q = [0., 0., 1., 0.];
+        assert!(!w.place_vehicle(vid + 1, target, q));
+        assert!(w.place_vehicle(vid, target, q));
+        assert!(!w.place_vehicle(vid, [f32::NAN; 3], q));
+        assert!(!w.place_vehicle(vid, [0.; 3], [f32::INFINITY; 4]));
+        let actual = w.vehicle_state(vid).unwrap();
+        assert!(actual.pos.iter().zip(target).all(|(a, b)| (a - b).abs() < 0.001));
+        assert_eq!(actual.rot[2].abs(), 1.);
+        assert_eq!(actual.linear_vel, [0.; 3]);
+        assert_eq!(actual.angular_vel, [0.; 3]);
     }
 
     #[test]

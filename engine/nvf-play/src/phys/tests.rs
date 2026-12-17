@@ -770,6 +770,24 @@ fn falling_clutter_is_drawn_between_its_last_two_steps() {
     assert!(p.drawn_ref_pose(fake_ref(0, 0, 1)).is_none());
 }
 
+#[test]
+fn editor_scale_only_rebuilds_loaded_static_collision() {
+    let d = play_data();
+    let id = fake_ref(0, 0, 1);
+    let mut sim = sim_with_placed(id, [900., 2400., 60.], [0., 0., 0.4]);
+    let mut p = state(true);
+    p.load(&LoadCtx { d: &d, sim: &sim, data: None }, PhysCell::Exterior(0, 0));
+    let built = p.refs_built;
+    assert!(p.has_collision(id));
+    sim.world.get(FormId(id)).unwrap().scale = Some(2.);
+    let ctx = LoadCtx { d: &d, sim: &sim, data: None };
+    p.editor_repose(&ctx, id, false);
+    assert_eq!(p.refs_built, built);
+    p.editor_repose(&ctx, id, true);
+    assert_eq!(p.refs_built, built + 1);
+    assert!(p.has_collision(id));
+}
+
 /// A script's move of a reference whose collision physics never moves (a fixed box, as
 /// a STAT's) builds it again at the simulation's pose, not left at the old one (issue
 /// #1466); a repose where it already stands builds nothing.
