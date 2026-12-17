@@ -46,7 +46,7 @@ Ubuntu 24.04) for `wasm32-wasip2` with Rust 1.100.1 and WASI SDK 34.0 in run
 <https://github.com/LootJunkieAzza/NVForever/actions/runs/49536126511>
 (combining the API 0.3.1 world, acoustics, and rig extensions from #7509–#7511,
 the `pad-input` import from #8005, and the `coop-net` Luau bindings from
-#7620). It contains 2,556,895 bytes (SHA-256
+#7620): 2,556,895 bytes (SHA-256
 `a38ada8a3a16a4ca8be101a356cdb81c62cb019145da55d32a84413debcccd59`). The prior
 `main` baseline (`3a89aa1b509`,
 #7511, 2,510,188 bytes, SHA-256

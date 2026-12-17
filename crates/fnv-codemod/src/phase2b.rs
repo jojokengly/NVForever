@@ -488,6 +488,16 @@ pub enum Phase2bCommand {
         target: u32,
         velocity: [f32; 3],
     },
+    /// Hold the player's heading for the next frame (`Some`, compass radians), or let go
+    /// (`None`) (`player-facing`, 0.3).
+    HoldFacing {
+        owner: OwnerScope,
+        yaw: Option<f32>,
+    },
+    /// Put the player's weapon away (`player-facing.put-weapon-away`, 0.3).
+    PutWeaponAway {
+        owner: OwnerScope,
+    },
     AddImpulse {
         owner: OwnerScope,
         target: u32,

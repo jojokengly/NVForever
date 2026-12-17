@@ -33,6 +33,8 @@ The shader members require API 0.3.1.
 | `world.sim` | `world-sim` | Off-screen A-Life simulation agents and spatial I3DL2 reverb zones |
 | `events` *(0.1+)* | `events-v03` | Subscribe to `0.3` events (`on-event-v03`) |
 | `input.bind` *(0.2+)* | `pad-input` | Trigger pressure, both sticks, every stick reading of the frame |
+| `physics.write` *(0.2+)* | `player-facing` | Hold the player's heading while a mod moves the player |
+| `visual.bones` *(0.1+)* | `visual-share` | Hand the visual tick what gameplay decided |
 
 API 0.3 and 0.3.1 manifests support semantic-versioned `[dependencies]` (resolved
 via Kahn topological sort with lexicographical `mod_id` tie-breaking):
@@ -70,6 +72,8 @@ Validate dependency graphs offline with `fnvtool codemod check-graph`.
 | `world-sim` | `world_sim` | `v03::world_sim` |
 | `events-v03` | `events_v03` | `v03::events_v03` |
 | `pad-input` | not yet (needs a Luau host rebuild) | `v03::pad_input` |
+| `player-facing` | not yet (needs a Luau host rebuild) | `v03::player_facing` |
+| `visual-share` | not yet (needs a Luau host rebuild) | `v03::visual_share` |
 
 API `0.3` adds two guest exports:
 - **Events (`events-v03`):** `on_event_v03(kind, data)` in Luau and
