@@ -64,7 +64,8 @@
             "0.2",
             "0.3",
             "0.3.1",
-            "0.4"
+            "0.4",
+            "0.4.1"
           ]
         },
         "component": {
@@ -324,7 +325,7 @@
             "required": ["runtime"],
             "properties": {
               "runtime": { "enum": ["luau", "script-host"] },
-              "api": { "enum": ["0.1", "0.2", "0.3", "0.3.1", "0.4"] },
+              "api": { "enum": ["0.1", "0.2", "0.3", "0.3.1", "0.4", "0.4.1"] },
               "permissions": { "items": { "not": { "enum": ["anim.pose", "anim.movement", "physics.rig", "debug.draw", "anim.assets"] } } },
               "script-permissions": { "items": { "not": { "enum": ["anim.pose", "anim.movement", "physics.rig", "debug.draw", "anim.assets"] } } }
             }

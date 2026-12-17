@@ -2,6 +2,7 @@
 //! borrowed only for rendering. The simulation keeps the player's real pose.
 mod author;
 mod files;
+mod precision;
 
 use super::{CodemodDevToolsState, DevToolsTab};
 use bevy::{
@@ -151,6 +152,7 @@ impl Grab {
 #[derive(Default, Resource)]
 pub(super) struct Editor {
     active: bool,
+    precision: precision::Precision,
     author: author::Author,
     session: Option<(u64, Location)>,
     flight: Option<Transform>,
@@ -292,6 +294,7 @@ impl Editor {
         ui.label("Pad · Sticks fly/look · LB/RB down/up · Hold A to grab at center · D-pad adjusts reach");
         ui.colored_label(egui::Color32::LIGHT_YELLOW,"Live edits can enter saves. Use a test save. Copied Luau spawns copies using this load order.");
         if let Some(s) = &self.selected {
+            ui.collapsing("Precision and snapping", |ui| self.precision.ui(ui));
             ui.separator();
             ui.label(format!("{}  ·  {:?}", s.asset.label(), s.target));
             let mut p = s.pose;
@@ -818,6 +821,7 @@ pub(super) fn update(
 
     mut gizmos: Gizmos,
 ) {
+    let ed = &mut *ed;
     if !ed.active {
         return;
     }
@@ -957,7 +961,22 @@ pub(super) fn update(
     } else {
         window.cursor_position().filter(|_| interactive)
     };
-    if let Some(ray) = cursor.and_then(|cursor| {
+    let (handle, pose) = ed.precision.gizmo(
+        &mut scene,
+        &controls,
+        camera,
+        &flight,
+        cursor,
+        ed.selected.as_ref(),
+        &mut gizmos,
+    );
+    if let Some(p) = pose {
+        ed.change = Some(p);
+    }
+    if handle {
+        ed.grab = None;
+    }
+    if let Some(ray) = cursor.filter(|_| !handle).and_then(|cursor| {
         camera
             .viewport_to_world(&GlobalTransform::from(flight), cursor)
             .ok()
@@ -987,6 +1006,7 @@ pub(super) fn update(
     }
     if let Some(mut s) = ed.selected.take() {
         if let Some(p) = ed.change.take() {
+            let p = ed.precision.constrain(s.pose, p, &mut scene);
             match scene.apply(&s, p) {
                 Ok(()) => {
                     if let Target::Ref(id) = s.target {
@@ -1008,14 +1028,6 @@ pub(super) fn update(
         } else {
             ed.grab = None;
             return;
-        }
-        let at = to_bevy(s.pose.pos);
-        for (axis, color) in [
-            (Vec3::X, Color::srgb(1., 0.2, 0.2)),
-            (Vec3::NEG_Z, Color::srgb(0.2, 1., 0.3)),
-            (Vec3::Y, Color::srgb(0.2, 0.6, 1.)),
-        ] {
-            gizmos.arrow(at, at + axis * 40., color);
         }
         ed.selected = Some(s);
     }

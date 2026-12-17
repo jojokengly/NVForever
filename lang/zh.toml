@@ -3742,3 +3742,11 @@ name = "简体中文"
 "{n} degrees" = "{n} 度"
 "{n} unit" = "{n} 单位"
 "{n} units" = "{n} 单位"
+
+# Code Mod editor
+"Angle snap" = "角度吸附"
+"Drop to surface" = "落到表面"
+"Follow ground" = "跟随地面"
+"Lock position" = "锁定位置"
+"No solid surface below selection" = "选中对象下方没有实体表面"
+"Select an object first" = "请先选择对象"

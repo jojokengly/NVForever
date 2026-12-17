@@ -912,15 +912,15 @@ fn draw_devtools_window_system(
                 if ui.button("Reload All").clicked() {
                     state.pending_actions.push(PendingAction::ReloadAll);
                 }
-                if config.dev_mode && ui.button("Refresh code mods").clicked() {
-                    state.pending_actions.push(PendingAction::Refresh);
-                }
                 ui.separator();
                 ui.label("Text:");
                 for (lbl, val) in TEXT_SCALES {
                     if ui.selectable_label((state.text_scale - val).abs() < 0.05, lbl).clicked() {
                         state.text_scale = val;
                     }
+                }
+                if config.dev_mode && ui.button("Refresh code mods").clicked() {
+                    state.pending_actions.push(PendingAction::Refresh);
                 }
                 if let Some((ok, msg)) = &state.last_reload_banner {
                     ui.separator();

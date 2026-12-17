@@ -1338,7 +1338,7 @@ pub fn install(lua: &Lua) -> Result<()> {
         lua.create_function(
             |lua, (cam_val, mesh_val, part_val): (Value, Value, Value)| {
                 let cam = extract_render_fx_handle(&cam_val)?;
-                if crate::is_v031() && matches!(&mesh_val, Value::String(s) if s.as_bytes().as_ref() == b"pipboy-screen") {
+                if crate::is_v031_or_newer() && matches!(&mesh_val, Value::String(s) if s.as_bytes().as_ref() == b"pipboy-screen") {
                     return match nvforever_codemod::v031::render_ext::bind_render_camera_to_pipboy(cam) {
                         Ok(()) => multi_ok_unit(),
                         Err(e) => multi_err(lua, e),
@@ -2283,6 +2283,50 @@ pub fn install(lua: &Lua) -> Result<()> {
     )?;
 
     let globals = lua.globals();
+    use nvforever_codemod::v03::{player_facing, visual_share};
+    let facing = lua.create_table()?;
+    facing.set(
+        "hold_facing",
+        lua.create_function(|lua, yaw: f32| match player_facing::hold_facing(yaw) {
+            Ok(()) => multi_ok_unit(),
+            Err(e) => multi_err(lua, e),
+        })?,
+    )?;
+    facing.set(
+        "release_facing",
+        lua.create_function(|lua, ()| match player_facing::release_facing() {
+            Ok(()) => multi_ok_unit(),
+            Err(e) => multi_err(lua, e),
+        })?,
+    )?;
+    facing.set(
+        "put_weapon_away",
+        lua.create_function(|lua, ()| match player_facing::put_weapon_away() {
+            Ok(()) => multi_ok_unit(),
+            Err(e) => multi_err(lua, e),
+        })?,
+    )?;
+    globals.set("player_facing", facing)?;
+    let share = lua.create_table()?;
+    share.set(
+        "publish",
+        lua.create_function(|lua, data: Value| {
+            let bytes = parse_bytes(&data, "data")?;
+            match visual_share::publish(&bytes) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+    share.set(
+        "latest",
+        lua.create_function(|lua, ()| match visual_share::latest() {
+            Ok(Some(bytes)) => Ok(MultiValue::from_iter([Value::String(lua.create_string(&bytes)?)])),
+            Ok(None) => Ok(MultiValue::from_iter([Value::Nil])),
+            Err(e) => multi_err(lua, e),
+        })?,
+    )?;
+    globals.set("visual_share", share)?;
     globals.set("coop_net", coop)?;
     globals.set("world_builder", wb)?;
     globals.set("render_fx", rfx)?;

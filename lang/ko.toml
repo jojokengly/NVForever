@@ -3694,3 +3694,11 @@ name = "한국어"
 "{n} degrees" = "{n}도"
 "{n} unit" = "{n}단위"
 "{n} units" = "{n}단위"
+
+# Code Mod editor
+"Angle snap" = "각도 맞춤"
+"Drop to surface" = "표면에 내려놓기"
+"Follow ground" = "지면 따라가기"
+"Lock position" = "위치 잠금"
+"No solid surface below selection" = "선택 항목 아래에 단단한 표면 없음"
+"Select an object first" = "먼저 객체를 선택하세요"

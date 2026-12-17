@@ -3753,3 +3753,11 @@ name = "Русский"
 "{n} degrees" = "{n} градусов"
 "{n} unit" = "{n} единица"
 "{n} units" = "{n} единиц"
+
+# Code Mod editor
+"Angle snap" = "Привязка угла"
+"Drop to surface" = "Опустить на поверхность"
+"Follow ground" = "Следовать рельефу"
+"Lock position" = "Зафиксировать положение"
+"No solid surface below selection" = "Под выделением нет твёрдой поверхности"
+"Select an object first" = "Сначала выберите объект"

@@ -3752,3 +3752,11 @@ name = "Deutsch"
 "{n} degrees" = "{n} Grad"
 "{n} unit" = "{n} Einheit"
 "{n} units" = "{n} Einheiten"
+
+# Code Mod editor
+"Angle snap" = "Winkelraster"
+"Drop to surface" = "Auf Oberfläche absetzen"
+"Follow ground" = "Boden folgen"
+"Lock position" = "Position sperren"
+"No solid surface below selection" = "Keine feste Oberfläche unter der Auswahl"
+"Select an object first" = "Zuerst ein Objekt auswählen"

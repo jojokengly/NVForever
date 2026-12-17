@@ -3752,3 +3752,11 @@ name = "Italiano"
 "{n} degrees" = "{n} gradi"
 "{n} unit" = "{n} unità"
 "{n} units" = "{n} unità"
+
+# Code Mod editor
+"Angle snap" = "Scatto angolare"
+"Drop to surface" = "Appoggia sulla superficie"
+"Follow ground" = "Segui il terreno"
+"Lock position" = "Blocca posizione"
+"No solid surface below selection" = "Nessuna superficie solida sotto la selezione"
+"Select an object first" = "Seleziona prima un oggetto"

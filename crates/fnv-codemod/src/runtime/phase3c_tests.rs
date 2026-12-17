@@ -874,3 +874,32 @@ end"#));
         .load_package_in_game(&pkg, tmp.path(), None, &mut game).unwrap();
     assert!(game.pipboy_requests.is_empty());
 }
+
+#[test]
+fn playground_luau_combines_facing_visual_share_vision_and_radio() {
+    for api in ["0.4", "0.4.1"] {
+        let tmp = tempdir().unwrap();
+        let pkg = write_p3c_package(
+            tmp.path(),
+            "combined-luau",
+            api,
+            r#""physics.write", "visual.bones", "render.rtt", "audio.radio""#,
+            GuestKind::Luau,
+            Some(r#"
+function on_init()
+    assert(type(player_facing.hold_facing) == "function")
+    assert(type(player_facing.release_facing) == "function")
+    assert(type(player_facing.put_weapon_away) == "function")
+    assert(type(render_fx.set_camera_vision) == "function")
+    assert(type(nvf.radio_audio.register_radio_station) == "function")
+    assert(visual_share.publish({0, 255, 1}))
+    assert(visual_share.latest() == string.char(0, 255, 1))
+end
+"#),
+        );
+        let fixture = WorldFixture::new();
+        let mut game = fixture.game();
+        let mut host = Host::new(None, 7, Duration::ZERO).unwrap();
+        host.load_package_in_game(&pkg, tmp.path(), None, &mut game).unwrap();
+    }
+}

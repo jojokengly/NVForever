@@ -3680,3 +3680,11 @@ name = "Português (Brasil)"
 "Reconnected to {host}: back in their game" = "Reconectado a {host}: de volta ao jogo dele"
 "{host}'s lobby ended: their game did not come back from loading the save" = "O lobby de {host} terminou: o jogo dele não voltou após carregar o jogo salvo"
 "The lobby could not be opened again after loading the save ({why}): create a new one to play together" = "Não foi possível reabrir o lobby após carregar o jogo salvo ({why}): crie um novo para jogar juntos"
+
+# Code Mod editor
+"Angle snap" = "Ajuste angular"
+"Drop to surface" = "Baixar até a superfície"
+"Follow ground" = "Seguir o terreno"
+"Lock position" = "Travar posição"
+"No solid surface below selection" = "Nenhuma superfície sólida sob a seleção"
+"Select an object first" = "Selecione um objeto primeiro"

@@ -3752,3 +3752,11 @@ name = "Español"
 "{n} degrees" = "{n} grados"
 "{n} unit" = "{n} unidad"
 "{n} units" = "{n} unidades"
+
+# Code Mod editor
+"Angle snap" = "Ajuste angular"
+"Drop to surface" = "Bajar hasta la superficie"
+"Follow ground" = "Seguir el terreno"
+"Lock position" = "Bloquear posición"
+"No solid surface below selection" = "No hay superficie sólida bajo la selección"
+"Select an object first" = "Selecciona primero un objeto"
