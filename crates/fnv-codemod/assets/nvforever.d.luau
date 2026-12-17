@@ -368,6 +368,49 @@ declare mod_scope: {
     kind: (handle: OwnedHandle) -> HandleKind,
 }
 
+export type SurfaceXY = { x: number, y: number }
+export type SurfaceWeatherLayer = {
+    wetness: number?,
+    rain: number?,
+    height_influence: number?,
+    diffuse_influence: number?,
+    pooling: number?,
+    accumulation: number?,
+    evaporation: number?,
+    absorption: number?,
+    drainage: number?,
+    snow: number?,
+    dust: number?,
+    mask_influence: number?,
+    mask: string?,
+    flood: boolean?,
+    wind: SurfaceXY?,
+    center: SurfaceXY?,
+    radius: number?,
+    velocity: SurfaceXY?,
+    material: string?,
+}
+export type SurfaceWeatherSample = {
+    wetness: number,
+    pool: number,
+    rain: number,
+    exposure: number,
+    mud: number,
+    snow: number,
+    dust: number,
+    runoff: number,
+    flood: number,
+    track: number,
+    wind: SurfaceXY,
+}
+declare surface_weather: {
+    available: () -> boolean,
+    set_layer: (name: string, patch: SurfaceWeatherLayer) -> (boolean?, HostError?),
+    clear_layer: (name: string) -> (boolean?, HostError?),
+    sample: (pos: SurfaceXY) -> (SurfaceWeatherSample?, HostError?),
+    impulse: (pos: Vec3, radius: number, strength: number) -> (boolean?, HostError?),
+}
+
 declare weather: {
     set_layer: (spec: LayerSpec, patch: WeatherLayerPatch) -> (boolean?, HostError?),
     clear_layer: (name: string) -> (boolean?, HostError?),
