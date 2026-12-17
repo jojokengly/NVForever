@@ -74,13 +74,26 @@ pub mod bindings {
             "nvforever:api/pad-input@0.3.0": crate::v03::pad_input,
             "nvforever:api/player-facing@0.3.0": crate::v03::player_facing,
             "nvforever:api/visual-share@0.3.0": crate::v03::visual_share,
+            "nvforever:api/input-camera-ext@0.3.1": crate::v031::input_camera_ext,
+            "nvforever:api/assets@0.3.1": crate::v031::assets,
+            "nvforever:api/world-builder-ext@0.3.1": crate::v031::world_builder_ext,
+            "nvforever:api/anim-ik-ext@0.3.1": crate::v031::anim_ik_ext,
+            "nvforever:api/events-v031@0.3.1": crate::v031::events_v031,
+            "nvforever:api/audio-3d-ext@0.3.1": crate::v031::audio_3d_ext,
+            "nvforever:api/spatial-query-ext@0.3.1": crate::v031::spatial_query_ext,
+            "nvforever:api/world-sim-ext@0.3.1": crate::v031::world_sim_ext,
+            "nvforever:api/actor-query@0.3.1": crate::v031::actor_query,
+            "nvforever:api/render-ext@0.3.1": crate::v031::render_ext,
+            "nvforever:api/audio-live@0.3.1": crate::v031::audio_live,
+            "nvforever:api/actor-query@0.3.1": crate::v031::actor_query,
+            "nvforever:api/render-ext@0.3.1": crate::v031::render_ext,
         },
     });
 }
 
 pub use anim_events::AnimKey;
 pub use bindings::nvforever::api0_4_0::{
-    anim_assets, anim_events, anim_ik_v04, camera_cinematic, combat_vats, dialogue_v04,
+    anim_assets, anim_events, box_queries, first_person, greybox, anim_ik_v04, camera_cinematic, combat_vats, dialogue_v04,
     events_v04, external_bridge, motion_debug, motion_kernels, motion_types, movement_control,
     physical_rig, pose_control, procedural_gfx, radio_audio, vfx_render_v04, world_builder_v04,
     world_destruct,
@@ -111,6 +124,7 @@ pub use world_builder_v04::{
     StaticChunkSpec, WorldspaceSpec,
 };
 pub use world_destruct::{DebrisSpec, DestructTarget, DestructibleSpec, FractureStage};
+pub use box_queries::BoxHit;
 pub use motion_debug::Rgba;
 pub use motion_kernels::{FeatureMatrix, IndexKind, RowRange};
 pub use motion_types::{

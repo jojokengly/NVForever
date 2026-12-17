@@ -2056,6 +2056,9 @@ fn step(
         lunge.knock = None;
         intent.jump = false;
         player.placed = None;
+        if let Some(f) = root_motion.as_deref().and_then(|r| r.player_facing) {
+            player.heading = f;
+        }
         let p = &mut *phys;
         let n = p.stepper.advance(&p.world.params, time.delta_secs());
         let c = p.player.as_mut().expect("placed");
@@ -2074,6 +2077,47 @@ fn step(
             p.world.place_character(c, to);
             c.grounded = true;
             c.ground_gap = Some(0.0);
+            if n > 0 {
+                let listed = step_npcs_alone(&mut p.world, &mut p.npcs, &p.actor_block_radii, None, blocks.as_deref_mut(), falls.as_deref_mut(), &mut fell, &mut jump_events);
+                p.world.step();
+                meter.tick(began, p.npcs.len(), listed);
+            }
+        }
+        p.player_lift.reset();
+        inertia.reset();
+        let feet = c.feet;
+        player.feet = if n > 0 { lerp3(p.prev_feet, feet, p.draw_alpha()) } else { feet };
+        return;
+    }
+    // A code mod's whole movement (Code Mods 0.4 `mod-velocity`): the capsule moves by
+    // the mod's displacement, height too, sliding along what it meets, with none of the
+    // game's movement rules (gravity, the jump, step-ups, the slope limit, fall damage):
+    // the mod climbs, falls and lands by itself (`fnv_phys::PhysWorld::slide_character`).
+    // A cell not loaded yet holds the player where it is, as the game's own step does.
+    if let (Some(d), Some(feet)) = (root_motion.as_deref().and_then(|r| r.player_full), phys.player.as_ref().map(|c| c.feet)) {
+        if !phys.ready_at(feet) {
+            meter.skip();
+            status.waiting_frames += 1;
+            return;
+        }
+        lunge.knock = None;
+        intent.jump = false;
+        player.placed = None;
+        let p = &mut *phys;
+        let n = p.stepper.advance(&p.world.params, time.delta_secs());
+        let c = p.player.as_mut().expect("placed");
+        if let Some(f) = falls.as_deref_mut() {
+            f.forget(c.id);
+        }
+        let steps = n.max(1);
+        let part = [d[0] / steps as f32, d[1] / steps as f32, d[2] / steps as f32];
+        let step_dt = if n > 0 { p.world.params.dt } else { time.delta_secs() };
+        for _ in 0..steps {
+            let _tick = info_span!("phys::tick").entered();
+            let began = meter.now();
+            p.prev_feet = c.feet;
+            p.world.slide_character(c, part, step_dt);
+            c.ground_gap = c.grounded.then_some(0.0);
             if n > 0 {
                 let listed = step_npcs_alone(&mut p.world, &mut p.npcs, &p.actor_block_radii, None, blocks.as_deref_mut(), falls.as_deref_mut(), &mut fell, &mut jump_events);
                 p.world.step();

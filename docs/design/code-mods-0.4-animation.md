@@ -240,6 +240,10 @@ interface pose-control {
   55 in equip clips) [observed: animation.md §9.3]. With `vanilla-as-input`, the mod
   receives the already-blended vanilla pose and decides itself what to keep. [design]
 
+As built: the posed body in first person, in place of the arms rig, and a camera the mod
+places come from the separate `first-person` interface (§35), since 0.4's released records
+cannot change; the `first-person` field above was never built.
+
 ### 6.3 `movement-control` (capability `anim.movement`)
 
 ```wit
@@ -250,11 +254,14 @@ interface movement-control {
         engine-velocity,    // vanilla speed model; the mod only poses (adapts clips to speed)
     }
     claim-movement: func(actor: u32, spec: movement-claim-spec) -> result<owned-handle, error>;
+    claim-full-movement: func(actor: u32) -> result<owned-handle, error>;   // §32
     release-movement: func(handle: owned-handle) -> result<_, error>;
 }
 ```
 
-- The engine still runs the capsule: collision, step-up, slopes, gravity, water. The
+- Under `mod-displacement` the engine still runs the capsule: collision, step-up, slopes,
+  gravity, water; the mod's displacement replaces the horizontal velocity on the ground
+  only. Under `mod-velocity` (the player; §32) only collision is the engine's. The
   difference between wanted and actual displacement comes back in `actor-post` so the
   mod can correct its trajectory and pose (warping, §5 of the mod doc). [design]
 - Vanilla derives standing movement speed from the movement clips' root motion (within
@@ -1230,3 +1237,127 @@ overhaul; kept here as the design for the native or generic replacement.
 - **Used by** the motion overhaul's first-person slide. Checked: unit tests
   `view_offsets_stay_in_range` and `stunned_actors_are_held_still`; the mod's smoke
   `codemod-motion-overhaul-slide-first-person` [observed 2026-12-12, on the fork].
+
+## 32. `mod-velocity`: the mod moves the player whole (2026-12-16)
+
+Issue #8443. `mod-displacement` replaces only the grounded horizontal velocity: in the air
+gravity, the jump and the air control are the engine's, and on the ground its step-up and
+slope limit stay. A movement system with its own air physics, wall runs, climbs and
+landings (a parkour controller ported to a mod) needs all of the motion. [design]
+
+- **The claim.** `movement-control.claim-full-movement(actor)` takes a movement claim in
+  this mode (`RootMotionMode::ModVelocity` in the engine). It is a new function, not a
+  third `root-motion-mode`: the enum shipped with two in v0.10.0, and a component built
+  against it would no longer link to a host whose enum has three (wasmtime matches
+  imported types exactly) [observed: the tracked 0.4 fixtures failed to link, 2026-12-16].
+  While a mod holds it on the player (with a pose claim, as for `mod-displacement`), each
+  frame's
+  `motion-out.displacement` moves the capsule whole, height too, sliding along what it
+  meets (`fnv_phys::PhysWorld::slide_character`): no gravity, jump, step-up, slope limit,
+  snapping to the ground or fall damage (the player's fall tracking forgets it). The mod
+  climbs, falls and lands by itself; only collision is the engine's. A capsule's round
+  bottom still rides over an edge lower than its radius, as any swept capsule does. A
+  rise is made before the move across and a drop after it, as a step up or down goes, so
+  a frame that climbs a step it found does not catch the capsule's leading edge on it.
+  `pass-through` still wins for a frame that asks for it. Other actors take it as
+  `mod-displacement`. [design]
+- **After the move** the character carries the move's speed (`displacement / dt`, height
+  included), so when the claim is released the engine's controller goes on from it (a
+  jump keeps rising); it is on the ground when something walkable lies within the
+  controller's gap and `SLIDE_GROUND_REACH` (2 units) under it, which footsteps, the
+  intent's `ground` and other rules read. A cell not loaded yet holds the player, as the
+  engine's own step does. A stunned player is held still (`hold_still`). [design]
+- **Where it acts.** `codemod_p4a::pick_root_motion_mode` gives the mode with the mover's
+  output; `RootMotionOverride::player_full` carries the frame's displacement to
+  `player::step`, which moves the capsule by it spread over the frame's physics steps,
+  as the pass-through does. [design]
+- **The mod's queries.** The frame's `root.pos` is the drawn position (up to one physics
+  step behind the capsule): a mod that keeps its own position resyncs only past a
+  tolerance [observed: nv-faith-runner, 2026-12-16]. A controller that moves a box finds
+  the world through `box-queries` (§33): `sweep-capsule` starts touching the floor it
+  stands on and the round bottom sits into a slope, which stopped such a controller dead
+  on Goodsprings' slopes [observed: nv-faith-runner, 2026-12-16].
+- **Checked.** Unit tests `a_slide_in_the_air_goes_where_asked_with_no_gravity`,
+  `a_slide_down_stops_on_the_floor_and_stands_on_it`, `a_slide_into_a_wall_stops_at_it`,
+  `a_slide_does_not_step_up_or_fall_by_itself`,
+  `a_slide_up_and_across_climbs_onto_a_ledge_it_rises_over` (fnv-phys) and
+  `a_mod_velocity_claim_moves_and_says_so_an_engine_velocity_one_does_not` (nvf-play);
+  a mod running a parkour controller sprinted through Goodsprings, jumped and landed with
+  it [observed 2026-12-16].
+
+## 33. `box-queries`: a box sweep and overlap (2026-12-16)
+
+Part of #8443. A movement controller written around boxes (as engines' extent traces are)
+needs the world as its boxes find it; 0.2's `sweep-capsule` gives a capsule's answer,
+which differs at the floor and on slopes (§32). [design]
+
+- **Interface** `box-queries` (gated by `physics.write`, as `physics-movement`; both
+  instances; not in a hook): `sweep-box(center, half-extents, delta) -> option<box-hit>`
+  and `overlap-box(center, half-extents) -> bool`. Boxes are axis-aligned, in game
+  units, each half side above 0 and at most 500; a sweep at most 100000 long. A
+  `box-hit` gives the distance gone, the point, the surface's outward normal and the
+  reference hit. The player's own collision is left out, and what a capsule sweep leaves
+  out (object ignores, actor volumes). [design]
+- **Rules** (an extent trace's): a solid the box starts in or touching and moves out of
+  or along does not count; `overlap-box` counts what reaches 0.01 inside the faces, not
+  what only touches them (`fnv_phys::Queries::sweep_box`, `overlap_box`). [design]
+- **Where it acts.** `PhysState::codemod_sweep_box`, `codemod_overlap_box`, through the
+  lent `LivePhase2bQueries` (both the gameplay tick's and the motion prepare's); none
+  where no world is lent. A new interface leaves components built before it linking.
+  [design]
+- **Checked.** Unit tests `a_box_sweep_stops_at_the_wall_it_runs_into`,
+  `a_box_resting_on_the_floor_moves_along_it_and_lands_on_it`,
+  `a_box_overlaps_what_reaches_inside_it_not_what_only_touches_it` (fnv-phys),
+  `box_queries_take_finite_boxes_within_bounds` (fnv-codemod); a parkour controller on
+  them ran up the Goodsprings slopes, pulled itself up onto a ledge and stopped at a tree
+  [observed 2026-12-16].
+
+## 34. `greybox`: solids for building a level from a mod [design]
+
+`greybox.add-solid(min, max, color)` puts an axis-aligned box into the world: static
+collision (a box collider in the physics world, synthetic FormIDs
+`0xFE7F_F000..0xFE80_0000`, free above the 0.3 terrain sculpt window and below
+`LAMBDA_BASE`) and a drawn box in one flat colour (`engine/nvforever/src/codemod_greybox.rs`).
+`remove-solid` takes it out. Gated by `world.build`, gameplay instance only, not in a hook;
+each side above 0 and at most 20000 units, colour channels 0 to 1, 1024 solids per mod
+(`phase4a::validate_solid`, `MAX_SOLIDS_PER_MOD`). The solids are owned handles
+(`greybox-solid`, cleanup domain WorldBuilder): a mod that stops or reloads loses them
+(`ScopeEvent::OwnerRetired`). They are not saved; a mod builds them again when it
+starts. After a travel the engine puts every collider back (`PhysState::travel_serial`),
+as a travel may rebuild the physics world.
+
+## 35. `first-person`: the posed body in first person, at the mod's eye (2026-12-17) [design]
+
+A pose claim reaches the third-person body; in first person the arms rig plays the game's
+own clips (§14). A mod that animates the whole body (free running, climbing, melee) wants
+the camera to ride that body and the arms in view to be its arms. Interface `first-person`,
+gated by `anim.pose` (#8445):
+
+- `set-first-person-body(claim, on)`, gameplay tier, not in a hook: while on, the claim's
+  holder poses the player and the view is first person, `player_body` draws the claimed
+  body without its head, its arms, hands and weapon included (`mod_first_seen`), and hides
+  the arms rig. Not while an idle drives the view, under the Pip-Boy, or in a
+  conversation's close-up; the claim's release or the mod's retirement turns it off
+  (`Phase4aBridge::first_person_body`, `PlayerFirstPersonBody`).
+- `place-eye(actor, eye)`, from `on-motion-prepare` only, for an actor of the call (the
+  last call for an actor counts; `CallBuffer::push_eye`): the eye's position in the body's
+  space (game units from the root; x right, y forward, z up), within 250 units, and a
+  yaw, pitch and roll on top of the player's look, each clamped to pi
+  (`phase4a::validate_eye`). The engine places the first-person camera there
+  (`Player::body_eye`, `body_view`) while the first-person body is on, and takes the
+  eye of the mod posing the player first (`RootMotionOverride::player_eye`). With no
+  eye, the camera is at the head's eye.
+- The engine does not move the body away from the eye (as the "body in first person"
+  setting does, `own_body_back`): the eye is the mod's, and it keeps the eye where its
+  body does not fill the view, ahead of the face and further ahead looking down (as the
+  example `motion-freerun` and a swan-neck rule do) [design: a body stepped back by the
+  setting's rule is out of the view looking down, which a mod showing its legs does not
+  want].
+- Under a `mod-velocity` claim (§32) `motion-out.facing` now turns the player, and so the
+  view (`RootMotionOverride::player_facing`): a mod that owns the yaw (a quick turn, a
+  wall-run's turn) sends it back as the facing and reads the mouse's turn as the change
+  in the heading since. A stunned player does not turn.
+
+Checked: `fnv-codemod` (`eye_tests`), `nvf-play` (`the_first_person_body_follows_its_pose_claim`),
+`player_body` (`a_mods_first_person_body_is_seen_headless_with_its_arms_and_weapon`), and the
+smoke scenario `codemod-motion-freerun`.

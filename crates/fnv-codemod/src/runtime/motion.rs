@@ -62,6 +62,8 @@ pub struct MotionPrepared {
     pub rig: Vec<RigCommand>,
     /// `motion-debug` shapes from this call, for this frame's drawing.
     pub debug: Vec<DebugShape>,
+    /// `first-person.place-eye`: this frame's eye by actor.
+    pub eyes: Vec<(u32, crate::phase4a::ModEye)>,
 }
 
 /// Validated `on-pose-finalize` results for one mod.
@@ -135,6 +137,7 @@ impl Host {
             keys: buffer.keys,
             rig: buffer.rig,
             debug: buffer.debug,
+            eyes: buffer.eyes,
         })
     }
 
@@ -546,6 +549,10 @@ impl Host {
                     buffer.keys.extend(b.keys);
                     buffer.rig.extend(b.rig);
                     buffer.debug.extend(b.debug);
+                    for (actor, eye) in b.eyes {
+                        buffer.eyes.retain(|(a, _)| *a != actor);
+                        buffer.eyes.push((actor, eye));
+                    }
                 }
                 Err(e) => stopped.push((i, e)),
             }

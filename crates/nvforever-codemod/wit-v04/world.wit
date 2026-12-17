@@ -220,6 +220,14 @@ interface movement-control {
     record movement-claim { token: u64 }
 
     claim-movement: func(actor: u32, mode: root-motion-mode) -> result<movement-claim, error>;
+    // A movement claim whose displacement moves the actor whole, height too,
+    // sliding along what it meets, with none of the engine's own movement
+    // rules (gravity, the jump, step-ups, the slope limit, fall damage): the
+    // mod climbs, falls and lands; only collision is the engine's. The
+    // player only; for other actors it acts as mod-displacement. A new
+    // function, not a mode, so components built before it still link
+    // (docs/design/code-mods-0.4-animation.md §32).
+    claim-full-movement: func(actor: u32) -> result<movement-claim, error>;
     release-movement: func(claim: movement-claim) -> result<_, error>;
 }
 
@@ -1069,6 +1077,9 @@ world code-mod-host-v04 {
     import anim-events;
     import physical-rig;
     import motion-debug;
+    import box-queries;
+    import greybox;
+    import first-person;
     import radio-audio;
     import combat-vats;
     import camera-cinematic;
@@ -1092,6 +1103,9 @@ world code-mod-v04 {
     import anim-events;
     import physical-rig;
     import motion-debug;
+    import box-queries;
+    import greybox;
+    import first-person;
     import radio-audio;
     import combat-vats;
     import camera-cinematic;

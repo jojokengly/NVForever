@@ -2486,6 +2486,13 @@ pub trait LivePhase2bQueries {
         max_height: f32,
         max_reach: f32,
     ) -> Option<HostLedgeHit>;
+    /// Code Mods 0.4 `box-queries` (the player left out); none where no world is lent.
+    fn sweep_box(&self, _center: [f32; 3], _half_extents: [f32; 3], _delta: [f32; 3]) -> Option<HostSweepHit> {
+        None
+    }
+    fn overlap_box(&self, _center: [f32; 3], _half_extents: [f32; 3]) -> bool {
+        false
+    }
     fn ground_info(&self, r: u32) -> Option<HostGroundInfo>;
     fn actors_in_radius(&self, pos: [f32; 3], radius: f32, max_count: u32) -> Vec<u32>;
     fn refs_in_radius(
@@ -2742,6 +2749,22 @@ impl LivePhase2bQueries for ScriptTickPhase2bQueries<'_> {
         })
     }
 
+    fn sweep_box(&self, center: [f32; 3], half_extents: [f32; 3], delta: [f32; 3]) -> Option<HostSweepHit> {
+        let mut phys = self.phys.borrow_mut();
+        let hit = phys.codemod_sweep_box(center, half_extents, delta, Some(FormId::PLAYER_REF.0))?;
+        Some(HostSweepHit {
+            point: hit.point,
+            normal: hit.normal,
+            distance: hit.distance,
+            hit_ref: phys_owner_ref(hit.owner),
+            material: hit.material.map(|m| format!("{m}")),
+        })
+    }
+
+    fn overlap_box(&self, center: [f32; 3], half_extents: [f32; 3]) -> bool {
+        self.phys.borrow_mut().codemod_overlap_box(center, half_extents, Some(FormId::PLAYER_REF.0))
+    }
+
     fn find_ledge(
         &self,
         _origin: [f32; 3],
@@ -2981,6 +3004,14 @@ impl Phase2bHost for Phase2bBridge {
         height: f32,
     ) -> Result<Option<HostSweepHit>, String> {
         Ok(with_lent_queries(|q| q.sweep_capsule(from, to, radius, height)).flatten())
+    }
+
+    fn sweep_box(&self, center: [f32; 3], half_extents: [f32; 3], delta: [f32; 3]) -> Result<Option<HostSweepHit>, String> {
+        Ok(with_lent_queries(|q| q.sweep_box(center, half_extents, delta)).flatten())
+    }
+
+    fn overlap_box(&self, center: [f32; 3], half_extents: [f32; 3]) -> Result<bool, String> {
+        Ok(with_lent_queries(|q| q.overlap_box(center, half_extents)).unwrap_or(false))
     }
 
     fn find_ledge(

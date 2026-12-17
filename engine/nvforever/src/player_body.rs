@@ -91,7 +91,7 @@ use crate::weapon_lower::{LowerInput, WeaponLower};
 use crate::third_motion::{ThirdMotion, ThirdMotionInput, ThirdMotionPose, ThirdMotionSettings};
 use bevy::camera::visibility::{NoFrustumCulling, RenderLayers, VisibilitySystems};
 use bevy::light::CascadeShadowConfigBuilder;
-use bevy::math::Affine3A;
+use bevy::math::{Affine3A, Vec3A};
 use bevy::mesh::VertexAttributeValues;
 use bevy::prelude::*;
 use fnv_actor::first_person::{self, is_first_person_shape, shape_shows, Show};
@@ -1969,6 +1969,8 @@ struct Motion {
     sprint: crate::sprint_view::SprintView,
     /// A code mod's dip of the first-person view was last reported on (a smoke check).
     mod_view_told: bool,
+    /// Whether a code mod's first-person body was said to be on (§35).
+    mod_first_told: bool,
     /// The true iron sights were last reported on the eye (a smoke check).
     sights_told: bool,
     /// The weapon was last reported lowered (a smoke check).
@@ -2071,6 +2073,7 @@ impl Default for Motion {
             lower: WeaponLower::default(),
             sprint: crate::sprint_view::SprintView::default(),
             mod_view_told: false,
+            mod_first_told: false,
             sights_told: false,
             lower_told: false,
             sights_share: 0.0,
@@ -5455,6 +5458,12 @@ impl Seen {
 /// Show the camera `seen` of the third-person rig, and the first-person rig or not.
 ///
 /// `hidden` (photo mode's Hide Player): neither is seen, whatever the view.
+/// What first person sees of the body under a code mod's first-person body (§35): all
+/// of it, arms, hands and weapon included, but the head (the camera is inside it).
+fn mod_first_seen(out_of_view: bool) -> Seen {
+    Seen { body: !out_of_view, head: false, arms: true, weapon: true }
+}
+
 fn show_rigs(body: &mut Body, commands: &mut Commands, visibility: &mut Query<&mut Visibility>, seen: Seen, first: bool, hidden: bool) {
     let (seen, first) = if hidden { (Seen { body: false, head: false, arms: false, weapon: false }, false) } else { (seen, first) };
     let third = &mut body.third;
@@ -5925,7 +5934,7 @@ fn drive_body(
         (Option<Res<nvf_play::aim_zoom::AimZoom>>, Option<Res<nvf_play::combat::Combat>>, Option<Res<ScriptState>>, Option<ResMut<nvf_play::aim_zoom::TrueSights>>, Option<Res<nvf_play::aim_zoom::Scope>>, (Option<Res<crate::scope_view::ScopeCompositeTargets>>, Option<Res<nvf_play::codemod_p3c::Phase3cBridge>>), Option<ResMut<nvf_play::aim_zoom::Scope3d>>, Option<Res<nvf_play::aim_zoom::LensSway>>),
         (Res<crate::weapon_lower::Ahead>, ResMut<nvf_play::player::Lunge>, Option<Res<nvf_play::console::ShowFirstPerson>>, Option<Res<nvf_play::vats_mode::VatsMode>>, Option<Res<nvf_play::inertia::MovementInertia>>, Option<ResMut<PlayerBlows>>, Option<Res<nvf_play::photo_mode::PhotoMode>>),
     ),
-    (mut driven, parents, sighting_nodes, sighting_changed, mut toddler, script_nodes, script_edited, location, free_turn, (posed_by_mod, root_by_mod)): (ResMut<nvf_play::player::ViewDriven>, Query<&ChildOf>, Query<(Option<&Name>, Option<&Children>)>, SightingChangedQuery, Option<ResMut<nvf_play::player::PlayerToddler>>, ScriptNodes, ScriptEditedQuery, Option<Res<nvf_play::Location>>, Option<Res<nvf_play::control::FreeTurn>>, (Option<Res<nvf_play::codemod_p4a::PlayerPosedByMod>>, Option<Res<nvf_play::codemod_p4a::RootMotionOverride>>)),
+    (mut driven, parents, sighting_nodes, sighting_changed, mut toddler, script_nodes, script_edited, location, free_turn, (posed_by_mod, root_by_mod, first_by_mod)): (ResMut<nvf_play::player::ViewDriven>, Query<&ChildOf>, Query<(Option<&Name>, Option<&Children>)>, SightingChangedQuery, Option<ResMut<nvf_play::player::PlayerToddler>>, ScriptNodes, ScriptEditedQuery, Option<Res<nvf_play::Location>>, Option<Res<nvf_play::control::FreeTurn>>, (Option<Res<nvf_play::codemod_p4a::PlayerPosedByMod>>, Option<Res<nvf_play::codemod_p4a::RootMotionOverride>>, Option<Res<nvf_play::codemod_p4a::PlayerFirstPersonBody>>)),
 ) {
     let state = &mut *state;
     // Third-person body motion's main switch, said at the start and when it changes.
@@ -6367,6 +6376,12 @@ fn drive_body(
             None
         };
     }
+    // A code mod's first-person body (§35 of code-mods-0.4-animation.md): in first person
+    // the body it poses is drawn without its head in place of the arms rig, where it
+    // stands, and the camera goes to the mod's eye (else the head's). Not while an idle
+    // drives the view, under the Pip-Boy or in a conversation's close-up.
+    // (The Pip-Boy, known further down, turns it off too.)
+    let mod_first = first_by_mod.as_deref().is_some_and(|f| f.0) && !third_view && idles.held.is_none() && !idles.first.covers() && !talk.aim;
     let frame = Frame {
         inertia: smooth,
         pipboy_manual: pip.manual_pose(),
@@ -6399,7 +6414,7 @@ fn drive_body(
         // Not while an idle drives the view (the opening's wake-up): the arms rig plays
         // the idle and the body would stand where the view lies [design: owner report
         // 2026-10-16, "the players own body standing over themselves"].
-        upright: own_body && !third_view && body.first.is_some() && idles.held.is_none(),
+        upright: own_body && !mod_first && !third_view && body.first.is_some() && idles.held.is_none(),
         aiming: control.aiming,
         speed: m.speed,
         attack: Some(attack),
@@ -6438,6 +6453,11 @@ fn drive_body(
     // The arm comes up for the full Pip-Boy (its clip on the arm) and for the glance
     // (`glance::arm_clip`), not while the Pip-Boy warms up hidden.
     let pipboy = nvf_play::pipboy::glance::arm_clip(&pip, &glance).filter(|_| pip.warming.is_none());
+    let mod_first = mod_first && pipboy.is_none();
+    if mod_first != m.mod_first_told {
+        m.mod_first_told = mod_first;
+        info!("player body: {}", if mod_first { "a code mod's posed body is the first-person view" } else { "the code mod's first-person body is over" });
+    }
     let want = nvf_play::pipboy::glance::Check::of(&glance);
     // Third-person body motion (`third_motion.rs`): updated every frame in either view, so it
     // fades in and out, and drawn on the body in third person only. It stands aside where
@@ -6648,7 +6668,7 @@ fn drive_body(
     }
     // A code mod's dip of the first-person view (a slide's, `motion-out.view`): the whole
     // arms rig lower, as the head bob moves it, and rolled below with the sprint's roll.
-    let mod_view = root_by_mod.as_deref().and_then(|r| r.player_view).filter(|_| !third_view && idles.held.is_none() && !idles.first.covers() && pipboy.is_none());
+    let mod_view = root_by_mod.as_deref().and_then(|r| r.player_view).filter(|_| !mod_first && !third_view && idles.held.is_none() && !idles.first.covers() && pipboy.is_none());
     if let Some([drop, _]) = mod_view {
         at[2] -= drop;
     }
@@ -6926,7 +6946,12 @@ fn drive_body(
 
     // The eye: the first-person camera node; without that rig, the head's eye, swung
     // forward about the neck by the pitch while no weapon bends the body.
-    let eye = first_eye.or_else(|| {
+    // Under a mod's first-person body: its eye, in the body's space, else the head's.
+    let mod_eye = root_by_mod.as_deref().and_then(|r| r.player_eye).filter(|_| mod_first);
+    let body_space = Affine3A::from_scale_rotation_translation(root.scale, root.rotation, root.translation);
+    let eye = if mod_first {
+        mod_eye.map(|e| Vec3::from(body_space.transform_point3a(Vec3A::from(e.pos)))).or(third_eye)
+    } else { first_eye }.or_else(|| {
         let mut e = third_eye?;
         if let (false, Some(h)) = (m.hands.in_hand, body.third.head) {
             let head = Affine3A::from_scale_rotation_translation(root.scale, root.rotation, root.translation) * body.third.animator.model_space(h);
@@ -6937,6 +6962,9 @@ fn drive_body(
         Some(e)
     });
     player.body_eye = eye.map(|e| e.to_array());
+    if let Some(e) = mod_eye {
+        player.body_view = Some(crate::sprint_view::rolled_view(player.heading + e.turn[0], player.pitch + e.turn[1], e.turn[2]));
+    }
     // Test aid: one line a frame of the first-person motion (`MotionTrace`).
     if trace.wanted() {
         let left = body.first.as_ref().and_then(|f| {
@@ -7044,7 +7072,7 @@ fn drive_body(
     // `WeaponAnim::muzzle`): in the first-person rig while that view is on (its weapon
     // is the one seen in hand, with or without the body below it), else the body's.
     let seen = match body.first.as_ref() {
-        Some(f) if !third_view => f,
+        Some(f) if !third_view && !mod_first => f,
         _ => &body.third,
     };
     anim.muzzle = if m.hands.in_hand { seen.muzzle_at(root).map(|p| p.to_array()) } else { None };
@@ -7076,7 +7104,12 @@ fn drive_body(
     let own_hidden = talk.hides(frame.upright);
     note_own_hidden(&mut state.own_hidden, own_hidden);
     let seen = Seen { body: seen.body && !state.out_of_view && !own_hidden, ..seen };
-    show_rigs(body, &mut commands, &mut visibility, seen, (!third_view || s1st) && !scoped && !targeting, hidden);
+    let (seen, first_rig) = if mod_first {
+        (mod_first_seen(state.out_of_view || own_hidden), false)
+    } else {
+        (seen, (!third_view || s1st) && !scoped && !targeting)
+    };
+    show_rigs(body, &mut commands, &mut visibility, seen, first_rig, hidden);
 
     m.log_elapsed += dt;
     if m.log_elapsed >= 1.0 {
@@ -8206,6 +8239,14 @@ mod tests {
         }).unwrap();
         assert_eq!(*world.get::<Visibility>(first_root).unwrap(), Visibility::Hidden);
         assert!(!world.resource::<PlayerBody>().first_person_drawn());
+    }
+
+    #[test]
+    fn a_mods_first_person_body_is_seen_headless_with_its_arms_and_weapon() {
+        // §35 of code-mods-0.4-animation.md: the posed body in place of the arms rig.
+        assert_eq!(mod_first_seen(false), Seen { body: true, head: false, arms: true, weapon: true });
+        // Out of view (a slot machine's close-up) or in a conversation's close-up: none.
+        assert!(!mod_first_seen(true).body);
     }
 
     #[test]
