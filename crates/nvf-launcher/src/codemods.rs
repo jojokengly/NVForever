@@ -21,6 +21,7 @@ const MAX_DOWNLOAD: u64 = 32 * 1024 * 1024;
 /// `capabilities::tokens`). The index schema lists the same ones: a test here compares these
 /// with it, and one in fnv-codemod compares it with the game.
 const APIS: &[&str] = &["0.1", "0.2", "0.3", "0.3.1", "0.4", "0.4.1"];
+const SCRIPT_APIS: &[&str] = &["0.1", "0.2", "0.3", "0.3.1", "0.4", "0.4.1"];
 
 const PERMISSIONS: &[(&str, &str)] = &[
     ("game.read", "Reads the game world"),
@@ -375,7 +376,8 @@ enum Dependency {
 /// `runtime` and `scripts`, no component), checked by the game's package rules
 /// (`fnv_codemod::Manifest::parse`): script-permissions are a subset of permissions, paths are
 /// safe relative Luau paths, and duplicates are refused without regard to case. Any other
-/// runtime (`js` included) is refused; the game stays the judge of runtime against API.
+/// runtime (`js` included) is refused. The API a script mod asks for is `unsupported`'s, so one
+/// this build can't run stops only its own release.
 fn kind_valid(info: &ManifestInfo) -> bool {
     match info.runtime.as_deref() {
         None | Some("wasm") => {
@@ -431,6 +433,22 @@ impl Release {
                 self.info.api,
                 APIS.join(", ")
             ));
+        }
+        if matches!(self.info.runtime.as_deref(), Some("luau" | "script-host"))
+            && !SCRIPT_APIS.contains(&self.info.api.as_str())
+        {
+            return Some(format!(
+                "The game can't run script mods with code-mod API {}. It supports {} for scripts.",
+                self.info.api,
+                SCRIPT_APIS.join(", ")
+            ));
+        }
+        if matches!(self.info.runtime.as_deref(), Some("luau" | "script-host"))
+            && self.info.permissions.union(&self.info.script_permissions).any(|p| {
+                matches!(p.as_str(), "anim.pose" | "anim.movement" | "physics.rig" | "debug.draw" | "anim.assets")
+            })
+        {
+            return Some("Motion-tier permissions require a compiled Wasm component.".into());
         }
         let unknown: Vec<_> = self.unknown_permissions().collect();
         (!unknown.is_empty()).then(|| {

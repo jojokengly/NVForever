@@ -69,6 +69,7 @@ pub mod editor;
 pub mod container_anim;
 pub mod control;
 pub mod controller_aim;
+pub mod coop_chat;
 pub mod coop_companions;
 pub mod coop_downed;
 pub mod coop_hold;
@@ -361,6 +362,8 @@ pub enum ScriptStep {
     Run,
     /// The code mods' hooks on what the scripts did this frame (Phase 2B).
     CodeModHooks,
+    /// Phase 4B runtime bridge (cutscenes, VATS weakpoints, radio, destructibles) [design].
+    CodeModPhase4b,
     /// What follows from the scripts' frame: world aids, control locks, the player walked or
     /// held, the clock's rate, exits.
     After,
@@ -662,6 +665,8 @@ impl Plugin for PlayPlugin {
             .add_plugins(pipboy::PipBoyPlugin)
             .add_plugins(terminal::TerminalPlugin)
             .add_plugins((coop_hold::CoopHoldPlugin, coop_downed::CoopDownedPlugin, coop_mates::CoopMatesPlugin, coop_subtitles::CoopSubtitlesPlugin, coop_skip::CoopSkipPlugin))
+            // Co-op text chat: the line, the host's checks, the bubbles' text (#8124).
+            .add_plugins(coop_chat::CoopChatPlugin)
             .add_plugins(tutorial_menu::TutorialMenuPlugin)
             .add_plugins(book_menu::BookMenuPlugin)
             .add_plugins(credits::CreditsPlugin)

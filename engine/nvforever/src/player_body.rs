@@ -176,14 +176,34 @@ pub const GLANCE_SWAY: f32 = 0.35;
 /// corner of the screen, about a quarter of it, the screen facing the viewer (the clip held near its `Hit` key, `GLANCE_HOLD`) and still readable [design,
 /// #5023: small and low].
 pub const GLANCE_SCALE: f32 = 0.46;
-pub const GLANCE_SHIFT: Vec2 = Vec2::new(-7.2, -1.9);
+// [design: owner playtest 12-15] "the pipboy glance is too far left now ... move it right a bit and make the hand a fist to be less obtrusive"
+pub const GLANCE_SHIFT: Vec2 = Vec2::new(-6.3, -1.9);
 
-/// [`GLANCE_SCALE`] and [`GLANCE_SHIFT`] for the first-person glance size chosen (Gameplay: Pip-Boy glance
-/// size, first person, #6621) and the view's vertical field of view `vfov` (radians, the camera's own): the
-/// screen drawn that much bigger, and kept in the lower left at any field of view
-/// (`nvf_play::pipboy::glance::first_person_frame`). As before at size 1 and the default field of view.
+// [design: owner playtest 12-15] The 960x540 default screen centre (~216,345) at
+// 11 units ahead (e2 log) gives C.xz = (216-480,270-345) * 11 * tan(vfov/2) / 270.
+const GLANCE_CENTRE: Vec3 = Vec3::new(-6.2, 11.0, -1.75);
+
+// Scale the posed arm about the fixed lower-left anchor A at (106,420) in 960x540.
+// A + r*(k*arm + shift - A) gives shift + (r-1)*(shift - A) for the new shift.
+// The anchor and shift share the same FOV correction. glance_turn scales depth
+// about 11 by the same ratio to preserve the normal before the eye-facing turn.
 fn glance_frame(size: f32, vfov: f32) -> (f32, Vec2) {
-    nvf_play::pipboy::glance::first_person_frame(GLANCE_SCALE, GLANCE_SHIFT, size, vfov)
+    use nvf_play::pipboy::glance::{first_person_frame, fov_share, tuned_vfov};
+    let (scale, shift) = first_person_frame(GLANCE_SCALE, GLANCE_SHIFT, size, vfov);
+    let ratio = scale / GLANCE_SCALE;
+    let centre = Vec2::new(GLANCE_CENTRE.x, GLANCE_CENTRE.z);
+    let units_per_pixel = GLANCE_CENTRE.y * (tuned_vfov() / 2.0).tan() / 270.0;
+    let anchor = centre + Vec2::new(106.0 - 216.0, 345.0 - 420.0) * units_per_pixel;
+    (scale, shift + (ratio - 1.0) * (shift - anchor * fov_share(vfov)))
+}
+
+fn glance_turn(face: nvf_play::pipboy::glance::GlanceFace, scale: f32, shift: Vec2, ease: f32) -> (Quat, Vec3, f32) {
+    let turn = Quat::IDENTITY.slerp(Quat::from_rotation_z(face.yaw) * Quat::from_rotation_x(face.pitch), ease);
+    let depth = 1.0 + (scale / GLANCE_SCALE - 1.0) * ease;
+    let base = Vec3::new(shift.x, (1.0 - depth) * GLANCE_CENTRE.y, shift.y);
+    // Keep the live turn about the measured screen middle, including sway.
+    let c = Vec3::from(face.centre);
+    (turn, turn * (base - c) + c, depth)
 }
 
 /// Whether the arms' sway runs this frame: as it always did (`advanced` movement inertia, the
@@ -1400,15 +1420,23 @@ impl Rig {
             .map(|layer| (path.as_str(), layer.time))
     }
 
+    /// Whether the equipped weapon currently has a sighting node — either from its static
+    /// NIF path or resolved live under `Weapon` (e.g. after `RenameNifBlock` /
+    /// `AttachModel` swaps or adds `##SightingNode`) [design].
+    fn has_sighting(&self) -> bool {
+        self.sighting.is_some() || self.sighting_entity.is_some()
+    }
+
     /// Whether the rig plays the down-the-sights clips (`…aimis…`, `…attack…is`) while
     /// Block is held. The third-person body always does; the arms rig only with a weapon
-    /// model that has a sighting node (`iron_sights::SIGHTING_NODES`). Without one the
+    /// model that has a sighting node (`iron_sights::SIGHTING_NODES`), whether from the
+    /// static weapon NIF or resolved live via `sighting_entity` [design]. Without one the
     /// original keeps the hip pose and only narrows the view [observed: the owner's
     /// screenshots, 2026-10-24, Laser Rifle in first person at the hip and aimed: same
     /// pose, the view zoomed; the owner: "base game has no aim animation it literally
     /// just zooms the screen in", "third person is still animated"].
     fn sights_clips(&self, aiming: bool) -> bool {
-        aiming && (self.view != View::First || self.sighting.is_some())
+        aiming && (self.view != View::First || self.has_sighting())
     }
 
     /// Where the weapon's muzzle is in the last pose with the rig at `root` (game
@@ -1766,7 +1794,11 @@ impl Rig {
             Some(c) if measuring => info!("player {:?} rig: {key:?} read to measure the mirrored way: {}", self.view, c.path),
             Some(c) if key.limping() => info!("player {:?} rig: limping {key:?} plays {}", self.view, c.path),
             Some(c) if matches!(key, ClipKey::Grip(..)) => info!("player {:?} rig: hand grip {}", self.view, c.path),
-            Some(c) if matches!(key, ClipKey::Move(..) | ClipKey::PipBoy(_) | ClipKey::PipBoyCheck) => info!("player {:?} rig: {key:?} plays {}", self.view, c.path),
+            Some(c) if matches!(key, ClipKey::Move(..) | ClipKey::PipBoy(_) | ClipKey::PipBoyCheck)
+                || (self.view == View::First && matches!(key, ClipKey::Aim(_, _, Aim::Level, true) | ClipKey::Attack(_, _, _, true))) =>
+            {
+                info!("player {:?} rig: {key:?} plays {}", self.view, c.path)
+            }
             // Without it the arm never comes up (#1330): said where a player's log shows it.
             None if matches!(key, ClipKey::PipBoy(_)) => warn!("player {:?} rig: {key:?}: none of {:?} in {} could be read; the Pip-Boy cannot come up", self.view, key.candidates(), self.folder),
             Some(c) => debug!("player {:?} rig: {key:?} plays {} ({:.3} s, shot at {:?}, repeats to {:?})", self.view, c.path, c.clip.length(), c.keys.hit, c.keys.loop_end),
@@ -4022,6 +4054,7 @@ struct Posed<'a> {
     pipboy_dt: f32,
     /// The Pip-Boy shows: seconds into its clip (first person).
     pipboy: Option<f32>,
+    glance: bool,
     /// A script's seek on the currently held first-person device clip.
     pipboy_seek: Option<(&'a str, f32)>,
     /// The Pip-Boy checked (third person): what the player does and the check playing.
@@ -4132,10 +4165,14 @@ fn back_share(dirs: Option<[(Dir, f32); 2]>) -> f32 {
 /// would do by itself [hypothesis: the clips of the opening share track priorities with
 /// the standing idle, so both cannot play; idles.md §4].
 fn pose_rig(rig: &mut Rig, f: &Frame, events: &[HandEvent], posed: Posed, ctx: &mut ActorCtx, (transforms, parents, script_edited): (&mut Query<&mut Transform>, &Query<&ChildOf>, &ScriptEditedQuery)) -> Option<(Vec3, Option<IdleView>)> {
-    let Posed { root, look_pitch, special, sequences, sequence_dt, pipboy_dt, pipboy, pipboy_seek, check, sway, sights, motion } = posed;
+    let Posed { root, look_pitch, special, sequences, sequence_dt, pipboy_dt, pipboy, glance, pipboy_seek, check, sway, sights, motion } = posed;
     let motion = motion.filter(|_| rig.view == View::Third);
     rig.carry = None;
     let pipboy = pipboy.filter(|_| rig.view == View::First).and_then(|t| Some((rig.clip(ctx, ClipKey::PipBoy(f.female))?, t)));
+    let fist = pipboy.as_ref().filter(|_| glance).and_then(|(_, t)| {
+        let hold = rig.clip(ctx, ClipKey::Aim(Stance::Stand, "h2h", Aim::Level, false))?;
+        Some((hold, glance_ease(*t)))
+    });
     let check = check.filter(|_| rig.view == View::Third).and_then(|(want, play)| {
         use nvf_play::pipboy::glance::Check;
         let kind = play.clip_for(want);
@@ -4742,6 +4779,21 @@ fn pose_rig(rig: &mut Rig, f: &Frame, events: &[HandEvent], posed: Posed, ctx: &
         }
     }
     a.pose();
+    // [design: owner playtest 12-15] Close only the left digits with the unarmed hold
+    // [observed: Fallout - Meshes.bsa, meshes\characters\_1stperson\h2haim.kf].
+    // Leave the wrist and screen on pipboy.kf / pipboyfemale.kf.
+    if let Some((hold, ease)) = fist {
+        for (name, track) in &hold.clip.tracks {
+            if !name.starts_with("Bip01 L Finger") && !name.starts_with("Bip01 L Thumb") {
+                continue;
+            }
+            let Some(&bone) = a.skel.by_name.get(name) else { continue };
+            if let Some([w, x, y, z]) = track.rotation_at(hold.clip.start) {
+                let rotation = &mut a.locals[bone].rotation;
+                *rotation = rotation.slerp(Quat::from_xyzw(x, y, z, w), ease);
+            }
+        }
+    }
     // A Land Mine weapon sits turned in the first-person hand: the clips leave the frag
     // mine on its edge, underside to the view, where the game shows its top tilted back
     // with the handle in the hand [observed: the game's first-person frames (owner
@@ -5075,16 +5127,15 @@ mod script_moves_body_tests {
     }
 }
 
-/// Draw the first-person rig `k` times as big across the view about the eye (along the
-/// view it keeps its depth): what a view of a narrower field of view gives, without a
-/// second camera [design]. The rig's root keeps the place [`pose_rig`] gave it, under
-/// the lens nodes: the outer node stands at the eye looking along `forward`, the inner
-/// one scales across that look.
+/// The outer node stands at the eye looking along `forward`. The inner node scales
+/// across the view to simulate a different field of view without a second camera.
+/// Only the live glance also scales depth, to resize the arm without distorting it.
+/// The rig's root keeps the place [`pose_rig`] gave it under the lens nodes.
 #[allow(clippy::too_many_arguments)]
-fn place_lens(rig: &Rig, eye: Vec3, forward: Vec3, k: f32, shift: Vec2, ahead: f32, turn: Quat, transforms: &mut Query<&mut Transform>) {
+fn place_lens(rig: &Rig, eye: Vec3, forward: Vec3, scale: Vec3, shift: Vec2, ahead: f32, turn: Quat, transforms: &mut Query<&mut Transform>) {
     let Some([outer, inner]) = rig.lens else { return };
     let Ok(root) = transforms.get(rig.root).copied() else { return };
-    let [at, lens, local] = lens_nodes(eye, forward, root, k, shift, ahead, turn);
+    let [at, lens, local] = lens_nodes(eye, forward, root, scale, shift, ahead, turn);
     for (e, t) in [(outer, at), (inner, lens), (rig.root, local)] {
         if let Ok(mut m) = transforms.get_mut(e) {
             *m = t;
@@ -5095,10 +5146,10 @@ fn place_lens(rig: &Rig, eye: Vec3, forward: Vec3, k: f32, shift: Vec2, ahead: f
 /// The lens nodes' transforms ([`place_lens`]): the outer node at the eye in the camera's own frame
 /// ([`look_frame`]), the inner one's scale, shift and turn made in that frame, and the rig's root under them
 /// keeping its world place.
-fn lens_nodes(eye: Vec3, forward: Vec3, root: Transform, k: f32, shift: Vec2, ahead: f32, turn: Quat) -> [Transform; 3] {
+fn lens_nodes(eye: Vec3, forward: Vec3, root: Transform, scale: Vec3, shift: Vec2, ahead: f32, turn: Quat) -> [Transform; 3] {
     let at = Transform { translation: eye, rotation: look_frame(forward), scale: Vec3::ONE };
     let local = Transform::from_matrix(at.to_matrix().inverse() * root.to_matrix());
-    [at, Transform { translation: Vec3::new(shift.x, ahead, shift.y), rotation: turn, scale: Vec3::new(k, 1.0, k) }, local]
+    [at, Transform { translation: Vec3::new(shift.x, ahead, shift.y), rotation: turn, scale }, local]
 }
 
 /// Pose the third-person rig with a furniture clip alone and place it at `root`
@@ -6475,7 +6526,7 @@ fn drive_body(
     // the feet, and its lag in the heading's frame.
     let heading_turn = Quat::from_rotation_z(-player.heading);
     let root = Transform { translation: Vec3::from_array(feet) - sink + heading_turn * body_motion.root_offset, rotation: heading_turn * lean * body_motion.root_rotation, scale: Vec3::splat(body.scale * script_scale) };
-    let third = Posed { root, look_pitch: player.pitch, special: &idles.third, sequences: &sequences.third, sequence_dt: dt, pipboy_dt: 0.0, pipboy: None, pipboy_seek: None, check: Some((want, &mut check.0)), sway: SwayPose::NONE, sights: None, motion: (!body_motion.is_none()).then_some((body_motion, m.third_square)) };
+    let third = Posed { root, look_pitch: player.pitch, special: &idles.third, sequences: &sequences.third, sequence_dt: dt, pipboy_dt: 0.0, pipboy: None, glance: false, pipboy_seek: None, check: Some((want, &mut check.0)), sway: SwayPose::NONE, sights: None, motion: (!body_motion.is_none()).then_some((body_motion, m.third_square)) };
     let third_eye = pose_rig(&mut body.third, &frame, &events, third, &mut ctx, (&mut transforms, &parents, &script_edited)).map(|(e, _)| e + eye_sink);
     // The third-person body's melee attack clip carries the player by its root's travel
     // (actors.md §8.13), turned by the heading and scaled with the body.
@@ -6746,7 +6797,8 @@ fn drive_body(
     }
     let pipboy_seek = game.filter(|_| pip.phase == nvf_play::pipboy::Phase::Up && !pip.manual_pose())
         .and_then(fnv_game::Game::pipboy_sequence_seek);
-    let first = Posed { root: Transform { translation: Vec3::from_array(at), rotation: Quat::from_rotation_z(-held), ..root }, look_pitch: pitch, special: &idles.first, sequences: &sequences.first, sequence_dt: dt.max(sequences.first_menu_dt), pipboy_dt, pipboy, pipboy_seek, check: None, sway, sights, motion: None };
+    let full = pip.on_arm() && !pip.live;
+    let first = Posed { root: Transform { translation: Vec3::from_array(at), rotation: Quat::from_rotation_z(-held), ..root }, look_pitch: pitch, special: &idles.first, sequences: &sequences.first, sequence_dt: dt.max(sequences.first_menu_dt), pipboy_dt, pipboy, glance: !full, pipboy_seek, check: None, sway, sights, motion: None };
     // With movement inertia the arms' looping clips have their seams smoothed (the idle's
     // hand turned back in one frame at each loop; `nvf_assets::anim_blend` `Seams`).
     if let Some(f) = body.first.as_mut() {
@@ -6792,10 +6844,10 @@ fn drive_body(
         let mut shift = Vec2::ZERO;
         let mut turn = Quat::IDENTITY;
         let mut ahead = 0.0;
+        let mut depth_scale = 1.0;
         let k = match (pipboy, vfov) {
             (Some(t), Some(v)) => {
                 let normal = arms_magnification(v, first_fov);
-                let full = pip.on_arm() && !pip.live;
                 let (to, ease) = if full { (pip_size.as_deref().map_or(PIPBOY_FOV, |s| s.device_fov(PIPBOY_FOV)), pipboy_ease(t)) } else { (GLANCE_FOV, glance_ease(t)) };
                 // The live Pip-Boy sits small in the lower left corner (`GLANCE_SCALE`,
                 // `GLANCE_SHIFT`), the full one as before.
@@ -6804,12 +6856,10 @@ fn drive_body(
                 let (scale, at) = if full { (1.0, Vec2::ZERO) } else { glance_frame(glance_size, camera_vfov.unwrap_or(v)) };
                 shift = at * ease;
                 if !full {
-                    turn = Quat::IDENTITY.slerp(Quat::from_rotation_z(glance_face.yaw) * Quat::from_rotation_x(glance_face.pitch), ease);
+                    let moved;
+                    (turn, moved, depth_scale) = glance_turn(*glance_face, scale, shift, ease);
                     // What of the turn the pose lacks, for the screen's measure (`GlanceFace::lag`, #5935).
                     glance_face.bypass_change_detection().lag = 1.0 - ease;
-                    // Turned about the screen's middle: the shift moves with it, the middle stays.
-                    let (c, base) = (Vec3::from(glance_face.centre), Vec3::new(shift.x, 0.0, shift.y));
-                    let moved = turn * (base - c) + c;
                     shift = Vec2::new(moved.x, moved.z);
                     ahead = moved.y;
                 }
@@ -6832,7 +6882,7 @@ fn drive_body(
                 turn = rotation * turn;
             }
         }
-        place_lens(f, eye, forward, k, shift, ahead, turn, &mut transforms);
+        place_lens(f, eye, forward, Vec3::new(k, depth_scale, k), shift, ahead, turn, &mut transforms);
         lens_k = k;
     }
     let idle_view = first.and_then(|(_, v)| v).map(|mut v| {
@@ -7053,6 +7103,29 @@ fn should_suppress_first_person(
     scope_overlay: Option<&crate::scope_view::ScopeCompositeTargets>,
 ) -> bool {
     scope.is_some_and(|s| s.on && !s.lens_3d) && !scope_overlay.is_some_and(|c| c.empty_model)
+}
+
+/// Whether true iron sights (or a 3D scope eyepiece) may align the first-person weapon
+/// onto the eye: honors live `SetSightFOV` overrides via `Combat::sight_fov_with` and
+/// live renamed/attached `##SightingNode` entities via `Rig::has_sighting` [design].
+#[allow(clippy::too_many_arguments)]
+fn can_use_true_sights(
+    third_view: bool,
+    held_idle: bool,
+    first_idle_covers: bool,
+    pipboy_up: bool,
+    combat: Option<&nvf_play::combat::Combat>,
+    game: Option<&fnv_game::Game<'_>>,
+    lens_aim: bool,
+    true_iron_sights: bool,
+    first_rig: Option<&Rig>,
+) -> bool {
+    !third_view
+        && !held_idle
+        && !first_idle_covers
+        && !pipboy_up
+        && combat.is_some_and(|c| c.sight_fov_with(game).is_some())
+        && (lens_aim || (true_iron_sights && first_rig.is_some_and(Rig::has_sighting)))
 }
 
 #[cfg(test)]
@@ -7559,7 +7632,7 @@ mod tests {
             // The camera's rotation (`nvf_play::space::look_rotation`'s, in game space).
             let camera = Quat::from_rotation_z(-h) * Quat::from_rotation_x(p);
             let root = Transform { translation: eye + camera * Vec3::new(-6.0, 25.0, -12.0), rotation: camera, scale: Vec3::ONE };
-            let [at, lens, local] = lens_nodes(eye, forward, root, 0.8, shift, ahead, turn);
+            let [at, lens, local] = lens_nodes(eye, forward, root, Vec3::new(0.8, 1.0, 0.8), shift, ahead, turn);
             let world = at.to_matrix() * lens.to_matrix() * local.to_matrix() * Vec4::new(0.0, 0.0, 0.0, 1.0);
             (at.rotation, camera, camera.inverse() * (world.truncate() - eye), forward)
         };
@@ -7658,9 +7731,47 @@ mod tests {
         assert!(walking < 2.0, "slightly: {walking} units at most");
     }
 
-    /// The first-person glance on the screen (#6621): at size 1 and the default field of view its lens is as
-    /// before; at any field of view its screen takes the same share of the view (the lens divides the view's
-    /// angle out) and its shift lands at the same place; the size chosen scales the share it takes.
+    #[test]
+    fn the_glance_keeps_its_lower_left_anchor_and_clears_the_compass() {
+        use nvf_play::pipboy::glance::{tuned_vfov, GlanceFace};
+        let v = tuned_vfov();
+        let mag = arms_magnification(v, GLANCE_FOV);
+        let focal = 270.0 / (v / 2.0).tan();
+        let c = GLANCE_CENTRE;
+        // Measure offsets from the logged centre (216,345) since c is rounded.
+        let pixels = |delta: Vec3| Vec2::new(delta.x, -delta.z) * (focal / c.y);
+        let anchor = Vec2::new(c.x, c.z) + Vec2::new(-110.0, -75.0) * (c.y / focal);
+        let k0 = mag * GLANCE_SCALE;
+        let arm = (c - Vec3::new(GLANCE_SHIFT.x, 0.0, GLANCE_SHIFT.y)) / Vec3::new(k0, 1.0, k0);
+        let yaw = 32_f32.to_radians();
+        let pitch = 8_f32.to_radians();
+        let expected = Quat::from_rotation_z(yaw) * Quat::from_rotation_x(pitch);
+        for step in 70..=150 {
+            let size = step as f32 / 100.0;
+            let (scale, shift) = glance_frame(size, v);
+            assert_eq!(scale, GLANCE_SCALE * size);
+            assert!((shift - anchor).distance(size * (GLANCE_SHIFT - anchor)) < 1e-5, "size {size}");
+
+            let k = mag * scale;
+            let pivot = c + Vec3::new(c.x - anchor.x, 0.0, c.z - anchor.y) * (size - 1.0);
+            let face = GlanceFace { centre: pivot.to_array(), yaw, pitch, lag: 0.0 };
+            let (turn, offset, depth) = glance_turn(face, scale, shift, 1.0);
+            let middle = turn * (arm * Vec3::new(k, depth, k)) + offset;
+            assert!(turn.dot(expected) > 0.99999);
+            assert!((k / k0 - depth).abs() < 1e-5, "preserve the normal before turning");
+            assert!(middle.distance(pivot) < 1e-5, "size {size}");
+
+            // Default casing x=40..330, y=267..450.
+            let pixel = Vec2::new(216.0, 345.0) + pixels(middle - c);
+            let ratio = k / k0 * c.y / middle.y;
+            let min = pixel - Vec2::new(176.0, 78.0) * ratio;
+            let max = pixel + Vec2::new(114.0, 105.0) * ratio;
+            assert!(min.x >= 0.0 && min.y >= 0.0 && max.x <= 960.0 && max.y <= 466.0,
+                "size {size}: {min}..{max}");
+        }
+    }
+
+    /// Each size keeps its projected scale and position across camera fields of view.
     #[test]
     fn the_glance_is_one_size_and_place_on_screen_at_any_fov() {
         let tuned = nvf_play::free_cam::vertical_fov(75.0);
@@ -7671,15 +7782,13 @@ mod tests {
             let (scale, shift) = glance_frame(size, v);
             (arms_magnification(v, GLANCE_FOV) * scale / (v / 2.0).tan(), shift / (v / 2.0).tan())
         };
-        let (k0, at0) = shown(1.0, 75.0);
-        for fov in [50.0, 60.0, 90.0, 100.0, 120.0] {
-            let (k, at) = shown(1.0, fov);
-            assert!((k / k0 - 1.0).abs() < 1e-4, "{fov} degrees: drawn {k} against {k0}");
-            assert!((at - at0).length() / at0.length() < 1e-4, "{fov} degrees: placed {at} against {at0}");
-            for size in nvf_play::pipboy::glance::SIZES {
+        for step in 70..=150 {
+            let size = step as f32 / 100.0;
+            let (k0, at0) = shown(size, 75.0);
+            for fov in [50.0, 60.0, 90.0, 100.0, 120.0] {
                 let (k, at) = shown(size, fov);
-                assert!((k / k0 - size).abs() < 1e-4, "{fov} degrees, size {size}: {k} against {k0}");
-                assert!((at - at0).length() / at0.length() < 1e-4, "the size leaves the shift");
+                assert!((k / k0 - 1.0).abs() < 1e-4, "{fov} degrees, size {size}: {k} against {k0}");
+                assert!((at - at0).length() / at0.length() < 1e-4, "{fov} degrees, size {size}: {at} against {at0}");
             }
         }
     }
@@ -8973,6 +9082,180 @@ mod tests {
             .unwrap();
         assert_eq!(gated_ent, None, "steady frame (rescan_missing=false) must not walk subtree");
         assert_eq!(rescanned_ent, Some(alt_sight), "dirty frame (rescan_missing=true) discovers new sighting node");
+    }
+
+    #[test]
+    fn sights_clips_tracks_live_sighting_entity_after_rename_swap_and_attachment() {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut world = World::new();
+        let parent_bone = world.spawn((Name::new("WeaponParent"), Transform::IDENTITY)).id();
+        let weapon_root = world.spawn((Name::new("Weapon"), Transform::IDENTITY, ChildOf(parent_bone))).id();
+        let old_sight = world.spawn((Name::new("##SightingNode"), Transform::IDENTITY, ChildOf(weapon_root))).id();
+        let alt_sight = world.spawn((Name::new("NewIS"), Transform::IDENTITY, ChildOf(weapon_root))).id();
+        let third_root = world.spawn(Transform::IDENTITY).id();
+
+        let mk_rig = |root: Entity, nodes: Vec<Entity>, parents: Vec<Option<usize>>| (root, crate::limbs::ActorRig {
+            reference: FormId::PLAYER_REF.0, base: FormId::PLAYER_BASE.0, body: FormId::PLAYER_BASE.0,
+            skeleton: String::new(), skel: Arc::new(PreparedSkeleton { parents, ..Default::default() }), nodes, base_scale: 1.0,
+        });
+        let mut pb = PlayerBody::synthetic_script_models(
+            mk_rig(third_root, vec![third_root], vec![None]),
+            Some(mk_rig(parent_bone, vec![parent_bone, weapon_root], vec![None, Some(0)])),
+        );
+        {
+            let rig = pb.body.as_mut().unwrap().first.as_mut().unwrap();
+            rig.weapon_parent = Some(0);
+            rig.weapon_node = Some(1);
+            rig.animator.locals = vec![Transform::IDENTITY, Transform::IDENTITY];
+            // 1. Vanilla scoped weapon with static ##SightingNode: down-the-sights clips on.
+            rig.sighting = Some(vec![(None, Transform::IDENTITY)]);
+            rig.sighting_entity = Some(old_sight);
+            assert!(rig.sights_clips(true));
+            assert!(!rig.sights_clips(false));
+        }
+        world.insert_resource(pb);
+
+        // 2. Rename-swap (`##SightingNode -> OldIS`, `NewIS -> ##SightingNode`) clears stale
+        //    static `rig.sighting` while resolving live `rig.sighting_entity = Some(alt_sight)`.
+        //    `sights_clips(true)` must stay true so 1st person stays in AimIS/AttackIS clips.
+        world.entity_mut(old_sight).insert(Name::new("OldIS"));
+        world.entity_mut(alt_sight).insert(Name::new("##SightingNode"));
+        let (static_after_swap, entity_after_swap, clips_after_swap) = world
+            .run_system_once(|mut pb: ResMut<PlayerBody>, nodes: Query<(Option<&Name>, Option<&Children>)>| {
+                let rig = pb.body.as_mut().unwrap().first.as_mut().unwrap();
+                rig.refresh_sighting_entity_gated(&nodes, true);
+                (rig.sighting.is_some(), rig.sighting_entity, rig.sights_clips(true))
+            })
+            .unwrap();
+        assert!(!static_after_swap);
+        assert_eq!(entity_after_swap, Some(alt_sight));
+        assert!(clips_after_swap, "live renamed sighting_entity must keep sights_clips enabled");
+
+        // 3. Weapon without any sighting node (e.g. unmodded Laser Rifle): sights_clips stays false.
+        world.entity_mut(alt_sight).insert(Name::new("NewIS"));
+        let (entity_none, clips_none) = world
+            .run_system_once(|mut pb: ResMut<PlayerBody>, nodes: Query<(Option<&Name>, Option<&Children>)>| {
+                let rig = pb.body.as_mut().unwrap().first.as_mut().unwrap();
+                rig.refresh_sighting_entity_gated(&nodes, true);
+                (rig.sighting_entity, rig.sights_clips(true))
+            })
+            .unwrap();
+        assert_eq!(entity_none, None);
+        assert!(!clips_none, "weapon without static or live sighting node must keep hip clips");
+
+        // 4. Weapon lacking static sighting node gains a live ##SightingNode (e.g. attached lens):
+        //    sights_clips becomes true once discovered on the dirty rescan.
+        world.entity_mut(alt_sight).insert(Name::new("##SightingNode"));
+        let (entity_gained, clips_gained) = world
+            .run_system_once(|mut pb: ResMut<PlayerBody>, nodes: Query<(Option<&Name>, Option<&Children>)>| {
+                let rig = pb.body.as_mut().unwrap().first.as_mut().unwrap();
+                rig.refresh_sighting_entity_gated(&nodes, true);
+                (rig.sighting_entity, rig.sights_clips(true))
+            })
+            .unwrap();
+        assert_eq!(entity_gained, Some(alt_sight));
+        assert!(clips_gained, "live attached sighting_entity on weapon without static sighting node must enable sights_clips");
+    }
+
+    #[test]
+    fn sights_can_honors_runtime_sight_fov_override_and_live_sighting_entity() {
+        let weapon = FormId(0x0000_0801);
+        let mut world = World::new();
+        let parent_bone = world.spawn((Name::new("WeaponParent"), Transform::IDENTITY)).id();
+        let weapon_root = world.spawn((Name::new("Weapon"), Transform::IDENTITY, ChildOf(parent_bone))).id();
+        let live_sight = world.spawn((Name::new("##SightingNode"), Transform::IDENTITY, ChildOf(weapon_root))).id();
+        let third_root = world.spawn(Transform::IDENTITY).id();
+
+        let mk_rig = |root: Entity, nodes: Vec<Entity>, parents: Vec<Option<usize>>| (root, crate::limbs::ActorRig {
+            reference: FormId::PLAYER_REF.0, base: FormId::PLAYER_BASE.0, body: FormId::PLAYER_BASE.0,
+            skeleton: String::new(), skel: Arc::new(PreparedSkeleton { parents, ..Default::default() }), nodes, base_scale: 1.0,
+        });
+        let mut pb = PlayerBody::synthetic_script_models(
+            mk_rig(third_root, vec![third_root], vec![None]),
+            Some(mk_rig(parent_bone, vec![parent_bone, weapon_root], vec![None, Some(0)])),
+        );
+        let rig = pb.body.as_mut().unwrap().first.as_mut().unwrap();
+        rig.sighting = None;
+        rig.sighting_entity = Some(live_sight);
+
+        // Minimal synthetic plugin defining WEAP `TestOpticGun` (0x00000801).
+        let sub = |tag: &[u8; 4], body: &[u8]| {
+            let mut v = Vec::with_capacity(6 + body.len());
+            v.extend_from_slice(tag);
+            v.extend_from_slice(&(body.len() as u16).to_le_bytes());
+            v.extend_from_slice(body);
+            v
+        };
+        let rec = |tag: &[u8; 4], id: u32, body: &[u8]| {
+            let mut v = Vec::with_capacity(24 + body.len());
+            v.extend_from_slice(tag);
+            v.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            v.extend_from_slice(&0u32.to_le_bytes());
+            v.extend_from_slice(&id.to_le_bytes());
+            v.extend_from_slice(&0u64.to_le_bytes());
+            v.extend_from_slice(body);
+            v
+        };
+        let grup = |label: &[u8; 4], body: &[u8]| {
+            let mut v = Vec::with_capacity(24 + body.len());
+            v.extend_from_slice(b"GRUP");
+            v.extend_from_slice(&((24 + body.len()) as u32).to_le_bytes());
+            v.extend_from_slice(label);
+            v.extend_from_slice(&0u32.to_le_bytes());
+            v.extend_from_slice(&0u64.to_le_bytes());
+            v.extend_from_slice(body);
+            v
+        };
+        let mut raw = Vec::new();
+        raw.extend(rec(b"TES4", 0, &sub(b"HEDR", &[0u8; 12])));
+        raw.extend(grup(b"WEAP", &rec(b"WEAP", weapon.0, &sub(b"EDID", b"TestOpticGun\0"))));
+        let plugin = fnv_esm::Plugin::parse(&raw, "TestOpticGun.esp".into()).unwrap();
+
+        let mut script = nvf_play::script::ScriptState::over_plugins(&[plugin]);
+        let game = &mut script.rt.as_mut().unwrap().game;
+
+        // 1. Weapon with base ESM sight_fov == 0.0 (disabled) gains a runtime SetSightFOV override.
+        let combat_zero = nvf_play::combat::Combat::for_test_sighted_gun(weapon, 0.0);
+        game.run_query(
+            "Begin Function {}\nSetSightFOV 45 TestOpticGun\nEnd\n",
+            fnv_game::game::RunCtx::default(),
+        )
+        .unwrap();
+        assert_eq!(game.weapon_sight_fov_override(weapon), Some(45.0));
+
+        assert!(
+            !can_use_true_sights(false, false, false, false, Some(&combat_zero), None, false, true, Some(rig)),
+            "without Game override lookup, base sight_fov == 0.0 stays disabled"
+        );
+        assert!(
+            can_use_true_sights(false, false, false, false, Some(&combat_zero), Some(game), false, true, Some(rig)),
+            "runtime SetSightFOV override > 0.0 must enable true iron sights with live sighting_entity"
+        );
+
+        // 2. Weapon with base ESM sight_fov == 60.0 overridden down to 0.0 disables true iron sights.
+        let combat_base = nvf_play::combat::Combat::for_test_sighted_gun(weapon, 60.0);
+        game.run_query(
+            "Begin Function {}\nSetSightFOV 0 TestOpticGun\nEnd\n",
+            fnv_game::game::RunCtx::default(),
+        )
+        .unwrap();
+        assert_eq!(game.weapon_sight_fov_override(weapon), Some(0.0));
+        assert!(
+            !can_use_true_sights(false, false, false, false, Some(&combat_base), Some(game), false, true, Some(rig)),
+            "runtime SetSightFOV override == 0.0 must disable true iron sights"
+        );
+
+        // 3. Unmodded weapon with no static sighting path and no live sighting_entity stays disabled.
+        game.run_query(
+            "Begin Function {}\nSetSightFOV 60 TestOpticGun\nEnd\n",
+            fnv_game::game::RunCtx::default(),
+        )
+        .unwrap();
+        rig.sighting_entity = None;
+        assert!(
+            !can_use_true_sights(false, false, false, false, Some(&combat_base), Some(game), false, true, Some(rig)),
+            "weapon without static or live sighting node must keep true iron sights off"
+        );
     }
 
     #[test]
