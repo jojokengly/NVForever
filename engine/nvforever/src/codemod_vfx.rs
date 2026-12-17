@@ -157,16 +157,6 @@ impl CodemodVfxState {
             .map(|(_, entry)| entry.entity)
     }
 
-    #[cfg(test)]
-    pub(crate) fn insert_test_mesh_root(
-        &mut self,
-        owner: OwnerScope,
-        token: HandleToken,
-        entity: Entity,
-    ) {
-        self.meshes.insert((owner, token), MeshEntry { entity, requested_visibility: Visibility::Inherited });
-    }
-
     pub(crate) fn mesh_visibility(&self, owner: &OwnerScope, token: HandleToken) -> Option<Visibility> {
         self.meshes.get(&(owner.clone(), token)).map(|e| e.requested_visibility)
     }
