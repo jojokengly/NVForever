@@ -889,6 +889,10 @@ impl Phase2cBridge {
         let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         match &st.runtime_forms.get(&id)?.spec {
             RuntimeFormSpec::WorldObject(object) => object.model.clone(),
+            RuntimeFormSpec::Weapon(item) => item.model.clone(),
+            RuntimeFormSpec::Armor(item) => item.model.clone(),
+            RuntimeFormSpec::Consumable(item) => item.model.clone(),
+            RuntimeFormSpec::Misc(item) => item.model.clone(),
             _ => None,
         }
     }

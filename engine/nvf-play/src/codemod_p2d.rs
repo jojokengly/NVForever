@@ -457,6 +457,10 @@ impl Phase2dBridge {
         self.lock().defs.keys().cloned().collect()
     }
 
+    pub fn editor_vehicle_model(&self, owner: &str, key: &str) -> Option<String> {
+        self.lock().defs.get(&(owner.to_owned(), key.to_owned())).map(|v| v.asset.clone())
+    }
+
     pub fn editor_vehicle(&self, token: HandleToken) -> Option<EditorVehicle> {
         let st = self.lock();
         let v = st.vehicles.get(&token)?;

@@ -18,7 +18,7 @@ pub(super) struct Browser {
     hits: Vec<usize>,
     warning: String,
 }
-fn package_model(path: &str) -> bool {
+pub(super) fn package_model(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     path.starts_with("assets/")
         && [".glb", ".gltf", ".nif"]
@@ -27,7 +27,7 @@ fn package_model(path: &str) -> bool {
         && validate_optional_model_path(Some(path)).is_ok()
 }
 
-fn game_model(path: &str) -> bool {
+pub(super) fn game_model(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     (lower.starts_with("meshes/") || lower.starts_with("meshes\\"))
         && lower.ends_with(".nif")
@@ -162,7 +162,12 @@ impl Browser {
             }
         }
     }
-    pub(super) fn ui(&mut self, ui: &mut egui::Ui, owner: &str) -> Option<(String, bool)> {
+    pub(super) fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        owner: &str,
+        preview: &mut preview::Browser,
+    ) -> Option<(String, bool)> {
         ui.horizontal_wrapped(|ui| {
             let before = self.game;
             ui.selectable_value(&mut self.game, false, "Package assets");
@@ -179,13 +184,20 @@ impl Browser {
         if !self.warning.is_empty() {
             ui.label(&self.warning);
         }
+        if preview.filters(ui) {
+            self.filter = None;
+        }
         let needle = self.query.trim().to_lowercase();
         if self.filter.as_ref() != Some(&needle) {
             self.hits = self
                 .paths
                 .iter()
                 .enumerate()
-                .filter_map(|(i, p)| p.to_lowercase().contains(&needle).then_some(i))
+                .filter_map(|(i, p)| {
+                    (p.to_lowercase().contains(&needle)
+                        && preview.accepts_asset(&Asset::File(0, owner.to_string(), p.clone())))
+                    .then_some(i)
+                })
                 .collect();
             self.filter = Some(needle);
         }
@@ -199,12 +211,13 @@ impl Browser {
             .max_height(210.)
             .show_rows(
                 ui,
-                ui.spacing().interact_size.y,
+                ui.spacing().interact_size.y.max(34.),
                 self.hits.len(),
                 |ui, range| {
                     for &i in &self.hits[range] {
                         let path = &self.paths[i];
                         ui.horizontal(|ui| {
+                            preview.row(ui, &Asset::File(0, owner.to_string(), path.clone()));
                             if ui
                                 .add_enabled(!owner.is_empty(), egui::Button::new("Place"))
                                 .clicked()
@@ -238,12 +251,24 @@ impl Browser {
         {
             return Err("Refresh files before placing.".into());
         }
-        if self.game {
-            if !game_model(&path) || !scene.data.as_deref().is_some_and(|d| d.vfs.exists(&path)) {
+        Self::replay(scene, owner, &path, at)
+    }
+
+    pub(super) fn replay(
+        scene: &mut Scene,
+        owner: &str,
+        path: &str,
+        at: Pose,
+    ) -> Result<u32, String> {
+        if !at.valid() {
+            return Err("Invalid placement".into());
+        }
+        if game_model(path) {
+            if !scene.data.as_deref().is_some_and(|d| d.vfs.exists(path)) {
                 return Err("Model is no longer mounted.".into());
             }
         } else {
-            if !package_model(&path) {
+            if !package_model(path) {
                 return Err("Invalid package path".into());
             }
             let root =
@@ -253,24 +278,24 @@ impl Browser {
                     .ok_or("Package unloaded")?
                     .1;
             AnchoredDir::open(&root)
-                .and_then(|dir| dir.open_relative_file(Path::new(&path)))
+                .and_then(|dir| dir.open_relative_file(Path::new(path)))
                 .map_err(|_| "Model unavailable. Rescan files.")?;
         }
         let bridge = scene
             .content
             .as_deref()
             .ok_or("Content bridge unavailable")?;
-        let target = key(&path);
+        let target = key(path);
         let active = bridge
             .editor_forms()
             .into_iter()
             .find(|(_, id, k, _)| id == owner && k == &target);
         if let Some((base, ..)) = &active {
-            if bridge.editor_model(*base).as_deref() != Some(path.as_str()) {
+            if bridge.editor_model(*base).as_deref() != Some(path) {
                 return Err("The model key is already in use.".into());
             }
         }
-        let code = command(&path, at, Some(active.is_some()));
+        let code = command(path, at, Some(active.is_some()));
         eval(scene, owner, &code)?
             .parse()
             .map_err(|_| "No placement ID was returned.".into())

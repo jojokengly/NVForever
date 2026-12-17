@@ -18,7 +18,7 @@ enum Page {
 #[derive(Default)]
 pub(super) struct Author {
     page: Page,
-    owner: String,
+    pub(super) owner: String,
     key: String,
     name: String,
     size: f32,
@@ -46,7 +46,7 @@ enum Action {
     Exit,
     Model(String),
 }
-const HELP:&str="Start an active Luau mod such as live-layout. Cells need world.build and models need content.define.";
+const HELP: &str = "Start an active Luau mod such as live-layout. Cells need world.build and models need content.define.";
 
 // Escape data for double-quoted Luau literals. Decimal escapes are padded so
 // a following digit cannot change their value.
@@ -66,14 +66,23 @@ pub(super) fn literal(input: &str) -> String {
     out.push('"');
     out
 }
-fn define(key: &str, name: &str, half: f32, shell: Option<&str>) -> Result<String, String> {
+pub(super) fn define(
+    key: &str,
+    name: &str,
+    half: f32,
+    shell: Option<&str>,
+) -> Result<String, String> {
     phase3b::validate_world_key("Cell key", key)?;
     phase3b::validate_world_text("Cell name", name)?;
     if !(128.0..=8192.0).contains(&half) {
         return Err("Choose a width between 256 and 16384 units".into());
     }
     let shell = shell.map_or_else(|| "nil".to_owned(), literal);
-    Ok(format!("assert(world_builder.define_interior_cell({{\n  cell_key={}, name={}, shell_asset={shell},\n  bounds_min={{x=-{half},y=-{half},z=-128}}, bounds_max={{x={half},y={half},z={half}}},\n  ambient_color={{r=0.68,g=0.72,b=0.8,a=1}}, ambient_intensity=1,\n  fog_color={{r=0.32,g=0.38,b=0.45,a=1}}, fog_near=1024, fog_far=16384,\n  default_spawn={{pos={{x=0,y=0,z=0}},yaw=0}}\n}}))",literal(key),literal(name)))
+    Ok(format!(
+        "assert(world_builder.define_interior_cell({{\n  cell_key={}, name={}, shell_asset={shell},\n  bounds_min={{x=-{half},y=-{half},z=-128}}, bounds_max={{x={half},y={half},z={half}}},\n  ambient_color={{r=0.68,g=0.72,b=0.8,a=1}}, ambient_intensity=1,\n  fog_color={{r=0.32,g=0.38,b=0.45,a=1}}, fog_near=1024, fog_far=16384,\n  default_spawn={{pos={{x=0,y=0,z=0}},yaw=0}}\n}}))",
+        literal(key),
+        literal(name)
+    ))
 }
 
 impl Author {
@@ -101,15 +110,7 @@ impl Author {
         self.pending = Some((alias, remaining - 1));
         Ok(None)
     }
-    pub(super) fn ui(&mut self, ui: &mut egui::Ui, snap: &super::super::DevToolsSnapshot) -> bool {
-        ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut self.page, Page::Library, "Library");
-            ui.selectable_value(&mut self.page, Page::Cells, "Cells");
-            ui.selectable_value(&mut self.page, Page::Files, "Model files");
-        });
-        if self.page == Page::Library {
-            return false;
-        }
+    pub(super) fn owner_ui(&mut self, ui: &mut egui::Ui, snap: &super::super::DevToolsSnapshot) {
         let owners: Vec<_> = snap
             .mods
             .iter()
@@ -139,12 +140,36 @@ impl Author {
             self.shell = None;
             self.action = None;
         }
+    }
+    pub(super) fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        snap: &super::super::DevToolsSnapshot,
+        preview: &mut preview::Browser,
+    ) -> bool {
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut self.page, Page::Library, "Library");
+            ui.selectable_value(&mut self.page, Page::Cells, "Cells");
+            ui.selectable_value(&mut self.page, Page::Files, "Model files");
+        });
+        let owners: Vec<_> = snap
+            .mods
+            .iter()
+            .filter(|m| {
+                m.runtime.is_script()
+                    && m.status == super::super::ModRuntimeStatus::Active
+                    && m.api >= ApiVersion::V02
+            })
+            .collect();
+        if self.page == Page::Library {
+            return false;
+        }
         let owner = owners.iter().find(|m| m.mod_id == self.owner);
         if owner.is_none() {
             ui.label(HELP);
         }
         if self.page == Page::Files {
-            if let Some((path, shell)) = self.files.ui(ui, &self.owner) {
+            if let Some((path, shell)) = self.files.ui(ui, &self.owner, preview) {
                 if shell {
                     self.shell = Some(path);
                     self.page = Page::Cells;
@@ -229,7 +254,12 @@ impl Author {
         true
     }
 
-    pub(super) fn tick(&mut self, scene: &mut Scene, at: Pose) -> Result<Option<String>, String> {
+    pub(super) fn tick(
+        &mut self,
+        scene: &mut Scene,
+        mut at: Pose,
+        preview: &preview::Browser,
+    ) -> Result<Option<String>, String> {
         if self.page == Page::Library {
             return Ok(None);
         }
@@ -241,6 +271,7 @@ impl Author {
             return Ok(None);
         };
         if let Action::Model(path) = action {
+            at.rot[2] = preview.yaw(&Asset::File(0, self.owner.clone(), path.clone()));
             let alias = self.files.place(scene, &self.owner, path, at)?;
             self.pending = Some((alias, 60));
             return Ok(Some("Placing model…".into()));

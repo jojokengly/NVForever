@@ -424,6 +424,7 @@ pub struct CodemodDevToolsPlugin {
 
 impl Plugin for CodemodDevToolsPlugin {
     fn build(&self, app: &mut App) {
+        editor::install_preview(app);
         let mut gizmos = self.config.initial_gizmos;
         gizmos.mod_drawings |= self.config.dev_mode;
         let initial_state = CodemodDevToolsState {
@@ -872,8 +873,7 @@ fn draw_devtools_window_system(
     panel: Res<crate::tool_panel::ToolPanel>,
     config: Res<CodemodDevToolsConfig>,
     mut state: ResMut<CodemodDevToolsState>,
-    phase3b: Option<Res<Phase3bBridge>>,
-    phase3g: Option<Res<Phase3gBridge>>,
+    (phase3b, phase3g): (Option<Res<Phase3bBridge>>, Option<Res<Phase3gBridge>>),
     launch: Option<Res<Launch>>,
 ) -> Result {
     let watching = launch.as_deref().is_none_or(Launch::file_reload);
@@ -953,7 +953,9 @@ fn draw_devtools_window_system(
                 DevToolsTab::Repl => draw_repl_tab(ui, &config, &mut state),
                 DevToolsTab::Gizmos => draw_gizmos_tab(ui, &mut state),
                 DevToolsTab::Edit => {
-                    editor.ui(ui, &state.cached_snapshot);
+                    egui::ScrollArea::vertical().id_salt("layout-inspector").max_height(ui.ctx().content_rect().height()*0.67).show(ui, |ui|{
+                        editor.ui(ui,&state.cached_snapshot);
+                    });
                     ui.collapsing("Door portals", |ui| {
                         draw_edit_mode_tab(ui, &mut state, phase3b.as_deref(), phase3g.as_deref());
                     });

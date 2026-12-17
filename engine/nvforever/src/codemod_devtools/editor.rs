@@ -3,6 +3,10 @@
 mod author;
 mod files;
 mod precision;
+mod preview;
+pub(super) fn install_preview(app: &mut App) {
+    preview::install(app)
+}
 
 use super::{CodemodDevToolsState, DevToolsTab};
 use bevy::{
@@ -77,7 +81,7 @@ impl Pose {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 enum Asset {
     Game(u32),
     Mod(u32, String, String),
@@ -152,6 +156,7 @@ impl Grab {
 #[derive(Default, Resource)]
 pub(super) struct Editor {
     active: bool,
+    preview: preview::Browser,
     precision: precision::Precision,
     author: author::Author,
     session: Option<(u64, Location)>,
@@ -293,6 +298,7 @@ impl Editor {
         ui.label("WASD fly · Q/E down/up · Shift fast · Right drag look · Left drag move · Wheel adjusts reach");
         ui.label("Pad · Sticks fly/look · LB/RB down/up · Hold A to grab at center · D-pad adjusts reach");
         ui.colored_label(egui::Color32::LIGHT_YELLOW,"Live edits can enter saves. Use a test save. Copied Luau spawns copies using this load order.");
+        self.author.owner_ui(ui, snapshot);
         if let Some(s) = &self.selected {
             ui.collapsing("Precision and snapping", |ui| self.precision.ui(ui));
             ui.separator();
@@ -347,7 +353,7 @@ impl Editor {
             ui.label("Click an object in the world, or place one from the library.");
         }
         ui.separator();
-        if self.author.ui(ui, snapshot) {
+        if self.author.ui(ui, snapshot, &mut self.preview) {
             ui.label(&self.status);
             return;
         }
@@ -363,6 +369,9 @@ impl Editor {
             ui.label("Placement runs in the owning Luau mod. Select the result in the scene.");
         }
         ui.label(&self.status);
+        if self.preview.filters(ui) {
+            self.filter = None;
+        }
         let needle = self.search.trim().to_lowercase();
         let rows = if self.show_mods {
             &self.mods
@@ -374,7 +383,9 @@ impl Editor {
             self.hits = rows
                 .iter()
                 .enumerate()
-                .filter_map(|(i, r)| r.search.contains(&filter.1).then_some(i))
+                .filter_map(|(i, r)| {
+                    (r.search.contains(&filter.1) && self.preview.accepts(r)).then_some(i)
+                })
                 .collect();
             self.filter = Some(filter);
         }
@@ -387,7 +398,7 @@ impl Editor {
             .max_height(175.)
             .show_rows(
                 ui,
-                ui.spacing().interact_size.y,
+                ui.spacing().interact_size.y.max(34.),
                 self.hits.len(),
                 |ui, visible| {
                     for &i in &self.hits[visible] {
@@ -403,19 +414,22 @@ impl Editor {
                                 })
                             }
                         };
-                        if ui
-                            .add_enabled(
-                                enabled,
-                                egui::Button::new(format!("+  {}", row.name)).truncate(),
-                            )
-                            .on_disabled_hover_text(
-                                "Placement requires an active Luau owner in developer mode",
-                            )
-                            .on_hover_text(&row.name)
-                            .clicked()
-                        {
-                            self.spawn = Some(row.asset.clone());
-                        }
+                        ui.horizontal(|ui| {
+                            self.preview.row(ui, &row.asset);
+                            if ui
+                                .add_enabled(
+                                    enabled,
+                                    egui::Button::new(format!("+  {}", row.name)).truncate(),
+                                )
+                                .on_disabled_hover_text(
+                                    "Placement requires an active Luau owner in developer mode",
+                                )
+                                .on_hover_text(&row.name)
+                                .clicked()
+                            {
+                                self.spawn = Some(row.asset.clone());
+                            }
+                        });
                     }
                 },
             );
@@ -906,13 +920,14 @@ pub(super) fn update(
     match ed.author.resolve(&scene) {
         Ok(Some(s)) => {
             ed.status.clear();
+            ed.preview.picked(&s.asset);
             ed.remember(&s);
             ed.selected = Some(s);
         }
         Err(error) => ed.status = error,
         Ok(None) => {}
     }
-    match ed.author.tick(&mut scene, at) {
+    match ed.author.tick(&mut scene, at, &ed.preview) {
         Ok(Some(msg)) => {
             ed.status = msg;
             ed.refresh = true;
@@ -942,14 +957,17 @@ pub(super) fn update(
         }
     }
     if let Some(asset) = ed.spawn.take() {
-        let p = Pose::at(to_game(flight.translation + flight.forward() * 240.));
+        let mut p = Pose::at(to_game(flight.translation + flight.forward() * 240.));
+        p.rot[2] = ed.preview.yaw(&asset);
         ed.status.clear();
-        match scene.place(asset, p) {
+        match scene.place(asset.clone(), p) {
             Ok(Some(s)) => {
+                ed.preview.picked(&s.asset);
                 ed.remember(&s);
                 ed.selected = Some(s);
             }
             Ok(None) => {
+                ed.preview.picked(&asset);
                 ed.selected = None;
                 ed.status = "Requested from mod. Click the new object to edit.".into();
             }
