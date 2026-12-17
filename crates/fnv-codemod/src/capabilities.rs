@@ -139,7 +139,7 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     v02(
         "physics.write",
         "Change movement and physics",
-        &["physics-movement", "player-facing", "render-ext"],
+        &["physics-movement", "box-queries", "player-facing", "render-ext"],
     ),
     v02(
         "input.bind",
@@ -169,7 +169,7 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     v03(
         "world.build",
         "Build interior cells, door portals, navmesh regions, and terrain sculpts",
-        &["world-builder", "world-builder-ext", "world-builder-v04"],
+        &["world-builder", "world-builder-ext", "greybox", "world-builder-v04"],
     ),
     v03(
         "render.rtt",
@@ -225,7 +225,7 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     v04(
         "anim.pose",
         "Animate characters in place of the game",
-        &["pose-control", "motion-kernels", "anim-events"],
+        &["pose-control", "motion-kernels", "anim-events", "first-person"],
     ),
     v04(
         "anim.movement",
@@ -427,6 +427,9 @@ const V04_GATED: &[&str] = &[
     "anim-ik-v04",
     "dialogue-v04",
     "events-v04",
+    "box-queries",
+    "greybox",
+    "first-person",
 ];
 
 /// How preflight treats one `nvforever:api/<interface>@<version>` import.
@@ -578,6 +581,9 @@ pub(crate) fn import_any_permissions(
             Some("export-function" | "unexport-function" | "publish-topic") => &["interop.export"],
             _ => &["interop.call"],
         },
+        "greybox" => &["world.build"],
+        "first-person" => &["anim.pose"],
+        "box-queries" => &["physics.write"],
         "player-facing" => &["physics.write"],
         "visual-share" => &["visual.bones"],
         "anim-ik" | "anim-ik-ext" => &["anim.rig"],

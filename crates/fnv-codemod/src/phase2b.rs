@@ -688,6 +688,22 @@ pub trait Phase2bHost: Send + Sync {
         Ok(None)
     }
 
+    /// Code Mods 0.4 `box-queries.sweep-box`: an axis-aligned box (`center`,
+    /// `half_extents`) swept along `delta`, the player left out.
+    fn sweep_box(
+        &self,
+        _center: [f32; 3],
+        _half_extents: [f32; 3],
+        _delta: [f32; 3],
+    ) -> Result<Option<SweepHit>, String> {
+        Ok(None)
+    }
+
+    /// Code Mods 0.4 `box-queries.overlap-box`.
+    fn overlap_box(&self, _center: [f32; 3], _half_extents: [f32; 3]) -> Result<bool, String> {
+        Ok(false)
+    }
+
     fn ground_info(&self, _target: u32) -> Result<GroundInfo, String> {
         Ok(GroundInfo::default())
     }
@@ -1470,5 +1486,43 @@ mod tests {
             vec![*b"NPC_", *b"WEAP"]
         );
         assert!(validate_form_types(&["TOOLONG".into()]).is_err());
+    }
+}
+
+/// Largest half side of a `box-queries` box, game units (as a capsule sweep's radius).
+pub const MAX_BOX_HALF_EXTENT: f32 = 500.0;
+/// Longest `box-queries` sweep, game units (as a capsule sweep's).
+pub const MAX_BOX_SWEEP_LENGTH: f32 = 100_000.0;
+
+/// Check a `box-queries` box and, for a sweep, its motion.
+pub fn validate_box_query(center: [f32; 3], half_extents: [f32; 3], delta: Option<[f32; 3]>) -> Result<(), String> {
+    if !center.iter().all(|v| v.is_finite()) {
+        return Err("center must be finite".into());
+    }
+    if !half_extents.iter().all(|&h| h.is_finite() && h > 0.0 && h <= MAX_BOX_HALF_EXTENT) {
+        return Err(format!("half-extents must be above 0 and at most {MAX_BOX_HALF_EXTENT}"));
+    }
+    if let Some(d) = delta {
+        let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        if !len.is_finite() || len > MAX_BOX_SWEEP_LENGTH {
+            return Err(format!("delta must be finite and at most {MAX_BOX_SWEEP_LENGTH} long"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod box_query_tests {
+    use super::*;
+
+    #[test]
+    fn box_queries_take_finite_boxes_within_bounds() {
+        assert!(validate_box_query([0.0; 3], [20.0, 20.0, 60.0], Some([100.0, 0.0, 0.0])).is_ok());
+        assert!(validate_box_query([0.0; 3], [20.0, 20.0, 60.0], None).is_ok());
+        assert!(validate_box_query([f32::NAN, 0.0, 0.0], [20.0; 3], None).is_err());
+        assert!(validate_box_query([0.0; 3], [0.0, 20.0, 60.0], None).is_err(), "flat");
+        assert!(validate_box_query([0.0; 3], [MAX_BOX_HALF_EXTENT + 1.0, 1.0, 1.0], None).is_err());
+        assert!(validate_box_query([0.0; 3], [1.0; 3], Some([MAX_BOX_SWEEP_LENGTH + 1.0, 0.0, 0.0])).is_err());
+        assert!(validate_box_query([0.0; 3], [1.0; 3], Some([f32::INFINITY, 0.0, 0.0])).is_err());
     }
 }

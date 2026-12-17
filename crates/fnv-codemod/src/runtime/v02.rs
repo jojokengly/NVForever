@@ -148,7 +148,7 @@ impl From<owned_handles::HandleKind> for modifier_types::HandleKind {
             | H::StaticBatch
             | H::ReflectionProbe
             | H::RigHitProxy
-            | H::DialogueScene => {
+            | H::GreyboxSolid | H::DialogueScene => {
                 unreachable!("API 0.3/0.4 handle is not part of API 0.2 modifier-types")
             }
         }

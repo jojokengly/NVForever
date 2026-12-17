@@ -2355,20 +2355,23 @@ impl Queries<'_> {
 
     /// Sweep a convex `shape` placed at `from` along `motion`; the first contact.
     pub fn sweep(&self, shape: &Shape, from: &Iso, motion: [f32; 3], filter: &Filter) -> Result<Option<SweepHit>, ConvertError> {
-        Ok(self.sweep_with_collider(shape, from, motion, filter)?.map(|(_, hit)| hit))
+        Ok(self.sweep_with_collider(shape, from, motion, filter, true)?.map(|(_, hit)| hit))
     }
 
+    /// `stop_at_penetration`: whether a solid the shape starts in counts (at 0) even
+    /// when the motion takes the shape out of it.
     fn sweep_with_collider(
         &self,
         shape: &Shape,
         from: &Iso,
         motion: [f32; 3],
         filter: &Filter,
+        stop_at_penetration: bool,
     ) -> Result<Option<(ColliderHandle, SweepHit)>, ConvertError> {
         let k = self.world.k;
         let (pose, shape) = probe(shape, from, k)?;
         let w = &self.world.w;
-        let opts = ShapeCastOptions { max_time_of_impact: 1.0, stop_at_penetration: true, ..Default::default() };
+        let opts = ShapeCastOptions { max_time_of_impact: 1.0, stop_at_penetration, ..Default::default() };
         let vel = vec3(motion) * k;
         let hit = self.with_filter(filter, |f| {
             let qp = w.query_pipeline_with_filter(f);
@@ -2449,7 +2452,7 @@ impl Queries<'_> {
             translation: [from[0], from[1], from[2] + height * 0.5],
             rotation: Iso::IDENTITY.rotation,
         };
-        let (handle, hit) = self.sweep_with_collider(&shape, &center_from, motion, filter).ok()??;
+        let (handle, hit) = self.sweep_with_collider(&shape, &center_from, motion, filter, true).ok()??;
         let material = self.world.collider_surface_material(handle, hit.point).or_else(|| {
             // Narrow surface follow-up along inward hit normal when hit point sits on a multi-material trimesh.
             let n = hit.normal;
@@ -2474,6 +2477,49 @@ impl Queries<'_> {
             normal: hit.normal,
             material,
         })
+    }
+
+    /// Sweep an axis-aligned box (`center`, `half_extents`, game units) along `motion`:
+    /// the first solid it runs into, as an engine's extent trace finds it. A solid the box
+    /// starts in (or touching) and moves out of or along does not count [design: Code Mods
+    /// 0.4 `box-queries`, code-mods-0.4-animation.md §33]. `None` for a box or motion out
+    /// of bounds ([`crate::movement_mod::MAX_CAPSULE_SWEEP_RADIUS`] a side,
+    /// [`crate::movement_mod::MAX_CAPSULE_SWEEP_LENGTH`] long).
+    pub fn sweep_box(
+        &self,
+        center: [f32; 3],
+        half_extents: [f32; 3],
+        motion: [f32; 3],
+        filter: &Filter,
+    ) -> Option<crate::movement_mod::CapsuleSweepHit> {
+        let len = vec3(motion).length();
+        if !box_in_bounds(center, half_extents) || !motion.iter().all(|v| v.is_finite()) || len > crate::movement_mod::MAX_CAPSULE_SWEEP_LENGTH || len <= 0.0 {
+            return None;
+        }
+        let shape = Shape::Box { half_extents };
+        let at = Iso { translation: center, rotation: Iso::IDENTITY.rotation };
+        let (handle, hit) = self.sweep_with_collider(&shape, &at, motion, filter, false).ok()??;
+        Some(crate::movement_mod::CapsuleSweepHit {
+            owner: hit.owner,
+            distance: hit.fraction * len,
+            fraction: hit.fraction,
+            point: hit.point,
+            normal: hit.normal,
+            material: self.world.collider_surface_material(handle, hit.point),
+        })
+    }
+
+    /// Whether solid collision lies inside an axis-aligned box (`center`, `half_extents`,
+    /// game units); what only touches its faces does not count [design: as
+    /// [`Self::sweep_box`]]. `false` for a box out of bounds.
+    pub fn overlap_box(&self, center: [f32; 3], half_extents: [f32; 3], filter: &Filter) -> bool {
+        if !box_in_bounds(center, half_extents) {
+            return false;
+        }
+        // Touching does not count: the box less a hair on each side.
+        let inner = half_extents.map(|h| (h - BOX_TOUCH).max(BOX_TOUCH));
+        let at = Iso { translation: center, rotation: Iso::IDENTITY.rotation };
+        self.overlap(&Shape::Box { half_extents: inner }, &at, filter).is_ok_and(|hits| !hits.is_empty())
     }
 
     /// What would keep `c` from standing with its feet at `feet`, sorted: whatever its
@@ -2577,6 +2623,10 @@ mod query_refresh_tests;
 #[path = "world_query_motion_tests.rs"]
 mod query_motion_tests;
 
+#[cfg(test)]
+#[path = "world_box_query_tests.rs"]
+mod box_query_tests;
+
 #[test]
 fn land_friction_updates_only_live_and_future_land() {
     let mut world = PhysWorld::new(PhysParams::default());
@@ -2601,4 +2651,15 @@ fn land_friction_updates_only_live_and_future_land() {
     world.set_land_friction(1.25);
     world.add_terrain(grid, &heights);
     assert_eq!(world.w.colliders[world.terrain[&grid]].friction(), original * 0.5);
+}
+
+/// How far inside a box's faces something must reach to overlap it, game units
+/// ([`Queries::overlap_box`]) [design].
+const BOX_TOUCH: f32 = 0.01;
+
+/// A box for [`Queries::sweep_box`] and [`Queries::overlap_box`]: finite, every half
+/// extent above 0 and at most [`crate::movement_mod::MAX_CAPSULE_SWEEP_RADIUS`].
+fn box_in_bounds(center: [f32; 3], half_extents: [f32; 3]) -> bool {
+    center.iter().all(|v| v.is_finite())
+        && half_extents.iter().all(|&h| h.is_finite() && h > 0.0 && h <= crate::movement_mod::MAX_CAPSULE_SWEEP_RADIUS)
 }

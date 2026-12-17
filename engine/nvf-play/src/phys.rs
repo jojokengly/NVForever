@@ -1357,6 +1357,13 @@ impl PhysState {
         height: f32,
         exclude_ref: Option<u32>,
     ) -> Option<fnv_phys::CapsuleSweepHit> {
+        let filter = self.codemod_query_filter(exclude_ref);
+        self.world.queries_no_hitvol().sweep_capsule(from, to, radius, height, &filter)
+    }
+
+    /// The filter of a code mod's collision queries: what a capsule sweep leaves out (object
+    /// ignores, actor volumes), and `exclude_ref`'s own collision.
+    fn codemod_query_filter(&self, exclude_ref: Option<u32>) -> Filter {
         let mut filter = Filter {
             exclude_layers: fnv_phys::layers::object_ignores().union(fnv_phys::layers::actor_volumes()),
             ..Default::default()
@@ -1372,7 +1379,25 @@ impl PhysState {
                 filter.exclude.push(fnv_phys::Key::Ref(rid));
             }
         }
-        self.world.queries_no_hitvol().sweep_capsule(from, to, radius, height, &filter)
+        filter
+    }
+
+    /// Code Mods 0.4 `box-queries.sweep-box`, `exclude_ref`'s own collision left out.
+    pub fn codemod_sweep_box(
+        &mut self,
+        center: [f32; 3],
+        half_extents: [f32; 3],
+        delta: [f32; 3],
+        exclude_ref: Option<u32>,
+    ) -> Option<fnv_phys::CapsuleSweepHit> {
+        let filter = self.codemod_query_filter(exclude_ref);
+        self.world.queries_no_hitvol().sweep_box(center, half_extents, delta, &filter)
+    }
+
+    /// Code Mods 0.4 `box-queries.overlap-box`, `exclude_ref`'s own collision left out.
+    pub fn codemod_overlap_box(&mut self, center: [f32; 3], half_extents: [f32; 3], exclude_ref: Option<u32>) -> bool {
+        let filter = self.codemod_query_filter(exclude_ref);
+        self.world.queries_no_hitvol().overlap_box(center, half_extents, &filter)
     }
 
     /// Run the 4-stage parkour ledge probe for character `ref_id`.

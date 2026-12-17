@@ -1,0 +1,10 @@
+id = "motion-freerun"
+name = "Motion Freerun"
+version = "0.1.0"
+api = "0.4"
+component = "mod.wasm"
+authors = ["NVForever contributors"]
+license = "MIT OR Apache-2.0"
+description = "API 0.4 example: moves the player whole (claim-full-movement) with box queries, shows the posed body in first person at the mod's eye, and builds a greybox pillar."
+permissions = ["anim.pose", "anim.movement", "physics.write", "world.build", "game.read"]
+function-prefix = "MotionFreerun_"

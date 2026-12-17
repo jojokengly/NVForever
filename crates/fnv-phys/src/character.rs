@@ -838,6 +838,92 @@ impl PhysWorld {
         self.body_placed(c.body);
     }
 
+    /// Move `c` by `delta` (game units, height included) this step, sliding along what it
+    /// meets, with none of the controller's own rules: no gravity, no jump, no step-up, no
+    /// slope limit and no snapping to the ground. For movement that another system makes
+    /// whole (a code mod's `mod-velocity` root motion, Code Mods 0.4 §6.3) [design]: that
+    /// system climbs, falls and lands by itself, and only the collision is the world's.
+    /// The capsule's round bottom still rides over an edge lower than its radius, as any
+    /// swept capsule does.
+    ///
+    /// Afterwards the character carries the step's velocity (`delta / dt`), so the
+    /// controller's next [`Self::move_character`] goes on from it (a jump keeps rising, a
+    /// run keeps its speed); `grounded` is whether the move ended within
+    /// [`SLIDE_GROUND_REACH`] of something the slope limit would let the character stand on
+    /// (not for a move straight up).
+    pub fn slide_character(&mut self, c: &mut Character, delta: [f32; 3], dt: f32) -> CharacterStep {
+        self.update_queries_for(crate::world::QueryConsumer::Controller);
+        let k = self.k;
+        let solid = solid_for(c.ignore_layers, c.passes_characters);
+        let filter = QueryFilter::default().exclude_sensors().exclude_rigid_body(c.body).predicate(&solid);
+        let q = self.w.query_pipeline_with_filter(filter);
+        let kcc = KinematicCharacterController {
+            autostep: None,
+            snap_to_ground: None,
+            max_slope_climb_angle: std::f32::consts::FRAC_PI_2,
+            min_slope_slide_angle: std::f32::consts::FRAC_PI_2,
+            ..c.controller(k)
+        };
+        let pos = Pose::from_translation(c.center(k));
+        let mut handles: Vec<ColliderHandle> = Vec::new();
+        let walkable = c.params.max_slope_deg.to_radians().cos();
+        // A rise is made before the move across and a drop after it, as a step up or down
+        // goes: the system that asked climbed what is in front with its own checks, and a
+        // diagonal move would catch the capsule's leading edge on the step it climbed.
+        let d = vec3(delta) * k;
+        let (across, up) = (Vector::new(d.x, d.y, 0.0), Vector::Z * d.z);
+        let order = if d.z > 0.0 { [up, across] } else { [across, up] };
+        let mut at = pos;
+        for part in order {
+            if part.length_squared() > 0.0 {
+                let m = kcc.move_shape(dt.max(1e-6), &q, c.shape.as_ref(), &at, part, |hit| handles.push(hit.handle));
+                at = Pose::from_translation(at.translation + m.translation);
+            }
+        }
+        let mut touched: Vec<Owner> = handles.iter().filter_map(|&h| Owner::decode(self.w.colliders.get(h)?.user_data)).collect();
+        let moved = (at.translation - pos.translation) / k;
+        c.feet = arr3(vec3(c.feet) + moved);
+        // On the ground: something walkable within the controller's gap and
+        // [`SLIDE_GROUND_REACH`] under where the move ended.
+        let offset = c.gap.min(WALL_GAP).max(c.params.skin);
+        let opts = ShapeCastOptions {
+            max_time_of_impact: (offset + SLIDE_GROUND_REACH) * k,
+            target_distance: 0.0,
+            stop_at_penetration: false,
+            compute_impact_geometry_on_penetration: true,
+        };
+        let floor = q
+            .cast_shape(&Pose::from_translation(c.center(k)), -Vector::Z, c.shape.as_ref(), opts)
+            .is_some_and(|(_, hit)| hit.normal1.z >= walkable);
+        let dt = dt.max(1e-6);
+        c.velocity = [moved.x / dt, moved.y / dt];
+        c.vertical_speed = moved.z / dt;
+        // A move straight up leaves the ground (a jump's first step) though it is still
+        // within reach of it; one that went across too ends where it stands (a step up).
+        c.grounded = floor && (delta[2] <= 0.0 || delta[0].hypot(delta[1]) > 1e-3);
+        if c.grounded {
+            c.vertical_speed = 0.0;
+        }
+        c.held = None;
+        c.perch_base = None;
+        c.stair = StairClimb::default();
+        c.tucked = false;
+        c.pinned_for = 0.0;
+        self.w.bodies[c.body].set_next_kinematic_translation(c.center(k));
+        touched.sort();
+        touched.dedup();
+        CharacterStep {
+            feet: c.feet,
+            grounded: c.grounded,
+            sliding: false,
+            landed_speed: None,
+            jump_started: false,
+            gap: c.gap,
+            swimming: c.swimming,
+            touched,
+        }
+    }
+
     /// Feet where `c` could be put down near `at`, without the way there counting (for
     /// moving it past what blocks it): a walkable support on the level of `at` (of the
     /// surfaces found from [`SPOT_UP`] above to [`SPOT_DOWN`] below, the one nearest its
@@ -2134,6 +2220,10 @@ impl PhysWorld {
 #[path = "character_fast_path_tests.rs"]
 mod character_fast_path_tests;
 
+#[cfg(test)]
+#[path = "character_slide_tests.rs"]
+mod character_slide_tests;
+
 /// What a planned move pushes ([`PhysWorld::plan_move`]): the controller and step it was
 /// planned with, which colliders count, and the collisions with bodies light enough to
 /// give way (none when the character pushes nothing).
@@ -2260,6 +2350,11 @@ const FLOAT_TOLERANCE: f32 = 0.01;
 /// 21.2 (§6.4.1) and the fence's 0.7 shell; that each obstacle's own shell is kept is
 /// [hypothesis], as is the terrain's 3.5 against terrain walls].
 const WALL_GAP: f32 = 0.7;
+
+/// How far (game units) under a [`PhysWorld::slide_character`] move, beyond the
+/// controller's gap, a walkable surface counts as the ground [design: a little over a
+/// skin, so a run down a slope stays on it].
+pub const SLIDE_GROUND_REACH: f32 = 2.0;
 
 /// Headroom kept above the head when a step is climbed under something, and the lowest
 /// step worth trying, game units [engineering choice].

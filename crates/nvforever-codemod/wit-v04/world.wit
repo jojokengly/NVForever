@@ -220,6 +220,14 @@ interface movement-control {
     record movement-claim { token: u64 }
 
     claim-movement: func(actor: u32, mode: root-motion-mode) -> result<movement-claim, error>;
+    // A movement claim whose displacement moves the actor whole, height too,
+    // sliding along what it meets, with none of the engine's own movement
+    // rules (gravity, the jump, step-ups, the slope limit, fall damage): the
+    // mod climbs, falls and lands; only collision is the engine's. The
+    // player only; for other actors it acts as mod-displacement. A new
+    // function, not a mode, so components built before it still link
+    // (docs/design/code-mods-0.4-animation.md §32).
+    claim-full-movement: func(actor: u32) -> result<movement-claim, error>;
     release-movement: func(claim: movement-claim) -> result<_, error>;
 }
 
@@ -1056,6 +1064,72 @@ interface dialogue-v04 {
     open-dialogue-scene: func(spec: dialogue-scene-spec) -> result<u64, error>;
     set-dialogue-stage: func(scene: u64, stage: dialogue-stage-spec) -> result<bool, error>;
     close-dialogue-scene: func(scene: u64) -> result<bool, error>;
+// Gated by `physics.write` (api = "0.4"). Axis-aligned box queries against the
+// world's collision, the player's own body left out, with an engine's extent
+// trace rules: what lets a mod's own movement controller find the world as its
+// boxes do (docs/design/code-mods-0.4-animation.md §33). Game units; boxes up
+// to 500 a half side, sweeps up to 100000 long. Both instances.
+interface box-queries {
+    use nvforever:api/types@0.1.0.{vec3, error};
+
+    record box-hit {
+        // How far the box went before the hit (game units).
+        distance: f32,
+        // Where it met the surface, and the surface's outward normal.
+        point: vec3,
+        normal: vec3,
+        // The reference hit, when it is one.
+        hit-ref: option<u32>,
+    }
+
+    // Sweep the box (centre, half extents) along delta: the first solid it runs
+    // into. A solid it starts in or touching and moves out of or along does not
+    // count.
+    sweep-box: func(center: vec3, half-extents: vec3, delta: vec3) -> result<option<box-hit>, error>;
+    // Whether solid collision lies inside the box; touching its faces does not count.
+    overlap-box: func(center: vec3, half-extents: vec3) -> result<bool, error>;
+}
+
+// Gated by `world.build` (api = "0.4"). Gameplay tier. Greybox solids:
+// axis-aligned boxes with collision, drawn in one flat colour, for building and
+// trying out a level from a mod (docs/design/code-mods-0.4-animation.md §34).
+// Game units; each side at most 20000; 1024 per mod. They last while the mod
+// holds them (not saved).
+interface greybox {
+    use nvforever:api/types@0.1.0.{vec3, error};
+
+    record solid { token: u64 }
+
+    // A box from min to max (each side above 0), coloured r, g, b (0 to 1).
+    add-solid: func(min: vec3, max: vec3, color: vec3) -> result<solid, error>;
+    remove-solid: func(s: solid) -> result<_, error>;
+}
+
+// Gated by `anim.pose` (api = "0.4"). The player's own body in first person
+// (docs/design/code-mods-0.4-animation.md §35).
+interface first-person {
+    use nvforever:api/types@0.1.0.{vec3, error};
+    use pose-control.{pose-claim};
+
+    // Where the first-person camera is this frame, and its turn on top of the look.
+    record eye {
+        // Body space, game units from the actor's root: x right, y forward, z up.
+        pos: vec3,
+        // Radians on top of the player's look: yaw to the right, pitch up, roll right.
+        yaw: f32,
+        pitch: f32,
+        roll: f32,
+    }
+
+    // Gameplay tier. While on and the view is first person, the claimed body (the
+    // player's) is drawn without its head, arms and weapon included, in place of the
+    // arms rig. Off, or with the claim released, first person is as the settings say.
+    set-first-person-body: func(claim: pose-claim, on: bool) -> result<_, error>;
+
+    // Motion tier, in on-motion-prepare: put the player's first-person camera at
+    // `eye` for this frame (an actor of the call; the last call for it counts). Only
+    // used while the first-person body is on.
+    place-eye: func(actor: u32, eye: eye) -> result<_, error>;
 }
 
 // Host link surface. Optional exports are resolved separately.
@@ -1069,6 +1143,9 @@ world code-mod-host-v04 {
     import anim-events;
     import physical-rig;
     import motion-debug;
+    import box-queries;
+    import greybox;
+    import first-person;
     import radio-audio;
     import combat-vats;
     import camera-cinematic;
@@ -1092,6 +1169,9 @@ world code-mod-v04 {
     import anim-events;
     import physical-rig;
     import motion-debug;
+    import box-queries;
+    import greybox;
+    import first-person;
     import radio-audio;
     import combat-vats;
     import camera-cinematic;

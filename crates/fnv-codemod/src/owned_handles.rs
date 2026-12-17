@@ -81,6 +81,7 @@ pub enum HandleKind {
     VatsPart,
     Cutscene,
     Destructible,
+    GreyboxSolid,
     DynamicTexture,
     ProceduralMesh,
     WebSocket,
@@ -96,7 +97,7 @@ pub enum HandleKind {
 }
 
 impl HandleKind {
-    pub const ALL: [Self; 59] = [
+    pub const ALL: [Self; 60] = [
         Self::Light,
         Self::Beam,
         Self::Rope,
@@ -156,6 +157,7 @@ impl HandleKind {
         Self::ReflectionProbe,
         Self::RigHitProxy,
         Self::DialogueScene,
+        Self::GreyboxSolid,
     ];
 
     /// WIT spelling.
@@ -220,6 +222,7 @@ impl HandleKind {
             Self::ReflectionProbe => "reflection-probe",
             Self::RigHitProxy => "rig-hit-proxy",
             Self::DialogueScene => "dialogue-scene",
+            Self::GreyboxSolid => "greybox-solid",
         }
     }
 
@@ -268,7 +271,7 @@ impl HandleKind {
             | Self::WorldCell
             | Self::StaticChunk
             | Self::Heightfield
-            | Self::LightingVolume => CleanupDomain::WorldBuilder,
+            | Self::GreyboxSolid | Self::LightingVolume => CleanupDomain::WorldBuilder,
             Self::SimAgent | Self::WebSocket => CleanupDomain::Gameplay,
         }
     }
@@ -871,7 +874,7 @@ mod tests {
 
     #[test]
     fn every_kind_has_a_cleanup_domain_and_round_trips_its_name() {
-        assert_eq!(HandleKind::ALL.len(), 59);
+        assert_eq!(HandleKind::ALL.len(), 60);
         for kind in HandleKind::ALL {
             assert_eq!(HandleKind::from_name(kind.name()), Some(kind));
             assert_eq!(OwnedResource::new(kind, 0).domain, kind.domain());

@@ -92,7 +92,7 @@ mod wit_v04 {
     });
 }
 pub(super) use wit_v04::nvforever::api0_4_0::{
-    anim_assets, anim_events, anim_ik_v04, camera_cinematic, combat_vats, dialogue_v04,
+    anim_assets, anim_events, box_queries, first_person, greybox, anim_ik_v04, camera_cinematic, combat_vats, dialogue_v04,
     events_v04, external_bridge, motion_debug, motion_kernels, motion_types, movement_control,
     physical_rig, pose_control, procedural_gfx, radio_audio, vfx_render_v04, world_builder_v04,
     world_destruct,
@@ -336,6 +336,25 @@ impl pose_control::Host for Data {
     }
 }
 
+impl Data {
+    /// A movement claim in `mode` (`claim-movement`, `claim-full-movement`).
+    fn claim_movement_in(
+        &mut self,
+        actor: u32,
+        mode: RootMotionMode,
+    ) -> Result<movement_control::MovementClaim, types::Error> {
+        let token = self.claim(
+            "movement-control",
+            "anim.movement",
+            actor,
+            HandleKind::MovementClaim,
+            phase4a::MAX_MOVEMENT_CLAIMS_PER_MOD,
+            |token| Phase4aCommand::ClaimMovement { token, actor, mode },
+        )?;
+        Ok(movement_control::MovementClaim { token })
+    }
+}
+
 impl movement_control::Host for Data {
     fn claim_movement(
         &mut self,
@@ -346,15 +365,16 @@ impl movement_control::Host for Data {
             movement_control::RootMotionMode::ModDisplacement => RootMotionMode::ModDisplacement,
             movement_control::RootMotionMode::EngineVelocity => RootMotionMode::EngineVelocity,
         };
-        let token = self.claim(
-            "movement-control",
-            "anim.movement",
-            actor,
-            HandleKind::MovementClaim,
-            phase4a::MAX_MOVEMENT_CLAIMS_PER_MOD,
-            |token| Phase4aCommand::ClaimMovement { token, actor, mode },
-        )?;
-        Ok(movement_control::MovementClaim { token })
+        self.claim_movement_in(actor, mode)
+    }
+
+    /// `mod-velocity` (§32): a new function, not a mode, so 0.4 components built
+    /// before it still link.
+    fn claim_full_movement(
+        &mut self,
+        actor: u32,
+    ) -> Result<movement_control::MovementClaim, types::Error> {
+        self.claim_movement_in(actor, RootMotionMode::ModVelocity)
     }
 
     fn release_movement(
@@ -601,6 +621,114 @@ impl motion_debug::Host for Data {
             text,
             color: from_rgba(color),
         });
+    }
+}
+
+impl Data {
+    /// `box-queries` runs where `physics-movement` does: `physics.write`, either
+    /// instance, not in a hook.
+    fn box_query_stage(&self) -> Result<(), types::Error> {
+        self.v04_read_stage("box-queries", "physics.write")?;
+        if self.in_hook {
+            return Err(wrong_stage("box-queries imports cannot run in a hook"));
+        }
+        Ok(())
+    }
+}
+
+impl box_queries::Host for Data {
+    fn sweep_box(
+        &mut self,
+        center: types::Vec3,
+        half_extents: types::Vec3,
+        delta: types::Vec3,
+    ) -> Result<Option<box_queries::BoxHit>, types::Error> {
+        self.box_query_stage()?;
+        let (center, half, delta) = (from_vec3(center), from_vec3(half_extents), from_vec3(delta));
+        crate::phase2b::validate_box_query(center, half, Some(delta)).map_err(invalid_arg)?;
+        let Some(host) = self.phase2b_host() else {
+            return Ok(None);
+        };
+        let hit = host.sweep_box(center, half, delta).map_err(failed)?;
+        Ok(hit.map(|h| box_queries::BoxHit {
+            distance: h.distance,
+            point: to_vec3(h.point),
+            normal: to_vec3(h.normal),
+            hit_ref: h.hit_ref,
+        }))
+    }
+
+    fn overlap_box(&mut self, center: types::Vec3, half_extents: types::Vec3) -> Result<bool, types::Error> {
+        self.box_query_stage()?;
+        let (center, half) = (from_vec3(center), from_vec3(half_extents));
+        crate::phase2b::validate_box_query(center, half, None).map_err(invalid_arg)?;
+        let Some(host) = self.phase2b_host() else {
+            return Ok(false);
+        };
+        host.overlap_box(center, half).map_err(failed)
+    }
+}
+
+impl first_person::Host for Data {
+    fn set_first_person_body(&mut self, claim: pose_control::PoseClaim, on: bool) -> Result<(), types::Error> {
+        self.v04_claim_stage("first-person", "anim.pose")?;
+        let token = HandleToken::new(claim.token).ok_or_else(|| invalid_arg("claim token cannot be 0"))?;
+        let owner = self.scope.owner.clone();
+        let mut state = self.scope.state();
+        state.handles().get(&owner, token, HandleKind::PoseClaim).map_err(handle_error)?;
+        state.record_phase4a_command(&owner, Phase4aCommand::SetFirstPersonBody { token, on });
+        Ok(())
+    }
+
+    fn place_eye(&mut self, actor: u32, eye: first_person::Eye) -> Result<(), types::Error> {
+        self.v04_api("first-person")?;
+        self.check_permission("anim.pose")?;
+        let Some(buffer) = self.keys.as_mut().filter(|_| self.motion) else {
+            return Err(wrong_stage("first-person.place-eye is only available in on-motion-prepare"));
+        };
+        let eye = phase4a::ModEye { pos: from_vec3(eye.pos), turn: [eye.yaw, eye.pitch, eye.roll] };
+        buffer.push_eye(actor, eye).map_err(invalid_arg)
+    }
+}
+
+impl greybox::Host for Data {
+    fn add_solid(
+        &mut self,
+        min: types::Vec3,
+        max: types::Vec3,
+        color: types::Vec3,
+    ) -> Result<greybox::Solid, types::Error> {
+        self.v04_claim_stage("greybox", "world.build")?;
+        let (min, max, color) = (from_vec3(min), from_vec3(max), from_vec3(color));
+        phase4a::validate_solid(min, max, color).map_err(invalid_arg)?;
+        let owner = self.scope.owner.clone();
+        let mut state = self.scope.state();
+        let held = state.handles().owner_kind_backends(&owner, HandleKind::GreyboxSolid);
+        if held.len() >= phase4a::MAX_SOLIDS_PER_MOD {
+            return Err(failed(format!(
+                "greybox-solid quota exceeded (max {} per mod)",
+                phase4a::MAX_SOLIDS_PER_MOD
+            )));
+        }
+        let token = state
+            .insert_handle(
+                &owner,
+                OwnedResource::new(HandleKind::GreyboxSolid, 0),
+                std::collections::BTreeSet::new(),
+            )
+            .map_err(scope_error)?;
+        state.record_phase4a_command(&owner, Phase4aCommand::AddSolid { token, min, max, color });
+        Ok(greybox::Solid { token: token.get() })
+    }
+
+    fn remove_solid(&mut self, s: greybox::Solid) -> Result<(), types::Error> {
+        self.release(
+            "greybox",
+            "world.build",
+            s.token,
+            HandleKind::GreyboxSolid,
+            |token| Phase4aCommand::RemoveSolid { token },
+        )
     }
 }
 

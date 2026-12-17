@@ -1,0 +1,27 @@
+[[scenario]]
+name = "codemod-motion-freerun"
+source = "[design] Code mods API 0.4: whole-player movement (claim-full-movement, §32), box queries (§33), greybox solids (§34) and the first-person body with a mod-placed eye (§35), through the motion-freerun example (#8443, #8445)"
+note = "PASS 2026-12-17 on the owner's install (release-quick build). Build examples/codemods/motion-freerun (README) and copy motion_freerun.wasm as mod.wasm next to its codemod.toml, then set NVF_SMOKE_CODEMOD_MOTION_FREERUN=1. The mod lifts the player 100 units a second after the claim, holds them a second, lowers them slowly and lets them walk ahead from 8 s; a red pillar stands to the north."
+requires = ["NVF_SMOKE_CODEMOD_MOTION_FREERUN"]
+areas = ["codemod", "animation", "player-body", "physics"]
+paths = ["crates/fnv-codemod/src/phase4a.rs", "crates/fnv-codemod/src/runtime/v04.rs", "crates/fnv-codemod/src/runtime/motion.rs", "crates/fnv-phys/src/character.rs", "crates/fnv-phys/src/world.rs", "engine/nvf-play/src/codemod_p4a.rs", "engine/nvf-play/src/player.rs", "engine/nvforever/src/player_body.rs", "engine/nvforever/src/codemod_greybox.rs", "examples/codemods/motion-freerun/**", "schemas/codemod/wit-v04/**"]
+env = { NVF_PLAY_TEST_MOVE = "8:1:0,10:0:0", NVF_PLAY_TEST_LOOK = "4:0:-45" }
+args = ["--play", "--cell", "Goodsprings", "--pos=-68375,4800,8700", "--no-voice", "--no-messages", "--hour", "12", "--codemod", "{repo}/examples/codemods/motion-freerun"]
+run_seconds = 14
+expect = [
+  { text = "codemod[motion-freerun]: motion-freerun: claimed the player's pose and whole movement, first-person body on, 1 greybox solid", count = 1, label = "the gameplay instance claims the whole movement, turns the first-person body on and builds a solid" },
+  { text = "codemod greybox: 1 solid(s) added to the world's collision", label = "the solid's collider is in the physics world" },
+  { text = "code mods: a mod shows the player's posed body in first person, in place of the arms rig", label = "the engine takes the first-person body" },
+  { text = "player body: a code mod's posed body is the first-person view", label = "first person draws the posed body" },
+  { text = "codemod[motion-freerun]: motion-freerun: held in the air 1.0 s, 100 units up", count = 1, label = "a zero displacement holds the player in the air (no gravity)" },
+  { text = "codemod[motion-freerun]: motion-freerun: landed", count = 1, label = "the box sweep finds the ground and the player lands" },
+]
+forbid = [
+  { re = 'codemod\[motion-freerun\]: .*?(stopped|init failed)' },
+  { re = 'falls: 14 lands from .* fall damage', label = "a mod lowering the player softly deals no fall damage" },
+]
+order = [[
+  { text = "motion-freerun: lifting the player", label = "lifts" },
+  { text = "motion-freerun: held in the air", label = "holds" },
+  { text = "motion-freerun: landed", label = "then lands" },
+]]
