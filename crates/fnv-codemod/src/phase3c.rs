@@ -21,10 +21,28 @@ pub const MAX_GLOBAL_RENDER_CAMERAS: usize = 6;
 pub const MAX_HUD_RTTS_PER_MOD: usize = 4;
 pub const MIN_RTT_DIM: u32 = 64;
 pub const MAX_RTT_DIM: u32 = 512;
+pub const MAX_RTT_DIM_V05: u32 = 2048;
 pub const MIN_RTT_FOV_DEG: f32 = 15.0;
+pub const MIN_RTT_FOV_DEG_V05: f32 = 1.0;
 pub const MAX_RTT_FOV_DEG: f32 = 120.0;
 pub const MIN_RTT_UPDATE_HZ: f32 = 1.0;
 pub const MAX_RTT_UPDATE_HZ: f32 = 60.0;
+
+pub const fn min_rtt_fov_deg(allow_v05: bool) -> f32 {
+    if allow_v05 {
+        MIN_RTT_FOV_DEG_V05
+    } else {
+        MIN_RTT_FOV_DEG
+    }
+}
+
+pub const fn max_rtt_dim(allow_v05: bool) -> u32 {
+    if allow_v05 {
+        MAX_RTT_DIM_V05
+    } else {
+        MAX_RTT_DIM
+    }
+}
 
 pub const MAX_MATERIAL_LAYERS_PER_MOD: usize = 32;
 pub const MAX_RENDER_KEY_BYTES: usize = 64;
@@ -142,6 +160,7 @@ impl ViewmodelOffset {
 /// Committed Phase 3C command emitted by a guest call transaction.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Phase3cCommand {
+    Scene(crate::phase5::Command),
     RegisterPostShader {
         token: HandleToken,
         spec: PostShaderSpec,
@@ -247,6 +266,7 @@ impl ShaderBudget {
 
 /// Host bridge for Phase 3C (`render-fx`).
 pub trait Phase3cHost: Send + Sync {
+    fn scene(&self) -> Option<&crate::phase5::Scene> { None }
     fn player_view(&self) -> Option<PlayerView> { None }
     fn shader_budget(&self) -> ShaderBudget { ShaderBudget::default() }
 
@@ -352,21 +372,26 @@ pub(crate) fn compile_post_shader(
 }
 
 pub fn validate_render_camera_spec(spec: &RenderCameraSpec) -> Result<RenderCameraSpec, String> {
+    validate_render_camera_spec_for_api(spec, false)
+}
+
+pub fn validate_render_camera_spec_for_api(
+    spec: &RenderCameraSpec,
+    allow_v05: bool,
+) -> Result<RenderCameraSpec, String> {
+    let min_fov = min_rtt_fov_deg(allow_v05);
+    let max_dim = max_rtt_dim(allow_v05);
     let camera_key = validate_render_key("camera-key", &spec.camera_key)?;
     validate_vec3(spec.pos, "pos")?;
     let rot = validate_quat("rot", spec.rot)?;
-    if !spec.fov_deg.is_finite()
-        || !(MIN_RTT_FOV_DEG..=MAX_RTT_FOV_DEG).contains(&spec.fov_deg)
-    {
-        return Err(format!(
-            "fov-deg must be in {MIN_RTT_FOV_DEG}..={MAX_RTT_FOV_DEG}"
-        ));
+    if !spec.fov_deg.is_finite() || !(min_fov..=MAX_RTT_FOV_DEG).contains(&spec.fov_deg) {
+        return Err(format!("fov-deg must be in {min_fov}..={MAX_RTT_FOV_DEG}"));
     }
-    if !(MIN_RTT_DIM..=MAX_RTT_DIM).contains(&spec.width) {
-        return Err(format!("width must be in {MIN_RTT_DIM}..={MAX_RTT_DIM}"));
+    if !(MIN_RTT_DIM..=max_dim).contains(&spec.width) {
+        return Err(format!("width must be in {MIN_RTT_DIM}..={max_dim}"));
     }
-    if !(MIN_RTT_DIM..=MAX_RTT_DIM).contains(&spec.height) {
-        return Err(format!("height must be in {MIN_RTT_DIM}..={MAX_RTT_DIM}"));
+    if !(MIN_RTT_DIM..=max_dim).contains(&spec.height) {
+        return Err(format!("height must be in {MIN_RTT_DIM}..={max_dim}"));
     }
     if !spec.update_hz.is_finite()
         || !(MIN_RTT_UPDATE_HZ..=MAX_RTT_UPDATE_HZ).contains(&spec.update_hz)
@@ -541,4 +566,42 @@ pub fn validate_material_override_spec(
         emissive_pulse_hz,
         hologram_dissolve,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cam_spec(fov_deg: f32, width: u32, height: u32) -> RenderCameraSpec {
+        RenderCameraSpec {
+            camera_key: "optic".into(),
+            pos: [0.0, 0.0, 0.0],
+            rot: [0.0, 0.0, 0.0, 1.0],
+            fov_deg,
+            width,
+            height,
+            update_hz: 60.0,
+        }
+    }
+
+    #[test]
+    fn rtt_camera_bounds_preserve_legacy_defaults_and_expand_for_v05() {
+        // Legacy (< 0.5): FOV 15..=120, dimensions 64..=512.
+        assert!(validate_render_camera_spec(&cam_spec(15.0, 64, 512)).is_ok());
+        assert!(validate_render_camera_spec(&cam_spec(120.0, 512, 64)).is_ok());
+        assert!(validate_render_camera_spec(&cam_spec(14.9, 128, 128)).is_err());
+        assert!(validate_render_camera_spec(&cam_spec(1.0, 128, 128)).is_err());
+        assert!(validate_render_camera_spec(&cam_spec(60.0, 513, 128)).is_err());
+        assert!(validate_render_camera_spec(&cam_spec(60.0, 128, 2048)).is_err());
+
+        // 0.5: FOV 1..=120, dimensions 64..=2048.
+        assert!(validate_render_camera_spec_for_api(&cam_spec(1.0, 64, 2048), true).is_ok());
+        assert!(validate_render_camera_spec_for_api(&cam_spec(120.0, 2048, 2048), true).is_ok());
+        assert!(validate_render_camera_spec_for_api(&cam_spec(0.99, 512, 512), true).is_err());
+        assert!(validate_render_camera_spec_for_api(&cam_spec(120.01, 512, 512), true).is_err());
+        assert!(validate_render_camera_spec_for_api(&cam_spec(f32::NAN, 512, 512), true).is_err());
+        assert!(validate_render_camera_spec_for_api(&cam_spec(30.0, 63, 512), true).is_err());
+        assert!(validate_render_camera_spec_for_api(&cam_spec(30.0, 2049, 512), true).is_err());
+        assert!(validate_render_camera_spec_for_api(&cam_spec(30.0, 512, 2049), true).is_err());
+    }
 }

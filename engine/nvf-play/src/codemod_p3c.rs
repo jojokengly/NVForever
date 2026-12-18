@@ -137,10 +137,12 @@ struct Inner {
 /// Thread-safe engine bridge for API 0.3 Pillar 3 (`render-fx`).
 #[derive(Resource, Clone, Default)]
 pub struct Phase3cBridge {
+    scene: fnv_codemod::phase5::Scene,
     inner: Arc<Mutex<Inner>>,
 }
 
 impl Phase3cBridge {
+    pub fn scene(&self) -> &fnv_codemod::phase5::Scene { &self.scene }
     /// [design] Independent layers cannot dry each other out.
     pub fn global_wetness(&self) -> f32 {
         self.lock().material_layers.values()
@@ -252,6 +254,7 @@ impl Phase3cBridge {
 }
 
 impl Phase3cHost for Phase3cBridge {
+    fn scene(&self) -> Option<&fnv_codemod::phase5::Scene> { Some(&self.scene) }
     fn player_view(&self) -> Option<fnv_codemod::phase3c::PlayerView> {
         self.lock().view.clone()
     }
@@ -263,6 +266,7 @@ impl Phase3cHost for Phase3cBridge {
         for action in actions {
             match action {
                 Phase3cAction::Command { owner, command } => match command {
+                    Phase3cCommand::Scene(cmd) => self.scene.apply(owner, cmd),
                     Phase3cCommand::RegisterPostShader { token, spec } => {
                         inner
                             .post_shaders
@@ -395,6 +399,7 @@ impl Phase3cHost for Phase3cBridge {
                             });
                     }
                     Phase3cCommand::DestroyRenderCamera { token } => {
+                        self.scene.release(owner, *token);
                         inner.pipboy.retain(|(o, t)| o != owner || t != token);
                         inner.render_cameras.remove(&(owner.clone(), *token));
                         let dependent_huds: Vec<HandleToken> = inner
@@ -459,6 +464,7 @@ impl Phase3cHost for Phase3cBridge {
                     }
                     ScopeEvent::HandlesReleased { owner, released } => {
                         for (token, res) in released {
+                            self.scene.release(owner, *token);
                             match res.kind {
                                 HandleKind::PostShader => {
                                     if inner.post_shaders.remove(&(owner.clone(), *token)).is_some()
@@ -514,6 +520,7 @@ impl Phase3cHost for Phase3cBridge {
                         }
                     }
                     ScopeEvent::OwnerRetired { owner, .. } => {
+                        self.scene.retire(owner);
                         inner.pipboy.retain(|(o, _)| o != owner);
                         inner.viewmodel.retain(|(o, _), _| o != owner);
                         inner.suppress_scope.remove(owner);

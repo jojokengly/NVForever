@@ -12,6 +12,8 @@ mod api_v02;
 mod api_v03;
 mod api_v031;
 mod api_v04;
+mod api_v05;
+mod jobs;
 mod payload;
 
 #[allow(
@@ -143,6 +145,7 @@ struct ScriptHost {
 
 impl Drop for ScriptHost {
     fn drop(&mut self) {
+        jobs::clear(Some(&self.lua));
         api_v031::clear_ticket_caches(Some(&self.lua));
     }
 }
@@ -197,6 +200,10 @@ impl ScriptHost {
         }
         if is_v04() {
             api_v04::install(&lua).map_err(|e| e.to_string())?;
+        }
+        if api_version_tuple() >= (0, 5, 0) {
+            api_v05::install(&lua).map_err(|e| e.to_string())?;
+            jobs::install(&lua).map_err(|e| e.to_string())?;
         }
         // Freeze standard libraries and installed API tables before compiling/running
         // untrusted mod scripts. Top-level script globals stay writable in the
@@ -270,9 +277,18 @@ impl Guest for GuestHost {
     }
 
     fn on_event(event: Event) {
+        let tick_dt = match &event {
+            Event::Tick(dt) => Some(*dt),
+            _ => None,
+        };
         log_error(with_host(|host| {
             host.callback("on_event", |lua| payload::event(lua, event), |_, _| Ok(()))
         }));
+        if api_version_tuple() >= (0, 5, 0) {
+            if let Some(dt) = tick_dt {
+                log_error(with_host(|host| jobs::on_tick(&host.lua, dt)));
+            }
+        }
     }
 
     fn on_event_v02(event: nvforever_codemod::v02::EventV02) {

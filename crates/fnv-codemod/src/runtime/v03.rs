@@ -1259,7 +1259,11 @@ impl render_fx::Host for Data {
             height: spec.height,
             update_hz: spec.update_hz,
         };
-        let validated = phase3c::validate_render_camera_spec(&domain).map_err(invalid_arg)?;
+        let validated = phase3c::validate_render_camera_spec_for_api(
+            &domain,
+            self.api >= crate::ApiVersion::V05,
+        )
+        .map_err(invalid_arg)?;
         let owner = self.scope.owner.clone();
         let mut state = self.scope.state();
         state.drain_finished_phase2a_handles();
@@ -1324,12 +1328,12 @@ impl render_fx::Host for Data {
         let pos = from_wit_vec3(pos);
         crate::phase2a::validate_vec3(pos, "pos").map_err(invalid_arg)?;
         let rot = phase3c::validate_quat("rot", from_wit_quat(rot)).map_err(invalid_arg)?;
+        let min_fov = phase3c::min_rtt_fov_deg(self.api >= crate::ApiVersion::V05);
         if !fov_deg.is_finite()
-            || !(phase3c::MIN_RTT_FOV_DEG..=phase3c::MAX_RTT_FOV_DEG).contains(&fov_deg)
+            || !(min_fov..=phase3c::MAX_RTT_FOV_DEG).contains(&fov_deg)
         {
             return Err(invalid_arg(format!(
-                "fov-deg must be in {}..={}",
-                phase3c::MIN_RTT_FOV_DEG,
+                "fov-deg must be in {min_fov}..={}",
                 phase3c::MAX_RTT_FOV_DEG
             )));
         }

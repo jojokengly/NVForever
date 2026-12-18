@@ -1074,6 +1074,10 @@ impl ScopeState {
         self.interop.drain_pending_topics()
     }
 
+    pub(super) fn scene(&self) -> Option<crate::phase5::Scene> {
+        self.phase3c.as_deref()?.scene().cloned()
+    }
+
     pub(super) fn player_view(&self) -> Option<crate::phase3c::PlayerView> {
         self.phase3c.as_deref()?.player_view()
     }
@@ -2021,6 +2025,17 @@ impl ScopeState {
         }
     }
 
+    pub(super) fn record_scene(&mut self,owner:&OwnerScope,cmd:crate::phase5::Command)->Result<(),String>{
+        let scene=self.scene().ok_or("no scene provider")?;
+        let pending=self.open.get(owner).into_iter().flat_map(|tx|tx.actions.iter()).filter_map(|a|match a {
+            ScopeAction::Phase3c{command:Phase3cCommand::Scene(c),..}=>Some(c),
+            _=>None,
+        });
+        scene.preflight(owner,pending,&cmd)?;
+        self.record_phase3c_command(owner,Phase3cCommand::Scene(cmd));
+        Ok(())
+    }
+
     pub(super) fn record_phase3c_command(&mut self, owner: &OwnerScope, command: Phase3cCommand) {
         match self.open.get_mut(owner) {
             Some(transaction) => {
@@ -2055,7 +2070,8 @@ impl ScopeState {
                         transaction.staged_material_sets.remove(&name);
                         transaction.staged_material_clears.insert(name);
                     }
-                    Phase3cCommand::UpdatePostShaderUniforms { .. }
+                    Phase3cCommand::Scene(_)
+                    | Phase3cCommand::UpdatePostShaderUniforms { .. }
                     | Phase3cCommand::UpdateRenderCamera { .. }
                     | Phase3cCommand::BindRenderCameraToHud { .. }
                     | Phase3cCommand::CameraVision { .. }
@@ -2765,6 +2781,7 @@ impl super::Host {
         }
         // A trapping shutdown retires through the gameplay-trap path instead.
         let _ = self.lifecycle_call(id, game.as_deref_mut(), GuestCall::Shutdown);
+        self.host_jobs.retire_mod(id);
         self.retire_owner(index, RetireReason::Unload);
         let module = &mut self.mods[index];
         if let Some(tier) = module.gameplay.take() {
@@ -2805,6 +2822,7 @@ impl super::Host {
     /// Start a new session: retire every live owner and rebind the running
     /// stores to fresh owners in the new epoch.
     pub(super) fn begin_session(&mut self) -> anyhow::Result<()> {
+        self.host_jobs.clear();
         self.session = SessionEpoch(
             self.session
                 .0

@@ -211,6 +211,7 @@ pub struct DevToolsSnapshot {
     pub handle_counts: Vec<OwnedHandleSummary>,
     pub total_handles: usize,
     pub interop: InteropInspectorSnapshot,
+    pub diagnostics: crate::runtime::RuntimeDiagnosticsSnapshot,
 }
 
 /// Script runtime selectable in the DevTools REPL console.

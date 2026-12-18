@@ -13,6 +13,10 @@ pub mod v03;
 pub mod v031;
 #[cfg(feature = "v04")]
 pub mod v04;
+#[cfg(feature = "v05")]
+pub mod v05;
+#[cfg(feature="v05")]
+pub mod jobs;
 
 #[doc(hidden)]
 #[allow(

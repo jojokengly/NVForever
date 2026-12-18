@@ -48,6 +48,7 @@ impl ScaffoldRuntime {
                 ApiVersion::V02,
                 ApiVersion::V03,
                 ApiVersion::V031,
+                ApiVersion::V05,
             ],
         }
     }
@@ -95,7 +96,7 @@ pub enum Cmd {
         id: String,
         #[arg(long, value_enum, default_value_t = ScaffoldRuntime::Wasm)]
         runtime: ScaffoldRuntime,
-        /// Code-mod API version (0.1, 0.2, 0.3, or 0.3.1; defaults to latest supported).
+        /// Code-mod API version (0.1, 0.2, 0.3, 0.3.1, or 0.5; defaults to latest supported).
         #[arg(long, value_name = "VERSION")]
         api: Option<String>,
     },
@@ -366,6 +367,7 @@ fn api_hint(raw: &str) -> Option<&'static str> {
         "2" | "0.2" | "0.2.0" => Some("0.2"),
         "3" | "0.3" | "0.3.0" => Some("0.3"),
         "0.3.1" => Some("0.3.1"),
+        "5" | "0.5" | "0.5.0" => Some("0.5"),
         _ => None,
     }
 }
@@ -418,6 +420,13 @@ fn scaffold_rust_guest(api: ApiVersion, prefix: &str) -> String {
             )
             .replace("impl CodeMod for MyMod", "impl CodeModV03 for MyMod")
             .replace("export_codemod!(MyMod);", "export_codemod_v03!(MyMod);"),
+        ApiVersion::V05 => base
+            .replace(
+                "export_codemod, log, script, storage, CallCtx, CodeMod, Event, Value,",
+                "export_codemod_v04, log, script, storage, v05::CodeModV04, CallCtx, Event, Value,",
+            )
+            .replace("impl CodeMod for MyMod", "impl CodeModV04 for MyMod")
+            .replace("export_codemod!(MyMod);", "export_codemod_v04!(MyMod);"),
         // Not offered by `codemod new` (`ScaffoldRuntime::supported_apis`); `resolve_api`
         // refuses it before a scaffold is written.
         ApiVersion::V04 => unreachable!("codemod new does not scaffold API 0.4"),
@@ -506,6 +515,9 @@ fn scaffold_in(
         ApiVersion::V03 | ApiVersion::V031 => {
             "path = \"sdk\", version = \"0.1.0\", default-features = false, features = [\"v03\"]"
         }
+        ApiVersion::V05 => {
+            "path = \"sdk\", version = \"0.1.0\", default-features = false, features = [\"v05\"]"
+        }
         ApiVersion::V04 => unreachable!("codemod new does not scaffold API 0.4"),
     };
     let cargo = include_str!("../../../templates/codemod-rust-template/Cargo.toml").replace(
@@ -560,6 +572,22 @@ fn scaffold_in(
             include_str!("../../nvforever-codemod/src/v03.rs"),
         ),
         (
+            "sdk/src/v031.rs",
+            include_str!("../../nvforever-codemod/src/v031.rs"),
+        ),
+        (
+            "sdk/src/v04.rs",
+            include_str!("../../nvforever-codemod/src/v04.rs"),
+        ),
+        (
+            "sdk/src/v05.rs",
+            include_str!("../../nvforever-codemod/src/v05.rs"),
+        ),
+        (
+            "sdk/src/jobs.rs",
+            include_str!("../../nvforever-codemod/src/jobs.rs"),
+        ),
+        (
             "sdk/wit/world.wit",
             include_str!("../../nvforever-codemod/wit/world.wit"),
         ),
@@ -594,6 +622,54 @@ fn scaffold_in(
         (
             "sdk/wit-v03/deps/api-0.2.0/world.wit",
             include_str!("../../nvforever-codemod/wit-v03/deps/api-0.2.0/world.wit"),
+        ),
+        (
+            "sdk/wit-v031/world.wit",
+            include_str!("../../nvforever-codemod/wit-v031/world.wit"),
+        ),
+        (
+            "sdk/wit-v031/sdk.wit",
+            include_str!("../../nvforever-codemod/wit-v031/sdk.wit"),
+        ),
+        (
+            "sdk/wit-v031/deps/api-0.1.0/world.wit",
+            include_str!("../../nvforever-codemod/wit-v031/deps/api-0.1.0/world.wit"),
+        ),
+        (
+            "sdk/wit-v031/deps/api-0.2.0/world.wit",
+            include_str!("../../nvforever-codemod/wit-v031/deps/api-0.2.0/world.wit"),
+        ),
+        (
+            "sdk/wit-v031/deps/api-0.3.0/world.wit",
+            include_str!("../../nvforever-codemod/wit-v031/deps/api-0.3.0/world.wit"),
+        ),
+        (
+            "sdk/wit-v04/world.wit",
+            include_str!("../../nvforever-codemod/wit-v04/world.wit"),
+        ),
+        (
+            "sdk/wit-v04/sdk.wit",
+            include_str!("../../nvforever-codemod/wit-v04/sdk.wit"),
+        ),
+        (
+            "sdk/wit-v04/deps/api-0.1.0/world.wit",
+            include_str!("../../nvforever-codemod/wit-v04/deps/api-0.1.0/world.wit"),
+        ),
+        (
+            "sdk/wit-v04/deps/api-0.2.0/world.wit",
+            include_str!("../../nvforever-codemod/wit-v04/deps/api-0.2.0/world.wit"),
+        ),
+        (
+            "sdk/wit-v04/deps/api-0.3.0/world.wit",
+            include_str!("../../nvforever-codemod/wit-v04/deps/api-0.3.0/world.wit"),
+        ),
+        (
+            "sdk/wit-v04/deps/api-0.3.1/world.wit",
+            include_str!("../../nvforever-codemod/wit-v04/deps/api-0.3.1/world.wit"),
+        ),
+        (
+            "sdk/wit-v05/world.wit",
+            include_str!("../../nvforever-codemod/wit-v05/world.wit"),
         ),
     ];
     std::fs::create_dir(&folder).with_context(|| folder.display().to_string())?;

@@ -1,0 +1,77 @@
+package nvforever:api@0.5.0;
+
+/// Additive gameplay imports. Scene IDs are opaque, generation-checked and
+/// valid only while their original model is live. Coordinates are game units.
+interface scene {
+    record vector { x: f32, y: f32, z: f32 }
+    record pose { pos: vector, right: vector, forward: vector, up: vector }
+    record bounds { min: vector, max: vector }
+    record model-info {
+        id: u64, frame: u64, reference: u32, form: u32, asset: string,
+        editor-id: string, scoped: bool, drawn: bool, aiming: bool,
+        optic: option<u64>, sight: option<u64>, radius: f32, mods: u32,
+    }
+    record node-info {
+        id: u64, parent: option<u64>, name: string, mesh: bool,
+        local: pose, %world: pose, camera: pose, extent: option<bounds>,
+    }
+    record socket {
+        name: string, pos: vector, forward: vector, up: vector, radius: f32,
+    }
+    record hit { node: u64, distance: f32, point: vector, normal: vector }
+    enum binding-kind { surface, camera, optic, prop }
+    record constraint {
+        kind: binding-kind, handle: u64, model: u64, node: u64,
+        offset: vector, priority: s32,
+    }
+    /// Reference 0x14 selects the first-person weapon. First query subscribes
+    /// to final poses. A missing or unstreamed model yields none.
+    model: func(reference: u32) -> result<option<model-info>, string>;
+    unwatch: func(reference: u32) -> result<_, string>;
+    nodes: func(model-id: u64, start: u32, count: u32) -> result<list<node-info>, string>;
+    find: func(model-id: u64, name: string) -> result<option<node-info>, string>;
+    node: func(model-id: u64, node-id: u64) -> result<node-info, string>;
+    raycast: func(model-id: u64, origin: vector, direction: vector, distance: f32) -> result<option<hit>, string>;
+    define: func(asset: string, point: socket) -> result<_, string>;
+    undefine: func(asset: string, name: string) -> result<_, string>;
+    bind: func(spec: constraint) -> result<_, string>;
+    unbind: func(kind: binding-kind, handle: u64) -> result<_, string>;
+    bound: func(kind: binding-kind, handle: u64) -> result<bool, string>;
+}
+
+/// Cooperative job fuel-guard and diagnostics telemetry.
+interface jobs {
+    enum job-status { queued, running, yielded, completed, cancelled, failed }
+    record job-snapshot {
+        id: u64,
+        name: string,
+        priority: s32,
+        status: job-status,
+        steps-run: u64,
+        work-units: u64,
+    }
+    record job-metrics {
+        active-jobs: u32,
+        max-jobs: u32,
+        steps-last-tick: u32,
+        work-last-tick: u32,
+        work-quota-per-tick: u32,
+        max-steps-per-tick: u32,
+        total-steps: u64,
+        total-work-units: u64,
+        completed-jobs: u64,
+        cancelled-jobs: u64,
+        failed-jobs: u64,
+        throttled-ticks: u64,
+        fuel-guarded-ticks: u64,
+    }
+    /// Remaining frame fuel above the host reserve at call start (0 when guarded).
+    fuel-headroom: func() -> u64;
+    /// Publish current guest job scheduler metrics and active job snapshots for F8 diagnostics.
+    sync-telemetry: func(metrics: job-metrics, active: list<job-snapshot>);
+}
+
+world scene-host {
+    import scene;
+    import jobs;
+}

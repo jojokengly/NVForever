@@ -34,13 +34,16 @@ mod bridge;
 mod epoch;
 mod extensions;
 mod gameplay;
+mod jobs;
 mod ownership;
 mod persistence;
+mod profiling;
 mod script_host;
 mod v02;
 mod v03;
 mod v031;
 mod v04;
+mod v05;
 mod motion;
 pub(crate) mod motion_workers;
 pub use motion::{MotionCallError, MotionPrepared, PoseFinalized};
@@ -51,7 +54,18 @@ pub use ownership::{
     ScopeState, ScopeTarget,
 };
 pub use bridge::{ErrorCode, GuestError};
+pub use jobs::{
+    HostJobError, HostJobId, HostJobOutcome, HostJobSnapshot, HostJobSpec, HostJobStatus,
+    HostJobStepCtx, JobTickSummary, OwnerJobMetrics, OwnerJobQuota, DEFAULT_OWNER_STEPS_PER_TICK,
+    DEFAULT_OWNER_WORK_QUOTA_PER_TICK, JOB_FUEL_RESERVE, MAX_HOST_JOBS_GLOBAL,
+    MAX_HOST_JOBS_PER_OWNER, MAX_OWNER_STEPS_PER_TICK, MAX_OWNER_WORK_QUOTA_PER_TICK,
+};
 pub use persistence::MAX_STORAGE_BYTES;
+pub use profiling::{
+    CallKind, CrossModDiagnostic, DiagnosticCategory, DiagnosticSeverity, GlobalBudgetTotals,
+    ModResourceBudgetSnapshot, ModRuntimeStatusSnapshot, RuntimeDiagnosticsSnapshot,
+    TierMetricSnapshot, BUDGET_WARNING_PCT,
+};
 mod visual;
 pub use visual::{
     BoneRotation, BoneTransform, NifDataHost, RaycastHit, VisualBonesHost, VisualHost,
@@ -295,6 +309,10 @@ struct Data {
     kernels: crate::motion_kernels::Matrices,
     /// `anim-events` keys of the motion call running now; `None` outside one.
     keys: Option<crate::phase4a::CallBuffer>,
+    /// Remaining frame fuel recorded at the start of the active gameplay call.
+    call_start_frame_fuel: u64,
+    /// Latest guest-reported cooperative job telemetry for F8 diagnostics.
+    guest_jobs: jobs::GuestJobTelemetry,
 }
 
 impl types::Host for Data {}
@@ -444,6 +462,7 @@ fn finish_interop_linker(mut linker: Linker<Data>) -> Result<Linker<Data>> {
 /// and the motion interfaces (docs/design/code-mods-0.4-animation.md).
 fn v04_linker(engine: &Engine) -> Result<Linker<Data>> {
     let mut linker = Linker::new(engine);
+    v05::SceneHost::add_to_linker::<_, HasSelf<_>>(&mut linker, |data| data)?;
     v04::CodeModHostV04::add_to_linker::<_, HasSelf<_>>(&mut linker, |data| data)?;
     finish_interop_linker(linker)
 }
@@ -527,6 +546,9 @@ pub struct Host {
     capture: Option<crate::motion_capture::Capture>,
     /// The most motion instances a mod runs (the player's Code Mods › Motion budget › Motion instances).
     motion_workers: usize,
+    host_jobs: jobs::HostJobRegistry,
+    last_tick_dt: f32,
+    host_jobs_stepped_frame: Option<u64>,
 }
 
 /// Owns the host borrow while a store runs. The active frame always ends
@@ -575,6 +597,7 @@ impl Drop for GameplayStore<'_> {
                 id: tier.store.data().instance_id,
             });
             let module = &mut host.mods[self.index];
+            let dead_mod_id = module.id.clone();
             host.saved.insert(
                 module.id.clone(),
                 persistence::snapshot_tier(&module.version, &tier),
@@ -590,6 +613,7 @@ impl Drop for GameplayStore<'_> {
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&module.id);
             host.registry.remove_mod(self.index);
+            host.host_jobs.retire_mod(&dead_mod_id);
         }
     }
 }
@@ -710,6 +734,9 @@ impl Host {
             tape: None,
             capture: None,
             motion_workers: 1,
+            host_jobs: jobs::HostJobRegistry::default(),
+            last_tick_dt: 0.0,
+            host_jobs_stepped_frame: None,
         })
     }
 
@@ -1087,7 +1114,7 @@ impl Host {
         // Trusted bundled script hosts import the unified 0.3 world and gate 0.2/0.3
         // APIs at runtime on `codemod.api-version()` (with host defense-in-depth).
         // Untrusted Wasm components are strictly checked against their manifest API.
-        let import_api = if is_script_host { ApiVersion::V04 } else { api };
+        let import_api = if is_script_host { ApiVersion::V05 } else { api };
         let ty = component.component_type();
         let mut imports = Vec::new();
         let mut legacy_remove = false;
@@ -1151,6 +1178,16 @@ impl Host {
                     .map(|f| f.as_deref())
                     .chain((functions.is_empty() && !type_only).then_some(None))
                 {
+                    if interface=="scene" {
+                        ensure!(manifest.permissions.contains("game.read"),"scene requires game.read");
+                        if matches!(function,Some("define"|"undefine")){
+                            ensure!(manifest.permissions.contains("anim.play"),"scene definitions require anim.play");
+                        }
+                        if matches!(function,Some("bind"|"unbind"|"bound")){
+                            ensure!(manifest.permissions.contains("render.rtt") || manifest.permissions.contains("vfx.draw"),
+                                "scene bindings require render.rtt or vfx.draw");
+                        }
+                    }
                     let perms = capabilities::import_any_permissions(interface, function);
                     if !perms.is_empty() {
                         for &permission in perms {
@@ -1246,7 +1283,7 @@ impl Host {
                         .map_err(|e| e.context("validate code-mod lifecycle exports"))?,
                 )
             }
-            (ApiVersion::V04, false) | (_, true) => {
+            (ApiVersion::V04 | ApiVersion::V05, false) | (_, true) => {
                 let linker = if is_script_host {
                     &self.script_linker_v04
                 } else {
@@ -1453,6 +1490,7 @@ impl Host {
         });
         self.generations.insert(id.clone(), generation);
         if let Some(index) = existing {
+            self.host_jobs.retire_mod(id);
             let module = &mut self.mods[index];
             if let Some(tier) = module.gameplay.take() {
                 tier.store.data().scope.retire(RetireReason::Reload);
@@ -1631,6 +1669,10 @@ impl Host {
             .map(|i| self.mods[i].telemetry.clone())
             .unwrap_or_default();
         telemetry.fault_reason = None;
+        let mut profiling = existing
+            .map(|i| self.mods[i].profiling.clone())
+            .unwrap_or_default();
+        profiling.reset_for_reload(gameplay.init_us, gameplay.init_fuel);
         let module = RunningMod {
             id: id.clone(),
             name: manifest.name.clone(),
@@ -1649,6 +1691,7 @@ impl Host {
             frame_time: existing.map_or(Duration::ZERO, |i| self.mods[i].frame_time),
             last_frame_time: existing.map_or(Duration::ZERO, |i| self.mods[i].last_frame_time),
             telemetry,
+            profiling,
         };
         let at = match existing {
             Some(index) => {
@@ -1743,6 +1786,8 @@ impl Host {
                 audio_hook_categories: std::collections::BTreeSet::new(),
                 audio_clamp_warned: false,
                 limits,
+                call_start_frame_fuel: if side { 0 } else { FRAME_FUEL },
+                guest_jobs: jobs::GuestJobTelemetry::default(),
             },
         );
         store.limiter(|data| &mut data.limits);
@@ -1753,6 +1798,7 @@ impl Host {
             TierKind::Visual => VISUAL_HOSTCALL_FUEL,
         });
         store.set_fuel(INIT_FUEL)?;
+        let init_start = Instant::now();
         let instance = bridge.drive(
             self,
             game.as_deref_mut(),
@@ -1888,6 +1934,8 @@ impl Host {
         // from here on without an explicit reason is a host-drop backstop.
         store.data().scope.commit();
         store.data_mut().scope.reason = ownership::RetireReason::Dropped;
+        let init_fuel = INIT_FUEL.saturating_sub(store.get_fuel().unwrap_or(INIT_FUEL));
+        let init_us = init_start.elapsed().as_secs_f64() * 1_000_000.0;
         Ok(Tier {
             store,
             bindings,
@@ -1913,6 +1961,8 @@ impl Host {
             on_motion_prepare,
             on_pose_finalize,
             motion_calls: 0,
+            init_fuel,
+            init_us,
         })
     }
 
@@ -1988,6 +2038,7 @@ impl Host {
         let modifier_layers = scope.inspect_modifiers();
         let (handle_counts, total_handles) = scope.inspect_handles();
         let interop = scope.inspect_interop();
+        let diagnostics = self.build_runtime_diagnostics_with_scope(&scope, &interop);
         crate::phase3g::DevToolsSnapshot {
             dev_mode: self.dev_mode,
             mods,
@@ -1995,7 +2046,236 @@ impl Host {
             handle_counts,
             total_handles,
             interop,
+            diagnostics,
         }
+    }
+
+    /// Build a standalone 0.5.4 profiling, resource budget, and cross-mod
+    /// diagnostics snapshot.
+    pub fn runtime_diagnostics(&self) -> profiling::RuntimeDiagnosticsSnapshot {
+        let scope = ownership::lock(&self.scope);
+        let interop = scope.inspect_interop();
+        self.build_runtime_diagnostics_with_scope(&scope, &interop)
+    }
+
+    fn build_runtime_diagnostics_with_scope(
+        &self,
+        scope: &ownership::ScopeState,
+        interop: &crate::phase3g::InteropInspectorSnapshot,
+    ) -> profiling::RuntimeDiagnosticsSnapshot {
+        let inputs = self
+            .mods
+            .iter()
+            .enumerate()
+            .map(|(load_ordinal, module)| {
+                let status = if let Some(reason) = &module.telemetry.fault_reason {
+                    profiling::ModRuntimeStatusSnapshot::Faulted(reason.clone())
+                } else if module.gameplay.is_some() {
+                    profiling::ModRuntimeStatusSnapshot::Active
+                } else {
+                    profiling::ModRuntimeStatusSnapshot::Faulted("stopped".into())
+                };
+                let (memory_used_bytes, memory_cap_bytes) = module
+                    .gameplay
+                    .as_ref()
+                    .map(|t| {
+                        let limits = &t.store.data().limits;
+                        (limits.total.used.load(Ordering::Relaxed), limits.total.cap)
+                    })
+                    .unwrap_or((0, 0));
+                let storage_bytes = module
+                    .gameplay
+                    .as_ref()
+                    .map(|t| persistence::storage_size(&t.store.data().storage))
+                    .or_else(|| {
+                        self.saved
+                            .get(&module.id)
+                            .map(|s| persistence::storage_size(&s.storage))
+                    })
+                    .unwrap_or(0);
+                let event_filters = module
+                    .gameplay
+                    .as_ref()
+                    .map_or(0, |t| t.store.data().extensions.filter_count());
+                let hooks_mask = module
+                    .gameplay
+                    .as_ref()
+                    .map_or(0, |t| t.store.data().extensions.hooks);
+                let (audio_hook_registered, audio_categories) = module
+                    .gameplay
+                    .as_ref()
+                    .map(|t| {
+                        let d = t.store.data();
+                        (d.audio_hook_registered, d.audio_hook_categories.clone())
+                    })
+                    .unwrap_or_default();
+                let owner = module
+                    .gameplay
+                    .as_ref()
+                    .map(|t| t.store.data().scope.owner.clone());
+                let visual_active = module
+                    .visual
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_some();
+                let frame_fuel_remaining = module.frame_fuel;
+                let frame_fuel_used = FRAME_FUEL.saturating_sub(module.frame_fuel);
+                profiling::ModDiagInput {
+                    mod_id: module.id.clone(),
+                    name: module.name.clone(),
+                    load_ordinal,
+                    status,
+                    memory_used_bytes,
+                    memory_cap_bytes,
+                    storage_bytes,
+                    storage_cap_bytes: MAX_STORAGE_BYTES,
+                    event_filters,
+                    event_filters_cap: extensions::MAX_FILTERS,
+                    frame_fuel_used,
+                    frame_fuel_cap: FRAME_FUEL,
+                    frame_fuel_remaining,
+                    gameplay: module
+                        .profiling
+                        .gameplay
+                        .snapshot(module.gameplay.is_some(), module.telemetry.fault_reason.is_some()),
+                    visual: module.profiling.visual.snapshot(visual_active, false),
+                    audio: module.profiling.audio.snapshot(
+                        !module.audio_faulted
+                            && module.api >= ApiVersion::V031
+                            && module
+                                .gameplay
+                                .as_ref()
+                                .is_some_and(|t| t.store.data().permissions.contains("audio.control")),
+                        module.audio_faulted,
+                    ),
+                    motion: module
+                        .profiling
+                        .motion
+                        .snapshot(module.motion.is_some(), false),
+                    jobs: jobs::merge_owner_metrics(
+                        self.host_jobs.inspect_owner(&module.id),
+                        module.gameplay.as_ref().map(|t| &t.store.data().guest_jobs),
+                    ),
+                    hooks_mask,
+                    audio_hook_registered,
+                    audio_categories,
+                    init_us: module.profiling.init_us,
+                    init_fuel: module.profiling.init_fuel,
+                    hook_calls: module.profiling.hook_calls,
+                    function_calls: module.profiling.function_calls,
+                    interop_calls: module.profiling.interop_calls,
+                    fuel_throttled_frames: module.profiling.fuel_throttled_frames,
+                    owner,
+                }
+            })
+            .collect();
+        let mut active_jobs = self.host_jobs.snapshot_active();
+        for module in &self.mods {
+            if let Some(tier) = &module.gameplay {
+                let guest = &tier.store.data().guest_jobs;
+                if guest.synced && !guest.active.is_empty() {
+                    active_jobs.extend(guest.active.iter().cloned());
+                }
+            }
+        }
+        active_jobs.sort_by(|a, b| {
+            b.priority
+                .cmp(&a.priority)
+                .then_with(|| a.mod_id.cmp(&b.mod_id))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        profiling::build_runtime_diagnostics(inputs, scope, interop, active_jobs)
+    }
+
+    /// Spawn a host-scheduled cooperative job scoped to `mod_id`'s live gameplay generation.
+    pub fn spawn_host_job(
+        &mut self,
+        mod_id: &str,
+        spec: jobs::HostJobSpec,
+        step: impl FnMut(&jobs::HostJobStepCtx) -> jobs::HostJobOutcome + Send + 'static,
+    ) -> std::result::Result<jobs::HostJobId, jobs::HostJobError> {
+        let owner = self
+            .mods
+            .iter()
+            .find(|m| m.id == mod_id)
+            .and_then(|m| m.gameplay.as_ref())
+            .map(|t| t.store.data().scope.owner.clone())
+            .ok_or(jobs::HostJobError::NotFound)?;
+        self.host_jobs.spawn(&owner, spec, step)
+    }
+
+    /// Cancel an active host-scheduled cooperative job owned by `mod_id`.
+    pub fn cancel_host_job(
+        &mut self,
+        mod_id: &str,
+        id: jobs::HostJobId,
+    ) -> std::result::Result<bool, jobs::HostJobError> {
+        let owner = self
+            .mods
+            .iter()
+            .find(|m| m.id == mod_id)
+            .and_then(|m| m.gameplay.as_ref())
+            .map(|t| t.store.data().scope.owner.clone())
+            .ok_or(jobs::HostJobError::NotFound)?;
+        self.host_jobs.cancel(&owner, id)
+    }
+
+    /// Configure per-owner tick step and work-unit quotas for host cooperative jobs.
+    pub fn set_host_job_quota(
+        &mut self,
+        mod_id: &str,
+        max_steps_per_tick: u32,
+        work_quota_per_tick: u32,
+    ) -> std::result::Result<(), jobs::HostJobError> {
+        self.host_jobs
+            .set_owner_quota(mod_id, max_steps_per_tick, work_quota_per_tick)
+    }
+
+    /// Step host-scheduled cooperative jobs for one tick while enforcing each
+    /// mod's remaining `frame_fuel` against [`jobs::JOB_FUEL_RESERVE`].
+    pub fn step_host_jobs(&mut self, dt: f32) -> jobs::JobTickSummary {
+        self.host_jobs_stepped_frame = Some(self.time.frame);
+        if dt.is_finite() && dt > 0.0 {
+            self.last_tick_dt = dt;
+        }
+        let mods = &self.mods;
+        self.host_jobs.step_tick(self.time.frame, dt, |mod_id| {
+            mods.iter()
+                .find(|m| m.id == mod_id && m.gameplay.is_some())
+                .map_or(0, |m| m.frame_fuel)
+        })
+    }
+
+    /// Count all queued host and guest cooperative jobs, including deferred work.
+    pub fn host_job_count(&self) -> usize {
+        let guest_count: usize = self
+            .mods
+            .iter()
+            .filter_map(|m| m.gameplay.as_ref())
+            .map(|t| t.store.data().guest_jobs.metrics.active_jobs)
+            .sum();
+        self.host_jobs.active_count().saturating_add(guest_count)
+    }
+
+    /// Return a job only to the generation which scheduled it.
+    pub fn host_job_status(&self, owner: &crate::modifiers::OwnerScope, id: jobs::HostJobId) -> Option<jobs::HostJobSnapshot> {
+        self.host_jobs.status(owner, id)
+    }
+
+    /// Cancel an exact generation without disturbing a replacement instance.
+    pub fn cancel_owner_jobs(&mut self, owner: &crate::modifiers::OwnerScope) -> usize {
+        self.host_jobs.retire_owner(owner)
+    }
+
+    /// Snapshot per-mod host and guest cooperative job metrics.
+    pub fn host_job_metrics(&self, mod_id: &str) -> jobs::OwnerJobMetrics {
+        let guest = self
+            .mods
+            .iter()
+            .find(|m| m.id == mod_id)
+            .and_then(|m| m.gameplay.as_ref())
+            .map(|t| &t.store.data().guest_jobs);
+        jobs::merge_owner_metrics(self.host_jobs.inspect_owner(mod_id), guest)
     }
 
     /// Evaluate a sandboxed Luau snippet in the DevTools REPL.
@@ -2065,6 +2345,7 @@ impl Host {
                     runtime.label()
                 ));
             }
+            let call_start_frame_fuel = self.mods[index].frame_fuel;
             let Some(mut tier) = self.mods[index].gameplay.take() else {
                 return Err(format!("mod '{target_id}' gameplay instance is not active"));
             };
@@ -2073,6 +2354,7 @@ impl Host {
                 return Err("bundled script host does not export eval-repl".into());
             }
             tier.set_time(self.time);
+            tier.store.data_mut().call_start_frame_fuel = call_start_frame_fuel;
             let mut running = GameplayStore {
                 frame: CallFrame::new(self, index),
                 index,
@@ -2172,6 +2454,8 @@ impl Host {
             self.script_engine,
             Data {
                 id: scratch_id.clone(),
+                call_start_frame_fuel: FRAME_FUEL,
+                guest_jobs: jobs::GuestJobTelemetry::default(),
                 api: ApiVersion::V04,
                 scope: ownership::TierScope::new(
                     Arc::new(Mutex::new(ScopeState::default())),
@@ -2718,6 +3002,9 @@ impl Host {
 
     pub fn gameplay_frame(&mut self, game: &mut Game<'_>) {
         self.run_stage(game, || GuestCall::Tick);
+        if self.host_jobs_stepped_frame != Some(self.time.frame) {
+            let _ = self.step_host_jobs(self.last_tick_dt);
+        }
         self.drain_interop_topic_events(Some(game));
     }
 
@@ -2759,6 +3046,7 @@ impl Host {
             for module in &mut self.mods {
                 module.frame_fuel = FRAME_FUEL;
                 module.telemetry.begin_frame();
+                module.profiling.begin_frame();
                 if self.engine_frame.is_none() {
                     module.last_frame_time = std::mem::take(&mut module.frame_time);
                 }
@@ -2871,6 +3159,7 @@ impl Host {
             let _ = self.lifecycle_call(&id, game.as_deref_mut(), GuestCall::Shutdown);
         }
         self.saved = self.snapshot();
+        self.host_jobs.clear();
         for module in &self.mods {
             module.retire(RetireReason::Shutdown);
         }
@@ -3141,6 +3430,7 @@ impl Host {
         call: GuestCall<'_>,
         budget: u64,
     ) -> (std::result::Result<Vec<u8>, types::Error>, u64) {
+        let call_start_frame_fuel = self.mods[index].frame_fuel.min(budget);
         let Some(mut tier) = self.mods[index].gameplay.take() else {
             return (
                 Err(gameplay::error(
@@ -3151,6 +3441,7 @@ impl Host {
             );
         };
         tier.set_time(self.time);
+        tier.store.data_mut().call_start_frame_fuel = call_start_frame_fuel;
         let mut running = GameplayStore {
             frame: CallFrame::new(self, index),
             index,
@@ -3170,12 +3461,17 @@ impl Host {
         });
         let used = budget.saturating_sub(tier.store.get_fuel().unwrap_or(0));
         let elapsed = start.elapsed();
+        let elapsed_us = elapsed.as_secs_f64() * 1_000_000.0;
         let module = &mut running.frame.host.mods[index];
         module.frame_fuel = module.frame_fuel.saturating_sub(used);
         module.frame_time += elapsed;
+        module.telemetry.record_call(elapsed_us, used, false, false);
+        if budget == 0 {
+            module.profiling.record_fuel_throttle();
+        }
         module
-            .telemetry
-            .record_call(elapsed.as_secs_f64() * 1_000_000.0, used, false, false);
+            .profiling
+            .record_gameplay(elapsed_us, used, profiling::CallKind::Interop);
         match result {
             Ok(bridge::GuestOutput::InteropCall(Ok(bytes))) => {
                 if let Err(msg) =
@@ -3241,8 +3537,10 @@ impl Host {
             .gameplay
             .take()
             .context("gameplay instance is unavailable")?;
+        let call_start_frame_fuel = module.frame_fuel;
         let budget = CALL_FUEL.min(module.frame_fuel);
         tier.set_time(self.time);
+        tier.store.data_mut().call_start_frame_fuel = call_start_frame_fuel;
         let mut running = GameplayStore {
             frame: CallFrame::new(self, index),
             index,
@@ -3261,7 +3559,21 @@ impl Host {
                     | GuestCall::EventV03(_)
                     | GuestCall::PipboyInput(_)
                     | GuestCall::EventV031(_)
+                    | GuestCall::EventV04(_)
             );
+        let call_kind = if is_tick {
+            profiling::CallKind::Tick
+        } else if is_event {
+            profiling::CallKind::Event
+        } else {
+            match call {
+                GuestCall::Hook(..) => profiling::CallKind::Hook,
+                GuestCall::Function { .. } => profiling::CallKind::Function,
+                GuestCall::Config(_) => profiling::CallKind::Config,
+                GuestCall::Shutdown => profiling::CallKind::Shutdown,
+                _ => profiling::CallKind::Other,
+            }
+        };
         let start = Instant::now();
         let result = contain_host_panic(|| {
             tier.store.set_fuel(budget)?;
@@ -3279,15 +3591,17 @@ impl Host {
         });
         let used = budget - tier.store.get_fuel()?;
         let elapsed = start.elapsed();
+        let elapsed_us = elapsed.as_secs_f64() * 1_000_000.0;
         let module = &mut running.frame.host.mods[index];
         module.frame_fuel -= used;
         module.frame_time += elapsed;
-        module.telemetry.record_call(
-            elapsed.as_secs_f64() * 1_000_000.0,
-            used,
-            is_tick,
-            is_event,
-        );
+        module
+            .telemetry
+            .record_call(elapsed_us, used, is_tick, is_event);
+        if budget == 0 {
+            module.profiling.record_fuel_throttle();
+        }
+        module.profiling.record_gameplay(elapsed_us, used, call_kind);
         match result {
             Ok(value) => {
                 module.gameplay = running.tier.take();
@@ -3332,30 +3646,44 @@ impl Host {
         let first = self.visual_start;
         self.visual_start = (first + 1) % count;
         for offset in 0..count {
-            let module = &self.mods[(first + offset) % count];
-            let mut visual = module.visual.lock().unwrap();
-            let Some(tier) = visual.as_mut() else {
-                continue;
-            };
+            let idx = (first + offset) % count;
             if budget.saturating_sub(elapsed()) < EPOCH_PERIOD * VISUAL_TARGET_EPOCHS as u32 {
                 break;
             }
-            tier.set_time(self.time);
-            tier.store.data().scope.begin();
-            let result = {
-                let _epoch = ticker.enter();
-                let epochs = self.visual_epochs;
-                contain_host_panic(|| Ok(tier.call_visual(dt, epochs)?))
+            let (call_us, call_fuel, faulted) = {
+                let module = &self.mods[idx];
+                let mut visual = module.visual.lock().unwrap();
+                let Some(tier) = visual.as_mut() else {
+                    continue;
+                };
+                tier.set_time(self.time);
+                tier.store.data().scope.begin();
+                let call_start = Instant::now();
+                let result = {
+                    let _epoch = ticker.enter();
+                    let epochs = self.visual_epochs;
+                    contain_host_panic(|| Ok(tier.call_visual(dt, epochs)?))
+                };
+                let call_us = call_start.elapsed().as_secs_f64() * 1_000_000.0;
+                let call_fuel = u64::MAX.saturating_sub(tier.store.get_fuel().unwrap_or(u64::MAX));
+                let faulted = match result {
+                    Ok(()) => {
+                        tier.store.data().scope.commit();
+                        false
+                    }
+                    Err(e) => {
+                        tracing::error!("codemod[{}]: visual tier stopped: {e:?}", module.id);
+                        // Rolls back the staged call, then retires the visual scope only.
+                        tier.store.data().scope.retire(RetireReason::VisualFault);
+                        *visual = None;
+                        true
+                    }
+                };
+                (call_us, call_fuel, faulted)
             };
-            match result {
-                Ok(()) => tier.store.data().scope.commit(),
-                Err(e) => {
-                    tracing::error!("codemod[{}]: visual tier stopped: {e:?}", module.id);
-                    // Rolls back the staged call, then retires the visual scope only.
-                    tier.store.data().scope.retire(RetireReason::VisualFault);
-                    *visual = None;
-                }
-            }
+            self.mods[idx]
+                .profiling
+                .record_visual(call_us, call_fuel, faulted);
         }
     }
 
@@ -3478,11 +3806,12 @@ impl Host {
                     tier.store.epoch_deadline_trap();
                 }
                 tier.store.set_epoch_deadline(u64::MAX / 2);
+                let audio_fuel = u64::MAX.saturating_sub(tier.store.get_fuel().unwrap_or(u64::MAX));
                 let _ = tier.store.set_fuel(prev_fuel);
                 match outcome {
                     Ok(edits) => {
                         tier.store.data().scope.commit();
-                        Ok(edits)
+                        Ok((edits, audio_fuel))
                     }
                     Err(e) => {
                         tier.store.data().scope.rollback();
@@ -3492,12 +3821,17 @@ impl Host {
             };
 
             let Some(tier) = self.mods[index].gameplay.as_mut() else { continue };
+            let audio_start = Instant::now();
             let result = {
                 let _epoch = ticker.enter();
                 contain_host_panic(|| run_on_tier(tier))
             };
+            let audio_us = audio_start.elapsed().as_secs_f64() * 1_000_000.0;
             match result {
-                Ok(edits) => {
+                Ok((edits, audio_fuel)) => {
+                    self.mods[index]
+                        .profiling
+                        .record_audio(audio_us, audio_fuel, false);
                     for (slot, decision) in edits {
                         started[slot].built_in = decision;
                         modified_ids.insert(started[slot].info.id);
@@ -3508,6 +3842,9 @@ impl Host {
                         "codemod[{mod_id}]: audio-decide fault/overrun (2ms budget); disabling audio callbacks and releasing overrides: {err:?}"
                     );
                     self.mods[index].audio_faulted = true;
+                    self.mods[index]
+                        .profiling
+                        .record_audio(audio_us, 0, true);
                     self.mods[index]
                         .telemetry
                         .record_fault(format!("audio-decide: {err:#}"));
@@ -3570,6 +3907,8 @@ struct Tier {
     /// Motion calls made on this instance (the first gets
     /// [`crate::phase4a::FIRST_MOTION_CALL_BUDGET_MS`]).
     motion_calls: u64,
+    init_fuel: u64,
+    init_us: f64,
 }
 
 impl Tier {
@@ -3631,6 +3970,7 @@ struct RunningMod {
     frame_time: Duration,
     last_frame_time: Duration,
     telemetry: crate::phase3g::ModTelemetryTracker,
+    profiling: profiling::ModProfilingTracker,
 }
 
 impl RunningMod {
@@ -3712,6 +4052,9 @@ mod m3a_tests;
 
 #[cfg(test)]
 mod script_host_tests;
+
+#[cfg(test)]
+mod jobs_profiling_tests;
 
 #[cfg(test)]
 mod visual_tests;

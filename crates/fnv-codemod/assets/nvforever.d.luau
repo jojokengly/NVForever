@@ -1,5 +1,5 @@
 --!strict
--- NVForever Code Mods Luau API Type Declarations (API 0.1 + API 0.2)
+-- NVForever Code Mods Luau API Type Declarations (API 0.1 through API 0.5)
 -- Point luau-lsp at this file (definitionFiles) for full autocomplete & typechecking.
 
 export type FormId = number
@@ -1079,7 +1079,9 @@ type RenderCameraSpec = {
     camera_key: string,
     pos: Vec3,
     rot: Quat,
+    -- Deg: 15..=120 on 0.3-0.4; 1..=120 on 0.5.
     fov_deg: number,
+    -- Pixels: 64..=512 on 0.3-0.4; 64..=2048 on 0.5.
     width: number,
     height: number,
     update_hz: number,
@@ -1749,9 +1751,174 @@ export type DialogueSceneSpec = {
     allow_escape: boolean?,
 }
 
+--- API 0.5: Live Scene Inspection & Model/Surface/Optic Bindings (game.read; render.rtt / vfx.draw / anim.play) ---
+
+export type SceneBindingKind = "surface" | "camera" | "optic" | "prop"
+
+export type SceneError = {
+    code: "scene",
+    message: string,
+}
+
+export type ScenePose = {
+    pos: Vec3,
+    right: Vec3,
+    forward: Vec3,
+    up: Vec3,
+}
+
+export type SceneBounds = {
+    min: Vec3,
+    max: Vec3,
+}
+
+export type SceneModelInfo = {
+    id: string,
+    frame: number,
+    reference: number,
+    form: number,
+    asset: string,
+    editor_id: string,
+    scoped: boolean,
+    drawn: boolean,
+    aiming: boolean,
+    optic: string?,
+    sight: string?,
+    radius: number,
+    mods: number,
+}
+
+export type SceneNodeInfo = {
+    id: string,
+    parent: string?,
+    name: string,
+    mesh: boolean,
+    ["local"]: ScenePose,
+    world: ScenePose,
+    camera: ScenePose,
+    extent: SceneBounds?,
+}
+
+export type SceneSocket = {
+    name: string,
+    pos: Vec3,
+    forward: Vec3,
+    up: Vec3,
+    radius: number,
+}
+
+export type SceneHit = {
+    node: string,
+    distance: number,
+    point: Vec3,
+    normal: Vec3,
+}
+
+-- Also exposed as nvf.scene when api = "0.5". Model/node IDs are 16-hex opaque strings.
+declare scene: {
+    -- Query a live reference (default 0x14 = first-person weapon); first call watches pose updates.
+    model: (reference: number?) -> (SceneModelInfo?, SceneError?),
+    unwatch: (reference: number) -> (boolean?, SceneError?),
+    node: (model_id: string, node_id: string) -> (SceneNodeInfo?, SceneError?),
+    find: (model_id: string, name: string) -> (SceneNodeInfo?, SceneError?),
+    nodes: (model_id: string, start: number?, count: number?) -> ({ SceneNodeInfo }?, SceneError?),
+    raycast: (model_id: string, origin: Vec3, direction: Vec3, distance: number) -> (SceneHit?, SceneError?),
+    -- Define or remove a model-local socket such as "optic" (requires anim.play).
+    define: (asset: string, point: SceneSocket) -> (boolean?, SceneError?),
+    undefine: (asset: string, name: string) -> (boolean?, SceneError?),
+    -- Bind a RenderCamera ("surface"|"camera"|"optic", render.rtt) or MeshInstance ("prop", vfx.draw).
+    bind: (kind: SceneBindingKind, handle: RenderFxOwnedHandle | OwnedHandle, model_id: string, node_id: string, offset: Vec3?, priority: number?) -> (boolean?, SceneError?),
+    unbind: (kind: SceneBindingKind, handle: RenderFxOwnedHandle | OwnedHandle) -> (boolean?, SceneError?),
+    bound: (kind: SceneBindingKind, handle: RenderFxOwnedHandle | OwnedHandle) -> (boolean?, SceneError?),
+}
+
+export type SceneApi = typeof(scene)
+
+--- API 0.5: Resumable Cooperative Job Scheduler ---
+
+export type JobStatus = "queued" | "running" | "yielded" | "completed" | "cancelled" | "failed"
+
+export type JobStepCtx = {
+    id: number,
+    dt: number,
+    step: number,
+    remaining_work_quota: number,
+    remaining_steps: number,
+}
+
+export type JobStepOutcome = nil | boolean | number | "done" | "complete" | "completed" | "yield" | "fail" | "error" | {
+    status: ("done" | "complete" | "completed" | "yield" | "fail" | "error")?,
+    work: number?,
+    error: string?,
+}
+
+export type JobSpec = {
+    name: string?,
+    priority: number?,
+    work_quota: number?,
+    max_steps: number?,
+    auto_subscribe_tick: boolean?,
+    state: any?,
+}
+
+export type JobInfo = {
+    id: number,
+    name: string,
+    priority: number,
+    status: JobStatus,
+    steps_run: number,
+    work_units: number,
+    error: string?,
+}
+
+export type JobStats = {
+    active: number,
+    max_jobs: number,
+    steps_last_tick: number,
+    work_last_tick: number,
+    work_quota_per_tick: number,
+    max_steps_per_tick: number,
+    total_steps: number,
+    total_work_units: number,
+    completed_total: number,
+    cancelled_total: number,
+    failed_total: number,
+    throttled_ticks: number,
+    fuel_guarded_ticks: number,
+    fuel_headroom: number,
+}
+
+export type JobQuotaUpdate = {
+    max_steps_per_tick: number?,
+    work_quota_per_tick: number?,
+}
+
+export type JobError = {
+    code: ErrorCode,
+    message: string,
+}
+
+export type JobCallback = ((ctx: JobStepCtx) -> (JobStepOutcome, any?)) | ((state: any, ctx: JobStepCtx) -> (JobStepOutcome, any?))
+
+-- Also exposed as nvf.jobs when api = "0.5". Auto-subscribes Event::Tick(dt) by default.
+declare jobs: {
+    spawn: (spec_or_fn: JobSpec | JobCallback | thread, fn_or_thread: (JobCallback | thread)?) -> (number?, JobError?),
+    cancel: (job_id: number) -> boolean,
+    cancel_all: () -> number,
+    status: (job_id: number) -> JobInfo?,
+    list: () -> { JobInfo },
+    stats: () -> JobStats,
+    set_quota: (spec: JobQuotaUpdate) -> (boolean?, JobError?),
+    step: (dt: number?) -> number,
+}
+
+export type JobsApi = typeof(jobs)
+
 declare nvf: {
     hud_overlay: typeof(hud_overlay),
     combat: typeof(combat),
+    scene: typeof(scene),
+    jobs: typeof(jobs),
     radio_audio: {
         register_radio_station: (spec: RadioStationSpec) -> (number?, HostError?),
         unregister_radio_station: (handle: number) -> (boolean?, HostError?),

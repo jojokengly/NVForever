@@ -283,7 +283,14 @@ macro_rules! export_codemod_v04 {
                 <$guest as $crate::v04::CodeModV04>::init()
             }
             fn on_event(event: $crate::Event) {
+                let tick_dt = match &event {
+                    $crate::Event::Tick(dt) => Some(*dt),
+                    _ => None,
+                };
                 <$guest as $crate::v04::CodeModV04>::on_event(event);
+                if let Some(dt) = tick_dt {
+                    $crate::v04::tick_jobs(&$crate::Event::Tick(dt));
+                }
             }
             fn on_event_v02(event: $crate::v02::EventV02) {
                 <$guest as $crate::v04::CodeModV04>::on_event_v02(event);
@@ -332,6 +339,7 @@ macro_rules! export_codemod_v04 {
                 <$guest as $crate::v04::CodeModV04>::on_config_changed(&key);
             }
             fn on_shutdown() {
+                $crate::v04::clear_jobs();
                 <$guest as $crate::v04::CodeModV04>::on_shutdown();
             }
             fn on_motion_prepare(
@@ -383,4 +391,15 @@ mod tests {
         assert_eq!(API_VERSION, "0.4");
         assert!(PoseOut::full(7, Vec::new()).mask.is_empty());
     }
+}
+
+#[doc(hidden)]
+pub fn tick_jobs(_event: &crate::Event) {
+    #[cfg(feature = "v05")]
+    if let crate::Event::Tick(dt) = _event { crate::jobs::tick(*dt); }
+}
+#[doc(hidden)]
+pub fn clear_jobs() {
+    #[cfg(feature = "v05")]
+    crate::jobs::clear();
 }

@@ -373,15 +373,18 @@ impl Host {
             return Err(MotionCallError::NoBudget);
         };
         let started = Instant::now();
-        let (result, buffer) = {
+        let (result, buffer, fuel_used) = {
             let _epoch = ticker.enter();
             run_on_tier(tier, time, epochs, actors, call)
         };
+        let elapsed_us = started.elapsed().as_secs_f64() * 1_000_000.0;
+        let overrun = match &result {
+            Ok(_) => note_overrun(&module.id, &mut module.motion_overruns, started.elapsed(), budget),
+            Err(_) => true,
+        };
+        module.profiling.record_motion(elapsed_us, fuel_used, overrun);
         match result {
-            Ok(value) => {
-                note_overrun(&module.id, &mut module.motion_overruns, started.elapsed(), budget);
-                Ok((value, buffer))
-            }
+            Ok(value) => Ok((value, buffer)),
             Err(message) => {
                 tracing::error!("codemod[{}]: motion tier stopped: {message}", module.id);
                 module.motion = None;
@@ -512,7 +515,7 @@ impl Host {
         }
         chunks.reverse();
         tiers.truncate(chunks.len());
-        let results: Vec<(Result<Vec<O>, String>, CallBuffer)> = {
+        let results: Vec<(Result<Vec<O>, String>, CallBuffer, u64)> = {
             let _epoch = ticker.enter();
             std::thread::scope(|s| {
                 let (call, actor_of) = (&call, &actor_of);
@@ -533,6 +536,7 @@ impl Host {
                             (
                                 Err("motion worker thread panicked".into()),
                                 CallBuffer::default(),
+                                0,
                             )
                         })
                     })
@@ -542,7 +546,9 @@ impl Host {
         let mut outputs = Vec::new();
         let mut buffer = CallBuffer::default();
         let mut stopped: Vec<(usize, String)> = Vec::new();
-        for (i, (result, b)) in results.into_iter().enumerate() {
+        let mut total_fuel = 0u64;
+        for (i, (result, b, fuel)) in results.into_iter().enumerate() {
+            total_fuel = total_fuel.saturating_add(fuel);
             match result {
                 Ok(v) => {
                     outputs.extend(v);
@@ -557,10 +563,14 @@ impl Host {
                 Err(e) => stopped.push((i, e)),
             }
         }
+        let elapsed_us = started.elapsed().as_secs_f64() * 1_000_000.0;
         let all_stopped = stopped.len() == runs.len();
-        if !all_stopped {
-            note_overrun(&module.id, &mut module.motion_overruns, started.elapsed(), budget);
-        }
+        let overrun = if !all_stopped {
+            note_overrun(&module.id, &mut module.motion_overruns, started.elapsed(), budget)
+        } else {
+            true
+        };
+        module.profiling.record_motion(elapsed_us, total_fuel, overrun);
         for (i, message) in stopped.iter().rev() {
             tracing::error!(
                 "codemod[{}]: motion instance {i} stopped: {message}",
@@ -587,7 +597,7 @@ fn run_on_tier<T>(
     epochs: u64,
     actors: Vec<u32>,
     call: impl FnOnce(&mut Tier) -> wasmtime::Result<T>,
-) -> (Result<T, String>, CallBuffer) {
+) -> (Result<T, String>, CallBuffer, u64) {
     tier.set_time(time);
     if let Some(log) = &tier.store.data().visual_log {
         *log.lock().unwrap() = VisualLog::default();
@@ -607,16 +617,17 @@ fn run_on_tier<T>(
         tier.store.set_epoch_deadline(epochs);
         Ok(call(tier)?)
     });
+    let fuel_used = u64::MAX.saturating_sub(tier.store.get_fuel().unwrap_or(u64::MAX));
     let buffer = tier.store.data_mut().keys.take().unwrap_or_default();
     match result {
         Ok(value) => {
             tier.store.data().scope.commit();
-            (Ok(value), buffer)
+            (Ok(value), buffer, fuel_used)
         }
         Err(e) => {
             // Rolls back the staged call, then retires this instance's owner only.
             tier.store.data().scope.retire(RetireReason::MotionFault);
-            (Err(format!("{e:#}")), buffer)
+            (Err(format!("{e:#}")), buffer, fuel_used)
         }
     }
 }

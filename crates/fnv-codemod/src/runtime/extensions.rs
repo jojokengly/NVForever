@@ -12,7 +12,7 @@ use wasmtime::component::TypedFunc;
 
 mod dispatch;
 
-const MAX_FILTERS: usize = 256;
+pub(super) const MAX_FILTERS: usize = 256;
 const MAX_TILE_PATH_BYTES: usize = 1024;
 pub(super) type HookFunc = TypedFunc<(hooks::Hook, Vec<u8>), (Vec<u8>,)>;
 type GuestResult<T> = Result<T, types::Error>;
@@ -31,6 +31,10 @@ pub(super) struct State {
 }
 
 impl State {
+    pub(super) fn filter_count(&self) -> usize {
+        self.filters.len()
+    }
+
     pub(super) fn visual_config(&self) -> Self {
         Self {
             values: self.values.clone(),

@@ -305,7 +305,7 @@ impl Data {
         Ok(())
     }
 
-    fn v031_stage(
+    pub(super) fn v031_stage(
         &self,
         interface: &str,
         permission: &str,

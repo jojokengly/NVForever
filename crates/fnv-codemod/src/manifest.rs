@@ -9,7 +9,7 @@ use std::path::{Component, Path};
 /// [`ApiVersion`] names every supported version.
 pub const API_VERSION: &str = "0.1";
 /// Every manifest `api` spelling this host accepts, oldest first.
-pub const API_VERSIONS: &[&str] = &["0.1", "0.2", "0.3", "0.3.1", "0.4", "0.4.1"];
+pub const API_VERSIONS: &[&str] = &["0.1", "0.2", "0.3", "0.3.1", "0.4", "0.4.1", "0.5"];
 pub const MAX_SCRIPT_FILES: usize = 32;
 pub const MAX_SCRIPT_BYTES: usize = 128 * 1024;
 pub const MAX_TOTAL_SCRIPT_BYTES: usize = 512 * 1024;
@@ -66,6 +66,8 @@ pub enum ApiVersion {
     V031,
     /// Proposal: the character motion tier (docs/design/code-mods-0.4-animation.md).
     V04,
+    /// Model-aware presentation and cooperative jobs.
+    V05,
 }
 
 impl ApiVersion {
@@ -77,6 +79,7 @@ impl ApiVersion {
             "0.3" => Ok(Self::V03),
             "0.3.1" => Ok(Self::V031),
             "0.4" | "0.4.1" => Ok(Self::V04),
+            "0.5" => Ok(Self::V05),
             _ => bail!("unsupported code-mod API {api}"),
         }
     }
@@ -89,6 +92,7 @@ impl ApiVersion {
             Self::V03 => "0.3",
             Self::V031 => "0.3.1",
             Self::V04 => "0.4",
+            Self::V05 => "0.5",
         }
     }
 }
