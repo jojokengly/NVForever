@@ -1,6 +1,21 @@
 use super::*;
 
 #[test]
+fn v05_scope_example_initializes_in_the_bundled_host() {
+    let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/codemods/dual-render-scope");
+    let checked = run(Cmd::Check {
+        folder,
+        game_files: false,
+        data: None,
+        home: None,
+    })
+    .unwrap();
+    assert_eq!(checked["api"], "0.5");
+    assert_eq!(checked["id"], "dual-render-scope");
+}
+
+#[test]
 fn script_host_check_list_and_package() {
     const EXAMPLE: &str = concat!(
         env!("CARGO_MANIFEST_DIR"),

@@ -1,0 +1,34 @@
+id = "dual-render-scope"
+name = "B42 Dual-Render 3D Scopes"
+version = "0.5.0"
+api = "0.5"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["NVForever Showcase"]
+license = "MIT OR Apache-2.0"
+description = "Live first-person 3D scope bound directly to real weapon optic mounts with native 1-degree variable FOV, 2x to 12x wheel zoom, etched reticle, range readout, low-light gain, and depth-tested thermal imaging."
+function-prefix = "DualScope_"
+permissions = [
+    "audio.play",
+    "config",
+    "events",
+    "game.read",
+    "input.bind",
+    "render.rtt",
+    "render.shader",
+    "script.functions",
+    "ui.menus",
+    "ui.overlay",
+]
+script-permissions = [
+    "audio.play",
+    "config",
+    "events",
+    "game.read",
+    "input.bind",
+    "render.rtt",
+    "render.shader",
+    "script.functions",
+    "ui.menus",
+    "ui.overlay",
+]

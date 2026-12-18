@@ -1,0 +1,44 @@
+[ads_scope]
+type = "bool"
+default = true
+description = "Use the optic while aiming a drawn, scoped weapon in first person."
+
+[default_zoom_tier]
+type = "int"
+default = 2
+min = 1
+max = 5
+description = "Initial zoom step (1 = 2x, 2 = 4x, 3 = 6x, 4 = 8x, 5 = 12x)."
+
+[default_vision_mode]
+type = "int"
+default = 1
+min = 1
+max = 4
+description = "Initial vision mode (1 = Off (Optical), 2 = Night Vision, 3 = Amber Optic, 4 = Thermal)."
+
+[reticle_style]
+type = "text"
+default = "mil-dot"
+description = "B42 tactical reticle style (mil-dot, duplex, crosshair, rangefinder)."
+
+[rtt_resolution]
+type = "int"
+default = 1024
+min = 128
+max = 2048
+description = "Square pixel resolution of the secondary RTT scope camera (128 to 2048)."
+
+[rtt_update_hz]
+type = "float"
+default = 60.0
+min = 15.0
+max = 60.0
+description = "Refresh rate in Hz for the secondary RTT scope camera (15 to 60)."
+
+[shader_intensity]
+type = "float"
+default = 0.88
+min = 0.0
+max = 1.0
+description = "Strength of the optional Night Vision / Amber / Thermal effect."
