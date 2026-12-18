@@ -242,6 +242,8 @@ class GeneratorTests(unittest.TestCase):
                 self.refused("Motion-tier permissions require Wasm")
                 manifest.write_text(text.replace('api = "0.2"', 'api = "0.5"'), encoding="utf-8")
                 self.assertEqual(self.index(self.generate(runtime + "-05"))["mods"][0]["api"], "0.5")
+                manifest.write_text(text.replace('api = "0.2"', 'api = "0.6"'), encoding="utf-8")
+                self.assertEqual(self.index(self.generate(runtime + "-06"))["mods"][0]["api"], "0.6")
                 manifest.write_text(text.replace('api = "0.2"', 'api = "0.3.1"'), encoding="utf-8")
                 self.assertEqual(self.index(self.generate(runtime))["mods"][0]["api"], "0.3.1")
 
