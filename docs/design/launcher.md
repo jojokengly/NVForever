@@ -185,9 +185,8 @@ Graphics, the launcher on High performance [design].
   prints one `benchmark upload: …` line a run, which the card shows under that run's result for
   the runs of this session.
 - **Code Mods** (shown to everyone, unhidden in #8655; `src/codemods/view.rs`,
-  `view/store.rs`; #8187) [design]: a store page with two tabs. **Browse** is a grid of cards,
-  3 across, or 2 while the page is narrower than 800 points (the 900×560 window): a picture area (the mod's initial until
-  catalogs carry pictures), name, authors, two lines of description, the source badge (a
+  `view/store.rs`, `view/pictures.rs`; #8187, #8189) [design]: a store page with two tabs. **Browse** is a grid of cards,
+  3 across, or 2 while the page is narrower than 800 points (the 900×560 window): a picture area (an optional author picture, or the mod's initial when none is present or ready), name, authors, two lines of description, up to three canonical tags (with `+N` when a mod has more), the source badge (a
   third party's names `owner/repo`) and one status (Hotfix available, Update available, Changed
   without a new version, Installed x.y.z, Needs a newer NVForever, or none). An entry this build
   can't read is greyed and does not open.
@@ -226,11 +225,33 @@ Graphics, the launcher on High performance [design].
   hides the others. **Files**: `codemod_sources.toml` is as before (`deny_unknown_fields`, so a
   launcher from before reads it); which sources are off is `.codemod-browser/sources-off.json`, which
   such a launcher never opens (it then lists a source this one switched off, as it always did) [hypothesis] (no older launcher was run; the registry file is tested byte for byte).
-  **Finding** [design]: search (names, descriptions, authors) and the source and status filters
-  and the order (name or source) are always above the grid; **More filters** opens a pop-up with
-  the tier and the permission: the permissions some mod on the tab has (and the one selected),
-  each with the number of the tab's mods that have it. The filter row is one row at 900x560: the
-  source, status and order boxes have a fixed width and cut their text, shown whole on hover.
+  **Extras: pictures, tags and permission reasons** (#8189; `src/codemods.rs`, `view/pictures.rs`) [design]:
+  each source may publish an optional sidecar `codemods-extras.json` (`schema_version: 1`, at most 1 MiB)
+  beside `codemods-index.json` (which stays unchanged at `schema_version: 1`). A missing (HTTP 404),
+  corrupt or unreadable extras file never fails or hides the catalog. Each mod entry may carry:
+  - an optional **picture** (PNG or JPEG only, at most 512 KiB, 4096 px per side and 8 MP, decoded with
+    a 128 MiB memory budget and shrunk to at most 640 px with EXIF orientation and premultiplied alpha),
+    hosted on the source's own GitHub release and verified against its exact `size_bytes` and `sha256`.
+    Verified bytes are cached in `.codemod-browser/pictures/<sha256>.img` (up to 256 files / 64 MiB),
+    and decoded textures are LRU-capped at 64 in memory. Cards show the picture in the 64 pt frame
+    (`Fit::Contain`) over `p.button`, and Details show it in a 16:9 frame up to 280 pt wide. Offline
+    sources only read the local picture cache and never start remote picture downloads;
+  - up to 5 fixed canonical **tags** (`Visuals`, `Animation`, `Audio`, `Interface`, `Gameplay`, `Combat`,
+    `Companions`, `Quests`, `World`, `Vehicles`, `Tools`, matched case-insensitively with aliases).
+    Unrecognised tags are hidden on cards, counted as `N tag(s) not recognised` in Details, and a mod
+    with no recognised tags matches **Untagged**;
+  - optional **permission reasons** per declared permission, sanitised (whitespace normalised, control
+    and Unicode bidi override characters stripped, capped at 200 characters) and shown indented beneath
+    the launcher's own permission wording as `Author says: …` in Details and in the Turn-on prompt (for
+    browser-installed mods).
+  Saved copies of `codemods-extras.json` live in `.codemod-browser/extras/<owner>~<repo>.json` for
+  offline use and are removed when a source is removed or drops its extras file.
+  **Finding** [design]: search (names, descriptions, authors) and the source, tag (`All tags`,
+  `Untagged` and the 11 canonical tags), status and order (name or source) filters are always above
+  the grid; **More filters** opens a pop-up with the tier and the permission: the permissions some mod
+  on the tab has (and the one selected), each with the number of the tab's mods that have it. The
+  filter row is one row at 900x560: the four combo boxes have fixed widths and cut their text, shown
+  whole on hover.
   **Clear filters** shows while one is set. Official mods come first in every order. A third
   party's mod whose ID an official mod also uses is left out unless that one is installed; the
   page says how many were left out, and **Show third-party copies** (off at every start) lists them.

@@ -301,7 +301,7 @@ impl Pictures {
     }
 }
 
-fn texture_options() -> egui::TextureOptions {
+pub(crate) fn texture_options() -> egui::TextureOptions {
     // Linear with mipmaps: a 3840 px picture drawn at 1080 px would shimmer without them.
     egui::TextureOptions {
         magnification: egui::TextureFilter::Linear,
