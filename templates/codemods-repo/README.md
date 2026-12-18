@@ -91,8 +91,8 @@ Not caught:
 
 ## Share an Add Source link
 
-In the NVForever launcher, open **Code Mods → Add Source…** and enter
-`OWNER/REPO`. Share a link with readers who have a protocol handler registered.
+In the NVForever launcher, open **Code Mods → Manage sources…** and enter
+`OWNER/REPO`, then press Check and Add. Share a link with readers who have a protocol handler registered.
 
 - Launcher link `nvforever://add-source?github=OWNER/REPO`
 - Web handoff `https://your-site.example/add-source?github=OWNER/REPO`

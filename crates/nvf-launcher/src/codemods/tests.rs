@@ -568,7 +568,7 @@ fn the_developer_build_reads_a_local_source_within_the_size_limit() {
     let _env = DEV_SOURCE_ENV.lock().unwrap_or_else(|e| e.into_inner());
     let folder = dev_folder("read");
     std::env::set_var("NVF_LAUNCHER_CODEMODS_DIR", &folder.0);
-    let catalog = fetch_catalog(&repo()).unwrap();
+    let catalog = fetch_index(&repo()).unwrap().0;
     assert_eq!(catalog.mods[0].id, "test-mod");
     let url = repo().asset("v1.0.0", INDEX);
     assert!(fetch(&repo(), url.clone(), INDEX, 4).unwrap_err().contains("size limit"));

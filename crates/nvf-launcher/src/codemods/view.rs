@@ -11,8 +11,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 
+mod sources;
 mod store;
 mod toggle;
+use sources::saved_catalog;
 use store::badge;
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -27,7 +29,16 @@ pub(crate) struct Browser {
     sources: Vec<Repo>,
     catalogs: Vec<(Repo, Result<Catalog, String>)>,
     local: Option<Local>,
-    refresh: Option<Receiver<(Repo, Result<Catalog, String>)>>,
+    refresh: Option<Receiver<Fetched>>,
+    /// The sources switched off: not fetched, and their mods are not in Browse.
+    off: Vec<Repo>,
+    /// Sources shown from their last saved catalog, because the fetch failed.
+    offline: Vec<(Repo, Offline)>,
+    /// The Manage sources panel.
+    panel: Option<Panel>,
+    /// Screenshot aid: the source whose removal prompt opens once the installed mods are read.
+    remove_aid: Option<Repo>,
+    removal: Option<Removal>,
     operation: Option<Receiver<Result<Done, String>>>,
     /// A game or benchmark the launcher started runs; shared with the worker thread.
     running: Arc<AtomicBool>,
@@ -43,7 +54,6 @@ pub(crate) struct Browser {
     ini_changed: bool,
     ready: bool,
     note: Option<(String, bool)>,
-    enter_source: Option<String>,
     confirmation: Option<Confirm>,
     search: String,
     source_filter: Option<Repo>,
@@ -129,11 +139,66 @@ enum StatusFilter {
 struct Done {
     note: String,
     review: Option<String>,
+    /// The list of sources changed: read it and the catalogs again.
+    sources_changed: bool,
+}
+
+/// One source's fetch: its catalog or the error, and the saved copy shown in its place.
+/// The last is why the catalog just read could not be kept, if it could not.
+type Fetched = (Repo, Result<Catalog, String>, Option<Offline>, Option<String>);
+
+/// A fetch's outcome as the page keeps it: a catalog just read is saved for later; a failed
+/// fetch is shown from the saved copy when there is a readable one, with why and its date.
+fn fetched(home: &EngineHome, repo: Repo, result: Result<(Catalog, Vec<u8>), String>) -> Fetched {
+    match result {
+        Ok((catalog, index)) => {
+            // Kept for when a fetch fails; the page says when it could not be.
+            let kept = install::save_catalog(home, &repo, &index, &install::today()).err();
+            let kept = kept.map(|e| format!("Could not keep a copy of {}'s catalog: {e}", repo.0));
+            (repo, Ok(catalog), None, kept)
+        }
+        Err(error) => match saved_catalog(home, &repo) {
+            Some((catalog, date)) => (repo, Ok(catalog), Some(Offline { date, error }), None),
+            None => (repo, Err(error), None, None),
+        },
+    }
+}
+
+/// Why a source shows its last saved catalog.
+struct Offline {
+    /// The day the copy was fetched.
+    date: String,
+    error: String,
+}
+
+/// What Check read of a repository.
+struct Checked {
+    repo: Repo,
+    catalog: Catalog,
+    index: Vec<u8>,
+}
+
+/// The Manage sources panel and its Add part.
+#[derive(Default)]
+struct Panel {
+    input: String,
+    /// The repository being checked, with what was typed for it.
+    checking: Option<(String, Receiver<Result<Checked, String>>)>,
+    /// The last Check, with what was typed for it: Add waits for the same text.
+    checked: Option<(String, Result<Checked, String>)>,
+    /// Opened by a link: nothing is fetched until Check.
+    from_link: bool,
+    /// Screenshot aid: press Check on the first frame.
+    check_now: bool,
+}
+
+/// Removing a source: its installed mods, and what to do with them.
+struct Removal {
+    repo: Repo,
+    mods: Vec<(String, Receipt)>,
 }
 
 enum Confirm {
-    Add(Repo),
-    RemoveSource(Repo),
     Uninstall(String, Receipt),
 }
 
@@ -148,6 +213,14 @@ enum Action {
     Pin(String, Receipt, bool),
     /// With the mods that need it, which are turned off first.
     Uninstall(String, Receipt, Vec<String>),
+    /// Remove a source; with `remove_mods` its installed mods go first, and the mods that
+    /// need them are turned off.
+    RemoveSource {
+        repo: Repo,
+        mods: Vec<(String, Receipt)>,
+        remove_mods: bool,
+        dependents: Vec<String>,
+    },
 }
 
 fn updateable(repo: &Repo, entry: &Entry, installed: Option<&Receipt>) -> bool {
@@ -163,7 +236,11 @@ impl Browser {
     pub(crate) fn from_cli(value: Result<String, String>) -> Self {
         match value.and_then(Repo::try_from) {
             Ok(repo) => Self {
-                confirmation: Some(Confirm::Add(repo)),
+                panel: Some(Panel {
+                    input: repo.0,
+                    from_link: true,
+                    ..Panel::default()
+                }),
                 ..Self::default()
             },
             Err(error) => Self {
@@ -386,8 +463,16 @@ impl Browser {
             }
         }
         // A protocol invocation asks for consent before starting any catalog request.
-        if !self.ready && self.confirmation.is_none() {
-            self.reload(home, ui.ctx());
+        if !self.ready {
+            if self.panel.as_ref().is_some_and(|p| p.from_link) {
+                if self.sources.is_empty() {
+                    // Opened from a link: read the registry and off list (no fetch) so the panel
+                    // and Check see what is already a source and which ones are switched off.
+                    self.read_sources(home);
+                }
+            } else {
+                self.reload(home, ui.ctx());
+            }
         }
 
         if self.game_running() {
@@ -403,10 +488,10 @@ impl Browser {
             // Whole controls move to the next row, never the words inside one.
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
             if ui
-                .add_enabled(self.operation.is_none(), egui::Button::new("Add Source…"))
+                .add_enabled(self.operation.is_none(), egui::Button::new("Manage sources…"))
                 .clicked()
             {
-                self.enter_source = Some(String::new());
+                self.panel.get_or_insert_with(Panel::default);
             }
             if ui
                 .add_enabled(
@@ -444,7 +529,7 @@ impl Browser {
             ui.separator();
             self.details(ui)
         } else {
-            self.source_list(ui);
+            self.source_note(ui);
             self.filters(ui);
             // The third-party line takes the separator's place, to keep the first card row in.
             if !self.copies_row(ui) {
@@ -458,6 +543,8 @@ impl Browser {
         }
         self.switch_asked(home, ini);
         self.switch_dialog(ui.ctx(), home, ini);
+        self.sources_panel(ui.ctx(), home);
+        self.removal_dialog(ui.ctx(), home, ini);
         self.source_dialog(ui.ctx(), home, ini);
         self.developer_dialog(ui.ctx(), home, ini);
     }
@@ -466,7 +553,19 @@ impl Browser {
         if let Some(receiver) = &self.refresh {
             loop {
                 match receiver.try_recv() {
-                    Ok(result) => self.catalogs.push(result),
+                    Ok((repo, result, offline, kept)) => {
+                        if let Some(kept) = kept {
+                            self.note = Some((kept, true));
+                        }
+                        // Switched off while its fetch ran: its mods stay out of Browse.
+                        if self.is_off(&repo) {
+                            continue;
+                        }
+                        if let Some(offline) = offline {
+                            self.offline.push((repo.clone(), offline));
+                        }
+                        self.catalogs.push((repo, result));
+                    }
                     Err(mpsc::TryRecvError::Empty) => break,
                     Err(mpsc::TryRecvError::Disconnected) => {
                         self.refresh = None;
@@ -488,6 +587,9 @@ impl Browser {
             self.note = Some(match result {
                 Ok(done) => {
                     self.review = done.review;
+                    if done.sources_changed {
+                        self.ready = false;
+                    }
                     (done.note, false)
                 }
                 Err(error) => (error, true),
@@ -496,28 +598,47 @@ impl Browser {
         }
     }
 
-    fn reload(&mut self, home: &EngineHome, ctx: &egui::Context) {
-        self.ready = true;
-        let sources = match install::sources(home) {
+    fn read_sources(&mut self, home: &EngineHome) {
+        self.sources = match install::sources(home) {
             Ok(sources) => sources,
             Err(error) => {
                 self.note = Some((error, true));
                 vec![Repo(OFFICIAL.to_owned())]
             }
         };
-        self.sources = sources.clone();
+        self.off = match install::sources_off(home) {
+            Ok(off) => off,
+            Err(error) => {
+                self.note = Some((error, true));
+                Vec::new()
+            }
+        };
+    }
+
+    fn reload(&mut self, home: &EngineHome, ctx: &egui::Context) {
+        self.ready = true;
+        self.read_sources(home);
         self.catalogs.clear();
+        self.offline.clear();
         self.source_filter = self
             .source_filter
             .take()
-            .filter(|r| sources.iter().any(|s| s.matches(r)));
+            .filter(|r| self.sources.iter().any(|s| s.matches(r)));
+        let on: Vec<Repo> = self.sources.iter().filter(|r| !self.is_off(r)).cloned().collect();
+        self.fetch_sources(home, ctx, on);
+    }
+
+    /// Fetch these sources one after the other. One that fails is shown from its last saved
+    /// catalog, when it has a readable one; the others go on.
+    fn fetch_sources(&mut self, home: &EngineHome, ctx: &egui::Context, repos: Vec<Repo>) {
         let (send, receive) = mpsc::channel();
         self.refresh = Some(receive);
         let ctx = ctx.clone();
+        let home = home.clone();
         std::thread::spawn(move || {
-            for repo in sources {
-                let catalog = fetch_catalog(&repo);
-                if send.send((repo, catalog)).is_err() {
+            for repo in repos {
+                let fetched = fetched(&home, repo.clone(), fetch_index(&repo));
+                if send.send(fetched).is_err() {
                     return;
                 }
                 ctx.request_repaint();
@@ -527,46 +648,28 @@ impl Browser {
         });
     }
 
-    fn source_list(&mut self, ui: &mut egui::Ui) {
-        let any_errors = self.catalogs.iter().any(|(_, result)| result.is_err());
-        let title = if any_errors {
-            "Sources · Check connection or release"
-        } else {
-            "Sources"
-        };
-        egui::CollapsingHeader::new(title).show(ui, |ui| {
-            egui::ScrollArea::vertical()
-                .id_salt("codemod-sources")
-                .max_height(140.0)
-                .show(ui, |ui| {
-                    for source in &self.sources {
-                        let catalog = self.catalogs.iter().find(|(repo, _)| repo.matches(source));
-                        ui.horizontal_wrapped(|ui| {
-                            badge(ui, source);
-                            if let Some((_, Ok(catalog))) = catalog {
-                                ui.label(format!(
-                                    "{} · {} · {}",
-                                    catalog.name, catalog.source_id, catalog.generated_at
-                                ));
-                            }
-                            ui.hyperlink_to(&source.0, source.url());
-                            if !source.verified()
-                                && ui
-                                    .add_enabled(
-                                        self.operation.is_none(),
-                                        egui::Button::new("Remove source"),
-                                    )
-                                    .clicked()
-                            {
-                                self.confirmation = Some(Confirm::RemoveSource(source.clone()));
-                            }
-                        });
-                        if let Some((_, Err(error))) = catalog {
-                            ui.colored_label(theme::p().weak, error);
-                        }
-                    }
-                });
-        });
+    fn is_off(&self, repo: &Repo) -> bool {
+        self.off.iter().any(|r| r.matches(repo))
+    }
+
+    /// Why this source's mods can't be installed or updated now, when they can't.
+    pub(super) fn offline_line(&self, repo: &Repo) -> Option<String> {
+        let (_, offline) = self.offline.iter().find(|(r, _)| r.matches(repo))?;
+        Some(format!(
+            "This source could not be reached ({}), so this list is from {}. Installing and updating wait until a refresh works.",
+            offline.error, offline.date
+        ))
+    }
+
+    /// One line when a source could not be read; the panel says which and why.
+    fn source_note(&self, ui: &mut egui::Ui) {
+        let broken = self.catalogs.iter().any(|(_, result)| result.is_err());
+        if broken || !self.offline.is_empty() {
+            ui.colored_label(
+                theme::p().weak,
+                "Some sources could not be read. Manage sources says why.",
+            );
+        }
     }
 
     fn filtered(&self) -> bool {
@@ -708,35 +811,6 @@ impl Browser {
     }
 
     fn source_dialog(&mut self, ctx: &egui::Context, home: &EngineHome, ini: &str) {
-        if let Some(input) = &mut self.enter_source {
-            let mut next = None;
-            let mut cancel = false;
-            egui::Modal::new(egui::Id::unique("enter-codemod-source")).show(ctx, |ui| {
-                ui.heading("Add Source");
-                ui.label("Paste a GitHub owner/repo or an Add Source link.");
-                ui.add(
-                    egui::TextEdit::singleline(input)
-                        .desired_width(320.0)
-                        .char_limit(512),
-                );
-                ui.horizontal(|ui| {
-                    if ui.button("Continue").clicked() {
-                        match add_source(input) {
-                            Ok(repo) => next = Some(Confirm::Add(repo)),
-                            Err(error) => self.note = Some((error, true)),
-                        }
-                    }
-                    cancel = ui.button("Cancel").clicked();
-                });
-                if let Some((error, true)) = &self.note {
-                    ui.colored_label(theme::p().bad, error);
-                }
-            });
-            if next.is_some() || cancel {
-                self.enter_source = None;
-                self.confirmation = next;
-            }
-        }
         let Some(confirm) = &self.confirmation else {
             return;
         };
@@ -750,19 +824,6 @@ impl Browser {
         let response = egui::Modal::new(egui::Id::unique("confirm-codemod-action")).show(ctx, |ui| {
             ui.set_max_width(400.0);
             let label = match confirm {
-                Confirm::Add(repo) => {
-                    ui.heading("Add Source");
-                    badge(ui, repo);
-                    ui.hyperlink_to(&repo.0, repo.url());
-                    ui.label("The launcher will fetch this public repository's release catalog. Review each mod's permissions before enabling it.");
-                    "Add this source"
-                }
-                Confirm::RemoveSource(repo) => {
-                    ui.heading("Remove Source");
-                    ui.label(&repo.0);
-                    ui.label("You can manage its installed versions under Installed.");
-                    "Remove this source"
-                }
                 Confirm::Uninstall(id, _) => {
                     ui.heading("Uninstall code mod");
                     ui.label(id);
@@ -791,24 +852,6 @@ impl Browser {
                     ini,
                     Action::Uninstall(id, receipt, dependents),
                 ),
-                choice => {
-                    let result = match choice {
-                        Confirm::Add(repo) => {
-                            install::add_repo(home, repo).map(|()| "Source added.")
-                        }
-                        Confirm::RemoveSource(repo) => {
-                            install::remove_repo(home, &repo).map(|()| "Source removed.")
-                        }
-                        Confirm::Uninstall(..) => unreachable!(),
-                    };
-                    match result {
-                        Ok(note) => {
-                            self.note = Some((note.into(), false));
-                            self.reload(home, ctx);
-                        }
-                        Err(error) => self.note = Some((error, true)),
-                    }
-                }
             }
         } else if response.inner || response.should_close() {
             self.confirmation = None;
@@ -888,6 +931,7 @@ fn after_install(
     Ok(Done {
         note,
         review: review.then(|| id.to_owned()),
+        sources_changed: false,
     })
 }
 
@@ -898,7 +942,11 @@ fn apply(
     action: Action,
     may_change: &dyn Fn() -> Result<(), String>,
 ) -> Result<Done, String> {
-    let done = |note| Done { note, review: None };
+    let done = |note| Done {
+        note,
+        review: None,
+        sources_changed: false,
+    };
     let data = install::game_install(ini).map(|game| game.data);
     let data = data.as_deref();
     match action {
@@ -937,6 +985,41 @@ fn apply(
                 return Err(error);
             }
             Ok(done(format!("Uninstalled {id}.")))
+        }
+        Action::RemoveSource {
+            repo,
+            mods,
+            remove_mods,
+            dependents,
+        } => {
+            may_change()?;
+            if remove_mods {
+                let ids: Vec<String> = mods.iter().map(|(id, _)| id.clone()).collect();
+                let switches = install::switches_text(home)?;
+                needs::turn_off_all(home, data, &ids, &dependents)?;
+                for (n, (id, receipt)) in mods.iter().enumerate() {
+                    if let Err(error) = install::uninstall(home, id, receipt) {
+                        if n == 0 {
+                            install::restore_switches(home, &switches)?;
+                        }
+                        return Err(format!(
+                            "{error} {n} of {} code mods were removed, and the source was kept.",
+                            mods.len()
+                        ));
+                    }
+                }
+            }
+            install::remove_repo(home, &repo)?;
+            let note = if remove_mods && !mods.is_empty() {
+                format!("Removed {} and its {} code mods.", repo.0, mods.len())
+            } else {
+                format!("Removed {}.", repo.0)
+            };
+            Ok(Done {
+                note,
+                review: None,
+                sources_changed: true,
+            })
         }
     }
 }

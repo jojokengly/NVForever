@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn deep_link_opens_a_confirmation_in_the_browser_before_persisting_or_fetching() {
+fn deep_link_opens_the_panel_with_the_repository_filled_in_and_fetches_nothing() {
     let uri = std::ffi::OsString::from("nvforever://add-source?github=Community/CodeMods");
     let handoff = cli_source(["--add-source".into(), uri]).unwrap();
     assert_link_confirmation(Browser::from_cli(handoff.clone()));
@@ -39,17 +39,17 @@ fn assert_link_confirmation(mut browser: Browser) {
             ..Default::default()
         };
         let out = ctx.run_ui(input, |ui| browser.page(ui, Some(&home), ""));
+        painted.clear();
         for shape in &out.shapes {
             collect_words(&shape.shape, &mut painted);
         }
         out.drop_without_applying_deltas();
     }
-    assert!(painted
-        .iter()
-        .any(|text| text == "Third-Party Source (Community/CodeMods)"));
-    assert!(painted.iter().any(|text| text == "Add this source"));
-    assert!(painted.iter().any(|text| text == "Cancel"));
-    assert!(browser.refresh.is_none());
+    assert!(painted.iter().any(|text| text == "Manage sources"));
+    assert!(painted.iter().any(|text| text == "Community/CodeMods"));
+    assert!(painted.iter().any(|text| text == "Check"));
+    assert!(!painted.iter().any(|text| text == "Add"), "Add waits for Check");
+    assert!(browser.refresh.is_none() && browser.panel.as_ref().unwrap().checking.is_none());
     assert!(!home.root.exists());
 }
 
@@ -186,6 +186,13 @@ fn the_popup_refuses_f8_and_says_what_it_does() {
 
 /// A catalog of made-up mods `mod-000`…, named "Made-up mod 000"…, from `repo`.
 fn made_up(repo: &str, count: usize, edit: impl FnOnce(&mut serde_json::Value)) -> (Repo, Result<Catalog, String>) {
+    let (repo, bytes) = made_up_bytes(repo, count, edit);
+    let catalog = Catalog::parse(&bytes, &repo);
+    (repo, Ok(catalog.unwrap()))
+}
+
+/// The index `made_up` reads.
+fn made_up_bytes(repo: &str, count: usize, edit: impl FnOnce(&mut serde_json::Value)) -> (Repo, Vec<u8>) {
     let repo = Repo::try_from(repo.to_owned()).unwrap();
     let mods: Vec<_> = (0..count)
         .map(|i| {
@@ -205,8 +212,7 @@ fn made_up(repo: &str, count: usize, edit: impl FnOnce(&mut serde_json::Value)) 
         "homepage": repo.url(), "generated_at": "2026-02-28T10:29:00Z", "mods": mods
     });
     edit(&mut index);
-    let catalog = Catalog::parse(&serde_json::to_vec(&index).unwrap(), &repo);
-    (repo.clone(), Ok(catalog.unwrap()))
+    (repo, serde_json::to_vec(&index).unwrap())
 }
 
 fn installed(home: &EngineHome, id: &str, repo: &str, version: &str) {
@@ -475,7 +481,7 @@ fn an_empty_grid_says_why() {
     browser.refresh = None;
     let repo = Repo::try_from("Community/CodeMods".to_owned()).unwrap();
     browser.catalogs = vec![(repo, Err("GitHub returned HTTP 404".into()))];
-    assert_eq!(browser.empty_message(), "No source could be read. Open Sources for the reason, then press Refresh.");
+    assert_eq!(browser.empty_message(), "No source could be read. Open Manage sources for the reason, then press Refresh.");
     browser.catalogs = vec![made_up("Community/CodeMods", 0, |_| {})];
     assert_eq!(browser.empty_message(), "No code mods are listed yet.");
     browser.catalogs = vec![made_up("Community/CodeMods", 1, |_| {})];
@@ -847,7 +853,7 @@ fn the_toolbar_does_not_wrap_inside_a_phrase() {
     browser.refresh = Some(receive);
     let mut window = Window::new();
     let words = window.settle(&mut browser, &home);
-    let toolbar = words.iter().find(|(w, _)| w == "Add Source…").unwrap().1.y;
+    let toolbar = words.iter().find(|(w, _)| w == "Manage sources…").unwrap().1.y;
     let checking = words
         .iter()
         .find(|(w, _)| w == "Checking…")
@@ -1656,4 +1662,465 @@ fn an_installed_release_that_is_now_too_new_can_be_rolled_back_to_the_offered_on
         }
         _ => panic!("no rollback asked for"),
     }
+}
+
+// ---- Managing sources (#8188) ----
+
+/// A phrase inside any drawn line (`shows` takes a whole line).
+fn has(words: &[(String, egui::Pos2)], text: &str) -> bool {
+    words.iter().any(|(word, _)| word.contains(text))
+}
+
+fn repo_of(name: &str) -> Repo {
+    Repo::try_from(name.to_owned()).unwrap()
+}
+
+/// A browser with the stock source, `Community/CodeMods`, a switched-off `Off/One` and a broken
+/// `Bad/One`, and the panel open.
+fn panel_browser() -> (developer::TempHome, EngineHome, Browser) {
+    let (temp, home, mut browser) = developer_browser();
+    browser.sources = ["LootJunkieAzza/NVForever-Codemods", "Community/CodeMods", "Off/One", "Bad/One"]
+        .map(repo_of)
+        .to_vec();
+    browser.catalogs = vec![
+        made_up("LootJunkieAzza/NVForever-Codemods", 2, |_| {}),
+        made_up("Community/CodeMods", 3, |_| {}),
+        (repo_of("Bad/One"), Err("GitHub returned HTTP 404 for Bad/One.".into())),
+    ];
+    browser.off = vec![repo_of("Off/One")];
+    browser.panel = Some(Panel::default());
+    (temp, home, browser)
+}
+
+#[test]
+fn the_panel_lists_each_source_with_its_badge_count_date_error_and_buttons() {
+    let (_temp, home, mut browser) = panel_browser();
+    let mut window = Window::new();
+    window.size = egui::vec2(1180.0, 900.0);
+    let words = window.settle(&mut browser, &home);
+    for text in [
+        "Manage sources",
+        "Community/CodeMods",
+        "2 mods · Updated 2026-02-28",
+        "3 mods · Updated 2026-02-28",
+        "Off · its mods are not listed in Browse",
+        "GitHub returned HTTP 404 for Bad/One.",
+        "Switch on",
+        "Add a source",
+        "Check",
+        "Close",
+    ] {
+        assert!(shows(&words, text), "{text} in {words:?}");
+    }
+    assert_eq!(words.iter().filter(|(w, _)| w == "Switch off").count(), 3);
+    assert_eq!(words.iter().filter(|(w, _)| w == "Remove").count(), 4);
+}
+
+#[test]
+fn the_official_source_switches_off_and_never_goes() {
+    let (_temp, home, mut browser) = panel_browser();
+    installed(&home, "mod-000", "LootJunkieAzza/NVForever-Codemods", "1.0.0");
+    let official = repo_of("LootJunkieAzza/NVForever-Codemods");
+    browser.switch_source(&home, &egui::Context::default(), &official, false);
+    assert!(install::sources_off(&home).unwrap().iter().any(Repo::verified));
+    assert!(browser.catalogs.iter().all(|(r, _)| !r.verified()), "its mods leave Browse");
+    assert!(listed(&browser).iter().all(|l| !l.starts_with("LootJunkieAzza")));
+    // What is installed from it stays installed, on or off as it was.
+    assert!(home.root.join("codemods/mod-000").exists());
+    assert!(browser.why_unlisted("mod-000", &official).contains("switched off"));
+    // It cannot be removed: not by a press, not by the registry.
+    browser.ask_remove(&official);
+    assert!(install::remove_repo(&home, &official).is_err());
+}
+
+#[test]
+fn check_refuses_a_known_source_in_any_case_a_bad_entry_and_the_33rd_source() {
+    let (_temp, _home, mut browser) = panel_browser();
+    let ctx = egui::Context::default();
+    for (typed, said) in [
+        ("lootjunkieazza/nvforever-codemods", "already a source"),
+        ("community/codemods", "already a source"),
+        ("not a repository", "owner/repo"),
+    ] {
+        browser.panel.as_mut().unwrap().input = typed.into();
+        browser.check_source(&ctx);
+        let panel = browser.panel.as_ref().unwrap();
+        let (_, result) = panel.checked.as_ref().unwrap();
+        assert!(result.as_ref().err().unwrap().contains(said), "{typed}");
+        assert!(panel.checking.is_none(), "{typed} fetched nothing");
+    }
+    browser.sources = (0..32).map(|i| repo_of(&format!("Owner/Repo{i}"))).collect();
+    browser.panel.as_mut().unwrap().input = "New/Source".into();
+    browser.check_source(&ctx);
+    let (_, result) = browser.panel.as_ref().unwrap().checked.as_ref().unwrap();
+    assert!(result.as_ref().err().unwrap().contains("32 sources"));
+}
+
+#[test]
+fn add_saves_only_what_was_checked_and_only_for_the_same_text() {
+    let (_temp, home, mut browser) = developer_browser();
+    browser.sources = vec![repo_of(OFFICIAL)];
+    let (repo, bytes) = made_up_bytes("New/Source", 2, |_| {});
+    let checked = || Checked {
+        repo: repo.clone(),
+        catalog: Catalog::parse(&bytes, &repo).unwrap(),
+        index: bytes.clone(),
+    };
+    browser.panel = Some(Panel {
+        input: "New/Source".into(),
+        checked: Some(("New/Source".into(), Ok(checked()))),
+        ..Panel::default()
+    });
+    let mut window = Window::new();
+    let words = window.settle(&mut browser, &home);
+    assert!(shows(&words, "Made up · New/Source · 2 mods") && has(&words, "not run by NVForever"), "{words:?}");
+
+    // The field is edited after Check: Add is not offered and does nothing.
+    browser.panel.as_mut().unwrap().input = "Other/Source".into();
+    let words = window.settle(&mut browser, &home);
+    assert!(!shows(&words, "Add") && has(&words, "Check it again"), "{words:?}");
+    browser.add_checked(&home);
+    assert_eq!(install::sources(&home).unwrap().len(), 1);
+
+    browser.panel.as_mut().unwrap().input = "New/Source".into();
+    window.click(&mut browser, &home, "Add");
+    assert_eq!(install::sources(&home).unwrap().len(), 2);
+    assert!(install::read_saved(&home, &repo).unwrap().is_some());
+    assert!(browser.catalogs.iter().any(|(r, c)| r.matches(&repo) && c.is_ok()));
+    assert_eq!(browser.note.as_ref().unwrap().0, "Source added.");
+    // The same source cannot be checked in again.
+    browser.panel.as_mut().unwrap().input = "NEW/source".into();
+    browser.check_source(&egui::Context::default());
+    assert!(browser.panel.as_ref().unwrap().checked.as_ref().unwrap().1.is_err());
+}
+
+#[test]
+fn a_failed_add_says_why_and_saves_nothing() {
+    let (_temp, home, mut browser) = developer_browser();
+    browser.sources = vec![repo_of(OFFICIAL)];
+    let (repo, bytes) = made_up_bytes("New/Source", 1, |_| {});
+    browser.panel = Some(Panel {
+        input: "New/Source".into(),
+        checked: Some((
+            "New/Source".into(),
+            Ok(Checked {
+                catalog: Catalog::parse(&bytes, &repo).unwrap(),
+                repo,
+                index: bytes,
+            }),
+        )),
+        ..Panel::default()
+    });
+    // A folder where the registry belongs makes the write fail.
+    std::fs::create_dir(home.root.join("codemod_sources.toml")).unwrap();
+    browser.add_checked(&home);
+    assert!(browser.note.as_ref().unwrap().1, "{:?}", browser.note);
+    assert_eq!(browser.sources.len(), 1);
+    assert!(browser.panel.as_ref().unwrap().checked.is_some(), "still there to try again");
+}
+
+/// `dep-mod` from `Community/CodeMods`, on and needed by `top-mod` from `Other/Source`.
+fn removal_home(browser: &mut Browser, home: &EngineHome) {
+    install::add_repo(home, repo_of("Community/CodeMods")).unwrap();
+    installed(home, "dep-mod", "Community/CodeMods", "1.0.0");
+    installed(home, "top-mod", "Other/Source", "1.0.0");
+    hand_mod(home, "top-mod", &[], "[load]\nrequires = [{id = \"dep-mod\", version = \"^1\"}]");
+    std::fs::write(home.root.join("codemods.ini"), "[CodeMods]\ndep-mod=1\ntop-mod=1\n[CodeModPermissions]\ndep-mod=\ntop-mod=\n").unwrap();
+    browser.sources = vec![repo_of(OFFICIAL), repo_of("Community/CodeMods")];
+    browser.local = Some(Local::read(home, BTreeSet::new(), None).unwrap());
+}
+
+#[test]
+fn removing_a_source_with_mods_lists_them_and_names_what_needs_them() {
+    let (_temp, home, mut browser) = developer_browser();
+    removal_home(&mut browser, &home);
+    browser.ask_remove(&repo_of("Community/CodeMods"));
+    let mut window = Window::new();
+    let words = window.settle(&mut browser, &home);
+    for text in [
+        "Remove source",
+        "• dep-mod",
+        "• top-mod",
+        "Saved games are not touched either way.",
+        "Keep mods",
+        "Remove mods too",
+        "Cancel",
+    ] {
+        assert!(shows(&words, text), "{text} in {words:?}");
+    }
+    window.click(&mut browser, &home, "Cancel");
+    assert!(browser.removal.is_none() && install::sources(&home).unwrap().len() == 2);
+}
+
+#[test]
+fn keep_mods_removes_only_the_source() {
+    let (_temp, home, mut browser) = developer_browser();
+    removal_home(&mut browser, &home);
+    let local = browser.local.take().unwrap();
+    let mods: Vec<_> = vec![("dep-mod".to_owned(), local.installed["dep-mod"].clone().unwrap())];
+    let action = Action::RemoveSource {
+        repo: repo_of("Community/CodeMods"),
+        mods,
+        remove_mods: false,
+        dependents: Vec::new(),
+    };
+    let done = apply(&home, "", action, &|| Ok(())).unwrap();
+    assert!(done.sources_changed);
+    assert_eq!(install::sources(&home).unwrap().len(), 1);
+    assert!(home.root.join("codemods/dep-mod").exists());
+    assert!(switches(&home).contains("dep-mod=1") && switches(&home).contains("top-mod=1"));
+}
+
+#[test]
+fn remove_mods_too_removes_them_and_turns_off_what_needed_them() {
+    let (_temp, home, mut browser) = developer_browser();
+    removal_home(&mut browser, &home);
+    let local = browser.local.take().unwrap();
+    let mods: Vec<_> = vec![("dep-mod".to_owned(), local.installed["dep-mod"].clone().unwrap())];
+    let dependents = local.dependents_of(&["dep-mod".to_owned()]);
+    assert_eq!(dependents, ["top-mod"]);
+    let action = |dependents: Vec<String>| Action::RemoveSource {
+        repo: repo_of("Community/CodeMods"),
+        mods: mods.clone(),
+        remove_mods: true,
+        dependents,
+    };
+    // The mods changed since the list was shown: nothing is removed.
+    assert!(apply(&home, "", action(Vec::new()), &|| Ok(())).is_err());
+    assert!(home.root.join("codemods/dep-mod").exists() && install::sources(&home).unwrap().len() == 2);
+    // A game runs: nothing is removed.
+    assert!(apply(&home, "", action(dependents.clone()), &|| Err("running".into())).is_err());
+    assert!(home.root.join("codemods/dep-mod").exists());
+
+    apply(&home, "", action(dependents), &|| Ok(())).unwrap();
+    assert!(!home.root.join("codemods/dep-mod").exists());
+    assert!(home.root.join("codemods/top-mod").exists(), "the other source's mod stays");
+    assert!(switches(&home).contains("top-mod=0"), "{}", switches(&home));
+    assert_eq!(install::sources(&home).unwrap().len(), 1);
+}
+
+#[test]
+fn a_source_with_no_installed_mods_asks_a_plain_question_and_a_running_game_refuses() {
+    let (_temp, home, mut browser) = developer_browser();
+    removal_home(&mut browser, &home);
+    browser.ask_remove(&repo_of(OFFICIAL.to_ascii_uppercase().as_str()));
+    let mut window = Window::new();
+    let words = window.settle(&mut browser, &home);
+    assert!(shows(&words, "No code mods are installed from it.") && !shows(&words, "Keep mods"), "{words:?}");
+    browser.removal = None;
+    browser.set_running(true);
+    browser.ask_remove(&repo_of("Community/CodeMods"));
+    assert!(browser.removal.is_none() && browser.note.as_ref().unwrap().1);
+}
+
+#[test]
+fn a_failing_source_shows_its_saved_catalog_and_one_failure_spares_the_others() {
+    let (_temp, home, _browser) = developer_browser();
+    let (a, a_bytes) = made_up_bytes("Good/One", 1, |_| {});
+    let (b, b_bytes) = made_up_bytes("Saved/One", 2, |_| {});
+    let c = repo_of("Never/Saved");
+    install::save_catalog(&home, &b, &b_bytes, "2026-12-01").unwrap();
+    let results = [
+        fetched(&home, a.clone(), Ok((Catalog::parse(&a_bytes, &a).unwrap(), a_bytes))),
+        fetched(&home, b.clone(), Err("Could not download codemods-index.json from Saved/One.".into())),
+        fetched(&home, c.clone(), Err("GitHub returned HTTP 404 for Never/Saved (codemods-index.json).".into())),
+    ];
+    assert!(results[0].1.is_ok() && results[0].2.is_none());
+    let offline = results[1].2.as_ref().unwrap();
+    assert_eq!(offline.date, "2026-12-01");
+    assert_eq!(results[1].1.as_ref().unwrap().mods.len(), 2);
+    assert!(results[2].1.is_err() && results[2].2.is_none(), "no copy: the error stands");
+    // The good one's catalog was kept for next time.
+    assert!(install::read_saved(&home, &a).unwrap().is_some());
+
+    // A corrupt copy and one over the size cap are no copy.
+    std::fs::write(home.root.join(".codemod-browser/catalogs/saved~one.json"), "garbage").unwrap();
+    assert!(saved_catalog(&home, &b).is_none());
+    std::fs::write(home.root.join(".codemod-browser/catalogs/saved~one.json"), vec![b' '; 5 * 1024 * 1024]).unwrap();
+    assert!(saved_catalog(&home, &b).is_none());
+}
+
+#[test]
+fn offline_greys_install_and_update_with_one_line_and_the_date() {
+    let (_temp, home, mut browser) = developer_browser();
+    browser.catalogs = vec![made_up("Community/CodeMods", 1, |_| {})];
+    let repo = browser.catalogs[0].0.clone();
+    let mut window = Window::new();
+    let words = details_of(&mut browser, &home, &mut window);
+    window.click(&mut browser, &home, "Install");
+    assert!(window.action.take().is_some(), "online: Install works {words:?}");
+
+    browser.offline = vec![(
+        repo,
+        Offline {
+            date: "2026-12-01".into(),
+            error: "Could not download codemods-index.json from Community/CodeMods.".into(),
+        },
+    )];
+    let words = window.settle(&mut browser, &home);
+    assert!(has(&words, "this list is from 2026-12-01") && has(&words, "wait until a refresh works"), "{words:?}");
+    window.click(&mut browser, &home, "Install");
+    assert!(window.action.take().is_none(), "offline: Install waits");
+}
+
+#[test]
+fn switching_a_source_on_and_off_is_one_atomic_write() {
+    let (_temp, home, mut browser) = panel_browser();
+    let ctx = egui::Context::default();
+    let other = repo_of("Community/CodeMods");
+    browser.switch_source(&home, &ctx, &other, false);
+    assert!(browser.is_off(&other) && install::sources_off(&home).unwrap().len() == 1);
+    // A write that fails changes nothing and says so.
+    let file = home.root.join(".codemod-browser/sources-off.json");
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    browser.switch_source(&home, &ctx, &repo_of("Bad/One"), false);
+    assert!(!browser.is_off(&repo_of("Bad/One")) && browser.note.as_ref().unwrap().1);
+    // A game that runs changes nothing either.
+    std::fs::remove_dir(&file).unwrap();
+    browser.set_running(true);
+    browser.switch_source(&home, &ctx, &repo_of("Bad/One"), false);
+    assert!(!browser.is_off(&repo_of("Bad/One")));
+}
+
+#[test]
+fn the_screenshot_aid_opens_the_panel_a_check_or_the_removal_prompt() {
+    let (_temp, home, mut browser) = developer_browser();
+    browser.aid("sources");
+    assert!(browser.panel.as_ref().is_some_and(|p| p.input.is_empty() && !p.check_now));
+    browser.aid("sources:Already/Listed");
+    browser.sources = vec![repo_of("Already/Listed")];
+    Window::new().settle(&mut browser, &home);
+    let panel = browser.panel.as_ref().unwrap();
+    assert!(!panel.check_now && panel.checking.is_none(), "an existing source is not fetched");
+    assert!(panel.checked.as_ref().is_some_and(|(_, r)| r.is_err()));
+    browser.panel = None;
+    removal_home(&mut browser, &home);
+    browser.aid("remove:Community/CodeMods");
+    assert!(browser.removal.is_none());
+    Window::new().settle(&mut browser, &home);
+    assert!(browser.removal.as_ref().is_some_and(|r| r.mods.len() == 1));
+}
+
+#[test]
+fn a_switch_waits_for_a_load_and_a_result_for_a_source_switched_off_is_dropped() {
+    let (_temp, home, mut browser) = panel_browser();
+    let ctx = egui::Context::default();
+    let other = repo_of("Community/CodeMods");
+    // A load in flight: the switch is refused and nothing is written.
+    let (send, receive) = mpsc::channel();
+    browser.refresh = Some(receive);
+    browser.switch_source(&home, &ctx, &other, false);
+    assert!(!browser.is_off(&other) && browser.note.as_ref().unwrap().1);
+    assert!(install::sources_off(&home).unwrap().is_empty());
+    let mut window = Window::new();
+    window.size = egui::vec2(1180.0, 900.0);
+    window.settle(&mut browser, &home);
+    assert!(browser.refresh.is_some(), "the load goes on");
+
+    // A result that arrives for a source that is off is not shown.
+    browser.off.push(other.clone());
+    browser.catalogs.clear();
+    let (repo, catalog) = made_up("Community/CodeMods", 3, |_| {});
+    send.send((repo, catalog, None, None)).unwrap();
+    let (repo, catalog) = made_up("Good/One", 1, |_| {});
+    send.send((repo, catalog, None, None)).unwrap();
+    let mut ui_window = Window::new();
+    ui_window.settle(&mut browser, &home);
+    assert!(!browser.catalogs.iter().any(|(r, _)| r.matches(&other)));
+    assert!(browser.catalogs.iter().any(|(r, _)| r.matches(&repo_of("Good/One"))), "the rest of the load stays");
+}
+
+#[test]
+fn a_panel_opened_from_a_link_knows_the_sources_and_check_refuses_one_already_added() {
+    let (_temp, home, _browser) = developer_browser();
+    install::add_repo(&home, repo_of("Community/CodeMods")).unwrap();
+    install::set_source_on(&home, &[], &repo_of("Community/CodeMods"), false).unwrap();
+    let uri = std::ffi::OsString::from("nvforever://add-source?github=community/codemods");
+    let mut browser = Browser::from_cli(cli_source(["--add-source".into(), uri]).unwrap());
+    let mut window = Window::new();
+    window.size = egui::vec2(1180.0, 900.0);
+    let words = window.settle(&mut browser, &home);
+    assert!(browser.refresh.is_none() && browser.sources.len() == 2, "read, not fetched");
+    assert!(browser.is_off(&repo_of("Community/CodeMods")));
+    assert!(shows(&words, "Switch on"), "{words:?}");
+    assert!(shows(&words, "Off · its mods are not listed in Browse"), "{words:?}");
+    browser.check_source(&egui::Context::default());
+    let panel = browser.panel.as_ref().unwrap();
+    assert!(panel.checking.is_none());
+    assert!(panel.checked.as_ref().is_some_and(|(_, r)| r.as_ref().is_err_and(|e| e.contains("already"))));
+}
+
+#[test]
+fn a_link_opened_panel_reports_a_bad_registry_once() {
+    let (_temp, home, _browser) = developer_browser();
+    std::fs::create_dir_all(&home.root).unwrap();
+    std::fs::write(home.root.join("codemod_sources.toml"), "not = [toml").unwrap();
+    let uri = std::ffi::OsString::from("nvforever://add-source?github=New/Source");
+    let mut browser = Browser::from_cli(cli_source(["--add-source".into(), uri]).unwrap());
+    let mut window = Window::new();
+    window.settle(&mut browser, &home);
+    assert!(browser.refresh.is_none());
+    assert_eq!(browser.sources, vec![repo_of(OFFICIAL)]);
+    assert!(browser.note.as_ref().is_some_and(|(_, err)| *err), "{:?}", browser.note);
+
+    browser.note = None;
+    window.settle(&mut browser, &home);
+    assert!(browser.note.is_none(), "registry is not re-read every frame");
+}
+
+#[test]
+fn with_every_source_off_the_empty_page_says_so() {
+    let (_temp, _home, mut browser) = panel_browser();
+    browser.catalogs.clear();
+    browser.off = browser.sources.clone();
+    assert_eq!(browser.empty_message(), "Every source is switched off. Open Manage sources to switch one on.");
+}
+
+#[test]
+fn a_catalog_that_could_not_be_kept_is_reported_not_dropped() {
+    let (_temp, home, _browser) = developer_browser();
+    let (a, bytes) = made_up_bytes("Good/One", 1, |_| {});
+    // A folder where the saved file belongs makes the write fail.
+    std::fs::create_dir_all(home.root.join(".codemod-browser/catalogs/good~one.json")).unwrap();
+    let result = fetched(&home, a.clone(), Ok((Catalog::parse(&bytes, &a).unwrap(), bytes)));
+    assert!(result.1.is_ok() && result.3.as_ref().is_some_and(|e| e.contains("Good/One")), "{:?}", result.3);
+}
+
+#[test]
+fn add_checked_reports_when_the_catalog_could_not_be_kept() {
+    let (_temp, home, mut browser) = developer_browser();
+    browser.sources = vec![repo_of(OFFICIAL)];
+    let (repo, bytes) = made_up_bytes("New/Source", 1, |_| {});
+    browser.panel = Some(Panel {
+        input: "New/Source".into(),
+        checked: Some((
+            "New/Source".into(),
+            Ok(Checked {
+                catalog: Catalog::parse(&bytes, &repo).unwrap(),
+                repo: repo.clone(),
+                index: bytes,
+            }),
+        )),
+        ..Panel::default()
+    });
+    std::fs::create_dir_all(home.root.join(".codemod-browser/catalogs/new~source.json")).unwrap();
+    browser.add_checked(&home);
+    assert!(install::sources(&home).unwrap().iter().any(|r| r.matches(&repo)));
+    assert!(browser.sources.iter().any(|r| r.matches(&repo)));
+    assert!(browser.catalogs.iter().any(|(r, c)| r.matches(&repo) && c.is_ok()));
+    assert!(browser.panel.as_ref().unwrap().input.is_empty());
+    let (note, error) = browser.note.as_ref().expect("save error reported");
+    assert!(*error && note.contains("Source added, but its catalog could not be kept"), "{note}");
+}
+
+#[test]
+fn a_switch_press_rewrites_an_unreadable_off_list() {
+    let (_temp, home, mut browser) = panel_browser();
+    let ctx = egui::Context::default();
+    std::fs::create_dir_all(home.root.join(".codemod-browser")).unwrap();
+    std::fs::write(home.root.join(".codemod-browser/sources-off.json"), "not json").unwrap();
+    browser.switch_source(&home, &ctx, &repo_of("Community/CodeMods"), false);
+    assert!(browser.is_off(&repo_of("Community/CodeMods")) && browser.is_off(&repo_of("Off/One")));
+    assert_eq!(install::sources_off(&home).unwrap().len(), 2);
 }

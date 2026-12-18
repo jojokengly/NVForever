@@ -204,6 +204,28 @@ Graphics, the launcher on High performance [design].
   (Install, Update, Hotfix, or Rollback and pin), the source, description, permissions, requirements,
   changelog, older versions, pin and uninstall; **Back** returns to the same place in the grid.
   An empty grid says why (sources still being read, none readable, none listed, nothing matching).
+  **Sources** [design] (#8188; `view/sources.rs`): **Manage sources…** opens a panel with a row per
+  source: badge, name (the ID on hover), `owner/repo`, mod count, the day it was updated, any error,
+  **Switch off/on** and **Remove**. The stock source can be switched off, never removed. A switched-off
+  source is not fetched and its mods are not in Browse; what is installed from it stays installed and
+  on or off as it was (its card says the source is switched off). **Add a source** has two steps: the
+  player enters `owner/repo` or an add-source link and presses **Check**, which fetches it and shows
+  its name, mod count and, for a third party, the warning; only **Add** saves it, and only while the
+  text is still what was checked. A failed Check says why and saves nothing; a source already added (in
+  any letter case) and the 33rd are refused. An `add-source` link or `--add-source` opens the panel with
+  the repository filled in and fetches nothing until Check. **Remove** lists the mods installed from the
+  source: **Keep mods** (the default), **Remove mods too** (the receipt-checked uninstall, turning off
+  and naming the mods that need them, as an uninstall does) or **Cancel**; a source with none asks a
+  plain question; saved games are never touched. Nothing here changes while a game the launcher started
+  runs (Developer mode excepted, as for the mods).
+  **Offline** [design]: each fetch that works keeps its index in
+  `.codemod-browser/catalogs/<owner>~<repo>.json` with the UTC day (atomic write, at most 4 MiB, read
+  back through the same validation). When a fetch fails the page lists that saved copy, says "this list
+  is from <day>" with the error, and greys Install and Update for that source until a refresh works; a
+  copy that is missing, corrupt or too big is no copy and the error stands. One source failing never
+  hides the others. **Files**: `codemod_sources.toml` is as before (`deny_unknown_fields`, so a
+  launcher from before reads it); which sources are off is `.codemod-browser/sources-off.json`, which
+  such a launcher never opens (it then lists a source this one switched off, as it always did) [hypothesis] (no older launcher was run; the registry file is tested byte for byte).
   **Finding** [design]: search (names, descriptions, authors) and the source and status filters
   and the order (name or source) are always above the grid; **More filters** opens a pop-up with
   the tier and the permission: the permissions some mod on the tab has (and the one selected),

@@ -399,12 +399,13 @@ impl Browser {
     }
 
     /// Why a mod has no entry to take its name and description from.
-    fn why_unlisted(&self, id: &str, source: &Repo) -> &'static str {
+    pub(super) fn why_unlisted(&self, id: &str, source: &Repo) -> &'static str {
         match self.catalogs.iter().find(|(repo, _)| source.matches(repo)) {
             Some((_, Ok(catalog))) if catalog.unreadable.iter().any(|other| other == id) => {
                 UNREADABLE
             }
             Some((_, Err(_))) => "Its source could not be read.",
+            None if self.is_off(source) => "Its source is switched off.",
             None if self.refresh.is_some() => "Its source is still being read.",
             _ => "Its source no longer lists this mod.",
         }
@@ -423,7 +424,10 @@ impl Browser {
             return "Checking sources…";
         }
         if !self.catalogs.is_empty() && self.catalogs.iter().all(|(_, c)| c.is_err()) {
-            return "No source could be read. Open Sources for the reason, then press Refresh.";
+            return "No source could be read. Open Manage sources for the reason, then press Refresh.";
+        }
+        if !self.sources.is_empty() && self.sources.iter().all(|r| self.is_off(r)) {
+            return "Every source is switched off. Open Manage sources to switch one on.";
         }
         let none_listed = self
             .catalogs
@@ -529,7 +533,9 @@ impl Browser {
     /// `NVF_LAUNCHER_PAGE=codemods:<spec>`, for screenshots: `installed`, `filters`,
     /// `filtered:<owner/repo>` (every filter set, with that source), `details:<id>`,
     /// `on:<id>` or `off:<id>` (the Installed tab with that button pressed), or `running:`
-    /// before any of these (as if the game ran).
+    /// before any of these (as if the game ran). `sources` opens the Manage sources panel,
+    /// `sources:<owner/repo>` with that repository checked, `remove:<owner/repo>` the prompt
+    /// for removing that source.
     pub(crate) fn aid(&mut self, spec: &str) {
         if let Some(rest) = spec.strip_prefix("running:") {
             self.aid_running = true;
@@ -551,6 +557,16 @@ impl Browser {
             self.sort = SortBy::Source;
             self.tier_filter = Some(Tier::Gameplay);
             self.permission_filter = Some("config");
+        } else if spec == "sources" {
+            self.panel = Some(Panel::default());
+        } else if let Some(source) = spec.strip_prefix("sources:") {
+            self.panel = Some(Panel {
+                input: source.to_owned(),
+                check_now: true,
+                ..Panel::default()
+            });
+        } else if let Some(source) = spec.strip_prefix("remove:") {
+            self.remove_aid = Repo::try_from(source.to_owned()).ok();
         } else if let Some(id) = spec.strip_prefix("details:") {
             self.open_id = Some(id.to_owned());
         }
@@ -573,7 +589,7 @@ impl Browser {
 
     /// Whether sources are still being read (a screenshot waits for them).
     pub(crate) fn loading(&self) -> bool {
-        self.refresh.is_some()
+        self.refresh.is_some() || self.panel.as_ref().is_some_and(|p| p.checking.is_some())
     }
 
     /// Everything about the selected mod, under its name and main button.
@@ -597,6 +613,7 @@ impl Browser {
             .and_then(|(_, r)| r.as_ref().ok())
             .and_then(|c| c.mods.iter().find(|e| e.id == id));
         let mut action = None;
+        let offline = self.offline_line(&repo);
         let switchable = owned.is_some() && local.package(&id).is_some();
         // What a rollback may go to: the offered release too when the installed one is above it
         // (it has become too new for this build), then the older readable ones; only ones that
@@ -656,7 +673,7 @@ impl Browser {
             let button = egui::Button::new(RichText::new(label).color(theme::p().on_gold))
                 .fill(theme::p().gold);
             if ui
-                .add_enabled(can_change && reviewed.compatible(), button)
+                .add_enabled(can_change && reviewed.compatible() && offline.is_none(), button)
                 .clicked()
             {
                 action = Some(Action::Install {
@@ -674,6 +691,9 @@ impl Browser {
         });
         if entry.is_none() {
             ui.label(self.why_unlisted(&id, &repo));
+        }
+        if let Some(line) = &offline {
+            ui.colored_label(theme::p().weak, line);
         }
         if let Some(why) = owned.and_then(|_| local.packages.get(&id)?.broken.as_deref()) {
             ui.colored_label(theme::p().bad, why);

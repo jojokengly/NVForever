@@ -367,6 +367,16 @@ impl Local {
         lost.remove(id);
         lost.into_iter().map(str::to_owned).collect()
     }
+
+    /// The mods that are on and need any of `ids`, which go together: the ones not in `ids`.
+    pub(super) fn dependents_of(&self, ids: &[String]) -> Vec<String> {
+        let mut all = BTreeSet::new();
+        for id in ids {
+            all.extend(self.dependents(id));
+        }
+        all.retain(|other| !ids.contains(other));
+        all.into_iter().collect()
+    }
 }
 
 /// Write `edit` to `codemods.ini` and, when `master`, turn all code mods on in
@@ -442,6 +452,30 @@ pub(super) fn turn_off(
                 .iter()
                 .map(String::as_str)
                 .chain([id])
+                .fold(ini.to_owned(), |text, id| set(&text, ENABLED, id, "0"))
+        },
+        false,
+    )
+}
+
+/// Turn off `ids` and the mods `shown` that need them, as one write; refused when the mods
+/// changed since `shown` was listed.
+pub(super) fn turn_off_all(
+    home: &EngineHome,
+    data: Option<&std::path::Path>,
+    ids: &[String],
+    shown: &[String],
+) -> Result<(), String> {
+    let local = Local::read(home, BTreeSet::new(), data)?;
+    if local.dependents_of(ids) != shown {
+        return Err("The code mods changed while this was open. Try again.".into());
+    }
+    write(
+        home,
+        |ini| {
+            shown
+                .iter()
+                .chain(ids)
                 .fold(ini.to_owned(), |text, id| set(&text, ENABLED, id, "0"))
         },
         false,

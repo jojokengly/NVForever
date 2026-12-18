@@ -1055,14 +1055,16 @@ fn fetch(repo: &Repo, mut url: String, file: &str, cap: u64) -> Result<Vec<u8>, 
     Err("Too many GitHub release redirects.".into())
 }
 
-fn fetch_catalog(repo: &Repo) -> Result<Catalog, String> {
+/// The catalog and the index bytes it was read from (which the browser keeps for offline use).
+fn fetch_index(repo: &Repo) -> Result<(Catalog, Vec<u8>), String> {
     let bytes = fetch(
         repo,
         format!("{}/releases/latest/download/{INDEX}", repo.url()),
         INDEX,
         MAX_METADATA,
     )?;
-    Catalog::parse(&bytes, repo)
+    let catalog = Catalog::parse(&bytes, repo)?;
+    Ok((catalog, bytes))
 }
 
 #[cfg(test)]

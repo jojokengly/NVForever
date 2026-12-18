@@ -11,6 +11,16 @@ const RECEIPT: &str = ".nvforever-source.json";
 /// receipt with a field it doesn't know.
 const RECEIPT_HASH: &str = ".nvforever-source.sha256";
 const BROWSER: &str = ".codemod-browser";
+/// Which sources are switched off, in the browser's own folder: `codemod_sources.toml` has
+/// `deny_unknown_fields`, so a launcher from before must find that file as it always was [design].
+const OFF: &str = "sources-off.json";
+/// Each source's last catalog, one file per source, under `BROWSER` [design].
+const CATALOGS: &str = "catalogs";
+/// The most a saved catalog's file may hold: the index (at most `MAX_METADATA`) and its date, the
+/// index written as a JSON string. Valid JSON at most doubles when escaped (`"`, `\` and line
+/// breaks become two bytes; anything else stays as it is, a raw control character being invalid),
+/// so a largest index fits with room to spare [design].
+const MAX_SAVED: u64 = 4 * MAX_METADATA;
 const MANIFEST: u64 = 64 * 1024;
 /// Where the game keeps which code mods are on and the permissions accepted for each
 /// (docs/design/code-mods.md §5); NVForever.ini only has the switch for all of them.
@@ -60,20 +70,166 @@ pub(super) fn add_repo(home: &EngineHome, repo: Repo) -> Result<(), String> {
 }
 
 pub(super) fn remove_repo(home: &EngineHome, repo: &Repo) -> Result<(), String> {
-    edit_sources(home, |repos| {
+    // One lock for the registry and the off-list, so a busy lock cannot leave one done.
+    let guard = lock(home)?;
+    edit_sources_locked(home, &guard, |repos| {
         if repo.verified() {
             return Err("The stock source is part of NVForever.".into());
         }
         repos.retain(|r| !r.matches(repo));
         Ok(())
+    })?;
+    // What was kept for it is of no use now; a leftover is harmless, so a failure is not one.
+    let _ = fs::remove_file(saved_path(home, repo));
+    if sources_off(home).is_ok_and(|off| off.iter().any(|r| r.matches(repo))) {
+        let _ = write_off(home, &guard, &[], |off| off.retain(|r| !r.matches(repo)));
+    }
+    Ok(())
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Off {
+    #[serde(default)]
+    off: Vec<Repo>,
+}
+
+/// The sources switched off (the official one may be among them).
+pub(super) fn sources_off(home: &EngineHome) -> Result<Vec<Repo>, String> {
+    let path = home.root.join(BROWSER).join(OFF);
+    match read_local(&path, MAX_METADATA).map_err(string)? {
+        None => Ok(Vec::new()),
+        Some(bytes) => Ok(serde_json::from_slice::<Off>(&bytes)
+            .map_err(|e| format!("Could not read which sources are off: {e}"))?
+            .off),
+    }
+}
+
+/// Rewrite the off-list. A file that cannot be parsed is replaced, starting from `known` (what
+/// the page believes is off) instead of failing on every press; a file that cannot be read still fails.
+fn write_off(
+    home: &EngineHome,
+    _lock: &HomeLock,
+    known: &[Repo],
+    edit: impl FnOnce(&mut Vec<Repo>),
+) -> Result<(), String> {
+    let path = home.root.join(BROWSER).join(OFF);
+    let mut off = match read_local(&path, MAX_METADATA).map_err(string)? {
+        None => Vec::new(),
+        Some(bytes) => serde_json::from_slice::<Off>(&bytes).map_or_else(|_| known.to_vec(), |o| o.off),
+    };
+    edit(&mut off);
+    let body = serde_json::to_vec(&Off { off }).map_err(string)?;
+    make_dir(&home.root.join(BROWSER)).map_err(string)?;
+    write_atomic(&home.root.join(BROWSER).join(OFF), &body).map_err(string)
+}
+
+/// Switch a source on or off: one locked, atomic write that changes nothing when it fails.
+pub(super) fn set_source_on(
+    home: &EngineHome,
+    known: &[Repo],
+    repo: &Repo,
+    on: bool,
+) -> Result<(), String> {
+    let guard = lock(home)?;
+    write_off(home, &guard, known, |off| {
+        off.retain(|r| !r.matches(repo));
+        if !on {
+            off.push(repo.clone());
+        }
     })
+    .map_err(|e| format!("Could not save the switch, so nothing changed: {e}"))
+}
+
+/// A source's catalog as last fetched.
+pub(super) struct Saved {
+    pub(super) date: String,
+    pub(super) index: Vec<u8>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct SavedFile {
+    date: String,
+    index: String,
+}
+
+fn saved_path(home: &EngineHome, repo: &Repo) -> PathBuf {
+    // Repository names hold only letters, digits and `._-`, so `~` cannot be part of one.
+    let name = repo.0.to_ascii_lowercase().replace('/', "~");
+    home.root.join(BROWSER).join(CATALOGS).join(format!("{name}.json"))
+}
+
+/// Keep `index`, a catalog this fetch read, with the day it was read; replaces the earlier copy whole.
+pub(super) fn save_catalog(
+    home: &EngineHome,
+    repo: &Repo,
+    index: &[u8],
+    date: &str,
+) -> Result<(), String> {
+    let file = SavedFile {
+        date: date.to_owned(),
+        index: String::from_utf8(index.to_vec()).map_err(string)?,
+    };
+    let body = serde_json::to_vec(&file).map_err(string)?;
+    if body.len() as u64 > MAX_SAVED {
+        return Err("The catalog is too big to keep.".into());
+    }
+    make_dir(&home.root.join(BROWSER)).map_err(string)?;
+    make_dir(&home.root.join(BROWSER).join(CATALOGS)).map_err(string)?;
+    write_atomic(&saved_path(home, repo), &body).map_err(string)
+}
+
+/// The kept catalog, if any; a copy that cannot be read is an error, not a copy.
+pub(super) fn read_saved(home: &EngineHome, repo: &Repo) -> Result<Option<Saved>, String> {
+    let Some(bytes) = read_local(&saved_path(home, repo), MAX_SAVED).map_err(string)? else {
+        return Ok(None);
+    };
+    let file: SavedFile = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("The saved catalog of {} is unreadable: {e}", repo.0))?;
+    Ok(Some(Saved {
+        date: file.date,
+        index: file.index.into_bytes(),
+    }))
+}
+
+/// The UTC day of a Unix time, as `YYYY-MM-DD`.
+pub(super) fn civil_date(seconds: u64) -> String {
+    // Days since 1970-01-01 to a calendar date (the proleptic Gregorian one).
+    let days = (seconds / 86_400) as i64 + 719_468;
+    let era = days.div_euclid(146_097);
+    let day_of_era = days.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_index = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_index + 2) / 5 + 1;
+    let month = if month_index < 10 { month_index + 3 } else { month_index - 9 };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+pub(super) fn today() -> String {
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    civil_date(seconds)
 }
 
 fn edit_sources(
     home: &EngineHome,
     edit: impl FnOnce(&mut Vec<Repo>) -> Result<(), String>,
 ) -> Result<(), String> {
-    let _lock = lock(home)?;
+    let guard = lock(home)?;
+    edit_sources_locked(home, &guard, edit)
+}
+
+/// `edit_sources` for a caller that holds the lock.
+fn edit_sources_locked(
+    home: &EngineHome,
+    _lock: &HomeLock,
+    edit: impl FnOnce(&mut Vec<Repo>) -> Result<(), String>,
+) -> Result<(), String> {
     let mut repos = sources(home)?;
     edit(&mut repos)?;
     if repos.len() > 32 {
@@ -890,7 +1046,19 @@ impl Drop for HomeLock {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static LOCK_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn take_lock_calls() -> usize {
+    LOCK_CALLS.with(|calls| calls.replace(0))
+}
+
 pub(crate) fn lock(home: &EngineHome) -> Result<HomeLock, String> {
+    #[cfg(test)]
+    LOCK_CALLS.with(|calls| calls.set(calls.get() + 1));
     guard_write(&home.root, None).map_err(string)?;
     fs::create_dir_all(&home.root).map_err(string)?;
     let state = home.root.join(BROWSER);
