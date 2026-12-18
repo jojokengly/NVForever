@@ -44,7 +44,7 @@ pub(crate) struct AuthoredPoint;
 struct Points {
     revision: u64,
     roots: Vec<(Entity, String)>,
-    spawned: Vec<Entity>,
+    spawned: BTreeMap<(Entity, String), Entity>,
 }
 fn sockets(mut commands: Commands, bridge: Option<Res<Phase3cBridge>>, mut prev: Local<Points>) {
     let Some(s) = bridge.as_deref().map(Phase3cBridge::scene) else {
@@ -65,9 +65,8 @@ fn sockets(mut commands: Commands, bridge: Option<Res<Phase3cBridge>>, mut prev:
     if roots == prev.roots && revision == prev.revision {
         return;
     }
-    for old in prev.spawned.drain(..) {
-        commands.entity(old).try_despawn();
-    }
+    // Preserve socket identities across unrelated edits so live bindings do not break.
+    let mut old_points = std::mem::take(&mut prev.spawned);
     for (parent, asset) in &roots {
         for (name, a) in s.definitions(asset) {
             if name == "optic" {
@@ -77,21 +76,24 @@ fn sockets(mut commands: Commands, bridge: Option<Res<Phase3cBridge>>, mut prev:
             let right = forward.cross(Vec3::from_array(a.up)).normalize_or_zero();
             let up = right.cross(forward);
             let rotation = Quat::from_mat3(&Mat3::from_cols(right, up, -forward));
-            if let Ok(mut parent) = commands.get_entity(*parent) {
-                parent.with_children(|builder| {
-                    prev.spawned.push(
-                        builder
-                            .spawn((
-                                AuthoredPoint,
-                                Name::new(name),
-                                Transform::from_translation(Vec3::from_array(a.pos))
-                                    .with_rotation(rotation),
-                            ))
-                            .id(),
-                    );
-                });
+            let tf = Transform::from_translation(Vec3::from_array(a.pos)).with_rotation(rotation);
+            let key = (*parent, name.clone());
+            if let Some(id) = old_points
+                .remove(&key)
+                .filter(|&id| commands.get_entity(id).is_ok())
+            {
+                commands.entity(id).insert(tf);
+                prev.spawned.insert(key, id);
+            } else if commands.get_entity(*parent).is_ok() {
+                let id = commands
+                    .spawn((AuthoredPoint, Name::new(name), tf, ChildOf(*parent)))
+                    .id();
+                prev.spawned.insert(key, id);
             }
         }
+    }
+    for id in old_points.into_values() {
+        commands.entity(id).try_despawn();
     }
     prev.revision = revision;
     prev.roots = roots;
@@ -398,13 +400,18 @@ type PropTree<'w, 's> = Query<
         Option<&'static ChildOf>,
     ),
 >;
-#[allow(clippy::type_complexity)]
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub(crate) fn follow_props(
     bridge: Option<Res<Phase3cBridge>>,
     vfx: Option<Res<CodemodVfxState>>,
     tree: PropTree,
     mut poses: Query<&mut GlobalTransform>,
     mut previous: Local<HashMap<Entity, ()>>,
+    mut commands: Commands,
+    body: Option<Res<crate::player_body::PlayerBody>>,
+    authored: Query<(), With<AuthoredPoint>>,
+    meshes: Query<Has<part_view::Original>, With<Mesh3d>>,
+    mut first_parts: Local<HashMap<Entity, bool>>,
 ) {
     let (Some(bridge), Some(vfx)) = (bridge.as_deref(), vfx.as_deref()) else {
         return;
@@ -414,6 +421,8 @@ pub(crate) fn follow_props(
         return;
     }
     let mut targets = BTreeMap::new();
+    let mut first_roots = BTreeMap::new();
+    let mut next_parts = HashMap::new();
     for b in scene
         .bindings()
         .into_iter()
@@ -453,7 +462,22 @@ pub(crate) fn follow_props(
             rotation: rot,
             scale: local.scale,
         };
-        targets.insert(root, GlobalTransform::from(tf));
+        let global = if model.reference == 0x14 && authored.contains(anchor) {
+            // The viewmodel camera applies nonuniform scale for its own FOV.
+            // Inherit that affine transform just like the gun and lens do.
+            first_roots.insert(
+                root,
+                body.as_deref().is_some_and(|p| p.first_person_drawn()) && model.drawn,
+            );
+            pose.mul_transform(Transform {
+                translation: to_bevy(b.offset),
+                scale: local.scale,
+                ..default()
+            })
+        } else {
+            GlobalTransform::from(tf)
+        };
+        targets.insert(root, global);
         scene.set_status(&b.owner, b.camera, b.kind, true);
     }
     let current = targets.keys().copied().map(|e| (e, ())).collect();
@@ -473,6 +497,12 @@ pub(crate) fn follow_props(
     for (root, tf) in targets {
         let mut stack = vec![(root, tf)];
         while let Some((e, g)) = stack.pop() {
+            if let Some(&shown) = first_roots.get(&root).filter(|_| meshes.contains(e)) {
+                if first_parts.get(&e) != Some(&shown) || !meshes.get(e).unwrap_or(false) {
+                    commands.queue(move |world: &mut World| part_view::present(world, e, shown));
+                }
+                next_parts.insert(e, shown);
+            }
             if let Ok(mut target) = poses.get_mut(e) {
                 *target = g;
             }
@@ -485,7 +515,15 @@ pub(crate) fn follow_props(
             }
         }
     }
+    for &e in first_parts.keys() {
+        if !next_parts.contains_key(&e) {
+            commands.queue(move |world: &mut World| part_view::restore(world, e));
+        }
+    }
+    *first_parts = next_parts;
 }
+
+mod part_view;
 
 #[cfg(test)]
 mod tests {
