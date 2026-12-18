@@ -229,6 +229,17 @@ Graphics, the launcher on High performance [design].
   it can be installed as it is now. When the installed version is an earlier one the source
   lists (`previous_versions`), the mod's details say so too and a higher number is still offered
   (its card then shows the hotfix or update). An install without a recorded hash compares nothing.
+  **The newest release it can use** (`src/codemods.rs`, `read_entry`) [design]: each release of
+  an entry (the current one and each of `previous_versions`) is judged on its own. One with a
+  field, runtime or `tier` this build doesn't know, an API it doesn't support or a permission it
+  doesn't know is too new for it; the newest release that is readable and runs here is the one
+  the card, Install and Update use, and the too-new ones above it get a line each in the details
+  ("Version X: <why>", or "Version X uses something this NVForever doesn't understand.").
+  An older release it can't read is left out, and the roll-back list holds only releases that run
+  here; when the installed version is above the offered one, the offered one is in that list.
+  The entry is greyed only when no release is readable. A bad value in any release (a bad
+  hash, a foreign URL, a version that doesn't parse) still rejects the whole source, and `js`
+  stays refused. A too-new release is never installable.
   **On and off** (`src/codemods/needs.rs`, `view/toggle.rs`) [design]: a button on the card of
   the Installed tab and in the details. It writes `codemods.ini` as the game does (switch `1`,
   approval the sorted permissions joined by `", "`, or switch `0`) by the game's own reading

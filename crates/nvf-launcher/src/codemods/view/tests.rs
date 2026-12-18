@@ -1558,3 +1558,102 @@ mod local_update {
         assert!(!shows(&window.settle(&mut browser, &home), "Review and turn on"));
     }
 }
+
+// ---- The newest release this build can use is offered (#8185) ----
+
+const TOO_NEW_LINE: &str = "Version 2.0.0 uses something this NVForever doesn't understand.";
+
+/// `mod-000` whose newest release (2.0.0) has something this build doesn't know, above a
+/// readable 1.5.0.
+fn newest_too_new() -> (Repo, Result<Catalog, String>) {
+    made_up("Community/CodeMods", 1, |index| {
+        let mut old = index["mods"][0].clone();
+        old.as_object_mut().unwrap().remove("id");
+        old["version"] = serde_json::json!("1.5.0");
+        old["tag"] = serde_json::json!("v1.5.0");
+        old["download_url"] = serde_json::json!(
+            "https://github.com/Community/CodeMods/releases/download/v1.5.0/mod-000.zip"
+        );
+        index["mods"][0]["previous_versions"] = serde_json::json!([old]);
+        index["mods"][0]["novel"] = serde_json::json!(true);
+    })
+}
+
+fn details_of_newest_too_new(installed_version: Option<&str>, pinned: bool) -> (Window, Vec<(String, egui::Pos2)>) {
+    let (_temp, home, mut browser) = developer_browser();
+    browser.catalogs = vec![newest_too_new()];
+    if let Some(version) = installed_version {
+        installed(&home, "mod-000", "Community/CodeMods", version);
+        if pinned {
+            let file = home.root.join("codemods/mod-000/.nvforever-source.json");
+            let text = std::fs::read_to_string(&file).unwrap().replace("false", "true");
+            std::fs::write(file, text).unwrap();
+        }
+    }
+    let mut window = Window::new();
+    window.size = egui::vec2(1200.0, 1400.0);
+    window.settle(&mut browser, &home);
+    let repo = browser.catalogs[0].0.clone();
+    browser.selected = Some((repo, "mod-000".into()));
+    window.details_only = true;
+    let words = window.settle(&mut browser, &home);
+    if shows(&words, "Install") {
+        window.click(&mut browser, &home, "Install");
+    } else if shows(&words, "Update") {
+        window.click(&mut browser, &home, "Update");
+    }
+    (window, words)
+}
+
+#[test]
+fn a_fresh_install_gets_the_newest_readable_release_and_the_details_say_why_not_newer() {
+    let (mut window, words) = details_of_newest_too_new(None, false);
+    assert!(shows(&words, TOO_NEW_LINE), "{words:?}");
+    match window.action.take() {
+        Some(Action::Install { release, pin, .. }) => {
+            assert_eq!((release.info.version.as_str(), pin), ("1.5.0", false));
+        }
+        _ => panic!("no install asked for"),
+    }
+}
+
+#[test]
+fn an_installed_mod_is_updated_to_the_newest_readable_release_only_when_it_is_newer() {
+    let (mut window, words) = details_of_newest_too_new(Some("1.0.0"), false);
+    assert!(shows(&words, "Update") && shows(&words, TOO_NEW_LINE), "{words:?}");
+    match window.action.take() {
+        Some(Action::Install { release, .. }) => assert_eq!(release.info.version, "1.5.0"),
+        _ => panic!("no update asked for"),
+    }
+    // Equal to the newest readable: nothing to offer, the line still says a newer one exists.
+    let (window, words) = details_of_newest_too_new(Some("1.5.0"), false);
+    assert!(!shows(&words, "Update") && !shows(&words, "Install"), "{words:?}");
+    assert!(shows(&words, TOO_NEW_LINE) && window.action.is_none());
+    // Pinned: never.
+    let (window, words) = details_of_newest_too_new(Some("1.0.0"), true);
+    assert!(!shows(&words, "Update") && window.action.is_none(), "{words:?}");
+}
+
+#[test]
+fn an_installed_release_that_is_now_too_new_can_be_rolled_back_to_the_offered_one() {
+    let (_temp, home, mut browser) = developer_browser();
+    browser.catalogs = vec![newest_too_new()];
+    installed(&home, "mod-000", "Community/CodeMods", "2.0.0");
+    let mut window = Window::new();
+    window.size = egui::vec2(1200.0, 1400.0);
+    window.settle(&mut browser, &home);
+    let repo = browser.catalogs[0].0.clone();
+    browser.selected = Some((repo, "mod-000".into()));
+    window.details_only = true;
+    window.click(&mut browser, &home, "Choose an earlier version…");
+    let words = window.settle(&mut browser, &home);
+    assert!(shows(&words, "1.5.0"), "{words:?}");
+    window.click(&mut browser, &home, "1.5.0");
+    window.click(&mut browser, &home, "Rollback and pin");
+    match window.action.take() {
+        Some(Action::Install { release, pin, .. }) => {
+            assert_eq!((release.info.version.as_str(), pin), ("1.5.0", true));
+        }
+        _ => panic!("no rollback asked for"),
+    }
+}

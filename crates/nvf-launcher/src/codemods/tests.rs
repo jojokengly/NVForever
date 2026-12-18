@@ -181,12 +181,15 @@ fn an_entry_with_something_new_is_set_aside_and_the_rest_still_works() {
     let catalog = parse(&index).unwrap();
     assert_eq!(
         catalog.mods.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
-        ["fine-mod", "script-entry"]
+        ["fine-mod", "new-old", "script-entry"]
     );
     assert_eq!(
         catalog.unreadable,
-        ["new-field", "new-requires", "new-limits", "new-old"]
+        ["new-field", "new-requires", "new-limits"]
     );
+    // An older release with something new is just dropped from the rollback list (#8185).
+    let kept = catalog.mods.iter().find(|e| e.id == "new-old");
+    assert!(kept.is_some_and(|e| e.previous_versions.is_empty() && e.newer.is_empty()));
 
     // What is wrong rather than new still rejects the source, and so do IDs that can't be trusted.
     for (what, mutate) in [
@@ -588,4 +591,197 @@ fn dev_folder(name: &str) -> DevFolder {
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(folder.join(INDEX), serde_json::to_vec(&valid_index()).unwrap()).unwrap();
     DevFolder(root)
+}
+
+// ---- The newest release this build can use is offered (#8185) ----
+
+/// An index with one entry, `test-mod`, whose releases are `top` (the declared current, 3.0.0)
+/// and an older readable 2.0.0; `edit` changes the top release.
+fn two_releases(edit: impl FnOnce(&mut Value)) -> Value {
+    let mut index = valid_index();
+    let mut old = index["mods"][0].clone();
+    old.as_object_mut().unwrap().remove("id");
+    old["version"] = json!("2.0.0");
+    old["tag"] = json!("v2.0.0");
+    old["download_url"] = json!(repo().asset("v2.0.0", "mod.zip"));
+    let top = &mut index["mods"][0];
+    top["version"] = json!("3.0.0");
+    top["tag"] = json!("v3.0.0");
+    top["download_url"] = json!(repo().asset("v3.0.0", "mod.zip"));
+    top["previous_versions"] = json!([old]);
+    edit(top);
+    index
+}
+
+fn parse_index(index: &Value) -> Result<Catalog, String> {
+    Catalog::parse(&serde_json::to_vec(index).unwrap(), &repo())
+}
+
+const NOT_UNDERSTOOD: &str = "Version 3.0.0 uses something this NVForever doesn't understand.";
+
+#[test]
+fn the_newest_release_this_build_can_use_is_offered() {
+    type Edit = fn(&mut Value);
+    let cases: [(&str, Edit, &str); 5] = [
+        ("unknown field", |t| t["novel"] = json!(1), NOT_UNDERSTOOD),
+        ("unknown runtime", |t| t["runtime"] = json!("wasm2"), NOT_UNDERSTOOD),
+        ("unknown tier", |t| t["tier"] = json!("cosmic"), NOT_UNDERSTOOD),
+        ("newer API", |t| t["api"] = json!("0.99"), "Version 3.0.0: Needs an NVForever with code-mod API 0.99."),
+        (
+            "unknown permission",
+            |t| t["permissions"] = json!(["game.read", "time.travel"]),
+            "Version 3.0.0: Needs a newer NVForever. This one doesn't know the permission time.travel.",
+        ),
+    ];
+    for (what, edit, reason) in cases {
+        let catalog = parse_index(&two_releases(edit)).unwrap();
+        assert!(catalog.unreadable.is_empty(), "{what}");
+        let entry = &catalog.mods[0];
+        assert_eq!(entry.current.info.version, "2.0.0", "{what}");
+        assert!(entry.current.compatible(), "{what}");
+        assert!(entry.previous_versions.is_empty(), "{what}");
+        assert_eq!(entry.newer.len(), 1, "{what}");
+        assert_eq!(entry.newer[0].version, "3.0.0", "{what}");
+        let line = entry.newer[0].line();
+        assert!(line.starts_with("Version 3.0.0"), "{what}: {line}");
+        assert!(line.contains(reason), "{what}: {line}");
+        assert!(!line.contains("needs a newer NVForever:"), "{what}: {line}");
+    }
+    // Nothing too new: the declared current is offered and nothing is listed.
+    let catalog = parse_index(&two_releases(|_| {})).unwrap();
+    assert_eq!(catalog.mods[0].current.info.version, "3.0.0");
+    assert_eq!(catalog.mods[0].previous_versions.len(), 1);
+    assert!(catalog.mods[0].newer.is_empty());
+}
+
+#[test]
+fn a_release_that_is_too_new_never_hides_a_bad_source_or_a_refused_runtime() {
+    // `js` is refused, not "too new".
+    assert!(parse_index(&two_releases(|t| t["runtime"] = json!("js"))).is_err());
+    // A bad value of a known field in a too-new release still rejects the source.
+    for (what, edit) in [
+        ("hash", (|t: &mut Value| t["sha256"] = json!("zz")) as fn(&mut Value)),
+        ("size", |t| t["size_bytes"] = json!(0)),
+        ("foreign url", |t| t["download_url"] = json!("https://evil.test/x.zip")),
+    ] {
+        assert!(
+            parse_index(&two_releases(|t| {
+                t["novel"] = json!(1);
+                edit(t);
+            }))
+            .is_err(),
+            "{what}"
+        );
+    }
+    // And a bad hash in the older, readable release.
+    let mut index = two_releases(|t| t["novel"] = json!(1));
+    index["mods"][0]["previous_versions"][0]["sha256"] = json!("zz");
+    assert!(parse_index(&index).is_err());
+    // A bad hash in a readable release above the offered one also rejects it.
+    assert!(parse_index(&two_releases(|t| {
+        t["api"] = json!("0.99");
+        t["sha256"] = json!("zz");
+    }))
+    .is_err());
+    // A too-new release whose version can't be parsed rejects the source.
+    assert!(parse_index(&two_releases(|t| {
+        t["novel"] = json!(1);
+        t["version"] = json!("not-a-version");
+    }))
+    .is_err());
+    assert!(parse_index(&two_releases(|t| {
+        t["novel"] = json!(1);
+        t.as_object_mut().unwrap().remove("version");
+    }))
+    .is_err());
+    // The same version twice still rejects it, too-new or not.
+    assert!(parse_index(&two_releases(|t| {
+        t["novel"] = json!(1);
+        t["version"] = json!("2.0.0");
+    }))
+    .is_err());
+}
+
+#[test]
+fn an_older_release_with_something_new_is_dropped_and_all_unreadable_sets_the_entry_aside() {
+    let mut index = two_releases(|_| {});
+    index["mods"][0]["previous_versions"][0]["novel"] = json!(1);
+    let catalog = parse_index(&index).unwrap();
+    assert!(catalog.unreadable.is_empty());
+    assert_eq!(catalog.mods[0].current.info.version, "3.0.0");
+    assert!(catalog.mods[0].previous_versions.is_empty());
+    assert!(catalog.mods[0].newer.is_empty());
+
+    let mut index = two_releases(|t| t["novel"] = json!(1));
+    index["mods"][0]["previous_versions"][0]["runtime"] = json!("wasm2");
+    let catalog = parse_index(&index).unwrap();
+    assert!(catalog.mods.is_empty());
+    assert_eq!(catalog.unreadable, ["test-mod"]);
+}
+
+#[test]
+fn only_readable_releases_below_the_offered_one_stay_for_rollback() {
+    let mut index = two_releases(|t| t["tier"] = json!("cosmic"));
+    let mut older = index["mods"][0]["previous_versions"][0].clone();
+    older["version"] = json!("1.0.0");
+    older["tag"] = json!("v1.0.0");
+    older["download_url"] = json!(repo().asset("v1.0.0", "mod.zip"));
+    index["mods"][0]["previous_versions"].as_array_mut().unwrap().push(older);
+    let catalog = parse_index(&index).unwrap();
+    let entry = &catalog.mods[0];
+    assert_eq!(entry.current.info.version, "2.0.0");
+    assert_eq!(
+        entry.previous_versions.iter().map(|r| r.info.version.as_str()).collect::<Vec<_>>(),
+        ["1.0.0"]
+    );
+}
+
+#[test]
+fn a_historical_release_newer_than_the_declared_current_still_rejects_the_source() {
+    let mut index = two_releases(|_| {});
+    index["mods"][0]["previous_versions"][0]["novel"] = json!(1);
+    index["mods"][0]["previous_versions"][0]["version"] = json!("4.0.0");
+    assert!(parse_index(&index).is_err());
+}
+
+#[test]
+fn a_release_too_new_to_read_still_needs_its_known_fields_and_its_own_asset() {
+    for key in ["version", "sha256", "size_bytes", "tag", "download_url"] {
+        assert!(
+            parse_index(&two_releases(|t| {
+                t["novel"] = json!(1);
+                t.as_object_mut().unwrap().remove(key);
+            }))
+            .is_err(),
+            "missing {key}"
+        );
+    }
+    // The same tag and file as an older, readable release is a duplicate, too-new or not.
+    let mut index = two_releases(|t| t["novel"] = json!(1));
+    let old = index["mods"][0]["previous_versions"][0].clone();
+    index["mods"][0]["tag"] = old["tag"].clone();
+    index["mods"][0]["download_url"] = old["download_url"].clone();
+    assert!(parse_index(&index).is_err());
+}
+
+#[test]
+fn the_offered_release_is_the_highest_however_the_list_is_ordered() {
+    let mut index = two_releases(|t| t["novel"] = json!(1));
+    let base = index["mods"][0]["previous_versions"][0].clone();
+    let release = |version: &str| {
+        let mut r = base.clone();
+        r["version"] = json!(version);
+        r["tag"] = json!(format!("v{version}"));
+        r["download_url"] = json!(repo().asset(&format!("v{version}"), "mod.zip"));
+        r
+    };
+    index["mods"][0]["previous_versions"] =
+        json!([release("1.0.0"), release("2.0.0-rc.1"), release("2.0.0")]);
+    let catalog = parse_index(&index).unwrap();
+    let entry = &catalog.mods[0];
+    assert_eq!(entry.current.info.version, "2.0.0");
+    assert_eq!(
+        entry.previous_versions.iter().map(|r| r.info.version.as_str()).collect::<Vec<_>>(),
+        ["2.0.0-rc.1", "1.0.0"]
+    );
 }

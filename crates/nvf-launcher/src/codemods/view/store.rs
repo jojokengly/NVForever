@@ -598,26 +598,28 @@ impl Browser {
             .and_then(|c| c.mods.iter().find(|e| e.id == id));
         let mut action = None;
         let switchable = owned.is_some() && local.package(&id).is_some();
+        // What a rollback may go to: the offered release too when the installed one is above it
+        // (it has become too new for this build), then the older readable ones; only ones that
+        // run here.
+        let releases = || {
+            entry
+                .into_iter()
+                .flat_map(|e| std::iter::once(&e.current).chain(&e.previous_versions))
+                .filter(|r| r.compatible())
+        };
         let history = |old: &&Release| {
             owned.is_some_and(|receipt| {
                 version::compare(&old.info.version, &receipt.version).is_some_and(|o| o.is_lt())
             })
         };
-        self.rollback = self.rollback.take().filter(|v| {
-            entry.is_some_and(|entry| {
-                entry
-                    .previous_versions
-                    .iter()
-                    .filter(history)
-                    .any(|r| r.info.version == *v)
-            })
-        });
-        let old = self.rollback.as_ref().and_then(|v| {
-            entry?
-                .previous_versions
-                .iter()
-                .find(|r| r.info.version == *v)
-        });
+        self.rollback = self
+            .rollback
+            .take()
+            .filter(|v| releases().filter(history).any(|r| r.info.version == *v));
+        let old = self
+            .rollback
+            .as_ref()
+            .and_then(|v| releases().filter(history).find(|r| r.info.version == *v));
         let reviewed = entry.map(|entry| old.unwrap_or(&entry.current));
         // Nothing is installed over the installed version when its current files changed. An
         // earlier version's changed files are only reported: a higher number is still offered.
@@ -700,8 +702,11 @@ impl Browser {
                 .and_then(|_| local.package(&id))
                 .map(|had| &reviewed.info.permissions - &had.permissions)
                 .unwrap_or_default();
+            for newer in &entry.newer {
+                ui.colored_label(theme::p().bad, newer.line());
+            }
             inspect_release(ui, reviewed, local, &added);
-            if !changed && entry.previous_versions.iter().any(|old| history(&old)) {
+            if !changed && releases().any(|old| history(&old)) {
                 ui.strong("Older versions");
                 egui::ComboBox::from_id_salt("codemod-rollback")
                     .selected_text(
@@ -711,7 +716,7 @@ impl Browser {
                     )
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut self.rollback, None, "Current release");
-                        for old in entry.previous_versions.iter().filter(history) {
+                        for old in releases().filter(history) {
                             ui.selectable_value(
                                 &mut self.rollback,
                                 Some(old.info.version.clone()),

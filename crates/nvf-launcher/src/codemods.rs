@@ -620,20 +620,40 @@ impl Release {
     }
 }
 
-#[derive(Debug, Deserialize)]
+/// An index entry as the launcher offers it: `current` is the newest release this build can
+/// read and run (the index's own current when it can), `previous_versions` the readable ones
+/// below it, `newer` the releases above it that this build can't use [design].
+#[derive(Debug)]
 struct Entry {
     id: String,
-    #[serde(flatten)]
     current: Release,
-    #[serde(default)]
     previous_versions: Vec<Release>,
+    newer: Vec<Newer>,
+}
+
+/// A release above the offered one that this build can't use. Only its version and the reason
+/// are kept, so it can never be installed.
+#[derive(Debug)]
+struct Newer {
+    version: String,
+    /// What this build lacks; `None` when it can't even read the release.
+    why: Option<String>,
+}
+
+impl Newer {
+    /// The line the details show for it.
+    fn line(&self) -> String {
+        match &self.why {
+            Some(why) => format!("Version {}: {why}", self.version),
+            None => format!("Version {} {RELEASE_UNREADABLE}", self.version),
+        }
+    }
 }
 
 #[derive(Debug)]
 struct Catalog {
     source_id: String,
     name: String,
-    repo: Repo,
     generated_at: String,
     mods: Vec<Entry>,
     /// IDs of entries that use something this build doesn't know. They can be listed but never
@@ -667,6 +687,8 @@ const LIMIT_FIELDS: &[&str] = &["memory-mb", "motion-workers"];
 
 /// Shown for an entry this build can't read; it doesn't promise that updating helps.
 const UNREADABLE: &str = "This entry uses something this NVForever doesn't understand.";
+/// Why a single release of an entry can't be used, when it has something this build doesn't know.
+const RELEASE_UNREADABLE: &str = "uses something this NVForever doesn't understand.";
 
 type Fields = serde_json::Map<String, serde_json::Value>;
 
@@ -687,15 +709,127 @@ fn release_is_newer(fields: &Fields, own: &[&str]) -> bool {
     })
 }
 
-fn entry_is_newer(fields: &Fields) -> bool {
-    release_is_newer(fields, ENTRY_FIELDS)
-        || fields
-            .get("previous_versions")
-            .and_then(serde_json::Value::as_array)
-            .is_some_and(|old| {
-                old.iter()
-                    .any(|r| r.as_object().is_some_and(|f| release_is_newer(f, &[])))
-            })
+/// Whether a release (as written in the index) is too new for this build: a field, runtime or
+/// tier it doesn't know. `js` is not new: it stays refused by `kind_valid`.
+fn too_new(fields: &Fields, own: &[&str]) -> bool {
+    let unknown = |key: &str, known: &[&str]| {
+        fields
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|v| !known.contains(&v))
+    };
+    release_is_newer(fields, own)
+        || unknown("runtime", &["wasm", "luau", "script-host", "js"])
+        || unknown("tier", &["visual", "gameplay"])
+}
+
+/// A release this build can't read keeps only its version and asset; the known fields it has
+/// must all be there and are held to their rules, so a missing or bad one rejects the source as
+/// for any release.
+fn check_unread(fields: &Fields, repo: &Repo) -> Result<(String, (String, String)), String> {
+    let bad = || "Invalid release metadata in the code-mod index.".to_string();
+    let text = |key: &str| {
+        fields
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(bad)
+    };
+    let version = text("version")?;
+    if version::Version::parse(version).is_none() || !valid_hash(text("sha256")?) {
+        return Err(bad());
+    }
+    if !fields
+        .get("size_bytes")
+        .and_then(serde_json::Value::as_u64)
+        .is_some_and(|n| (1..=MAX_DOWNLOAD).contains(&n))
+    {
+        return Err(bad());
+    }
+    let (tag, url) = (text("tag")?, text("download_url")?);
+    repo.check_asset_url(url, tag)?;
+    let file = url.rsplit('/').next().unwrap_or_default();
+    Ok((version.to_string(), (tag.to_string(), file.to_string())))
+}
+
+/// Reads one entry release by release: each is judged on its own, and the newest this build can
+/// read and run is offered. `None` when it can read none of them [design].
+fn read_entry(
+    id: String,
+    value: serde_json::Value,
+    repo: &Repo,
+    assets: &mut BTreeSet<(String, String)>,
+) -> Result<Option<Entry>, String> {
+    let invalid = |e: serde_json::Error| format!("Invalid code-mod index: {e}");
+    let serde_json::Value::Object(mut top) = value else {
+        return Err("Invalid code-mod index: an entry is not an object.".into());
+    };
+    let top_new = too_new(&top, ENTRY_FIELDS);
+    top.remove("id");
+    let old = match top.remove("previous_versions") {
+        None => Vec::new(),
+        Some(serde_json::Value::Array(old)) => old,
+        Some(_) => return Err("Invalid code-mod index: previous_versions is not a list.".into()),
+    };
+    let mut releases = vec![(top, top_new)];
+    for release in old {
+        let serde_json::Value::Object(fields) = release else {
+            return Err("Invalid code-mod index: a release is not an object.".into());
+        };
+        let new = too_new(&fields, &[]);
+        releases.push((fields, new));
+    }
+    // (version, the release when this build can read it)
+    let mut all: Vec<(String, Option<Release>)> = Vec::new();
+    for (fields, new) in releases {
+        if new {
+            let (version, asset) = check_unread(&fields, repo)?;
+            if !assets.insert(asset) {
+                return Err(format!("Duplicate release in the index for {id}."));
+            }
+            all.push((version, None));
+        } else {
+            let release: Release = serde_json::from_value(serde_json::Value::Object(fields)).map_err(invalid)?;
+            release.validate(repo)?;
+            if !assets.insert((release.tag.clone(), release.file().to_string())) {
+                return Err(format!("Duplicate release in the index for {id}."));
+            }
+            all.push((release.info.version.clone(), Some(release)));
+        }
+    }
+    let mut versions = BTreeSet::new();
+    if !all.iter().all(|(v, _)| versions.insert(v.clone())) {
+        return Err(format!("Duplicate release in the index for {id}."));
+    }
+    let declared = all[0].0.clone();
+    if all.iter().any(|(v, _)| version::compare(v, &declared).is_some_and(|o| o.is_gt())) {
+        return Err(format!(
+            "Historical release is newer than the current release for {id}."
+        ));
+    }
+    all.sort_by(|a, b| version::compare(&b.0, &a.0).unwrap_or(std::cmp::Ordering::Equal));
+    let offered = all
+        .iter()
+        .position(|(_, r)| r.as_ref().is_some_and(Release::compatible))
+        .or_else(|| all.iter().position(|(_, r)| r.is_some()));
+    let Some(offered) = offered else {
+        return Ok(None);
+    };
+    let mut rest = all.into_iter();
+    let newer = rest
+        .by_ref()
+        .take(offered)
+        .map(|(version, release)| Newer {
+            why: release.and_then(|r| r.unsupported()),
+            version,
+        })
+        .collect();
+    let current = rest.next().and_then(|(_, r)| r).expect("the offered release is readable");
+    Ok(Some(Entry {
+        id,
+        current,
+        previous_versions: rest.filter_map(|(_, r)| r).collect(),
+        newer,
+    }))
 }
 
 impl Catalog {
@@ -717,11 +851,12 @@ impl Catalog {
                     .into(),
             );
         }
-        // An entry with a field this build doesn't know is set aside by its ID. Anything else
+        // An entry none of whose releases this build can read is set aside by its ID. Anything else
         // wrong with an entry (a bad hash, a foreign URL, a missing field) still rejects the source.
         let mut mods = Vec::new();
         let mut unreadable = Vec::new();
         let mut ids = BTreeSet::new();
+        let mut assets = BTreeSet::new();
         for value in raw.mods {
             let id = value
                 .get("id")
@@ -732,43 +867,18 @@ impl Catalog {
             if !ids.insert(id.clone()) {
                 return Err(format!("Invalid or duplicate mod ID: {id}"));
             }
-            if value.as_object().is_some_and(entry_is_newer) {
-                unreadable.push(id);
-            } else {
-                mods.push(
-                    serde_json::from_value::<Entry>(value)
-                        .map_err(|e| format!("Invalid code-mod index: {e}"))?,
-                );
+            match read_entry(id.clone(), value, &raw.repo, &mut assets)? {
+                Some(entry) => mods.push(entry),
+                None => unreadable.push(id),
             }
         }
         let catalog = Self {
             source_id: raw.source_id,
             name: raw.name,
-            repo: raw.repo,
             generated_at: raw.generated_at,
             mods,
             unreadable,
         };
-        let mut assets = BTreeSet::new();
-        for entry in &catalog.mods {
-            let mut versions = BTreeSet::new();
-            for release in std::iter::once(&entry.current).chain(&entry.previous_versions) {
-                release.validate(&catalog.repo)?;
-                if !versions.insert(&release.info.version)
-                    || !assets.insert((&release.tag, release.file()))
-                {
-                    return Err(format!("Duplicate release in the index for {}.", entry.id));
-                }
-                if version::compare(&release.info.version, &entry.current.info.version)
-                    .is_some_and(|o| o.is_gt())
-                {
-                    return Err(format!(
-                        "Historical release is newer than the current release for {}.",
-                        entry.id
-                    ));
-                }
-            }
-        }
         Ok(catalog)
     }
 }

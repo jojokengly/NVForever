@@ -35,8 +35,11 @@ Template repository** to make your own copyable template.
    checked files and marks the release latest after upload.
 
 Use ASCII letters, digits, dots, underscores and hyphens in release tags. Keep
-older release assets online so players can still pin or roll back. Increment a
-mod's SemVer version whenever its package bytes change: the launcher does not
+older release assets online so players can still pin or roll back. A launcher
+offers the newest release it can use and skips the ones it can't read or run (a
+newer API, an unknown field), so an older release stays useful to players on an
+older NVForever [design]. Increment a mod's SemVer version whenever its package
+bytes change: the launcher does not
 update a mod whose source lists other files under the version a player has, so
 they get the new files once the number rises (or by uninstalling and installing
 again). A suggestion, not a rule: raise only the last number for a fix (players see
