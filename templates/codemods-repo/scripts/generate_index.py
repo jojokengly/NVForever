@@ -499,7 +499,7 @@ def package(folder, info, component, output, fnvtool):
     with tempfile.TemporaryDirectory() as directory:
         staged = Path(directory)
         for name, source in sorted(files.items()):
-            expect(safe_relative(name) and name.split("/")[0].lower() != ".nvforever-source.json", f"Unsafe archive path: {name}")
+            expect(safe_relative(name) and name.split("/")[0].lower() not in (".nvforever-source.json", ".nvforever-source.sha256"), f"Unsafe archive path: {name}")
             expect(source.is_file() and not source.is_symlink(), f"Non-file in package: {source}")
             parts = name.split("/")
             for i in range(1, len(parts) + 1):

@@ -1,4 +1,4 @@
-use super::*;
+use super::{needs, *};
 use fnv_install::{guard_write, ini_get, ini_pairs, ini_set, plugins, EngineHome, GameInstall};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
@@ -7,6 +7,9 @@ use std::path::{Component, Path, PathBuf};
 
 const REGISTRY: &str = "codemod_sources.toml";
 const RECEIPT: &str = ".nvforever-source.json";
+/// The installed package's SHA-256, in its own file: a launcher from before it refuses a
+/// receipt with a field it doesn't know.
+const RECEIPT_HASH: &str = ".nvforever-source.sha256";
 const BROWSER: &str = ".codemod-browser";
 const MANIFEST: u64 = 64 * 1024;
 /// Where the game keeps which code mods are on and the permissions accepted for each
@@ -98,14 +101,58 @@ pub(super) struct Receipt {
     pub(super) repo: Repo,
     pub(super) version: String,
     pub(super) pinned: bool,
+    /// None for an install from before the hash was recorded: nothing is compared.
+    #[serde(skip)]
+    pub(super) sha256: Option<String>,
+}
+
+impl Receipt {
+    /// Whether `release` has the installed version's number but other files.
+    pub(super) fn changed(&self, release: &Release) -> bool {
+        version::compare(&release.info.version, &self.version).is_some_and(|o| o.is_eq())
+            && self.sha256.as_ref().is_some_and(|h| *h != release.sha256)
+    }
+}
+
+/// Where an installed package lies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Origin {
+    /// In the home's `codemods/`, put there by the browser.
+    Browser,
+    /// In the home's `codemods/`, copied in by hand.
+    ByHand,
+    /// In `Data/NVForever/CodeMods`.
+    Data,
+    /// In an enabled mod of the Mods page.
+    Mod(String),
+}
+
+/// An installed package, as its own manifest describes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Package {
+    pub(super) name: String,
+    pub(super) version: String,
+    pub(super) authors: Vec<String>,
+    pub(super) description: String,
+    pub(super) permissions: BTreeSet<String>,
+    pub(super) required: Vec<Requirement>,
+    pub(super) optional: Vec<Requirement>,
+    pub(super) after: Vec<String>,
+    pub(super) origin: Origin,
+    /// Why the game cannot take this package.
+    pub(super) broken: Option<String>,
 }
 
 pub(super) struct Local {
     pub(super) installed: BTreeMap<String, Option<Receipt>>,
-    versions: BTreeMap<String, String>,
-    enabled: BTreeSet<String>,
+    /// Each installed mod as the game finds it: a later layer's copy over `Data`'s, the
+    /// home's over both.
+    pub(super) packages: BTreeMap<String, Package>,
     plugins: BTreeSet<String>,
-    switches: String,
+    /// `codemods.ini` as text.
+    pub(super) switches: String,
+    /// NVForever.ini's switch for all code mods.
+    pub(super) all_on: bool,
 }
 
 impl Local {
@@ -116,47 +163,90 @@ impl Local {
     ) -> Result<Self, String> {
         let mut local = Self {
             installed: BTreeMap::new(),
-            versions: BTreeMap::new(),
-            enabled: BTreeSet::new(),
+            packages: BTreeMap::new(),
             plugins: active_plugins,
             switches: switches(home).map_err(string)?,
+            // As the rest of the launcher reads it: a file that cannot be read is empty.
+            all_on: needs::all_on(&ini_text(home).unwrap_or_default()),
         };
         if let Some(folder) = data.and_then(data_codemods) {
-            local.scan(&folder, false)?;
+            local.scan_layer(&folder, &Origin::Data)?;
         }
-        local.scan(&home.root.join("codemods"), true)?;
+        // Under Mod Organizer 2 as well: this launcher's Play passes these to the game.
+        let mods = home.mods();
+        for layer in plugins::mod_content_layers(&mods) {
+            let folder = match layer.parent() {
+                Some(parent) if parent != mods => parent,
+                _ => layer.as_path(),
+            };
+            let name = folder.file_name().unwrap_or_default().to_string_lossy();
+            if let Some(codemods) = data_codemods(&layer) {
+                local.scan_layer(&codemods, &Origin::Mod(name.into_owned()))?;
+            }
+        }
+        local.scan_home(&home.root.join("codemods"))?;
         Ok(local)
     }
 
-    fn scan(&mut self, root: &Path, owned: bool) -> Result<(), String> {
+    /// The home's copy over a layer's: a copy the game cannot take leaves an earlier readable
+    /// one in use. Between layers the later file replaces the earlier, readable or not.
+    fn add(&mut self, id: String, package: Package) {
+        if package.broken.is_some() && self.package(&id).is_some() {
+            return;
+        }
+        self.packages.insert(id, package);
+    }
+
+    /// A `NVForever/CodeMods` folder of `Data` or of a mod: what has a `codemod.toml`. The
+    /// game's file index folds names to lower case.
+    fn scan_layer(&mut self, root: &Path, origin: &Origin) -> Result<(), String> {
+        let Ok(entries) = fs::read_dir(root) else {
+            return Ok(());
+        };
+        for entry in entries {
+            let path = entry.map_err(string)?.path();
+            let Some(manifest) = fnv_install::child_ci(&path, "codemod.toml") else {
+                continue;
+            };
+            let id = path.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+            let mut bytes = Vec::new();
+            let text = File::open(manifest)
+                .and_then(|file| file.take(MANIFEST + 1).read_to_end(&mut bytes))
+                .map_err(string);
+            let present = text.and_then(|size| {
+                if size as u64 > MANIFEST {
+                    return Err("codemod.toml is too large.".into());
+                }
+                parse_present(&bytes)
+            });
+            let package = package(&id, present, origin.clone());
+            self.installed.insert(id.clone(), None);
+            self.packages.insert(id, package);
+        }
+        Ok(())
+    }
+
+    /// The home's `codemods/`: every folder is a package to the game.
+    fn scan_home(&mut self, root: &Path) -> Result<(), String> {
         if !directory_exists(root).map_err(string)? {
             return Ok(());
         }
         for entry in fs::read_dir(root).map_err(string)? {
             let entry = entry.map_err(string)?;
             let id = entry.file_name().to_string_lossy().into_owned();
-            if !valid_id(&id) || !entry.file_type().map_err(string)?.is_dir() {
+            if id.starts_with('.') || !entry.file_type().map_err(string)?.is_dir() {
                 continue;
             }
             let path = entry.path();
-            if owned {
-                self.versions.remove(&id);
-                self.enabled.remove(&id);
-            }
-            if let Some(present) = read_present(&path)
-                .ok()
-                .filter(|m| id == m.id && APIS.contains(&m.api.as_str()))
-            {
-                if switched_on(&self.switches, &id, &present.permissions) {
-                    self.enabled.insert(id.clone());
-                }
-                self.versions.insert(id.clone(), present.version);
-            }
-            if owned {
-                self.installed.insert(id, receipt(&path).unwrap_or(None));
+            let receipt = receipt(&path).unwrap_or(None);
+            let origin = if receipt.is_some() {
+                Origin::Browser
             } else {
-                self.installed.insert(id, None);
-            }
+                Origin::ByHand
+            };
+            let package = package(&id, read_present(&path), origin);
+            self.installed.insert(id.clone(), receipt);
+            self.add(id, package);
         }
         Ok(())
     }
@@ -165,9 +255,8 @@ impl Local {
         let mut warnings = Vec::new();
         for r in &release.requires {
             let found = self
-                .versions
-                .get(&r.id)
-                .and_then(|v| version::Version::parse(v));
+                .package(&r.id)
+                .and_then(|p| version::Version::parse(&p.version));
             let matches = found
                 .zip(version::Requirement::parse(&r.version))
                 .is_some_and(|(version, requirement)| requirement.matches(version));
@@ -176,7 +265,7 @@ impl Local {
                     "Required code mod missing or incompatible: {} ({})",
                     r.id, r.version
                 ));
-            } else if !self.enabled.contains(&r.id) {
+            } else if !self.is_on(&r.id) {
                 warnings.push(format!("Required code mod is disabled: {}", r.id));
             }
         }
@@ -189,19 +278,6 @@ impl Local {
         }
         warnings
     }
-}
-
-/// On for the game: switched on, with exactly its present permissions accepted. The last
-/// entry counts, as in the game's reader.
-fn switched_on(switches: &str, id: &str, permissions: &BTreeSet<String>) -> bool {
-    let last = |section| {
-        ini_pairs(switches, section)
-            .into_iter()
-            .rfind(|(key, _)| key == id)
-            .map(|(_, value)| value)
-    };
-    let wanted = permissions.iter().cloned().collect::<Vec<_>>().join(", ");
-    last("CodeMods").as_deref() == Some("1") && last("CodeModPermissions") == Some(wanted)
 }
 
 pub(super) fn game_install(ini: &str) -> Option<GameInstall> {
@@ -294,6 +370,7 @@ pub(super) fn active_plugins(
         .collect())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn install(
     home: &EngineHome,
     repo: &Repo,
@@ -301,6 +378,8 @@ pub(super) fn install(
     release: &Release,
     previous: Option<&Receipt>,
     pin: bool,
+    needing: &[String],
+    may_change: &dyn Fn() -> Result<(), String>,
 ) -> Result<(), String> {
     prepare(repo, id, release)?;
     let sums = fetch(repo, repo.asset(&release.tag, SUMS), SUMS, MAX_METADATA)?;
@@ -312,7 +391,9 @@ pub(super) fn install(
         release.file(),
         release.size_bytes,
     )?;
-    install_bytes(home, repo, id, release, previous, pin, &sums, &bytes)
+    // The game may have started during the download.
+    may_change()?;
+    install_bytes(home, repo, id, release, previous, pin, needing, &sums, &bytes)
 }
 
 fn prepare(repo: &Repo, id: &str, release: &Release) -> Result<(), String> {
@@ -336,6 +417,8 @@ fn install_bytes(
     release: &Release,
     previous: Option<&Receipt>,
     pin: bool,
+    // The mods that are on and need this one: switched off with it.
+    needing: &[String],
     sums: &[u8],
     bytes: &[u8],
 ) -> Result<(), String> {
@@ -360,6 +443,9 @@ fn install_bytes(
     verify_owner(&target, repo, previous)?;
     if previous.is_some_and(|r| r.pinned) && !pin {
         return Err("Unpin the installed version before updating.".into());
+    }
+    if previous.is_some_and(|r| r.changed(release)) {
+        return Err("The source changed this package without a new version.".into());
     }
 
     let stage = state.join("staging");
@@ -438,12 +524,14 @@ fn install_bytes(
                 repo: repo.clone(),
                 version: manifest.info.version,
                 pinned: pin,
+                sha256: Some(release.sha256.clone()),
             },
         )?;
         // A manual package can appear while the archive is being unpacked.
         refuse_data_collision(game.as_ref(), id)?;
         // Disable before exposing any new bytes, including updates and rollback.
-        disable(home, id)?;
+        let off: Vec<&str> = needing.iter().map(String::as_str).chain([id]).collect();
+        disable_all(home, &off)?;
         if previous.is_some() {
             fs::rename(&target, &backup).map_err(string)?;
         }
@@ -575,23 +663,94 @@ fn verify_owner(target: &Path, repo: &Repo, expected: Option<&Receipt>) -> Resul
     Ok(())
 }
 
-/// What the launcher needs of a mod already in the folder, however it got there (installed by
-/// hand, by a mod manager, a script mod): its ID, version, API and permissions. It takes a
-/// manifest with fields this build doesn't know, which only an install refuses.
+/// What the launcher needs of a mod already in a folder, however it got there (installed by
+/// hand, by a mod manager, a script mod). It takes a manifest with fields this build doesn't
+/// know, which only an install refuses.
 #[derive(Deserialize)]
 struct Present {
     id: String,
+    name: Option<String>,
     version: String,
     api: String,
     #[serde(default)]
+    authors: Vec<String>,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
     permissions: BTreeSet<String>,
+    #[serde(default)]
+    load: Load,
+    #[serde(default)]
+    dependencies: BTreeMap<String, Dependency>,
+}
+
+fn parse_present(bytes: &[u8]) -> Result<Present, String> {
+    fnv_util::parse_toml(std::str::from_utf8(bytes).map_err(string)?)
 }
 
 fn read_present(folder: &Path) -> Result<Present, String> {
     let bytes = read_local(&folder.join("codemod.toml"), MANIFEST)
         .map_err(string)?
         .ok_or("Missing codemod.toml.")?;
-    fnv_util::parse_toml(std::str::from_utf8(&bytes).map_err(string)?)
+    parse_present(&bytes)
+}
+
+/// The package of the folder named `id`, with why the game would refuse its manifest.
+fn package(id: &str, present: Result<Present, String>, origin: Origin) -> Package {
+    let broken = |why: String| Package {
+        name: id.to_owned(),
+        version: String::new(),
+        authors: Vec::new(),
+        description: String::new(),
+        permissions: BTreeSet::new(),
+        required: Vec::new(),
+        optional: Vec::new(),
+        after: Vec::new(),
+        origin: origin.clone(),
+        broken: Some(why),
+    };
+    let present = match present {
+        Ok(present) => present,
+        Err(error) => return broken(error),
+    };
+    let unknown = present
+        .permissions
+        .iter()
+        .find(|p| !PERMISSIONS.iter().any(|(known, _)| known == p));
+    if !valid_id(&present.id) || present.id != id {
+        return broken("The manifest's ID does not match its folder.".into());
+    }
+    if !APIS.contains(&present.api.as_str()) {
+        return broken(format!("Needs code-mod API {}, which this build lacks.", present.api));
+    }
+    if version::Version::parse(&present.version).is_none() {
+        return broken(format!("{:?} is not a version number.", present.version));
+    }
+    if let Some(permission) = unknown {
+        return broken(format!("Unknown permission: {permission}"));
+    }
+    let mut required = present.load.requires;
+    let mut optional = Vec::new();
+    for (id, spec) in present.dependencies {
+        let (version, is_optional) = match spec {
+            Dependency::Version(version) => (version, false),
+            Dependency::Detailed { version, optional } => (version, optional),
+        };
+        let list = if is_optional { &mut optional } else { &mut required };
+        list.push(Requirement { id, version });
+    }
+    Package {
+        name: present.name.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| id.to_owned()),
+        version: present.version,
+        authors: present.authors,
+        description: present.description,
+        permissions: present.permissions,
+        required,
+        optional,
+        after: present.load.after,
+        origin,
+        broken: None,
+    }
 }
 
 fn read_manifest(folder: &Path) -> Result<Manifest, String> {
@@ -606,20 +765,37 @@ fn read_manifest(folder: &Path) -> Result<Manifest, String> {
 }
 
 fn receipt(folder: &Path) -> Result<Option<Receipt>, String> {
-    read_local(&folder.join(RECEIPT), MAX_METADATA)
+    let receipt: Option<Receipt> = read_local(&folder.join(RECEIPT), MAX_METADATA)
         .map_err(string)?
         .map(|b| serde_json::from_slice(&b).map_err(string))
-        .transpose()
+        .transpose()?;
+    Ok(receipt.map(|mut receipt| {
+        // A hash that can't be read checks nothing; it never takes the mod from the browser.
+        receipt.sha256 = read_local(&folder.join(RECEIPT_HASH), 128)
+            .ok()
+            .flatten()
+            .and_then(|b| String::from_utf8(b).ok())
+            .filter(|hash| valid_hash(hash));
+        receipt
+    }))
 }
 
 fn store_receipt(folder: &Path, receipt: &Receipt) -> Result<(), String> {
     let bytes = serde_json::to_vec(receipt).map_err(string)?;
-    write_atomic(&folder.join(RECEIPT), &bytes).map_err(string)
+    write_atomic(&folder.join(RECEIPT), &bytes).map_err(string)?;
+    if let Some(hash) = &receipt.sha256 {
+        write_atomic(&folder.join(RECEIPT_HASH), hash.as_bytes()).map_err(string)?;
+    }
+    Ok(())
 }
 
-fn ini_text(home: &EngineHome) -> io::Result<String> {
-    let bytes = read_local(&home.config_file(), MAX_METADATA)?.unwrap_or_default();
-    String::from_utf8(bytes).map_err(io::Error::other)
+/// NVForever.ini as the rest of the launcher reads it (`launch::write_ini`): through a link,
+/// of any size.
+pub(super) fn ini_text(home: &EngineHome) -> io::Result<String> {
+    match fs::read_to_string(home.config_file()) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        text => text,
+    }
 }
 
 fn switches(home: &EngineHome) -> io::Result<String> {
@@ -650,18 +826,48 @@ pub(super) fn edit_switches(
     Ok(())
 }
 
+/// Store `codemods.ini`, under the caller's lock.
+pub(super) fn write_switches(home: &EngineHome, old: &str, text: &str) -> Result<(), String> {
+    if text.len() as u64 > MAX_SWITCHES {
+        return Err("Code-mod settings are too large.".into());
+    }
+    guard_write(&home.root, None).map_err(string)?;
+    if text != old {
+        write_atomic(&home.root.join(SWITCHES), text.as_bytes()).map_err(string)?;
+    }
+    Ok(())
+}
+
+pub(super) fn restore_switches(home: &EngineHome, old: &str) -> Result<(), String> {
+    write_atomic(&home.root.join(SWITCHES), old.as_bytes()).map_err(string)
+}
+
+pub(super) fn write_ini_text(home: &EngineHome, text: &str) -> Result<(), String> {
+    let path = home.config_file();
+    guard_write(&path, None).map_err(string)?;
+    fnv_install::write_whole(&path, text.as_bytes()).map_err(string)
+}
+
 pub(super) fn disable(home: &EngineHome, id: &str) -> Result<(), String> {
+    disable_all(home, &[id])
+}
+
+/// Switch `ids` off in one write.
+pub(super) fn disable_all(home: &EngineHome, ids: &[&str]) -> Result<(), String> {
     let ini = switches(home).map_err(string)?;
-    let disabled = ini_set(&ini, "CodeMods", id, "0");
-    // ini_set replaces the first occurrence. Refuse ambiguous hand-edited settings.
-    if ini_pairs(&disabled, "CodeMods")
-        .iter()
-        .any(|(key, value)| key.eq_ignore_ascii_case(id) && value != "0")
-        || ini_get(&disabled, "CodeMods", id).as_deref() != Some("0")
-    {
-        return Err(
-            "Resolve duplicate code-mod settings in codemods.ini before installing.".into(),
-        );
+    let mut disabled = ini.clone();
+    for id in ids {
+        disabled = ini_set(&disabled, "CodeMods", id, "0");
+        // ini_set replaces the first occurrence. Refuse ambiguous hand-edited settings.
+        if ini_pairs(&disabled, "CodeMods")
+            .iter()
+            .any(|(key, value)| key.eq_ignore_ascii_case(id) && value != "0")
+            || ini_get(&disabled, "CodeMods", id).as_deref() != Some("0")
+        {
+            return Err(
+                "Resolve duplicate code-mod settings in codemods.ini before installing.".into(),
+            );
+        }
     }
     if disabled != ini {
         write_atomic(&home.root.join(SWITCHES), disabled.as_bytes()).map_err(string)?;
@@ -1026,10 +1232,9 @@ fn unpack(bytes: &[u8], stage: &Path) -> Result<(), String> {
             None | Some(0 | 0o100000 | 0o040000)
         );
         if !safe_relative(name)
-            || name
-                .split('/')
-                .next()
-                .is_some_and(|s| s.eq_ignore_ascii_case(RECEIPT))
+            || name.split('/').next().is_some_and(|s| {
+                s.eq_ignore_ascii_case(RECEIPT) || s.eq_ignore_ascii_case(RECEIPT_HASH)
+            })
             || entry.enclosed_name().is_none()
             || entry.is_symlink()
             || !regular_type

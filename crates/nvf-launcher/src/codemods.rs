@@ -2,6 +2,7 @@
 
 mod developer;
 mod install;
+mod needs;
 pub(crate) use developer::launch_args;
 pub(crate) use install::{has_package_manifests, lock as lock_home, metadata as checked_metadata};
 mod version;
@@ -75,6 +76,87 @@ const PERMISSIONS: &[(&str, &str)] = &[
     ("net.http", "Makes web requests to approved hosts (off by default)"),
     ("dialogue.scene", "Opens authored modal dialogue scenes with choices"),
 ];
+
+/// The heading a permission is listed under in a mod's details.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Group {
+    Game,
+    LooksAndSound,
+    MenusAndControls,
+    SavesAndSettings,
+    OtherMods,
+}
+
+impl Group {
+    const ALL: [(Self, &str); 5] = [
+        (Self::Game, "The game"),
+        (Self::LooksAndSound, "Looks and sound"),
+        (Self::MenusAndControls, "Menus and controls"),
+        (Self::SavesAndSettings, "Saves and settings"),
+        (Self::OtherMods, "Other mods and co-op"),
+    ];
+}
+
+/// Each permission's heading, and whether it is strong (it changes the game or the saves).
+const PERMISSION_KINDS: &[(&str, Group, bool)] = {
+    use Group::{
+        Game, LooksAndSound as Looks, MenusAndControls as Menus, OtherMods as Others,
+        SavesAndSettings as Saves,
+    };
+    &[
+        ("game.read", Game, false),
+        ("game.write", Game, true),
+        ("events", Game, false),
+        ("script.functions", Game, false),
+        ("hooks", Game, true),
+        ("save", Saves, true),
+        ("visual.bones", Looks, false),
+        ("visual.nif-data", Looks, false),
+        ("visual.world", Looks, false),
+        ("config", Saves, false),
+        ("net.sync", Others, false),
+        ("world.build", Game, true),
+        ("render.rtt", Looks, false),
+        ("render.material", Looks, false),
+        ("interop.export", Others, false),
+        ("interop.call", Others, false),
+        ("anim.rig", Looks, false),
+        ("ui.menus", Menus, false),
+        ("world.sim", Game, true),
+        ("render.shader", Looks, false),
+        ("assets.preload", Looks, false),
+        ("audio.control", Looks, false),
+        ("ui", Menus, false),
+        ("weather.write", Looks, true),
+        ("vfx.draw", Looks, false),
+        ("audio.play", Looks, false),
+        ("physics.write", Game, true),
+        ("input.bind", Menus, false),
+        ("anim.play", Looks, false),
+        ("ui.overlay", Menus, false),
+        ("combat.write", Game, true),
+        ("content.define", Game, true),
+        ("ai.control", Game, true),
+        ("dialogue.write", Game, true),
+        ("vehicles.control", Game, true),
+        ("anim.pose", Looks, false),
+        ("anim.movement", Game, true),
+        ("physics.rig", Game, true),
+        ("debug.draw", Looks, false),
+        ("anim.assets", Looks, false),
+        ("audio.radio", Looks, false),
+        ("combat.vats", Game, true),
+        ("camera.cinematic", Looks, false),
+        ("world.destruct", Game, true),
+    ]
+};
+
+fn permission_kind(permission: &str) -> Option<(Group, bool)> {
+    PERMISSION_KINDS
+        .iter()
+        .find(|(token, ..)| *token == permission)
+        .map(|&(_, group, strong)| (group, strong))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SourceTrust {
@@ -428,6 +510,22 @@ struct Release {
 }
 
 impl Release {
+    /// Visual or Gameplay, from the permissions alone, by the source template's rule
+    /// (`release_notes` in templates/codemods-repo/scripts/generate_index.py): Visual when it
+    /// has a `visual.*` permission and nothing else but `config` and `ui`, else Gameplay. The
+    /// index's own `tier` is not used [design].
+    fn tier_shown(&self) -> Tier {
+        let all = || self.info.permissions.union(&self.info.script_permissions);
+        let visual = all().any(|p| p.starts_with("visual."));
+        let gameplay =
+            all().any(|p| !matches!(p.as_str(), "config" | "ui") && !p.starts_with("visual."));
+        if visual && !gameplay {
+            Tier::Visual
+        } else {
+            Tier::Gameplay
+        }
+    }
+
     fn compatible(&self) -> bool {
         self.unsupported().is_none()
     }
@@ -775,7 +873,48 @@ fn redirect(repo: &Repo, from: &str, to: &str, file: &str) -> Result<String, Str
     }
 }
 
+/// Held by each test that sets `NVF_LAUNCHER_CODEMODS_DIR`, which the whole process sees.
+#[cfg(all(test, feature = "dev-source"))]
+static DEV_SOURCE_ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Developer builds only (the `dev-source` feature, for testing the page with made-up mods):
+/// with `NVF_LAUNCHER_CODEMODS_DIR=<folder>` set, a source's files are read from
+/// `<folder>/<owner>/<repo>/<file>` instead of GitHub. Whoever sets it chooses what gets
+/// installed under a source's name, the official one included, so the feature must never be
+/// in a release or CI build.
+#[cfg(feature = "dev-source")]
+fn local_source(repo: &Repo, file: &str, cap: u64) -> Option<Result<Vec<u8>, String>> {
+    let mut path = std::path::PathBuf::from(std::env::var_os("NVF_LAUNCHER_CODEMODS_DIR")?);
+    path.extend(repo.0.split('/'));
+    path.push(file);
+    Some(
+        std::fs::File::open(path)
+            .map_err(|e| format!("Could not read {file} of {} locally: {e}", repo.0))
+            .and_then(|source| read_capped(source, file, cap)),
+    )
+}
+
+#[cfg(not(feature = "dev-source"))]
+fn local_source(_: &Repo, _: &str, _: u64) -> Option<Result<Vec<u8>, String>> {
+    None
+}
+
+fn read_capped(source: impl Read, file: &str, cap: u64) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    source
+        .take(cap + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > cap {
+        return Err(format!("{file} exceeds its download size limit."));
+    }
+    Ok(bytes)
+}
+
 fn fetch(repo: &Repo, mut url: String, file: &str, cap: u64) -> Result<Vec<u8>, String> {
+    if let Some(local) = local_source(repo, file, cap) {
+        return local;
+    }
     for _ in 0..3 {
         let mut response = AGENT.get(&url).call().map_err(|e| match e {
             ureq::Error::StatusCode(code) => {
@@ -795,17 +934,7 @@ fn fetch(repo: &Repo, mut url: String, file: &str, cap: u64) -> Result<Vec<u8>, 
         if response.status() != 200 {
             return Err(format!("Unexpected download status {}.", response.status()));
         }
-        let mut bytes = Vec::new();
-        response
-            .body_mut()
-            .as_reader()
-            .take(cap + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|e| e.to_string())?;
-        if bytes.len() as u64 > cap {
-            return Err(format!("{file} exceeds its download size limit."));
-        }
-        return Ok(bytes);
+        return read_capped(response.body_mut().as_reader(), file, cap);
     }
     Err("Too many GitHub release redirects.".into())
 }

@@ -18,6 +18,9 @@ desktop = [
     "dep:rfd", "dep:windows-sys", "dep:winresource", "dep:trash", "dep:bytemuck",
 ]
 mobile = ["dep:zip", "dep:tar", "dep:flate2"]
+# Developer testing of the Code Mods page only: NVF_LAUNCHER_CODEMODS_DIR reads sources from a
+# folder (src/codemods.rs `local_source`). In no release or CI build.
+dev-source = []
 
 # #4592: unsafe code only where the launcher calls Win32 (display.rs `monitors`, dlss.rs
 # `gpu_names`, gpu.rs `adapters`, protocol.rs `set_value`, each allowed there), and every unsafe block says why it is sound.

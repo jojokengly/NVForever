@@ -544,3 +544,44 @@ fn official_source_uses_canonical_case_and_matches_case_insensitively() {
     assert!(lower.verified());
     assert!(!other.verified());
 }
+
+/// Without the `dev-source` feature the variable does nothing: every release and CI build.
+#[cfg(not(feature = "dev-source"))]
+#[test]
+fn a_normal_build_ignores_the_local_source_folder() {
+    let folder = dev_folder("ignored");
+    std::env::set_var("NVF_LAUNCHER_CODEMODS_DIR", &folder.0);
+    assert!(local_source(&repo(), INDEX, MAX_METADATA).is_none());
+    std::env::remove_var("NVF_LAUNCHER_CODEMODS_DIR");
+}
+
+#[cfg(feature = "dev-source")]
+#[test]
+fn the_developer_build_reads_a_local_source_within_the_size_limit() {
+    let _env = DEV_SOURCE_ENV.lock().unwrap_or_else(|e| e.into_inner());
+    let folder = dev_folder("read");
+    std::env::set_var("NVF_LAUNCHER_CODEMODS_DIR", &folder.0);
+    let catalog = fetch_catalog(&repo()).unwrap();
+    assert_eq!(catalog.mods[0].id, "test-mod");
+    let url = repo().asset("v1.0.0", INDEX);
+    assert!(fetch(&repo(), url.clone(), INDEX, 4).unwrap_err().contains("size limit"));
+    assert!(fetch(&repo(), url, "missing.zip", 4).is_err());
+    std::env::remove_var("NVF_LAUNCHER_CODEMODS_DIR");
+}
+
+/// A temporary local source holding `repo()`'s index, removed when dropped.
+struct DevFolder(std::path::PathBuf);
+
+impl Drop for DevFolder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn dev_folder(name: &str) -> DevFolder {
+    let root = std::env::temp_dir().join(format!("nvf-codemod-{name}-{}", uuid::Uuid::new_v4()));
+    let folder = root.join("Community").join("CodeMods");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join(INDEX), serde_json::to_vec(&valid_index()).unwrap()).unwrap();
+    DevFolder(root)
+}

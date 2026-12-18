@@ -94,6 +94,15 @@ pub(super) fn compare(a: &str, b: &str) -> Option<Ordering> {
     Some(Version::parse(a)?.cmp(Version::parse(b)?))
 }
 
+/// Whether `new` is newer than `old` by the last number only: the same first two numbers and
+/// a higher third. The same three numbers (a pre-release to its release, or to a later
+/// pre-release) is not a hotfix.
+pub(super) fn is_hotfix(old: &str, new: &str) -> bool {
+    Version::parse(old)
+        .zip(Version::parse(new))
+        .is_some_and(|(old, new)| old.core[..2] == new.core[..2] && new.core[2] > old.core[2])
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Op {
     Exact,

@@ -1,4 +1,5 @@
 use super::*;
+use crate::codemods::needs::switched_on;
 use zip::write::SimpleFileOptions;
 
 struct Home(EngineHome);
@@ -174,6 +175,7 @@ fn install_update_pin_rollback_uninstall_only_touches_home_packages() {
             release,
             previous,
             pin,
+            &[],
             sums.as_bytes(),
             bytes,
         )
@@ -187,8 +189,21 @@ fn install_update_pin_rollback_uninstall_only_touches_home_packages() {
     let one = receipt(&target).unwrap().unwrap();
     assert_eq!(one.version, "1.0.0");
     fs::write(home.switches(), on).unwrap();
-    apply(&new, Some(&one), false, &new_sums, &new_bytes).unwrap();
+    // What needs it goes off in the same write.
+    install_bytes(
+        &home.0,
+        &repo,
+        id,
+        &new,
+        Some(&one),
+        false,
+        &["other-mod".to_string()],
+        new_sums.as_bytes(),
+        &new_bytes,
+    )
+    .unwrap();
     assert_eq!(home.switch(id).as_deref(), Some("0"));
+    assert_eq!(home.switch("other-mod").as_deref(), Some("0"));
     let two = receipt(&target).unwrap().unwrap();
     assert_eq!(two.version, "2.0.0");
     assert!(apply(&old, Some(&one), true, &old_sums, &old_bytes).is_err());
@@ -230,6 +245,7 @@ fn refuses_checksum_size_manifest_and_api_mismatches_before_installing() {
             release,
             None,
             false,
+            &[],
             sums.as_bytes(),
             bytes,
         )
@@ -283,6 +299,7 @@ fn refuses_ambiguous_ini_cross_source_and_unmanaged_directory() {
             &release,
             None,
             false,
+            &[],
             sums.as_bytes(),
             &bytes,
         )
@@ -304,6 +321,7 @@ fn refuses_ambiguous_ini_cross_source_and_unmanaged_directory() {
             repo: Repo("Other/Repo".into()),
             version: "1.0.0".into(),
             pinned: false,
+            sha256: None,
         },
     )
     .unwrap();
@@ -414,6 +432,7 @@ fn installs_a_compiled_mod_with_the_games_other_manifest_fields() {
             release,
             None,
             false,
+            &[],
             sums.as_bytes(),
             &bytes,
         )
@@ -450,6 +469,7 @@ fn installs_a_script_mod_from_a_source() {
         &release,
         None,
         false,
+        &[],
         sums.as_bytes(),
         &bytes,
     )
@@ -477,6 +497,7 @@ fn installs_a_script_mod_from_a_source() {
         &release,
         None,
         false,
+        &[],
         sums.as_bytes(),
         &missing,
     )
@@ -499,6 +520,7 @@ fn an_absent_runtime_and_wasm_are_the_same() {
         &release,
         None,
         false,
+        &[],
         sums.as_bytes(),
         &bytes,
     )
@@ -538,6 +560,7 @@ fn script_files_are_held_to_the_games_sizes_and_encoding() {
             &release,
             None,
             false,
+            &[],
             sums.as_bytes(),
             &bytes,
         )
@@ -569,6 +592,7 @@ fn zip_rejects_unsafe_paths_links_case_aliases_and_special_files() {
         "CON.txt",
         "bad. ",
         ".nvforever-source.json",
+        ".nvforever-source.sha256",
     ] {
         let home = Home::new();
         let bytes = zip(|archive| {
@@ -682,6 +706,7 @@ fn settings_save_racing_an_update_or_rollback_keeps_the_new_version_disabled() {
                 release,
                 previous,
                 pin,
+                &[],
                 sums.as_bytes(),
                 bytes,
             )
@@ -737,6 +762,7 @@ fn install_refuses_a_data_package_and_preserves_the_enabled_entry() {
         &release,
         None,
         false,
+        &[],
         sums.as_bytes(),
         &bytes,
     )
@@ -770,6 +796,7 @@ fn installing_leaves_the_games_settings_file_alone() {
             &release,
             None,
             false,
+            &[],
             sums.as_bytes(),
             &bytes,
         )
@@ -900,6 +927,7 @@ fn replacing_a_package_requires_m1_component_syntax_and_portable_plugin_names() 
         &release,
         None,
         false,
+        &[],
         sums.as_bytes(),
         &bytes,
     )
@@ -938,6 +966,7 @@ fn replacing_a_package_requires_m1_component_syntax_and_portable_plugin_names() 
             &bad,
             Some(&old),
             false,
+            &[],
             bad_sums.as_bytes(),
             &bad_zip,
         )
@@ -965,6 +994,7 @@ fn oversized_component_cannot_replace_the_installed_version() {
         &release,
         None,
         false,
+        &[],
         sums.as_bytes(),
         &bytes,
     )
@@ -991,6 +1021,7 @@ fn oversized_component_cannot_replace_the_installed_version() {
         &release,
         Some(&old),
         false,
+        &[],
         sums.as_bytes(),
         &bytes,
     )
@@ -1021,4 +1052,69 @@ fn dropping_home_lock_releases_it_even_with_a_duplicated_handle() {
     );
     drop(reacquired);
     drop(inherited);
+}
+
+#[test]
+fn an_install_records_the_package_hash_and_refuses_other_files_under_the_same_version() {
+    /// The receipt as the launcher read it before it recorded hashes.
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct OldReceipt {
+        #[allow(dead_code)]
+        repo: Repo,
+        version: String,
+        #[allow(dead_code)]
+        pinned: bool,
+    }
+    let home = Home::new();
+    let repo = Repo("Community/CodeMods".into());
+    let toml = fixture_toml("1.0.0");
+    let bytes = fixture_zip(&toml);
+    let (release, sums) = fixture_release(&repo, &toml, &bytes);
+    install_bytes(
+        &home.0,
+        &repo,
+        "test-mod",
+        &release,
+        None,
+        false,
+        &[],
+        sums.as_bytes(),
+        &bytes,
+    )
+    .unwrap();
+    let target = home.0.root.join("codemods/test-mod");
+    let old: OldReceipt =
+        serde_json::from_slice(&fs::read(target.join(".nvforever-source.json")).unwrap()).unwrap();
+    assert_eq!(old.version, "1.0.0");
+    let one = receipt(&target).unwrap().unwrap();
+    assert_eq!(one.sha256.as_deref(), Some(release.sha256.as_str()));
+    set_pin(&home.0, "test-mod", &one, true).unwrap();
+    set_pin(
+        &home.0,
+        "test-mod",
+        &receipt(&target).unwrap().unwrap(),
+        false,
+    )
+    .unwrap();
+    assert_eq!(receipt(&target).unwrap().unwrap(), one);
+
+    let other = zip_with_component(&toml, "mod.wasm", SimpleFileOptions::default(), |a| {
+        a.write_all(b"other bytes").unwrap()
+    });
+    let (changed, sums) = fixture_release(&repo, &toml, &other);
+    let error = install_bytes(
+        &home.0,
+        &repo,
+        "test-mod",
+        &changed,
+        Some(&one),
+        false,
+        &[],
+        sums.as_bytes(),
+        &other,
+    )
+    .unwrap_err();
+    assert!(error.contains("without a new version"), "{error}");
+    assert_eq!(receipt(&target).unwrap().unwrap(), one);
 }
