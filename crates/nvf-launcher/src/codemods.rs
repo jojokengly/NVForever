@@ -85,14 +85,16 @@ enum Group {
     MenusAndControls,
     SavesAndSettings,
     OtherMods,
+    Network,
 }
 
 impl Group {
-    const ALL: [(Self, &str); 5] = [
+    const ALL: [(Self, &str); 6] = [
         (Self::Game, "The game"),
         (Self::LooksAndSound, "Looks and sound"),
         (Self::MenusAndControls, "Menus and controls"),
         (Self::SavesAndSettings, "Saves and settings"),
+        (Self::Network, "Network access"),
         (Self::OtherMods, "Other mods and co-op"),
     ];
 }
@@ -114,6 +116,10 @@ const PERMISSION_KINDS: &[(&str, Group, bool)] = {
         ("visual.nif-data", Looks, false),
         ("visual.world", Looks, false),
         ("config", Saves, false),
+        ("net.localhost", Group::Network, false),
+        ("net.http", Group::Network, false),
+        ("vfx.procedural", Looks, false),
+        ("dialogue.scene", Game, true),
         ("net.sync", Others, false),
         ("world.build", Game, true),
         ("render.rtt", Looks, false),
