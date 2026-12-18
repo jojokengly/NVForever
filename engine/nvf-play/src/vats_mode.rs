@@ -8870,6 +8870,7 @@ End)"#,
         assert_eq!(t0, VEHICLE_REF);
         assert_eq!(tok0, Some(veh_wp.get()));
         let proj_by = crate::combat::By {
+            loadout_damage: 1.0,
             actor: FormId::PLAYER_REF,
             weapon: FormId(0x600),
             ammo: None,

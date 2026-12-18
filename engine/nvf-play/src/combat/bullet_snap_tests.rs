@@ -106,6 +106,7 @@ fn combat_snap_app(snap: BulletSnap) -> App {
         phase4b: None,
         phase4c_world: None,
         active_vats_weakpoint: None,
+        scene: None,
         cycle: None,
         kick: Kick::default(),
         flying: Vec::new(),
