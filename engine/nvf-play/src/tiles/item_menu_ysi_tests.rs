@@ -130,7 +130,7 @@ fn duplicate_condition_rows_get_one_aligned_icon_each_on_first_settle() {
 
     let rows = vec![
         RowShown {
-            key: RowKey { units: (FormId(0x100), Some(1.0f32.to_bits()), 0), reference: None, nth: 0 },
+            key: RowKey { units: (FormId(0x100), Some(1.0f32.to_bits()), 0, None), reference: None, nth: 0 },
             name: "Varmint Rifle".into(),
             text: "Varmint Rifle".into(),
             equipped: true,
@@ -142,7 +142,7 @@ fn duplicate_condition_rows_get_one_aligned_icon_each_on_first_settle() {
             }),
         },
         RowShown {
-            key: RowKey { units: (FormId(0x100), Some(0.6f32.to_bits()), 0), reference: None, nth: 0 },
+            key: RowKey { units: (FormId(0x100), Some(0.6f32.to_bits()), 0, None), reference: None, nth: 0 },
             name: "Varmint Rifle".into(),
             text: "Varmint Rifle (CND 60%)".into(),
             equipped: false,
@@ -154,7 +154,7 @@ fn duplicate_condition_rows_get_one_aligned_icon_each_on_first_settle() {
             }),
         },
         RowShown {
-            key: RowKey { units: (FormId(0x200), Some(1.0f32.to_bits()), 0), reference: None, nth: 0 },
+            key: RowKey { units: (FormId(0x200), Some(1.0f32.to_bits()), 0, None), reference: None, nth: 0 },
             name: "T-51b Armor (BOS/Outcast)".into(),
             text: "T-51b Armor (BOS/Outcast)".into(),
             equipped: false,
@@ -204,7 +204,7 @@ fn vanilla_menu_without_ysi_xml_leaves_duplicate_rows_untouched() {
 
     let rows = vec![
         RowShown {
-            key: RowKey { units: (FormId(0x100), Some(1.0f32.to_bits()), 0), reference: None, nth: 0 },
+            key: RowKey { units: (FormId(0x100), Some(1.0f32.to_bits()), 0, None), reference: None, nth: 0 },
             name: "Varmint Rifle".into(),
             text: "Varmint Rifle".into(),
             equipped: false,
@@ -212,7 +212,7 @@ fn vanilla_menu_without_ysi_xml_leaves_duplicate_rows_untouched() {
             ysi: None,
         },
         RowShown {
-            key: RowKey { units: (FormId(0x100), Some(0.5f32.to_bits()), 0), reference: None, nth: 0 },
+            key: RowKey { units: (FormId(0x100), Some(0.5f32.to_bits()), 0, None), reference: None, nth: 0 },
             name: "Varmint Rifle".into(),
             text: "Varmint Rifle (CND 50%)".into(),
             equipped: false,

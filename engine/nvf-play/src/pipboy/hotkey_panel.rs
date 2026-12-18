@@ -261,7 +261,7 @@ pub fn track(
 
 /// Put a row's item in the held slot; returns the line the panel then shows.
 pub fn assign_row(hotkeys: &mut Hotkeys, slot: usize, r: &Row, deselect: bool) -> String {
-    let s = Slot { item: r.item.0, mods: r.mods, condition: r.condition };
+    let s = Slot { item: r.item.0, mods: r.mods, condition: r.condition, equipment_id: r.equipment_id };
     // The player's tweak: the slot it has already takes it off [design: docs/design/tweaks.md].
     if deselect && hotkeys.clear_if_holding(slot, s) {
         info!("hotkeys: slot {} emptied ({} was in it)", slot + 1, r.name);
@@ -389,7 +389,7 @@ mod tests {
     use crate::hotkeys::AMMO_SWAP;
 
     fn row(kind: ItemKind) -> Row {
-        Row { item: FormId(1), at: None, name: "Test tool".into(), count: 1, weight: None, value: None, kind: Some(kind), equipped: false, quest: false, condition: None, icon: None, price: None, bartered: false, loaded: false, dim: false, mods: 3, mods_value: 0, folder: None, reference: None, live: false, source: None, ysi: None }
+        Row { item: FormId(1), at: None, name: "Test tool".into(), count: 1, weight: None, value: None, kind: Some(kind), equipped: false, quest: false, condition: None, icon: None, price: None, bartered: false, loaded: false, dim: false, mods: 3, mods_value: 0, folder: None, reference: None, live: false, source: None, ysi: None, equipment_id: None }
     }
 
     #[test]

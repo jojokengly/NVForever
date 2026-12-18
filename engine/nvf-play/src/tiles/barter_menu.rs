@@ -492,7 +492,7 @@ pub(crate) mod tests {
 
     pub(crate) fn snapshot() -> Snapshot {
         let row = |id, equipped| item_menu::RowShown {
-            key: RowKey { units: (FormId(id), None, 0), reference: None, nth: 0 },
+            key: RowKey { units: (FormId(id), None, 0, None), reference: None, nth: 0 },
             name: format!("Item {id}"), text: format!("Item {id}"), equipped, dim: false, ysi: None,
         };
         Snapshot {
@@ -906,6 +906,7 @@ pub(crate) mod tests {
         let also_from = FormId(0x0500_09F3);
         let merchant = FormId(0x0010_4C79);
         let make_row = |item: FormId, name: &str, bartered: bool, source: Option<FormId>| Row {
+            equipment_id: None,
             item,
             at: None,
             name: name.into(),
@@ -1037,6 +1038,7 @@ pub(crate) mod tests {
         let medkit = FormId(0x0001_5169);
         let gun = FormId(0x0000_434F);
         let make_row = |item, name: &str, source| Row {
+            equipment_id: None,
             item,
             at: None,
             name: name.into(),

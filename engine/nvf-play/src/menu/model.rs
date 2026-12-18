@@ -150,6 +150,9 @@ pub struct Row {
     /// Resolved ySI sorting tag, icon texture path, and XML template when ySI is active
     /// (`None` in vanilla sessions without ySI) [design: `docs/spec-notes/ysi-filename.md`].
     pub ysi: Option<fnv_game::ui_ysi::YsiItemDisplay>,
+    /// Equipment instance identity (`Extra::equipment_id`): distinct identified copies stay
+    /// in separate rows even at the same condition and vanilla mods.
+    pub equipment_id: Option<[u8; 16]>,
 }
 
 /// What a live explosive's row says after its name (`fnv_game::pickpocket`, a grenade or
@@ -220,7 +223,7 @@ impl Row {
             FolderRow::Open(f) => f.name().to_string(),
             FolderRow::Back => BACK.to_string(),
         };
-        Row { item: FormId(0), at: None, name, count, weight: None, value: None, kind: None, equipped: false, quest: false, condition: None, icon: None, price: None, bartered: false, loaded: false, dim: false, mods: 0, mods_value: 0, folder: Some(f), reference: None, live: false, source: None, ysi: None }
+        Row { item: FormId(0), at: None, name, count, weight: None, value: None, kind: None, equipped: false, quest: false, condition: None, icon: None, price: None, bartered: false, loaded: false, dim: false, mods: 0, mods_value: 0, folder: Some(f), reference: None, live: false, source: None, ysi: None, equipment_id: None }
     }
 
     /// A clickable ySI category or subfolder row carrying its resolved display name, member
@@ -254,6 +257,7 @@ impl Row {
                 icon: cat.row_icon.clone(),
                 template: cat.template.clone(),
             }),
+            equipment_id: None,
         }
     }
 }
@@ -343,8 +347,9 @@ pub fn plain_error(world: &World<'_>, e: &SimError) -> String {
 }
 
 /// What tells a row's units apart: the item, the condition's bits (a condition is never
-/// negative, so the bits order as the numbers do) and the mod flags.
-pub type Units = (FormId, Option<u32>, u8);
+/// negative, so the bits order as the numbers do), the mod flags, and the equipment instance
+/// key.
+pub type Units = (FormId, Option<u32>, u8, Option<[u8; 16]>);
 
 impl Row {
     /// One unit's value before a trade's multiplier: the item's value at its condition
@@ -355,18 +360,19 @@ impl Row {
     }
 
     pub fn units(&self) -> Units {
-        (self.item, self.at.map(f32::to_bits), self.mods)
+        (self.item, self.at.map(f32::to_bits), self.mods, self.equipment_id)
     }
 
-    /// The units the row's actions take: its condition and its mods (weapon-mods.md §3).
+    /// The units the row's actions take: its condition, its mods (weapon-mods.md §3), and
+    /// its equipment identity when any.
     pub fn pick(&self) -> Pick {
-        Pick::row(self.at, self.mods)
+        Pick::row_unit(self.at, self.mods, self.equipment_id)
     }
 }
 
 /// The units [`Row::units`] names, for the simulation.
-fn units_pick(&(_, at, mods): &Units) -> Pick {
-    Pick::row(at.map(f32::from_bits), mods)
+fn units_pick(&(_, at, mods, equipment_id): &Units) -> Pick {
+    Pick::row_unit(at.map(f32::from_bits), mods, equipment_id)
 }
 
 /// The most of `count` units weighing `weight` each that fit in `room` (at least one, so
@@ -443,11 +449,12 @@ fn sort_rows_by(rows: &mut [Row], by_ysi_tag: bool) {
                 r.item,
                 std::cmp::Reverse(r.at.map(f32::to_bits)),
                 r.mods,
+                r.equipment_id,
             )
         };
         rows.sort_by_cached_key(key);
     } else {
-        let key = |r: &Row| (!r.bartered, r.name.as_bytes().to_vec(), r.item, std::cmp::Reverse(r.at.map(f32::to_bits)), r.mods);
+        let key = |r: &Row| (!r.bartered, r.name.as_bytes().to_vec(), r.item, std::cmp::Reverse(r.at.map(f32::to_bits)), r.mods, r.equipment_id);
         rows.sort_by_cached_key(key);
     }
 }
@@ -487,9 +494,9 @@ pub fn listing(world: &mut World<'_>, holder: FormId) -> Result<Listing, SimErro
         }
         let kind = it.as_ref().map(|i| i.kind);
         let at = matches!(kind, Some(ItemKind::Weapon | ItemKind::Armor)).then(|| extra.condition_or_whole());
-        // Groups of one item come together (`Inventory::groups`); live units are a row of
-        // their own.
-        if let Some(r) = rows.iter_mut().rev().take_while(|r| r.item == item).find(|r| r.at == at && r.mods == extra.mods && r.live == extra.live) {
+        // Groups of one item come together (`Inventory::groups`); live or differently-identified
+        // units are rows of their own.
+        if let Some(r) = rows.iter_mut().rev().take_while(|r| r.item == item).find(|r| r.at == at && r.mods == extra.mods && r.live == extra.live && r.equipment_id == extra.equipment_id) {
             r.count += count;
             r.equipped |= extra.equipped;
             continue;
@@ -516,6 +523,7 @@ pub fn listing(world: &mut World<'_>, holder: FormId) -> Result<Listing, SimErro
             live: extra.live,
             source: Some(holder),
             ysi: None,
+            equipment_id: extra.equipment_id,
         });
     }
     for r in &mut rows {
@@ -562,6 +570,7 @@ fn add_dropped_beside(world: &World<'_>, holder: FormId, l: &mut Listing) {
             live: false,
             source: None,
             ysi: None,
+            equipment_id: s.extra.equipment_id,
         };
         l.weight += f64::from(row.weight.unwrap_or(0.0)) * f64::from(row.count);
         l.value += (row.value.unwrap_or(0) + row.mods_value) as i64 * row.count as i64;
@@ -1307,6 +1316,7 @@ fn add_owned_loose(world: &World<'_>, merchant: FormId, l: &mut Listing) {
             live: false,
             source: None,
             ysi: None,
+            equipment_id: None,
         });
         added = true;
     }
@@ -2163,6 +2173,7 @@ impl MenuModel {
                             live: false,
                             source: None,
                             ysi: None,
+                            equipment_id: None,
                         }),
                     }
                 }
@@ -2206,6 +2217,7 @@ impl MenuModel {
                                 live: false,
                                 source: None,
                                 ysi: None,
+                                equipment_id: None,
                             }),
                         }
                     }
@@ -2866,7 +2878,7 @@ impl MenuModel {
                 }
                 moved += world.transfer_at(c, PLAYER, u.0, n - moved, units_pick(u))?;
             }
-            if moved < n && u.1.is_none() && u.2 == 0 {
+            if moved < n && u.1.is_none() && u.2 == 0 && u.3.is_none() {
                 buy_owned_loose(world, t.merchant, u.0, n - moved, &mut out.bought)?;
             }
         }
@@ -3020,6 +3032,7 @@ pub fn report_progress_fixture(mode: Mode, step: usize) -> MenuModel {
             live: false,
             source: None,
             ysi: None,
+            equipment_id: None,
         })
         .collect();
     m.lists = [Listing { rows: rows.clone(), ..Default::default() }, Listing { rows, ..Default::default() }];
@@ -3074,7 +3087,7 @@ pub fn report_trade_progress_fixture(step: usize) -> MenuModel {
         also_from: Vec::new(),
     };
     if step >= 1 {
-        t.offered[0].insert((FormId(100), None, 0), 1);
+        t.offered[0].insert((FormId(100), None, 0, None), 1);
     }
     m.trade = Some(t);
     m.navigated = step as u32;

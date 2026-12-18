@@ -13,8 +13,8 @@ pub(super) fn available(world: &mut fnv_sim::World<'_>, candidate: Slot) -> bool
     // Assignment must retain the exact, non-reserved identity selected by touch.
     let exact = world.peek(fnv_sim::FormId::PLAYER_REF).and_then(|state| state.inventory.as_ref())
         .is_some_and(|inventory| inventory.groups().any(|(id, extra, count)|
-            id.0 == candidate.item && extra.mods == candidate.mods && !extra.live && count > 0));
-    count > 0 && pick.mods == Some(candidate.mods) && exact
+            id.0 == candidate.item && extra.mods == candidate.mods && extra.equipment_id == candidate.equipment_id && !extra.live && count > 0));
+    count > 0 && pick.mods == Some(candidate.mods) && pick.equipment_id == Some(candidate.equipment_id) && exact
 }
 
 impl TouchItems {
@@ -67,7 +67,7 @@ impl TouchItems {
             self.message = "That item is unavailable. Choose another item.".into();
             return false;
         }
-        let candidate=Slot { item: row.item.0, mods: row.mods, condition: row.condition };
+        let candidate=Slot { item: row.item.0, mods: row.mods, condition: row.condition, equipment_id: row.equipment_id };
         if !available(world, candidate) {
             self.choose_binding_again();
             self.message="That item is no longer carried. Choose another item.".into();

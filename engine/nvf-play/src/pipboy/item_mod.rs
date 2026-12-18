@@ -222,11 +222,15 @@ pub struct Offer {
 /// equipped unit first when `equipped`): the mods on it and the carried mods that fit a
 /// slot not taken yet, by name. `None` for an item that is not a weapon with mod slots.
 pub fn offer(groups: &[(FormId, Extra, i32)], world: &World<'_>, w: &WeaponStats, item: FormId, at: Option<f32>, mods: u8, equipped: bool) -> Option<Offer> {
+    offer_for(groups, world, w, item, fnv_sim::Pick::row(at, mods), equipped)
+}
+
+fn offer_for(groups: &[(FormId, Extra, i32)], world: &World<'_>, w: &WeaponStats, item: FormId, pick: fnv_sim::Pick, equipped: bool) -> Option<Offer> {
     let forms = world.forms;
     if !w.mods.iter().any(|m| m.item.is_some() && mod_flag(m.slot) != 0) {
         return None;
     }
-    let mine = groups.iter().filter(|g| g.0 == item && g.1.is_at(at) && g.1.mods == mods).max_by_key(|g| g.1.equipped == equipped)?;
+    let mine = groups.iter().filter(|g| g.0 == item && g.1.picked(pick)).max_by_key(|g| g.1.equipped == equipped)?;
     let carried = |id: FormId| groups.iter().filter(|g| g.0 == id).map(|g| g.2).sum::<i32>();
     let mut choices: Vec<Choice> = w
         .mods
@@ -261,13 +265,13 @@ pub fn offer(groups: &[(FormId, Extra, i32)], world: &World<'_>, w: &WeaponStats
 pub fn current(active: &ActiveMenu, sim: &SimState, combat: Option<&crate::combat::Combat>) -> Option<Offer> {
     let m = active.0.as_ref().filter(|m| m.mode == Mode::Inventory)?;
     let r = m.list(Side::Player).rows.get(m.selected[Side::Player as usize])?;
-    offer_now(sim, combat, r.item, r.at, r.mods, r.equipped)
+    offer_now(sim, combat, r.item, r.pick(), r.equipped)
 }
 
-fn offer_now(sim: &SimState, combat: Option<&crate::combat::Combat>, item: FormId, at: Option<f32>, mods: u8, equipped: bool) -> Option<Offer> {
+fn offer_now(sim: &SimState, combat: Option<&crate::combat::Combat>, item: FormId, pick: fnv_sim::Pick, equipped: bool) -> Option<Offer> {
     let w = combat?.forms.weapons.get(&item)?;
     let groups: Vec<(FormId, Extra, i32)> = sim.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()).map(|i| i.groups().collect()).unwrap_or_default();
-    offer(&groups, &sim.world, w, item, at, mods, equipped)
+    offer_for(&groups, &sim.world, w, item, pick, equipped)
 }
 
 /// A mod's effect in words, from its effect and value A as `WeaponStats::modded` uses
@@ -450,7 +454,7 @@ pub fn keys(
                 // The menu stays open on the weapon as it is now, the same mod chosen
                 // [design: the owner's rule, 2026-10-27].
                 let unit = if done { Extra { mods: flags, ..o.extra } } else { o.extra };
-                match offer_now(&sim, combat.as_deref(), o.item, Some(unit.condition_or_whole()), unit.mods, unit.equipped) {
+                match offer_now(&sim, combat.as_deref(), o.item, fnv_sim::Pick::row_unit(Some(unit.condition_or_whole()), unit.mods, unit.equipment_id), unit.equipped) {
                     Some(n) => {
                         s.selected = n.choices.iter().position(|c| c.item == ch.item && c.slot == ch.slot).map_or(0, |i| i + 1);
                         s.offer = n;

@@ -91,7 +91,7 @@ fn binding_confirm_rechecks_actual_carried_identity_after_removal_and_different_
         for _ in 0..5{app.update();}
         assert!(app.world().resource::<TouchItems>().binding_ready());
         let candidate={let menu=app.world().resource::<ActiveMenu>().0.as_ref().unwrap();let row=&menu.list(Side::Player).rows[0];
-            crate::hotkeys::Slot { item: row.item.0, mods: row.mods, condition: row.condition }};
+            crate::hotkeys::Slot { item: row.item.0, mods: row.mods, condition: row.condition, equipment_id: row.equipment_id }};
         {let mut sim=app.world_mut().resource_mut::<crate::sim::SimState>();
             assert_eq!(sim.world.remove_item(FormId::PLAYER_REF,FormId(candidate.item),3).unwrap(),3);
             if replacement!="removed" {

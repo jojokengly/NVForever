@@ -301,7 +301,7 @@ mod tests {
     }
 
     fn row(item: u32, text: &str) -> RowShown {
-        RowShown { key: RowKey { units: (FormId(item), None, 0), reference: None, nth: 0 }, name: format!("Item {item}"), text: text.into(), equipped: false, dim: false, ysi: None }
+        RowShown { key: RowKey { units: (FormId(item), None, 0, None), reference: None, nth: 0 }, name: format!("Item {item}"), text: text.into(), equipped: false, dim: false, ysi: None }
     }
 
     fn snapshot(left: &[(u32, &str)], right: &[(u32, &str)], focus: Side, selected: usize) -> Snapshot {
@@ -1088,6 +1088,7 @@ mod tests {
             live: false,
             source,
             ysi: None,
+            equipment_id: None,
         };
         let mut m = MenuModel::empty(Mode::Container(container_ref), "Crate".into());
         m.lists = [
@@ -1202,6 +1203,7 @@ mod tests {
             live: false,
             source: Some(FormId::PLAYER_REF),
             ysi: None,
+            equipment_id: None,
         };
         let mut m = MenuModel::empty(Mode::Container(container_ref), "Crate".into());
         m.lists = [

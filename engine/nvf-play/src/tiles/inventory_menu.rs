@@ -1805,7 +1805,7 @@ mod tests {
     const ROW_H: f64 = 40.0;
 
     fn row(item: u32, text: &str) -> item_menu::RowShown {
-        item_menu::RowShown { key: RowKey { units: (FormId(item), None, 0), reference: None, nth: 0 }, name: format!("Item {item}"), text: text.into(), equipped: item == 1, dim: false, ysi: None }
+        item_menu::RowShown { key: RowKey { units: (FormId(item), None, 0, None), reference: None, nth: 0 }, name: format!("Item {item}"), text: text.into(), equipped: item == 1, dim: false, ysi: None }
     }
 
     fn shown(rows: usize, selected: usize) -> Shown {
@@ -3380,6 +3380,7 @@ mod tests {
             live: false,
             source: None,
             ysi: None,
+            equipment_id: None,
         };
 
         let mut state = ScriptState::over_no_plugins();
@@ -3467,6 +3468,7 @@ mod tests {
             live: false,
             source: None,
             ysi: None,
+            equipment_id: None,
         };
 
         let mut state = ScriptState::over_no_plugins();
@@ -3608,6 +3610,7 @@ End
             live: false,
             source: None,
             ysi: None,
+            equipment_id: None,
         };
 
         let mut state = ScriptState::over_no_plugins();

@@ -79,6 +79,7 @@ pub fn row_of(world: &World<'_>, item: u32, units: Units, count: u16) -> Row {
         live: false,
         source: None,
         ysi: None,
+        equipment_id: None,
     }
 }
 

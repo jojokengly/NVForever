@@ -261,7 +261,7 @@ pub fn after_repair_with(groups: &[(FormId, Extra, i32)], world: &World<'_>, rep
     if to >= SHOWN_FULL {
         return None;
     }
-    let n = offer(groups, world, repair_list, o.item, Pick::row(Some(to), o.extra.mods), o.extra.equipped);
+    let n = offer(groups, world, repair_list, o.item, Pick::row_unit(Some(to), o.extra.mods, o.extra.equipment_id), o.extra.equipped);
     n.map(|n| with_kits(n, groups, world, kit)).filter(Offer::usable)
 }
 
@@ -523,7 +523,7 @@ pub fn keys(
                 let to = s.after(&part);
                 let o = &s.offer;
                 let done = sim.world.inventory_mut(FormId::PLAYER_REF).is_ok_and(|inv| {
-                    let pick = if part.kit { Pick::ANY } else { Pick::row(Some(part.condition), part.extra.mods) };
+                    let pick = if part.kit { Pick::ANY } else { Pick::row_unit(Some(part.condition), part.extra.mods, part.extra.equipment_id) };
                     let taken: i32 = inv.take_at(part.item, 1, pick).iter().map(|g| g.1).sum();
                     taken == 1 && inv.set_condition_one(o.item, o.extra, to)
                 });

@@ -388,9 +388,9 @@ fn run_aid(time: AidTime, mut aid: ResMut<WheelAid>, mut hotkeys: ResMut<Hotkeys
                     continue;
                 };
                 let kind = sim.forms.item(id).map(|i| i.kind);
-                let (mods, condition) = sim.world.inventory_mut(FormId::PLAYER_REF).ok().and_then(|inv| inv.groups().find(|g| g.0 == id).map(|g| (g.1.mods, g.1.condition))).unwrap_or((0, None));
+                let (mods, condition, equipment_id) = sim.world.inventory_mut(FormId::PLAYER_REF).ok().and_then(|inv| inv.groups().find(|g| g.0 == id).map(|g| (g.1.mods, g.1.condition, g.1.equipment_id))).unwrap_or((0, None, None));
                 let name = sim.name(id).as_deref().unwrap_or("?").to_string();
-                let slot = Slot { item: id.0, mods, condition };
+                let slot = Slot { item: id.0, mods, condition, equipment_id };
                 match hotkeys.assign(n, slot, kind) {
                     Ok(_) => info!("hotkeys: slot {} holds {name} ({id}){}", n + 1, slot.condition_note()),
                     Err(e) => warn!("test aid NVF_PLAY_TEST_HOTKEYS: {name} not assigned: {e:?}"),

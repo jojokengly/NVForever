@@ -51,6 +51,10 @@ pub struct Extra {
     /// Absent from saves when `None`.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub magazine: Option<u32>,
+    /// [design] A Code Mods equipment key travels with one weapon through
+    /// inventory transfers. Unmodified items retain the original save shape.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub equipment_id: Option<[u8; 16]>,
 }
 
 fn is_zero(m: &u8) -> bool {
@@ -107,34 +111,58 @@ impl Extra {
         at.is_none_or(|c| self.condition_or_whole() == c)
     }
 
+    /// Whether this unit is vanilla-plain (ignoring `equipment_id`, which may tag a weapon
+    /// instance without changing its vanilla attachments or condition).
+    fn is_vanilla_plain(&self) -> bool {
+        Extra { equipment_id: None, ..*self } == Extra::default()
+    }
+
     /// Whether this unit is one of those `pick` names. A live unit ([`Extra::live`]) is
     /// never picked.
     pub fn picked(&self, pick: Pick) -> bool {
-        !self.live && self.is_at(pick.condition) && pick.mods.is_none_or(|m| self.mods == m)
+        !self.live
+            && self.is_at(pick.condition)
+            && pick.mods.is_none_or(|m| self.mods == m)
+            && pick.equipment_id.is_none_or(|id| self.equipment_id == id)
     }
 }
 
 /// Which units of an item an action takes: those at one condition (a fraction, units
-/// without one counting as whole) and with one set of mod flags, `None` for any. A menu
-/// row's action picks the row's units ([`Pick::row`]).
+/// without one counting as whole), with one set of mod flags, and optionally a specific
+/// `equipment_id`, `None` for any. A menu row's action picks the row's units ([`Pick::row`]
+/// / [`Pick::row_unit`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Pick {
     pub condition: Option<f32>,
     pub mods: Option<u8>,
+    /// When `Some(id)`, match only units with `Extra::equipment_id == id` (`Some(Some(k))`
+    /// for that key, `Some(None)` for untagged units); when `None`, match any `equipment_id`.
+    pub equipment_id: Option<Option<[u8; 16]>>,
 }
 
 impl Pick {
     /// Any unit.
-    pub const ANY: Pick = Pick { condition: None, mods: None };
+    pub const ANY: Pick = Pick { condition: None, mods: None, equipment_id: None };
 
-    /// The units at `condition` (any when `None`), whatever their mods.
+    /// The units at `condition` (any when `None`), whatever their mods or `equipment_id`.
     pub fn at(condition: Option<f32>) -> Pick {
-        Pick { condition, mods: None }
+        Pick { condition, mods: None, equipment_id: None }
     }
 
     /// A menu row's units: its condition (any when `None`) and exactly its mod flags.
     pub fn row(condition: Option<f32>, mods: u8) -> Pick {
-        Pick { condition, mods: Some(mods) }
+        Pick { condition, mods: Some(mods), equipment_id: None }
+    }
+
+    /// A menu row's units including its `equipment_id` (`Some(None)` for untagged units).
+    pub fn row_unit(condition: Option<f32>, mods: u8, equipment_id: Option<[u8; 16]>) -> Pick {
+        Pick { condition, mods: Some(mods), equipment_id: Some(equipment_id) }
+    }
+
+    /// Narrow this pick to units matching `equipment_id`.
+    pub fn with_equipment_id(mut self, equipment_id: Option<[u8; 16]>) -> Pick {
+        self.equipment_id = Some(equipment_id);
+        self
     }
 }
 
@@ -563,11 +591,21 @@ impl Inventory {
     }
 
     /// The unequipped unit [`Inventory::set_equipped_at`] takes among those `pick` names:
-    /// plain units first, broken ones last.
+    /// broken ones last, identified copies (`equipment_id`) before unidentified ones (most
+    /// recently worn/added first), and vanilla-plain unidentified units before worn or
+    /// modded unidentified ones (#6145).
     fn next_to_equip(s: &Stack, pick: Pick) -> Option<usize> {
         (0..s.groups.len())
             .filter(|&i| !s.groups[i].0.equipped && s.groups[i].0.picked(pick))
-            .min_by_key(|&i| (s.groups[i].0.broken(), !s.groups[i].0.is_plain()))
+            .min_by_key(|&i| {
+                let e = &s.groups[i].0;
+                (
+                    e.broken(),
+                    e.equipment_id.is_none(),
+                    if e.equipment_id.is_some() { false } else { !e.is_vanilla_plain() },
+                    std::cmp::Reverse(if e.equipment_id.is_some() { i } else { 0 }),
+                )
+            })
     }
 
     /// Whether an unequipped unit of `item` that is not broken is carried.
@@ -672,6 +710,25 @@ impl Inventory {
     /// The mod flags of the equipped unit of `item` (0 when none is equipped).
     pub fn equipped_mods(&self, item: FormId) -> u8 {
         self.items.get(&item).and_then(|s| s.groups.iter().find(|g| g.0.equipped)).map_or(0, |g| g.0.mods)
+    }
+
+    /// Identity, if requested by a mod, of the single equipped unit.
+    pub fn equipment_id(&self, item: FormId) -> Option<[u8; 16]> {
+        let stack = self.items.get(&item)?;
+        let mut worn = stack.groups.iter().filter(|(e, _)| e.equipped);
+        let (extra, count) = worn.next()?;
+        (*count == 1 && worn.next().is_none()).then_some(extra.equipment_id).flatten()
+    }
+
+    /// Attach a key only to a single worn unit. Never tag an entire stack.
+    pub fn identify_equipped(&mut self, item: FormId, key: [u8; 16]) -> Option<[u8; 16]> {
+        let stack = self.items.get_mut(&item)?;
+        let mut worn = stack.groups.iter_mut().filter(|(e, _)| e.equipped);
+        let (extra, count) = worn.next()?;
+        if *count != 1 || worn.next().is_some() {
+            return None;
+        }
+        Some(*extra.equipment_id.get_or_insert(key))
     }
 
     /// The saved loaded-magazine round count on the equipped unit of `item`, if any.
@@ -1072,6 +1129,69 @@ mod tests {
         assert_eq!(serde_json::to_value(&inv).unwrap()["0x00000010"]["groups"].as_array().unwrap().len(), 2);
         assert!(!inv.mark_live(FormId(0x11)));
         assert_eq!(inv.set_live_count(FormId(0x11), 1), 0);
+    }
+
+    #[test]
+    fn modular_equipment_keys_survive_save_transfer_and_duplicate_copies() {
+        let mut inv = Inventory::new();
+        let item = FormId(16);
+        inv.add(item, 2);
+        assert!(!serde_json::to_string(&inv).unwrap().contains("equipment_id"));
+        assert_eq!(inv.identify_equipped(item, [1; 16]), None);
+        assert!(inv.set_equipped(item));
+        assert_eq!(inv.identify_equipped(item, [1; 16]), Some([1; 16]));
+        assert_eq!(inv.identify_equipped(item, [2; 16]), Some([1; 16]));
+        inv.map_equipped(item, |e| Extra { mods: 2, condition: Some(0.75), ..e });
+        let mut inv: Inventory = serde_json::from_slice(&serde_json::to_vec(&inv).unwrap()).unwrap();
+        assert_eq!(inv.equipment_id(item), Some([1; 16]));
+        let moved = inv.take_equipped(item);
+        assert!(inv.set_equipped(item));
+        assert_eq!(inv.identify_equipped(item, [2; 16]), Some([2; 16]));
+        let mut other = Inventory::new();
+        for (e, n) in moved { other.add_extra(item, n, e); }
+        assert!(other.is_equipped(item));
+        assert!(other.clear_equipped(item));
+        assert!(other.set_equipped(item));
+        assert_eq!(other.equipment_id(item), Some([1; 16]));
+        assert_eq!(other.equipped_mods(item), 2);
+    }
+
+    #[test]
+    fn duplicate_same_condition_copies_keep_identified_priority_and_exact_pick_isolation() {
+        let mut inv = Inventory::new();
+        let item = FormId(0x25);
+        let key_a = [0xAA; 16];
+        let key_c = [0xCC; 16];
+
+        // Plain loot (Copy B) added alongside two tagged whole copies (Copy A, Copy C).
+        inv.add(item, 1);
+        inv.add_extra(item, 1, Extra { equipment_id: Some(key_a), ..Extra::default() });
+        inv.add_extra(item, 1, Extra { equipment_id: Some(key_c), ..Extra::default() });
+
+        // Unspecified Pick::ANY prefers identified over plain, and most recently worn among identified.
+        assert!(inv.set_equipped(item));
+        assert_eq!(inv.equipment_id(item), Some(key_c));
+
+        // Explicit equip of Copy A makes it the most-recently-worn identified copy after unequip.
+        assert!(inv.clear_equipped(item));
+        assert!(inv.set_equipped_at(item, Pick::row_unit(Some(1.0), 0, Some(key_a))));
+        assert_eq!(inv.equipment_id(item), Some(key_a));
+        assert!(inv.clear_equipped(item));
+        assert!(inv.set_equipped(item));
+        assert_eq!(inv.equipment_id(item), Some(key_a));
+
+        // Explicit untagged Pick selects only plain Copy B, not Copy A or Copy C.
+        assert!(inv.clear_equipped(item));
+        assert!(inv.set_equipped_at(item, Pick::row_unit(Some(1.0), 0, None)));
+        assert_eq!(inv.equipment_id(item), None);
+        assert!(inv.is_equipped(item));
+
+        // Broken identified copy does not block equipping a sound plain copy on Pick::ANY.
+        let mut broken_inv = Inventory::new();
+        broken_inv.add(item, 1);
+        broken_inv.add_extra(item, 1, Extra { condition: Some(0.0), equipment_id: Some(key_a), ..Extra::default() });
+        assert!(broken_inv.set_equipped(item));
+        assert_eq!(broken_inv.equipment_id(item), None);
     }
 
     #[test]

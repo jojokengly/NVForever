@@ -1026,13 +1026,13 @@ fn barter_and_drops_ask_how_many_too() {
     m.apply(&mut w, Command::One);
     m.apply(&mut w, Command::Amount(4));
     m.apply(&mut w, Command::AmountOk);
-    assert_eq!(m.trade.as_ref().unwrap().offered[Side::Player as usize].get(&(FormId(BULLETS), None, 0)), Some(&4));
+    assert_eq!(m.trade.as_ref().unwrap().offered[Side::Player as usize].get(&(FormId(BULLETS), None, 0, None)), Some(&4));
     assert_eq!(m.status.as_deref(), Some("Selling Ammo x4"));
     select(&mut m, Side::Container, "Ammo");
     assert!(m.selected_row(Side::Container).unwrap().bartered);
     m.apply(&mut w, Command::One);
     assert_eq!(m.quantity, None);
-    assert_eq!(m.trade.as_ref().unwrap().offered[Side::Player as usize].get(&(FormId(BULLETS), None, 0)), Some(&3));
+    assert_eq!(m.trade.as_ref().unwrap().offered[Side::Player as usize].get(&(FormId(BULLETS), None, 0, None)), Some(&3));
     // Inventory: drop 7 of the 10 rounds as one reference holding 7.
     let mut m = MenuModel::open_inventory(&mut w).unwrap();
     select(&mut m, Side::Player, "Ammo");
@@ -1945,7 +1945,7 @@ fn barter_hides_keys_on_both_sides_in_all_and_misc_while_inventory_and_container
     assert!(m.trade.as_ref().unwrap().withheld.iter().all(|(id, _)| !matches!(id.0, KEY_A | KEY_VALUED) && *id != cloned_key));
 
     // A stale offered key cannot survive refresh or trade acceptance.
-    m.trade.as_mut().unwrap().offered[Side::Player as usize].insert((FormId(KEY_VALUED), None, 0), 1);
+    m.trade.as_mut().unwrap().offered[Side::Player as usize].insert((FormId(KEY_VALUED), None, 0, None), 1);
     m.refresh(&mut w).unwrap();
     assert!(m.trade.as_ref().unwrap().is_empty());
     assert_eq!((count(&mut w, 0x14, KEY_VALUED), count(&mut w, BOX_REF, KEY_VALUED)), (2, 2));
@@ -1971,7 +1971,7 @@ fn ammo_the_weapon_cannot_fire_is_dim() {
     let row = |item: u32, kind: ItemKind| Row {
         item: FormId(item), at: None, name: format!("Item {item}"), count: 1, weight: None, value: None,
         kind: Some(kind), equipped: false, quest: false, condition: None, icon: None, price: None,
-        bartered: false, loaded: false, dim: true, mods: 0, mods_value: 0, folder: None, reference: None, live: false, source: None, ysi: None,
+        bartered: false, loaded: false, dim: true, mods: 0, mods_value: 0, folder: None, reference: None, live: false, source: None, ysi: None, equipment_id: None,
     };
     let mut rows = vec![row(1, ItemKind::Ammo), row(2, ItemKind::Ammo), row(3, ItemKind::Ammo), row(4, ItemKind::Weapon)];
     let dims = |rows: &[Row]| rows.iter().map(|r| r.dim).collect::<Vec<_>>();
@@ -2091,12 +2091,12 @@ fn quantity_select_short_keys_container_barter_inventory_and_weightless_pickup()
     b.apply(&mut wb, Command::AmountCancel);
     let a = b.apply(&mut wb, Command::OneSingle);
     assert!(a.changed && b.quantity.is_none(), "barter Ctrl OneSingle offers 1 without prompt");
-    assert_eq!(b.trade.as_ref().unwrap().offered[Side::Player as usize].get(&(FormId(CAN), None, 0)).copied(), Some(1));
+    assert_eq!(b.trade.as_ref().unwrap().offered[Side::Player as usize].get(&(FormId(CAN), None, 0, None)).copied(), Some(1));
     let b_can = b.list(Side::Player).rows.iter().position(|r| r.item == FormId(CAN) && !r.bartered).unwrap();
     b.selected[Side::Player as usize] = b_can;
     let a = b.apply(&mut wb, Command::Stack);
     assert!(a.changed && b.quantity.is_none(), "barter Shift Stack offers remaining 11 without prompt");
-    assert_eq!(b.trade.as_ref().unwrap().offered[Side::Player as usize].get(&(FormId(CAN), None, 0)).copied(), Some(12));
+    assert_eq!(b.trade.as_ref().unwrap().offered[Side::Player as usize].get(&(FormId(CAN), None, 0, None)).copied(), Some(12));
 
     // 4. Inventory: Drop asks on large stack, DropSingle drops 1, DropStack drops rest.
     let mut wi = World::new(&f.forms, &f.refs, SimConfig::default());
@@ -2180,4 +2180,99 @@ fn quantity_select_short_keys_setting_defaults_off_syncs_and_round_trips_ini() {
     assert!(!reloaded_off.world().resource::<QuantitySelectShortKeys>().0, "off restored from NVForever.ini");
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn duplicate_same_condition_copies_with_equipment_id_stay_apart_and_pick_own_copy() {
+    use fnv_sim::inventory::Extra;
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    let key_a = [0xAA; 16];
+    let key_c = [0xCC; 16];
+    // Copy A (tagged), two plain copies (merged into count 2), and Copy C (tagged) all whole/unmodded.
+    w.add_item_extra(PLAYER, FormId(RIFLE), 1, Extra { equipment_id: Some(key_a), ..Extra::default() }).unwrap();
+    w.add_item(PLAYER, FormId(RIFLE), 2).unwrap();
+    w.add_item_extra(PLAYER, FormId(RIFLE), 1, Extra { equipment_id: Some(key_c), ..Extra::default() }).unwrap();
+
+    let rows_of = |m: &MenuModel, side: Side| -> Vec<(i32, Option<[u8; 16]>, bool, bool)> {
+        m.list(side)
+            .rows
+            .iter()
+            .filter(|r| r.item == FormId(RIFLE))
+            .map(|r| (r.count, r.equipment_id, r.equipped, r.bartered))
+            .collect()
+    };
+    let select_id = |m: &mut MenuModel, side: Side, id: Option<[u8; 16]>| {
+        let i = m
+            .list(side)
+            .rows
+            .iter()
+            .position(|r| r.item == FormId(RIFLE) && r.equipment_id == id)
+            .expect("row for requested copy");
+        m.focus = side;
+        m.selected[side as usize] = i;
+    };
+
+    let mut inv = MenuModel::open_inventory(&mut w).unwrap();
+    assert_eq!(
+        rows_of(&inv, Side::Player),
+        vec![
+            (2, None, false, false),
+            (1, Some(key_a), false, false),
+            (1, Some(key_c), false, false),
+        ],
+        "plain copies merge while each identified copy stays a distinct row"
+    );
+
+    // Equipping the plain row equips an untagged copy, not Copy A or Copy C.
+    select_id(&mut inv, Side::Player, None);
+    inv.apply(&mut w, Command::One);
+    assert_eq!(w.get(PLAYER).unwrap().inventory.as_ref().unwrap().equipment_id(FormId(RIFLE)), None);
+    assert!(w.get(PLAYER).unwrap().inventory.as_ref().unwrap().is_equipped(FormId(RIFLE)));
+
+    // Unequipping and equipping Copy A selects Copy A by its equipment_id.
+    select_id(&mut inv, Side::Player, None);
+    inv.apply(&mut w, Command::One);
+    assert!(!w.get(PLAYER).unwrap().inventory.as_ref().unwrap().is_equipped(FormId(RIFLE)));
+    select_id(&mut inv, Side::Player, Some(key_a));
+    inv.apply(&mut w, Command::One);
+    assert_eq!(w.get(PLAYER).unwrap().inventory.as_ref().unwrap().equipment_id(FormId(RIFLE)), Some(key_a));
+
+    // Storing Copy A moves only Copy A; Copy C and plain copies stay in player inventory.
+    let mut c = MenuModel::open_container(&mut w, FormId(BOX_REF)).unwrap();
+    select_id(&mut c, Side::Player, Some(key_a));
+    c.apply(&mut w, Command::One);
+    assert_eq!(rows_of(&c, Side::Player), vec![(2, None, false, false), (1, Some(key_c), false, false)]);
+    assert_eq!(rows_of(&c, Side::Container), vec![(1, None, false, false), (1, Some(key_a), false, false)]);
+
+    // Barter keeps offered units keyed by equipment_id on both sides and transfers exact copies.
+    let mut m = barter(&mut w);
+    select_id(&mut m, Side::Player, Some(key_c));
+    m.apply(&mut w, Command::One);
+    assert_eq!(
+        rows_of(&m, Side::Container),
+        vec![
+            (1, Some(key_c), false, true),
+            (1, None, false, false),
+            (1, Some(key_a), false, false),
+        ]
+    );
+    assert_eq!(rows_of(&m, Side::Player), vec![(2, None, false, false)]);
+    select_id(&mut m, Side::Container, Some(key_a));
+    m.apply(&mut w, Command::One);
+    assert_eq!(rows_of(&m, Side::Player)[0], (1, Some(key_a), false, true));
+    w.add_item(PLAYER, FormId(CAPS), 1000).unwrap();
+    m.refresh(&mut w).unwrap();
+    m.apply(&mut w, Command::Accept);
+    assert!(m.status.as_deref().unwrap_or("").starts_with("Traded"), "{:?}", m.status);
+    assert_eq!(rows_of(&m, Side::Player), vec![(2, None, false, false), (1, Some(key_a), false, false)]);
+    assert_eq!(rows_of(&m, Side::Container), vec![(1, None, false, false), (1, Some(key_c), false, false)]);
+
+    // Dropping Copy A keeps its equipment_id on the dropped reference.
+    let mut inv = MenuModel::open_inventory(&mut w).unwrap();
+    select_id(&mut inv, Side::Player, Some(key_a));
+    inv.apply(&mut w, Command::Drop);
+    let dropped = inv.dropped.last().copied().expect("a dropped reference");
+    assert_eq!(w.peek(dropped).unwrap().extra.equipment_id, Some(key_a));
+    assert_eq!(rows_of(&inv, Side::Player), vec![(2, None, false, false)]);
 }

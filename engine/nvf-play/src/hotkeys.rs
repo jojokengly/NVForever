@@ -55,12 +55,21 @@ pub struct Slot {
     /// (#6173). `None` in older saves: any of them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub condition: Option<f32>,
+    /// Code-mod equipment identity (`Extra::equipment_id`) of the unit this slot was assigned
+    /// from. `None` in older saves or untagged copies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub equipment_id: Option<[u8; 16]>,
 }
 
 impl Slot {
     /// A slot for `item` with no condition (any unit with `mods`).
     pub fn new(item: u32, mods: u8) -> Slot {
-        Slot { item, mods, condition: None }
+        Slot { item, mods, condition: None, equipment_id: None }
+    }
+
+    /// Whether `other` refers to the same hotkey unit (item, vanilla mods, and equipment identity).
+    pub fn same_unit(self, other: Slot) -> bool {
+        self.item == other.item && self.mods == other.mods && self.equipment_id == other.equipment_id
     }
 
     /// The text the assignment log line adds for the slot's condition.
@@ -94,7 +103,7 @@ impl Hotkeys {
     /// Empty slot `index` when it holds `slot` already (the Deselect Hotkeys tweak);
     /// whether it did.
     pub fn clear_if_holding(&mut self, index: usize, slot: Slot) -> bool {
-        let holds = self.0.get(index).is_some_and(|s| s.is_some_and(|s| s.item == slot.item && s.mods == slot.mods));
+        let holds = self.0.get(index).is_some_and(|s| s.is_some_and(|s| s.same_unit(slot)));
         if holds {
             self.0[index] = None;
         }
@@ -109,7 +118,7 @@ impl Hotkeys {
         if !kind.is_some_and(can_hold) {
             return Err(Refused::NotUsable);
         }
-        let from = self.0.iter().position(|s| s.is_some_and(|s| s.item == slot.item && s.mods == slot.mods)).filter(|&i| i != index);
+        let from = self.0.iter().position(|s| s.is_some_and(|s| s.same_unit(slot))).filter(|&i| i != index);
         if let Some(i) = from {
             self.0[i] = None;
         }
@@ -195,23 +204,50 @@ const PLAYER: FormId = FormId::PLAYER_REF;
 pub fn carried(world: &mut World<'_>, slot: Slot) -> (i32, Pick) {
     let item = FormId(slot.item);
     let Ok(inv) = world.inventory_mut(PLAYER) else { return (0, Pick::ANY) };
-    let exact: i32 = inv.groups().filter(|g| g.0 == item && g.1.mods == slot.mods).map(|g| g.2).sum();
+    if let Some(key) = slot.equipment_id {
+        let count_for = |mods: Option<u8>| -> i32 {
+            inv.groups()
+                .filter(|g| g.0 == item && !g.1.live && g.1.equipment_id == Some(key) && mods.is_none_or(|m| g.1.mods == m))
+                .map(|g| g.2)
+                .sum()
+        };
+        let closest = |mods: Option<u8>| {
+            slot.condition.and_then(|want| {
+                inv.groups()
+                    .filter(|g| g.0 == item && !g.1.live && g.1.equipment_id == Some(key) && mods.is_none_or(|m| g.1.mods == m))
+                    .map(|g| g.1.condition_or_whole())
+                    .min_by(|a, b| (a - want).abs().total_cmp(&(b - want).abs()))
+            })
+        };
+        let exact = count_for(Some(slot.mods));
+        if exact > 0 {
+            return (exact, Pick::row_unit(closest(Some(slot.mods)), slot.mods, Some(key)));
+        }
+        // Keep an identified hotkey locked to its unit even if vanilla mods change, and
+        // never fall back to another copy when that unit is absent.
+        let same_id = count_for(None);
+        if same_id > 0 {
+            return (same_id, Pick { condition: closest(None), mods: None, equipment_id: Some(Some(key)) });
+        }
+        return (0, Pick::row_unit(slot.condition, slot.mods, Some(key)));
+    }
+    let exact: i32 = inv.groups().filter(|g| g.0 == item && g.1.mods == slot.mods && g.1.equipment_id.is_none()).map(|g| g.2).sum();
     if exact <= 0 {
         return (inv.count(item), Pick::ANY);
     }
-    let mods = Pick::row(None, slot.mods);
+    let untagged = Pick::row_unit(None, slot.mods, None);
     let near = slot.condition.and_then(|want| {
         inv.groups()
-            .filter(|g| g.0 == item && g.1.picked(mods))
+            .filter(|g| g.0 == item && g.1.picked(untagged))
             .map(|g| g.1.condition_or_whole())
             .min_by(|a, b| (a - want).abs().total_cmp(&(b - want).abs()))
     });
-    (exact, Pick::row(near, slot.mods))
+    (exact, Pick::row_unit(near, slot.mods, None))
 }
 
 /// Whether the unit of `item` in the player's hand (or on the body) is one `pick` names.
 fn worn_is(world: &mut World<'_>, item: FormId, pick: Pick) -> bool {
-    world.inventory_mut(PLAYER).is_ok_and(|inv| inv.groups().any(|g| g.0 == item && g.1.equipped && g.1.is_at(pick.condition) && pick.mods.is_none_or(|m| g.1.mods == m)))
+    world.inventory_mut(PLAYER).is_ok_and(|inv| inv.groups().any(|g| g.0 == item && g.1.equipped && g.1.picked(pick)))
 }
 
 /// Whether using the slot would put a new weapon in the player's hand: a carried weapon
@@ -359,7 +395,7 @@ mod tests {
         w.add_item_extra(PLAYER, gun, 1, Extra { condition: Some(0.3), ..Extra::default() }).unwrap();
         w.add_item_extra(PLAYER, gun, 1, Extra { condition: Some(0.9), ..Extra::default() }).unwrap();
         let in_hand = |w: &mut World<'_>| w.inventory_mut(PLAYER).unwrap().groups().find(|g| g.1.equipped).and_then(|g| g.1.condition);
-        let hotkeyed = Slot { item: gun.0, mods: 0, condition: Some(0.9) };
+        let hotkeyed = Slot { item: gun.0, mods: 0, condition: Some(0.9), equipment_id: None };
         assert!(takes_hand(w, Some(hotkeyed)));
         assert_eq!(use_slot(w, Some(hotkeyed)), Used::Equipped);
         assert_eq!(in_hand(w), Some(0.9), "the hotkeyed copy, not the older one");
@@ -382,12 +418,79 @@ mod tests {
 
     #[test]
     fn a_slots_condition_is_saved_and_old_slots_read_without_one() {
-        let s = Slot { item: 7, mods: 1, condition: Some(0.5) };
+        let s = Slot { item: 7, mods: 1, condition: Some(0.5), equipment_id: None };
         let back: Slot = serde_json::from_value(serde_json::to_value(s).unwrap()).unwrap();
         assert_eq!(back, s);
         let old: Slot = serde_json::from_str(r#"{"item":7,"mods":1}"#).unwrap();
         assert_eq!(old, Slot::new(7, 1));
         assert!(!serde_json::to_string(&Slot::new(7, 1)).unwrap().contains("condition"));
+        assert!(!serde_json::to_string(&Slot::new(7, 1)).unwrap().contains("equipment_id"));
+
+        let tagged = Slot { equipment_id: Some([0xAB; 16]), ..s };
+        let tagged_back: Slot = serde_json::from_value(serde_json::to_value(tagged).unwrap()).unwrap();
+        assert_eq!(tagged_back, tagged);
+    }
+
+    #[test]
+    fn hotkeys_isolate_duplicate_same_condition_copies_by_equipment_id_without_old_save_regression() {
+        use crate::sim::test_world;
+        use fnv_sim::forms::BaseData;
+        use fnv_sim::inventory::Extra;
+
+        let gun = FormId(0x101);
+        let mut base = test_world::item_base(gun.0);
+        let BaseData::Item(item) = &mut base.data else { unreachable!() };
+        item.kind = ItemKind::Weapon;
+        item.health = Some(100);
+        let mut sim = test_world::sim(vec![base], Vec::new());
+        let w = &mut sim.world;
+
+        let key_a = [0x11; 16];
+        let key_c = [0x33; 16];
+        w.add_item_extra(PLAYER, gun, 1, Extra { equipment_id: Some(key_a), ..Extra::default() }).unwrap();
+        w.add_item(PLAYER, gun, 1).unwrap();
+        w.add_item_extra(PLAYER, gun, 1, Extra { equipment_id: Some(key_c), ..Extra::default() }).unwrap();
+
+        let slot_a = Slot { item: gun.0, mods: 0, condition: Some(1.0), equipment_id: Some(key_a) };
+        let slot_b = Slot { item: gun.0, mods: 0, condition: Some(1.0), equipment_id: None };
+        let slot_c = Slot { item: gun.0, mods: 0, condition: Some(1.0), equipment_id: Some(key_c) };
+
+        // All three copies may hold distinct hotkey slots and move/deselect independently.
+        let mut keys = Hotkeys::default();
+        assert_eq!(keys.assign(0, slot_a, Some(ItemKind::Weapon)), Ok(None));
+        assert_eq!(keys.assign(3, slot_b, Some(ItemKind::Weapon)), Ok(None));
+        assert_eq!(keys.assign(4, slot_c, Some(ItemKind::Weapon)), Ok(None));
+        assert_eq!(keys.assign(5, slot_a, Some(ItemKind::Weapon)), Ok(Some(0)));
+        assert!(!keys.clear_if_holding(3, slot_a));
+        assert!(keys.clear_if_holding(3, slot_b));
+
+        let in_hand_id = |w: &mut World<'_>| w.inventory_mut(PLAYER).unwrap().groups().find(|g| g.1.equipped).map(|g| g.1.equipment_id);
+
+        // Using slot A equips Copy A; using slot B swaps to plain Copy B; using slot C swaps to Copy C.
+        assert_eq!(use_slot(w, Some(slot_a)), Used::Equipped);
+        assert_eq!(in_hand_id(w), Some(Some(key_a)));
+        assert_eq!(use_slot(w, Some(slot_a)), Used::InHand);
+
+        assert!(takes_hand(w, Some(slot_b)));
+        assert_eq!(use_slot(w, Some(slot_b)), Used::Equipped);
+        assert_eq!(in_hand_id(w), Some(None));
+        assert_eq!(use_slot(w, Some(slot_b)), Used::InHand);
+
+        assert!(takes_hand(w, Some(slot_c)));
+        assert_eq!(use_slot(w, Some(slot_c)), Used::Equipped);
+        assert_eq!(in_hand_id(w), Some(Some(key_c)));
+
+        // Removing Copy C must not let Copy C's hotkey fall back to Copy A or Copy B.
+        let taken = w.inventory_mut(PLAYER).unwrap().take_at(gun, 1, Pick::row_unit(Some(1.0), 0, Some(key_c)));
+        assert_eq!(taken.len(), 1);
+        assert!(!takes_hand(w, Some(slot_c)));
+        assert_eq!(use_slot(w, Some(slot_c)), Used::NotCarried);
+
+        // Single-copy / legacy slot (equipment_id: None) still equips a single copy tagged later.
+        assert_eq!(w.inventory_mut(PLAYER).unwrap().take_at(gun, 1, Pick::row_unit(Some(1.0), 0, None)).len(), 1);
+        assert_eq!(w.item_count(PLAYER, gun).unwrap(), 1);
+        assert_eq!(use_slot(w, Some(Slot::new(gun.0, 0))), Used::Equipped);
+        assert_eq!(in_hand_id(w), Some(Some(key_a)));
     }
 
     #[test]

@@ -487,7 +487,7 @@ fn equip(g: &mut Game, a: FormId, item: FormId, health: f64, mods: Option<u8>, l
             None => return,
         }
     };
-    let pick = fnv_sim::Pick { condition, mods };
+    let pick = fnv_sim::Pick { condition, mods, equipment_id: None };
     g.itr_before_weapon_equip(a, item, pick, false);
     let Ok(e) = g.world.equip_at(a, item, pick) else { return };
     if !e.consumed && lock {
