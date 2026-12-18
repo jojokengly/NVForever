@@ -329,19 +329,19 @@ fn script_entries_parse_and_bad_kinds_reject_the_source() {
 
     // An unsupported script release leaves the compiled release installable.
     for runtime in ["luau", "script-host"] {
-        for (api, runs) in [("0.1", true), ("0.3.1", true), ("0.4", true), ("0.99", false)] {
+        for (api, runs) in [("0.1", true), ("0.3.1", true), ("0.4", true), ("0.4.1", true), ("0.5", true), ("0.99", false)] {
             let mut index = valid_index();
             let mut entry = script_entry("script-mod");
             entry["runtime"] = json!(runtime);
             entry["api"] = json!(api);
-            if api == "0.4" {
+            if matches!(api,"0.4" | "0.4.1" | "0.5") {
                 let mut motion = index.clone();
                 let mut script = entry.clone();
                 script["permissions"] = json!(["config", "anim.pose"]);
                 motion["mods"].as_array_mut().unwrap().push(script);
                 assert!(!parse(&motion).unwrap().mods[1].current.compatible());
             }
-            index["mods"][0]["api"] = json!("0.4");
+            index["mods"][0]["api"] = json!(if api == "0.5" { "0.5" } else { "0.4" });
             index["mods"].as_array_mut().unwrap().push(entry);
             let catalog = parse(&index).unwrap();
             assert!(catalog.mods[0].current.compatible(), "{runtime} {api}");

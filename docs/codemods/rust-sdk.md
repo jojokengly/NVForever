@@ -1,7 +1,7 @@
 # Rust SDK authoring
 
 Use the `fnvtool` that ships with an NVForever build supporting the Rust SDK
-and API `0.1`, `0.2`, `0.3`, or `0.3.1`.
+and API `0.1`, `0.2`, `0.3`, `0.3.1`, or `0.5` (`0.4` lifecycle + `scene`).
 
 ## Create and build a project
 
@@ -11,8 +11,8 @@ and API `0.1`, `0.2`, `0.3`, or `0.3.1`.
 2. Run `fnvtool codemod doctor --install` to add `wasm32-wasip2`. This target
    builds a component directly.
 3. Run `fnvtool codemod new my-mod` (or pass `--api <VERSION>` for `0.1`, `0.2`,
-   `0.3`, or `0.3.1`; omitting `--api` selects the latest supported version,
-   `0.3.1` [design]) and enter `my-mod`. The project contains
+   `0.3`, `0.3.1`, or `0.5`; omitting `--api` selects the latest supported
+   version, `0.5` [design]) and enter `my-mod`. The project contains
    a copy of the matching SDK. Edit the author, name, and description in
    `codemod.toml`. For the first run, keep the generated `function-prefix`
    of `Mod_my_mod_` and the registered function name `Mod_my_mod_Add`.
@@ -106,6 +106,17 @@ with `export_codemod_v02!(MyMod)`. For API 0.3 or 0.3.1, implement
 [API 0.3 authoring guide](api-0.3.md) and
 [`schemas/codemod/wit-v03/world.wit`](../../schemas/codemod/wit-v03/world.wit)
 for all `0.3` interfaces and capability tokens.
+
+## API 0.5 in Rust (`v05` feature)
+
+API `0.5` keeps the `0.4` lifecycle (`nvforever_codemod::v05::CodeModV04` and
+`export_codemod_v04!(MyMod)`), enables `nvforever:api@0.5.0` live scene imports
+under `nvforever_codemod::v05::scene`, and activates the bounded cooperative job
+scheduler under `nvforever_codemod::jobs` (automatically stepped on `Event::Tick`
+and cleared on `on_shutdown`). Enable `features = ["v05"]` on `nvforever-codemod`
+and set `api = "0.5"` in `codemod.toml`. See the
+[API 0.5 authoring guide](api-0.5.md) and
+[`schemas/codemod/wit-v05/world.wit`](../../schemas/codemod/wit-v05/world.wit).
 
 ## Build on GitHub
 

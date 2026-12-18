@@ -240,6 +240,8 @@ class GeneratorTests(unittest.TestCase):
                 with manifest.open("a", encoding="utf-8") as stream:
                     stream.write('permissions = ["anim.pose"]\n')
                 self.refused("Motion-tier permissions require Wasm")
+                manifest.write_text(text.replace('api = "0.2"', 'api = "0.5"'), encoding="utf-8")
+                self.assertEqual(self.index(self.generate(runtime + "-05"))["mods"][0]["api"], "0.5")
                 manifest.write_text(text.replace('api = "0.2"', 'api = "0.3.1"'), encoding="utf-8")
                 self.assertEqual(self.index(self.generate(runtime))["mods"][0]["api"], "0.3.1")
 

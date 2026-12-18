@@ -26,9 +26,9 @@ MAX_SCRIPT_FILES = 32
 MAX_SCRIPT_BYTES = 128 * 1024
 MAX_TOTAL_SCRIPT_BYTES = 512 * 1024
 # What the game takes; schemas/codemod/codemods-index.schema.json in NVForever lists the same.
-APIS = ("0.1", "0.2", "0.3", "0.3.1", "0.4", "0.4.1")
+APIS = ("0.1", "0.2", "0.3", "0.3.1", "0.4", "0.4.1", "0.5")
 MOTION_PERMISSIONS = {"anim.pose", "anim.movement", "physics.rig", "debug.draw", "anim.assets"}
-SCRIPT_APIS = ("0.1", "0.2", "0.3", "0.3.1", "0.4", "0.4.1")
+SCRIPT_APIS = ("0.1", "0.2", "0.3", "0.3.1", "0.4", "0.4.1", "0.5")
 ASSET_CLUTTER = {"thumbs.db", "ehthumbs.db", "desktop.ini"}
 ASSET_WORKING_SUFFIXES = (".blend", ".blend1", ".psd", ".bak")
 PERMISSIONS = {

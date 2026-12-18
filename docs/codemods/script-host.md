@@ -21,7 +21,7 @@ should load. Use forward slashes for paths within the package. A package can lis
 with up to 128 KiB per file and 512 KiB total. IDE type declarations ship alongside the
 bundled host (`crates/fnv-codemod/assets/nvforever.d.luau`), and
 `fnvtool codemod init <id> --runtime luau` (or `--api <VERSION>` for `0.1`,
-`0.2`, `0.3`, or `0.3.1`, defaulting to the latest supported version `0.3.1`
+`0.2`, `0.3`, `0.3.1`, or `0.5`, defaulting to the latest supported version `0.5`
 [design]) scaffolds a starter project with them.
 Declare the capability tokens your script needs in `script-permissions = [...]`
 matching `permissions = [...]`: any declared capability missing from `permissions`
@@ -152,3 +152,11 @@ permission failures, and fuel exhaustion.
 no `refs.position` or `refs.place_at` binding. For Luau spawning, see
 `content.spawn_world_ref`. API 0.4 tables such as `nvf.events_v04` and
 `nvf.world_builder_v04` are fields of `nvf`.
+
+### API 0.5 (`scene` and `jobs`)
+
+Under `api = "0.5"`, Luau additionally exposes `scene` (`nvf.scene`) for live
+model/node/raycast queries and model-bound camera/surface/optic/prop bindings
+(preserving opaque scene IDs as 16-hex strings), plus `jobs` (`nvf.jobs`) for
+bounded cooperative multi-tick callbacks and coroutines. See the
+[API 0.5 authoring guide](api-0.5.md).

@@ -22,7 +22,7 @@ from typing import Any
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_INFO = {
     "name": "nvforever-codemods-mcp",
-    "version": "0.4.0",
+    "version": "0.5.0",
 }
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -88,11 +88,13 @@ CAPABILITIES_BY_API: dict[str, set[str]] = {
         "dialogue.scene",
     },
     "0.4.1": set(),
+    "0.5": set(),
 }
 
 API_VERSIONS = tuple(CAPABILITIES_BY_API)
-WIT_V03_APIS = ("0.3", "0.3.1", "0.4", "0.4.1")
-WIT_V04_APIS = ("0.4", "0.4.1")
+WIT_V03_APIS = ("0.3", "0.3.1", "0.4", "0.4.1", "0.5")
+WIT_V04_APIS = ("0.4", "0.4.1", "0.5")
+WIT_V05_APIS = ("0.5",)
 MOTION_TIER_TOKENS = frozenset(
     {"anim.pose", "anim.movement", "physics.rig", "debug.draw", "anim.assets"}
 )
@@ -140,6 +142,7 @@ ALLOWED_DOC_PREFIXES = (
     "crates/nvforever-codemod/wit-v03/",
     "crates/nvforever-codemod/wit-v031/",
     "crates/nvforever-codemod/wit-v04/",
+    "crates/nvforever-codemod/wit-v05/",
     "examples/codemods/",
 )
 ALLOWED_DOC_EXACT = {
@@ -241,17 +244,18 @@ SUBSYSTEM_CATALOG: list[dict[str, Any]] = [
     {
         "slug": "presentation-cameras-thermal-nvg",
         "kb_section": "2.5",
-        "title": "Presentation: Owned Camera Feeds / PiP RTT, First-Person Mounts, Routed Input, Thermal Heat Mask & Pre-Tonemap NVG",
+        "title": "Presentation: Owned Camera Feeds / PiP RTT, First-Person Mounts, 0.5 Scene Bindings, Thermal & NVG",
         "category": "presentation",
         "min_api": "0.3",
         "runtimes": ["luau", "wasm"],
-        "capabilities": ["render.rtt", "render.shader", "input.bind", "game.read", "events", "camera.cinematic", "physics.write"],
-        "luau_modules": ["render_fx", "camera", "input_camera", "pipboy", "input", "nvf.camera_cinematic"],
-        "wit_interfaces": ["render-fx", "render-ext", "input-camera", "input-camera-ext", "pad-input", "actor-query", "camera-cinematic"],
-        "examples": ["depth-visor", "grapple-swing", "wasteland-buggy"],
-        "docs": ["docs/codemods/KNOWLEDGE-BASE.md", "docs/design/code-mods-render-extensions.md", "docs/design/code-mods-0.4.1.md", "docs/codemods/api-0.3.md"],
-        "keywords": ["camera", "rtt", "pip", "picture-in-picture", "pipboy", "wrist", "scope", "scopelens", "viewmodel", "ads", "thermal", "heat", "mod_heat", "nvg", "night-vision", "night", "vision", "exposure", "visor", "input", "wheel", "controller", "gamepad", "pad", "cutscene", "cinematic", "player_view"],
+        "capabilities": ["render.rtt", "render.shader", "input.bind", "game.read", "events", "camera.cinematic", "physics.write", "vfx.draw", "anim.play"],
+        "luau_modules": ["render_fx", "scene", "nvf.scene", "camera", "input_camera", "pipboy", "input", "nvf.camera_cinematic"],
+        "wit_interfaces": ["render-fx", "render-ext", "scene", "input-camera", "input-camera-ext", "pad-input", "actor-query", "camera-cinematic"],
+        "examples": ["dual-render-scope", "depth-visor", "grapple-swing", "wasteland-buggy"],
+        "docs": ["docs/codemods/KNOWLEDGE-BASE.md", "docs/codemods/api-0.5.md", "docs/codemods/surfaces-05.md", "docs/codemods/optic-detection.md", "docs/design/code-mods-render-extensions.md", "docs/design/code-mods-0.4.1.md", "docs/codemods/api-0.3.md"],
+        "keywords": ["camera", "rtt", "pip", "picture-in-picture", "pipboy", "wrist", "scope", "dual-render", "scopelens", "lensmount", "optic", "scene", "surface", "bind", "unbind", "raycast", "model", "node", "viewmodel", "ads", "thermal", "heat", "mod_heat", "nvg", "night-vision", "night", "vision", "exposure", "fov", "2048", "visor", "input", "wheel", "controller", "gamepad", "pad", "cutscene", "cinematic", "player_view"],
         "gotchas": [
+            "API 0.5 expands RTT cameras to FOV 1..=120 deg and resolution <= 2048 px with an adaptive frame pixel budget, model-bound cameras, arbitrary mesh surface bindings, and direct optic bindings without proxy .glb meshes; preserve opaque scene IDs as 16-hex strings in Luau.",
             "Thermal feeds require render.rtt + render.shader, a pass calling mod_heat(uv) bound via set_camera_post_shader, and set_camera_vision(cam, true, ev).",
             "Pre-tonemap low-light NVG only needs render.rtt + set_camera_vision(cam, false, exposure_ev) in [-8, 8] stops.",
             "pad-input (sub-frame 8 ms raw stick samples) is currently Rust Wasm only.",
@@ -303,11 +307,11 @@ SUBSYSTEM_CATALOG: list[dict[str, Any]] = [
         "min_api": "0.1",
         "runtimes": ["luau", "wasm"],
         "capabilities": ["ui", "ui.overlay", "ui.menus", "interop.export", "interop.call", "net.localhost", "net.http", "events", "save", "config"],
-        "luau_modules": ["ui", "hud_overlay", "ui_menus", "mod_interop", "nvf.external_bridge", "storage", "config"],
+        "luau_modules": ["ui", "hud_overlay", "ui_menus", "mod_interop", "nvf.external_bridge", "jobs", "nvf.jobs", "storage", "config"],
         "wit_interfaces": ["ui", "hud-overlay", "ui-menus", "mod-interop", "external-bridge", "storage", "config", "render-ext"],
         "examples": ["cyberware-loadout-ui", "mojave-economy-core", "mojave-shop-addon", "hello-script", "hello"],
-        "docs": ["docs/codemods/KNOWLEDGE-BASE.md", "docs/codemods/api-0.3.md", "docs/codemods/api-0.4.md", "docs/codemods/script-host.md", "docs/codemods/rust-sdk.md", "docs/design/launcher.md"],
-        "keywords": ["ui", "hud", "menu", "panel", "widget", "button", "slider", "grid", "preview-3d", "turntable", "interop", "rpc", "pubsub", "topic", "dependencies", "http", "websocket", "telemetry", "network", "devtools", "f8", "hot-reload", "repl", "refresh", "nvforever://", "add-source", "fnvtool", "package", "game-files"],
+        "docs": ["docs/codemods/KNOWLEDGE-BASE.md", "docs/codemods/api-0.3.md", "docs/codemods/api-0.4.md", "docs/codemods/api-0.5.md", "docs/codemods/script-host.md", "docs/codemods/rust-sdk.md", "docs/design/launcher.md"],
+        "keywords": ["ui", "hud", "menu", "panel", "widget", "button", "slider", "grid", "preview-3d", "turntable", "interop", "rpc", "pubsub", "topic", "dependencies", "http", "websocket", "telemetry", "network", "jobs", "coroutine", "cooperative", "scheduler", "quota", "devtools", "f8", "hot-reload", "repl", "refresh", "nvforever://", "add-source", "fnvtool", "package", "game-files"],
         "gotchas": [
             "net.localhost and net.http are strictly off by default even after enabling a mod, support http:///ws:// only (no HTTPS/WSS or redirects), and require exact [network].allow_hosts entries.",
             "In --codemod-dev, file edits hot-reload in <100 ms preserving storage, while external codemods.ini/package swaps apply via Refresh code mods (or Refresh_Key).",
@@ -340,7 +344,12 @@ GOAL_SYNONYMS: dict[str, list[str]] = {
     "thermal": ["render.rtt", "render.shader", "set_camera_vision", "mod_heat", "depth-visor"],
     "nvg": ["render.rtt", "set_camera_vision", "night_vision", "exposure"],
     "night": ["render.rtt", "set_camera_vision", "night_vision", "exposure"],
-    "scope": ["render.rtt", "render.shader", "viewmodel:ScopeLens", "set_suppress_vanilla_scope", "player_view"],
+    "scope": ["render.rtt", "render.shader", "viewmodel:ScopeLens", "set_suppress_vanilla_scope", "player_view", "optic", "dual-render-scope"],
+    "optic": ["render.rtt", "ScopeLens", "LensMount", "dual-render-scope", "optic", "fov_deg", "scene.bind"],
+    "dual-render": ["dual-render-scope", "render.rtt", "optic", "scene.model", "scene.bind"],
+    "scene": ["game.read", "render.rtt", "scene.model", "scene.node", "scene.bind", "scene.raycast"],
+    "jobs": ["jobs", "coroutine", "scheduler", "spawn", "work_quota"],
+    "coroutine": ["jobs", "scheduler", "spawn", "yield"],
     "zombie": ["world.build", "ai.control", "content.define", "hud_overlay", "bunker-rounds"],
     "wave": ["world.build", "ai.control", "content.define", "hud_overlay", "bunker-rounds"],
     "arena": ["world.build", "bake_navmesh_region", "define_interior_cell", "bunker-rounds"],
@@ -472,6 +481,7 @@ def tool_list_wit_interfaces(
         "0.3.1": ["schemas/codemod/wit-v03/world.wit", "schemas/codemod/wit-v031/world.wit"],
         "0.4": ["schemas/codemod/wit-v04/world.wit"],
         "0.4.1": ["schemas/codemod/wit-v04/world.wit"],
+        "0.5": ["schemas/codemod/wit-v04/world.wit", "schemas/codemod/wit-v05/world.wit"],
     }
     if version_filter is not None:
         if version_filter not in version_map:
@@ -804,6 +814,7 @@ def tool_scaffold_codemod(args: dict[str, Any]) -> dict[str, Any]:
             f'function-prefix = "{fn_prefix}"\n'
             f'permissions = [{perms_toml}]\n'
         )
+        sdk_features = ', features = ["v05"]' if api in WIT_V05_APIS else ""
         files["Cargo.toml"] = (
             "[package]\n"
             f'name = "{crate_name}"\n'
@@ -814,7 +825,7 @@ def tool_scaffold_codemod(args: dict[str, Any]) -> dict[str, Any]:
             'crate-type = ["cdylib"]\n'
             "\n"
             "[dependencies]\n"
-            'nvforever-codemod = { path = "sdk/nvforever-codemod" }\n'
+            f'nvforever-codemod = {{ path = "sdk/nvforever-codemod"{sdk_features} }}\n'
         )
         if api == "0.1":
             trait_import = "use nvforever_codemod::{events, export_codemod, log, CodeMod, Event};"
@@ -842,6 +853,16 @@ def tool_scaffold_codemod(args: dict[str, Any]) -> dict[str, Any]:
                 "        Ok(())\n"
                 "    }\n"
                 "}\n\nexport_codemod_v02!(StarterMod);\n"
+            )
+        elif api in WIT_V05_APIS:
+            trait_import = "use nvforever_codemod::{export_codemod_v04, v05::CodeModV04};"
+            impl_body = (
+                "// API 0.5 uses the v04 lifecycle with nvforever_codemod::v05::scene and nvforever_codemod::jobs.\n"
+                "impl CodeModV04 for StarterMod {\n"
+                "    fn init() -> Result<(), String> {\n"
+                "        Ok(())\n"
+                "    }\n"
+                "}\n\nexport_codemod_v04!(StarterMod);\n"
             )
         elif api in WIT_V04_APIS:
             trait_import = "use nvforever_codemod::{export_codemod_v04, v04::CodeModV04};"
@@ -1637,6 +1658,9 @@ def tool_recommend_apis_for_goal(
     if any(t in goal.lower() for t in ("surface", "thermal", "nvg", "lip", "acoustics", "scope", "pipboy", "rain", "puddle", "flood")):
         if API_VERSIONS.index("0.3.1") > API_VERSIONS.index(min_api):
             min_api = "0.3.1"
+    if any(t in goal.lower() for t in ("scene", "optic", "lensmount", "scopelens", "dual-render", "mesh surface", "model-bound", "2048", "cooperative", "coroutine", "job")):
+        if API_VERSIONS.index("0.5") > API_VERSIONS.index(min_api):
+            min_api = "0.5"
 
     rec_runtime = "wasm" if needs_motion_wasm else (preferred_runtime or "luau")
     warnings: list[str] = []
@@ -1689,7 +1713,7 @@ def tool_recommend_apis_for_goal(
 TOOLS_SPEC: list[dict[str, Any]] = [
     {
         "name": "list_wit_interfaces",
-        "description": "List and summarize NVForever Code Mods WIT interfaces under schemas/codemod/ (0.1, 0.2, 0.3, 0.3.1, 0.4, 0.4.1).",
+        "description": "List and summarize NVForever Code Mods WIT interfaces under schemas/codemod/ (0.1, 0.2, 0.3, 0.3.1, 0.4, 0.4.1, 0.5).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1715,7 +1739,7 @@ TOOLS_SPEC: list[dict[str, Any]] = [
     },
     {
         "name": "validate_mod_manifest",
-        "description": "Validate a codemod.toml string via tomllib against NVForever API 0.1 through 0.4/0.4.1 schemas, capability gates, [network].allow_hosts, and game-data-guard rules.",
+        "description": "Validate a codemod.toml string via tomllib against NVForever API 0.1 through 0.5 schemas, capability gates, [network].allow_hosts, and game-data-guard rules.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1858,6 +1882,9 @@ def list_resources(repo_root: pathlib.Path = REPO_ROOT) -> list[dict[str, Any]]:
         ("docs/codemods/README.md", "Code Mods authoring overview", "text/markdown"),
         ("docs/codemods/api-0.3.md", "Code Mods API 0.3 & 0.3.1 authoring guide", "text/markdown"),
         ("docs/codemods/api-0.4.md", "Code Mods API 0.4 authoring guide", "text/markdown"),
+        ("docs/codemods/api-0.5.md", "Code Mods API 0.5 authoring guide (scene, optics, surfaces, cooperative jobs)", "text/markdown"),
+        ("docs/codemods/surfaces-05.md", "Code Mods 0.5 surfaces, model-bound cameras, and direct optics", "text/markdown"),
+        ("docs/codemods/optic-detection.md", "Code Mods 0.5 model-space optic discovery and custom mounts", "text/markdown"),
         ("docs/codemods/surface-weather.md", "Surface Weather Luau guide", "text/markdown"),
         ("docs/codemods/script-host.md", "Luau Script Host guide", "text/markdown"),
         ("docs/codemods/rust-sdk.md", "Rust SDK authoring guide", "text/markdown"),
@@ -1867,11 +1894,12 @@ def list_resources(repo_root: pathlib.Path = REPO_ROOT) -> list[dict[str, Any]]:
         ("docs/design/code-mods-0.4.md", "Code Mods 0.4 architecture specification", "text/markdown"),
         ("docs/design/code-mods-0.4-animation.md", "Code Mods 0.4 character motion tier specification", "text/markdown"),
         ("docs/design/code-mods-render-extensions.md", "Wave 1 presentation & thermal/NVG specification", "text/markdown"),
-        ("crates/fnv-codemod/assets/nvforever.d.luau", "Luau API type declarations (0.1-0.4)", "text/plain"),
+        ("crates/fnv-codemod/assets/nvforever.d.luau", "Luau API type declarations (0.1-0.5)", "text/plain"),
         ("crates/fnv-codemod/src/capabilities.rs", "Authoritative capability descriptors", "text/plain"),
         ("schemas/codemod/wit-v03/world.wit", "Code Mods 0.3 WIT contract", "text/plain"),
         ("schemas/codemod/wit-v031/world.wit", "Code Mods 0.3.1 WIT contract", "text/plain"),
         ("schemas/codemod/wit-v04/world.wit", "Code Mods 0.4 WIT contract", "text/plain"),
+        ("schemas/codemod/wit-v05/world.wit", "Code Mods 0.5 WIT contract (scene)", "text/plain"),
     ]
     out = []
     for rel, desc, mime in candidates:

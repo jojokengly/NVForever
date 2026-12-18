@@ -6,13 +6,13 @@
 - **AI Agent Quick Index:** [`docs/codemods/llms.txt`](llms.txt)
 - **Authoring MCP Server:** [`tools/codemods/mcp_server.py`](../../tools/codemods/mcp_server.py) ([setup & tools guide](../../tools/codemods/README.md))
 - **Luau LSP Type Declarations:** [`crates/fnv-codemod/assets/nvforever.d.luau`](../../crates/fnv-codemod/assets/nvforever.d.luau)
-- **Canonical WIT Contracts:** [`wit`](../../schemas/codemod/wit/world.wit) (`0.1`) · [`wit-v02`](../../schemas/codemod/wit-v02/world.wit) (`0.2`) · [`wit-v03`](../../schemas/codemod/wit-v03/world.wit) (`0.3`) · [`wit-v031`](../../schemas/codemod/wit-v031/world.wit) (`0.3.1`) · [`wit-v04`](../../schemas/codemod/wit-v04/world.wit) (`0.4`)
+- **Canonical WIT Contracts:** [`wit`](../../schemas/codemod/wit/world.wit) (`0.1`) · [`wit-v02`](../../schemas/codemod/wit-v02/world.wit) (`0.2`) · [`wit-v03`](../../schemas/codemod/wit-v03/world.wit) (`0.3`) · [`wit-v031`](../../schemas/codemod/wit-v031/world.wit) (`0.3.1`) · [`wit-v04`](../../schemas/codemod/wit-v04/world.wit) (`0.4`) · [`wit-v05`](../../schemas/codemod/wit-v05/world.wit) (`0.5`)
 
 ---
 
 ## 1. Architecture & Choosing Your Stack
 
-NVForever Code Mods run inside a clean-room, deterministic **Wasmtime** WebAssembly Component Model sandbox (`0.1`–`0.4`) with zero native DLL injection and zero redistribution of vanilla game files. You can author mods using three complementary stacks:
+NVForever Code Mods run inside a clean-room, deterministic **Wasmtime** WebAssembly Component Model sandbox (`0.1`–`0.5`) with zero native DLL injection and zero redistribution of vanilla game files. You can author mods using three complementary stacks:
 
 | Stack | Runtime (`codemod.toml`) | Best For | Hot-Reload / Tooling | Limitations |
 | --- | --- | --- | --- | --- |
@@ -22,7 +22,7 @@ NVForever Code Mods run inside a clean-room, deterministic **Wasmtime** WebAssem
 
 > **Note:** JavaScript (`runtime = "js"`) is **not** supported; the script host is strictly Luau (`mlua`).
 
-### API Version Matrix (`0.1` through `0.4` / `0.4.1`)
+### API Version Matrix (`0.1` through `0.5`)
 
 | Manifest `api` | Stability | WIT Package | Cumulative Capabilities | Key Additions |
 | --- | --- | --- | --- | --- |
@@ -31,6 +31,7 @@ NVForever Code Mods run inside a clean-room, deterministic **Wasmtime** WebAssem
 | `"0.3"` | Unstable | `nvforever:api@0.3.0` | 32 (+9) | Co-op sync (`coop-net`), zero-ESP world builder (`world-builder`), RTT cameras & PBR materials (`render-fx`), mod-to-mod RPC & pub-sub (`mod-interop`), skinned glTF rigs/IK/active ragdolls (`anim-ik`), retained interactive UI & 3D previews (`ui-menus`), off-screen A-Life & reverb zones (`world-sim`), `pad-input`, `player-facing`, `visual-share`, semver `[dependencies]`, `F8` DevTools |
 | `"0.3.1"` | Unstable | `nvforever:api@0.3.1` *(over `0.3.0`)* | 35 (+3) | Consent-gated fullscreen post-process WGSL (`render.shader`), async asset preloading & budgets (`assets.preload`), live audio acoustics/hooks (`audio.control`), Pip-Boy RTT & input capture, thermal heat mask & pre-tonemap exposure (`set_camera_vision`), `player_view`, viewmodel offsets, `hud_overlay` image/line/circle, `raycast_batch`, rig motion/morphs/lip-sync voice, interactables, open-air cells, Luau `surface_weather` |
 | `"0.4"` / `"0.4.1"` | Unstable | `nvforever:api@0.4.0` | 48 (+13) | **Wasm-only motion tier** (`anim.pose`, `anim.movement`, `physics.rig`, `debug.draw`, `anim.assets`, `box-queries`, `greybox`, `first-person`) + **Wasm & Luau gameplay/world** (`audio.radio`, `combat.vats`, `camera.cinematic`, `world.destruct`, `vfx.procedural`, `net.localhost`, `net.http`, `dialogue.scene`, streaming `world-builder-v04`, `vfx-render-v04`, `anim-ik-v04`). Manifest `"0.4.1"` is accepted as an alias for `"0.4"`; [Wave 1 presentation extensions](../design/code-mods-0.4.1.md) use `"0.3.1"`. |
+| `"0.5"` | Unstable | `nvforever:api@0.5.0` *(adds `scene` over `0.4.0`)* | 48 (+0) | Live model/node/raycast inspection and model-bound `camera` / `surface` / `optic` / `prop` bindings (`scene` / `nvf.scene` / `v05::scene`), expanded `1..=120°` FOV and `<= 2048` px RTT cameras with adaptive frame pixel budgeting, model-space optic discovery, and bounded cooperative `jobs` (`jobs` / `nvf.jobs` / `nvforever_codemod::jobs`). Uses existing tokens (`game.read`, `render.rtt`, `vfx.draw`, `anim.play`, `events`). |
 
 ### Manifest (`codemod.toml`), Permissions & Clean-Room Rules
 
@@ -191,7 +192,8 @@ allow_hosts = ["127.0.0.1:8080"]  # Exact host:port entries, no wildcards/creden
   - `input` (`input.bind`, `0.2+` & `0.3.1`): `register_action`, `is_pressed`, `just_pressed`, `just_released`, `axis` (`"move-x" | "move-y" | "look-x" | "look-y"` reading raw `ControlInput` even in vehicles/override cameras), `consume_control`, `set_input_consumed` / `set_bind_consumed` (`0.3.1`, supports `MouseWheelUp/Down`, arrows, `PageUp/Down`, plus `PadA/B/X/Y/LB/RB/LT/RT/Dpad*/L3/R3/Start/Back`)
   - `pad_input` (`input.bind`, `0.3` **Rust Wasm only**): `pad_active()`, `pad_axis(axis)`, `stick_samples(stick)` (up to `32` raw 8 ms sub-frame samples with no dead zone)
   - `nvf.camera_cinematic` (`camera.cinematic`, `0.4`): `play_cutscene` (`<= 8`/mod, `<= 256` keyframes/actor cues/subtitles, `Esc` skip, guaranteed state restore), `stop_cutscene`, `cutscene_status`
-- **Examples to Study:** [`depth-visor`](../../examples/codemods/depth-visor/codemod.toml) · [`grapple-swing`](../../examples/codemods/grapple-swing/README.md) · [`wasteland-buggy`](../../examples/codemods/wasteland-buggy/README.md)
+  - `scene` / `nvf.scene` (`0.5`, `game.read` + `render.rtt`/`vfx.draw`/`anim.play`): `model(ref?)`, `unwatch`, `node`, `find`, `nodes`, `raycast`, `define`, `undefine`, `bind(kind, handle, model, node, offset?, priority?)` (`"camera" | "surface" | "optic" | "prop"`), `unbind`, `bound`; expands `0.5` RTT cameras to `1.0..=120.0°` FOV and `<= 2048` px with adaptive per-frame pixel budget and direct `ScopeLens`/`LensMount` projection without proxy `.glb` meshes ([api-0.5.md](api-0.5.md), [surfaces-05.md](surfaces-05.md), [optic-detection.md](optic-detection.md)).
+- **Examples to Study:** [`dual-render-scope`](../../examples/codemods/dual-render-scope/README.md) · [`depth-visor`](../../examples/codemods/depth-visor/codemod.toml) · [`grapple-swing`](../../examples/codemods/grapple-swing/README.md) · [`wasteland-buggy`](../../examples/codemods/wasteland-buggy/README.md)
 
 ### 2.6 Surface Weather & Environment
 
@@ -240,6 +242,7 @@ allow_hosts = ["127.0.0.1:8080"]  # Exact host:port entries, no wildcards/creden
   - `ui_menus` (`ui.menus`, `0.3+`): `create_panel` (`<= 8`/mod, `<= 16` global, `modal` cursor/input isolation), `set_panel_visible`, `upsert_widget` (`<= 128`/panel: `label`, `tabs`, `button`, `slider`, `toggle`, `text-input`, `scroll-list`, `inventory-grid`, `preview-3d` `<= 2`/panel, `<= 4` global), `remove_widget`, `set_widget_value`, `destroy_panel`; events via `events-v03::ui-menu`
   - `mod_interop` (`interop.export` / `interop.call`, `0.3+`): `export_function` (`<= 32`/mod), `unexport_function`, `call_mod` (`<= 8192` B, max depth `8`, fuel carved from caller), `list_mod_exports`, `list_loaded_mods`, `publish_topic` / `subscribe_topic` / `unsubscribe_topic`
   - `nvf.external_bridge` (`net.localhost` / `net.http`, `0.4`): `http_request`, `ws_connect`, `ws_send`, `ws_close`, `telemetry_broadcast` (`net.localhost` loopback UDP). **Strictly off by default**: requires exact `[network].allow_hosts = ["host:port"]` and separate **Network access** approval in Settings -> Code Mods (`codemods.ini` `[CodeModNetworkApproved]` signature lapses if `allow_hosts` changes). Cleartext `http://` and `ws://` only (no HTTPS/WSS, no 3xx redirects, DNS-rebinding & private-IP SSRF guards).
+  - `jobs` / `nvf.jobs` (`0.5`; Rust `nvforever_codemod::jobs` with `feature = "v05"`): bounded cooperative job scheduler across `Event::Tick(dt)` (`<= 32` active jobs/mod, default `8` steps / `256` work units per tick; accepts Luau callbacks or `coroutine` threads and drops completed/cancelled state immediately).
   - **DevTools & Live Refresh (`--codemod-dev`):**
     - Pass `--codemod-dev` (`NVF_CODEMOD_DEV=1`) or tick **Developer mode** on the launcher's Code Mods page. Press **`F8`** in-game to open `Code Mod DevTools` (`Profiler`, `Registries`, `REPL`, `Gizmos`, `Edit Mode`, `Logs`).
     - File watcher (`40 ms` poll, `50 ms` debounce) hot-reloads changed `.luau`/`.lua`/`.wasm`/`codemod.toml` files in `<100 ms` while preserving saved `storage` and RNG state.
@@ -286,6 +289,7 @@ allow_hosts = ["127.0.0.1:8080"]  # Exact host:port entries, no wildcards/creden
 | **10. Modular Framework + Add-on Ecosystem** | Luau or Rust (`0.3+`) | `interop.export`, `interop.call`, `events` | `[dependencies]` in `codemod.toml`, `mod_interop.export_function`, `call_mod`, `publish_topic` / `subscribe_topic`, `fnvtool codemod check-graph` | [`mojave-economy-core`](../../examples/codemods/mojave-economy-core/codemod.toml) · [`mojave-shop-addon`](../../examples/codemods/mojave-shop-addon/codemod.toml) |
 | **11. Custom Locomotion, Vaulting & Pose Overhaul** | Rust Wasm (`0.4`) | `anim.pose`, `anim.movement`, `physics.rig`, `physics.write`, `world.build`, `game.read` | `pose_control::claim_pose`, `movement_control::claim_movement` (`ModDisplacement` / `ClaimFullMovement`), `box_queries::sweep_box`, `greybox::add_solid`, `first_person::set_first_person_body`, `on_motion_prepare` / `on_pose_finalize` | [`motion-lean`](../../examples/codemods/motion-lean/README.md) · [`motion-freerun`](../../examples/codemods/motion-freerun/README.md) |
 | **12. Live-Built Interior / Exterior Scene Exported to ZIP** | Forge Studio + Luau (`0.3.1`) | `events`, `game.read`, `game.write`, `world.build`, `content.define`, `weather.write`, `interop.call`, `physics.write` | `F8 -> Edit Mode -> Live world editor` -> `Place` / `Build` / `Weather` -> `Project -> Save` -> `Validate` -> `Build ZIP` | [`forge-studio`](../../examples/codemods/forge-studio/README.md) |
+| **13. True 3D Dual-Render Variable-Zoom Weapon Scope (No Proxy GLB)** | Luau or Rust (`0.5`) | `events`, `game.read`, `render.rtt`, `input.bind` | `scene.model(0x14)`, `render_fx.create_render_camera` (`fov_deg` `1..=120`, `<= 2048` px), `scene.bind("optic", cam, model.id, model.optic)`, `scene.unbind("optic", cam)` | [`dual-render-scope`](../../examples/codemods/dual-render-scope/README.md) |
 
 ---
 
@@ -316,12 +320,13 @@ allow_hosts = ["127.0.0.1:8080"]  # Exact host:port entries, no wildcards/creden
 | [`motion-creatures`](../../examples/codemods/motion-creatures/README.md) | `0.4` | `wasm` | `anim.assets`, `anim.pose`, `events`, `game.read`, `physics.rig` | `0.4` motion tier on creatures + NPCs: skeleton inspection, head-bone nod, powered physical rigs |
 | [`motion-freerun`](../../examples/codemods/motion-freerun/README.md) | `0.4` | `wasm` | `anim.pose`, `anim.movement`, `physics.write`, `world.build`, `game.read` | `0.4` `claim-full-movement`, `box-queries`, `greybox` pillar, and first-person body + eye camera |
 | [`motion-lean`](../../examples/codemods/motion-lean/README.md) | `0.4` | `wasm` | `anim.pose`, `anim.movement`, `game.read` | Minimal `0.4` motion tier: `mod-displacement` root motion + velocity-driven spine lean |
+| [`dual-render-scope`](../../examples/codemods/dual-render-scope/README.md) | `0.5` | `luau` | `events`, `game.read`, `input.bind`, `render.rtt`, `ui.overlay`, `audio.play` | Direct `0.5` `scene` + `LensMount` dual-render variable-zoom 3D scope with vanilla suppression & audio |
 
 ---
 
 ## 5. Further Reading
 
 - [Authoring Overview](README.md) · [Luau Script Host](script-host.md) · [Rust SDK](rust-sdk.md) · [Blender `.glb` Workflow](blender-glb-workflow.md)
-- [API 0.3 Authoring Guide](api-0.3.md) · [API 0.4 Authoring Guide](api-0.4.md) · [Surface Weather Guide](surface-weather.md)
+- [API 0.3 Authoring Guide](api-0.3.md) · [API 0.4 Authoring Guide](api-0.4.md) · [API 0.5 Authoring Guide](api-0.5.md) · [0.5 Surfaces & Cameras](surfaces-05.md) · [0.5 Optic Discovery](optic-detection.md) · [Surface Weather Guide](surface-weather.md)
 - [Design 0.1/0.2](../design/code-mods.md) · [Design 0.3](../design/code-mods-0.3.md) · [Design 0.4](../design/code-mods-0.4.md) · [Design 0.4 Motion Tier](../design/code-mods-0.4-animation.md) · [Wave 1 Presentation Extensions](../design/code-mods-render-extensions.md) · [0.4.1 Presentation Proposal](../design/code-mods-0.4.1.md)
 - [Authoring MCP Server](../../tools/codemods/README.md) · [Code Mods Source Repo Template](../../templates/codemods-repo/README.md)
