@@ -1689,6 +1689,8 @@ fn save_warnings<'a>(
 ) -> Vec<String> {
     versions
         .iter()
+        // [design] The engine restores this record itself, outside the mod loader.
+        .filter(|(id, _)| id != WORLD_V04_PLACE_RECORD_MOD)
         .filter_map(|(id, version)| match loaded(id) {
             None => Some(format!(
                 "codemod[{id}]: save used {version}, but the mod is missing or inactive"
