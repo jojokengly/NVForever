@@ -84,7 +84,12 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
         // [documented: IsModLoaded] a plugin of the load order, by file name.
         "ismodloaded" => {
             let n = text(args, 0);
-            yes(g.data.load_order.iter().any(|p| p.eq_ignore_ascii_case(&n)))
+            let loaded = if crate::mcm_shim::is_mcm_plugin_name(&n) {
+                crate::mcm_shim::effective_mcm_mod_index(g).is_some()
+            } else {
+                g.data.load_order.iter().any(|p| p.eq_ignore_ascii_case(&n))
+            };
+            yes(loaded)
         }
         // [documented: GetPluginHeaderVersion] "the header version number of the specified
         // plugin as a float": the TES4 HEDR version (1.34 for FalloutNV.esm [observed:

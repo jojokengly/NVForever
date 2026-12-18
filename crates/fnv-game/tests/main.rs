@@ -193,6 +193,7 @@ mod ui_float_user_traits;
 mod ui_functions;
 mod ui_hud;
 mod ui_loading;
+mod native_mcm;
 mod ui_mcm;
 mod ui_more;
 mod ui_ysi;

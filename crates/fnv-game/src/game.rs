@@ -398,6 +398,11 @@ pub struct GameConfig {
     /// victim's OnDeath waits ([`Game::run_held_deaths`], #7230).
     #[serde(default)]
     pub resolve_scripted_dismemberment: bool,
+    /// Native MCM host: mount the virtual 19-child `StartMenu/MCM` tree, answer
+    /// `The Mod Configuration Menu.esp` detection/FormList/Version queries natively,
+    /// and suppress external MCM quest polling [design].
+    #[serde(default)]
+    pub native_mcm: bool,
 }
 
 fn yes() -> bool {
@@ -406,7 +411,7 @@ fn yes() -> bool {
 
 impl Default for GameConfig {
     fn default() -> Self {
-        GameConfig { frame_seconds: 1.0 / 60.0, strict: false, trace_locals: false, seed: 0, max_steps: 100_000, modal_message_boxes: true, package_interval: None, goodbye_at_once: false, answer_ok_boxes: false, fast_silent_voice: false, resolve_scripted_dismemberment: false }
+        GameConfig { frame_seconds: 1.0 / 60.0, strict: false, trace_locals: false, seed: 0, max_steps: 100_000, modal_message_boxes: true, package_interval: None, goodbye_at_once: false, answer_ok_boxes: false, fast_silent_voice: false, resolve_scripted_dismemberment: false, native_mcm: false }
     }
 }
 
@@ -7747,6 +7752,9 @@ impl<'a> Game<'a> {
             if held(self) {
                 break;
             }
+            if crate::mcm_shim::should_suppress_quest(self, q) {
+                continue;
+            }
             // A quest stopped by an earlier script this frame does not run.
             let Some(s) = self.quests.get_mut(&q).filter(|s| s.running) else { continue };
             if in_menu {
@@ -7847,7 +7855,7 @@ impl<'a> Game<'a> {
         let quests: Vec<(FormId, FormId)> = self
             .quests
             .iter()
-            .filter(|(_, s)| s.running)
+            .filter(|(q, s)| s.running && !crate::mcm_shim::should_suppress_quest(self, **q))
             .filter_map(|(q, _)| Some((*q, data.quests.get(q)?.script?)))
             .filter(|(_, s)| wants(*s))
             .collect();
@@ -12598,6 +12606,11 @@ impl Host for Exec<'_, '_> {
         if crate::nvse_jg_nif::is_camera_overlay_ref(f) {
             return Some(*b"REFR");
         }
+        // Synthetic Native MCM forms (`0xFE000AE6` FLST, `0xFE000B0D` GLOB) when
+        // `GameConfig::native_mcm` is active and `The Mod Configuration Menu.esp` is absent.
+        if let Some(s) = crate::mcm_shim::synthetic_form_sig(self.game, f) {
+            return Some(s);
+        }
         // A reference made at run time (a dropped item, PlaceAtMe) is a reference too, an
         // actor's by its base [observed: rgb-ui, OnDrop's dropped stimpak is a reference
         // in the game].
@@ -12780,6 +12793,9 @@ impl Host for Exec<'_, '_> {
     }
 
     fn mod_index(&mut self, name: &str) -> Option<u32> {
+        if crate::mcm_shim::is_mcm_plugin_name(name) {
+            return crate::mcm_shim::effective_mcm_mod_index(self.game);
+        }
         self.game.data.load_order.iter().position(|p| p.eq_ignore_ascii_case(name)).map(|i| i as u32)
     }
 

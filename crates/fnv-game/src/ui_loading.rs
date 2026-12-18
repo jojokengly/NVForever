@@ -221,6 +221,9 @@ fn sync_open(game: &mut Game<'_>, open: BTreeSet<u16>, retire_closed: bool) -> L
                 if crate::ui_search_bar::menu_search_enabled(game) {
                     crate::ui_search_bar::publish_for_menu(&mut game.ui_tree, files, root, Some(code));
                 }
+                if code == menus::START && game.cfg.native_mcm {
+                    fnv_ui::mcm_virtual::ensure_virtual_mcm(&mut game.ui_tree);
+                }
                 let mut count = 0;
                 let mut stack = vec![root];
                 while let Some(id) = stack.pop() {

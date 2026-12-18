@@ -258,7 +258,8 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             let ok = m >= 0
                 && (g.data.sig(fid).is_some()
                     || id == FormId::PLAYER_REF.0
-                    || g.world.get(fid).is_ok());
+                    || g.world.get(fid).is_ok()
+                    || crate::mcm_shim::synthetic_form_sig(g, fid).is_some());
             XVal::Ref(if ok { id } else { 0 })
         }
         "getlocalrefindex" => XVal::Num(f64::from(form(args, 0).or(subject).map_or(0, |f| f.0 & 0x00FF_FFFF))),

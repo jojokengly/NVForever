@@ -191,6 +191,9 @@ pub fn get_seconds_passed(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, S
 
 pub fn get_global_value(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let gl = a.form(0)?;
+    if let Some(v) = crate::mcm_shim::synthetic_global_value(g, gl) {
+        return Ok(Value::Num(v));
+    }
     Ok(Value::Num(g.world.global(gl).map_err(|e| e.to_string())? as f64))
 }
 

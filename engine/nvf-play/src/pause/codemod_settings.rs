@@ -121,10 +121,15 @@ pub(super) fn rows(launch: &Launch) -> Vec<Row> {
                     detail.push_str(" · ");
                     detail.push_str(description);
                 }
+                if setting.restart_required {
+                    detail.push_str(" · ");
+                    detail.push_str(tr("Restart required"));
+                }
+                let label = setting.label.clone().unwrap_or_else(|| key.clone());
                 rows.push(Row {
                     id: id.into(),
                     key: Some(key.clone()),
-                    label: key.clone(),
+                    label,
                     detail,
                     value: launch.configurable_value(id, key, setting),
                     kind,
@@ -279,7 +284,7 @@ fn queue_enable(commands: &mut Commands, id: String, approved: Option<String>) {
     });
 }
 
-fn queue_config(commands: &mut Commands, id: String, key: String, value: String) {
+pub(super) fn queue_config(commands: &mut Commands, id: String, key: String, value: String) {
     commands.queue(move |world: &mut World| {
         let result = codemods::change_config(world, &id, &key, &value);
         report(world, result, "Code mod setting saved.");
