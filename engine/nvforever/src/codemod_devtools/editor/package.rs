@@ -384,6 +384,26 @@ fn grants(m: &Manifest, source: &str) -> Result<(), String> {
     if source.contains("jobs.") && api < cm::ApiVersion::V05 {
         return Err(format!("jobs · API {} < 0.5", m.api));
     }
+    for method in ["equipment.identity", "equipment.set", "equipment.clear"] {
+        let pattern = format!("{method}(");
+        let called = source.match_indices(pattern.as_str()).any(|(i, _)| {
+            i == 0
+                || !(source.as_bytes()[i - 1].is_ascii_alphanumeric()
+                    || source.as_bytes()[i - 1] == b'_')
+        });
+        if !called {
+            continue;
+        }
+        if api < cm::ApiVersion::V06 {
+            return Err(format!("{method} · API {} < 0.6", m.api));
+        }
+        for token in ["game.read", "game.write", "anim.play"] {
+            cm::capabilities::validate_permission(api, token).map_err(err)?;
+            if !m.permissions.contains(token) {
+                missing.insert(token);
+            }
+        }
+    }
     if source.contains("jobs.spawn(") && !m.permissions.contains("events") && !source.contains("auto_subscribe_tick") {
         missing.insert("events");
     }
@@ -443,10 +463,10 @@ fn snapshot(folder: &Path, owner: &str, source: &str) -> Result<Snapshot, String
         || !m.runtime.is_script()
         || !matches!(
             m.api.as_str(),
-            "0.1" | "0.2" | "0.3" | "0.3.1" | "0.4" | "0.5"
+            "0.1" | "0.2" | "0.3" | "0.3.1" | "0.4" | "0.5" | "0.6"
         )
     {
-        return Err(tr("Choose the matching Luau package on API 0.1 through 0.5.").into());
+        return Err(tr("Choose the matching Luau package on API 0.1 through 0.6.").into());
     }
     if source.trim().is_empty() || source.len() > cm::MAX_SCRIPT_BYTES || source.contains('\0') {
         return Err(tr("Expected a nonempty Forge script of at most 128 KiB.").into());
@@ -1064,6 +1084,45 @@ after = []
         m.permissions.insert("game.read".into());
         m.permissions.insert("anim.play".into());
         grants(&m, code).unwrap();
+    }
+
+    #[test]
+    fn equipment_requires_v06_and_game_read_write_and_anim_play() {
+        let mut m = Manifest::parse(META).unwrap();
+        for code in [
+            r#"local id = equipment.identity(0x14)"#,
+            r#"assert(equipment.set({ weapon = 0x14, instance = "0123456789abcdef0123456789abcdef", mods = 0, damage = 1, recoil = 1, spread = 1, sight_fov = 60 }))"#,
+            r#"assert(equipment.clear())"#,
+        ] {
+            assert!(grants(&m, code).unwrap_err().contains("0.6"), "{code}");
+        }
+
+        m.api = "0.6".into();
+        for code in [
+            r#"local id = equipment.identity(0x14)"#,
+            r#"assert(equipment.set({ weapon = 0x14, instance = "0123456789abcdef0123456789abcdef", mods = 0, damage = 1, recoil = 1, spread = 1, sight_fov = 60 }))"#,
+            r#"assert(equipment.clear())"#,
+        ] {
+            let err = grants(&m, code).unwrap_err();
+            assert!(
+                err.contains("game.read") && err.contains("game.write") && err.contains("anim.play"),
+                "{code}: {err}"
+            );
+        }
+
+        m.permissions.insert("game.read".into());
+        m.permissions.insert("game.write".into());
+        let missing_anim = grants(&m, r#"assert(equipment.clear())"#).unwrap_err();
+        assert!(missing_anim.contains("anim.play"), "{missing_anim}");
+
+        m.permissions.insert("anim.play".into());
+        for code in [
+            r#"local id = equipment.identity(0x14)"#,
+            r#"assert(equipment.set({ weapon = 0x14, instance = "0123456789abcdef0123456789abcdef", mods = 0, damage = 1, recoil = 1, spread = 1, sight_fov = 60 }))"#,
+            r#"assert(equipment.clear())"#,
+        ] {
+            grants(&m, code).unwrap();
+        }
     }
 }
 
