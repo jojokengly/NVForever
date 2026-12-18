@@ -266,7 +266,7 @@ pub(crate) fn update_physical_aerial(
         sky.weather.rainy,
         sky.weather.precipitation_model.is_some(),
     );
-    let mist = if let Some(prev) = sky.prev.as_ref().filter(|_| sky.fade < 1.0) {
+    let mist = if let Some(prev) = sky.look.prev.as_ref().filter(|_| sky.look.fade < 1.0) {
         let mist_prev = mist_params(
             clearness,
             mean_cover,
@@ -274,7 +274,7 @@ pub(crate) fn update_physical_aerial(
             prev.rainy,
             prev.precipitation_model.is_some(),
         );
-        mist_prev.lerp(mist_cur, sky.fade.clamp(0.0, 1.0))
+        mist_prev.lerp(mist_cur, sky.look.fade.clamp(0.0, 1.0))
     } else {
         mist_cur
     };

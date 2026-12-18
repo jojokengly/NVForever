@@ -2490,8 +2490,12 @@ graphics preset leaves the switch off. Enhanced turns it on.
   blurrier than Texture size allows (keeping at least 3 levels), and is reloaded sharper,
   within about a second, once its object is seen big on screen; while video memory is tight
   a texture not seen for 10 seconds steps back one level at a time. Landscape, interface,
-  cube map, first-person and Pip-Boy textures load as before. Off by default; no quality
-  preset sets it and a benchmark does not read it. Read once at the start, so a change
+  cube map, first-person and Pip-Boy textures load as before. On by default (the owner,
+  2026-12-15, #8266; off by default from #7502 until then): a start with no saved row
+  streams, and Defaults puts it back on. A saved `0` stays, even one written by an older
+  build while off was the default (the page saves every row when any changes). No quality
+  preset sets it; a benchmark does not read it and stays off (the test aid still works
+  there). Read once at the start, so a change
   applies at the next start. Kept in the INI as `1` or `0`. The test aid
   `NVF_TEXTURE_STREAMING` (`1` on, `0` off) overrides the saved row for a run; it stays
   off while `NVF_PLAY_TEST_TEXTURE_SWAP` is set. On a GPU that draws the world's materials

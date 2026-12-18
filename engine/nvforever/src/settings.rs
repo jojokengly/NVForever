@@ -3444,7 +3444,7 @@ mod fsr_settings_tests {
         assert!(!crate::ffx_api::enabled());
         assert_eq!(((list.chosen)(app.world()), (list.save)(app.world())), ("Built-in".to_string(), "Built-in".to_string()));
         // As the page gives it (with the library named) and as the INI keeps it.
-        assert!((list.pick)(app.world_mut(), "Game folder (amd_fidelityfx_vk.dll)"));
+        assert!((list.pick)(app.world_mut(), "Game folder (SDK 1)"));
         assert!(crate::ffx_api::enabled());
         assert_eq!((list.save)(app.world()), "Game folder");
         assert!((list.load)(app.world_mut(), "built-in") && !crate::ffx_api::enabled());

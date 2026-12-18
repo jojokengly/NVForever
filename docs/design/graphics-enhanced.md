@@ -4871,10 +4871,12 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
     others like any row's.
   - Each frame those run conditions (a few resource reads); the loading screen's two cloud fields kept
     false (`hold_loading_screen`; the render world's link is not read); `underwater_fog` notes whether the
-    camera is under water; `sky::fade_cadence` finds the row off. A weather fade then
+    camera is under water; `sky::fade_cadence` finds the row off. The drawn weather fade then
     moves with the sky's half-minute steps alone, as without the row; with every clock reading only while
     the volume is drawn, and a switch between two steps moves nothing: the next step gives the fade the
-    time it has not had (`SkyState::follow_game_clock`).
+    time it has not had (`SkyState::follow_game_clock`). The game's fade, the one scripts read, takes the
+    half-minute steps alone with the row on or off; main gave it the smooth cadence too while the volume
+    was drawn, so its GetCurrentWeatherPercent moved between the steps only then (#5492, below).
   - Render layers with nothing on them: the volume's on the main camera, the flat clouds' on the mirror's,
     the lens's and the extra cameras'.
   - The sky material's uniform is a vector longer (the fair sun's disc, zero) and sky.wesl tests it.
@@ -5156,11 +5158,24 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
     there falls off as `exp(-d / 34,000)` (`LIGHTNING_STRIKE_RADIUS`), with a small bounce on the deck; the
     cirrus and the sky IBL take it too.
   - *Weather changes, Wait and Fast Travel* [design] (`CloudAtmosphereState`, shared with the ground
-    shadows): the weights, the amount and the lift follow the weather's targets at a time constant of 9 s,
-    at most 0.045 a second for the weights and amount and 220 units a second for the lift, so a change
-    of region rolls in over about 20 s and turns back without a jump. They snap at once at the start, on
-    leaving an interior, with the frozen-drift aid, on a jump of the game clock, and on a weather change
-    without a fade (a forced weather). A jump of at least 0.05 game hours (3 game minutes) in one frame is
+    shadows): the weights, the amount, the lift and the high layer's presence take the weather fade's
+    blend as their targets, every frame: the amount's target is the live weathers' own covers blended by
+    the fade's weights (`atmosphere_target_amount`, as the refined march's amount and the high layer
+    take them), not the composed mean, which is recomposed only at each 1/64 of weight (about every 1.9 s
+    of a 120 s fade) and showed as pulses at the 1 s follow [design, #5492]. While a fade runs, and for 3 s after it (`FADE_FOLLOW_TAIL_SECS`), they
+    follow it at a time constant of 1 s (`FADE_FOLLOW_TAU_SECS`): the fade sets the pace (with the volume
+    drawn, 91 to 120 s, below) and the ease is only a low-pass, so the clouds stay about a second behind
+    the sky and never run ahead of it. In a 105 s fade from a fair weather to a rainy one they trail by
+    0.008 in the amount (with the incoming cover's first 1.5 s held), 0.03 in the weights, 255 units in
+    the lift and 0.003 in the high layer, and the amount rises by the fade's own step every frame; at the
+    9 s of before they trailed by 0.05, 0.23, 1,950 units and 0.026, and the light dimmed before the
+    clouds had gathered (test `the_cloud_terms_follow_a_fade_as_long_as_a_stretched_one`) [design, #5492]. Other
+    changes of the targets (a cover composed late, a lab key) ease at 9 s. Both are held to at most 0.045
+    a second for the weights and amount and 220 units a second for the lift, so a step never shows and a
+    script's override fade under about a minute is trailed. They snap at once at the start, on
+    leaving an interior, with the frozen-drift aid, on a jump of the game clock, on a weather change
+    without a fade (a forced weather, also one that cuts a fade short) and on a change the sky made at
+    once (`SkyState::instant_changes`: ForceWeather, also to the weather fading in); a snap ends the fade's follow (test `an_instant_change_in_a_fade_snaps_the_clouds`). A jump of at least 0.05 game hours (3 game minutes) in one frame is
     a Wait, Sleep or Fast Travel: the cloud clock moves on by 120 s for each game hour skipped
     (`GAME_HOUR_TO_CLOUD_SECS`, one game hour at the default time scale of 30), so the clouds have moved
     when the player looks up again. The game clock it watches (`SkyState::clock_hours`, #7797) is the
@@ -5185,10 +5200,269 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
     phase (sky.rs `moon_phase`) still reads `days_passed` with the hour, left as it was by #7924
     [hypothesis: read from the code, not seen in a run]. The maps drift with the weather's own drift plus a fixed 180 and 110
     units a second (`FIXED_DRIFT_*`); the same drift feeds the ground shadows.
+  - *The length of a weather fade with the volume drawn* [design, #5492: decided from stills of a
+    fair-to-rain fade, 13 Dec 2026, stills every 4 s: 6 s in the fair clouds were dissolving into haze,
+    20 s in the whole sky was a grey rain deck, a cross-dissolve of the whole sky]. Where the archetype
+    clouds draw (the row on and the archetype march able to draw whatever the cover: its volumes baked
+    and the physical aerial LUT in force, `cloud_archetypes::CloudArchetypeReady`, read by
+    `sky::fade_cadence`, run wherever the sky runs, `--play` and the `--explore` time-lapse alike), a
+    faded weather change takes 90 real seconds more than the
+    weather's record asks (`VOLUME_FADE_EXTRA_SECS`): the record's length at the TimeScale in force, as
+    before, plus 90 s on screen, so 91.2 s at Trans Delta 0 and 120 s at 255 at TimeScale 30, and at
+    TimeScale 5 (some mods) 270 s at 255, not twelve minutes (the 90 s are real seconds, decided
+    13 Dec 2026). The longer fade is the picture's alone [design, #5492: a graphics setting does not
+    change what scripts see, the maintainer's decision of 15 Dec 2026]: the sky keeps two fades, the
+    game's (`SkyState::prev`, `SkyState::fade`), which keeps the record's length and the clock's
+    half-minute steps whatever the rows and which scripts and Code Mods read, and the drawn one
+    (`SkyState::look`, `sky::Look`), which takes the same changes at the same moments by the same rules
+    (`sky::fade_change`, each on its own fraction) and alone is stretched (what follows which, below).
+    The drawn fade still moves by game time: its length is the record's game hours plus the 90 s
+    turned into game hours at the game's TimeScale, read every frame (`sky::fade_length_hours`,
+    `SkyState::time_scale_now`), so a TimeScale change in a fade keeps the fraction and the rest goes at
+    the new length (tests `the_stretched_fade_takes_90_real_seconds_more`,
+    `a_timescale_change_in_a_stretched_fade_keeps_its_fraction`). The time-lapse (`--time-scale`) turns
+    the 90 s into game hours at the game's TimeScale too (30 by default, 0.75 game hours), not at its own
+    fast clock: there the 90 real seconds would be many game hours, a fade spanning days of a recording.
+    Time skipped is not watched: a step of 3 game minutes or more (a wait, a sleep, a fast travel,
+    `FADE_SKIP_HOURS`; above TimeScale 30 as many game hours as 6 real seconds, `fade_skip_hours`, so a
+    1.5 s hitch at TimeScale 120 is watched; test `a_hitch_at_a_fast_timescale_is_watched`) moves a fade
+    at the record's own rate, as before, so a 30-minute trip still ends a
+    quarter-hour fade and a whole-day wait ends any fade, as before. A jump of the clock of 12 to 23
+    hours on the same day keeps main's rule unchanged (#5483): a climate's weather is shown at once,
+    while a held script's fade (and a pinned weather's) is neither advanced nor ended by it and goes on
+    from where it stood (sky_weather_percent_tests
+    `same_day_12h_jump_preserves_main_jump_behaviour_without_advancing_held_fade`, test
+    `waits_and_trips_end_a_fade_they_outlast`).
+    The whole fade is lengthened, not the clouds alone: the sky colours, fog, light, wind, flat layers,
+    the precipitation's and lightning's fade bytes and the clouds go together, so the light does not dim
+    before the clouds have gathered. With the volume not drawn (the row off, as in every preset, indoors,
+    nothing to trace), and under the refined march (Physical lighting off; since #7711's start rule
+    was undone a missing material pack no longer holds it off), a fade keeps the original's length bit for bit [design,
+    2026-12-13: played under the refined march the stretched fade collapsed the frame rate. Read from
+    the code, the fade itself drops and rebuilds nothing there (its uniform moves about 1e-4 a frame,
+    the light volume's jump rule is 5 %; test `a_fade_neither_drops_nor_restarts_the_light_volume`); the
+    refined march's cost peaks with a broken sky in the fade's middle, where rays cross many clouds and
+    stop late, and the stretch held the sky there four times longer; at the frame rate that left, the
+    light volume's sweeps (8 frames near, 32 far, counted in frames) outlasted 3 degrees of the sun's
+    path (24 s at TimeScale 30, so under about 1.7 fps), its sets were dropped as "the light jumped" and
+    the legacy light (eight taps a sample) took over, costlier still. Since then (volumetric_clouds_lightvol.rs
+    `LV_DRIFT_DROP_DEG`) a front is kept through the sun's gradual drift up to 12 degrees until its
+    replacement is whole, and dropped beyond 3 only when the light steps in a frame (a clock jump, the
+    moon): at 60 fps no front ages past about 0.2 degrees (80 frames of the sun's 0.002 a frame), so a
+    steady sky reads as before (test
+    `slow_frames_keep_the_light_volume_through_the_suns_drift`). The decision had named the
+    archetype clouds; the refined march keeps the 30 s fade it had] (test
+    `a_fade_without_the_volume_advances_as_before_bit_for_bit`), so the original's behaviour stays the
+    default. A script's `SetWeatherTransitionTimeOverride` is taken as it asked, volume or not (a mod
+    chose that time). Whether a drawn fade is stretched is decided once, when it starts
+    (`SkyState::fade_to`, `Look::stretched`), and kept to its end, the fade's shaped cloud path with it; a
+    fade turned round keeps it. It was taken every frame from the march drawn, which is chosen by the cloud amount
+    (`CloudMarch::decide`, off at 0.002), and the stretch's curve moves that amount: in a fade from or to
+    a weather of almost no cover the shaped amount stayed under 0.002 for the first or last few per
+    cent, the refined march drew, the stretch and the curve turned off (four times the rate, a linear
+    target ten times higher), the amount climbed past 0.002, the archetype march came back, and so on:
+    the marches and the rate took turns (test `the_stretch_is_decided_when_a_fade_starts`). Only the
+    row switched off ends a stretch in a fade: the drawn fade then eases to the game's over a second
+    (`Look::catch_up`, `LOOK_CATCH_UP_SECS`, `SkyState::catch_up_look`), not moved by the clock
+    meanwhile, with no snap and not counted as a change at once, and from there is the game's to the bit
+    [design, #5492: the pull request author's decisions, 15 Dec 2026, after the maintainer's decision on #8079] (test
+    `the_row_off_eases_the_drawn_fade_to_the_games_in_a_second`). A drawn fade already over (ended by
+    itself or at once) is left as it is, never eased back; a weather change or a skip of the clock within
+    that second ends the ease with the drawn fade taking the game's first, and the row back on ends it
+    where it stands (tests `the_row_off_eases_nothing_once_the_drawn_fade_is_over`,
+    `a_change_a_skip_or_the_row_on_ends_the_ease`); the volume shown or dropped, the player
+    going indoors, the cover gone change nothing; a sky made again in a fade (a door, a climate
+    change) carries both fades, the stretch, the TimeScale and the count of instant changes. A save
+    holds the game's state alone; a load starts the drawn fade settled with the game's. A sky made again that
+    does not carry the fade (the weather system's, not a script's) takes no stretch and counts the
+    fade's end as a change at once, so the clouds snap with it; so do the clock set at once ending a
+    fade to the climate's pick, and the pilot's restore of its start sky (test
+    `a_fade_ended_at_once_is_counted_and_leaves_no_stretch`). What snapped before still
+    snaps: ForceWeather, also in a fade, a load, a new worldspace's first weather. ForceWeather to the
+    weather already fading in leaves the game's fade running, as main; a lengthened drawn fade ends at
+    once, counted so the clouds snap (a drawn fade not lengthened goes on with the game's) [design, #5492: the pull request author's decisions, 15 Dec 2026, after the maintainer's decision on #8079].
+    Each stretched drawn fade's length is logged (a fade never stretched logs nothing, as before)
+    at its first step, with the overrides of the same frame synced before the clock is read and before a
+    script's weather is taken (main.rs `add_play_sky_chain`: a SetWeatherTransitionTimeOverride of the
+    same script pass as a SetWeather or ForceWeather keeps main's rules for that fade, test
+    `a_scripts_override_and_weather_in_one_pass_keep_mains_rules_in_the_play_chain`; the clock's steps of
+    both fades still take the transition time synced before that frame, as main's order gave it
+    (`SkyState::follow_game_clock_with`, main.rs `sky_follows_game`), so a script pass that sets or clears
+    one times the fades from the next frame, as on main; test
+    `a_transition_time_times_the_clock_from_the_next_frame_as_main`),
+    and again whenever it changes: `weather: the drawn fade takes 1.0000 game hours, 120.0 s at TimeScale
+    30 (the weather's own 0.2500, lengthened by 90 real seconds while the archetype clouds are drawn)`,
+    `weather: the drawn fade under way, 25 % done, now takes ...`; its end: `weather: the stretched drawn
+    fade to ... is over, ... released`.
+    - *The rain through a stretched fade* [design, #5492]: one moment for the drawn rain, the incoming
+      weather's precipitation "begin fade in" share of the drawn fade, where `weather_fx` starts its
+      precipitation: from it the rain on the water begins (ripples.rs, `SkyState::rain_on_water`), and
+      the incoming weather's lightning and thunder never before it (`weather_fx::lightning_on`). Once
+      begun it stays begun to the drawn fade's end (latched, cleared when a fade starts or turns,
+      `Look::precipitation_begun`, `SkyState::note_look_precipitation`), so the drawn rain never goes on,
+      off, on in a fade. With the fade not stretched all stays as before: ripples from the fade's start,
+      the lightning at its own share. The weather fading out keeps its own shares (its rain and lightning
+      to their end-fade-out bytes), and under the stretch its drawn rain's end is one moment too: the
+      rain and the ripples stop together at its precipitation "end fade out" share
+      (`SkyState::look_outgoing_rain_falls`; test `the_rain_ends_at_one_moment_under_the_stretch`); not
+      stretched, the ripples stop from the fade's start, as before. IsRaining and IsSnowing's "settled"
+      are the game's, main's rule: true when the game's fade, the record's length, is over (main.rs
+      `report_script_weather`), so under the stretch a script may say rain up to 90 s before the rain is
+      drawn; a script's lightning (TriggerLightningFX) waits for that IsRaining [design, #5492: the pull request author's decisions, 15 Dec 2026, after the maintainer's decision on #8079].
+    - *The clouds' path through a stretched fade* [design, #5492: from stills of the 120 s
+      fair-to-rain fade, 13 Dec 2026, a frame every 8 s: by 16-32 s a pale milky haze over the whole
+      sky, mostly overcast by about 50 s, fully grey by 60 s, and the second minute changed almost
+      nothing, though the fade's own fraction read 0.20 at 24 s and 0.49 at 60 s]. Why the linear
+      path front-loads the picture: the overcast and storm deck is a thin medium over the whole sky
+      whose density is its share of the archetype weights times the deck's own
+      (cloud_archetype_march.wesl `arch_sample_density`), and the deck is optically thick, so its
+      opacity `1 - e^(-tau share)` is nearly whole by a share of 0.1 to 0.2; the weights blend by
+      smoothstep(fade) and a rainy weather's weights are 70 % storm or more at any amount (LAB
+      `rainstorm`), so the deck's share is 0.09 a fifth into the fade and 0.3 at 40 %: that is the milky
+      veil, the term that dominates. Behind it the fair and broken layers' map is cut at
+      `1 - min(amount k_loss, 0.5 + 0.5 amount)` (`shape_params`, `k_loss` 1.18 to 1.62 as the weights
+      turn broken), so their area grows 1.2 to 1.6 times faster than the amount (0.33 to 0.50 of the map
+      in the first fifth) with the vapour fringe and the thin ramp (the window, 0.3 of the map's range)
+      growing everywhere, until the cut's cap at an amount of about 0.45. So the cloud terms now take
+      a shaped path while the volume is drawn (`cloud_fade_shares`, CPU side, no shader change): the
+      cloudier weather (the larger deck share at an amount of 0.5, from the two classifications, so
+      the choice never changes in a fade) takes `c^1.5` of the amount and the exponential ease
+      `(e^(6c) - 1) / (e^6 - 1)` of the weights (deck, storm, lift, underlight, deck fog with them) at
+      its share `c` of the fade: `c` = fade when it fades in (gathering), 1 - fade when it fades out
+      (clearing: the same curve mirrored, so the deck opens early and the clouds thin after). A fade
+      turned round gives the same shares (continuous); two weathers alike in deck share stay linear.
+      The amount's target and the high layer take the shaped amount share
+      (`shaped_contributors`); while on the shaped path the eases may move 0.15 a second (the lift 900
+      units), as the ease's end asks up to 0.056 a second over 91 s. The sky colours, fog and light keep
+      the fade's own fraction. From a model of the rules (perceived cover `1 - (1 - amount (1 -
+      deck)) e^(-tau deck)`, tau 8 to 30, not measured), the share of the visible change done at 16,
+      32, 48, 64 and 96 s of the 120 s fade goes from 0.33-0.71, 0.73-0.99, 0.94-1.0, 1.0, 1.0
+      (linear) to 0.06-0.10, 0.16-0.28, 0.31-0.57, 0.53-0.86, 1.0 when gathering, and when clearing
+      from 0, 0, 0, 0-0.03, 0.07-0.45 (the deck held opaque to the end) to 0, 0-0.06, 0.05-0.35,
+      0.28-0.59, 0.82-0.90. Against the light's linear change: gathering, the clouds trail it by at
+      most 0.04-0.11 of the fade and lead it by 0.21-0.35 at the end (the deck closes before the light
+      has finished dimming; linear led by 0.54-0.74); clearing, they trail it by 0.21-0.35 (linear
+      0.54-0.74), more than a quarter for a thick deck: the light brightens ahead of the deck opening.
+      Shaping the light too (one curve for everything that follows the fade while the volume is
+      drawn) would close that, but some sixty readers take the fade's fraction for colours, fog, light,
+      wind and effects, so it is proposed, not built: the light's fraction through the clearing's
+      deck curve when clearing [design, not built]. LAB
+      `fadecurve` (`NVF_CLOUD_LAB`, developer builds): 0 the linear path as before, 1 the shaped path
+      (the default, also in builds without the aids), values between a blend. Not shaped: the refined
+      march (its amount and tint shares keep the live weights), the fallbacks used before the
+      atmosphere has run, and a fade of a script's transition time (SetWeatherTransitionTimeOverride,
+      not lengthened: on a 10 s fade the shaped clouds trailed the sky; `SkyState::look_lengthened`). The march's cut is faded: below an amount of 0.02 the
+      picture no longer thins (`shape_params` floors the amount there and the uniform's threshold is
+      clamped at 0.98), and at 0.002 the archetype march stops in one frame (`MIN_DRAWN_AMOUNT`); the
+      clouds' density (the uniform's `ground_bounce.w`, which the march, cloud_ibl.wesl and the shadow
+      field all scale by), the cirrus veil's strength (`sky_horizon.w`), the high layer's amount
+      (`lab19.y`; the refined march that takes over draws neither) and the published ground shadow's
+      strength are now times `drawn_share`, a
+      smoothstep from 0 at 0.002 to 1 at 0.02 (`HANDOVER_AMOUNT`), so the cut is invisible [design,
+      #5492; this changes the picture only at amounts under 0.02: a weather whose own cover is that
+      thin draws fainter clouds than before] (test `the_archetype_clouds_fade_out_before_the_march_stops`).
+      Tests `the_fade_curve_is_monotone_and_ends_at_0_and_1`,
+      `the_fade_curve_needs_the_volume`, `reversing_a_shaped_fade_is_continuous`,
+      `a_shaped_fade_ends_at_the_target`.
+    - *What follows the drawn fade, what follows the game's* [design, #5492: the pull request author's decisions, 15 Dec 2026, after the maintainer's decision on #8079]:
+      - The drawn fade (`SkyState::look`): the sky dome's colours, fog and image-space grade
+        (`SkyState::color`, `color_at`, `fog`, `fog_power`, `cinematic`, `sun_scale`, `light`'s glare,
+        `physical_sky_clearness`), the flat cloud layers (`update_clouds`, `CloudLayer::texture`), the
+        volumetric and archetype clouds, the cloud shadows and their cover, the cloud bias, the distant
+        lights' overcast, the desert haze, the heat haze, the ground dust and mist, the night
+        sky, the physical aerial mist, the precipitation drawn and its sound, the lightning drawn and its
+        thunder (`weather_fx`), the ripples (`rain_on_water`), the wind of the trees, the grass and every
+        drawn thing (`tree::wind_vector`), the dust (`wind_dust::wind_byte`, `wind_velocity`), the weather
+        preview tool.
+      - The game's fade (`SkyState::prev`, `SkyState::fade`): GetCurrentWeatherPercent, IsPleasant,
+        IsCloudy, IsRaining, IsSnowing, GetIsCurrentWeather, GetOutgoingWeather (main.rs
+        `report_script_weather`), GetCurrentSkyColor and the stealth light (`SkyState::color_bytes`,
+        `all_color_bytes`, detection.rs), a script's lightning gated on IsRaining (weather_fx.rs), the
+        tumbleweeds' wind (`tree::game_wind_vector`, tumble.rs), the Code Mods' weather snapshot
+        (transition, outgoing weather, fog, wind: `SkyState::game_fog`, `wind_dust::game_wind_velocity`),
+        their visual API's wind (codemod_visual.rs), the weather quantum of codemod_anim.rs, the
+        base the Code Mods' weather layers fold onto (`VanillaWeatherBase`: `SkyState::game_color`,
+        `game_fog`, the game's wind), so what a layer folds is what the snapshot gives back, the
+        weather-driven lights' colours and their materials (emittance.rs `Source::Weather`: the stealth
+        light, GetActorLightAmount and GetLightAmountAtPoint read those lights, detection.rs), and the
+        grass fires' wind (grass_fire_fx.rs, which steers the spread and so what burns and who is hurt)
+        [design, #5492: the pull request author's decisions, 15 Dec 2026, after the maintainer's decision on #8079].
+      - With the rows off from the start the two fades are the same to the bit, and the game's is
+        main's. After the row is switched off in a fade, the drawn fade differs from the game's until
+        both end in two cases: a drawn fade ended by ForceWeather (to the weather fading in) while the
+        game's still runs, left settled; and fades from different outgoing weathers (a third weather
+        taken in a stretched fade), not eased. A SetWeather within the second of the ease instead makes
+        the drawn fade take the game's at once (a jump), the same from there on. While the row is off, a
+        drawn fade under way and behind the game's from the same weather (also after the row was
+        on for a moment and off again) eases to it (test `the_row_off_on_off_still_eases_the_drawn_fade`);
+        one ahead, the smooth cadence's lead between two half-minute steps, is not eased back: the next
+        step gives it only the time it has not had (test
+        `the_fade_is_smooth_no_more_in_the_frame_the_row_goes_off`).
+        With the rows on the game's is the one with them off, frame for frame; against main that differs in one way:
+        main moved the game's fade between the half-minute steps while the volume was drawn (the smooth
+        cadence), here only the drawn one moves so (tests `the_look_stretches_the_game_does_not`,
+        `a_graphics_setting_changes_nothing_scripts_or_code_mods_see`,
+        `a_transition_time_times_the_clock_from_the_next_frame_as_main`,
+        `a_weather_lights_colour_follows_the_games_fade`).
+    - *Known limits of the two fades* [design, #5492: the pull request author's decisions, 15 Dec 2026, after the maintainer's decision on #8079]:
+      - Scripts may read a finished fade, IsRaining or IsSnowing up to 90 s before the picture shows it.
+      - The tumbleweeds', the grass fires' and the Code Mods' wind follow the game's fade, the foliage,
+        grass and dust the drawn one: in a stretched fade they disagree for up to 90 s.
+      - The stealth light and GetCurrentSkyColor are the game's: detection's light can run up to 90 s
+        ahead of the light drawn. So are the weather-driven lights (emittance.rs): such a light can
+        change up to 90 s ahead of the drawn sky.
+      - A third weather in a stretched fade: each fade applies the rule (back to the outgoing weather
+        turns it round, under one half keeps the outgoing weather, else fades from the shown one) to its
+        own fraction, so the two may fade from different weathers, and the picture may jump as on main.
+      - The row switched off while the two fade from different weathers (the case above): no single
+        drawn fade leads to the game's without a jump, so the drawn fade is not eased; it goes on by
+        itself at the record's rate, and the two meet when both are over (test
+        `the_row_off_with_different_outgoing_weathers_leaves_the_drawn_fade_on_its_own`) [design,
+        #5492: the pull request author's decision, 15 Dec 2026].
+      - The Code Mods' fold base is the game's fade: a layer that patches a colour, the fog or the wind
+        with a weight under 1 or a blend over the base blends with the game's fade, which in a stretched
+        fade runs ahead of the drawn one; the fields no layer patches follow the drawn fade [design,
+        #5492: the pull request author's decision, 15 Dec 2026].
+    - *Exposed by the longer fade and not changed*: the incoming weather's Default and Wind sounds start
+      (and the outgoing's stop) at the fade's start; precipitation and lightning switch on whole at their
+      share and off at the fade-out byte. The ground dust and mist of the light in the air
+      (medium_air_local.rs) now follow a stretched fade's fraction and its blended wind, where they read
+      only the incoming weather (still so in a fade not stretched). A cover still uniform: the amount is one number, so every cloud grows at once; an
+      uneven arrival (the fade's fraction offset by a large low-frequency field moving with the wind, so
+      the change sweeps across the sky) would take the two weathers' amounts and the fade into the
+      archetype uniform (its free `pad13`), the threshold worked per place in the three shaders that read
+      it, and the same field in the CPU ground map (`compose_shadow_map_lab`) so the shadows match: left
+      for a later round. The first cover of the incoming weather is held as the outgoing one's while its
+      share is under 5 % (`SETTLING_WEIGHT`) and, in a lengthened fade, for at most 5 s
+      (`SETTLING_TIME_LENGTHENED`; `SETTLING_TIME`'s 1 s otherwise, as before, would be a fifth of the
+      share's time in a 105 s fade), so the volume does not go flat while that composition lands.
+    - Smoke: `weather-fade-volumetric-clouds-stretched` (the drawn fade's logged length; a reading of
+      GetCurrentWeatherPercent 90 s after the SetWeather (at 130 s), 1.00, the record's fade over; the
+      drawn fade's end logged later;
+      the row is not switched in play, which would need the pause menu and its stopped clock).
   - *Ground shadows* [design, #6078] (cloud_shadows.rs `override_archetype_cloud_shadows`): while the
     archetype march draws, the published cloud shadow is a 512x512 R8 map composed from the archetype
     maps' level 0 R and G (kept on the CPU, 2 MiB) with the same cut, lift and drift, so the shadows sit
     under the clouds; it is composed again only when a weight or the mean cover moves by 1/64 or more.
+    The first map is composed at once, and so is the map after the clouds snap (ForceWeather, an
+    interior exit, a wait or a fast travel, a load: `CloudAtmosphereState::snapped`; a job in flight
+    for the old terms is dropped; test `the_ground_schedule_composes_at_once_after_a_snap`), so the
+    shadows snap with the clouds, and so is the first after the archetype march returns (an interior
+    exit, the row on again, the amount past the cut: the map's key and its job are forgotten when the
+    march stops, test `leaving_the_archetype_march_forgets_the_ground_map`; kept, the stale map was
+    published while a job ran); every later one on the compute pool, one at a time and at most
+    every 0.25 s (`ground_compose_due`, `GROUND_RECOMPOSE_SECS`), the old map shown until it lands
+    [design, #5492: played, the frame rate collapsed through a 120 s fade; read from the code, the
+    512x512 composition with the shipped lab's terms (raise, forms, fragments, thinning, the deck's
+    relief per texel) ran on the main thread at each 1/64 step, about 180 times over the fade, and is
+    estimated at a tenth to a quarter of a second each, not measured]. The map's steps are the 1/64
+    ones as before, at most 0.25 s plus a composition's time behind the clouds (test
+    `the_ground_schedule_composes_off_the_main_thread_and_at_most_four_times_a_second`).
+    Near the camera the fair and broken clouds' shadows are carved with the march's own 3D shape
+    noise on a finer map (1024 a side, a 140,000-unit region around the camera, the envelope beyond
+    it, the same mapping for every reader), and the archetype ground map ships at strength 0.8 where
+    the flat layers keep 0.6 [design: chosen by the contributor on 15 Dec 2026 from stills at 0.6, 0.8
+    and 1.0]: [cloud-ground-carve.md](cloud-ground-carve.md).
     Every consumer follows the march that draws, one decision (`CloudMarch`):
 
     | Drawn by | Light volume | Surfaces (sun_visibility, `Auto`) | Light in the air (medium_air_grid) | Shadow field, sky IBL, water mirror |
@@ -5289,7 +5563,8 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
     weight is over 0.005 (`ARCH_DECK_LAYER_CUT`; the ground map's layers by the same rule,
     `ground_deck_weights`): the weights are eased and never reach 0, so a layer a weather change
     leaves behind (the storm's after storm to overcast) would otherwise be read on every deck sample
-    for good; it stops some 35 s after a 30 s change ends (test `the_deck_fades_out_at_its_cut`),
+    for good; it stops just after a 30 s change ends, the weights following a fade closely (some
+    35 s after it with the 9 s ease alone; test `the_deck_fades_out_at_its_cut`),
     and the deck's normalised cover moves by less than 0.005 when it goes [design].
     The deck's billows and base undulation (the shape volume read at 0.82 of its frequency, a
     39,960-unit repeat) and its detail carving (19,980) are read through a slow domain warp, the curl
@@ -5328,7 +5603,8 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
     veil and the high layer (their offsets above the slab, which the march measures from the base it is
     given), the bend (its radius from the whole height, so the base still meets the reference's
     horizontal at 420,000 units), the lightning strikes (base plus 0.28 to 0.72 of the slab), the
-    archetype ground map's plane (cloud_shadows.rs `archetype_shadow_plane`) and through it the sun
+    archetype ground map's plane (cloud_shadows.rs `archetype_shadow_plane`; the carved ground map's
+    columns are traced from it through the raised slab, docs/design/cloud-ground-carve.md) and through it the sun
     visibility and the light in the air, the cloud image-based light (at its next periodic refresh,
     within 12 frames, physical_ibl.rs) and the water's mirrored clouds (both read the same uniform). The maps' spans do not scale [design]: the clouds keep their real
     size, so higher clouds read smaller and more of them are in view. The height in force is a resource
@@ -5366,9 +5642,14 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
     `dev-aids` feature; a release build never reads it and draws with the values given here (test
     `shipped_build_ignores_the_cloud_lab_variable`). `NVF_PLAY_DEBUG_CLOUD_DAY=<n>` (the same gate) puts
     the day keys on day `n`, counting on from there, for stills.
-  - Log: `cloud archetypes: cloud amount <a>, weights fair .. broken .. overcast .. storm .., threshold t ..
-    (map share above it ..), window ..` when the clouds first draw and whenever the amount moves by more
-    than 0.05; `volumetric clouds: drawn by ...` when the march that draws changes (above). GPU spans
+  - Log: `cloud archetypes: cloud amount <a> (fade <f>, curve <k>), weights fair .. broken .. overcast ..
+    storm .., threshold t .. (map share above it ..), window ..` (the weather fade's own fraction, 1 with
+    none under way, and the shaped path's curve in force, `fade_curve_for`, #5492) when the clouds first draw and whenever the amount moves by more
+    than 0.05 (and, at debug level, while a stretched fade runs, whenever the amount or a weight moves
+    by more than 0.02 and at every 5 % of the fade, with the target, its source, the march and the
+    stretch; the target's turns to or from the composed mean are at debug level too [design, #5492: at
+    info they were 30 to 50 long lines a stretched fade, and went on after it]); `volumetric clouds:
+    drawn by ...` when the march that draws changes (above). GPU spans
     `nvf_cloud_shadow_field`, `nvf_cloud_ibl` and the medium's `nvf_medium_trace` (under the archetype
     march no `nvf_cloud_light_near` or `nvf_cloud_light_far`).
 - **Not done**: clouds in front of the world; the clouds' own texture colours (only their alpha reaches

@@ -112,6 +112,7 @@ mod authored_pose;
 mod cell_buffer;
 mod cell_resets;
 mod cloud_noise;
+mod cloud_ground_carve;
 mod cloud_shadows;
 mod medium;
 mod medium_air;
@@ -3292,9 +3293,10 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             // (NVF_PLAY_TEST_TEXTURE_SWAP; nothing without it; texture_swap_aid.rs).
             app.add_plugins(texture_swap_aid::TextureSwapAidPlugin);
             // World textures start low and reload sharper where seen big: the Graphics row
-            // Texture streaming, read once at the start, a `--play` run's only (the test aid
-            // NVF_TEXTURE_STREAMING overrides it; nothing while off; texture_streaming.rs).
-            app.add_plugins(texture_streaming::TextureStreamingPlugin { read_ini: play_settings });
+            // Texture streaming, read once at the start, a `--play` run's only; on by default,
+            // off in a benchmark (the test aid NVF_TEXTURE_STREAMING overrides both; nothing
+            // while off; texture_streaming.rs).
+            app.add_plugins(texture_streaming::TextureStreamingPlugin { read_ini: play_settings, benchmark: benchmarking });
             // The span profile (NVF_PLAY_TEST_PROFILE; nothing without it; profile.rs).
             app.add_plugins(profile::ProfilePlugin);
             app.add_plugins(frame_telemetry::FrameTelemetryPlugin(args.data().to_path_buf()));
@@ -3399,7 +3401,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     #[cfg(any(test, debug_assertions, feature = "dev-aids"))]
     room_beam_census::install(&mut app);
     if play.is_some() {
-        app.add_systems(Update, (script_weather, worldspace::script_sky, sky::fade_cadence, sky_follows_game, sky::sync_weather_fog, sky::sync_weather_visuals).chain().before(codemod_weather::sync_and_fold).before(sky::update_sky));
+        add_play_sky_chain(&mut app);
         #[cfg(any(test, debug_assertions, feature = "dev-aids"))]
         if let Some(target) = &args.preview_weather {
             weather_preview::install(&mut app, target);
@@ -3407,6 +3409,10 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         app.add_systems(Update, settings::script_fov.before(nvf_play::PlaySet::Scripts));
         // The weather's sounds, precipitation and lightning (weather_fx.rs).
         app.add_plugins(weather_fx::WeatherFxPlugin);
+    }
+    if play.is_none() {
+        // The fade's length follows the drawn volume outside play too (the time-lapse, #5492).
+        app.add_systems(Update, sky::fade_cadence.before(sky::update_sky));
     }
     if play.is_some() || residents.is_some() {
         // Idle animations (idles.rs): after the game asked for them (scripts, packages,
@@ -4295,6 +4301,38 @@ fn keys(
     }
 }
 
+/// The sky's part of the play loop (`--play`): one chain, before the code mods' weather fold and
+/// `update_sky`, in this order [design, #5492]:
+/// - `fade_cadence` first: a script's fade takes the drawn stretch with this frame's Volumetric
+///   clouds row (the row switched off in the frame of a SetWeather left a stale stretch decided,
+///   then dropped, and its drawn rain's moment latched).
+/// - The scripts' weather overrides next (`sync_weather_fog`, `sync_weather_visuals`), so a
+///   SetWeatherTransitionTimeOverride of the same script pass as a SetWeather or ForceWeather is
+///   in the sky when `script_weather` takes the weather: a drawn fade of a script's length keeps
+///   main's rules (`SkyState::look_lengthened`), its drawn rain's moment not latched at the fade's
+///   start and a ForceWeather to the weather fading in leaving the drawn fade going; read a frame
+///   late, the override let both happen. Nothing after needs them later: they read only the
+///   game's overrides, never the sky's weather, and a sky `script_sky` makes again carries them
+///   (worldspace.rs `carry_sky`).
+/// - Then the scripts' weather and sky, and the game's clock last (`sky_follows_game`).
+///
+/// The game's fade, the one the scripts and Code Mods see, is the same with the graphics rows on
+/// or off, and with them off the same as main's: the clock's steps in `sky_follows_game` take the
+/// transition time synced before this frame's chain, as main's order (the clock before
+/// `sync_weather_visuals`) gave it, so a script pass that sets or clears one times the fades from
+/// the next frame, as on main (test `a_transition_time_times_the_clock_from_the_next_frame_as_main`).
+/// That equivalence assumes the script pass runs wholly before or wholly after this chain, as on
+/// main, which leaves their order to the scheduler too.
+/// Nothing else in `script_weather` or `script_sky` reads an override, and the colours, fog,
+/// image-space adapters and transition time are read by `update_sky` and later, after the whole
+/// chain, as before.
+pub(crate) fn add_play_sky_chain(app: &mut App) {
+    app.add_systems(
+        Update,
+        (sky::fade_cadence, sky::sync_weather_fog, sky::sync_weather_visuals, script_weather, worldspace::script_sky, sky_follows_game).chain().before(codemod_weather::sync_and_fold).before(sky::update_sky),
+    );
+}
+
 /// The lab's frame document: where the image is and how it was made.
 /// `--play`: one clock. The game's GameHour starts at the sky's hour (`--hour`); from
 /// then on the sky shows the game's time of day, which the simulation advances at the
@@ -4343,11 +4381,28 @@ fn report_script_weather(g: &mut fnv_game::Game<'_>, sky: &sky::SkyState) {
     if let Some(prev) = sky.prev.as_ref() {
         g.weather.outgoing = Some(fnv_sim::FormId(prev.form_id));
     }
-    // Progress changes even while the shown form and stable-rain flag do not.
+    // Progress changes even while the shown form and stable-rain flag do not. The game's fade
+    // (`SkyState::prev`, `fade`), never the drawn one, so the scripts see the same with the
+    // graphics rows on or off (#5492).
     g.set_shown_weather_sample(sky.fade, sky.weather.classification, sky.prev.is_none());
 }
 
-pub(crate) fn sky_follows_game(mut sim: ResMut<nvf_play::sim::SimState>, mut sky: ResMut<sky::SkyState>, args: Res<Args>, mut shown: Local<Option<f32>>, hold: Option<ResMut<nvf_play::pipboy::data::travel::WeatherHold>>) {
+pub(crate) fn sky_follows_game(
+    mut sim: ResMut<nvf_play::sim::SimState>,
+    mut sky: ResMut<sky::SkyState>,
+    args: Res<Args>,
+    mut shown: Local<Option<f32>>,
+    mut synced: Local<Option<Option<f32>>>,
+    hold: Option<ResMut<nvf_play::pipboy::data::travel::WeatherHold>>,
+) {
+    // The transition time the clock's steps take this frame: the one synced before this frame's
+    // chain, as main's order (the clock, then `sync_weather_visuals`) gave it, so a script pass
+    // that sets or clears one times the fades from the next frame, as on main; this frame's is kept
+    // for the next (#5492).
+    // On the first frame none was synced before: main's clock took the sky's own then (none, the
+    // sync coming after it), so this frame's is not taken yet either.
+    let now = sky.weather_visual_overrides.transition_seconds;
+    let step_transition = synced.replace(now).flatten();
     // A short fast travel under the player's Improved Weather tweak keeps the weather.
     if let Some(mut h) = hold.filter(|h| h.0) {
         h.0 = false;
@@ -4358,6 +4413,12 @@ pub(crate) fn sky_follows_game(mut sim: ResMut<nvf_play::sim::SimState>, mut sky
         if let Ok(v) = sim.world.global(fnv_sim::FormId(id)) {
             sky.set_live_global(id, v);
         }
+    }
+    // The game's TimeScale, which a stretched fade's 90 real seconds are turned into game hours
+    // by (sky.rs `fade_length_hours`, #5492).
+    let scale = sim.world.time_scale().map(|t| t as f32).filter(|t| t.is_finite());
+    if sky.game_time_scale != scale {
+        sky.game_time_scale = scale;
     }
     if sky.time_scale > 0.0 || args.still_sky || sky.is_previewing_hour() {
         return;
@@ -4379,7 +4440,7 @@ pub(crate) fn sky_follows_game(mut sim: ResMut<nvf_play::sim::SimState>, mut sky
     if let Ok(c) = sim.world.calendar() {
         sky.note_calendar(&c, sim.world.instance_id());
         if !set_by_hand {
-            sky.follow_game_clock(c.hour, c.days_passed);
+            sky.follow_game_clock_with(c.hour, c.days_passed, step_transition);
         }
     }
     *shown = Some(sky.hour);

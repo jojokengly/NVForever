@@ -1661,7 +1661,15 @@ byte, not needed yet) and 8 WATR records whose DATA holds an older 186-byte layo
   measured Trans Delta values, each within 0.0001 game hours; hypothesis: a straight line
   between them, untested at 87, 122, 176 and 178]. `transition_seconds` is the same at
   timescale 30. SetWeatherTransitionTimeOverride gives real seconds and is turned into game
-  hours at timescale 30, as before.
+  hours at timescale 30, as before. That is the length of the game's fade, the one scripts and
+  Code Mods see, whatever the graphics settings. While NVForever's volumetric clouds are drawn
+  the picture's fade takes 90 real seconds more (the 90 s turned into game hours at the
+  timescale in force; skipped time moves it at the record's rate), a script's override
+  excepted; the drawn rain begins at the precipitation's begin-fade-in share of that longer
+  fade, while IsRaining keeps the game fade's end [design, decided from stills 13 Dec 2026,
+  #5492; a graphics setting does not change what scripts see, the maintainer's decision of
+  15 Dec 2026; docs/design/graphics-enhanced.md §3.23, "The length of a weather fade with the
+  volume drawn"].
 - **Sun Glare** (byte 4): every New Vegas weather 54; others 0, 127, 176, 255
   [observed]. The glare's strength was fitted on New Vegas skies, so it is scaled by
   Sun Glare ÷ 54 [hypothesis], blended across a weather fade.

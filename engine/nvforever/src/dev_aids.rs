@@ -63,6 +63,7 @@ mod tests {
         let read = ["env", "::var"].concat();
         for (name, text) in [
             ("cloud_archetypes.rs", include_str!("cloud_archetypes.rs")),
+            ("cloud_ground_carve.rs", include_str!("cloud_ground_carve.rs")),
             ("cloud_height.rs", include_str!("cloud_height.rs")),
             ("medium.rs", include_str!("medium.rs")),
             ("medium_air.rs", include_str!("medium_air.rs")),

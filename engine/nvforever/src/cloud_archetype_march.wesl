@@ -1106,8 +1106,9 @@ fn arch_deck_gain(w_deck: f32) -> f32 {
 // `w.w / w_deck`) and each map value is in 0..1, so dropping a layer under the gate moves the
 // normalised cover (and its other two channels) by less than the gate: no visible step [hypothesis].
 // Anything the old absolute gate (`w.z > 0.005`) read is still read (`w_deck <= 1`). After a 30 s
-// change from storm to overcast the storm layer's gate closes about 65 s after it began
-// (cloud_archetypes.rs `the_deck_fades_out_at_its_cut`) [design]. The same gate in
+// change from storm to overcast the storm layer's gate closes just after the fade ends, the weights
+// following a fade closely (about 65 s after it began with the 9 s ease alone; cloud_archetypes.rs
+// `the_deck_fades_out_at_its_cut`) [design]. The same gate in
 // cloud_shadow_field.wesl and cloud_ibl.wesl.
 const ARCH_DECK_LAYER_CUT: f32 = 0.005;
 

@@ -1664,6 +1664,10 @@ fn apply(sim: &mut nvf_play::sim::SimState, slow: &mut HashMap<u32, Slow>, c: &C
         Value::Look { base, level, all_levels, rolls, worn } => {
             let s = slow.entry(c.reference).or_default();
             (s.base, s.level, s.all_levels, s.rolls) = (*base, *level, *all_levels, *rolls);
+            // The body's inventory is this player's own loot, not the host's.
+            if s.dead {
+                return false;
+            }
             let items: Vec<FormId> = worn.iter().map(|&i| FormId(i)).collect();
             let dressed = w.wear_as(rf, &items).unwrap_or(false);
             if dressed {
@@ -2719,7 +2723,7 @@ mod tests {
     fn two_worlds() -> (nvf_play::sim::SimState, nvf_play::sim::SimState) {
         use fnv_sim::forms::{BaseData, BaseForm, Item, ItemKind};
         let base = |id: u32, data: BaseData| BaseForm { id: FormId(id), sig: *b"MISC", edid: Some(format!("Edid{id:X}")), name: Some(format!("Name{id:X}")), script: None, prompt: None, voice_filter: false, data };
-        let item = BaseData::Item(Item { kind: ItemKind::Weapon, value: Some(1), money: None, weight: Some(0.5), slots: None, projectile: None, health: None, non_playable: false, cant_drop: false, armor_class: Default::default(), power_armor: false, armor_dr: None, armor_dt: None, weapon_damage: None, weight_mods: [0.0; 3], drawable: false, not_for_npcs: false, thrown: false, quest_item: false, icon: None, placed_count: None, teaches: None, cant_be_taken: false, modulates_voice: false, weapon_traits: None });
+        let item = BaseData::Item(Item { kind: ItemKind::Weapon, value: Some(1), money: None, auto_worth: None, weight: Some(0.5), slots: None, projectile: None, health: None, non_playable: false, cant_drop: false, armor_class: Default::default(), power_armor: false, armor_dr: None, armor_dt: None, weapon_damage: None, weight_mods: [0.0; 3], drawable: false, not_for_npcs: false, thrown: false, quest_item: false, icon: None, placed_count: None, teaches: None, cant_be_taken: false, modulates_voice: false, weapon_traits: None });
         let mut forms = fnv_sim::FormStore::default();
         for b in [base(0x433C, item), base(0x4300, BaseData::Projectile { item: Some(FormId(0x433C)), can_be_disabled: true })] {
             forms.sigs.insert(b.id, b.sig);
@@ -2907,7 +2911,7 @@ mod tests {
     fn gun_world() -> nvf_play::sim::SimState {
         use fnv_sim::forms::{ActorBase, BaseData, BaseForm, Item, ItemKind, WeaponTraits};
         let item = |kind, traits| {
-            BaseData::Item(Item { kind, value: Some(100), money: None, weight: Some(3.0), slots: None, projectile: None, health: None, non_playable: false, cant_drop: false, armor_class: Default::default(), power_armor: false, armor_dr: None, armor_dt: None, weapon_damage: None, weight_mods: [0.0; 3], drawable: false, not_for_npcs: false, thrown: false, quest_item: false, icon: None, placed_count: None, teaches: None, cant_be_taken: false, modulates_voice: false, weapon_traits: traits })
+            BaseData::Item(Item { kind, value: Some(100), money: None, auto_worth: None, weight: Some(3.0), slots: None, projectile: None, health: None, non_playable: false, cant_drop: false, armor_class: Default::default(), power_armor: false, armor_dr: None, armor_dt: None, weapon_damage: None, weight_mods: [0.0; 3], drawable: false, not_for_npcs: false, thrown: false, quest_item: false, icon: None, placed_count: None, teaches: None, cant_be_taken: false, modulates_voice: false, weapon_traits: traits })
         };
         let mut forms = fnv_sim::forms::FormStore::default();
         let traits = WeaponTraits { mods: [Some(FormId(GUN_MOD)), None, None], ..Default::default() };
@@ -3443,7 +3447,7 @@ mod tests {
         let mut forms = fnv_sim::forms::FormStore::default();
         let base = FormId(0x0001_3DEA);
         let item = Item {
-            kind: ItemKind::Weapon, value: None, money: None, weight: None, slots: None, projectile: None, health: None, non_playable: false, cant_drop: false,
+            kind: ItemKind::Weapon, value: None, money: None, auto_worth: None, weight: None, slots: None, projectile: None, health: None, non_playable: false, cant_drop: false,
             armor_class: ArmorClass::Light, power_armor: false, armor_dr: None, armor_dt: None, weapon_damage: None, weight_mods: [0.0; 3], drawable: false,
             not_for_npcs: false, thrown: false, quest_item: false, icon: None, placed_count: None, teaches: None, cant_be_taken: false, modulates_voice: false, weapon_traits: None,
         };
@@ -3514,7 +3518,7 @@ mod tests {
         let mut forms = fnv_sim::forms::FormStore::default();
         let (weapon, proj) = (FormId(0x0000_4001), FormId(0x0000_4002));
         let item = Item {
-            kind: ItemKind::Weapon, value: None, money: None, weight: None, slots: None, projectile: None, health: None, non_playable: false, cant_drop: false,
+            kind: ItemKind::Weapon, value: None, money: None, auto_worth: None, weight: None, slots: None, projectile: None, health: None, non_playable: false, cant_drop: false,
             armor_class: ArmorClass::Light, power_armor: false, armor_dr: None, armor_dt: None, weapon_damage: None, weight_mods: [0.0; 3], drawable: false,
             not_for_npcs: false, thrown: true, quest_item: false, icon: None, placed_count: None, teaches: None, cant_be_taken: false, modulates_voice: false, weapon_traits: None,
         };
@@ -3577,7 +3581,7 @@ mod tests {
         let mut forms = fnv_sim::forms::FormStore::default();
         let base = FormId(0x0001_3DEA);
         let item = Item {
-            kind: ItemKind::Weapon, value: None, money: None, weight: None, slots: None, projectile: None, health: None, non_playable: false, cant_drop: false,
+            kind: ItemKind::Weapon, value: None, money: None, auto_worth: None, weight: None, slots: None, projectile: None, health: None, non_playable: false, cant_drop: false,
             armor_class: ArmorClass::Light, power_armor: false, armor_dr: None, armor_dt: None, weapon_damage: None, weight_mods: [0.0; 3], drawable: false,
             not_for_npcs: false, thrown: false, quest_item: false, icon: None, placed_count: None, teaches: None, cant_be_taken: false, modulates_voice: false, weapon_traits: None,
         };
@@ -3958,5 +3962,60 @@ mod tests {
         // The stream started again: nothing sent yet.
         sent = None;
         assert!(perks_due(&mut sent, std::iter::empty(), 18.0).is_some(), "a character with none says so");
+    }
+
+    /// A dead actor's inventory is this player's own loot: a `Value::Look` from the host
+    /// keeps its base/level/rolls in `slow` but must not re-add or equip looted gear. A
+    /// living actor's `Value::Look` still dresses it as the host's copy.
+    #[test]
+    fn a_hosts_look_does_not_redress_a_dead_actor() {
+        use fnv_sim::forms::{ActorBase, ArmorClass, BaseData, BaseForm, Entry, Item, ItemKind};
+        let (armor, npc_base, bare_base) = (FormId(0x0001_5001), FormId(0x0001_5002), FormId(0x0001_5003));
+        let mut forms = fnv_sim::forms::FormStore::default();
+        let armor_item = Item {
+            kind: ItemKind::Armor, value: Some(50), money: None, auto_worth: None, weight: Some(5.0), slots: Some(1 << 2), projectile: None, health: Some(100), non_playable: false, cant_drop: false,
+            armor_class: ArmorClass::Light, power_armor: false, armor_dr: None, armor_dt: Some(6.0), weapon_damage: None, weight_mods: [0.0; 3], drawable: false,
+            not_for_npcs: false, thrown: false, quest_item: false, icon: None, placed_count: None, teaches: None, cant_be_taken: false, modulates_voice: false, weapon_traits: None,
+        };
+        for (id, sig, data) in [
+            (armor, *b"ARMO", BaseData::Item(armor_item)),
+            (npc_base, *b"NPC_", BaseData::Actor(ActorBase { entries: vec![Entry::new(armor, 1)], attributes: None })),
+            (bare_base, *b"NPC_", BaseData::Actor(ActorBase { entries: Vec::new(), attributes: None })),
+        ] {
+            forms.bases.insert(id, BaseForm { id, sig, edid: None, name: None, script: None, prompt: None, voice_filter: false, data });
+            forms.sigs.insert(id, sig);
+        }
+        let forms = Box::leak(Box::new(forms));
+        let refs = Box::leak(Box::new(fnv_sim::RefTable::default()));
+        let mut guest = nvf_play::sim::SimState { forms, refs, world: fnv_sim::World::new(forms, refs, fnv_sim::SimConfig::default()) };
+        let (corpse, alive) = (FormId(0xFF00_0001), FormId(0xFF00_0002));
+        guest.world.place_as(corpse, npc_base, None, [0.0; 3], [0.0; 3]).unwrap();
+        guest.world.place_as(alive, bare_base, None, [10.0, 0.0, 0.0], [0.0; 3]).unwrap();
+        assert_eq!(guest.world.equipment(corpse), Some(vec![armor]), "starts wearing the armor");
+        assert_eq!(guest.world.item_count(corpse, armor).unwrap(), 1);
+
+        let (mut queue, bevy_world) = (bevy::ecs::world::CommandQueue::default(), bevy::ecs::world::World::default());
+        let mut commands = Commands::new(&mut queue, &bevy_world);
+        let mut slow = HashMap::new();
+
+        // The actor is dead; this guest loots its armor.
+        assert!(super::apply(&mut guest, &mut slow, &Change { reference: corpse.0, value: Value::Life { dead: true } }, None, &mut commands));
+        assert_eq!(guest.world.remove_item(corpse, armor, 1).unwrap(), 1);
+        assert_eq!(guest.world.item_count(corpse, armor).unwrap(), 0);
+
+        // The host's Look still lists the armor (on a rejoin, sweep, or resend): base/level/rolls
+        // are recorded, but the corpse's inventory is untouched.
+        let look = Change { reference: corpse.0, value: Value::Look { base: npc_base.0, level: 7, all_levels: true, rolls: 3, worn: vec![armor.0] } };
+        assert!(!super::apply(&mut guest, &mut slow, &look, None, &mut commands));
+        assert_eq!(guest.world.item_count(corpse, armor).unwrap(), 0, "looted armor must not come back");
+        let s = &slow[&corpse.0];
+        assert_eq!((s.base, s.level, s.all_levels, s.rolls), (npc_base.0, 7, true, 3));
+
+        // A living actor's Look still adds and equips the worn item.
+        assert_eq!(guest.world.item_count(alive, armor).unwrap(), 0);
+        let live_look = Change { reference: alive.0, value: Value::Look { base: bare_base.0, level: 5, all_levels: false, rolls: 1, worn: vec![armor.0] } };
+        assert!(super::apply(&mut guest, &mut slow, &live_look, None, &mut commands));
+        assert_eq!(guest.world.item_count(alive, armor).unwrap(), 1);
+        assert_eq!(guest.world.equipment(alive), Some(vec![armor]));
     }
 }

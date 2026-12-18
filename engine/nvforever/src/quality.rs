@@ -410,7 +410,7 @@ pub const LEFT_OUT: [(&str, &str); 8] = [
     ("head-tracking", "how actors move, not a cost of the picture"),
     ("foot-ik", "how actors move, not a cost of the picture"),
     ("sky-clock", "whether the sky follows the clock, not a cost"),
-    ("texture-streaming", "opt-in, read once at the start: it moves video memory to what is on screen, not a cost"),
+    ("texture-streaming", "read once at the start, on by default: it moves video memory to what is on screen, not a cost"),
 ];
 
 /// Row `key`'s place now and the place of choice `name` in the row's order (a list's

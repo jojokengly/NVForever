@@ -20,13 +20,13 @@
 //!   written back to the simulation's reference ([`ref_pose_from_body`]), so a cell
 //!   reload, a snapshot or a resume puts it where it came to rest.
 //!
-//! What the game does (docs/spec-notes/simulation.md §5 "Dropping and taking back"):
+//! What the game does (docs/spec-notes/simulation.md Â§5 "Dropping and taking back"):
 //! a drop makes one reference per group of identical extra data, 50 units ahead of and 30
 //! above the holder [observed]. That the dropped item then falls under its model's Havok
 //! collision is [hypothesis]: after a scripted `player.Drop` the game reported the same
 //! position for 10 s [observed], while clutter moved by `SetPos` fell and rolled
-//! [observed, physics.md §4.2]; a drop from the inventory menu is not captured
-//! (capture for the owner: simulation.md §5). The player's own drop from the inventory
+//! [observed, physics.md Â§4.2]; a drop from the inventory menu is not captured
+//! (capture for the owner: simulation.md Â§5). The player's own drop from the inventory
 //! menu is placed by design instead (`World::player_drop_item_at`): at chest height, each
 //! new reference in the next free place of a ring around the player.
 
@@ -90,7 +90,7 @@ pub fn present(s: &RefState) -> bool {
 /// Whether a created reference of base `edid` is an ash or goo pile (`DefaultAshPile1`,
 /// `DefaultAshPile2`, `fnv_game::ash_piles`; any `DefaultAshPile*` or `DefaultGooPile*`):
 /// static once made, no physics and no collision, whatever its model says (owner
-/// decision 2026-12-04, #5909; ash-piles.md §3). It lies where the body was, is drawn,
+/// decision 2026-12-04, #5909; ash-piles.md Â§3). It lies where the body was, is drawn,
 /// targeted by its bounds and searched.
 pub fn is_static_pile(edid: Option<&str>) -> bool {
     edid.is_some_and(|e| {
@@ -156,10 +156,10 @@ pub fn plan(wanted: &BTreeMap<u32, Placed>, drawn: &BTreeMap<u32, Placed>, loade
     p
 }
 
-/// The reference pose (position, row-major rotation) of a body placed at `ref ∘ local`
+/// The reference pose (position, row-major rotation) of a body placed at `ref âˆ˜ local`
 /// (`local` the collision object's node and body transforms, its translation scaled by
 /// the reference's `scale`), as `fnv_phys::PhysWorld::add_ref` places it: `R = R_body
-/// R_localᵀ`, `t = t_body − R (scale · t_local)`.
+/// R_localáµ€`, `t = t_body âˆ’ R (scale Â· t_local)`.
 pub fn ref_pose_from_body(body: &BodyState, local: &Iso, scale: f32) -> ([f32; 3], [f32; 9]) {
     let r = mul(&body.rotation, &transpose(&local.rotation));
     let t = local.translation.map(|v| v * scale);
@@ -170,7 +170,7 @@ pub fn ref_pose_from_body(body: &BodyState, local: &Iso, scale: f32) -> ([f32; 3
 
 /// The body pose (translation, row-major rotation) of a reference placed at `pos`,
 /// `rot`: [`ref_pose_from_body`] the other way, `R_body = R R_local`, `t_body = t + R
-/// (scale · t_local)`.
+/// (scale Â· t_local)`.
 pub fn body_pose_from_ref(pos: [f32; 3], rot: &[f32; 9], local: &Iso, scale: f32) -> ([f32; 3], [f32; 9]) {
     let r = mul(rot, &local.rotation);
     let t = local.translation.map(|v| v * scale);
@@ -182,7 +182,7 @@ pub fn body_pose_from_ref(pos: [f32; 3], rot: &[f32; 9], local: &Iso, scale: f32
 /// (armour's MOD2 ground object, a weapon's MOD4, else MODL:
 /// `BaseObject::world_model_path`), except SpeedTree models, which items never use. A
 /// weapon with mods on (`mods`, the reference's `Extra::mods`) draws the third-person
-/// model of its mods instead ([`modded_model`]; weapon-mods.md §3 "In the world").
+/// model of its mods instead ([`modded_model`]; weapon-mods.md Â§3 "In the world").
 pub fn model_path(d: &crate::PlayData, base: FormId, mods: u8) -> Option<String> {
     if mods != 0 {
         let w = fnv_actor::records::ActorForms::weapon_record(d.lo, d.schema, base);
@@ -245,7 +245,7 @@ pub fn drawn_mods(d: &crate::PlayData, base: FormId, mods: u8, exists: impl Fn(&
 
 /// The alternate textures of the model [`model_path`] gives: the base's world-model
 /// list (`BaseObject::world_alt_textures`), none for a modded weapon's own model
-/// (docs/spec-notes/texture-swaps.md §4).
+/// (docs/spec-notes/texture-swaps.md Â§4).
 pub fn model_swaps(d: &crate::PlayData, base: FormId, mods: u8) -> Vec<fnv_world::alt_textures::AltTexture> {
     if mods != 0 && modded_model(fnv_actor::records::ActorForms::weapon_record(d.lo, d.schema, base).as_ref(), mods).is_some() {
         return Vec::new();

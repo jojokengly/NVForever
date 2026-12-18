@@ -11,6 +11,16 @@
 //! [`dialogue`] is the screen for its conversations (docs/design/dialogue-play.md);
 //! [`dialogue_look`] turns the player's view to the actor they talk to.
 
+/// A line to stderr that never panics. `std::eprintln!` panics when the write fails, and a
+/// game's stderr can be a pipe whose reader has gone (the launcher's after a load handoff,
+/// #8657); the line is then lost, not the game. Shadows `std::eprintln!` in this crate.
+macro_rules! eprintln {
+    ($($t:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($t)*);
+    }};
+}
+
 pub mod after_combat;
 pub mod armwrestle;
 pub mod armwrestle_coop;
@@ -118,6 +128,7 @@ pub mod drowning;
 pub mod falls;
 pub mod file_bytes;
 pub mod key_repeat;
+pub mod observe_job;
 pub mod query_job;
 pub mod swing_traps;
 pub mod flashlight;

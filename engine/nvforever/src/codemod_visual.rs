@@ -621,7 +621,8 @@ impl WorldQueryHost for Adapter {
         wit_vec(
             self.with_world(|world| {
                 let sky = world.get_resource::<SkyState>()?;
-                let wind = crate::wind_dust::wind_velocity(sky)?;
+                // The game's weather fade, as the weather snapshot (#5492).
+                let wind = crate::wind_dust::game_wind_velocity(sky)?;
                 Some(Vec3::new(wind.x, -wind.y, 0.0))
             })
             .unwrap_or_default(),

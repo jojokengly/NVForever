@@ -100,7 +100,8 @@ pub fn in_game_folder(program: &Path, game: Option<&fnv_install::GameInstall>) -
 /// read `mod-order.txt`; these arguments are that list. Its stderr is piped for the
 /// launcher's watch ([`crate::watch`], #6520: read to its end off the window's thread, for a
 /// lost graphics device); its stdin and stdout are not used. The game's console lines are
-/// all in its run log too.
+/// all in its run log too. [`fnv_install::LAUNCHER_STDERR_ENV`] tells the game its stderr is
+/// this pipe, so a load handoff does not pass it on to the new run (#8657).
 /// `extra` follows the start's own arguments (code-mod developer mode's flag).
 pub fn spawn(exe: &Path, start: &Start, extra: &[String], mod_layers: &[PathBuf]) -> std::io::Result<Child> {
     let args = [start.args(), extra.to_vec()].concat();
@@ -119,6 +120,9 @@ pub fn spawn(exe: &Path, start: &Start, extra: &[String], mod_layers: &[PathBuf]
         c.current_dir(dir);
     }
     c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+    // The pipe is read only until this process ends: a load handoff's new run must not
+    // inherit it (#8657, engine/nvforever/src/handoff.rs).
+    c.env(fnv_install::LAUNCHER_STDERR_ENV, "1");
     c.spawn()
 }
 
