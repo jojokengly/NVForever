@@ -344,6 +344,14 @@ pub fn validate_vehicle_spec(spec: &VehicleSpec) -> Result<(), String> {
     if spec.name.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return Err("vehicle name contains control characters".into());
     }
+    if crate::phase2a::is_game_asset_path(&spec.asset)
+        && spec.asset.to_ascii_lowercase().ends_with(".nif")
+    {
+        return Err(format!(
+            "game:/ .nif models are not loaded yet for vehicles (use a glTF asset; see #8779): `{}`",
+            spec.asset
+        ));
+    }
     validate_asset_path(&spec.asset, &[".glb", ".gltf", ".nif"], true, "asset")?;
     validate_finite(spec.mass, "mass")?;
     if !(10.0..=100_000.0).contains(&spec.mass) {
@@ -559,6 +567,33 @@ pub fn validate_winch_length(rest_length: f32) -> Result<f32, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn vehicle_with_asset(asset: &str) -> VehicleSpec {
+        VehicleSpec {
+            vehicle_key: "car".into(),
+            name: "Car".into(),
+            asset: asset.into(),
+            drive_kind: DriveKind::Wheeled,
+            mass: 1000.0,
+            half_extents: [1.0, 2.0, 0.5],
+            com_offset: [0.0; 3],
+            wheels: vec![],
+            seats: vec![],
+            trunk_capacity: None,
+            tuning: None,
+        }
+    }
+
+    #[test]
+    fn game_nif_vehicle_assets_are_refused_but_other_paths_still_pass_the_asset_check() {
+        // #8192 / #8779: a `game:/` .nif would silently become a placeholder box.
+        let e = validate_vehicle_spec(&vehicle_with_asset("game:/meshes/v/car.nif")).unwrap_err();
+        assert!(e.contains("8779"), "{e}");
+        for ok in ["assets/m/car.nif", "assets/m/car.glb", "game:/meshes/v/car.glb", "procedural:box"] {
+            let r = validate_vehicle_spec(&vehicle_with_asset(ok));
+            assert!(r.as_ref().err().is_none_or(|e| !e.contains("asset")), "{ok}: {r:?}");
+        }
+    }
 
     #[test]
     fn huge_finite_quat_force_and_torque_normalize_without_overflow() {

@@ -19,9 +19,9 @@ pub use fnv_codemod;
 use fnv_codemod::modifiers::{LayerName, OwnerScope};
 use fnv_codemod::owned_handles::{HandleKind, HandleToken};
 use fnv_codemod::phase2a::{
-    validate_asset_path, validate_vfs_sound_path, InitialAudioDecision, MusicLayerSpec,
-    Phase2aAction, Phase2aCommand, Phase2aHost, SoundSource, WeatherStateSnapshot,
-    MAX_STOP_FADE_MS,
+    game_asset_path, validate_asset_path, validate_package_asset_path, validate_vfs_sound_path,
+    InitialAudioDecision, MusicLayerSpec, Phase2aAction, Phase2aCommand, Phase2aHost, SoundSource,
+    WeatherStateSnapshot, MAX_STOP_FADE_MS,
 };
 use fnv_codemod::{read_bounded_handle, ScopeEvent};
 use fnv_sim::FormId;
@@ -52,6 +52,11 @@ pub struct Phase2aBridge {
     queues: Arc<Mutex<BridgeQueues>>,
     weather: Arc<RwLock<WeatherStateSnapshot>>,
     package_roots: Arc<RwLock<BTreeMap<String, PathBuf>>>,
+    /// The mounted game VFS for `game:/...` reads (#8192), set when the play
+    /// session starts; `None` until then (a `game:/` read fails cleanly).
+    game_vfs: Arc<RwLock<Option<Arc<fnv_vfs::Vfs>>>>,
+    /// Mods whose manifest api is 0.4.1+, the only ones `game:/` reads serve.
+    game_capable: Arc<RwLock<BTreeSet<String>>>,
 }
 
 impl Phase2aBridge {
@@ -63,7 +68,56 @@ impl Phase2aBridge {
             .insert(mod_id.into(), root);
     }
 
-    /// Read a confined asset (`assets/...`) from `mod_id`'s registered package root.
+    /// Mount the game VFS `game:/...` reads come from (#8192).
+    pub fn set_game_vfs(&self, vfs: Arc<fnv_vfs::Vfs>) {
+        *self.game_vfs.write().unwrap_or_else(PoisonError::into_inner) = Some(vfs);
+    }
+
+    /// Forget every `game:/` capability, before a (re-)registration (#8192).
+    pub fn clear_game_capable(&self) {
+        self.game_capable
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+
+    /// Mark `mod_id` (api 0.4.1+) as allowed to read `game:/...` files (#8192).
+    pub fn register_game_capable(&self, mod_id: impl Into<String>) {
+        self.game_capable
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(mod_id.into());
+    }
+
+    /// Whether `mod_id` may read `game:/...` files on this bridge.
+    pub fn is_game_capable(&self, mod_id: &str) -> bool {
+        self.game_capable
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(mod_id)
+    }
+
+    /// Read a `game:/...` file from the mounted game VFS, bounded to
+    /// `max_bytes`. A file the player's data lacks (no DLC) is a clean error.
+    fn read_game_asset(&self, rest: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+        let vfs = self
+            .game_vfs
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .ok_or_else(|| "no game data mounted for a game:/ path".to_string())?;
+        let bytes = vfs
+            .read_at_most(rest, max_bytes, max_bytes)
+            .ok_or_else(|| format!("game file {rest:?} not found (missing game data or DLC?)"))?
+            .map_err(|e| format!("could not read game file {rest:?}: {e}"))?;
+        if bytes.len() > max_bytes {
+            return Err(format!("game file {rest:?} exceeds {max_bytes} bytes"));
+        }
+        Ok(bytes)
+    }
+
+    /// Read an asset: `assets/...` confined to `mod_id`'s package, or
+    /// `game:/...` from the player's game data for an api 0.4.1+ mod (#8192).
     pub fn read_mod_asset(
         &self,
         mod_id: &str,
@@ -72,6 +126,27 @@ impl Phase2aBridge {
         max_bytes: usize,
     ) -> Result<Vec<u8>, String> {
         validate_asset_path(relative_path, allowed_extensions, false, "asset")?;
+        if let Some(rest) = game_asset_path(relative_path) {
+            if !self.is_game_capable(mod_id) {
+                return Err(format!(
+                    "code mod {mod_id:?} uses game:/ paths, which need api = \"0.4.1\""
+                ));
+            }
+            return self.read_game_asset(rest, max_bytes);
+        }
+        self.read_package_asset(mod_id, relative_path, allowed_extensions, max_bytes)
+    }
+
+    /// Read a package-confined asset (`assets/...` only) from `mod_id`'s
+    /// registered package root. Bone-prop meshes use this (#7980, #8192).
+    pub fn read_package_asset(
+        &self,
+        mod_id: &str,
+        relative_path: &str,
+        allowed_extensions: &[&str],
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, String> {
+        validate_package_asset_path(relative_path, allowed_extensions, false, "asset")?;
         let root = self
             .package_roots
             .read()
@@ -1411,6 +1486,63 @@ mod tests {
         assert_eq!(spatial_gain(500.0, 50.0, 500.0), 0.0);
         assert_eq!(spatial_gain(900.0, 50.0, 500.0), 0.0);
         assert_eq!(spatial_gain(f32::NAN, 50.0, 500.0), 0.0);
+    }
+
+    #[test]
+    fn bridge_reads_game_assets_for_capable_mods_only() {
+        // #8192: game:/ reads come from the mounted game VFS (loose Data here),
+        // never the mod package; a missing file (no DLC) errors cleanly.
+        let game = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(game.path().join("sound/fx")).unwrap();
+        std::fs::write(game.path().join("sound/fx/ping.wav"), b"RIFFgame").unwrap();
+        let pkg = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(pkg.path().join("assets/audio")).unwrap();
+        std::fs::write(pkg.path().join("assets/audio/ping.wav"), b"RIFFpkg").unwrap();
+
+        let bridge = Phase2aBridge::default();
+        bridge.register_package_root("demo", pkg.path().to_path_buf());
+        bridge.set_game_vfs(Arc::new(fnv_vfs::Vfs::open(game.path(), &[]).unwrap()));
+
+        // Not capable yet: refused even though the game file exists.
+        assert!(bridge
+            .read_mod_asset("demo", "game:/sound/fx/ping.wav", &[".wav"], 1024)
+            .is_err());
+        bridge.register_game_capable("demo");
+        assert!(bridge.is_game_capable("demo"));
+        let bytes = bridge
+            .read_mod_asset("demo", "game:/sound/fx/ping.wav", &[".wav"], 1024)
+            .unwrap();
+        assert_eq!(bytes, b"RIFFgame");
+        // Missing game file and wrong extension: clean errors, no panic.
+        assert!(bridge
+            .read_mod_asset("demo", "game:/sound/fx/absent.wav", &[".wav"], 1024)
+            .is_err());
+        assert!(bridge
+            .read_mod_asset("demo", "game:/sound/fx/ping.wav", &[".ogg"], 1024)
+            .is_err());
+        assert!(bridge
+            .read_mod_asset("demo", "game:/../secret.wav", &[".wav"], 1024)
+            .is_err());
+        assert!(bridge
+            .read_mod_asset("demo", "game:/above/../../secret.wav", &[".wav"], 1024)
+            .is_err());
+        // The package reader stays package-only (bone props, #7980).
+        assert!(bridge
+            .read_package_asset("demo", "game:/sound/fx/ping.wav", &[".wav"], 1024)
+            .is_err());
+        assert_eq!(
+            bridge
+                .read_package_asset("demo", "assets/audio/ping.wav", &[".wav"], 1024)
+                .unwrap(),
+            b"RIFFpkg"
+        );
+        // Package reads still work through the unified reader.
+        assert_eq!(
+            bridge
+                .read_mod_asset("demo", "assets/audio/ping.wav", &[".wav"], 1024)
+                .unwrap(),
+            b"RIFFpkg"
+        );
     }
 
     #[test]

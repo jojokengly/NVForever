@@ -547,6 +547,11 @@ pub fn validate_optional_model_path(model: Option<&str>) -> Result<(), String> {
             }
             return Ok(());
         }
+        if crate::phase2a::is_game_asset_path(path) && lower.ends_with(".nif") {
+            return Err(format!(
+                "game:/ .nif models are not loaded yet for content forms (use a glTF asset; see #8779): `{path}`"
+            ));
+        }
         validate_asset_path(path, MODEL_ASSET_EXTS, true, "model")?;
     }
     Ok(())

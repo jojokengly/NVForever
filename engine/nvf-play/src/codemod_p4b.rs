@@ -17,10 +17,10 @@ use fnv_codemod::phase4b::{
     MAX_ACTIVE_DEBRIS_GLOBAL,
 };
 use fnv_vfs::anchored::AnchoredDir;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::Read;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 pub const MAX_DJ_QUEUE_PER_STATION: usize = 32;
 pub const MAX_PHASE4B_ASSET_BYTES: usize = 16 * 1024 * 1024;
@@ -187,6 +187,10 @@ pub struct ActiveStemDescriptor {
 pub struct Phase4bBridge {
     state: Arc<Mutex<Phase4bState>>,
     package_roots: Arc<RwLock<BTreeMap<String, PathBuf>>>,
+    /// The mounted game VFS for `game:/...` reads (#8192).
+    game_vfs: Arc<RwLock<Option<Arc<fnv_vfs::Vfs>>>>,
+    /// Mods whose manifest api is 0.4.1+, the only ones `game:/` reads serve.
+    game_capable: Arc<RwLock<BTreeSet<String>>>,
 }
 
 impl Phase4bBridge {
@@ -198,17 +202,67 @@ impl Phase4bBridge {
     pub fn register_package_root(&self, mod_id: impl Into<String>, root: PathBuf) {
         self.package_roots
             .write()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .insert(mod_id.into(), root);
     }
 
-    /// Read a package-confined relative asset via `AnchoredDir` with a strict byte cap.
-    pub fn read_package_asset(&self, mod_id: &str, rel_path: &str) -> Result<Vec<u8>, String> {
+    /// Mount the game VFS `game:/...` reads come from (#8192).
+    pub fn set_game_vfs(&self, vfs: Arc<fnv_vfs::Vfs>) {
+        *self.game_vfs.write().unwrap_or_else(PoisonError::into_inner) = Some(vfs);
+    }
+
+    /// Forget every `game:/` capability, before a (re-)registration (#8192).
+    pub fn clear_game_capable(&self) {
+        self.game_capable
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+
+    /// Mark `mod_id` (api 0.4.1+) as allowed to read `game:/...` files (#8192).
+    pub fn register_game_capable(&self, mod_id: impl Into<String>) {
+        self.game_capable.write().unwrap_or_else(PoisonError::into_inner).insert(mod_id.into());
+    }
+
+    /// Whether `mod_id` may read `game:/...` files on this bridge.
+    pub fn is_game_capable(&self, mod_id: &str) -> bool {
+        self.game_capable.read().unwrap_or_else(PoisonError::into_inner).contains(mod_id)
+    }
+
+    /// Read an asset: a package-relative path confined to `mod_id`'s package
+    /// via `AnchoredDir`, or a `game:/...` path from the player's game data
+    /// for an api 0.4.1+ mod (#8192). Strict byte cap either way.
+    pub fn read_mod_asset(&self, mod_id: &str, rel_path: &str) -> Result<Vec<u8>, String> {
         fnv_codemod::phase4b::validate_asset_path(rel_path, "asset")?;
+        if let Some(rest) = fnv_codemod::phase2a::game_asset_path(rel_path) {
+            if !self.is_game_capable(mod_id) {
+                return Err(format!(
+                    "code mod {mod_id:?} uses game:/ paths, which need api = \"0.4.1\""
+                ));
+            }
+            let vfs = self
+                .game_vfs
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+                .ok_or_else(|| "no game data mounted for a game:/ path".to_string())?;
+            let bytes = vfs
+                .read_at_most(rest, MAX_PHASE4B_ASSET_BYTES, MAX_PHASE4B_ASSET_BYTES)
+                .ok_or_else(|| {
+                    format!("game file {rest:?} not found (missing game data or DLC?)")
+                })?
+                .map_err(|e| format!("could not read game file {rest:?}: {e}"))?;
+            if bytes.len() > MAX_PHASE4B_ASSET_BYTES {
+                return Err(format!(
+                    "game file {rest:?} exceeds {MAX_PHASE4B_ASSET_BYTES} bytes"
+                ));
+            }
+            return Ok(bytes);
+        }
         let root = self
             .package_roots
             .read()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .get(mod_id)
             .cloned()
             .ok_or_else(|| format!("no package root registered for mod {mod_id:?}"))?;
@@ -1825,9 +1879,23 @@ mod tests {
         std::fs::create_dir_all(tmp.path().join("audio")).unwrap();
         std::fs::write(tmp.path().join("audio/ok.wav"), b"RIFF").unwrap();
         bridge.register_package_root("mod.dj", tmp.path().to_path_buf());
-        assert_eq!(bridge.read_package_asset("mod.dj", "audio/ok.wav").unwrap(), b"RIFF");
-        assert!(bridge.read_package_asset("mod.dj", "../escape.wav").is_err());
-        assert!(bridge.read_package_asset("unknown.mod", "audio/ok.wav").is_err());
+        assert_eq!(bridge.read_mod_asset("mod.dj", "audio/ok.wav").unwrap(), b"RIFF");
+        assert!(bridge.read_mod_asset("mod.dj", "../escape.wav").is_err());
+        assert!(bridge.read_mod_asset("unknown.mod", "audio/ok.wav").is_err());
+
+        // #8192: game:/ reads serve api 0.4.1+ mods from the game VFS only.
+        let game = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(game.path().join("sound")).unwrap();
+        std::fs::write(game.path().join("sound/theme.wav"), b"RIFFgame").unwrap();
+        bridge.set_game_vfs(Arc::new(fnv_vfs::Vfs::open(game.path(), &[]).unwrap()));
+        assert!(bridge.read_mod_asset("mod.dj", "game:/sound/theme.wav").is_err());
+        bridge.register_game_capable("mod.dj");
+        assert_eq!(
+            bridge.read_mod_asset("mod.dj", "game:/sound/theme.wav").unwrap(),
+            b"RIFFgame"
+        );
+        assert!(bridge.read_mod_asset("mod.dj", "game:/sound/absent.wav").is_err());
+        assert!(bridge.read_mod_asset("mod.dj", "game:/../escape.wav").is_err());
     }
 
     #[test]

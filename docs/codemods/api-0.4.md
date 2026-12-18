@@ -7,7 +7,34 @@ Code Mods `0.4` (`api = "0.4"`) is a superset of API `0.3.1` (including `0.1`,
 gameplay/world extensions usable from both Rust/WebAssembly and Luau mods
 ([code-mods-0.4.md](../design/code-mods-0.4.md)) [design].
 
-API `0.1` is frozen; APIs `0.2`, `0.3`, `0.3.1`, and `0.4` are unstable until a
+`api = "0.4.1"` is the `0.4` contract plus one path form (#8192) [design]: at
+any asset path that takes `assets/...` (textures, icons, `.kf` clips, audio,
+glTF models), a `game:/...` path instead names a file in the player's own game
+data, read from the game archives and loose `Data` files and never copied into
+the mod. The same segment and extension rules validate both prefixes, there is
+no new permission, and bone-prop meshes (`anim.attach_prop_to_bone`) stay
+package-only (`assets/...`) as in #7980. An older build refuses a `0.4.1`
+manifest outright, so a mod using `game:/` fails at load there rather than
+mid-play; a `0.4` or older manifest that passes a `game:/` path is refused at
+the call.
+
+- **Full `Data/`-relative paths.** A `game:/` path is the whole path under
+  `Data/`: `game:/meshes/...`, `game:/textures/...`, `game:/sound/...`. The host
+  does not prepend `meshes\` (or any folder) to it.
+- **`.nif` scope.** `game:/...nif` loads only in `combat.spawn_projectile`
+  today. Content forms (`content`), `vehicles`, `world.destruct`, `vfx`,
+  `world-builder`, `ui-menus` and `assets.preload` refuse it with an error that
+  points to a glTF asset; runtime `.nif` loading for them is tracked in #8779.
+  `world.destruct` meshes are `.glb`/`.gltf` (`assets/...` or `game:/...`).
+  Existing `assets/...nif` and `meshes\...nif` paths are unchanged.
+- **A missing game file.** `assets.preload` reports `AssetState::Failed` for it.
+  Commands that are queued and drained later (audio, vfx, hud, content,
+  dialogue, vehicles, `anim.play`, projectiles, radio, cutscenes, destructibles)
+  return a handle at the call and log an engine warning when the file turns out
+  to be absent (for example DLC the player does not own); surfacing that to the
+  mod is tracked in #8780.
+
+API `0.1` is frozen; APIs `0.2`, `0.3`, `0.3.1`, `0.4`, and `0.4.1` are unstable until a
 named release freezes them and may still change between releases. The canonical
 WIT contract lives in
 [`schemas/codemod/wit-v04/world.wit`](../../schemas/codemod/wit-v04/world.wit)
@@ -16,7 +43,8 @@ WIT contract lives in
 
 ## Manifest (`codemod.toml`) & capabilities
 
-Set `api = "0.4"` in `codemod.toml` and request only the permissions your mod
+Set `api = "0.4"` in `codemod.toml` (or `api = "0.4.1"` to also use `game:/`
+asset paths, see above) and request only the permissions your mod
 uses. Requesting any `0.4` token in an older manifest (`0.1`–`0.3.1`) fails
 load validation; missing a required token fails component preflight and runtime
 checks.

@@ -1605,7 +1605,7 @@ pub fn sync_codemod_radio_stations(
         radio.codemod_playing = None;
     }
 
-    match bridge.read_package_asset(&owner_mod_id, &asset) {
+    match bridge.read_mod_asset(&owner_mod_id, &asset) {
         Ok(bytes) => {
             let arc: Arc<[u8]> = Arc::from(bytes);
             if let Some((source, levels)) = crate::music::LayeredMusic::single(arc, false) {

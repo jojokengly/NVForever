@@ -1559,7 +1559,7 @@ pub fn sync_codemod_music_stems(
         }
         let mut buffers = Vec::with_capacity(stems.len());
         for (_, asset, _) in &stems {
-            match bridge.read_package_asset(&owner_mod_id, asset) {
+            match bridge.read_mod_asset(&owner_mod_id, asset) {
                 Ok(bytes) => buffers.push(Arc::<[u8]>::from(bytes)),
                 Err(err) => {
                     warn!("codemod_p4b[music]: failed to load stem {asset:?} for {owner_mod_id}: {err}");

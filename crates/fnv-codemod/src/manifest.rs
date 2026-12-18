@@ -56,7 +56,7 @@ fn safe_relative_script_path(name: &str) -> bool {
 }
 
 /// The code-mod API a manifest selects with `api = "0.1"`, `"0.2"`, `"0.3"`, `"0.3.1"`,
-/// `"0.4"`, `"0.5"`, or `"0.6"`. The playground also accepts `"0.4.1"` as an alias for `"0.4"`.
+/// `"0.4"`, `"0.5"`, or `"0.6"`. API `"0.4.1"` adds game asset paths.
 /// Package `version` is independent of this contract version.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ApiVersion {
@@ -66,6 +66,9 @@ pub enum ApiVersion {
     V031,
     /// Proposal: the character motion tier (docs/design/code-mods-0.4-animation.md).
     V04,
+    /// The 0.4 tier plus `game:/` game-data asset paths (#8192); no new
+    /// permission or interface version rides on it.
+    V041,
     /// Model-aware presentation and cooperative jobs.
     V05,
     /// Per-instance equipment and weapon effects.
@@ -80,7 +83,8 @@ impl ApiVersion {
             "0.2" => Ok(Self::V02),
             "0.3" => Ok(Self::V03),
             "0.3.1" => Ok(Self::V031),
-            "0.4" | "0.4.1" => Ok(Self::V04),
+            "0.4" => Ok(Self::V04),
+            "0.4.1" => Ok(Self::V041),
             "0.5" => Ok(Self::V05),
             "0.6" => Ok(Self::V06),
             _ => bail!("unsupported code-mod API {api}"),
@@ -95,6 +99,7 @@ impl ApiVersion {
             Self::V03 => "0.3",
             Self::V031 => "0.3.1",
             Self::V04 => "0.4",
+            Self::V041 => "0.4.1",
             Self::V05 => "0.5",
             Self::V06 => "0.6",
         }
@@ -274,7 +279,7 @@ pub struct Requirement {
 pub struct Limits {
     memory_mb: u32,
     /// Motion instances the mod may run at once (its instances keep no
-    /// per-actor state); 1 by default (code-mods-0.4-animation.md §19).
+    /// per-actor state); 1 by default (code-mods-0.4-animation.md Â§19).
     motion_workers: u8,
 }
 
@@ -425,7 +430,7 @@ impl Manifest {
             }
             Runtime::ScriptHost | Runtime::Luau => {
                 // The 0.4 motion tier requires a compiled Wasm component
-                // (code-mods-0.4-animation.md §5); all non-motion 0.4 pillars
+                // (code-mods-0.4-animation.md Â§5); all non-motion 0.4 pillars
                 // (radio, VATS/cinematics, destructibles, procedural, world)
                 // are available to Luau script mods.
                 for permission in manifest

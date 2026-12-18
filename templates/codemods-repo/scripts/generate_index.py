@@ -135,7 +135,7 @@ def safe_leaf(value):
         and not value.endswith((".", " "))
         and not any(c in '/\\:<>"|?*' or ord(c) < 32 or 127 <= ord(c) <= 159 for c in value)
         and device not in {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}
-        and not re.fullmatch(r"(?:LPT|COM)[0-9¹²³]", device)
+        and not re.fullmatch(r"(?:LPT|COM)[0-9Â¹Â²Â³]", device)
     )
 
 

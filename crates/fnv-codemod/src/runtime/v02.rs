@@ -407,6 +407,13 @@ fn invalid_arg(message: String) -> types::Error {
 impl modifier_types::Host for Data {}
 
 impl Data {
+    /// Runs an asset-path validation with this mod's manifest API, so a
+    /// `game:/` path in any spec is refused below `api = "0.4.1"` (#8192).
+    /// Every host boundary that validates a path goes through this.
+    pub(super) fn gate_assets<R>(&self, validate: impl FnOnce() -> R) -> R {
+        phase2a::with_asset_api(self.api, validate)
+    }
+
     fn scope_stage(&self) -> Result<(), types::Error> {
         if self.api < crate::ApiVersion::V02 {
             return Err(gameplay::error(
@@ -778,7 +785,7 @@ impl vfx_render::Host for Data {
     ) -> Result<modifier_types::OwnedHandle, types::Error> {
         self.v02_stage("vfx-render", "vfx.draw", true)?;
         let spec = from_wit_particle_spec(spec);
-        phase2a::validate_particle_spec(&spec, false).map_err(invalid_arg)?;
+        self.gate_assets(|| phase2a::validate_particle_spec(&spec, false)).map_err(invalid_arg)?;
         let (token, out_handle) = self.mint_handle(owned_handles::HandleKind::ParticleEmitter)?;
         let owner = self.scope.owner.clone();
         self.scope.state().record_command(
@@ -799,7 +806,7 @@ impl vfx_render::Host for Data {
     ) -> Result<(), types::Error> {
         self.v02_stage("vfx-render", "vfx.draw", true)?;
         let spec = from_wit_particle_spec(spec);
-        phase2a::validate_particle_spec(&spec, false).map_err(invalid_arg)?;
+        self.gate_assets(|| phase2a::validate_particle_spec(&spec, false)).map_err(invalid_arg)?;
         let token = self.check_handle(handle, owned_handles::HandleKind::ParticleEmitter)?;
         let owner = self.scope.owner.clone();
         self.scope.state().record_command(
@@ -819,7 +826,7 @@ impl vfx_render::Host for Data {
     ) -> Result<(), types::Error> {
         self.v02_stage("vfx-render", "vfx.draw", true)?;
         let spec = from_wit_particle_spec(spec);
-        phase2a::validate_particle_spec(&spec, true).map_err(invalid_arg)?;
+        self.gate_assets(|| phase2a::validate_particle_spec(&spec, true)).map_err(invalid_arg)?;
         let owner = self.scope.owner.clone();
         self.scope.state().record_command(
             &owner,
@@ -837,7 +844,7 @@ impl vfx_render::Host for Data {
     ) -> Result<modifier_types::OwnedHandle, types::Error> {
         self.v02_stage("vfx-render", "vfx.draw", true)?;
         let spec = from_wit_decal_spec(spec);
-        phase2a::validate_decal_spec(&spec).map_err(invalid_arg)?;
+        self.gate_assets(|| phase2a::validate_decal_spec(&spec)).map_err(invalid_arg)?;
         let (token, out_handle) = self.mint_handle(owned_handles::HandleKind::Decal)?;
         let owner = self.scope.owner.clone();
         self.scope.state().record_command(
@@ -900,7 +907,7 @@ impl vfx_render::Host for Data {
     ) -> Result<modifier_types::OwnedHandle, types::Error> {
         self.v02_stage("vfx-render", "vfx.draw", true)?;
         let spec = from_wit_mesh_spec(spec);
-        phase2a::validate_mesh_instance_spec(&spec).map_err(invalid_arg)?;
+        self.gate_assets(|| phase2a::validate_mesh_instance_spec(&spec)).map_err(invalid_arg)?;
         let (token, out_handle) = self.mint_handle(owned_handles::HandleKind::MeshInstance)?;
         let owner = self.scope.owner.clone();
         self.scope.state().record_command(
@@ -946,7 +953,7 @@ impl Data {
         pitch: f32,
         opts: phase2a::PlaySoundOptions,
     ) -> Result<modifier_types::OwnedHandle, types::Error> {
-        phase2a::validate_sound_source(&source).map_err(invalid_arg)?;
+        self.gate_assets(|| phase2a::validate_sound_source(&source)).map_err(invalid_arg)?;
         phase2a::validate_volume_pitch(volume, pitch).map_err(invalid_arg)?;
         let opts = phase2a::validate_play_sound_options(&opts).map_err(invalid_arg)?;
         self.scope
@@ -981,7 +988,7 @@ impl Data {
         max_dist: f32,
         opts: phase2a::PlaySoundOptions,
     ) -> Result<modifier_types::OwnedHandle, types::Error> {
-        phase2a::validate_sound_source(&source).map_err(invalid_arg)?;
+        self.gate_assets(|| phase2a::validate_sound_source(&source)).map_err(invalid_arg)?;
         phase2a::validate_vec3(pos, "pos").map_err(invalid_arg)?;
         phase2a::validate_volume_pitch(volume, pitch).map_err(invalid_arg)?;
         phase2a::validate_distances(min_dist, max_dist).map_err(invalid_arg)?;
@@ -1022,7 +1029,7 @@ impl Data {
         loop_audio: bool,
         opts: phase2a::PlaySoundOptions,
     ) -> Result<modifier_types::OwnedHandle, types::Error> {
-        phase2a::validate_sound_source(&source).map_err(invalid_arg)?;
+        self.gate_assets(|| phase2a::validate_sound_source(&source)).map_err(invalid_arg)?;
         if target == 0 {
             return Err(invalid_arg("target ref-id must be non-zero".into()));
         }
@@ -1154,7 +1161,7 @@ impl audio_3d::Host for Data {
             loop_audio: spec.loop_audio,
             volume: spec.volume,
         };
-        phase2a::validate_music_layer_spec(&music_spec).map_err(invalid_arg)?;
+        self.gate_assets(|| phase2a::validate_music_layer_spec(&music_spec)).map_err(invalid_arg)?;
         let meta = phase2a::LayerMeta {
             name,
             priority: music_spec.priority,
@@ -2191,7 +2198,8 @@ impl animations::Host for Data {
         loop_anim: bool,
     ) -> Result<modifier_types::OwnedHandle, types::Error> {
         self.v02_stage("animations", "anim.play", true)?;
-        phase2b::validate_play_anim(r, &asset_or_kf, blend_in, speed).map_err(invalid_arg)?;
+        self.gate_assets(|| phase2b::validate_play_anim(r, &asset_or_kf, blend_in, speed))
+            .map_err(invalid_arg)?;
         let (token, out_handle) = self.mint_handle(owned_handles::HandleKind::Animation)?;
         let owner = self.scope.owner.clone();
         self.scope.state().record_phase2b_command(
@@ -2751,7 +2759,8 @@ impl hud_overlay::Host for Data {
         spec: hud_overlay::HudIconSpec,
     ) -> Result<modifier_types::OwnedHandle, types::Error> {
         self.v02_stage("hud-overlay", "ui.overlay", true)?;
-        let spec = phase2b1::validate_hud_icon_spec(&from_wit_hud_icon(spec))
+        let spec = self
+            .gate_assets(|| phase2b1::validate_hud_icon_spec(&from_wit_hud_icon(spec)))
             .map_err(invalid_arg)?;
         let (token, out_handle) = self.mint_bounded_handle(
             owned_handles::HandleKind::HudElement,
@@ -2776,7 +2785,8 @@ impl hud_overlay::Host for Data {
         spec: hud_overlay::RadialMenuSpec,
     ) -> Result<modifier_types::OwnedHandle, types::Error> {
         self.v02_stage("hud-overlay", "ui.overlay", true)?;
-        let spec = phase2b1::validate_radial_menu_spec(&from_wit_radial_menu(spec))
+        let spec = self
+            .gate_assets(|| phase2b1::validate_radial_menu_spec(&from_wit_radial_menu(spec)))
             .map_err(invalid_arg)?;
         let (token, out_handle) = self.mint_bounded_handle(
             owned_handles::HandleKind::HudElement,
@@ -2837,7 +2847,9 @@ impl combat_pipeline::Host for Data {
             impact_color: from_wit_rgba(spec.impact_color),
             lifetime_secs: spec.lifetime_secs,
         };
-        let spec = phase2b1::validate_projectile_spec(&domain).map_err(invalid_arg)?;
+        let spec = self
+            .gate_assets(|| phase2b1::validate_projectile_spec(&domain))
+            .map_err(invalid_arg)?;
         let (token, out_handle) = self.mint_bounded_handle(
             owned_handles::HandleKind::Projectile,
             0,
@@ -2916,7 +2928,7 @@ impl Data {
         spec: phase2c::RuntimeFormSpec,
     ) -> Result<content::RuntimeFormResult, types::Error> {
         self.v02_stage("content", "content.define", true)?;
-        phase2c::validate_runtime_form_spec(&spec).map_err(invalid_arg)?;
+        self.gate_assets(|| phase2c::validate_runtime_form_spec(&spec)).map_err(invalid_arg)?;
         self.check_bounded_handle_quota(
             owned_handles::HandleKind::RuntimeForm,
             256,
@@ -3304,7 +3316,7 @@ impl content::Host for Data {
             npc_outfit: patch.npc_outfit,
             model: patch.model,
         };
-        phase2c::validate_form_layer_patch(&domain).map_err(invalid_arg)?;
+        self.gate_assets(|| phase2c::validate_form_layer_patch(&domain)).map_err(invalid_arg)?;
         let mode: BlendMode = spec.mode.into();
         if !spec.weight.is_finite() || !(0.0..=1.0).contains(&spec.weight) {
             return Err(invalid_arg("layer weight must be finite in [0.0, 1.0]".to_string()));
@@ -3749,8 +3761,10 @@ impl dialogue_audio::Host for Data {
         duration_secs: f32,
     ) -> Result<(), types::Error> {
         self.v02_stage("dialogue-audio", "dialogue.write", true)?;
-        phase2c::validate_say_line(actor, &text, audio_asset.as_deref(), duration_secs)
-            .map_err(invalid_arg)?;
+        self.gate_assets(|| {
+            phase2c::validate_say_line(actor, &text, audio_asset.as_deref(), duration_secs)
+        })
+        .map_err(invalid_arg)?;
         let owner = self.scope.owner.clone();
         self.scope.state().record_phase2c_command(
             &owner,
@@ -4008,7 +4022,7 @@ impl rpg_economy::Host for Data {
             text: spec.text,
             audio_asset: spec.audio_asset,
         };
-        phase2c1::validate_note_spec(&domain).map_err(invalid_arg)?;
+        self.gate_assets(|| phase2c1::validate_note_spec(&domain)).map_err(invalid_arg)?;
         let (token, out_handle) = self.mint_bounded_handle(
             owned_handles::HandleKind::Note,
             0,
@@ -4125,7 +4139,7 @@ impl status_effects::Host for Data {
                 .collect(),
             tick_interval_secs: spec.tick_interval_secs,
         };
-        phase2c1::validate_status_effect_spec(&domain).map_err(invalid_arg)?;
+        self.gate_assets(|| phase2c1::validate_status_effect_spec(&domain)).map_err(invalid_arg)?;
         let (token, out_handle) = self.mint_bounded_handle(
             owned_handles::HandleKind::StatusEffect,
             0,
@@ -4264,7 +4278,7 @@ impl vehicles::Host for Data {
                 angular_drag: t.angular_drag,
             }),
         };
-        crate::phase2d::validate_vehicle_spec(&domain).map_err(invalid_arg)?;
+        self.gate_assets(|| crate::phase2d::validate_vehicle_spec(&domain)).map_err(invalid_arg)?;
         let owner = self.scope.owner.clone();
         self.scope.state().record_phase2d_command(
             &owner,

@@ -847,7 +847,7 @@ impl world_builder::Host for Data {
             shell_asset: spec.shell_asset,
             allow_fast_travel: spec.allow_fast_travel,
         };
-        let validated = phase3b::validate_interior_cell_spec(&domain).map_err(invalid_arg)?;
+        let validated = self.gate_assets(|| phase3b::validate_interior_cell_spec(&domain)).map_err(invalid_arg)?;
         let owner = self.scope.owner.clone();
         let mut state = self.scope.state();
         state.drain_finished_phase2a_handles();
@@ -903,7 +903,7 @@ impl world_builder::Host for Data {
             prompt_text: spec.prompt_text,
             visual_asset: spec.visual_asset,
         };
-        let validated = phase3b::validate_door_portal_spec(&domain).map_err(invalid_arg)?;
+        let validated = self.gate_assets(|| phase3b::validate_door_portal_spec(&domain)).map_err(invalid_arg)?;
         let owner = self.scope.owner.clone();
         let mut state = self.scope.state();
         state.drain_finished_phase2a_handles();
@@ -1867,7 +1867,7 @@ impl anim_ik::Host for Data {
             looping: spec.looping,
             speed: spec.speed,
         };
-        let validated = phase3e::validate_skinned_rig_spec(&domain).map_err(invalid_arg)?;
+        let validated = self.gate_assets(|| phase3e::validate_skinned_rig_spec(&domain)).map_err(invalid_arg)?;
         let owner = self.scope.owner.clone();
         let mut state = self.scope.state();
         state.drain_finished_phase2a_handles();
@@ -2574,7 +2574,7 @@ impl ui_menus::Host for Data {
             order: widget.order,
             grid_span: widget.grid_span,
         };
-        let validated = phase3f::validate_widget_spec(&domain).map_err(invalid_arg)?;
+        let validated = self.gate_assets(|| phase3f::validate_widget_spec(&domain)).map_err(invalid_arg)?;
         let owner = self.scope.owner.clone();
         let mut state = self.scope.state();
         state
@@ -2643,7 +2643,7 @@ impl ui_menus::Host for Data {
                 })
             }
         };
-        let validated = phase3f::validate_widget_value(&domain_val).map_err(invalid_arg)?;
+        let validated = self.gate_assets(|| phase3f::validate_widget_value(&domain_val)).map_err(invalid_arg)?;
         let owner = self.scope.owner.clone();
         let mut state = self.scope.state();
         state

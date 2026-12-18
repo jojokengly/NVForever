@@ -192,9 +192,9 @@ fn refresh_tells_the_radio_and_music_host_where_a_new_mod_is() {
     fs::create_dir_all(folder.join("audio")).unwrap();
     fs::write(folder.join("audio/hello.wav"), b"RIFF").unwrap();
     switch(&run.home, &[("alpha", true), ("delta", true)]);
-    assert!(bridge.read_package_asset("delta", "audio/hello.wav").is_err());
+    assert!(bridge.read_mod_asset("delta", "audio/hello.wav").is_err());
     assert_eq!(run.refreshed().loaded, ["alpha", "delta"]);
-    assert_eq!(bridge.read_package_asset("delta", "audio/hello.wav").unwrap(), b"RIFF");
+    assert_eq!(bridge.read_mod_asset("delta", "audio/hello.wav").unwrap(), b"RIFF");
 }
 
 #[test]
@@ -377,4 +377,32 @@ fn refresh_names_a_switched_on_mod_the_plan_leaves_out_with_its_reason() {
     assert_eq!(done.failed.len(), 1, "{:?}", done.failed);
     assert_eq!(done.failed[0].0, "bravo");
     assert!(done.failed[0].1.contains("disabled dependency alpha"), "{:?}", done.failed);
+}
+
+#[test]
+fn refresh_revokes_game_paths_from_a_mod_downgraded_from_api_041() {
+    let mut run = start(true, &[("alpha", true)]);
+    let p4b = crate::codemod_p4b::Phase4bBridge::new();
+    let p2a = crate::codemod_p2a::Phase2aBridge::default();
+    run.launch.set_phase4b_bridge(p4b.clone());
+    run.launch.set_phase2a_bridge(p2a.clone());
+    assert!(!p4b.is_game_capable("alpha") && !p2a.is_game_capable("alpha"));
+
+    let folder = run.home.root.join("codemods/alpha");
+    set_manifest_line(&folder, "api = \"0.1\"", "api = \"0.4.1\"");
+    run.refreshed();
+    assert!(p4b.is_game_capable("alpha") && p2a.is_game_capable("alpha"));
+
+    set_manifest_line(&folder, "api = \"0.4.1\"", "api = \"0.4\"");
+    run.refreshed();
+    assert!(!p4b.is_game_capable("alpha") && !p2a.is_game_capable("alpha"));
+
+    // A mod removed from disk loses it too.
+    set_manifest_line(&folder, "api = \"0.4\"", "api = \"0.4.1\"");
+    run.refreshed();
+    assert!(p4b.is_game_capable("alpha"));
+    fs::remove_dir_all(&folder).unwrap();
+    switch(&run.home, &[]);
+    run.refreshed();
+    assert!(!p4b.is_game_capable("alpha") && !p2a.is_game_capable("alpha"));
 }

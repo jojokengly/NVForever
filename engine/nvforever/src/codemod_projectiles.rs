@@ -262,6 +262,21 @@ fn spawn_projectile_visual(
                 spawn_default_orb(commands, meshes, materials, tf, color)
             }
         }
+        (ProjectileVisual::Asset(asset), _) => {
+            // #8192: a game:/ .nif visual draws the game model through the
+            // form-model path (api 0.4.1 mods only, enforced on the bridge).
+            let capable = p2a.is_some_and(|b| b.is_game_capable(mod_id));
+            match game_nif_model(asset, capable) {
+                Some(rest) => commands
+                    .spawn((
+                        tf,
+                        Visibility::Inherited,
+                        PendingFormModel { form: 0, model: rest.to_string(), color },
+                    ))
+                    .id(),
+                None => spawn_default_orb(commands, meshes, materials, tf, color),
+            }
+        }
         _ => spawn_default_orb(commands, meshes, materials, tf, color),
     };
 
@@ -670,9 +685,87 @@ pub fn drive_codemod_projectiles(
     }
 }
 
+/// The game-data model of a `game:/...nif` projectile visual, only for a
+/// `0.4.1` mod (`capable`); anything else, or a file the game lacks, is drawn
+/// as the default orb (#8192).
+fn game_nif_model(asset: &str, capable: bool) -> Option<&str> {
+    nvf_play::codemod_p2a::fnv_codemod::phase2a::game_asset_path(asset)
+        .filter(|_| asset.to_ascii_lowercase().ends_with(".nif"))
+        .filter(|_| capable)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn game_nif_visual_needs_the_capability_and_a_nif() {
+        assert_eq!(game_nif_model("game:/meshes/weapons/bolt.NIF", true), Some("meshes/weapons/bolt.NIF"));
+        // Not a 0.4.1 mod (revoked or never granted): the orb.
+        assert_eq!(game_nif_model("game:/meshes/weapons/bolt.nif", false), None);
+        // Other game files and package assets are not form models.
+        assert_eq!(game_nif_model("game:/meshes/weapons/bolt.glb", true), None);
+        assert_eq!(game_nif_model("assets/meshes/bolt.nif", true), None);
+    }
+
+    /// #8192, through the real systems: a `game:/...nif` visual from a game-capable
+    /// mod waits for the game model and `attach_form_models` draws it from the game
+    /// VFS; an incapable mod, or a file the game data lacks, gets the default orb.
+    #[test]
+    fn game_nif_projectiles_draw_the_game_model_or_fall_back_to_the_orb() {
+        #[derive(Resource, Default)]
+        struct Spawned(Vec<(&'static str, Entity)>);
+        let (mut app, _files) = crate::outfits::tests::asset_fixture();
+        let bridge = Phase2aBridge::default();
+        bridge.register_game_capable("capable.mod");
+        app.init_resource::<Assets<StandardMaterial>>()
+            .init_resource::<Spawned>()
+            .insert_resource(bridge)
+            .add_systems(
+                Update,
+                (
+                    |mut commands: Commands,
+                     mut spawned: ResMut<Spawned>,
+                     bridge: Res<Phase2aBridge>,
+                     mut meshes: ResMut<Assets<Mesh>>,
+                     mut materials: ResMut<Assets<StandardMaterial>>,
+                     mut images: ResMut<Assets<Image>>| {
+                        let cases = [
+                            ("present", "capable.mod", "game:/meshes/weapon.nif"),
+                            ("incapable", "plain.mod", "game:/meshes/weapon.nif"),
+                            ("absent", "capable.mod", "game:/meshes/no-such-file.nif"),
+                        ];
+                        for (name, mod_id, asset) in cases {
+                            let e = spawn_projectile_visual(
+                                &mut commands, &mut meshes, &mut materials,
+                                None, None, None, &mut images, Some(&bridge), mod_id,
+                                &spec(ProjectileVisual::Asset(asset.into())), forms,
+                            );
+                            spawned.0.push((name, e));
+                        }
+                    },
+                    attach_form_models,
+                )
+                    .chain(),
+            );
+        app.update();
+        let world = app.world();
+        let get = |name: &str| world.resource::<Spawned>().0.iter().find(|(n, _)| *n == name).unwrap().1;
+        let drawn = |name: &str| world.get::<FormModelDrawn>(get(name)).map(|d| d.path.clone());
+        let orb_child = |name: &str| {
+            world.get::<Children>(get(name)).is_some_and(|kids| kids.iter().any(|k| world.get::<Mesh3d>(k).is_some()))
+        };
+        // The capable mod's present file is drawn from the game data (no orb).
+        assert_eq!(drawn("present"), Some("meshes\\weapon.nif".to_string()), "the game model is drawn");
+        assert!(!orb_child("present"));
+        // A mod without the capability never reaches the VFS: the orb at once.
+        assert!(world.get::<PendingFormModel>(get("incapable")).is_none());
+        assert!(world.get::<Mesh3d>(get("incapable")).is_some(), "incapable mod: default orb");
+        assert_eq!(drawn("incapable"), None);
+        // A capable mod naming a file the game data lacks: the orb, not a model.
+        assert_eq!(drawn("absent"), None);
+        assert!(orb_child("absent"), "missing game file: default orb");
+    }
 
     #[test]
     fn segment_vs_torso_catches_high_speed_step_and_homing_aim() {

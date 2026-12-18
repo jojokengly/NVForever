@@ -649,7 +649,7 @@ impl assets::Host for Data {
             path: request.path,
             kind: from_wit_asset_kind(request.kind),
         };
-        validate_asset_request(&req).map_err(invalid_arg)?;
+        self.gate_assets(|| validate_asset_request(&req)).map_err(invalid_arg)?;
         let owner = self.scope.owner.clone();
         let host = self
             .scope
@@ -809,10 +809,11 @@ impl anim_ik_ext::Host for Data {
     ) -> Result<v02::modifier_types::OwnedHandle, types::Error> {
         let rig = self.checked_rig(rig)?;
         self.v031_stage("audio-3d-ext", "audio.play", true)?;
-        phase2a::validate_asset_path(&spec.audio, &[".wav", ".ogg"], false, "voice")
+        self.gate_assets(|| phase2a::validate_asset_path(&spec.audio, &[".wav", ".ogg"], false, "voice"))
             .map_err(invalid_arg)?;
         if let Some(p) = &spec.lip {
-            phase2a::validate_asset_path(p, &[".lip"], false, "lip").map_err(invalid_arg)?;
+            self.gate_assets(|| phase2a::validate_asset_path(p, &[".lip"], false, "lip"))
+                .map_err(invalid_arg)?;
         }
         let voice = crate::phase3b::FacialVoice {
             audio: spec.audio,

@@ -566,3 +566,15 @@ function-prefix = "P2cQ_"
         "quota-rejected spawn_ref calls must never allocate past 256 world refs"
     );
 }
+
+#[test]
+fn phase2c_and_2d_refuse_game_nif_models_but_keep_vanilla_and_package_nifs() {
+    use crate::phase2c::validate_optional_model_path;
+    // #8192 / #8779: a `game:/` .nif would silently become a placeholder box.
+    let e = validate_optional_model_path(Some("game:/meshes/clutter/crate01.nif")).unwrap_err();
+    assert!(e.contains("8779"), "{e}");
+    assert!(validate_optional_model_path(Some("meshes\\clutter\\crate01.nif")).is_ok());
+    assert!(validate_optional_model_path(Some("assets/meshes/crate.nif")).is_ok());
+    assert!(validate_optional_model_path(Some("game:/meshes/clutter/crate01.glb")).is_ok());
+    assert!(validate_optional_model_path(Some("assets/m/crate.glb")).is_ok());
+}
