@@ -103,6 +103,14 @@ Script extenders (xNVSE, JIP LN, JohnnyGuitar and several smaller ones) are buil
 engine: their script functions run without the plugin `.dll` files, which NVForever never
 loads. A mod that needs a plugin's engine patches, or a function not built yet, may not work.
 
+### Code Mods (Luau, Rust Wasm & Forge Studio)
+
+NVForever includes a sandboxed, clean-room **Code Mods** platform (`0.1`–`0.4`) for writing mods in Luau or Rust (`wasm32-wasip2`) and building scenes live with **Forge Studio** (`F8 -> Edit Mode -> Live world editor`), without `.esp`/`.esm` plugins or native DLLs:
+
+- [**Code Mods Knowledge Base**](docs/codemods/KNOWLEDGE-BASE.md) — Complete authoring hub: stack selection, API version matrix, all 9 subsystems (World/Cells, AI/Combat/Dialogue/Rhubarb Lip-Sync, Velocity/Physics/Vehicles/Motion, Visuals/Shaders, Thermal/NVG Camera Feeds, Surface Weather, Live Acoustics/Radio, UI/DevTools/`nvforever://` links, and Forge Studio), Goal-to-API cookbook, and all 23 example mods.
+- [**AI / LLM Authoring Index**](docs/codemods/llms.txt) — Concise machine-readable documentation and WIT schema map (`llms.txt`).
+- [**Code Mods Authoring MCP Server**](tools/codemods/README.md) ([`tools/codemods/mcp_server.py`](tools/codemods/mcp_server.py)) — Zero-dependency Python 3.11+ stdio MCP server giving AI coding assistants live Luau API lookup, capability discovery, example browsing, goal-to-API recommendations, manifest validation, and scaffolding.
+
 ## Building from source
 
 Needs [Rust](https://rustup.rs) and Python 3.11+.
