@@ -1,0 +1,25 @@
+package nvforever:api@0.6.0;
+
+/// Player equipment. Item identity is independent of its form, health and native mods.
+interface equipment {
+    record vector { x: f32, y: f32, z: f32 }
+    record mount { pos: vector, forward: vector, up: vector, radius: f32 }
+    record loadout {
+        weapon: u32,
+        instance: string,
+        mods: u32,
+        damage: f32,
+        recoil: f32,
+        spread: f32,
+        optic: option<mount>,
+        open-sight: bool,
+        grip: option<mount>,
+        sight-fov: f32,
+    }
+    identity: func(weapon: u32) -> result<string, string>;
+    set: func(parts: loadout) -> result<_, string>;
+    clear: func() -> result<_, string>;
+}
+world equipment-host {
+    import equipment;
+}

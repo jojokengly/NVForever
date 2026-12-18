@@ -1914,10 +1914,27 @@ declare jobs: {
 
 export type JobsApi = typeof(jobs)
 
+-- API 0.6 equipment is gameplay-only. All operations require game.read,
+-- game.write and anim.play. Keep the opaque instance string intact.
+export type EquipmentMount = {
+    pos: Vec3, forward: Vec3, up: Vec3, radius: number?,
+}
+export type EquipmentLoadout = {
+    weapon: FormId, instance: string, mods: number?,
+    damage: number?, recoil: number?, spread: number?,
+    grip: EquipmentMount?, optic: EquipmentMount?, open_sight: boolean?, sight_fov: number?,
+}
+declare equipment: {
+    identity: (weapon: FormId) -> (string?, HostError?),
+    set: (parts: EquipmentLoadout) -> (boolean?, HostError?),
+    clear: () -> (boolean?, HostError?),
+}
+
 declare nvf: {
     hud_overlay: typeof(hud_overlay),
     combat: typeof(combat),
     scene: typeof(scene),
+    equipment: typeof(equipment),
     jobs: typeof(jobs),
     radio_audio: {
         register_radio_station: (spec: RadioStationSpec) -> (number?, HostError?),

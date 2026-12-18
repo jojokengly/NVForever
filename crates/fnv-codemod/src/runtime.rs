@@ -44,6 +44,7 @@ mod v03;
 mod v031;
 mod v04;
 mod v05;
+mod v06;
 mod motion;
 pub(crate) mod motion_workers;
 pub use motion::{MotionCallError, MotionPrepared, PoseFinalized};
@@ -462,6 +463,7 @@ fn finish_interop_linker(mut linker: Linker<Data>) -> Result<Linker<Data>> {
 /// and the motion interfaces (docs/design/code-mods-0.4-animation.md).
 fn v04_linker(engine: &Engine) -> Result<Linker<Data>> {
     let mut linker = Linker::new(engine);
+    v06::EquipmentHost::add_to_linker::<_, HasSelf<_>>(&mut linker, |data| data)?;
     v05::SceneHost::add_to_linker::<_, HasSelf<_>>(&mut linker, |data| data)?;
     v04::CodeModHostV04::add_to_linker::<_, HasSelf<_>>(&mut linker, |data| data)?;
     finish_interop_linker(linker)
@@ -1114,7 +1116,7 @@ impl Host {
         // Trusted bundled script hosts import the unified 0.3 world and gate 0.2/0.3
         // APIs at runtime on `codemod.api-version()` (with host defense-in-depth).
         // Untrusted Wasm components are strictly checked against their manifest API.
-        let import_api = if is_script_host { ApiVersion::V05 } else { api };
+        let import_api = if is_script_host { ApiVersion::V06 } else { api };
         let ty = component.component_type();
         let mut imports = Vec::new();
         let mut legacy_remove = false;
@@ -1178,6 +1180,11 @@ impl Host {
                     .map(|f| f.as_deref())
                     .chain((functions.is_empty() && !type_only).then_some(None))
                 {
+                    if interface == "equipment" {
+                        for &permission in capabilities::import_any_permissions(interface, function) {
+                            ensure!(manifest.permissions.contains(permission), "equipment requires {permission}");
+                        }
+                    }
                     if interface=="scene" {
                         ensure!(manifest.permissions.contains("game.read"),"scene requires game.read");
                         if matches!(function,Some("define"|"undefine")){
@@ -1283,7 +1290,7 @@ impl Host {
                         .map_err(|e| e.context("validate code-mod lifecycle exports"))?,
                 )
             }
-            (ApiVersion::V04 | ApiVersion::V05, false) | (_, true) => {
+            (ApiVersion::V04 | ApiVersion::V05 | ApiVersion::V06, false) | (_, true) => {
                 let linker = if is_script_host {
                     &self.script_linker_v04
                 } else {
@@ -2644,6 +2651,10 @@ impl Host {
 
     /// Deliver the restored game's lifecycle notification in load order.
     pub fn game_loaded(&mut self, game: &mut Game<'_>) {
+        // The same gun can have a different loadout in an older save.
+        if let Some(scene) = ownership::lock(&self.scope).scene() {
+            scene.clear_equipment();
+        }
         self.run_stage(game, || GuestCall::GameLoaded);
     }
 
@@ -3001,6 +3012,7 @@ impl Host {
     }
 
     pub fn gameplay_frame(&mut self, game: &mut Game<'_>) {
+        self.refresh_equipment(game);
         self.run_stage(game, || GuestCall::Tick);
         if self.host_jobs_stepped_frame != Some(self.time.frame) {
             let _ = self.step_host_jobs(self.last_tick_dt);

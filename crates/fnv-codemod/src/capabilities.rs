@@ -499,6 +499,7 @@ pub(crate) fn import_rule(
             "interface {interface} is unavailable in code-mod API {}",
             api.as_str()
         ),
+        (0, 6, 0) if api >= ApiVersion::V06 && interface == "equipment" => Ok(ImportRule::Gated),
         (0, 5, 0) if api >= ApiVersion::V05 && interface == "scene" => Ok(ImportRule::Gated),
         (0, 5, 0) if api >= ApiVersion::V05 && interface == "jobs" => Ok(ImportRule::Ungated),
         (major, minor, patch) => bail!(
@@ -522,6 +523,7 @@ pub(crate) fn import_any_permissions(
     function: Option<&str>,
 ) -> &'static [&'static str] {
     match interface {
+        "equipment" => &["game.read","game.write","anim.play"],
         "scene" | "forms" => &["game.read"],
         "refs" | "actors" | "inventory" | "quests" | "globals" => match function {
             Some(

@@ -200,6 +200,18 @@ impl WorldFixture {
         }
     }
 
+    pub(super) fn equipped_weapon() -> Self {
+        let mut fixture = Self::new();
+        let w = FormId(ITEM);
+        fixture.data.sigs.insert(w, *b"WEAP");
+        fixture.forms.sigs.insert(w, *b"WEAP");
+        let base = fixture.forms.bases.get_mut(&w).unwrap();
+        base.sig = *b"WEAP";
+        let BaseData::Item(item) = &mut base.data else { unreachable!() };
+        item.kind = ItemKind::Weapon;
+        fixture
+    }
+
     pub(super) fn combat() -> Self {
         let mut fixture = Self::new();
         fixture.data.actors.insert(

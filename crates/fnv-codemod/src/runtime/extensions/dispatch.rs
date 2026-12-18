@@ -9,6 +9,7 @@ impl Host {
         if !self.call_stack.is_empty() {
             return;
         }
+        self.refresh_equipment(game);
         self.purge_faulted_boxes(Some(game));
         self.begin_frame(super::super::GameTime {
             frame: game.frame,

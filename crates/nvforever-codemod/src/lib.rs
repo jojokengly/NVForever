@@ -15,6 +15,8 @@ pub mod v031;
 pub mod v04;
 #[cfg(feature = "v05")]
 pub mod v05;
+#[cfg(feature = "v06")]
+pub mod v06;
 #[cfg(feature="v05")]
 pub mod jobs;
 

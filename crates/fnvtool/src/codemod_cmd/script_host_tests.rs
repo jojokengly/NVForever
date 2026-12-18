@@ -277,7 +277,7 @@ fn luau_runtime_checks_and_packages_cleanly() {
 
     // Scaffolded Luau project declares `script-permissions` and passes `check`.
     let scaffolded = scaffold_in(temp.path(), "scaffold-luau", ScaffoldRuntime::Luau, None).unwrap();
-    assert_eq!(scaffolded["api"], "0.5");
+    assert_eq!(scaffolded["api"], "0.6");
     let scaffold_checked = run(Cmd::Check {
         folder: temp.path().join("scaffold-luau"),
         game_files: false,
@@ -285,7 +285,7 @@ fn luau_runtime_checks_and_packages_cleanly() {
         home: None,
     })
     .unwrap();
-    assert_eq!(scaffold_checked["api"], "0.5");
+    assert_eq!(scaffold_checked["api"], "0.6");
     assert_eq!(scaffold_checked["runtime"], "luau");
     assert_eq!(
         scaffold_checked["script_permissions"],
@@ -323,22 +323,28 @@ fn scaffold_defaults_to_latest_supported_api_and_honors_explicit_api() {
 
     let temp = tempfile::tempdir().unwrap();
 
-    // Default --api (omitted) uses latest supported API (0.5) for both runtimes.
+    // Default --api (omitted) uses latest supported API (0.6) for both runtimes.
     let wasm_default =
         scaffold_in(temp.path(), "wasm-default", ScaffoldRuntime::Wasm, None).unwrap();
-    assert_eq!(wasm_default["api"], "0.5");
+    assert_eq!(wasm_default["api"], "0.6");
     let wasm_manifest = Manifest::read(&temp.path().join("wasm-default")).unwrap();
-    assert_eq!(wasm_manifest.api, "0.5");
+    assert_eq!(wasm_manifest.api, "0.6");
     assert_eq!(wasm_manifest.runtime, fnv_codemod::Runtime::Wasm);
     let wasm_cargo = std::fs::read_to_string(temp.path().join("wasm-default/Cargo.toml")).unwrap();
-    assert!(wasm_cargo.contains("features = [\"v05\"]"), "{wasm_cargo}");
+    assert!(wasm_cargo.contains("features = [\"v06\"]"), "{wasm_cargo}");
     let wasm_lib = std::fs::read_to_string(temp.path().join("wasm-default/src/lib.rs")).unwrap();
+    assert!(wasm_lib.contains("v06::CodeModV04"), "{wasm_lib}");
     assert!(wasm_lib.contains("export_codemod_v04!(MyMod);"), "{wasm_lib}");
     assert!(temp.path().join("wasm-default/sdk/src/v05.rs").is_file());
+    assert!(temp.path().join("wasm-default/sdk/src/v06.rs").is_file());
     assert!(temp.path().join("wasm-default/sdk/src/jobs.rs").is_file());
     assert!(temp
         .path()
         .join("wasm-default/sdk/wit-v05/world.wit")
+        .is_file());
+    assert!(temp
+        .path()
+        .join("wasm-default/sdk/wit-v06/world.wit")
         .is_file());
     assert!(temp
         .path()
@@ -347,9 +353,9 @@ fn scaffold_defaults_to_latest_supported_api_and_honors_explicit_api() {
 
     let luau_default =
         scaffold_in(temp.path(), "luau-default", ScaffoldRuntime::Luau, None).unwrap();
-    assert_eq!(luau_default["api"], "0.5");
+    assert_eq!(luau_default["api"], "0.6");
     let luau_manifest = Manifest::read(&temp.path().join("luau-default")).unwrap();
-    assert_eq!(luau_manifest.api, "0.5");
+    assert_eq!(luau_manifest.api, "0.6");
     assert_eq!(luau_manifest.runtime, fnv_codemod::Runtime::Luau);
     let luau_types = std::fs::read_to_string(temp.path().join("luau-default/nvforever.d.luau")).unwrap();
     assert!(luau_types.contains("declare scene:"), "missing 0.5 scene types");
@@ -389,6 +395,12 @@ fn scaffold_defaults_to_latest_supported_api_and_honors_explicit_api() {
             "0.5" => {
                 assert!(cargo.contains("features = [\"v05\"]"), "{cargo}");
                 assert!(lib.contains("v05::CodeModV04"), "{lib}");
+                assert!(lib.contains("impl CodeModV04 for MyMod"), "{lib}");
+                assert!(lib.contains("export_codemod_v04!(MyMod);"), "{lib}");
+            }
+            "0.6" => {
+                assert!(cargo.contains("features = [\"v06\"]"), "{cargo}");
+                assert!(lib.contains("v06::CodeModV04"), "{lib}");
                 assert!(lib.contains("impl CodeModV04 for MyMod"), "{lib}");
                 assert!(lib.contains("export_codemod_v04!(MyMod);"), "{lib}");
             }
@@ -438,13 +450,15 @@ fn scaffold_rejects_invalid_api_without_creating_directory() {
     let temp = tempfile::tempdir().unwrap();
 
     for (runtime, bad_api, expected_hint) in [
-        (ScaffoldRuntime::Wasm, "9.9", "0.1, 0.2, 0.3, 0.3.1, 0.5"),
-        (ScaffoldRuntime::Luau, "9.9", "0.1, 0.2, 0.3, 0.3.1, 0.5"),
+        (ScaffoldRuntime::Wasm, "9.9", "0.1, 0.2, 0.3, 0.3.1, 0.5, 0.6"),
+        (ScaffoldRuntime::Luau, "9.9", "0.1, 0.2, 0.3, 0.3.1, 0.5, 0.6"),
         (ScaffoldRuntime::Wasm, "2", "use 0.2"),
         (ScaffoldRuntime::Luau, "3", "use 0.3"),
         (ScaffoldRuntime::Wasm, "5", "use 0.5"),
+        (ScaffoldRuntime::Wasm, "6", "use 0.6"),
+        (ScaffoldRuntime::Luau, "v0.6", "use 0.6"),
         (ScaffoldRuntime::Wasm, "v0.2", "use 0.2"),
-        (ScaffoldRuntime::Luau, "", "0.1, 0.2, 0.3, 0.3.1, 0.5"),
+        (ScaffoldRuntime::Luau, "", "0.1, 0.2, 0.3, 0.3.1, 0.5, 0.6"),
     ] {
         let dir = temp.path().join("bad-mod");
         let err = scaffold_in(temp.path(), "bad-mod", runtime, Some(bad_api)).unwrap_err();

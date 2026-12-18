@@ -83,7 +83,7 @@ fn manifest_api_version_gates_capability_tokens() {
     }
     assert_eq!(v02.api, "0.2");
 
-    for api in ["0.6", "1.0", "0.2.0", ""] {
+    for api in ["0.7", "1.0", "0.2.0", ""] {
         let error = Manifest::parse(&MANIFEST.replace("api = \"0.1\"", &format!("api = \"{api}\"")))
             .unwrap_err();
         assert!(error.to_string().contains("unsupported code-mod API"), "{api}: {error}");

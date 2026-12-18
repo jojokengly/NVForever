@@ -13,6 +13,7 @@ mod api_v03;
 mod api_v031;
 mod api_v04;
 mod api_v05;
+mod api_v06;
 mod jobs;
 mod payload;
 
@@ -204,6 +205,9 @@ impl ScriptHost {
         if api_version_tuple() >= (0, 5, 0) {
             api_v05::install(&lua).map_err(|e| e.to_string())?;
             jobs::install(&lua).map_err(|e| e.to_string())?;
+        }
+        if api_version_tuple() >= (0, 6, 0) {
+            api_v06::install(&lua).map_err(|e| e.to_string())?;
         }
         // Freeze standard libraries and installed API tables before compiling/running
         // untrusted mod scripts. Top-level script globals stay writable in the

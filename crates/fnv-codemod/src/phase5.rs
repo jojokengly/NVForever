@@ -6,6 +6,9 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
 };
 
+mod equipment;
+pub use equipment::Loadout;
+
 pub const MAX_WATCH: usize = 8;
 pub const MAX_NODES: usize = 512;
 pub const MAX_POINTS: usize = 128;
@@ -192,6 +195,7 @@ pub struct Binding {
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
+    Equip(Option<Loadout>),
     Watch(u32, bool),
     Define(String, String, Option<Attachment>),
     Bind(Binding),
@@ -200,6 +204,7 @@ pub enum Command {
 type Slot = (OwnerScope, HandleToken, BindingKind);
 #[derive(Default)]
 struct State {
+    equipment: BTreeMap<OwnerScope, Loadout>,
     watchers: BTreeSet<(OwnerScope, u32)>,
     models: BTreeMap<u32, Arc<Model>>,
     points: BTreeMap<(String, String, OwnerScope), Attachment>,
@@ -221,7 +226,7 @@ impl Scene {
     }
     pub fn active(&self) -> bool {
         let s = self.lock();
-        s.inspecting || !s.watchers.is_empty() || !s.points.is_empty()
+        s.inspecting || !s.watchers.is_empty() || !s.points.is_empty() || !s.equipment.is_empty()
     }
     pub fn set_inspecting(&self, on: bool) {
         let mut s = self.lock();
@@ -410,6 +415,8 @@ impl Scene {
                 return Err("scene command budget exhausted".into());
             }
             match c {
+                Command::Equip(Some(loadout)) => loadout.validate()?,
+                Command::Equip(None) => {}
                 Command::Watch(r, on) => {
                     if *on {
                         watches.insert(*r);
@@ -446,6 +453,7 @@ impl Scene {
     pub fn apply(&self, owner: &OwnerScope, cmd: &Command) {
         let mut s = self.lock();
         match cmd {
+            Command::Equip(loadout) => s.set_equipment(owner, *loadout),
             Command::Watch(r, true) => {
                 if s.watchers.len() < 64
                     && s.watchers.iter().filter(|(o, _)| o == owner).count() < MAX_WATCH
@@ -507,6 +515,7 @@ impl Scene {
         let mut s = self.lock();
         s.watchers.retain(|(o, _)| o != owner);
         s.rays.remove(owner);
+        s.set_equipment(owner, None);
         let count = s.points.len();
         s.points.retain(|(_, _, o), _| o != owner);
         if count != s.points.len() {

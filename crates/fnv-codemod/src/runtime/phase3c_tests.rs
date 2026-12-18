@@ -909,6 +909,69 @@ end
 }
 
 #[test]
+fn v06_luau_equipment_checks_instance_permissions_and_cleanup() {
+    use fnv_sim::FormId;
+    let tmp = tempdir().unwrap();
+    let fx = RecordingPhase3cHost::new();
+    let fixture = WorldFixture::equipped_weapon();
+    let mut game = fixture.game();
+    let gun = FormId(0x104);
+    let inv = game.world.inventory_mut(FormId::PLAYER_REF).unwrap();
+    inv.add(gun, 2);
+    assert!(inv.set_equipped(gun));
+    let mut host = Host::new(None, 1, Duration::ZERO).unwrap();
+    host.set_phase3c_host(fx.clone()).unwrap();
+    let pkg = write_p3c_package(tmp.path(), "parts-test", "0.6",
+        r#""game.read", "game.write", "anim.play""#, GuestKind::Luau, Some(r#"
+function on_init()
+    assert(equipment == nvf.equipment)
+    assert(not equipment.identity(1))
+    local key = assert(equipment.identity(0x104))
+    assert(#key == 32 and equipment.identity(0x104) == key)
+    local spec = { weapon=0x104, instance=key, mods=2, recoil=0.8, damage=1.1 }
+    assert(not equipment.set(spec))
+    spec.mods = 0
+    spec.instance = string.rep("0", 32)
+    assert(not equipment.set(spec))
+    spec.instance = key
+    spec.grip={pos={x=10,y=-2,z=0},forward={x=1,y=0,z=0},up={x=0,y=1,z=0}}
+    assert(equipment.set(spec))
+end
+function on_config_changed(key)
+    if key == "restore" then on_init() else assert(equipment.clear()) end
+end
+"#));
+    host.load_package_in_game(&pkg, tmp.path(), None, &mut game).unwrap();
+    let parts = fx.scene.loadout(gun.0, 0).unwrap();
+    assert_eq!(parts.grip.unwrap().pos, [10., -2., 0.]);
+    assert_eq!(parts.damage, 1.1);
+    assert_eq!(parts.recoil, 0.8);
+    host.game_loaded(&mut game);
+    assert!(fx.scene.loadout(gun.0,0).is_none(), "load must discard old effects before callbacks");
+    host.config_changed_in_game("parts-test", "restore", &mut game).unwrap();
+    assert_eq!(fx.scene.loadout(gun.0, 0), Some(parts));
+    assert!(parts.optic.is_none());
+    host.config_changed_in_game("parts-test", "clear", &mut game).unwrap();
+    assert!(fx.scene.loadout(gun.0, 0).is_none());
+}
+
+#[test]
+fn v06_equipment_cannot_run_from_legacy_or_underprivileged_scripts() {
+    for (api, script) in [
+        ("0.5", "function on_init() assert(equipment==nil and nvf.equipment==nil) end"),
+        ("0.6", "function on_init() local ok,err=equipment.clear() assert(not ok and err.message) end"),
+    ] {
+        let tmp = tempdir().unwrap();
+        let pkg = write_p3c_package(tmp.path(), "parts-guard", api, r#""game.read""#, GuestKind::Luau, Some(script));
+        let fixture = WorldFixture::new();
+        let mut game = fixture.game();
+        let mut host = Host::new(None, 1, Duration::ZERO).unwrap();
+        host.set_phase3c_host(RecordingPhase3cHost::new()).unwrap();
+        host.load_package_in_game(&pkg, tmp.path(), None, &mut game).unwrap();
+    }
+}
+
+#[test]
 fn v05_luau_model_binding_and_cooperative_jobs_obey_manifest_and_owner() {
     use crate::phase5::{Model,Node};
     let tmp=tempdir().unwrap();
