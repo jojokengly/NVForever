@@ -2658,6 +2658,7 @@ mod sequence_pose_aid;
 
 #[path = "player_body/mirror_legs.rs"]
 mod mirror_legs;
+mod foregrip_ik;
 
 pub struct PlayerBodyPlugin {
     /// `--first-person-body`.
@@ -3084,23 +3085,30 @@ fn ensure_body(
             }
         }
     }
-    let Some(body) = state.body.as_mut() else { return };
+    let Some(body) = state.body.as_mut() else {
+        state.scope_sync.clear_for_despawn();
+        return;
+    };
     let scene = render_fx.as_deref().map(|b| b.scene());
-    let scene_state = scene.map_or((false, 0), |s| (s.active(), s.revision()));
+    let weapon_id = weapon.map(|id| id.0);
+    let loadout = weapon_id.zip(scene).and_then(|(id, s)| s.loadout(id, weapon_mods));
+    let has_loadout_optic = loadout.and_then(|l| l.optic).is_some();
+    let scene_state = scene.map_or((false, 0), |s| (s.active() || has_loadout_optic, s.revision()));
+    let identity = (weapon_id, weapon_mods);
     let m = &mut state.motion;
     let w = weapon.and_then(|id| world.actors.weapons.get(&id));
     let drawn = [false, true].map(|first| w.and_then(|w| w.model_for(first, weapon_mods)));
     if !rebuilt && !force_weapon && m.weapon == weapon && m.weapon_mods == weapon_mods && m.weapon_models.iter().zip(drawn).all(|(a, b)| a.as_deref() == b) {
         let holder = body.first.as_ref().and_then(|f| f.weapon_model);
-        if state.scope_sync.needs_sync(holder, scene_state) {
+        if state.scope_sync.needs_sync_for(holder, identity, scene_state) {
             if let Some(old) = state.scope_sync.take_mount() {
                 commands.entity(old).try_despawn();
             }
             let (mount, path) = match (body.first.as_mut(), holder, state.scope_sync.held_path().map(str::to_owned).as_deref()) {
                 (Some(f), Some(holder), Some(path)) => {
-                    let eye = scene.filter(|s| s.active()).map_or_else(
+                    let eye = scene.map_or_else(
                         || crate::scope_lens::eyepiece(path),
-                        |s| crate::scope_lens::resolve_eyepiece(path, s, &models.data, &mut state.scope_sync.cache),
+                        |s| crate::scope_lens::resolve_eyepiece_for_weapon(path, weapon_id, weapon_mods, s, &models.data, &mut state.scope_sync.cache),
                     );
                     f.scope_eye = eye;
                     let mount = eye.map(|e| crate::scope_lens::spawn_mount(&mut commands, holder, path, e));
@@ -3112,7 +3120,7 @@ fn ensure_body(
                 }
                 _ => (None, String::new()),
             };
-            state.scope_sync.record(holder, mount, path, scene_state);
+            state.scope_sync.record_for(holder, identity, mount, path, scene_state);
         }
         return;
     }
@@ -3234,12 +3242,12 @@ fn ensure_body(
                 if rig.view == View::First {
                     // 3D scopes: the lens is drawn on an entity at the eyepiece, its disc
                     // (+Z of a Bevy circle) facing back up the optic (-forward).
-                    rig.scope_eye = scene.filter(|s| s.active()).map_or_else(
+                    rig.scope_eye = scene.map_or_else(
                         || crate::scope_lens::eyepiece(&path),
-                        |s| crate::scope_lens::resolve_eyepiece(&path, s, &models.data, &mut state.scope_sync.cache),
+                        |s| crate::scope_lens::resolve_eyepiece_for_weapon(&path, weapon_id, weapon_mods, s, &models.data, &mut state.scope_sync.cache),
                     );
                     let mount = rig.scope_eye.map(|e| crate::scope_lens::spawn_mount(&mut commands, holder, &path, e));
-                    state.scope_sync.record(Some(holder), mount, path.clone(), scene_state);
+                    state.scope_sync.record_for(Some(holder), identity, mount, path.clone(), scene_state);
                     info!("player weapon model (First person): {}", if rig.sighting.is_some() { "a sighting node: aimed with the down-the-sights clips" } else { "no sighting node: aimed with the hip clips, the view zoomed" });
                 }
                 let mut shapes = 0usize;
@@ -3312,7 +3320,9 @@ fn ensure_body(
         }
     }
     if body.first.as_ref().is_some_and(|f| f.weapon_model.is_none()) {
-        state.scope_sync.record(None, None, String::new(), scene_state);
+        state.scope_sync.record_for(None, identity, None, String::new(), scene_state);
+    } else if body.first.is_none() {
+        state.scope_sync.clear_for_despawn();
     }
 }
 
@@ -4204,6 +4214,10 @@ fn back_share(dirs: Option<[(Dir, f32); 2]>) -> f32 {
 /// would do by itself [hypothesis: the clips of the opening share track priorities with
 /// the standing idle, so both cannot play; idles.md §4].
 fn pose_rig(rig: &mut Rig, f: &Frame, events: &[HandEvent], posed: Posed, ctx: &mut ActorCtx, (transforms, parents, script_edited): (&mut Query<&mut Transform>, &Query<&ChildOf>, &ScriptEditedQuery)) -> Option<(Vec3, Option<IdleView>)> {
+    pose_rig_with(rig, f, events, posed, None, ctx, (transforms, parents, script_edited))
+}
+
+fn pose_rig_with(rig: &mut Rig, f: &Frame, events: &[HandEvent], posed: Posed, foregrip: Option<foregrip_ik::ForegripTarget>, ctx: &mut ActorCtx, (transforms, parents, script_edited): (&mut Query<&mut Transform>, &Query<&ChildOf>, &ScriptEditedQuery)) -> Option<(Vec3, Option<IdleView>)> {
     let Posed { root, look_pitch, special, sequences, sequence_dt, pipboy_dt, pipboy, glance, pipboy_seek, check, sway, sights, motion } = posed;
     let motion = motion.filter(|_| rig.view == View::Third);
     rig.carry = None;
@@ -4894,6 +4908,7 @@ fn pose_rig(rig: &mut Rig, f: &Frame, events: &[HandEvent], posed: Posed, ctx: &
     if let (Some((_, view)), Some(t)) = (sights.filter(|(s, _)| *s >= 1.0), rig.translate) {
         rig.keep_sights_ahead(t, view, (parents, &*transforms, script_edited));
     }
+    foregrip_ik::apply(rig, f, special, sequences, pipboy.as_ref().map(|(_, t)| *t), foregrip);
     let a = &mut rig.animator;
     a.apply(transforms);
     if let Ok(mut t) = transforms.get_mut(rig.root) {
@@ -6426,7 +6441,13 @@ fn drive_body(
             script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game),
         ));
     let optic_view = bound_lens && (zoom.as_deref().is_some_and(|z| z.aimed) || m.sights_share > 0.0);
-    let mod_first = !optic_view && first_by_mod.as_deref().is_some_and(|f| f.0) && !third_view && idles.held.is_none() && !idles.first.covers() && !talk.aim;
+    // Keep a mounted weapon and its support hand visible between shots too.
+    // Other weapons keep the body mod's normal first-person camera.
+    let parts = m.weapon.zip(render_fx.as_deref())
+        .and_then(|(weapon, fx)| fx.scene().loadout(weapon.0, m.weapon_mods));
+    let modular_view = m.hands.in_hand && parts.is_some();
+    let aligned_optic = modular_view && parts.is_some_and(|p|p.optic.is_some());
+    let mod_first = !modular_view && !optic_view && first_by_mod.as_deref().is_some_and(|f| f.0) && !third_view && idles.held.is_none() && !idles.first.covers() && !talk.aim;
     let frame = Frame {
         inertia: smooth,
         pipboy_manual: pip.manual_pose(),
@@ -6795,7 +6816,7 @@ fn drive_body(
     // A scoped model can also carry a separate iron sight. Use the
     // measured glass for optics and the live node for other sights.
     let alignment = crate::iron_sights::alignment(
-        state.true_iron_sights, has_node, mount.is_some(), native_lens && scoped, mod_lens && scoped,
+        state.true_iron_sights, has_node, mount.is_some(), native_lens && scoped, aligned_optic || (mod_lens && scoped),
     );
     let lens_aim = alignment == crate::iron_sights::Alignment::Lens;
     if let Some(f) = body.first.as_mut() {
@@ -6808,7 +6829,7 @@ fn drive_body(
         pipboy.is_some(),
         combat.as_deref(),
         game,
-        mod_lens && scoped,
+        aligned_optic || (mod_lens && scoped),
         lens_aim,
         state.true_iron_sights,
         body.first.as_ref(),
@@ -6884,7 +6905,10 @@ fn drive_body(
     if let Some(f) = body.first.as_mut() {
         f.animator.smooth_seams(smooth.then_some(SEAM_SECONDS));
     }
-    let first = body.first.as_mut().and_then(|f| pose_rig(f, &frame, &events, first, &mut ctx, (&mut transforms, &parents, &script_edited)));
+    let foregrip = parts
+        .and_then(|l| l.grip)
+        .and_then(foregrip_ik::ForegripTarget::from_attachment);
+    let first = body.first.as_mut().and_then(|f| pose_rig_with(f, &frame, &events, first, foregrip, &mut ctx, (&mut transforms, &parents, &script_edited)));
     if let Some(clip) = body.first.as_ref().and_then(|f| f.clips.get(&ClipKey::PipBoy(body.female))).and_then(|c| c.as_ref()) {
         let next_timing = pipboy_clip_timing(&clip.clip);
         if pip.timing != next_timing {
@@ -9570,6 +9594,123 @@ mod tests {
             (pos_live - expected_live_sight).length() < 1e-5,
             "live sight position must reflect ScriptTransformedNode parent ({expected_live_sight:?}), got {pos_live:?}"
         );
+    }
+
+    #[test]
+    fn foregrip_ik_writes_ecs_transforms_after_sway_and_restores_on_reload() {
+        use bevy::ecs::system::SystemState;
+        use fnv_nif::anim::{Channel, TransformTrack};
+
+        let mut world = World::new();
+        let names = [
+            "Scene Root",
+            "Bip01 Looking",
+            "Bip01 Translate",
+            "Bip01 L UpperArm",
+            "Bip01 L Forearm",
+            "Bip01 L Hand",
+            "Bip01 R Hand",
+            "Weapon",
+        ];
+        let parents = vec![None, Some(0), Some(1), Some(2), Some(3), Some(4), Some(2), Some(6)];
+        let locals = vec![
+            Transform::IDENTITY,
+            Transform::from_xyz(0.0, 0.0, 118.0),
+            Transform::from_xyz(0.0, 0.0, -118.0),
+            Transform::from_xyz(-12.0, 0.0, 110.0),
+            Transform::from_xyz(0.0, 18.0, -4.0),
+            Transform::from_xyz(0.0, 17.0, 0.0),
+            Transform::from_xyz(8.0, 16.0, 102.0),
+            Transform::from_xyz(0.0, 4.0, 2.0),
+        ];
+        let entities: Vec<Entity> = locals.iter().map(|t| world.spawn(*t).id()).collect();
+        let skel = Arc::new(PreparedSkeleton {
+            names: names.iter().map(|n| Some((*n).to_string())).collect(),
+            parents,
+            locals,
+            by_name: names.iter().enumerate().map(|(i, n)| ((*n).to_string(), i)).collect(),
+            ..Default::default()
+        });
+        let mut rig = Rig {
+            view: View::First, root: entities[0], lens: None, folder: String::new(), skeleton: String::new(),
+            animator: Animator::new(skel, entities.clone(), None),
+            clips: HashMap::new(), clip_info_by_path: HashMap::new(), variants: HashMap::new(), overrides: Arc::default(), active_clip: None, pipboy_clip: None, head: None,
+            eye_local: Vec3::ZERO, looking: Some(1), camera: None, script_turn: None, posed_root: None,
+            script_used: None, translate: Some(2), weapon_node: Some(7), weapon_parent: Some(6), holstered_weapon: None, furniture_logged: None, idle_weapon_logged: None, attached: None,
+            weapon_model: Some(Entity::from_bits(55)), weapon_root: Transform::IDENTITY, weapon_emitter: None, weapon_materials: None, weapon_parts: Vec::new(), idle_logged: false,
+            sights_turned: None, muzzle: None, muzzle_entity: None, casing: None, casing_entity: None,
+            sighting: None, sighting_entity: None, scope_eye: None, use_lens: false, sight_relief: None, sights_line: SightsLine::default(), drawn: Vec::new(),
+            spawned_forms: Vec::new(), shown: None, seen: None, furniture: None, furniture_over: None,
+            since_attack: f32::INFINITY, attack_loop: None, wound_up: None, wound_hit: None,
+            sighting2: None, sighting2_entity: None, attack_eject: None, ejected: false, carry: None,
+        };
+        let f = Frame {
+            inertia: false, pipboy_manual: false, crouch_jump: false, aim_fade: None, stance_fade: None, move_fade: None,
+            land_stretch: None, hands_pace: None, equip_at: None, dt: 1.0 / 60.0, aim_dt: 1.0 / 60.0,
+            stance: Stance::Stand, dirs: None, mirror_left: false, fast: false, female: false, limping: false, toddler: false,
+            prefix: "2ha", grip: None, drawn: Some("2ha"),
+            hands: WeaponHands { in_hand: true, phase: WeaponPhase::Drawn, time: 0.0 },
+            airborne: 0.0, landing: false, turn_rate: 0.0, pitch: 0.0, upright: false, aiming: false, speed: 0.0,
+            attack: None, reload: None, jam: None, jam_now: false, attack_now: false, reload_now: false, reload_round_now: false,
+            reload_rate: 1.0, attack_rate: 1.0, equip_rate: 1.0, spin_now: false, wind_now: false, throw_held: false, attack_held: false,
+        };
+        let special = IdleSlot::default();
+        let grip = foregrip_ik::ForegripTarget::from_attachment(
+            nvf_play::codemod_p2a::fnv_codemod::phase5::Attachment {
+                // [design] Keep the socket inside this fixture's 35.4-unit reach.
+                pos: [0.0, 5.0, -2.0],
+                forward: [1.0, 0.0, 0.0],
+                up: [0.0, 1.0, 0.0],
+                radius: 1.0,
+            },
+        );
+        let sway_rot = Quat::from_rotation_z(0.12);
+        let sway_offset = Vec3::new(0.5, 1.0, -0.5);
+
+        // Pose + sway + foregrip IK -> apply to ECS transforms.
+        rig.animator.pose();
+        rig.animator.locals[2].rotation = sway_rot * rig.animator.locals[2].rotation;
+        rig.animator.locals[2].translation += sway_offset;
+        let expected_target = rig.weapon_node_at(Transform::IDENTITY, &[]).unwrap().transform_point3(grip.unwrap().pos);
+        let r_hand_local_before = rig.animator.locals[6];
+        let weapon_local_before = rig.animator.locals[7];
+        foregrip_ik::apply(&mut rig, &f, &special, &[], None, grip);
+        let mut st = SystemState::<Query<&mut Transform>>::new(&mut world);
+        {
+            let mut transforms = st.get_mut(&mut world).unwrap();
+            rig.animator.apply(&mut transforms);
+        }
+        st.apply(&mut world);
+
+        let solved_hand = Vec3::from(rig.animator.model_space(5).translation);
+        assert!((solved_hand - expected_target).length() < 1e-3);
+        assert_eq!(*world.get::<Transform>(entities[3]).unwrap(), rig.animator.locals[3]);
+        assert_eq!(*world.get::<Transform>(entities[4]).unwrap(), rig.animator.locals[4]);
+        assert_eq!(*world.get::<Transform>(entities[6]).unwrap(), r_hand_local_before);
+        assert_eq!(*world.get::<Transform>(entities[7]).unwrap(), weapon_local_before);
+
+        // Busy reload layer restores ECS left-arm transforms back to the clip pose.
+        let reload_clip = Arc::new(Clip {
+            name: "reload".into(), start: 0.0, stop: 1.0, frequency: 1.0, cycle_type: 2,
+            tracks: vec![("Bip01 L UpperArm".into(), Arc::new(TransformTrack {
+                translation: Channel::Static(None), rotation: Channel::Static(None), euler: None, scale: Channel::Static(None), per_cycle: None,
+            }))],
+            priorities: vec![50], skipped: 0, accum_root: None, text_keys: Vec::new(), visibility: Vec::new(),
+            emitters: Vec::new(), materials: Vec::new(), free: Vec::new(), free_visibility: Vec::new(), lights: Vec::new(),
+        });
+        rig.animator.begin();
+        let li = rig.animator.restart(&reload_clip, TAG_RELOAD, 1.0, Mode::Once, 0.0);
+        rig.animator.layers[li].ease = 1.0;
+        rig.animator.end();
+        rig.animator.pose();
+        foregrip_ik::apply(&mut rig, &f, &special, &[], None, grip);
+        {
+            let mut transforms = st.get_mut(&mut world).unwrap();
+            rig.animator.apply(&mut transforms);
+        }
+        st.apply(&mut world);
+        assert_eq!(*world.get::<Transform>(entities[3]).unwrap(), rig.animator.skel.locals[3]);
+        assert_eq!(*world.get::<Transform>(entities[4]).unwrap(), rig.animator.skel.locals[4]);
     }
 }
 

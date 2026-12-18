@@ -186,6 +186,7 @@ impl OpticCache {
 #[derive(Debug, Default)]
 pub struct ScopeSyncState {
     holder: Option<Entity>,
+    identity: Option<(Option<u32>, u8)>,
     mount: Option<Entity>,
     path: String,
     applied: Option<(bool, u64)>,
@@ -194,8 +195,20 @@ pub struct ScopeSyncState {
 
 impl ScopeSyncState {
     /// Whether the held weapon's [`LensMount`] needs synchronization for `(active, revision)`.
+    #[cfg(test)]
     pub fn needs_sync(&self, holder: Option<Entity>, scene_state: (bool, u64)) -> bool {
-        if self.holder != holder {
+        self.needs_sync_for(holder, (None, 0), scene_state)
+    }
+
+    /// Whether the held weapon's [`LensMount`] needs synchronization for `holder`,
+    /// weapon identity `(weapon_form_id, native_mods)`, and `(active, revision)`.
+    pub fn needs_sync_for(
+        &self,
+        holder: Option<Entity>,
+        identity: (Option<u32>, u8),
+        scene_state: (bool, u64),
+    ) -> bool {
+        if self.holder != holder || self.identity != Some(identity) {
             return true;
         }
         match (self.applied, scene_state) {
@@ -205,8 +218,21 @@ impl ScopeSyncState {
         }
     }
 
+    #[cfg(test)]
     pub fn record(&mut self, holder: Option<Entity>, mount: Option<Entity>, path: String, scene_state: (bool, u64)) {
+        self.record_for(holder, (None, 0), mount, path, scene_state);
+    }
+
+    pub fn record_for(
+        &mut self,
+        holder: Option<Entity>,
+        identity: (Option<u32>, u8),
+        mount: Option<Entity>,
+        path: String,
+        scene_state: (bool, u64),
+    ) {
         self.holder = holder;
+        self.identity = Some(identity);
         self.mount = mount;
         self.path = path;
         self.applied = Some(scene_state);
@@ -222,6 +248,7 @@ impl ScopeSyncState {
 
     pub fn clear_for_despawn(&mut self) {
         self.holder = None;
+        self.identity = None;
         self.mount = None;
         self.path.clear();
         self.applied = None;
@@ -299,16 +326,24 @@ pub fn eyepiece_from_attachment(att: OpticAttachment, custom_only: bool) -> Opti
     })
 }
 
-/// Resolve an eyepiece gated by `active`, consulting a model-local `"optic"` definition,
-/// the vanilla/0.4.1 table, the 0.5 calibrated table, and cached dynamic geometry discovery.
-pub fn resolve_eyepiece_with(
+/// Resolve an eyepiece gated by `active` and optional weapon/mod-specific `loadout_optic`,
+/// giving `loadout_optic` priority over stock 0.5 detection while preserving 0.5 behavior
+/// when absent.
+pub fn resolve_eyepiece_with_loadout(
     path: &str,
     active: bool,
+    loadout_optic: Option<OpticAttachment>,
     custom_optic: Option<OpticAttachment>,
     cache: &mut OpticCache,
     discover: impl FnOnce() -> Option<geometry::DiscoveredOptic>,
 ) -> Option<Eyepiece> {
     let base = eyepiece(path);
+    if let Some(att) = loadout_optic {
+        let custom_only = !base.is_some_and(|e| !e.custom_only);
+        if let Some(e) = eyepiece_from_attachment(att, custom_only) {
+            return Some(e);
+        }
+    }
     if !active {
         return base;
     }
@@ -339,25 +374,57 @@ pub fn resolve_eyepiece_with(
     discovered
 }
 
-/// Resolve an eyepiece from a live `fnv_codemod::phase5::Scene` and `GameData` VFS.
-///
-/// Preserves exact vanilla and 0.4.1 behavior whenever `scene.active()` is `false`.
-pub fn resolve_eyepiece(
+/// Resolve an eyepiece gated by `active`, consulting a model-local `"optic"` definition,
+/// the vanilla/0.4.1 table, the 0.5 calibrated table, and cached dynamic geometry discovery.
+#[cfg(test)]
+pub fn resolve_eyepiece_with(
     path: &str,
+    active: bool,
+    custom_optic: Option<OpticAttachment>,
+    cache: &mut OpticCache,
+    discover: impl FnOnce() -> Option<geometry::DiscoveredOptic>,
+) -> Option<Eyepiece> {
+    resolve_eyepiece_with_loadout(path, active, None, custom_optic, cache, discover)
+}
+
+/// Resolve an eyepiece from a live `fnv_codemod::phase5::Scene` and `GameData` VFS for a
+/// specific equipped weapon form and native mod mask.
+///
+/// Checks `scene.loadout(weapon, mods).optic` with priority over stock 0.5 detection
+/// (enabling custom optical mounts on normally bare weapons), while preserving exact
+/// vanilla, 0.4.1, and 0.5 behavior whenever no loadout optic is installed.
+pub fn resolve_eyepiece_for_weapon(
+    path: &str,
+    weapon: Option<u32>,
+    mods: u8,
     scene: &nvf_play::codemod_p2a::fnv_codemod::phase5::Scene,
     data: &nvf_assets::data::GameData,
     cache: &mut OpticCache,
 ) -> Option<Eyepiece> {
-    if !scene.active() {
+    let loadout_optic = weapon
+        .and_then(|w| scene.loadout(w, mods))
+        .and_then(|l| l.optic)
+        .map(|a| OpticAttachment {
+            pos: a.pos,
+            radius: a.radius,
+            forward: a.forward,
+            up: a.up,
+        });
+    let active = scene.active();
+    if loadout_optic.is_none() && !active {
         return eyepiece(path);
     }
-    let custom = scene.definition(path, "optic").map(|a| OpticAttachment {
-        pos: a.pos,
-        radius: a.radius,
-        forward: a.forward,
-        up: a.up,
-    });
-    resolve_eyepiece_with(path, true, custom, cache, || {
+    let custom = if active {
+        scene.definition(path, "optic").map(|a| OpticAttachment {
+            pos: a.pos,
+            radius: a.radius,
+            forward: a.forward,
+            up: a.up,
+        })
+    } else {
+        None
+    };
+    resolve_eyepiece_with_loadout(path, active, loadout_optic, custom, cache, || {
         geometry::discover_optic_from_data(path, data)
     })
 }
@@ -511,5 +578,104 @@ mod tests {
         assert!(sync.needs_sync(Some(holder), (true, 6)));
         // Retire triggers release.
         assert!(sync.needs_sync(Some(holder), (false, 6)));
+    }
+
+    #[test]
+    fn loadout_optic_resolves_bare_weapon_and_overrides_stock_05_detection() {
+        let mut cache = OpticCache::default();
+        let loadout_att = OpticAttachment {
+            pos: [5.5, 11.2, 0.0],
+            radius: 0.95,
+            forward: [1.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+        };
+        let def_att = OpticAttachment {
+            pos: [1.0, 9.0, 0.0],
+            radius: 1.2,
+            forward: [1.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+        };
+
+        // Bare weapon (e.g. Service Rifle) has no stock or 0.5 optic without loadout.
+        let bare = "meshes\\weapons\\2handautomatic\\servicerifle.nif";
+        assert!(resolve_eyepiece_with_loadout(bare, false, None, None, &mut cache, || None).is_none());
+        assert!(resolve_eyepiece_with_loadout(bare, true, None, None, &mut cache, || None).is_none());
+
+        // Loadout optic mounts onto bare weapon with custom_only = true even if 0.5 active == false,
+        // without invoking dynamic discovery.
+        let bare_mounted = resolve_eyepiece_with_loadout(
+            bare,
+            false,
+            Some(loadout_att),
+            None,
+            &mut cache,
+            || panic!("loadout optic must not trigger dynamic discovery"),
+        )
+        .unwrap();
+        assert_eq!(bare_mounted.centre, Vec3::new(5.5, 11.2, 0.0));
+        assert_eq!(bare_mounted.radius, 0.95);
+        assert!(bare_mounted.custom_only);
+
+        // Loadout optic takes priority over 0.5 definition, calibrated table, and TABLE,
+        // while preserving TABLE's custom_only = false flag when overriding a TABLE rifle.
+        let marksman = "meshes\\weapons\\2handautomatic\\marksman.nif";
+        let over_calibrated = resolve_eyepiece_with_loadout(
+            marksman,
+            true,
+            Some(loadout_att),
+            Some(def_att),
+            &mut cache,
+            || None,
+        )
+        .unwrap();
+        assert_eq!(over_calibrated.centre, Vec3::new(5.5, 11.2, 0.0));
+        assert!(over_calibrated.custom_only);
+
+        let sniper = "meshes\\weapons\\2handrifle\\sniperrifle.nif";
+        let over_table = resolve_eyepiece_with_loadout(
+            sniper,
+            true,
+            Some(loadout_att),
+            Some(def_att),
+            &mut cache,
+            || None,
+        )
+        .unwrap();
+        assert_eq!(over_table.centre, Vec3::new(5.5, 11.2, 0.0));
+        assert!(!over_table.custom_only);
+
+        // Removing loadout optic restores 0.5 calibrated / definition behavior.
+        let restored = resolve_eyepiece_with_loadout(marksman, true, None, None, &mut cache, || None).unwrap();
+        assert!((restored.centre - Vec3::new(1.03, 9.981, 0.001)).length() < 1e-5);
+        assert!(restored.custom_only);
+    }
+
+    #[test]
+    fn scope_sync_state_detects_identity_mods_and_loadout_unload() {
+        let holder = Entity::from_bits(11);
+        let mut sync = ScopeSyncState::default();
+        assert!(sync.needs_sync_for(Some(holder), (Some(0x100), 0), (false, 0)));
+        sync.record_for(Some(holder), (Some(0x100), 0), None, "bare.nif".into(), (false, 0));
+        assert!(!sync.needs_sync_for(Some(holder), (Some(0x100), 0), (false, 0)));
+
+        // Weapon FormId change or native mod mask change forces sync even on same holder/path.
+        assert!(sync.needs_sync_for(Some(holder), (Some(0x200), 0), (false, 0)));
+        assert!(sync.needs_sync_for(Some(holder), (Some(0x100), 1), (false, 0)));
+
+        // Installing loadout bumps state to active + new revision -> syncs; steady frame skips.
+        assert!(sync.needs_sync_for(Some(holder), (Some(0x100), 0), (true, 1)));
+        sync.record_for(
+            Some(holder),
+            (Some(0x100), 0),
+            Some(Entity::from_bits(22)),
+            "bare.nif".into(),
+            (true, 1),
+        );
+        assert!(!sync.needs_sync_for(Some(holder), (Some(0x100), 0), (true, 1)));
+
+        // Unload / removal reverts active to false with revision bump -> triggers sync.
+        assert!(sync.needs_sync_for(Some(holder), (Some(0x100), 0), (false, 2)));
+        sync.clear_for_despawn();
+        assert!(sync.needs_sync_for(Some(holder), (Some(0x100), 0), (false, 2)));
     }
 }
