@@ -22,7 +22,7 @@ from typing import Any
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_INFO = {
     "name": "nvforever-codemods-mcp",
-    "version": "0.5.0",
+    "version": "0.6.0",
 }
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -89,12 +89,14 @@ CAPABILITIES_BY_API: dict[str, set[str]] = {
     },
     "0.4.1": set(),
     "0.5": set(),
+    "0.6": set(),
 }
 
 API_VERSIONS = tuple(CAPABILITIES_BY_API)
-WIT_V03_APIS = ("0.3", "0.3.1", "0.4", "0.4.1", "0.5")
-WIT_V04_APIS = ("0.4", "0.4.1", "0.5")
-WIT_V05_APIS = ("0.5",)
+WIT_V03_APIS = ("0.3", "0.3.1", "0.4", "0.4.1", "0.5", "0.6")
+WIT_V04_APIS = ("0.4", "0.4.1", "0.5", "0.6")
+WIT_V05_APIS = ("0.5", "0.6")
+WIT_V06_APIS = ("0.6",)
 MOTION_TIER_TOKENS = frozenset(
     {"anim.pose", "anim.movement", "physics.rig", "debug.draw", "anim.assets"}
 )
@@ -143,6 +145,7 @@ ALLOWED_DOC_PREFIXES = (
     "crates/nvforever-codemod/wit-v031/",
     "crates/nvforever-codemod/wit-v04/",
     "crates/nvforever-codemod/wit-v05/",
+    "crates/nvforever-codemod/wit-v06/",
     "examples/codemods/",
 )
 ALLOWED_DOC_EXACT = {
@@ -337,6 +340,25 @@ SUBSYSTEM_CATALOG: list[dict[str, Any]] = [
             "The editor communicates with the owning Luau mod via the engine's :live-layout interop endpoint (requires interop.call).",
         ],
     },
+    {
+        "slug": "equipment-weapon-mods",
+        "kb_section": "2.10",
+        "title": "Per-Instance Equipment, Weapon Attachments, Foregrip IK & Custom Optics (0.6)",
+        "category": "gameplay",
+        "min_api": "0.6",
+        "runtimes": ["luau", "wasm"],
+        "capabilities": ["game.read", "game.write", "anim.play", "vfx.draw", "render.rtt", "events", "save"],
+        "luau_modules": ["equipment", "scene", "nvf.scene"],
+        "wit_interfaces": ["equipment", "scene"],
+        "examples": ["modular-equipment", "dual-render-scope"],
+        "docs": ["docs/codemods/KNOWLEDGE-BASE.md", "docs/codemods/api-0.5.md", "docs/codemods/optic-detection.md"],
+        "keywords": ["equipment", "weapon", "attachment", "attachments", "foregrip", "grip", "ik", "optic", "scope", "suppressor", "muzzle", "magazine", "loadout", "workbench", "modular", "instance", "identity", "sight-fov", "spread", "recoil", "damage", "0.6"],
+        "gotchas": [
+            "equipment.identity, equipment.set, and equipment.clear require api >= '0.6' and all three capabilities: game.read, game.write, and anim.play.",
+            "Mount poses (optic and grip) use weapon NIF local coordinates (+X forward down the barrel, +Y up, +Z right); grip places the first-person left support hand via two-bone IK while leaving firing hand and gun undisturbed.",
+            "Loadouts bind to the exact inventory item instance UUID and native mod mask, clearing automatically when the item changes or is unequipped.",
+        ],
+    },
 ]
 
 # Goal-to-API synonym expansion for recommend_apis_for_goal.
@@ -348,6 +370,15 @@ GOAL_SYNONYMS: dict[str, list[str]] = {
     "optic": ["render.rtt", "ScopeLens", "LensMount", "dual-render-scope", "optic", "fov_deg", "scene.bind"],
     "dual-render": ["dual-render-scope", "render.rtt", "optic", "scene.model", "scene.bind"],
     "scene": ["game.read", "render.rtt", "scene.model", "scene.node", "scene.bind", "scene.raycast"],
+    "equipment": ["equipment", "equipment.identity", "equipment.set", "equipment.clear", "modular-equipment", "game.read", "game.write", "anim.play"],
+    "foregrip": ["equipment", "equipment.set", "grip", "foregrip", "modular-equipment", "game.read", "game.write", "anim.play"],
+    "grip": ["equipment", "equipment.set", "grip", "foregrip", "modular-equipment", "game.read", "game.write", "anim.play"],
+    "attachment": ["equipment", "equipment.set", "optic", "grip", "modular-equipment", "scene.bind", "game.read", "game.write", "anim.play"],
+    "attachments": ["equipment", "equipment.set", "optic", "grip", "modular-equipment", "scene.bind", "game.read", "game.write", "anim.play"],
+    "loadout": ["equipment", "equipment.set", "equipment.identity", "modular-equipment", "game.read", "game.write", "anim.play"],
+    "modular": ["equipment", "equipment.set", "modular-equipment", "workbench", "game.read", "game.write", "anim.play"],
+    "workbench": ["equipment", "modular-equipment", "ui.menus", "game.read", "game.write", "anim.play"],
+    "sight-fov": ["equipment", "equipment.set", "modular-equipment", "game.read", "game.write", "anim.play"],
     "jobs": ["jobs", "coroutine", "scheduler", "spawn", "work_quota"],
     "coroutine": ["jobs", "scheduler", "spawn", "yield"],
     "zombie": ["world.build", "ai.control", "content.define", "hud_overlay", "bunker-rounds"],
@@ -482,6 +513,11 @@ def tool_list_wit_interfaces(
         "0.4": ["schemas/codemod/wit-v04/world.wit"],
         "0.4.1": ["schemas/codemod/wit-v04/world.wit"],
         "0.5": ["schemas/codemod/wit-v04/world.wit", "schemas/codemod/wit-v05/world.wit"],
+        "0.6": [
+            "schemas/codemod/wit-v04/world.wit",
+            "schemas/codemod/wit-v05/world.wit",
+            "schemas/codemod/wit-v06/world.wit",
+        ],
     }
     if version_filter is not None:
         if version_filter not in version_map:
@@ -814,7 +850,11 @@ def tool_scaffold_codemod(args: dict[str, Any]) -> dict[str, Any]:
             f'function-prefix = "{fn_prefix}"\n'
             f'permissions = [{perms_toml}]\n'
         )
-        sdk_features = ', features = ["v05"]' if api in WIT_V05_APIS else ""
+        sdk_features = (
+            ', features = ["v06"]'
+            if api in WIT_V06_APIS
+            else (', features = ["v05"]' if api in WIT_V05_APIS else "")
+        )
         files["Cargo.toml"] = (
             "[package]\n"
             f'name = "{crate_name}"\n'
@@ -853,6 +893,16 @@ def tool_scaffold_codemod(args: dict[str, Any]) -> dict[str, Any]:
                 "        Ok(())\n"
                 "    }\n"
                 "}\n\nexport_codemod_v02!(StarterMod);\n"
+            )
+        elif api in WIT_V06_APIS:
+            trait_import = "use nvforever_codemod::{export_codemod_v04, v06::CodeModV04};"
+            impl_body = (
+                "// API 0.6 uses the v04 lifecycle with nvforever_codemod::v06::{equipment, scene} and nvforever_codemod::jobs.\n"
+                "impl CodeModV04 for StarterMod {\n"
+                "    fn init() -> Result<(), String> {\n"
+                "        Ok(())\n"
+                "    }\n"
+                "}\n\nexport_codemod_v04!(StarterMod);\n"
             )
         elif api in WIT_V05_APIS:
             trait_import = "use nvforever_codemod::{export_codemod_v04, v05::CodeModV04};"
@@ -1661,6 +1711,9 @@ def tool_recommend_apis_for_goal(
     if any(t in goal.lower() for t in ("scene", "optic", "lensmount", "scopelens", "dual-render", "mesh surface", "model-bound", "2048", "cooperative", "coroutine", "job")):
         if API_VERSIONS.index("0.5") > API_VERSIONS.index(min_api):
             min_api = "0.5"
+    if any(t in goal.lower() for t in ("equipment", "foregrip", "attachment", "loadout", "modular weapon", "modular-equipment", "sight-fov", "sight_fov")):
+        if API_VERSIONS.index("0.6") > API_VERSIONS.index(min_api):
+            min_api = "0.6"
 
     rec_runtime = "wasm" if needs_motion_wasm else (preferred_runtime or "luau")
     warnings: list[str] = []
@@ -1713,7 +1766,7 @@ def tool_recommend_apis_for_goal(
 TOOLS_SPEC: list[dict[str, Any]] = [
     {
         "name": "list_wit_interfaces",
-        "description": "List and summarize NVForever Code Mods WIT interfaces under schemas/codemod/ (0.1, 0.2, 0.3, 0.3.1, 0.4, 0.4.1, 0.5).",
+        "description": "List and summarize NVForever Code Mods WIT interfaces under schemas/codemod/ (0.1, 0.2, 0.3, 0.3.1, 0.4, 0.4.1, 0.5, 0.6).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1739,7 +1792,7 @@ TOOLS_SPEC: list[dict[str, Any]] = [
     },
     {
         "name": "validate_mod_manifest",
-        "description": "Validate a codemod.toml string via tomllib against NVForever API 0.1 through 0.5 schemas, capability gates, [network].allow_hosts, and game-data-guard rules.",
+        "description": "Validate a codemod.toml string via tomllib against NVForever API 0.1 through 0.6 schemas, capability gates, [network].allow_hosts, and game-data-guard rules.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1894,12 +1947,13 @@ def list_resources(repo_root: pathlib.Path = REPO_ROOT) -> list[dict[str, Any]]:
         ("docs/design/code-mods-0.4.md", "Code Mods 0.4 architecture specification", "text/markdown"),
         ("docs/design/code-mods-0.4-animation.md", "Code Mods 0.4 character motion tier specification", "text/markdown"),
         ("docs/design/code-mods-render-extensions.md", "Wave 1 presentation & thermal/NVG specification", "text/markdown"),
-        ("crates/fnv-codemod/assets/nvforever.d.luau", "Luau API type declarations (0.1-0.5)", "text/plain"),
+        ("crates/fnv-codemod/assets/nvforever.d.luau", "Luau API type declarations (0.1-0.6)", "text/plain"),
         ("crates/fnv-codemod/src/capabilities.rs", "Authoritative capability descriptors", "text/plain"),
         ("schemas/codemod/wit-v03/world.wit", "Code Mods 0.3 WIT contract", "text/plain"),
         ("schemas/codemod/wit-v031/world.wit", "Code Mods 0.3.1 WIT contract", "text/plain"),
         ("schemas/codemod/wit-v04/world.wit", "Code Mods 0.4 WIT contract", "text/plain"),
         ("schemas/codemod/wit-v05/world.wit", "Code Mods 0.5 WIT contract (scene)", "text/plain"),
+        ("schemas/codemod/wit-v06/world.wit", "Code Mods 0.6 WIT contract (equipment)", "text/plain"),
     ]
     out = []
     for rel, desc, mime in candidates:

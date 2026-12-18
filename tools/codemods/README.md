@@ -2,7 +2,7 @@
 
 Zero-dependency Python 3.11+ stdio Model Context Protocol (MCP) server for AI
 assistants authoring NVForever Code Mods (`0.1`, `0.2`, `0.3`, `0.3.1`, `0.4`,
-`0.4.1`, and `0.5`) [design, #6724].
+`0.4.1`, `0.5`, and `0.6`) [design, #6724].
 
 All responses are grounded directly in the live repository files
 (`docs/codemods/KNOWLEDGE-BASE.md`, `crates/fnv-codemod/assets/nvforever.d.luau`,
@@ -13,7 +13,7 @@ No third-party Python packages are required.
 ## Tools
 
 ### Knowledge, Discovery & Goal Recommendation
-- **`list_codemod_features`**: lists all 9 Code Mod subsystems & feature pillars
+- **`list_codemod_features`**: lists all 10 Code Mod subsystems & feature pillars
   from [`KNOWLEDGE-BASE.md`](../../docs/codemods/KNOWLEDGE-BASE.md) with API
   versions, capabilities, Luau modules, WIT interfaces, examples, and gotchas.
 - **`get_feature_guide`**: returns the full structured guide and Knowledge Base
@@ -35,7 +35,7 @@ No third-party Python packages are required.
   versions, approval labels, and unlocked WIT interfaces from
   `crates/fnv-codemod/src/capabilities.rs`.
 - **`list_wit_interfaces`**: parses `schemas/codemod/wit*/world.wit` (`0.1`,
-  `0.2`, `0.3`, `0.3.1`, `0.4`, `0.4.1`, `0.5`) and returns packages, interfaces,
+  `0.2`, `0.3`, `0.3.1`, `0.4`, `0.4.1`, `0.5`, `0.6`) and returns packages, interfaces,
   functions, and worlds (including `render.shader` requirements).
 - **`list_examples`** / **`get_example`**: browses all examples under
   `examples/codemods/*` with manifest metadata, capabilities, READMEs, file
@@ -46,11 +46,11 @@ No third-party Python packages are required.
   `docs/design/code-mods*.md`, `docs/spec-notes/`, `schemas/codemod/`,
   `examples/codemods/`, or `nvforever.d.luau` with strict path-traversal guards.
 - **`validate_mod_manifest`**: parses `codemod.toml` with `tomllib`, validates
-  required fields, API-versioned capability tokens (`0.1`–`0.5`), Luau
+  required fields, API-versioned capability tokens (`0.1`–`0.6`), Luau
   `script-permissions` and motion-tier restrictions, `[dependencies]`,
   `[network].allow_hosts`, and `game-data-guard.yml` forbidden file extensions.
 - **`scaffold_codemod`**: returns clean-room starter files (`codemod.toml` +
-  Luau or Rust sources for `0.1`–`0.5`) as structured JSON without writing to
+  Luau or Rust sources for `0.1`–`0.6`) as structured JSON without writing to
   disk.
 
 ## Resources (`nvf:///...`)
@@ -60,7 +60,7 @@ Exposes [`KNOWLEDGE-BASE.md`](../../docs/codemods/KNOWLEDGE-BASE.md),
 `api-0.3.md`, `api-0.4.md`, `api-0.5.md`, `surfaces-05.md`, `optic-detection.md`,
 `surface-weather.md`, `script-host.md`, `rust-sdk.md`, `blender-glb-workflow.md`),
 design specs (`code-mods*.md`), `nvforever.d.luau`, `capabilities.rs`, and WIT
-contracts (`wit-v03`, `wit-v031`, `wit-v04`, `wit-v05`).
+contracts (`wit-v03`, `wit-v031`, `wit-v04`, `wit-v05`, `wit-v06`).
 
 ## Client configuration
 

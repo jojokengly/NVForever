@@ -48,7 +48,7 @@ class McpServerTests(unittest.TestCase):
     def test_list_wit_interfaces_parses_live_repo(self) -> None:
         res = mcp_server.tool_list_wit_interfaces({})
         versions = {entry["api_version"] for entry in res["wit_files"]}
-        self.assertEqual(versions, {"0.1", "0.2", "0.3", "0.3.1", "0.4", "0.4.1", "0.5"})
+        self.assertEqual(versions, {"0.1", "0.2", "0.3", "0.3.1", "0.4", "0.4.1", "0.5", "0.6"})
         patch_entries = mcp_server.tool_list_wit_interfaces({"version": "0.3.1"})["wit_files"]
         patch = patch_entries[0]
         render_fx = next(i for i in patch["interfaces"] if i["name"] == "render-fx")
@@ -110,6 +110,16 @@ class McpServerTests(unittest.TestCase):
                 set(v05_scene["functions"])
             )
         )
+        v06_entries = mcp_server.tool_list_wit_interfaces({"version": "0.6"})["wit_files"]
+        self.assertTrue(any(e["package"] == "nvforever:api@0.6.0" for e in v06_entries))
+        v06_equipment = next(
+            i
+            for e in v06_entries
+            if e["package"] == "nvforever:api@0.6.0"
+            for i in e["interfaces"]
+            if i["name"] == "equipment"
+        )
+        self.assertEqual(set(v06_equipment["functions"]), {"identity", "set", "clear"})
 
     def test_read_codemod_doc_allowlist_and_path_traversal_guard(self) -> None:
         doc = mcp_server.tool_read_codemod_doc(
@@ -227,13 +237,13 @@ class McpServerTests(unittest.TestCase):
                 f'script-permissions = {json.dumps(tokens)}\n'
             )
 
-        for api in ("0.1", "0.2", "0.3", "0.3.1", "0.4", "0.4.1", "0.5"):
+        for api in ("0.1", "0.2", "0.3", "0.3.1", "0.4", "0.4.1", "0.5", "0.6"):
             with self.subTest(api=api):
                 rejected = mcp_server.tool_validate_mod_manifest(
                     {"manifest_toml": manifest(api, ["render.shader"])}
                 )
-                self.assertEqual(rejected["valid"], api in ("0.3.1", "0.4", "0.4.1", "0.5"), rejected)
-                if api not in ("0.3.1", "0.4", "0.4.1", "0.5"):
+                self.assertEqual(rejected["valid"], api in ("0.3.1", "0.4", "0.4.1", "0.5", "0.6"), rejected)
+                if api not in ("0.3.1", "0.4", "0.4.1", "0.5", "0.6"):
                     errors = "\n".join(rejected["errors"])
                     self.assertIn("render.shader", errors)
                     self.assertIn("not available", errors)
@@ -242,7 +252,7 @@ class McpServerTests(unittest.TestCase):
                         {"manifest_toml": manifest(api, [token])}
                     )
                     self.assertEqual(
-                        result["valid"], api in ("0.3", "0.3.1", "0.4", "0.4.1", "0.5"), result
+                        result["valid"], api in ("0.3", "0.3.1", "0.4", "0.4.1", "0.5", "0.6"), result
                     )
 
         self.assertEqual(
@@ -318,8 +328,9 @@ class McpServerTests(unittest.TestCase):
             "0.4": "use nvforever_codemod::{export_codemod_v04, v04::CodeModV04};",
             "0.4.1": "use nvforever_codemod::{export_codemod_v04, v04::CodeModV04};",
             "0.5": "use nvforever_codemod::{export_codemod_v04, v05::CodeModV04};",
+            "0.6": "use nvforever_codemod::{export_codemod_v04, v06::CodeModV04};",
         }
-        for api in ("0.1", "0.2", "0.3", "0.3.1", "0.4", "0.4.1", "0.5"):
+        for api in ("0.1", "0.2", "0.3", "0.3.1", "0.4", "0.4.1", "0.5", "0.6"):
             for lang in ("luau", "rust"):
                 res = mcp_server.tool_scaffold_codemod(
                     {"id": "starter-mod", "name": "Starter Mod", "api": api, "lang": lang}
@@ -333,6 +344,8 @@ class McpServerTests(unittest.TestCase):
                     self.assertIn(expected_rust_imports[api], res["files"]["src/lib.rs"])
                     if api == "0.5":
                         self.assertIn('features = ["v05"]', res["files"]["Cargo.toml"])
+                    elif api == "0.6":
+                        self.assertIn('features = ["v06"]', res["files"]["Cargo.toml"])
 
     def test_validate_mod_manifest_rejects_js_and_undeclared_script_permissions(self) -> None:
         js_runtime = (
@@ -375,11 +388,17 @@ class McpServerTests(unittest.TestCase):
 
     def test_list_codemod_features_and_get_feature_guide(self) -> None:
         all_feats = mcp_server.tool_list_codemod_features({})
-        self.assertEqual(all_feats["count"], 9)
+        self.assertEqual(all_feats["count"], 10)
         slugs = {f["slug"] for f in all_feats["features"]}
         self.assertIn("surface-weather-environment", slugs)
         self.assertIn("forge-studio", slugs)
         self.assertIn("presentation-cameras-thermal-nvg", slugs)
+        self.assertIn("equipment-weapon-mods", slugs)
+
+        equip_guide = mcp_server.tool_get_feature_guide({"topic": "equipment"})
+        self.assertTrue(equip_guide["found"])
+        self.assertEqual(equip_guide["slug"], "equipment-weapon-mods")
+        self.assertEqual(equip_guide["min_api"], "0.6")
 
         env_feats = mcp_server.tool_list_codemod_features({"category": "environment"})
         self.assertEqual(env_feats["count"], 1)
@@ -455,6 +474,9 @@ class McpServerTests(unittest.TestCase):
         v05_ex = mcp_server.tool_list_examples({"api": "0.5"})
         self.assertIn("dual-render-scope", {e["id"] for e in v05_ex["examples"]})
 
+        v06_ex = mcp_server.tool_list_examples({"api": "0.6"})
+        self.assertIn("modular-equipment", {e["id"] for e in v06_ex["examples"]})
+
         bunker = mcp_server.tool_get_example({"id": "bunker-rounds", "include_files": True})
         self.assertEqual(bunker["api"], "0.3.1")
         self.assertIn("Rounds_Start", bunker["readme_markdown"])
@@ -499,6 +521,22 @@ class McpServerTests(unittest.TestCase):
         jobs_goal = mcp_server.tool_recommend_apis_for_goal({"goal": "cooperative coroutine jobs scheduler"})
         self.assertEqual(jobs_goal["recommended_api_version"], "0.5")
 
+        equip_goal = mcp_server.tool_recommend_apis_for_goal(
+            {"goal": "modular weapon attachment foregrip and custom optic loadout"}
+        )
+        self.assertEqual(equip_goal["recommended_api_version"], "0.6")
+        self.assertTrue(
+            any(s["slug"] == "equipment-weapon-mods" for s in equip_goal["subsystems"])
+        )
+        self.assertTrue(
+            {"game.read", "game.write", "anim.play"}.issubset(
+                {c["token"] for c in equip_goal["recommended_capabilities"]}
+            )
+        )
+        self.assertTrue(
+            any(ex["id"] == "modular-equipment" for ex in equip_goal["matching_examples"])
+        )
+
     def test_search_codemod_docs(self) -> None:
         res = mcp_server.tool_search_codemod_docs({"query": "Rhubarb Lip Sync", "scope": "docs"})
         self.assertGreater(res["total_hits"], 0)
@@ -521,6 +559,7 @@ class McpServerTests(unittest.TestCase):
         self.assertIn("nvf:///docs/codemods/surfaces-05.md", uris)
         self.assertIn("nvf:///docs/codemods/optic-detection.md", uris)
         self.assertIn("nvf:///schemas/codemod/wit-v05/world.wit", uris)
+        self.assertIn("nvf:///schemas/codemod/wit-v06/world.wit", uris)
         self.assertIn("nvf:///crates/fnv-codemod/assets/nvforever.d.luau", uris)
 
         read = mcp_server.handle_request(
