@@ -4038,6 +4038,9 @@ fn install_code_mods(
             .unwrap_or_default();
         if let Some(home) = fnv_install::EngineHome::user() {
             bridge4a.set_cache_root(home.cache_root.join("codemods").join("mods"));
+            // Compiled code kept between starts (docs/design/code-mods.md §6.1, #6194): the
+            // entries in `<cache>/codemods/`, their key in `<home>/keys/`, outside the cache.
+            launch.set_compile_cache(home.cache(), home.root.join("keys"));
         }
         launch.set_phase4a_bridge(bridge4a.clone());
         app.insert_resource(bridge4a);

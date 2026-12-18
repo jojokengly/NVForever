@@ -221,6 +221,9 @@ pub struct Launch {
     /// The `Refresh_Key` value already warned about.
     bad_refresh_key: Option<String>,
     file_reload: bool,
+    /// Where compiled code is cached between starts and the folder of its key
+    /// (`fnv_codemod::CacheTrust::persistent`, #6194); `None` compiles every start.
+    compile_cache: Option<(PathBuf, PathBuf)>,
 }
 
 /// What one developer-mode refresh did (#8186).
@@ -400,6 +403,7 @@ impl Launch {
             refresh_key: None,
             bad_refresh_key: None,
             file_reload: true,
+            compile_cache: None,
         };
         launch.read_developer_keys();
         launch.resolve();
@@ -690,6 +694,20 @@ impl Launch {
 
     pub fn phase3h_bridge(&self) -> Option<&crate::codemod_p3h::Phase3hBridge> {
         self.phase3h.as_ref()
+    }
+
+    /// Keep compiled code in `<cache>/codemods/` between starts, its key in `key_dir`
+    /// (which must lie outside `cache`; docs/design/code-mods.md §6.1, #6194).
+    pub fn set_compile_cache(&mut self, cache: PathBuf, key_dir: PathBuf) {
+        self.compile_cache = Some((cache, key_dir));
+    }
+
+    /// The compile cache's trust for a new host, or `None` (logged) when it cannot be used.
+    fn compile_cache_trust(&self) -> Option<fnv_codemod::CacheTrust<'_>> {
+        let (cache, key_dir) = self.compile_cache.as_ref()?;
+        fnv_codemod::CacheTrust::persistent(cache, key_dir)
+            .inspect_err(|e| warn!("codemod[host]: compiled-code cache unavailable: {e:#}"))
+            .ok()
     }
 
     pub fn set_audio_live_bridge(&mut self, bridge: crate::codemod_audio_live::AudioLiveBridge) {
@@ -1204,7 +1222,8 @@ impl Session {
             if !launch.plan.order.is_empty()
                 || launch.phase3g.as_ref().is_some_and(|b| b.is_dev_mode())
             {
-                match Host::new(None, game.world.config().seed, Duration::ZERO) {
+                let cache = launch.compile_cache_trust();
+                match Host::new(cache, game.world.config().seed, Duration::ZERO) {
                     Ok(mut host) => {
                         if let Some(adapter) = &launch.visual {
                             host.set_visual_host(Arc::clone(adapter))
