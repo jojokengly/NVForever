@@ -2318,6 +2318,9 @@ impl Combat {
         self.weapon
     }
 
+    /// Modification mask of the equipped item, from the same combat state as the effective scope.
+    pub fn player_weapon_mods(&self) -> u8 { self.mods }
+
     /// Whether the equipped weapon's firing cycle will accept a fresh trigger pull.
     pub fn player_attack_ready(&self) -> bool {
         self.cycle.as_ref().is_none_or(|cycle| matches!(cycle.phase, Phase::Ready))

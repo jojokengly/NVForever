@@ -98,7 +98,11 @@ struct CodemodPostShaders {
     passes: Vec<ActivePostPass>,
 }
 
+mod budget;
+mod surfaces;
 mod vision;
+
+pub(crate) use surfaces::vanilla_scope_suppressed;
 
 fn heat_layout(base: &BindGroupLayoutDescriptor) -> BindGroupLayoutDescriptor {
     let mut layout = base.clone();
@@ -454,6 +458,7 @@ struct LiveRttCamera {
     accum_secs: f32,
     enabled: bool,
     rendered_once: bool,
+    manual_transform: Transform,
 }
 
 struct LiveHudRtt {
@@ -502,9 +507,16 @@ pub struct CodemodRenderFxState {
     materials_dirty: bool,
     pending_mesh_layers: bool,
     elapsed_secs: f32,
+    budget: budget::AdaptiveRttBudget,
+    scene: surfaces::SceneRenderState,
 }
 
 impl CodemodRenderFxState {
+    /// A live binding can request the first-person rig before the rig becomes visible.
+    pub(crate) fn mounted_optic_ready(&self) -> bool {
+        self.scene.has_optic_bindings && self.scene.optic_ready && !self.scene.optic_lost
+    }
+
     pub(crate) fn pipboy_image(&self, bridge: &Phase3cBridge) -> Option<&Handle<Image>> {
         self.rtt_cameras.get(&bridge.pipboy_camera()?).map(|cam| &cam.image)
     }
@@ -564,7 +576,7 @@ fn sync_scope_surface(
     let wanted = (|| {
         let bridge = bridge.as_deref()?;
         let vfx = vfx.as_deref()?;
-        if scope.as_deref().is_some_and(|s| s.lens_3d) {
+        if scope.as_deref().is_some_and(|s| s.lens_3d) || state.scene.optic_disc.is_some() {
             return None;
         }
         let model = body.as_deref()?.aimed_lens_model()?;
@@ -873,12 +885,12 @@ fn mesh_rtt_target(part: Option<String>) -> (Option<String>, bool) {
 }
 
 #[derive(Component)]
-struct RttOriginal {
+pub(super) struct RttOriginal {
     material: RttOrigMaterial,
     viewmodel: Option<(Option<RenderLayers>, bool)>,
 }
 
-fn viewmodel_display(image: Handle<Image>) -> NifMaterial {
+pub(super) fn viewmodel_display(image: Handle<Image>) -> NifMaterial {
     let mut mat = nvf_assets::nif_material(StandardMaterial {
         base_color_texture: Some(image),
         unlit: true,
@@ -971,13 +983,11 @@ fn sync_render_fx(
     mut commands: Commands,
     bridge: Option<Res<Phase3cBridge>>,
     mut state: ResMut<CodemodRenderFxState>,
-    (vfx_state, hud_view, sim, p2c, real, sources): (
+    (vfx_state, hud_view, sim, p2c): (
         Option<Res<CodemodVfxState>>,
         Option<Res<HudView>>,
         Option<Res<nvf_play::sim::SimState>>,
         Option<Res<nvf_play::codemod_p2c::Phase2cBridge>>,
-        Option<Res<Time<Real>>>,
-        vision::Sources,
     ),
     time: Res<Time>,
     mut shaders: ResMut<Assets<Shader>>,
@@ -988,11 +998,6 @@ fn sync_render_fx(
         Option<ResMut<Assets<crate::codemod_gltf_pbr::CodemodPbrMaterial>>>,
         Query<&MeshMaterial3d<crate::codemod_gltf_pbr::CodemodPbrMaterial>>,
     ),
-    windows: Query<&Window, With<PrimaryWindow>>,
-    mut main_cams: Query<
-        (Entity, Option<&mut CodemodPostShaders>),
-        (With<FlyCam>, Without<ReflectionCamera>, Without<CodemodRttCamera>),
-    >,
     mut rtt_cams: Query<
         (&mut Camera, &mut Projection, &mut Transform, Option<&mut CodemodPostShaders>),
         (With<CodemodRttCamera>, Without<FlyCam>),
@@ -1111,6 +1116,7 @@ fn sync_render_fx(
                         accum_secs: 0.0,
                         enabled: true,
                         rendered_once: false,
+                        manual_transform: tf,
                     },
                 );
             }
@@ -1122,10 +1128,14 @@ fn sync_render_fx(
                 fov_deg,
                 enabled,
             } => {
+                let bound = state.scene.camera_bound.contains(&(owner.clone(), token));
                 if let Some(live) = state.rtt_cameras.get_mut(&(owner, token)) {
                     live.enabled = enabled;
+                    live.manual_transform = rtt_camera_transform(pos, rot);
                     if let Ok((mut cam, mut proj, mut tf, _)) = rtt_cams.get_mut(live.camera_entity) {
-                        *tf = rtt_camera_transform(pos, rot);
+                        if !bound {
+                            *tf = live.manual_transform;
+                        }
                         if let Projection::Perspective(p) = &mut *proj {
                             p.fov = fov_deg.to_radians();
                         }
@@ -1267,6 +1277,9 @@ fn sync_render_fx(
                 }
             }
             Phase3cEngineOp::DestroyRenderCamera { owner, token } => {
+                state.scene.gated_cameras.remove(&(owner.clone(), token));
+                state.scene.active_optic_cameras.remove(&(owner.clone(), token));
+                state.scene.camera_bound.remove(&(owner.clone(), token));
                 if let Some(live) = state.rtt_cameras.remove(&(owner.clone(), token)) {
                     commands.entity(live.camera_entity).try_despawn();
                 }
@@ -1299,6 +1312,9 @@ fn sync_render_fx(
                 state.materials_dirty = true;
             }
             Phase3cEngineOp::RetireOwner { owner } => {
+                state.scene.gated_cameras.retain(|(o, _)| o != &owner);
+                state.scene.active_optic_cameras.retain(|(o, _)| o != &owner);
+                state.scene.camera_bound.retain(|(o, _)| o != &owner);
                 let shader_keys: Vec<_> = state
                     .post_shaders
                     .keys()
@@ -1347,94 +1363,17 @@ fn sync_render_fx(
         }
     }
 
-    // Throttle RTT cameras at `update_hz` (always render first frame so textures are never black!).
-    for live in state.rtt_cameras.values_mut() {
-        let Ok((mut cam, _, _, _)) = rtt_cams.get_mut(live.camera_entity) else {
-            continue;
-        };
-        if !live.enabled {
-            cam.is_active = false;
-            continue;
-        }
-        let period = 1.0 / live.update_hz.max(1.0);
-        if !live.rendered_once {
-            cam.is_active = true;
-            live.rendered_once = true;
-            live.accum_secs = 0.0;
-        } else {
-            live.accum_secs += real.as_deref().map_or(dt, Time::delta_secs);
-            if live.accum_secs >= period {
-                cam.is_active = true;
-                live.accum_secs %= period;
-            } else {
-                cam.is_active = false;
-            }
-        }
-    }
-
-    // Preserve the existing global shader cap and stable ordering across views.
-    let mut passes = BTreeMap::<Option<Entity>, Vec<ActivePostPass>>::new();
-    let mut sorted: Vec<_> = state.post_shaders.iter().filter(|(_, s)| s.enabled).collect();
-    sorted.sort_by_key(|((owner, _), s)| (s.priority, &owner.mod_id, &s.shader_key));
-    for (slot, ((owner, _), shader)) in sorted.into_iter().take(MAX_GLOBAL_POST_SHADERS).enumerate() {
-        let (target, resolution) = if let Some(token) = shader.target {
-            let Some(cam) = state.rtt_cameras.get(&(owner.clone(), token)) else { continue };
-            if shader.heat && !cam.vision.heat { continue; }
-            let Some(image) = images.get(&cam.image) else { continue };
-            (Some(cam.camera_entity), [image.width() as f32, image.height() as f32])
-        } else {
-            // Never run a heat shader on the main view while awaiting a binding.
-            if shader.heat { continue; }
-            (None, windows.iter().next().map_or([1280.0, 720.0], |w| [w.width().max(1.0), w.height().max(1.0)]))
-        };
-        passes.entry(target).or_default().push(ActivePostPass {
-            heat: shader.heat,
-            slot,
-            shader: shader.shader_handle.clone(),
-            shader_msaa: shader.shader_handle_msaa.clone(),
-            params: shader.params,
-            time: state.elapsed_secs,
-            dt,
-            resolution,
-        });
-    }
-    for (entity, existing) in &mut main_cams {
-        if let Some(active) = passes.get(&None) {
-            if let Some(mut comp) = existing {
-                comp.passes.clone_from(active);
-            } else {
-                commands.entity(entity).insert(CodemodPostShaders { passes: active.clone(), mask: None });
-            }
-        } else if existing.is_some() {
-            commands.entity(entity).remove::<CodemodPostShaders>();
-        }
-    }
-    for live in state.rtt_cameras.values() {
-        let active = passes.remove(&Some(live.camera_entity));
-        let Ok((cam, projection, pose, existing)) = rtt_cams.get_mut(live.camera_entity) else { continue };
-        let mask = if live.vision.heat && cam.is_active && active.as_ref().is_some_and(|v| v.iter().any(|p| p.heat)) {
-            images.get(&live.image).and_then(|image| sources.build(&pose, &projection, image.size())).map(std::sync::Arc::new)
-        } else {
-            None
-        };
-        match (existing, active) {
-            (Some(mut post), Some(passes)) => *post = CodemodPostShaders { passes, mask },
-            (None, Some(passes)) => {
-                commands.entity(live.camera_entity).insert(CodemodPostShaders { passes, mask });
-            }
-            (Some(_), None) => {
-                commands.entity(live.camera_entity).remove::<CodemodPostShaders>();
-            }
-            (None, None) => {}
-        }
-    }
-
     // Always prune despawned entities from `material_snapshots` so cloned materials never leak.
     let dead_snapshots: Vec<Entity> = state
         .material_snapshots
         .keys()
         .copied()
-        .filter(|&e| !rtt_originals.contains(e) && mesh_mats.get(e).is_err() && mesh_pbr_mats.get(e).is_err())
+        .filter(|&e| {
+            !rtt_originals.contains(e)
+                && !state.scene.surface_originals.contains_key(&e)
+                && mesh_mats.get(e).is_err()
+                && mesh_pbr_mats.get(e).is_err()
+        })
         .collect();
     for dead in dead_snapshots {
         if let Some(snap) = state.material_snapshots.remove(&dead) {
@@ -1534,7 +1473,7 @@ fn sync_render_fx(
                 }
             }
             for e in matched {
-                if !rtt_originals.contains(e) {
+                if !rtt_originals.contains(e) && !state.scene.surface_originals.contains_key(&e) {
                     entity_layers.entry(e).or_default().push(&layer.spec);
                 }
             }
@@ -1545,7 +1484,11 @@ fn sync_render_fx(
             .material_snapshots
             .keys()
             .copied()
-            .filter(|e| !rtt_originals.contains(*e) && !entity_layers.contains_key(e))
+            .filter(|e| {
+                !rtt_originals.contains(*e)
+                    && !state.scene.surface_originals.contains_key(e)
+                    && !entity_layers.contains_key(e)
+            })
             .collect();
         for entity in to_restore {
             if let Some(snap) = state.material_snapshots.remove(&entity) {
@@ -1696,8 +1639,8 @@ fn game_pose(xf: &GlobalTransform, camera: bool) -> fnv_codemod::phase3c::NodePo
 }
 
 #[allow(clippy::too_many_arguments)]
-fn publish_player_view(
-    bridge: Option<Res<Phase3cBridge>>,
+pub(crate) fn publish_player_view(
+    (bridge, fx_state): (Option<Res<Phase3cBridge>>, Option<Res<CodemodRenderFxState>>),
     cameras: Query<(&GlobalTransform, &Projection, &Camera), With<nvf_play::PlayerCamera>>,
     nodes: Query<&GlobalTransform>,
     lenses: Query<(&ChildOf, &GlobalTransform), With<crate::scope_lens::LensMount>>,
@@ -1729,7 +1672,7 @@ fn publish_player_view(
             let lens = || lenses.iter().find(|(parent, _)| has_scope && parent.parent() == model)
                 .map(|(_, mount)| game_pose(mount, true));
             let node = || body.sighting_node(w).and_then(|e| nodes.get(e).ok()).map(|xf| game_pose(xf, false));
-            if bridge.suppress_vanilla_scope() { lens().or_else(node) } else { node().or_else(lens) }
+            if vanilla_scope_suppressed(Some(&bridge), fx_state.as_deref()) { lens().or_else(node) } else { node().or_else(lens) }
         });
         let camera = game_pose(xf, true);
         let picked = target.as_deref().and_then(|t| t.0.as_ref());
@@ -1780,6 +1723,145 @@ fn surface_weather(
     weather.0 = (wet * 65535.0).round() as u32 | (((rain * 65535.0).round() as u32) << 16);
 }
 
+// Surface eligibility must be known before the only admission decision.
+// Build heat masks after node-bound cameras have their final pose.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn schedule_camera_passes(
+    mut commands: Commands,
+    mut state: ResMut<CodemodRenderFxState>,
+    time: Res<Time>,
+    real: Option<Res<Time<Real>>>,
+    sources: vision::Sources,
+    images: Res<Assets<Image>>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    mut main_cams: Query<
+        (Entity, Option<&mut CodemodPostShaders>),
+        (With<FlyCam>, Without<ReflectionCamera>, Without<CodemodRttCamera>),
+    >,
+    mut rtt_cams: Query<
+        (&mut Camera, &mut Projection, &mut Transform, Option<&mut CodemodPostShaders>),
+        (With<CodemodRttCamera>, Without<FlyCam>),
+    >,
+) {
+    let dt = time.delta_secs();
+    // Schedule RTT cameras under the adaptive frame/pixel budget while preserving legacy
+    // <=512px cadence and guaranteeing initial-frame render so textures are never black.
+    {
+        let state = &mut *state;
+        let mut active_outs = vec![false; state.rtt_cameras.len()];
+        let mut keys = Vec::with_capacity(state.rtt_cameras.len());
+        let mut entries = Vec::with_capacity(state.rtt_cameras.len());
+        let gated = &state.scene.gated_cameras;
+        let active_optics = &state.scene.active_optic_cameras;
+        for ((key, live), active_out) in state.rtt_cameras.iter_mut().zip(active_outs.iter_mut()) {
+            let pixels = images
+                .get(&live.image)
+                .map_or(0, |img| img.width() as u64 * img.height() as u64);
+            keys.push(live.camera_entity);
+            entries.push(budget::CameraScheduleEntry {
+                key: key.clone(),
+                enabled: live.enabled,
+                gated_off: gated.contains(key),
+                priority_optic: active_optics.contains(key),
+                pixels,
+                update_hz: live.update_hz,
+                accum_secs: &mut live.accum_secs,
+                rendered_once: &mut live.rendered_once,
+                active_out,
+            });
+        }
+        let real_dt = real.as_deref().map_or(dt, Time::delta_secs);
+        budget::schedule_rtt_cameras(&mut state.budget, real_dt, &mut entries);
+        drop(entries);
+        for (cam_entity, active) in keys.into_iter().zip(active_outs) {
+            if let Ok((mut cam, _, _, _)) = rtt_cams.get_mut(cam_entity) {
+                cam.is_active = active;
+            }
+        }
+    }
+
+    // Preserve the existing global shader cap and stable ordering across views.
+    let mut passes = BTreeMap::<Option<Entity>, Vec<ActivePostPass>>::new();
+    let mut sorted: Vec<_> = state.post_shaders.iter().filter(|(_, s)| s.enabled).collect();
+    sorted.sort_by_key(|((owner, _), s)| (s.priority, &owner.mod_id, &s.shader_key));
+    for (slot, ((owner, _), shader)) in sorted.into_iter().take(MAX_GLOBAL_POST_SHADERS).enumerate() {
+        let (target, resolution) = if let Some(token) = shader.target {
+            let Some(cam) = state.rtt_cameras.get(&(owner.clone(), token)) else { continue };
+            if shader.heat && !cam.vision.heat { continue; }
+            let Some(image) = images.get(&cam.image) else { continue };
+            (Some(cam.camera_entity), [image.width() as f32, image.height() as f32])
+        } else {
+            // Never run a heat shader on the main view while awaiting a binding.
+            if shader.heat { continue; }
+            (None, windows.iter().next().map_or([1280.0, 720.0], |w| [w.width().max(1.0), w.height().max(1.0)]))
+        };
+        passes.entry(target).or_default().push(ActivePostPass {
+            heat: shader.heat,
+            slot,
+            shader: shader.shader_handle.clone(),
+            shader_msaa: shader.shader_handle_msaa.clone(),
+            params: shader.params,
+            time: state.elapsed_secs,
+            dt,
+            resolution,
+        });
+    }
+    for (entity, existing) in &mut main_cams {
+        if let Some(active) = passes.get(&None) {
+            if let Some(mut comp) = existing {
+                comp.passes.clone_from(active);
+            } else {
+                commands.entity(entity).insert(CodemodPostShaders { passes: active.clone(), mask: None });
+            }
+        } else if existing.is_some() {
+            commands.entity(entity).remove::<CodemodPostShaders>();
+        }
+    }
+    for live in state.rtt_cameras.values() {
+        let active = passes.remove(&Some(live.camera_entity));
+        let Ok((cam, projection, pose, existing)) = rtt_cams.get_mut(live.camera_entity) else { continue };
+        let mask = if live.vision.heat && cam.is_active && active.as_ref().is_some_and(|v| v.iter().any(|p| p.heat)) {
+            images.get(&live.image).and_then(|image| sources.build(&pose, &projection, image.size())).map(std::sync::Arc::new)
+        } else {
+            None
+        };
+        match (existing, active) {
+            (Some(mut post), Some(passes)) => *post = CodemodPostShaders { passes, mask },
+            (None, Some(passes)) => {
+                commands.entity(live.camera_entity).insert(CodemodPostShaders { passes, mask });
+            }
+            (Some(_), None) => {
+                commands.entity(live.camera_entity).remove::<CodemodPostShaders>();
+            }
+            (None, None) => {}
+        }
+    }
+
+}
+
+/// The disc follows the animated glass, the feed follows the eye on this
+/// render frame. An explicit camera constraint takes precedence.
+#[allow(clippy::type_complexity)]
+fn track_optic_eye(
+    state: Res<CodemodRenderFxState>,
+    eyes: Query<&GlobalTransform, (With<nvf_play::PlayerCamera>, Without<CodemodRttCamera>)>,
+    mut cameras: Query<(&mut Transform,&mut GlobalTransform),With<CodemodRttCamera>>,
+) {
+    let Ok(eye)=eyes.single() else{return};
+    for key in state.scene.active_optic_cameras.difference(&state.scene.camera_bound) {
+        let Some(live)=state.rtt_cameras.get(key) else{continue};
+        if let Ok((mut tf,mut world))=cameras.get_mut(live.camera_entity) {
+            let (_,rotation,translation)=eye.to_scale_rotation_translation();
+            *tf=Transform{translation,rotation,scale:Vec3::ONE};
+            *world=GlobalTransform::from(*tf);
+        }
+    }
+}
+
+fn needs_player_view(script: Option<Res<nvf_play::script::ScriptState>>, scene: Option<Res<Phase3cBridge>>) -> bool {
+    nvf_play::codemods::host_active(script) || scene.is_some_and(|b| b.scene().active())
+}
+
 /// Bevy plugin wiring Code Mods 0.3 Pillar 3 (`render-fx`).
 pub struct CodemodRenderFxPlugin;
 
@@ -1793,12 +1875,21 @@ impl Plugin for CodemodRenderFxPlugin {
             .add_systems(PostUpdate, (surface_weather, crate::surface_weather::update).chain())
             .add_systems(PostUpdate, (
                 (warm_world_rtt, sync_render_fx),
-                (sync_world_rtt_views, sync_scope_surface),
+                (sync_world_rtt_views, surfaces::sync_scene_surfaces_and_optics, sync_scope_surface),
             ).chain().before(bevy::transform::TransformSystems::Propagate)
                 .before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate))
+            .add_systems(PostUpdate, (surfaces::track_scene_cameras, track_optic_eye, schedule_camera_passes).chain()
+                .after(crate::codemod_scene::follow_props)
+                .after(bevy::transform::TransformSystems::Propagate)
+                // [design] Track final transforms before frustum updates. The game's
+                // shadow and particle systems propagate visibility after those updates.
+                .after(crate::underwater::underwater_fog)
+                .before(bevy::camera::visibility::VisibilitySystems::UpdateFrusta)
+                .before(bevy::light::SimulationLightSystems::UpdateDirectionalLightCascades)
+                .before(bevy::camera::CameraUpdateSystems))
             .add_systems(PostUpdate, publish_player_view
                 .after(bevy::transform::TransformSystems::Propagate)
-                .run_if(nvf_play::codemods::host_active));
+                .run_if(needs_player_view));
 
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
             return;

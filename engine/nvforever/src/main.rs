@@ -84,6 +84,7 @@ mod codemod_visual;
 mod codemod_weather;
 mod codemod_world_builder;
 mod codemod_render_fx;
+mod codemod_scene;
 mod surface_sim;
 mod surface_weather;
 mod weather_curtains;
@@ -3979,7 +3980,7 @@ fn install_code_mods(
         app.insert_resource(surface);
         nvf_play::save::add_save_hook(app, surface_weather::SAVE_HOOK);
         app.add_plugins(weather_curtains::WeatherCurtainsPlugin);
-        app.add_plugins(codemod_render_fx::CodemodRenderFxPlugin);
+        app.add_plugins((codemod_render_fx::CodemodRenderFxPlugin, codemod_scene::ScenePlugin));
         let bridge3e = app
             .world()
             .get_resource::<nvf_play::codemod_p3e::Phase3eBridge>()

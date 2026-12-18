@@ -1,5 +1,6 @@
 //! Where the eyepiece of a first-person weapon model's scope is, for 3D scopes
-//! (docs/design/scope-3d-lens.md §2; `nvf_play::aim_zoom::Scope3d`, a test version).
+//! (docs/design/scope-3d-lens.md §2; `nvf_play::aim_zoom::Scope3d`, a test version) and
+//! Code Mods 0.5 optic discovery (`docs/codemods/optic-detection.md`).
 //!
 //! - **The table** [observed: `fnvtool nif decode` of each model in `Fallout -
 //!   Meshes.bsa`, 2026-10-26]: per model file, the middle of the scope's rear end in the
@@ -10,9 +11,15 @@
 //! - The sniper rifles' `##ScopeLens:0` is the glass itself (two domed caps): the disc
 //!   goes just behind the rear dome. The others are open tubes: the disc goes just inside
 //!   the rear rim, so the rim frames it [design].
-//! - Models not in the table keep the full-screen picture.
+//! - Models not in the table keep the full-screen picture unless Code Mods 0.5 is active,
+//!   in which case [`resolve_eyepiece`] consults custom `"optic"` definitions, calibrated
+//!   stock/DLC poses, and dynamic NIF geometry discovery ([`geometry`]).
 
-use bevy::math::Vec3;
+pub mod geometry;
+
+use bevy::math::{Mat3, Quat, Vec3};
+use bevy::prelude::{info, Commands, Component, Entity, Name, Transform, Visibility};
+use std::collections::HashMap;
 
 /// A scope's eyepiece in the weapon model's frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -24,11 +31,31 @@ pub struct Eyepiece {
     /// Extra measured anchors are available to custom optics without
     /// changing which models use the optional built-in 3D scope.
     pub custom_only: bool,
+    /// Optic forward axis in the weapon model's frame (`+X` for standard scopes).
+    pub forward: Vec3,
+    /// Optic up axis in the weapon model's frame (`+Y` for standard scopes).
+    pub up: Vec3,
+}
+
+impl Eyepiece {
+    /// Orientation of the [`LensMount`] entity under the weapon holder: `+Z` faces the
+    /// viewer (`-forward`), `+Y` is `up`, and `+X` is right (`forward × up`).
+    pub fn mount_rotation(&self) -> Quat {
+        let fwd = self.forward.normalize_or(Vec3::X);
+        let mut right = fwd.cross(self.up);
+        if right.length_squared() < 1e-6 {
+            right = fwd.any_orthonormal_vector();
+        } else {
+            right = right.normalize();
+        }
+        let up = right.cross(fwd).normalize_or(Vec3::Y);
+        Quat::from_mat3(&Mat3::from_cols(right, up, -fwd))
+    }
 }
 
 /// The entity at a first-person weapon's eyepiece that the 3D scope's lens is drawn
 /// on (`scope_view`): its +Z faces the eye, +Y is up; `radius` is the disc's.
-#[derive(bevy::prelude::Component, Debug, Clone, Copy)]
+#[derive(Component, Debug, Clone, Copy)]
 pub struct LensMount {
     pub radius: f32,
 }
@@ -40,6 +67,9 @@ pub const EYE_RELIEF: f32 = 14.0;
 
 /// The disc's share of the tube's measured radius [design].
 const INSIDE: f32 = 0.95;
+
+/// Bounded per-path cache capacity for dynamically discovered optics [design].
+const MAX_OPTIC_CACHE_ENTRIES: usize = 128;
 
 /// Model file name (lower case, no folder) → rear end (x, y, z) and tube radius.
 const TABLE: &[(&str, [f32; 3], f32)] = &[
@@ -70,9 +100,142 @@ const TABLE: &[(&str, [f32; 3], f32)] = &[
     ("laserriflescopebeamsplitter.nif", [0.6, 14.95, -0.14], 1.5),
 ];
 
-/// The eyepiece of the model at game path `path`, if the table has it.
-pub fn eyepiece(path: &str) -> Option<Eyepiece> {
+type Calibration = (&'static str, [f32; 3], f32, [f32; 3], [f32; 3]);
+
+/// Calibrated stock and DLC optic poses gated to Code Mods 0.5 active sessions
+/// (`custom_only: true` so vanilla and 0.4.1 behavior remain unchanged).
+/// [observed: `fnvtool nif decode` of `Fallout - Meshes.bsa`, `DeadMoney - Main.bsa`,
+/// `LonesomeRoad - Main.bsa`, and `GunRunnersArsenal - Main.bsa`, 2026-12-17].
+const CALIBRATED_OPTICS: &[Calibration] = &[
+    // Sniper Rifle Carbon Fiber variants (`##ScopeLens:0`, rear dome tip x -1.40, rim 1.37).
+    ("sniperriflecarbonfiber.nif", [-1.45, 11.84, 0.0], 1.37, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+    ("sniperriflecarbonfibersuppressor.nif", [-1.45, 11.84, 0.0], 1.37, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+    // Laser Rifle Shifter Optics + Scope variants (`Box01:0` wide bell).
+    ("laserriflescopeshifteroptics.nif", [0.6, 14.95, -0.14], 1.5, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+    ("laserriflescopeshifteropticsbeamsplitter.nif", [0.6, 14.95, -0.14], 1.5, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+    // Marksman Carbine & All-American (`Marksman:0` merged ACOG: dome x 1.084, inner r 0.73, bell 0.93).
+    ("marksman.nif", [1.03, 9.981, 0.001], 0.78, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+    ("marksmanaa.nif", [1.03, 9.981, 0.001], 0.78, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+    ("marksmanext.nif", [1.03, 9.981, 0.001], 0.78, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+    // Hunting Revolver & GRA variants (`HuntingRevolver:0` / `Regular_Scope`: inner r 1.115, outer 1.389).
+    ("huntingrevolver.nif", [0.75, 10.355, -0.018], 1.115, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+    ("nvdlc05weapnvhuntingrevolvercustommod1.nif", [0.75, 10.355, -0.018], 1.115, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+    ("nvdlc05weapnvhuntingrevolvercustommod3.nif", [0.75, 10.355, -0.018], 1.115, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+    ("nvdlc05weapnvhuntingrevolvercustommod13.nif", [0.75, 10.355, -0.018], 1.115, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+    // .44 Magnum Scoped & Heavy Frame Scoped (`MagnumPistol:0` / `Object01:0` under `Lens2`: dome x -0.734, inner r 1.006).
+    ("44magnumrevolver.nif", [-0.78, 9.267, 0.010], 1.01, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+    ("44magnumrevolverheavyframe.nif", [-0.78, 9.267, 0.010], 1.01, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+    // La Longue Carabine (`LincolnRifle:1` side-mounted scope: rear ring x 4.02..4.24, r 0.94..1.03, z -1.748).
+    ("cowboyrepeaterunique.nif", [4.10, 8.110, -1.748], 0.94, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+    // Dead Money Holorifle (`HuntingShotgun:3` dome x 8.545 inside `HuntingShotgun:0` hood x 8.408, r 0.944).
+    ("nvdlc01weapholorifle.nif", [8.48, 11.377, 0.215], 0.88, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+    // GRA Bozar (`LightMachineGun:0`: rear rim x -4.175, inner bezel x -3.936, r 1.080).
+    ("nvdlc05bozarmachinegun.nif", [-4.21, 12.910, -0.001], 1.08, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+    // GRA Anti-Materiel Rifle mod variants (`AntiMaterialRifle:0`: identical to `antimaterialrifle.nif`).
+    ("nvdlc051stpersonweapantimaterialriflemod_1.nif", [-0.14, 10.344, 0.0], 1.08, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+    ("nvdlc051stpersonweapantimaterialriflemod_2.nif", [-0.14, 10.344, 0.0], 1.08, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+    ("nvdlc051stpersonweapantimaterialriflemod_12.nif", [-0.14, 10.344, 0.0], 1.08, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+    ("nvdlc051stpersonweapantimaterialriflemod_3.nif", [-0.14, 10.344, 0.0], 1.08, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+    ("nvdlc051stpersonweapantimaterialriflemod_13.nif", [-0.14, 10.344, 0.0], 1.08, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+    ("nvdlc051stpersonweapantimaterialriflemod_23.nif", [-0.14, 10.344, 0.0], 1.08, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+    ("nvdlc051stpersonweapantimaterialriflemod_123.nif", [-0.14, 10.344, 0.0], 1.08, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+    // GRA Plasma Defender with scope mod (`Scope` shape: rear rim x -3.356, r 1.090).
+    ("plasmadefender3.nif", [-3.28, 10.395, -0.027], 1.09, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+    ("plasmadefender13.nif", [-3.28, 10.395, -0.027], 1.09, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+    ("plasmadefender23.nif", [-3.28, 10.395, -0.027], 1.09, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+    ("plasmadefender123.nif", [-3.28, 10.395, -0.027], 1.09, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+    // Lonesome Road Red Glare (`RG_eyeglass` under `##RGScope`: launcher barrel -Y, up +X).
+    ("nvdlc04redglare.nif", [-1.580, 1.92, -19.856], 0.72, [0.0, -1.0, 0.0], [1.0, 0.0, 0.0]),
+];
+
+/// Model-local custom `"optic"` definition mirrored from `fnv_codemod::phase5::Attachment`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OpticAttachment {
+    pub pos: [f32; 3],
+    pub radius: f32,
+    pub forward: [f32; 3],
+    pub up: [f32; 3],
+}
+
+/// Bounded per-path cache of dynamically discovered model eyepieces.
+#[derive(Debug, Default)]
+pub struct OpticCache {
+    by_path: HashMap<String, Option<Eyepiece>>,
+}
+
+impl OpticCache {
+    pub fn get(&self, key: &str) -> Option<Option<Eyepiece>> {
+        self.by_path.get(key).copied()
+    }
+
+    pub fn insert(&mut self, key: String, val: Option<Eyepiece>) {
+        if self.by_path.len() >= MAX_OPTIC_CACHE_ENTRIES && !self.by_path.contains_key(&key) {
+            self.clear();
+        }
+        self.by_path.insert(key, val);
+    }
+
+    pub fn clear(&mut self) {
+        self.by_path.clear();
+    }
+}
+
+/// Per-frame synchronization state for the first-person weapon's [`LensMount`] so hot
+/// enables, `"optic"` revision updates, and mod retirements apply immediately without
+/// regenerating geometry or mounts on steady frames [design].
+#[derive(Debug, Default)]
+pub struct ScopeSyncState {
+    holder: Option<Entity>,
+    mount: Option<Entity>,
+    path: String,
+    applied: Option<(bool, u64)>,
+    pub cache: OpticCache,
+}
+
+impl ScopeSyncState {
+    /// Whether the held weapon's [`LensMount`] needs synchronization for `(active, revision)`.
+    pub fn needs_sync(&self, holder: Option<Entity>, scene_state: (bool, u64)) -> bool {
+        if self.holder != holder {
+            return true;
+        }
+        match (self.applied, scene_state) {
+            (None, _) => true,
+            (Some((false, _)), (false, _)) => false,
+            (Some(prev), next) => prev != next,
+        }
+    }
+
+    pub fn record(&mut self, holder: Option<Entity>, mount: Option<Entity>, path: String, scene_state: (bool, u64)) {
+        self.holder = holder;
+        self.mount = mount;
+        self.path = path;
+        self.applied = Some(scene_state);
+    }
+
+    pub fn take_mount(&mut self) -> Option<Entity> {
+        self.mount.take()
+    }
+
+    pub fn held_path(&self) -> Option<&str> {
+        (!self.path.is_empty()).then_some(self.path.as_str())
+    }
+
+    pub fn clear_for_despawn(&mut self) {
+        self.holder = None;
+        self.mount = None;
+        self.path.clear();
+        self.applied = None;
+    }
+}
+
+fn file_name_lower(path: &str) -> Option<String> {
     let name = path.rsplit(['\\', '/']).next()?.to_ascii_lowercase();
+    (!name.is_empty()).then_some(name)
+}
+
+/// The eyepiece of the model at game path `path`, if the vanilla / 0.4.1 table has it.
+pub fn eyepiece(path: &str) -> Option<Eyepiece> {
+    let name = file_name_lower(path)?;
     // [observed: fnvtool nif decode, Fallout - Meshes.bsa, 2handrifle,
     // 2026-12-15] Rear rings in the merged AntiMaterialRifle:0 and
     // GaussRifle:0 shapes, after their local transforms. The disc sits
@@ -82,13 +245,145 @@ pub fn eyepiece(path: &str) -> Option<Eyepiece> {
         "gaussrifle.nif" | "1stpersongaussrifleunique.nif" => Some(([2.84, 13.439, -0.386], 1.37)),
         _ => None,
     };
-    let (centre, radius) = custom.or_else(|| TABLE.iter().find(|(n, _, _)| *n == name).map(|(_, c, r)| (*c, *r)))?;
-    Some(Eyepiece { centre: Vec3::from_array(centre), radius: radius * INSIDE, custom_only: custom.is_some() })
+    let (centre, radius) = custom
+        .or_else(|| TABLE.iter().find(|(n, _, _)| *n == name).map(|(_, c, r)| (*c, *r)))?;
+    Some(Eyepiece {
+        centre: Vec3::from_array(centre),
+        radius: radius * INSIDE,
+        custom_only: custom.is_some(),
+        forward: Vec3::X,
+        up: Vec3::Y,
+    })
 }
 
-/// The point that goes on the eye: behind the eyepiece along the barrel (+X).
+/// Calibrated stock and DLC optic poses available when Code Mods 0.5 is active.
+pub fn calibrated_optic(path: &str) -> Option<Eyepiece> {
+    let name = file_name_lower(path)?;
+    let (_, centre, radius, forward, up) = CALIBRATED_OPTICS.iter().find(|(n, ..)| *n == name)?;
+    Some(Eyepiece {
+        centre: Vec3::from_array(*centre),
+        radius: *radius * INSIDE,
+        custom_only: true,
+        forward: Vec3::from_array(*forward).normalize_or(Vec3::X),
+        up: Vec3::from_array(*up).normalize_or(Vec3::Y),
+    })
+}
+
+/// Validate and convert a model-local `"optic"` [`OpticAttachment`] into an [`Eyepiece`].
+pub fn eyepiece_from_attachment(att: OpticAttachment, custom_only: bool) -> Option<Eyepiece> {
+    let centre = Vec3::from_array(att.pos);
+    let raw_fwd = Vec3::from_array(att.forward);
+    let raw_up = Vec3::from_array(att.up);
+    if !(centre.is_finite()
+        && raw_fwd.is_finite()
+        && raw_up.is_finite()
+        && att.radius.is_finite()
+        && att.radius > 1e-4)
+    {
+        return None;
+    }
+    let forward = raw_fwd.try_normalize().unwrap_or(Vec3::X);
+    let mut right = forward.cross(raw_up);
+    if right.length_squared() < 1e-6 {
+        right = forward.any_orthonormal_vector();
+    } else {
+        right = right.normalize();
+    }
+    let up = right.cross(forward).normalize_or(Vec3::Y);
+    Some(Eyepiece {
+        centre,
+        radius: att.radius,
+        custom_only,
+        forward,
+        up,
+    })
+}
+
+/// Resolve an eyepiece gated by `active`, consulting a model-local `"optic"` definition,
+/// the vanilla/0.4.1 table, the 0.5 calibrated table, and cached dynamic geometry discovery.
+pub fn resolve_eyepiece_with(
+    path: &str,
+    active: bool,
+    custom_optic: Option<OpticAttachment>,
+    cache: &mut OpticCache,
+    discover: impl FnOnce() -> Option<geometry::DiscoveredOptic>,
+) -> Option<Eyepiece> {
+    let base = eyepiece(path);
+    if !active {
+        return base;
+    }
+    if let Some(att) = custom_optic {
+        let custom_only = !base.is_some_and(|e| !e.custom_only);
+        if let Some(e) = eyepiece_from_attachment(att, custom_only) {
+            return Some(e);
+        }
+    }
+    if let Some(e) = base {
+        return Some(e);
+    }
+    if let Some(e) = calibrated_optic(path) {
+        return Some(e);
+    }
+    let cache_key = path.to_ascii_lowercase();
+    if let Some(cached) = cache.get(&cache_key) {
+        return cached;
+    }
+    let discovered = discover().map(|d| Eyepiece {
+        centre: d.centre,
+        radius: d.radius * INSIDE,
+        custom_only: true,
+        forward: d.forward,
+        up: d.up,
+    });
+    cache.insert(cache_key, discovered);
+    discovered
+}
+
+/// Resolve an eyepiece from a live `fnv_codemod::phase5::Scene` and `GameData` VFS.
+///
+/// Preserves exact vanilla and 0.4.1 behavior whenever `scene.active()` is `false`.
+pub fn resolve_eyepiece(
+    path: &str,
+    scene: &nvf_play::codemod_p2a::fnv_codemod::phase5::Scene,
+    data: &nvf_assets::data::GameData,
+    cache: &mut OpticCache,
+) -> Option<Eyepiece> {
+    if !scene.active() {
+        return eyepiece(path);
+    }
+    let custom = scene.definition(path, "optic").map(|a| OpticAttachment {
+        pos: a.pos,
+        radius: a.radius,
+        forward: a.forward,
+        up: a.up,
+    });
+    resolve_eyepiece_with(path, true, custom, cache, || {
+        geometry::discover_optic_from_data(path, data)
+    })
+}
+
+/// Spawn a [`LensMount`] entity under the held first-person weapon `holder`.
+pub fn spawn_mount(commands: &mut Commands, holder: Entity, path: &str, e: Eyepiece) -> Entity {
+    let turn = e.mount_rotation();
+    let mount = commands
+        .spawn((
+            Name::new("Scope lens mount"),
+            LensMount { radius: e.radius },
+            Transform::from_translation(e.centre).with_rotation(turn),
+            Visibility::Inherited,
+        ))
+        .id();
+    commands.entity(holder).add_child(mount);
+    info!(
+        "scope lens: {path} eyepiece at ({:.2}, {:.2}, {:.2}), radius {:.2}",
+        e.centre.x, e.centre.y, e.centre.z, e.radius
+    );
+    mount
+}
+
+/// The point that goes on the eye: behind the eyepiece along the optic's forward axis.
 pub fn eye_point(e: &Eyepiece) -> Vec3 {
-    e.centre - Vec3::X * EYE_RELIEF
+    e.centre - e.forward.normalize_or(Vec3::X) * EYE_RELIEF
 }
 
 #[cfg(test)]
@@ -120,5 +415,101 @@ mod tests {
         let p = eye_point(&e);
         assert!(p.x < e.centre.x);
         assert_eq!((p.y, p.z), (e.centre.y, e.centre.z));
+    }
+
+    #[test]
+    fn phase5_calibrated_stock_and_dlc_models_are_gated_to_active_0_5() {
+        let models = [
+            "meshes\\weapons\\2handautomatic\\marksman.nif",
+            "meshes\\weapons\\2handautomatic\\marksmanaa.nif",
+            "meshes\\weapons\\1handpistol\\huntingrevolver.nif",
+            "meshes\\weapons\\1handpistol\\44magnumrevolver.nif",
+            "meshes\\weapons\\1handpistol\\44magnumrevolverheavyframe.nif",
+            "meshes\\weapons\\2handrifle\\cowboyrepeaterunique.nif",
+            "meshes\\nvdlc01\\weapons\\2handrifle\\nvdlc01weapholorifle.nif",
+            "meshes\\nvdlc05\\weapons\\2handautomatic\\nvdlc05bozarmachinegun.nif",
+            "meshes\\nvdlc05\\weapons\\1handpistol\\plasmadefender3.nif",
+            "meshes\\nvdlc04\\weapons\\2handlauncher\\nvdlc04redglare.nif",
+        ];
+        let mut cache = OpticCache::default();
+        for path in models {
+            // Vanilla and 0.4.1 keep them unmounted when 0.5 is inactive.
+            assert!(eyepiece(path).is_none(), "{path} leaked into vanilla/0.4.1 table");
+            assert!(resolve_eyepiece_with(path, false, None, &mut cache, || None).is_none());
+
+            // Active 0.5 resolves calibrated mount with custom_only = true.
+            let e = resolve_eyepiece_with(path, true, None, &mut cache, || None)
+                .unwrap_or_else(|| panic!("{path} missing 0.5 calibrated optic"));
+            assert!(e.custom_only);
+            assert!(e.radius > 0.5);
+            assert!(e.mount_rotation().is_normalized());
+        }
+    }
+
+    #[test]
+    fn custom_optic_definition_overrides_and_caches_unknowns_without_regen() {
+        let mut cache = OpticCache::default();
+        let att = OpticAttachment {
+            pos: [2.0, 11.0, -0.5],
+            radius: 1.25,
+            forward: [0.0, 0.0, 1.0],
+            up: [0.0, 1.0, 0.0],
+        };
+        // Custom definition overrides even a calibrated/table model.
+        let sniper = resolve_eyepiece_with(
+            "meshes\\weapons\\2handrifle\\sniperrifle.nif",
+            true,
+            Some(att),
+            &mut cache,
+            || panic!("must not run dynamic discovery when custom attachment exists"),
+        )
+        .unwrap();
+        assert_eq!(sniper.centre, Vec3::new(2.0, 11.0, -0.5));
+        assert_eq!(sniper.radius, 1.25);
+        assert!(!sniper.custom_only);
+        assert!((sniper.forward - Vec3::Z).length() < 1e-5);
+
+        // Unknown model caches dynamic discovery so subsequent resolves never re-scan.
+        let mut calls = 0usize;
+        let path = "meshes\\mods\\custom_rifle.nif";
+        let first = resolve_eyepiece_with(path, true, None, &mut cache, || {
+            calls += 1;
+            Some(geometry::DiscoveredOptic {
+                centre: Vec3::new(1.5, 10.2, 0.0),
+                radius: 1.0,
+                forward: Vec3::X,
+                up: Vec3::Y,
+                confidence: 0.95,
+                source: geometry::OpticSource::CircularTube,
+            })
+        })
+        .unwrap();
+        let second = resolve_eyepiece_with(path, true, None, &mut cache, || {
+            calls += 1;
+            None
+        })
+        .unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(first, second);
+        assert!((first.radius - 1.0 * INSIDE).abs() < 1e-6);
+    }
+
+    #[test]
+    fn scope_sync_state_tracks_hot_enable_revision_and_retire() {
+        let holder = Entity::from_bits(7);
+        let mut sync = ScopeSyncState::default();
+        assert!(sync.needs_sync(Some(holder), (false, 0)));
+        sync.record(Some(holder), None, "a.nif".into(), (false, 0));
+        // Steady inactive frame does no work even if revision ticks while inactive.
+        assert!(!sync.needs_sync(Some(holder), (false, 0)));
+        assert!(!sync.needs_sync(Some(holder), (false, 5)));
+        // Hot enable triggers sync; steady active frame does not.
+        assert!(sync.needs_sync(Some(holder), (true, 5)));
+        sync.record(Some(holder), Some(Entity::from_bits(9)), "a.nif".into(), (true, 5));
+        assert!(!sync.needs_sync(Some(holder), (true, 5)));
+        // Definition revision bump triggers reload.
+        assert!(sync.needs_sync(Some(holder), (true, 6)));
+        // Retire triggers release.
+        assert!(sync.needs_sync(Some(holder), (false, 6)));
     }
 }

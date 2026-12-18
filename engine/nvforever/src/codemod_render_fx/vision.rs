@@ -251,7 +251,7 @@ impl Sources<'_, '_> {
         let Projection::Perspective(lens) = projection else {
             return None;
         };
-        if size.min_element() == 0 || size.max_element() > 512 {
+        if size.min_element() == 0 || size.max_element() > fnv_codemod::phase3c::MAX_RTT_DIM_V05 {
             return None;
         }
         let focal = 0.5 * size.y as f32 / (0.5 * lens.fov).tan();
@@ -483,6 +483,10 @@ mod tests {
         assert_eq!(word & 1, 0);
         assert_eq!(f32::from_bits(word & 0xffff0000), 90.);
         assert!(f32::from_bits((word & 0xfffe) << 16) >= 110.);
+        let mut hi_res = Mask::new(UVec2::splat(1024));
+        hi_res.sphere(Vec3::Z * 100., 10., 512., Heat::Hot);
+        assert_eq!(hi_res.pixels[512 * 1024 + 512] & 1, 0);
+        assert_ne!(hi_res.pixels[512 * 1024 + 512], 0);
     }
 
     #[test]
@@ -499,7 +503,9 @@ mod tests {
             .init_resource::<Assets<StandardMaterial>>()
             .init_resource::<CodemodRenderFxState>()
             .insert_resource(bridge.clone())
-            .add_systems(Update, sync_render_fx);
+            // Run the same two stages as the game. The mask is built when
+            // the scheduler grants a render, after camera updates are applied.
+            .add_systems(Update, (sync_render_fx, schedule_camera_passes).chain());
         let owner = OwnerScope::new(
             SessionEpoch::FIRST,
             "vision",
