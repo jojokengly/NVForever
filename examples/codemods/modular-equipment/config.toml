@@ -1,0 +1,14 @@
+[workbench_hotkey]
+type = "text"
+default = "KeyK"
+description = "Default keyboard binding for toggling the Modular Loadout Workbench panel (also available via console ModEquip_Toggle)."
+
+[show_messages]
+type = "bool"
+default = true
+description = "Show a brief HUD toast when installing, swapping, or removing attachments."
+
+[auto_apply_on_equip]
+type = "bool"
+default = true
+description = "Automatically restore saved attachments, props, and equipment stats when equipping a weapon."

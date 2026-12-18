@@ -1,0 +1,40 @@
+id = "modular-equipment"
+name = "Modular Equipment Workbench"
+version = "0.6.0"
+api = "0.6"
+runtime = "luau"
+scripts = [
+    "modular_equipment.luau",
+    "workbench_catalog.luau",
+    "main.luau",
+]
+authors = ["NVForever Examples"]
+license = "MIT OR Apache-2.0"
+description = "Data-driven modular weapon attachment framework and interactive workbench UI using Code Mods API 0.6 (equipment.set/clear, scene.define, scene.bind prop, inventory consumption/return, per-weapon identity persistence, B42 dual-render scope compatibility)."
+function-prefix = "ModEquip_"
+permissions = [
+    "anim.play",
+    "config",
+    "events",
+    "game.read",
+    "game.write",
+    "input.bind",
+    "save",
+    "script.functions",
+    "ui",
+    "ui.menus",
+    "vfx.draw",
+]
+script-permissions = [
+    "anim.play",
+    "config",
+    "events",
+    "game.read",
+    "game.write",
+    "input.bind",
+    "save",
+    "script.functions",
+    "ui",
+    "ui.menus",
+    "vfx.draw",
+]

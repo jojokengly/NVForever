@@ -21,7 +21,8 @@ Rust guest API for NVForever code mods targeting `wasm32-wasip2`.
   `nvforever_codemod::jobs` (automatically ticked on `Event::Tick` and cleared on
   `on_shutdown` by `export_codemod_v04!`). Leave `v05` off in older guests so
   they do not import `nvforever:api@0.5.0`.
-- **API stability:** APIs `0.2`, `0.3`, `0.3.1`, `0.4`, and `0.5` are unstable
+- **API `0.6`**. Enable `features = ["v06"]` to use `v06::equipment` alongside the scene and job APIs. See the [equipment guide](../../docs/codemods/api-0.6.md).
+- **API stability:** APIs `0.2`, `0.3`, `0.3.1`, `0.4`, `0.5` and `0.6` are unstable
   until a named release freezes them; expect breaking changes between releases.
   API `0.1` is the frozen compatibility surface.
 

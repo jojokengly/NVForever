@@ -1,14 +1,16 @@
 # Author an NVForever code mod
 
+Read the [0.6 modular equipment guide](api-0.6.md) for per-weapon loadouts, grip targets and custom optics.
+
 > **Start here:** Read the [**Central Code Mods Knowledge Base**](KNOWLEDGE-BASE.md) for the complete architecture, API version matrix (`0.1`–`0.5`), 9-subsystem reference (including Surface Weather, Forge Studio, Thermal/NVG camera feeds, `0.5` live scene/optic bindings & cooperative jobs, Rhubarb Lip-Sync, Mod Velocity, and `0.4` motion/world extensions), Goal-to-API cookbook, and example mods.
 >
 > **Using an AI coding assistant?** Point it at [`docs/codemods/llms.txt`](llms.txt) or connect the zero-dependency [**Code Mods Authoring MCP Server**](../../tools/codemods/README.md) (`tools/codemods/mcp_server.py`).
 
 Choose the [Script Host](script-host.md) to write Luau/Lua with
 a text editor and the shipped tools. Use the [Rust SDK](rust-sdk.md) to build a
-WebAssembly component with typed access to API `0.1`, `0.2`, `0.3`, `0.3.1`, `0.4`, or `0.5`,
+WebAssembly component with typed access to API `0.1`, `0.2`, `0.3`, `0.3.1`, `0.4`, `0.5`, or `0.6`,
 including the visual and character motion tiers. API `0.1` is frozen; APIs `0.2`, `0.3`,
-`0.3.1`, `0.4` (`0.4.1` manifest alias), and `0.5` are unstable until a named release freezes them and may change between releases.
+`0.3.1`, `0.4` (`0.4.1` manifest alias), `0.5` and `0.6` are unstable until a named release freezes them and may change between releases.
 See [Surface weather](surface-weather.md) for the opt-in Luau extension for
 rain, puddles, snow, dust, moving fronts and local samples.
 See the [API 0.3 authoring guide](api-0.3.md) for
