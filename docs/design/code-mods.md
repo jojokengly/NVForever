@@ -111,9 +111,16 @@ packager reports what it left out. The existing size and file limits and path
 rules apply to the whole package, and an over-limit package stops with the
 largest files named.
 
-[design, #8191] `fnvtool codemod package` also makes no ZIP when a packed file
-has the content (size, then SHA-256) of a file in an official game or add-on
-archive, and lists every such file; empty files are ignored and there is no
+[design, #8191, #8661] `fnvtool codemod package` also makes no ZIP when a packed
+file has the content (size, then SHA-256) of a file in an official game or add-on
+archive, of one of those archives whole (a renamed `Update.bsa`), or of one of the
+game's own loose files, and lists every such file. The loose files are a fixed set
+looked for in the install: the official masters by name, `Video\FNVIntro.bik`,
+`Shaders\*.sdp` and the `.mp3` files under `Music\` and `Sound\songs\`
+[observed: docs/spec-notes/layer0-install.md, bink-films.md]; nothing else in
+`Data` is compared, so most loose mods never cause a refusal (an `.mp3` a modder
+added under those two music folders is compared too). Files under 128 bytes are
+not compared, so a short file of the mod's own cannot match by chance; there is no
 override. `codemod check --game-files` does the same over a folder, and the
 source template passes it at release time. Without a game it reports that game
 files were not checked. The launcher does not check downloads.
