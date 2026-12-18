@@ -10,7 +10,7 @@ use std::path::Path;
 use std::sync::OnceLock;
 use wasmtime::{component::Component, Engine};
 
-const WASMTIME_VERSION: &str = "51.0.1";
+const WASMTIME_VERSION: &str = "51.0.2";
 const CACHE_FORMAT: &[u8] = b"nvforever-codemod-cache-v4";
 const TAG_BYTES: usize = 32;
 pub const MAX_CACHE_BYTES: usize = 128 * 1024 * 1024;
@@ -122,13 +122,15 @@ impl Cache {
         Ok(read_bounded_handle(file, metadata, MAX_CACHE_BYTES)?)
     }
 
-    pub(crate) fn compile(&self, engine: &Engine, bytes: &[u8]) -> Result<(Component, bool)> {
+    pub(crate) fn compile(&self, engine: &Engine, api: crate::ApiVersion, bytes: &[u8]) -> Result<(Component, bool)> {
         let mut config = DefaultHasher::new();
         engine.precompile_compatibility_hash().hash(&mut config);
         let mut hash = Sha256::new();
         hash.update(CACHE_FORMAT);
         hash.update(WASMTIME_VERSION.as_bytes());
         hash.update(config.finish().to_le_bytes());
+        hash.update(api.as_str().as_bytes());
+        hash.update([0]);
         hash.update(bytes);
         let hash = hash.finalize();
         let name = hex::encode(hash);

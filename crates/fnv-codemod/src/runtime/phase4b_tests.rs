@@ -352,7 +352,7 @@ permissions = [{perms}]
         .unwrap()
     };
 
-    // Importing external-bridge with NEITHER token fails load at preflight (Â§6).
+    // Importing external-bridge with NEITHER token fails load at preflight (§6).
     let mut h = super::tests::host();
     let err = h
         .load(&make_manifest("eb-none", ""), &ws_wasm)

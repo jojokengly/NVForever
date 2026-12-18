@@ -42,7 +42,7 @@ fn parse_repository_and_explicit_handoff_arguments() {
         "Community/..",
         "Community/Foo.git",
         "Community\\CodeMods",
-        "CommunÃ­ty/CodeMods",
+        "Communíty/CodeMods",
         "Community/CodeMods?extra=1",
         "Community/CodeMods\n--other",
         "nvforever://add-source?github=Community/CodeMods&force=true",

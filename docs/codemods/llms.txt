@@ -1,16 +1,16 @@
-# NVForever Code Mods â€” AI Authoring Index (llms.txt)
+# NVForever Code Mods — AI Authoring Index (llms.txt)
 # Clean-room, sandboxed WebAssembly Component Model & Luau Script Host platform (API 0.1, 0.2, 0.3, 0.3.1, 0.4, 0.4.1, 0.5).
 
 ## Start Here (Central Hub & Live Types)
 - docs/codemods/KNOWLEDGE-BASE.md: Definitive central hub for humans & AI agents (stack selection, API matrix, 9-subsystem reference covering Forge Studio, Surface Weather, Thermal/NVG camera feeds, 0.5 scene/optic bindings & cooperative jobs, Rhubarb Lip-Sync, Velocity, 0.3.1 acoustics, 0.4 motion & world extensions, Goal-to-API cookbook, and example mods).
-- crates/fnv-codemod/assets/nvforever.d.luau: Complete typed Luau API declarations (0.1â€“0.5).
-- crates/fnv-codemod/src/capabilities.rs: Authoritative capability token table (48 tokens across 0.1â€“0.4).
+- crates/fnv-codemod/assets/nvforever.d.luau: Complete typed Luau API declarations (0.1–0.5).
+- crates/fnv-codemod/src/capabilities.rs: Authoritative capability token table (48 tokens across 0.1–0.4).
 
 ## Core Documentation
 - docs/codemods/README.md: Overview, installation layout, manifest basics, and Rhubarb Lip-Sync JSON format.
 - docs/codemods/api-0.3.md: Code Mods API 0.3 & 0.3.1 authoring guide (all 8 pillars, Forge Studio, acoustics, live toggle, vehicle axes, rig motion/morphs/voice).
 - docs/codemods/api-0.4.md: Code Mods API 0.4 authoring guide (0.3.1 superset, zero-ESP radio/music, custom VATS, cutscenes, destructibles, procedural textures/meshes, opt-in external bridge, streaming worlds, render/VFX, rig locomotion/proxies, dialogue scenes, Luau host, motion tier index).
-- docs/codemods/api-0.5.md: Code Mods API 0.5 authoring guide (v04 lifecycle + scene model/node/raycast inspection, model-bound cameras, mesh surface & direct ScopeLens/LensMount optic bindings, 1..=120Â° FOV / <= 2048 px adaptive RTT, cooperative jobs scheduler).
+- docs/codemods/api-0.5.md: Code Mods API 0.5 authoring guide (v04 lifecycle + scene model/node/raycast inspection, model-bound cameras, mesh surface & direct ScopeLens/LensMount optic bindings, 1..=120° FOV / <= 2048 px adaptive RTT, cooperative jobs scheduler).
 - docs/codemods/surfaces-05.md: Code Mods 0.5 renderer, adaptive pixel budget, and non-destructive surface/optic binding contract.
 - docs/codemods/optic-detection.md: Code Mods 0.5 model-space optic discovery and calibrated stock/DLC/dynamic NIF mounts.
 - docs/codemods/surface-weather.md: Opt-in Luau surface weather extension (moving fronts, regional masks, rain/puddles/snow/dust/flooding, impulses, cached samples).

@@ -369,11 +369,11 @@ fn precompiled_cache_tracks_bytes_and_rejects_modified_entries() {
     let two = fixture("", "", "", "", "nop");
     let cache = Cache::open(CacheTrust::ephemeral(root.path()).unwrap()).unwrap();
     let engine = engine().unwrap();
-    assert!(!cache.compile(engine, &one).unwrap().1);
+    assert!(!cache.compile(engine, crate::ApiVersion::V05, &one).unwrap().1);
     assert!(
         Cache::open(CacheTrust::ephemeral(root.path()).unwrap())
             .unwrap()
-            .compile(engine, &one)
+            .compile(engine, crate::ApiVersion::V05, &one)
             .unwrap()
             .1
     );
@@ -388,10 +388,12 @@ fn precompiled_cache_tracks_bytes_and_rejects_modified_entries() {
     let last = native.len() - 1;
     native[last] ^= 1;
     std::fs::write(entry, native).unwrap();
-    assert!(!cache.compile(engine, &one).unwrap().1);
-    assert!(!cache.compile(engine, &two).unwrap().1);
+    assert!(!cache.compile(engine, crate::ApiVersion::V05, &one).unwrap().1);
+    assert!(!cache.compile(engine, crate::ApiVersion::V05, &two).unwrap().1);
+    assert!(!cache.compile(engine, crate::ApiVersion::V06, &two).unwrap().1);
+    assert!(cache.compile(engine, crate::ApiVersion::V06, &two).unwrap().1);
     let no_fuel = Engine::new(&engine_config(false, false)).unwrap();
-    assert!(!cache.compile(&no_fuel, &one).unwrap().1);
+    assert!(!cache.compile(&no_fuel, crate::ApiVersion::V05, &one).unwrap().1);
 }
 
 /// #6194: with its key kept outside the cache, a later start (a new `CacheTrust` reading
@@ -406,13 +408,13 @@ fn persistent_cache_key_reuses_entries_across_starts() {
     let engine = engine().unwrap();
     let start = || Cache::open(CacheTrust::persistent(root.path(), &key_dir).unwrap()).unwrap();
     assert!(
-        !start().compile(engine, &wasm).unwrap().1,
+        !start().compile(engine, crate::ApiVersion::V05, &wasm).unwrap().1,
         "the first start compiles"
     );
     let key = std::fs::read(key_dir.join(KEY_FILE)).unwrap();
     assert_eq!(key.len(), 32);
     assert!(
-        start().compile(engine, &wasm).unwrap().1,
+        start().compile(engine, crate::ApiVersion::V05, &wasm).unwrap().1,
         "a later start reuses the entry"
     );
     assert_eq!(
@@ -425,12 +427,12 @@ fn persistent_cache_key_reuses_entries_across_starts() {
     let other =
         Cache::open(CacheTrust::persistent(root.path(), other_keys.path()).unwrap()).unwrap();
     assert!(
-        !other.compile(engine, &wasm).unwrap().1,
+        !other.compile(engine, crate::ApiVersion::V05, &wasm).unwrap().1,
         "another key's entry is a miss"
     );
-    assert!(other.compile(engine, &wasm).unwrap().1);
+    assert!(other.compile(engine, crate::ApiVersion::V05, &wasm).unwrap().1);
     assert!(
-        !start().compile(engine, &wasm).unwrap().1,
+        !start().compile(engine, crate::ApiVersion::V05, &wasm).unwrap().1,
         "the entry was replaced under the other key"
     );
 
@@ -445,7 +447,7 @@ fn persistent_cache_key_reuses_entries_across_starts() {
         host.cache
             .as_ref()
             .unwrap()
-            .compile(engine, &wasm)
+            .compile(engine, crate::ApiVersion::V05, &wasm)
             .unwrap()
             .1
     );
@@ -505,8 +507,8 @@ fn cache_rejects_cache_supplied_keys_linked_paths_and_oversize_entries() {
     let forged_key = [2; 32];
     let trusted = Cache::open(CacheTrust::ephemeral(root.path()).unwrap()).unwrap();
     let engine = engine().unwrap();
-    assert!(!trusted.compile(engine, &original).unwrap().1);
-    assert!(trusted.compile(engine, &original).unwrap().1);
+    assert!(!trusted.compile(engine, crate::ApiVersion::V05, &original).unwrap().1);
+    assert!(trusted.compile(engine, crate::ApiVersion::V05, &original).unwrap().1);
     std::fs::write(root.path().join("codemods.key"), forged_key).unwrap();
     let native = std::fs::read_dir(root.path().join("codemods"))
         .unwrap()
@@ -526,26 +528,26 @@ fn cache_rejects_cache_supplied_keys_linked_paths_and_oversize_entries() {
     hmac::Mac::update(&mut mac, &forged[32..]);
     forged[..32].copy_from_slice(&hmac::Mac::finalize(mac).into_bytes());
     std::fs::write(&native, &forged).unwrap();
-    assert!(!trusted.compile(engine, &original).unwrap().1);
-    assert!(trusted.compile(engine, &original).unwrap().1);
+    assert!(!trusted.compile(engine, crate::ApiVersion::V05, &original).unwrap().1);
+    assert!(trusted.compile(engine, crate::ApiVersion::V05, &original).unwrap().1);
 
     let alias = root.path().join("linked-native");
     let original_native = std::fs::read(&native).unwrap();
     std::fs::hard_link(&native, &alias).unwrap();
     assert!(
-        !trusted.compile(engine, &original).unwrap().1,
+        !trusted.compile(engine, crate::ApiVersion::V05, &original).unwrap().1,
         "a valid hard-linked artifact is a miss"
     );
     assert_eq!(std::fs::read(alias).unwrap(), original_native);
-    assert!(trusted.compile(engine, &original).unwrap().1);
+    assert!(trusted.compile(engine, crate::ApiVersion::V05, &original).unwrap().1);
     std::fs::OpenOptions::new()
         .write(true)
         .open(&native)
         .unwrap()
         .set_len(MAX_CACHE_BYTES as u64 + 1)
         .unwrap();
-    assert!(!trusted.compile(engine, &original).unwrap().1);
-    assert!(trusted.compile(engine, &original).unwrap().1);
+    assert!(!trusted.compile(engine, crate::ApiVersion::V05, &original).unwrap().1);
+    assert!(trusted.compile(engine, crate::ApiVersion::V05, &original).unwrap().1);
 
     let links = tempfile::tempdir().unwrap();
     let linked_root = links.path().join("linked-root");
@@ -577,7 +579,7 @@ fn cache_rejects_cache_supplied_keys_linked_paths_and_oversize_entries() {
 
     std::fs::remove_file(&native).unwrap();
     link_dir(links.path(), &native);
-    assert!(!trusted.compile(engine, &original).unwrap().1);
+    assert!(!trusted.compile(engine, crate::ApiVersion::V05, &original).unwrap().1);
     assert!(native.is_dir());
 }
 
@@ -873,9 +875,9 @@ fn raw_wasm_rejects_exceptions_and_gc_while_allowing_ordinary_components() {
 
     let exn_cache_dir = tempfile::tempdir().unwrap();
     let exn_cache = Cache::open(CacheTrust::ephemeral(exn_cache_dir.path()).unwrap()).unwrap();
-    assert!(exn_cache.compile(engine().unwrap(), &exn_wasm).is_err());
+    assert!(exn_cache.compile(engine().unwrap(), crate::ApiVersion::V05, &exn_wasm).is_err());
     assert!(exn_cache
-        .compile(engine().unwrap(), script_host::bundled())
+        .compile(engine().unwrap(), crate::ApiVersion::V05, script_host::bundled())
         .is_err());
 
     let gc_wasm = fixture("", "(type $s (struct))", "", "", "");
@@ -923,6 +925,7 @@ fn raw_wasm_rejects_exceptions_and_gc_while_allowing_ordinary_components() {
         Duration::from_secs(123),
     )
     .unwrap();
+    assert!(!h2.check(&ok_v02_pkg).unwrap().cache_hit);
     assert!(h2.check(&ok_v02_pkg).unwrap().cache_hit);
     h2.load(&ok_v02_pkg.manifest, &ok_wasm).unwrap();
     assert!(h2.gameplay_active("hello"));

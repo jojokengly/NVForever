@@ -111,7 +111,7 @@ pub const VISUAL_HOSTCALL_FUEL: usize = 16 * 1024;
 /// Per canonical transfer, with room for the full code-mod storage budget.
 const GAMEPLAY_HOSTCALL_FUEL: usize = 2 * 1024 * 1024;
 /// Per canonical transfer on the 0.4 motion tier: batches of actor poses and
-/// uploaded feature matrices (docs/design/code-mods-0.4-animation.md Â§5.2).
+/// uploaded feature matrices (docs/design/code-mods-0.4-animation.md §5.2).
 pub const MOTION_HOSTCALL_FUEL: usize = 4 * 1024 * 1024;
 pub const EPOCH_PERIOD: Duration = Duration::from_micros(500);
 /// A visual tick's target (about 1 ms): the frame's visual budget starts a mod's
@@ -546,7 +546,7 @@ pub struct Host {
     /// filling (`start_motion_capture`).
     tape: Option<Arc<crate::motion_capture::TapeHost>>,
     capture: Option<crate::motion_capture::Capture>,
-    /// The most motion instances a mod runs (the player's Code Mods â€º Motion budget â€º Motion instances).
+    /// The most motion instances a mod runs (the player's Code Mods › Motion budget › Motion instances).
     motion_workers: usize,
     host_jobs: jobs::HostJobRegistry,
     last_tick_dt: f32,
@@ -1109,7 +1109,7 @@ impl Host {
             self.engine
         };
         let (component, cache_hit) = match &self.cache {
-            Some(cache) => cache.compile(engine, bytes)?,
+            Some(cache) => cache.compile(engine, api, bytes)?,
             None if is_script_host => (script_host::component(engine)?, false),
             None => (Component::new(engine, bytes)?, false),
         };
@@ -1999,7 +1999,7 @@ impl Host {
     }
 
     /// Build a complete read-only Pillar 7 (`3G`) DevTools inspector snapshot:
-    /// per-mod CPU Âµs & fuel telemetry, `LayeredModifierRegistry` layers,
+    /// per-mod CPU µs & fuel telemetry, `LayeredModifierRegistry` layers,
     /// `OwnedHandleRegistry` counts, and `3D` `ModInterop` exports/subscriptions.
     pub fn devtools_snapshot(&self) -> crate::phase3g::DevToolsSnapshot {
         let mods = self

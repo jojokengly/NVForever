@@ -1,4 +1,4 @@
-//! Code Mods 0.3 Pillar 7 (`3G`: `dev-tools`) â€” Live Mod DevTools,
+//! Code Mods 0.3 Pillar 7 (`3G`: `dev-tools`) — Live Mod DevTools,
 //! `<100 ms` Hot-Reload File Watcher, `F8` `bevy_egui` Inspector, Sandboxed REPL,
 //! and 3D Wireframe Debug Gizmos (`engine/nvforever`).
 //!
@@ -260,7 +260,7 @@ impl Default for CodemodDevToolsState {
     }
 }
 
-/// The motion tier's cost for the profiler tab (code-mods-0.4-animation.md Â§11 M2).
+/// The motion tier's cost for the profiler tab (code-mods-0.4-animation.md §11 M2).
 #[derive(Clone, Debug, Default)]
 struct MotionSummary {
     spent: Duration,
@@ -1084,7 +1084,7 @@ fn draw_edit_mode_tab(
     phase3b: Option<&Phase3bBridge>,
     phase3g: Option<&Phase3gBridge>,
 ) {
-    ui.label("Live 3D Object Placement â€” select a codemod portal and nudge its X / Y / Z coordinates:");
+    ui.label("Live 3D Object Placement — select a codemod portal and nudge its X / Y / Z coordinates:");
     ui.add_space(6.0);
     ui.horizontal_wrapped(|ui| {
         ui.label("Step:");
@@ -1444,7 +1444,7 @@ fn draw_diagnostics_tab(ui: &mut egui::Ui, state: &mut CodemodDevToolsState) {
                     ui.colored_label(
                         color,
                         format!(
-                            "[{}] [{}] {} â€” {}",
+                            "[{}] [{}] {} — {}",
                             item.severity.label(),
                             item.category.label(),
                             item.resource,
@@ -1769,14 +1769,14 @@ fn draw_gizmos_tab(ui: &mut egui::Ui, state: &mut CodemodDevToolsState) {
     ui.checkbox(
         &mut state.gizmos.raycasts,
         format!(
-            "Raycasts (cyan/green segments + hit spheres) â€” {} active",
+            "Raycasts (cyan/green segments + hit spheres) — {} active",
             state.cached_raycast_count
         ),
     );
     ui.checkbox(
         &mut state.gizmos.capsules_and_agents,
         format!(
-            "Capsules & Agents (amber/gold A-Life & vehicles) â€” {} agents, {} vehicles",
+            "Capsules & Agents (amber/gold A-Life & vehicles) — {} agents, {} vehicles",
             state.cached_agents.len(),
             state.cached_vehicle_count
         ),
@@ -1792,7 +1792,7 @@ fn draw_gizmos_tab(ui: &mut egui::Ui, state: &mut CodemodDevToolsState) {
     ui.checkbox(
         &mut state.gizmos.triggers_and_reverb,
         format!(
-            "Triggers & Reverb Zones (sky-blue 3B portals & 3H reverb boxes/spheres) â€” {} portals, {} reverb",
+            "Triggers & Reverb Zones (sky-blue 3B portals & 3H reverb boxes/spheres) — {} portals, {} reverb",
             state.cached_portal_count, state.cached_reverb_count
         ),
     );

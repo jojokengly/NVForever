@@ -1,9 +1,9 @@
 
 # NVForever Code Mods source template
 
-Use GitHub's **Use this template â†’ Create a new repository** once this scaffold is
+Use GitHub's **Use this template → Create a new repository** once this scaffold is
 published as a template repository. For a repository created by hand, copy the
-contents of this directory to its root and enable **Settings â†’ General â†’
+contents of this directory to its root and enable **Settings → General →
 Template repository** to make your own copyable template.
 
 ## Publish a catalog
@@ -13,10 +13,10 @@ Template repository** to make your own copyable template.
 2. Put one or more code mods in `mods/<id>/`: Rust (`Cargo.toml` with one `cdylib`
    target, a committed `Cargo.lock`, and a `component` path in `codemod.toml`; the
    component must fit in 32 MiB after extraction) or Luau scripts (`runtime = "luau"`
-   (or `"script-host"`), `scripts = [...]` listing 1â€“32 `.lua`/`.luau` files of at most
+   (or `"script-host"`), `scripts = [...]` listing 1–32 `.lua`/`.luau` files of at most
    128 KiB each and 512 KiB in total, and optional `script-permissions` naming the subset
    of `permissions` the scripts exercise; an `api` up to `"0.6"` without motion-tier
-   permissions; no Cargo project â€” `--build` skips script mods). Each folder needs a
+   permissions; no Cargo project — `--build` skips script mods). Each folder needs a
    `codemod.toml` with the same ID as the folder. A package may also contain `config.toml`, `ui/`, `assets/`
    (the mod's own models, textures and sounds; hidden files, OS clutter and
    `.blend`/`.blend1`/`.psd`/`.bak` working files are left out and reported), a
@@ -24,7 +24,7 @@ Template repository** to make your own copyable template.
    optional are listed as required code mods. Use forward slashes in the manifest's
    `component` and `scripts` paths. List expected
    plugins by their portable .esp or .esm filenames.
-3. Set **Settings â†’ Secrets and variables â†’ Actions â†’ Variables** â†’
+3. Set **Settings → Secrets and variables → Actions → Variables** →
    `NVFOREVER_TOOL_REF` to the full commit SHA of the public NVForever revision
    that supplies `fnvtool codemod check` for your API version. It must be a revision
    whose `check` takes `--game-files`.
@@ -114,7 +114,7 @@ Not caught:
 
 ## Share an Add Source link
 
-In the NVForever launcher, open **Code Mods â†’ Manage sourcesâ€¦** and enter
+In the NVForever launcher, open **Code Mods → Manage sources…** and enter
 `OWNER/REPO`, then press Check and Add. Share a link with readers who have a protocol handler registered.
 
 - Launcher link `nvforever://add-source?github=OWNER/REPO`

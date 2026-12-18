@@ -279,7 +279,7 @@ pub struct Requirement {
 pub struct Limits {
     memory_mb: u32,
     /// Motion instances the mod may run at once (its instances keep no
-    /// per-actor state); 1 by default (code-mods-0.4-animation.md Â§19).
+    /// per-actor state); 1 by default (code-mods-0.4-animation.md §19).
     motion_workers: u8,
 }
 
@@ -430,7 +430,7 @@ impl Manifest {
             }
             Runtime::ScriptHost | Runtime::Luau => {
                 // The 0.4 motion tier requires a compiled Wasm component
-                // (code-mods-0.4-animation.md Â§5); all non-motion 0.4 pillars
+                // (code-mods-0.4-animation.md §5); all non-motion 0.4 pillars
                 // (radio, VATS/cinematics, destructibles, procedural, world)
                 // are available to Luau script mods.
                 for permission in manifest
