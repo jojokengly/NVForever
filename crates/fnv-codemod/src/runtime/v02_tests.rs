@@ -108,11 +108,7 @@ function-prefix = "LuaTwo_"
     for spelling in crate::API_VERSIONS {
         let parsed = Manifest::parse(&script.replace("api = \"0.2\"", &format!("api = {spelling:?}")));
         // The playground presentation extensions share the 0.4 WIT world.
-        let canonical = match *spelling {
-            "0.4.1" => "0.4",
-            other => other,
-        };
-        assert_eq!(parsed.unwrap().api_version().unwrap().as_str(), canonical);
+        assert_eq!(parsed.unwrap().api_version().unwrap().as_str(), *spelling);
     }
     let motion_in_luau = script
         .replace("api = \"0.2\"", "api = \"0.4\"")

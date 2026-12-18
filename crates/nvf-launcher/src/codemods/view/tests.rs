@@ -14,11 +14,14 @@ fn deep_link_opens_the_panel_with_the_repository_filled_in_and_fetches_nothing()
 #[test]
 fn incoming_link_waits_for_manual_source_entry() {
     let mut browser = Browser {
-        enter_source: Some("draft".into()),
+        panel: Some(Panel {
+            input: "draft".into(),
+            ..Panel::default()
+        }),
         ..Browser::default()
     };
     assert!(!browser.can_receive_cli());
-    browser.enter_source = None;
+    browser.panel = None;
     assert!(browser.can_receive_cli());
 }
 
