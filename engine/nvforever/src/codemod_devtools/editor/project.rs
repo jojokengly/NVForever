@@ -126,7 +126,31 @@ pub(super) struct Project {
     pub properties: properties::Tool,
     pub construction: construction::Tool,
     pub environment: environment::Tool,
+    #[serde(default)]
+    pub sockets: Vec<super::super::model_inspector::SocketDefinition>,
     pub next: u64,
+}
+impl Project {
+    pub fn upsert_socket(
+        &mut self,
+        socket: super::super::model_inspector::SocketDefinition,
+    ) -> Result<bool, String> {
+        let key = socket.normalized_key()?;
+        socket.to_attachment()?;
+        if let Some(existing) = self
+            .sockets
+            .iter_mut()
+            .find(|s| s.normalized_key().ok().as_ref() == Some(&key))
+        {
+            *existing = socket;
+            return Ok(true);
+        }
+        if self.sockets.len() >= 256 {
+            return Err("Socket definition limit (256) reached.".into());
+        }
+        self.sockets.push(socket);
+        Ok(false)
+    }
 }
 pub(super) fn area(scene: &Scene) -> String {
     let Some(loc) = scene.location.as_deref() else {
@@ -224,6 +248,17 @@ impl Project {
             }
             for obj in prefab {
                 obj.line(None)?;
+            }
+        }
+        if self.sockets.len() > 256 {
+            return Err("Too many model socket definitions".into());
+        }
+        let mut socket_keys = std::collections::BTreeSet::new();
+        for socket in &self.sockets {
+            let key = socket.normalized_key()?;
+            socket.to_attachment()?;
+            if !socket_keys.insert(key) {
+                return Err("Duplicate model socket definition".into());
             }
         }
         Ok(())
@@ -416,6 +451,10 @@ impl Project {
                 jobs.push(code)
             }
         }
+        for socket in &self.sockets {
+            socket.to_attachment()?;
+            jobs.push(socket.to_luau_statement());
+        }
         if jobs.len() > 256 {
             return Err("Split the project to fit the mod's 256-reference quota".into());
         }
@@ -525,5 +564,35 @@ mod tests {
                 && code.contains("cell=tonumber")
         );
         assert!(p.source("wrong").is_err());
+    }
+    #[test]
+    fn sockets_roundtrip_and_export_scene_define_statements() {
+        use super::super::super::model_inspector::{SocketDefinition, Vec3Data};
+        let mut p = Project::default();
+        let sock = SocketDefinition {
+            asset: "weapons/rifle.nif".into(),
+            name: "optic".into(),
+            pos: Vec3Data {
+                x: 0.0,
+                y: 8.5,
+                z: 2.25,
+            },
+            forward: Vec3Data {
+                x: 0.0,
+                y: 1.0,
+                z: 0.0,
+            },
+            up: Vec3Data {
+                x: 0.0,
+                y: 0.0,
+                z: 1.0,
+            },
+            radius: 1.0,
+        };
+        assert!(!p.upsert_socket(sock.clone()).unwrap());
+        assert!(p.upsert_socket(sock).unwrap());
+        assert_eq!(p.sockets.len(), 1);
+        let (code, _) = p.source("forge-studio").unwrap();
+        assert!(code.contains(r#"assert(scene.define("weapons/rifle.nif""#));
     }
 }

@@ -196,6 +196,14 @@ impl Editor {
         self.over_ui = ctx.is_pointer_over_egui() || ctx.egui_is_using_pointer();
         self.typing = ctx.egui_wants_keyboard_input();
     }
+    pub(super) fn import_socket_for_forge(
+        &mut self,
+        socket: super::model_inspector::SocketDefinition,
+    ) -> Result<(bool, String), String> {
+        let updated = self.studio.data.upsert_socket(socket)?;
+        self.studio.dirty = true;
+        Ok((updated, self.author.owner.clone()))
+    }
     pub(super) fn play_requested(&mut self) -> bool {
         if std::mem::take(&mut self.studio.play) {
             self.close();

@@ -1,12 +1,12 @@
 id = "forge-studio"
 name = "Forge Studio"
 version = "0.1.0"
-api = "0.3.1"
+api = "0.5"
 runtime = "luau"
 scripts = ["main.luau"]
 authors = ["NVForever Examples"]
 license = "MIT OR Apache-2.0"
 description = "Opt-in workspace for the live layout editor and exported rooms."
-permissions = ["events", "game.read", "game.write", "world.build", "content.define", "vehicles.control", "ai.control", "weather.write", "interop.call", "physics.write"]
-script-permissions = ["events", "game.read", "game.write", "world.build", "content.define", "vehicles.control", "ai.control", "weather.write", "interop.call", "physics.write"]
+permissions = ["events", "game.read", "game.write", "world.build", "content.define", "vehicles.control", "ai.control", "weather.write", "interop.call", "physics.write", "anim.play"]
+script-permissions = ["events", "game.read", "game.write", "world.build", "content.define", "vehicles.control", "ai.control", "weather.write", "interop.call", "physics.write", "anim.play"]
 function-prefix = "ForgeStudio_"

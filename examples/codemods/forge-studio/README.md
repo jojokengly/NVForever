@@ -18,6 +18,7 @@ Open **F8 → Edit Mode → Live world editor**. Under **Place**, choose `forge-
 - **Inspector** shows controls for the selected type. Session-only effects such as vehicle tuning, lights and material tint are for testing. Inventory, equipment, aggression and patrol changes support replay for stable placed references.
 - **Build** repeats a selected module as a wall, floor or ceiling. Duplicate a room shell and its settings, mark and link a one-way entrance, sculpt a runtime terrain patch or bake a walkable region and preview a path. Create a reverse portal for the return trip. These operations do not rewrite plugin terrain or navmesh files.
 - **Weather** edits named Surface Weather zones and masks, wind, snow, dust, pooling, lighting and fog. Solar hour adjusts the direction of sunlight. Flooding is visual. Motion guides show initial positions.
+- **Model Sockets (0.5)**: Use **F8 → Model Inspector** to inspect a weapon (`0x14`) or reference, tap/click the mesh to ray-pick a surface point, tune NIF-local `pos`, `forward`, `up`, and `radius` with live overrides, and either click **Send to Forge Studio** or paste the copied Luau `scene.define(...)` / JSON snippet under **Edit Mode → Project → Model Sockets (0.5)**. Imported sockets can be applied live to `forge-studio` and exported into `forge-layout.luau` during **Build ZIP**.
 
 ## Save, play and export
 

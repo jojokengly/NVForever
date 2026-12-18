@@ -33,6 +33,9 @@ enum Action {
     Validate,
     Build,
     Select(u64),
+    ImportSockets,
+    ApplySocket(usize),
+    RemoveSocket(usize),
 }
 #[derive(Clone)]
 struct Delta {
@@ -75,6 +78,7 @@ pub(super) struct Studio {
     last_error: String,
     build: Option<package::Build>,
     current_name: String,
+    socket_import: String,
 }
 pub(super) enum Placed {
     Live(Selection, Option<String>),
@@ -398,6 +402,55 @@ impl Studio {
                         }
                     }
                 });
+                ui.separator();
+                ui.collapsing(
+                    format!("Model Sockets (0.5) ({})", self.data.sockets.len()),
+                    |ui| {
+                        ui.weak("Import Luau scene.define(...) or JSON socket definitions for API 0.5 export.");
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.socket_import)
+                                .desired_rows(2)
+                                .desired_width(f32::INFINITY)
+                                .hint_text(
+                                    "Paste scene.define(\"relative/path.nif\",{name=\"optic\",...}) or JSON",
+                                ),
+                        );
+                        if ui.button("Import Sockets").clicked() {
+                            self.action = Some(Action::ImportSockets);
+                        }
+                        if !self.data.sockets.is_empty() {
+                            ui.separator();
+                            let sockets = self.data.sockets.clone();
+                            for (idx, sock) in sockets.iter().enumerate() {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.monospace(format!(
+                                        "{} :: {} ({:.2}, {:.2}, {:.2}) r={:.2}",
+                                        sock.asset,
+                                        sock.name,
+                                        sock.pos.x,
+                                        sock.pos.y,
+                                        sock.pos.z,
+                                        sock.radius
+                                    ));
+                                    if ui.small_button("Apply").clicked() {
+                                        self.action = Some(Action::ApplySocket(idx));
+                                    }
+                                    if ui.small_button("Copy Luau").clicked() {
+                                        ui.ctx().copy_text(sock.to_luau());
+                                    }
+                                    if ui.small_button("Copy JSON").clicked() {
+                                        if let Ok(json) = sock.to_json_pretty() {
+                                            ui.ctx().copy_text(json);
+                                        }
+                                    }
+                                    if ui.small_button("Remove").clicked() {
+                                        self.action = Some(Action::RemoveSocket(idx));
+                                    }
+                                });
+                            }
+                        }
+                    },
+                );
                 ui.separator();
                 if let Some(a) = self.data.areas.get(&self.area) {
                     egui::ScrollArea::vertical()
@@ -842,6 +895,37 @@ impl Studio {
             Action::Load(key) => {
                 let items = self.data.prefabs.get(&key).ok_or("Prefab missing")?.clone();
                 self.paste(items, at.pos)
+            }
+            Action::ImportSockets => {
+                let parsed = super::super::model_inspector::parse_socket_import(&self.socket_import)?;
+                let count = parsed.len();
+                for sock in parsed {
+                    self.data.upsert_socket(sock)?;
+                }
+                self.dirty = true;
+                return Ok(format!("Imported {count} model socket(s) into Forge project"));
+            }
+            Action::ApplySocket(idx) => {
+                let sock = self
+                    .data
+                    .sockets
+                    .get(idx)
+                    .ok_or("Socket entry no longer exists")?
+                    .clone();
+                let owner = &ed.author.owner;
+                author::eval(scene, owner, &sock.to_luau_statement())?;
+                return Ok(format!(
+                    "Applied {}/{} to active mod '{}'",
+                    sock.asset, sock.name, owner
+                ));
+            }
+            Action::RemoveSocket(idx) => {
+                if idx >= self.data.sockets.len() {
+                    return Err("Socket entry no longer exists".into());
+                }
+                let removed = self.data.sockets.remove(idx);
+                self.dirty = true;
+                return Ok(format!("Removed {}/{} from Forge project", removed.asset, removed.name));
             }
         }
         Ok(String::new())

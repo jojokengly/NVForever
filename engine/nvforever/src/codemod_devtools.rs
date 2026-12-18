@@ -6,6 +6,7 @@
 //! zero-cost-when-closed `PrimaryEguiContext` lifecycle + `drop_stale_view`).
 
 mod editor;
+mod model_inspector;
 
 use bevy::prelude::*;
 use bevy_egui::{egui, EguiContexts, EguiPrimaryContextPass};
@@ -18,6 +19,7 @@ use nvf_play::codemod_p3h::fnv_codemod::phase3g::{
     DevLogLevel, DevToolsSnapshot, ModRuntimeStatus, ReplRuntime,
 };
 use nvf_play::codemod_p3h::fnv_codemod::phase3h::{ReverbZoneShape, SimAgentState};
+use nvf_play::codemod_p3h::fnv_codemod::{DiagnosticSeverity, TierMetricSnapshot};
 use nvf_play::codemod_p3h::Phase3hBridge;
 use nvf_play::phys::PhysState;
 use nvf_play::script::ScriptState;
@@ -129,11 +131,21 @@ impl GizmoFlags {
 enum DevToolsTab {
     #[default]
     Profiler,
+    Diagnostics,
     Registries,
     Repl,
     Gizmos,
     Edit,
+    ModelInspector,
     Logs,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum DiagnosticFilter {
+    #[default]
+    All,
+    Conflicts,
+    Warnings,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -169,6 +181,10 @@ enum PendingAction {
         target_mod: Option<String>,
         source: String,
     },
+    ApplyForgeSocket {
+        owner: String,
+        source: String,
+    },
     ClearLogs,
 }
 
@@ -197,11 +213,13 @@ pub struct CodemodDevToolsState {
     repl_target_mod: Option<String>,
     repl_input: String,
     repl_history: Vec<ReplHistoryEntry>,
+    diag_filter: DiagnosticFilter,
     log_filter: LogFilter,
     text_scale: f32,
     edit_step: f32,
     edit_selected_portal: Option<u64>,
     cached_portals: Vec<nvf_play::codemod_p3b::DoorPortalRecord>,
+    model_inspector: model_inspector::ModelInspectorState,
     pending_actions: Vec<PendingAction>,
 }
 
@@ -230,11 +248,13 @@ impl Default for CodemodDevToolsState {
             repl_target_mod: None,
             repl_input: String::from("6 * 7"),
             repl_history: Vec::new(),
+            diag_filter: DiagnosticFilter::All,
             log_filter: LogFilter::All,
             text_scale: 1.0,
             edit_step: 25.0,
             edit_selected_portal: None,
             cached_portals: Vec::new(),
+            model_inspector: model_inspector::ModelInspectorState::default(),
             pending_actions: Vec::new(),
         }
     }
@@ -454,6 +474,8 @@ impl Plugin for CodemodDevToolsPlugin {
                     poll_hot_reload_and_actions_system,
                     evict_reloaded_assets.in_set(CodemodHotReloadEvictSet),
                     refresh_devtools_snapshot_system,
+                    model_inspector::sync_model_inspector_system,
+                    model_inspector::draw_model_inspector_gizmos_system,
                     draw_devtools_gizmos_system,
                 )
                     .chain()
@@ -775,6 +797,19 @@ fn poll_hot_reload_and_actions_system(
                     }
                 }
             }
+            PendingAction::ApplyForgeSocket { owner, source } => {
+                match nvf_play::codemods::eval_layout(script, sim, &owner, &source) {
+                    Ok(res) if res.ok => {
+                        state.model_inspector.status = format!("Sent & applied socket to Forge owner '{owner}'.");
+                    }
+                    Ok(res) => {
+                        state.model_inspector.status = format!("Saved to Forge; live apply on '{owner}' skipped: {}", res.output);
+                    }
+                    Err(err) => {
+                        state.model_inspector.status = format!("Saved to Forge; live apply failed: {err}");
+                    }
+                }
+            }
             PendingAction::ClearLogs => {
                 if let Some(p3g) = phase3g.as_deref() {
                     p3g.clear_logs();
@@ -867,13 +902,19 @@ fn refresh_devtools_snapshot_system(
         });
 }
 
+type DevToolsBridges<'w> = (
+    Option<Res<'w, Phase3bBridge>>,
+    Option<Res<'w, nvf_play::codemod_p3c::Phase3cBridge>>,
+    Option<Res<'w, Phase3gBridge>>,
+);
+
 fn draw_devtools_window_system(
     mut editor: ResMut<editor::Editor>,
     mut contexts: EguiContexts,
     panel: Res<crate::tool_panel::ToolPanel>,
     config: Res<CodemodDevToolsConfig>,
     mut state: ResMut<CodemodDevToolsState>,
-    (phase3b, phase3g): (Option<Res<Phase3bBridge>>, Option<Res<Phase3gBridge>>),
+    (phase3b, phase3c, phase3g): DevToolsBridges,
     launch: Option<Res<Launch>>,
 ) -> Result {
     let watching = launch.as_deref().is_none_or(Launch::file_reload);
@@ -938,10 +979,21 @@ fn draw_devtools_window_system(
             // DevTools tabs
             ui.horizontal_wrapped(|ui| {
                 ui.selectable_value(&mut state.tab, DevToolsTab::Profiler, "Profiler");
+                let diag_totals = &state.cached_snapshot.diagnostics.totals;
+                let diag_label = if diag_totals.total_conflicts > 0 || diag_totals.total_warnings > 0 {
+                    format!(
+                        "Diagnostics ({}C/{}W)",
+                        diag_totals.total_conflicts, diag_totals.total_warnings
+                    )
+                } else {
+                    "Diagnostics".to_string()
+                };
+                ui.selectable_value(&mut state.tab, DevToolsTab::Diagnostics, diag_label);
                 ui.selectable_value(&mut state.tab, DevToolsTab::Registries, "Registries");
                 ui.selectable_value(&mut state.tab, DevToolsTab::Repl, "REPL");
                 ui.selectable_value(&mut state.tab, DevToolsTab::Gizmos, "Gizmos");
                 ui.selectable_value(&mut state.tab, DevToolsTab::Edit, "Edit Mode");
+                ui.selectable_value(&mut state.tab, DevToolsTab::ModelInspector, "Model Inspector");
                 ui.selectable_value(&mut state.tab, DevToolsTab::Logs, "Logs");
             });
 
@@ -949,6 +1001,7 @@ fn draw_devtools_window_system(
 
             match state.tab {
                 DevToolsTab::Profiler => draw_profiler_tab(ui, &mut state),
+                DevToolsTab::Diagnostics => draw_diagnostics_tab(ui, &mut state),
                 DevToolsTab::Registries => draw_registries_tab(ui, &state),
                 DevToolsTab::Repl => draw_repl_tab(ui, &config, &mut state),
                 DevToolsTab::Gizmos => draw_gizmos_tab(ui, &mut state),
@@ -961,10 +1014,44 @@ fn draw_devtools_window_system(
                         draw_edit_mode_tab(ui, &mut state, phase3b.as_deref(), phase3g.as_deref());
                     });
                 }
+                DevToolsTab::ModelInspector => {
+                    model_inspector::draw_model_inspector_tab(ui, &mut state, phase3c.as_deref());
+                }
                 DevToolsTab::Logs => draw_logs_tab(ui, &mut state, phase3g.as_deref()),
             }
         });
 
+    if let Some(sync) = state.model_inspector.pending_forge_sync.take() {
+        let stmt = sync.socket.to_luau_statement();
+        let asset = sync.socket.asset.clone();
+        let name = sync.socket.name.clone();
+        match editor.import_socket_for_forge(sync.socket) {
+            Ok((updated, owner)) => {
+                let verb = if updated { "Updated" } else { "Added" };
+                let has_v05_owner = !owner.is_empty()
+                    && state.cached_snapshot.mods.iter().any(|m| {
+                        m.mod_id == owner
+                            && m.runtime.is_script()
+                            && m.status == ModRuntimeStatus::Active
+                            && m.api >= nvf_play::codemod_p2a::fnv_codemod::ApiVersion::V05
+                    });
+                if sync.apply_live && has_v05_owner {
+                    state
+                        .pending_actions
+                        .push(PendingAction::ApplyForgeSocket { owner, source: stmt });
+                } else {
+                    state.model_inspector.status = format!(
+                        "{verb} '{asset}/{name}' in Forge Studio project (Edit Mode -> Project -> Model Sockets)."
+                    );
+                }
+            }
+            Err(err) => {
+                state.model_inspector.status = format!("Forge Studio import failed: {err}");
+            }
+        }
+    }
+    state.model_inspector.pointer_over_ui =
+        ctx.is_pointer_over_egui() || ctx.egui_wants_pointer_input();
     editor.focus(ctx);
     Ok(())
 }
@@ -1114,6 +1201,8 @@ fn draw_profiler_tab(ui: &mut egui::Ui, state: &mut CodemodDevToolsState) {
             state.capture_click = Some(CAPTURE_SECONDS);
         }
 
+        draw_per_tier_fuel_section(ui, &state.cached_snapshot);
+
         // Show any active fault diagnostics clearly in red.
         for m in &mods {
             if let ModRuntimeStatus::Faulted(reason) = &m.status {
@@ -1125,6 +1214,267 @@ fn draw_profiler_tab(ui: &mut egui::Ui, state: &mut CodemodDevToolsState) {
             }
         }
     });
+}
+
+fn format_tier_cell(t: &TierMetricSnapshot) -> String {
+    if !t.active && t.calls == 0 {
+        return "-".into();
+    }
+    let tag = if t.faulted { "!" } else { "" };
+    format!(
+        "{:.0}us / {}k{}",
+        t.avg_us,
+        t.total_fuel / 1000,
+        tag
+    )
+}
+
+fn draw_per_tier_fuel_section(ui: &mut egui::Ui, snap: &DevToolsSnapshot) {
+    let diag = &snap.diagnostics;
+    if diag.mods.is_empty() {
+        return;
+    }
+    ui.add_space(8.0);
+    egui::CollapsingHeader::new("Per-Tier Guest Fuel & Init Profile (0.5.4)")
+        .default_open(false)
+        .show(ui, |ui| {
+            egui::Grid::new("codemod_per_tier_grid")
+                .striped(true)
+                .spacing([10.0, 4.0])
+                .show(ui, |ui| {
+                    for h in [
+                        "Mod", "Init", "Gameplay", "Visual", "Audio", "Motion", "Hooks/Fns",
+                        "Throttle",
+                    ] {
+                        ui.strong(h);
+                    }
+                    ui.end_row();
+                    for m in &diag.mods {
+                        ui.label(&m.mod_id);
+                        ui.monospace(format!("{:.0}us/{}k", m.init_us, m.init_fuel / 1000));
+                        ui.monospace(format_tier_cell(&m.gameplay));
+                        ui.monospace(format_tier_cell(&m.visual));
+                        ui.monospace(format_tier_cell(&m.audio));
+                        ui.monospace(format_tier_cell(&m.motion));
+                        ui.monospace(format!(
+                            "{}/{}/{}",
+                            m.hook_calls, m.function_calls, m.interop_calls
+                        ));
+                        ui.monospace(format!(
+                            "{}/{}",
+                            m.fuel_throttled_frames, m.jobs.fuel_guarded_ticks
+                        ));
+                        ui.end_row();
+                    }
+                });
+        });
+}
+
+fn budget_bar(ui: &mut egui::Ui, used: usize, cap: usize, label: String) {
+    let frac = if cap > 0 {
+        (used as f32 / cap as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let bar = egui::ProgressBar::new(frac).desired_width(82.0).text(label);
+    let bar = if frac >= 0.8 {
+        bar.fill(egui::Color32::from_rgb(220, 130, 50))
+    } else {
+        bar
+    };
+    ui.add(bar);
+}
+
+fn draw_diagnostics_tab(ui: &mut egui::Ui, state: &mut CodemodDevToolsState) {
+    let diag = &state.cached_snapshot.diagnostics;
+    let t = &diag.totals;
+
+    ui.horizontal_wrapped(|ui| {
+        ui.monospace(format!(
+            "Mods: {}/{} active ({} faulted)",
+            t.active_mods, t.total_mods, t.faulted_mods
+        ));
+        ui.separator();
+        ui.monospace(format!(
+            "Mem: {:.1}/{:.1} MiB",
+            t.memory_used_bytes as f64 / (1024.0 * 1024.0),
+            t.memory_cap_bytes as f64 / (1024.0 * 1024.0),
+        ));
+        ui.separator();
+        ui.monospace(format!(
+            "Handles: {}/{}  Layers: {}/{}  Jobs: {}/{}",
+            t.owned_handles,
+            t.owned_handles_cap,
+            t.modifier_layers,
+            t.modifier_layers_cap,
+            t.active_jobs,
+            t.active_jobs_cap,
+        ));
+        ui.separator();
+        ui.monospace(format!(
+            "Frame: {:.0} us ({}k fuel)",
+            t.total_frame_us,
+            t.total_frame_fuel_used / 1000
+        ));
+    });
+    ui.separator();
+
+    egui::ScrollArea::vertical()
+        .id_salt("codemod_diagnostics_scroll")
+        .max_height(310.0)
+        .show(ui, |ui| {
+            egui::CollapsingHeader::new(format!(
+                "Per-Mod Resource Budgets & Usage ({} mods)",
+                diag.mods.len()
+            ))
+            .default_open(true)
+            .show(ui, |ui| {
+                if diag.mods.is_empty() {
+                    ui.label("No code mods loaded.");
+                    return;
+                }
+                egui::Grid::new("codemod_budgets_grid")
+                    .striped(true)
+                    .spacing([8.0, 4.0])
+                    .show(ui, |ui| {
+                        for h in [
+                            "Mod", "Memory", "Storage", "Handles", "Layers", "Jobs", "Work/Tick",
+                            "Conflicts",
+                        ] {
+                            ui.strong(h);
+                        }
+                        ui.end_row();
+                        for m in &diag.mods {
+                            ui.label(&m.mod_id);
+                            budget_bar(
+                                ui,
+                                m.memory_used_bytes,
+                                m.memory_cap_bytes,
+                                format!(
+                                    "{:.1}/{:.0}M",
+                                    m.memory_used_bytes as f64 / (1024.0 * 1024.0),
+                                    m.memory_cap_bytes as f64 / (1024.0 * 1024.0),
+                                ),
+                            );
+                            budget_bar(
+                                ui,
+                                m.storage_bytes,
+                                m.storage_cap_bytes,
+                                format!("{}K", m.storage_bytes / 1024),
+                            );
+                            ui.monospace(format!("{}/{}", m.owned_handles, m.owned_handles_cap));
+                            ui.monospace(format!("{}/{}", m.modifier_layers, m.modifier_layers_cap));
+                            ui.monospace(format!("{}/{}", m.active_jobs, m.active_jobs_cap));
+                            ui.monospace(format!(
+                                "{}/{}",
+                                m.jobs.work_last_tick, m.jobs.work_quota_per_tick
+                            ));
+                            let color = if m.conflict_count > 0 {
+                                egui::Color32::from_rgb(255, 110, 110)
+                            } else if m.warning_count > 0 {
+                                egui::Color32::from_rgb(245, 200, 90)
+                            } else {
+                                egui::Color32::from_rgb(130, 235, 165)
+                            };
+                            ui.colored_label(
+                                color,
+                                format!("{}C / {}W", m.conflict_count, m.warning_count),
+                            );
+                            ui.end_row();
+                        }
+                    });
+            });
+
+            ui.add_space(6.0);
+            egui::CollapsingHeader::new(format!(
+                "Cross-Mod Conflicts & Diagnostics ({}C / {}W / {} total)",
+                t.total_conflicts,
+                t.total_warnings,
+                diag.diagnostics.len()
+            ))
+            .default_open(true)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut state.diag_filter, DiagnosticFilter::All, "All");
+                    ui.selectable_value(
+                        &mut state.diag_filter,
+                        DiagnosticFilter::Conflicts,
+                        "Conflicts",
+                    );
+                    ui.selectable_value(
+                        &mut state.diag_filter,
+                        DiagnosticFilter::Warnings,
+                        "Warnings",
+                    );
+                });
+                let mut shown = 0usize;
+                for item in &diag.diagnostics {
+                    let keep = match state.diag_filter {
+                        DiagnosticFilter::All => true,
+                        DiagnosticFilter::Conflicts => item.severity == DiagnosticSeverity::Conflict,
+                        DiagnosticFilter::Warnings => {
+                            matches!(
+                                item.severity,
+                                DiagnosticSeverity::Conflict | DiagnosticSeverity::Warning
+                            )
+                        }
+                    };
+                    if !keep {
+                        continue;
+                    }
+                    shown += 1;
+                    let color = match item.severity {
+                        DiagnosticSeverity::Conflict => egui::Color32::from_rgb(255, 110, 110),
+                        DiagnosticSeverity::Warning => egui::Color32::from_rgb(245, 200, 90),
+                        DiagnosticSeverity::Info => egui::Color32::from_rgb(185, 210, 230),
+                    };
+                    ui.colored_label(
+                        color,
+                        format!(
+                            "[{}] [{}] {} — {}",
+                            item.severity.label(),
+                            item.category.label(),
+                            item.resource,
+                            item.summary
+                        ),
+                    );
+                }
+                if shown == 0 {
+                    ui.label("No cross-mod conflicts or budget warnings detected.");
+                }
+            });
+
+            ui.add_space(6.0);
+            egui::CollapsingHeader::new(format!(
+                "Active Cooperative Jobs ({})",
+                diag.active_jobs.len()
+            ))
+            .default_open(!diag.active_jobs.is_empty())
+            .show(ui, |ui| {
+                if diag.active_jobs.is_empty() {
+                    ui.label("No active host-scheduled cooperative jobs.");
+                } else {
+                    egui::Grid::new("codemod_jobs_grid")
+                        .striped(true)
+                        .spacing([10.0, 4.0])
+                        .show(ui, |ui| {
+                            for h in ["Mod", "Job", "Prio", "Status", "Steps", "Work"] {
+                                ui.strong(h);
+                            }
+                            ui.end_row();
+                            for job in &diag.active_jobs {
+                                ui.label(&job.mod_id);
+                                ui.monospace(&job.name);
+                                ui.monospace(job.priority.to_string());
+                                ui.label(job.status.label());
+                                ui.monospace(job.steps_run.to_string());
+                                ui.monospace(job.work_units.to_string());
+                                ui.end_row();
+                            }
+                        });
+                }
+            });
+        });
 }
 
 /// Seconds the profiler's Record button captures.

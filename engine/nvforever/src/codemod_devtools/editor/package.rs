@@ -328,6 +328,7 @@ fn grants(m: &Manifest, source: &str) -> Result<(), String> {
         ("spatial", "game.read"),
         ("assets", "assets.preload"),
         ("dialogue", "dialogue.write"),
+        ("scene", "game.read"),
     ] {
         let suffix = if module.contains('.') { "(" } else { "." };
         let pattern = format!("{module}{suffix}");
@@ -361,6 +362,46 @@ fn grants(m: &Manifest, source: &str) -> Result<(), String> {
             if source.contains(&format!("{method}(")) {
                 return Err(format!("{method} · API {} < 0.3.1", m.api));
             }
+        }
+    }
+    if api < cm::ApiVersion::V05 {
+        for method in [
+            "scene.bind", "scene.unbind", "scene.bound",
+            "scene.model",
+            "scene.nodes",
+            "scene.node",
+            "scene.find",
+            "scene.define",
+            "scene.undefine",
+            "scene.raycast",
+            "scene.unwatch",
+        ] {
+            if source.contains(&format!("{method}(")) {
+                return Err(format!("{method} · API {} < 0.5", m.api));
+            }
+        }
+    }
+    if source.contains("jobs.") && api < cm::ApiVersion::V05 {
+        return Err(format!("jobs · API {} < 0.5", m.api));
+    }
+    if source.contains("jobs.spawn(") && !m.permissions.contains("events") && !source.contains("auto_subscribe_tick") {
+        missing.insert("events");
+    }
+    for op in ["scene.bind(", "scene.unbind(", "scene.bound("] {
+        for (idx,_) in source.match_indices(op) {
+            let arg=raw[idx+op.len()..].trim_start();
+            let token=if arg.starts_with("\"prop\"") || arg.starts_with("'prop'") {
+                "vfx.draw"
+            } else if arg.starts_with(['\'','"']) || !m.permissions.contains("vfx.draw") {
+                "render.rtt"
+            } else {continue};
+            if !m.permissions.contains(token){missing.insert(token);}
+        }
+    }
+    if source.contains("scene.define(") || source.contains("scene.undefine(") {
+        cm::capabilities::validate_permission(api, "anim.play").map_err(err)?;
+        if !m.permissions.contains("anim.play") {
+            missing.insert("anim.play");
         }
     }
     for (at, _) in source.match_indices("mod_interop.call_mod(") {
@@ -400,9 +441,12 @@ fn snapshot(folder: &Path, owner: &str, source: &str) -> Result<Snapshot, String
     if m.id != owner
         || !leaf(owner)
         || !m.runtime.is_script()
-        || !matches!(m.api.as_str(), "0.1" | "0.2" | "0.3" | "0.3.1")
+        || !matches!(
+            m.api.as_str(),
+            "0.1" | "0.2" | "0.3" | "0.3.1" | "0.4" | "0.5"
+        )
     {
-        return Err(tr("Choose the matching Luau package on API 0.1 through 0.3.1.").into());
+        return Err(tr("Choose the matching Luau package on API 0.1 through 0.5.").into());
     }
     if source.trim().is_empty() || source.len() > cm::MAX_SCRIPT_BYTES || source.contains('\0') {
         return Err(tr("Expected a nonempty Forge script of at most 128 KiB.").into());
@@ -1007,6 +1051,19 @@ after = []
         for token in ["events", "interop.call", "game.write"] {
             assert!(e.contains(token), "{token}");
         }
+    }
+
+    #[test]
+    fn scene_define_requires_v05_game_read_and_anim_play() {
+        let mut m = Manifest::parse(META).unwrap();
+        let code = r#"assert(scene.define("weapons/rifle.nif", {name="optic",pos={x=0,y=1,z=2},forward={x=0,y=1,z=0},up={x=0,y=0,z=1},radius=1}))"#;
+        assert!(grants(&m, code).unwrap_err().contains("0.5"));
+        m.api = "0.5".into();
+        let e = grants(&m, code).unwrap_err();
+        assert!(e.contains("game.read") && e.contains("anim.play"), "{e}");
+        m.permissions.insert("game.read".into());
+        m.permissions.insert("anim.play".into());
+        grants(&m, code).unwrap();
     }
 }
 
