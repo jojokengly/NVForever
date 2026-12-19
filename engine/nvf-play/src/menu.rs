@@ -436,7 +436,7 @@ pub(crate) fn open_menus(
     mut fresh: ResMut<FreshMenu>,
     animated: (Option<ResMut<crate::doors::Doors>>, Option<ResMut<crate::container_anim::ContainerOpening>>),
     (after, tweaks, mut corner): CombatGate,
-    mut live: Option<ResMut<LiveMenu>>,
+    (mut live, pip): (Option<ResMut<LiveMenu>>, Option<Res<crate::pipboy::PipBoy>>),
 ) {
     let mut script = script.map(|s| s.into_inner());
     let steal = steals.read().last().copied();
@@ -553,7 +553,16 @@ pub(crate) fn open_menus(
                 Ok(m)
             })
         }
-        (None, None) => MenuModel::open_inventory(&mut sim.world),
+        (None, None) => MenuModel::open_inventory(&mut sim.world).and_then(|mut m| {
+            // Seed the initial category from the active Pip-Boy ITEMS tab so opening the
+            // Pip-Boy never flashes `Category::All` (e.g. Apparel under Weapons) during the
+            // raise animation before `pipboy::items::keys` runs [design].
+            let tab = pip.as_deref().map_or(0, |p| p.tabs[crate::pipboy::Page::Items as usize]);
+            let category = crate::pipboy::items::TABS[tab.min(crate::pipboy::items::TABS.len() - 1)];
+            m.category[Side::Player as usize] = category;
+            m.refresh(&mut sim.world)?;
+            Ok(m)
+        }),
     };
     match opened {
         Ok(mut m) => {

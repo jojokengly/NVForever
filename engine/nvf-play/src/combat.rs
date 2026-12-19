@@ -4637,6 +4637,34 @@ pub fn shown_dt(c: &Combat, mut script: Option<&mut ScriptState>, sim: &mut SimS
     with_world(rt, sim, |rt| shown_dt_of(&mut rt.game, target, dt))
 }
 
+/// The Damage Resistance the Pip-Boy shows for `target` in Fallout 3 mode: worn armour DR
+/// (scaled by Fallout 3's linear `fArmorRatingBase..=fArmorRatingMax` curve when in native
+/// Fallout 3) plus the actor's own DamageResist (AV 18), capped at `fMaxArmorRating` (85%).
+pub fn shown_dr(c: &Combat, script: Option<&mut ScriptState>, sim: &mut SimState, target: FormId) -> f32 {
+    let is_fo3 = script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.is_fallout3());
+    if is_fo3 {
+        let (base, max, cap) = script
+            .as_deref()
+            .and_then(|s| s.rt.as_ref())
+            .map_or((0.20f32, 1.0f32, 85.0f32), |rt| {
+                (
+                    rt.game.world.setting_f32("fArmorRatingBase").unwrap_or(0.20),
+                    rt.game.world.setting_f32("fArmorRatingMax").unwrap_or(1.0),
+                    rt.game.world.setting_f32("fMaxArmorRating").unwrap_or(85.0),
+                )
+            });
+        let worn = worn_armor(&c.forms, sim, target);
+        let armor_dr: f32 = worn
+            .iter()
+            .filter_map(|(id, cond)| Some((c.forms.armor.get(id)?, *cond)))
+            .map(|(a, cond)| (a.dr_raw as f32 / 100.0) * (base + (max - base) * cond.clamp(0.0, 1.0)).max(0.0))
+            .sum();
+        let own_dr = actor_av(script, sim, target, 18).unwrap_or(0.0);
+        return (armor_dr + own_dr).clamp(0.0, cap);
+    }
+    target_armor(c, script, sim, target).1
+}
+
 /// [`blast_entry_ops`] in the played world; without a script runtime, none.
 fn blast_perks(script: Option<&mut ScriptState>, sim: &mut SimState, cause: Option<Cause>, target: FormId) -> (damage::EntryOps, damage::EntryOps) {
     let Some(rt) = script.and_then(|s| s.rt.as_mut()) else { return Default::default() };

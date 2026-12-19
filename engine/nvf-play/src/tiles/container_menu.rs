@@ -98,7 +98,16 @@ pub(super) const PATHS: Paths = Paths {
 /// rows' template with the two children written; a file a mod restructured keeps the hand-built menu whole. Worked out once a frame
 /// ([`ContainerTiles::menu`]).
 pub fn built(ui: &Ui) -> Tiled {
-    let mut paths: Vec<String> = [CONTAINER_MENU, BACKGROUND, SUBTITLE, WEIGHT, ARROW, ICON, CARD, TAKE_ALL, EXIT].iter().map(|s| (*s).to_string()).collect();
+    built_for(ui, false)
+}
+
+/// [`built`] for FNV (`fallout3 == false`, unchanged) or native Fallout 3 (`fallout3 == true`,
+/// where `CM_Subtitle` and FNV-only `item_stats_display.xml` cards are absent).
+pub fn built_for(ui: &Ui, fallout3: bool) -> Tiled {
+    let mut paths: Vec<String> = [CONTAINER_MENU, BACKGROUND, WEIGHT, ARROW, ICON, CARD, TAKE_ALL, EXIT].iter().map(|s| (*s).to_string()).collect();
+    if !fallout3 {
+        paths.push(SUBTITLE.to_string());
+    }
     paths.extend([TAKE_ALL, EXIT].map(|b| format!("{b}/button_text")));
     paths.extend(TITLES.iter().map(|s| (*s).to_string()));
     for list_path in LISTS {
@@ -107,10 +116,7 @@ pub fn built(ui: &Ui) -> Tiled {
             paths.push(format!("{list_path}/{}/{piece}", list::SCROLLBAR));
         }
     }
-    paths.extend(super::item_card::CARDS.iter().chain(&[super::item_card::EFFECTS, super::item_card::CONDITION_ARROWS, super::item_card::CONDITION_METER, super::item_card::CONDITION_METER_IMAGE]).map(|c| format!("{CARD}/{c}")));
-    for card in super::item_card::CARDS.iter().chain(&[super::item_card::EFFECTS]) {
-        paths.extend(super::item_card::CARD_TEXTS.map(|t| format!("{CARD}/{card}/{t}")));
-    }
+    paths.extend(super::item_card::required_paths(CARD, fallout3));
     // [design, #5931] VUI+ wraps the marker image in a rect. The writer sets the named
     // tile's visibility, which applies to the wrapper's children too.
     item_menu::built(ui, paths, || {
@@ -124,7 +130,7 @@ pub fn built(ui: &Ui) -> Tiled {
 /// built with every path. Every drawing and input reader uses this decision [design], as this
 /// frame's writer left it ([`ContainerTiles::menu`]).
 pub fn tiled(on: bool, game: &fnv_game::Game<'_>, open: bool) -> bool {
-    on && open && game.ui_files.is_some() && game.menu == Some(crate::script::MENU_CONTAINER) && built(&game.ui_tree).yes()
+    on && open && game.ui_files.is_some() && game.menu == Some(crate::script::MENU_CONTAINER) && built_for(&game.ui_tree, game.is_fallout3()).yes()
 }
 
 /// Whether `m` is a menu this file draws.
@@ -1278,5 +1284,18 @@ mod tests {
             game.menu_picks(crate::script::MENU_CONTAINER).selected,
             Some(MenuPick::Item { owner: FormId::PLAYER_REF, item: rounds })
         );
+    }
+
+    #[test]
+    fn fallout3_container_xml_builds_without_subtitle_or_fnv_only_item_cards() {
+        let ui = menu_changed(|xml| {
+            xml.replace(r#"<text name="CM_Subtitle"></text>"#, "")
+                .replace(r#"<rect name="DAMInfo"><_Title>DAMInfo</_Title><_Value></_Value><visible>&false;</visible><text name="CI_TitleText"></text><text name="CI_ValueText"></text></rect>"#, "")
+                .replace(r#"<rect name="DamageThresholdInfo"><_Title>DamageThresholdInfo</_Title><_Value></_Value><visible>&false;</visible><text name="CI_TitleText"></text><text name="CI_ValueText"></text></rect>"#, "")
+                .replace(r#"<rect name="StrengthReqInfo"><_Title>StrengthReqInfo</_Title><_Value></_Value><visible>&false;</visible><text name="CI_TitleText"></text><text name="CI_ValueText"></text></rect>"#, "")
+                .replace(r#"<image name="CNDArrows"></image>"#, "")
+        });
+        assert!(!built(&ui).yes(), "FNV validation still requires CM_Subtitle and FNV item cards");
+        assert_eq!(built_for(&ui, true), Tiled::Yes, "FO3 validation accepts FO3 container_menu.xml");
     }
 }

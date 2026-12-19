@@ -259,11 +259,18 @@ pub(crate) fn block_path(world_name: &str, x: i32, y: i32) -> String {
     format!("meshes\\landscape\\lod\\{world_name}\\blocks\\{world_name}.level{LEVEL}.x{x}.y{y}.nif")
 }
 
-/// Optional post-apocalypse object LOD block variant checked after `TriggerLODApocalypse`
-/// (`<world>_pa.level4.x<X>.y<Y>.nif`) [hypothesis: Fallout 3 GOTY 1.7.0.3 read-only
-/// `Fallout - Meshes.bsa` scan ships `*_lod_pa.nif` static meshes for Megaton, not a
-/// separate `wasteland_pa` block atlas, so absent `_pa` blocks fall back to [`block_path`]].
+/// Post-apocalypse object LOD block variant checked after `TriggerLODApocalypse`
+/// (`<world>.level4.x<X>.y<Y>.postapocalypse.nif`) [observed: Fallout 3 GOTY
+/// `Fallout - Meshes.bsa` ships `wasteland.level4.x-4.y-8.postapocalypse.nif` and
+/// `wasteland.level4.x0.y-8.postapocalypse.nif` for Megaton's ruins; absent blocks fall
+/// back to [`block_path`]].
 pub(crate) fn apocalypse_block_path(world_name: &str, x: i32, y: i32) -> String {
+    format!("meshes\\landscape\\lod\\{world_name}\\blocks\\{world_name}.level{LEVEL}.x{x}.y{y}.postapocalypse.nif")
+}
+
+/// Optional legacy/modded `<world>_pa.level4.x<X>.y<Y>.nif` fallback checked if
+/// [`apocalypse_block_path`] is absent [design].
+fn apocalypse_block_path_alt(world_name: &str, x: i32, y: i32) -> String {
     format!("meshes\\landscape\\lod\\{world_name}\\blocks\\{world_name}_pa.level{LEVEL}.x{x}.y{y}.nif")
 }
 
@@ -469,6 +476,11 @@ impl LodState {
         &self.chosen
     }
 
+    /// Whether `TriggerLODApocalypse` is currently active.
+    pub(crate) fn is_apocalypse(&self) -> bool {
+        self.apocalypse
+    }
+
     /// Changes whenever [`LodState::chosen_chunks`] is replaced.
     pub fn choice(&self) -> u64 {
         self.choice
@@ -529,6 +541,14 @@ impl BlockContents {
         if self.world != world || self.origin != origin {
             self.world = world.to_string();
             self.origin = origin;
+            self.squares.clear();
+            self.rev += 1;
+        }
+    }
+
+    /// Forget all cached square masks (e.g. when `TriggerLODApocalypse` swaps block NIFs).
+    fn clear(&mut self) {
+        if !self.squares.is_empty() {
             self.squares.clear();
             self.rev += 1;
         }
@@ -693,12 +713,18 @@ impl LodState {
 }
 
 /// Resolve the object LOD block path for `(x, y)`, preferring [`apocalypse_block_path`]
-/// when `apocalypse` (`TriggerLODApocalypse`) is true and that file exists.
+/// (`<world>.level4.x<X>.y<Y>.postapocalypse.nif`, as shipped in Fallout 3's
+/// `Fallout - Meshes.bsa` for Megaton) when `apocalypse` (`TriggerLODApocalypse`) is true
+/// and that file exists.
 pub(crate) fn resolve_block_path(world_name: &str, x: i32, y: i32, apocalypse: bool, exists: impl Fn(&str) -> bool) -> String {
     if apocalypse {
         let pa = apocalypse_block_path(world_name, x, y);
         if exists(&pa) {
             return pa;
+        }
+        let alt = apocalypse_block_path_alt(world_name, x, y);
+        if exists(&alt) {
+            return alt;
         }
     }
     block_path(world_name, x, y)
@@ -993,8 +1019,17 @@ pub fn update_lod(
     let apocalypse = script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.forms.lod_apocalypse);
     if apocalypse != lod.apocalypse {
         lod.apocalypse = apocalypse;
-        lod.centre = None; // Re-evaluate blocks once when apocalypse state toggles.
-        info!("lod: TriggerLODApocalypse {}", if apocalypse { "on (checking post-detonation LOD variants)" } else { "off" });
+        // Despawn already-built blocks & clear split pieces/masks so squares still in range
+        // (e.g. Megaton x-4.y-8 and x0.y-8) immediately reload their `.postapocalypse.nif`
+        // blocks instead of keeping pre-detonation entities cached.
+        for (_, b) in lod.block_entities.drain() {
+            despawn_all(&mut commands, b.entities.into_iter().chain(b.pieces.into_iter().map(|(_, e)| e)));
+        }
+        lod.pieces.clear();
+        lod.put_off_runs.clear();
+        contents.clear();
+        lod.centre = None;
+        info!("lod: TriggerLODApocalypse {}", if apocalypse { "on (swapping to post-detonation LOD blocks)" } else { "off" });
     }
     contents.follow(&lod.world_name, lod.origin);
     let (Ok(root), Ok(cam)) = (root.single(), camera.single()) else { return };
@@ -1818,7 +1853,8 @@ mod tests {
         assert_eq!((align(-3, -10, 4), align(-6, -8, 4)), (-6, -8));
         assert_eq!((align(-11, -10, 4), align(0, 0, 32)), (-14, 0));
         assert_eq!(block_path("freesideworld", -2, -4), "meshes\\landscape\\lod\\freesideworld\\blocks\\freesideworld.level4.x-2.y-4.nif");
-        assert_eq!(apocalypse_block_path("wasteland", -4, -8), "meshes\\landscape\\lod\\wasteland\\blocks\\wasteland_pa.level4.x-4.y-8.nif");
+        assert_eq!(apocalypse_block_path("wasteland", -4, -8), "meshes\\landscape\\lod\\wasteland\\blocks\\wasteland.level4.x-4.y-8.postapocalypse.nif");
+        assert_eq!(apocalypse_block_path("wasteland", 0, -8), "meshes\\landscape\\lod\\wasteland\\blocks\\wasteland.level4.x0.y-8.postapocalypse.nif");
     }
 
     #[test]

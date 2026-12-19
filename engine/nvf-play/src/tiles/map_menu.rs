@@ -277,12 +277,14 @@ fn button_path(name: &str) -> String {
 
 const BAR_PIECES: [&str; 5] = [list::MARKER, list::UP, list::DOWN, list::PAGE_UP, list::PAGE_DOWN];
 
-/// Every path the model writes or input reads on tab `tab` (`None`: what every tab needs): a file
-/// short of Misc's tiles still draws Quests from the file, and the other way round.
-fn required_paths(tab: Option<usize>) -> Vec<String> {
+/// Every path the model writes or input reads on tab `tab` (`None`: what every tab needs) for
+/// FNV (`fallout3 == false`, unchanged) or native Fallout 3 (`fallout3 == true`, where
+/// `MM_ButtonY` and `MM_ChallengeList` are absent from `map_menu.xml`).
+fn required_paths_for(tab: Option<usize>, fallout3: bool) -> Vec<String> {
     let mut paths: Vec<String> = [MAP_MENU, BACKGROUND, TABLINE, TITLE, LINE, PLACE, TIME, BUTTON_RECT, DATA_RECT].iter().map(|s| (*s).to_string()).collect();
     let lists: &[&str] = match tab {
         Some(data::QUESTS) => &[QUESTS_LIST],
+        Some(data::NOTES) if fallout3 => &[NOTES_LIST],
         Some(data::NOTES) => &[NOTES_LIST, CHALLENGE_LIST],
         Some(data::RADIO) => &[STATIONS_LIST],
         _ => &[],
@@ -307,14 +309,19 @@ fn required_paths(tab: Option<usize>) -> Vec<String> {
         Some(data::LOCAL) => paths.extend([LOCAL_CLIP, LOCAL_PICTURE, LOCAL_CURSOR, HIGHLIGHT_CLIP, HIGHLIGHT_BOX, HIGHLIGHT_NAME].iter().map(|s| (*s).to_string())),
         _ => {}
     }
-    paths.extend(BUTTONS.iter().map(|(name, _)| button_path(name)));
+    paths.extend(BUTTONS.iter().filter(|&&(_, slot)| !(fallout3 && slot == Slot::Y)).map(|(name, _)| button_path(name)));
     paths
 }
 
 /// Whether the file has every tile and template the page needs on tab `tab`; a file a mod
 /// restructured keeps the hand-built page whole. `cut`: [`CUT_AID`].
 pub fn built(ui: &Ui, cut: Option<&str>, tab: Option<usize>) -> Tiled {
-    let paths = required_paths(tab);
+    built_for(ui, cut, tab, false)
+}
+
+/// [`built`] for FNV (`fallout3 == false`, unchanged) or native Fallout 3 (`fallout3 == true`).
+pub fn built_for(ui: &Ui, cut: Option<&str>, tab: Option<usize>, fallout3: bool) -> Tiled {
+    let paths = required_paths_for(tab, fallout3);
     let templates: &[&str] = match tab {
         Some(data::WORLD) => &WORLD_TEMPLATES,
         Some(data::LOCAL) => &LOCAL_TEMPLATES,
@@ -704,12 +711,20 @@ fn write_model(ui: &mut Ui, s: &Shown, w: &mut Written) -> Result<(), String> {
     put(ui, TIME, "string", text(&s.when));
     for kind in ListKind::ALL {
         let ours = kind == s.list && s.world.is_none();
+        // Fallout 3's `map_menu.xml` has no `MM_ChallengeList`: skip absent non-active lists
+        // cleanly instead of failing `list::reconcile`.
+        let Some(list_tile) = resolve_tile(ui, kind.path()) else {
+            if !ours {
+                continue;
+            }
+            return Err(format!("{} missing", kind.path()));
+        };
         // The list shown takes the pointer (its rows' `target`, its highlight) [documented:
         // list_box.xml]; the others none.
-        put(ui, kind.path(), "_enabled", on(ours));
+        ui.write_changed(list_tile, "_enabled", on(ours));
         let rows: &[RowShown] = if ours { &s.rows } else { &[] };
         let wanted: Vec<Wanted<'_, u32>> = rows.iter().map(|r| Wanted { key: &r.key, name: ROW }).collect();
-        let list_path = resolve_tile(ui, kind.path()).map(|t| ui.path_of(t)).unwrap_or_else(|| kind.path().to_string());
+        let list_path = ui.path_of(list_tile);
         if !list::reconcile(ui, &list_path, ROW_TEMPLATE, &mut w.rows[kind.index()], &wanted) {
             return Err(format!("{ROW_TEMPLATE} made no {}'s row", kind.words().1));
         }
@@ -1876,11 +1891,11 @@ impl MapTiles {
     }
 }
 
-/// The tiles of [`required_paths`] for tab `tab`, or why the page cannot be drawn.
-fn check_file(ui: &Ui, cut: Option<&str>, tab: Option<usize>) -> Result<Vec<TileId>, String> {
-    match built(ui, cut, tab) {
+/// The tiles of [`required_paths_for`] for tab `tab`, or why the page cannot be drawn.
+fn check_file(ui: &Ui, cut: Option<&str>, tab: Option<usize>, fallout3: bool) -> Result<Vec<TileId>, String> {
+    match built_for(ui, cut, tab, fallout3) {
         Tiled::No(reason) => Err(reason),
-        Tiled::Yes => Ok(required_paths(tab).iter().filter_map(|p| resolve_tile(ui, p)).collect()),
+        Tiled::Yes => Ok(required_paths_for(tab, fallout3).iter().filter_map(|p| resolve_tile(ui, p)).collect()),
     }
 }
 
@@ -1904,7 +1919,13 @@ impl Written {
 
 /// One pass over the page; the menu when all of it went through. `new`: what the model shows, when
 /// it may have changed. `late`: the pass before the drawing, which measures and checks.
+#[cfg(test)]
 pub(crate) fn page(ui: &mut Ui, new: Option<Shown>, late: bool, tiles: &mut MapTiles, fonts: &mut dyn PageFonts) -> Result<TileId, String> {
+    page_for(ui, new, late, tiles, fonts, false)
+}
+
+/// [`page`] for FNV (`fallout3 == false`) or native Fallout 3 (`fallout3 == true`).
+pub(crate) fn page_for(ui: &mut Ui, new: Option<Shown>, late: bool, tiles: &mut MapTiles, fonts: &mut dyn PageFonts, fallout3: bool) -> Result<TileId, String> {
     let menu = ui.menu(MAP_MENU).ok_or_else(|| format!("{MAP_MENU} is not in the tree"))?;
     // A new menu tile (the tree built again): its rows, sizes and writes are all to do again.
     if tiles.written.menu != Some(menu) {
@@ -1917,7 +1938,7 @@ pub(crate) fn page(ui: &mut Ui, new: Option<Shown>, late: bool, tiles: &mut MapT
     let tab = new.as_ref().or(w.shown.as_ref()).map(|s| s.tab);
     if w.checked.is_empty() || w.checked_tab != tab || !w.checked.iter().all(|&t| ui.is_live(t)) {
         w.checked.clear();
-        w.checked = check_file(ui, tiles.cut.as_deref(), tab)?;
+        w.checked = check_file(ui, tiles.cut.as_deref(), tab, fallout3)?;
         w.checked_tab = tab;
     }
     let made = ensure_tabs(ui, &mut w.tabs)?;
@@ -2242,7 +2263,8 @@ fn pass(p: &mut MapPage<'_>, late: bool) -> Option<Result<TileId, String>> {
         return Some(Err(p.tiles.written.reason.clone()));
     }
     let rt = script.rt.as_mut()?;
-    let out = page(&mut rt.game.ui_tree, new, late, &mut p.tiles, &mut p.fonts);
+    let is_fo3 = rt.game.is_fallout3();
+    let out = page_for(&mut rt.game.ui_tree, new, late, &mut p.tiles, &mut p.fonts, is_fo3);
     if late && out.is_ok() {
         // The one presentation this frame: what the page's rules read of the drawing.
         let c = &p.tiles.written.counted;
@@ -4805,5 +4827,26 @@ mod tests {
             rects.iter().any(|r| r.contains(local_tab_box.center())),
             "interactive sibling tab intersecting window must remain excluded"
         );
+    }
+
+    #[test]
+    fn fallout3_map_menu_builds_all_five_tabs_without_button_y_or_challenge_list() {
+        let mut ui = tree_changed(|x| {
+            // Remove MM_ButtonY and MM_ChallengeList (absent from FO3's map_menu.xml).
+            let stripped = with_radio(with_local(with_world(x))).replace(
+                r#"<image name="MM_ButtonY"><y>80</y><width>150</width><height>30</height><target>&true;</target><text name="button_text"><string><copy src="parent()" trait="string"/></string></text></image>"#,
+                "",
+            );
+            let start = stripped.find(r#"<hotrect name="MM_ChallengeList""#).expect("challenge list");
+            let end = stripped[start..].find("</hotrect>").expect("end challenge list") + start + "</hotrect>".len();
+            format!("{}{}", &stripped[..start], &stripped[end..])
+        });
+        for tab in [data::LOCAL, data::WORLD, data::QUESTS, data::NOTES, data::RADIO] {
+            assert!(!built(&ui, None, Some(tab)).yes(), "FNV validation still requires MM_ButtonY on tab {tab}");
+            assert_eq!(built_for(&ui, None, Some(tab), true), Tiled::Yes, "FO3 validation accepts tab {tab}");
+        }
+        // Running a FO3 Notes page writes cleanly without failing on missing MM_ChallengeList.
+        let mut t = MapTiles::default();
+        page_for(&mut ui, Some(shown(1, 0, 0)), true, &mut t, &mut TestFonts, true).unwrap();
     }
 }

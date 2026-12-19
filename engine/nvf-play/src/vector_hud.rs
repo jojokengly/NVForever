@@ -631,6 +631,10 @@ pub enum Decoration {
     /// glow: it lies on the ground).
     ConditionGround,
     ConditionFill,
+    /// Plain condition bar ground/fill without FNV's 75% jamming-threshold cutout arrows
+    /// (used in native Fallout 3).
+    ConditionGroundPlain,
+    ConditionFillPlain,
     /// `glow_xp_bar_over.dds` (512 x 256) over the same.
     XpBracket,
     /// `glow_xp_bar_pointer.dds` (64 x 64) over the same.
@@ -728,8 +732,10 @@ impl Decoration {
             Decoration::LeftBracket => corner(false, scale),
             Decoration::RightBracket => corner(true, scale),
             Decoration::EnemyBracket => enemy_bracket(scale),
-            Decoration::ConditionGround => condition_bar(true, scale),
-            Decoration::ConditionFill => condition_bar(false, scale),
+            Decoration::ConditionGround => condition_bar(true, scale, true),
+            Decoration::ConditionFill => condition_bar(false, scale, true),
+            Decoration::ConditionGroundPlain => condition_bar(true, scale, false),
+            Decoration::ConditionFillPlain => condition_bar(false, scale, false),
             Decoration::XpBracket => xp_bracket(scale),
             // The HUD's triangle, 24 x 12 design pixels, its tip on the box's middle.
             Decoration::XpPointer => {
@@ -1024,17 +1030,17 @@ fn cap_px(scale: f32) -> f32 {
 /// threshold's two arrows cut out of it, the HUD's triangle 12 wide, pointing in from its top
 /// and bottom edges at three quarters of its length (`crate::hud::JAM_CONDITION`) [design:
 /// "the two white arrows are suppose to be a cutout into the shade"].
-fn condition_bar(glow: bool, scale: f32) -> Shape {
+fn condition_bar(glow: bool, scale: f32, jam_arrows: bool) -> Shape {
     let p = Pen::new(scale);
     let x0 = (CONDITION_MARGIN * scale).round();
     let (w, h, half, bleed) = (p.len(68.0), p.len(23.0), p.len(6.0), p.len(1.0));
-    let ax = x0 + (crate::hud::JAM_CONDITION * w).round();
-    let (above, below) = (x0 - bleed, x0 + h + bleed);
-    let parts = vec![
-        rect(x0, x0, x0 + w, x0 + h),
-        poly(&[(ax - half, above), (ax + half, above), (ax, above + half)]).as_drawn().cut(),
-        poly(&[(ax - half, below), (ax + half, below), (ax, below - half)]).as_drawn().cut(),
-    ];
+    let mut parts = vec![rect(x0, x0, x0 + w, x0 + h)];
+    if jam_arrows {
+        let ax = x0 + (crate::hud::JAM_CONDITION * w).round();
+        let (above, below) = (x0 - bleed, x0 + h + bleed);
+        parts.push(poly(&[(ax - half, above), (ax + half, above), (ax, above + half)]).as_drawn().cut());
+        parts.push(poly(&[(ax - half, below), (ax + half, below), (ax, below - half)]).as_drawn().cut());
+    }
     Shape { glow, ..in_pixels(Vec2::new(60.0, 20.0) + 2.0 * CONDITION_MARGIN, parts, scale) }
 }
 
@@ -1936,6 +1942,9 @@ mod tests {
         assert!((top..top + 60).all(|i| m.at(i, top + 10) == 1.0));
         // The ground glows, the fill does not.
         assert!(Decoration::ConditionGround.shape().glow && !Decoration::ConditionFill.shape().glow);
+        assert!(Decoration::ConditionGroundPlain.shape().glow && !Decoration::ConditionFillPlain.shape().glow);
+        assert_eq!(Decoration::ConditionGround.shape().parts.len(), 3, "FNV bar cuts out two jam arrows");
+        assert_eq!(Decoration::ConditionGroundPlain.shape().parts.len(), 1, "FO3 plain bar has no 75% jam arrow cutouts");
     }
 
     #[test]

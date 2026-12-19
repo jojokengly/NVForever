@@ -232,9 +232,22 @@ pub struct DistantCell {
 /// The LOD model of a full model (`meshes\...\name.nif`): `name_lod.nif` beside it when
 /// `exists` says so, else `name_lod_0.nif` (one community pack's naming), else none.
 pub fn lod_model(full: &str, exists: impl Fn(&str) -> bool) -> Option<String> {
+    lod_model_for(full, false, exists)
+}
+
+/// [`lod_model`] with `apocalypse` (`TriggerLODApocalypse`): when true, prefers
+/// `<stem>_lod_pa.nif` when shipped (observed in Fallout 3's `Fallout - Meshes.bsa`:
+/// `megatonextwall01..05_lod_pa.nif` and `megatongatehouse01_lod_pa.nif`).
+pub fn lod_model_for(full: &str, apocalypse: bool, exists: impl Fn(&str) -> bool) -> Option<String> {
     let stem = full.strip_suffix(".nif").or_else(|| full.strip_suffix(".NIF"))?;
     if stem.to_ascii_lowercase().ends_with("_lod") {
         return None;
+    }
+    if apocalypse {
+        let pa = format!("{stem}_lod_pa.nif");
+        if exists(&pa) {
+            return Some(pa);
+        }
     }
     [format!("{stem}_lod.nif"), format!("{stem}_lod_0.nif")].into_iter().find(|p| exists(p))
 }
@@ -284,8 +297,11 @@ fn listed_ref(p: &Placement) -> bool {
 }
 
 /// Read cell list: the STAT and SCOL references of `refs` that pass the scenery filter
-/// (module notes), each with what [`choose`] needs. Runs on a worker thread.
-pub fn list_cell(lo: &LoadOrder, schema: &EsmSchema, index: &fnv_world::WorldIndex, refs: &[u32], hide: &[String], inner: i32, exists: impl Fn(&str) -> bool) -> CellList {
+/// (module notes), each with what [`choose`] needs. Runs on a worker thread. When
+/// `apocalypse` (`TriggerLODApocalypse`) is true, selects `*_lod_pa.nif` static LOD meshes
+/// when present.
+#[allow(clippy::too_many_arguments)]
+pub fn list_cell_for(lo: &LoadOrder, schema: &EsmSchema, index: &fnv_world::WorldIndex, refs: &[u32], hide: &[String], inner: i32, apocalypse: bool, exists: impl Fn(&str) -> bool) -> CellList {
     let mut out = CellList { inner, ..default() };
     let mut bases: HashMap<u32, ListedBase> = HashMap::new();
     let small = SIZE_RATIO * HYSTERESIS * nearest(inner);
@@ -304,7 +320,7 @@ pub fn list_cell(lo: &LoadOrder, schema: &EsmSchema, index: &fnv_world::WorldInd
             if world::is_drawn_marker(base.form_id, &full) || hide.iter().any(|h| full.contains(h.as_str())) {
                 return None;
             }
-            let lod = lod_model(&full, &exists);
+            let lod = lod_model_for(&full, apocalypse, &exists);
             Some((Arc::new(base), full, lod))
         });
         let Some((base, full, lod)) = found.clone() else { continue };
@@ -753,6 +769,9 @@ struct Settle {
     lod: bool,
     world: u32,
     travels: u64,
+    /// `TriggerLODApocalypse` state mirrored from `LodState::is_apocalypse` so Megaton
+    /// `*_lod_pa.nif` static LODs swap when detonated.
+    apocalypse: bool,
     loaded: usize,
     loaded_fading: bool,
     streaming: bool,
@@ -775,6 +794,9 @@ pub struct DistantState {
     fade_reach: i32,
     world: u32,
     travels: u64,
+    /// `TriggerLODApocalypse` state mirrored from `LodState::is_apocalypse` so Megaton
+    /// `*_lod_pa.nif` static LODs swap when detonated.
+    apocalypse: bool,
     pub cells: HashMap<Grid, CellState>,
     spawning: HashMap<Grid, CellSpawn>,
     /// Drawn cells to build again (re-judged).
@@ -1080,6 +1102,7 @@ pub fn stream(
         return;
     }
     let inner = streamer.radius.max(graphics.full_detail.radius());
+    let apocalypse = lod.is_apocalypse();
     let settle = Settle {
         centre,
         inner,
@@ -1087,6 +1110,7 @@ pub fn stream(
         lod: lod.enabled,
         world: world.world,
         travels: streamer.travels,
+        apocalypse,
         loaded: streamer.loaded.len(),
         loaded_fading: !streamer.fades.is_empty(),
         streaming: !streamer.settled || !streamer.spawning.is_empty(),
@@ -1097,7 +1121,7 @@ pub fn stream(
     };
     // Model overrides that came or went (one pass over the overrides, every frame).
     let changed = override_changes(&st.overrides_seen, &streamer.model_overrides);
-    if st.quiet && st.settled == settle && changed.is_empty() {
+    if st.quiet && st.settled == settle && changed.is_empty() && st.apocalypse == apocalypse {
         st.stats.ms += started.elapsed().as_secs_f64() * 1000.0;
         return;
     }
@@ -1106,10 +1130,12 @@ pub fn stream(
     st.fade_dirty = true;
     world::despawn_dying(&mut commands, &mut st.dying, &children);
     let travelled = st.world != world.world || st.travels != streamer.travels;
-    if travelled || centre.is_none() || !lod.enabled {
-        st.clear(&mut commands, travelled);
+    let apocalypse_changed = st.apocalypse != apocalypse;
+    if travelled || apocalypse_changed || centre.is_none() || !lod.enabled {
+        st.clear(&mut commands, travelled || apocalypse_changed);
         st.world = world.world;
         st.travels = streamer.travels;
+        st.apocalypse = apocalypse;
     }
     let shrank = reach < st.reach;
     if reach != st.reach {
@@ -1541,8 +1567,8 @@ fn list_cells(world: &WorldData, st: &mut DistantState, want: &[Grid], centre: G
             st.listed.insert(c, Arc::new(CellList { inner, ..default() }));
             continue;
         }
-        let (lo, schema, index, hide, vfs) = (world.lo, world.schema, world.index, hide.to_vec(), vfs.clone());
-        let task = nvf_assets::read_pool::read_pool().spawn(async move { list_cell(lo, schema, index, &refs, &hide, inner, |p| vfs.exists(p)) });
+        let (lo, schema, index, hide, vfs, apocalypse) = (world.lo, world.schema, world.index, hide.to_vec(), vfs.clone(), st.apocalypse);
+        let task = nvf_assets::read_pool::read_pool().spawn(async move { list_cell_for(lo, schema, index, &refs, &hide, inner, apocalypse, |p| vfs.exists(p)) });
         st.listing.insert(c, task);
     }
 }
@@ -3142,5 +3168,17 @@ mod tests {
         assert_eq!(world.query::<&nvf_play::RenderCell>().iter(&world).count(), 0);
         assert_eq!(world.query_filtered::<(), With<world::CellEntity>>().iter(&world).count(), 0);
         assert_eq!(world.query::<&DistantCell>().iter(&world).count(), 1);
+    }
+
+    #[test]
+    fn lod_model_for_prefers_megaton_pa_static_lod_only_after_apocalypse() {
+        let full = "meshes\\architecture\\megaton\\megatonextwall01.nif";
+        let std_lod = "meshes\\architecture\\megaton\\megatonextwall01_lod.nif";
+        let pa_lod = "meshes\\architecture\\megaton\\megatonextwall01_lod_pa.nif";
+        let exists = |p: &str| p == std_lod || p == pa_lod;
+        assert_eq!(lod_model_for(full, false, exists).as_deref(), Some(std_lod));
+        assert_eq!(lod_model_for(full, true, exists).as_deref(), Some(pa_lod));
+        // Non-Megaton meshes without a `_lod_pa.nif` fall back to `_lod.nif`.
+        assert_eq!(lod_model_for(full, true, |p| p == std_lod).as_deref(), Some(std_lod));
     }
 }
