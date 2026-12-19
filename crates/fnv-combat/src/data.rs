@@ -1095,15 +1095,41 @@ impl CombatForms {
         worn.iter().filter_map(|id| self.armor.get(id)).fold((0.0, 0.0), |(dt, dr), a| (dt + a.dt, dr + a.dr_raw as f32 / 100.0))
     }
 
+    /// True when `weapon` fires clutter/junk items from a non-`AMMO` form list (Fallout 3's
+    /// Rock-It Launcher, `WeapRockItLauncher` `0x0000434B` -> `FLST RockItLauncherAmmo`
+    /// `0x0006B20D` containing `MISC` items) rather than `AMMO` records.
+    pub fn is_junk_ammo_weapon(&self, weapon: &WeaponStats) -> bool {
+        if weapon.clip_size == 0 {
+            return false;
+        }
+        let Some(a) = weapon.ammo else { return false };
+        if self.ammo.contains_key(&a) {
+            return false;
+        }
+        let Some(list) = self.form_lists.get(&a) else { return false };
+        !list.is_empty()
+            && !list.iter().any(|x| self.ammo.contains_key(x))
+            && list.iter().all(|x| self.sigs.get(x).is_none_or(|sig| sig == b"MISC"))
+    }
+
     /// The AMMO forms a weapon accepts: NAM0 when it is an AMMO, the AMMO entries of
     /// NAM0 when it is a form list [documented: GECK wiki Weapons and Ammo, owner export
-    /// 2026-10-09], in list order.
+    /// 2026-10-09], or the junk-item form list entries for a junk-ammo launcher such as
+    /// Fallout 3's Rock-It Launcher ([`Self::is_junk_ammo_weapon`]), in list order.
     pub fn ammo_choices(&self, weapon: &WeaponStats) -> Vec<FormId> {
         let Some(a) = weapon.ammo else { return Vec::new() };
         if self.ammo.contains_key(&a) {
             return vec![a];
         }
-        self.form_lists.get(&a).map(|l| l.iter().copied().filter(|x| self.ammo.contains_key(x)).collect()).unwrap_or_default()
+        let Some(list) = self.form_lists.get(&a) else { return Vec::new() };
+        let ammos: Vec<FormId> = list.iter().copied().filter(|x| self.ammo.contains_key(x)).collect();
+        if !ammos.is_empty() {
+            return ammos;
+        }
+        if self.is_junk_ammo_weapon(weapon) {
+            return list.clone();
+        }
+        Vec::new()
     }
 
     /// The ammo a weapon loads: the first of its choices the carrier has (`has`), else

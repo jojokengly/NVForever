@@ -290,3 +290,245 @@ fn fo3_disables_companion_wheel_and_companion_nerve() {
     assert!(g_nv.has_companion_wheel(companion));
     assert!(g_nv.companion_nerve(companion) > 0.0);
 }
+
+#[test]
+fn disabled_radio_station_ignores_start_radio_conversation_until_enabled() {
+    use common::group;
+    use fnv_game::functions::Ctx;
+    use fnv_script::vm::{ArgValue, Value};
+    use fnv_sim::FormId;
+
+    const CELL_ID: u32 = 0x0000_0D00;
+    const TACT_ID: u32 = 0x0000_0D01;
+    const STATION_REF: u32 = 0x0000_0D02;
+    const TOPIC_ID: u32 = 0x0000_0D03;
+    const INITIALLY_DISABLED: u32 = 0x0000_0800;
+
+    let cell = record(b"CELL", 0, CELL_ID, &[sub(b"EDID", z("Vault101d")), sub(b"DATA", vec![1])]);
+    let refr = record(
+        b"REFR",
+        INITIALLY_DISABLED,
+        STATION_REF,
+        &[sub(b"EDID", z("DLC02OutcastRadioSignalREF")), sub(b"NAME", TACT_ID.to_le_bytes().to_vec())],
+    );
+    let mut cell_block = cell;
+    cell_block.extend(group(CELL_ID.to_le_bytes(), 6, &group(CELL_ID.to_le_bytes(), 8, &refr)));
+
+    let mut master = fo3_master(&[]);
+    master.extend(top(b"TACT", &record(b"TACT", 0, TACT_ID, &[sub(b"EDID", z("DLC02OutcastRadioSignal"))])));
+    master.extend(top(b"DIAL", &record(b"DIAL", 0, TOPIC_ID, &[sub(b"EDID", z("RadioHello"))])));
+    master.extend(top(b"CELL", &group(0i32.to_le_bytes(), 2, &group(0i32.to_le_bytes(), 3, &cell_block))));
+
+    let f = build_fixture(&[("Fallout3.esm", master)]);
+    let mut g = Game::new(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), GameConfig::default());
+
+    let start_ctx = Ctx {
+        unit: "test".into(),
+        opcode: 0x11D6,
+        on: Some(FormId(STATION_REF)),
+        self_ref: None,
+        action_ref: None,
+        quest: None,
+        inst: None,
+        in_condition: false,
+    };
+    g.call_function(&start_ctx, &[ArgValue::Value(Value::Ref(TOPIC_ID))]);
+    assert!(
+        g.take_radio_conversations().is_empty(),
+        "disabled radio transmitter must not enqueue StartRadioConversation"
+    );
+
+    // Enabling the transmitter (`0x1021`) allows subsequent StartRadioConversation calls through.
+    let enable_ctx = Ctx { opcode: 0x1021, ..start_ctx.clone() };
+    g.call_function(&enable_ctx, &[]);
+    g.call_function(&start_ctx, &[ArgValue::Value(Value::Ref(TOPIC_ID))]);
+    assert_eq!(g.take_radio_conversations(), vec![(FormId(STATION_REF), Some(FormId(TOPIC_ID)))]);
+
+    // Disabling the transmitter (`0x1022`) suppresses StartRadioConversation again.
+    let disable_ctx = Ctx { opcode: 0x1022, ..start_ctx.clone() };
+    g.call_function(&disable_ctx, &[]);
+    g.call_function(&start_ctx, &[ArgValue::Value(Value::Ref(TOPIC_ID))]);
+    assert!(g.take_radio_conversations().is_empty());
+}
+
+#[test]
+fn chargen_name_offered_and_karma_titles_match_fallout3() {
+    let gmst_str = |fid: u32, edid: &str, val: &str| {
+        record(b"GMST", 0, fid, &[sub(b"EDID", z(edid)), sub(b"DATA", z(val))])
+    };
+    let glob = |fid: u32, edid: &str, val: f32| {
+        record(b"GLOB", 0, fid, &[sub(b"EDID", z(edid)), sub(b"FNAM", vec![b'f']), sub(b"FLTV", val.to_le_bytes().to_vec())])
+    };
+
+    let mut fo3_bytes = fo3_master(&[]);
+    fo3_bytes.extend(top(
+        b"GLOB",
+        &[
+            glob(0x400, "KarmaVeryEvil", -750.0),
+            glob(0x401, "KarmaEvil", -250.0),
+            glob(0x402, "KarmaGood", 250.0),
+            glob(0x403, "KarmaVeryGood", 750.0),
+        ]
+        .concat(),
+    ));
+    let bs_bytes = [
+        tes4(),
+        top(b"GMST", &gmst_str(0x410, "sKarmicTitleNeutral21", "Soldier of Fortune")),
+    ]
+    .concat();
+
+    let fo3 = build_fixture(&[("Fallout3.esm", fo3_bytes), ("BrokenSteel.esm", bs_bytes)]);
+    let mut g_fo3 = Game::new(&fo3.data, World::new(&fo3.forms, &fo3.refs, SimConfig::default()), GameConfig::default());
+    assert_eq!(fnv_game::chargen::name_offered(&g_fo3), "Lone Wanderer");
+    // Level 1 in FO3+BrokenSteel must not walk up to Broken Steel's Level 21 title.
+    assert_eq!(g_fo3.player_karma(), Some(("Neutral", "Neutral".to_string())));
+    g_fo3.player.level = Some(21);
+    assert_eq!(g_fo3.player_karma(), Some(("Neutral", "Soldier of Fortune".to_string())));
+
+    // Control: FNV still offers "Courier".
+    let fnv = build_fixture(&[("FalloutNV.esm", fnv_master(&[]))]);
+    let g_fnv = Game::new(&fnv.data, World::new(&fnv.forms, &fnv.refs, SimConfig::default()), GameConfig::default());
+    assert_eq!(fnv_game::chargen::name_offered(&g_fnv), "Courier");
+}
+
+#[test]
+fn fallout3_skill_books_grant_one_point_and_two_with_comprehension() {
+    use fnv_sim::FormId;
+
+    const BOOK_ID: u32 = 0x0000_0E10;
+    const PERK_ID: u32 = 0x0000_0E11;
+    // BOOK DATA: flags(u8=0), skill(i8=BIG_GUNS-32 = 1), value(u32), weight(f32)
+    let book_data = [vec![0u8, (BIG_GUNS - av::BARTER) as u8], 10u32.to_le_bytes().to_vec(), 1.0f32.to_le_bytes().to_vec()].concat();
+    let book = record(b"BOOK", 0, BOOK_ID, &[sub(b"EDID", z("BigBookOfScience")), sub(b"DATA", book_data)]);
+    // Comprehension-style perk: entry point 11 (Adjust Book Skill Points), function 2 (Add), +1.0
+    let perk = record(
+        b"PERK",
+        0,
+        PERK_ID,
+        &[
+            sub(b"EDID", z("Comprehension")),
+            sub(b"PRKE", vec![2, 0, 0]),
+            sub(b"DATA", vec![11, 2, 1]),
+            sub(b"EPFT", vec![1]),
+            sub(b"EPFD", 1.0f32.to_le_bytes().to_vec()),
+            sub(b"PRKF", vec![]),
+        ],
+    );
+
+    let mut fo3_bytes = fo3_master(&[]);
+    fo3_bytes.extend(top(b"BOOK", &book));
+    fo3_bytes.extend(top(b"PERK", &perk));
+    let fo3 = build_fixture(&[("Fallout3.esm", fo3_bytes)]);
+    let mut g_fo3 = Game::new(&fo3.data, World::new(&fo3.forms, &fo3.refs, SimConfig::default()), GameConfig::default());
+
+    let r1 = g_fo3.read_book(FormId::PLAYER_REF, FormId(BOOK_ID)).expect("FO3 book read");
+    assert_eq!(r1.worth, 1.0);
+    assert_eq!(r1.points, 1.0);
+    g_fo3.player.perks.insert(FormId(PERK_ID), 1);
+    let r2 = g_fo3.read_book(FormId::PLAYER_REF, FormId(BOOK_ID)).expect("FO3 book with Comprehension");
+    assert_eq!(r2.worth, 2.0);
+    assert_eq!(r2.points, 2.0);
+
+    // Control: FNV still defaults to +3 (+4 with Comprehension).
+    let mut fnv_bytes = fnv_master(&[]);
+    fnv_bytes.extend(top(b"BOOK", &book));
+    fnv_bytes.extend(top(b"PERK", &perk));
+    let fnv = build_fixture(&[("FalloutNV.esm", fnv_bytes)]);
+    let mut g_fnv = Game::new(&fnv.data, World::new(&fnv.forms, &fnv.refs, SimConfig::default()), GameConfig::default());
+    let r_nv1 = g_fnv.read_book(FormId::PLAYER_REF, FormId(BOOK_ID)).expect("FNV book read");
+    assert_eq!(r_nv1.points, 3.0);
+    g_fnv.player.perks.insert(FormId(PERK_ID), 1);
+    let r_nv2 = g_fnv.read_book(FormId::PLAYER_REF, FormId(BOOK_ID)).expect("FNV book with Comprehension");
+    assert_eq!(r_nv2.points, 4.0);
+}
+
+#[test]
+fn fallout3_game_condition_curves_and_rock_it_launcher_rearm() {
+    use fnv_sim::FormId;
+
+    const ROCK_IT: u32 = 0x0000_434B;
+    const JUNK_FLST: u32 = 0x0006_B20D;
+    const TIN_CAN: u32 = 0x0003_4067;
+
+    let weap = record(
+        b"WEAP",
+        0,
+        ROCK_IT,
+        &[
+            sub(b"EDID", z("WeapRockItLauncher")),
+            sub(b"NAM0", JUNK_FLST.to_le_bytes().to_vec()),
+            sub(b"DATA", vec![0; 15]),
+        ],
+    );
+    let flst = record(b"FLST", 0, JUNK_FLST, &[sub(b"EDID", z("RockItLauncherAmmo")), sub(b"LNAM", TIN_CAN.to_le_bytes().to_vec())]);
+    let misc = record(b"MISC", 0, TIN_CAN, &[sub(b"EDID", z("TinCan"))]);
+
+    let mut fo3_bytes = fo3_master(&[]);
+    fo3_bytes.extend(top(b"MISC", &misc));
+    fo3_bytes.extend(top(b"FLST", &flst));
+    fo3_bytes.extend(top(b"WEAP", &weap));
+
+    let fo3 = build_fixture(&[("Fallout3.esm", fo3_bytes)]);
+    let g_fo3 = Game::new(&fo3.data, World::new(&fo3.forms, &fo3.refs, SimConfig::default()), GameConfig::default());
+
+    assert!((g_fo3.weapon_condition_mult(0.5) - 0.83).abs() < 1e-5);
+    assert!((g_fo3.weapon_condition_mult_for(0.5, true) - 0.75).abs() < 1e-5);
+    assert!((g_fo3.armor_condition_mult(0.5) - 0.60).abs() < 1e-5);
+    assert!((g_fo3.armor_condition_mult(0.0) - 0.20).abs() < 1e-5);
+    assert_eq!(g_fo3.accepted_ammo(FormId(ROCK_IT)), vec![FormId(TIN_CAN)]);
+
+    // Control: FNV keeps 75%/50% buffers.
+    let fnv = build_fixture(&[("FalloutNV.esm", fnv_master(&[]))]);
+    let g_fnv = Game::new(&fnv.data, World::new(&fnv.forms, &fnv.refs, SimConfig::default()), GameConfig::default());
+    assert!((g_fnv.weapon_condition_mult(0.75) - 1.0).abs() < 1e-5);
+    assert!((g_fnv.armor_condition_mult(0.5) - 1.0).abs() < 1e-5);
+}
+
+#[test]
+fn fallout3_esm_v094_shorter_subrecords_decode_cleanly() {
+    use common::group;
+
+    // Exercise the observed shorter Fallout 3 v0.94 subrecords (P2-3):
+    // CELL.XCLL (36B), INFO.DATA (3B), INFO.TRDT (16B), PACK.PKDD (12B), PACK.PTDT (12B),
+    // WEAP.DNAM (120B & 124B), NPC_.DATA (25B), DOBJ.DATA (84B = 21 FormIDs).
+    let mut master = fo3_master(&[]);
+    let cell = record(
+        b"CELL",
+        0,
+        0x0000_0F01,
+        &[sub(b"EDID", z("Fo3ShortXcll")), sub(b"DATA", vec![1]), sub(b"XCLL", vec![0u8; 36])],
+    );
+    let mut cell_block = cell;
+    cell_block.extend(group(0x0000_0F01u32.to_le_bytes(), 6, &[]));
+    master.extend(top(b"CELL", &group(0i32.to_le_bytes(), 2, &group(0i32.to_le_bytes(), 3, &cell_block))));
+    master.extend(top(
+        b"WEAP",
+        &[
+            record(b"WEAP", 0, 0x0000_0F02, &[sub(b"EDID", z("Fo3Weap120")), sub(b"DATA", vec![0; 15]), sub(b"DNAM", vec![0; 120])]),
+            record(b"WEAP", 0, 0x0000_0F03, &[sub(b"EDID", z("Fo3Weap124")), sub(b"DATA", vec![0; 15]), sub(b"DNAM", vec![0; 124])]),
+        ]
+        .concat(),
+    ));
+    master.extend(top(
+        b"PACK",
+        &record(b"PACK", 0, 0x0000_0F04, &[sub(b"EDID", z("Fo3ShortPack")), sub(b"PKDD", vec![0; 12]), sub(b"PTDT", vec![0; 12])]),
+    ));
+    master.extend(top(b"NPC_", &record(b"NPC_", 0, 0x0000_0F05, &[sub(b"EDID", z("Fo3Npc25")), sub(b"DATA", vec![0; 25])])));
+    master.extend(top(b"DOBJ", &record(b"DOBJ", 0, 0x0000_0F06, &[sub(b"DATA", vec![0; 84])])));
+    let dial = record(b"DIAL", 0, 0x0000_0F07, &[sub(b"EDID", z("Fo3ShortDial"))]);
+    let info = record(
+        b"INFO",
+        0,
+        0x0000_0F08,
+        &[sub(b"DATA", vec![0; 3]), sub(b"TRDT", vec![0; 16]), sub(b"NAM1", z("Hi"))],
+    );
+    let mut dial_block = dial;
+    dial_block.extend(group(0x0000_0F07u32.to_le_bytes(), 7, &info));
+    master.extend(top(b"DIAL", &dial_block));
+
+    let f = build_fixture(&[("Fallout3.esm", master)]);
+    assert!(f.data.is_fallout3());
+    assert!(f.forms.item(fnv_sim::FormId(0x0000_0F02)).is_some());
+    assert!(f.forms.item(fnv_sim::FormId(0x0000_0F03)).is_some());
+    assert!(f.data.infos.contains_key(&fnv_sim::FormId(0x0000_0F08)));
+}
