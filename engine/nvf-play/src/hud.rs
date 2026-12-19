@@ -285,6 +285,8 @@ pub struct HudView {
     /// Why the HUD is not shown, in words for the log (`crate::xp_meter`'s level-up wait,
     /// #3882); `None` while it is shown.
     pub hidden: Option<&'static str>,
+    /// Native Fallout 3 mode: hides FNV's 75% weapon condition jamming arrows.
+    pub fallout3: bool,
 }
 
 /// A slideshow's room, by its cell's Editor ID: the ending's slide room `Endgame` and the
@@ -308,7 +310,7 @@ pub fn in_slideshow(interior: Option<u32>, cell_edids: &std::collections::HashMa
 
 impl Default for HudView {
     fn default() -> Self {
-        HudView { shown: false, enemy_shown: false, health: 1.0, action_points: 1.0, heading: 0.0, weapon: HudWeapon::default(), sneak: None, detected_by: None, armor: None, kill_cam: false, hidden: None }
+        HudView { shown: false, enemy_shown: false, health: 1.0, action_points: 1.0, heading: 0.0, weapon: HudWeapon::default(), sneak: None, detected_by: None, armor: None, kill_cam: false, hidden: None, fallout3: false }
     }
 }
 
@@ -668,6 +670,7 @@ fn gather(
     let standing = tweaks.as_ref().is_some_and(|t| t.sneak_label_standing);
     let sneaking = (control.is_some_and(|c| c.sneak) || standing) && !tweaks.as_ref().is_some_and(|t| t.no_sneak_label);
     if let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) {
+        now.fallout3 = rt.game.is_fallout3();
         let why = sneaking.then(|| sneak_why(&rt.game));
         now.sneak = why.map(|w| w.0);
         // Who is behind the word, for its log line.
@@ -1251,15 +1254,20 @@ fn spawn_row(p: &mut ChildSpawnerCommands, bar: Bar, x: f32, y: f32, width: f32,
 /// "remake the CND bar - the two white arrows are suppose to be a cutout into the
 /// shade not added on top of the bar - make it follow the huds color and the background
 /// glow"].
-fn sharp_bar(row: &mut ChildSpawnerCommands, places: &Places, fill: Entity) {
+fn sharp_bar(row: &mut ChildSpawnerCommands, places: &Places, fill: Entity, jam_arrows: bool) {
     use crate::vector_hud::{SharpFill, SharpOnly, CONDITION_MARGIN as M};
     let size = CND_BAR + 2.0 * M;
     let ground = ImageNode { color: amber(GROUND_BRIGHTNESS), ..default() };
-    row.spawn((at(places.cnd_x - M, places.cnd_y - M, size.x, size.y), ground, Decor::new(Decoration::ConditionGround), SharpOnly, Visibility::Hidden));
+    let (ground_decor, fill_decor) = if jam_arrows {
+        (Decoration::ConditionGround, Decoration::ConditionFill)
+    } else {
+        (Decoration::ConditionGroundPlain, Decoration::ConditionFillPlain)
+    };
+    row.spawn((at(places.cnd_x - M, places.cnd_y - M, size.x, size.y), ground, Decor::new(ground_decor), SharpOnly, Visibility::Hidden));
     let mut cut = at(places.cnd_x, places.cnd_y - M, CND_FILL_WIDTH, size.y);
     cut.overflow = Overflow::clip_x();
     row.spawn((cut, SharpFill(fill, CND_FILL_WIDTH), SharpOnly, Visibility::Hidden)).with_children(|c| {
-        c.spawn((at(-M, 0.0, size.x, size.y), ImageNode::default(), Decor::new(Decoration::ConditionFill)));
+        c.spawn((at(-M, 0.0, size.x, size.y), ImageNode::default(), Decor::new(fill_decor)));
     });
 }
 
@@ -1280,7 +1288,7 @@ fn spawn_bracket(p: &mut ChildSpawnerCommands, image: &Option<Picture>, x: f32, 
     }
 }
 
-fn spawn_hud(commands: &mut Commands, art: &mut Art, images: &mut Assets<Image>, heading: f32) {
+fn spawn_hud(commands: &mut Commands, art: &mut Art, images: &mut Assets<Image>, heading: f32, jam_arrows: bool) {
     // Kept for drawing the game's strip again after the vector one ([`sharp_strip`]).
     commands.insert_resource(StripOriginal(art.strip_texels.clone()));
     let window = art.strip_texels.take().and_then(|t| StripWindow::new(t, COMPASS.x, heading, images));
@@ -1368,21 +1376,23 @@ fn spawn_hud(commands: &mut Commands, art: &mut Art, images: &mut Assets<Image>,
                 label(row, HudLabel { end: Some((places.cnd_x - CND_LABEL_GAP, cnd())), ..HudLabel::at(cnd(), places.cnd_label, LOWER_BASE) });
                 row.spawn((at(places.cnd_x, places.cnd_y, CND_BAR.x, CND_BAR.y), BackgroundColor(amber(GROUND_BRIGHTNESS)), OriginalOnly));
                 let fill = row.spawn((ConditionBar, at(places.cnd_x, places.cnd_y, CND_FILL_WIDTH, CND_BAR.y), BackgroundColor(amber(CONDITION_BRIGHTNESS)), OriginalOnly)).id();
-                sharp_bar(row, &places, fill);
-                // The jamming threshold's two arrows, over the bar (§4).
-                match &art.arrows {
-                    Some(image) => {
-                        let mut clip = at(places.cnd_x, places.cnd_y, CND_BAR.x, CND_BAR.y);
-                        clip.overflow = Overflow::clip();
-                        let side = CND_BAR.y + 2.0 * ARROWS_BLEED;
-                        row.spawn((clip, OriginalOnly)).with_children(|c| {
-                            c.spawn((at(places.arrows_x - places.cnd_x, -ARROWS_BLEED, side, side), ImageNode::new(image.clone())));
-                        });
-                    }
-                    None => {
-                        let x = places.cnd_x + JAM_CONDITION * CND_BAR.x - 2.0;
-                        row.spawn((at(x, places.cnd_y, 4.0, 5.0), BackgroundColor(Color::BLACK), OriginalOnly));
-                        row.spawn((at(x, places.cnd_y + CND_BAR.y - 5.0, 4.0, 5.0), BackgroundColor(Color::BLACK), OriginalOnly));
+                sharp_bar(row, &places, fill, jam_arrows);
+                // The jamming threshold's two arrows, over the bar (§4); omitted in native Fallout 3.
+                if jam_arrows {
+                    match &art.arrows {
+                        Some(image) => {
+                            let mut clip = at(places.cnd_x, places.cnd_y, CND_BAR.x, CND_BAR.y);
+                            clip.overflow = Overflow::clip();
+                            let side = CND_BAR.y + 2.0 * ARROWS_BLEED;
+                            row.spawn((clip, OriginalOnly)).with_children(|c| {
+                                c.spawn((at(places.arrows_x - places.cnd_x, -ARROWS_BLEED, side, side), ImageNode::new(image.clone())));
+                            });
+                        }
+                        None => {
+                            let x = places.cnd_x + JAM_CONDITION * CND_BAR.x - 2.0;
+                            row.spawn((at(x, places.cnd_y, 4.0, 5.0), BackgroundColor(Color::BLACK), OriginalOnly));
+                            row.spawn((at(x, places.cnd_y + CND_BAR.y - 5.0, 4.0, 5.0), BackgroundColor(Color::BLACK), OriginalOnly));
+                        }
                     }
                 }
             });
@@ -1390,7 +1400,7 @@ fn spawn_hud(commands: &mut Commands, art: &mut Art, images: &mut Assets<Image>,
                 label(row, HudLabel { end: Some((places.cnd_x - CND_LABEL_GAP, cnd())), ..HudLabel::at(ARM, places.cnd_label, LOWER_BASE) });
                 row.spawn((at(places.cnd_x, places.cnd_y, CND_BAR.x, CND_BAR.y), BackgroundColor(amber(GROUND_BRIGHTNESS)), OriginalOnly));
                 let fill = row.spawn((ArmorBar, at(places.cnd_x, places.cnd_y, CND_FILL_WIDTH, CND_BAR.y), BackgroundColor(amber(CONDITION_BRIGHTNESS)), OriginalOnly)).id();
-                sharp_bar(row, &places, fill);
+                sharp_bar(row, &places, fill, jam_arrows);
             });
             p.spawn((AmmoText, at(0.0, 0.0, AP_PANEL.x, AP_PANEL.y)));
           });
@@ -1599,24 +1609,26 @@ fn draw(
     mut bar: Query<(&mut Node, &mut BackgroundColor), (With<ConditionBar>, Without<Strip>, Without<EnemyPiece>)>,
     mut strip: Query<(&mut Strip, &mut Node), (Without<ConditionBar>, Without<EnemyPiece>)>,
     (tweaks, time, vats): (Option<Res<crate::tweaks::TweakSettings>>, Res<Time<Real>>, Option<Res<crate::vats_mode::VatsMode>>),
-    (mut classic_bar, mut rebuild): (Local<Option<bool>>, crate::interface::HudRebuild),
+    (mut classic_bar, mut rebuild, mut spawned_fo3): (Local<Option<bool>>, crate::interface::HudRebuild, Local<Option<bool>>),
 ) {
     // The HUD's lengths at the UI scale (`crate::interface::hud_units`, #1631).
     let _hud = crate::interface::hud_units();
-    // The HUD's scale changed (split screen): made again at the new one from the next frame.
-    if rebuild.stale() {
+    // The HUD's scale (split screen) or FO3 jam-arrow mode changed: rebuild from the next frame.
+    if rebuild.stale() || spawned_fo3.is_some_and(|was| was != view.fallout3) {
         for e in &all_roots {
             commands.entity(e).try_despawn();
         }
         *art = None;
+        *spawned_fo3 = None;
         return;
     }
     if art.is_none() {
         // The first frame the HUD is wanted: read the game's pictures and set it up.
         if view.shown {
             let mut loaded = load_art(data.as_deref(), &mut images, bc_supported(formats.as_deref()));
-            spawn_hud(&mut commands, &mut loaded, &mut images, view.heading);
+            spawn_hud(&mut commands, &mut loaded, &mut images, view.heading, !view.fallout3);
             *art = Some(loaded);
+            *spawned_fo3 = Some(view.fallout3);
         }
         return;
     }
@@ -2021,7 +2033,7 @@ mod tests {
         app.init_resource::<Assets<Image>>()
             .init_resource::<Time<Real>>()
             .insert_resource(HudView { shown: true, enemy_shown: true, ..default() })
-            .insert_resource(HudTarget(Some(TargetHealth { form_id: 1, name: "Practice robot".into(), health: 1.0, hostile: true, anatomy: None, anatomy_dr: None, after: None })))
+            .insert_resource(HudTarget(Some(TargetHealth { form_id: 1, name: "Practice robot".into(), health: 1.0, hostile: true, anatomy: None, anatomy_dr: None, fallout3: false, after: None })))
             .add_systems(Update, draw);
         app.update();
         app.update();
@@ -2090,7 +2102,7 @@ mod tests {
     fn enemy_ink_tracks_hostility_without_rebuilding_any_children() {
         use crate::hud_target::TargetHealth;
         let mut app = App::new();
-        app.insert_resource(HudTarget(Some(TargetHealth { form_id: 1, name: "Target".into(), health: 0.5, hostile: false, anatomy: Some((50.0, 2.0)), anatomy_dr: None, after: None })))
+        app.insert_resource(HudTarget(Some(TargetHealth { form_id: 1, name: "Target".into(), health: 0.5, hostile: false, anatomy: Some((50.0, 2.0)), anatomy_dr: None, fallout3: false, after: None })))
             .add_systems(Update, enemy_colours);
         let bracket = app.world_mut().spawn(ImageNode::default()).id();
         // A stand-in tick (no picture) and a pictured one with its node's transparent

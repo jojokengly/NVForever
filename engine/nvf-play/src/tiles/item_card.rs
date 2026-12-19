@@ -32,6 +32,10 @@ use fnv_ui::{Ui, Value};
 
 /// The cards this writes, under the prefab's root [documented: item_stats_display.xml].
 pub const CARDS: [&str; 8] = ["DAMInfo", "DamageThresholdInfo", "DPSInfo", "WeightInfo", "ValueInfo", "StrengthReqInfo", "ConditionInfo", "AmmoInfo"];
+/// Fallout 3's armour Damage Resistance card (`item_stats_display.xml`).
+pub const DAMAGE_RESIST: &str = "DamageResistInfo";
+/// The cards present in both Fallout 3 and New Vegas `item_stats_display.xml` prefabs.
+pub const COMMON_CARDS: [&str; 5] = ["DPSInfo", "WeightInfo", "ValueInfo", "ConditionInfo", "AmmoInfo"];
 /// The card of the effects' text, written with the cards.
 pub const EFFECTS: &str = "EffectsInfo";
 /// The condition's arrows under `ConditionInfo`.
@@ -42,6 +46,28 @@ pub const CONDITION_METER: &str = "ConditionInfo/ConditionMeter";
 pub const CONDITION_METER_IMAGE: &str = "ConditionInfo/ConditionMeter/MeterImage";
 /// A card's words [documented: card_info.xml]: `_Title` and `_Value` show only through them.
 pub const CARD_TEXTS: [&str; 2] = ["CI_TitleText", "CI_ValueText"];
+
+/// Required paths under `root` for `item_stats_display.xml` validation.
+/// In FNV (`!fallout3`), requires all 8 FNV cards + `EffectsInfo` + `CNDArrows` + condition
+/// meter (unchanged). In native Fallout 3 (`fallout3`), requires FO3's 6 cards
+/// (`DamageResistInfo` + `COMMON_CARDS`) + `EffectsInfo` + condition meter without FNV-only
+/// `DAMInfo`, `DamageThresholdInfo`, `StrengthReqInfo`, or `CNDArrows`.
+pub fn required_paths(root: &str, fallout3: bool) -> Vec<String> {
+    let mut paths = Vec::new();
+    let cards: &[&str] = if fallout3 {
+        &[DAMAGE_RESIST, "DPSInfo", "WeightInfo", "ValueInfo", "ConditionInfo", "AmmoInfo"]
+    } else {
+        &CARDS
+    };
+    paths.extend(cards.iter().chain(&[EFFECTS, CONDITION_METER, CONDITION_METER_IMAGE]).map(|c| format!("{root}/{c}")));
+    if !fallout3 {
+        paths.push(format!("{root}/{CONDITION_ARROWS}"));
+    }
+    for card in cards.iter().chain(&[EFFECTS]) {
+        paths.extend(CARD_TEXTS.map(|t| format!("{root}/{card}/{t}")));
+    }
+    paths
+}
 
 fn set(ui: &mut Ui, root: &str, card: &str, name: &str, v: Value) {
     if let Some(t) = ui.find_tile(&format!("{root}/{card}")) {
@@ -83,7 +109,7 @@ fn effects_heading(ui: &mut Ui, root: &str, ammo: bool) {
 pub fn write(ui: &mut Ui, root: &str, info: Option<&Info>) {
     effects_heading(ui, root, info.is_some_and(|i| i.ammo_effects));
     let Some(i) = info else {
-        for card in CARDS.into_iter().chain([EFFECTS]) {
+        for card in CARDS.into_iter().chain([DAMAGE_RESIST, EFFECTS]) {
             show(ui, root, card, None);
         }
         set(ui, root, "AmmoInfo", "_Title", Value::Str(String::new()));
@@ -102,13 +128,23 @@ pub fn write(ui: &mut Ui, root: &str, info: Option<&Info>) {
     };
     // By the figure's kind, not its title: that is the load order's setting [design].
     let first = |kind: FirstStat| i.first.as_ref().filter(|(k, _, _)| *k == kind).map(|(_, _, v)| v.as_str());
-    show(ui, root, "DAMInfo", first(FirstStat::Damage));
-    set(ui, root, "DAMInfo", "alpha", Value::Num(255.0));
-    show(ui, root, "DamageThresholdInfo", first(FirstStat::Threshold));
-    show(ui, root, "DPSInfo", i.dps.as_deref());
-    // One card up, out of the DAM card's place (module notes).
+    let has_dam = ui.find_tile(&format!("{root}/DAMInfo")).is_some();
     let high = ui.get_float(&format!("{root}/user1")).unwrap_or(0.0);
-    set(ui, root, "DPSInfo", "y", Value::Num(-high));
+    if has_dam {
+        show(ui, root, "DAMInfo", first(FirstStat::Damage));
+        set(ui, root, "DAMInfo", "alpha", Value::Num(255.0));
+        show(ui, root, "DamageThresholdInfo", first(FirstStat::Threshold));
+        show(ui, root, DAMAGE_RESIST, first(FirstStat::Resistance));
+        show(ui, root, "DPSInfo", i.dps.as_deref());
+        // One card up, out of the DAM card's place (module notes).
+        set(ui, root, "DPSInfo", "y", Value::Num(-high));
+    } else {
+        // Fallout 3's `item_stats_display.xml` has no `DAMInfo` or `DamageThresholdInfo`:
+        // `DPSInfo` carries `&-sInventoryDamage;` at row 0 for weapon damage, and
+        // `DamageResistInfo` carries `&-sInventoryDamageResistance;` for armour DR.
+        show(ui, root, DAMAGE_RESIST, first(FirstStat::Resistance));
+        show(ui, root, "DPSInfo", first(FirstStat::Damage));
+    }
     show(ui, root, "WeightInfo", Some(i.weight.as_deref().unwrap_or("--")));
     show(ui, root, "ValueInfo", Some(i.value.as_deref().unwrap_or("--")));
     let strength = i.strength.map(|s| s.to_string());
@@ -130,7 +166,7 @@ pub fn write(ui: &mut Ui, root: &str, info: Option<&Info>) {
 /// A line of the visible cards, for the log (smoke reads it).
 pub fn describe(ui: &Ui, root: &str) -> String {
     let mut out = Vec::new();
-    for card in CARDS.into_iter().chain([EFFECTS]) {
+    for card in CARDS.into_iter().chain([DAMAGE_RESIST, EFFECTS]) {
         let path = format!("{root}/{card}");
         if ui.get_float(&format!("{path}/visible")).is_some_and(|v| v != 0.0) {
             let title = if card == EFFECTS && ui.get_float(&format!("{path}/CI_TitleText/visible")) == Some(0.0) {
@@ -354,5 +390,62 @@ mod tests {
         ui.update();
         assert_eq!(at(&ui, "StrengthReqInfo/visible"), 0.0);
         assert_eq!(at(&ui, "CritDAMInfo/visible"), 0.0);
+    }
+
+    #[test]
+    fn fallout3_item_stats_display_writes_dr_and_row0_weapon_damage() {
+        let cards: String = [
+            card_titled("DamageResistInfo", "DR"),
+            card_titled("DPSInfo", "DAM"),
+            card_titled("WeightInfo", "WG"),
+            card_titled("ValueInfo", "VAL"),
+            card("ConditionInfo", r#"<rect name="ConditionMeter"><image name="MeterImage"/></rect>"#),
+            card("AmmoInfo", ""),
+            card_titled("EffectsInfo", "Effects"),
+        ]
+        .concat();
+        let xml = format!(r#"<menu name="M"><rect name="D"><user1>60</user1>{cards}</rect></menu>"#);
+        let mut ui = Ui::new();
+        ui.load_menu(&MemSource::default().with("m.xml", &xml), "m.xml").unwrap();
+        ui.update();
+
+        // Weapon: FO3 writes DAM into DPSInfo at y = 0 (not moved to -high).
+        let weapon = Info {
+            first: Some((FirstStat::Damage, "DAM", "18".into())),
+            dps: None,
+            weight: Some("4.00".into()),
+            value: Some("120".into()),
+            condition: Some(0.75),
+            beside: Some("10mm (12/40)".into()),
+            ..Info::default()
+        };
+        write(&mut ui, ROOT, Some(&weapon));
+        ui.update();
+        assert_eq!(at(&ui, "DPSInfo/visible"), 1.0);
+        assert_eq!(ui.get_float(&format!("{ROOT}/DPSInfo/y")), None, "FO3 DPSInfo stays at row 0 (not moved to -high)");
+        assert_eq!(ui.get_string(&format!("{ROOT}/DPSInfo/_Value")).as_deref(), Some("18"));
+        assert_eq!(at(&ui, "DamageResistInfo/visible"), 0.0);
+
+        // Armour: FO3 writes DR into DamageResistInfo and hides DPSInfo.
+        let armour = Info {
+            first: Some((FirstStat::Resistance, "DR", "22".into())),
+            weight: Some("15.00".into()),
+            value: Some("250".into()),
+            condition: Some(0.9),
+            beside: Some("Medium".into()),
+            ..Info::default()
+        };
+        write(&mut ui, ROOT, Some(&armour));
+        ui.update();
+        assert_eq!(at(&ui, "DamageResistInfo/visible"), 1.0);
+        assert_eq!(ui.get_string(&format!("{ROOT}/DamageResistInfo/_Value")).as_deref(), Some("22"));
+        assert_eq!(at(&ui, "DPSInfo/visible"), 0.0);
+        assert!(describe(&ui, ROOT).contains("DR 22"));
+
+        // Empty selection hides DamageResistInfo cleanly.
+        write(&mut ui, ROOT, None);
+        ui.update();
+        assert_eq!(at(&ui, "DamageResistInfo/visible"), 0.0);
+        assert_eq!(at(&ui, "DPSInfo/visible"), 0.0);
     }
 }

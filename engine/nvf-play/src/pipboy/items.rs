@@ -148,6 +148,8 @@ const SCROLLBAR: f32 = 32.0;
 pub enum FirstStat {
     Damage,
     Threshold,
+    /// Fallout 3 armour Damage Resistance (`DR`, `sInventoryDamageResistance`).
+    Resistance,
 }
 
 /// What the figures show of an item.
@@ -258,6 +260,25 @@ pub fn card_dt(a: &fnv_combat::data::ArmorStats, condition: f32, penalty: f32) -
     a.dt * fnv_combat::condition::armor_mult_with(condition, penalty)
 }
 
+/// Fallout 3 default `fArmorRatingBase` / `fArmorRatingMax` linear condition scaling
+/// [observed: `Fallout3.esm` GMSTs `fArmorRatingBase = 0.20`, `fArmorRatingMax = 1.0`].
+pub const FO3_ARMOR_RATING_BASE: f32 = 0.20;
+pub const FO3_ARMOR_RATING_MAX: f32 = 1.0;
+
+/// The DR on an armour's card in native Fallout 3: linear `base + (max - base) * condition`.
+pub fn card_dr_fo3(a: &fnv_combat::data::ArmorStats, condition: f32, base: f32, max: f32) -> f32 {
+    let c = condition.clamp(0.0, 1.0);
+    (a.dr_raw as f32 / 100.0) * (base + (max - base) * c).max(0.0)
+}
+
+/// Base skill-book points for the Pip-Boy book preview before Comprehension / perk entry
+/// points: `fBookPerkBonus` when defined by the load order, else `1.0` in Fallout 3
+/// (`+1`, `+2` with Comprehension) and `fnv_game::books::DEFAULT_BOOK_POINTS` (`3.0`) in FNV.
+pub(crate) fn book_preview_base(is_fallout3: bool, setting: Option<f32>) -> f64 {
+    let default = if is_fallout3 { 1.0 } else { fnv_game::books::DEFAULT_BOOK_POINTS };
+    setting.map_or(default, f64::from)
+}
+
 /// One card of the figures, canvas units inside the figures' rectangle.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Tile {
@@ -365,6 +386,7 @@ fn ammo_card_effects(i: &mut Info, item: FormId, forms: &fnv_combat::data::Comba
 /// scripts' game.
 pub fn info_of(r: &Row, combat: Option<&crate::combat::Combat>, sim: &mut SimState, forms: Option<&mut super::stats::read::Forms>, mut script: Option<&mut crate::script::ScriptState>) -> Info {
     use fnv_sim::forms::ItemKind;
+    let is_fo3 = script.as_ref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.is_fallout3());
     let tweaks = script.as_ref().and_then(|s| s.rt.as_ref()).map(|rt| rt.game.tweaks.clone()).unwrap_or_default();
     // The player's tweaks: one item's figures, and none for quest items and keys [design: docs/design/tweaks.md].
     let n = if tweaks.single_item_figures { 1.0 } else { r.count.max(1) as f32 };
@@ -409,8 +431,8 @@ pub fn info_of(r: &Row, combat: Option<&crate::combat::Combat>, sim: &mut SimSta
                 let crit_chance = crate::combat::actor_av(script.as_deref_mut(), sim, FormId::PLAYER_REF, fnv_game::actor_values::CRITICAL_CHANCE).unwrap_or(rules.crit_luck_base + rules.crit_luck_mult * d.luck);
                 let condition = r.condition.unwrap_or(1.0);
                 i.first = (w.base_damage > 0).then(|| (FirstStat::Damage, built_in_label("sInventoryDamage"), format!("{:.0}", card_damage(rules, w, condition, skill))));
-                i.strength = (w.strength_req > 0).then_some(w.strength_req);
-                i.badge = w.skill.as_deref().and_then(skill_badge).map(str::to_string);
+                i.strength = (!is_fo3 && w.strength_req > 0).then_some(w.strength_req);
+                i.badge = (!is_fo3).then(|| w.skill.as_deref().and_then(skill_badge).map(str::to_string)).flatten();
                 i.skill_req = i.badge.is_some().then_some(w.skill_req);
                 if w.base_damage > 0 {
                     i.dps = Some(format!("{:.0}", card_dps(rules, w, condition, skill, crit_chance)));
@@ -432,8 +454,8 @@ pub fn info_of(r: &Row, combat: Option<&crate::combat::Combat>, sim: &mut SimSta
                     }
                 }
                 // Always bright: the mod menu also takes mods off [design: the owner's
-                // rule, 2026-10-27].
-                i.mod_hint = w.mods.iter().any(|m| m.item.is_some());
+                // rule, 2026-10-27]. Fallout 3 has no weapon mods.
+                i.mod_hint = !is_fo3 && w.mods.iter().any(|m| m.item.is_some());
                 let f = cf.expect("weapon stats came from it");
                 let choices = f.ammo_choices(w);
                 let carried: Vec<i32> = choices.iter().map(|&a| sim.world.item_count(FormId::PLAYER_REF, a).unwrap_or(0)).collect();
@@ -454,25 +476,48 @@ pub fn info_of(r: &Row, combat: Option<&crate::combat::Combat>, sim: &mut SimSta
         }
         Some(ItemKind::Armor) => {
             if let Some(a) = cf.and_then(|f| f.armor.get(&r.item)) {
-                // At its condition, with the penalty combat uses (`SetArmorConditionPenalty`'s,
-                // else the tweak's) (#7256).
-                let penalty = script.as_ref().and_then(|s| s.rt.as_ref()).map_or(fnv_combat::condition::ARMOR_CONDITION_PENALTY, |rt| rt.game.armor_condition_penalty() as f32);
-                let dt = card_dt(a, r.condition.unwrap_or(1.0), penalty);
-                i.first = Some((FirstStat::Threshold, built_in_label("sInventoryDamageThreshold"), format!("{dt:.0}")));
-                // The player's tweak compares with the worn pieces in the same slots, which
-                // it would replace, each at its condition (DR is 0 on New Vegas armour, so
-                // DT only) [design: docs/design/tweaks.md].
                 let worn = sim.world.equipment(FormId::PLAYER_REF).unwrap_or_default();
-                if tweaks.compare_armor && a.slots != 0 && !worn.contains(&r.item) {
-                    let inv = sim.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref());
-                    let replaced: f32 = worn
-                        .iter()
-                        .filter_map(|e| Some((cf?.armor.get(e)?, inv.and_then(|i| i.condition_in_use(*e)).unwrap_or(1.0))))
-                        .filter(|(o, _)| o.slots & a.slots != 0)
-                        .map(|(o, c)| card_dt(o, c, penalty))
-                        .sum();
-                    if let Some((_, _, v)) = i.first.as_mut() {
-                        *v = format!("{v} ({:+.0})", dt - replaced);
+                if is_fo3 {
+                    let (base, max) = script.as_ref().and_then(|s| s.rt.as_ref()).map_or((FO3_ARMOR_RATING_BASE, FO3_ARMOR_RATING_MAX), |rt| {
+                        (
+                            rt.game.world.setting_f32("fArmorRatingBase").unwrap_or(FO3_ARMOR_RATING_BASE),
+                            rt.game.world.setting_f32("fArmorRatingMax").unwrap_or(FO3_ARMOR_RATING_MAX),
+                        )
+                    });
+                    let dr = card_dr_fo3(a, r.condition.unwrap_or(1.0), base, max);
+                    i.first = Some((FirstStat::Resistance, built_in_label("sInventoryDamageResistance"), format!("{dr:.0}")));
+                    if tweaks.compare_armor && a.slots != 0 && !worn.contains(&r.item) {
+                        let inv = sim.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref());
+                        let replaced: f32 = worn
+                            .iter()
+                            .filter_map(|e| Some((cf?.armor.get(e)?, inv.and_then(|i| i.condition_in_use(*e)).unwrap_or(1.0))))
+                            .filter(|(o, _)| o.slots & a.slots != 0)
+                            .map(|(o, c)| card_dr_fo3(o, c, base, max))
+                            .sum();
+                        if let Some((_, _, v)) = i.first.as_mut() {
+                            *v = format!("{v} ({:+.0})", dr - replaced);
+                        }
+                    }
+                } else {
+                    // At its condition, with the penalty combat uses (`SetArmorConditionPenalty`'s,
+                    // else the tweak's) (#7256).
+                    let penalty = script.as_ref().and_then(|s| s.rt.as_ref()).map_or(fnv_combat::condition::ARMOR_CONDITION_PENALTY, |rt| rt.game.armor_condition_penalty() as f32);
+                    let dt = card_dt(a, r.condition.unwrap_or(1.0), penalty);
+                    i.first = Some((FirstStat::Threshold, built_in_label("sInventoryDamageThreshold"), format!("{dt:.0}")));
+                    // The player's tweak compares with the worn pieces in the same slots, which
+                    // it would replace, each at its condition (DR is 0 on New Vegas armour, so
+                    // DT only) [design: docs/design/tweaks.md].
+                    if tweaks.compare_armor && a.slots != 0 && !worn.contains(&r.item) {
+                        let inv = sim.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref());
+                        let replaced: f32 = worn
+                            .iter()
+                            .filter_map(|e| Some((cf?.armor.get(e)?, inv.and_then(|i| i.condition_in_use(*e)).unwrap_or(1.0))))
+                            .filter(|(o, _)| o.slots & a.slots != 0)
+                            .map(|(o, c)| card_dt(o, c, penalty))
+                            .sum();
+                        if let Some((_, _, v)) = i.first.as_mut() {
+                            *v = format!("{v} ({:+.0})", dt - replaced);
+                        }
                     }
                 }
             }
@@ -499,7 +544,7 @@ pub fn info_of(r: &Row, combat: Option<&crate::combat::Combat>, sim: &mut SimSta
         if tweaks.show_book_effects && r.kind == Some(ItemKind::Book) {
             if let Some(rt) = script.as_mut().and_then(|s| s.rt.as_mut()) {
                 if let Some(skill) = rt.game.book_skill(r.item) {
-                    let base = rt.game.world.setting_f32("fBookPerkBonus").map_or(fnv_game::books::DEFAULT_BOOK_POINTS, f64::from);
+                    let base = book_preview_base(rt.game.is_fallout3(), rt.game.world.setting_f32("fBookPerkBonus"));
                     let (worth, _) = rt.game.entry_point(FormId::PLAYER_REF, fnv_game::perks::ADJUST_BOOK_SKILL_POINTS, base);
                     i.effects = Some(format!("Permanent {} +{}", fnv_game::chargen::skill_name(&rt.game, skill), worth.trunc()));
                     return i;
@@ -796,9 +841,10 @@ pub fn draw(
     let offer = super::repair::current(&active, sim, script.as_deref());
     // The tab's hints for the selected row (the hotkey panel hides them).
     let tab = TABS[pip.tab().min(TABS.len() - 1)];
+    let is_fo3 = script.as_ref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.is_fallout3());
     // Whether Enter does anything to the selected row: the game's own checks for it.
     let enter = selected.is_some_and(|r| model::enter_acts(&sim.world, r));
-    let hints = page_hints(tab, selected, super::repair::hint_word(offer.as_ref()), info.as_ref().is_some_and(|(_, i)| i.mod_hint), enter);
+    let hints = page_hints_for(tab, selected, super::repair::hint_word(offer.as_ref()), info.as_ref().is_some_and(|(_, i)| i.mod_hint), enter, !is_fo3);
     let panel = hold.slot.is_some();
     if !panel {
         let line = format!("items {tab:?}: {}", frame::hints_line(&hints));
@@ -814,14 +860,19 @@ pub fn draw(
     let first = scroll.as_mut().map(|s| s.bypass_change_detection().resolve(m, &heights, LIST.height())).unwrap_or_else(|| {
         if m.pointer_pick { m.scroll[Side::Player as usize].min(heights.len()) } else { first_shown(&heights, m.scroll[Side::Player as usize], m.selected[Side::Player as usize], LIST.height()) }
     });
+    let (defense_label, defense_tag) = if is_fo3 {
+        (built_in_label("sInventoryDamageResistance"), "DR")
+    } else {
+        (built_in_label("sInventoryDamageThreshold"), "DT")
+    };
     if active.is_changed() || refigured {
-        info!("pipboy items: heading HP {hp}, DT {dt}; rows {first}.. of {} drawn", heights.len());
+        info!("pipboy items: heading HP {hp}, {defense_tag} {dt}; rows {first}.. of {} drawn", heights.len());
     }
     commands.entity(body).despawn_children().with_children(|p| {
         let cards = [
             Card::new(WG.0, WG.1, built_in_label("sInventoryWeight"), wg_text(m)),
             Card::new(HP.0, HP.1, built_in_label("sHitPointsShort"), hp),
-            Card::new(DT.0, DT.1, built_in_label("sInventoryDamageThreshold"), dt),
+            Card::new(DT.0, DT.1, defense_label, dt),
             Card::new(CAPS.0, CAPS.1, built_in_label("sInventoryCaps"), caps.to_string()),
         ];
         frame::heading(p, &mut c, Page::Items.title(), &cards);
@@ -870,6 +921,12 @@ pub fn draw(
 /// hotkey, and on Weapons the mod action (`mod_slots`: the selected weapon has mod slots).
 /// With the keyboard and mouse only the repair action and, on Weapons, the mod action.
 pub fn page_hints(tab: Category, row: Option<&Row>, repair: (&'static str, bool), mod_slots: bool, enter: bool) -> Vec<Hint> {
+    page_hints_for(tab, row, repair, mod_slots, enter, true)
+}
+
+/// [`page_hints`] with `show_mod` controlling whether the FNV weapon-mod hint (`Mod X)`)
+/// is included on the Weapons tab (`false` in native Fallout 3, which has no weapon mods).
+pub fn page_hints_for(tab: Category, row: Option<&Row>, repair: (&'static str, bool), mod_slots: bool, enter: bool, show_mod: bool) -> Vec<Hint> {
     let at = crate::pad::at_menu(fnv_game::game::menus::INVENTORY);
     let key = |k: KeyCode| crate::pad::hint(&[k], at);
     let item = row.filter(|r| r.folder.is_none());
@@ -886,7 +943,7 @@ pub fn page_hints(tab: Category, row: Option<&Row>, repair: (&'static str, bool)
             Hint::new(super::labels::built_in_label("sInventoryHotKey"), hotkey_button(), !holdable),
         ]
     };
-    if tab == Category::Weapons {
+    if show_mod && tab == Category::Weapons {
         // X, with a controller LB (`inventory_menu.xml`'s, `crate::pad::menu_buttons`).
         out.push(Hint::new(built_in_label("sInventoryMod"), key(KeyCode::KeyX), !mod_slots));
     }
@@ -974,9 +1031,19 @@ type Heading = (String, String);
 /// 205/205", "DT 8.0" on the owner's screenshots; hypothesis: the figure is the one combat
 /// uses].
 pub(crate) fn heading(sim: &mut SimState, mut script: Option<&mut crate::script::ScriptState>, combat: Option<&crate::combat::Combat>) -> Heading {
+    let is_fo3 = script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.is_fallout3());
     let hp = super::stats::read::player_hp(sim, script.as_deref_mut());
-    let dt = combat.map(|c| crate::combat::shown_dt(c, script, sim, FormId::PLAYER_REF));
-    (hp_text(hp), dt_text(dt))
+    let defense = if is_fo3 {
+        dr_text(combat.map(|c| crate::combat::shown_dr(c, script, sim, FormId::PLAYER_REF)))
+    } else {
+        dt_text(combat.map(|c| crate::combat::shown_dt(c, script, sim, FormId::PLAYER_REF)))
+    };
+    (hp_text(hp), defense)
+}
+
+/// The DR card's figure in native Fallout 3: whole number, "--" unread.
+pub(crate) fn dr_text(dr: Option<f32>) -> String {
+    dr.map_or_else(|| "--".to_string(), |v| format!("{v:.0}"))
 }
 
 /// The DT card's figure: one decimal, "--" unread.
@@ -1462,5 +1529,27 @@ mod tests {
         assert_eq!(skill_badge("Small Guns"), Some("Interface\\Icons\\TypeIcons\\weap_skill_icon_sm_arms.dds"));
         assert_eq!(skill_badge("Big Guns"), Some("Interface\\Icons\\TypeIcons\\weap_skill_icon_big_guns.dds"));
         assert_eq!(skill_badge("Barter"), None);
+    }
+
+    #[test]
+    fn fo3_book_preview_defaults_to_one_point_and_fnv_to_three() {
+        assert_eq!(book_preview_base(true, None), 1.0);
+        assert_eq!(book_preview_base(false, None), 3.0);
+        assert_eq!(book_preview_base(true, Some(2.0)), 2.0);
+    }
+
+    #[test]
+    fn fo3_armor_card_dr_scales_linearly_and_hides_mod_hint() {
+        let leather = fnv_combat::data::ArmorStats { dr_raw: 2500, dt: 0.0, health: 100, ..Default::default() };
+        assert_eq!(card_dr_fo3(&leather, 1.0, FO3_ARMOR_RATING_BASE, FO3_ARMOR_RATING_MAX).round() as i32, 25);
+        assert_eq!(card_dr_fo3(&leather, 0.5, FO3_ARMOR_RATING_BASE, FO3_ARMOR_RATING_MAX).round() as i32, 15);
+        assert_eq!(card_dr_fo3(&leather, 0.0, FO3_ARMOR_RATING_BASE, FO3_ARMOR_RATING_MAX).round() as i32, 5);
+        assert_eq!(dr_text(Some(25.0)), "25");
+        assert_eq!(dr_text(None), "--");
+
+        let fnv_hints = page_hints_for(Category::Weapons, None, ("Repair", false), true, false, true);
+        let fo3_hints = page_hints_for(Category::Weapons, None, ("Repair", false), true, false, false);
+        assert!(fnv_hints.iter().any(|h| h.word == built_in_label("sInventoryMod")));
+        assert!(!fo3_hints.iter().any(|h| h.word == built_in_label("sInventoryMod")));
     }
 }

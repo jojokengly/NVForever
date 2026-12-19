@@ -209,32 +209,43 @@ fn button_path(name: &str) -> String {
     format!("{BUTTON_RECT}/{name}")
 }
 
-/// Every path the model writes or input reads.
-fn required_paths() -> Vec<String> {
-    let mut paths: Vec<String> = [INVENTORY_MENU, BACKGROUND, TABLINE, TITLE, LINE, LIST, BUTTON_RECT, ICON, BADGE, SKILL_REQ, CARD].iter().map(|s| (*s).to_string()).collect();
-    paths.extend(HEADLINE.iter().map(|s| (*s).to_string()));
+/// Every path the model writes or input reads, for New Vegas (`fallout3 == false`, unchanged)
+/// or native Fallout 3 (`fallout3 == true`, using `IM_Headline_PlayerDRInfo` and omitting
+/// FNV-only `IM_Headline_PlayerDTInfo`, `IM_ItemIconBadge`, `IM_StrReq`, `IM_ModButton`, and
+/// FNV-only `item_stats_display.xml` cards).
+fn required_paths_for(fallout3: bool) -> Vec<String> {
+    let mut paths: Vec<String> = [INVENTORY_MENU, BACKGROUND, TABLINE, TITLE, LINE, LIST, BUTTON_RECT, ICON, CARD].iter().map(|s| (*s).to_string()).collect();
+    if fallout3 {
+        paths.extend([HEADLINE[0], HEADLINE[1], HEADLINE_DR, HEADLINE[3]].iter().map(|s| (*s).to_string()));
+    } else {
+        paths.extend([BADGE, SKILL_REQ].iter().map(|s| (*s).to_string()));
+        paths.extend(HEADLINE.iter().map(|s| (*s).to_string()));
+    }
     paths.push(format!("{LIST}/{}", list::HIGHLIGHT));
     for piece in [list::MARKER, list::UP, list::DOWN, list::PAGE_UP, list::PAGE_DOWN] {
         paths.push(format!("{LIST}/{}/{piece}", list::SCROLLBAR));
     }
     for (name, button) in BUTTONS {
         // [design, #2312] Hotkey is optional: older/cut-down menus still serve.
-        if button != Button::Hotkey {
+        // Fallout 3 has no weapon mods, so IM_ModButton is absent from its XML.
+        if button != Button::Hotkey && !(fallout3 && button == Button::Mod) {
             paths.push(button_path(name));
             paths.push(format!("{}/button_text", button_path(name)));
         }
     }
-    paths.extend(item_card::CARDS.iter().chain(&[item_card::EFFECTS, item_card::CONDITION_ARROWS, item_card::CONDITION_METER, item_card::CONDITION_METER_IMAGE]).map(|c| format!("{CARD}/{c}")));
-    for card in item_card::CARDS.iter().chain(&[item_card::EFFECTS]) {
-        paths.extend(item_card::CARD_TEXTS.map(|t| format!("{CARD}/{card}/{t}")));
-    }
+    paths.extend(item_card::required_paths(CARD, fallout3));
     paths
 }
 
 /// Whether the file has every tile and template the page needs; a file a mod restructured keeps
 /// the hand-built page whole. `cut`: [`CUT_AID`].
 pub fn built(ui: &Ui, cut: Option<&str>) -> Tiled {
-    let paths = required_paths();
+    built_for(ui, cut, false)
+}
+
+/// [`built`] for FNV (`fallout3 == false`) or native Fallout 3 (`fallout3 == true`).
+pub fn built_for(ui: &Ui, cut: Option<&str>, fallout3: bool) -> Tiled {
+    let paths = required_paths_for(fallout3);
     if let Some(cut) = cut {
         if cut.eq_ignore_ascii_case(TEMPLATE) || cut.eq_ignore_ascii_case(TAB_TEMPLATE) {
             return Tiled::No(format!("{cut} missing"));
@@ -318,6 +329,8 @@ pub struct Shown {
     pub condition_title: String,
     /// The hotkey's key held: its slot (0 is key 1). The panel is `hotkey_panel`'s.
     pub panel: Option<usize>,
+    /// Native Fallout 3 mode: shows `IM_Headline_PlayerDRInfo` (DR) and hides FNV weapon mods.
+    pub fallout3: bool,
 }
 
 impl Shown {
@@ -363,6 +376,7 @@ impl Shown {
             hints,
             condition_title,
             panel,
+            fallout3: false,
         }
     }
 }
@@ -384,10 +398,18 @@ fn text(s: &str) -> Value {
 pub fn write_model(ui: &mut Ui, s: &Shown, view: &mut MenuTiles, file_repair_word: &mut Option<String>) {
     item_menu::write_lists(ui, &s.list, view);
     put(ui, BACKGROUND, "visible", on(false));
-    put(ui, HEADLINE_DR, "visible", on(false));
     write_tight_titles(ui, &s.condition_title);
-    for (card, figure) in HEADLINE.iter().zip(&s.figures) {
-        put(ui, card, "_Value", text(figure));
+    if s.fallout3 {
+        put(ui, HEADLINE[2], "visible", on(false));
+        put(ui, HEADLINE_DR, "visible", on(true));
+        for (card, figure) in [HEADLINE[0], HEADLINE[1], HEADLINE_DR, HEADLINE[3]].iter().zip(&s.figures) {
+            put(ui, card, "_Value", text(figure));
+        }
+    } else {
+        put(ui, HEADLINE_DR, "visible", on(false));
+        for (card, figure) in HEADLINE.iter().zip(&s.figures) {
+            put(ui, card, "_Value", text(figure));
+        }
     }
     put(ui, INVENTORY_MENU, "_EquippableItem", on(s.equippable));
     put(ui, INVENTORY_MENU, "_KeyringOpen", on(s.keyring));
@@ -851,18 +873,24 @@ impl InventoryTiles {
     pub(crate) fn clear_navigation_scroll(&mut self) {self.navigation_scroll=None;}
 }
 
-/// The tiles of [`required_paths`], or why the page cannot be drawn.
-fn check_file(ui: &Ui, cut: Option<&str>) -> Result<Vec<TileId>, String> {
-    match built(ui, cut) {
+/// The tiles of [`required_paths_for`], or why the page cannot be drawn.
+fn check_file(ui: &Ui, cut: Option<&str>, fallout3: bool) -> Result<Vec<TileId>, String> {
+    match built_for(ui, cut, fallout3) {
         Tiled::No(reason) => Err(reason),
-        Tiled::Yes => Ok(required_paths().iter().filter_map(|p| resolve_tile(ui, p)).collect()),
+        Tiled::Yes => Ok(required_paths_for(fallout3).iter().filter_map(|p| resolve_tile(ui, p)).collect()),
     }
 }
 
 /// One pass over the page; the menu when all of it went through. `new`: what the model shows, when
 /// it may have changed. `late`: the pass before the drawing; the other, before the scripts, does
 /// the sizes only for a model that changed.
+#[cfg(test)]
 pub(crate) fn page(ui: &mut Ui, new: Option<Shown>, late: bool, tiles: &mut InventoryTiles, fonts: &mut dyn PageFonts) -> Result<TileId, String> {
+    page_for(ui, new, late, tiles, fonts, false)
+}
+
+/// [`page`] for FNV (`fallout3 == false`) or native Fallout 3 (`fallout3 == true`).
+pub(crate) fn page_for(ui: &mut Ui, new: Option<Shown>, late: bool, tiles: &mut InventoryTiles, fonts: &mut dyn PageFonts, fallout3: bool) -> Result<TileId, String> {
     let menu = ui.menu(INVENTORY_MENU).ok_or_else(|| format!("{INVENTORY_MENU} is not in the tree"))?;
     // A new menu tile (the tree built again): its rows, sizes and writes are all to do again.
     if tiles.written.menu != Some(menu) {
@@ -884,7 +912,7 @@ pub(crate) fn page(ui: &mut Ui, new: Option<Shown>, late: bool, tiles: &mut Inve
     }
     let rechecked = w.checked.is_empty() || !w.checked.iter().all(|&t| ui.is_live(t));
     if rechecked {
-        w.checked = check_file(ui, tiles.cut.as_deref())?;
+        w.checked = check_file(ui, tiles.cut.as_deref(), fallout3)?;
         prepare_button_layout(ui);
     }
     let made = ensure_tabs(ui, &mut w.tabs)?;
@@ -1188,15 +1216,23 @@ fn pass(p: &mut ItemsPage<'_, '_>, late: bool) -> Option<Result<TileId, String>>
         let repair = RepairButton { shown: !in_vanilla_misc_folder, usable: offer.as_ref().is_some_and(|o| o.usable()), word };
         let panel = hold.and_then(|h| h.slot);
         let game = &script.rt.as_ref()?.game;
+        let is_fo3 = game.is_fallout3();
         let enter = labels != crate::pad::Labels::Keys && selected.is_some_and(|row| model::enter_acts(&sim.world, row));
         let words = (hints_of(game, selected, enter, labels), fnv_game::ui_loading::game_string(game, CONDITION_TITLE));
         let mut shown = Shown::of(m, card, tab, device, figures, repair, words, panel);
-        apply_modify_lit(&mut shown, tab, tab == 0 && crate::pipboy::item_mod::current(active, sim, combat).is_some());
+        shown.fallout3 = is_fo3;
+        if is_fo3 {
+            shown.modify = false;
+            shown.modify_lit = false;
+        } else {
+            apply_modify_lit(&mut shown, tab, tab == 0 && crate::pipboy::item_mod::current(active, sim, combat).is_some());
+        }
         Some(shown)
     });
     let rt = script.rt.as_mut()?;
+    let is_fo3 = rt.game.is_fallout3();
     let ui = &mut rt.game.ui_tree;
-    let result = page(ui, new, late, &mut p.tiles, &mut p.fonts);
+    let result = page_for(ui, new, late, &mut p.tiles, &mut p.fonts, is_fo3);
     sync_keyboard_focus(&mut rt.game, &mut p.tiles, model, tab, late, result.is_ok());
     let ui = &mut rt.game.ui_tree;
     if late && result.is_ok() && rt.game.tweaks.menu_search && p.search.as_ref().is_some_and(|s| s.focused) {
@@ -1853,6 +1889,7 @@ mod tests {
             hints: Hints { repair: "[R]".into(), modify: "[X]".into(), cancel: "[Back]".into(), ..Default::default() },
             condition_title: "Short".into(),
             panel: None,
+            fallout3: false,
         }
     }
 
@@ -3687,5 +3724,41 @@ End
         assert!(fo3_missing_fnv_tile("InventoryMenu/GLOW_BRANCH/IM_MainRect/IM_HeadlineRect/IM_Headline_PlayerDTInfo missing"));
         assert!(!fo3_missing_fnv_tile("InventoryMenu/GLOW_BRANCH/IM_MainRect/IM_InventoryList missing"));
         assert!(!fo3_missing_fnv_tile("InventoryMenu/GLOW_BRANCH/IM_MainRect/IM_ItemIcon missing"));
+    }
+
+    #[test]
+    fn fallout3_inventory_xml_builds_and_displays_dr_without_fnv_only_tiles() {
+        let mut ui = tree_changed(|xml| {
+            // Strip FNV-only tiles absent from FO3's inventory_menu.xml & item_stats_display.xml,
+            // and provide FO3's DamageResistInfo card instead of DamageThresholdInfo/DAMInfo.
+            xml.replace(r#"<rect name="IM_Headline_PlayerDTInfo"><_Value></_Value></rect>"#, "")
+                .replace(r#"<image name="IM_ItemIconBadge"/>"#, "")
+                .replace(r#"<text name="IM_StrReq"/>"#, "")
+                .replace(r#"<image name="IM_ModButton"><target>&true;</target><y>90</y><width>70</width><height>20</height><text name="button_text"><string>Go</string></text><text name="PCShortcutLabel"></text></image>"#, "")
+                .replace(r#"<rect name="DAMInfo"><_Title>DAMInfo</_Title><_Value></_Value><visible>&false;</visible><text name="CI_TitleText"></text><text name="CI_ValueText"></text></rect>"#, "")
+                .replace(r#"<rect name="DamageThresholdInfo"><_Title>DamageThresholdInfo</_Title><_Value></_Value><visible>&false;</visible><text name="CI_TitleText"></text><text name="CI_ValueText"></text></rect>"#, r#"<rect name="DamageResistInfo"><_Title>DR</_Title><_Value></_Value><visible>&false;</visible><text name="CI_TitleText"></text><text name="CI_ValueText"></text></rect>"#)
+                .replace(r#"<rect name="StrengthReqInfo"><_Title>StrengthReqInfo</_Title><_Value></_Value><visible>&false;</visible><text name="CI_TitleText"></text><text name="CI_ValueText"></text></rect>"#, "")
+                .replace(r#"<image name="CNDArrows"></image>"#, "")
+        });
+        assert!(!built(&ui, None).yes(), "FNV validation still requires FNV-only tiles");
+        assert_eq!(built_for(&ui, None, true), Tiled::Yes, "FO3 validation accepts FO3 inventory_menu.xml");
+
+        let mut s = shown(2, 0);
+        s.fallout3 = true;
+        s.modify = false;
+        s.figures = ["45/200".into(), "120/120".into(), "24".into(), "350".into()];
+        s.list.card = Some(Info {
+            first: Some((crate::pipboy::items::FirstStat::Resistance, "DR", "18".into())),
+            weight: Some("10.00".into()),
+            value: Some("150".into()),
+            condition: Some(0.9),
+            ..Info::default()
+        });
+        let mut t = InventoryTiles::default();
+        page_for(&mut ui, Some(s), true, &mut t, &mut TestFonts::default(), true).unwrap();
+        assert_eq!(ui.get_float(&format!("{HEADLINE_DR}/visible")), Some(1.0));
+        assert_eq!(ui.get_string(&format!("{HEADLINE_DR}/_Value")).as_deref(), Some("24"));
+        assert_eq!(ui.get_float(&format!("{CARD}/DamageResistInfo/visible")), Some(1.0));
+        assert_eq!(ui.get_string(&format!("{CARD}/DamageResistInfo/_Value")).as_deref(), Some("18"));
     }
 }

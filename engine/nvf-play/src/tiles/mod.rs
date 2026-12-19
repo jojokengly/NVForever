@@ -420,7 +420,7 @@ impl HudTiles<'_> {
     /// from its `MARGIN_X` in to the tile piece's place on the view's edge [observed: hud.md
     /// §14, `ActionPoints` at W - 386; design: `hud::label_places`], and how far the
     /// condition row moves for the ammo abbreviation (its width in font 7).
-    fn corner(&self, shown: fnv_game::ui_hud::Shown, fonts: &mut draw::FontKit) -> vanilla::Corner {
+    fn corner(&self, shown: fnv_game::ui_hud::Shown, fonts: &mut draw::FontKit, jam_arrows: bool) -> vanilla::Corner {
         let (labels, line) = fonts.hud_labels();
         let shift = crate::hud::MARGIN_X;
         let top = |(x, base): (f32, f32), shift: f32| (f64::from(x - shift), f64::from(base - line));
@@ -439,6 +439,7 @@ impl HudTiles<'_> {
             condition_shift,
             ammo_label,
             condition: shown.condition,
+            jam_arrows,
         }
     }
 
@@ -880,7 +881,7 @@ fn write(
         if menus.hud {
             {
                 let _span = info_span!("tiles::write::corners").entered();
-                let corner = hud.corner(shown, &mut fonts);
+                let corner = hud.corner(shown, &mut fonts, !rt.game.is_fallout3());
                 vanilla::write_corners(&mut rt.game.ui_tree, &corner);
             }
             let notices_span = info_span!("tiles::write::notices").entered();
@@ -1042,7 +1043,7 @@ fn write_container(
     let Some(rt) = script.rt.as_ref() else { return };
     let game = &rt.game;
     if model.is_some() && game.ui_files.is_some() && game.menu == Some(crate::script::MENU_CONTAINER) && !st.warned {
-        if let menus::Tiled::No(reason) = container_menu::built(&game.ui_tree) {
+        if let menus::Tiled::No(reason) = container_menu::built_for(&game.ui_tree, game.is_fallout3()) {
             warn!("{} drawn by hand: {reason}", container_menu::CONTAINER_MENU);
             st.warned = true;
         }

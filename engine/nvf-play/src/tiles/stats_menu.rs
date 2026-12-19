@@ -172,18 +172,18 @@ fn flag(on: bool) -> Value {
 /// What General has of its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GeneralPaths {
-    pub container: TileId,
+    pub container: Option<TileId>,
     pub general: TileId,
-    pub reputation: TileId,
+    pub reputation: Option<TileId>,
     pub karma_rect: TileId,
     pub karma_alignment: TileId,
     pub karma_image: TileId,
     pub karma_title: TileId,
-    pub rep_rect: TileId,
-    pub rep_image: TileId,
-    pub rep_title: TileId,
-    pub rep_name: TileId,
-    pub button: TileId,
+    pub rep_rect: Option<TileId>,
+    pub rep_image: Option<TileId>,
+    pub rep_title: Option<TileId>,
+    pub rep_name: Option<TileId>,
+    pub button: Option<TileId>,
     /// The button's words.
     pub button_text: Option<TileId>,
     /// Which list these were last used for ([`Paths::in_mode`]).
@@ -211,8 +211,8 @@ pub struct HintPaths {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StatusPaths {
     pub container: TileId,
-    pub subs: [TileId; 6],
-    pub hints: [HintPaths; 4],
+    pub subs: [Option<TileId>; 6],
+    pub hints: [Option<HintPaths>; 4],
     pub limbs: [LimbPaths; 6],
     pub face: TileId,
     pub name: TileId,
@@ -220,7 +220,7 @@ pub struct StatusPaths {
     pub rads: TileId,
     pub rads_mid: TileId,
     pub rads_max: TileId,
-    pub needs: [[TileId; 3]; 3],
+    pub needs: [Option<[TileId; 3]>; 3],
     pub effects: TileId,
     pub no_effects: TileId,
     /// The limb-switch hint button (`stats_healing_mode`) and its words, in a file that has them
@@ -269,7 +269,7 @@ impl Paths {
     pub fn list(&self) -> TileId {
         match self.tab {
             TabPaths::List { list } => list,
-            TabPaths::General(g) if g.showing_reputation => g.reputation,
+            TabPaths::General(g) if g.showing_reputation => g.reputation.unwrap_or(g.general),
             TabPaths::General(g) => g.general,
             TabPaths::Status(st) => st.effects,
         }
@@ -286,7 +286,7 @@ impl Paths {
     /// General's list that is not shown.
     fn other_list(&self) -> Option<TileId> {
         match self.tab {
-            TabPaths::General(g) => Some(if g.showing_reputation { g.general } else { g.reputation }),
+            TabPaths::General(g) => if g.showing_reputation { Some(g.general) } else { g.reputation },
             _ => None,
         }
     }
@@ -294,7 +294,7 @@ impl Paths {
     /// These paths for General's list `reputation` says; any other tab's are as they are.
     fn in_mode(mut self, reputation: bool) -> Paths {
         if let TabPaths::General(g) = &mut self.tab {
-            g.showing_reputation = reputation;
+            g.showing_reputation = reputation && g.reputation.is_some();
         }
         self
     }
@@ -303,7 +303,7 @@ impl Paths {
     fn is_list(&self, t: TileId) -> bool {
         match self.tab {
             TabPaths::List { list } => t == list,
-            TabPaths::General(g) => t == g.general || t == g.reputation,
+            TabPaths::General(g) => t == g.general || g.reputation == Some(t),
             TabPaths::Status(st) => t == st.effects,
         }
     }
@@ -312,13 +312,17 @@ impl Paths {
     fn tab_tiles(&self) -> Vec<TileId> {
         match self.tab {
             TabPaths::List { list } => vec![list],
-            TabPaths::General(g) => vec![g.container, g.general, g.reputation, g.karma_rect, g.karma_alignment, g.karma_image, g.karma_title, g.rep_rect, g.rep_image, g.rep_title, g.rep_name, g.button],
+            TabPaths::General(g) => {
+                let mut all = vec![g.general, g.karma_rect, g.karma_alignment, g.karma_image, g.karma_title];
+                all.extend([g.container, g.reputation, g.rep_rect, g.rep_image, g.rep_title, g.rep_name, g.button].into_iter().flatten());
+                all
+            }
             TabPaths::Status(st) => {
                 let mut all = vec![st.container, st.face, st.name, st.resist, st.rads, st.rads_mid, st.rads_max, st.effects, st.no_effects];
-                all.extend(st.subs);
-                all.extend(st.hints.iter().flat_map(|h| [h.button, h.words, h.key]));
+                all.extend(st.subs.into_iter().flatten());
+                all.extend(st.hints.iter().flatten().flat_map(|h| [h.button, h.words, h.key]));
                 all.extend(st.limbs.iter().flat_map(|l| [l.picture, l.pct, l.meter, l.crippled]));
-                all.extend(st.needs.iter().flatten());
+                all.extend(st.needs.iter().flatten().flatten());
                 all
             }
         }
@@ -387,6 +391,13 @@ fn has_template(ui: &Ui, list: TileId, template: &str) -> bool {
 /// reason when one is missing (a missing or cut-down file keeps the hand-built page). `cut`:
 /// [`CUT_AID`].
 pub fn paths(ui: &Ui, page: usize, cut: Option<&str>) -> Result<Paths, String> {
+    paths_for(ui, page, cut, false)
+}
+
+/// [`paths`] for FNV (`fallout3 == false`, unchanged) or native Fallout 3 (`fallout3 == true`,
+/// where Hardcore sub-pages/needs, `stats_drbag_button`, and General's FNV Reputation tiles
+/// are absent from `stats_menu.xml`).
+pub fn paths_for(ui: &Ui, page: usize, cut: Option<&str>, fallout3: bool) -> Result<Paths, String> {
     let menu = ui.menu(STATS_MENU).ok_or_else(|| format!("{STATS_MENU} is not in the tree"))?;
     let mut found: HashMap<String, TileId> = HashMap::new();
     let mut stack = vec![menu];
@@ -404,15 +415,22 @@ pub fn paths(ui: &Ui, page: usize, cut: Option<&str>) -> Result<Paths, String> {
     }
     let get = |name: &str| found.get(&name.to_ascii_lowercase()).copied().ok_or_else(|| format!("{name} missing"));
     let tab = if page == STATUS_TAB {
-        let mut subs = [menu; 6];
-        for (t, name) in subs.iter_mut().zip(SUB_BUTTONS) {
-            *t = get(name)?;
+        let mut subs = [None; 6];
+        for (i, (t, name)) in subs.iter_mut().zip(SUB_BUTTONS).enumerate() {
+            *t = if fallout3 && i >= 3 { get(name).ok() } else { Some(get(name)?) };
         }
-        let mut hints = [HintPaths { button: menu, words: menu, key: menu }; 4];
-        for (h, name) in hints.iter_mut().zip(HINT_BUTTONS) {
-            let button = get(name)?;
+        let mut hints = [None; 4];
+        for (i, (h, name)) in hints.iter_mut().zip(HINT_BUTTONS).enumerate() {
+            let button = if fallout3 && i == 1 {
+                match get(name) {
+                    Ok(b) => b,
+                    Err(_) => continue,
+                }
+            } else {
+                get(name)?
+            };
             let part = |part: &str| find_named(ui, button, part).ok_or_else(|| format!("{name} has no {part}"));
-            *h = HintPaths { button, words: part(BUTTON_TEXT)?, key: part(HINT_KEY_LABEL)? };
+            *h = Some(HintPaths { button, words: part(BUTTON_TEXT)?, key: part(HINT_KEY_LABEL)? });
         }
         let mut limbs = [LimbPaths { picture: menu, pct: menu, meter: menu, crippled: menu }; 6];
         for (l, name) in limbs.iter_mut().zip(LIMB_TILES) {
@@ -423,10 +441,12 @@ pub fn paths(ui: &Ui, page: usize, cut: Option<&str>) -> Result<Paths, String> {
                 crippled: get(&format!("stats_player_{name}_crippled"))?,
             };
         }
-        let mut needs = [[menu; 3]; 3];
+        let mut needs = [None; 3];
         for (tiles, names) in needs.iter_mut().zip(NEEDS) {
-            for (t, name) in tiles.iter_mut().zip(names) {
-                *t = get(name)?;
+            if fallout3 {
+                *tiles = (|| Some([get(names[0]).ok()?, get(names[1]).ok()?, get(names[2]).ok()?]))();
+            } else {
+                *tiles = Some([get(names[0])?, get(names[1])?, get(names[2])?]);
             }
         }
         TabPaths::Status(StatusPaths {
@@ -447,21 +467,24 @@ pub fn paths(ui: &Ui, page: usize, cut: Option<&str>) -> Result<Paths, String> {
             healing_text: get(HEALING).ok().and_then(|b| find_named(ui, b, BUTTON_TEXT)),
         })
     } else if page == GENERAL_TAB {
+        let opt = |name: &str| if fallout3 { Ok(get(name).ok()) } else { get(name).map(Some) };
+        let reputation = opt(REPUTATION_LIST)?;
+        let button = opt(SWITCH)?;
         TabPaths::General(GeneralPaths {
-            container: get(GENREP)?,
+            container: opt(GENREP)?,
             general: get(GENERAL_LIST)?,
-            reputation: get(REPUTATION_LIST)?,
+            reputation,
             karma_rect: get(KARMA_RECT)?,
             karma_alignment: get(KARMA_ALIGNMENT)?,
             karma_image: get(KARMA_IMAGE)?,
             karma_title: get(KARMA_TITLE)?,
-            rep_rect: get(REP_RECT)?,
-            rep_image: get(REP_IMAGE)?,
-            rep_title: get(REP_TITLE)?,
-            rep_name: get(REP_NAME)?,
-            button: get(SWITCH)?,
-            button_text: get(SWITCH).ok().and_then(|b| find_named(ui, b, BUTTON_TEXT)),
-            showing_reputation: true,
+            rep_rect: opt(REP_RECT)?,
+            rep_image: opt(REP_IMAGE)?,
+            rep_title: opt(REP_TITLE)?,
+            rep_name: opt(REP_NAME)?,
+            button,
+            button_text: button.and_then(|b| find_named(ui, b, BUTTON_TEXT)),
+            showing_reputation: reputation.is_some(),
         })
     } else {
         let name = page.checked_sub(1).and_then(|i| LISTS.get(i)).ok_or_else(|| format!("tab {page} has no list"))?;
@@ -916,16 +939,24 @@ pub fn write_model(ui: &mut Ui, p: &Paths, rows: &[MadeRow], s: &Shown) {
 /// switch writes a word, never its key alone, and the key is the setting's or the pad's
 /// ([`SWITCH_HINT`]).
 fn write_general(ui: &mut Ui, g: &GeneralPaths, s: &GeneralShown, reputation: bool) {
-    ui.write_changed(g.container, "user0", flag(reputation));
-    for (tile, text) in [(g.karma_alignment, &s.karma_word), (g.karma_title, &s.karma_title), (g.rep_title, &s.rep_title), (g.rep_name, &s.rep_name)] {
-        ui.write_changed(tile, "string", Value::Str(text.clone()));
-        ui.write_changed(tile, "visible", flag(!text.is_empty()));
+    if let Some(container) = g.container {
+        ui.write_changed(container, "user0", flag(reputation));
     }
-    for (tile, file) in [(g.karma_image, &s.karma_picture), (g.rep_image, &s.rep_picture)] {
-        ui.write_changed(tile, "filename", Value::Str(file.clone()));
-        ui.write_changed(tile, "visible", flag(!file.is_empty()));
+    for (tile, text) in [(Some(g.karma_alignment), &s.karma_word), (Some(g.karma_title), &s.karma_title), (g.rep_title, &s.rep_title), (g.rep_name, &s.rep_name)] {
+        if let Some(tile) = tile {
+            ui.write_changed(tile, "string", Value::Str(text.clone()));
+            ui.write_changed(tile, "visible", flag(!text.is_empty()));
+        }
     }
-    ui.write_changed(g.button, "_PCButtonText", Value::Str(s.hint.clone()));
+    for (tile, file) in [(Some(g.karma_image), &s.karma_picture), (g.rep_image, &s.rep_picture)] {
+        if let Some(tile) = tile {
+            ui.write_changed(tile, "filename", Value::Str(file.clone()));
+            ui.write_changed(tile, "visible", flag(!file.is_empty()));
+        }
+    }
+    if let Some(button) = g.button {
+        ui.write_changed(button, "_PCButtonText", Value::Str(s.hint.clone()));
+    }
     if let Some(words) = g.button_text {
         ui.write_changed(words, "string", Value::Str(s.switch_word.clone()));
     }
@@ -943,7 +974,7 @@ fn write_status(ui: &mut Ui, menu: TileId, st: &StatusPaths, s: &StatusShown, su
     for (name, need) in ["user11", "user12", "user13"].into_iter().zip(s.need_meters) {
         ui.write_changed(menu, name, Value::Num(need));
     }
-    for &button in &st.subs[3..] {
+    for &button in st.subs[3..].iter().flatten() {
         ui.write_changed(button, "visible", flag(s.hardcore));
     }
     for (i, l) in st.limbs.iter().enumerate() {
@@ -956,6 +987,7 @@ fn write_status(ui: &mut Ui, menu: TileId, st: &StatusPaths, s: &StatusShown, su
     ui.write_changed(st.face, "filename", Value::Str(stats::BOY_FACE.to_string()));
     ui.write_changed(st.name, "string", Value::Str(s.name.clone()));
     for (h, line) in st.hints.iter().zip(&s.hints) {
+        let Some(h) = h else { continue };
         ui.write_changed(h.button, "visible", flag(line.shown));
         ui.write_changed(h.words, "string", Value::Str(line.words.clone()));
         ui.write_changed(h.button, "_PCButtonText", Value::Str(line.key.clone()));
@@ -967,6 +999,7 @@ fn write_status(ui: &mut Ui, menu: TileId, st: &StatusPaths, s: &StatusShown, su
     ui.write_changed(st.rads_mid, "string", Value::Str(whole(stats::RAD_MAX / 2.0)));
     ui.write_changed(st.rads_max, "string", Value::Str(whole(stats::RAD_MAX)));
     for (tiles, figure) in st.needs.iter().zip(&s.needs) {
+        let Some(tiles) = tiles else { continue };
         ui.write_changed(tiles[0], "string", Value::Str(figure.clone()));
         ui.write_changed(tiles[1], "string", Value::Str(whole(stats::RAD_MAX / 2.0)));
         ui.write_changed(tiles[2], "string", Value::Str(whole(stats::RAD_MAX)));
@@ -1600,13 +1633,20 @@ pub(super) fn write_file_sizes(ui: &mut Ui, menu: TileId, done: &mut HashMap<Til
 
 /// One pass over tab `tab`; the menu when all of it went through. `late`: the pass before the
 /// drawing; the other, before the scripts, does the sizes only for a model that changed.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn page(ui: &mut Ui, snap: &Snapshot, view: &mut StatsView, tab: usize, device: bool, late: bool, tiles: &mut StatsTiles, fonts: &mut dyn PageFonts) -> Result<TileId, String> {
+    page_for(ui, snap, view, tab, device, late, tiles, fonts, false)
+}
+
+/// [`page`] for FNV (`fallout3 == false`) or native Fallout 3 (`fallout3 == true`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn page_for(ui: &mut Ui, snap: &Snapshot, view: &mut StatsView, tab: usize, device: bool, late: bool, tiles: &mut StatsTiles, fonts: &mut dyn PageFonts, fallout3: bool) -> Result<TileId, String> {
     let mut words = tiles.words.clone();
     let w = &mut tiles.written;
     let p = match w.paths.filter(|c| c.page == tab && c.live(ui) && ui.menu(STATS_MENU) == Some(c.menu)) {
         Some(p) => p,
-        None => paths(ui, tab, tiles.cut.as_deref())?,
+        None => paths_for(ui, tab, tiles.cut.as_deref(), fallout3)?,
     }
     .in_mode(view.reputation);
     // A new menu tile (the tree built again): its rows, sizes and writes are all to do again.
@@ -1663,9 +1703,10 @@ pub(crate) fn page(ui: &mut Ui, snap: &Snapshot, view: &mut StatsView, tab: usiz
         }
     }
     if tab == STATUS_TAB {
-        view.set_status_pages(if snap.hardcore { SUB_BUTTONS.len() } else { 3 });
+        let has_hardcore_subs = matches!(p.tab, TabPaths::Status(st) if st.subs[3..].iter().all(Option::is_some));
+        view.set_status_pages(if snap.hardcore && has_hardcore_subs { SUB_BUTTONS.len() } else { 3 });
     }
-    if snap.hide_reputation {
+    if snap.hide_reputation || matches!(p.tab, TabPaths::General(g) if g.reputation.is_none()) {
         view.reputation = false;
     }
     let aimed = (tab == STATUS_TAB && view.status == 0).then(|| view.aimed()).flatten();
@@ -1791,7 +1832,7 @@ pub(crate) fn page(ui: &mut Ui, snap: &Snapshot, view: &mut StatsView, tab: usiz
         write_tabs(ui, &p, &mut w.tabs_marked);
         if let TabPaths::Status(st) = &p.tab {
             if !std::mem::replace(&mut w.subs_marked, true) {
-                let subs: Vec<(TileId, Option<TileId>)> = st.subs.iter().map(|&b| (b, find_named(ui, b, TAB_INNER))).collect();
+                let subs: Vec<(TileId, Option<TileId>)> = st.subs.iter().flatten().map(|&b| (b, find_named(ui, b, TAB_INNER))).collect();
                 mark_inner_rects(ui, subs);
             }
         }
@@ -2042,9 +2083,10 @@ fn pass(p: &mut StatsPage<'_>, late: bool) -> Option<Result<TileId, String>> {
     let Some(snap) = p.prepared.as_deref().and_then(|x| x.snap.as_ref()) else {
         return late.then(|| Err("nothing to show yet".to_string()));
     };
+    let is_fo3 = game.is_fallout3();
     // What the page does to the view (the bound) is no new look for the hand-built page.
     let view = p.view.as_mut()?.bypass_change_detection();
-    Some(page(&mut game.ui_tree, snap, view, tab, device, late, &mut p.tiles, &mut p.fonts))
+    Some(page_for(&mut game.ui_tree, snap, view, tab, device, late, &mut p.tiles, &mut p.fonts, is_fo3))
 }
 
 /// Before the scripts, after the tile input: this frame's model in the tree, and the scroll.
@@ -2181,10 +2223,10 @@ pub fn stats_tile(ui: &Ui, p: &Paths, rows: &[MadeRow], tile: TileId) -> Option<
             return Some(StatsTile::Row(r.index));
         }
         if let Some(st) = status {
-            if let Some(i) = st.subs.iter().position(|&x| x == t) {
+            if let Some(i) = st.subs.iter().position(|&x| x == Some(t)) {
                 return Some(StatsTile::Sub(i));
             }
-            if let Some(i) = st.hints.iter().position(|h| h.button == t) {
+            if let Some(i) = st.hints.iter().position(|h| h.is_some_and(|h| h.button == t)) {
                 return Some(StatsTile::Hint(i));
             }
             if st.healing == Some(t) {
@@ -2201,7 +2243,7 @@ pub fn stats_tile(ui: &Ui, p: &Paths, rows: &[MadeRow], tile: TileId) -> Option<
         if let Some(i) = p.tabs.iter().position(|&x| x == t) {
             return Some(StatsTile::Tab(i));
         }
-        if matches!(p.tab, TabPaths::General(g) if g.button == t) {
+        if matches!(p.tab, TabPaths::General(g) if g.button == Some(t)) {
             return Some(StatsTile::Switch);
         }
         if in_bar {
@@ -3439,13 +3481,13 @@ mod tests {
         assert_eq!(num(&ui, st.limbs[0].pct, "target"), 1.0, "the owner's click on the bar");
         assert_eq!(text(&ui, st.face, "filename"), stats::BOY_FACE);
         assert_eq!(text(&ui, st.name, "string"), "Player - Lv 3", "the setting's word");
-        assert_eq!(text(&ui, st.hints[0].words, "string"), "(2) Item A");
-        assert_eq!(text(&ui, st.hints[0].button, "_PCButtonText"), "<S>");
-        assert!(ui.tile(st.hints[0].words).get("brightness").is_none(), "not the signal");
-        assert_eq!((num(&ui, st.hints[0].button, "visible"), num(&ui, st.hints[1].button, "visible")), (1.0, 1.0));
-        assert_eq!((num(&ui, st.hints[2].button, "visible"), num(&ui, st.hints[3].button, "visible")), (0.0, 0.0), "RAD's");
-        assert_eq!((num(&ui, st.hints[0].button, "target"), num(&ui, st.hints[1].button, "target")), (1.0, 0.0), "lit while usable");
-        assert_eq!(num(&ui, st.subs[3], "visible"), 0.0, "Hardcore's");
+        assert_eq!(text(&ui, st.hints[0].unwrap().words, "string"), "(2) Item A");
+        assert_eq!(text(&ui, st.hints[0].unwrap().button, "_PCButtonText"), "<S>");
+        assert!(ui.tile(st.hints[0].unwrap().words).get("brightness").is_none(), "not the signal");
+        assert_eq!((num(&ui, st.hints[0].unwrap().button, "visible"), num(&ui, st.hints[1].unwrap().button, "visible")), (1.0, 1.0));
+        assert_eq!((num(&ui, st.hints[2].unwrap().button, "visible"), num(&ui, st.hints[3].unwrap().button, "visible")), (0.0, 0.0), "RAD's");
+        assert_eq!((num(&ui, st.hints[0].unwrap().button, "target"), num(&ui, st.hints[1].unwrap().button, "target")), (1.0, 0.0), "lit while usable");
+        assert_eq!(num(&ui, st.subs[3].unwrap(), "visible"), 0.0, "Hardcore's");
         assert_eq!(rows_under(&ui, st.effects), 0);
         // No display on this tab.
         let p = paths(&ui, STATUS_TAB, None).unwrap();
@@ -3466,7 +3508,7 @@ mod tests {
         assert_eq!(text(&ui, st.resist, "string"), "8%");
         assert_eq!(text(&ui, st.rads, "string"), "320");
         assert_eq!((text(&ui, st.rads_mid, "string"), text(&ui, st.rads_max, "string")), ("500".to_string(), "1000".to_string()));
-        assert_eq!((num(&ui, st.hints[0].button, "visible"), num(&ui, st.hints[2].button, "visible")), (0.0, 1.0));
+        assert_eq!((num(&ui, st.hints[0].unwrap().button, "visible"), num(&ui, st.hints[2].unwrap().button, "visible")), (0.0, 1.0));
         assert_eq!(num(&ui, menu, "user1"), 320.0);
         // Nothing at no rads.
         let mut s = status_snap();
@@ -3517,7 +3559,7 @@ mod tests {
         v.status = 3;
         let menu = run_tab(&mut ui, &s, &mut v, STATUS_TAB, &mut t).unwrap();
         let st = status_paths(&ui);
-        for &sub in &st.subs[3..6] {
+        for &sub in st.subs[3..6].iter().flatten() {
             assert_eq!(num(&ui, sub, "visible"), 1.0);
         }
         assert_eq!(num(&ui, st.container, "user0"), 3.0);
@@ -3525,13 +3567,13 @@ mod tests {
         assert_eq!(num(&ui, menu, "user1"), s.rads, "the rads stay on user1 on a need's page");
         assert_eq!((num(&ui, menu, "user11"), num(&ui, menu, "user12"), num(&ui, menu, "user13")), (710.0, 0.0, 130.0));
         assert_eq!(num(&ui, menu, "user2"), 1000.0);
-        assert_eq!((text(&ui, st.needs[0][0], "string"), text(&ui, st.needs[1][0], "string")), ("710".to_string(), String::new()));
-        assert_eq!(text(&ui, st.needs[2][2], "string"), "1000");
+        assert_eq!((text(&ui, st.needs[0].unwrap()[0], "string"), text(&ui, st.needs[1].unwrap()[0], "string")), ("710".to_string(), String::new()));
+        assert_eq!(text(&ui, st.needs[2].unwrap()[2], "string"), "1000");
         assert!(describe(&ui, t.written.paths.as_ref().unwrap(), &t.written).contains("Status H2O from tiles"));
         s.hardcore = false;
         run_tab(&mut ui, &s, &mut v, STATUS_TAB, &mut t).unwrap();
         assert_eq!(v.status, 2);
-        assert_eq!(num(&ui, st.subs[3], "visible"), 0.0);
+        assert_eq!(num(&ui, st.subs[3].unwrap(), "visible"), 0.0);
     }
 
     #[test]
@@ -3669,7 +3711,7 @@ mod tests {
 
     fn p_button(p: &Paths) -> TileId {
         match p.tab {
-            TabPaths::General(g) => g.button,
+            TabPaths::General(g) => g.button.unwrap(),
             TabPaths::List { list } => list,
             TabPaths::Status(st) => st.effects,
         }
@@ -4446,5 +4488,61 @@ mod tests {
         assert!(!fo3_missing_fnv_tile("stats_CND_button missing"));
         assert!(!fo3_missing_fnv_tile("stats_status_container missing"));
         assert!(!fo3_missing_fnv_tile("nothing to show yet"));
+    }
+
+    #[test]
+    fn fallout3_stats_menu_builds_status_and_general_without_fnv_only_tiles() {
+        // Strip Hardcore buttons/needs, Doctor's Bag button, and FNV Reputation tiles from the
+        // fixture to match Fallout 3's shipped `stats_menu.xml`.
+        let mut ui = tree_changed(|x| {
+            let mut s = x.to_string();
+            for name in ["stats_H20_button", "stats_FOD_button", "stats_SLP_button"] {
+                let tag = format!(r#"<hotrect name="{name}""#);
+                if let Some(a) = s.find(&tag) {
+                    let b = s[a..].find("</hotrect>").unwrap() + a + "</hotrect>".len();
+                    s.replace_range(a..b, "");
+                }
+            }
+            if let Some(a) = s.find(r#"<hotrect name="stats_drbag_button""#) {
+                let b = s[a..].find("</hotrect>").unwrap() + a + "</hotrect>".len();
+                s.replace_range(a..b, "");
+            }
+            for names in NEEDS {
+                for name in names {
+                    s = s.replace(&format!(r#"<text name="{name}"/>"#), "");
+                }
+            }
+            // Replace stats_genrep_container wrapper with FO3's flat stats_general_container + karma rect.
+            s = s.replace(r#"<hotrect name="stats_genrep_container"><x>20</x><y>50</y><user0>1</user0>"#, r#"<rect name="fo3_general_holder"><x>20</x><y>50</y>"#);
+            for name in ["stats_reputation_container", "stats_reptitle_rect", "stats_genrep_button"] {
+                for tag_kind in ["hotrect", "rect"] {
+                    let open = format!(r#"<{tag_kind} name="{name}""#);
+                    let close = format!("</{tag_kind}>");
+                    if let Some(a) = s.find(&open) {
+                        let b = s[a..].find(&close).unwrap() + a + close.len();
+                        s.replace_range(a..b, "");
+                    }
+                }
+            }
+            s.replacen("</hotrect>", "</rect>", 1)
+        });
+        // FNV strict validation rejects the FO3 tree on Status and General.
+        assert!(paths(&ui, STATUS_TAB, None).is_err());
+        assert!(paths(&ui, GENERAL_TAB, None).is_err());
+        // FO3 validation accepts both Status and General cleanly and renders them.
+        assert!(paths_for(&ui, STATUS_TAB, None, true).is_ok());
+        assert!(paths_for(&ui, GENERAL_TAB, None, true).is_ok());
+
+        let mut v = view();
+        let mut t = status_tiles();
+        let s = status_snap();
+        page_for(&mut ui, &s, &mut v, STATUS_TAB, true, true, &mut t, &mut TestFonts, true).unwrap();
+
+        let mut gv = StatsView::with_lens([0, 7, 13, 2, 2]);
+        let mut gt = StatsTiles::default();
+        let mut gs = general_snap();
+        gs.hide_reputation = true;
+        page_for(&mut ui, &gs, &mut gv, GENERAL_TAB, true, true, &mut gt, &mut TestFonts, true).unwrap();
+        assert!(!gv.reputation, "FO3 General tab stays on General stats (no reputation list)");
     }
 }
