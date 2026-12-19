@@ -788,13 +788,23 @@ impl Game<'_> {
         self.other.jip7.armor_condition_penalty.unwrap_or(self.tweaks.armor_condition_penalty)
     }
 
-    /// Effective armour DR/DT condition share: full at or above 50 %, falling by
-    /// `1 - (0.5 - condition) * penalty.max(0.0) * 0.8` clamped at 0.0
-    /// (`fnv_combat::condition::armor_mult_with`, whose 0.8 is the original's observed
-    /// slope, #7272), reading [`Self::armor_condition_penalty`].
+    /// Effective armour DR/DT condition share:
+    /// - New Vegas: full at or above 50 %, falling by
+    ///   `1 - (0.5 - condition) * penalty.max(0.0) * 0.8` clamped at 0.0
+    ///   (`fnv_combat::condition::armor_mult_with`, whose 0.8 is the original's observed
+    ///   slope, #7272), reading [`Self::armor_condition_penalty`].
+    /// - Native Fallout 3 (when no JIP/tweak penalty override is active): linear
+    ///   `fArmorRatingBase + (fArmorRatingMax - fArmorRatingBase) * condition`
+    ///   (`0.20 + 0.80 * c` in `Fallout3.esm`).
     pub fn armor_condition_mult(&self, condition: f32) -> f64 {
+        let c = f64::from(condition).clamp(0.0, 1.0);
+        if self.is_fallout3() && self.other.jip7.armor_condition_penalty.is_none() && (self.tweaks.armor_condition_penalty - 1.0).abs() < f64::EPSILON {
+            let base = f64::from(self.world.setting_f32("fArmorRatingBase").unwrap_or(0.20));
+            let max = f64::from(self.world.setting_f32("fArmorRatingMax").unwrap_or(1.0));
+            return (base + (max - base) * c).max(0.0);
+        }
         let slope = f64::from(fnv_sim::inventory::ARMOR_CONDITION_SLOPE);
-        (1.0 - (0.5 - f64::from(condition).clamp(0.0, 1.0)).max(0.0) * self.armor_condition_penalty().max(0.0) * slope).max(0.0)
+        (1.0 - (0.5 - c).max(0.0) * self.armor_condition_penalty().max(0.0) * slope).max(0.0)
     }
 
     /// SetWeatherTransitionTimeOverride's seconds, `None` without one [documented: "no

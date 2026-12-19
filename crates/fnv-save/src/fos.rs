@@ -381,7 +381,8 @@ pub struct FosPlayer {
     pub appearance: Option<FosPlayerAppearance>,
     /// Tag skills, as actor value codes (PlayerClass, change flag 1) [observed: vanilla 1.4.0.525 A/B save pairs].
     pub tag_skills: Vec<u32>,
-    /// Whether the 232-entry actor-value block matched the observed bar-separated layout.
+    /// Whether the actor-value block (`232` entries in New Vegas, `217` in Fallout 3)
+    /// matched the observed bar-separated layout.
     pub av_parsed: bool,
     /// The first array of actor-value modifiers by code (§6.4), non-zero entries
     /// [observed: nvfairport's equal the worn Vault 21 Jumpsuit's enchantment; vanilla 1.4.0.525
@@ -396,8 +397,9 @@ pub struct FosPlayer {
     /// and limb conditions 25–31) and natural positive growing meters (RadiationRads 54 from
     /// WaterUnpurified and Hardcore Dehydration 73 from alcohol)].
     pub av_damage: Vec<(u32, f32)>,
-    /// The 232nd float immediately after the 3×77 actor-value arrays (§6.4), when non-zero
-    /// [observed: vanilla 1.4.0.525 A/B save pairs: player Health damage delta, negative when injured].
+    /// The final float immediately after the three actor-value arrays (`3×77` in New Vegas,
+    /// `3×72` in Fallout 3, §6.4), when non-zero [observed: vanilla 1.4.0.525 A/B save
+    /// pairs: player Health damage delta, negative when injured].
     pub health_damage: Option<f32>,
     /// Post-AV finite float (`0x00 | f32 |`, gated on `ACHR 0x14` change flag bit 4, §6.4)
     /// [observed: vanilla 1.4.0.525 A/B save pairs: player scale].
@@ -818,6 +820,8 @@ pub struct Fos {
     pub header: FosHeader,
     /// Uncompressed RGB screenshot pixels (`screenshot_width * screenshot_height * 3`, §3.2).
     pub screenshot_rgb: Vec<u8>,
+    /// Form version byte after the screenshot (`15` for Fallout 3, `27` for New Vegas).
+    pub form_version: u8,
     /// The load order the save was made with; a form ID's top byte indexes it (§4).
     pub plugins: Vec<String>,
     pub form_ids: Vec<u32>,
@@ -827,11 +831,19 @@ pub struct Fos {
     pub changed: Vec<ChangedForm>,
 }
 
-/// The number of actor values in each modifier array of the player's record.
+/// The number of actor values in each modifier array of the player's record in New Vegas.
 const AV_COUNT: usize = 77;
-/// f32 entries between the place and the rest of the player's record: three arrays of
-/// [`AV_COUNT`] and one more [observed: 232 in every save looked at].
+/// f32 entries between the place and the rest of the player's record in New Vegas: three
+/// arrays of [`AV_COUNT`] and one more (`77 * 3 + 1 = 232`) [observed: 232 in every FNV
+/// save looked at].
+#[cfg(test)]
 const AV_ENTRIES: usize = 232;
+/// The number of actor values in each modifier array of a real Fallout 3 `.fos` save
+/// (`0..71`; Fallout 3 lacks New Vegas's `72..=76` Hardcore/DT actor values).
+const FO3_AV_COUNT: usize = 72;
+/// f32 entries in a real Fallout 3 `.fos` player record (`72 * 3 + 1 = 217`).
+#[cfg(test)]
+const FO3_AV_ENTRIES: usize = FO3_AV_COUNT * 3 + 1;
 
 fn parse_header(bytes: &[u8]) -> Result<FosHeader, FosError> {
     let mut c = Cur::new(bytes, 0);
@@ -905,7 +917,7 @@ impl Fos {
             .ok_or_else(|| FosError("a header or screenshot size past any file".into()))?;
         let screenshot_rgb = b[shot_start..shot_end].to_vec();
         c.p = shot_end;
-        let _form_version = c.u8()?;
+        let form_version = c.u8()?;
         let plugin_block = c.u32()? as usize;
         let plugins_end = c.p.checked_add(plugin_block).ok_or_else(|| FosError("a plugin block size past any file".into()))?;
         let n = c.u8()?;
@@ -934,7 +946,7 @@ impl Fos {
                 globals_data.push((ty, g.take(len)?.to_vec()));
             }
         }
-        let mut fos = Fos { header: h, screenshot_rgb, plugins, form_ids, worlds, globals_data, changed: Vec::new() };
+        let mut fos = Fos { header: h, screenshot_rgb, form_version, plugins, form_ids, worlds, globals_data, changed: Vec::new() };
         let mut r = Cur::new(b, cf_off);
         for _ in 0..cf_count {
             let rf = r.ref3()?;
@@ -2845,6 +2857,50 @@ impl Fos {
             .collect()
     }
 
+    /// True when the save was produced for native Fallout 3 (`Fallout3.esm` as plugin 0,
+    /// or Fallout 3's `form_version <= 15` vs New Vegas's `27`).
+    pub fn is_fallout3_save(&self) -> bool {
+        self.plugins.first().is_some_and(|p| p.eq_ignore_ascii_case("Fallout3.esm"))
+            || (self.form_version > 0 && self.form_version <= 15)
+    }
+
+    /// Parse `av_count * 3 + 1` bar-separated `f32` actor-value entries starting at `start`.
+    /// When `require_post_boundary` is true, also verify that the byte pair immediately
+    /// following the AV block is the post-AV header (`0x00 |`) or end-of-record so a
+    /// shorter candidate (217) does not stop early inside a 232-entry block.
+    #[allow(clippy::type_complexity)]
+    fn parse_player_av_block<'a>(
+        start: &Cur<'a>,
+        av_count: usize,
+        require_post_boundary: bool,
+    ) -> Option<(Cur<'a>, Vec<(u32, f32)>, Vec<(u32, f32)>, Vec<(u32, f32)>, Option<f32>)> {
+        let entries = av_count * 3 + 1;
+        let mut av_cur = start.clone();
+        let mut mods = Vec::new();
+        let mut base = Vec::new();
+        let mut dmg = Vec::new();
+        let mut health_damage = None;
+        for i in 0..entries {
+            let x = av_cur.f32().ok()?;
+            av_cur.bar().ok()?;
+            if i < av_count && x != 0.0 {
+                mods.push((i as u32, x));
+            } else if (av_count..2 * av_count).contains(&i) && x != 0.0 {
+                base.push(((i - av_count) as u32, x));
+            } else if (2 * av_count..3 * av_count).contains(&i) && x != 0.0 {
+                dmg.push(((i - 2 * av_count) as u32, x));
+            } else if i == 3 * av_count && x != 0.0 {
+                health_damage = Some(x);
+            }
+        }
+        if require_post_boundary && !av_cur.at_end() {
+            let mut peek = av_cur.clone();
+            peek.expect_u8(0).ok()?;
+            peek.bar().ok()?;
+        }
+        Some((av_cur, mods, base, dmg, health_damage))
+    }
+
     /// The player's place, base stats/spells/appearance, tags, AV arrays, actor extras,
     /// inventory, spent skill points, and perks.
     pub fn player(&self) -> Result<FosPlayer, FosError> {
@@ -2873,34 +2929,20 @@ impl Fos {
         if let Some(at) = at {
             p.place = Some((at, [v[0], v[1], v[2]], [v[3], v[4], v[5]]));
         }
-        // Parse the 232-entry AV block fail-soft: saves with unmapped player change-flag
-        // blocks before the AV array still keep place, SPECIAL, and tag skills intact.
-        let mut av_cur = c.clone();
-        let mut mods = Vec::new();
-        let mut base = Vec::new();
-        let mut dmg = Vec::new();
-        let mut health_damage = None;
-        let mut av_ok = true;
-        for i in 0..AV_ENTRIES {
-            let Ok(x) = av_cur.f32() else {
-                av_ok = false;
-                break;
-            };
-            if av_cur.bar().is_err() {
-                av_ok = false;
-                break;
-            }
-            if i < AV_COUNT && x != 0.0 {
-                mods.push((i as u32, x));
-            } else if (AV_COUNT..2 * AV_COUNT).contains(&i) && x != 0.0 {
-                base.push(((i - AV_COUNT) as u32, x));
-            } else if (2 * AV_COUNT..3 * AV_COUNT).contains(&i) && x != 0.0 {
-                dmg.push(((i - 2 * AV_COUNT) as u32, x));
-            } else if i == 3 * AV_COUNT && x != 0.0 {
-                health_damage = Some(x);
-            }
-        }
-        if av_ok {
+        // Parse the AV block fail-soft: real Fallout 3 saves carry 217 entries (72×3+1),
+        // while New Vegas (and TTW) saves carry 232 entries (77×3+1). Saves with unmapped
+        // pre-AV change-flag blocks still keep place, SPECIAL, and tag skills intact.
+        let parsed_av = if self.is_fallout3_save() {
+            Self::parse_player_av_block(&c, FO3_AV_COUNT, true)
+                .filter(|(after, ..)| {
+                    self.player_inventory_and_extras(after.clone(), r.flags).is_ok()
+                        || Self::parse_player_av_block(&c, AV_COUNT, true).is_none()
+                })
+                .or_else(|| Self::parse_player_av_block(&c, AV_COUNT, false))
+        } else {
+            Self::parse_player_av_block(&c, AV_COUNT, false)
+        };
+        if let Some((av_cur, mods, base, dmg, health_damage)) = parsed_av {
             p.av_parsed = true;
             p.av_modifiers = mods;
             p.av_base = base;
@@ -6331,11 +6373,13 @@ mod tests {
             p.f32(v);
         }
         p.bar();
+        let av_count = if av_entries == FO3_AV_ENTRIES { FO3_AV_COUNT } else { AV_COUNT };
         for i in 0..av_entries {
             let v = match i {
                 33 => 5.0,               // AV1 BIG_GUNS modifier
-                i if i == AV_COUNT + 33 => 10.0, // AV2 BIG_GUNS permanent
-                i if i == 2 * AV_COUNT + 33 => -2.0, // AV3 BIG_GUNS damage
+                i if i == av_count + 33 => 10.0, // AV2 BIG_GUNS permanent
+                i if i == 2 * av_count + 33 => -2.0, // AV3 BIG_GUNS damage
+                i if i == 3 * av_count => -12.5, // Health damage delta
                 _ => 0.0,
             };
             p.f32(v).bar();
@@ -6408,14 +6452,154 @@ mod tests {
         assert_eq!(p.av_modifiers, [(33, 5.0)]);
         assert_eq!(p.av_base, [(33, 10.0)]);
         assert_eq!(p.av_damage, [(33, -2.0)]);
+        assert_eq!(p.health_damage, Some(-12.5));
         assert_eq!(p.skill_points, [(33, 25.0), (41, 15.0)]);
         assert_eq!(p.place.map(|(at, _, _)| at), Some(0x0002_8138));
     }
 
     #[test]
-    fn fallout3_fos_with_shorter_av_array_fails_soft_keeping_tags_and_place() {
-        let f = Fos::parse(&fo3_save(217)).expect("shorter FO3 AV array still parses container");
-        let p = f.player().expect("player fails soft on shorter AV array");
+    fn parses_real_fallout3_217_entry_fos_with_full_player_state() {
+        // Real Fallout3.exe saves write 217 AV entries (72×3+1) and form_version = 15,
+        // followed by scale, actor extras (factions + teammates), inventory, bit-22 spent
+        // skill points, notes/schematics, and perks.
+        const ITEM_10MM: u32 = 0x0000_434F;
+        const FACTION_BOS: u32 = 0x0001_D3FE;
+        const DOGMEAT: u32 = 0x0006_A775;
+        const NOTE_ROCKIT: u32 = 0x0003_C5AC;
+        const PERK_COMPREHENSION: u32 = 0x0003_1DE1;
+
+        let fids = [
+            0x0001_F388, // 1: CG00
+            0x0002_8138, // 2: Vault101d
+            PLAYER_REF,  // 3
+            PLAYER_BASE, // 4
+            PLAYER_CLASS,// 5
+            ITEM_10MM,   // 6
+            FACTION_BOS, // 7
+            DOGMEAT,     // 8
+            NOTE_ROCKIT, // 9
+            PERK_COMPREHENSION, // 10
+        ];
+        let mut h = Build { b: Vec::new() };
+        h.u32(0x28).bar();
+        h.b.extend([0u8; 64]);
+        h.bar()
+            .u32(2).bar()
+            .u32(1).bar()
+            .u32(7).bar()
+            .s("Lone Wanderer").bar()
+            .s("Vault Dweller").bar()
+            .u32(4).bar()
+            .s("Megaton").bar()
+            .s("003.14.15");
+        let mut b = MAGIC.to_vec();
+        b.extend((h.b.len() as u32).to_le_bytes());
+        b.extend(&h.b);
+        b.extend([0u8; 6]);
+        let mut pl = Build { b: Vec::new() };
+        pl.u8(1).bar().s("Fallout3.esm").bar();
+        b.push(15); // FO3 form_version
+        b.extend((pl.b.len() as u32).to_le_bytes());
+        b.extend(&pl.b);
+        let table_at = b.len();
+        b.extend([0u8; 32 + 78]);
+        let g1 = b.len();
+        let cf = b.len();
+
+        let mut p = Build { b: Vec::new() };
+        p.r(2);
+        for v in [10.0f32, 20.0, 30.0, 0.0, 0.0, 0.5] {
+            p.f32(v);
+        }
+        p.bar();
+        for i in 0..FO3_AV_ENTRIES {
+            let v = match i {
+                33 => 4.0,                      // AV1 BIG_GUNS modifier
+                i if i == FO3_AV_COUNT + 33 => 8.0,     // AV2 BIG_GUNS permanent
+                i if i == 2 * FO3_AV_COUNT + 33 => -3.0,// AV3 BIG_GUNS damage
+                i if i == 3 * FO3_AV_COUNT => -15.0,    // Health damage
+                _ => 0.0,
+            };
+            p.f32(v).bar();
+        }
+        // Post-AV header + scale + 2 actor extras (0x5E faction, 0x1D teammate) + 1 inventory item
+        p.u8(0).bar().f32(1.0).bar();
+        p.vs(2).bar();
+        // 0x5E Faction: BoS rank 1
+        p.u8(0x5E).bar().vs(1).bar().r(7).bar().u8(1).bar();
+        // 0x1D Teammate: Dogmeat
+        p.u8(0x1D).bar().vs(1).bar().r(8).bar();
+        // Inventory: 1 item (10mm pistol, count 1, 0 extra lists)
+        p.vs(1).bar().r(6).bar().u32(1).bar().vs(0).bar();
+        // Bit-22 spent skill points + AV anchor
+        p.vs(2).bar();
+        p.u8(33).bar().f32(18.0).bar(); // BIG_GUNS
+        p.u8(41).bar().f32(12.0).bar(); // GUNS (Small Guns)
+        p.b.extend_from_slice(b"\xFF\xFF\x7C\xFF\xFF\x7C\x00\x7C\x01\x01\x00\x00\x7C");
+        // DEAD_MARK + prefix + 27-byte pre-11-ref header + 11 ref3| slots + notes + perks + boundary
+        p.b.extend_from_slice(b"\xAD\xDE\xAD\xDE\x7C");
+        p.u8(0).bar();
+        for _ in 0..4 {
+            p.u32(0).bar();
+        }
+        p.u8(0).bar().u32(0).bar();
+        for _ in 0..11 {
+            p.r(0).bar();
+        }
+        p.vs(0).bar(); // n_pre
+        p.vs(1).bar().r(9).bar(); // 1 note (Rock-It schematic)
+        p.vs(0).bar(); // zero separator
+        p.vs(0).bar(); // known actors
+        p.vs(1).bar().r(10).bar().u8(1).bar(); // 1 perk (Comprehension rank 1)
+        for _ in 0..4 {
+            p.u8(0).bar();
+        }
+        for _ in 0..5 {
+            p.u32(0).bar();
+        }
+
+        let flags = (1 << 4) | (1 << 5) | (1 << 11) | (1 << 22);
+        record(&mut b, 3, flags, TYPE_ACHR, &p.b);
+
+        let g2 = b.len();
+        let fid = b.len();
+        b.extend((fids.len() as u32).to_le_bytes());
+        for f in fids {
+            b.extend(f.to_le_bytes());
+        }
+        b.extend(0u32.to_le_bytes());
+        let tail = b.len();
+        b.extend([5, 0, 0, 0, 0, 0, 0, 0, BAR]);
+        let table = [fid, tail, g1, cf, g2, 0, 0, 1];
+        for (i, v) in table.iter().enumerate() {
+            b[table_at + i * 4..table_at + i * 4 + 4].copy_from_slice(&(*v as u32).to_le_bytes());
+        }
+
+        let f = Fos::parse(&b).expect("217-entry FO3 .fos parses");
+        assert!(f.is_fallout3_save());
+        assert_eq!(f.form_version, 15);
+        let pl = f.player().expect("FO3 player parses completely");
+        assert!(pl.av_parsed, "217-entry FO3 AV block must parse cleanly");
+        assert_eq!(pl.av_modifiers, [(33, 4.0)]);
+        assert_eq!(pl.av_base, [(33, 8.0)]);
+        assert_eq!(pl.av_damage, [(33, -3.0)]);
+        assert_eq!(pl.health_damage, Some(-15.0));
+        assert_eq!(pl.scale, Some(1.0));
+        assert_eq!(pl.factions, [(Some(FACTION_BOS), 1)]);
+        assert_eq!(pl.teammates, [Some(DOGMEAT)]);
+        let inv = pl.inventory.as_ref().expect("inventory parsed");
+        assert_eq!(inv.len(), 1);
+        assert_eq!(inv[0].item, Some(ITEM_10MM));
+        assert_eq!(inv[0].count, 1);
+        assert_eq!(pl.skill_points, [(33, 18.0), (41, 12.0)]);
+        assert_eq!(pl.notes, [NOTE_ROCKIT]);
+        assert_eq!(pl.perks, [(Some(PERK_COMPREHENSION), 1)]);
+    }
+
+    #[test]
+    fn fallout3_fos_with_truncated_av_array_fails_soft_keeping_tags_and_place() {
+        let f = Fos::parse(&fo3_save(100)).expect("truncated FO3 AV array still parses container");
+        let p = f.player().expect("player fails soft on truncated AV array");
         assert!(!p.av_parsed);
         assert_eq!(p.place.map(|(at, _, _)| at), Some(0x0002_8138));
         assert_eq!(p.special, Some([5, 6, 5, 5, 7, 5, 6]));

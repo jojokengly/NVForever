@@ -2043,3 +2043,123 @@ fn dr_only_armour_mitigation_has_no_dt_floor_in_fallout3_tuning() {
     let b_fo3 = damage::blast_hit(&r, &fo3, 100.0, 0.0, 85.0, &NoPerks, &NoPerks);
     assert!(close(b_fo3.dealt, 15.0), "FO3 blast dr=85: {b_fo3:?}");
 }
+
+#[test]
+fn fallout3_linear_weapon_and_armor_condition_curves_differ_from_fnv_buffers() {
+    use fnv_combat::condition;
+    use fnv_combat::damage::AttackKind;
+    let r = Rules::defaults();
+    let fo3 = CombatTuning::fallout3();
+    let fnv = CombatTuning::default();
+
+    // Gun condition curve: FO3 linear 0.66 + 0.34*c vs FNV 75% buffer.
+    let g = gun(100);
+    for (c, expected_fo3) in [(1.0, 1.0), (0.75, 0.915), (0.5, 0.83), (0.0, 0.66)] {
+        let h = HitInput { weapon: &g, projectiles: 1, condition: c, ammo_effects: &[], part: HitPart::default(), power: 1.0 };
+        let d = damage::hit(&r, &fo3, &h, &skilled(), &Target::default(), &NoPerks, &NoPerks, 0.99);
+        assert!(close(d.dealt, 100.0 * expected_fo3), "FO3 gun c={c}: got {}, want {}", d.dealt, 100.0 * expected_fo3);
+    }
+    // Control: FNV keeps full 100% damage at 75% condition and drops to ~50% at 0%.
+    let h75 = HitInput { weapon: &g, projectiles: 1, condition: 0.75, ammo_effects: &[], part: HitPart::default(), power: 1.0 };
+    assert!(close(damage::hit(&r, &fnv, &h75, &skilled(), &Target::default(), &NoPerks, &NoPerks, 0.99).dealt, 100.0));
+
+    // Melee condition curve: FO3 linear 0.50 + 0.50*c.
+    let mut m = gun(100);
+    m.anim_type = Some("Melee (1 Hand)".into());
+    for (c, expected_fo3) in [(1.0, 1.0), (0.5, 0.75), (0.0, 0.50)] {
+        assert!(
+            close(damage::weapon_condition_mult(&r, &fo3, AttackKind::of(&m), c), expected_fo3),
+            "FO3 melee c={c}"
+        );
+    }
+
+    // Armour condition curve: FO3 linear 0.20 + 0.80*c vs FNV 50% buffer (60% floor).
+    for (c, expected_fo3, expected_fnv) in [(1.0, 1.0, 1.0), (0.5, 0.60, 1.0), (0.0, 0.20, 0.60)] {
+        assert!(close(condition::armor_mult_for(&r, &fo3, c, condition::ARMOR_CONDITION_PENALTY), expected_fo3), "FO3 armour c={c}");
+        assert!(close(condition::armor_mult_for(&r, &fnv, c, condition::ARMOR_CONDITION_PENALTY), expected_fnv), "FNV armour c={c}");
+    }
+    let mut forms = fnv_combat::data::CombatForms::default();
+    let armor_id = fnv_sim::FormId(0x0002_0001);
+    forms.armor.insert(
+        armor_id,
+        fnv_combat::data::ArmorStats {
+            edid: Some("Vault101Armor".into()),
+            name: None,
+            health: 100,
+            dt: 0.0,
+            dr_raw: 2000, // DR 20
+            slots: 0x4,
+        },
+    );
+    let (_, dr_fo3) = forms.armor_values_worn_for(&r, &fo3, &[(armor_id, 0.5)], condition::ARMOR_CONDITION_PENALTY, |id| forms.armor.get(&id).cloned());
+    let (_, dr_fnv) = forms.armor_values_worn_for(&r, &fnv, &[(armor_id, 0.5)], condition::ARMOR_CONDITION_PENALTY, |id| forms.armor.get(&id).cloned());
+    assert!(close(dr_fo3, 12.0), "FO3 50% condition DR 20 -> 12 (0.60×), got {dr_fo3}");
+    assert!(close(dr_fnv, 20.0), "FNV 50% condition DR 20 -> 20 (1.00×), got {dr_fnv}");
+}
+
+#[test]
+fn fallout3_reload_only_jamming_and_vats_weapon_wear() {
+    use fnv_combat::condition;
+    let fo3 = CombatTuning::fallout3();
+    let fnv = CombatTuning::default();
+
+    // FO3 never jams mid-magazine when firing; jams happen on reload instead.
+    assert_eq!(condition::jam_chance(&fo3, 0.0), 0.0);
+    assert_eq!(condition::jam_chance(&fo3, 0.5), 0.0);
+    assert_eq!(condition::reload_jam_chance(&fo3, 1.0), 0.0);
+    assert!(condition::reload_jam_chance(&fo3, 0.5) > 0.0);
+    assert!(close(condition::reload_jam_chance(&fo3, 0.0), fo3.reload_jam_chance_max));
+    // FNV keeps firing jams and zero reload-only jam chance.
+    assert!(condition::jam_chance(&fnv, 0.0) > 0.0);
+    assert_eq!(condition::reload_jam_chance(&fnv, 0.0), 0.0);
+
+    // VATS weapon wear honours fVATSDamageToWeaponMult (5.0 in Fallout3.esm).
+    let mut r = Rules::defaults();
+    r.vats_damage_to_weapon_mult = 5.0;
+    let w = gun(20);
+    let normal = condition::weapon_wear_in_vats(&r, &w, &[], false);
+    let vats = condition::weapon_wear_in_vats(&r, &w, &[], true);
+    assert!(close(normal, r.damage_to_weapon_value));
+    assert!(close(vats, r.damage_to_weapon_value * 5.0));
+}
+
+#[test]
+fn rock_it_launcher_junk_ammo_choices_and_shot_chain() {
+    use fnv_combat::data::{CombatForms, ProjectileStats};
+    use fnv_sim::FormId;
+
+    const ROCK_IT: FormId = FormId(0x0000_434B);
+    const JUNK_LIST: FormId = FormId(0x0006_B20D);
+    const TIN_CAN: FormId = FormId(0x0003_4067);
+    const TEDDY_BEAR: FormId = FormId(0x0002_210C);
+    const PROJ: FormId = FormId(0x0007_0001);
+
+    let mut forms = CombatForms::default();
+    let mut w = gun(50);
+    w.edid = Some("WeapRockItLauncher".into());
+    w.ammo = Some(JUNK_LIST);
+    w.clip_size = 12;
+    w.projectile = Some(PROJ);
+    forms.weapons.insert(ROCK_IT, w.clone());
+    forms.sigs.insert(ROCK_IT, *b"WEAP");
+    forms.sigs.insert(JUNK_LIST, *b"FLST");
+    forms.form_lists.insert(JUNK_LIST, vec![TIN_CAN, TEDDY_BEAR]);
+    forms.projectiles.insert(PROJ, ProjectileStats { speed: 1200.0, range: 4000.0, ..Default::default() });
+
+    assert!(forms.is_junk_ammo_weapon(&w));
+    assert_eq!(forms.ammo_choices(&w), vec![TIN_CAN, TEDDY_BEAR]);
+    assert_eq!(forms.ammo_for(ROCK_IT, |id| id == TEDDY_BEAR), Some(TEDDY_BEAR));
+    assert_eq!(forms.next_ammo(ROCK_IT, TIN_CAN, |_| true), Some(TEDDY_BEAR));
+    let chain = forms.chain(ROCK_IT, Some(TEDDY_BEAR)).expect("shot chain");
+    assert_eq!(chain.ammo, Some(TEDDY_BEAR));
+    assert_eq!(chain.projectile, Some(PROJ));
+    assert_eq!(chain.projectile_from, Some("weapon"));
+    assert!(close(chain.damage_per_projectile, 50.0));
+
+    // Control: a FLST containing weapons/armour (not MISC junk) is rejected.
+    let mut bad_w = w.clone();
+    bad_w.ammo = Some(FormId(0x0009_9999));
+    forms.form_lists.insert(FormId(0x0009_9999), vec![ROCK_IT]);
+    assert!(!forms.is_junk_ammo_weapon(&bad_w));
+    assert!(forms.ammo_choices(&bad_w).is_empty());
+}

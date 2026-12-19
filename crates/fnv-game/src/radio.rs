@@ -202,8 +202,15 @@ pub fn get_broadcast_state(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, 
 }
 
 /// `station.StartRadioConversation [topic]`.
+///
+/// A disabled transmitter ignores the call (matching `StartConversation` in
+/// `functions::misc` and preventing disabled Fallout 3 DLC beacons such as
+/// `DLC02OutcastRadioSignalREF` from firing radio result scripts while disabled).
 pub fn start_radio_conversation(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let station = ctx.subject()?;
+    if g.world.is_enabled(station).is_ok_and(|on| !on) {
+        return none();
+    }
     g.radio.conversations.push((station, a.opt_form(0)));
     none()
 }

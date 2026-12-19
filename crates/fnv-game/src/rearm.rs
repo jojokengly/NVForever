@@ -244,7 +244,8 @@ impl Game<'_> {
         Some(if ranged >= melee { Class::Ranged } else { Class::Melee })
     }
 
-    /// The AMMO forms `weapon` accepts: its NAM0, or the AMMO entries of that form list.
+    /// The AMMO forms `weapon` accepts: its NAM0, the AMMO entries of that form list, or
+    /// the MISC junk-item entries of a junk-ammo form list (Fallout 3's Rock-It Launcher).
     /// Empty for a weapon that fires none (melee, thrown).
     pub fn accepted_ammo(&self, weapon: FormId) -> Vec<FormId> {
         let Some(it) = self.world.forms.item(weapon) else { return Vec::new() };
@@ -253,7 +254,16 @@ impl Game<'_> {
         if is_ammo(&ammo) {
             return vec![ammo];
         }
-        crate::functions::list_members(self, ammo).into_iter().filter(is_ammo).collect()
+        let members = crate::functions::list_members(self, ammo);
+        let ammos: Vec<FormId> = members.iter().copied().filter(is_ammo).collect();
+        if !ammos.is_empty() {
+            return ammos;
+        }
+        let is_misc = |f: &FormId| self.world.forms.item(*f).is_some_and(|i| i.kind == ItemKind::Misc);
+        if !members.is_empty() && members.iter().all(is_misc) {
+            return members;
+        }
+        Vec::new()
     }
 
     /// Whether `holder`'s inventory has any of `ammo`.

@@ -11,9 +11,23 @@ use crate::game::Game;
 use crate::trace::EventKind;
 use fnv_sim::FormId;
 
-/// The points a book gives before the perks when the masters carry no setting
+/// The points a book gives before the perks when the masters carry no setting in New Vegas
 /// [hypothesis: the masters' `fBookPerkBonus` is 3.0, skill-books.md §3].
 pub const DEFAULT_BOOK_POINTS: f64 = 3.0;
+/// The points a book gives before the perks in native Fallout 3 when `fBookPerkBonus` is
+/// absent from the masters (`+1` base, `+2` with Comprehension) [documented: Fallout 3
+/// GECK wiki / Fallout Wiki Skill Books; observed: `Fallout3.esm` and all 5 DLCs omit
+/// `fBookPerkBonus`].
+pub const DEFAULT_FO3_BOOK_POINTS: f64 = 1.0;
+
+/// Default skill points a skill book grants before perks for `kind` when `fBookPerkBonus`
+/// is unset.
+pub fn default_book_points_for(kind: fnv_install::GameKind) -> f64 {
+    match kind {
+        fnv_install::GameKind::FalloutNV => DEFAULT_BOOK_POINTS,
+        fnv_install::GameKind::Fallout3 => DEFAULT_FO3_BOOK_POINTS,
+    }
+}
 
 /// The skills' top: no book raises a skill's permanent value past it (`levelup::SKILL_MAX`)
 /// [hypothesis, skill-books.md §3].
@@ -64,7 +78,8 @@ impl Game<'_> {
     /// counts one. `None` when the book teaches no skill.
     pub fn read_book(&mut self, actor: FormId, book: FormId) -> Option<BookRead> {
         let skill = self.book_skill(book)?;
-        let base = self.world.setting_f32("fBookPerkBonus").map_or(DEFAULT_BOOK_POINTS, f64::from);
+        let default_points = default_book_points_for(self.game_kind());
+        let base = self.world.setting_f32("fBookPerkBonus").map_or(default_points, f64::from);
         let (worth, by) = self.entry_point(actor, crate::perks::ADJUST_BOOK_SKILL_POINTS, base);
         let perks: Vec<FormId> = by.iter().map(|a| a.perk).collect();
         let before = fa::actor_value(self, actor, skill).unwrap_or(0.0);
