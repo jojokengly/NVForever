@@ -23,6 +23,8 @@ const BS_QUEST: u32 = 0x0300_1234;
 const BAR: u8 = 0x7C;
 const AV_COUNT: usize = 77;
 const AV_ENTRIES: usize = 232;
+const FO3_AV_COUNT: usize = 72;
+const FO3_AV_ENTRIES: usize = 217;
 
 const FO3_PLUGINS: [&str; 6] = [
     "Fallout3.esm",
@@ -186,6 +188,10 @@ impl FosBuf {
 }
 
 fn synthetic_fo3_fos() -> Vec<u8> {
+    synthetic_fo3_fos_with_av(AV_COUNT, AV_ENTRIES)
+}
+
+fn synthetic_fo3_fos_with_av(av_count: usize, av_entries: usize) -> Vec<u8> {
     let fids = [CG00, VAULT101D, PLAYER_REF, PLAYER_BASE, PLAYER_CLASS, BS_QUEST];
     let mut h = FosBuf::new();
     h.u32(0x28).bar();
@@ -278,8 +284,8 @@ fn synthetic_fo3_fos() -> Vec<u8> {
         p.f32(v);
     }
     p.bar();
-    for i in 0..AV_ENTRIES {
-        let v = if i == AV_COUNT + BIG_GUNS as usize { 10.0 } else { 0.0 };
+    for i in 0..av_entries {
+        let v = if i == av_count + BIG_GUNS as usize { 10.0 } else { 0.0 };
         p.f32(v).bar();
     }
     p.u8(0).bar().f32(1.0).bar().vs(0).bar().vs(0).bar();
@@ -426,4 +432,37 @@ fn fallout3_fos_converts_to_nvfsave_and_restores_cleanly() {
     assert!(restored.player.challenges.is_empty());
     assert!(restored.quest_state(FormId(CG00)).stages_done.contains(&100));
     assert!(restored.quest_state(FormId(BS_QUEST)).running);
+}
+
+#[test]
+fn real_fallout3_217_entry_fos_converts_with_av_and_skill_points_intact() {
+    let (schema, table, fjson) = load_schema_and_table();
+    let plugins = build_fo3_plugins();
+    let lo = LoadOrder::new(&plugins).expect("load order");
+    let refs = RefTable::build(&lo, &schema);
+    let forms = FormStore::build(&lo, &schema);
+    let data = GameData::build(&lo, &schema, table, &fjson, &refs);
+
+    let fos = Fos::parse(&synthetic_fo3_fos_with_av(FO3_AV_COUNT, FO3_AV_ENTRIES)).expect("parse 217-entry FO3 .fos");
+    assert!(fos.is_fallout3_save());
+    assert!(fos.player().expect("parse 217-entry FO3 player").av_parsed, "217-entry FO3 save must parse player AVs");
+    let opts = ConvertOptions {
+        kind: SaveKind::Manual,
+        plugins: plugin_entries(),
+        include_thumbnail: true,
+        cosave_present: false,
+    };
+    let converted = convert_fos(&fos, &data, &forms, &refs, &opts).expect("convert 217-entry FO3 .fos");
+    assert_eq!(converted.report.converted.get("player_tag_skills").copied(), Some(3));
+    assert_eq!(converted.report.converted.get("player_skill_points").copied(), Some(2));
+
+    let restored = Game::restore(
+        &data,
+        World::new(&forms, &refs, SimConfig::default()),
+        GameConfig::default(),
+        &converted.body.game,
+    )
+    .expect("restore converted 217-entry FO3 save");
+    assert_eq!(restored.player.skill_points.get(&BIG_GUNS).copied(), Some(25.0));
+    assert_eq!(restored.player.skill_points.get(&GUNS).copied(), Some(15.0));
 }

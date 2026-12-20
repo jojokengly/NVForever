@@ -44,6 +44,17 @@ pub fn weapon_wear(r: &Rules, w: &WeaponStats, ammo_effects: &[&AmmoEffect]) -> 
     apply_effects(per_shot, ammo_effects, "Weapon Condition Mod").max(0.0)
 }
 
+/// [`weapon_wear`] with V.A.T.S. degradation (`fVATSDamageToWeaponMult`, `5.0` in
+/// `Fallout3.esm`, `1.0` default in New Vegas) applied when `in_vats` is true.
+pub fn weapon_wear_in_vats(r: &Rules, w: &WeaponStats, ammo_effects: &[&AmmoEffect], in_vats: bool) -> f32 {
+    let base = weapon_wear(r, w, ammo_effects);
+    if in_vats {
+        (base * r.vats_damage_to_weapon_mult.max(0.0)).max(0.0)
+    } else {
+        base
+    }
+}
+
 /// Health points the armour struck loses, together, for a hit that deals `through`
 /// after DT and DR (before the body part's multiplier, [`crate::damage::Damage::through_armour`])
 /// to an actor whose worn armour gives `total_dt` in all: `fDamageToArmorPercentage` ×
@@ -88,6 +99,11 @@ pub fn armor_mult(condition: f32) -> f32 {
     armor_mult_with(condition, ARMOR_CONDITION_PENALTY)
 }
 
+/// Fallout 3 linear armour condition floor (`fArmorRatingBase`, 0.20 in `Fallout3.esm`).
+pub const FO3_ARMOR_RATING_BASE: f32 = 0.20;
+/// Fallout 3 linear armour condition ceiling (`fArmorRatingMax`, 1.0 in `Fallout3.esm`).
+pub const FO3_ARMOR_RATING_MAX: f32 = 1.0;
+
 /// [`armor_mult`] with another `penalty` in place of the hard-coded 1.0
 /// (`SetArmorConditionPenalty`, NVForever's Custom Armor Condition Penalty tweak,
 /// docs/design/tweaks.md), never below none.
@@ -95,16 +111,45 @@ pub fn armor_mult_with(condition: f32, penalty: f32) -> f32 {
     (1.0 - (ARMOR_CONDITION_THRESHOLD - condition.clamp(0.0, 1.0)).max(0.0) * penalty.max(0.0) * ARMOR_CONDITION_SLOPE).max(0.0)
 }
 
+/// Fallout 3 linear armour DR multiplier across `0..=1`:
+/// `rating_base + (rating_max - rating_base) * condition` (`0.20 + 0.80 * c` in
+/// `Fallout3.esm`) [documented: Fallout 3 GECK wiki Armor Rating Formula; observed:
+/// `Fallout3.esm` `fArmorRatingBase = 0.20`, `fArmorRatingMax = 1.0`].
+pub fn armor_mult_fo3(condition: f32, rating_base: f32, rating_max: f32) -> f32 {
+    let c = condition.clamp(0.0, 1.0);
+    (rating_base + (rating_max - rating_base) * c).max(0.0)
+}
+
+/// Effective armour condition multiplier selecting Fallout 3's linear curve when
+/// [`CombatTuning::linear_condition`] is set, else New Vegas's [`armor_mult_with`].
+pub fn armor_mult_for(r: &Rules, t: &CombatTuning, condition: f32, penalty: f32) -> f32 {
+    if t.linear_condition {
+        armor_mult_fo3(condition, r.armor_rating_base, r.armor_rating_max)
+    } else {
+        armor_mult_with(condition, penalty)
+    }
+}
+
 /// The chance one shot jams a weapon at `condition` (the owner's playtest list 5 item 9)
 /// [design]: none at or above [`CombatTuning::jam_condition`] (75 %, where the HUD's
-/// condition bar marks it), growing to [`CombatTuning::jam_chance_max`] at zero along
-/// [`CombatTuning::jam_curve`].
+/// condition bar marks it; 0 % in Fallout 3 where jams happen on reload), growing to
+/// [`CombatTuning::jam_chance_max`] at zero along [`CombatTuning::jam_curve`].
 pub fn jam_chance(t: &CombatTuning, condition: f32) -> f32 {
     if t.jam_condition <= 0.0 || condition >= t.jam_condition {
         return 0.0;
     }
     let short = ((t.jam_condition - condition.max(0.0)) / t.jam_condition).clamp(0.0, 1.0);
     t.jam_chance_max * short.powf(t.jam_curve.max(0.01))
+}
+
+/// The chance a reload jams a worn weapon at `condition` (Fallout 3 reload-only jamming;
+/// 0.0 in New Vegas where [`CombatTuning::reload_jam_chance_max`] is 0.0) [design].
+pub fn reload_jam_chance(t: &CombatTuning, condition: f32) -> f32 {
+    if t.reload_jam_chance_max <= 0.0 || condition >= 1.0 {
+        return 0.0;
+    }
+    let short = (1.0 - condition.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+    t.reload_jam_chance_max * short.powf(t.jam_curve.max(0.01))
 }
 
 /// A condition as the whole percentage shown to the player: 0 only when broken, 100 only
@@ -193,6 +238,22 @@ impl CombatForms {
             .fold((0.0, 0.0), |(dt, dr), (a, m)| (dt + a.dt * m, dr + a.dr_raw as f32 / 100.0 * m))
     }
 
+    /// [`CombatForms::armor_values_worn_with_lookup`] using [`armor_mult_for`] so native
+    /// Fallout 3 applies its linear `fArmorRatingBase`..`fArmorRatingMax` curve while
+    /// New Vegas keeps its 50 % buffer curve.
+    pub fn armor_values_worn_for(
+        &self,
+        r: &Rules,
+        t: &CombatTuning,
+        worn: &[(FormId, f32)],
+        penalty: f32,
+        lookup: impl Fn(FormId) -> Option<crate::data::ArmorStats>,
+    ) -> (f32, f32) {
+        worn.iter()
+            .filter_map(|&(id, c)| Some((lookup(id)?, armor_mult_for(r, t, c, penalty))))
+            .fold((0.0, 0.0), |(dt, dr), (a, m)| (dt + a.dt * m, dr + a.dr_raw as f32 / 100.0 * m))
+    }
+
     /// DT and DR (percent) of worn armour covering `zone`, for the optional
     /// `localized-dt-dr` setting (#3843): head hits benefit only from worn head-armour
     /// (`covers_head`) and body hits only from worn body-armour (`covers_body`) [documented:
@@ -222,6 +283,29 @@ impl CombatForms {
                     Zone::All => true,
                 };
                 matches_zone.then(|| (a, armor_mult_with(c, penalty)))
+            })
+            .fold((0.0, 0.0), |(dt, dr), (a, m)| (dt + a.dt * m, dr + a.dr_raw as f32 / 100.0 * m))
+    }
+
+    /// [`CombatForms::armor_values_worn_in_zone_with_lookup`] using [`armor_mult_for`].
+    pub fn armor_values_worn_in_zone_for(
+        &self,
+        r: &Rules,
+        t: &CombatTuning,
+        worn: &[(FormId, f32)],
+        penalty: f32,
+        zone: Zone,
+        lookup: impl Fn(FormId) -> Option<crate::data::ArmorStats>,
+    ) -> (f32, f32) {
+        worn.iter()
+            .filter_map(|&(id, c)| {
+                let a = lookup(id)?;
+                let matches_zone = match zone {
+                    Zone::Head => a.covers_head(),
+                    Zone::Body => a.covers_body(),
+                    Zone::All => true,
+                };
+                matches_zone.then(|| (a, armor_mult_for(r, t, c, penalty)))
             })
             .fold((0.0, 0.0), |(dt, dr), (a, m)| (dt + a.dt * m, dr + a.dr_raw as f32 / 100.0 * m))
     }

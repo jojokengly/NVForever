@@ -128,6 +128,18 @@ pub struct Rules {
     pub vats_hit: crate::vats::HitTuning,
     /// The VATS settings of the classic style (docs/design/vats-classic.md §3, §7).
     pub vats_classic: crate::vats::ClassicTuning,
+    /// Fallout 3 linear weapon & armour condition curve GMSTs and VATS weapon wear
+    /// (`fDamageGunWeapCondBase`, `fDamageGunWeapCondMult`, `fDamageMeleeWeapCondBase`,
+    /// `fDamageMeleeWeapCondMult`, `fArmorRatingBase`, `fArmorRatingMax`,
+    /// `fVATSDamageToWeaponMult`). Used when [`CombatTuning::linear_condition`] is set
+    /// (native Fallout 3) or for VATS weapon wear ([`crate::condition::weapon_wear_in_vats`]).
+    pub damage_gun_weap_cond_base: f32,
+    pub damage_gun_weap_cond_mult: f32,
+    pub damage_melee_weap_cond_base: f32,
+    pub damage_melee_weap_cond_mult: f32,
+    pub armor_rating_base: f32,
+    pub armor_rating_max: f32,
+    pub vats_damage_to_weapon_mult: f32,
     /// Settings not found in the load order (their defaults were used).
     pub defaulted: Vec<&'static str>,
 }
@@ -217,6 +229,16 @@ const SETTINGS: &[(&str, f32)] = &[
     // fallout.wiki, "Fallout 3 V.A.T.S." settings table and "Fallout: New Vegas V.A.T.S."].
     ("fVATSMaxEngageDistance", 5000.0),
     ("fVATSPlayerDamageMult", 0.75),
+    // Fallout 3 linear weapon & armour condition curves and VATS weapon wear
+    // [documented: Fallout 3 GECK wiki Weapon Damage Formula & Armor Rating Formula;
+    // observed: Fallout3.esm GMSTs].
+    ("fDamageGunWeapCondBase", 0.66),
+    ("fDamageGunWeapCondMult", 0.34),
+    ("fDamageMeleeWeapCondBase", 0.50),
+    ("fDamageMeleeWeapCondMult", 0.50),
+    ("fArmorRatingBase", 0.20),
+    ("fArmorRatingMax", 1.0),
+    ("fVATSDamageToWeaponMult", 1.0),
 ];
 
 impl Rules {
@@ -318,6 +340,13 @@ impl Rules {
                 concentrated_fire_bonus: n(),
             },
             vats_classic: crate::vats::ClassicTuning { max_engage: n(), player_damage_mult: n() },
+            damage_gun_weap_cond_base: n(),
+            damage_gun_weap_cond_mult: n(),
+            damage_melee_weap_cond_base: n(),
+            damage_melee_weap_cond_mult: n(),
+            armor_rating_base: n(),
+            armor_rating_max: n(),
+            vats_damage_to_weapon_mult: n(),
             condition_damage_penalty: crate::damage::CONDITION_DAMAGE_PENALTY,
             condition_damage_threshold: crate::damage::CONDITION_DAMAGE_THRESHOLD,
             crit_ignores_fire_rate: false,
@@ -432,13 +461,28 @@ pub struct CombatTuning {
     pub jam_curve: f32,
     /// How long a jam keeps the weapon from firing when no jam clip is known, seconds.
     pub jam_fallback: f32,
+    /// Use Fallout 3's linear weapon & armour condition curves (`fDamageGunWeapCond*`,
+    /// `fDamageMeleeWeapCond*`, `fArmorRatingBase`..`fArmorRatingMax`) instead of New
+    /// Vegas's 75 % weapon / 50 % armour condition buffers.
+    pub linear_condition: bool,
+    /// Maximum chance a reload jams at zero condition (Fallout 3 reloads jam on worn
+    /// weapons while firing never jams mid-magazine; 0.0 in New Vegas where firing jams
+    /// below [`Self::jam_condition`]) [design].
+    pub reload_jam_chance_max: f32,
 }
 
 impl CombatTuning {
-    /// Tuning for native Fallout 3: no New Vegas 20 % DT floor, so DR-only armour
-    /// mitigates cleanly down to `1.0 - fMaxArmorRating / 100` (15 % at DR 85).
+    /// Tuning for native Fallout 3: no New Vegas 20 % DT floor (so DR-only armour
+    /// mitigates cleanly down to `1.0 - fMaxArmorRating / 100`, 15 % at DR 85), linear
+    /// weapon & armour condition curves, and reload-only jamming (`jam_condition = 0.0`).
     pub fn fallout3() -> Self {
-        CombatTuning { dt_floor: 0.0, ..Self::default() }
+        CombatTuning {
+            dt_floor: 0.0,
+            linear_condition: true,
+            jam_condition: 0.0,
+            reload_jam_chance_max: 0.35,
+            ..Self::default()
+        }
     }
 }
 
@@ -487,6 +531,8 @@ impl Default for CombatTuning {
             jam_chance_max: 0.04,
             jam_curve: 1.5,
             jam_fallback: 1.5,
+            linear_condition: false,
+            reload_jam_chance_max: 0.0,
         }
     }
 }

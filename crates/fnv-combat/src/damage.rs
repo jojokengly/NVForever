@@ -330,6 +330,26 @@ pub fn skill_bonus(r: &Rules, skill: f32) -> f32 {
 /// where the rules' weapon choices read it too (`fnv_game::rearm`).
 pub use fnv_sim::inventory::{condition_mult, CONDITION_DAMAGE_PENALTY, CONDITION_DAMAGE_THRESHOLD};
 
+/// Weapon damage condition multiplier for `kind` at `condition` (`0..=1`):
+/// - New Vegas (`!t.linear_condition`): full damage at or above `r.condition_damage_threshold`
+///   (75 %), falling by `r.condition_damage_penalty` below it.
+/// - Fallout 3 (`t.linear_condition`): linear across `0..=1` using the Fallout 3 GMSTs
+///   `fDamageGunWeapCondBase + fDamageGunWeapCondMult * c` (`0.66 + 0.34 * c`) for guns and
+///   `fDamageMeleeWeapCondBase + fDamageMeleeWeapCondMult * c` (`0.50 + 0.50 * c`) for melee
+///   and unarmed [documented: Fallout 3 GECK wiki Weapon Damage Formula; observed:
+///   `Fallout3.esm` GMST values].
+pub fn weapon_condition_mult(r: &Rules, t: &CombatTuning, kind: AttackKind, condition: f32) -> f32 {
+    let c = condition.clamp(0.0, 1.0);
+    if t.linear_condition {
+        match kind {
+            AttackKind::Gun => (r.damage_gun_weap_cond_base + r.damage_gun_weap_cond_mult * c).max(0.0),
+            AttackKind::Melee | AttackKind::Unarmed => (r.damage_melee_weap_cond_base + r.damage_melee_weap_cond_mult * c).max(0.0),
+        }
+    } else {
+        (1.0 - (r.condition_damage_threshold - c).max(0.0) * r.condition_damage_penalty).max(0.0)
+    }
+}
+
 /// The MeleeDamage actor value's base: Strength × mult + offset [documented].
 /// Rounded down [observed: o43a, 2026-12-13, #4363: Strength 3 reads 1, Strength 10 reads 5].
 pub fn melee_damage_av(r: &Rules, strength: f32) -> f32 {
@@ -366,7 +386,7 @@ pub fn hit(
     let kind = AttackKind::of(w);
     let n = h.projectiles.max(1) as f32;
     let weapon_base = w.base_damage as f32 * w.split_beam_mult.unwrap_or(1.0) * r.damage_weapon_mult;
-    let cond = 1.0 - (r.condition_damage_threshold - h.condition.clamp(0.0, 1.0)).max(0.0) * r.condition_damage_penalty;
+    let cond = weapon_condition_mult(r, t, kind, h.condition);
     // Crippled-arm penalty for melee and unarmed [documented].
     let arm = weapon_base * (r.damage_arm_condition_base - 1.0 + r.damage_arm_condition_mult * a.arm_condition.clamp(0.0, 1.0)) / 2.0;
     let base = match kind {

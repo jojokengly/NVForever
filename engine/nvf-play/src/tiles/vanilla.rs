@@ -455,6 +455,8 @@ pub struct Corner {
     pub condition_shift: f64,
     /// A weapon with a condition is equipped.
     pub condition: bool,
+    /// Whether FNV's 75% weapon condition jamming arrows (`CNDArrows`) should show (`false` in FO3).
+    pub jam_arrows: bool,
 }
 
 /// Between the condition row's right end and the ammo abbreviation's left [observed:
@@ -565,7 +567,7 @@ pub fn write_corners(ui: &mut Ui, c: &Corner) {
     let on = |alpha: f64| Value::Num(if c.condition { alpha } else { 0.0 });
     set(ui, "ActionPoints/MeterBackground", "alpha", on(255.0));
     set(ui, "ActionPoints/justify_right_text:0", "alpha", on(255.0));
-    set(ui, "CNDArrows", "alpha", on(255.0));
+    set(ui, "CNDArrows", "alpha", if c.jam_arrows { on(255.0) } else { Value::Num(0.0) });
 }
 
 /// The breath meter's tile [documented: hud_main_menu.xml, a `nif` tile].
@@ -828,7 +830,7 @@ mod tests {
         ] {
             ui.add_code_tile_from_template(&src, at, template, None).unwrap();
         }
-        let mut c = Corner { hp: (23.0, 10.0), ap: (315.0, 10.0), cnd: (79.0, 83.0), ammo: (317.0, 83.0), right_bracket: RIGHT_BRACKET_X, ammo_label: String::new(), condition_shift: 0.0, condition: true };
+        let mut c = Corner { hp: (23.0, 10.0), ap: (315.0, 10.0), cnd: (79.0, 83.0), ammo: (317.0, 83.0), right_bracket: RIGHT_BRACKET_X, ammo_label: String::new(), condition_shift: 0.0, condition: true, jam_arrows: true };
         write_corners(&mut ui, &c);
         let f = |ui: &Ui, p: &str| ui.get_float(&format!("HUDMainMenu/{p}")).unwrap();
         // No abbreviation: the condition row at its captured places; the condition fill's
@@ -859,6 +861,11 @@ mod tests {
         assert_eq!(f(&ui, "ActionPoints/right_bracket/x"), -36.0);
         assert_eq!(ui.get_string("HUDMainMenu/AmmoTypeLabel/string").as_deref(), Some(""));
         assert_eq!((f(&ui, "ActionPoints/MeterBackground/alpha"), f(&ui, "CNDArrows/alpha")), (255.0, 255.0));
+        // Native Fallout 3 hides FNV's 75% CNDArrows while keeping the condition bar visible.
+        c.jam_arrows = false;
+        write_corners(&mut ui, &c);
+        assert_eq!((f(&ui, "ActionPoints/MeterBackground/alpha"), f(&ui, "CNDArrows/alpha")), (255.0, 0.0));
+        c.jam_arrows = true;
         c.condition = false;
         write_corners(&mut ui, &c);
         assert_eq!((f(&ui, "ActionPoints/MeterBackground/alpha"), f(&ui, "ActionPoints/justify_right_text:0/alpha"), f(&ui, "CNDArrows/alpha")), (0.0, 0.0, 0.0));

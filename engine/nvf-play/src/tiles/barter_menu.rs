@@ -51,6 +51,12 @@ pub const HAND_BUILT_KEYS: [&str; 16] = ["A", "X", "W", "S", "xup", "xdown", "xl
 /// [design] A short or restructured file keeps the entire hand-built view.
 /// Category UI scripts may unload the filter arrows; their bindings still apply when authored.
 pub fn built(ui: &Ui) -> Tiled {
+    built_for(ui, false)
+}
+
+/// [`built`] for FNV (`fallout3 == false`, unchanged) or native Fallout 3 (`fallout3 == true`,
+/// accepting FO3's `item_stats_display.xml` layout without FNV-only cards).
+pub fn built_for(ui: &Ui, fallout3: bool) -> Tiled {
     let mut paths: Vec<String> = [BARTER_MENU, BACKGROUND, ICON, CARD, FLOW, FLOW_ICON, AMOUNT, CAPS, ACCEPT, EXIT].into_iter().chain(PURSES).chain(PATHS.titles).map(str::to_owned).collect();
     for button in [ACCEPT, EXIT] {
         paths.extend(["button_text", "PCShortcutLabel"].map(|t| format!("{button}/{t}")));
@@ -62,10 +68,7 @@ pub fn built(ui: &Ui) -> Tiled {
             paths.push(format!("{path}/{}/{piece}", super::list::SCROLLBAR));
         }
     }
-    paths.extend(super::item_card::CARDS.iter().chain(&[super::item_card::EFFECTS, super::item_card::CONDITION_ARROWS, super::item_card::CONDITION_METER, super::item_card::CONDITION_METER_IMAGE]).map(|c| format!("{CARD}/{c}")));
-    for card in super::item_card::CARDS.iter().chain(&[super::item_card::EFFECTS]) {
-        paths.extend(super::item_card::CARD_TEXTS.map(|t| format!("{CARD}/{card}/{t}")));
-    }
+    paths.extend(super::item_card::required_paths(CARD, fallout3));
     item_menu::built(ui, paths, || {
         super::list::template_has_first_kinds(ui, BARTER_MENU, PATHS.template, PATHS.row, &[(&["text"], PATHS.row_text), (&["text"], PRICE), (&["image", "rect"], MARK)])
     })
@@ -77,7 +80,7 @@ pub fn is_barter(m: Option<&MenuModel>) -> bool {
 
 /// [design] This decision is shared by the writer, drawing and prompt writer.
 pub fn tiled(on: bool, game: &fnv_game::Game<'_>, open: bool) -> bool {
-    on && open && game.ui_files.is_some() && game.menu == Some(crate::script::MENU_BARTER) && built(&game.ui_tree).yes()
+    on && open && game.ui_files.is_some() && game.menu == Some(crate::script::MENU_BARTER) && built_for(&game.ui_tree, game.is_fallout3()).yes()
 }
 
 /// [design: LEGAL.md] Setting for all items; our own functional category words elsewhere.
@@ -1153,5 +1156,17 @@ pub(crate) mod tests {
         let empty_exit = step(game, (650.0, 455.0), true);
         assert_eq!(empty_exit.clicks.len(), 1);
         assert_eq!(empty_exit.clicks[0].tile, exit_tile);
+    }
+
+    #[test]
+    fn fallout3_barter_xml_builds_without_fnv_only_item_cards() {
+        let ui = fixture(|xml| {
+            xml.replace(r#"<rect name="DAMInfo"><_Title>Own label</_Title><text name="CI_TitleText"/><text name="CI_ValueText"/></rect>"#, "")
+                .replace(r#"<rect name="DamageThresholdInfo"><_Title>Own label</_Title><text name="CI_TitleText"/><text name="CI_ValueText"/></rect>"#, r#"<rect name="DamageResistInfo"><_Title>DR</_Title><text name="CI_TitleText"/><text name="CI_ValueText"/></rect>"#)
+                .replace(r#"<rect name="StrengthReqInfo"><_Title>Own label</_Title><text name="CI_TitleText"/><text name="CI_ValueText"/></rect>"#, "")
+                .replace(r#"<image name="CNDArrows"/>"#, "")
+        });
+        assert!(!built(&ui).yes(), "FNV validation still requires FNV item cards");
+        assert_eq!(built_for(&ui, true), Tiled::Yes, "FO3 validation accepts FO3 barter_menu.xml");
     }
 }

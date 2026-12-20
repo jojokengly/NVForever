@@ -104,19 +104,80 @@ pub const LINES: &[LineDef] = &[
     LineDef { key: "ede", name: "ED-E", kind: Kind::Companion, roots: &["vDialogueEDE"], plugin: None },
 ];
 
-/// The bit of row `i` of [`LINES`].
+/// Fallout 3 questlines for native Fallout 3 co-op (`GameKind::Fallout3`), verified
+/// against `Fallout3.esm` `QUST` records and the five official add-on masters
+/// [observed: `Fallout3.esm` QUST EDIDs; design: mirrors [`LINES`] layout, <= 64 rows].
+pub const FO3_LINES: &[LineDef] = &[
+    LineDef {
+        key: "fo3-main",
+        name: "Main story: Vault 101 to Project Purity",
+        kind: Kind::Main,
+        roots: &[
+            "CG00", "CG01", "CG02", "CG03", "CG04", "CGTutorial",
+            "MQ01", "MQ02", "MQ03", "MQ04", "MQ05", "MQ06", "MQ07", "MQ08", "MQ09", "MQ10", "MQ11",
+            "MQA", "MQSearch", "EndingBinks",
+        ],
+        plugin: None,
+    },
+    LineDef { key: "anchorage", name: "Operation: Anchorage", kind: Kind::Dlc, roots: &[], plugin: Some("Anchorage.esm") },
+    LineDef { key: "the-pitt", name: "The Pitt", kind: Kind::Dlc, roots: &[], plugin: Some("ThePitt.esm") },
+    LineDef { key: "broken-steel", name: "Broken Steel", kind: Kind::Dlc, roots: &[], plugin: Some("BrokenSteel.esm") },
+    LineDef { key: "point-lookout", name: "Point Lookout", kind: Kind::Dlc, roots: &[], plugin: Some("PointLookout.esm") },
+    LineDef { key: "mothership-zeta", name: "Mothership Zeta", kind: Kind::Dlc, roots: &[], plugin: Some("Zeta.esm") },
+    LineDef { key: "megaton", name: "Megaton", kind: Kind::Faction, roots: &["MS11", "MS03", "HD01"], plugin: None },
+    LineDef { key: "tenpenny", name: "Tenpenny Tower", kind: Kind::Faction, roots: &["MS12", "HD02"], plugin: None },
+    LineDef { key: "rivet-city", name: "Rivet City", kind: Kind::Faction, roots: &["MS08", "MS15"], plugin: None },
+    LineDef { key: "vault-101", name: "Vault 101", kind: Kind::Faction, roots: &["MS16"], plugin: None },
+    LineDef { key: "reillys-rangers", name: "Reilly's Rangers", kind: Kind::Faction, roots: &["MS18"], plugin: None },
+    LineDef { key: "paradise-falls", name: "Paradise Falls", kind: Kind::Faction, roots: &["MS13"], plugin: None },
+    LineDef { key: "oasis", name: "Oasis", kind: Kind::Faction, roots: &["MS10"], plugin: None },
+    LineDef { key: "underworld", name: "Underworld", kind: Kind::Faction, roots: &["MS14"], plugin: None },
+    LineDef { key: "big-town", name: "Big Town", kind: Kind::Faction, roots: &["MS01"], plugin: None },
+    LineDef { key: "canterbury-commons", name: "Canterbury Commons", kind: Kind::Faction, roots: &["MS02"], plugin: None },
+    LineDef { key: "the-family", name: "The Family", kind: Kind::Faction, roots: &["MS09"], plugin: None },
+    LineDef { key: "temple-of-the-union", name: "Temple of the Union", kind: Kind::Faction, roots: &["MS06"], plugin: None },
+    LineDef { key: "dogmeat", name: "Dogmeat", kind: Kind::Companion, roots: &["FollowersHireDogmeat"], plugin: None },
+    LineDef { key: "fawkes", name: "Fawkes", kind: Kind::Companion, roots: &["FollowersHireFawkes"], plugin: None },
+    LineDef { key: "charon", name: "Charon", kind: Kind::Companion, roots: &["FollowersHireCharon"], plugin: None },
+    LineDef { key: "jericho", name: "Jericho", kind: Kind::Companion, roots: &["FollowersHireJericho"], plugin: None },
+    LineDef { key: "clover", name: "Clover", kind: Kind::Companion, roots: &["FollowersHireClover"], plugin: None },
+    LineDef { key: "cross", name: "Star Paladin Cross", kind: Kind::Companion, roots: &["FollowersHireCross"], plugin: None },
+    LineDef { key: "rl3", name: "Sergeant RL-3", kind: Kind::Companion, roots: &["FollowersHireRL3"], plugin: None },
+    LineDef { key: "butch", name: "Butch", kind: Kind::Companion, roots: &["FollowersHireButch"], plugin: None },
+];
+
+/// The questline table for `kind`: [`LINES`] for New Vegas / TTW, [`FO3_LINES`] for
+/// native Fallout 3.
+pub fn lines_for(kind: fnv_install::GameKind) -> &'static [LineDef] {
+    match kind {
+        fnv_install::GameKind::FalloutNV => LINES,
+        fnv_install::GameKind::Fallout3 => FO3_LINES,
+    }
+}
+
+/// The bit of row `i` of [`LINES`] (or [`FO3_LINES`]).
 pub fn bit(i: usize) -> Mask {
     1u64.checked_shl(i as u32).unwrap_or(0)
 }
 
-/// The row of `key`.
+/// The row of `key` in [`LINES`].
 pub fn index(key: &str) -> Option<usize> {
-    LINES.iter().position(|l| l.key == key)
+    index_for(fnv_install::GameKind::FalloutNV, key)
 }
 
-/// The shown names of the lines in `m`, in table order.
+/// The row of `key` in [`lines_for(kind)`].
+pub fn index_for(kind: fnv_install::GameKind, key: &str) -> Option<usize> {
+    lines_for(kind).iter().position(|l| l.key == key)
+}
+
+/// The shown names of the lines in `m`, in [`LINES`] table order.
 pub fn names(m: Mask) -> Vec<&'static str> {
-    LINES.iter().enumerate().filter(|(i, _)| m & bit(*i) != 0).map(|(_, l)| l.name).collect()
+    names_for(fnv_install::GameKind::FalloutNV, m)
+}
+
+/// The shown names of the lines in `m`, in [`lines_for(kind)`] table order.
+pub fn names_for(kind: fnv_install::GameKind, m: Mask) -> Vec<&'static str> {
+    lines_for(kind).iter().enumerate().filter(|(i, _)| m & bit(*i) != 0).map(|(_, l)| l.name).collect()
 }
 
 /// Whether `edid` is of `root`'s family: the root itself, or the root and a suffix (its
@@ -167,12 +228,18 @@ impl Questlines {
 /// the quests its scripts and dialogue lines start. Pure: the same data gives the same
 /// table.
 pub fn group(quests: &[QuestFacts], starts: &BTreeMap<FormId, BTreeSet<FormId>>) -> Questlines {
+    group_for(fnv_install::GameKind::FalloutNV, quests, starts)
+}
+
+/// Group the quests into [`lines_for(kind)`] (module notes; design §2).
+pub fn group_for(kind: fnv_install::GameKind, quests: &[QuestFacts], starts: &BTreeMap<FormId, BTreeSet<FormId>>) -> Questlines {
+    let lines = lines_for(kind);
     let mut of: BTreeMap<FormId, Mask> = BTreeMap::new();
     // 1-3: roots, families and DLC masters: fixed members, never taken by another line's
     // start graph. A quest named as another line's root is that line's, not a family
     // member here (VMS29a, Birds of a Feather, is Cass's, not the Kings' VMS29).
-    let rooted = |i: usize, edid: &str| LINES.iter().enumerate().any(|(j, l)| j != i && l.roots.iter().any(|r| r.eq_ignore_ascii_case(edid)));
-    for (i, l) in LINES.iter().enumerate() {
+    let rooted = |i: usize, edid: &str| lines.iter().enumerate().any(|(j, l)| j != i && l.roots.iter().any(|r| r.eq_ignore_ascii_case(edid)));
+    for (i, l) in lines.iter().enumerate() {
         for q in quests {
             let named = l.roots.iter().any(|r| r.eq_ignore_ascii_case(q.edid));
             let by_root = named || (!rooted(i, q.edid) && l.roots.iter().any(|r| family(r, q.edid)));
@@ -247,7 +314,7 @@ pub fn compute(data: &GameData) -> Questlines {
             start_enabled: d.start_enabled(),
         })
         .collect();
-    group(&facts, &start_graph(data))
+    group_for(data.game_kind(), &facts, &start_graph(data))
 }
 
 /// A guest character's quest progression sync (design §1): saved with the character.
@@ -297,16 +364,30 @@ impl QuestSync {
 
     /// The lines sat out, as bits of [`LINES`].
     pub fn mask(&self) -> Mask {
-        self.sat_out.iter().filter_map(|k| index(k)).fold(0, |m, i| m | bit(i))
+        self.mask_for(fnv_install::GameKind::FalloutNV)
+    }
+
+    /// The lines sat out, as bits of [`lines_for(kind)`].
+    pub fn mask_for(&self, kind: fnv_install::GameKind) -> Mask {
+        self.sat_out.iter().filter_map(|k| index_for(kind, k)).fold(0, |m, i| m | bit(i))
     }
 
     pub fn sits_out(&self, i: usize) -> bool {
-        LINES.get(i).is_some_and(|l| self.sat_out.contains(l.key))
+        self.sits_out_for(fnv_install::GameKind::FalloutNV, i)
+    }
+
+    pub fn sits_out_for(&self, kind: fnv_install::GameKind, i: usize) -> bool {
+        lines_for(kind).get(i).is_some_and(|l| self.sat_out.contains(l.key))
     }
 
     /// Sit line `i` out, or take it again.
     pub fn set_sat_out(&mut self, i: usize, out: bool) {
-        let Some(l) = LINES.get(i) else { return };
+        self.set_sat_out_for(fnv_install::GameKind::FalloutNV, i, out);
+    }
+
+    /// Sit line `i` of [`lines_for(kind)`] out, or take it again.
+    pub fn set_sat_out_for(&mut self, kind: fnv_install::GameKind, i: usize, out: bool) {
+        let Some(l) = lines_for(kind).get(i) else { return };
         if out {
             self.sat_out.insert(l.key.to_string());
         } else {
@@ -319,7 +400,12 @@ impl QuestSync {
     /// Off takes nothing; not chosen yet takes what it took before the toggle (rewards: yes;
     /// stages wait for the choice, `coop_progress`) (design §3).
     pub fn takes(&self, lines: Option<Mask>) -> bool {
-        self.on != Some(false) && lines.is_none_or(|m| m & self.mask() == 0)
+        self.takes_for(fnv_install::GameKind::FalloutNV, lines)
+    }
+
+    /// [`Self::takes`] evaluated against [`lines_for(kind)`].
+    pub fn takes_for(&self, kind: fnv_install::GameKind, lines: Option<Mask>) -> bool {
+        self.on != Some(false) && lines.is_none_or(|m| m & self.mask_for(kind) == 0)
     }
 }
 
@@ -366,7 +452,7 @@ impl crate::game::Game<'_> {
         }
         // The table is read only when a line is sat out.
         let lines = q.map(|q| if sync.sat_out.is_empty() { 0 } else { self.coop_questlines().lines_of(q) });
-        sync.takes(lines)
+        sync.takes_for(self.game_kind(), lines)
     }
 
     /// The shown names of this character's shared quests part way through, in its lines
@@ -563,5 +649,46 @@ mod tests {
             s.remember_host(&format!("{n:064x}"), true);
         }
         assert_eq!(s.by_host.len(), QuestSync::HOSTS_MAX);
+    }
+
+    #[test]
+    fn fallout3_questlines_group_main_dlcs_factions_and_companions() {
+        use fnv_install::GameKind;
+
+        assert!(FO3_LINES.len() <= 64);
+        let keys: BTreeSet<&str> = FO3_LINES.iter().map(|l| l.key).collect();
+        assert_eq!(keys.len(), FO3_LINES.len());
+        let fnv_keys: BTreeSet<&str> = LINES.iter().map(|l| l.key).collect();
+        assert!(keys.is_disjoint(&fnv_keys), "FO3 and FNV questline keys stay disjoint");
+
+        let list = [
+            (0x01, "CG00", "Fallout3.esm", false),
+            (0x02, "MQ11LD", "Fallout3.esm", false),
+            (0x03, "MS11", "Fallout3.esm", false),
+            (0x04, "MS11Fin", "Fallout3.esm", false),
+            (0x05, "FollowersHireDogmeat", "Fallout3.esm", false),
+            (0x0100_0001, "DLC02OA1", "Anchorage.esm", false),
+            (0x0300_0001, "DLC03MQ01", "BrokenSteel.esm", false),
+            (0x0500_0001, "DLC05MZ1", "Zeta.esm", false),
+        ];
+        let f = facts(&list);
+        let g = group_for(GameKind::Fallout3, &f, &BTreeMap::new());
+        let fo3_bit = |k: &str| bit(index_for(GameKind::Fallout3, k).unwrap());
+
+        assert_eq!(g.lines_of(FormId(0x01)), fo3_bit("fo3-main"));
+        assert_eq!(g.lines_of(FormId(0x02)), fo3_bit("fo3-main"), "MQ11LD belongs to MQ11 family");
+        assert_eq!(g.lines_of(FormId(0x03)), fo3_bit("megaton"));
+        assert_eq!(g.lines_of(FormId(0x04)), fo3_bit("megaton"), "MS11Fin belongs to MS11 family");
+        assert_eq!(g.lines_of(FormId(0x05)), fo3_bit("dogmeat"));
+        assert_eq!(g.lines_of(FormId(0x0100_0001)), fo3_bit("anchorage"));
+        assert_eq!(g.lines_of(FormId(0x0300_0001)), fo3_bit("broken-steel"));
+        assert_eq!(g.lines_of(FormId(0x0500_0001)), fo3_bit("mothership-zeta"));
+
+        // Sitting out Broken Steel filters Broken Steel quests without touching FO3 main story.
+        let mut sync = QuestSync { on: Some(true), ..QuestSync::default() };
+        sync.set_sat_out_for(GameKind::Fallout3, index_for(GameKind::Fallout3, "broken-steel").unwrap(), true);
+        assert!(!sync.takes_for(GameKind::Fallout3, Some(g.lines_of(FormId(0x0300_0001)))));
+        assert!(sync.takes_for(GameKind::Fallout3, Some(g.lines_of(FormId(0x01)))));
+        assert_eq!(names_for(GameKind::Fallout3, sync.mask_for(GameKind::Fallout3)), vec!["Broken Steel"]);
     }
 }

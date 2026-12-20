@@ -161,24 +161,70 @@ fn karma_title_at(level: usize, column: usize, setting: &impl Fn(&str) -> Option
 /// the missing levels are not in the data and are not transcribed, LEGAL.md]. `None` when
 /// the plugins hold no title in the column.
 pub fn karma_title_setting(level: i64, alignment: &str, setting: impl Fn(&str) -> Option<String>) -> Option<String> {
+    karma_title_setting_for(fnv_install::GameKind::FalloutNV, level, alignment, setting)
+}
+
+/// [`karma_title_setting`] scoped to `kind`: in native Fallout 3 (`Fallout3.esm` has no
+/// `sKarmicTitle*` GMSTs for levels `1..=20`, while `BrokenSteel.esm` defines only
+/// `21..=30`), do not walk *upward* into higher-level titles so a Level 1–20 player is
+/// never mislabelled with Broken Steel's Level 21 title [design: `LEGAL.md` forbids
+/// transcribing `Fallout3.exe`'s built-in 1–20 titles; a mod or `TTW.ini` supplying
+/// `1..=20` titles still takes effect]. In New Vegas, preserves the existing nearest-below
+/// else nearest-above search.
+pub fn karma_title_setting_for(kind: fnv_install::GameKind, level: i64, alignment: &str, setting: impl Fn(&str) -> Option<String>) -> Option<String> {
     let level = level.clamp(1, 30) as usize;
     let column = karma_column(alignment);
-    (1..=level).rev().chain(level + 1..=30).find_map(|l| karma_title_at(l, column, &setting))
+    if matches!(kind, fnv_install::GameKind::Fallout3) {
+        (1..=level).rev().find_map(|l| karma_title_at(l, column, &setting))
+    } else {
+        (1..=level).rev().chain(level + 1..=30).find_map(|l| karma_title_at(l, column, &setting))
+    }
 }
 
 /// The karma title at a level for an alignment ([`karma_title_setting`]); with no setting
 /// in the column (a load order without the titles), the alignment word itself [design].
 pub fn karma_title(level: i64, alignment: &str, setting: impl Fn(&str) -> Option<String>) -> String {
-    karma_title_setting(level, alignment, setting).unwrap_or_else(|| alignment.to_string())
+    karma_title_for(fnv_install::GameKind::FalloutNV, level, alignment, setting)
+}
+
+/// [`karma_title`] scoped to `kind` ([`karma_title_setting_for`]).
+pub fn karma_title_for(kind: fnv_install::GameKind, level: i64, alignment: &str, setting: impl Fn(&str) -> Option<String>) -> String {
+    karma_title_setting_for(kind, level, alignment, setting).unwrap_or_else(|| alignment.to_string())
+}
+
+/// [`karma_title_setting_for`] with optional `Data\NVSE\Plugins\TTW.ini` `[Karma Titles]`
+/// overrides checked first.
+pub fn karma_title_setting_with_ttw_for(
+    kind: fnv_install::GameKind,
+    level: i64,
+    alignment: &str,
+    ttw: &TtwKarmaTitles,
+    setting: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    if let Some(title) = ttw.resolve(level, alignment) {
+        return Some(title.to_string());
+    }
+    karma_title_setting_for(kind, level, alignment, setting)
 }
 
 /// [`karma_title`] with optional `Data\NVSE\Plugins\TTW.ini` `[Karma Titles]` overrides
 /// checked first. When `ttw` is empty, behaves identically to [`karma_title`].
 pub fn karma_title_with_ttw(level: i64, alignment: &str, ttw: &TtwKarmaTitles, setting: impl Fn(&str) -> Option<String>) -> String {
+    karma_title_with_ttw_for(fnv_install::GameKind::FalloutNV, level, alignment, ttw, setting)
+}
+
+/// [`karma_title_with_ttw`] scoped to `kind` ([`karma_title_setting_for`]).
+pub fn karma_title_with_ttw_for(
+    kind: fnv_install::GameKind,
+    level: i64,
+    alignment: &str,
+    ttw: &TtwKarmaTitles,
+    setting: impl Fn(&str) -> Option<String>,
+) -> String {
     if let Some(title) = ttw.resolve(level, alignment) {
         return title.to_string();
     }
-    karma_title(level, alignment, setting)
+    karma_title_for(kind, level, alignment, setting)
 }
 
 impl Game<'_> {
@@ -199,7 +245,8 @@ impl Game<'_> {
         let karma = crate::functions::actor::actor_value(self, fnv_sim::FormId::PLAYER_REF, crate::actor_values::KARMA).ok()?;
         let (word, _) = karma_alignment(karma, ve, e, go, vg);
         let level = self.player_level();
-        let title = karma_title_with_ttw(level as i64, word, self.mod_files.ttw_karma_titles(), |n| match self.world.setting_value(n)? {
+        let kind = self.game_kind();
+        let title = karma_title_with_ttw_for(kind, level as i64, word, self.mod_files.ttw_karma_titles(), |n| match self.world.setting_value(n)? {
             fnv_sim::settings::Setting::Str(s) => Some(s.clone()),
             _ => None,
         });
@@ -273,6 +320,30 @@ mod tests {
         assert_eq!(karma_title(4, "Neutral", esm), "One digit");
         assert_eq!(karma_title_setting(4, "Neutral", |_| None), None);
         assert_eq!(karma_title(4, "Neutral", |_| None), "Neutral");
+    }
+
+    #[test]
+    fn fallout3_levels_1_to_20_do_not_walk_up_into_broken_steel_21_plus() {
+        let broken_steel = |n: &str| match n {
+            "sKarmicTitleNeutral21" => Some("Tier21Neutral".to_string()),
+            "sKarmicTitleGood21" => Some("Tier21Good".to_string()),
+            "sKarmicTitleEvil21" => Some("Tier21Evil".to_string()),
+            "sKarmicTitleNeutral30" => Some("Tier30Neutral".to_string()),
+            _ => None,
+        };
+        // Levels 1..=20 have no GMST in Fallout3.esm; FO3 must not jump up to level 21.
+        for lvl in [1, 5, 10, 20] {
+            assert_eq!(karma_title_setting_for(fnv_install::GameKind::Fallout3, lvl, "Neutral", broken_steel), None);
+            assert_eq!(karma_title_for(fnv_install::GameKind::Fallout3, lvl, "Neutral", broken_steel), "Neutral");
+            assert_eq!(karma_title_for(fnv_install::GameKind::Fallout3, lvl, "Good", broken_steel), "Good");
+            assert_eq!(karma_title_for(fnv_install::GameKind::Fallout3, lvl, "Very Evil", broken_steel), "Very Evil");
+        }
+        // Levels 21..=30 resolve Broken Steel's GMSTs cleanly.
+        assert_eq!(karma_title_setting_for(fnv_install::GameKind::Fallout3, 21, "Neutral", broken_steel).as_deref(), Some("Tier21Neutral"));
+        assert_eq!(karma_title_for(fnv_install::GameKind::Fallout3, 25, "Neutral", broken_steel), "Tier21Neutral");
+        assert_eq!(karma_title_for(fnv_install::GameKind::Fallout3, 30, "Neutral", broken_steel), "Tier30Neutral");
+        // FNV keeps its existing nearest-above fallback unchanged.
+        assert_eq!(karma_title_for(fnv_install::GameKind::FalloutNV, 1, "Neutral", broken_steel), "Tier21Neutral");
     }
 }
 

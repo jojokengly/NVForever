@@ -74,7 +74,7 @@ fn setting_str(g: &Game, name: &str) -> Option<String> {
 
 /// The name the name menu starts with: the player's, else the game's default.
 pub fn name_offered(g: &Game) -> String {
-    g.player.name.clone().unwrap_or_else(|| setting_str(g, "sDefaultPlayerName").unwrap_or_else(|| DEFAULT_NAME.to_string()))
+    g.player.name.clone().unwrap_or_else(|| setting_str(g, "sDefaultPlayerName").unwrap_or_else(|| default_name_for(g.game_kind()).to_string()))
 }
 
 /// A typed name as the menu keeps it: printable characters only, at most
