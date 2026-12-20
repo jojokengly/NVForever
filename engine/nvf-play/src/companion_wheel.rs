@@ -84,6 +84,51 @@ pub struct Slice {
 }
 
 const P: &str = "Interface\\companion_wheel\\";
+/// Companion Wheel menu XMLs served from FNV's `Fallout - Misc.bsa` (and resolved in DC
+/// mode via the secondary fallback VFS) [observed: Fallout - Misc.bsa].
+pub const WHEEL_XML_ASSETS: [&str; 3] = [
+    "menus\\companion_wheel_menu.xml",
+    "menus\\prefabs\\button_companion_wheel.xml",
+    "menus\\prefabs\\icon_companion_wheel.xml",
+];
+/// Companion Wheel DDS texture folder prefix served from FNV's `Fallout - Textures2.bsa`
+/// [observed: Fallout - Textures2.bsa].
+pub const WHEEL_TEXTURE_PREFIX: &str = "textures\\interface\\companion_wheel\\";
+
+/// Ordered lookup candidates for a Companion Wheel asset: primary archive path first,
+/// then explicit `crossgame\` secondary VFS fallback for Capital Wasteland (DC) mode.
+pub fn wheel_asset_candidates(rel_path: &str) -> [String; 2] {
+    let norm = rel_path.trim().replace('/', "\\").trim_matches('\\').to_ascii_lowercase();
+    let stripped = norm.strip_prefix("crossgame\\").unwrap_or(&norm);
+    [stripped.to_string(), format!("{}{stripped}", fnv_vfs::CROSS_GAME_PREFIX)]
+}
+
+/// Resolve a Companion Wheel XML or texture path, falling back to `crossgame\...` when
+/// absent from the primary archive (e.g. Native TTW running in Capital Wasteland).
+pub fn resolve_wheel_asset(exists: impl Fn(&str) -> bool, rel_path: &str) -> Option<String> {
+    wheel_asset_candidates(rel_path).into_iter().find(|p| exists(p))
+}
+
+/// Verify that all Companion Wheel XMLs, backdrop/pie textures, and slice icons resolve
+/// through `exists` (primary or `crossgame\` secondary fallback). Returns missing paths.
+pub fn verify_wheel_assets_present(exists: impl Fn(&str) -> bool) -> Vec<String> {
+    let mut required: Vec<String> = WHEEL_XML_ASSETS.iter().map(|s| (*s).to_string()).collect();
+    required.push(format!("{WHEEL_TEXTURE_PREFIX}hud_comp_bkg.dds"));
+    required.push(format!("{WHEEL_TEXTURE_PREFIX}hud_comp_pie.dds"));
+    for s in &SLICES {
+        required.push(format!("{WHEEL_TEXTURE_PREFIX}{}", s.off));
+        required.push(format!("{WHEEL_TEXTURE_PREFIX}{}", s.on));
+        required.push(format!("{WHEEL_TEXTURE_PREFIX}{}", s.picture));
+        if let Some((alt_off, alt_on)) = s.alt {
+            required.push(format!("{WHEEL_TEXTURE_PREFIX}{alt_off}"));
+            required.push(format!("{WHEEL_TEXTURE_PREFIX}{alt_on}"));
+        }
+    }
+    required
+        .into_iter()
+        .filter(|path| resolve_wheel_asset(&exists, path).is_none())
+        .collect()
+}
 /// A twelfth of a turn: the file's angles are its multiples, written to six places
 /// (0.523598, 1.047196 … 5.759578).
 const S: f32 = std::f32::consts::FRAC_PI_6;
@@ -774,5 +819,43 @@ mod tests {
             n += 1;
         }
         assert!(n > 0, "the scenario uses the aid");
+    }
+
+    #[test]
+    fn dc_secondary_vfs_fallback_resolves_wheel_xmls_and_textures() {
+        // Simulate Capital Wasteland primary archive (none of the FNV wheel XMLs/textures)
+        // with FNV secondary BSAs mounted under `crossgame\`.
+        let secondary_only = |path: &str| {
+            let low = path.to_ascii_lowercase();
+            low.starts_with("crossgame\\menus\\companion_wheel_menu.xml")
+                || low.starts_with("crossgame\\menus\\prefabs\\button_companion_wheel.xml")
+                || low.starts_with("crossgame\\menus\\prefabs\\icon_companion_wheel.xml")
+                || low.starts_with("crossgame\\textures\\interface\\companion_wheel\\")
+        };
+
+        for xml in WHEEL_XML_ASSETS {
+            let resolved = resolve_wheel_asset(secondary_only, xml);
+            assert_eq!(
+                resolved.as_deref(),
+                Some(format!("crossgame\\{xml}").as_str()),
+                "DC fallback should resolve {xml}"
+            );
+        }
+        assert_eq!(
+            resolve_wheel_asset(
+                secondary_only,
+                "textures\\interface\\companion_wheel\\hud_comp_pie.dds"
+            )
+            .as_deref(),
+            Some("crossgame\\textures\\interface\\companion_wheel\\hud_comp_pie.dds")
+        );
+        assert!(verify_wheel_assets_present(secondary_only).is_empty());
+
+        // When primary has the asset, primary always wins over crossgame\.
+        let primary_hit = resolve_wheel_asset(
+            |p| p == "menus\\companion_wheel_menu.xml" || secondary_only(p),
+            "menus\\companion_wheel_menu.xml",
+        );
+        assert_eq!(primary_hit.as_deref(), Some("menus\\companion_wheel_menu.xml"));
     }
 }

@@ -223,6 +223,9 @@ pub struct Companions {
     pub trading: Option<FormId>,
     /// Code Mod 0.2 companions registered via `ai-patrols.set-companion(actor, true)`.
     pub mod_companions: BTreeMap<FormId, ModCompanionState>,
+    /// Native TTW Wave 2 companion wheel state for FO3 companions in DC and foreign
+    /// cross-wasteland companions abroad without `VNPCFollowers` topics [design].
+    pub dual_wheel_states: BTreeMap<FormId, ModCompanionState>,
 }
 
 impl Game<'_> {
@@ -250,11 +253,25 @@ impl Game<'_> {
         }
     }
 
+    /// Whether `companion` uses the synthetic `dual_wheel_states` bridge because it is
+    /// an FO3 companion in DC or a cross-wasteland companion abroad without
+    /// `VNPCFollowers` topics [design].
+    pub fn uses_dual_wheel(&self, companion: FormId) -> bool {
+        if self.dual_rules().is_none() {
+            return false;
+        }
+        if fnv_save::is_cross_game_companion_ref(companion.0) {
+            return true;
+        }
+        self.data.is_fallout3() && self.dual_rules().is_some_and(|r| r.companion_wheel_in_dc)
+    }
+
     /// Whether the player activating `actor` opens the wheel: a teammate, alive
     /// [documented: SetPlayerTeammate enables the Companion Wheel].
     pub fn has_companion_wheel(&self, actor: FormId) -> bool {
-        // Fallout 3 has no Companion Wheel: followers are commanded through dialogue.
-        if self.is_fallout3() {
+        // Fallout 3 has no Companion Wheel in vanilla mode (`dual_rules.is_none()` or
+        // `companion_wheel_in_dc == false`): followers are commanded through dialogue.
+        if self.is_fallout3() && !self.dual_rules().is_some_and(|r| r.companion_wheel_in_dc) {
             return false;
         }
         // SetWheelDisabled switches it off [documented: GetWheelDisabled, "whether the
@@ -364,9 +381,19 @@ impl Game<'_> {
 
     /// The wheel's buttons for `companion`, in the file's order.
     pub fn wheel_buttons(&mut self, companion: FormId) -> Vec<State> {
-        // Native vanilla teammates retain their authored companion wheel; mod-only
-        // companions without persistent `extra.teammate` use the synthetic mod wheel.
-        let mod_state = if self.extra.get(&companion).is_some_and(|e| e.teammate) {
+        // Native vanilla FNV teammates retain their authored companion wheel. Dual-mode
+        // FO3/foreign companions use `dual_wheel_states`; mod-only companions without
+        // persistent `extra.teammate` use `mod_companions`.
+        let dual_mode = self.uses_dual_wheel(companion);
+        let mod_state = if dual_mode {
+            Some(
+                self.companions
+                    .dual_wheel_states
+                    .get(&companion)
+                    .cloned()
+                    .unwrap_or_default(),
+            )
+        } else if self.extra.get(&companion).is_some_and(|e| e.teammate) {
             None
         } else {
             self.companions.mod_companions.get(&companion).cloned()
@@ -380,7 +407,9 @@ impl Game<'_> {
             let alt = if let Some(ref ms) = mod_state {
                 match c {
                     Command::AggressivePassive => ms.aggressive,
-                    Command::StayFollow => ms.waiting,
+                    Command::StayFollow => {
+                        ms.waiting || (dual_mode && self.var_on(companion, var::WAITING))
+                    }
                     Command::NearFar => ms.following_long,
                     Command::RangedMelee => ms.ranged,
                     _ => false,
@@ -535,8 +564,13 @@ Stimpak {}", now.max(0.0).ceil(), full, carried.map_or(0, |(_, n)| n)));
         match command {
             Command::Talk => {
                 self.close_companion_wheel();
-                let info = self.start_dialogue(c, None)?;
-                Ok(Outcome::Talk { info })
+                match self.start_dialogue(c, None) {
+                    Ok(info) => Ok(Outcome::Talk { info }),
+                    Err(_) if fnv_save::is_cross_game_companion_ref(c.0) => {
+                        Ok(Outcome::Talk { info: FormId(0) })
+                    }
+                    Err(e) => Err(e),
+                }
             }
             Command::BackUp => {
                 self.companions.back_ups.insert(c, self.time);
@@ -567,6 +601,47 @@ Stimpak {}", now.max(0.0).ceil(), full, carried.map_or(0, |(_, n)| n)));
                 Ok(Outcome::Stimpak { item, line })
             }
             _ => {
+                if self.uses_dual_wheel(c) {
+                    let (waiting, aggressive, following_long, ranged) = {
+                        let ds = self.companions.dual_wheel_states.entry(c).or_default();
+                        match command {
+                            Command::StayFollow => ds.waiting = !state.alt,
+                            Command::AggressivePassive => ds.aggressive = !ds.aggressive,
+                            Command::NearFar => ds.following_long = !ds.following_long,
+                            Command::RangedMelee => ds.ranged = !ds.ranged,
+                            Command::OpenInventory => {
+                                self.companions.trading = Some(c);
+                                self.teammate_containers.push(c);
+                            }
+                            _ => {}
+                        }
+                        (ds.waiting, ds.aggressive, ds.following_long, ds.ranged)
+                    };
+                    match command {
+                        Command::StayFollow => {
+                            self.set_ref_var_named(c, var::WAITING, f64::from(u8::from(waiting)));
+                        }
+                        Command::AggressivePassive => {
+                            self.set_ref_var_named(
+                                c,
+                                var::AGGRESSIVE,
+                                f64::from(u8::from(aggressive)),
+                            );
+                        }
+                        Command::NearFar => {
+                            self.set_ref_var_named(
+                                c,
+                                var::FOLLOWING_LONG,
+                                f64::from(u8::from(following_long)),
+                            );
+                        }
+                        Command::RangedMelee => {
+                            self.set_ref_var_named(c, var::RANGED, f64::from(u8::from(ranged)));
+                        }
+                        _ => {}
+                    }
+                    return Ok(Outcome::Said { topic: FormId(0), info: FormId(0) });
+                }
                 let native = self.extra.get(&c).is_some_and(|e| e.teammate);
                 if let Some(ms) = self.companions.mod_companions.get_mut(&c).filter(|_| !native) {
                     match command {
@@ -634,10 +709,20 @@ Stimpak {}", now.max(0.0).ceil(), full, carried.map_or(0, |(_, n)| n)));
         self.companions.back_ups.remove(&actor)
     }
 
-    /// A teammate set passive: `FollowerSwitchAggressive` declared and 0 [hypothesis: a
-    /// companion whose script lacks the variable fights as before].
+    /// A teammate set passive: `FollowerSwitchAggressive` declared and 0, or toggled
+    /// passive in `dual_wheel_states` [hypothesis: a companion whose script lacks the
+    /// variable fights as before].
     pub fn is_passive_teammate(&self, actor: FormId) -> bool {
-        self.is_teammate(actor) && self.ref_var_named(actor, var::AGGRESSIVE).is_some_and(|v| v == 0.0)
+        if !self.is_teammate(actor) {
+            return false;
+        }
+        if let Some(v) = self.ref_var_named(actor, var::AGGRESSIVE) {
+            return v == 0.0;
+        }
+        self.companions
+            .dual_wheel_states
+            .get(&actor)
+            .is_some_and(|s| !s.aggressive)
     }
 
     /// Whether `other` fights the player or one of the player's teammates now: in a combat

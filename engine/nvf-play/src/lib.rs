@@ -121,6 +121,7 @@ pub mod effect_sounds;
 pub mod emotes;
 pub mod fade;
 pub mod drowning;
+pub mod dual_companion_ui;
 pub mod dual_wasteland;
 pub mod falls;
 pub mod file_bytes;

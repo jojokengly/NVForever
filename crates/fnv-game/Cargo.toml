@@ -218,3 +218,5 @@ path = "tests/native_ttw_passport.rs"
 [[test]]
 name = "native_ttw_transit"
 path = "tests/native_ttw_transit.rs"
+name = "native_ttw_companions"
+path = "tests/native_ttw_companions.rs"
