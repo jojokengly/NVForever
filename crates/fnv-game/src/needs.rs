@@ -249,7 +249,15 @@ impl Game<'_> {
     pub(crate) fn update_need_stage(&mut self, code: u16) {
         let data = self.data;
         let p = FormId::PLAYER_REF;
-        let Some(stages) = data.need_stages.get(&code) else { return };
+        let Some(stages) = data.need_stages.get(&code) else {
+            if code != RAD_LEVEL
+                && (crate::dual_hardcore::dc_hardcore_active(self)
+                    || self.player.need_stages.contains_key(&code))
+            {
+                crate::dual_hardcore::update_synthetic_need_stage(self, code);
+            }
+            return;
+        };
         let hardcore = self.hardcore();
         let held = self.player.need_stages.get(&code).copied();
         let value = fa::actor_value(self, p, code).unwrap_or(0.0);
