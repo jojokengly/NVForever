@@ -354,10 +354,64 @@ pub fn kit_condition(condition: f32, skill: f32) -> f32 {
 
 impl crate::game::Game<'_> {
     /// Whether `item` is a weapon repair kit: an ingestible with the master's Repairs
-    /// Current Weapon effect ([`REPAIR_KIT_EFFECT`]) [design: a mod's kit that reuses the
-    /// effect counts; one with its own effect does not].
+    /// Current Weapon effect ([`REPAIR_KIT_EFFECT`]), or a portable/synthetic Native TTW
+    /// `NVRepairKit` recognized by Editor ID [design: a mod's kit that reuses the effect
+    /// counts; carried/crafted `NVRepairKit` works in Capital Wasteland where
+    /// `Fallout3.esm` lacks `REPAIR_KIT_EFFECT`].
     pub fn is_weapon_repair_kit(&self, item: FormId) -> bool {
-        self.data.ingestibles.contains_key(&item) && self.data.effect_items.get(&item).is_some_and(|e| e.iter().any(|e| e.effect == REPAIR_KIT_EFFECT))
+        if self.data.ingestibles.contains_key(&item)
+            && self.data.effect_items.get(&item).is_some_and(|e| e.iter().any(|e| e.effect == REPAIR_KIT_EFFECT))
+        {
+            return true;
+        }
+        self.data
+            .runtime_edid(item)
+            .or_else(|| self.world.forms.get(item).and_then(|f| f.edid.clone()))
+            .is_some_and(|e| e.eq_ignore_ascii_case("NVRepairKit"))
+    }
+
+    /// Use one Weapon Repair Kit (`kit_item`) on `weapon` (or the player's first equipped
+    /// weapon when `None`), applying [`kit_condition`] with the player's Repair skill and
+    /// consuming 1 kit. Returns `Ok((from_cond, to_cond))` on success.
+    pub fn apply_weapon_repair_kit(&mut self, kit_item: FormId, weapon: Option<FormId>) -> Result<(f32, f32), &'static str> {
+        if !self.is_weapon_repair_kit(kit_item) {
+            return Err("not a weapon repair kit");
+        }
+        if self.world.item_count(FormId::PLAYER_REF, kit_item).unwrap_or(0) <= 0 {
+            return Err("no weapon repair kit carried");
+        }
+        let skill = crate::functions::actor_value(self, FormId::PLAYER_REF, crate::actor_values::REPAIR).unwrap_or(0.0) as f32;
+        let target = {
+            let candidates: Vec<(FormId, fnv_sim::inventory::Extra, i32)> = self
+                .world
+                .inventory_mut(FormId::PLAYER_REF)
+                .map_err(|_| "no player inventory")?
+                .groups()
+                .collect();
+            if let Some(w) = weapon {
+                candidates
+                    .into_iter()
+                    .find(|(id, _, n)| *id == w && *n > 0)
+                    .map(|(id, extra, _)| (id, extra))
+            } else {
+                candidates
+                    .into_iter()
+                    .find(|(id, extra, n)| *n > 0 && extra.equipped && self.world.forms.item(*id).is_some_and(|i| i.kind == fnv_sim::forms::ItemKind::Weapon))
+                    .map(|(id, extra, _)| (id, extra))
+            }
+        }
+        .ok_or("no target weapon carried")?;
+        let from = target.1.condition.unwrap_or(1.0);
+        let to = kit_condition(from, skill);
+        let inv = self.world.inventory_mut(FormId::PLAYER_REF).map_err(|_| "no player inventory")?;
+        let taken: i32 = inv.take_at(kit_item, 1, fnv_sim::inventory::Pick::ANY).iter().map(|g| g.1).sum();
+        if taken != 1 {
+            return Err("failed to consume weapon repair kit");
+        }
+        if !inv.set_condition_one(target.0, target.1, to) {
+            return Err("failed to update weapon condition");
+        }
+        Ok((from, to))
     }
 }
 

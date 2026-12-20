@@ -95,6 +95,7 @@ pub mod coop_services;
 pub mod coop_standing;
 pub mod cond;
 pub mod drivables;
+pub mod dual_crafting;
 pub mod dual_wasteland;
 pub mod coverage;
 pub mod connections;
