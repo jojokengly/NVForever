@@ -14,6 +14,7 @@ pub mod file;
 pub mod header;
 pub mod scene;
 pub mod schema;
+pub mod sight_anchor;
 pub mod value;
 
 pub use file::{BlockStatus, NifFile, RawBlock};

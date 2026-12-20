@@ -32,6 +32,7 @@ pub mod damage;
 pub mod data;
 pub mod dismember;
 pub mod fx;
+pub mod hybrid_armor;
 pub mod melee;
 pub mod mine;
 pub mod projectile;

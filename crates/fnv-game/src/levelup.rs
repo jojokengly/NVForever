@@ -77,7 +77,7 @@ pub fn custom_skill_points(base: i32, per_int: f64, intelligence: i32) -> i32 {
 pub fn points_for(g: &mut Game, level: i32) -> i32 {
     let int = actor::actor_value_base(g, FormId::PLAYER_REF, INTELLIGENCE).round() as i32;
     // The player's tweak: its own base and points per Intelligence [design: docs/design/tweaks.md].
-    let base = match g.tweaks.skill_points {
+    let mut base = match g.tweaks.skill_points {
         Some((b, per_int)) => custom_skill_points(b, per_int, int),
         None if g.is_fallout3() => {
             let fo3_base = setting(g, "iLevelUpSkillPointsBase", DEFAULT_FO3_SKILL_POINTS_BASE as f64) as i32;
@@ -86,6 +86,7 @@ pub fn points_for(g: &mut Game, level: i32) -> i32 {
         }
         None => skill_points(int, level),
     };
+    base += crate::dual_bobbleheads::active_bobblehead_bonuses(g).skill_points_per_level;
     let (v, by) = g.entry_point(FormId::PLAYER_REF, crate::perks::ADJUST_GAINED_SKILL_POINTS, f64::from(base));
     let points = ((v * 1000.0).round() / 1000.0).trunc().max(0.0) as i32;
     if !by.is_empty() {
@@ -95,13 +96,31 @@ pub fn points_for(g: &mut Game, level: i32) -> i32 {
     points
 }
 
-/// Whether reaching `level` brings a perk: every `iLevelsPerPerk` levels [documented:
-/// GECK wiki, iLevelsPerPerk; hypothesis: counted from level 0, so levels 2, 4, 6 … in
-/// New Vegas (default 2) and every level in Fallout 3 (default 1)].
+/// Whether reaching `level` brings a perk: honors `DualWastelandRules::perk_rate` in
+/// Native TTW (`EveryLevel`, `EveryTwoLevels`, `TtwHardcoreSplit`), else every
+/// `iLevelsPerPerk` levels [documented: GECK wiki, iLevelsPerPerk; hypothesis: counted
+/// from level 0, so levels 2, 4, 6 … in New Vegas (default 2) and every level in
+/// Fallout 3 (default 1)].
 pub fn perk_due(g: &Game, level: i32) -> bool {
+    if let Some(rules) = g.dual_rules() {
+        match rules.perk_rate {
+            fnv_install::PerkRateMode::EveryLevel => return level > 0,
+            fnv_install::PerkRateMode::EveryTwoLevels => return level > 0 && level % 2 == 0,
+            fnv_install::PerkRateMode::TtwHardcoreSplit => {
+                let every = if g.hardcore() { 2 } else { 1 };
+                return level > 0 && level % every == 0;
+            }
+            fnv_install::PerkRateMode::Native => {}
+        }
+    }
     let default = if g.is_fallout3() { DEFAULT_FO3_LEVELS_PER_PERK } else { DEFAULT_LEVELS_PER_PERK };
     let every = setting(g, "iLevelsPerPerk", default as f64) as i32;
     every > 0 && level % every == 0
+}
+
+/// Whether exiting the Vault 101 GOAT / intro offers New Vegas's 2-Trait picker modal.
+pub fn offers_dc_goat_traits(g: &Game) -> bool {
+    g.data.is_fallout3() && g.dual_rules().is_some_and(|r| r.dc_goat_traits)
 }
 
 /// Open the level-up menu for the player's level now.

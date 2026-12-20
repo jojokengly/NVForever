@@ -44,6 +44,27 @@ pub const SPEECH_CHALLENGE_DIFFICULTIES: [(&str, f64); 5] = [
     ("iSpeechChallengeDifficultyVeryHard", 80.0),
 ];
 
+/// Deterministic FNV Speech thresholds mapped from Fallout 3's 5 speech difficulty tiers
+/// (`1 VeryEasy ..= 5 VeryHard`) under Native TTW `SpeechCheckMode::FnvThreshold`
+/// (`docs/design/native-ttw.md` §W2-D.5) [design].
+pub const FO3_SPEECH_THRESHOLDS: [f64; 5] = [25.0, 40.0, 55.0, 70.0, 85.0];
+
+/// Returns the deterministic `[Speech player/req]` threshold when
+/// `SpeechCheckMode::FnvThreshold` is active, subtracting any Speech Bobblehead reduction
+/// (`dual_bobbleheads`). Returns `None` outside `FnvThreshold` mode.
+pub fn fo3_speech_threshold(g: &Game, difficulty: u32) -> Option<f64> {
+    if !g
+        .dual_rules()
+        .is_some_and(|r| r.speech_check_mode == fnv_install::SpeechCheckMode::FnvThreshold)
+    {
+        return None;
+    }
+    let idx = (difficulty as usize).checked_sub(1)?;
+    let base = *FO3_SPEECH_THRESHOLDS.get(idx)?;
+    let reduction = f64::from(crate::dual_bobbleheads::active_bobblehead_bonuses(g).speech_threshold_reduction);
+    Some((base - reduction).max(0.0))
+}
+
 /// How far from the player a StartConversation speaker may be and still talk at once,
 /// game units ([`Game::walk_up_greet`]) [design: twice the AI's standard talk distance].
 pub const WALK_UP_REACH: f32 = 300.0;
@@ -1571,8 +1592,13 @@ impl<'a> Game<'a> {
                     .or_else(|| self.data.by_edid("AVSpeech"))
                     .or_else(|| crate::item_text::avif_form(crate::actor_values::SPEECH).map(FormId))
                     .unwrap_or(FormId(0));
-                let chance = self.speech_challenge_chance(actor, diff);
-                Some(Challenge { form, difficulty: Some(diff), chance: Some(chance), needed: None, have: None, skill: Some(crate::actor_values::SPEECH) })
+                if let Some(needed) = fo3_speech_threshold(self, diff) {
+                    let have = crate::functions::actor::actor_value_capped(self, FormId::PLAYER_REF, crate::actor_values::SPEECH);
+                    Some(Challenge { form, difficulty: Some(diff), chance: None, needed: Some(needed), have: Some(have), skill: Some(crate::actor_values::SPEECH) })
+                } else {
+                    let chance = self.speech_challenge_chance(actor, diff);
+                    Some(Challenge { form, difficulty: Some(diff), chance: Some(chance), needed: None, have: None, skill: Some(crate::actor_values::SPEECH) })
+                }
             } else {
                 def.challenge_form.map(|form| {
                     let (needed, have, skill) = self.challenge_levels(def);
@@ -1748,7 +1774,12 @@ impl<'a> Game<'a> {
             .and_then(|d| d.challenge_difficulty)
             .filter(|&d| (1..=5).contains(&d));
         if let Some(d) = speech_challenge {
-            if self.roll_speech_challenge(actor, d) {
+            let passed = if let Some(needed) = fo3_speech_threshold(self, d) {
+                crate::functions::actor::actor_value_capped(self, FormId::PLAYER_REF, crate::actor_values::SPEECH) >= needed
+            } else {
+                self.roll_speech_challenge(actor, d)
+            };
+            if passed {
                 self.count_stat(crate::misc_stats::SPEECH_SUCCESSES, 1.0);
                 let x = crate::experience::speech_challenge_xp(self, d);
                 crate::experience::award(self, crate::experience::Source::SpeechChallenge, x);
@@ -1878,6 +1909,12 @@ impl<'a> Game<'a> {
         } else {
             raw
         }
+    }
+
+    /// Map a Fallout 3 speech challenge difficulty (`1..=5`) to a deterministic FNV
+    /// `[Speech player/req]` threshold when `SpeechCheckMode::FnvThreshold` is active.
+    pub fn speech_threshold_for_difficulty(&self, difficulty: u32) -> Option<f64> {
+        fo3_speech_threshold(self, difficulty)
     }
 
     /// Roll a Fallout 3 style speech challenge using [`Game::speech_challenge_chance`] and

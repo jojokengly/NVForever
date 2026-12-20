@@ -397,6 +397,238 @@ pub struct Queue {
     pub notices: Vec<Notice>,
 }
 
+/// Collision-free `RPG_FORM_START` sub-window for cross-wasteland generic `CHAL`
+/// definitions (`0xFE7D_C200..0xFE7D_C280`, disjoint from bobblehead perks
+/// `0xFE7D_C100..`, synthetic Hardcore need stages `0xFE7D_C280..`, and dropboxes
+/// `0xFE7D_C300..`) [design].
+pub const CROSS_CHALLENGE_FORM_START: u32 = 0xFE7D_C200;
+pub const CROSS_CHALLENGE_FORM_END: u32 = 0xFE7D_C280;
+
+/// Convert a runtime [`crate::game::ChallengeState`] into a portable
+/// [`fnv_save::PassportChallenge`].
+pub fn to_passport_challenge(s: &crate::game::ChallengeState) -> fnv_save::PassportChallenge {
+    fnv_save::PassportChallenge {
+        unlocked: s.unlocked,
+        completed: s.completed,
+        not_recurring: s.not_recurring,
+        progress: s.progress,
+        carry: s.carry,
+        times: s.times,
+    }
+}
+
+/// Convert a portable [`fnv_save::PassportChallenge`] into a runtime
+/// [`crate::game::ChallengeState`].
+pub fn from_passport_challenge(p: &fnv_save::PassportChallenge) -> crate::game::ChallengeState {
+    crate::game::ChallengeState {
+        unlocked: p.unlocked,
+        completed: p.completed,
+        not_recurring: p.not_recurring,
+        progress: p.progress,
+        carry: p.carry,
+        times: p.times,
+    }
+}
+
+/// Export all tracked challenge progress from `g` into `passport.challenges` (keyed by
+/// challenge EditorID). Preserves empty passport maps when `unified_challenges` is off.
+pub fn export_challenges_to_passport(g: &Game, passport: &mut fnv_save::CharacterPassport) -> usize {
+    if !g.dual_rules().is_some_and(|r| r.unified_challenges) {
+        return 0;
+    }
+    let mut count = 0usize;
+    for (&form, state) in &g.player.challenges {
+        let Some(edid) = g
+            .data
+            .edid_of
+            .get(&form)
+            .cloned()
+            .or_else(|| {
+                cross_wasteland_challenge_defs()
+                    .into_iter()
+                    .find(|(id, _, _)| *id == form)
+                    .map(|(_, e, _)| e.to_string())
+            })
+        else {
+            continue;
+        };
+        if !edid.is_empty() {
+            passport.challenges.insert(edid, to_passport_challenge(state));
+            count += 1;
+        }
+    }
+    count
+}
+
+/// Import portable challenge progress from `passport.challenges` into `g.player.challenges`
+/// (resolving native EditorIDs first, then cross-wasteland generic `CHAL` IDs).
+pub fn import_challenges_from_passport(g: &mut Game, passport: &fnv_save::CharacterPassport) -> usize {
+    if !g.dual_rules().is_some_and(|r| r.unified_challenges) {
+        return 0;
+    }
+    let cross_defs = cross_wasteland_challenge_defs();
+    let mut count = 0usize;
+    for (edid, pstate) in &passport.challenges {
+        let target = g.data.by_edid(edid).or_else(|| {
+            cross_defs
+                .iter()
+                .find(|(_, e, _)| e.eq_ignore_ascii_case(edid))
+                .map(|(id, _, _)| *id)
+        });
+        if let Some(form) = target {
+            g.player.challenges.insert(form, from_passport_challenge(pstate));
+            count += 1;
+        }
+    }
+    count
+}
+
+/// Export Mojave faction reputations (`[infamy, fame]`) from `g.player.reputation` into
+/// `passport.mojave_reputations` (keyed by `REPU` EditorID). Leaves FO3 downward-only
+/// Karma titles (`crate::karma_titles`) completely untouched.
+pub fn export_reputations_to_passport(g: &Game, passport: &mut fnv_save::CharacterPassport) -> usize {
+    let mut count = 0usize;
+    for (&rep_id, &[infamy, fame]) in &g.player.reputation {
+        if let Some(edid) = g.data.edid_of.get(&rep_id) {
+            if !edid.is_empty() {
+                passport
+                    .mojave_reputations
+                    .insert(edid.clone(), fnv_save::PassportReputation { infamy, fame });
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+/// Import Mojave faction reputations from `passport.mojave_reputations` into
+/// `g.player.reputation` (matching `REPU` EditorIDs present in `g.data`). Leaves FO3
+/// downward-only Karma titles (`crate::karma_titles`) completely untouched.
+pub fn import_reputations_from_passport(g: &mut Game, passport: &fnv_save::CharacterPassport) -> usize {
+    let mut count = 0usize;
+    for (edid, rep) in &passport.mojave_reputations {
+        if let Some(rep_id) = g.data.by_edid(edid) {
+            if g.data.sig(rep_id) == Some(*b"REPU") {
+                g.player.reputation.insert(rep_id, [rep.infamy, rep.fame]);
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+/// Canonical cross-wasteland generic `CHAL` definitions usable across both DC and Mojave
+/// when `DualWastelandRules::unified_challenges` is enabled [design].
+pub fn cross_wasteland_challenge_defs() -> Vec<(FormId, &'static str, ChallengeDef)> {
+    vec![
+        (
+            FormId(CROSS_CHALLENGE_FORM_START),
+            "TTWChalMutantMasher",
+            ChallengeDef {
+                form: FormId(CROSS_CHALLENGE_FORM_START),
+                kind: kind::KILL_CATEGORY,
+                threshold: 25,
+                flags: SHOW_ZERO_PROGRESS,
+                interval: 5,
+                value1: 0,
+                value2: 3, // Super Mutants (category + 1)
+                value3: 0,
+                form1: None,
+                form2: None,
+                name: Some("Mutant Masher".into()),
+                description: Some("Kill 25 Super Mutants across either wasteland.".into()),
+            },
+        ),
+        (
+            FormId(CROSS_CHALLENGE_FORM_START + 1),
+            "TTWChalBugStomper",
+            ChallengeDef {
+                form: FormId(CROSS_CHALLENGE_FORM_START + 1),
+                kind: kind::KILL_CATEGORY,
+                threshold: 50,
+                flags: SHOW_ZERO_PROGRESS,
+                interval: 10,
+                value1: 0,
+                value2: 4, // Mutated Insects (category + 1)
+                value3: 0,
+                form1: None,
+                form2: None,
+                name: Some("Bug Stomper".into()),
+                description: Some("Kill 50 Mutated Insects across either wasteland.".into()),
+            },
+        ),
+        (
+            FormId(CROSS_CHALLENGE_FORM_START + 2),
+            "TTWChalAbominable",
+            ChallengeDef {
+                form: FormId(CROSS_CHALLENGE_FORM_START + 2),
+                kind: kind::KILL_CATEGORY,
+                threshold: 25,
+                flags: SHOW_ZERO_PROGRESS,
+                interval: 5,
+                value1: 0,
+                value2: 2, // Abominations (category + 1)
+                value3: 0,
+                form1: None,
+                form2: None,
+                name: Some("Abominable".into()),
+                description: Some("Kill 25 Abominations across either wasteland.".into()),
+            },
+        ),
+        (
+            FormId(CROSS_CHALLENGE_FORM_START + 3),
+            "TTWChalLordDeath",
+            ChallengeDef {
+                form: FormId(CROSS_CHALLENGE_FORM_START + 3),
+                kind: kind::MISC_STAT,
+                threshold: 200,
+                flags: SHOW_ZERO_PROGRESS,
+                interval: 50,
+                value1: u32::from(crate::misc_stats::TOTAL_THINGS_KILLED),
+                value2: 0,
+                value3: 0,
+                form1: None,
+                form2: None,
+                name: Some("Lord Death".into()),
+                description: Some("Kill 200 enemies across either wasteland.".into()),
+            },
+        ),
+        (
+            FormId(CROSS_CHALLENGE_FORM_START + 4),
+            "TTWChalToughGuy",
+            ChallengeDef {
+                form: FormId(CROSS_CHALLENGE_FORM_START + 4),
+                kind: kind::HIT_ENEMY,
+                threshold: 50,
+                flags: SHOW_ZERO_PROGRESS,
+                interval: 10,
+                value1: 0,
+                value2: HIT_CRIPPLE,
+                value3: 0,
+                form1: None,
+                form2: None,
+                name: Some("Tough Guy".into()),
+                description: Some("Cripple 50 enemy limbs across either wasteland.".into()),
+            },
+        ),
+    ]
+}
+
+/// Register metadata for cross-wasteland generic `CHAL` records in `g.data`'s runtime
+/// overlay when `unified_challenges` is enabled. Returns `0` outside Native TTW or when
+/// `unified_challenges` is disabled.
+pub fn register_cross_wasteland_challenges(g: &Game) -> usize {
+    if !g.dual_rules().is_some_and(|r| r.unified_challenges) {
+        return 0;
+    }
+    let defs = cross_wasteland_challenge_defs();
+    for (id, edid, def) in &defs {
+        g.data
+            .upsert_runtime_form_meta(*id, *b"CHAL", Some((*edid).to_string()), def.name.clone(), None);
+    }
+    defs.len()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
