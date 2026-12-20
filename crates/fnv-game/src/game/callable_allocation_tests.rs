@@ -267,9 +267,11 @@ fn set_package_flag_uses_package_overrides_and_survives_same_run_session_only() 
 fn temp_ref_is_bounded_strictly_below_bullet_snap_sound_base() {
     const {
         assert!(COMPILED_BASE < TEMP_REF_BASE);
-        assert!(TEMP_REF_BASE < BULLET_SNAP_SOUND_BASE);
+        assert!(TEMP_REF_BASE < fnv_save::CROSS_GAME_FORM_BASE);
+        assert!(fnv_save::CROSS_GAME_FORM_BASE < BULLET_SNAP_SOUND_BASE);
         assert!(BULLET_SNAP_SOUND_BASE < CAMERA_OVERLAY_BASE);
         assert!(CAMERA_OVERLAY_BASE < LAMBDA_BASE);
+        assert!(fnv_save::CROSS_GAME_FORM_BASE == 0xFE7D_0000);
         assert!(BULLET_SNAP_SOUND_BASE == 0xFE7E_0000);
         assert!(CAMERA_OVERLAY_BASE == 0xFE7F_0000);
     }
@@ -277,16 +279,18 @@ fn temp_ref_is_bounded_strictly_below_bullet_snap_sound_base() {
     let (forms, refs, data) = fixture();
     let mut g = Game::new(&data, World::new(&forms, &refs, Default::default()), Default::default());
     // Seed the last occupied slot directly to exercise the boundary.
-    g.temp_refs.push((FormId(BULLET_SNAP_SOUND_BASE - 2), (FormId(0), FormId(0))));
+    g.temp_refs.push((FormId(fnv_save::CROSS_GAME_FORM_BASE - 2), (FormId(0), FormId(0))));
     let container = FormId(0x14);
     let item = FormId(0x0001_0001);
     let last_valid = g.temp_ref(container, item);
-    assert_eq!(last_valid, FormId(BULLET_SNAP_SOUND_BASE - 1));
+    assert_eq!(last_valid, FormId(fnv_save::CROSS_GAME_FORM_BASE - 1));
     assert_eq!(g.temp_item(last_valid), Some((container, item)));
     // Re-querying an already allocated pair at capacity reuses its existing slot.
     assert_eq!(g.temp_ref(container, item), last_valid);
-    // BulletSnap's 0xFE7E_0000..0xFE7F_0000 window and CAMERA_OVERLAY_BASE are never read as temp_item.
+    // Cross-game forms, BulletSnap's 0xFE7E_0000..0xFE7F_0000 window, and CAMERA_OVERLAY_BASE are never read as temp_item.
     for reserved in [
+        FormId(fnv_save::CROSS_GAME_FORM_BASE),
+        FormId(fnv_save::CROSS_GAME_COMPANION_BASE),
         FormId(BULLET_SNAP_SOUND_BASE),
         FormId(BULLET_SNAP_SOUND_BASE + 9),
         FormId(CAMERA_OVERLAY_BASE - 1),
@@ -302,7 +306,7 @@ fn temp_ref_is_bounded_strictly_below_bullet_snap_sound_base() {
 fn temp_ref_refuses_allocation_into_bullet_snap_sound_range() {
     let (forms, refs, data) = fixture();
     let mut g = Game::new(&data, World::new(&forms, &refs, Default::default()), Default::default());
-    g.temp_refs.push((FormId(BULLET_SNAP_SOUND_BASE - 1), (FormId(0), FormId(0))));
+    g.temp_refs.push((FormId(fnv_save::CROSS_GAME_FORM_BASE - 1), (FormId(0), FormId(0))));
     let _ = g.temp_ref(FormId(0x14), FormId(0x0001_0002));
 }
 

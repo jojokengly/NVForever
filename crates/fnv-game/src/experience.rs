@@ -184,6 +184,9 @@ pub fn max_level(g: &Game) -> i32 {
     if g.tweaks.max_level > 0 {
         return g.tweaks.max_level as i32;
     }
+    if let Some(cap) = g.cfg.dual_max_level.filter(|&c| c > 0) {
+        return cap;
+    }
     let default = if g.is_fallout3() { DEFAULT_FO3_MAX_LEVEL } else { DEFAULT_MAX_LEVEL };
     let base = setting(g, "iMaxCharacterLevel", default as f64) as i32;
     level_cap(base, &g.data.load_order)

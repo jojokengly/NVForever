@@ -22,6 +22,21 @@
 
 pub mod fos;
 pub mod nvse;
+pub mod passport;
+
+pub use passport::{
+    default_arrival, dual_passport_path, dual_returning_path, dual_save_path, dual_stash_path,
+    is_cross_game_companion_base, is_cross_game_companion_ref, is_cross_game_form,
+    new_playthrough_id, read_passport, read_returning_companions, read_stash,
+    validate_playthrough_id, wasteland_save_filename, write_passport, write_returning_companions,
+    write_stash, ArrivalSpot, CharacterPassport, CrossGameCompanionBinding,
+    CrossGameCompanionsSection, CrossGameItemBinding, CrossGameItemsSection, CrossWastelandStash,
+    DualWastelandHeader, PortableArmorData, PortableCompanion, PortableItem, PortableItemKind,
+    PortablePerk, PortableWeaponData, ReturningCompanion, CROSS_GAME_COMPANION_BASE,
+    CROSS_GAME_COMPANION_END, CROSS_GAME_COMPANION_REF_BASE, CROSS_GAME_COMPANION_REF_END,
+    CROSS_GAME_FORM_BASE, CROSS_GAME_FORM_END, MAX_CROSS_GAME_COMPANIONS, MAX_CROSS_GAME_ITEMS,
+    PASSPORT_FORMAT,
+};
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -151,6 +166,9 @@ pub struct SaveHeader {
     /// Players 2–4 of a co-op save; empty (and not written) for one player.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub coop: Vec<CoopEntry>,
+    /// Native TTW dual-wasteland session metadata; absent in single-game and classic TTW saves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dual_wasteland: Option<DualWastelandHeader>,
 }
 
 impl SaveHeader {
@@ -175,6 +193,7 @@ impl SaveHeader {
             plugins: Vec::new(),
             codemods: Vec::new(),
             coop: Vec::new(),
+            dual_wasteland: None,
         }
     }
 
@@ -333,6 +352,10 @@ pub struct SaveBody<G> {
     pub codemod_world_v1: Option<CodemodWorldSection>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_codemod_vehicles_v1")]
     pub codemod_vehicles_v1: Option<CodemodVehiclesSection>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_cross_game_items_v1")]
+    pub cross_game_items_v1: Option<CrossGameItemsSection>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_cross_game_companions_v1")]
+    pub cross_game_companions_v1: Option<CrossGameCompanionsSection>,
 }
 
 impl<G> SaveBody<G> {
@@ -345,6 +368,8 @@ impl<G> SaveBody<G> {
             runtime_forms_v1: None,
             codemod_world_v1: None,
             codemod_vehicles_v1: None,
+            cross_game_items_v1: None,
+            cross_game_companions_v1: None,
         }
     }
 }
@@ -366,6 +391,10 @@ pub struct RemappableSaveBody {
     codemod_world_v1: Option<Box<serde_json::value::RawValue>>,
     #[serde(default)]
     codemod_vehicles_v1: Option<Box<serde_json::value::RawValue>>,
+    #[serde(default)]
+    cross_game_items_v1: Option<Box<serde_json::value::RawValue>>,
+    #[serde(default)]
+    cross_game_companions_v1: Option<Box<serde_json::value::RawValue>>,
 }
 
 impl RemappableSaveBody {
@@ -394,6 +423,24 @@ impl RemappableSaveBody {
                 "codemod_vehicles_v1",
                 validate_codemod_vehicles_section,
             ),
+        )
+    }
+
+    /// Decode the optional Native TTW `cross_game_items_v1` section with deferred recovery.
+    pub fn decode_cross_game_items(&mut self) -> Option<CrossGameItemsSection> {
+        decode_optional_raw(
+            self.cross_game_items_v1.take(),
+            "cross_game_items_v1",
+            passport::validate_cross_game_items_section,
+        )
+    }
+
+    /// Decode the optional Native TTW `cross_game_companions_v1` section with deferred recovery.
+    pub fn decode_cross_game_companions(&mut self) -> Option<CrossGameCompanionsSection> {
+        decode_optional_raw(
+            self.cross_game_companions_v1.take(),
+            "cross_game_companions_v1",
+            passport::validate_cross_game_companions_section,
         )
     }
 }
@@ -538,6 +585,28 @@ where
     D: serde::Deserializer<'de>,
 {
     deserialize_optional_section(deserializer, "runtime_forms_v1", validate_runtime_forms_section)
+}
+
+fn deserialize_cross_game_items_v1<'de, D>(deserializer: D) -> Result<Option<CrossGameItemsSection>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_optional_section(
+        deserializer,
+        "cross_game_items_v1",
+        passport::validate_cross_game_items_section,
+    )
+}
+
+fn deserialize_cross_game_companions_v1<'de, D>(deserializer: D) -> Result<Option<CrossGameCompanionsSection>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_optional_section(
+        deserializer,
+        "cross_game_companions_v1",
+        passport::validate_cross_game_companions_section,
+    )
 }
 
 /// One durable `(mod_id, content_key) <-> form_id` binding persisted in `runtime_forms_v1`.
@@ -1401,11 +1470,17 @@ impl PluginRemap {
         self.saved.get((id >> 24) as usize).map(String::as_str)
     }
 
-    /// One saved form ID in the current load order. Created forms (0xFF) and 0 ("none")
-    /// stay; an ID whose index the save's list does not have (one already gone) is gone.
+    /// One saved form ID in the current load order. Created forms (0xFF), 0 ("none"),
+    /// Code Mods 0.2 runtime forms, and Native TTW cross-game forms stay; an ID whose
+    /// index the save's list does not have (one already gone) is gone.
     pub fn form(&self, id: u32) -> Remapped {
         let index = (id >> 24) as u8;
-        if id == 0 || index == DYNAMIC_INDEX || is_codemod_runtime_form(id) {
+        if id == 0
+            || index == DYNAMIC_INDEX
+            || is_codemod_runtime_form(id)
+            || is_cross_game_form(id)
+            || is_cross_game_companion_base(id)
+        {
             return Remapped::Kept(id);
         }
         match self.map.get(index as usize).copied().flatten() {
@@ -1424,10 +1499,14 @@ impl PluginRemap {
 }
 
 /// An ID in the [`GONE_INDEX`] slot: one of a plugin that was not loaded with the save.
-/// Excludes Code Mods 0.2 runtime-defined forms (`0xFE7F_8000..0xFE80_0000`), which are
-/// resolved separately through `runtime_forms_v1`.
+/// Excludes Code Mods 0.2 runtime-defined forms (`0xFE7F_8000..0xFE80_0000`) and Native
+/// TTW cross-game item/companion base forms (`0xFE7D_0000..0xFE7D_F000`), which are
+/// resolved separately through `runtime_forms_v1` / `cross_game_*_v1`.
 pub fn is_gone(id: u32) -> bool {
-    (id >> 24) as u8 == GONE_INDEX && !is_codemod_runtime_form(id)
+    (id >> 24) as u8 == GONE_INDEX
+        && !is_codemod_runtime_form(id)
+        && !is_cross_game_form(id)
+        && !is_cross_game_companion_base(id)
 }
 
 /// What [`remap_json`] did.

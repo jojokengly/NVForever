@@ -189,6 +189,15 @@ pub struct GameConfig {
     /// victim's OnDeath waits ([`Game::run_held_deaths`], #7230).
     #[serde(default)]
     pub resolve_scripted_dismemberment: bool,
+    /// Optional Native TTW toggle (`[DualWasteland] Ruleset=unified_fnv`): when enabled
+    /// on a `Fallout3.esm` load order, applies Fallout: New Vegas gameplay rules while
+    /// preserving `GameData::is_fallout3()` for rendering/imagespace/UI-XML compatibility.
+    #[serde(default)]
+    pub unified_fnv_rules: bool,
+    /// Optional Native TTW unified level cap (e.g. `Some(50)` when both wastelands are
+    /// linked) [design]. `None` preserves single-game FO3 / FNV level caps unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dual_max_level: Option<i32>,
 }
 
 fn yes() -> bool {
@@ -197,7 +206,7 @@ fn yes() -> bool {
 
 impl Default for GameConfig {
     fn default() -> Self {
-        GameConfig { frame_seconds: 1.0 / 60.0, strict: false, trace_locals: false, seed: 0, max_steps: 100_000, modal_message_boxes: true, package_interval: None, goodbye_at_once: false, answer_ok_boxes: false, fast_silent_voice: false, resolve_scripted_dismemberment: false }
+        GameConfig { frame_seconds: 1.0 / 60.0, strict: false, trace_locals: false, seed: 0, max_steps: 100_000, modal_message_boxes: true, package_interval: None, goodbye_at_once: false, answer_ok_boxes: false, fast_silent_voice: false, resolve_scripted_dismemberment: false, unified_fnv_rules: false, dual_max_level: None }
     }
 }
 
@@ -1464,6 +1473,14 @@ pub struct PlayerState {
     /// `22.0 × 128.9` × `SetScale`). Not kept in saves.
     #[serde(skip)]
     pub live_capsule: Option<[f32; 2]>,
+    /// Native TTW dual-wasteland playthrough ID pairing this save with the opposite
+    /// wasteland's save in `<home>/saves/dual/<playthrough_id>/` [design].
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub dual_playthrough_id: Option<String>,
+    /// Perks from the opposite wasteland with no native counterpart in the current load
+    /// order; carried verbatim so returning to the origin wasteland restores them intact.
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub foreign_perks: Vec<fnv_save::PortablePerk>,
 }
 
 /// A jump of the clock a script made ([`Game::hour_jump`]): GameHour before the first
@@ -3984,7 +4001,7 @@ const NO_FUNCTION_BLOCK: &str = " has no Function block";
 /// Internal callable regions. Loaded records can also occupy these numbers: allocation
 /// skips them and dispatch uses actual ownership (callable-identity.md).
 /// Ids of foreach's temporary inventory references (B5), in
-/// `[TEMP_REF_BASE, BULLET_SNAP_SOUND_BASE)`.
+/// `[TEMP_REF_BASE, fnv_save::CROSS_GAME_FORM_BASE)`.
 pub const TEMP_REF_BASE: u32 = 0xFE40_0000;
 /// Audio-only synthetic `SOUN` FormIDs reserved for BulletSnap pass-by folders
 /// (`nvf_play::bullet_snap`), carved out in `[BULLET_SNAP_SOUND_BASE, CAMERA_OVERLAY_BASE)`
@@ -4137,9 +4154,11 @@ impl<'a> Game<'a> {
         self.data.game_kind()
     }
 
-    /// Whether this session is running native Fallout 3 (`Fallout3.esm` at index 0).
+    /// Whether this session uses Fallout 3 gameplay rules (`Fallout3.esm` at index 0 and
+    /// `cfg.unified_fnv_rules` is false). Rendering/asset guards that depend on Fallout 3's
+    /// ESM/BSA files check `self.data.is_fallout3()` directly.
     pub fn is_fallout3(&self) -> bool {
-        self.data.is_fallout3()
+        self.data.is_fallout3() && !self.cfg.unified_fnv_rules
     }
 
     pub fn new(data: &'a GameData, mut world: World<'a>, cfg: GameConfig) -> Game<'a> {
@@ -6540,15 +6559,16 @@ impl<'a> Game<'a> {
     }
 
     /// A temporary inventory reference for one kind of item in a container (B5).
-    /// Bounded strictly below [`BULLET_SNAP_SOUND_BASE`] (and therefore below
-    /// [`CAMERA_OVERLAY_BASE`]) so temporary inventory references can never collide with
-    /// reserved audio-only BulletSnap `SOUN` IDs or camera overlay references.
+    /// Bounded strictly below [`fnv_save::CROSS_GAME_FORM_BASE`] (and therefore below
+    /// [`BULLET_SNAP_SOUND_BASE`] and [`CAMERA_OVERLAY_BASE`]) so temporary inventory
+    /// references can never collide with Native TTW cross-game forms, BulletSnap `SOUN`
+    /// IDs, or camera overlay references.
     pub(crate) fn temp_ref(&mut self, container: FormId, item: FormId) -> FormId {
         if let Some(&(id, _)) = self.temp_refs.iter().find(|(_, pair)| *pair == (container, item)) {
             return id;
         }
         let start = self.temp_refs.last().map_or(TEMP_REF_BASE, |(id, _)| id.0 + 1);
-        let id = (start..BULLET_SNAP_SOUND_BASE)
+        let id = (start..fnv_save::CROSS_GAME_FORM_BASE)
             .map(FormId)
             .find(|&id| !self.inventory_handle_id_is_occupied(id))
             .expect("temporary inventory references exhausted");
@@ -6572,14 +6592,14 @@ impl<'a> Game<'a> {
     }
 
     pub(crate) fn is_inactive_inventory_handle(&self, id: FormId) -> bool {
-        (TEMP_REF_BASE..BULLET_SNAP_SOUND_BASE).contains(&id.0)
+        (TEMP_REF_BASE..fnv_save::CROSS_GAME_FORM_BASE).contains(&id.0)
             && self.temp_item(id).is_none()
             && !self.inventory_handle_id_is_occupied(id)
     }
 
     /// The container and item of a live temporary inventory reference.
     pub fn temp_item(&self, r: FormId) -> Option<(FormId, FormId)> {
-        if !(TEMP_REF_BASE..BULLET_SNAP_SOUND_BASE).contains(&r.0) {
+        if !(TEMP_REF_BASE..fnv_save::CROSS_GAME_FORM_BASE).contains(&r.0) {
             return None;
         }
         let index = self.temp_refs.binary_search_by_key(&r, |&(id, _)| id).ok()?;
