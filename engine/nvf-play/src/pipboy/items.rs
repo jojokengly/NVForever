@@ -477,7 +477,30 @@ pub fn info_of(r: &Row, combat: Option<&crate::combat::Combat>, sim: &mut SimSta
         Some(ItemKind::Armor) => {
             if let Some(a) = cf.and_then(|f| f.armor.get(&r.item)) {
                 let worn = sim.world.equipment(FormId::PLAYER_REF).unwrap_or_default();
-                if is_fo3 {
+                let hybrid_mode = script.as_ref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| {
+                    rt.game.dual_rules().is_some_and(|r| r.armor_formula == fnv_install::ArmorFormulaMode::HybridDtDr)
+                });
+                if hybrid_mode {
+                    let penalty = script.as_ref().and_then(|s| s.rt.as_ref()).map_or(fnv_combat::condition::ARMOR_CONDITION_PENALTY, |rt| rt.game.armor_condition_penalty() as f32);
+                    let (class, power_armor) = sim.forms.item(r.item).map_or((fnv_sim::forms::ArmorClass::Light, false), |it| (it.armor_class, it.power_armor));
+                    let (base_dt, base_dr) = fnv_combat::hybrid_armor::resolve_armor_dt_dr(
+                        true,
+                        a.dt,
+                        a.dr_raw as f32 / 100.0,
+                        class,
+                        power_armor,
+                        a.slots,
+                    );
+                    let mult = fnv_combat::condition::armor_mult_with(r.condition.unwrap_or(1.0), penalty);
+                    let dt = base_dt * mult;
+                    let dr = base_dr * mult;
+                    let text = if dr >= 0.5 {
+                        format!("{dt:.0} / {dr:.0} DR")
+                    } else {
+                        format!("{dt:.0}")
+                    };
+                    i.first = Some((FirstStat::Threshold, built_in_label("sInventoryDamageThreshold"), text));
+                } else if is_fo3 {
                     let (base, max) = script.as_ref().and_then(|s| s.rt.as_ref()).map_or((FO3_ARMOR_RATING_BASE, FO3_ARMOR_RATING_MAX), |rt| {
                         (
                             rt.game.world.setting_f32("fArmorRatingBase").unwrap_or(FO3_ARMOR_RATING_BASE),

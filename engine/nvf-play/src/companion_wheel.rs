@@ -473,6 +473,7 @@ fn apply(
     mut next: ResMut<NextState<PlayState>>,
     time: AidTime,
     mut stats: ResMut<WheelStats>,
+    dual_ui: Option<ResMut<crate::dual_companion_ui::DualCompanionUiState>>,
 ) {
     let inputs: Vec<WheelInput> = input.read().copied().collect();
     let Some(rt) = script.as_mut().and_then(|s| s.rt.as_mut()) else { return };
@@ -488,6 +489,25 @@ fn apply(
             WheelInput::Use(command) => {
                 let label = s.buttons.iter().find(|b| b.command == command).map_or("?", |b| b.label);
                 let c = s.companion;
+                if command == Command::Talk
+                    && fnv_save::is_cross_game_companion_ref(c.0)
+                    && rt.game.dual_rules().is_some()
+                {
+                    let waiting = rt
+                        .game
+                        .extra
+                        .get(&c)
+                        .is_some_and(|e| e.waiting.is_some());
+                    let comp_name = rt.game.data.name(c);
+                    rt.game.close_companion_wheel();
+                    if let Some(mut ui) = dual_ui {
+                        ui.open_dialogue(c, comp_name, waiting);
+                    }
+                    info!("companion wheel: talk on foreign companion {c} opened cross-wasteland dialogue menu");
+                    screen.0 = None;
+                    next.set(PlayState::Playing);
+                    return;
+                }
                 let r = with_world(rt, &mut sim, |rt| rt.game.wheel_command(command));
                 let g = &rt.game;
                 let said = |info: FormId| format!("{} says {}", g.data.name(c), g.data.name(info));

@@ -3147,6 +3147,70 @@ fn ensure_body(
                 let sighting = nvf_assets::model::node_path(&pm.nodes, &crate::iron_sights::SIGHTING_NODES);
                 rig.sighting_entity = sighting.as_ref().and_then(|path| path.last()).map(|&i| part_nodes[i]);
                 rig.sighting = sighting.map(|path| path.into_iter().map(|i| (extra_of[i], local(&pm.nodes[i].local))).collect());
+                // Native TTW W2-D True Iron Sights for FO3 weapon NIFs lacking `##SightingNode`:
+                // Tier 1 checks secondary VFS `crossgame\<path>` for Bethesda's authored FNV
+                // `##SightingNode`; Tier 2 computes a procedural rear-sight anchor from mesh
+                // bounds, `ProjectileNode`, anim type, and EDID.
+                if rig.view == View::First && rig.sighting.is_none() {
+                    let true_sights_fo3 = script
+                        .as_deref()
+                        .and_then(|s| s.rt.as_ref())
+                        .is_some_and(|rt| rt.game.dual_rules().is_some_and(|r| r.true_iron_sights_fo3));
+                    if true_sights_fo3 {
+                        let norm = fnv_vfs::normalize(&path);
+                        let rel = norm.strip_prefix("meshes\\").unwrap_or(&norm);
+                        let cross_path = format!("{}meshes\\{rel}", fnv_vfs::CROSS_GAME_PREFIX);
+                        let mut anchor = models.data.vfs.read(&cross_path).and_then(Result::ok).and_then(|bytes| {
+                            let nif = fnv_nif::NifFile::parse(&bytes, Some(&models.data.schema)).ok()?;
+                            fnv_nif::sight_anchor::find_sighting_node_transform(&nif, &bytes, &models.data.schema)
+                        });
+                        let tier = if anchor.is_some() { "tier1-crossgame" } else { "tier2-procedural" };
+                        if anchor.is_none() {
+                            let mut bmin = [f32::INFINITY; 3];
+                            let mut bmax = [f32::NEG_INFINITY; 3];
+                            for s in &pm.shapes {
+                                let Some(mesh) = models.meshes.get(&s.mesh) else { continue };
+                                let Some(bevy::mesh::VertexAttributeValues::Float32x3(verts)) =
+                                    mesh.attribute(bevy::mesh::Mesh::ATTRIBUTE_POSITION)
+                                else {
+                                    continue;
+                                };
+                                let xform = nvf_assets::model::node_from_root(&pm.nodes, s.node) * s.own;
+                                for v in verts {
+                                    let p = xform.transform_point3(Vec3::from_array(*v));
+                                    for i in 0..3 {
+                                        bmin[i] = bmin[i].min(p[i]);
+                                        bmax[i] = bmax[i].max(p[i]);
+                                    }
+                                }
+                            }
+                            let proj_node = rig.muzzle.as_ref().map(|mp| {
+                                let mut m = Transform::IDENTITY;
+                                for &(_, step) in mp {
+                                    m = m * step;
+                                }
+                                m.translation.to_array()
+                            });
+                            let anim_name = w.and_then(|wd| wd.anim_type.as_deref()).unwrap_or("");
+                            let edid = w.and_then(|wd| wd.edid.as_deref());
+                            anchor = fnv_nif::sight_anchor::procedural_sight_anchor(
+                                bmin, bmax, proj_node, anim_name, edid,
+                            );
+                        }
+                        if let Some(pos) = anchor {
+                            let t = Transform::from_translation(Vec3::from_array(pos));
+                            let ent = commands
+                                .spawn((Name::new("##SightingNode"), t, Visibility::Inherited, ChildOf(holder)))
+                                .id();
+                            rig.sighting_entity = Some(ent);
+                            rig.sighting = Some(vec![(None, t)]);
+                            info!(
+                                "dual iron sights ({tier}): {path} virtual ##SightingNode at ({:.2}, {:.2}, {:.2})",
+                                pos[0], pos[1], pos[2]
+                            );
+                        }
+                    }
+                }
                 let sighting2 = nvf_assets::model::node_path(&pm.nodes, &["##SightingNode2"]);
                 rig.sighting2_entity = sighting2.as_ref().and_then(|path| path.last()).map(|&i| part_nodes[i]);
                 rig.sighting2 = sighting2.map(|path| path.into_iter().map(|i| (extra_of[i], local(&pm.nodes[i].local))).collect());

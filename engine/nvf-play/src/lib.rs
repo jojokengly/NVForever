@@ -703,6 +703,7 @@ impl Plugin for PlayPlugin {
             .add_plugins(aim_zoom::AimZoomPlugin)
             .add_plugins(save::SavePlugin)
             .add_plugins(dual_wasteland::DualWastelandPlugin)
+            .add_plugins(dual_companion_ui::DualCompanionUiPlugin)
             .add_plugins(main_menu::MainMenuPlugin)
             .add_plugins(lobby::LobbyPlugin)
             // Arm wrestling at the saloon's table (an Extra co-op game, `extra_games`).

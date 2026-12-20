@@ -1156,6 +1156,9 @@ struct Args {
     /// Native TTW: gameplay ruleset override (`native` or `unified_fnv`).
     #[arg(long, value_name = "RULESET")]
     ruleset: Option<String>,
+    /// Native TTW: rail narration banner shown on the arriving loading screen.
+    #[arg(long, value_name = "TEXT")]
+    transit_banner: Option<String>,
     /// With --play: close message boxes that ask nothing (an OK button only, such as the
     /// add-on packs' start-up boxes) as soon as a script shows them; boxes with a choice
     /// stay open. For testing; the box's text is still logged.
@@ -3408,13 +3411,16 @@ fn run_with_args(line: Vec<String>) -> AppExit {
                     .as_ref()
                     .map(|p| p.ruleset)
                     .unwrap_or(dual.ruleset);
-                let session = nvf_play::dual_wasteland::DualWastelandSession::new(
+                let mut session = nvf_play::dual_wasteland::DualWastelandSession::new(
                     install.kind,
                     dual,
                     args.playthrough.clone(),
                     effective_ruleset,
                     pending_passport,
                 );
+                if let Some(banner) = args.transit_banner.clone() {
+                    session.active_transit_banner = Some(banner);
+                }
                 app.insert_resource(session);
                 app.add_plugins(dual_wasteland::DualWastelandEnginePlugin);
             }

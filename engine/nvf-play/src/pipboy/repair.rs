@@ -314,7 +314,10 @@ pub fn current(active: &ActiveMenu, sim: &mut SimState, script: Option<&ScriptSt
     // The item's repair list, and with Jury Rigging the like items carried
     // (`fnv_game::Game::player_repair_list`, perk-entry-points.md §9).
     let list = script.and_then(|s| s.rt.as_ref()).map(|rt| rt.game.player_repair_list(r.item, groups.iter().map(|g| g.0))).unwrap_or_default();
-    let kits = script.and_then(|s| s.rt.as_ref()).filter(|rt| rt.game.tweaks.repair_kits_in_list);
+    let kits = script.and_then(|s| s.rt.as_ref()).filter(|rt| {
+        rt.game.tweaks.repair_kits_in_list
+            || rt.game.dual_rules().is_some_and(|r| r.unified_crafting)
+    });
     let o = offer(&groups, &sim.world, &list, r.item, r.pick(), r.equipped).map(|o| match kits {
         Some(rt) => with_kits(o, &groups, &sim.world, &|i| rt.game.is_weapon_repair_kit(i)),
         None => o,
@@ -550,7 +553,10 @@ pub fn keys(
                     sounds.write(UiSound { menu: UiMenu::Repair, event: UiEvent::Picked });
                     let groups: Vec<(FormId, Extra, i32)> = sim.world.inventory_mut(FormId::PLAYER_REF).map(|i| i.groups().collect()).unwrap_or_default();
                     let list = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| rt.game.player_repair_list(o.item, groups.iter().map(|g| g.0))).unwrap_or_default();
-                    let kits = script.as_deref().and_then(|s| s.rt.as_ref()).filter(|rt| rt.game.tweaks.repair_kits_in_list);
+                    let kits = script.as_deref().and_then(|s| s.rt.as_ref()).filter(|rt| {
+                        rt.game.tweaks.repair_kits_in_list
+                            || rt.game.dual_rules().is_some_and(|r| r.unified_crafting)
+                    });
                     let kit = |i: FormId| kits.is_some_and(|rt| rt.game.is_weapon_repair_kit(i));
                     let after = tweak_order(after_repair_with(&groups, &sim.world, &list, o, to, &kit), script.as_deref());
                     match &after {

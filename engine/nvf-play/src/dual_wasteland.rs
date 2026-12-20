@@ -679,7 +679,10 @@ impl Plugin for DualWastelandPlugin {
                 Update,
                 (
                     apply_pending_passport.in_set(PlaySet::Scripts),
+                    bootstrap_dual_wasteland.in_set(PlaySet::Scripts),
                     ensure_stations_on_cell_load.in_set(PlaySet::Scripts),
+                    sync_dual_companions_on_change.in_set(PlaySet::Scripts),
+                    handle_dual_companion_ui.in_set(PlaySet::Ui),
                     handle_transit_activation.in_set(PlaySet::Ui),
                     transit_kiosk_input.in_set(PlaySet::Ui),
                     transit_modal_ui.in_set(PlaySet::Ui),
@@ -707,7 +710,313 @@ fn seed_transit_loading_banner(
     }
 }
 
-/// Idempotently place physical Native TTW train stations whenever loaded cells change,
+/// Push bridged W2-C ammo effects, ammo defs, and FO3 weapon ammo lists from
+/// `DualCraftingData` into `CombatForms` so DC weapons can use bridged FNV ammo types.
+fn push_dual_crafting_to_combat(g: &fnv_game::game::Game<'_>, combat: &mut Combat) {
+    let Some(data) = fnv_game::dual_crafting::dual_crafting_data(g) else {
+        return;
+    };
+    let mut effects_pushed = 0usize;
+    for ef in &data.ammo_effects {
+        let kind = match ef.effect_type {
+            0 => Some("Damage Mod"),
+            1 => Some("DR Mod"),
+            2 => Some("DT Mod"),
+            3 => Some("Spread Mod"),
+            4 => Some("Weapon Condition Mod"),
+            5 => Some("Fatigue Mod"),
+            _ => None,
+        };
+        let operation = match ef.operation {
+            0 => Some("Add"),
+            1 => Some("Multiply"),
+            2 => Some("Subtract"),
+            _ => None,
+        };
+        combat.forms.ammo_effects.insert(
+            ef.form,
+            fnv_combat::data::AmmoEffect {
+                edid: ef.edid.clone(),
+                name: ef.name.clone(),
+                kind: kind.map(str::to_string),
+                operation: operation.map(str::to_string),
+                value: ef.value,
+            },
+        );
+        effects_pushed += 1;
+    }
+    let mut ammo_pushed = 0usize;
+    for a in &data.ammo_defs {
+        combat.forms.upsert_runtime_ammo(
+            a.form,
+            AmmoStats {
+                edid: a.edid.clone(),
+                name: a.name.clone(),
+                short_name: a.short_name.clone(),
+                abbrev: a.abbrev.clone(),
+                value: a.value,
+                clip_rounds: a.clip_rounds,
+                weight: a.weight,
+                effects: a.effects.clone(),
+                ..AmmoStats::default()
+            },
+        );
+        ammo_pushed += 1;
+    }
+    if !data.ammo_lists.is_empty() {
+        for (&list_id, members) in &data.ammo_lists {
+            combat.forms.form_lists.insert(list_id, members.clone());
+        }
+    }
+    if !data.fo3_weapon_ammo_lists.is_empty() {
+        for (&weap_id, ws) in combat.forms.weapons.iter_mut() {
+            let Some(base_ammo) = ws.ammo else { continue };
+            let Some(edid) = g.data.edid_of.get(&base_ammo) else { continue };
+            if let Some(&list_id) = data.fo3_weapon_ammo_lists.get(&edid.to_ascii_lowercase()) {
+                ws.ammo = Some(list_id);
+                let _ = weap_id;
+            }
+        }
+    }
+    if effects_pushed > 0 || ammo_pushed > 0 || !data.ammo_lists.is_empty() {
+        info!(
+            "dual crafting: pushed {effects_pushed} ammo effect(s), {ammo_pushed} ammo def(s), {} ammo list(s) to CombatForms",
+            data.ammo_lists.len()
+        );
+    }
+}
+
+/// One-time dual-wasteland boot wiring: mounts W2-C unified crafting, syncs W2-B active
+/// companion perks, and applies W2-D DC Hardcore ammo weights when active.
+fn bootstrap_dual_wasteland(
+    session: Option<Res<DualWastelandSession>>,
+    mut script: Option<ResMut<ScriptState>>,
+    mut sim: ResMut<SimState>,
+    mut combat: Option<ResMut<Combat>>,
+    mut done: Local<bool>,
+) {
+    if *done {
+        return;
+    }
+    let Some(session) = session else {
+        return;
+    };
+    let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) else {
+        return;
+    };
+    if rt.game.dual_rules().is_none() {
+        return;
+    }
+    *done = true;
+
+    let fnv_esm = (session.active == GameKind::Fallout3)
+        .then(|| session.installs.fallout_nv.root.join("Data").join("FalloutNV.esm"))
+        .filter(|p| p.is_file());
+    let (craft_report, ammo_weights) = with_world(rt, &mut sim, |rt| {
+        let report = fnv_game::dual_crafting::mount_dual_crafting(&mut rt.game, fnv_esm.as_deref());
+        fnv_game::dual_companions::sync_dual_companion_perks(&mut rt.game);
+        let ammo_w = fnv_game::dual_hardcore::apply_dc_hardcore_ammo_weights(&rt.game);
+        (report, ammo_w)
+    });
+    if craft_report.mounted {
+        info!(
+            "dual crafting: mounted ({} categories, {} recipes, {} items, {} ammo effects, {} ammo defs, {} schematics)",
+            craft_report.bridged_categories,
+            craft_report.bridged_recipes,
+            craft_report.projected_items,
+            craft_report.bridged_ammo_effects,
+            craft_report.bridged_ammo_defs,
+            craft_report.schematic_recipes,
+        );
+        if let Some(ref mut c) = combat {
+            push_dual_crafting_to_combat(&rt.game, c);
+        }
+    }
+    if ammo_weights > 0 {
+        info!("dual hardcore: assigned canonical weights to {ammo_weights} zero-weight FO3 AMMO record(s)");
+    }
+}
+
+/// Keep W2-B active companion perks in sync whenever the teammate set changes.
+fn sync_dual_companions_on_change(
+    session: Option<Res<DualWastelandSession>>,
+    mut script: Option<ResMut<ScriptState>>,
+    mut sim: ResMut<SimState>,
+    mut last_key: Local<Option<(usize, u64)>>,
+) {
+    if session.is_none() {
+        return;
+    }
+    let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) else {
+        return;
+    };
+    if rt.game.dual_rules().is_none() {
+        return;
+    }
+    let mates = rt.game.teammates();
+    let hash = mates
+        .iter()
+        .fold(0u64, |acc, id| acc.wrapping_mul(31).wrapping_add(u64::from(id.0)));
+    let key = (mates.len(), hash);
+    if *last_key == Some(key) {
+        return;
+    }
+    *last_key = Some(key);
+    with_world(rt, &mut sim, |rt| {
+        fnv_game::dual_companions::sync_dual_companion_perks(&mut rt.game);
+    });
+}
+
+/// Consume confirmed dismissals from `DualCompanionUiState` and persist them atomically
+/// to `<saves>/dual/<playthrough_id>/dismissed_companions.json`.
+fn handle_dual_companion_ui(
+    mut session: Option<ResMut<DualWastelandSession>>,
+    mut ui: Option<ResMut<crate::dual_companion_ui::DualCompanionUiState>>,
+    mut script: Option<ResMut<ScriptState>>,
+    mut sim: ResMut<SimState>,
+    lookup: Option<Res<ActorModelLookup>>,
+) {
+    let (Some(session), Some(ui), Some(rt)) = (
+        session.as_deref_mut(),
+        ui.as_deref_mut(),
+        script.as_deref_mut().and_then(|s| s.rt.as_mut()),
+    ) else {
+        return;
+    };
+    let Some((comp_ref, dest)) = ui.pending_dismiss.take() else {
+        return;
+    };
+    let (origin, origin_ref_id) = session
+        .cross_game_companions
+        .iter()
+        .find(|b| b.ref_form_id == comp_ref.0)
+        .map_or((session.active, comp_ref.0), |b| (b.companion.origin, b.companion.origin_ref_id));
+    let active_cross = session.cross_game_items.clone();
+    let lk = lookup.as_ref().and_then(|l| l.0.clone());
+    let rec = with_world(rt, &mut sim, |rt| {
+        fnv_game::dual_companions::dismiss_companion_to(
+            &mut rt.game,
+            comp_ref,
+            origin,
+            origin_ref_id,
+            dest,
+            &active_cross,
+            |fid| lk.as_ref().map_or_else(PortableModelInfo::default, |f| f(fid)),
+        )
+    });
+    if let Some(rec) = rec {
+        session
+            .cross_game_companions
+            .retain(|b| b.ref_form_id != comp_ref.0);
+        if let Some(home) = EngineHome::user() {
+            if let Ok(path) = fnv_game::dual_companions::dual_dismissed_path(&home, &session.playthrough_id) {
+                let mut list = fnv_game::dual_companions::read_dismissed_companions(&path).unwrap_or_default();
+                list.retain(|r| {
+                    !(r.companion.origin == rec.companion.origin
+                        && r.companion.origin_ref_id == rec.companion.origin_ref_id)
+                });
+                list.push(rec.clone());
+                if let Err(e) = fnv_game::dual_companions::write_dismissed_companions(&path, &list) {
+                    warn!("dual companions: failed to persist dismissed_companions.json: {e}");
+                }
+            }
+        }
+        info!("dual companions: dismissed {} to {}", rec.companion.name, dest.label());
+    }
+}
+
+/// Hydrate a physical Shared Dropbox container from `<saves>/dual/<id>/stash.json` before
+/// the Container Menu opens. No-op outside dual-wasteland mode or when `shared_dropboxes` is off.
+pub(crate) fn hydrate_shared_dropbox(
+    session: Option<&mut DualWastelandSession>,
+    rt: &mut Runtime,
+    sim: &mut SimState,
+    combat: Option<&mut Combat>,
+    container: FormId,
+) {
+    let Some(session) = session else {
+        return;
+    };
+    if !fnv_game::dual_stash::is_shared_dropbox(container)
+        || !rt.game.dual_rules().is_some_and(|r| r.shared_dropboxes)
+    {
+        return;
+    }
+    let Some(home) = EngineHome::user() else {
+        return;
+    };
+    let Ok(path) = dual_stash_path(&home, &session.playthrough_id) else {
+        return;
+    };
+    let stash = match fnv_game::dual_stash::load_stash(&path) {
+        Ok(s) => s,
+        Err(e) => {
+            warn!("dual stash: {e}");
+            return;
+        }
+    };
+    let res = with_world(rt, sim, |rt| {
+        fnv_game::dual_stash::hydrate_dropbox_container(&mut rt.game, &stash, container)
+    });
+    match res {
+        Ok(bindings) => {
+            if let Some(c) = combat {
+                for b in &bindings {
+                    register_cross_game_combat_form(&mut c.forms, b, Some(rt.game.data));
+                }
+            }
+            if !bindings.is_empty() {
+                session.record_cross_game_bindings(&bindings);
+            }
+            info!(
+                "dual stash: hydrated dropbox {container} ({} caps, {} item stack(s))",
+                stash.caps,
+                stash.items.len()
+            );
+        }
+        Err(e) => warn!("dual stash: failed to hydrate dropbox {container}: {e}"),
+    }
+}
+
+/// Flush a physical Shared Dropbox container back to `<saves>/dual/<id>/stash.json` when
+/// the Container Menu closes. No-op outside dual-wasteland mode or when `shared_dropboxes` is off.
+pub(crate) fn flush_shared_dropbox(
+    session: Option<&DualWastelandSession>,
+    rt: &mut Runtime,
+    sim: &mut SimState,
+    container: FormId,
+) {
+    let Some(session) = session else {
+        return;
+    };
+    if !fnv_game::dual_stash::is_shared_dropbox(container)
+        || !rt.game.dual_rules().is_some_and(|r| r.shared_dropboxes)
+    {
+        return;
+    }
+    let Some(home) = EngineHome::user() else {
+        return;
+    };
+    let Ok(path) = dual_stash_path(&home, &session.playthrough_id) else {
+        return;
+    };
+    let mut stash = fnv_game::dual_stash::load_stash(&path).unwrap_or_default();
+    let cross = session.cross_game_items.clone();
+    let res = with_world(rt, sim, |rt| {
+        fnv_game::dual_stash::flush_dropbox_to_disk(&rt.game, &mut stash, container, &cross, &path)
+    });
+    match res {
+        Ok(()) => info!(
+            "dual stash: flushed dropbox {container} to disk ({} caps, {} item stack(s))",
+            stash.caps,
+            stash.items.len()
+        ),
+        Err(e) => warn!("dual stash: failed to flush dropbox {container}: {e}"),
+    }
+}
+
+/// Idempotently place physical Native TTW train stations, crafting benches, shared
+/// dropboxes, and dismissed player-home companions whenever loaded cells change,
 /// ground-snapping every piece against live physics terrain/walkway collision.
 fn ensure_stations_on_cell_load(
     session: Option<Res<DualWastelandSession>>,
@@ -717,9 +1026,9 @@ fn ensure_stations_on_cell_load(
     location: Option<Res<Location>>,
     mut last_key: Local<Option<(usize, u64)>>,
 ) {
-    if session.is_none() {
+    let Some(session) = session else {
         return;
-    }
+    };
     let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) else {
         return;
     };
@@ -738,15 +1047,69 @@ fn ensure_stations_on_cell_load(
     }
     *last_key = Some(key);
     let active_cell = location.as_ref().and_then(|l| l.interior).map(FormId);
-    let made = with_world(rt, &mut sim, |rt| {
-        ensure_transit_stations_with_ground(&mut rt.game, active_cell, |probe| {
+    let dismissed_records = EngineHome::user()
+        .and_then(|h| fnv_game::dual_companions::dual_dismissed_path(&h, &session.playthrough_id).ok())
+        .and_then(|p| fnv_game::dual_companions::read_dismissed_companions(&p).ok())
+        .unwrap_or_default();
+    let (made_stations, made_benches, made_dropboxes, made_dismissed) = with_world(rt, &mut sim, |rt| {
+        let stations = ensure_transit_stations_with_ground(&mut rt.game, active_cell, |probe| {
             phys.as_mut()
                 .and_then(|p| p.ground_below(probe, 64.0, 768.0))
                 .map(|hit| hit.point[2])
-        })
+        });
+        let benches = fnv_game::dual_crafting::ensure_crafting_benches(&mut rt.game, active_cell);
+        for &bid in &benches {
+            if let Some(pos) = rt.game.world.peek(bid).map(|s| s.pos) {
+                if let Some(hit) = phys.as_mut().and_then(|p| p.ground_below(pos, 64.0, 768.0)) {
+                    if let Ok(s) = rt.game.world.get(bid) {
+                        s.pos[2] = hit.point[2];
+                    }
+                }
+            }
+        }
+        let dropboxes = fnv_game::dual_stash::ensure_shared_dropboxes(&mut rt.game, active_cell);
+        for &did in &dropboxes {
+            if let Some(pos) = rt.game.world.peek(did).map(|s| s.pos) {
+                if let Some(hit) = phys.as_mut().and_then(|p| p.ground_below(pos, 64.0, 768.0)) {
+                    if let Ok(s) = rt.game.world.get(did) {
+                        s.pos[2] = hit.point[2];
+                    }
+                }
+            }
+        }
+        let mut spawned_dismissed = Vec::new();
+        if !dismissed_records.is_empty() {
+            for home_cell in [
+                "Lucky38PresidentialSuite",
+                "MegatonPlayerHouse",
+                "TenpennyTowerSuitePlayer",
+            ] {
+                let cell_id = rt.game.data.by_edid(home_cell);
+                let loaded = cell_id.is_some_and(|cid| {
+                    active_cell == Some(cid) || rt.game.loaded_cells.contains(&cid)
+                });
+                if loaded {
+                    spawned_dismissed.extend(fnv_game::dual_companions::spawn_dismissed_in_cell(
+                        &mut rt.game,
+                        home_cell,
+                        &dismissed_records,
+                    ));
+                }
+            }
+        }
+        (stations, benches, dropboxes, spawned_dismissed)
     });
-    if !made.is_empty() {
-        info!("dual transit: placed {} station ref(s)", made.len());
+    if !made_stations.is_empty() {
+        info!("dual transit: placed {} station ref(s)", made_stations.len());
+    }
+    if !made_benches.is_empty() {
+        info!("dual crafting: placed {} bench/campfire ref(s)", made_benches.len());
+    }
+    if !made_dropboxes.is_empty() {
+        info!("dual stash: placed {} shared dropbox ref(s)", made_dropboxes.len());
+    }
+    if !made_dismissed.is_empty() {
+        info!("dual companions: spawned {} dismissed companion(s) at player home", made_dismissed.len());
     }
 }
 

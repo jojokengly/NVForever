@@ -420,6 +420,13 @@ type CombatGate<'w> = (Option<Res<'w, crate::after_combat::AfterCombat>>, Option
 /// turned the Pip-Boy off [documented: GECK wiki DisablePlayerControls, PipboyFlag]; a
 /// container still opens (a script's own `Activate` asks for it). The barter menu also
 /// opens over a conversation.
+type MenuExtras<'w> = (
+    Option<ResMut<'w, LiveMenu>>,
+    Option<Res<'w, crate::pipboy::PipBoy>>,
+    Option<ResMut<'w, crate::dual_wasteland::DualWastelandSession>>,
+    Option<ResMut<'w, crate::combat::Combat>>,
+);
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn open_menus(
     (mut containers, mut steals): (MessageReader<OpenContainer>, MessageReader<crate::pickpocket::OpenPickpocket>),
@@ -436,7 +443,7 @@ pub(crate) fn open_menus(
     mut fresh: ResMut<FreshMenu>,
     animated: (Option<ResMut<crate::doors::Doors>>, Option<ResMut<crate::container_anim::ContainerOpening>>),
     (after, tweaks, mut corner): CombatGate,
-    (mut live, pip): (Option<ResMut<LiveMenu>>, Option<Res<crate::pipboy::PipBoy>>),
+    (mut live, pip, mut dual, mut combat): MenuExtras,
 ) {
     let mut script = script.map(|s| s.into_inner());
     let steal = steals.read().last().copied();
@@ -541,6 +548,16 @@ pub(crate) fn open_menus(
             })
         }
         (None, Some(c)) => {
+            // Native TTW W2-D: hydrate shared dropbox from stash.json before opening ContainerMenu.
+            if let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) {
+                crate::dual_wasteland::hydrate_shared_dropbox(
+                    dual.as_deref_mut(),
+                    rt,
+                    &mut sim,
+                    combat.as_deref_mut(),
+                    FormId(c.container),
+                );
+            }
             // A co-op guest's container: the host's quest items are not listed.
             let game = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game);
             let guest = game.is_some_and(|g| g.coop_guest);
@@ -740,13 +757,18 @@ fn close_menu(
     roots: Query<Entity, With<MenuRoot>>,
     script: Option<ResMut<crate::script::ScriptState>>,
     sim: Option<ResMut<crate::sim::SimState>>,
+    dual: Option<Res<crate::dual_wasteland::DualWastelandSession>>,
 ) {
     if let Some(m) = active.0.take() {
         let mut script = script.map(|s| s.into_inner());
-        // A companion whose outfit was taken or who was given armour puts on the best he
-        // carries (#6092).
-        if let (Mode::Container(c), true, Some(rt), Some(mut sim)) = (m.mode, m.moved_items, script.as_mut().and_then(|s| s.rt.as_mut()), sim) {
-            crate::script::with_world(rt, &mut sim, |rt| fnv_game::functions::review_after_trade(&mut rt.game, c));
+        if let (Mode::Container(c), Some(rt), Some(mut sim)) = (m.mode, script.as_mut().and_then(|s| s.rt.as_mut()), sim) {
+            // Native TTW W2-D: flush shared dropbox back to stash.json on close.
+            crate::dual_wasteland::flush_shared_dropbox(dual.as_deref(), rt, &mut sim, c);
+            // A companion whose outfit was taken or who was given armour puts on the best he
+            // carries (#6092).
+            if m.moved_items {
+                crate::script::with_world(rt, &mut sim, |rt| fnv_game::functions::review_after_trade(&mut rt.game, c));
+            }
         }
         crate::script::engine_menu_closed(script, m.mode);
     }

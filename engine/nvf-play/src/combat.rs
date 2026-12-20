@@ -4641,6 +4641,12 @@ pub fn shown_dt(c: &Combat, mut script: Option<&mut ScriptState>, sim: &mut SimS
 /// (scaled by Fallout 3's linear `fArmorRatingBase..=fArmorRatingMax` curve when in native
 /// Fallout 3) plus the actor's own DamageResist (AV 18), capped at `fMaxArmorRating` (85%).
 pub fn shown_dr(c: &Combat, script: Option<&mut ScriptState>, sim: &mut SimState, target: FormId) -> f32 {
+    let hybrid_mode = script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| {
+        rt.game.dual_rules().is_some_and(|r| r.armor_formula == fnv_install::ArmorFormulaMode::HybridDtDr)
+    });
+    if hybrid_mode {
+        return target_armor(c, script, sim, target).1;
+    }
     let is_fo3 = script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.is_fallout3());
     if is_fo3 {
         let (base, max, cap) = script
@@ -5621,11 +5627,46 @@ pub(crate) fn target_armor(c: &Combat, script: Option<&mut ScriptState>, sim: &m
 pub(crate) fn target_armor_for_zone(c: &Combat, mut script: Option<&mut ScriptState>, sim: &mut SimState, target: FormId, zone: Option<Zone>) -> (f32, f32) {
     // The player's tweak: how fast worn-down armour loses its DT and DR [design: docs/design/tweaks.md].
     let penalty = script.as_deref().and_then(|s| s.rt.as_ref()).map_or(1.0, |rt| rt.game.tweaks.armor_condition_penalty as f32);
+    let hybrid_mode = script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| {
+        rt.game.dual_rules().is_some_and(|r| r.armor_formula == fnv_install::ArmorFormulaMode::HybridDtDr)
+    });
     let localized = zone.filter(|_| c.localized_dt_dr);
     let worn = worn_armor(&c.forms, sim, target);
-    let armor_for = |pen: f32| match localized {
-        Some(z) => c.forms.armor_values_worn_in_zone_with(&worn, pen, z),
-        None => c.forms.armor_values_worn_with(&worn, pen),
+    let armor_for = |pen: f32| {
+        if hybrid_mode {
+            let mut sum_dt = 0.0f32;
+            let mut sum_dr = 0.0f32;
+            for &(id, cond) in &worn {
+                let Some(a) = c.forms.armor.get(&id) else { continue };
+                if let Some(z) = localized {
+                    let is_head = fnv_combat::hybrid_armor::is_headgear_only(a.slots);
+                    if (z == Zone::Head && !is_head) || (z == Zone::Body && is_head) {
+                        continue;
+                    }
+                }
+                let (class, power_armor) = sim
+                    .forms
+                    .item(id)
+                    .map_or((fnv_sim::forms::ArmorClass::Light, false), |it| (it.armor_class, it.power_armor));
+                let (base_dt, base_dr) = fnv_combat::hybrid_armor::resolve_armor_dt_dr(
+                    true,
+                    a.dt,
+                    a.dr_raw as f32 / 100.0,
+                    class,
+                    power_armor,
+                    a.slots,
+                );
+                let mult = fnv_combat::condition::armor_mult_with(cond, pen);
+                sum_dt += base_dt * mult;
+                sum_dr += base_dr * mult;
+            }
+            (sum_dt, sum_dr.min(85.0))
+        } else {
+            match localized {
+                Some(z) => c.forms.armor_values_worn_in_zone_with(&worn, pen, z),
+                None => c.forms.armor_values_worn_with(&worn, pen),
+            }
+        }
     };
     let (dt, dr) = armor_for(penalty);
     // The player's tweaks: an NPC's armour keeps its whole DR or DT however worn [design: docs/design/tweaks.md].

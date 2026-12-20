@@ -588,6 +588,13 @@ pub fn export_passport(
         });
     }
 
+    // Learned FO3 Schematics, cross-wasteland challenges & Mojave faction reputations.
+    if g.dual_rules().is_some_and(|r| r.unified_crafting) {
+        passport.fo3_schematics = crate::dual_crafting::capture_fo3_schematics(g);
+    }
+    let _ = crate::challenges::export_challenges_to_passport(g, &mut passport);
+    let _ = crate::challenges::export_reputations_to_passport(g, &mut passport);
+
     passport
 }
 
@@ -1045,6 +1052,15 @@ pub fn apply_passport(
             let _ = g.world.set_enabled(fid, false);
         }
     }
+
+    // Restore learned FO3 Schematics, cross-wasteland challenges, Mojave reputations &
+    // active companion perks (each strictly gated on its own DualWastelandRules toggle).
+    if g.dual_rules().is_some_and(|r| r.unified_crafting) {
+        crate::dual_crafting::apply_fo3_schematics(g, &passport.fo3_schematics);
+    }
+    let _ = crate::challenges::import_challenges_from_passport(g, passport);
+    let _ = crate::challenges::import_reputations_from_passport(g, passport);
+    crate::dual_companions::sync_dual_companion_perks(g);
 
     result
 }

@@ -434,4 +434,94 @@ fn sync_transit_station_visuals(
             );
         }
     }
+    // Render W2-C physical Reloading Benches & Campfires in Capital Wasteland.
+    if session.active == fnv_install::GameKind::Fallout3 {
+        for station in fnv_game::dual_crafting::DC_STATIONS {
+            let rid = station.ref_id.0;
+            if spawned.contains(&rid) {
+                continue;
+            }
+            let Some(state) = sim.world.peek(station.ref_id) else {
+                continue;
+            };
+            if state.deleted() || !state.enabled() {
+                continue;
+            }
+            let model_path = match station.kind {
+                fnv_game::dual_crafting::CraftingStationKind::ReloadingBench => {
+                    fnv_game::dual_crafting::RELOADING_BENCH_NIF
+                }
+                fnv_game::dual_crafting::CraftingStationKind::Campfire => {
+                    fnv_game::dual_crafting::CAMPFIRE_NIF
+                }
+                fnv_game::dual_crafting::CraftingStationKind::Workbench => continue,
+            };
+            let Some(prepared) = models.model_swapped(model_path, false, &[]) else {
+                warn!(
+                    "dual crafting: failed to load native mesh {model_path} for {} (0x{rid:08X})",
+                    station.id
+                );
+                spawned.insert(rid);
+                continue;
+            };
+            let local = Transform::from_translation(Vec3::from_array(state.pos))
+                .with_rotation(Quat::from_rotation_z(-state.rot[2]));
+            spawn_transit_prop(&mut commands, world_root, rid, local, &prepared);
+            spawned.insert(rid);
+            info!(
+                "dual crafting: rendered {} ({}) from {model_path} at ({:.1}, {:.1}, {:.1})",
+                station.id,
+                station.ref_id,
+                state.pos[0],
+                state.pos[1],
+                state.pos[2]
+            );
+        }
+    }
+    // Render W2-D physical Shared Express Dropboxes (primary FNV mesh, fallback maildropbox01.nif).
+    for box_spec in fnv_game::dual_stash::SHARED_DROPBOXES {
+        if box_spec.wasteland != session.active {
+            continue;
+        }
+        let rid = box_spec.ref_id.0;
+        if spawned.contains(&rid) {
+            continue;
+        }
+        let Some(state) = sim.world.peek(box_spec.ref_id) else {
+            continue;
+        };
+        if state.deleted() || !state.enabled() {
+            continue;
+        }
+        let (used_path, prepared) = if let Some(p) =
+            models.model_swapped(fnv_game::dual_stash::DROPBOX_MESH_PRIMARY, false, &[])
+        {
+            (fnv_game::dual_stash::DROPBOX_MESH_PRIMARY, Some(p))
+        } else {
+            (
+                fnv_game::dual_stash::DROPBOX_MESH_FALLBACK,
+                models.model_swapped(fnv_game::dual_stash::DROPBOX_MESH_FALLBACK, false, &[]),
+            )
+        };
+        let Some(prepared) = prepared else {
+            warn!(
+                "dual stash: failed to load dropbox mesh for {} (0x{rid:08X})",
+                box_spec.id
+            );
+            spawned.insert(rid);
+            continue;
+        };
+        let local = Transform::from_translation(Vec3::from_array(state.pos))
+            .with_rotation(Quat::from_rotation_z(-state.rot[2]));
+        spawn_transit_prop(&mut commands, world_root, rid, local, &prepared);
+        spawned.insert(rid);
+        info!(
+            "dual stash: rendered {} ({}) from {used_path} at ({:.1}, {:.1}, {:.1})",
+            box_spec.id,
+            box_spec.ref_id,
+            state.pos[0],
+            state.pos[1],
+            state.pos[2]
+        );
+    }
 }

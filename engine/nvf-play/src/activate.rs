@@ -171,6 +171,19 @@ pub fn describe(sim: &SimState, index: &fnv_world::WorldIndex, form_id: u32) -> 
         )?;
         return Some((prop.name.to_string(), Action::Custom(label)));
     }
+    // Native TTW W2-C dual-wasteland crafting benches (`fnv_game::dual_crafting`).
+    if let Some(kind) = fnv_game::dual_crafting::is_dual_crafting_bench(id) {
+        let label = match kind {
+            fnv_game::dual_crafting::CraftingStationKind::ReloadingBench => "Reloading Bench",
+            fnv_game::dual_crafting::CraftingStationKind::Campfire => "Campfire",
+            fnv_game::dual_crafting::CraftingStationKind::Workbench => "Workbench",
+        };
+        return Some((label.to_string(), Action::Custom("Use".into())));
+    }
+    // Native TTW W2-D physical shared dropboxes (`fnv_game::dual_stash`).
+    if let Some(spec) = fnv_game::dual_stash::dropbox_spec(id) {
+        return Some((spec.name.to_string(), Action::Open));
+    }
     // A primitive (XPRM) is a trigger volume or marker, not an object to use, whatever
     // name its activator has (docs/spec-notes/level-design.md §4.1).
     if placed.is_some_and(|p| p.primitive.is_some()) {
@@ -1506,7 +1519,54 @@ pub(crate) fn activate(
         }
         return;
     }
-    // The player's tweak: a Stimpak gets a knocked-out companion up [design: docs/design/tweaks.md].
+    // Native TTW W2-C dual-wasteland crafting benches (`fnv_game::dual_crafting`): open
+    // the unified Recipe Menu with the matching station category.
+    if let Some(kind) = fnv_game::dual_crafting::is_dual_crafting_bench(FormId(t.form_id)) {
+        let category = script
+            .as_deref()
+            .and_then(|s| s.rt.as_ref())
+            .and_then(|rt| fnv_game::dual_crafting::resolve_station_category_for(&rt.game, kind));
+        if let (Some(cat), Some(rt)) = (category, script.as_deref_mut().and_then(|s| s.rt.as_mut())) {
+            info!("activate 0x{:08X} {}: opening unified crafting ({kind:?} -> {cat})", t.form_id, t.name);
+            rt.game.recipe_requests.push(fnv_game::crafting::RecipeRequest {
+                station: Some(FormId(t.form_id)),
+                category: cat,
+            });
+            sounds.write(crate::world_sounds::Activated { reference: t.form_id });
+        }
+        return;
+    }
+    // Native TTW W2-D Bobblehead perk interception (`fnv_game::dual_bobbleheads`): when
+    // `BobbleheadMode::TtwPerks` is active, suppress the vanilla +1/+10 script, grant the
+    // passive mini-perk, and keep the trophy MISC item for display stands.
+    if fnv_game::dual_bobbleheads::find_bobblehead(FormId(t.form_id)).is_some() {
+        let outcome = script
+            .as_deref_mut()
+            .and_then(|s| s.rt.as_mut())
+            .map(|rt| {
+                crate::script::with_world(rt, &mut sim, |rt| {
+                    fnv_game::dual_bobbleheads::intercept_bobblehead_pickup(&mut rt.game, FormId(t.form_id))
+                })
+            });
+        if let Some(fnv_game::dual_bobbleheads::BobbleheadPickupOutcome::GrantedPerk {
+            perk_name,
+            already_had,
+            ..
+        }) = outcome
+        {
+            let _ = sim.world.set_enabled(FormId(t.form_id), false);
+            changed.write(RefChanged::new(t.form_id));
+            sounds.write(crate::world_sounds::Activated { reference: t.form_id });
+            let msg = if already_had {
+                format!("Picked up {perk_name} trophy.")
+            } else {
+                format!("Perk gained: {perk_name}!")
+            };
+            info!("dual bobbleheads: 0x{:08X} -> {msg}", t.form_id);
+            hud.show(msg);
+            return;
+        }
+    }
     if t.action == Action::ReviveCompanion {
         let done = script.as_deref_mut().and_then(|s| s.rt.as_mut()).map(|rt| crate::script::with_world(rt, &mut sim, |rt| rt.game.revive(FormId(t.form_id))));
         match done {

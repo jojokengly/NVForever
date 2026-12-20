@@ -10102,6 +10102,9 @@ impl<'a> Game<'a> {
         };
         let mods = crate::aid::Mods { rads: rads.max(0.0), ..crate::aid::Mods::default() };
         self.apply_magic_item_with(actor, spell, Some(actor), false, &mods);
+        if actor == FormId::PLAYER_REF {
+            crate::dual_hardcore::apply_water_source_sip(self);
+        }
     }
 
     /// An inventory event on a scripted item (OnAdd, OnDrop, OnEquip, OnUnequip): the
