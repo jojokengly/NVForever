@@ -9,6 +9,26 @@ pub(crate) fn game_from_ini(text: &str) -> Option<fnv_install::GameInstall> {
     fnv_install::Config::from_ini(text).game_dir.and_then(|path| fnv_install::GameInstall::open(path).ok())
 }
 
+/// Primary and any linked Native TTW dual-wasteland installs configured in `NVForever.ini`.
+pub fn games_from_ini(text: &str) -> Vec<fnv_install::GameInstall> {
+    let cfg = fnv_install::Config::from_ini(text);
+    let mut games: Vec<fnv_install::GameInstall> = Vec::new();
+    let push_unique = |list: &mut Vec<fnv_install::GameInstall>, install: fnv_install::GameInstall| {
+        if !list.iter().any(|g| g.contains(&install.root) && install.contains(&g.root)) {
+            list.push(install);
+        }
+    };
+    if let Some(g) = cfg.game_dir.as_ref().and_then(|p| fnv_install::GameInstall::open(p).ok()) {
+        push_unique(&mut games, g);
+    }
+    let primary = games.first().cloned();
+    if let Ok(Some(dual)) = cfg.resolve_dual_wasteland(primary.as_ref()) {
+        push_unique(&mut games, dual.fallout3);
+        push_unique(&mut games, dual.fallout_nv);
+    }
+    games
+}
+
 /// Serialize launcher settings saves and code-mod swaps, including the read and backup.
 pub(crate) fn write_ini(
     home: &fnv_install::EngineHome,
@@ -27,11 +47,21 @@ pub(crate) fn write_ini(
     if text == now {
         return Ok(());
     }
-    let game = game_from_ini(&now);
-    fnv_install::guard_write(&path, game.as_ref()).map_err(|e| e.to_string())?;
+    let games = games_from_ini(&now);
+    for game in &games {
+        fnv_install::guard_write(&path, Some(game)).map_err(|e| e.to_string())?;
+    }
+    if games.is_empty() {
+        fnv_install::guard_write(&path, None).map_err(|e| e.to_string())?;
+    }
     if backup && path.is_file() {
         let bak = path.with_file_name("NVForever.ini.bak");
-        fnv_install::guard_write(&bak, game.as_ref()).map_err(|e| e.to_string())?;
+        for game in &games {
+            fnv_install::guard_write(&bak, Some(game)).map_err(|e| e.to_string())?;
+        }
+        if games.is_empty() {
+            fnv_install::guard_write(&bak, None).map_err(|e| e.to_string())?;
+        }
         std::fs::copy(&path, &bak).map_err(|e| format!("{}: {e}", bak.display()))?;
     }
     std::fs::create_dir_all(&home.root).map_err(|e| format!("{}: {e}", home.root.display()))?;
@@ -52,8 +82,10 @@ pub enum Start {
     MainMenu,
     /// The newest save, or the one given.
     Load(PathBuf),
-    /// Straight into the opening at Doc Mitchell's.
+    /// Straight into the opening at Doc Mitchell's (or Vault 101 in Fallout 3).
     NewGame,
+    /// Straight into a chosen wasteland's opening in Native TTW dual-wasteland mode.
+    NewGameIn(fnv_install::GameKind),
     /// The free-camera explorer.
     Explorer,
 }
@@ -64,6 +96,7 @@ impl Start {
             Start::MainMenu => vec!["--play".into(), "--menu".into()],
             Start::Load(p) => vec!["--play".into(), "--load".into(), p.display().to_string()],
             Start::NewGame => vec!["--play".into(), "--new-game".into()],
+            Start::NewGameIn(kind) => vec!["--play".into(), "--new-game".into(), "--wasteland".into(), kind.wasteland_slug().into()],
             Start::Explorer => vec!["--explore".into()],
         }
     }
@@ -88,6 +121,12 @@ pub fn find_game(configured: Option<&Path>, game: Option<&fnv_install::GameInsta
     // target/release/nvforever-launcher.exe beside engine/target/release/nvforever.exe.
     let root = here.ancestors().find(|a| a.join("engine").join("Cargo.toml").is_file())?;
     ["release", "release-quick"].iter().map(|p| root.join("engine").join("target").join(p).join(GAME_EXE)).find(|p| p.is_file())
+}
+
+/// Whether `program` is inside any of the configured game folders, so [`find_game_avoiding`]
+/// passes over original game executables in both Fallout: New Vegas and Fallout 3 installs.
+pub fn in_any_game_folder(program: &Path, games: &[fnv_install::GameInstall]) -> bool {
+    games.iter().any(|g| g.contains(program))
 }
 
 /// Whether `program` is inside the game folder `game`, so [`find_game`] passes over it.
@@ -286,6 +325,8 @@ mod tests {
     fn arguments() {
         assert_eq!(Start::MainMenu.args(), ["--play", "--menu"]);
         assert_eq!(Start::NewGame.args(), ["--play", "--new-game"]);
+        assert_eq!(Start::NewGameIn(fnv_install::GameKind::Fallout3).args(), ["--play", "--new-game", "--wasteland", "fo3"]);
+        assert_eq!(Start::NewGameIn(fnv_install::GameKind::FalloutNV).args(), ["--play", "--new-game", "--wasteland", "fnv"]);
         assert_eq!(Start::Explorer.args(), ["--explore"]);
         let a = Start::Load(PathBuf::from("s").join("q.nvfsave")).args();
         assert_eq!(&a[..2], ["--play", "--load"]);

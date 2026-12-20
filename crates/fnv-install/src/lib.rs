@@ -37,7 +37,7 @@ pub mod plugins;
 pub mod reports;
 pub mod steam;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
@@ -75,7 +75,8 @@ pub const REQUIRED_DATA_FILES: [&str; 8] = [
 /// When both `FalloutNV.esm` and `Fallout3.esm` exist (Tale of Two Wastelands),
 /// [`GameInstall::open`] selects [`GameKind::FalloutNV`] so every TTW install keeps
 /// Fallout: New Vegas behavior unchanged.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum GameKind {
     #[default]
     FalloutNV,
@@ -83,6 +84,40 @@ pub enum GameKind {
 }
 
 impl GameKind {
+    /// The other wasteland in a Native TTW dual-wasteland session.
+    pub fn other(self) -> GameKind {
+        match self {
+            GameKind::FalloutNV => GameKind::Fallout3,
+            GameKind::Fallout3 => GameKind::FalloutNV,
+        }
+    }
+
+    /// Short CLI/file slug (`"fnv"` or `"fo3"`).
+    pub fn wasteland_slug(self) -> &'static str {
+        match self {
+            GameKind::FalloutNV => "fnv",
+            GameKind::Fallout3 => "fo3",
+        }
+    }
+
+    /// Human-readable wasteland region name.
+    pub fn wasteland_label(self) -> &'static str {
+        match self {
+            GameKind::FalloutNV => "Mojave Wasteland",
+            GameKind::Fallout3 => "Capital Wasteland",
+        }
+    }
+
+    /// Parse a wasteland selector from CLI/console arguments (`dc`, `fo3`, `capital`,
+    /// `fallout3`, `mojave`, `fnv`, `nv`, `falloutnv`).
+    pub fn from_wasteland_arg(s: &str) -> Option<GameKind> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "fo3" | "fallout3" | "dc" | "capital" | "capital_wasteland" | "capital-wasteland" => Some(GameKind::Fallout3),
+            "fnv" | "falloutnv" | "nv" | "mojave" | "mojave_wasteland" | "mojave-wasteland" => Some(GameKind::FalloutNV),
+            _ => None,
+        }
+    }
+
     /// The base master file name (`FalloutNV.esm` or `Fallout3.esm`).
     pub fn base_master(&self) -> &'static str {
         match self {
@@ -363,6 +398,29 @@ impl EngineHome {
             saves
         }
     }
+
+    /// Paired dual-wasteland save directory (`<saves>/dual`).
+    pub fn dual_saves(&self) -> PathBuf {
+        self.saves().join("dual")
+    }
+
+    /// Paired dual-wasteland directory for a specific playthrough ID (`<saves>/dual/<id>`).
+    pub fn dual_playthrough_dir(&self, playthrough_id: &str) -> PathBuf {
+        self.dual_saves().join(playthrough_id)
+    }
+
+    /// Per-wasteland plugin list file: `<home>/plugins.txt` in single-game or classic MPI
+    /// TTW mode; `<home>/plugins-fo3.txt` or `<home>/plugins-fnv.txt` in Native TTW
+    /// dual-wasteland mode so Fallout 3 and Fallout: New Vegas DLC lists never collide.
+    pub fn plugins_file_for(&self, kind: GameKind, dual_wasteland: bool) -> PathBuf {
+        if !dual_wasteland {
+            return self.plugins_file();
+        }
+        match kind {
+            GameKind::Fallout3 => self.root.join("plugins-fo3.txt"),
+            GameKind::FalloutNV => self.root.join("plugins-fnv.txt"),
+        }
+    }
     pub fn logs(&self) -> PathBuf {
         self.root.join("logs")
     }
@@ -539,17 +597,31 @@ pub(crate) fn original_overlaps(home: &Path) -> Vec<Violation> {
 /// for NVForever's own output (Photo Mode's photos, #6639) is refused inside any of them;
 /// [`guard_write`] holds the same line for every single file.
 pub fn protected_folders() -> Vec<PathBuf> {
-    GAME_IN_USE.get().map(|g| g.root.clone()).into_iter().chain(original_dirs()).collect()
+    GAME_IN_USE
+        .get()
+        .into_iter()
+        .chain(SECONDARY_GAME_IN_USE.get())
+        .map(|g| g.root.clone())
+        .chain(original_dirs())
+        .collect()
 }
 
 /// The game install this process reads, set once at start-up ([`remember_game`]).
 pub(crate) static GAME_IN_USE: std::sync::OnceLock<GameInstall> = std::sync::OnceLock::new();
+/// The linked secondary wasteland install in Native TTW mode, also strictly read-only.
+pub(crate) static SECONDARY_GAME_IN_USE: std::sync::OnceLock<GameInstall> = std::sync::OnceLock::new();
 
 /// Remember the game install this process reads, so that [`guard_write`] refuses writes
 /// into it even where the caller has no [`GameInstall`] at hand (a save, a test aid's
 /// output). The first call wins; later ones are ignored.
 pub fn remember_game(game: &GameInstall) {
     let _ = GAME_IN_USE.set(game.clone());
+}
+
+/// Remember a linked secondary wasteland install in Native TTW mode so [`guard_write`]
+/// refuses writes into BOTH original game directories.
+pub fn remember_secondary_game(game: &GameInstall) {
+    let _ = SECONDARY_GAME_IN_USE.set(game.clone());
 }
 
 /// [`remember_game`] for the install whose `Data` folder (or root) is `data`, when it
@@ -573,9 +645,10 @@ pub fn child_ci(dir: &Path, name: &str) -> Option<PathBuf> {
 }
 
 /// Gatekeeper for every file NVForever writes: never into `game`, the remembered game
-/// install ([`remember_game`]) or the original game's user folder.
+/// installs ([`remember_game`], [`remember_secondary_game`]), or the original games' user
+/// folders.
 pub fn guard_write(path: &Path, game: Option<&GameInstall>) -> Result<(), InstallError> {
-    for g in [game, GAME_IN_USE.get()].into_iter().flatten() {
+    for g in [game, GAME_IN_USE.get(), SECONDARY_GAME_IN_USE.get()].into_iter().flatten() {
         if g.contains(path) {
             return Err(InstallError::WriteDenied {
                 path: path.to_path_buf(),
@@ -610,6 +683,117 @@ pub fn guard_write(path: &Path, game: Option<&GameInstall>) -> Result<(), Instal
 /// 936 (GB18030/GBK for simplified Chinese). [`Config::save`] preserves this setting.
 /// Saving changes only the keys it owns and keeps every other line, so the file can carry
 /// comments and settings of later builds.
+/// Ruleset policy for Native TTW dual-wasteland sessions [design].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DualRuleset {
+    /// Each wasteland runs its authentic native rules (Fallout 3 DR-only / Big Guns /
+    /// perk-per-level in the Capital Wasteland; Fallout: New Vegas DT+DR / Survival /
+    /// perk-every-2-levels in the Mojave Wasteland).
+    #[default]
+    Native,
+    /// Optional toggle: apply Fallout: New Vegas gameplay rules across both wastelands
+    /// while keeping Fallout 3 rendering/imagespace/UI-XML guards active in DC.
+    UnifiedFnv,
+}
+
+impl DualRuleset {
+    pub fn parse(s: &str) -> Option<DualRuleset> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "native" | "per_wasteland" | "per-wasteland" | "default" => Some(DualRuleset::Native),
+            "unified_fnv" | "unified-fnv" | "unified" | "fnv" => Some(DualRuleset::UnifiedFnv),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DualRuleset::Native => "native",
+            DualRuleset::UnifiedFnv => "unified_fnv",
+        }
+    }
+}
+
+/// Optional Native TTW dual-wasteland settings read from `[DualWasteland]` (and the
+/// backward-compatible `[Game] LinkedFallout3Path` / `LinkedFalloutNVPath` keys) in
+/// `NVForever.ini` [design].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DualWastelandConfig {
+    /// Explicit `[DualWasteland] Enabled=1|0` toggle. `None` enables dual-wasteland
+    /// automatically when both distinct read-only installs are configured.
+    pub enabled: Option<bool>,
+    /// Read-only Fallout 3 install folder.
+    pub fallout3_dir: Option<PathBuf>,
+    /// Read-only Fallout: New Vegas install folder.
+    pub fallout_nv_dir: Option<PathBuf>,
+    /// Native per-wasteland rules (default) or unified FNV rules.
+    pub ruleset: DualRuleset,
+    /// Optional unified level cap across both wastelands (`[DualWasteland] MaxLevel=50`).
+    /// Defaults to `Some(50)` in active dual-wasteland sessions when unset.
+    pub max_level: Option<i32>,
+    /// Game days elapsed during cross-country train travel (`[DualWasteland] TrainTravelDays`,
+    /// default `14.0`; `0` for instant travel).
+    pub train_travel_days: Option<f32>,
+}
+
+impl DualWastelandConfig {
+    pub fn is_empty(&self) -> bool {
+        self.enabled.is_none()
+            && self.fallout3_dir.is_none()
+            && self.fallout_nv_dir.is_none()
+            && self.ruleset == DualRuleset::Native
+            && self.max_level.is_none()
+            && self.train_travel_days.is_none()
+    }
+}
+
+/// Validated pair of read-only original installs for Native TTW [design].
+#[derive(Debug, Clone)]
+pub struct DualWastelandInstalls {
+    pub fallout3: GameInstall,
+    pub fallout_nv: GameInstall,
+    pub ruleset: DualRuleset,
+    pub max_level: i32,
+    pub train_travel_days: f32,
+}
+
+impl DualWastelandInstalls {
+    pub fn for_kind(&self, kind: GameKind) -> &GameInstall {
+        match kind {
+            GameKind::Fallout3 => &self.fallout3,
+            GameKind::FalloutNV => &self.fallout_nv,
+        }
+    }
+
+    pub fn other(&self, kind: GameKind) -> &GameInstall {
+        self.for_kind(kind.other())
+    }
+
+    pub fn check_all_files(&self) -> Result<(), InstallError> {
+        self.fallout3.check_files()?;
+        self.fallout_nv.check_files()?;
+        Ok(())
+    }
+
+    pub fn check_separation(&self, home: &EngineHome, exe: Option<&Path>) -> Vec<Violation> {
+        let mut v = check_separation(home, &self.fallout3, exe);
+        for item in check_separation(home, &self.fallout_nv, exe) {
+            if !v.contains(&item) {
+                v.push(item);
+            }
+        }
+        v
+    }
+}
+
+fn parse_ini_bool(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Config {
     /// The original game's install folder (read-only input).
@@ -618,6 +802,9 @@ pub struct Config {
     pub code_page: Option<String>,
     /// `[Interface] CjkFontPath`, absolute or relative to the INI.
     pub cjk_font_path: Option<PathBuf>,
+    /// Optional Native TTW dual-wasteland configuration (`[DualWasteland]` or linked keys
+    /// in `[Game]`). Empty for single-game and classic MPI TTW installs.
+    pub dual_wasteland: DualWastelandConfig,
 }
 
 /// `nvforever.json` of earlier builds; unknown keys are ignored.
@@ -654,14 +841,91 @@ impl Config {
     }
 
     pub fn from_ini(text: &str) -> Config {
+        let trim_path = |raw: String| {
+            let trimmed = raw.trim_matches('"').trim().to_owned();
+            (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+        };
+        let fallout3_dir = ini_get(text, "DualWasteland", "Fallout3Path")
+            .and_then(trim_path)
+            .or_else(|| ini_get(text, "Game", "LinkedFallout3Path").and_then(trim_path));
+        let fallout_nv_dir = ini_get(text, "DualWasteland", "FalloutNVPath")
+            .and_then(trim_path)
+            .or_else(|| ini_get(text, "Game", "LinkedFalloutNVPath").and_then(trim_path));
+        let enabled = ini_get(text, "DualWasteland", "Enabled").and_then(|v| parse_ini_bool(&v));
+        let ruleset = ini_get(text, "DualWasteland", "Ruleset")
+            .and_then(|v| DualRuleset::parse(&v))
+            .unwrap_or(DualRuleset::Native);
+        let max_level = ini_get(text, "DualWasteland", "MaxLevel")
+            .and_then(|v| v.trim().parse::<i32>().ok())
+            .filter(|&n| n > 0);
+        let train_travel_days = ini_get(text, "DualWasteland", "TrainTravelDays")
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|&d| d >= 0.0 && d.is_finite());
         Config {
             game_dir: ini_get(text, "Game", "Path").filter(|s| !s.is_empty()).map(PathBuf::from),
             code_page: ini_get(text, "Text", "CodePage").filter(|s| !s.is_empty()),
-            cjk_font_path: ini_get(text, "Interface", "CjkFontPath")
-                .map(|path| path.trim_matches('"').trim().to_owned())
-                .filter(|path| !path.is_empty())
-                .map(PathBuf::from),
+            cjk_font_path: ini_get(text, "Interface", "CjkFontPath").and_then(trim_path),
+            dual_wasteland: DualWastelandConfig {
+                enabled,
+                fallout3_dir,
+                fallout_nv_dir,
+                ruleset,
+                max_level,
+                train_travel_days,
+            },
         }
+    }
+
+    /// Resolve a validated Fallout 3 + Fallout: New Vegas install pair for Native TTW.
+    ///
+    /// Returns `Ok(None)` when dual-wasteland mode is disabled or only one wasteland is
+    /// configured (preserving 100% single-game and classic MPI TTW compatibility).
+    pub fn resolve_dual_wasteland(&self, active: Option<&GameInstall>) -> Result<Option<DualWastelandInstalls>, InstallError> {
+        if self.dual_wasteland.enabled == Some(false) {
+            return Ok(None);
+        }
+        let primary = match active {
+            Some(g) => Some(g.clone()),
+            None => match &self.game_dir {
+                Some(p) => GameInstall::open(p).ok(),
+                None => None,
+            },
+        };
+        let fo3_candidate = match &self.dual_wasteland.fallout3_dir {
+            Some(p) => Some(GameInstall::open(p)?),
+            None => primary.as_ref().filter(|g| g.kind == GameKind::Fallout3).cloned(),
+        };
+        let fnv_candidate = match &self.dual_wasteland.fallout_nv_dir {
+            Some(p) => Some(GameInstall::open(p)?),
+            None => primary.as_ref().filter(|g| g.kind == GameKind::FalloutNV).cloned(),
+        };
+        let (Some(fo3), Some(fnv)) = (fo3_candidate, fnv_candidate) else {
+            return Ok(None);
+        };
+        if fo3.kind != GameKind::Fallout3 {
+            return Err(InstallError::Config(format!(
+                "DualWasteland Fallout3Path ({}) is {}, not a standalone Fallout 3 install",
+                fo3.root.display(),
+                fo3.kind.display_name()
+            )));
+        }
+        if fnv.kind != GameKind::FalloutNV {
+            return Err(InstallError::Config(format!(
+                "DualWasteland FalloutNVPath ({}) is {}, not a Fallout: New Vegas install",
+                fnv.root.display(),
+                fnv.kind.display_name()
+            )));
+        }
+        if key(&fo3.root) == key(&fnv.root) {
+            return Ok(None);
+        }
+        Ok(Some(DualWastelandInstalls {
+            fallout3: fo3,
+            fallout_nv: fnv,
+            ruleset: self.dual_wasteland.ruleset,
+            max_level: self.dual_wasteland.max_level.unwrap_or(50),
+            train_travel_days: self.dual_wasteland.train_travel_days.unwrap_or(14.0),
+        }))
     }
 
     /// `text` (an existing INI, or empty) with this config's keys set. A new INI is marked
@@ -670,7 +934,27 @@ impl Config {
         let new = text.trim().is_empty();
         let base = if new { INI_HEADER.to_string() } else { text.to_string() };
         let path = self.game_dir.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-        let t = ini_set(&base, "Game", "Path", &path);
+        let mut t = ini_set(&base, "Game", "Path", &path);
+        if !self.dual_wasteland.is_empty() {
+            if let Some(enabled) = self.dual_wasteland.enabled {
+                t = ini_set(&t, "DualWasteland", "Enabled", if enabled { "1" } else { "0" });
+            }
+            if let Some(fo3) = &self.dual_wasteland.fallout3_dir {
+                t = ini_set(&t, "DualWasteland", "Fallout3Path", &fo3.to_string_lossy());
+            }
+            if let Some(fnv) = &self.dual_wasteland.fallout_nv_dir {
+                t = ini_set(&t, "DualWasteland", "FalloutNVPath", &fnv.to_string_lossy());
+            }
+            if self.dual_wasteland.ruleset != DualRuleset::Native || ini_get(&t, "DualWasteland", "Ruleset").is_some() {
+                t = ini_set(&t, "DualWasteland", "Ruleset", self.dual_wasteland.ruleset.as_str());
+            }
+            if let Some(cap) = self.dual_wasteland.max_level {
+                t = ini_set(&t, "DualWasteland", "MaxLevel", &cap.to_string());
+            }
+            if let Some(days) = self.dual_wasteland.train_travel_days {
+                t = ini_set(&t, "DualWasteland", "TrainTravelDays", &format!("{days}"));
+            }
+        }
         if new {
             with_first_start(&t)
         } else {
@@ -1328,6 +1612,91 @@ c=2
             assert!(u3.ends_with("Fallout3"));
             assert!(matches!(guard_write(&u3.join("Fallout.ini"), None), Err(InstallError::WriteDenied { .. })));
         }
+
+        std::fs::remove_dir_all(&t).ok();
+    }
+
+    #[test]
+    fn dual_wasteland_config_detection_and_isolation() {
+        let t = tmp("dual-wasteland");
+        let fo3 = t.join("FO3");
+        let fnv = t.join("FNV");
+        std::fs::create_dir_all(fo3.join("Data")).unwrap();
+        std::fs::create_dir_all(fnv.join("Data")).unwrap();
+        std::fs::write(fo3.join("Data").join("Fallout3.esm"), b"TES4").unwrap();
+        std::fs::write(fnv.join("Data").join("FalloutNV.esm"), b"TES4").unwrap();
+
+        // Single-game config resolves no dual-wasteland pair.
+        let single = Config::from_ini(&format!("[Game]\nPath={}\n", fnv.display()));
+        assert!(single.resolve_dual_wasteland(None).unwrap().is_none());
+
+        // [Game] LinkedFallout3Path shorthand + [Game] Path=FNV resolves both.
+        let linked = Config::from_ini(&format!(
+            "[Game]\nPath={}\nLinkedFallout3Path={}\n",
+            fnv.display(),
+            fo3.display()
+        ));
+        let dual = linked.resolve_dual_wasteland(None).unwrap().expect("dual installs");
+        assert_eq!(dual.fallout3.kind, GameKind::Fallout3);
+        assert_eq!(dual.fallout_nv.kind, GameKind::FalloutNV);
+        assert_eq!(dual.ruleset, DualRuleset::Native);
+        assert_eq!(dual.other(GameKind::Fallout3).kind, GameKind::FalloutNV);
+        assert_eq!(dual.other(GameKind::FalloutNV).kind, GameKind::Fallout3);
+
+        // Explicit [DualWasteland] section with Ruleset=unified_fnv round-trips cleanly.
+        let cfg = Config {
+            game_dir: Some(fnv.clone()),
+            dual_wasteland: DualWastelandConfig {
+                enabled: Some(true),
+                fallout3_dir: Some(fo3.clone()),
+                fallout_nv_dir: Some(fnv.clone()),
+                ruleset: DualRuleset::UnifiedFnv,
+                max_level: Some(50),
+                train_travel_days: Some(14.0),
+            },
+            ..Config::default()
+        };
+        let ini = cfg.to_ini("");
+        let parsed = Config::from_ini(&ini);
+        assert_eq!(parsed.dual_wasteland.enabled, Some(true));
+        assert_eq!(parsed.dual_wasteland.ruleset, DualRuleset::UnifiedFnv);
+        let dual2 = parsed.resolve_dual_wasteland(None).unwrap().unwrap();
+        assert_eq!(dual2.ruleset, DualRuleset::UnifiedFnv);
+
+        // Enabled=0 disables dual-wasteland even when both paths exist.
+        let disabled = Config::from_ini(&format!(
+            "[Game]\nPath={}\n[DualWasteland]\nEnabled=0\nFallout3Path={}\nFalloutNVPath={}\n",
+            fnv.display(),
+            fo3.display(),
+            fnv.display()
+        ));
+        assert!(disabled.resolve_dual_wasteland(None).unwrap().is_none());
+
+        // Classic MPI TTW folder passed as Fallout3Path is rejected cleanly.
+        let ttw = t.join("ClassicTTW");
+        std::fs::create_dir_all(ttw.join("Data")).unwrap();
+        std::fs::write(ttw.join("Data").join("FalloutNV.esm"), b"TES4").unwrap();
+        std::fs::write(ttw.join("Data").join("Fallout3.esm"), b"TES4").unwrap();
+        let bad = Config::from_ini(&format!(
+            "[DualWasteland]\nFallout3Path={}\nFalloutNVPath={}\n",
+            ttw.display(),
+            fnv.display()
+        ));
+        assert!(bad.resolve_dual_wasteland(None).is_err());
+
+        // Scoped plugins file paths stay separate in dual mode and unchanged in single mode.
+        let home = EngineHome::new(t.join("home"));
+        assert_eq!(home.plugins_file_for(GameKind::Fallout3, false), home.root.join("plugins.txt"));
+        assert_eq!(home.plugins_file_for(GameKind::FalloutNV, false), home.root.join("plugins.txt"));
+        assert_eq!(home.plugins_file_for(GameKind::Fallout3, true), home.root.join("plugins-fo3.txt"));
+        assert_eq!(home.plugins_file_for(GameKind::FalloutNV, true), home.root.join("plugins-fnv.txt"));
+
+        // Wasteland argument parsing.
+        assert_eq!(GameKind::from_wasteland_arg("dc"), Some(GameKind::Fallout3));
+        assert_eq!(GameKind::from_wasteland_arg("FO3"), Some(GameKind::Fallout3));
+        assert_eq!(GameKind::from_wasteland_arg("mojave"), Some(GameKind::FalloutNV));
+        assert_eq!(GameKind::from_wasteland_arg("fnv"), Some(GameKind::FalloutNV));
+        assert_eq!(GameKind::from_wasteland_arg("skyrim"), None);
 
         std::fs::remove_dir_all(&t).ok();
     }

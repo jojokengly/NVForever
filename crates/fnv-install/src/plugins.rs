@@ -750,8 +750,12 @@ pub fn turn_on(home: &EngineHome, name: &str) -> Result<bool, InstallError> {
 /// Reads the home's plugin list (made when there is none), gives the plugins new in
 /// `Data` or the home's mods folder their lines, writes it back when that changed it, and
 /// returns what to load.
-pub fn sync(home: &EngineHome, game: &GameInstall) -> Result<PluginSync, InstallError> {
-    let path = home.plugins_file();
+///
+/// When `dual_wasteland` is true, reads and writes the wasteland-scoped file
+/// (`plugins-fo3.txt` or `plugins-fnv.txt`) so Fallout 3 and Fallout: New Vegas DLCs and
+/// plugins never collide.
+pub fn sync_for(home: &EngineHome, game: &GameInstall, dual_wasteland: bool) -> Result<PluginSync, InstallError> {
+    let path = home.plugins_file_for(game.kind, dual_wasteland);
     let mut list = match std::fs::read_to_string(&path) {
         Ok(t) => PluginList::parse(&t),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => PluginList::default(),
@@ -770,6 +774,11 @@ pub fn sync(home: &EngineHome, game: &GameInstall) -> Result<PluginSync, Install
     let found = mod_plugin_map(&mods);
     let from_mods = load.iter().filter(|n| found.contains_key(&n.to_ascii_lowercase())).cloned().collect();
     Ok(PluginSync { load, from_mods, added, missing, base_forced, written, present })
+}
+
+/// Reads the home's plugin list (`plugins.txt`) for single-game or classic MPI TTW runs.
+pub fn sync(home: &EngineHome, game: &GameInstall) -> Result<PluginSync, InstallError> {
+    sync_for(home, game, false)
 }
 
 #[cfg(test)]
@@ -1263,5 +1272,34 @@ mod layer_tests {
         for name in ["Real Mod", "Configurable Stuff", "NVSE Plugins Pack", "Separator Mod", "Data"] {
             assert!(!not_a_mod_folder(name), "{name}");
         }
+    }
+
+    #[test]
+    fn dual_wasteland_plugin_lists_stay_separate() {
+        let t = std::env::temp_dir().join(format!("nvf-dual-plugins-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        let home = crate::EngineHome::new(t.join("home"));
+        let fo3_dir = t.join("FO3");
+        let fnv_dir = t.join("FNV");
+        std::fs::create_dir_all(fo3_dir.join("Data")).unwrap();
+        std::fs::create_dir_all(fnv_dir.join("Data")).unwrap();
+        for f in ["Fallout3.esm", "Anchorage.esm", "BrokenSteel.esm"] {
+            std::fs::write(fo3_dir.join("Data").join(f), b"TES4").unwrap();
+        }
+        for f in ["FalloutNV.esm", "DeadMoney.esm", "HonestHearts.esm"] {
+            std::fs::write(fnv_dir.join("Data").join(f), b"TES4").unwrap();
+        }
+        let fo3 = crate::GameInstall::open(&fo3_dir).unwrap();
+        let fnv = crate::GameInstall::open(&fnv_dir).unwrap();
+
+        let s_fo3 = super::sync_for(&home, &fo3, true).unwrap();
+        let s_fnv = super::sync_for(&home, &fnv, true).unwrap();
+        assert_eq!(s_fo3.load, ["Fallout3.esm", "Anchorage.esm", "BrokenSteel.esm"]);
+        assert_eq!(s_fnv.load, ["FalloutNV.esm", "DeadMoney.esm", "HonestHearts.esm"]);
+        assert!(home.root.join("plugins-fo3.txt").is_file());
+        assert!(home.root.join("plugins-fnv.txt").is_file());
+        assert!(!home.root.join("plugins.txt").exists(), "dual mode must not collide on plugins.txt");
+
+        std::fs::remove_dir_all(&t).ok();
     }
 }
