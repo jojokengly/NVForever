@@ -97,6 +97,7 @@ pub mod cond;
 pub mod drivables;
 pub mod dual_transit;
 pub mod dual_companions;
+pub mod dual_crafting;
 pub mod dual_wasteland;
 pub mod coverage;
 pub mod connections;

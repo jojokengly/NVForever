@@ -1043,7 +1043,8 @@ pub use crate::package::PackageDef;
 /// is in the game's order yet.
 type FormsByType = HashMap<i32, (bool, Vec<FormId>)>;
 
-/// Interior-mutable runtime overlay on [`GameData`] for Code Mods 0.2 `content.define`.
+/// Interior-mutable runtime overlay on [`GameData`] for Code Mods 0.2 `content.define`
+/// and Native TTW W2-C dual-wasteland crafting.
 #[derive(Default)]
 struct GameDataRuntimeOverlay {
     sigs: HashMap<FormId, [u8; 4]>,
@@ -1054,6 +1055,19 @@ struct GameDataRuntimeOverlay {
     template_base: HashMap<FormId, u32>,
     leveled_actor_injections: HashMap<FormId, Vec<(u64, FormId, u16, u16)>>,
     recipes: HashMap<FormId, crate::crafting::RecipeDef>,
+    recipe_categories: HashMap<FormId, crate::crafting::RecipeCategoryDef>,
+    dual_crafting: Option<crate::dual_crafting::DualCraftingData>,
+}
+
+impl GameDataRuntimeOverlay {
+    fn is_active(&self) -> bool {
+        !self.sigs.is_empty()
+            || !self.actors.is_empty()
+            || !self.leveled_actor_injections.is_empty()
+            || !self.recipes.is_empty()
+            || !self.recipe_categories.is_empty()
+            || self.dual_crafting.is_some()
+    }
 }
 
 pub struct GameData {
@@ -3051,6 +3065,34 @@ impl GameData {
             .and_then(|ov| ov.template_base.get(&id).copied())
     }
 
+    /// Look up a form's Editor ID, checking the runtime overlay first and then loaded plugins.
+    pub fn runtime_edid(&self, id: FormId) -> Option<String> {
+        if self.has_runtime_overlay.load(std::sync::atomic::Ordering::Acquire) {
+            if let Ok(ov) = self.runtime_overlay.read() {
+                if let Some(e) = ov.edid_of.get(&id) {
+                    return Some(e.clone());
+                }
+            }
+        }
+        self.edid_of.get(&id).cloned()
+    }
+
+    /// Look up a form by Editor ID across loaded plugins first and then the runtime overlay.
+    pub fn resolve_edid_any(&self, edid: &str) -> Option<FormId> {
+        let key = edid.to_ascii_lowercase();
+        if let Some(&id) = self.edids.get(&key) {
+            return Some(id);
+        }
+        if self.has_runtime_overlay.load(std::sync::atomic::Ordering::Acquire) {
+            if let Ok(ov) = self.runtime_overlay.read() {
+                if let Some(&id) = ov.edids.get(&key) {
+                    return Some(id);
+                }
+            }
+        }
+        None
+    }
+
     /// Remove a runtime-defined form from `GameData`'s runtime overlay.
     pub fn remove_runtime_form_meta(&self, id: FormId) {
         if let Ok(mut ov) = self.runtime_overlay.write() {
@@ -3060,10 +3102,7 @@ impl GameData {
             ov.actors.remove(&id);
             ov.template_base.remove(&id);
             ov.edids.retain(|_, v| *v != id);
-            let active = !ov.sigs.is_empty()
-                || !ov.actors.is_empty()
-                || !ov.leveled_actor_injections.is_empty()
-                || !ov.recipes.is_empty();
+            let active = ov.is_active();
             self.has_runtime_overlay.store(active, std::sync::atomic::Ordering::Release);
         }
     }
@@ -3086,10 +3125,7 @@ impl GameData {
                 entries.retain(|(t, _, _, _)| *t != token);
             }
             ov.leveled_actor_injections.retain(|_, v| !v.is_empty());
-            let active = !ov.sigs.is_empty()
-                || !ov.actors.is_empty()
-                || !ov.leveled_actor_injections.is_empty()
-                || !ov.recipes.is_empty();
+            let active = ov.is_active();
             self.has_runtime_overlay.store(active, std::sync::atomic::Ordering::Release);
         }
     }
@@ -3106,12 +3142,64 @@ impl GameData {
     pub fn remove_runtime_recipe(&self, id: FormId) {
         if let Ok(mut ov) = self.runtime_overlay.write() {
             ov.recipes.remove(&id);
-            let active = !ov.sigs.is_empty()
-                || !ov.actors.is_empty()
-                || !ov.leveled_actor_injections.is_empty()
-                || !ov.recipes.is_empty();
+            let active = ov.is_active();
             self.has_runtime_overlay.store(active, std::sync::atomic::Ordering::Release);
         }
+    }
+
+    /// Insert or update a runtime crafting recipe category (`RCCT`) in the non-destructive overlay.
+    pub fn upsert_runtime_recipe_category(&self, id: FormId, def: crate::crafting::RecipeCategoryDef) {
+        if let Ok(mut ov) = self.runtime_overlay.write() {
+            ov.recipe_categories.insert(id, def);
+            self.has_runtime_overlay.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// Remove a runtime crafting recipe category (`RCCT`).
+    pub fn remove_runtime_recipe_category(&self, id: FormId) {
+        if let Ok(mut ov) = self.runtime_overlay.write() {
+            ov.recipe_categories.remove(&id);
+            let active = ov.is_active();
+            self.has_runtime_overlay.store(active, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// Look up a recipe category by FormID, checking vanilla categories first and then runtime overlay.
+    pub fn recipe_category(&self, id: FormId) -> Option<crate::crafting::RecipeCategoryDef> {
+        if let Some(c) = self.recipe_categories.get(&id) {
+            return Some(c.clone());
+        }
+        if !self.has_runtime_overlay.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        self.runtime_overlay.read().ok().and_then(|ov| ov.recipe_categories.get(&id).cloned())
+    }
+
+    /// Total number of recipe categories (vanilla + runtime overlay).
+    pub fn total_recipe_categories_len(&self) -> usize {
+        let extra = if self.has_runtime_overlay.load(std::sync::atomic::Ordering::Acquire) {
+            self.runtime_overlay.read().ok().map_or(0, |ov| ov.recipe_categories.len())
+        } else {
+            0
+        };
+        self.recipe_categories.len() + extra
+    }
+
+    /// Store Native TTW W2-C dual-wasteland crafting metadata in the runtime overlay.
+    pub fn set_dual_crafting(&self, data: Option<crate::dual_crafting::DualCraftingData>) {
+        if let Ok(mut ov) = self.runtime_overlay.write() {
+            ov.dual_crafting = data;
+            let active = ov.is_active();
+            self.has_runtime_overlay.store(active, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// Return a cloned snapshot of Native TTW W2-C dual-wasteland crafting metadata, if mounted.
+    pub fn dual_crafting(&self) -> Option<crate::dual_crafting::DualCraftingData> {
+        if !self.has_runtime_overlay.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        self.runtime_overlay.read().ok().and_then(|ov| ov.dual_crafting.clone())
     }
 
     /// Look up a crafting recipe by FormID, checking vanilla recipes first and then runtime overlay.
