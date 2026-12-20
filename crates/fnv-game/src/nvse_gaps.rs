@@ -498,7 +498,16 @@ fn weapon_damage(g: &mut Game, actor: FormId, w: FormId, condition: Option<f32>,
         }
     }
     let base_w = g.unclone(w);
-    let skill_code = g.data.weapon_skills.get(&base_w).map(|&s| s as u16);
+    let merge_bg = crate::actor_values::merge_big_guns_active(g);
+    let skill_code = g.data.weapon_skills.get(&base_w).map(|&s| {
+        crate::actor_values::reroute_big_guns_skill(
+            s as u16,
+            merge_bg,
+            g.data.edid_of.get(&base_w).map(String::as_str),
+            Some(g.data.name(base_w).as_str()),
+            false,
+        )
+    });
     let skill = skill_code.and_then(|s| crate::functions::actor::actor_value(g, actor, s).ok()).unwrap_or(0.0);
     let scaled = damage * (skill_base + skill_mult * skill.clamp(0.0, 100.0) / 100.0);
     let raw_hit = match skill_code {

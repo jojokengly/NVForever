@@ -727,3 +727,64 @@ fn follower_slot_classifier_and_limit_enforcement() {
     assert!(can_recruit_in_dual_mode(&unlimited, "RL3Follower"));
     assert!(can_recruit_companion_form(&unlimited, FO3_CROSS_REF));
 }
+
+#[test]
+fn spawn_dismissed_skips_occupied_world_form_when_allocating_item_id() {
+    let fnv_fx = build_fixture("FalloutNV.esm", fnv_bytes());
+    let mut fo3_fx = build_fixture("Fallout3.esm", fo3_bytes());
+    let occupied = FormId(fnv_save::CROSS_GAME_FORM_BASE);
+    fo3_fx.forms.bases.insert(
+        occupied,
+        fnv_sim::forms::BaseForm {
+            id: occupied,
+            sig: *b"MISC",
+            edid: Some("PreExistingWorldForm".into()),
+            name: Some("Occupied".into()),
+            prompt: None,
+            script: None,
+            voice_filter: false,
+            data: fnv_sim::forms::BaseData::Item(fnv_sim::forms::Item::minimal(
+                fnv_sim::forms::ItemKind::Misc,
+                Some(1),
+                Some(1.0),
+            )),
+        },
+    );
+
+    let mut fnv_g = Game::new(
+        &fnv_fx.data,
+        World::new(&fnv_fx.forms, &fnv_fx.refs, SimConfig::default()),
+        dual_cfg(DualRuleset::UnifiedFnv),
+    );
+    hire(&mut fnv_g, FNV_BOONE_REF);
+    let _ = fnv_g.world.add_item(FNV_BOONE_REF, FormId(0x0008_0001), 1);
+    let boone_rec = dismiss_companion_to(
+        &mut fnv_g,
+        FNV_BOONE_REF,
+        GameKind::FalloutNV,
+        FNV_BOONE_REF.0,
+        DismissDestination::MegatonHouse,
+        &[],
+        |_| PortableModelInfo::default(),
+    )
+    .unwrap();
+
+    let mut fo3_g = Game::new(
+        &fo3_fx.data,
+        World::new(&fo3_fx.forms, &fo3_fx.refs, SimConfig::default()),
+        dual_cfg(DualRuleset::UnifiedFnv),
+    );
+    let spawned = spawn_dismissed_in_cell(&mut fo3_g, "MegatonPlayerHouse", &[boone_rec]);
+    assert_eq!(spawned.len(), 1);
+    let boone_inv = fo3_g.world.peek(spawned[0]).unwrap().inventory.as_ref().unwrap();
+    let item_ids: Vec<FormId> = boone_inv.groups().map(|(id, _, _)| id).collect();
+    assert_eq!(item_ids.len(), 1);
+    assert_ne!(item_ids[0], occupied, "allocate_item_id must never collide with g.world.forms");
+    assert_eq!(item_ids[0], FormId(fnv_save::CROSS_GAME_FORM_BASE + 1));
+    let existing_edid = fo3_g.world.forms.get(occupied).and_then(|b| b.edid.clone());
+    assert_eq!(
+        existing_edid.as_deref(),
+        Some("PreExistingWorldForm"),
+        "pre-existing world form must stay untouched"
+    );
+}

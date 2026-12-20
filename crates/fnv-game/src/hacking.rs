@@ -320,6 +320,8 @@ pub struct HackRules {
     /// Bonus attempts added on Replenished instead of resetting to [`ATTEMPTS`]; 0 resets
     /// to [`ATTEMPTS`] (`iAllowanceReplenishedBonus`).
     pub replenish_bonus: u8,
+    /// Extra initial and reset hacking attempts (e.g. Science Bobblehead `+1` in TTW perk mode).
+    pub bonus_attempts: u8,
 }
 
 impl HackRules {
@@ -334,6 +336,7 @@ impl HackRules {
             keep_matching_chars: t.hack_keep_matching_chars,
             compact_guesses: t.hack_compact_guesses,
             replenish_bonus: t.hack_replenish_bonus,
+            bonus_attempts: 0,
         }
     }
 }
@@ -554,12 +557,13 @@ impl Puzzle {
                 // [hypothesis, hacking.md §5] One pair in five gives the attempts back;
                 // the others remove a dud, or give the attempts back once no dud is left.
                 // The player's tweak removes a dud instead when the attempts are full.
+                let full_attempts = ATTEMPTS.saturating_add(self.rules.bonus_attempts);
                 let replenish = duds.is_empty() || below(rng, 5) == 0;
-                if replenish && !(self.rules.dud_when_full && self.attempts >= ATTEMPTS && !duds.is_empty()) {
+                if replenish && !(self.rules.dud_when_full && self.attempts >= full_attempts && !duds.is_empty()) {
                     if self.rules.replenish_bonus > 0 {
                         self.attempts = self.attempts.saturating_add(self.rules.replenish_bonus);
                     } else {
-                        self.attempts = ATTEMPTS;
+                        self.attempts = full_attempts;
                     }
                     self.say_own(words::REPLENISHED);
                     Outcome::Replenished
@@ -814,9 +818,23 @@ mod tests {
                 keep_matching_chars: true,
                 compact_guesses: true,
                 replenish_bonus: 3,
+                bonus_attempts: 0,
             }
         );
         assert_eq!(HackRules::from_tweaks(&crate::tweaks::Tweaks::default()), HackRules::default());
+
+        // Science bobblehead bonus_attempts raises the reset target on replenish.
+        let mut p_bonus = by_hand();
+        p_bonus.rules = HackRules { bonus_attempts: 1, ..Default::default() };
+        p_bonus.attempts = 2;
+        let pw_start = p_bonus.words[p_bonus.password].start;
+        for w in &mut p_bonus.words {
+            if w.start != pw_start {
+                w.removed = true;
+            }
+        }
+        assert_eq!(p_bonus.choose(7, &mut rng), Outcome::Replenished);
+        assert_eq!(p_bonus.attempts, ATTEMPTS + 1);
     }
 
     #[test]

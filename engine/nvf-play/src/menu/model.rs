@@ -864,6 +864,8 @@ pub struct Trade {
     /// A script's price multipliers, buying and selling (SetBarterPriceMult,
     /// `fnv_game::nvse_jip12`), in place of the rules'.
     pub mult_set: [Option<f32>; 2],
+    /// Passive perk multipliers on buy/sell prices (e.g. Barter Bobblehead 0.95 / 1.05).
+    pub price_perk_mults: [f32; 2],
     /// Items hidden by `HideItemBarterEx` for this merchant (`1` hidden on vendor's side,
     /// `2` hidden on player's side, `3` hidden on both) [documented: HideItemBarterEx].
     pub hidden: BTreeMap<FormId, i64>,
@@ -914,8 +916,8 @@ impl Trade {
     /// else the rules'.
     fn mult(&self, from: Side) -> f32 {
         match from {
-            Side::Player => self.mult_set[1].unwrap_or_else(|| self.prices.selling(self.skill, self.discount)),
-            Side::Container => self.mult_set[0].unwrap_or_else(|| self.prices.buying(self.skill, self.discount)),
+            Side::Player => self.mult_set[1].unwrap_or_else(|| self.prices.selling(self.skill, self.discount) * self.price_perk_mults[1]),
+            Side::Container => self.mult_set[0].unwrap_or_else(|| self.prices.buying(self.skill, self.discount) * self.price_perk_mults[0]),
         }
     }
 
@@ -1459,12 +1461,21 @@ impl MenuModel {
             sells: None,
             withheld: Vec::new(),
             mult_set: [None; 2],
+            price_perk_mults: [1.0, 1.0],
             hidden: BTreeMap::new(),
             also_from: Vec::new(),
         });
         m.focus = Side::Player;
         m.refresh(world)?;
         Ok(m)
+    }
+
+    /// Apply passive buy/sell price multipliers (e.g. Barter Bobblehead) and refresh quotes.
+    pub fn set_price_perk_mults(&mut self, world: &mut World<'_>, buy: f32, sell: f32) -> Result<(), SimError> {
+        if let Some(t) = self.trade.as_mut() {
+            t.price_perk_mults = [buy, sell];
+        }
+        self.refresh(world)
     }
 
     /// Sell from `containers` too ([`owned_stock`]), and list the trade again.
@@ -3070,6 +3081,7 @@ pub fn report_trade_progress_fixture(step: usize) -> MenuModel {
         sells: None,
         withheld: vec![],
         mult_set: [None; 2],
+        price_perk_mults: [1.0, 1.0],
         hidden: BTreeMap::new(),
         also_from: Vec::new(),
     };

@@ -776,6 +776,13 @@ fn open(
             // The player's hacking tweaks [design: docs/design/tweaks.md].
             let t = &rt.game.tweaks;
             puzzle.rules = fnv_game::hacking::HackRules::from_tweaks(t);
+            let bonus_attempts = fnv_game::dual_bobbleheads::active_bobblehead_bonuses(&rt.game)
+                .extra_hacking_attempts
+                .max(0) as u8;
+            if bonus_attempts > 0 {
+                puzzle.rules.bonus_attempts = bonus_attempts;
+                puzzle.attempts = puzzle.attempts.saturating_add(bonus_attempts);
+            }
             stats.hacks += 1;
             info!(
                 "terminal: open {reference} {name}: hacking, {} (Science {sci:.0}): {} words of {} letters, {} bracket pairs",

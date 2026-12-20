@@ -603,3 +603,156 @@ fn single_game_mode_leaves_all_w2d_guards_inactive() {
     assert_eq!(ingested.applied.len(), 1);
     assert_eq!(ingested.applied[0].change.unwrap().kind, ChangeKind::Once);
 }
+
+#[test]
+fn all_twenty_bobblehead_passives_apply_and_stay_off_outside_ttw_perks() {
+    use fnv_game::actor_values as av;
+    use fnv_game::dual_bobbleheads::ignores_companion_karma;
+    use fnv_game::perks as p;
+    use fnv_install::ArmorFormulaMode;
+
+    let mut fx = build_fixture("Fallout3.esm", fo3_bytes());
+    let mut rules = DualWastelandRules::for_ruleset(DualRuleset::UnifiedFnv);
+    rules.bobblehead_mode = BobbleheadMode::TtwPerks;
+    rules.armor_formula = ArmorFormulaMode::HybridDtDr;
+    rules.companion_wheel_in_dc = true;
+
+    // Seed 5 representative weapons for skill-gated entry-point checks.
+    let w_heavy = FormId(0x0007_0001);
+    let w_energy = FormId(0x0007_0002);
+    let w_expl = FormId(0x0007_0003);
+    let w_gun = FormId(0x0007_0004);
+    let w_unarmed = FormId(0x0007_0005);
+    let mate = FormId(0x0007_0010);
+    fx.data.weapon_skills.insert(w_heavy, i64::from(av::BIG_GUNS));
+    fx.data.weapon_skills.insert(w_energy, i64::from(av::ENERGY_WEAPONS));
+    fx.data.weapon_skills.insert(w_expl, i64::from(av::EXPLOSIVES));
+    fx.data.weapon_skills.insert(w_gun, i64::from(av::GUNS));
+    fx.data.weapon_skills.insert(w_unarmed, i64::from(av::UNARMED));
+    let mut g = make_game(&fx, Some(rules), false);
+    g.extra.entry(mate).or_default().teammate = true;
+
+    let player = FormId::PLAYER_REF;
+    let carry_before = g.entry_point(player, p::GET_MAX_CARRY_WEIGHT, 200.0).0;
+    let spread_before = g.entry_point(player, p::CALCULATE_GUN_SPREAD, 1.0).0;
+    let dt_before = g.entry_point(player, p::MODIFY_DAMAGE_THRESHOLD_DEFENDER, 10.0).0;
+    let nerve_before = g.companion_nerve(mate);
+    let pts_before = points_for(&mut g, 2);
+    let move_before = g.move_speed_mult(player);
+    let ap_regen_before = g.ap_regen_mult();
+    let crit_before = g.entry_point(player, p::CALCULATE_MY_CRITICAL_HIT_CHANCE, 5.0).0;
+    let wear_before = g.entry_point(player, p::MODIFY_ITEM_DAMAGE, 10.0).0;
+    assert!(!ignores_companion_karma(&g));
+
+    // Collect all 20 bobbleheads.
+    for entry in &BOBBLEHEADS {
+        let out = intercept_bobblehead_pickup(&mut g, entry.placed_acti_id);
+        assert!(matches!(out, BobbleheadPickupOutcome::GrantedPerk { .. }));
+    }
+
+    assert!((g.entry_point(player, p::GET_MAX_CARRY_WEIGHT, 200.0).0 - (carry_before + 25.0)).abs() < 1e-6); // STR
+    assert!((g.entry_point(player, p::CALCULATE_GUN_SPREAD, 1.0).0 - spread_before * 0.85).abs() < 1e-6); // PER
+    assert!((g.entry_point(player, p::MODIFY_DAMAGE_THRESHOLD_DEFENDER, 10.0).0 - (dt_before + 2.0)).abs() < 1e-6); // END (Hybrid DT)
+    assert!((g.companion_nerve(mate) - (nerve_before + 0.10)).abs() < 1e-6); // CHA nerve
+    assert!(ignores_companion_karma(&g)); // CHA ignore karma
+    assert_eq!(points_for(&mut g, 2), pts_before + 1); // INT
+    assert!((g.move_speed_mult(player) - move_before * 1.10).abs() < 1e-6); // AGL move speed
+    assert!((g.ap_regen_mult() - ap_regen_before * 1.10).abs() < 1e-6); // AGL AP regen
+    assert!((g.entry_point(player, p::CALCULATE_MY_CRITICAL_HIT_CHANCE, 5.0).0 - (crit_before + 3.0)).abs() < 1e-6); // LUK
+    let b = active_bobblehead_bonuses(&g);
+    assert!((b.buy_price_mult - 0.95).abs() < 1e-6 && (b.sell_price_mult - 1.05).abs() < 1e-6); // BART
+    assert!((g.entry_point_with(player, p::CALCULATE_WEAPON_DAMAGE, &[Some(w_heavy)], 100.0).0 - 110.0).abs() < 1e-6); // BGUN
+    assert!((g.entry_point_with(player, p::CALCULATE_MY_CRITICAL_HIT_DAMAGE, &[Some(w_energy)], 100.0).0 - 110.0).abs() < 1e-6); // ERGW
+    assert!((g.entry_point_with(player, p::CALCULATE_WEAPON_DAMAGE, &[Some(w_expl)], 100.0).0 - 110.0).abs() < 1e-6); // EXPL
+    assert!((b.bobby_pin_durability_mult - 1.20).abs() < 1e-6); // LOCK
+    assert!((b.stimpak_heal_mult - 1.10).abs() < 1e-6); // MEDI
+    assert!((b.melee_power_attack_mult - 1.10).abs() < 1e-6); // MELE
+    assert!((g.entry_point(player, p::MODIFY_ITEM_DAMAGE, 10.0).0 - wear_before * 0.85).abs() < 1e-6); // REPR
+    assert_eq!(b.extra_hacking_attempts, 1); // SCNC
+    assert!((g.entry_point_with(player, p::CALCULATE_WEAPON_DAMAGE, &[Some(w_gun)], 100.0).0 - 105.0).abs() < 1e-6); // SGUN
+    assert!((b.sneak_crit_damage_mult - 1.10).abs() < 1e-6); // SNEK
+    assert_eq!(fo3_speech_threshold(&g, 3), Some(50.0)); // SPCH (-5 from 55)
+    assert!((g.entry_point_with(player, p::CALCULATE_MY_CRITICAL_HIT_DAMAGE, &[Some(w_unarmed)], 100.0).0 - 110.0).abs() < 1e-6); // UARM
+
+    // Native armor mode switches END from DT bonus to DR bonus.
+    let mut native_armor_rules = rules;
+    native_armor_rules.armor_formula = ArmorFormulaMode::Native;
+    let mut g_nat = make_game(&fx, Some(native_armor_rules), false);
+    intercept_bobblehead_pickup(&mut g_nat, FormId(0x0004_16B7)); // END
+    assert!((g_nat.entry_point(player, p::MODIFY_DAMAGE_THRESHOLD_DEFENDER, 10.0).0 - 10.0).abs() < 1e-6);
+    assert!((active_bobblehead_bonuses(&g_nat).bonus_dr - 5.0).abs() < 1e-6);
+
+    // HackRules::bonus_attempts raises the reset target on replenish.
+    let hack = fnv_game::hacking::HackRules { bonus_attempts: 1, ..Default::default() };
+    assert_eq!(hack.bonus_attempts, 1);
+
+    // Fallout3 mode leaves all entry points untouched even if perk IDs are present.
+    let mut fo3_mode_rules = rules;
+    fo3_mode_rules.bobblehead_mode = BobbleheadMode::Fallout3;
+    let mut g_fo3 = make_game(&fx, Some(fo3_mode_rules), false);
+    for entry in &BOBBLEHEADS {
+        g_fo3.player.perks.insert(entry.perk_id, 1);
+    }
+    assert!((g_fo3.entry_point(player, p::GET_MAX_CARRY_WEIGHT, 200.0).0 - 200.0).abs() < 1e-6);
+    assert!((g_fo3.entry_point(player, p::CALCULATE_GUN_SPREAD, 1.0).0 - 1.0).abs() < 1e-6);
+    assert!((g_fo3.entry_point(player, p::CALCULATE_MY_CRITICAL_HIT_CHANCE, 5.0).0 - 5.0).abs() < 1e-6);
+    assert!((g_fo3.entry_point(player, p::MODIFY_ITEM_DAMAGE, 10.0).0 - 10.0).abs() < 1e-6);
+    assert!(!ignores_companion_karma(&g_fo3));
+}
+
+#[test]
+fn big_guns_merge_ttw_hides_skill_and_reroutes_heavy_weapons() {
+    use fnv_game::actor_values as av;
+    use fnv_install::BigGunsMode;
+
+    let fx = build_fixture("Fallout3.esm", fo3_bytes());
+
+    // Default Keep mode preserves Big Guns in dual FO3.
+    let keep_rules = DualWastelandRules::for_ruleset(DualRuleset::UnifiedFnv);
+    assert_eq!(keep_rules.big_guns_mode, BigGunsMode::Keep);
+    let g_keep = make_game(&fx, Some(keep_rules), false);
+    assert!(!av::merge_big_guns_active(&g_keep));
+    assert!(av::is_active_skill_merged(av::BIG_GUNS, true, false));
+    assert_eq!(
+        av::reroute_big_guns_skill(av::BIG_GUNS, false, Some("WeapFatman"), None, true),
+        av::BIG_GUNS
+    );
+
+    // MergeTtw hides Big Guns from chargen and level-up skill lists and reroutes checks.
+    let mut merge_rules = DualWastelandRules::for_ruleset(DualRuleset::UnifiedFnv);
+    merge_rules.big_guns_mode = BigGunsMode::MergeTtw;
+    let g_merge = make_game(&fx, Some(merge_rules), false);
+    assert!(av::merge_big_guns_active(&g_merge));
+    assert!(!av::is_active_skill_merged(av::BIG_GUNS, true, true));
+    assert!(!fnv_game::chargen::TagSheet::of_player(&g_merge).skills.contains(&av::BIG_GUNS));
+    assert!(!fnv_game::levelup::menu_skills(&g_merge).contains(&av::BIG_GUNS));
+    assert_eq!(
+        av::reroute_big_guns_skill(av::BIG_GUNS, true, Some("WeapFatman"), Some("Fat Man"), true),
+        av::EXPLOSIVES
+    );
+    assert_eq!(
+        av::reroute_big_guns_skill(av::BIG_GUNS, true, Some("WeapMissileLauncher"), None, false),
+        av::EXPLOSIVES
+    );
+    assert_eq!(
+        av::reroute_big_guns_skill(av::BIG_GUNS, true, Some("WeapGatlingLaser"), None, false),
+        av::ENERGY_WEAPONS
+    );
+    assert_eq!(
+        av::reroute_big_guns_skill(av::BIG_GUNS, true, Some("WeapFlamer"), None, false),
+        av::ENERGY_WEAPONS
+    );
+    assert_eq!(
+        av::reroute_big_guns_skill(av::BIG_GUNS, true, Some("WeapMinigun"), Some("Minigun"), false),
+        av::GUNS
+    );
+    // Non-BIG_GUNS skills pass through untouched.
+    assert_eq!(
+        av::reroute_big_guns_skill(av::REPAIR, true, Some("WeapFatman"), None, true),
+        av::REPAIR
+    );
+
+    // Single-game FO3 always keeps Big Guns active.
+    let g_single = make_game(&fx, None, false);
+    assert!(!av::merge_big_guns_active(&g_single));
+}

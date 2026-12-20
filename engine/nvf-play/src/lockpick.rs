@@ -522,7 +522,15 @@ fn open(
             stats.opened += 1;
             let mut rng = ChaCha8Rng::seed_from_u64(seed(reference, now));
             // The player's tweak: a force chance that grows near the sweet spot [design: docs/design/tweaks.md].
-            let settings = Settings { force_near_bonus: rt.game.tweaks.lockpick_force_near_bonus, force_spares_lock: rt.game.tweaks.force_spares_lock, ..Settings::default() };
+            let defaults = Settings::default();
+            let pin_durability = fnv_game::dual_bobbleheads::active_bobblehead_bonuses(&rt.game).bobby_pin_durability_mult as f32;
+            let settings = Settings {
+                force_near_bonus: rt.game.tweaks.lockpick_force_near_bonus,
+                force_spares_lock: rt.game.tweaks.force_spares_lock,
+                pin_seconds: defaults.pin_seconds * pin_durability,
+                pin_seconds_per_point: defaults.pin_seconds_per_point * pin_durability,
+                ..defaults
+            };
             let mut game = Picking::new(level, skill, pins, unit(&mut rng), settings);
             // The player's tweak: the pin in the lock is as worn as the last one left
             // (kept in the save) [design: docs/design/tweaks.md].

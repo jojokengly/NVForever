@@ -1181,7 +1181,7 @@ fn restore_items_on_actor(
             if let Some(id) = g.data.by_edid(&item.edid).filter(|&id| matches_kind(id)) {
                 id
             } else {
-                let Some(alloc) = allocate_item_id(item, existing_cross_game) else {
+                let Some(alloc) = allocate_item_id(g, item, existing_cross_game) else {
                     continue;
                 };
                 let binding = CrossGameItemBinding {
@@ -1195,7 +1195,7 @@ fn restore_items_on_actor(
                 FormId(alloc)
             }
         } else {
-            let Some(alloc) = allocate_item_id(item, existing_cross_game) else {
+            let Some(alloc) = allocate_item_id(g, item, existing_cross_game) else {
                 continue;
             };
             let binding = CrossGameItemBinding {
@@ -1227,7 +1227,11 @@ fn restore_items_on_actor(
     }
 }
 
-fn allocate_item_id(item: &fnv_save::PortableItem, existing: &[CrossGameItemBinding]) -> Option<u32> {
+fn allocate_item_id(
+    g: &Game,
+    item: &fnv_save::PortableItem,
+    existing: &[CrossGameItemBinding],
+) -> Option<u32> {
     if let Some(found) = existing.iter().find(|b| {
         b.item.origin == item.origin
             && b.item.origin_form_id == item.origin_form_id
@@ -1236,7 +1240,8 @@ fn allocate_item_id(item: &fnv_save::PortableItem, existing: &[CrossGameItemBind
         return Some(found.form_id);
     }
     let used: BTreeSet<u32> = existing.iter().map(|b| b.form_id).collect();
-    (fnv_save::CROSS_GAME_FORM_BASE..fnv_save::CROSS_GAME_FORM_END).find(|id| !used.contains(id))
+    (fnv_save::CROSS_GAME_FORM_BASE..fnv_save::CROSS_GAME_FORM_END)
+        .find(|id| !used.contains(id) && g.world.forms.get(FormId(*id)).is_none())
 }
 
 fn allocate_companion_pair(

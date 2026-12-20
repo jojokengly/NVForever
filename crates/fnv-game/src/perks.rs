@@ -663,6 +663,7 @@ impl Game<'_> {
                 out.push((perk, op));
             }
         }
+        out.extend(crate::dual_bobbleheads::bobblehead_entry_ops(self, actor, point, tabs));
         out
     }
 

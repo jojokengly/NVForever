@@ -529,7 +529,8 @@ impl Game<'_> {
     /// The factor on the player's AP regeneration (Action Point Regen: Nerves of Steel
     /// × 1.2, Atomic! by its rads, Ain't Like That Now × 1.25).
     pub fn ap_regen_mult(&mut self) -> f64 {
-        self.entry_point(FormId::PLAYER_REF, ACTION_POINT_REGEN, 1.0).0.max(0.0)
+        let base = self.entry_point(FormId::PLAYER_REF, ACTION_POINT_REGEN, 1.0).0.max(0.0);
+        base * crate::dual_bobbleheads::active_bobblehead_bonuses(self).ap_regen_mult
     }
 
     /// The player's kills so far (people and creatures, the misc statistics).

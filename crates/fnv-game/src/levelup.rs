@@ -10,7 +10,7 @@
 //! - Each sheet starts from the player as the game holds them and changes nothing until
 //!   its `apply`.
 
-use crate::actor_values::{is_active_skill, INTELLIGENCE, SKILLS};
+use crate::actor_values::{is_active_skill_merged, merge_big_guns_active, INTELLIGENCE, SKILLS};
 use crate::chargen;
 use crate::combat::setting;
 use crate::functions::actor;
@@ -143,7 +143,8 @@ pub fn advance(g: &mut Game) -> i32 {
 /// [observed: the owner's screenshots of the level-up menu list the thirteen of the
 /// tag-skill menu in the same order], and every skill except Survival in Fallout 3.
 pub fn menu_skills(g: &Game) -> Vec<u16> {
-    let mut skills: Vec<u16> = SKILLS.filter(|&c| is_active_skill(c, g.is_fallout3())).collect();
+    let merge_bg = merge_big_guns_active(g);
+    let mut skills: Vec<u16> = SKILLS.filter(|&c| is_active_skill_merged(c, g.is_fallout3(), merge_bg)).collect();
     skills.sort_by_key(|&c| chargen::skill_name(g, c).to_lowercase());
     skills
 }

@@ -155,6 +155,7 @@ pub fn fill(m: &mut MenuModel, book: &Trade, name: &str, mine: &[Line], world: &
         sells: None,
         withheld: Vec::new(),
         mult_set: [None; 2],
+        price_perk_mults: [1.0, 1.0],
         also_from: Vec::new(),
     };
     let mut changed = false;

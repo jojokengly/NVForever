@@ -80,6 +80,7 @@ impl Game<'_> {
             return 0.0;
         }
         COMPANION_NERVE_PER_CHARISMA * crate::functions::actor_value_capped(self, FormId::PLAYER_REF, crate::actor_values::CHARISMA)
+            + crate::dual_bobbleheads::active_bobblehead_bonuses(self).companion_nerve_bonus
     }
 
     /// The player's teammates, sorted by FormID.

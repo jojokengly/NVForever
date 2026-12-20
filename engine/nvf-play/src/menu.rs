@@ -505,7 +505,18 @@ pub(crate) fn open_menus(
             // there (#6167); not its own still where they were placed.
             let factions = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| rt.game.allow_sell_factions(merchant)).unwrap_or_default();
             let also_from = model::owned_stock(&sim.world, merchant, stock, &factions);
+            let barter_bobble = script
+                .as_deref()
+                .and_then(|s| s.rt.as_ref())
+                .map(|rt| {
+                    let b = fnv_game::dual_bobbleheads::active_bobblehead_bonuses(&rt.game);
+                    (b.buy_price_mult as f32, b.sell_price_mult as f32)
+                })
+                .unwrap_or((1.0, 1.0));
             MenuModel::open_barter(&mut sim.world, merchant, stock, model::CAPS, skill, b.discount).and_then(|mut m| {
+                if (barter_bobble.0 - 1.0).abs() > f32::EPSILON || (barter_bobble.1 - 1.0).abs() > f32::EPSILON {
+                    m.set_price_perk_mults(&mut sim.world, barter_bobble.0, barter_bobble.1)?;
+                }
                 if !barter_hidden.is_empty() {
                     m.set_barter_hidden(&mut sim.world, barter_hidden)?;
                 }

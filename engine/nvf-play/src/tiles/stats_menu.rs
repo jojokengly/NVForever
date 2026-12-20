@@ -2083,7 +2083,7 @@ fn pass(p: &mut StatsPage<'_>, late: bool) -> Option<Result<TileId, String>> {
     let Some(snap) = p.prepared.as_deref().and_then(|x| x.snap.as_ref()) else {
         return late.then(|| Err("nothing to show yet".to_string()));
     };
-    let is_fo3 = game.is_fallout3();
+    let is_fo3 = game.data.is_fallout3();
     // What the page does to the view (the bound) is no new look for the hand-built page.
     let view = p.view.as_mut()?.bypass_change_detection();
     Some(page_for(&mut game.ui_tree, snap, view, tab, device, late, &mut p.tiles, &mut p.fonts, is_fo3))
@@ -2129,7 +2129,7 @@ pub(crate) fn settle(mut p: StatsPage) {
         Some(Err(reason)) => {
             let line = format!("{STATS_MENU} drawn by hand: {reason}");
             if p.tiles.written.fallbacks.insert(line.clone()) {
-                let is_fo3 = p.script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.is_fallout3());
+                let is_fo3 = p.script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.data.is_fallout3());
                 if is_fo3 && fo3_missing_fnv_tile(&reason) {
                     debug!("{line}");
                 } else {
@@ -4535,8 +4535,15 @@ mod tests {
 
         let mut v = view();
         let mut t = status_tiles();
-        let s = status_snap();
+        let mut s = status_snap();
         page_for(&mut ui, &s, &mut v, STATUS_TAB, true, true, &mut t, &mut TestFonts, true).unwrap();
+        // Dual-wasteland HardcoreInDC uses FO3's XML (no stats_H20/FOD/SLP_button tiles):
+        // must render cleanly with 3 status pages and zero missing-tile errors.
+        s.hardcore = true;
+        v.set_status_pages(6);
+        v.status = 4;
+        page_for(&mut ui, &s, &mut v, STATUS_TAB, true, true, &mut t, &mut TestFonts, true).unwrap();
+        assert_eq!(v.status, 2, "FO3 XML without Hardcore sub-buttons clamps status pages to 3");
 
         let mut gv = StatsView::with_lens([0, 7, 13, 2, 2]);
         let mut gt = StatsTiles::default();

@@ -362,6 +362,10 @@ pub fn intercept_bobblehead_pickup(g: &mut Game, form_id: FormId) -> BobbleheadP
         false
     };
 
+    if !already_had && entry.perk_id.0 == BOBBLEHEAD_PERK_BASE {
+        crate::functions::actor::sync_carry(g, FormId::PLAYER_REF, av::CARRY_WEIGHT);
+    }
+
     BobbleheadPickupOutcome::GrantedPerk {
         perk_id: entry.perk_id,
         perk_edid: entry.perk_edid,
@@ -509,4 +513,99 @@ pub fn active_bobblehead_bonuses(g: &Game) -> BobbleheadBonuses {
         return BobbleheadBonuses::default();
     }
     bobblehead_bonuses(&g.player.perks)
+}
+
+/// Whether the Charisma Bobblehead passive is active, waiving FO3 companion recruitment
+/// Karma restrictions in `BobbleheadMode::TtwPerks`.
+pub fn ignores_companion_karma(g: &Game) -> bool {
+    active_bobblehead_bonuses(g).ignore_companion_karma
+}
+
+fn weapon_is_heavy(g: &Game, weapon: FormId, raw_skill: Option<u16>) -> bool {
+    if raw_skill == Some(av::BIG_GUNS) {
+        return true;
+    }
+    let weight = g.world.forms.get(weapon).and_then(|b| match &b.data {
+        fnv_sim::forms::BaseData::Item(it) => it.weight,
+        _ => None,
+    });
+    weight.is_some_and(|w| w >= crate::perks::HEAVY_WEAPON_WEIGHT)
+}
+
+/// Synthetic perk entry operations supplied by collected TTW Bobblehead perks for
+/// `actor` at perk entry `point`. Strictly empty outside `BobbleheadMode::TtwPerks` or
+/// for non-player actors.
+pub fn bobblehead_entry_ops(
+    g: &Game,
+    actor: FormId,
+    point: u8,
+    tabs: &[Option<FormId>],
+) -> Vec<(FormId, crate::perks::Op)> {
+    use crate::perks::{self as p, Op};
+    if actor != FormId::PLAYER_REF {
+        return Vec::new();
+    }
+    let Some(rules) = g.dual_rules() else {
+        return Vec::new();
+    };
+    if rules.bobblehead_mode != BobbleheadMode::TtwPerks {
+        return Vec::new();
+    }
+    let b = bobblehead_bonuses(&g.player.perks);
+    let mut out = Vec::new();
+    let weapon = tabs.first().copied().flatten().filter(|f| f.0 != 0);
+    let raw_skill = weapon.and_then(|w| {
+        let base_w = g.unclone(w);
+        g.data.weapon_skills.get(&base_w).map(|&s| s as u16)
+    });
+    let heavy = weapon.is_some_and(|w| weapon_is_heavy(g, g.unclone(w), raw_skill));
+
+    match point {
+        p::GET_MAX_CARRY_WEIGHT => {
+            if b.carry_weight != 0.0 {
+                out.push((FormId(BOBBLEHEAD_PERK_BASE), Op::Add(b.carry_weight)));
+            }
+        }
+        p::CALCULATE_GUN_SPREAD => {
+            if b.spread_mult != 1.0 {
+                out.push((FormId(BOBBLEHEAD_PERK_BASE + 1), Op::Mul(b.spread_mult)));
+            }
+        }
+        p::MODIFY_DAMAGE_THRESHOLD_DEFENDER => {
+            if b.bonus_dt != 0.0 && rules.armor_formula == fnv_install::ArmorFormulaMode::HybridDtDr {
+                out.push((FormId(BOBBLEHEAD_PERK_BASE + 2), Op::Add(b.bonus_dt)));
+            }
+        }
+        p::CALCULATE_MY_CRITICAL_HIT_CHANCE => {
+            if b.crit_chance_bonus != 0.0 {
+                out.push((FormId(BOBBLEHEAD_PERK_BASE + 6), Op::Add(b.crit_chance_bonus)));
+            }
+        }
+        p::CALCULATE_WEAPON_DAMAGE => {
+            if b.heavy_weapon_damage_mult != 1.0 && heavy {
+                out.push((FormId(BOBBLEHEAD_PERK_BASE + 8), Op::Mul(b.heavy_weapon_damage_mult)));
+            }
+            if b.explosive_damage_mult != 1.0 && raw_skill == Some(av::EXPLOSIVES) {
+                out.push((FormId(BOBBLEHEAD_PERK_BASE + 10), Op::Mul(b.explosive_damage_mult)));
+            }
+            if b.gun_damage_mult != 1.0 && raw_skill == Some(av::GUNS) && !heavy {
+                out.push((FormId(BOBBLEHEAD_PERK_BASE + 16), Op::Mul(b.gun_damage_mult)));
+            }
+        }
+        p::CALCULATE_MY_CRITICAL_HIT_DAMAGE => {
+            if b.energy_crit_damage_mult != 1.0 && raw_skill == Some(av::ENERGY_WEAPONS) {
+                out.push((FormId(BOBBLEHEAD_PERK_BASE + 9), Op::Mul(b.energy_crit_damage_mult)));
+            }
+            if b.unarmed_crit_damage_mult != 1.0
+                && (raw_skill == Some(av::UNARMED) || weapon == Some(FormId(0x0000_01F4)))
+            {
+                out.push((FormId(BOBBLEHEAD_PERK_BASE + 19), Op::Mul(b.unarmed_crit_damage_mult)));
+            }
+        }
+        p::MODIFY_ITEM_DAMAGE if b.gear_wear_mult != 1.0 => {
+            out.push((FormId(BOBBLEHEAD_PERK_BASE + 14), Op::Mul(b.gear_wear_mult)));
+        }
+        _ => {}
+    }
+    out
 }

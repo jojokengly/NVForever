@@ -277,7 +277,8 @@ impl TagSheet {
     /// opening) tagged [observed: layer5-captures.md §10.3, VCG01Test tags three skills
     /// before stage 90 opens the menu].
     pub fn of_player(g: &Game) -> TagSheet {
-        let mut skills: Vec<u16> = SKILLS.filter(|&c| av::is_active_skill(c, g.is_fallout3())).collect();
+        let merge_bg = av::merge_big_guns_active(g);
+        let mut skills: Vec<u16> = SKILLS.filter(|&c| av::is_active_skill_merged(c, g.is_fallout3(), merge_bg)).collect();
         skills.sort_by_key(|&c| skill_name(g, c).to_lowercase());
         let tagged = g.player.tag_skills.iter().copied().filter(|c| skills.contains(c)).collect();
         TagSheet { skills, tagged, count: TAG_COUNT, locked: BTreeSet::new() }

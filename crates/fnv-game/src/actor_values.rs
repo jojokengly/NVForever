@@ -96,6 +96,71 @@ pub const SKILLS: std::ops::RangeInclusive<u16> = BARTER..=UNARMED;
 pub fn is_active_skill(code: u16, is_fallout3: bool) -> bool {
     SKILLS.contains(&code) && if is_fallout3 { code != SURVIVAL } else { code != BIG_GUNS }
 }
+
+/// Whether `BigGunsMode::MergeTtw` is active on `g` (always `false` outside dual-wasteland
+/// mode and under the default `BigGunsMode::Keep`).
+pub fn merge_big_guns_active(g: &crate::game::Game) -> bool {
+    g.dual_rules().is_some_and(|r| r.big_guns_mode == fnv_install::BigGunsMode::MergeTtw)
+}
+
+/// Like [`is_active_skill`], additionally hiding `BIG_GUNS` (33) when
+/// `BigGunsMode::MergeTtw` is active in dual-wasteland mode.
+pub fn is_active_skill_merged(code: u16, is_fallout3: bool, merge_big_guns: bool) -> bool {
+    if merge_big_guns && code == BIG_GUNS {
+        return false;
+    }
+    is_active_skill(code, is_fallout3)
+}
+
+/// Route a `BIG_GUNS` weapon skill check to `EXPLOSIVES`, `ENERGY_WEAPONS`, or `GUNS`
+/// when `merge_big_guns` (`BigGunsMode::MergeTtw`) is active. Returns `code` unchanged
+/// otherwise.
+pub fn reroute_big_guns_skill(
+    code: u16,
+    merge_big_guns: bool,
+    edid: Option<&str>,
+    name: Option<&str>,
+    has_explosion: bool,
+) -> u16 {
+    if !merge_big_guns || code != BIG_GUNS {
+        return code;
+    }
+    let ed = edid.unwrap_or("").to_ascii_lowercase();
+    let nm = name.unwrap_or("").to_ascii_lowercase();
+    let matches_any = |keys: &[&str]| keys.iter().any(|k| ed.contains(k) || nm.contains(k));
+    if has_explosion
+        || matches_any(&[
+            "fatman",
+            "fat man",
+            "missile",
+            "rocket",
+            "grenade",
+            "redglare",
+            "red glare",
+            "mercy",
+            "thump",
+            "nuka",
+            "explos",
+        ])
+    {
+        return EXPLOSIVES;
+    }
+    if matches_any(&[
+        "gatlinglaser",
+        "gatling laser",
+        "flamer",
+        "incinerator",
+        "tesla",
+        "plasma",
+        "laser",
+        "alien",
+        "gauss",
+        "holorifle",
+    ]) {
+        return ENERGY_WEAPONS;
+    }
+    GUNS
+}
 /// The limb-condition codes, Perception Condition to Brain Condition.
 pub const LIMB_CONDITIONS: std::ops::RangeInclusive<u16> = 25..=BRAIN_CONDITION;
 

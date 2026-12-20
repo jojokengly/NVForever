@@ -946,6 +946,7 @@ pub(crate) mod tests {
             sells: None,
             withheld: Default::default(),
             mult_set: Default::default(),
+            price_perk_mults: [1.0, 1.0],
             hidden: Default::default(),
             also_from: vec![also_from],
         });
@@ -1077,6 +1078,7 @@ pub(crate) mod tests {
             sells: None,
             withheld: Default::default(),
             mult_set: Default::default(),
+            price_perk_mults: [1.0, 1.0],
             hidden: Default::default(),
             also_from: Vec::new(),
         });

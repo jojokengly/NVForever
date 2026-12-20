@@ -4483,10 +4483,17 @@ fn attacker(mut script: Option<&mut ScriptState>, sim: &mut SimState, rules: &Ru
     use fnv_game::actor_values as avs;
     let d = Attacker::default();
     let skill = w.skill.as_deref();
+    let merge_bg = script
+        .as_deref()
+        .and_then(|s| s.rt.as_ref())
+        .is_some_and(|rt| fnv_game::actor_values::merge_big_guns_active(&rt.game));
     let mut av = |code: u16, or: f32| actor_av(script.as_deref_mut(), sim, p, code).unwrap_or(or);
     let (left, right) = (av(fnv_game::combat::LEFT_ARM, 100.0) <= 0.0, av(fnv_game::combat::RIGHT_ARM, 100.0) <= 0.0);
     let (strength, luck, unarmed_skill) = (av(avs::STRENGTH, d.strength), av(avs::LUCK, d.luck), av(avs::UNARMED, d.unarmed_skill));
-    let skill = skill.and_then(fnv_game::functions::av_by_name).map_or(d.skill, |code| av(code, d.skill));
+    let skill = skill
+        .and_then(fnv_game::functions::av_by_name)
+        .map(|code| fnv_game::actor_values::reroute_big_guns_skill(code, merge_bg, w.edid.as_deref(), w.name.as_deref(), false))
+        .map_or(d.skill, |code| av(code, d.skill));
     let melee = damage::melee_damage_av(rules, strength);
     let unarmed = damage::unarmed_damage_av(rules, unarmed_skill);
     let crit = rules.crit_luck_base + rules.crit_luck_mult * luck;
@@ -4553,6 +4560,34 @@ fn perk_op(op: fnv_game::perks::Op) -> damage::PerkOp {
         Op::Mul(x) => damage::PerkOp::Mul(x as f32),
         Op::Abs => damage::PerkOp::Abs,
         Op::NegAbs => damage::PerkOp::NegAbs,
+    }
+}
+
+fn push_bobblehead_hit_perks(
+    script: Option<&ScriptState>,
+    attacker: FormId,
+    is_melee_power_attack: bool,
+    is_sneak_attack: bool,
+    ap: &mut damage::EntryOps,
+) {
+    if attacker != FormId::PLAYER_REF {
+        return;
+    }
+    let Some(rt) = script.and_then(|s| s.rt.as_ref()) else { return };
+    let b = fnv_game::dual_bobbleheads::active_bobblehead_bonuses(&rt.game);
+    if is_melee_power_attack && b.melee_power_attack_mult != 1.0 {
+        ap.0.push((
+            fnv_game::perks::CALCULATE_WEAPON_DAMAGE,
+            damage::PerkOp::Mul(b.melee_power_attack_mult as f32),
+            "Melee Weapons Bobblehead".into(),
+        ));
+    }
+    if is_sneak_attack && b.sneak_crit_damage_mult != 1.0 {
+        ap.0.push((
+            fnv_game::perks::CALCULATE_MY_CRITICAL_HIT_DAMAGE,
+            damage::PerkOp::Mul(b.sneak_crit_damage_mult as f32),
+            "Sneak Bobblehead".into(),
+        ));
     }
 }
 
@@ -5679,9 +5714,16 @@ pub(crate) fn target_armor_for_zone(c: &Combat, mut script: Option<&mut ScriptSt
     };
     // The actor's own Damage Threshold (76) and Damage Resistance (18) actor values:
     // nothing until a script changes them (abilities are not applied yet).
+    let bobble_dr = if target == FormId::PLAYER_REF && !hybrid_mode {
+        script.as_deref().and_then(|s| s.rt.as_ref()).map_or(0.0, |rt| {
+            fnv_game::dual_bobbleheads::active_bobblehead_bonuses(&rt.game).bonus_dr as f32
+        })
+    } else {
+        0.0
+    };
     let own_dt = actor_av(script.as_deref_mut(), sim, target, 76).unwrap_or(0.0);
     let own_dr = actor_av(script, sim, target, 18).unwrap_or(0.0);
-    (dt + own_dt, dr + own_dr)
+    (dt + own_dt, dr + own_dr + bobble_dr)
 }
 
 /// `target`'s value, in percent, of the resistance weapon `w`'s damage type names
@@ -5790,7 +5832,8 @@ pub fn vats_outcome_estimate(
         a.sneaking = false;
     }
     let h = HitInput { weapon: &w, projectiles: 1, condition: item_condition(sim, shooter, q.weapon), ammo_effects: &[], part: hit_part, power: q.power };
-    let (ap, tp) = hit_perks(script.as_deref_mut(), sim, shooter, q.weapon, Some(t));
+    let (mut ap, tp) = hit_perks(script.as_deref_mut(), sim, shooter, q.weapon, Some(t));
+    push_bobblehead_hit_perks(script.as_deref(), shooter, c.melee && q.power > 1.0, a.sneaking, &mut ap);
     let (hit_dt, hit_dr) = target_armor_for_zone(c, script.as_deref_mut(), sim, t, Some(Zone::of(bp.as_ref())));
     let resist = target_resist(script.as_deref_mut(), sim, t, &w);
     let nerve = companion_nerve(script.as_deref_mut(), sim, t);
@@ -5908,8 +5951,11 @@ fn wear_armor(c: &Combat, script: Option<&mut ScriptState>, sim: &mut SimState, 
     if struck.is_empty() || through <= 0.0 {
         return;
     }
+    let wear_mult = script.as_deref().and_then(|s| s.rt.as_ref()).map_or(1.0, |rt| {
+        fnv_game::dual_bobbleheads::active_bobblehead_bonuses(&rt.game).gear_wear_mult as f32
+    });
     let total_dt = target_armor(c, script, sim, target).0;
-    let points = condition::armor_wear(&c.rules, through, total_dt) / struck.len() as f32;
+    let points = (condition::armor_wear(&c.rules, through, total_dt) / struck.len() as f32) * wear_mult;
     for item in struck {
         let health = c.forms.item_health(item);
         let points = condition::armor_wear_capped(&c.rules, points, health);
@@ -7251,7 +7297,8 @@ fn melee(
             }
             let h = HitInput { weapon: &w, projectiles: 1, condition: weapon_condition, ammo_effects: &[], part, power: power_mult };
             let roll = vats.as_deref_mut().and_then(|v| v.take_melee_crit_roll(target)).unwrap_or_else(|| c.rng.next_f32());
-            let (ap, tp) = hit_perks(script.as_deref_mut(), &mut sim, FormId::PLAYER_REF, id, Some(target));
+            let (mut ap, tp) = hit_perks(script.as_deref_mut(), &mut sim, FormId::PLAYER_REF, id, Some(target));
+            push_bobblehead_hit_perks(script.as_deref(), FormId::PLAYER_REF, power.is_some(), a.sneaking, &mut ap);
             if hit.part == Some(WEAPON_PART) {
                 let d = damage::hit(&c.rules, &c.tuning, &h, &a, &Target::default(), &ap, &NoPerks, roll);
                 strike_weapon(&c.forms, &mut sim, &mut stats, hud.as_deref_mut(), &mut broken, script.as_deref_mut(), &parts, target, d.raw, hit.point);
@@ -9163,7 +9210,8 @@ fn fly(
         stats.actor_hits += 1;
         let target = if actor == PLAYER { FormId::PLAYER_REF } else { FormId(actor as u32) };
         // A shot on the weapon the actor holds wears the weapon, not the actor (§17).
-        let (ap, tp) = hit_perks(script.as_deref_mut(), &mut sim, shooter, id, Some(target));
+        let (mut ap, tp) = hit_perks(script.as_deref_mut(), &mut sim, shooter, id, Some(target));
+        push_bobblehead_hit_perks(script.as_deref(), shooter, false, a.sneaking, &mut ap);
         if p.part == Some(WEAPON_PART) {
             let d = damage::hit(&c.rules, &c.tuning, &h, &a, &Target::default(), &ap, &NoPerks, roll);
             strike_weapon(&c.forms, &mut sim, &mut stats, hud.as_deref_mut(), &mut effects.3, script.as_deref_mut(), &parts, target, d.raw, p.point);
