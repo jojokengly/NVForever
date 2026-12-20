@@ -198,6 +198,11 @@ pub struct GameConfig {
     /// linked) [design]. `None` preserves single-game FO3 / FNV level caps unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dual_max_level: Option<i32>,
+    /// Optional Native TTW Wave 2 granular ruleset configuration [design]. `None` in
+    /// single-game FNV, single-game FO3, and classic MPI TTW runs so every Wave 2
+    /// branch short-circuits cleanly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dual_rules: Option<fnv_install::DualWastelandRules>,
 }
 
 fn yes() -> bool {
@@ -206,7 +211,7 @@ fn yes() -> bool {
 
 impl Default for GameConfig {
     fn default() -> Self {
-        GameConfig { frame_seconds: 1.0 / 60.0, strict: false, trace_locals: false, seed: 0, max_steps: 100_000, modal_message_boxes: true, package_interval: None, goodbye_at_once: false, answer_ok_boxes: false, fast_silent_voice: false, resolve_scripted_dismemberment: false, unified_fnv_rules: false, dual_max_level: None }
+        GameConfig { frame_seconds: 1.0 / 60.0, strict: false, trace_locals: false, seed: 0, max_steps: 100_000, modal_message_boxes: true, package_interval: None, goodbye_at_once: false, answer_ok_boxes: false, fast_silent_voice: false, resolve_scripted_dismemberment: false, unified_fnv_rules: false, dual_max_level: None, dual_rules: None }
     }
 }
 
@@ -4159,6 +4164,12 @@ impl<'a> Game<'a> {
     /// ESM/BSA files check `self.data.is_fallout3()` directly.
     pub fn is_fallout3(&self) -> bool {
         self.data.is_fallout3() && !self.cfg.unified_fnv_rules
+    }
+
+    /// Granular Native TTW Wave 2 ruleset configuration, or `None` outside dual-wasteland
+    /// sessions (single-game FNV, single-game FO3, and classic MPI TTW).
+    pub fn dual_rules(&self) -> Option<&fnv_install::DualWastelandRules> {
+        self.cfg.dual_rules.as_ref()
     }
 
     pub fn new(data: &'a GameData, mut world: World<'a>, cfg: GameConfig) -> Game<'a> {

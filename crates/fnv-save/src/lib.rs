@@ -26,16 +26,19 @@ pub mod passport;
 
 pub use passport::{
     default_arrival, dual_passport_path, dual_returning_path, dual_save_path, dual_stash_path,
-    is_cross_game_companion_base, is_cross_game_companion_ref, is_cross_game_form,
-    new_playthrough_id, read_passport, read_returning_companions, read_stash,
+    is_crafting_form, is_cross_game_companion_base, is_cross_game_companion_ref,
+    is_cross_game_form, is_dual_wasteland_base_form, is_reserved_dual_form, is_rpg_form,
+    is_transit_form, new_playthrough_id, read_passport, read_returning_companions, read_stash,
     validate_playthrough_id, wasteland_save_filename, write_passport, write_returning_companions,
     write_stash, ArrivalSpot, CharacterPassport, CrossGameCompanionBinding,
     CrossGameCompanionsSection, CrossGameItemBinding, CrossGameItemsSection, CrossWastelandStash,
-    DualWastelandHeader, PortableArmorData, PortableCompanion, PortableItem, PortableItemKind,
-    PortablePerk, PortableWeaponData, ReturningCompanion, CROSS_GAME_COMPANION_BASE,
+    DualWastelandHeader, PassportChallenge, PassportReputation, PortableArmorData,
+    PortableCompanion, PortableItem, PortableItemKind, PortablePerk, PortableWeaponData,
+    ReturningCompanion, CRAFTING_FORM_END, CRAFTING_FORM_START, CROSS_GAME_COMPANION_BASE,
     CROSS_GAME_COMPANION_END, CROSS_GAME_COMPANION_REF_BASE, CROSS_GAME_COMPANION_REF_END,
     CROSS_GAME_FORM_BASE, CROSS_GAME_FORM_END, MAX_CROSS_GAME_COMPANIONS, MAX_CROSS_GAME_ITEMS,
-    PASSPORT_FORMAT,
+    PASSPORT_FORMAT, RESERVED_FORM_END, RESERVED_FORM_START, RPG_FORM_END, RPG_FORM_START,
+    TRANSIT_FORM_END, TRANSIT_FORM_START,
 };
 
 use serde::{Deserialize, Serialize};
@@ -1478,8 +1481,7 @@ impl PluginRemap {
         if id == 0
             || index == DYNAMIC_INDEX
             || is_codemod_runtime_form(id)
-            || is_cross_game_form(id)
-            || is_cross_game_companion_base(id)
+            || is_dual_wasteland_base_form(id)
         {
             return Remapped::Kept(id);
         }
@@ -1505,8 +1507,7 @@ impl PluginRemap {
 pub fn is_gone(id: u32) -> bool {
     (id >> 24) as u8 == GONE_INDEX
         && !is_codemod_runtime_form(id)
-        && !is_cross_game_form(id)
-        && !is_cross_game_companion_base(id)
+        && !is_dual_wasteland_base_form(id)
 }
 
 /// What [`remap_json`] did.

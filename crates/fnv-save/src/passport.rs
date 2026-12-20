@@ -10,7 +10,7 @@
 //! the destination wasteland.
 
 use crate::{SaveError, EXTENSION};
-use fnv_install::{guard_write, DualRuleset, EngineHome, GameKind};
+use fnv_install::{guard_write, DualRuleset, EngineHome, GameKind, MojaveFirstArrival};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -21,14 +21,31 @@ use std::path::{Path, PathBuf};
 pub const PASSPORT_FORMAT: &str = "nvf.passport/1";
 
 /// Dedicated collision-free engine-local FormID window for Native TTW cross-game portable
-/// items (`[CROSS_GAME_FORM_BASE, CROSS_GAME_FORM_END)` = 57,344 IDs), strictly disjoint
+/// items (`[CROSS_GAME_FORM_BASE, CROSS_GAME_FORM_END)` = 40,960 IDs), strictly disjoint
 /// from plugin indices (`0x00..=0xFD`), `CLONE_BASE`, `COMPILED_BASE`, `TEMP_REF_BASE`
-/// low slots, cross-game companions (`0xFE7D_E000..0xFE7E_0000`), `BULLET_SNAP_SOUND_BASE`
-/// (`0xFE7E_0000`), `CAMERA_OVERLAY_BASE` (`0xFE7F_0000`), `CODEMOD_RUNTIME_FORM_BASE`
-/// (`0xFE7F_8000`), `LAMBDA_BASE`, and `FormId::FIRST_DYNAMIC` [design].
+/// low slots, Wave 2 synthetic sub-windows (`0xFE7D_A000..0xFE7D_E000`), cross-game
+/// companions (`0xFE7D_E000..0xFE7E_0000`), `BULLET_SNAP_SOUND_BASE` (`0xFE7E_0000`),
+/// `CAMERA_OVERLAY_BASE` (`0xFE7F_0000`), `CODEMOD_RUNTIME_FORM_BASE` (`0xFE7F_8000`),
+/// `LAMBDA_BASE`, and `FormId::FIRST_DYNAMIC` [design].
 pub const CROSS_GAME_FORM_BASE: u32 = 0xFE7D_0000;
 /// Exclusive upper bound of the Native TTW cross-game item FormID window [design].
-pub const CROSS_GAME_FORM_END: u32 = 0xFE7D_E000;
+pub const CROSS_GAME_FORM_END: u32 = 0xFE7D_A000;
+/// Collision-free base FormID window for W2-A engine-placed Transit Stations, Doors,
+/// Ticket Terminals & Props (4,096 slots) [design].
+pub const TRANSIT_FORM_START: u32 = 0xFE7D_A000;
+pub const TRANSIT_FORM_END: u32 = 0xFE7D_B000;
+/// Collision-free base FormID window for W2-C cross-wasteland synthetic Recipes (`RCPE`),
+/// Categories (`RCCT`), Reloading Benches & Campfires (4,096 slots) [design].
+pub const CRAFTING_FORM_START: u32 = 0xFE7D_B000;
+pub const CRAFTING_FORM_END: u32 = 0xFE7D_C000;
+/// Collision-free base FormID window for W2-B/W2-D synthetic Companion Perks, Bobblehead
+/// Perks, Cross-Wasteland Challenges & Shared Dropbox Containers (4,096 slots) [design].
+pub const RPG_FORM_START: u32 = 0xFE7D_C000;
+pub const RPG_FORM_END: u32 = 0xFE7D_D000;
+/// Reserved collision-free base FormID window for future Native TTW / DLC expansion
+/// (4,096 slots) [design].
+pub const RESERVED_FORM_START: u32 = 0xFE7D_D000;
+pub const RESERVED_FORM_END: u32 = 0xFE7D_E000;
 /// Collision-free base FormID window for cross-wasteland companion base forms (`NPC_`/`CREA`,
 /// 4,096 slots) [design].
 pub const CROSS_GAME_COMPANION_BASE: u32 = 0xFE7D_E000;
@@ -52,9 +69,35 @@ pub const fn is_cross_game_form(id: u32) -> bool {
     id >= CROSS_GAME_FORM_BASE && id < CROSS_GAME_FORM_END
 }
 
+/// Returns `true` if `id` lies in the W2-A transit FormID sub-window.
+pub const fn is_transit_form(id: u32) -> bool {
+    id >= TRANSIT_FORM_START && id < TRANSIT_FORM_END
+}
+
+/// Returns `true` if `id` lies in the W2-C crafting FormID sub-window.
+pub const fn is_crafting_form(id: u32) -> bool {
+    id >= CRAFTING_FORM_START && id < CRAFTING_FORM_END
+}
+
+/// Returns `true` if `id` lies in the W2-B/W2-D RPG FormID sub-window.
+pub const fn is_rpg_form(id: u32) -> bool {
+    id >= RPG_FORM_START && id < RPG_FORM_END
+}
+
+/// Returns `true` if `id` lies in the reserved Native TTW FormID sub-window.
+pub const fn is_reserved_dual_form(id: u32) -> bool {
+    id >= RESERVED_FORM_START && id < RESERVED_FORM_END
+}
+
 /// Returns `true` if `id` lies in the Native TTW cross-game companion base range.
 pub const fn is_cross_game_companion_base(id: u32) -> bool {
     id >= CROSS_GAME_COMPANION_BASE && id < CROSS_GAME_COMPANION_END
+}
+
+/// Returns `true` if `id` lies in any Native TTW engine-local base FormID window
+/// (`0xFE7D_0000..0xFE7D_F000`).
+pub const fn is_dual_wasteland_base_form(id: u32) -> bool {
+    id >= CROSS_GAME_FORM_BASE && id < CROSS_GAME_COMPANION_END
 }
 
 /// Returns `true` if `id` lies in the Native TTW cross-game companion world-ref range.
@@ -386,6 +429,47 @@ impl CrossWastelandStash {
     }
 }
 
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+fn is_zero_f32(v: &f32) -> bool {
+    *v == 0.0
+}
+
+fn is_zero_f64(v: &f64) -> bool {
+    *v == 0.0
+}
+
+/// Portable challenge progress mirroring `fnv_game::game::ChallengeState`, keyed by
+/// challenge EditorID in [`CharacterPassport::challenges`] [design].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PassportChallenge {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unlocked: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub completed: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub not_recurring: bool,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub progress: u32,
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub carry: f64,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub times: u32,
+}
+
+/// Portable faction reputation entry mirroring `fnv_game::game::PlayerState::reputation`
+/// (`[infamy, fame]`), keyed by reputation EditorID in
+/// [`CharacterPassport::mojave_reputations`] [design].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct PassportReputation {
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub infamy: f64,
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub fame: f64,
+}
+
 /// Full portable player state transferred between the Capital Wasteland (`Fallout3`) and
 /// Mojave Wasteland (`FalloutNV`) during Native TTW transit [design].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -448,6 +532,30 @@ pub struct CharacterPassport {
     /// Game days to advance on arrival for cross-country rail travel (`0.0` for instant).
     #[serde(default)]
     pub train_travel_days: f32,
+    /// Whether the player holds a paid or hacked cross-country rail pass (W2-A).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rail_pass: bool,
+    /// Whether the player has visited the Mojave Wasteland at least once (W2-A).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub visited_mojave: bool,
+    /// Whether the player has visited the Capital Wasteland at least once (W2-A).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub visited_capital: bool,
+    /// Selected first-visit Mojave arrival mode (W2-A).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arrival_mode: Option<MojaveFirstArrival>,
+    /// Years to skip on the first DC -> Mojave rail trip (`0.0` for no year skip, W2-A).
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub travel_years_skip: f32,
+    /// Learned Fallout 3 schematic tiers keyed by schematic name/EditorID (W2-C).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fo3_schematics: BTreeMap<String, u8>,
+    /// Cross-wasteland challenge progress keyed by challenge EditorID (W2-D).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub challenges: BTreeMap<String, PassportChallenge>,
+    /// Mojave faction reputations keyed by `REPU` EditorID (W2-D).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mojave_reputations: BTreeMap<String, PassportReputation>,
     #[serde(default)]
     pub saved_unix: u64,
 }
@@ -482,6 +590,14 @@ impl CharacterPassport {
             companions: Vec::new(),
             hardcore: None,
             train_travel_days: 0.0,
+            rail_pass: false,
+            visited_mojave: false,
+            visited_capital: false,
+            arrival_mode: None,
+            travel_years_skip: 0.0,
+            fo3_schematics: BTreeMap::new(),
+            challenges: BTreeMap::new(),
+            mojave_reputations: BTreeMap::new(),
             saved_unix: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs()),
@@ -838,5 +954,96 @@ mod tests {
         assert!(validate_cross_game_items_section(&dup_item).is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave2_form_windows_are_disjoint_and_preserved_by_remap() {
+        const {
+            assert!(CROSS_GAME_FORM_BASE < CROSS_GAME_FORM_END);
+            assert!(CROSS_GAME_COMPANION_BASE < CROSS_GAME_COMPANION_END);
+            assert!(CROSS_GAME_COMPANION_REF_BASE < CROSS_GAME_COMPANION_REF_END);
+            assert!(MAX_CROSS_GAME_ITEMS <= (CROSS_GAME_FORM_END - CROSS_GAME_FORM_BASE) as usize);
+        }
+        assert_eq!(CROSS_GAME_FORM_END, TRANSIT_FORM_START);
+        assert_eq!(TRANSIT_FORM_END, CRAFTING_FORM_START);
+        assert_eq!(CRAFTING_FORM_END, RPG_FORM_START);
+        assert_eq!(RPG_FORM_END, RESERVED_FORM_START);
+        assert_eq!(RESERVED_FORM_END, CROSS_GAME_COMPANION_BASE);
+
+        assert!(is_cross_game_form(CROSS_GAME_FORM_BASE));
+        assert!(!is_cross_game_form(TRANSIT_FORM_START));
+        assert!(is_transit_form(TRANSIT_FORM_START));
+        assert!(is_transit_form(TRANSIT_FORM_END - 1));
+        assert!(!is_transit_form(CRAFTING_FORM_START));
+        assert!(is_crafting_form(CRAFTING_FORM_START));
+        assert!(is_rpg_form(RPG_FORM_START));
+        assert!(is_reserved_dual_form(RESERVED_FORM_START));
+        assert!(is_cross_game_companion_base(CROSS_GAME_COMPANION_BASE));
+        assert!(!is_dual_wasteland_base_form(CROSS_GAME_COMPANION_END));
+
+        let pe = |name: &str| crate::PluginEntry { name: name.into(), size: 0 };
+        let remap = crate::PluginRemap::new(
+            &[pe("FalloutNV.esm"), pe("OldMod.esp")],
+            &[pe("FalloutNV.esm"), pe("NewMod.esp"), pe("OldMod.esp")],
+        );
+        for id in [
+            CROSS_GAME_FORM_BASE,
+            TRANSIT_FORM_START,
+            CRAFTING_FORM_START,
+            RPG_FORM_START,
+            RESERVED_FORM_START,
+            CROSS_GAME_COMPANION_BASE,
+        ] {
+            assert!(is_dual_wasteland_base_form(id));
+            assert_eq!(remap.form(id), crate::Remapped::Kept(id));
+            assert!(!crate::is_gone(id));
+        }
+    }
+
+    #[test]
+    fn passport_wave1_json_backwards_compat_and_wave2_fields_roundtrip() {
+        let wave1_json = serde_json::json!({
+            "format": PASSPORT_FORMAT,
+            "playthrough_id": "dw-w1-legacy",
+            "origin": "fallout3",
+            "destination": "fallout_n_v",
+            "level": 12,
+            "special": [5, 5, 5, 5, 5, 5, 5]
+        });
+        let legacy: CharacterPassport = serde_json::from_value(wave1_json).unwrap();
+        assert!(!legacy.rail_pass);
+        assert!(!legacy.visited_mojave);
+        assert!(!legacy.visited_capital);
+        assert_eq!(legacy.arrival_mode, None);
+        assert_eq!(legacy.travel_years_skip, 0.0);
+        assert!(legacy.fo3_schematics.is_empty());
+        assert!(legacy.challenges.is_empty());
+        assert!(legacy.mojave_reputations.is_empty());
+
+        let mut w2 = CharacterPassport::new("dw-w2-001", GameKind::Fallout3, GameKind::FalloutNV, DualRuleset::UnifiedFnv);
+        w2.rail_pass = true;
+        w2.visited_mojave = true;
+        w2.visited_capital = true;
+        w2.arrival_mode = Some(MojaveFirstArrival::DocMitchellOpening);
+        w2.travel_years_skip = 9.0;
+        w2.fo3_schematics.insert("RailwayRifle".into(), 3);
+        w2.challenges.insert(
+            "LordDeath".into(),
+            PassportChallenge {
+                unlocked: true,
+                completed: false,
+                not_recurring: false,
+                progress: 145,
+                carry: 0.5,
+                times: 0,
+            },
+        );
+        w2.mojave_reputations.insert(
+            "RepNVNCR".into(),
+            PassportReputation { infamy: 2.0, fame: 15.0 },
+        );
+        let raw = serde_json::to_string(&w2).unwrap();
+        let decoded: CharacterPassport = serde_json::from_str(&raw).unwrap();
+        assert_eq!(decoded, w2);
     }
 }

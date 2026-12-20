@@ -66,7 +66,7 @@ pub struct DualWastelandSession {
     pub installs: DualWastelandInstalls,
     pub playthrough_id: String,
     pub ruleset: DualRuleset,
-    /// Cross-game portable items projected into `[0xFE7D_0000, 0xFE7D_E000)` in this
+    /// Cross-game portable items projected into `[0xFE7D_0000, 0xFE7D_A000)` in this
     /// wasteland (persisted in `.nvfsave` `cross_game_items_v1` and carried on return).
     pub cross_game_items: Vec<CrossGameItemBinding>,
     /// Active cross-wasteland companions projected into `[0xFE7D_E000, 0xFE7E_0000)`

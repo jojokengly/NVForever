@@ -701,7 +701,8 @@ impl DualRuleset {
     pub fn parse(s: &str) -> Option<DualRuleset> {
         match s.trim().to_ascii_lowercase().as_str() {
             "native" | "per_wasteland" | "per-wasteland" | "default" => Some(DualRuleset::Native),
-            "unified_fnv" | "unified-fnv" | "unified" | "fnv" => Some(DualRuleset::UnifiedFnv),
+            "unified_fnv" | "unified-fnv" | "unified" | "fnv" | "classic_ttw" | "classic-ttw"
+            | "ttw" => Some(DualRuleset::UnifiedFnv),
             _ => None,
         }
     }
@@ -710,6 +711,285 @@ impl DualRuleset {
         match self {
             DualRuleset::Native => "native",
             DualRuleset::UnifiedFnv => "unified_fnv",
+        }
+    }
+}
+
+/// How Fallout 3 bobbleheads grant bonuses in Native TTW [design].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BobbleheadMode {
+    /// Vanilla Fallout 3 bonuses (`+1 SPECIAL` / `+10 Skill`).
+    #[default]
+    Fallout3,
+    /// Classic-TTW-inspired unique passive mini-perks carried across both wastelands.
+    TtwPerks,
+}
+
+impl BobbleheadMode {
+    pub fn parse(s: &str) -> Option<BobbleheadMode> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "fallout3" | "fo3" | "native" | "default" => Some(BobbleheadMode::Fallout3),
+            "ttw_perks" | "ttw-perks" | "ttw" | "perks" => Some(BobbleheadMode::TtwPerks),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BobbleheadMode::Fallout3 => "fallout3",
+            BobbleheadMode::TtwPerks => "ttw_perks",
+        }
+    }
+}
+
+/// Armor mitigation model applied to Fallout 3 armors in Native TTW [design].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArmorFormulaMode {
+    /// Native per-wasteland formula (DR-only in Capital Wasteland, DT+DR in Mojave).
+    #[default]
+    Native,
+    /// Derive balanced DT + residual DR for Fallout 3 armors under Unified TTW rules.
+    HybridDtDr,
+}
+
+impl ArmorFormulaMode {
+    pub fn parse(s: &str) -> Option<ArmorFormulaMode> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "native" | "default" | "fo3" => Some(ArmorFormulaMode::Native),
+            "hybrid_dt_dr" | "hybrid-dt-dr" | "hybrid" | "dt_dr" => Some(ArmorFormulaMode::HybridDtDr),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ArmorFormulaMode::Native => "native",
+            ArmorFormulaMode::HybridDtDr => "hybrid_dt_dr",
+        }
+    }
+}
+
+/// Speech check resolution mode in Capital Wasteland dialogue [design].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpeechCheckMode {
+    /// Native Fallout 3 percentage roll.
+    #[default]
+    Native,
+    /// Deterministic Fallout: New Vegas `[Speech X/Y]` threshold check.
+    FnvThreshold,
+}
+
+impl SpeechCheckMode {
+    pub fn parse(s: &str) -> Option<SpeechCheckMode> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "native" | "default" | "fo3" | "percent" => Some(SpeechCheckMode::Native),
+            "fnv_threshold" | "fnv-threshold" | "threshold" | "fnv" => {
+                Some(SpeechCheckMode::FnvThreshold)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SpeechCheckMode::Native => "native",
+            SpeechCheckMode::FnvThreshold => "fnv_threshold",
+        }
+    }
+}
+
+/// How the player first arrives in the Mojave Wasteland from the Capital Wasteland [design].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MojaveFirstArrival {
+    /// Prompt the player on their first DC -> Mojave boarding.
+    #[default]
+    AskOnArrival,
+    /// Start with Doc Mitchell's opening in Goodsprings and carry passport state through.
+    DocMitchellOpening,
+    /// Bypass the Goodsprings intro and disembark directly at Freeside North station.
+    DirectTrain,
+}
+
+impl MojaveFirstArrival {
+    pub fn parse(s: &str) -> Option<MojaveFirstArrival> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "ask_on_arrival" | "ask-on-arrival" | "ask" | "prompt" | "default" => {
+                Some(MojaveFirstArrival::AskOnArrival)
+            }
+            "doc_mitchell_opening" | "doc-mitchell-opening" | "doc_mitchell" | "doc-mitchell"
+            | "opening" => Some(MojaveFirstArrival::DocMitchellOpening),
+            "direct_train" | "direct-train" | "direct" | "train" | "freeside" => {
+                Some(MojaveFirstArrival::DirectTrain)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MojaveFirstArrival::AskOnArrival => "ask_on_arrival",
+            MojaveFirstArrival::DocMitchellOpening => "doc_mitchell_opening",
+            MojaveFirstArrival::DirectTrain => "direct_train",
+        }
+    }
+}
+
+/// Perk award cadence across Native TTW playthroughs [design].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PerkRateMode {
+    /// Native per-wasteland rate (every level in DC, every 2 levels in Mojave).
+    #[default]
+    Native,
+    /// One perk every level in both wastelands.
+    EveryLevel,
+    /// One perk every two levels in both wastelands.
+    EveryTwoLevels,
+    /// Classic TTW 3.3 split: every level when Hardcore is off, every 2 levels when on.
+    TtwHardcoreSplit,
+}
+
+impl PerkRateMode {
+    pub fn parse(s: &str) -> Option<PerkRateMode> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "native" | "default" => Some(PerkRateMode::Native),
+            "every_level" | "every-level" | "1" => Some(PerkRateMode::EveryLevel),
+            "every_two_levels" | "every-two-levels" | "2" => Some(PerkRateMode::EveryTwoLevels),
+            "ttw_hardcore_split" | "ttw-hardcore-split" | "ttw_hardcore" | "ttw" => {
+                Some(PerkRateMode::TtwHardcoreSplit)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PerkRateMode::Native => "native",
+            PerkRateMode::EveryLevel => "every_level",
+            PerkRateMode::EveryTwoLevels => "every_two_levels",
+            PerkRateMode::TtwHardcoreSplit => "ttw_hardcore_split",
+        }
+    }
+}
+
+/// Handling of Fallout 3's Big Guns skill in Native TTW [design].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BigGunsMode {
+    /// Preserve all 14 skills (keep both Big Guns and Survival).
+    #[default]
+    Keep,
+    /// Classic-TTW-style merge of Big Guns into Guns / Explosives / Energy Weapons.
+    MergeTtw,
+}
+
+impl BigGunsMode {
+    pub fn parse(s: &str) -> Option<BigGunsMode> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "keep" | "default" | "native" => Some(BigGunsMode::Keep),
+            "merge_ttw" | "merge-ttw" | "merge" | "ttw" => Some(BigGunsMode::MergeTtw),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BigGunsMode::Keep => "keep",
+            BigGunsMode::MergeTtw => "merge_ttw",
+        }
+    }
+}
+
+/// Granular per-feature ruleset configuration for Native TTW dual-wasteland sessions [design].
+///
+/// Built from [`DualRuleset`] presets via [`DualWastelandRules::for_ruleset`] and
+/// individually overridable under `[DualWasteland]` in `NVForever.ini`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DualWastelandRules {
+    pub ruleset: DualRuleset,
+    /// Unified level cap across both wastelands (`Some(50)` default in dual mode; supports `60`).
+    pub max_level: Option<i32>,
+    /// Cap fare for the cross-country rail ticket (`0` = free).
+    pub train_fare_caps: i32,
+    /// Science skill required to hack a free rail pass.
+    pub train_science_bypass: u8,
+    /// Years skipped on the first DC -> Mojave rail trip (`0.0` = off).
+    pub first_trip_time_skip_years: f32,
+    /// Game days elapsed on subsequent DC <-> Mojave rail trips.
+    pub repeat_trip_travel_days: f32,
+    pub mojave_first_arrival: MojaveFirstArrival,
+    pub companion_wheel_in_dc: bool,
+    pub companion_perks_both_wastes: bool,
+    pub companion_slot_limit: bool,
+    pub unified_crafting: bool,
+    pub true_iron_sights_fo3: bool,
+    pub armor_formula: ArmorFormulaMode,
+    pub hardcore_in_dc: bool,
+    pub bobblehead_mode: BobbleheadMode,
+    pub speech_check_mode: SpeechCheckMode,
+    pub perk_rate: PerkRateMode,
+    pub unified_challenges: bool,
+    pub dc_goat_traits: bool,
+    pub shared_dropboxes: bool,
+    pub big_guns_mode: BigGunsMode,
+}
+
+impl Default for DualWastelandRules {
+    fn default() -> Self {
+        Self::for_ruleset(DualRuleset::Native)
+    }
+}
+
+impl DualWastelandRules {
+    /// Construct the preset ruleset baseline for `ruleset`.
+    ///
+    /// Both presets preserve `BigGunsMode::Keep` so all 14 skills stay intact unless the
+    /// user explicitly opts into `merge_ttw`.
+    pub fn for_ruleset(ruleset: DualRuleset) -> Self {
+        let unified = ruleset == DualRuleset::UnifiedFnv;
+        Self {
+            ruleset,
+            max_level: Some(50),
+            train_fare_caps: 500,
+            train_science_bypass: 50,
+            first_trip_time_skip_years: 9.0,
+            repeat_trip_travel_days: 14.0,
+            mojave_first_arrival: MojaveFirstArrival::AskOnArrival,
+            companion_wheel_in_dc: unified,
+            companion_perks_both_wastes: true,
+            companion_slot_limit: true,
+            unified_crafting: true,
+            true_iron_sights_fo3: true,
+            armor_formula: if unified {
+                ArmorFormulaMode::HybridDtDr
+            } else {
+                ArmorFormulaMode::Native
+            },
+            hardcore_in_dc: true,
+            bobblehead_mode: if unified {
+                BobbleheadMode::TtwPerks
+            } else {
+                BobbleheadMode::Fallout3
+            },
+            speech_check_mode: if unified {
+                SpeechCheckMode::FnvThreshold
+            } else {
+                SpeechCheckMode::Native
+            },
+            perk_rate: if unified {
+                PerkRateMode::TtwHardcoreSplit
+            } else {
+                PerkRateMode::Native
+            },
+            unified_challenges: true,
+            dc_goat_traits: unified,
+            shared_dropboxes: true,
+            big_guns_mode: BigGunsMode::Keep,
         }
     }
 }
@@ -734,6 +1014,9 @@ pub struct DualWastelandConfig {
     /// Game days elapsed during cross-country train travel (`[DualWasteland] TrainTravelDays`,
     /// default `14.0`; `0` for instant travel).
     pub train_travel_days: Option<f32>,
+    /// Granular Wave 2 ruleset toggles (synced with `ruleset`, `max_level`, and
+    /// `train_travel_days` via [`DualWastelandConfig::effective_rules`]).
+    pub rules: DualWastelandRules,
 }
 
 impl DualWastelandConfig {
@@ -744,6 +1027,24 @@ impl DualWastelandConfig {
             && self.ruleset == DualRuleset::Native
             && self.max_level.is_none()
             && self.train_travel_days.is_none()
+            && self.rules == DualWastelandRules::for_ruleset(DualRuleset::Native)
+    }
+
+    /// Resolve effective [`DualWastelandRules`] keeping Wave 1 shorthand fields
+    /// (`ruleset`, `max_level`, `train_travel_days`) and `rules` synchronized.
+    pub fn effective_rules(&self) -> DualWastelandRules {
+        let mut r = if self.rules.ruleset == self.ruleset {
+            self.rules
+        } else {
+            DualWastelandRules::for_ruleset(self.ruleset)
+        };
+        if let Some(cap) = self.max_level {
+            r.max_level = Some(cap);
+        }
+        if let Some(days) = self.train_travel_days {
+            r.repeat_trip_travel_days = days;
+        }
+        r
     }
 }
 
@@ -755,6 +1056,7 @@ pub struct DualWastelandInstalls {
     pub ruleset: DualRuleset,
     pub max_level: i32,
     pub train_travel_days: f32,
+    pub rules: DualWastelandRules,
 }
 
 impl DualWastelandInstalls {
@@ -861,6 +1163,105 @@ impl Config {
         let train_travel_days = ini_get(text, "DualWasteland", "TrainTravelDays")
             .and_then(|v| v.trim().parse::<f32>().ok())
             .filter(|&d| d >= 0.0 && d.is_finite());
+        let mut rules = DualWastelandRules::for_ruleset(ruleset);
+        if let Some(cap) = max_level {
+            rules.max_level = Some(cap);
+        }
+        if let Some(days) = train_travel_days {
+            rules.repeat_trip_travel_days = days;
+        }
+        if let Some(v) = ini_get(text, "DualWasteland", "TrainFareCaps")
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .filter(|&c| c >= 0)
+        {
+            rules.train_fare_caps = v;
+        }
+        if let Some(v) = ini_get(text, "DualWasteland", "TrainScienceBypass")
+            .and_then(|s| s.trim().parse::<u8>().ok())
+        {
+            rules.train_science_bypass = v.min(100);
+        }
+        if let Some(v) = ini_get(text, "DualWasteland", "FirstTripTimeSkipYears")
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .filter(|&y| y >= 0.0 && y.is_finite())
+        {
+            rules.first_trip_time_skip_years = v;
+        }
+        if let Some(v) = ini_get(text, "DualWasteland", "MojaveFirstArrival")
+            .and_then(|s| MojaveFirstArrival::parse(&s))
+        {
+            rules.mojave_first_arrival = v;
+        }
+        if let Some(v) =
+            ini_get(text, "DualWasteland", "CompanionWheelInDC").and_then(|s| parse_ini_bool(&s))
+        {
+            rules.companion_wheel_in_dc = v;
+        }
+        if let Some(v) = ini_get(text, "DualWasteland", "CompanionPerksBothWastes")
+            .and_then(|s| parse_ini_bool(&s))
+        {
+            rules.companion_perks_both_wastes = v;
+        }
+        if let Some(v) =
+            ini_get(text, "DualWasteland", "CompanionSlotLimit").and_then(|s| parse_ini_bool(&s))
+        {
+            rules.companion_slot_limit = v;
+        }
+        if let Some(v) =
+            ini_get(text, "DualWasteland", "UnifiedCrafting").and_then(|s| parse_ini_bool(&s))
+        {
+            rules.unified_crafting = v;
+        }
+        if let Some(v) =
+            ini_get(text, "DualWasteland", "TrueIronSightsFO3").and_then(|s| parse_ini_bool(&s))
+        {
+            rules.true_iron_sights_fo3 = v;
+        }
+        if let Some(v) =
+            ini_get(text, "DualWasteland", "ArmorFormula").and_then(|s| ArmorFormulaMode::parse(&s))
+        {
+            rules.armor_formula = v;
+        }
+        if let Some(v) =
+            ini_get(text, "DualWasteland", "HardcoreInDC").and_then(|s| parse_ini_bool(&s))
+        {
+            rules.hardcore_in_dc = v;
+        }
+        if let Some(v) =
+            ini_get(text, "DualWasteland", "BobbleheadMode").and_then(|s| BobbleheadMode::parse(&s))
+        {
+            rules.bobblehead_mode = v;
+        }
+        if let Some(v) = ini_get(text, "DualWasteland", "SpeechCheckMode")
+            .and_then(|s| SpeechCheckMode::parse(&s))
+        {
+            rules.speech_check_mode = v;
+        }
+        if let Some(v) =
+            ini_get(text, "DualWasteland", "PerkRate").and_then(|s| PerkRateMode::parse(&s))
+        {
+            rules.perk_rate = v;
+        }
+        if let Some(v) =
+            ini_get(text, "DualWasteland", "UnifiedChallenges").and_then(|s| parse_ini_bool(&s))
+        {
+            rules.unified_challenges = v;
+        }
+        if let Some(v) =
+            ini_get(text, "DualWasteland", "DCGoatTraits").and_then(|s| parse_ini_bool(&s))
+        {
+            rules.dc_goat_traits = v;
+        }
+        if let Some(v) =
+            ini_get(text, "DualWasteland", "SharedDropboxes").and_then(|s| parse_ini_bool(&s))
+        {
+            rules.shared_dropboxes = v;
+        }
+        if let Some(v) =
+            ini_get(text, "DualWasteland", "BigGunsMode").and_then(|s| BigGunsMode::parse(&s))
+        {
+            rules.big_guns_mode = v;
+        }
         Config {
             game_dir: ini_get(text, "Game", "Path").filter(|s| !s.is_empty()).map(PathBuf::from),
             code_page: ini_get(text, "Text", "CodePage").filter(|s| !s.is_empty()),
@@ -872,6 +1273,7 @@ impl Config {
                 ruleset,
                 max_level,
                 train_travel_days,
+                rules,
             },
         }
     }
@@ -919,12 +1321,14 @@ impl Config {
         if key(&fo3.root) == key(&fnv.root) {
             return Ok(None);
         }
+        let rules = self.dual_wasteland.effective_rules();
         Ok(Some(DualWastelandInstalls {
             fallout3: fo3,
             fallout_nv: fnv,
             ruleset: self.dual_wasteland.ruleset,
-            max_level: self.dual_wasteland.max_level.unwrap_or(50),
-            train_travel_days: self.dual_wasteland.train_travel_days.unwrap_or(14.0),
+            max_level: rules.max_level.unwrap_or(50),
+            train_travel_days: rules.repeat_trip_travel_days,
+            rules,
         }))
     }
 
@@ -936,6 +1340,18 @@ impl Config {
         let path = self.game_dir.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
         let mut t = ini_set(&base, "Game", "Path", &path);
         if !self.dual_wasteland.is_empty() {
+            let rules = self.dual_wasteland.effective_rules();
+            let preset = DualWastelandRules::for_ruleset(self.dual_wasteland.ruleset);
+            let write_bool = |t: &mut String, key: &str, val: bool, def: bool| {
+                if val != def || ini_get(t, "DualWasteland", key).is_some() {
+                    *t = ini_set(t, "DualWasteland", key, if val { "1" } else { "0" });
+                }
+            };
+            let write_str = |t: &mut String, key: &str, val: &str, def: &str| {
+                if val != def || ini_get(t, "DualWasteland", key).is_some() {
+                    *t = ini_set(t, "DualWasteland", key, val);
+                }
+            };
             if let Some(enabled) = self.dual_wasteland.enabled {
                 t = ini_set(&t, "DualWasteland", "Enabled", if enabled { "1" } else { "0" });
             }
@@ -948,12 +1364,117 @@ impl Config {
             if self.dual_wasteland.ruleset != DualRuleset::Native || ini_get(&t, "DualWasteland", "Ruleset").is_some() {
                 t = ini_set(&t, "DualWasteland", "Ruleset", self.dual_wasteland.ruleset.as_str());
             }
-            if let Some(cap) = self.dual_wasteland.max_level {
+            if let Some(cap) = self.dual_wasteland.max_level.or_else(|| {
+                (rules.max_level != preset.max_level
+                    || ini_get(&t, "DualWasteland", "MaxLevel").is_some())
+                .then_some(rules.max_level)
+                .flatten()
+            }) {
                 t = ini_set(&t, "DualWasteland", "MaxLevel", &cap.to_string());
             }
-            if let Some(days) = self.dual_wasteland.train_travel_days {
-                t = ini_set(&t, "DualWasteland", "TrainTravelDays", &format!("{days}"));
+            if rules.train_fare_caps != preset.train_fare_caps
+                || ini_get(&t, "DualWasteland", "TrainFareCaps").is_some()
+            {
+                t = ini_set(&t, "DualWasteland", "TrainFareCaps", &rules.train_fare_caps.to_string());
             }
+            if rules.train_science_bypass != preset.train_science_bypass
+                || ini_get(&t, "DualWasteland", "TrainScienceBypass").is_some()
+            {
+                t = ini_set(
+                    &t,
+                    "DualWasteland",
+                    "TrainScienceBypass",
+                    &rules.train_science_bypass.to_string(),
+                );
+            }
+            if (rules.first_trip_time_skip_years - preset.first_trip_time_skip_years).abs()
+                > f32::EPSILON
+                || ini_get(&t, "DualWasteland", "FirstTripTimeSkipYears").is_some()
+            {
+                t = ini_set(
+                    &t,
+                    "DualWasteland",
+                    "FirstTripTimeSkipYears",
+                    &format!("{}", rules.first_trip_time_skip_years),
+                );
+            }
+            if self.dual_wasteland.train_travel_days.is_some()
+                || (rules.repeat_trip_travel_days - preset.repeat_trip_travel_days).abs()
+                    > f32::EPSILON
+                || ini_get(&t, "DualWasteland", "TrainTravelDays").is_some()
+            {
+                t = ini_set(
+                    &t,
+                    "DualWasteland",
+                    "TrainTravelDays",
+                    &format!("{}", rules.repeat_trip_travel_days),
+                );
+            }
+            write_str(
+                &mut t,
+                "MojaveFirstArrival",
+                rules.mojave_first_arrival.as_str(),
+                preset.mojave_first_arrival.as_str(),
+            );
+            write_bool(
+                &mut t,
+                "CompanionWheelInDC",
+                rules.companion_wheel_in_dc,
+                preset.companion_wheel_in_dc,
+            );
+            write_bool(
+                &mut t,
+                "CompanionPerksBothWastes",
+                rules.companion_perks_both_wastes,
+                preset.companion_perks_both_wastes,
+            );
+            write_bool(
+                &mut t,
+                "CompanionSlotLimit",
+                rules.companion_slot_limit,
+                preset.companion_slot_limit,
+            );
+            write_bool(&mut t, "UnifiedCrafting", rules.unified_crafting, preset.unified_crafting);
+            write_bool(
+                &mut t,
+                "TrueIronSightsFO3",
+                rules.true_iron_sights_fo3,
+                preset.true_iron_sights_fo3,
+            );
+            write_str(
+                &mut t,
+                "ArmorFormula",
+                rules.armor_formula.as_str(),
+                preset.armor_formula.as_str(),
+            );
+            write_bool(&mut t, "HardcoreInDC", rules.hardcore_in_dc, preset.hardcore_in_dc);
+            write_str(
+                &mut t,
+                "BobbleheadMode",
+                rules.bobblehead_mode.as_str(),
+                preset.bobblehead_mode.as_str(),
+            );
+            write_str(
+                &mut t,
+                "SpeechCheckMode",
+                rules.speech_check_mode.as_str(),
+                preset.speech_check_mode.as_str(),
+            );
+            write_str(&mut t, "PerkRate", rules.perk_rate.as_str(), preset.perk_rate.as_str());
+            write_bool(
+                &mut t,
+                "UnifiedChallenges",
+                rules.unified_challenges,
+                preset.unified_challenges,
+            );
+            write_bool(&mut t, "DCGoatTraits", rules.dc_goat_traits, preset.dc_goat_traits);
+            write_bool(&mut t, "SharedDropboxes", rules.shared_dropboxes, preset.shared_dropboxes);
+            write_str(
+                &mut t,
+                "BigGunsMode",
+                rules.big_guns_mode.as_str(),
+                preset.big_guns_mode.as_str(),
+            );
         }
         if new {
             with_first_start(&t)
@@ -1653,6 +2174,7 @@ c=2
                 ruleset: DualRuleset::UnifiedFnv,
                 max_level: Some(50),
                 train_travel_days: Some(14.0),
+                ..DualWastelandConfig::default()
             },
             ..Config::default()
         };
@@ -1699,5 +2221,106 @@ c=2
         assert_eq!(GameKind::from_wasteland_arg("skyrim"), None);
 
         std::fs::remove_dir_all(&t).ok();
+    }
+
+    #[test]
+    fn dual_wasteland_rules_presets_ini_overrides_and_default_omission() {
+        let native = DualWastelandRules::for_ruleset(DualRuleset::Native);
+        assert_eq!(native.ruleset, DualRuleset::Native);
+        assert_eq!(native.max_level, Some(50));
+        assert_eq!(native.train_fare_caps, 500);
+        assert_eq!(native.train_science_bypass, 50);
+        assert_eq!(native.first_trip_time_skip_years, 9.0);
+        assert_eq!(native.repeat_trip_travel_days, 14.0);
+        assert_eq!(native.mojave_first_arrival, MojaveFirstArrival::AskOnArrival);
+        assert!(!native.companion_wheel_in_dc);
+        assert!(native.companion_perks_both_wastes);
+        assert!(native.companion_slot_limit);
+        assert!(native.unified_crafting);
+        assert!(native.true_iron_sights_fo3);
+        assert_eq!(native.armor_formula, ArmorFormulaMode::Native);
+        assert!(native.hardcore_in_dc);
+        assert_eq!(native.bobblehead_mode, BobbleheadMode::Fallout3);
+        assert_eq!(native.speech_check_mode, SpeechCheckMode::Native);
+        assert_eq!(native.perk_rate, PerkRateMode::Native);
+        assert!(native.unified_challenges);
+        assert!(!native.dc_goat_traits);
+        assert!(native.shared_dropboxes);
+        assert_eq!(native.big_guns_mode, BigGunsMode::Keep);
+
+        let unified = DualWastelandRules::for_ruleset(DualRuleset::UnifiedFnv);
+        assert_eq!(unified.ruleset, DualRuleset::UnifiedFnv);
+        assert!(unified.companion_wheel_in_dc);
+        assert_eq!(unified.armor_formula, ArmorFormulaMode::HybridDtDr);
+        assert_eq!(unified.bobblehead_mode, BobbleheadMode::TtwPerks);
+        assert_eq!(unified.speech_check_mode, SpeechCheckMode::FnvThreshold);
+        assert_eq!(unified.perk_rate, PerkRateMode::TtwHardcoreSplit);
+        assert!(unified.dc_goat_traits);
+        assert_eq!(unified.big_guns_mode, BigGunsMode::Keep);
+
+        // classic_ttw alias resolves to UnifiedFnv preset and default-omission keeps INI minimal.
+        let alias = Config::from_ini("[DualWasteland]\nEnabled=1\nRuleset=classic_ttw\n");
+        assert_eq!(alias.dual_wasteland.ruleset, DualRuleset::UnifiedFnv);
+        assert_eq!(alias.dual_wasteland.effective_rules(), unified);
+        let minimal_ini = alias.to_ini("");
+        assert!(minimal_ini.contains("Ruleset=unified_fnv"));
+        assert!(!minimal_ini.contains("BobbleheadMode="));
+        assert!(!minimal_ini.contains("ArmorFormula="));
+        assert!(!minimal_ini.contains("BigGunsMode="));
+        assert!(!minimal_ini.contains("TrainFareCaps="));
+
+        // Individual overrides parse, write, and round-trip cleanly.
+        let mut custom = DualWastelandRules::for_ruleset(DualRuleset::UnifiedFnv);
+        custom.max_level = Some(60);
+        custom.train_fare_caps = 0;
+        custom.train_science_bypass = 75;
+        custom.first_trip_time_skip_years = 0.0;
+        custom.repeat_trip_travel_days = 7.0;
+        custom.mojave_first_arrival = MojaveFirstArrival::DirectTrain;
+        custom.companion_wheel_in_dc = false;
+        custom.companion_perks_both_wastes = false;
+        custom.companion_slot_limit = false;
+        custom.unified_crafting = false;
+        custom.true_iron_sights_fo3 = false;
+        custom.armor_formula = ArmorFormulaMode::Native;
+        custom.hardcore_in_dc = false;
+        custom.bobblehead_mode = BobbleheadMode::Fallout3;
+        custom.speech_check_mode = SpeechCheckMode::Native;
+        custom.perk_rate = PerkRateMode::EveryLevel;
+        custom.unified_challenges = false;
+        custom.dc_goat_traits = false;
+        custom.shared_dropboxes = false;
+        custom.big_guns_mode = BigGunsMode::MergeTtw;
+
+        let cfg = Config {
+            dual_wasteland: DualWastelandConfig {
+                enabled: Some(true),
+                ruleset: DualRuleset::UnifiedFnv,
+                max_level: Some(60),
+                train_travel_days: Some(7.0),
+                rules: custom,
+                ..DualWastelandConfig::default()
+            },
+            ..Config::default()
+        };
+        let ini = cfg.to_ini("");
+        let parsed = Config::from_ini(&ini);
+        assert_eq!(parsed.dual_wasteland.effective_rules(), custom);
+        assert_eq!(parsed.dual_wasteland.max_level, Some(60));
+        assert_eq!(parsed.dual_wasteland.train_travel_days, Some(7.0));
+        assert_eq!(parsed.dual_wasteland.rules.big_guns_mode, BigGunsMode::MergeTtw);
+
+        // Single-game INI stays completely clean (no [DualWasteland] section emitted).
+        let single = Config::from_ini("[Game]\nPath=FalloutNV\n");
+        assert!(single.dual_wasteland.is_empty());
+        assert!(!single.to_ini("").contains("[DualWasteland]"));
+
+        // Existing Wave 1 struct-literal style (ruleset overridden without updating rules).
+        let w1_style = DualWastelandConfig {
+            enabled: Some(true),
+            ruleset: DualRuleset::UnifiedFnv,
+            ..DualWastelandConfig::default()
+        };
+        assert_eq!(w1_style.effective_rules(), unified);
     }
 }

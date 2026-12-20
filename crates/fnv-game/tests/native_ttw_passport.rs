@@ -532,3 +532,30 @@ fn cross_wasteland_companions_traverse_dc_to_mojave_to_dc_and_dismiss_cleanly() 
     assert!(!fnv_game.is_teammate(FormId(charon_nv.ref_form_id)));
     assert!(!fnv_game.world.peek(FormId(charon_nv.ref_form_id)).unwrap().enabled());
 }
+
+#[test]
+fn game_config_dual_rules_is_none_in_single_game_and_propagates_preset() {
+    let fo3_fx = build_fixture("Fallout3.esm", fo3_plugin());
+    let single = Game::new(
+        &fo3_fx.data,
+        World::new(&fo3_fx.forms, &fo3_fx.refs, SimConfig::default()),
+        GameConfig::default(),
+    );
+    assert!(single.dual_rules().is_none());
+
+    let mut rules = fnv_install::DualWastelandRules::for_ruleset(DualRuleset::UnifiedFnv);
+    rules.max_level = Some(60);
+    let dual = Game::new(
+        &fo3_fx.data,
+        World::new(&fo3_fx.forms, &fo3_fx.refs, SimConfig::default()),
+        GameConfig {
+            unified_fnv_rules: true,
+            dual_rules: Some(rules),
+            ..GameConfig::default()
+        },
+    );
+    assert_eq!(dual.dual_rules(), Some(&rules));
+    assert!(dual.dual_rules().unwrap().companion_wheel_in_dc);
+    assert_eq!(dual.dual_rules().unwrap().big_guns_mode, fnv_install::BigGunsMode::Keep);
+    assert_eq!(experience::max_level(&dual), 60);
+}

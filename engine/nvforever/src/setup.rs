@@ -323,7 +323,12 @@ pub fn dual_wasteland_installs(
         }
     };
     if let Some(r) = ruleset_override {
+        let max_level = dual.max_level;
+        let days = dual.train_travel_days;
         dual.ruleset = r;
+        dual.rules = fnv_install::DualWastelandRules::for_ruleset(r);
+        dual.rules.max_level = Some(max_level);
+        dual.rules.repeat_trip_travel_days = days;
     }
     let exe = std::env::current_exe().ok();
     let overlap = dual.check_separation(&home, exe.as_deref());

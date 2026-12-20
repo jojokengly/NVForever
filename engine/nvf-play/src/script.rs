@@ -3057,6 +3057,7 @@ pub(crate) fn run_scripts(
                 if let Some(ds) = dual_session.as_deref() {
                     rt.game.cfg.unified_fnv_rules = ds.ruleset == fnv_install::DualRuleset::UnifiedFnv;
                     rt.game.cfg.dual_max_level = Some(ds.installs.max_level);
+                    rt.game.cfg.dual_rules = Some(ds.installs.rules);
                     if rt.game.player.dual_playthrough_id.is_none() {
                         rt.game.player.dual_playthrough_id = Some(ds.playthrough_id.clone());
                     }
