@@ -418,7 +418,22 @@ fn listed(rt: &mut crate::script::Runtime, category: FormId) -> Vec<std::borrow:
     let data: &'static fnv_game::data::GameData = rt.game.data;
     let mut out: Vec<std::borrow::Cow<'static, RecipeDef>> = data.recipes_in_category(category);
     // The record's conditions and AddRecipeCondition's (`fnv_game::nvse_jip12`).
-    out.retain(|r| rt.game.conditions_pass(&r.conditions, Some(FormId::PLAYER_REF), None, "recipe") && rt.game.recipe_conditions_pass(r.form));
+    out.retain(|r| {
+        // Gate synthetic FO3 schematic recipes on actual unlock state (F-08).
+        if r.form.0 >= fnv_game::dual_crafting::CRAFTING_SCHEMATIC_RECIPE_BASE
+            && r.form.0 < fnv_game::dual_crafting::CRAFTING_SCHEMATIC_RECIPE_END
+        {
+            let unlocked = fnv_game::dual_crafting::FO3_SCHEMATICS
+                .iter()
+                .find(|s| fnv_game::dual_crafting::CRAFTING_SCHEMATIC_RECIPE_BASE + s.recipe_offset == r.form.0)
+                .is_some_and(|s| fnv_game::dual_crafting::is_schematic_unlocked(&rt.game, s.key));
+            if !unlocked {
+                return false;
+            }
+        }
+        rt.game.conditions_pass(&r.conditions, Some(FormId::PLAYER_REF), None, "recipe")
+            && rt.game.recipe_conditions_pass(r.form)
+    });
     out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.form.0.cmp(&b.form.0)));
     out
 }

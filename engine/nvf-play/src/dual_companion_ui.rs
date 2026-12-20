@@ -330,7 +330,10 @@ impl Plugin for DualCompanionUiPlugin {
 fn normalize_slashes(raw: &str) -> String {
     raw.trim()
         .replace('/', "\\")
-        .trim_matches('\\')
+        .split('\\')
+        .filter(|seg| !seg.is_empty() && *seg != "." && *seg != "..")
+        .collect::<Vec<_>>()
+        .join("\\")
         .to_ascii_lowercase()
 }
 

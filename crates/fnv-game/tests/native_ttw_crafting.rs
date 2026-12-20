@@ -396,12 +396,13 @@ fn fnv_reloading_and_campfire_recipes_bridge_to_fo3_native_ingredients() {
     assert!(g.is_weapon_repair_kit(kit_fid));
 
     // DC benches place cleanly and idempotently in loaded hub cells.
-    let megaton_shop = g.data.by_edid("MegatonCratersideSupply").unwrap();
-    g.loaded_cells.insert(megaton_shop);
-    let placed = ensure_crafting_benches(&mut g, Some(megaton_shop));
-    assert_eq!(placed.len(), 1);
-    assert_eq!(is_dual_crafting_bench(placed[0]), Some(CraftingStationKind::ReloadingBench));
-    assert!(ensure_crafting_benches(&mut g, Some(megaton_shop)).is_empty());
+    let rivet_hangar = g.data.by_edid("RCHangar").unwrap();
+    g.loaded_cells.insert(rivet_hangar);
+    let placed = ensure_crafting_benches(&mut g, Some(rivet_hangar));
+    assert_eq!(placed.len(), 2);
+    assert!(placed.iter().any(|&id| is_dual_crafting_bench(id) == Some(CraftingStationKind::ReloadingBench)));
+    assert!(placed.iter().any(|&id| is_dual_crafting_bench(id) == Some(CraftingStationKind::Campfire)));
+    assert!(ensure_crafting_benches(&mut g, Some(rivet_hangar)).is_empty());
 
     let state = dual_crafting_data(&g).unwrap();
     assert!(state.station_models.contains(&(RELOADING_BENCH_BASE, RELOADING_BENCH_NIF)));

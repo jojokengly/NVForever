@@ -9,26 +9,30 @@
 //!   extracts Bethesda's authored `##SightingNode` / `SightingNode` (case-insensitive,
 //!   covering `SightingNOde`) local translation from an FNV NIF.
 //! - **Tier 2 (`procedural_sight_anchor`):** derives a clean rear-sight eye point in NIF
-//!   local space (`+X` barrel axis, `+Z` up) behind `ProjectileNode` at
-//!   `top_of_receiver_z + class_sight_height` for ballistic/plasma pistols, rifles, and
+//!   local space (`+X` barrel axis, `+Y` up, `Z` lateral) behind `ProjectileNode` at
+//!   `top_of_receiver_y + class_sight_height` for ballistic/plasma pistols, rifles, and
 //!   shotguns that lack `##SightingNode`.
+//!
+//! Verified live against `10mmpistol.nif` (`##SightingNode` at `(-25.76, 7.69, 0.18)`):
+//! Bethesda weapon NIFs use `+X` forward along the barrel, `+Y` upward sight height,
+//! and `Z` lateral.
 
 use crate::file::NifFile;
 use crate::scene::{scene_objects, Decoded, SceneObject};
 use crate::schema::Schema;
 
-/// Compact per-EditorID fine-tune offsets `[dx, dy, dz]` applied to the procedural rear
-/// sight point for iconic Fallout 3 weapons [design].
+/// Compact per-EditorID fine-tune offsets `[dx, dy, dz]` (`+X` barrel, `+Y` up, `Z` lateral)
+/// applied to the procedural rear sight point for iconic Fallout 3 weapons [design].
 const EDID_FINE_TUNE: &[(&str, [f32; 3])] = &[
-    ("weapchineseassaultrifle", [-1.2, 0.0, 0.55]),
-    ("weapassaultrifle", [-1.5, 0.0, 0.65]),
-    ("weaplincolnsrepeater", [-0.8, 0.0, 0.35]),
-    ("weaphuntingrifle", [-1.0, 0.0, 0.30]),
-    ("weapcombatshotgun", [-1.4, 0.0, 0.45]),
-    ("weaprailwayrifle", [-1.8, 0.0, 0.70]),
-    ("weapchinesepistol", [-0.4, 0.0, 0.25]),
-    ("weapinfiltrator", [-1.1, 0.0, 0.50]),
-    ("weapplasmarifle", [-1.3, 0.0, 0.60]),
+    ("weapchineseassaultrifle", [-1.2, 0.55, 0.0]),
+    ("weapassaultrifle", [-1.5, 0.65, 0.0]),
+    ("weaplincolnsrepeater", [-0.8, 0.35, 0.0]),
+    ("weaphuntingrifle", [-1.0, 0.30, 0.0]),
+    ("weapcombatshotgun", [-1.4, 0.45, 0.0]),
+    ("weaprailwayrifle", [-1.8, 0.70, 0.0]),
+    ("weapchinesepistol", [-0.4, 0.25, 0.0]),
+    ("weapinfiltrator", [-1.1, 0.50, 0.0]),
+    ("weapplasmarifle", [-1.3, 0.60, 0.0]),
 ];
 
 /// Returns `true` if `name` matches a Gamebryo sighting node name
@@ -160,15 +164,15 @@ fn class_sight_params(anim_type: &str, edid: Option<&str>) -> (f32, f32, f32) {
 /// Fallout 3 weapon lacking an authored `##SightingNode` [design].
 ///
 /// Follows the observed Gamebryo weapon NIF convention (`+X` barrel axis pointing toward
-/// the muzzle, `+Z` up):
+/// the muzzle, `+Y` up, `Z` lateral):
 /// - Returns `None` for excluded weapons (scoped, Minigun, Flamer, FatMan,
 ///   MissileLauncher, RockItLauncher, LaserPistol/LaserRifle, Hand to Hand, Melee), or if
 ///   bounds are degenerate / non-finite.
-/// - Centers laterally on the receiver/barrel (`projectile_node.y` when present, else
-///   midpoint of `bounds_min[1]..bounds_max[1]`).
+/// - Centers laterally on the receiver/barrel (`projectile_node.z` when present, else
+///   midpoint of `bounds_min[2]..bounds_max[2]`).
 /// - Places `x` behind the receiver/muzzle along `-X`, derived from `projectile_node.x`
 ///   and `bounds_min[0]`.
-/// - Places `z` at `top_of_receiver_z + class_sight_height`.
+/// - Places `y` at `top_of_receiver_y + class_sight_height`.
 /// - Adds any compact fine-tune offset for iconic Fallout 3 weapons.
 pub fn procedural_sight_anchor(
     bounds_min: [f32; 3],
@@ -183,31 +187,32 @@ pub fn procedural_sight_anchor(
     if !(0..3).all(|i| bounds_min[i].is_finite() && bounds_max[i].is_finite() && bounds_max[i] >= bounds_min[i]) {
         return None;
     }
-    if bounds_max[0] - bounds_min[0] < 0.5 || bounds_max[2] - bounds_min[2] < 0.5 {
+    if bounds_max[0] - bounds_min[0] < 0.5 || bounds_max[1] - bounds_min[1] < 0.5 {
         return None;
     }
 
     let (rear_pad, sight_height, min_behind_proj) = class_sight_params(anim_type, edid);
     let fine = edid_sight_fine_tune(edid);
 
-    let y = match projectile_node {
-        Some(p) if p[1].is_finite() => p[1],
-        _ => 0.5 * (bounds_min[1] + bounds_max[1]),
-    } + fine[1];
+    // Z is lateral across the weapon receiver/barrel.
+    let z = match projectile_node {
+        Some(p) if p[2].is_finite() => p[2],
+        _ => 0.5 * (bounds_min[2] + bounds_max[2]),
+    } + fine[2];
 
+    // X points forward along the barrel toward the muzzle.
     let x_from_bounds = bounds_min[0] - rear_pad;
     let x = match projectile_node {
         Some(p) if p[0].is_finite() => (p[0] - min_behind_proj).min(x_from_bounds),
         _ => x_from_bounds,
     } + fine[0];
 
-    // Clamp top-of-receiver below extreme high muzzle/bayonet outliers only gently;
-    // receiver top tracks `bounds_max[2]` with `projectile_node[2]` as lower sanity floor.
-    let top_of_receiver_z = match projectile_node {
-        Some(p) if p[2].is_finite() => bounds_max[2].max(p[2] + 0.5),
-        _ => bounds_max[2],
+    // Y points upward in Bethesda weapon NIFs (verified live against 10mmpistol.nif).
+    let top_of_receiver_y = match projectile_node {
+        Some(p) if p[1].is_finite() => bounds_max[1].max(p[1] + 0.5),
+        _ => bounds_max[1],
     };
-    let z = top_of_receiver_z + sight_height + fine[2];
+    let y = top_of_receiver_y + sight_height + fine[1];
 
     if x.is_finite() && y.is_finite() && z.is_finite() {
         Some([x, y, z])
@@ -223,38 +228,41 @@ mod tests {
 
     #[test]
     fn rifle_pistol_shotgun_produce_valid_eye_points_behind_barrel() {
+        // Real Bethesda weapon NIF axes: +X barrel, +Y up, Z lateral.
         let car = procedural_sight_anchor(
-            [-10.0, -1.5, -2.0],
-            [32.0, 1.5, 6.8],
-            Some([31.5, 0.0, 4.9]),
+            [-10.0, -2.0, -1.5],
+            [32.0, 6.8, 1.5],
+            Some([31.5, 4.9, 0.0]),
             "2HandAutomatic",
             Some("WeapChineseAssaultRifle"),
         )
         .expect("Chinese Assault Rifle should get a procedural sight anchor");
-        assert!(car[0] < -10.0, "eye point sits behind receiver: {car:?}");
-        assert!(car[2] > 6.8, "eye point sits above receiver top: {car:?}");
-        assert!(car[1].abs() < 1e-4, "eye point is centered on barrel Y: {car:?}");
+        assert!(car[0] < -10.0, "eye point sits behind receiver (-X): {car:?}");
+        assert!(car[1] > 6.8, "eye point sits above receiver top (+Y): {car:?}");
+        assert!(car[2].abs() < 1e-4, "eye point is centered on barrel lateral Z: {car:?}");
 
         let pistol = procedural_sight_anchor(
-            [-2.0, -0.8, -1.5],
-            [11.0, 0.8, 5.2],
-            Some([10.8, 0.0, 4.1]),
+            [-2.0, -1.5, -0.8],
+            [11.0, 5.2, 0.8],
+            Some([10.8, 4.1, 0.0]),
             "1HandPistol",
             Some("WeapChinesePistol"),
         )
         .expect("Chinese Pistol should get a procedural sight anchor");
-        assert!(pistol[0] < -2.0 && pistol[2] > 5.2);
+        assert!(pistol[0] < -2.0 && pistol[1] > 5.2);
+        assert!(pistol[2].abs() < 1e-4);
         assert!(pistol[0] > car[0], "pistol sight sits closer to receiver than rifle");
 
         let shotty = procedural_sight_anchor(
-            [-9.0, -1.8, -2.5],
-            [28.0, 1.8, 6.0],
-            Some([27.5, 0.0, 4.5]),
+            [-9.0, -2.5, -1.8],
+            [28.0, 6.0, 1.8],
+            Some([27.5, 4.5, 0.0]),
             "2HandRifle",
             Some("WeapCombatShotgun"),
         )
         .expect("Combat Shotgun should get a procedural sight anchor");
-        assert!(shotty[0] < -9.0 && shotty[2] > 6.0);
+        assert!(shotty[0] < -9.0 && shotty[1] > 6.0);
+        assert!(shotty[2].abs() < 1e-4);
     }
 
     #[test]
@@ -299,7 +307,7 @@ mod tests {
             "WeapPlasmaRifle",
         ] {
             let tune = edid_sight_fine_tune(Some(edid));
-            assert!(tune[0] < 0.0 && tune[2] > 0.0, "missing fine-tune for {edid}");
+            assert!(tune[0] < 0.0 && tune[1] > 0.0, "missing fine-tune (+Y up) for {edid}");
         }
     }
 

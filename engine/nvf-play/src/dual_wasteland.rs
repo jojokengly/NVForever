@@ -1060,7 +1060,7 @@ fn ensure_stations_on_cell_load(
         let benches = fnv_game::dual_crafting::ensure_crafting_benches(&mut rt.game, active_cell);
         for &bid in &benches {
             if let Some(pos) = rt.game.world.peek(bid).map(|s| s.pos) {
-                if let Some(hit) = phys.as_mut().and_then(|p| p.ground_below(pos, 64.0, 768.0)) {
+                if let Some(hit) = phys.as_mut().and_then(|p| p.ground_below(pos, 256.0, 768.0)) {
                     if let Ok(s) = rt.game.world.get(bid) {
                         s.pos[2] = hit.point[2];
                     }
@@ -1070,7 +1070,7 @@ fn ensure_stations_on_cell_load(
         let dropboxes = fnv_game::dual_stash::ensure_shared_dropboxes(&mut rt.game, active_cell);
         for &did in &dropboxes {
             if let Some(pos) = rt.game.world.peek(did).map(|s| s.pos) {
-                if let Some(hit) = phys.as_mut().and_then(|p| p.ground_below(pos, 64.0, 768.0)) {
+                if let Some(hit) = phys.as_mut().and_then(|p| p.ground_below(pos, 256.0, 768.0)) {
                     if let Ok(s) = rt.game.world.get(did) {
                         s.pos[2] = hit.point[2];
                     }
@@ -1079,12 +1079,11 @@ fn ensure_stations_on_cell_load(
         }
         let mut spawned_dismissed = Vec::new();
         if !dismissed_records.is_empty() {
-            for home_cell in [
-                "Lucky38PresidentialSuite",
-                "MegatonPlayerHouse",
-                "TenpennyTowerSuitePlayer",
-            ] {
-                let cell_id = rt.game.data.by_edid(home_cell);
+            for dest in fnv_game::dual_companions::DismissDestination::ALL {
+                let Some(home_cell) = dest.esm_cell_edid() else { continue };
+                let cell_id = rt.game.data.by_edid(home_cell).or_else(|| {
+                    dest.cell_edid().and_then(|alias| rt.game.data.by_edid(alias))
+                });
                 let loaded = cell_id.is_some_and(|cid| {
                     active_cell == Some(cid) || rt.game.loaded_cells.contains(&cid)
                 });

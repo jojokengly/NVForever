@@ -455,7 +455,20 @@ impl Game<'_> {
             1.0
         };
         let rads = perk(self, crate::perks::MODIFY_RADIATION_CONSUMED, 1.0);
-        let health = perk(self, crate::perks::MODIFY_RECOVERED_HEALTH, 1.0);
+        let mut health = perk(self, crate::perks::MODIFY_RECOVERED_HEALTH, 1.0);
+        // Apply Medicine bobblehead Stimpak bonus in both wastelands (Hardcore & non-Hardcore).
+        {
+            let base = self.unclone(item);
+            let is_stim = base == crate::dual_hardcore::FO3_STIMPAK_FORM
+                || self
+                    .data
+                    .edid_of
+                    .get(&base)
+                    .is_some_and(|e| e.eq_ignore_ascii_case("Stimpak"));
+            if actor == FormId::PLAYER_REF && is_stim {
+                health *= crate::dual_bobbleheads::active_bobblehead_bonuses(self).stimpak_heal_mult;
+            }
+        }
         let mods = Mods { potency, duration, rads, health, limb, ..Mods::default() };
         self.emit(EventKind::Ingested { actor, item, potency });
         // Effects whose conditions fail (a Stimpak's Hardcore effects outside Hardcore) are
@@ -476,8 +489,6 @@ impl Game<'_> {
             if total_heal <= 0.0 {
                 total_heal = 30.0 * potency * health;
             }
-            // Apply Medicine bobblehead passive bonus when active in TTW perk mode.
-            total_heal *= crate::dual_bobbleheads::active_bobblehead_bonuses(self).stimpak_heal_mult;
             let dur = crate::dual_hardcore::HARDCORE_STIMPAK_HOT_SECONDS * duration;
             let per_sec = total_heal / dur.max(1e-3);
             let change = ValueChange {

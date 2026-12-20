@@ -93,86 +93,104 @@ pub struct DcCraftingStation {
     pub id: &'static str,
     pub kind: CraftingStationKind,
     pub cell_edid: &'static str,
+    pub anchor_ref: Option<FormId>,
     pub base: FormId,
     pub ref_id: FormId,
     pub offset: [f32; 3],
+    pub fallback_pos: [f32; 3],
     pub heading_rad: f32,
 }
 
 /// Deterministic DC Reloading Bench & Campfire hub placements across the 4 major hubs
-/// (Megaton, Rivet City, Underworld, Tenpenny Tower). Positions are computed relative to
-/// the first enabled landmark/reference inside each cell when available [design].
+/// (Megaton, Rivet City, Underworld, Tenpenny Tower), anchored to verified ESM landmark
+/// references so benches and campfires always sit cleanly on ground/floors [design].
 pub const DC_STATIONS: &[DcCraftingStation] = &[
     DcCraftingStation {
         id: "megaton_reloading_bench",
         kind: CraftingStationKind::ReloadingBench,
-        cell_edid: "MegatonCratersideSupply",
+        cell_edid: "MegatonTown",
+        anchor_ref: Some(FormId(0x0001_FB3A)), // MegatonGateProtectronREF (open plaza)
         base: RELOADING_BENCH_BASE,
         ref_id: FormId(0xFF7E_B810),
-        offset: [90.0, 0.0, 0.0],
+        offset: [-230.0, 210.0, 0.0],
+        fallback_pos: [-3285.1, -20651.6, 12919.1],
         heading_rad: 0.0,
     },
     DcCraftingStation {
         id: "megaton_campfire",
         kind: CraftingStationKind::Campfire,
         cell_edid: "MegatonTown",
+        anchor_ref: Some(FormId(0x0001_FB3A)), // MegatonGateProtectronREF (open plaza)
         base: CAMPFIRE_BASE,
         ref_id: FormId(0xFF7E_B811),
-        offset: [120.0, 40.0, 0.0],
+        offset: [-190.0, 120.0, 0.0],
+        fallback_pos: [-3245.1, -20741.6, 12919.1],
         heading_rad: 0.0,
     },
     DcCraftingStation {
         id: "rivet_city_reloading_bench",
         kind: CraftingStationKind::ReloadingBench,
         cell_edid: "RCHangar",
+        anchor_ref: Some(FormId(0x000C_0CB5)), // RCGuardPostHangar
         base: RELOADING_BENCH_BASE,
         ref_id: FormId(0xFF7E_B812),
         offset: [80.0, 0.0, 0.0],
+        fallback_pos: [2118.9, 1852.4, 321.0],
         heading_rad: std::f32::consts::FRAC_PI_2,
     },
     DcCraftingStation {
         id: "rivet_city_campfire",
         kind: CraftingStationKind::Campfire,
         cell_edid: "RCHangar",
+        anchor_ref: Some(FormId(0x000C_0CB5)), // RCGuardPostHangar
         base: CAMPFIRE_BASE,
         ref_id: FormId(0xFF7E_B813),
         offset: [-80.0, 0.0, 0.0],
+        fallback_pos: [1958.9, 1852.4, 321.0],
         heading_rad: 0.0,
     },
     DcCraftingStation {
         id: "underworld_reloading_bench",
         kind: CraftingStationKind::ReloadingBench,
         cell_edid: "UnderworldConcourse",
+        anchor_ref: Some(FormId(0x0007_423E)), // MS08VictoriaSpawnWinthrop
         base: RELOADING_BENCH_BASE,
         ref_id: FormId(0xFF7E_B814),
         offset: [85.0, 15.0, 0.0],
+        fallback_pos: [1904.2, 729.8, 2816.0],
         heading_rad: 0.0,
     },
     DcCraftingStation {
         id: "underworld_campfire",
         kind: CraftingStationKind::Campfire,
         cell_edid: "UnderworldConcourse",
+        anchor_ref: Some(FormId(0x0007_423E)), // MS08VictoriaSpawnWinthrop
         base: CAMPFIRE_BASE,
         ref_id: FormId(0xFF7E_B815),
         offset: [-85.0, 15.0, 0.0],
+        fallback_pos: [1734.2, 729.8, 2816.0],
         heading_rad: 0.0,
     },
     DcCraftingStation {
         id: "tenpenny_reloading_bench",
         kind: CraftingStationKind::ReloadingBench,
         cell_edid: "Tenpenny01",
+        anchor_ref: Some(FormId(0x0001_9138)), // TenpennyGuardDay5Ref
         base: RELOADING_BENCH_BASE,
         ref_id: FormId(0xFF7E_B816),
         offset: [90.0, -30.0, 0.0],
+        fallback_pos: [2452.9, 1342.9, 2784.0],
         heading_rad: std::f32::consts::PI,
     },
     DcCraftingStation {
         id: "tenpenny_campfire",
         kind: CraftingStationKind::Campfire,
         cell_edid: "Tenpenny01",
+        anchor_ref: Some(FormId(0x0001_9138)), // TenpennyGuardDay5Ref
         base: CAMPFIRE_BASE,
         ref_id: FormId(0xFF7E_B817),
         offset: [-90.0, -30.0, 0.0],
+        fallback_pos: [2272.9, 1342.9, 2784.0],
         heading_rad: 0.0,
     },
 ];
@@ -737,12 +755,11 @@ pub fn ensure_crafting_benches(g: &mut Game, active_cell: Option<FormId>) -> Vec
             }
             continue;
         }
-        let anchor = cell_anchor_pos(g, cell).unwrap_or([0.0, 0.0, 0.0]);
-        let pos = [
-            anchor[0] + station.offset[0],
-            anchor[1] + station.offset[1],
-            anchor[2] + station.offset[2],
-        ];
+        let pos = station
+            .anchor_ref
+            .and_then(|aid| g.world.peek(aid).map(|s| s.pos))
+            .map(|a| [a[0] + station.offset[0], a[1] + station.offset[1], a[2] + station.offset[2]])
+            .unwrap_or(station.fallback_pos);
         match g
             .world
             .place_as(station.ref_id, station.base, Some(cell), pos, [0.0, 0.0, station.heading_rad])
@@ -831,6 +848,7 @@ fn ensure_dc_core_categories(
     }
 }
 
+#[allow(dead_code)]
 fn cell_anchor_pos(g: &Game, cell: FormId) -> Option<[f32; 3]> {
     g.world
         .placed

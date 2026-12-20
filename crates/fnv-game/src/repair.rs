@@ -364,6 +364,9 @@ impl crate::game::Game<'_> {
         {
             return true;
         }
+        if !self.dual_rules().is_some_and(|r| r.unified_crafting) {
+            return false;
+        }
         self.data
             .runtime_edid(item)
             .or_else(|| self.world.forms.get(item).and_then(|f| f.edid.clone()))

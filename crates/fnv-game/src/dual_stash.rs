@@ -67,12 +67,16 @@ pub struct SharedDropboxSpec {
     pub id: &'static str,
     pub name: &'static str,
     pub cell_edid: &'static str,
+    pub cell_alias: Option<&'static str>,
+    pub anchor_ref: Option<FormId>,
+    pub offset: [f32; 3],
+    pub fallback_pos: [f32; 3],
     pub anchor_hint: &'static str,
-    pub pos: [f32; 3],
     pub rot_z: f32,
 }
 
-/// All 4 physical Cross-Wasteland Express Dropboxes (2 DC, 2 Mojave).
+/// All 4 physical Cross-Wasteland Express Dropboxes (2 DC, 2 Mojave), anchored to
+/// verified ESM landmark references with clear open-ground offsets.
 pub const SHARED_DROPBOXES: [SharedDropboxSpec; 4] = [
     SharedDropboxSpec {
         base_id: DROPBOX_MEGATON,
@@ -81,8 +85,11 @@ pub const SHARED_DROPBOXES: [SharedDropboxSpec; 4] = [
         id: "megaton_craterside",
         name: "Cross-Wasteland Express Dropbox (Megaton)",
         cell_edid: "MegatonTown",
-        anchor_hint: "beside Craterside Supply",
-        pos: [220.0, 140.0, 0.0],
+        cell_alias: None,
+        anchor_ref: Some(FormId(0x0001_FB3A)), // MegatonGateProtectronREF (open plaza)
+        offset: [-140.0, 210.0, 0.0],
+        fallback_pos: [-3195.1, -20651.6, 12919.1],
+        anchor_hint: "Megaton gate plaza near Craterside path",
         rot_z: 0.0,
     },
     SharedDropboxSpec {
@@ -92,8 +99,11 @@ pub const SHARED_DROPBOXES: [SharedDropboxSpec; 4] = [
         id: "rivet_city_market",
         name: "Cross-Wasteland Express Dropbox (Rivet City Market)",
         cell_edid: "RCHangar",
+        cell_alias: None,
+        anchor_ref: Some(FormId(0x000C_0CB5)), // RCGuardPostHangar
+        offset: [-110.0, 90.0, 0.0],
+        fallback_pos: [1928.9, 1942.4, 321.0],
         anchor_hint: "Market entrance",
-        pos: [0.0, 120.0, 0.0],
         rot_z: 0.0,
     },
     SharedDropboxSpec {
@@ -103,8 +113,11 @@ pub const SHARED_DROPBOXES: [SharedDropboxSpec; 4] = [
         id: "goodsprings_express",
         name: "Cross-Wasteland Express Dropbox (Goodsprings)",
         cell_edid: "Goodsprings",
-        anchor_hint: "near vMojaveExpressBox 0x0014B05F",
-        pos: [120.0, 0.0, 0.0],
+        cell_alias: None,
+        anchor_ref: Some(FormId(0x0010_5A65)), // SignStop01 along main road
+        offset: [120.0, 40.0, 0.0],
+        fallback_pos: [-71645.1, 2680.1, 8344.6],
+        anchor_hint: "near Goodsprings road sign",
         rot_z: 0.0,
     },
     SharedDropboxSpec {
@@ -113,9 +126,12 @@ pub const SHARED_DROPBOXES: [SharedDropboxSpec; 4] = [
         wasteland: GameKind::FalloutNV,
         id: "freeside_transit",
         name: "Cross-Wasteland Express Dropbox (Freeside North)",
-        cell_edid: "FreesideNorthGate",
+        cell_edid: "FreesideNorthBodyguards",
+        cell_alias: Some("FreesideNorthWorld"),
+        anchor_ref: Some(FormId(0x0012_DE03)), // RRSign beside MetroExtRailsStrait01
+        offset: [-80.0, 120.0, 0.0],
+        fallback_pos: [6812.5, 4874.5, 1039.2],
         anchor_hint: "beside the Transit Station",
-        pos: [-80.0, 120.0, 0.0],
         rot_z: 0.0,
     },
 ];
@@ -151,11 +167,16 @@ pub fn ensure_shared_dropboxes(g: &mut Game, active_cell: Option<FormId>) -> Vec
         if spec.wasteland != wasteland {
             continue;
         }
-        let target_cell = g.data.by_edid(spec.cell_edid);
-        if let Some(active) = active_cell {
-            if target_cell != Some(active) {
-                continue;
-            }
+        let target_cell = g
+            .data
+            .by_edid(spec.cell_edid)
+            .or_else(|| spec.cell_alias.and_then(|a| g.data.by_edid(a)));
+        let Some(target_cell) = target_cell else {
+            continue;
+        };
+        let is_loaded = active_cell == Some(target_cell) || g.loaded_cells.contains(&target_cell);
+        if !is_loaded {
+            continue;
         }
         // Register dedicated CONT base form (non-respawning) if not already registered.
         if g.world.forms.get(spec.base_id).is_none() {
@@ -185,9 +206,13 @@ pub fn ensure_shared_dropboxes(g: &mut Game, active_cell: Option<FormId>) -> Vec
             placed.push(spec.ref_id);
             continue;
         }
-        let cell = target_cell.or(active_cell);
+        let pos = spec
+            .anchor_ref
+            .and_then(|aid| g.world.peek(aid).map(|s| s.pos))
+            .map(|a| [a[0] + spec.offset[0], a[1] + spec.offset[1], a[2] + spec.offset[2]])
+            .unwrap_or(spec.fallback_pos);
         if g.world
-            .place_as(spec.ref_id, spec.base_id, cell, spec.pos, [0.0, 0.0, spec.rot_z])
+            .place_as(spec.ref_id, spec.base_id, Some(target_cell), pos, [0.0, 0.0, spec.rot_z])
             .is_ok()
         {
             g.data.upsert_runtime_form_meta(
@@ -354,6 +379,9 @@ pub fn flush_dropbox_container(
                 items.push(saved);
                 continue;
             }
+            tracing::warn!(
+                "dual stash: cross-game item {item_id} in dropbox {container_ref} missed active binding table; falling back to form snapshot"
+            );
         }
         let Some(base) = g.world.forms.get(item_id) else {
             continue;

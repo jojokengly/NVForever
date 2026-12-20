@@ -996,6 +996,43 @@ pub fn dismiss_companion_to(
                 .name
                 .clone()
                 .or_else(|| g.data.full_names.get(&item_id).cloned());
+            let weapon = (sim_item.kind == fnv_sim::forms::ItemKind::Weapon).then(|| {
+                let wt = sim_item.weapon_traits.unwrap_or_default();
+                fnv_save::PortableWeaponData {
+                    damage: sim_item.weapon_damage.unwrap_or(0.0).round() as i32,
+                    skill: wt.skill,
+                    automatic: wt.automatic,
+                    fire_rate: wt.fire_rate,
+                    shots_per_sec: wt.shots_per_sec,
+                    attack_mult: if wt.attack_mult > 0.0 { wt.attack_mult } else { 1.0 },
+                    max_range: wt.max_range,
+                    clip_size: 0,
+                    anim_type: None,
+                    ammo_edid: wt.ammo.and_then(|id| g.data.edid_of.get(&id).cloned()),
+                    projectile_edid: sim_item
+                        .projectile
+                        .and_then(|id| g.data.edid_of.get(&id).cloned()),
+                    model: None,
+                    first_person_model: None,
+                    hand_grip: None,
+                }
+            });
+            let armor = (sim_item.kind == fnv_sim::forms::ItemKind::Armor).then(|| {
+                fnv_save::PortableArmorData {
+                    dr: sim_item.armor_dr.unwrap_or(0.0),
+                    dt: sim_item.armor_dt.unwrap_or(0.0),
+                    slots: sim_item.slots.unwrap_or(0),
+                    armor_class: match sim_item.armor_class {
+                        fnv_sim::forms::ArmorClass::Medium => 1,
+                        fnv_sim::forms::ArmorClass::Heavy => 2,
+                        fnv_sim::forms::ArmorClass::Light => 0,
+                    },
+                    power_armor: sim_item.power_armor,
+                    modulates_voice: sim_item.modulates_voice,
+                    worn_male: None,
+                    worn_female: None,
+                }
+            });
             items.push(fnv_save::PortableItem {
                 origin: g.data.game_kind(),
                 origin_form_id: item_id.0,
@@ -1010,8 +1047,8 @@ pub fn dismiss_companion_to(
                 weight: sim_item.weight,
                 health: sim_item.health,
                 icon: sim_item.icon.clone(),
-                weapon: None,
-                armor: None,
+                weapon,
+                armor,
             });
         }
     }
@@ -1203,6 +1240,7 @@ fn allocate_item_id(item: &fnv_save::PortableItem, existing: &[CrossGameItemBind
 }
 
 fn allocate_companion_pair(
+    g: &Game,
     comp: &PortableCompanion,
     existing: &[CrossGameCompanionBinding],
 ) -> Option<(u32, u32)> {
@@ -1214,9 +1252,9 @@ fn allocate_companion_pair(
     let used_bases: BTreeSet<u32> = existing.iter().map(|b| b.base_form_id).collect();
     let used_refs: BTreeSet<u32> = existing.iter().map(|b| b.ref_form_id).collect();
     let base = (CROSS_GAME_COMPANION_BASE..CROSS_GAME_COMPANION_END)
-        .find(|id| !used_bases.contains(id))?;
+        .find(|id| !used_bases.contains(id) && g.world.forms.get(FormId(*id)).is_none())?;
     let rf = (CROSS_GAME_COMPANION_REF_BASE..CROSS_GAME_COMPANION_REF_END)
-        .find(|id| !used_refs.contains(id))?;
+        .find(|id| !used_refs.contains(id) && g.world.peek(FormId(*id)).is_none())?;
     Some((base, rf))
 }
 
@@ -1261,7 +1299,7 @@ pub fn spawn_dismissed_in_cell(
             g.note_relocated(native_ref, target_cell, home_pos);
             native_ref
         } else {
-            let Some((base_id, ref_id)) = allocate_companion_pair(&rec.companion, &cross_comps)
+            let Some((base_id, ref_id)) = allocate_companion_pair(g, &rec.companion, &cross_comps)
             else {
                 continue;
             };

@@ -692,6 +692,21 @@ impl TargetPicker<'_,'_,'_>{
                 }
                 let pile = rt.as_deref().is_some_and(|rt| rt.game.ash_pile_source(FormId(id)).is_some());
                 describe(sim, play.index, id).map(|(n, a)| match a {
+                    Action::Custom(_) if fnv_game::dual_transit::transit_prop_of(FormId(id)).is_some() => {
+                        let fare = rt
+                            .as_deref()
+                            .and_then(|rt| rt.game.dual_rules())
+                            .map_or(fnv_game::dual_transit::DEFAULT_RAIL_FARE_CAPS, |r| r.train_fare_caps);
+                        let has_pass = sim
+                            .world
+                            .peek(FormId::PLAYER_REF)
+                            .and_then(|r| r.inventory.as_ref())
+                            .is_some_and(|inv| inv.count(fnv_game::dual_transit::RAIL_PASS_BASE) > 0);
+                        let label = fnv_game::dual_transit::transit_prompt(has_pass, fare, FormId(id))
+                            .map(|(_, l)| l)
+                            .unwrap_or_else(|| "Board Train".into());
+                        (n, Action::Custom(label))
+                    }
                     // An ash or goo pile is searched as the body was (ash-piles.md §3).
                     Action::Activate if pile => (n, Action::Search),
                     Action::Activate if rt.as_deref().is_some_and(|rt| rt.game.drink_water(FormId(id)).is_some()) => {
