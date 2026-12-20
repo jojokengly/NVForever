@@ -220,3 +220,7 @@ tracy-memory = ["tracy", "bevy/trace_tracy_memory"]
 # 2026-12-06); desktop only, an Android build ignores it. Its MIT notice joins the release
 # notices only when it is built in (tools/release/third_party_licenses.py).
 mimalloc = ["dep:mimalloc"]
+# Opt-in local dev iteration speedup: dynamically links Bevy (`bevy_dylib`) so
+# incremental `nvforever.exe` relinks skip re-linking Bevy. Off by default and never
+# used in CI or release builds.
+dev-dylib = ["bevy/dynamic_linking"]
