@@ -5644,6 +5644,43 @@ fn apply_forced_player_jam(
     true
 }
 
+/// Apply the opt-in Fallout 3 weapon DT-balance pass (`fo3_weapon_dt_balance`) to a hit's
+/// effective DT and floor when `is_fallout3() && HybridDtDr && fo3_weapon_dt_balance`.
+fn fo3_dt_balance_for_hit<'a>(
+    c: &'a Combat,
+    script: Option<&ScriptState>,
+    w: &WeaponStats,
+    projectiles: u32,
+    dt: f32,
+) -> (std::borrow::Cow<'a, CombatTuning>, f32) {
+    let (enabled, hybrid, is_fo3) = script
+        .and_then(|s| s.rt.as_ref())
+        .map_or((false, false, false), |rt| {
+            let (en, hy) = rt.game.dual_rules().map_or((false, false), |r| {
+                (
+                    r.fo3_weapon_dt_balance,
+                    r.armor_formula == fnv_install::ArmorFormulaMode::HybridDtDr,
+                )
+            });
+            (en, hy, rt.game.is_fallout3())
+        });
+    let bal = fnv_combat::hybrid_armor::fo3_weapon_dt_balance(
+        enabled,
+        hybrid,
+        is_fo3,
+        w.automatic,
+        w.skill.as_deref(),
+        projectiles,
+    );
+    if bal == fnv_combat::hybrid_armor::Fo3WeaponDtBalance::UNCHANGED {
+        (std::borrow::Cow::Borrowed(&c.tuning), dt)
+    } else {
+        let mut t = c.tuning.clone();
+        t.dt_floor = t.dt_floor.max(bal.dt_floor_min);
+        (std::borrow::Cow::Owned(t), dt * bal.dt_mult)
+    }
+}
+
 /// The target's DT and DR from the armour it wears (its carried ARMO by the wearing rule).
 /// The simulation creates an actor's inventory on first touch (`World::inventory_mut`).
 /// Each piece protects by its condition (§17).
@@ -5773,10 +5810,11 @@ pub fn vats_hit_estimate(c: &Combat, parts: &ActorParts, mut script: Option<&mut
     let h = HitInput { weapon: &w, projectiles: 1, condition: item_condition(sim, shooter, weapon), ammo_effects: &[], part: bp.as_ref().map_or_else(HitPart::default, BodyPart::hit_part), power };
     let t = FormId(target);
     let (ap, tp) = hit_perks(script.as_deref_mut(), sim, shooter, weapon, Some(t));
-    let (hit_dt, hit_dr) = target_armor_for_zone(c, script.as_deref_mut(), sim, t, Some(Zone::of(bp.as_ref())));
+    let (dt_v, hit_dr) = target_armor_for_zone(c, script.as_deref_mut(), sim, t, Some(Zone::of(bp.as_ref())));
+    let (tuning, hit_dt) = fo3_dt_balance_for_hit(c, script.as_deref(), &w, h.projectiles, dt_v);
     let resist = target_resist(script.as_deref_mut(), sim, t, &w);
     // A roll of 1 is never a critical.
-    let hit = damage::hit(&c.rules, &c.tuning, &h, &a, &Target { dt: hit_dt, dr: hit_dr, resist, ..Target::default() }, &ap, &tp, 1.0).dealt;
+    let hit = damage::hit(&c.rules, &tuning, &h, &a, &Target { dt: hit_dt, dr: hit_dr, resist, ..Target::default() }, &ap, &tp, 1.0).dealt;
     let blast = c.forms.chain_with(weapon, &w, c.ammo).explosion.and_then(|e| c.forms.explosions.get(&e)).map_or(0.0, |x| {
         let (dt, dr) = target_armor(c, script.as_deref_mut(), sim, t);
         let raw = damage::explosion_damage(&c.tuning, x.damage, x.radius, 0.0);
@@ -5834,10 +5872,11 @@ pub fn vats_outcome_estimate(
     let h = HitInput { weapon: &w, projectiles: 1, condition: item_condition(sim, shooter, q.weapon), ammo_effects: &[], part: hit_part, power: q.power };
     let (mut ap, tp) = hit_perks(script.as_deref_mut(), sim, shooter, q.weapon, Some(t));
     push_bobblehead_hit_perks(script.as_deref(), shooter, c.melee && q.power > 1.0, a.sneaking, &mut ap);
-    let (hit_dt, hit_dr) = target_armor_for_zone(c, script.as_deref_mut(), sim, t, Some(Zone::of(bp.as_ref())));
+    let (dt_v, hit_dr) = target_armor_for_zone(c, script.as_deref_mut(), sim, t, Some(Zone::of(bp.as_ref())));
+    let (tuning, hit_dt) = fo3_dt_balance_for_hit(c, script.as_deref(), &w, h.projectiles, dt_v);
     let resist = target_resist(script.as_deref_mut(), sim, t, &w);
     let nerve = companion_nerve(script.as_deref_mut(), sim, t);
-    let d = damage::hit(&c.rules, &c.tuning, &h, &a, &Target { dt: hit_dt, dr: hit_dr, resist, nerve, ..Target::default() }, &ap, &tp, q.crit_roll);
+    let d = damage::hit(&c.rules, &tuning, &h, &a, &Target { dt: hit_dt, dr: hit_dr, resist, nerve, ..Target::default() }, &ap, &tp, q.crit_roll);
     let blast = c.forms.chain_with(q.weapon, &w, c.ammo).explosion.and_then(|e| c.forms.explosions.get(&e)).map_or(0.0, |x| {
         let (dt, dr) = target_armor(c, script.as_deref_mut(), sim, t);
         let raw = damage::explosion_damage(&c.tuning, x.damage, x.radius, 0.0);
@@ -7306,7 +7345,8 @@ fn melee(
             }
             let resist = target_resist(script.as_deref_mut(), &mut sim, target, &w);
             let nerve = companion_nerve(script.as_deref_mut(), &mut sim, target);
-            let mut d = damage::hit(&c.rules, &c.tuning, &h, &a, &Target { dt: dt_v, dr, resist, nerve, ..Target::default() }, &ap, &tp, roll);
+            let (tuning, eff_dt) = fo3_dt_balance_for_hit(c, script.as_deref(), &w, h.projectiles, dt_v);
+            let mut d = damage::hit(&c.rules, &tuning, &h, &a, &Target { dt: eff_dt, dr, resist, nerve, ..Target::default() }, &ap, &tp, roll);
             log_hit_perks(FormId::PLAYER_REF, Some(target), &ap, &tp, &d);
             // A person blocking it from the front stops part of it (combat-ai.md §14.3); a
             // power attack breaks through and staggers it (combat-rules.md §12).
@@ -7823,7 +7863,8 @@ fn actor_attacks(
         let (ap, tp) = hit_perks(script.as_deref_mut(), &mut sim, b.attacker, id, Some(b.target));
         let resist = target_resist(script.as_deref_mut(), &mut sim, b.target, &w);
         let nerve = companion_nerve(script.as_deref_mut(), &mut sim, b.target);
-        let mut d = damage::hit(&c.rules, &c.tuning, &h, &a, &Target { dt: dt_v, dr, resist, nerve, ..Target::default() }, &ap, &tp, roll);
+        let (tuning, eff_dt) = fo3_dt_balance_for_hit(c, script.as_deref(), &w, h.projectiles, dt_v);
+        let mut d = damage::hit(&c.rules, &tuning, &h, &a, &Target { dt: eff_dt, dr, resist, nerve, ..Target::default() }, &ap, &tp, roll);
         log_hit_perks(b.attacker, Some(b.target), &ap, &tp, &d);
         // A blocker facing the blow stops part of it (docs/design/combat-ai.md §14.3); a
         // power attack (a creature's, `ActorStrike::anim`) breaks through (combat-rules.md
@@ -9224,7 +9265,8 @@ fn fly(
         let (dt_v, dr) = target_armor_for_zone(c, script.as_deref_mut(), &mut sim, target, Some(Zone::of(bp.as_ref())));
         let resist = target_resist(script.as_deref_mut(), &mut sim, target, &w);
         let nerve = companion_nerve(script.as_deref_mut(), &mut sim, target);
-        let d = damage::hit(&c.rules, &c.tuning, &h, &a, &Target { dt: dt_v, dr, resist, nerve, ..Target::default() }, &ap, &tp, roll);
+        let (tuning, eff_dt) = fo3_dt_balance_for_hit(c, script.as_deref(), &w, h.projectiles, dt_v);
+        let d = damage::hit(&c.rules, &tuning, &h, &a, &Target { dt: eff_dt, dr, resist, nerve, ..Target::default() }, &ap, &tp, roll);
         log_hit_perks(shooter, Some(target), &ap, &tp, &d);
         // The ammo's Fatigue Mod (AMEF type 5: the bean bag's 250) takes that much fatigue,
         // once a hit [documented: GECK wiki GetAmmoEffectTraitNumeric effect types;

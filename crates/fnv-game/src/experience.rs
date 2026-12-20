@@ -94,7 +94,8 @@ pub fn award(g: &mut Game, source: Source, amount: f64) -> f64 {
     }
     let (v, by) = g.entry_point(FormId::PLAYER_REF, crate::perks::ADJUST_EXPERIENCE_POINTS, amount);
     // The player's XP tweak, after the perks [design: docs/design/tweaks.md].
-    let v = v * g.tweaks.xp_multiplier;
+    // Native TTW dual-wasteland XP curve scale applies cleanly alongside it [design].
+    let v = v * g.tweaks.xp_multiplier * crate::dual_balance::xp_scale_mult(g);
     let v = if amount > 0.0 {
         g.code_mod_hook(crate::code_mod::Hook::XpReward { source: source as u32 }, v).max(0.0)
     } else {

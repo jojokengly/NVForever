@@ -450,6 +450,19 @@ pub fn big_guns_mode_label(mode: BigGunsMode) -> &'static str {
     }
 }
 
+pub fn xp_scale_label(scale: f32) -> String {
+    let s = fnv_install::clamp_xp_scale(scale);
+    if (s - 1.0).abs() < 0.005 {
+        "1.0x (Default)".to_string()
+    } else if (s - 0.75).abs() < 0.005 {
+        "0.75x (2-Game Pace)".to_string()
+    } else if (s - 0.50).abs() < 0.005 {
+        "0.50x (Slow)".to_string()
+    } else {
+        format!("{s:.2}x")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -527,6 +540,9 @@ mod tests {
                 dc_goat_traits: false,
                 shared_dropboxes: false,
                 big_guns_mode: BigGunsMode::MergeTtw,
+                broken_steel_balance: true,
+                xp_scale: 0.50,
+                fo3_weapon_dt_balance: true,
             },
             active_plugin_tab: DualPluginTab::Mojave,
             rules_drawer_open: true,
@@ -565,6 +581,10 @@ mod tests {
             native_loaded.rules,
             DualWastelandRules::for_ruleset(DualRuleset::Native)
         );
+        assert_eq!(xp_scale_label(1.0), "1.0x (Default)");
+        assert_eq!(xp_scale_label(0.75), "0.75x (2-Game Pace)");
+        assert_eq!(xp_scale_label(0.50), "0.50x (Slow)");
+        assert_eq!(xp_scale_label(1.25), "1.25x");
 
         let _ = std::fs::remove_dir_all(&root);
     }

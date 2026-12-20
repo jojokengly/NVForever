@@ -99,6 +99,7 @@ pub mod dual_transit;
 pub mod dual_companions;
 pub mod dual_crafting;
 pub mod dual_bobbleheads;
+pub mod dual_balance;
 pub mod dual_hardcore;
 pub mod dual_stash;
 pub mod dual_wasteland;

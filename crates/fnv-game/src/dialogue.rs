@@ -481,7 +481,10 @@ impl<'a> Game<'a> {
                 return Err(Blocked::VoiceType);
             }
         }
+        let karma_override = crate::dual_balance::companion_karma_override(self, def.quest, speaker);
+        let prev_karma_override = std::mem::replace(&mut self.companion_karma_override, karma_override);
         let r = self.eval_conditions(&def.conditions, Some(speaker), listener, &format!("INFO {info}"));
+        self.companion_karma_override = prev_karma_override;
         if crate::cond::combine_results(&r) {
             Ok(r)
         } else {

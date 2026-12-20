@@ -2939,6 +2939,10 @@ pub struct Game<'a> {
     /// The target of the condition list being evaluated ([`Game::conditions_pass`]), for
     /// the functions that ask for it (Exists). Not saved.
     pub condition_target: Option<FormId>,
+    /// Transient Karma override while evaluating dialogue conditions for the 6 Karma-gated
+    /// FO3 companion recruitment quests when the Charisma Bobblehead perk is active
+    /// (`crate::dual_balance::companion_karma_override`). Not persisted in saves.
+    pub(crate) companion_karma_override: Option<f64>,
     /// Cell resets since the engine last took them ([`Game::take_cell_resets`],
     /// `crate::respawn`). Not saved.
     pub cell_resets: Vec<crate::respawn::CellReset>,
@@ -4498,6 +4502,7 @@ impl<'a> Game<'a> {
             note_notices: Vec::new(),
             fighting: BTreeSet::new(),
             condition_target: None,
+            companion_karma_override: None,
             menu: None,
             race_menu: RaceMenu::Creator,
             race_menu_studio: false,
@@ -10386,12 +10391,17 @@ impl<'a> Game<'a> {
             if resisted >= 1.0 {
                 continue;
             }
+            let pl_mult = if mods.hit {
+                crate::dual_balance::point_lookout_hit_damage_mult(self, self.unclone(source))
+            } else {
+                1.0
+            };
             let change = mgef
                 .as_ref()
                 .and_then(|m| crate::aid::value_change(m, e, mods.potency, permanent))
                 .map(|c| mods.on_change(c))
                 .map(|mut c| {
-                    c.amount *= 1.0 - resisted;
+                    c.amount *= (1.0 - resisted) * pl_mult;
                     c
                 });
             let usage = if e.effect == crate::aid::USAGE_MONITOR { e.magnitude as f64 } else { 0.0 };
@@ -10861,6 +10871,12 @@ impl<'a> Game<'a> {
             inst: None,
             in_condition: true,
         };
+        // Opt-in Charisma Bobblehead companion recruitment Karma bypass (`dual_balance`).
+        if let Some(karma) = self.companion_karma_override {
+            if on == Some(FormId::PLAYER_REF) && crate::dual_balance::is_karma_av_condition(c) {
+                return karma;
+            }
+        }
         // IsLastIdlePlayed has a condition index but no script opcode (`crate::idles`).
         if c.function == crate::idles::IS_LAST_IDLE_PLAYED {
             return crate::idles::is_last_idle_played(self, on, &c.params);

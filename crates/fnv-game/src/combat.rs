@@ -409,7 +409,8 @@ impl Game<'_> {
                 + d.base_health as f64;
         }
         if &d.sig == b"CREA" {
-            return (d.base_health as f64).max(1.0);
+            let bs_mult = crate::dual_balance::broken_steel_creature_mult(self, id);
+            return (d.base_health as f64 * bs_mult).max(1.0);
         }
         let autocalc = self.acbs_flag(id, d, crate::actor_values::acbs::AUTOCALC, |d| d.autocalc);
         let by_level = if autocalc { (level - 1.0).max(0.0) * setting(self, "fAVDNPCHealthLevelMult", 5.0) } else { 0.0 };

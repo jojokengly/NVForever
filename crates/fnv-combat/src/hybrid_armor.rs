@@ -86,3 +86,71 @@ pub fn resolve_armor_dt_dr(
         fo3_hybrid_dt_dr(native_dr, class, power_armor, slots)
     }
 }
+
+/// Adjustments returned by the opt-in Fallout 3 weapon DT-balance pass
+/// (`DualWastelandRules::fo3_weapon_dt_balance`) [design].
+///
+/// Under `ArmorFormulaMode::HybridDtDr` in Fallout 3, FO3 weapons were originally tuned
+/// against pure DR (zero DT), causing multi-pellet shotguns, low-per-shot automatics,
+/// and energy weapons to lose excessive damage against high-DT armor.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Fo3WeaponDtBalance {
+    /// Multiplier applied to effective target DT (`1.0` = unchanged).
+    pub dt_mult: f32,
+    /// Minimum damage floor fraction of pre-ammo damage (`0.0` = keep tuning default).
+    pub dt_floor_min: f32,
+}
+
+impl Fo3WeaponDtBalance {
+    pub const UNCHANGED: Self = Self {
+        dt_mult: 1.0,
+        dt_floor_min: 0.0,
+    };
+}
+
+/// Compute opt-in Fallout 3 weapon DT adjustments for a hit [design].
+///
+/// Returns [`Fo3WeaponDtBalance::UNCHANGED`] unless all three guards hold:
+/// `enabled && hybrid_mode && is_fallout3`.
+///
+/// Curves:
+/// - **Multi-pellet weapons / shotguns** (`projectiles > 1`):
+///   `dt_mult = 1.0 / projectiles` (apply DT once per burst instead of per pellet),
+///   `dt_floor_min = 0.35`.
+/// - **Energy weapons** (`skill == "Energy Weapons"`):
+///   `dt_mult = 0.70`, `dt_floor_min = 0.25`.
+/// - **Automatic weapons** (`weapon.automatic`):
+///   `dt_mult = 0.75`, `dt_floor_min = 0.25`.
+/// - **Single-shot ballistic / melee / unarmed**: unchanged (`dt_mult = 1.0`).
+pub fn fo3_weapon_dt_balance(
+    enabled: bool,
+    hybrid_mode: bool,
+    is_fallout3: bool,
+    automatic: bool,
+    skill: Option<&str>,
+    projectiles: u32,
+) -> Fo3WeaponDtBalance {
+    if !enabled || !hybrid_mode || !is_fallout3 {
+        return Fo3WeaponDtBalance::UNCHANGED;
+    }
+    if projectiles > 1 {
+        return Fo3WeaponDtBalance {
+            dt_mult: 1.0 / projectiles as f32,
+            dt_floor_min: 0.35,
+        };
+    }
+    let is_energy = skill.is_some_and(|s| s.eq_ignore_ascii_case("Energy Weapons"));
+    if is_energy {
+        return Fo3WeaponDtBalance {
+            dt_mult: 0.70,
+            dt_floor_min: 0.25,
+        };
+    }
+    if automatic {
+        return Fo3WeaponDtBalance {
+            dt_mult: 0.75,
+            dt_floor_min: 0.25,
+        };
+    }
+    Fo3WeaponDtBalance::UNCHANGED
+}

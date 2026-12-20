@@ -665,9 +665,10 @@ pub enum TransitTicketResult {
     AlreadyHasPass,
 }
 
-/// Configured rail fare in caps (default `500`, `0` when free or outside dual mode).
+/// Configured rail fare in caps (`0..=5000`, default `500`, `0` when free or outside dual mode).
 pub fn configured_fare(g: &Game) -> i32 {
-    g.dual_rules().map_or(0, |r| r.train_fare_caps.max(0))
+    g.dual_rules()
+        .map_or(0, |r| fnv_install::clamp_train_fare_caps(r.train_fare_caps))
 }
 
 /// Configured Science skill threshold to hack a free rail pass (default `50`).

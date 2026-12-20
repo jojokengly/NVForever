@@ -904,6 +904,33 @@ impl BigGunsMode {
     }
 }
 
+/// Maximum configurable cross-country rail fare in caps (`0` = free travel) [design].
+pub const MAX_TRAIN_FARE_CAPS: i32 = 5_000;
+
+/// Allowed bounds for the dual-wasteland XP curve multiplier [design].
+pub const MIN_XP_SCALE: f32 = 0.25;
+pub const MAX_XP_SCALE: f32 = 2.0;
+
+/// Clamp a cross-country rail fare to `0..=MAX_TRAIN_FARE_CAPS` [design].
+pub const fn clamp_train_fare_caps(caps: i32) -> i32 {
+    if caps < 0 {
+        0
+    } else if caps > MAX_TRAIN_FARE_CAPS {
+        MAX_TRAIN_FARE_CAPS
+    } else {
+        caps
+    }
+}
+
+/// Clamp a dual-wasteland XP multiplier to `[MIN_XP_SCALE, MAX_XP_SCALE]` (non-finite -> `1.0`) [design].
+pub fn clamp_xp_scale(scale: f32) -> f32 {
+    if scale.is_finite() {
+        scale.clamp(MIN_XP_SCALE, MAX_XP_SCALE)
+    } else {
+        1.0
+    }
+}
+
 /// Granular per-feature ruleset configuration for Native TTW dual-wasteland sessions [design].
 ///
 /// Built from [`DualRuleset`] presets via [`DualWastelandRules::for_ruleset`] and
@@ -914,7 +941,7 @@ pub struct DualWastelandRules {
     pub ruleset: DualRuleset,
     /// Unified level cap across both wastelands (`Some(50)` default in dual mode; supports `60`).
     pub max_level: Option<i32>,
-    /// Cap fare for the cross-country rail ticket (`0` = free).
+    /// Cap fare for the cross-country rail ticket (`0..=5000`, `0` = free).
     pub train_fare_caps: i32,
     /// Science skill required to hack a free rail pass.
     pub train_science_bypass: u8,
@@ -937,6 +964,12 @@ pub struct DualWastelandRules {
     pub dc_goat_traits: bool,
     pub shared_dropboxes: bool,
     pub big_guns_mode: BigGunsMode,
+    /// Opt-in Broken Steel bullet-sponge HP & Point Lookout unblockable `+35` damage rebalance [design].
+    pub broken_steel_balance: bool,
+    /// Dual-wasteland XP award multiplier clamped to `[0.25, 2.0]` (`1.0` default in Native) [design].
+    pub xp_scale: f32,
+    /// Opt-in FO3 weapon DT-penetration / per-pellet floor balance pass under `HybridDtDr` [design].
+    pub fo3_weapon_dt_balance: bool,
 }
 
 impl Default for DualWastelandRules {
@@ -990,6 +1023,9 @@ impl DualWastelandRules {
             dc_goat_traits: unified,
             shared_dropboxes: true,
             big_guns_mode: BigGunsMode::Keep,
+            broken_steel_balance: unified,
+            xp_scale: if unified { 0.75 } else { 1.0 },
+            fo3_weapon_dt_balance: unified,
         }
     }
 }
@@ -1172,9 +1208,8 @@ impl Config {
         }
         if let Some(v) = ini_get(text, "DualWasteland", "TrainFareCaps")
             .and_then(|s| s.trim().parse::<i32>().ok())
-            .filter(|&c| c >= 0)
         {
-            rules.train_fare_caps = v;
+            rules.train_fare_caps = clamp_train_fare_caps(v);
         }
         if let Some(v) = ini_get(text, "DualWasteland", "TrainScienceBypass")
             .and_then(|s| s.trim().parse::<u8>().ok())
@@ -1261,6 +1296,22 @@ impl Config {
             ini_get(text, "DualWasteland", "BigGunsMode").and_then(|s| BigGunsMode::parse(&s))
         {
             rules.big_guns_mode = v;
+        }
+        if let Some(v) = ini_get(text, "DualWasteland", "BrokenSteelBalance")
+            .and_then(|s| parse_ini_bool(&s))
+        {
+            rules.broken_steel_balance = v;
+        }
+        if let Some(v) = ini_get(text, "DualWasteland", "XpScale")
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .filter(|x| x.is_finite())
+        {
+            rules.xp_scale = clamp_xp_scale(v);
+        }
+        if let Some(v) = ini_get(text, "DualWasteland", "Fo3WeaponDtBalance")
+            .and_then(|s| parse_ini_bool(&s))
+        {
+            rules.fo3_weapon_dt_balance = v;
         }
         Config {
             game_dir: ini_get(text, "Game", "Path").filter(|s| !s.is_empty()).map(PathBuf::from),
@@ -1375,7 +1426,12 @@ impl Config {
             if rules.train_fare_caps != preset.train_fare_caps
                 || ini_get(&t, "DualWasteland", "TrainFareCaps").is_some()
             {
-                t = ini_set(&t, "DualWasteland", "TrainFareCaps", &rules.train_fare_caps.to_string());
+                t = ini_set(
+                    &t,
+                    "DualWasteland",
+                    "TrainFareCaps",
+                    &clamp_train_fare_caps(rules.train_fare_caps).to_string(),
+                );
             }
             if rules.train_science_bypass != preset.train_science_bypass
                 || ini_get(&t, "DualWasteland", "TrainScienceBypass").is_some()
@@ -1474,6 +1530,24 @@ impl Config {
                 "BigGunsMode",
                 rules.big_guns_mode.as_str(),
                 preset.big_guns_mode.as_str(),
+            );
+            write_bool(
+                &mut t,
+                "BrokenSteelBalance",
+                rules.broken_steel_balance,
+                preset.broken_steel_balance,
+            );
+            let xp_scale = clamp_xp_scale(rules.xp_scale);
+            if (xp_scale - preset.xp_scale).abs() > f32::EPSILON
+                || ini_get(&t, "DualWasteland", "XpScale").is_some()
+            {
+                t = ini_set(&t, "DualWasteland", "XpScale", &format!("{xp_scale}"));
+            }
+            write_bool(
+                &mut t,
+                "Fo3WeaponDtBalance",
+                rules.fo3_weapon_dt_balance,
+                preset.fo3_weapon_dt_balance,
             );
         }
         if new {
@@ -2247,6 +2321,9 @@ c=2
         assert!(!native.dc_goat_traits);
         assert!(native.shared_dropboxes);
         assert_eq!(native.big_guns_mode, BigGunsMode::Keep);
+        assert!(!native.broken_steel_balance);
+        assert_eq!(native.xp_scale, 1.0);
+        assert!(!native.fo3_weapon_dt_balance);
 
         let unified = DualWastelandRules::for_ruleset(DualRuleset::UnifiedFnv);
         assert_eq!(unified.ruleset, DualRuleset::UnifiedFnv);
@@ -2257,6 +2334,9 @@ c=2
         assert_eq!(unified.perk_rate, PerkRateMode::TtwHardcoreSplit);
         assert!(unified.dc_goat_traits);
         assert_eq!(unified.big_guns_mode, BigGunsMode::Keep);
+        assert!(unified.broken_steel_balance);
+        assert_eq!(unified.xp_scale, 0.75);
+        assert!(unified.fo3_weapon_dt_balance);
 
         // classic_ttw alias resolves to UnifiedFnv preset and default-omission keeps INI minimal.
         let alias = Config::from_ini("[DualWasteland]\nEnabled=1\nRuleset=classic_ttw\n");
@@ -2268,6 +2348,22 @@ c=2
         assert!(!minimal_ini.contains("ArmorFormula="));
         assert!(!minimal_ini.contains("BigGunsMode="));
         assert!(!minimal_ini.contains("TrainFareCaps="));
+        assert!(!minimal_ini.contains("BrokenSteelBalance="));
+        assert!(!minimal_ini.contains("XpScale="));
+        assert!(!minimal_ini.contains("Fo3WeaponDtBalance="));
+
+        // Out-of-range numeric values clamp cleanly.
+        let clamped = Config::from_ini(
+            "[DualWasteland]\nEnabled=1\nTrainFareCaps=99999\nXpScale=0.05\n",
+        );
+        assert_eq!(clamped.dual_wasteland.rules.train_fare_caps, 5000);
+        assert_eq!(clamped.dual_wasteland.rules.xp_scale, 0.25);
+        let clamped_neg = Config::from_ini(
+            "[DualWasteland]\nEnabled=1\nTrainFareCaps=-50\nXpScale=9.0\n",
+        );
+        assert_eq!(clamped_neg.dual_wasteland.rules.train_fare_caps, 0);
+        assert_eq!(clamped_neg.dual_wasteland.rules.xp_scale, 2.0);
+        assert_eq!(clamp_xp_scale(f32::NAN), 1.0);
 
         // Individual overrides parse, write, and round-trip cleanly.
         let mut custom = DualWastelandRules::for_ruleset(DualRuleset::UnifiedFnv);
@@ -2291,6 +2387,9 @@ c=2
         custom.dc_goat_traits = false;
         custom.shared_dropboxes = false;
         custom.big_guns_mode = BigGunsMode::MergeTtw;
+        custom.broken_steel_balance = false;
+        custom.xp_scale = 0.5;
+        custom.fo3_weapon_dt_balance = false;
 
         let cfg = Config {
             dual_wasteland: DualWastelandConfig {

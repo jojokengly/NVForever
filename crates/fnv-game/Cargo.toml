@@ -230,3 +230,7 @@ path = "tests/native_ttw_crafting.rs"
 [[test]]
 name = "native_ttw_rpg"
 path = "tests/native_ttw_rpg.rs"
+
+[[test]]
+name = "native_ttw_balance"
+path = "tests/native_ttw_balance.rs"

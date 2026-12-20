@@ -9846,7 +9846,8 @@ impl App {
     fn dual_wasteland_card(&mut self, ui: &mut egui::Ui) {
         use crate::dual_wasteland::{
             armor_formula_label, big_guns_mode_label, bobblehead_mode_label, perk_rate_label,
-            speech_check_label, mojave_first_arrival_label, DualInstallStatus, DualPreset,
+            speech_check_label, mojave_first_arrival_label, xp_scale_label, DualInstallStatus,
+            DualPreset,
         };
         use fnv_install::{
             ArmorFormulaMode, BigGunsMode, BobbleheadMode, GameKind, MojaveFirstArrival,
@@ -9987,9 +9988,24 @@ impl App {
                         ui.end_row();
 
                         ui.label("Train Fare (Caps):");
-                        if ui.add(egui::DragValue::new(&mut r.train_fare_caps).range(0..=50_000).speed(10)).changed() {
+                        if ui.add(egui::DragValue::new(&mut r.train_fare_caps).range(0..=fnv_install::MAX_TRAIN_FARE_CAPS).speed(10)).changed() {
+                            r.train_fare_caps = fnv_install::clamp_train_fare_caps(r.train_fare_caps);
                             changed = true;
                         }
+                        ui.end_row();
+
+                        ui.label("XP Scale:");
+                        egui::ComboBox::from_id_salt("dual-xp-scale")
+                            .selected_text(xp_scale_label(r.xp_scale))
+                            .show_ui(ui, |ui| {
+                                for scale in [1.0f32, 0.75, 0.50, 1.25, 1.50, 2.0] {
+                                    let selected = (r.xp_scale - scale).abs() < 0.005;
+                                    if ui.selectable_label(selected, xp_scale_label(scale)).clicked() {
+                                        r.xp_scale = scale;
+                                        changed = true;
+                                    }
+                                }
+                            });
                         ui.end_row();
 
                         ui.label("Train Science Bypass:");
@@ -10110,6 +10126,8 @@ impl App {
                 changed |= ui.checkbox(&mut r.hardcore_in_dc, "Hardcore Needs & Ammo Weight in Capital Wasteland").changed();
                 changed |= ui.checkbox(&mut r.unified_challenges, "Unified Cross-Wasteland Challenges").changed();
                 changed |= ui.checkbox(&mut r.dc_goat_traits, "Offer FNV Traits After Vault 101 GOAT Exit").changed();
+                changed |= ui.checkbox(&mut r.broken_steel_balance, "Rebalance Broken Steel Sponges & Point Lookout Bonus Damage").changed();
+                changed |= ui.checkbox(&mut r.fo3_weapon_dt_balance, "Balance FO3 Shotguns, Autos & Energy vs. DT (Hybrid DT+DR)").changed();
                 if changed {
                     self.dual_wasteland.sync_preset();
                 }
