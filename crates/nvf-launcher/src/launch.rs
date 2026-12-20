@@ -201,6 +201,9 @@ pub fn check_command_line(exe: &Path, args: &[String], mod_layers: &[PathBuf], w
 /// The game's folder inside a Steam library.
 const STEAM_GAME: [&str; 3] = ["steamapps", "common", "Fallout New Vegas"];
 
+/// Fallout 3 folder names inside a Steam library (GOTY checked first).
+const STEAM_FO3_GAMES: [&str; 2] = ["Fallout 3 goty", "Fallout 3"];
+
 /// Where the game usually is, most likely first, to fill the Game folder box with when
 /// none is set [our choice, #2938: Steam's default library, and GOG's default folder on
 /// Windows as the game's own folder dialog starts there (engine `setup.rs`)]. `home` is
@@ -212,6 +215,210 @@ pub fn usual_game_folders(home: Option<&Path>, windows: bool) -> Vec<PathBuf> {
     }
     let Some(home) = home else { return Vec::new() };
     [".local/share/Steam", ".steam/steam"].iter().map(|s| home.join(s).join(STEAM_GAME.iter().collect::<PathBuf>())).collect()
+}
+
+/// Standard Fallout 3 install folders, most likely first, checking Steam, GOG, and Epic
+/// defaults without hardcoding machine-specific drive paths.
+pub fn usual_fo3_folders(home: Option<&Path>, windows: bool) -> Vec<PathBuf> {
+    if windows {
+        let mut out = Vec::new();
+        let steam = PathBuf::from(r"C:\Program Files (x86)\Steam");
+        for game in STEAM_FO3_GAMES {
+            out.push(steam.join("steamapps").join("common").join(game));
+        }
+        out.push(PathBuf::from(r"C:\GOG Games\Fallout 3"));
+        out.push(PathBuf::from(r"C:\GOG Games\Fallout 3 GOTY"));
+        out.push(PathBuf::from(r"C:\Program Files\Epic Games\fallout3"));
+        out.push(PathBuf::from(r"C:\Program Files (x86)\Epic Games\fallout3"));
+        return out;
+    }
+    let Some(home) = home else { return Vec::new() };
+    let mut out = Vec::new();
+    for steam in [".local/share/Steam", ".steam/steam", ".var/app/com.valvesoftware.Steam/data/Steam"] {
+        for game in STEAM_FO3_GAMES {
+            out.push(home.join(steam).join("steamapps").join("common").join(game));
+        }
+    }
+    for rel in [
+        "GOG Games/Fallout 3",
+        "GOG Games/Fallout 3 GOTY",
+        ".wine/drive_c/GOG Games/Fallout 3",
+        ".wine/drive_c/GOG Games/Fallout 3 GOTY",
+        ".wine/drive_c/Program Files (x86)/GOG Galaxy/Games/Fallout 3",
+        ".wine/drive_c/Program Files/Epic Games/fallout3",
+        ".wine/drive_c/Program Files (x86)/Epic Games/fallout3",
+    ] {
+        out.push(home.join(rel));
+    }
+    out
+}
+
+/// Parse extra Steam library roots from `steamapps/libraryfolders.vdf` text.
+pub fn parse_steam_library_folders(vdf: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for line in vdf.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("\"path\"") else { continue };
+        let path = rest.trim().trim_matches('"').replace(r"\\", r"\");
+        if !path.is_empty() {
+            let pb = PathBuf::from(path);
+            if !out.contains(&pb) {
+                out.push(pb);
+            }
+        }
+    }
+    out
+}
+
+/// Extract install locations from Epic/Heroic/GOG JSON manifests (read-only).
+fn install_paths_in_json(text: &str) -> Vec<PathBuf> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else { return Vec::new() };
+    fn walk(value: &serde_json::Value, out: &mut Vec<PathBuf>) {
+        match value {
+            serde_json::Value::Object(map) => {
+                for key in ["install_path", "installPath", "install_dir", "InstallLocation"] {
+                    if let Some(serde_json::Value::String(path)) = map.get(key) {
+                        if !path.is_empty() {
+                            out.push(PathBuf::from(path));
+                        }
+                    }
+                }
+                for child in map.values() {
+                    walk(child, out);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for child in items {
+                    walk(child, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(&value, &mut out);
+    out
+}
+
+fn push_unique_path(out: &mut Vec<PathBuf>, path: PathBuf) {
+    if !out.iter().any(|p| p == &path) {
+        out.push(path);
+    }
+}
+
+/// Collect candidate game directories from default Steam/GOG/Epic/Heroic paths plus
+/// `libraryfolders.vdf` and store manifests (read-only).
+pub fn discover_game_candidates(home: Option<&Path>, windows: bool) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    let mut steam_roots = Vec::new();
+    if windows {
+        push_unique_path(&mut steam_roots, PathBuf::from(r"C:\Program Files (x86)\Steam"));
+        push_unique_path(&mut steam_roots, PathBuf::from(r"C:\Program Files\Steam"));
+    } else if let Some(home) = home {
+        for rel in [".local/share/Steam", ".steam/steam", ".var/app/com.valvesoftware.Steam/data/Steam"] {
+            push_unique_path(&mut steam_roots, home.join(rel));
+        }
+    }
+    let mut libs = steam_roots.clone();
+    for root in &steam_roots {
+        if let Ok(text) = std::fs::read_to_string(root.join("steamapps").join("libraryfolders.vdf")) {
+            for lib in parse_steam_library_folders(&text) {
+                push_unique_path(&mut libs, lib);
+            }
+        }
+    }
+    for lib in libs {
+        let common = lib.join("steamapps").join("common");
+        push_unique_path(&mut candidates, common.join("Fallout New Vegas"));
+        for game in STEAM_FO3_GAMES {
+            push_unique_path(&mut candidates, common.join(game));
+        }
+    }
+    for p in usual_game_folders(home, windows) {
+        push_unique_path(&mut candidates, p);
+    }
+    for p in usual_fo3_folders(home, windows) {
+        push_unique_path(&mut candidates, p);
+    }
+    if windows {
+        if let Some(program_data) = std::env::var_os("ProgramData").filter(|s| !s.is_empty()) {
+            let manifests = PathBuf::from(program_data).join("Epic").join("EpicGamesLauncher").join("Data").join("Manifests");
+            if let Ok(rd) = std::fs::read_dir(manifests) {
+                for entry in rd.flatten() {
+                    let path = entry.path();
+                    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("item")) {
+                        if let Ok(text) = std::fs::read_to_string(&path) {
+                            for dir in install_paths_in_json(&text) {
+                                push_unique_path(&mut candidates, dir);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(rd) = std::fs::read_dir(r"C:\GOG Games") {
+            for entry in rd.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    push_unique_path(&mut candidates, path);
+                }
+            }
+        }
+    } else if let Some(home) = home {
+        for rel in [
+            ".config/legendary/installed.json",
+            ".config/heroic/legendaryConfig/legendary/installed.json",
+            ".var/app/com.heroicgameslauncher.hgl/config/heroic/legendaryConfig/legendary/installed.json",
+            ".config/heroic/gog_store/installed.json",
+            ".var/app/com.heroicgameslauncher.hgl/config/heroic/gog_store/installed.json",
+            ".config/minigalaxy/config.json",
+        ] {
+            if let Ok(text) = std::fs::read_to_string(home.join(rel)) {
+                for dir in install_paths_in_json(&text) {
+                    push_unique_path(&mut candidates, dir);
+                }
+            }
+        }
+        for rel in ["Games", "Games/Heroic", "GOG Games"] {
+            let root = home.join(rel);
+            if let Ok(rd) = std::fs::read_dir(root) {
+                for entry in rd.flatten() {
+                    let child = entry.path();
+                    if child.is_dir() {
+                        push_unique_path(&mut candidates, child);
+                    }
+                }
+            }
+        }
+    }
+    candidates
+}
+
+/// Pick the first valid `(FalloutNV, Fallout3)` pair independently from `candidates`.
+pub fn detect_dual_wasteland_pair_from(
+    candidates: &[PathBuf],
+    kind_of: impl Fn(&Path) -> Option<fnv_install::GameKind>,
+) -> (Option<PathBuf>, Option<PathBuf>) {
+    let mut fnv = None;
+    let mut fo3 = None;
+    for path in candidates {
+        if fnv.is_some() && fo3.is_some() {
+            break;
+        }
+        match kind_of(path) {
+            Some(fnv_install::GameKind::FalloutNV) if fnv.is_none() => fnv = Some(path.clone()),
+            Some(fnv_install::GameKind::Fallout3) if fo3.is_none() => fo3 = Some(path.clone()),
+            _ => {}
+        }
+    }
+    (fnv, fo3)
+}
+
+/// Detect `(FalloutNV, Fallout3)` install roots independently across Steam, GOG, Epic,
+/// and Heroic library paths.
+pub fn detect_dual_wasteland_pair(home: Option<&Path>, windows: bool) -> (Option<PathBuf>, Option<PathBuf>) {
+    let candidates = discover_game_candidates(home, windows);
+    detect_dual_wasteland_pair_from(&candidates, |p| fnv_install::GameInstall::open(p).ok().map(|g| g.kind))
 }
 
 /// The first of `folders` that `usable` accepts (a folder holding the game).
