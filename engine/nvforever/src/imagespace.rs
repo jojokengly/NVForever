@@ -942,7 +942,7 @@ pub(crate) fn update_grade(
     let (photo_b, photo_s, photo_c) = photo.as_deref().and_then(|p| p.look()).unwrap_or((1.0, 1.0, 1.0));
     let motion = if photo.as_deref().is_some_and(|p| p.on) { 0.0 } else { motion };
     let (split_shadows, split_highlights, split_params) = split_tone_uniforms(preset_vals.split_tone);
-    let is_fo3 = script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.is_fallout3());
+    let is_fo3 = script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.data.is_fallout3());
     let final_contrast = c.contrast * photo_c;
     let g = ImageSpaceGrade {
         tint: Vec4::new(c.tint[0], c.tint[1], c.tint[2], c.tint_amount),

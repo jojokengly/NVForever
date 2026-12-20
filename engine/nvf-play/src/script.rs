@@ -2776,6 +2776,8 @@ type UsesAndLoads<'w> = (
     // The archives a trigger's model is read from when the cell loader has not read it
     // yet (`script_trigger::update`, #7900).
     Option<Res<'w, nvf_assets::GameData>>,
+    Option<ResMut<'w, crate::dual_wasteland::DualWastelandSession>>,
+    Option<ResMut<'w, crate::combat::Combat>>,
 );
 
 /// [`run_scripts`]'s loading screen, keys, menu files, the pause menu's page and the
@@ -3018,7 +3020,7 @@ pub(crate) fn run_scripts(
     mut travel: MessageWriter<TravelRequest>,
     mut open: MessageWriter<OpenContainer>,
     mut used: MessageReader<ItemUsed>,
-    (mut sit, mut terminals, mut lockpicks, mut doors, mut refused, pending_engine, joining, tweak_settings, new_game_clock, code_mods, frame, assets): UsesAndLoads,
+    (mut sit, mut terminals, mut lockpicks, mut doors, mut refused, pending_engine, joining, tweak_settings, new_game_clock, code_mods, frame, assets, mut dual_session, mut combat_res): UsesAndLoads,
     (paused, hold, (mut seamless, staged_phys, real)): (Res<crate::pause::Paused>, Option<Res<crate::coop_hold::CoopHold>>, SeamlessScripts),
     (cover, mut screen, bindings, tiles, page, mut mods_ticks, menu_to_open, voice, mut active): ScreenAndMenus,
 ) {
@@ -3052,6 +3054,13 @@ pub(crate) fn run_scripts(
                 st.loader = None;
                 let tweaks = tweak_settings.as_deref().map(|settings| &settings.game);
                 let mut rt = st.init_runtime(data, &mut sim, play.0.packages, tweaks, voice.is_some_and(|settings| settings.fast_silent));
+                if let Some(ds) = dual_session.as_deref() {
+                    rt.game.cfg.unified_fnv_rules = ds.ruleset == fnv_install::DualRuleset::UnifiedFnv;
+                    rt.game.cfg.dual_max_level = Some(ds.installs.max_level);
+                    if rt.game.player.dual_playthrough_id.is_none() {
+                        rt.game.player.dual_playthrough_id = Some(ds.playthrough_id.clone());
+                    }
+                }
                 // Before any script runs, so the restart's and the load's questions count.
                 if crate::mod_log::on() {
                     crate::mod_log::keep_questions(&mut rt.game);
@@ -3120,6 +3129,22 @@ pub(crate) fn run_scripts(
                     } else {
                         snap
                     };
+                    // Native TTW: re-register saved cross-game portable items & companions BEFORE `World::restore`.
+                    if let Some(ref cg_section) = saved_code_mods.cross_game_items_v1 {
+                        crate::dual_wasteland::restore_cross_game_section(
+                            &rt.game,
+                            cg_section,
+                            combat_res.as_deref_mut(),
+                            dual_session.as_deref_mut(),
+                        );
+                    }
+                    if let Some(ref cg_comp) = saved_code_mods.cross_game_companions_v1 {
+                        crate::dual_wasteland::restore_cross_game_companions_section(
+                            &rt.game,
+                            cg_comp,
+                            dual_session.as_deref_mut(),
+                        );
+                    }
                     // Test aid: `save::read_for_load` lets no save through that fails here.
                     let restore = if std::env::var_os("NVF_PLAY_TEST_LOAD_FAILS_LATE").is_some() { Err("test aid NVF_PLAY_TEST_LOAD_FAILS_LATE".to_string()) } else { rt.restore_save(&mut sim, *snap) };
                     match restore {

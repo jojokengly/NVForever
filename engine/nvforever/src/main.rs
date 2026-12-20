@@ -153,6 +153,7 @@ mod detection;
 mod dialogue_look;
 mod door_fade;
 mod draw_distance;
+mod dual_wasteland;
 mod doors;
 mod emittance;
 mod fade;
@@ -1142,6 +1143,19 @@ struct Args {
     /// before the cover goes (handoff.rs, #8040).
     #[arg(long, requires = "handoff", hide = true, value_parser = |s: &str| handoff::OldWindow::parse(s).ok_or("expected <windowed|borderless|exclusive>,X,Y,WxH"))]
     handoff_window: Option<handoff::OldWindow>,
+    /// Native TTW: select which wasteland to boot (`fo3`/`dc` or `fnv`/`mojave`) when
+    /// both read-only installs are linked in `NVForever.ini`.
+    #[arg(long, value_name = "WASTELAND")]
+    wasteland: Option<String>,
+    /// Native TTW: apply an incoming Character Passport JSON on arrival.
+    #[arg(long, value_name = "FILE")]
+    dual_passport: Option<PathBuf>,
+    /// Native TTW: dual-wasteland playthrough ID pairing Capital & Mojave saves.
+    #[arg(long, value_name = "ID")]
+    playthrough: Option<String>,
+    /// Native TTW: gameplay ruleset override (`native` or `unified_fnv`).
+    #[arg(long, value_name = "RULESET")]
+    ruleset: Option<String>,
     /// With --play: close message boxes that ask nothing (an OK button only, such as the
     /// add-on packs' start-up boxes) as soon as a script shows them; boxes with a choice
     /// stay open. For testing; the box's text is still logged.
@@ -1804,8 +1818,33 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     for problem in fnv_util::words::load(&fnv_util::words::dirs(exe_dir.as_deref(), home.as_deref())) {
         eprintln!("warning: language file skipped: {problem}");
     }
-    // The game's folder: `--data`, NVForever.ini or asked for; its files checked (setup.rs).
-    let install = match setup::game_install(args.data.as_deref(), benchmarking) {
+    // The game's folder: `--data`, `--wasteland`, NVForever.ini or asked for; its files checked (setup.rs).
+    let requested_wasteland = match args.wasteland.as_deref() {
+        Some(raw) => match fnv_install::GameKind::from_wasteland_arg(raw) {
+            Some(k) => Some(k),
+            None => {
+                eprintln!("error: --wasteland {raw:?}: expected fo3|dc or fnv|mojave");
+                return AppExit::error();
+            }
+        },
+        None => None,
+    };
+    let ruleset_override = match args.ruleset.as_deref() {
+        Some(raw) => match fnv_install::DualRuleset::parse(raw) {
+            Some(r) => Some(r),
+            None => {
+                eprintln!("error: --ruleset {raw:?}: expected native or unified_fnv");
+                return AppExit::error();
+            }
+        },
+        None => None,
+    };
+    let install = match (args.data.as_deref(), requested_wasteland) {
+        (Some(d), _) => setup::game_install(Some(d), benchmarking),
+        (None, Some(kind)) => setup::game_install_for_wasteland(kind),
+        (None, None) => setup::game_install(None, benchmarking),
+    };
+    let install = match install {
         Ok(g) => g,
         Err(e) => {
             eprintln!("error: {e}");
@@ -1818,6 +1857,23 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     // Every `fnv_install::guard_write` from here on refuses writes into this install,
     // also where the writer has none at hand (saves, test aids; #994).
     fnv_install::remember_game(&install);
+    // Native TTW dual-wasteland resolution (no-op for single-game & classic MPI TTW).
+    let dual_installs = if stock_benchmark {
+        None
+    } else {
+        setup::dual_wasteland_installs(&install, ruleset_override)
+    };
+    if let Some(ref dual) = dual_installs {
+        let secondary = dual.other(install.kind);
+        fnv_install::remember_secondary_game(secondary);
+        eprintln!(
+            "dual wasteland: Native TTW active — {} (primary) + {} (linked read-only), ruleset={}, max_level={}",
+            install.kind.wasteland_label(),
+            secondary.kind.wasteland_label(),
+            dual.ruleset.as_str(),
+            dual.max_level
+        );
+    }
     let default_plugins = args.plugins.iter().map(String::as_str).eq(MASTERS);
     if install.kind == fnv_install::GameKind::Fallout3 {
         let cli_args = COMMAND_LINE.get().map(Vec::as_slice).unwrap_or(&[]);
@@ -1902,7 +1958,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             }
         }
     } else if default_plugins && (!developer_data || ttw_benchmark) {
-        match setup::plugin_list(&install) {
+        match setup::plugin_list_for(&install, dual_installs.is_some()) {
             Ok(p) => args.plugins = p,
             Err(e) => {
                 eprintln!("error: {e}");
@@ -2146,9 +2202,43 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         }
     };
     pre_window.archives = t0.elapsed().as_secs_f64();
-    let game = match game {
+    let mut game = match game {
         Ok(g) => g,
         Err(e) => return fail(e),
+    };
+    // Native TTW: mount the linked secondary wasteland's read-only BSAs at strictly lowest
+    // precedence (plus `crossgame\` prefix) so carried cross-game items and companions render
+    // natively without ever shadowing a single active-wasteland asset.
+    if let Some(ref dual) = dual_installs {
+        let secondary = dual.other(install.kind);
+        let mut secondary_plugins = vec![secondary.kind.base_master().to_string()];
+        secondary_plugins.extend(secondary.addon_masters().into_iter().map(String::from));
+        if let Some(vfs) = std::sync::Arc::get_mut(&mut game.vfs) {
+            let mounted = vfs.mount_fallback_archives(&secondary.data, &secondary_plugins);
+            eprintln!(
+                "dual wasteland: mounted {mounted} secondary read-only archive(s) from {} at lowest precedence",
+                secondary.kind.display_name()
+            );
+        }
+    }
+    let pending_passport = match args.dual_passport.as_deref() {
+        Some(path) => match fnv_save::read_passport(path) {
+            Ok(p) => {
+                eprintln!(
+                    "dual wasteland: loaded incoming Character Passport {} ({} -> {}, level={}, caps={}, items={}, companions={})",
+                    path.display(),
+                    p.origin.wasteland_label(),
+                    p.destination.wasteland_label(),
+                    p.level,
+                    p.caps,
+                    p.items.len(),
+                    p.companions.len(),
+                );
+                Some(p)
+            }
+            Err(e) => return fail(format!("--dual-passport {}: {e}", path.display())),
+        },
+        None => None,
     };
     // What a mod manager (Vortex) left in Data that changes what loads, in plain words
     // (#7951): a base archive replaced by a mod's copy, a linked one, plugins Vortex
@@ -3312,6 +3402,22 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             app.add_plugins((cell_resets::CellResetsPlugin, resurrect::ResurrectPlugin, appearance::AppearancePlugin, zones::ZonesPlugin));
             // Weapon models scripts set, drawn (weapon_models.rs).
             app.add_plugins(weapon_models::WeaponModelsPlugin);
+            // Native TTW dual-wasteland session + ActorWorld cross-game projection.
+            if let Some(dual) = dual_installs {
+                let effective_ruleset = pending_passport
+                    .as_ref()
+                    .map(|p| p.ruleset)
+                    .unwrap_or(dual.ruleset);
+                let session = nvf_play::dual_wasteland::DualWastelandSession::new(
+                    install.kind,
+                    dual,
+                    args.playthrough.clone(),
+                    effective_ruleset,
+                    pending_passport,
+                );
+                app.insert_resource(session);
+                app.add_plugins(dual_wasteland::DualWastelandEnginePlugin);
+            }
             // What drawn NPCs wear and hold follows their inventories (outfits.rs).
             app.add_plugins(outfits::OutfitsPlugin);
             if shadow_probe::enabled() {
@@ -4070,6 +4176,7 @@ fn restart_args(args: &[String]) -> Vec<String> {
         #[cfg(any(test, debug_assertions, feature = "dev-aids"))]
         "--preview-weather",
         "--world", "--eye-height", "--size", "--window-at", "--handoff", "--handoff-window", "--host", "--join",
+        "--dual-passport",
     ];
     let follower = args.iter().any(|arg| arg == "--pilot-follow");
     let mut out = Vec::new();

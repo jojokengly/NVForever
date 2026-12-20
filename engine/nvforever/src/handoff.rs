@@ -99,6 +99,7 @@ use bevy::window::{PrimaryWindow, WindowMode};
 use bevy::winit::WINIT_WINDOWS;
 #[cfg(not(target_os = "android"))]
 use bevy::winit::{UpdateMode, WinitSettings};
+use nvf_play::dual_wasteland::WastelandHandoffRequest;
 use nvf_play::loading::{CoverRequest, Loading, Uncover};
 use nvf_play::save::{LoadRequest, Restoring, SaveWrites};
 use std::path::{Path, PathBuf};
@@ -423,8 +424,12 @@ enum Leaving {
     No,
     /// Asked; saves in flight are still being written. `None`: the main menu.
     Asked(Option<LoadRequest>),
+    /// Native TTW wasteland switch requested.
+    AskedWasteland(WastelandHandoffRequest),
     /// The screen is up since this many frames.
     Covered(Option<LoadRequest>, u32),
+    /// The screen is up for a Native TTW wasteland switch.
+    CoveredWasteland(WastelandHandoffRequest, u32),
     #[cfg(not(target_os = "android"))]
     Waiting(Successor),
     /// The new run is up: this one ends after this frame's `Last` ([`EndNow`]), removing
@@ -445,7 +450,7 @@ impl Handoff {
     /// new run failed and this one stays.
     pub fn leaving(&self) -> bool {
         match &self.0 {
-            Leaving::Covered(..) | Leaving::HandedOver(..) => true,
+            Leaving::Covered(..) | Leaving::CoveredWasteland(..) | Leaving::HandedOver(..) => true,
             #[cfg(not(target_os = "android"))]
             Leaving::Waiting(_) => true,
             _ => false,
@@ -464,7 +469,13 @@ impl Handoff {
 
     /// Whether what it is leaving for is a load (not the main menu).
     pub fn loading(&self) -> bool {
-        matches!(&self.0, Leaving::Covered(Some(_), _) | Leaving::Asked(Some(_)))
+        matches!(
+            &self.0,
+            Leaving::Covered(Some(_), _)
+                | Leaving::Asked(Some(_))
+                | Leaving::AskedWasteland(_)
+                | Leaving::CoveredWasteland(..)
+        )
     }
 }
 
@@ -526,6 +537,61 @@ pub fn with_run_seconds(args: &mut [String], left: f32) {
         }
         i += 1;
     }
+}
+
+/// Build successor arguments for a Native TTW wasteland transition, stripping the
+/// departing wasteland's `--data`, `--plugins`, `--wasteland`, `--dual-passport`,
+/// `--playthrough`, and `--ruleset` flags before inserting the destination's.
+pub fn wasteland_run_args(
+    keep: &[String],
+    req: &WastelandHandoffRequest,
+    placement: Option<Placement>,
+    file: &Path,
+) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut i = 0;
+    while i < keep.len() {
+        let a = &keep[i];
+        let name = a.split('=').next().unwrap_or(a);
+        if matches!(name, "--data" | "--wasteland" | "--dual-passport" | "--playthrough" | "--ruleset") {
+            i += if a.contains('=') { 1 } else { 2 };
+            continue;
+        }
+        if name == "--plugins" {
+            i += 1;
+            while i < keep.len() && !keep[i].starts_with("--") {
+                i += 1;
+            }
+            continue;
+        }
+        args.push(a.clone());
+        i += 1;
+    }
+    args.extend(["--data".into(), req.target_install.display().to_string()]);
+    args.extend(["--wasteland".into(), req.destination.wasteland_slug().into()]);
+    args.extend(["--playthrough".into(), req.playthrough_id.clone()]);
+    args.extend(["--ruleset".into(), req.ruleset.as_str().into()]);
+    if req.new_game {
+        args.push("--new-game".into());
+    } else {
+        if let Some(ref save_path) = req.load_save {
+            args.extend(["--load".into(), save_path.display().to_string()]);
+        } else {
+            if let Some(ref w) = req.arrival_world {
+                args.extend(["--world".into(), w.clone()]);
+            }
+            if let Some(ref c) = req.arrival_cell {
+                args.extend(["--cell".into(), c.clone()]);
+            }
+        }
+        if let Some(ref passport_path) = req.passport_path {
+            args.extend(["--dual-passport".into(), passport_path.display().to_string()]);
+        }
+    }
+    args.extend(placement.map(|p| p.args()).unwrap_or_default());
+    args.push("--handoff".into());
+    args.push(file.display().to_string());
+    args
 }
 
 /// The new run's arguments: this run's without those the save or the window decide
@@ -640,7 +706,7 @@ fn ready_file() -> PathBuf {
 /// A save not yet on disk (its thumbnail, its writer thread) is waited for.
 #[allow(clippy::too_many_arguments)]
 pub fn leave(
-    (mut asked, mut to_menu, mut refused): (MessageReader<LoadRequest>, MessageReader<nvf_play::pause::MainMenuRequest>, MessageReader<nvf_play::save::LoadRefused>),
+    (mut asked, mut to_menu, mut refused, mut wasteland): (MessageReader<LoadRequest>, MessageReader<nvf_play::pause::MainMenuRequest>, MessageReader<nvf_play::save::LoadRefused>, MessageReader<WastelandHandoffRequest>),
     (writes, hold, run_time): (Res<SaveWrites>, Option<Res<crate::coop::HoldLeave>>, Option<Res<RunTime>>),
     mut handoff: ResMut<Handoff>,
     (mut cover, mut uncover): (MessageWriter<CoverRequest>, MessageWriter<Uncover>),
@@ -654,10 +720,16 @@ pub fn leave(
 ) {
     let handoff = &mut *handoff;
     let why = refused.read().last().map(|r| r.0.clone());
+    let wasteland_req = wasteland.read().last().cloned();
     let request = asked.read().last().cloned().map(Some).or(to_menu.read().last().map(|_| None)).or(why.is_some().then_some(None));
     handoff.1 = why.or(handoff.1.take());
     let h = &mut handoff.0;
-    if let Some(r) = request {
+    if let Some(wreq) = wasteland_req {
+        match h {
+            Leaving::No => *h = Leaving::AskedWasteland(wreq),
+            _ => info!("load: already going; wasteland travel to {} ignored", wreq.destination.wasteland_label()),
+        }
+    } else if let Some(r) = request {
         match h {
             Leaving::No => *h = Leaving::Asked(r),
             _ => info!("load: already going; {} ignored", r.map_or("the main menu".to_string(), |r| r.path.display().to_string())),
@@ -667,6 +739,7 @@ pub fn leave(
         Leaving::No => {}
         Leaving::HandedOver(file) => *h = Leaving::HandedOver(file),
         Leaving::Asked(r) if writes.busy() => *h = Leaving::Asked(r),
+        Leaving::AskedWasteland(wreq) if writes.busy() => *h = Leaving::AskedWasteland(wreq),
         // A co-op guest going to the main menu saves its own game first (`crate::coop`;
         // only a guest in a host's world holds).
         Leaving::Asked(None) if hold.as_deref().is_some_and(|h| h.holds()) => *h = Leaving::Asked(None),
@@ -674,8 +747,57 @@ pub fn leave(
             cover.write(CoverRequest { to: r.as_ref().and_then(|r| destination_of(r, *location)) });
             *h = Leaving::Covered(r, 0);
         }
+        Leaving::AskedWasteland(wreq) => {
+            cover.write(CoverRequest { to: None });
+            *h = Leaving::CoveredWasteland(wreq, 0);
+        }
         Leaving::Covered(r, n) if !cover_wait_done(n, window.single().is_ok_and(|(_, w)| matches!(w.mode, WindowMode::Fullscreen(..)))) => {
             *h = Leaving::Covered(r, n + 1);
+        }
+        Leaving::CoveredWasteland(wreq, n) if !cover_wait_done(n, window.single().is_ok_and(|(_, w)| matches!(w.mode, WindowMode::Fullscreen(..)))) => {
+            *h = Leaving::CoveredWasteland(wreq, n + 1);
+        }
+        Leaving::CoveredWasteland(wreq, _) => {
+            let file = ready_file();
+            let _ = std::fs::remove_file(&file);
+            let _ = std::fs::remove_file(started_marker(&file));
+            let keep = crate::restart_args(&crate::command_line());
+            #[cfg(not(target_os = "android"))]
+            let started = {
+                let mut args = wasteland_run_args(&keep, &wreq, window.single().ok().map(|(e, w)| placement(w, e)), &file);
+                if let Budget::Left(left) = run_budget(&crate::command_line(), run_time.as_deref().map_or(0.0, |t| t.0), false) {
+                    with_run_seconds(&mut args, left);
+                }
+                std::env::current_exe()
+                    .map_err(|e| format!("cannot find this program to start it again: {e}"))
+                    .and_then(|exe| {
+                        let mut cmd = std::process::Command::new(&exe);
+                        cmd.args(&args);
+                        info!("dual wasteland: handing over to {}: {} {}", wreq.destination.wasteland_label(), exe.display(), args.join(" "));
+                        remove_driving_aids(&mut cmd, std::env::vars_os().map(|(key, _)| key));
+                        not_the_launchers_pipe(&mut cmd, std::env::var_os(fnv_install::LAUNCHER_STDERR_ENV).is_some());
+                        cmd.spawn().map_err(|e| format!("could not start {}: {e}", exe.display()))
+                    })
+            };
+            #[cfg(target_os = "android")]
+            let started: Result<(), String> = Err("wasteland handoff not supported on Android yet".into());
+            #[cfg(not(target_os = "android"))]
+            match started {
+                Ok(child) => {
+                    let settings = winit.clone();
+                    *winit = WinitSettings { focused_mode: UpdateMode::reactive_low_power(WAIT_TICK), unfocused_mode: UpdateMode::reactive_low_power(WAIT_TICK) };
+                    *h = Leaving::Waiting(Successor { child, file, started: Instant::now(), settings, handed_over: false });
+                }
+                Err(e) => {
+                    warn!("dual wasteland: {e}; staying");
+                    uncover.write(Uncover);
+                }
+            }
+            #[cfg(target_os = "android")]
+            if let Err(e) = started {
+                warn!("dual wasteland: {e}; staying");
+                uncover.write(Uncover);
+            }
         }
         // A co-op follower (`--pilot-follow`, a test run) has nothing to play once its
         // lobby ends: the run ends instead of starting a new one at the main menu, which
@@ -1700,5 +1822,49 @@ mod tests {
         assert!(!hidden.is_released());
         hidden.released = true;
         assert!(hidden.is_released());
+    }
+
+    #[test]
+    fn wasteland_run_args_strips_old_wasteland_flags_and_sets_destination() {
+        let keep: Vec<String> = [
+            "--play",
+            "--data",
+            "/games/fo3",
+            "--plugins",
+            "Fallout3.esm",
+            "BrokenSteel.esm",
+            "--wasteland",
+            "fo3",
+            "--playthrough",
+            "dw-old",
+            "--ruleset",
+            "native",
+            "--no-music",
+        ]
+        .map(String::from)
+        .to_vec();
+        let req = WastelandHandoffRequest {
+            target_install: PathBuf::from("/games/fnv"),
+            destination: fnv_install::GameKind::FalloutNV,
+            load_save: Some(PathBuf::from("/home/saves/dual/dw-1/mojave.nvfsave")),
+            passport_path: Some(PathBuf::from("/home/saves/dual/dw-1/passport.json")),
+            playthrough_id: "dw-1".into(),
+            ruleset: fnv_install::DualRuleset::UnifiedFnv,
+            new_game: false,
+            arrival_world: Some("WastelandNV".into()),
+            arrival_cell: Some("Goodsprings".into()),
+        };
+        let args = wasteland_run_args(&keep, &req, None, Path::new("/tmp/h.ready"));
+        assert!(args.contains(&"--play".to_string()));
+        assert!(args.contains(&"--no-music".to_string()));
+        assert!(!args.contains(&"Fallout3.esm".to_string()));
+        assert!(!args.contains(&"/games/fo3".to_string()));
+        assert!(args.windows(2).any(|w| w == ["--data", "/games/fnv"]));
+        assert!(args.windows(2).any(|w| w == ["--wasteland", "fnv"]));
+        assert!(args.windows(2).any(|w| w == ["--playthrough", "dw-1"]));
+        assert!(args.windows(2).any(|w| w == ["--ruleset", "unified_fnv"]));
+        assert!(args.windows(2).any(|w| w == ["--load", "/home/saves/dual/dw-1/mojave.nvfsave"]));
+        assert!(args.windows(2).any(|w| w == ["--dual-passport", "/home/saves/dual/dw-1/passport.json"]));
+        assert!(args.windows(2).any(|w| w == ["--handoff", "/tmp/h.ready"]));
     }
 }

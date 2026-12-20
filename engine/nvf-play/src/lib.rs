@@ -121,6 +121,7 @@ pub mod effect_sounds;
 pub mod emotes;
 pub mod fade;
 pub mod drowning;
+pub mod dual_wasteland;
 pub mod falls;
 pub mod file_bytes;
 pub mod key_repeat;
@@ -700,6 +701,7 @@ impl Plugin for PlayPlugin {
             .add_systems(PreUpdate, live_tool::settle)
             .add_plugins(aim_zoom::AimZoomPlugin)
             .add_plugins(save::SavePlugin)
+            .add_plugins(dual_wasteland::DualWastelandPlugin)
             .add_plugins(main_menu::MainMenuPlugin)
             .add_plugins(lobby::LobbyPlugin)
             // Arm wrestling at the saloon's table (an Extra co-op game, `extra_games`).

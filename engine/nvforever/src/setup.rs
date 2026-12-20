@@ -263,9 +263,10 @@ fn ask(home: &EngineHome, problem: Option<String>) -> Result<GameInstall, String
     })
 }
 
-/// The plugins to load, in order, from the home's `plugins.txt` (made or given new lines
-/// here); says what the player may want to know about it.
-pub fn plugin_list(game: &GameInstall) -> Result<Vec<String>, String> {
+/// The plugins to load, in order, from the home's plugin list (made or given new lines
+/// here); says what the player may want to know about it. When `dual_wasteland` is true,
+/// reads and writes `plugins-fo3.txt` or `plugins-fnv.txt` so FO3 and FNV DLCs never collide.
+pub fn plugin_list_for(game: &GameInstall, dual_wasteland: bool) -> Result<Vec<String>, String> {
     // Started from Mod Organizer 2: its profile's plugins, and the home's list is left alone.
     if let Some((file, s)) = fnv_install::mo2::sync(game).map_err(|e| e.to_string())? {
         eprintln!("setup: Mod Organizer 2 start: plugins from its profile ({})", file.display());
@@ -279,8 +280,8 @@ pub fn plugin_list(game: &GameInstall) -> Result<Vec<String>, String> {
         return Ok(s.load);
     }
     let home = EngineHome::user().ok_or("no folder for NVForever's settings and saves could be found (set NVFOREVER_HOME)")?;
-    let file = home.plugins_file();
-    let s = fnv_install::plugins::sync(&home, game).map_err(|e| e.to_string())?;
+    let file = home.plugins_file_for(game.kind, dual_wasteland);
+    let s = fnv_install::plugins::sync_for(&home, game, dual_wasteland).map_err(|e| e.to_string())?;
     if s.written {
         eprintln!("setup: plugin list written: {}", file.display());
     }
@@ -303,6 +304,52 @@ pub fn plugin_list(game: &GameInstall) -> Result<Vec<String>, String> {
     }
     eprintln!("setup: plugins: {}", s.load.join(", "));
     Ok(s.load)
+}
+
+/// Resolve an optional Native TTW dual-wasteland install pair from `NVForever.ini`.
+/// Returns `None` in single-game or classic MPI TTW setups, or when disabled.
+pub fn dual_wasteland_installs(
+    active: &GameInstall,
+    ruleset_override: Option<fnv_install::DualRuleset>,
+) -> Option<fnv_install::DualWastelandInstalls> {
+    let home = EngineHome::user()?;
+    let cfg = Config::load(&home).ok()?;
+    let mut dual = match cfg.resolve_dual_wasteland(Some(active)) {
+        Ok(Some(d)) => d,
+        Ok(None) => return None,
+        Err(e) => {
+            eprintln!("dual wasteland: disabled due to config error: {e}");
+            return None;
+        }
+    };
+    if let Some(r) = ruleset_override {
+        dual.ruleset = r;
+    }
+    let exe = std::env::current_exe().ok();
+    let overlap = dual.check_separation(&home, exe.as_deref());
+    if !overlap.is_empty() {
+        eprintln!("dual wasteland: disabled due to path overlap: {}", InstallError::Overlap(overlap));
+        return None;
+    }
+    if let Err(e) = dual.other(active.kind).check_files() {
+        eprintln!("dual wasteland: secondary install incomplete ({e}); continuing single-wasteland");
+        return None;
+    }
+    Some(dual)
+}
+
+/// Resolve a specific wasteland install when `--wasteland <fo3|fnv>` is requested without
+/// an explicit `--data`.
+pub fn game_install_for_wasteland(want: fnv_install::GameKind) -> Result<GameInstall, String> {
+    let home = EngineHome::user().ok_or("no folder for NVForever's settings and saves could be found (set NVFOREVER_HOME)")?;
+    home.create().map_err(|e| e.to_string())?;
+    let cfg = Config::load(&home).map_err(|e| e.to_string())?;
+    let dual = cfg
+        .resolve_dual_wasteland(None)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("--wasteland {} requires both Fallout3Path and FalloutNVPath in {}", want.wasteland_slug(), home.config_file().display()))?;
+    let chosen = dual.for_kind(want).clone();
+    validate(&chosen.root, &home)
 }
 
 /// Optional user SDL controller mapping file in NVForever's home directory

@@ -1846,7 +1846,7 @@ fn typing(
     (mut index, play, mut poker, location): (ResMut<SearchIndex>, Res<PlayWorld>, MessageWriter<crate::poker::OpenPoker>, Option<Res<crate::Location>>),
     (mut saves, mut loads, save_cfg, mut save_log): (MessageWriter<crate::save::SaveRequest>, MessageWriter<crate::save::LoadRequest>, Res<crate::save::SaveConfig>, ResMut<crate::save::SaveLog>),
     (pipboy, data, player): (Option<Res<crate::pipboy::data::DataState>>, Option<Res<nvf_assets::GameData>>, Option<Res<crate::player::Player>>),
-    (mut view, mut editor, mut phys): (ResMut<crate::collision_view::CollisionView>, ResMut<crate::editor::Editor>, Option<ResMut<PhysState>>),
+    (mut view, mut editor, mut phys, mut dual_session, mut wasteland_travel, model_lookup): (ResMut<crate::collision_view::CollisionView>, ResMut<crate::editor::Editor>, Option<ResMut<PhysState>>, Option<ResMut<crate::dual_wasteland::DualWastelandSession>>, Option<MessageWriter<crate::dual_wasteland::WastelandTravelRequest>>, Option<Res<crate::dual_wasteland::ActorModelLookup>>),
 ) {
     let typed: Vec<_> = typed.read().collect();
     // Where the scripts this system runs reach the world (`crate::script::with_script_world`).
@@ -1962,6 +1962,82 @@ fn typing(
                 _ => c.print("repl [on|off|vars|reset]: toggle OBScript REPL mode (or Ctrl+Space), list, or reset session variables"),
             },
             // Joint progression's debug words (`fnv_game::coop_joint`, coop-shared-progress.md §3.2).
+            "ttwstash" => match dual_session.as_deref() {
+                None => c.print("ttwstash: Native TTW dual-wasteland mode is not configured"),
+                Some(ds) => {
+                    let parts: Vec<&str> = rest.split_whitespace().collect();
+                    match parts.as_slice() {
+                        [] | ["list"] => match crate::dual_wasteland::stash_summary(&ds.playthrough_id) {
+                            Ok(s) => s.lines().for_each(|l| c.print(l)),
+                            Err(e) => c.print(format!("ttwstash: {e}")),
+                        },
+                        ["deposit", amt] | ["withdraw", amt] => match amt.parse::<i32>() {
+                            Ok(n) if n > 0 => {
+                                let delta = if parts[0] == "withdraw" { -n } else { n };
+                                match script.as_deref_mut().and_then(|s| s.rt.as_mut()) {
+                                    Some(rt) => {
+                                        let res = crate::script::with_world(rt, &mut sim, |rt| {
+                                            crate::dual_wasteland::stash_caps(&ds.playthrough_id, &mut rt.game, delta)
+                                        });
+                                        match res {
+                                            Ok(msg) => c.print(msg),
+                                            Err(e) => c.print(format!("ttwstash: {e}")),
+                                        }
+                                    }
+                                    None => c.print("ttwstash: scripts are not running"),
+                                }
+                            }
+                            _ => c.print("ttwstash: usage: ttwstash [list | deposit <caps> | withdraw <caps>]"),
+                        },
+                        _ => c.print("ttwstash: usage: ttwstash [list | deposit <caps> | withdraw <caps>]"),
+                    }
+                }
+            },
+            "ttwdismiss" => match (dual_session.as_deref_mut(), script.as_deref_mut().and_then(|s| s.rt.as_mut())) {
+                (None, _) => c.print("ttwdismiss: Native TTW dual-wasteland mode is not configured"),
+                (_, None) => c.print("ttwdismiss: scripts are not running"),
+                (Some(ds), Some(rt)) => {
+                    let lookup = model_lookup.as_deref().and_then(|l| l.0.as_ref());
+                    let res = crate::script::with_world(rt, &mut sim, |rt| {
+                        crate::dual_wasteland::dismiss_companion_home(ds, &mut rt.game, rest, lookup)
+                    });
+                    match res {
+                        Ok(msg) => c.print(msg),
+                        Err(e) => c.print(format!("ttwdismiss: {e}")),
+                    }
+                }
+            },
+            "travelwasteland" | "ttw" => {
+                match dual_session.as_deref() {
+                    None => {
+                        c.print("TravelWasteland: Native TTW dual-wasteland mode is not configured (set [DualWasteland] Fallout3Path & FalloutNVPath in NVForever.ini)");
+                    }
+                    Some(ds) => {
+                        let dest = if rest.trim().is_empty() {
+                            Some(ds.active.other())
+                        } else {
+                            fnv_install::GameKind::from_wasteland_arg(rest)
+                        };
+                        match dest {
+                            None => c.print(format!("TravelWasteland: unknown destination {rest:?}; use dc|fo3 or mojave|fnv")),
+                            Some(d) if d == ds.active => c.print(format!("TravelWasteland: already in the {}", ds.active.wasteland_label())),
+                            Some(d) => {
+                                c.print(format!("Travelling to the {} (Native TTW)...", d.wasteland_label()));
+                                if let Some(ref mut tx) = wasteland_travel {
+                                    tx.write(crate::dual_wasteland::WastelandTravelRequest { destination: d, new_game: false });
+                                }
+                                c.open = false;
+                                c.runs.clear();
+                                next.set(PlayState::Playing);
+                                for e in &roots {
+                                    commands.entity(e).despawn();
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
             "coop.presence" | "coop.ledger" => match script.as_deref().and_then(|s| s.rt.as_ref()) {
                 None => c.print(format!("{head}: scripts are not running")),
                 Some(rt) if lower == "coop.ledger" => rt.game.coop_ledger_lines().into_iter().for_each(|l| c.print(l)),

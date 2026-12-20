@@ -230,6 +230,8 @@ impl PendingLoad {
             runtime_forms_v1: body.runtime_forms_v1,
             codemod_world_v1: body.codemod_world_v1,
             codemod_vehicles_v1: body.codemod_vehicles_v1,
+            cross_game_items_v1: body.cross_game_items_v1,
+            cross_game_companions_v1: body.cross_game_companions_v1,
         });
         (PendingEngine(body.engine, path, order), scripts)
     }
@@ -908,6 +910,12 @@ fn save_now(world: &mut World, r: &SaveRequest) -> Result<(), String> {
                 .get_resource::<crate::sim::SimState>()
                 .and_then(|sim| b.build_save_section(sim))
         });
+    body.cross_game_items_v1 = world
+        .get_resource::<crate::dual_wasteland::DualWastelandSession>()
+        .and_then(|s| s.export_cross_game_section());
+    body.cross_game_companions_v1 = world
+        .get_resource::<crate::dual_wasteland::DualWastelandSession>()
+        .and_then(|s| s.export_cross_game_companions_section());
     let snapshot_ms = t0.elapsed().as_secs_f64() * 1e3;
     world.resource_mut::<SaveWrites>().waiting.push(Unwritten {
         path,
@@ -918,6 +926,77 @@ fn save_now(world: &mut World, r: &SaveRequest) -> Result<(), String> {
         t0,
         snapshot_ms,
     });
+    Ok(())
+}
+
+/// Synchronously snapshot and atomically write a save to an explicit `path` (used by
+/// Native TTW dual-wasteland transit so the departing wasteland's paired `.nvfsave` is
+/// guaranteed to be flushed on disk before `handoff.rs` spawns the successor) [design].
+pub(crate) fn save_sync_to_path(world: &mut World, path: &std::path::Path, kind: SaveKind) -> Result<(), String> {
+    let take = |world: &mut World, phys: Option<&mut crate::phys::PhysState>| {
+        let place = world.get_resource::<Location>().map(|l| crate::script::Place {
+            play: world.resource::<PlayWorld>().0,
+            worldspace: l.world,
+        });
+        world.resource_scope(|world, mut script: Mut<ScriptState>| {
+            world.resource_scope(|_world, mut sim: Mut<SimState>| {
+                let Some(rt) = script.rt.as_mut() else {
+                    return Err("scripts are not running".to_string());
+                };
+                if rt.game.world.peek(fnv_sim::FormId::PLAYER_REF).is_none()
+                    && sim.world.peek(fnv_sim::FormId::PLAYER_REF).is_none()
+                {
+                    return Err("no player in the world".to_string());
+                }
+                let run = |rt: &mut crate::script::Runtime| {
+                    let codemods = rt
+                        .codemods
+                        .as_deref()
+                        .map_or_else(Default::default, |mods| mods.snapshot());
+                    (rt.game.snapshot(), codemods)
+                };
+                let (game, codemods) = crate::script::with_script_world(
+                    rt,
+                    &mut sim,
+                    crate::script::WorldReach::new(phys, place),
+                    run,
+                );
+                Ok((game, codemods))
+            })
+        })
+    };
+    let (mut game, codemods) = if world.contains_resource::<crate::phys::PhysState>() {
+        world.resource_scope(|world, mut phys: Mut<crate::phys::PhysState>| take(world, Some(&mut phys)))
+    } else {
+        take(world, None)
+    }?;
+    game.mark_extender_saved();
+    let engine = engine_snapshot(world);
+    let mut hdr = header(world, kind, &game, &engine);
+    hdr.codemods = codemods.iter().map(|(id, state)| (id.clone(), state.version.clone())).collect();
+    let mut body = SaveBody::new(game, engine);
+    body.codemods = codemods;
+    body.runtime_forms_v1 = world
+        .get_resource::<crate::codemod_p2c::Phase2cBridge>()
+        .and_then(|b| b.export_runtime_forms_section());
+    body.codemod_world_v1 = world
+        .get_resource::<crate::codemod_p2c1::Phase2c1Bridge>()
+        .and_then(|b| b.export_world_section());
+    body.codemod_vehicles_v1 = world
+        .get_resource::<crate::codemod_p2d::Phase2dBridge>()
+        .and_then(|b| {
+            world
+                .get_resource::<crate::sim::SimState>()
+                .and_then(|sim| b.build_save_section(sim))
+        });
+    body.cross_game_items_v1 = world
+        .get_resource::<crate::dual_wasteland::DualWastelandSession>()
+        .and_then(|s| s.export_cross_game_section());
+    body.cross_game_companions_v1 = world
+        .get_resource::<crate::dual_wasteland::DualWastelandSession>()
+        .and_then(|s| s.export_cross_game_companions_section());
+    let body_bytes = serde_json::to_vec(&body).map_err(|e| format!("encode save body: {e}"))?;
+    fnv_save::write(path, &hdr, &[], &body_bytes, false).map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -1521,6 +1600,9 @@ fn header(world: &World, kind: SaveKind, game: &fnv_game::game::GameSnapshot, en
         .map(|p| fnv_save::CoopEntry { slot: p.slot, name: p.character.name.clone().unwrap_or_else(|| format!("Player {}", p.slot)), level: p.character.level.unwrap_or(game.sim.config.player_level as i32).max(1) as u32 })
         .collect();
     h.weather = engine.extra.get("sky").and_then(|v| v.get("weather")).and_then(|w| w.as_str()).map(str::to_string);
+    h.dual_wasteland = world
+        .get_resource::<crate::dual_wasteland::DualWastelandSession>()
+        .map(|s| s.header());
     h
 }
 
@@ -1723,6 +1805,8 @@ pub fn read_for_load(path: &std::path::Path, current: &[PluginEntry]) -> Result<
     // whole-body `serde_json::Value` parsing. Both `codemods` and the optional
     // sections were decoded/captured directly from `&f.body` above.
     let (runtime_forms_v1, codemod_world_v1, codemod_vehicles_v1) = split.decode_optional_sections();
+    let cross_game_items_v1 = split.decode_cross_game_items();
+    let cross_game_companions_v1 = split.decode_cross_game_companions();
     let code_mods = split.codemods;
     let mut fields = serde_json::Map::with_capacity(3);
     fields.insert("format".into(), serde_json::Value::String(split.format));
@@ -1736,6 +1820,8 @@ pub fn read_for_load(path: &std::path::Path, current: &[PluginEntry]) -> Result<
     body.runtime_forms_v1 = runtime_forms_v1;
     body.codemod_world_v1 = codemod_world_v1;
     body.codemod_vehicles_v1 = codemod_vehicles_v1;
+    body.cross_game_items_v1 = cross_game_items_v1;
+    body.cross_game_companions_v1 = cross_game_companions_v1;
     let gone = |id: fnv_sim::FormId| fnv_save::is_gone(id.0);
     let dropped_game = body.game.drop_gone(gone);
     let e = &mut body.engine;
