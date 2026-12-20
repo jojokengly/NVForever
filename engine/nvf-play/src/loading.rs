@@ -211,6 +211,8 @@ pub struct Loading {
     /// [documented: GECK wiki EnableLoadingMenu, "does not use any loading screens
     /// specific to the current location"].
     pub generic_next: bool,
+    /// Optional Native TTW cross-country rail narration banner rendered above the tip.
+    pub transit_banner: Option<String>,
     /// The next travel goes on behind plain black instead of a loading screen: a door's with
     /// the Seamless doors row on (`crate::seamless`: activation for a door whose far side
     /// cannot be staged, the scripts for a door a script activated). Taken by that travel.
@@ -782,6 +784,33 @@ fn spawn_screen(commands: &mut Commands, loading: &mut Loading, art: &mut Art, t
         .id();
     if let Some(image) = picture {
         commands.spawn((ImageNode { image_mode: NodeImageMode::Stretch, ..ImageNode::new(image) }, picture_node(), ChildOf(root)));
+    }
+    if let Some(banner) = loading.transit_banner.as_deref().map(str::trim).filter(|b| !b.is_empty()) {
+        commands
+            .spawn((
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: Val::Percent(10.0),
+                    right: Val::Percent(10.0),
+                    top: Val::Percent(14.0),
+                    padding: UiRect::axes(Val::Px(24.0), Val::Px(14.0)),
+                    border: UiRect::all(Val::Px(2.0)),
+                    justify_content: JustifyContent::Center,
+                    align_items: AlignItems::Center,
+                    ..default()
+                },
+                BackgroundColor(Color::srgba(0.04, 0.03, 0.02, 0.88)),
+                BorderColor::all(Color::srgb(0.95, 0.72, 0.25)),
+                ChildOf(root),
+            ))
+            .with_children(|p| {
+                p.spawn((
+                    Text::new(banner.to_string()),
+                    TextFont { font_size: FontSize::Px(22.0), ..default() },
+                    TextColor(Color::srgb(0.98, 0.82, 0.42)),
+                    TextLayout::justify(Justify::Center),
+                ));
+            });
     }
     // Drawn by `look::fit_tip` (this frame too). No text, no band.
     if let Some(text) = screen.map(|s| s.text.trim()).filter(|t| !t.is_empty() && !loading.hide_tips) {

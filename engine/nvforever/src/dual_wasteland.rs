@@ -4,16 +4,20 @@
 //! and provides `ActorModelLookup` for passport export (`docs/design/native-ttw.md`) [design].
 
 use crate::actors::ActorWorld;
+use crate::world::WorldRoot;
 use bevy::prelude::*;
 use fnv_actor::records::{Armor, Creature, FaceGen, Npc, Weapon};
+use fnv_game::dual_transit;
 use fnv_game::dual_wasteland::{PortableLook, PortableModelInfo};
 use fnv_save::{CrossGameCompanionBinding, CrossGameItemBinding, PortableItemKind};
 use fnv_sim::FormId;
+use nvf_assets::model::{ModelCtx, PreparedModel};
 use nvf_assets::GameData;
 use nvf_play::dual_wasteland::{ActorModelLookup, DualWastelandSession};
 use nvf_play::script::ScriptState;
-use nvf_play::PlaySet;
-use std::collections::HashMap;
+use nvf_play::sim::SimState;
+use nvf_play::{PlaySet, RefVisual};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 pub struct DualWastelandEnginePlugin;
@@ -25,6 +29,7 @@ impl Plugin for DualWastelandEnginePlugin {
             (
                 install_model_lookup.in_set(PlaySet::Input),
                 sync_cross_game_actors.after(PlaySet::Scripts),
+                sync_transit_station_visuals.after(PlaySet::Scripts),
             ),
         );
     }
@@ -322,5 +327,111 @@ fn sync_cross_game_actors(
             project_companion_to_actors(binding, aw, script.as_deref());
         }
         info!("dual wasteland: projected {} cross-wasteland companion(s) into ActorWorld", comps.len());
+    }
+}
+
+/// Spawn a prepared static NIF prop under `parent` tagged with `RefVisual(ref_id)` so
+/// disabling/enabling the simulation reference controls visibility automatically.
+fn spawn_transit_prop(
+    commands: &mut Commands,
+    parent: Entity,
+    ref_id: u32,
+    local: Transform,
+    prepared: &PreparedModel,
+) -> Entity {
+    let root = commands
+        .spawn((local, Visibility::Inherited, RefVisual(ref_id), ChildOf(parent)))
+        .id();
+    let to_t = |a: &bevy::math::Affine3A| Transform::from_matrix(Mat4::from(*a));
+    let file_root = commands
+        .spawn((to_t(&prepared.root), Visibility::Inherited, RefVisual(ref_id), ChildOf(root)))
+        .id();
+    let nodes: Vec<Entity> = prepared
+        .nodes
+        .iter()
+        .map(|n| commands.spawn((to_t(&n.local), Visibility::Inherited, RefVisual(ref_id))).id())
+        .collect();
+    for (n, &e) in prepared.nodes.iter().zip(&nodes) {
+        commands
+            .entity(n.parent.map_or(file_root, |p| nodes[p]))
+            .add_child(e);
+    }
+    for shape in &prepared.shapes {
+        let e = commands
+            .spawn((
+                Mesh3d(shape.mesh.clone()),
+                MeshMaterial3d(shape.material.clone()),
+                to_t(&shape.own),
+                Visibility::Inherited,
+                RefVisual(ref_id),
+            ))
+            .id();
+        commands
+            .entity(shape.node.map_or(file_root, |n| nodes[n]))
+            .add_child(e);
+    }
+    root
+}
+
+/// Spawn real native Bethesda `.nif` meshes under `WorldRoot` for every placed Native TTW
+/// transit station piece in `SimState`. No-op outside dual-wasteland mode.
+#[allow(clippy::too_many_arguments)]
+fn sync_transit_station_visuals(
+    session: Option<Res<DualWastelandSession>>,
+    sim: Option<Res<SimState>>,
+    world_roots: Query<Entity, With<WorldRoot>>,
+    mut models: ModelCtx,
+    mut commands: Commands,
+    mut spawned: Local<HashSet<u32>>,
+    existing: Query<&RefVisual>,
+) {
+    let (Some(session), Some(sim)) = (session, sim) else {
+        return;
+    };
+    let Ok(world_root) = world_roots.single() else {
+        return;
+    };
+    // If world was rebuilt / visuals despawned, clear our tracking set.
+    if !spawned.is_empty() && !existing.iter().any(|v| spawned.contains(&v.0)) {
+        spawned.clear();
+    }
+    for station in dual_transit::TRANSIT_STATIONS {
+        if station.wasteland != session.active {
+            continue;
+        }
+        for prop in station.props {
+            let rid = prop.ref_id.0;
+            if spawned.contains(&rid) {
+                continue;
+            }
+            let Some(state) = sim.world.peek(prop.ref_id) else {
+                continue;
+            };
+            if state.deleted() || !state.enabled() {
+                continue;
+            }
+            let Some(prepared) = models.model_swapped(prop.model_path, false, &[]) else {
+                warn!(
+                    "dual transit: failed to load native mesh {} for {} (0x{rid:08X})",
+                    prop.model_path, prop.name
+                );
+                spawned.insert(rid);
+                continue;
+            };
+            let local = Transform::from_translation(Vec3::from_array(state.pos))
+                .with_rotation(Quat::from_rotation_z(-state.rot[2]))
+                .with_scale(Vec3::splat(prop.scale));
+            spawn_transit_prop(&mut commands, world_root, rid, local, &prepared);
+            spawned.insert(rid);
+            info!(
+                "dual transit: rendered {} ({}) from {} at ({:.1}, {:.1}, {:.1})",
+                prop.name,
+                prop.ref_id,
+                prop.model_path,
+                state.pos[0],
+                state.pos[1],
+                state.pos[2]
+            );
+        }
     }
 }

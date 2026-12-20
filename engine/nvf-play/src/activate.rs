@@ -153,6 +153,24 @@ pub fn describe(sim: &SimState, index: &fnv_world::WorldIndex, form_id: u32) -> 
         Some(_) => return None,
         None => {}
     }
+    // Native TTW physical train stations (`fnv_game::dual_transit`): placed only when
+    // `dual_rules().is_some()`. Decorative scenery pieces offer no prompt.
+    if let Some((_, prop)) = fnv_game::dual_transit::transit_prop_of(id) {
+        if !prop.interactive {
+            return None;
+        }
+        let has_pass = sim
+            .world
+            .peek(FormId::PLAYER_REF)
+            .and_then(|r| r.inventory.as_ref())
+            .is_some_and(|inv| inv.count(fnv_game::dual_transit::RAIL_PASS_BASE) > 0);
+        let (_, label) = fnv_game::dual_transit::transit_prompt(
+            has_pass,
+            fnv_game::dual_transit::DEFAULT_RAIL_FARE_CAPS,
+            id,
+        )?;
+        return Some((prop.name.to_string(), Action::Custom(label)));
+    }
     // A primitive (XPRM) is a trigger volume or marker, not an object to use, whatever
     // name its activator has (docs/spec-notes/level-design.md §4.1).
     if placed.is_some_and(|p| p.primitive.is_some()) {
@@ -1161,7 +1179,7 @@ pub(crate) fn activate(
     script: Option<ResMut<crate::script::ScriptState>>,
     locks: Option<Res<crate::control::ControlLocks>>,
     stats: Option<ResMut<crate::control::LockStats>>,
-    (mut mines, mut disarm_rolls, mut hold, mut used, (match_tables, match_extra, p2c, p3b, player), mut bottles, mut sips, (mut staged, location, staged_phys, real, crossing_hold)): (Option<ResMut<crate::mines::Mines>>, Local<u64>, Local<Option<(u32, f32, bool)>>, Option<ResMut<Messages<crate::ItemUsed>>>, (Option<Res<crate::coop_tables::Tables>>, Option<Res<crate::extra_games::ExtraGames>>, Option<Res<crate::codemod_p2c::Phase2cBridge>>, Option<Res<crate::codemod_p3b::Phase3bBridge>>, Option<Res<Player>>), Option<MessageWriter<crate::drink_world::BottleUsed>>, Local<SipPace>, SeamlessDoor),
+    (mut mines, mut disarm_rolls, mut hold, mut used, (match_tables, match_extra, p2c, p3b, player), (mut bottles, mut transit_used), mut sips, (mut staged, location, staged_phys, real, crossing_hold)): (Option<ResMut<crate::mines::Mines>>, Local<u64>, Local<Option<(u32, f32, bool)>>, Option<ResMut<Messages<crate::ItemUsed>>>, (Option<Res<crate::coop_tables::Tables>>, Option<Res<crate::extra_games::ExtraGames>>, Option<Res<crate::codemod_p2c::Phase2cBridge>>, Option<Res<crate::codemod_p3b::Phase3bBridge>>, Option<Res<Player>>), (Option<MessageWriter<crate::drink_world::BottleUsed>>, Option<MessageWriter<crate::dual_wasteland::TransitStationActivated>>), Local<SipPace>, SeamlessDoor),
 ) {
     // A reference queued by a lock just opened, or by the perks' choice list answered
     // with the default action: activated as if E were pressed on it.
@@ -1465,6 +1483,26 @@ pub(crate) fn activate(
         info!("activate 0x{:08X} {}: a drinking contest's bottle", t.form_id, t.name);
         if let Some(b) = bottles.as_mut() {
             b.write(crate::drink_world::BottleUsed { bottle: t.form_id });
+        }
+        return;
+    }
+    // Native TTW physical train station doors & ticket kiosks (`crate::dual_wasteland`).
+    if let Some((station, prop)) = fnv_game::dual_transit::transit_prop_of(FormId(t.form_id)) {
+        if prop.interactive {
+            info!(
+                "activate 0x{:08X} {}: Native TTW transit {} ({})",
+                t.form_id,
+                t.name,
+                if prop.is_kiosk { "kiosk" } else { "door" },
+                station.id
+            );
+            if let Some(tw) = transit_used.as_mut() {
+                tw.write(crate::dual_wasteland::TransitStationActivated {
+                    station_id: station.id,
+                    is_kiosk: prop.is_kiosk,
+                    ref_id: t.form_id,
+                });
+            }
         }
         return;
     }

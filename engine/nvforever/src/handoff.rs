@@ -553,7 +553,10 @@ pub fn wasteland_run_args(
     while i < keep.len() {
         let a = &keep[i];
         let name = a.split('=').next().unwrap_or(a);
-        if matches!(name, "--data" | "--wasteland" | "--dual-passport" | "--playthrough" | "--ruleset") {
+        if matches!(
+            name,
+            "--data" | "--wasteland" | "--dual-passport" | "--playthrough" | "--ruleset" | "--transit-banner"
+        ) {
             i += if a.contains('=') { 1 } else { 2 };
             continue;
         }
@@ -573,6 +576,11 @@ pub fn wasteland_run_args(
     args.extend(["--ruleset".into(), req.ruleset.as_str().into()]);
     if req.new_game {
         args.push("--new-game".into());
+        if req.post_chargen_passport {
+            if let Some(ref passport_path) = req.passport_path {
+                args.extend(["--dual-passport".into(), passport_path.display().to_string()]);
+            }
+        }
     } else {
         if let Some(ref save_path) = req.load_save {
             args.extend(["--load".into(), save_path.display().to_string()]);
@@ -775,6 +783,13 @@ pub fn leave(
                         cmd.args(&args);
                         info!("dual wasteland: handing over to {}: {} {}", wreq.destination.wasteland_label(), exe.display(), args.join(" "));
                         remove_driving_aids(&mut cmd, std::env::vars_os().map(|(key, _)| key));
+                        // Propagate transit narration banner via env var so clap in `main.rs`
+                        // doesn't need a new CLI flag outside T93's file ownership.
+                        if let Some(ref banner) = wreq.transit_banner {
+                            cmd.env("NVF_TRANSIT_BANNER", banner);
+                        } else {
+                            cmd.env_remove("NVF_TRANSIT_BANNER");
+                        }
                         not_the_launchers_pipe(&mut cmd, std::env::var_os(fnv_install::LAUNCHER_STDERR_ENV).is_some());
                         cmd.spawn().map_err(|e| format!("could not start {}: {e}", exe.display()))
                     })
@@ -1853,6 +1868,8 @@ mod tests {
             new_game: false,
             arrival_world: Some("WastelandNV".into()),
             arrival_cell: Some("Goodsprings".into()),
+            transit_banner: None,
+            post_chargen_passport: false,
         };
         let args = wasteland_run_args(&keep, &req, None, Path::new("/tmp/h.ready"));
         assert!(args.contains(&"--play".to_string()));

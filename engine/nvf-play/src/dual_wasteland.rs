@@ -4,20 +4,26 @@
 
 use crate::combat::Combat;
 use crate::corner_messages::CornerMessages;
-use crate::script::{with_world, ScriptState};
+use crate::script::{with_world, Runtime, ScriptState};
 use crate::script_events::Note;
 use crate::sim::SimState;
+use crate::ui_pointer::{Button, PointerState};
 use crate::{Location, PlaySet, PlayState, PlayWorld};
 use bevy::prelude::*;
 use fnv_combat::data::{AmmoStats, ArmorStats, CombatForms, WeaponStats};
 use fnv_game::actor_values as av;
 use fnv_game::data::GameData;
+use fnv_game::dual_transit::{
+    self, apply_travel_time_skip, buy_rail_ticket, check_transit_ticket, compute_travel_time_skip,
+    ensure_transit_stations_with_ground, hack_rail_ticket, has_rail_pass, set_rail_pass,
+    transit_station_by_id, TransitStation, TransitTicketResult, TravelTimeSkip,
+};
 use fnv_game::dual_wasteland::{
     apply_passport, apply_returning_companions, dismiss_cross_game_companion, export_passport,
     register_cross_game_companion_sim_and_meta, register_cross_game_sim_and_meta,
     PortableModelInfo,
 };
-use fnv_install::{DualRuleset, DualWastelandInstalls, EngineHome, GameKind};
+use fnv_install::{DualRuleset, DualWastelandInstalls, EngineHome, GameKind, MojaveFirstArrival};
 use fnv_save::{
     default_arrival, dual_passport_path, dual_returning_path, dual_save_path, dual_stash_path,
     new_playthrough_id, read_returning_companions, read_stash, write_passport,
@@ -33,6 +39,15 @@ use std::sync::Arc;
 /// `ActorWorld::actors` when exporting a [`CharacterPassport`].
 #[derive(Resource, Clone, Default)]
 pub struct ActorModelLookup(pub Option<Arc<dyn Fn(FormId) -> PortableModelInfo + Send + Sync>>);
+
+/// Emitted by `activate.rs` when the player presses `E` on a physical Native TTW train
+/// station door, rail car, or ticket kiosk.
+#[derive(Message, Debug, Clone, PartialEq, Eq)]
+pub struct TransitStationActivated {
+    pub station_id: &'static str,
+    pub is_kiosk: bool,
+    pub ref_id: u32,
+}
 
 /// Request to travel to `destination` wasteland (or start a New Game there).
 #[derive(Message, Debug, Clone)]
@@ -56,6 +71,153 @@ pub struct WastelandHandoffRequest {
     pub new_game: bool,
     pub arrival_world: Option<String>,
     pub arrival_cell: Option<String>,
+    /// Optional narration banner shown on both departing and arriving loading screens.
+    pub transit_banner: Option<String>,
+    /// `true` when booting Doc Mitchell's opening with a passport applied after chargen.
+    pub post_chargen_passport: bool,
+}
+
+/// Active mode of the Native TTW Transit Boarding Modal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransitModalState {
+    pub station_id: &'static str,
+    pub station_name: String,
+    pub destination: GameKind,
+    pub companions: Vec<String>,
+    pub has_pass: bool,
+    pub fare_caps: i32,
+    pub player_caps: i32,
+    pub science: i32,
+    pub science_req: u8,
+    pub first_mojave_ask: bool,
+    pub status_note: Option<String>,
+}
+
+/// Format the cross-country rail narration card displayed during handoff loading screens.
+pub fn transit_banner_text(
+    origin: GameKind,
+    destination: GameKind,
+    skip: TravelTimeSkip,
+) -> String {
+    match (origin, destination) {
+        (GameKind::Fallout3, GameKind::FalloutNV) if skip.first_mojave_visit && skip.years > 0.0 => {
+            let yrs = skip.years.round() as i32;
+            format!("Crossing the Wasteland by Rail — {yrs} Years Later — Arriving in the Mojave...")
+        }
+        (GameKind::Fallout3, GameKind::FalloutNV) => {
+            let days = skip.days.round().max(0.0) as i32;
+            if days > 0 {
+                format!("Crossing the Wasteland by Rail — {days} Days Later — Arriving in the Mojave...")
+            } else {
+                "Crossing the Wasteland by Rail — Arriving in the Mojave...".to_string()
+            }
+        }
+        (GameKind::FalloutNV, GameKind::Fallout3) => {
+            let days = skip.days.round().max(0.0) as i32;
+            if days > 0 {
+                format!("Crossing the Wasteland by Rail — {days} Days Later — Returning to the Capital Wasteland...")
+            } else {
+                "Crossing the Wasteland by Rail — Returning to the Capital Wasteland...".to_string()
+            }
+        }
+        _ => format!("Traveling to the {}...", destination.wasteland_label()),
+    }
+}
+
+/// Pure helper computing arrival CLI arguments for a Native TTW transition (unit-tested
+/// here rather than inside `nvforever`!).
+pub fn build_arrival_cli_args(
+    destination: GameKind,
+    arrival_mode: Option<MojaveFirstArrival>,
+    first_mojave_visit: bool,
+    banner: &str,
+) -> Vec<String> {
+    let mut args = Vec::new();
+    match (destination, arrival_mode, first_mojave_visit) {
+        (GameKind::FalloutNV, Some(MojaveFirstArrival::DocMitchellOpening), _) => {
+            args.push("--new-game".to_string());
+        }
+        (GameKind::FalloutNV, Some(MojaveFirstArrival::DirectTrain), _) => {
+            args.extend([
+                "--world".to_string(),
+                "FreesideNorthWorld".to_string(),
+                "--cell".to_string(),
+                "FreesideNorthBodyguards".to_string(),
+            ]);
+        }
+        (GameKind::FalloutNV, _, true) => {
+            args.extend([
+                "--world".to_string(),
+                "FreesideNorthWorld".to_string(),
+                "--cell".to_string(),
+                "FreesideNorthBodyguards".to_string(),
+            ]);
+        }
+        (GameKind::FalloutNV, _, false) => {
+            args.extend([
+                "--world".to_string(),
+                "WastelandNV".to_string(),
+                "--cell".to_string(),
+                "Goodsprings".to_string(),
+            ]);
+        }
+        (GameKind::Fallout3, _, _) => {
+            args.extend([
+                "--world".to_string(),
+                "Wasteland".to_string(),
+                "--cell".to_string(),
+                "MegatonTown".to_string(),
+            ]);
+        }
+    }
+    if !banner.trim().is_empty() {
+        args.extend(["--transit-banner".to_string(), banner.trim().to_string()]);
+    }
+    args
+}
+
+/// Parse an incoming transit narration banner from CLI arguments (`--transit-banner`)
+/// or the `NVF_TRANSIT_BANNER` environment variable.
+pub fn parse_transit_banner(
+    args: impl IntoIterator<Item = String>,
+    env_val: Option<String>,
+) -> Option<String> {
+    let mut it = args.into_iter();
+    while let Some(arg) = it.next() {
+        if let Some(val) = arg.strip_prefix("--transit-banner=") {
+            let v = val.trim();
+            if !v.is_empty() {
+                return Some(v.to_string());
+            }
+        } else if arg == "--transit-banner" {
+            if let Some(val) = it.next() {
+                let v = val.trim();
+                if !v.is_empty() {
+                    return Some(v.to_string());
+                }
+            }
+        }
+    }
+    env_val
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Check whether the player is still inside Doc Mitchell's opening intro (`VCG00`), so a
+/// `DocMitchellOpening` passport waits to apply until wake-up/chargen finishes.
+pub fn should_defer_post_chargen_passport(
+    active: GameKind,
+    passport: &CharacterPassport,
+    cell_edid: Option<&str>,
+    player_level: i32,
+) -> bool {
+    active == GameKind::FalloutNV
+        && passport.arrival_mode == Some(MojaveFirstArrival::DocMitchellOpening)
+        && player_level <= 1
+        && cell_edid.is_some_and(|c| {
+            let lc = c.to_ascii_lowercase();
+            lc.contains("docmitchell") || lc.contains("gsdocmitchell")
+        })
 }
 
 /// Active Native TTW dual-wasteland session resource. Absent in single-game FNV,
@@ -75,6 +237,15 @@ pub struct DualWastelandSession {
     /// Passport waiting to be applied once `ScriptState::rt` is ready (and after any
     /// `--load` save finishes restoring).
     pub pending_passport: Option<CharacterPassport>,
+    /// Passport parked while Doc Mitchell's opening intro (`VCG00`) runs; applied
+    /// automatically once the player finishes waking up / exits Doc Mitchell's house.
+    pub pending_post_chargen_passport: Option<CharacterPassport>,
+    /// Whether the player holds a paid or Science-hacked Cross-Country Rail Pass.
+    pub rail_pass: bool,
+    /// Whether the player has visited the Mojave Wasteland at least once.
+    pub visited_mojave: bool,
+    /// Whether the player has visited the Capital Wasteland at least once.
+    pub visited_capital: bool,
     /// Newly projected cross-game items awaiting `ActorWorld::actors` 3D model sync in
     /// `nvforever`.
     pub pending_actor_sync: Vec<CrossGameItemBinding>,
@@ -83,6 +254,12 @@ pub struct DualWastelandSession {
     pub pending_companion_sync: Vec<CrossGameCompanionBinding>,
     /// Active in-world transit kiosk confirmation state (`None` when closed).
     pub transit_confirm: Option<TransitHub>,
+    /// Active Transit Boarding Modal state (`None` when closed).
+    pub transit_modal: Option<TransitModalState>,
+    /// Selected first-visit Mojave arrival mode waiting for `handle_wasteland_travel`.
+    pub pending_arrival_mode: Option<MojaveFirstArrival>,
+    /// Narration banner text inherited from the departing process via CLI / env.
+    pub active_transit_banner: Option<String>,
 }
 
 impl DualWastelandSession {
@@ -98,6 +275,13 @@ impl DualWastelandSession {
             .map(|p| p.playthrough_id.clone())
             .or(playthrough_id)
             .unwrap_or_else(new_playthrough_id);
+        let rail_pass = pending_passport.as_ref().is_some_and(|p| p.rail_pass);
+        let visited_mojave = active == GameKind::FalloutNV
+            || pending_passport.as_ref().is_some_and(|p| p.visited_mojave);
+        let visited_capital = active == GameKind::Fallout3
+            || pending_passport.as_ref().is_some_and(|p| p.visited_capital);
+        let active_transit_banner =
+            parse_transit_banner(std::env::args(), std::env::var("NVF_TRANSIT_BANNER").ok());
         Self {
             active,
             installs,
@@ -106,9 +290,16 @@ impl DualWastelandSession {
             cross_game_items: Vec::new(),
             cross_game_companions: Vec::new(),
             pending_passport,
+            pending_post_chargen_passport: None,
+            rail_pass,
+            visited_mojave,
+            visited_capital,
             pending_actor_sync: Vec::new(),
             pending_companion_sync: Vec::new(),
             transit_confirm: None,
+            transit_modal: None,
+            pending_arrival_mode: None,
+            active_transit_banner,
         }
     }
 
@@ -468,32 +659,484 @@ pub fn stash_caps(
 #[derive(Component)]
 struct TransitOverlay;
 
+#[derive(Component)]
+enum TransitButton {
+    Primary,
+    Secondary,
+    Cancel,
+}
+
 pub struct DualWastelandPlugin;
 
 impl Plugin for DualWastelandPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<ActorModelLookup>()
+            .add_message::<TransitStationActivated>()
             .add_message::<WastelandTravelRequest>()
             .add_message::<WastelandHandoffRequest>()
+            .add_systems(Startup, seed_transit_loading_banner)
             .add_systems(
                 Update,
                 (
                     apply_pending_passport.in_set(PlaySet::Scripts),
+                    ensure_stations_on_cell_load.in_set(PlaySet::Scripts),
+                    handle_transit_activation.in_set(PlaySet::Ui),
                     transit_kiosk_input.in_set(PlaySet::Ui),
+                    transit_modal_ui.in_set(PlaySet::Ui),
                     handle_wasteland_travel.in_set(PlaySet::Sync),
                 ),
             );
     }
 }
 
+/// Propagate an incoming `--transit-banner` / `NVF_TRANSIT_BANNER` into `Loading` so the
+/// arriving process displays the same cross-country rail narration card immediately.
+fn seed_transit_loading_banner(
+    loading: Option<ResMut<crate::loading::Loading>>,
+    session: Option<Res<DualWastelandSession>>,
+) {
+    let Some(mut loading) = loading else { return };
+    if loading.transit_banner.is_some() {
+        return;
+    }
+    let banner = session
+        .and_then(|s| s.active_transit_banner.clone())
+        .or_else(|| parse_transit_banner(std::env::args(), std::env::var("NVF_TRANSIT_BANNER").ok()));
+    if banner.is_some() {
+        loading.transit_banner = banner;
+    }
+}
+
+/// Idempotently place physical Native TTW train stations whenever loaded cells change,
+/// ground-snapping every piece against live physics terrain/walkway collision.
+fn ensure_stations_on_cell_load(
+    session: Option<Res<DualWastelandSession>>,
+    mut script: Option<ResMut<ScriptState>>,
+    mut sim: ResMut<SimState>,
+    mut phys: Option<ResMut<crate::phys::PhysState>>,
+    location: Option<Res<Location>>,
+    mut last_key: Local<Option<(usize, u64)>>,
+) {
+    if session.is_none() {
+        return;
+    }
+    let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) else {
+        return;
+    };
+    if rt.game.dual_rules().is_none() {
+        return;
+    }
+    let count = rt.game.loaded_cells.len();
+    let hash = rt
+        .game
+        .loaded_cells
+        .iter()
+        .fold(0u64, |acc, c| acc.wrapping_mul(31).wrapping_add(u64::from(c.0)));
+    let key = (count, hash);
+    if *last_key == Some(key) {
+        return;
+    }
+    *last_key = Some(key);
+    let active_cell = location.as_ref().and_then(|l| l.interior).map(FormId);
+    let made = with_world(rt, &mut sim, |rt| {
+        ensure_transit_stations_with_ground(&mut rt.game, active_cell, |probe| {
+            phys.as_mut()
+                .and_then(|p| p.ground_below(probe, 64.0, 768.0))
+                .map(|hit| hit.point[2])
+        })
+    });
+    if !made.is_empty() {
+        info!("dual transit: placed {} station ref(s)", made.len());
+    }
+}
+
+/// Build the snapshot used by the Transit Boarding Modal from live game state.
+fn build_modal_state(
+    session: &DualWastelandSession,
+    station: &TransitStation,
+    rt: &mut Runtime,
+    sim: &mut SimState,
+) -> TransitModalState {
+    let rules = session.installs.rules;
+    let (ticket, companions) = with_world(rt, sim, |rt| {
+        let t = check_transit_ticket(&mut rt.game);
+        let comps: Vec<String> = rt
+            .game
+            .extra
+            .iter()
+            .filter(|(id, ex)| ex.teammate && **id != FormId::PLAYER_REF)
+            .filter_map(|(id, _)| {
+                let base = rt.game.world.peek(*id)?.base;
+                let name = rt.game.data.name(base);
+                (!name.is_empty()).then(|| name.to_string())
+            })
+            .collect();
+        (t, comps)
+    });
+    let (has_pass, fare_caps, player_caps, science, science_req) = match ticket {
+        TransitTicketResult::AlreadyHasPass => (
+            true,
+            rules.train_fare_caps,
+            0,
+            0,
+            rules.train_science_bypass,
+        ),
+        TransitTicketResult::BoardNow { cost, .. } => {
+            (true, cost, 0, 0, rules.train_science_bypass)
+        }
+        TransitTicketResult::NeedTicket {
+            cost,
+            player_caps,
+            science,
+            science_req,
+        } => (false, cost, player_caps, science, science_req),
+    };
+    let has_pass = has_pass || session.rail_pass;
+    let first_mojave_ask = session.active == GameKind::Fallout3
+        && station.destination == GameKind::FalloutNV
+        && !session.visited_mojave
+        && rules.mojave_first_arrival == MojaveFirstArrival::AskOnArrival;
+    TransitModalState {
+        station_id: station.id,
+        station_name: station.name.to_string(),
+        destination: station.destination,
+        companions,
+        has_pass,
+        fare_caps,
+        player_caps,
+        science,
+        science_req,
+        first_mojave_ask,
+        status_note: None,
+    }
+}
+
+/// Handle `E` activations emitted by `activate.rs` on physical station doors/kiosks.
+fn handle_transit_activation(
+    mut events: MessageReader<TransitStationActivated>,
+    mut session: Option<ResMut<DualWastelandSession>>,
+    mut script: Option<ResMut<ScriptState>>,
+    mut sim: ResMut<SimState>,
+    mut commands: Commands,
+    overlays: Query<Entity, With<TransitOverlay>>,
+) {
+    let Some(ev) = events.read().last().cloned() else {
+        return;
+    };
+    let (Some(session), Some(rt)) = (
+        session.as_deref_mut(),
+        script.as_deref_mut().and_then(|s| s.rt.as_mut()),
+    ) else {
+        return;
+    };
+    let Some(station) = transit_station_by_id(ev.station_id) else {
+        return;
+    };
+    let modal = build_modal_state(session, station, rt, &mut sim);
+    for e in &overlays {
+        commands.entity(e).despawn();
+    }
+    spawn_transit_modal(&mut commands, &modal);
+    session.transit_modal = Some(modal);
+}
+
+fn spawn_transit_modal(commands: &mut Commands, modal: &TransitModalState) {
+    let accent = Color::srgb(0.96, 0.72, 0.24);
+    let dim = Color::srgb(0.76, 0.68, 0.50);
+    let panel_bg = Color::srgba(0.04, 0.04, 0.03, 0.96);
+
+    let comp_line = if modal.companions.is_empty() {
+        "Traveling solo".to_string()
+    } else {
+        format!("Boarding with: {}", modal.companions.join(", "))
+    };
+    let fare_line = if modal.has_pass || modal.fare_caps <= 0 {
+        "Fare: Rail Pass Held".to_string()
+    } else {
+        format!(
+            "Fare: {} Caps (Have: {} | Science: {}/{})",
+            modal.fare_caps, modal.player_caps, modal.science, modal.science_req
+        )
+    };
+
+    let (subtitle, buttons): (&str, Vec<(TransitButton, String)>) =
+        if modal.has_pass && modal.first_mojave_ask {
+            (
+                "First journey to the Mojave Wasteland. Choose your arrival:",
+                vec![
+                    (
+                        TransitButton::Primary,
+                        "1. Classic TTW Opening (Doc Mitchell's House — VCG00)".to_string(),
+                    ),
+                    (
+                        TransitButton::Secondary,
+                        "2. Direct Train Arrival (Freeside North Station)".to_string(),
+                    ),
+                    (TransitButton::Cancel, "Esc. Cancel".to_string()),
+                ],
+            )
+        } else if !modal.has_pass && modal.fare_caps > 0 {
+            let hack_label = if modal.science >= i32::from(modal.science_req) {
+                format!("2. [Science {}] Hack Free Pass", modal.science_req)
+            } else {
+                format!(
+                    "2. [Science {}/{}] Hack Free Pass (Locked)",
+                    modal.science, modal.science_req
+                )
+            };
+            (
+                "A Cross-Country Rail Pass is required to board.",
+                vec![
+                    (
+                        TransitButton::Primary,
+                        format!("1. Buy Rail Ticket ({} Caps)", modal.fare_caps),
+                    ),
+                    (TransitButton::Secondary, hack_label),
+                    (TransitButton::Cancel, "Esc. Cancel".to_string()),
+                ],
+            )
+        } else {
+            (
+                "Ready to depart across the wasteland.",
+                vec![
+                    (
+                        TransitButton::Primary,
+                        format!("1. Board Train to {}", modal.destination.wasteland_label()),
+                    ),
+                    (TransitButton::Cancel, "Esc. Cancel".to_string()),
+                ],
+            )
+        };
+
+    commands
+        .spawn((
+            TransitOverlay,
+            Node {
+                position_type: PositionType::Absolute,
+                width: Val::Percent(100.0),
+                height: Val::Percent(100.0),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                ..default()
+            },
+            BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.72)),
+            GlobalZIndex(150),
+        ))
+        .with_children(|bg| {
+            bg.spawn((
+                Node {
+                    flex_direction: FlexDirection::Column,
+                    padding: UiRect::all(Val::Px(26.0)),
+                    row_gap: Val::Px(12.0),
+                    border: UiRect::all(Val::Px(2.0)),
+                    min_width: Val::Px(540.0),
+                    ..default()
+                },
+                BackgroundColor(panel_bg),
+                BorderColor::all(accent),
+            ))
+            .with_children(|panel| {
+                panel.spawn((
+                    Text::new(modal.station_name.to_ascii_uppercase()),
+                    TextFont { font_size: FontSize::Px(21.0), ..default() },
+                    TextColor(accent),
+                ));
+                panel.spawn((
+                    Text::new(format!(
+                        "Destination: {}  |  {fare_line}",
+                        modal.destination.wasteland_label()
+                    )),
+                    TextFont { font_size: FontSize::Px(14.0), ..default() },
+                    TextColor(dim),
+                ));
+                panel.spawn((
+                    Text::new(comp_line),
+                    TextFont { font_size: FontSize::Px(13.0), ..default() },
+                    TextColor(dim),
+                ));
+                panel.spawn((
+                    Text::new(subtitle),
+                    TextFont { font_size: FontSize::Px(14.0), ..default() },
+                    TextColor(accent),
+                ));
+                if let Some(ref note) = modal.status_note {
+                    panel.spawn((
+                        Text::new(note.clone()),
+                        TextFont { font_size: FontSize::Px(13.0), ..default() },
+                        TextColor(Color::srgb(1.0, 0.55, 0.35)),
+                    ));
+                }
+                for (btn, label) in buttons {
+                    panel
+                        .spawn((
+                            Button,
+                            btn,
+                            Node {
+                                padding: UiRect::axes(Val::Px(14.0), Val::Px(9.0)),
+                                border: UiRect::all(Val::Px(1.0)),
+                                ..default()
+                            },
+                            BackgroundColor(Color::srgba(0.14, 0.11, 0.05, 0.92)),
+                            BorderColor::all(accent),
+                        ))
+                        .with_children(|b| {
+                            b.spawn((
+                                Text::new(label),
+                                TextFont { font_size: FontSize::Px(14.0), ..default() },
+                                TextColor(accent),
+                            ));
+                        });
+                }
+            });
+        });
+}
+
+/// Drive keyboard (`1/2/3/Esc`) and mouse clicks for the Transit Boarding Modal.
+#[allow(clippy::too_many_arguments)]
+fn transit_modal_ui(
+    keys: Res<ButtonInput<KeyCode>>,
+    clicks: Query<(&PointerState, &TransitButton), Changed<PointerState>>,
+    mut session: Option<ResMut<DualWastelandSession>>,
+    mut script: Option<ResMut<ScriptState>>,
+    mut sim: ResMut<SimState>,
+    mut commands: Commands,
+    overlays: Query<Entity, With<TransitOverlay>>,
+    mut travel: MessageWriter<WastelandTravelRequest>,
+) {
+    let Some(session) = session.as_deref_mut() else {
+        return;
+    };
+    let Some(mut modal) = session.transit_modal.clone() else {
+        return;
+    };
+
+    let mut action = None;
+    for (ptr, btn) in &clicks {
+        if *ptr == PointerState::Pressed {
+            action = Some(match btn {
+                TransitButton::Primary => 1,
+                TransitButton::Secondary => 2,
+                TransitButton::Cancel => 3,
+            });
+        }
+    }
+    if action.is_none() {
+        if keys.just_pressed(KeyCode::Digit1) || keys.just_pressed(KeyCode::Enter) {
+            action = Some(1);
+        } else if keys.just_pressed(KeyCode::Digit2) {
+            action = Some(2);
+        } else if keys.just_pressed(KeyCode::Digit3) || keys.just_pressed(KeyCode::Escape) {
+            action = Some(3);
+        }
+    }
+    let Some(choice) = action else {
+        return;
+    };
+
+    let close_modal = |commands: &mut Commands, overlays: &Query<Entity, With<TransitOverlay>>| {
+        for e in overlays {
+            commands.entity(e).despawn();
+        }
+    };
+
+    if choice == 3 {
+        close_modal(&mut commands, &overlays);
+        session.transit_modal = None;
+        return;
+    }
+
+    if modal.has_pass && modal.first_mojave_ask {
+        let mode = if choice == 1 {
+            MojaveFirstArrival::DocMitchellOpening
+        } else {
+            MojaveFirstArrival::DirectTrain
+        };
+        session.pending_arrival_mode = Some(mode);
+        close_modal(&mut commands, &overlays);
+        session.transit_modal = None;
+        travel.write(WastelandTravelRequest {
+            destination: modal.destination,
+            new_game: false,
+        });
+        return;
+    }
+
+    if !modal.has_pass && modal.fare_caps > 0 {
+        let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) else {
+            return;
+        };
+        let res = with_world(rt, &mut sim, |rt| {
+            if choice == 1 {
+                buy_rail_ticket(&mut rt.game)
+            } else {
+                hack_rail_ticket(&mut rt.game)
+            }
+        });
+        match res {
+            TransitTicketResult::BoardNow { .. } | TransitTicketResult::AlreadyHasPass => {
+                session.rail_pass = true;
+                modal.has_pass = true;
+                modal.status_note = Some(if choice == 2 {
+                    "Terminal bypassed! Cross-Country Rail Pass granted.".to_string()
+                } else {
+                    "Cross-Country Rail Pass purchased.".to_string()
+                });
+                close_modal(&mut commands, &overlays);
+                if modal.first_mojave_ask {
+                    spawn_transit_modal(&mut commands, &modal);
+                    session.transit_modal = Some(modal);
+                } else {
+                    session.pending_arrival_mode = Some(session.installs.rules.mojave_first_arrival);
+                    session.transit_modal = None;
+                    travel.write(WastelandTravelRequest {
+                        destination: modal.destination,
+                        new_game: false,
+                    });
+                }
+            }
+            TransitTicketResult::NeedTicket {
+                cost,
+                player_caps,
+                science,
+                science_req,
+            } => {
+                modal.player_caps = player_caps;
+                modal.science = science;
+                modal.status_note = Some(if choice == 2 {
+                    format!("Science too low (have {science}, need {science_req}).")
+                } else {
+                    format!("Not enough caps (have {player_caps}, need {cost}).")
+                });
+                close_modal(&mut commands, &overlays);
+                spawn_transit_modal(&mut commands, &modal);
+                session.transit_modal = Some(modal);
+            }
+        }
+        return;
+    }
+
+    // Ready to board immediately.
+    if choice == 1 {
+        close_modal(&mut commands, &overlays);
+        session.transit_modal = None;
+        travel.write(WastelandTravelRequest {
+            destination: modal.destination,
+            new_game: false,
+        });
+    }
+}
+
 /// Apply an incoming `--dual-passport` once the runtime is booted and any `--load` save
 /// has finished restoring.
+#[allow(clippy::too_many_arguments)]
 fn apply_pending_passport(
     mut session: Option<ResMut<DualWastelandSession>>,
     mut script: Option<ResMut<ScriptState>>,
     mut sim: ResMut<SimState>,
     mut combat: Option<ResMut<Combat>>,
     mut corner: Option<ResMut<CornerMessages>>,
+    location: Option<Res<Location>>,
+    play: Option<Res<PlayWorld>>,
     pending_engine: Option<Res<crate::save::PendingEngine>>,
 ) {
     if pending_engine.is_some() && script.as_ref().is_none_or(|s| s.off.is_none()) {
@@ -502,13 +1145,40 @@ fn apply_pending_passport(
     let Some(session) = session.as_deref_mut() else {
         return;
     };
-    if session.pending_passport.is_none() {
-        return;
-    }
+    let cell_edid = location
+        .as_ref()
+        .and_then(|loc| loc.interior)
+        .or_else(|| sim.world.peek(FormId::PLAYER_REF).and_then(|r| r.cell).map(|c| c.0))
+        .and_then(|cid| play.as_ref().map(|p| crate::console::place_name(&p.0, cid)));
     let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) else {
         return;
     };
-    let Some(passport) = session.pending_passport.take() else {
+    // If Doc Mitchell's opening intro is running, hold the passport until wake-up/exit.
+    if let Some(p) = session.pending_passport.take() {
+        let player_level = rt.game.player.level.unwrap_or(1);
+        if should_defer_post_chargen_passport(session.active, &p, cell_edid.as_deref(), player_level) {
+            info!(
+                "dual wasteland: deferring Doc Mitchell post-chargen passport until player leaves {}",
+                cell_edid.as_deref().unwrap_or("VCG00")
+            );
+            session.pending_post_chargen_passport = Some(p);
+            return;
+        }
+        session.pending_passport = Some(p);
+    }
+    let passport = if let Some(p) = session.pending_passport.take() {
+        p
+    } else if let Some(p) = session.pending_post_chargen_passport.as_ref() {
+        let still_in_doc = cell_edid.as_deref().is_some_and(|c| {
+            let lc = c.to_ascii_lowercase();
+            lc.contains("docmitchell") || lc.contains("gsdocmitchell")
+        });
+        if still_in_doc {
+            return;
+        }
+        let _ = p;
+        session.pending_post_chargen_passport.take().unwrap()
+    } else {
         return;
     };
 
@@ -521,8 +1191,19 @@ fn apply_pending_passport(
         .as_deref()
         .and_then(|p| read_returning_companions(p).ok())
         .unwrap_or_default();
+    let skip = TravelTimeSkip {
+        years: passport.travel_years_skip,
+        days: 0.0, // train_travel_days is already applied by apply_passport
+        first_mojave_visit: passport.travel_years_skip > 0.0,
+    };
     let (mut applied, returned_home_count) = with_world(rt, &mut sim, |rt| {
         let mut applied = apply_passport(&mut rt.game, &passport, &existing_items, &existing_companions);
+        if skip.years > 0.0 {
+            apply_travel_time_skip(&mut rt.game, skip);
+        }
+        if passport.rail_pass {
+            set_rail_pass(&mut rt.game, true);
+        }
         let returned_home = if pending_returns.iter().any(|r| r.origin == active_wasteland) {
             apply_returning_companions(
                 &mut rt.game,
@@ -536,6 +1217,9 @@ fn apply_pending_passport(
         };
         (applied, returned_home)
     });
+    session.rail_pass |= passport.rail_pass;
+    session.visited_mojave |= passport.visited_mojave || active_wasteland == GameKind::FalloutNV;
+    session.visited_capital |= passport.visited_capital || active_wasteland == GameKind::Fallout3;
     if returned_home_count > 0 {
         if let Some(path) = returning_file.as_deref() {
             let remaining: Vec<ReturningCompanion> = pending_returns
@@ -597,6 +1281,7 @@ fn transit_kiosk_input(
     sim: Option<Res<SimState>>,
     player: Option<Res<crate::player::Player>>,
     mut travel: MessageWriter<WastelandTravelRequest>,
+    mut transit_tx: MessageWriter<TransitStationActivated>,
     mut commands: Commands,
     overlays: Query<Entity, With<TransitOverlay>>,
     mut corner: Option<ResMut<CornerMessages>>,
@@ -604,6 +1289,9 @@ fn transit_kiosk_input(
     let Some(session) = session.as_deref_mut() else {
         return;
     };
+    if session.transit_modal.is_some() {
+        return;
+    }
     if let Some(hub) = session.transit_confirm.clone() {
         if keys.just_pressed(KeyCode::Enter) || keys.just_pressed(KeyCode::KeyY) {
             session.transit_confirm = None;
@@ -630,7 +1318,16 @@ fn transit_kiosk_input(
         .or_else(|| sim.as_ref().and_then(|s| s.world.peek(FormId::PLAYER_REF)).and_then(|r| r.cell).map(|c| c.0));
     let cell_edid = cell_id.and_then(|cid| play.as_ref().map(|p| crate::console::place_name(&p.0, cid)));
     let feet = player.as_ref().map_or([0.0; 3], |p| p.feet);
-    if let Some(hub) = nearby_transit_hub(session.active, cell_edid.as_deref(), feet) {
+    if let Some(station) = cell_edid
+        .as_deref()
+        .and_then(|c| dual_transit::station_for_cell(session.active, c))
+    {
+        transit_tx.write(TransitStationActivated {
+            station_id: station.id,
+            is_kiosk: true,
+            ref_id: station.kiosk_ref.0,
+        });
+    } else if let Some(hub) = nearby_transit_hub(session.active, cell_edid.as_deref(), feet) {
         session.transit_confirm = Some(hub.clone());
         if let Some(c) = corner.as_deref_mut() {
             c.push(Note {
@@ -684,6 +1381,8 @@ fn handle_wasteland_travel(world: &mut World) {
             new_game: true,
             arrival_world: None,
             arrival_cell: None,
+            transit_banner: None,
+            post_chargen_passport: false,
         });
         return;
     }
@@ -746,6 +1445,16 @@ fn handle_wasteland_travel(world: &mut World) {
     let active_cross = session.cross_game_items.clone();
     let active_cross_companions = session.cross_game_companions.clone();
     let train_days = session.installs.train_travel_days;
+    let rules = session.installs.rules;
+    let arrival_mode = session
+        .pending_arrival_mode
+        .unwrap_or(rules.mojave_first_arrival);
+    if let Some(mut ds) = world.get_resource_mut::<DualWastelandSession>() {
+        ds.pending_arrival_mode = None;
+    }
+    let session_rail_pass = session.rail_pass;
+    let session_visited_mojave = session.visited_mojave;
+    let session_visited_capital = session.visited_capital;
     let passport = {
         let mut script = world.remove_resource::<ScriptState>();
         let mut sim = world.remove_resource::<SimState>();
@@ -753,7 +1462,7 @@ fn handle_wasteland_travel(world: &mut World) {
             (Some(rt), Some(sim)) => {
                 let play_seconds = rt.game.time;
                 Some(with_world(rt, sim, |rt| {
-                    export_passport(
+                    let mut p = export_passport(
                         &mut rt.game,
                         &playthrough_id,
                         req.destination,
@@ -763,7 +1472,15 @@ fn handle_wasteland_travel(world: &mut World) {
                         &active_cross,
                         &active_cross_companions,
                         |fid| lookup.as_ref().map_or_else(PortableModelInfo::default, |f| f(fid)),
-                    )
+                    );
+                    p.rail_pass = session_rail_pass || has_rail_pass(&rt.game);
+                    p.visited_mojave = session_visited_mojave || session.active == GameKind::FalloutNV;
+                    p.visited_capital = session_visited_capital || session.active == GameKind::Fallout3;
+                    p.arrival_mode = Some(arrival_mode);
+                    let skip = compute_travel_time_skip(&p, session.active, req.destination, &rules);
+                    p.travel_years_skip = skip.years;
+                    p.train_travel_days = skip.days;
+                    (p, skip)
                 }))
             }
             _ => None,
@@ -776,7 +1493,7 @@ fn handle_wasteland_travel(world: &mut World) {
         }
         out
     };
-    let Some(passport) = passport else {
+    let Some((passport, skip)) = passport else {
         warn!("dual wasteland: cannot export passport while script runtime is not running");
         return;
     };
@@ -785,18 +1502,41 @@ fn handle_wasteland_travel(world: &mut World) {
         return;
     }
     info!(
-        "dual wasteland: exported passport to {} (level={}, caps={}, items={}, perks={})",
+        "dual wasteland: exported passport to {} (level={}, caps={}, items={}, perks={}, skip_years={}, skip_days={})",
         passport_path.display(),
         passport.level,
         passport.caps,
         passport.items.len(),
-        passport.perks.len()
+        passport.perks.len(),
+        skip.years,
+        skip.days,
     );
 
     // 3. Dispatch handoff: reload existing paired save if destination was visited before,
-    //    otherwise arrive cleanly at destination's default arrival hub!
+    //    otherwise honor Doc Mitchell Opening vs Direct Train Arrival at Freeside North!
+    let banner = transit_banner_text(session.active, req.destination, skip);
     let load_save = dest_save.is_file().then_some(dest_save);
-    let arrival = default_arrival(req.destination);
+    let is_doc_opening = load_save.is_none()
+        && req.destination == GameKind::FalloutNV
+        && skip.first_mojave_visit
+        && arrival_mode == MojaveFirstArrival::DocMitchellOpening;
+    let arrival = if req.destination == GameKind::FalloutNV
+        && load_save.is_none()
+        && !is_doc_opening
+    {
+        fnv_save::ArrivalSpot {
+            world_edid: "FreesideNorthWorld".into(),
+            cell_edid: Some("FreesideNorthBodyguards".into()),
+            pos: None,
+            heading_deg: 0.0,
+            label: "Freeside Union Transit Yard".into(),
+        }
+    } else {
+        default_arrival(req.destination)
+    };
+    if let Some(mut loading) = world.get_resource_mut::<crate::loading::Loading>() {
+        loading.transit_banner = Some(banner.clone());
+    }
     world.write_message(WastelandHandoffRequest {
         target_install,
         destination: req.destination,
@@ -804,9 +1544,11 @@ fn handle_wasteland_travel(world: &mut World) {
         passport_path: Some(passport_path),
         playthrough_id,
         ruleset: session.ruleset,
-        new_game: false,
-        arrival_world: Some(arrival.world_edid),
-        arrival_cell: arrival.cell_edid,
+        new_game: is_doc_opening,
+        arrival_world: (!is_doc_opening).then_some(arrival.world_edid),
+        arrival_cell: (!is_doc_opening).then_some(arrival.cell_edid).flatten(),
+        transit_banner: Some(banner),
+        post_chargen_passport: is_doc_opening,
     });
 }
 
@@ -900,5 +1642,104 @@ mod tests {
         let a = combat.armor.get(&FormId(CROSS_GAME_FORM_BASE + 1)).expect("armor registered");
         assert_eq!(a.dr_raw, 200);
         assert_eq!(a.slots, 0x04);
+    }
+
+    #[test]
+    fn transit_banner_formats_first_and_repeat_trips() {
+        let first = transit_banner_text(
+            GameKind::Fallout3,
+            GameKind::FalloutNV,
+            TravelTimeSkip {
+                years: 9.0,
+                days: 0.0,
+                first_mojave_visit: true,
+            },
+        );
+        assert!(first.contains("9 Years Later"), "unexpected banner: {first}");
+        assert!(first.contains("Mojave"), "unexpected banner: {first}");
+
+        let back = transit_banner_text(
+            GameKind::FalloutNV,
+            GameKind::Fallout3,
+            TravelTimeSkip {
+                years: 0.0,
+                days: 14.0,
+                first_mojave_visit: false,
+            },
+        );
+        assert!(back.contains("14 Days Later"), "unexpected banner: {back}");
+        assert!(back.contains("Capital Wasteland"), "unexpected banner: {back}");
+    }
+
+    #[test]
+    fn arrival_cli_args_build_doc_mitchell_and_direct_train() {
+        let doc = build_arrival_cli_args(
+            GameKind::FalloutNV,
+            Some(MojaveFirstArrival::DocMitchellOpening),
+            true,
+            "Nine Years Later",
+        );
+        assert!(doc.contains(&"--new-game".to_string()));
+        assert!(doc.windows(2).any(|w| w == ["--transit-banner", "Nine Years Later"]));
+
+        let direct = build_arrival_cli_args(
+            GameKind::FalloutNV,
+            Some(MojaveFirstArrival::DirectTrain),
+            true,
+            "Direct Arrival",
+        );
+        assert!(!direct.contains(&"--new-game".to_string()));
+        assert!(direct.windows(2).any(|w| w == ["--world", "FreesideNorthWorld"]));
+        assert!(direct.windows(2).any(|w| w == ["--cell", "FreesideNorthBodyguards"]));
+        assert!(direct.windows(2).any(|w| w == ["--transit-banner", "Direct Arrival"]));
+    }
+
+    #[test]
+    fn parse_transit_banner_prefers_cli_over_env() {
+        let args = vec![
+            "nvforever".to_string(),
+            "--transit-banner".to_string(),
+            "From CLI".to_string(),
+        ];
+        assert_eq!(
+            parse_transit_banner(args, Some("From Env".to_string())).as_deref(),
+            Some("From CLI")
+        );
+        let eq_args = vec!["--transit-banner=Eq Banner".to_string()];
+        assert_eq!(parse_transit_banner(eq_args, None).as_deref(), Some("Eq Banner"));
+        assert_eq!(
+            parse_transit_banner(Vec::<String>::new(), Some("Env Only".to_string())).as_deref(),
+            Some("Env Only")
+        );
+    }
+
+    #[test]
+    fn post_chargen_passport_defers_only_in_doc_mitchell_opening() {
+        let mut p = CharacterPassport::new(
+            "dw-test-post",
+            GameKind::Fallout3,
+            GameKind::FalloutNV,
+            DualRuleset::UnifiedFnv,
+        );
+        p.arrival_mode = Some(MojaveFirstArrival::DocMitchellOpening);
+        assert!(should_defer_post_chargen_passport(
+            GameKind::FalloutNV,
+            &p,
+            Some("GSDocMitchellHouse"),
+            1
+        ));
+        assert!(!should_defer_post_chargen_passport(
+            GameKind::FalloutNV,
+            &p,
+            Some("Goodsprings"),
+            1
+        ));
+        p.arrival_mode = Some(MojaveFirstArrival::DirectTrain);
+        assert!(!should_defer_post_chargen_passport(
+            GameKind::FalloutNV,
+            &p,
+            Some("GSDocMitchellHouse"),
+            1
+        ));
     }
 }
