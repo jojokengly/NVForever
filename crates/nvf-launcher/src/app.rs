@@ -248,6 +248,8 @@ pub struct App {
     edits: BTreeMap<String, String>,
     // Game folder.
     game_edit: String,
+    /// Native TTW (Dual Wasteland) setup, preset/rule toggles, and plugin tab state.
+    dual_wasteland: crate::dual_wasteland::DualWastelandUiState,
     /// The Home folder row's move waiting for the player's Move or Cancel (#6080).
     home_pending: Option<home_folder::Pending>,
     /// A home move running off the UI thread: its target and its answer.
@@ -747,6 +749,10 @@ enum PathFor {
     IniExe,
     /// The Game page's game folder box.
     GameFolder,
+    /// The Native TTW card's Fallout: New Vegas folder box (off Windows).
+    DualFalloutNVFolder,
+    /// The Native TTW card's Fallout 3 folder box (off Windows).
+    DualFallout3Folder,
     /// The Game page's Home folder row: the folder to move the home to (#6080).
     HomeFolder,
     /// The Game page's program row: written to `[Launcher] Exe` at once.
@@ -1008,6 +1014,7 @@ impl App {
             stored: BTreeMap::new(),
             edits: BTreeMap::new(),
             game_edit: String::new(),
+            dual_wasteland: crate::dual_wasteland::DualWastelandUiState::default(),
             home_pending: None,
             home_job: None,
             start_custom: None,
@@ -1335,6 +1342,11 @@ impl App {
         self.edits.clear();
         self.reload_settings_menu();
         self.game_edit = Config::from_ini(&self.ini_text).game_dir.map(|p| p.display().to_string()).unwrap_or_default();
+        let prev_tab = self.dual_wasteland.active_plugin_tab;
+        let prev_drawer = self.dual_wasteland.rules_drawer_open;
+        self.dual_wasteland = crate::dual_wasteland::DualWastelandUiState::from_ini(&self.ini_text);
+        self.dual_wasteland.active_plugin_tab = prev_tab;
+        self.dual_wasteland.rules_drawer_open = prev_drawer;
         self.resolve_theme();
         self.scanlines = theme::Scanlines::from_ini(ini_get(&self.ini_text, LAUNCHER, "Scanlines").as_deref());
         // None set: the box starts on Steam's usual folder when the game is there; it is
@@ -1376,8 +1388,47 @@ impl App {
         launch::game_from_ini(&self.ini_text)
     }
 
+    fn dual_installs(&self) -> Option<fnv_install::DualWastelandInstalls> {
+        let cfg = Config::from_ini(&self.ini_text);
+        let primary = self.game();
+        cfg.resolve_dual_wasteland(primary.as_ref()).ok().flatten()
+    }
+
+    fn dual_active(&self) -> bool {
+        self.dual_installs().is_some()
+    }
+
+    fn guarded_games(&self) -> Vec<GameInstall> {
+        let mut games = launch::games_from_ini(&self.ini_text);
+        for extra in self.dual_wasteland.configured_installs() {
+            if !games.iter().any(|g| g.contains(&extra.root) && extra.contains(&g.root)) {
+                games.push(extra);
+            }
+        }
+        games
+    }
+
+    fn active_plugin_game(&self) -> Option<GameInstall> {
+        if let Some(dual) = self.dual_installs() {
+            return Some(dual.for_kind(self.dual_wasteland.active_plugin_tab.game_kind()).clone());
+        }
+        self.game()
+    }
+
+    fn active_plugin_kind(&self) -> fnv_install::GameKind {
+        if self.dual_active() {
+            self.dual_wasteland.active_plugin_tab.game_kind()
+        } else {
+            self.game().map_or(fnv_install::GameKind::FalloutNV, |g| g.kind)
+        }
+    }
+
+    fn active_plugins_file(&self, home: &EngineHome) -> PathBuf {
+        home.plugins_file_for(self.active_plugin_kind(), self.dual_active())
+    }
+
     fn base_master(&self) -> &'static str {
-        self.game().map_or("FalloutNV.esm", |g| g.kind.base_master())
+        self.active_plugin_kind().base_master()
     }
 
     /// Whether the game would find its folder when started now ([`launch::folder_known`]).
@@ -1592,8 +1643,8 @@ impl App {
         let mut said = false;
         for (file, body) in [("mod-order.txt", Self::modlist_text(&rows)), (HOME_LOCKS, Self::locks_text(&rows))] {
             let path = home.root.join(file);
-            if let Err(e) = guard_write(&path, self.game().as_ref()).and_then(|()| write_whole(&path, body.as_bytes())) {
-                self.message = Some((e.to_string(), true));
+            if let Err(e) = crate::dual_wasteland::guard_dual_write(&path, &self.guarded_games()).and_then(|()| write_whole(&path, body.as_bytes()).map_err(|e| e.to_string())) {
+                self.message = Some((e, true));
                 said = true;
             }
         }
@@ -2427,6 +2478,16 @@ impl App {
                             if ui.button("New game").clicked() {
                                 self.start(ctx, Start::NewGame);
                                 ui.close();
+                            }
+                            if self.dual_active() {
+                                if ui.button("New Game: Capital Wasteland (Vault 101)").clicked() {
+                                    self.start(ctx, Start::NewGameIn(fnv_install::GameKind::Fallout3));
+                                    ui.close();
+                                }
+                                if ui.button("New Game: Mojave Wasteland (Goodsprings)").clicked() {
+                                    self.start(ctx, Start::NewGameIn(fnv_install::GameKind::FalloutNV));
+                                    ui.close();
+                                }
                             }
                             if ui.button("Main menu").clicked() {
                                 self.start(ctx, Start::MainMenu);
@@ -4105,20 +4166,22 @@ impl App {
         self.mods_dirty = false;
         self.mod_drag = None;
         let Some(home) = self.home.clone() else { return };
-        if let Some(game) = self.game() {
-            match plugins::sync(&home, &game) {
+        let dual_active = self.dual_active();
+        let guarded = self.guarded_games();
+        if let Some(game) = self.active_plugin_game() {
+            match crate::dual_wasteland::sync_plugin_tab(&home, &game, dual_active, &guarded) {
                 Ok(synced) => {
                     self.mods_present = synced.present.into_iter().map(|s| s.to_ascii_lowercase()).collect();
                 }
                 Err(e) => {
-                    self.message = Some((e.to_string(), true));
+                    self.message = Some((e, true));
                     self.mods_present.clear();
                 }
             }
         } else {
             self.mods_present.clear();
         }
-        self.mods = std::fs::read_to_string(home.plugins_file()).ok().map(|t| plugins::PluginList::parse(&t));
+        self.mods = std::fs::read_to_string(self.active_plugins_file(&home)).ok().map(|t| plugins::PluginList::parse(&t));
         self.mod_rows = load_mod_rows(&home);
         let known: HashSet<String> = self.mod_rows.iter().map(|r| r.name.clone()).collect();
         self.mod_selected.retain_known(&known);
@@ -4199,7 +4262,7 @@ impl App {
             return;
         }
         let mods = self.home.as_ref().map(|h| h.mods());
-        let game = self.game();
+        let game = self.active_plugin_game();
         let elsewhere = |plugin: &str| {
             mods.as_ref().and_then(|m| fnv_install::child_ci(m, plugin)).is_some_and(|p| p.is_file()) || game.as_ref().is_some_and(|g| g.data_file(plugin).is_some())
         };
@@ -4218,7 +4281,7 @@ impl App {
 
     /// A folder that is off does not turn off a plugin already in the game Data folder.
     fn keep_data_plugins(&mut self) {
-        let Some(game) = self.game() else { return };
+        let Some(game) = self.active_plugin_game() else { return };
         let off: HashSet<String> = self.mod_rows.iter().filter(|r| !r.on).map(|r| r.name.clone()).collect();
         if off.is_empty() {
             return;
@@ -4328,12 +4391,12 @@ impl App {
             }
         }
         let text = crate::modlist::mod_plugins_text(&record);
-        if text != recorded && guard_write(&record_path, self.game().as_ref()).is_ok() {
+        if text != recorded && crate::dual_wasteland::guard_dual_write(&record_path, &self.guarded_games()).is_ok() {
             if let Err(e) = write_whole(&record_path, text.as_bytes()) {
                 self.message = Some((e.to_string(), true));
             }
         }
-        self.data_plugins = self.game().map(|g| data_plugin_files(&g.data)).unwrap_or_default();
+        self.data_plugins = self.active_plugin_game().map(|g| data_plugin_files(&g.data)).unwrap_or_default();
         self.master_cache.clear();
         self.notes_gen = self.notes_gen.wrapping_add(1);
         self.recompute_clashes();
@@ -4375,12 +4438,12 @@ impl App {
     fn master_checks_from_disk(&mut self) {
         let Some(home) = self.home.clone() else { return };
         let rows = load_mod_rows(&home);
-        let data = self.game().map(|g| data_plugin_files(&g.data)).unwrap_or_default();
+        let data = self.active_plugin_game().map(|g| data_plugin_files(&g.data)).unwrap_or_default();
         let mods = home.mods();
         let files = master_sources(Some(&mods), &rows, &data);
         let masters: HashMap<String, plugins::Masters> = files.iter().map(|(key, path)| (key.clone(), plugins::read_masters(path))).collect();
         if self.mods.is_none() {
-            let text = std::fs::read_to_string(home.plugins_file()).unwrap_or_default();
+            let text = std::fs::read_to_string(self.active_plugins_file(&home)).unwrap_or_default();
             self.mods = Some(plugins::PluginList::parse(&text));
         }
         let order: Vec<(String, bool)> = self.mods.iter().flat_map(|l| l.entries.iter()).map(|e| (e.name.clone(), e.active)).collect();
@@ -4423,7 +4486,7 @@ impl App {
         let dir = match origin {
             Origin::Mod(name) | Origin::Off(name) => Self::one_name(name).ok().and_then(|_| self.home.as_ref().map(|h| h.mods().join(name))),
             Origin::ModsFolder => self.home.as_ref().map(|h| h.mods()),
-            Origin::Data => self.game().map(|g| g.data),
+            Origin::Data => self.active_plugin_game().map(|g| g.data),
         };
         match dir {
             Some(dir) if dir.is_dir() => launch::open_folder(&dir),
@@ -5903,6 +5966,25 @@ impl App {
     }
 
     fn plugin_column(&mut self, ui: &mut egui::Ui) {
+        if self.dual_active() {
+            let mut next_tab = None;
+            ui.horizontal(|ui| {
+                for tab in [crate::dual_wasteland::DualPluginTab::Mojave, crate::dual_wasteland::DualPluginTab::Capital] {
+                    let selected = self.dual_wasteland.active_plugin_tab == tab;
+                    if ui.selectable_label(selected, tab.label()).clicked() && !selected {
+                        next_tab = Some(tab);
+                    }
+                }
+            });
+            if let Some(tab) = next_tab {
+                if self.mods_dirty {
+                    let _ = self.save_mods();
+                }
+                self.dual_wasteland.active_plugin_tab = tab;
+                self.load_mods();
+            }
+            ui.add_space(4.0);
+        }
         self.backup_row(ui);
         self.ensure_master_checks();
         let folders = self.plugin_folders.clone();
@@ -5931,7 +6013,7 @@ impl App {
         }
         let in_data: HashSet<String> = {
             let names: Vec<String> = self.mods.as_ref().map(|l| l.entries.iter().map(|e| e.name.clone()).collect()).unwrap_or_default();
-            self.game().map(|g| names.into_iter().filter(|name| g.data_file(name).is_some()).map(|name| name.to_ascii_lowercase()).collect()).unwrap_or_default()
+            self.active_plugin_game().map(|g| names.into_iter().filter(|name| g.data_file(name).is_some()).map(|name| name.to_ascii_lowercase()).collect()).unwrap_or_default()
         };
         // Each entry's origin, in load order; the view order, which a sort changes and nothing else.
         let origins_now: Vec<Option<Origin>> = self
@@ -6365,6 +6447,8 @@ impl App {
             PathFor::ToolEditWorkdir(_) => {}
             PathFor::IniExe => self.ini.exe = path.display().to_string(),
             PathFor::GameFolder => self.game_edit = path.display().to_string(),
+            PathFor::DualFalloutNVFolder => self.dual_wasteland.fallout_nv_path = path.display().to_string(),
+            PathFor::DualFallout3Folder => self.dual_wasteland.fallout3_path = path.display().to_string(),
             PathFor::HomeFolder => self.home_pending = Some(home_folder::Pending { to: path, copy: true }),
             PathFor::LauncherExe => self.set_launcher_key("Exe", &path.display().to_string()),
         }
@@ -6439,10 +6523,10 @@ impl App {
             }
         }
         if self.mods.is_none() {
-            let text = std::fs::read_to_string(home.plugins_file()).unwrap_or_default();
+            let text = std::fs::read_to_string(self.active_plugins_file(&home)).unwrap_or_default();
             self.mods = Some(plugins::PluginList::parse(&text));
         }
-        let game_kind = self.game().map_or(fnv_install::GameKind::FalloutNV, |g| g.kind);
+        let game_kind = self.active_plugin_kind();
         if let Some(list) = &mut self.mods {
             let names: Vec<String> = found.iter().map(|(n, _)| n.clone()).collect();
             let added = list.add_new_for(game_kind, &names);
@@ -8306,18 +8390,21 @@ impl App {
     /// Gives every plugin the mods now hold a line, and drops the lines of plugins whose files
     /// are gone (not those of a missing mod).
     fn adopt_listed_plugins(&mut self, home: &EngineHome) {
-        let present: Vec<String> = match self.game() {
-            Some(game) => match plugins::sync(home, &game) {
+        let dual_active = self.dual_active();
+        let guarded = self.guarded_games();
+        let present: Vec<String> = match self.active_plugin_game() {
+            Some(game) => match crate::dual_wasteland::sync_plugin_tab(home, &game, dual_active, &guarded) {
                 Ok(synced) => synced.present,
                 Err(e) => {
-                    self.message = Some((e.to_string(), true));
+                    self.message = Some((e, true));
                     return;
                 }
             },
             None => return,
         };
+        let kind = self.active_plugin_kind();
         if let Some(list) = &mut self.mods {
-            list.add_new(&present);
+            list.add_new_for(kind, &present);
         }
         self.mods_present = present.into_iter().map(|s| s.to_ascii_lowercase()).collect();
         self.drop_gone_plugins();
@@ -9366,13 +9453,14 @@ impl App {
     }
 
     fn save_mods(&mut self) -> Result<(), String> {
-        // The live plugins.txt is written here. A dated backup is only made when the
-        // player presses Save backup. Turning a mod on or off does not make one.
+        // The live plugins file (plugins.txt, or plugins-fnv.txt / plugins-fo3.txt in Native
+        // TTW mode) is written here. A dated backup is only made when the player presses Save
+        // backup. Turning a mod on or off does not make one.
         let (Some(home), Some(list)) = (&self.home, &self.mods) else { return Err("no plugin list".into()) };
-        let path = home.plugins_file();
-        let body = list.to_text();
-        guard_write(&path, self.game().as_ref()).map_err(|e| e.to_string())?;
-        write_whole(&path, body.as_bytes()).map_err(|e| e.to_string())?;
+        let dual_active = self.dual_active();
+        let kind = self.active_plugin_kind();
+        let guarded = self.guarded_games();
+        crate::dual_wasteland::save_plugin_tab(home, kind, dual_active, list, &guarded)?;
         self.write_mod_order()
     }
 
@@ -9553,6 +9641,9 @@ impl App {
                 Err(_) => {}
             }
         });
+        ui.add_space(12.0);
+        ui.label(RichText::new("NATIVE TTW (DUAL WASTELAND)").small().strong().color(theme::p().gold_text));
+        self.dual_wasteland_card(ui);
         ui.add_space(12.0);
         ui.label(RichText::new("PROGRAM").small().strong().color(theme::p().gold_text));
         card(ui, |ui| {
@@ -9749,6 +9840,337 @@ impl App {
                 }
             }
             Err(e) => self.message = Some((format!("The home folder was not moved: {e}. The current one is still in use."), true)),
+        }
+    }
+
+    fn dual_wasteland_card(&mut self, ui: &mut egui::Ui) {
+        use crate::dual_wasteland::{
+            armor_formula_label, big_guns_mode_label, bobblehead_mode_label, perk_rate_label,
+            speech_check_label, mojave_first_arrival_label, DualInstallStatus, DualPreset,
+        };
+        use fnv_install::{
+            ArmorFormulaMode, BigGunsMode, BobbleheadMode, GameKind, MojaveFirstArrival,
+            PerkRateMode, SpeechCheckMode,
+        };
+
+        let ctx = ui.ctx().clone();
+        let running = self.child.is_some();
+        let dual_saved_active = self.dual_active();
+        let mut save_clicked = false;
+        let mut launch_start: Option<Start> = None;
+
+        card(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new("Play Fallout 3 and Fallout: New Vegas in one continuous character with zero ESM/BSA patching. Both installs stay read-only.")
+                    .small()
+                    .color(theme::p().weak),
+            );
+            ui.add_space(6.0);
+
+            // Fallout: New Vegas row
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Fallout: New Vegas").strong());
+                let reserve = 110.0;
+                ui.add(egui::TextEdit::singleline(&mut self.dual_wasteland.fallout_nv_path).desired_width((ui.available_width() - reserve).max(160.0)));
+                if ui.button("Browse…").clicked() {
+                    if cfg!(windows) {
+                        if let Some(d) = pick_folder("Your Fallout: New Vegas folder") {
+                            self.dual_wasteland.fallout_nv_path = d.display().to_string();
+                        }
+                    } else {
+                        self.ask_path(PathBox::new("Your Fallout: New Vegas folder", PathKind::Folder, PathFor::DualFalloutNVFolder).with_text(&self.dual_wasteland.fallout_nv_path));
+                    }
+                }
+            });
+            let fnv_status = DualInstallStatus::inspect(&self.dual_wasteland.fallout_nv_path, GameKind::FalloutNV);
+            if fnv_status.valid {
+                ui.label(RichText::new(format!("ESM OK · {} DLC(s) found", fnv_status.dlc_count)).small().color(theme::p().good));
+            } else if let Some(err) = &fnv_status.error {
+                ui.label(RichText::new(err).small().color(theme::p().bad));
+            }
+
+            ui.add_space(4.0);
+
+            // Fallout 3 row
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Fallout 3 GOTY").strong());
+                let reserve = 110.0;
+                ui.add(egui::TextEdit::singleline(&mut self.dual_wasteland.fallout3_path).desired_width((ui.available_width() - reserve).max(160.0)));
+                if ui.button("Browse…").clicked() {
+                    if cfg!(windows) {
+                        if let Some(d) = pick_folder("Your Fallout 3 GOTY folder") {
+                            self.dual_wasteland.fallout3_path = d.display().to_string();
+                        }
+                    } else {
+                        self.ask_path(PathBox::new("Your Fallout 3 GOTY folder", PathKind::Folder, PathFor::DualFallout3Folder).with_text(&self.dual_wasteland.fallout3_path));
+                    }
+                }
+            });
+            let fo3_status = DualInstallStatus::inspect(&self.dual_wasteland.fallout3_path, GameKind::Fallout3);
+            if fo3_status.valid {
+                ui.label(RichText::new(format!("ESM OK · {} DLC(s) found", fo3_status.dlc_count)).small().color(theme::p().good));
+            } else if let Some(err) = &fo3_status.error {
+                ui.label(RichText::new(err).small().color(theme::p().bad));
+            }
+
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Auto-Detect Both Games").clicked() {
+                    let (fnv, fo3) = launch::detect_dual_wasteland_pair(launch::user_home().as_deref(), cfg!(windows));
+                    let mut found_parts = Vec::new();
+                    if let Some(p) = fnv {
+                        self.dual_wasteland.fallout_nv_path = p.display().to_string();
+                        found_parts.push("Fallout: New Vegas");
+                    }
+                    if let Some(p) = fo3 {
+                        self.dual_wasteland.fallout3_path = p.display().to_string();
+                        found_parts.push("Fallout 3");
+                    }
+                    if found_parts.is_empty() {
+                        self.message = Some(("No Fallout: New Vegas or Fallout 3 install found in standard Steam, GOG, or Epic folders.".into(), true));
+                    } else {
+                        self.message = Some((format!("Detected: {}. Save Native TTW settings to apply.", found_parts.join(" and ")), false));
+                    }
+                }
+                ui.checkbox(&mut self.dual_wasteland.enabled, "Enable Native TTW");
+            });
+
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Preset:");
+                let current = self.dual_wasteland.preset;
+                egui::ComboBox::from_id_salt("dual-ttw-preset")
+                    .selected_text(current.label())
+                    .show_ui(ui, |ui| {
+                        for preset in [DualPreset::Native, DualPreset::ClassicTtw, DualPreset::Custom] {
+                            if ui.selectable_label(current == preset, preset.label()).on_hover_text(preset.summary()).clicked() {
+                                self.dual_wasteland.apply_preset(preset);
+                            }
+                        }
+                    });
+                ui.label(RichText::new(self.dual_wasteland.preset.summary()).small().color(theme::p().weak));
+            });
+
+            ui.add_space(6.0);
+            let drawer_label = if self.dual_wasteland.rules_drawer_open {
+                "Hide Customize Native TTW Rules"
+            } else {
+                "Customize Native TTW Rules"
+            };
+            if ui.button(drawer_label).clicked() {
+                self.dual_wasteland.rules_drawer_open = !self.dual_wasteland.rules_drawer_open;
+            }
+            if self.dual_wasteland.rules_drawer_open {
+                ui.add_space(6.0);
+                let mut changed = false;
+                let r = &mut self.dual_wasteland.rules;
+                egui::Grid::new("dual-ttw-rules-grid")
+                    .num_columns(2)
+                    .spacing([16.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.label("Max Level:");
+                        let level_text = match r.max_level {
+                            Some(n) => format!("{n}"),
+                            None => "Native".to_string(),
+                        };
+                        egui::ComboBox::from_id_salt("dual-max-level")
+                            .selected_text(level_text)
+                            .show_ui(ui, |ui| {
+                                for (label, val) in [("50", Some(50)), ("60", Some(60)), ("Native", None)] {
+                                    if ui.selectable_label(r.max_level == val, label).clicked() {
+                                        r.max_level = val;
+                                        changed = true;
+                                    }
+                                }
+                            });
+                        ui.end_row();
+
+                        ui.label("Train Fare (Caps):");
+                        if ui.add(egui::DragValue::new(&mut r.train_fare_caps).range(0..=50_000).speed(10)).changed() {
+                            changed = true;
+                        }
+                        ui.end_row();
+
+                        ui.label("Train Science Bypass:");
+                        let mut sci = r.train_science_bypass as i32;
+                        if ui.add(egui::DragValue::new(&mut sci).range(0..=100)).changed() {
+                            r.train_science_bypass = sci.clamp(0, 100) as u8;
+                            changed = true;
+                        }
+                        ui.end_row();
+
+                        ui.label("First Trip Time Skip (Years):");
+                        if ui.add(egui::DragValue::new(&mut r.first_trip_time_skip_years).range(0.0..=50.0).speed(0.5)).changed() {
+                            changed = true;
+                        }
+                        ui.end_row();
+
+                        ui.label("Train Travel Days (Repeat):");
+                        if ui.add(egui::DragValue::new(&mut r.repeat_trip_travel_days).range(0.0..=90.0).speed(1.0)).changed() {
+                            changed = true;
+                        }
+                        ui.end_row();
+
+                        ui.label("Mojave First Arrival:");
+                        egui::ComboBox::from_id_salt("dual-mojave-arrival")
+                            .selected_text(mojave_first_arrival_label(r.mojave_first_arrival))
+                            .show_ui(ui, |ui| {
+                                for mode in [
+                                    MojaveFirstArrival::AskOnArrival,
+                                    MojaveFirstArrival::DocMitchellOpening,
+                                    MojaveFirstArrival::DirectTrain,
+                                ] {
+                                    if ui.selectable_label(r.mojave_first_arrival == mode, mojave_first_arrival_label(mode)).clicked() {
+                                        r.mojave_first_arrival = mode;
+                                        changed = true;
+                                    }
+                                }
+                            });
+                        ui.end_row();
+
+                        ui.label("Armor Formula:");
+                        egui::ComboBox::from_id_salt("dual-armor-formula")
+                            .selected_text(armor_formula_label(r.armor_formula))
+                            .show_ui(ui, |ui| {
+                                for mode in [ArmorFormulaMode::Native, ArmorFormulaMode::HybridDtDr] {
+                                    if ui.selectable_label(r.armor_formula == mode, armor_formula_label(mode)).clicked() {
+                                        r.armor_formula = mode;
+                                        changed = true;
+                                    }
+                                }
+                            });
+                        ui.end_row();
+
+                        ui.label("Bobblehead Mode:");
+                        egui::ComboBox::from_id_salt("dual-bobblehead-mode")
+                            .selected_text(bobblehead_mode_label(r.bobblehead_mode))
+                            .show_ui(ui, |ui| {
+                                for mode in [BobbleheadMode::Fallout3, BobbleheadMode::TtwPerks] {
+                                    if ui.selectable_label(r.bobblehead_mode == mode, bobblehead_mode_label(mode)).clicked() {
+                                        r.bobblehead_mode = mode;
+                                        changed = true;
+                                    }
+                                }
+                            });
+                        ui.end_row();
+
+                        ui.label("Speech Check Mode:");
+                        egui::ComboBox::from_id_salt("dual-speech-mode")
+                            .selected_text(speech_check_label(r.speech_check_mode))
+                            .show_ui(ui, |ui| {
+                                for mode in [SpeechCheckMode::Native, SpeechCheckMode::FnvThreshold] {
+                                    if ui.selectable_label(r.speech_check_mode == mode, speech_check_label(mode)).clicked() {
+                                        r.speech_check_mode = mode;
+                                        changed = true;
+                                    }
+                                }
+                            });
+                        ui.end_row();
+
+                        ui.label("Perk Rate:");
+                        egui::ComboBox::from_id_salt("dual-perk-rate")
+                            .selected_text(perk_rate_label(r.perk_rate))
+                            .show_ui(ui, |ui| {
+                                for mode in [
+                                    PerkRateMode::Native,
+                                    PerkRateMode::EveryLevel,
+                                    PerkRateMode::EveryTwoLevels,
+                                    PerkRateMode::TtwHardcoreSplit,
+                                ] {
+                                    if ui.selectable_label(r.perk_rate == mode, perk_rate_label(mode)).clicked() {
+                                        r.perk_rate = mode;
+                                        changed = true;
+                                    }
+                                }
+                            });
+                        ui.end_row();
+
+                        ui.label("Big Guns Skill:");
+                        egui::ComboBox::from_id_salt("dual-big-guns")
+                            .selected_text(big_guns_mode_label(r.big_guns_mode))
+                            .show_ui(ui, |ui| {
+                                for mode in [BigGunsMode::Keep, BigGunsMode::MergeTtw] {
+                                    if ui.selectable_label(r.big_guns_mode == mode, big_guns_mode_label(mode)).clicked() {
+                                        r.big_guns_mode = mode;
+                                        changed = true;
+                                    }
+                                }
+                            });
+                        ui.end_row();
+                    });
+
+                ui.add_space(4.0);
+                changed |= ui.checkbox(&mut r.companion_wheel_in_dc, "Companion Wheel in Capital Wasteland").changed();
+                changed |= ui.checkbox(&mut r.companion_perks_both_wastes, "Active Companion Perks in Both Wastelands").changed();
+                changed |= ui.checkbox(&mut r.companion_slot_limit, "Follower Slot Limit (1 Humanoid + 1 Non-Humanoid)").changed();
+                changed |= ui.checkbox(&mut r.unified_crafting, "Unified Crafting (Reloading Bench, Campfires, Repair Kits, Schematics)").changed();
+                changed |= ui.checkbox(&mut r.shared_dropboxes, "Shared Mojave Express / DC Dropboxes").changed();
+                changed |= ui.checkbox(&mut r.true_iron_sights_fo3, "True Iron Sights on Fallout 3 Weapons").changed();
+                changed |= ui.checkbox(&mut r.hardcore_in_dc, "Hardcore Needs & Ammo Weight in Capital Wasteland").changed();
+                changed |= ui.checkbox(&mut r.unified_challenges, "Unified Cross-Wasteland Challenges").changed();
+                changed |= ui.checkbox(&mut r.dc_goat_traits, "Offer FNV Traits After Vault 101 GOAT Exit").changed();
+                if changed {
+                    self.dual_wasteland.sync_preset();
+                }
+            }
+
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui.button(RichText::new("Save Native TTW Settings").strong()).clicked() {
+                    save_clicked = true;
+                }
+                if dual_saved_active && !running {
+                    if ui.button("Play").clicked() {
+                        launch_start = Some(Start::MainMenu);
+                    }
+                    if ui.button("New Game: Capital Wasteland (Vault 101)").clicked() {
+                        launch_start = Some(Start::NewGameIn(GameKind::Fallout3));
+                    }
+                    if ui.button("New Game: Mojave Wasteland (Goodsprings)").clicked() {
+                        launch_start = Some(Start::NewGameIn(GameKind::FalloutNV));
+                    }
+                }
+            });
+        });
+
+        if save_clicked {
+            self.save_dual_wasteland();
+        }
+        if let Some(start) = launch_start {
+            self.start(&ctx, start);
+        }
+    }
+
+    fn save_dual_wasteland(&mut self) {
+        if self.dual_wasteland.enabled {
+            if let Err(err) = self.dual_wasteland.ready_pair() {
+                self.message = Some((err, true));
+                return;
+            }
+        }
+        let Some(home) = self.home.clone() else {
+            self.message = Some(("No home folder found.".into(), true));
+            return;
+        };
+        let guarded = self.guarded_games();
+        let ini_path = home.config_file();
+        if let Err(err) = crate::dual_wasteland::guard_dual_write(&ini_path, &guarded) {
+            self.message = Some((err, true));
+            return;
+        }
+        let next_state = self.dual_wasteland.clone();
+        let pending_ini = self.ini.clone();
+        let r = self.write_ini(|t| next_state.apply_to_ini(&t));
+        let ok = r.is_ok();
+        let msg = if next_state.enabled {
+            "Native TTW settings saved."
+        } else {
+            "Native TTW disabled."
+        };
+        self.after_write(r, Some(msg));
+        if ok {
+            self.ini = pending_ini;
         }
     }
 

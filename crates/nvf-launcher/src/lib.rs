@@ -14,6 +14,8 @@ mod custom_theme;
 #[cfg(feature = "desktop")]
 mod dlss;
 #[cfg(feature = "desktop")]
+pub mod dual_wasteland;
+#[cfg(feature = "desktop")]
 mod fomod;
 #[cfg(feature = "desktop")]
 mod fonts;
