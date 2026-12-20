@@ -74,7 +74,9 @@ impl Game<'_> {
         if actor == FormId::PLAYER_REF {
             return self.coop_from_others.nerve;
         }
-        if self.is_fallout3() || !self.is_teammate(actor) {
+        if (self.is_fallout3() && !self.dual_rules().is_some_and(|r| r.companion_wheel_in_dc))
+            || !self.is_teammate(actor)
+        {
             return 0.0;
         }
         COMPANION_NERVE_PER_CHARISMA * crate::functions::actor_value_capped(self, FormId::PLAYER_REF, crate::actor_values::CHARISMA)
@@ -202,7 +204,10 @@ impl Game<'_> {
     pub fn told_to_wait(&mut self, actor: FormId) -> bool {
         // Chosen first, so `waits` compares the wait with the package now current.
         let guard = self.current_package(actor).and_then(|p| self.package_def(&p)).is_some_and(|d| d.ty == PackageType::Guard);
-        guard || self.waits(actor) || self.ref_var_named(actor, crate::companion_wheel::var::WAITING).is_some_and(|v| v != 0.0)
+        guard
+            || self.waits(actor)
+            || self.ref_var_named(actor, crate::companion_wheel::var::WAITING).is_some_and(|v| v != 0.0)
+            || self.companions.dual_wheel_states.get(&actor).is_some_and(|s| s.waiting)
     }
 
     /// The player has just changed cells (a load door, MoveTo, fast travel), from `from`
