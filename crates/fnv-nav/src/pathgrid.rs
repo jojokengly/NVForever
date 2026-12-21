@@ -30,6 +30,7 @@ pub struct PathGrids {
     edges: Vec<Vec<usize>>,
     buckets: HashMap<(Space, i32, i32), Vec<usize>>,
     doors: HashMap<usize, Vec<DoorEdge>>,
+    transitions: HashMap<Space, Vec<(Place, Space, DoorEdge)>>,
     seams: usize,
 }
 
@@ -121,6 +122,10 @@ impl PathGrids {
     }
 
     fn connect(&mut self, source: Place, dest: Place, mut door: DoorEdge) {
+        self.transitions
+            .entry(source.space)
+            .or_default()
+            .push((source, dest.space, door));
         let Some(a) = self
             .nearest(source, 512., |_| true)
             .or_else(|| self.nearest(source, 1024., |_| true))
@@ -224,18 +229,17 @@ impl PathGrids {
         true
     }
 
-    /// Directed, usable load transitions with their source grid points.
+    /// Directed, usable load transitions at authored positions, even without snapped endpoints.
     pub fn portals<'a>(
         &'a self,
         p: &'a PathParams,
         nav: &'a NavGraph,
     ) -> impl Iterator<Item = (Place, Space, u32)> + 'a {
-        self.doors.iter().flat_map(move |(&i, doors)| {
-            doors
-                .iter()
-                .filter(move |d| Self::allowed(d, p, nav))
-                .map(move |d| (self.nodes[i], self.nodes[d.to as usize].space, d.door))
-        })
+        self.transitions
+            .values()
+            .flatten()
+            .filter(move |(_, _, d)| Self::allowed(d, p, nav))
+            .map(|&(src, dst, d)| (src, dst, d.door))
     }
 
     /// Directed, usable load door edges `(from_space, to_space, DoorEdge)` for cross-space
@@ -245,13 +249,26 @@ impl PathGrids {
         p: &'a PathParams,
         nav: &'a NavGraph,
     ) -> impl Iterator<Item = (Space, Space, DoorEdge)> + 'a {
-        self.doors.iter().flat_map(move |(&i, doors)| {
-            let from_space = self.nodes[i].space;
-            doors
-                .iter()
-                .filter(move |d| Self::allowed(d, p, nav))
-                .map(move |&d| (from_space, self.nodes[d.to as usize].space, d))
-        })
+        self.transitions
+            .values()
+            .flatten()
+            .filter(move |(_, _, d)| Self::allowed(d, p, nav))
+            .map(|&(src, dst, d)| (src.space, dst, d))
+    }
+
+    /// Only inspect XTELs leaving the space currently being expanded.
+    pub fn outgoing<'a>(
+        &'a self,
+        space: Space,
+        p: &'a PathParams,
+        nav: &'a NavGraph,
+    ) -> impl Iterator<Item = (Space, DoorEdge)> + 'a {
+        self.transitions
+            .get(&space)
+            .into_iter()
+            .flatten()
+            .filter(move |(_, _, d)| Self::allowed(d, p, nav))
+            .map(|&(_, dst, d)| (dst, d))
     }
 
     /// Nearest enabled `PGRD` point in `q.space` within `max_radius` game units.
@@ -281,13 +298,48 @@ impl PathGrids {
         nav: &NavGraph,
         guide: impl Fn(Place) -> (usize, u64),
     ) -> Result<Path, PathError> {
+        self.search(from, to, p, nav, guide, false)
+    }
+
+    /// [design] Walk only this space. On a disconnected island retain the best
+    /// reachable approach and let collision-aware steering cover the last gap.
+    pub fn local_approach(
+        &self,
+        from: Place,
+        to: Place,
+        p: &PathParams,
+        nav: &NavGraph,
+    ) -> Result<Path, PathError> {
+        if from.space != to.space {
+            return Err(PathError::Unreachable { expanded: 0 });
+        }
+        self.search(
+            from,
+            to,
+            p,
+            nav,
+            |q| (0, (distance(q.pos, to.pos) * 24.) as u64),
+            true,
+        )
+    }
+
+    fn search(
+        &self,
+        from: Place,
+        to: Place,
+        p: &PathParams,
+        nav: &NavGraph,
+        guide: impl Fn(Place) -> (usize, u64),
+        local: bool,
+    ) -> Result<Path, PathError> {
         let snap = |q: Place, which| {
             self.nearest(q, 512., |_| true)
                 .or_else(|| self.nearest(q, 1024., |_| true))
                 .ok_or(PathError::NoTriangle { which, at: q.pos })
         };
         let start = snap(from, "start")?;
-        let end = snap(to, "goal")?;
+        let mut end = snap(to, "goal")?;
+        let mut closest = start;
         let mut queue = BinaryHeap::from([Reverse((0usize, 0u64, 0u64, start))]);
         let mut prev = HashMap::from([(start, (0u64, start, None))]);
         let mut expanded = 0;
@@ -298,6 +350,14 @@ impl PathGrids {
             }
             if i == end {
                 break;
+            }
+            if local {
+                if distance(self.nodes[i].pos, to.pos) < distance(self.nodes[closest].pos, to.pos) {
+                    closest = i;
+                }
+                if expanded >= p.max_expanded.min(4999) {
+                    break;
+                }
             }
             expanded += 1;
             if expanded > p.max_expanded {
@@ -314,6 +374,9 @@ impl PathGrids {
             for &j in &self.edges[i] {
                 relax(j, distance(self.nodes[i].pos, self.nodes[j].pos), None)
             }
+            if local {
+                continue;
+            }
             for &d in self.doors.get(&i).into_iter().flatten() {
                 if !Self::allowed(&d, p, nav) {
                     continue;
@@ -327,6 +390,9 @@ impl PathGrids {
                     Some(d),
                 );
             }
+        }
+        if local && !closed.contains(&end) {
+            end = closest;
         }
         let mut route = Vec::new();
         let mut i = end;
@@ -450,10 +516,10 @@ mod tests {
     fn door_connect_and_snap_fall_back_past_512_up_to_1024() {
         let a = Space::World(1);
         let b = Space::Interior(2);
-        let mut g = PathGrids::assemble(
-            BTreeMap::from([(1, grid(1, 0.)), (2, grid(2, 0.))]),
-            |c| Some(if c == 1 { a } else { b }),
-        );
+        let mut g =
+            PathGrids::assemble(BTreeMap::from([(1, grid(1, 0.)), (2, grid(2, 0.))]), |c| {
+                Some(if c == 1 { a } else { b })
+            });
         // 696u away from point (200, 0, 0) in World(1) exceeds 512u (single bucket ring)
         // but succeeds via the 1024u fallback without shifting closer doors.
         let src = Place {
@@ -479,6 +545,15 @@ mod tests {
         let nav = NavGraph::default();
         let params = PathParams::default();
         let path = g.route(src, at(b, 200.), &params, &nav).unwrap();
+        assert!(g.local_approach(src, dst, &params, &nav).is_err());
+        let mut limited = params.clone();
+        limited.max_expanded = 0;
+        assert_eq!(
+            g.local_approach(at(a, 0.), src, &limited, &nav)
+                .unwrap()
+                .expanded,
+            0
+        );
         assert_eq!(path.legs[0].door.unwrap().door, 0x120B2);
         assert_eq!(path.legs.last().unwrap().space, b);
     }

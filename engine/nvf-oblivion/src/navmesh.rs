@@ -835,23 +835,6 @@ pub fn find_portal_chain(
     if from.space == goal.space {
         return Some(Vec::new());
     }
-    let mut adj: HashMap<Space, Vec<(Space, DoorEdge)>> = HashMap::new();
-    for (src, dst, edge) in grid.portal_edges(params, nav) {
-        adj.entry(src).or_default().push((dst, edge));
-    }
-    // Sort outgoing edges from `from.space` by proximity to `from.pos` so BFS picks the nearest door.
-    if let Some(first_edges) = adj.get_mut(&from.space) {
-        first_edges.sort_by(|a, b| {
-            let da = a.1.door_at.map_or(f32::INFINITY, |p| {
-                (p[0] - from.pos[0]).hypot(p[1] - from.pos[1])
-            });
-            let db = b.1.door_at.map_or(f32::INFINITY, |p| {
-                (p[0] - from.pos[0]).hypot(p[1] - from.pos[1])
-            });
-            da.total_cmp(&db)
-        });
-    }
-
     let mut queue = VecDeque::from([from.space]);
     let mut parent: HashMap<Space, (Space, DoorEdge)> = HashMap::new();
     let mut visited = std::collections::HashSet::from([from.space]);
@@ -867,7 +850,17 @@ pub fn find_portal_chain(
             chain.reverse();
             return Some(chain);
         }
-        for &(next, edge) in adj.get(&cur).into_iter().flatten() {
+        let feet = parent.get(&cur).map_or(from.pos, |(_, door)| door.arrival);
+        let mut edges: Vec<_> = grid.outgoing(cur, params, nav).collect();
+        // [design] Prefer nearby entrances among equal-hop paths. Include
+        // the final walk only when both endpoints share coordinates.
+        edges.sort_by_cached_key(|&(dst, d)| {
+            let dist = |a: [f32; 3], b: [f32; 3]| (a[0]-b[0]).hypot(a[1]-b[1]);
+            let cost = d.door_at.map_or(f32::INFINITY, |p| dist(feet, p))
+                + if dst == goal.space { dist(d.arrival, goal.pos) } else { 0. };
+            (cost.to_bits(), d.door)
+        });
+        for (next, edge) in edges {
             if visited.insert(next) {
                 parent.insert(next, (cur, edge));
                 queue.push_back(next);

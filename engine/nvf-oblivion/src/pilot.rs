@@ -446,8 +446,7 @@ pub fn exclude_disabled(
     }
 }
 
-/// [design] Reverse breadth-first search over usable XTELs. Guide point
-/// search toward the next gateway, keeping longer detours in the heap.
+/// [design] Plan XTELs first. Later legs are estimates until the player lands.
 pub fn route(
     grid: &fnv_nav::pathgrid::PathGrids,
     from: Place,
@@ -455,46 +454,32 @@ pub fn route(
     params: &fnv_nav::PathParams,
     nav: &fnv_nav::NavGraph,
 ) -> Result<fnv_nav::Path, fnv_nav::PathError> {
-    use std::collections::{HashMap, VecDeque};
-    let mut incoming = HashMap::<_, Vec<_>>::new();
-    for (src, dest, _) in grid.portals(params, nav) {
-        incoming.entry(dest).or_default().push(src);
+    let chain = crate::navmesh::find_portal_chain(grid, nav, from, goal, params)
+        .ok_or(fnv_nav::PathError::Unreachable { expanded: 0 })?;
+    let next = |i: usize| chain.get(i).and_then(|(_, d)| d.door_at).unwrap_or(goal.pos);
+    let target = Place { space: from.space, pos: next(0) };
+    let mut path = approach(grid, from, target, params, nav)?;
+    for (i, &(space, door)) in chain.iter().enumerate() {
+        path.legs[i].door = Some(door);
+        let end = next(i + 1);
+        path.length += separation(Place { space, pos: door.arrival }, Place { space, pos: end });
+        path.legs.push(fnv_nav::Leg {
+            space, points: vec![door.arrival, end], door: None,
+            corridor: vec![], door_stops: vec![], hops: vec![],
+        });
     }
-    let mut queue = VecDeque::from([goal.space]);
-    let mut guide = HashMap::from([(goal.space, (0usize, vec![goal.pos]))]);
-    while let Some(space) = queue.pop_front() {
-        let hops = guide[&space].0 + 1;
-        for src in incoming.remove(&space).unwrap_or_default() {
-            let (best, points) = guide.entry(src.space).or_insert_with(|| {
-                queue.push_back(src.space);
-                (hops, Vec::new())
-            });
-            if *best == hops {
-                points.push(src.pos);
-            }
-        }
-    }
-    if !guide.contains_key(&from.space) {
-        return Err(fnv_nav::PathError::Unreachable { expanded: 0 });
-    }
-    let guided = |start, end| {
-        grid.route_guided(start, end, params, nav, |at| {
-            let Some((rank, points)) = guide.get(&at.space) else {
-                return (usize::MAX, 0);
-            };
-            let remaining = points
-                .iter()
-                .map(|&p| distance(at.pos, p))
-                .fold(f32::INFINITY, f32::min);
-            // Slightly weighted A* for long exterior walks [design].
-            (*rank, (remaining * 20.0) as u64)
-        })
-    };
+    Ok(path)
+}
+
+fn approach(
+    grid: &fnv_nav::pathgrid::PathGrids, from: Place, goal: Place,
+    params: &fnv_nav::PathParams, nav: &fnv_nav::NavGraph,
+) -> Result<fnv_nav::Path, fnv_nav::PathError> {
     let (mut start, mut end) = (from, goal);
     // [design] Retry only missing exterior endpoints. Preserve the selected doors,
     // exclusions and graph failures. The follower walks the extra segments normally.
     let mut path = loop {
-        match guided(start, end) {
+        match grid.local_approach(start, end, params, nav) {
             Err(e @ fnv_nav::PathError::NoTriangle { which, .. }) => {
                 let point = match which {
                     "start" if start == from => &mut start,
@@ -1471,7 +1456,20 @@ pub(crate) fn installed_portals(
         grid.portals(&se_params, &nav).any(|(_, _, d)| d == 0x120b2),
         "SETheFringe->SEPasswallNanettesHouse 696.5u door 0x120B2 must connect via 1024u fallback"
     );
+    // [observed: Oblivion.esm QSTA targets and Pale Pass Frozen Barrel REFR]
+    let placed = |id| {
+        let cell = refs.get(FormId(id)).unwrap().cell.unwrap();
+        at(refs.world_of(cell).map_or(Space::Interior(cell.0), |w| Space::World(w.0)), id)
+    };
+    // Haskill starts in SEWaitingRoom, not the quest destination.
+    assert!(route(&grid, fringe_arrival, placed(0x133d4), &se_params, &nav).is_err());
     for (label, from, goal) in [
+        ("SE02", fringe_arrival, placed(0x13175)),
+        ("SE03", fringe_arrival, placed(0x11eb3)),
+        ("MS08", wey, placed(0x907a5)),
+        ("SQ07", wey, placed(0x18d25c)),
+        ("MS49", wey, placed(0x277e4)),
+        ("A Ring of Keys", wey, placed(0x74a8c)),
         ("SETheFringe->SEWorld", fringe_arrival, at(Space::World(40728), 0x13176)),
         ("SETheFringe->SENSPalace", fringe_arrival, at(Space::World(74469), 0x1302b)),
         ("SENSBliss->SENSCrucible", at(Space::World(73597), 0x12ca8), at(Space::World(73598), 0x12ca7)),
@@ -1479,6 +1477,12 @@ pub(crate) fn installed_portals(
     ] {
         let p = route(&grid, from, goal, &se_params, &nav)
             .unwrap_or_else(|err| panic!("{label} route failed: {err:?}"));
+        assert!(p.expanded < 5000);
+        for pair in p.legs.windows(2) {
+            let d = pair[0].door.unwrap();
+            assert!(grid.portals(&se_params, &nav).any(|(src, dst, id)|
+                src.space == pair[0].space && dst == pair[1].space && id == d.door));
+        }
         assert_eq!(p.legs.last().unwrap().space, goal.space, "{label} wrong goal space");
     }
 }

@@ -2536,6 +2536,7 @@ fn walk_inner(
                 let door = f.path.legs[f.leg].door;
                 let scripted = door.is_some_and(|d| h.game(|g| door_scripted(g, d.door)) == Some(true));
                 crossed_load_door(w, scripted, false, p.now, feet);
+                if grid.is_some() { w.follower = None; }
             }
             _ => w.follower = None,
         }
