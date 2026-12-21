@@ -2707,11 +2707,11 @@ fn apply_reset_page(world: &mut World, page: OptionsPage, device: Option<RemapDe
                 .get_resource::<nvf_play::settings::SettingsFile>()
                 .and_then(|f| f.0.clone());
             if let Some(mut s) = world.get_resource_mut::<crate::nav::OblivionNavSettings>() {
-                s.set_mode(crate::nav::OblivionNavMode::Hybrid, persist.as_deref());
+                s.set_mode(crate::nav::OblivionNavMode::ClassicPgrd, persist.as_deref());
             } else {
-                crate::nav::set_oblivion_nav_mode(crate::nav::OblivionNavMode::Hybrid);
+                crate::nav::set_oblivion_nav_mode(crate::nav::OblivionNavMode::ClassicPgrd);
                 if let Some(path) = persist.as_deref() {
-                    crate::nav::save_persisted_nav_mode(path, crate::nav::OblivionNavMode::Hybrid);
+                    crate::nav::save_persisted_nav_mode(path, crate::nav::OblivionNavMode::ClassicPgrd);
                 }
             }
             {

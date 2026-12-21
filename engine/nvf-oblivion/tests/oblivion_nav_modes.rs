@@ -321,14 +321,14 @@ fn tes4f_options_row_cycles_persists_and_restores_default() {
     let _ = std::fs::remove_dir_all(&dir);
     let ini = dir.join("NVForever.ini");
 
-    set_oblivion_nav_mode(OblivionNavMode::Hybrid);
+    set_oblivion_nav_mode(OblivionNavMode::ClassicPgrd);
     let mut app = App::new();
     app.insert_resource(SettingsFile(Some(ini.clone())))
         .init_resource::<OblivionNavSettings>()
         .init_resource::<OblivionExtraSettings>()
         .init_resource::<OblivionOptionsState>();
 
-    // Step from Hybrid -> RuntimeNavMesh via live option command queue.
+    // Step from ClassicPgrd -> Hybrid via live option command queue.
     {
         let mut st = app.world_mut().resource_mut::<OblivionOptionsState>();
         st.open = true;
@@ -338,24 +338,24 @@ fn tes4f_options_row_cycles_persists_and_restores_default() {
         app.world_mut(),
         OptionCommand::Step(OptionId::OblivionNavigation, 1),
     );
-    assert_eq!(current_oblivion_nav_mode(), OblivionNavMode::RuntimeNavMesh);
-    assert_eq!(load_persisted_nav_mode(&ini), Some(OblivionNavMode::RuntimeNavMesh));
+    assert_eq!(current_oblivion_nav_mode(), OblivionNavMode::Hybrid);
+    assert_eq!(load_persisted_nav_mode(&ini), Some(OblivionNavMode::Hybrid));
 
-    // Step again -> ClassicPgrd.
+    // Step again -> RuntimeNavMesh.
     nvf_oblivion::oblivion_options::apply_option_command(
         app.world_mut(),
         OptionCommand::Step(OptionId::OblivionNavigation, 1),
     );
-    assert_eq!(current_oblivion_nav_mode(), OblivionNavMode::ClassicPgrd);
-    assert_eq!(load_persisted_nav_mode(&ini), Some(OblivionNavMode::ClassicPgrd));
+    assert_eq!(current_oblivion_nav_mode(), OblivionNavMode::RuntimeNavMesh);
+    assert_eq!(load_persisted_nav_mode(&ini), Some(OblivionNavMode::RuntimeNavMesh));
 
-    // Restore defaults on Features page -> back to Hybrid.
+    // Restore defaults on Features page -> back to ClassicPgrd.
     nvf_oblivion::oblivion_options::apply_option_command(
         app.world_mut(),
         OptionCommand::ResetPage(nvf_oblivion::oblivion_options::OptionsPage::Features, None),
     );
-    assert_eq!(current_oblivion_nav_mode(), OblivionNavMode::Hybrid);
-    assert_eq!(load_persisted_nav_mode(&ini), Some(OblivionNavMode::Hybrid));
+    assert_eq!(current_oblivion_nav_mode(), OblivionNavMode::ClassicPgrd);
+    assert_eq!(load_persisted_nav_mode(&ini), Some(OblivionNavMode::ClassicPgrd));
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -538,4 +538,315 @@ fn installed_oblivion_esm_three_way_prison_skingrad_and_off_grid_bridge() {
         .map(|(_, _, e)| e);
     assert!(_portal_sample.is_some());
     let _unused: BTreeMap<u32, PathGrid> = BTreeMap::new();
+}
+
+#[test]
+fn t214_hybrid_near_goal_pilot_and_npc_converge_without_oscillating() {
+    let cell = 0x5555_0010;
+    let mut phys = PhysState::default();
+    phys.world = nvf_play::phys::deferred::DeferredWorld::new(PhysWorld::new(PhysParams::default()));
+    // Floor + solid wall just 14u behind target NPC/door at x=300 (wall front face at x=314)
+    assert!(phys.world.add_static_box(1, [200.0, 0.0, -8.0], [400.0, 200.0, 8.0]));
+    assert!(phys.world.add_static_box(2, [324.0, 0.0, 96.0], [10.0, 180.0, 96.0]));
+    phys.world.update_queries();
+
+    let target = [300.0_f32, 0.0, 0.0];
+    let bystanders = [target, [296.0, 22.0, 0.0], [296.0, -22.0, 0.0]];
+
+    // 1. Quest Pilot convergence in Hybrid mode (approaching wall-backed target NPC 0002C466 / door)
+    let mut pilot_pos = [160.0_f32, 0.0, 0.0];
+    let mut intent = MoveIntent::default();
+    for _ in 0..25 {
+        let dx = target[0] - pilot_pos[0];
+        let dy = target[1] - pilot_pos[1];
+        let dist = dx.hypot(dy);
+        if dist < 12.0 {
+            break;
+        }
+        let dir = [dx / dist, dy / dist];
+        let mut heading = dir[0].atan2(dir[1]);
+        let _ = steer_pilot_walk_for_mode(
+            OblivionNavMode::Hybrid,
+            pilot_pos,
+            dir,
+            target,
+            &mut phys,
+            &bystanders,
+            &None,
+            1.0,
+            &mut intent,
+            &mut heading,
+        );
+        pilot_pos[0] += heading.sin() * 10.0;
+        pilot_pos[1] += heading.cos() * 10.0;
+    }
+    let pilot_final = (target[0] - pilot_pos[0]).hypot(target[1] - pilot_pos[1]);
+    assert!(
+        pilot_final < 16.0,
+        "Hybrid Quest Pilot must converge within < 16u of target NPC/door, ended at {pilot_final:.1}u"
+    );
+
+    // 2. Live Oblivion NPC convergence in Hybrid mode with crowding bystanders
+    let mut npc = OblivionNpcAiState {
+        form_id: FormId(0x0002_C466),
+        cell_id: cell,
+        pos: [160.0, 0.0, 0.0],
+        path_waypoints: vec![target],
+        ..Default::default()
+    };
+    for _ in 0..25 {
+        let prev = npc.pos;
+        let dx = target[0] - prev[0];
+        let dy = target[1] - prev[1];
+        let dist = dx.hypot(dy);
+        if dist < 12.0 {
+            break;
+        }
+        npc.pos[0] = prev[0] + (dx / dist) * 10.0;
+        npc.pos[1] = prev[1] + (dy / dist) * 10.0;
+        let _ = apply_npc_live_steering(
+            OblivionNavMode::Hybrid,
+            &mut npc,
+            prev,
+            &mut phys,
+            &bystanders,
+        );
+    }
+    let npc_final = (target[0] - npc.pos[0]).hypot(target[1] - npc.pos[1]);
+    assert!(
+        npc_final < 16.0,
+        "Hybrid NPC must converge within < 16u of wall-backed target/door, ended at {npc_final:.1}u"
+    );
+}
+
+#[test]
+fn t214_runtime_navmesh_blocks_macro_exterior_straight_lines_and_caches_without_rebaking() {
+    let mut phys = PhysState::default();
+    phys.world = nvf_play::phys::deferred::DeferredWorld::new(PhysWorld::new(PhysParams::default()));
+    // Loaded exterior ground slab covering [0..4096, 0..4096]
+    assert!(phys.world.add_static_box(1, [2048.0, 2048.0, -8.0], [2048.0, 2048.0, 8.0]));
+    phys.world.update_queries();
+
+    let tamriel = Space::World(60);
+    let grid = PathGrids::default(); // Empty PGRD simulates broken/missing Tamriel route
+    let nav = NavGraph::default();
+    let params = PathParams::default();
+    let mut cache = OblivionRuntimeNavCache::default();
+
+    // 1. Macro-exterior routes (> 2400u: Molag Bal 48,578u & MS08 192,328u) MUST NOT emit a
+    //    2-point straight-line segment across unloaded Tamriel terrain!
+    for &(label, dist_x) in &[("MolagBal_48578u", 48_578.0_f32), ("MS08_192328u", 192_328.0_f32)] {
+        let from = Place { space: tamriel, pos: [400.0, 400.0, 0.0] };
+        let goal = Place { space: tamriel, pos: [400.0 + dist_x, 400.0, 0.0] };
+        for mode in [OblivionNavMode::RuntimeNavMesh, OblivionNavMode::Hybrid] {
+            let res = route_for_mode(
+                mode,
+                &grid,
+                from,
+                goal,
+                &params,
+                &nav,
+                &mut phys,
+                Some(&mut cache),
+                &[],
+            );
+            assert!(
+                res.is_err(),
+                "{label} ({mode:?}) must NOT synthesize a direct 2-point straight-line exterior route across unloaded terrain: {res:?}"
+            );
+        }
+    }
+
+    // 2. Local exterior route (<= 2400u) on loaded collision STILL succeeds with RuntimeNavMesh!
+    let local_from = Place { space: tamriel, pos: [400.0, 400.0, 0.0] };
+    let local_goal = Place { space: tamriel, pos: [1200.0, 900.0, 0.0] };
+    let (local_path, local_src) = route_for_mode(
+        OblivionNavMode::RuntimeNavMesh,
+        &grid,
+        local_from,
+        local_goal,
+        &params,
+        &nav,
+        &mut phys,
+        Some(&mut cache),
+        &[],
+    )
+    .expect("local exterior <= 2400u route must succeed on loaded terrain");
+    assert_eq!(local_src, "runtime_navmesh");
+    assert!(local_path.legs[0].points.len() >= 2);
+
+    // 3. Multi-chunk exterior caching: NPC A in chunk (0,0) and NPC B in chunk (1,1)
+    //    must NOT evict each other or rebake when dynamic clutter bumps `refs_built`!
+    let mut ext_cache = OblivionRuntimeNavCache::default();
+    let _ = ext_cache
+        .route_in_space(tamriel, [300.0, 300.0, 0.0], [900.0, 900.0, 0.0], &mut phys, &[], 20_000)
+        .expect("chunk (0,0)");
+    let _ = ext_cache
+        .route_in_space(tamriel, [2600.0, 2600.0, 0.0], [3400.0, 3400.0, 0.0], &mut phys, &[], 20_000)
+        .expect("chunk (1,1)");
+    assert_eq!(ext_cache.total_bakes, 2, "two distinct exterior chunks should bake once each");
+
+    // Simulate 20 combat repaths alternating between both NPCs + clutter bumping `refs_built`!
+    for i in 0..20 {
+        phys.refs_built += 1;
+        let _ = ext_cache
+            .route_in_space(tamriel, [320.0 + i as f32, 300.0, 0.0], [900.0, 900.0, 0.0], &mut phys, &[i as u32], 20_000)
+            .expect("cached chunk (0,0)");
+        let _ = ext_cache
+            .route_in_space(tamriel, [2620.0 + i as f32, 2600.0, 0.0], [3400.0, 3400.0, 0.0], &mut phys, &[100 + i as u32], 20_000)
+            .expect("cached chunk (1,1)");
+    }
+    assert_eq!(
+        ext_cache.total_bakes, 2,
+        "alternating NPC queries + dynamic clutter refs_built must reuse cached chunks (0 rebakes!)"
+    );
+
+    // 4. Interior cell caching: baked ONCE across 25 queries + dynamic refs_built bumps,
+    //    and re-baked ONLY after explicit `invalidate_space`!
+    let mut int_phys = synthetic_multilevel_phys();
+    let int_space = Space::Interior(0x5555_0020);
+    let mut int_cache = OblivionRuntimeNavCache::default();
+    for i in 0..25 {
+        int_phys.refs_built += 1;
+        let _ = int_cache
+            .route_in_space(int_space, [80.0, 140.0, 0.0], [540.0, 144.0, 0.0], &mut int_phys, &[i as u32], 20_000)
+            .expect("interior cached route");
+    }
+    assert_eq!(
+        int_cache.total_bakes, 1,
+        "interior cell must bake ONCE and reuse across all NPC/pilot queries"
+    );
+    assert!(int_cache.invalidate_space(int_space));
+    let _ = int_cache
+        .route_in_space(int_space, [80.0, 140.0, 0.0], [540.0, 144.0, 0.0], &mut int_phys, &[], 20_000)
+        .expect("re-baked after invalidation");
+    assert_eq!(int_cache.total_bakes, 2);
+}
+
+#[test]
+fn installed_oblivion_real_bsa_interiors_bake_connected_navmesh() {
+    let Some(esm) = find_installed_oblivion_esm() else {
+        eprintln!("skipping real BSA interior navmesh test (Oblivion.esm not found)");
+        return;
+    };
+    let data_dir = esm.parent().expect("Data dir");
+    nvf_assets::data::set_oblivion_game(true);
+
+    let plugins: &'static [fnv_esm::Plugin] = Box::leak(Box::new([
+        fnv_esm::Plugin::open(&esm).expect("open Oblivion.esm"),
+    ]));
+    let lo: &'static fnv_esm::LoadOrder<'static> =
+        Box::leak(Box::new(fnv_esm::LoadOrder::new(plugins).expect("load order")));
+    let esm_schema_dir = fnv_esm::schema::schema_dir_for(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas"),
+        fnv_esm::HeaderFormat::Tes4,
+    );
+    let schema: &'static fnv_esm::Schema =
+        Box::leak(Box::new(fnv_esm::Schema::load_dir(&esm_schema_dir).expect("TES4 schema")));
+    let index: &'static fnv_world::WorldIndex =
+        Box::leak(Box::new(fnv_world::WorldIndex::build(lo, schema)));
+    let nif_schema_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/nif");
+    let assets = nvf_assets::data::GameData::open_for_plugins(
+        data_dir,
+        &["Oblivion.esm"],
+        &nif_schema_dir,
+    )
+    .expect("open Oblivion BSAs");
+    let sim = nvf_play::sim::SimState::new_with_mod_roots(lo, schema, index, &[]);
+    let play_data = nvf_play::PlayData {
+        lo,
+        schema,
+        index,
+        world: 60,
+        interior: None,
+        eye: [0.0; 3],
+        heading_deg: 0.0,
+        pitch_deg: 0.0,
+        auto_walk: 0.0,
+        start_at_cell_spot: false,
+        packages: false,
+    };
+    let ctx = nvf_play::phys::LoadCtx {
+        d: &play_data,
+        sim: &sim,
+        data: Some(&assets),
+    };
+
+    let mut nav = NavGraph::default();
+    let grid = PathGrids::load(lo, schema, index, &mut nav);
+
+    // Real Oblivion interiors covering HouseSkingrad, Castle Skingrad, and Imperial Prison:
+    // Every cell must bake a rich connected graph ONCE (zero rebakes across queries) and
+    // produce genuine `runtime_navmesh` routes across real rooms, stairs, and doorways!
+    for &(edid, cell_id, min_ok_ratio) in &[
+        ("SkingradHouseforSale", 0x0002_7D51u32, 0.50_f32),
+        ("SkingradCastleSkingrad", 0x0002_7D59u32, 0.50_f32),
+        ("SkingradCastleDiningHall", 0x0002_EEA0u32, 0.90_f32),
+        ("SkingradCastleBarracks", 0x0002_D165u32, 0.90_f32),
+        ("SkingradCastleDungeon", 0x0002_A0D0u32, 0.40_f32),
+        // ImperialDungeon01 is partitioned by closed MQ01 secret/crumble walls & locked prison
+        // doors, so sorted cross-cell samples span ~3 partitions (~30%+ connected pairs).
+        ("ImperialDungeon01", 0x0001_FBB9u32, 0.25_f32),
+    ] {
+        let mut phys = PhysState::default();
+        phys.load(&ctx, nvf_play::phys::cells::PhysCell::Interior(cell_id));
+        phys.world.update_queries();
+        let space = Space::Interior(cell_id);
+        let mut pts: Vec<[f32; 3]> = grid
+            .enabled_points()
+            .filter(|p| p.space == space)
+            .map(|p| p.pos)
+            .collect();
+        pts.sort_by(|a, b| {
+            a[0].total_cmp(&b[0])
+                .then_with(|| a[1].total_cmp(&b[1]))
+                .then_with(|| a[2].total_cmp(&b[2]))
+        });
+        assert!(pts.len() >= 6, "{edid} must have PGRD points");
+        let door_refs: Vec<u32> = phys
+            .ref_cell
+            .keys()
+            .copied()
+            .filter(|&id| {
+                sim.refs
+                    .get(FormId(id))
+                    .and_then(|r| sim.forms.sig(r.base))
+                    == Some(*b"DOOR")
+            })
+            .collect();
+        let mut cache = OblivionRuntimeNavCache::default();
+        let step = (pts.len() / 6).max(1);
+        let sample_pts: Vec<[f32; 3]> = pts.iter().step_by(step).copied().collect();
+        let mut ok_count = 0usize;
+        let mut total_pairs = 0usize;
+        for i in 0..sample_pts.len() {
+            for j in (i + 1)..sample_pts.len() {
+                total_pairs += 1;
+                if cache
+                    .route_in_space(space, sample_pts[i], sample_pts[j], &mut phys, &door_refs, 50_000)
+                    .is_ok()
+                {
+                    ok_count += 1;
+                }
+            }
+        }
+        assert_eq!(
+            cache.total_bakes, 1,
+            "{edid} must bake ONCE and reuse across all {total_pairs} route queries"
+        );
+        let mesh = cache.get(space).expect("cached interior navmesh");
+        assert!(
+            mesh.span_count() >= 300 && mesh.edge_count() >= 1_500,
+            "{edid} baked sparse graph: {} spans, {} edges",
+            mesh.span_count(),
+            mesh.edge_count()
+        );
+        let ratio = ok_count as f32 / total_pairs.max(1) as f32;
+        assert!(
+            ratio >= min_ok_ratio,
+            "{edid} runtime navmesh routed only {ok_count}/{total_pairs} ({:.0}%, expected >= {:.0}%)",
+            ratio * 100.0,
+            min_ok_ratio * 100.0
+        );
+    }
 }

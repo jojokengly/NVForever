@@ -14,11 +14,11 @@ use std::collections::{BinaryHeap, HashMap};
 /// Selectable navigation backend for Native Oblivion NPCs and Quest Pilot.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum OblivionNavMode {
-    /// Faithful 2006 Oblivion `PGRD` waypoint routing (clean comparison baseline).
+    /// Faithful 2006 Oblivion `PGRD` waypoint routing (safe default & comparison baseline).
+    #[default]
     ClassicPgrd,
     /// `PGRD` macro-routing + live physics obstacle avoidance, LOS string-pulling,
-    /// and off-grid physics bridging (default for Oblivion playability).
-    #[default]
+    /// and off-grid physics bridging.
     Hybrid,
     /// Cell-local 2.5D walkable NavMesh baked directly from live collision geometry,
     /// bridged across load doors via portal connectivity.
@@ -64,12 +64,12 @@ impl OblivionNavMode {
         }
     }
 
-    /// Decode from u8 encoding (unknown values default to [`Self::Hybrid`]).
+    /// Decode from u8 encoding (unknown values default to [`Self::ClassicPgrd`]).
     pub const fn from_u8(v: u8) -> Self {
         match v {
-            0 => Self::ClassicPgrd,
+            1 => Self::Hybrid,
             2 => Self::RuntimeNavMesh,
-            _ => Self::Hybrid,
+            _ => Self::ClassicPgrd,
         }
     }
 
@@ -87,7 +87,7 @@ impl OblivionNavMode {
 
     /// Cycle through all three modes by `delta` (`+1` next, `-1` previous).
     pub fn step(self, delta: i32) -> Self {
-        let idx = Self::ALL.iter().position(|&m| m == self).unwrap_or(1) as i32;
+        let idx = Self::ALL.iter().position(|&m| m == self).unwrap_or(0) as i32;
         Self::ALL[(idx + delta).rem_euclid(Self::ALL.len() as i32) as usize]
     }
 }
@@ -246,6 +246,7 @@ impl RuntimeNavMesh {
         let z_min = min_bounds[2].min(max_bounds[2]) - 64.0;
         let z_max = min_bounds[2].max(max_bounds[2]) + 256.0;
 
+        let orig_cell_size = config.cell_size;
         let span_x = (max_x - min_x).max(config.cell_size);
         let span_y = (max_y - min_y).max(config.cell_size);
         let est_cols = ((span_x / config.cell_size).ceil() as usize + 1)
@@ -254,6 +255,12 @@ impl RuntimeNavMesh {
             // Scale cell size gently so large cells remain bounded within `max_columns`.
             let scale = (est_cols as f32 / config.max_columns as f32).sqrt();
             config.cell_size = (config.cell_size * scale).ceil().max(config.cell_size);
+        }
+        // Keep 42° Oblivion staircases climbable if `cell_size` expanded past 48u.
+        if config.cell_size > orig_cell_size && orig_cell_size > 0.0 {
+            let ratio = config.cell_size / orig_cell_size;
+            config.max_step_up = (config.max_step_up * ratio).min(72.0);
+            config.max_drop_down = (config.max_drop_down * ratio).min(96.0);
         }
 
         let origin_x = (min_x / config.cell_size).floor() * config.cell_size;
@@ -599,25 +606,46 @@ impl RuntimeNavMesh {
         }
     }
 
-    /// Snap a world-space point to the nearest walkable span node, preferring spans
-    /// on the same vertical level (`|dz| <= snap_radius_vert`).
+    /// Snap a world-space point to the nearest walkable span node, preferring connected
+    /// spans on the same vertical level (`|dz| <= snap_radius_vert`) so isolated clutter
+    /// or alcove spans never strand a start/goal query.
     pub fn snap_node(&self, pos: [f32; 3]) -> Option<usize> {
         if !pos.iter().all(|v| v.is_finite()) {
             return None;
         }
-        self.snap_within(pos, self.config.snap_radius_horiz, self.config.snap_radius_vert)
-            .or_else(|| self.snap_within(pos, self.config.snap_radius_horiz, f32::INFINITY))
+        self.snap_within(pos, self.config.snap_radius_horiz, self.config.snap_radius_vert, true)
+            .or_else(|| {
+                self.snap_within(
+                    pos,
+                    self.config.snap_radius_horiz,
+                    self.config.snap_radius_vert,
+                    false,
+                )
+            })
+            .or_else(|| self.snap_within(pos, self.config.snap_radius_horiz, f32::INFINITY, true))
             .or_else(|| {
                 self.snap_within(
                     pos,
                     self.config.fallback_snap_radius_horiz,
                     self.config.snap_radius_vert * 2.0,
+                    true,
                 )
             })
-            .or_else(|| self.snap_within(pos, self.config.fallback_snap_radius_horiz, f32::INFINITY))
+            .or_else(|| {
+                self.snap_within(pos, self.config.fallback_snap_radius_horiz, f32::INFINITY, true)
+            })
+            .or_else(|| {
+                self.snap_within(pos, self.config.fallback_snap_radius_horiz, f32::INFINITY, false)
+            })
     }
 
-    fn snap_within(&self, pos: [f32; 3], max_horiz: f32, max_vert: f32) -> Option<usize> {
+    fn snap_within(
+        &self,
+        pos: [f32; 3],
+        max_horiz: f32,
+        max_vert: f32,
+        require_connected: bool,
+    ) -> Option<usize> {
         let (cx, cy) = self.world_to_col(pos[0], pos[1]);
         let r_cols = (max_horiz / self.config.cell_size).ceil() as i32 + 1;
         let x0 = (cx - r_cols).max(0);
@@ -637,6 +665,9 @@ impl RuntimeNavMesh {
                 for &nid in &self.columns[ci] {
                     let n = self.nodes[nid];
                     if !n.enabled {
+                        continue;
+                    }
+                    if require_connected && self.edges[nid].is_empty() {
                         continue;
                     }
                     let hd = hdist(pos, n.pos);
@@ -891,7 +922,8 @@ mod tests {
 
     #[test]
     fn oblivion_nav_mode_parsing_and_cycling() {
-        assert_eq!(OblivionNavMode::default(), OblivionNavMode::Hybrid);
+        assert_eq!(OblivionNavMode::default(), OblivionNavMode::ClassicPgrd);
+        assert_eq!(OblivionNavMode::from_u8(99), OblivionNavMode::ClassicPgrd);
         assert_eq!(OblivionNavMode::parse_str("classic"), Some(OblivionNavMode::ClassicPgrd));
         assert_eq!(OblivionNavMode::parse_str("HYBRID"), Some(OblivionNavMode::Hybrid));
         assert_eq!(OblivionNavMode::parse_str("navmesh"), Some(OblivionNavMode::RuntimeNavMesh));

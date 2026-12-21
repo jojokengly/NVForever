@@ -589,7 +589,10 @@ pub fn plan_npc_route_with_mode(
                 };
                 return (Some(smoothed), "hybrid");
             }
-            if has_phys {
+            let horiz = (to[0] - from[0]).hypot(to[1] - from[1]);
+            let allow_local_phys = matches!(space, fnv_nav::Space::Interior(_))
+                || horiz <= crate::navmesh::MAX_RUNTIME_EXTERIOR_RANGE;
+            if has_phys && allow_local_phys {
                 // Off-grid or missing-PGRD bridge: direct walkable LOS or local RuntimeNavMesh.
                 if crate::steering::los_walkable_clear(phys, from, to, exclude_refs) {
                     return (Some(vec![from, to]), "hybrid");
@@ -603,14 +606,19 @@ pub fn plan_npc_route_with_mode(
             (None, "hybrid")
         }
         OblivionNavMode::RuntimeNavMesh => {
-            if let (Some(phys), Some(cache)) = (phys, nav_cache) {
-                if phys.world.fixed_bounds().is_some() {
-                    if let Ok(res) = cache.route_in_space(space, from, to, phys, exclude_refs, 24_000) {
-                        return (Some(res.points), "runtime_navmesh");
+            let horiz = (to[0] - from[0]).hypot(to[1] - from[1]);
+            let allow_local_phys = matches!(space, fnv_nav::Space::Interior(_))
+                || horiz <= crate::navmesh::MAX_RUNTIME_EXTERIOR_RANGE;
+            if allow_local_phys {
+                if let (Some(phys), Some(cache)) = (phys, nav_cache) {
+                    if phys.world.fixed_bounds().is_some() {
+                        if let Ok(res) = cache.route_in_space(space, from, to, phys, exclude_refs, 24_000) {
+                            return (Some(res.points), "runtime_navmesh");
+                        }
                     }
                 }
             }
-            // Fallback when live physics collision for the cell isn't streamed in yet.
+            // Fallback when live physics collision for the cell isn't streamed in yet or route is macro-exterior.
             (
                 grid.and_then(|g| plan_pgrd_route(g, from, to)),
                 "classic_pgrd",
@@ -645,9 +653,17 @@ pub fn apply_npc_live_steering(
     if !horiz.is_finite() || horiz <= 0.05 {
         return false;
     }
+    let goal_pos = npc
+        .path_waypoints
+        .last()
+        .copied()
+        .or(npc.cross_cell_door_pos)
+        .or(npc.package_target_pos);
+    let goal_dist = goal_pos.map(|g| (g[0] - prev_pos[0]).hypot(g[1] - prev_pos[1]));
     let params = crate::steering::WhiskerParams {
         reach: if mode == OblivionNavMode::Hybrid { 64.0 } else { 44.0 },
         crowd_radius: 56.0,
+        goal_dist,
         ..Default::default()
     };
     let decision = crate::steering::steer_around_obstacles(
@@ -1006,10 +1022,10 @@ pub fn step_scripted_ai_with_nav(
 ) {
     step_scripted_ai_with_planner(state, dt, controls, |grids, cell_id, from, to| {
         let grid = grids.get(&cell_id);
-        let space = match active_space {
-            fnv_nav::Space::Interior(c) if c == cell_id => active_space,
-            fnv_nav::Space::World(_) => active_space,
-            _ => fnv_nav::Space::Interior(cell_id),
+        let (space, in_loaded_space) = match active_space {
+            fnv_nav::Space::Interior(c) if c == cell_id => (active_space, true),
+            fnv_nav::Space::World(_) => (active_space, true),
+            _ => (fnv_nav::Space::Interior(cell_id), false),
         };
         plan_npc_route_with_mode(
             mode,
@@ -1017,8 +1033,8 @@ pub fn step_scripted_ai_with_nav(
             space,
             from,
             to,
-            phys.as_deref_mut(),
-            nav_cache.as_deref_mut(),
+            if in_loaded_space { phys.as_deref_mut() } else { None },
+            if in_loaded_space { nav_cache.as_deref_mut() } else { None },
             exclude_refs,
         )
     });

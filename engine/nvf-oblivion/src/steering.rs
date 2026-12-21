@@ -5,6 +5,15 @@
 use fnv_phys::{Filter, Key};
 use nvf_play::phys::PhysState;
 
+/// Horizontal distance (game units) below which whisker obstacle deflection and
+/// crowd-separation repulsion smoothly ramp down toward zero so actors approaching a
+/// final destination, target NPC, or doorway never oscillate around it.
+pub const NEAR_GOAL_RAMP_DIST: f32 = 96.0;
+/// Horizontal distance (game units) within which crowd repulsion is fully disabled and
+/// whisker deflection is suppressed unless a solid static wall directly blocks the
+/// center chest ray strictly before the goal.
+pub const NEAR_GOAL_DIRECT_DIST: f32 = 48.0;
+
 /// Tuning parameters for multi-whisker physics obstacle avoidance.
 #[derive(Clone, Debug)]
 pub struct WhiskerParams {
@@ -20,6 +29,10 @@ pub struct WhiskerParams {
     pub min_walkable_normal_z: f32,
     /// Horizontal distance within which nearby actors exert soft separation steering.
     pub crowd_radius: f32,
+    /// Optional horizontal distance to the final destination / target NPC / target door.
+    /// When `< NEAR_GOAL_RAMP_DIST` (`96.0u`), whisker deflection and crowd separation
+    /// smoothly attenuate to prevent near-goal oscillation.
+    pub goal_dist: Option<f32>,
     /// Entities excluded from whisker ray hits (typically self + openable doors when desired).
     pub exclude: Vec<Key>,
 }
@@ -33,6 +46,7 @@ impl Default for WhiskerParams {
             max_step_up: 36.0,
             min_walkable_normal_z: 0.62,
             crowd_radius: 56.0,
+            goal_dist: None,
             exclude: Vec::new(),
         }
     }
@@ -68,13 +82,13 @@ fn static_nav_filter(exclude: &[Key], exclude_refs: &[u32]) -> Filter {
         no_actors: true,
         no_dynamic: true,
         exclude: exclude.to_vec(),
+        exclude_layers: fnv_phys::layers::character_ignores()
+            .union(fnv_phys::layers::actor_volumes()),
         ..Default::default()
     };
     for &id in exclude_refs {
         filter.exclude.push(Key::Ref(id));
     }
-    filter.exclude_layers.insert(fnv_phys::layers::TRIGGER);
-    filter.exclude_layers.insert(fnv_phys::layers::WATER);
     filter
 }
 
@@ -100,9 +114,40 @@ pub fn steer_around_obstacles(
         };
     };
 
-    // 1. Soft horizontal separation from crowding NPCs in the same vertical level.
+    // Near-goal attenuation: smoothly ramp down crowd separation and whisker reach below
+    // `NEAR_GOAL_RAMP_DIST` (96u) and disable non-wall deflections inside
+    // `NEAR_GOAL_DIRECT_DIST` (48u) so actors converge cleanly onto target NPCs and doors.
+    let goal_dist = params.goal_dist.filter(|d| d.is_finite() && *d >= 0.0);
+    let near_goal_weight = match goal_dist {
+        Some(gd) => {
+            ((gd - NEAR_GOAL_DIRECT_DIST) / (NEAR_GOAL_RAMP_DIST - NEAR_GOAL_DIRECT_DIST))
+                .clamp(0.0, 1.0)
+        }
+        None => 1.0,
+    };
+    let within_direct_zone = goal_dist.is_some_and(|gd| gd <= NEAR_GOAL_DIRECT_DIST);
+
+    // Never probe past the target (avoids hitting a wall, counter, or doorframe behind an NPC/door).
+    let effective_reach = match goal_dist {
+        Some(gd) => {
+            let max_goal_reach = (gd - 8.0).max(0.0);
+            if max_goal_reach < 8.0 {
+                return SteerDecision {
+                    dir: base,
+                    deflected: false,
+                    suggest_jump: false,
+                    side_bias,
+                };
+            }
+            params.reach.min(max_goal_reach)
+        }
+        None => params.reach,
+    };
+
+    // 1. Soft horizontal separation from crowding NPCs in the same vertical level, smoothly
+    //    ramped down to 0 inside `NEAR_GOAL_DIRECT_DIST` (48u).
     let mut sep = [0.0f32; 2];
-    if params.crowd_radius > 1.0 {
+    if params.crowd_radius > 1.0 && near_goal_weight > 0.0 {
         for &other in nearby_actors {
             if (other[2] - feet[2]).abs() > 88.0 {
                 continue;
@@ -114,7 +159,7 @@ pub fn steer_around_obstacles(
                 // Only separate when the other actor is roughly ahead or beside us.
                 let toward_other_dot = (-rx * base[0] - ry * base[1]) / d;
                 if toward_other_dot > -0.25 {
-                    let w = (1.0 - d / params.crowd_radius) * 0.85;
+                    let w = (1.0 - d / params.crowd_radius) * 0.85 * near_goal_weight;
                     sep[0] += (rx / d) * w;
                     sep[1] += (ry / d) * w;
                 }
@@ -134,14 +179,31 @@ pub fn steer_around_obstacles(
         (knee_hit, chest_hit)
     };
 
-    let (center_knee, center_chest) = probe_dir(base, params.reach);
+    let (center_knee, center_chest) = probe_dir(base, effective_reach);
+
+    // Within 48u of the target, NEVER deflect away unless a solid full-height static wall
+    // directly blocks the center chest ray strictly between feet and the target.
+    if within_direct_zone && center_chest.is_none() {
+        return SteerDecision {
+            dir: base,
+            deflected: false,
+            suggest_jump: false,
+            side_bias,
+        };
+    }
+
+    // Between 48u and 96u, ignore low knee-only clutter near the goal beyond the ramped reach
+    // so chairs, thresholds, and counters beside a target NPC/door never trigger oscillation.
+    let knee_ignored_near_goal = center_chest.is_none()
+        && near_goal_weight < 1.0
+        && center_knee.is_some_and(|kd| kd > effective_reach * near_goal_weight.max(0.25));
 
     // Clear ahead: apply only gentle crowd separation if it doesn't push into a wall.
-    if center_knee.is_none() && center_chest.is_none() {
+    if (center_knee.is_none() || knee_ignored_near_goal) && center_chest.is_none() {
         let blended = normalize2([base[0] + sep[0], base[1] + sep[1]]).unwrap_or(base);
         let deflected = sep[0].hypot(sep[1]) > 0.08;
         if deflected {
-            let (bk, bc) = probe_dir(blended, params.reach * 0.85);
+            let (bk, bc) = probe_dir(blended, effective_reach * 0.85);
             if bk.is_none() && bc.is_none() {
                 return SteerDecision {
                     dir: blended,
@@ -163,7 +225,7 @@ pub fn steer_around_obstacles(
     // immediately ahead is a walkable step up (<= max_step_up). If so, walk straight up!
     if let Some(kd) = center_knee {
         if center_chest.is_none() {
-            let step_ahead = (kd + 18.0).min(params.reach);
+            let step_ahead = (kd + 18.0).min(effective_reach);
             let down_origin = [
                 feet[0] + base[0] * step_ahead,
                 feet[1] + base[1] * step_ahead,
@@ -193,15 +255,19 @@ pub fn steer_around_obstacles(
 
     // Center blocked by a wall, pillar, rock, tree, or furniture -> evaluate angled whiskers
     // (`±28°`, `±58°`, `±90°`) with gentle hysteresis toward `side_bias`.
-    let angles_deg: [f32; 6] = [28.0, -28.0, 58.0, -58.0, 90.0, -90.0];
+    let angles_deg: &[f32] = if near_goal_weight < 0.5 && !within_direct_zone {
+        &[28.0, -28.0, 58.0, -58.0]
+    } else {
+        &[28.0, -28.0, 58.0, -58.0, 90.0, -90.0]
+    };
     let mut best: Option<(f32, [f32; 2], f32)> = None;
-    for deg in angles_deg {
+    for &deg in angles_deg {
         let rad = deg.to_radians();
         let cand = rotate2(base, rad);
         let reach = if deg.abs() >= 85.0 {
-            params.reach * 0.85
+            effective_reach * 0.85
         } else {
-            params.reach
+            effective_reach
         };
         let (kh, ch) = probe_dir(cand, reach);
         let clear_dist = match (kh, ch) {
@@ -210,12 +276,13 @@ pub fn steer_around_obstacles(
             (None, Some(b)) => b,
             (Some(a), Some(b)) => a.min(b),
         };
-        // Reject angles that are blocked right at the actor's shoulder (< 20u).
-        if clear_dist < 20.0 {
+        // Reject angles that are blocked right at the actor's shoulder (< 16u when near goal, 20u otherwise).
+        let min_clear = if near_goal_weight < 1.0 { 16.0 } else { 20.0 };
+        if clear_dist < min_clear {
             continue;
         }
         // Check that ground exists in the steered direction (avoid steering off a cliff/ledge).
-        let probe_step = (clear_dist * 0.7).clamp(24.0, 48.0);
+        let probe_step = (clear_dist * 0.7).clamp(18.0, 48.0);
         let floor_ok = q
             .ray(
                 [
@@ -236,7 +303,8 @@ pub fn steer_around_obstacles(
         let cand_side = if deg > 0.0 { 1.0 } else { -1.0 };
         let hysteresis = if (cand_side - side_bias).abs() < 0.5 { 8.0 } else { 0.0 };
         let fully_clear_bonus = if kh.is_none() && ch.is_none() { 30.0 } else { 0.0 };
-        let score = clear_dist + align * 24.0 + hysteresis + fully_clear_bonus;
+        let align_weight = 24.0 + 28.0 * (1.0 - near_goal_weight);
+        let score = clear_dist + align * align_weight + hysteresis + fully_clear_bonus;
         if best.is_none_or(|(bs, _, _)| score > bs) {
             best = Some((score, cand, cand_side));
         }
@@ -248,6 +316,15 @@ pub fn steer_around_obstacles(
             deflected: true,
             suggest_jump: false,
             side_bias: chosen_side,
+        }
+    } else if near_goal_weight < 1.0 {
+        // Near a goal and boxed in on angled rays -> hold straight toward the goal instead
+        // of oscillating `±90°` and jumping in place.
+        SteerDecision {
+            dir: base,
+            deflected: false,
+            suggest_jump: false,
+            side_bias,
         }
     } else {
         // Boxed in on all forward angles -> try flanking along `side_bias` with a jump hint.
@@ -432,6 +509,122 @@ mod tests {
             kept.len(),
             3,
             "string-pulling must keep the pillar detour waypoint: {kept:?}"
+        );
+    }
+
+    #[test]
+    fn near_goal_converges_to_target_npc_or_door_without_oscillating() {
+        let mut phys = PhysState::default();
+        phys.world =
+            nvf_play::phys::deferred::DeferredWorld::new(PhysWorld::new(PhysParams::default()));
+        // Continuous floor slab
+        assert!(phys.world.add_static_box(1, [200.0, 0.0, -8.0], [500.0, 300.0, 8.0]));
+        // Solid wall immediately behind target NPC/door at x=316 (just 16u behind target at x=300!)
+        assert!(phys.world.add_static_box(2, [330.0, 0.0, 96.0], [14.0, 200.0, 96.0]));
+        phys.world.update_queries();
+
+        let target = [300.0_f32, 0.0, 0.0];
+        // Target NPC itself + bystander standing right beside the target NPC (crowd_radius = 56u)
+        let crowd = [target, [300.0, 26.0, 0.0]];
+
+        let mut pos = [140.0_f32, 0.0, 0.0];
+        let mut side = 1.0_f32;
+        let step_size = 12.0_f32;
+        let mut prev_dist = (target[0] - pos[0]).hypot(target[1] - pos[1]);
+        let mut reversals = 0usize;
+
+        for _ in 0..32 {
+            let dx = target[0] - pos[0];
+            let dy = target[1] - pos[1];
+            let dist = dx.hypot(dy);
+            if dist < 12.0 {
+                break;
+            }
+            let params = WhiskerParams {
+                reach: 72.0,
+                crowd_radius: 56.0,
+                goal_dist: Some(dist),
+                ..Default::default()
+            };
+            let decision = steer_around_obstacles(
+                &mut phys,
+                pos,
+                [dx / dist, dy / dist],
+                side,
+                &crowd,
+                &params,
+            );
+            side = decision.side_bias;
+            pos[0] += decision.dir[0] * step_size;
+            pos[1] += decision.dir[1] * step_size;
+            let next_dist = (target[0] - pos[0]).hypot(target[1] - pos[1]);
+            if next_dist > prev_dist + 0.5 {
+                reversals += 1;
+            }
+            prev_dist = next_dist;
+        }
+
+        let final_dist = (target[0] - pos[0]).hypot(target[1] - pos[1]);
+        assert!(
+            final_dist < 16.0,
+            "actor must converge cleanly within < 16u of wall-backed target NPC/door, ended at {final_dist:.1}u ({pos:?})"
+        );
+        assert_eq!(
+            reversals, 0,
+            "actor must approach target NPC/door monotonically without oscillating"
+        );
+    }
+
+    #[test]
+    fn within_48u_suppresses_crowd_and_back_wall_but_still_deflects_solid_front_wall() {
+        let mut phys = PhysState::default();
+        phys.world =
+            nvf_play::phys::deferred::DeferredWorld::new(PhysWorld::new(PhysParams::default()));
+        assert!(phys.world.add_static_box(1, [200.0, 0.0, -8.0], [500.0, 300.0, 8.0]));
+        // Solid full-height partition wall at x=220 (width 16u -> front face at x=212)
+        assert!(phys.world.add_static_box(2, [220.0, 0.0, 96.0], [8.0, 28.0, 96.0]));
+        phys.world.update_queries();
+
+        // Case A: Target at x=204 (just 8u in front of wall, 40u from feet at x=164) with
+        // crowding NPC right at the target -> zero deflection!
+        let params_clear = WhiskerParams {
+            reach: 72.0,
+            crowd_radius: 56.0,
+            goal_dist: Some(40.0),
+            ..Default::default()
+        };
+        let d_clear = steer_around_obstacles(
+            &mut phys,
+            [164.0, 0.0, 0.0],
+            [1.0, 0.0],
+            1.0,
+            &[[200.0, 4.0, 0.0]],
+            &params_clear,
+        );
+        assert!(
+            !d_clear.deflected,
+            "within 48u with wall behind target and crowding NPC, must walk straight: {d_clear:?}"
+        );
+
+        // Case B: Target at x=238 (44u from feet at x=194), solid full-height wall strictly
+        // between feet and target (front face at x=212, only 18u ahead) -> MUST deflect around wall!
+        let params_blocked = WhiskerParams {
+            reach: 72.0,
+            crowd_radius: 56.0,
+            goal_dist: Some(44.0),
+            ..Default::default()
+        };
+        let d_blocked = steer_around_obstacles(
+            &mut phys,
+            [194.0, 0.0, 0.0],
+            [1.0, 0.0],
+            1.0,
+            &[],
+            &params_blocked,
+        );
+        assert!(
+            d_blocked.deflected && d_blocked.dir[1].abs() > 0.3,
+            "solid static wall strictly blocking center ray within 48u must still deflect: {d_blocked:?}"
         );
     }
 }

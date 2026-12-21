@@ -650,8 +650,14 @@ fn hybrid_off_grid_bridge(
 ) -> Result<(fnv_nav::Path, &'static str), fnv_nav::PathError> {
     let has_phys = phys.world.fixed_bounds().is_some();
     if from.space == goal.space {
-        // 1. Direct clear physics line-of-sight bridge (zero PGRD required).
-        if has_phys && crate::steering::los_walkable_clear(phys, from.pos, goal.pos, exclude_refs) {
+        let horiz = distance(from.pos, goal.pos);
+        let allow_local_phys =
+            matches!(from.space, Space::Interior(_)) || horiz <= crate::navmesh::MAX_RUNTIME_EXTERIOR_RANGE;
+        // 1. Direct clear physics line-of-sight bridge (zero PGRD required, bounded in exteriors).
+        if has_phys
+            && allow_local_phys
+            && crate::steering::los_walkable_clear(phys, from.pos, goal.pos, exclude_refs)
+        {
             let len = separation(from, goal);
             return Ok((
                 fnv_nav::Path {
@@ -672,7 +678,7 @@ fn hybrid_off_grid_bridge(
             ));
         }
         // 2. Local RuntimeNavMesh bridge around obstacles/pillars/stairs when PGRD is broken.
-        if has_phys {
+        if has_phys && allow_local_phys {
             if let Some(cache) = nav_cache {
                 if let Ok(res) = cache.route_in_space(from.space, from.pos, goal.pos, phys, exclude_refs, 24_000) {
                     return Ok((
@@ -780,7 +786,8 @@ pub fn steer_pilot_walk_for_mode(
     if dodge.is_some_and(|(until, _)| now < until) {
         return false;
     }
-    if distance(feet, target) <= 40.0 || phys.world.fixed_bounds().is_none() {
+    let goal_dist = distance(feet, target);
+    if goal_dist <= 16.0 || phys.world.fixed_bounds().is_none() {
         return false;
     }
     let mut exclude = Vec::new();
@@ -790,6 +797,7 @@ pub fn steer_pilot_walk_for_mode(
     let params = crate::steering::WhiskerParams {
         reach: if mode == OblivionNavMode::Hybrid { 72.0 } else { 52.0 },
         crowd_radius: 54.0,
+        goal_dist: Some(goal_dist),
         exclude,
         ..Default::default()
     };

@@ -16,7 +16,7 @@ pub const OBLIVION_INI_SECTION: &str = "Oblivion";
 pub const OBLIVION_NAV_MODE_KEY: &str = "oblivion_nav_mode";
 pub const OBLIVION_NAV_MODE_ENV: &str = "NVF_OBLIVION_NAV_MODE";
 
-static NAV_MODE_ATOMIC: AtomicU8 = AtomicU8::new(OblivionNavMode::Hybrid.to_u8());
+static NAV_MODE_ATOMIC: AtomicU8 = AtomicU8::new(OblivionNavMode::ClassicPgrd.to_u8());
 static NAV_MODE_CLI_OVERRIDE: AtomicBool = AtomicBool::new(false);
 
 /// Read the active Oblivion navigation mode globally (lock-free, usable by AI, Pilot, and UI).
@@ -57,7 +57,7 @@ pub fn parse_cli_nav_mode(raw: &str) -> Result<OblivionNavMode, String> {
 /// 1. Explicit `--oblivion-nav-mode` CLI flag
 /// 2. `NVF_OBLIVION_NAV_MODE` environment variable
 /// 3. Persisted `[Oblivion] oblivion_nav_mode` in `NVForever.ini` (loaded in `PostStartup`)
-/// 4. Default: [`OblivionNavMode::Hybrid`]
+/// 4. Default: [`OblivionNavMode::ClassicPgrd`]
 pub fn apply_startup_nav_mode(cli_mode: Option<OblivionNavMode>) -> OblivionNavMode {
     if let Some(mode) = cli_mode {
         NAV_MODE_CLI_OVERRIDE.store(true, Ordering::Relaxed);
@@ -235,7 +235,7 @@ mod tests {
         assert!(parse_cli_nav_mode("invalid_mode").is_err());
 
         // Restore default global atomic so parallel tests see clean default.
-        set_oblivion_nav_mode(OblivionNavMode::Hybrid);
+        set_oblivion_nav_mode(OblivionNavMode::ClassicPgrd);
         NAV_MODE_CLI_OVERRIDE.store(false, Ordering::Relaxed);
         let _ = std::fs::remove_dir_all(&dir);
     }
