@@ -537,7 +537,7 @@ fn run_obl_ui_test_aid(
     dialogue: Option<Res<DialogueMenu>>,
     svc_btns: Query<&OblivionDialogServiceButton>,
     script: Option<Res<nvf_play::script::ScriptState>>,
-    sim: Option<Res<nvf_play::sim::SimState>>,
+    mut sim: Option<ResMut<nvf_play::sim::SimState>>,
     mut open_sub: MessageWriter<OpenOblivionSubmenu>,
     mut menu_state: ResMut<super::OblivionMenuState>,
     mut open_inv: MessageWriter<super::OpenInventory>,
@@ -555,7 +555,10 @@ fn run_obl_ui_test_aid(
                     continue;
                 };
                 if let Ok(secs) = t_str.trim().parse::<f32>() {
-                    aid.pending.push((secs, screen.trim().to_ascii_lowercase()));
+                    let key = screen.trim().to_ascii_lowercase();
+                    if !crate::oblivion_test_aid::shared_selector(&key) {
+                        aid.pending.push((secs, key));
+                    }
                 }
             }
             aid.pending.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -574,17 +577,16 @@ fn run_obl_ui_test_aid(
         let actor = svc_btns
             .iter()
             .next()
-            .map_or(FormId(0x0002A7E2), |b| b.actor);
+            .map_or(FormId(0x0001D15B), |b| b.actor);
         Some((actor, v.speaker.clone()))
     });
-    let fallback_actor = || -> (FormId, String) {
+    let fallback_actor = |sim: Option<&nvf_play::sim::SimState>| -> (FormId, String) {
         if let Some(pair) = active_dlg_actor.clone() {
             return pair;
         }
         // Fallback: VelusHosidiusRef when present in loaded game data.
-        let vid = FormId(0x0002A7E2);
+        let vid = FormId(0x0001D15B);
         let name = sim
-            .as_deref()
             .and_then(|s| s.name(vid).map(|n| n.into_owned()))
             .filter(|n| !n.trim().is_empty())
             .unwrap_or_else(|| "Velus Hosidius".to_string());
@@ -600,11 +602,15 @@ fn run_obl_ui_test_aid(
         info!("test aid NVF_PLAY_TEST_OBL_UI: opening '{screen}' at {:.2}s", now);
         match screen.as_str() {
             "persuasion" => {
-                let (actor, name) = fallback_actor();
+                let (actor, name) = fallback_actor(sim.as_deref());
                 open_sub.write(OpenOblivionSubmenu::Persuasion { actor, name });
             }
             "barter" => {
-                let (actor, name) = fallback_actor();
+                let (actor, name) = fallback_actor(sim.as_deref());
+                // Materialize the installed inventory before the buy list peeks it.
+                if let Some(sim) = sim.as_deref_mut() {
+                    let _ = sim.world.inventory_mut(actor);
+                }
                 open_sub.write(OpenOblivionSubmenu::Barter { actor, name });
             }
             "scroll" => {
@@ -3256,6 +3262,14 @@ fn draw_submenu_overlay(
     kit.ensure_loaded(data.as_deref(), &mut images, formats.as_deref());
     bsa.preload_core(data.as_deref(), &mut images, formats.as_deref());
 
+    let art = match active {
+        ActiveOblivionSubmenu::Loading(v) => v.art_path.as_deref(),
+        ActiveOblivionSubmenu::QuestUpdated(v) => v.icon_path.as_deref(),
+        _ => None,
+    };
+    if let Some(path) = art {
+        let _ = bsa.get(path, data.as_deref(), &mut images, formats.as_deref());
+    }
     let player_gold = player_gold_peek(sim.as_deref()).max(0) as u32;
 
     let kit_ref = &*kit;

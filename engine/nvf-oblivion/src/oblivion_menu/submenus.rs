@@ -5551,6 +5551,59 @@ fn spawn_chargen_inner(
         return;
     }
     let birth = active_menu == Some("Birthsign");
+    // Capture-only views of the custom class choices, using the RPG roster.
+    if let Some(page) = active_menu.filter(|p| p.starts_with("class_")) {
+        use fnv_game::oblivion_rpg::OblivionAttribute;
+        let title = match page {
+            "class_spec" => "Choose a Specialization",
+            "class_attributes" => "Choose Two Favored Attributes",
+            "class_skills" => "Choose Seven Major Skills",
+            _ => "Create a Custom Class",
+        };
+        spawn_gen_nine_slice(p, bsa, Val::Px(830.0), Val::Px(500.0), 24.0, Color::WHITE, |card| {
+            spawn_title(card, kit, title, 26.0, INK_DARK);
+            card.spawn(Node {
+                width: Val::Percent(100.0), justify_content: JustifyContent::SpaceEvenly,
+                padding: UiRect::top(Val::Px(32.0)), ..default()
+            }).with_children(|row| {
+                if page == "class_attributes" {
+                    for group in OblivionAttribute::ALL.chunks(4) {
+                        row.spawn(Node { flex_direction: FlexDirection::Column, row_gap: Val::Px(22.0), ..default() })
+                            .with_children(|col| {
+                                for attr in group {
+                                    col.spawn(Node { column_gap: Val::Px(10.0), ..default() }).with_children(|entry| {
+                                        img(entry, attribute_icon_path(attr.name()), Val::Px(42.0), Val::Px(42.0));
+                                        spawn_title(entry, kit, attr.name(), 22.0, blue);
+                                    });
+                                }
+                            });
+                    }
+                } else if page == "class_custom" {
+                    for label in ["Specialization", "Favored Attributes", "Major Skills"] {
+                        spawn_title(row, kit, label, 21.0, blue);
+                    }
+                } else {
+                    for (spec, skills) in super::stats::grouped_skills() {
+                        row.spawn(Node { flex_direction: FlexDirection::Column, row_gap: Val::Px(12.0), ..default() })
+                            .with_children(|col| {
+                                spawn_title(col, kit, spec.name(), 24.0, blue);
+                                for skill in skills {
+                                    if page == "class_skills" {
+                                        col.spawn(Node { column_gap: Val::Px(8.0), ..default() }).with_children(|entry| {
+                                            img(entry, paths::SHARED_PAPER_SELECTOR, Val::Px(22.0), Val::Px(22.0));
+                                            spawn_title(entry, kit, skill.name(), 19.0, INK_DARK);
+                                        });
+                                    } else {
+                                        spawn_title(col, kit, skill.name(), 17.0, INK_DARK);
+                                    }
+                                }
+                            });
+                    }
+                }
+            });
+        });
+        return;
+    }
     if birth || active_menu == Some("Class") {
         let (items, selected) = if birth { (&view.birthsigns, view.selected_birthsign) } else { (&view.classes, view.selected_class) };
         spawn_gen_nine_slice(p, bsa, Val::Px(830.0), Val::Px(560.0), 24.0, Color::WHITE, |card| {

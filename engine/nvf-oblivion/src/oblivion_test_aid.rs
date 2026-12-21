@@ -13,7 +13,39 @@ use bevy::render::view::screenshot::save_to_disk;
 use nvf_play::PlaySet;
 use std::path::PathBuf;
 
+
+#[derive(Resource, Default)]
+pub(crate) struct ClassPreview(pub Option<String>);
+
+fn loading_art(key: &str) -> Option<String> {
+    let key = key.strip_prefix("loading:")?;
+    let file = match key {
+        "36" | "036" => "load_anvil_street",
+        "37" | "037" => "load_bruma",
+        "38" | "038" => "load_cave",
+        "39" | "039" => "load_goblins",
+        "40" | "040" => "load_zombie",
+        "41" | "041" => "load_in_game_default",
+        other => other.rsplit(['/', '\\']).next()?.trim_end_matches(".dds"),
+    };
+    (file.starts_with("load_") && file.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+        .then(|| format!(r"textures\menus\loading\{file}.dds"))
+}
+
+pub(crate) fn shared_selector(key: &str) -> bool {
+    matches!(key, "close" | "local_map" | "map_local" | "class_custom" | "class_spec"
+        | "class_attributes" | "class_skills" | "knights") || loading_art(key).is_some()
+}
+
+#[test]
+fn capture_art_paths() {
+    assert_eq!(loading_art("loading:036"), loading_art("loading:textures/menus/loading/load_anvil_street.dds"));
+    assert!(loading_art("loading:../unknown").is_none());
+    assert!(shared_selector("map_local"));
+}
+
 pub(crate) fn install(app: &mut App) {
+    app.init_resource::<ClassPreview>();
     crate::oblivion_functional_probe::install(app);
     setup_obl_desktop_ui_aid(app);
     if let Some(pending) = app.world_mut().remove_resource::<OblivionCaptureSteps>() {
@@ -51,7 +83,7 @@ pub(crate) fn install_captures(app: &mut App, steps: Vec<(f32, Capture)>) {
         }
         if matches!(step, Capture::Ui(_)) {
             if let Some(screen) = previous.take() {
-                cancelling_chargen = matches!(screen.as_str(), "chargen_race" | "birthsign" | "class");
+                cancelling_chargen = matches!(screen.as_str(), "chargen_race" | "birthsign" | "class") || screen.starts_with("class_");
                 commands.queue(move |world: &mut World| close_capture(world, screen));
                 closing = true;
                 return;
@@ -60,7 +92,7 @@ pub(crate) fn install_captures(app: &mut App, steps: Vec<(f32, Capture)>) {
         let (_, step) = steps.pop_front().unwrap();
         info!("Oblivion capture at {now:.2}s: {step:?}");
         if let Capture::Ui(screen) = &step {
-            if screen != "close" {
+            if screen != "close" && !screen.starts_with("enable_ref:") {
                 previous = Some(screen.clone());
             }
         }
@@ -75,8 +107,26 @@ pub(crate) fn install_captures(app: &mut App, steps: Vec<(f32, Capture)>) {
 #[derive(Resource)]
 struct LoanedLockpick;
 
+#[derive(Resource)]
+struct CaptureLight(Entity);
+
 fn close_capture(world: &mut World, screen: String) {
+    if let Some(mut preview) = world.get_resource_mut::<ClassPreview>() {
+        preview.0 = None;
+    }
+    if screen == "close" {
+        if let Some(mut menu) = world.get_resource_mut::<crate::oblivion_menu::OblivionMenuState>() {
+            menu.pending_tab = None;
+        }
+        crate::oblivion_functional_probe::close_all_menus(world);
+        return;
+    }
     use crate::oblivion_menu::live_submenus::OblivionSubmenuOverlay;
+    if let Some(mut overlay) = world.get_resource_mut::<OblivionSubmenuOverlay>() {
+        overlay.parent = None;
+        overlay.close();
+    }
+    world.write_message(nvf_play::menu::MenuInput(nvf_play::menu::model::Command::Close));
     match screen.as_str() {
         "pause" => nvf_play::pause::close_pause(world),
         "wait" | "lockpick" => {
@@ -89,18 +139,13 @@ fn close_capture(world: &mut World, screen: String) {
                 .resource_mut::<NextState<nvf_play::PlayState>>()
                 .set(nvf_play::PlayState::Playing);
         }
-        "chargen_race" | "birthsign" | "class" => {
+        "chargen_race" | "birthsign" | "class" | "class_custom" | "class_spec" | "class_attributes" | "class_skills" => {
             // Chargen handles Escape as cancel, without applying the selection.
             let mut keys = world.resource_mut::<ButtonInput<KeyCode>>();
             keys.press(KeyCode::Escape);
             keys.release(KeyCode::Escape);
         }
-        _ => {
-            if let Some(mut overlay) = world.get_resource_mut::<OblivionSubmenuOverlay>() {
-                overlay.parent = None;
-                overlay.close();
-            }
-        }
+        _ => {}
     }
 }
 
@@ -123,7 +168,7 @@ pub(crate) fn dispatch_capture(world: &mut World, step: Capture) {
             }
             world.spawn(Screenshot::primary_window()).observe(save_to_disk(path));
         }
-        Capture::Goto(at, angles) => {
+        Capture::Goto(mut at, angles) => {
             let mut free = world.resource_mut::<nvf_play::free_cam::FreeCam>();
             if free.on {
                 free.pos = nvf_play::space::to_bevy(at);
@@ -132,6 +177,22 @@ pub(crate) fn dispatch_capture(world: &mut World, step: Capture) {
                     free.pitch = pitch;
                 }
                 return;
+            }
+            // Manifest poses are optical centers, while scripted goto normally takes feet.
+            if std::env::var_os("NVF_PLAY_TEST_GOTO_EYE").is_some() {
+                if let Some(light) = world.remove_resource::<CaptureLight>() {
+                    let _ = world.despawn(light.0);
+                }
+                if std::env::var("NVF_PLAY_TEST_FILL_POSES").is_ok_and(|poses| {
+                    poses.split(';').any(|pose| pose == format!("{:.0}:{:.0}:{:.0}", at[0], at[1], at[2]))
+                }) {
+                    let entity = world.spawn((PointLight {
+                        intensity: 18000.0 / bevy::camera::Exposure::default().exposure(),
+                        range: 480.0, ..default()
+                    }, Transform::from_translation(nvf_play::space::to_bevy(at)))).id();
+                    world.insert_resource(CaptureLight(entity));
+                }
+                at[2] -= world.resource::<Player>().eye_height;
             }
             let phys = &mut *world.resource_mut::<PhysState>();
             if let Some(body) = phys.player.as_mut() {
@@ -142,6 +203,15 @@ pub(crate) fn dispatch_capture(world: &mut World, step: Capture) {
             player.feet = at;
             if let Some((heading, pitch)) = angles {
                 (player.heading, player.pitch) = (heading, pitch);
+            }
+        }
+        Capture::Ui(screen) if screen.starts_with("enable_ref:") => {
+            if let Ok(id) = u32::from_str_radix(&screen[11..], 16) {
+                if let Err(err) = world.resource_mut::<SimState>().world.set_enabled(FormId(id), true) {
+                    warn!("Capture enable {id:08X} failed: {err:?}");
+                } else {
+                    world.write_message(nvf_play::RefChanged::new(id));
+                }
             }
         }
         Capture::Ui(screen) => {
@@ -183,9 +253,10 @@ pub(crate) fn dispatch_capture(world: &mut World, step: Capture) {
                         .set(nvf_play::PlayState::Menu);
                     return;
                 }
-                "chargen_race" | "birthsign" | "class" => {
+                "chargen_race" | "birthsign" | "class" | "class_custom" | "class_spec" | "class_attributes" | "class_skills" => {
+                    world.resource_mut::<ClassPreview>().0 = screen.starts_with("class_").then(|| screen.clone());
                     let kind = match screen.as_str() {
-                        "class" => OblivionMenuKind::ClassMenu,
+                        "class_custom" | "class_spec" | "class_attributes" | "class_skills" | "class" => OblivionMenuKind::ClassMenu,
                         "birthsign" => OblivionMenuKind::BirthsignMenu,
                         _ => OblivionMenuKind::RaceMenu,
                     };
@@ -194,7 +265,27 @@ pub(crate) fn dispatch_capture(world: &mut World, step: Capture) {
                     }
                     return;
                 }
-                "close" => return,
+                "close" => return close_capture(world, screen),
+                "local_map" | "map_local" => {
+                    use crate::oblivion_menu::{journal_map, OblivionMenuState, OblivionTab};
+                    let mut ms = world.resource_mut::<OblivionMenuState>();
+                    journal_map::set_journal_sub_tab(journal_map::JournalSubTab::LocalMap);
+                    ms.map_mode = journal_map::MapMode::Local;
+                    ms.pending_tab = Some(OblivionTab::JournalMap);
+                    ms.set_tab(OblivionTab::JournalMap);
+                    ms.bump();
+                    world.write_message(nvf_play::menu::OpenInventory);
+                    return;
+                }
+                "knights" => Open::QuestUpdated(crate::oblivion_menu::submenus::QuestUpdatedPopupView {
+                    quest_title: "Pilgrimage".into(),
+                    body: "Knights of the Nine".into(),
+                    date_label: String::new(),
+                    icon_path: Some(r"textures\menus\icons\ndquest\iconndivines.dds".into()),
+                }),
+                key if loading_art(key).is_some() => Open::Loading(crate::oblivion_menu::submenus::LoadingScreenView {
+                    art_path: loading_art(key), progress: 0.62, ..default()
+                }),
                 _ => {
                     warn!("unknown OBL_UI screen {screen}");
                     return;
@@ -207,7 +298,7 @@ pub(crate) fn dispatch_capture(world: &mut World, step: Capture) {
 
 /// Desktop-owned `NVF_PLAY_TEST_OBL_UI` trigger queue for deterministic Wave 17
 /// reference captures (`alchemy`, `local_map`, `active_effects`, `spell_buy`,
-/// `training`, `levelup`, `race_only`, `main_menu`). Strictly gated on
+/// `training`, `race_only`, `main_menu`). Strictly gated on
 /// `nvf_assets::data::oblivion_game()` so FNV/TTW runs are unaffected.
 #[derive(Resource, Default)]
 struct OblDesktopUiAid {
@@ -231,11 +322,10 @@ fn setup_obl_desktop_ui_aid(app: &mut App) {
                 | "active_effects"
                 | "spell_buy"
                 | "training"
-                | "levelup"
                 | "race_only" | "birthsign" | "class" | "sewer_review" | "long_toast"
                 | "main_menu"
         );
-        if handled {
+        if handled || shared_selector(&key) {
             if let Ok(secs) = t_str.trim().parse::<f32>() {
                 if secs.is_finite() && secs >= 0.0 {
                     pending.push((secs, key));
@@ -267,14 +357,43 @@ fn run_obl_desktop_ui_aid(
     mut open_sub: MessageWriter<crate::oblivion_menu::live_submenus::OpenOblivionSubmenu>,
     mut script: Option<ResMut<nvf_play::script::ScriptState>>,
     sim: Option<Res<SimState>>,
+    mut cache: ResMut<crate::oblivion_menu::OblivionMenuCache>,
+    play: Option<Res<nvf_play::PlayWorld>>,
 ) {
     if aid.pending.is_empty() {
         return;
     }
     let Some(now) = time.world_secs() else { return };
     let mut fired = 0usize;
-    let fallback_actor = |sim: Option<&SimState>| -> (FormId, String) {
-        let vid = FormId(0x0002_A7E2);
+    if aid.pending.iter().any(|(at, key)| *at <= now && matches!(key.as_str(), "spell_buy" | "alchemy")) {
+        cache.ensure_loaded(play.as_deref());
+    }
+    let fallback_actor = |script: Option<&nvf_play::script::ScriptState>, training: bool, sim: Option<&SimState>| -> (FormId, String) {
+        let selected = script.and_then(|s| s.rt.as_ref()).and_then(|rt| {
+            let g = &rt.game;
+            g.data.actors.iter().filter_map(|(&base, def)| {
+                let actor = g.world.placed.first_of_base(base)?;
+                if def.sig != *b"NPC_" || !g.world.is_enabled(actor).unwrap_or(false) {
+                    return None;
+                }
+                let score = if training {
+                    usize::from(g.services(actor) & fnv_game::services::TRAINING != 0)
+                } else {
+                    def.spells.iter().filter(|sid| cache.magic.spells.contains_key(sid)).count()
+                };
+                if score == 0 {
+                    return None;
+                }
+                // [design] Prefer placed spell merchants from the installed TES4 index.
+                let vendor = matches!(actor.0, 0x1fbac | 0x1d214 | 0x234dc | 0x293e8 | 0x2cb2e | 0x314e5);
+                let name = sim?.ref_name(Some(g), actor.0)?.into_owned();
+                (!name.is_empty()).then_some((vendor, score, actor.0, name))
+            }).max()
+        });
+        if let Some((_, _, id, name)) = selected {
+            return (FormId(id), name);
+        }
+        let vid = FormId(0x0001_D15B);
         let name = sim
             .and_then(|s| s.name(vid).map(|n| n.into_owned()))
             .filter(|n| !n.trim().is_empty())
@@ -298,16 +417,8 @@ fn run_obl_desktop_ui_aid(
                     },
                 );
             }
-            "local_map" => {
-                if let Some(ms) = menu_state.as_deref_mut() {
-                    crate::oblivion_menu::journal_map::set_journal_sub_tab(
-                        crate::oblivion_menu::journal_map::JournalSubTab::LocalMap,
-                    );
-                    ms.map_mode = crate::oblivion_menu::journal_map::MapMode::Local;
-                    ms.pending_tab = Some(crate::oblivion_menu::OblivionTab::JournalMap);
-                    ms.set_tab(crate::oblivion_menu::OblivionTab::JournalMap);
-                    open_inv.write(nvf_play::menu::OpenInventory);
-                }
+            key if shared_selector(key) => {
+                commands.queue(move |world: &mut World| dispatch_capture(world, Capture::Ui(screen)));
             }
             "active_effects" => {
                 if let Some(ms) = menu_state.as_deref_mut() {
@@ -320,7 +431,7 @@ fn run_obl_desktop_ui_aid(
                 }
             }
             "spell_buy" => {
-                let (actor, name) = fallback_actor(sim.as_deref());
+                let (actor, name) = fallback_actor(script.as_deref(), screen == "training", sim.as_deref());
                 open_sub.write(
                     crate::oblivion_menu::live_submenus::OpenOblivionSubmenu::SpellPurchase {
                         actor,
@@ -329,18 +440,13 @@ fn run_obl_desktop_ui_aid(
                 );
             }
             "training" => {
-                let (actor, name) = fallback_actor(sim.as_deref());
+                let (actor, name) = fallback_actor(script.as_deref(), screen == "training", sim.as_deref());
                 open_sub.write(
                     crate::oblivion_menu::live_submenus::OpenOblivionSubmenu::Training {
                         actor,
                         name,
                     },
                 );
-            }
-            "levelup" => {
-                if let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) {
-                    rt.game.menu = Some(fnv_game::game::menus::LEVEL_UP);
-                }
             }
             "long_toast" => {
                 if let Some(queue) = corner.as_deref_mut() {
@@ -376,6 +482,23 @@ fn run_obl_desktop_ui_aid(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn scripted_local_map_and_close() {
+        use super::*;
+        use crate::oblivion_menu::{journal_map::MapMode, OblivionMenuState};
+        let mut world = World::new();
+        world.init_resource::<OblivionMenuState>();
+        world.init_resource::<Messages<nvf_play::menu::OpenInventory>>();
+        world.init_resource::<Messages<nvf_play::menu::MenuInput>>();
+        world.insert_resource(NextState::Pending(nvf_play::PlayState::Menu));
+        dispatch_capture(&mut world, Capture::Ui("map_local".into()));
+        assert_eq!(world.resource::<OblivionMenuState>().map_mode, MapMode::Local);
+        assert_eq!(crate::oblivion_menu::journal_map::current_journal_sub_tab(),
+            crate::oblivion_menu::journal_map::JournalSubTab::LocalMap);
+        dispatch_capture(&mut world, Capture::Ui("close".into()));
+        assert!(matches!(world.resource::<NextState<nvf_play::PlayState>>(), NextState::Pending(nvf_play::PlayState::Playing)));
+    }
+
     #[test]
     fn oblivion_capture_dispatches_ui_console_and_shot() {
         use super::*;
@@ -433,6 +556,7 @@ mod tests {
         let mut app = App::new();
         app.init_resource::<Time>()
             .init_resource::<PlayClock>()
+            .init_resource::<crate::oblivion_menu::OblivionMenuCache>()
             .insert_resource(WorldAidClock::waiting_ready())
             .init_resource::<Messages<OpenOblivionSubmenu>>()
             .init_resource::<Messages<nvf_play::menu::OpenInventory>>()

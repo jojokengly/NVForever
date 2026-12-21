@@ -182,6 +182,7 @@ fn trigger_click(world: &mut World, entity: Entity, camera: Entity, position: Ve
     true
 }
 pub(super) fn close(world: &mut World) {
+    world.write_message(nvf_play::menu::MenuInput(nvf_play::menu::model::Command::Close));
     if let Some(mut overlay) = world.get_resource_mut::<OblivionSubmenuOverlay>() {
         overlay.parent = None;
         overlay.close();
@@ -206,6 +207,8 @@ pub(super) fn tab(world: &mut World, id: &str) {
     let tab = match id {
         key if key.starts_with("hotkey") => OblivionTab::Magic,
         "journal" | "local" | "world" => {
+            menu.map_mode = if id == "local" { crate::oblivion_menu::journal_map::MapMode::Local } else { crate::oblivion_menu::journal_map::MapMode::World };
+            menu.bump();
             set_journal_sub_tab(match id {
                 "local" => JournalSubTab::LocalMap,
                 "world" => JournalSubTab::WorldMap,
@@ -274,6 +277,12 @@ impl Items {
                 | "recharge"
         ) {
             return;
+        }
+        // A standalone craft probe can precede the first inventory draw.
+        if world.contains_resource::<OblivionMenuCache>() {
+            world.resource_scope(|world, mut cache: Mut<OblivionMenuCache>| {
+                cache.ensure_loaded(world.get_resource::<nvf_play::PlayWorld>());
+            });
         }
         let Some(sim) = world.get_resource::<SimState>() else {
             return;

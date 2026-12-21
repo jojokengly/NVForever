@@ -334,7 +334,7 @@ mod chargen_hook {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_oblivion_chargen(
     mut control: Option<ResMut<nvf_play::control::PlayerControl>>,
-    mut portrait_owned: Local<bool>,
+    (mut portrait_owned, preview): (Local<bool>, Res<crate::oblivion_test_aid::ClassPreview>),
     mut cam_orbit: Local<Option<(f32, f32, f32)>>,
     mouse_buttons: Res<ButtonInput<MouseButton>>,
     mut mouse_motion: MessageReader<bevy::input::mouse::MouseMotion>,
@@ -494,7 +494,7 @@ pub(super) fn draw_oblivion_chargen(
             };
             let menu_label = match m.kind {
                 fnv_game::oblivion_chargen::OblivionMenuKind::RaceMenu => "Race",
-                fnv_game::oblivion_chargen::OblivionMenuKind::ClassMenu => "Class",
+                fnv_game::oblivion_chargen::OblivionMenuKind::ClassMenu => preview.0.as_deref().unwrap_or("Class"),
                 fnv_game::oblivion_chargen::OblivionMenuKind::BirthsignMenu => "Birthsign",
                 fnv_game::oblivion_chargen::OblivionMenuKind::SewerExitReview => "Sewer Exit Review",
                 _ => "Character Chronicle",
