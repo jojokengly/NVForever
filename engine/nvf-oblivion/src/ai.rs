@@ -1962,6 +1962,20 @@ pub fn sync_prison_packages(game: &mut fnv_game::Game<'_>, state: &mut OblivionA
         return;
     }
     state.prison_stage = stage;
+    // [observed: Oblivion.esm CGAssassinsAmbushA1..4] Reconsider the
+    // waiting package when the linked ambushers are enabled. The first
+    // arrival starts stage 23 while the other three may still be travelling.
+    if matches!(stage, Some(22 | 23)) {
+        for id in [0x14a30, 0x14a2c, 0x178c3, 0x178c4].map(FormId) {
+            if game.present(id)
+                && !game.is_dead(id)
+                && !game.ai_off(id)
+                && game.combat_target_of(id).is_none()
+            {
+                game.evaluate_package(id);
+            }
+        }
+    }
     if stage == Some(26) && game.present(FormId(0x32a17)) && !game.is_dead(FormId(0x32a17)) && !game.ai_off(FormId(0x32a17)) {
         game.evaluate_package(FormId(0x32a17));
     }
@@ -2069,6 +2083,19 @@ pub(crate) fn sync_prison_wall(
         bevy::log::info!("CharacterGen crumble wall collision released");
     }
     for (&id, (_, group)) in game.anims.asked_all() {
+        // Secret walls can auto-close. Keep the bodies and animation intact
+        // so the reverse group restores collision on the same loaded reference.
+        if id != PRISON_WALL
+            && phys.ref_cell.contains_key(&id.0)
+            && super::pilot::secret_door(game, id.0)
+        {
+            if let Some(open) = super::pilot::passage_open(group) {
+                if phys.world.set_ref_solid(id.0, !open, false) > 0 {
+                    bevy::log::info!("secret passage {id:?} collision changed (open={open})");
+                }
+            }
+            continue;
+        }
         if id == CRUMBLE_WALL || !collapsed(game, id, Some(group)) || !phys.has_collision(id.0) {
             continue;
         }
@@ -2180,6 +2207,41 @@ fn release_wall(world: &mut fnv_phys::PhysWorld, group: Option<&str>, stage: i32
 #[test]
 fn prison_wall_nif_loses_its_real_collision_bodies_on_forward() {
     check_wall_collision(Some("Forward"));
+}
+
+#[cfg(test)]
+#[test]
+fn secret_wall_solid_again_after_reverse_animation() {
+    let Some(path) = std::env::var_os("NVF_TEST_SECRET_WALL_NIF") else {
+        return;
+    };
+    let bytes = std::fs::read(path).unwrap();
+    let schema = fnv_nif::Schema::load_dir(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/nif"),
+    )
+    .unwrap();
+    let file = fnv_nif::NifFile::parse(&bytes, Some(&schema)).unwrap();
+    let decoded = fnv_nif::scene::Decoded::new(&file, &bytes, &schema);
+    let (objects, _) = fnv_collide::nif::collision_objects(&file, &decoded);
+    let mut world = fnv_phys::PhysWorld::new(Default::default());
+    let pose = fnv_phys::RefPose {
+        form_id: 0x9382d,
+        position: [0.; 3],
+        rotation: [1., 0., 0., 0., 1., 0., 0., 0., 1.],
+        scale: 1.,
+    };
+    world.add_ref(&pose, &objects);
+    let toggle = |world: &mut fnv_phys::PhysWorld, group: &str| {
+        world.set_ref_solid(
+            pose.form_id,
+            !super::pilot::passage_open(group).unwrap(),
+            false,
+        )
+    };
+    let changed = toggle(&mut world, "Forward");
+    assert!(changed > 0);
+    assert_eq!(toggle(&mut world, "Forward"), 0);
+    assert_eq!(toggle(&mut world, "Backward"), changed);
 }
 
 #[cfg(test)]

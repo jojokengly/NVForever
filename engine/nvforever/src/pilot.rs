@@ -2154,7 +2154,9 @@ fn walk_inner(
     // The reference walked to has moved: replan when it shifts meaningfully (or changes space),
     // and always test arrival against its live coordinates so dialogue opens immediately.
     let mut live_pos = None;
-    if let Some(now) = w.target.and_then(|t| h.game(|g| where_is(g, t)).flatten()) {
+    if let Some(now) = w.target.and_then(|t| h.game(|g| where_is(g, t).map(|(cell, pos)| {
+        (cell, if foe == Some(t) { nvf_oblivion::pilot::pursuit_goal(g, t, pos) } else { pos })
+    })).flatten()) {
         live_pos = Some(now.1);
         let next_space = now.0.and_then(|c| crate::nav::space_of_cell(h.world, c.0));
         let same_space = next_space.is_none_or(|s| s == w.goal.space);
@@ -2173,6 +2175,8 @@ fn walk_inner(
     }
     let goal_pos = live_pos.unwrap_or(w.goal.pos);
     let arrived = match arrival {
+        _ if nvf_assets::data::oblivion_game() && w.target.is_some_and(|id| h.game(|g| nvf_oblivion::pilot::ladder_base(g, id, feet)).flatten()
+            .is_some_and(|at| nvf_oblivion::pilot::ladder_clear(h.phys, id, h.player.eye(), at))) => true,
         Some(place) => !say_info_moved(here, place, w.radius),
         None if switch => {
             // The navmesh goal may be snapped. The switch itself must be within reach.
@@ -2528,7 +2532,9 @@ fn walk_inner(
         }
         return Walked::Going;
     }
-    let steer = f.steer(feet);
+    let ladder = f.path.legs.get(f.leg).and_then(|l| l.door).filter(|d| grid.is_some() && h.game(|g| nvf_oblivion::pilot::ladder_base(g, FormId(d.door), feet)).flatten()
+        .is_some_and(|at| nvf_oblivion::pilot::ladder_clear(h.phys, FormId(d.door), h.player.eye(), at)));
+    let steer = ladder.map(Steer::Door).unwrap_or_else(|| f.steer(feet));
     if !matches!(steer, Steer::OpenDoor { .. }) {
         w.opening_door = None;
     }
@@ -2665,6 +2671,9 @@ fn walk_inner(
                         info!("pilot: step {}: opens PGRD door {door:08X} (locked={locked}): {}", p.i, outcome(r.as_ref()));
                         return Walked::Going;
                     }
+                }
+                if grid.is_some() && nvf_oblivion::pilot::unstick(h.intent, &mut w.dodge, &mut w.skips, w.replans, p.now) {
+                    w.stuck_at = Some(feet); return Walked::Going;
                 }
                 w.follower = None;
                 w.replans += 1;
@@ -2904,6 +2913,7 @@ fn blocking_grid_door(h: &mut Hands, feet: [f32; 3], dir: [f32; 2]) -> Option<u3
     filter.exclude_layers.insert(fnv_phys::layers::TRIGGER);
     if let Some(hit) = h.phys.ray([feet[0], feet[1], feet[2] + 64.0], [dir[0], dir[1], 0.0], 96.0, filter) {
         if let Owner::Ref { form_id, .. } = hit.owner {
+            if h.game(|g| nvf_oblivion::pilot::secret_door(g, form_id)) == Some(true) { return Some(form_id); }
             if let Some(door) = h.doors.get(form_id) {
                 if door.motion.phase == fnv_collide::anim::DoorPhase::Closed {
                     if let Some(pl) = fnv_world::placed::placement(h.world.lo, h.world.schema, form_id) {
@@ -4252,7 +4262,7 @@ fn people_in_the_way(phys: &mut PhysState, eye: [f32; 3], at: [f32; 3], target: 
 /// trunk and the trigger pulled when in range. `Some(why)`: the actor cannot be reached.
 fn engage(p: &mut Pilot, h: &mut Hands, name: &str, f: &mut Fight, w: &mut Walk) -> Option<String> {
     let melee = if nvf_assets::data::oblivion_game() {
-        Some(nvf_oblivion::oblivion_combat::pilot_melee_reach(&mut h.sim.world, p.god))
+        Some(nvf_oblivion::oblivion_combat::pilot_attack_reach(h.sim, h.script, f.target, p.god, f.near))
     } else { keep_weapon(p, h, p.now - f.began) };
     let target = f.target;
     h.control.weapon_out = true;
@@ -4312,6 +4322,9 @@ fn engage(p: &mut Pilot, h: &mut Hands, name: &str, f: &mut Fight, w: &mut Walk)
         }
         Walked::There | Walked::Put => {
             if melee.is_some() && !in_range(h, reach, rise) {
+                if h.game(|g| where_is(g, target).is_some_and(|(_, pos)| nvf_oblivion::pilot::pursuit_goal(g, target, pos) != pos)) == Some(true) {
+                    h.control.trigger = false; return None;
+                }
                 f.shooting = None;
                 h.control.trigger = false;
                 if w.replans < REPLANS {
@@ -4431,6 +4444,9 @@ fn aim(p: &Pilot, a: &mut Aim, h: &mut Hands) -> Option<bool> {
         a.candidate += 1;
         a.since = p.now;
     }
+    let feet = h.feet();
+    if h.game(|g| nvf_oblivion::pilot::ladder_base(g, target, feet)).flatten()
+        .is_some_and(|at| nvf_oblivion::pilot::ladder_clear(h.phys, target, h.player.eye(), at)) { return Some(true); }
     let point = h.game(|g| where_is(g, target).map(|(_, pos)| aim_candidate(g, target, pos, a.candidate))).flatten();
     let point = match point {
         Some(Some(point)) => point,
@@ -8826,7 +8842,7 @@ fn drive(
             if let Some(needed) = h.game(|g| later.iter().filter_map(|n| runner::resolve(g, n).ok()).collect::<Vec<FormId>>()) {
                 given_up.extend(needed);
             }
-            if let Some((who, cell, pos)) = h.game(|g| threat(g, friend, feet, &given_up).or_else(|| nvf_oblivion::pilot::escort_threat(g, feet, &given_up))).flatten() {
+            if let Some((who, cell, pos)) = h.game(|g| nvf_oblivion::pilot::escort_threat(g, feet, &given_up).or_else(|| threat(g, friend, feet, &given_up))).flatten() {
                 let space = cell.and_then(|c| crate::nav::space_of_cell(world, c.0)).unwrap_or(space_of(h.location));
                 arm(p, &mut h);
                 info!("pilot: step {}: {who} attacks {}: fought before the step goes on", p.i, if friend.is_some() { "the player or the actor it is with" } else { "the player" });
@@ -8981,7 +8997,7 @@ fn drive(
             };
             if can_travel {
                 if let Action::MovePlayer { to } = &p.actions[p.i] {
-                    if h.place_of(to).is_ok_and(|(_, dest)| travel_aid.request((p.chains_done, p.i), h.here(), dest, h.script, h.sim, h.nav.and_then(|nav| Some((nav.pathgrids.as_ref()?, nav.graph.as_ref()))))) {
+                    if h.place_of(to).is_ok_and(|(_, dest)| travel_aid.request(((p.chains_done, p.i), p.now, h.phys.player.as_ref().is_some_and(|c| c.grounded)), h.here(), dest, h.script, h.sim, h.nav.and_then(|nav| Some((nav.pathgrids.as_ref()?, nav.graph.as_ref()))))) {
                         if let Phase::Walk(w) = &mut p.phase {
                             w.follower = None;
                         }

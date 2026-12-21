@@ -19,6 +19,7 @@ pub struct FastTravel {
     step: Option<(usize, usize)>,
     used_markers: Vec<u32>,
     pending: Option<(u32, u8)>,
+    retry_after: f64,
     markers: Option<Vec<nvf_play::pipboy::data::read::Marker>>,
 }
 
@@ -28,6 +29,10 @@ impl FastTravel {
             self.step = Some(step);
             self.used_markers.clear();
         }
+    }
+
+    fn may_request(&self, now: f64, grounded: bool) -> bool {
+        grounded && now >= self.retry_after
     }
 
     fn note_used(&mut self, marker: u32) {
@@ -74,7 +79,8 @@ fn nearest_settlement(
     markers
         .iter()
         .filter(|m| {
-            !excluded.contains(&m.form)
+            distance(here.pos, m.pos) > 15_000.
+                && !excluded.contains(&m.form)
                 && (m.world == world || refs.world_parents.get(&FormId(m.world)) == Some(&FormId(world)))
                 && (m.kind == 3
                     || (m.kind == 9
@@ -95,7 +101,7 @@ fn nearest_settlement(
                 && (m.flags & 3 == 3 || map.is_discovered(m.form))
         })
         .map(|m| (distance(m.pos, dest.pos), m.form))
-        .filter(|(d, _)| *d < distance(here.pos, dest.pos))
+        .filter(|(d, _)| *d + 15_000. < distance(here.pos, dest.pos))
         .min_by(|a, b| a.0.total_cmp(&b.0))
 }
 
@@ -106,7 +112,7 @@ impl TravelAid<'_> {
 
     pub fn request(
         &mut self,
-        step: (usize, usize),
+        (step, now, grounded): ((usize, usize), f64, bool),
         here: Place,
         dest: Place,
         script: &nvf_play::script::ScriptState,
@@ -127,12 +133,17 @@ impl TravelAid<'_> {
                 Some(Ask::Travel(target)) if *target == id => {
                     map.popup = None;
                     policy.pending = None;
+                    if !grounded {
+                        return false;
+                    }
                     policy.note_used(id);
                     yes.write(FastTravelConfirmed(id));
                     info!("pilot: confirmed fast travel to {:?}", FormId(id));
                     return true;
                 }
                 Some(Ask::Refused) => {
+                    // [design] Walk or defend during the cooldown, including across steps.
+                    policy.retry_after = now + 8.;
                     policy.pending = None;
                     policy.note_used(id);
                     warn!(
@@ -156,7 +167,7 @@ impl TravelAid<'_> {
             }
         }
         policy.sync_step(step);
-        if !rt.game.is_oblivion() || map.has_popup() {
+        if !rt.game.is_oblivion() || map.has_popup() || !policy.may_request(now, grounded) {
             return false;
         }
         let Some(&FormId(world)) = rt.game.data.edids.get("tamriel") else {
@@ -329,17 +340,87 @@ pub fn route(
     if !guide.contains_key(&from.space) {
         return Err(fnv_nav::PathError::Unreachable { expanded: 0 });
     }
-    grid.route_guided(from, goal, params, nav, |at| {
-        let Some((rank, points)) = guide.get(&at.space) else {
-            return (usize::MAX, 0);
-        };
-        let remaining = points
-            .iter()
-            .map(|&p| distance(at.pos, p))
-            .fold(f32::INFINITY, f32::min);
-        // Slightly weighted A* for long exterior walks [design].
-        (*rank, (remaining * 20.0) as u64)
+    let guided = |start, end| {
+        grid.route_guided(start, end, params, nav, |at| {
+            let Some((rank, points)) = guide.get(&at.space) else {
+                return (usize::MAX, 0);
+            };
+            let remaining = points
+                .iter()
+                .map(|&p| distance(at.pos, p))
+                .fold(f32::INFINITY, f32::min);
+            // Slightly weighted A* for long exterior walks [design].
+            (*rank, (remaining * 20.0) as u64)
+        })
+    };
+    let (mut start, mut end) = (from, goal);
+    // [design] Retry only missing exterior endpoints. Preserve the selected doors,
+    // exclusions and graph failures. The follower walks the extra segments normally.
+    let mut path = loop {
+        match guided(start, end) {
+            Err(e @ fnv_nav::PathError::NoTriangle { which, .. }) => {
+                let point = match which {
+                    "start" if start == from => &mut start,
+                    "goal" if end == goal => &mut end,
+                    _ => return Err(e),
+                };
+                *point = exterior_snap(*point, grid.enabled_points()).ok_or(e)?;
+            }
+            result => break result?,
+        }
+    };
+    if start != from {
+        path.legs[0].points[0] = from.pos;
+        path.start_snap = separation(start, from);
+        path.length += path.start_snap;
+    }
+    if end != goal {
+        *path.legs.last_mut().unwrap().points.last_mut().unwrap() = goal.pos;
+        path.goal_snap = separation(end, goal);
+        path.length += path.goal_snap;
+    }
+    Ok(path)
+}
+
+fn separation(a: Place, b: Place) -> f32 {
+    distance(a.pos, b.pos).hypot(a.pos[2] - b.pos[2])
+}
+
+fn exterior_snap(at: Place, points: impl Iterator<Item = Place>) -> Option<Place> {
+    if !matches!(at.space, Space::World(_)) || !at.pos.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    points.filter(|p| p.space == at.space).min_by(|a, b| {
+        separation(at, *a)
+            .total_cmp(&separation(at, *b))
+            .then_with(|| {
+                a.pos
+                    .partial_cmp(&b.pos)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
     })
+}
+
+// [design] One physical escape on the existing route before each replacement.
+// Keep the side held by the regular follower, and re-arm only after a replan
+// or sustained progress (the walk resets its counters after 300 units).
+pub fn unstick(
+    intent: &mut nvf_play::player::MoveIntent,
+    dodge: &mut Option<(f64, f32)>,
+    attempts: &mut u8,
+    replans: u8,
+    now: f64,
+) -> bool {
+    if *attempts > replans {
+        return false;
+    }
+    let side = if replans & 1 == 0 { 1. } else { -1. };
+    *attempts += 1;
+    *dodge = Some((now + 1.2, side));
+    intent.jump = true;
+    intent.right = side;
+    intent.forward = 1.;
+    true
 }
 
 /// Marker resource inserted only by `PilotPlugin` on Oblivion runs so `--pilot`
@@ -439,12 +520,85 @@ pub fn secret_switch(g: &Game, switch: FormId, door: u32) -> bool {
 }
 
 pub fn secret_door(g: &Game, door: u32) -> bool {
-    g.is_oblivion()
-        && g.world
-            .placed
-            .get(FormId(door))
-            .and_then(|r| g.data.edid_of.get(&r.base))
-            .is_some_and(|s| s.to_ascii_lowercase().contains("secretdoor"))
+    if !g.is_oblivion() {
+        return false;
+    }
+    let Some(r) = g.world.placed.get(FormId(door)) else {
+        return false;
+    };
+    matches!(g.world.forms.sig(r.base),Some(sig) if sig==*b"ACTI" || sig==*b"DOOR")
+        && g.data
+            .edid_of
+            .get(&r.base)
+            .is_some_and(|name| secret_base(name))
+}
+
+// [observed: Oblivion.esm ACTI 16885, 2D700, 16E44, 54963 and
+// DLCFrostcrag.esp ACTI 003EF8] Match the base across load orders.
+fn secret_base(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.contains("secretdoor")
+        || name.contains("secretwall")
+        || name.contains("towerentrancewallanim")
+}
+
+pub(crate) fn passage_open(group: &str) -> Option<bool> {
+    // [observed: Oblivion.esm SCPT 51AD2, 51AD4, BE432; DLCFrostcrag SCPT 003F08]
+    if group.eq_ignore_ascii_case("forward") || group.eq_ignore_ascii_case("open") {
+        Some(true)
+    } else if group.eq_ignore_ascii_case("backward") || group.eq_ignore_ascii_case("close") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+pub fn ladder_base(g: &Game, id: FormId, feet: [f32; 3]) -> Option<[f32; 3]> {
+    if !g.is_oblivion() {
+        return None;
+    }
+    let r = g.world.placed.get(id)?;
+    r.teleport?;
+    if r.cell != g.cell_of(FormId::PLAYER_REF)
+        || !g.present(id)
+        || !g
+            .data
+            .edid_of
+            .get(&r.base)?
+            .to_ascii_lowercase()
+            .contains("ladder")
+    {
+        return None;
+    }
+    ladder_reach(feet, r.pos)
+}
+
+// [design] Use the near rung of a vertical load door, not its elevated pivot.
+fn ladder_reach(feet: [f32; 3], at: [f32; 3]) -> Option<[f32; 3]> {
+    (distance(feet, at) <= 144. && (-96.0..=512.).contains(&(at[2] - feet[2]))).then_some([
+        at[0],
+        at[1],
+        feet[2] + 64.,
+    ])
+}
+
+pub fn ladder_clear(
+    phys: &mut nvf_play::phys::PhysState,
+    id: FormId,
+    eye: [f32; 3],
+    at: [f32; 3],
+) -> bool {
+    use fnv_phys::world::{Filter, Owner};
+    let delta = Vec3::from(at) - Vec3::from(eye);
+    let mut filter = Filter {
+        no_actors: true,
+        ..Default::default()
+    };
+    filter.exclude_layers.insert(fnv_phys::layers::TRIGGER);
+    delta.length() < 1.
+        || phys
+            .ray(eye, delta.normalize().to_array(), delta.length(), filter)
+            .is_none_or(|hit| matches!(hit.owner,Owner::Ref{form_id,..} if form_id==id.0))
 }
 
 #[test]
@@ -534,6 +688,11 @@ pub(crate) fn installed_portals(
     forms: &fnv_sim::FormStore,
     refs: &fnv_sim::RefTable,
 ) {
+    let weapon = crate::oblivion_combat::decode_tes4_weapon(lo, FormId(0x2521f)).unwrap();
+    assert_eq!(
+        weapon.5,
+        fnv_combat::oblivion::OblivionWeaponMaterial::Silver
+    );
     let ix = fnv_world::WorldIndex::build(lo, schema);
     let mut nav = fnv_nav::NavGraph::default();
     let mut grid = fnv_nav::pathgrid::PathGrids::load(lo, schema, &ix, &mut nav);
@@ -543,6 +702,23 @@ pub(crate) fn installed_portals(
         ..Default::default()
     };
     assert!(link_niben_bay(&mut grid, &nav));
+    // Force both endpoints beyond the native 1024-unit snap at the eastern
+    // edge of the installed Tamriel grid. The same real node joins both legs.
+    let edge = grid
+        .enabled_points()
+        .filter(|p| p.space == Space::World(60))
+        .max_by(|a, b| a.pos[0].total_cmp(&b.pos[0]))
+        .unwrap();
+    let mut rural = edge;
+    rural.pos[0] += 2048.;
+    let mut finish = rural;
+    finish.pos[0] += 512.;
+    let walk = route(&grid, rural, finish, &params, &nav).unwrap();
+    assert_eq!(walk.start_snap, 2048.);
+    assert_eq!(walk.goal_snap, 2560.);
+    assert_eq!(walk.legs[0].points.first(), Some(&rural.pos));
+    assert!(walk.legs[0].points.contains(&edge.pos));
+    assert_eq!(walk.legs[0].points.last(), Some(&finish.pos));
     let sim = fnv_sim::World::new(forms, refs, Default::default());
     exclude_disabled(&grid, &nav, &sim, &[], &mut params);
     assert!(params.refused_doors.contains(&0x8d310));
@@ -551,6 +727,25 @@ pub(crate) fn installed_portals(
         space,
         pos: refs.get(FormId(id)).unwrap().pos,
     };
+    // [observed: MQ01 pilot stop at the crumble wall; Oblivion.esm CGAssassin03Ref]
+    let prison = Space::Interior(0x1fbb9);
+    let wall = Place {
+        space: prison,
+        pos: [4., 3780., -711.],
+    };
+    let assassin = at(prison, 0x178c3);
+    assert!(distance(wall.pos, assassin.pos) > 2500.);
+    // The five holding-room points connect only through an XTEL to a
+    // separate ledge. The player must intercept the ambush on the floor.
+    let local = fnv_nav::PathParams {
+        doors: false,
+        ..params.clone()
+    };
+    assert!(grid.route(wall, assassin, &local, &nav).is_err());
+    let marker = at(prison, 0x178c1);
+    let hunt = route(&grid, wall, marker, &local, &nav).expect("intercept at CGAmbushAMarker3");
+    assert_eq!(hunt.legs.len(), 1);
+    assert_eq!(hunt.end(), Some(marker.pos));
     let markers = nvf_play::pipboy::data::read::markers(lo, schema, refs);
     let pose = |name: &str| {
         let m = markers
@@ -652,7 +847,14 @@ pub(crate) fn installed_routes(
         Default::default(),
     );
     assert_eq!(g.data.edids.get("tamriel"), Some(&FormId(60)));
-    assert!(secret_door(&g, 0x54965));
+    for door in [0x54965, 0x16e46, 0x9382d, 0x4cb19] {
+        assert!(secret_door(&g, door), "{door:x}");
+    }
+    let ladder = FormId(0x2e550);
+    let placed = refs.get(ladder).unwrap();
+    g.world.get(FormId::PLAYER_REF).unwrap().cell = placed.cell;
+    g.set_loaded([placed.cell.unwrap()].into_iter().collect());
+    assert!(ladder_base(&g, ladder, placed.pos).is_some());
     for switch in [0x83434, 0x56130] {
         assert!(secret_switch(&g, FormId(switch), 0x54965));
         assert!(!secret_switch(&g, FormId(switch), 0x1e550));
@@ -709,6 +911,14 @@ pub(crate) fn installed_routes(
         fnv_sim::World::new(forms, refs, Default::default()),
         Default::default(),
     );
+    assert!(!crate::oblivion_combat::equip_silver(&mut g.world, false));
+    assert!(crate::oblivion_combat::equip_silver(&mut g.world, true));
+    crate::oblivion_combat::pilot_melee_reach(&mut g.world, true);
+    assert!(g
+        .world
+        .equipment(FormId::PLAYER_REF)
+        .unwrap()
+        .contains(&FormId(0x2521f)));
     let rat = FormId(0x37e41);
     let wall = FormId(0x3e31c);
     let q = fnv_game::oblivion_chargen::QUEST_CHARACTERGEN;
@@ -727,6 +937,7 @@ pub(crate) fn installed_routes(
     let baurus = FormId(0x32a17);
     g.world.get(FormId::PLAYER_REF).unwrap().pos = refs.get(baurus).unwrap().pos;
     assert!(g.set_stage(q, 22));
+    sync_prison_packages(&mut g, &mut state);
     assert!(g.set_stage(q, 23));
     // Baurus starts beyond ordinary threat range from CGAssassin03Ref.
     let feet = g.world.get(FormId::PLAYER_REF).unwrap().pos;
@@ -734,6 +945,21 @@ pub(crate) fn installed_routes(
     let (last, _, at) = escort_threat(&g, feet, &others).expect("escort ambush");
     assert_eq!(last, FormId(0x178c3));
     assert!(distance(at, feet) > 2500.);
+    let marker = refs.get(FormId(0x178c1)).unwrap().pos;
+    assert_eq!(pursuit_goal(&g, last, at), marker);
+    assert_eq!(pursuit_goal(&g, last, marker), marker);
+    assert_eq!(
+        pursuit_goal(&g, last, [0., 3200., -832.]),
+        [0., 3200., -832.]
+    );
+    let mut failed = others.repeat(3);
+    failed.push(last);
+    assert_eq!(
+        escort_threat(&g, [4., 3780., -711.], &failed).unwrap().0,
+        last
+    );
+    failed.extend([last, last]);
+    assert!(escort_threat(&g, feet, &failed).is_none());
     for _ in 0..4 {
         let feet = g.world.get(FormId::PLAYER_REF).unwrap().pos;
         let (who, _, _) = escort_threat(&g, feet, &[]).expect("living ambush attacker");
@@ -850,6 +1076,40 @@ pub(crate) fn installed_routes(
     check_crumble_collision(&g);
 }
 
+// [observed: Oblivion.esm ImperialDungeon01 PGRD points 268..280,
+// CGAssassinsAmbushA1..4 PLDT and CGMythicDawnAmbushA3Script]
+// The staging room and its exit ledge are disconnected from the floor.
+// Intercept an incoming assassin at the authored destination until he
+// reaches the floor. Only the walking goal changes, never the strike target.
+pub fn pursuit_goal(game: &Game, actor: FormId, pos: [f32; 3]) -> [f32; 3] {
+    let marker = match actor.0 {
+        0x14a30 => 0x14a32,
+        0x14a2c => 0x14a31,
+        0x178c3 => 0x178c1,
+        0x178c4 => 0x178c2,
+        _ => return pos,
+    };
+    if !game.is_oblivion()
+        || game.cell_of(actor) != Some(FormId(0x1fbb9))
+        || !game
+            .quests
+            .get(&fnv_game::oblivion_chargen::QUEST_CHARACTERGEN)
+            .is_some_and(|q| q.running && (23..26).contains(&q.stage()))
+    {
+        return pos;
+    }
+    let Some(dest) = game.world.placed.get(FormId(marker)) else {
+        return pos;
+    };
+    // [design] The ledge is 192 units above the floor. Track the actual
+    // actor once he drops down or moves out of the staging corridor.
+    if pos[0] < -300. && (pos[1] - dest.pos[1]).abs() < 600. && pos[2] > dest.pos[2] + 96. {
+        dest.pos
+    } else {
+        pos
+    }
+}
+
 /// The ambush scripts start combat against the escort. These attackers
 /// need not appear in the player's own awareness table. Offer them to the
 /// existing pilot defense loop; actual hits/deaths still drive the quest.
@@ -874,22 +1134,25 @@ pub fn escort_threat(
         .into_iter()
         .map(FormId)
         .filter_map(|id| {
-            if excluded.contains(&id) || !game.present(id) || game.is_dead(id) || game.is_immune(id)
-            {
+            // [design] A failed approach used to blacklist a required kill
+            // permanently. Give each ambusher two fresh approaches after the
+            // others, even if the escort is still its only combat target.
+            let attempts = excluded.iter().filter(|&&r| r == id).count();
+            if attempts >= 3 || !game.present(id) || game.is_dead(id) || game.is_immune(id) {
                 return None;
             }
-            let (at, pos) = game
-                .world
-                .peek(id)
-                .map(|s| (s.cell, s.pos))
-                .or_else(|| game.world.placed.get(id).map(|r| (r.cell, r.pos)))?;
+            let (at, pos) = resolve_actor_pos(
+                game.world.peek(id).map(|s| (s.cell, s.pos)),
+                game.world.placed.get(id).map(|r| (r.cell, r.pos)),
+                game.teleported.contains(&id),
+            )?;
             let distance = (pos[0] - feet[0]).hypot(pos[1] - feet[1]);
             // [design] The four scripted ambushers attack the escort, not
             // necessarily the player. Prefer nearby enemies but keep pursuing
             // the last one across the prison room, never into another cell.
-            (at == Some(cell)).then_some((distance, (id, at, pos)))
+            (at == Some(cell)).then_some(((attempts, distance), (id, at, pos)))
         })
-        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
         .map(|(_, threat)| threat)
 }
 
@@ -1258,8 +1521,30 @@ fn multi_leg_fast_travel_resets_per_step_and_skips_used_markers() {
         radius: 0.0,
         reputation: None,
     };
-    let here = Place { space: Space::World(60), pos: [0.0, 0.0, 0.0] };
-    let dest = Place { space: Space::World(60), pos: [205_000.0, 0.0, 0.0] };
+    let here = Place {
+        space: Space::World(60),
+        pos: [0.0, 0.0, 0.0],
+    };
+    let dest = Place {
+        space: Space::World(60),
+        pos: [205_000.0, 0.0, 0.0],
+    };
+    let mut near = m1.clone();
+    for x in [299., 317., 15_000., 395_000.] {
+        near.pos[0] = x;
+        assert!(nearest_settlement(
+            std::slice::from_ref(&near),
+            &map,
+            &refs,
+            60,
+            here,
+            dest,
+            &[]
+        )
+        .is_none());
+    }
+    near.pos[0] = 15_001.;
+    assert!(nearest_settlement(&[near], &map, &refs, 60, here, dest, &[]).is_some());
     // Step 1 selects the closest eligible marker (m2).
     ft.sync_step((0, 1));
     assert_eq!(
@@ -1312,4 +1597,61 @@ fn pilot_melee_reach_fits_within_live_oblivion_weapon_reach() {
         "melee reach {reach} must land inside 110u 3D strike sphere (hypot={})",
         reach.hypot(48.0)
     );
+}
+
+#[test]
+fn grounded_and_refusal_cooldown_both_gate_travel() {
+    let mut ft = FastTravel {
+        retry_after: 8.,
+        ..Default::default()
+    };
+    ft.sync_step((1, 2));
+    assert!(!ft.may_request(7.99, true));
+    assert!(!ft.may_request(9., false));
+    assert!(ft.may_request(8., true));
+}
+
+#[test]
+fn snap_respects_world_and_height() {
+    let p = |space, z| Place {
+        space,
+        pos: [0., 0., z],
+    };
+    let from = p(Space::World(60), 0.);
+    let interior = p(Space::Interior(60), 0.);
+    let near = p(from.space, 2000.);
+    let points = [
+        interior,
+        p(Space::World(1), 0.),
+        p(from.space, -3000.),
+        near,
+    ];
+    assert_eq!(exterior_snap(from, points.into_iter()), Some(near));
+    assert_eq!(exterior_snap(interior, points.into_iter()), None);
+}
+
+#[test]
+fn snag_jumps_and_strafes_before_spending_each_replan() {
+    let mut intent = nvf_play::player::MoveIntent::default();
+    let mut dodge = None;
+    let mut attempts = 0;
+    assert!(unstick(&mut intent, &mut dodge, &mut attempts, 0, 1.));
+    assert!(intent.jump && intent.forward > 0. && intent.right > 0.);
+    assert_eq!(dodge, Some((2.2, 1.)));
+    assert!(!unstick(&mut intent, &mut dodge, &mut attempts, 0, 6.));
+    assert!(unstick(&mut intent, &mut dodge, &mut attempts, 1, 10.));
+    assert!(intent.right < 0.);
+}
+
+#[test]
+fn wall_groups_are_reversible_and_ladder_reach_is_local() {
+    assert!(secret_base("TowerEntranceWallAnim01"));
+    assert!(secret_base("ARSecretWall01"));
+    assert!(!secret_base("SecretLever"));
+    assert_eq!(passage_open("Forward"), Some(true));
+    assert_eq!(passage_open("Backward"), Some(false));
+    assert_eq!(passage_open("Idle"), None);
+    assert!(ladder_reach([0.; 3], [100., 0., 380.]).is_some());
+    assert!(ladder_reach([0.; 3], [200., 0., 380.]).is_none());
+    assert!(ladder_reach([0.; 3], [10., 0., 800.]).is_none());
 }

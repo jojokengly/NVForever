@@ -34,6 +34,9 @@ pub struct PathGrids {
 }
 
 impl PathGrids {
+    pub fn enabled_points(&self) -> impl Iterator<Item = Place> + '_ {
+        self.buckets.values().flatten().map(|&i| self.nodes[i])
+    }
     fn assemble(grids: BTreeMap<u32, PathGrid>, space: impl Fn(u32) -> Option<Space>) -> Self {
         let mut g = Self::default();
         let mut links = Vec::new();

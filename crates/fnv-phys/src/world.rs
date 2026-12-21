@@ -1042,7 +1042,10 @@ impl PhysWorld {
     /// swings, so its moving leaf cannot hit or push an actor (`fnv_collide::anim`).
     /// Returns how many colliders changed.
     pub fn set_ref_keyframed_solid(&mut self, form_id: u32, solid: bool) -> usize {
-        let Some(bodies) = self.keyframed.get(&form_id) else { return 0 };
+        self.set_ref_solid(form_id, solid, true)
+    }
+    pub fn set_ref_solid(&mut self, form_id: u32, solid: bool, keyframed_only: bool) -> usize {
+        let Some(bodies) = (if keyframed_only { &self.keyframed } else { &self.refs }).get(&form_id) else { return 0 };
         let mut n = 0;
         for &b in bodies {
             let body = &self.w.bodies[b];

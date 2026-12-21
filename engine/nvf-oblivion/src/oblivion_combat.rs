@@ -2759,10 +2759,58 @@ mod tests {
 }
 
 
+// [documented: UESP Oblivion Weapons, Silver Longsword 0002521F]
+// [design] Use the same immunity predicate as the swing resolver, so the
+// pilot need not wait through a zero-damage attack cycle. Only supply gear
+// in god mode; otherwise the sword must already be carried.
+const SILVER_LONGSWORD: FormId = FormId(0x2521f);
+
+pub(crate) fn equip_silver(world: &mut fnv_sim::World<'_>, supply: bool) -> bool {
+    let player = FormId::PLAYER_REF;
+    let sword = SILVER_LONGSWORD;
+    if world.forms.sig(sword) != Some(*b"WEAP") {
+        return false;
+    }
+    if world
+        .equipment(player)
+        .is_some_and(|items| items.contains(&sword))
+    {
+        return true;
+    }
+    if world.item_count(player, sword).unwrap_or_default() == 0
+        && (!supply || world.add_item(player, sword, 1).is_err())
+    {
+        return false;
+    }
+    let equipped = world.equip(player, sword).is_ok();
+    if equipped {
+        bevy::log::info!("pilot: equipped silver longsword against normal weapon resistance");
+    }
+    equipped
+}
+
+pub fn pilot_attack_reach(
+    sim: &mut SimState,
+    script: &ScriptState,
+    target: FormId,
+    supply: bool,
+    no_damage: bool,
+) -> f32 {
+    // The ordinary pilot damage window also catches localized creature names.
+    if no_damage || is_target_ethereal(Some(sim), Some(script), target) {
+        equip_silver(&mut sim.world, supply);
+    }
+    pilot_melee_reach(&mut sim.world, supply)
+}
+
 // Pilot firearms are Fallout forms. TES4 god-mode runs use a real stock
 // longsword, closing to a distance inside the 3D swing test even at eye height.
 pub fn pilot_melee_reach(world: &mut fnv_sim::World<'_>, supply: bool) -> f32 {
-    if supply {
+    if supply
+        && !world
+            .equipment(FormId::PLAYER_REF)
+            .is_some_and(|items| items.contains(&SILVER_LONGSWORD))
+    {
         if let Some(sword) = world.forms.by_edid("WeapIronLongsword") {
             let player = FormId::PLAYER_REF;
             if !world.equipment(player).is_some_and(|e| e.contains(&sword)) {
