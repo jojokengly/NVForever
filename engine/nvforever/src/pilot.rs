@@ -2590,7 +2590,10 @@ fn walk_inner(
             // caught at. Gomorrah's way out is caught at (5598, 2917, 6401) each time a fight
             // drew the player back past it; the walk's three skips went on earlier spots and
             // the fourth time there it gave up (ncr step 74, rerun 4 [observed]).
-            if w.stuck_at.is_some_and(|at| hdist(feet, at) > UNSTUCK_UNITS) {
+            if w.stuck_at.is_some_and(|at| {
+                hdist(feet, at) > UNSTUCK_UNITS
+                    && (grid.is_none() || w.exterior.may_reset_stuck(feet, w.goal.pos, UNSTUCK_UNITS))
+            }) {
                 (w.stuck_at, w.replans, w.skips) = (None, 0, 0);
             }
             // Held up against the load door the leg ends at, before its point on the navmesh:
@@ -2688,7 +2691,12 @@ fn walk_inner(
                     w.stuck_at = Some(feet); return Walked::Going;
                 }
                 w.follower = None;
-                w.replans += 1;
+                w.replans = if grid.is_some() {
+                    let blocker = nvf_oblivion::pilot::forward_blocker_ref(h.phys, feet, dir);
+                    w.exterior.note_replan(blocker, feet, w.goal.pos, w.replans)
+                } else {
+                    w.replans + 1
+                };
                 w.stuck_at = Some(feet);
                 let side = if w.replans % 2 == 1 { 1.0 } else { -1.0 };
                 w.dodge = Some((p.now + 1.2, side));

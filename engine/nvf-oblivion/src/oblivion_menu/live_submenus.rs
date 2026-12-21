@@ -454,7 +454,6 @@ pub fn install(app: &mut App) {
 struct OblUiTestAid {
     loaded: bool,
     pending: Vec<(f32, String)>,
-    elapsed: f32,
 }
 
 /// Splits cleaned book text into balanced facing pages using a measured line budget
@@ -533,7 +532,7 @@ fn split_book_pages(text: &str, _max_chars_legacy: usize) -> Vec<String> {
 /// `scroll`, `book`, `quest_updated`, `loading`, `active_quest`).
 #[allow(clippy::too_many_arguments)]
 fn run_obl_ui_test_aid(
-    time: Res<Time<Real>>,
+    time: nvf_play::pause::AidTime,
     mut aid: ResMut<OblUiTestAid>,
     dialogue: Option<Res<DialogueMenu>>,
     svc_btns: Query<&OblivionDialogServiceButton>,
@@ -568,7 +567,7 @@ fn run_obl_ui_test_aid(
     if aid.pending.is_empty() {
         return;
     }
-    aid.elapsed += time.delta_secs();
+    let Some(now) = time.world_secs() else { return };
     let g = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game);
     let active_dlg_actor = dialogue.as_deref().and_then(|d| {
         let v = d.view.as_ref()?;
@@ -594,11 +593,11 @@ fn run_obl_ui_test_aid(
 
     let mut fired = 0usize;
     for (secs, screen) in aid.pending.clone() {
-        if aid.elapsed < secs {
+        if now < secs {
             break;
         }
         fired += 1;
-        info!("test aid NVF_PLAY_TEST_OBL_UI: opening '{screen}' at {:.2}s", aid.elapsed);
+        info!("test aid NVF_PLAY_TEST_OBL_UI: opening '{screen}' at {:.2}s", now);
         match screen.as_str() {
             "persuasion" => {
                 let (actor, name) = fallback_actor();

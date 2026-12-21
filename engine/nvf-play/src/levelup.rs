@@ -600,12 +600,11 @@ fn or_none(s: &str) -> &str {
 #[derive(Resource, Default)]
 struct OblivionLevelUpAid {
     loaded: bool,
-    elapsed: f32,
     pending: Vec<f32>,
 }
 
 fn oblivion_levelup_test_aid(
-    time: Res<Time<Real>>,
+    time: crate::pause::AidTime,
     mut aid: ResMut<OblivionLevelUpAid>,
     mut script: Option<ResMut<ScriptState>>,
     mut next_state: Option<ResMut<NextState<crate::PlayState>>>,
@@ -629,8 +628,8 @@ fn oblivion_levelup_test_aid(
     if aid.pending.is_empty() {
         return;
     }
-    aid.elapsed += time.delta_secs();
-    if aid.elapsed < aid.pending[0] {
+    let Some(now) = time.world_secs() else { return };
+    if now < aid.pending[0] {
         return;
     }
     let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) else {
@@ -643,7 +642,7 @@ fn oblivion_levelup_test_aid(
     if let Some(ns) = next_state.as_deref_mut() {
         ns.set(crate::PlayState::Menu);
     }
-    info!("test aid NVF_PLAY_TEST_OBL_UI: opening 'levelup' at {:.2}s", aid.elapsed);
+    info!("test aid NVF_PLAY_TEST_OBL_UI: opening 'levelup' at {:.2}s", now);
 }
 
 #[derive(Resource, Default)]

@@ -634,7 +634,9 @@ pub fn apply_npc_live_steering(
     nearby_actors: &[[f32; 3]],
 ) -> bool {
     use crate::nav::OblivionNavMode;
-    if mode == OblivionNavMode::ClassicPgrd {
+    // Keep the CharacterGen crumble rat walking straight into `0003E31C` instead
+    // of deflecting sideways around the masonry collider it must activate.
+    if mode == OblivionNavMode::ClassicPgrd || push_bricks(npc) {
         return false;
     }
     let dx = npc.pos[0] - prev_pos[0];
@@ -2117,45 +2119,57 @@ fn continuous_packages_do_not_complete_and_flee_ambush_door_work() {
 // restored save, without restarting a package on every simulation step.
 pub fn sync_prison_packages(game: &mut fnv_game::Game<'_>, state: &mut OblivionAiSystemState) {
     let stage = game.quests.get(&fnv_game::oblivion_chargen::QUEST_CHARACTERGEN).map(|q| q.stage());
-    if state.prison_stage == stage {
-        return;
-    }
-    state.prison_stage = stage;
-    // [observed: Oblivion.esm CGAssassinsAmbushA1..4] Reconsider the
-    // waiting package when the linked ambushers are enabled. The first
-    // arrival starts stage 23 while the other three may still be travelling.
-    if matches!(stage, Some(22 | 23)) {
-        for id in [0x14a30, 0x14a2c, 0x178c3, 0x178c4].map(FormId) {
-            if game.present(id)
-                && !game.is_dead(id)
-                && !game.ai_off(id)
-                && game.combat_target_of(id).is_none()
-            {
-                game.evaluate_package(id);
+    if state.prison_stage != stage {
+        state.prison_stage = stage;
+        // [observed: Oblivion.esm CGAssassinsAmbushA1..4] Reconsider the
+        // waiting package when the linked ambushers are enabled. The first
+        // arrival starts stage 23 while the other three may still be travelling.
+        if matches!(stage, Some(22 | 23)) {
+            for id in [0x14a30, 0x14a2c, 0x178c3, 0x178c4].map(FormId) {
+                if game.present(id)
+                    && !game.is_dead(id)
+                    && !game.ai_off(id)
+                    && game.combat_target_of(id).is_none()
+                {
+                    game.evaluate_package(id);
+                }
+            }
+        }
+        if stage == Some(26) && game.present(FormId(0x32a17)) && !game.is_dead(FormId(0x32a17)) && !game.ai_off(FormId(0x32a17)) {
+            game.evaluate_package(FormId(0x32a17));
+        }
+        if let Some(stage @ 10..=19) = stage {
+            for id in [0x32a15, 0x32a16, 0x32a17, 0x32a18] {
+                let actor = FormId(id);
+                if game.present(actor) && !game.ai_off(actor) && !game.is_dead(actor) {
+                    let package = game.evaluate_package(actor);
+                    bevy::log::info!("CharacterGen {stage} actor {actor:?} selected {package:?}");
+                }
             }
         }
     }
-    if stage == Some(26) && game.present(FormId(0x32a17)) && !game.is_dead(FormId(0x32a17)) && !game.ai_off(FormId(0x32a17)) {
-        game.evaluate_package(FormId(0x32a17));
-    }
-    if game.quests.get(&fnv_game::oblivion_chargen::QUEST_CHARACTERGEN).is_some_and(|q| q.stages_done.contains(&29))
-        && !collapsed(game,CRUMBLE_WALL,None) {
-        // CharacterGen 29 enables CGRatA1 and its linked ambush rat.
-        for rat in [FormId(0x37e41),FormId(0x37e42)] {
-            if game.present(rat) && !game.is_dead(rat) && !game.ai_off(rat) {
+    // Re-check the crumble rats even when `prison_stage` is unchanged: live play
+    // can enable `CGRatA1`/`CGRatA2` after the frame `CharacterGen` entered stage
+    // 29 (or after jumping straight to stage 30+), so skipping them once would
+    // leave `0003E31C` permanently blocking `MQ01`.
+    if should_recheck_crumble_rats(game) {
+        for rat in [FormId(0x37e41), FormId(0x37e42)] {
+            if game.present(rat)
+                && !game.is_dead(rat)
+                && !game.ai_off(rat)
+                && game.extra.get(&rat).and_then(|e| e.current_package) != Some(PUSH_BRICKS)
+            {
                 game.evaluate_package(rat);
             }
         }
     }
-    if let Some(stage @ 10..=19) = stage {
-        for id in [0x32a15, 0x32a16, 0x32a17, 0x32a18] {
-            let actor = FormId(id);
-            if game.present(actor) && !game.ai_off(actor) && !game.is_dead(actor) {
-                let package = game.evaluate_package(actor);
-                bevy::log::info!("CharacterGen {stage} actor {actor:?} selected {package:?}");
-            }
-        }
-    }
+}
+
+fn should_recheck_crumble_rats(game: &fnv_game::Game<'_>) -> bool {
+    game.quests
+        .get(&fnv_game::oblivion_chargen::QUEST_CHARACTERGEN)
+        .is_some_and(|q| q.stages_done.contains(&29) || q.stage() >= 29)
+        && !collapsed(game, CRUMBLE_WALL, None)
 }
 
 #[cfg(test)]
@@ -2191,13 +2205,22 @@ const PUSH_BRICKS: FormId = FormId(0x7303d);
 // Oblivion.esm CGCrumbleWall01SCRIPT plays Unequip on the masonry,
 // Forward on the dust, and marks the wall destroyed. A generic Forward on
 // a lever, dust cloud, trap or reversible door must not erase its physics.
-fn collapsed(game: &fnv_game::Game<'_>, id: FormId, group: Option<&str>) -> bool {
+pub(crate) fn collapsed(game: &fnv_game::Game<'_>, id: FormId, group: Option<&str>) -> bool {
     if !game.is_oblivion() {
         return false;
     }
     let destroyed = game.extra.get(&id).is_some_and(|e| e.destroyed);
     if id == CRUMBLE_WALL {
-        return destroyed || group.is_some_and(|g| g.eq_ignore_ascii_case("Unequip"));
+        // Oblivion.esm CGCrumbleWall01SCRIPT sets MQ01 stage 24 when it crumbles
+        // the wall; keep releasing collision on that stage even if the animation
+        // request has expired or a cell reload cleared transient state.
+        let mq01_crumbled = game
+            .quests
+            .get(&fnv_game::oblivion_chargen::QUEST_MQ01)
+            .is_some_and(|q| q.stages_done.contains(&24));
+        return destroyed
+            || mq01_crumbled
+            || group.is_some_and(|g| g.eq_ignore_ascii_case("Unequip"));
     }
     destroyed && group.is_some_and(|g| g.eq_ignore_ascii_case("Forward"))
 }
@@ -2445,6 +2468,93 @@ fn check_wall_collision(group: Option<&str>) {
     assert!(!world.ref_bodies(PRISON_WALL.0).is_empty());
     assert!(release_wall(&mut world, group, 18));
     assert!(world.ref_bodies(PRISON_WALL.0).is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn crumble_wall_clears_on_mq01_stage_24_and_rat_steering_is_not_deflected() {
+    let lo = fnv_esm::LoadOrder::new(&[]).unwrap();
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas");
+    let schema = fnv_esm::schema::Schema::load_dir(root.join("oblivion")).unwrap();
+    let functions = root.join("script/functions.json");
+    let json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&functions).unwrap()).unwrap();
+    let forms = fnv_sim::FormStore::default();
+    let refs = fnv_sim::RefTable::default();
+    let mut data = fnv_game::data::GameData::build(
+        &lo,
+        &schema,
+        fnv_script::FunctionTable::load(&functions).unwrap(),
+        &json,
+        &refs,
+    );
+    data.header_format = fnv_esm::raw::HeaderFormat::Tes4;
+    let world = fnv_sim::World::new(&forms, &refs, Default::default());
+    let mut game = fnv_game::Game::new(&data, world, Default::default());
+    assert!(game.is_oblivion());
+    assert!(!collapsed(&game, CRUMBLE_WALL, None));
+    assert!(!should_recheck_crumble_rats(&game));
+
+    // CharacterGen 29 enables crumble-rat rechecks even if prison_stage is already 29+.
+    game.quests
+        .entry(fnv_game::oblivion_chargen::QUEST_CHARACTERGEN)
+        .or_default()
+        .stages_done
+        .insert(29);
+    assert!(should_recheck_crumble_rats(&game));
+
+    // Hybrid/RuntimeNavMesh steering must not deflect CGRatA1 away from CRUMBLE_WALL.
+    let mut rat = OblivionNpcAiState {
+        form_id: FormId(0x37e41),
+        pos: [4.0, 3810.0, -711.0],
+        authoritative_package_id: Some(PUSH_BRICKS),
+        package_target_ref: Some(CRUMBLE_WALL),
+        ..Default::default()
+    };
+    let mut phys = nvf_play::phys::PhysState::default();
+    assert!(!apply_npc_live_steering(
+        crate::nav::OblivionNavMode::Hybrid,
+        &mut rat,
+        [4.0, 3850.0, -711.0],
+        &mut phys,
+        &[],
+    ));
+
+    // Once MQ01 stage 24 is recorded (even without `destroyed` or queued `Unequip`),
+    // CRUMBLE_WALL is collapsed, its Rapier body is released, and rat rechecks stop.
+    game.quests
+        .entry(fnv_game::oblivion_chargen::QUEST_MQ01)
+        .or_default()
+        .stages_done
+        .insert(24);
+    assert!(collapsed(&game, CRUMBLE_WALL, None));
+    assert!(!should_recheck_crumble_rats(&game));
+    let mut pw = fnv_phys::PhysWorld::new(Default::default());
+    let pose = fnv_phys::RefPose {
+        form_id: CRUMBLE_WALL.0,
+        position: [0.; 3],
+        rotation: [1., 0., 0., 0., 1., 0., 0., 0., 1.],
+        scale: 1.,
+    };
+    let wall_obj = fnv_collide::CollisionObject {
+        node: None,
+        node_block: 0,
+        node_transform: fnv_collide::Iso::IDENTITY,
+        body_transform: fnv_collide::Iso::IDENTITY,
+        motion: fnv_collide::Motion::Static,
+        layer: fnv_phys::layers::STATIC,
+        mass: 0.0,
+        friction: 0.5,
+        restitution: 0.0,
+        shape: std::sync::Arc::new(fnv_collide::Shape::Box { half_extents: [32.0, 16.0, 64.0] }),
+        shell: 0.0,
+        material: None,
+        wind: false,
+    };
+    pw.add_ref(&pose, &[wall_obj]);
+    assert!(!pw.ref_bodies(CRUMBLE_WALL.0).is_empty());
+    assert!(release_collapsed(&game, &mut pw, CRUMBLE_WALL));
+    assert!(pw.ref_bodies(CRUMBLE_WALL.0).is_empty());
 }
 
 

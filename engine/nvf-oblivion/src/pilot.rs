@@ -12,13 +12,19 @@ use nvf_play::pipboy::data::{
 #[derive(Resource)]
 pub struct Turbo;
 
+const FT_MIN_AWAY_FROM_HERE: f32 = 4_000.0;
+const FT_MIN_JUMP_DIST: f32 = 15_000.0;
+const FT_MIN_SAVINGS: f32 = 15_000.0;
+const FT_ROUTE_CANDIDATES: usize = 3;
+
 /// Inserted only on explicit opt-in. Re-evaluates per `move_player` step and
 /// after exiting an interior onto Tamriel without looping to the same marker.
 #[derive(Resource, Default)]
 pub struct FastTravel {
     step: Option<(usize, usize)>,
     used_markers: Vec<u32>,
-    pending: Option<(u32, u8)>,
+    best_remaining: Option<f32>,
+    pending: Option<(u32, u8, f32)>,
     retry_after: f64,
     markers: Option<Vec<nvf_play::pipboy::data::read::Marker>>,
 }
@@ -28,6 +34,8 @@ impl FastTravel {
         if self.step != Some(step) {
             self.step = Some(step);
             self.used_markers.clear();
+            self.best_remaining = None;
+            self.pending = None;
         }
     }
 
@@ -38,6 +46,13 @@ impl FastTravel {
     fn note_used(&mut self, marker: u32) {
         if !self.used_markers.contains(&marker) {
             self.used_markers.push(marker);
+        }
+    }
+
+    fn note_confirmed(&mut self, marker: u32, remaining: f32) {
+        self.note_used(marker);
+        if remaining.is_finite() {
+            self.best_remaining = Some(self.best_remaining.map_or(remaining, |b| b.min(remaining)));
         }
     }
 }
@@ -62,8 +77,100 @@ fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
     (a[0] - b[0]).hypot(a[1] - b[1])
 }
 
+fn in_world_or_child(refs: &fnv_sim::RefTable, marker_world: u32, world: u32) -> bool {
+    marker_world == world || refs.world_parents.get(&FormId(marker_world)) == Some(&FormId(world))
+}
+
+fn marker_landing_pos(
+    refs: &fnv_sim::RefTable,
+    world: u32,
+    marker: &nvf_play::pipboy::data::read::Marker,
+) -> Option<[f32; 3]> {
+    if !in_world_or_child(refs, marker.world, world) {
+        return None;
+    }
+    if let Some(linked) = refs
+        .get(FormId(marker.form))
+        .and_then(|p| p.linked)
+        .and_then(|l| refs.get(l))
+    {
+        if let Some(lw) = linked.cell.and_then(|c| refs.world_of(c)) {
+            if in_world_or_child(refs, lw.0, world) {
+                return Some(linked.pos);
+            }
+            return None;
+        }
+    }
+    Some(marker.pos)
+}
+
+fn route_improves_by(current_len: f32, candidate_len: f32, min_savings: f32) -> bool {
+    current_len.is_finite() && candidate_len.is_finite() && candidate_len + min_savings < current_len
+}
+
 // TES4 does not run Pip-Boy DATA preparation. Read authored XMRK flags
 // as well as discoveries, just like the native map travel validator.
+#[allow(clippy::too_many_arguments)]
+fn candidate_settlements(
+    markers: &[nvf_play::pipboy::data::read::Marker],
+    map: &DataState,
+    refs: &fnv_sim::RefTable,
+    world: u32,
+    here: Place,
+    dest: Place,
+    excluded: &[u32],
+    best_remaining: Option<f32>,
+) -> Vec<(f32, u32, [f32; 3])> {
+    // [observed: Remastered Oblivion.esm XMRK/FULL/TNAM scan, 39 each]
+    // 3 includes Bruma North Gate. 9 includes Weye and farms, so restrict
+    // that mixed category to named towns [design].
+    let current_dist = distance(here.pos, dest.pos);
+    let mut out: Vec<(f32, u32, [f32; 3])> = markers
+        .iter()
+        .filter_map(|m| {
+            if excluded.contains(&m.form) {
+                return None;
+            }
+            if !(m.kind == 3
+                || (m.kind == 9
+                    && matches!(
+                        m.name.as_str(),
+                        "Weye"
+                            | "Pell's Gate"
+                            | "Harlun's Watch"
+                            | "Blankenmarch"
+                            | "Water's Edge"
+                            | "Border Watch"
+                            | "Brindle Home"
+                            | "Bleaker's Way"
+                            | "Cropsford"
+                            | "Aleswell"
+                            | "Hackdirt"
+                    )))
+                || !(m.flags & 3 == 3 || map.is_discovered(m.form))
+            {
+                return None;
+            }
+            let landing = marker_landing_pos(refs, world, m)?;
+            let jump_dist = distance(here.pos, landing);
+            if jump_dist <= FT_MIN_AWAY_FROM_HERE || jump_dist <= FT_MIN_JUMP_DIST {
+                return None;
+            }
+            let remaining = distance(landing, dest.pos);
+            if !route_improves_by(current_dist, remaining, FT_MIN_SAVINGS) {
+                return None;
+            }
+            if best_remaining.is_some_and(|prev| remaining >= prev) {
+                return None;
+            }
+            Some((remaining, m.form, landing))
+        })
+        .collect();
+    out.sort_by(|a, b| a.0.total_cmp(&b.0));
+    out
+}
+
+#[cfg(test)]
 fn nearest_settlement(
     markers: &[nvf_play::pipboy::data::read::Marker],
     map: &DataState,
@@ -73,36 +180,10 @@ fn nearest_settlement(
     dest: Place,
     excluded: &[u32],
 ) -> Option<(f32, u32)> {
-    // [observed: Remastered Oblivion.esm XMRK/FULL/TNAM scan, 39 each]
-    // 3 includes Bruma North Gate. 9 includes Weye and farms, so restrict
-    // that mixed category to named towns [design].
-    markers
-        .iter()
-        .filter(|m| {
-            distance(here.pos, m.pos) > 15_000.
-                && !excluded.contains(&m.form)
-                && (m.world == world || refs.world_parents.get(&FormId(m.world)) == Some(&FormId(world)))
-                && (m.kind == 3
-                    || (m.kind == 9
-                        && matches!(
-                            m.name.as_str(),
-                            "Weye"
-                                | "Pell's Gate"
-                                | "Harlun's Watch"
-                                | "Blankenmarch"
-                                | "Water's Edge"
-                                | "Border Watch"
-                                | "Brindle Home"
-                                | "Bleaker's Way"
-                                | "Cropsford"
-                                | "Aleswell"
-                                | "Hackdirt"
-                        )))
-                && (m.flags & 3 == 3 || map.is_discovered(m.form))
-        })
-        .map(|m| (distance(m.pos, dest.pos), m.form))
-        .filter(|(d, _)| *d + 15_000. < distance(here.pos, dest.pos))
-        .min_by(|a, b| a.0.total_cmp(&b.0))
+    candidate_settlements(markers, map, refs, world, here, dest, excluded, None)
+        .into_iter()
+        .next()
+        .map(|(remaining, form, _)| (remaining, form))
 }
 
 impl TravelAid<'_> {
@@ -128,7 +209,8 @@ impl TravelAid<'_> {
         ) else {
             return false;
         };
-        if let Some((id, waited)) = policy.pending {
+        policy.sync_step(step);
+        if let Some((id, waited, rem)) = policy.pending {
             match map.popup.as_ref().map(|p| &p.ask) {
                 Some(Ask::Travel(target)) if *target == id => {
                     map.popup = None;
@@ -136,7 +218,7 @@ impl TravelAid<'_> {
                     if !grounded {
                         return false;
                     }
-                    policy.note_used(id);
+                    policy.note_confirmed(id, rem);
                     yes.write(FastTravelConfirmed(id));
                     info!("pilot: confirmed fast travel to {:?}", FormId(id));
                     return true;
@@ -153,7 +235,7 @@ impl TravelAid<'_> {
                     );
                 }
                 _ if waited < 30 => {
-                    policy.pending = Some((id, waited.saturating_add(1)));
+                    policy.pending = Some((id, waited.saturating_add(1), rem));
                     return true;
                 }
                 _ => {
@@ -166,7 +248,6 @@ impl TravelAid<'_> {
                 }
             }
         }
-        policy.sync_step(step);
         if !rt.game.is_oblivion() || map.has_popup() || !policy.may_request(now, grounded) {
             return false;
         }
@@ -178,27 +259,45 @@ impl TravelAid<'_> {
         }
         // For interiors or walled cities, measure the actual outdoor approach
         // to the first entrance, never the interior's local coordinates.
-        let dest = if dest.space == here.space {
-            dest
+        let mut route_params = fnv_nav::PathParams {
+            open_locked: true,
+            ..Default::default()
+        };
+        let (dest, cur_route_len) = if dest.space == here.space {
+            let cur_len = nav.and_then(|(grid, graph)| {
+                exclude_disabled(grid, graph, &sim.world, &[], &mut route_params);
+                route(grid, here, dest, &route_params, graph).ok().map(|p| p.length)
+            });
+            (dest, cur_len)
         } else {
             let Some((grid, graph)) = nav else {
                 return false;
             };
-            let mut params = fnv_nav::PathParams {
-                open_locked: true,
-                ..Default::default()
-            };
-            exclude_disabled(grid, graph, &sim.world, &[], &mut params);
-            let Ok(path) = route(grid, here, dest, &params, graph) else {
+            exclude_disabled(grid, graph, &sim.world, &[], &mut route_params);
+            let Ok(path) = route(grid, here, dest, &route_params, graph) else {
                 return false;
             };
             let Some(pos) = path.legs.first().and_then(|l| l.door?.door_at) else {
                 return false;
             };
-            Place {
-                space: here.space,
-                pos,
-            }
+            let outdoor_len = path.legs.first().filter(|l| l.points.len() >= 2).map(|l| {
+                l.points
+                    .windows(2)
+                    .map(|w| {
+                        separation(
+                            Place { space: l.space, pos: w[0] },
+                            Place { space: l.space, pos: w[1] },
+                        )
+                    })
+                    .sum::<f32>()
+            });
+            (
+                Place {
+                    space: here.space,
+                    pos,
+                },
+                outdoor_len,
+            )
         };
         if !long_leg(true, here, dest, world) {
             return false;
@@ -209,7 +308,7 @@ impl TravelAid<'_> {
         let markers = policy.markers.get_or_insert_with(|| {
             nvf_play::pipboy::data::read::markers(play.0.lo, play.0.schema, sim.refs)
         });
-        let marker = nearest_settlement(
+        let candidates = candidate_settlements(
             markers,
             map,
             sim.refs,
@@ -217,8 +316,32 @@ impl TravelAid<'_> {
             here,
             dest,
             &policy.used_markers,
+            policy.best_remaining,
         );
-        let Some((remaining, id)) = marker else {
+        // Reject candidates whose Euclidean distance looks closer but whose actual
+        // PGRD route around water, mountains, or walls is longer (MS23/SQ04 guard).
+        let chosen = match (nav, cur_route_len) {
+            (Some((grid, graph)), Some(cur_len)) => {
+                candidates.into_iter().take(FT_ROUTE_CANDIDATES).find_map(|(rem, id, landing)| {
+                    let cand = Place {
+                        space: here.space,
+                        pos: landing,
+                    };
+                    let cand_len = route(grid, cand, dest, &route_params, graph).ok()?.length;
+                    if route_improves_by(cur_len, cand_len, FT_MIN_SAVINGS) {
+                        Some((rem, id))
+                    } else {
+                        info!(
+                            "pilot: rejected fast travel to {:?}: route {cur_len:.0} -> {cand_len:.0} (needs >={FT_MIN_SAVINGS:.0}u savings)",
+                            FormId(id)
+                        );
+                        None
+                    }
+                })
+            }
+            _ => candidates.into_iter().next().map(|(rem, id, _)| (rem, id)),
+        };
+        let Some((remaining, id)) = chosen else {
             if policy.used_markers.is_empty() {
                 warn!(
                     "pilot: no eligible settlement among {} markers for {:?}, walking",
@@ -232,7 +355,7 @@ impl TravelAid<'_> {
             "pilot: requesting fast travel to {:?}, {remaining:.0} units left to walk",
             FormId(id)
         );
-        policy.pending = Some((id, 0));
+        policy.pending = Some((id, 0, remaining));
         ask.write(FastTravelAsk(id));
         true
     }
@@ -1463,14 +1586,17 @@ pub fn escort_threat(
         .map(|(_, threat)| threat)
 }
 
-/// [design] Credit net ground gained per exterior leg. Revisiting a point,
-/// menu time and interior transitions cannot keep a stalled walk alive.
-/// The pilot's ordinary short replan timer and stall checks remain in force.
+/// [design] Credit net ground gained per exterior leg and persist collision
+/// retry budgets per obstacle ref across a walk step so moving laterally along
+/// a wide wall/cliff never resets `1 of 3` indefinitely (e.g. MS12 `0007BE46`).
 #[derive(Default)]
 pub struct ExteriorProgress {
     origin: Option<(u32, [f32; 3])>,
     best: f32,
     previous: f32,
+    obstacle_hits: Vec<(u32, u8)>,
+    best_goal_dist: Option<f32>,
+    total_replans: u8,
 }
 impl ExteriorProgress {
     pub fn limit(&mut self, base: f64, place: &nvf_play::Location, feet: [f32; 3]) -> f64 {
@@ -1479,6 +1605,67 @@ impl ExteriorProgress {
         }
         self.update(base, place.interior.is_none().then_some(place.world), feet)
     }
+
+    /// Only allow resetting the walk's stuck counter on Oblivion after genuine
+    /// net progress toward `goal`, never from lateral shuffling around the same
+    /// obstacle.
+    pub fn may_reset_stuck(&mut self, feet: [f32; 3], goal: [f32; 3], unstuck_units: f32) -> bool {
+        if !nvf_assets::data::oblivion_game() {
+            return true;
+        }
+        self.may_reset_stuck_inner(feet, goal, unstuck_units)
+    }
+
+    fn may_reset_stuck_inner(&mut self, feet: [f32; 3], goal: [f32; 3], unstuck_units: f32) -> bool {
+        let cur_dist = distance(feet, goal);
+        if !cur_dist.is_finite() {
+            return false;
+        }
+        let Some(best) = self.best_goal_dist else {
+            self.best_goal_dist = Some(cur_dist);
+            return false;
+        };
+        if cur_dist + unstuck_units < best {
+            self.best_goal_dist = Some(cur_dist);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Records a collision replan against an optional blocker ref, returning the
+    /// persistent retry count so repeated hits on the same obstacle escalate
+    /// cleanly instead of resetting to `1 of 3`.
+    pub fn note_replan(
+        &mut self,
+        blocker: Option<u32>,
+        feet: [f32; 3],
+        goal: [f32; 3],
+        current_replans: u8,
+    ) -> u8 {
+        let cur_dist = distance(feet, goal);
+        if cur_dist.is_finite() {
+            self.best_goal_dist = Some(self.best_goal_dist.map_or(cur_dist, |b| b.min(cur_dist)));
+        }
+        self.total_replans = self.total_replans.saturating_add(1);
+        let obs_hits = if let Some(id) = blocker {
+            if let Some((_, count)) = self.obstacle_hits.iter_mut().find(|(r, _)| *r == id) {
+                *count = count.saturating_add(1);
+                *count
+            } else {
+                self.obstacle_hits.push((id, 1));
+                1
+            }
+        } else {
+            0
+        };
+        let mut next = current_replans.saturating_add(1).max(obs_hits);
+        if self.total_replans >= 9 {
+            next = next.max(4);
+        }
+        next
+    }
+
     fn update(&mut self, base: f64, world: Option<u32>, feet: [f32; 3]) -> f64 {
         if self.origin.map(|(id, _)| id) != world {
             self.previous += self.best;
@@ -1695,11 +1882,46 @@ pub fn classify_oblivion_threat(
     true
 }
 
+/// Casts knee- and chest-high rays along `dir` to identify the static/dynamic
+/// reference blocking the pilot so persistent retry budgets key on the actual
+/// obstacle (e.g. MS12 `0007BE46`).
+pub fn forward_blocker_ref(
+    phys: &mut nvf_play::phys::PhysState,
+    feet: [f32; 3],
+    dir: [f32; 2],
+) -> Option<u32> {
+    use fnv_phys::world::{Filter, Owner};
+    let norm = dir[0].hypot(dir[1]);
+    if norm <= 1e-4 {
+        return None;
+    }
+    let ray_dir = [dir[0] / norm, dir[1] / norm, 0.0];
+    let mut filter = Filter {
+        no_actors: true,
+        ..Default::default()
+    };
+    filter.exclude_layers.insert(fnv_phys::layers::TRIGGER);
+    for up in [25.0, 90.0] {
+        let hit = phys.ray([feet[0], feet[1], feet[2] + up], ray_dir, 100.0, filter.clone());
+        if let Some(Owner::Ref { form_id, .. }) = hit.map(|h| h.owner) {
+            return Some(form_id);
+        }
+    }
+    None
+}
+
 /// Checks whether `actor` is a genuine hostile Oblivion threat for pilot combat
 /// (excluding passive sheep `0x00027389` and friendly monk Eronor `0x00028C8E` in `MQ04`).
 pub fn is_valid_oblivion_threat(game: &Game<'_>, actor: FormId) -> bool {
     if !game.is_oblivion() {
         return true;
+    }
+    // Let the CharacterGen crumble rats collapse `0003E31C` before treating them
+    // as pilot combat targets so `--pilot` does not soft-lock `MQ01`.
+    if (actor == FormId(0x37e41) || actor == FormId(0x37e42))
+        && !crate::ai::collapsed(game, FormId(0x3e31c), None)
+    {
+        return false;
     }
     let forced = game.awareness.forced.contains(&(actor, FormId::PLAYER_REF));
     if forced {
@@ -1935,6 +2157,70 @@ fn snap_respects_world_and_height() {
     ];
     assert_eq!(exterior_snap(from, points.into_iter()), Some(near));
     assert_eq!(exterior_snap(interior, points.into_iter()), None);
+}
+
+#[test]
+fn fast_travel_rejects_ms23_sq04_route_regressions_and_enforces_monotonic_savings() {
+    // Reproduce MS23 (160,951 -> 172,100, +11,149u) and SQ04 (68,235 -> 69,421, +1,186u)
+    // route regressions where a jump fails to save >= 15,000u.
+    assert!(!route_improves_by(160_951.0, 172_100.0, FT_MIN_SAVINGS));
+    assert!(!route_improves_by(68_235.0, 69_421.0, FT_MIN_SAVINGS));
+    assert!(!route_improves_by(160_951.0, 146_000.0, FT_MIN_SAVINGS));
+    assert!(route_improves_by(160_951.0, 145_950.0, FT_MIN_SAVINGS));
+
+    let refs = fnv_sim::RefTable::default();
+    let map = DataState::default();
+    let mk = |form, x, name: &str| nvf_play::pipboy::data::read::Marker {
+        form,
+        world: 60,
+        pos: [x, 0.0, 0.0],
+        kind: 3,
+        flags: 3,
+        name: name.into(),
+        radius: 0.0,
+        reputation: None,
+    };
+    let here = Place { space: Space::World(60), pos: [0.0, 0.0, 0.0] };
+    let dest = Place { space: Space::World(60), pos: [100_000.0, 0.0, 0.0] };
+    // Marker within 4,000u of player (e.g. 2,500u) is rejected.
+    let close = mk(0x201, 2_500.0, "NearTown");
+    assert!(candidate_settlements(&[close], &map, &refs, 60, here, dest, &[], None).is_empty());
+    // Marker that saves only 10,000u (< 15,000u) is rejected.
+    let small_save = mk(0x202, 10_000.0, "SmallSave");
+    assert!(candidate_settlements(&[small_save], &map, &refs, 60, here, dest, &[], None).is_empty());
+    // Marker saving 40,000u passes initially, then a worse marker after confirmation is rejected.
+    let good = mk(0x203, 40_000.0, "GoodTown");
+    let worse = mk(0x204, 25_000.0, "WorseTown");
+    let mut ft = FastTravel::default();
+    ft.sync_step((0, 7));
+    let first = candidate_settlements(&[good.clone(), worse.clone()], &map, &refs, 60, here, dest, &ft.used_markers, ft.best_remaining);
+    assert_eq!(first.first().map(|c| (c.0, c.1)), Some((60_000.0, 0x203)));
+    ft.note_confirmed(0x203, 60_000.0);
+    // Even from a position farther back, neither used 0x203 nor worse 0x204 (75,000u remaining >= 60,000u) is allowed.
+    assert!(candidate_settlements(&[good, worse], &map, &refs, 60, here, dest, &ft.used_markers, ft.best_remaining).is_empty());
+}
+
+#[test]
+fn ms12_collision_retry_budget_persists_per_obstacle_across_lateral_moves() {
+    let mut progress = ExteriorProgress::default();
+    let goal = [10_000.0, 0.0, 0.0];
+    let obstacle = Some(0x0007_BE46);
+    let mut replans = 0u8;
+    // First collision at x=0 records best_goal_dist=10,000 and replan 1.
+    replans = progress.note_replan(obstacle, [0.0, 0.0, 0.0], goal, replans);
+    assert_eq!(replans, 1);
+    // Moving 500u laterally (still ~10,012u from goal) must NOT reset the stuck counter.
+    assert!(!progress.may_reset_stuck_inner([0.0, 500.0, 0.0], goal, 300.0));
+    replans = progress.note_replan(obstacle, [0.0, 500.0, 0.0], goal, replans);
+    assert_eq!(replans, 2);
+    replans = progress.note_replan(obstacle, [0.0, 900.0, 0.0], goal, replans);
+    assert_eq!(replans, 3);
+    replans = progress.note_replan(obstacle, [0.0, 1200.0, 0.0], goal, replans);
+    assert_eq!(replans, 4);
+    // Even after genuine net progress (>300u closer to goal) resets spatial replans,
+    // hitting `0007BE46` again resumes from its persistent count instead of `1 of 3`.
+    assert!(progress.may_reset_stuck_inner([500.0, 0.0, 0.0], goal, 300.0));
+    assert_eq!(progress.note_replan(obstacle, [500.0, 0.0, 0.0], goal, 0), 5);
 }
 
 #[test]

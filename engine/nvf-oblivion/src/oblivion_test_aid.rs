@@ -212,7 +212,6 @@ pub(crate) fn dispatch_capture(world: &mut World, step: Capture) {
 #[derive(Resource, Default)]
 struct OblDesktopUiAid {
     pending: Vec<(f32, String)>,
-    elapsed: f32,
 }
 
 fn setup_obl_desktop_ui_aid(app: &mut App) {
@@ -248,10 +247,7 @@ fn setup_obl_desktop_ui_aid(app: &mut App) {
         return;
     }
     pending.sort_by(|a, b| a.0.total_cmp(&b.0));
-    app.insert_resource(OblDesktopUiAid {
-        pending,
-        elapsed: 0.0,
-    })
+    app.insert_resource(OblDesktopUiAid { pending })
     .add_systems(
         Update,
         run_obl_desktop_ui_aid
@@ -264,7 +260,7 @@ fn setup_obl_desktop_ui_aid(app: &mut App) {
 fn run_obl_desktop_ui_aid(
     mut corner: Option<ResMut<nvf_play::corner_messages::CornerMessages>>,
     mut commands: Commands,
-    time: Res<Time<Real>>,
+    time: nvf_play::pause::AidTime,
     mut aid: ResMut<OblDesktopUiAid>,
     mut menu_state: Option<ResMut<crate::oblivion_menu::OblivionMenuState>>,
     mut open_inv: MessageWriter<nvf_play::menu::OpenInventory>,
@@ -275,7 +271,7 @@ fn run_obl_desktop_ui_aid(
     if aid.pending.is_empty() {
         return;
     }
-    aid.elapsed += time.delta_secs();
+    let Some(now) = time.world_secs() else { return };
     let mut fired = 0usize;
     let fallback_actor = |sim: Option<&SimState>| -> (FormId, String) {
         let vid = FormId(0x0002_A7E2);
@@ -286,13 +282,13 @@ fn run_obl_desktop_ui_aid(
         (vid, name)
     };
     for (secs, screen) in aid.pending.clone() {
-        if aid.elapsed < secs {
+        if now < secs {
             break;
         }
         fired += 1;
         info!(
             "test aid NVF_PLAY_TEST_OBL_UI (desktop): opening '{screen}' at {:.2}s",
-            aid.elapsed
+            now
         );
         match screen.as_str() {
             "alchemy" => {
@@ -425,5 +421,63 @@ mod tests {
         let cam = world.resource::<nvf_play::free_cam::FreeCam>();
         assert_eq!(cam.pos, nvf_play::space::to_bevy([1., 2., 350.]));
         assert_eq!((cam.yaw, cam.pitch), (-90f32.to_radians(), -20f32.to_radians()));
+    }
+
+    #[test]
+    fn obl_ui_aid_waits_for_aid_time_world_secs_before_firing() {
+        use super::*;
+        use crate::oblivion_menu::live_submenus::OpenOblivionSubmenu;
+        use nvf_play::pause::{PlayClock, WorldAidClock};
+        use std::time::Duration;
+
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .init_resource::<PlayClock>()
+            .insert_resource(WorldAidClock::waiting_ready())
+            .init_resource::<Messages<OpenOblivionSubmenu>>()
+            .init_resource::<Messages<nvf_play::menu::OpenInventory>>()
+            .insert_resource(OblDesktopUiAid {
+                pending: vec![(2.0, "alchemy".to_string())],
+            })
+            .add_systems(Update, run_obl_desktop_ui_aid);
+
+        // Advance virtual time well past 2.0s while WAIT_READY has not started AidTime.
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(Duration::from_secs_f32(10.0));
+        app.update();
+        assert_eq!(
+            app.world().resource::<OblDesktopUiAid>().pending.len(),
+            1,
+            "NVF_PLAY_TEST_OBL_UI must not fire before AidTime::world_secs() starts"
+        );
+        assert!(app
+            .world_mut()
+            .resource_mut::<Messages<OpenOblivionSubmenu>>()
+            .drain()
+            .next()
+            .is_none());
+
+        // Mark world ready at 10.0s -> world_secs() starts from 0.0s. At +1.0s it still waits.
+        app.world_mut().resource_mut::<WorldAidClock>().ready(10.0);
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(Duration::from_secs_f32(1.0));
+        app.update();
+        assert_eq!(app.world().resource::<OblDesktopUiAid>().pending.len(), 1);
+
+        // At +2.5s post-ready, alchemy fires cleanly on the shared AidTime clock.
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(Duration::from_secs_f32(1.5));
+        app.update();
+        assert!(app.world().resource::<OblDesktopUiAid>().pending.is_empty());
+        assert!(matches!(
+            app.world_mut()
+                .resource_mut::<Messages<OpenOblivionSubmenu>>()
+                .drain()
+                .next(),
+            Some(OpenOblivionSubmenu::Alchemy { .. })
+        ));
     }
 }

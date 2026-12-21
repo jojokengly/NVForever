@@ -704,7 +704,7 @@ fn tick_oblivion_ai(
             });
             info!(
                 "oblivion_ai: package activation actor=0x{:08X} target=0x{:08X} -> {:?}",
-                actor_id.0, target_ref.0, res.is_ok()
+                actor_id.0, target_ref.0, res.as_ref().map(|_| "ok")
             );
         }
     }
