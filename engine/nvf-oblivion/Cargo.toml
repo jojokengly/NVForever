@@ -11,6 +11,7 @@ bevy.workspace = true
 fnv-combat.workspace = true
 fnv-esm.workspace = true
 fnv-game.workspace = true
+fnv-install.workspace = true
 fnv-nav.workspace = true
 fnv-oblivion.workspace = true
 fnv-phys.workspace = true

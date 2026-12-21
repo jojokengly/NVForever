@@ -94,6 +94,8 @@ pub(crate) fn reset_runtime(world: &mut World) {
     reset_res::<OblivionActiveArrows>(world);
     reset_res::<OblivionMagicRuntime>(world);
     reset_res::<OblivionMagicActorEffects>(world);
+    reset_res::<crate::navmesh::OblivionRuntimeNavCache>(world);
+    crate::navmesh::clear_shared_nav_cache();
     if let Some(mut menu) = world.get_resource_mut::<crate::oblivion_menu::OblivionMenuState>() {
         menu.active_spell = None;
     }

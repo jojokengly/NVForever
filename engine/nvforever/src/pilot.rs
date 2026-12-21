@@ -2252,14 +2252,20 @@ fn walk_inner(
                 }
             }
         }
+        let openable_doors: Vec<u32> = if grid.is_some() {
+            let loaded: Vec<u32> = h.phys.ref_cell.keys().copied().collect();
+            h.game(|g| nvf_oblivion::pilot::collect_openable_doors_from_refs(g, loaded))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         // No walk without them: the way with the navmesh's drops and climbs (ledge links),
         // as a player jumps down a ledge. Lonesome Road's Divide is ten walkable areas
         // joined by ledges: from its east door to the Temple of the Union none other leads.
-        let route = |goal, params: &fnv_nav::PathParams| match grid {
-            Some(g) => nvf_oblivion::pilot::route(g, here, goal, params, &nav.graph),
-            None => nav.graph.find_path(here, goal, params),
-        };
-        let found = match route(w.goal, &params) {
+        let found = match match grid {
+            Some(g) => nvf_oblivion::pilot::route_with_mode(g, here, w.goal, &params, &nav.graph, h.phys, None, &openable_doors).map(|(path, _)| path),
+            None => nav.graph.find_path(here, w.goal, &params),
+        } {
             Err(e) if grid.is_some() => Err(e),
             Err(e) => match nav.graph.find_path(here, w.goal, &fnv_nav::PathParams { ledges: true, ..params.clone() }) {
                 Ok(path) => {
@@ -2336,7 +2342,10 @@ fn walk_inner(
                 // Through a locked door, perhaps: then up to that door, as a player goes.
                 let mut forced = params.clone();
                 forced.open_locked = true;
-                match route(w.goal, &forced) {
+                match match grid {
+                    Some(g) => nvf_oblivion::pilot::route_with_mode(g, here, w.goal, &forced, &nav.graph, h.phys, None, &openable_doors).map(|(path, _)| path),
+                    None => nav.graph.find_path(here, w.goal, &forced),
+                } {
                     // A long way up to the locked door: its stretch out of doors before the
                     // door is cut short as any long way is (from Goodsprings to the Nellis
                     // gate the player walked it all, fighting all the way).
@@ -2562,7 +2571,10 @@ fn walk_inner(
                 let (leg, next, of) = w.follower.as_ref().map_or((0, 0, 0), |f| (f.leg, f.next, f.path.legs.get(f.leg).map_or(0, |l| l.points.len())));
                 info!("pilot: step {}: walking: at ({:.0}, {:.0}, {:.0}), leg {leg} point {next} of {of} at ({:.0}, {:.0}, {:.0}), {:.0} units on (movement locked {}, a menu {}, forward {:.1}, heading off by {:.2})", p.i, feet[0], feet[1], feet[2], target[0], target[1], target[2], hdist(feet, target), h.locks.movement, h.in_menu, h.intent.forward, heading_delta(h.player.heading, heading_of(dir)));
             }
-            let want = heading_of(dir);
+            let mut want = heading_of(dir);
+            if grid.is_some() {
+                let _ = nvf_oblivion::pilot::steer_pilot_walk(feet, dir, target, h.phys, &[], &w.dodge, p.now, h.intent, &mut want);
+            }
             h.player.heading = turn_towards(h.player.heading, want, TURN_RATE * h.dt);
             h.player.pitch = turn_towards(h.player.pitch, 0.0, TURN_RATE * h.dt);
             if heading_delta(h.player.heading, want).abs() < 0.7 {
@@ -7332,8 +7344,10 @@ fn say_info_route(h: &mut Hands, to: Place) -> bool {
     }).unwrap_or_default();
     let mut params = fnv_nav::PathParams { opens_doors: true, keys, open_doors, ..Default::default() };
     if let Some(grid) = &nav.pathgrids {
+        let loaded: Vec<u32> = h.phys.ref_cell.keys().copied().collect();
+        let openable = h.game(|g| nvf_oblivion::pilot::collect_openable_doors_from_refs(g, loaded)).unwrap_or_default();
         h.game(|g| nvf_oblivion::pilot::exclude_disabled(grid, &nav.graph, &g.world, &[], &mut params));
-        return nvf_oblivion::pilot::route(grid, h.here(), to, &params, &nav.graph).is_ok();
+        return nvf_oblivion::pilot::route_with_mode(grid, h.here(), to, &params, &nav.graph, h.phys, None, &openable).is_ok();
     }
     nav.graph.find_path(h.here(), to, &params).is_ok_and(|path| path.goal_snap <= NEAR_TARGET)
 }

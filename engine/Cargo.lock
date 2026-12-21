@@ -5901,6 +5901,7 @@ dependencies = [
  "fnv-combat",
  "fnv-esm",
  "fnv-game",
+ "fnv-install",
  "fnv-nav",
  "fnv-nif",
  "fnv-oblivion",

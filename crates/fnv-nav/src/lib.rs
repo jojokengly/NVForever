@@ -27,6 +27,7 @@ pub mod path;
 pub mod pathgrid;
 mod reach;
 pub mod record;
+pub mod runtime_navmesh;
 pub mod runtime_patch;
 
 pub use follow::{Follower, SkipCandidate, Steer, WalkEvent, Walker};
@@ -35,6 +36,9 @@ pub use graph::{CoverEdge, NavGraph, Space};
 pub use load::NavRecords;
 pub use path::{DoorStop, Leg, LedgeHop, Path, PathError, PathParams, Place};
 pub use record::{DoorLink, EdgeLink, NavInfoMap, NavMeshRecord, Triangle};
+pub use runtime_navmesh::{
+    BakeConfig, NavSpanNode, OblivionNavMode, RuntimeNavMesh, RuntimeNavPath, SurfaceHit,
+};
 pub use runtime_patch::{RuntimeNavRegion, MAX_RUNTIME_REGION_TRIS, MIN_WALKABLE_NORMAL_Z};
 
 #[cfg(test)]

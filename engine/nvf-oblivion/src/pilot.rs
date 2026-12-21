@@ -382,6 +382,313 @@ pub fn route(
     Ok(path)
 }
 
+/// Collects regular openable (non-secret) `DOOR` reference FormIDs currently loaded in
+/// `phys` so `Hybrid` LOS string-pulling and `RuntimeNavMesh` baking route cleanly up to
+/// and through interior/exterior doorways while keeping secret walls solid until activated.
+pub fn collect_openable_doors(game: &Game<'_>, phys: &nvf_play::phys::PhysState) -> Vec<u32> {
+    collect_openable_doors_from_refs(game, phys.ref_cell.keys().copied())
+}
+
+/// Borrow-friendly variant of [`collect_openable_doors`] for callers holding `phys` separately.
+pub fn collect_openable_doors_from_refs(
+    game: &Game<'_>,
+    loaded_refs: impl IntoIterator<Item = u32>,
+) -> Vec<u32> {
+    if !game.is_oblivion() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for ref_id in loaded_refs {
+        if secret_door(game, ref_id) {
+            continue;
+        }
+        let Some(r) = game.world.placed.get(FormId(ref_id)) else {
+            continue;
+        };
+        if game.world.forms.sig(r.base) == Some(*b"DOOR") {
+            out.push(ref_id);
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+/// Plans an Oblivion pilot route using the currently active [`crate::nav::OblivionNavMode`],
+/// returning `(Path, route_source_tag)` and emitting telemetry on the active backend.
+///
+/// When `nav_cache` is `None`, automatically shares the process-wide
+/// [`crate::navmesh::with_shared_nav_cache`] instance.
+#[allow(clippy::too_many_arguments)]
+pub fn route_with_mode(
+    grid: &fnv_nav::pathgrid::PathGrids,
+    from: Place,
+    goal: Place,
+    params: &fnv_nav::PathParams,
+    nav: &fnv_nav::NavGraph,
+    phys: &mut nvf_play::phys::PhysState,
+    nav_cache: Option<&mut crate::navmesh::OblivionRuntimeNavCache>,
+    exclude_refs: &[u32],
+) -> Result<(fnv_nav::Path, &'static str), fnv_nav::PathError> {
+    let mode = crate::nav::current_oblivion_nav_mode();
+    let res = match nav_cache {
+        Some(cache) => route_for_mode(mode, grid, from, goal, params, nav, phys, Some(cache), exclude_refs),
+        None => crate::navmesh::with_shared_nav_cache(|cache| {
+            route_for_mode(mode, grid, from, goal, params, nav, phys, Some(cache), exclude_refs)
+        }),
+    };
+    if let Ok((ref path, src)) = res {
+        let pts: usize = path.legs.iter().map(|l| l.points.len()).sum();
+        info!(
+            "oblivion nav: mode={} source={} space={:?} legs={} pts={} dist={:.0}",
+            mode.cli_name(),
+            src,
+            from.space,
+            path.legs.len(),
+            pts,
+            path.length
+        );
+    }
+    res
+}
+
+/// Deterministic mode-explicit version of [`route_with_mode`] for head-to-head tests and trials.
+#[allow(clippy::too_many_arguments)]
+pub fn route_for_mode(
+    mode: crate::nav::OblivionNavMode,
+    grid: &fnv_nav::pathgrid::PathGrids,
+    from: Place,
+    goal: Place,
+    params: &fnv_nav::PathParams,
+    nav: &fnv_nav::NavGraph,
+    phys: &mut nvf_play::phys::PhysState,
+    nav_cache: Option<&mut crate::navmesh::OblivionRuntimeNavCache>,
+    exclude_refs: &[u32],
+) -> Result<(fnv_nav::Path, &'static str), fnv_nav::PathError> {
+    use crate::nav::OblivionNavMode;
+    match mode {
+        OblivionNavMode::ClassicPgrd => route(grid, from, goal, params, nav).map(|p| (p, "classic_pgrd")),
+        OblivionNavMode::Hybrid => {
+            let has_phys = phys.world.fixed_bounds().is_some();
+            match route(grid, from, goal, params, nav) {
+                Ok(mut path) => {
+                    if has_phys {
+                        if let Some(leg0) = path.legs.first_mut() {
+                            if leg0.space == from.space && leg0.points.len() > 2 {
+                                leg0.points = crate::steering::shortcut_waypoints(
+                                    phys,
+                                    &leg0.points,
+                                    exclude_refs,
+                                );
+                                path.length = path
+                                    .legs
+                                    .iter()
+                                    .flat_map(|l| l.points.windows(2))
+                                    .map(|w| separation(
+                                        Place { space: from.space, pos: w[0] },
+                                        Place { space: from.space, pos: w[1] },
+                                    ))
+                                    .sum();
+                            }
+                        }
+                    }
+                    Ok((path, "hybrid"))
+                }
+                Err(err @ (fnv_nav::PathError::NoTriangle { .. } | fnv_nav::PathError::Unreachable { .. })) => {
+                    hybrid_off_grid_bridge(grid, from, goal, params, nav, phys, nav_cache, exclude_refs, err)
+                }
+                Err(err) => Err(err),
+            }
+        }
+        OblivionNavMode::RuntimeNavMesh => {
+            let has_phys = phys.world.fixed_bounds().is_some();
+            if has_phys {
+                if let Some(cache) = nav_cache {
+                    if let Ok(res) = cache.route_multi_space(grid, nav, from, goal, params, phys, exclude_refs) {
+                        return Ok(res);
+                    }
+                }
+            }
+            route(grid, from, goal, params, nav).map(|p| (p, "classic_pgrd"))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hybrid_off_grid_bridge(
+    grid: &fnv_nav::pathgrid::PathGrids,
+    from: Place,
+    goal: Place,
+    params: &fnv_nav::PathParams,
+    nav: &fnv_nav::NavGraph,
+    phys: &mut nvf_play::phys::PhysState,
+    nav_cache: Option<&mut crate::navmesh::OblivionRuntimeNavCache>,
+    exclude_refs: &[u32],
+    orig_err: fnv_nav::PathError,
+) -> Result<(fnv_nav::Path, &'static str), fnv_nav::PathError> {
+    let has_phys = phys.world.fixed_bounds().is_some();
+    if from.space == goal.space {
+        // 1. Direct clear physics line-of-sight bridge (zero PGRD required).
+        if has_phys && crate::steering::los_walkable_clear(phys, from.pos, goal.pos, exclude_refs) {
+            let len = separation(from, goal);
+            return Ok((
+                fnv_nav::Path {
+                    legs: vec![fnv_nav::Leg {
+                        space: from.space,
+                        points: vec![from.pos, goal.pos],
+                        corridor: Vec::new(),
+                        door: None,
+                        door_stops: Vec::new(),
+                        hops: Vec::new(),
+                    }],
+                    length: len,
+                    expanded: 0,
+                    start_snap: 0.0,
+                    goal_snap: 0.0,
+                },
+                "hybrid",
+            ));
+        }
+        // 2. Local RuntimeNavMesh bridge around obstacles/pillars/stairs when PGRD is broken.
+        if has_phys {
+            if let Some(cache) = nav_cache {
+                if let Ok(res) = cache.route_in_space(from.space, from.pos, goal.pos, phys, exclude_refs, 24_000) {
+                    return Ok((
+                        fnv_nav::Path {
+                            legs: vec![fnv_nav::Leg {
+                                space: from.space,
+                                points: res.points,
+                                corridor: Vec::new(),
+                                door: None,
+                                door_stops: Vec::new(),
+                                hops: Vec::new(),
+                            }],
+                            length: res.length,
+                            expanded: res.expanded,
+                            start_snap: res.start_snap,
+                            goal_snap: res.goal_snap,
+                        },
+                        "hybrid",
+                    ));
+                }
+            }
+        }
+        // 3. Extended interior PGRD snap bridge (up to 1536u) when start/goal lies off-grid.
+        if matches!(orig_err, fnv_nav::PathError::NoTriangle { .. }) {
+            let s_snap = grid.nearest_point_in_space(from, 1536.0).unwrap_or(from);
+            let g_snap = grid.nearest_point_in_space(goal, 1536.0).unwrap_or(goal);
+            if s_snap != from || g_snap != goal {
+                if let Ok(mut path) = route(grid, s_snap, g_snap, params, nav) {
+                    if s_snap != from {
+                        path.legs[0].points.insert(0, from.pos);
+                        path.start_snap = separation(from, s_snap);
+                    }
+                    if g_snap != goal {
+                        path.legs.last_mut().unwrap().points.push(goal.pos);
+                        path.goal_snap = separation(g_snap, goal);
+                    }
+                    path.length += path.start_snap + path.goal_snap;
+                    return Ok((path, "hybrid"));
+                }
+            }
+        }
+        return Err(orig_err);
+    }
+
+    // Cross-space off-grid bridge: find portal chain and bridge Leg 0 from off-grid `from.pos`
+    // to the first load door using live physics LOS / RuntimeNavMesh.
+    if let Some(cache) = nav_cache {
+        if has_phys {
+            if let Ok((path, _)) = cache.route_multi_space(grid, nav, from, goal, params, phys, exclude_refs) {
+                return Ok((path, "hybrid"));
+            }
+        }
+    }
+    Err(orig_err)
+}
+
+/// Applies shared live physics obstacle avoidance to the Quest Pilot's walking heading and
+/// jump intent under the active [`crate::nav::OblivionNavMode`].
+///
+/// No-op in `ClassicPgrd` mode so the 2006 PGRD baseline stays 100% untouched.
+#[allow(clippy::too_many_arguments)]
+pub fn steer_pilot_walk(
+    feet: [f32; 3],
+    dir: [f32; 2],
+    target: [f32; 3],
+    phys: &mut nvf_play::phys::PhysState,
+    nearby_actors: &[[f32; 3]],
+    dodge: &Option<(f64, f32)>,
+    now: f64,
+    intent: &mut nvf_play::player::MoveIntent,
+    want_heading: &mut f32,
+) -> bool {
+    steer_pilot_walk_for_mode(
+        crate::nav::current_oblivion_nav_mode(),
+        feet,
+        dir,
+        target,
+        phys,
+        nearby_actors,
+        dodge,
+        now,
+        intent,
+        want_heading,
+    )
+}
+
+/// Mode-explicit version of [`steer_pilot_walk`] for deterministic 3-way unit testing.
+#[allow(clippy::too_many_arguments)]
+pub fn steer_pilot_walk_for_mode(
+    mode: crate::nav::OblivionNavMode,
+    feet: [f32; 3],
+    dir: [f32; 2],
+    target: [f32; 3],
+    phys: &mut nvf_play::phys::PhysState,
+    nearby_actors: &[[f32; 3]],
+    dodge: &Option<(f64, f32)>,
+    now: f64,
+    intent: &mut nvf_play::player::MoveIntent,
+    want_heading: &mut f32,
+) -> bool {
+    use crate::nav::OblivionNavMode;
+    if mode == OblivionNavMode::ClassicPgrd {
+        return false;
+    }
+    if dodge.is_some_and(|(until, _)| now < until) {
+        return false;
+    }
+    if distance(feet, target) <= 40.0 || phys.world.fixed_bounds().is_none() {
+        return false;
+    }
+    let mut exclude = Vec::new();
+    if let Some(c) = phys.player.as_ref() {
+        exclude.push(c.key());
+    }
+    let params = crate::steering::WhiskerParams {
+        reach: if mode == OblivionNavMode::Hybrid { 72.0 } else { 52.0 },
+        crowd_radius: 54.0,
+        exclude,
+        ..Default::default()
+    };
+    let preferred_side = dodge.map_or(1.0, |(_, s)| s);
+    let decision = crate::steering::steer_around_obstacles(
+        phys,
+        feet,
+        dir,
+        preferred_side,
+        nearby_actors,
+        &params,
+    );
+    if decision.suggest_jump {
+        intent.jump = true;
+    }
+    if decision.deflected {
+        *want_heading = decision.dir[0].atan2(decision.dir[1]);
+        return true;
+    }
+    false
+}
+
 fn separation(a: Place, b: Place) -> f32 {
     distance(a.pos, b.pos).hypot(a.pos[2] - b.pos[2])
 }

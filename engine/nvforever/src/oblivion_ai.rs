@@ -593,7 +593,22 @@ fn tick_oblivion_ai(
         prev_positions.insert(fid, entry.pos);
     }
 
-    // 4. Advance AI schedules, PGRD A* movement, essential recovery, chatter, and PLAYER_REF escorts.
+    // 4. Advance AI schedules, mode-aware routing (Classic PGRD / Hybrid / Runtime NavMesh),
+    //    essential recovery, chatter, and PLAYER_REF escorts.
+    let nav_mode = nvf_oblivion::nav::current_oblivion_nav_mode();
+    let active_space = location
+        .as_deref()
+        .map(|l| l.interior.map_or(fnv_nav::Space::World(l.world), fnv_nav::Space::Interior))
+        .unwrap_or(fnv_nav::Space::Interior(state.player_cell_id));
+    let openable_doors: Vec<u32> = match (
+        script.as_deref().and_then(|s| s.rt.as_ref()),
+        phys.as_deref(),
+    ) {
+        (Some(rt), Some(p)) if nav_mode != nvf_oblivion::nav::OblivionNavMode::ClassicPgrd => {
+            nvf_oblivion::pilot::collect_openable_doors(&rt.game, p)
+        }
+        _ => Vec::new(),
+    };
     {
         let controls = |id| {
             script.as_deref().and_then(|s| s.rt.as_ref()).map_or((false, false), |rt| {
@@ -605,7 +620,18 @@ fn tick_oblivion_ai(
                 (frozen, run)
             })
         };
-        step_scripted_ai(&mut state, dt, controls);
+        nvf_oblivion::navmesh::with_shared_nav_cache(|cache| {
+            step_scripted_ai_with_nav(
+                &mut state,
+                dt,
+                controls,
+                nav_mode,
+                active_space,
+                phys.as_deref_mut(),
+                Some(cache),
+                &openable_doors,
+            );
+        });
     }
 
     // 4b. Consume pending cross-door escort transitions, combat dispositions,
@@ -773,9 +799,15 @@ fn tick_oblivion_ai(
         }
     }
 
-    // 5. Push stepped PGRD A* / combat movement back into live Bevy Transform, Locomotion,
+    // 5. Push stepped mode-aware movement back into live Bevy Transform, Locomotion,
     //    AND commit authoritative position/heading back to SimState.
     let player_pos = state.player_pos;
+    let live_actor_poses: Vec<(FormId, u32, [f32; 3])> = state
+        .npcs
+        .values()
+        .filter(|n| !n.is_dead)
+        .map(|n| (n.form_id, n.cell_id, n.pos))
+        .collect();
     for (rig, _, parent, mut transform, mut locomotion) in actors.iter_mut() {
         let fid = FormId(rig.reference);
         if fid == FormId::PLAYER_REF {
@@ -800,31 +832,17 @@ fn tick_oblivion_ai(
         let Some(&prev_pos) = prev_positions.get(&fid) else {
             continue;
         };
-        let mut dx = npc.pos[0] - prev_pos[0];
-        let mut dy = npc.pos[1] - prev_pos[1];
-        let mut horiz = (dx * dx + dy * dy).sqrt();
-        // Obstacle steering during close combat pursuit: if a waist-high forward ray hits a
-        // solid pillar/wall within 48 units, deflect smoothly around it instead of snagging.
-        if npc.combat_target_player && horiz > 0.05 {
-            if let Some(p) = phys.as_deref_mut() {
-                let dir = [dx / horiz, dy / horiz, 0.0];
-                let origin = [prev_pos[0], prev_pos[1], prev_pos[2] + 56.0];
-                let filter = fnv_phys::Filter { no_actors: true, ..Default::default() };
-                if p.ray(origin, dir, 48.0, filter.clone()).is_some() {
-                    let sign = if fid.0 & 1 == 0 { 1.0_f32 } else { -1.0_f32 };
-                    let (s, c) = (sign * 1.05_f32).sin_cos();
-                    let sx = dir[0] * c - dir[1] * s;
-                    let sy = dir[0] * s + dir[1] * c;
-                    if p.ray(origin, [sx, sy, 0.0], 48.0, filter).is_none() {
-                        npc.pos[0] = prev_pos[0] + sx * horiz;
-                        npc.pos[1] = prev_pos[1] + sy * horiz;
-                        dx = npc.pos[0] - prev_pos[0];
-                        dy = npc.pos[1] - prev_pos[1];
-                        horiz = dx.hypot(dy);
-                    }
-                }
-            }
+        if let Some(p) = phys.as_deref_mut() {
+            let nearby: Vec<[f32; 3]> = live_actor_poses
+                .iter()
+                .filter(|&&(oid, cid, _)| oid != fid && cid == npc.cell_id)
+                .map(|&(_, _, pos)| pos)
+                .collect();
+            let _ = apply_npc_live_steering(nav_mode, npc, prev_pos, p, &nearby);
         }
+        let dx = npc.pos[0] - prev_pos[0];
+        let dy = npc.pos[1] - prev_pos[1];
+        let horiz = (dx * dx + dy * dy).sqrt();
         if horiz > 0.05 && dt.is_finite() && dt > 1e-4 && npc.unconscious_timer <= 0.0 {
             let Ok(cell) = globals.get(parent.parent()) else { continue };
             // Ground NPC feet smoothly on stairs/floors so stepping down stairwells never floats or clips.

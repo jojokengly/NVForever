@@ -1037,6 +1037,9 @@ struct Args {
     /// Use discovered Tamriel settlements on long pilot walks.
     #[arg(long, requires = "pilot_mode")]
     pilot_fast_travel: bool,
+    /// Oblivion navigation backend override (`classic`, `hybrid`, or `navmesh`; Oblivion only).
+    #[arg(long, value_name = "MODE", value_parser = nvf_oblivion::nav::parse_cli_nav_mode)]
+    oblivion_nav_mode: Option<nvf_oblivion::nav::OblivionNavMode>,
     /// Run bounded 60 Hz simulation ticks at the requested pilot speed (1 to 24).
     #[arg(long, requires = "pilot_mode", value_parser = pilot_frame::parse_speed)]
     pilot_speed: Option<f64>,
@@ -3383,6 +3386,9 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         }
         nvf_oblivion::oblivion_functional_probe::install_materials::<water::WaterMaterial, tree::LeafMaterial, grass::GrassMaterial, grass::GrassInstancedMaterial, sky::SkyDome, sky::MoonDisc, terrain::TerrainMaterial, lod::LodState, sky::SkyState, anim_sounds::PlayerFootstep>(
             &mut app, |m|m.extension.count, |l|(l.chunks,l.gen_pending()), |p|usize::from(wind_dust::precipitation_falls(p)));
+        if is_oblivion {
+            nvf_oblivion::nav::apply_startup_nav_mode(args.oblivion_nav_mode);
+        }
         app.add_plugins(nvf_play::PlayPlugin(data))
             .add_plugins(nvf_oblivion::OblivionPlayPlugin)
             .init_resource::<world::ZeroEspClimateBackup>()

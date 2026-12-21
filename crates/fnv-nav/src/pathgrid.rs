@@ -238,6 +238,27 @@ impl PathGrids {
         })
     }
 
+    /// Directed, usable load door edges `(from_space, to_space, DoorEdge)` for cross-space
+    /// portal planning in `Hybrid` and `RuntimeNavMesh` modes.
+    pub fn portal_edges<'a>(
+        &'a self,
+        p: &'a PathParams,
+        nav: &'a NavGraph,
+    ) -> impl Iterator<Item = (Space, Space, DoorEdge)> + 'a {
+        self.doors.iter().flat_map(move |(&i, doors)| {
+            let from_space = self.nodes[i].space;
+            doors
+                .iter()
+                .filter(move |d| Self::allowed(d, p, nav))
+                .map(move |&d| (from_space, self.nodes[d.to as usize].space, d))
+        })
+    }
+
+    /// Nearest enabled `PGRD` point in `q.space` within `max_radius` game units.
+    pub fn nearest_point_in_space(&self, q: Place, max_radius: f32) -> Option<Place> {
+        self.nearest(q, max_radius, |_| true).map(|i| self.nodes[i])
+    }
+
     /// Dijkstra with no geometric heuristic across load doors. Legs begin at the
     /// actual feet / XTEL landing so the follower walks the approach to node zero.
     pub fn route(

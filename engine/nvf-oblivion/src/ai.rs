@@ -168,6 +168,11 @@ pub struct OblivionNpcAiState {
     /// to walk toward and the destination `(cell_id, pos)` on the other side.
     pub cross_cell_door_pos: Option<[f32; 3]>,
     pub cross_cell_dest: Option<(u32, [f32; 3])>,
+    /// Persistent lateral obstacle-avoidance commitment (`+1.0` / `-1.0`) for `Hybrid` steering.
+    pub nav_steer_side: f32,
+    /// Telemetry tag of the navigation backend that produced the active route
+    /// (`"classic_pgrd"`, `"hybrid"`, or `"runtime_navmesh"`).
+    pub last_route_source: &'static str,
 }
 
 impl Default for OblivionNpcAiState {
@@ -218,6 +223,8 @@ impl Default for OblivionNpcAiState {
             has_heading: false,
             cross_cell_door_pos: None,
             cross_cell_dest: None,
+            nav_steer_side: 1.0,
+            last_route_source: "classic_pgrd",
         }
     }
 }
@@ -547,6 +554,117 @@ pub fn plan_pgrd_route(grid: &PathGrid, from: [f32; 3], to: [f32; 3]) -> Option<
     grid.find_path(from, to)
 }
 
+/// Plans an NPC route in `cell_id`/`space` using the selected [`crate::nav::OblivionNavMode`].
+///
+/// Returns `(waypoints, route_source_tag)` where `route_source_tag` is `"classic_pgrd"`,
+/// `"hybrid"`, or `"runtime_navmesh"` for live telemetry and tests.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_npc_route_with_mode(
+    mode: crate::nav::OblivionNavMode,
+    grid: Option<&PathGrid>,
+    space: fnv_nav::Space,
+    from: [f32; 3],
+    to: [f32; 3],
+    phys: Option<&mut nvf_play::phys::PhysState>,
+    nav_cache: Option<&mut crate::navmesh::OblivionRuntimeNavCache>,
+    exclude_refs: &[u32],
+) -> (Option<Vec<[f32; 3]>>, &'static str) {
+    use crate::nav::OblivionNavMode;
+    match mode {
+        OblivionNavMode::ClassicPgrd => (
+            grid.and_then(|g| plan_pgrd_route(g, from, to)),
+            "classic_pgrd",
+        ),
+        OblivionNavMode::Hybrid => {
+            let pgrd = grid.and_then(|g| plan_pgrd_route(g, from, to));
+            let Some(phys) = phys else {
+                return (pgrd, "hybrid");
+            };
+            let has_phys = phys.world.fixed_bounds().is_some();
+            if let Some(pts) = pgrd {
+                let smoothed = if has_phys {
+                    crate::steering::shortcut_waypoints(phys, &pts, exclude_refs)
+                } else {
+                    pts
+                };
+                return (Some(smoothed), "hybrid");
+            }
+            if has_phys {
+                // Off-grid or missing-PGRD bridge: direct walkable LOS or local RuntimeNavMesh.
+                if crate::steering::los_walkable_clear(phys, from, to, exclude_refs) {
+                    return (Some(vec![from, to]), "hybrid");
+                }
+                if let Some(cache) = nav_cache {
+                    if let Ok(res) = cache.route_in_space(space, from, to, phys, exclude_refs, 18_000) {
+                        return (Some(res.points), "hybrid");
+                    }
+                }
+            }
+            (None, "hybrid")
+        }
+        OblivionNavMode::RuntimeNavMesh => {
+            if let (Some(phys), Some(cache)) = (phys, nav_cache) {
+                if phys.world.fixed_bounds().is_some() {
+                    if let Ok(res) = cache.route_in_space(space, from, to, phys, exclude_refs, 24_000) {
+                        return (Some(res.points), "runtime_navmesh");
+                    }
+                }
+            }
+            // Fallback when live physics collision for the cell isn't streamed in yet.
+            (
+                grid.and_then(|g| plan_pgrd_route(g, from, to)),
+                "classic_pgrd",
+            )
+        }
+    }
+}
+
+/// Applies live physics whisker obstacle avoidance and NPC crowd separation to an NPC's
+/// stepped horizontal motion `prev_pos -> npc.pos` under the active [`crate::nav::OblivionNavMode`].
+///
+/// - `ClassicPgrd`: no-op (faithful 2006 PGRD baseline).
+/// - `Hybrid`: full multi-whisker avoidance around pillars, furniture, doorframes, rocks,
+///   and crowding NPCs.
+/// - `RuntimeNavMesh`: lighter dynamic clearance guard for crowding NPCs and tight corners.
+pub fn apply_npc_live_steering(
+    mode: crate::nav::OblivionNavMode,
+    npc: &mut OblivionNpcAiState,
+    prev_pos: [f32; 3],
+    phys: &mut nvf_play::phys::PhysState,
+    nearby_actors: &[[f32; 3]],
+) -> bool {
+    use crate::nav::OblivionNavMode;
+    if mode == OblivionNavMode::ClassicPgrd {
+        return false;
+    }
+    let dx = npc.pos[0] - prev_pos[0];
+    let dy = npc.pos[1] - prev_pos[1];
+    let horiz = dx.hypot(dy);
+    if !horiz.is_finite() || horiz <= 0.05 {
+        return false;
+    }
+    let params = crate::steering::WhiskerParams {
+        reach: if mode == OblivionNavMode::Hybrid { 64.0 } else { 44.0 },
+        crowd_radius: 56.0,
+        ..Default::default()
+    };
+    let decision = crate::steering::steer_around_obstacles(
+        phys,
+        prev_pos,
+        [dx / horiz, dy / horiz],
+        npc.nav_steer_side,
+        nearby_actors,
+        &params,
+    );
+    npc.nav_steer_side = decision.side_bias;
+    if decision.deflected {
+        npc.pos[0] = prev_pos[0] + decision.dir[0] * horiz;
+        npc.pos[1] = prev_pos[1] + decision.dir[1] * horiz;
+        return true;
+    }
+    false
+}
+
 /// Enables or disables all `PGRD` pathgrid points linked to `reference` via `PGRL`.
 #[allow(dead_code)]
 pub fn toggle_linked_pathpoints(grid: &mut PathGrid, reference: u32, enabled: bool) -> usize {
@@ -863,6 +981,53 @@ pub fn step_scripted_ai(
     dt: f32,
     controls: impl Fn(FormId) -> (bool, bool),
 ) {
+    step_scripted_ai_with_planner(state, dt, controls, |grids, cell_id, from, to| {
+        (
+            grids.get(&cell_id).and_then(|g| plan_pgrd_route(g, from, to)),
+            "classic_pgrd",
+        )
+    });
+}
+
+/// Steps Oblivion Radiant AI using the active [`crate::nav::OblivionNavMode`] (`ClassicPgrd`,
+/// `Hybrid`, or `RuntimeNavMesh`), sharing live physics & Runtime NavMesh cache with the host.
+#[allow(clippy::too_many_arguments)]
+pub fn step_scripted_ai_with_nav(
+    state: &mut OblivionAiSystemState,
+    dt: f32,
+    controls: impl Fn(FormId) -> (bool, bool),
+    mode: crate::nav::OblivionNavMode,
+    active_space: fnv_nav::Space,
+    mut phys: Option<&mut nvf_play::phys::PhysState>,
+    mut nav_cache: Option<&mut crate::navmesh::OblivionRuntimeNavCache>,
+    exclude_refs: &[u32],
+) {
+    step_scripted_ai_with_planner(state, dt, controls, |grids, cell_id, from, to| {
+        let grid = grids.get(&cell_id);
+        let space = match active_space {
+            fnv_nav::Space::Interior(c) if c == cell_id => active_space,
+            fnv_nav::Space::World(_) => active_space,
+            _ => fnv_nav::Space::Interior(cell_id),
+        };
+        plan_npc_route_with_mode(
+            mode,
+            grid,
+            space,
+            from,
+            to,
+            phys.as_deref_mut(),
+            nav_cache.as_deref_mut(),
+            exclude_refs,
+        )
+    });
+}
+
+fn step_scripted_ai_with_planner(
+    state: &mut OblivionAiSystemState,
+    dt: f32,
+    controls: impl Fn(FormId) -> (bool, bool),
+    mut plan_route: impl FnMut(&BTreeMap<u32, PathGrid>, u32, [f32; 3], [f32; 3]) -> (Option<Vec<[f32; 3]>>, &'static str),
+) {
     state.pending_dispositions.clear();
     state.pending_escort_transitions.clear();
     state.pending_completed_packages.clear();
@@ -949,14 +1114,12 @@ pub fn step_scripted_ai(
                     }
                 } else {
                     if npc.combat_repath_cooldown <= 0.0 || npc.path_waypoints.is_empty() {
-                        let route = if p_horiz > 220.0 {
-                            state
-                                .pathgrids
-                                .get(&npc.cell_id)
-                                .and_then(|grid| plan_pgrd_route(grid, npc.pos, state.player_pos))
+                        let (route, src) = if p_horiz > 220.0 {
+                            plan_route(&state.pathgrids, npc.cell_id, npc.pos, state.player_pos)
                         } else {
-                            None
+                            (None, npc.last_route_source)
                         };
+                        npc.last_route_source = src;
                         let mut waypoints = route.unwrap_or_else(|| vec![state.player_pos]);
                         if waypoints
                             .last()
@@ -998,10 +1161,9 @@ pub fn step_scripted_ai(
                 && p_dist_sq <= GUARD_ARREST_PURSUIT_DISTANCE * GUARD_ARREST_PURSUIT_DISTANCE
                 && (npc.path_waypoints.is_empty() || npc.combat_repath_cooldown <= 0.0)
             {
-                let planned = state
-                    .pathgrids
-                    .get(&npc.cell_id)
-                    .and_then(|grid| plan_pgrd_route(grid, npc.pos, state.player_pos));
+                let (planned, src) =
+                    plan_route(&state.pathgrids, npc.cell_id, npc.pos, state.player_pos);
+                npc.last_route_source = src;
                 let mut waypoints = planned.unwrap_or_else(|| vec![state.player_pos]);
                 if waypoints
                     .last()
@@ -1048,10 +1210,9 @@ pub fn step_scripted_ai(
                 state.pending_escort_transitions.push((id, from_cell, to_cell));
                 npc.cell_id = to_cell;
                 npc.needs_door_follow = false;
-                let route = state
-                    .pathgrids
-                    .get(&to_cell)
-                    .and_then(|grid| plan_pgrd_route(grid, npc.pos, target_pos));
+                let (route, src) =
+                    plan_route(&state.pathgrids, to_cell, npc.pos, target_pos);
+                npc.last_route_source = src;
                 if let Some(waypoints) = route {
                     npc.path_waypoints = waypoints;
                     npc.waypoint_idx = 0;
@@ -1068,11 +1229,10 @@ pub fn step_scripted_ai(
                 let dz = target_pos[2] - npc.pos[2];
                 let dist_sq = dx * dx + dy * dy + dz * dz;
                 if dist_sq.is_finite() && dist_sq > 160.0 * 160.0 {
-                    if let Some(waypoints) = state
-                        .pathgrids
-                        .get(&npc.cell_id)
-                        .and_then(|grid| plan_pgrd_route(grid, npc.pos, target_pos))
-                    {
+                    let (planned, src) =
+                        plan_route(&state.pathgrids, npc.cell_id, npc.pos, target_pos);
+                    npc.last_route_source = src;
+                    if let Some(waypoints) = planned {
                         npc.path_waypoints = waypoints;
                         npc.waypoint_idx = 0;
                     } else {
@@ -1103,10 +1263,9 @@ pub fn step_scripted_ai(
                     let flen = fx.hypot(fy);
                     let (ux, uy) = if flen > 1e-3 { (fx / flen, fy / flen) } else { (1.0, 0.0) };
                     let dest = [npc.pos[0] + ux * 384.0, npc.pos[1] + uy * 384.0, npc.pos[2]];
-                    let planned = state
-                        .pathgrids
-                        .get(&npc.cell_id)
-                        .and_then(|grid| plan_pgrd_route(grid, npc.pos, dest));
+                    let (planned, src) =
+                        plan_route(&state.pathgrids, npc.cell_id, npc.pos, dest);
+                    npc.last_route_source = src;
                     npc.path_waypoints = planned.unwrap_or_else(|| vec![dest]);
                     npc.waypoint_idx = 0;
                 } else if active_pkg == Some(OblivionPackageType::Ambush) {
@@ -1118,10 +1277,9 @@ pub fn step_scripted_ai(
                             let horiz = (dest[0] - npc.pos[0]).hypot(dest[1] - npc.pos[1]);
                             let dz = (dest[2] - npc.pos[2]).abs();
                             if horiz > WAYPOINT_ARRIVAL_RADIUS || dz > 64.0 {
-                                let planned = state
-                                    .pathgrids
-                                    .get(&npc.cell_id)
-                                    .and_then(|grid| plan_pgrd_route(grid, npc.pos, dest));
+                                let (planned, src) =
+                                    plan_route(&state.pathgrids, npc.cell_id, npc.pos, dest);
+                                npc.last_route_source = src;
                                 let mut waypoints = planned.unwrap_or_else(|| vec![dest]);
                                 if waypoints
                                     .last()
@@ -1151,10 +1309,9 @@ pub fn step_scripted_ai(
                                 && dist_sq > WAYPOINT_ARRIVAL_RADIUS.powi(2)
                                 && !(horiz <= WAYPOINT_ARRIVAL_RADIUS && dz.abs() <= 64.0)
                             {
-                                let planned = state
-                                    .pathgrids
-                                    .get(&npc.cell_id)
-                                    .and_then(|grid| plan_pgrd_route(grid, npc.pos, dest));
+                                let (planned, src) =
+                                    plan_route(&state.pathgrids, npc.cell_id, npc.pos, dest);
+                                npc.last_route_source = src;
                                 let mut waypoints = planned.unwrap_or_else(|| vec![dest]);
                                 // Ensure the final authored target coordinate is reached even when
                                 // the nearest PGRD node sits slightly short of the marker/switch.
@@ -1182,10 +1339,9 @@ pub fn step_scripted_ai(
                                     state.pending_door_transitions.push((id, dest_cell, dest_pos));
                                 }
                             } else {
-                                let planned = state
-                                    .pathgrids
-                                    .get(&npc.cell_id)
-                                    .and_then(|grid| plan_pgrd_route(grid, npc.pos, door_pos));
+                                let (planned, src) =
+                                    plan_route(&state.pathgrids, npc.cell_id, npc.pos, door_pos);
+                                npc.last_route_source = src;
                                 let mut waypoints = planned.unwrap_or_else(|| vec![door_pos]);
                                 if waypoints
                                     .last()
@@ -1204,7 +1360,10 @@ pub fn step_scripted_ai(
                         .wrapping_mul(0x9E37_79B9_7F4A_7C15)
                         ^ u64::from(id.0);
                     if let Some(dest) = pick_pgrd_wander_destination(grid, npc.pos, seed) {
-                        if let Some(waypoints) = plan_pgrd_route(grid, npc.pos, dest) {
+                        let (planned, src) =
+                            plan_route(&state.pathgrids, npc.cell_id, npc.pos, dest);
+                        npc.last_route_source = src;
+                        if let Some(waypoints) = planned {
                             npc.path_waypoints = waypoints;
                             npc.waypoint_idx = 0;
                         }
@@ -2066,6 +2225,8 @@ fn wall_open(group: Option<&str>, stage: i32) -> bool {
 pub(crate) fn sync_prison_wall(
     script: Option<bevy::prelude::Res<nvf_play::script::ScriptState>>,
     phys: Option<bevy::prelude::ResMut<nvf_play::phys::PhysState>>,
+    location: Option<bevy::prelude::Res<nvf_play::Location>>,
+    mut nav_cache: Option<bevy::prelude::ResMut<crate::navmesh::OblivionRuntimeNavCache>>,
 ) {
     let Some(rt) = script.as_deref().and_then(|s| s.rt.as_ref()) else {
         return;
@@ -2075,11 +2236,13 @@ pub(crate) fn sync_prison_wall(
         return;
     }
     let game = &rt.game;
+    let mut collision_changed = false;
     // The destroyed flag survives a save even if no animation is queued.
     if phys.ref_cell.contains_key(&CRUMBLE_WALL.0)
         && release_collapsed(game, &mut phys.world, CRUMBLE_WALL)
     {
         phys.animated.remove(&CRUMBLE_WALL.0);
+        collision_changed = true;
         bevy::log::info!("CharacterGen crumble wall collision released");
     }
     for (&id, (_, group)) in game.anims.asked_all() {
@@ -2091,6 +2254,7 @@ pub(crate) fn sync_prison_wall(
         {
             if let Some(open) = super::pilot::passage_open(group) {
                 if phys.world.set_ref_solid(id.0, !open, false) > 0 {
+                    collision_changed = true;
                     bevy::log::info!("secret passage {id:?} collision changed (open={open})");
                 }
             }
@@ -2113,24 +2277,43 @@ pub(crate) fn sync_prison_wall(
                 && release_collapsed(game, &mut phys.world, id)
             {
                 phys.animated.remove(&id.0);
+                collision_changed = true;
             }
         }
     }
-    if !phys.ref_cell.contains_key(&PRISON_WALL.0) {
-        return;
+    if phys.ref_cell.contains_key(&PRISON_WALL.0) {
+        let stage = rt
+            .game
+            .quests
+            .get(&fnv_game::oblivion_chargen::QUEST_CHARACTERGEN)
+            .map_or(0, |q| q.stage());
+        let group = rt.game.anims.asked(PRISON_WALL).map(|(_, name)| name);
+        if wall_open(group, stage)
+            && phys.has_collision(PRISON_WALL.0)
+            && release_wall(&mut phys.world, group, stage)
+        {
+            phys.animated.remove(&PRISON_WALL.0);
+            collision_changed = true;
+            bevy::log::info!("CharacterGen {stage} prison wall collision released ({group:?})");
+        }
     }
-    let stage = rt
-        .game
-        .quests
-        .get(&fnv_game::oblivion_chargen::QUEST_CHARACTERGEN)
-        .map_or(0, |q| q.stage());
-    let group = rt.game.anims.asked(PRISON_WALL).map(|(_, name)| name);
-    if wall_open(group, stage)
-        && phys.has_collision(PRISON_WALL.0)
-        && release_wall(&mut phys.world, group, stage)
-    {
-        phys.animated.remove(&PRISON_WALL.0);
-        bevy::log::info!("CharacterGen {stage} prison wall collision released ({group:?})");
+    if collision_changed {
+        let space = location.as_deref().map(|loc| {
+            loc.interior
+                .map_or(fnv_nav::Space::World(loc.world), fnv_nav::Space::Interior)
+        });
+        if let Some(cache) = nav_cache.as_deref_mut() {
+            if let Some(s) = space {
+                cache.invalidate_space(s);
+            } else {
+                cache.clear();
+            }
+        }
+        if let Some(s) = space {
+            crate::navmesh::invalidate_shared_space(s);
+        } else {
+            crate::navmesh::clear_shared_nav_cache();
+        }
     }
 }
 
