@@ -8191,7 +8191,8 @@ fn answer_unwaited_box(script: &mut ScriptState, hud: &nvf_play::script_hud::Scr
             hud.box_view(boxed.message, script).buttons
         };
         let editor_id = game.data.edid_of.get(&boxed.message).map(String::as_str);
-        unwaited_box_button(boxed, editor_id, &labels)?
+        nvf_oblivion::pilot::door_answer(game, boxed, &labels).map(Some)
+            .or_else(|| unwaited_box_button(boxed, editor_id, &labels))?
     } else {
         None
     };

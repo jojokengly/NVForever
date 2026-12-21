@@ -2262,6 +2262,7 @@ fn wall_open(group: Option<&str>, stage: i32) -> bool {
 }
 
 pub(crate) fn sync_prison_wall(
+    poses: Option<bevy::prelude::Res<nvf_play::phys::ObjectPoses>>,
     script: Option<bevy::prelude::Res<nvf_play::script::ScriptState>>,
     phys: Option<bevy::prelude::ResMut<nvf_play::phys::PhysState>>,
     location: Option<bevy::prelude::Res<nvf_play::Location>>,
@@ -2284,20 +2285,24 @@ pub(crate) fn sync_prison_wall(
         collision_changed = true;
         bevy::log::info!("CharacterGen crumble wall collision released");
     }
-    for (&id, (_, group)) in game.anims.asked_all() {
-        // Secret walls can auto-close. Keep the bodies and animation intact
-        // so the reverse group restores collision on the same loaded reference.
-        if id != PRISON_WALL
-            && phys.ref_cell.contains_key(&id.0)
-            && super::pilot::secret_door(game, id.0)
+    // Prefer the clip actually playing over a queued PlayGroup. Retain
+    // script state for streamed references without a drawn rig.
+    let drawn = poses.as_deref().map(|p| &p.playing);
+    let groups = drawn.into_iter().flatten().map(|(&id, (name, _))| (FormId(id), name.as_str()))
+        .chain(game.anims.asked_all().iter()
+            .filter(|(id, _)| !drawn.is_some_and(|p| p.contains_key(&id.0)))
+            .map(|(&id, (_, name))| (id, name.as_str())));
+    for (id, group) in groups {
+        if id != PRISON_WALL && id != CRUMBLE_WALL && phys.ref_cell.contains_key(&id.0)
+            && super::pilot::animated_object(game, id)
         {
             if let Some(open) = super::pilot::passage_open(group) {
                 if phys.world.set_ref_solid(id.0, !open, false) > 0 {
                     collision_changed = true;
-                    bevy::log::info!("secret passage {id:?} collision changed (open={open})");
+                    bevy::log::info!("animated passage {id:?} collision changed (open={open})");
                 }
+                continue;
             }
-            continue;
         }
         if id == CRUMBLE_WALL || !collapsed(game, id, Some(group)) || !phys.has_collision(id.0) {
             continue;
@@ -2434,10 +2439,20 @@ fn prison_wall_nif_loses_its_real_collision_bodies_on_forward() {
 #[cfg(test)]
 #[test]
 fn secret_wall_solid_again_after_reverse_animation() {
-    let Some(path) = std::env::var_os("NVF_TEST_SECRET_WALL_NIF") else {
+    let bytes = if let Some(path) = std::env::var_os("NVF_TEST_SECRET_WALL_NIF") {
+        std::fs::read(path).unwrap()
+    } else if let Some(root) = std::env::var_os("NVF_OBLIVION_DATA") {
+        use std::path::Path;
+        nvf_assets::data::set_oblivion_game(true);
+        let assets = nvf_assets::data::GameData::open_for_plugins(
+            &Path::new(&root).join("Data"), &["Oblivion.esm"],
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/nif"),
+        ).unwrap();
+        // [observed: Oblivion.esm ACTI 00028BD7 MODL]
+        assets.read(r"meshes\Architecture\Castle\kvatch\KvatchCastlePortcullis02.NIF").unwrap()
+    } else {
         return;
     };
-    let bytes = std::fs::read(path).unwrap();
     let schema = fnv_nif::Schema::load_dir(
         &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/nif"),
     )
@@ -2464,6 +2479,8 @@ fn secret_wall_solid_again_after_reverse_animation() {
     assert!(changed > 0);
     assert_eq!(toggle(&mut world, "Forward"), 0);
     assert_eq!(toggle(&mut world, "Backward"), changed);
+    assert_eq!(toggle(&mut world, "Unequip"), changed);
+    assert_eq!(toggle(&mut world, "Close"), changed);
 }
 
 #[cfg(test)]

@@ -946,14 +946,52 @@ pub fn secret_switch(g: &Game, switch: FormId, door: u32) -> bool {
     let Some(control) = g.world.placed.get(switch) else {
         return false;
     };
-    control
-        .enable_parent
-        .is_some_and(|p| p.reference == FormId(door))
-        && g.world.forms.sig(control.base) == Some(*b"ACTI")
+    let Some(gate) = g.world.placed.get(FormId(door)) else { return false };
+    let linked = |a: FormId, b: FormId| g.world.placed.get(a).is_some_and(|r| {
+        r.linked == Some(b) || r.enable_parent.is_some_and(|p| p.reference == b)
+            || r.activate_parents.iter().any(|p| p.reference == b)
+    });
+    control.cell == gate.cell && g.world.forms.sig(control.base) == Some(*b"ACTI")
+        && (linked(switch, FormId(door)) || linked(FormId(door), switch))
         && g.data.edid_of.get(&control.base).is_some_and(|s| {
             let name = s.to_ascii_lowercase();
-            name.contains("lever") || name.contains("switch")
+            ["lever", "switch", "handle", "chain", "button", "wheel", "pull", "crank"]
+                .iter().any(|word| name.contains(word))
         })
+}
+
+pub(crate) fn animated_object(g: &Game, id: FormId) -> bool {
+    g.is_oblivion() && g.world.placed.get(id).is_some_and(|r|
+        matches!(g.world.forms.sig(r.base), Some(sig) if sig == *b"ACTI" || sig == *b"DOOR"))
+}
+
+/// [design] Leave unrelated menus and one-button notices to normal dismissal.
+/// Cycle visible non-exit replies on repeated prompts from the same reference.
+pub fn door_answer(g: &Game, state: &fnv_game::game::MessageBox, labels: &[String]) -> Option<i32> {
+    let owner = state.owner.as_deref()?;
+    let id = FormId(u32::from_str_radix(owner.strip_prefix("ref:0x")?, 16).ok()?);
+    if state.buttons <= 1 || !animated_object(g, id) { return None; }
+    let attempts = g.oblivion_scripts.messages.iter()
+        .filter(|m| m.is_box && m.owner == owner && m.buttons == labels).count().saturating_sub(1);
+    advancing_button(labels, &state.hidden, attempts)
+}
+
+fn advancing_button(labels: &[String], hidden: &[usize], attempts: usize) -> Option<i32> {
+    let choices: Vec<_> = labels.iter().enumerate().filter_map(|(i, label)| {
+        let text = label.trim().trim_end_matches(['.', '!', '?']).to_ascii_lowercase();
+        (!hidden.contains(&i) && !matches!(text.as_str(),
+            "" | "cancel" | "exit" | "leave" | "no" | "never mind" | "do nothing" | "back"))
+            .then_some(i)
+    }).collect();
+    choices.get(attempts.checked_rem(choices.len())?).and_then(|&i| i32::try_from(i).ok())
+}
+
+#[test]
+fn door_answers_skip_hidden_and_cancel() {
+    let labels = ["Cancel", "Hidden", "First", "Second"].map(String::from);
+    assert_eq!(advancing_button(&labels, &[1], 0), Some(2));
+    assert_eq!(advancing_button(&labels, &[1], 1), Some(3));
+    assert_eq!(advancing_button(&labels, &[1,2,3], 0), None);
 }
 
 pub fn secret_door(g: &Game, door: u32) -> bool {
@@ -963,7 +1001,7 @@ pub fn secret_door(g: &Game, door: u32) -> bool {
     let Some(r) = g.world.placed.get(FormId(door)) else {
         return false;
     };
-    matches!(g.world.forms.sig(r.base),Some(sig) if sig==*b"ACTI" || sig==*b"DOOR")
+    r.teleport.is_none() && animated_object(g, FormId(door))
         && g.data
             .edid_of
             .get(&r.base)
@@ -974,14 +1012,15 @@ pub fn secret_door(g: &Game, door: u32) -> bool {
 // DLCFrostcrag.esp ACTI 003EF8] Match the base across load orders.
 fn secret_base(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
-    name.contains("secretdoor")
+    name.contains("portcullis") || name.contains("drawbridge") || name.contains("gate")
+        || name.contains("secretdoor")
         || name.contains("secretwall")
         || name.contains("towerentrancewallanim")
 }
 
 pub(crate) fn passage_open(group: &str) -> Option<bool> {
     // [observed: Oblivion.esm SCPT 51AD2, 51AD4, BE432; DLCFrostcrag SCPT 003F08]
-    if group.eq_ignore_ascii_case("forward") || group.eq_ignore_ascii_case("open") {
+    if group.eq_ignore_ascii_case("unequip") || group.eq_ignore_ascii_case("forward") || group.eq_ignore_ascii_case("open") {
         Some(true)
     } else if group.eq_ignore_ascii_case("backward") || group.eq_ignore_ascii_case("close") {
         Some(false)
@@ -1501,6 +1540,32 @@ pub(crate) fn installed_routes(
     assert_eq!(g.data.edids.get("tamriel"), Some(&FormId(60)));
     for door in [0x54965, 0x16e46, 0x9382d, 0x4cb19] {
         assert!(secret_door(&g, door), "{door:x}");
+    }
+    assert!(secret_switch(&g, FormId(0x67577), 0x67575));
+    assert!(secret_door(&g, 0x28c55));
+    assert!(secret_door(&g, 0x28c58));
+    assert!(!secret_door(&g, 0x092f));
+    let lever = FormId(0x277e4);
+    let script = g.ref_script(lever).unwrap();
+    let unit = data.unit(data.scripts[&script]);
+    for door in [0x28c55, 0x28c58] {
+        assert!(unit.unit.refs.iter().any(|slot|
+            matches!(slot, fnv_script::unit::RefSlot::Form(f) if *f == door)));
+    }
+    // [observed: Oblivion.esm DarkSancWellScript 0004BCFD] Missing key
+    // gives a notice, not a selectable password.
+    {
+        let mut well_game = Game::new(data, fnv_sim::World::new(forms, refs, Default::default()), Default::default());
+        well_game.cfg.modal_message_boxes = true;
+        well_game.cfg.answer_ok_boxes = false;
+        let well = FormId(0x1e550);
+        let cell = refs.get(well).unwrap().cell.unwrap();
+        well_game.world.get(FormId::PLAYER_REF).unwrap().cell = Some(cell);
+        well_game.set_loaded([cell].into_iter().collect());
+        well_game.activate(FormId::PLAYER_REF, well, fnv_game::game::ActMode::Hand).unwrap();
+        let notice = well_game.front_box_state().expect("well key notice");
+        assert_eq!(notice.buttons, 1);
+        assert_eq!(door_answer(&well_game, notice, &[]), None);
     }
     let ladder = FormId(0x2e550);
     let placed = refs.get(ladder).unwrap();
@@ -2534,6 +2599,7 @@ fn wall_groups_are_reversible_and_ladder_reach_is_local() {
     assert!(secret_base("TowerEntranceWallAnim01"));
     assert!(secret_base("ARSecretWall01"));
     assert!(!secret_base("SecretLever"));
+    assert_eq!(passage_open("Unequip"), Some(true));
     assert_eq!(passage_open("Forward"), Some(true));
     assert_eq!(passage_open("Backward"), Some(false));
     assert_eq!(passage_open("Idle"), None);
