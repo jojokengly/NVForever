@@ -11,6 +11,11 @@ use nvf_play::{
 
 #[derive(Default)]
 pub(super) struct Actions {
+    book: Option<(FormId, i32)>,
+    page: Option<usize>,
+    text: Option<usize>,
+    grip: Option<Vec3>,
+    moved: f32,
     lock: Option<FormId>,
     pinned: usize,
     set: bool,
@@ -32,6 +37,27 @@ fn aim(world: &mut World, id: FormId) {
         let diff = at - Vec3::from(player.eye());
         player.heading = diff.x.atan2(diff.y);
         player.pitch = diff.z.atan2(diff.truncate().length());
+    }
+}
+
+// [design] Try several viewpoints around the installed reference. Only the
+// normal targeting system can confirm that the resulting ray hit it.
+pub(super) fn stage_view(world: &mut World, at: Vec3, height: f32, elapsed: u16) {
+    if elapsed.is_multiple_of(6) {
+        let angle = f32::from(elapsed / 6) * 2.4;
+        let start = at + Vec3::new(angle.sin() * 74., angle.cos() * 74., 0.);
+        if let Some(mut phys) = world.get_resource_mut::<nvf_play::phys::PhysState>() {
+            phys.place_player(start.into(), 64., 150.);
+            let feet = phys.prev_feet;
+            if let Some(mut p) = world.get_resource_mut::<Player>() {
+                p.feet = feet;
+            }
+        }
+    }
+    if let Some(mut p) = world.get_resource_mut::<Player>() {
+        let (yaw, pitch) = nvf_play::dialogue_look::aim(p.eye(), (at + Vec3::Z * height).into());
+        p.heading = yaw;
+        p.pitch = pitch;
     }
 }
 
@@ -105,7 +131,94 @@ impl Actions {
                 menu.active_spell = None;
             }
         }
-        if tick == 6 {
+        if matches!(id, "book" | "scroll") {
+            if tick == 1 {
+                self.book = interactions::live(world, |g| {
+                    // Installed reader fixtures shared with live_submenus.
+                    let book = FormId(if id == "book" { 0x243ec } else { 0xaa084 });
+                    let player = FormId::PLAYER_REF;
+                    let before = g.world.item_count(player, book).ok()?;
+                    let reference = if id == "book" {
+                        let p = g.world.peek(player)?;
+                        Some(g.world.place(book, p.cell, p.pos, [0.; 3], 1).ok()?)
+                    } else {
+                        None
+                    };
+                    g.show_book_menu(book, reference, reference.is_some())
+                        .then_some((book, before))
+                })
+                .flatten();
+            }
+            if let Some(open) = world
+                .get_resource::<ScriptState>()
+                .and_then(|s| s.rt.as_ref())
+                .and_then(|r| r.game.open_book.as_ref())
+                .filter(|o| Some(o.book) == self.book.map(|b| b.0))
+            {
+                self.text = Some(
+                    nvf_play::book_menu::parse_book_text(&open.text)
+                        .chars()
+                        .count(),
+                );
+                if let Some(view) = world
+                    .get_resource::<nvf_play::book_menu::BookView>()
+                    .filter(|v| v.active_serial == Some(open.serial))
+                {
+                    self.page = Some(view.page);
+                }
+            }
+            if self.text.is_some() {
+                let key = if tick < 10 {
+                    KeyCode::ArrowRight
+                } else if id == "book" {
+                    KeyCode::KeyE
+                } else {
+                    KeyCode::Escape
+                };
+                let mut keys = world.resource_mut::<ButtonInput<KeyCode>>();
+                match tick {
+                    5 | 10 => keys.press(key),
+                    6 | 11 => keys.release(key),
+                    _ => {}
+                }
+            }
+        }
+        if id == "grab" {
+            if tick == 16
+                && world
+                    .get_resource::<nvf_play::grab::GrabState>()
+                    .and_then(|g| g.candidate.as_ref())
+                    .is_some_and(|c| matches!(c.on, fnv_phys::GripOn::Ref(0x1fc19)))
+            {
+                world
+                    .resource_mut::<ButtonInput<KeyCode>>()
+                    .press(KeyCode::KeyZ);
+            }
+            if tick == 31 {
+                world
+                    .resource_mut::<ButtonInput<KeyCode>>()
+                    .release(KeyCode::KeyZ);
+            }
+            if world
+                .get_resource::<nvf_play::grab::GrabState>()
+                .and_then(|g| g.held.as_ref())
+                .is_some_and(|h| matches!(h.on, fnv_phys::GripOn::Ref(0x1fc19)))
+            {
+                if let Some(at) = world
+                    .get_resource::<nvf_play::phys::PhysState>()
+                    .and_then(|s| {
+                        s.world
+                            .ref_bodies(0x1fc19)
+                            .first()
+                            .map(|b| Vec3::from(b.translation))
+                    })
+                {
+                    self.moved = self.moved.max(self.grip.get_or_insert(at).distance(at));
+                }
+                world.resource_mut::<Player>().heading += 0.02;
+            }
+        }
+        if (6..=30).contains(&tick) && (id != "grab" || tick < 16) {
             let target = match id {
                 "aim_BOOK" => Some(0xa6a28),
                 "aim_MISC" | "grab" => Some(0x1fc19),
@@ -116,10 +229,29 @@ impl Actions {
                 _ => None,
             };
             if let Some(k) = target {
-                aim(world, FormId(k));
+                let focused = world
+                    .get_resource::<nvf_play::activate::Target>()
+                    .and_then(|t| t.0.as_ref())
+                    .is_some_and(|t| t.form_id == k && t.prompted());
+                if let Some(at) = world
+                    .get_resource::<SimState>()
+                    .filter(|_| !focused)
+                    .and_then(|s| {
+                        let r = s.refs.get(FormId(k))?;
+                        Some(Vec3::from(s.world.peek(FormId(k)).map_or(r.pos, |v| v.pos)))
+                    })
+                {
+                    let height = match id {
+                        "aim_NPC_" => 54.,
+                        "aim_DOOR" => 48.,
+                        "aim_CONT" | "sack" => 12.,
+                        _ => 3.,
+                    };
+                    stage_view(world, at, height, tick - 6);
+                }
             }
         }
-        if id == "sack" && tick == 15 {
+        if id == "sack" && tick == 31 {
             if let Some(key) = world
                 .get_resource::<nvf_play::activate::Target>()
                 .and_then(|t| t.0.as_ref())
@@ -196,6 +328,33 @@ impl Actions {
                 json!(self.bound.is_some() && self.bound == selected),
             );
             out.insert("wheel_drawn".into(), json!(self.wheel_drawn));
+        }
+        if let Some((book, before)) = self.book {
+            if id == "book" {
+                if let Some(page) = self.page {
+                    out.insert("page_delta".into(), json!(page));
+                }
+                if let Some(Some(n)) =
+                    interactions::live(world, |g| g.world.item_count(FormId::PLAYER_REF, book).ok())
+                {
+                    out.insert("taken".into(), json!(n > before));
+                }
+            } else if let Some(chars) = self.text {
+                out.insert("text_chars".into(), json!(chars));
+                if let Some(closed) = interactions::live(world, |g| g.open_book.is_none()) {
+                    out.insert("closed".into(), json!(closed));
+                }
+            }
+        }
+        if self.grip.is_some() {
+            out.insert("held".into(), json!(true));
+            out.insert("distance".into(), json!(self.moved));
+            out.insert(
+                "released".into(),
+                json!(world
+                    .get_resource::<nvf_play::grab::GrabState>()
+                    .is_some_and(|g| g.held.is_none())),
+            );
         }
         if id == "lock" && self.lock.is_some() {
             out.insert("unlocked".into(), json!(self.unlocked(world)));

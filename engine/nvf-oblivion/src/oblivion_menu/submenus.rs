@@ -6118,7 +6118,7 @@ pub fn spawn_text_input_bsa(
 }
 
 #[derive(Component, Clone, Copy)]
-enum SackAction {
+pub(crate) enum SackAction {
     Switch(bool),
     Row(bool, usize),
     TakeAll,

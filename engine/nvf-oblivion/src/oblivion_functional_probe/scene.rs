@@ -104,7 +104,9 @@ pub(super) fn prepare(world: &mut World, id: &str) {
         "sewer" | "swim" => Some("ImperialSewerSystemTempleDistrict"),
         "aim_BOOK" => Some("ICMarketDistrictFirstEdition"),
         "aim_FLOR" => Some("ImperialDungeon04"),
-        "walk" | "aim_MISC" | "grab" => Some("ImperialDungeon01"),
+        "walk" | "aim_MISC" | "aim_CONT" | "aim_DOOR" | "aim_NPC_" | "sack" | "grab" => {
+            Some("ImperialDungeon01")
+        }
         _ => None,
     };
     if let Some(cell) = cell {

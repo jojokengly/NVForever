@@ -422,14 +422,16 @@ pub(super) fn observe(world: &mut World, id: &str, out: &mut Map<String, Value>)
         }
         if id == "portrait" {
             put!("face_visible", visible);
-            let eye = world
-                .get_resource::<Player>()
-                .map(|p| Vec3::from(p.eye()));
+            let eye = world.get_resource::<Player>().map(|p| Vec3::from(p.eye()));
             let npc_pos = world
                 .get_resource::<SimState>()
                 .and_then(|s| s.refs.get(actor))
                 .map(|r| Vec3::from(r.pos));
-            let occluded = match (eye, npc_pos, world.get_resource_mut::<nvf_play::phys::PhysState>()) {
+            let occluded = match (
+                eye,
+                npc_pos,
+                world.get_resource_mut::<nvf_play::phys::PhysState>(),
+            ) {
                 (Some(eye), Some(pos), Some(mut phys)) => {
                     let target = pos + Vec3::Z * 110.;
                     let delta = target - eye;
@@ -732,7 +734,7 @@ pub(super) fn movement(
                 .as_deref()
                 .and_then(|t| t.0.as_ref())
                 .is_some_and(nvf_play::activate::Targeted::prompted);
-            if prompted && r.ticks >= 10 {
+            if prompted && r.ticks >= 10 && !r.ticks.is_multiple_of(20) {
                 intent.forward = 0.;
             } else {
                 intent.forward = 1.;
@@ -759,13 +761,7 @@ pub(super) fn aim_nearest_activatable(world: &mut World, tick: u16) {
     else {
         return;
     };
-    if world
-        .get_resource::<nvf_play::activate::Target>()
-        .and_then(|t| t.0.as_ref())
-        .is_some_and(nvf_play::activate::Targeted::prompted)
-    {
-        return;
-    }
+
     let (Some(sim), Some(play), Some(loc)) = (
         world.get_resource::<SimState>(),
         world.get_resource::<nvf_play::PlayWorld>(),
@@ -802,7 +798,7 @@ pub(super) fn aim_nearest_activatable(world: &mut World, tick: u16) {
             if id == FormId::PLAYER_REF
                 || !(8.0..=900.0).contains(&hdist)
                 || dz > 160.0
-                || r.teleport.is_some()
+                || matches!(sim.forms.sig(r.base).as_ref(), Some(b"STAT" | b"MSTT"))
                 || sim.world.lock_of(id).is_some_and(|l| l.locked)
                 || !nvf_play::activate::drawn(sim, script, id.0)
             {
@@ -818,7 +814,7 @@ pub(super) fn aim_nearest_activatable(world: &mut World, tick: u16) {
                 return None;
             }
             let kind_bias = match sim.forms.sig(r.base).as_ref() {
-                Some(b"NPC_") | Some(b"CONT") | Some(b"ACTI") => 0,
+                Some(b"CONT" | b"DOOR") => 0,
                 _ => 1,
             };
             Some((id.0, kind_bias, hdist, pos))
@@ -828,7 +824,7 @@ pub(super) fn aim_nearest_activatable(world: &mut World, tick: u16) {
     let chosen = {
         let mut chosen = candidates.first().map(|c| (c.0, c.3));
         if let Some(mut phys) = world.get_resource_mut::<nvf_play::phys::PhysState>() {
-            let skip = usize::from(tick / 150) % candidates.len().clamp(1, 6);
+            let skip = usize::from(tick / 60) % candidates.len().clamp(1, 6);
             if let Some(clear) = candidates.iter().skip(skip).find(|(_, _, _, pos)| {
                 let target = Vec3::new(pos.x, pos.y, pos.z + 36.);
                 let delta = target - eye;
@@ -857,6 +853,10 @@ pub(super) fn aim_nearest_activatable(world: &mut World, tick: u16) {
         let z = [36., 18., 56., 4.][usize::from(tick / 20) % 4];
         let (heading, pitch) =
             nvf_play::dialogue_look::aim(eye.to_array(), [pos.x, pos.y, pos.z + z]);
+        if tick >= 60 && tick.is_multiple_of(30) {
+            super::play::stage_view(world, pos, z, (tick / 30) * 6);
+            return;
+        }
         let mut player = world.resource_mut::<Player>();
         player.heading = heading;
         player.pitch = pitch;

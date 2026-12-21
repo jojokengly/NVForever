@@ -750,7 +750,8 @@ pub(super) fn close_all_menus(world: &mut World) {
         overlay.parent = None;
         overlay.close();
     }
-    if let Some(mut opts) = world.get_resource_mut::<crate::oblivion_options::OblivionOptionsState>()
+    if let Some(mut opts) =
+        world.get_resource_mut::<crate::oblivion_options::OblivionOptionsState>()
     {
         opts.close();
     }
@@ -942,11 +943,13 @@ fn step_probe_world(world: &mut World) {
             runner.start_secs = world.get_resource::<Time>().map(|t| t.elapsed_secs());
             runner.option = default();
             runner.survey = default();
+            runner.items.restore(world);
             runner.items = default();
             runner.play = default();
             runner.save_issued = false;
             if runner.request.phase == "story" {
                 scene::prepare(world, &step_id);
+                runner.items.prepare(world, &step_id);
                 services::open(world, &step_id);
                 combat::prepare(world, &step_id);
             }
@@ -969,6 +972,9 @@ fn step_probe_world(world: &mut World) {
                 runner.initial = Some(compute_six_state_digests(world));
             }
             runner.step_fields.clear();
+            runner
+                .items
+                .sample_condition(world, &mut runner.step_fields);
             runner.interaction = Default::default();
             if step_id.starts_with("hotkey")
                 || matches!(
@@ -1055,7 +1061,7 @@ fn step_probe_world(world: &mut World) {
                         runner.ticks
                     );
                     runner.step_fields.insert("activated".into(), json!(true));
-                } else {
+                } else if walked {
                     receipts::aim_nearest_activatable(world, runner.ticks);
                 }
             }
@@ -1076,30 +1082,36 @@ fn step_probe_world(world: &mut World) {
                         },
                     ) {
                         runner.step_fields.insert("contact".into(), json!(true));
-                        runner
-                            .step_fields
-                            .insert("crossed".into(), json!(hit.distance < 0.01 && hit.normal[0] * player.1[0] + hit.normal[1] * player.1[1] > 0.0));
+                        runner.step_fields.insert(
+                            "crossed".into(),
+                            json!(
+                                hit.distance < 0.01
+                                    && hit.normal[0] * player.1[0] + hit.normal[1] * player.1[1]
+                                        > 0.0
+                            ),
+                        );
                     }
                 }
             }
             if runner.request.phase == "story" {
                 runner.survey.tick(world, &step_id, runner.ticks);
                 if (runner.ticks == 1 && services::supported(&step_id))
-                    || (step_id == "recharge" && runner.ticks == 4)
+                    || (step_id == "recharge" && runner.ticks == 6)
                 {
                     runner.before = receipts::Sample::read(world);
                 }
                 runner.items.tick(world, &step_id, runner.ticks);
                 runner.play.tick(world, &step_id, runner.ticks);
-                services::click(world, &step_id, runner.ticks);
+                services::click(world, &step_id, runner.ticks, &mut runner.items);
             }
             let limit = match step_id.as_str() {
                 id if id.starts_with("population_") => 48,
-                "weapon" | "armor" | "drop" | "take_all" | "exit" => 6,
+                "weapon" | "armor" | "drop" | "take_all" | "exit" => 10,
                 "lock" if !runner.play.unlocked(world) => 240,
                 "sleep" if !runner.play.slept => 240,
-                "sack" | "grab" => 20,
-                key if key.starts_with("aim_") => 24,
+                "sack" | "grab" => 38,
+                "book" | "scroll" => 16,
+                key if key.starts_with("aim_") => 35,
                 name if name.starts_with("hotkey") => 12,
                 "fire" | "audio" => 90,
                 "closed" => 15,
@@ -1107,7 +1119,7 @@ fn step_probe_world(world: &mut World) {
                 "door_collision" => 180,
                 "schedule" => 90,
                 "persuade" => 18,
-                name if services::supported(name) => 10,
+                name if services::supported(name) => 36,
                 "plaza" | "water" | "terrain" | "sewer" => 25,
                 "title_load" | "title_new" | "title_options" | "title_quit" => 6,
                 "goodsprings" if !runner.step_fields.contains_key("activated") => 600,
@@ -1142,7 +1154,10 @@ fn step_probe_world(world: &mut World) {
                         .get_resource::<nvf_play::activate::Target>()
                         .and_then(|t| t.0.as_ref())
                         .map(|t| (t.form_id, t.prompted()));
-                    warn!("functional probe: Goodsprings activation timed out at tick {} (feet={feet:?}, target={target:?})", runner.ticks);
+                    warn!(
+                        "functional probe: Goodsprings activation timed out at tick {} (feet={feet:?}, target={target:?})",
+                        runner.ticks
+                    );
                 }
             }
             if runner
@@ -1564,9 +1579,7 @@ fn test_chargen_pause(g: &mut fnv_game::Game<'_>) {
 fn close_all_menus_clears_every_blocking_menu() {
     let mut world = World::new();
     world.insert_resource(nvf_play::menu::ActiveMenu::default());
-    world.insert_resource(
-        crate::oblivion_menu::live_submenus::OblivionSubmenuOverlay::default(),
-    );
+    world.insert_resource(crate::oblivion_menu::live_submenus::OblivionSubmenuOverlay::default());
     let mut opts = crate::oblivion_options::OblivionOptionsState::default();
     opts.open = true;
     world.insert_resource(opts);
@@ -1589,7 +1602,11 @@ fn close_all_menus_clears_every_blocking_menu() {
 
     close_all_menus(&mut world);
 
-    assert!(!world.resource::<crate::oblivion_options::OblivionOptionsState>().open);
+    assert!(
+        !world
+            .resource::<crate::oblivion_options::OblivionOptionsState>()
+            .open
+    );
     assert!(!world.resource::<nvf_play::pause::Paused>().0);
     assert!(matches!(
         *world.resource::<nvf_play::pause::Page>(),
