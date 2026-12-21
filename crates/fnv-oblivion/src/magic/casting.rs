@@ -301,11 +301,14 @@ pub fn resolve_delivery(
     mgef: Option<&OblivionMagicEffectDef>,
     ignores_los: bool,
 ) -> DeliverySpec {
+    // [documented: UESP CS FMagicProjectileBaseSpeed] MGEF.projectile_speed is a
+    // multiplier of `fMagicProjectileBaseSpeed` (default 1000.0 u/s), NOT units/sec.
+    // All 145 Oblivion.esm MGEFs store 1.0 here.
     let raw_speed = mgef.map_or(0.0, |m| m.projectile_speed);
     let projectile_speed = match effect.delivery {
         CastDelivery::OnTarget => {
-            if raw_speed > 0.0 {
-                raw_speed
+            if raw_speed > 0.0 && raw_speed.is_finite() {
+                raw_speed * DEFAULT_PROJECTILE_SPEED
             } else {
                 DEFAULT_PROJECTILE_SPEED
             }

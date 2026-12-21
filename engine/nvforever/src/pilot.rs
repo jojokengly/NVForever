@@ -2175,8 +2175,8 @@ fn walk_inner(
     }
     let goal_pos = live_pos.unwrap_or(w.goal.pos);
     let arrived = match arrival {
-        _ if nvf_assets::data::oblivion_game() && w.target.is_some_and(|id| h.game(|g| nvf_oblivion::pilot::ladder_base(g, id, feet)).flatten()
-            .is_some_and(|at| nvf_oblivion::pilot::ladder_clear(h.phys, id, h.player.eye(), at))) => true,
+        _ if nvf_assets::data::oblivion_game() && w.target.is_some_and(|id| h.game(|g| nvf_oblivion::pilot::target_reach_probe(g, id, feet, w.radius))
+            .is_some_and(|probe| probe.reached(h.phys, id, feet, h.player.eye()))) => true,
         Some(place) => !say_info_moved(here, place, w.radius),
         None if switch => {
             // The navmesh goal may be snapped. The switch itself must be within reach.
@@ -4465,8 +4465,8 @@ fn aim(p: &Pilot, a: &mut Aim, h: &mut Hands) -> Option<bool> {
         a.since = p.now;
     }
     let feet = h.feet();
-    if h.game(|g| nvf_oblivion::pilot::ladder_base(g, target, feet)).flatten()
-        .is_some_and(|at| nvf_oblivion::pilot::ladder_clear(h.phys, target, h.player.eye(), at)) { return Some(true); }
+    if h.game(|g| nvf_oblivion::pilot::target_reach_probe(g, target, feet, NEAR_TARGET))
+        .is_some_and(|probe| probe.reached(h.phys, target, feet, h.player.eye())) { return Some(true); }
     let point = h.game(|g| where_is(g, target).map(|(_, pos)| aim_candidate(g, target, pos, a.candidate))).flatten();
     let point = match point {
         Some(Some(point)) => point,

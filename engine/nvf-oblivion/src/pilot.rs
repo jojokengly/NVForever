@@ -26,6 +26,7 @@ pub struct FastTravel {
     best_remaining: Option<f32>,
     pending: Option<(u32, u8, f32)>,
     retry_after: f64,
+    logged_no_settlement: Option<(Space, [i32; 3])>,
     markers: Option<Vec<nvf_play::pipboy::data::read::Marker>>,
 }
 
@@ -36,7 +37,20 @@ impl FastTravel {
             self.used_markers.clear();
             self.best_remaining = None;
             self.pending = None;
+            self.logged_no_settlement = None;
         }
+    }
+
+    fn should_log_no_settlement(&mut self, dest: Place) -> bool {
+        let key = (
+            dest.space,
+            dest.pos.map(|v| (v / 1024.0).floor() as i32),
+        );
+        if self.logged_no_settlement == Some(key) {
+            return false;
+        }
+        self.logged_no_settlement = Some(key);
+        true
     }
 
     fn may_request(&self, now: f64, grounded: bool) -> bool {
@@ -342,10 +356,10 @@ impl TravelAid<'_> {
             _ => candidates.into_iter().next().map(|(rem, id, _)| (rem, id)),
         };
         let Some((remaining, id)) = chosen else {
-            if policy.used_markers.is_empty() {
+            let marker_count = markers.len();
+            if policy.used_markers.is_empty() && policy.should_log_no_settlement(dest) {
                 warn!(
-                    "pilot: no eligible settlement among {} markers for {:?}, walking",
-                    markers.len(),
+                    "pilot: no eligible settlement among {marker_count} markers for {:?}, walking",
                     dest
                 );
             }
@@ -1039,6 +1053,202 @@ pub fn ladder_clear(
             .is_none_or(|hit| matches!(hit.owner,Owner::Ref{form_id,..} if form_id==id.0))
 }
 
+/// Horizontal stand-off cap for tall Oblivion activators / Daedric shrines
+/// whose stone pedestal blocks the player well outside `NEAR_TARGET` (`100u`).
+const TALL_ACTI_MAX_HDIST: f32 = 260.0;
+/// Vertical delta cap for tall Oblivion activators / Daedric shrines
+/// (e.g. Clavicus Vile `00026B31` and Molag Bal `00026F92` sit `273-376u` above ground).
+const TALL_ACTI_MAX_DZ: f32 = 450.0;
+/// Vertical delta cap for tall exterior city gates (e.g. Chorrol `0000092F` `221.4u`,
+/// Shivering Isles `SEManiaCityGateInner` `00012CA8` `528.9u`).
+const CITY_GATE_MAX_DZ: f32 = 560.0;
+/// Horizontal stand-off cap for tall exterior city gates.
+const CITY_GATE_MAX_HDIST: f32 = 260.0;
+/// Vertical delta cap for elevated load doors (e.g. castle/tower doors).
+const LOAD_DOOR_MAX_DZ: f32 = 280.0;
+
+fn same_space_or_world(
+    g: &Game,
+    target_cell: Option<FormId>,
+    player_cell: Option<FormId>,
+) -> bool {
+    let (Some(tc), Some(pc)) = (target_cell, player_cell) else {
+        return false;
+    };
+    if tc == pc {
+        return true;
+    }
+    match (g.world.placed.world_of(tc), g.world.placed.world_of(pc)) {
+        (Some(tw), Some(pw)) => tw == pw,
+        _ => false,
+    }
+}
+
+fn is_city_gate_edid(edid: &str) -> bool {
+    let lower = edid.to_ascii_lowercase();
+    lower.contains("citydoor") || lower.contains("citygate")
+}
+
+fn is_shrine_edid(edid: &str) -> bool {
+    edid.to_ascii_lowercase().contains("shrine")
+}
+
+fn tall_activator_reach_ok(
+    feet: [f32; 3],
+    target_pos: [f32; 3],
+    is_shrine: bool,
+    ray_hit_self: bool,
+) -> bool {
+    let hdist = distance(feet, target_pos);
+    let dz = (target_pos[2] - feet[2]).abs();
+    hdist < TALL_ACTI_MAX_HDIST && dz < TALL_ACTI_MAX_DZ && (is_shrine || ray_hit_self)
+}
+
+fn door_reach_ok(
+    feet: [f32; 3],
+    door_pos: [f32; 3],
+    radius: f32,
+    is_city_gate: bool,
+    is_load_door: bool,
+) -> bool {
+    let hdist = distance(feet, door_pos);
+    let dz = (door_pos[2] - feet[2]).abs();
+    if is_city_gate {
+        hdist <= radius.max(CITY_GATE_MAX_HDIST) && dz < CITY_GATE_MAX_DZ
+    } else if is_load_door {
+        hdist <= radius.max(128.0) && dz < LOAD_DOOR_MAX_DZ
+    } else {
+        hdist <= radius && dz < 160.0
+    }
+}
+
+fn ray_hits_target_ref(
+    phys: &mut nvf_play::phys::PhysState,
+    id: FormId,
+    feet: [f32; 3],
+    eye: [f32; 3],
+    target_pos: [f32; 3],
+) -> bool {
+    use fnv_phys::world::{Filter, Owner};
+    let mut filter = Filter {
+        no_actors: true,
+        ..Default::default()
+    };
+    filter.exclude_layers.insert(fnv_phys::layers::TRIGGER);
+    // Chest-high horizontal ray toward the statue pedestal collider.
+    let dx = target_pos[0] - feet[0];
+    let dy = target_pos[1] - feet[1];
+    let hlen = dx.hypot(dy);
+    if hlen > 1e-3 {
+        if let Some(hit) = phys.ray(
+            [feet[0], feet[1], feet[2] + 64.0],
+            [dx / hlen, dy / hlen, 0.0],
+            TALL_ACTI_MAX_HDIST,
+            filter.clone(),
+        ) {
+            if matches!(hit.owner, Owner::Ref { form_id, .. } if form_id == id.0) {
+                return true;
+            }
+        }
+    }
+    // Direct 3D ray from the player's eye toward the elevated target origin.
+    let delta = Vec3::from(target_pos) - Vec3::from(eye);
+    let len = delta.length();
+    if len > 1.0 {
+        if let Some(hit) = phys.ray(
+            eye,
+            (delta / len).to_array(),
+            len.min(TALL_ACTI_MAX_HDIST + TALL_ACTI_MAX_DZ),
+            filter,
+        ) {
+            if matches!(hit.owner, Owner::Ref { form_id, .. } if form_id == id.0) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Result of inspecting an Oblivion walk/aim target before releasing the `Game` borrow.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ReachProbe {
+    /// Target is not a special tall activator, elevated door/gate, or ladder.
+    NotApplicable,
+    /// Player is already within valid activation/arrival range.
+    Arrived,
+    /// Ladder target requires a clear eye-to-rung ray check.
+    Ladder { at: [f32; 3] },
+    /// Non-shrine tall `ACTI` requires confirming the forward ray hits the target itself.
+    TallActivatorRay { target_pos: [f32; 3] },
+}
+
+impl ReachProbe {
+    pub fn reached(
+        self,
+        phys: &mut nvf_play::phys::PhysState,
+        id: FormId,
+        feet: [f32; 3],
+        eye: [f32; 3],
+    ) -> bool {
+        match self {
+            ReachProbe::NotApplicable => false,
+            ReachProbe::Arrived => true,
+            ReachProbe::Ladder { at } => ladder_clear(phys, id, eye, at),
+            ReachProbe::TallActivatorRay { target_pos } => {
+                ray_hits_target_ref(phys, id, feet, eye, target_pos)
+            }
+        }
+    }
+}
+
+/// Checks Oblivion ladders, tall Daedric shrines / `ACTI` pedestals, and elevated
+/// city gates / load doors without bypassing disabled or locked door checks.
+pub fn target_reach_probe(g: &Game, id: FormId, feet: [f32; 3], radius: f32) -> ReachProbe {
+    if !g.is_oblivion() || !g.present(id) {
+        return ReachProbe::NotApplicable;
+    }
+    if let Some(at) = ladder_base(g, id, feet) {
+        return ReachProbe::Ladder { at };
+    }
+    let Some(r) = g.world.placed.get(id) else {
+        return ReachProbe::NotApplicable;
+    };
+    if !same_space_or_world(g, r.cell, g.cell_of(FormId::PLAYER_REF)) {
+        return ReachProbe::NotApplicable;
+    }
+    let sig = g.world.forms.sig(r.base);
+    let edid = g.data.edid_of.get(&r.base).map(String::as_str).unwrap_or("");
+    match sig {
+        Some([b'A', b'C', b'T', b'I']) => {
+            if secret_door(g, id.0) {
+                return ReachProbe::NotApplicable;
+            }
+            if tall_activator_reach_ok(feet, r.pos, is_shrine_edid(edid), false) {
+                return ReachProbe::Arrived;
+            }
+            if distance(feet, r.pos) < TALL_ACTI_MAX_HDIST
+                && (r.pos[2] - feet[2]).abs() < TALL_ACTI_MAX_DZ
+            {
+                ReachProbe::TallActivatorRay { target_pos: r.pos }
+            } else {
+                ReachProbe::NotApplicable
+            }
+        }
+        Some([b'D', b'O', b'O', b'R']) => {
+            let is_city_gate = is_city_gate_edid(edid);
+            let is_load_door = r.teleport.is_some();
+            if (is_city_gate || is_load_door)
+                && door_reach_ok(feet, r.pos, radius, is_city_gate, is_load_door)
+            {
+                ReachProbe::Arrived
+            } else {
+                ReachProbe::NotApplicable
+            }
+        }
+        _ => ReachProbe::NotApplicable,
+    }
+}
+
 #[test]
 fn rejected_door_streak_is_per_edge_and_idempotent() {
     let mut failed = DoorFailures::default();
@@ -1293,6 +1503,77 @@ pub(crate) fn installed_routes(
     g.world.get(FormId::PLAYER_REF).unwrap().cell = placed.cell;
     g.set_loaded([placed.cell.unwrap()].into_iter().collect());
     assert!(ladder_base(&g, ladder, placed.pos).is_some());
+
+    // Chorrol Town Gate 0000092F: elevated 221.4u above its XTEL landing ground.
+    let chorrol_gate = FormId(0x0000_092F);
+    let gate_ref = refs.get(chorrol_gate).expect("Chorrol gate 0000092F");
+    let gate_partner = refs
+        .get(gate_ref.teleport.expect("0000092F XTEL").door)
+        .expect("Chorrol gate partner 00002D89");
+    let ground_z = gate_partner.teleport.expect("partner XTEL").pos[2];
+    assert!(
+        gate_ref.pos[2] - ground_z > 200.0,
+        "expected elevated Chorrol gate, got dz={}",
+        gate_ref.pos[2] - ground_z
+    );
+    g.world.get(FormId::PLAYER_REF).unwrap().cell = gate_ref.cell;
+    g.set_loaded([gate_ref.cell.unwrap()].into_iter().collect());
+    let at_gate_ground = [gate_ref.pos[0], gate_ref.pos[1] - 120.0, ground_z];
+    assert_eq!(
+        target_reach_probe(&g, chorrol_gate, at_gate_ground, 100.0),
+        ReachProbe::Arrived
+    );
+    let far_from_gate = [gate_ref.pos[0], gate_ref.pos[1] - 500.0, ground_z];
+    assert_eq!(
+        target_reach_probe(&g, chorrol_gate, far_from_gate, 100.0),
+        ReachProbe::NotApplicable
+    );
+
+    // Daedric Shrines: Clavicus Vile (00026B31) and Molag Bal (00026F92) elevated statues.
+    for shrine_id in [0x0002_6B31, 0x0002_6F92] {
+        let shrine = FormId(shrine_id);
+        let sref = refs.get(shrine).expect("Daedric shrine ref");
+        g.world.get(FormId::PLAYER_REF).unwrap().cell = sref.cell;
+        g.set_loaded([sref.cell.unwrap()].into_iter().collect());
+        let below_plinth = [sref.pos[0] + 200.0, sref.pos[1], sref.pos[2] - 350.0];
+        assert_eq!(
+            target_reach_probe(&g, shrine, below_plinth, 100.0),
+            ReachProbe::Arrived,
+            "shrine {shrine_id:08X} should arrive at dz=350u, hdist=200u"
+        );
+        let too_far = [sref.pos[0] + 400.0, sref.pos[1], sref.pos[2] - 350.0];
+        assert_eq!(
+            target_reach_probe(&g, shrine, too_far, 100.0),
+            ReachProbe::NotApplicable
+        );
+    }
+
+    // MS13 paired Cheydinhal Castle tower doors: 00031D2A <-> 0001FBD5.
+    let tower_a = FormId(0x0003_1D2A);
+    let tower_b = FormId(0x0001_FBD5);
+    let ref_a = refs.get(tower_a).expect("MS13 door 00031D2A");
+    let ref_b = refs.get(tower_b).expect("MS13 door 0001FBD5");
+    assert_eq!(ref_a.teleport.unwrap().door, tower_b);
+    assert_eq!(ref_b.teleport.unwrap().door, tower_a);
+    assert!(ref_a.lock.is_none());
+    assert!(ref_b.lock.is_some());
+    g.world.get(FormId::PLAYER_REF).unwrap().cell = ref_a.cell;
+    g.set_loaded([ref_a.cell.unwrap()].into_iter().collect());
+    assert_eq!(g.world.lock_source(tower_a), tower_b);
+    assert!(paired_lock(&g, tower_a.0).is_some());
+    let lock = g.world.lock_of(tower_a).unwrap();
+    assert_eq!(lock.key, Some(FormId(0x0000_34EC)));
+    assert_eq!(
+        target_reach_probe(&g, tower_a, ref_a.pos, 100.0),
+        ReachProbe::Arrived
+    );
+    fnv_game::lockpick::opened(
+        &mut g,
+        tower_a,
+        fnv_game::lockpick::Level::of(lock.level),
+        true,
+    );
+    assert!(paired_lock(&g, tower_a.0).is_none());
     for switch in [0x83434, 0x56130] {
         assert!(secret_switch(&g, FormId(switch), 0x54965));
         assert!(!secret_switch(&g, FormId(switch), 0x1e550));
@@ -2255,4 +2536,54 @@ fn wall_groups_are_reversible_and_ladder_reach_is_local() {
     assert!(ladder_reach([0.; 3], [100., 0., 380.]).is_some());
     assert!(ladder_reach([0.; 3], [200., 0., 380.]).is_none());
     assert!(ladder_reach([0.; 3], [10., 0., 800.]).is_none());
+}
+
+#[test]
+fn tall_shrine_and_city_gate_reach_accept_plinth_and_reject_far_targets() {
+    // Tall Daedric shrine statue: dz = 350u, hdist = 200u at stone plinth.
+    assert!(tall_activator_reach_ok([0.0, 0.0, 0.0], [200.0, 0.0, 350.0], true, false));
+    assert!(!tall_activator_reach_ok([0.0, 0.0, 0.0], [270.0, 0.0, 350.0], true, false));
+    assert!(!tall_activator_reach_ok([0.0, 0.0, 0.0], [200.0, 0.0, 460.0], true, false));
+    // Non-shrine tall ACTI requires the forward collision ray to hit the target itself.
+    assert!(!tall_activator_reach_ok([0.0, 0.0, 0.0], [200.0, 0.0, 350.0], false, false));
+    assert!(tall_activator_reach_ok([0.0, 0.0, 0.0], [200.0, 0.0, 350.0], false, true));
+    // Tall exterior city gates (Chorrol 0000092F dz=221.4u, SEManiaCityGateInner dz=528.9u).
+    assert!(door_reach_ok([0.0, 0.0, 0.0], [180.0, 0.0, 221.4], 100.0, true, true));
+    assert!(door_reach_ok([0.0, 0.0, 0.0], [180.0, 0.0, 528.9], 100.0, true, true));
+    assert!(!door_reach_ok([0.0, 0.0, 0.0], [320.0, 0.0, 221.4], 100.0, true, true));
+    assert!(!door_reach_ok([0.0, 0.0, 0.0], [100.0, 0.0, 600.0], 100.0, true, true));
+    // Regular load door allows moderate vertical offset without skipping across floors.
+    assert!(door_reach_ok([0.0, 0.0, 0.0], [100.0, 0.0, 220.0], 100.0, false, true));
+    assert!(!door_reach_ok([0.0, 0.0, 0.0], [100.0, 0.0, 350.0], 100.0, false, true));
+    assert!(is_city_gate_edid("CastleChorrolCityDoor01"));
+    assert!(is_shrine_edid("DAClavicusShrine"));
+    assert!(is_shrine_edid("DAMolagBalShrine"));
+}
+
+#[test]
+fn fast_travel_no_eligible_settlement_logs_once_per_step_and_cell() {
+    let mut ft = FastTravel::default();
+    let dest = Place {
+        space: Space::World(60),
+        pos: [10_250.0, 20_500.0, 100.0],
+    };
+    ft.sync_step((0, 3));
+    assert!(ft.should_log_no_settlement(dest));
+    // Same step and same 1024u bucket: deduplicated.
+    for _ in 0..9 {
+        assert!(!ft.should_log_no_settlement(Place {
+            pos: [10_300.0, 20_510.0, 105.0],
+            ..dest
+        }));
+    }
+    // New target cell on same step logs once.
+    let other_cell = Place {
+        pos: [14_000.0, 20_500.0, 100.0],
+        ..dest
+    };
+    assert!(ft.should_log_no_settlement(other_cell));
+    assert!(!ft.should_log_no_settlement(other_cell));
+    // New quest step resets the dedupe flag even for the original destination.
+    ft.sync_step((0, 4));
+    assert!(ft.should_log_no_settlement(dest));
 }

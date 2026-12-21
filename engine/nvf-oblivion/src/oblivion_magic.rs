@@ -3845,7 +3845,7 @@ mod tests {
             counter_effect_count: 0,
             counter_effects: Vec::new(),
             light_id: FormId(0x900),
-            projectile_speed: 800.0,
+            projectile_speed: 0.8,
             enchant_effect_id: FormId(efsh),
             enchant_shader_id: FormId(efsh),
             casting_sound_id: FormId(0x701),

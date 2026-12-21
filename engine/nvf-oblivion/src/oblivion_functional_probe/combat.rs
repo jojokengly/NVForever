@@ -383,3 +383,107 @@ fn dismissal_removes_all_player_summon_roots() {
     assert!(world.get_entity(roots[1]).is_err());
     assert!(world.get_entity(roots[2]).is_ok());
 }
+
+#[test]
+fn destruction_projectile_speed_and_results_emit_hp_delta() {
+    use fnv_game::oblivion_magic::{
+        resolve_delivery, CastDelivery, EffectExecOutcome, EffectItemDef, OblivionMagicEffectDef,
+        DEFAULT_PROJECTILE_SPEED,
+    };
+    // Real Oblivion.esm FIDG stores projectile_speed = 1.0 (a multiplier on fMagicProjectileBaseSpeed).
+    let fidg = OblivionMagicEffectDef {
+        form_id: FormId(0x1872),
+        edid: "FIDG".into(),
+        sig: *b"FIDG",
+        name: "Fire Damage".into(),
+        description: String::new(),
+        model_path: String::new(),
+        icon_path: String::new(),
+        flags: 0,
+        base_cost: 1.0,
+        associated_item: FormId(0),
+        school: MagicSchool::Destruction,
+        resist_value: -1,
+        counter_effect_count: 0,
+        counter_effects: Vec::new(),
+        light_id: FormId(0),
+        projectile_speed: 1.0,
+        enchant_effect_id: FormId(0),
+        enchant_shader_id: FormId(0),
+        casting_sound_id: FormId(0),
+        bolt_sound_id: FormId(0),
+        hit_sound_id: FormId(0),
+        area_sound_id: FormId(0),
+        ce_enchant_factor: 1.0,
+        ce_barter_factor: 1.0,
+    };
+    let eff = EffectItemDef {
+        effect_sig: *b"FIDG",
+        magnitude: 20,
+        area: 0,
+        duration: 0,
+        delivery: CastDelivery::OnTarget,
+        actor_value: -1,
+    };
+    let spec = resolve_delivery(&eff, Some(&fidg), false);
+    assert!(
+        (spec.projectile_speed - DEFAULT_PROJECTILE_SPEED).abs() < 1e-4,
+        "expected multiplier 1.0 -> {DEFAULT_PROJECTILE_SPEED} u/s, got {}",
+        spec.projectile_speed
+    );
+
+    // Verify combat::results records school, spell, hp_delta = -20.0, and altered = true.
+    let mut app = App::new();
+    app.add_message::<OblivionSpellCastRequest>()
+        .add_message::<OblivionMagicImpactEvent>()
+        .add_message::<OblivionArrowSpawnRequest>()
+        .add_message::<OblivionArrowImpact>()
+        .add_systems(Update, results);
+    let mut runner = ProbeRunner::new(ProofRequest {
+        version: 1,
+        run: "unit".into(),
+        phase: "functional".into(),
+        steps: vec![ProofStep {
+            id: "cast_Destruction".into(),
+            action: String::new(),
+            after: None,
+        }],
+    });
+    runner.stage = StepStage::Drive;
+    app.insert_resource(runner);
+    let spell_id = FormId(0x000A_97E0);
+    app.world_mut().write_message(OblivionSpellCastRequest {
+        caster: FormId::PLAYER_REF,
+        spell_id,
+        school: MagicSchool::Destruction,
+        delivery: CastDelivery::OnTarget,
+        perspective: fnv_combat::oblivion::AnimPerspective::FirstPerson,
+        clip_path: "",
+        cast_sound_path: String::new(),
+        magicka_cost: 43.0,
+    });
+    app.world_mut().write_message(OblivionMagicImpactEvent {
+        caster: FormId::PLAYER_REF,
+        target: FormId(0x5555),
+        spell_id,
+        position: [0.0; 3],
+        effect_sig: *b"FIDG",
+        school: MagicSchool::Destruction,
+        nif_path: String::new(),
+        efsh: None,
+        hit_sound_path: String::new(),
+        area_sound_path: String::new(),
+        outcome: EffectExecOutcome {
+            kind: Some(fnv_game::oblivion_magic::MgefKind::FireDamage),
+            effective_magnitude: 20.0,
+            target_health_delta: -20.0,
+            ..Default::default()
+        },
+    });
+    app.update();
+    let fields = &app.world().resource::<ProbeRunner>().step_fields;
+    assert_eq!(fields.get("school"), Some(&json!("Destruction")));
+    assert_eq!(fields.get("spell"), Some(&json!(spell_id.0)));
+    assert_eq!(fields.get("hp_delta"), Some(&json!(-20.0)));
+    assert_eq!(fields.get("altered"), Some(&json!(true)));
+}
