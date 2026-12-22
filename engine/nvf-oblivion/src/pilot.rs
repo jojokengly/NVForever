@@ -15,7 +15,7 @@ pub struct Turbo;
 const FT_MIN_AWAY_FROM_HERE: f32 = 4_000.0;
 const FT_MIN_JUMP_DIST: f32 = 15_000.0;
 const FT_MIN_SAVINGS: f32 = 15_000.0;
-const FT_ROUTE_CANDIDATES: usize = 3;
+
 
 /// Inserted only on explicit opt-in. Re-evaluates per `move_player` step and
 /// after exiting an interior onto Tamriel without looping to the same marker.
@@ -26,7 +26,8 @@ pub struct FastTravel {
     best_remaining: Option<f32>,
     pending: Option<(u32, u8, f32)>,
     retry_after: f64,
-    logged_no_settlement: Option<(Space, [i32; 3])>,
+    missed: Option<(Place, Place, usize)>,
+    logged_no_marker: Option<(Space, [i32; 3])>,
     markers: Option<Vec<nvf_play::pipboy::data::read::Marker>>,
 }
 
@@ -37,20 +38,34 @@ impl FastTravel {
             self.used_markers.clear();
             self.best_remaining = None;
             self.pending = None;
-            self.logged_no_settlement = None;
+            self.logged_no_marker = None;
+            self.missed = None;
         }
     }
 
-    fn should_log_no_settlement(&mut self, dest: Place) -> bool {
+    fn should_log_no_marker(&mut self, dest: Place) -> bool {
         let key = (
             dest.space,
             dest.pos.map(|v| (v / 1024.0).floor() as i32),
         );
-        if self.logged_no_settlement == Some(key) {
+        if self.logged_no_marker == Some(key) {
             return false;
         }
-        self.logged_no_settlement = Some(key);
+        self.logged_no_marker = Some(key);
         true
+    }
+
+    // [design] Never delay the first scan or the return from an interior.
+    // After a miss, avoid repeating all route searches on every walking frame.
+    fn should_scan(&mut self, here: Place, goal: Place, world: u32, discoveries: usize) -> bool {
+        if here.space != Space::World(world) {
+            self.missed = None;
+            return false;
+        }
+        !self.missed.is_some_and(|(start, end, count)| {
+            start.space == here.space && end.space == goal.space && discoveries == count
+                && distance(start.pos, here.pos) < 1024. && distance(end.pos, goal.pos) < 1024.
+        })
     }
 
     fn may_request(&self, now: f64, grounded: bool) -> bool {
@@ -125,7 +140,7 @@ fn route_improves_by(current_len: f32, candidate_len: f32, min_savings: f32) -> 
 // TES4 does not run Pip-Boy DATA preparation. Read authored XMRK flags
 // as well as discoveries, just like the native map travel validator.
 #[allow(clippy::too_many_arguments)]
-fn candidate_settlements(
+fn candidate_markers(
     markers: &[nvf_play::pipboy::data::read::Marker],
     map: &DataState,
     refs: &fnv_sim::RefTable,
@@ -135,9 +150,6 @@ fn candidate_settlements(
     excluded: &[u32],
     best_remaining: Option<f32>,
 ) -> Vec<(f32, u32, [f32; 3])> {
-    // [observed: Remastered Oblivion.esm XMRK/FULL/TNAM scan, 39 each]
-    // 3 includes Bruma North Gate. 9 includes Weye and farms, so restrict
-    // that mixed category to named towns [design].
     let current_dist = distance(here.pos, dest.pos);
     let mut out: Vec<(f32, u32, [f32; 3])> = markers
         .iter()
@@ -145,23 +157,7 @@ fn candidate_settlements(
             if excluded.contains(&m.form) {
                 return None;
             }
-            if !(m.kind == 3
-                || (m.kind == 9
-                    && matches!(
-                        m.name.as_str(),
-                        "Weye"
-                            | "Pell's Gate"
-                            | "Harlun's Watch"
-                            | "Blankenmarch"
-                            | "Water's Edge"
-                            | "Border Watch"
-                            | "Brindle Home"
-                            | "Bleaker's Way"
-                            | "Cropsford"
-                            | "Aleswell"
-                            | "Hackdirt"
-                    )))
-                || !(m.flags & 3 == 3 || map.is_discovered(m.form))
+            if !(m.flags & 3 == 3 || map.is_discovered(m.form))
             {
                 return None;
             }
@@ -185,7 +181,7 @@ fn candidate_settlements(
 }
 
 #[cfg(test)]
-fn nearest_settlement(
+fn nearest_marker(
     markers: &[nvf_play::pipboy::data::read::Marker],
     map: &DataState,
     refs: &fnv_sim::RefTable,
@@ -194,7 +190,7 @@ fn nearest_settlement(
     dest: Place,
     excluded: &[u32],
 ) -> Option<(f32, u32)> {
-    candidate_settlements(markers, map, refs, world, here, dest, excluded, None)
+    candidate_markers(markers, map, refs, world, here, dest, excluded, None)
         .into_iter()
         .next()
         .map(|(remaining, form, _)| (remaining, form))
@@ -262,24 +258,30 @@ impl TravelAid<'_> {
                 }
             }
         }
-        if !rt.game.is_oblivion() || map.has_popup() || !policy.may_request(now, grounded) {
+        if !rt.game.is_oblivion() || map.has_popup() {
             return false;
         }
         let Some(&FormId(world)) = rt.game.data.edids.get("tamriel") else {
             return false;
         };
-        if here.space != Space::World(world) {
+        let discoveries = map.discovered().len();
+        if !policy.should_scan(here, dest, world, discoveries) {
             return false;
         }
         // For interiors or walled cities, measure the actual outdoor approach
         // to the first entrance, never the interior's local coordinates.
+        // Evaluate on the first exterior frame, including the landing frame
+        // before physics reports grounded. Only dispatch from safe footing.
+        if dest.space == here.space && !long_leg(true, here, dest, world) {
+            return false;
+        }
         let mut route_params = fnv_nav::PathParams {
             open_locked: true,
             ..Default::default()
         };
+        let original_goal = dest;
         let (dest, cur_route_len) = if dest.space == here.space {
             let cur_len = nav.and_then(|(grid, graph)| {
-                exclude_disabled(grid, graph, &sim.world, &[], &mut route_params);
                 route(grid, here, dest, &route_params, graph).ok().map(|p| p.length)
             });
             (dest, cur_len)
@@ -322,7 +324,7 @@ impl TravelAid<'_> {
         let markers = policy.markers.get_or_insert_with(|| {
             nvf_play::pipboy::data::read::markers(play.0.lo, play.0.schema, sim.refs)
         });
-        let candidates = candidate_settlements(
+        let candidates = candidate_markers(
             markers,
             map,
             sim.refs,
@@ -336,7 +338,7 @@ impl TravelAid<'_> {
         // PGRD route around water, mountains, or walls is longer (MS23/SQ04 guard).
         let chosen = match (nav, cur_route_len) {
             (Some((grid, graph)), Some(cur_len)) => {
-                candidates.into_iter().take(FT_ROUTE_CANDIDATES).find_map(|(rem, id, landing)| {
+                candidates.into_iter().find_map(|(rem, id, landing)| {
                     let cand = Place {
                         space: here.space,
                         pos: landing,
@@ -353,18 +355,22 @@ impl TravelAid<'_> {
                     }
                 })
             }
-            _ => candidates.into_iter().next().map(|(rem, id, _)| (rem, id)),
+            _ => None,
         };
         let Some((remaining, id)) = chosen else {
+            policy.missed = Some((here, original_goal, discoveries));
             let marker_count = markers.len();
-            if policy.used_markers.is_empty() && policy.should_log_no_settlement(dest) {
+            if policy.used_markers.is_empty() && policy.should_log_no_marker(dest) {
                 warn!(
-                    "pilot: no eligible settlement among {marker_count} markers for {:?}, walking",
+                    "pilot: no eligible marker among {marker_count} markers for {:?}, walking",
                     dest
                 );
             }
             return false;
         };
+        if !policy.may_request(now, grounded) {
+            return false;
+        }
         info!(
             "pilot: requesting fast travel to {:?}, {remaining:.0} units left to walk",
             FormId(id)
@@ -376,7 +382,7 @@ impl TravelAid<'_> {
 }
 
 #[test]
-fn settlement_travel_requires_opt_in_and_long_tamriel_leg() {
+fn marker_travel_requires_opt_in_and_long_tamriel_leg() {
     let here = Place {
         space: Space::World(7),
         pos: [0.0; 3],
@@ -1436,9 +1442,14 @@ pub(crate) fn installed_portals(
     gate.space = wey.space;
     assert!(long_leg(true, wey, gate, 60));
     let (left, id) =
-        nearest_settlement(&markers, &DataState::default(), refs, 60, wey, gate, &[]).unwrap();
+        nearest_marker(&markers, &DataState::default(), refs, 60, wey, gate, &[]).unwrap();
     assert_eq!(left, 0.);
     assert_eq!(markers.iter().find(|m| m.form == id).unwrap().flags & 3, 3);
+    let priory = markers.iter().find(|m| m.name == "Weynon Priory").unwrap();
+    let mut state = World::new();
+    DataState::restore_discovered(&mut state, [priory.form].into_iter().collect());
+    assert_eq!(nearest_marker(&markers, state.resource::<DataState>(), refs, 60, gate, wey, &[])
+        .map(|(_, id)| id), Some(priory.form));
     let start = at(Space::World(60), 0x7a67);
     for goal in [
         at(Space::World(74469), 0x1302b),
@@ -2416,10 +2427,29 @@ fn multi_leg_fast_travel_resets_per_step_and_skips_used_markers() {
         space: Space::World(60),
         pos: [205_000.0, 0.0, 0.0],
     };
+    ft.sync_step((0, 1));
+    assert!(ft.should_scan(here, dest, 60, 0));
+    assert!(ft.may_request(0., true));
+    ft.missed = Some((here, dest, 0));
+    assert!(!ft.should_scan(here, dest, 60, 0));
+    assert!(ft.should_scan(here, dest, 60, 1));
+    assert!(!ft.should_scan(Place { space: Space::Interior(42), ..here }, dest, 60, 0));
+    assert!(ft.should_scan(here, dest, 60, 0));
+    ft.missed = Some((here, dest, 0));
+    ft.sync_step((0, 2));
+    assert!(ft.should_scan(here, dest, 60, 0));
+    let mut fort = m1.clone();
+    fort.kind = 6;
+    fort.name = "Fort".into();
+    for flags in 0..=3 {
+        fort.flags = flags;
+        assert_eq!(nearest_marker(std::slice::from_ref(&fort), &map, &refs, 60, here, dest, &[])
+            .is_some(), flags == 3);
+    }
     let mut near = m1.clone();
     for x in [299., 317., 15_000., 395_000.] {
         near.pos[0] = x;
-        assert!(nearest_settlement(
+        assert!(nearest_marker(
             std::slice::from_ref(&near),
             &map,
             &refs,
@@ -2431,18 +2461,18 @@ fn multi_leg_fast_travel_resets_per_step_and_skips_used_markers() {
         .is_none());
     }
     near.pos[0] = 15_001.;
-    assert!(nearest_settlement(&[near], &map, &refs, 60, here, dest, &[]).is_some());
+    assert!(nearest_marker(&[near], &map, &refs, 60, here, dest, &[]).is_some());
     // Step 1 selects the closest eligible marker (m2).
     ft.sync_step((0, 1));
     assert_eq!(
-        nearest_settlement(&[m1.clone(), m2.clone()], &map, &refs, 60, here, dest, &ft.used_markers)
+        nearest_marker(&[m1.clone(), m2.clone()], &map, &refs, 60, here, dest, &ft.used_markers)
             .map(|(_, id)| id),
         Some(0x102)
     );
     // Marking m2 used on step 1 prevents re-jumping to m2 on the same step.
     ft.note_used(0x102);
     assert_eq!(
-        nearest_settlement(&[m1.clone(), m2.clone()], &map, &refs, 60, here, dest, &ft.used_markers)
+        nearest_marker(&[m1.clone(), m2.clone()], &map, &refs, 60, here, dest, &ft.used_markers)
             .map(|(_, id)| id),
         Some(0x101)
     );
@@ -2450,7 +2480,7 @@ fn multi_leg_fast_travel_resets_per_step_and_skips_used_markers() {
     ft.sync_step((0, 2));
     assert!(ft.used_markers.is_empty());
     assert_eq!(
-        nearest_settlement(&[m1, m2], &map, &refs, 60, here, dest, &ft.used_markers)
+        nearest_marker(&[m1, m2], &map, &refs, 60, here, dest, &ft.used_markers)
             .map(|(_, id)| id),
         Some(0x102)
     );
@@ -2542,20 +2572,20 @@ fn fast_travel_rejects_ms23_sq04_route_regressions_and_enforces_monotonic_saving
     let dest = Place { space: Space::World(60), pos: [100_000.0, 0.0, 0.0] };
     // Marker within 4,000u of player (e.g. 2,500u) is rejected.
     let close = mk(0x201, 2_500.0, "NearTown");
-    assert!(candidate_settlements(&[close], &map, &refs, 60, here, dest, &[], None).is_empty());
+    assert!(candidate_markers(&[close], &map, &refs, 60, here, dest, &[], None).is_empty());
     // Marker that saves only 10,000u (< 15,000u) is rejected.
     let small_save = mk(0x202, 10_000.0, "SmallSave");
-    assert!(candidate_settlements(&[small_save], &map, &refs, 60, here, dest, &[], None).is_empty());
+    assert!(candidate_markers(&[small_save], &map, &refs, 60, here, dest, &[], None).is_empty());
     // Marker saving 40,000u passes initially, then a worse marker after confirmation is rejected.
     let good = mk(0x203, 40_000.0, "GoodTown");
     let worse = mk(0x204, 25_000.0, "WorseTown");
     let mut ft = FastTravel::default();
     ft.sync_step((0, 7));
-    let first = candidate_settlements(&[good.clone(), worse.clone()], &map, &refs, 60, here, dest, &ft.used_markers, ft.best_remaining);
+    let first = candidate_markers(&[good.clone(), worse.clone()], &map, &refs, 60, here, dest, &ft.used_markers, ft.best_remaining);
     assert_eq!(first.first().map(|c| (c.0, c.1)), Some((60_000.0, 0x203)));
     ft.note_confirmed(0x203, 60_000.0);
     // Even from a position farther back, neither used 0x203 nor worse 0x204 (75,000u remaining >= 60,000u) is allowed.
-    assert!(candidate_settlements(&[good, worse], &map, &refs, 60, here, dest, &ft.used_markers, ft.best_remaining).is_empty());
+    assert!(candidate_markers(&[good, worse], &map, &refs, 60, here, dest, &ft.used_markers, ft.best_remaining).is_empty());
 }
 
 #[test]
@@ -2631,17 +2661,17 @@ fn tall_shrine_and_city_gate_reach_accept_plinth_and_reject_far_targets() {
 }
 
 #[test]
-fn fast_travel_no_eligible_settlement_logs_once_per_step_and_cell() {
+fn fast_travel_no_eligible_marker_logs_once_per_step_and_cell() {
     let mut ft = FastTravel::default();
     let dest = Place {
         space: Space::World(60),
         pos: [10_250.0, 20_500.0, 100.0],
     };
     ft.sync_step((0, 3));
-    assert!(ft.should_log_no_settlement(dest));
+    assert!(ft.should_log_no_marker(dest));
     // Same step and same 1024u bucket: deduplicated.
     for _ in 0..9 {
-        assert!(!ft.should_log_no_settlement(Place {
+        assert!(!ft.should_log_no_marker(Place {
             pos: [10_300.0, 20_510.0, 105.0],
             ..dest
         }));
@@ -2651,9 +2681,9 @@ fn fast_travel_no_eligible_settlement_logs_once_per_step_and_cell() {
         pos: [14_000.0, 20_500.0, 100.0],
         ..dest
     };
-    assert!(ft.should_log_no_settlement(other_cell));
-    assert!(!ft.should_log_no_settlement(other_cell));
+    assert!(ft.should_log_no_marker(other_cell));
+    assert!(!ft.should_log_no_marker(other_cell));
     // New quest step resets the dedupe flag even for the original destination.
     ft.sync_step((0, 4));
-    assert!(ft.should_log_no_settlement(dest));
+    assert!(ft.should_log_no_marker(dest));
 }
