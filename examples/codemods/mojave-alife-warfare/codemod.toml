@@ -1,0 +1,44 @@
+id = "mojave-alife-warfare"
+name = "Mojave A-Life Warfare"
+version = "0.5.2"
+api = "0.4.1"
+runtime = "luau"
+scripts = ["world_data.luau", "topo_data.luau", "vertibird.luau", "sim.luau", "ui_pda.luau", "main.luau"]
+authors = ["NVForever Community"]
+license = "MIT OR Apache-2.0"
+description = "Authoritative Mojave Wasteland S.T.A.L.K.E.R.-style A-Life faction warfare conversion for Code Mods 0.4.1: 7 warring factions (NCR, Legion, Enclave, BoS, Fiends, Powder Gangers, Great Khans), 34 Mojave zones, conserved persistent named soldiers, LOS-checked combat & retreat AI, real flying tilt-rotor Vertibirds, Pack Brahmin supply caravans, roaming wildlife, ruggedized Tactical PDA, and full campaign save persistence."
+permissions = [
+    "save",
+    "world.sim",
+    "content.define",
+    "ai.control",
+    "ui.overlay",
+    "ui.menus",
+    "vfx.draw",
+    "vfx.procedural",
+    "audio.play",
+    "physics.write",
+    "input.bind",
+    "events",
+    "game.read",
+    "game.write",
+    "script.functions",
+]
+script-permissions = [
+    "save",
+    "world.sim",
+    "content.define",
+    "ai.control",
+    "ui.overlay",
+    "ui.menus",
+    "vfx.draw",
+    "vfx.procedural",
+    "audio.play",
+    "physics.write",
+    "input.bind",
+    "events",
+    "game.read",
+    "game.write",
+    "script.functions",
+]
+function-prefix = "Warfare_"
