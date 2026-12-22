@@ -188,6 +188,186 @@ fn bug5_prison_cell_chains_auto_release_and_swing_when_bumped() {
 }
 
 #[test]
+fn bug5_well_rope_bucket_and_generic_tes4_constraints_swing() {
+    let Some(data) = oblivion_data_dir() else { return };
+    let vfs = open_oblivion_vfs(&data);
+    let schema = fnv_nif::Schema::load_dir(&repo_root().join("schemas/nif")).expect("nif schema");
+
+    // Verify all generic TES4 anchored-dynamic hanging props across constraint types:
+    // - ropebucket01.nif: ImperialDungeon01 well rope + wooden bucket (bhkRagdollConstraint + bhkLimitedHingeConstraint)
+    // - greymaresign.nif: tavern hanging sign (bhkLimitedHingeConstraint)
+    // - shipflag01.nif: hanging banner/flag (bhkHingeConstraint)
+    let cases = [
+        (r"meshes\dungeons\chargen\ropebucket01.nif", 0x0004_981Cu32, 8usize, 1usize, 9usize),
+        (r"meshes\clutter\lowerclass\greymaresign.nif", 0x0003_7E62u32, 1usize, 1usize, 1usize),
+        (r"meshes\architecture\ships\shipflag01.nif", 0x0003_7E63u32, 1usize, 1usize, 1usize),
+    ];
+
+    for (path, form_id, min_dyn, min_anchor, min_joints) in cases {
+        let bytes = vfs.read(path).expect("nif exists").expect("read nif");
+        let file = fnv_nif::NifFile::parse(&bytes, Some(&schema)).expect("parse nif");
+        let dec = fnv_nif::scene::Decoded::new(&file, &bytes, &schema);
+        let rag = fnv_collide::ragdoll::ragdoll(&file, &dec);
+        assert!(
+            rag.problems.is_empty(),
+            "{path}: unexpected ragdoll problems: {:?}",
+            rag.problems
+        );
+        let dyn_n = rag.bodies.iter().filter(|b| b.object.motion == fnv_collide::Motion::Dynamic).count();
+        let anchor_n = rag.bodies.len().saturating_sub(dyn_n);
+        assert!(dyn_n >= min_dyn, "{path}: expected >={min_dyn} dynamic bodies, got {dyn_n}");
+        assert!(anchor_n >= min_anchor, "{path}: expected >={min_anchor} anchor bodies, got {anchor_n}");
+        assert!(
+            rag.joints.len() >= min_joints,
+            "{path}: expected >={min_joints} joints, got {}",
+            rag.joints.len()
+        );
+        assert!(
+            crate::havok_objects::should_auto_release_oblivion_rig(dyn_n, anchor_n, rag.joints.len()),
+            "{path} must auto-release into live Havok ragdoll simulation"
+        );
+
+        // Verify every body node exists in the NIF scene graph (required by swing_traps::let_go).
+        let objs = fnv_nif::scene::scene_objects(&file, &dec);
+        let mut world_pos_by_name = std::collections::HashMap::new();
+        for o in &objs {
+            if let Some(name) = &o.name {
+                world_pos_by_name.insert(name.clone(), o.transform.translation);
+            }
+        }
+        for (idx, b) in rag.bodies.iter().enumerate() {
+            let name = b
+                .object
+                .node
+                .as_deref()
+                .unwrap_or_else(|| panic!("{path}: body {idx} has no node name"));
+            assert!(
+                world_pos_by_name.contains_key(name),
+                "{path}: body {idx} node `{name}` missing from scene_objects"
+            );
+        }
+
+        // Verify PhysWorld builds all bodies & joints and dynamic links swing on player bump while anchor stays fixed.
+        let mut phys = fnv_phys::PhysWorld::new(fnv_phys::PhysParams::default());
+        let rag = std::sync::Arc::new(rag);
+        let poses: Vec<fnv_collide::Iso> = rag
+            .bodies
+            .iter()
+            .map(|b| {
+                let t = world_pos_by_name[b.object.node.as_deref().unwrap()];
+                fnv_collide::Iso {
+                    translation: [t[0], t[1], t[2] + 200.0],
+                    rotation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+                }
+            })
+            .collect();
+        let start = fnv_phys::RagdollStart {
+            form_id,
+            ragdoll: &rag,
+            scale: 1.0,
+            nodes: &poses,
+            velocity: [0.0; 3],
+            parts: &[],
+            asleep: false,
+        };
+        let report = phys.add_object_ragdoll(&start);
+        assert_eq!(report.bodies, rag.bodies.len(), "{path}: all bodies must spawn");
+        assert_eq!(report.joints, rag.joints.len(), "{path}: all joints must spawn");
+
+        // Also explicitly confirm a BallAndSocket joint works through PhysWorld::add_object_ragdoll.
+        let dyn_idx = rag
+            .bodies
+            .iter()
+            .position(|b| b.object.motion == fnv_collide::Motion::Dynamic)
+            .unwrap();
+        let anchor_idx = rag
+            .bodies
+            .iter()
+            .position(|b| b.object.motion != fnv_collide::Motion::Dynamic)
+            .unwrap();
+        let before_dyn = phys.ragdoll_nodes(form_id).unwrap()[dyn_idx].unwrap().translation;
+        let before_anchor = phys.ragdoll_nodes(form_id).unwrap()[anchor_idx].unwrap().translation;
+        let dv = crate::havok_objects::player_fixture_bump_dv(
+            before_dyn,
+            8.0,
+            [before_dyn[0] - 16.0, before_dyn[1], before_dyn[2] - 64.0],
+            20.0,
+            128.0,
+            [180.0, 40.0, 0.0],
+        )
+        .expect("player bump should produce velocity impulse");
+        assert!(phys.push_ragdoll(form_id, before_dyn, dv));
+        for _ in 0..10 {
+            phys.step();
+        }
+        let nodes_after = phys.ragdoll_nodes(form_id).unwrap();
+        let after_dyn = nodes_after[dyn_idx].unwrap().translation;
+        let after_anchor = nodes_after[anchor_idx].unwrap().translation;
+        let moved_dyn = ((after_dyn[0] - before_dyn[0]).powi(2)
+            + (after_dyn[1] - before_dyn[1]).powi(2)
+            + (after_dyn[2] - before_dyn[2]).powi(2))
+        .sqrt();
+        let moved_anchor = ((after_anchor[0] - before_anchor[0]).powi(2)
+            + (after_anchor[1] - before_anchor[1]).powi(2)
+            + (after_anchor[2] - before_anchor[2]).powi(2))
+        .sqrt();
+        assert!(moved_dyn > 1.0, "{path}: bumped dynamic prop must swing (moved={moved_dyn:.3})");
+        assert!(moved_anchor < 0.05, "{path}: fixed anchor must remain stationary (moved={moved_anchor:.3})");
+    }
+
+    // Synthetic BallAndSocket check (since Oblivion - Meshes.bsa uses Ragdoll/LimitedHinge/Hinge/StiffSpring,
+    // verify JointKind::Ball also builds and swings through add_object_ragdoll).
+    let bucket_bytes = vfs
+        .read(r"meshes\dungeons\chargen\ropebucket01.nif")
+        .expect("bucket exists")
+        .expect("read bucket");
+    let file = fnv_nif::NifFile::parse(&bucket_bytes, Some(&schema)).expect("parse bucket");
+    let dec = fnv_nif::scene::Decoded::new(&file, &bucket_bytes, &schema);
+    let mut rag = fnv_collide::ragdoll::ragdoll(&file, &dec);
+    for j in &mut rag.joints {
+        j.kind = fnv_collide::ragdoll::JointKind::Ball;
+    }
+    let objs = fnv_nif::scene::scene_objects(&file, &dec);
+    let world_pos_by_name: std::collections::HashMap<String, [f32; 3]> = objs
+        .iter()
+        .filter_map(|o| o.name.as_ref().map(|n| (n.clone(), o.transform.translation)))
+        .collect();
+    let poses: Vec<fnv_collide::Iso> = rag
+        .bodies
+        .iter()
+        .map(|b| {
+            let t = world_pos_by_name[b.object.node.as_deref().unwrap()];
+            fnv_collide::Iso {
+                translation: [t[0], t[1], t[2] + 200.0],
+                rotation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+            }
+        })
+        .collect();
+    let mut phys = fnv_phys::PhysWorld::new(fnv_phys::PhysParams::default());
+    let rag = std::sync::Arc::new(rag);
+    let report = phys.add_object_ragdoll(&fnv_phys::RagdollStart {
+        form_id: 0x0004_981D,
+        ragdoll: &rag,
+        scale: 1.0,
+        nodes: &poses,
+        velocity: [0.0; 3],
+        parts: &[],
+        asleep: false,
+    });
+    assert_eq!(report.bodies, rag.bodies.len());
+    assert_eq!(report.joints, rag.joints.len());
+    let dyn_idx = rag.bodies.iter().position(|b| b.object.motion == fnv_collide::Motion::Dynamic).unwrap();
+    let before = phys.ragdoll_nodes(0x0004_981D).unwrap()[dyn_idx].unwrap().translation;
+    assert!(phys.push_ragdoll(0x0004_981D, before, [120.0, 20.0, 0.0]));
+    for _ in 0..10 {
+        phys.step();
+    }
+    let after = phys.ragdoll_nodes(0x0004_981D).unwrap()[dyn_idx].unwrap().translation;
+    let moved = ((after[0] - before[0]).powi(2) + (after[1] - before[1]).powi(2) + (after[2] - before[2]).powi(2)).sqrt();
+    assert!(moved > 1.0, "BallAndSocket rope bucket must swing dynamically (moved={moved:.3})");
+}
+
+#[test]
 fn bug6_and_bug7_facegen_sex_toggle_and_khajiit_head_proportions() {
     // 1. Pure fallback test (always runs even without installed BSAs): Male != Female delta.
     let empty_cat = fnv_actor::creator::Catalogue::default();

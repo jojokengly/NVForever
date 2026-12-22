@@ -165,9 +165,17 @@ fn read_info(ty: i64, c: &Struct) -> Option<(JointKind, [f32; 3], [f32; 3], f32)
                     .zip(ax("perp_axis_in_b2"))
                     .and_then(|(b1, b2)| unit(cross(b1, b2)))
             })?;
-            let perp_b = ax("perp_axis_in_b1").or_else(|| {
-                ax("perp_axis_in_b2").and_then(|b2| unit(cross(axis_b, b2)))
-            })?;
+            let perp_b = ax("perp_axis_in_b1")
+                .or_else(|| ax("perp_axis_in_b2").and_then(|b2| unit(cross(axis_b, b2))))
+                .or_else(|| {
+                    // TES4 (`until 20.0.0.5`) unlimited `bhkHingeConstraint` stores only `axis_b`
+                    // with no `perp_axis_in_b1`/`b2`; any orthonormal vector perpendicular to
+                    // `axis_b` defines the same free hinge axis.
+                    (ty == 1).then(|| {
+                        let ref_v = if axis_b[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+                        unit(cross(axis_b, ref_v)).unwrap_or([0.0, 0.0, 1.0])
+                    })
+                })?;
             JointKind::Hinge {
                 axis_a,
                 perp_a,
