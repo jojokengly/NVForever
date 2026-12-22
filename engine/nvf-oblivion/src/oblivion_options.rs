@@ -535,6 +535,7 @@ pub enum OptionId {
     MovementInertia,
     AnimationSmoothing,
     ThirdPersonMotion,
+    ShowFirstPersonBody,
 }
 
 pub const VIDEO_OPTIONS: [OptionId; 27] = [
@@ -591,7 +592,7 @@ pub const CONTROLS_OPTIONS: [OptionId; 3] = [
     OptionId::SwapStickControls,
 ];
 
-pub const FEATURES_OPTIONS: [OptionId; 49] = [
+pub const FEATURES_OPTIONS: [OptionId; 50] = [
     OptionId::UiLayout,
     OptionId::OblivionNavigation,
     OptionId::FieldOfView,
@@ -645,6 +646,7 @@ pub const FEATURES_OPTIONS: [OptionId; 49] = [
     OptionId::MovementInertia,
     OptionId::AnimationSmoothing,
     OptionId::ThirdPersonMotion,
+    OptionId::ShowFirstPersonBody,
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -751,6 +753,7 @@ impl OptionId {
             Self::MovementInertia => "Movement Inertia",
             Self::AnimationSmoothing => "Animation Smoothing",
             Self::ThirdPersonMotion => "Third-Person Motion",
+            Self::ShowFirstPersonBody => "Show first-person body",
         }
     }
 
@@ -850,6 +853,7 @@ impl OptionId {
             Self::MovementInertia => "Add realistic momentum and weight when starting, stopping, or turning.",
             Self::AnimationSmoothing => "Smoothly crossfade locomotion and combat animation state transitions.",
             Self::ThirdPersonMotion => "Enable modern 360-degree third-person character turning and body lean.",
+            Self::ShowFirstPersonBody => "Show your own torso and legs when looking down in first person (arms and weapons always stay visible).",
         }
     }
 
@@ -927,7 +931,8 @@ impl OptionId {
             | Self::Sprint
             | Self::MovementInertia
             | Self::AnimationSmoothing
-            | Self::ThirdPersonMotion => ControlWidget::Toggle,
+            | Self::ThirdPersonMotion
+            | Self::ShowFirstPersonBody => ControlWidget::Toggle,
 
             Self::Resolution
             | Self::TextureSize
@@ -1035,6 +1040,7 @@ impl OptionId {
             Self::MovementInertia => Some("movement-inertia"),
             Self::AnimationSmoothing => Some("animation-smoothing"),
             Self::ThirdPersonMotion => Some("third-person-motion"),
+            Self::ShowFirstPersonBody => Some("first-person-body"),
             _ => None,
         }
     }
@@ -2065,7 +2071,13 @@ fn snapshot_all_binds(world: &World) -> Vec<ActionBindSnapshot> {
 
 pub fn apply_option_command(world: &mut World, cmd: OptionCommand) {
     match cmd {
-        OptionCommand::Toggle(id) => apply_toggle(world, id),
+        OptionCommand::Toggle(id) => {
+            apply_toggle(world, id);
+            if id == OptionId::ShowFirstPersonBody {
+                let on = read_engine_bool(world, "first-person-body").unwrap_or(false);
+                crate::oblivion_telemetry::emit_options_state(on, "navmesh", on);
+            }
+        }
         OptionCommand::Step(id, delta) => apply_step(world, id, delta),
         OptionCommand::SetSlider(id, frac) => apply_slider(world, id, frac),
         OptionCommand::ResetPage(page, dev) => apply_reset_page(world, page, dev),
@@ -4892,7 +4904,7 @@ mod tests {
         assert_eq!(OblivionAction::ALL[19], OblivionAction::Grab);
 
         // TES4F Features & Tweaks: all 4 NVForever enhancement categories, Oblivion-clean.
-        assert_eq!(FEATURES_OPTIONS.len(), 49);
+        assert_eq!(FEATURES_OPTIONS.len(), 50);
         for opt in FEATURES_OPTIONS {
             let text = format!("{} {}", opt.label(), opt.description()).to_ascii_lowercase();
             for banned in ["pip-boy", "v.a.t.s", "vats", "hardcore", "stewie", "nvf features", "radio"] {

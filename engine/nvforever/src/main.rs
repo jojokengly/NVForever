@@ -1209,6 +1209,9 @@ struct Args {
     /// docs/design/dialogue.md, Pausing.
     #[arg(long, alias = "dialogue-pause", default_value = "living", value_parser = ["living", "original"], requires = "play")]
     menu_pause: String,
+    /// Optional opt-in read-only JSONL telemetry output path (`NVF_OBL_TELEMETRY_LOG` / `NVF_TELEMETRY_JSONL`).
+    #[arg(long)]
+    telemetry_jsonl: Option<PathBuf>,
     /// In first person draw the player's own body too (seen looking down), not the arms
     /// alone as the original does; a switch of the settings page (player_body.rs).
     #[arg(long, requires = "play")]
@@ -2393,6 +2396,14 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         eprintln!("test aid NVF_PLAY_TEST_START_FOS: start at {:08X}, feet {:?}, heading {:.1}", s.at, s.feet, s.heading_deg);
     }
 
+    // Initialize opt-in read-only Oblivion telemetry from `--telemetry-jsonl` or env vars
+    // (`NVF_OBL_TELEMETRY_LOG` / `NVF_TELEMETRY_JSONL`); pure no-op when unset.
+    if is_oblivion {
+        nvf_oblivion::oblivion_telemetry::init(args.telemetry_jsonl.as_deref());
+    }
+    // Evaluate whether the title/main menu should open BEFORE `--menu` sets
+    // `args.new_game = true` and overwrites `args.cell` / `args.pos` (B08).
+    let open_main_menu = should_open_main_menu(&args);
     // The main menu stands over a new game, held until New Game is chosen.
     if args.menu {
         args.new_game = true;
@@ -3357,7 +3368,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     if let Some(pe) = pending_ess {
         app.insert_resource(pe);
     }
-    if should_open_main_menu(&args) {
+    if open_main_menu {
         app.insert_resource(nvf_play::main_menu::MainMenuStart);
     } else if args.play {
         // A run that starts in the world: held behind a loading screen until its cells,

@@ -6,6 +6,9 @@
 //! and constrained `CLOT`/`ARMO`/`MISC` props all simulate cleanly through the shared
 //! Havok object-ragdoll pipeline.
 
+use fnv_collide::ragdoll::Ragdoll;
+use fnv_collide::Motion;
+
 /// Returns `true` for TES4 Oblivion base record signatures that author Havok-constrained
 /// swinging/hanging world fixtures (`ACTI` signs/scales, `STAT` chains/roots/tapestries,
 /// `LIGH` hanging lamps/chandeliers, `MISC`/`CLOT`/`ARMO` jointed props).
@@ -22,6 +25,28 @@ pub const fn is_anchored_dynamic_fixture(dynamic_count: usize, anchor_count: usi
     dynamic_count > 0 && anchor_count > 0
 }
 
+/// Returns `true` when `path` identifies a cocked Oblivion mechanical dungeon trap model
+/// (swinging mace, swinging log, falling boulder cave-in, rolling logs) that must stay
+/// held in place until its trigger fires (`PlayGroup Unequip`), NOT auto-release on load.
+pub fn is_oblivion_trap_model(path: &str) -> bool {
+    let low = path.replace('/', "\\").to_ascii_lowercase();
+    low.contains("\\traps\\")
+        || low.contains("ctrap")
+        || low.contains("arcavein")
+        || low.contains("trapswing")
+        || low.contains("trapcavein")
+        || low.contains("traplogs")
+}
+
+/// Returns `true` when a parsed Oblivion trap NIF has at least one rigid body with
+/// positive mass that can be released into live dynamic physics (`Motion::Dynamic` or
+/// cocked `Motion::Keyframed`, e.g. `ctrapcavein01.nif`, `ctraplogs01.nif`, `ctrapswingmacelong01.nif`).
+pub fn has_releasable_trap_bodies(rag: &Ragdoll) -> bool {
+    rag.bodies
+        .iter()
+        .any(|b| b.object.mass > 0.0 && matches!(b.object.motion, Motion::Dynamic | Motion::Keyframed))
+}
+
 /// Returns `true` when an Oblivion jointed world rig should automatically release into
 /// live Havok object-ragdoll simulation upon streaming in (unlike FNV swinging traps,
 /// which wait for a script `trapUpdate` call).
@@ -32,6 +57,61 @@ pub const fn should_auto_release_oblivion_rig(
     joint_count: usize,
 ) -> bool {
     joint_count > 0 && is_anchored_dynamic_fixture(dynamic_count, anchor_count)
+}
+
+/// Path-aware auto-release gate: allows ambient hanging chains, buckets, signs, lamps,
+/// and Shivering Isles hanging roots, while keeping cocked dungeon traps held until triggered.
+pub fn should_auto_release_oblivion_rig_for_path(
+    path: &str,
+    dynamic_count: usize,
+    anchor_count: usize,
+    joint_count: usize,
+) -> bool {
+    !is_oblivion_trap_model(path)
+        && should_auto_release_oblivion_rig(dynamic_count, anchor_count, joint_count)
+}
+
+/// Prepares an ambient Oblivion hanging fixture ragdoll (`prisoncellchains01.nif`,
+/// `ropebucket01.nif`, `roothavok01.nif`) for stable pendulum simulation: anchors
+/// (`mass <= 0` or non-dynamic) stay strictly fixed, and dynamic links get realistic
+/// minimum linear & angular damping so bumps settle cleanly back to rest.
+pub fn prepare_oblivion_hanging_ragdoll(rag: &Ragdoll) -> Ragdoll {
+    let mut out = rag.clone();
+    for b in &mut out.bodies {
+        if b.object.motion == Motion::Dynamic && b.object.mass > 0.0 {
+            if !b.linear_damping.is_finite() || b.linear_damping < 0.45 {
+                b.linear_damping = 0.45;
+            }
+            if !b.angular_damping.is_finite() || b.angular_damping < 1.1 {
+                b.angular_damping = 1.1;
+            }
+        } else {
+            b.object.motion = Motion::Static;
+        }
+    }
+    out
+}
+
+/// Releases a cocked Oblivion mechanical trap (`ctrapswingmacelong01.nif`,
+/// `ctrapcavein01.nif`, `ctraplogs01.nif`) into live physics by promoting its cocked
+/// `Motion::Keyframed` bodies with `mass > 0` to `Motion::Dynamic`, while preserving
+/// zero-mass / `Motion::Static` wall/ceiling anchors as fixed bodies.
+pub fn release_oblivion_trap_ragdoll(rag: &Ragdoll) -> Ragdoll {
+    let mut out = rag.clone();
+    for b in &mut out.bodies {
+        if b.object.mass > 0.0 && matches!(b.object.motion, Motion::Keyframed | Motion::Dynamic) {
+            b.object.motion = Motion::Dynamic;
+            if !b.linear_damping.is_finite() || b.linear_damping < 0.05 {
+                b.linear_damping = 0.05;
+            }
+            if !b.angular_damping.is_finite() || b.angular_damping < 0.1 {
+                b.angular_damping = 0.1;
+            }
+        } else {
+            b.object.motion = Motion::Static;
+        }
+    }
+    out
 }
 
 /// Computes a realistic damped velocity bump (`dv`, game units/s) imparted to a dynamic
@@ -75,14 +155,14 @@ pub fn player_fixture_bump_dv(
     } else {
         (player_vel[0] / speed, player_vel[1] / speed)
     };
-    let vx = player_vel[0] * 0.55 + rx * (speed * 0.45);
-    let vy = player_vel[1] * 0.55 + ry * (speed * 0.45);
-    let vz = (player_vel[2] * 0.25 + speed * 0.08).clamp(-45.0, 45.0);
+    let vx = player_vel[0] * 0.50 + rx * (speed * 0.40);
+    let vy = player_vel[1] * 0.50 + ry * (speed * 0.40);
+    let vz = (player_vel[2] * 0.15 + speed * 0.04).clamp(-30.0, 30.0);
     let mag = (vx * vx + vy * vy + vz * vz).sqrt();
     if mag < 1.0 {
         return None;
     }
-    let cap = mag.min(135.0);
+    let cap = mag.min(95.0);
     let s = cap / mag;
     Some([vx * s, vy * s, vz * s])
 }

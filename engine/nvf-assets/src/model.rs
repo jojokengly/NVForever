@@ -356,6 +356,9 @@ pub fn node_path(nodes: &[ModelNode], names: &[&str]) -> Option<Vec<usize>> {
 pub struct RigNode {
     pub name: Option<String>,
     pub parent: Option<usize>,
+    /// NIF block index of this node (unique even when sibling nodes share a name,
+    /// e.g. Oblivion `prisoncellchains01.nif` / `roothavok01.nif`).
+    pub block: usize,
     /// Local transform in NIF (game) space.
     pub local: Transform,
     pub hidden: bool,
@@ -2458,6 +2461,7 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, asked: Asked<'_>, sh
                 RigNode {
                     name: o.name.clone(),
                     parent: o.parent.and_then(|p| index.get(&p).copied()),
+                    block: *b,
                     local: if k == 0 { Transform::IDENTITY } else { to_bevy(&o.transform) },
                     hidden: k > 0 && hidden_self(*b),
                     billboard: node_index.get(b).and_then(|&i| out.nodes[i].billboard),

@@ -2108,6 +2108,28 @@ pub fn advance_magic_timers_no_regen(
     }
 
     if let Some(ch) = character {
+        // Tick over-time Restore Health / Magicka / Fatigue for active timed potions
+        // (`duration > 1`, since 1s worth of restoration applies immediately on drink).
+        for pot in &runtime.state.active_potions {
+            for eff in &pot.effects {
+                if eff.duration <= 1 {
+                    continue;
+                }
+                let mag = eff.magnitude as f32 * dt_secs;
+                match fnv_game::oblivion_magic::MgefKind::from_sig(eff.effect_sig) {
+                    Some(fnv_game::oblivion_magic::MgefKind::RestoreHealth) => {
+                        ch.health = (ch.health + mag).clamp(0.0, ch.max_health);
+                    }
+                    Some(fnv_game::oblivion_magic::MgefKind::RestoreMagicka) => {
+                        ch.magicka = (ch.magicka + mag).clamp(0.0, ch.max_magicka());
+                    }
+                    Some(fnv_game::oblivion_magic::MgefKind::RestoreFatigue) => {
+                        ch.fatigue = (ch.fatigue + mag).clamp(0.0, ch.max_fatigue());
+                    }
+                    _ => {}
+                }
+            }
+        }
         runtime.sync_actor_from_character(ch);
     }
     runtime.state.tick_power_cooldowns(game_dt_secs);
@@ -2597,6 +2619,10 @@ pub fn max_potions_gmst_for_skill(alchemy_skill: u8) -> &'static str {
 /// Every system is strictly gated on [`nvf_assets::data::oblivion_game`].
 pub struct OblivionMagicPlugin;
 
+fn in_playing_or_menu(state: Option<Res<State<PlayState>>>) -> bool {
+    state.is_some_and(|s| matches!(s.get(), PlayState::Playing | PlayState::Menu))
+}
+
 impl Plugin for OblivionMagicPlugin {
     fn build(&self, app: &mut App) {
         nvf_play::save::add_save_hook(app, SAVE_HOOK);
@@ -2617,26 +2643,38 @@ impl Plugin for OblivionMagicPlugin {
             .add_message::<OblivionStaffCastRequest>()
             .add_systems(
                 Update,
-                (init_oblivion_magic_data, sync_oblivion_magic_equipment)
-                    .chain()
-                    .in_set(PlaySet::Input)
-                    .run_if(in_state(PlayState::Playing))
-                    .run_if(nvf_assets::data::oblivion_game)
-                    .run_if(crate::world_unheld),
+                (
+                    init_oblivion_magic_data
+                        .in_set(PlaySet::Input)
+                        .run_if(in_playing_or_menu)
+                        .run_if(nvf_assets::data::oblivion_game),
+                    sync_oblivion_magic_equipment
+                        .in_set(PlaySet::Input)
+                        .after(init_oblivion_magic_data)
+                        .run_if(in_state(PlayState::Playing))
+                        .run_if(nvf_assets::data::oblivion_game)
+                        .run_if(crate::world_unheld),
+                ),
             )
             .add_systems(
                 Update,
                 (
-                    process_oblivion_magic_item_requests,
-                    tick_magic_timers,
-                    step_oblivion_projectiles,
-                    capture_souls_on_actor_deaths,
-                )
-                    .chain()
-                    .in_set(PlaySet::Activation)
-                    .run_if(in_state(PlayState::Playing))
-                    .run_if(nvf_assets::data::oblivion_game)
-                    .run_if(crate::world_unheld),
+                    process_oblivion_magic_item_requests
+                        .in_set(PlaySet::Activation)
+                        .run_if(in_playing_or_menu)
+                        .run_if(nvf_assets::data::oblivion_game),
+                    (
+                        tick_magic_timers,
+                        step_oblivion_projectiles,
+                        capture_souls_on_actor_deaths,
+                    )
+                        .chain()
+                        .in_set(PlaySet::Activation)
+                        .after(process_oblivion_magic_item_requests)
+                        .run_if(in_state(PlayState::Playing))
+                        .run_if(nvf_assets::data::oblivion_game)
+                        .run_if(crate::world_unheld),
+                ),
             );
     }
 }
@@ -2847,6 +2885,7 @@ fn sync_oblivion_magic_equipment(
 #[allow(clippy::too_many_arguments)]
 fn process_oblivion_magic_item_requests(
     mut runtime: ResMut<OblivionMagicRuntime>,
+    play_world: Option<Res<PlayWorld>>,
     mut sim: Option<ResMut<SimState>>,
     mut script: Option<ResMut<ScriptState>>,
     mut hud: Option<ResMut<HudMessage>>,
@@ -2858,6 +2897,11 @@ fn process_oblivion_magic_item_requests(
     mut proj_spawns: MessageWriter<OblivionMagicProjectileSpawn>,
     mut sfx_out: MessageWriter<OblivionMagicSfxRequest>,
 ) {
+    if runtime.data.is_none() && !runtime.load_attempted {
+        if let Some(pw) = play_world.as_deref() {
+            runtime.ensure_loaded(pw.lo);
+        }
+    }
     let Some(data) = runtime.data.clone() else {
         drink_reqs.clear();
         poison_reqs.clear();
@@ -2893,6 +2937,19 @@ fn process_oblivion_magic_item_requests(
                 path: school_fail_sfx(MagicSchool::Restoration).to_owned(),
                 at: None,
             });
+            crate::oblivion_telemetry::emit(
+                "potion_consume",
+                serde_json::json!({
+                    "potion_id": format!("{:08X}", req.potion_id.0),
+                    "count_delta": 0,
+                    "hp_delta": 0.0,
+                    "mp_delta": 0.0,
+                    "sp_delta": 0.0,
+                    "drink_sfx_played": false,
+                    "fifth_potion_blocked": true,
+                    "active_potion_count": runtime.state.active_potions.len(),
+                }),
+            );
             continue;
         }
         if let Some(sim_st) = sim.as_deref_mut() {
@@ -2902,31 +2959,59 @@ fn process_oblivion_magic_item_requests(
         }
         match drink_oblivion_potion(&mut runtime, pot) {
             Ok((out, sfx)) => {
-                // Apply immediate potion effects to live OblivionCharacterState.
-                if let Some(ch) = script
-                    .as_deref_mut()
-                    .and_then(|s| s.rt.as_mut())
-                    .and_then(|rt| rt.game.player.oblivion.as_mut())
-                {
-                    let snap = runtime.actor.clone();
-                    for eff in &pot.effects {
-                        let exec = execute_effect(eff, &data, &snap, &snap, 1.0);
-                        let school = data
-                            .effect_by_sig(eff.effect_sig)
-                            .map_or(MagicSchool::Restoration, |m| m.school);
-                        apply_self_effect_outcome(
-                            &mut runtime,
-                            ch,
-                            pot.form_id,
-                            school,
-                            0.0,
-                            ActiveEffectSourceKind::Potion,
-                            &exec,
-                            true,
-                        );
+                let mut hp_delta = 0.0f32;
+                let mut mp_delta = 0.0f32;
+                let mut sp_delta = 0.0f32;
+                // Apply immediate potion effects to live OblivionCharacterState & sync back.
+                if let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) {
+                    if let Some(ch) = rt.game.player.oblivion.as_mut() {
+                        let (hp0, mp0, sp0) = (ch.health, ch.magicka, ch.fatigue);
+                        let snap = runtime.actor.clone();
+                        for eff in &pot.effects {
+                            let exec = execute_effect(eff, &data, &snap, &snap, 1.0);
+                            let school = data
+                                .effect_by_sig(eff.effect_sig)
+                                .map_or(MagicSchool::Restoration, |m| m.school);
+                            apply_self_effect_outcome(
+                                &mut runtime,
+                                ch,
+                                pot.form_id,
+                                school,
+                                0.0,
+                                ActiveEffectSourceKind::Potion,
+                                &exec,
+                                true,
+                            );
+                        }
+                        hp_delta = ch.health - hp0;
+                        mp_delta = ch.magicka - mp0;
+                        sp_delta = ch.fatigue - sp0;
+                        runtime.sync_actor_from_character(ch);
+                        if hp_delta > 0.0 {
+                            if let Some(extra) = rt.game.extra.get_mut(&FormId::PLAYER_REF) {
+                                if let Some(dmg) = extra.damage.as_mut() {
+                                    *dmg = (*dmg - f64::from(hp_delta)).max(0.0);
+                                }
+                            }
+                        }
                     }
+                    rt.game.player.oblivion_magic = Some(runtime.state.clone());
                 }
                 sfx_out.write(sfx);
+                crate::oblivion_telemetry::emit(
+                    "potion_consume",
+                    serde_json::json!({
+                        "potion_id": format!("{:08X}", pot.form_id.0),
+                        "potion_name": pot.name,
+                        "count_delta": -1,
+                        "hp_delta": hp_delta,
+                        "mp_delta": mp_delta,
+                        "sp_delta": sp_delta,
+                        "drink_sfx_played": true,
+                        "fifth_potion_blocked": false,
+                        "active_potion_count": out.active_potion_count,
+                    }),
+                );
                 info!(
                     "oblivion magic: drank potion {} ({}/{cap} active)",
                     pot.name,
@@ -2945,6 +3030,19 @@ fn process_oblivion_magic_item_requests(
                     path: school_fail_sfx(MagicSchool::Restoration).to_owned(),
                     at: None,
                 });
+                crate::oblivion_telemetry::emit(
+                    "potion_consume",
+                    serde_json::json!({
+                        "potion_id": format!("{:08X}", req.potion_id.0),
+                        "count_delta": 0,
+                        "hp_delta": 0.0,
+                        "mp_delta": 0.0,
+                        "sp_delta": 0.0,
+                        "drink_sfx_played": false,
+                        "fifth_potion_blocked": true,
+                        "active_potion_count": active,
+                    }),
+                );
             }
             Err(PotionError::EmptyPotion) => {
                 if let Some(sim_st) = sim.as_deref_mut() {

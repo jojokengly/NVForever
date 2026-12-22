@@ -331,6 +331,7 @@ fn dispatch_inventory_item_action(
     item_id: FormId,
     sim_state: &mut nvf_play::sim::SimState,
     cache: &OblivionMenuCache,
+    magic_rt: Option<&crate::oblivion_magic::OblivionMagicRuntime>,
     open_sub: &mut MessageWriter<live_submenus::OpenOblivionSubmenu>,
     potion_drinks: &mut MessageWriter<crate::oblivion_magic::OblivionPotionDrinkRequest>,
     poison_applies: &mut MessageWriter<crate::oblivion_magic::OblivionPoisonApplyRequest>,
@@ -347,7 +348,11 @@ fn dispatch_inventory_item_action(
     };
     // Wire potions and poisons through the checked magic item request handlers so
     // inventory removal only happens after potion-cap / weapon-poison validation succeeds.
-    if let Some(pot) = cache.magic.potions.get(&item_id) {
+    let resolved_potion = magic_rt
+        .and_then(|m| m.data.as_ref())
+        .and_then(|d| d.potions.get(&item_id).map(|p| (p, d)))
+        .or_else(|| cache.magic.potions.get(&item_id).map(|p| (p, &cache.magic)));
+    if let Some((pot, magic_data)) = resolved_potion {
         if sim_state
             .world
             .item_count(FormId::PLAYER_REF, item_id)
@@ -356,7 +361,7 @@ fn dispatch_inventory_item_action(
         {
             return false;
         }
-        if pot.is_poison(&cache.magic) {
+        if pot.is_poison(magic_data) {
             poison_applies.write(crate::oblivion_magic::OblivionPoisonApplyRequest {
                 poison_id: item_id,
             });
@@ -435,10 +440,12 @@ fn journal_keys(
     keys: Res<ButtonInput<KeyCode>>,
     active: Res<ActiveMenu>,
     mut state: ResMut<OblivionMenuState>,
-    cache: Res<OblivionMenuCache>,
+    mut cache: ResMut<OblivionMenuCache>,
     mut ui_settings: ResMut<OblivionUiSettings>,
     mut wheel: ResMut<HotkeyWheelState>,
     play: Res<State<PlayState>>,
+    play_world: Option<Res<nvf_play::PlayWorld>>,
+    magic_rt: Option<Res<crate::oblivion_magic::OblivionMagicRuntime>>,
     console: Option<Res<nvf_play::console::Console>>,
     mut sim: Option<ResMut<nvf_play::sim::SimState>>,
     mut menu_out: MessageWriter<MenuInput>,
@@ -455,8 +462,18 @@ fn journal_keys(
                 match wheel.selected_entry() {
                     Some(HotkeyEntry::Spell {id,..}) => state.active_spell = Some(*id),
                     Some(HotkeyEntry::Item {id,..}) => {
+                        let id = *id;
+                        cache.ensure_loaded(play_world.as_deref());
                         if let Some(sim) = sim.as_deref_mut() {
-                            dispatch_inventory_item_action(*id,sim,&cache,&mut open_sub,&mut potion_drinks,&mut poison_applies);
+                            dispatch_inventory_item_action(
+                                id,
+                                sim,
+                                &cache,
+                                magic_rt.as_deref(),
+                                &mut open_sub,
+                                &mut potion_drinks,
+                                &mut poison_applies,
+                            );
                         }
                     }
                     None => {}
@@ -633,6 +650,7 @@ fn journal_keys(
                         item_id,
                         sim_state,
                         &cache,
+                        magic_rt.as_deref(),
                         &mut open_sub,
                         &mut potion_drinks,
                         &mut poison_applies,
@@ -1176,7 +1194,9 @@ pub(crate) fn on_inv_row_click(
     mut sfx: MessageWriter<PlayOblivionUiSfx>,
     btns: Query<&InvActionButton>,
     mut state: ResMut<OblivionMenuState>,
-    cache: Res<OblivionMenuCache>,
+    mut cache: ResMut<OblivionMenuCache>,
+    play_world: Option<Res<nvf_play::PlayWorld>>,
+    magic_rt: Option<Res<crate::oblivion_magic::OblivionMagicRuntime>>,
     mut sim: Option<ResMut<nvf_play::sim::SimState>>,
     mut menu_out: MessageWriter<MenuInput>,
     mut open_sub: MessageWriter<live_submenus::OpenOblivionSubmenu>,
@@ -1194,10 +1214,12 @@ pub(crate) fn on_inv_row_click(
     match action {
         InvActionButton::EquipUse => {
             if let (Some(item_id), Some(sim_state)) = (state.selected_item_id, sim.as_deref_mut()) {
+                cache.ensure_loaded(play_world.as_deref());
                 if dispatch_inventory_item_action(
                     item_id,
                     sim_state,
                     &cache,
+                    magic_rt.as_deref(),
                     &mut open_sub,
                     &mut potion_drinks,
                     &mut poison_applies,

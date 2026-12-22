@@ -642,9 +642,14 @@ pub fn apply_npc_live_steering(
     nearby_actors: &[[f32; 3]],
 ) -> bool {
     use crate::nav::OblivionNavMode;
-    // Keep the CharacterGen crumble rat walking straight into `0003E31C` instead
-    // of deflecting sideways around the masonry collider it must activate.
-    if mode == OblivionNavMode::ClassicPgrd || push_bricks(npc) {
+    // Keep the CharacterGen crumble rat walking straight into `0003E31C` and keep the
+    // Emperor/Blades crossing the narrow `CGPlayerCellDoor` doorway cleanly instead of
+    // deflecting sideways off doorframes (B31).
+    let prison_doorway_pkg = matches!(
+        npc.authoritative_package_id,
+        Some(FormId(0x32b16 | 0x4d84e | 0x2c2f0 | 0x4d84d | 0x32b17))
+    );
+    if mode == OblivionNavMode::ClassicPgrd || push_bricks(npc) || prison_doorway_pkg {
         return false;
     }
     let dx = npc.pos[0] - prev_pos[0];
@@ -1452,8 +1457,15 @@ fn step_scripted_ai_with_planner(
 /// assassins in `MQ01`) never stack inside the exact same coordinate.
 pub const NPC_MIN_SEPARATION: f32 = 46.0;
 
+/// Non-combat gentle clearance (game units) for traveling authored-package NPCs so
+/// narrow dungeon corridors and prison doorways never bounce NPCs off markers (B31).
+pub const NPC_CORRIDOR_SEPARATION: f32 = 24.0;
+
 /// Enforces smooth pairwise horizontal separation between living, unfrozen NPCs in the
-/// same cell (both while moving and while standing/fighting in melee).
+/// same cell. Combatants maintain full [`NPC_MIN_SEPARATION`] (`46u`) so melee fights
+/// (e.g. `MQ01` Mythic Dawn assassins & Blades) never stack, while standing/arrived
+/// non-combat authored-package NPCs (e.g. Blades outside the prison cell door) are never
+/// pushed off their markers or into doorway walls (B31).
 pub fn separate_overlapping_npcs(
     state: &mut OblivionAiSystemState,
     dt: f32,
@@ -1462,50 +1474,90 @@ pub fn separate_overlapping_npcs(
     if !dt.is_finite() || dt <= 0.0 {
         return;
     }
-    let active: Vec<(FormId, u32, [f32; 3])> = state
+    struct Entry {
+        id: FormId,
+        cell: u32,
+        pos: [f32; 3],
+        in_combat: bool,
+        authored: bool,
+        near_goal_or_doorway: bool,
+    }
+    let active: Vec<Entry> = state
         .npcs
         .iter()
         .filter(|(&id, n)| !n.is_dead && n.unconscious_timer <= 0.0 && !is_frozen(id))
-        .map(|(&id, n)| (id, n.cell_id, n.pos))
+        .map(|(&id, n)| {
+            let in_combat = n.combat_target_player
+                || n.current_disposition == OblivionCombatDisposition::Hostile;
+            let authored = n.authoritative_package_id.is_some();
+            let doorway_pkg = matches!(
+                n.authoritative_package_id,
+                Some(FormId(0x32b16 | 0x4d84e | 0x2c2f0 | 0x4d84d | 0x32b17))
+            );
+            let near_goal = n.package_target_pos.is_some_and(|goal| {
+                (goal[0] - n.pos[0]).hypot(goal[1] - n.pos[1]) <= 120.0
+            }) || n.path_waypoints.is_empty();
+            Entry {
+                id,
+                cell: n.cell_id,
+                pos: n.pos,
+                in_combat,
+                authored,
+                near_goal_or_doorway: !in_combat && authored && (doorway_pkg || near_goal),
+            }
+        })
         .collect();
     if active.len() < 2 {
         return;
     }
-    let max_step = (220.0 * dt).clamp(1.0, 24.0);
-    let mut deltas: BTreeMap<FormId, [f32; 2]> = BTreeMap::new();
+    let combat_max_step = (220.0 * dt).clamp(1.0, 24.0);
+    let corridor_max_step = (60.0 * dt).clamp(0.5, 6.0);
+    let mut deltas: BTreeMap<FormId, ([f32; 2], f32)> = BTreeMap::new();
     for i in 0..active.len() {
-        let (id_a, cell_a, pos_a) = active[i];
-        for &(id_b, cell_b, pos_b) in &active[i + 1..] {
-            if cell_a != cell_b || (pos_a[2] - pos_b[2]).abs() > 72.0 {
+        let a = &active[i];
+        for b in &active[i + 1..] {
+            if a.cell != b.cell || (a.pos[2] - b.pos[2]).abs() > 72.0 {
                 continue;
             }
-            let dx = pos_b[0] - pos_a[0];
-            let dy = pos_b[1] - pos_a[1];
+            let combat_pair = a.in_combat || b.in_combat;
+            let unauthored_pair = !a.authored && !b.authored;
+            if !combat_pair && (a.near_goal_or_doorway || b.near_goal_or_doorway) {
+                continue;
+            }
+            let (min_sep, max_step) = if combat_pair || unauthored_pair {
+                (NPC_MIN_SEPARATION, combat_max_step)
+            } else {
+                (NPC_CORRIDOR_SEPARATION, corridor_max_step)
+            };
+            let dx = b.pos[0] - a.pos[0];
+            let dy = b.pos[1] - a.pos[1];
             let dist = dx.hypot(dy);
-            if !dist.is_finite() || dist >= NPC_MIN_SEPARATION {
+            if !dist.is_finite() || dist >= min_sep {
                 continue;
             }
             let (nx, ny) = if dist > 1e-3 {
                 (dx / dist, dy / dist)
             } else {
-                let angle = ((id_a.0 ^ id_b.0.rotate_left(7)) as f32 * 0.618_034)
+                let angle = ((a.id.0 ^ b.id.0.rotate_left(7)) as f32 * 0.618_034)
                     % std::f32::consts::TAU;
                 (angle.cos(), angle.sin())
             };
-            let push = ((NPC_MIN_SEPARATION - dist) * 0.5).min(max_step);
-            let da = deltas.entry(id_a).or_insert([0.0; 2]);
-            da[0] -= nx * push;
-            da[1] -= ny * push;
-            let db = deltas.entry(id_b).or_insert([0.0; 2]);
-            db[0] += nx * push;
-            db[1] += ny * push;
+            let push = ((min_sep - dist) * 0.5).min(max_step);
+            let da = deltas.entry(a.id).or_insert(([0.0; 2], max_step));
+            da.0[0] -= nx * push;
+            da.0[1] -= ny * push;
+            da.1 = da.1.max(max_step);
+            let db = deltas.entry(b.id).or_insert(([0.0; 2], max_step));
+            db.0[0] += nx * push;
+            db.0[1] += ny * push;
+            db.1 = db.1.max(max_step);
         }
     }
-    for (id, [ox, oy]) in deltas {
+    for (id, ([ox, oy], cap)) in deltas {
         if let Some(npc) = state.npcs.get_mut(&id) {
             let mag = ox.hypot(oy);
             if mag > 1e-4 && mag.is_finite() {
-                let scale = (mag.min(max_step)) / mag;
+                let scale = (mag.min(cap)) / mag;
                 npc.pos[0] += ox * scale;
                 npc.pos[1] += oy * scale;
             }
@@ -2289,6 +2341,44 @@ pub fn sync_prison_packages(game: &mut fnv_game::Game<'_>, state: &mut OblivionA
                 if game.present(actor) && !game.ai_off(actor) && !game.is_dead(actor) {
                     let package = game.evaluate_package(actor);
                     bevy::log::info!("CharacterGen {stage} actor {actor:?} selected {package:?}");
+                }
+            }
+        }
+    }
+    // B31: At CharacterGen stage 14, Glenroy (`0x32a16`, package `CGGlenroyToMarkerB`
+    // `0x32b16`) unlocks and opens `CGPlayerCellDoor` (`0x1fc44`) BEFORE crossing into
+    // the player's cell so live door collision never traps the Blades outside the cell.
+    if let Some(st @ 14..=18) = stage {
+        const CELL_DOOR: FormId = FormId(0x1fc44);
+        const GLENROY: FormId = FormId(0x32a16);
+        let door_open = game.world.peek(CELL_DOOR).is_some_and(|r| r.open);
+        if !door_open {
+            let door_pos = game
+                .world
+                .placed
+                .get(CELL_DOOR)
+                .map_or([352.0, -64.0, 32.0], |p| p.pos);
+            let glenroy_pos = state
+                .npcs
+                .get(&GLENROY)
+                .map(|n| n.pos)
+                .or_else(|| game.world.peek(GLENROY).map(|r| r.pos));
+            let near_door = glenroy_pos.is_some_and(|p| {
+                (p[0] - door_pos[0]).hypot(p[1] - door_pos[1]) <= 260.0
+            });
+            let glenroy_entering = game
+                .extra
+                .get(&GLENROY)
+                .and_then(|e| e.current_package)
+                == Some(FormId(0x32b16));
+            if st >= 15 || (glenroy_entering && near_door) {
+                let _ = game.world.unlock(CELL_DOOR);
+                if let Err(err) = game.set_ref_open(CELL_DOOR, true) {
+                    bevy::log::warn!("CGPlayerCellDoor unlock/open failed: {err}");
+                } else {
+                    bevy::log::info!(
+                        "CharacterGen {st}: Glenroy unlocked and opened CGPlayerCellDoor (0x0001FC44)"
+                    );
                 }
             }
         }

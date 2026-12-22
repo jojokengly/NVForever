@@ -819,6 +819,20 @@ impl OblivionCombatState {
         }
         self.swing_variant = self.swing_variant.wrapping_add(1);
 
+        if blocked || attacker_recoils || defender_staggers {
+            let reduction = if reflect.remaining_damage > 1e-4 {
+                ((reflect.remaining_damage - damage) / reflect.remaining_damage).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            crate::oblivion_telemetry::emit_block_event(
+                blocked,
+                reduction,
+                attacker_recoils,
+                defender_staggers,
+            );
+        }
+
         OblivionIncomingHitResult {
             final_damage,
             reflected_damage: reflect.reflected_damage,

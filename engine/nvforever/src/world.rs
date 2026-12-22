@@ -3444,10 +3444,13 @@ pub fn spawn_model(
     let idle = model.rig.as_ref().and_then(|rig| rig.idle.as_ref()).filter(|c| !(c.only_free_motion() && is_item(&base.sig)));
     // An activator whose model joins its bodies (a swinging trap): its nodes, for its
     // bodies to move once it is let go (swing_traps.rs).
-    let jointed = model.jointed
+    let jointed = (model.jointed
         && (&base.sig == b"ACTI"
             || (nvf_assets::data::oblivion_game()
-                && nvf_oblivion::havok_objects::is_oblivion_constrained_base(&base.sig)));
+                && nvf_oblivion::havok_objects::is_oblivion_constrained_base(&base.sig))))
+        || (nvf_assets::data::oblivion_game()
+            && &base.sig == b"ACTI"
+            && model.rig.as_ref().is_some_and(|r| r.group("Unequip").is_some()));
     // A destroyed reference drawn with its destruction model (destroyed.rs: not its base
     // object's model) whose bodies are loose parts, a car's hulk: its nodes, for the
     // bodies to move once they fall (wrecks.rs). Any other model in place of the base's
@@ -3468,7 +3471,14 @@ pub fn spawn_model(
         // (fnv_actor::anims::random_anim_start; animation.md §8).
         let phase = if random_anim_start(world, base.form_id) { crate::actors::clip_phase(r) } else { 0.0 };
         stats.refs_random_start += usize::from(phase > 0.0 && rig.idle.is_some());
-        let (root, drawn, nodes) = rig.spawn_nodes(commands, parent, Transform::from_matrix(Mat4::from(rt)), &path, phase);
+        let (root, drawn, nodes, entities) = rig.spawn_indexed(
+            commands,
+            parent,
+            Transform::from_matrix(Mat4::from(rt)),
+            &path,
+            phase,
+            rig.idle.as_ref(),
+        );
         commands.entity(root).insert(RefVisual(r));
         for e in &drawn {
             commands.entity(*e).insert(RefVisual(r));
@@ -3520,7 +3530,18 @@ pub fn spawn_model(
             commands.entity(root).insert(crate::lights::LightRig { reference: r, anchor });
         }
         if jointed {
-            commands.entity(root).insert(crate::swing_traps::TrapRig { form_id: r, path: path.clone(), nodes: nodes.clone() });
+            let nodes_by_block: HashMap<usize, Entity> = rig
+                .nodes
+                .iter()
+                .zip(entities.iter().copied())
+                .map(|(n, e)| (n.block, e))
+                .collect();
+            commands.entity(root).insert(crate::swing_traps::TrapRig {
+                form_id: r,
+                path: path.clone(),
+                nodes: nodes.clone(),
+                nodes_by_block,
+            });
         }
         if wreck {
             commands.entity(root).insert(crate::wrecks::WreckRig { form_id: r, path: path.clone(), nodes: nodes.clone(), kind: crate::wrecks::LooseKind::Destroyed });

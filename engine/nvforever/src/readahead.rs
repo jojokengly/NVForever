@@ -167,7 +167,15 @@ fn plan_wearing(world: &ActorWorld, sim: Option<&fnv_sim::World<'_>>, equipment:
         let shaped = world.facegen_enabled && a.shape_facegen(world.race_facegen).is_some();
         let morphs = if shaped { a.parts.iter().map(|p| p.model.clone()).collect() } else { Vec::new() };
         let offsets = a.skin_fgts(world.race_facegen).filter(|_| world.facegen_enabled).map_or_else(Vec::new, |fgts| offset_keys(&a, shaped, &fgts));
-        let mut textures: Vec<String> = a.parts.iter().filter_map(|p| p.texture.clone()).chain(a.body_texture.clone()).chain(a.hand_texture.clone()).collect();
+        let mut textures: Vec<String> = a
+            .parts
+            .iter()
+            .filter_map(|p| p.texture.clone())
+            .chain(a.body_texture.clone())
+            .chain(a.leg_texture.clone())
+            .chain(a.hand_texture.clone())
+            .chain(a.foot_texture.clone())
+            .collect();
         textures.sort();
         textures.dedup();
         Some(Plan { parts, skeleton: a.skeleton, body, prefix: Some(held.unwrap_or(AnimType::HandToHand).prefix()), arms: Vec::new(), facegen, morphs, offsets, textures })
@@ -190,9 +198,11 @@ pub struct SkinShown {
     pub texture: String,
     /// The NPC's parts: model, given texture, whether worn (`role == "armor"`).
     pub parts: Vec<(String, Option<String>, bool)>,
-    /// The race's body and hand skin textures (`Appearance::worn_skin_texture`).
+    /// The race's body, hand, and (Oblivion) leg/foot skin textures (`Appearance::worn_skin_texture`).
     pub body: Option<String>,
     pub hand: Option<String>,
+    pub leg: Option<String>,
+    pub foot: Option<String>,
 }
 
 impl SkinShown {
@@ -204,6 +214,8 @@ impl SkinShown {
         let worn = |t: Option<&str>| match worn_skin(t)? {
             WornSkin::Body => self.body.as_deref(),
             WornSkin::Hand => self.hand.as_deref(),
+            WornSkin::LowerBody => self.leg.as_deref(),
+            WornSkin::Foot => self.foot.as_deref(),
         };
         let mut shown = false;
         for (model, given, armor) in &self.parts {
@@ -232,7 +244,14 @@ fn offset_keys(a: &fnv_actor::resolve::Appearance, shaped: bool, fgts: &[f64]) -
         let parts: Vec<_> = a.parts.iter().map(|p| (p.model.clone(), p.texture.clone(), p.role == "armor")).collect();
         for (texture, egt) in [(&a.body_texture, Some(body_egt.to_string())), (&a.hand_texture, hand_egt)] {
             if let (Some(texture), Some(egt)) = (texture, egt) {
-                let skin = SkinShown { texture: fnv_vfs::texture_path(texture), parts: parts.clone(), body: a.body_texture.clone(), hand: a.hand_texture.clone() };
+                let skin = SkinShown {
+                    texture: fnv_vfs::texture_path(texture),
+                    parts: parts.clone(),
+                    body: a.body_texture.clone(),
+                    hand: a.hand_texture.clone(),
+                    leg: a.leg_texture.clone(),
+                    foot: a.foot_texture.clone(),
+                };
                 keys.push(PlanOffset { key: OffsetKey::new(egt, fgts), skin: Some(skin) });
             }
         }

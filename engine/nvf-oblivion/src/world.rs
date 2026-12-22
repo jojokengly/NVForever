@@ -1875,16 +1875,18 @@ pub const FORM_CTRAP_LOGS_01: FormId = FormId(0x0005_1AC1);
 /// Verified Imperial Prison hanging cell chains `STAT` base (`PrisonCellChains01`, `Oblivion.esm`).
 pub const FORM_PRISON_CELL_CHAINS_01: FormId = FormId(0x0008_5A44);
 
-/// Classification of live Oblivion dungeon tripwires and linked mechanical traps.
+/// Classification of live Oblivion dungeon triggers and linked mechanical traps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OblivionCaveTrapKind {
     Tripwire,
+    PressurePlate,
     SwingingMace,
     RollingLogs,
+    FallingBoulders,
 }
 
-/// Classifies an Oblivion cave tripwire or mechanical log/mace trap by verified base FormID
-/// or EditorID, returning `(kind, trap_category_name, sfx_form_id, trigger_radius_units)`.
+/// Classifies an Oblivion cave/ruin trigger or mechanical boulder/log/mace trap by
+/// verified base FormID or EditorID, returning `(kind, trap_category_name, sfx_form_id, trigger_radius_units)`.
 pub fn classify_oblivion_tripwire_or_trap(
     base: FormId,
     edid: Option<&str>,
@@ -1904,8 +1906,20 @@ pub fn classify_oblivion_tripwire_or_trap(
     let low = edid?.to_ascii_lowercase();
     if low.contains("tripwire") {
         Some((OblivionCaveTrapKind::Tripwire, "Tripwire", 0x0008_4A96, 56.0))
-    } else if low.contains("trapswingmace") || low.contains("swingmace") {
+    } else if low.contains("pressureplate") {
+        Some((OblivionCaveTrapKind::PressurePlate, "PressurePlate", 0x0000_0F25, 56.0))
+    } else if low.contains("trapswingmace")
+        || low.contains("swingmace")
+        || low.contains("trapswinglog")
+        || low.contains("swinglog")
+    {
         Some((OblivionCaveTrapKind::SwingingMace, "SwingBlade", 0x0008_4A96, 112.0))
+    } else if low.contains("trapcavein")
+        || low.contains("caveintrap")
+        || low.contains("fallingboulder")
+        || (low.contains("cavein") && low.contains("trap"))
+    {
+        Some((OblivionCaveTrapKind::FallingBoulders, "SpikePit", 0x0008_4A96, 128.0))
     } else if low.contains("traplogs") || low.contains("logtrap") {
         Some((OblivionCaveTrapKind::RollingLogs, "SpikePit", 0x0008_4A96, 128.0))
     } else {

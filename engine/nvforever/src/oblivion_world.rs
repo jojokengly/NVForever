@@ -2719,6 +2719,7 @@ fn tick_live_contacts(
     let mut hits = Vec::new();
     let mut anim_triggers: Vec<(FormId, &'static str)> = Vec::new();
     let mut script_triggers: Vec<(FormId, FormId)> = Vec::new();
+    let mut activate_links: Vec<(FormId, FormId)> = Vec::new();
     for &(id, base, pos, scale) in &cache.fixtures {
         if !sim.world.is_enabled(id).unwrap_or(false) {
             continue;
@@ -2739,12 +2740,19 @@ fn tick_live_contacts(
             }
             continue;
         };
+        let is_trigger = name == "PressurePlate"
+            || cave_trap.is_some_and(|(k, _, _, _)| {
+                matches!(
+                    k,
+                    OblivionCaveTrapKind::Tripwire | OblivionCaveTrapKind::PressurePlate
+                )
+            });
         let is_tripwire = cave_trap
             .is_some_and(|(k, _, _, _)| k == OblivionCaveTrapKind::Tripwire);
         let trap = objects.traps.entry(id).or_insert_with(|| {
             AyleidTrapState::new(
                 classify_ayleid_trap_kind(Some(name), None),
-                if is_tripwire { 0.0 } else { 35.0 },
+                if is_trigger { 0.0 } else { 35.0 },
                 if is_tripwire { 9999.0 } else { 5.0 },
             )
         });
@@ -2774,10 +2782,12 @@ fn tick_live_contacts(
                 sound: FormId(sfx),
                 at: Some(center),
             });
-            if is_tripwire {
-                // Natural Caverns tripwire (`CGTrigTripwire01`): snap the wire (`PlayGroup Forward`),
-                // fire `OnTrigger` for its script, and daisy-chain its `XESP` linked log/mace traps
-                // (`PlayGroup Unequip`) so hanging spiked logs / rolling logs visibly release!
+            if is_trigger {
+                // Dungeon tripwires & pressure plates (`CGTrigTripwire01`, `*TrigPressurePlate*`):
+                // animate the trigger (`PlayGroup Forward`), fire `OnTrigger` for its script, and
+                // daisy-chain its `XESP` linked boulder/log/mace traps (`PlayGroup Unequip` +
+                // `OnActivate`) so hanging maces, falling boulders, and rolling logs release
+                // into real Rapier physics!
                 script_triggers.push((id, actor));
                 anim_triggers.push((id, "Forward"));
                 let mut cur = id;
@@ -2797,16 +2807,12 @@ fn tick_live_contacts(
                         .map(|r| r.pos)
                         .or_else(|| sim.refs.get(parent_ref).map(|r| r.pos))
                         .unwrap_or(center);
+                    activate_links.push((parent_ref, id));
                     anim_triggers.push((parent_ref, "Unequip"));
                     sound.write(nvf_play::sfx::PlaySound {
                         sound: FormId(0x0008_4A96),
                         at: Some(linked_center),
                     });
-                    for (&target, &feet) in &positions {
-                        if Vec3::from(linked_center).distance(feet.into()) <= 144.0 {
-                            hits.push((target, 35.0));
-                        }
-                    }
                     cur = parent_ref;
                 }
             } else if cave_trap.is_some() {
@@ -2822,6 +2828,14 @@ fn tick_live_contacts(
                 fnv_game::game::event::ON_TRIGGER,
                 Some(fnv_script::vm::Value::Ref(actor.0)),
                 Some(actor),
+            );
+        }
+        for (trap_ref, trigger_ref) in activate_links {
+            rt.game.ref_event(
+                trap_ref,
+                fnv_game::game::event::ON_ACTIVATE,
+                Some(fnv_script::vm::Value::Ref(trigger_ref.0)),
+                Some(trigger_ref),
             );
         }
         for (target_ref, group_name) in anim_triggers {

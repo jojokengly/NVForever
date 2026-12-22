@@ -49,7 +49,9 @@ pub(super) fn prepare(
         .filter_map(|p| p.texture.as_deref());
     for path in textures
         .chain(a.body_texture.as_deref())
+        .chain(a.leg_texture.as_deref())
         .chain(a.hand_texture.as_deref())
+        .chain(a.foot_texture.as_deref())
     {
         let texture = fnv_vfs::texture_path(path);
         if !skins.iter().any(|s| s.texture == texture) {

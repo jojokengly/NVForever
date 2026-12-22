@@ -553,7 +553,10 @@ pub fn part_uses(a: &Appearance, world: &ActorWorld, ctx: &mut ActorCtx, stats: 
             for (i, s) in part.shapes.iter().enumerate().filter(|(_, s)| !s.cap) {
                 let given = worn_skin[i].or(p.texture.as_deref().filter(|_| takes_texture[i]));
                 let race_skin = given.or_else(|| s.base_texture()).map(fnv_vfs::texture_path).is_some_and(|t| {
-                    [&a.body_texture, &a.hand_texture].into_iter().flatten().any(|k| fnv_vfs::texture_path(k) == t)
+                    [&a.body_texture, &a.leg_texture, &a.hand_texture, &a.foot_texture]
+                        .into_iter()
+                        .flatten()
+                        .any(|k| fnv_vfs::texture_path(k) == t)
                 });
                 if race_skin || p.role == "hair" || (p.role == "head:head" && takes_texture[i]) {
                     materials[i] = cache.role_legacy(&mut ctx.models.materials, &materials[i]);

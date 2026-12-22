@@ -47,25 +47,36 @@ const PLAYER_RADIUS: f32 = 20.0;
 /// A trap's swing is logged this many times, a second apart.
 const SWING_LOGS: u32 = 8;
 
-/// On the root of a drawn jointed activator: its reference, model and nodes by name.
+/// On the root of a drawn jointed activator or releasable Oblivion physics trap:
+/// its reference, model, nodes by name, and exact nodes by NIF block index.
 #[derive(Component)]
 pub struct TrapRig {
     pub form_id: u32,
     pub path: String,
     pub nodes: HashMap<String, Entity>,
+    pub nodes_by_block: HashMap<usize, Entity>,
 }
 
-/// A trap let go.
+/// A trap or hanging Oblivion fixture let go into live physics.
 struct Swinging {
     root: Entity,
+    path: String,
     data: Arc<Ragdoll>,
     /// Per body, the node entity it moves (dynamic bodies only).
     nodes: Vec<Option<Entity>>,
     /// Per body, its bounding sphere in its node's frame (centre, radius), unscaled.
     spheres: Vec<([f32; 3], f32)>,
+    /// Initial world position of the first anchor (or body 0) for drift telemetry.
+    anchor_origin: [f32; 3],
+    /// Initial world position of the heaviest moving body for swing-angle telemetry.
+    weight_origin: [f32; 3],
+    /// True for mechanical traps (boulders/maces/logs), false for ambient hanging props.
+    is_trap: bool,
     scale: f32,
-    /// The heaviest moving body (the log, the beam): logged as it swings.
+    /// The heaviest moving body (the log, the beam, the mace): logged as it swings.
     weight: usize,
+    /// Cooldown before another player bump impulse applies to this rig (seconds).
+    bump_cooldown: f32,
     /// Seconds to the next log line of its swing.
     log_in: f32,
     /// Lines left to log.
@@ -75,7 +86,7 @@ struct Swinging {
 #[derive(Resource, Default)]
 struct SwingTraps {
     swinging: HashMap<u32, Swinging>,
-    /// The models' jointed bodies, by model path (read once).
+    /// The models' jointed/releasable bodies, by model path (read once).
     cache: HashMap<String, Option<Arc<Ragdoll>>>,
     let_go: u32,
     hits: u32,
@@ -94,6 +105,7 @@ impl Plugin for SwingTrapsPlugin {
 impl SwingTraps {
     fn data(&mut self, data: &GameData, path: &str) -> Option<Arc<Ragdoll>> {
         let key = fnv_vfs::normalize(path);
+        let oblivion = nvf_assets::data::oblivion_game();
         self.cache
             .entry(key.clone())
             .or_insert_with(|| {
@@ -104,7 +116,11 @@ impl SwingTraps {
                     Ok(fnv_collide::ragdoll::ragdoll(&file, &dec))
                 });
                 match read {
-                    Ok(r) if !r.joints.is_empty() => Some(Arc::new(r)),
+                    Ok(r) if !r.joints.is_empty()
+                        || (oblivion && nvf_oblivion::havok_objects::has_releasable_trap_bodies(&r)) =>
+                    {
+                        Some(Arc::new(r))
+                    }
                     Ok(_) => None,
                     Err(e) => {
                         warn!("swing traps: {key}: not read ({e})");
@@ -133,9 +149,10 @@ fn sphere(b: &fnv_collide::ragdoll::RagdollBody) -> ([f32; 3], f32) {
     (c, r)
 }
 
-/// Let go the traps the game has live.
+/// Let go the traps the game has live (and auto-release ambient Oblivion hanging props).
 #[allow(clippy::too_many_arguments)]
 fn let_go(
+    mut commands: Commands,
     mut traps: ResMut<SwingTraps>,
     script: Option<Res<ScriptState>>,
     data: Option<Res<GameData>>,
@@ -153,30 +170,77 @@ fn let_go(
         phys.world.remove_ragdoll(id);
         traps.swinging.remove(&id);
     }
-    let mut candidates: Vec<u32> = live.into_iter().map(|t| t.0).collect();
-    if nvf_assets::data::oblivion_game() {
+    let oblivion = nvf_assets::data::oblivion_game();
+    // (form_id, is_oblivion_trap_release, is_ambient_hanging_prop)
+    let mut candidates: Vec<(u32, bool, bool)> = live.into_iter().map(|t| (t.0, false, false)).collect();
+    if oblivion {
         for (_, rig) in &rigs {
-            if !traps.swinging.contains_key(&rig.form_id) && !candidates.contains(&rig.form_id) {
-                if let Some(rag) = traps.data(&data, &rig.path) {
+            if traps.swinging.contains_key(&rig.form_id)
+                || candidates.iter().any(|(id, _, _)| *id == rig.form_id)
+            {
+                continue;
+            }
+            let fid = FormId(rig.form_id);
+            let unequip_asked = rt
+                .game
+                .anims
+                .asked(fid)
+                .is_some_and(|(_, n)| n.eq_ignore_ascii_case("Unequip"))
+                || rt.game.anims.requests.iter().any(|req| {
+                    req.on == fid
+                        && req
+                            .name
+                            .as_deref()
+                            .is_some_and(|n| n.eq_ignore_ascii_case("Unequip"))
+                });
+            let script_triggered = rt.game.ref_var_named(fid, "triggered").unwrap_or(0.0) > 0.0
+                || rt.game.ref_var_named(fid, "fTrapDamage").unwrap_or(0.0) > 0.0
+                    && rt.game.extra.get(&fid).is_some_and(|e| e.destroyed);
+            if let Some(rag) = traps.data(&data, &rig.path) {
+                if (unequip_asked || script_triggered)
+                    && nvf_oblivion::havok_objects::has_releasable_trap_bodies(&rag)
+                {
+                    candidates.push((rig.form_id, true, false));
+                } else {
                     let dyn_n = rag.bodies.iter().filter(|b| b.object.motion == Motion::Dynamic).count();
                     let anchor_n = rag.bodies.len().saturating_sub(dyn_n);
-                    if nvf_oblivion::havok_objects::should_auto_release_oblivion_rig(dyn_n, anchor_n, rag.joints.len()) {
-                        candidates.push(rig.form_id);
+                    if nvf_oblivion::havok_objects::should_auto_release_oblivion_rig_for_path(
+                        &rig.path,
+                        dyn_n,
+                        anchor_n,
+                        rag.joints.len(),
+                    ) {
+                        candidates.push((rig.form_id, false, true));
                     }
                 }
             }
         }
     }
-    for id in candidates {
+    for (id, is_obl_trap, is_ambient_prop) in candidates {
         let t = FormId(id);
         if traps.swinging.contains_key(&t.0) {
             continue;
         }
         let Some((root, rig)) = rigs.iter().find(|(_, r)| r.form_id == t.0) else { continue };
-        let Some(rag) = traps.data(&data, &rig.path) else { continue };
+        let Some(raw_rag) = traps.data(&data, &rig.path) else { continue };
+        let rag: Arc<Ragdoll> = if is_obl_trap {
+            Arc::new(nvf_oblivion::havok_objects::release_oblivion_trap_ragdoll(&raw_rag))
+        } else if is_ambient_prop {
+            Arc::new(nvf_oblivion::havok_objects::prepare_oblivion_hanging_ragdoll(&raw_rag))
+        } else {
+            raw_rag
+        };
         let Ok(root_g) = globals.get(root) else { continue };
         let scale = root_g.affine().matrix3.x_axis.length();
-        let node = |b: &fnv_collide::ragdoll::RagdollBody| b.object.node.as_ref().and_then(|n| rig.nodes.get(n)).copied();
+        // Resolve each body by exact NIF node block index first so sibling chains/roots
+        // sharing a duplicate `NiNode` name (e.g. `prisoncellchains01.nif`, `roothavok01.nif`)
+        // never collide onto the same entity.
+        let node = |b: &fnv_collide::ragdoll::RagdollBody| {
+            rig.nodes_by_block
+                .get(&b.object.node_block)
+                .copied()
+                .or_else(|| b.object.node.as_ref().and_then(|n| rig.nodes.get(n)).copied())
+        };
         let poses: Option<Vec<Iso>> = rag.bodies.iter().map(|b| node(b).and_then(|e| globals.get(e).ok()).map(|g| game_iso(&g.affine()))).collect();
         let Some(poses) = poses else {
             warn!("swing traps: {:08X} {}: a body's node is not drawn; not let go", t.0, rig.path);
@@ -186,14 +250,18 @@ fn let_go(
         if !phys.ready_at(poses[0].translation) {
             continue;
         }
-        phys.world.set_ref_keyframed_solid(t.0, false);
+        if is_obl_trap {
+            // Stop any NIF keyframe clip from fighting Rapier physics once the trap releases.
+            commands.entity(root).remove::<nvf_assets::anim_play::Playing>();
+        }
+        phys.world.set_ref_solid(t.0, false, false);
         let start = RagdollStart { form_id: t.0, ragdoll: &rag, scale, nodes: &poses, velocity: [0.0; 3], parts: &[], asleep: false };
         let r = match guarded(|| Ok(phys.world.add_object_ragdoll(&start))) {
             Ok(r) => r,
             Err(e) => {
                 warn!("swing traps: {:08X}: not built ({e})", t.0);
                 phys.world.remove_ragdoll(t.0);
-                phys.world.set_ref_keyframed_solid(t.0, true);
+                phys.world.set_ref_solid(t.0, true, false);
                 continue;
             }
         };
@@ -206,7 +274,27 @@ fn let_go(
         let nodes = rag.bodies.iter().map(|b| node(b).filter(|_| b.object.motion == Motion::Dynamic)).collect();
         let spheres = rag.bodies.iter().map(sphere).collect();
         let weight = rag.bodies.iter().enumerate().filter(|(_, b)| b.object.motion == Motion::Dynamic).max_by(|a, b| a.1.object.mass.total_cmp(&b.1.object.mass)).map_or(0, |(i, _)| i);
-        traps.swinging.insert(t.0, Swinging { root, data: rag.clone(), nodes, spheres, scale, weight, log_in: 0.0, logs: SWING_LOGS });
+        let anchor_idx = rag.bodies.iter().position(|b| b.object.motion != Motion::Dynamic).unwrap_or(0);
+        let anchor_origin = poses.get(anchor_idx).map_or([0.0; 3], |p| p.translation);
+        let weight_origin = poses.get(weight).map_or(anchor_origin, |p| p.translation);
+        traps.swinging.insert(
+            t.0,
+            Swinging {
+                root,
+                path: rig.path.clone(),
+                data: rag.clone(),
+                nodes,
+                spheres,
+                anchor_origin,
+                weight_origin,
+                is_trap: !is_ambient_prop,
+                scale,
+                weight,
+                bump_cooldown: 0.0,
+                log_in: 0.0,
+                logs: SWING_LOGS,
+            },
+        );
     }
 }
 
@@ -237,6 +325,7 @@ fn swing(
     };
     *prev_player_feet = player.as_deref().map(|p| p.feet);
     let mut bumps: Vec<(u32, [f32; 3], [f32; 3])> = Vec::new();
+    let mut cap_ambient: Vec<u32> = Vec::new();
     for (&id, s) in traps.swinging.iter_mut() {
         let Some(bodies) = phys.world.ragdoll_nodes(id) else {
             if s.logs > 0 {
@@ -245,6 +334,10 @@ fn swing(
             }
             continue;
         };
+        if !s.is_trap {
+            cap_ambient.push(id);
+        }
+        s.bump_cooldown = (s.bump_cooldown - dt).max(0.0);
         // Its swing in the log: the heaviest body's place and speed, once a second.
         s.log_in -= dt;
         if s.logs > 0 && s.log_in <= 0.0 {
@@ -265,6 +358,7 @@ fn swing(
         // by where the steps put the bodies.
         let drawn = phys.world.drawn_ragdoll_nodes(id, phys.draw_alpha());
         follow_bodies(drawn.as_deref().unwrap_or(&bodies), &s.nodes, s.scale, s.root, &parents, &globals, &mut transforms);
+        let mut bumped_this_rig = false;
         for (i, b) in bodies.iter().enumerate() {
             let Some(b) = b else { continue };
             // A moving body meets actors.
@@ -275,7 +369,7 @@ fn swing(
             let node = Iso { translation: b.translation, rotation: b.rotation };
             let centre = node.apply([c[0] * s.scale, c[1] * s.scale, c[2] * s.scale]);
             let reach = r * s.scale;
-            if oblivion {
+            if oblivion && !s.is_trap && s.bump_cooldown <= 0.0 && !bumped_this_rig {
                 if let Some(p) = player.as_deref() {
                     if let Some(dv) = nvf_oblivion::havok_objects::player_fixture_bump_dv(
                         centre,
@@ -285,10 +379,14 @@ fn swing(
                         p.eye_height + PLAYER_RADIUS,
                         player_vel,
                     ) {
-                        let scale = (dt * 10.0).clamp(0.05, 0.35);
-                        bumps.push((id, centre, [dv[0] * scale, dv[1] * scale, dv[2] * scale]));
+                        bumps.push((id, centre, dv));
+                        bumped_this_rig = true;
+                        s.bump_cooldown = 0.15;
                     }
                 }
+            }
+            if !s.is_trap {
+                continue;
             }
             let speed = (b.linvel[0].powi(2) + b.linvel[1].powi(2) + b.linvel[2].powi(2)).sqrt();
             if speed < MIN_REPORTED_SPEED {
@@ -312,9 +410,56 @@ fn swing(
                 }
             }
         }
+        // Hook #4: read-only physics prop / trap kinematics telemetry when enabled.
+        if oblivion && nvf_oblivion::oblivion_telemetry::is_enabled() && (bumped_this_rig || (s.is_trap && s.log_in >= 0.99)) {
+            if let Some(Some(wb)) = bodies.get(s.weight) {
+                let anchor_idx = s.data.bodies.iter().position(|b| b.object.motion != Motion::Dynamic).unwrap_or(0);
+                let anchor_pos = bodies.get(anchor_idx).and_then(|o| o.as_ref()).map_or(s.anchor_origin, |ab| ab.translation);
+                let anchor_drift = (0..3).map(|k| (anchor_pos[k] - s.anchor_origin[k]).powi(2)).sum::<f32>().sqrt();
+                let lin_disp = (0..3).map(|k| (wb.translation[k] - s.weight_origin[k]).powi(2)).sum::<f32>().sqrt();
+                let v0 = [
+                    s.weight_origin[0] - s.anchor_origin[0],
+                    s.weight_origin[1] - s.anchor_origin[1],
+                    s.weight_origin[2] - s.anchor_origin[2],
+                ];
+                let v1 = [
+                    wb.translation[0] - anchor_pos[0],
+                    wb.translation[1] - anchor_pos[1],
+                    wb.translation[2] - anchor_pos[2],
+                ];
+                let l0 = (v0[0] * v0[0] + v0[1] * v0[1] + v0[2] * v0[2]).sqrt();
+                let l1 = (v1[0] * v1[0] + v1[1] * v1[1] + v1[2] * v1[2]).sqrt();
+                let angle_deg = if l0 > 1e-2 && l1 > 1e-2 {
+                    ((v0[0] * v1[0] + v0[1] * v1[1] + v0[2] * v1[2]) / (l0 * l1))
+                        .clamp(-1.0, 1.0)
+                        .acos()
+                        .to_degrees()
+                } else {
+                    0.0
+                };
+                let max_vel = (wb.linvel[0].powi(2) + wb.linvel[1].powi(2) + wb.linvel[2].powi(2)).sqrt();
+                nvf_oblivion::oblivion_telemetry::emit(
+                    "physics_prop_impulse",
+                    serde_json::json!({
+                        "prop_edid": s.path,
+                        "ref_id": format!("{id:08X}"),
+                        "is_trap": s.is_trap,
+                        "peak_angular_displacement_deg": angle_deg,
+                        "anchor_drift_units": anchor_drift,
+                        "anchor_detached": anchor_drift > 1.0,
+                        "linear_displacement_units": lin_disp,
+                        "max_velocity": max_vel,
+                        "tunneled_below_floor": wb.translation[2] < s.anchor_origin[2] - 2000.0,
+                    }),
+                );
+            }
+        }
     }
     for (id, at, dv) in bumps {
         phys.world.push_ragdoll(id, at, dv);
+    }
+    for id in cap_ambient {
+        phys.world.cap_ragdoll_speed(id, 180.0, 6.0);
     }
     traps.hits += found;
 }

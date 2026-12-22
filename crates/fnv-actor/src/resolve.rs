@@ -111,6 +111,14 @@ pub struct Appearance {
     /// (engine use, as `body_texture`).
     #[serde(skip)]
     pub hand_texture: Option<String>,
+    /// TES4 Oblivion race lower-body / leg skin texture (body index 1 ICON, falling back
+    /// to `body_texture` when absent); always `None` for Fallout: New Vegas (B30).
+    #[serde(skip)]
+    pub leg_texture: Option<String>,
+    /// TES4 Oblivion race foot skin texture (body index 3 ICON, falling back to
+    /// `leg_texture` or `body_texture` when absent); always `None` for Fallout: New Vegas (B30).
+    #[serde(skip)]
+    pub foot_texture: Option<String>,
     /// The weapon the actor draws (part H, §9). Not part of `fnv.actor.appearance/1`.
     #[serde(skip)]
     pub weapon: Option<FormId>,
@@ -134,6 +142,8 @@ impl Appearance {
         match worn_skin(shape_texture)? {
             WornSkin::Body => self.body_texture.as_deref(),
             WornSkin::Hand => self.hand_texture.as_deref(),
+            WornSkin::LowerBody => self.leg_texture.as_deref(),
+            WornSkin::Foot => self.foot_texture.as_deref(),
         }
     }
 }
@@ -278,6 +288,10 @@ pub enum WornSkin {
     Body,
     /// The race's hand texture (body index 1 or 2 ICON).
     Hand,
+    /// TES4 Oblivion lower-body / leg texture (body index 1 ICON).
+    LowerBody,
+    /// TES4 Oblivion foot texture (body index 3 ICON).
+    Foot,
 }
 
 /// The race skin texture that a skin shape (shader type 14) of a worn model takes in
@@ -298,6 +312,10 @@ pub fn worn_skin(texture: Option<&str>) -> Option<WornSkin> {
     }
     if file.starts_with("hand") {
         Some(WornSkin::Hand)
+    } else if file.starts_with("foot") {
+        Some(WornSkin::Foot)
+    } else if file.starts_with("lowerbody") || file.starts_with("leg") {
+        Some(WornSkin::LowerBody)
     } else if file.starts_with("upperbody") || file.starts_with("head") {
         Some(WornSkin::Body)
     } else {
@@ -572,14 +590,22 @@ impl<'a> Resolver<'a> {
         let mut body_egt = None;
         let mut body_texture = None;
         let mut hand_texture = None;
+        let mut leg_texture = None;
+        let mut foot_texture = None;
         let tes4 = self.actors.tes4;
         for p in &race.body[sex] {
             if p.index == 0 {
                 body_texture = p.icon.as_deref().map(texture_path);
             }
+            if tes4 && p.index == 1 && leg_texture.is_none() {
+                leg_texture = p.icon.as_deref().map(texture_path);
+            }
             let is_hand = if tes4 { p.index == 2 } else { matches!(p.index, 1 | 2) };
             if is_hand && hand_texture.is_none() {
                 hand_texture = p.icon.as_deref().map(texture_path);
+            }
+            if tes4 && p.index == 3 && foot_texture.is_none() {
+                foot_texture = p.icon.as_deref().map(texture_path);
             }
             let (role, hidden_by) = if tes4 {
                 oblivion_biped::push_body(&mut parts, race_id, p, covered);
@@ -598,6 +624,14 @@ impl<'a> Resolver<'a> {
             };
             if covered & hidden_by == 0 {
                 push_race_part(&mut parts, role.to_string(), race_id, p, None);
+            }
+        }
+        if tes4 {
+            if leg_texture.is_none() {
+                leg_texture = body_texture.clone();
+            }
+            if foot_texture.is_none() {
+                foot_texture = leg_texture.clone().or_else(|| body_texture.clone());
             }
         }
         let head_covered = covered & slot::HEAD != 0;
@@ -671,6 +705,8 @@ impl<'a> Resolver<'a> {
             body_egt,
             body_texture,
             hand_texture,
+            leg_texture,
+            foot_texture,
             weapon,
             weapon_mods: 0,
             random: ch.random,

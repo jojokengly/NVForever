@@ -548,6 +548,15 @@ fn apply_property(file: &NifFile, dec: &Decoded, r: i32, p: &mut Props) {
             {
                 p.hair = true;
             }
+            // TES4 Oblivion body/clothing NIFs mark exposed skin shapes with an
+            // NiMaterialProperty named "skin" instead of BSShaderPPLightingProperty
+            // shader_type 14 (B30).
+            if !p.shader
+                && crate::data::oblivion_game()
+                && s.text("name").is_some_and(|n| n.eq_ignore_ascii_case("skin"))
+            {
+                p.skin = true;
+            }
         }
         "NiStencilProperty" => {
             // 20.1.0.3+: draw mode in flags bits 10-11; older files: draw_mode field.

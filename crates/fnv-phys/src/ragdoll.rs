@@ -269,10 +269,11 @@ impl RagdollHooks<'_> {
     /// characters or actor hit volumes, nor with a reference set to pass through it.
     fn meets(&self, rag: u32, other: Option<Owner>) -> bool {
         match other {
-            // Constrained world fixtures (`object == true`: hanging chains, signs, lamps, scales)
-            // receive contacts from characters so walking through them swings them naturally.
-            Some(Owner::Character { .. } | Owner::Actor { .. }) => self.ragdolls.get(&rag).is_some_and(|r| r.object),
-            Some(Owner::Ref { form_id, .. }) => self.passes.get(&form_id) != Some(&rag),
+            // Object ragdolls use explicit bounded bump impulses and TrapHit capsule checks
+            // in `swing_traps.rs` rather than raw kinematic-controller contacts, and must
+            // never collide with their own reference's original static colliders.
+            Some(Owner::Character { .. } | Owner::Actor { .. }) => false,
+            Some(Owner::Ref { form_id, .. }) => form_id != rag && self.passes.get(&form_id) != Some(&rag),
             _ => true,
         }
     }

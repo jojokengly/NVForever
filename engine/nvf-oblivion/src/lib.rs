@@ -32,6 +32,7 @@ pub mod oblivion_magic;
 pub mod oblivion_menu;
 pub mod oblivion_options;
 pub mod oblivion_pause;
+pub mod oblivion_telemetry;
 pub mod oblivion_test_aid;
 pub mod oblivion_title;
 pub mod oblivion_wait_controls;
@@ -39,6 +40,8 @@ pub mod oblivion_wait_controls;
 pub(crate) mod test_fixtures;
 #[cfg(test)]
 mod playtest5_tests;
+#[cfg(test)]
+mod playtest6_tests;
 #[cfg(test)]
 mod w13_wiring_tests;
 pub mod world;
@@ -83,6 +86,7 @@ impl Plugin for OblivionPlayPlugin {
         oblivion_title::install(app);
         oblivion_lockpick_input::install(app);
         oblivion_draw_hooks::install(app);
+        oblivion_telemetry::install(app);
         oblivion_test_aid::install(app);
         nvf_play::save::add_reset_hook(app, oblivion_ai_save::reset_runtime);
     }
