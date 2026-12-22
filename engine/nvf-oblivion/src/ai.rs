@@ -1443,7 +1443,136 @@ fn step_scripted_ai_with_planner(
         }
     }
 
+    separate_overlapping_npcs(state, dt, |id| controls(id).0);
     state.pending_chatter = select_enabled_chatter(&mut state.npcs, dt, |id| !controls(id).0);
+}
+
+/// Minimum horizontal separation (game units) maintained between two living Oblivion NPCs
+/// in the same cell so escorts and melee combatants (e.g. Glenroy, Baurus, Mythic Dawn
+/// assassins in `MQ01`) never stack inside the exact same coordinate.
+pub const NPC_MIN_SEPARATION: f32 = 46.0;
+
+/// Enforces smooth pairwise horizontal separation between living, unfrozen NPCs in the
+/// same cell (both while moving and while standing/fighting in melee).
+pub fn separate_overlapping_npcs(
+    state: &mut OblivionAiSystemState,
+    dt: f32,
+    mut is_frozen: impl FnMut(FormId) -> bool,
+) {
+    if !dt.is_finite() || dt <= 0.0 {
+        return;
+    }
+    let active: Vec<(FormId, u32, [f32; 3])> = state
+        .npcs
+        .iter()
+        .filter(|(&id, n)| !n.is_dead && n.unconscious_timer <= 0.0 && !is_frozen(id))
+        .map(|(&id, n)| (id, n.cell_id, n.pos))
+        .collect();
+    if active.len() < 2 {
+        return;
+    }
+    let max_step = (220.0 * dt).clamp(1.0, 24.0);
+    let mut deltas: BTreeMap<FormId, [f32; 2]> = BTreeMap::new();
+    for i in 0..active.len() {
+        let (id_a, cell_a, pos_a) = active[i];
+        for &(id_b, cell_b, pos_b) in &active[i + 1..] {
+            if cell_a != cell_b || (pos_a[2] - pos_b[2]).abs() > 72.0 {
+                continue;
+            }
+            let dx = pos_b[0] - pos_a[0];
+            let dy = pos_b[1] - pos_a[1];
+            let dist = dx.hypot(dy);
+            if !dist.is_finite() || dist >= NPC_MIN_SEPARATION {
+                continue;
+            }
+            let (nx, ny) = if dist > 1e-3 {
+                (dx / dist, dy / dist)
+            } else {
+                let angle = ((id_a.0 ^ id_b.0.rotate_left(7)) as f32 * 0.618_034)
+                    % std::f32::consts::TAU;
+                (angle.cos(), angle.sin())
+            };
+            let push = ((NPC_MIN_SEPARATION - dist) * 0.5).min(max_step);
+            let da = deltas.entry(id_a).or_insert([0.0; 2]);
+            da[0] -= nx * push;
+            da[1] -= ny * push;
+            let db = deltas.entry(id_b).or_insert([0.0; 2]);
+            db[0] += nx * push;
+            db[1] += ny * push;
+        }
+    }
+    for (id, [ox, oy]) in deltas {
+        if let Some(npc) = state.npcs.get_mut(&id) {
+            let mag = ox.hypot(oy);
+            if mag > 1e-4 && mag.is_finite() {
+                let scale = (mag.min(max_step)) / mag;
+                npc.pos[0] += ox * scale;
+                npc.pos[1] += oy * scale;
+            }
+        }
+    }
+}
+
+/// Resolves all bound weapon and bound armor `FormId`s granted by an Oblivion NPC's
+/// `SPLO` spells (e.g. Mythic Dawn `AbBoundArmorMaceMD`, `AbBoundArmorDaggerMD`,
+/// `AbBoundDagger`) using `OblivionMagicData` without hardcoding any record IDs.
+pub fn bound_combat_items_for_spells(
+    spells: &[FormId],
+    magic: &fnv_game::oblivion_magic::OblivionMagicData,
+) -> Vec<FormId> {
+    let mut items = Vec::new();
+    for spell_id in spells {
+        let Some(spell) = magic.spells.get(spell_id) else {
+            continue;
+        };
+        for eff in &spell.effects {
+            let Some(mgef_id) = magic.magic_effects_by_sig.get(&eff.effect_sig) else {
+                continue;
+            };
+            let Some(mgef) = magic.magic_effects.get(mgef_id) else {
+                continue;
+            };
+            let item = mgef.associated_item;
+            if item.0 != 0 && magic.bound_items.contains_key(&item) && !items.contains(&item) {
+                items.push(item);
+            }
+        }
+    }
+    items
+}
+
+/// Conjures and equips any bound weapons/armor from an Oblivion NPC's `SPLO` spells
+/// when the NPC enters combat (so Mythic Dawn assassins wield their bound mace/dagger
+/// and Mythic Dawn armor instead of fighting unarmed).
+pub fn equip_npc_bound_combat_gear(
+    actor: FormId,
+    base_spells: &[FormId],
+    extra_spells: &[FormId],
+    magic: &fnv_game::oblivion_magic::OblivionMagicData,
+    sim: &mut nvf_play::sim::SimState,
+) -> usize {
+    let mut all_spells = Vec::with_capacity(base_spells.len() + extra_spells.len());
+    all_spells.extend_from_slice(base_spells);
+    all_spells.extend_from_slice(extra_spells);
+    let bound_items = bound_combat_items_for_spells(&all_spells, magic);
+    if bound_items.is_empty() {
+        return 0;
+    }
+    let equipped = sim.world.equipment(actor).unwrap_or_default();
+    let mut newly_equipped = 0usize;
+    for item in bound_items {
+        if equipped.contains(&item) {
+            continue;
+        }
+        let has_item = sim.world.item_count(actor, item).unwrap_or(0) > 0;
+        if !has_item {
+            let _ = sim.world.add_item(actor, item, 1);
+        }
+        if sim.world.equip(actor, item).is_ok() {
+            newly_equipped += 1;
+        }
+    }
+    newly_equipped
 }
 
 pub fn default_radiant_schedule(seed_id: u32) -> Vec<RadiantPackageEntry> {

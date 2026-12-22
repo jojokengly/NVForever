@@ -1250,13 +1250,76 @@ impl PcmSound {
         self.rate
     }
 
-    /// Decode a whole file of another encoding (Ogg Vorbis) with rodio.
+    /// Decode a whole file of another encoding (Ogg Vorbis, Oblivion MP3) with rodio.
     pub fn from_encoded(bytes: Vec<u8>) -> Result<PcmSound, String> {
-        let d = rodio::Decoder::new(std::io::Cursor::new(bytes)).map_err(|e| e.to_string())?;
+        let len = bytes.len() as u64;
+        let d = rodio::Decoder::builder()
+            .with_byte_len(len)
+            .with_data(std::io::Cursor::new(bytes))
+            .build()
+            .map_err(|e| e.to_string())?;
         let (channels, rate) = (d.channels().get(), d.sample_rate().get());
         format_ok(channels, rate)?;
         let samples: Vec<f32> = d.take(MAX_DECODED_SAMPLES).map(|x| if x.is_finite() { x } else { 0.0 }).collect();
         Ok(PcmSound::from_samples(samples, channels, rate))
+    }
+
+    /// Resample interleaved PCM to `target_rate` using a windowed Lanczos-4 sinc kernel so
+    /// 44.1 kHz Oblivion voice MP3s bypass rodio's linear-interpolation resampler cleanly.
+    pub fn resampled(self, target_rate: u32) -> PcmSound {
+        if self.rate == target_rate || self.rate == 0 || target_rate == 0 || self.channels == 0 || self.samples.is_empty() {
+            return self;
+        }
+        let ch = usize::from(self.channels);
+        let in_frames = self.samples.len() / ch;
+        if in_frames < 2 {
+            return PcmSound { rate: target_rate, ..self };
+        }
+        let ratio = f64::from(self.rate) / f64::from(target_rate);
+        let out_frames = (((in_frames as f64) / ratio).round() as usize).max(1);
+        let max_frames = MAX_DECODED_SAMPLES / ch;
+        let out_frames = out_frames.min(max_frames);
+        const A: isize = 4;
+        let cutoff = if target_rate < self.rate { (target_rate as f64 / self.rate as f64).min(1.0) } else { 1.0 };
+        let sinc = |x: f64| -> f64 {
+            if x.abs() < 1e-12 {
+                1.0
+            } else {
+                let px = std::f64::consts::PI * x;
+                px.sin() / px
+            }
+        };
+        let mut out = vec![0.0f32; out_frames * ch];
+        for o in 0..out_frames {
+            let src = o as f64 * ratio;
+            let center = src.floor() as isize;
+            let mut wsum = 0.0f64;
+            let mut acc = [0.0f64; MAX_CHANNELS as usize];
+            for k in (center - A + 1)..=(center + A) {
+                let d = src - k as f64;
+                if d.abs() >= A as f64 {
+                    continue;
+                }
+                let w = sinc(d * cutoff) * sinc(d / A as f64);
+                let idx = k.clamp(0, (in_frames - 1) as isize) as usize;
+                let base = idx * ch;
+                for c in 0..ch {
+                    acc[c] += f64::from(self.samples[base + c]) * w;
+                }
+                wsum += w;
+            }
+            let inv = if wsum.abs() > 1e-12 { 1.0 / wsum } else { 1.0 };
+            let obase = o * ch;
+            for c in 0..ch {
+                let v = (acc[c] * inv) as f32;
+                out[obase + c] = if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 };
+            }
+        }
+        PcmSound {
+            samples: out.into(),
+            rate: target_rate,
+            ..self
+        }
     }
 
     /// Decode a WAV file: the `fmt ` and `data` chunks of a RIFF/WAVE file, and the first

@@ -38,6 +38,8 @@ pub mod oblivion_wait_controls;
 #[cfg(test)]
 pub(crate) mod test_fixtures;
 #[cfg(test)]
+mod playtest5_tests;
+#[cfg(test)]
 mod w13_wiring_tests;
 pub mod world;
 

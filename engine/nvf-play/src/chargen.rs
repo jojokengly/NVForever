@@ -372,25 +372,37 @@ impl OblivionChargenMenu {
         let hair_color = Some(
             OBLIVION_HAIR_COLORS[self.hair_color_idx % OBLIVION_HAIR_COLORS.len()].0,
         );
-        // Start from the ESM RACE FaceGen preset (`FGGS`/`FGGA`/`FGTS`) so each race keeps
-        // its authentic skin tone & facial geometry (e.g. golden Altmer, bronze Redguard),
-        // then layer the 6 interactive CharGen slider deltas on top.
+        // Start from the per-(race, sex) own-delta median across authored Oblivion NPCs
+        // (NEVER copy `rc.facegen[sex]` here: `Appearance::shape_facegen(true)` and
+        // `skin_fgts(true)` already add `RACE.facegen` on top, so copying it into `own`
+        // double-applied beast-race `FGGS` and left Male/Female faces identical).
         let base_fg = creator
-            .and_then(|c| c.0.catalogue.race(race.form_id))
-            .and_then(|rc| rc.facegen[sex].as_ref());
+            .map(|c| {
+                fnv_actor::oblivion_facegen::default_oblivion_face_delta(
+                    &c.0.catalogue,
+                    race.form_id,
+                    self.female,
+                )
+            })
+            .unwrap_or_else(|| {
+                let empty = fnv_actor::creator::Catalogue::default();
+                fnv_actor::oblivion_facegen::default_oblivion_face_delta(
+                    &empty,
+                    race.form_id,
+                    self.female,
+                )
+            });
         let mut fggs = vec![0.0_f32; 50];
         let mut fgga = vec![0.0_f32; 30];
         let mut fgts = vec![0.0_f32; 50];
-        if let Some(fg) = base_fg {
-            for (dst, &src) in fggs.iter_mut().zip(fg.fggs.iter()) {
-                *dst = src as f32;
-            }
-            for (dst, &src) in fgga.iter_mut().zip(fg.fgga.iter()) {
-                *dst = src as f32;
-            }
-            for (dst, &src) in fgts.iter_mut().zip(fg.fgts.iter()) {
-                *dst = src as f32;
-            }
+        for (dst, &src) in fggs.iter_mut().zip(base_fg.fggs.iter()) {
+            *dst = src as f32;
+        }
+        for (dst, &src) in fgga.iter_mut().zip(base_fg.fgga.iter()) {
+            *dst = src as f32;
+        }
+        for (dst, &src) in fgts.iter_mut().zip(base_fg.fgts.iter()) {
+            *dst = src as f32;
         }
         fgts[0] += self.face_sliders[0] * 1.4; // Complexion / age texture
         fgts[1] += self.face_sliders[1] * 1.4; // Skin tone

@@ -4482,9 +4482,9 @@ fn read_one(lo: &LoadOrder, schema: &Schema, types: &ParamTypes, g: u32, pi: usi
                         field_code(schema, &sig, b"DATA", Some("resistance_type"), t)
                             .or_else(|| t.as_i64())
                     });
-                let eff_sound = v
-                    .get("effect_sound")
-                    .or_else(|| is_tes4.then(|| v.get("casting_sound")).flatten());
+                // TES4 `MGEF.casting_sound` is a one-shot cast sound (played by `oblivion_magic`),
+                // never a continuous looping `ActiveEffect` ambient sound (`effect_sound`).
+                let eff_sound = v.get("effect_sound");
                 out.magic_effect = Some(MagicEffectDef {
                     flags: flag_bits(v.get("flags")),
                     archetype,

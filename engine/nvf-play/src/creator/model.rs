@@ -825,10 +825,17 @@ impl Model {
                 self.fit_to_race();
                 // A face shaped for one sex reads as that sex on the other's head
                 // [observed: the record's male values on the female head, smoke run
-                // screenshot]: the other sex starts from the race's first starting face.
+                // screenshot]: the other sex starts from the race's first starting face,
+                // or on Oblivion (which has no preset NPCs) from the per-sex authored median.
                 if let Some(p) = self.data.catalogue.presets(self.look.race, self.look.female).first() {
                     self.look.facegen = p.facegen.clone();
                     self.preset = 1;
+                } else if nvf_assets::data::oblivion_game() {
+                    self.look.facegen = fnv_actor::oblivion_facegen::default_oblivion_face_delta(
+                        &self.data.catalogue,
+                        self.look.race,
+                        self.look.female,
+                    );
                 }
             }
             Row::Race => {
@@ -838,6 +845,15 @@ impl Model {
                     self.look.race = r.id;
                 }
                 self.fit_to_race();
+                if nvf_assets::data::oblivion_game()
+                    && self.data.catalogue.presets(self.look.race, self.look.female).is_empty()
+                {
+                    self.look.facegen = fnv_actor::oblivion_facegen::default_oblivion_face_delta(
+                        &self.data.catalogue,
+                        self.look.race,
+                        self.look.female,
+                    );
+                }
             }
             Row::Preset => {
                 let presets = self.data.catalogue.presets(self.look.race, self.look.female);

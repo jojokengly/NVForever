@@ -1660,8 +1660,9 @@ fn should_open_main_menu(args: &Args) -> bool {
     if std::env::var("NVF_PLAY_TEST_MAIN_MENU").is_ok_and(|v| !v.trim().is_empty()) {
         return true;
     }
-    let direct_or_pilot = args.cell != "Goodsprings"
-        || args.world != "WastelandNV"
+    let default_start = (args.cell == "Goodsprings" && args.world == "WastelandNV")
+        || (args.cell == nvf_play::game_start::OBLIVION_NEW_GAME_CELL && args.world == "Tamriel");
+    let direct_or_pilot = !default_start
         || args.pos.is_some()
         || !args.pilot.is_empty()
         || args.pilot_batch.is_some()

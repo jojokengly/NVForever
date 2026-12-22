@@ -153,7 +153,22 @@ fn let_go(
         phys.world.remove_ragdoll(id);
         traps.swinging.remove(&id);
     }
-    for t in live {
+    let mut candidates: Vec<u32> = live.into_iter().map(|t| t.0).collect();
+    if nvf_assets::data::oblivion_game() {
+        for (_, rig) in &rigs {
+            if !traps.swinging.contains_key(&rig.form_id) && !candidates.contains(&rig.form_id) {
+                if let Some(rag) = traps.data(&data, &rig.path) {
+                    let dyn_n = rag.bodies.iter().filter(|b| b.object.motion == Motion::Dynamic).count();
+                    let anchor_n = rag.bodies.len().saturating_sub(dyn_n);
+                    if nvf_oblivion::havok_objects::should_auto_release_oblivion_rig(dyn_n, anchor_n, rag.joints.len()) {
+                        candidates.push(rig.form_id);
+                    }
+                }
+            }
+        }
+    }
+    for id in candidates {
+        let t = FormId(id);
         if traps.swinging.contains_key(&t.0) {
             continue;
         }
@@ -200,16 +215,28 @@ fn let_go(
 fn swing(
     time: Res<Time>,
     mut traps: ResMut<SwingTraps>,
-    phys: Option<Res<PhysState>>,
+    phys: Option<ResMut<PhysState>>,
     player: Option<Res<Player>>,
     parents: Query<&ChildOf>,
     globals: Query<&GlobalTransform>,
     mut transforms: Query<&mut Transform>,
     mut hits: MessageWriter<TrapHit>,
+    mut prev_player_feet: Local<Option<[f32; 3]>>,
 ) {
-    let Some(phys) = phys else { return };
+    let Some(mut phys) = phys else { return };
     let mut found = 0;
     let dt = time.delta_secs();
+    let oblivion = nvf_assets::data::oblivion_game();
+    let player_vel = match (player.as_deref(), *prev_player_feet) {
+        (Some(p), Some(prev)) if dt.is_finite() && dt > 1e-4 => [
+            (p.feet[0] - prev[0]) / dt,
+            (p.feet[1] - prev[1]) / dt,
+            (p.feet[2] - prev[2]) / dt,
+        ],
+        _ => [0.0; 3],
+    };
+    *prev_player_feet = player.as_deref().map(|p| p.feet);
+    let mut bumps: Vec<(u32, [f32; 3], [f32; 3])> = Vec::new();
     for (&id, s) in traps.swinging.iter_mut() {
         let Some(bodies) = phys.world.ragdoll_nodes(id) else {
             if s.logs > 0 {
@@ -244,14 +271,29 @@ fn swing(
             if s.nodes.get(i).copied().flatten().is_none() {
                 continue;
             }
-            let speed = (b.linvel[0].powi(2) + b.linvel[1].powi(2) + b.linvel[2].powi(2)).sqrt();
-            if speed < MIN_REPORTED_SPEED {
-                continue;
-            }
             let (c, r) = s.spheres[i];
             let node = Iso { translation: b.translation, rotation: b.rotation };
             let centre = node.apply([c[0] * s.scale, c[1] * s.scale, c[2] * s.scale]);
             let reach = r * s.scale;
+            if oblivion {
+                if let Some(p) = player.as_deref() {
+                    if let Some(dv) = nvf_oblivion::havok_objects::player_fixture_bump_dv(
+                        centre,
+                        reach,
+                        p.feet,
+                        PLAYER_RADIUS,
+                        p.eye_height + PLAYER_RADIUS,
+                        player_vel,
+                    ) {
+                        let scale = (dt * 10.0).clamp(0.05, 0.35);
+                        bumps.push((id, centre, [dv[0] * scale, dv[1] * scale, dv[2] * scale]));
+                    }
+                }
+            }
+            let speed = (b.linvel[0].powi(2) + b.linvel[1].powi(2) + b.linvel[2].powi(2)).sqrt();
+            if speed < MIN_REPORTED_SPEED {
+                continue;
+            }
             for actor in phys.world.actor_volumes() {
                 let Some(v) = phys.world.actor_volume(actor) else { continue };
                 if v.dead {
@@ -270,6 +312,9 @@ fn swing(
                 }
             }
         }
+    }
+    for (id, at, dv) in bumps {
+        phys.world.push_ragdoll(id, at, dv);
     }
     traps.hits += found;
 }

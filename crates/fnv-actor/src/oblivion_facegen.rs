@@ -270,6 +270,74 @@ pub fn has_neutral_facegen(fg: &FaceGen) -> bool {
     neutral(&fg.fggs) && neutral(&fg.fgga) && neutral(&fg.fgts)
 }
 
+/// Compute a canonical Oblivion per-(race, sex) **own-delta** [`FaceGen`] (relative to
+/// `RACE.facegen`, NEVER duplicating `RACE.facegen` into the actor's own coefficients!).
+///
+/// Oblivion `RACE` records share one head mesh (`HeadHuman.nif` / `HeadKhajiit.nif`) and
+/// one shared `RACE.facegen` across both sexes, with zero `Is CharGen Face Preset` NPCs.
+/// Taking the per-coefficient median across authored `(race, female)` NPCs in
+/// `catalogue.faces` (excluding `Player 0x7`) yields:
+/// 1. Distinct, authentic Male vs. Female facial geometry & complexion on shared head meshes;
+/// 2. Zero double-application of beast-race `RACE.FGGS` (Khajiit/Argonian proportions match
+///    authored Cyrodiil NPCs rather than 2× stretched snouts);
+/// 3. Clean fallback differentiation when no authored faces are loaded.
+pub fn default_oblivion_face_delta(
+    catalogue: &crate::creator::Catalogue,
+    race: fnv_sim::FormId,
+    female: bool,
+) -> FaceGen {
+    let mut pool: Vec<&FaceGen> = catalogue
+        .faces
+        .iter()
+        .filter(|f| f.npc != fnv_sim::FormId::PLAYER_BASE && f.race == race && f.female == female)
+        .map(|f| &f.facegen)
+        .collect();
+    if pool.is_empty() {
+        pool = catalogue
+            .faces
+            .iter()
+            .filter(|f| f.npc != fnv_sim::FormId::PLAYER_BASE && f.female == female)
+            .map(|f| &f.facegen)
+            .collect();
+    }
+    let median_vec = |len: usize, pick: fn(&FaceGen) -> &[f64]| -> Vec<f64> {
+        if pool.is_empty() {
+            return vec![0.0; len];
+        }
+        let mut vals = Vec::with_capacity(pool.len());
+        (0..len)
+            .map(|i| {
+                vals.clear();
+                for fg in &pool {
+                    let v = pick(fg).get(i).copied().unwrap_or(0.0);
+                    vals.push(sanitize_f64(v));
+                }
+                vals.sort_by(f64::total_cmp);
+                let mid = vals.len() / 2;
+                if vals.len() % 2 == 1 {
+                    vals[mid]
+                } else {
+                    0.5 * (vals[mid - 1] + vals[mid])
+                }
+            })
+            .collect()
+    };
+    let mut out = FaceGen {
+        fggs: median_vec(OBLIVION_FGGS_COUNT, |f| &f.fggs),
+        fgga: vec![0.0; OBLIVION_FGGA_COUNT],
+        fgts: median_vec(OBLIVION_FGTS_COUNT, |f| &f.fgts),
+    };
+    if pool.is_empty() && female {
+        // Deterministic feminine fallback delta when no ESM NPCs are loaded (e.g. unit tests).
+        out.fggs[0] = -0.35;
+        out.fggs[1] = 0.65;
+        out.fggs[3] = -0.40;
+        out.fgts[0] = -0.45;
+        out.fgts[1] = 0.35;
+    }
+    out
+}
+
 /// One sampled `.lip` channel weight supplied by a caller outside `fnv-actor`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LipVisemeWeight {

@@ -865,7 +865,7 @@ fn play(
                         room_preset: room,
                         room_wet_scale: wet_scale,
                         reverb_enabled: reverb_on,
-                        voice_reverb_enabled: settings.reverb,
+                        voice_reverb_enabled: settings.reverb && !nvf_assets::data::oblivion_game(),
                         occlusion_muffle: 0.0,
                         is_voice: true,
                         is_placed: pan.is_some() && out_of_hearing.is_none(),
@@ -895,10 +895,11 @@ fn play(
                             let pan = pan.clone().or_else(|| (filtered || intercom || needs_voice_ctrl).then(|| Pan::new([1.0, 1.0])));
                             // Oblivion MP3 voices (`Oblivion - Voices1/2.bsa`) carry ID3v2.4 +
                             // Xing headers at mixed 44.1/48 kHz mono; decoding cleanly to PCM
-                            // avoids streaming Symphonia span/rate hiccups inside PanDecoder.
+                            // and resampling to the 48 kHz mixer avoids streaming span hiccups
+                            // and rodio's linear-interpolation upsampling distortion.
                             let decoded_obl_mp3 = (nvf_assets::data::oblivion_game()
                                 && path.to_ascii_lowercase().ends_with(".mp3"))
-                                .then(|| PcmSound::from_encoded(bytes.clone()).ok())
+                                .then(|| PcmSound::from_encoded(bytes.clone()).ok().map(|pcm| pcm.resampled(48_000)))
                                 .flatten();
                             if let (Some(pcm), Some(cut_sounds)) = (decoded_obl_mp3, cut_sounds.as_mut()) {
                                 let pan = pan.unwrap_or_else(|| Pan::new([1.0, 1.0]));

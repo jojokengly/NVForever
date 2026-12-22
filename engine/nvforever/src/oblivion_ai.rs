@@ -195,6 +195,7 @@ fn tick_oblivion_ai(
         Option<Res<Player>>,
         Option<Res<PlayerControls>>,
         Option<Res<Location>>,
+        Option<Res<nvf_oblivion::oblivion_magic::OblivionMagicRuntime>>,
     ),
     mut phys: Option<ResMut<PhysState>>,
     mut script: Option<ResMut<ScriptState>>,
@@ -209,9 +210,10 @@ fn tick_oblivion_ai(
     mut actors: Query<(&ActorRig, &GlobalTransform, &ChildOf, &mut Transform, &mut Locomotion)>,
     globals: Query<&GlobalTransform>,
     mut last_dispositions: Local<BTreeMap<FormId, OblivionCombatDisposition>>,
+    mut bound_gear_armed: Local<std::collections::BTreeSet<FormId>>,
 ) {
     let (play_state, paused) = play_gate;
-    let (world_data, sky, player, player_controls, location) = world_ctx;
+    let (world_data, sky, player, player_controls, location, magic_rt) = world_ctx;
     let (mut actor_hits, mut play_attacks, mut actor_strikes, mut open_submenu) = io;
     if !nvf_assets::data::oblivion_game() {
         return;
@@ -799,6 +801,39 @@ fn tick_oblivion_ai(
         }
     }
 
+    // 4c. Equip bound combat weapons/armor from `SPLO` spells (e.g. Mythic Dawn
+    //     assassins' `AbBoundArmorMaceMD` / `AbBoundArmorDaggerMD` / `AbBoundDagger`)
+    //     as soon as an Oblivion NPC becomes hostile or enters combat so they fight armed.
+    if let (Some(magic_data), Some(sim_mut)) = (
+        magic_rt.as_deref().and_then(|m| m.data.as_ref()),
+        sim.as_deref_mut(),
+    ) {
+        let rt_ref = script.as_deref().and_then(|s| s.rt.as_ref());
+        for (&fid, npc) in &state.npcs {
+            if npc.is_dead || npc.is_creature || bound_gear_armed.contains(&fid) {
+                continue;
+            }
+            let in_combat = npc.combat_target_player
+                || npc.current_disposition == OblivionCombatDisposition::Hostile
+                || rt_ref.is_some_and(|rt| rt.game.awareness.state(fid).in_combat());
+            if !in_combat {
+                continue;
+            }
+            let base = sim_mut.base_of(fid.0);
+            let base_spells: &[FormId] = base
+                .and_then(|b| rt_ref.and_then(|rt| rt.game.data.actors.get(&b)))
+                .map_or(&[], |a| a.spells.as_slice());
+            let extra_spells: &[FormId] = rt_ref
+                .and_then(|rt| rt.game.extra.get(&fid))
+                .map_or(&[], |e| e.spells.as_slice());
+            let count = equip_npc_bound_combat_gear(fid, base_spells, extra_spells, magic_data, sim_mut);
+            bound_gear_armed.insert(fid);
+            if count > 0 {
+                info!("oblivion_ai: conjured and equipped {count} bound combat item(s) for 0x{:08X}", fid.0);
+            }
+        }
+    }
+
     // 5. Push stepped mode-aware movement back into live Bevy Transform, Locomotion,
     //    AND commit authoritative position/heading back to SimState.
     let player_pos = state.player_pos;
@@ -856,7 +891,11 @@ fn tick_oblivion_ai(
                     }
                 }
             }
-            let want_heading = dx.atan2(dy);
+            let want_heading = if npc.combat_target_player && horiz < 12.0 {
+                (player_pos[0] - npc.pos[0]).atan2(player_pos[1] - npc.pos[1])
+            } else {
+                dx.atan2(dy)
+            };
             npc.heading = step_heading(npc.heading, npc.has_heading, want_heading, dt);
             npc.has_heading = true;
             nvf_oblivion::world::set_cell_actor_pose(&mut transform, cell, npc.pos, npc.heading);

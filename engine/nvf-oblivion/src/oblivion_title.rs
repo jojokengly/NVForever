@@ -1,6 +1,7 @@
 use crate::oblivion_menu::{assets::paths, style::{body_text, SerifLabel}};
 use bevy::image::CompressedImageFormatSupport;
 use bevy::prelude::*;
+use bevy::ui::FocusPolicy;
 #[inline]
 fn percent(v: f32) -> Val {
     Val::Percent(v)
@@ -10,8 +11,7 @@ use nvf_assets::GameData;
 use nvf_play::loading::OblivionLoadingHint;
 use nvf_play::main_menu::{Entry, EntryNode, Logo, MainMenu, MenuRoot, OBLIVION_LOGO, OBLIVION_LOGO_SE};
 use nvf_play::pause::Page;
-use nvf_play::ui_pointer::Button;
-use nvf_play::PlaySet;
+use nvf_play::ui_pointer::{Button, PointerState};
 
 const INK: Color = Color::srgb(0.24, 0.12, 0.05);
 const INK_SELECTED: Color = Color::srgb(0.56, 0.12, 0.04);
@@ -30,24 +30,24 @@ const MAP_VALID_WIDTH: f32 = 2048.0;
 const MAP_VALID_HEIGHT: f32 = 1675.0;
 
 /// Authentic 2006 Oblivion looping parchment-map video path (present in original 2006 Data,
-/// absent in Remastered `ObvData`, in which case [`animate_title_backdrop`] gently pans and
-/// zooms across [`paths::MAP_CYRODIIL`]).
+/// absent in Remastered `ObvData`, in which case [`animate_title_backdrop`] smoothly pans
+/// and zooms across [`paths::MAP_CYRODIIL`]).
 const MAP_LOOP_BIK: &str = "video\\map loop.bik";
 
 /// Computes a smoothly drifting, gently breathing parchment-map crop rectangle for the
 /// animated Oblivion Main Menu background at `elapsed` seconds.
 pub(crate) fn title_map_drift_rect(elapsed: f32) -> Rect {
     let t = if elapsed.is_finite() { elapsed.max(0.0) } else { 0.0 };
-    // Slow Lissajous drift across central Cyrodiil (~48s horizontal, ~63s vertical)
-    // with a subtle ~5% breathing zoom, always staying inside the valid map texture.
-    let zoom = 1.0 + 0.05 * (t * 0.11).sin();
+    // Smooth Ken Burns Lissajous tour across Cyrodiil (~28s horizontal, ~39s vertical)
+    // with a gentle ~7% breathing zoom, always staying strictly inside valid parchment bounds.
+    let zoom = 1.0 + 0.07 * (t * 0.18).sin();
     let base_w = MAP_CROP_RECT.width();
     let base_h = MAP_CROP_RECT.height();
     let half_w = (base_w * 0.5 / zoom).clamp(320.0, MAP_VALID_WIDTH * 0.45);
     let half_h = (base_h * 0.5 / zoom).clamp(180.0, MAP_VALID_HEIGHT * 0.45);
 
-    let cx = 1020.0 + 210.0 * (t * 0.13).sin();
-    let cy = 890.0 + 135.0 * (t * 0.097 + 0.6).cos();
+    let cx = 1020.0 + 280.0 * (t * 0.22).sin();
+    let cy = 885.0 + 185.0 * (t * 0.16 + 0.45).cos();
 
     let cx = cx.clamp(half_w + 16.0, MAP_VALID_WIDTH - half_w - 16.0);
     let cy = cy.clamp(half_h + 16.0, MAP_VALID_HEIGHT - half_h - 16.0);
@@ -67,6 +67,11 @@ struct TitleMapDrift {
     elapsed: f32,
 }
 
+/// Tracks keyboard/pointer focus on the Oblivion-only `Credits` title button (positioned
+/// between `Options` and `Exit` on the authentic 2006 horizontal bottom bar).
+#[derive(Resource, Default)]
+pub(crate) struct CreditsFocus(bool);
+
 /// Interior leather slice of `main_background.dds` (`1024x1024`), excluding corner stamps.
 const LEATHER_STRIP_RECT: Rect = Rect {
     min: Vec2::new(140.0, 140.0),
@@ -80,7 +85,10 @@ pub(crate) struct Label(usize);
 pub(crate) struct EntryLabelText(usize);
 
 #[derive(Component)]
-struct CreditsBtn;
+pub(crate) struct CreditsBtn;
+
+#[derive(Component)]
+pub(crate) struct CreditsLabelText;
 
 #[derive(Component)]
 struct CreditsModal;
@@ -99,12 +107,17 @@ pub(crate) fn title_entry_label(e: Entry) -> &'static str {
 
 pub(crate) fn install(app: &mut App) {
     app.init_resource::<TitleMapDrift>()
+        .init_resource::<CreditsFocus>()
         .add_observer(on_credits_click)
         .add_observer(on_credits_close_click)
         .add_systems(
             Update,
-            (sync_title, animate_title_backdrop, horizontal_nav, spawn_loading_hints)
-                .in_set(PlaySet::Ui)
+            (
+                sync_title,
+                animate_title_backdrop,
+                credits_and_nav.before(nvf_play::PlaySet::Ui),
+                spawn_loading_hints,
+            )
                 .run_if(nvf_assets::data::oblivion_game),
         )
         .add_systems(Last, cursor.run_if(nvf_assets::data::oblivion_game));
@@ -112,8 +125,9 @@ pub(crate) fn install(app: &mut App) {
 
 /// Smoothly drifts and subtly zooms the Cyrodiil parchment map behind the Main Menu logo
 /// and horizontal bar, matching the gentle motion of Oblivion's `Map loop.bik`.
+/// Uses `Time<Real>` because `Time<Virtual>` is paused while `MainMenu` is open.
 fn animate_title_backdrop(
-    time: Res<Time>,
+    time: Res<Time<Real>>,
     menu: Option<Res<MainMenu>>,
     mut drift: ResMut<TitleMapDrift>,
     mut backdrops: Query<&mut ImageNode, With<TitleMapBackdrop>>,
@@ -131,17 +145,20 @@ fn animate_title_backdrop(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn sync_title(
     mut commands: Commands,
     menu: Option<Res<MainMenu>>,
     roots: Query<Entity, With<MenuRoot>>,
     credits: Query<Entity, With<CreditsModal>>,
+    mut credits_focus: ResMut<CreditsFocus>,
     data: Option<Res<GameData>>,
     mut images: ResMut<Assets<Image>>,
     formats: Option<Res<CompressedImageFormatSupport>>,
 ) {
     let Some(menu) = menu.as_deref() else { return };
     if !menu.open {
+        credits_focus.0 = false;
         for e in &credits {
             commands.entity(e).try_despawn();
         }
@@ -158,60 +175,14 @@ fn sync_title(
     spawn(&mut commands, logo, menu, data.as_deref(), &mut images, bc);
 }
 
-/// Supports authentic horizontal `Left` / `Right` navigation across the bottom menu bar
-/// alongside `main_menu`'s `Up` / `Down` and pointer clicks, plus `Esc` closing Credits.
-fn horizontal_nav(
-    mut commands: Commands,
-    keys: Res<ButtonInput<KeyCode>>,
-    mut menu: Option<ResMut<MainMenu>>,
-    page: Option<Res<Page>>,
-    credits: Query<Entity, With<CreditsModal>>,
-) {
-    let Some(menu) = menu.as_deref_mut() else { return };
-    if !menu.open || page.as_deref().is_some_and(|p| *p != Page::Main) {
-        return;
-    }
-    if !credits.is_empty() {
-        if keys.just_pressed(KeyCode::Escape) || keys.just_pressed(KeyCode::Enter) || keys.just_pressed(KeyCode::Space) {
-            for e in &credits {
-                commands.entity(e).try_despawn();
-            }
-        }
-        return;
-    }
-    let delta = if keys.just_pressed(KeyCode::ArrowLeft) || keys.just_pressed(KeyCode::KeyA) {
-        -1
-    } else if keys.just_pressed(KeyCode::ArrowRight) || keys.just_pressed(KeyCode::KeyD) {
-        1
-    } else {
-        0
-    };
-    if delta != 0 {
-        menu.selected = nvf_play::main_menu::step(menu.selected, delta, menu.saves, menu.coop);
-    }
-}
-
-fn on_credits_click(
-    click: On<PointerClick>,
-    btns: Query<&CreditsBtn>,
-    existing: Query<Entity, With<CreditsModal>>,
-    mut commands: Commands,
-) {
-    if btns.get(click.entity).is_err() {
-        return;
-    }
-    if !existing.is_empty() {
-        for e in &existing {
-            commands.entity(e).try_despawn();
-        }
-        return;
-    }
+fn spawn_credits_modal(commands: &mut Commands) {
     commands
         .spawn((
             CreditsModal,
             GlobalZIndex(125),
             Button,
             Pickable::default(),
+            FocusPolicy::Block,
             BackgroundColor(Color::srgba(0.06, 0.04, 0.02, 0.72)),
             Node {
                 position_type: PositionType::Absolute,
@@ -226,6 +197,8 @@ fn on_credits_click(
             root.spawn((
                 BackgroundColor(Color::srgb(0.91, 0.84, 0.70)),
                 BorderColor::all(Color::srgb(0.36, 0.24, 0.11)),
+                FocusPolicy::Pass,
+                Pickable::IGNORE,
                 Node {
                     width: Val::Px(520.0),
                     padding: UiRect::axes(Val::Px(30.0), Val::Px(24.0)),
@@ -237,15 +210,163 @@ fn on_credits_click(
                 },
             ))
             .with_children(|card| {
-                card.spawn(body_text("The Elder Scrolls IV: Oblivion", 24.0, INK));
-                card.spawn(body_text(
-                    "Original Game by Bethesda Game Studios (2006)\nRunning natively on the NVForever Engine",
-                    15.5,
-                    INK,
+                card.spawn((body_text("The Elder Scrolls IV: Oblivion", 24.0, INK), FocusPolicy::Pass, Pickable::IGNORE));
+                card.spawn((
+                    body_text(
+                        "Original Game by Bethesda Game Studios (2006)\nRunning natively on the NVForever Engine",
+                        15.5,
+                        INK,
+                    ),
+                    FocusPolicy::Pass,
+                    Pickable::IGNORE,
                 ));
-                card.spawn(body_text("Click anywhere or press Esc to return", 13.5, INK_DISABLED));
+                card.spawn((
+                    body_text("Click anywhere or press Esc to return", 13.5, INK_DISABLED),
+                    FocusPolicy::Pass,
+                    Pickable::IGNORE,
+                ));
             });
         });
+}
+
+fn toggle_credits_modal(commands: &mut Commands, existing: &Query<Entity, With<CreditsModal>>) {
+    if !existing.is_empty() {
+        for e in existing {
+            commands.entity(e).try_despawn();
+        }
+        return;
+    }
+    spawn_credits_modal(commands);
+}
+
+/// Handles `Credits` button pointer clicks (`PointerState`), `CreditsModal` close clicks,
+/// and authentic 6-button horizontal/vertical keyboard navigation across
+/// `Continue | New | Load | Options | Credits | Exit` before `nvf_play::main_menu` runs.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn credits_and_nav(
+    mut commands: Commands,
+    mut keys: ResMut<ButtonInput<KeyCode>>,
+    mut menu: Option<ResMut<MainMenu>>,
+    page: Option<Res<Page>>,
+    mut credits_focus: ResMut<CreditsFocus>,
+    credits: Query<Entity, With<CreditsModal>>,
+    modal_ptr: Query<&PointerState, With<CreditsModal>>,
+    credits_btn_ptr: Query<&PointerState, With<CreditsBtn>>,
+    entry_ptr: Query<(&PointerState, &EntryNode), Without<CreditsBtn>>,
+) {
+    let Some(menu) = menu.as_deref_mut() else { return };
+    if !menu.open || page.as_deref().is_some_and(|p| *p != Page::Main) {
+        return;
+    }
+
+    // 1. If the Credits overlay is open, dismiss it on pointer click or Esc/Enter/Space
+    //    and clear confirm keys so `main_menu` does not trigger an underlying entry.
+    if !credits.is_empty() {
+        let clicked = modal_ptr.iter().any(|s| *s == PointerState::Pressed);
+        let key_close = keys.any_just_pressed([KeyCode::Escape, KeyCode::Enter, KeyCode::NumpadEnter, KeyCode::Space]);
+        if clicked || key_close {
+            for e in &credits {
+                commands.entity(e).try_despawn();
+            }
+            keys.clear_just_pressed(KeyCode::Enter);
+            keys.clear_just_pressed(KeyCode::NumpadEnter);
+            keys.clear_just_pressed(KeyCode::Space);
+            keys.clear_just_pressed(KeyCode::Escape);
+        }
+        return;
+    }
+
+    // 2. Pointer hover/click on the Credits button (`UiPointerPlugin` path).
+    for state in &credits_btn_ptr {
+        match state {
+            PointerState::Hovered => credits_focus.0 = true,
+            PointerState::Pressed => {
+                credits_focus.0 = true;
+                spawn_credits_modal(&mut commands);
+                return;
+            }
+            PointerState::None => {}
+        }
+    }
+    // Hovering any standard entry transfers highlight back from Credits.
+    for (state, e) in &entry_ptr {
+        if matches!(state, PointerState::Hovered | PointerState::Pressed)
+            && Entry::ALL[e.0].enabled(menu.saves, menu.coop)
+        {
+            credits_focus.0 = false;
+        }
+    }
+
+    // 3. Keyboard navigation: Left/Right/Up/Down traverse Continue..Options -> Credits -> Exit.
+    let settings_idx = Entry::ALL.iter().position(|e| *e == Entry::Settings).unwrap_or(0);
+    let quit_idx = Entry::ALL.iter().position(|e| *e == Entry::Quit).unwrap_or(0);
+
+    let prev = keys.any_just_pressed([KeyCode::ArrowLeft, KeyCode::KeyA, KeyCode::ArrowUp, KeyCode::KeyW]);
+    let next = keys.any_just_pressed([KeyCode::ArrowRight, KeyCode::KeyD, KeyCode::ArrowDown, KeyCode::KeyS]);
+    let confirm = keys.any_just_pressed([KeyCode::Enter, KeyCode::NumpadEnter, KeyCode::Space]);
+
+    if credits_focus.0 {
+        if confirm {
+            spawn_credits_modal(&mut commands);
+            keys.clear_just_pressed(KeyCode::Enter);
+            keys.clear_just_pressed(KeyCode::NumpadEnter);
+            keys.clear_just_pressed(KeyCode::Space);
+            return;
+        }
+        if prev {
+            credits_focus.0 = false;
+            menu.selected = settings_idx;
+            keys.clear_just_pressed(KeyCode::ArrowUp);
+            keys.clear_just_pressed(KeyCode::KeyW);
+            return;
+        }
+        if next {
+            credits_focus.0 = false;
+            menu.selected = quit_idx;
+            keys.clear_just_pressed(KeyCode::ArrowDown);
+            keys.clear_just_pressed(KeyCode::KeyS);
+            return;
+        }
+        return;
+    }
+
+    // Transition into Credits when stepping right/down from Options or left/up from Exit.
+    if next && menu.selected == settings_idx {
+        credits_focus.0 = true;
+        keys.clear_just_pressed(KeyCode::ArrowDown);
+        keys.clear_just_pressed(KeyCode::KeyS);
+        return;
+    }
+    if prev && menu.selected == quit_idx {
+        credits_focus.0 = true;
+        keys.clear_just_pressed(KeyCode::ArrowUp);
+        keys.clear_just_pressed(KeyCode::KeyW);
+        return;
+    }
+
+    // Horizontal Left/Right steps between standard entries (Up/Down handled by `main_menu`).
+    let horiz = if keys.any_just_pressed([KeyCode::ArrowLeft, KeyCode::KeyA]) {
+        -1
+    } else if keys.any_just_pressed([KeyCode::ArrowRight, KeyCode::KeyD]) {
+        1
+    } else {
+        0
+    };
+    if horiz != 0 {
+        menu.selected = nvf_play::main_menu::step(menu.selected, horiz, menu.saves, menu.coop);
+    }
+}
+
+fn on_credits_click(
+    click: On<PointerClick>,
+    btns: Query<&CreditsBtn>,
+    existing: Query<Entity, With<CreditsModal>>,
+    mut commands: Commands,
+) {
+    if btns.get(click.entity).is_err() {
+        return;
+    }
+    toggle_credits_modal(&mut commands, &existing);
 }
 
 fn on_credits_close_click(
@@ -269,13 +390,17 @@ fn spawn_loading_hints(
     }
 }
 
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn cursor(
     menu: Res<MainMenu>,
+    credits_focus: Res<CreditsFocus>,
     mut windows: Query<&mut CursorOptions, With<PrimaryWindow>>,
     page: Res<Page>,
     mut labels: Query<(&Label, &mut Visibility, &mut Node)>,
-    mut rows: Query<(&EntryNode, &mut BackgroundColor)>,
-    mut texts: Query<(&EntryLabelText, &mut SerifLabel)>,
+    mut rows: Query<(&EntryNode, &mut BackgroundColor), Without<CreditsBtn>>,
+    mut texts: Query<(&EntryLabelText, &mut SerifLabel), Without<CreditsLabelText>>,
+    mut credits_btn: Query<(&mut BackgroundColor, &mut Visibility), (With<CreditsBtn>, Without<Label>, Without<EntryNode>)>,
+    mut credits_text: Query<&mut SerifLabel, (With<CreditsLabelText>, Without<EntryLabelText>)>,
 ) {
     if !menu.open {
         return;
@@ -286,20 +411,23 @@ pub(crate) fn cursor(
             cursor.grab_mode = CursorGrabMode::None;
         }
     }
+    let show_bar = *page == Page::Main;
     for (id, mut vis, mut node) in &mut labels {
         let shown = Entry::ALL[id.0].shown(menu.coop);
         let display = if shown { Display::Flex } else { Display::None };
         if node.display != display {
             node.display = display;
         }
-        vis.set_if_neq(if *page == Page::Main && shown {
+        vis.set_if_neq(if show_bar && shown {
             Visibility::Inherited
         } else {
             Visibility::Hidden
         });
     }
     for (entry, mut bg) in &mut rows {
-        let selected = entry.0 == menu.selected && Entry::ALL[entry.0].enabled(menu.saves, menu.coop);
+        let selected = !credits_focus.0
+            && entry.0 == menu.selected
+            && Entry::ALL[entry.0].enabled(menu.saves, menu.coop);
         bg.set_if_neq(BackgroundColor(if selected {
             Color::srgba(0.66, 0.36, 0.10, 0.24)
         } else {
@@ -310,11 +438,29 @@ pub(crate) fn cursor(
         let e = Entry::ALL[label_id.0];
         let want = if !e.enabled(menu.saves, menu.coop) {
             INK_DISABLED
-        } else if label_id.0 == menu.selected {
+        } else if !credits_focus.0 && label_id.0 == menu.selected {
             INK_SELECTED
         } else {
             INK
         };
+        if serif.color != want {
+            serif.color = want;
+        }
+    }
+    for (mut bg, mut vis) in &mut credits_btn {
+        vis.set_if_neq(if show_bar {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        });
+        bg.set_if_neq(BackgroundColor(if credits_focus.0 {
+            Color::srgba(0.66, 0.36, 0.10, 0.24)
+        } else {
+            Color::NONE
+        }));
+    }
+    for mut serif in &mut credits_text {
+        let want = if credits_focus.0 { INK_SELECTED } else { INK };
         if serif.color != want {
             serif.color = want;
         }
@@ -341,6 +487,7 @@ pub(crate) fn spawn(
         .spawn((
             MenuRoot,
             GlobalZIndex(100),
+            FocusPolicy::Pass,
             BackgroundColor(Color::srgb(0.86, 0.77, 0.60)),
             Node {
                 position_type: PositionType::Absolute,
@@ -358,6 +505,7 @@ pub(crate) fn spawn(
             if let Some((map_img, _)) = map_tex {
                 root.spawn((
                     TitleMapBackdrop,
+                    FocusPolicy::Pass,
                     Node {
                         position_type: PositionType::Absolute,
                         left: Val::Px(0.0),
@@ -387,6 +535,7 @@ pub(crate) fn spawn(
                 },
                 BackgroundColor(Color::srgb(0.24, 0.14, 0.07)),
                 ZIndex(2),
+                FocusPolicy::Pass,
                 Pickable::IGNORE,
             ))
             .with_children(|top_bar| {
@@ -404,6 +553,7 @@ pub(crate) fn spawn(
                             image_mode: NodeImageMode::Stretch,
                             ..ImageNode::new(tex.clone())
                         },
+                        FocusPolicy::Pass,
                         Pickable::IGNORE,
                     ));
                 }
@@ -421,6 +571,7 @@ pub(crate) fn spawn(
                             image_mode: NodeImageMode::Stretch,
                             ..ImageNode::new(tex.clone())
                         },
+                        FocusPolicy::Pass,
                         Pickable::IGNORE,
                     ));
                 }
@@ -443,6 +594,7 @@ pub(crate) fn spawn(
                     ..default()
                 },
                 ZIndex(3),
+                FocusPolicy::Pass,
             ))
             .with_children(|center| {
                 if let Some((image, size)) = logo {
@@ -455,23 +607,32 @@ pub(crate) fn spawn(
                             aspect_ratio: Some(size.x / size.y.max(1.0)),
                             ..default()
                         },
+                        FocusPolicy::Pass,
                         Pickable::IGNORE,
                     ));
                 } else {
-                    center.spawn((Logo, body_text("The Elder Scrolls IV: OBLIVION", 34.0, INK)));
+                    center.spawn((
+                        Logo,
+                        body_text("The Elder Scrolls IV: OBLIVION", 34.0, INK),
+                        FocusPolicy::Pass,
+                        Pickable::IGNORE,
+                    ));
                 }
 
                 // Authentic 2006 horizontal bottom row: Continue  New  Load  Options  Credits  Exit
                 center
-                    .spawn(Node {
-                        width: percent(86.0),
-                        min_height: Val::Px(46.0),
-                        flex_direction: FlexDirection::Row,
-                        align_items: AlignItems::Center,
-                        justify_content: JustifyContent::SpaceEvenly,
-                        column_gap: Val::Px(18.0),
-                        ..default()
-                    })
+                    .spawn((
+                        Node {
+                            width: percent(86.0),
+                            min_height: Val::Px(46.0),
+                            flex_direction: FlexDirection::Row,
+                            align_items: AlignItems::Center,
+                            justify_content: JustifyContent::SpaceEvenly,
+                            column_gap: Val::Px(18.0),
+                            ..default()
+                        },
+                        FocusPolicy::Pass,
+                    ))
                     .with_children(|bar| {
                         for (i, e) in Entry::ALL.iter().enumerate() {
                             if *e == Entry::Quit {
@@ -480,6 +641,7 @@ pub(crate) fn spawn(
                                     CreditsBtn,
                                     Button,
                                     Pickable::default(),
+                                    FocusPolicy::Block,
                                     BackgroundColor(Color::NONE),
                                     Node {
                                         padding: UiRect::axes(Val::Px(14.0), Val::Px(6.0)),
@@ -490,13 +652,19 @@ pub(crate) fn spawn(
                                     },
                                 ))
                                 .with_children(|c| {
-                                    c.spawn((body_text("Credits", 22.0, INK), Pickable::IGNORE));
+                                    c.spawn((
+                                        CreditsLabelText,
+                                        body_text("Credits", 22.0, INK),
+                                        FocusPolicy::Pass,
+                                        Pickable::IGNORE,
+                                    ));
                                 });
                             }
                             let enabled = e.enabled(menu.saves, menu.coop);
                             let selected = i == menu.selected && enabled;
                             bar.spawn((
                                 Label(i),
+                                FocusPolicy::Pass,
                                 Node {
                                     position_type: PositionType::Relative,
                                     padding: UiRect::axes(Val::Px(14.0), Val::Px(6.0)),
@@ -525,6 +693,7 @@ pub(crate) fn spawn(
                                             INK
                                         },
                                     ),
+                                    FocusPolicy::Pass,
                                     Pickable::IGNORE,
                                 ));
                                 // Full hit-area overlay captures pointer hover & clicks over bitmap glyphs.
@@ -532,6 +701,8 @@ pub(crate) fn spawn(
                                     EntryNode(i),
                                     Button,
                                     Pickable::default(),
+                                    FocusPolicy::Block,
+                                    ZIndex(1),
                                     BackgroundColor(if selected {
                                         Color::srgba(0.66, 0.36, 0.10, 0.24)
                                     } else {
@@ -564,6 +735,7 @@ pub(crate) fn spawn(
                 },
                 BackgroundColor(Color::srgb(0.24, 0.14, 0.07)),
                 ZIndex(2),
+                FocusPolicy::Pass,
                 Pickable::IGNORE,
             ))
             .with_children(|bot_bar| {
@@ -581,6 +753,7 @@ pub(crate) fn spawn(
                             image_mode: NodeImageMode::Stretch,
                             ..ImageNode::new(tex.clone())
                         },
+                        FocusPolicy::Pass,
                         Pickable::IGNORE,
                     ));
                 }
@@ -598,6 +771,7 @@ pub(crate) fn spawn(
                             image_mode: NodeImageMode::Stretch,
                             ..ImageNode::new(tex.clone())
                         },
+                        FocusPolicy::Pass,
                         Pickable::IGNORE,
                     ));
                 }
@@ -625,32 +799,198 @@ pub(crate) fn hint(commands: &mut Commands, root: Entity, text: &str) {
     });
 }
 
-#[test]
-fn parchment_hint_inside_lower_frame() {
-    assert_eq!(band().top, percent(73.0));
-    assert_eq!(band().height, percent(15.0));
-    assert_eq!(INK, Color::srgb(0.24, 0.12, 0.05));
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
 
-#[test]
-fn oblivion_title_uses_authentic_2006_button_labels() {
-    assert_eq!(title_entry_label(Entry::Continue), "Continue");
-    assert_eq!(title_entry_label(Entry::New), "New");
-    assert_eq!(title_entry_label(Entry::Load), "Load");
-    assert_eq!(title_entry_label(Entry::Settings), "Options");
-    assert_eq!(title_entry_label(Entry::Quit), "Exit");
-}
+    #[test]
+    fn parchment_hint_inside_lower_frame() {
+        assert_eq!(band().top, percent(73.0));
+        assert_eq!(band().height, percent(15.0));
+        assert_eq!(INK, Color::srgb(0.24, 0.12, 0.05));
+    }
 
-#[test]
-fn title_map_drift_animates_smoothly_within_valid_parchment_bounds() {
-    let r0 = title_map_drift_rect(0.0);
-    let r1 = title_map_drift_rect(12.0);
-    let r2 = title_map_drift_rect(25.0);
-    assert_ne!(r0.min, r1.min, "title backdrop should pan over time");
-    assert_ne!(r1.max, r2.max, "title backdrop should continue drifting");
-    for r in [r0, r1, r2, title_map_drift_rect(123.4), title_map_drift_rect(f32::NAN)] {
-        assert!(r.min.x >= 0.0 && r.max.x <= MAP_VALID_WIDTH);
-        assert!(r.min.y >= 0.0 && r.max.y <= MAP_VALID_HEIGHT);
-        assert!(r.width() > 600.0 && r.height() > 350.0);
+    #[test]
+    fn oblivion_title_uses_authentic_2006_button_labels() {
+        assert_eq!(title_entry_label(Entry::Continue), "Continue");
+        assert_eq!(title_entry_label(Entry::New), "New");
+        assert_eq!(title_entry_label(Entry::Load), "Load");
+        assert_eq!(title_entry_label(Entry::Settings), "Options");
+        assert_eq!(title_entry_label(Entry::Quit), "Exit");
+    }
+
+    #[test]
+    fn title_map_drift_animates_smoothly_within_valid_parchment_bounds() {
+        let r0 = title_map_drift_rect(0.0);
+        let r1 = title_map_drift_rect(4.0);
+        let r2 = title_map_drift_rect(12.0);
+        assert_ne!(r0.min, r1.min, "title backdrop should visibly pan quickly");
+        assert_ne!(r1.max, r2.max, "title backdrop should continue drifting");
+        for r in [r0, r1, r2, title_map_drift_rect(123.4), title_map_drift_rect(f32::NAN)] {
+            assert!(r.min.x >= 0.0 && r.max.x <= MAP_VALID_WIDTH);
+            assert!(r.min.y >= 0.0 && r.max.y <= MAP_VALID_HEIGHT);
+            assert!(r.width() > 600.0 && r.height() > 350.0);
+        }
+    }
+
+    #[test]
+    fn title_map_backdrop_animates_while_virtual_clock_is_paused() {
+        let mut app = App::new();
+        app.insert_resource(Time::<Virtual>::default());
+        app.insert_resource(Time::<Real>::default());
+        app.init_resource::<TitleMapDrift>();
+        let mut open_menu = MainMenu::default();
+        open_menu.open = true;
+        app.insert_resource(open_menu);
+        app.add_systems(Update, animate_title_backdrop);
+
+        // Pause Time<Virtual> exactly as MainMenu does in live gameplay!
+        app.world_mut().resource_mut::<Time<Virtual>>().pause();
+
+        let backdrop = app
+            .world_mut()
+            .spawn((
+                TitleMapBackdrop,
+                ImageNode {
+                    rect: Some(title_map_drift_rect(0.0)),
+                    ..Default::default()
+                },
+            ))
+            .id();
+
+        let before = app.world().get::<ImageNode>(backdrop).unwrap().rect.unwrap();
+        for _ in 0..30 {
+            app.world_mut()
+                .resource_mut::<Time<Real>>()
+                .advance_by(Duration::from_secs_f32(1.0 / 30.0));
+            app.update();
+        }
+        let after = app.world().get::<ImageNode>(backdrop).unwrap().rect.unwrap();
+        assert!(
+            (after.min - before.min).length() > 10.0,
+            "map backdrop must pan using Time<Real> even when Time<Virtual> is paused: before={before:?} after={after:?}"
+        );
+    }
+
+    #[test]
+    fn all_six_oblivion_title_buttons_respond_to_pointer_and_keyboard() {
+        let mut app = App::new();
+        app.init_resource::<Assets<Image>>();
+        app.init_resource::<ButtonInput<KeyCode>>();
+        app.init_resource::<TitleMapDrift>();
+        app.init_resource::<CreditsFocus>();
+        app.insert_resource(Page::Main);
+        let mut open_menu = MainMenu::default();
+        open_menu.open = true;
+        open_menu.saves = 2;
+        open_menu.selected = 0;
+        app.insert_resource(open_menu);
+        app.add_systems(Update, credits_and_nav);
+
+        // Spawn full Oblivion title tree.
+        {
+            let world = app.world_mut();
+            let mut images = world.remove_resource::<Assets<Image>>().unwrap();
+            let mut spawn_menu = MainMenu::default();
+            spawn_menu.open = true;
+            spawn_menu.saves = 2;
+            spawn_menu.selected = 0;
+            let mut cmds = world.commands();
+            spawn(&mut cmds, None, &spawn_menu, None, &mut images, false);
+            world.flush();
+            world.insert_resource(images);
+        }
+
+        // Verify all 5 standard EntryNodes (Continue, New, Load, Options, Exit) + CreditsBtn exist
+        // with FocusPolicy::Block and every label child has FocusPolicy::Pass so clicks never drop!
+        let mut entry_entities = Vec::new();
+        {
+            let world = app.world_mut();
+            let mut q = world.query::<(Entity, &EntryNode, &FocusPolicy)>();
+            for (e, en, fp) in q.iter(world) {
+                assert_eq!(*fp, FocusPolicy::Block, "EntryNode {} must block pointer", en.0);
+                entry_entities.push((en.0, e));
+            }
+        }
+        for want in [Entry::Continue, Entry::New, Entry::Load, Entry::Settings, Entry::Quit] {
+            let idx = Entry::ALL.iter().position(|e| *e == want).unwrap();
+            assert!(
+                entry_entities.iter().any(|(i, _)| *i == idx),
+                "missing EntryNode for {want:?}"
+            );
+        }
+        {
+            let world = app.world_mut();
+            let mut q = world.query::<(&EntryLabelText, &FocusPolicy)>();
+            for (_, fp) in q.iter(world) {
+                assert_eq!(*fp, FocusPolicy::Pass, "EntryLabelText must pass pointer to EntryNode");
+            }
+        }
+
+        // Click Credits button via UiPointerPlugin's PointerState::Pressed -> opens CreditsModal!
+        let credits_btn = {
+            let world = app.world_mut();
+            let mut q = world.query_filtered::<Entity, With<CreditsBtn>>();
+            q.single(world).expect("CreditsBtn spawned")
+        };
+        app.world_mut()
+            .entity_mut(credits_btn)
+            .insert(PointerState::Pressed);
+        app.update();
+        let modal = {
+            let world = app.world_mut();
+            let mut q = world.query_filtered::<Entity, With<CreditsModal>>();
+            q.single(world).expect("CreditsModal opened on Credits click")
+        };
+        app.world_mut()
+            .entity_mut(credits_btn)
+            .insert(PointerState::None);
+
+        // Click CreditsModal via PointerState::Pressed -> closes CreditsModal!
+        app.world_mut()
+            .entity_mut(modal)
+            .insert(PointerState::Pressed);
+        app.update();
+        {
+            let world = app.world_mut();
+            let mut q = world.query_filtered::<Entity, With<CreditsModal>>();
+            assert!(q.iter(world).next().is_none(), "CreditsModal should close on click");
+        }
+
+        // Keyboard navigation across all 6 buttons: Options -> Right -> Credits -> Enter -> Esc -> Right -> Exit!
+        let settings_idx = Entry::ALL.iter().position(|e| *e == Entry::Settings).unwrap();
+        let quit_idx = Entry::ALL.iter().position(|e| *e == Entry::Quit).unwrap();
+        app.world_mut().resource_mut::<MainMenu>().selected = settings_idx;
+        app.world_mut().resource_mut::<CreditsFocus>().0 = false;
+
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::ArrowRight);
+        app.update();
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().reset_all();
+        assert!(app.world().resource::<CreditsFocus>().0, "Right from Options should focus Credits");
+
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Enter);
+        app.update();
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().reset_all();
+        {
+            let world = app.world_mut();
+            let mut q = world.query_filtered::<Entity, With<CreditsModal>>();
+            assert!(q.iter(world).next().is_some(), "Enter on Credits should open CreditsModal");
+        }
+
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Escape);
+        app.update();
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().reset_all();
+        {
+            let world = app.world_mut();
+            let mut q = world.query_filtered::<Entity, With<CreditsModal>>();
+            assert!(q.iter(world).next().is_none(), "Esc should close CreditsModal");
+        }
+
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::ArrowRight);
+        app.update();
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().reset_all();
+        assert!(!app.world().resource::<CreditsFocus>().0);
+        assert_eq!(app.world().resource::<MainMenu>().selected, quit_idx, "Right from Credits should focus Exit");
     }
 }
