@@ -167,8 +167,17 @@ use PluginSupport::{PresentUnversioned, Versioned};
 ///   1.2 for both; GetPluginVersion, "usually the version times 100"]. The numbers read
 ///   on the owner's install for the plugins above are at or over the same figure for
 ///   theirs (JIP 57.30 = 57.30, JohnnyGuitar 528 = 5.28, ShowOff 184 ≥ 1.83, kNVSE 37 ≥ 30).
-/// - SUP, JIP PP LN, AnhNVSE, NX, UIO and ClimateControl at [`UNOBSERVED_VERSION`]:
+/// - SUP, JIP PP LN, AnhNVSE, NX and ClimateControl at [`UNOBSERVED_VERSION`]:
 ///   their catalogue functions have no documented version floor or observed version.
+/// - UI Organizer (`"UI Organizer Plugin"`) at `230.0` [documented: ext-version.md §2a
+///   registered name `"UI Organizer Plugin"`; observed: 2026-12-27, Fallout: New Vegas
+///   1.4.0.525 (040020D0) + xNVSE 6.4.9 + UIO - User Interface Organizer v2.30 (Nexus
+///   57174), 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated
+///   staging copy, `nvse.log` (`UI Organizer Plugin; version 230; infoVersion 1`) and
+///   read-only `PrintToConsole` probe (`IsPluginInstalled "UI Organizer Plugin" == 1`,
+///   `GetPluginVersion "UI Organizer Plugin" == 230`); zero DLL or source consulted].
+///   UIO has no script functions of its own; the engine reads `uio\supported.txt` and
+///   `uio\public\*.txt` directly (`menu-xml.md`).
 /// - Improved Console (`"Improved Console"`) at `3.0` [documented: ext-version.md §2a
 ///   registered name `"Improved Console"`; observed: Fallout: New Vegas 1.4.0.525 +
 ///   xNVSE 6.4.9 + Improved Console v3 (10 official masters), `nvse.log` version `3`,
@@ -217,7 +226,11 @@ pub const PLUGINS: &[(&str, &[&str], PluginSupport)] = &[
     ("JIP PP LN", &[], PresentUnversioned),
     ("AnhNVSE", &[], PresentUnversioned),
     ("Extensions for NVSE", &[], PresentUnversioned),
-    ("UI Organizer Plugin", &["ui_organizer", "uio"], PresentUnversioned),
+    // UIO v2.30 (Nexus 57174) [observed: 2026-12-27, FNV 1.4.0.525 (040020D0) +
+    // xNVSE 6.4.9 + UIO v2.30, 10 official base masters, `GSDocMitchellHouse`,
+    // `nvse.log` + `PrintToConsole` probe: `UI Organizer Plugin` version `230`;
+    // zero DLL or source consulted].
+    ("UI Organizer Plugin", &["ui_organizer", "uio"], Versioned(230.0)),
     ("ClimateControl", &[], PresentUnversioned),
     ("Improved Console", &["improvedconsole"], Versioned(3.0)),
     // No script functions of their own; their work (engine speed-ups, a sharper local map)

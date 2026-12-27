@@ -564,9 +564,9 @@ fn native_mcm_json_requirements_resolve_supported_dlls_and_reject_unknown() {
     // Missing plugin must be rejected.
     assert!(!requirements_met(&g, None, &[McmJsonRequirement::Plugin("Absent.esp".into())]));
 
-    // Unversioned supported plugins (UIO, SUP, ClimateControl, AnhNVSE):
+    // Unversioned supported plugins (SUP, ClimateControl, AnhNVSE):
     // presence-only requirements pass, while versioned requirements are rejected cleanly.
-    for dll in ["ui_organizer", "uio.dll", "supnvse", "climatecontrol", "anhnvse"] {
+    for dll in ["supnvse", "climatecontrol", "anhnvse"] {
         assert!(
             requirements_met(&g, None, &[McmJsonRequirement::Dll { file: dll.into(), min_version: None }]),
             "presence-only requirement for {dll} should pass",
@@ -594,6 +594,7 @@ fn native_mcm_json_registered_names_and_stems_share_bounds() {
     };
     for (registered, alias, floor, future) in [
         ("ShowOffNVSE Plugin", r"NVSE\Plugins\ShowOff_NVSE.DlL", "184", "185"),
+        ("UI Organizer Plugin", r"NVSE\Plugins\UI_Organizer.dLl", "230", "231"),
         ("lStewieAl's Tweaks", "NVSE/Plugins/nvse_stewie_tweaks.dll", "960", "976"),
         ("JIP NVSE Plugin", "JIP_NVSE", "57.30", "57.301"),
         ("Engine Optimizations", "nvse_engine_optimizations", "100", "101"),
@@ -606,17 +607,20 @@ fn native_mcm_json_registered_names_and_stems_share_bounds() {
         }
     }
     assert!(accepts("stewie_tweaks", "906"));
+    assert!(accepts("uio", "230"));
+    assert!(!accepts("uio", "231"));
     assert!(accepts("JIP LN NVSE", "v57.3"));
     for bad in ["", " ", "-1", "NaN", "inf", "vv1", "1e1", "1..0", "57.3x"] {
         assert!(!accepts("JIP NVSE Plugin", bad), "{bad:?}");
     }
-    for name in ["UI Organizer Plugin", "UI_Organizer.dLl", "uio", "SUP NVSE Plugin", "Plugins+"] {
+    for name in ["SUP NVSE Plugin", "Plugins+", "ClimateControl", "AnhNVSE"] {
         assert!(requirements_met(&g, None, &[McmJsonRequirement::Dll { file: name.into(), min_version: None }]));
         assert!(!accepts(name, "230"));
         assert!(!accepts(name, "0"));
     }
-    // Script lookups still accept only registered names and retain their legacy sentinel.
-    assert_eq!(fnv_script::vm::plugin_version("ui organizer plugin"), Some(9999.0));
+    // Script lookups still accept only registered names and retain their observed/legacy versions.
+    assert_eq!(fnv_script::vm::plugin_version("ui organizer plugin"), Some(230.0));
+    assert_eq!(fnv_script::vm::plugin_version("sup nvse plugin"), Some(9999.0));
     assert_eq!(fnv_script::vm::plugin_version("uio"), None);
     assert_eq!(fnv_script::vm::plugin_version("jip_nvse.dll"), None);
 }
@@ -652,7 +656,9 @@ fn native_mcm_json_parsed_requirements_fail_closed() {
             .is_ok_and(|m| requirements_met(&g, None, &m.requirements))
     };
     assert!(accepts(serde_json::json!({"type":"dll","name":"UI Organizer Plugin"})));
-    assert!(!accepts(serde_json::json!({"type":"dll","name":"UI Organizer Plugin","version":230})));
+    assert!(accepts(serde_json::json!({"type":"dll","name":"UI Organizer Plugin","version":230})));
+    assert!(!accepts(serde_json::json!({"type":"dll","name":"UI Organizer Plugin","version":231})));
+    assert!(!accepts(serde_json::json!({"type":"dll","name":"SUP NVSE Plugin","version":1})));
     assert!(!accepts(serde_json::json!({"type":"dll","name":"Unknown Plugin"})));
     for bad in serde_json::json!([null, false, {}, [], "", "  ", -1, 185]).as_array().unwrap() {
         assert!(!accepts(serde_json::json!({"type":"dll","name":"ShowOffNVSE Plugin","version":bad})));
