@@ -1398,6 +1398,7 @@ pub fn selectable_value<'a, V: PartialEq>(ui: &mut egui::Ui, current: &mut V, va
 
 /// A button that opens a menu ("More", "…"). Every one is made here, never with `ui.menu_button`
 /// (`clippy.toml` refuses that). Draws the same.
+#[cfg(feature = "desktop")]
 #[allow(clippy::disallowed_methods)]
 pub fn menu_button<'a>(ui: &mut egui::Ui, text: impl egui::IntoAtoms<'a>, content: impl FnOnce(&mut egui::Ui)) -> egui::Response {
     ui.menu_button(text, content).response
