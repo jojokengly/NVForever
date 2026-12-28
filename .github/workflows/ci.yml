@@ -149,7 +149,7 @@ jobs:
         with:
           # Only main saves (#8815): a pull request's cache is readable by no other pull request
           # and evicts main's from the repo's 10 GB; pull requests restore main's.
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/bench/ci-rust-cache-baseline' }}
       - name: Core tests
         run: cargo test --workspace --release --locked
       # The Rust SDK template end to end (#7222 nit 5): build the checked-in
@@ -226,7 +226,7 @@ jobs:
           workspaces: engine -> target
           # Only main saves (#8815): a pull request's cache is readable by no other pull request
           # and evicts main's from the repo's 10 GB; pull requests restore main's.
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/bench/ci-rust-cache-baseline' }}
       - name: Linux system libraries for Bevy
         run: bash .github/scripts/linux-libs.sh
       # On 2026-12-02, 9 of about 125 runs of this job lost their hosted runner at 57-65
@@ -303,7 +303,7 @@ jobs:
           workspaces: engine -> target
           # Only main saves (#8815): a pull request's cache is readable by no other pull request
           # and evicts main's from the repo's 10 GB; pull requests restore main's.
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/bench/ci-rust-cache-baseline' }}
       - name: Linux system libraries for Bevy
         run: bash .github/scripts/linux-libs.sh
       # At the engine job's priority and limit, for the same reasons (its comments above).
@@ -347,7 +347,7 @@ jobs:
           workspaces: engine -> target
           # Only main saves (#8815): a pull request's cache is readable by no other pull request
           # and evicts main's from the repo's 10 GB; pull requests restore main's.
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/bench/ci-rust-cache-baseline' }}
       - name: Linux system libraries for Bevy
         run: bash .github/scripts/linux-libs.sh
       # At the engine job's priority and limit, for the same reasons (its comments above).
@@ -387,7 +387,7 @@ jobs:
           workspaces: engine -> target
           # Only main saves (#8815): a pull request's cache is readable by no other pull request
           # and evicts main's from the repo's 10 GB; pull requests restore main's.
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/bench/ci-rust-cache-baseline' }}
       - name: Linux system libraries for Bevy
         run: bash .github/scripts/linux-libs.sh
       - name: Engine clippy
@@ -415,7 +415,7 @@ jobs:
             engine -> target
           # Only main saves (#8815): a pull request's cache is readable by no other pull request
           # and evicts main's from the repo's 10 GB; pull requests restore main's.
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/bench/ci-rust-cache-baseline' }}
       - name: Core clippy (Windows)
         run: cargo clippy --workspace --all-targets --release --locked -- -D warnings
       - name: Engine clippy (Windows)
@@ -450,7 +450,7 @@ jobs:
           workspaces: engine -> target
           # Only main saves (#8815): a pull request's cache is readable by no other pull request
           # and evicts main's from the repo's 10 GB; pull requests restore main's.
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/bench/ci-rust-cache-baseline' }}
       - name: Play library tests (Windows-only paths)
         run: cargo test --release --locked -p nvf-play --lib --features nvf-play/test-support,nvf-play/report-test-support,nvf-play/test-fixtures,nvf-play/dev-aids,nvf-assets/test-support -- script_cursor script_input::mcm_page_tests script_switches os_key_layout mem_status clipboard cjk_font full_screen_key pause::fos_import codemods::m3b_tests::codemod_ui_xml stewie_profile_controls
         working-directory: engine
