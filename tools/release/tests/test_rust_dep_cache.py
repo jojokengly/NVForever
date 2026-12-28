@@ -980,6 +980,82 @@ class EndToEndCargoCache(unittest.TestCase):
             self.assertIn("cache-valid=false", gh_out2.read_text(encoding="utf-8"))
             self.assertFalse((profs[0] / "deps" / "libunused_vendor-deadbeef.rlib").exists())
 
+    def test_no_rerun_if_changed_build_script_preserves_precalculated_witness(self):
+        """Mirrors engine/vendor/naga and wgpu-hal whose build.rs emits no rerun-if-changed."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = make_fixture_repo(tmp_path / "repo")
+            # Add a vendored crate whose build.rs emits cfg flags WITHOUT cargo:rerun-if-changed.
+            write_file(
+                repo / "engine" / "vendor" / "no_rerun_cfg" / "Cargo.toml",
+                '[package]\nname = "no_rerun_cfg"\nversion = "0.1.0"\nedition = "2021"\n',
+            )
+            write_file(
+                repo / "engine" / "vendor" / "no_rerun_cfg" / "build.rs",
+                'fn main() {\n    println!("cargo:rustc-check-cfg=cfg(custom_alias)");\n    println!("cargo:rustc-cfg=custom_alias");\n}\n',
+            )
+            write_file(
+                repo / "engine" / "vendor" / "no_rerun_cfg" / "src" / "lib.rs",
+                "#[cfg(custom_alias)]\npub fn alias_val() -> u32 { 42 }\n",
+            )
+            eng_toml = repo / "engine" / "Cargo.toml"
+            eng_toml.write_text(
+                eng_toml.read_text(encoding="utf-8").replace(
+                    '"vendor/multi/sub_two"]',
+                    '"vendor/multi/sub_two", "vendor/no_rerun_cfg"]',
+                ),
+                encoding="utf-8",
+            )
+            app_toml = repo / "engine" / "app" / "Cargo.toml"
+            app_toml.write_text(
+                app_toml.read_text(encoding="utf-8")
+                + 'no_rerun_cfg = { path = "../vendor/no_rerun_cfg" }\n',
+                encoding="utf-8",
+            )
+            app_rs = repo / "engine" / "app" / "src" / "lib.rs"
+            app_rs.write_text(
+                app_rs.read_text(encoding="utf-8").replace(
+                    'sub_one::one() + sub_two::two()',
+                    'sub_one::one() + sub_two::two() + no_rerun_cfg::alias_val()',
+                ),
+                encoding="utf-8",
+            )
+
+            # Backdate initial checkout files by 5s (just like actions/checkout finishes before cargo compiles).
+            bump_all_source_mtimes(repo, int(time.time()) - 5)
+            # Give src/lib.rs a distinct sub-second mtime so it becomes Cargo's Precalculated witness.
+            witness_src = repo / "engine" / "vendor" / "no_rerun_cfg" / "src" / "lib.rs"
+            witness_ns = (int(time.time()) - 4) * 1_000_000_000 + 345_678_900
+            os.utime(witness_src, ns=(witness_ns, witness_ns))
+
+            engine_dir = repo / "engine"
+            target_dir = engine_dir / "target"
+            archive = tmp_path / "precalc.tar"
+
+            out1, _ = run_cargo_test(engine_dir)
+            self.assertIn("SUMMARY=7:11:RS_V1:ALPHA_V1:EXTRA_PRESENT:45", out1)
+            self.assertEqual(rdc.main(["prune", "--repo-root", str(repo), "--workspaces", "engine -> target"]), 0)
+
+            manifest = json.loads((target_dir / rdc.MANIFEST_NAME).read_text(encoding="utf-8"))
+            pw = manifest["crates"]["no_rerun_cfg"].get("precalc_witness")
+            self.assertIsInstance(pw, dict)
+            self.assertEqual(pw["rel"], "src/lib.rs")
+            pack_tar(target_dir, archive)
+
+            # Simulate fresh checkout (+120s mtime) -> restore MUST preserve exact Precalculated witness
+            # so Cargo does NOT re-run build.rs or recompile no_rerun_cfg!
+            shutil.rmtree(target_dir)
+            bump_all_source_mtimes(repo, int(time.time()) + 120)
+            unpack_tar(archive, engine_dir)
+            self.assertEqual(rdc.main(["restore", "--repo-root", str(repo), "--workspaces", "engine -> target"]), 0)
+            out2, err2 = run_cargo_test(engine_dir, locked=True)
+            self.assertIn("SUMMARY=7:11:RS_V1:ALPHA_V1:EXTRA_PRESENT:45", out2)
+            self.assertNotIn(
+                "no_rerun_cfg",
+                compiled_crates(err2),
+                f"no_rerun_cfg unexpectedly rebuilt despite Precalculated witness: {compiled_crates(err2)}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
