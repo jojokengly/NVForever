@@ -1,0 +1,48 @@
+name: Save Rust dependency and vendor cache
+description: Prune project crates, record content-validated vendor manifest, and save via actions/cache/save@v6.
+inputs:
+  workspaces:
+    description: Newline-separated `<workspace> -> <target>` list (default `. -> target`).
+    required: false
+    default: ". -> target"
+  vendor-roots:
+    description: Comma-separated repo-relative directories containing vendored path crates.
+    required: false
+    default: "vendor,engine/vendor"
+  key:
+    description: Primary cache key emitted by `rust-dep-cache-restore`.
+    required: true
+  cache-paths:
+    description: Cache paths emitted by `rust-dep-cache-restore`.
+    required: true
+  cache-hit:
+    description: Exact cache-hit flag emitted by `rust-dep-cache-restore`.
+    required: true
+  save-if:
+    description: Set to `'true'` to save when `cache-hit` is not `'true'` (e.g. `github.ref == 'refs/heads/main'`).
+    required: false
+    default: "true"
+runs:
+  using: composite
+  steps:
+    # Note: GitHub Actions cache entries are immutable per key, so an exact hit
+    # skips re-saving. If a corrupt archive is ever rejected by restore validation,
+    # bump `CACHE_FORMAT_VERSION` in `.github/scripts/rust_dep_cache.py` to rotate
+    # into a clean cache namespace.
+    - name: Prune project crates and write vendor manifest
+      id: prune
+      if: inputs.save-if == 'true' && inputs.cache-hit != 'true'
+      shell: bash
+      env:
+        NVF_WORKSPACES: ${{ inputs.workspaces }}
+        NVF_VENDOR_ROOTS: ${{ inputs.vendor-roots }}
+      run: |
+        if python3 -c 'import tomllib' >/dev/null 2>&1; then PY=python3; elif python -c 'import tomllib' >/dev/null 2>&1; then PY=python; else echo "Python 3.11+ (with tomllib) required" >&2; exit 1; fi
+        "$PY" .github/scripts/rust_dep_cache.py prune --workspaces "$NVF_WORKSPACES" --vendor-roots "$NVF_VENDOR_ROOTS" --clean-cargo-home
+
+    - name: Save Actions cache
+      if: inputs.save-if == 'true' && inputs.cache-hit != 'true' && steps.prune.outputs.cacheable == 'true'
+      uses: actions/cache/save@v6
+      with:
+        path: ${{ inputs.cache-paths }}
+        key: ${{ inputs.key }}

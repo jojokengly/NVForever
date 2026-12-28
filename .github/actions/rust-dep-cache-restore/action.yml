@@ -1,0 +1,55 @@
+name: Restore Rust dependency and vendor cache
+description: Restore third-party and content-validated vendored crate artifacts via actions/cache/restore@v6.
+inputs:
+  workspaces:
+    description: Newline-separated `<workspace> -> <target>` list (default `. -> target`).
+    required: false
+    default: ". -> target"
+  vendor-roots:
+    description: Comma-separated repo-relative directories containing vendored path crates.
+    required: false
+    default: "vendor,engine/vendor"
+outputs:
+  key:
+    description: Primary 3-level cache key (`compat-dep-vendor`).
+    value: ${{ steps.keys.outputs.key }}
+  cache-paths:
+    description: Newline-separated paths to save if `cache-hit` is not `true`.
+    value: ${{ steps.keys.outputs.cache-paths }}
+  cache-hit:
+    description: Whether `actions/cache/restore` found an exact match for the primary key.
+    value: ${{ steps.restore.outputs.cache-hit }}
+  cache-valid:
+    description: Whether restored vendor sources and artifacts passed manifest validation (`true` or `false`).
+    value: ${{ steps.validate.outputs.cache-valid }}
+runs:
+  using: composite
+  steps:
+    - name: Disable incremental compilation and compute cache keys
+      id: keys
+      shell: bash
+      env:
+        NVF_WORKSPACES: ${{ inputs.workspaces }}
+        NVF_VENDOR_ROOTS: ${{ inputs.vendor-roots }}
+      run: |
+        echo "CARGO_INCREMENTAL=0" >> "$GITHUB_ENV"
+        if python3 -c 'import tomllib' >/dev/null 2>&1; then PY=python3; elif python -c 'import tomllib' >/dev/null 2>&1; then PY=python; else echo "Python 3.11+ (with tomllib) required" >&2; exit 1; fi
+        "$PY" .github/scripts/rust_dep_cache.py keys --workspaces "$NVF_WORKSPACES" --vendor-roots "$NVF_VENDOR_ROOTS"
+
+    - name: Restore Actions cache
+      id: restore
+      uses: actions/cache/restore@v6
+      with:
+        path: ${{ steps.keys.outputs.cache-paths }}
+        key: ${{ steps.keys.outputs.key }}
+        restore-keys: ${{ steps.keys.outputs.restore-keys }}
+
+    - name: Validate vendored crate contents and timestamps
+      id: validate
+      shell: bash
+      env:
+        NVF_WORKSPACES: ${{ inputs.workspaces }}
+        NVF_VENDOR_ROOTS: ${{ inputs.vendor-roots }}
+      run: |
+        if python3 -c 'import tomllib' >/dev/null 2>&1; then PY=python3; elif python -c 'import tomllib' >/dev/null 2>&1; then PY=python; else echo "Python 3.11+ (with tomllib) required" >&2; exit 1; fi
+        "$PY" .github/scripts/rust_dep_cache.py restore --workspaces "$NVF_WORKSPACES" --vendor-roots "$NVF_VENDOR_ROOTS"
