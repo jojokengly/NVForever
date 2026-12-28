@@ -214,7 +214,7 @@ jobs:
           cache-hit: ${{ steps.dep-cache.outputs.cache-hit }}
           # Only main saves (#8815): a pull request's cache is readable by no other pull request
           # and evicts main's from the repo's 10 GB; pull requests restore main's.
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/bench/ci-vendor-cache-fork-test' }}
 
   engine:
     needs: changes
@@ -297,7 +297,7 @@ jobs:
           key: ${{ steps.dep-cache.outputs.key }}
           cache-paths: ${{ steps.dep-cache.outputs.cache-paths }}
           cache-hit: ${{ steps.dep-cache.outputs.cache-hit }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/bench/ci-vendor-cache-fork-test' }}
       - name: Disk left
         if: always()
         run: df -h /
@@ -347,7 +347,7 @@ jobs:
           key: ${{ steps.dep-cache.outputs.key }}
           cache-paths: ${{ steps.dep-cache.outputs.cache-paths }}
           cache-hit: ${{ steps.dep-cache.outputs.cache-hit }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/bench/ci-vendor-cache-fork-test' }}
       - name: Disk left
         if: always()
         run: df -h /
@@ -396,7 +396,7 @@ jobs:
           key: ${{ steps.dep-cache.outputs.key }}
           cache-paths: ${{ steps.dep-cache.outputs.cache-paths }}
           cache-hit: ${{ steps.dep-cache.outputs.cache-hit }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/bench/ci-vendor-cache-fork-test' }}
       - name: Disk left
         if: always()
         run: df -h /
@@ -428,7 +428,7 @@ jobs:
           key: ${{ steps.dep-cache.outputs.key }}
           cache-paths: ${{ steps.dep-cache.outputs.cache-paths }}
           cache-hit: ${{ steps.dep-cache.outputs.cache-hit }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/bench/ci-vendor-cache-fork-test' }}
 
   # The Windows-only code (`cfg(windows)`), linted on a Windows runner (#3143, header).
   # The same two clippy commands as the Linux jobs, both workspaces in one job with one
@@ -463,7 +463,7 @@ jobs:
           key: ${{ steps.dep-cache.outputs.key }}
           cache-paths: ${{ steps.dep-cache.outputs.cache-paths }}
           cache-hit: ${{ steps.dep-cache.outputs.cache-hit }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/bench/ci-vendor-cache-fork-test' }}
 
   # The Windows-only code paths that have tests, run on a Windows runner (#7904): the
   # pointer warps MCM pages ask for (`script_cursor`, the Windows branches of the MCM
@@ -510,7 +510,7 @@ jobs:
           key: ${{ steps.dep-cache.outputs.key }}
           cache-paths: ${{ steps.dep-cache.outputs.cache-paths }}
           cache-hit: ${{ steps.dep-cache.outputs.cache-hit }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/bench/ci-vendor-cache-fork-test' }}
 
   # Runs on docs-only pull requests too: the Python suites catch a renamed doc (#2000).
   tools:
