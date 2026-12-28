@@ -1,3 +1,4 @@
+// fork benchmark check 2: 1-line edit in engine/vendor/bevy_pbr
 #![expect(missing_docs, reason = "Not all docs are written yet, see #3492.")]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![forbid(unsafe_code)]
