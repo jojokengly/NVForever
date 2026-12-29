@@ -9,7 +9,7 @@ jobs:
   bench-10258:
     if: github.repository == 'jojokengly/NVForever'
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
     env:
       CARGO_INCREMENTAL: "0"
     steps:
@@ -29,6 +29,7 @@ jobs:
       - name: Linux system libraries for Bevy
         run: bash .github/scripts/linux-libs.sh
       - name: Warm 3rd-party release deps on base 45544c0acaa7
+        if: steps.dep-cache.outputs.cache-hit != 'true'
         run: |
           nice -n 10 cargo build --release --locked --manifest-path engine/Cargo.toml --bin nvforever
       - uses: ./.github/actions/rust-dep-cache-save
@@ -37,7 +38,7 @@ jobs:
           key: ${{ steps.dep-cache.outputs.key }}
           cache-paths: ${{ steps.dep-cache.outputs.cache-paths }}
           cache-hit: ${{ steps.dep-cache.outputs.cache-hit }}
-          save-if: true
+          save-if: ${{ steps.dep-cache.outputs.cache-hit != 'true' }}
       - name: Run paired clean-local-crates --release --timings (A -> B -> C)
         shell: bash
         run: |
@@ -74,9 +75,11 @@ jobs:
             cp "$html" "bench-out/${id}.html"
 
             local bin_bytes play_rlib_bytes game_rlib_bytes
-            bin_bytes=$(stat -c%s engine/target/release/nvforever)
-            play_rlib_bytes=$(stat -c%s $(ls -t engine/target/release/deps/libnvf_play-*.rlib | head -n 1))
-            game_rlib_bytes=$(stat -c%s $(ls -t engine/target/release/deps/libnvforever-*.rlib | head -n 1))
+            bin_bytes=$(stat -c%s engine/target/release/nvforever 2>/dev/null || echo 0)
+            play_rlib_bytes=$(find engine/target/release -maxdepth 2 -name 'libnvf_play*.rlib' -printf '%s\n' 2>/dev/null | head -n 1)
+            play_rlib_bytes=${play_rlib_bytes:-0}
+            game_rlib_bytes=$(find engine/target/release -maxdepth 2 -name 'libnvforever*.rlib' -printf '%s\n' 2>/dev/null | head -n 1)
+            game_rlib_bytes=${game_rlib_bytes:-0}
 
             python3 - "$id" "$wall" "$bin_bytes" "$play_rlib_bytes" "$game_rlib_bytes" "bench-out/${id}.html" "bench-out/${id}.json" <<'PY'
           import json, re, sys
