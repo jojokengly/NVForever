@@ -1,0 +1,1467 @@
+diff --git a/crates/fnv-game/src/code_mod.rs b/crates/fnv-game/src/code_mod.rs
+index b354976c9dde..1f1a7e363084 100644
+--- a/crates/fnv-game/src/code_mod.rs
++++ b/crates/fnv-game/src/code_mod.rs
+@@ -394,7 +394,7 @@ mod tests {
+             assert_eq!(game.pipboy_under_message(), Some(menus::STATS));
+ 
+             let bytes = serde_json::to_vec(&game.checked_snapshot().unwrap()).unwrap();
+-            let snapshot: GameSnapshot = serde_json::from_slice(&bytes).unwrap();
++            let snapshot: GameSnapshot = crate::snapshot_serde::snapshot_from_slice(&bytes).unwrap();
+             let expected_menu = Some(vanilla_box.map_or(menus::STATS, |_| menus::MESSAGE));
+             let expected_under = vanilla_box.map(|_| menus::STATS);
+             assert_eq!(snapshot.menu, expected_menu);
+@@ -776,7 +776,7 @@ End
+ 
+         // Save and restore without re-attaching any code mods: mod layers disappear, vanilla edit survives.
+         let bytes = serde_json::to_vec(&g.checked_snapshot().unwrap()).unwrap();
+-        let snapshot: GameSnapshot = serde_json::from_slice(&bytes).unwrap();
++        let snapshot: GameSnapshot = crate::snapshot_serde::snapshot_from_slice(&bytes).unwrap();
+         let world = World::restore(&f.forms, &f.refs, &snapshot.sim).unwrap();
+         let mut restored = Game::restore(&f.data, world, g.cfg, &snapshot).unwrap();
+         assert_eq!(
+@@ -860,7 +860,7 @@ End
+         // Re-enable mod companion before save; restore without mod must NOT persist teammate on NPC.
+         g.set_mod_companion(LAYER_NPC_REF, true);
+         let bytes = serde_json::to_vec(&g.checked_snapshot().unwrap()).unwrap();
+-        let snapshot: GameSnapshot = serde_json::from_slice(&bytes).unwrap();
++        let snapshot: GameSnapshot = crate::snapshot_serde::snapshot_from_slice(&bytes).unwrap();
+         let world = World::restore(&f.forms, &f.refs, &snapshot.sim).unwrap();
+         let restored = Game::restore(&f.data, world, g.cfg, &snapshot).unwrap();
+         assert!(restored.is_teammate(LAYER_BOONE_REF));
+diff --git a/crates/fnv-game/src/combat_style_session_tests.rs b/crates/fnv-game/src/combat_style_session_tests.rs
+index 499279517a59..49642a6e2ff8 100644
+--- a/crates/fnv-game/src/combat_style_session_tests.rs
++++ b/crates/fnv-game/src/combat_style_session_tests.rs
+@@ -80,7 +80,7 @@ fn a_removed_alias_is_not_kept_valid_by_a_stale_typed_copy_or_explicit_assignmen
+ 
+ fn restored_roundtrip<'a>(g: &Game<'a>) -> Game<'a> {
+     let bytes = serde_json::to_vec(&g.checked_snapshot().unwrap()).unwrap();
+-    let snapshot: crate::game::GameSnapshot = serde_json::from_slice(&bytes).unwrap();
++    let snapshot: crate::game::GameSnapshot = crate::snapshot_serde::snapshot_from_slice(&bytes).unwrap();
+     let world = World::restore(g.world.forms, g.world.placed, &snapshot.sim).unwrap();
+     Game::restore(g.data, world, g.cfg, &snapshot).unwrap()
+ }
+diff --git a/crates/fnv-game/src/faction_modifier_tests.rs b/crates/fnv-game/src/faction_modifier_tests.rs
+index 1122b1a708be..f0fd4a8ab4cf 100644
+--- a/crates/fnv-game/src/faction_modifier_tests.rs
++++ b/crates/fnv-game/src/faction_modifier_tests.rs
+@@ -291,7 +291,7 @@ fn integer_edits_round_trip_actual_json_restore_and_new_sessions_read_records_ag
+     let mut g = game(&f);
+     success(&mut g, "SetFactionReaction FirstFaction SecondFaction 10\nModFactionReaction FirstFaction SecondFaction -7\nModFactionReaction SecondFaction FirstFaction -2\nAddItem ProofItem 2");
+     let bytes = serde_json::to_vec(&g.checked_snapshot().unwrap()).unwrap();
+-    let saved: GameSnapshot = serde_json::from_slice(&bytes).unwrap();
++    let saved: GameSnapshot = crate::snapshot_serde::snapshot_from_slice(&bytes).unwrap();
+     let world = World::restore(&f.forms, &f.refs, &saved.sim).unwrap();
+     let mut back = Game::restore(&f.data, world, g.cfg, &saved).unwrap();
+     assert_eq!(value(&mut back, "FirstFaction", "SecondFaction"), XVal::Num(3.0));
+diff --git a/crates/fnv-game/src/runner.rs b/crates/fnv-game/src/runner.rs
+index 2f7d42c7fb16..7d0657826070 100644
+--- a/crates/fnv-game/src/runner.rs
++++ b/crates/fnv-game/src/runner.rs
+@@ -534,7 +534,7 @@ fn save_and_load(g: &mut Game) -> Result<usize, String> {
+     let body = serde_json::to_vec(&snap).map_err(|e| e.to_string())?;
+     let bytes = fnv_save::encode(&fnv_save::SaveHeader::new(fnv_save::SaveKind::Quick), &[], &body);
+     let file = fnv_save::decode(std::path::Path::new("runner save"), &bytes, true).map_err(|e| e.to_string())?;
+-    let mut back: crate::game::GameSnapshot = serde_json::from_slice(&file.body).map_err(|e| e.to_string())?;
++    let mut back: crate::game::GameSnapshot = crate::snapshot_serde::snapshot_from_slice(&file.body).map_err(|e| e.to_string())?;
+     back.drop_explosions(g.world.forms);
+     let world = World::restore(g.world.forms, g.world.placed, &back.sim)?;
+     let mut n = Game::restore(g.data, world, g.cfg, &back)?;
+@@ -3302,7 +3302,7 @@ fn snapshot_restore_reconstructs_story_locked_and_reconciles_control_holds() {
+         assert_eq!(g.story_locked, [true, false, false, false, false, false, false]);
+ 
+         let raw = serde_json::to_string(&g.snapshot()).unwrap();
+-        let snap: crate::game::GameSnapshot = serde_json::from_str(&raw).unwrap();
++        let snap: crate::game::GameSnapshot = crate::snapshot_serde::snapshot_from_slice(raw.as_bytes()).unwrap();
+         let world = World::restore(&f.forms, &f.refs, &snap.sim).unwrap();
+         let mut restored = Game::restore(&f.data, world, GameConfig::default(), &snap).unwrap();
+ 
+diff --git a/crates/fnv-game/src/snapshot_serde.rs b/crates/fnv-game/src/snapshot_serde.rs
+index b3e227df2c31..1a5778451ecb 100644
+--- a/crates/fnv-game/src/snapshot_serde.rs
++++ b/crates/fnv-game/src/snapshot_serde.rs
+@@ -50,7 +50,12 @@ pub fn snapshot_to_vec(snapshot: &GameSnapshot) -> Result<Vec<u8>, serde_json::E
+ }
+ 
+ pub fn snapshot_from_slice(bytes: &[u8]) -> Result<GameSnapshot, serde_json::Error> {
+-    serde_json::from_slice(bytes)
++    // Share the path-tracking visitor used by SaveBody<GameSnapshot>, while
++    // exposing the original JSON error (including its line and column).
++    let mut de = serde_json::Deserializer::from_slice(bytes);
++    let snapshot = serde_path_to_error::deserialize(&mut de).map_err(|e| e.into_inner())?;
++    de.end()?;
++    Ok(snapshot)
+ }
+ 
+ pub fn snapshot_to_value(snapshot: &GameSnapshot) -> Result<serde_json::Value, serde_json::Error> {
+@@ -96,6 +101,15 @@ mod tests {
+ 
+         let mut body = SaveBody::new(game.snapshot(), EngineSnapshot::default());
+         body.game.time = 17.5;
++        let mut snapshot = snapshot_to_vec(&body.game).unwrap();
++        snapshot.extend_from_slice(b"  ");
++        assert_eq!(snapshot_from_slice(&snapshot).unwrap().time, 17.5);
++        snapshot.push(b'x');
++        let err = snapshot_from_slice(&snapshot).err().unwrap();
++        assert_eq!(err.to_string(), format!("trailing characters at line 1 column {}", snapshot.len()));
++        let err = snapshot_from_slice(br#"{"time":null}"#).err().unwrap();
++        assert_eq!(err.to_string(), "invalid type: null, expected f64 at line 1 column 12");
++
+         let bytes = save_body_to_vec(&body).unwrap();
+         assert_eq!(bytes, serde_json::to_vec(&body).unwrap());
+         let loaded = save_body_from_slice(&bytes).unwrap();
+diff --git a/crates/fnv-game/src/texture_filter/tests.rs b/crates/fnv-game/src/texture_filter/tests.rs
+index a292fc970092..43cd783a7c24 100644
+--- a/crates/fnv-game/src/texture_filter/tests.rs
++++ b/crates/fnv-game/src/texture_filter/tests.rs
+@@ -115,7 +115,7 @@ fn pending_renderer_intent_is_not_saved_or_replayed_by_restoration() {
+     let mut g = game(&f);
+     source(&mut g, "SetMaxAniso 16", None).unwrap();
+     let bytes = serde_json::to_vec(&g.checked_snapshot().unwrap()).unwrap();
+-    let saved: GameSnapshot = serde_json::from_slice(&bytes).unwrap();
++    let saved: GameSnapshot = crate::snapshot_serde::snapshot_from_slice(&bytes).unwrap();
+     let world = World::restore(&f.forms, &f.refs, &saved.sim).unwrap();
+     let mut back = Game::restore(&f.data, world, g.cfg, &saved).unwrap();
+     assert_eq!(back.take_texture_filter_level(), None);
+diff --git a/engine/nvf-play/src/combat.rs b/engine/nvf-play/src/combat.rs
+index 930eabda52f2..eed47a77deb4 100644
+--- a/engine/nvf-play/src/combat.rs
++++ b/engine/nvf-play/src/combat.rs
+@@ -3118,7 +3118,7 @@ impl Plugin for CombatPlugin {
+             .add_systems(Update, script_armor_stats::sync.in_set(TakeScriptChanges::BeforeMenus(Taken::Armor)).run_if(resource_exists::<Combat>))
+             .add_systems(
+                 Update,
+-                (track_limbs, (perk_speed, stat_speed), player_flinch, player_idle_holds_attacks, arm_sway, weapon_state, equip_sync_with_scripts, run_pace, reload_pace, weapon_sounds, fire, melee).chain().in_set(CombatSteps).run_if(in_state(PlayState::Playing)).run_if(resource_exists::<Combat>),
++                system_batch!(track_limbs, (perk_speed, stat_speed), player_flinch, player_idle_holds_attacks, arm_sway, weapon_state, equip_sync_with_scripts, run_pace, reload_pace, weapon_sounds, fire, melee).chain().in_set(CombatSteps).run_if(in_state(PlayState::Playing)).run_if(resource_exists::<Combat>),
+             )
+             // The fights, shots in flight and their results are the world's: they go on behind
+             // this player's menu while another co-op player is in play (`crate::coop_hold`), and
+@@ -3126,7 +3126,7 @@ impl Plugin for CombatPlugin {
+             // screen (`crate::seamless::world_runs`, #5771).
+             .add_systems(
+                 Update,
+-                ((actor_attacks, sync_player_anim_events).chain(), fly, fly_remote, crate::dismember::resolve, (crate::mines::tick, crate::grass_fire::tick).chain(), crate::thrown::land, disarm, death_drops, meltdown, log_combat_lines).chain().after(melee).in_set(CombatSteps).run_if(crate::coop_hold::world_steps).run_if(crate::seamless::world_runs).run_if(resource_exists::<Combat>),
++                system_batch!((actor_attacks, sync_player_anim_events).chain(), fly, fly_remote, crate::dismember::resolve, (crate::mines::tick, crate::grass_fire::tick).chain(), crate::thrown::land, disarm, death_drops, meltdown, log_combat_lines).chain().after(melee).in_set(CombatSteps).run_if(crate::coop_hold::world_steps).run_if(crate::seamless::world_runs).run_if(resource_exists::<Combat>),
+             )
+             // Another player's hits land while this player talks, too: the world stands
+             // still behind a conversation, and a guest's hit that came then would be
+diff --git a/engine/nvf-play/src/console.rs b/engine/nvf-play/src/console.rs
+index 7cb247ea5b18..ca47a371b400 100644
+--- a/engine/nvf-play/src/console.rs
++++ b/engine/nvf-play/src/console.rs
+@@ -1565,7 +1565,7 @@ impl Plugin for ConsolePlugin {
+                 .after(bevy::input::InputSystems)
+                 .after(crate::pad::PlatformInputSystems::Remember)
+                 .before(crate::script_input::ScriptInputSet))
+-            .add_systems(Update, (feed_observe_job, toggle, typing, search_ready, replies, script_lines, panel_pointer, click, draw, outline).chain().in_set(PlaySet::Ui).in_set(ConsoleSet))
++            .add_systems(Update, system_batch!(feed_observe_job, toggle, typing, search_ready, replies, script_lines, panel_pointer, click, draw, outline).chain().in_set(PlaySet::Ui).in_set(ConsoleSet))
+             .add_systems(OnExit(PlayState::Menu), close_on_exit);
+     }
+ }
+diff --git a/engine/nvf-play/src/coop_progress.rs b/engine/nvf-play/src/coop_progress.rs
+index 6c12d89b363f..00bbb9268476 100644
+--- a/engine/nvf-play/src/coop_progress.rs
++++ b/engine/nvf-play/src/coop_progress.rs
+@@ -578,7 +578,7 @@ impl Plugin for CoopProgressPlugin {
+     fn build(&self, app: &mut App) {
+         let mut p = CoopProgress::default();
+         p.saves.last = std::env::var_os(SHARED_ENV).map(PathBuf::from).filter(|p| p.exists());
+-        app.insert_resource(p).add_systems(Update, (quest_sync_asks, take_inbox, joint_question, joint_box, joint_notice, rewards, announce_saves, story_wait_notice, all_down, alone_down, quest_sync_view).chain().in_set(crate::PlaySet::Ui)).add_systems(Update, follow_saves.after(crate::PlaySet::Ui)).add_systems(Last, follow_on_exit.before(crate::save::flush_on_exit));
++        app.insert_resource(p).add_systems(Update, system_batch!(quest_sync_asks, take_inbox, joint_question, joint_box, joint_notice, rewards, announce_saves, story_wait_notice, all_down, alone_down, quest_sync_view).chain().in_set(crate::PlaySet::Ui)).add_systems(Update, follow_saves.after(crate::PlaySet::Ui)).add_systems(Last, follow_on_exit.before(crate::save::flush_on_exit));
+     }
+ }
+ 
+diff --git a/engine/nvf-play/src/creator/view.rs b/engine/nvf-play/src/creator/view.rs
+index faa75435e7ed..22bc6677dce6 100644
+--- a/engine/nvf-play/src/creator/view.rs
++++ b/engine/nvf-play/src/creator/view.rs
+@@ -471,7 +471,7 @@ fn outline(p: &mut ChildSpawnerCommands, x: f32, y: f32, w: f32, h: f32, t: f32,
+ /// a scope the units are the menus' (`crate::interface::menu_scale`), and the picture and
+ /// its node came out at that size where the two differ (Android).
+ fn vector(p: &mut ChildSpawnerCommands, d: crate::vector_menu::Drawing, x: f32, y: f32, color: Color) {
+-    let node = p.spawn((at(x, y, d.size.x, d.size.y), Pickable::IGNORE)).id();
++    let node = crate::interface::passive_node(p, at(x, y, d.size.x, d.size.y)).id();
+     let scale = crate::interface::unit_scale();
+     p.commands().queue(move |world: &mut World| {
+         let made = world.try_resource_scope(|world, mut images: Mut<Assets<Image>>| {
+diff --git a/engine/nvf-play/src/dialogue_touch/classic_presenter.rs b/engine/nvf-play/src/dialogue_touch/classic_presenter.rs
+index 4079f5961104..cdc9a9fbce25 100644
+--- a/engine/nvf-play/src/dialogue_touch/classic_presenter.rs
++++ b/engine/nvf-play/src/dialogue_touch/classic_presenter.rs
+@@ -165,7 +165,7 @@ fn spawn(commands:&mut Commands,key:&Key,art:&classic::LoadedArt,face:&Face) {
+     commands.spawn((ClassicRoot,PaletteRoot,Pickable::IGNORE,GlobalZIndex(2400),UiTargetCamera(key.camera),root_node))
+         .with_children(|root| {
+             for rect in layout.wells {
+-                root.spawn((Pickable::IGNORE,node(rect,scale),BackgroundColor(crate::terminal::screen::screen_color())));
++                crate::interface::passive_fill(root, node(rect,scale), BackgroundColor(crate::terminal::screen::screen_color()));
+             }
+             // Real supplied housing is opaque, independent of the legacy frame slider.
+             art.spawn(root,layout,scale,1.0);
+@@ -175,7 +175,7 @@ fn spawn(commands:&mut Commands,key:&Key,art:&classic::LoadedArt,face:&Face) {
+                 let text=caps.to_string();
+                 // Glyphs follow the counter opening's height; the layout widened the
+                 // opening for this value, so nothing is shrunk or truncated.
+-                root.spawn((Pickable::IGNORE,node(layout.caps,scale))).with_children(|p| {
++                crate::interface::passive_node(root, node(layout.caps,scale)).with_children(|p| {
+                     let units = 960.0 / surface.size.y;
+                     let face = native::scaled_face(face, layout.caps_size * units / face.font.size);
+                     let line = &face.font.lines(&text, None)[0];
+@@ -200,7 +200,7 @@ fn speech(root:&mut ChildSpawnerCommands,key:&Key,face:&Face) {
+     let mut n=node(rect,scale);n.overflow=Overflow::scroll_y();n.flex_direction=FlexDirection::Column;
+     root.spawn((Viewport,ScrollPosition::default(),n)).with_children(|p| {
+         let content=Node {width:percent(100.0),min_height:px(48.0/scale),flex_shrink:0.0,flex_direction:FlexDirection::Column,..default()};
+-        let mut child=p.spawn((Pickable::IGNORE,content));
++        let mut child=crate::interface::passive_node(p, content);
+         if key.speaking {child.insert((Button,native_skip(key.list.clone())));}
+         child.with_children(|p| {
+             if !key.view.speaker.trim().is_empty() {
+@@ -217,7 +217,7 @@ fn responses(root:&mut ChildSpawnerCommands,key:&Key,face:&Face) {
+     let rect=key.surface.layout.responses;let scale=key.surface.ui_scale;
+     let factor=TouchDialogue::theme_text_factor(appearance::Theme::ClassicGlass);
+     let mut n=node(rect,scale);n.overflow=Overflow::clip();n.flex_direction=FlexDirection::Column;
+-    root.spawn((Pickable::IGNORE,n)).with_children(|p| {
++    crate::interface::passive_node(root, n).with_children(|p| {
+         if key.view.choices.is_empty() {
+             if !key.speaking {return;}
+             p.spawn((Button,native_skip(key.list.clone()),Node {width:percent(100.0),min_height:px(48.0/scale),
+diff --git a/engine/nvf-play/src/dialogue_touch/device_canvas.rs b/engine/nvf-play/src/dialogue_touch/device_canvas.rs
+index ae39bc969564..e40ebe40426e 100644
+--- a/engine/nvf-play/src/dialogue_touch/device_canvas.rs
++++ b/engine/nvf-play/src/dialogue_touch/device_canvas.rs
+@@ -111,9 +111,9 @@ pub(super) fn label_on(parent: &mut ChildSpawnerCommands, text: &str, source: &F
+     let lines = face.font.lines(text,Some(width.max(size)*units));
+     let line_height = line_height(&face);
+     let baseline = crate::interface::line_base(&face);
+-    parent.spawn((Pickable::IGNORE,Node {width:percent(100.0),
++    crate::interface::passive_node(parent, Node {width:percent(100.0),
+         height:px(line_height * lines.len().max(1) as f32 / units / ui_scale),
+-        flex_shrink:0.0,..default()})).with_children(|p| {
++        flex_shrink:0.0,..default()}).with_children(|p| {
+         let _units = crate::interface::original_units();
+         for (index,line) in lines.iter().enumerate() {
+             crate::interface::set_line(p,&face,line,0.0,baseline+line_height*index as f32,color);
+diff --git a/engine/nvf-play/src/editor.rs b/engine/nvf-play/src/editor.rs
+index 1e78b98f40b5..f7c296c2c2d0 100644
+--- a/engine/nvf-play/src/editor.rs
++++ b/engine/nvf-play/src/editor.rs
+@@ -230,7 +230,7 @@ pub struct EditorPlugin;
+ 
+ impl Plugin for EditorPlugin {
+     fn build(&self, app: &mut App) {
+-        app.init_resource::<Editor>().add_systems(Update, (switch, open, save, pick, set_down, nudge, find, place_new, describe, draw, outline).chain().in_set(PlaySet::Ui).after(crate::console::ConsoleSet));
++        app.init_resource::<Editor>().add_systems(Update, system_batch!(switch, open, save, pick, set_down, nudge, find, place_new, describe, draw, outline).chain().in_set(PlaySet::Ui).after(crate::console::ConsoleSet));
+     }
+ }
+ 
+diff --git a/engine/nvf-play/src/interface.rs b/engine/nvf-play/src/interface.rs
+index 297df5ebeaef..45f443546733 100644
+--- a/engine/nvf-play/src/interface.rs
++++ b/engine/nvf-play/src/interface.rs
+@@ -652,7 +652,7 @@ pub fn spread_frame(anchor: Vec2) -> Option<Node> {
+ pub fn in_spread_frame(p: &mut ChildSpawnerCommands, anchor: Vec2, content: impl FnOnce(&mut ChildSpawnerCommands)) {
+     match spread_frame(anchor) {
+         Some(frame) => {
+-            p.spawn((frame, Pickable::IGNORE)).with_children(content);
++            passive_node(p, frame).with_children(content);
+         }
+         None => content(p),
+     }
+@@ -676,7 +676,7 @@ pub fn over_spread_view(node: Node, anchor: Vec2, across: bool) -> Node {
+ pub fn in_menu_frame(p: &mut ChildSpawnerCommands, anchor: Vec2, content: impl FnOnce(&mut ChildSpawnerCommands)) {
+     match menu_frame(anchor) {
+         Some(frame) => {
+-            p.spawn((frame, Pickable::IGNORE)).with_children(content);
++            passive_node(p, frame).with_children(content);
+         }
+         None => content(p),
+     }
+@@ -765,6 +765,23 @@ pub fn at(left: f32, top: f32, width: f32, height: f32) -> Node {
+     Node { position_type: PositionType::Absolute, left: u(left), top: u(top), width: u(width), height: u(height), ..default() }
+ }
+ 
++// Only bare decorative children use these bundles. Keep observers and
++// menu-specific markers on their original spawn paths.
++#[inline(never)]
++pub(crate) fn passive_node<'a>(p: &'a mut ChildSpawnerCommands, node: Node) -> bevy::ecs::system::EntityCommands<'a> {
++    p.spawn((node, Pickable::IGNORE))
++}
++
++#[inline(never)]
++pub(crate) fn passive_fill(p: &mut ChildSpawnerCommands, node: Node, fill: BackgroundColor) -> Entity {
++    p.spawn((node, fill, Pickable::IGNORE)).id()
++}
++
++#[inline(never)]
++pub(crate) fn passive_image(p: &mut ChildSpawnerCommands, node: Node, image: ImageNode) -> Entity {
++    p.spawn((node, image, Pickable::IGNORE)).id()
++}
++
+ /// [design: fonts.md §3.2, #1221] A zero-size anchor at a text line's baseline. Its
+ /// layout rounds to a physical pixel, then its 0.25-pixel sampling phase places the
+ /// fractional glyph children consistently.
+@@ -1403,28 +1420,39 @@ fn set_bitmap_line(
+     fallback_halo: bool,
+ ) {
+     if !needs_cjk_line(face, line) {
+-        draw_marked(p, face, line, x, base, scale, color, mark, false);
++        draw_marked(p, face, line, x, base, scale, color, &mut repeat_ink(&mark), false);
+         return;
+     }
+-    let advance: Vec<_> = line.glyphs.iter().map(|g| face.font.glyph_of(g.ch).advance()).collect();
++    let advance = line_advances(face, line);
+     let unit_scale = unit_scale();
+     let mut anchor = p.spawn(at(0.0, 0.0, 0.0, 0.0));
+-    anchor.with_children(|p| draw_marked(p, face, line, x, base, scale, color, mark.clone(), fallback_halo));
++    anchor.with_children(|p| draw_marked(p, face, line, x, base, scale, color, &mut repeat_ink(&mark), fallback_halo));
+     let face = face.clone();
+     let line = line.clone();
+     anchor.insert(CjkLine(Box::new(move |p| {
+         let _units = units_at(unit_scale);
+-        let mut line = line.clone();
+-        let mut delta = 0.0;
+-        for (glyph, &old_advance) in line.glyphs.iter_mut().zip(&advance) {
+-            glyph.x += delta;
+-            delta += face.font.glyph_of(glyph.ch).advance() - old_advance;
+-        }
+-        line.width += delta;
+-        draw_marked(p, &face, &line, x, base, scale, color, mark.clone(), fallback_halo);
++        let line = reflow_line(&face, &line, &advance);
++        draw_marked(p, &face, &line, x, base, scale, color, &mut repeat_ink(&mark), fallback_halo);
+     })));
+ }
+ 
++#[inline(never)]
++fn line_advances(face: &Face, line: &Line) -> Vec<f32> {
++    line.glyphs.iter().map(|g| face.font.glyph_of(g.ch).advance()).collect()
++}
++
++#[inline(never)]
++fn reflow_line(face: &Face, line: &Line, advance: &[f32]) -> Line {
++    let mut line = line.clone();
++    let mut delta = 0.0;
++    for (glyph, &old_advance) in line.glyphs.iter_mut().zip(advance) {
++        glyph.x += delta;
++        delta += face.font.glyph_of(glyph.ch).advance() - old_advance;
++    }
++    line.width += delta;
++    line
++}
++
+ pub(crate) fn needs_cjk_line(face: &Face, line: &Line) -> bool {
+     crate::cjk_font::enabled() && line.glyphs.iter().any(|g| face.font.needs_cjk_fallback(g.ch))
+ }
+@@ -1438,7 +1466,68 @@ fn outline(face: &Face, placed: &fnv_font::Placed) -> Option<(crate::cjk_font::G
+     crate::cjk_font::lookup(face.font.placed_outline(placed)?, face.font.size, face.font.bold_outlines())
+ }
+ 
++type LineLayout = (bevy::text::LineHeight, TextLayout);
++type LineShadow = (TextGlow, bevy::ui::widget::TextShadow);
++
++// Only the final spawn depends on the caller's bundle. Keep the marker in
++// the initial bundle so observers see it on the original archetype.
++trait InkSpawner {
++    fn text(&mut self, p: &mut ChildSpawnerCommands, text: Text, font: TextFont, color: TextColor, layout: Option<LineLayout>, shadow: Option<LineShadow>);
++    fn bitmap(&mut self, p: &mut ChildSpawnerCommands, node: Node, image: ImageNode);
++    fn outline(&mut self, p: &mut ChildSpawnerCommands, node: Node) -> Entity;
++}
++
++fn repeat_ink<M: Bundle + Clone>(mark: &M) -> impl InkSpawner + '_ {
++    move || mark.clone()
++}
++
++impl<M: Bundle, F: FnMut() -> M> InkSpawner for F {
++    fn text(&mut self, p: &mut ChildSpawnerCommands, text: Text, font: TextFont, color: TextColor, layout: Option<LineLayout>, shadow: Option<LineShadow>) {
++        let mark = self();
++        match (layout, shadow) {
++            (Some(layout), Some(shadow)) => p.spawn((text, font, layout, color, shadow, mark)),
++            (Some(layout), None) => p.spawn((text, font, layout, color, mark)),
++            (None, _) => p.spawn((text, font, color, mark)),
++        };
++    }
++
++    fn bitmap(&mut self, p: &mut ChildSpawnerCommands, node: Node, image: ImageNode) {
++        p.spawn((node, image, LayoutConfig { use_rounding: false }, self()));
++    }
++
++    fn outline(&mut self, p: &mut ChildSpawnerCommands, node: Node) -> Entity {
++        p.spawn((node, LayoutConfig { use_rounding: false }, self())).id()
++    }
++}
++
++fn text_shadow(part: Vec2, alpha: f32) -> LineShadow {
++    (TextGlow(part), bevy::ui::widget::TextShadow { offset: Vec2::ZERO, color: Color::BLACK.with_alpha(alpha) })
++}
++
++#[inline(never)]
++fn spawn_glow(n: &mut ChildSpawnerCommands, text: &str, font: &TextFont, layout: LineLayout, em: f32, ink: f32) {
++    // The glow (module notes of `GLOW_RINGS`): each copy off one way, its shadow the
++    // other way; the outer ring first, under the inner.
++    for (r, alpha) in GLOW_RINGS.into_iter().rev() {
++        let d = r * std::f32::consts::FRAC_1_SQRT_2;
++        let dark = Color::BLACK.with_alpha(alpha * ink);
++        for at in [Vec2::new(-r, 0.0), Vec2::new(0.0, -r), Vec2::new(-d, -d), Vec2::new(d, -d)] {
++            n.spawn((
++                Node { position_type: PositionType::Absolute, left: u(at.x * em), top: u(at.y * em), ..default() },
++                Text::new(text.to_owned()),
++                font.clone(),
++                layout,
++                TextColor(dark),
++                text_shadow(-2.0 * at, alpha * ink),
++                Halo(alpha),
++                Pickable::IGNORE,
++            ));
++        }
++    }
++}
++
+ #[allow(clippy::too_many_arguments)]
++#[inline(never)]
+ fn draw_marked(
+     p: &mut ChildSpawnerCommands,
+     face: &Face,
+@@ -1447,13 +1536,13 @@ fn draw_marked(
+     base: f32,
+     scale: f32,
+     color: Color,
+-    mark: impl Bundle + Clone,
++    mark: &mut dyn InkSpawner,
+     fallback_halo: bool,
+ ) {
+     // The layer is first among the line's children so neighbouring halos cannot
+     // darken primary or fallback ink. It is removed together with the line.
+     let halo_layer = |p: &mut ChildSpawnerCommands| {
+-        fallback_halo.then(|| p.spawn((at(0.0, 0.0, 0.0, 0.0), Pickable::IGNORE)).id())
++        fallback_halo.then(|| passive_node(p, at(0.0, 0.0, 0.0, 0.0)).id())
+     };
+     if face.image.is_some() && face.vector.is_none() {
+         // [observed: #1221] Snap the shared baseline once, keeping each glyph's
+@@ -1461,7 +1550,7 @@ fn draw_marked(
+         p.spawn(line_anchor(base)).with_children(|p| {
+             let halo = halo_layer(p);
+             for placed in &line.glyphs {
+-                set_bitmap_glyph(p, face, placed, x + placed.x * scale, 0.0, scale, color, mark.clone(), halo);
++                set_bitmap_glyph(p, face, placed, x + placed.x * scale, 0.0, scale, color, mark, halo);
+             }
+         });
+         return;
+@@ -1475,7 +1564,7 @@ fn draw_marked(
+     let halo = halo_layer(p);
+     let mut run = Line::default();
+     let mut start = 0.0;
+-    let flush = |p: &mut ChildSpawnerCommands, run: &mut Line, start: f32| {
++    let flush = |p: &mut ChildSpawnerCommands, run: &mut Line, start: f32, mark: &mut dyn InkSpawner| {
+         if !run.glyphs.is_empty() {
+             set_bevy_line(
+                 p,
+@@ -1484,7 +1573,7 @@ fn draw_marked(
+                 x + start,
+                 base,
+                 color,
+-                mark.clone(),
++                mark,
+             );
+             run.glyphs.clear();
+         }
+@@ -1494,9 +1583,9 @@ fn draw_marked(
+     for &placed in &line.glyphs {
+         let mut native = placed;
+         if let Some((key, glyph)) = outline(face, &placed) {
+-            flush(p, &mut run, start);
++            flush(p, &mut run, start, mark);
+             let place = face.font.outline_place(placed.ch, glyph.metrics);
+-            set_cjk_glyph(p, key, glyph, place, x + shift + placed.x, base, 1.0, color, mark.clone(), halo);
++            set_cjk_glyph(p, key, glyph, place, x + shift + placed.x, base, 1.0, color, mark, halo);
+             continue;
+         }
+         if face.font.needs_cjk_fallback(placed.ch) {
+@@ -1508,9 +1597,10 @@ fn draw_marked(
+         native.x -= start;
+         run.glyphs.push(native);
+     }
+-    flush(p, &mut run, start);
++    flush(p, &mut run, start, mark);
+ }
+ 
++#[inline(never)]
+ fn set_bevy_line(
+     p: &mut ChildSpawnerCommands,
+     face: &Face,
+@@ -1518,7 +1608,7 @@ fn set_bevy_line(
+     x: f32,
+     base: f32,
+     color: Color,
+-    mark: impl Bundle,
++    mark: &mut dyn InkSpawner,
+ ) {
+     if let Some(v) = &face.vector {
+         let text = if v.caps { text.to_uppercase() } else { text };
+@@ -1527,38 +1617,20 @@ fn set_bevy_line(
+         // measured it (`crate::vector_font`), in one line.
+         let font = TextFont { font_size: font_units(v.em), weight: bevy::text::FontWeight(v.weight), font_features: crate::vector_font::features(), ..TextFont::default().with_font(v.font.clone()) };
+         let layout = (bevy::text::LineHeight::RelativeToFont(1.0), TextLayout::new(Justify::Left, LineBreak::NoWrap));
+-        let shadow = |part: Vec2, alpha: f32| (TextGlow(part), bevy::ui::widget::TextShadow { offset: Vec2::ZERO, color: Color::BLACK.with_alpha(alpha) });
+         let ink = color.alpha();
+         p.spawn((Node { position_type: PositionType::Absolute, left: u(x + v.shift), top: u(base - v.base), ..default() }, Pickable::IGNORE, GlowInk(ink))).with_children(|n| {
+             // Dark words (black on a lit bar) have no dark glow round them.
+             if dark_ink(color) {
+-                n.spawn((Text::new(text), font, layout, TextColor(color), mark));
++                mark.text(n, Text::new(text), font, TextColor(color), Some(layout), None);
+                 return;
+             }
+-            // The glow (module notes of `GLOW_RINGS`): each copy off one way, its shadow the
+-            // other way; the outer ring first, under the inner.
+-            for (r, alpha) in GLOW_RINGS.into_iter().rev() {
+-                let d = r * std::f32::consts::FRAC_1_SQRT_2;
+-                let dark = Color::BLACK.with_alpha(alpha * ink);
+-                for at in [Vec2::new(-r, 0.0), Vec2::new(0.0, -r), Vec2::new(-d, -d), Vec2::new(d, -d)] {
+-                    n.spawn((
+-                        Node { position_type: PositionType::Absolute, left: u(at.x * v.em), top: u(at.y * v.em), ..default() },
+-                        Text::new(text.clone()),
+-                        font.clone(),
+-                        layout,
+-                        TextColor(dark),
+-                        shadow(-2.0 * at, alpha * ink),
+-                        Halo(alpha),
+-                        Pickable::IGNORE,
+-                    ));
+-                }
+-            }
+-            n.spawn((Text::new(text), font, layout, TextColor(color), shadow(DROP, DROP_ALPHA * ink), mark));
++            spawn_glow(n, &text, &font, layout, v.em, ink);
++            mark.text(n, Text::new(text), font, TextColor(color), Some(layout), Some(text_shadow(DROP, DROP_ALPHA * ink)));
+         });
+     } else {
+         let size = face.font.size * 0.75;
+         p.spawn(Node { position_type: PositionType::Absolute, left: u(x), top: u(base - size), ..default() }).with_children(|n| {
+-            n.spawn((Text::new(text), TextFont { font_size: font_units(size), ..default() }, TextColor(color), mark));
++            mark.text(n, Text::new(text), TextFont { font_size: font_units(size), ..default() }, TextColor(color), None, None);
+         });
+     }
+ }
+@@ -1584,10 +1656,12 @@ pub fn set_glyph(
+     color: Color,
+     mark: impl Bundle,
+ ) {
+-    set_bitmap_glyph(p, face, placed, x, base, scale, color, mark, None);
++    let mut mark = Some(mark);
++    set_bitmap_glyph(p, face, placed, x, base, scale, color, &mut || mark.take().expect("one glyph"), None);
+ }
+ 
+ #[allow(clippy::too_many_arguments)]
++#[inline(never)]
+ fn set_bitmap_glyph(
+     p: &mut ChildSpawnerCommands,
+     face: &Face,
+@@ -1596,7 +1670,7 @@ fn set_bitmap_glyph(
+     base: f32,
+     scale: f32,
+     color: Color,
+-    mark: impl Bundle,
++    mark: &mut dyn InkSpawner,
+     halo: Option<Entity>,
+ ) {
+     if let Some((key, glyph)) = outline(face, placed) {
+@@ -1617,7 +1691,7 @@ fn set_bitmap_glyph(
+         glyph.uv[2] * size.x,
+         glyph.uv[3] * size.y,
+     );
+-    p.spawn((
++    mark.bitmap(p,
+         at(
+             x + glyph.before * scale,
+             base - glyph.ascent * scale,
+@@ -1630,14 +1704,11 @@ fn set_bitmap_glyph(
+             image_mode: NodeImageMode::Stretch,
+             ..ImageNode::new(image.clone())
+         },
+-        LayoutConfig {
+-            use_rounding: false,
+-        },
+-        mark,
+-    ));
++    );
+ }
+ 
+ #[allow(clippy::too_many_arguments)]
++#[inline(never)]
+ fn set_cjk_glyph(
+     p: &mut ChildSpawnerCommands,
+     key: crate::cjk_font::GlyphKey,
+@@ -1647,7 +1718,7 @@ fn set_cjk_glyph(
+     base: f32,
+     scale: f32,
+     color: Color,
+-    mark: impl Bundle,
++    mark: &mut dyn InkSpawner,
+     halo: Option<Entity>,
+ ) {
+     if !g.drawn() {
+@@ -1663,15 +1734,7 @@ fn set_cjk_glyph(
+         let pad = crate::cjk_font::halo_padding() * scale;
+         (parent, at(left - pad, top - pad, width + 2.0 * pad, height + 2.0 * pad))
+     });
+-    let entity = p
+-        .spawn((
+-            at(left, top, width, height),
+-            LayoutConfig {
+-                use_rounding: false,
+-            },
+-            mark,
+-        ))
+-        .id();
++    let entity = mark.outline(p, at(left, top, width, height));
+     p.commands().queue(move |world: &mut World| {
+         if let Some(image) = crate::cjk_font::image_node(world, key, &raster, color) {
+             let Ok(mut ink) = world.get_entity_mut(entity) else { return };
+diff --git a/engine/nvf-play/src/lib.rs b/engine/nvf-play/src/lib.rs
+index a8e36d8afbc7..027aabf75b5c 100644
+--- a/engine/nvf-play/src/lib.rs
++++ b/engine/nvf-play/src/lib.rs
+@@ -21,6 +21,19 @@ macro_rules! eprintln {
+     }};
+ }
+ 
++// Mirror Bevy's tuple conversion with a flat list of concrete configs. Keeping
++// the original group boundaries lets chain() handle parallel children and
++// deferred commands, and keeps each collective run condition on its group.
++macro_rules! system_batch {
++    ($($system:expr),+ $(,)?) => {{
++        use ::bevy::ecs::{schedule::{IntoScheduleConfigs, ScheduleConfigs}, system::ScheduleSystem};
++        ScheduleConfigs::<ScheduleSystem>::Configs {
++            configs: vec![$(IntoScheduleConfigs::into_configs($system)),+],
++            collective_conditions: Vec::new(),
++            metadata: Default::default(),
++        }
++    }};
++}
+ pub mod after_combat;
+ pub mod mem_status;
+ pub mod game_files;
+diff --git a/engine/nvf-play/src/lockpick.rs b/engine/nvf-play/src/lockpick.rs
+index 323d8364f36f..d929b3b06e6c 100644
+--- a/engine/nvf-play/src/lockpick.rs
++++ b/engine/nvf-play/src/lockpick.rs
+@@ -401,7 +401,7 @@ impl Plugin for LockpickPlugin {
+         #[cfg(target_os = "android")]
+         app.add_systems(
+             Update,
+-            (run_aid, open, (touch::input, keys, stick::input, buttons, apply, step).chain().run_if(in_state(PlayState::Menu)), pointer, screen::draw, screen::draw_debug, screen::fade)
++            system_batch!(run_aid, open, (touch::input, keys, stick::input, buttons, apply, step).chain().run_if(in_state(PlayState::Menu)), pointer, screen::draw, screen::draw_debug, screen::fade)
+                 .chain()
+                 .after(crate::menu::open_menus)
+                 .in_set(PlaySet::Ui),
+@@ -410,7 +410,7 @@ impl Plugin for LockpickPlugin {
+         #[cfg(not(target_os = "android"))]
+         app.add_systems(
+             Update,
+-            (run_aid, open, (keys, stick::input, buttons, apply, step).chain().run_if(in_state(PlayState::Menu)), pointer, screen::draw, screen::draw_debug, screen::fade)
++            system_batch!(run_aid, open, (keys, stick::input, buttons, apply, step).chain().run_if(in_state(PlayState::Menu)), pointer, screen::draw, screen::draw_debug, screen::fade)
+                 .chain()
+                 .after(crate::menu::open_menus)
+                 .in_set(PlaySet::Ui),
+diff --git a/engine/nvf-play/src/menu.rs b/engine/nvf-play/src/menu.rs
+index 14bd08b7e7fb..5a81d35c043f 100644
+--- a/engine/nvf-play/src/menu.rs
++++ b/engine/nvf-play/src/menu.rs
+@@ -260,7 +260,7 @@ impl Plugin for MenuPlugin {
+             .add_message::<OpenBarter>()
+             .add_systems(
+                 Update,
+-                (
++                system_batch!(
+                     f9_opens_nearest_container.run_if(in_state(PlayState::Playing)),
+                     test_aid::run,
+                     test_aid::run_drops,
+diff --git a/engine/nvf-play/src/menu_shapes.rs b/engine/nvf-play/src/menu_shapes.rs
+index 59acf97df266..9eeca2fdccb3 100644
+--- a/engine/nvf-play/src/menu_shapes.rs
++++ b/engine/nvf-play/src/menu_shapes.rs
+@@ -148,16 +148,16 @@ impl Shapes {
+ pub fn shape(p: &mut ChildSpawnerCommands, shapes: Option<&Shapes>, kind: Kind, dir: Dir, centre: Vec2, size: Vec2, color: Color) {
+     let Some((sharp, glow)) = shapes.and_then(|s| s.get(kind, dir)) else {
+         let c = centre - size / 2.0;
+-        p.spawn((at(c.x, c.y, size.x, size.y), BackgroundColor(color.with_alpha(color.alpha() * 0.5)), Pickable::IGNORE));
++        crate::interface::passive_fill(p, at(c.x, c.y, size.x, size.y), BackgroundColor(color.with_alpha(color.alpha() * 0.5)));
+         return;
+     };
+     // The picture is twice the shape's box (the glow round it).
+     let canvas = |c: Vec2| at(c.x - size.x, c.y - size.y, 2.0 * size.x, 2.0 * size.y);
+     let ink = color.alpha();
+     let image = |h: &Handle<Image>, tint: Color| ImageNode { color: tint, image_mode: NodeImageMode::Stretch, ..ImageNode::new(h.clone()) };
+-    p.spawn((canvas(centre), image(glow, Color::BLACK.with_alpha(ink)), Pickable::IGNORE));
+-    p.spawn((canvas(centre + DROP * ENTRY_EM), image(sharp, Color::BLACK.with_alpha(DROP_ALPHA * ink)), Pickable::IGNORE));
+-    p.spawn((canvas(centre), image(sharp, color), Pickable::IGNORE));
++    crate::interface::passive_image(p, canvas(centre), image(glow, Color::BLACK.with_alpha(ink)));
++    crate::interface::passive_image(p, canvas(centre + DROP * ENTRY_EM), image(sharp, Color::BLACK.with_alpha(DROP_ALPHA * ink)));
++    crate::interface::passive_image(p, canvas(centre), image(sharp, color));
+ }
+ 
+ /// A node at `x`, `y` in its parent, `w` × `h`.
+diff --git a/engine/nvf-play/src/message_menu.rs b/engine/nvf-play/src/message_menu.rs
+index 3441300fc1f6..246cce6636d0 100644
+--- a/engine/nvf-play/src/message_menu.rs
++++ b/engine/nvf-play/src/message_menu.rs
+@@ -379,7 +379,7 @@ pub(crate) fn box_lines(f: &mut ChildSpawnerCommands, colour: Color) {
+         edge(zero, zero, auto, auto, t, full),
+         edge(auto, zero, zero, auto, t, full),
+     ] {
+-        f.spawn((node, BackgroundColor(colour), Pickable::IGNORE));
++        crate::interface::passive_fill(f, node, BackgroundColor(colour));
+     }
+ }
+ 
+@@ -397,7 +397,7 @@ fn outline(b: &mut ChildSpawnerCommands, l: &Layout, bright: Color, images: &mut
+         d = d.hline(x, x + len, 0.0);
+     }
+     d = d.vline(0.0, 0.0, CORNER).vline_left(l.width, 0.0, CORNER).vline(0.0, h - CORNER, h).vline_left(l.width, h - CORNER, h).fill(0.0, 0.0, l.width, h);
+-    b.spawn((frame, Pickable::IGNORE)).with_children(|f| {
++    crate::interface::passive_node(b, frame).with_children(|f| {
+         crate::vector_menu::spawn(f, &d, 0.0, 0.0, bright, images);
+     });
+ }
+@@ -497,8 +497,8 @@ fn spawn_box(
+             }
+             if let Some(bar) = l.bar {
+                 // The track faint, the handle bright, as the frame's fill and line.
+-                b.spawn((at(bar.x - THICK / 2.0, bar.top, THICK, bar.height), BackgroundColor(amber(128.0)), Pickable::IGNORE));
+-                b.spawn((at(bar.x - BAR_HANDLE / 2.0, bar.handle_top, BAR_HANDLE, bar.handle_height), BackgroundColor(bright), Pickable::IGNORE));
++                crate::interface::passive_fill(b, at(bar.x - THICK / 2.0, bar.top, THICK, bar.height), BackgroundColor(amber(128.0)));
++                crate::interface::passive_fill(b, at(bar.x - BAR_HANDLE / 2.0, bar.handle_top, BAR_HANDLE, bar.handle_height), BackgroundColor(bright));
+             }
+             let (frame_x, frame_w) = l.frame;
+             for row in &l.buttons {
+diff --git a/engine/nvf-play/src/pause.rs b/engine/nvf-play/src/pause.rs
+index 7893f139aa49..7b8aee8f609d 100644
+--- a/engine/nvf-play/src/pause.rs
++++ b/engine/nvf-play/src/pause.rs
+@@ -3699,6 +3699,11 @@ impl RowX {
+ /// What is cut is only what is drawn: the search, the log and the hidden texts the aids read
+ /// keep the full words [design: #2377].
+ pub(crate) fn fit_text(width_of: impl Fn(&str) -> f32, text: &str, room: f32) -> String {
++    fit_measured_text(&width_of, text, room)
++}
++
++#[inline(never)]
++fn fit_measured_text(width_of: &dyn Fn(&str) -> f32, text: &str, room: f32) -> String {
+     let room = room + 0.01;
+     if width_of(text) <= room {
+         return text.to_string();
+diff --git a/engine/nvf-play/src/phys.rs b/engine/nvf-play/src/phys.rs
+index b2fbff9776b0..df3fc05d4541 100644
+--- a/engine/nvf-play/src/phys.rs
++++ b/engine/nvf-play/src/phys.rs
+@@ -3565,7 +3565,7 @@ impl Plugin for PhysPlugin {
+             .add_message::<StageEvent>()
+             .add_systems(
+                 Update,
+-                (stage_events, travel, ref_changed, destruction_models, stream, stream_staged, sync_land_friction, step_staged, pose_doors, pose_groups).chain().in_set(PhysSystems).in_set(crate::PlaySet::Physics),
++                system_batch!(stage_events, travel, ref_changed, destruction_models, stream, stream_staged, sync_land_friction, step_staged, pose_doors, pose_groups).chain().in_set(PhysSystems).in_set(crate::PlaySet::Physics),
+             )
+             .add_systems(PostUpdate, trace::trace);
+         // The physics rate, the slow clock's pace and the cost guard (`crate::phys_rate`).
+diff --git a/engine/nvf-play/src/pipboy.rs b/engine/nvf-play/src/pipboy.rs
+index febe1b80b0da..eae4b06e03ec 100644
+--- a/engine/nvf-play/src/pipboy.rs
++++ b/engine/nvf-play/src/pipboy.rs
+@@ -855,13 +855,13 @@ impl Plugin for PipBoyPlugin {
+             .add_systems(Update, hotkey_panel::controller.after(PlaySet::Physics).before(crate::tiles::inventory_menu::feed).before(PlaySet::Activation))
+             .add_systems(
+                 Update,
+-                (
++                system_batch!(
+                     (apply_use, follow_menu.after(crate::menu::MenuSystems), gesture::drive, follow_frame).chain(),
+                     reset_manager,
+-                    close_keys.run_if(|pip: Res<PipBoy>| pip.opening()).run_if(takes_keys),
++                    close_keys.run_if(pipboy_opening).run_if(takes_keys),
+                     (keys, apply_input).chain().run_if(pipboy_open).run_if(takes_keys),
+-                    repair::keys.run_if(takes_keys).run_if(|hold: Res<hotkey_panel::HotkeyHold>| hold.controller.is_none()),
+-                    item_mod::keys.run_if(takes_keys).run_if(|hold: Res<hotkey_panel::HotkeyHold>| hold.controller.is_none()),
++                    repair::keys.run_if(takes_keys).run_if(no_controller_hold),
++                    item_mod::keys.run_if(takes_keys).run_if(no_controller_hold),
+                     hotkey_panel::track,
+                     items::keys.run_if(takes_keys),
+                     (report_menu, advance, sync_pipboy_mode).chain(),
+@@ -910,6 +910,14 @@ impl Plugin for PipBoyPlugin {
+     }
+ }
+ 
++fn no_controller_hold(hold: Res<hotkey_panel::HotkeyHold>) -> bool {
++    hold.controller.is_none()
++}
++
++fn pipboy_opening(pip: Res<PipBoy>) -> bool {
++    pip.opening()
++}
++
+ /// Whether the Pip-Boy's menus take input.
+ pub fn pipboy_open(pip: Res<PipBoy>) -> bool {
+     pip.open()
+@@ -2007,7 +2015,7 @@ mod tests {
+                 .add_message::<crate::menu::MenuInput>()
+                 .insert_resource(PipBoy { phase: Phase::Raising, warming: Some(warming(false, true)), ..default() })
+                 .insert_resource(crate::pad::MenuKeys::with_back(back))
+-                .add_systems(Update, close_keys.run_if(|pip: Res<PipBoy>| pip.opening()).run_if(takes_keys));
++                .add_systems(Update, close_keys.run_if(pipboy_opening).run_if(takes_keys));
+             app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(key);
+             app.update();
+             let messages: Vec<_> = app.world_mut().resource_mut::<Messages<crate::menu::MenuInput>>().drain().collect();
+diff --git a/engine/nvf-play/src/player.rs b/engine/nvf-play/src/player.rs
+index b6b28ece47a8..6f8c2c93336f 100644
+--- a/engine/nvf-play/src/player.rs
++++ b/engine/nvf-play/src/player.rs
+@@ -582,7 +582,7 @@ impl Plugin for PlayerPlugin {
+             .add_message::<crate::seamless::PlaceSwap>()
+             .add_systems(
+                 Update,
+-                (place_initial, interior_net, crate::phys::piles_pass_their_corpses, sync_sneak_bounding_box, sync_swim_jump, step, crate::phys::settle_created, sync_sim, log_status)
++                system_batch!(place_initial, interior_net, crate::phys::piles_pass_their_corpses, sync_sneak_bounding_box, sync_swim_jump, step, crate::phys::settle_created, sync_sim, log_status)
+                     .chain()
+                     .in_set(PlaySet::Physics)
+                     .after(crate::phys::PhysSystems),
+diff --git a/engine/nvf-play/src/script.rs b/engine/nvf-play/src/script.rs
+index 682d8f67cd21..41e156a46129 100644
+--- a/engine/nvf-play/src/script.rs
++++ b/engine/nvf-play/src/script.rs
+@@ -2813,7 +2813,7 @@ impl Plugin for ScriptPlugin {
+             )
+             .add_systems(Update, (take_pending_game, crate::script_hud::menu_keys, crate::tutorial_menu::keys, (crate::book_menu::keys, crate::book_menu::consume_keys).chain()).chain().in_set(crate::ScriptStep::Keys))
+             .add_systems(Update, (sync_player_heading_to_sim, run_scripts, apply_script_player_heading).chain().in_set(crate::ScriptStep::Run))
+-            .add_systems(Update, (start_world_aids, errors_said_again, sync_locks, walk_player, hold_player, time_multiplier, exit_game, exit_to_main_menu_event, crate::query_job::exit_when_done, crate::observe_job::exit_when_done).chain().in_set(crate::ScriptStep::After))
++            .add_systems(Update, system_batch!(start_world_aids, errors_said_again, sync_locks, walk_player, hold_player, time_multiplier, exit_game, exit_to_main_menu_event, crate::query_job::exit_when_done, crate::observe_job::exit_when_done).chain().in_set(crate::ScriptStep::After))
+             .add_systems(
+                 Last,
+                 (
+diff --git a/engine/nvf-play/src/terminal.rs b/engine/nvf-play/src/terminal.rs
+index fe232ec99da3..b76ee1966720 100644
+--- a/engine/nvf-play/src/terminal.rs
++++ b/engine/nvf-play/src/terminal.rs
+@@ -685,7 +685,7 @@ impl Plugin for TerminalPlugin {
+             .add_systems(Startup, (read_words, setup_image, touch::load))
+             .add_systems(
+                 Update,
+-                (run_aid, follow_open, open, image_scale, backdrop, touch::input, (keys, mouse, apply, relist, leave_for_barter, timers).chain().run_if(in_state(PlayState::Menu)), draw.in_set(TerminalDrawSet))
++                system_batch!(run_aid, follow_open, open, image_scale, backdrop, touch::input, (keys, mouse, apply, relist, leave_for_barter, timers).chain().run_if(in_state(PlayState::Menu)), draw.in_set(TerminalDrawSet))
+                     .chain()
+                     .after(crate::menu::open_menus)
+                     .in_set(PlaySet::Ui),
+diff --git a/engine/nvf-play/src/tiles/draw.rs b/engine/nvf-play/src/tiles/draw.rs
+index 85857f51e8e5..fd2c549a0820 100644
+--- a/engine/nvf-play/src/tiles/draw.rs
++++ b/engine/nvf-play/src/tiles/draw.rs
+@@ -1611,6 +1611,24 @@ fn painted_extent(extent: f64, scale: f32) -> f64 {
+     }
+ }
+ 
++// Keep child bundles and the single-image child builder concrete across both paint paths.
++#[inline(never)]
++fn spawn_node<'a>(parent: &'a mut ChildSpawnerCommands, node: Node) -> bevy::ecs::system::EntityCommands<'a> {
++    parent.spawn((node, Pickable::IGNORE))
++}
++
++#[inline(never)]
++fn spawn_image(parent: &mut ChildSpawnerCommands, node: Node, image: ImageNode) -> Entity {
++    parent.spawn((node, image, Ink::Drawn, Pickable::IGNORE)).id()
++}
++
++#[inline(never)]
++fn spawn_image_in(parent: &mut ChildSpawnerCommands, outer: Node, node: Node, image: ImageNode) -> Entity {
++    spawn_node(parent, outer).with_children(|children| {
++        spawn_image(children, node, image);
++    }).id()
++}
++
+ fn spawn_unturned(p: &mut ChildSpawnerCommands, piece: &Piece, ctx: &Ctx<'_>, picture: Option<SizedPicture>, baked: Option<Baked>, strip: Option<StripWindow>, model: Option<model::Prepared>) -> Option<Entity> {
+     let r = piece.rect;
+     let (dx, dy) = piece.clip.map_or((0.0, 0.0), |c| (c.left, c.top));
+@@ -1634,42 +1652,33 @@ fn spawn_unturned(p: &mut ChildSpawnerCommands, piece: &Piece, ctx: &Ctx<'_>, pi
+             let picture = |image_mode| ImageNode { color: colour, rect, image_mode, ..ImageNode::new(image.clone()) };
+             if head {
+                 // Over the whole box: the template's crop offset and zoom are the marker icons'.
+-                return Some(p.spawn((node, picture(NodeImageMode::Stretch), Ink::Drawn, Pickable::IGNORE)).id());
++                return Some(spawn_image(p, node, picture(NodeImageMode::Stretch)));
+             }
+             let mut cut = node.clone();
+             cut.overflow = Overflow::clip();
+             Some(match placed(*fit, rect.is_some(), (f64::from(size.x), f64::from(size.y))) {
+-                Placed::Fill => p.spawn((node, picture(NodeImageMode::Stretch), Ink::Drawn, Pickable::IGNORE)).id(),
++                Placed::Fill => spawn_image(p, node, picture(NodeImageMode::Stretch)),
+                 Placed::Repeat { width, .. } => match baked {
+                     // One image of the repeats, stretched [design: `crate::repeat`].
+-                    Some((strip, w, h)) => p
+-                        .spawn((cut, Pickable::IGNORE))
+-                        .with_children(|c| {
+-                            c.spawn((at(0.0, 0.0, w, h), ImageNode { color: colour, image_mode: NodeImageMode::Stretch, ..ImageNode::new(strip) }, Ink::Drawn, Pickable::IGNORE));
+-                        })
+-                        .id(),
++                    Some((strip, w, h)) => spawn_image_in(p, cut, at(0.0, 0.0, w, h),
++                        ImageNode { color: colour, image_mode: NodeImageMode::Stretch, ..ImageNode::new(strip) }),
+                     // Without the picture's texels or for a box too large to bake: Bevy's
+                     // tiles, one texel `width / size.x` units, `ctx.scale` logical pixels a
+                     // unit.
+                     None => {
+                         let per_texel = if size.x > 0.0 { f(width) / size.x } else { 1.0 };
+                         let mode = NodeImageMode::Tiled { tile_x: true, tile_y: true, stretch_value: ctx.scale * per_texel };
+-                        p.spawn((node, picture(mode), Ink::Drawn, Pickable::IGNORE)).id()
++                        spawn_image(p, node, picture(mode))
+                     }
+                 },
+                 Placed::At { width, height } => {
+                     let (cx, cy) = piece_crop(piece);
+-                    p.spawn((cut, Pickable::IGNORE))
+-                        .with_children(|c| {
+-                            c.spawn((at(f(-cx), f(-cy), f(width), f(height)), picture(NodeImageMode::Stretch), Ink::Drawn, Pickable::IGNORE));
+-                        })
+-                        .id()
++                    spawn_image_in(p, cut, at(f(-cx), f(-cy), f(width), f(height)), picture(NodeImageMode::Stretch))
+                 }
+                 // One image of the window's strip, its right end faded as the original's
+                 // (`crate::compass_strip`, T12e); without the strip's texels the doubled
+                 // strip moved by the heading, unfaded.
+-                Placed::Strip => p
+-                    .spawn((cut, Pickable::IGNORE))
++                Placed::Strip => spawn_node(p, cut)
+                     .with_children(|c| match strip {
+                         Some(window) => {
+                             let size = window.size();
+@@ -1679,7 +1688,7 @@ fn spawn_unturned(p: &mut ChildSpawnerCommands, piece: &Piece, ctx: &Ctx<'_>, pi
+                         None => {
+                             c.spawn((TileStrip(StripNode::Moving), at(strip_left(ctx.heading), 0.0, 2.0 * STRIP.x, STRIP.y), Pickable::IGNORE)).with_children(|s| {
+                                 for i in 0..2 {
+-                                    s.spawn((at(i as f32 * STRIP.x, 0.0, STRIP.x, STRIP.y), picture(NodeImageMode::Stretch), Ink::Drawn, Pickable::IGNORE));
++                                    spawn_image(s, at(i as f32 * STRIP.x, 0.0, STRIP.x, STRIP.y), picture(NodeImageMode::Stretch));
+                                 }
+                             });
+                         }
+@@ -1694,8 +1703,7 @@ fn spawn_unturned(p: &mut ChildSpawnerCommands, piece: &Piece, ctx: &Ctx<'_>, pi
+                 return None;
+             }
+             let face = ctx.fonts.text_face(*font, ctx.sharp)?;
+-            let id = p
+-                .spawn((node, Pickable::IGNORE))
++            let id = spawn_node(p, node)
+                 .with_children(|t| {
+                     let _units = interface::units_at(interface::unit_scale() * factor);
+                     let wrap=wrap.map(|w|w/f64::from(factor));
+@@ -1982,7 +1990,7 @@ fn fill_vector(s: &mut ChildSpawnerCommands, piece: &Piece, v: &Vectored, images
+             let mut wrapper = at(f(c.left), f(c.top), f(c.width), f(c.height));
+             wrapper.overflow = Overflow::clip();
+             let mut outer = None;
+-            let id = s.spawn((wrapper, Pickable::IGNORE)).with_children(|w| outer = Some(spawn_vector(w, piece, v, images))).id();
++            let id = spawn_node(s, wrapper).with_children(|w| outer = Some(spawn_vector(w, piece, v, images))).id();
+             (Some(id), outer)
+         }
+         None => (None, Some(spawn_vector(s, piece, v, images))),
+@@ -2008,8 +2016,7 @@ fn spawn_vector(p: &mut ChildSpawnerCommands, piece: &Piece, v: &Vectored, image
+         }
+         Vectored::Drawing(d, offset, least) => {
+             let shade = crate::vector_menu::shade_at_least(least.unwrap_or(0.0));
+-            return p
+-                .spawn((outer, Pickable::IGNORE))
++            return spawn_node(p, outer)
+                 .with_children(|c| {
+                     let lines = crate::vector_menu::spawn_shaded(c, d, offset.x, offset.y, colour, shade, images);
+                     c.commands().entity(lines).insert(Ink::Drawn);
+@@ -2024,11 +2031,8 @@ fn spawn_vector(p: &mut ChildSpawnerCommands, piece: &Piece, v: &Vectored, image
+         picture.width = Val::Px(v.px.x as f32 / v.pixel_ratio);
+         picture.height = Val::Px(v.px.y as f32 / v.pixel_ratio);
+     }
+-    p.spawn((outer, Pickable::IGNORE))
+-        .with_children(|c| {
+-            c.spawn((picture, ImageNode { color: colour, image_mode: NodeImageMode::Stretch, ..ImageNode::new(v.image.clone()) }, Ink::Drawn, Pickable::IGNORE));
+-        })
+-        .id()
++    spawn_image_in(p, outer, picture,
++        ImageNode { color: colour, image_mode: NodeImageMode::Stretch, ..ImageNode::new(v.image.clone()) })
+ }
+ 
+ #[allow(clippy::too_many_arguments)]
+@@ -2931,7 +2935,7 @@ fn fill(s: &mut ChildSpawnerCommands, piece: &Piece, ctx: &Ctx<'_>, picture: Opt
+             let mut wrapper = at(f(c.left), f(c.top), f(c.width), f(c.height));
+             wrapper.overflow = Overflow::clip();
+             let mut outer = None;
+-            let id = s.spawn((wrapper, Pickable::IGNORE)).with_children(|w| outer = spawn_piece(w, piece, ctx, picture, baked, strip, model)).id();
++            let id = spawn_node(s, wrapper).with_children(|w| outer = spawn_piece(w, piece, ctx, picture, baked, strip, model)).id();
+             // A turned piece's wrapper unrounded with it ([`UNROUNDED`]); others as before.
+             if piece.turn.is_some() {
+                 s.commands().entity(id).insert(UNROUNDED);
+diff --git a/engine/nvf-play/src/tweaks.rs b/engine/nvf-play/src/tweaks.rs
+index b32aacc6f87e..fda77d962734 100644
+--- a/engine/nvf-play/src/tweaks.rs
++++ b/engine/nvf-play/src/tweaks.rs
+@@ -1334,7 +1334,7 @@ impl Plugin for TweaksPlugin {
+             .add_systems(Update, remember_item_places.after(crate::menu::MenuSystems))
+             .add_systems(Update, sync.in_set(crate::PlaySet::Input)
+                 .before(crate::player::read_input).before(crate::control::read_controls))
+-            .add_systems(Update, (keys, drop_weapon, radio_volume_keys, last_weapon, hold_breath, repeat_activate, toggle_sight, place_marker_here, clear_near_marker, hide_hud_key, skip_radio_song).in_set(crate::PlaySet::Input))
++            .add_systems(Update, system_batch!(keys, drop_weapon, radio_volume_keys, last_weapon, hold_breath, repeat_activate, toggle_sight, place_marker_here, clear_near_marker, hide_hud_key, skip_radio_song).in_set(crate::PlaySet::Input))
+             .add_systems(Update, (objectives_on_arrival, revive_companions_on_arrival).in_set(crate::PlaySet::Ui));
+         #[cfg(not(target_os = "android"))]
+         app.add_systems(Update, toggle_device.in_set(crate::PlaySet::Input));
+diff --git a/engine/nvf-play/src/vector_menu.rs b/engine/nvf-play/src/vector_menu.rs
+index d5bb9d36f880..a97f34143964 100644
+--- a/engine/nvf-play/src/vector_menu.rs
++++ b/engine/nvf-play/src/vector_menu.rs
+@@ -330,10 +330,10 @@ pub fn spawn_shaded(p: &mut ChildSpawnerCommands, d: &Drawing, x: f32, y: f32, c
+     let node = picture_node(d, x, y);
+     if !d.fills.is_empty() {
+         let back = backing_picture(d, images);
+-        p.spawn((node.clone(), ImageNode { color: shade, ..backing_node(back) }, Pickable::IGNORE));
++        crate::interface::passive_image(p, node.clone(), ImageNode { color: shade, ..backing_node(back) });
+     }
+     let image = picture(d, images);
+-    p.spawn((node, ImageNode { color, image_mode: NodeImageMode::Stretch, ..ImageNode::new(image) }, Pickable::IGNORE)).id()
++    crate::interface::passive_image(p, node, ImageNode { color, image_mode: NodeImageMode::Stretch, ..ImageNode::new(image) })
+ }
+ 
+ /// `d`'s backing alone ([`Drawing::fill`]) at `x, y`, on the pixels `d`'s lines take: for a
+@@ -341,7 +341,7 @@ pub fn spawn_shaded(p: &mut ChildSpawnerCommands, d: &Drawing, x: f32, y: f32, c
+ /// [`Drawing::without_fills`]).
+ pub fn spawn_backing(p: &mut ChildSpawnerCommands, d: &Drawing, x: f32, y: f32, images: &mut Assets<Image>) -> Entity {
+     let back = backing_picture(d, images);
+-    p.spawn((picture_node(d, x, y), backing_node(back), Pickable::IGNORE)).id()
++    crate::interface::passive_image(p, picture_node(d, x, y), backing_node(back))
+ }
+ 
+ /// The node `d`'s pictures stand in with its top left at `x, y`: the glow's reach larger on
+@@ -371,7 +371,7 @@ fn backing_node(image: Handle<Image>) -> ImageNode {
+ /// A box's backing: plain black at the Box Background row's darkness, sharp-edged, over the
+ /// box only.
+ pub fn backing(p: &mut ChildSpawnerCommands, x: f32, y: f32, w: f32, h: f32) -> Entity {
+-    p.spawn((at(x, y, w, h), BackgroundColor(box_shade()), Pickable::IGNORE)).id()
++    crate::interface::passive_fill(p, at(x, y, w, h), BackgroundColor(box_shade()))
+ }
+ 
+ /// A scroll bar `w` wide and `h` high: a triangle pointing up at its top and down at its
+diff --git a/engine/nvforever/src/npc_combat.rs b/engine/nvforever/src/npc_combat.rs
+index 262de31b9784..20cadad740c0 100644
+--- a/engine/nvforever/src/npc_combat.rs
++++ b/engine/nvforever/src/npc_combat.rs
+@@ -2355,6 +2355,103 @@ fn settle_for_use(ranged: Option<&mut RangedAttack>) {
+     }
+ }
+ 
++#[inline(never)]
++fn react_to_blocks(
++    f: &mut Fighters, g: &fnv_game::Game, blocked_blows: &[BlockedBlow], clock: f32,
++    weapons: &HashMap<u32, FormId>, anims: &mut MessageWriter<PlayAttack>,
++) {
++    // Blocked blows: the attacker recoils, the blocker plays its block hit (§14.3).
++    for b in blocked_blows {
++        if let Some(x) = f.fighters.get_mut(&b.attacker.0) {
++            x.recoil_until = clock + stance::RECOIL_SECONDS;
++            x.blows.clear();
++            x.swing = None;
++            x.recover = false;
++            x.last_blow_at = None;
++            f.stats.recoils += 1;
++            info!("npc combat: {} recoils: its blow was blocked by {}", tactics::who(g, b.attacker), tactics::who(g, b.blocker));
++            anims.write(PlayAttack { actor: b.attacker.0, weapon: weapons.get(&b.attacker.0).copied(), melee: true, sights: false, kind: Move::Recoil, power: None, swing: None });
++        }
++        // A co-op guest's stand-in blocks, too (`Fighters::puppets`): it plays its block hit.
++        let stand_in = f.puppets.contains_key(&b.blocker.0);
++        if f.fighters.contains_key(&b.blocker.0) || stand_in {
++            if !stand_in {
++                f.stats.blocked += 1;
++                let n = f.block_hits.entry(b.blocker.0).or_insert(0);
++                *n = n.wrapping_add(1);
++            }
++            anims.write(PlayAttack { actor: b.blocker.0, weapon: weapons.get(&b.blocker.0).copied(), melee: true, sights: false, kind: Move::BlockHit, power: None, swing: None });
++        }
++    }
++}
++
++#[inline(never)]
++fn flank_group(f: &Fighters, g: &fnv_game::Game, me: FormId, target: FormId) -> Vec<u32> {
++    let id = me.0;
++    // The gunmen of its group on this target (flank places), it among them.
++    let mut v: Vec<u32> = f
++        .fighters
++        .iter()
++        .filter(|(k, x)| **k != id && x.target == target && matches!(x.arm, Arm::Gun(_)) && g.comrades(me, FormId(**k)) && !g.awareness.tactics.flights.contains_key(&FormId(**k)))
++        .map(|(k, _)| *k)
++        .collect();
++    v.push(id);
++    v.sort();
++    v
++}
++
++#[inline(never)]
++fn guard_candidates(f: &Fighters, g: &fnv_game::Game, me: FormId, places: &HashMap<u32, (V3, V3, f32)>) -> Vec<(u32, V3)> {
++    let id = me.0;
++    // Gunmen of its group with it in a fight, where they are (a melee person may
++    // guard one, §14.4).
++    f.fighters
++        .iter()
++        .filter(|(k, x)| **k != id && matches!(x.arm, Arm::Gun(_)) && g.comrades(me, FormId(**k)) && !g.awareness.tactics.flights.contains_key(&FormId(**k)))
++        .filter_map(|(k, _)| places.get(k).map(|p| (*k, p.0)))
++        .collect()
++}
++
++#[inline(never)]
++fn gun_ranges(c: &Combat, arm: &Arm, style: Option<&fnv_game::data::CombatStyleDef>) -> (Option<GunReach>, f32) {
++    // How near it wants to be.
++    // The style's Ranged Weapon Max Range Mult scales the weapon's range, not that of
++    // a weapon flagged Range - Fixed (docs/spec-notes/weapon-data-fields.md §2).
++    let fixed = matches!(arm, Arm::Gun(w) if c.forms.weapons.get(w).is_some_and(|ws| ws.has_flag("Range - Fixed")));
++    let range_mult = style.filter(|_| !fixed).map_or(1.0, |s| if s.range_mult.1 > 0.0 { s.range_mult.1 } else { 1.0 });
++    let gun = match arm {
++        Arm::Gun(w) => c.forms.weapons.get(w).map(|ws| gun_reach_of(c, *w, ws, range_mult)),
++        _ => None,
++    };
++    // Its Min Range times the style's Ranged Weapon Min Range Mult, for a short-reach
++    // gun's step back (`combat_tactics::back_off_band`, #2351).
++    let min_mult = style.filter(|_| !fixed).map_or(1.0, |s| if s.range_mult.0 > 0.0 { s.range_mult.0 } else { 1.0 });
++    let min_range = match arm {
++        Arm::Gun(w) => c.forms.weapons.get(w).map_or(0.0, |ws| ws.min_range.max(0.0) * min_mult),
++        _ => 0.0,
++    };
++    (gun, min_range)
++}
++
++#[inline(never)]
++fn blast_bystander(
++    g: &mut fnv_game::Game, style: Option<&fnv_game::data::CombatStyleDef>,
++    places: &HashMap<u32, (V3, V3, f32)>, me: FormId, target: FormId, tchest: V3, blast: f32,
++) -> Option<FormId> {
++    if blast > 0.0 {
++        let spares = style.is_none_or(|s| g.spares_spectators(me, s));
++        let ignores_group = style.is_some_and(|s| s.ignore_damaging_group);
++        places
++            .iter()
++            .filter(|(k, _)| **k != me.0 && **k != target.0)
++            .filter(|(_, p)| vec::len(vec::sub([p.0[0], p.0[1], p.0[2] + (p.1[2] - p.0[2]) * CHEST], tchest)) < blast)
++            .map(|(k, _)| FormId(*k))
++            .find(|k| !g.would_attack(me, *k) && if g.comrades(me, *k) { !ignores_group } else { spares })
++    } else {
++        None
++    }
++}
++
+ /// One frame of every fight (module notes).
+ #[allow(clippy::too_many_arguments)]
+ pub(crate) fn fight(
+@@ -2481,29 +2578,7 @@ pub(crate) fn fight(
+         // the clock there for crimes that expired (#2467).
+         rt.game.begin_faction_frame();
+         let g = &mut rt.game;
+-        // Blocked blows: the attacker recoils, the blocker plays its block hit (§14.3).
+-        for b in &blocked_blows {
+-            if let Some(x) = f.fighters.get_mut(&b.attacker.0) {
+-                x.recoil_until = clock + stance::RECOIL_SECONDS;
+-                x.blows.clear();
+-                x.swing = None;
+-                x.recover = false;
+-                x.last_blow_at = None;
+-                f.stats.recoils += 1;
+-                info!("npc combat: {} recoils: its blow was blocked by {}", tactics::who(g, b.attacker), tactics::who(g, b.blocker));
+-                anims.write(PlayAttack { actor: b.attacker.0, weapon: weapons.get(&b.attacker.0).copied(), melee: true, sights: false, kind: Move::Recoil, power: None, swing: None });
+-            }
+-            // A co-op guest's stand-in blocks, too (`Fighters::puppets`): it plays its block hit.
+-            let stand_in = f.puppets.contains_key(&b.blocker.0);
+-            if f.fighters.contains_key(&b.blocker.0) || stand_in {
+-                if !stand_in {
+-                    f.stats.blocked += 1;
+-                    let n = f.block_hits.entry(b.blocker.0).or_insert(0);
+-                    *n = n.wrapping_add(1);
+-                }
+-                anims.write(PlayAttack { actor: b.blocker.0, weapon: weapons.get(&b.blocker.0).copied(), melee: true, sights: false, kind: Move::BlockHit, power: None, swing: None });
+-            }
+-        }
++        react_to_blocks(f, g, &blocked_blows, clock, &weapons, &mut anims);
+         // No use is taken over until the fight says so again this frame.
+         g.weapon_uses_untaken();
+         for (_, rig, global, _, hold, _, _, flinch, idle, loco) in &actors {
+@@ -2655,18 +2730,7 @@ pub(crate) fn fight(
+             battle.side_of(g, id);
+             battle.side_of(g, target.0);
+             battle.fought(clock);
+-            // The gunmen of its group on this target (flank places), it among them.
+-            let mates: Vec<u32> = {
+-                let mut v: Vec<u32> = f
+-                    .fighters
+-                    .iter()
+-                    .filter(|(k, x)| **k != id && x.target == target && matches!(x.arm, Arm::Gun(_)) && g.comrades(me, FormId(**k)) && !g.awareness.tactics.flights.contains_key(&FormId(**k)))
+-                    .map(|(k, _)| *k)
+-                    .collect();
+-                v.push(id);
+-                v.sort();
+-                v
+-            };
++            let mates = flank_group(f, g, me, target);
+             // Its opponent: blows begun, in a blow, blocking, recoiling, and when its blow on
+             // the way lands (seconds).
+             let (opp_blows, opp_attacking, opp_blocking, opp_recoiling, opp_hit_in) = if target == FormId::PLAYER_REF {
+@@ -2677,14 +2741,8 @@ pub(crate) fn fight(
+                     (t.blows_begun, !t.blows.is_empty(), t.block.is_some(), recoils(t.recoil_until, opp_staggers, clock), t.blows.iter().map(|b| b.0).fold(f32::MAX, f32::min).min(1.0))
+                 })
+             };
+-            // Gunmen of its group with it in a fight, where they are (a melee person may
+-            // guard one, §14.4).
+-            let gun_friends: Vec<(u32, V3)> = if person && matches!(arm, Arm::Melee(_)) {
+-                f.fighters
+-                    .iter()
+-                    .filter(|(k, x)| **k != id && matches!(x.arm, Arm::Gun(_)) && g.comrades(me, FormId(**k)) && !g.awareness.tactics.flights.contains_key(&FormId(**k)))
+-                    .filter_map(|(k, _)| places.get(k).map(|p| (*k, p.0)))
+-                    .collect()
++            let gun_friends = if person && matches!(arm, Arm::Melee(_)) {
++                guard_candidates(f, g, me, &places)
+             } else {
+                 Vec::new()
+             };
+@@ -2927,22 +2985,7 @@ pub(crate) fn fight(
+                     }
+                 }
+             }
+-            // How near it wants to be.
+-            // The style's Ranged Weapon Max Range Mult scales the weapon's range, not that of
+-            // a weapon flagged Range - Fixed (docs/spec-notes/weapon-data-fields.md §2).
+-            let fixed = matches!(&arm, Arm::Gun(w) if c.forms.weapons.get(w).is_some_and(|ws| ws.has_flag("Range - Fixed")));
+-            let range_mult = style.filter(|_| !fixed).map_or(1.0, |s| if s.range_mult.1 > 0.0 { s.range_mult.1 } else { 1.0 });
+-            let gun = match &arm {
+-                Arm::Gun(w) => c.forms.weapons.get(w).map(|ws| gun_reach_of(c, *w, ws, range_mult)),
+-                _ => None,
+-            };
+-            // Its Min Range times the style's Ranged Weapon Min Range Mult, for a short-reach
+-            // gun's step back (`combat_tactics::back_off_band`, #2351).
+-            let min_mult = style.filter(|_| !fixed).map_or(1.0, |s| if s.range_mult.0 > 0.0 { s.range_mult.0 } else { 1.0 });
+-            let min_range = match &arm {
+-                Arm::Gun(w) => c.forms.weapons.get(w).map_or(0.0, |ws| ws.min_range.max(0.0) * min_mult),
+-                _ => 0.0,
+-            };
++            let (gun, min_range) = gun_ranges(c, &arm, style);
+             let reach = reach_of(c, &arm, scale);
+             let gap = gap(id, target.0, feet, tfeet);
+             let radii = radii(id, target.0);
+@@ -3068,18 +3111,7 @@ pub(crate) fn fight(
+             let mut hold_fire = fleeing || range_hold.is_some();
+             // Its blast would catch a comrade or a bystander (§17.6).
+             let blast = gun.map_or(0.0, |r| r.blast);
+-            let caught = if blast > 0.0 {
+-                let spares = style.is_none_or(|s| g.spares_spectators(me, s));
+-                let ignores_group = style.is_some_and(|s| s.ignore_damaging_group);
+-                places
+-                    .iter()
+-                    .filter(|(k, _)| **k != id && **k != target.0)
+-                    .filter(|(_, p)| vec::len(vec::sub([p.0[0], p.0[1], p.0[2] + (p.1[2] - p.0[2]) * CHEST], tchest)) < blast)
+-                    .map(|(k, _)| FormId(*k))
+-                    .find(|k| !g.would_attack(me, *k) && if g.comrades(me, *k) { !ignores_group } else { spares })
+-            } else {
+-                None
+-            };
++            let caught = blast_bystander(g, style, &places, me, target, tchest, blast);
+             if caught.map(|k| k.0) != fighter.blast_held {
+                 fighter.blast_held = caught.map(|k| k.0);
+                 if let Some(k) = caught {
+diff --git a/engine/nvforever/src/player_body.rs b/engine/nvforever/src/player_body.rs
+index 3eb6e879baf1..217a98b59867 100644
+--- a/engine/nvforever/src/player_body.rs
++++ b/engine/nvforever/src/player_body.rs
+@@ -552,7 +552,7 @@ const ARMS_SHADE_NEAR: f32 = 64.0;
+ pub(crate) fn near_shade_casters(
+     mut shade: Query<(&mut bevy::camera::visibility::CascadesVisibleEntities, &GlobalTransform), With<ArmsShade>>,
+     views: Query<&GlobalTransform, With<Camera>>,
+-    casters: Query<(&bevy::camera::primitives::Aabb, &GlobalTransform, Has<crate::terrain::LandMesh>, Has<crate::grass::GrassChunk>)>,
++    casters: ShadeCasters,
+ ) {
+     for (mut visible, light) in &mut shade {
+         // A directional light shines along its forward axis.
+@@ -561,15 +561,25 @@ pub(crate) fn near_shade_casters(
+             let Ok(eye) = views.get(*view) else { continue };
+             let eye = eye.translation();
+             for cascade in cascades.iter_mut() {
+-                cascade.entities.retain(|e| match casters.get(*e) {
+-                    Ok((aabb, at, land, grass)) => !land && !grass && near_line(aabb, at, eye, to_sun),
+-                    Err(_) => true,
+-                });
++                cascade.entities.retain(|e| keep_shade_caster(&casters, *e, eye, to_sun));
+             }
+         }
+     }
+ }
+ 
++type ShadeCasters<'w, 's> = Query<'w, 's, (
++    &'static bevy::camera::primitives::Aabb, &'static GlobalTransform,
++    Has<crate::terrain::LandMesh>, Has<crate::grass::GrassChunk>,
++)>;
++
++#[inline(never)]
++fn keep_shade_caster(casters: &ShadeCasters, entity: Entity, eye: Vec3, to_sun: Vec3) -> bool {
++    match casters.get(entity) {
++        Ok((aabb, at, land, grass)) => !land && !grass && near_line(aabb, at, eye, to_sun),
++        Err(_) => true,
++    }
++}
++
+ /// Whether the bounds `aabb` at `at` come within [`ARMS_SHADE_NEAR`] of the line from
+ /// `eye` [`ARMS_SHADE_LINE`] along `to_sun`: the nearest point of the box, as placed, to
+ /// points every 16 units along the line.
+@@ -1543,6 +1553,7 @@ struct SightsLine {
+     replaced_aim: bool,
+ }
+ 
++type SightNodes<'w, 's> = Query<'w, 's, (Option<&'static Name>, Option<&'static Children>)>;
+ type ScriptEditedQuery<'w, 's> = Query<'w, 's, (), Or<(With<crate::nif_mirror::InsertedNode>, With<crate::nif_mirror::ScriptTransformedNode>)>>;
+ type SightingChangedQuery<'w, 's> = Query<'w, 's, (), Or<(Changed<Name>, Added<crate::nif_mirror::InsertedNode>, Added<crate::nif_attachments::AttachedNode>)>>;
+ 
+@@ -1581,7 +1592,7 @@ fn live_weapon_node_local(
+ /// `names` priority order, matching `nvf_assets::model::node_path`) [design].
+ fn find_under_weapon(
+     weapon_root: Entity,
+-    nodes: &Query<(Option<&Name>, Option<&Children>)>,
++    nodes: &SightNodes,
+     names: &[&str],
+ ) -> Option<Entity> {
+     let mut best: Option<(usize, Entity)> = None;
+@@ -1819,7 +1830,7 @@ impl Rig {
+     /// `RenameNifBlock`), clearing both the cached entity and its stale static path when
+     /// renamed away or despawned [design].
+     #[cfg(test)]
+-    fn refresh_sighting_entity(&mut self, nodes: &Query<(Option<&Name>, Option<&Children>)>) {
++    fn refresh_sighting_entity(&mut self, nodes: &SightNodes) {
+         self.refresh_sighting_entity_gated(nodes, true);
+     }
+ 
+@@ -1827,7 +1838,7 @@ impl Rig {
+     /// currently-`None` sighting slot when `rescan_missing` is true (an ECS `Name`,
+     /// `InsertedNode`, or `AttachedNode` change occurred), so steady frames on weapons
+     /// lacking `##SightingNode2` or any sighting node perform zero DFS walks [design].
+-    fn refresh_sighting_entity_gated(&mut self, nodes: &Query<(Option<&Name>, Option<&Children>)>, rescan_missing: bool) {
++    fn refresh_sighting_entity_gated(&mut self, nodes: &SightNodes, rescan_missing: bool) {
+         let Some(weapon_root) = self.weapon_node.and_then(|i| self.animator.nodes.get(i).copied()) else {
+             self.sighting = None;
+             self.sighting_entity = None;
+@@ -3540,6 +3551,20 @@ struct BodyRebuildState {
+     last_pipboy_resets: u64,
+ }
+ 
++#[inline(never)]
++fn spawn_weapon_mesh(
++    commands: &mut Commands, materials: &mut Assets<NifMaterial>, view: View,
++    mesh: &Handle<Mesh>, material: &Handle<NifMaterial>, place: Transform, visibility: Visibility,
++) -> Entity {
++    match view {
++        View::Third => commands.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(material.clone()), place, visibility)).id(),
++        View::First => {
++            let material = arms_material(materials, material);
++            commands.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(material), place, visibility, RenderLayers::layer(ARMS_LAYER))).id()
++        }
++    }
++}
++
+ #[allow(clippy::too_many_arguments)]
+ fn ensure_body(
+     mut commands: Commands,
+@@ -3809,13 +3834,7 @@ fn ensure_body(
+                     // The shadow on the world is the third-person body's, weapon
+                     // included: the arms rig's weapon casts none there, and takes none
+                     // from that body.
+-                    let e = match rig.view {
+-                        View::Third => commands.spawn((Mesh3d(s.mesh.clone()), MeshMaterial3d(s.material.clone()), place, visibility)).id(),
+-                        View::First => {
+-                            let material = arms_material(&mut models.materials, &s.material);
+-                            commands.spawn((Mesh3d(s.mesh.clone()), MeshMaterial3d(material), place, visibility, RenderLayers::layer(ARMS_LAYER))).id()
+-                        }
+-                    };
++                    let e = spawn_weapon_mesh(&mut commands, &mut models.materials, rig.view, &s.mesh, &s.material, place, visibility);
+                     commands.entity(parent).add_child(e);
+                     // Named, so the clips can drive its glow (`##Bulbs:0` in `1hpaim.kf`;
+                     // actor_materials.rs).
+@@ -5065,6 +5084,7 @@ fn crouch_under_idle(a: &mut Animator, crouch: Option<&Arc<Clip>>, special: &Idl
+ /// would do by itself [hypothesis: the clips of the opening share track priorities with
+ /// the standing idle, so both cannot play; idles.md §4]. Sneaking, the crouch stays
+ /// under it ([`crouch_under_idle`]).
++#[inline(never)]
+ fn pose_rig(rig: &mut Rig, f: &Frame, events: &[HandEvent], posed: Posed, ctx: &mut ActorCtx, (transforms, parents, script_edited): (&mut Query<&mut Transform>, &Query<&ChildOf>, &ScriptEditedQuery)) -> Option<(Vec3, Option<IdleView>)> {
+     let Posed { root, look_pitch, special, sequences, sequence_dt, pipboy_dt, pipboy, glance, pipboy_seek, check, sway, sights, motion } = posed;
+     let motion = motion.filter(|_| rig.view == View::Third);
+@@ -6917,7 +6937,7 @@ fn drive_body(
+         (Option<Res<nvf_play::aim_zoom::AimZoom>>, Option<Res<nvf_play::combat::Combat>>, Option<Res<ScriptState>>, Option<ResMut<nvf_play::aim_zoom::TrueSights>>, Option<Res<nvf_play::aim_zoom::Scope>>, (Option<Res<crate::scope_view::ScopeCompositeTargets>>, Option<Res<nvf_play::codemod_p3c::Phase3cBridge>>), Option<ResMut<nvf_play::aim_zoom::Scope3d>>, Option<Res<nvf_play::aim_zoom::LensSway>>),
+         (Res<crate::weapon_lower::Ahead>, ResMut<nvf_play::player::Lunge>, Option<Res<nvf_play::console::ShowFirstPerson>>, Option<Res<nvf_play::vats_mode::VatsMode>>, Option<Res<nvf_play::inertia::MovementInertia>>, Option<ResMut<PlayerBlows>>, Option<Res<nvf_play_photo::photo_mode::PhotoMode>>),
+     ),
+-    (mut driven, parents, sighting_nodes, sighting_changed, mut toddler, script_nodes, script_edited, location, free_turn, (posed_by_mod, root_by_mod, view_motions)): (ResMut<nvf_play::player::ViewDriven>, Query<&ChildOf>, Query<(Option<&Name>, Option<&Children>)>, SightingChangedQuery, Option<ResMut<nvf_play::player::PlayerToddler>>, ScriptNodes, ScriptEditedQuery, Option<Res<nvf_play::Location>>, Option<Res<nvf_play::control::FreeTurn>>, (Option<Res<nvf_play::codemod_p4a::PlayerPosedByMod>>, Option<Res<nvf_play::codemod_p4a::RootMotionOverride>>, Option<Res<crate::codemod_viewmodel::CodemodViewMotions>>)),
++    (mut driven, parents, sighting_nodes, sighting_changed, mut toddler, script_nodes, script_edited, location, free_turn, (posed_by_mod, root_by_mod, view_motions)): (ResMut<nvf_play::player::ViewDriven>, Query<&ChildOf>, SightNodes, SightingChangedQuery, Option<ResMut<nvf_play::player::PlayerToddler>>, ScriptNodes, ScriptEditedQuery, Option<Res<nvf_play::Location>>, Option<Res<nvf_play::control::FreeTurn>>, (Option<Res<nvf_play::codemod_p4a::PlayerPosedByMod>>, Option<Res<nvf_play::codemod_p4a::RootMotionOverride>>, Option<Res<crate::codemod_viewmodel::CodemodViewMotions>>)),
+ ) {
+     let state = &mut *state;
+     // Third-person body motion's main switch, said at the start and when it changes.
+@@ -10920,7 +10940,7 @@ mod tests {
+         let (ent1, ent2_init, pt1) = world
+             .run_system_once(
+                 |mut pb: ResMut<PlayerBody>,
+-                 nodes: Query<(Option<&Name>, Option<&Children>)>,
++                 nodes: SightNodes,
+                  parents: Query<&ChildOf>,
+                  transforms: Query<&mut Transform>,
+                  edited: ScriptEditedQuery| {
+@@ -10942,7 +10962,7 @@ mod tests {
+         let (ent_alt, pt_alt) = world
+             .run_system_once(
+                 |mut pb: ResMut<PlayerBody>,
+-                 nodes: Query<(Option<&Name>, Option<&Children>)>,
++                 nodes: SightNodes,
+                  parents: Query<&ChildOf>,
+                  transforms: Query<&mut Transform>,
+                  edited: ScriptEditedQuery| {
+@@ -10963,7 +10983,7 @@ mod tests {
+         let (cleared1, cleared2, pt_none) = world
+             .run_system_once(
+                 |mut pb: ResMut<PlayerBody>,
+-                 nodes: Query<(Option<&Name>, Option<&Children>)>,
++                 nodes: SightNodes,
+                  parents: Query<&ChildOf>,
+                  transforms: Query<&mut Transform>,
+                  edited: ScriptEditedQuery| {
+@@ -11019,7 +11039,7 @@ mod tests {
+         let (static_after_swap, ent_after_swap, pt_swap) = world
+             .run_system_once(
+                 |mut pb: ResMut<PlayerBody>,
+-                 nodes: Query<(Option<&Name>, Option<&Children>)>,
++                 nodes: SightNodes,
+                  parents: Query<&ChildOf>,
+                  transforms: Query<&mut Transform>,
+                  edited: ScriptEditedQuery| {
+@@ -11042,7 +11062,7 @@ mod tests {
+         let (has_s1, ent1, has_s2, ent2, pt_gone) = world
+             .run_system_once(
+                 |mut pb: ResMut<PlayerBody>,
+-                 nodes: Query<(Option<&Name>, Option<&Children>)>,
++                 nodes: SightNodes,
+                  parents: Query<&ChildOf>,
+                  transforms: Query<&mut Transform>,
+                  edited: ScriptEditedQuery| {
+@@ -11069,7 +11089,7 @@ mod tests {
+         world.entity_mut(alt_sight).insert(Name::new("##SightingNode"));
+         let (gated_ent, rescanned_ent) = world
+             .run_system_once(
+-                |mut pb: ResMut<PlayerBody>, nodes: Query<(Option<&Name>, Option<&Children>)>| {
++                |mut pb: ResMut<PlayerBody>, nodes: SightNodes| {
+                     let rig = pb.body.as_mut().unwrap().first.as_mut().unwrap();
+                     rig.refresh_sighting_entity_gated(&nodes, false);
+                     let gated = rig.sighting_entity;
+@@ -11142,7 +11162,7 @@ mod tests {
+         world.entity_mut(old_sight).insert(Name::new("OldIS"));
+         world.entity_mut(alt_sight).insert(Name::new("##SightingNode"));
+         let (static_after_swap, entity_after_swap, clips_after_swap) = world
+-            .run_system_once(|mut pb: ResMut<PlayerBody>, nodes: Query<(Option<&Name>, Option<&Children>)>| {
++            .run_system_once(|mut pb: ResMut<PlayerBody>, nodes: SightNodes| {
+                 let rig = pb.body.as_mut().unwrap().first.as_mut().unwrap();
+                 rig.refresh_sighting_entity_gated(&nodes, true);
+                 (rig.sighting.is_some(), rig.sighting_entity, rig.sights_clips(true))
+@@ -11155,7 +11175,7 @@ mod tests {
+         // 3. Weapon without any sighting node (e.g. unmodded Laser Rifle): sights_clips stays false.
+         world.entity_mut(alt_sight).insert(Name::new("NewIS"));
+         let (entity_none, clips_none) = world
+-            .run_system_once(|mut pb: ResMut<PlayerBody>, nodes: Query<(Option<&Name>, Option<&Children>)>| {
++            .run_system_once(|mut pb: ResMut<PlayerBody>, nodes: SightNodes| {
+                 let rig = pb.body.as_mut().unwrap().first.as_mut().unwrap();
+                 rig.refresh_sighting_entity_gated(&nodes, true);
+                 (rig.sighting_entity, rig.sights_clips(true))
+@@ -11168,7 +11188,7 @@ mod tests {
+         //    sights_clips becomes true once discovered on the dirty rescan.
+         world.entity_mut(alt_sight).insert(Name::new("##SightingNode"));
+         let (entity_gained, clips_gained) = world
+-            .run_system_once(|mut pb: ResMut<PlayerBody>, nodes: Query<(Option<&Name>, Option<&Children>)>| {
++            .run_system_once(|mut pb: ResMut<PlayerBody>, nodes: SightNodes| {
+                 let rig = pb.body.as_mut().unwrap().first.as_mut().unwrap();
+                 rig.refresh_sighting_entity_gated(&nodes, true);
+                 (rig.sighting_entity, rig.sights_clips(true))
