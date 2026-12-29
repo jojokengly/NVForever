@@ -764,3 +764,5 @@ pub(crate) fn mod_roots_test_lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
+
+// v3 final 2nd saving run in a row (simulated 12h refresh)
