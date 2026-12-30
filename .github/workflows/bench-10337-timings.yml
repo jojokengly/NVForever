@@ -1,0 +1,161 @@
+name: Bench #10337 paired --release --timings (fork-only)
+
+on:
+  push:
+    branches: [bench/10337-timings]
+  workflow_dispatch:
+
+jobs:
+  bench-10337:
+    if: github.repository == 'jojokengly/NVForever'
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 10
+      - name: Free disk space (in the background)
+        run: |
+          df -h /
+          nohup sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL > /dev/null 2>&1 &
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: "1.101.0"
+      - id: dep-cache
+        uses: ./.github/actions/rust-dep-cache-restore
+        with:
+          workspaces: engine -> target
+      - name: Linux system libraries for Bevy
+        run: bash .github/scripts/linux-libs.sh
+      - name: Warm 3rd-party release deps on base 1afe52c324bc
+        if: steps.dep-cache.outputs.cache-hit != 'true'
+        run: |
+          git checkout --force 1afe52c324bccf99f16c03c6038e711c96ab2ec9
+          nice -n 10 cargo build --release --locked --manifest-path engine/Cargo.toml --bin nvforever
+      - uses: ./.github/actions/rust-dep-cache-save
+        with:
+          workspaces: engine -> target
+          key: ${{ steps.dep-cache.outputs.key }}
+          cache-paths: ${{ steps.dep-cache.outputs.cache-paths }}
+          cache-hit: ${{ steps.dep-cache.outputs.cache-hit }}
+          save-if: ${{ steps.dep-cache.outputs.cache-hit != 'true' }}
+      - name: Run paired clean-local-engine --release --timings (A_base -> B_10337)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p bench-out
+          BASE_SHA="1afe52c324bccf99f16c03c6038e711c96ab2ec9"
+          PR_SHA="586056c97e65f3c3ed80a203c02155dc0a0701cb"
+
+          CLEAN_COMMON=(
+            -p nvf-assets -p nvf-base -p nvf-cli -p nvf-shader-types -p nvf-ui
+            -p nvf-play -p nvf-minigames -p nvf-play-photo -p nvf-codemods
+            -p nvf-tool-kit -p nvf-coop-voice -p nvf-touch -p nvf-rtgi
+            -p nvf-rtgi-live -p nvf-platform -p nvforever
+          )
+
+          run_variant() {
+            local id="$1"
+            local sha="$2"
+            local extra_clean="${3:-}"
+            echo "============================================================"
+            echo "Running variant: $id (sha=$sha)"
+            echo "============================================================"
+            git checkout --force "$sha"
+            if [ -n "$extra_clean" ]; then
+              cargo clean --release --manifest-path engine/Cargo.toml "${CLEAN_COMMON[@]}" -p "$extra_clean"
+            else
+              cargo clean --release --manifest-path engine/Cargo.toml "${CLEAN_COMMON[@]}"
+            fi
+            rm -f engine/target/cargo-timings/cargo-timing*.html
+
+            local t0 t1 wall
+            t0=$(date +%s.%N)
+            nice -n 10 cargo build --release --locked --manifest-path engine/Cargo.toml --bin nvforever --timings
+            t1=$(date +%s.%N)
+            wall=$(python3 -c "print(f'{float($t1) - float($t0):.2f}')")
+
+            local html
+            html=$(ls -t engine/target/cargo-timings/cargo-timing-*.html | head -n 1)
+            cp "$html" "bench-out/${id}.html"
+
+            local bin_bytes
+            bin_bytes=$(stat -c%s engine/target/release/nvforever 2>/dev/null || echo 0)
+
+            python3 - "$id" "$sha" "$wall" "$bin_bytes" "bench-out/${id}.html" "bench-out/${id}.json" <<'PY'
+          import json, re, sys
+          vid, sha, wall, bin_b, html_path, out_path = sys.argv[1:]
+          txt = open(html_path, encoding='utf-8').read()
+          m = re.search(r'const UNIT_DATA = (\[.*?\]);', txt, re.S)
+          units = json.loads(m.group(1)) if m else []
+          def sec(u, name):
+              for k, v in (u.get('sections') or []):
+                  if k == name:
+                      return round(float(v['end']) - float(v['start']), 2)
+              return 0.0
+          wanted = {}
+          for u in units:
+              name = u.get('name', '')
+              target = (u.get('target') or '').strip()
+              if name in (
+                  'nvf-assets', 'nvf-base', 'nvf-play', 'nvf-minigames', 'nvf-play-photo',
+                  'nvf-codemods', 'nvf-touch', 'nvf-coop-voice', 'nvf-platform',
+                  'nvf-terrain', 'nvforever',
+              ):
+                  key = f"{name} ({target})" if target else name
+                  wanted[key] = {
+                      'duration': round(float(u.get('duration', 0.0)), 2),
+                      'frontend': sec(u, 'frontend'),
+                      'codegen': sec(u, 'codegen'),
+                      'start': round(float(u.get('start', 0.0)), 2),
+                  }
+          rec = {
+              'id': vid,
+              'sha': sha,
+              'wall_s': float(wall),
+              'units_compiled': len(units),
+              'bin_bytes': int(bin_b),
+              'units': wanted,
+          }
+          with open(out_path, 'w', encoding='utf-8') as f:
+              json.dump(rec, f, indent=2)
+          print(json.dumps(rec, indent=2))
+          PY
+          }
+
+          run_variant "A_base" "$BASE_SHA" ""
+          run_variant "B_10337" "$PR_SHA" "nvf-terrain"
+
+          # Render paired comparison summary
+          python3 - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import json
+          a = json.load(open("bench-out/A_base.json"))
+          b = json.load(open("bench-out/B_10337.json"))
+          def fmt_d(v, r):
+              d = v - r
+              p = (d / r * 100.0) if r else 0.0
+              return f"{v:.2f}s ({d:+.2f}s, {p:+.1f}%)"
+          def dur(rec, key):
+              return rec['units'].get(key, {}).get('duration', 0.0)
+          def fe(rec, key):
+              return rec['units'].get(key, {}).get('frontend', 0.0)
+          def cg(rec, key):
+              return rec['units'].get(key, {}).get('codegen', 0.0)
+          print("## #10337 Paired `--release --timings` (same 4-core ubuntu-latest VM, base `1afe52c324bc`)\n")
+          print("| Metric | `A_base` (`1afe52c324bc`) | `B_10337` (`586056c97e65`) |")
+          print("|---|---:|---:|")
+          print(f"| Clean local-engine wall (`units`) | {a['wall_s']:.2f}s ({a['units_compiled']}) | {fmt_d(b['wall_s'], a['wall_s'])} ({b['units_compiled']}) |")
+          print(f"| `nvforever` lib total | {dur(a,'nvforever'):.2f}s (FE {fe(a,'nvforever'):.1f} / CG {cg(a,'nvforever'):.1f}) | {fmt_d(dur(b,'nvforever'), dur(a,'nvforever'))} (FE {fe(b,'nvforever'):.1f} / CG {cg(b,'nvforever'):.1f}) |")
+          print(f"| `nvf-terrain` lib total | — | {dur(b,'nvf-terrain'):.2f}s (FE {fe(b,'nvf-terrain'):.1f} / CG {cg(b,'nvf-terrain'):.1f}) |")
+          print(f"| `nvf-play` lib total | {dur(a,'nvf-play'):.2f}s | {fmt_d(dur(b,'nvf-play'), dur(a,'nvf-play'))} |")
+          print(f"| `nvforever` release binary | {a['bin_bytes']/1048576:.2f} MiB | {b['bin_bytes']/1048576:.2f} MiB ({(b['bin_bytes']-a['bin_bytes'])/1048576:+.2f} MiB) |")
+          PY
+      - name: Upload timings artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: bench-10337-timings
+          path: bench-out/
+          retention-days: 7
