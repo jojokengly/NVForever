@@ -273,7 +273,7 @@ jobs:
           key: ${{ steps.dep-cache.outputs.key }}
           cache-paths: ${{ steps.dep-cache.outputs.cache-paths }}
           cache-hit: ${{ steps.dep-cache.outputs.cache-hit }}
-          save-if: ${{ github.ref == 'refs/heads/main' && inputs.engine_features == '' && !inputs.bundle_tracy }}
+          save-if: ${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/exp/release-build-speedup-bench') && inputs.engine_features == '' && !inputs.bundle_tracy }}
 
   # Puts the two jobs' programs back where they were built (target/release,
   # engine/target/release) and packs the archive. An artifact drops the executable bit;
