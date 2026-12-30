@@ -58,3 +58,5 @@ pub mod weapon;
 pub use fnv_sim::race_merge::RaceHairEyeMerge;
 pub use records::ActorForms;
 pub use resolve::{Appearance, Change, CreatureAppearance, CreatureModelChange, CreatureModelChanges, Look, Part, ResolveError, Resolver};
+
+// exact-head 4ec77cdc warm benchmark (rust-lld + 35 overrides)
