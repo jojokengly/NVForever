@@ -85,6 +85,7 @@ LIB_FINGERPRINT_PRUNE_PREFIXES = (
 )
 LEGACY_LIB_DEPS_SUFFIXES = {".rlib", ".rmeta", ".so", ".dll", ".dylib", ".a", ".lib", ".d"}
 HEX16_RE = re.compile(r"^[0-9a-fA-F]{16}$")
+JOB_TAG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 ENV_PREFIXES = ("CARGO", "CC", "CFLAGS", "CLIPPY", "CXX", "CMAKE", "RUST")
 IGNORED_ENV_KEYS = {
     "CARGO_HOME",
@@ -2426,7 +2427,18 @@ def cmd_keys(args: argparse.Namespace) -> int:
 
     os_tag = platform.system()
     arch_tag = platform.machine()
-    job_tag = args.job or os.environ.get("GITHUB_JOB", "job")
+    if args.job is not None and args.job != "":
+        job_tag = args.job
+    else:
+        env_job = os.environ.get("GITHUB_JOB")
+        job_tag = env_job if env_job not in (None, "") else "job"
+    if not JOB_TAG_RE.fullmatch(job_tag):
+        print(
+            f"[rust-dep-cache] ERROR: invalid cache job identifier {job_tag!r} "
+            "(must match ^[A-Za-z0-9][A-Za-z0-9._-]*$)",
+            file=sys.stderr,
+        )
+        return 2
     discovered_libs = _discover_workspace_lib_dirs(workspaces, repo_root, vendor_roots)
     env_hash = compute_env_hash(
         workspaces, repo_root, vendor_roots=vendor_roots, lib_dirs=discovered_libs[0]

@@ -1,15 +1,18 @@
 name: build
 
-# The build that release.yml and nightly.yml share (#7914): fnvtool and the launcher
-# (`tools`), nvforever and nvf-viewer (`engine`), and the archive of each target
+# The build that release.yml, nightly.yml and profiler.yml share (#7914): fnvtool and the
+# launcher (`tools`), nvforever and nvf-viewer (`engine`), and the archive of each target
 # (`package`), with the Windows programs signed when the repository has a certificate.
 # Called with `uses: ./.github/workflows/build.yml`; never run on its own. Each caller keeps
 # its own triggers and its own publish job, which downloads the `archive-*` artifacts this
-# leaves in the run. tools/release/tests/test_build_workflow.py checks that both callers
-# use it and that neither builds anything itself.
+# leaves in the run. tools/release/tests/test_build_workflow.py checks that all callers use
+# it and that none builds anything itself.
 #
 # Inputs (all optional; empty means what a stable release does):
-# - ref: the commit to build; empty builds the commit the caller's run is for.
+# - ref: the commit to build; empty builds the commit the caller's run is for. Note: Windows
+#   engine dependency caching calls `./.github/actions/rust-dep-cache-restore` (with `job-key`)
+#   and `rust-dep-cache-save` from the checked-out `ref`, so `ref` must include those actions
+#   (all current `main` commits once this workflow lands).
 # - archive_name: the archive's name before the target, e.g. NVForever-v0.9.2.
 # - channel, build_id, git_commit: the identity variables nvf-build reads
 #   (NVF_CHANNEL, NVF_BUILD_ID, NVF_GIT_COMMIT; docs/design/nightly-channel.md §3). Empty
@@ -17,7 +20,7 @@ name: build
 #   commit is left out).
 # - engine_features: Cargo features for nvforever alone (a Profiler build passes `tracy`;
 #   nvf-viewer is built without them, so bevy/trace_tracy never reaches it). Empty builds
-#   both programs as before.
+#   both programs together as before (preserving identical Cargo feature resolution).
 # - bundle_tracy: also build tracy-capture (tools/release/build_tracy_capture.py), check it
 #   against the glibc floor, sign it and pack it. Used by profiler.yml (#8602).
 on:
@@ -61,11 +64,18 @@ env:
 jobs:
   # The two Cargo workspaces build at the same time, each on a runner of its own (#6927):
   # `tools` (fnvtool, the launcher) and `engine` (nvforever, nvf-viewer) hand their
-  # programs to `package` as one-day artifacts. One job building both in turn took 56
-  # minutes on Windows for v0.9.2: 12 for the root workspace, 41 for the engine
-  # [observed 2026-12-06]. The three jobs repeat one matrix; keep them the same.
-  # No rust-cache here: a cache saved by a tag's run can be restored by that tag alone,
-  # so every release found none and then spent up to 1m44s saving one [observed, same run].
+  # programs to `package` as one-day artifacts. The three jobs repeat one matrix; keep them
+  # the same.
+  #
+  # Windows-only engine dependency cache: `engine` on Windows is the release/nightly critical
+  # path (~74–86 min cold vs ~43 min on Linux). Caching third-party + vendor `--release`
+  # dependencies (`cache-workspace-libs: "false"`, `job-key: release-engine-${{ matrix.os }}`)
+  # for Windows `engine` alone adds ~1.0 GiB on top of CI's 6.15 GiB (`ci-test`), keeping
+  # comfortable headroom under GitHub's 10 GiB repo cache limit. Only clean `refs/heads/main`
+  # runs (daily `nightly.yml` or manual `main` runs without `engine_features`/`bundle_tracy`)
+  # save it, strictly after artifact uploads; tag releases (`refs/tags/v*`) and `profiler.yml`
+  # restore `main`'s cache read-only so no tag-scoped cache is wasted and every NVForever
+  # workspace crate always compiles fresh with exact release identity env vars.
   tools:
     strategy:
       fail-fast: false
@@ -89,6 +99,23 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref }}
+      # Narrowly exclude only Cargo's generated target/ output directory from Windows
+      # Defender real-time scanning on ephemeral GitHub-hosted runners (never downloaded
+      # sources, Cargo home, or Rustup home); fail-open so custom runners never break.
+      - name: Exclude target output dir from Windows Defender
+        if: runner.os == 'Windows' && runner.environment == 'github-hosted'
+        shell: pwsh
+        run: |
+          try {
+            if (-not $env:GITHUB_WORKSPACE -or -not (Get-Command Add-MpPreference -ErrorAction SilentlyContinue)) {
+              exit 0
+            }
+            $targetDir = Join-Path $env:GITHUB_WORKSPACE 'target'
+            Add-MpPreference -ExclusionPath $targetDir -ErrorAction Stop
+            Write-Output "Excluded generated target dir from Windows Defender: $targetDir"
+          } catch {
+            Write-Output "::notice::Could not update Windows Defender exclusion (non-fatal): $_"
+          }
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: "1.101.0"
@@ -130,9 +157,33 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref }}
+      # Narrowly exclude only Cargo's generated engine/target output directory before cache
+      # restore and compilation on ephemeral GitHub-hosted Windows runners; fail-open.
+      - name: Exclude engine target output dir from Windows Defender
+        if: runner.os == 'Windows' && runner.environment == 'github-hosted'
+        shell: pwsh
+        run: |
+          try {
+            if (-not $env:GITHUB_WORKSPACE -or -not (Get-Command Add-MpPreference -ErrorAction SilentlyContinue)) {
+              exit 0
+            }
+            $targetDir = Join-Path $env:GITHUB_WORKSPACE 'engine\target'
+            Add-MpPreference -ExclusionPath $targetDir -ErrorAction Stop
+            Write-Output "Excluded generated target dir from Windows Defender: $targetDir"
+          } catch {
+            Write-Output "::notice::Could not update Windows Defender exclusion (non-fatal): $_"
+          }
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: "1.101.0"
+      - id: dep-cache
+        if: runner.os == 'Windows'
+        uses: ./.github/actions/rust-dep-cache-restore
+        with:
+          workspaces: engine -> target
+          vendor-roots: vendor,engine/vendor
+          cache-workspace-libs: "false"
+          job-key: release-engine-${{ matrix.os }}
       - name: Linux system libraries for Bevy
         if: runner.os == 'Linux'
         run: bash .github/scripts/linux-libs.sh
@@ -210,6 +261,19 @@ jobs:
           path: engine/target/release/tracy-capture${{ matrix.exe }}
           if-no-files-found: error
           retention-days: 1
+      # Runs last (strictly after all artifact uploads, since prune deletes built binaries
+      # and PDBs). Saves Windows third-party + vendor `--release` deps on clean `main` runs
+      # only; release tags and profiler runs restore `main`'s cache read-only.
+      - if: runner.os == 'Windows'
+        uses: ./.github/actions/rust-dep-cache-save
+        with:
+          workspaces: engine -> target
+          vendor-roots: vendor,engine/vendor
+          cache-workspace-libs: "false"
+          key: ${{ steps.dep-cache.outputs.key }}
+          cache-paths: ${{ steps.dep-cache.outputs.cache-paths }}
+          cache-hit: ${{ steps.dep-cache.outputs.cache-hit }}
+          save-if: ${{ github.ref == 'refs/heads/main' && inputs.engine_features == '' && !inputs.bundle_tracy }}
 
   # Puts the two jobs' programs back where they were built (target/release,
   # engine/target/release) and packs the archive. An artifact drops the executable bit;
@@ -372,7 +436,11 @@ jobs:
             cp tools/release/nvforever.sh tools/release/nvf-viewer.sh "dist/$name/"
             chmod +x "dist/$name/"*.sh "dist/$name/nvforever" "dist/$name/nvf-viewer" "dist/$name/fnvtool" "dist/$name/nvforever-launcher"
             if [ "$BUNDLE_TRACY" = "true" ]; then chmod +x "dist/$name/tracy-capture"; fi
-            tar -C dist -czf "dist/$name.tar.gz" "$name"
+            if command -v pigz >/dev/null 2>&1; then
+              tar -C dist -I pigz -cf "dist/$name.tar.gz" "$name"
+            else
+              tar -C dist -czf "dist/$name.tar.gz" "$name"
+            fi
           fi
       - uses: actions/upload-artifact@v7
         with:

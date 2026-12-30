@@ -17,6 +17,10 @@ inputs:
     description: Minimum hours between warm workspace-lib cache refreshes when deps and vendor are unchanged (default `12`; preserves the 10 GB repo cache limit).
     required: false
     default: "12"
+  job-key:
+    description: Optional cache key job identifier override (defaults to `GITHUB_JOB`), e.g. to isolate release caches from CI jobs.
+    required: false
+    default: ""
 outputs:
   key:
     description: Primary cache key (`compat-dep-vendor[-ws]`).
@@ -43,11 +47,13 @@ runs:
         NVF_WORKSPACES: ${{ inputs.workspaces }}
         NVF_VENDOR_ROOTS: ${{ inputs.vendor-roots }}
         NVF_CACHE_WS_LIBS: ${{ inputs.cache-workspace-libs }}
+        NVF_JOB_KEY: ${{ inputs.job-key }}
       run: |
         echo "CARGO_INCREMENTAL=0" >> "$GITHUB_ENV"
         if python3 -c 'import tomllib' >/dev/null 2>&1; then PY=python3; elif python -c 'import tomllib' >/dev/null 2>&1; then PY=python; else echo "Python 3.11+ (with tomllib) required" >&2; exit 1; fi
         extra_flags=()
         if [ "$NVF_CACHE_WS_LIBS" = "true" ]; then extra_flags+=(--cache-workspace-libs); fi
+        if [ -n "$NVF_JOB_KEY" ]; then extra_flags+=(--job="$NVF_JOB_KEY"); fi
         "$PY" .github/scripts/rust_dep_cache.py keys --workspaces "$NVF_WORKSPACES" --vendor-roots "$NVF_VENDOR_ROOTS" "${extra_flags[@]}"
 
     - name: Restore Actions cache

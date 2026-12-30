@@ -225,6 +225,55 @@ class SharedBuild(unittest.TestCase):
             self.assertNotIn("engine_features", passed, name)
             self.assertNotIn("bundle_tracy", passed, name)
 
+    def test_windows_release_dep_cache_scoping_and_ordering(self):
+        all_jobs = jobs(self.BUILD)
+        tools, engine, package = all_jobs["tools"], all_jobs["engine"], all_jobs["package"]
+        # Only Windows engine uses the release dep cache (preserving 10 GiB repo cache headroom).
+        self.assertNotIn("rust-dep-cache", tools)
+        self.assertNotIn("rust-dep-cache", package)
+        self.assertIn(
+            "- id: dep-cache\n        if: runner.os == 'Windows'\n"
+            "        uses: ./.github/actions/rust-dep-cache-restore\n",
+            engine,
+        )
+        self.assertIn("workspaces: engine -> target", engine)
+        self.assertIn('cache-workspace-libs: "false"', engine)
+        self.assertIn("job-key: release-engine-${{ matrix.os }}", engine)
+        self.assertIn(
+            "- if: runner.os == 'Windows'\n"
+            "        uses: ./.github/actions/rust-dep-cache-save\n",
+            engine,
+        )
+        self.assertIn(
+            "save-if: ${{ github.ref == 'refs/heads/main' && inputs.engine_features == '' && !inputs.bundle_tracy }}",
+            engine,
+        )
+        # Prune removes built binaries and PDBs, so save must run strictly after all uploads.
+        last_upload = engine.rfind("uses: actions/upload-artifact@")
+        cache_save = engine.find("uses: ./.github/actions/rust-dep-cache-save")
+        self.assertGreater(last_upload, 0)
+        self.assertGreater(cache_save, last_upload, "rust-dep-cache-save must run after all upload-artifact steps")
+
+    def test_narrow_windows_defender_exclude_and_parallel_tar(self):
+        all_jobs = jobs(self.BUILD)
+        for name, expected_rel in (("tools", "'target'"), ("engine", r"'engine\target'")):
+            job = all_jobs[name]
+            step = job.split("from Windows Defender\n", 1)[1].split("\n      - ", 1)[0]
+            self.assertIn("if: runner.os == 'Windows' && runner.environment == 'github-hosted'", step, name)
+            self.assertIn(f"Join-Path $env:GITHUB_WORKSPACE {expected_rel}", step, name)
+            self.assertLess(step.find("try {"), step.find("Join-Path"), f"{name}: path setup must be inside try")
+            for forbidden in ("CARGO_HOME", "RUSTUP_HOME", "USERPROFILE"):
+                self.assertNotIn(forbidden, step, f"{name}: Defender exclusion must stay scoped to target output dir")
+            if name == "engine":
+                self.assertLess(
+                    job.find("from Windows Defender"),
+                    job.find("rust-dep-cache-restore"),
+                    "engine: Defender exclusion must precede cache restore",
+                )
+        package = all_jobs["package"]
+        self.assertIn('tar -C dist -I pigz -cf "dist/$name.tar.gz" "$name"', package)
+        self.assertIn('tar -C dist -czf "dist/$name.tar.gz" "$name"', package)
+
 
 class ProfilerWorkflow(unittest.TestCase):
     TEXT = read("profiler.yml")

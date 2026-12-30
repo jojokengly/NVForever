@@ -4009,6 +4009,97 @@ class MaintainerReviewV3UnitTests(unittest.TestCase):
             self.assertIn("wit_lib(extra-dep-changed)", buf4.getvalue())
             self.assertNotIn("removed restored", buf4.getvalue())
 
+    def test_job_key_override_and_validation(self):
+        restore_action = (ROOT / ".github" / "actions" / "rust-dep-cache-restore" / "action.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("  job-key:\n", restore_action)
+        self.assertIn("NVF_JOB_KEY: ${{ inputs.job-key }}", restore_action)
+        self.assertIn('if [ -n "$NVF_JOB_KEY" ]; then extra_flags+=(--job="$NVF_JOB_KEY"); fi', restore_action)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            gh_out = Path(tmp) / "gh_out.txt"
+            gh_env = Path(tmp) / "gh_env.txt"
+            with mock.patch.dict(
+                os.environ,
+                {"GITHUB_OUTPUT": str(gh_out), "GITHUB_ENV": str(gh_env), "GITHUB_JOB": "engine"},
+            ):
+                rc = rdc.main(
+                    [
+                        "keys",
+                        "--repo-root",
+                        str(ROOT),
+                        "--workspaces",
+                        "engine -> target",
+                        "--job=release-engine-windows-latest",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            out = gh_out.read_text(encoding="utf-8")
+            self.assertIn("key=v3v-dep-release-engine-windows-latest-", out)
+            self.assertNotIn("workspace-hash=", out)
+
+            # Empty --job="" falls back to GITHUB_JOB; unset/empty GITHUB_JOB falls back to "job".
+            gh_out_fb = Path(tmp) / "gh_out_fb.txt"
+            with mock.patch.dict(
+                os.environ,
+                {"GITHUB_OUTPUT": str(gh_out_fb), "GITHUB_ENV": str(gh_env), "GITHUB_JOB": ""},
+            ):
+                rc_fb = rdc.main(
+                    [
+                        "keys",
+                        "--repo-root",
+                        str(ROOT),
+                        "--workspaces",
+                        "engine -> target",
+                        "--job=",
+                    ]
+                )
+            self.assertEqual(rc_fb, 0)
+            self.assertIn("key=v3v-dep-job-", gh_out_fb.read_text(encoding="utf-8"))
+
+            # Malformed --job values (including whitespace padding and leading hyphen) fail cleanly with exit 2.
+            for bad_job in (" engine ", " ", "-leading", "bad,comma", "bad space", "bad\nline", "bad/slash"):
+                err_buf = io.StringIO()
+                with (
+                    mock.patch.dict(os.environ, {"GITHUB_OUTPUT": str(gh_out), "GITHUB_ENV": str(gh_env)}),
+                    contextlib.redirect_stderr(err_buf),
+                ):
+                    rc_bad = rdc.main(
+                        [
+                            "keys",
+                            "--repo-root",
+                            str(ROOT),
+                            "--workspaces",
+                            "engine -> target",
+                            f"--job={bad_job}",
+                        ]
+                    )
+                self.assertEqual(rc_bad, 2, f"expected controlled exit 2 for {bad_job!r}")
+                self.assertIn("invalid cache job identifier", err_buf.getvalue())
+
+            # Invalid GITHUB_JOB (whitespace-only or leading hyphen) also fails cleanly with exit 2.
+            for bad_env in ("   ", "-bad"):
+                err_buf = io.StringIO()
+                with (
+                    mock.patch.dict(
+                        os.environ,
+                        {"GITHUB_OUTPUT": str(gh_out), "GITHUB_ENV": str(gh_env), "GITHUB_JOB": bad_env},
+                    ),
+                    contextlib.redirect_stderr(err_buf),
+                ):
+                    rc_bad = rdc.main(
+                        [
+                            "keys",
+                            "--repo-root",
+                            str(ROOT),
+                            "--workspaces",
+                            "engine -> target",
+                        ]
+                    )
+                self.assertEqual(rc_bad, 2, f"expected controlled exit 2 for GITHUB_JOB={bad_env!r}")
+                self.assertIn("invalid cache job identifier", err_buf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()
