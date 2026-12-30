@@ -3,15 +3,17 @@
 `python tools/smoke run --checks` runs), and the command blocks of AGENTS.md (CLAUDE.md imports it),
 CONTRIBUTING.md and docs/development.md. This test reads each as a list of commands
 (cargo test, clippy and deny, and the Python suites), written the same way —
-`(cd engine && cargo test --release --locked)` for a command run in engine/ — and checks
+`(cd engine && cargo test --profile ci-test --locked)` for a command run in engine/ — and checks
 that the docs and CI give the same commands in the same order, and the `[[check]]` entries
 the same set.
 
 CI's Windows jobs run commands of the list again on a Windows runner: `windows-clippy`
-(#3143) both clippy commands, `windows-play-tests` (#7904) nvf-play's library tests with
-test names after `--`, so only the tests that reach Windows-only code run. They are no
-further checks to list: the jobs are read apart, and must run only commands the list
-already has (a command narrowed to some of its tests counts as that command)."""
+(#3143) both clippy commands, and `windows-play-tests` (#7904) runs the Windows-only
+subsets of both `nvf-play` and `nvf-codemods` in one combined `-p nvf-play -p nvf-codemods`
+command (derived from the Linux `nvf-play` command's profile and `--features`, so Cargo
+shares one feature-unified build graph) with exact ordered filter tokens after `--`. They
+are no further checks to list: the jobs are read apart, and must match the listed commands
+plus that explicit combined-package Windows exception."""
 
 import re
 import sys
@@ -98,28 +100,84 @@ class CheckLists(unittest.TestCase):
         self.ci = from_ci((ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
 
     def test_ci_has_the_checks(self):
-        self.assertIn("(cd engine && cargo test --release --locked)", self.ci)
+        self.assertIn("(cd engine && cargo test --profile ci-test --locked)", self.ci)
         self.assertIn("cargo deny --manifest-path engine/Cargo.toml check licenses advisories bans sources", self.ci)
         self.assertEqual(len(self.ci), len(set(self.ci)), self.ci)
 
     def test_the_windows_jobs_run_the_lists_commands(self):
         windows = from_ci((ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"), windows=True)
-        # Linux runs this library in the workspace suite. Verify the Windows
-        # subset before stripping filters, including its owning crate.
-        xml = "codemods::m3b_tests::codemod_ui_xml"
-        self.assertEqual(windows.pop(), f"(cd engine && cargo test --release --locked -p nvf-codemods --lib -- {xml})")
-        self.assertNotIn(xml, windows[-1])
+        # Linux runs nvf-codemods in the workspace suite; Windows unifies nvf-play
+        # and nvf-codemods into one cargo test invocation derived directly from the
+        # Linux nvf-play command so Cargo shares one feature-unified build graph.
+        self.assertEqual(len(windows), 3, windows)
+        linux_play = [c for c in self.ci if " -p nvf-play --lib " in c]
+        self.assertEqual(len(linux_play), 1, linux_play)
+        expected_win_play = linux_play[0].replace(
+            " -p nvf-play --lib ", " -p nvf-play -p nvf-codemods --lib ", 1
+        )
         self.assertEqual([unfiltered(c) for c in windows], [
-            "cargo clippy --workspace --all-targets --release --locked -- -D warnings",
-            "(cd engine && cargo clippy --release --locked --all-targets -- -D warnings)",
-            "(cd engine && cargo test --release --locked -p nvf-play --lib --features nvf-play/test-support,nvf-play/report-test-support,nvf-play/test-fixtures,nvf-play/dev-aids,nvf-assets/test-support)",
+            "cargo clippy --workspace --all-targets --profile ci-test --locked -- -D warnings",
+            "(cd engine && cargo clippy --profile ci-test --locked --all-targets -- -D warnings)",
+            expected_win_play,
         ])
-        self.assertNotEqual(windows[2], unfiltered(windows[2]), "the Windows tests run only the Windows-only paths")
-        for cmd in windows:
+        expected_filters = [
+            "script_cursor",
+            "script_input::mcm_page_tests",
+            "script_switches",
+            "os_key_layout",
+            "mem_status",
+            "clipboard",
+            "cjk_font",
+            "full_screen_key",
+            "pause::fos_import",
+            "stewie_profile_controls",
+            "codemods::m3b_tests::codemod_ui_xml",
+        ]
+        win_test_cmd = windows[2].removesuffix(")")
+        prefix, sep, raw_filters = win_test_cmd.partition(" -- ")
+        self.assertEqual(sep, " -- ", f"expected explicit Windows test filters in {windows[2]}")
+        self.assertEqual(raw_filters.split(), expected_filters)
+        self.assertIn("-p nvf-codemods", prefix)
+        for cmd in windows[:2]:
             self.assertIn(unfiltered(cmd), self.ci)
+        for cmd in windows:
             # A plain YAML value with ": " in it (a test path ending in `::`) is read as
             # a mapping, and GitHub refuses the whole workflow.
             self.assertNotIn(": ", cmd)
+
+    def test_engine_ci_test_overrides_cover_all_cross_workspace_crates(self):
+        """Every root `crates/*` package linked into `engine/` must have an explicit
+        `opt-level = 1` override under `[profile.ci-test.package.<name>]` in
+        `engine/Cargo.toml` so `[profile.ci-test.package."*"] opt-level = 3` does not
+        silently compile cross-workspace project crates at opt-level 3."""
+        import tomllib
+
+        root_manifest = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))
+        root_crates = set()
+        for member in root_manifest["workspace"]["members"]:
+            if member.startswith("crates/"):
+                pkg = tomllib.loads((ROOT / member / "Cargo.toml").read_text(encoding="utf-8"))
+                root_crates.add(pkg["package"]["name"])
+
+        engine_lock = tomllib.loads((ROOT / "engine" / "Cargo.lock").read_text(encoding="utf-8"))
+        locked_cross_crates = {
+            pkg["name"]
+            for pkg in engine_lock.get("package", [])
+            if "source" not in pkg and pkg["name"] in root_crates
+        }
+        self.assertTrue(locked_cross_crates, "expected cross-workspace crates in engine/Cargo.lock")
+
+        engine_manifest = tomllib.loads((ROOT / "engine" / "Cargo.toml").read_text(encoding="utf-8"))
+        overrides = engine_manifest.get("profile", {}).get("ci-test", {}).get("package", {})
+        overridden_named = {k: v for k, v in overrides.items() if k != "*"}
+        self.assertEqual(
+            set(overridden_named),
+            locked_cross_crates,
+            f"missing={sorted(locked_cross_crates - set(overridden_named))}, "
+            f"extra={sorted(set(overridden_named) - locked_cross_crates)}",
+        )
+        for name, cfg in overridden_named.items():
+            self.assertEqual(cfg.get("opt-level"), 1, f"{name} should override opt-level = 1")
 
     def test_the_docs_list_what_ci_runs_in_its_order(self):
         for doc in DOCS:
@@ -166,9 +224,9 @@ class CheckLists(unittest.TestCase):
 
                 workspace = set().union(*(requested(m) for m in members.values()))
                 wanted = sorted(workspace - requested(members[name]))
-                cmd = f"(cd engine && cargo test --release --locked -p {name} --lib"
+                cmd = f"(cd engine && cargo test --profile ci-test --locked -p {name} --lib"
                 cmd += f" --features {','.join(wanted)})" if wanted else ")"
-                found = [c for c in self.ci if c.startswith(f"(cd engine && cargo test --release --locked -p {name} --lib")]
+                found = [c for c in self.ci if c.startswith(f"(cd engine && cargo test --profile ci-test --locked -p {name} --lib")]
                 self.assertEqual(len(found), 1, found)
                 self.assertEqual(sorted(found[0].removesuffix(")").partition(" --features ")[2].split(",")) if " --features " in found[0] else [],
                                  wanted, f"the check should be {cmd}")

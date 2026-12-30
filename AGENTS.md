@@ -72,13 +72,13 @@ They are the commands CI runs, in its order (`tools/smoke/tests/test_check_lists
 this list, CONTRIBUTING.md, docs/development.md, the `[[check]]` entries and ci.yml the same).
 
 ```
-cargo test --workspace --release --locked
-cargo clippy --workspace --all-targets --release --locked -- -D warnings
-(cd engine && cargo test --release --locked)
-(cd engine && cargo test --release --locked -p gilrs --lib)
-(cd engine && cargo test --release --locked -p nvforever --lib)
-(cd engine && cargo test --release --locked -p nvf-play --lib --features nvf-play/test-support,nvf-play/report-test-support,nvf-play/test-fixtures,nvf-play/dev-aids,nvf-assets/test-support)
-(cd engine && cargo clippy --release --locked --all-targets -- -D warnings)
+cargo test --workspace --profile ci-test --locked
+cargo clippy --workspace --all-targets --profile ci-test --locked -- -D warnings
+(cd engine && cargo test --profile ci-test --locked)
+(cd engine && cargo test --profile ci-test --locked -p gilrs --lib)
+(cd engine && cargo test --profile ci-test --locked -p nvforever --lib)
+(cd engine && cargo test --profile ci-test --locked -p nvf-play --lib --features nvf-play/test-support,nvf-play/report-test-support,nvf-play/test-fixtures,nvf-play/dev-aids,nvf-assets/test-support)
+(cd engine && cargo clippy --profile ci-test --locked --all-targets -- -D warnings)
 cargo deny check licenses advisories bans sources
 cargo deny --manifest-path engine/Cargo.toml check licenses advisories bans sources
 python -m unittest discover -s tools/codemod_wasm
@@ -92,9 +92,10 @@ python -m unittest discover -s tools/release/tests
 ```
 
 **Scope the run to the change** (owner decision 2026-12-04): the suites above are what CI
-runs on the pull request; on your machine run only what the branch touched. For each crate
-you changed, its own tests and clippy: `cargo test --release --locked -p <crate>` (while
-iterating, narrower: `--lib <module>`) and `cargo clippy --release --locked -p <crate>
+runs on the pull request (with `--profile ci-test`, opt-level 1 for workspace crates and
+opt-level 3 for dependencies); on your machine run only what the branch touched. For each
+crate you changed, its own tests and clippy: `cargo test --release --locked -p <crate>`
+(while iterating, narrower: `--lib <module>`) and `cargo clippy --release --locked -p <crate>
 --all-targets -- -D warnings`. For what depends on it, one compile and no tests:
 `cargo check --workspace --all-targets --release --locked`, and
 `(cd engine && cargo check --release --locked --all-targets)` when `crates/` changed. A
@@ -102,12 +103,13 @@ Python suite only when its folder changed. Never run a whole workspace's tests t
 change in one crate; leave that to CI.
 
 **While iterating, test with the `cargo quick` profile** (owner decision 2026-12-18, #8858):
-`cargo test --profile release-quick --config "target.x86_64-pc-windows-msvc.linker='rust-lld.exe'"
---locked -p <crate> --lib -- <filter>` reuses `cargo quick`'s incremental build (in `engine/`
-for the engine crates), where a `--release` test run compiles everything again in a profile
-of its own. The workspace's own crates build at opt-level 1 there, so the last run before the
-push is the `--release` command above, as CI runs it: a test that depends on timing can pass
-under one profile and fail under the other.
+`cargo test --profile release-quick --locked -p <crate> --lib -- <filter>` reuses
+`cargo quick`'s incremental build (in `engine/` for the engine crates; `.cargo/config.toml`
+already sets `rust-lld.exe` on Windows), where a `--release` test run compiles everything
+again in a profile of its own. Both `release-quick` and CI's `ci-test` build workspace
+crates at opt-level 1, while shipping builds use `--release` (opt-level 3): keep the last
+local run before pushing on the `--release` command above so timing- or optimizer-sensitive
+tests are still checked at full release optimization.
 
 With game data available (owner's install, read-only): build `fnvtool`, set
 `parity-lab/lab.local.json`, run `python -m fnvlab run` and report the summary.
