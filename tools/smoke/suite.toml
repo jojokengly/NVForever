@@ -87,12 +87,12 @@ sep = ","
 [[check]]
 name = "root cargo test"
 paths = ["crates/", "Cargo.toml", "Cargo.lock", "schemas/", "deny.toml"]
-cmd = ["cargo", "test", "--workspace", "--release", "--locked"]
+cmd = ["cargo", "test", "--workspace", "--profile", "ci-test", "--locked"]
 
 [[check]]
 name = "root clippy"
 paths = ["crates/", "Cargo.toml", "Cargo.lock", "schemas/", "deny.toml"]
-cmd = ["cargo", "clippy", "--workspace", "--all-targets", "--release", "--locked", "--", "-D", "warnings"]
+cmd = ["cargo", "clippy", "--workspace", "--all-targets", "--profile", "ci-test", "--locked", "--", "-D", "warnings"]
 
 [[check]]
 name = "cargo deny"
@@ -107,7 +107,7 @@ cmd = ["cargo", "deny", "--manifest-path", "engine/Cargo.toml", "check", "licens
 [[check]]
 name = "engine cargo test"
 paths = ["engine/", "crates/", "Cargo.toml", "schemas/"]
-cmd = ["cargo", "test", "--release", "--locked"]
+cmd = ["cargo", "test", "--profile", "ci-test", "--locked"]
 cwd = "engine"
 
 # The vendored gilrs crate's unit tests (NVForever's patches, engine/vendor/README.md): a
@@ -116,7 +116,7 @@ cwd = "engine"
 [[check]]
 name = "vendored gilrs tests"
 paths = ["engine/vendor/gilrs/", "engine/Cargo.toml", "engine/Cargo.lock"]
-cmd = ["cargo", "test", "--release", "--locked", "-p", "gilrs", "--lib"]
+cmd = ["cargo", "test", "--profile", "ci-test", "--locked", "-p", "gilrs", "--lib"]
 cwd = "engine"
 
 # nvforever's library unit tests, left out of the plain `cargo test` above (`test = false`,
@@ -124,7 +124,7 @@ cwd = "engine"
 [[check]]
 name = "engine game library tests"
 paths = ["engine/", "crates/", "Cargo.toml", "schemas/"]
-cmd = ["cargo", "test", "--release", "--locked", "-p", "nvforever", "--lib"]
+cmd = ["cargo", "test", "--profile", "ci-test", "--locked", "-p", "nvforever", "--lib"]
 cwd = "engine"
 
 # nvf-play's library unit tests, left out of the plain `cargo test` above too (`test = false`,
@@ -132,13 +132,13 @@ cwd = "engine"
 [[check]]
 name = "engine play library tests"
 paths = ["engine/", "crates/", "Cargo.toml", "schemas/"]
-cmd = ["cargo", "test", "--release", "--locked", "-p", "nvf-play", "--lib", "--features", "nvf-play/test-support,nvf-play/report-test-support,nvf-play/test-fixtures,nvf-play/dev-aids,nvf-assets/test-support"]
+cmd = ["cargo", "test", "--profile", "ci-test", "--locked", "-p", "nvf-play", "--lib", "--features", "nvf-play/test-support,nvf-play/report-test-support,nvf-play/test-fixtures,nvf-play/dev-aids,nvf-assets/test-support"]
 cwd = "engine"
 
 [[check]]
 name = "engine clippy"
 paths = ["engine/", "crates/", "Cargo.toml", "schemas/"]
-cmd = ["cargo", "clippy", "--release", "--locked", "--all-targets", "--", "-D", "warnings"]
+cmd = ["cargo", "clippy", "--profile", "ci-test", "--locked", "--all-targets", "--", "-D", "warnings"]
 cwd = "engine"
 
 [[check]]

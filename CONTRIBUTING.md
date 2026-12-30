@@ -125,13 +125,13 @@ people building the same thing:
    Rust stable and Python 3.11+. Run the checks your change calls for:
 
    ```bash
-   cargo test --workspace --release --locked
-   cargo clippy --workspace --all-targets --release --locked -- -D warnings
-   (cd engine && cargo test --release --locked)
-   (cd engine && cargo test --release --locked -p gilrs --lib)
-   (cd engine && cargo test --release --locked -p nvforever --lib)
-   (cd engine && cargo test --release --locked -p nvf-play --lib --features nvf-play/test-support,nvf-play/report-test-support,nvf-play/test-fixtures,nvf-play/dev-aids,nvf-assets/test-support)
-   (cd engine && cargo clippy --release --locked --all-targets -- -D warnings)
+   cargo test --workspace --profile ci-test --locked
+   cargo clippy --workspace --all-targets --profile ci-test --locked -- -D warnings
+   (cd engine && cargo test --profile ci-test --locked)
+   (cd engine && cargo test --profile ci-test --locked -p gilrs --lib)
+   (cd engine && cargo test --profile ci-test --locked -p nvforever --lib)
+   (cd engine && cargo test --profile ci-test --locked -p nvf-play --lib --features nvf-play/test-support,nvf-play/report-test-support,nvf-play/test-fixtures,nvf-play/dev-aids,nvf-assets/test-support)
+   (cd engine && cargo clippy --profile ci-test --locked --all-targets -- -D warnings)
    cargo deny check licenses advisories bans sources
    cargo deny --manifest-path engine/Cargo.toml check licenses advisories bans sources
    python -m unittest discover -s tools/codemod_wasm
