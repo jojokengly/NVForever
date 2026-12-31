@@ -10,6 +10,9 @@ name: release-tests
 # write into `main`'s 10 GB `ci-test` cache budget (no cache restore/save here), and never
 # supersede the `ci` check that `nightly.yml` and `profiler.yml` gate on.
 on:
+  push:
+    branches:
+      - exp/release-tests-dry-run
   schedule:
     # Off the top of the hour and well clear of nightly.yml's 04:00 UTC schedule.
     - cron: "23 6 * * *"
@@ -31,7 +34,7 @@ env:
 
 jobs:
   release-core:
-    if: github.event_name == 'workflow_dispatch' || contains(fromJSON('["LootJunkieAzza/NVForever", "Forever-Engine/NVForever"]'), github.repository)
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || contains(fromJSON('["LootJunkieAzza/NVForever", "Forever-Engine/NVForever"]'), github.repository)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -68,9 +71,12 @@ jobs:
               }
             }
           ' "$sdk_dir/test.log"
+      - name: Disk left
+        if: always()
+        run: df -h /
 
   release-engine:
-    if: github.event_name == 'workflow_dispatch' || contains(fromJSON('["LootJunkieAzza/NVForever", "Forever-Engine/NVForever"]'), github.repository)
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || contains(fromJSON('["LootJunkieAzza/NVForever", "Forever-Engine/NVForever"]'), github.repository)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -98,7 +104,7 @@ jobs:
         run: df -h /
 
   release-engine-game-tests:
-    if: github.event_name == 'workflow_dispatch' || contains(fromJSON('["LootJunkieAzza/NVForever", "Forever-Engine/NVForever"]'), github.repository)
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || contains(fromJSON('["LootJunkieAzza/NVForever", "Forever-Engine/NVForever"]'), github.repository)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -123,7 +129,7 @@ jobs:
         run: df -h /
 
   release-engine-play-tests:
-    if: github.event_name == 'workflow_dispatch' || contains(fromJSON('["LootJunkieAzza/NVForever", "Forever-Engine/NVForever"]'), github.repository)
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || contains(fromJSON('["LootJunkieAzza/NVForever", "Forever-Engine/NVForever"]'), github.repository)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -150,7 +156,7 @@ jobs:
   # Uses the default MSVC linker (no CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER override)
   # to exercise the shipping Windows linker path alongside full `--release` optimization.
   windows-release-play-tests:
-    if: github.event_name == 'workflow_dispatch' || contains(fromJSON('["LootJunkieAzza/NVForever", "Forever-Engine/NVForever"]'), github.repository)
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || contains(fromJSON('["LootJunkieAzza/NVForever", "Forever-Engine/NVForever"]'), github.repository)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
@@ -163,11 +169,15 @@ jobs:
         run: cargo test --release --locked -p nvf-play -p nvf-codemods --lib --features nvf-play/test-support,nvf-play/report-test-support,nvf-play/test-fixtures,nvf-play/dev-aids,nvf-assets/test-support -- script_cursor script_input::mcm_page_tests script_switches os_key_layout mem_status clipboard cjk_font full_screen_key pause::fos_import stewie_profile_controls codemods::m3b_tests::codemod_ui_xml
         working-directory: engine
         timeout-minutes: 120
+      - name: Disk left (Windows)
+        if: always()
+        shell: pwsh
+        run: Get-PSDrive -PSProvider FileSystem | Format-Table Name, @{n='UsedGB';e={[math]::Round($_.Used/1GB,2)}}, @{n='FreeGB';e={[math]::Round($_.Free/1GB,2)}} -AutoSize
 
   # Distinct aggregate check name (never `ci`, so nightly.yml / profiler.yml gates stay bound to ci.yml).
   release-tests:
     needs: [release-core, release-engine, release-engine-game-tests, release-engine-play-tests, windows-release-play-tests]
-    if: always() && (github.event_name == 'workflow_dispatch' || contains(fromJSON('["LootJunkieAzza/NVForever", "Forever-Engine/NVForever"]'), github.repository))
+    if: always() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || contains(fromJSON('["LootJunkieAzza/NVForever", "Forever-Engine/NVForever"]'), github.repository))
     runs-on: ubuntu-latest
     steps:
       - name: Every release test job passed
