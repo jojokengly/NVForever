@@ -229,7 +229,7 @@ pub const SECTIONS: &[Section] = &[
     // owner's, in NVF Features) [design; NVF Features is the owner's call, recommended to them].
     // Terminals on their own screens, the view going up to them, after the other switches
     // [design, #10281; NVF Features is the owner's call, recommended to them, not moved there].
-    section("Gameplay", Some("Camera"), &["detached-camera", "detached-camera-sneak", "detached-camera-weapon-out", "detached-camera-idles", "detached-camera-lean", "detached-camera-turn", "detached-camera-face-turn", "holstered-camera", "holstered-camera-x", "holstered-camera-z", "aim-shoulder-camera", "aim-shoulder-camera-x", "aim-shoulder-camera-z", "aim-shoulder-camera-distance", "vanity-camera-key", "vanity-camera-swing-x", "vanity-camera-swing-y", "vanity-camera-distance", "true-iron-sights", "first-person-body", "weapon-lower", "camera-recoil", "gore-shake", "head-bob-walk", "head-bob-sprint"]),
+    section("Gameplay", Some("Camera"), &["detached-camera", "detached-camera-sneak", "detached-camera-weapon-out", "detached-camera-idles", "detached-camera-lean", "detached-camera-turn", "detached-camera-face-turn", "holstered-camera", "holstered-camera-x", "holstered-camera-z", "aim-shoulder-camera", "aim-shoulder-camera-x", "aim-shoulder-camera-z", "aim-shoulder-camera-distance", "vanity-camera-key", "vanity-camera-swing-x", "vanity-camera-swing-y", "vanity-camera-distance", "true-iron-sights", "unarmed-zoom", "unarmed-zoom-amount", "first-person-body", "weapon-lower", "camera-recoil", "gore-shake", "head-bob-walk", "head-bob-sprint"]),
     section("Gameplay", Some("Dialogue"), &["dialogue-zoom", "dialogue-free-camera", "dialogue-look", "dialogue-recentre", "menu-pause"]),
     section("Gameplay", Some("Saving"), &["autosave-travel", "autosave-fast-travel", "autosave-wait", "autosave-sleep", "autosave-scripts"]),
     section("Gameplay", Some("Bug Reports"), &["send-reports", "reports-delete"]),
@@ -1390,6 +1390,8 @@ pub const NEEDS: &[(&str, &str, &str)] = &[
     ("aim-shoulder-camera-x", "aim-shoulder-camera", "Needs Closer camera while aiming."),
     ("aim-shoulder-camera-z", "aim-shoulder-camera", "Needs Closer camera while aiming."),
     ("aim-shoulder-camera-distance", "aim-shoulder-camera", "Needs Closer camera while aiming."),
+    // Empty-hands zoom amount applies only with Empty-hands zoom on [design].
+    ("unarmed-zoom-amount", "unarmed-zoom", "Needs Empty-hands zoom."),
     // The detached camera's 360-degree movement rows apply only with it on [owner 2026-12-07, #6536].
     ("detached-camera-sneak", "detached-camera", "Needs Detached third-person camera."),
     ("detached-camera-weapon-out", "detached-camera", "Needs Detached third-person camera."),
