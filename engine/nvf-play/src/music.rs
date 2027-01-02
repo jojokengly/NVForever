@@ -48,14 +48,17 @@
 //!   [observed: the record and its file; hypothesis: that the death plays it, by its
 //!   name]. No music plays while the player is dead; alive again, the place's music
 //!   comes back [design].
-//! - **The Pip-Boy radio** (`crate::radio::Radio::pipboy_playing`): while it plays a
-//!   station the place's music (and its outgoing crossfades) is turned down to silence
-//!   over [`RADIO_FADE`] ([`mix_tracks`]); it plays on unheard, so when the radio stops
-//!   it fades back in where it has got to. Only what the mixer hears changes: the
-//!   player's volume, SetMusicState's pause and the layers are left as they are. Battle
-//!   music (a battle loop, a dungeon set's battle stem) and the music scripts ask for
-//!   keep their level; incidental phrases are not changed [hypothesis: observer check
-//!   266; #3311].
+//! - **The Pip-Boy radio** (`crate::radio::Radio::quiets_music`): while it is on and tuned
+//!   neither the place's music nor a battle's is heard; switched off, the place's track
+//!   starts from its beginning [`RADIO_BACK`] later [observed: own run p320; #11473]. What
+//!   plays fades out over [`RADIO_FADE`] at most; battle intros and outros and incidental
+//!   phrases are quiet too, and the music scripts ask for, the death's and the level-up's
+//!   play on [design].
+//! - **A mod's radio source heard from inside it** (`crate::radio::Radio::pipboy_playing`)
+//!   turns the place's music (and its outgoing crossfades) down to silence over
+//!   [`RADIO_FADE`] ([`mix_tracks`]); it plays on unheard and fades back in where it has got
+//!   to. Battle music (a battle loop, a dungeon set's battle stem) and the music scripts
+//!   ask for keep their level [design].
 //! - **Co-op** (`crate::coop_audio`): a marker's set is the one the session's seed picks
 //!   for it, and the place's music starts at the shared clock's point in its files, so
 //!   the players in one place hear the same music at the same point [design]. Battle,
@@ -397,19 +400,22 @@ pub fn hold_layers(wanted: [bool; 3], playing: [bool; 3], on_since: [f32; 3], mi
     [0, 1, 2].map(|k| wanted[k] || (playing[k] && now - on_since[k] < min_on))
 }
 
-/// Seconds the place's music takes to fade out under the Pip-Boy radio, and to come
-/// back after it [design].
+/// Seconds the place's music takes to fade out under a radio, and to come back where it
+/// has got to after a mod's source [design].
 const RADIO_FADE: f32 = DEFAULT_FADE;
+/// Seconds after the Pip-Boy radio is switched off until the place's track starts, from
+/// its beginning [observed: own run p320, about 3 s, seen once].
+const RADIO_BACK: f32 = 3.0;
 
-/// The share of its level each layer of a track keeps under the Pip-Boy radio: the
+/// The share of its level each layer of a track keeps under a radio: the
 /// place's music (`place`: a location or dungeon set or the cell's or worldspace's music
 /// type) is turned down to `duck` (1 with the radio off, 0 under it, eased over
 /// [`RADIO_FADE`]), except a dungeon set's battle stem (`dungeon`: its third layer),
 /// which keeps its level as battle music does; the stem comes and goes by its own fade,
 /// so a battle starting or ending under the radio blends, while the explore and
 /// suspense stems stay down. A battle set's loop and the music scripts ask for (`place`
-/// false) keep theirs [hypothesis: observer check 266; #3311, a player's report that the
-/// music should stop while the radio is on].
+/// false) keep theirs [design: a mod's source; under the Pip-Boy radio no battle track
+/// plays, [`play`]].
 pub fn radio_share(place: bool, dungeon: bool, duck: f32) -> [f32; 3] {
     let duck = duck.clamp(0.0, 1.0);
     match (place, dungeon) {
@@ -554,9 +560,11 @@ pub struct Music {
     battle: Battle,
     /// The player is dead: no music plays.
     dead: bool,
-    /// The Pip-Boy radio plays a station: the place's music is turned down
-    /// ([`radio_share`]).
+    /// The Pip-Boy radio is on, or a mod's source is heard from inside it: the place's
+    /// music is turned down ([`radio_share`]).
     radio: bool,
+    /// When the Pip-Boy radio last quieted the music (real seconds).
+    radio_last: Option<f32>,
     /// How much of the place's music the Pip-Boy radio leaves, 0-1, and the end of its
     /// fade last logged.
     duck: f32,
@@ -613,6 +621,7 @@ impl Default for Music {
             battle: Battle::default(),
             dead: false,
             radio: false,
+            radio_last: None,
             duck: 1.0,
             duck_logged: 1.0,
             incidental: None,
@@ -1023,7 +1032,7 @@ fn play(
     state: Res<State<PlayState>>,
     mut assets: ResMut<Assets<LayeredMusic>>,
     (main_menu, intro): (Option<Res<crate::main_menu::MainMenu>>, Option<Res<crate::intro::Intro>>),
-    (tweaks, shared): (Option<Res<crate::tweaks::TweakSettings>>, Option<Res<crate::coop_audio::SharedAudio>>),
+    (tweaks, shared, radio): (Option<Res<crate::tweaks::TweakSettings>>, Option<Res<crate::coop_audio::SharedAudio>>, Option<Res<crate::radio::Radio>>),
     sfx: Option<Res<crate::sfx::Sfx>>,
     minigames: Option<Res<crate::minigame_hooks::MinigameState>>,
     sinks: Query<&AudioSink, With<MusicSound>>,
@@ -1037,6 +1046,11 @@ fn play(
     let hour = game_hour(&sim);
     let front = in_front(main_menu.as_deref(), intro.as_deref(), minigames.as_deref());
     let audible = settings.play && settings.volume > 0.0 && !front;
+    // The Pip-Boy radio: no music of the place or a battle while it is on and just after.
+    if radio.is_some_and(|r| r.quiets_music) {
+        music.radio_last = Some(now);
+    }
+    let radio_quiet = music.radio_last.is_some_and(|t| now - t < RADIO_BACK);
 
     let was_paused = music.paused;
     // SetMusicState [documented: SetMusicState]: 1 pauses what plays, 2 resumes it; 0
@@ -1257,22 +1271,22 @@ fn play(
         b.intro_at = None;
         let s = b.stinger_set.and_then(|s| places.forms.sets.get(&s));
         info!("music: battle over, {:.1} s after it began", now - b.since);
-        if audible && stinger(&mut sounds, s.and_then(|s| s.outro), "outro", s.and_then(|s| s.edid.as_deref()).unwrap_or("?")) {
+        if audible && !radio_quiet && stinger(&mut sounds, s.and_then(|s| s.outro), "outro", s.and_then(|s| s.edid.as_deref()).unwrap_or("?")) {
             music.stingers += 1;
         }
     }
     if music.battle.intro_at.is_some_and(|t| now >= t) {
         music.battle.intro_at = None;
         let s = music.battle.stinger_set.and_then(|s| places.forms.sets.get(&s));
-        if audible && stinger(&mut sounds, s.and_then(|s| s.intro), "intro", s.and_then(|s| s.edid.as_deref()).unwrap_or("?")) {
+        if audible && !radio_quiet && stinger(&mut sounds, s.and_then(|s| s.intro), "intro", s.and_then(|s| s.edid.as_deref()).unwrap_or("?")) {
             music.stingers += 1;
         }
     }
     let battle_set = music.battle.set.and_then(|s| places.forms.sets.get(&s));
     let recovering = !music.battle.active && battle_set.is_some_and(|s| music.battle.ended.is_some_and(|e| now - e < s.times[2].max(0.0)));
 
-    // What is wanted: the battle loop, silence while a battle set recovers, else the
-    // place's music.
+    // What is wanted: nothing under the Pip-Boy radio, the battle loop, silence while a
+    // battle set recovers, else the place's music.
     let battle_loop = music.battle.active && battle_set.is_some_and(|s| now >= music.battle.since + s.times[0].max(0.0));
     let place = |music: &mut Music| -> Option<Wanted> {
         let from_marker = at.zip(controller).and_then(|((m, distance), c)| {
@@ -1285,7 +1299,7 @@ fn play(
             wanted_type(places.forms.music.get(&of_cell.or_else(of_world)?)?)
         })
     };
-    let wanted = if music.dead {
+    let wanted = if music.dead || radio_quiet {
         None
     } else if battle_loop {
         battle_set.map(wanted_battle)
@@ -1313,6 +1327,9 @@ fn play(
             old.target = [0.0; 3];
             if let Some(w) = wanted.as_ref().filter(|w| matches!(w.key, Key::Battle(_))) {
                 old.fade = old.fade.min(w.fade);
+            }
+            if radio_quiet {
+                old.fade = old.fade.min(RADIO_FADE);
             }
             info!("music: {} fades out", old.name);
             music.leaving.push(old);
@@ -1347,7 +1364,7 @@ fn play(
     }
 
     // Incidental phrases where nothing plays.
-    let silent = music.current.is_none() && !music.battle.active && !recovering && !music.dead;
+    let silent = music.current.is_none() && !music.battle.active && !recovering && !music.dead && !radio_quiet;
     match region.and_then(|r| Some((r.form_id, places.forms.sets.get(&r.incidental?)?))).filter(|_| silent && in_game) {
         Some((r, set)) => {
             let day = incidental_day(hour);
@@ -1397,10 +1414,10 @@ type Screens<'a> = (Option<Res<'a, crate::main_menu::MainMenu>>, Option<Res<'a, 
 
 /// Each frame after [`play`]: the tracks' fades moved on and their levels handed to the
 /// mixer, at the player's volume, the conversation tweak and, for the place's music
-/// (outgoing crossfades too), its share under the Pip-Boy radio (`radio_share`): while
-/// the radio plays a station (`crate::radio::Radio::pipboy_playing`) it is turned down,
-/// plays on unheard, and fades back in where it has got to when the radio stops.
-/// Tracks that have faded out are let go.
+/// (outgoing crossfades too), its share under a radio (`radio_share`): while the Pip-Boy
+/// radio is on or a mod's source is heard from inside it
+/// (`crate::radio::Radio::pipboy_playing`) it is turned down. Under a source it plays on
+/// unheard, and fades back in where it has got to after it. Tracks that have faded out are let go.
 #[allow(clippy::too_many_arguments)]
 fn mix_tracks(
     mut commands: Commands,
@@ -1695,7 +1712,7 @@ impl Plugin for MusicPlugin {
             .add_audio_source::<CodemodMultiStemMusic>()
             .add_systems(Startup, init)
             // Its stingers are sound effects: before sfx plays them (crate::sfx::SfxSet).
-            .add_systems(Update, (cues.after(crate::PlaySet::Scripts), script_markers, play.after(crate::PlaySet::Activation), mix_tracks, sync_codemod_music_stems).chain().before(crate::sfx::SfxSet))
+            .add_systems(Update, (cues.after(crate::PlaySet::Scripts), script_markers, play.after(crate::PlaySet::Activation).after(crate::radio::sync_codemod_radio_stations), mix_tracks, sync_codemod_music_stems).chain().before(crate::sfx::SfxSet))
             .add_systems(Last, (release_files, report));
         crate::settings::add_setting(
             app,
@@ -1994,7 +2011,82 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A dungeon set under the radio: a battle brings its battle stem in by the stem's
+    /// Under the Pip-Boy radio nothing of the place's or a battle's music plays, intro and
+    /// outro included; [`RADIO_BACK`] after it the place's track starts anew.
+    #[test]
+    fn the_pipboy_radio_quiets_the_place_and_battles() {
+        const ROOM: u32 = 0x500;
+        let dir = std::env::temp_dir().join(format!("nvf-music-quiet-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vfs = Arc::new(fnv_vfs::Vfs::open(&dir, &[]).unwrap());
+        let schema = fnv_nif::Schema::load_dir(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/nif")).unwrap();
+        let set = |form_id, kind| MediaSet { form_id, kind, tracks: [const { None }; 6], enabled: 1, intro: Some(20), outro: Some(21), ..Default::default() };
+        let mut places = AudioPlaces::default();
+        places.forms.sets = [(7, set(7, MediaSetKind::Location)), (8, set(8, MediaSetKind::Battle))].into();
+        places.forms.controllers = [(2, audio::MediaController { form_id: 2, night_start_hour: 24.0, location: vec![7], battle: vec![8], ..Default::default() })].into();
+        places.audio.insert(Space::Interior(ROOM), vec![marker(1000.0)]);
+        let mut app = App::new();
+        app.init_resource::<Assets<LayeredMusic>>()
+            .init_resource::<Music>()
+            .init_resource::<MusicCues>()
+            .init_resource::<MusicSettings>()
+            .init_resource::<crate::radio::Radio>()
+            .add_message::<PlaySound>()
+            .insert_resource(places)
+            .insert_resource(State::new(PlayState::Playing))
+            .insert_resource(Time::<Real>::default())
+            .insert_resource(Location { world: 0x3C, interior: Some(ROOM) })
+            .insert_resource(SimState::over_placed([]))
+            .insert_resource(Player { heading: 0.0, pitch: 0.0, eye_height: 64.0, feet: [0.0; 3], body_eye: None, body_view: None, placed: None })
+            .insert_resource(nvf_assets::GameData::new(vfs, Arc::new(schema)))
+            .insert_resource(PlayWorld(crate::PlayData {
+                lo: Box::leak(Box::new(fnv_esm::LoadOrder::new(&[]).unwrap())),
+                schema: Box::leak(Box::default()),
+                index: Box::leak(Box::default()),
+                world: 0x3C,
+                interior: Some(ROOM),
+                eye: [0.0; 3],
+                heading_deg: 0.0,
+                pitch_deg: 0.0,
+                auto_walk: 0.0,
+                start_at_cell_spot: false,
+                packages: false,
+            }))
+            .add_systems(Update, (play, mix_tracks).chain());
+        let place = Some(Key::Set { set: 7, night: false });
+        // What plays after `secs` with the radio and a battle on or not.
+        let after = |app: &mut App, secs: u32, radio: bool, combat: bool| {
+            let mut r = app.world_mut().resource_mut::<crate::radio::Radio>();
+            (r.quiets_music, r.pipboy_playing) = (radio, radio);
+            app.world_mut().resource_mut::<MusicCues>().combat = combat;
+            for _ in 0..secs * 10 {
+                app.world_mut().resource_mut::<Time<Real>>().update_with_duration(Duration::from_millis(100));
+                app.update();
+            }
+            app.world().resource::<Music>().current.as_ref().map(|t| t.key)
+        };
+        let count = |app: &App| {
+            let m = app.world().resource::<Music>();
+            (m.started, m.battles, m.battle_sets, m.stingers)
+        };
+        assert_eq!(after(&mut app, 5, false, false), place);
+        assert_eq!(after(&mut app, 4, true, false), None, "under the radio");
+        assert!(app.world().resource::<Music>().leaving.is_empty(), "faded out");
+        assert_eq!(after(&mut app, 10, true, true), None, "in a fight");
+        assert_eq!(after(&mut app, 10, true, false), None, "after it");
+        assert_eq!(count(&app), (1, 1, 0, 0), "no battle loop, intro or outro");
+        assert_eq!(after(&mut app, 2, false, false), None, "just switched off");
+        assert_eq!(after(&mut app, 2, false, false), place);
+        assert_eq!(count(&app), (2, 1, 0, 0), "the place's track anew");
+        // Switched on in a battle: its loop goes too; off in one, it comes.
+        assert_eq!(after(&mut app, 5, false, true), Some(Key::Battle(8)));
+        assert_eq!(after(&mut app, 4, true, true), None);
+        assert!(app.world().resource::<Music>().leaving.is_empty(), "the battle loop faded out");
+        assert_eq!(after(&mut app, 4, false, true), Some(Key::Battle(8)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A dungeon set under a mod's source: a battle brings its battle stem in by the stem's
     /// own fade, the explore stem stays down, and the battle's end fades the stem out
     /// again, in the current track and in an outgoing crossfade alike.
     #[test]

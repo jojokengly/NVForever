@@ -1,4 +1,4 @@
-//! The Pip-Boy radio through a travel's loading screen (#8039): [`play`] run over the real
+//! The Pip-Boy radio through a travel's loading screen (#8039) and the Esc menu (#11473): [`play`] run over the real
 //! [`LoadingPlugin`] and the sound output without a device.
 
 use super::*;
@@ -579,9 +579,9 @@ fn a_line_ending_behind_the_screen_waits_for_the_world() {
 }
 
 /// A save loading or the return to the main menu (a cover, a travel's screen turned into
-/// one), and the Esc menu, hold the Pip-Boy as they hold every radio.
+/// one) holds the Pip-Boy as it holds every radio; the music stays quiet under it.
 #[test]
-fn a_cover_and_the_pause_menu_hold_the_pipboy() {
+fn a_cover_holds_the_pipboy() {
     let (mut app, _files) = app();
     travel(&mut app, Some(ROOM));
     app.world_mut().write_message(CoverRequest { to: None });
@@ -590,15 +590,85 @@ fn a_cover_and_the_pause_menu_hold_the_pipboy() {
     step(&mut app, 0.1, 10);
     assert_eq!(paused(app.world(), PIPBOY), Some(true));
     assert_eq!(clock(&app), held_at);
-    assert!(!app.world().resource::<Radio>().pipboy_playing);
+    assert!(app.world().resource::<Radio>().quiets_music);
     app.world_mut().write_message(Uncover);
     step(&mut app, 0.1, 3);
     assert_eq!(paused(app.world(), PIPBOY), Some(false));
+}
+
+/// The Esc menu: the Pip-Boy's very sound goes on, the clock with it to the line's end;
+/// a placed radio is held. Under the main menu the Pip-Boy is held too.
+#[test]
+fn the_pipboys_song_goes_on_in_the_esc_menu() {
+    let (mut app, _files) = app();
+    let (song, other, from) = (entity(&app, PIPBOY), entity(&app, OTHER_PLACED), clock(&app));
+    let other_into = into(&app, OTHER.0);
+    app.insert_resource(Paused(true));
+    for _ in 0..20 {
+        step(&mut app, 0.1, 1);
+        assert_eq!((entity(&app, PIPBOY), paused(app.world(), PIPBOY)), (song, Some(false)));
+        assert!(app.world().resource::<Radio>().quiets_music);
+    }
+    assert!((clock(&app) - from - 2.0).abs() < 1e-6);
+    assert_eq!((entity(&app, OTHER_PLACED), paused(app.world(), OTHER_PLACED)), (other, Some(true)));
+    assert!((into(&app, OTHER.0) - other_into).abs() < 1e-6, "its programme stands still");
+    app.insert_resource(Paused(false));
+    step(&mut app, 0.1, 1);
+    assert_eq!((entity(&app, PIPBOY), paused(app.world(), PIPBOY)), (song, Some(false)));
+    assert_eq!((entity(&app, OTHER_PLACED), paused(app.world(), OTHER_PLACED)), (other, Some(false)));
+
+    // The line ends in the menu: silent, its end waits; the music still does not come.
+    app.insert_resource(Paused(true));
+    step(&mut app, 1.0, 60);
+    assert!((clock(&app) - 40.0).abs() < 1e-6, "the clock stops at the line's end: {}", clock(&app));
+    assert!(app.world().resource::<Radio>().quiets_music);
+
+    let (mut app, _files) = self::app();
+    let mut menu = crate::main_menu::MainMenu::default();
+    menu.open = true;
+    app.insert_resource(menu);
     app.insert_resource(Paused(true));
     step(&mut app, 0.1, 1);
     let held_at = clock(&app);
     step(&mut app, 0.1, 10);
     assert_eq!((paused(app.world(), PIPBOY), clock(&app)), (Some(true), held_at));
+}
+
+/// On and tuned to a station received is what quiets the music: a station saying nothing
+/// and the poker table do not bring it back; off, out of reception, or with no sound it
+/// plays. A Pip-Boy a save left on quiets it before the stations are read.
+#[test]
+fn the_pipboy_quiets_the_music_while_it_is_on_and_tuned() {
+    let (mut app, _files) = app();
+    let quiet = |app: &mut App| {
+        step(app, 0.1, 1);
+        let r = app.world().resource::<Radio>();
+        assert_eq!(r.quiets_music, r.pipboy_playing, "no mod's source here");
+        r.quiets_music
+    };
+    let turn = |app: &mut App, on: bool| app.world_mut().resource_mut::<ScriptState>().rt.as_mut().unwrap().game.radio.pipboy.on = on;
+    assert!(quiet(&mut app));
+    let p = Programme { wait_until: 1e9, ..Default::default() };
+    app.world_mut().resource_mut::<Radio>().programmes.insert(OURS.0, p);
+    step(&mut app, 1.0, 30);
+    assert!(entity(&app, PIPBOY).is_none() && quiet(&mut app), "a station saying nothing");
+    app.insert_resource(TableStation(Some(OTHER.0)));
+    assert!(quiet(&mut app), "at the poker table");
+    app.insert_resource(TableStation(None));
+    app.world_mut().resource_mut::<SfxSettings>().volume = 0.0;
+    assert!(!quiet(&mut app), "no sound");
+    app.world_mut().resource_mut::<SfxSettings>().volume = 1.0;
+    turn(&mut app, false);
+    assert!(!quiet(&mut app), "off");
+    turn(&mut app, true);
+    assert!(quiet(&mut app));
+    let mast = app.world_mut().resource_mut::<Radio>().outdoors.replace((WORLD, [0.0; 3]));
+    assert!(!quiet(&mut app), "out of reception");
+    app.world_mut().resource_mut::<Radio>().outdoors = mast;
+    app.world_mut().remove_resource::<RadioPlaces>();
+    assert!(quiet(&mut app), "the stations not read yet");
+    turn(&mut app, false);
+    assert!(!quiet(&mut app));
 }
 
 /// Where the station is not received any more it falls silent, behind the screen too.
