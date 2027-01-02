@@ -616,7 +616,7 @@ fn file_in(dir: &Path, name: &str) -> Option<PathBuf> {
 /// A QSettings bool: `true`/`false`, or MO2's numeric spelling (a `settings.ini` edited by
 /// hand may hold either) [documented: Qt QSettings writes bools as `true`/`false`; observed:
 /// MO2's profiles hold those] [hypothesis: `1`/`0` from a hand edit].
-fn bool_value(v: &str) -> bool {
+pub(crate) fn bool_value(v: &str) -> bool {
     matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes")
 }
 
