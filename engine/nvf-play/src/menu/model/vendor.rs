@@ -74,12 +74,16 @@ impl Reservation {
     }
 }
 
-fn line((base, at, mods): Units, count: i32) -> Line {
-    Line { base: base.0, count, data: ItemData { condition: at.map(f32::from_bits), mods, ..Default::default() } }
+/// Wire `Line` (`ItemData`) carries no `equipment_id`, so identified units cannot be serialized.
+fn line((base, at, mods, equipment_id): Units, count: i32) -> Option<Line> {
+    if equipment_id.is_some() {
+        return None;
+    }
+    Some(Line { base: base.0, count, data: ItemData { condition: at.map(f32::from_bits), mods, ..Default::default() } })
 }
 
 fn units(l: &Line) -> Units {
-    (FormId(l.base), l.data.condition.map(f32::to_bits), l.data.mods)
+    (FormId(l.base), l.data.condition.map(f32::to_bits), l.data.mods, None)
 }
 
 fn add(inv: &mut Inventory, l: &Line) -> Option<()> {
@@ -97,8 +101,13 @@ impl Counter {
         if self.side != Side::Container || !self.ready {
             return "Waiting for the vendor's stock".into();
         }
+        if t.offered.iter().any(|side| side.keys().any(|u| u.3.is_some())) {
+            return "Identified items cannot be traded with a shared vendor".into();
+        }
         let Ok(paid) = i32::try_from(t.paid()) else { return "Trade too large".into() };
-        let mut lines: Vec<_> = t.offered[0].iter().map(|(&u, &n)| line(u, n)).collect();
+        let Some(mut lines) = t.offered[0].iter().map(|(&u, &n)| line(u, n)).collect::<Option<Vec<_>>>() else {
+            return "Identified items cannot be traded with a shared vendor".into();
+        };
         let mut pocket = player.clone();
         let mut held = Reservation::default();
         if paid == i32::MIN || (paid < 0 && !held.pay(&mut pocket, t.caps, -paid)) {
@@ -107,8 +116,13 @@ impl Counter {
         for (&u, &n) in &t.offered[1] {
             if pocket.count_at(u.0, units_pick(&u)) < n { return "The item is gone".into(); }
             for (e, count) in pocket.take_at(u.0, n, units_pick(&u)) {
+                if e.equipment_id.is_some() {
+                    return "Identified items cannot be traded with a shared vendor".into();
+                }
                 held.hold(u.0, e, count);
-                let mut l = line(u, -count);
+                let Some(mut l) = line(u, -count) else {
+                    return "Identified items cannot be traded with a shared vendor".into();
+                };
                 let Ok(magazine) = e.magazine.map(u16::try_from).transpose() else { return "Unsupported magazine".into() };
                 l.data.magazine = magazine;
                 l.data.owner = e.owner.map(|o| o.0);
@@ -117,7 +131,7 @@ impl Counter {
         }
         // Refuse an unrepresentable payout or delivery before the host commits.
         let mut room = BTreeMap::new();
-        for (&(item, _, _), &count) in &t.offered[0] {
+        for (&(item, _, _, _), &count) in &t.offered[0] {
             let total = room.entry(item).or_insert_with(|| pocket.count(item));
             let Some(next) = total.checked_add(count) else { return "Trade too large".into() };
             *total = next;
@@ -190,7 +204,7 @@ impl MenuModel {
 
     pub fn vendor_stock(&self) -> (i32, Vec<Line>) {
         let caps = self.trade.as_ref().map_or(0, |t| t.purse[0]);
-        (caps, self.list(Side::Container).rows.iter().map(|r| line(r.units(), r.count)).collect())
+        (caps, self.list(Side::Container).rows.iter().filter_map(|r| line(r.units(), r.count)).collect())
     }
 
     /// Replace the screen's remote column only. A script refresh or a category change
@@ -256,10 +270,10 @@ impl MenuModel {
                     return None;
                 }
                 // The selected groups are already held. Aggregate only the events.
-                for ((item, _, _), count) in sales {
+                for ((item, _, _, _), count) in sales {
                     out.sold.push(Sale { item, seller: PLAYER, buyer: stock, count });
                 }
-                for ((item, _, _), count) in purchases {
+                for ((item, _, _, _), count) in purchases {
                     out.sold.push(Sale { item, seller: merchant, buyer: PLAYER, count });
                 }
                 // If a script filled a destination stack since acceptance, keep
@@ -335,6 +349,7 @@ fn commit(world: &mut World<'_>, t: &Trade, lines: &[Line], paid: i32) -> Option
     let mut goods = Vec::new();
     let mut loose = Vec::new();
     for (&u, &n) in &t.offered[0] {
+        if u.3.is_some() { return None; }
         let mut left = n;
         for holder in std::iter::once(&t.stock).chain(&t.also_from) {
             if left == 0 { break; }
@@ -343,8 +358,8 @@ fn commit(world: &mut World<'_>, t: &Trade, lines: &[Line], paid: i32) -> Option
             }
             let inv = stores.get_mut(holder)?;
             for (e, count) in inv.take_at(u.0, left, units_pick(&u)) {
-                if e.equipped { return None; }
-                let mut l = line(u, count);
+                if e.equipped || e.equipment_id.is_some() { return None; }
+                let mut l = line(u, count)?;
                 l.data.owner = e.owner.map(|o| o.0);
                 l.data.magazine = e.magazine.map(u16::try_from).transpose().ok()?;
                 if !l.data.in_bounds() { return None; }
@@ -352,14 +367,14 @@ fn commit(world: &mut World<'_>, t: &Trade, lines: &[Line], paid: i32) -> Option
                 left -= count;
             }
         }
-        if left > 0 && u.1.is_none() && u.2 == 0 {
+        if left > 0 && u.1.is_none() && u.2 == 0 && u.3.is_none() {
             for r in owned_loose(world, t.merchant) {
                 let s = world.get(r).ok()?;
-                if s.base != u.0 { continue; }
+                if s.base != u.0 || s.extra.equipment_id.is_some() { continue; }
                 let have = s.count.max(1);
                 let take = have.min(left);
                 loose.push((r, have - take));
-                goods.push(line(u, take));
+                goods.push(line(u, take)?);
                 left -= take;
                 if left == 0 { break; }
             }

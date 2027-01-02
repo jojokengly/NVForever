@@ -3177,7 +3177,7 @@ fn row_key_all_matches_indexed_keys_for_duplicates_references_and_ysi_folders() 
     let row = |item: u32, at: Option<f32>, mods: u8, folder: Option<FolderRow>, reference: Option<FormId>| Row {
         item: FormId(item), at, name: format!("Item {item}"), count: 1, weight: None, value: None,
         kind: None, equipped: false, quest: false, condition: None, icon: None, price: None,
-        bartered: false, loaded: false, dim: false, mods, mods_value: 0, folder, reference, live: false, source: None, ysi: None,
+        bartered: false, loaded: false, dim: false, mods, mods_value: 0, folder, reference, live: false, source: None, ysi: None, equipment_id: None,
     };
     let rows = vec![
         row(1, None, 0, None, None),
@@ -3534,6 +3534,92 @@ fn duplicate_same_condition_copies_with_equipment_id_stay_apart_and_pick_own_cop
     let dropped = inv.dropped.last().copied().expect("a dropped reference");
     assert_eq!(w.peek(dropped).unwrap().extra.equipment_id, Some(key_a));
     assert_eq!(rows_of(&inv, Side::Player), vec![(2, None, false, false)]);
+}
+
+#[test]
+fn shared_vendor_omits_identified_host_stock_and_rejects_identified_guest_sales() {
+    use fnv_sim::inventory::Extra;
+    use nvf_coop::vendor::{Body, Vendor};
+    let f = fixture();
+    let mut host = World::new(&f.forms, &f.refs, SimConfig::default());
+    let mut guest = World::new(&f.forms, &f.refs, SimConfig::default());
+    let host_key = [0xA1; 16];
+    let guest_key = [0xB2; 16];
+
+    // Host Cash Box already holds one untagged Varnish Rifle; add an identical tagged copy.
+    host.add_item_extra(FormId(BOX_REF), FormId(RIFLE), 1, Extra { equipment_id: Some(host_key), ..Extra::default() }).unwrap();
+    let host_menu = barter(&mut host);
+    assert_eq!(host_menu.list(Side::Container).rows.iter().filter(|r| r.item == FormId(RIFLE)).count(), 2);
+
+    // Remote vendor stock omits the tagged copy and offers only the untagged copy.
+    let (caps, stock) = host_menu.vendor_stock();
+    let rifle_lines: Vec<_> = stock.iter().filter(|l| l.base == RIFLE).collect();
+    assert_eq!(rifle_lines.len(), 1);
+    assert_eq!(rifle_lines[0].count, 1);
+
+    // Guest buys the offered untagged rifle cleanly; host's tagged copy stays untouched.
+    guest.add_item(PLAYER, FormId(CAPS), 500).unwrap();
+    let mut screen = barter(&mut guest);
+    screen.wait_for_vendor();
+    screen.show_vendor(caps, &stock, None);
+    screen.refresh(&mut guest).unwrap();
+    assert_eq!(screen.list(Side::Container).rows.iter().filter(|r| r.item == FormId(RIFLE)).count(), 1);
+    select(&mut screen, Side::Container, "Varnish Rifle");
+    screen.apply(&mut guest, Command::One);
+    screen.apply(&mut guest, Command::Accept);
+    let buy_order = screen.vendor_request().expect("untagged host stock can be purchased").clone();
+    let (goods, _) = barter(&mut host).settle_vendor(&mut host, &buy_order, None).unwrap();
+    let buy_grant = Vendor { body: Body::Granted(goods), ..buy_order };
+    screen.vendor_answer(&mut guest, &buy_grant).unwrap();
+    assert_eq!(count(&mut host, BOX_REF, RIFLE), 1);
+    assert_eq!(host.inventory_mut(FormId(BOX_REF)).unwrap().count_at(FormId(RIFLE), Pick::row_unit(Some(1.0), 0, Some(host_key))), 1);
+    assert_eq!(host.inventory_mut(FormId(BOX_REF)).unwrap().count_at(FormId(RIFLE), Pick::row_unit(Some(1.0), 0, None)), 0);
+    assert_eq!(count(&mut guest, 0x14, RIFLE), 1);
+
+    // Guest already holds one untagged Pistol; add an identical tagged copy.
+    guest.add_item_extra(PLAYER, FormId(PISTOL), 1, Extra { equipment_id: Some(guest_key), ..Extra::default() }).unwrap();
+    let (caps, stock) = barter(&mut host).vendor_stock();
+    screen.show_vendor(caps, &stock, None);
+    screen.refresh(&mut guest).unwrap();
+
+    let select_pistol = |m: &mut MenuModel, id: Option<[u8; 16]>| {
+        let i = m
+            .list(Side::Player)
+            .rows
+            .iter()
+            .position(|r| r.item == FormId(PISTOL) && r.equipment_id == id)
+            .expect("pistol row for requested copy");
+        m.focus = Side::Player;
+        m.selected[Side::Player as usize] = i;
+    };
+
+    // Selling the tagged copy is rejected before reservation: inventory untouched, no wire request.
+    select_pistol(&mut screen, Some(guest_key));
+    screen.apply(&mut guest, Command::One);
+    screen.apply(&mut guest, Command::Accept);
+    assert!(screen.vendor_request().is_none(), "identified guest sale must not emit a wire request");
+    assert_eq!(screen.status.as_deref(), Some("Identified items cannot be traded with a shared vendor"));
+    assert_eq!(count(&mut guest, 0x14, PISTOL), 2);
+    assert_eq!(guest.inventory_mut(PLAYER).unwrap().count_at(FormId(PISTOL), Pick::row_unit(Some(1.0), 0, Some(guest_key))), 1);
+    assert_eq!(guest.inventory_mut(PLAYER).unwrap().count_at(FormId(PISTOL), Pick::row_unit(Some(1.0), 0, None)), 1);
+
+    // Clearing the rejected offer and selling the identical untagged copy succeeds and preserves the tagged copy.
+    screen.invalidate_vendor_offer();
+    screen.refresh(&mut guest).unwrap();
+    select_pistol(&mut screen, None);
+    screen.apply(&mut guest, Command::One);
+    screen.apply(&mut guest, Command::Accept);
+    let sell_order = screen.vendor_request().expect("untagged guest copy produces a wire request").clone();
+    assert_eq!(count(&mut guest, 0x14, PISTOL), 1, "only the untagged copy is reserved");
+    assert_eq!(guest.inventory_mut(PLAYER).unwrap().count_at(FormId(PISTOL), Pick::row_unit(Some(1.0), 0, Some(guest_key))), 1);
+    assert_eq!(guest.inventory_mut(PLAYER).unwrap().count_at(FormId(PISTOL), Pick::row_unit(Some(1.0), 0, None)), 0);
+    let (goods, _) = barter(&mut host).settle_vendor(&mut host, &sell_order, None).unwrap();
+    let sell_grant = Vendor { body: Body::Granted(goods), ..sell_order };
+    let applied = screen.vendor_answer(&mut guest, &sell_grant).unwrap();
+    assert_eq!(applied.sold, [Sale { item: FormId(PISTOL), seller: PLAYER, buyer: FormId(BOX_REF), count: 1 }]);
+    assert_eq!(count(&mut host, BOX_REF, PISTOL), 1);
+    assert_eq!(count(&mut guest, 0x14, PISTOL), 1);
+    assert_eq!(guest.inventory_mut(PLAYER).unwrap().count_at(FormId(PISTOL), Pick::row_unit(Some(1.0), 0, Some(guest_key))), 1);
 }
 
 /// #9207: the Command Extender's switches start as the menus always were: counts shown,
