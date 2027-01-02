@@ -1,0 +1,19 @@
+[[scenario]]
+name = "pipboy-quest-chosen-twice"
+source = "#10773 [design]: the active quest chosen again in the Pip-Boy's Quests list leaves no quest active; nothing picks one until the player does or a quest shows an objective (docs/spec-notes/pipboy.md §5.3). In the original it stays active [observed: p58d_active_quest_9935]"
+note = "VCG02's objective at 9 s is the one quest, picked as the newest running one. The click at 17 s leaves none active, over a closing and reopening; the click at 27 s makes it active again. The click's point is tiles-data-quests'"
+areas = ["ui", "menus", "pipboy", "quests"]
+paths = ["engine/nvf-play/src/pipboy/data.rs", "crates/fnv-game/src/functions/ui.rs"]
+env = { NVF_PLAY_AIDS_FROM_SCRIPTS = "0", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_SCRIPT = "9:objective:VCG02:3", NVF_PLAY_TEST_PIPBOY = "12:open,13:page=data,14:tab=2,17:click=200:150,20:close,23:open,27:click=200:150,29:close", NVF_PLAY_TEST_TILE_MENUS = "MapMenu", NVF_PLAY_TEST_SHOTS = "18.5:pipboy_no_active_quest.png,28.5:pipboy_active_quest_again.png" }
+args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--hour", "12", "--size", "1280x720"]
+run_seconds = 32
+order = [[
+  { re = 'quest targets: evaluating (?!no quest)', label = "the quest's markers are on" },
+  { re = 'pipboy data: no active quest \(.* chosen again\)', label = "the click on the active quest" },
+  { text = "quest targets: evaluating no quest", label = "its markers go" },
+  { re = 'pipboy data: active quest ', label = "a click after a reopening makes it active" },
+  { re = 'quest targets: evaluating (?!no quest)', label = "and the markers are back" },
+]]
+expect = [
+  { text = "quest targets: evaluating no quest", max = 2, label = "nothing turned a quest on in between" },
+]

@@ -2,7 +2,7 @@
 name = "tree-distance-row"
 source = "[design, #3016] docs/design/layer3.md §2.2 (distant trees; engine/nvforever/src/treelod.rs, draw_distance.rs): the settings page's Tree distance slider, a part of the distant LOD's far limit (125,000 units), goes to 0.08 while the game runs at Goodsprings noon and the distant tree billboards' reach drops from --tree-distance's 40,000 units to 10,000 at once, then to the full part and 125,000, beyond the flag, without a rendering or validation error; the exit's distant LOD line still counts trees"
 areas = ["renderer", "settings"]
-paths = ["engine/nvforever/src/treelod.rs", "engine/nvforever/src/draw_distance.rs", "engine/nvforever/src/settings.rs", "crates/nvf-settings-layout/src/lib.rs"]
+paths = ["engine/nvforever/src/treelod.rs", "engine/nvforever/src/draw_distance.rs", "engine/nvf-platform/src/settings.rs", "engine/nvforever/src/platform_rows.rs", "crates/nvf-settings-layout/src/lib.rs"]
 env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "10:14", NVF_PLAY_TEST_SETTINGS = "11:tree-distance=0.08,12.5:tree-distance=1" }
 args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--hour", "12"]
 run_seconds = 20

@@ -2,7 +2,7 @@
 name = "settings-resume-pipelines"
 source = "[design] #1820 pipeline portion: graphics-enhanced.md section 3; resume 0.5 seconds after AA/AO edits, keeping the pause menu until fresh pipeline samples settle (loading-pipelines-start covers the start's gate)"
 areas = ["renderer", "graphics", "settings"]
-paths = ["engine/nvf-play/src/graphics_resume.rs", "engine/nvf-play/src/pause.rs", "engine/nvf-play/src/settings.rs", "engine/nvforever/src/settings.rs", "engine/nvforever/src/pipeline_gate.rs"]
+paths = ["engine/nvf-play/src/graphics_resume.rs", "engine/nvf-play/src/pause.rs", "engine/nvf-play/src/settings.rs", "engine/nvf-platform/src/settings.rs", "engine/nvforever/src/platform_rows.rs", "engine/nvforever/src/pipeline_gate.rs"]
 env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "10:11.5", NVF_PLAY_TEST_SETTINGS = "11:anti-aliasing=1,11:ambient-occlusion=Quality" }
 args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--hour", "12", "--graphics", "vanilla", "--msaa", "1", "--sun-shadows"]
 run_seconds = 32

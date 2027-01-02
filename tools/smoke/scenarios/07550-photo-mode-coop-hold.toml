@@ -2,7 +2,7 @@
 name = "photo-mode-coop-hold"
 source = "#5226 photo mode must freeze only the photographer's own view in co-op (poses, particles, faces, water, wind, clouds, sky) while the shared world goes on, and go live on close (docs/design/photo-mode.md)"
 areas = ["ui", "coop"]
-paths = ["engine/nvf-play/src/photo_mode.rs", "engine/nvforever/src/view_hold.rs", "engine/nvforever/src/sky.rs"]
+paths = ["engine/nvf-play-photo/src/photo_mode.rs", "engine/nvforever/src/view_hold.rs", "engine/nvforever/src/sky.rs"]
 env = { NVF_PLAY_TEST_GOTO = "1:-68375:4800:8600", NVF_PLAY_TEST_PHOTO = "10:open-coop,11:orbit=60,12:shot,15:close" }
 args = ["--cell", "Goodsprings", "--play", "--pos=-68375,4800,8700"]
 run_seconds = 18

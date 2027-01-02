@@ -1,0 +1,65 @@
+{
+  "schema": "nvf.nvse.probe.catalog/1",
+  "catalog_id": "itr_coca",
+  "description": "Clean-room live FNV 1.4.0.525 + ITR NVSE 2.3.0 black-box probe for CenterOnCellAlt and coca.",
+  "game_version": "Fallout: New Vegas 1.4.0.525 (040020D0)",
+  "xnvse_version": "6.4.9",
+  "official_masters": [
+    "FalloutNV.esm",
+    "DeadMoney.esm",
+    "HonestHearts.esm",
+    "OldWorldBlues.esm",
+    "LonesomeRoad.esm",
+    "GunRunnersArsenal.esm",
+    "CaravanPack.esm",
+    "ClassicPack.esm",
+    "MercenaryPack.esm",
+    "TribalPack.esm"
+  ],
+  "extender_versions": {
+    "JIP LN NVSE": "57.30 (5730)",
+    "ITR NVSE": "2.3.0 (20300)"
+  },
+  "batches": [
+    {
+      "id": "itr_coca",
+      "title": "ITR CenterOnCellAlt and coca",
+      "extender": "ITR NVSE 2.3.0",
+      "required_plugins": [
+        "jip_nvse.dll",
+        "itr-nvse.dll"
+      ],
+      "probes": [
+        {
+          "id": "itr_coca_pre",
+          "bucket": "A",
+          "extender": "ITR NVSE 2.3.0",
+          "required_plugins": [
+            "jip_nvse.dll",
+            "itr-nvse.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": true,
+          "requires_fixture": false,
+          "requires_isolated_staging": true,
+          "spec_file": "docs/spec-notes/ext-itr.md",
+          "spec_line": 696,
+          "functions_tested": [
+            "CenterOnCellAlt",
+            "coca"
+          ],
+          "claim": "Live ITR 2.3.0 returns 1 for CenterOnCellAlt and coca on unknown cell names and on a valid cell name (bad1=1 bad2=1 ok1=1); live arrival is untested.",
+          "expected": "bad1=1 bad2=1 ok1=1",
+          "script_lines": [
+            "int rBad1 = CenterOnCellAlt \"NoSuchCellProbe\"",
+            "int rBad2 = coca \"NoSuchCellProbe\"",
+            "int rOk1 = CenterOnCellAlt \"GSProspectorSaloonInterior\"",
+            "PrintToConsole \"PROBE|itr_coca_pre|bad1=%g bad2=%g ok1=%g\" rBad1 rBad2 rOk1"
+          ],
+          "wait_ticks_after": 20
+        }
+      ]
+    }
+  ]
+}

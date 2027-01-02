@@ -118,3 +118,42 @@ fn follow_coverage_in_place_edit_and_asset_modified_invalidate_settled_readiness
         "in-place follow_coverage edit must invalidate settled_state and re-run acknowledgement",
     );
 }
+
+/// The coverage changes and goes back before a walk over more clones than one frame's
+/// budget has ended: every clone ends with the coverage it went back to (#10554).
+#[test]
+fn a_coverage_that_goes_back_during_a_walk_reaches_every_clone() {
+    let mut blends = Assets::<NifBlendMaterial>::default();
+    let cache = SurfaceCache::default();
+    let surface = crate::terrain_surface::PublishedSurface { coverage: 511, ..default() };
+    let mut variants = Variants::default();
+    let clones: Vec<_> = (0..20)
+        .map(|_| {
+            let clone = blends.add(enabled_material(&NifMaterial::default(), parse("24:status").unwrap(), &surface));
+            variants.publications.insert(clone.id(), surface.clone());
+            clone
+        })
+        .collect();
+    variants.surfaces.insert(publication_key(&surface), (surface, None));
+    let cover = |variants: &mut Variants, coverage: u32| {
+        variants.publications.values_mut().chain(variants.surfaces.values_mut().map(|(p, _)| p)).for_each(|p| p.coverage = coverage);
+    };
+    let with = |blends: &Assets<NifBlendMaterial>, coverage: u32| {
+        clones.iter().filter(|c| blends.get(*c).unwrap().extension.mesh_terrain_origin.z == coverage as f32).count()
+    };
+    follow_coverage(&cache, &mut variants, &mut blends, 8);
+    assert_eq!(with(&blends, 511), 20);
+    // A cell is left, and entered again a frame later, with 8 of the 20 changed.
+    cover(&mut variants, 255);
+    assert_eq!(follow_coverage(&cache, &mut variants, &mut blends, 8), 8);
+    assert_eq!(with(&blends, 255), 8);
+    cover(&mut variants, 511);
+    for _ in 0..3 {
+        follow_coverage(&cache, &mut variants, &mut blends, 8);
+    }
+    assert_eq!(with(&blends, 511), 20, "no clone keeps the coverage of the walk that was cut short");
+    // Left for good, the walk ends over the frames it needs.
+    cover(&mut variants, 255);
+    let walked: Vec<usize> = (0..4).map(|_| follow_coverage(&cache, &mut variants, &mut blends, 8)).collect();
+    assert_eq!((walked, with(&blends, 255)), (vec![8, 8, 4, 0], 20));
+}

@@ -67,6 +67,11 @@ A statement is one script function call, spelled as script source spells it:
     design: `<line> >> <value>` / `<line> >> ran` reply format]. Bare declarations with
     no initializer (`int x`) reply `<line> >> ran`. Compile-mode selection happens before
     execution so a failing host call is never retried.
+  - A FormID in front of a dot (`104f0a.SetActorTiltAngle y 20`, `0x104f0a.…`,
+    `00104f0a.…`, a reference made during play too) names that reference here as it does
+    for the commands above; a console local or an Editor ID of the same spelling wins. A
+    name that is neither replies `unresolved name: <name>` (#10629) [design]. Scripts in
+    mods keep the compiler's own rules.
   - `eval <expression>` remains supported and shares the same persistent console locals
     and formatting: numbers, forms, quoted strings, and a bounded preview of up to 16
     array entries (nested arrays by ID) [design: 16-entry preview cap and non-recursive
@@ -103,12 +108,12 @@ Console commands of its own:
 | `help` | how lines are written |
 | `help <text>` | search every record: functions, then records (FormID, record type, Editor ID, name) whose name or Editor ID contains the text; see below |
 | `prid <reference>` | select the reference |
-| `coc <cell>` | travel to the cell's COC spot (`player::safe::cell_spot`: COCMarkerHeading, else XMarker, else a door arrival; an exterior cell with none of them, such as Novac, its centre on the land or water as `cow` [hypothesis], #9268); interior or exterior cell by Editor ID or FormID |
+| `coc <cell>` | travel to the cell's COC spot (`player::safe::cell_spot`: COCMarkerHeading, else XMarker, else a door arrival; an exterior cell with none of them, such as Novac, its centre on the land or water as `cow` [hypothesis], #9268; a spot outdoors more than 1000 units under the land is taken straight up to the land or water there [design], #9615); interior or exterior cell by Editor ID or FormID |
 | `cow <world> <x> <y>` (`CenterOnWorld`), `coe <x> <y>` (`CenterOnExterior`) | travel to the exterior cell at grid square (x, y) of the worldspace named (Editor ID or FormID), or of the current one for `coe` (inside an interior, the one last walked in) [documented: GECK wiki]; arriving at the cell's centre on its landscape (no landscape: the worldspace's default land height; water above it: its surface) [hypothesis: where in the cell is undocumented], settled by the arrival rule; a square the worldspace has no cell at prints `No exterior cell at …` |
 | `tgm` | god mode on or off while no script runs (with scripts running it is ToggleGodMode, below) |
 | `cls`, `clear` | empty the scrollback |
 | `repl`, `repl on`, `repl off`, `repl vars`, `repl reset` | toggle OBScript REPL mode (`REPL>` prompt; same as `Ctrl+Space`), turn it on or off, list persistent session locals (`repl vars`), or clear them and release their `string_var`/`array_var` handles (`repl reset`) [design: NVForever's own] |
-| `tcg [radius]` (ToggleCollisionGeometry) | the collision view: every physics collider's outline drawn as lines, coloured by kind (terrain, static, keyframed, dynamic awake and asleep, characters, hit volumes, ragdolls, gore, triggers), within the radius of the camera (3000 game units unless given); again: off. The original's command for a colour-coded view of collision geometry [documented: Fallout Wiki "Fallout: New Vegas console commands", GECK wiki ToggleCollisionGeometry]; not in the function catalogue, so the console handles the word itself; our colours, by kind not by modelled layer [design]. At start: `NVF_COLLISION_VIEW=1` or `=<radius>`. Log: `console: Collision geometry on (within … units of the camera)` / `off`, then `collision view: <n> segments …`. Details: docs/spec-notes/physics.md §9 |
+| `tcg [radius]` (ToggleCollisionGeometry) | the collision view: every physics collider's outline drawn as lines, coloured by kind (terrain, static, keyframed, dynamic awake and asleep, characters, hit volumes, ragdolls, gore, triggers), within the radius of the camera (3000 game units unless given); again: off. The original's command for a colour-coded view of collision geometry [documented: GECK wiki, Category:Designer Debug Tools]; not in the function catalogue, so the console handles the word itself; our colours, by kind not by modelled layer [design]. At start: `NVF_COLLISION_VIEW=1` or `=<radius>`. Log: `console: Collision geometry on (within … units of the camera)` / `off`, then `collision view: <n> segments …`. Details: docs/spec-notes/physics.md §9 |
 
 ## Console-only functions
 
@@ -155,7 +160,7 @@ it asks through `Game::console_requests`, which the console carries out. Wording
 | `Show <global>` (`tst`) | a global's value by Editor ID [documented: GECK wiki Show, "special or global variable"]; the special ones (`GameHour`, `GameDaysPassed`, `TimeScale`) are globals of the masters [observed: FalloutNV.esm GLOB] |
 | `PersistentRefCount` (`prc`) | how many persistent references there are [documented: the catalogue's summary]: placed ones flagged persistent or in a persistent group, and the player, those deleted left out; references made while playing are not counted [hypothesis] |
 | `TestRaceSexTerimnal` (the catalogue's spelling) | the race menu, as ShowRaceMenu [documented: the catalogue's summary] |
-| `ClearScreenBlood` | the blood on the screen goes, as ClearScreenSplatter: the scripts' splats and the player's hurts are one layer here (nvf-play `screen_splatter`) [documented: the catalogue's summary] |
+| `ClearScreenBlood` | the blood on the screen goes: the scripts' splats, as ClearScreenSplatter, and the player's hurts too, which that function leaves (nvf-play `screen_splatter`) [documented: the catalogue's summary] |
 | `clr` | as `cls` [documented: GECK wiki Clr] |
 | `rbat`, `rbat <file>` | starts (or cancels) recording the console's statements, then writes them to the file for `bat`; up to 20 [documented: GECK wiki Rbat]; later ones not kept [hypothesis]. The file is a plain name in NVForever's folder (`Documents\My Games\NVForever`), `.txt` added without an extension; never a path, so nothing is written elsewhere [design] |
 | `SetConsoleOuputFile <file>` (`scof`, the catalogue's spelling) | every console line from then on, typed and printed, is added to the file, appended when it exists [documented: GECK wiki SetConsoleOuputFile]; in NVForever's folder as `rbat`'s, not the game's, where the original writes [design]; `scof` without a name stops it |
@@ -186,8 +191,11 @@ the named ordinary lateral-clearance source handlers, or the engine's own words 
 `AdvLevel`, `bat`) and that no
 master script calls are counted by `console::unhandled_unused`. The test
 `registered_names_are_catalogue_console_commands` pins the two numbers: **33** in the
-wiki's "Console Functions" category, **90** others. Implementing one lowers a number
+wiki's "Console Functions" category, **53** others. Implementing one lowers a number
 there; a catalogue update that adds one raises it. Sorted (2026-10-31):
+
+A selected actor's LoopGroup uses the same numbered script dispatch as PlayGroup.
+The count and optional flag follow the group (activators.md §5, hypothesis).
 
 **Console functions players use**: all built (`cow`, `coe`, `saq`, `rdf`, `rat`, `zap`,
 `slpm`, `bat`, `tfow`, `temo`, `tlik`, `MFG`, `plm`, `clm`, `s1st`, `SetVel`; in the
@@ -207,7 +215,10 @@ menu words `delete`, `depth`, `front`, `iso`, `reload`, `stack`,
 `use`, `usz`, `visible` [hypothesis for each: from its catalogue summary; revisit one
 when a player or a capture campaign asks for it].
 
-**The other 75 before #5258** are script functions no master calls, many listed by the wiki as
+`TriggerHUDShudder` is accepted by name as a no-op in both scripts and the console,
+matching original FNV 1.4.0.525 ([HUD spec](../spec-notes/hud.md#triggerhudshudder)).
+
+**The other functions** are script functions no master calls, many listed by the wiki as
 unused in New Vegas (`ModPCSkill`, `GetFactionReaction`, …) or as conditions with an opcode
 (`GetGold`, …). `GetCurrentWeatherPercent`, `IsSnowing`,
 `IsPleasant` and `IsCloudy` now read the reported weather sample and are no longer
@@ -217,14 +228,18 @@ engine word. The expected source census was 33/90, then 33/85; 33/77 since #3615
 (2026-11-23) registered eight base-game functions players' games call (SameFaction,
 SameSex, HasFriendDisposition, GetFatiguePercentage, GetTimeDead, GetLastHitCritical,
 GetIsObjectType, GetVampire); 33/76 since #3787 registered SameSexAsPC; 33/75 since
-`ModScale` was wired through `functions::objects::handles_source` and `console::registry`. All four console controls,
+`ModScale` was wired through `functions::objects::handles_source` and `console::registry`, and 33/73 before #5258 since `DuplicateAllItems` was wired through `functions::items::handles_source` and `console::registry`. All four console controls,
 including that census, passed in hosted checkout `098f6d07` (parents `72b385a5`,
 `c7aa2c76`; [run](https://github.com/LootJunkieAzza/NVForever/actions/runs/44168232041)).
 The two independent #5258 registrations, GetWindSpeed and GetIsPlayableRace, each
 lower the other-functions count by one, as do GetArmorRatingUpperBody (#5444),
 GetWalkSpeed (#6306), ChallengeLocked (#5605), and IsContinuingPackagePCNear (#7376).
 IsActorEvil (#6397) and SameFactionAsPC (#8788) lower it by one too, and SameRace,
-SameRaceAsPC and GetPCIsClass (#9047) by three.
+SameRaceAsPC and GetPCIsClass (#9047) by three. `SetRigidBodyMass` lowers it
+by one through the named object and console handlers. Its command-map opcode
+0x1156 resolves to the same named call (see [physics](../spec-notes/physics.md#scripted-reference-mass)).
+`DuplicateNPCStats` (0x114F) and `LoopGroup` (0x1014) each lower the other-functions count by one more.
+`TriggerHUDShudder` (#10321) lowers it by one as a script and console no-op.
 Earlier partial results remain recorded in PR #2772. Native
 encoding remains unmeasured: [player source commands](../spec-notes/player-source-commands.md). Thirteen that Fallout 3's scripts call came
 off the list on 2026-11-03 (`functions::fo3`, Tale of Two Wastelands), and fourteen more
@@ -239,8 +254,23 @@ list is what the test prints (`cargo test -p fnv-game --lib registered_names --
 Each is a function of the table, typed by name or alias, and prints its new state
 (`Collision off`, `Grass on`, …) instead of a value. The game switches its own
 (`fnv_game::functions::toggles::Toggles`); the engine switches the rest
-(`console::replies`, nvforever's `console_toggles.rs`). They are not saved: a load
-starts with the game's toggles on [design].
+(`console::replies`, nvforever's `console_toggles.rs`). A toggle lasts until the game is
+closed, through loads and the main menu, and is not saved [observed: spec-notes/console-toggles.md]. Our
+load and our return to the main menu start the program again, so the toggles in force go to
+the new run on its command line (`--console-toggles`, `engine/nvf-play/src/console_carry.rs`) and are switched again
+once the save is restored, or when a new game begins [hypothesis: the original's New after
+the main menu was not measured for toggles]. Left out: `tscr` [design: the new run still has
+its scripts' start to do]. The God Mode Off on
+Load tweak still ends god mode at a load.
+
+Not saved holds for the toggles that are also rows
+of the settings page (`tgm`, `tg`, `ToggleLODLand`, `ToggleNavmesh`, `tlik`, `Con_TFIK`):
+changing another row writes every row to `NVForever.ini`, but such a row is written as it
+was before the console switched it, until the player changes it on the page or presses
+Defaults there
+(`settings::keep_saved`). One exception: `tgm` turning god mode off also takes a saved
+`god-mode=1` out of the file (`settings::save_off`), so the next start does not bring it back
+[design].
 
 | Command | What it does |
 |---|---|

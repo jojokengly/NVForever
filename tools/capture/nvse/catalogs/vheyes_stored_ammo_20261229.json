@@ -1,0 +1,129 @@
+{
+  "schema": "nvf.nvse.probe.catalog/1",
+  "catalog_id": "vheyes-stored-ammo-20261229",
+  "description": "Clean-room isolated-staging black-box probe of VHeyes NVSE 2.2 GetStoredAmmoRounds, GetStoredClip, GetStoredAmmoType, and GetStoredAmmo across bare, non-weapon, NPC, unequipped, equipped, and post-unequip weapon inventory references.",
+  "game_version": "Fallout: New Vegas 1.4.0.525 (040020D0)",
+  "xnvse_version": "6.4.9",
+  "official_masters": [
+    "FalloutNV.esm",
+    "DeadMoney.esm",
+    "HonestHearts.esm",
+    "OldWorldBlues.esm",
+    "LonesomeRoad.esm",
+    "GunRunnersArsenal.esm",
+    "CaravanPack.esm",
+    "ClassicPack.esm",
+    "MercenaryPack.esm",
+    "TribalPack.esm"
+  ],
+  "extender_versions": {
+    "VHeyes NVSE": "2.2 (22)",
+    "JIP LN NVSE": "57.30 (5730)",
+    "lStewieAl's Tweaks": "10.00 (1005)"
+  },
+  "batches": [
+    {
+      "id": "vheyes_stored_ammo_20261229",
+      "title": "VHeyes NVSE 2.2 Stored Ammo Getters",
+      "extender": "xNVSE 6.4.9 + JIP LN 57.30 + lStewieAl's Tweaks 10.00 + VHeyes NVSE 2.2",
+      "required_plugins": [
+        "jip_nvse.dll",
+        "nvse_stewie_tweaks.dll",
+        "vheyes-nvse.dll"
+      ],
+      "probes": [
+        {
+          "id": "vh_sa_01_stored_ammo_lifecycle",
+          "bucket": "A",
+          "extender": "xNVSE 6.4.9 + JIP LN 57.30 + lStewieAl's Tweaks 10.00 + VHeyes NVSE 2.2",
+          "required_plugins": [
+            "jip_nvse.dll",
+            "nvse_stewie_tweaks.dll",
+            "vheyes-nvse.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": true,
+          "requires_fixture": false,
+          "requires_isolated_staging": true,
+          "spec_file": "docs/spec-notes/ext-vheyes.md",
+          "spec_line": 99,
+          "functions_tested": [
+            "GetStoredAmmoRounds",
+            "GetStoredClip",
+            "GetStoredAmmoType",
+            "GetStoredAmmo"
+          ],
+          "claim": "Verify GetStoredAmmoRounds/GetStoredClip and GetStoredAmmoType/GetStoredAmmo return -1/0 on unprefixed SetGameMainLoopCallback (PlayerREF) calls, explicit Player/NPC/door refs, never-equipped player weapon inventory ref, and NPC-equipped weapon inventory ref; across two Stewie INI runs (toggling [Tweaks] bRememberWeaponAmmos=1 vs 0 without overriding [Remember Weapon Ammos] bIncludeCount, so Stewie's Tweaks default bIncludeCount=1 applied), return stored clip count and ammo FormID on the player weapon inventory ref while equipped and after unequipping when bRememberWeaponAmmos=1, and -1/0 throughout when bRememberWeaponAmmos=0.",
+          "expected": "Unprefixed/non-weapon/pre-equip/NPC return -1 and 0 in both runs; with bRememberWeaponAmmos=1 (and default bIncludeCount=1; no separate bIncludeCount=0 run), player weapon inventory ref returns 12 and 00004241 both while equipped and after unequipping; with bRememberWeaponAmmos=0, player weapon inventory ref returns -1 and 0 throughout.",
+          "script_lines": [
+            "ref rDoc = GetFormFromMod \"FalloutNV.esm\" \"104C0F\"",
+            "ref rDoor = GetFormFromMod \"FalloutNV.esm\" \"103E61\"",
+            "ref r10 = GetFormFromMod \"FalloutNV.esm\" \"434F\"",
+            "ref rA10 = GetFormFromMod \"FalloutNV.esm\" \"4241\"",
+            "int iRb = GetStoredAmmoRounds",
+            "int iCb = GetStoredClip",
+            "int iTb0 = (GetStoredAmmoType == 0)",
+            "int iAb0 = (GetStoredAmmo == 0)",
+            "int iRp = Player.GetStoredAmmoRounds",
+            "int iRd = rDoc.GetStoredAmmoRounds",
+            "int iRdr = rDoor.GetStoredAmmoRounds",
+            "Player.AddItem r10 1 1",
+            "Player.AddItem rA10 24 1",
+            "array_var aP0 = Player.GetInvRefsForItem r10",
+            "ref rP0 = aP0[0]",
+            "int iPreR = rP0.GetStoredAmmoRounds",
+            "int iPreT0 = (rP0.GetStoredAmmoType == 0)",
+            "rDoc.AddItem r10 1 1",
+            "rDoc.AddItem rA10 24 1",
+            "rDoc.EquipItem r10 0 1",
+            "Player.EquipItem r10 0 1",
+            "PrintToConsole \"PROBE|vh_sa_01_stored_ammo_lifecycle|bare=%g,%g,z=%g,%g|non=%g,%g,%g|pre=%g,z=%g\" iRb iCb iTb0 iAb0 iRp iRd iRdr iPreR iPreT0"
+          ],
+          "extra_steps": [
+            {
+              "suffix": "equipped",
+              "wait_ticks": 3,
+              "script_lines": [
+                "ref rDoc = GetFormFromMod \"FalloutNV.esm\" \"104C0F\"",
+                "ref r10 = GetFormFromMod \"FalloutNV.esm\" \"434F\"",
+                "array_var aP1 = Player.GetInvRefsForItem r10",
+                "ref rP1 = aP1[0]",
+                "int iReq = rP1.GetStoredAmmoRounds",
+                "int iCeq = rP1.GetStoredClip",
+                "ref rTeq = rP1.GetStoredAmmoType",
+                "ref rAeq = rP1.GetStoredAmmo",
+                "int iTeq0 = (rTeq == 0)",
+                "int iAeq0 = (rAeq == 0)",
+                "array_var aD1 = rDoc.GetInvRefsForItem r10",
+                "ref rD1 = aD1[0]",
+                "int iDR = rD1.GetStoredAmmoRounds",
+                "int iDT0 = (rD1.GetStoredAmmoType == 0)",
+                "PrintToConsole \"PROBE|vh_sa_01b_equipped|ir=%g,%g,z=%g,%g,id=%z,%z|doc=%g,z=%g\" iReq iCeq iTeq0 iAeq0 (GetFormIDString rTeq) (GetFormIDString rAeq) iDR iDT0",
+                "Player.UnequipItem r10 0 1"
+              ]
+            },
+            {
+              "suffix": "unequipped",
+              "wait_ticks": 3,
+              "script_lines": [
+                "ref r10 = GetFormFromMod \"FalloutNV.esm\" \"434F\"",
+                "array_var aP2 = Player.GetInvRefsForItem r10",
+                "ref rP2 = aP2[0]",
+                "int iRun = rP2.GetStoredAmmoRounds",
+                "int iCun = rP2.GetStoredClip",
+                "ref rTun = rP2.GetStoredAmmoType",
+                "ref rAun = rP2.GetStoredAmmo",
+                "int iTun0 = (rTun == 0)",
+                "int iAun0 = (rAun == 0)",
+                "int iPun = Player.GetStoredAmmoRounds",
+                "int iPtun0 = (Player.GetStoredAmmoType == 0)",
+                "PrintToConsole \"PROBE|vh_sa_01c_unequipped|ir=%g,%g,z=%g,%g,id=%z,%z|pl=%g,z=%g\" iRun iCun iTun0 iAun0 (GetFormIDString rTun) (GetFormIDString rAun) iPun iPtun0"
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

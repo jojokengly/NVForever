@@ -12,7 +12,7 @@
 //! each frame by [`tick`] (docs/spec-notes/hud-bars.md). Not built: the texture sizes read
 //! from the files. The script-variable and UDF values are `crate::nvse_sup7`'s. The
 //! rotation traits are written into the tiles but the tile renderer turns no tile yet
-//! (`engine/nvf-play/src/tiles/layout.rs`), so HudBarSetRotation shows nothing until it
+//! (`engine/nvf-ui/src/tiles/layout.rs`), so HudBarSetRotation shows nothing until it
 //! does.
 
 use crate::game::Game;
@@ -149,7 +149,7 @@ pub struct Situation {
     /// IsInCombat's answer for the player (`awareness::is_in_combat`).
     pub combat: bool,
     /// Aiming down the sights or the scope: the sights up as the engine tells it
-    /// (`nvse_jip2::PlayerTold::sights_up`), not while blocking with a melee weapon or
+    /// (`ext_state::nvse_jip2::PlayerTold::sights_up`), not while blocking with a melee weapon or
     /// while a reload holds the sights down [design: the engine's sights-up test].
     pub aiming: bool,
     pub weapon_out: bool,
@@ -559,7 +559,7 @@ pub fn apply(g: &mut Game, i: usize) -> bool {
         set(ui, "x", Value::Num(e.x));
         set(ui, "y", Value::Num(e.y));
         // The Text's size is its string's unless one was set (the layout measures a text
-        // without a `width` or `height`, `engine/nvf-play/src/tiles/layout.rs`); the
+        // without a `width` or `height`, `engine/nvf-ui/src/tiles/layout.rs`); the
         // pictures take theirs, 0 until set [design].
         if k != 2 || e.width > 0.0 {
             set(ui, "width", Value::Num(e.width));

@@ -136,7 +136,22 @@ screen's height):
   0.0316 and has no exponent, so the page's default 1.5 is used [observed].
 - **Discount** [documented: GECK wiki ShowBarterMenu]: `ShowBarterMenu 50` makes the
   merchant sell at half and buy at one and a half of the normal prices; the parameter is
-  -100 to 100. It is applied after the limits [hypothesis].
+  -100 to 100. **The discount comes first, then the limits** [observed: capture job
+  `p53f_discount_prices_7355`, 2026-12-24, Chet's menu opened by script, prices read from
+  screenshots, #7355]: bought = value × max(1, (1.55 − 0.45 × skill / 100) × (1 − D / 100)),
+  sold = value × min(1, (0.45 + 0.45 × skill / 100) × (1 + D / 100)). A discount vendor so
+  never sells below an item's value nor buys above it, as a player had reported
+  (R-GKMZ93AD); a surcharge (D below 0) goes past the normal price. The prices
+  seen, as multiples of the item's value (whole caps on the screen), at Barter 87:
+
+  | Item | D 0 | D 50 | D -50 |
+  |---|---|---|---|
+  | bought: `ModNV357RevolverLongBarrel` | 1.16 | 1 | 1.74 |
+  | sold: `PreordArmorVault13Armored` | 0.84 | 1 | 0.41 |
+
+  At Barter 27 and D 20 the two were 1.14 and 0.69. JIP's `GetBarterPriceMult` returns the
+  multiplier without the discount [observed: the same job]. Ours does the same since
+  #9878 (`engine/nvf-play/src/menu/barter.rs`).
 - **The merchant's goods and caps** are its merchant container's (the XMRC of its
   reference) [observed: Chet's `VendorContainerChet` holds his stock and two vendor caps
   lists of 300; his own inventory holds a few items and pocket change]. The merchant's
@@ -170,13 +185,26 @@ screen's height):
   Accept is refused when the player has too few caps [hypothesis; the wording is ours:
   "You don't have enough caps."]. A sale beyond the merchant's caps goes through at the
   caps it holds, and the figure shows that amount [observed 2026-11-06: section 9].
-- **Quest items** cannot be sold [documented: GECK wiki Category:Items]; they are not
-  listed [hypothesis].
-- **Keys (`KEYM`)** are not listed on either side of the barter menu (#3432)
-  [hypothesis: issue #3432 reports that keys do not appear in barter in the original
-  engine; not yet captured with a parity probe. Excluded from both player and merchant
+- **Quest items** cannot be sold [documented: GECK wiki Category:Items]; the player's are
+  not listed [observed in the original: job `p69c_quest_item_bought_10010`, a MISC with
+  the Quest Item flag beside an ordinary ashtray that was listed]. A merchant's are listed
+  and bought like its other goods, by name under Misc and in the list of everything
+  [observed in the original: jobs `p69a` to `p69c`, #10010: `VNovacSouvenirKeyMisc`
+  0x00090B7F, a MISC with the Quest Item flag whose OnAdd turns it into a key, in Cliff
+  Briscoe's merchant container; at a price above the item's own value]. Nothing moves until Accept.
+  A bought item's OnAdd runs with the menu open, and what it gives and takes shows in the
+  lists at once [observed: same job; within two frames of Accept the MISC was in neither
+  inventory, the player had the key 0x00090B7E, and neither was in the player's list].
+- **Keys (`KEYM`)** are not listed on either side of the barter menu (#3432) [observed in
+  the original for a merchant's stock under Misc: job `p69d_key_in_stock_10010`, the key
+  0x00090B7E in Cliff Briscoe's container; hypothesis for the list of everything, which was
+  not scrolled that far, and for a key of some value (this one is worthless). Excluded from both player and merchant
   lists regardless of item value or Quest Item flag; keys remain listed in the Pip-Boy
   inventory (`Keyring` folder) and in container/pickpocket menus].
+- **What a script adds to a merchant's container** is offered though the container's cell
+  was never loaded: it joins the base's own stock (`vendor_added_stock_tests.rs`, #10010).
+  Keys in a merchant's stock are logged as barter opens (`MenuModel::unlisted_stock`)
+  [design].
 - **Restocking** on two days of the week [documented: "Merchant Restocking"] is the
   simulation's (`fnv-sim` merchant restock days), not the menu's.
 - **The menu's code** for `MenuMode` is 1053 [hypothesis: the GECK wiki's list as
@@ -200,8 +228,26 @@ screen's height):
   on the row (barter: chooses one unit for the trade, or takes it back; container: takes
   or stores one), Shift and a click the whole stack [design: the original asks how many
   with its quantity menu, not built]. The keys are listed in `menu.rs`'s notes: the
-  hints' letters (A, X, R, E) as the screenshots show them, Esc and Tab to leave,
+  hints' letters (A, X, R, E) as the screenshots show them, Tab to leave too,
   `[` and `]` for the categories [design].
+- **Esc over the menus** (#8995) [design: owner request; what the original does is not
+  checked, observer check `docs/handoff/observer-checks/8995-menu-esc-pause.md`]. Esc (a
+  controller's Start) in the container or barter menu opens the pause menu over it, as in
+  the Pip-Boy (pipboy.md §6). The menu stays open under it as it was: the list with the
+  keys, each list's selected row and scroll, a "How many?" prompt with its amount, a
+  barter's items put up. Continue (or Esc on the pause menu's main page) goes back to it.
+  E (container) and X (barter) close the menus, and so do Tab and a controller's B, which
+  presses Esc in every menu: B is the controller's back button, Start its pause [design].
+  "How many?" is cancelled by E or B, no longer Esc. A barter over a conversation: the
+  pause menu opens over both, as over a conversation alone, and Continue goes back to the
+  barter with the conversation waiting under it. While the pause menu is open the menus'
+  keys, pointer and tiles take nothing. Save works from it, except over a conversation
+  (refused as in any conversation): the save has the world as it is, a barter's put-up
+  items not traded (the trade is the menu's alone until Accept) and no menu open; Continue
+  finds the trade as it was left. A load or the main menu closes the menu
+  (`nvf_play::pause::OverMenu`). Logged: `pause menu: open over the container|barter
+  menu, <where>` and `pause menu: back to the container|barter menu, <where>`, `<where>`
+  as `MenuModel::at` writes it (`"Refrigerator" container list, rows 2|0, first 0|0`).
 - The item's picture and its figures: the Pip-Boy ITEMS page's (pipboy.md §4–§5,
   `nvf_play::pipboy::items::info_of` and `tiles_in`, the same `item_stats_display.xml`)
   laid out in this menu's 530 × 120: DAM (weapons) or DT (armour), DPS over it, STR over
@@ -263,6 +309,17 @@ screen's height):
   `fnvtool dialogue lines --schema schemas/fnv --speaker GnGFitz <Data folder>
   FalloutNV.esm`. A Goodbye line whose end script opens a menu still ends the conversation
   at once; only the menu stays up.
+- **A begin script's trade waits for its line** (#9764). Of the 90 lines of FalloutNV.esm
+  whose result script calls ShowBarterMenu, 86 call it as they end and four as they begin:
+  Cliff Briscoe's 0x0008D08B, Torres's 0x0015FD06 and the White Glove vendor's 0x001584C6
+  and 0x001584C7 [observed: the owner's FalloutNV.esm, 2026-12-23]. The menu opens when the
+  line is over, once (`Game::open_held_barter`) [design]. Opened as the line began, it held
+  the line, which was then said after the menu closed [observed: `fnvtool dialogue talk` on
+  Cliff's shop; player report, #9764]. The end script of a Run Immediately line runs as
+  the line begins, so its trade waits as well; no trade opens when the merchant has died or
+  another menu is up by then [design]. The original's order is observer check
+  9764-barter-from-a-begin-script. A companion's inventory opens the same way
+  (OpenTeammateContainer; docs/design/followers.md §5, #10060).
 
 Not built: the BarterExit lines merchants say when the menu closes (GECK wiki Service Tab),
 the blur, the mods tile, the "Calculate Buy Price" perk entry point, repair at merchants. The
@@ -296,7 +353,7 @@ menus from their files: §8.
   Blake has 23, the merchant reference 0x000E6822 has 21 and Genaro (Freeside) 18;
   the other eight have one to four each.
 
-### 5.2 Containers an Allow Sell faction owns, or a script moved (#6167)
+### 5.2 Containers an Allow Sell faction owns, a script moved, or that are the shop's goods (#6167, #9608)
 
 - A FACT record's Allow Sell flag (DATA bit 0x200) means "vendors of the faction may
   sell items the faction owns" [documented: GECK Category:Factions;
@@ -327,23 +384,85 @@ menus from their files: §8.
   (`menu::model::owned_stock`, `fnv_game::Game::allow_sell_factions`):
   - owned by one of the merchant's factions with Allow Sell (`factions_of`, AddToFaction
     included) [documented: the flag, above]; or
-  - owned by the merchant (its base or its reference) and in a cell other than the one
-    the plugin places it in, that is, moved there by a script [hypothesis: this is how
-    the original reaches Mick's chest, which no Allow Sell faction owns while he lives].
-    The cell now is the reference's saved state and the placed cell is the plugin's, so
-    this holds after a save and load.
+  - owned by the merchant (its base or its reference) and either in a cell other than
+    the one the plugin places it in, that is, moved there by a script [hypothesis: this
+    is how the original reaches Mick's chest, which no Allow Sell faction owns while he
+    lives], or given to the merchant in place by a script's SetOwnership (its live
+    `extra.owner` differs from the plugin's XOWN), as Fallout 3's `HD01QuestScript`
+    (SCPT 0x0007C2D6) gives `MD01MerchRef` (REFR 0x0007C2D7) and `MD01MerchThemeRef`
+    (REFR 0x0007C2D8) to `MoiraBrown` (NPC_ 0x0002D3C0) in place [observed: Fallout3.esm,
+    SCPT 0x0007C2D6 read with fnvtool script decompile, REFR 0x0007C2D7 and 0x0007C2D8
+    with fnvtool esm decode, 2026-12-24]. The house items and themes reach her barter
+    only through those containers [hypothesis: no other route in the records]. Both the
+    cell and the owner now are the reference's saved state and their authored values are
+    the plugin's, so this holds after a save and load; or
+  - owned by the merchant and still in its placed cell, when the CONT record of the
+    merchant's stock container lists no items (no CNTO) and the owned container's base has
+    the Respawns flag (#9608) [hypothesis: such a shop's goods can only be in what it owns;
+    the two conditions are what the data below tells apart, not a rule seen in the
+    original: observer check 9608-owned-goods-in-place]. What scripts or sales put in the
+    stock since does not count. A merchant without a merchant container is not this case:
+    it trades from the container it owns (§5.3).
+    Accepted (owner decision 2026-12-22, #9622), Blake's boxes staying theft-only. In
+    FalloutNV.esm and its five add-ons the rule takes in one vendor, the Sink Central
+    Intelligence Unit: of the 86 placed actors with a merchant container, only its container's
+    record lists no items [observed: a read of every XMRC, XOWN and CNTO of the six files,
+    2026-12-24].
   - Rows of the same units are one row, with the stock's.
   - Buying takes the stock's units first, then these containers', then owned loose items.
   - What the player sells goes into the stock, and the caps are the stock's.
-- A container the merchant owns personally that is still where the plugin placed it is
+- The Sink Central Intelligence Unit is that last case [observed: `fnvtool esm decode` of
+  OldWorldBlues.esm, #9608, #9033]:
+  - Its merchant container `NVDLC03SinkVendorContainerREF` 0x0101543B has the base
+    `Footlocker01Empty` 0x0009874E, with no CNTO; scripts only add the upgrades to it.
+  - Its goods are in `NVDLC03SinkVendorOwnedContainerREF` 0x0100E30D (base
+    `NVDLC03SinkVendorContainer` 0x0100E30E, Respawns, 24 item entries), owned by its NPC_
+    0x0100F061, placed in The Sink and never moved.
+  - A script comment there says that vendors do not use the caps of owned containers, so
+    its authors expected the goods of one to be sold. That is evidence that the original
+    sells from an owned container in place, not of how far it goes.
+  - The goods come back as any respawning container's do: at the cell's reset, 72 hours
+    after the player left (simulation.md §3), not on the merchants' restock days, which
+    are for the containers XMRC names [hypothesis: for this container; the same check].
+- Any other container the merchant owns that is still where the plugin placed it is
   not sold from: taking from it stays a theft [hypothesis: maintainer decision
   2026-12-06 on #6193, until question 3 of observer check 6167-allow-sell-containers
   answers]. Blake's five stand boxes at the Crimson Caravan Company (owned by him, XOWN
   0x000F1863) are such containers [observed: smoke run of #6193 before the narrowing,
   `barter: 0x000F1866 also sells from 5 owned container(s)`]; he no longer sells them.
+  His merchant container `VendorContainerBlake` (CONT 0x000FD56C) lists goods of its own
+  [observed: fnvtool decode, #3350], so #9608's case leaves his boxes out.
 - [hypothesis] The reach is the merchant's cell, as for owned loose items (§5.1).
   Whether a vanilla shop's other owned containers count, and whether one in another cell
   does, is observer check `docs/handoff/observer-checks/6167-allow-sell-containers.md`.
+
+### 5.3 A vendor without a merchant container (#9777)
+
+- 97 speakers in FalloutNV.esm have a line that calls ShowBarterMenu. Of those whose
+  placed reference has no XMRC, two own a container with the Respawns flag that is placed
+  in their cell [observed: a parse of the owner's FalloutNV.esm, 2026-12-23]:
+
+  | vendor | container it owns (XOWN) | base |
+  |---|---|---|
+  | `SupplyOfficerContrerasREF` 0x000E5517 | 0x000E5516 | CONT 0x000E5519 |
+  | `DoctorKempREF` 0x000F3BD5 | `DoctorKempStoreREF` 0x000F3BD6 | CONT 0x000F3BC9 |
+
+  Both bases carry the vendors' container script (SCPT 0x0007D4E3) and the vendors' caps
+  (LVLI 0x0005D7FE). Dead Money, Honest Hearts, Old World Blues, Lonesome Road and Gun
+  Runners' Arsenal have no such vendor.
+- Such a vendor trades from that container as from a merchant container
+  (`menu::model::owned_shop`, `menu::merchant_stock`): it sells the goods in it, pays from
+  its caps, and what the player sells goes into it [hypothesis: the data gives the goods no
+  other use; observer check 9777-vendor-without-merchant-container]. Before, the vendor
+  itself was the stock, and Contreras had next to nothing to sell [observed: player report,
+  #9777].
+- It respawns with its cell, not on the merchants' restock days, which go by XMRC
+  [hypothesis: the same observer check].
+- The rule asks for the owner the plugin gives, so Contreras's stash (`ContrerasStashREF`
+  0x000F2482), which INFO 0x000FCD55 gives him at the end of his quest, is not that
+  container.
+- A vendor with a merchant container (Blake) is not touched by this: his stand boxes stay
+  theft-only (§5.2).
 
 ## 6. Looking at one
 
@@ -399,7 +518,9 @@ What NVForever does (`engine/nvf-play/src/menu/model.rs` `Quantity`, `look.rs`
 `spawn_quantity`): the prompt opens at the whole stack, goes from 1 to the stack, Ok does
 what asked with that many, Cancel (or closing) does nothing and leaves the menu open. Keys:
 Left/Right and the wheel ±1, Page Up/Down ±10, Home/End 1 and the stack, A/Enter/Space
-Ok, E/Esc Cancel [documented: A) and E); the rest ours]. While it is open the menu and the
+Ok, E/Esc Cancel [documented: A) and E); the rest ours]; over the container and barter
+menus Esc opens the pause menu over the prompt instead, and E or a controller's B cancel it
+(#8995, §5). While it is open the menu and the
 Pip-Boy take no other key. Shift (whole stack) and Shift + right click on the
 Pip-Boy's ITEMS page (drop the stack) still move the
 stack without asking [design]. Over the Pip-Boy the prompt is drawn centred on the window
@@ -424,11 +545,23 @@ fill (the tick picture tiled over the value's part of the meter: one picture, no
 per tick) and the amount's text. The words are the game strings `sHowMany`, `sOK`,
 `sCancel` and the key hints `sPCMenuHintA`/`E` (menu-xml.md §2.4; NVForever's own labels
 when the load order has none). A pointer click on OK, Cancel or an arrow does what the
-keys do; a press on the meter, held as it drags, sets the amount under the pointer; the
+keys do; a press on the meter, held as it drags, sets the amount under the pointer, by the
+meter tile's own place and width whatever kind of tile it is [design]: Vanilla UI Extension
+and Vanilla UI Plus make `QM_AmountMeter` a `<hotrect>`, which draws nothing itself
+[observed: the two mods' `quantity_menu.xml`]; the
 keys stay the ones above (the file's bindings act for a script's MenuTapKey and for the
 controller's buttons that stand in for no key). Smoke `tiles-quantity`,
 `tiles-container-quantity-alone`; the drop aid's
 `ask` now holds the prompt open until it is answered.
+
+**On a controller** (#10070) [observed: the reporter's play of the original, in the
+crafting, selling and transferring boxes]: the right trigger raises the amount by 25 % of
+the most that can be chosen and the left trigger lowers it by as much; the right bumper
+raises it by 10 % and the left bumper lowers it. NVForever does the same in every box: the
+item menus', the crafting menu's and a script's ShowQuantityMenu (`crate::menu::quantity_jump`,
+`model::quantity_share`). It rounds a share to the nearest unit, moves by at least one, and
+moves once a press [hypothesis: observer check 10070-how-many-on-a-controller]. The
+keyboard's Page Up and Page Down stay ten [design].
 
 ## 8. The container menu from its file (T15c)
 
@@ -547,7 +680,7 @@ What the tile path does with these, and where it differs:
   and R takes all, [design: `crate::menu`, tagged there as the owner's screenshot's "R)" and
   our own keys, no owner decision]; the file's A acts only for a script's MenuTapKey.
 - **The words on the tiles**: the hints come from the strings table, as every key hint of the
-  files does: Exit's `sPCMenuHintE` from the file, Take All's `sPCMenuHintR` written in code for
+  files does: Exit's `sPCMenuHintE` and Take All's `sPCMenuHintR`, both written in code for
   the key that works; a GMST wins, else `fnv_ui::strings::BUILT_IN`'s label in its bracket form
   (so not the original's or the hand-built menu's letter and bracket). The prompt over the menu
   reads the same way, from `QuantityMenu`'s file: `sPCMenuHintA` and `sPCMenuHintE` after `sOK`
@@ -602,7 +735,8 @@ What the tile path does with these, and where it differs:
   - DPS a card above DAM, no fade [owner]; the original's DPS stands in DAM's place, as the shots
     show.
   - Words: the hints, as above.
-  - DAM/DPS's fade, `_wheelmoved` and the marker's own drag traits are not built. The tile path's
+  - DAM/DPS's fade and `_wheelmoved` are not built. The pointer supplies marker drag traits
+    (menu-xml.md §3.2). The list model still sets the scroll value. The tile path's
     `ConditionMeter` and `CNDArrows` follow the numbers read (meter 104.67 wide, image the
     condition's part, arrows x 140.5 or 114.33, y 15, 16 x 20) and are not yet compared by eye:
     `tiles-container`'s `card_*` shots hold them (a weapon, armour, an aid item).
@@ -998,6 +1132,14 @@ unchanged, and physical-phone acceptance remains open.
 [design] The crate-level barter quote uses `BarterPriceInput { vendor: u32,
 item: u32, buying: bool, base: f64 }`, returning
 `BarterPriceOutput { caps: f64 }` in the inclusive range 0–u32::MAX.
+[design, #9697] In the player barter menu every row's price after the trade's rules
+(`Prices`, `SetBarterPriceMult`, the Barter Prices by Kind tweak and the free-item price)
+goes through `Game::barter_quote` once — `buying = true` for the merchant's column (what
+the player pays), `false` for the player's (what the player is paid), `vendor` the
+merchant and `item` the row's item, `base` the computed caps — before the row price goes
+into the trade's lines and balance; the shown row price, the balance and what Accept
+settles all carry the same quoted value. With no Code Mod registering the hook the quote
+is the value it was given.
 
 ### Tiled BarterMenu without filter arrows
 

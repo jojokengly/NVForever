@@ -1,7 +1,8 @@
 //! Lutana NVSE batch 3 (#1009; docs/spec-notes/ext-lutana.md §10) on a synthetic plugin
 //! written for the test (no game data, made-up names): the record setters read back,
 //! CopyFaceGenFrom and its undo, perk ranks and perk entries, SetBaseForm, the cell
-//! events, GetCellRefs, SetVariableFloat and BaseAddItemHealth.
+//! events, GetCellRefs, SetVariableFloat and BaseAddItemHealth. Also what a co-op guest's
+//! scripts tell the host (`fnv_game::coop_script_acts`), on the same plugin.
 
 use crate::common;
 
@@ -52,6 +53,16 @@ fn npc(id: u32, edid: &str, race: u32, female: bool, hair: Option<u32>) -> Vec<u
     record(b"NPC_", 0, id, &subs)
 }
 
+const CHEST_REF: u32 = 0x9E1;
+const FAR_CHEST_REF: u32 = 0x9E2;
+const KEY_CHEST_REF: u32 = 0x9E3;
+
+/// A chest with a lock (XLOC level 50, `key` or 0), `x` units from the player.
+fn chest(id: u32, edid: &str, x: f32, key: u32) -> Vec<u8> {
+    let data = [x.to_le_bytes().to_vec(), vec![0; 20]].concat();
+    record(b"REFR", 0, id, &[sub(b"EDID", z(edid)), sub(b"NAME", CONT.to_le_bytes().to_vec()), sub(b"XLOC", [vec![50u8, 0, 0, 0], key.to_le_bytes().to_vec(), vec![0; 12]].concat()), sub(b"DATA", data)])
+}
+
 fn fixture() -> Fixture {
     let acti = record(b"ACTI", 0, ACTI, &[sub(b"EDID", z("TestLever")), sub(b"XATO", z("Pull"))]);
     let idles = [record(b"IDLE", 0, IDLE_A, &[sub(b"EDID", z("TestIdleA"))]), record(b"IDLE", 0, IDLE_B, &[sub(b"EDID", z("TestIdleB"))])].concat();
@@ -88,13 +99,13 @@ fn fixture() -> Fixture {
         ],
     );
     let cont = record(b"CONT", 0, CONT, &[sub(b"EDID", z("TestChest"))]);
-    let misc = record(b"MISC", 0, MISC, &[sub(b"EDID", z("TestJunk"))]);
+    let misc = record(b"MISC", 0, MISC, &[sub(b"EDID", z("TestJunk")), sub(b"DATA", [75i32.to_le_bytes(), 1f32.to_le_bytes()].concat())]);
     let stat = record(b"STAT", 0, STAT, &[sub(b"EDID", z("TestRock"))]);
     let room = record(b"CELL", 0, ROOM, &[sub(b"EDID", z("TestRoom")), sub(b"DATA", vec![1])]);
     let hall = record(b"CELL", 0, HALL, &[sub(b"EDID", z("TestHall")), sub(b"DATA", vec![1])]);
     let acti_ref = record(b"REFR", 0, ACTI_REF, &[sub(b"EDID", z("TestLeverRef")), sub(b"NAME", ACTI.to_le_bytes().to_vec()), sub(b"DATA", vec![0; 24])]);
     let npc_ref = record(b"ACHR", 0, NPC_REF, &[sub(b"EDID", z("TestNpcRef")), sub(b"NAME", NPC_A.to_le_bytes().to_vec()), sub(b"DATA", vec![0; 24])]);
-    let children = group(ROOM.to_le_bytes(), 6, &group(ROOM.to_le_bytes(), 9, &[acti_ref, npc_ref].concat()));
+    let children = group(ROOM.to_le_bytes(), 6, &group(ROOM.to_le_bytes(), 9, &[acti_ref, npc_ref, chest(CHEST_REF, "TestChestRef", 100.0, 0), chest(FAR_CHEST_REF, "FarChestRef", 9000.0, 0), chest(KEY_CHEST_REF, "KeyChestRef", 100.0, MISC)].concat()));
     let bytes = [
         tes4(),
         top(b"ACTI", &acti),
@@ -127,7 +138,7 @@ fn fixture() -> Fixture {
 
 fn game(f: &Fixture) -> Game<'_> {
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig { strict: true, ..GameConfig::default() });
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig { strict: true, ..GameConfig::default() });
     g.player_entered(Some(FormId(ROOM)));
     g
 }
@@ -177,7 +188,9 @@ fn record_setters_read_back() {
     assert!(n(&mut g, "let aR := GetLoadScreenTypeTextRGB TestLoadType\nSetFunctionValue aR[\"r\"]").is_nan(), "NaN must be stored verbatim");
     assert_eq!(n(&mut g, "let aR := GetLoadScreenTypeTextRGB TestLoadType\nSetFunctionValue aR[\"g\"]"), 123.5);
     assert_eq!(n(&mut g, "let aR := GetLoadScreenTypeTextRGB TestLoadType\nSetFunctionValue aR[\"b\"]"), 45.0);
+    assert_eq!(s(&mut g, "GetLoadScreenTexture TestLoadScreen"), "interface\\loading\\a.dds");
     q(&mut g, "SetLoadScreenTexture TestLoadScreen \"interface\\loading\\b.dds\"");
+    assert_eq!(s(&mut g, "GetLoadScreenTexture TestLoadScreen"), "interface\\loading\\b.dds");
     // Race, template and template flag on the base.
     q(&mut g, "SetRace TestNpcA TestRaceB");
     assert_eq!(n(&mut g, "GetRace TestNpcA"), f64::from(RACE_B));
@@ -219,6 +232,11 @@ fn perk_ranks_and_entries() {
     let mut g = game(&f);
     q(&mut g, "PlayerREF.SetPerkRank TestPerk 2");
     assert_eq!(n(&mut g, "PlayerREF.GetPerkRank TestPerk"), 2.0);
+    assert_eq!(n(&mut g, "PlayerREF.HasPerkRank TestPerk"), 2.0);
+    assert_eq!(n(&mut g, "GetPerkEntryCount TestPerk"), 2.0);
+    assert_eq!(n(&mut g, "GetNthPerkEntryType TestPerk 0"), 5.0);
+    assert_eq!(n(&mut g, "GetNthPerkEntryType TestPerk 1"), 1.0);
+    assert_eq!(n(&mut g, "GetNthPerkEntryType TestPerk 2"), 0.0);
     // Cut to the perk's 3 ranks; 0 and negative leave the rank unchanged
     // [observed: lu3 perkrank, b3_lut_13_set_perk_rank_clamp].
     q(&mut g, "PlayerREF.SetPerkRank TestPerk 9");
@@ -286,6 +304,10 @@ fn world_and_deprecated() {
     q(&mut g, "BaseAddItemHealth TestJunk 2 0.5 TestChest");
     let entries = g.world.base_entries(FormId(CONT)).unwrap();
     assert_eq!(entries.iter().map(|e| (e.item, e.count, e.extra.condition)).collect::<Vec<_>>(), vec![(FormId(MISC), 2, Some(0.5))]);
+    q(&mut g, "BaseRemoveItem TestJunk 1 TestChest");
+    assert_eq!(g.world.base_entries(FormId(CONT)).unwrap()[0].count, 1);
+    q(&mut g, "BaseRemoveItem TestJunk 3 TestChest");
+    assert!(g.world.base_entries(FormId(CONT)).unwrap().is_empty());
     // The event names called as functions give 2 and 3 [observed: lu3 events].
     assert_eq!(n(&mut g, "OnCellEnter") * 10.0 + n(&mut g, "OnCellExit"), 23.0);
 }
@@ -323,6 +345,73 @@ fn the_co_op_perks_are_offered_only_in_a_co_op_game() {
     g.coop_session = true;
     let sheet = fnv_game::levelup::PerkSheet::of_player(&mut g, 10);
     assert!(coop.iter().all(|p| sheet.perks.contains(p)), "both in a session");
+}
+
+/// A perk a code mod registered as "only in co-op" (`GameData::set_runtime_perk_coop_only`,
+/// Code Mods 0.4 `define-perk-v04`) is offered at a level-up only in a co-op game: a
+/// single player game lists what the original does.
+#[test]
+fn a_co_op_only_perk_is_offered_only_in_a_co_op_game() {
+    let f = fixture();
+    let mut g = game(&f);
+    let coop = FormId(0xFE7F_8001);
+    f.data.upsert_runtime_form_meta(coop, *b"PERK", Some("ModCoopPerk".into()), Some("Co-op Perk".into()), None);
+    f.data.upsert_runtime_perk(coop, fnv_game::data::PerkDef { name: "Co-op Perk".into(), min_level: 2, ranks: 1, playable: true, conditions: Some(Vec::new()), ..Default::default() });
+    f.data.set_runtime_perk_coop_only(coop, true);
+    let sheet = fnv_game::levelup::PerkSheet::of_player(&mut g, 10);
+    assert!(sheet.perks.contains(&FormId(PERK)), "the plugin's perk is offered");
+    assert!(!sheet.perks.contains(&coop), "no co-op perk out of a session");
+    g.coop_session = true;
+    assert!(fnv_game::levelup::PerkSheet::of_player(&mut g, 10).perks.contains(&coop), "offered in a session");
+    f.data.remove_runtime_form_meta(coop);
+    assert!(!f.data.perk_coop_only(coop), "the mark goes with the perk");
+}
+
+/// A perk a code mod registers (`GameData::upsert_runtime_perk`, the content registry's
+/// `define-perk`, #6540) is a PERK as a plugin's is: found by FormID and Editor ID,
+/// offered at a level-up from its least level, taken with ranks, read by the perk
+/// functions. When its mod takes it away it is no perk any more, and registering it
+/// again with the same values keeps no second copy.
+#[test]
+fn a_registered_perk_is_a_perk_until_its_mod_takes_it_away() {
+    use fnv_game::levelup::PerkSheet;
+    let f = fixture();
+    let mut g = game(&f);
+    let id = FormId(0xFE7F_8000);
+    let def = fnv_game::data::PerkDef { name: "Night Shift".into(), description: "Ours.".into(), min_level: 4, ranks: 2, playable: true, conditions: Some(Vec::new()), ..Default::default() };
+    let register = || {
+        f.data.upsert_runtime_form_meta(id, *b"PERK", Some("ModNightShift".into()), Some("Night Shift".into()), None);
+        f.data.upsert_runtime_perk(id, def.clone());
+    };
+    assert!(!f.data.is_perk(id) && !f.data.perk_ids().contains(&id));
+    register();
+    assert_eq!(f.data.perk(id), Some(&def));
+    assert_eq!(f.data.by_edid("ModNightShift"), Some(id));
+    let ids = f.data.perk_ids();
+    assert_eq!(ids.iter().filter(|p| **p == id).count(), 1);
+    assert!(ids.contains(&FormId(PERK)), "the plugins' perks are still listed");
+    // The level-up list: there from the start, to take from level 4.
+    assert!(PerkSheet::of_player(&mut g, 3).perks.contains(&id));
+    assert!(!PerkSheet::of_player(&mut g, 3).can_take(id));
+    assert!(PerkSheet::of_player(&mut g, 4).can_take(id));
+    // The perk functions.
+    assert_eq!(n(&mut g, "GetPerkLevel ModNightShift"), 4.0);
+    assert_eq!(n(&mut g, "PlayerREF.HasPerk ModNightShift"), 0.0);
+    q(&mut g, "PlayerREF.AddPerk ModNightShift");
+    assert_eq!(n(&mut g, "PlayerREF.HasPerk ModNightShift"), 1.0);
+    assert_eq!(g.player.perks.get(&id), Some(&1));
+    q(&mut g, "PlayerREF.AddPerk ModNightShift");
+    assert!(!PerkSheet::of_player(&mut g, 10).perks.contains(&id), "every rank taken");
+    // The mod unloads.
+    let kept = f.data.perk(id).map(|p| p as *const _);
+    f.data.remove_runtime_form_meta(id);
+    assert!(!f.data.is_perk(id) && !f.data.perk_ids().contains(&id));
+    g.player.perks.remove(&id);
+    assert!(!PerkSheet::of_player(&mut g, 10).perks.contains(&id));
+    // The next session registers it again: the same definition, not a new one.
+    register();
+    assert_eq!(f.data.perk(id).map(|p| p as *const _), kept);
+    f.data.remove_runtime_form_meta(id);
 }
 
 /// Session `SetPerkLevel`, `SetPerkFlag` (0 trait, 1 playable, 2 hidden), and
@@ -412,7 +501,7 @@ fn perk_level_and_flag_overrides_reach_consumers_and_session() {
     q(&mut g, "SetPerkLevel TestPerk 8");
     let snap: fnv_game::game::GameSnapshot = serde_json::from_str(&serde_json::to_string(&g.checked_snapshot().unwrap()).unwrap()).unwrap();
     let fresh_world = World::restore(&f.forms, &f.refs, &snap.sim).unwrap();
-    let mut fresh = Game::restore(&f.data, fresh_world, GameConfig::default(), &snap).unwrap();
+    let mut fresh = fnv_extender::restore(&f.data, fresh_world, GameConfig::default(), &snap).unwrap();
     assert_eq!(n(&mut fresh, "GetPerkLevel TestPerk"), 1.0);
     assert_eq!(n(&mut fresh, "GetPerkFlag TestPerk 0"), 0.0);
     assert_eq!(n(&mut fresh, "IsTrait TestPerk"), 0.0);
@@ -424,7 +513,7 @@ fn perk_level_and_flag_overrides_reach_consumers_and_session() {
     let world_session = g.world.take_session();
     let mut same_world = World::restore(&f.forms, &f.refs, &snap.sim).unwrap();
     same_world.put_session(world_session);
-    let mut same_run = Game::restore(&f.data, same_world, GameConfig::default(), &snap).unwrap();
+    let mut same_run = fnv_extender::restore(&f.data, same_world, GameConfig::default(), &snap).unwrap();
     same_run.put_session(session);
     assert_eq!(n(&mut same_run, "GetPerkLevel TestPerk"), 8.0);
     assert_eq!(n(&mut same_run, "GetPerkFlag TestPerk 0"), 1.0);
@@ -432,4 +521,199 @@ fn perk_level_and_flag_overrides_reach_consumers_and_session() {
     assert_eq!(fnv_game::chargen::requirement_line(&same_run, FormId(PERK)), "Level 8--");
     assert!(fnv_game::chargen::TraitSheet::of_player(&same_run).traits.contains(&FormId(PERK)));
     assert!(!fnv_game::levelup::PerkSheet::of_player(&mut same_run, 10).perks.contains(&FormId(PERK)));
+}
+
+/// A price a script sets is what the item is worth on every screen, for each function that
+/// sets one, the last one winning, and lasts over a load as the script's reading of it does.
+#[test]
+fn a_price_a_script_sets_is_the_items_worth() {
+    let f = fixture();
+    let mut g = game(&f);
+    let junk = FormId(MISC);
+    assert_eq!(g.world.effective_worth(junk), Some(75));
+    q(&mut g, "SetValueAlt TestJunk 777");
+    assert_eq!((g.world.effective_worth(junk), n(&mut g, "GetValueAlt TestJunk")), (Some(777), 777.0));
+    q(&mut g, "SetBaseItemValue TestJunk 12");
+    assert_eq!(g.world.effective_worth(junk), Some(12));
+    // A clone is worth what its original is, an edit of its own notwithstanding, until it
+    // has a price itself.
+    let XVal::Ref(clone) = q(&mut g, "ref rClone\nlet rClone := TempCloneForm TestJunk 0\nSetWeight 3 rClone\nSetFunctionValue rClone") else { panic!("no clone") };
+    assert_eq!(g.world.effective_worth(FormId(clone)), Some(12));
+    // SetItemValue after it: the session does not bring the older price back.
+    q(&mut g, "TestJunk.SetItemValue 40");
+    let session = g.take_session();
+    let mut later = game(&f);
+    later.put_session(session);
+    assert_eq!(later.world.effective_worth(junk), Some(40));
+}
+
+/// What a co-op guest's mods unlock or take for the player near by is kept for the host; what
+/// is far away, and anything in a game that is no guest's, is not.
+#[test]
+fn a_guests_mods_unlocks_and_takes_are_told() {
+    use fnv_game::coop_script_acts::ScriptAct;
+    let f = fixture();
+    let mut g = game(&f);
+    let s = g.world.get(FormId::PLAYER_REF).unwrap();
+    (s.cell, s.pos) = (Some(FormId(ROOM)), [0.0; 3]);
+    let (near, far, junk) = (FormId(CHEST_REF), FormId(FAR_CHEST_REF), FormId(MISC));
+    let asks = |g: &Game| g.coop_script_stock.asking().into_iter().map(|r| (r, g.coop_script_stock.asks(r))).collect::<Vec<_>>();
+    let play = |g: &mut Game| {
+        for r in [near, far] {
+            g.world.lock(r, Some(50)).unwrap();
+            g.world.add_item(r, junk, 5).unwrap();
+        }
+        q(g, "TestChestRef.Unlock\nTestChestRef.Unlock\nFarChestRef.Unlock\nTestChestRef.RemoveItemTarget TestJunk PlayerREF 2\nFarChestRef.RemoveItemTarget TestJunk PlayerREF 2\nTestChestRef.RemoveItemTarget TestJunk FarChestRef 1");
+        g.take_coop_script_acts()
+    };
+    assert!(play(&mut g).is_empty() && asks(&g).is_empty(), "alone or the host: nobody to tell");
+    g.coop_guest = true;
+    assert_eq!(play(&mut g), [ScriptAct::Unlocked { reference: near, terminal: false }], "once for the lock");
+    assert_eq!(asks(&g), [(near, vec![(junk, 2)])], "the player's own take near by only");
+    assert!(g.take_coop_script_acts().is_empty());
+    // Activated for the player: told as the player's use, with the key when it was locked.
+    let used = |g: &mut Game, source: &str| {
+        q(g, source);
+        g.take_coop_script_acts()
+    };
+    assert_eq!(used(&mut g, "TestChestRef.Activate PlayerREF 1"), [ScriptAct::Used { reference: near, key: None }]);
+    assert!(used(&mut g, "FarChestRef.Activate PlayerREF 1\nTestChestRef.Activate TestNpcRef 1").is_empty(), "far away, or not the player");
+    g.world.lock(near, Some(50)).unwrap();
+    assert!(used(&mut g, "TestChestRef.Activate PlayerREF 1").is_empty(), "no key: it stays locked");
+    // A mod that stops the player's use, plays an animation and activates it itself.
+    let opened = ScriptAct::Used { reference: FormId(KEY_CHEST_REF), key: Some(junk) };
+    assert_eq!(used(&mut g, "KeyChestRef.Activate PlayerREF 1"), [opened]);
+}
+
+/// What a guest's scripts put into a container is the guest's own: taken back by any of the
+/// ways scripts move items, whole or in part, the host is not asked for it. Only what is taken
+/// beyond it is asked for.
+#[test]
+fn a_guests_scripts_take_back_what_they_put_without_asking() {
+    use fnv_sim::inventory::Extra;
+    let f = fixture();
+    let mut g = game(&f);
+    let (me, near, far, junk) = (FormId::PLAYER_REF, FormId(CHEST_REF), FormId(FAR_CHEST_REF), FormId(MISC));
+    let s = g.world.get(me).unwrap();
+    (s.cell, s.pos) = (Some(FormId(ROOM)), [0.0; 3]);
+    g.coop_guest = true;
+    let have = |g: &mut Game, of: FormId| g.world.item_count(of, junk).unwrap();
+    let worn = Extra { condition: Some(0.5), ..Extra::default() };
+    g.world.add_item_extra(me, junk, 6, worn).unwrap();
+    // Each pair of scripts puts 3 of the player's 6 into the chest and takes them back.
+    for (put, back) in [
+        ("player.RemoveItemTarget TestJunk TestChestRef 3", "TestChestRef.RemoveItemTarget TestJunk PlayerREF 3"),
+        ("player.RemoveItemTarget TestJunk TestChestRef 3", "TestChestRef.RemoveItemTarget TestJunk PlayerREF 1\nTestChestRef.RemoveItemTarget TestJunk PlayerREF 2"),
+        ("player.RemoveAllItems TestChestRef\nTestChestRef.RemoveItemTarget TestJunk PlayerREF 3", "TestChestRef.RemoveAllItems PlayerREF"),
+        // By way of another container.
+        ("player.RemoveItemTarget TestJunk FarChestRef 3\nFarChestRef.RemoveAllItems TestChestRef", "TestChestRef.RemoveItemTarget TestJunk PlayerREF 3"),
+    ] {
+        q(&mut g, put);
+        assert_eq!((have(&mut g, near), g.coop_script_stock.own(near, junk)), (3, 3), "{put}");
+        g.take_coop_script_acts();
+        q(&mut g, back);
+        assert_eq!((have(&mut g, me), have(&mut g, near)), (6, 0), "{back}");
+        assert_eq!(g.coop_script_stock, Default::default(), "{back}: nothing to ask, nothing left");
+    }
+    // The scripts that destroy and make the item, in either order.
+    for put in ["player.RemoveItem TestJunk 2\nTestChestRef.AddItem TestJunk 2", "TestChestRef.AddItem TestJunk 2\nplayer.RemoveItem TestJunk 2"] {
+        q(&mut g, put);
+        assert_eq!(g.coop_script_stock.own(near, junk), 2, "{put}");
+        q(&mut g, "TestChestRef.RemoveItemTarget TestJunk PlayerREF 2");
+        assert_eq!(g.coop_script_stock, Default::default());
+    }
+    // An item only made in the chest was never the player's.
+    q(&mut g, "TestChestRef.AddItem TestJunk 4\nplayer.RemoveItemTarget TestJunk TestChestRef 1");
+    assert_eq!(g.coop_script_stock.own(near, junk), 1);
+    // Beyond the player's own: the rest only is asked for, until the host has been asked.
+    q(&mut g, "TestChestRef.RemoveItemTarget TestJunk PlayerREF 3");
+    assert_eq!(g.coop_script_stock.asks(near), [(junk, 2)]);
+    g.coop_script_stock.asked(near);
+    assert_eq!(g.coop_script_stock, Default::default());
+    // A chest a mod moved to the player: the host's is elsewhere, nothing in it is asked for.
+    g.world.add_item(far, junk, 5).unwrap();
+    g.world.get(far).unwrap().pos = [50.0, 0.0, 0.0];
+    q(&mut g, "FarChestRef.RemoveItemTarget TestJunk PlayerREF 5");
+    assert_eq!(g.coop_script_stock, Default::default());
+}
+
+/// RemoveMeIR and RemoveMeIRAlt move the units themselves: a weapon keeps its mods and
+/// condition (#8301). RemoveMeIRAlt clears the owner unless told not to.
+#[test]
+fn inventory_references_move_with_their_mods() {
+    use fnv_sim::inventory::Extra;
+    let f = fixture();
+    let modded = Extra { mods: 0b101, condition: Some(0.5), owner: Some(FormId(NPC_A)), equipped: true, ..Extra::default() };
+    let stored = Extra { equipped: false, ..modded };
+    let cleared = Extra { owner: None, ..stored };
+    for (call, want) in [
+        ("rItem.RemoveMeIR TestNpcRef", stored),
+        ("rItem.RemoveMeIRAlt 0 0 TestNpcRef", stored),
+        ("rItem.RemoveMeIRAlt 0 1 TestNpcRef", cleared),
+    ] {
+        let mut g = game(&f);
+        g.world.add_item_extra(FormId::PLAYER_REF, FormId(MISC), 1, modded).unwrap();
+        g.world.add_item(FormId::PLAYER_REF, FormId(MISC), 2).unwrap();
+        g.run_query(&format!("ref rItem\nBegin Function {{ }}\nlet rItem := PlayerREF.GetFirstRefForItem TestJunk\n{call}\nEnd\n"), Default::default()).unwrap();
+        let mut held: Vec<_> = g.world.peek(FormId(NPC_REF)).unwrap().inventory.as_ref().unwrap().groups().filter(|(i, ..)| *i == FormId(MISC)).map(|(_, e, n)| (e, n)).collect();
+        held.sort_by_key(|(e, _)| e.mods);
+        assert_eq!(held, [(Extra::default(), 2), (want, 1)], "{call}");
+        assert_eq!(g.world.item_count(FormId::PLAYER_REF, FormId(MISC)).unwrap(), 0, "{call}");
+    }
+    let on_npc = |g: &Game| -> Vec<_> {
+        g.world.peek(FormId(NPC_REF)).unwrap().inventory.as_ref().unwrap().groups().filter(|(i, ..)| *i == FormId(MISC)).map(|(_, e, n)| (e, n)).collect()
+    };
+    // One of a worn, modded weapon and a plain one: what the reference is read as is what
+    // moves, whichever of the two was there first.
+    for plain_first in [false, true] {
+        let mut g = game(&f);
+        if plain_first {
+            g.world.add_item(FormId::PLAYER_REF, FormId(MISC), 1).unwrap();
+        }
+        g.world.add_item_extra(FormId::PLAYER_REF, FormId(MISC), 1, modded).unwrap();
+        if !plain_first {
+            g.world.add_item(FormId::PLAYER_REF, FormId(MISC), 1).unwrap();
+        }
+        let one = |g: &mut Game| {
+            g.run_query("ref rItem\nint iRead\nBegin Function { }\nlet rItem := PlayerREF.GetFirstRefForItem TestJunk\nlet iRead := rItem.GetWeaponRefModFlags\nrItem.RemoveMeIRAlt 1 0 TestNpcRef\nSetFunctionValue iRead\nEnd\n", Default::default()).unwrap()
+        };
+        let read = one(&mut g);
+        let moved = on_npc(&g);
+        assert_eq!(moved.len(), 1);
+        assert_eq!(moved[0].1, 1);
+        assert_eq!(XVal::Num(f64::from(moved[0].0.mods)), read, "plain first: {plain_first}");
+        assert!(moved[0].0 == stored || moved[0].0 == Extra::default(), "{moved:?}");
+        // The other one after it: both are there, each as it was.
+        one(&mut g);
+        let mut both = on_npc(&g);
+        both.sort_by_key(|(e, _)| e.mods);
+        assert_eq!(both, [(Extra::default(), 1), (stored, 1)]);
+    }
+    // CopyIR: one like the one the reference stands for, not equipped.
+    let mut g = game(&f);
+    g.world.add_item_extra(FormId::PLAYER_REF, FormId(MISC), 1, modded).unwrap();
+    g.run_query("ref rItem\nBegin Function { }\nlet rItem := PlayerREF.GetFirstRefForItem TestJunk\nrItem.CopyIR TestNpcRef\nEnd\n", Default::default()).unwrap();
+    assert_eq!(on_npc(&g), [(stored, 1)]);
+    assert_eq!(g.world.item_count(FormId::PLAYER_REF, FormId(MISC)).unwrap(), 1);
+}
+
+/// RemoveItemTarget moves the items themselves: condition and owner go along, the owner unless
+/// the script clears it.
+#[test]
+fn remove_item_target_moves_items_with_their_state() {
+    use fnv_sim::inventory::Extra;
+    let f = fixture();
+    let mut g = game(&f);
+    let owned = Extra { condition: Some(0.5), owner: Some(FormId(NPC_A)), ..Extra::default() };
+    g.world.add_item_extra(FormId::PLAYER_REF, FormId(MISC), 2, owned).unwrap();
+    let held = |g: &Game, of: FormId| -> Vec<_> {
+        g.world.peek(of).unwrap().inventory.as_ref().unwrap().groups().filter(|(i, ..)| *i == FormId(MISC)).map(|(_, e, n)| (e, n)).collect()
+    };
+    q(&mut g, "player.RemoveItemTarget TestJunk TestNpcRef 1");
+    assert_eq!(held(&g, FormId(NPC_REF)), [(owned, 1)]);
+    q(&mut g, "player.RemoveItemTarget TestJunk TestNpcRef 1 1");
+    let mut both = held(&g, FormId(NPC_REF));
+    both.sort_by_key(|(e, _)| e.owner.is_some());
+    assert_eq!(both, [(Extra { owner: None, ..owned }, 1), (owned, 1)]);
+    assert_eq!(g.world.item_count(FormId::PLAYER_REF, FormId(MISC)).unwrap(), 0);
 }

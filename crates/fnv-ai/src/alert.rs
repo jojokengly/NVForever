@@ -11,6 +11,9 @@
 //!   radii are FalloutNV.esm's fCombatSearchInteriorMinRadius and
 //!   fCombatSearchExteriorMinRadius [observed: 256 and 512; hypothesis: the radius of
 //!   the nearest search ring].
+//! - **A player it notices now** it does not search for: in Alert it closes in on where they
+//!   are, at a walk, for as long as it notices them [observed: #10426,
+//!   `fnv_game::Game::goes_for_noticed`].
 //! - **Combat**: the actor closes in on its target until it is within the distance it
 //!   attacks from (`Awarenesses::engage`, which the engine's combat AI sets from its
 //!   weapon), running, the way planned again as the target moves; there it stops and
@@ -27,6 +30,9 @@
 //!   (`fnv_game::combat_group::Tactics::out_of_reach`): the actor closes in no more and goes
 //!   where the combat AI has it hide, or stands facing its target, and every
 //!   `REACH_PROBE_SECONDS` looks for a way that reaches it again; with one it chases again.
+//!   One that cannot strike it from there either turns to another enemy it has a way to,
+//!   first of all one that is hitting it (#10227), and passes the other over until there is
+//!   a way to it.
 //! - **Continue During Combat** (docs/design/alert.md §5.2, #2155): an actor whose
 //!   current package has the flag (`Game::continues_during_combat`) carries its package
 //!   out as if nothing had happened only while the flag holds it ([`Ai::package_holds`]):
@@ -76,7 +82,9 @@ use crate::goal::Goal;
 use fnv_game::package::PackageType;
 use crate::goal;
 use crate::Ai;
-use fnv_game::awareness::{Alarm, Cause, State};
+use fnv_game::awareness::{Alarm, Cause, State, PASSED_OVER_PROBE_SECONDS};
+use fnv_game::detection::Band;
+use crate::lost_way::{no_load_doors, within, FIGHT_SEARCH_LIMIT, POST_SEARCH_LIMIT};
 use fnv_game::combat_group::{FleeBy, Flight, OutOfReach, Post, PostKind, POST_ARRIVAL, REACH_PROBE_SECONDS};
 use fnv_game::game::Game;
 use fnv_nav::{NavGraph, Place, Space};
@@ -129,10 +137,10 @@ pub fn combat_turn(off: f32) -> f32 {
     combat_turn_rate(off) / fnv_nav::follow::SPOT_TURN_RATE
 }
 
-/// Whether `actor` is a creature by its record (`fnv_game::nvse_nx::is_creature`); an
+/// Whether `actor` is a creature by its record (`fnv_game::live_reads::is_creature`); an
 /// actor of no known record counts as a person.
 pub fn creature(game: &Game, actor: FormId) -> bool {
-    fnv_game::nvse_nx::is_creature(game, actor) == Some(true)
+    fnv_game::live_reads::is_creature(game, actor) == Some(true)
 }
 
 /// When a person went into Combat (`Awareness::combat_began`), for the moment it stands
@@ -211,6 +219,9 @@ pub const BLIND_CLOSE_SHARE: f32 = 0.5;
 /// behind the other fighters; closing in at the first frame unseen made it run and stop
 /// on every flicker]. One already closing in goes on.
 pub const BLIND_CLOSE_AFTER: f64 = 1.5;
+/// How near an actor that only notices the player comes to them, game units [design: a
+/// blow's reach; nearer than most can be without being detected].
+pub const NOTICED_STOP: f32 = 128.0;
 /// Search points that make one complete search of an actor's share [design].
 pub const SEARCH_POINTS: u32 = 3;
 /// A post that moved less than this from where the way to it was planned is kept, game
@@ -246,6 +257,10 @@ pub const REACH_HEIGHT: f32 = 128.0;
 /// reach (docs/design/combat-ai.md §24) [design: #5260, "a path that fails once is not
 /// enough; it must fail again on a retry"].
 pub const REACH_TRIES: u8 = 2;
+/// Of the enemies a fighter could turn to from a target out of its reach, a way is looked
+/// for to this many at a time (docs/design/combat-ai.md §24) [design: a search that finds no
+/// way is the dear kind].
+pub const TURN_TRIES: usize = 3;
 
 /// Why a chase found its target out of reach ([`AiEvent::OutOfReach`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -286,13 +301,43 @@ pub fn chase_goal(feet: [f32; 3], ahead: [f32; 3], stop: f32) -> [f32; 3] {
     [ahead[0] + back[0] / len * short, ahead[1] + back[1] / len * short, ahead[2]]
 }
 
+/// How fast a creature that keeps off its target (`Awareness::keep_off`) goes after it,
+/// `away` from it and wanting to be within `stop`: at `speed` until it is, then no faster
+/// than the target moves (`drift`, units/s) [design, #10552: at its full run a dog closed
+/// on a player who stepped back until their bodies met, its head drawn inside the
+/// player's]. A target under [`CHASE_LEAD_MIN_SPEED`] stands: `speed`.
+pub fn chase_speed(speed: f32, away: f32, stop: f32, drift: [f32; 2]) -> f32 {
+    let target = drift[0].hypot(drift[1]);
+    if away > stop || target < CHASE_LEAD_MIN_SPEED { speed } else { speed.min(target) }
+}
+
 /// Whether a fighter at `feet` that attacks from `stop` units has a way to a target
 /// standing at `at` (not led) that reaches it (docs/design/combat-ai.md §24): to the
 /// navmesh point nearest its chase's aim ([`chase_goal`]), ending within reach
 /// ([`way_reaches`]), searched without walking it.
 pub fn reaches_unled(nav: &NavGraph, space: Space, feet: [f32; 3], at: [f32; 3], stop: f32, params: &fnv_nav::PathParams) -> bool {
     let Some((_, p)) = nav.nearest(space, chase_goal(feet, at, stop), 512.0) else { return false };
-    way_reaches(p, at, stop) && nav.can_reach(Place { space, pos: feet }, Place { space, pos: p }, params)
+    way_reaches(p, at, stop) && find_way(nav, Place { space, pos: feet }, Place { space, pos: p }, params).is_ok()
+}
+
+/// What a chase in a fight may use: no load door, as its goal is always in the fighter's own
+/// space. A way out by one door and in by another cannot be walked to its end: through the
+/// first door the fighter is out of the loaded area, which ends its chase
+/// (`Ai::leave_loaded_area`), and its package leads it out again, to begin anew (#11227: a
+/// guard of the prison at NCRCF went in and out of the visitors' centre every 3 s) [design].
+/// Following the player through a door is `fnv_game::door_pursuit`'s.
+fn chase(params: fnv_nav::PathParams) -> fnv_nav::PathParams {
+    within(no_load_doors(params), FIGHT_SEARCH_LIMIT)
+}
+
+/// That a chase from `from` finds a way to `to`: the walkable areas first
+/// ([`NavGraph::can_reach`], cheap), then the way itself, which alone knows of ground closed
+/// to a large body, a closed door that opens in place, deep water or a steep slope. By the
+/// areas alone a behemoth found its target within reach every 2 s and had no way to it at
+/// the next try (#10153).
+fn find_way(nav: &NavGraph, from: Place, to: Place, params: &fnv_nav::PathParams) -> Result<(), fnv_nav::PathError> {
+    nav.door_route(from, to, params)?;
+    nav.find_path(from, to, params).map(|_| ())
 }
 
 /// Whether a planned combat post route is acceptable: stays in the fighter's current space
@@ -506,6 +551,7 @@ impl Ai {
             if !in_combat && a.was_in_combat {
                 a.no_way_to = None;
                 a.reach_fails = None;
+                self.lost_ways.forget(actor);
             }
             a.was_in_combat = in_combat;
         }
@@ -516,7 +562,10 @@ impl Ai {
     pub(crate) fn alert_step(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId, dt: f32) -> bool {
         self.sync_combat_reach_retry(game, actor);
         let state = game.awareness.state(actor);
-        let held = state.in_combat() && self.package_holds(game, actor);
+        // On furniture with its target still to come, it gets up before anything else (#10064).
+        let awaits = game.awaits_target(actor);
+        let gets_up = awaits && self.agents[&actor].using.is_some();
+        let held = state.in_combat() && !gets_up && self.package_holds(game, actor);
         let a = self.agents.get_mut(&actor).expect("listed");
         if !state.in_combat() {
             a.calm_at = Some(Place { space: a.walker.space, pos: a.walker.feet });
@@ -563,6 +612,15 @@ impl Ai {
             self.flee_step(game, nav, actor, flight, dt);
             return true;
         }
+        // The target a script's StartCombat gave it is still to come (#10064): it stands.
+        if awaits {
+            let a = self.agents.get_mut(&actor).expect("listed");
+            if a.activity == Activity::Travelling {
+                a.walker.follower = None;
+                a.activity = Activity::There;
+            }
+            return true;
+        }
         // Then a better weapon (`crate::rearm`).
         if self.rearm_step(game, nav, actor, dt) {
             return true;
@@ -592,7 +650,9 @@ impl Ai {
             // The target it detects; just after losing it, the one detected last.
             let latest = aw.targets.iter().filter(|(_, t)| t.detected.is_some()).max_by(|x, y| x.1.detected.unwrap_or(0.0).total_cmp(&y.1.detected.unwrap_or(0.0)));
             let Some((target, at)) = aw.combat_target().or(latest.map(|(id, t)| (*id, t))).map(|(id, t)| (id, t.at)) else { return true };
-            let sees = aw.combat_target().is_some();
+            // One it only still knows of (`fnv_game::awareness::TARGET_HOLD`) it follows to
+            // where it last knew it to be, not to where it is.
+            let sees = aw.perceives(target);
             // A target it detects now is followed where it is, not where it was when
             // it was last measured [design: owner's playtest 2026-11-11, #2163: a player
             // backing away was never hit. Detection is measured a few times a second; a
@@ -616,26 +676,29 @@ impl Ai {
             // Its target out of its reach (docs/design/combat-ai.md §24): it closes in no
             // more; now and then it looks for a way that reaches it again. Meanwhile it
             // goes where the combat AI has it hide, or stands facing the target.
+            self.probe_passed_over(game, nav, actor);
             let out_of_reach = game.awareness.tactics.out_of_reach.get(&actor).copied();
             if out_of_reach.is_some_and(|o| o.target != target) {
                 // Another target now: the chase finds out about this one afresh.
                 game.awareness.tactics.out_of_reach.remove(&actor);
             } else if let Some(o) = out_of_reach {
                 if now >= o.probe_at && self.reaches_again(game, nav, actor, target, at) {
-                    game.awareness.tactics.out_of_reach.remove(&actor);
-                    if game.awareness.tactics.posts.get(&actor).is_some_and(|p| matches!(p.kind, PostKind::Hide | PostKind::Withdraw)) {
-                        game.awareness.tactics.posts.remove(&actor);
-                    }
-                    let a = self.agents.get_mut(&actor).expect("listed");
-                    a.no_way_to = None;
-                    a.search = None;
-                    a.walker.follower = None;
-                    a.activity = Activity::There;
+                    self.give_up_reach(game, actor);
                     self.log(game, actor, AiEvent::Reachable { target, away });
                 } else {
                     if now >= o.probe_at {
                         if let Some(o) = game.awareness.tactics.out_of_reach.get_mut(&actor) {
                             o.probe_at = now + REACH_PROBE_SECONDS;
+                        }
+                        // It cannot strike it either: an enemy it has a way to instead.
+                        let other = if o.helpless { self.reachable_foe(game, nav, actor, target) } else { None };
+                        if let Some((to, away, struck)) = other {
+                            if let Some(a) = game.awareness.actors.get_mut(&actor) {
+                                a.turn_from(target, to, now);
+                            }
+                            self.give_up_reach(game, actor);
+                            self.log(game, actor, AiEvent::TurnsTo { from: target, to, away, struck });
+                            return true;
                         }
                     }
                     if let Some(post) = game.awareness.tactics.posts.get(&actor).copied() {
@@ -713,11 +776,25 @@ impl Ai {
             let own = self.alert_speeds(actor);
             let (walk, run) = (own.walk, own.run * game.awareness.pace_of(actor));
             let a = self.agents.get_mut(&actor).expect("listed");
-            if let Some(Search::Closing { target, .. }) = a.search {
+            if let Some(Search::Closing { target, drift, .. }) = a.search {
                 let speed = if aiming { walk } else { run };
+                // One with a distance to keep off (`Awareness::keep_off`) keeps its
+                // target's pace once within its own, and comes no nearer than that.
+                let keep_off = game.awareness.keep_off.get(&actor).copied().filter(|k| *k > 0.0);
+                let speed = keep_off.map_or(speed, |_| chase_speed(speed, away, stop, drift.on(at, now).speed));
                 if a.walker.speed != speed {
                     (a.walker.speed, a.walk_pace) = (speed, None);
-                    self.log(game, actor, AiEvent::Pace { target, aiming });
+                    if keep_off.is_none() {
+                        self.log(game, actor, AiEvent::Pace { target, aiming });
+                    }
+                }
+                let a = self.agents.get_mut(&actor).expect("listed");
+                // No step of this update takes it nearer than that either: the check below
+                // sees where it stood before its last one.
+                a.walker.keep_from = keep_off.filter(|_| sees).map(|k| ([at[0], at[1]], k));
+                if sees && a.activity == Activity::Travelling && keep_off.is_some_and(|k| away < k) {
+                    a.walker.follower = None;
+                    a.activity = Activity::There;
                 }
             }
             if self.agents[&actor].activity != Activity::Travelling {
@@ -725,9 +802,17 @@ impl Ai {
             }
             return true;
         }
-        let Some(alarm) = aw.search_alarm().copied() else { return true };
+        // A player it notices now it goes for; it searches when it has no way there, and once
+        // it notices them no more.
+        if let Some((target, at)) = game.goes_for_noticed(actor) {
+            if self.noticed_step(game, nav, actor, target, at, dt) {
+                return true;
+            }
+        }
+        let Some(alarm) = game.awareness.get(actor).and_then(|aw| aw.search_alarm()).copied() else { return true };
+        let a = &self.agents[&actor];
         // [design, #2010] A finished member waits for its Lost party's other shares.
-        if aw.state == State::Lost && game.searches_done(actor, alarm.owner) >= game.group_settings().remove_search_count {
+        if state == State::Lost && game.searches_done(actor, alarm.owner) >= game.group_settings().remove_search_count {
             game.searched_once(actor, alarm.owner);
             let a = self.agents.get_mut(&actor).expect("listed");
             a.search = Some(Search::Waiting { owner: alarm.owner });
@@ -809,6 +894,49 @@ impl Ai {
                 let c = centre_for(feet);
                 self.search_at(game, nav, actor, c, c, alarm.at, 0, false, alarm.owner);
             }
+        }
+        true
+    }
+
+    /// An actor that only notices the player `target`, at `at` as last measured, closes in on
+    /// them at a walk ([`Game::goes_for_noticed`], #10426), the way planned again as they
+    /// move, and stands facing them within [`NOTICED_STOP`]. Returns false when it finds no
+    /// way there: it searches, and gives up on one it cannot reach, as before (#3031).
+    fn noticed_step(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId, target: FormId, at: [f32; 3], dt: f32) -> bool {
+        let now = game.time;
+        let a = &self.agents[&actor];
+        let (space, feet) = (a.walker.space, a.walker.feet);
+        let away = goal::dist(feet, at);
+        let on_way = a.activity == Activity::Travelling;
+        match a.search {
+            Some(Search::Closing { target: t, to, since, .. }) if t == target && on_way && keeps_way(to, since, at, away, NOTICED_STOP, now) => return true,
+            // Near them, or at the end of a way that leads no nearer.
+            Some(Search::Closing { target: t, to, .. }) if t == target && !on_way && goal::dist(to, at) < CLOSE_REPLAN_DISTANCE => {
+                self.face(game, actor, Place { space, pos: at }, dt);
+                return true;
+            }
+            _ => {}
+        }
+        if a.no_way_to.is_some_and(|(t, until, _)| t == target && now < until) {
+            return false;
+        }
+        let params = self.chase_params(game, actor);
+        let speed = self.alert_speeds(actor).walk;
+        let a = self.agents.get_mut(&actor).expect("listed");
+        a.wait_until = None;
+        let first = !matches!(a.search, Some(Search::Closing { target: t, .. }) if t == target);
+        let point = nav.nearest(space, chase_goal(feet, at, NOTICED_STOP), 512.0).map(|(_, p)| p);
+        let Some((to, length)) = point.and_then(|p| a.walker.go_to(nav, Place { space, pos: p }, &params).ok().map(|path| (p, path.length))) else {
+            a.no_way_to = Some((target, now + NO_WAY_RETRY_SECONDS, NO_WAY_RETRY_SECONDS));
+            return false;
+        };
+        (a.walker.speed, a.walk_pace, a.no_way_to) = (speed, None, None);
+        a.activity = Activity::Travelling;
+        a.trip_started = now;
+        a.trip_from = a.walker.travelled;
+        a.search = Some(Search::Closing { target, to: at, since: now, drift: Drift::begin(at, now) });
+        if first {
+            self.log(game, actor, AiEvent::GoesForNoticed { target, to, away, length });
         }
         true
     }
@@ -939,11 +1067,22 @@ impl Ai {
     /// Without a way there the actor holds its ground.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn close_in(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId, target: FormId, at: [f32; 3], away: f32, stop: f32) {
-        let params = self.path_params(game, actor);
+        let in_combat = game.awareness.state(actor).in_combat();
+        let now = game.time;
+        // No way found to this target a moment ago: hold, without searching again.
+        let retry_later = self.agents.get(&actor).and_then(|a| a.no_way_to).is_some_and(|(t, until, _)| t == target && now < until);
+        let params = if retry_later {
+            // No way is planned below, so what one may use is not worked out. The actor's
+            // state is reached for as [`Ai::path_params`] does, which a co-op host notes.
+            let _ = game.world.get(actor);
+            self.cfg.params.clone()
+        } else {
+            self.path_params(game, actor)
+        };
+        let params = if in_combat { chase(params) } else { params };
         let aiming = game.awareness.aiming.contains(&actor);
         let own = self.alert_speeds(actor);
         let speed = if aiming { own.walk } else { own.run * game.awareness.pace_of(actor) };
-        let now = game.time;
         // A way that ends short of an actor the AI walks does not count it out of reach,
         // only no way at all (§24): such an actor stands on the navmesh or where a script
         // put it, and its place in the game can keep the height a script gave it while
@@ -951,7 +1090,6 @@ impl Ai {
         // (smoke `ncr-fiends`) kept theirs about 190 units above the rock they stood on,
         // and a fiend counted them out of its reach on open ground (#7316).
         let target_walks = self.agents.contains_key(&target);
-        let in_combat = game.awareness.state(actor).in_combat();
         let a = self.agents.get_mut(&actor).expect("listed");
         if in_combat {
             a.was_in_combat = true;
@@ -965,11 +1103,24 @@ impl Ai {
         // Led only while it has ground to make up: at its distance it keeps there.
         let ahead = if away > stop { lead(at, drift.speed) } else { at };
         let goal = chase_goal(a.walker.feet, [ahead[0], ahead[1], at[2]], stop);
-        // No way found to this target a moment ago: hold, without searching again.
-        let retry_later = a.no_way_to.is_some_and(|(t, until, _)| t == target && now < until);
         let point = if retry_later { None } else { nav.nearest(space, goal, 512.0).map(|(_, p)| p) };
         (a.walker.speed, a.walk_pace) = (speed, None);
-        let path = point.and_then(|p| a.walker.go_to(nav, Place { space, pos: p }, &params).ok()).map(|path| path.length);
+        let path = point.and_then(|p| {
+            let (from, to) = (Place { space, pos: a.walker.feet }, Place { space, pos: p });
+            // Searched for from here before, and nothing has changed since: still no way.
+            if in_combat && self.lost_ways.knows(nav, actor, from, to, &params, now) {
+                return None;
+            }
+            match a.walker.go_to(nav, to, &params) {
+                Ok(path) => Some(path.length),
+                Err(e) => {
+                    if in_combat {
+                        self.lost_ways.add(nav, actor, from, to, &params, &e, now);
+                    }
+                    None
+                }
+            }
+        });
         if !retry_later {
             a.no_way_to = match (path, a.no_way_to) {
                 (Some(_), _) => None,
@@ -1007,7 +1158,7 @@ impl Ai {
                     a.walker.follower = None;
                     a.activity = Activity::There;
                     a.search = Some(Search::Holding { target });
-                    game.awareness.tactics.out_of_reach.insert(actor, OutOfReach { target, since: now, probe_at: now + REACH_PROBE_SECONDS });
+                    game.awareness.tactics.out_of_reach.insert(actor, OutOfReach { target, since: now, probe_at: now + REACH_PROBE_SECONDS, helpless: false });
                     let end = if why == ReachWhy::WayEndsShort { point } else { None };
                     self.log(game, actor, AiEvent::OutOfReach { target, why, away, end, at: [ahead[0], ahead[1], at[2]] });
                     return;
@@ -1040,17 +1191,77 @@ impl Ai {
     /// that ends within the distance it attacks from (docs/design/combat-ai.md §24): the
     /// way its chase would take ([`chase_goal`], [`way_reaches`]), searched without
     /// walking it.
-    fn reaches_again(&self, game: &mut Game, nav: &NavGraph, actor: FormId, target: FormId, at: [f32; 3]) -> bool {
+    fn reaches_again(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId, target: FormId, at: [f32; 3]) -> bool {
         let Some((stop, _)) = game.awareness.engage.get(&actor).copied() else { return false };
-        let params = self.path_params(game, actor);
-        let a = &self.agents[&actor];
-        if self.agents.contains_key(&target) {
-            // An actor out of reach only for want of any way ([`Ai::close_in`]): any way
-            // to it will do.
-            let (space, feet) = (a.walker.space, a.walker.feet);
-            return nav.nearest(space, chase_goal(feet, at, stop), 512.0).is_some_and(|(_, p)| nav.can_reach(Place { space, pos: feet }, Place { space, pos: p }, &params));
+        let params = self.chase_params(game, actor);
+        let (space, feet) = (self.agents[&actor].walker.space, self.agents[&actor].walker.feet);
+        let Some((_, p)) = nav.nearest(space, chase_goal(feet, at, stop), 512.0) else { return false };
+        // An actor the AI walks is out of reach only for want of any way ([`Ai::close_in`]):
+        // any way to it will do.
+        if !self.agents.contains_key(&target) && !way_reaches(p, at, stop) {
+            return false;
         }
-        reaches_unled(nav, a.walker.space, a.walker.feet, at, stop, &params)
+        let (from, to) = (Place { space, pos: feet }, Place { space, pos: p });
+        if self.lost_ways.knows(nav, actor, from, to, &params, game.time) {
+            return false;
+        }
+        match find_way(nav, from, to, &params) {
+            Ok(()) => true,
+            Err(e) => {
+                self.lost_ways.add(nav, actor, from, to, &params, &e, game.time);
+                false
+            }
+        }
+    }
+
+    /// Its target is no longer one out of reach: the mark goes with its hiding post, and the
+    /// chase starts afresh.
+    fn give_up_reach(&mut self, game: &mut Game, actor: FormId) {
+        game.awareness.tactics.out_of_reach.remove(&actor);
+        if game.awareness.tactics.posts.get(&actor).is_some_and(|p| matches!(p.kind, PostKind::Hide | PostKind::Withdraw)) {
+            game.awareness.tactics.posts.remove(&actor);
+        }
+        let a = self.agents.get_mut(&actor).expect("listed");
+        a.no_way_to = None;
+        a.search = None;
+        a.walker.follower = None;
+        a.activity = Activity::There;
+    }
+
+    /// The enemy a fighter that can neither reach nor strike `target` turns to
+    /// (docs/design/combat-ai.md §24, #10227): of the others it detects, or that hit it
+    /// lately, in its space, those hitting it first and then the nearest, the first of
+    /// [`TURN_TRIES`] it has a way to. With where that one stands and whether it is hitting it.
+    fn reachable_foe(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId, target: FormId) -> Option<(FormId, f32, bool)> {
+        let now = game.time;
+        let (space, feet) = (self.agents[&actor].walker.space, self.agents[&actor].walker.feet);
+        let aw = game.awareness.get(actor)?;
+        let mut foes: Vec<(FormId, [f32; 3], bool)> = aw
+            .targets
+            .iter()
+            .filter(|(id, _)| **id != target && !aw.passed_over.contains_key(id))
+            .map(|(id, t)| (*id, t, aw.struck_lately(*id, now)))
+            .filter(|(id, t, struck)| t.band == Band::Detected || (*struck && aw.held.contains(id)))
+            .filter_map(|(id, _, struck)| goal::place_of_ref(game, id).filter(|p| p.space == space).map(|p| (id, p.pos, struck)))
+            .collect();
+        foes.sort_by(|a, b| b.2.cmp(&a.2).then(goal::dist(feet, a.1).total_cmp(&goal::dist(feet, b.1))));
+        foes.into_iter().take(TURN_TRIES).find(|(id, at, _)| self.reaches_again(game, nav, actor, *id, *at)).map(|(id, at, struck)| (id, goal::dist(feet, at), struck))
+    }
+
+    /// Look for a way to one of the targets `actor` passes over, when it is due
+    /// (`fnv_game::awareness::Awareness::passed_over`): with one it is a target as any other.
+    fn probe_passed_over(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId) {
+        let now = game.time;
+        let due = game.awareness.get(actor).and_then(|a| a.passed_over.iter().find(|(_, at)| now >= **at).map(|(id, _)| *id));
+        let Some(who) = due else { return };
+        let space = self.agents[&actor].walker.space;
+        let reached = goal::place_of_ref(game, who).filter(|p| p.space == space).is_some_and(|p| self.reaches_again(game, nav, actor, who, p.pos));
+        let Some(a) = game.awareness.actors.get_mut(&actor) else { return };
+        if reached {
+            a.passed_over.remove(&who);
+        } else {
+            a.passed_over.insert(who, now + PASSED_OVER_PROBE_SECONDS);
+        }
     }
 
     /// How fast `actor` goes to `post`: running if the post asks for it, walking while
@@ -1058,6 +1269,20 @@ impl Ai {
     fn post_speed(&self, game: &Game, actor: FormId, post: Post) -> f32 {
         let own = self.alert_speeds(actor);
         if post.run && !game.awareness.aiming.contains(&actor) { own.run * game.awareness.pace_of(actor) } else { own.walk }
+    }
+
+    /// What `actor`'s way to an enemy may use in a fight ([`chase`]).
+    fn chase_params(&self, game: &mut Game, actor: FormId) -> fnv_nav::PathParams {
+        chase(self.path_params(game, actor))
+    }
+
+    /// What `actor`'s way to a combat post may use. Combat tactical posts (flank, cover,
+    /// peek, sidestep, back-off, shift, guard, bound) are always in the fighter's current
+    /// space; never route out through a load door into another space to reach them
+    /// [design, #3224]. Public so that the combat AI can ask for a post it can reach
+    /// (a run from a grenade, docs/design/combat-ai.md §17.7).
+    pub fn post_params(&self, game: &mut Game, actor: FormId) -> fnv_nav::PathParams {
+        within(no_load_doors(self.path_params(game, actor)), POST_SEARCH_LIMIT)
     }
 
     /// Go to the combat AI's `post`, or stand there facing `target` (at `at`). Returns
@@ -1111,21 +1336,30 @@ impl Ai {
             }
             _ => {}
         }
-        let mut params = self.path_params(game, actor);
-        // Combat tactical posts (flank, cover, peek, sidestep, back-off, shift, guard,
-        // bound) are always in the fighter's current space; never route out through a load
-        // door into another space to reach them [design, #3224].
-        params.doors = false;
+        let params = self.post_params(game, actor);
         let speed = self.post_speed(game, actor, post);
         // A Ghost's dodge is a step, the Ghost facing its target ([`Ai::sidesteps`]); so is
         // its step back from a target too near. Everyone else turns to its way as before.
-        let sidestep = matches!(post.kind, PostKind::Dodge | PostKind::BackOff) && self.sidesteps(actor);
+        // So is the step back of a creature with its own attack after a chase (#10552): a
+        // few steps, which turning round and back would take far longer than walking.
+        let sidestep = matches!(post.kind, PostKind::Dodge | PostKind::BackOff) && self.sidesteps(actor)
+            || post.kind == PostKind::BackOff && game.awareness.keep_off.contains_key(&actor);
         let a = self.agents.get_mut(&actor).expect("listed");
         let from = a.walker.feet;
         let point = nav.nearest(space, post.at, 256.0).map(|(_, p)| p);
         (a.walker.speed, a.walk_pace) = (speed, None);
         let path = point.and_then(|p| {
-            let path = a.walker.go_to(nav, Place { space, pos: p }, &params).ok()?;
+            let (here, to) = (Place { space, pos: from }, Place { space, pos: p });
+            if self.lost_ways.knows(nav, actor, here, to, &params, now) {
+                return None;
+            }
+            let path = match a.walker.go_to(nav, to, &params) {
+                Ok(path) => path,
+                Err(e) => {
+                    self.lost_ways.add(nav, actor, here, to, &params, &e, now);
+                    return None;
+                }
+            };
             let length = path.length;
             let legs = path.legs.len();
             if post_route_allowed(goal::dist(from, p), length, legs) {

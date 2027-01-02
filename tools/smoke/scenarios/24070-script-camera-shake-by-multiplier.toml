@@ -1,0 +1,20 @@
+[[scenario]]
+name = "script-camera-shake-by-multiplier"
+source = "#10480: in the original a script's SetCameraShake moves the HUD 10 units x the multiplier from its rest (5 to 100 for 0.5 to 10), the view dips about 16 degrees a unit of multiplier and is not capped at 2, and a second call replaces the first [observed: p149_script_camera_shake_10355, p160_shake_and_a_menu_10355; docs/spec-notes/ext-jg7.md]"
+note = "Outdoors in Goodsprings at noon. From the console: SetCameraShake 0.5 3 at 5 s, SetCameraShake 4 5 at 6 s (replacing it), SetCameraShake 0.5 1 at 7 s (replacing that; the HUD is back at rest about 1 s later), then CamShakeNHUD 10 2 at 12 s (the view alone, the HUD never moves). The log line of each call gives the HUD's distance and the view's largest dip as asked. The pictures: 6.5 s, the console closed, the HUD 40 units off, 13 s the view dipped strongly with the HUD at rest."
+areas = ["scripts", "hud"]
+paths = ["engine/nvf-play/src/shake.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_CONSOLE = "5:SetCameraShake 0.5 3;6:SetCameraShake 4 5;6.2:close;7:SetCameraShake 0.5 1;7.3:close;12:CamShakeNHUD 10 2;12.3:close", NVF_PLAY_TEST_SHOTS = "6.5:script_shake_4.png,13:script_shake_no_hud_10.png" }
+args = ["--cell", "Goodsprings", "--pos=-69290,2800,8700", "--heading", "0", "--play", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 18
+order = [[
+  { re = 'shake: a script shakes the view and the HUD for 3\.00 s \(multiplier 0\.5\): the HUD 5 units off its rest, the view dips up to 8 degrees', label = "0.5: the HUD 5 units off, a dip of 8 degrees" },
+  { re = 'shake: a script shakes the view and the HUD for 5\.00 s \(multiplier 4\): the HUD 40 units off its rest, the view dips up to 64 degrees', label = "4: the HUD 40 units off, not capped at 2" },
+  { re = 'shake: a script shakes the view and the HUD for 1\.00 s \(multiplier 0\.5\): the HUD 5 units off', label = "a second call replaces the first" },
+  { re = 'shake: the HUD is back at rest', label = "back at rest after the 1 s of the last call" },
+  { re = 'shake: a script shakes the view for 2\.00 s \(multiplier 10\): the HUD 0 units off its rest, the view dips up to 70 degrees', label = "CamShakeNHUD 10 2: the view alone, at our 70-degree bound" },
+]]
+expect = [
+  { re = 'shake: the HUD is back at rest', count = 1, label = "the view-only shake never moves the HUD" },
+  { gap = ['shake: a script shakes the view and the HUD for 1.00 s', 'shake: the HUD is back at rest'], range = [0.8, 1.5], label = "the last call's 1 s, then rest (no 5 s left over from the call it replaced)" },
+]

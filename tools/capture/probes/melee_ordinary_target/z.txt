@@ -1,0 +1,1 @@
+SetOnKeyDownEventHandler (CompileScript "strike.gek") 1 35

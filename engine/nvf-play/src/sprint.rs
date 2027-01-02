@@ -3,6 +3,13 @@
 //! runs faster for Action Points; off ([`MovementInertia::sprint_on`] false) the player
 //! moves exactly as in the original.
 //!
+//! [design] These are the defaults. `sprint-speed`, `sprint-speed-scale` (70%-100% slider
+//! in Tweaks > Gameplay > Movement and Jumping), and `sprint-agility-bonus` tune speed.
+//! `sprint-ap-cost` sets AP per second and `sprint-min-ap` gates starting when spending AP.
+//! With `sprint-ap-combat-only`, exploration costs nothing and allows regeneration.
+//! Guests use the host's fighting or searching state. `sprint-while-reloading` and
+//! `sprint-while-swapping` independently allow sprinting through those actions.
+//!
 //! - **Speed** ([`sprint_velocity`]): a full sprint is [`SPRINT_SPEED`] × the speed the
 //!   player would have running, with every pace `crate::player::step` puts on a run
 //!   (crippled legs, `RunPace`'s two-handed weapon, `PerkSpeed`'s Modify Run Speed perks,
@@ -23,8 +30,8 @@
 //!   on the player's Action Points, as the tweaks' run cost and VATS do), never more than
 //!   the player has, so AP never goes under 0 (issue #2601), and AP's own perks and effects
 //!   (more most AP from Agility, chems and armour; the Action Point Regen perks) act on it.
-//!   While sprinting the AP does not come back (`crate::vats_mode`'s regeneration waits
-//!   for [`StanceMotion::sprinting`]). At 0 the sprint ends and does not start again
+//!   While spending AP on sprinting, AP does not come back (`crate::vats_mode`'s regeneration waits
+//!   for [`StanceMotion::sprint_draining_ap`]). At 0 the sprint ends and does not start again
 //!   until the control is let go and AP has come back. None is spent in god mode.
 //! - **What stops it** ([`Blocked`]): the control let go, aiming or blocking, the trigger
 //!   (an attack), a reload (`crate::combat::Combat::player_reloading`) [design, #3000], a
@@ -79,6 +86,17 @@ use bevy::prelude::*;
 /// A full sprint is this many times the run speed the player has now (after perks, Speed
 /// Mult, armour and the rest) [design, #3000; the request: "default 1.45x run"].
 pub const SPRINT_SPEED: f32 = 1.45;
+/// Minimum `sprint-speed-scale` slider value: 70% of full sprint speed (30% slower than
+/// default [`SPRINT_SPEED`], keeping full sprint at `1.015x` run speed) [design].
+pub const SPRINT_SPEED_SCALE_MIN: f32 = 0.70;
+/// Step size for the `sprint-speed-scale` slider (1% increments from 70% to 100%, 31 stops)
+/// [design].
+pub const SPRINT_SPEED_SCALE_STEP: f32 = 0.01;
+/// Settings key for the Sprint speed slider (Tweaks > Gameplay > Movement and Jumping) [design].
+pub const SPRINT_SPEED_SCALE_KEY: &str = "sprint-speed-scale";
+/// Note for the `sprint-speed-scale` row [design].
+pub const SPRINT_SPEED_SCALE_NOTE: &str =
+    "Scales sprint speed from 70% (30% slower) to 100% (default 1.45x run speed); never slows sprint below run speed.";
 /// Action Points a second of sprinting costs, a fixed amount whatever the most AP is
 /// [design, #3000; the request: "10 AP per second"].
 pub const SPRINT_AP_PER_SECOND: f32 = 10.0;
@@ -172,28 +190,88 @@ pub fn heart_pace(ap: Ap) -> HeartPace {
     }
 }
 
-/// The sprint's values for this run: the constants, or the test aids' (module notes).
+/// The sprint's values for this run: the settings' choices, or the test aids' overrides
+/// (`NVF_SPRINT_SPEED` / `NVF_SPRINT_AP_PER_SECOND`, module notes).
 #[derive(Resource, Debug, Clone, Copy, PartialEq)]
 pub struct SprintTuning {
+    /// Active sprint speed multiplier (after Agility scaling, read by `crate::player`).
     pub speed: f32,
+    /// Configured base sprint speed multiplier (`sprint-speed`, default [`SPRINT_SPEED`]).
+    pub base_speed: f32,
+    /// Slider scale applied to `base_speed` (`sprint-speed-scale`, `0.70..=1.00`, default `1.0`).
+    pub speed_scale: f32,
+    /// Configured Action Points drained per second (`sprint-ap-cost`, default [`SPRINT_AP_PER_SECOND`]).
     pub ap_per_second: f32,
+    /// When true, sprinting only drains AP in combat (`sprint-ap-combat-only`).
+    pub ap_combat_only: bool,
+    /// Minimum AP required to start sprinting when AP drain applies (`sprint-min-ap`).
+    pub min_ap: f32,
+    /// When true, reloading does not interrupt or block sprinting (`sprint-while-reloading`).
+    pub while_reloading: bool,
+    /// When true, holstering/swapping weapons does not interrupt or block sprinting (`sprint-while-swapping`).
+    pub while_swapping: bool,
+    /// Additional sprint speed multiplier per Agility point above 5, and penalty per point
+    /// below 5 (`sprint-agility-bonus`, e.g. `0.02` = 2% per AGL).
+    pub agility_bonus: f32,
+    env_speed: Option<f32>,
+    env_ap_per_second: Option<f32>,
 }
 
 impl Default for SprintTuning {
     fn default() -> Self {
-        SprintTuning { speed: SPRINT_SPEED, ap_per_second: SPRINT_AP_PER_SECOND }
+        SprintTuning {
+            speed: SPRINT_SPEED,
+            base_speed: SPRINT_SPEED,
+            speed_scale: 1.0,
+            ap_per_second: SPRINT_AP_PER_SECOND,
+            ap_combat_only: false,
+            min_ap: 0.0,
+            while_reloading: false,
+            while_swapping: false,
+            agility_bonus: 0.0,
+            env_speed: None,
+            env_ap_per_second: None,
+        }
     }
 }
 
 impl SprintTuning {
-    /// The constants, or `NVF_SPRINT_SPEED` and `NVF_SPRINT_AP_PER_SECOND` where set.
+    /// The defaults, with `NVF_SPRINT_SPEED` and `NVF_SPRINT_AP_PER_SECOND` where set.
     pub fn from_env() -> SprintTuning {
         let read = |name: &str, lo: f32, hi: f32| std::env::var(name).ok().and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite()).map(|v| v.clamp(lo, hi));
-        let t = SprintTuning { speed: read("NVF_SPRINT_SPEED", 1.0, 3.0).unwrap_or(SPRINT_SPEED), ap_per_second: read("NVF_SPRINT_AP_PER_SECOND", 0.0, 1000.0).unwrap_or(SPRINT_AP_PER_SECOND) };
-        if t != SprintTuning::default() {
+        let env_speed = read("NVF_SPRINT_SPEED", 1.0, 3.0);
+        let env_ap_per_second = read("NVF_SPRINT_AP_PER_SECOND", 0.0, 1000.0);
+        let base_speed = env_speed.unwrap_or(SPRINT_SPEED);
+        let ap_per_second = env_ap_per_second.unwrap_or(SPRINT_AP_PER_SECOND);
+        let t = SprintTuning { speed: base_speed, base_speed, ap_per_second, env_speed, env_ap_per_second, ..SprintTuning::default() };
+        if env_speed.is_some() || env_ap_per_second.is_some() {
             info!("sprint: test aid: {:.2} x the run, {:.1} AP a second", t.speed, t.ap_per_second);
         }
         t
+    }
+
+    /// Base sprint speed multiplier after the `sprint-speed-scale` slider, honouring the
+    /// `NVF_SPRINT_SPEED` test aid when set.
+    pub fn effective_base_speed(&self) -> f32 {
+        if let Some(speed) = self.env_speed {
+            return speed;
+        }
+        (self.base_speed * self.speed_scale.clamp(SPRINT_SPEED_SCALE_MIN, 1.0)).max(1.0)
+    }
+
+    /// AP drained per second, honouring the `NVF_SPRINT_AP_PER_SECOND` test aid when set.
+    pub fn effective_ap_per_second(&self) -> f32 {
+        self.env_ap_per_second.unwrap_or(self.ap_per_second)
+    }
+}
+
+/// Sprint speed multiplier after Agility scaling: `base_speed + (agility - 5) * agility_bonus`,
+/// clamped to at least `1.0` (never slower than running) [design].
+pub fn effective_speed(base_speed: f32, agility_bonus: f32, agility: Option<f32>) -> f32 {
+    let base = base_speed.max(1.0);
+    match agility.filter(|_| agility_bonus > 0.0) {
+        Some(agl) => (base + (agl - 5.0) * agility_bonus).max(1.0),
+        None => base,
     }
 }
 
@@ -362,11 +440,43 @@ pub struct SprintInput {
     /// The player's AP; `None`: unlimited (god mode, no script runtime), nothing spent.
     pub ap: Option<Ap>,
     pub ap_per_second: f32,
+    /// Whether local combat or the host reports a fight for this player.
+    pub in_combat: bool,
+    /// Only drain AP while in combat (`sprint-ap-combat-only`).
+    pub ap_combat_only: bool,
+    /// Minimum AP required to start sprinting when AP drain applies (`sprint-min-ap`).
+    pub min_ap: f32,
+    /// Allow sprinting while reloading (`sprint-while-reloading`).
+    pub while_reloading: bool,
+    /// Allow sprinting while swapping/holstering weapons (`sprint-while-swapping`).
+    pub while_swapping: bool,
 }
 
 impl Default for SprintInput {
     fn default() -> Self {
-        SprintInput { dt: 0.0, on: true, held: false, mode: SprintMode::Hold, forward: 0.0, right: 0.0, sneaking: false, aiming: false, attacking: false, reloading: false, swapping_weapon: false, encumbered: false, in_water: false, toddler: false, ap: None, ap_per_second: SPRINT_AP_PER_SECOND }
+        SprintInput {
+            dt: 0.0,
+            on: true,
+            held: false,
+            mode: SprintMode::Hold,
+            forward: 0.0,
+            right: 0.0,
+            sneaking: false,
+            aiming: false,
+            attacking: false,
+            reloading: false,
+            swapping_weapon: false,
+            encumbered: false,
+            in_water: false,
+            toddler: false,
+            ap: None,
+            ap_per_second: SPRINT_AP_PER_SECOND,
+            in_combat: false,
+            ap_combat_only: false,
+            min_ap: 0.0,
+            while_reloading: false,
+            while_swapping: false,
+        }
     }
 }
 
@@ -375,6 +485,8 @@ impl Default for SprintInput {
 pub struct SprintStep {
     /// AP to spend this frame (never more than the player has).
     pub spend: f32,
+    /// True when sprinting is actively draining AP this frame (pauses AP regen).
+    pub draining_ap: bool,
     /// The sprint started this frame.
     pub started: bool,
     /// The sprint ended this frame, and why.
@@ -424,7 +536,7 @@ pub struct Sprint {
 impl Sprint {
     /// What stops a sprint now, if anything. `wanted`: the control asks for one (held, or
     /// toggled on); `pressed_off`: Toggle's press that switched it off.
-    fn blocked(&self, i: &SprintInput, wanted: bool, pressed_off: bool) -> Option<Blocked> {
+    fn blocked(&self, i: &SprintInput, wanted: bool, pressed_off: bool, drain_ap: bool) -> Option<Blocked> {
         Some(if !i.on {
             Blocked::SwitchedOff
         } else if pressed_off {
@@ -435,9 +547,9 @@ impl Sprint {
             Blocked::Aiming
         } else if i.attacking {
             Blocked::Attacking
-        } else if i.reloading {
+        } else if i.reloading && !i.while_reloading {
             Blocked::Reloading
-        } else if i.swapping_weapon {
+        } else if i.swapping_weapon && !i.while_swapping {
             Blocked::SwappingWeapon
         } else if i.sneaking {
             Blocked::Sneaking
@@ -449,7 +561,10 @@ impl Sprint {
             Blocked::Toddler
         } else if direction_share(i.forward, i.right) <= 0.0 {
             Blocked::NotAhead
-        } else if self.spent_out || i.ap.is_some_and(|a| a.now <= 0.0) {
+        } else if drain_ap
+            && (self.spent_out
+                || i.ap.is_some_and(|a| a.now <= 0.0 || (!self.sprinting && i.min_ap > 0.0 && a.now < i.min_ap)))
+        {
             Blocked::OutOfAp
         } else {
             return None;
@@ -461,6 +576,7 @@ impl Sprint {
         let dt = i.dt.max(0.0);
         let pressed = i.held && !self.was_held;
         self.was_held = i.held;
+        let drain_ap = i.ap_per_second > 0.0 && (!i.ap_combat_only || i.in_combat);
         // Hold: the control held asks for a sprint. Toggle: a new press switches it on, or
         // off again; a press while it cannot sprint does nothing (a stop clears it below).
         let mut pressed_off = false;
@@ -477,11 +593,11 @@ impl Sprint {
                 self.latched
             }
         };
-        if !wanted {
+        if !wanted || !drain_ap {
             self.spent_out = false;
         }
         let mut step = SprintStep::default();
-        let blocked = self.blocked(&i, wanted, pressed_off);
+        let blocked = self.blocked(&i, wanted, pressed_off, drain_ap);
         // Toggle: whatever stops it ends it; it waits for a new press.
         if blocked.is_some() {
             self.latched = false;
@@ -492,7 +608,7 @@ impl Sprint {
         let mut sprinting = blocked.is_none();
         let mut ended = blocked;
         let mut ap_after = i.ap;
-        if sprinting {
+        if sprinting && drain_ap {
             if let Some(ap) = i.ap {
                 step.spend = (i.ap_per_second.max(0.0) * dt).min(ap.now.max(0.0));
                 let mut left = ap.now - step.spend;
@@ -508,6 +624,7 @@ impl Sprint {
                 }
                 ap_after = Some(Ap { now: left, max: ap.max });
             }
+            step.draining_ap = sprinting;
         }
         if sprinting && !self.sprinting {
             step.started = true;
@@ -521,19 +638,19 @@ impl Sprint {
         }
         if self.sprinting && !sprinting {
             step.ended = ended;
-            // Stopping low on AP leaves the player out of breath.
-            let strength = ap_after.map_or(0.0, winded_strength);
+            // Stopping low on AP leaves the player out of breath (only when AP drain applied).
+            let strength = if drain_ap { ap_after.map_or(0.0, winded_strength) } else { 0.0 };
             if strength > 0.0 {
                 self.winded.start(strength);
                 step.winded = Some(strength);
             }
         }
         self.sprinting = sprinting;
-        // The heartbeat: while sprinting and after it until the AP is back over the slower
-        // beat's share; none for AP spent without a sprint, or with the switch off.
-        self.from_sprint |= sprinting;
+        // The heartbeat: while sprinting (with AP drain) and after it until the AP is back
+        // over the slower beat's share; none for AP spent without a sprint, or with the switch off.
+        self.from_sprint |= sprinting && drain_ap;
         let pace = if i.on { ap_after.map_or(HeartPace::Off, heart_pace) } else { HeartPace::Off };
-        if !sprinting && pace == HeartPace::Off {
+        if !(sprinting && drain_ap) && pace == HeartPace::Off {
             self.from_sprint = false;
         }
         self.heart = if self.from_sprint { pace } else { HeartPace::Off };
@@ -572,6 +689,15 @@ fn player_ap(script: Option<&mut crate::script::ScriptState>, sim: Option<&mut c
     })
 }
 
+/// The player's current Agility actor value, through the script runtime (`None` without one).
+fn player_agility(script: Option<&mut crate::script::ScriptState>, sim: Option<&mut crate::sim::SimState>) -> Option<f32> {
+    use fnv_game::actor_values::AGILITY;
+    let (rt, sim) = (script?.rt.as_mut()?, sim?);
+    crate::script::with_world(rt, sim, |rt| {
+        fnv_game::functions::actor_value(&mut rt.game, fnv_sim::FormId::PLAYER_REF, AGILITY).ok().map(|v| v as f32)
+    })
+}
+
 /// Spend `amount` of the player's AP, as the game's AP costs are spent.
 fn spend_ap(script: Option<&mut crate::script::ScriptState>, sim: Option<&mut crate::sim::SimState>, amount: f32) {
     use fnv_game::actor_values::ACTION_POINTS;
@@ -587,6 +713,20 @@ fn spend_ap(script: Option<&mut crate::script::ScriptState>, sim: Option<&mut cr
     });
 }
 
+/// World state read by [`update`]: physics, combat reload state, and active fight flag.
+type SprintWorld<'w> = (
+    Option<Res<'w, crate::phys::PhysState>>,
+    Option<Res<'w, crate::combat::Combat>>,
+    Option<Res<'w, crate::after_combat::AfterCombat>>,
+);
+
+/// Guest NPCs have no local detection. Use the host's report for that player.
+fn sprint_combat(game: Option<&fnv_game::Game<'_>>, local: bool) -> bool {
+    let Some(game) = game.filter(|g| g.coop_guest) else { return local };
+    let seen = game.player_sneak_seen();
+    seen.fighting.is_some() || seen.searching.is_some()
+}
+
 /// The frame's sprint (after the keys and the walk rules, before the physics steps):
 /// [`StanceMotion::sprinting`], [`StanceMotion::sprint_share`] and
 /// [`StanceMotion::winded`], and the AP spent.
@@ -596,10 +736,10 @@ pub fn update(
     inertia: Option<Res<MovementInertia>>,
     control: Res<PlayerControl>,
     intent: Res<MoveIntent>,
-    (phys, combat): (Option<Res<crate::phys::PhysState>>, Option<Res<crate::combat::Combat>>),
+    (phys, combat, after): SprintWorld<'_>,
     weapon_wheel: Option<Res<crate::weapon_wheel::WeaponWheel>>,
     toddler: Option<Res<crate::player::PlayerToddler>>,
-    (mut sprint, mut stance, tuning, mode): (ResMut<Sprint>, ResMut<StanceMotion>, Res<SprintTuning>, Option<Res<SprintMode>>),
+    (mut sprint, mut stance, mut tuning, mode): (ResMut<Sprint>, ResMut<StanceMotion>, ResMut<SprintTuning>, Option<Res<SprintMode>>),
     mut script: Option<ResMut<crate::script::ScriptState>>,
     mut sim: Option<ResMut<crate::sim::SimState>>,
     mut corner: Option<ResMut<crate::corner_messages::CornerMessages>>,
@@ -607,12 +747,28 @@ pub fn update(
     let on = inertia.as_deref().is_some_and(MovementInertia::sprint_on);
     // At rest with the switch off and nothing left to ease out: nothing to read.
     if !on && !sprint.sprinting && sprint.share() == 0.0 && sprint.winded() == 0.0 && sprint.heart() == HeartPace::Off {
-        if (stance.sprinting, stance.sprint_share, stance.winded) != (false, 0.0, 0.0) {
-            (stance.sprinting, stance.sprint_share, stance.winded) = (false, 0.0, 0.0);
+        if (stance.sprinting, stance.sprint_draining_ap, stance.sprint_share, stance.winded) != (false, false, 0.0, 0.0) {
+            (stance.sprinting, stance.sprint_draining_ap, stance.sprint_share, stance.winded) = (false, false, 0.0, 0.0);
         }
         return;
     }
     let god = crate::combat::god_mode();
+    let in_combat = tuning.ap_combat_only && sprint_combat(
+        script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game),
+        after.as_deref().is_some_and(|a| a.fighting),
+    );
+    let ap_per_second = tuning.effective_ap_per_second();
+    // Refresh effective sprint speed (honouring `sprint-speed-scale` slider, `sprint-speed`
+    // INI key, `NVF_SPRINT_SPEED` override, and optional `sprint-agility-bonus` scaling).
+    let agility = if tuning.agility_bonus > 0.0 && (control.sprint_held || sprint.sprinting || sprint.share() > 0.0) {
+        player_agility(script.as_deref_mut(), sim.as_deref_mut())
+    } else {
+        None
+    };
+    let next_speed = effective_speed(tuning.effective_base_speed(), tuning.agility_bonus, agility);
+    if (tuning.speed - next_speed).abs() > 1e-4 {
+        tuning.speed = next_speed;
+    }
     // Read while the control is held, a sprint runs (its end measures out of breath) or its
     // heartbeat may still beat.
     let ap = if god || !(control.sprint_held || sprint.sprinting || sprint.from_sprint) { None } else { player_ap(script.as_deref_mut(), sim.as_deref_mut()) };
@@ -633,14 +789,19 @@ pub fn update(
         in_water,
         toddler: toddler.as_deref().is_some_and(|t| t.active),
         ap,
-        ap_per_second: tuning.ap_per_second,
+        ap_per_second,
+        in_combat,
+        ap_combat_only: tuning.ap_combat_only,
+        min_ap: tuning.min_ap,
+        while_reloading: tuning.while_reloading,
+        while_swapping: tuning.while_swapping,
     });
     if step.spend > 0.0 {
         spend_ap(script.as_deref_mut(), sim.as_deref_mut(), step.spend);
     }
     let ap_text = |a: Option<Ap>| a.map_or("AP unlimited".to_string(), |a| format!("{:.0} of {:.0} AP", a.now.max(0.0), a.max));
     if step.started {
-        info!("sprint: started, {} ({:.2} x the run, {:.1} AP a second)", ap_text(ap), tuning.speed, tuning.ap_per_second);
+        info!("sprint: started, {} ({:.2} x the run, {:.1} AP a second)", ap_text(ap), tuning.speed, ap_per_second);
     }
     if let Some(why) = step.ended {
         let left = ap.map(|a| Ap { now: a.now - step.spend, max: a.max });
@@ -656,8 +817,130 @@ pub fn update(
         info!("sprint: out of breath, strength {w:.2}");
     }
     stance.sprinting = sprint.sprinting;
+    stance.sprint_draining_ap = step.draining_ap;
     stance.sprint_share = sprint.share();
     stance.winded = sprint.winded();
+}
+
+/// INI-only `[Settings]` keys for Sprint engine tuning (read on startup via
+/// [`read_sprint_ini`], preserved across Settings page saves, keeping the Settings UI
+/// focused on the single `sprint-ap-combat-only` row) [design].
+pub const INI_SPEED_KEY: &str = "sprint-speed";
+pub const INI_AGILITY_BONUS_KEY: &str = "sprint-agility-bonus";
+pub const INI_AP_COST_KEY: &str = "sprint-ap-cost";
+pub const INI_MIN_AP_KEY: &str = "sprint-min-ap";
+pub const INI_WHILE_RELOADING_KEY: &str = "sprint-while-reloading";
+pub const INI_WHILE_SWAPPING_KEY: &str = "sprint-while-swapping";
+
+fn parse_ini_f32(text: &str, key: &str, lo: f32, hi: f32) -> Option<f32> {
+    fnv_install::ini_get(text, crate::settings::SECTION, key)?
+        .trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(lo, hi))
+}
+
+fn parse_ini_bool(text: &str, key: &str) -> Option<bool> {
+    let raw = fnv_install::ini_get(text, crate::settings::SECTION, key)?;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+/// Apply INI-backed Sprint tuning overrides from `NVForever.ini` `[Settings]` onto `tuning`,
+/// preserving `NVF_SPRINT_SPEED` / `NVF_SPRINT_AP_PER_SECOND` env test aids [design].
+pub(crate) fn apply_sprint_ini(text: &str, tuning: &mut SprintTuning) {
+    if let Some(raw) = fnv_install::ini_get(text, crate::settings::SECTION, INI_SPEED_KEY) {
+        match raw.trim().parse::<f32>().ok().filter(|v| v.is_finite()) {
+            Some(v) if v >= 1.0 => tuning.base_speed = v.clamp(1.0, 3.0),
+            Some(v) => warn!("sprint: ignoring {INI_SPEED_KEY}={v} (must be >= 1.0, keeping default {SPRINT_SPEED:.2}x)"),
+            None => warn!("sprint: ignoring malformed {INI_SPEED_KEY}={raw:?} (keeping default {SPRINT_SPEED:.2}x)"),
+        }
+    }
+    if let Some(pct) = parse_ini_f32(text, INI_AGILITY_BONUS_KEY, 0.0, 15.0) {
+        tuning.agility_bonus = pct / 100.0;
+    }
+    if let Some(cost) = parse_ini_f32(text, INI_AP_COST_KEY, 0.0, 1000.0) {
+        tuning.ap_per_second = cost;
+    }
+    if let Some(min_ap) = parse_ini_f32(text, INI_MIN_AP_KEY, 0.0, 500.0) {
+        tuning.min_ap = min_ap;
+    }
+    if let Some(on) = parse_ini_bool(text, INI_WHILE_RELOADING_KEY) {
+        tuning.while_reloading = on;
+    }
+    if let Some(on) = parse_ini_bool(text, INI_WHILE_SWAPPING_KEY) {
+        tuning.while_swapping = on;
+    }
+    tuning.speed = effective_speed(tuning.effective_base_speed(), tuning.agility_bonus, None);
+}
+
+/// Startup reader for the INI-only Sprint tuning keys in `NVForever.ini` `[Settings]`
+/// (follows the `tweaks::read_help_console_label` precedent: survives Settings UI saves).
+pub(crate) fn read_sprint_ini(file: Option<Res<crate::settings::SettingsFile>>, mut tuning: ResMut<SprintTuning>) {
+    let Some(path) = file.and_then(|f| f.0.clone()) else { return };
+    let Ok(text) = std::fs::read_to_string(&path) else { return };
+    let before = *tuning;
+    apply_sprint_ini(&text, &mut tuning);
+    if *tuning != before {
+        info!(
+            "sprint: INI tuning from {}: {:.2}x speed ({:.0}%/AGL), {:.1} AP/s, min {:.0} AP, reload={}, swap={}",
+            path.display(),
+            tuning.effective_base_speed(),
+            tuning.agility_bonus * 100.0,
+            tuning.effective_ap_per_second(),
+            tuning.min_ap,
+            tuning.while_reloading,
+            tuning.while_swapping,
+        );
+    }
+}
+
+/// The `sprint-ap-combat-only` (NVF Features › Gameplay, after Sprint) and
+/// `sprint-speed-scale` (Tweaks › Gameplay › Movement and Jumping) rows; both greyed while
+/// Sprint or the Global Toggle is off (`settings_layout::NEEDS`) [design].
+pub(crate) fn add_sprint_settings(app: &mut App) {
+    use crate::settings::{add_setting, Setting, Slider};
+    if app.world().get_resource::<SprintTuning>().is_none() {
+        app.insert_resource(SprintTuning::from_env());
+    }
+    add_setting(
+        app,
+        Setting {
+            key: "sprint-ap-combat-only",
+            group: crate::pause::GROUP_MENUS,
+            label: "Sprint AP cost in combat only",
+            note: "On: sprinting only drains Action Points while in combat, allowing free sprinting while exploring. Off: always drains AP.",
+            switches: "",
+            get: |w| w.resource::<SprintTuning>().ap_combat_only,
+            set: |w, on| w.resource_mut::<SprintTuning>().ap_combat_only = on,
+            slider: None,
+        },
+    );
+    add_setting(
+        app,
+        Setting::slider(
+            SPRINT_SPEED_SCALE_KEY,
+            crate::pause::GROUP_MENUS,
+            "Sprint speed",
+            SPRINT_SPEED_SCALE_NOTE,
+            Slider {
+                get: |w| w.resource::<SprintTuning>().speed_scale,
+                set: |w, v| {
+                    let mut t = w.resource_mut::<SprintTuning>();
+                    t.speed_scale = v.clamp(SPRINT_SPEED_SCALE_MIN, 1.0);
+                    let speed = effective_speed(t.effective_base_speed(), t.agility_bonus, None);
+                    t.speed = speed;
+                },
+                min: SPRINT_SPEED_SCALE_MIN,
+                step: SPRINT_SPEED_SCALE_STEP,
+                shown: None,
+            },
+        ),
+    );
 }
 
 /// Take `sprint-mode`'s choice by its name.
@@ -713,6 +996,7 @@ impl Plugin for SprintPlugin {
             .init_resource::<StanceMotion>()
             .init_resource::<SprintMode>()
             .insert_resource(SprintTuning::from_env())
+            .add_systems(Startup, read_sprint_ini)
             .add_systems(Update, update.in_set(crate::player::MoveStep::Sprint).after(crate::control::detach_camera));
     }
 }
@@ -1144,5 +1428,229 @@ mod tests {
         // The notes: the two hidden stops only, each short.
         assert!(refusal_note(Blocked::Encumbered).is_some() && refusal_note(Blocked::OutOfAp).is_some());
         assert!(refusal_note(Blocked::Sneaking).is_none() && refusal_note(Blocked::Aiming).is_none());
+    }
+
+    #[test]
+    fn guest_sprint_uses_the_host_combat_report() {
+        let mut script = crate::script::ScriptState::over_plugins(&[]);
+        let game = &mut script.rt.as_mut().unwrap().game;
+        assert!(sprint_combat(Some(game), true));
+        game.coop_guest = true;
+        game.coop_sneak = Some(Default::default());
+        assert!(!sprint_combat(Some(game), true));
+        let foe = fnv_sim::FormId(0x810);
+        game.coop_sneak.as_mut().unwrap().fighting = Some(foe);
+        assert!(sprint_combat(Some(game), false));
+        game.coop_sneak = Some(fnv_game::coop_sneak::SneakSeen { searching: Some(foe), ..Default::default() });
+        assert!(sprint_combat(Some(game), false));
+    }
+
+    #[test]
+    fn combat_only_ap_drain_is_free_out_of_combat_and_drains_in_combat() {
+        let mut s = Sprint::default();
+        let ap = Some(Ap { now: 0.0, max: 100.0 });
+        // Out of combat with 0 AP: sprints freely without spending AP, winded, or heartbeat.
+        let steps = run(&mut s, SprintInput { ap_combat_only: true, in_combat: false, ..held(ap) }, 1.0);
+        assert!(s.sprinting, "sprints freely out of combat even at 0 AP");
+        assert!(steps.iter().all(|st| st.spend == 0.0 && !st.draining_ap), "no AP drained out of combat");
+        assert_eq!(s.winded(), 0.0);
+        assert_eq!(s.heart(), HeartPace::Off);
+
+        // Entering combat with 15 AP: now drains AP and pauses regen (`draining_ap == true`).
+        let mut ap_now = 15.0;
+        let step = s.update(SprintInput { ap_combat_only: true, in_combat: true, ..held(Some(Ap { now: ap_now, max: 100.0 })) });
+        assert!(s.sprinting && step.spend > 0.0 && step.draining_ap, "drains AP in combat");
+        ap_now -= step.spend;
+        assert!(ap_now < 15.0);
+    }
+
+    #[test]
+    fn minimum_ap_blocks_starting_below_threshold_but_allows_continuing_to_zero() {
+        let mut s = Sprint::default();
+        // Starting below min_ap (10) is refused.
+        let st = s.update(SprintInput { min_ap: 10.0, ..held(Some(Ap { now: 8.0, max: 100.0 })) });
+        assert!(!s.sprinting && st.refused == Some(Blocked::OutOfAp), "cannot start below min_ap");
+
+        // Starting at >= min_ap succeeds and continues sprinting below min_ap down to 0.
+        s.update(SprintInput { held: false, ..held(Some(Ap { now: 12.0, max: 100.0 })) });
+        let st = s.update(SprintInput { min_ap: 10.0, ..held(Some(Ap { now: 12.0, max: 100.0 })) });
+        assert!(s.sprinting && st.started, "starts at >= min_ap");
+        let st = s.update(SprintInput { min_ap: 10.0, ..held(Some(Ap { now: 5.0, max: 100.0 })) });
+        assert!(s.sprinting && st.spend > 0.0, "continues sprinting below min_ap once started");
+    }
+
+    #[test]
+    fn reload_and_swap_overrides_allow_sprinting() {
+        let ap = Some(Ap { now: 100.0, max: 100.0 });
+        let mut s = Sprint::default();
+        s.update(SprintInput { reloading: true, while_reloading: true, ..held(ap) });
+        assert!(s.sprinting, "while_reloading allows sprint during reload");
+        s.update(SprintInput { swapping_weapon: true, while_swapping: true, ..held(ap) });
+        assert!(s.sprinting, "while_swapping allows sprint during weapon swap");
+        // With overrides off, both stop sprint.
+        let st = s.update(SprintInput { reloading: true, while_reloading: false, ..held(ap) });
+        assert!(!s.sprinting && st.ended == Some(Blocked::Reloading));
+    }
+
+    #[test]
+    fn agility_scaling_adjusts_speed_around_five_and_clamps_to_run() {
+        assert!((effective_speed(1.50, 0.0, Some(10.0)) - 1.50).abs() < 1e-4);
+        assert!((effective_speed(1.50, 0.02, Some(5.0)) - 1.50).abs() < 1e-4);
+        assert!((effective_speed(1.50, 0.02, Some(10.0)) - 1.60).abs() < 1e-4);
+        assert!((effective_speed(1.50, 0.02, Some(1.0)) - 1.42).abs() < 1e-4);
+        assert!((effective_speed(1.10, 0.10, Some(1.0)) - 1.0).abs() < 1e-4, "never slower than run");
+    }
+
+    #[test]
+    fn sprint_ini_overrides_read_validate_and_survive_settings_save() {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("nvf-sprint-ini-{}-{stamp}", std::process::id()));
+        let path = dir.join("NVForever.ini");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            &path,
+            "[Settings]\nsprint-ap-combat-only=1\nsprint-speed=1.50\nsprint-agility-bonus=2\nsprint-ap-cost=7\nsprint-min-ap=10\nsprint-while-reloading=1\nsprint-while-swapping=true\n",
+        )
+        .unwrap();
+
+        let mut app = App::new();
+        app.init_resource::<crate::settings::Settings>();
+        app.insert_resource(crate::settings::SettingsFile(Some(path.clone())));
+        add_sprint_settings(&mut app);
+        crate::settings::apply_stored(app.world_mut());
+        app.world_mut().run_system_cached(read_sprint_ini).unwrap();
+        {
+            let t = app.world().resource::<SprintTuning>();
+            assert!(t.ap_combat_only);
+            assert!((t.base_speed - 1.50).abs() < 1e-4);
+            assert!((t.speed - 1.50).abs() < 1e-4);
+            assert!((t.agility_bonus - 0.02).abs() < 1e-4);
+            assert!((t.ap_per_second - 7.0).abs() < 1e-4);
+            assert!((t.min_ap - 10.0).abs() < 1e-4);
+            assert!(t.while_reloading);
+            assert!(t.while_swapping);
+        }
+
+        // Flipping the UI switch saves NVForever.ini while preserving all INI-only keys untouched.
+        let i = app.world().resource::<crate::settings::Settings>().index("sprint-ap-combat-only").unwrap();
+        crate::settings::flip(app.world_mut(), i);
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(fnv_install::ini_get(&saved, crate::settings::SECTION, INI_SPEED_KEY).as_deref(), Some("1.50"));
+        assert_eq!(fnv_install::ini_get(&saved, crate::settings::SECTION, INI_AP_COST_KEY).as_deref(), Some("7"));
+        assert_eq!(fnv_install::ini_get(&saved, crate::settings::SECTION, INI_WHILE_RELOADING_KEY).as_deref(), Some("1"));
+
+        // Malformed or < 1.0 sprint-speed values fall back to default; out-of-range values clamp; env overrides win.
+        let mut t = SprintTuning { env_speed: Some(1.80), env_ap_per_second: Some(5.0), ..SprintTuning::default() };
+        apply_sprint_ini("[Settings]\nsprint-speed=0.50\nsprint-agility-bonus=99\nsprint-min-ap=-5\nsprint-while-reloading=maybe\n", &mut t);
+        assert!((t.base_speed - SPRINT_SPEED).abs() < 1e-4, "sprint-speed < 1.0 falls back to default");
+        assert!((t.effective_base_speed() - 1.80).abs() < 1e-4, "env speed override wins");
+        assert!((t.effective_ap_per_second() - 5.0).abs() < 1e-4, "env AP override wins");
+        assert!((t.agility_bonus - 0.15).abs() < 1e-4, "clamped to 15%");
+        assert!((t.min_ap - 0.0).abs() < 1e-4, "clamped to 0");
+        assert!(!t.while_reloading);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sprint_speed_scale_slider_defaults_scales_linearly_and_stays_above_run() {
+        assert_eq!(crate::settings::note_over_budget(SPRINT_SPEED_SCALE_NOTE), None);
+        assert!(SPRINT_SPEED_SCALE_NOTE.chars().count() <= crate::settings::NOTE_BUDGET);
+
+        let mut app = App::new();
+        app.init_resource::<crate::settings::Settings>();
+        app.insert_resource(crate::settings::SettingsFile(None));
+        add_sprint_settings(&mut app);
+
+        let idx = app.world().resource::<crate::settings::Settings>().index(SPRINT_SPEED_SCALE_KEY).unwrap();
+        let row = app.world().resource::<crate::settings::Settings>().list()[idx];
+        assert!(!crate::settings::few_step_slider(&row), "must have more than LIST_MOST stops");
+        let slider = row.slider.expect("sprint-speed-scale is a slider");
+        assert_eq!(crate::settings::slider_values(&slider), 31);
+        assert_eq!(slider.min, SPRINT_SPEED_SCALE_MIN);
+        assert_eq!(slider.step, SPRINT_SPEED_SCALE_STEP);
+        assert!(slider.shown.is_none());
+        assert_eq!(slider.text(1.0), "100%");
+        assert_eq!(slider.text(SPRINT_SPEED_SCALE_MIN), "70%");
+
+        // Default (100%) is bit-identical to prior SPRINT_SPEED (1.45x run).
+        let (walk, run) = ([0.0, 86.8], [0.0, 344.0]);
+        let default_tuning = *app.world().resource::<SprintTuning>();
+        assert_eq!(default_tuning.speed_scale, 1.0);
+        assert_eq!(default_tuning.effective_base_speed(), SPRINT_SPEED);
+        assert_eq!(default_tuning.speed, SPRINT_SPEED);
+        assert_eq!(
+            sprint_velocity(walk, run, 1.0, default_tuning.speed),
+            sprint_velocity(walk, run, 1.0, SPRINT_SPEED)
+        );
+
+        // Minimum (70%, 30% slower) reduces sprint speed cleanly by 30% while remaining > run.
+        crate::settings::set_slider(app.world_mut(), idx, SPRINT_SPEED_SCALE_MIN);
+        let min_tuning = *app.world().resource::<SprintTuning>();
+        assert_eq!(min_tuning.speed_scale, SPRINT_SPEED_SCALE_MIN);
+        assert!((min_tuning.speed - SPRINT_SPEED * 0.70).abs() < 1e-5);
+        assert!(min_tuning.speed > 1.0, "still faster than run at minimum slider");
+        let min_vel = sprint_velocity(run, run, 1.0, min_tuning.speed);
+        let default_vel = sprint_velocity(run, run, 1.0, SPRINT_SPEED);
+        assert!((min_vel[1] / default_vel[1] - 0.70).abs() < 1e-4, "30% slower than default full sprint");
+        assert!(min_vel[1] > run[1], "full sprint at minimum stays above run velocity");
+
+        // Intermediate steps scale linearly; out-of-range inputs fit into [0.70, 1.00].
+        for scale in [0.75_f32, 0.80, 0.85, 0.90, 0.95, 1.00] {
+            crate::settings::set_slider(app.world_mut(), idx, scale);
+            let t = *app.world().resource::<SprintTuning>();
+            assert!((t.speed_scale - scale).abs() < 1e-5, "{scale}");
+            assert!((t.speed - SPRINT_SPEED * scale).abs() < 1e-4, "{scale}");
+        }
+        crate::settings::set_slider(app.world_mut(), idx, 0.25);
+        assert_eq!(app.world().resource::<SprintTuning>().speed_scale, SPRINT_SPEED_SCALE_MIN);
+        crate::settings::set_slider(app.world_mut(), idx, 1.50);
+        assert_eq!(app.world().resource::<SprintTuning>().speed_scale, 1.0);
+
+        // Low manual base_speed * low scale still clamps to >= 1.0 (never slower than run).
+        let low = SprintTuning { base_speed: 1.20, speed_scale: SPRINT_SPEED_SCALE_MIN, ..SprintTuning::default() };
+        assert_eq!(low.effective_base_speed(), 1.0);
+        // NVF_SPRINT_SPEED env override continues to win over both base_speed and speed_scale.
+        let env = SprintTuning { env_speed: Some(1.80), speed_scale: SPRINT_SPEED_SCALE_MIN, ..SprintTuning::default() };
+        assert!((env.effective_base_speed() - 1.80).abs() < 1e-4);
+
+        // Shared NEEDS rules require Global Toggle and Sprint.
+        let parents: Vec<&str> = crate::settings_layout::needs(SPRINT_SPEED_SCALE_KEY).into_iter().map(|r| r.parent).collect();
+        assert_eq!(parents, ["advanced-movement", "sprint"]);
+    }
+
+    #[test]
+    fn sprint_speed_scale_slider_persists_and_round_trips_without_touching_ini_speed() {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("nvf-sprint-scale-{}-{stamp}", std::process::id()));
+        let path = dir.join("NVForever.ini");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, "[Settings]\nsprint-speed=1.60\n").unwrap();
+
+        let mut app = App::new();
+        app.init_resource::<crate::settings::Settings>();
+        app.insert_resource(crate::settings::SettingsFile(Some(path.clone())));
+        add_sprint_settings(&mut app);
+        app.world_mut().run_system_cached(read_sprint_ini).unwrap();
+        let idx = app.world().resource::<crate::settings::Settings>().index(SPRINT_SPEED_SCALE_KEY).unwrap();
+        crate::settings::set_slider(app.world_mut(), idx, 0.80);
+
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(fnv_install::ini_get(&saved, crate::settings::SECTION, SPRINT_SPEED_SCALE_KEY).as_deref(), Some("0.80"));
+        assert_eq!(fnv_install::ini_get(&saved, crate::settings::SECTION, INI_SPEED_KEY).as_deref(), Some("1.60"));
+
+        // Fresh app reads both INI speed and slider scale, multiplying them cleanly.
+        let mut reloaded = App::new();
+        reloaded.init_resource::<crate::settings::Settings>();
+        reloaded.insert_resource(crate::settings::SettingsFile(Some(path.clone())));
+        add_sprint_settings(&mut reloaded);
+        reloaded.world_mut().run_system_cached(read_sprint_ini).unwrap();
+        crate::settings::apply_stored(reloaded.world_mut());
+        let t = reloaded.world().resource::<SprintTuning>();
+        assert!((t.base_speed - 1.60).abs() < 1e-4);
+        assert!((t.speed_scale - 0.80).abs() < 1e-4);
+        assert!((t.speed - 1.28).abs() < 1e-4);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

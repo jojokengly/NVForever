@@ -173,7 +173,7 @@ const TAB_SETTINGS: [&str; 5] = ["sInventoryWeapons", "sInventoryApparel", "sInv
 
 /// The tabs' words: each setting's text when the load order defines it, else [`TAB_WORDS`]'.
 fn tab_words() -> [&'static str; 5] {
-    tab_words_by(crate::pipboy::labels::label)
+    tab_words_by(crate::pipboy::labels::word)
 }
 
 /// [`tab_words`] through a lookup of (setting, fallback), so tests need no load order.
@@ -343,7 +343,7 @@ impl Shown {
                 card,
                 icon: selected.and_then(|r| r.icon.clone()),
                 take_all: false,
-                take_all_hint: String::new(),
+                take_all_hint: String::new(), exit_hint: String::new(),
                 note: None,
                 ysi_icons: m.ysi_icons,
             },
@@ -381,7 +381,7 @@ fn text(s: &str) -> Value {
 
 /// Write what the page shows of `s`. A list's places are `item_menu::settle`'s, once the texts
 /// are measured.
-pub fn write_model(ui: &mut Ui, s: &Shown, view: &mut MenuTiles, file_repair_word: &mut Option<String>) {
+pub fn write_model(ui: &mut Ui, s: &Shown, view: &mut MenuTiles, file_repair_word: &mut Option<FileWord>) {
     item_menu::write_lists(ui, &s.list, view);
     put(ui, BACKGROUND, "visible", on(false));
     put(ui, HEADLINE_DR, "visible", on(false));
@@ -420,13 +420,13 @@ pub fn write_model(ui: &mut Ui, s: &Shown, view: &mut MenuTiles, file_repair_wor
     put(ui, BUTTON_RECT, "visible", on(s.panel.is_none()));
 }
 
-/// Titles too wide for their card ([`TIGHT_TITLES`]), once, only while the title is the strings
-/// table's label: a plugin's setting or a script's word stands (`Ui::built_in_label`).
+/// Titles too wide for their card ([`TIGHT_TITLES`]), only while the title is the strings
+/// table's label: a plugin's setting or a script's word stands (`Ui::shorten_label`, which
+/// lets a new language take the short word's place too).
 fn write_tight_titles(ui: &mut Ui, condition: &str) {
-    for (path, word) in TIGHT_TITLES.into_iter().chain([(CONDITION_CARD, condition)]) {
-        let Some(t) = resolve_tile(ui, path) else { continue };
-        if ui.built_in_label(t, "_Title").is_some() {
-            ui.set_trait(t, "_Title", text(word));
+    for (path, word) in TIGHT_TITLES.map(|(path, word)| (path, fnv_util::words::tr(word))).into_iter().chain([(CONDITION_CARD, condition)]) {
+        if let Some(t) = resolve_tile(ui, path) {
+            ui.shorten_label(t, "_Title", word);
         }
     }
 }
@@ -438,31 +438,8 @@ const HINT_INSET: &str = "_NVFInventoryHintInset";
 /// The PlayStation shoulder glyphs are wider than the stock Xbox hint space.
 const PLAYSTATION_HINT_INSET: f64 = 28.0;
 
-fn redirect_button_source(ui: &Ui, tile: TileId, ops: &mut [Op], from: (TileId, &str), to: &Arg) -> bool {
-    let mut changed = false;
-    for op in ops {
-        match &mut op.arg {
-            Arg::Ref { src, name } if name.eq_ignore_ascii_case(from.1)
-                && ui.resolve(tile, src) == Some(from.0) => {
-                op.arg = to.clone();
-                changed = true;
-            }
-            Arg::Seq(ops) => changed |= redirect_button_source(ui, tile, ops, from, to),
-            _ => {}
-        }
-    }
-    changed
-}
-
 fn use_button_source(ui: &mut Ui, path: &str, name: &str, from: (TileId, &str), to: &Arg) -> bool {
-    let Some(tile) = resolve_tile(ui, path) else { return false };
-    let Some(index) = ui.tile(tile).trait_index(name) else { return false };
-    let Some(mut ops) = ui.tile(tile).traits[index].expr.clone() else { return false };
-    if !redirect_button_source(ui, tile, &mut ops, from, to) {
-        return false;
-    }
-    ui.set_trait_expr(tile, name, ops);
-    true
+    resolve_tile(ui, path).is_some_and(|tile| super::key_hints::read_instead(ui, tile, name, from, to))
 }
 
 /// Keep the file's layout expressions. Its shortcut-label text can draw NVForever's
@@ -483,7 +460,6 @@ fn prepare_button_layout(ui: &mut Ui) {
     }
     let controller = (ui.globals(), super::HAS_CONTROLLER);
     let equip = resolve_tile(ui, &button_path("IM_EquipButton"));
-    let text_shortcuts = Arg::Const(on(false));
     for (name, button) in BUTTONS {
         let path = button_path(name);
         use_button_source(ui, &path, "_y", controller, &mode);
@@ -494,8 +470,8 @@ fn prepare_button_layout(ui: &mut Ui) {
                 use_button_source(ui, &path, "visible", (equip, "visible"), &mode);
             }
         }
-        if use_button_source(ui, &format!("{path}/PCShortcutLabel"), "visible", controller, &text_shortcuts) {
-            use_button_source(ui, &format!("{path}/xbox_button"), "visible", controller, &text_shortcuts);
+        if let Some(tile) = resolve_tile(ui, &path) {
+            super::key_hints::show_key(ui, tile);
         }
     }
     // The stock Cancel button has no controller position. It replaces Repair in a
@@ -517,7 +493,7 @@ fn prepare_button_layout(ui: &mut Ui) {
 }
 
 /// The buttons' visibility, key hints and enabled states, plus the repair and equip words.
-fn write_buttons(ui: &mut Ui, s: &Shown, file_repair_word: &mut Option<String>) {
+fn write_buttons(ui: &mut Ui, s: &Shown, file_repair_word: &mut Option<FileWord>) {
     let equip_drop = s.hints.equip_drop.as_ref();
     put(ui, INVENTORY_MENU, CONTROLLER_HINTS, on(equip_drop.is_some()));
     let inset = if s.hints.labels == crate::pad::Labels::PlayStation { PLAYSTATION_HINT_INSET } else { 0.0 };
@@ -559,11 +535,27 @@ fn write_buttons(ui: &mut Ui, s: &Shown, file_repair_word: &mut Option<String>) 
     let path = button_path("IM_RepairButton");
     let Some(button) = resolve_tile(ui, &path) else { return };
     // The file's word (a setting's, a plugin's) is kept to come back to.
-    let file_word = file_repair_word.get_or_insert_with(|| ui.tile(button).get("string").map_or_else(String::new, |v| v.text().to_string()));
-    let word = s.repair.word.unwrap_or(file_word.as_str());
+    let file_word = file_repair_word.get_or_insert_with(|| match ui.built_in_label(button, "string") {
+        Some(setting) => FileWord::Label(setting.to_owned()),
+        None => FileWord::Text(ui.tile(button).get("string").map_or_else(String::new, |v| v.text().to_string())),
+    });
+    let word = s.repair.word.unwrap_or(match file_word {
+        FileWord::Label(setting) => fnv_ui::strings::shown(setting).unwrap_or_default(),
+        FileWord::Text(word) => word.as_str(),
+    });
     if ui.tile(button).get("string").map(Value::text).as_deref() != Some(word) {
         ui.set_trait(button, "string", text(word));
     }
+}
+
+/// The word the file gives the Repair button.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FileWord {
+    /// NVForever's own label for this setting, no plugin defining it: read in the language
+    /// chosen each time it is wanted (#6511).
+    Label(String),
+    /// A plugin's setting or the file's own text.
+    Text(String),
 }
 
 /// The Repair button's word when it is not the file's: `upkeep` ([`MAINTAIN_SETTING`]'s text, else
@@ -800,7 +792,7 @@ pub(crate) struct Written {
     /// The tabs' places last logged.
     places_told: Option<String>,
     /// The Repair button's word in the file, before any of ours.
-    file_repair_word: Option<String>,
+    file_repair_word: Option<FileWord>,
     /// Final passes in a row that failed: a state that lasts a frame or two is no fallback to warn of.
     failing: u32,
     /// The tab and frame the last failure was for, the tree it met, and its reason.
@@ -1180,7 +1172,7 @@ fn pass(p: &mut ItemsPage<'_, '_>, late: bool) -> Option<Result<TileId, String>>
         let figures = [wg, hp, dt, caps.to_string()];
         let offer = repair::current(active, sim, Some(&*script));
         let last = p.tiles.written.shown.as_ref().and_then(|s| s.repair.word);
-        let upkeep = crate::pipboy::labels::label(MAINTAIN_SETTING, REPAIR_UPKEEP);
+        let upkeep = crate::pipboy::labels::word(MAINTAIN_SETTING, REPAIR_UPKEEP);
         let word = repair_word(offer.as_ref().map(|o| fnv_game::repair::hint(o.gear, o.condition)), tab, last, upkeep);
         // Inside a vanilla Misc folder Cancel stands in Repair's place; inside a ySI category
         // folder (e.g. Weapons/Apparel) Repair remains available for selected items [design].
@@ -1221,7 +1213,9 @@ fn apply_modify_lit(shown: &mut Shown, tab: usize, has_mod_offer: bool) {
 /// Sync `ui_pointer` focus onto the selected inventory row when keyboard or script navigation
 /// moves selection, without stealing active pointer hover on repeated frames [design: ensures
 /// `GetActiveUIComponentID`, `mouseoverchange`, and `SetOnKBCTrlUIDeltaHandler` see keyboard
-/// row navigation identically to pointer hover].
+/// row navigation identically to pointer hover]. The selected item is published before the
+/// handlers run, as `item_menu`'s `sync_focus` does, so `GetSelectedItemRef` names the row they
+/// are told of and not the one before [design; ext-menus.md §2].
 fn sync_keyboard_focus(
     game: &mut fnv_game::Game<'_>,
     tiles: &mut InventoryTiles,
@@ -1244,6 +1238,7 @@ fn sync_keyboard_focus(
                         let nav_changed = tiles.last_key_focus.is_some_and(|(_, _, _, prev_nav)| prev_nav != m.navigated);
                         let has_hover = game.ui_pointer.active(&game.ui_tree).is_some();
                         let focused = if nav_changed || !has_hover {
+                            crate::menu::publish_active_menu_picks(m, game);
                             fnv_game::ui_input::focus_tile(game, target, nav_changed)
                         } else {
                             false
@@ -1554,6 +1549,7 @@ pub(crate) fn feed(mut script: ResMut<ScriptState>, switch: Res<TileMenus>, from
     let held = mobile.held || aid_press || devices.mouse.pressed(MouseButton::Left);
     let mut input = fnv_ui::input::Input {
         at,
+        held,
         press: mobile.press() || aid_press || devices.mouse.just_pressed(MouseButton::Left),
         shift: devices.keys.pressed(KeyCode::ShiftLeft) || devices.keys.pressed(KeyCode::ShiftRight),
         ..Default::default()
@@ -1569,8 +1565,9 @@ pub(crate) fn feed(mut script: ResMut<ScriptState>, switch: Res<TileMenus>, from
     let ctrl_single = m.qtt_select_short_keys && ctrl;
     let pad_menu = crate::pad::MenuAt { code: Some(fnv_game::game::menus::INVENTORY), tab: 0 };
     let physical = frame_keys(&mut input, &devices, game, pad_menu);
-    let report = fnv_game::ui_input::step(game, &[menu], &input, &fnv_ui::input::no_measure);
+    let mut report = fnv_game::ui_input::step(game, &[menu], &input, &fnv_ui::input::no_measure);
     let ui = &game.ui_tree;
+    list::press_beside_marker(ui, &[menu], &input, &mut report);
     let moved = at != state.last_at;
     let right = aid_right || devices.mouse.just_pressed(MouseButton::Right);
     // What is under the pointer itself; looked for again only when it is needed.
@@ -1693,7 +1690,7 @@ pub(crate) fn feed(mut script: ResMut<ScriptState>, switch: Res<TileMenus>, from
             }
         }
     }
-    if let Some((_, Some(to))) = report.over.filter(|_| !mobile.control) {
+    if let Some((_, Some(to))) = report.over.filter(|_| !mobile.control && tiles.view.drag.is_none()) {
         match items_tile(ui, &tiles.view, tabs, to) {
             Some(ItemsTile::Tab(i)) => {
                 out.hovered.write(TabHovered(i));
@@ -1822,7 +1819,7 @@ mod tests {
                 card: (selected < rows).then(|| Info { value: Some("30".into()), weight: Some("5.00".into()), badge: Some("pics\\badge.dds".into()), skill_req: Some(25), ..Info::default() }),
                 icon: (selected < rows).then(|| "pics\\item.dds".to_string()),
                 take_all: false,
-                take_all_hint: String::new(),
+                take_all_hint: String::new(), exit_hint: String::new(),
                 note: None,
                 ysi_icons: true,
             },
@@ -2903,6 +2900,57 @@ mod tests {
         assert_eq!(app.world().resource::<InventoryTiles>().view.value(Side::Player),4.0,"the physical mouse pages the same native view once");
     }
 
+    /// #10129: the mouse drags the page's marker from beside its strip, and the pointer straying
+    /// over the rows meanwhile chooses none of them.
+    #[test]
+    fn the_mouse_drags_the_marker_from_beside_it_and_chooses_no_row_on_the_way() {
+        use bevy::prelude::*;
+        let (mut app, point) = native_scrollbar_fixture();
+        {
+            // The strip 6 wide, 12 in a bar 32 wide, as the game's.
+            let mut script = app.world_mut().resource_mut::<ScriptState>();
+            let ui = &mut script.rt.as_mut().unwrap().game.ui_tree;
+            let named = |ui: &Ui, name: &str| {
+                let mut stack = vec![ui.menu(INVENTORY_MENU).unwrap()];
+                loop {
+                    let t = stack.pop().unwrap();
+                    if ui.tile(t).name == name { return t; }
+                    stack.extend(ui.tile(t).children.iter().copied());
+                }
+            };
+            let (marker, page) = (named(ui, list::MARKER), named(ui, list::PAGE_DOWN));
+            for (tile, name, value) in [(marker, "x", 12.0), (marker, "width", 6.0), (page, "width", 32.0)] {
+                ui.set_trait(tile, name, fnv_ui::Value::Num(value));
+            }
+            ui.update();
+        }
+        // The fixture's marker stood 20 wide round `point`: 8 left of its middle is 2 in the bar.
+        let beside = point + Vec2::new(-8.0, 0.0);
+        let button = |app: &mut App, state| {
+            app.world_mut().write_message(bevy::input::mouse::MouseButtonInput { button: MouseButton::Left, state, window: Entity::PLACEHOLDER });
+        };
+        let to = |app: &mut App, at: Vec2| {
+            app.world_mut().resource_mut::<PipBoyScreen>().pointer = Some(at);
+            app.update();
+        };
+        to(&mut app, beside);
+        button(&mut app, bevy::input::ButtonState::Pressed);
+        app.update();
+        assert!(app.world().resource::<InventoryTiles>().view.drag.is_some(), "the press beside the strip holds the marker");
+        // Down 60 and over the rows at the bar's side.
+        to(&mut app, beside + Vec2::new(-100.0, 40.0));
+        to(&mut app, beside + Vec2::new(-100.0, 60.0));
+        assert_eq!(app.world().resource::<InventoryTiles>().view.value(Side::Player), 3.0);
+        assert_eq!(app.world().resource::<ActiveMenu>().0.as_ref().unwrap().selected[Side::Player as usize], 0, "no row chosen on the way");
+        let seen = app.world().resource::<NativeGuardSeen>();
+        assert_eq!((seen.selects, seen.used, seen.ones), (0, 0, 0));
+        button(&mut app, bevy::input::ButtonState::Released);
+        app.update();
+        assert!(app.world().resource::<InventoryTiles>().view.drag.is_none());
+        to(&mut app, beside);
+        assert_eq!(app.world().resource::<InventoryTiles>().view.value(Side::Player), 3.0, "let go, it stays");
+    }
+
     #[test]
     fn actual_native_touch_marker_releases_before_hardware_mouse_takes_a_new_action() {
         use bevy::{input::touch::TouchPhase,prelude::*};
@@ -3485,9 +3533,15 @@ mod tests {
         game.run_query(
             r#"Begin Function { }
 SetOnMouseoverChangeEventHandler (Begin Function {int m}
+ref picked
+picked = GetSelectedItemRef
+PrintC "over %i" picked
 ModUIFloat "InventoryMenu/_overs" 1
 End) 1 1002
 SetOnKBCTrlUIDeltaHandler 1 (Begin Function {int m}
+ref picked
+picked = GetSelectedItemRef
+PrintC "key %i" picked
 ModUIFloat "InventoryMenu/_kb" 1
 SetUIFloat "InventoryMenu/_kbMenu" m
 End) 0 1002
@@ -3506,12 +3560,21 @@ End
         model.lists[Side::Player as usize].rows = vec![make_row(0x1001, "Row A"), make_row(0x1002, "Row B")];
         model.selected[Side::Player as usize] = 0;
 
+        // The page is open, and the rows' items as GetSelectedItemRef gives them to a handler.
+        game.menu = Some(crate::script::MENU_INVENTORY);
+        let [item_a, item_b] = [0x1001, 0x1002].map(|id| format!("{:08X}", game.temp_ref(FormId::PLAYER_REF, FormId(id)).0));
+        game.console_out.clear();
+        // The menu's own system reports the picks each frame before the keys act, so a step finds
+        // those of the row before.
+        crate::menu::publish_active_menu_picks(&model, game);
+
         // Menu open with NO key pressed: initial highlight moves to Row A (mouseoverchange fires),
         // but SetOnKBCTrlUIDeltaHandler / jg8_keyboard_selection must NOT fire.
         assert!(sync_keyboard_focus(game, &mut tiles, Some(&model), 0, false, true));
         assert_eq!(game.ui_pointer.active(&game.ui_tree), Some(row_a));
         assert_eq!(ui_num(game, "_overs"), 1.0);
         assert_eq!(ui_num(game, "_kb"), 0.0);
+        assert_eq!(std::mem::take(&mut game.console_out), [format!("over {item_a}")]);
 
         // Real keyboard step (`navigated` advances): focus moves to Row B and fires both handlers.
         model.selected[Side::Player as usize] = 1;
@@ -3521,6 +3584,8 @@ End
         assert_eq!(ui_num(game, "_overs"), 2.0);
         assert_eq!(ui_num(game, "_kb"), 1.0);
         assert_eq!(ui_num(game, "_kbMenu"), 1002.0);
+        // Both handlers read Row B's item, not the one of the row before.
+        assert_eq!(std::mem::take(&mut game.console_out), [format!("over {item_b}"), format!("key {item_b}")]);
     }
 
     #[test]

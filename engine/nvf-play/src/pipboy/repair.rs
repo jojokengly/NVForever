@@ -211,11 +211,11 @@ impl Offer {
     }
 }
 
-fn gear_of(forms: &FormStore, item: FormId) -> Option<(Gear, Option<String>)> {
+fn gear_of(forms: &FormStore, item: FormId) -> Option<Gear> {
     match forms.get(item).as_deref().map(|b| &b.data) {
         Some(BaseData::Item(it)) if it.health.is_some_and(|h| h > 0) => match it.kind {
-            ItemKind::Weapon => Some((Gear::Weapon, it.icon.clone())),
-            ItemKind::Armor if !it.non_playable => Some((Gear::Armor, it.icon.clone())),
+            ItemKind::Weapon => Some(Gear::Weapon),
+            ItemKind::Armor if !it.non_playable => Some(Gear::Armor),
             _ => None,
         },
         _ => None,
@@ -227,7 +227,7 @@ fn gear_of(forms: &FormStore, item: FormId) -> Option<(Gear, Option<String>)> {
 /// for it.
 pub fn offer(groups: &[(FormId, Extra, i32)], world: &World<'_>, repair_list: &[FormId], item: FormId, pick: Pick, equipped: bool) -> Option<Offer> {
     let forms = world.forms;
-    let (gear, icon) = gear_of(forms, item)?;
+    let gear = gear_of(forms, item)?;
     let mine = groups.iter().filter(|g| g.0 == item && g.1.picked(pick)).max_by_key(|g| g.1.equipped == equipped)?;
     let (target, condition) = (mine.1, mine.1.condition_or_whole());
     let mut parts: Vec<Part> = Vec::new();
@@ -242,7 +242,7 @@ pub fn offer(groups: &[(FormId, Extra, i32)], world: &World<'_>, repair_list: &[
         parts.push(Part { item: i, extra, name: if spare > 1 { format!("{name} ({spare})") } else { name }, condition: extra.condition_or_whole(), kit: false });
     }
     parts.sort_by(|a, b| a.name.cmp(&b.name).then(b.condition.total_cmp(&a.condition)));
-    Some(Offer { item, extra: target, name: crate::menu::model::display_name(world, item), gear, condition, icon, parts })
+    Some(Offer { item, extra: target, name: crate::menu::model::display_name(world, item), gear, condition, icon: world.item_icon(item), parts })
 }
 
 /// The repair list after a repair raised the item to `to`: the same unit with what can
@@ -304,16 +304,21 @@ pub fn tweak_order(o: Option<Offer>, script: Option<&ScriptState>) -> Option<Off
     })
 }
 
-/// The ITEMS page's selected row's offer, now.
-pub fn current(active: &ActiveMenu, sim: &mut SimState, script: Option<&ScriptState>) -> Option<Offer> {
+fn offer_for(
+    active: &ActiveMenu,
+    sim: &mut SimState,
+    script: Option<&ScriptState>,
+    item: FormId,
+    pick: Pick,
+    equipped: bool,
+) -> Option<Offer> {
     let m = active.0.as_ref().filter(|m| m.mode == Mode::Inventory)?;
-    let r = m.list(Side::Player).rows.get(m.selected[Side::Player as usize])?;
     let groups: Vec<(FormId, Extra, i32)> = sim.world.inventory_mut(FormId::PLAYER_REF).map(|i| i.groups().collect()).unwrap_or_default();
     // The item's repair list, and with Jury Rigging the like items carried
     // (`fnv_game::Game::player_repair_list`, perk-entry-points.md §9).
-    let list = script.and_then(|s| s.rt.as_ref()).map(|rt| rt.game.player_repair_list(r.item, groups.iter().map(|g| g.0))).unwrap_or_default();
+    let list = script.and_then(|s| s.rt.as_ref()).map(|rt| rt.game.player_repair_list(item, groups.iter().map(|g| g.0))).unwrap_or_default();
     let kits = script.and_then(|s| s.rt.as_ref()).filter(|rt| rt.game.tweaks.repair_kits_in_list);
-    let o = offer(&groups, &sim.world, &list, r.item, r.pick(), r.equipped).map(|o| match kits {
+    let o = offer(&groups, &sim.world, &list, item, pick, equipped).map(|o| match kits {
         Some(rt) => with_kits(o, &groups, &sim.world, &|i| rt.game.is_weapon_repair_kit(i)),
         None => o,
     });
@@ -327,6 +332,13 @@ pub fn current(active: &ActiveMenu, sim: &mut SimState, script: Option<&ScriptSt
         o
     })
     .filter(|o| !o.parts.is_empty())
+}
+
+/// The ITEMS page's selected row's offer, now.
+pub fn current(active: &ActiveMenu, sim: &mut SimState, script: Option<&ScriptState>) -> Option<Offer> {
+    let m = active.0.as_ref().filter(|m| m.mode == Mode::Inventory)?;
+    let r = m.list(Side::Player).rows.get(m.selected[Side::Player as usize])?;
+    offer_for(active, sim, script, r.item, r.pick(), r.equipped)
 }
 
 const REPAIR_LIST_PATH: &str = "RepairMenu/GLOW_BRANCH/RM_MainRect/RM_RepairList";
@@ -373,7 +385,7 @@ fn dispatch_repair_commit_click(
 #[allow(clippy::too_many_arguments)]
 pub fn keys(
     pip: Res<PipBoy>,
-    keys: crate::pad::PageKeys,
+    keys: crate::pad::TakingKeys,
     mut aid: MessageReader<RepairInput>,
     mut repair: ResMut<PipRepair>,
     mut active: ResMut<ActiveMenu>,
@@ -386,6 +398,7 @@ pub fn keys(
     combat: Option<Res<crate::combat::Combat>>,
     tiles: Option<Res<crate::tiles::repair_menu::RepairTiles>>,
     mut taken: ResMut<super::KeysTaken>,
+    mut last_refresh: Local<u64>,
 ) {
     let keys = keys.snapshot();
     // Laid out in the Pip-Boy's screen texture, at its size whatever the UI scale (#1631).
@@ -411,6 +424,43 @@ pub fn keys(
         }
     }
     let mut script = script.map(|s| s.into_inner());
+    // Consume the script request before acting on rows painted for the old offer.
+    use fnv_extender::nvse_jg10::NvseJg10Game;
+    let refresh = script.as_deref().and_then(|s| s.rt.as_ref()).map_or(0, |rt| rt.game.ui_refreshes().1);
+    if std::mem::replace(&mut *last_refresh, refresh) != refresh {
+        if let Some(session) = repair.0.as_mut() {
+            let live = offer_for(
+                &active,
+                &mut sim,
+                script.as_deref(),
+                session.offer.item,
+                Pick::row(session.offer.extra.condition, session.offer.extra.mods),
+                session.offer.extra.equipped,
+            )
+            .filter(|offer| {
+                offer.extra == session.offer.extra
+                    && if session.preview { !offer.parts.is_empty() } else { offer.usable() }
+            });
+            let Some(offer) = live else {
+                info!("pipboy repair: closed: UpdateRepairMenu found {} no longer repairable", session.offer.name);
+                repair.0 = None;
+                return;
+            };
+            let changed = session.offer != offer;
+            session.offer = offer;
+            session.settings = MergeSettings::from_settings(|n| sim.world.setting_f32(n));
+            if let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) {
+                session.skill = crate::script::with_world(rt, &mut sim, |rt| {
+                    fnv_game::functions::actor_value_capped(&mut rt.game, FormId::PLAYER_REF, fnv_game::actor_values::REPAIR)
+                }) as f32;
+            }
+            if changed {
+                session.selected = 0;
+                session.first = 0;
+                return;
+            }
+        }
+    }
     for request in mobile {
         use crate::maintenance_touch::Action;
         let step = match request.action { Action::Select(i) => RepairInput::Hover(i), Action::Confirm => RepairInput::Use, Action::Cancel => RepairInput::Cancel, Action::Scroll(_) => RepairInput::Hover(usize::MAX) };
@@ -434,7 +484,7 @@ pub fn keys(
                 continue;
             }
             let skill = script.as_deref_mut().and_then(|s| s.rt.as_mut()).map_or(0.0, |rt| crate::script::with_world(rt, &mut sim, |rt| fnv_game::functions::actor_value_capped(&mut rt.game, FormId::PLAYER_REF, fnv_game::actor_values::REPAIR)) as f32);
-            let settings = MergeSettings::from_settings(|n| sim.forms.setting_f32(n));
+            let settings = MergeSettings::from_settings(|n| sim.world.setting_f32(n));
             if let Some(s) = repair.0.as_mut() {
                 if s.skill != skill || s.settings != settings { s.skill = skill; s.settings = settings; continue; }
             }
@@ -469,7 +519,7 @@ pub fn keys(
                     }
                     info!("pipboy repair: preview of {} (tweak): {}", o.name, o.parts.iter().map(|p| p.name.clone()).collect::<Vec<_>>().join(", "));
                     let skill = script.as_deref_mut().and_then(|s| s.rt.as_mut()).map_or(0.0, |rt| crate::script::with_world(rt, &mut sim, |rt| fnv_game::functions::actor_value_capped(&mut rt.game, FormId::PLAYER_REF, fnv_game::actor_values::REPAIR)) as f32);
-                    let settings = MergeSettings::from_settings(|n| sim.forms.setting_f32(n));
+                    let settings = MergeSettings::from_settings(|n| sim.world.setting_f32(n));
                     repair.0 = Some(Session { offer: o, skill, settings, first: 0, selected: 0, preview: true });
                     continue;
                 }
@@ -494,7 +544,7 @@ pub fn keys(
                     skill,
                     o.parts.iter().map(|p| format!("{} {}%", p.name, fnv_combat::condition::percent(p.condition))).collect::<Vec<_>>().join(", ")
                 );
-                let settings = MergeSettings::from_settings(|n| sim.forms.setting_f32(n));
+                let settings = MergeSettings::from_settings(|n| sim.world.setting_f32(n));
                 repair.0 = Some(Session { offer: o, skill, settings, first: 0, selected: 0, preview: false });
             }
             (None, _) => {}
@@ -583,7 +633,8 @@ pub fn keys(
 }
 
 /// The ITEMS page's repair hint for the selected row's offer: its word ("Repair", or
-/// "Maintain" at full condition) and whether R does anything. With no offer (an item
+/// "Maintain" at full condition [observed: both words, docs/spec-notes/screen-strings-observed.md,
+/// `o50h_weapon_card_9474` `weap_170` and `weap_201`]) and whether R does anything. With no offer (an item
 /// nothing repairs: aid, misc, ammo) "Repair", dim (#1896). The word: its setting's text
 /// when the load order defines it (`super::labels`, #1443). The page draws it
 /// (`super::items::page_hints`).
@@ -591,8 +642,8 @@ pub fn hint_word(o: Option<&Offer>) -> (&'static str, bool) {
     match o {
         Some(o) => {
             let word = match hint(o.gear, o.condition) {
-                "Maintain" => super::labels::label("sMaintainItem", "Maintain"),
-                w => super::labels::label("sInventoryRepair", w),
+                "Maintain" => super::labels::word("sMaintainItem", "Maintain"),
+                _ => super::labels::built_in_label("sInventoryRepair"),
             };
             (word, o.usable())
         }
@@ -620,9 +671,9 @@ pub fn draw_list(p: &mut ChildSpawnerCommands, c: &mut Ctx, s: &Session, combat:
     let bright = c.bright();
     let line = amber(LINE);
     let o = &s.offer;
-    frame::heading(p, c, Page::Items.title(), &[Card::new(MAIN.width() - SKILL_W, SKILL_W, "Repair Skill", format!("{:.0}", s.skill.max(0.0).floor()))]);
+    frame::heading(p, c, Page::Items.title(), &[Card::new(MAIN.width() - SKILL_W, SKILL_W, super::labels::built_in_label("sRepairSkill"), format!("{:.0}", s.skill.max(0.0).floor()))]);
     let by = MAIN.min.y + BUTTONS.y + frame::BUTTON_TEXT_Y;
-    let cancel = format!("Cancel {}", crate::pad::hint(&[KeyCode::KeyE, KeyCode::Escape], crate::pad::at_menu(fnv_game::game::menus::INVENTORY)));
+    let cancel = format!("{} {}", super::labels::built_in_label("sCancel"), crate::pad::hint(&[KeyCode::KeyE, KeyCode::Escape], crate::pad::at_menu(fnv_game::game::menus::INVENTORY)));
     // The drawn width, not the text's: a hint that names a button draws its picture.
     let cw = c.text(p, 2, &cancel, MAIN.min.x + BUTTONS.x - 10.0, by, Align::Right, bright);
     p.spawn((at(MAIN.min.x + BUTTONS.x - 10.0 - cw, by - 5.0, cw + 10.0, 40.0), RepairCancel, Pickable::default())).observe(on_cancel_click);
@@ -845,7 +896,7 @@ mod tests {
                 item: FormId(1), extra: at(0.4), name: "Synthetic weapon".into(), icon: None,
                 choices: vec![Choice { item: FormId(2), slot: 1, name: "Synthetic mod".into(), count: 1, icon: None, attached: false, effect: None }],
             },
-            first: 0, selected: 1,
+            first: 0, selected: 0,
         });
         app.world_mut().resource_scope(|world, mut active: Mut<ActiveMenu>| {
             let mut sim = world.resource_mut::<SimState>();

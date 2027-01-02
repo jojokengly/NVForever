@@ -27,10 +27,17 @@
 //! FormID; an entry with conditions on a tab the caller has no form for is not applied;
 //! every tab's conditions must pass.
 
-use crate::data::{PerkEffect, PerkEntry};
+use crate::data::{GameData, PerkEffect, PerkEntry};
 use crate::game::Game;
 use fnv_sim::FormId;
 use std::collections::BTreeMap;
+
+/// The guest and weapon whose entry conditions are running, never saved.
+#[derive(Clone, Copy)]
+pub(crate) struct GuestPerkHit {
+    pub actor: FormId,
+    pub weapon: FormId,
+}
 
 /// "Adjust Limb Damage" [documented: GECK wiki Entry Point, the name; observed: the
 /// two perks of FalloutNV.esm with code 6 are the trait Small Frame, "your limbs are
@@ -193,6 +200,55 @@ impl Op {
     }
 }
 
+/// Whether an entry point function takes two numbers, read from the entry's EPFD bytes and
+/// not from [`crate::data::EntryPointDef::value`] ([`resolve`]).
+pub fn two_values(function: u8) -> bool {
+    matches!(function, ADD_RANGE_TO_VALUE | ADD_ACTOR_VALUE_MULT | SET_TO_ACTOR_VALUE_MULT | MULTIPLY_ACTOR_VALUE_MULT | MULTIPLY_1_PLUS_ACTOR_VALUE_MULT)
+}
+
+/// An entry's first number, as [`resolve`] reads it: the low end of a range, the actor
+/// value's code of an actor value function, else the entry's one value.
+pub fn first_value(ep: &crate::data::EntryPointDef) -> Option<f32> {
+    if !two_values(ep.function) {
+        return ep.value;
+    }
+    let bytes = <[u8; 4]>::try_from(ep.raw.get(0..4)?).ok()?;
+    match actor_value_code(bytes).filter(|_| ep.function != ADD_RANGE_TO_VALUE) {
+        Some(code) => Some(f32::from(code)),
+        None => Some(f32::from_le_bytes(bytes)),
+    }
+}
+
+/// Change an entry's first number, as [`first_value`] reads it.
+pub fn set_first_value(ep: &mut crate::data::EntryPointDef, v: f32) {
+    if two_values(ep.function) {
+        set_field(ep, 0, v);
+    } else {
+        ep.value = Some(v);
+    }
+}
+
+/// An entry's second number, only of a two-value function: the high end of a range, the
+/// factor of an actor value function.
+pub fn second_value(ep: &crate::data::EntryPointDef) -> Option<f32> {
+    let bytes = ep.raw.get(4..8).and_then(|b| <[u8; 4]>::try_from(b).ok()).unwrap_or_default();
+    two_values(ep.function).then_some(f32::from_le_bytes(bytes))
+}
+
+/// Change a two-value entry's second number; nothing for any other function.
+pub fn set_second_value(ep: &mut crate::data::EntryPointDef, v: f32) {
+    if two_values(ep.function) {
+        set_field(ep, 4, v);
+    }
+}
+
+fn set_field(ep: &mut crate::data::EntryPointDef, at: usize, v: f32) {
+    if ep.raw.len() < 8 {
+        ep.raw.resize(8, 0);
+    }
+    ep.raw[at..at + 4].copy_from_slice(&v.to_le_bytes());
+}
+
 /// The EPFD of Add Range To Value (low, high) and of the actor value functions (the
 /// actor value's code as an integer or integral float, the factor) [hypothesis: two 4-byte fields].
 fn two_fields(raw: &[u8]) -> Option<([u8; 4], [u8; 4])> {
@@ -324,7 +380,95 @@ fn has_rank_ability(def: &crate::data::PerkDef, rank: u8, mut pred: impl FnMut(F
         .any(|e| matches!(e.effect, PerkEffect::Ability(s) if pred(s)))
 }
 
+/// The entry points [`Game::sync_perk_weights`] brings up to date.
+const WEIGHT_POINTS: [u8; 3] = [MODIFY_LIGHT_ITEMS, ADJUST_HEAVY_WEAPON_WEIGHT, GET_MAX_CARRY_WEIGHT];
+
+/// What the player's perks give whatever else happens in the game, kept with the perks and
+/// the definitions it was worked out from ([`Game::perk_memo_holds`]): the abilities, and the
+/// entries of [`WEIGHT_POINTS`]. Both are asked for before every read of the player's values.
+#[derive(Default)]
+pub(crate) struct PerkMemo<'a> {
+    data: Option<&'a GameData>,
+    /// [`GameData::perk_changes`].
+    changes: u64,
+    perks: Vec<(FormId, u8)>,
+    order: Vec<FormId>,
+    abilities: Vec<(FormId, FormId)>,
+    /// For each of [`WEIGHT_POINTS`] what [`Game::fixed_ops`] says.
+    points: [Option<Vec<Option<Op>>>; 3],
+}
+
 impl Game<'_> {
+    /// Brings [`PerkMemo`] up to date with the player's perks. False, and nothing in it may be
+    /// used, while a script has changed a perk's entries or the conditions of a list: those
+    /// edits are written in place, with nothing that tells of a change.
+    fn perk_memo_holds(&mut self) -> bool {
+        if !self.lu3.perk_edits.is_empty() || !self.one111.lists.is_empty() {
+            return false;
+        }
+        let (data, changes) = (self.data, self.data.perk_changes());
+        let (memo, perks) = (&self.perk_memo, &self.player.perks);
+        if memo.data.is_some_and(|d| std::ptr::eq(d, data))
+            && memo.changes == changes
+            && memo.perks.len() == perks.len()
+            && memo.perks.iter().zip(perks).all(|(a, b)| (&a.0, &a.1) == b)
+            && memo.order == self.player.perk_order
+        {
+            return true;
+        }
+        self.perk_memo = PerkMemo {
+            data: Some(data),
+            changes,
+            perks: self.held_perks(FormId::PLAYER_REF),
+            order: self.player.perk_order.clone(),
+            abilities: self.perk_abilities_of(FormId::PLAYER_REF),
+            points: WEIGHT_POINTS.map(|p| self.fixed_ops(p)),
+        };
+        true
+    }
+
+    /// The player's entries of `point` as [`Self::entry_ops`] gives them, in the same order
+    /// (`None`: an entry with no number, which changes nothing), when they depend on the perks
+    /// alone; `None` when an entry has conditions, rolls or reads an actor value, so that it
+    /// must be asked each time.
+    fn fixed_ops(&self, point: u8) -> Option<Vec<Option<Op>>> {
+        let mut found = Vec::new();
+        for (&perk, &rank) in &self.player.perks {
+            let Some(def) = self.data.perk(perk) else { continue };
+            let max_r = rank.max(1);
+            let at = |e: &&PerkEntry| matches!(&e.effect, PerkEffect::EntryPoint(ep) if ep.point == point) && e.rank < max_r;
+            let Some(top) = def.entries.iter().filter(at).map(|e| e.rank).max() else { continue };
+            for e in def.entries.iter().filter(|e| at(e) && e.rank == top) {
+                let PerkEffect::EntryPoint(ep) = &e.effect else { continue };
+                let Some(conditions) = ep.conditions.as_ref() else { continue };
+                if !conditions.is_empty() || two_values(ep.function) {
+                    return None;
+                }
+                let order = &self.player.perk_order;
+                let pos = order.iter().rposition(|x| *x == perk).map_or(usize::MAX, |i| order.len() - 1 - i);
+                found.push(((e.priority, pos, perk), resolve(ep, &mut |_| 0.0, &mut || 0.0)));
+            }
+        }
+        found.sort_by_key(|(key, _)| *key);
+        Some(found.into_iter().map(|(_, op)| op).collect())
+    }
+
+    /// `self.entry_point(FormId::PLAYER_REF, point, value).0` for one of [`WEIGHT_POINTS`],
+    /// without going through the perks again while they are the same. An entry with
+    /// conditions is asked as ever: they can read anything. So is every entry while a script
+    /// listens for entry points, which hears each use.
+    pub(crate) fn player_weight_entry(&mut self, point: u8, value: f64) -> f64 {
+        if self.perk_memo_holds() {
+            let at = WEIGHT_POINTS.iter().position(|p| *p == point);
+            if let Some(ops) = at.and_then(|i| self.perk_memo.points[i].as_ref()) {
+                if ops.is_empty() || !self.itr_entry_point_listening() {
+                    return ops.iter().flatten().fold(value, |v, op| op.apply(v));
+                }
+            }
+        }
+        self.entry_point(FormId::PLAYER_REF, point, value).0
+    }
+
     /// The perks `actor` holds, with their ranks: the player's own (traits included); a
     /// teammate of the player holds the teammate perks (`AddPerk perk 1` on the player),
     /// each at rank 1 [documented: GECK wiki AddPerk, forTeammates "adds the perk to the
@@ -357,7 +501,7 @@ impl Game<'_> {
         let data = self.data;
         let mut out = Vec::new();
         for (perk, rank) in self.held_perks(actor) {
-            let Some(def) = self.lu3.perk_edits.get(&perk).or_else(|| data.perks.get(&perk)) else { continue };
+            let Some(def) = self.lu3.perk_edits.get(&perk).or_else(|| data.perk(perk)) else { continue };
             out.extend(rank_abilities(def, rank.max(1)).into_iter().map(|s| (perk, s)));
         }
         out
@@ -389,7 +533,7 @@ impl Game<'_> {
         }
         let Some(spells) = self.extra.get(&actor).map(|x| &x.spells).filter(|s| !s.is_empty()) else { return false };
         let data = self.data;
-        self.player.teammate_perks.iter().filter_map(|p| data.perks.get(p)).any(|d| has_rank_ability(d, 1, |a| spells.contains(&a)))
+        self.player.teammate_perks.iter().filter_map(|p| data.perk(*p)).any(|d| has_rank_ability(d, 1, |a| spells.contains(&a)))
     }
 
     /// The player's perks' abilities follow the perks: an ability of a perk the player
@@ -415,7 +559,8 @@ impl Game<'_> {
         if actor == FormId::PLAYER_REF && self.guest_acting() {
             return;
         }
-        let wanted = self.perk_abilities_of(actor);
+        let kept = actor == FormId::PLAYER_REF && self.perk_memo_holds();
+        let wanted = if kept { std::borrow::Cow::Borrowed(self.perk_memo.abilities.as_slice()) } else { std::borrow::Cow::Owned(self.perk_abilities_of(actor)) };
         let data = self.data;
         let have_slice = self.extra.get(&actor).map(|x| x.spells.as_slice()).unwrap_or(&[]);
         // Fast steady-state check: avoid cloning `x.spells` or allocating `stale`/`new`
@@ -427,6 +572,7 @@ impl Game<'_> {
         if !any_stale && !any_new {
             return;
         }
+        let wanted = wanted.into_owned();
         let have: Vec<FormId> = have_slice.to_vec();
         let stale: Vec<FormId> = have
             .iter()
@@ -494,10 +640,10 @@ impl Game<'_> {
         }
         use fnv_sim::inventory::WeightRules;
         let p = FormId::PLAYER_REF;
-        let light = self.player_has_entry(MODIFY_LIGHT_ITEMS).then(|| {
+        let light = (self.player_weight_entry(MODIFY_LIGHT_ITEMS, 0.0) != 0.0).then(|| {
             (crate::combat::setting(self, "fPackRatThreshold", 2.0) as f32, crate::combat::setting(self, "fPackRatModifier", 0.5) as f32)
         });
-        let heavy = self.entry_point(p, ADJUST_HEAVY_WEAPON_WEIGHT, 1.0).0 as f32;
+        let heavy = self.player_weight_entry(ADJUST_HEAVY_WEAPON_WEIGHT, 1.0) as f32;
         // The player's weightless tweaks ride along [design: docs/design/tweaks.md].
         let t = &self.tweaks;
         let rules = WeightRules {
@@ -525,9 +671,10 @@ impl Game<'_> {
         // queries match zero perks, so avoid `held_perks` Vec/BTreeMap allocations and
         // `PerkDef` clones unless an owned perk actually carries an entry for `point` [design].
         let mut candidates: Vec<(FormId, u8)> = Vec::new();
+        let guest_hit = point == KNOCKDOWN_CHANCE && self.is_coop_actor(actor);
         let data = self.data;
         let has_point = |perk: FormId, rank: u8| -> bool {
-            let Some(def) = self.lu3.perk_edits.get(&perk).or_else(|| data.perks.get(&perk)) else {
+            let Some(def) = self.lu3.perk_edits.get(&perk).or_else(|| data.perk(perk)) else {
                 return false;
             };
             let max_r = rank.max(1);
@@ -542,6 +689,13 @@ impl Game<'_> {
             for (&perk, &rank) in &self.player.perks {
                 if has_point(perk, rank) {
                     candidates.push((perk, rank));
+                }
+            }
+        } else if guest_hit {
+            // The list carries ids only. Never borrow teammate perks or assume a higher rank.
+            for &perk in self.coop_player_perks.get(&actor).into_iter().flatten() {
+                if has_point(perk, 1) {
+                    candidates.push((perk, 1));
                 }
             }
         } else {
@@ -574,19 +728,21 @@ impl Game<'_> {
             // A perk whose entries a script changed reads its session copy
             // (`crate::nvse_lu3`).
             let edited = self.lu3.perk_edits.get(&perk).cloned();
-            let Some(def) = edited.as_ref().or_else(|| data.perks.get(&perk)) else { continue };
+            let Some(def) = edited.as_ref().or_else(|| data.perk(perk)) else { continue };
             let max_r = rank.max(1);
             let at = |e: &&PerkEntry| matches!(&e.effect, PerkEffect::EntryPoint(ep) if ep.point == point) && e.rank < max_r;
             let Some(top) = def.entries.iter().filter(at).map(|e| e.rank).max() else { continue };
-            'entry: for e in def.entries.iter().filter(at).filter(|e| e.rank == top) {
+            'entry: for (place, e) in def.entries.iter().enumerate().filter(|(_, e)| at(e) && e.rank == top) {
                 let PerkEffect::EntryPoint(ep) = &e.effect else { continue };
-                let Some(conds) = ep.conditions.as_ref() else { continue };
+                let Some(record) = ep.conditions.as_ref() else { continue };
+                // Pages a script changed (One111's SetConditionFormThree…, `crate::nvse_one111`).
+                let conds = self.perk_entry_conditions(perk, place, record);
                 if !conds.is_empty() {
                     let label = format!("{} entry point {point}", data.name(perk));
                     let mut tab_buf = [0i8; 4];
                     let mut tab_len = 0usize;
                     let mut tab_overflow: Option<Vec<i8>> = None;
-                    for (t, _) in conds {
+                    for (t, _) in conds.iter() {
                         if let Some(v) = tab_overflow.as_mut() {
                             if !v.contains(t) {
                                 v.push(*t);
@@ -613,7 +769,16 @@ impl Game<'_> {
                             },
                             _ => continue 'entry,
                         };
-                        if !self.conditions_pass(&list, subject, target, &label) {
+                        // Owner conditions such as IsWeaponInList read equipment, but the
+                        // stand-in has no inventory. The accepted weapon may have switched
+                        // since this hit. Scope it to the condition, not event handlers.
+                        let previous = self.coop_perk_hit;
+                        if guest_hit {
+                            self.coop_perk_hit = tabs.first().copied().flatten().map(|weapon| GuestPerkHit { actor, weapon });
+                        }
+                        let passed = self.conditions_pass(&list, subject, target, &label);
+                        self.coop_perk_hit = previous;
+                        if !passed {
                             continue 'entry;
                         }
                     }
@@ -712,5 +877,113 @@ mod tests {
         assert_eq!(apply_function(ADD_VALUE, 2.0, 5.0), Some(7.0));
         assert_eq!(apply_function(MULTIPLY_VALUE, 0.5, 0.3), Some(0.15));
         assert_eq!(apply_function(9, 1.0, 5.0), None);
+    }
+
+    /// Made-up perks with entries of the weight points and one other: every number function,
+    /// without conditions, with one that draws a number, and with one that could not be read.
+    fn made_up_perk(draw: &mut impl FnMut(usize) -> usize) -> crate::data::PerkDef {
+        use crate::cond::{Cmp, Condition, Operand, RunOn};
+        const GET_RANDOM_PERCENT: u16 = 0x4D;
+        let mut entries = Vec::new();
+        for ordinal in 0..draw(4) {
+            let function = [SET_VALUE, ADD_VALUE, MULTIPLY_VALUE, ABSOLUTE_VALUE, NEGATIVE_ABSOLUTE_VALUE, ADD_VALUE, ADD_RANGE_TO_VALUE, ADD_ACTOR_VALUE_MULT, 9][draw(9)];
+            let lucky = Condition { cmp: Cmp::Lt, or: false, run_on: RunOn::Subject, function: GET_RANDOM_PERCENT, params: Vec::new(), rhs: Operand::Value(50.0) };
+            let conditions = [Some(Vec::new()), Some(Vec::new()), Some(Vec::new()), Some(Vec::new()), Some(vec![(0, lucky)]), None][draw(6)].clone();
+            let effect = if draw(4) == 0 {
+                PerkEffect::Ability(FormId(0x7000 + draw(5) as u32))
+            } else {
+                PerkEffect::EntryPoint(crate::data::EntryPointDef {
+                    point: [MODIFY_LIGHT_ITEMS, ADJUST_HEAVY_WEAPON_WEIGHT, GET_MAX_CARRY_WEIGHT, RELOAD_SPEED][draw(4)],
+                    function,
+                    value: (draw(8) != 0).then(|| draw(7) as f32 * 0.5 - 1.0),
+                    raw: [u32::from(crate::actor_values::STRENGTH).to_le_bytes(), 3.5f32.to_le_bytes()].concat(),
+                    conditions,
+                    ..Default::default()
+                })
+            };
+            entries.push(PerkEntry { rank: draw(3) as u8, priority: draw(3) as u8, effect, ordinal: ordinal as u32 });
+        }
+        crate::data::PerkDef { entries, ranks: 3, ..Default::default() }
+    }
+
+    /// What is kept of the player's perks answers as asking every perk does, with the same
+    /// numbers drawn, while perks come, go, change rank, order and definition; and it is
+    /// worked out again only when they do.
+    #[test]
+    fn kept_perks_answer_as_the_perks_themselves() {
+        use crate::game::GameConfig;
+        let plugins: &[fnv_esm::Plugin] = &[];
+        let lo = fnv_esm::LoadOrder::new(plugins).unwrap();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas");
+        let schema = fnv_esm::Schema::load_dir(root.join("fnv")).unwrap();
+        let path = root.join("script/functions.json");
+        let catalog: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let forms = fnv_sim::FormStore::build(&lo, &schema);
+        let refs = fnv_sim::RefTable::build(&lo, &schema);
+        let mut data = GameData::build(&lo, &schema, fnv_script::FunctionTable::load(&path).unwrap(), &catalog, &refs);
+
+        let mut state = 3u32;
+        let mut draw = move |n: usize| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 16) as usize % n
+        };
+        let perks: Vec<FormId> = (0..14).map(|i| FormId(0x5000 + i)).collect();
+        for &p in &perks[..10] {
+            data.perks.insert(p, made_up_perk(&mut draw));
+        }
+        let mut g = Game::new(&data, fnv_sim::World::new(&forms, &refs, fnv_sim::SimConfig::default()), GameConfig::default());
+        let player = FormId::PLAYER_REF;
+        let (mut kept, mut asked, mut changed) = (0, 0, 0);
+        for step in 0..1500 {
+            let p = perks[draw(perks.len())];
+            match draw(16) {
+                0 | 1 => {
+                    g.player.perks.insert(p, draw(4) as u8);
+                    g.player.perk_order.retain(|x| *x != p);
+                    g.player.perk_order.push(p);
+                }
+                2 => {
+                    g.player.perks.remove(&p);
+                    g.player.perk_order.retain(|x| *x != p);
+                }
+                3 => g.player.perk_order.reverse(),
+                // A code mod's perk, in place of a plugin's or a new one.
+                4 => data.upsert_runtime_perk(p, made_up_perk(&mut draw)),
+                5 => data.remove_runtime_form_meta(p),
+                // A script's changes to a perk, written in place.
+                6 if draw(3) == 0 => {
+                    g.lu3.perk_edits.insert(p, made_up_perk(&mut draw));
+                }
+                7 | 8 => g.lu3.perk_edits.clear(),
+                _ => {}
+            }
+            let holds = g.perk_memo_holds();
+            assert_eq!(holds, g.lu3.perk_edits.is_empty(), "step {step}");
+            for (i, point) in WEIGHT_POINTS.into_iter().enumerate() {
+                let value = draw(9) as f64 * 0.75 - 2.0;
+                let rng = g.rng.clone();
+                let answer = g.player_weight_entry(point, value);
+                let drawn = std::mem::replace(&mut g.rng, rng);
+                let (want, applied) = g.entry_point(player, point, value);
+                assert_eq!(answer.to_bits(), want.to_bits(), "step {step} point {point}");
+                assert_eq!(g.rng, drawn, "step {step} point {point}");
+                changed += usize::from(!applied.is_empty());
+                if holds && g.perk_memo.points[i].is_some() {
+                    kept += 1;
+                } else {
+                    asked += 1;
+                }
+            }
+            if holds {
+                assert_eq!(g.perk_memo.abilities, g.perk_abilities_of(player), "step {step}");
+                let before = g.perk_memo.perks.as_ptr();
+                assert!(g.perk_memo_holds());
+                assert!(g.perk_memo.perks.is_empty() || before == g.perk_memo.perks.as_ptr(), "worked out again");
+            }
+            g.sync_perk_abilities();
+            let have = &g.extra.get(&player).map(|x| x.spells.clone()).unwrap_or_default();
+            assert!(g.perk_abilities_of(player).iter().all(|(_, s)| have.contains(s)), "step {step}");
+        }
+        assert!(kept > 300 && asked > 300 && changed > 300, "{kept} kept, {asked} asked, {changed} changed");
     }
 }

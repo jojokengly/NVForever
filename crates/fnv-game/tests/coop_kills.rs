@@ -8,7 +8,7 @@ use crate::common;
 use common::*;
 use fnv_esm::{LoadOrder, Plugin, Schema};
 use fnv_game::combat::HitInfo;
-use fnv_game::coop_kills::{share_of, SHARE_WINDOW};
+use fnv_game::coop_kills::{share_of, KillCredit, SHARE_WINDOW};
 use fnv_game::crime::Note;
 use fnv_game::game::{Game, GameConfig};
 use fnv_game::GameData;
@@ -72,7 +72,7 @@ fn fixture() -> Fixture {
 /// A co-op host with two guests.
 fn game(f: &Fixture) -> Game<'_> {
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig::default());
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig::default());
     g.new_game();
     g.player_entered(Some(FormId(CELL)));
     g.coop_actors.insert(GUEST_A, "A".into());
@@ -253,7 +253,7 @@ fn every_kill_over_a_long_session_pays_its_killer_and_the_others() {
             // A save and a load: the stand-ins are made again by the engine.
             let snap = host.snapshot();
             let world = World::new(&f.forms, &f.refs, SimConfig::default());
-            host = Game::restore(&f.data, world, GameConfig::default(), &snap).unwrap();
+            host = fnv_extender::restore(&f.data, world, GameConfig::default(), &snap).unwrap();
             host.coop_actors.insert(GUEST_A, "A".into());
             host.coop_actors.insert(GUEST_B, "B".into());
         }
@@ -285,4 +285,16 @@ fn every_kill_over_a_long_session_pays_its_killer_and_the_others() {
     assert_eq!(guest_a.player.xp - a0, a_xp);
     assert_eq!(guest_b.player.xp - b0, b_xp);
     assert!(host_xp > 0.0 && a_xp > 0.0 && b_xp > 0.0);
+}
+
+/// #9148: a guest's karma from a credited kill stops at the limits like its own kills'.
+#[test]
+fn a_guests_credited_karma_stops_at_the_limits() {
+    let f = fixture();
+    let mut guest = game(&f);
+    guest.change_karma(950.0, "a test");
+    for (karma, want) in [(100.0, 1000.0), (-2500.0, -1000.0)] {
+        guest.take_coop_kill_credit(&KillCredit { player: GUEST_A, target: TARGET_REF, target_base: None, npc: true, xp: 0.0, karma, killer: true, infamy: Vec::new() });
+        assert_eq!(fnv_game::functions::actor_value(&mut guest, FormId::PLAYER_REF, fnv_game::actor_values::KARMA).unwrap(), want);
+    }
 }

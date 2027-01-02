@@ -124,3 +124,100 @@ fn cancelling_real_repair_keeps_search_inventory_and_empty_search_selection_safe
     );
     assert_eq!(app.world().resource::<crate::sim::SimState>().world.snapshot(), before);
 }
+
+#[test]
+fn update_repair_menu_rebuilds_cached_donors_without_input() {
+    use crate::script::ScriptState;
+    let mut app = filtered_repair_app(false);
+    app.insert_resource(ScriptState::over_no_plugins());
+    press_repair_key(&mut app, KeyCode::KeyR);
+    let donors = |app: &App| app.world().resource::<PipRepair>().0.as_ref().unwrap().offer.parts.len();
+    assert_eq!(donors(&app), 1);
+    app.world_mut().resource_mut::<ButtonInput<KeyCode>>().reset_all();
+    app.world_mut().resource_mut::<crate::sim::SimState>().world.add_item_extra(
+        PLAYER, FormId(RIFLE), 1, Extra { condition: Some(0.2), ..Default::default() },
+    ).unwrap();
+    app.update();
+    assert_eq!(donors(&app), 1, "the open offer is cached");
+    app.world_mut().resource_mut::<ScriptState>().rt.as_mut().unwrap().game.run_query(
+        "Begin Function {}\nUpdateRepairMenu\nEnd\n", Default::default(),
+    ).unwrap();
+    app.update();
+    assert_eq!(donors(&app), 2);
+    assert_eq!(app.world().resource::<PipRepair>().0.as_ref().unwrap().offer.extra.mods, 2);
+}
+
+#[test]
+fn update_repair_menu_keeps_repaired_unit_open_among_three_equal_guns() {
+    use crate::script::ScriptState;
+    let f: &'static Fixture = Box::leak(Box::new(fixture()));
+    let mut world = World::new(&f.forms, &f.refs, SimConfig::default());
+    world
+        .add_item_extra(
+            PLAYER,
+            FormId(RIFLE),
+            3,
+            Extra { condition: Some(0.3), ..Extra::default() },
+        )
+        .unwrap();
+    let mut model = MenuModel::open_inventory(&mut world).unwrap();
+    let rifle_idx = model
+        .list(Side::Player)
+        .rows
+        .iter()
+        .position(|r| r.item == FormId(RIFLE))
+        .expect("rifle row present");
+    model.selected[Side::Player as usize] = rifle_idx;
+    let mut pip = PipBoy::default();
+    pip.apply(PipBoyInput::Page(Page::Items));
+    pip.raise();
+    let mut app = App::new();
+    app.init_resource::<ButtonInput<KeyCode>>()
+        .init_resource::<crate::menu::PromptKeys>()
+        .init_resource::<crate::pipboy::KeysTaken>()
+        .init_resource::<crate::pipboy::item_mod::PipItemMod>()
+        .init_resource::<PipRepair>()
+        .insert_resource(pip)
+        .insert_resource(crate::menu::ActiveMenu(Some(model)))
+        .insert_resource(crate::sim::SimState { forms: &f.forms, refs: &f.refs, world })
+        .insert_resource(ScriptState::over_no_plugins())
+        .add_message::<RepairInput>()
+        .add_message::<crate::ui_sounds::UiSound>()
+        .add_systems(Update, crate::pipboy::repair::keys);
+
+    // Open repair on the 3 equal rifles (condition 0.3), then repair one using another.
+    press_repair_key(&mut app, KeyCode::KeyR);
+    press_repair_key(&mut app, KeyCode::ArrowDown);
+    press_repair_key(&mut app, KeyCode::Enter);
+
+    // The repair session stays open on the repaired gun (> 0.3) while ITEMS selection
+    // stays on the remaining un-repaired gun at 0.3.
+    let repaired_extra = {
+        let session = app.world().resource::<PipRepair>().0.as_ref().expect("repair menu stays open");
+        assert!(session.offer.condition > 0.3);
+        assert_eq!(session.offer.parts.len(), 1);
+        session.offer.extra
+    };
+    let selected_cond = app
+        .world()
+        .resource::<crate::menu::ActiveMenu>()
+        .0
+        .as_ref()
+        .unwrap()
+        .selected_row(Side::Player)
+        .unwrap()
+        .condition;
+    assert_eq!(selected_cond, Some(0.3));
+    assert_ne!(selected_cond, repaired_extra.condition);
+
+    // UpdateRepairMenu must rebuild from the session's own unit, not close via current().
+    app.world_mut().resource_mut::<ButtonInput<KeyCode>>().reset_all();
+    app.world_mut().resource_mut::<ScriptState>().rt.as_mut().unwrap().game.run_query(
+        "Begin Function {}\nUpdateRepairMenu\nEnd\n", Default::default(),
+    ).unwrap();
+    app.update();
+
+    let session = app.world().resource::<PipRepair>().0.as_ref().expect("repair menu stays open after UpdateRepairMenu");
+    assert_eq!(session.offer.extra, repaired_extra);
+    assert_eq!(session.offer.parts.len(), 1);
+}

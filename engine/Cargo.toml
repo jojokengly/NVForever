@@ -2,8 +2,8 @@
 # compile Bevy (docs/adr/0001-bevy-viewer.md, docs/design/layer3.md §2.2).
 [workspace]
 resolver = "2"
-members = ["nvf-assets", "nvf-play", "nvf-rtgi", "nvf-rtgi-live", "nvf-viewer", "nvforever", "nvf-coop", "nvf-shader-tests", "nvf-android"]
-exclude = ["vendor/wgpu-ffx", "vendor/wgpu-ffx/wgpu-ffx", "vendor/wgpu-ffx/wgpu-ffx-shaders-spv"]
+members = ["nvf-assets", "nvf-base", "nvf-cli", "nvf-shader-types", "nvf-ui", "nvf-play", "nvf-minigames", "nvf-play-photo", "nvf-codemods", "nvf-tool-kit", "nvf-coop-voice", "nvf-touch", "nvf-rtgi", "nvf-rtgi-live", "nvf-viewer", "nvf-platform", "nvforever", "nvf-coop", "nvf-shader-tests", "nvf-android"]
+exclude = ["vendor/wgpu-ffx", "vendor/wgpu-ffx/wgpu-ffx", "vendor/wgpu-ffx/wgpu-ffx-shaders-spv", "vendor/opus-rs"]
 
 [workspace.package]
 version = "0.10.1"
@@ -27,6 +27,7 @@ fnv-world = { path = "../crates/fnv-world" }
 fnv-sim = { path = "../crates/fnv-sim" }
 fnv-script = { path = "../crates/fnv-script" }
 fnv-game = { path = "../crates/fnv-game" }
+fnv-extender = { path = "../crates/fnv-extender" }
 fnv-ui = { path = "../crates/fnv-ui" }
 fnv-actor = { path = "../crates/fnv-actor" }
 fnv-combat = { path = "../crates/fnv-combat" }
@@ -40,10 +41,24 @@ nvf-dlss-files = { path = "../crates/nvf-dlss-files" }
 nvf-settings-layout = { path = "../crates/nvf-settings-layout" }
 nvf-build = { path = "../crates/nvf-build" }
 fnv-save = { path = "../crates/fnv-save" }
+fnv-save-convert = { path = "../crates/fnv-save-convert" }
 infinitier_bik_decoder = "=0.0.14"
 fnv-voice = { path = "../crates/fnv-voice" }
 nvf-assets = { path = "nvf-assets" }
+# The state every part of the game reads, below nvf-play (#9334).
+nvf-base = { path = "nvf-base" }
+nvf-cli = { path = "nvf-cli" }
+nvf-ui = { path = "nvf-ui" }
+nvf-shader-types = { path = "nvf-shader-types" }
 nvf-play = { path = "nvf-play" }
+nvf-platform = { path = "nvf-platform", default-features = false }
+nvf-minigames = { path = "nvf-minigames" }
+nvf-play-photo = { path = "nvf-play-photo" }
+# Code Mods bridges sitting above nvf-play so nvf-play has zero fnv-codemod/wasmtime dep (#9334).
+nvf-codemods = { path = "nvf-codemods" }
+nvf-tool-kit = { path = "nvf-tool-kit" }
+nvf-coop-voice = { path = "nvf-coop-voice" }
+nvf-touch = { path = "nvf-touch" }
 # The bounce-light solver (#3009): on the CPU, and the same on the GPU.
 nvf-rtgi = { path = "nvf-rtgi" }
 nvf-rtgi-live = { path = "nvf-rtgi-live" }
@@ -58,7 +73,7 @@ bevy_egui = { version = "=0.43.1", default-features = false, features = ["render
 
 # Bevy is slow unoptimised; optimise dependencies even in dev builds.
 [profile.release]
-# File and line numbers in backtraces, for the crash reports (engine/nvforever/src/crash.rs):
+# File and line numbers in backtraces, for the crash reports (engine/nvf-platform/src/crash.rs):
 # line tables only, no variable info, so the optimised code is unchanged.
 debug = "line-tables-only"
 
@@ -78,6 +93,90 @@ incremental = true
 [profile.release-quick.package."*"]
 opt-level = 3
 
+# For CI test jobs: release semantics (debug-assertions = false, third-party and vendored
+# dependencies at opt-level = 3) with fast non-incremental workspace codegen (opt-level = 1,
+# debug = 0), keeping shipping release binaries and AppImages on `--release`.
+# Cross-workspace path crates in `../crates/*` are also set to opt-level = 1 so `package."*"`
+# does not force full LLVM opt-level = 3 codegen on `fnv-game` / `fnv-codemod` / etc.
+[profile.ci-test]
+inherits = "release"
+opt-level = 1
+debug = 0
+
+[profile.ci-test.package."*"]
+opt-level = 3
+
+[profile.ci-test.package.fnv-actor]
+opt-level = 1
+[profile.ci-test.package.fnv-ai]
+opt-level = 1
+[profile.ci-test.package.fnv-bsa]
+opt-level = 1
+[profile.ci-test.package.fnv-codemod]
+opt-level = 1
+[profile.ci-test.package.fnv-codemod-wit]
+opt-level = 1
+[profile.ci-test.package.fnv-collide]
+opt-level = 1
+[profile.ci-test.package.fnv-combat]
+opt-level = 1
+[profile.ci-test.package.fnv-dds]
+opt-level = 1
+[profile.ci-test.package.fnv-esm]
+opt-level = 1
+[profile.ci-test.package.fnv-extender]
+opt-level = 1
+[profile.ci-test.package.fnv-font]
+opt-level = 1
+[profile.ci-test.package.fnv-game]
+opt-level = 1
+[profile.ci-test.package.fnv-inflate]
+opt-level = 1
+[profile.ci-test.package.fnv-install]
+opt-level = 1
+[profile.ci-test.package.fnv-nav]
+opt-level = 1
+[profile.ci-test.package.fnv-nif]
+opt-level = 1
+[profile.ci-test.package.fnv-pbr]
+opt-level = 1
+[profile.ci-test.package.fnv-phys]
+opt-level = 1
+[profile.ci-test.package.fnv-save]
+opt-level = 1
+[profile.ci-test.package.fnv-save-convert]
+opt-level = 1
+[profile.ci-test.package.fnv-script]
+opt-level = 1
+[profile.ci-test.package.fnv-sim]
+opt-level = 1
+[profile.ci-test.package.fnv-spt]
+opt-level = 1
+[profile.ci-test.package.fnv-ui]
+opt-level = 1
+[profile.ci-test.package.fnv-util]
+opt-level = 1
+[profile.ci-test.package.fnv-vfs]
+opt-level = 1
+[profile.ci-test.package.fnv-voice]
+opt-level = 1
+[profile.ci-test.package.fnv-world]
+opt-level = 1
+[profile.ci-test.package.nvf-build]
+opt-level = 1
+[profile.ci-test.package.nvf-dlss-files]
+opt-level = 1
+[profile.ci-test.package.nvf-launcher]
+opt-level = 1
+[profile.ci-test.package.nvf-nat]
+opt-level = 1
+[profile.ci-test.package.nvf-settings-layout]
+opt-level = 1
+[profile.ci-test.package.nvf-signal]
+opt-level = 1
+[profile.ci-test.package.nvf-signal-server]
+opt-level = 1
+
 [profile.dev]
 opt-level = 1
 
@@ -88,6 +187,7 @@ opt-level = 3
 [patch.crates-io]
 winit = { path = "vendor/winit" }
 rapier3d = { path = "../vendor/rapier3d" }
+wasmtime-internal-fiber = { path = "../vendor/wasmtime-internal-fiber" }
 bevy_winit = { path = "vendor/bevy_winit" }
 gpu-allocator = { path = "vendor/gpu-allocator" }
 bevy_light = { path = "vendor/bevy_light" }

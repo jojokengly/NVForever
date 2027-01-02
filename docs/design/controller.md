@@ -129,8 +129,8 @@ this branch. Test fixtures use synthetic inputs, not game data.
 |---|---|
 | `engine/nvf-play/src/aim_assist.rs:355` | `ActionButtons` / `ActionPads` (filtered). |
 | `engine/nvf-play/src/bindings.rs:1111, 1112, 1115` | `ActionButtons` / `ActionPads` (filtered). |
-| `engine/nvf-play/src/blackjack.rs:485` | `ActionButtons` / `ActionPads` (filtered). |
-| `engine/nvf-play/src/caravan.rs:684, 744` | `ActionButtons` / `ActionPads` (filtered). |
+| `engine/nvf-minigames/src/blackjack.rs:485` | `ActionButtons` / `ActionPads` (filtered). |
+| `engine/nvf-minigames/src/caravan.rs:684, 744` | `ActionButtons` / `ActionPads` (filtered). |
 | `engine/nvf-play/src/chargen/vigor.rs:226, 227` | `ActionButtons` / `ActionPads` (filtered). |
 | `engine/nvf-play/src/chargen.rs:330` | `ActionButtons` / `ActionPads` (filtered). |
 | `engine/nvf-play/src/companion_wheel.rs:328, 329` | `ActionButtons` / `ActionPads` (filtered). |
@@ -156,14 +156,14 @@ this branch. Test fixtures use synthetic inputs, not game data.
 | `engine/nvf-play/src/pipboy/stats/mod.rs:386` | `ActionButtons` / `ActionPads` (filtered). |
 | `engine/nvf-play/src/pipboy.rs:838, 858` | `ActionButtons` / `ActionPads` (filtered). |
 | `engine/nvf-play/src/player.rs:735` | `ActionButtons` / `ActionPads` (filtered). |
-| `engine/nvf-play/src/poker.rs:456` | `ActionButtons` / `ActionPads` (filtered). |
+| `engine/nvf-minigames/src/poker.rs:456` | `ActionButtons` / `ActionPads` (filtered). |
 | `engine/nvf-play/src/radio.rs:631` | `ActionButtons` / `ActionPads` (filtered). |
 | `engine/nvf-play/src/repair.rs:359` | `ActionButtons` / `ActionPads` (filtered). |
-| `engine/nvf-play/src/roulette.rs:420` | `ActionButtons` / `ActionPads` (filtered). |
+| `engine/nvf-minigames/src/roulette.rs:420` | `ActionButtons` / `ActionPads` (filtered). |
 | `engine/nvf-play/src/script_hud.rs:391` | `ActionButtons` / `ActionPads` (filtered). |
 | `engine/nvf-play/src/script_input.rs:255` | `ActionButtons` / `ActionPads` (filtered). |
 | `engine/nvf-play/src/script_quantity.rs:48` | `ActionButtons` / `ActionPads` (filtered). |
-| `engine/nvf-play/src/slots.rs:401` | `ActionButtons` / `ActionPads` (filtered). |
+| `engine/nvf-minigames/src/slots.rs:401` | `ActionButtons` / `ActionPads` (filtered). |
 | `engine/nvf-play/src/terminal.rs:746, 783` | `ActionButtons` / `ActionPads` (filtered). |
 | `engine/nvf-play/src/tiles/input.rs:195, 196, 197` | `ActionButtons` / `ActionPads` (filtered). |
 | `engine/nvf-play/src/tutorial_menu.rs:345, 350` | `ActionButtons` / `ActionPads` (filtered). |
@@ -210,6 +210,28 @@ and the setter's press cancellation rather than reading hardware independently.
 | `engine/nvf-play/src/pipboy/stats/mod.rs:663` | Pure helper receives a filtered keyboard snapshot. |
 | `engine/nvf-play/src/pause.rs:2054` | `Pressed` helper receives the filtered keyboard snapshot from `choose`. |
 
+### 1b. The window without the focus, a controller that goes (#10909)
+
+[design, #10909] When the last window of the game loses the focus, every controller's
+buttons, triggers and sticks are let go, as Bevy lets go of the keyboard's keys
+(`engine/nvf-play/src/pad/focus.rs`). The backends report changes, and Windows Gaming Input
+has none for a program without the focus [documented: gilrs 0.11 lib.rs], so what was held
+as the player tabbed out could stay held. Each input counts again from its next change. The
+actions waiting for a release (§1's table) are cancelled first, so letting go is no tap; a
+controller unplugged with something held cancels them too, and comes back at rest.
+
+Left alone: a run that test aids drive, split screen's second game (the first lets go of
+the controller it relays, unless player 2's own window took the focus), and a platform with
+a cover of its own (`PlatformInputGate`). On Linux a controller still reports without the
+focus, and what it reports then counts as before.
+
+The log says `window: lost the focus, let go: ...`, `window: has the focus`, and
+`controller: <name> [vendor:product] connected (<entity>), <n> connected` (`disconnected`
+the same way). The count shows a controller that came back as a second one while the first
+never went. gilrs's `No mapping found for UUID 00000000-...` is not by itself a fault: a
+controller Windows knows as a gamepad has no identity there and names its own buttons
+(gilrs-core 0.6 `windows_wgi/gamepad.rs`).
+
 ## 2. Defaults are the game's
 
 Each control's controller input comes from the game's own `[Controls]` byte `JJ`
@@ -242,6 +264,15 @@ The buttons are kept in `[Controller]` by the controls' INI names (`Activate=A`,
 Vertical`; the Controls tab rebinds them (the next controller button pressed, a swap with
 the control that had it, Start cancels, Delete clears, Defaults puts back the game's).
 Start cannot be bound.
+
+Every button, the D-pad and the left stick's directions above are some control's default,
+so NVForever's own controls (Ping, Emote, Chat, co-op Voice: Push to Talk) start with no
+controller input rather than clash with one [design, #9351]. Voice: Push to Talk is a hold:
+bind it under Controls with a controller (a press, hold, double tap or combo).
+Voice transmits while the resolved binding and its physical inputs are down. A press
+shared as a combo modifier acts after the combo window if the combo has not claimed
+it. Short taps that only produce a release pulse do not transmit [design].
+Split screen's second player has its own bindings and controller in its own game.
 
 ## 2a. Binding kinds: hold, double tap, combo; the split holds
 
@@ -355,18 +386,19 @@ modifier; each is taken once every button is up. A stick direction is taken at o
 
   | Menu | Buttons |
   |------|---------|
-  | Container | X Take All; LT / RT pick the player's list / the container's, "LT)" and "RT)" drawn under them (LT in the file's square at the left end of the player's half, RT at the right end of the container's, their letters in the room between the list and the footer line, clear of the line [design, #8948]); D-pad left / right the picked list's category [observed: the original, #1827; documented: `CM_Items_TitleButton`, `CM_Container_TitleButton`]; while "How many?" is up its own buttons rest: the D-pad steps the amount, LT / RT by ten [design, #1827] |
+  | Container | X Take All; LT / RT pick the player's list / the container's, "LT)" and "RT)" drawn under them (LT in the file's square at the left end of the player's half, RT at the right end of the container's, their letters in the room between the list and the footer line, clear of the line [design, #8948]); D-pad left / right the picked list's category [observed: the original, #1827; documented: `CM_Items_TitleButton`, `CM_Container_TitleButton`]; while "How many?" is up its own buttons rest: the D-pad steps the amount by one, RT / LT raise / lower it by 25 % of the most and RB / LB by 10 % [observed: #10070, the reporter's play of the original; the D-pad: design, #1827] |
   | Barter | X Accept; LT / RT and the D-pad as the container menu's [documented: `BM_Items_TitleButton`, `BM_Container_TitleButton`; the D-pad: hypothesis, #1827] |
   | Pip-Boy (every page) | LT / RT the previous / next page (STATS, ITEMS, DATA, round again); D-pad left / right the tabs [design: owner 2026-11-02] |
   | Pip-Boy ITEMS | X Drop (`pipboy::items`, not while "How many?" is up), Y Repair, LB Mod; RB Hotkey [design, #2312] |
-  | Pip-Boy STATS | status tab: A Stimpak, Y Doctor's Bag, X Rad-X; General tab: X switch lists |
+  | Pip-Boy STATS | status tab: A Stimpak, Y Doctor's Bag, X into the limbs, where the left stick chooses the part and B goes back [observed: #10068]; General tab: X switch lists |
   | Pip-Boy DATA | Y Challenges (Notes tab); A Fast Travel on the World Map's marker, Set Active on Quests, Tune on Radio; X Place Marker (the custom marker's question, #1954), Show Location, the notes' filter (`pipboy::data`, #1897) |
-  | Crafting | X Accept |
+  | Crafting | X Accept; "How many?" as over the container menu [observed: #10070] |
   | Repair services | X Repair All |
   | Level up, traits | Y Reset, X Continue, B Back |
   | Tag skills | Y Reset, X Done |
-  | Vigor Tester, SPECIAL page (1048), traits | the left stick is the D-pad: left / right lower / raise the attribute (the Vigor Tester's review row, the SPECIAL page's row), up / down the rows; a step a push past half way (`pad::STICK_PRESS`), held up / down repeats as a held arrow key, left / right does not (`pad::menu_stick`, `key_repeat`) [documented: `love_tester_menu.xml`, `specialbookmenu.xml` give `increase_value` / `decrease_value` the left stick's picture, `trait_select_menu.xml` its Navigate hint; hypothesis: the stick works their `xleft` / `xright`; design: the trait menu, whose file names no stick, #2313] |
+  | Vigor Tester, SPECIAL page (1048), traits | the left stick is the D-pad: left / right lower / raise the attribute (the Vigor Tester's review row, the SPECIAL page's row), up / down the rows; a step a push past half way (`pad::STICK_PRESS`), held up / down repeats as a held arrow key, left / right does not: one point a push, since a repeat spent several at one (`pad::menu_stick`, `key_repeat`) [design, #3640] [documented: `love_tester_menu.xml`, `specialbookmenu.xml` give `increase_value` / `decrease_value` the left stick's picture, `trait_select_menu.xml` its Navigate hint; hypothesis: the stick works their `xleft` / `xright`; design: the trait menu, whose file names no stick, #2313] |
   | List menus [design, #6521] | the left stick is the D-pad too, pressing what the D-pad presses there (the container's and barter menu's left / right their category): the Pip-Boy's STATS, ITEMS and DATA pages but the Local and World Maps (where it moves the highlight box), barter, container, crafting, repair, repair services, item mod, level up, sleep/wait, message, a conversation's topics, the pause menu, the "How many?" box; not the tutorial, the lockpick, VATS or the companion wheel, which read the stick themselves (`pad::menu_stick`). A step a push past half way; held up / down repeats as a held arrow key, left / right does not (`key_repeat`) |
+  | Level up, skills page [#9088] | held left / right repeats too, as a held arrow key does, the one menu where it does (`pad::sideways_repeats`): the skill rows raise and lower while the key is held [documented: their `repeathorizontal`, spec-notes/levelup.md §2], and a level hands out a dozen points. That the original's held D-pad or stick repeats there is a [hypothesis] from the rows' trait (observer check 9088-levelup-held-dpad-repeat); the delay and the rate are `key_repeat`'s own (`FIRST_DELAY` 0.4 s, `INTERVAL` 0.1 s) [design]. The menu's perks page is not told apart (the open menu's code is all `pad::MenuAt` carries for it), and needs no telling: left and right do nothing there |
   | Lockpicking | X Force Lock |
   | Blackjack | A Hit, Y Double/Deal, RT Split/Raise, LT Switch/Lower, X Surrender/Max Bet, B Stay/Exit |
   | Roulette | A Place, Y Remove, X Finish, LT Lower, RT Raise, B Exit |
@@ -390,7 +422,7 @@ modifier; each is taken once every button is up. A stick direction is taken at o
   [design, #2312; `pad::menu_buttons`, `pipboy::hotkey_panel`] On ITEMS the triggers
   change pages, LB is Mod and RB opens the hotkey panel for the selected item. The
   D-pad normally steps rows/tabs; while the panel is open it owns all pad menu input.
-  On the STATS status tab X is Rad-X, which only acts on the RAD view; on CND and EFF it
+  On the STATS status tab's RAD view X is Rad-X, on CND the limbs' (#10068); on EFF it
   does nothing.
 
   [documented: #2312's supplied `menus\main\inventory_menu.xml` facts] The Hotkey
@@ -437,11 +469,15 @@ modifier; each is taken once every button is up. A stick direction is taken at o
   Goodbye hint, the pause menu's Delete and Yes/No and its pages' Back ("Back  B)" [observed, #1893]; Defaults has none, its Y in the original being the rail key here, #1953), the tutorial menu's Next, Previous
   and Close ("Close E)", with a controller "Close B)" [observed, #1904]). The help texts' control strings
   (`&sUActnCrouch;` …, `lockpick::help::expand_keys`) name the control's button. Menus
-  drawn with a view kept for change detection redraw when the device changes; the others
-  (the container, barter and Pip-Boy pages) take the new names at their next redraw.
-  Not followed: the hint words the tiled Wait/Sleep, tutorial and message menus take
-  from their files' `_PCButtonText` (opt-in `[UI] TileMenus`), and the original's own
-  button pictures (NVForever draws its own glyphs in their place, §3a).
+  drawn with a view kept for change detection redraw when the device changes, and the
+  container and barter pages drawn from the menu files write their names anew then
+  (#11231); the others (the hand-built container and barter pages, the Pip-Boy's) take the
+  new names at their next redraw.
+  The tiled Wait/Sleep, quantity and tutorial menus do the same (#11277; the message menu has
+  no key beside its buttons). Not followed: the original's own button pictures (NVForever
+  draws its own glyphs in their place, §3a). Where the code
+  writes `_PCButtonText`, the tile with it shows with a controller connected too
+  (`tiles/key_hints.rs`, #11231; docs/spec-notes/pipboy.md §5.1.3).
 - **The mouse pointer sleeps with the controller** [design, #2310; whether the original
   hides its pointer with a controller is a hypothesis not checked]. With Input Device =
   Controller the window's pointer is hidden in every menu, box and conversation

@@ -154,9 +154,11 @@ pub(super) fn valid_name(name: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
+pub(super) fn exists_in(dir: &Path, name: &str) -> Result<bool, String> {
+    Ok(project_path(dir, name, false)?.exists() || project_path(dir, name, true)?.exists())
+}
 pub(super) fn exists(name: &str) -> Result<bool, String> {
-    let dir = folder()?;
-    Ok(project_path(&dir, name, false)?.exists() || project_path(&dir, name, true)?.exists())
+    exists_in(&folder()?, name)
 }
 fn folder() -> Result<PathBuf, String> {
     Ok(fnv_install::EngineHome::default_root()
@@ -253,7 +255,7 @@ impl Project {
             .map_err(|e| e.to_string())?;
         self.write(&root, preview, name, auto)
     }
-    fn write(
+    pub(super) fn write(
         &self,
         root: &Path,
         preview: &preview::Browser,

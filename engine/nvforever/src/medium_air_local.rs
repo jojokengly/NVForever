@@ -9,14 +9,20 @@
 //! Physical linear HDR radiance using the exact inverse of `lights.rs::lumens` and the
 //! IEC 61966-2-1 `srgb_to_linear_hdr * 1.10` transform from `lights/display_shader.rs`,
 //! ranks them by visual weight, and packs the top [`MAX_AIR_LOCAL_LIGHTS`] into a uniform
-//! buffer. In `Core3d`, [`air_local_pass`] integrates them into a companion `Rgba16Float`
-//! 3D froxel volume that `medium_air_compose.wesl` adds in linear HDR before bloom and
-//! tonemapping.
+//! buffer. The glow of a placed point light is centred on the fixture that hangs over it
+//! (light_shadow_detail.rs `glow_centre`): the game hangs its lights under their lamps
+//! [observed: light_shadows.rs `LightFixture`], and a glow at the light itself would hang in
+//! empty air. The light on the surfaces keeps its place. In `Core3d`, [`air_local_pass`]
+//! integrates them into a companion `Rgba16Float` 3D froxel volume that
+//! `medium_air_compose.wesl` adds in linear HDR before bloom and tonemapping.
 
 use crate::fly::FlyCam;
+use crate::light_shadow_detail::{glow_centre, LampSearch};
+use crate::lights::SessionLight;
 use crate::medium_air::AirGrid;
 use crate::medium_air_demand::{AirStrengthSetting, AirWanted};
 use crate::medium_air_grid::{AirCamera, AirGpuUniform, AirState, AirViewGpu, AIR_FORMAT, AIR_USAGES};
+use crate::place_layers::{PlaceSlots, Slot};
 use bevy::prelude::*;
 use bevy::render::diagnostic::RecordDiagnostics;
 use bevy::render::render_resource::binding_types::{sampler, texture_2d, texture_3d, texture_storage_3d, uniform_buffer};
@@ -119,18 +125,7 @@ impl HazeDrift {
     }
 }
 
-/// One local point or spot light in `medium_air_local.wesl`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, ShaderType)]
-pub struct AirLocalLight {
-    /// xyz: world position; w: 1 / range^2.
-    pub pos_inv_r2: Vec4,
-    /// rgb: Physical linear HDR radiance; w: range (world units).
-    pub color_range: Vec4,
-    /// xyz: unit forward direction for spot lights; w: cos(outer_angle), or -2.0 for point lights.
-    pub dir_outer: Vec4,
-    /// x: cos(inner_angle) for spot lights; yzw: unused.
-    pub spot: Vec4,
-}
+pub use nvf_shader_types::AirLocalLight;
 
 /// Uniform buffer payload matching `AirLocalLights` in `medium_air_local.wesl`.
 #[derive(Clone, Copy, Debug, PartialEq, ShaderType)]
@@ -281,13 +276,16 @@ fn local_density_modifier(cam: Option<&AirCamera>) -> f32 {
 #[derive(Clone, Copy)]
 struct Candidate {
     score: f32,
+    /// The placed point light it is, whose fixture the glow may sit at.
+    lamp: Option<Entity>,
     packed: AirLocalLight,
 }
 
-/// True when an optional `RenderLayers` component includes world layer 0 (omitted defaults
-/// to layer 0 in Bevy). Excludes 3D UI/minigame lights on dedicated render layers.
-fn light_on_world_layer(layers: Option<&bevy::camera::visibility::RenderLayers>) -> bool {
-    layers.is_none_or(|l| l.intersects(&bevy::camera::visibility::RenderLayers::layer(0)))
+/// True when an optional `RenderLayers` component includes the current place's layer: 0 (the
+/// default when omitted), or its twin after a seamless door (place_layers.rs). Excludes 3D
+/// UI/minigame lights on dedicated render layers and the lights of a staged place.
+fn light_on_world_layer(layers: Option<&bevy::camera::visibility::RenderLayers>, current: Slot) -> bool {
+    layers.unwrap_or_default().intersects(&bevy::camera::visibility::RenderLayers::layer(current.place()))
 }
 
 /// Pack a candidate light if it lies within range of the camera's forward hemisphere and
@@ -353,6 +351,7 @@ fn consider_light(
     let score = (luma * fill_damp * indoor_gain) * vol_range / (dist + vol_range * 0.5);
     Some(Candidate {
         score,
+        lamp: None,
         packed: AirLocalLight { pos_inv_r2: pos.extend(inv_r2), color_range: vol_rad.extend(vol_range), dir_outer, spot: spot_vec },
     })
 }
@@ -364,18 +363,27 @@ fn consider_light(
 pub(crate) fn collect_air_local_lights(
     wanted: Option<Res<AirWanted>>,
     strength: Option<Res<AirStrengthSetting>>,
-    sky: Option<Res<crate::sky::SkyState>>,
+    (sky, slots): (Option<Res<crate::sky::SkyState>>, Option<Res<PlaceSlots>>),
     world: Option<Res<crate::world::WorldData>>,
     time: Option<Res<Time>>,
     cams: Query<(&GlobalTransform, Option<&AirCamera>), With<FlyCam>>,
     points: Query<
-        (&GlobalTransform, &PointLight, Option<&ViewVisibility>, Option<&bevy::camera::visibility::RenderLayers>),
+        (
+            Entity,
+            &GlobalTransform,
+            &PointLight,
+            Option<&ViewVisibility>,
+            Option<&bevy::camera::visibility::RenderLayers>,
+            Has<SessionLight>,
+            Has<crate::light_shadows::ShadowSource>,
+        ),
         Without<crate::flashlight::PlayerFlashlight>,
     >,
     spots: Query<
         (&GlobalTransform, &SpotLight, Option<&ViewVisibility>, Option<&bevy::camera::visibility::RenderLayers>),
         Without<crate::flashlight::PlayerFlashlight>,
     >,
+    mut search: LampSearch,
     mut wind_drift: Local<HazeDrift>,
     mut out: ResMut<AirLocalLights>,
 ) {
@@ -398,17 +406,19 @@ pub(crate) fn collect_air_local_lights(
     let light_unit = crate::sky::light_unit();
     let indoors = air_cam.is_some_and(|c| !c.outdoors) || sky.as_deref().is_some_and(|s| s.interior.is_some());
 
+    let current = slots.as_deref().map_or(Slot::A, |s| s.current);
     let mut candidates: Vec<Candidate> = Vec::with_capacity(64);
-    for (tf, light, vis, layers) in &points {
-        if vis.is_some_and(|v| !v.get()) || !light_on_world_layer(layers) {
+    for (entity, tf, light, vis, layers, placed, attached) in &points {
+        if vis.is_some_and(|v| !v.get()) || !light_on_world_layer(layers, current) {
             continue;
         }
         if let Some(c) = consider_light((cam_pos, cam_fwd), tf.translation(), light.color, light.intensity, light.range, None, light_unit, indoors) {
-            candidates.push(c);
+            // A light a script attached moves with its node, past other lamps.
+            candidates.push(Candidate { lamp: (placed && !attached).then_some(entity), ..c });
         }
     }
     for (tf, light, vis, layers) in &spots {
-        if vis.is_some_and(|v| !v.get()) || !light_on_world_layer(layers) {
+        if vis.is_some_and(|v| !v.get()) || !light_on_world_layer(layers, current) {
             continue;
         }
         let dir = tf.forward().as_vec3();
@@ -429,6 +439,13 @@ pub(crate) fn collect_air_local_lights(
     if candidates.len() > MAX_AIR_LOCAL_LIGHTS {
         candidates.select_nth_unstable_by(MAX_AIR_LOCAL_LIGHTS, |a, b| b.score.total_cmp(&a.score));
         candidates.truncate(MAX_AIR_LOCAL_LIGHTS);
+    }
+    // Only the lights packed look for their fixture, each once (`LampSearch`).
+    for c in &mut candidates {
+        if let Some(light) = c.lamp {
+            let at = c.packed.pos_inv_r2.truncate();
+            c.packed.pos_inv_r2 = glow_centre(at, search.lamp(light, at).over).extend(c.packed.pos_inv_r2.w);
+        }
     }
 
     let count = candidates.len();
@@ -812,10 +829,14 @@ mod tests {
     #[test]
     fn world_layer_filter_excludes_ui_render_layers() {
         use bevy::camera::visibility::RenderLayers;
-        assert!(light_on_world_layer(None));
-        assert!(light_on_world_layer(Some(&RenderLayers::layer(0))));
-        assert!(light_on_world_layer(Some(&RenderLayers::from_layers(&[0, 3]))));
-        assert!(!light_on_world_layer(Some(&RenderLayers::layer(5))));
+        assert!(light_on_world_layer(None, Slot::A));
+        assert!(light_on_world_layer(Some(&RenderLayers::layer(0)), Slot::A));
+        assert!(light_on_world_layer(Some(&RenderLayers::from_layers(&[0, 3])), Slot::A));
+        assert!(!light_on_world_layer(Some(&RenderLayers::layer(5)), Slot::A), "a place staged behind a door");
+        // After a seamless door the place's lights are on its slot's layer.
+        assert!(light_on_world_layer(Some(&RenderLayers::layer(5)), Slot::B));
+        assert!(!light_on_world_layer(None, Slot::B), "the exterior left behind");
+        assert!(!light_on_world_layer(Some(&RenderLayers::layer(crate::poker_view::POKER_LAYER)), Slot::B));
     }
 
     /// WGSL's `fract`: `x - floor(x)` (Rust's `fract` truncates toward zero instead).

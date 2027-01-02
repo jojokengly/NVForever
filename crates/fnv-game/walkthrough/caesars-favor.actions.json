@@ -6,10 +6,8 @@
   ],
   "actions": [
     {"op": "note", "text": "Path: with Legion fame (given; GetReputationThreshold axis 1 >= 2) and no faction armour on, the quest script, while the player is outdoors in the region vMapCanAttackPCHere and not fighting, moves the reward messenger (VEFR0xLegionRewardNPCRef) near the player and gives him a talk-to-player package; his greeting ({Good 2+}) tells of the dropbox (bMessengerDoneTalking); the script enables the dropboxes and caches by fame (stage 10); opening a dropbox (VEFR0xLegionDropboxSCRIPT OnActivate) sets 50 (completes; the stages repeat, the dropbox refilled after three days)."},
-    {"op": "note", "text": "Stand-in for walking into the region: the player at Nipton's map marker (the Wasteland), then SetPos to a point inside one of the region's polygons (x -24000, y 22000, REGN 0x0015F433)."},
-    {"op": "move_player", "to": "NiptonMapMarker"},
-    {"op": "call", "line": "player.SetPos x -24000"},
-    {"op": "call", "line": "player.SetPos y 22000"},
+    {"op": "note", "text": "Stand-in for walking into the region: the player at the map marker FoASafehouseMarker, which lies inside one of the region's polygons, the nearest placed actor about 10,000 units away [observed: FalloutNV.esm REGN 0x0015F433, REFR 0x0010C6CB; fnvtool world refs]. The place before, in Quarry Junction, had deathclaws attack the player, and the script sends no messenger to a player who is fighting (#5174)."},
+    {"op": "move_player", "to": "FoASafehouseMarker"},
     {"op": "call", "line": "player.IsPlayerInRegion vMapCanAttackPCHere", "label": "in the region"},
     {"op": "advance_seconds", "seconds": 8},
     {"op": "get_quest", "quest": "VEFR01LegionGood2CaesarsFavor", "fields": ["running", "var.bLegionMsgrPlaced", "var.bMessengerMarathon"], "label": "milestone: messenger sent"},

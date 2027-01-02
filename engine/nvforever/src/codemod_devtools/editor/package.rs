@@ -3,7 +3,7 @@
 use super::Scene;
 use fnv_util::words::tr;
 use fnv_vfs::anchored::{relative_names, AnchoredDir};
-use nvf_play::codemod_p2a::fnv_codemod::{self as cm, Manifest};
+use nvf_codemods::codemod_p2a::fnv_codemod::{self as cm, Manifest};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
@@ -720,7 +720,7 @@ pub(super) fn build(
         .script
         .as_deref()
         .ok_or_else(|| tr("Script runtime unavailable").to_owned())?;
-    let (_, folder) = nvf_play::codemods::watched_mod_dirs(script)
+    let (_, folder) = nvf_codemods::codemods::watched_mod_dirs(script)
         .into_iter()
         .find(|(id, _)| id == owner)
         .ok_or_else(|| tr("Select a watched Luau package.").to_owned())?;
@@ -1124,7 +1124,7 @@ mod roundtrip {
         let mut script = nvf_play::script::fixtures::over_plugins(&[]);
         let game = &mut script.rt.as_mut().unwrap().game;
         let mut host = cm::Host::new(None, 123, Duration::ZERO).unwrap();
-        let builder = nvf_play::codemod_p3b::Phase3bBridge::new();
+        let builder = nvf_codemods::codemod_p3b::Phase3bBridge::new();
         let content = Phase2cBridge::default();
         host.set_dev_mode(true);
         host.set_phase3b_host(Arc::new(builder.clone())).unwrap();

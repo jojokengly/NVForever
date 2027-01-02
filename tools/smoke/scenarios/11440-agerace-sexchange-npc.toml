@@ -4,7 +4,7 @@ source = "outstanding.md §1 row 11 (docs/spec-notes/appearance-changes.md): Age
 note = "Doc Mitchell is CaucasianOld (RACE 000042C3, younger link Caucasian): AgeRace -1 makes him Caucasian, SexChange without a sex makes him female"
 areas = ["scripts", "console", "actors"]
 paths = ["crates/fnv-game/src/appearance.rs", "crates/fnv-game/src/functions/actor.rs", "crates/fnv-actor/src/resolve.rs", "engine/nvforever/src/appearance.rs", "engine/nvforever/src/actors.rs", "engine/nvforever/src/resurrect.rs"]
-env = { NVF_PLAY_TEST_SCRIPT_MENUS = "off", NVF_PLAY_TEST_CONSOLE = "14:prid DocMitchellREF;14.3:agerace -1;14.6:getisrace Caucasian;15:sexchange;15.3:getissex female;16:close", NVF_PLAY_TEST_SHOTS = "18:agerace_doc.png" }
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "off", NVF_PLAY_TEST_CONTROL = "9:flashlight", NVF_PLAY_TEST_CONSOLE = "2:DocMitchellREF.SetRestrained 1;2.3:DocMitchellREF.moveto player 0 55 0;2.6:DocMitchellREF.SetAngle Z 180;3:close;14:prid DocMitchellREF;14.3:agerace -1;14.6:getisrace Caucasian;15:sexchange;15.3:getissex female;16:close", NVF_PLAY_TEST_FACE = "17.5:00104C0F", NVF_PLAY_TEST_LOOK = "17.8:0:-7", NVF_PLAY_TEST_SHOTS = "18:agerace_doc.png" }
 args = ["--cell", "GSDocMitchellHouse", "--play", "--no-voice", "--no-messages"]
 run_seconds = 20
 order = [[
@@ -18,5 +18,6 @@ expect = [
   { text = "console: GetIsSex on DocMitchellREF >> 1.00", label = "GetIsSex reads SexChange's sex" },
   { re = 'appearance: 0x[0-9A-F]{8} \(DocMitchell\) is now Caucasian male: drawn anew', label = "Doc is drawn anew after AgeRace (adult, still a man)" },
   { re = 'appearance: 0x[0-9A-F]{8} \(DocMitchell\) is now Caucasian female: drawn anew', label = "Doc is drawn anew as a woman" },
+  { text = "test aid: face 0x00104C0F at ", count = 1, label = "the player faces Doc half a second before the picture" },
 ]
 manual = "agerace_doc.png: Doc Mitchell drawn with the adult Caucasian head and a woman's body"

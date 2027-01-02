@@ -10,15 +10,15 @@ mod editor;
 use bevy::prelude::*;
 use bevy_egui::{egui, EguiContexts, EguiPrimaryContextPass};
 use nvf_play::bindings::Bindings;
-use nvf_play::codemods::Launch;
-use nvf_play::codemod_p2d::Phase2dBridge;
-use nvf_play::codemod_p3b::Phase3bBridge;
-use nvf_play::codemod_p3g::Phase3gBridge;
-use nvf_play::codemod_p3h::fnv_codemod::phase3g::{
+use nvf_codemods::codemods::Launch;
+use nvf_codemods::codemod_p2d::Phase2dBridge;
+use nvf_codemods::codemod_p3b::Phase3bBridge;
+use nvf_codemods::codemod_p3g::Phase3gBridge;
+use nvf_codemods::codemod_p3h::fnv_codemod::phase3g::{
     DevLogLevel, DevToolsSnapshot, ModRuntimeStatus, ReplRuntime,
 };
-use nvf_play::codemod_p3h::fnv_codemod::phase3h::{ReverbZoneShape, SimAgentState};
-use nvf_play::codemod_p3h::Phase3hBridge;
+use nvf_codemods::codemod_p3h::fnv_codemod::phase3h::{ReverbZoneShape, SimAgentState};
+use nvf_codemods::codemod_p3h::Phase3hBridge;
 use nvf_play::phys::PhysState;
 use nvf_play::script::ScriptState;
 use nvf_play::sim::SimState;
@@ -181,13 +181,13 @@ pub struct CodemodDevToolsState {
     pub gizmos: GizmoFlags,
     last_reload_banner: Option<(bool, String)>,
     cached_snapshot: DevToolsSnapshot,
-    cached_agents: Vec<(String, nvf_play::codemod_p3h::fnv_codemod::phase3h::SimAgentSnapshot)>,
+    cached_agents: Vec<(String, nvf_codemods::codemod_p3h::fnv_codemod::phase3h::SimAgentSnapshot)>,
     cached_reverb_count: usize,
     cached_portal_count: usize,
     cached_vehicle_count: usize,
     cached_raycast_count: usize,
     cached_budget: crate::codemod_gltf::CodeModAssetBudget,
-    cached_asset_diag: nvf_play::codemod_p3_1_assets::AssetDiagnosticsSnapshot,
+    cached_asset_diag: nvf_codemods::codemod_p3_1_assets::AssetDiagnosticsSnapshot,
     cached_cache_entries: usize,
     cached_cache_evictions: u64,
     cached_motion: Option<MotionSummary>,
@@ -201,7 +201,7 @@ pub struct CodemodDevToolsState {
     text_scale: f32,
     edit_step: f32,
     edit_selected_portal: Option<u64>,
-    cached_portals: Vec<nvf_play::codemod_p3b::DoorPortalRecord>,
+    cached_portals: Vec<nvf_codemods::codemod_p3b::DoorPortalRecord>,
     pending_actions: Vec<PendingAction>,
 }
 
@@ -248,7 +248,7 @@ struct MotionSummary {
     held: usize,
     suspended: usize,
     fallbacks: u64,
-    mods: Vec<(String, nvf_play::codemod_p4a::MotionStats)>,
+    mods: Vec<(String, nvf_codemods::codemod_p4a::MotionStats)>,
     /// Seconds left of a capture under way.
     capturing: Option<f32>,
 }
@@ -559,7 +559,7 @@ struct RefreshTargets<'w> {
     launch: Option<ResMut<'w, Launch>>,
     anim: Option<ResMut<'w, crate::codemod_anim::CodemodAnimState>>,
     visual: Option<ResMut<'w, crate::codemod_visual::VisualRuntime>>,
-    motion_frame: Option<ResMut<'w, nvf_play::codemod_p4a::MotionFrame>>,
+    motion_frame: Option<ResMut<'w, nvf_codemods::codemod_p4a::MotionFrame>>,
 }
 
 /// The refresh button and key (#8186): the new plan in the running session, the caches of
@@ -581,7 +581,7 @@ fn run_refresh(
         }
         return;
     };
-    let Some(result) = nvf_play::codemods::refresh_mods(launch, Some(script), Some(sim)) else {
+    let Some(result) = nvf_codemods::codemods::refresh_mods(launch, Some(script), Some(sim)) else {
         return;
     };
     let log = |level: DevLogLevel, mod_id: &str, message: String| {
@@ -644,7 +644,7 @@ fn poll_hot_reload_and_actions_system(
     };
 
     // 1. Poll file watcher when --codemod-dev is enabled.
-    let watched = nvf_play::codemods::watched_mod_dirs(script);
+    let watched = nvf_codemods::codemods::watched_mod_dirs(script);
     let file_reload = targets.launch.as_deref().is_none_or(Launch::file_reload);
     if !file_reload {
         watcher.reset();
@@ -697,7 +697,7 @@ fn poll_hot_reload_and_actions_system(
                 }
             }
             PendingAction::ReloadAll => {
-                let results = nvf_play::codemods::reload_all_mods(script, sim);
+                let results = nvf_codemods::codemods::reload_all_mods(script, sim);
                 let mut total_ms = 0.0;
                 let mut ok_count = 0usize;
                 let mut first_err: Option<String> = None;
@@ -729,7 +729,7 @@ fn poll_hot_reload_and_actions_system(
                 // The folders may be other ones now: snapshot them afresh.
                 watcher.reset();
                 if targets.launch.as_deref().is_none_or(Launch::file_reload) {
-                    watcher.sync_roots(&nvf_play::codemods::watched_mod_dirs(script));
+                    watcher.sync_roots(&nvf_codemods::codemods::watched_mod_dirs(script));
                 }
             }
             PendingAction::EvalRepl {
@@ -740,7 +740,7 @@ fn poll_hot_reload_and_actions_system(
                 let target_label = target_mod
                     .clone()
                     .unwrap_or_else(|| "scratch".to_string());
-                match nvf_play::codemods::eval_repl(
+                match nvf_codemods::codemods::eval_repl(
                     script,
                     sim,
                     runtime,
@@ -802,7 +802,7 @@ fn poll_hot_reload_and_actions_system(
 pub(crate) fn evict_reloaded_assets(
     bridge: Option<Res<Phase3gBridge>>,
     mut cache: Option<ResMut<crate::codemod_gltf_pbr::CodemodAssetCache>>,
-    mut audio: Option<ResMut<nvf_play::codemod_p2a::CodemodAudioState>>,
+    mut audio: Option<ResMut<nvf_codemods::codemod_p2a::CodemodAudioState>>,
     pool: Option<Res<crate::codemod_gltf_prep::CodemodAssetPrepPool>>,
 ) {
     let Some(bridge) = bridge.filter(|b| b.is_dev_mode()) else { return };
@@ -827,9 +827,9 @@ fn refresh_devtools_snapshot_system(
     phase3b: Option<Res<Phase3bBridge>>,
     phase2d: Option<Res<Phase2dBridge>>,
     phase3g: Option<Res<Phase3gBridge>>,
-    phase3_1_assets: Option<Res<nvf_play::codemod_p3_1_assets::Phase3_1AssetsBridge>>,
+    phase3_1_assets: Option<Res<nvf_codemods::codemod_p3_1_assets::Phase3_1AssetsBridge>>,
     asset_cache: Option<Res<crate::codemod_gltf_pbr::CodemodAssetCache>>,
-    mut motion: Option<ResMut<nvf_play::codemod_p4a::MotionFrame>>,
+    mut motion: Option<ResMut<nvf_codemods::codemod_p4a::MotionFrame>>,
 ) {
     if let (Some(secs), Some(m)) = (state.capture_click.take(), motion.as_deref_mut()) {
         m.capture_request = Some(secs);
@@ -839,7 +839,7 @@ fn refresh_devtools_snapshot_system(
         return;
     }
     if let Some(script) = script.as_deref() {
-        if let Some(snap) = nvf_play::codemods::devtools_snapshot(script) {
+        if let Some(snap) = nvf_codemods::codemods::devtools_snapshot(script) {
             state.cached_snapshot = snap;
         }
     }
@@ -1719,17 +1719,34 @@ fn draw_devtools_gizmos_system(
 /// `.dds`, `.ktx2`) completely BEFORE mutating live handles so broken edits roll
 /// back cleanly with zero partial mutation.
 pub(crate) fn validate_mod_package_transactional(folder: &Path) -> Result<(), String> {
-    let package = nvf_play::codemods::host_api::Package::open(folder)
+    let package = nvf_codemods::codemods::host_api::Package::open(folder)
         .map_err(|e| format!("manifest/package validation failed: {e}"))?;
-    let host = nvf_play::codemods::host_api::Host::new(None, 0, Duration::ZERO)
+    let host = nvf_codemods::codemods::host_api::Host::new(None, 0, Duration::ZERO)
         .map_err(|e| format!("validation host init failed: {e}"))?;
     host.check(&package)
         .map_err(|e| format!("component/script preflight failed: {e}"))?;
     let assets_dir = folder.join("assets");
+    if is_link_or_junction(&assets_dir) {
+        return Err(format!(
+            "refusing symbolic link or junction in assets: {}",
+            assets_dir.display()
+        ));
+    }
     if assets_dir.is_dir() {
         validate_assets_dir_recursive(&assets_dir, 0)?;
     }
     Ok(())
+}
+
+/// Whether `path` is a symbolic link or Windows NTFS junction (`is_symlink()` covers both
+/// on Windows without flagging OneDrive cloud-sync reparse points; `NotFound` is false)
+/// [design].
+fn is_link_or_junction(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta.file_type().is_symlink(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => true,
+    }
 }
 
 fn validate_assets_dir_recursive(dir: &Path, depth: usize) -> Result<(), String> {
@@ -1740,6 +1757,12 @@ fn validate_assets_dir_recursive(dir: &Path, depth: usize) -> Result<(), String>
         .map_err(|e| format!("failed to scan assets dir {}: {e}", dir.display()))?;
     for entry in entries.flatten() {
         let path = entry.path();
+        if is_link_or_junction(&path) {
+            return Err(format!(
+                "refusing symbolic link or junction in assets: {}",
+                path.display()
+            ));
+        }
         if path.is_dir() {
             validate_assets_dir_recursive(&path, depth + 1)?;
             continue;
@@ -1790,7 +1813,7 @@ fn transactional_reload_mod(
     if let Some(dir) = folder {
         validate_mod_package_transactional(dir)?;
     }
-    nvf_play::codemods::reload_mod(script, sim, id)
+    nvf_codemods::codemods::reload_mod(script, sim, id)
 }
 
 #[cfg(test)]
@@ -1884,7 +1907,7 @@ mod tests {
     /// Developer mode over a home with one mod, `alpha`, switched on with `ini_rows` more
     /// in its `[CodeMods]`; a running game session.
     fn refresh_app(ini_rows: &str) -> (App, tempfile::TempDir) {
-        use nvf_play::codemods::Launch;
+        use nvf_codemods::codemods::Launch;
         let temp = tempfile::tempdir().unwrap();
         let home = fnv_install::EngineHome::new(temp.path());
         let folder = home.root.join("codemods/alpha");
@@ -2011,7 +2034,7 @@ mod tests {
         let banner = |developer: bool| {
             let (mut app, _temp) = refresh_app("");
             app.insert_resource(CodemodDevToolsConfig::from_args_and_env(developer, false));
-            app.world_mut().remove_resource::<nvf_play::codemods::Launch>();
+            app.world_mut().remove_resource::<nvf_codemods::codemods::Launch>();
             app.init_resource::<CodemodDevWatcher>();
             app.world_mut().resource_mut::<CodemodDevToolsState>().pending_actions.push(PendingAction::Refresh);
             app.world_mut().run_system_once(poll_hot_reload_and_actions_system).unwrap();
@@ -2186,7 +2209,7 @@ mod tests {
     }
 
     fn luau_refresh_app() -> (App, tempfile::TempDir) {
-        use nvf_play::codemods::Launch;
+        use nvf_codemods::codemods::Launch;
         let temp = tempfile::tempdir().unwrap();
         let home = fnv_install::EngineHome::new(temp.path());
         for (id, prefix) in [("alpha", "A_"), ("bravo", "B_")] {
@@ -2224,13 +2247,13 @@ mod tests {
             .insert_resource(launch)
             .insert_resource(sim)
             .insert_resource(nvf_play::script::report_progress_fixture(0))
-            .init_resource::<nvf_play::codemod_p4a::MotionFrame>();
+            .init_resource::<nvf_codemods::codemod_p4a::MotionFrame>();
         (app, temp)
     }
 
     #[test]
     fn refresh_clears_motion_frame_for_all_mods() {
-        use nvf_play::codemod_p4a::MotionFrame;
+        use nvf_codemods::codemod_p4a::MotionFrame;
         let (mut app, _temp) = luau_refresh_app();
         {
             let mut mf = app.world_mut().resource_mut::<MotionFrame>();
@@ -2261,7 +2284,7 @@ mod tests {
 
     #[test]
     fn reload_mod_and_reload_all_forget_motion_frame_only_on_success() {
-        use nvf_play::codemod_p4a::MotionFrame;
+        use nvf_codemods::codemod_p4a::MotionFrame;
         let (mut app, temp) = luau_refresh_app();
 
         // Start the code-mod session via Refresh first.
@@ -2355,7 +2378,7 @@ mod tests {
 
     #[test]
     fn file_watcher_hot_reload_forgets_motion_frame_on_success() {
-        use nvf_play::codemod_p4a::MotionFrame;
+        use nvf_codemods::codemod_p4a::MotionFrame;
         let (mut app, temp) = luau_refresh_app();
 
         // Start session and initialize watcher roots.

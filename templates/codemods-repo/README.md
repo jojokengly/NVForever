@@ -15,7 +15,7 @@ Template repository** to make your own copyable template.
    component must fit in 32 MiB after extraction) or Luau scripts (`runtime = "luau"`
    (or `"script-host"`), `scripts = [...]` listing 1–32 `.lua`/`.luau` files of at most
    128 KiB each and 512 KiB in total, and optional `script-permissions` naming the subset
-   of `permissions` the scripts exercise; an `api` up to `"0.4"` without motion-tier
+   of `permissions` the scripts exercise; an `api` up to `"0.4.1"` without motion-tier
    permissions; no Cargo project — `--build` skips script mods). Each folder needs a
    `codemod.toml` with the same ID as the folder. A package may also contain `config.toml`, `ui/`, `assets/`
    (the mod's own models, textures and sounds; hidden files, OS clutter and
@@ -51,11 +51,44 @@ next to a mod's manifest with these fields.
 ```toml
 tier = "visual" # or "gameplay"
 changelog = "Adds a new effect."
+picture = "preview.png" # optional PNG or JPEG outside assets/
+tags = ["Visuals", "Interface"] # optional, up to 5 canonical tags
+
+[permission_reasons] # optional, keys must be declared in codemod.toml
+config = "Stores HUD offsets."
 ```
+
+Optional extras in `release.toml` are published in a sidecar `codemods-extras.json` beside
+`codemods-index.json` (which stays at `schema_version = 1`; if no mod has extras,
+`codemods-extras.json` is omitted):
+
+- `picture`: a relative path inside `mods/<id>/` to a PNG or JPEG (`.png`, `.jpg`, `.jpeg`),
+  at most **512 KiB**, **4096 px** per side and **8 MP** (`width * height <= 8_388_608`).
+  Keep the file outside `assets/` (for example `mods/<id>/preview.png`) so it is not
+  duplicated inside the mod ZIP. The generator stages `<id>-<version>.png` or `.jpg` beside
+  the ZIP and adds its hash to `SHA256SUMS.txt`.
+- `tags`: up to 5 tags from the fixed canonical list: `Visuals`, `Animation`, `Audio`,
+  `Interface`, `Gameplay`, `Combat`, `Companions`, `Quests`, `World`, `Vehicles`, `Tools`
+  (case-insensitive variants such as `ui`, `hud`, `weapons` or `story` are normalised to
+  their canonical name; duplicates after normalisation and unknown tags are refused).
+- `[permission_reasons]`: plain one-line notes (at most 200 characters, no control or bidi
+  override characters) explaining why the mod asks for a permission declared in its
+  `codemod.toml`. The launcher automatically prefixes each note with `Author says: ` under
+  its own permission description, so write only the reason itself.
 
 Run the generator locally with Python 3.11 or later. Provide staged components
 at the paths declared in their manifests, or add `--build --fnvtool /path/to/fnvtool`
 to compile and check them. The output directory must be new.
+
+Large packages with assets beyond `32 MiB` compressed are split automatically into
+independent `.zip` parts: Part 1 stays at or under `32 MiB` (holding `codemod.toml`
+and small files so older `v0.10.x` launchers can still load the source catalog),
+while Parts 2+ (`<id>-<version>.part2.zip`, ...) roll at `1.9 GiB` by default
+(under GitHub Releases' `2 GiB` asset limit). The --part-size option sets a smaller or larger
+limit below 2 GiB, including ZIP headers. The first part always respects the
+32 MiB cap. Each file must fit in a single part. The packager stores files
+larger than 4 KiB uncompressed if deflating them would exceed the launcher's
+100-fold expansion limit. Small single-part releases omit `parts` and `expanded_bytes`.
 
 ```sh
 python3 scripts/generate_index.py --repo OWNER/REPO --tag v1.0.0 \

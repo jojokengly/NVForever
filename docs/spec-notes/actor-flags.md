@@ -124,10 +124,15 @@ actors keep #2536's rule.
 
 0 on 2,601 NPCs and 1.0 on 1,124; the rest lie between 0.85 and 1.1. Height is on the
 Traits tab, so a templated NPC with "Use Traits" takes its template's [documented: GECK
-wiki Traits Tab - NPC, Category:NPC; `fnv_actor::resolve`, #7380]. The drawn scale of an
-NPC is the reference's scale × the race's height for its sex (actors.md §3) × its
-height, where 0 counts as 1 [hypothesis: the NVSE functions GetNPCHeight / SetNPCHeight
-read and write it; the wiki does not say how it is applied]. Hit volumes and the
+wiki Traits Tab - NPC, Category:NPC; `fnv_actor::resolve`, #7380]. An NPC is drawn at the
+reference's scale × its own height, which **replaces** the race's height for its sex
+(actors.md §3); 0 stands for the race's [observed: the pelvis of people standing on one
+floor, as a share of an adult man's: 0.85 for Pete, who has a height of his own, and 0.80 for two
+Boomer kids who leave it to their race; jobs p70b_pete_on_the_couch_8727 and
+p90a_children_standing_and_on_the_couch_8727, #8727]. Before, we multiplied the two and drew
+Pete at 0.68. Of the NPCs whose race has another height than 1, he is the only one the rule
+changes, in the base game and in TTW 3.4: the others leave theirs to the race, or have
+the same as it [observed: records]. Hit volumes and the
 character capsule are not scaled by it.
 
 ## 6. Chance none on leveled actor lists (LVLN, LVLC)
@@ -143,11 +148,11 @@ has 0, so nothing changes in vanilla.
 ## 7. Classes (CLAS) and SetClass admission
 
 Auto-calc NPCs (2,283 in the master) carry the attributes and skills the editor
-calculated in their own DNAM and ACBS. The wiki gives no formula ("The level and class of
+calculated in their own DATA and DNAM. The wiki gives no formula ("The level and class of
 the NPC is used to determine the final values" [documented: Stats Tab - NPC]), so the
 stored values stand. The class's services already serve Autocalc Service (vendor-services).
-The Guard flag has no documented effect besides the NVSE GetClassFlag. Tag skills,
-attributes and the Guard flag are not decoded.
+The Guard flag has no documented effect besides the NVSE GetClassFlag. The schema describes four CLAS DATA
+tag skills but no attribute weights. GameData uses the services field here.
 
 `actor.SetClass class` changes the actor's class; the page also requires recalculation
 for actors with Auto-calc stats [documented:
@@ -157,8 +162,57 @@ numeric policy can be implemented. `DuplicateNPCStats` likewise requires class, 
 and recalculated stats, with Auto-calc stats on the documentation's "target actor"
 [documented:
 [DuplicateNPCStats](https://geckwiki.com/index.php?title=DuplicateNPCStats), catalogue entry].
-It has no implementation; the target's identity and recalculation inputs need a probe.
-Copying a class alone would not satisfy that contract.
+
+[observed: Fallout: New Vegas 1.4.0.525 (040020D0), xNVSE 6.4.9,
+JIP LN NVSE 57.30 (5730), JohnnyGuitarNVSE 528, ShowOffNVSE 184,
+lStewieAl's Tweaks 1005, ten official masters listed in the catalog.
+No DLL, PDB or third-party source consulted.]
+
+The original isolated runs wrote their probe output to a private staging log.
+`tools/capture/nvse/catalogs/issue10349_duplicate_npc_stats.json` substitutes
+`PrintToConsole` for file output. These are replay scripts, not a second
+capture. Start each batch in a fresh disposable session, center on
+`GSProspectorSaloonInterior` from the main menu and call the generated probe
+function once in-world. Discard the session without saving. Both probes change
+in-memory state. Keep the v9 helpers together and in order.
+
+- `dup10_post` (v5, 2026-12-27) places two receivers from 000156F0, enables
+  Auto-calc and duplicates from a placement of 000E2F82. Both siblings show
+  the new base skills and Health. Despite the label, the source was at starting
+  level.
+- `p4_post_pl` (v9, 2026-12-28) repeats that pair, changes source leveling,
+  tries two source-reference SetAV writes and finally calls
+  `Player.DuplicateNPCStats` on a fresh source. In p1 two points of higher
+  Endurance raised base Health by ten. In p2 five extra levels raised it by
+  twenty-five at fixed Endurance. Both agree with the five HP per point and
+  per level in [natural NPC Health](npc-natural-health.md). The receiver kept
+  its own Health contribution. Current values could lag the base readings.
+  In p3a and p3b the receiver took the stored Endurance despite changes to
+  the source reference's reported base. In p4 Guns rose by a tag bonus while
+  level, the sampled SPECIAL attributes (Strength and Endurance), Health,
+  Medicine and Speech held steady. The probe did not read the player's tag list.
+
+Earlier controls (2026-12-27, same staged game, outside these two replays)
+also showed shared class and base changes with the player as source despite
+reference overrides. With Auto-calc off, the receiver changed class while
+the sampled attribute and skill held steady.
+
+[design] Opcode 0x114F requires two NPC references and a resolved source CLAS.
+Share the effective class by receiver base. For Auto-calc NPC receivers,
+snapshot the source level and use its resolved base DATA attributes and DNAM
+skills plus offsets as a proxy for editor calculation. Derive missing skills
+and player-source skills from base attributes without runtime overrides,
+tags or spent points. Keep receiver Health inputs except for the changed
+Endurance and level. Preserve per-reference overrides. Save these base
+changes in GameSnapshot alongside class.
+
+[design] A player receiver gets the class override. Keep player SPECIAL,
+level, chosen tags and spent points even if a plugin enables Auto-calc.
+`base_skill` uses player tags and spending. It does not yet reproduce the
+p4 increase from the incoming class. [hypothesis] The class supplies a tag
+bonus. Test overlapping and distinct chosen tags with a changed class before
+deciding whether to add or replace tags. Custom class recalculation, level
+transfer with Auto-calc off and original .fos persistence remain open.
 
 NVForever's existing SetClass policy is retained: the calling reference's base receives
 the class override, ahead of its Traits template; references sharing that base see the
@@ -249,6 +303,7 @@ does nothing on it; each settle of the awareness drops whatever alarms, targets 
 calls for help it was given; and the engine fixes its heading as for a Turning Speed
 of 0. [documented: GECK wiki Stats Tab for Creatures and AI Data; observed: in the
 masters the placed fixtures are MrHouse and MrHouseOFFLINE (Mr. House's screens),
+YesManMainframe (Yes Man's, below),
 NVCRMrHouse (his life-support chamber, Turning Speed 30) and NVCRFestus; the turrets,
 also Immobile and Unaggressive, carry their guns (tests/fixtures_data.rs);
 hypothesis: the original lets such an actor take no part in a fight; owner ruling
@@ -259,6 +314,32 @@ which House's body can be killed as the owner ruled. Before, a screen became hos
 after House's death: the murder made it a crime enemy (`Game::crime_enemy` comes
 before Aggression) or a script's StartCombat or a hit did [hypothesis: which one the
 owner's game took is not in the report]. Observer check 181.
+
+**What the screens are struck as** (`Game::is_screen_base`, #10555) [design]: the
+screens' records give an organic Impact Material Type [observed: FalloutNV.esm, #10555],
+so a hit drew blood. The owner wants sparks or broken glass, so a fixture (by its records,
+as above) that also never turns (Turning Speed 0) counts as glass where the hit picks its
+impact, if its own material is an organic one (`nvf_play::combat::shown_material`): shots,
+blows, their sounds and co-op's impacts alike, and with no organic material no blood on
+the wall behind. The Turning Speed leaves out Mr. House in his chamber and Festus, who keep
+their own material. The models name no collision material that could tell screen from frame,
+so the whole monitor is glass. What the original shows is not known: observer check
+10555-house-screen-struck.
+
+**Whose Immobile flag** (#9900): the creature's own, as for Is Ghost and Invulnerable
+(§3): no actor template supplies it, and a leveled list, placed or supplying the Base
+Data, stands for its pick (`Game::is_immobile`, `GameData::own_flags_source_at_with`).
+`YesManMainframe` (0x0016A21D), Yes Man's screen in the penthouse, is flagged Immobile
+with a Turning Speed of 0 itself and takes its Base Data from `VMQTopsYesMan`
+(0x001164F9), a Securitron that walks [observed: FalloutNV.esm, the two records, #9900].
+From 2026-12-09 to 2026-12-24 (#7069) the flag was read from the Base Data template, so
+the screen was not held still and could be set on the player. [hypothesis: that the
+original counts the own flag; a flag the template overruled would do nothing, and the
+owner's rule is that the screens never turn, #2150.] In the masters it is the only
+creature whose own flag differs from its Base Data template's; it is placed twice,
+0x0016A21E and 0x00171B45, and both now read Immobile, Turning Speed 0 and a fixture
+[observed: the test `yes_mans_screen_is_immobile_by_its_own_record`, tests/fixtures_data.rs,
+run with the game's data, 2026-12-24]. Smoke: `yes-man-screen-never-turns`.
 
 ## 10. Checks
 

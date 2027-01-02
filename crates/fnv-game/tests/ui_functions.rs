@@ -51,7 +51,7 @@ fn files() -> MemSource {
 
 pub(super) fn game(f: &Fixture) -> Game<'_> {
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig::default());
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig::default());
     let src = files();
     g.ui_tree.load_menu(&src, "menus\\hud.xml").unwrap();
     g.ui_tree.update();
@@ -128,6 +128,7 @@ fn deferred_hud_writes_are_made_before_a_script_reads_the_tree() {
         sneak: None, sneak_warning: false,
         prompt_key: None,
         prompt_verb: None,
+        target_crime: false,
         frame: Default::default(),
     };
     // Nothing read the tree: the frame's writes wait, the tree keeps the file's text.
@@ -164,6 +165,7 @@ fn deferred_hud_writes_carry_the_measured_text_widths() {
         sneak: None, sneak_warning: false,
         prompt_key: None,
         prompt_verb: Some("Talk".into()),
+        target_crime: false,
         frame: Default::default(),
     };
     // A stand-in for the engine's fonts: 13.5 units a letter in font 7, so "Talk" is 54
@@ -197,6 +199,7 @@ fn deferred(f: &Fixture) -> Game<'_> {
         sneak: None, sneak_warning: false,
         prompt_key: None,
         prompt_verb: None,
+        target_crime: false,
         frame: Default::default(),
     };
     ui_hud::defer(&mut g, Shown { root: true, ..Default::default() }, texts, None);
@@ -350,6 +353,39 @@ fn the_active_component_is_the_pointers_tile() {
 }
 
 #[test]
+fn inherited_coordinates_skip_inactive_ancestors_without_stopping() {
+    // Original probe w6d13_02 in docs/spec-notes/ext-last-core.md.
+    let f = fixture();
+    let mut g = game(&f);
+    let src = MemSource::default().with(
+        "menus\\inherit.xml",
+        r#"<menu name="TestMenu"><class> &QuantityMenu; </class><locus>1</locus><depth>-50</depth>
+          <rect name="Outer"><locus>1</locus><x>100</x><y>40</y><depth>10</depth>
+            <rect name="Skip"><locus>0</locus><x>80</x><y>80</y><depth>80</depth>
+              <rect name="Inner"><locus>1</locus><x>7</x><y>3</y>
+                <image name="Leaf"><x>2</x><y>1</y><depth>3</depth><alpha>88</alpha></image>
+              </rect>
+            </rect>
+          </rect>
+        </menu>"#,
+    );
+    g.ui_tree.load_menu(&src, "menus\\inherit.xml").unwrap();
+    g.ui_tree.update();
+    for (field, expected, without_root) in [
+        ("Leaf/x", 109.0, 109.0),
+        ("Leaf/y", 44.0, 44.0),
+        ("Leaf/depth", -37.0, 13.0),
+        ("Leaf/alpha", 88.0, 88.0),
+        ("Missing/x", -999.0, -999.0),
+    ] {
+        let path = format!("TestMenu/Outer/Skip/Inner/{field}");
+        for (exclude, value) in [(0.0, expected), (1.0, without_root)] {
+            assert_eq!(n(run(&mut g, "GetUIFloatInherited", &[s(&path), XVal::Num(exclude)])), value, "{path}, exclude={exclude}");
+        }
+    }
+}
+
+#[test]
 fn click_functions_click_as_a_press_does() {
     use fnv_game::ui_input;
     use fnv_ui::input::{no_measure, By};
@@ -401,6 +437,7 @@ fn a_click_on_the_hud_makes_its_deferred_writes() {
         sneak: None, sneak_warning: false,
         prompt_key: None,
         prompt_verb: None,
+        target_crime: false,
         frame: Default::default(),
     };
     ui_hud::defer(&mut g, Shown::default(), texts, None);
@@ -593,8 +630,8 @@ End) 0 1053"#,
 
     // Game restore flushes session-only JohnnyGuitar handlers.
     let saved = g.snapshot();
-    let restored = Game::restore(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), GameConfig::default(), &saved).unwrap();
-    assert!(!restored.jg8_listening(fnv_game::nvse_jg8::Ev::KeyboardSelection));
+    let restored = fnv_extender::restore(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), GameConfig::default(), &saved).unwrap();
+    assert!(!restored.jg8_listening(fnv_extender::nvse_jg8::Ev::KeyboardSelection));
 }
 
 #[test]

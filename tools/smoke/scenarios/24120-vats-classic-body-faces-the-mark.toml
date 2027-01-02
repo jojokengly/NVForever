@@ -1,0 +1,14 @@
+[[scenario]]
+name = "vats-classic-body-faces-the-mark"
+source = "#9478 (player reports R-7T5D8VDS, R-EJAUQEBJ: the third-person body crouches or bends over during V.A.T.S. attacks), docs/design/vats-mode.md §11.10"
+note = "A dog put 75 units in front of the player (AI off), classic V.A.T.S. in third person with a varmint rifle, two shots at its head. The target screen looks steeply down at it; as the playback starts the body is at the aim to the mark, its clips' weights settled, where it kept the target screen's 39° until the first shot"
+areas = ["vats", "animation"]
+paths = ["engine/nvf-play/src/vats_mode.rs", "engine/nvforever/src/player_body.rs", "engine/nvforever/src/player_body/vats_aim.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_AIDS_FROM_SCRIPTS = "1", NVF_PLAY_TEST_EQUIP = "0007EA24", NVF_PLAY_TEST_GIVE = "00004240:60", NVF_PLAY_TEST_VATS_STYLE = "classic", NVF_PLAY_TEST_VATS_ROLL = "hit", NVF_PLAY_TEST_SCRIPT = "3:set_av:0x000F573F:Health:5000,7:moveto:0x000F573F:player:0:75:0", NVF_PLAY_TEST_CONSOLE = "4:tai;4.5:close", NVF_PLAY_TEST_CONTROL = "3:weapon,3.2:view,5:reload,9.8:aimvats", NVF_PLAY_TEST_KEYS = "10:v,11.5:mouse-left,12:mouse-left,12.5:e" }
+args = ["--cell", "Goodsprings", "--play", "--pos=-69290,2800,8700", "--heading", "0", "--actor-weapons", "none", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 17
+expect = [
+  { re = 'body aim as the playback starts: pitch -(1\d|2[0-7])\.\d°, stance Stand; clips: \S+ (\S+) \(to \2, ', count = 1, label = "standing at the aim to the mark, the weights settled, before the first shot" },
+  { text = 'vats mode: body aim at shot 1: pitch', count = 1, label = "the first shot" },
+  { text = 'vats mode: off (2 shots fired', count = 1, label = "both shots leave" },
+]

@@ -78,7 +78,7 @@ from t4b_07, for spells]: `ResurrectActor 0`
 [hypothesis: both captures raised spawned actors with no TPLT, so neither shows what
 flag 1 does to a leveled pick, and the owner's 2026-10-17 "rerolls any level list"
 names no flag; observer check 7395-resurrect-actor-items-and-picks], no items made up or taken, no abilities swapped, actor values, items and spells as
-scripts left them. The engine's own revivals (`Game::resurrect`: SetUnconscious on a
+scripts left them. The engine's own revivals (`Game::resurrect`: SetUnconscious 1 on a
 corpse, ResurrectActorEx, ResurrectAll, a co-op revive, the player's death recovery)
 keep the rules as they were before #7395, points 1 and 2 without 2a [hypothesis: the
 captures tried ResurrectActor only].
@@ -179,6 +179,31 @@ captures tried ResurrectActor only].
 - The rolls of a loaded save are read once when the game state is there.
 - Log: `resurrect: <ref> (<name>) alive again (animate N): its ragdoll taken away, …`,
   then `resurrect: <ref> drawn standing again N s after, package <package>`.
+
+### Co-op scripted deaths [design, #6601]
+
+On revive or respawn, undo the killing event or stage through its last block and
+flags, leaving later work by its caller intact. Only its own outstanding wait is
+cancelled. Restore locals only on a surviving instance of the same script. Send
+cleared quest slots as zero so guests can replace an earlier value. Apply a later
+counter step to the saved value before converting it to the variable's type.
+For ten seconds of game time, hold that instance's per-frame blocks or the
+particular repeatable stage entry that killed the player. Resetting the quest
+retires both kinds of hold for that quest. If the killing run first touched
+an objective of its own quest, restore the previous current objective too,
+unless another first touch has since taken its place. See
+[shared progress](../design/coop-shared-progress.md) for the limits.
+
+[design] Leaving a lobby releases its holds even if another link opens in the
+same frame. RemoveMe and DropMe retire the last copy's pending restore and
+hold. Revival cancels a wait owned by the killing run even if a self-reset
+already removed the instance.
+
+[design] A reversible stage cannot grant a permanent joint claim or block
+a later offer. A reversible quest ending still shares its rewards. Only a
+lasting outcome sends the permanent notice and counts toward completions.
+An ordinary raise keeps live progress. A raw game snapshot also keeps
+it, though the engine refuses player saves while dead.
 
 ## 4. Not done
 

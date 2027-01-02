@@ -3,7 +3,7 @@ use crate::common::tes4;
 use fnv_esm::{LoadOrder, Plugin, Schema};
 use fnv_game::data::{EntryPointDef, PerkDef, PerkEffect, PerkEntry};
 use fnv_game::game::{Game, GameConfig};
-use fnv_game::perks::{ADD_VALUE, CALCULATE_WEAPON_DAMAGE, GET_MAX_CARRY_WEIGHT, HAS_JURY_RIGGING};
+use fnv_game::perks::{ADD_VALUE, ADJUST_HEAVY_WEAPON_WEIGHT, CALCULATE_WEAPON_DAMAGE, GET_MAX_CARRY_WEIGHT, HAS_JURY_RIGGING};
 use fnv_game::GameData;
 use fnv_script::{vm::XVal, FunctionTable};
 use fnv_sim::{FormId, FormStore, RefTable, SimConfig, World};
@@ -33,7 +33,7 @@ fn fixture(point: u8, test: impl FnOnce(&mut Game)) {
         point, function: ADD_VALUE, value: Some(3.0), conditions: Some(Vec::new()), ..Default::default()
     });
     data.perks.insert(PERK, PerkDef { entries: vec![PerkEntry { effect, ..Default::default() }], ..Default::default() });
-    let mut g = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
+    let mut g = fnv_extender::new_game(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
     test(&mut g);
 }
 
@@ -87,6 +87,26 @@ end)"#);
         assert_eq!(count(g), XVal::Num(1.0));
         assert_eq!(query(g, r#"SetFunctionValue (PlayerREF.NX_GetEVFl "RepairEntry")"#), XVal::Num(f64::from(HAS_JURY_RIGGING)));
         assert_eq!(query(g, r#"SetFunctionValue (PlayerREF.NX_GetEVFo "RepairFilter")"#), XVal::Ref(WEAPON.0));
+    });
+}
+
+/// A script that listens hears the weight entries at every sync, however often the same perks
+/// were asked before it began.
+#[test]
+fn every_weight_sync_is_heard_while_a_script_listens() {
+    fixture(ADJUST_HEAVY_WEAPON_WEIGHT, |g| {
+        g.player.perks.insert(PERK, 1);
+        g.sync_perk_weights();
+        g.sync_perk_weights();
+        query(g, r#"SetEventHandler "ITR:OnEntryPoint" (begin function {ref rPerk, int iEntry, ref rActor, ref rFilter}
+PlayerREF.NX_SetEVFl "Syncs" ((PlayerREF.NX_GetEVFl "Syncs") + 1)
+end)"#);
+        let count = |g: &mut Game| query(g, r#"SetFunctionValue (PlayerREF.NX_GetEVFl "Syncs")"#).num().unwrap();
+        for _ in 0..3 {
+            let before = count(g);
+            g.sync_perk_weights();
+            assert_eq!(count(g), before + 1.0);
+        }
     });
 }
 

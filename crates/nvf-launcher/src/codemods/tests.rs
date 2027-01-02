@@ -90,7 +90,7 @@ fn index_binding_and_tagged_asset_urls_reject_substitutions() {
         ("permissions", json!(["game..read"])),
         ("api", json!("0.3.1.2")),
         ("sha256", json!("0".repeat(63))),
-        ("size_bytes", json!(MAX_DOWNLOAD + 1)),
+        ("size_bytes", json!(0)),
         (
             "download_url",
             json!("http://github.com/Community/CodeMods/releases/download/v1.0.0/mod.zip"),
@@ -332,7 +332,7 @@ fn script_entries_parse_and_bad_kinds_reject_the_source() {
 
     // An unsupported script release leaves the compiled release installable.
     for runtime in ["luau", "script-host"] {
-        for (api, runs) in [("0.1", true), ("0.3.1", true), ("0.4", true), ("0.99", false)] {
+        for (api, runs) in [("0.1", true), ("0.3.1", true), ("0.4", true), ("0.4.1", true), ("0.99", false)] {
             let mut index = valid_index();
             let mut entry = script_entry("script-mod");
             entry["runtime"] = json!(runtime);
@@ -418,6 +418,10 @@ fn the_launcher_knows_every_field_of_the_schema() {
     assert_eq!(
         keys(&release["properties"]["requires"]["items"]),
         known(REQUIREMENT_FIELDS)
+    );
+    assert_eq!(
+        keys(&release["properties"]["parts"]["items"]),
+        known(PART_FIELDS)
     );
 }
 
@@ -880,4 +884,267 @@ fn the_offered_release_is_the_highest_however_the_list_is_ordered() {
         entry.previous_versions.iter().map(|r| r.info.version.as_str()).collect::<Vec<_>>(),
         ["2.0.0-rc.1", "1.0.0"]
     );
+}
+
+#[test]
+fn source_extras_parses_tolerantly_and_sanitizes_fields() {
+    let source = repo();
+    let hash = "a".repeat(64);
+    let raw = json!({
+        "schema_version": 1,
+        "repo": "community/codemods",
+        "future_top_field": true,
+        "mods": {
+            "good-mod": {
+                "future_mod_field": 123,
+                "picture": {
+                    "tag": "v1.0.0",
+                    "url": "https://github.com/COMMUNITY/CodeMods/releases/download/v1.0.0/good-mod-1.0.0.png",
+                    "sha256": hash,
+                    "size_bytes": 1024,
+                    "extra": "ignored"
+                },
+                "tags": ["visual", "Visuals", "HUD", 42, "not-a-tag", "another-unknown", "story", "weapons", "tools", "world"],
+                "permission_reasons": {
+                    "config": "Line1\nLine2\t\u{202E}evil\x07   end",
+                    "unknown.perm": "ignored",
+                    "ui": "   \u{202E}  ",
+                    "save": "a".repeat(250)
+                }
+            },
+            "bad-pic-mod": {
+                "picture": {
+                    "tag": "v1.0.0",
+                    "url": "https://github.com/Community/CodeMods/releases/download/v1.0.0/..png",
+                    "sha256": hash,
+                    "size_bytes": 1024
+                },
+                "tags": ["audio"],
+                "permission_reasons": {
+                    "config": "Still kept when picture is bad."
+                }
+            },
+            "all-unknown-tags": {
+                "tags": ["mystery-one", "mystery-two"]
+            },
+            "BAD_ID": { "tags": ["visuals"] },
+            "not-an-object": 123
+        }
+    });
+    let extras = SourceExtras::parse(&serde_json::to_vec(&raw).unwrap(), &source).unwrap();
+    assert!(!extras.mods.contains_key("BAD_ID"));
+    assert!(!extras.mods.contains_key("not-an-object"));
+
+    let good = &extras.mods["good-mod"];
+    let pic = good.picture.as_ref().unwrap();
+    assert_eq!(pic.asset, "good-mod-1.0.0.png");
+    assert_eq!(pic.size_bytes, 1024);
+    assert_eq!(
+        good.tags,
+        vec![Tag::Visuals, Tag::Interface, Tag::Quests, Tag::Combat, Tag::Tools]
+    );
+    assert_eq!(good.unrecognized_tags, 2);
+    assert_eq!(
+        good.permission_reasons.get("config").map(String::as_str),
+        Some("Line1 Line2 evil end")
+    );
+    assert!(!good.permission_reasons.contains_key("unknown.perm"));
+    assert!(!good.permission_reasons.contains_key("ui"));
+    assert_eq!(good.permission_reasons["save"].chars().count(), 200);
+
+    // Bad picture (dot-file `..png`) drops only picture and spares tags & reasons.
+    let bad_pic = &extras.mods["bad-pic-mod"];
+    assert!(bad_pic.picture.is_none());
+    assert_eq!(bad_pic.tags, vec![Tag::Audio]);
+    assert_eq!(
+        bad_pic.permission_reasons.get("config").map(String::as_str),
+        Some("Still kept when picture is bad.")
+    );
+
+    // All-unknown tags keeps `tags` empty (so it matches Untagged) while counting unrecognized.
+    let unknown = &extras.mods["all-unknown-tags"];
+    assert!(unknown.tags.is_empty());
+    assert_eq!(unknown.unrecognized_tags, 2);
+
+    // Top-level rejections: oversized, corrupt, wrong schema, wrong repo.
+    let oversized = vec![b' '; MAX_METADATA as usize + 1];
+    assert!(SourceExtras::parse(&oversized, &source).is_err());
+    assert!(SourceExtras::parse(b"not json", &source).is_err());
+    assert!(SourceExtras::parse(
+        br#"{"schema_version":2,"repo":"Community/CodeMods","mods":{}}"#,
+        &source
+    )
+    .is_err());
+    assert!(SourceExtras::parse(
+        br#"{"schema_version":1,"repo":"Other/Repo","mods":{}}"#,
+        &source
+    )
+    .is_err());
+}
+
+#[test]
+fn redirect_rules_allow_release_pictures_and_cdn_only() {
+    let source = repo();
+    let direct_png = source.asset("v1.0.0", "mod-1.0.0.png");
+    let cdn = "https://release-assets.githubusercontent.com/github-production-release-asset/123?sig=ok";
+    assert_eq!(
+        redirect(&source, &direct_png, cdn, "mod-1.0.0.png").as_deref(),
+        Ok(cdn)
+    );
+    let direct_jpg = source.asset("v1.0.0", "mod-1.0.0.jpg");
+    assert_eq!(
+        redirect(&source, &direct_jpg, cdn, "mod-1.0.0.jpg").as_deref(),
+        Ok(cdn)
+    );
+    assert!(redirect(&source, &direct_png, "https://evil.example/pic.png", "mod-1.0.0.png").is_err());
+    assert!(redirect(&source, cdn, cdn, "mod-1.0.0.png").is_err());
+}
+
+#[cfg(feature = "dev-source")]
+#[test]
+#[allow(unsafe_code)]
+fn local_source_optional_distinguishes_missing_from_present_and_oversized() {
+    let _guard = DEV_SOURCE_ENV.lock().unwrap();
+    let dir = std::env::temp_dir().join(format!("nvf-local-opt-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let repo_dir = dir.join("Community").join("CodeMods");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    let source = repo();
+    // SAFETY: serialized by DEV_SOURCE_ENV across dev-source tests in this crate.
+    unsafe {
+        std::env::set_var("NVF_LAUNCHER_CODEMODS_DIR", &dir);
+    }
+    let missing = local_source_optional(&source, EXTRAS, MAX_METADATA);
+    assert!(matches!(missing, Some(Ok(None))), "{missing:?}");
+
+    std::fs::write(repo_dir.join(EXTRAS), b"{\"ok\":true}").unwrap();
+    let present = local_source_optional(&source, EXTRAS, MAX_METADATA);
+    assert_eq!(present, Some(Ok(Some(b"{\"ok\":true}".to_vec()))));
+
+    let too_big = local_source_optional(&source, EXTRAS, 4);
+    assert!(matches!(too_big, Some(Err(_))), "{too_big:?}");
+    // SAFETY: serialized by DEV_SOURCE_ENV across dev-source tests in this crate.
+    unsafe {
+        std::env::remove_var("NVF_LAUNCHER_CODEMODS_DIR");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn release_validation_enforces_parts_limits_and_expanded_bytes() {
+    let source = repo();
+    let hash = "a".repeat(64);
+    let make_catalog = |release: serde_json::Value| {
+        let doc = serde_json::json!({
+            "schema_version": 1,
+            "source_id": "community",
+            "name": "Community",
+            "repo": source.0,
+            "homepage": "https://github.com/Community/CodeMods",
+            "generated_at": "2026-12-31T00:00:00Z",
+            "mods": [release]
+        });
+        Catalog::parse(&serde_json::to_vec(&doc).unwrap(), &source)
+    };
+    let base = || {
+        serde_json::json!({
+            "id": "big-mod",
+            "name": "Big Mod",
+            "version": "1.0.0",
+            "description": "d",
+            "authors": ["a"],
+            "license": "MIT",
+            "api": "0.1",
+            "component": "mod.wasm",
+            "function-prefix": "big",
+            "permissions": [],
+            "requires": [],
+            "after": [],
+            "plugins": [],
+            "tier": "visual",
+            "tag": "v1.0.0",
+            "download_url": format!("https://github.com/{}/releases/download/v1.0.0/mod-part1.zip", source.0),
+            "sha256": hash,
+            "size_bytes": 1024,
+            "changelog": ""
+        })
+    };
+
+    // Sanity check: the valid base release parses as a readable entry (not skipped as `too_new`).
+    assert_eq!(make_catalog(base()).unwrap().mods.len(), 1);
+
+    // Empty parts array must be rejected (matches schema minItems: 1).
+    let mut r = base();
+    r["parts"] = serde_json::json!([]);
+    assert!(make_catalog(r).is_err());
+
+    // Multi-part without expanded_bytes must be rejected.
+    let mut r = base();
+    r["parts"] = serde_json::json!([{
+        "filename": "mod-part2.zip",
+        "sha256": hash,
+        "size_bytes": 1024
+    }]);
+    assert!(make_catalog(r).is_err());
+
+    // Bare ".zip" filename must be rejected.
+    let mut r = base();
+    r["expanded_bytes"] = serde_json::json!(2048);
+    r["parts"] = serde_json::json!([{
+        "filename": ".zip",
+        "sha256": hash,
+        "size_bytes": 1024
+    }]);
+    assert!(make_catalog(r).is_err());
+
+    // Release > 32 MiB without expanded_bytes must be rejected.
+    let mut r = base();
+    r["size_bytes"] = serde_json::json!(33 * 1024 * 1024);
+    assert!(make_catalog(r).is_err());
+
+    // > 128 parts must be rejected.
+    let mut r = base();
+    r["expanded_bytes"] = serde_json::json!(100_000);
+    r["parts"] = serde_json::Value::Array(
+        (0..129)
+            .map(|i| serde_json::json!({ "filename": format!("p-{i}.zip"), "sha256": hash, "size_bytes": 10 }))
+            .collect(),
+    );
+    assert!(make_catalog(r).is_err());
+
+    // Duplicate part filename across current & previous release in the same tag must fail.
+    let mut r = base();
+    r["expanded_bytes"] = serde_json::json!(2048);
+    r["parts"] = serde_json::json!([{
+        "filename": "shared-part.zip",
+        "sha256": hash,
+        "size_bytes": 1024
+    }]);
+    r["previous_versions"] = serde_json::json!([{
+        "name": "Big Mod",
+        "version": "0.9.0",
+        "description": "d",
+        "authors": ["a"],
+        "license": "MIT",
+        "api": "0.1",
+        "component": "mod.wasm",
+        "function-prefix": "big",
+        "permissions": [],
+        "requires": [],
+        "after": [],
+        "plugins": [],
+        "tier": "visual",
+        "tag": "v1.0.0",
+        "download_url": format!("https://github.com/{}/releases/download/v1.0.0/old-part1.zip", source.0),
+        "sha256": hash,
+        "size_bytes": 1024,
+        "expanded_bytes": 2048,
+        "parts": [{
+            "filename": "SHARED-PART.zip",
+            "sha256": hash,
+            "size_bytes": 1024
+        }],
+        "changelog": ""
+    }]);
+    assert!(make_catalog(r).is_err());
 }

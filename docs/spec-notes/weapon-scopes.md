@@ -5,8 +5,8 @@ vision and its sway. ESM gap audit row 10 (docs/handoff/esm-gap-audit-2026-10-21
 built in claude/e10-weapon-scopes. Aiming and the zoom itself are older:
 `nvf_play::aim_zoom` (camera.md, combat-data.md §1.1), true iron sights
 (`nvforever/src/iron_sights.rs`).
-A 3D scope on the gun's lens instead of the overlay: a test version behind a switch
-(docs/design/scope-3d-lens.md).
+A code mod can draw the scope itself instead of the overlay
+(docs/design/code-mods-render-extensions.md).
 
 ## 1. The record's fields
 
@@ -43,7 +43,7 @@ Holorifle.
 - A weapon **is scoped** when it has Has Scope, and, if it has Scope from Mod, a mod
   whose effect is Increase Zoom is on it [documented, §1] (`WeaponStats::scope_model`).
 - The scope's picture is shown as soon as the player aims (Block) a scoped gun with it
-  drawn and ready, in first person (`nvf_play::aim_zoom::Scope`, `scope_ready`); the
+  drawn and ready, in first person (`nvf_play::aim_zoom::Scope`); the
   zoom to the weapon's Sight FOV (`AimZoom::blend` 0 to 1) runs behind the picture. It
   goes as soon as the player lets go of Block, or puts the weapon away [hypothesis, #6972:
   the original's timing is not measured (observer check
@@ -52,8 +52,7 @@ Holorifle.
   popping in after it; Stewie's Tweaks offers a Scope Delay and a scope zoom rate
   (`bScopeVisibilityDelay`, `bUseCustomSniperZoomRate`, docs/design/tweaks.md), settings
   that suggest, unverified, that the scope otherwise shows at once with its zoom still
-  running]. A 3D scope's lens (test, docs/design/scope-3d-lens.md) still waits for the
-  full zoom [design: the gun is drawn rising to the eye meanwhile].
+  running].
 - **Third person** [design]: no scope picture; the view zooms as before. The original's
   behaviour there is not recorded.
 - While the scope is up the **first-person arms and weapon are hidden** and the
@@ -182,6 +181,28 @@ without introducing more scope models [hypothesis].
 - The shots follow the view as it sways, as with crippled arms (crippled-limbs.md §3);
   NVForever's spread cone around the crosshair stays as it is [design: combat-rules.md,
   the cone stands for the hand's sway elsewhere; through a scope both count].
+
+## 5a. The mouse through a scope (#8269)
+
+- **The turn** [design]: every mouse count turns the view by the same angle, in the frame it
+  arrives in, whatever the frame's length (`nvf_play::player::mouse_look`; no clock, no
+  easing while aiming). The camera is placed from that heading later in the same frame. So
+  the look adds no uneven steps of its own; frames of uneven length still show as uneven
+  steps, larger by the zoom.
+- **The smallest step.** At the default sensitivity a count is 0.002 radians, zoomed or not
+  (Aim Sensitivity 100%). On a picture `H` pixels high that is
+  `0.002 × (H / 2) / tan(vertical FOV / 2)` pixels at its centre: about 1 at 800 pixels and
+  a 74° view, about 5 through a scope of 19°. A slowly moved mouse then moves the scoped
+  picture in jumps of 5 pixels, however even the frames are. Whether that is what #8269's
+  player felt is a [hypothesis]; it follows from the figures alone.
+- **Match Hip-Fire Speed** (off by default; in 0.10.0 and later, not in 0.9.2) scales the
+  turn by `tan(FOV / 2) / tan(unzoomed FOV / 2)`, which makes the step through a scope the
+  unzoomed one again. A lower Aim Sensitivity does the same by hand.
+- Whether the original slows the mouse through a scope: observer check
+  8269-mouse-look-through-a-scope.
+- To measure it: `NVF_PLAY_TEST_MOTION_TRACE=<file>` writes each frame's length, heading,
+  pitch and mouse counts (`mouse_x`, `mouse_y`); heading change over `mouse_x` is constant
+  while the scope is up (the sway, §5, adds its small circle).
 
 ## 6. Logs (smoke)
 

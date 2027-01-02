@@ -1,6 +1,8 @@
 //! The reflection field's fixture, scene and comparator, without a GPU.
 
 use super::*;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::fs;
 
 /// A fresh folder under the temp folder with the field's generated files.

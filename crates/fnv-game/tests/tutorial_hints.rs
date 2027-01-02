@@ -30,6 +30,8 @@ fn worn_weapon_walkthrough_triggers_stage_218_with_either_pistol_stack() {
     let player = record(b"NPC_", 0, 7, &[sub(b"EDID", z("Player"))]);
     let bytes = [tes4(), top(b"NPC_", &player), top(b"WEAP", &weapon), top(b"SCPT", &script_record), top(b"QUST", &quest_record)].concat();
 
+    // For the tests that use the script runner, which installs nothing (#11259).
+    fnv_extender::install();
     let plugins = [Plugin::parse(&bytes, "SyntheticTutorial.esm".into()).unwrap()];
     let load_order = LoadOrder::new(&plugins).unwrap();
     let schema = Schema::load_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/fnv")).unwrap();

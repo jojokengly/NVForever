@@ -4,7 +4,7 @@ source = "[design] Code mods API 0.4 motion record and replay (docs/design/code-
 note = "PASS 2026-12-09 on a contributor's install (release-quick build). Set up as codemod-motion-lean (motion_lean.wasm built and copied, NVF_SMOKE_CODEMOD_MOTION_LEAN=1). The capture lands in <cache>/codemods/motion; replay it with fnvtool codemod motion-replay examples/codemods/motion-lean <file>."
 requires = ["NVF_SMOKE_CODEMOD_MOTION_LEAN"]
 areas = ["codemod", "animation"]
-paths = ["crates/fnv-codemod/src/motion_capture.rs", "crates/fnv-codemod/src/runtime/motion.rs", "engine/nvf-play/src/codemod_p4a.rs", "engine/nvforever/src/codemod_motion.rs"]
+paths = ["crates/fnv-codemod/src/motion_capture.rs", "crates/fnv-codemod/src/runtime/motion.rs", "engine/nvf-codemods/src/codemod_p4a.rs", "engine/nvforever/src/codemod_motion.rs"]
 env = { NVF_PLAY_TEST_CONTROL = "3:view", NVF_PLAY_TEST_MOVE = "5:1:0,7:0:0", NVF_PLAY_TEST_MOTION_CAPTURE = "4" }
 args = ["--play", "--cell", "Goodsprings", "--pos=-68375,4800,8700", "--no-voice", "--no-messages", "--hour", "12", "--codemod", "{repo}/examples/codemods/motion-lean"]
 run_seconds = 12

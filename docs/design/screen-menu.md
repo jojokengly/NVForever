@@ -67,6 +67,11 @@ The inventory, and every other page, must not depend on a Pip-Boy being equipped
   BMDT]. It is chosen when the menus open and followed while they are up: taking the
   Pip-Boy off in ITEMS > Apparel moves the menus to the screen at once, putting it on (with
   the setting off) brings the arm up.
+- Furniture holding the player (seated, lying down, getting on or off) has the same effect
+  [design, #10435]: the view is the body's own there and the first-person arms are neither
+  posed nor drawn, so a raised device had nothing to come up on. The menus come up on the
+  screen at once, in the view the player had; standing again with them open, the arm comes
+  up. What the original does: observer check 10435-pipboy-while-seated.
 - So the player can unequip the Pip-Boy (from ITEMS > Apparel, a mod that removes or
   replaces it, or a script's `UnequipItem`) and Tab still opens the full inventory.
 - All pages work without it: STATS, ITEMS, and DATA with the maps, quests, notes and the
@@ -143,7 +148,9 @@ as on the device.
   window's physical height × 884 / 960 / 750, in steps of an eighth, from 1 up to 3, and
   the screen camera's render target is given the same scale factor, so the menus still
   lay out in the canvas's units and the pointer (logical units) is unchanged. It goes back
-  to 1 on the device. The game's bitmap fonts are still magnified when the window is high,
+  to 1 on the device. Each time it is a new image asset, not the old one resized: the arm's
+  screen material kept the texture from before the resize [observed: smoke `pipboy-seated`,
+  2026-12-28, #10435]. The game's bitmap fonts are still magnified when the window is high,
   but the picture is sampled once, not twice.
 
 ### 3.4 Wider screens (not in the first build)

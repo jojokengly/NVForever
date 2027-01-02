@@ -49,13 +49,20 @@
 //!   name]. No music plays while the player is dead; alive again, the place's music
 //!   comes back [design].
 //! - **The Pip-Boy radio** (`crate::radio::Radio::pipboy_playing`): while it plays a
-//!   station the place's music (and its outgoing crossfades) is turned down to silence
-//!   over [`RADIO_FADE`] ([`mix_tracks`]); it plays on unheard, so when the radio stops
-//!   it fades back in where it has got to. Only what the mixer hears changes: the
-//!   player's volume, SetMusicState's pause and the layers are left as they are. Battle
-//!   music (a battle loop, a dungeon set's battle stem) and the music scripts ask for
-//!   keep their level; incidental phrases are not changed [hypothesis: observer check
-//!   266; #3311].
+//!   station the place's music and battle music (and their outgoing crossfades) are turned
+//!   down to silence over [`RADIO_FADE_OUT`] ([`mix_tracks`]); they play on unheard, so
+//!   when the radio stops they fade back in where they have got to, over
+//!   [`RADIO_FADE_IN`]. Only what the mixer hears
+//!   changes: the player's volume, SetMusicState's pause and the layers are left as they
+//!   are. Intro, outro and incidental sounds do not start meanwhile [observed: p320, the
+//!   place's music, a battle set's loop, intro and outro; #3311, #10983]. The original
+//!   starts the place's track again from its beginning when the radio stops [observed:
+//!   p320, seen once]: not yet as here. Death and level-up music and the music scripts ask
+//!   for keep their level [hypothesis: observer check 266].
+//! - **Co-op** (`crate::coop_audio`): a marker's set is the one the session's seed picks
+//!   for it, and the place's music starts at the shared clock's point in its files, so
+//!   the players in one place hear the same music at the same point [design]. Battle,
+//!   script, death and incidental music stay each game's own.
 //! - Music goes on in menus and behind loading screens [design].
 //! - Not built: the main menu's music (no main menu yet; `SMainMenuMusicTrack`), the
 //!   controllers' retrigger delay and `NAM1` (not understood), `IsMusicPlaying`-style
@@ -65,6 +72,7 @@
 //! (`--music-volume`). One log line per set started, per change of layers, per battle,
 //! per script request and per incidental phrase; a `music summary` line at the end.
 
+use fnv_extender::traits::*;
 use crate::hitvol::HitVolumes;
 use crate::player::Player;
 use crate::script::{with_world, ScriptState};
@@ -156,15 +164,18 @@ pub struct LayeredMusic {
     /// Where the first playing starts, as a part of the first file's length (a SOUN's
     /// Start at Random Position, audio.md §15.2); later rounds start at the start.
     start: f32,
+    /// In co-op, the shared clock when it was made (`crate::coop_audio`): the first
+    /// playing starts at the clock's point in the first file, the clock modulo its length.
+    shared: Option<(f64, std::time::Instant)>,
 }
 
 impl LayeredMusic {
     /// One file played as it is decoded, with a level the caller changes while it plays
     /// (the first of the three); `None` when it is not decoded.
-    pub(crate) fn single(bytes: Arc<[u8]>, looping: bool) -> Option<(LayeredMusic, Arc<[AtomicU32; 3]>)> {
+    pub fn single(bytes: Arc<[u8]>, looping: bool) -> Option<(LayeredMusic, Arc<[AtomicU32; 3]>)> {
         let d = open(&bytes)?;
         let levels: Arc<[AtomicU32; 3]> = Arc::new([AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)]);
-        Some((LayeredMusic { stems: vec![(0, bytes)], levels: levels.clone(), channels: d.channels(), rate: d.sample_rate(), looping, start: 0.0 }, levels))
+        Some((LayeredMusic { stems: vec![(0, bytes)], levels: levels.clone(), channels: d.channels(), rate: d.sample_rate(), looping, start: 0.0, shared: None }, levels))
     }
 
     /// Start the first playing `part` (0 to 1) of the way into the first file.
@@ -235,7 +246,15 @@ impl Decodable for LayeredMusic {
         let mut stems = LayeredDecoder::open(self);
         // A file whose length is not known starts at its start [design].
         let length = stems.first().and_then(|(_, s)| s.as_ref()).and_then(Source::total_duration);
-        if let Some(at) = length.filter(|_| self.start > 0.0).map(|l| l.mul_f32(self.start)) {
+        let shared = match (self.shared, length) {
+            (Some((t, made)), Some(l)) if l.as_secs_f64() > 0.0 => Duration::try_from_secs_f64((t + made.elapsed().as_secs_f64()).rem_euclid(l.as_secs_f64())).ok(),
+            (Some(_), None) => {
+                warn!("music: a file of unknown length starts at its start, not at the co-op clock");
+                None
+            }
+            _ => None,
+        };
+        if let Some(at) = shared.or_else(|| length.filter(|_| self.start > 0.0).map(|l| l.mul_f32(self.start))) {
             for stem in stems.iter_mut().filter_map(|(_, s)| s.as_mut()) {
                 let _ = stem.try_seek(at);
             }
@@ -381,20 +400,44 @@ pub fn hold_layers(wanted: [bool; 3], playing: [bool; 3], on_since: [f32; 3], mi
     [0, 1, 2].map(|k| wanted[k] || (playing[k] && now - on_since[k] < min_on))
 }
 
-/// Seconds the place's music takes to fade out under the Pip-Boy radio, and to come
-/// back after it [design].
-const RADIO_FADE: f32 = DEFAULT_FADE;
+/// Seconds the place's music and battle music take to fade out as the Pip-Boy radio
+/// starts: short, so the two are hardly heard together, and no click [design; hypothesis:
+/// a player remembers the original's as much faster than 3 s, observer check 266].
+const RADIO_FADE_OUT: f32 = 0.5;
+/// Seconds they take to come back after it [design].
+const RADIO_FADE_IN: f32 = DEFAULT_FADE;
 
-/// The share of its level each layer of a track keeps under the Pip-Boy radio: the
-/// place's music (`place`: a location or dungeon set or the cell's or worldspace's music
-/// type) is turned down to `duck` (1 with the radio off, 0 under it, eased over
-/// [`RADIO_FADE`]), except a dungeon set's battle stem (`dungeon`: its third layer),
-/// which keeps its level as battle music does; the stem comes and goes by its own fade,
-/// so a battle starting or ending under the radio blends, while the explore and
-/// suspense stems stay down. A battle set's loop and the music scripts ask for (`place`
-/// false) keep theirs [hypothesis: observer check 266; #3311, a player's report that the
-/// music should stop while the radio is on].
-pub fn radio_share(place: bool, dungeon: bool, duck: f32) -> [f32; 3] {
+/// One frame of the share the Pip-Boy radio leaves of the place's and battle music:
+/// towards 0 over [`RADIO_FADE_OUT`] while it plays (`radio`), else back to 1 over
+/// [`RADIO_FADE_IN`].
+fn radio_duck_step(duck: f32, radio: bool, dt: f32) -> f32 {
+    if radio {
+        fade_step(duck, 0.0, dt, RADIO_FADE_OUT)
+    } else {
+        fade_step(duck, 1.0, dt, RADIO_FADE_IN)
+    }
+}
+
+/// The share of its level a track keeps under the Pip-Boy radio: the place's music
+/// (`place`: a location or dungeon set, its battle stem too, or the cell's or
+/// worldspace's music type) and a battle set's loop (`battle`) are turned down to `duck`
+/// (1 with the radio off, 0 under it, eased by [`radio_duck_step`]), so the radio is the
+/// only music heard, in a fight too [observed: p320; for a dungeon set's battle stem
+/// hypothesis: observer check 266]. Music a script asked for (neither) keeps its level
+/// [hypothesis: observer check 266].
+fn radio_share(place: bool, battle: bool, duck: f32) -> f32 {
+    if place || battle {
+        duck.clamp(0.0, 1.0)
+    } else {
+        1.0
+    }
+}
+
+/// The share of its level each layer of a track keeps under a code mod's music layer,
+/// which stands in for the place's music (`place`), turned down to `duck`. Battle music
+/// keeps its level: a battle set's loop (`place` false) and a dungeon set's battle stem
+/// (`dungeon`: its third layer), which comes and goes by its own fade.
+fn codemod_share(place: bool, dungeon: bool, duck: f32) -> [f32; 3] {
     let duck = duck.clamp(0.0, 1.0);
     match (place, dungeon) {
         (false, _) => [1.0; 3],
@@ -405,23 +448,25 @@ pub fn radio_share(place: bool, dungeon: bool, duck: f32) -> [f32; 3] {
 
 /// One frame of a track: each layer's fade moved on by `dt` and its level handed to the
 /// mixer at `volume` (the player's music volume and the conversation tweak) times its
-/// share under the Pip-Boy radio ([`radio_share`], from `duck`). The share changes what
-/// the mixer hears only, so the track plays on with its layers' fades and the player's
-/// volume as they were.
-fn mix(t: &mut Track, dt: f32, volume: f32, duck: f32) {
-    let share = radio_share(t.place, t.layer_names == DUNGEON_LAYERS, duck);
-    for (k, share) in share.into_iter().enumerate() {
+/// shares under the Pip-Boy radio ([`radio_share`], from `radio`) and a code mod's music
+/// layer ([`codemod_share`], from `codemod`). The shares change what the mixer hears
+/// only, so the track plays on with its layers' fades and the player's volume as they
+/// were.
+fn mix(t: &mut Track, dt: f32, volume: f32, radio: f32, codemod: f32) {
+    let radio = radio_share(t.place, matches!(t.key, Key::Battle(_)), radio);
+    let codemod = codemod_share(t.place, t.layer_names == DUNGEON_LAYERS, codemod);
+    for (k, codemod) in codemod.into_iter().enumerate() {
         t.level[k] = fade_step(t.level[k], t.target[k], dt, t.fade);
-        t.levels[k].store((t.level[k] * t.gain[k] * volume * share).to_bits(), Ordering::Relaxed);
+        t.levels[k].store((t.level[k] * t.gain[k] * volume * radio * codemod).to_bits(), Ordering::Relaxed);
     }
 }
 
 /// Whether the place's music is silenced: under the main menu, which plays its own
 /// theme, under the intro film, which has its own sound, under a scripted film that
 /// pauses it (PlayBink), and at the poker table, which plays its casino's station
-/// (`crate::poker`).
-fn in_front(main_menu: Option<&crate::main_menu::MainMenu>, intro: Option<&crate::intro::Intro>, poker: Option<&crate::poker::PokerScreen>) -> bool {
-    main_menu.is_some_and(|m| m.open) || intro.is_some_and(|i| i.silences_music()) || poker.is_some_and(|p| p.0.is_some())
+/// (`nvf_minigames::poker`).
+fn in_front(main_menu: Option<&crate::main_menu::MainMenu>, intro: Option<&crate::intro::Intro>, minigames: Option<&crate::minigame_hooks::MinigameState>) -> bool {
+    main_menu.is_some_and(|m| m.open) || intro.is_some_and(|i| i.silences_music()) || minigames.is_some_and(|m| m.poker_open)
 }
 
 /// Day for a set without a controller (an incidental set).
@@ -460,9 +505,31 @@ struct Track {
     /// When each layer last came in (real seconds).
     on_since: [f32; 3],
     layer_names: [&'static str; 3],
-    /// The place's music (a set or the cell's or worldspace's type), which the Pip-Boy
-    /// radio turns down ([`radio_share`]); false for a battle loop and script music.
+    /// The place's music (a set or the cell's or worldspace's type), which a code mod's
+    /// music layer stands in for ([`codemod_share`]) and the Pip-Boy radio turns down as
+    /// it does a battle loop ([`radio_share`]); false for a battle loop and script music.
     place: bool,
+    /// Clock epoch and actual offset when this track started.
+    synced: Option<(u32, f64)>,
+    /// The co-op clock's reading it was started at, until its files are in.
+    shared_clock: Option<(f64, std::time::Instant)>,
+}
+
+impl Track {
+    fn resumed(&mut self) {
+        // The sink stopped while the shared clock kept running.
+        if self.place {
+            self.synced = None;
+        }
+    }
+
+    fn needs_timeline_change(&self, timeline: Option<(u32, f64)>) -> bool {
+        self.place && match (self.synced, timeline) {
+            (Some((old, start)), Some((epoch, now))) => old != epoch || (now - start).abs() > crate::coop_audio::RESYNC,
+            (None, None) => false,
+            _ => true,
+        }
+    }
 }
 
 #[derive(Component)]
@@ -504,6 +571,11 @@ pub struct Music {
     regions: HashMap<u32, Option<u32>>,
     current: Option<Track>,
     leaving: Vec<Track>,
+    /// Clock reading, timeline and seed for the next place track.
+    next_shared: Option<(f64, (u32, f64), u64)>,
+    /// The co-op seed the marker's set was last picked with (a marker already stood in when
+    /// the session's seed arrived picks again).
+    seed_seen: Option<u64>,
     /// The music a script asked for.
     script: Option<Track>,
     /// The marker the player is in, the faction's standing towards the player there and
@@ -512,11 +584,11 @@ pub struct Music {
     battle: Battle,
     /// The player is dead: no music plays.
     dead: bool,
-    /// The Pip-Boy radio plays a station: the place's music is turned down
-    /// ([`radio_share`]).
+    /// The Pip-Boy radio plays a station: the place's music and battle music are turned
+    /// down ([`radio_share`]) and no intro, outro or incidental sound starts.
     radio: bool,
-    /// How much of the place's music the Pip-Boy radio leaves, 0-1, and the end of its
-    /// fade last logged.
+    /// How much of the place's and battle music the Pip-Boy radio leaves, 0-1, and the
+    /// end of its fade last logged.
     duck: f32,
     duck_logged: f32,
     /// When the next incidental phrase is due, and the region it is for.
@@ -546,11 +618,11 @@ pub struct Music {
 }
 
 impl Music {
-    pub(crate) fn set_codemod_override(&mut self, active: bool) {
+    pub fn set_codemod_override(&mut self, active: bool) {
         self.codemod_override = active;
     }
 
-    pub(crate) fn radio_duck(&self) -> f32 {
+    pub fn radio_duck(&self) -> f32 {
         self.duck
     }
 }
@@ -564,6 +636,8 @@ impl Default for Music {
             regions: HashMap::new(),
             current: None,
             leaving: Vec::new(),
+            next_shared: None,
+            seed_seen: None,
             script: None,
             marker: None,
             battle: Battle::default(),
@@ -616,17 +690,17 @@ pub struct MusicCues {
     /// over it, one fanfare per level (#9075).
     pub level_up_heard: bool,
     requests: Vec<FormId>,
-    /// SetMusicState's requests (`fnv_game::nvse_ttw`): 0 stop, 1 pause, 2 resume.
+    /// SetMusicState's requests (`fnv_extender::nvse_ttw`): 0 stop, 1 pause, 2 resume.
     states: Vec<u8>,
     next: f32,
 }
 
-/// The audio markers between the music and scripts (`fnv_game::nvse_jg9`): their values
+/// The audio markers between the music and scripts (`fnv_extender::nvse_jg9`): their values
 /// told to the game once they are read, the marker whose music plays told every frame,
 /// and the markers a script changed (AudioMarkerSetController, AudioMarkerSetProperty)
 /// changed here, so the music picks from them from then on.
-fn script_markers(places: Option<ResMut<AudioPlaces>>, music: Option<Res<Music>>, script: Option<ResMut<crate::script::ScriptState>>, mut plugins: Local<Option<HashMap<u32, fnv_game::nvse_jg9::MarkerValues>>>) {
-    use fnv_game::nvse_jg9::MarkerValues;
+fn script_markers(places: Option<ResMut<AudioPlaces>>, music: Option<Res<Music>>, script: Option<ResMut<crate::script::ScriptState>>, mut plugins: Local<Option<HashMap<u32, fnv_extender::nvse_jg9::MarkerValues>>>) {
+    use fnv_extender::nvse_jg9::MarkerValues;
     let (Some(mut places), Some(mut script)) = (places, script) else { return };
     let Some(rt) = script.rt.as_mut() else { return };
     let st = &mut rt.game.other.jg9;
@@ -684,10 +758,7 @@ fn read_places(d: crate::PlayData) -> AudioPlaces {
 }
 
 fn setting(sim: &SimState, (name, default): (&str, f32)) -> f32 {
-    match sim.forms.settings.get(&name.to_ascii_lowercase()) {
-        Some(fnv_sim::settings::Setting::Float(v)) => *v,
-        _ => default,
-    }
+    sim.world.setting_f32(name).unwrap_or(default)
 }
 
 /// Take the music scripts asked for; a few times a second, look at the actors near the
@@ -740,8 +811,8 @@ fn cues(
                 by = by.or(Some(id));
             }
         }
-        // ToggleCombatMusic 0 keeps the battle music off (`fnv_game::nvse_jg7`).
-        cues.combat = combat.is_some() && !fnv_game::nvse_jg7::combat_music_off();
+        // ToggleCombatMusic 0 keeps the battle music off (`fnv_extender::nvse_jg7`).
+        cues.combat = combat.is_some() && !fnv_extender::nvse_jg7::combat_music_off();
         cues.alert = alert || combat.is_some();
         cues.by = combat.or(by);
         for f in factions {
@@ -750,10 +821,17 @@ fn cues(
     });
 }
 
+/// VFS folder listings are sorted. In co-op, choose from that list using the
+/// session's seed, the record and layer [design], independently of local music draws.
+fn folder_pick(rng: &mut SplitMix, shared_seed: Option<u64>, count: usize) -> usize {
+    let draw = shared_seed.map_or_else(|| rng.next_f32(), |seed| SplitMix(seed).next_f32());
+    (draw * count as f32) as usize
+}
+
 impl Music {
     /// The archive path of a music file as a record stores it; a folder stands for one
     /// of the `.mp3` files in it [hypothesis].
-    fn path(&mut self, vfs: &fnv_vfs::Vfs, file: &str) -> Option<String> {
+    fn path(&mut self, vfs: &fnv_vfs::Vfs, file: &str, shared_seed: Option<u64>) -> Option<String> {
         let path = fnv_vfs::normalize(&format!("music\\{}", file.trim_start_matches(['\\', '/'])));
         if !path.ends_with('\\') {
             return Some(path);
@@ -762,15 +840,15 @@ impl Music {
         if files.is_empty() {
             return None;
         }
-        let k = (self.rng.next_f32() * files.len() as f32) as usize;
+        let k = folder_pick(&mut self.rng, shared_seed, files.len());
         Some(files[k.min(files.len() - 1)].clone())
     }
 
     /// The archive path of a music file, saying once when a folder has none: a warning,
     /// or at debug level when the record naming it is the game's own (`own`; the base
     /// game's music types name Fallout 3's folders, #2757).
-    fn file_path(&mut self, vfs: &fnv_vfs::Vfs, file: &str, own: bool) -> Option<String> {
-        let path = self.path(vfs, file);
+    fn file_path(&mut self, vfs: &fnv_vfs::Vfs, file: &str, own: bool, shared_seed: Option<u64>) -> Option<String> {
+        let path = self.path(vfs, file, shared_seed);
         if path.is_none() && self.reported.insert(file.to_string()) {
             crate::game_files::say_missing(own, &format!("music: no files in music\\{file}"));
         }
@@ -781,25 +859,28 @@ impl Music {
     /// have it and it was not found unreadable), without reading it.
     fn playable(&mut self, vfs: &fnv_vfs::Vfs, file: &str) -> bool {
         // Only asked of the default objects' music, which may well not be shipped.
-        self.file_path(vfs, file, true).is_some_and(|p| vfs.exists(&p) && !matches!(self.files.peek(&p), Some(None)))
+        self.file_path(vfs, file, true, None).is_some_and(|p| vfs.exists(&p) && !matches!(self.files.peek(&p), Some(None)))
     }
 
     /// Start what is wanted, silent, with its layers fading in, as the place's music or
-    /// a battle loop (`Slot::Place`; the place's music is what the Pip-Boy radio turns
-    /// down) or as music a script asked for (`Slot::Script`). Its files are read off the
+    /// a battle loop (`Slot::Place`; what the Pip-Boy radio turns down) or as music a
+    /// script asked for (`Slot::Script`). Its files are read off the
     /// main thread (`FileBytes::fetch`); the sound starts once they are all in
     /// ([`Music::finish`]), this frame when they were kept already.
     fn start(&mut self, commands: &mut Commands, vfs: &Arc<fnv_vfs::Vfs>, assets: &mut Assets<LayeredMusic>, w: &Wanted, now: f32, slot: Slot) -> Track {
         let levels: Arc<[AtomicU32; 3]> = Arc::new([AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)]);
         let mut paths = Vec::new();
         // Whose record names the files: the set's, the battle's or the type's.
-        let own = crate::game_files::games_own(match w.key {
+        let form = match w.key {
             Key::Set { set, .. } => set,
             Key::Battle(form) | Key::Type(form) => form,
-        });
+        };
+        let own = crate::game_files::games_own(form);
+        let shared = self.next_shared.take();
         for (k, file) in w.files.iter().enumerate() {
             let Some(file) = file else { continue };
-            match self.file_path(vfs, file, own) {
+            let shared_seed = shared.map(|(_, _, seed)| seed ^ (u64::from(form) << 8) ^ k as u64);
+            match self.file_path(vfs, file, own, shared_seed) {
                 Some(p) => paths.push((k, p)),
                 None => self.failed += 1,
             }
@@ -819,6 +900,8 @@ impl Music {
             on_since: [now; 3],
             layer_names: w.layers,
             place: slot == Slot::Place && !matches!(w.key, Key::Battle(_)),
+            synced: shared.map(|(_, timeline, _)| timeline),
+            shared_clock: shared.map(|(time, _, _)| (time, std::time::Instant::now())),
         };
         let layers: Vec<&str> = (0..3).filter(|&k| w.on[k] && w.files[k].is_some()).map(|k| w.layers[k]).collect();
         t.layer_names = w.layers;
@@ -864,7 +947,7 @@ impl Music {
             stems.push((k, bytes));
         }
         t.entity = format.map(|(channels, rate)| {
-            let music = assets.add(LayeredMusic { stems, levels: t.levels.clone(), channels, rate, looping, start: 0.0 });
+            let music = assets.add(LayeredMusic { stems, levels: t.levels.clone(), channels, rate, looping, start: 0.0, shared: t.shared_clock });
             commands.spawn((AudioPlayer::<LayeredMusic>(music), PlaybackSettings::DESPAWN, MusicSound, SoundCategory::Music)).id()
         });
         match t.entity {
@@ -957,7 +1040,7 @@ fn marker_near<'c>(
 /// The world the music reads: where the player is, the clock, the game files.
 type Where<'a> = (Res<'a, PlayWorld>, Res<'a, Location>, Res<'a, SimState>, Option<Res<'a, Player>>, Option<Res<'a, nvf_assets::GameData>>);
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn play(
     mut commands: Commands,
     time: Res<Time<Real>>,
@@ -970,9 +1053,9 @@ fn play(
     state: Res<State<PlayState>>,
     mut assets: ResMut<Assets<LayeredMusic>>,
     (main_menu, intro): (Option<Res<crate::main_menu::MainMenu>>, Option<Res<crate::intro::Intro>>),
-    tweaks: Option<Res<crate::tweaks::TweakSettings>>,
+    (tweaks, shared): (Option<Res<crate::tweaks::TweakSettings>>, Option<Res<crate::coop_audio::SharedAudio>>),
     sfx: Option<Res<crate::sfx::Sfx>>,
-    poker: Option<Res<crate::poker::PokerScreen>>,
+    minigames: Option<Res<crate::minigame_hooks::MinigameState>>,
     sinks: Query<&AudioSink, With<MusicSound>>,
     mut grids: Local<MarkerGrids>,
 ) {
@@ -982,9 +1065,12 @@ fn play(
     let now = time.elapsed_secs();
     let eye = player.eye();
     let hour = game_hour(&sim);
-    let front = in_front(main_menu.as_deref(), intro.as_deref(), poker.as_deref());
+    let front = in_front(main_menu.as_deref(), intro.as_deref(), minigames.as_deref());
     let audible = settings.play && settings.volume > 0.0 && !front;
+    // Under the Pip-Boy radio no intro, outro or incidental sound starts (`radio_share`).
+    let stingers = audible && !music.radio;
 
+    let was_paused = music.paused;
     // SetMusicState [documented: SetMusicState]: 1 pauses what plays, 2 resumes it; 0
     // stops the music a script played (PlayMusic), otherwise the place's music starts
     // again from its beginning. Stopping also ends a pause [hypothesis].
@@ -1008,6 +1094,11 @@ fn play(
             }
         }
         info!("music: SetMusicState {s}{}", if music.paused { ", paused" } else { "" });
+    }
+    if was_paused && !music.paused {
+        if let Some(t) = music.current.as_mut() {
+            t.resumed();
+        }
     }
     for sink in &sinks {
         match (music.paused, sink.is_paused()) {
@@ -1057,11 +1148,16 @@ fn play(
     let controller = at.and_then(|(m, _)| places.forms.controllers.get(&m.controller?));
     // A faction not yet measured counts as neutral.
     let relation = controller.and_then(|c| c.faction.map(|f| cues.relations.get(&f).copied().unwrap_or(0)));
-    if music.marker.map(|m| (m.0, m.1)) != at.map(|(m, _)| (m.ref_id, relation)) {
+    let seed_now = shared.as_deref().and_then(|s| s.seed.filter(|_| s.on));
+    let repick = music.seed_seen != seed_now && at.is_some();
+    if repick || music.marker.map(|m| (m.0, m.1)) != at.map(|(m, _)| (m.ref_id, relation)) {
+        music.seed_seen = seed_now;
         let same_marker = music.marker.map(|m| m.0) == at.map(|(m, _)| m.ref_id);
         music.marker = at.map(|(m, _)| {
             let sets = controller.map_or(&[][..], |c| c.sets_for(relation));
-            (m.ref_id, relation, music.pick(sets))
+            // In co-op every game picks the same set for the marker (`crate::coop_audio`).
+            let shared_pick = shared.as_deref().and_then(|s| s.pick(m.ref_id, relation, sets.len())).map(|i| sets[i]);
+            (m.ref_id, relation, shared_pick.or_else(|| music.pick(sets)))
         });
         let standing = |r: Option<i64>| match r {
             Some(1) => "enemy",
@@ -1193,14 +1289,14 @@ fn play(
         b.intro_at = None;
         let s = b.stinger_set.and_then(|s| places.forms.sets.get(&s));
         info!("music: battle over, {:.1} s after it began", now - b.since);
-        if audible && stinger(&mut sounds, s.and_then(|s| s.outro), "outro", s.and_then(|s| s.edid.as_deref()).unwrap_or("?")) {
+        if stingers && stinger(&mut sounds, s.and_then(|s| s.outro), "outro", s.and_then(|s| s.edid.as_deref()).unwrap_or("?")) {
             music.stingers += 1;
         }
     }
     if music.battle.intro_at.is_some_and(|t| now >= t) {
         music.battle.intro_at = None;
         let s = music.battle.stinger_set.and_then(|s| places.forms.sets.get(&s));
-        if audible && stinger(&mut sounds, s.and_then(|s| s.intro), "intro", s.and_then(|s| s.edid.as_deref()).unwrap_or("?")) {
+        if stingers && stinger(&mut sounds, s.and_then(|s| s.intro), "intro", s.and_then(|s| s.edid.as_deref()).unwrap_or("?")) {
             music.stingers += 1;
         }
     }
@@ -1232,6 +1328,16 @@ fn play(
         place(music)
     };
 
+    // Restart place music when the shared timeline arrives, moves, or goes away.
+    let local = time.elapsed_secs_f64();
+    let shared_now = shared.as_deref().and_then(|s| {
+        let now = s.now(local)?;
+        Some((now, (s.epoch, now - local), s.seed?))
+    });
+    if let Some(mut old) = music.current.take_if(|t| t.needs_timeline_change(shared_now.map(|(_, timeline, _)| timeline))) {
+        old.target = [0.0; 3];
+        music.leaving.push(old);
+    }
     // A change of music: what plays fades out, what is wanted starts. A battle loop
     // takes over within its own fade time.
     if music.current.as_ref().map(|t| t.key) != wanted.as_ref().map(|w| w.key) {
@@ -1246,6 +1352,10 @@ fn play(
         if let Some(w) = &wanted {
             if matches!(w.key, Key::Battle(_)) {
                 music.battle_sets += 1;
+            } else if let Some((t, _, _)) = shared_now {
+                // The place's music at the co-op clock's point (`crate::coop_audio`).
+                info!("music: {} at the co-op clock ({t:.1} s)", w.name);
+                music.next_shared = shared_now;
             }
             let t = music.start(&mut commands, &data.vfs, &mut assets, w, now, Slot::Place);
             music.current = Some(t);
@@ -1277,7 +1387,7 @@ fn play(
                 Some((at_region, due)) if at_region == r => {
                     if now >= due {
                         let sound = if day { set.intro } else { set.outro };
-                        if audible && stinger(&mut sounds, sound, "incidental phrase", set.edid.as_deref().unwrap_or("?")) {
+                        if stingers && stinger(&mut sounds, sound, "incidental phrase", set.edid.as_deref().unwrap_or("?")) {
                             music.incidentals += 1;
                         }
                         let wait = incidental_wait(set, day, music.rng.next_f32());
@@ -1315,13 +1425,14 @@ fn play(
 }
 
 /// The screens that hold the place's music down ([`mix_tracks`]).
-type Screens<'a> = (Option<Res<'a, crate::main_menu::MainMenu>>, Option<Res<'a, crate::intro::Intro>>, Option<Res<'a, crate::poker::PokerScreen>>);
+type Screens<'a> = (Option<Res<'a, crate::main_menu::MainMenu>>, Option<Res<'a, crate::intro::Intro>>, Option<Res<'a, crate::minigame_hooks::MinigameState>>);
 
 /// Each frame after [`play`]: the tracks' fades moved on and their levels handed to the
-/// mixer, at the player's volume, the conversation tweak and, for the place's music
-/// (outgoing crossfades too), its share under the Pip-Boy radio (`radio_share`): while
-/// the radio plays a station (`crate::radio::Radio::pipboy_playing`) it is turned down,
-/// plays on unheard, and fades back in where it has got to when the radio stops.
+/// mixer, at the player's volume, the conversation tweak and, for the place's music and
+/// battle music (outgoing crossfades too), their share under the Pip-Boy radio
+/// (`radio_share`): while the radio plays a station
+/// (`crate::radio::Radio::pipboy_playing`) they are turned down, play on unheard, and
+/// fade back in where they have got to when the radio stops.
 /// Tracks that have faded out are let go.
 #[allow(clippy::too_many_arguments)]
 fn mix_tracks(
@@ -1331,7 +1442,7 @@ fn mix_tracks(
     music: Option<ResMut<Music>>,
     state: Res<State<PlayState>>,
     tweaks: Option<Res<crate::tweaks::TweakSettings>>,
-    (main_menu, intro, poker): Screens,
+    (main_menu, intro, minigames): Screens,
     radio: Option<Res<crate::radio::Radio>>,
 ) {
     let Some(mut music) = music else { return };
@@ -1347,12 +1458,12 @@ fn mix_tracks(
         }
     }
     let dt = time.delta_secs();
-    let front = in_front(main_menu.as_deref(), intro.as_deref(), poker.as_deref());
+    let front = in_front(main_menu.as_deref(), intro.as_deref(), minigames.as_deref());
     // The player's tweak turns the music down in a conversation [design: docs/design/tweaks.md].
     let talk = if *state.get() == PlayState::Dialogue { tweaks.as_ref().map_or(1.0, |t| t.dialogue_music_volume) } else { 1.0 };
     let volume = if settings.play && !front { settings.volume.max(0.0) * talk } else { 0.0 };
     // The Pip-Boy radio's share of the place's music, eased; the ends of its fade logged.
-    music.duck = fade_step(music.duck, if music.radio { 0.0 } else { 1.0 }, dt, RADIO_FADE);
+    music.duck = radio_duck_step(music.duck, music.radio, dt);
     for end in [0.0, 1.0] {
         if (music.duck - end).abs() < 1e-4 && music.duck_logged != end {
             music.duck_logged = end;
@@ -1366,12 +1477,11 @@ fn mix_tracks(
         dt,
         DEFAULT_FADE,
     );
-    let place_duck = duck * music.codemod_duck;
     for t in music.current.iter_mut() {
-        mix(t, dt, volume, place_duck);
+        mix(t, dt, volume, duck, music.codemod_duck);
     }
     for t in music.script.iter_mut().chain(music.leaving.iter_mut()) {
-        mix(t, dt, volume, duck);
+        mix(t, dt, volume, duck, 1.0);
     }
     music.leaving.retain(|t| {
         let over = t.level.iter().all(|l| *l <= 0.0);
@@ -1405,7 +1515,7 @@ fn report(mut exit: MessageReader<AppExit>, music: Option<Res<Music>>) {
 #[derive(Asset, TypePath, Clone)]
 pub struct CodemodMultiStemMusic {
     stems: Vec<(usize, Arc<[u8]>)>,
-    levels: Arc<[AtomicU32; fnv_codemod::phase4b::MAX_MUSIC_STEMS]>,
+    levels: Arc<[AtomicU32; crate::codemod_hooks::consts::MAX_MUSIC_STEMS]>,
     channels: ChannelCount,
     rate: SampleRate,
 }
@@ -1414,7 +1524,7 @@ impl CodemodMultiStemMusic {
     /// Build a phase-locked multi-stem decoder from `AnchoredDir`-loaded audio buffers.
     pub fn from_stems(
         buffers: Vec<Arc<[u8]>>,
-    ) -> Option<(Self, Arc<[AtomicU32; fnv_codemod::phase4b::MAX_MUSIC_STEMS]>)> {
+    ) -> Option<(Self, Arc<[AtomicU32; crate::codemod_hooks::consts::MAX_MUSIC_STEMS]>)> {
         let first = buffers.first()?;
         let d = open(first)?;
         let channels = d.channels();
@@ -1422,7 +1532,7 @@ impl CodemodMultiStemMusic {
         let levels = Arc::new(std::array::from_fn(|_| AtomicU32::new(0)));
         let stems = buffers
             .into_iter()
-            .take(fnv_codemod::phase4b::MAX_MUSIC_STEMS)
+            .take(crate::codemod_hooks::consts::MAX_MUSIC_STEMS)
             .enumerate()
             .collect();
         Some((
@@ -1519,8 +1629,8 @@ impl Decodable for CodemodMultiStemMusic {
 #[derive(Resource, Default)]
 pub struct CodemodMusicStemsRuntime {
     active: HashMap<
-        fnv_codemod::owned_handles::HandleToken,
-        (Entity, Arc<[AtomicU32; fnv_codemod::phase4b::MAX_MUSIC_STEMS]>),
+        crate::codemod_hooks::HandleId,
+        (Entity, Arc<[AtomicU32; crate::codemod_hooks::consts::MAX_MUSIC_STEMS]>),
     >,
 }
 
@@ -1528,14 +1638,14 @@ pub struct CodemodMusicStemsRuntime {
 pub fn sync_codemod_music_stems(
     mut commands: Commands,
     settings: Res<MusicSettings>,
-    phase4b: Option<Res<crate::codemod_p4b::Phase4bBridge>>,
+    phase4b: Option<Res<crate::codemod_hooks::CodemodCombatHooks>>,
     mut runtime: ResMut<CodemodMusicStemsRuntime>,
     mut assets: ResMut<Assets<CodemodMultiStemMusic>>,
 ) {
     let Some(bridge) = phase4b else {
         return;
     };
-    let descriptors = bridge.active_stem_descriptors();
+    let descriptors = bridge.0.active_stem_descriptors();
     let live_tokens: std::collections::HashSet<_> =
         descriptors.iter().map(|d| d.handle).collect();
 
@@ -1557,7 +1667,7 @@ pub fn sync_codemod_music_stems(
         if let Some((_, levels)) = runtime.active.get(&tok) {
             for (idx, (_, _, w)) in stems
                 .iter()
-                .take(fnv_codemod::phase4b::MAX_MUSIC_STEMS)
+                .take(crate::codemod_hooks::consts::MAX_MUSIC_STEMS)
                 .enumerate()
             {
                 levels[idx].store((w * volume * master).to_bits(), Ordering::Relaxed);
@@ -1566,7 +1676,7 @@ pub fn sync_codemod_music_stems(
         }
         let mut buffers = Vec::with_capacity(stems.len());
         for (_, asset, _) in &stems {
-            match bridge.read_package_asset(&owner_mod_id, asset) {
+            match bridge.0.read_package_asset(&owner_mod_id, asset) {
                 Ok(bytes) => buffers.push(Arc::<[u8]>::from(bytes)),
                 Err(err) => {
                     warn!("codemod_p4b[music]: failed to load stem {asset:?} for {owner_mod_id}: {err}");
@@ -1578,7 +1688,7 @@ pub fn sync_codemod_music_stems(
         if let Some((source, levels)) = CodemodMultiStemMusic::from_stems(buffers) {
             for (idx, (_, _, w)) in stems
                 .iter()
-                .take(fnv_codemod::phase4b::MAX_MUSIC_STEMS)
+                .take(crate::codemod_hooks::consts::MAX_MUSIC_STEMS)
                 .enumerate()
             {
                 levels[idx].store((w * volume * master).to_bits(), Ordering::Relaxed);
@@ -1793,7 +1903,36 @@ mod tests {
             on_since: [0.0; 3],
             layer_names: ONE_LAYER,
             place,
+            synced: None,
+            shared_clock: None,
         }
+    }
+
+    #[test]
+    fn shared_music_folders_ignore_local_random_draws() {
+        let mut host = SplitMix(1);
+        let mut guest = SplitMix(2);
+        assert_ne!(folder_pick(&mut host, None, 1024), folder_pick(&mut guest, None, 1024));
+        let before = (host, guest);
+        assert_eq!(folder_pick(&mut host, Some(42), 1024), folder_pick(&mut guest, Some(42), 1024));
+        assert_eq!((host, guest), before);
+    }
+
+    #[test]
+    fn only_place_music_restarts_when_the_shared_timeline_changes() {
+        let mut place = track(true);
+        assert!(!place.needs_timeline_change(None), "single-player playback stays local");
+        assert!(place.needs_timeline_change(Some((1, 10.2))), "joined");
+        place.synced = Some((1, 10.2));
+        assert!(!place.needs_timeline_change(Some((1, 10.0))), "within tolerance");
+        assert!(place.needs_timeline_change(Some((1, 9.9))), "drift from track start within one epoch");
+        assert!(place.needs_timeline_change(Some((2, 10.2))), "clock moved");
+        place.resumed();
+        assert!(place.needs_timeline_change(Some((1, 10.2))), "same clock, paused sink");
+        assert!(!place.needs_timeline_change(None), "a local resume can keep playing");
+        place.synced = Some((1, 10.2));
+        assert!(place.needs_timeline_change(None), "left");
+        assert!(!track(false).needs_timeline_change(Some((1, 10.2))), "other music stays local");
     }
 
     /// What the mixer is told for the first layer of `t`.
@@ -1812,25 +1951,33 @@ mod tests {
         fn step(n: usize, radio: bool, volume: f32, duck: &mut f32, tracks: [&mut Track; 3]) {
             let [place, script, battle] = tracks;
             for _ in 0..n {
-                *duck = fade_step(*duck, if radio { 0.0 } else { 1.0 }, 0.1, RADIO_FADE);
+                *duck = radio_duck_step(*duck, radio, 0.1);
                 for t in [&mut *place, &mut *script, &mut *battle] {
-                    mix(t, 0.1, volume, *duck);
+                    mix(t, 0.1, volume, *duck, 1.0);
                 }
             }
         }
         step(1, false, settings.volume, &mut duck, [&mut place, &mut script, &mut battle]);
         assert!((heard(&place) - 0.3).abs() < 1e-6, "audible before the radio");
-        // The radio on: the place's music fades to silence over RADIO_FADE (#3311)...
-        step(15, true, settings.volume, &mut duck, [&mut place, &mut script, &mut battle]);
-        assert!(heard(&place) > 0.0 && heard(&place) < 0.3, "halfway down");
-        step(20, true, settings.volume, &mut duck, [&mut place, &mut script, &mut battle]);
-        assert_eq!(heard(&place), 0.0, "silent under the radio");
-        // ...while it plays on, its own fade untouched; battle and script music keep theirs.
-        assert_eq!(place.level, [1.0, 0.0, 0.0]);
-        assert!((heard(&script) - 0.3).abs() < 1e-6 && (heard(&battle) - 0.3).abs() < 1e-6);
-        // The radio off: back where it was; the player's volume never changed.
-        step(35, false, settings.volume, &mut duck, [&mut place, &mut script, &mut battle]);
-        assert!((heard(&place) - 0.3).abs() < 1e-6, "audible again");
+        // The radio on: the place's music (#3311) and battle music fade to silence over
+        // RADIO_FADE_OUT, half a second...
+        step(2, true, settings.volume, &mut duck, [&mut place, &mut script, &mut battle]);
+        for t in [&place, &battle] {
+            assert!(heard(t) > 0.0 && heard(t) < 0.3, "halfway down");
+        }
+        step(4, true, settings.volume, &mut duck, [&mut place, &mut script, &mut battle]);
+        assert_eq!((heard(&place), heard(&battle)), (0.0, 0.0), "silent under the radio");
+        // ...while they play on, their own fades untouched; script music keeps its level.
+        assert_eq!((place.level, battle.level), ([1.0, 0.0, 0.0], [1.0, 0.0, 0.0]));
+        assert!((heard(&script) - 0.3).abs() < 1e-6);
+        // The radio off: back where they were, over RADIO_FADE_IN; the player's volume
+        // never changed.
+        step(15, false, settings.volume, &mut duck, [&mut place, &mut script, &mut battle]);
+        for t in [&place, &battle] {
+            assert!((heard(t) - 0.15).abs() < 1e-3, "halfway back after 1.5 s: {}", heard(t));
+        }
+        step(20, false, settings.volume, &mut duck, [&mut place, &mut script, &mut battle]);
+        assert!((heard(&place) - 0.3).abs() < 1e-6 && (heard(&battle) - 0.3).abs() < 1e-6, "audible again");
         assert_eq!(settings.volume, 0.6);
     }
 
@@ -1887,39 +2034,144 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A dungeon set under the radio: a battle brings its battle stem in by the stem's
-    /// own fade, the explore stem stays down, and the battle's end fades the stem out
-    /// again, in the current track and in an outgoing crossfade alike.
+    /// A dungeon set under the radio: a battle brings no stem of it up, and with the radio
+    /// off in the middle of the fight the stems it plays by then are heard.
     #[test]
-    fn a_dungeon_battle_under_the_radio_blends_its_battle_stem_only() {
+    fn a_dungeon_battle_under_the_radio_is_silent() {
+        let layers = |t: &Track| [0, 1, 2].map(|k| f32::from_bits(t.levels[k].load(Ordering::Relaxed)));
+        let mut t = track(true);
+        t.layer_names = DUNGEON_LAYERS;
+        t.gain = [1.0; 3];
+        t.fade = 2.0;
+        t.target = [1.0; 3];
+        for _ in 0..30 {
+            mix(&mut t, 0.1, 1.0, 0.0, 1.0);
+            assert_eq!(layers(&t), [0.0; 3], "nothing of it under the radio");
+        }
+        mix(&mut t, 0.1, 1.0, 1.0, 1.0);
+        assert_eq!(layers(&t), [1.0; 3], "the fight goes on with the radio off");
+    }
+
+    /// A fight with the Pip-Boy radio on, through the systems the game runs: the battle
+    /// set takes over as always, but neither its loop nor its intro and outro sounds are
+    /// heard; the same fight with the radio off has all three.
+    #[test]
+    fn a_fight_under_the_pipboy_radio_brings_no_music() {
+        const CELL: u32 = 5;
+        const REGION: u32 = 6;
+        const SET: u32 = 7;
+        let dir = std::env::temp_dir().join(format!("nvf-music-fight-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vfs = Arc::new(fnv_vfs::Vfs::open(&dir, &[]).unwrap());
+        let schema = fnv_nif::Schema::load_dir(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/nif")).unwrap();
+        let fight = |radio: bool| {
+            let mut places = AudioPlaces::default();
+            // As FalloutNV.esm's battle sets: a loop, its wait and its fade, an intro and
+            // an outro (no file is there to read: what the mixer is told is looked at).
+            let set = MediaSet {
+                form_id: SET,
+                edid: Some("musSetBTTL".into()),
+                kind: MediaSetKind::Battle,
+                tracks: [Some("bttl.mp3".into()), None, None, None, None, None],
+                enabled: 1,
+                times: [1.0, 0.5, 0.0, 0.0],
+                intro: Some(0x101),
+                outro: Some(0x102),
+                ..Default::default()
+            };
+            places.forms.sets.insert(SET, set);
+            places.forms.regions.insert(REGION, audio::RegionMusic { form_id: REGION, battle: vec![SET], ..Default::default() });
+            let mut app = App::new();
+            app.insert_resource(PlayWorld(crate::PlayData {
+                lo: Box::leak(Box::new(fnv_esm::LoadOrder::new(&[]).unwrap())),
+                schema: Box::leak(Box::default()),
+                index: Box::leak(Box::default()),
+                world: 0x3C,
+                interior: Some(CELL),
+                eye: [0.0; 3],
+                heading_deg: 0.0,
+                pitch_deg: 0.0,
+                auto_walk: 0.0,
+                start_at_cell_spot: false,
+                packages: false,
+            }))
+            .insert_resource(Location { world: 0x3C, interior: Some(CELL) })
+            .insert_resource(SimState::over_placed([]))
+            .insert_resource(Player { heading: 0.0, pitch: 0.0, eye_height: 64.0, feet: [0.0; 3], body_eye: None, body_view: None, placed: None })
+            .insert_resource(nvf_assets::GameData::new(vfs.clone(), Arc::new(schema.clone())))
+            .insert_resource(places)
+            .insert_resource(Music { regions: HashMap::from([(CELL, Some(REGION))]), types: HashMap::from([(CELL, None)]), ..Default::default() })
+            .insert_resource(MusicSettings { play: true, volume: 0.6 })
+            .insert_resource(State::new(PlayState::Playing))
+            .insert_resource(Time::<Real>::default())
+            .init_resource::<MusicCues>()
+            .init_resource::<Assets<LayeredMusic>>()
+            .init_resource::<crate::radio::Radio>()
+            .add_message::<PlaySound>()
+            .add_systems(Update, (play, mix_tracks).chain());
+            app.world_mut().resource_mut::<crate::radio::Radio>().pipboy_playing = radio;
+            // Seconds of the fight (or after it): the sounds begun, and the loudest the
+            // battle loop and what fades out was, as the mixer is told.
+            let run = |app: &mut App, combat: bool, seconds: usize| {
+                app.world_mut().resource_mut::<MusicCues>().combat = combat;
+                let (mut begun, mut loudest) = (Vec::new(), 0.0f32);
+                for _ in 0..seconds * 10 {
+                    app.world_mut().resource_mut::<Time<Real>>().update_with_duration(Duration::from_millis(100));
+                    app.update();
+                    begun.extend(app.world_mut().resource_mut::<Messages<PlaySound>>().drain().map(|s| s.sound.0));
+                    let m = app.world().resource::<Music>();
+                    loudest = m.current.iter().chain(&m.leaving).map(heard).fold(loudest, f32::max);
+                }
+                (begun, loudest)
+            };
+            // The radio's fade first, before any fight.
+            assert_eq!(run(&mut app, false, 4), (vec![], 0.0));
+            let during = run(&mut app, true, 5);
+            assert_eq!(app.world().resource::<Music>().current.as_ref().map(|t| t.key), Some(Key::Battle(SET)), "the battle set plays, heard or not");
+            let after = run(&mut app, false, 5);
+            assert_eq!((app.world().resource::<Music>().battles, app.world().resource::<Music>().battle.active), (1, false), "the fight is over");
+            (during, after)
+        };
+        let ((begun, loudest), (ended, _)) = fight(false);
+        assert_eq!((begun, ended), (vec![0x101], vec![0x102]), "the radio off: its intro and its outro");
+        assert!((loudest - 0.6).abs() < 1e-6, "the radio off: its loop at the player's volume: {loudest}");
+        assert_eq!(fight(true), ((vec![], 0.0), (vec![], 0.0)), "the radio on: nothing");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A dungeon set under a code mod's music layer: a battle brings its battle stem in by
+    /// the stem's own fade, the explore stem stays down, and the battle's end fades the
+    /// stem out again.
+    #[test]
+    fn a_dungeon_battle_under_a_code_mods_music_blends_its_battle_stem_only() {
         let layer = |t: &Track, k: usize| f32::from_bits(t.levels[k].load(Ordering::Relaxed));
         let mut t = track(true);
         t.layer_names = DUNGEON_LAYERS;
         t.gain = [1.0; 3];
         t.fade = 2.0;
-        // Under the radio (duck 0), exploring.
-        mix(&mut t, 0.1, 1.0, 0.0);
+        // Under the mod's music (share 0), exploring.
+        mix(&mut t, 0.1, 1.0, 1.0, 0.0);
         assert_eq!((layer(&t, 0), layer(&t, 2)), (0.0, 0.0));
         // A battle: the battle stem comes in over its fade, not in one frame.
         t.target = [1.0, 1.0, 1.0];
-        mix(&mut t, 0.1, 1.0, 0.0);
+        mix(&mut t, 0.1, 1.0, 1.0, 0.0);
         assert!((layer(&t, 2) - 0.05).abs() < 1e-6, "the battle stem fades in: {}", layer(&t, 2));
         for _ in 0..30 {
-            mix(&mut t, 0.1, 1.0, 0.0);
+            mix(&mut t, 0.1, 1.0, 1.0, 0.0);
         }
         assert_eq!((layer(&t, 0), layer(&t, 1), layer(&t, 2)), (0.0, 0.0, 1.0), "only the battle stem is heard");
         // The battle over: the stem fades out over its fade; nothing snaps.
         t.target = [1.0, 0.0, 0.0];
-        mix(&mut t, 0.1, 1.0, 0.0);
+        mix(&mut t, 0.1, 1.0, 1.0, 0.0);
         assert!((layer(&t, 2) - 0.95).abs() < 1e-6, "the battle stem fades out: {}", layer(&t, 2));
         // Leaving (a crossfade to another set): the same shares.
         t.target = [0.0; 3];
-        mix(&mut t, 0.1, 1.0, 0.0);
+        mix(&mut t, 0.1, 1.0, 1.0, 0.0);
         assert_eq!(layer(&t, 0), 0.0);
         assert!(layer(&t, 2) > 0.0);
-        assert_eq!(radio_share(true, true, 0.25), [0.25, 0.25, 1.0]);
-        assert_eq!(radio_share(true, false, 0.25), [0.25; 3]);
-        assert_eq!(radio_share(false, true, 0.0), [1.0; 3]);
+        assert_eq!(codemod_share(true, true, 0.25), [0.25, 0.25, 1.0]);
+        assert_eq!(codemod_share(true, false, 0.25), [0.25; 3]);
+        assert_eq!(codemod_share(false, true, 0.0), [1.0; 3]);
     }
 
     /// Through the system the game runs: the place's music as the mixer is told, before,
@@ -1994,7 +2246,7 @@ mod tests {
         let (a, b) = (wav(&[8192, 16384, -8192, 0]), wav(&[16384, 16384, 16384, 16384]));
         let first = open(&a).expect("the test's WAV decodes");
         let levels: Arc<[AtomicU32; 3]> = Arc::new([AtomicU32::new(1f32.to_bits()), AtomicU32::new(0), AtomicU32::new(0.5f32.to_bits())]);
-        let music = LayeredMusic { stems: vec![(0, a), (2, b)], levels: levels.clone(), channels: first.channels(), rate: first.sample_rate(), looping: true, start: 0.0 };
+        let music = LayeredMusic { stems: vec![(0, a), (2, b)], levels: levels.clone(), channels: first.channels(), rate: first.sample_rate(), looping: true, start: 0.0, shared: None };
         let mut d = music.decoder();
         let got: Vec<f32> = (0..6).map(|_| d.next().unwrap()).collect();
         // The first file at full level and the third at half; then both from the start.

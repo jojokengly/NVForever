@@ -63,6 +63,7 @@ Observed for an explosion **placed** at the actor (no projectile) [observed: jip
   firing the array is empty, so `[0]` fails and that handler's statement stops.]
 - These match the documented order (the no-reference firing comes right before the
   explosion firing). There is no projectile firing, since nothing was fired.
+- **Top-15 Real-Mod Review Live Observation (`GetHitLimbDamage`, 2026-12-28)** [observed 2026-12-28, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)` + `JohnnyGuitarNVSE 5.28 (528)` + `ShowOffNVSE 1.84 (184)` + `SUP NVSE 8.55 (855)` + `ClimateControl 1.0`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging (`harness.py emit`), catalog `tools/capture/nvse/catalogs/review_grad_top15_real_mods_20261228.json`; no DLL, PDB, or third-party source consulted, probe `t15_09_gethitlimbdamage`: `PROBE|t15_09_gethitlimbdamage|pre=0.00|n=2|cb(hd=100.00,ld=0.00)|post=0.00`]: confirms `GetHitLimbDamage` returns `0.00` pre-hit and `0.00` post-hit; the `SetOnHitEventHandler` callback overwrites both damage variables on each invocation (`n=2`), so `cb(hd=100.00,ld=0.00)` records the final callback sample on the placed `MineFragExplosion` (`0x7078B`). Because the GECK wiki documents that explosions always report `0` limb damage, a frag mine cannot test non-zero limb damage; `GetHitLimbDamage` stays `review` until a direct bullet/projectile hit is probed.
 
 ## 3. Live-projectile getters (called on a projectile reference)
 
@@ -152,3 +153,7 @@ record, which fnv-esm decodes; SetWeaponOnHitSetting changes it for the session.
   crippled), `7` (sneak attack), and `8` (explosion hit) are populated; bits `3` (limb
   dismembered), `4` (limb exploded), and `6` (target's weapon broke) are not built yet
   `[not built]`.
+
+## Wave 2 Top-20 Real-Mod Review Live Observation (2026-12-29)
+
+- **`GetHitLimbDamage` direct projectile hit** [observed 2026-12-29, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN 57.30` + `JohnnyGuitar 528` + `ShowOffNVSE 184`, 10 official base masters, isolated staging in `GSDocMitchellHouse` (`0x00103DF9`), catalog `tools/capture/nvse/catalogs/review_grad_top20_wave2_20261229.json`; no DLL or source consulted]: direct ballistic hit on a restrained NPC target (`0x0002E29D`) whose Health was set to `10000` read `0.00` pre-hit, `0.37` inside `SetOnHitEventHandler` alongside health damage `22.00` and hit location `0`, and persisted `0.37` post-hit (`PROBE|w2_01_gethitlimbdamage|pre=0.00|n=1|hit(ld=0.37,hd=22.00,bd=22.00,loc=0)|post=0.37`). This is a 7th Wave 2 mismatch (`GetHitLimbDamage` stays `review`): `0.37` is the limb condition lost in points (`22 / (10000 * torso_share) * 100`, matching `docs/handoff/observer-jip-audit-2026-10-25.md` §3.6), whereas NVForever (`crates/fnv-game/src/combat.rs`, `limb_damage = info.limb.map_or(0.0, |l| l.damage)`) returns raw limb damage (`22`) before that limb-condition percentage conversion.

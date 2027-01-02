@@ -1,0 +1,82 @@
+{
+  "schema": "nvf.nvse.probe.catalog/1",
+  "catalog_id": "fix_list_remove_nth_form_20261228",
+  "description": "Clean-room live FNV 1.4.0.525 probe for ListRemoveNthForm negative and omitted index removal.",
+  "game_version": "Fallout: New Vegas 1.4.0.525 (040020D0)",
+  "xnvse_version": "6.4.9",
+  "official_masters": [
+    "FalloutNV.esm",
+    "DeadMoney.esm",
+    "HonestHearts.esm",
+    "OldWorldBlues.esm",
+    "LonesomeRoad.esm",
+    "GunRunnersArsenal.esm",
+    "CaravanPack.esm",
+    "ClassicPack.esm",
+    "MercenaryPack.esm",
+    "TribalPack.esm"
+  ],
+  "extender_versions": {
+    "JIP LN NVSE": "57.30 (5730)"
+  },
+  "batches": [
+    {
+      "id": "b1_list_remove_nth_form",
+      "title": "ListRemoveNthForm index 0 on negative and omitted indices",
+      "extender": "xNVSE 6.4.9",
+      "required_plugins": [],
+      "default_wait_ticks": 1,
+      "probes": [
+        {
+          "id": "fix_qf_02_listremoventhform",
+          "bucket": "A",
+          "extender": "xNVSE 6.4.9",
+          "required_plugins": [],
+          "optional_extender": false,
+          "requires_world": false,
+          "mutates_state": true,
+          "requires_fixture": false,
+          "requires_isolated_staging": false,
+          "spec_file": "docs/spec-notes/ext-console-generic.md",
+          "spec_line": 149,
+          "functions_tested": [
+            "ListRemoveNthForm"
+          ],
+          "claim": "Verify ListRemoveNthForm removes index 0 on -2, -1, omitted, and 0, and returns 0 on empty and positive OOB.",
+          "expected": "Record removed element identity and remaining count for -2, -1, omitted, 0, empty, and OOB 99.",
+          "script_lines": [
+            "ref rL = GetFormFromMod \"FalloutNV.esm\" \"020427\"",
+            "ref r1 = GetFormFromMod \"FalloutNV.esm\" \"F\"",
+            "ref r2 = GetFormFromMod \"FalloutNV.esm\" \"15169\"",
+            "ref r3 = GetFormFromMod \"FalloutNV.esm\" \"15164\"",
+            "ref r4 = GetFormFromMod \"FalloutNV.esm\" \"4241\"",
+            "ListClear rL",
+            "ListAddForm rL r1 -2 0",
+            "ListAddForm rL r2 -2 0",
+            "ListAddForm rL r3 -2 0",
+            "ListAddForm rL r4 -2 0",
+            "int iOrd = ((ListGetNthForm rL 0) == r1) + ((ListGetNthForm rL 1) == r2) * 2 + ((ListGetNthForm rL 2) == r3) * 4 + ((ListGetNthForm rL 3) == r4) * 8",
+            "ref rOob = ListRemoveNthForm rL 99",
+            "ref rM2 = ListRemoveNthForm rL -2",
+            "int iC1 = ListGetCount rL",
+            "ref rM1 = ListRemoveNthForm rL -1",
+            "int iC2 = ListGetCount rL",
+            "ref rOm = ListRemoveNthForm rL",
+            "int iC3 = ListGetCount rL",
+            "ref rZ0 = ListRemoveNthForm rL 0",
+            "int iC4 = ListGetCount rL",
+            "ref rEmp = ListRemoveNthForm rL 0",
+            "ListClear rL",
+            "int iM2 = (rM2 == r1) + (rM2 == r2) * 2 + (rM2 == r3) * 3 + (rM2 == r4) * 4",
+            "int iM1 = (rM1 == r1) + (rM1 == r2) * 2 + (rM1 == r3) * 3 + (rM1 == r4) * 4",
+            "int iOm = (rOm == r1) + (rOm == r2) * 2 + (rOm == r3) * 3 + (rOm == r4) * 4",
+            "int iZ0 = (rZ0 == r1) + (rZ0 == r2) * 2 + (rZ0 == r3) * 3 + (rZ0 == r4) * 4",
+            "string_var sOut = sv_Construct \"ord=%.0f|m2=%.0f(c=%.0f)|m1=%.0f(c=%.0f)|om=%.0f(c=%.0f)|z0=%.0f(c=%.0f)|emp=%.0f|oob=%.0f\" iOrd iM2 iC1 iM1 iC2 iOm iC3 iZ0 iC4 (rEmp == 0) (rOob == 0)",
+            "PrintToConsole \"PROBE|fix_qf_02_listremoventhform|%z\" sOut",
+            "sv_Destruct sOut"
+          ]
+        }
+      ]
+    }
+  ]
+}

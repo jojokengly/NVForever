@@ -1,0 +1,67 @@
+{
+  "schema": "nvf.nvse.probe.catalog/1",
+  "catalog_id": "rm_get_body_part_vats_target",
+  "description": "Read VATS target names from the calling actor by body-part type. Check missing parts, out-of-range indices and a placed non-actor.",
+  "game_version": "Fallout: New Vegas 1.4.0.525 (040020D0)",
+  "xnvse_version": "6.4.9",
+  "official_masters": [
+    "FalloutNV.esm",
+    "DeadMoney.esm",
+    "HonestHearts.esm",
+    "OldWorldBlues.esm",
+    "LonesomeRoad.esm",
+    "GunRunnersArsenal.esm",
+    "CaravanPack.esm",
+    "ClassicPack.esm",
+    "MercenaryPack.esm",
+    "TribalPack.esm"
+  ],
+  "extender_versions": {
+    "JIP LN NVSE": "57.30"
+  },
+  "batches": [
+    {
+      "id": "rm_get_body_part_vats_target_batch",
+      "title": "Read VATS target names from the calling actor by body-part type. Check missing parts, out-of-range indices and a placed non-actor.",
+      "extender": "JIP LN NVSE 57.30",
+      "required_plugins": [
+        "jip_nvse.dll"
+      ],
+      "probes": [
+        {
+          "id": "rm_get_body_part_vats_target",
+          "bucket": "A",
+          "extender": "JIP LN NVSE 57.30",
+          "required_plugins": [
+            "jip_nvse.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": true,
+          "requires_fixture": false,
+          "requires_isolated_staging": true,
+          "spec_file": "docs/spec-notes/get-body-part-vats-target.md",
+          "spec_line": 12,
+          "functions_tested": [
+            "GetBodyPartVATSTarget"
+          ],
+          "claim": "Read VATS target names from the calling actor by body-part type. Check missing parts, out-of-range indices and a placed non-actor.",
+          "expected": "Record console results and check for script errors.",
+          "script_lines": [
+            "ref rGun = GetFormFromMod \"FalloutNV.esm\" \"00434F\"",
+            "ref rProp = Player.PlaceAtMe rGun 1",
+            "string_var sZero = Player.GetBodyPartVATSTarget 0",
+            "string_var sHead = Player.GetBodyPartVATSTarget 1",
+            "string_var sTwo = Player.GetBodyPartVATSTarget 2",
+            "string_var sArm = Player.GetBodyPartVATSTarget 3",
+            "PrintToConsole \"PROBE|rm_get_body_part_vats_target|zero=%z|head=%z|two=%z|arm=%z\" sZero sHead sTwo sArm",
+            "string_var sOther = rProp.GetBodyPartVATSTarget 1",
+            "string_var sNeg = Player.GetBodyPartVATSTarget -1",
+            "string_var sLarge = Player.GetBodyPartVATSTarget 256",
+            "PrintToConsole \"PROBE|rm_get_body_part_vats_target|prop=%z|negative=%z|large=%z\" sOther sNeg sLarge"
+          ]
+        }
+      ]
+    }
+  ]
+}

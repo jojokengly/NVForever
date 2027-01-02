@@ -15,20 +15,30 @@ import tomllib
 import zipfile
 import zlib
 
-MAX_DOWNLOAD = 32 * 1024 * 1024
+LEGACY_MAX_DOWNLOAD = 32 * 1024 * 1024
 MAX_COMPONENT = 32 * 1024 * 1024
-MAX_EXPANDED = 64 * 1024 * 1024
+LEGACY_MAX_EXPANDED = 64 * 1024 * 1024
+# The game's per-file package read cap (crates/fnv-codemod/src/phase4a.rs::MAX_PACKAGE_FILE_BYTES).
+ENGINE_MAX_PACKAGE_FILE = 64 * 1024 * 1024
 MAX_METADATA = 1024 * 1024
 MAX_MANIFEST = 64 * 1024
-MAX_FILES = 1024
+MAX_PICTURE = 512 * 1024
+MAX_PICTURE_SIDE = 4096
+MAX_PICTURE_PIXELS = 8_388_608
+MAX_TAGS = 5
+MAX_REASON_CHARS = 200
+LEGACY_MAX_FILES = 1024
+DEFAULT_PART_SIZE = int(1.9 * 1024 * 1024 * 1024)
+GITHUB_ASSET_LIMIT = 2 * 1024 * 1024 * 1024
+ZIP_CHUNK_BYTES = 64 * 1024
 # The game's script package rules (fnv_codemod::MAX_SCRIPT_*).
 MAX_SCRIPT_FILES = 32
 MAX_SCRIPT_BYTES = 128 * 1024
 MAX_TOTAL_SCRIPT_BYTES = 512 * 1024
 # What the game takes; schemas/codemod/codemods-index.schema.json in NVForever lists the same.
-APIS = ("0.1", "0.2", "0.3", "0.3.1", "0.4", "0.5")
+APIS = ("0.1", "0.2", "0.3", "0.3.1", "0.4", "0.4.1", "0.5")
 MOTION_PERMISSIONS = {"anim.pose", "anim.movement", "physics.rig", "debug.draw", "anim.assets"}
-SCRIPT_APIS = ("0.1", "0.2", "0.3", "0.3.1", "0.4", "0.5")
+SCRIPT_APIS = ("0.1", "0.2", "0.3", "0.3.1", "0.4", "0.4.1", "0.5")
 ASSET_CLUTTER = {"thumbs.db", "ehthumbs.db", "desktop.ini"}
 ASSET_WORKING_SUFFIXES = (".blend", ".blend1", ".psd", ".bak")
 PERMISSIONS = {
@@ -41,6 +51,28 @@ PERMISSIONS = {
     "audio.control", "anim.pose", "anim.movement", "physics.rig", "debug.draw", "anim.assets",
     "audio.radio", "combat.vats", "camera.cinematic", "world.destruct",
     "vfx.procedural", "net.localhost", "net.http", "dialogue.scene",
+}
+# Canonical tags and accepted case-insensitive aliases; kept identical to
+# crates/nvf-launcher/src/codemods.rs::TAG_ALIASES (verified by test_source_template.py).
+TAG_ALIASES = (
+    ("Visuals", ("visuals", "visual", "graphics")),
+    ("Animation", ("animation", "animations", "anim")),
+    ("Audio", ("audio", "sound", "sounds", "music")),
+    ("Interface", ("interface", "ui", "hud", "menus", "menu")),
+    ("Gameplay", ("gameplay", "mechanics", "mechanic")),
+    ("Combat", ("combat", "weapons", "weapon", "gunplay")),
+    ("Companions", ("companions", "companion", "followers", "follower")),
+    ("Quests", ("quests", "quest", "story")),
+    ("World", ("world", "locations", "location", "environment", "weather")),
+    ("Vehicles", ("vehicles", "vehicle")),
+    ("Tools", ("tools", "tool", "utilities", "utility")),
+)
+CANONICAL_TAGS = tuple(name for name, _ in TAG_ALIASES)
+TAG_LOOKUP = {alias: name for name, aliases in TAG_ALIASES for alias in aliases}
+BIDI_CHARS = {
+    "\u202a", "\u202b", "\u202c", "\u202d", "\u202e",
+    "\u2066", "\u2067", "\u2068", "\u2069",
+    "\u200e", "\u200f", "\u061c",
 }
 ID = re.compile(r"[a-z0-9-]{3,40}")
 TOKEN = re.compile(r"[A-Za-z0-9._-]+")
@@ -64,6 +96,7 @@ RELEASE_FIELDS = (MANIFEST_FIELDS - {"id", "load", "runtime", "dependencies", "s
     "requires", "after", "plugins", "tier", "tag", "download_url", "sha256", "size_bytes", "changelog",
 }
 SCRIPT_RELEASE_FIELDS = (RELEASE_FIELDS - {"component"}) | {"runtime", "scripts", "script-permissions"}
+OPTIONAL_RELEASE_FIELDS = {"expanded_bytes", "parts"}
 
 
 def expect(condition, message):
@@ -309,28 +342,54 @@ def manifest(folder):
 
 def validate_release(release, repo):
     expect(isinstance(release, dict), "Invalid catalog release fields")
+    keys = release.keys() - OPTIONAL_RELEASE_FIELDS
     if "scripts" in release or release.get("runtime") not in (None, "wasm"):
         expect(
-            release.keys() == SCRIPT_RELEASE_FIELDS
-            or release.keys() == SCRIPT_RELEASE_FIELDS - {"script-permissions"},
+            keys == SCRIPT_RELEASE_FIELDS
+            or keys == SCRIPT_RELEASE_FIELDS - {"script-permissions"},
             "Invalid catalog release fields",
         )
     else:
-        expect(release.keys() == RELEASE_FIELDS, "Invalid catalog release fields")
+        expect(keys == RELEASE_FIELDS, "Invalid catalog release fields")
     validate_info(release)
     expect(release["tier"] in ("visual", "gameplay"), "Invalid tier")
     expect(token(release["tag"], 128), "Invalid tag")
     expect(matches(re.compile("[a-f0-9]{64}"), release["sha256"]), "Invalid SHA-256")
-    expect(type(release["size_bytes"]) is int and 0 < release["size_bytes"] <= MAX_DOWNLOAD, "Invalid asset size")
+    expect(type(release["size_bytes"]) is int and release["size_bytes"] > 0, "Invalid asset size")
+    if "expanded_bytes" in release:
+        expect(
+            type(release["expanded_bytes"]) is int and release["expanded_bytes"] > 0,
+            "Invalid expanded_bytes",
+        )
     expect(isinstance(release["changelog"], str), "Invalid changelog")
     url = release["download_url"]
     name = url.rsplit("/", 1)[-1] if isinstance(url, str) else ""
     expect(
-        token(name, 180) and name.endswith(".zip")
+        token(name, 180) and len(name) > 4 and name.endswith(".zip")
         and url == f"https://github.com/{repo}/releases/download/{release['tag']}/{name}",
         "Asset must be a tagged HTTPS GitHub release ZIP from this repository",
     )
-    return release["tag"], name
+    all_assets = [(release["tag"], name.lower())]
+    if "parts" in release:
+        parts = release["parts"]
+        expect(isinstance(parts, list) and 1 <= len(parts) <= 128, "Invalid parts list")
+        expect("expanded_bytes" in release, "Multi-part release must declare expanded_bytes")
+        seen_names = {name.lower()}
+        for part in parts:
+            expect(
+                isinstance(part, dict) and part.keys() == {"filename", "sha256", "size_bytes"},
+                "Invalid part entry",
+            )
+            p_name = part["filename"]
+            expect(token(p_name, 180) and len(p_name) > 4 and p_name.endswith(".zip"), f"Invalid part filename: {p_name}")
+            expect(p_name.lower() not in seen_names, f"Duplicate part filename: {p_name}")
+            seen_names.add(p_name.lower())
+            all_assets.append((release["tag"], p_name.lower()))
+            expect(matches(re.compile("[a-f0-9]{64}"), part["sha256"]), "Invalid part SHA-256")
+            expect(type(part["size_bytes"]) is int and part["size_bytes"] > 0, "Invalid part size")
+    elif release["size_bytes"] > 32 * 1024 * 1024:
+        expect("expanded_bytes" in release, "Release over 32 MiB must declare expanded_bytes")
+    return all_assets
 
 
 def validate_catalog(catalog, repo):
@@ -355,9 +414,11 @@ def validate_catalog(catalog, repo):
         expect(isinstance(history, list), "Invalid version history")
         versions = set()
         for release in [current, *history]:
-            asset = validate_release(release, repo)
-            expect(asset not in assets and release["version"] not in versions, "Duplicate release")
-            assets.add(asset)
+            rel_assets = validate_release(release, repo)
+            expect(release["version"] not in versions, "Duplicate release")
+            for asset in rel_assets:
+                expect(asset not in assets, "Duplicate release")
+                assets.add(asset)
             versions.add(release["version"])
             expect(precedence(release["version"]) <= precedence(current["version"]), "Version history is newer than current release")
 
@@ -373,16 +434,138 @@ def source_settings(path, repo):
     }
 
 
+def picture_dimensions(data, ext):
+    if ext == ".png":
+        expect(
+            len(data) >= 24 and data[:8] == b"\x89PNG\r\n\x1a\n" and data[8:16] == b"\x00\x00\x00\x0dIHDR",
+            "Picture is not a valid PNG",
+        )
+        width = int.from_bytes(data[16:20], "big")
+        height = int.from_bytes(data[20:24], "big")
+        return width, height
+    expect(len(data) >= 4 and data[:3] == b"\xff\xd8\xff", "Picture is not a valid JPEG")
+    pos = 2
+    while pos < len(data):
+        expect(data[pos] == 0xFF, "Picture is not a valid JPEG")
+        while pos < len(data) and data[pos] == 0xFF:
+            pos += 1
+        expect(pos < len(data), "Picture is a truncated JPEG")
+        marker = data[pos]
+        pos += 1
+        if marker in (0x00, 0x01, 0xD8) or 0xD0 <= marker <= 0xD7:
+            continue
+        if marker in (0xD9, 0xDA):
+            break
+        expect(pos + 2 <= len(data), "Picture is a truncated JPEG")
+        seg_len = int.from_bytes(data[pos:pos + 2], "big")
+        expect(seg_len >= 2 and pos + seg_len <= len(data), "Picture is a truncated JPEG")
+        if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+            expect(seg_len >= 7, "Picture is a truncated JPEG")
+            height = int.from_bytes(data[pos + 3:pos + 5], "big")
+            width = int.from_bytes(data[pos + 5:pos + 7], "big")
+            return width, height
+        pos += seg_len
+    raise ValueError("Picture is missing a JPEG frame header")
+
+
+def validate_picture(folder, pic):
+    expect(isinstance(pic, str) and safe_relative(pic), f"Invalid picture path: {pic}")
+    expect(not Path(pic).name.startswith("."), f"Picture filename must not start with a dot: {pic}")
+    ext = Path(pic).suffix.lower()
+    expect(ext in {".png", ".jpg", ".jpeg"}, f"Picture must be PNG or JPEG: {pic}")
+    expect(not linked(folder, pic), f"Symbolic link in picture: {pic}")
+    pic_path = folder / pic
+    expect(pic_path.is_file(), f"Missing picture file: {pic}")
+    size = pic_path.stat().st_size
+    expect(1 <= size <= MAX_PICTURE, f"Picture exceeds {MAX_PICTURE} bytes or is empty: {pic}")
+    data = pic_path.read_bytes()
+    expect(len(data) == size, f"Picture size changed while reading: {pic}")
+    width, height = picture_dimensions(data, ext)
+    expect(
+        1 <= width <= MAX_PICTURE_SIDE and 1 <= height <= MAX_PICTURE_SIDE
+        and width * height <= MAX_PICTURE_PIXELS,
+        f"Picture dimensions {width}x{height} exceed limits ({MAX_PICTURE_SIDE}px / {MAX_PICTURE_PIXELS} pixels)",
+    )
+    canonical_ext = ".png" if ext == ".png" else ".jpg"
+    return data, canonical_ext
+
+
+def validate_tags(raw_tags):
+    expect(isinstance(raw_tags, list), "tags must be a list of strings")
+    expect(len(raw_tags) <= MAX_TAGS, f"At most {MAX_TAGS} tags are allowed")
+    tags = []
+    seen = {}
+    for item in raw_tags:
+        expect(isinstance(item, str) and bool(item.strip()), "Each tag must be a non-empty string")
+        key = item.strip().lower()
+        canonical = TAG_LOOKUP.get(key)
+        expect(
+            canonical is not None,
+            f"Unknown tag {item!r}; allowed tags: {', '.join(CANONICAL_TAGS)}",
+        )
+        if canonical in seen:
+            raise ValueError(
+                f"Duplicate tag {item!r} and {seen[canonical]!r} both normalize to {canonical!r}"
+            )
+        seen[canonical] = item
+        tags.append(canonical)
+    return tags
+
+
+def validate_permission_reasons(raw_reasons, declared_permissions):
+    expect(isinstance(raw_reasons, dict), "permission_reasons must be a table of permission = reason")
+    declared = set(declared_permissions)
+    reasons = {}
+    for perm, reason in raw_reasons.items():
+        expect(isinstance(perm, str) and perm in PERMISSIONS, f"Unknown permission in permission_reasons: {perm}")
+        expect(perm in declared, f"permission_reasons names undeclared permission: {perm}")
+        expect(isinstance(reason, str), f"Permission reason for {perm} must be a string")
+        expect(
+            not any(ord(c) < 32 or 127 <= ord(c) <= 159 or c in BIDI_CHARS for c in reason),
+            f"Permission reason for {perm} contains disallowed control or bidi characters",
+        )
+        trimmed = reason.strip()
+        expect(bool(trimmed), f"Permission reason for {perm} must not be empty")
+        expect(
+            len(trimmed) <= MAX_REASON_CHARS,
+            f"Permission reason for {perm} exceeds {MAX_REASON_CHARS} characters",
+        )
+        reasons[perm] = trimmed
+    return reasons
+
+
 def release_notes(folder, info):
     path = folder / "release.toml"
-    notes = tomllib.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
-    expect(notes.keys() <= {"tier", "changelog"}, f"Unknown release.toml field in {folder}")
+    if path.exists() or path.is_symlink():
+        expect(
+            not linked(folder, "release.toml") and path.is_file(),
+            f"release.toml must be a regular file in {folder}",
+        )
+        expect(path.stat().st_size <= MAX_MANIFEST, f"release.toml exceeds size limit: {path}")
+        notes = tomllib.loads(path.read_text(encoding="utf-8"))
+    else:
+        notes = {}
+    expect(
+        notes.keys() <= {"tier", "changelog", "picture", "tags", "permission_reasons"},
+        f"Unknown release.toml field in {folder}",
+    )
     visual = any(p.startswith("visual.") for p in info["permissions"])
     gameplay = any(p not in {"config", "ui"} and not p.startswith("visual.") for p in info["permissions"])
+    extras = {}
+    if "picture" in notes:
+        extras["picture"] = validate_picture(folder, notes["picture"])
+    if "tags" in notes:
+        tags = validate_tags(notes["tags"])
+        if tags:
+            extras["tags"] = tags
+    if "permission_reasons" in notes:
+        reasons = validate_permission_reasons(notes["permission_reasons"], info["permissions"])
+        if reasons:
+            extras["permission_reasons"] = reasons
     return {
         "tier": notes.get("tier", "visual" if visual and not gameplay else "gameplay"),
         "changelog": notes.get("changelog", ""),
-    }
+    }, extras
 
 
 def build_wasm(folder, target):
@@ -414,7 +597,64 @@ def linked(folder, name):
     return False
 
 
-def package(folder, info, component, output, fnvtool):
+def _zip_entry_info(name):
+    entry = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
+    entry.create_system = 3
+    entry.external_attr = (stat.S_IFREG | 0o644) << 16
+    return entry
+
+
+def _write_zip_entry(archive, name, source, method):
+    entry = _zip_entry_info(name)
+    entry.compress_type = method
+    entry.file_size = source.stat().st_size
+    with source.open("rb") as src, archive.open(entry, "w", force_zip64=False) as dst:
+        while chunk := src.read(ZIP_CHUNK_BYTES):
+            dst.write(chunk)
+
+
+def _measure_deflated_size(source):
+    compressor = zlib.compressobj(level=zlib.Z_DEFAULT_COMPRESSION, wbits=-zlib.MAX_WBITS)
+    total = 0
+    with source.open("rb") as src:
+        while chunk := src.read(ZIP_CHUNK_BYTES):
+            total += len(compressor.compress(chunk))
+    total += len(compressor.flush())
+    return total
+
+
+def _plan_entry(name, source):
+    raw = source.stat().st_size
+    packed = _measure_deflated_size(source)
+    # Match the launcher's per-entry expansion guard, including its small-file exemption.
+    if raw > 4096 and raw > 100 * packed:
+        method, packed = zipfile.ZIP_STORED, raw
+    else:
+        method = zipfile.ZIP_DEFLATED
+    # Seekable output, no comments or descriptors. zipfile reserves a ZIP64 local
+    # header when the uncompressed file is close to the 2 GiB boundary.
+    overhead = 30 + 46 + 2 * len(name.encode("utf-8"))
+    if raw * 1.05 > zipfile.ZIP64_LIMIT:
+        overhead += 20
+    if raw > zipfile.ZIP64_LIMIT:
+        overhead += 20
+    return method, packed + overhead
+
+
+def _write_part_zip(output_path, staged, part_names, methods, limit):
+    with zipfile.ZipFile(output_path, "x", allowZip64=True) as archive:
+        for name in part_names:
+            _write_zip_entry(archive, name, staged / name, methods[name])
+    size = output_path.stat().st_size
+    expect(size <= limit, f"{output_path.name} exceeds the {limit}-byte part limit")
+    with output_path.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    return size, digest
+
+
+def package(folder, info, component, output_dir, stem, fnvtool, *, part_size=DEFAULT_PART_SIZE):
+    expect(type(part_size) is int and 1 <= part_size < GITHUB_ASSET_LIMIT,
+           "--part-size must be a positive integer below 2 GiB")
     files = {"codemod.toml": folder / "codemod.toml"}
     if info.get("runtime", "wasm") == "wasm":
         expect(component.is_file() and not component.is_symlink(), f"Missing Wasm component: {component}")
@@ -474,28 +714,8 @@ def package(folder, info, component, output, fnvtool):
         if skipped:
             print(f"Skipped assets: {', '.join(skipped)}", file=sys.stderr)
 
-    sizes = {name: source.stat().st_size for name, source in files.items()}
-
-    def largest():
-        ranked = sorted(sizes.items(), key=lambda item: (-item[1], item[0]))[:10]
-        return ", ".join(f"{name} ({size} bytes)" for name, size in ranked)
-
-    expect(
-        sum(sizes.values()) <= MAX_EXPANDED,
-        f"Archive exceeds its expanded size limit ({MAX_EXPANDED} bytes); largest files: {largest()}",
-    )
-    counted = set()
-    for name in files:
-        parts = name.split("/")
-        for i in range(1, len(parts) + 1):
-            counted.add("/".join(parts[:i]).lower())
-    expect(
-        len(counted) <= MAX_FILES,
-        f"Archive has too many paths (limit {MAX_FILES}); largest files: {largest()}",
-    )
-
-    total = 0
     names = {}
+    expanded_bytes = 0
     with tempfile.TemporaryDirectory() as directory:
         staged = Path(directory)
         for name, source in sorted(files.items()):
@@ -508,26 +728,64 @@ def package(folder, info, component, output, fnvtool):
                 value = (path, i == len(parts))
                 expect(key not in names or names[key] == value, f"Archive path collision: {path}")
                 names[key] = value
-            expect(len(names) <= MAX_FILES, "Archive has too many paths")
-            total += source.stat().st_size
-            expect(total <= MAX_EXPANDED, "Archive exceeds its expanded size limit")
+            file_size = source.stat().st_size
+            if file_size > ENGINE_MAX_PACKAGE_FILE:
+                print(
+                    f"Warning: {name} is {file_size} bytes, which exceeds the engine's 64 MiB read-package-file limit.",
+                    file=sys.stderr,
+                )
+            expanded_bytes += file_size
             dest = staged / name
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source, dest)
         if fnvtool is not None:
             # --game-files refuses a package that holds any of the game's own files.
             subprocess.run([str(fnvtool), "codemod", "check", str(staged), "--game-files"], check=True)
-        with zipfile.ZipFile(output, "x") as archive:
-            for name in sorted(files):
-                entry = zipfile.ZipInfo(name)
-                entry.create_system = 3
-                entry.external_attr = (stat.S_IFREG | 0o644) << 16
-                archive.writestr(entry, (staged / name).read_bytes(), compress_type=zipfile.ZIP_DEFLATED)
-    size = output.stat().st_size
-    expect(size <= MAX_DOWNLOAD, f"ZIP exceeds the 32 MiB download limit; largest files: {largest()}")
-    with output.open("rb") as stream:
-        digest = hashlib.file_digest(stream, "sha256").hexdigest()
-    return size, digest
+
+        path_count = len(names)
+        sorted_names = sorted(files)
+        part1_limit = min(LEGACY_MAX_DOWNLOAD, part_size)
+        part1_name = f"{stem}.zip"
+        part1_path = output_dir / part1_name
+
+        # Measure each entry once before emitting any parts. Never build a trial
+        # multi-GiB archive or split a file across independently readable ZIPs.
+        methods = {}
+        part_groups = [[]]
+        limit = part1_limit
+        used = 22  # End of central directory.
+        for name in ["codemod.toml", *(n for n in sorted_names if n != "codemod.toml")]:
+            methods[name], size = _plan_entry(name, staged / name)
+            group = part_groups[-1]
+            # A ZIP64 trailer and locator are needed past 65535 entries.
+            trailer = 76 if len(group) == zipfile.ZIP_FILECOUNT_LIMIT else 0
+            if group and used + size + trailer > limit:
+                group = []
+                part_groups.append(group)
+                used, trailer, limit = 22, 0, part_size
+            expect(used + size + trailer <= limit,
+                   f"{name} cannot fit in a {limit}-byte ZIP part. Split the file or raise --part-size.")
+            group.append(name)
+            used += size + trailer
+
+        if len(part_groups) == 1:
+            # Keep the original member order and hashes for small packages.
+            size, digest = _write_part_zip(part1_path, staged, sorted_names, methods, part1_limit)
+            large = expanded_bytes > LEGACY_MAX_EXPANDED or path_count > LEGACY_MAX_FILES
+            return size, digest, None, expanded_bytes if large else None
+
+        p1_size, p1_digest = _write_part_zip(part1_path, staged, part_groups[0], methods, part1_limit)
+        extra_parts = []
+        for idx, group in enumerate(part_groups[1:], start=2):
+            p_name = f"{stem}.part{idx}.zip"
+            expect(token(p_name, 180), f"Part asset name is too long: {p_name}")
+            p_size, p_digest = _write_part_zip(output_dir / p_name, staged, group, methods, part_size)
+            extra_parts.append({
+                "filename": p_name,
+                "sha256": p_digest,
+                "size_bytes": p_size,
+            })
+        return p1_size, p1_digest, extra_parts or None, expanded_bytes
 
 
 def history_for(old, current):
@@ -537,7 +795,12 @@ def history_for(old, current):
     versions[0].pop("id")
     versions[0].pop("previous_versions", None)
     if versions[0]["version"] == current["version"]:
-        expect(versions[0]["sha256"] == current["sha256"], "Package changed without a version bump")
+        expect(
+            versions[0]["sha256"] == current["sha256"]
+            and versions[0].get("parts") == current.get("parts")
+            and versions[0].get("expanded_bytes") == current.get("expanded_bytes"),
+            "Package changed without a version bump",
+        )
         return versions[1:]
     return versions
 
@@ -560,13 +823,16 @@ def load_previous(path, repo):
     return {entry["id"]: entry for entry in old["mods"]}
 
 
-def generate(root, output, repo, tag, timestamp, *, build=False, fnvtool=None, previous=None):
+def generate(root, output, repo, tag, timestamp, *, build=False, fnvtool=None, previous=None,
+             part_size=DEFAULT_PART_SIZE):
     expect(repo_name(repo), "Expected a GitHub owner/repo")
     expect(token(tag, 128), "Tag must use ASCII letters, digits, dots, underscores or hyphens")
     directories = sorted(p for p in (root / "mods").iterdir() if p.is_dir() and not p.name.startswith("."))
     expect(directories, "Add at least one mod under mods/<id>")
     mods = []
+    extras_mods = {}
     checksums = []
+    staged_assets = set()
     earlier = load_previous(previous, repo)
     expect(not output.exists(), f"Choose a new output directory: {output}")
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -577,23 +843,60 @@ def generate(root, output, repo, tag, timestamp, *, build=False, fnvtool=None, p
             expect(not folder.is_symlink(), f"Mod directories must be regular directories: {folder}")
             info = manifest(folder)
             id_ = info.pop("id")
-            notes = release_notes(folder, info)
-            key = f"{id_}-{info['version'].replace('+', '_')}.zip"
+            notes, raw_extras = release_notes(folder, info)
+            stem = f"{id_}-{info['version'].replace('+', '_')}"
+            key = f"{stem}.zip"
             expect(token(key, 180), f"Release asset name is too long for {id_}")
+            expect(key.lower() not in staged_assets, f"Duplicate release asset: {key}")
+            staged_assets.add(key.lower())
             if info.get("runtime", "wasm") == "wasm":
                 component = build_wasm(folder, Path(tmp) / "target") if build else folder / info["component"]
             else:
                 component = None
-            size, digest = package(folder, info, component, staged / key, fnvtool)
+            size, digest, extra_parts, expanded_bytes = package(
+                folder, info, component, staged, stem, fnvtool, part_size=part_size
+            )
             current = {
                 **info, **notes, "tag": tag, "size_bytes": size, "sha256": digest,
                 "download_url": f"https://github.com/{repo}/releases/download/{tag}/{key}",
             }
+            if expanded_bytes is not None:
+                current["expanded_bytes"] = expanded_bytes
+            checksums.append(f"{digest}  {key}\n")
+            if extra_parts is not None:
+                for part in extra_parts:
+                    p_name = part["filename"]
+                    expect(p_name.lower() not in staged_assets, f"Duplicate release asset: {p_name}")
+                    staged_assets.add(p_name.lower())
+                    checksums.append(f"{part['sha256']}  {p_name}\n")
+                current["parts"] = extra_parts
             entry = {"id": id_, **current}
             if history := history_for(earlier.get(id_), current):
                 entry["previous_versions"] = history
             mods.append(entry)
-            checksums.append(f"{digest}  {key}\n")
+
+            mod_extras = {}
+            if "picture" in raw_extras:
+                pic_bytes, pic_ext = raw_extras["picture"]
+                pic_asset = f"{id_}-{info['version'].replace('+', '_')}{pic_ext}"
+                expect(token(pic_asset, 180), f"Picture release asset name is too long for {id_}")
+                expect(pic_asset.lower() not in staged_assets, f"Duplicate release asset: {pic_asset}")
+                staged_assets.add(pic_asset.lower())
+                (staged / pic_asset).write_bytes(pic_bytes)
+                pic_sha = hashlib.sha256(pic_bytes).hexdigest()
+                checksums.append(f"{pic_sha}  {pic_asset}\n")
+                mod_extras["picture"] = {
+                    "tag": tag,
+                    "url": f"https://github.com/{repo}/releases/download/{tag}/{pic_asset}",
+                    "sha256": pic_sha,
+                    "size_bytes": len(pic_bytes),
+                }
+            if "tags" in raw_extras:
+                mod_extras["tags"] = raw_extras["tags"]
+            if "permission_reasons" in raw_extras:
+                mod_extras["permission_reasons"] = raw_extras["permission_reasons"]
+            if mod_extras:
+                extras_mods[id_] = mod_extras
 
         generated_at = datetime.fromtimestamp(timestamp, timezone.utc).strftime(TIME)
         catalog = {
@@ -604,6 +907,15 @@ def generate(root, output, repo, tag, timestamp, *, build=False, fnvtool=None, p
         index = json.dumps(catalog, sort_keys=True, ensure_ascii=False, indent=2) + "\n"
         expect(len(index.encode("utf-8")) <= MAX_METADATA, "Index exceeds its size limit")
         (staged / "codemods-index.json").write_text(index, encoding="utf-8", newline="\n")
+        if extras_mods:
+            extras_doc = {
+                "schema_version": 1,
+                "repo": repo,
+                "mods": extras_mods,
+            }
+            extras_text = json.dumps(extras_doc, sort_keys=True, ensure_ascii=False, indent=2) + "\n"
+            expect(len(extras_text.encode("utf-8")) <= MAX_METADATA, "Extras index exceeds its size limit")
+            (staged / "codemods-extras.json").write_text(extras_text, encoding="utf-8", newline="\n")
         (staged / "SHA256SUMS.txt").write_text("".join(checksums), encoding="ascii", newline="\n")
         staged.rename(output)
 
@@ -618,12 +930,18 @@ def main():
     parser.add_argument("--build", action="store_true", help="Build each Cargo component before packaging")
     parser.add_argument("--fnvtool", type=Path, help="Check each staged package with this M1-compatible executable")
     parser.add_argument("--previous", type=Path, help="Copy version history from this repository's previous index")
+    parser.add_argument(
+        "--part-size",
+        type=int,
+        default=DEFAULT_PART_SIZE,
+        help="Target maximum size in bytes for Parts 2+ when splitting large packages (default: 1.9 GiB)",
+    )
     args = parser.parse_args()
     if args.build and args.fnvtool is None:
         parser.error("--build requires --fnvtool")
     try:
         generate(args.root.resolve(), args.output.resolve(), args.repo, args.tag, args.timestamp,
-                 build=args.build, fnvtool=args.fnvtool, previous=args.previous)
+                 build=args.build, fnvtool=args.fnvtool, previous=args.previous, part_size=args.part_size)
     except (OSError, ValueError, OverflowError, subprocess.CalledProcessError, zlib.error) as error:
         parser.exit(1, f"{error}\n")
 

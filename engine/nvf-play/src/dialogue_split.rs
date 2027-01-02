@@ -314,7 +314,7 @@ fn resolve(
                                     }
                                 }
                             } else if (appearance.theme==Theme::SplitPanel || device_presented) && camera.viewport.is_none() {
-                                let actor=conv.through.unwrap_or(conv.actor);
+                                let actor=crate::dialogue::speaker_form(game).unwrap_or(conv.actor);
                                 let volume=phys.as_ref().and_then(|p|p.world.actor_volume(actor.0)).map(|v|(v.feet,v.height));
                                 let reference=sim.as_ref().and_then(|s|s.world.peek(actor).map(|r|r.pos).or_else(||s.refs.get(actor).map(|r|r.pos)));
                                 let point=if conv.through.is_some() {reference}else {

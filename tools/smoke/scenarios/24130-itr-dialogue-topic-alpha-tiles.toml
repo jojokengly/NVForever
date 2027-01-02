@@ -1,0 +1,20 @@
+[[scenario]]
+name = "itr-dialogue-topic-alpha-tiles"
+source = "docs/spec-notes/ext-itr.md §8 (SetDialogueTopicEntryAlpha), #10691"
+note = "Registers an ITR:OnDialogueMenuBuild handler that dims row 0 to alpha 64 via SetDialogueTopicEntryAlpha, talks to Sunny Smiles with DialogMenu tiles on, and captures itr_alpha_tiles.png"
+areas = ["ui", "dialogue", "scripts"]
+paths = [
+  "crates/fnv-extender/src/nvse_itr2.rs",
+  "crates/fnv-game/src/ext_state/nvse_itr2.rs",
+  "engine/nvf-play/src/dialogue.rs",
+  "engine/nvf-play/src/dialogue_menu.rs",
+  "engine/nvf-play/src/tiles/dialog_menu.rs",
+]
+env = { NVF_PLAY_TEST_TILE_MENUS = "DialogMenu", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_CONSOLE = "5:SetEventHandler \"ITR:OnDialogueMenuBuild\" ({ref rS} => SetDialogueTopicEntryAlpha 0 64);5.2:close", NVF_PLAY_TEST_TALK = "8:SunnyRef=leave", NVF_PLAY_TEST_TALK_DELAY = "15", NVF_PLAY_TEST_SHOTS = "20:itr_alpha_tiles.png" }
+args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--hour", "12", "--size", "1280x720"]
+run_seconds = 55
+expect = [
+  { re = 'tiles: DialogMenu painted: band 1, name 1, line 0, rows [1-9]\d*', label = "the tile dialogue menu draws the choices" },
+  { text = "test aid: screenshot itr_alpha_tiles.png", label = "screenshot captured while choices are visible" },
+  { re = 'ui: dropped DialogMenu', label = "the conversation ends cleanly" },
+]

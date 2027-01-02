@@ -11,18 +11,30 @@ The event page gives these events no first argument and names only the second: t
 (`OnLockBroken`, `OnLockpickSuccess`, `OnLockpickBroken`), the terminal
 (`OnTerminalHacked`, `OnTerminalHackFailed`), and for `OnRepair` the repaired inventory
 item, then the repairer and the repair kind (0 normal, 1 vendor), "four arguments"
-[documented: NVSE Event Handling]. Ours since #9045 [hypothesis: as `OnApplyIMOD`, whose
-handler's one parameter was seen to be the modifier]:
+[documented: NVSE Event Handling].
 
-- each passes the named thing as the handler's **first** parameter (the lock and terminal
-  events one argument, `OnRepair` three: item, repairer, kind), and `"first"`/`1::`
-  filters it;
-- `OnLockpickSuccess` runs once the lock is unlocked and the XP given, for a picked lock
-  only: a lock **forced open** runs nothing;
-- `OnLockBroken` runs once forcing has broken the lock (GetLocked 2); the bobby pin that
-  goes with it runs no `OnLockpickBroken`;
-- `OnLockpickBroken` runs after the pin left the inventory; a practice lock
-  (`ShowLockPickMenu`) runs nothing;
+## Lock observations
+
+[observed: 2026-12-27, original FNV 1.4.0.525, xNVSE 6.4.9, isolated read-only
+script probes, full plugin versions, load order and sequences in
+[ext-showoff.md §15](../../spec-notes/ext-showoff.md#15-showoffonlockpickmenuclose)]
+The lock reference was the first argument. Manual and forced opens both sent
+`OnLockpickSuccess` after unlock (forced 3/3). `OnLockpickBroken` saw one pin
+inside the handler and zero immediately afterwards (3/3). Failed forcing sent
+`OnLockBroken` without a pin-break event, with GetLocked 2 at menu close.
+
+One failed force starting with one pin still showed one after `OnLockBroken`.
+Repeat before changing consumption. [design] Retain the existing pin loss covered
+by the force unit test and the floor-safe smoke scenario.
+
+## Still open
+
+[hypothesis] Verify the following separately:
+
+- filter positions, XP ordering, forced XP and statistics, lock state inside
+  `OnLockBroken` and practice suppression of xNVSE lock events;
+- the terminal and repair handlers take the named thing first (terminal alone,
+  or item, repairer, kind);
 - the terminal events run after the access and the XP are settled;
 - `OnRepair` runs after the condition (and the vendor's caps) changed; its item is the
   extender's inventory reference to the item's kind in the player's inventory; for a

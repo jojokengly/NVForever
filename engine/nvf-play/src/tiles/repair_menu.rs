@@ -31,6 +31,7 @@
 //! - **The words** (repair.md §5.1, each with its source): the file's settings, a record's name, a
 //!   number, and the one line of NVForever's own, [`CHOOSE_WORDS`].
 
+use fnv_extender::traits::*;
 use super::draw::{FontKit, Look, Piece};
 use super::input::{frame_keys, log_report, Devices};
 use super::item_menu::{on, set};
@@ -413,6 +414,7 @@ fn write(ui: &mut Ui, s: &Shown, w: &mut Written) {
     set(ui, REPAIR, "target", on(!s.choose));
     set(ui, CANCEL, "visible", on(true));
     set(ui, CANCEL, "target", on(true));
+    super::key_hints::show_key_at(ui, CANCEL);
     set(ui, CANCEL, "_PCButtonText", Value::Str(s.cancel_hint.clone()));
 }
 
@@ -496,7 +498,8 @@ pub fn usable(ui: &Ui, menu: TileId, tiles: &RepairTiles, pieces: &[Piece]) -> R
 }
 
 /// [`usable`] for a page of one list's `rows` (their words the child `row_text`) and a Cancel
-/// button `cancel`: `what` names a row's and Cancel's meaning, `clicked` what a tile stands for on
+/// button `cancel`: an empty list needs no row shown (the mod menu's with no mod, #10094);
+/// `what` names a row's and Cancel's meaning, `clicked` what a tile stands for on
 /// the page as written (the weapon mod menu's too, `super::item_mod_menu`).
 pub(super) fn usable_of<K, T: Copy + PartialEq + std::fmt::Debug>(ui: &Ui, menu: TileId, (rows, row_text): (&[RowTile<K>], &str), cancel: &str, pieces: &[Piece], what: (fn(usize) -> T, T), clicked: impl Fn(TileId) -> Option<T>) -> Result<(), String> {
     let is_text = |x: &&Piece| matches!(x.look, Look::Text { .. });
@@ -507,7 +510,7 @@ pub(super) fn usable_of<K, T: Copy + PartialEq + std::fmt::Debug>(ui: &Ui, menu:
             wanted.push(((what.0)(i), middle));
         }
     }
-    if wanted.is_empty() {
+    if wanted.is_empty() && !rows.is_empty() {
         return Err("no row shows whole".into());
     }
     // [design: fnv_ui::input::hit_candidates; documented: repair.md §5.1] Cancel is an image,
@@ -806,13 +809,15 @@ pub(crate) fn feed(mut script: ResMut<ScriptState>, switch: Res<TileMenus>, from
     let at = pointer.map(|p| (f64::from(p.x), f64::from(p.y)));
     let mut input = fnv_ui::input::Input {
         at,
+        held,
         press: aid_press || devices.mouse.just_pressed(MouseButton::Left),
         shift: devices.keys.pressed(KeyCode::ShiftLeft) || devices.keys.pressed(KeyCode::ShiftRight),
         ..Default::default()
     };
     let physical = frame_keys(&mut input, &devices, game, crate::pad::at_menu(codes::REPAIR));
-    let report = fnv_game::ui_input::step(game, &[menu], &input, &fnv_ui::input::no_measure);
+    let mut report = fnv_game::ui_input::step(game, &[menu], &input, &fnv_ui::input::no_measure);
     let ui = &game.ui_tree;
+    list::press_beside_marker(ui, &[menu], &input, &mut report);
     log_report(ui, &report);
     let tiles = &mut *tiles;
     if !held {
@@ -870,7 +875,8 @@ pub(crate) fn feed(mut script: ResMut<ScriptState>, switch: Res<TileMenus>, from
     // `super::stats_menu::feed`).
     let under = at.and_then(|at| fnv_ui::input::hit(ui, &[menu], at, &fnv_ui::input::no_measure)).and_then(|h| tiles.clicked(ui, h.tile));
     let under_row = if let Some(RepairTile::Row(i)) = under { tiles.row_at(i) } else { None };
-    match follow_hover(&mut state.acted, under_row, settled) {
+    // With the marker held the pointer may stray over the rows: the drag chooses none (#10129).
+    match if tiles.drag.is_some() { None } else { follow_hover(&mut state.acted, under_row, settled) } {
         Some(Some(i)) => {
             tiles.on_rows = true;
             tiles.asked = Some(i);
@@ -1333,5 +1339,20 @@ mod tests {
         assert!(!tiles.pieces.is_empty());
         let line = describe(&ui, tiles.written.shown.as_ref().unwrap());
         assert!(line.starts_with("tiles: RepairMenu drawn from tiles: 3 rows; item \"Own item\"; highlight \"Part 2\"; choose false; skill 40;"), "{line}");
+    }
+
+    /// #11231.
+    #[test]
+    fn the_key_follows_the_device_whatever_is_connected() {
+        let (mut ui, mut tiles) = (fixture(|x| {
+            let (at, end) = (x.find(r#"<text name="PCShortcutLabel">"#).unwrap(), "</text>");
+            let old = &x[at..at + x[at..].find(end).unwrap() + end.len()];
+            x.replace(old, super::super::key_hints::FIXTURE)
+        }), RepairTiles::default());
+        super::super::key_hints::assert_follows(&mut ui, |ui| ui.find_tile(CANCEL).unwrap(), ["[E]", "[B]"], |ui, device| {
+            let mut s = shown(1, true);
+            s.cancel_hint = ["[E]", "[B]"][device].into();
+            run(ui, s, &mut tiles).unwrap();
+        });
     }
 }

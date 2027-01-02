@@ -164,10 +164,15 @@ class LaunchHomeTests(unittest.TestCase):
     def test_the_runner_adds_only_the_listed_differences(self):
         # Every value the runner puts on a game launch beside the scenario's own is in
         # player.DIFFERENCES: the command line's switches and the environment's names.
-        receipt = self.run_child(self.launch({"NVF_PLAY_TEST_SCRIPT_MENUS": "0.3"}))
+        # Run from an environment with no NVF_/NVFOREVER_ names of its own: the runner passes
+        # the shell's through, and CI's smoke step sets NVF_SMOKE_BASE (#7978), which the
+        # runner did not add.
+        own = {k: v for k, v in os.environ.items() if not k.startswith(("NVF_", "NVFOREVER_"))}
+        with unittest.mock.patch.dict(os.environ, own, clear=True):
+            receipt = self.run_child(self.launch({"NVF_PLAY_TEST_SCRIPT_MENUS": "0.3"}))
         listed = " ".join(what for what, _ in player.DIFFERENCES)
         added_env = set(receipt["env"]) - {"NVF_PLAY_TEST_SCRIPT_MENUS", "NVFOREVER_HOME"}
-        self.assertEqual(added_env, {runner.MUTE, runner.FROM_SCRIPTS})
+        self.assertEqual(added_env, {runner.MUTE, runner.FROM_SCRIPTS, runner.FIXED_ROLLS})
         for name in added_env:
             self.assertIn(name, listed)
         switches = [a for a in receipt["argv"] if a.startswith("--") and a != "--play"]
@@ -181,7 +186,7 @@ class LaunchHomeTests(unittest.TestCase):
     def test_the_aids_named_in_the_list_exist(self):
         listed = " ".join(what + " " + why for what, why in player.DIFFERENCES)
         set_here = set(re.findall(r"\b(NVF_PLAY_[A-Z_]+)=", listed))
-        self.assertEqual(set_here, {runner.MUTE, runner.FROM_SCRIPTS})
+        self.assertEqual(set_here, {runner.MUTE, runner.FROM_SCRIPTS, runner.FIXED_ROLLS})
         for prefix in runner.AID_PREFIXES:
             self.assertIn(prefix, listed)
 

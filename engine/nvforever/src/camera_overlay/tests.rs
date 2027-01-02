@@ -11,7 +11,7 @@ use crate::camera_overlay::{
 use crate::nif_attachments::{self, AttachedNode, Owned, State as AttachState};
 use bevy::camera::visibility::RenderLayers;
 use bevy::window::PrimaryWindow;
-use fnv_game::nvse_jg_nif::CAMERA_OVERLAY_PRE_IS;
+use fnv_extender::nvse_jg_nif::CAMERA_OVERLAY_PRE_IS;
 use fnv_game::{game::RunCtx, Game, GameConfig};
 use fnv_script::{vm::XVal, FunctionTable};
 use fnv_sim::{FormStore, RefTable};
@@ -387,7 +387,7 @@ fn sys_mirror(
 fn harness() -> (App, OverlayFiles, Entity, Entity) {
     let files = OverlayFiles::new();
     let src: &'static Source = Box::leak(Box::new(source()));
-    let game = Game::new(
+    let game = fnv_extender::new_game(
         &src.data,
         fnv_sim::World::new(&src.forms, &src.refs, Default::default()),
         GameConfig {
@@ -818,7 +818,7 @@ fn pre_ui_overlay_activates_with_content_hides_on_loading_resizes_and_cleans_on_
 
     // Replacing Game (save load / new session) cleanly tears down all overlay entities.
     let src: &'static Source = Box::leak(Box::new(source()));
-    let fresh = Game::new(
+    let fresh = fnv_extender::new_game(
         &src.data,
         fnv_sim::World::new(&src.forms, &src.refs, Default::default()),
         GameConfig {
@@ -918,7 +918,7 @@ fn attached_overlay_particle_consumer_reads_mutates_and_isolates_from_placed_sys
 
     // Seed two distinct live ParticleSystemDefs sharing the same name "OverlayEmitter":
     // one owned by the attached overlay entity, one owned by the placed reference.
-    let make_def = |rate: f32, life: f32| ParticleSystemDef {
+    let make_def = |rate: f32, life: f32| ParticleSystemDef { alpha_twice: false,
         name: "OverlayEmitter".into(),
         max: 32,
         material: Handle::default(),

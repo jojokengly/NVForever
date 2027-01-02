@@ -653,6 +653,13 @@ Lab comparator: **keyed** on `grid` for `/cells` (all fields, float tolerance 1e
   an exterior cell). With `--at`: `at`, the marker, set, layers and files chosen there
   at `--hour` (default 12), the background loop and the sound markers in reach
   (docs/spec-notes/audio.md §4–6).
+- `world sound-files [--flags F] [--channels C]` → `fnv.world.sound_files/1`: `sounds`,
+  the count of SOUN records by 2D flags (`neither`, `2d`, `2d_radius`, `both`), channels of
+  their files (`mono`, `stereo`, `mixed`, `missing`) and way of playing (`loop`, `random`,
+  `once`); `listed`, the records asked for (by default the stereo and mixed ones with
+  neither flag), each with the record fields that name it and the references that place
+  those; `listed_by_use`, the same by way of playing and field. Scripts' text and nested
+  leveled placements are not followed (docs/spec-notes/audio.md §15.6).
 - `world radio [--functions F]` → `fnv.world.radio/1`: `counts` (talking activators by
   header flags, placed station references by broadcast range, receivers by script, the
   stations' lines and song files, stations on the Pip-Boy), `stations` (with `on_pipboy`
@@ -730,7 +737,7 @@ and reports the intro chain's coverage (scripts.md §7).
 # Dialogue (Layer 6, steps D1 and D2)
 
 `fnvtool dialogue topics` (`fnv.dialogue.topics/1`), `dialogue lines`
-(`fnv.dialogue.lines/1`) and `dialogue talk` (`fnv.dialogue.actions/1` →
+(`fnv.dialogue.lines/1`), `dialogue said-for` (`fnv.dialogue.said-for/1`) and `dialogue talk` (`fnv.dialogue.actions/1` →
 `fnv.dialogue.trace/1`: a scripted conversation run headless) are defined in
 docs/spec-notes/dialogue.md §8. Texts are game data and are printed only with `--text`.
 
@@ -862,6 +869,7 @@ Their JSON layouts are defined by the code and the spec notes named; `fnvtool <g
 | `actor gestures` | `fnv.actor.gestures/1` | talking and listening gestures picked from the IDLE tree (spec-notes/idles.md §12) |
 | `actor detect` | `fnv.actor.detect/1` | one actor's detection numbers against a target at several distances (design/detection.md §4) |
 | `actor creator` | `fnv.actor.creator/1` | the character creator's races, hairs, eyes, faces, beards, colours and named FaceGen sliders (spec-notes/character-creator.md §7) |
+| `actor facegen-maps` | `fnv.actor.facegen_maps/1` | the computed FaceGen colour offsets against the game's own colour maps per NPC, by number of modes added (spec-notes/actors.md §4.5) |
 | `actor creature-weapons` | `fnv.actor.creature_weapons/1` | every weapon each placed creature base can carry and whether it is drawn (spec-notes/actors.md §10.4) |
 | `actor tri` | `fnv.actor.tri/1` | FaceGen `.tri` morph labels and whether each matches its model's vertices |
 | `combat fx` | `fnv.combat.fx/1` | a weapon's sounds, casing, projectile and explosion sounds, and impacts by material |

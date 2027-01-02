@@ -9,6 +9,7 @@ mod ai_choice;
 mod ai_cmd;
 mod ai_packages;
 mod ai_run;
+mod ai_ways;
 mod actor_furniture;
 mod actor_locomotion;
 mod actor_tri;
@@ -21,6 +22,7 @@ mod actor_values;
 mod actor_aid;
 mod actor_chargen;
 mod actor_creator;
+mod actor_facegen_maps;
 mod actor_weapons;
 mod actor_cmd;
 mod bsa_cmd;
@@ -51,6 +53,7 @@ mod phys_cmd;
 mod quest_sweep;
 mod save_cmd;
 mod script_cmd;
+mod script_empty_refs;
 mod sim_cmd;
 mod source;
 mod ui_cmd;
@@ -58,7 +61,9 @@ mod voice_cmd;
 mod world_alt_textures;
 mod world_audio;
 mod world_posed_clutter;
+mod world_posed_corpses;
 mod world_radio;
+mod world_sound_files;
 mod world_terminals;
 mod world_cmd;
 
@@ -396,6 +401,24 @@ pub enum ActorCmd {
         lo: LoadOrderArgs,
         #[arg(long)]
         schema: PathBuf,
+    },
+    /// The FaceGen colour offsets computed from the `.egt` files against the game's own
+    /// ready-made colour maps per NPC (docs/spec-notes/actors.md §4.5): the error for each
+    /// count of modes added and each mode's share in the maps (fnv.actor.facegen_maps/1).
+    FacegenMaps {
+        #[command(flatten)]
+        lo: LoadOrderArgs,
+        #[arg(long)]
+        schema: PathBuf,
+        /// Compare the body maps instead of the face maps.
+        #[arg(long)]
+        body: bool,
+        /// Compare every n-th texel each way.
+        #[arg(long, default_value_t = 4)]
+        stride: usize,
+        /// List every NPC, not the 20 worst.
+        #[arg(long)]
+        per_npc: bool,
     },
     /// What the appearance loaders read, with observational statistics on templates,
     /// skeletons, races and FaceGen data (fnv.actor.forms/1).
@@ -773,6 +796,19 @@ pub enum WorldCmd {
         #[arg(long, default_value_t = 12.0)]
         hour: f32,
     },
+    /// Sound records by their 2D flags and their files' channels (fnv.world.sound_files/1),
+    /// with what names each and how many references place it; by default the list holds the
+    /// stereo ones with neither flag (docs/spec-notes/audio.md §15.6).
+    SoundFiles {
+        #[command(flatten)]
+        w: WorldArgs,
+        /// List the sounds with these 2D flags.
+        #[arg(long, value_parser = ["neither", "2d", "2d_radius", "both"])]
+        flags: Option<String>,
+        /// List the sounds whose files are so.
+        #[arg(long, value_parser = ["mono", "stereo", "mixed", "missing"])]
+        channels: Option<String>,
+    },
     /// Radios (fnv.world.radio/1): radio stations (talking activators), their placed
     /// references and broadcast range, the receivers (activators naming a station) and
     /// the lines their quests give them (docs/spec-notes/radio.md).
@@ -808,6 +844,18 @@ pub enum WorldCmd {
     /// Every placed reference whose model is ragdoll-like or which carries XRGD, with the
     /// branch NVForever takes (fnv.world.posed_clutter/1; dead-on-spawn.md §5.2).
     PosedClutter {
+        #[command(flatten)]
+        w: WorldArgs,
+        /// NIF schema directory (default: `<schema>/../nif`).
+        #[arg(long)]
+        nif_schema: Option<PathBuf>,
+        /// Leave out the per-reference rows (summary counts only).
+        #[arg(long)]
+        summary: bool,
+    },
+    /// Every placed actor with a stored pose (XRGD) and how well its reading fits the
+    /// skeleton's joints (fnv.world.posed_corpses/1; dead-on-spawn.md §5).
+    PosedCorpses {
         #[command(flatten)]
         w: WorldArgs,
         /// NIF schema directory (default: `<schema>/../nif`).
@@ -1229,6 +1277,8 @@ fn init_logging() {
 
 fn main() -> ExitCode {
     crash_report::install();
+    // The headless runner (`fnv_game::runner`) makes its games without them.
+    fnv_extender::install();
     // `--mo2-profile <dir>` becomes the profile's plugins as full paths (mo2_args).
     let args = match mo2_args::expand(std::env::args_os().collect()) {
         Ok(a) => a,

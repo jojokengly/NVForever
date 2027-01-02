@@ -19,6 +19,7 @@ untimed = [
   "NVF_PLAY_TEST_RAGDOLL_FAIL",
   "NVF_PLAY_TEST_RAGDOLL_PROBE",
   "NVF_PLAY_TEST_DEATH_RECOVERY",
+  "NVF_PLAY_TEST_BODY_SHAPES",
 ]
 # Test aids whose value is a list of timed items (`<seconds>:<what>`), joined with sep.
 [timed.NVF_PLAY_TEST_SCRIPT]
@@ -107,6 +108,15 @@ cmd = ["cargo", "deny", "--manifest-path", "engine/Cargo.toml", "check", "licens
 name = "engine cargo test"
 paths = ["engine/", "crates/", "Cargo.toml", "schemas/"]
 cmd = ["cargo", "test", "--release", "--locked"]
+cwd = "engine"
+
+# The vendored gilrs crate's unit tests (NVForever's patches, engine/vendor/README.md): a
+# patched dependency, not a workspace member, so the plain `cargo test` above leaves it
+# out (#8773). CI's engine job.
+[[check]]
+name = "vendored gilrs tests"
+paths = ["engine/vendor/gilrs/", "engine/Cargo.toml", "engine/Cargo.lock"]
+cmd = ["cargo", "test", "--release", "--locked", "-p", "gilrs", "--lib"]
 cwd = "engine"
 
 # nvforever's library unit tests, left out of the plain `cargo test` above (`test = false`,

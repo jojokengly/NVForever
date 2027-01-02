@@ -1,0 +1,20 @@
+[[scenario]]
+name = "body-shapes-after-swim"
+source = "#9547 (player report, 0.10.1): the armour flickers while walking in third person after swimming across a river, with Performance sun shadows and occlusion culling on. Performance held the nearest sun shadow map every other frame until #9191; this run says whether it is held while walking, and whether any shape of the body was left out of a frame"
+note = "in from the Boulder Beach shore as wade-in-swim, back out, third person at 24 s, then along the shore with three changes of armour (metal armour, NCR fatigues, the Vault 21 jumpsuit). The lines `body shapes: shape …` name a shape left out, why and for how long (engine/nvforever/src/body_shapes.rs)"
+areas = ["player-body", "graphics"]
+paths = ["engine/nvforever/src/body_shapes.rs", "engine/nvforever/src/player_body.rs", "engine/nvforever/src/gpu_occlusion.rs", "engine/nvforever/src/shadow_rate.rs", "engine/nvf-assets/src/actor.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_UNSEEN = "1", NVF_PLAY_TEST_BODY_SHAPES = "1", NVF_OCCLUSION_CULLING = "1", NVF_PLAY_TEST_MOVE = "10:1:0,50:0:0", NVF_PLAY_TEST_LOOK = "15:270:-5,30:0:-5,36:180:-5,42:0:-5,47:180:-5", NVF_PLAY_TEST_CONTROL = "24:view,28:equip=0003307F,34:equip=0010D2CD,40:equip=00104184" }
+args = ["--play", "--pos=56992,37536,2745", "--heading", "90", "--hour", "12", "--no-voice", "--no-messages", "--sun-shadows=performance"]
+run_seconds = 53
+expect = [
+  "player: starts swimming at",
+  "player: stops swimming at",
+  { re = 'occlusion culling: on for the main camera', label = "occlusion culling on, as the player had it" },
+  { re = 'body shapes: summary: \d+ frames in third person, (?P<n>\d+) of them walking, ', range = [200, 1000000], label = "the body walks in third person for a good part of the run" },
+  { re = 'body shapes: summary: .* (?P<n>\d+) swims, ', range = [1, 100], label = "after a swim" },
+  { re = 'body shapes: summary: .* (?P<n>\d+) bodies; ', range = [4, 100], label = "the body built anew for each armour" },
+  { re = 'body shapes: summary: .*shapes left out and back (?P<n>\d+) times', range = [0, 0], label = "no shape of the body is left out of a frame and drawn again" },
+  { re = 'body shapes: summary: .*the arms of first person drawn too in (?P<n>\d+) frames', range = [0, 0], label = "the first-person arms are not drawn beside the body" },
+  { re = 'body shapes: summary: .*nearest sun shadow map held in (?P<n>\d+) frames walking', range = [0, 0], label = "the nearest sun shadow map is drawn in every frame (#9191)" },
+]

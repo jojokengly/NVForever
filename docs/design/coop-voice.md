@@ -48,7 +48,7 @@ pub const VOICE_FRAME_MAX: usize = 512;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VoiceFrame { pub player: u8, pub seq: u16, pub data: Vec<u8> }
 
-/// (nvf_play::coop_voice) Written by nvf-play for each encoded frame of the local player's microphone.
+/// (nvf_play::coop_voice) Written by nvf-coop-voice for each encoded frame of the local player's microphone.
 /// The lane numbers it (`seq`) and stamps the local id; frames over the maximum are dropped.
 #[derive(Message, Clone, Debug)]
 pub struct VoiceOut { pub data: Vec<u8> }
@@ -65,7 +65,7 @@ Single player is unchanged. The audio half decides who hears whom (distance, rev
 
 ## Audio
 
-The audio half is `engine/nvf-play/src/coop_voice/`. Every number is NVForever's own [design]; the
+The audio half is `engine/nvf-coop-voice/src/`. Every number is NVForever's own [design]; the
 original has no voice chat, and nothing here is read from it.
 
 - **Off by default.** Voice Chat starts off; with it off the microphone is never opened and nothing
@@ -77,12 +77,19 @@ original has no voice chat, and nothing here is read from it.
   channel (12 frames); a frame the game is too slow to take is dropped. [design]
 - **Level meter**: the frame's level (root mean square) on a square-root scale, rising at once and
   falling 4% a frame (about a second to empty). The Input Device row's note shows it. [design]
-- **Codec** (`codec.rs`): Opus through `unsafe-libopus` ([dependencies](dependencies.md)): 48 kHz mono, 20 ms
+- **Codec** (`codec.rs`): Opus through vendored `opus-rs` (`#![forbid(unsafe_code)]`, #9995; [dependencies](dependencies.md)): 48 kHz mono, 20 ms
   (960-sample) frames, voice tuning, 24 kbit/s, variable bit rate, in-band FEC on with 10%
   expected loss, complexity 5. A frame is about 40 to 100 bytes, always under the lane's 512. [design]
 - **Talk modes** (`talk.rs`): **Push to Talk** sends while the control "Voice: Push to Talk" is held;
   it starts bound to B: its natural key V is the original's V.A.T.S. key and a control never
-  shares its key, and B is free in the original's layout [design]; the player rebinds it under Controls. When an existing settings file with no Push to Talk line already uses B for another control, it starts unbound, so the microphone never opens on a key used for something else [design]. **Open Mic** sends while the level is over
+  shares its key, and B is free in the original's layout [design]. On a controller,
+  every rebindable input is already in use by default (docs/design/controller.md §2),
+  so Push to Talk starts unbound. Use Controls to assign a press, hold, double tap
+  or combo. Voice transmits while the resolver recognizes the binding and its
+  physical inputs remain down [design]. Split screen's second player uses its own
+  bindings and relayed controller in its own game. An existing settings file with
+  B assigned to another control and no Push to Talk line leaves Push to Talk
+  unbound [design]. **Open Mic** sends while the level is over
   the threshold (default 20% of the meter) and for 10 more frames (200 ms) after. Mic Volume
   multiplies the sound before both the meter and the gate: 50% is the device as it is, 100% twice
   that. [design]
@@ -93,7 +100,7 @@ original has no voice chat, and nothing here is read from it.
   frames held (160 ms behind) skips the oldest to catch up. A frame 32 or more ahead of the next
   one expected, or any frame after the speech ended, starts a new run. Sequence numbers are `u16`
   and wrap. [design]
-- **Playback** (`stream.rs`, `mod.rs`): a speaker who is talking, in the same place as the listener and
+- **Playback** (`stream.rs`, `lib.rs`): a speaker who is talking, in the same place as the listener and
   within the range, gets a sound at their head: `sfx::Panned` over an endless 48 kHz stream that
   plays what the tick decoded. So it goes through `audio_out` like any world sound: panned for the
   listener (`sfx::pan_gains`, the second listener of split screen too), through the room's reverb
@@ -103,7 +110,11 @@ original has no voice chat, and nothing here is read from it.
   times Voice Volume; a muted player is not played and its frames are not kept. The head is the
   puppet's head bone when known, else the feet and 125 units. A player in another cell or
   worldspace is not heard. A sound ends 1 s after its speaker stops or goes out of range.
-  Voice does not pass through walls differently: only distance and reverb shape it. [design]
+  The speaker's sound is a `sfx::SoundAt` at their head, so it goes through Sound occlusion
+  (`occlusion::occlude`, #6028) like any placed sound: with the switch on (off by default), a wall,
+  floor or closed door between the head and the nearer listener (the second one of split screen
+  too) muffles the voice (low-pass and a loss of level), following the speaker and listener as
+  they move; with it off, only distance and reverb shape it. [design]
 - **Speaking icon** (`icon.rs`): three amber bars over the head of a player who played a frame in
   the last 0.3 s, and in a corner of your own HUD while you send. [design]
 - **Test aid** `NVF_PLAY_TEST_VOICE=<file.wav>`: the file (any rate and channels, looped) is sent in
@@ -113,7 +124,7 @@ original has no voice chat, and nothing here is read from it.
 
 ## Settings
 
-The player's own rows stand on the Settings page in Gameplay, Co-op, after the name tags
+The player's own rows stand on the Settings page's Co-op tab, after the name tags
 (`crates/nvf-settings-layout`, `docs/settings-reference.md`), saved in the settings file. The host's
 Voice range counts for everyone, so it is a row of the Lobby menu's Gameplay tab
 (`nvf_play::lobby_settings`, `coop-voice-range`): kept in `coop-lobby.ini` and sent to the guests with the

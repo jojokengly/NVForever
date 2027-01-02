@@ -96,6 +96,10 @@ During Combat, read from the use's own package as `Game::package_def` gives it):
   gunmen: automatic weapons hold the trigger, others wait their semi-auto delay; aimed
   from the eyes at the chest, drawn from the muzzle. Each shot is counted on the use
   (`WeaponUse::shot`): more, a pause, or done.
+  A semi-automatic gun's next pull also waits until its shot leaves no sooner than the
+  gun's time between shots after the last one, counted over the frames its cycle runs (`Shooter::spaced`,
+  #8343) [design]: the cycle alone counts from within the frame, so after a shot in a long
+  frame the next could leave that much early.
 - **Targets** [design, #2652; `use_weapon::target_place`]: drawn actors keep their posed
   chest aim point. Any other present reference uses its current position
   (`fnv_ai::goal::place_of_ref`) plus the base OBND centre, or the position itself
@@ -129,8 +133,16 @@ During Combat, read from the use's own package as `Game::package_def` gives it):
   #5449: the owner saw TTW's Citadel initiates not shoot at their targets; our run had
   the one on `CitInitiatePracticeRifleBASE` fire its Number of Bursts 3 in the first
   seconds, then the package stayed done through its hours; the pause between rounds, the
-  next periodic choice (about 10 s), is ours]. One aimed at an actor stays done: the
-  staged shots and scripted kills run end scripts that must not repeat [design].
+  next periodic choice (about 20 s), is ours]. One aimed at an actor stays done: the
+  staged shots and scripted kills run end scripts that must not repeat [design]. Its shots do
+  go on when it is a kill not done yet: Always Hit, with damage, at an actor other than the
+  player who is there, alive and can die (not essential, no ghost, no child, not invulnerable:
+  those would be shot at without end). Chosen again (the next periodic choice, about 20 s)
+  it has its volleys once more from where it stands; its goal stays met, so no script of it runs
+  again (`Game::use_weapon_kill_unfinished`) [hypothesis, #10965: Honest Hearts' opening waits
+  for five such kills in a row, and the last package, `NVDLC02IntroWLHStageEightKillJed`, holds
+  one volley: when it missed, the White Leg stood there a ghost for good; observer check
+  10965-spent-scripted-kill].
 - A script's use comes before the combat AI (`npc_combat` skips the actor), as the shipped
   scripts call StartCombat with UseWeapon (spec note §2). ResetAI drops the use.
 - A package's use with Continue During Combat, in a combat state, keeps the combat AI

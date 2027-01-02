@@ -44,10 +44,12 @@ pub(super) fn hold_controls(
 }
 
 use fnv_sim::FormId;
-use nvf_play::{
+use nvf_codemods::{
     codemod_p2a::fnv_codemod::owned_handles::HandleToken,
     codemod_p2c::Phase2cBridge,
     codemod_p2d::Phase2dBridge,
+};
+use nvf_play::{
     phys::PhysState,
     script::{with_world, ScriptState},
     sim::SimState,
@@ -146,6 +148,8 @@ struct Selection {
 struct Grab {
     depth: f32,
     offset: Vec3,
+    origin: Vec3,
+    dir: Vec3,
 }
 impl Grab {
     fn start(ray: Ray3d, point: Vec3) -> Self {
@@ -153,11 +157,18 @@ impl Grab {
         Self {
             depth,
             offset: point - ray.get_point(depth),
+            origin: ray.origin,
+            dir: *ray.direction,
         }
     }
-    fn drag(&mut self, ray: Ray3d, wheel: f32) -> [f32; 3] {
+    fn drag(&mut self, ray: Ray3d, wheel: f32) -> Option<[f32; 3]> {
+        if wheel == 0. && ray.origin == self.origin && *ray.direction == self.dir {
+            return None;
+        }
+        self.origin = ray.origin;
+        self.dir = *ray.direction;
         self.depth = (self.depth * (wheel * 0.1).exp()).clamp(8., 20000.);
-        to_game(ray.get_point(self.depth) + self.offset)
+        Some(to_game(ray.get_point(self.depth) + self.offset))
     }
 }
 #[derive(Default, Resource)]
@@ -474,7 +485,7 @@ pub(super) struct Scene<'w, 's> {
     sim: Option<ResMut<'w, SimState>>,
     script: Option<ResMut<'w, ScriptState>>,
     physics: Option<ResMut<'w, PhysState>>,
-    builder: Option<Res<'w, nvf_play::codemod_p3b::Phase3bBridge>>,
+    builder: Option<Res<'w, nvf_codemods::codemod_p3b::Phase3bBridge>>,
     content: Option<Res<'w, Phase2cBridge>>,
     vehicles: Option<Res<'w, Phase2dBridge>>,
     rendered: Option<Res<'w, crate::codemod_vehicles::CodemodVehiclesRenderState>>,
@@ -779,7 +790,7 @@ impl Scene<'_, '_> {
                     .as_ref()
                     .map(|v| v.render_snapshot())
                     .unwrap_or_default();
-                let result = nvf_play::codemods::eval_layout(script, sim, owner, &source)?;
+                let result = nvf_codemods::codemods::eval_layout(script, sim, owner, &source)?;
                 if !result.ok {
                     return Err(result.output);
                 }
@@ -1100,34 +1111,38 @@ pub(super) fn update(
             } else {
                 controls.scroll.delta.y.clamp(-5., 5.)
             };
-            let pos = grab.drag(ray, reach);
-            if let Some(s) = &ed.selected {
-                ed.change = Some(Pose { pos, ..s.pose });
+            if let (Some(pos), Some(s)) = (grab.drag(ray, reach), &ed.selected) {
+                let next = Pose { pos, ..s.pose };
+                if next != s.pose {
+                    ed.change = Some(next);
+                }
             }
         }
     }
     if let Some(mut s) = ed.selected.take() {
         if let Some(p) = ed.change.take() {
             let p = ed.precision.constrain(s.pose, p, &mut scene);
-            match ed
-                .studio
-                .transform(&mut scene, &s, p, handle || ed.grab.is_some())
-            {
-                Ok(moved) => {
-                    s.pose = p;
-                    ed.status.clear();
-                    for item in moved {
-                        if let Target::Ref(id) = item.target {
-                            if FormId(id).is_dynamic() {
-                                ed.scaled.insert(id);
+            if p != s.pose {
+                match ed
+                    .studio
+                    .transform(&mut scene, &s, p, handle || ed.grab.is_some())
+                {
+                    Ok(moved) => {
+                        s.pose = p;
+                        ed.status.clear();
+                        for item in moved {
+                            if let Target::Ref(id) = item.target {
+                                if FormId(id).is_dynamic() {
+                                    ed.scaled.insert(id);
+                                }
                             }
+                            ed.remember(&item);
                         }
-                        ed.remember(&item);
                     }
-                }
-                Err(msg) => {
-                    ed.grab = None;
-                    ed.status = msg;
+                    Err(msg) => {
+                        ed.grab = None;
+                        ed.status = msg;
+                    }
                 }
             }
         } else if let Some(live) = scene.read(s.target) {
@@ -1249,12 +1264,12 @@ mod tests {
     fn grab_keeps_pick_offset_and_wheel_changes_reach_in_game_space() {
         let ray = Ray3d::new(Vec3::ZERO, Dir3::NEG_Z);
         let mut grab = Grab::start(ray, Vec3::new(10., 20., -120.));
-        assert_eq!(grab.drag(ray, 0.), [10., 120., 20.]);
+        assert_eq!(grab.drag(ray, 0.), None);
         let moved = Ray3d::new(Vec3::new(4., 7., 0.), Dir3::NEG_Z);
-        assert_eq!(grab.drag(moved, 0.), [14., 120., 27.]);
-        assert!(grab.drag(moved, 1.)[1] > 120.);
-        assert_eq!(grab.drag(moved, -1000.)[1], 8.);
-        assert_eq!(grab.drag(moved, 1000.)[1], 20000.);
+        assert_eq!(grab.drag(moved, 0.), Some([14., 120., 27.]));
+        assert!(grab.drag(moved, 1.).unwrap()[1] > 120.);
+        assert_eq!(grab.drag(moved, -1000.).unwrap()[1], 8.);
+        assert_eq!(grab.drag(moved, 1000.).unwrap()[1], 20000.);
     }
 
     #[test]
@@ -1337,5 +1352,36 @@ mod tests {
         assert!(p.valid());
         p.rot[0] = f32::INFINITY;
         assert!(!p.valid());
+    }
+
+    #[test]
+    fn click_to_select_without_movement_records_no_edit() {
+        use bevy::ecs::system::RunSystemOnce;
+        let ray = Ray3d::new(Vec3::ZERO, Dir3::NEG_Z);
+        let point = Vec3::new(0., 0., -100.);
+        let mut grab = Grab::start(ray, point);
+        assert!(grab.drag(ray, 0.).is_none());
+        let moved_ray = Ray3d::new(Vec3::new(10., 0., 0.), Dir3::NEG_Z);
+        assert!(grab.drag(moved_ray, 0.).is_some());
+
+        let mut app = App::new();
+        app.add_message::<nvf_play::RefChanged>()
+            .add_message::<RefRepose>();
+        let pose = Pose::at([10., 20., 30.]);
+        let selection = Selection {
+            target: Target::Ref(0x1234),
+            asset: Asset::Game(0x800),
+            pose,
+            original: pose,
+        };
+        let mut studio = studio::Studio::default();
+        app.world_mut()
+            .run_system_once(move |mut scene: Scene| {
+                let moved = studio.transform(&mut scene, &selection, pose, true).unwrap();
+                assert!(moved.is_empty());
+                assert!(!studio.dirty);
+                assert_eq!(studio.data.place_count(), 0);
+            })
+            .unwrap();
     }
 }

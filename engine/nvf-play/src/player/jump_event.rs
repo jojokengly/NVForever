@@ -1,3 +1,4 @@
+use fnv_extender::traits::*;
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use fnv_phys::character::CharacterStep;
@@ -17,7 +18,10 @@ pub(super) struct JumpEvents<'w> {
 
 impl JumpEvents<'_> {
     pub(super) fn record(&mut self, actor: FormId, step: &CharacterStep) {
-        if step.jump_started && self.script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.has_itr_jump_start_handlers()) {
+        if step.jump_started && self.script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| {
+            rt.game.has_itr_jump_start_handlers()
+                || (actor == FormId::PLAYER_REF && rt.game.has_showoff_player_jump_handlers())
+        }) {
             self.out.write(JumpStarted(actor));
         }
     }
@@ -26,7 +30,12 @@ impl JumpEvents<'_> {
 pub(super) fn dispatch(mut jumps: MessageReader<JumpStarted>, mut script: Option<ResMut<ScriptState>>, mut sim: Option<ResMut<SimState>>) {
     for &JumpStarted(actor) in jumps.read() {
         if let (Some(rt), Some(sim)) = (script.as_deref_mut().and_then(|s| s.rt.as_mut()), sim.as_deref_mut()) {
-            with_world(rt, sim, |rt| rt.game.itr_jump_start(actor));
+            with_world(rt, sim, |rt| {
+                rt.game.itr_jump_start(actor);
+                if actor == FormId::PLAYER_REF {
+                    rt.game.showoff_player_jump();
+                }
+            });
         }
     }
 }

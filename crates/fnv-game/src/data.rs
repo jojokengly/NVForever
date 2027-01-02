@@ -24,6 +24,8 @@ pub struct Compiled {
     pub program: Program,
     /// Undecodable pieces (none in the shipped masters).
     pub raw: usize,
+    /// Pieces read from the script extender's own byte forms (`fnv_script::decode::xnvse`).
+    pub nvse: usize,
     /// [`ScriptUnit::key`], built once in [`Compiled::new`] (#1389).
     key: Arc<str>,
     /// Whether this unit is enabled for attached quest/object/effect execution and
@@ -31,6 +33,8 @@ pub struct Compiled {
     /// synthetic fixtures and runtime-compiled units; [`GameData::build`] sets it from
     /// `SCHR.flags & 1 != 0` for loaded `SCPT` records.
     enabled: bool,
+    /// Shared by all placements. Filled only on the first co-op use (#9023).
+    pub(crate) mechanism: OnceLock<bool>,
 }
 
 impl Compiled {
@@ -44,7 +48,7 @@ impl Compiled {
     /// for #1389]. Such a change would have to build a new `Compiled`.
     pub fn new(unit: ScriptUnit, program: Program, raw: usize) -> Self {
         let key: Arc<str> = Arc::from(unit.key());
-        Compiled { unit, program, raw, key, enabled: true }
+        Compiled { unit, program, raw, nvse: 0, key, enabled: true, mechanism: OnceLock::new() }
     }
 
     /// `<plugin>|<owner label>` ([`ScriptUnit::key`]).
@@ -78,6 +82,66 @@ impl Compiled {
         let mut calls = std::collections::BTreeMap::new();
         crate::intro::calls(&self.program, &mut calls);
         calls.contains_key(&IS_ANIM_PLAYING)
+    }
+
+    /// Whether every OnActivate block of the script passes the activation on: whatever
+    /// its conditions come to, the block reaches a bare `Activate` (no reference before
+    /// it, no arguments: the default action for whoever activated it [documented: GECK
+    /// wiki Activate]), so the block adds to the default action and never replaces or
+    /// blocks it (`PrimmResidentScript`, FalloutNV.esm SCPT 0x000E4490: notes the
+    /// citizen, then `Activate` [observed: `fnvtool script decompile`], #9700). `false`
+    /// without an OnActivate block.
+    ///
+    /// Read from the program, top to bottom [design, #9700: the narrow rule]: a bare
+    /// `Activate` in the block's own list of statements is reached unless something
+    /// before it may end the block; an `If` reaches it when it has an `Else` and every
+    /// arm does; a loop's body may never run, so it does not count. A `Return` that can
+    /// run first, a `GoTo`, a stray branch marker or a statement the decoder could not
+    /// explain make the answer no: where the block goes is not known.
+    pub fn on_activate_passes_on(&self) -> bool {
+        use fnv_script::ir::Stmt;
+        const ACTIVATE: u16 = 0x100D;
+        #[derive(PartialEq)]
+        enum Reach {
+            /// A bare `Activate` ran on every path.
+            Always,
+            /// The list ended without one; what follows it decides.
+            Falls,
+            /// The block may end, or go somewhere unknown, without one.
+            Never,
+        }
+        fn reach(body: &[Stmt]) -> Reach {
+            for st in body {
+                match st {
+                    Stmt::Call { call } if call.opcode == ACTIVATE && call.on.is_none() && call.args.is_empty() => return Reach::Always,
+                    Stmt::Return | Stmt::GoTo { .. } | Stmt::GoToExpr { .. } | Stmt::Unmatched { .. } | Stmt::Raw { .. } => return Reach::Never,
+                    // The rest of a loop's round is left; the loop itself is judged below.
+                    Stmt::Break | Stmt::Continue => return Reach::Falls,
+                    Stmt::If { arms, otherwise } => {
+                        let mut all = otherwise.is_some();
+                        for arm in arms.iter().map(|a| a.body.as_slice()).chain(otherwise.as_deref()) {
+                            match reach(arm) {
+                                Reach::Never => return Reach::Never,
+                                Reach::Falls => all = false,
+                                Reach::Always => {}
+                            }
+                        }
+                        if all {
+                            return Reach::Always;
+                        }
+                    }
+                    Stmt::While { body, .. } | Stmt::ForEach { body, .. } => {
+                        if reach(body) == Reach::Never {
+                            return Reach::Never;
+                        }
+                    }
+                    Stmt::Set { .. } | Stmt::Call { .. } | Stmt::Let { .. } | Stmt::Eval { .. } | Stmt::Label { .. } => {}
+                }
+            }
+            Reach::Falls
+        }
+        let mut blocks = self.program.blocks.iter().filter(|b| b.event == crate::game::event::ON_ACTIVATE).peekable();
+        blocks.peek().is_some() && blocks.all(|b| reach(&b.body) == Reach::Always)
     }
 
     /// Whether a GameMode block of the script tests that a reference is not in the
@@ -139,6 +203,49 @@ impl Compiled {
             })
         }
         self.program.blocks.iter().filter(|b| b.event == crate::game::event::GAME_MODE).any(|b| rec(&b.body, &hit))
+    }
+
+    /// Whether a GameMode block of the script finishes the reference's use by activating the
+    /// reference itself for the player: a call of `Activate` on no named reference, with
+    /// the player as the activator or none (the reference's own action reference
+    /// [documented: GECK wiki Activate], which outside OnActivate is whoever activated it last
+    /// [hypothesis: `crate::functions::refs::activate`]), and an omitted or literal zero flag
+    /// [documented: GECK wiki Activate]. A talking activator whose OnActivate shows a message
+    /// talks this way once the message is closed [observed: `fnvtool script decompile`,
+    /// OldWorldBlues.esm SCPT 0x0100F075]. No for a script that reads a box's button
+    /// (GetButtonPressed), whose blocks do more than open the talk. Read from the program,
+    /// never from a name (`crate::coop_services`).
+    pub fn game_mode_activates_itself(&self) -> bool {
+        use fnv_script::ir::{Arg, Stmt};
+        use fnv_script::unit::RefSlot;
+        use crate::coop_services::ACTIVATE;
+        let mut calls = std::collections::BTreeMap::new();
+        crate::intro::calls(&self.program, &mut calls);
+        if calls.contains_key(&crate::coop_party_menu::GET_BUTTON_PRESSED) {
+            return false;
+        }
+        let player = fnv_sim::FormId::PLAYER_REF.0;
+        let mut found = false;
+        let mut debits = false;
+        self.program.walk_event(crate::game::event::GAME_MODE, &mut |st| {
+            if let Stmt::Call { call } = st {
+                // The local grant runs every frame block, including unrelated branches.
+                // Drop, RemoveItem, RemoveAllItems and RemoveAllTypedItems can spend guest gear.
+                debits |= matches!(call.opcode, 0x1052 | 0x1057 | 0x10AD | 0x1249)
+                    && call.on.is_some_and(|r| match self.unit.slot(r) {
+                        Some(RefSlot::Form(id)) => id == player,
+                        // [design] A local can hold the player when the frame runs.
+                        _ => true,
+                    });
+                let by_player = match call.args.as_slice() {
+                    [] => true,
+                    [Arg::Ref(r)] | [Arg::Ref(r), Arg::Int(0) | Arg::Float(0.0)] => self.unit.slot(*r) == Some(RefSlot::Form(player)),
+                    _ => false,
+                };
+                found |= call.opcode == ACTIVATE && call.on.is_none() && by_player;
+            }
+        });
+        found && !debits
     }
 
     /// Declared type of a local variable.
@@ -1052,15 +1159,26 @@ struct GameDataRuntimeOverlay {
     full_names: HashMap<FormId, String>,
     actors: HashMap<FormId, ActorDef>,
     template_base: HashMap<FormId, u32>,
+    // A request with neither a valid donor nor a fallback still owns its factions.
+    face_donors: HashMap<FormId, Option<u32>>,
     leveled_actor_injections: HashMap<FormId, Vec<(u64, FormId, u16, u16)>>,
     recipes: HashMap<FormId, crate::crafting::RecipeDef>,
+    /// The perks code mods registered (`content.define`'s `define-perk`), by FormID.
+    /// A definition lives as long as the game's data does, so a reader holds it as it
+    /// holds a plugin's ([`GameData::perk`]).
+    perks: HashMap<FormId, &'static PerkDef>,
+    /// Every definition [`Self::perks`] has held: a perk registered again with the same
+    /// values (each game session) takes its entry here and nothing new is kept.
+    perk_pool: Vec<&'static PerkDef>,
+    /// The registered perks offered only in a co-op game ([`GameData::perk_coop_only`]).
+    coop_only_perks: std::collections::HashSet<FormId>,
 }
 
 pub struct GameData {
     pub table: FunctionTable,
     pub param_types: ParamTypes,
-    pub(crate) itr_cover_source: crate::itr_cover::CoverMeshSource,
-    pub(crate) itr_cover_meshes: std::sync::OnceLock<crate::itr_cover::CoverMeshes>,
+    pub itr_cover_source: crate::itr_cover::CoverMeshSource,
+    pub itr_cover_meshes: std::sync::OnceLock<crate::itr_cover::CoverMeshes>,
     pub load_order: Vec<String>,
     /// The plugins (load-order indices) that hold each form more than one plugin
     /// defines or overrides, in load order (LU's GetFormMods, [`GameData::form_plugins`]).
@@ -1091,6 +1209,10 @@ pub struct GameData {
     /// at their Info Index [hypothesis: dialogue.md §1.2], the order
     /// [`GameData::lines_tried`] starts from (dialogue.md §1.2).
     pub shared_lines: HashMap<FormId, Vec<FormId>>,
+    /// Each quest's place in a topic's own quest list (the QSTI entries of its DIAL
+    /// records, [`topic_quest_order`]), for the topics with lines of more than one quest:
+    /// between quests of equal priority the one listed first goes first (dialogue.md §4).
+    pub topic_quest_order: HashMap<FormId, HashMap<FormId, usize>>,
     /// Link From turned round: for a topic X, the topics with a line whose Link From
     /// names X, in topic record order ([`TopicDef::order`]). A line of X leads to them as
     /// to its choices, in player dialogue, conversations between actors and on the radio
@@ -1165,6 +1287,8 @@ pub struct GameData {
     /// Fast-path guard for Code Mods 0.2 runtime forms/patches/leveled-actor injections.
     has_runtime_overlay: std::sync::atomic::AtomicBool,
     runtime_overlay: std::sync::RwLock<GameDataRuntimeOverlay>,
+    /// How often a code mod's perk came, changed or went ([`GameData::perk_changes`]).
+    perk_changes: std::sync::atomic::AtomicU64,
     /// The decoded subrecords of the record types JIP's trait getters read
     /// ([`FIELD_SIGS`]; jip-records.md), enums as their numbers, decoded on first use.
     pub record_fields: RecordFields,
@@ -1342,14 +1466,20 @@ pub struct GameData {
     pub source_units: Vec<crate::source_compile::SourceUnit>,
     /// [`GameData::scripts_use_nif_blocks`], found the first time it is asked.
     nif_block_scripts: OnceLock<bool>,
+    /// [`GameData::scripts_use_ni_bounds`], found the first time it is asked.
+    ni_bound_scripts: OnceLock<bool>,
     /// [`GameData::story_reads`], found the first time it is asked.
     story_reads: OnceLock<crate::coop::StoryReads>,
+    /// [`GameData::quest_tools`], found the first time it is asked.
+    quest_tools: OnceLock<crate::coop_quest_tools::QuestTools>,
     /// [`GameData::camera_path_tree`], built once on first use.
     camera_path_tree: OnceLock<crate::camera_paths::CameraPathTree>,
     /// [`GameData::attached_models`], found the first time it is asked.
     attached_models: OnceLock<Vec<String>>,
     /// [`GameData::divided_faction`]'s factions, found the first time it is asked.
     divided_factions: OnceLock<HashSet<FormId>>,
+    /// [`GameData::talking_actor_calls`], found the first time it is asked.
+    talking_actor_calls: OnceLock<crate::talking_activators::TalkingActorCalls>,
 }
 
 /// An idle animation (IDLE) as far as playing it goes: the file it names and how often
@@ -1789,6 +1919,11 @@ const UNIT_SIGS: &[&[u8; 4]] = &[b"SCPT", b"QUST", b"INFO", b"PACK", b"TERM", b"
 /// choice: a few tens of MB of reads, enough work per slice for every core].
 const READ_SLICE: usize = 16_384;
 
+/// Whether the record is marked deleted (header flag 0x20).
+fn is_deleted(r: &Record) -> bool {
+    r.header.flags & fnv_esm::raw::record_flags::DELETED != 0
+}
+
 /// Whether [`read_one`] finds script units in the record: a [`UNIT_SIGS`] type, or a
 /// patrol point's result script (REFR with XPPA).
 fn carries_units(r: &Record) -> bool {
@@ -1899,19 +2034,37 @@ pub type Fields = Vec<([u8; 4], Json)>;
 
 pub struct RecordFields {
     schema: Schema,
-    records: HashMap<FormId, (Record, OnceLock<Fields>)>,
+    /// Per-plugin master-index tables from `LoadOrder::master_map`, used to remap
+    /// plugin-local `Prim::FormId` fields to global load-order FormIDs on decode.
+    master_maps: Vec<Vec<u8>>,
+    records: HashMap<FormId, (u8, Record, OnceLock<Fields>)>,
 }
 
 impl RecordFields {
-    fn new(schema: &Schema, records: impl IntoIterator<Item = (FormId, Record)>) -> RecordFields {
-        RecordFields { schema: schema.clone(), records: records.into_iter().map(|(f, r)| (f, (r, OnceLock::new()))).collect() }
+    fn new(schema: &Schema, master_maps: Vec<Vec<u8>>, records: impl IntoIterator<Item = (FormId, u8, Record)>) -> RecordFields {
+        RecordFields {
+            schema: schema.clone(),
+            master_maps,
+            records: records.into_iter().map(|(f, pi, r)| (f, (pi, r, OnceLock::new()))).collect(),
+        }
     }
 
     /// The decoded subrecords of `form`, in record order; `None` when it is not a
     /// winning record of a [`FIELD_SIGS`] type.
     pub fn get(&self, form: &FormId) -> Option<&Fields> {
-        let (r, fields) = self.records.get(form)?;
-        Some(fields.get_or_init(|| numeric_fields(&self.schema, r)))
+        let (pi, r, fields) = self.records.get(form)?;
+        let masters = self.master_maps.get(usize::from(*pi)).map(Vec::as_slice).unwrap_or(&[]);
+        Some(fields.get_or_init(|| numeric_fields(&self.schema, masters, *pi, r)))
+    }
+
+    /// The schema's name of `code` in the enum field `field` of a record's subrecord, as a
+    /// decoded record names it.
+    pub(crate) fn enum_name(&self, sig: &[u8; 4], sub: &[u8; 4], field: &str, code: i64) -> Option<&str> {
+        let TypeDef::Struct(fields) = resolve(&self.schema, &self.schema.lookup(sig, sub)?.ty) else { return None };
+        match resolve(&self.schema, &fields.iter().find(|f| f.name == field)?.ty) {
+            TypeDef::Enum { values, .. } => values.iter().find(|(c, _)| *c == code).map(|(_, name)| name.as_str()),
+            _ => None,
+        }
     }
 
     /// How many records there are (decoded or not).
@@ -1938,8 +2091,9 @@ const ACTOR_SUBS: [[u8; 4]; 25] = [
 ];
 
 /// A record's subrecords decoded by the schema, with each enum as its number (the
-/// decoder names them) so a script getter can return it.
-fn numeric_fields(schema: &Schema, r: &Record) -> Vec<([u8; 4], Json)> {
+/// decoder names them) and each `Prim::FormId` remapped from the winning plugin's
+/// master table to its load-order FormID so script getters see global FormIDs.
+fn numeric_fields(schema: &Schema, masters: &[u8], pi: u8, r: &Record) -> Vec<([u8; 4], Json)> {
     let mut ctx = DecodeCtx { schema, on_formid: None };
     let mut out = Vec::new();
     let actor = matches!(&r.header.sig, b"NPC_" | b"CREA");
@@ -1949,15 +2103,32 @@ fn numeric_fields(schema: &Schema, r: &Record) -> Vec<([u8; 4], Json)> {
         }
         let Some(mut v) = decode_sub(&r.header.sig, &s, &mut ctx).value else { continue };
         if let Some(def) = schema.lookup(&r.header.sig, &s.sig) {
-            enums_to_numbers(schema, &def.ty, &mut v);
+            normalize_fields(schema, masters, pi, &def.ty, Some(s.data.len()), &mut v);
         }
         out.push((s.sig, v));
     }
     out
 }
 
-fn enums_to_numbers(schema: &Schema, t: &TypeDef, v: &mut Json) {
+fn resolve_local_formid(masters: &[u8], pi: u8, local: u32) -> u32 {
+    if local == 0 {
+        return 0;
+    }
+    let idx = (local >> 24) as usize;
+    let target = if idx < masters.len() { masters[idx] } else { pi };
+    ((target as u32) << 24) | (local & 0x00FF_FFFF)
+}
+
+fn normalize_fields(schema: &Schema, masters: &[u8], pi: u8, t: &TypeDef, byte_len: Option<usize>, v: &mut Json) {
     match (schema.resolve(t), v) {
+        (TypeDef::Prim(fnv_esm::schema::Prim::FormId), v @ Json::String(_)) => {
+            if let Some(raw) = v.as_str().and_then(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok()) {
+                let global = resolve_local_formid(masters, pi, raw);
+                if global != raw {
+                    *v = Json::String(format!("0x{global:08X}"));
+                }
+            }
+        }
         (TypeDef::Enum { values, .. }, v @ Json::String(_)) => {
             let name = v.as_str().unwrap_or_default().to_string();
             if let Some((n, _)) = values.iter().find(|(_, s)| *s == name) {
@@ -1967,13 +2138,18 @@ fn enums_to_numbers(schema: &Schema, t: &TypeDef, v: &mut Json) {
         (TypeDef::Struct(fields), Json::Object(o)) => {
             for f in fields {
                 if let Some(x) = o.get_mut(&f.name) {
-                    enums_to_numbers(schema, &f.ty, x);
+                    normalize_fields(schema, masters, pi, &f.ty, None, x);
                 }
             }
         }
         (TypeDef::Array { elem, .. }, Json::Array(a)) => {
             for x in a {
-                enums_to_numbers(schema, elem, x);
+                normalize_fields(schema, masters, pi, elem, None, x);
+            }
+        }
+        (TypeDef::Union(variants), v) => {
+            if let Some((_, ty)) = variants.iter().find(|(n, _)| n.is_none_or(|n| byte_len == Some(n))) {
+                normalize_fields(schema, masters, pi, ty, byte_len, v);
             }
         }
         _ => {}
@@ -2164,6 +2340,16 @@ impl GameData {
         // Each form is listed once, so any sort gives this one order.
         winners.par_sort_unstable_by_key(|w| w.0);
         clock.lap(&format!("{} winning records listed and sorted", winners.len()));
+        let form_flags: HashMap<FormId, u32> = winners.iter().filter(|(_, _, r)| r.header.flags != 0).map(|&(g, _, r)| (FormId(g), r.header.flags)).collect();
+        // A form whose winning record is deleted is no form, whatever the record or an earlier
+        // plugin's still says (docs/spec-notes/esm.md, flag 0x20): only its flags are kept.
+        // Read as a record, an emptied line (INFO) had no condition, so every actor offered
+        // it (#10470). A deleted topic (DIAL) takes its lines with it.
+        let TopicLines { mut lines, order, first_plugin, quest_lists, cover_navms } = topic_lines(lo);
+        clock.lap("dialogue lines listed");
+        let gone_topics = winners.iter().filter(|w| &w.2.header.sig == b"DIAL" && is_deleted(w.2));
+        let gone_lines: HashSet<FormId> = gone_topics.filter_map(|w| lines.remove(&FormId(w.0))).flatten().collect();
+        let (deleted, winners): (Vec<_>, Vec<_>) = winners.into_iter().partition(|w| is_deleted(w.2) || (&w.2.header.sig == b"INFO" && gone_lines.contains(&FormId(w.0))));
         let mut unit_reads: Vec<(u32, Box<Read>)> = winners
             .par_iter()
             .filter(|w| if long_way { carries_units_copying(w.2) } else { carries_units(w.2) })
@@ -2195,8 +2381,12 @@ impl GameData {
             .filter_map(|&(g, _, r)| Some((FormId(g), if long_way { bounds_of_copying(r) } else { bounds_of(r) }?)))
             .collect();
         clock.lap("object bounds");
-        let form_flags: HashMap<FormId, u32> = winners.iter().filter(|(_, _, r)| r.header.flags != 0).map(|&(g, _, r)| (FormId(g), r.header.flags)).collect();
-        let record_fields = RecordFields::new(schema, winners.iter().filter(|(_, _, r)| FIELD_SIGS.contains(&r.header.sig)).map(|&(g, _, r)| (FormId(g), r.clone())));
+        let master_maps: Vec<Vec<u8>> = (0..lo.plugins.len()).map(|pi| lo.master_map(pi).to_vec()).collect();
+        let record_fields = RecordFields::new(
+            schema,
+            master_maps,
+            winners.iter().filter(|(_, _, r)| FIELD_SIGS.contains(&r.header.sig)).map(|&(g, pi, r)| (FormId(g), pi as u8, r.clone())),
+        );
         let station_flags: HashMap<FormId, u32> = winners.iter().filter(|w| &w.2.header.sig == b"TACT").map(|w| (FormId(w.0), w.2.header.flags)).collect();
         let talking_voices: HashMap<FormId, FormId> = winners
             .iter()
@@ -2239,6 +2429,7 @@ impl GameData {
             topics: HashMap::new(),
             lines_moved_by_previous: 0,
             shared_lines: HashMap::new(),
+            topic_quest_order: HashMap::new(),
             linked_from: HashMap::new(),
             chain_continuations: HashSet::new(),
             topic_defs: HashMap::new(),
@@ -2270,6 +2461,7 @@ impl GameData {
             forms_by_type_cache: std::sync::RwLock::new(None),
             has_runtime_overlay: std::sync::atomic::AtomicBool::new(false),
             runtime_overlay: std::sync::RwLock::new(GameDataRuntimeOverlay::default()),
+            perk_changes: std::sync::atomic::AtomicU64::new(0),
             ini_texts: Vec::new(),
             record_fields,
             scripted_by_cell: BTreeMap::new(),
@@ -2336,8 +2528,11 @@ impl GameData {
             read_issues: ReadIssues::default(),
             source_units: Vec::new(),
             nif_block_scripts: OnceLock::new(),
+            ni_bound_scripts: OnceLock::new(),
             story_reads: OnceLock::new(),
+            quest_tools: OnceLock::new(),
             divided_factions: OnceLock::new(),
+            talking_actor_calls: OnceLock::new(),
             camera_path_tree: OnceLock::new(),
             attached_models: OnceLock::new(),
         };
@@ -2352,7 +2547,9 @@ impl GameData {
             .map(|unit| {
                 let dec = decode_unit(&unit, &d.table);
                 let raw = dec.report.raw_total();
-                Compiled::new(unit, dec.program, raw)
+                let mut c = Compiled::new(unit, dec.program, raw);
+                c.nvse = dec.report.nvse;
+                c
             })
             .collect();
         clock.lap(&format!("{unit_count} units decoded"));
@@ -2708,21 +2905,33 @@ impl GameData {
             }
         }
         d.units = units;
+        crate::source_compile::log_unread(&d.units, &d.table);
         clock.lap("source compile results put in");
         for stages in d.need_stages.values_mut() {
             stages.sort_by_key(|s| (s.threshold, s.stage));
         }
         d.idle_children = idle_children(&d.idles);
         clock.lap("need stages, idle children");
-        let (mut lines, order, first_plugin, cover_navms) = topic_lines(lo);
         d.itr_cover_source = crate::itr_cover::CoverMeshSource::new(
             (0..lo.plugins.len()).map(|pi| lo.master_map(pi).to_vec()).collect(),
             cover_navms,
         );
-        clock.lap("dialogue lines listed");
+        // Deleted lines leave their topic only once its lines are in order, so a line put
+        // behind one keeps that place.
+        let deleted_lines = || deleted.iter().filter(|w| &w.2.header.sig == b"INFO");
+        for &(g, _, _) in deleted_lines() {
+            d.infos.insert(FormId(g), InfoDef { previous: previous_before_deletion(lo, g), ..Default::default() });
+        }
         for list in lines.values_mut() {
             d.lines_moved_by_previous += follow_previous(list, &first_plugin, &d.infos);
         }
+        for &(g, _, _) in deleted_lines() {
+            d.infos.remove(&FormId(g));
+        }
+        lines.retain(|_, list| {
+            list.retain(|i| d.infos.contains_key(i));
+            !list.is_empty()
+        });
         d.topics = lines;
         for (topic, lines) in &d.topics {
             for i in lines {
@@ -2735,6 +2944,7 @@ impl GameData {
             t.order = order.get(id).copied().unwrap_or((usize::MAX, 0));
         }
         d.shared_lines = shared_lines(&d.topics, &d.topic_defs, &d.infos);
+        d.topic_quest_order = topic_quest_order(&d, &quest_lists);
         d.linked_from = linked_from(&d.topic_defs, &d.infos);
         d.chain_continuations = chain_continuations(&d.infos);
         let mut top: Vec<&TopicDef> = d.topic_defs.values().filter(|t| t.top_level() && t.topic_type == topic_type::TOPIC).collect();
@@ -2782,11 +2992,37 @@ impl GameData {
         })
     }
 
+    /// Whether any compiled unit of the load order calls JohnnyGuitar's `GetNiBound`,
+    /// the sole script reader of per-node bounding spheres (`NodeInfo::bound`): when
+    /// false, the engine mirror skips computing per-node bounds every frame
+    /// (`SceneMirror::needs_bounds`) [design, #10864].
+    pub fn scripts_use_ni_bounds(&self) -> bool {
+        *self.ni_bound_scripts.get_or_init(|| {
+            if !self.scripts_use_nif_blocks() {
+                return false;
+            }
+            let finder = crate::nif_blocks::NifCallFinder::for_bounds(&self.table);
+            self.units.par_iter().any(|c| finder.program(&c.program))
+        })
+    }
+
     /// The placed references' variables scripts read by name and the bases they ask
     /// GetDeadCount of (`crate::coop::StoryReads`, a co-op host's story): found once, the
     /// first time it is asked.
     pub fn story_reads(&self) -> &crate::coop::StoryReads {
         self.story_reads.get_or_init(|| crate::coop::story_reads(self))
+    }
+
+    /// The actors the scripts' `SetTalkingActivatorActor` calls name
+    /// (`Game::scripted_talking_actor`): found once, the first time it is asked.
+    pub(crate) fn talking_actor_calls(&self) -> &crate::talking_activators::TalkingActorCalls {
+        self.talking_actor_calls.get_or_init(|| crate::talking_activators::talking_actor_calls(self))
+    }
+
+    /// The quest weapons' procedures, the quests' supplies and held items' quests
+    /// (`crate::coop_quest_tools`): found once, the first time it is asked.
+    pub fn quest_tools(&self) -> &crate::coop_quest_tools::QuestTools {
+        self.quest_tools.get_or_init(|| crate::coop_quest_tools::QuestTools::find(self))
     }
 
     /// Whether `faction` names no reactions and the records put it on actors whose other
@@ -2919,8 +3155,17 @@ impl GameData {
         None
     }
 
+    /// The form with this Editor ID: a plugin's, else one a code mod registered under it
+    /// (`content.define`: the form's key), so a plugin's name is never taken over.
     pub fn by_edid(&self, edid: &str) -> Option<FormId> {
-        self.edids.get(&edid.to_ascii_lowercase()).copied()
+        let key = edid.to_ascii_lowercase();
+        if let Some(&id) = self.edids.get(&key) {
+            return Some(id);
+        }
+        if self.has_runtime_overlay.load(std::sync::atomic::Ordering::Relaxed) {
+            return self.runtime_overlay.read().ok().and_then(|ov| ov.edids.get(&key).copied());
+        }
+        None
     }
 
     /// The AVIF record of a S.P.E.C.I.A.L. or skill code. The masters' AVIF FormIDs run
@@ -3028,6 +3273,83 @@ impl GameData {
         self.sigs.get(&id).copied()
     }
 
+    /// A perk's definition: a code mod's registered perk (`content.define`), else the
+    /// plugins' PERK record. Read perks through this, not `perks`, which holds the
+    /// plugins' only.
+    pub fn perk(&self, id: FormId) -> Option<&PerkDef> {
+        if self.has_runtime_overlay.load(std::sync::atomic::Ordering::Relaxed) {
+            if let Ok(ov) = self.runtime_overlay.read() {
+                if let Some(&p) = ov.perks.get(&id) {
+                    return Some(p);
+                }
+            }
+        }
+        self.perks.get(&id)
+    }
+
+    /// A number that moves each time what [`Self::perk`] answers may have changed.
+    pub(crate) fn perk_changes(&self) -> u64 {
+        self.perk_changes.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Whether `id` is a perk: a plugin's, or one a code mod registered.
+    pub fn is_perk(&self, id: FormId) -> bool {
+        self.perk(id).is_some()
+    }
+
+    /// Every perk's FormID: the plugins', then the ones code mods registered (in FormID
+    /// order, so a list made from them does not change from run to run).
+    pub fn perk_ids(&self) -> Vec<FormId> {
+        let mut ids: Vec<FormId> = self.perks.keys().copied().collect();
+        if self.has_runtime_overlay.load(std::sync::atomic::Ordering::Relaxed) {
+            if let Ok(ov) = self.runtime_overlay.read() {
+                let mut extra: Vec<FormId> = ov.perks.keys().copied().filter(|id| !self.perks.contains_key(id)).collect();
+                extra.sort_unstable_by_key(|f| f.0);
+                ids.extend(extra);
+            }
+        }
+        ids
+    }
+
+    /// Whether a registered perk is offered only in a co-op game (Code Mods 0.4
+    /// `define-perk-v04`, `coop-only`): out of a session the level-up list and the perk
+    /// lists leave it out, so a single player game lists what the original does.
+    pub fn perk_coop_only(&self, id: FormId) -> bool {
+        self.has_runtime_overlay.load(std::sync::atomic::Ordering::Relaxed) && self.runtime_overlay.read().is_ok_and(|ov| ov.coop_only_perks.contains(&id))
+    }
+
+    /// Mark a registered perk as offered only in a co-op game, or not
+    /// ([`Self::perk_coop_only`]). [`Self::remove_runtime_form_meta`] clears the mark.
+    pub fn set_runtime_perk_coop_only(&self, id: FormId, coop_only: bool) {
+        if let Ok(mut ov) = self.runtime_overlay.write() {
+            if coop_only {
+                ov.coop_only_perks.insert(id);
+            } else {
+                ov.coop_only_perks.remove(&id);
+            }
+        }
+    }
+
+    /// Register (or replace) a code mod's perk, so the engine treats it as any PERK:
+    /// the level-up list, the Pip-Boy, the perk functions. The form's signature, Editor
+    /// ID and name go through [`Self::upsert_runtime_form_meta`];
+    /// [`Self::remove_runtime_form_meta`] takes the perk away again.
+    pub fn upsert_runtime_perk(&self, id: FormId, def: PerkDef) {
+        if let Ok(mut ov) = self.runtime_overlay.write() {
+            let kept = match ov.perk_pool.iter().find(|p| ***p == def) {
+                Some(&p) => p,
+                None => {
+                    let p: &'static PerkDef = Box::leak(Box::new(def));
+                    ov.perk_pool.push(p);
+                    p
+                }
+            };
+            ov.perks.insert(id, kept);
+            self.perk_changes.fetch_add(1, std::sync::atomic::Ordering::Release);
+            self.has_runtime_overlay.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
     /// Look up a runtime-only actor definition from the Code Mods 0.2 overlay.
     pub(crate) fn runtime_overlay_actor(&self, id: FormId) -> Option<ActorDef> {
         if self.has_runtime_overlay.load(std::sync::atomic::Ordering::Relaxed) {
@@ -3065,7 +3387,15 @@ impl GameData {
                 ov.full_names.insert(id, n);
             }
             if let Some(a) = actor {
+                // A donor belongs to one definition. Preserve the legacy clone
+                // association when an old caller only updates actor metadata.
+                ov.face_donors.remove(&id);
                 ov.actors.insert(id, a);
+            } else if sig != *b"NPC_" && sig != *b"CREA" {
+                // A mod may reuse its durable key for a different kind of form.
+                ov.actors.remove(&id);
+                ov.face_donors.remove(&id);
+                ov.template_base.remove(&id);
             }
             self.has_runtime_overlay.store(true, std::sync::atomic::Ordering::Release);
         }
@@ -3075,9 +3405,45 @@ impl GameData {
     /// can build its 3D humanoid rig/appearance when spawned via `spawn-world-ref`.
     pub fn set_runtime_template_base(&self, id: FormId, template_base: u32) {
         if let Ok(mut ov) = self.runtime_overlay.write() {
+            ov.face_donors.remove(&id);
             ov.template_base.insert(id, template_base);
+            self.has_runtime_overlay
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// Replace the previous appearance for an explicit face request. A missing
+    /// donor with no clone must not fall back to an unrelated older definition.
+    pub fn set_runtime_face_donor(&self, id: FormId, donor: Option<u32>) {
+        if let Ok(mut ov) = self.runtime_overlay.write() {
+            ov.template_base.remove(&id);
+            ov.face_donors.insert(id, donor);
             self.has_runtime_overlay.store(true, std::sync::atomic::Ordering::Release);
         }
+    }
+
+    /// The selected NPC for an explicit face request, including a matching clone fallback.
+    pub(crate) fn runtime_face_donor(&self, id: FormId) -> Option<FormId> {
+        if !fnv_save::is_codemod_runtime_form(id.0) {
+            return None;
+        }
+        self.runtime_overlay.read().ok()?.face_donors.get(&id).copied().flatten().map(FormId)
+    }
+
+    /// Includes an explicit request for which neither donor nor fallback was available.
+    pub(crate) fn has_runtime_face_request(&self, id: FormId) -> bool {
+        fnv_save::is_codemod_runtime_form(id.0)
+            && self.runtime_overlay.read().is_ok_and(|ov| ov.face_donors.contains_key(&id))
+    }
+
+    /// Only face-enabled definitions replace the clone's faction inheritance.
+    pub(crate) fn runtime_face_factions(&self, id: FormId) -> Option<Vec<(FormId, i8)>> {
+        if !fnv_save::is_codemod_runtime_form(id.0) {
+            return None;
+        }
+        let ov = self.runtime_overlay.read().ok()?;
+        ov.face_donors.get(&id)?;
+        Some(ov.actors.get(&id)?.factions.clone())
     }
 
     /// Return the visual template base FormID for a runtime-defined NPC, if any.
@@ -3085,10 +3451,12 @@ impl GameData {
         if !self.has_runtime_overlay.load(std::sync::atomic::Ordering::Acquire) {
             return None;
         }
-        self.runtime_overlay
-            .read()
-            .ok()
-            .and_then(|ov| ov.template_base.get(&id).copied())
+        self.runtime_overlay.read().ok().and_then(|ov| {
+            ov.face_donors
+                .get(&id)
+                .copied()
+                .unwrap_or_else(|| ov.template_base.get(&id).copied())
+        })
     }
 
     /// Remove a runtime-defined form from `GameData`'s runtime overlay.
@@ -3099,10 +3467,16 @@ impl GameData {
             ov.full_names.remove(&id);
             ov.actors.remove(&id);
             ov.template_base.remove(&id);
+            ov.face_donors.remove(&id);
+            if ov.perks.remove(&id).is_some() {
+                self.perk_changes.fetch_add(1, std::sync::atomic::Ordering::Release);
+            }
+            ov.coop_only_perks.remove(&id);
             ov.edids.retain(|_, v| *v != id);
             let active = !ov.sigs.is_empty()
                 || !ov.actors.is_empty()
                 || !ov.leveled_actor_injections.is_empty()
+                || !ov.perks.is_empty()
                 || !ov.recipes.is_empty();
             self.has_runtime_overlay.store(active, std::sync::atomic::Ordering::Release);
         }
@@ -3129,6 +3503,7 @@ impl GameData {
             let active = !ov.sigs.is_empty()
                 || !ov.actors.is_empty()
                 || !ov.leveled_actor_injections.is_empty()
+                || !ov.perks.is_empty()
                 || !ov.recipes.is_empty();
             self.has_runtime_overlay.store(active, std::sync::atomic::Ordering::Release);
         }
@@ -3149,6 +3524,7 @@ impl GameData {
             let active = !ov.sigs.is_empty()
                 || !ov.actors.is_empty()
                 || !ov.leveled_actor_injections.is_empty()
+                || !ov.perks.is_empty()
                 || !ov.recipes.is_empty();
             self.has_runtime_overlay.store(active, std::sync::atomic::Ordering::Release);
         }
@@ -3238,13 +3614,25 @@ impl GameData {
     }
 
     /// A topic's lines in the order they are tried: lines of higher-priority quests
-    /// first, and within one priority the stored order ([`GameData::topics`]); a stable
-    /// sort, so lines of one quest stay top to bottom [documented: GECK wiki Quest Data
-    /// Tab, priority; owner statement 2026-10-10 for equal priorities and for the order
-    /// inside a quest; docs/spec-notes/dialogue.md §4].
+    /// first [documented: GECK wiki Quest Data Tab, priority]; between quests of equal
+    /// priority those of the quest listed first in the topic's own quest list
+    /// ([`GameData::topic_quest_order`]) [observed: observer check 248, #3061, #3199], a
+    /// quest the list does not name after the listed ones [design]; lines of one quest in
+    /// the stored order ([`GameData::topics`]) [owner statement 2026-10-10];
+    /// docs/spec-notes/dialogue.md §4.
     pub fn lines_by_priority(&self, topic: FormId) -> Vec<FormId> {
-        let mut lines: Vec<FormId> = self.topics.get(&topic).cloned().unwrap_or_default();
-        lines.sort_by_key(|i| std::cmp::Reverse(self.line_priority(*i)));
+        self.in_tried_order(topic, self.topics.get(&topic).cloned().unwrap_or_default())
+    }
+
+    /// `lines` of `topic`, in stored order, sorted as [`GameData::lines_by_priority`]
+    /// says (a stable sort).
+    fn in_tried_order(&self, topic: FormId, mut lines: Vec<FormId>) -> Vec<FormId> {
+        let listed = self.topic_quest_order.get(&topic);
+        lines.sort_by_cached_key(|i| {
+            let quest = self.infos.get(i).and_then(|d| d.quest);
+            let place = listed.and_then(|l| l.get(&quest?)).copied().unwrap_or(usize::MAX);
+            (std::cmp::Reverse(self.line_priority(*i)), place)
+        });
         lines
     }
 
@@ -3253,12 +3641,12 @@ impl GameData {
     /// [observed: Red Lucy's choice VMS38VMS38RedLucyTopic047 has no line of its own and
     /// shares the answer of the topic with the same prompt (VMS38VMS38RedLucyTopic004); of the 257
     /// player lines whose choices all lack lines of their own, 250 get a choice with
-    /// lines this way, dialogue.md §1.2], sorted as [`GameData::lines_by_priority`].
+    /// lines this way, dialogue.md §1.2], sorted as [`GameData::lines_by_priority`]. That a
+    /// topic with only shared lines says one of them when chosen is [observed: Veronica's
+    /// `…Topic009`, #10550, capture `p212_veronica_asked_later_10550`, 2026-12-29].
     pub fn lines_tried(&self, topic: FormId) -> Vec<FormId> {
         let Some(merged) = self.shared_lines.get(&topic) else { return self.lines_by_priority(topic) };
-        let mut lines = merged.clone();
-        lines.sort_by_key(|i| std::cmp::Reverse(self.line_priority(*i)));
-        lines
+        self.in_tried_order(topic, merged.clone())
     }
 
     /// The text the player sees for a topic whose line would be `info`: the line's
@@ -3288,16 +3676,20 @@ fn chain_continuations(infos: &HashMap<FormId, InfoDef>) -> HashSet<FormId> {
 /// line's place in that quest's lines of the topic, dialogue.md §1.2].
 ///
 /// [design] Each listing quest's list is its own lines of the topic, in stored order,
-/// with its shared lines inserted at their Info Index (pairs in index order; a negative,
-/// missing or past-the-end index puts the line last). In the topic's list a shared line
+/// with its shared lines inserted at their Info Index one after another, as the record
+/// stores the pairs (a negative, missing or past-the-end index puts the line last). So
+/// lines of a quest with no own line in the topic keep the stored order when each index
+/// is at or past the end of the list so far [observed: OldWorldBlues.esm's 0x01014324
+/// and 0x01014328 in the original, 2026-12-31, dialogue.md §1.2; hypothesis: every other
+/// topic]. In the topic's list a shared line
 /// then goes just before the quest's own line that follows it in that list, or right
 /// after the quest's last own line when none follows; lines that meet at one place keep
-/// index order, then QSTI order. The own lines never move, so equal priorities keep the
-/// stored order as in [`GameData::lines_by_priority`] (dialogue.md §4). A quest with no
+/// QSTI order, then the order of the quest's list. The own lines keep their stored order here;
+/// [`GameData::lines_tried`] then sorts by quest (dialogue.md §4). A quest with no
 /// own line in the topic has its shared lines appended after the own lines, quests in
-/// QSTI order. A line already in the topic is not added twice (the first pair in index
-/// order wins); missing INFOs are skipped. A topic with a valid pair under no QSTI keeps
-/// the topic-wide merge (the index as a place in the whole list). Maps here are lookups
+/// QSTI order. A line already in the topic is not added twice (the first stored
+/// pair wins); missing INFOs are skipped. A topic with a valid pair under no QSTI keeps
+/// the topic-wide merge (the index as a place in the whole list, pairs in index order). Maps here are lookups
 /// only: the order comes from the stored lines, the QSTI list and sorted keys.
 fn shared_lines(topics: &HashMap<FormId, Vec<FormId>>, defs: &HashMap<FormId, TopicDef>, infos: &HashMap<FormId, InfoDef>) -> HashMap<FormId, Vec<FormId>> {
     let mut out = HashMap::new();
@@ -3306,11 +3698,10 @@ fn shared_lines(topics: &HashMap<FormId, Vec<FormId>>, defs: &HashMap<FormId, To
         if pairs.is_empty() {
             continue;
         }
-        let index_order = |s: &SharedInfo| s.index.filter(|&x| x >= 0).unwrap_or(i32::MAX);
-        pairs.sort_by_key(|s| index_order(s));
         if pairs.iter().any(|s| s.quest.is_none()) {
             // No listing quest can be assigned without guessing. Keep the entire
             // malformed topic's old merge, including equal-index insertion order.
+            pairs.sort_by_key(|s| s.index.filter(|&x| x >= 0).unwrap_or(i32::MAX));
             let mut lines = topics.get(id).cloned().unwrap_or_default();
             for s in pairs {
                 let i = s.info.unwrap();
@@ -3332,8 +3723,8 @@ fn shared_lines(topics: &HashMap<FormId, Vec<FormId>>, defs: &HashMap<FormId, To
             }
         }
         // Each listing quest's list: None for one of its own lines, Some for a shared
-        // line with its index order.
-        let mut quest_lines: HashMap<FormId, Vec<Option<(FormId, i32)>>> = HashMap::new();
+        // line.
+        let mut quest_lines: HashMap<FormId, Vec<Option<FormId>>> = HashMap::new();
         for s in pairs {
             let i = s.info.unwrap(); // Filtered above.
             if !seen.insert(i) {
@@ -3342,25 +3733,25 @@ fn shared_lines(topics: &HashMap<FormId, Vec<FormId>>, defs: &HashMap<FormId, To
             let quest = s.quest.unwrap(); // Unscoped topics use the fallback above.
             let lines = quest_lines.entry(quest).or_insert_with(|| vec![None; own_at.get(&quest).map_or(0, Vec::len)]);
             let at = usize::try_from(s.index.unwrap_or(-1)).map_or(lines.len(), |x| x.min(lines.len()));
-            lines.insert(at, Some((i, index_order(s))));
+            lines.insert(at, Some(i));
         }
-        // Shared lines among the own lines, keyed (place in `own`, index order, QSTI
-        // rank, place in the quest's list); shared lines of quests with no own line.
-        let mut placed: Vec<((usize, i32, usize, usize), FormId)> = Vec::new();
+        // Shared lines among the own lines, keyed (place in `own`, QSTI rank,
+        // place in the quest's list); shared lines of quests with no own line.
+        let mut placed: Vec<((usize, usize, usize), FormId)> = Vec::new();
         let mut appended = Vec::new();
         for (rank, quest) in t.quests.iter().enumerate() {
             let Some(lines) = quest_lines.remove(quest) else { continue };
             let Some(at) = own_at.get(quest) else {
-                appended.extend(lines.into_iter().flatten().map(|(i, _)| i));
+                appended.extend(lines.into_iter().flatten());
                 continue;
             };
             let mut own_before = 0;
             for (pos, line) in lines.into_iter().enumerate() {
                 match line {
                     None => own_before += 1,
-                    Some((i, index)) => {
+                    Some(i) => {
                         let place = at.get(own_before).copied().unwrap_or(at[at.len() - 1] + 1);
-                        placed.push(((place, index, rank, pos), i));
+                        placed.push(((place, rank, pos), i));
                     }
                 }
             }
@@ -3377,6 +3768,35 @@ fn shared_lines(topics: &HashMap<FormId, Vec<FormId>>, defs: &HashMap<FormId, To
         lines.extend(placed.map(|(_, shared)| shared));
         lines.extend(appended);
         out.insert(*id, lines);
+    }
+    out
+}
+
+/// [`GameData::topic_quest_order`]: for each topic with lines, its own or shared, of more
+/// than one quest, the quests of its winning record's list in that order, then the quests
+/// that only earlier plugins' records of the topic list, in load order. A quest listed
+/// twice has its first place.
+///
+/// The winning record goes first as for every other field [hypothesis: which plugin's list
+/// the original reads is not known]. The others are kept behind it because each add-on
+/// lists the base game's quests and its own, and no other add-on's [observed: the DIAL
+/// records of the four story add-ons], so the last one's list alone would leave out quests
+/// whose lines are in the topic [design] (dialogue.md §4).
+fn topic_quest_order(d: &GameData, lists: &HashMap<FormId, Vec<Vec<FormId>>>) -> HashMap<FormId, HashMap<FormId, usize>> {
+    let mut out = HashMap::new();
+    for (id, t) in &d.topic_defs {
+        let lines = d.shared_lines.get(id).or_else(|| d.topics.get(id)).map_or(&[][..], Vec::as_slice);
+        let mut quests = lines.iter().filter_map(|i| d.infos.get(i)).map(|i| i.quest);
+        let Some(first) = quests.next() else { continue };
+        if quests.all(|q| q == first) {
+            continue;
+        }
+        let mut place = HashMap::new();
+        for &q in t.quests.iter().chain(lists.get(id).into_iter().flatten().flatten()) {
+            let next = place.len();
+            place.entry(q).or_insert(next);
+        }
+        out.insert(*id, place);
     }
     out
 }
@@ -3401,15 +3821,20 @@ fn linked_from(defs: &HashMap<FormId, TopicDef>, infos: &HashMap<FormId, InfoDef
     out
 }
 
-/// Every topic's dialogue lines in file order (first-defining plugin, then place in that
-/// file), where each topic (DIAL) is first defined (plugin, record ordinal), and the
-/// plugin that first defines each line.
-type TopicLines = (
-    HashMap<FormId, Vec<FormId>>,
-    HashMap<FormId, (usize, usize)>,
-    HashMap<FormId, usize>,
-    Vec<crate::itr_cover::RawCoverMesh>,
-);
+/// What [`topic_lines`] reads.
+struct TopicLines {
+    /// Every topic's dialogue lines in file order (first-defining plugin, then place in
+    /// that file).
+    lines: HashMap<FormId, Vec<FormId>>,
+    /// Where each topic (DIAL) is first defined (plugin, record ordinal).
+    order: HashMap<FormId, (usize, usize)>,
+    /// The plugin that first defines each line.
+    first_plugin: HashMap<FormId, usize>,
+    /// The quest list (QSTI) of every record of a topic that several plugins define, in
+    /// load order.
+    quest_lists: HashMap<FormId, Vec<Vec<FormId>>>,
+    cover_navms: Vec<crate::itr_cover::RawCoverMesh>,
+}
 
 /// Puts the lines a later plugin adds to a topic where their Previous INFO (PNAM) says:
 /// walking the file order, a line goes straight behind the line its winning PNAM names
@@ -3446,11 +3871,20 @@ pub fn follow_previous(list: &mut Vec<FormId>, first_plugin: &HashMap<FormId, us
     moved.len()
 }
 
+/// The Previous INFO (PNAM) a deleted line had in the last plugin that did not delete it.
+fn previous_before_deletion(lo: &LoadOrder, info: u32) -> Option<FormId> {
+    let (pi, r) = lo.index.get(&info)?.iter().rev().map(|d| (d.plugin as usize, lo.records[d.plugin as usize][d.ordinal as usize])).find(|(_, r)| !is_deleted(r))?;
+    let pnam = r.subrecords().ok()?.into_iter().find(|s| &s.sig == b"PNAM")?;
+    let local = u32::from_le_bytes(pnam.data.get(..4)?.try_into().ok()?);
+    lo.to_global(pi, local).filter(|_| local != 0).map(FormId)
+}
+
 fn topic_lines(lo: &LoadOrder) -> TopicLines {
     use fnv_esm::raw::{group_type, visit_records};
     // Line -> (topic, plugin, ordinal) of its first definition.
     let mut first: HashMap<u32, (u32, usize, usize)> = HashMap::new();
     let mut dial: HashMap<FormId, (usize, usize)> = HashMap::new();
+    let mut quest_lists: HashMap<FormId, Vec<Vec<FormId>>> = HashMap::new();
     let mut cover_navms: Vec<crate::itr_cover::RawCoverMesh> = Vec::new();
     for (pi, p) in lo.plugins.iter().enumerate() {
         let mut ord = 0usize;
@@ -3470,6 +3904,12 @@ fn topic_lines(lo: &LoadOrder) -> TopicLines {
             if &r.header.sig == b"DIAL" {
                 if let Some(t) = lo.to_global(pi, r.header.form_id) {
                     dial.entry(FormId(t)).or_insert((pi, ord));
+                    // An unreadable record is noted where it is read (`read_one`).
+                    let list = r.subrecords().map_or_else(|_| Vec::new(), |subs| {
+                        let quest = |s: &fnv_esm::Subrecord| lo.to_global(pi, u32::from_le_bytes(s.data.get(..4)?.try_into().ok()?)).map(FormId);
+                        subs.iter().filter(|s| &s.sig == b"QSTI").filter_map(quest).collect()
+                    });
+                    quest_lists.entry(FormId(t)).or_default().push(list);
                 }
             }
             if &r.header.sig != b"INFO" {
@@ -3493,7 +3933,8 @@ fn topic_lines(lo: &LoadOrder) -> TopicLines {
             (t, v.into_iter().map(|x| x.2).collect())
         })
         .collect();
-    (lines, dial, first_plugin, cover_navms)
+    quest_lists.retain(|_, l| l.len() > 1);
+    TopicLines { lines, order: dial, first_plugin, quest_lists, cover_navms }
 }
 
 fn read_one(lo: &LoadOrder, schema: &Schema, types: &ParamTypes, g: u32, pi: usize, r: &Record) -> Read {

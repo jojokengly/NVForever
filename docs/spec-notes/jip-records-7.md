@@ -1,7 +1,7 @@
 # JIP LN NVSE, batch 7 (2026-11-01, #1006)
 
 Ammunition, ammo effects, projectiles, explosions, impact data, weathers and climates, and
-armour, in `crates/fnv-game/src/nvse_jip7.rs`. Sources: the GECK wiki export, each
+armour, in `crates/fnv-extender/src/nvse_jip7.rs`. Sources: the GECK wiki export, each
 function's page [documented: the page named]; the fields: xEdit's record definitions as
 the schema keeps them (`schemas/fnv`). Not probed in the original (the extender goldens
 are kept on the other machine); choices the pages leave open are tagged [hypothesis].
@@ -27,13 +27,13 @@ consulted].
 
 Session `AMMO` and `AMEF` overrides are exposed canonically through `Game::ammo_traits`,
 `Game::ammo_flag`, `Game::ammo_effect_traits`, `Game::ammo_effect_defs`, and
-`Game::apply_ammo_effects_value` (`crates/fnv-game/src/nvse_jip7.rs`), and `TempCloneForm`
+`Game::apply_ammo_effects_value` (`crates/fnv-extender/src/nvse_jip7.rs`), and `TempCloneForm`
 snapshots all effective `AMMO` / `AMEF` fields (`Game::snapshot_ammo_traits`) so pre-clone
 edits carry over while post-clone edits on the original or parent clone remain isolated
 [design]. `fnv-combat` provides `AmmoEffect::from_numeric` and `CombatForms::chain_with_ammo`
 for live overridden `AmmoStats` / `AmmoEffect` evaluation in shot chains, damage, spread,
-and weapon wear [design]. Wiring engine combat (`engine/nvf-play`) to read
-`Game::ammo_traits` at shot creation remains a follow-up.
+and weapon wear [design]. [design] Combat syncs `Game::ammo_traits` before
+attacks and menus (see [ammo-stat-bridge](ammo-stat-bridge.md)).
 
 ## 2. Projectiles and explosions
 
@@ -59,12 +59,12 @@ readers through these views).
 
 | Function | NVForever |
 |---|---|
-| GetImpactDataTrait `ipct trait` | 0-4 the impact data (DATA: duration, orientation, angle threshold, placement radius, sound level), 5-7 the texture set (DNAM) and sounds 1 and 2 (SNAM, NAM1), 8-15 the decal data (DODT: widths, heights, depth, shininess, scale, passes), 16 the flags, 17 the colour as R × 1000000 + G × 1000 + B [documented: the page's table]; past 17, 0 [observed: Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9 + JIP LN 57.30, 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), 10 official base masters, isolated clean-room staging copy (read-only probe; zero writes to game install or Saves), `w6d2_12_impact_data_no_dodt_and_material` (`tools/capture/nvse/catalogs/wave6d2_jip_lutana_observed.json`): `PROBE\|w6d2_12_impact_data_no_dodt_and_material\|bat=8,32,32,4,oob=0\|ids(badEq0=1,badZ=0)\|mt=6,5,5,5`; zero DLL, PDB, or third-party source consulted] |
+| GetImpactDataTrait `ipct trait` | 0-4 impact data, 5-7 texture set and sounds, 8-15 decal dimensions, shininess, scale and passes, 16 flags, 17 packed colour [documented: command table]. Past 17 returns zero [observed: `w6d2_12_impact_data_no_dodt_and_material`]. Missing IPCT decal fields use the authored texture set [observed: `rg26_05_jip_world_impact_vel` and #10591 below]. |
 | SetImpactDataTraitNumeric `ipct trait value` | the same without the forms: 0-4, 5-12 the decal data, 13 the flags, 14 the colour [documented] |
 | SetImpactDataTraitForm `ipct trait form` | 0 texture set, 1 sound 1, 2 sound 2 [documented]; a form of the wrong type (a creature for a sound) sets none [observed: jip7 ipct.setform.sound1] |
-| SetImpactDataSet `weapon dataset` | WEAP INAM |
+| SetImpactDataSet `weapon dataset` | WEAP INAM; a form of the wrong type changes nothing [observed: `w6d2_12_impact_data_no_dodt_and_material` (`tools/capture/nvse/catalogs/wave6d2_jip_lutana_observed.json`, same session as `GetImpactDataTrait` above): `ids(badEq0=1,badZ=0)`] |
 | Get/SetImpactDataSetForm `dataset material [impact]` | IPDS DATA slot 0–11; setter requires an `IPDS` target and `IPCT` impact form, leaves the slot unchanged on non-`IPCT` or explicit `0`, and clears to `0` when omitted [observed: 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9 + JIP LN NVSE 57.30 (5730), 10 official base masters, read-only `PrintToConsole` probe `w6d12_34_impact_dataset_form_model_and_trait_setters` (`tools/capture/nvse/catalogs/wave6d12_magic_effects_explosions_proj.json`): `ipds(0=00019079->0006C666,bad=0006C666,nul=0006C666,om=00000000,m11=000A18F0,m12=00000000,mM1=00000000)|mod(len0=29,eq=1)|it(0=0.03->2.50,tx=00000000->0000444F/b=00000000,sn=0005FD18->0000012C/b=00000000)`; no DLL or source consulted] |
-| Get/SetImpactMaterialType `[material] [baseActor]` | NAM4 of the NPC or creature, 0-11 [documented: the table]; a number past 11 is not set |
+| Get/SetImpactMaterialType `[material] [baseActor]` | NAM4 of the NPC or creature, 0-11 [documented: the table]; out-of-range values (`12` and `-1`) are refused without changing the previously set material [observed: `w6d2_12_impact_data_no_dodt_and_material` (`tools/capture/nvse/catalogs/wave6d2_jip_lutana_observed.json`, same session as `GetImpactDataTrait` above)] |
 
 The flags combine two records' bits: 1 No Decal Data is DATA's flag bit 0, 2 Parallax, 4
 Alpha Blending and 8 Alpha Testing are the decal data's flag bits 0-2 [documented: the
@@ -136,7 +136,7 @@ and built (`nvse_jip7.rs`, #2039): jip7 108 of 108, jip7b 46 of 46 since.
 
 ### The colour's packing (2026-11-11, #2039)
 
-Probe job `rules2039`: 23 colours set on RipperImpactOrganic and BaseBallBatMetalImpact,
+Probe job `rules2039`: 23 colours set on two impact forms,
 each over 63063063, read back; GetImpactDataTrait 17 on every impact without DODT
 [observed; results private]. One rule fits every row:
 - **Set:** a number past 255255255 or below 0 sets nothing. Otherwise it is split as
@@ -148,12 +148,36 @@ each over 63063063, read back; GetImpactDataTrait 17 on every impact without DOD
 - **Checked by:** 256000 reads 1, 999000 reads 231003, 254999999 reads 254232002,
   16777215 reads 16009218, and 300, 1256, 65535 and 65536 read back as set. 255255255 is
   kept and 255255256 sets nothing. The two impacts gave the same rows.
-- **An impact without DODT** reads the decal data of its texture set (DNAM):
-  BallisticOrganicBBImpact reads 100000052, which is DecalOrganicBallisticBB's DODT colour
-  bytes 64 00 34 00. An impact with no texture set reads all four bytes as FF:
-  R 255, G 255, B 65535, which gives 255320535. This held for BaseBallBatMetalImpact,
-  BaseBallBatConcImpact, NoImpact, SwordOtherImpact and ImpactWaterSplashSm.
-- **Not probed:** that the other decal fields of such an impact also come from its texture
-  set [hypothesis]. Without one they read the defaults above.
-- **Probe side effect:** setting the colour back to 255320535 (past 255255255) set nothing,
-  so the bat impact kept 1256 for the rest of that game session. Nothing was saved.
+- **An impact without DODT** reads its texture set's decal colour if available (see #10591
+  below for the other decal fields). An impact with no texture set reads all four colour
+  bytes as `FF`: R `255`, G `255`, B `65535`, which gives `255320535` [observed:
+  `rules2039`, `GetImpactDataTrait 17` on impacts lacking both DODT and DNAM].
+- **Probe side effect:** the attempted colour restore exceeded the setter range,
+  so the edited colour persisted for the session. Nothing was saved.
+
+### GetImpactDataTrait decal source (#10591)
+
+[observed: 2026-12-29, Fallout: New Vegas 1.4.0.525, xNVSE 6.4.9, JIP LN 57.30,
+JohnnyGuitar 528, ten official masters, isolated session from the harness start interior.
+Emit and run `tools/capture/nvse/catalogs/fix_get_impact_data_trait_20261229.json`,
+probe `impact`. The callback runs with PlayerREF. The private stage mirrors console prints to a log.]
+Each row starts with trait 5. The baseline continues with traits 8-17. The remaining rows
+sample 8, 9, 12, 16 and 17 except restored (omits 12) and added (8 only).
+`fnvtool esm decode` confirms the first IPCT lacks DODT, carries No Decal Data and links
+to a TXST (`0001A32C`) with DODT. The replacement TXST (`0000444F`) lacks DODT. The
+second IPCT has neither DNAM nor DODT.
+- **Baseline (`base`):** trait 5 reads `0001A32C`; traits 8 to 15 and 17 read the linked
+  TXST's DODT, and trait 16 reads its whole flag byte shifted left one plus the impact's
+  own bit 0.
+- **Texture swap (`empty`, `restored`):** swapping trait 5 to `0000444F` and back to
+  `0001A32C` updates trait 5 readback, while sampled traits 8, 9, 12, 16 and 17 read the
+  same as before.
+- **Numeric write (`numeric`, `switched`):** after width `13` is written to trait 8, only
+  trait 8 changes (reading `13`), and swapping trait 5 to `0000444F` again leaves trait 8
+  at `13` and the other sampled decal traits unchanged.
+- **Texture added (`added`):** setting trait 5 to `0001A32C` on the second IPCT updates
+  trait 5 to `0001A32C` while trait 8 stays at the no-data default `8`.
+[decision] Prefer each IPCT field including session writes, then the winning authored
+DNAM texture set, then the existing defaults. Trait 16 combines the low IPCT flag bit
+with the full texture decal flag byte shifted left one [inferred from the baseline].
+Clone isolation is a synthetic control, unverified in the original game.

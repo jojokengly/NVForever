@@ -34,14 +34,22 @@
 //!   owner 2026-10-31, #1106; it may not match the original]. With a weapon drawn the
 //!   equip waits until its holster clip has run, so the old weapon is the one seen and
 //!   heard going away (`crate::weapon_wheel`'s `SwapWait`).
+//! - **Scripts** ([`sync_scripts`]): SetHotkeyItem, SetHotkeyItemRef, SetHotkey,
+//!   ClearHotkey, ClearAllHotkeys and RestoreHotkeys change these slots, and GetHotkeyItem,
+//!   GetHotkeyItemRef, GetHotkeySlot and SaveHotkeys read them. The two are compared before
+//!   a frame's scripts and after them. Slot 2 stays Ammo Swap whatever a script puts there
+//!   [design].
 //! - **Saved** under `hotkeys` in the engine's part of a save ([`SAVE_HOOK`]); the
 //!   remembered slots of gone items under `hotkeys_gone` ([`GONE_SAVE_HOOK`]).
 //!
 //! Log lines: `hotkeys: slot <n> holds <name> (<form>)`, `hotkeys: slot <n>: <outcome>`.
 
+use fnv_extender::traits::*;
 use crate::bindings::Control;
 use crate::save::SaveHook;
 use bevy::prelude::*;
+use fnv_game::ext_state::nvse_other::HotkeyRow;
+use fnv_game::game::Game;
 use fnv_sim::forms::{FormStore, ItemKind};
 use fnv_sim::world::SimError;
 use fnv_sim::{FormId, Pick, World};
@@ -276,6 +284,117 @@ pub(crate) fn clear_gone_items(mut hotkeys: ResMut<Hotkeys>, mut gone: ResMut<Go
         };
         let name = sim.name(FormId(s.item)).as_deref().unwrap_or("?").to_string();
         info!("hotkeys: slot {}: {name} ({}) {what}", i + 1, FormId(s.item));
+    }
+}
+
+/// The unit a script's hotkey without one (SetHotkeyItem) stands for: of the player's units
+/// of `item` the one in use, else the first [hypothesis: the functions name an item only].
+fn unit_of(world: &mut World<'_>, item: FormId) -> Slot {
+    let unit = world.inventory_mut(PLAYER).ok().and_then(|inv| {
+        let mut units = inv.groups().filter(|g| g.0 == item).map(|g| g.1);
+        let first = units.next()?;
+        Some(if first.equipped { first } else { units.find(|e| e.equipped).unwrap_or(first) })
+    });
+    unit.map_or(Slot::new(item.0, 0), |e| Slot { item: item.0, mods: e.mods, condition: e.condition })
+}
+
+/// The slot `index` as scripts see it: its item, and its unit's health (-1: any) and mods
+/// as SetHotkey takes them and SaveHotkeys gives them.
+fn script_row(game: &Game<'_>, slot: Option<Slot>) -> Option<HotkeyRow> {
+    slot.map(|s| {
+        let item = FormId(s.item);
+        let full = game.world.forms.item(item).and_then(|i| i.health).unwrap_or(0).max(0) as f32;
+        let health = s.condition.filter(|_| full > 0.0).map_or(-1.0, |c| c * full);
+        (item, Some((health, s.mods)))
+    })
+}
+
+/// Make the scripts' hotkeys (`OtherState::hotkeys`) and the player's one (module notes):
+/// what a script changed since the last time goes into the slots, then the slots as they
+/// are go to the scripts. The slots that changed.
+pub fn sync_scripts(hotkeys: &mut Hotkeys, gone: &mut GoneHotkeys, game: &mut Game<'_>) -> Vec<usize> {
+    let cleared = std::mem::take(&mut game.other.hotkeys_cleared);
+    let before = hotkeys.0;
+    let rows: [_; SLOTS] = std::array::from_fn(|i| game.other.hotkeys[i].map(|item| (item, game.other.lutana.lu2.hotkey_data[i])));
+    let set = |i: usize| rows[i] != game.other.hotkeys_seen[i];
+    let changed: Vec<usize> = (0..SLOTS).filter(|&i| !hotkeys.is_ammo_swap(i) && set(i)).collect();
+    // Emptied slots first: an item a script moved is then not taken out of its new slot.
+    for i in 0..SLOTS {
+        if hotkeys.is_ammo_swap(i) {
+            continue;
+        }
+        if cleared & (1 << i) != 0 {
+            gone.0[i] = None;
+        }
+        if rows[i].is_none() && changed.contains(&i) {
+            hotkeys.0[i] = None;
+            gone.0[i] = None;
+        }
+    }
+    for i in changed {
+        let Some((item, unit)) = rows[i] else { continue };
+        let (kind, full) = game.world.forms.item(item).map_or((None, 0.0), |f| (Some(f.kind), f.health.unwrap_or(0) as f32));
+        let slot = match unit {
+            None => unit_of(&mut game.world, item),
+            // Its health out of the item's full health [hypothesis: as GetCurrentHealth]; a
+            // negative one is any.
+            Some((health, mods)) => Slot { item: item.0, mods, condition: (health >= 0.0 && full > 0.0).then(|| (health / full).clamp(0.0, 1.0)) },
+        };
+        if let Err(why) = hotkeys.assign(i, slot, kind) {
+            debug!("hotkeys: slot {}: a script's {item} not assigned: {why:?}", i + 1);
+        }
+    }
+    for i in (0..SLOTS).filter(|&i| !hotkeys.is_ammo_swap(i)) {
+        let row = script_row(game, hotkeys.0[i]);
+        game.other.hotkeys[i] = row.map(|r| r.0);
+        game.other.lutana.lu2.hotkey_data[i] = row.and_then(|r| r.1);
+        game.other.hotkeys_seen[i] = row;
+    }
+    (0..SLOTS).filter(|&i| hotkeys.0[i] != before[i]).collect()
+}
+
+/// [`sync_scripts`] as a system, before a frame's scripts and after them: only when a side
+/// changed, and not while a save is being put back (as [`clear_gone_items`]).
+pub(crate) fn sync_script_hotkeys(
+    mut hotkeys: ResMut<Hotkeys>,
+    mut gone: ResMut<GoneHotkeys>,
+    sim: Option<ResMut<crate::sim::SimState>>,
+    script: Option<ResMut<crate::script::ScriptState>>,
+    pending: Option<Res<crate::save::PendingEngine>>,
+) {
+    let (Some(mut sim), Some(mut script)) = (sim, script) else { return };
+    if pending.is_some() {
+        return;
+    }
+    let same = |game: &Game<'_>| {
+        let (o, d) = (&game.other, &game.other.lutana.lu2.hotkey_data);
+        o.hotkeys_cleared == 0
+            && (0..SLOTS).all(|i| {
+                hotkeys.is_ammo_swap(i) || (o.hotkeys[i].map(|item| (item, d[i])) == o.hotkeys_seen[i] && script_row(game, hotkeys.0[i]) == o.hotkeys_seen[i])
+            })
+    };
+    if script.bypass_change_detection().rt.as_ref().is_none_or(|rt| same(&rt.game)) {
+        return;
+    }
+    let sim = &mut *sim;
+    let Some(rt) = script.rt.as_mut() else { return };
+    let before = gone.0;
+    let changed = crate::script::with_world(rt, sim, |rt| sync_scripts(hotkeys.bypass_change_detection(), gone.bypass_change_detection(), &mut rt.game));
+    if gone.0 != before {
+        gone.set_changed();
+    }
+    if changed.is_empty() {
+        return;
+    }
+    hotkeys.set_changed();
+    for i in changed {
+        match hotkeys.0[i] {
+            Some(s) => {
+                let name = sim.name(FormId(s.item)).as_deref().unwrap_or("?").to_string();
+                info!("hotkeys: slot {} holds {name} ({}{}) (script)", i + 1, FormId(s.item), s.condition_note());
+            }
+            None => info!("hotkeys: slot {} emptied (script)", i + 1),
+        }
     }
 }
 
@@ -782,5 +901,139 @@ mod tests {
         assert_eq!(icon_override(item, Some(&script)).as_deref(), Some("interface\\icons\\explicit.dds"));
         script.rt.as_mut().unwrap().game.showoff.hotkey_icons.remove(&item);
         assert_eq!(icon_override(item, Some(&script)).as_deref(), Some("interface\\icons\\ysi_pistol.dds"));
+    }
+
+    /// A game with two weapons (0x900, 0x901, full health 100), an aid item (0x902) and a
+    /// miscellaneous one (0x903), one of each carried.
+    fn scripted() -> crate::script::ScriptState {
+        use crate::script_draw::tests::{record, sub, top};
+        let z = |s: &str| [s.as_bytes(), &[0]].concat();
+        let gun = |id, name| {
+            let data = [0i32.to_le_bytes().to_vec(), 100i32.to_le_bytes().to_vec(), 1f32.to_le_bytes().to_vec(), 10i16.to_le_bytes().to_vec(), vec![1]].concat();
+            record(b"WEAP", 0, id, &[sub(b"EDID", z(name)), sub(b"DNAM", vec![0; 204]), sub(b"DATA", data)])
+        };
+        let header = [1.34f32.to_le_bytes(), 0u32.to_le_bytes(), 0x1000u32.to_le_bytes()].concat();
+        let bytes = [
+            record(b"TES4", 1, 0, &[sub(b"HEDR", header)]),
+            top(b"NPC_", &record(b"NPC_", 0, 7, &[sub(b"EDID", z("Player"))])),
+            top(b"WEAP", &[gun(0x900, "GunA"), gun(0x901, "GunB")].concat()),
+            top(b"ALCH", &record(b"ALCH", 0, 0x902, &[sub(b"EDID", z("Aid")), sub(b"DATA", 1f32.to_le_bytes().to_vec())])),
+            top(b"MISC", &record(b"MISC", 0, 0x903, &[sub(b"EDID", z("Junk")), sub(b"DATA", vec![0; 8])])),
+        ]
+        .concat();
+        let mut s = crate::script::ScriptState::over_plugins(&[fnv_esm::Plugin::parse(&bytes, "Hotkeys.esm".into()).unwrap()]);
+        let w = &mut s.rt.as_mut().unwrap().game.world;
+        for id in [0x900, 0x901, 0x902, 0x903] {
+            w.add_item(PLAYER, FormId(id), 1).unwrap();
+        }
+        s
+    }
+
+    fn run(g: &mut Game<'_>, body: &str) -> f64 {
+        match g.run_query(&format!("Begin Function {{}}\n{body}\nEnd\n"), Default::default()) {
+            Ok(fnv_script::vm::XVal::Num(n)) => n,
+            Ok(fnv_script::vm::XVal::Ref(r)) => f64::from(r),
+            other => panic!("{body}: {other:?}"),
+        }
+    }
+
+    /// What scripts set is what the keys use, and what the player assigned is what scripts
+    /// read.
+    #[test]
+    fn scripts_and_the_player_share_the_hotkeys() {
+        let mut s = scripted();
+        let g = &mut s.rt.as_mut().unwrap().game;
+        let (mut h, mut gone) = (Hotkeys::default(), GoneHotkeys::default());
+        let read = |g: &mut Game<'_>, k: u32| run(g, &format!("SetFunctionValue (GetHotkeyItem {k})")) as u32;
+        // The player's: scripts read it.
+        h.assign(0, slot(0x900), Some(ItemKind::Weapon)).unwrap();
+        assert!(sync_scripts(&mut h, &mut gone, g).is_empty(), "the slots are as the player set them");
+        assert_eq!((read(g, 1), read(g, 3)), (0x900, 0));
+        assert_eq!(h.0[0], Some(slot(0x900)));
+        // A script's: the slot holds it.
+        run(g, "SetHotkeyItem 3 GunB");
+        assert_eq!(sync_scripts(&mut h, &mut gone, g), [2]);
+        assert_eq!(h.0[2].map(|s| s.item), Some(0x901));
+        assert_eq!(use_slot(&mut g.world, h.0[2]), Used::Equipped);
+        // Moved by the player: both keys follow for scripts.
+        h.assign(4, h.0[2].unwrap(), Some(ItemKind::Weapon)).unwrap();
+        sync_scripts(&mut h, &mut gone, g);
+        assert_eq!((read(g, 3), read(g, 5)), (0, 0x901));
+        // Cleared by a script.
+        run(g, "ClearHotkey 1");
+        assert_eq!(sync_scripts(&mut h, &mut gone, g), [0]);
+        assert_eq!(h.0[0], None);
+        // Nothing more to do, and nothing a hotkey cannot hold.
+        assert!(sync_scripts(&mut h, &mut gone, g).is_empty());
+        run(g, "SetHotkeyItem 4 Junk");
+        assert!(sync_scripts(&mut h, &mut gone, g).is_empty());
+        assert_eq!(read(g, 4), 0);
+        // Key 2 is Ammo Swap: the script's item stays the script's.
+        run(g, "SetHotkeyItem 2 Aid");
+        assert!(sync_scripts(&mut h, &mut gone, g).is_empty());
+        assert_eq!((h.0[1], read(g, 2)), (None, 0x902));
+    }
+
+    /// Saving the keys, clearing them and restoring them (mods that swap sets) gives back
+    /// each key with its unit, also when the script moves items between keys.
+    #[test]
+    fn a_script_saves_clears_and_restores_the_hotkeys() {
+        let mut s = scripted();
+        let g = &mut s.rt.as_mut().unwrap().game;
+        let (mut h, mut gone) = (Hotkeys::default(), GoneHotkeys::default());
+        let modded = Slot { item: 0x900, mods: 2, condition: Some(0.5) };
+        h.0[0] = Some(modded);
+        h.0[3] = Some(slot(0x902));
+        sync_scripts(&mut h, &mut gone, g);
+        let before = h.clone();
+        run(g, "array_var a\nlet a := SaveHotkeys\nClearAllHotkeys\nRestoreHotkeys a");
+        assert!(sync_scripts(&mut h, &mut gone, g).is_empty(), "cleared and restored in one run");
+        assert_eq!(h, before);
+        // A swap of two keys' items in one run.
+        run(g, "SetHotkeyItem 1 Aid\nSetHotkey 4 GunA 50 2");
+        assert_eq!(sync_scripts(&mut h, &mut gone, g), [0, 3]);
+        assert_eq!((h.0[0].map(|s| s.item), h.0[3]), (Some(0x902), Some(modded)));
+        // From one key to another, the first emptied after.
+        run(g, "SetHotkey 6 GunA 50 2\nClearHotkey 4");
+        assert_eq!(sync_scripts(&mut h, &mut gone, g), [3, 5]);
+        assert_eq!((h.0[3], h.0[5]), (None, Some(modded)));
+    }
+
+    /// An item that is gone leaves its key for scripts too; a key a script then clears does
+    /// not get it back.
+    #[test]
+    fn a_script_clears_the_hotkey_of_an_item_that_is_gone() {
+        let mut s = scripted();
+        let g = &mut s.rt.as_mut().unwrap().game;
+        let (mut h, mut gone) = (Hotkeys::default(), GoneHotkeys::default());
+        h.0[0] = Some(slot(0x900));
+        sync_scripts(&mut h, &mut gone, g);
+        g.world.remove_item(PLAYER, FormId(0x900), 1).unwrap();
+        clear_gone(&mut h, &mut gone, &mut g.world);
+        sync_scripts(&mut h, &mut gone, g);
+        assert_eq!(run(g, "SetFunctionValue (GetHotkeyItem 1)"), 0.0);
+        assert_eq!(gone.0[0], Some(slot(0x900)));
+        run(g, "ClearHotkey 1");
+        sync_scripts(&mut h, &mut gone, g);
+        assert_eq!(gone.0[0], None);
+        g.world.add_item(PLAYER, FormId(0x900), 1).unwrap();
+        assert!(clear_gone(&mut h, &mut gone, &mut g.world).is_empty());
+    }
+
+    /// The system: another game's table (a save loaded) never empties the player's keys.
+    #[test]
+    fn a_new_games_scripts_read_the_loaded_hotkeys() {
+        let mut app = App::new();
+        let h = Hotkeys([Some(slot(0x900)), None, None, None, None, None, None, None], false);
+        app.insert_resource(h.clone()).init_resource::<GoneHotkeys>().insert_resource(crate::sim::test_world::sim(Vec::new(), Vec::new()));
+        app.add_systems(Update, sync_script_hotkeys);
+        for _ in 0..2 {
+            let s = scripted();
+            app.insert_resource(s);
+            app.update();
+            assert_eq!(*app.world().resource::<Hotkeys>(), h);
+            let s = app.world().resource::<crate::script::ScriptState>();
+            assert_eq!(s.rt.as_ref().unwrap().game.other.hotkeys[0], Some(FormId(0x900)));
+        }
     }
 }

@@ -23,6 +23,7 @@
 //! the package it runs (the smoke test `resurrect-actor` reads them).
 
 use crate::actors::ActorWorld;
+use crate::appearance::with_played;
 use crate::limbs::ActorRig;
 use crate::ragdoll::{Corpse, Ragdolls};
 use crate::world::WorldData;
@@ -53,7 +54,7 @@ fn show_resurrections(
     mut ragdolls: ResMut<Ragdolls>,
     mut phys: Option<ResMut<PhysState>>,
     actor_world: Option<Res<ActorWorld>>,
-    sim: Option<Res<nvf_play::sim::SimState>>,
+    mut sim: Option<ResMut<nvf_play::sim::SimState>>,
     mut residents: Option<ResMut<crate::residents::Residents>>,
     world: Res<WorldData>,
     mut parts: ResMut<ActorParts>,
@@ -84,7 +85,7 @@ fn show_resurrections(
     });
     for res in rt.game.take_resurrections() {
         let id = res.actor.0;
-        let name = rt.game.data.name(rt.game.world.placed.get(res.actor).map_or(res.actor, |p| p.base));
+        let name = with_played(rt, sim.as_mut().map(|s| s.bypass_change_detection()), |g| g.data.name(fnv_game::functions::base_of(g, res.actor).unwrap_or(res.actor)));
         let root = roots.iter().find(|r| r.1 .0 == id);
         if !res.regenerated {
             info!("resurrect: {} ({name}) healed, alive already", res.actor);
@@ -97,11 +98,13 @@ fn show_resurrections(
         // rest (capture rs1: the reference follows the ragdoll and stands up there).
         let pelvis = ragdoll_bodies.iter().find(|(r, _)| r.reference == id).map_or(0, |(_, c)| pelvis_body(c));
         let live = phys.as_deref().and_then(|p| p.world.ragdoll_nodes(id)).and_then(|n| n.get(pelvis).copied().flatten().map(|b| b.translation));
-        let body = live.or_else(|| ragdolls.rest.get(&id).and_then(|r| r.get(pelvis).copied().flatten().map(|i| i.translation)));
+        // One a script moved and not drawn there yet: at the place it was given.
+        let body = live.or_else(|| ragdolls.moved_to(id)).or_else(|| ragdolls.rest.get(&id).and_then(|r| r.get(pelvis).copied().flatten().map(|i| i.translation)));
         if let Some(at) = body {
-            rt.game.stand_where_the_body_lies(res.actor, at);
+            // In the played world, which the residents read its place from.
+            with_played(rt, sim.as_deref_mut(), |g| g.stand_where_the_body_lies(res.actor, at));
         }
-        ragdolls.rest.remove(&id);
+        ragdolls.forget(id);
         if let Some(p) = phys.as_deref_mut() {
             p.world.remove_ragdoll(id);
         }
@@ -111,7 +114,7 @@ fn show_resurrections(
             continue;
         };
         let was = if corpse { "ragdoll" } else if dying { "death pose" } else { "body" };
-        let state = rt.game.world.peek(res.actor).map(|s| (s.pos, s.rot));
+        let (state, hidden) = with_played(rt, sim.as_mut().map(|s| s.bypass_change_detection()), |g| (g.world.peek(res.actor).map(|s| (s.pos, s.rot)), !g.present(res.actor)));
         let (pos, rot) = state.unwrap_or_default();
         let at = format!("({:.0}, {:.0}, {:.0})", pos[0], pos[1], pos[2]);
         if residents.as_deref_mut().is_some_and(|r| r.redraw(&mut commands, id)) {
@@ -120,7 +123,6 @@ fn show_resurrections(
             continue;
         }
         // Drawn by its cell: spawned again there, where the game has its reference.
-        let hidden = !rt.game.present(res.actor);
         let mut ctx = ActorCtx { cache: &mut parts, models: &mut models };
         let Some(drawn) = respawn(&mut commands, e, parent.parent(), id, (pos, rot), hidden, &aw, sim.as_deref().map(|s| &s.world), &world, &mut ctx, &transforms, &mut spawn_stats) else { continue };
         info!("resurrect: {} ({name}) alive again (animate {flag}): its {was} taken away, {} at {at}, rolls {}, {} of its own items made up again", res.actor, if drawn { "spawned standing" } else { "could not be drawn" }, res.rolls, res.restocked);
@@ -156,16 +158,73 @@ pub(crate) fn respawn(
     let to_parent = transforms.get(parent).map_or(Affine3A::IDENTITY, |t| t.compute_affine()).inverse();
     let m = Mat3::from_cols_array(&fnv_world::transform::ref_rotation(rot)).transpose();
     let rt_affine = to_parent * Affine3A::from_mat3_translation(m * p.scale, Vec3::from_array(pos));
-    commands.entity(root).despawn();
-    Some(match &base.sig {
+    let drawn = match &base.sig {
         b"NPC_" => crate::actors::spawn(commands, parent, rt_affine, Vec3::from_array(pos), id, base.form_id, aw, sim, ctx, stats, hidden),
         b"CREA" => crate::actors::spawn_creature(commands, parent, rt_affine, id, base.form_id, aw, ctx, stats, hidden),
         _ => false,
-    })
+    };
+    if drawn {
+        crate::stray_commands::despawn(commands, root, "resurrect, old body");
+    }
+    Some(drawn)
 }
 
 /// The ragdoll body on the pelvis (the body the actor's place is read from), else the
 /// first.
 fn pelvis_body(c: &Corpse) -> usize {
     c.data.bodies.iter().position(|b| b.object.node.as_deref().is_some_and(|n| n.to_ascii_lowercase().contains("pelvis"))).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::outfits::tests::{empty_world_data, game, spawn_fixture};
+    use nvf_play::script::with_world;
+    use nvf_play::sim::SimState;
+
+    /// The place a body came to rest reaches the played world, which the residents' `drive`
+    /// reads the raised actor's place from (`with_world`), not only the world the game holds
+    /// between scripts.
+    #[test]
+    fn a_raised_actor_stands_where_its_body_lay_in_the_played_world() {
+        let at = [300.0, 40.0, 7.0];
+        assert_eq!(raised_at(at, None), Some(at), "where the engine puts it");
+    }
+
+    /// Moved by a script and raised before it is drawn there: at the place given, not where
+    /// the kept pose has its first body.
+    #[test]
+    fn a_raised_actor_stands_where_a_script_moved_its_body() {
+        let to = [900.0, 50.0, 9.0];
+        assert_eq!(raised_at([300.0, 40.0, 7.0], Some(to)), Some(to));
+    }
+
+    /// Where the played world has an actor raised whose body was kept at `at`, and moved to
+    /// `moved` by a script since.
+    fn raised_at(at: [f32; 3], moved: Option<[f32; 3]>) -> Option<[f32; 3]> {
+        let (mut app, old, _files) = spawn_fixture(true);
+        let w = app.world_mut();
+        let id = FormId(w.get::<ActorRig>(old).unwrap().reference);
+        let mut sim = w.resource_mut::<SimState>();
+        assert_eq!(sim.world.peek(id).unwrap().pos, [0.0; 3], "it died away from where its body lies");
+        let mut g = game(fnv_sim::World::new(sim.forms, sim.refs, Default::default()));
+        g.extra.entry(id).or_default().dead = true;
+        let mut script = ScriptState::over_plugins(&[]);
+        script.rt.as_mut().unwrap().game = g;
+        // The script's ResurrectActor runs with the played world in the game.
+        with_world(script.rt.as_mut().unwrap(), &mut sim, |rt| rt.game.resurrect(id, false));
+        let mut ragdolls = Ragdolls::default();
+        ragdolls.rest.insert(id.0, vec![Some(fnv_collide::Iso { translation: at, ..fnv_collide::Iso::IDENTITY })]);
+        if let Some(to) = moved {
+            ragdolls.falling.insert(id.0, crate::ragdoll::Falling::To(to));
+        }
+        app.insert_resource(empty_world_data()).insert_resource(script).insert_resource(ragdolls).init_resource::<Time>().add_systems(Update, show_resurrections);
+        app.update();
+        let mut script = app.world_mut().remove_resource::<ScriptState>().unwrap();
+        let rt = script.rt.as_mut().unwrap();
+        let left = app.world().resource::<Ragdolls>();
+        assert!(!left.rest.contains_key(&id.0) && left.falling.is_empty(), "the resurrection was taken up");
+        assert!(rt.game.teleported.contains(&id), "and its walker is told to start again");
+        with_world(rt, &mut app.world_mut().resource_mut::<SimState>(), |rt| rt.game.world.peek(id).map(|s| s.pos))
+    }
 }

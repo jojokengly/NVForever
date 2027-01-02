@@ -7,8 +7,8 @@ env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "10:15", NVF_P
 args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--pos=-68375,4800,8700"]
 run_seconds = 17
 order = [[
-  { re = 'pause menu: rows 2-13 of \d+ shown', label = "a notch of the wheel shows the next row (a window of 12 lines, #2377)", known_failing = "#3375: the menu overhaul (2026-11-15/16) made the window 11 lines, so the log reads rows 2-12, 3-13, 4-14 and 3-13; this scenario still names the 12-line window of #2377 (settings-scroll-headings has the 11-line one)" },
-  { re = 'pause menu: rows 3-14 of \d+ shown', known_failing = "#3375: the menu overhaul (2026-11-15/16) made the window 11 lines, so the log reads rows 2-12, 3-13, 4-14 and 3-13; this scenario still names the 12-line window of #2377 (settings-scroll-headings has the 11-line one)" },
-  { re = 'pause menu: rows 4-15 of \d+ shown', known_failing = "#3375: the menu overhaul (2026-11-15/16) made the window 11 lines, so the log reads rows 2-12, 3-13, 4-14 and 3-13; this scenario still names the 12-line window of #2377 (settings-scroll-headings has the 11-line one)" },
-  { re = 'pause menu: rows 3-14 of \d+ shown', label = "a notch up shows the row before again", known_failing = "#3375: the menu overhaul (2026-11-15/16) made the window 11 lines, so the log reads rows 2-12, 3-13, 4-14 and 3-13; this scenario still names the 12-line window of #2377 (settings-scroll-headings has the 11-line one)" },
+  { re = 'pause menu: rows 2-12 of \d+ shown', label = "a notch of the wheel shows the next row (a window of 11 lines since the menu overhaul of 2026-11-15/16, #3375; it was 12, #2377)" },
+  { re = 'pause menu: rows 3-13 of \d+ shown' },
+  { re = 'pause menu: rows 4-14 of \d+ shown' },
+  { re = 'pause menu: rows 3-13 of \d+ shown', label = "a notch up shows the row before again" },
 ]]

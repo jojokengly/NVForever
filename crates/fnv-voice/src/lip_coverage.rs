@@ -42,7 +42,8 @@ fn bucket(d: i64) -> &'static str {
 }
 
 /// The summary. With `lengths`, each file's sound is measured too (its headers are read
-/// from the archive) and the animation's end is compared with the sound's.
+/// from the archive) and the animation's end is compared with the sound's; a sound whose
+/// length [`VoiceBank::seconds`] refuses is counted apart, with its path.
 pub fn lip_coverage(bank: &VoiceBank, lengths: bool) -> Value {
     let ix = &bank.index;
     let vfs = bank.vfs();
@@ -77,6 +78,7 @@ pub fn lip_coverage(bank: &VoiceBank, lengths: bool) -> Value {
     let mut with_text = 0u64;
     // Animation against sound.
     let mut with_sound = 0u64;
+    let mut refused: Vec<Value> = Vec::new();
     let mut end_vs_sound: BTreeMap<&'static str, u64> = BTreeMap::new();
     let mut speech_vs_sound: BTreeMap<&'static str, u64> = BTreeMap::new();
     let (mut anim_seconds, mut sound_seconds) = (0.0f64, 0.0f64);
@@ -147,7 +149,12 @@ pub fn lip_coverage(bank: &VoiceBank, lengths: bool) -> Value {
         }
 
         if lengths {
-            let sound = crate::path::SOUND_EXTENSIONS.iter().find_map(|ext| bank.seconds(&format!("{}.{ext}", &p[..p.len() - 4])));
+            let sounds: Vec<String> = crate::path::SOUND_EXTENSIONS.iter().map(|ext| format!("{}.{ext}", &p[..p.len() - 4])).collect();
+            let sound = sounds.iter().find_map(|s| bank.seconds(s));
+            if sound.is_none() {
+                // A sound is there, but no line may last as long as it says.
+                refused.extend(sounds.iter().find_map(|s| bank.info(s).map(|i| json!({"path": s, "seconds": i.seconds}))));
+            }
             if let Some(secs) = sound {
                 with_sound += 1;
                 sound_seconds += secs;
@@ -232,6 +239,8 @@ pub fn lip_coverage(bank: &VoiceBank, lengths: bool) -> Value {
     if lengths {
         out["against_sound"] = json!({
             "files_with_a_sound": with_sound,
+            "files_whose_sound_has_a_refused_length": refused.len(),
+            "refused_first": refused.iter().take(10).collect::<Vec<_>>(),
             "frames_per_second": FRAMES_PER_SECOND,
             "animation_seconds": (anim_seconds * 10.0).round() / 10.0,
             "sound_seconds": (sound_seconds * 10.0).round() / 10.0,
@@ -240,4 +249,35 @@ pub fn lip_coverage(bank: &VoiceBank, lengths: bool) -> Value {
         });
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::index::VoiceIndex;
+    use fnv_vfs::Vfs;
+    use std::sync::Arc;
+
+    /// A sound of no length is not measured against its animation, and is counted and
+    /// named (#10601); a file with no sound at all is neither.
+    #[test]
+    fn a_refused_length_is_counted_apart() {
+        let dir = std::env::temp_dir().join(format!("fnv-voice-lip-coverage-{}", std::process::id()));
+        let voice = dir.join("sound").join("voice");
+        std::fs::create_dir_all(&voice).unwrap();
+        let lip = Lip { version: 1, flag: 1, start_frame: 0, frames: vec![[0.0; CHANNELS]; 30] }.to_bytes();
+        for name in ["whole", "empty", "alone"] {
+            std::fs::write(voice.join(format!("{name}.lip")), &lip).unwrap();
+        }
+        std::fs::write(voice.join("whole.wav"), crate::length::synth::wav_pcm(1, 22050, 16, 22050)).unwrap();
+        std::fs::write(voice.join("empty.wav"), crate::length::synth::wav_pcm(1, 22050, 16, 0)).unwrap();
+        let bank = VoiceBank::new(VoiceIndex::default(), Arc::new(Vfs::open(&dir, &[]).unwrap()));
+        let c = lip_coverage(&bank, true);
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(c["decoded_without_residue"], 3, "{c}");
+        let s = &c["against_sound"];
+        assert_eq!(s["files_with_a_sound"], 1);
+        assert_eq!(s["files_whose_sound_has_a_refused_length"], 1);
+        assert_eq!(s["refused_first"], json!([{"path": "sound\\voice\\empty.wav", "seconds": 0.0}]));
+    }
 }

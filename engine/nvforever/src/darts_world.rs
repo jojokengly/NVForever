@@ -5,14 +5,14 @@
 //! pull-back while the throw is held and the arc].
 //!
 //! - **The stage** [design]: first person at the line on
-//!   the player's own turn (`nvf_play::minigames::OWN_EYE`); otherwise the camera stands
+//!   the player's own turn (`nvf_minigames::minigames::OWN_EYE`); otherwise the camera stands
 //!   fixed behind the throw line (`EYE`) and the player's own body is seen in third
 //!   person. The weapon is put away throughout. The player whose turn it is steps up to the line
 //!   (`minigames::UP`), the other waits back from it (`WAIT`).
 //! - **The throwers' arms** (`darts_arm.rs`): posed for each throw, the player's and the
 //!   opponent's alike; each held dart is drawn in its thrower's hand and flies from where
 //!   the hand was when it let go.
-//! - **The opponent** (`nvf_play::darts_foes`): one of the board's people, held where the
+//! - **The opponent** (`nvf_minigames::darts_foes`): one of the board's people, held where the
 //!   game walks it (`Residents::hold_pose`) and let go after the match.
 //! - **The hand** ([`HAND`]): where a held dart is drawn when its thrower's hand is not
 //!   known (no body drawn), the dart pointing at the aim. Holding the button draws it
@@ -20,7 +20,7 @@
 //! - **The flight**: [`fnv_game::darts::FLIGHT`] seconds from the hand of whoever is at
 //!   the line to the landing point on an arc [`ARC`] high, the dart turned along its way.
 //! - **Watchers**: a co-op player near a board another player is throwing at sees that
-//!   board's darts too (its view's darts this turn, `nvf_play::coop_tables::DartsView`).
+//!   board's darts too (its view's darts this turn, `nvf_minigames::coop_tables::DartsView`).
 
 use crate::darts_arm::Hands;
 use crate::world::WorldRoot;
@@ -30,8 +30,8 @@ use fnv_game::darts;
 use fnv_sim::FormId;
 use nvf_assets::model::{ModelCtx, PreparedModel};
 use nvf_play::control::{PlayerControl, Pov};
-use nvf_play::coop_tables::{game, DartsView, Tables};
-use nvf_play::minigames::{first_person, BoardFrame, DartsScreen, Page, FACE_Y, OWN_EYE};
+use nvf_minigames::coop_tables::{game, DartsView, Tables};
+use nvf_minigames::minigames::{first_person, BoardFrame, DartsScreen, Page, FACE_Y, OWN_EYE};
 use nvf_play::sim::SimState;
 use std::sync::Arc;
 
@@ -100,7 +100,7 @@ fn stage(mut st: ResMut<Stage>, screen: Res<DartsScreen>, mut control: ResMut<Pl
         st.pov = Some(control.pov);
         info!("darts stage: the weapon away; first person on this player's turn, third otherwise");
     }
-    let own = screen.0.as_ref().is_some_and(nvf_play::minigames::first_person);
+    let own = screen.0.as_ref().is_some_and(nvf_minigames::minigames::first_person);
     let pov = if own { Pov::First } else { Pov::Third };
     if control.pov != pov {
         info!("darts stage: {}", if own { "first person, this player's turn" } else { "third person behind the line" });
@@ -119,7 +119,7 @@ type WayData<'w> = (Option<Res<'w, crate::nav::NavState>>, Option<Res<'w, crate:
 /// up, the way to where the walk goes is planned on the navmesh (`darts_foes::follow`).
 #[allow(clippy::too_many_arguments)]
 fn opponent(
-    mut opp: ResMut<nvf_play::darts_foes::DartsOpponent>,
+    mut opp: ResMut<nvf_minigames::darts_foes::DartsOpponent>,
     mut residents: Option<ResMut<crate::residents::Residents>>,
     mut held: Local<Option<(u32, Option<Entity>)>>,
     rigs: Query<(&crate::limbs::ActorRig, &Transform, Has<crate::furniture::OnFurniture>)>,
@@ -159,7 +159,7 @@ fn opponent(
     }
     let Some(o) = o else { return };
     if let Some(r) = residents.as_deref_mut() {
-        r.hold_pose(o.actor.0, crate::residents::RemotePose { feet: o.feet, heading: o.heading, moving: o.moving, furniture: None, space: 0 });
+        r.hold_pose(o.actor.0, crate::residents::RemotePose { feet: o.feet, heading: o.heading, moving: o.moving, furniture: None, space: 0, in_air: false });
     }
     if held.is_none() {
         info!("darts opponent: 0x{:08X} ({}) is walked by the game", o.actor.0, o.name);
@@ -179,7 +179,7 @@ fn opponent(
 /// (the last at the target); empty (straight) when there is no navmesh or no way, or the
 /// way is much longer than the straight line (a wall between: better straight than
 /// round the building) [design].
-fn way(o: &nvf_play::darts_foes::Opponent, nav: Option<&crate::nav::NavState>, world: Option<&crate::world::WorldData>, sim: Option<&SimState>) -> Vec<[f32; 3]> {
+fn way(o: &nvf_minigames::darts_foes::Opponent, nav: Option<&crate::nav::NavState>, world: Option<&crate::world::WorldData>, sim: Option<&SimState>) -> Vec<[f32; 3]> {
     let (Some(nav), Some(world), Some(sim)) = (nav, world, sim) else { return Vec::new() };
     let Some(cell) = sim.world.peek(FormId(o.board)).and_then(|s| s.cell) else { return Vec::new() };
     let Some(space) = crate::nav::space_of_cell(world, cell.0) else { return Vec::new() };
@@ -234,7 +234,7 @@ pub fn in_hand(hand: [f32; 3], aim: (f32, f32), draw: f32, bob: f32) -> ([f32; 3
 fn place(
     mut commands: Commands,
     mut st: ResMut<DartModels>,
-    (hands, opp, watching, time): (Res<Hands>, Res<nvf_play::darts_foes::DartsOpponent>, Res<crate::darts_arm::Watching>, Res<Time>),
+    (hands, opp, watching, time): (Res<Hands>, Res<nvf_minigames::darts_foes::DartsOpponent>, Res<crate::darts_arm::Watching>, Res<Time>),
     mut models: ModelCtx,
     screen: Res<DartsScreen>,
     tables: Option<Res<Tables>>,
@@ -262,7 +262,7 @@ fn place(
             // the other player's (its hand is known only while its arm is raised).
             // (Up to four players: whoever's turn it is when it is not this player's hand.)
             let theirs_up = !d.up_is_me();
-            let at_line = (opp.0.as_ref().is_some_and(|o| o.board == d.board && o.at_line()) || d.joined.is_some() || matches!(d.foe, nvf_play::minigames::Foe::Player(_))) && theirs_up && d.m.winner.is_none();
+            let at_line = (opp.0.as_ref().is_some_and(|o| o.board == d.board && o.at_line()) || d.joined.is_some() || matches!(d.foe, nvf_minigames::minigames::Foe::Player(_))) && theirs_up && d.m.winner.is_none();
             let to_throw = !d.flights.iter().any(|fl| fl.2 != d.mine()) && d.m.sides.get(d.m.up).is_some_and(|s| s.darts.len() < usize::from(darts::DARTS_PER_TURN));
             if let (true, true, Some(at)) = (at_line, to_throw, hands.now[1]) {
                 want.push(dart_at(&f, at, Vec3::Y));
@@ -372,7 +372,7 @@ mod tests {
         let back = f.to_local(w);
         assert!((back[1] - 10.0).abs() < 1e-3 && back[0].abs() < 1e-3);
         // The camera's ray towards the bull meets the face at the bull.
-        let eye = f.to_world(nvf_play::minigames::EYE);
+        let eye = f.to_world(nvf_minigames::minigames::EYE);
         let bull = f.to_world([0.0, FACE_Y, 0.0]);
         let (x, z) = f.on_face(eye, [bull[0] - eye[0], bull[1] - eye[1], bull[2] - eye[2]]).unwrap();
         assert!(x.abs() < 1e-3 && z.abs() < 1e-3, "{x} {z}");
@@ -404,7 +404,7 @@ mod tests {
 
     #[test]
     fn the_camera_behind_the_line_sees_past_the_thrower() {
-        use nvf_play::minigames::{EYE, LINE, UP, WAIT};
+        use nvf_minigames::minigames::{EYE, LINE, UP, WAIT};
         // Behind the line; the thrower and the hand between it and the board.
         const { assert!(EYE[1] < LINE[1] && LINE[1] < HAND[1] && HAND[1] < FACE_Y) };
         // The thrower stands off the camera's line to the bull, the waiting player behind

@@ -1,0 +1,15 @@
+[[scenario]]
+name = "load-keeps-form-edits"
+source = "[documented: GECK wiki Category: Savebaked Functions; docs/spec-notes/ext-save.md §1 and §5] #11202: what a script or the console changes in a plugin's form lasts through a load during play, until the game is closed"
+note = "the 10mm round (0x00004241); the load starts a new process as in load-handoff, and the console aid does not go with it, so the new run's line on the edits taken over is the sign; the values read back are a test in ammo_overrides.rs"
+areas = ["save", "scripts"]
+paths = ["engine/nvf-play/src/session_edits.rs", "crates/fnv-game/src/form_edits.rs", "engine/nvf-platform/src/handoff.rs"]
+env = { NVFOREVER_HOME = "handoff-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_CONSOLE = "18:SetAmmoConsumedPercent 100 Ammo10mm;18.5:SetAmmoTraitNumeric Ammo10mm 1 4;20:save form-edits-test;22:load form-edits-test", NVF_PLAY_TEST_HANDOFF_EXIT = "1" }
+args = ["--cell", "Goodsprings", "--play", "--pos=-68375,4800,8700"]
+run_seconds = 90
+ends = "test aid NVF_PLAY_TEST_HANDOFF_EXIT: the new run took over and its world is in"
+expect = [
+  { re = 'load: restored .*form-edits-test\.nvfsave', label = "the new run restores the save" },
+  { re = 'scripts: [1-9]\d* edits of forms taken over from the run before the load', count = 1, label = "the new run has the edits" },
+  { text = "are not taken over", count = 0, label = "none are refused" },
+]
