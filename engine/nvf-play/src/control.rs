@@ -2057,6 +2057,13 @@ pub fn sync_vehicle_pov(
     }
 }
 
+/// Camera-layer and mounted-vehicle resources read by [`place_camera`].
+type VehicleCamParams<'w> = (
+    Option<Res<'w, crate::codemod_hooks::CameraLayerState>>,
+    Option<Res<'w, crate::codemod_hooks::MountedVehiclePresentation>>,
+    Option<ResMut<'w, VehicleCameraState>>,
+);
+
 /// The camera: at the eye in first person; behind the shoulder in third person (turned by
 /// the orbit while circling), in front of whatever collision lies between the pivot and
 /// that spot. The shoulder and the distance are the aiming spot's with a gun aimed, the
@@ -2077,11 +2084,7 @@ pub fn place_camera(
     mut eased: Local<(Option<[f32; 3]>, Option<CameraSpot>)>,
     switches: Option<Res<crate::script_switches::ScriptSwitches>>,
     vanity: Option<Res<crate::vanity::Vanity>>,
-    (cam_layers, mounted_veh, veh_cam_state): (
-        Option<Res<crate::codemod_hooks::CameraLayerState>>,
-        Option<Res<crate::codemod_hooks::MountedVehiclePresentation>>,
-        Option<ResMut<VehicleCameraState>>,
-    ),
+    (cam_layers, mounted_veh, veh_cam_state): VehicleCamParams,
 ) {
     // Say which line the crosshair follows when it changes (smoke tests read it).
     let third = control.crosshair.is_some();
