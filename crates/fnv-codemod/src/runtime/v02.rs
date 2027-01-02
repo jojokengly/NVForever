@@ -4422,10 +4422,16 @@ impl vehicles::Host for Data {
         };
         self.gate_assets(|| crate::phase2d::validate_vehicle_spec(&domain)).map_err(invalid_arg)?;
         let owner = self.scope.owner.clone();
-        self.scope.state().record_phase2d_command(
-            &owner,
-            crate::phase2d::Phase2dCommand::DefineVehicle { spec: domain },
-        );
+        let mut state = self.scope.state();
+        state
+            .can_define_vehicle(&owner, &domain.vehicle_key)
+            .map_err(invalid_arg)?;
+        state
+            .try_record_phase2d_command(
+                &owner,
+                crate::phase2d::Phase2dCommand::DefineVehicle { spec: domain },
+            )
+            .map_err(|msg| gameplay::error(ErrorCode::Failed, msg))?;
         Ok(())
     }
 

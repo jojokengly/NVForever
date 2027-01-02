@@ -457,6 +457,13 @@ impl OwnedHandleRegistry {
             .count()
     }
 
+    /// Whether any live handle of `kind` currently references `backend`.
+    pub fn has_kind_backend(&self, kind: HandleKind, backend: u64) -> bool {
+        self.by_token
+            .values()
+            .any(|e| e.resource.kind == kind && e.resource.backend == backend)
+    }
+
     /// Aggregated live handle counts grouped by `(mod_id, HandleKind)` in deterministic order.
     pub fn counts_by_owner_kind(&self) -> BTreeMap<(String, HandleKind), usize> {
         let mut counts = BTreeMap::new();

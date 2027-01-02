@@ -908,6 +908,9 @@ declare vehicles: {
     set_use_prompt: (handle: OwnedHandle, prompt: "default" | "none" | { label: string }) -> (boolean?, HostError?),
     -- API 0.4 only, positive right.
     get_steering: ((handle: OwnedHandle) -> (number?, HostError?))?,
+    -- API 0.4, vehicles.control. Host-authoritative.
+    bind_ref: ((vehicle_key: string, target: FormId) -> (OwnedHandle?, HostError?))?,
+    unbind_ref: ((handle: OwnedHandle) -> (boolean?, HostError?))?,
     set_controls: (handle: OwnedHandle, controls: { throttle: number?, steer: number?, brake: number?, handbrake: boolean?, pitch: number?, roll: number?, lift: number? }) -> (boolean?, HostError?),
     apply_force: (handle: OwnedHandle, force: Vec3, local_point: Vec3?) -> (boolean?, HostError?),
     apply_torque: (handle: OwnedHandle, torque: Vec3) -> (boolean?, HostError?),

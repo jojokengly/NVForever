@@ -3231,6 +3231,26 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
                 }
             })?,
         )?;
+        lib.set(
+            "bind_ref",
+            lua.create_function(|lua, (key, target): (LuaString, u32)| {
+                use nvforever_codemod::v04::vehicle_ref_binding::bind_ref;
+                match bind_ref(&text(&key)?, target) {
+                    Ok(h) => wrap_handle(lua, h),
+                    Err(e) => multi_err(lua, e),
+                }
+            })?,
+        )?;
+        lib.set(
+            "unbind_ref",
+            lua.create_function(|lua, hval: Value| {
+                use nvforever_codemod::v04::vehicle_ref_binding::unbind_ref;
+                match unbind_ref(handle(&hval)?) {
+                    Ok(()) => multi_ok_unit(),
+                    Err(e) => multi_err(lua, e),
+                }
+            })?,
+        )?;
     }
     lib.set(
         "define_vehicle",

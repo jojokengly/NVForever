@@ -31,8 +31,8 @@ pub(super) use wit_v04::nvforever::api0_4_0::{
     anim_assets, anim_events, anim_ik_v04, camera_cinematic, combat_vats, container_rules,
     content_v04, crosshair, dialogue_v04, events_v04, external_bridge, forms_v04, motion_debug,
     motion_kernels, motion_types, movement_control, physical_rig, pose_control, procedural_gfx,
-    radio_audio, vehicle_motion, vehicle_shot_boxes, vfs_config, vfx_render_v04, world_builder_v04,
-    world_destruct,
+    radio_audio, vehicle_motion, vehicle_ref_binding, vehicle_shot_boxes, vfs_config,
+    vfx_render_v04, world_builder_v04, world_destruct,
 };
 pub(super) use wit_v04::{CodeModHostV04, CodeModHostV04Pre};
 
@@ -1528,6 +1528,101 @@ impl vehicle_shot_boxes::Host for Data {
         ) {
             return Err(failed("per-call command queue is full"));
         }
+        Ok(())
+    }
+}
+
+impl vehicle_ref_binding::Host for Data {
+    fn bind_ref(
+        &mut self,
+        vehicle_key: String,
+        target: u32,
+    ) -> Result<super::v02::modifier_types::OwnedHandle, types::Error> {
+        self.v04_claim_stage("vehicle-ref-binding", "vehicles.control")?;
+        crate::phase2d::validate_key(&vehicle_key, "vehicle-key").map_err(invalid_arg)?;
+        if target == 0 {
+            return Err(invalid_arg("target ref-id must be non-zero"));
+        }
+        let target_ref = self.live_ref(target);
+        let owner = self.scope.owner.clone();
+        {
+            let state = self.scope.state();
+            if !state.has_phase2d_host() {
+                return Err(gameplay::error(
+                    ErrorCode::NotLoaded,
+                    "vehicle host is not attached",
+                ));
+            }
+            if state.phase3a().is_some_and(|h| !h.is_authoritative_host()) {
+                return Err(denied(
+                    "only the host can bind a world reference to a vehicle",
+                ));
+            }
+            if !state.has_vehicle_definition(&owner, &vehicle_key) {
+                return Err(invalid_arg(format!(
+                    "vehicle key '{vehicle_key}' is not defined"
+                )));
+            }
+            if state.is_vehicle_ref_bound(target_ref) {
+                return Err(failed(format!(
+                    "reference {target_ref:#x} is already bound to a vehicle"
+                )));
+            }
+        }
+        let (token, out_handle) = self.mint_bounded_handle(
+            HandleKind::Vehicle,
+            u64::from(target_ref),
+            crate::phase2d::MAX_VEHICLES_PER_MOD,
+            "vehicles",
+        )?;
+        let mut state = self.scope.state();
+        if let Err(msg) = state.try_record_phase2d_command(
+            &owner,
+            crate::phase2d::Phase2dCommand::BindRef {
+                token,
+                vehicle_key,
+                target_ref,
+            },
+        ) {
+            state.rollback_inserted_handle(&owner, token, HandleKind::Vehicle);
+            return Err(failed(msg));
+        }
+        Ok(out_handle)
+    }
+
+    fn unbind_ref(
+        &mut self,
+        handle: super::v02::modifier_types::OwnedHandle,
+    ) -> Result<(), types::Error> {
+        self.v04_claim_stage("vehicle-ref-binding", "vehicles.control")?;
+        let token = self.check_handle(handle, HandleKind::Vehicle)?;
+        let owner = self.scope.owner.clone();
+        let mut state = self.scope.state();
+        if state.phase3a().is_some_and(|h| !h.is_authoritative_host()) {
+            return Err(denied(
+                "only the host can unbind a world reference from a vehicle",
+            ));
+        }
+        let backend = state
+            .handles()
+            .get(&owner, token, HandleKind::Vehicle)
+            .map_err(handle_error)?
+            .resource
+            .backend;
+        if backend == 0 {
+            return Err(invalid_arg(
+                "handle is not a bound world reference vehicle",
+            ));
+        }
+        state
+            .try_record_phase2d_command(
+                &owner,
+                crate::phase2d::Phase2dCommand::UnbindRef { token },
+            )
+            .map_err(failed)?;
+        state
+            .release_handle(&owner, token, HandleKind::Vehicle)
+            .map_err(handle_error)?;
         Ok(())
     }
 }

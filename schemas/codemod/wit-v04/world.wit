@@ -1387,6 +1387,19 @@ interface crosshair {
     discard-prompt: func();
 }
 
+interface vehicle-ref-binding {
+    use nvforever:api/types@0.1.0.{ref-id, error};
+    use nvforever:api/modifier-types@0.2.0.{owned-handle};
+
+    /// Bind an existing placed world reference to a previously defined `vehicle-key`,
+    /// attaching a Rapier vehicle body to it without spawning a duplicate glTF mesh.
+    bind-ref: func(vehicle-key: string, target: ref-id) -> result<owned-handle, error>;
+
+    /// Detach a bound world reference from its vehicle controller, releasing the Rapier
+    /// body and restoring the reference's static pose/collider without despawning it.
+    unbind-ref: func(handle: owned-handle) -> result<_, error>;
+}
+
 interface vfs-config {
     use nvforever:api/types@0.1.0.{error};
 
@@ -1418,6 +1431,7 @@ world code-mod-host-v04 {
     import radio-audio;
     import vehicle-motion;
     import vehicle-shot-boxes;
+    import vehicle-ref-binding;
     import vfs-config;
     import combat-vats;
     import camera-cinematic;
@@ -1457,6 +1471,7 @@ world code-mod-v04 {
     import radio-audio;
     import vehicle-motion;
     import vehicle-shot-boxes;
+    import vehicle-ref-binding;
     import vfs-config;
     import combat-vats;
     import camera-cinematic;

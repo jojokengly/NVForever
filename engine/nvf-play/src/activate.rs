@@ -532,7 +532,8 @@ impl TargetPicker<'_,'_,'_>{
             _ => None,
         });
         far_ref = far_hit.and_then(|h| match h.owner {
-            Owner::Ref { form_id, .. } | Owner::Actor { form_id, .. } => Some(form_id),
+            Owner::Ref { form_id, .. } => Some(p.world.resolve_hit_ref_id(form_id)),
+            Owner::Actor { form_id, .. } => Some(form_id),
             _ => None,
         });
         // Invisible walls do not take the crosshair: what stands behind one is activated
@@ -546,12 +547,13 @@ impl TargetPicker<'_,'_,'_>{
         let s: &SimState = sim;
         let closed_door = |id: u32| s.base_of(id).and_then(|b| s.forms.get(b)).is_some_and(|f| matches!(f.data, BaseData::Door(_))) && s.world.peek(FormId(id)).is_none_or(|st| !st.open);
         through = see_through::actor_behind(&mut p.world, eye, dir, REACH, &h, &filter, closed_door);
-        let owner = |o: Owner| match o {
+        let owner = |world: &fnv_phys::PhysWorld, o: Owner| match o {
             // An actor's hit volume (combat C3) targets the actor.
-            Owner::Ref { form_id, .. } | Owner::Actor { form_id, .. } => Some(form_id),
+            Owner::Ref { form_id, .. } => Some(world.resolve_hit_ref_id(form_id)),
+            Owner::Actor { form_id, .. } => Some(form_id),
             _ => None,
         };
-        let first = owner(h.owner);
+        let first = owner(&p.world, h.owner);
         // The first other reference within DOOR_SLACK behind it (a door set just
         // behind a building's face, `pick::door_behind`), past the first hit's other faces.
         let mut from = h.distance;
@@ -559,7 +561,7 @@ impl TargetPicker<'_,'_,'_>{
             let start = [eye[0] + dir[0] * (from + NUDGE), eye[1] + dir[1] * (from + NUDGE), eye[2] + dir[2] * (from + NUDGE)];
             let Some(b) = p.world.queries().ray(start, dir, h.distance + pick::DOOR_SLACK - from - NUDGE, &filter) else { break };
             from += NUDGE + b.distance;
-            behind = owner(b.owner).filter(|id| Some(*id) != first).map(|id| RayHit { form_id: Some(id), distance: from });
+            behind = owner(&p.world, b.owner).filter(|id| Some(*id) != first).map(|id| RayHit { form_id: Some(id), distance: from });
         }
         Some(RayHit { form_id: first, distance: h.distance })
     });

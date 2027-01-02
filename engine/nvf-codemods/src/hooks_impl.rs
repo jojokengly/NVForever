@@ -684,6 +684,7 @@ impl VehicleHooks for Phase2dBridge {
                     VehicleUsePrompt::None => VehicleUsePromptView::None,
                     VehicleUsePrompt::Label(label) => VehicleUsePromptView::Label(label),
                 },
+                bound_ref: v.bound_ref,
                 name: v.name,
                 pos: v.pos,
                 rot: v.rot,
@@ -708,6 +709,10 @@ impl VehicleHooks for Phase2dBridge {
 
     fn export_vehicles_section(&self, sim: &SimState) -> Option<fnv_save::CodemodVehiclesSection> {
         self.build_save_section(sim)
+    }
+
+    fn is_bound_ref(&self, ref_id: u32) -> bool {
+        fnv_codemod::phase2d::Phase2dHost::is_ref_bound(self, ref_id)
     }
 }
 

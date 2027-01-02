@@ -268,6 +268,7 @@ struct Pending {
     staged_reverb_sets: BTreeSet<String>,
     staged_reverb_clears: BTreeSet<String>,
     staged_reverb_cleared_all: bool,
+    staged_vehicle_defs: BTreeSet<String>,
 }
 
 /// Registries and adapter shared by every store of one host.
@@ -2095,6 +2096,15 @@ impl ScopeState {
                 ScopeAction::Phase2c(Phase2cCommand::ChangeSpawnEquipment { ref_id, .. }) => {
                     *transaction.pending.staged_equipment.entry(*ref_id).or_default() += 1;
                 }
+                ScopeAction::Phase2d {
+                    command: Phase2dCommand::DefineVehicle { spec },
+                    ..
+                } => {
+                    transaction
+                        .pending
+                        .staged_vehicle_defs
+                        .insert(spec.vehicle_key.clone());
+                }
                 _ => {}
             }
             transaction.actions.push(action);
@@ -2321,6 +2331,80 @@ impl ScopeState {
                     }]);
                 }
                 Ok(())
+            }
+        }
+    }
+
+    pub(super) fn is_vehicle_ref_bound(&self, target_ref: u32) -> bool {
+        self.handles
+            .has_kind_backend(HandleKind::Vehicle, u64::from(target_ref))
+            || self
+                .phase2d
+                .as_ref()
+                .is_some_and(|h| h.is_ref_bound(target_ref))
+    }
+
+    pub(super) fn has_phase2d_host(&self) -> bool {
+        self.phase2d.is_some()
+    }
+
+    pub(super) fn has_vehicle_definition(&self, owner: &OwnerScope, vehicle_key: &str) -> bool {
+        self.open
+            .get(owner)
+            .is_some_and(|tx| tx.pending.staged_vehicle_defs.contains(vehicle_key))
+            || self
+                .phase2d
+                .as_ref()
+                .is_some_and(|h| h.has_definition(owner, vehicle_key))
+    }
+
+    pub(super) fn can_define_vehicle(
+        &self,
+        owner: &OwnerScope,
+        vehicle_key: &str,
+    ) -> Result<(), String> {
+        if self.has_vehicle_definition(owner, vehicle_key) {
+            return Ok(());
+        }
+        let committed = self
+            .phase2d
+            .as_ref()
+            .map_or(0, |h| h.definition_count(owner));
+        let staged_new = self.open.get(owner).map_or(0, |tx| {
+            tx.pending
+                .staged_vehicle_defs
+                .iter()
+                .filter(|k| {
+                    !self
+                        .phase2d
+                        .as_ref()
+                        .is_some_and(|h| h.has_definition(owner, k.as_str()))
+                })
+                .count()
+        });
+        if committed.saturating_add(staged_new) >= crate::phase2d::MAX_VEHICLE_DEFS_PER_MOD {
+            return Err(format!(
+                "vehicle definition quota exceeded (max {} per mod)",
+                crate::phase2d::MAX_VEHICLE_DEFS_PER_MOD
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn rollback_inserted_handle(
+        &mut self,
+        owner: &OwnerScope,
+        token: HandleToken,
+        kind: HandleKind,
+    ) {
+        let _ = self.handles.release(owner, token, kind);
+        if let Some(transaction) = self.open.get_mut(owner) {
+            if let Some(pos) = transaction
+                .undo
+                .iter()
+                .rposition(|u| matches!(u, Undo::HandleRemove(t) if *t == token))
+            {
+                transaction.undo.remove(pos);
             }
         }
     }

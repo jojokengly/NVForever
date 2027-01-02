@@ -506,6 +506,7 @@ pub enum VehicleUsePromptView {
 #[derive(Clone, Debug)]
 pub struct VehicleSeatSnapshotView {
     pub use_prompt: VehicleUsePromptView,
+    pub bound_ref: Option<u32>,
     pub name: String,
     pub pos: [f32; 3],
     pub rot: [f32; 4],
@@ -517,6 +518,11 @@ pub struct VehicleSeatSnapshotView {
 pub trait VehicleHooks: Send + Sync {
     fn seat_snapshots(&self) -> Vec<VehicleSeatSnapshotView>;
     fn export_vehicles_section(&self, sim: &SimState) -> Option<fnv_save::CodemodVehiclesSection>;
+    /// Whether `ref_id` is currently bound to a live physics-driven vehicle whose visual
+    /// root transform is owned exclusively by vehicle presentation.
+    fn is_bound_ref(&self, _ref_id: u32) -> bool {
+        false
+    }
 }
 
 #[derive(Resource, Clone)]

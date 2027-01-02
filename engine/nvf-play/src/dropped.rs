@@ -284,11 +284,24 @@ pub struct DrawnRef {
     pub at: Placed,
     /// The base form it was drawn as.
     pub base: FormId,
+    /// Set by [`Drawn::invalidate_pose`] so the next `sync_drawn` reconciles this root's
+    /// transform to the simulation's authoritative finite pose without using `NaN` sentinels.
+    pub dirty: bool,
 }
 
 /// Drawn created references by FormID.
 #[derive(Resource, Default)]
 pub struct Drawn(pub BTreeMap<u32, DrawnRef>);
+
+impl Drawn {
+    /// Mark a drawn reference dirty so the next `sync_drawn` reconciles its transform to the
+    /// simulation's authoritative pose while keeping `at.pos` strictly finite.
+    pub fn invalidate_pose(&mut self, id: u32) {
+        if let Some(entry) = self.0.get_mut(&id) {
+            entry.dirty = true;
+        }
+    }
+}
 
 pub struct DroppedPlugin;
 
@@ -357,7 +370,9 @@ fn sync_drawn(
     mut last_sync: Local<Option<DroppedSyncKey>>,
     mut refresh: Option<ResMut<crate::script_draw::ModelRefresh>>,
     phys: Option<Res<crate::phys::PhysState>>,
+    vehicle_hooks: Option<Res<crate::codemod_hooks::CodemodVehicleHooks>>,
 ) {
+    let is_bound = |id: u32| vehicle_hooks.as_deref().is_some_and(|h| h.0.is_bound_ref(id));
     let redraw_empty = phys.as_deref().is_none_or(|p| p.between.redraw.is_empty());
     let mut cell_count = 0usize;
     let mut cell_sig = 0u64;
@@ -377,7 +392,8 @@ fn sync_drawn(
         drawn_len: drawn.0.len(),
     };
     let refreshing = refresh.as_ref().is_some_and(|b| b.ids().any(|id| drawn.0.contains_key(&id)));
-    if !refreshing && *last_sync == Some(sync_key) {
+    let any_dirty = drawn.0.values().any(|r| r.dirty);
+    if !refreshing && !any_dirty && *last_sync == Some(sync_key) {
         if redraw_empty {
             return;
         }
@@ -385,6 +401,9 @@ fn sync_drawn(
         // directly without scanning `sim.world.non_actor_created()` or rebuilding the spawn plan [design].
         if let Some(p) = phys.as_deref() {
             for &id in &p.between.redraw {
+                if is_bound(id) {
+                    continue;
+                }
                 let Some(r) = drawn.0.get(&id) else { continue };
                 let Some(origin) = cells.get(r.cell_entity).ok().map(|(_, _, t)| t.translation) else { continue };
                 let Ok(mut t) = transforms.get_mut(r.root) else { continue };
@@ -431,15 +450,37 @@ fn sync_drawn(
     for id in p.moved {
         let w = wanted[&id];
         let Some(r) = drawn.0.get_mut(&id) else { continue };
-        if let (Ok(mut t), Some((_, origin))) = (transforms.get_mut(r.root), loaded.get(&w.cell)) {
-            *t = Transform::from_matrix(Mat4::from(Affine3A::from_translation(-*origin) * w.affine()));
+        if !is_bound(id) {
+            if let (Ok(mut t), Some((_, origin))) = (transforms.get_mut(r.root), loaded.get(&w.cell)) {
+                *t = Transform::from_matrix(Mat4::from(Affine3A::from_translation(-*origin) * w.affine()));
+            }
+            r.dirty = false;
         }
         r.at = w;
+    }
+    // Reconcile any remaining dirty (recently unbound) references even when `plan()` saw no
+    // delta between `wanted` and `r.at`.
+    if any_dirty {
+        for (&id, r) in drawn.0.iter_mut() {
+            if !r.dirty || is_bound(id) {
+                continue;
+            }
+            if let Some(&w) = wanted.get(&id) {
+                if let (Ok(mut t), Some((_, origin))) = (transforms.get_mut(r.root), loaded.get(&w.cell)) {
+                    *t = Transform::from_matrix(Mat4::from(Affine3A::from_translation(-*origin) * w.affine()));
+                }
+                r.at = w;
+            }
+            r.dirty = false;
+        }
     }
     // Falling, rolling or carried: drawn between the last two physics steps every frame
     // while its body moves, and once more where it came to rest (`PhysState::between`);
     // the simulation keeps the stepped pose.
     for &id in phys.as_deref().map_or(&[][..], |p| &p.between.redraw) {
+        if is_bound(id) {
+            continue;
+        }
         let Some(r) = drawn.0.get(&id) else { continue };
         let (Ok(mut t), Some((_, origin))) = (transforms.get_mut(r.root), loaded.get(&r.at.cell)) else { continue };
         let at = phys.as_deref().and_then(|p| p.drawn_ref_pose(id)).map_or_else(|| r.at.affine(), |(pos, rot)| crate::moved::ref_affine_matrix(pos, &rot, 1.0));
@@ -474,7 +515,7 @@ fn sync_drawn(
             }
             let root = commands.spawn((Name::new(format!("Dropped {id:08X}")), DroppedRoot(id), DroppedLight { reference: id, base: base.0 }, t, Visibility::default(), ChildOf(cell_e))).id();
             info!("dropped reference 0x{id:08X} drawn: light {base}, no model, in {:?} at ({:.1}, {:.1}, {:.1})", w.cell, w.pos[0], w.pos[1], w.pos[2]);
-            drawn.0.insert(id, DrawnRef { root, cell_entity: cell_e, at: w, base });
+            drawn.0.insert(id, DrawnRef { root, cell_entity: cell_e, at: w, base, dirty: false });
             continue;
         }
         // Known from the records alone, so asked once: such a reference is in the plan every frame.
@@ -541,13 +582,93 @@ fn sync_drawn(
                 drawn_shapes.len()
             }
             _ => {
+                // Preserve the NIF `NiNode` hierarchy for ancestors of drawn shapes so
+                // sub-node pivots (e.g. steering hubs, wheels, gauges, doors) remain
+                // individually addressable via `RefNodes` and `Name` while keeping
+                // identical resting transforms (`node_chain * s.own == s.transform`).
+                let mut needed = vec![false; model.nodes.len()];
+                for (_, s) in model.shapes_at_rest() {
+                    let mut cur = s.node;
+                    while let Some(idx) = cur {
+                        if needed[idx] {
+                            break;
+                        }
+                        needed[idx] = true;
+                        cur = model.nodes[idx].parent;
+                    }
+                }
+                let mut node_entities: Vec<Option<Entity>> = vec![None; model.nodes.len()];
+                let mut by_name: HashMap<String, Entity> = HashMap::new();
+                // Repeated passes guarantee parents are spawned before children regardless
+                // of block order inside the NIF.
+                let mut remaining = needed.iter().filter(|&&b| b).count();
+                while remaining > 0 {
+                    let mut progressed = false;
+                    for idx in 0..model.nodes.len() {
+                        if !needed[idx] || node_entities[idx].is_some() {
+                            continue;
+                        }
+                        let n = &model.nodes[idx];
+                        let parent_e = match n.parent {
+                            None => root,
+                            Some(p) => match node_entities[p] {
+                                Some(pe) => pe,
+                                None => continue,
+                            },
+                        };
+                        let node_e = commands
+                            .spawn((
+                                Transform::from_matrix(Mat4::from(n.local)),
+                                Visibility::Inherited,
+                                ChildOf(parent_e),
+                            ))
+                            .id();
+                        if let Some(name) = &n.name {
+                            commands.entity(node_e).insert(Name::new(name.clone()));
+                            by_name.entry(name.clone()).or_insert(node_e);
+                        }
+                        if let Some(mode) = n.billboard {
+                            let (_, bind, _) = n.local.to_scale_rotation_translation();
+                            commands
+                                .entity(node_e)
+                                .insert(nvf_assets::model::Billboard { mode, bind });
+                        }
+                        node_entities[idx] = Some(node_e);
+                        remaining -= 1;
+                        progressed = true;
+                    }
+                    if !progressed {
+                        break;
+                    }
+                }
                 let mut shapes = 0;
                 for (_, s) in model.shapes_at_rest() {
                     shapes += 1;
-                    let e = commands.spawn((Mesh3d(s.mesh.clone()), MeshMaterial3d(s.material.clone()), Transform::from_matrix(Mat4::from(s.transform)), RefVisual(id), ChildOf(root))).id();
+                    let (parent_e, local_aff) = match s.node.and_then(|idx| node_entities[idx]) {
+                        Some(pe) => (pe, s.own),
+                        None => (root, s.transform),
+                    };
+                    let e = commands
+                        .spawn((
+                            Mesh3d(s.mesh.clone()),
+                            MeshMaterial3d(s.material.clone()),
+                            Transform::from_matrix(Mat4::from(local_aff)),
+                            RefVisual(id),
+                            ChildOf(parent_e),
+                        ))
+                        .id();
+                    if let Some(name) = &s.name {
+                        commands.entity(e).insert(Name::new(name.clone()));
+                        by_name.entry(name.clone()).or_insert(e);
+                    }
                     if let Some(l) = crate::mines::MineLight::of(s.name.as_deref(), &s.ancestors) {
                         commands.entity(e).insert(l);
                     }
+                }
+                if !by_name.is_empty() {
+                    commands
+                        .entity(root)
+                        .insert(crate::RefNodes { reference: id, nodes: by_name });
                 }
                 // Its add-on nodes: an entity at each, where the model places it.
                 for n in &model.nodes {
@@ -574,7 +695,7 @@ fn sync_drawn(
             "dropped reference 0x{id:08X} drawn: {path}, {shapes} shapes, in {:?} at ({:.1}, {:.1}, {:.1})",
             w.cell, w.pos[0], w.pos[1], w.pos[2]
         );
-        drawn.0.insert(id, DrawnRef { root, cell_entity: cell_e, at: w, base });
+        drawn.0.insert(id, DrawnRef { root, cell_entity: cell_e, at: w, base, dirty: false });
     }
     *last_sync = next_sync_key(
         pending_spawn,
@@ -590,3 +711,185 @@ fn sync_drawn(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod r03_tests {
+    use super::*;
+    use crate::codemod_hooks::{CodemodVehicleHooks, VehicleHooks, VehicleSeatSnapshotView};
+    use std::sync::Arc;
+
+    struct BoundOnly(u32);
+
+    impl VehicleHooks for BoundOnly {
+        fn seat_snapshots(&self) -> Vec<VehicleSeatSnapshotView> {
+            Vec::new()
+        }
+        fn export_vehicles_section(&self, _sim: &SimState) -> Option<fnv_save::CodemodVehiclesSection> {
+            None
+        }
+        fn is_bound_ref(&self, ref_id: u32) -> bool {
+            ref_id == self.0
+        }
+    }
+
+    #[test]
+    fn r03_bound_ref_skips_dropped_transform_overwrite() {
+        let cell_id = 0x200u32;
+        let world_id = 0x3Cu32;
+        let base_id = FormId(0x100);
+        let cell_origin = Vec3::new(4096.0, 0.0, 0.0);
+
+        let mut ix = WorldIndex::default();
+        ix.cells.insert(
+            cell_id,
+            fnv_world::Cell { form_id: cell_id, world: Some(world_id), grid: Some((1, 0)), ..Default::default() },
+        );
+        let mut ws = fnv_world::Worldspace { form_id: world_id, ..Default::default() };
+        ws.grid.insert((1, 0), cell_id);
+        ix.worldspaces.insert(world_id, ws);
+        let index: &'static WorldIndex = Box::leak(Box::new(ix));
+        let lo: &'static fnv_esm::LoadOrder<'static> = Box::leak(Box::new(fnv_esm::LoadOrder::new(&[]).unwrap()));
+        let schema: &'static fnv_esm::Schema = Box::leak(Box::new(fnv_esm::Schema::default()));
+
+        let mut sim = crate::sim::test_world::sim(vec![crate::sim::test_world::item_base(base_id.0)], vec![]);
+        let bound_id = sim.world.place(base_id, Some(FormId(cell_id)), [4100.0, 10.0, 20.0], [0.0; 3], 1).unwrap();
+        let unbound_id = sim.world.place(base_id, Some(FormId(cell_id)), [4120.0, 10.0, 20.0], [0.0; 3], 1).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = nvf_assets::data::GameData::new(
+            Arc::new(fnv_vfs::Vfs::open(dir.path(), &[]).unwrap()),
+            Arc::new(fnv_nif::Schema::default()),
+        );
+
+        let mut app = App::new();
+        app.insert_resource(PlayWorld(crate::PlayData {
+            lo,
+            schema,
+            index,
+            world: world_id,
+            interior: None,
+            eye: [0.0; 3],
+            heading_deg: 0.0,
+            pitch_deg: 0.0,
+            auto_walk: 0.0,
+            start_at_cell_spot: false,
+            packages: false,
+        }))
+        .insert_resource(sim)
+        .insert_resource(data)
+        .insert_resource(CodemodVehicleHooks(Arc::new(BoundOnly(bound_id.0))))
+        .init_resource::<Drawn>()
+        .init_resource::<crate::phys::PhysState>()
+        .init_resource::<nvf_assets::model::ModelCache>()
+        .init_resource::<nvf_assets::texture::TextureCache>()
+        .init_resource::<Assets<Mesh>>()
+        .init_resource::<Assets<nvf_assets::nif_material::NifMaterial>>()
+        .init_resource::<Assets<Image>>()
+        .init_resource::<Assets<bevy::mesh::skinning::SkinnedMeshInverseBindposes>>()
+        .add_systems(Update, sync_drawn);
+
+        let cell = RenderCell::Exterior { world: world_id, x: 1, y: 0 };
+        let cell_e = app.world_mut().spawn((cell, Transform::from_translation(cell_origin))).id();
+        let bound_interp = Transform::from_translation(Vec3::new(99.0, 88.0, 77.0));
+        let bound_root = app
+            .world_mut()
+            .spawn((DroppedRoot(bound_id.0), bound_interp, ChildOf(cell_e)))
+            .id();
+        let unbound_start = Transform::from_translation(Vec3::new(24.0, 10.0, 20.0));
+        let unbound_root = app
+            .world_mut()
+            .spawn((DroppedRoot(unbound_id.0), unbound_start, ChildOf(cell_e)))
+            .id();
+        {
+            let mut drawn = app.world_mut().resource_mut::<Drawn>();
+            drawn.0.insert(
+                bound_id.0,
+                DrawnRef {
+                    root: bound_root,
+                    cell_entity: cell_e,
+                    at: Placed { cell, pos: [4100.0, 10.0, 20.0], rot: [0.0; 3] },
+                    base: base_id,
+                    dirty: false,
+                },
+            );
+            drawn.0.insert(
+                unbound_id.0,
+                DrawnRef {
+                    root: unbound_root,
+                    cell_entity: cell_e,
+                    at: Placed { cell, pos: [4120.0, 10.0, 20.0], rot: [0.0; 3] },
+                    base: base_id,
+                    dirty: false,
+                },
+            );
+        }
+
+        // Prime sync key.
+        app.update();
+
+        // Move both refs in sim AND queue both in phys.between.redraw.
+        {
+            let mut sim = app.world_mut().resource_mut::<SimState>();
+            sim.world.get(bound_id).unwrap().pos = [4200.0, 50.0, 60.0];
+            sim.world.get(unbound_id).unwrap().pos = [4300.0, 70.0, 80.0];
+        }
+        {
+            let mut phys = app.world_mut().resource_mut::<crate::phys::PhysState>();
+            phys.between.redraw.clear();
+            phys.between.redraw.push(bound_id.0);
+            phys.between.redraw.push(unbound_id.0);
+        }
+        app.update();
+
+        assert_eq!(
+            app.world().get::<Transform>(bound_root).unwrap().translation,
+            bound_interp.translation,
+            "sync_drawn must NOT overwrite DroppedRoot Transform for a bound vehicle ref (p.moved + redraw)"
+        );
+        assert_eq!(
+            app.world().resource::<Drawn>().0[&bound_id.0].at.pos,
+            [4200.0, 50.0, 60.0],
+            "sync_drawn must still advance r.at for a bound vehicle ref so plan() stays in sync"
+        );
+        assert_eq!(
+            app.world().get::<Transform>(unbound_root).unwrap().translation,
+            Vec3::new(4300.0, 70.0, 80.0) - cell_origin,
+            "unbound dropped ref must still be moved by sync_drawn"
+        );
+
+        // Fast-path redraw check (no sim mutation, only phys.between.redraw).
+        app.world_mut().get_mut::<Transform>(bound_root).unwrap().translation = Vec3::new(111.0, 222.0, 333.0);
+        app.world_mut().resource_mut::<crate::phys::PhysState>().between.redraw = vec![bound_id.0];
+        app.update();
+        assert_eq!(
+            app.world().get::<Transform>(bound_root).unwrap().translation,
+            Vec3::new(111.0, 222.0, 333.0),
+            "sync_drawn fast-path redraw must NOT overwrite bound DroppedRoot Transform"
+        );
+
+        // R2-01: invalidate_pose keeps r.at.pos strictly finite, forces reconciliation even with
+        // unchanged sync key / empty redraw / drawn_ref_pose == None, and clears dirty.
+        app.world_mut().get_mut::<Transform>(unbound_root).unwrap().translation = Vec3::new(1.0, 2.0, 3.0);
+        app.world_mut().resource_mut::<Drawn>().invalidate_pose(unbound_id.0);
+        {
+            let entry = &app.world().resource::<Drawn>().0[&unbound_id.0];
+            assert!(entry.dirty, "invalidate_pose must mark entry dirty");
+            assert!(entry.at.pos.iter().all(|c| c.is_finite()), "invalidate_pose must keep at.pos finite");
+        }
+        // Trigger a redraw where drawn_ref_pose(unbound_id) == None and sync_key is unchanged.
+        app.world_mut().resource_mut::<crate::phys::PhysState>().between.redraw = vec![unbound_id.0];
+        app.update();
+        {
+            let entry = &app.world().resource::<Drawn>().0[&unbound_id.0];
+            assert!(!entry.dirty, "sync_drawn must clear dirty after reconciling");
+            assert!(entry.at.pos.iter().all(|c| c.is_finite()), "at.pos must remain finite after reconcile");
+            let t = app.world().get::<Transform>(unbound_root).unwrap().translation;
+            assert!(t.is_finite(), "Transform must remain finite when drawn_ref_pose is None");
+            assert_eq!(
+                t,
+                Vec3::new(4300.0, 70.0, 80.0) - cell_origin,
+                "dirty unbound ref must reconcile to authoritative pose even with unchanged sync key"
+            );
+        }
+    }
+}

@@ -110,9 +110,11 @@ fn prompt_for(v: &VehicleSeatSnapshot, u: VehicleUse, distance: f32) -> Targeted
         VehicleUse::Trunk => trf("{name} Trunk", &[("name", &v.name)]),
         _ => v.name.clone(),
     };
-    // Not a reference: `Source::Mod` keeps activation off it, the mod takes the key.
+    // Preserve `bound_ref` so `second-action-v04` claims keep matching the aimed reference
+    // (`reticle.rs` / `codemod_second_action.rs`), while `Source::Mod` suppresses native
+    // activation (`activate.rs`). Unbound synthetic vehicle prompts keep `form_id: 0`.
     Targeted {
-        form_id: u32::default(),
+        form_id: v.bound_ref.unwrap_or_default(),
         name,
         action: Action::Custom(match &v.use_prompt {
             VehicleUsePrompt::Label(label) => label.clone(),
@@ -126,29 +128,49 @@ fn prompt_for(v: &VehicleSeatSnapshot, u: VehicleUse, distance: f32) -> Targeted
     }
 }
 
-/// Shows the vehicle prompt when nothing else is targeted.
+/// Shows the vehicle prompt when nothing else is targeted, or takes exclusive
+/// activation ownership when the aimed reference is a bound vehicle with an
+/// available seat/trunk prompt (preventing a single `E` press from also opening
+/// the underlying container).
 pub(crate) fn show_vehicle_prompt(
     bridge: Option<Res<CodemodVehicleHooks>>,
     player: Option<Res<Player>>,
     seat: Option<Res<PlayerSeat>>,
     mut target: ResMut<Target>,
 ) {
-    if target.0.is_some() {
-        return;
-    }
     let (Some(bridge), Some(player)) = (bridge, player) else {
         return;
     };
-    if seat.is_some_and(|s| s.hold.is_some() || s.on.is_some()) {
-        return;
-    }
     let feet = Vec3::from_array(player.feet);
     let vehicles = bridge.0.seat_snapshots();
-    if vehicles.iter().any(|v| {
+    if let Some(mounted) = vehicles.iter().find(|v| {
         v.seats
             .iter()
             .any(|s| s.occupant == Some(fnv_sim::FormId::PLAYER_REF.0))
     }) {
+        // While seated inside a bound vehicle, suppress the underlying container/activate
+        // prompt for that vehicle's own reference so the HUD stays clean and `E` stays exit
+        // (must run BEFORE the `seat.hold` early return because mounted vehicles hold PlayerSeat).
+        if let Some(bound_ref) = mounted.bound_ref {
+            if target.0.as_ref().is_some_and(|t| t.form_id == bound_ref) {
+                target.0 = None;
+            }
+        }
+        return;
+    }
+    if seat.is_some_and(|s| s.hold.is_some() || s.on.is_some()) {
+        return;
+    }
+    if let Some(existing) = target.0.as_ref() {
+        if existing.form_id != 0 {
+            if let Some((v, u, d)) = vehicles
+                .iter()
+                .find(|v| v.bound_ref == Some(existing.form_id))
+                .and_then(|v| choose_use(v, feet).map(|(u, d)| (v, u, d)))
+            {
+                target.0 = Some(prompt_for(v, u, d));
+            }
+        }
         return;
     }
     let best = vehicles
@@ -188,6 +210,7 @@ mod tests {
         };
         VehicleSeatSnapshot {
             use_prompt: VehicleUsePrompt::Default,
+            bound_ref: None,
             name: "Test Car".into(),
             pos: [1000.0, 2000.0, 0.0],
             rot: Quat::IDENTITY.to_array(),
@@ -310,5 +333,115 @@ mod tests {
             }
         }
         assert!(files > 1, "no language files in {}", dir.display());
+    }
+
+    #[test]
+    fn bound_vehicle_replaces_underlying_cont_prompt_for_exclusive_activation() {
+        struct MockVehicleHooks(Vec<VehicleSeatSnapshot>);
+        impl crate::codemod_hooks::VehicleHooks for MockVehicleHooks {
+            fn seat_snapshots(&self) -> Vec<VehicleSeatSnapshot> {
+                self.0.clone()
+            }
+            fn export_vehicles_section(
+                &self,
+                _sim: &crate::sim::SimState,
+            ) -> Option<fnv_save::CodemodVehiclesSection> {
+                None
+            }
+        }
+
+        let mut v = car();
+        v.bound_ref = Some(0x0012_3456);
+        let mut app = App::new();
+        app.insert_resource(CodemodVehicleHooks(std::sync::Arc::new(MockVehicleHooks(
+            vec![v],
+        ))));
+        app.insert_resource(Player {
+            heading: 0.0,
+            pitch: 0.0,
+            eye_height: 0.0,
+            feet: [880.0, 2024.0, 0.0],
+            body_eye: None,
+            body_view: None,
+            placed: None,
+        });
+        app.insert_resource(Target(Some(Targeted {
+            form_id: 0x0012_3456,
+            name: "Trunk Box".into(),
+            action: Action::Open,
+            distance: 40.0,
+            source: Source::Collision,
+            crime: false,
+            empty: false,
+            through: None,
+        })));
+        app.add_systems(Update, show_vehicle_prompt);
+        app.update();
+
+        let tgt = app.world().resource::<Target>().0.as_ref().unwrap();
+        assert_eq!(tgt.source, Source::Mod);
+        assert_eq!(tgt.action, Action::Custom("Drive".into()));
+        assert_eq!(
+            tgt.form_id, 0x0012_3456,
+            "bound vehicle prompt must preserve bound_ref for second-action trunk lookup"
+        );
+
+        // Second-action lookup matches the preserved form_id while Source::Mod keeps native
+        // CONT activation suppressed (R3-H01).
+        let claim_target = 0x0012_3456u32;
+        assert_eq!(tgt.form_id, claim_target);
+        assert_eq!(tgt.source, Source::Mod);
+
+        // Synthetic unbound vehicle prompts continue to use form_id == 0.
+        let unbound = car();
+        let (u, d) = choose_use(&unbound, Vec3::new(880.0, 2024.0, 0.0)).unwrap();
+        let unbound_prompt = prompt_for(&unbound, u, d);
+        assert_eq!(unbound_prompt.form_id, 0);
+        assert_eq!(unbound_prompt.source, Source::Mod);
+
+        // An unrelated non-bound container prompt is left completely untouched.
+        app.insert_resource(Target(Some(Targeted {
+            form_id: 0x0099_9999,
+            name: "Other Box".into(),
+            action: Action::Open,
+            distance: 40.0,
+            source: Source::Collision,
+            crime: false,
+            empty: false,
+            through: None,
+        })));
+        app.update();
+        let other = app.world().resource::<Target>().0.as_ref().unwrap();
+        assert_eq!(other.source, Source::Collision);
+        assert_eq!(other.form_id, 0x0099_9999);
+
+        // While seated inside the bound vehicle (with PlayerSeat.hold active), the underlying
+        // container prompt for that bound ref must be cleared so `E` exits cleanly without
+        // opening the container menu.
+        let mut mounted_v = car();
+        mounted_v.bound_ref = Some(0x0012_3456);
+        mounted_v.seats[0].occupant = Some(fnv_sim::FormId::PLAYER_REF.0);
+        app.insert_resource(CodemodVehicleHooks(std::sync::Arc::new(MockVehicleHooks(
+            vec![mounted_v],
+        ))));
+        app.insert_resource(PlayerSeat {
+            hold: Some([900.0, 2000.0, 0.0]),
+            ..Default::default()
+        });
+        app.insert_resource(Target(Some(Targeted {
+            form_id: 0x0012_3456,
+            name: "Test Vehicle".into(),
+            action: Action::Open,
+            distance: 12.0,
+            source: Source::Collision,
+            crime: false,
+            empty: true,
+            through: None,
+        })));
+        app.update();
+        assert!(
+            app.world().resource::<Target>().0.is_none(),
+            "seated bound vehicle must suppress its own underlying CONT prompt even while PlayerSeat.hold is active"
+        );
     }
 }

@@ -357,6 +357,14 @@ pub enum Phase2dCommand {
         vehicle_key: String,
         boxes: Vec<ShotBox>,
     },
+    BindRef {
+        token: HandleToken,
+        vehicle_key: String,
+        target_ref: u32,
+    },
+    UnbindRef {
+        token: HandleToken,
+    },
     SpawnVehicle {
         token: HandleToken,
         vehicle_key: String,
@@ -469,6 +477,18 @@ pub trait Phase2dHost: Send + Sync {
 
     fn drain_finished_handles(&self) -> Vec<(OwnerScope, HandleToken)> {
         Vec::new()
+    }
+
+    fn is_ref_bound(&self, _target_ref: u32) -> bool {
+        false
+    }
+
+    fn has_definition(&self, _owner: &OwnerScope, _vehicle_key: &str) -> bool {
+        false
+    }
+
+    fn definition_count(&self, _owner: &OwnerScope) -> usize {
+        0
     }
 }
 

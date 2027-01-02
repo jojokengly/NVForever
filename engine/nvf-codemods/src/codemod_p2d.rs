@@ -10,9 +10,9 @@ use fnv_codemod::modifiers::OwnerScope;
 use fnv_codemod::owned_handles::HandleToken;
 use fnv_codemod::phase2b::EventV02;
 use fnv_codemod::phase2d::{
-    AiDriveSpec, DriveKind, ModelTransform, Phase2dAction, Phase2dCommand, Phase2dHost,
-    VehicleControls, VehicleJointKind, VehicleJointSpec, VehicleJointTarget, VehicleSpec,
-    VehicleState, VehicleUsePrompt, WheelState, CODEMOD_VEHICLE_TRUNK_FORM_BASE,
+    AiDriveSpec, DriveKind, ModelForward, ModelTransform, Phase2dAction, Phase2dCommand,
+    Phase2dHost, VehicleControls, VehicleJointKind, VehicleJointSpec, VehicleJointTarget,
+    VehicleSpec, VehicleState, VehicleUsePrompt, WheelState, CODEMOD_VEHICLE_TRUNK_FORM_BASE,
     CODEMOD_VEHICLE_TRUNK_FORM_END, MAX_VEHICLE_DEFS_PER_MOD,
 };
 use fnv_codemod::ScopeEvent;
@@ -27,6 +27,7 @@ use fnv_game::vehicle_riders::{SeatPlace, SeatPose};
 use fnv_save::{CodemodVehiclesSection, SavedCodemodVehicle, SavedVehiclePlace, SavedVehicleSeat, SavedVehicleTrunkItem};
 use fnv_sim::forms::{BaseData, BaseForm};
 use fnv_sim::FormId;
+use fnv_world::transform::{ref_angles, ref_rotation};
 use nvf_play::Location;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -39,6 +40,57 @@ const HOLD_MARGIN: f32 = 64.0;
 const MAX_PENDING_MOUNTS: usize = 64;
 const MAX_PENDING_DISMOUNTS: usize = 64;
 const MAX_PENDING_TRUNK_OPENS: usize = 4;
+const MAX_BIND_RETRY_FRAMES: u32 = 120;
+
+/// Rotation in Game Z-up space mapping a NIF model's authored forward axis
+/// onto `fnv-phys::vehicles`'s forward axis (`+Y`), honoring `SetModelTransform`.
+pub fn nif_model_forward_quat(model: Option<&ModelTransform>) -> Quat {
+    match model.and_then(|m| m.forward) {
+        Some(ModelForward::PosX) => Quat::from_rotation_z(std::f32::consts::FRAC_PI_2),
+        Some(ModelForward::NegX) => Quat::from_rotation_z(-std::f32::consts::FRAC_PI_2),
+        Some(ModelForward::PosZ) => Quat::from_rotation_z(std::f32::consts::PI),
+        None | Some(ModelForward::NegZ) => Quat::IDENTITY,
+    }
+}
+
+fn unit_quat(q: [f32; 4]) -> Quat {
+    let raw = Quat::from_xyzw(q[0], q[1], q[2], q[3]);
+    if raw.length_squared() > 1e-8 {
+        raw.normalize()
+    } else {
+        Quat::IDENTITY
+    }
+}
+
+/// Convert a reference's world NIF orientation `R_ref` into the physics chassis
+/// orientation `R_phys = R_ref * R_model^-1` so physics `+Y` aligns with the
+/// model's authored nose without snapping on bind.
+fn phys_quat_from_ref(ref_rot: [f32; 4], model: Option<&ModelTransform>) -> [f32; 4] {
+    let q = (unit_quat(ref_rot) * nif_model_forward_quat(model).conjugate()).normalize();
+    [q.x, q.y, q.z, q.w]
+}
+
+/// Convert physics chassis orientation `R_phys` back into the reference's world
+/// NIF orientation `R_ref = R_phys * R_model` for `sim.world` and static collider restore.
+fn ref_quat_from_phys(phys_rot: [f32; 4], model: Option<&ModelTransform>) -> [f32; 4] {
+    let q = (unit_quat(phys_rot) * nif_model_forward_quat(model)).normalize();
+    [q.x, q.y, q.z, q.w]
+}
+
+fn ref_rot_row_major_from_quat(q: [f32; 4]) -> [f32; 9] {
+    let unit = unit_quat(q);
+    Mat3::from_quat(unit).transpose().to_cols_array()
+}
+
+fn ref_angles_from_quat(q: [f32; 4]) -> [f32; 3] {
+    ref_angles(&ref_rot_row_major_from_quat(q))
+}
+
+fn ref_quat_from_angles(rot_euler: [f32; 3]) -> [f32; 4] {
+    let mat_rm = ref_rotation(rot_euler);
+    let mat = Mat3::from_cols_array(&mat_rm).transpose();
+    Quat::from_mat3(&mat).normalize().to_array()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PartTransform {
@@ -49,6 +101,7 @@ pub struct PartTransform {
 
 pub(crate) struct VehicleSeatSnapshot {
     pub use_prompt: VehicleUsePrompt,
+    pub bound_ref: Option<u32>,
     pub name: String,
     pub pos: [f32; 3],
     pub rot: [f32; 4],
@@ -68,6 +121,12 @@ pub struct VehicleRenderItem {
     pub token: HandleToken,
     /// The vehicle's body in `PhysState` (to tie its VATS box to it).
     pub phys_id: u32,
+    /// Existing placed world reference bound via `vehicle-ref-binding`, if any.
+    pub bound_ref: Option<u32>,
+    /// True once a bound reference has been validated and initialized with an authoritative pose.
+    pub bound_pose_ready: bool,
+    /// Initial authoritative world pose recorded when a bound ref was first validated.
+    pub bind_origin_pose: Option<([f32; 3], [f32; 4])>,
     pub mod_id: String,
     pub asset: String,
     pub pos: [f32; 3],
@@ -83,6 +142,11 @@ struct LiveVehicle {
     owner: OwnerScope,
     token: HandleToken,
     phys_id: u32,
+    bound_ref: Option<u32>,
+    bound_is_container: bool,
+    suspended_static_ref: Option<u32>,
+    bind_retry_frames: u32,
+    bind_origin_pose: Option<([f32; 3], [f32; 4])>,
     trunk_base: Option<u32>,
     trunk_id: Option<u32>,
     trunk_world: Option<u64>,
@@ -142,18 +206,31 @@ struct PendingDismount {
     place: Option<Location>,
 }
 
+struct PendingRefRestore {
+    world_generation: u64,
+    target_ref: u32,
+    phys_id: u32,
+    final_pos: [f32; 3],
+    final_rot: [f32; 4],
+    was_suspended: bool,
+}
+
 #[derive(Default)]
 struct Phase2dState {
+    world_generation: u64,
     defs: BTreeMap<(String, String), VehicleSpec>,
     model_transforms: BTreeMap<(String, String), ModelTransform>,
     shot_boxes: BTreeMap<(String, String), Vec<fnv_phys::vehicles::ShotBox>>,
     vehicles: BTreeMap<HandleToken, LiveVehicle>,
     joints: BTreeMap<HandleToken, LiveVehicleJoint>,
     phys_to_token: BTreeMap<u32, HandleToken>,
+    bound_refs: BTreeMap<u32, HandleToken>,
     pending_mount: Vec<(OwnerScope, HandleToken, u32, u32)>,
     pending_dismount: Vec<(OwnerScope, HandleToken, u32)>,
     pending_trunk_open: Vec<(OwnerScope, HandleToken)>,
     pending_despawn_phys: Vec<u32>,
+    pending_restore_refs: Vec<PendingRefRestore>,
+    pending_ref_pose_writes: Vec<(u64, u32, [f32; 3], [f32; 4], bool)>,
     pending_despawn_joints: Vec<u64>,
     pending_joint_broken_events: Vec<EventV02>,
     pending_cleanup_trunks: Vec<(u32, Option<u32>, Option<u64>)>,
@@ -246,11 +323,27 @@ impl Phase2dState {
             return;
         };
         self.phys_to_token.remove(&v.phys_id);
-        if v.spawned_in_phys {
-            self.pending_despawn_phys.push(v.phys_id);
-        }
-        if let Some(base) = v.trunk_base {
-            self.pending_cleanup_trunks.push((base, v.trunk_id, v.trunk_world));
+        if let Some(bound) = v.bound_ref {
+            if self.bound_refs.get(&bound) == Some(&token) {
+                self.bound_refs.remove(&bound);
+            }
+            if v.spawned_in_phys || v.suspended_static_ref.is_some() {
+                self.pending_restore_refs.push(PendingRefRestore {
+                    world_generation: self.world_generation,
+                    target_ref: bound,
+                    phys_id: v.phys_id,
+                    final_pos: v.last_state.pos,
+                    final_rot: ref_quat_from_phys(v.last_state.rot, v.model.as_ref()),
+                    was_suspended: v.suspended_static_ref.is_some(),
+                });
+            }
+        } else {
+            if v.spawned_in_phys {
+                self.pending_despawn_phys.push(v.phys_id);
+            }
+            if let Some(base) = v.trunk_base {
+                self.pending_cleanup_trunks.push((base, v.trunk_id, v.trunk_world));
+            }
         }
         for (idx, occ) in v.seats.iter().enumerate() {
             if let Some(actor) = occ {
@@ -387,6 +480,11 @@ impl Phase2dState {
                         owner,
                         token,
                         phys_id,
+                        bound_ref: None,
+                        bound_is_container: false,
+                        suspended_static_ref: None,
+                        bind_retry_frames: 0,
+                        bind_origin_pose: None,
                         trunk_base,
                         trunk_id: None,
                         trunk_world: None,
@@ -419,6 +517,86 @@ impl Phase2dState {
                         place,
                     },
                 );
+            }
+            Phase2dCommand::BindRef {
+                token,
+                vehicle_key,
+                target_ref,
+            } => {
+                if target_ref == 0 || self.bound_refs.contains_key(&target_ref) {
+                    self.finished_handles.push((owner, token));
+                    return;
+                }
+                let mod_id = owner.mod_id.to_string();
+                let Some(spec) = self.defs.get(&(mod_id.clone(), vehicle_key.clone())).cloned()
+                else {
+                    self.finished_handles.push((owner, token));
+                    return;
+                };
+                let phys_id = self.alloc_phys_id();
+                let model = self
+                    .model_transforms
+                    .get(&(mod_id.clone(), vehicle_key.clone()))
+                    .copied();
+                let pending_shot_boxes =
+                    self.shot_boxes.get(&(mod_id, vehicle_key.clone())).cloned();
+                let seat_count = spec.seats.len();
+                let wheel_count = spec.wheels.len();
+                self.phys_to_token.insert(phys_id, token);
+                self.bound_refs.insert(target_ref, token);
+                self.vehicles.insert(
+                    token,
+                    LiveVehicle {
+                        owner,
+                        token,
+                        phys_id,
+                        bound_ref: Some(target_ref),
+                        bound_is_container: false,
+                        suspended_static_ref: None,
+                        bind_retry_frames: 0,
+                        bind_origin_pose: None,
+                        // Never allocate a synthetic transient trunk for a bound world reference.
+                        trunk_base: None,
+                        trunk_id: None,
+                        trunk_world: None,
+                        vehicle_key,
+                        spec,
+                        spawned_in_phys: false,
+                        trunk_initialized: false,
+                        restored_trunk_items: Vec::new(),
+                        model,
+                        use_prompt: VehicleUsePrompt::Default,
+                        power_limit: 1.0,
+                        power_dirty: false,
+                        pass_through: None,
+                        kept_pass_through: Vec::new(),
+                        kept_shot_boxes: pending_shot_boxes.clone().unwrap_or_default(),
+                        pending_shot_boxes,
+                        controls: VehicleControls::default(),
+                        ai_drive: None,
+                        ai_drive_dirty: false,
+                        pending_forces: Vec::new(),
+                        pending_torques: Vec::new(),
+                        seats: vec![None; seat_count],
+                        part_transforms: BTreeMap::new(),
+                        last_state: VehicleState {
+                            pos: [0.0; 3],
+                            rot: [0.0, 0.0, 0.0, 1.0],
+                            wheels: vec![WheelState::default(); wheel_count],
+                            ..VehicleState::default()
+                        },
+                        place: None,
+                    },
+                );
+            }
+            Phase2dCommand::UnbindRef { token } => {
+                if self
+                    .vehicles
+                    .get(&token)
+                    .is_some_and(|v| v.owner == owner && v.bound_ref.is_some())
+                {
+                    self.retire_vehicle(token);
+                }
             }
             Phase2dCommand::SetControls { token, controls } => {
                 if let Some(v) = self.vehicles.get_mut(&token).filter(|v| v.owner == owner) {
@@ -581,11 +759,16 @@ impl Phase2dBridge {
             .filter(|v| !st.is_away(v))
             .map(|v| VehicleSeatSnapshot {
                 use_prompt: v.use_prompt.clone(),
+                bound_ref: v.bound_ref,
                 name: v.spec.name.clone(),
                 pos: v.last_state.pos,
                 rot: v.last_state.rot,
                 half_extents: v.spec.half_extents,
-                has_trunk: v.spec.trunk_capacity.is_some(),
+                has_trunk: if v.bound_ref.is_some() {
+                    v.bound_is_container
+                } else {
+                    v.spec.trunk_capacity.is_some()
+                },
                 seats: v
                     .spec
                     .seats
@@ -606,11 +789,14 @@ impl Phase2dBridge {
         self.lock().vehicles.get(&token).and_then(|v| v.trunk_id)
     }
 
-    #[cfg(test)]
-    pub(crate) fn test_set_vehicle_pose(&self, token: HandleToken, pos: [f32; 3], rot: [f32; 4]) {
+    #[doc(hidden)]
+    pub fn test_set_vehicle_pose(&self, token: HandleToken, pos: [f32; 3], rot: [f32; 4]) {
         if let Some(v) = self.lock().vehicles.get_mut(&token) {
             v.last_state.pos = pos;
             v.last_state.rot = rot;
+            if v.bound_ref.is_some() && v.bind_origin_pose.is_none() {
+                v.bind_origin_pose = Some((pos, rot));
+            }
         }
     }
 
@@ -629,6 +815,9 @@ impl Phase2dBridge {
             .map(|v| VehicleRenderItem {
                 token: v.token,
                 phys_id: v.phys_id,
+                bound_ref: v.bound_ref,
+                bound_pose_ready: v.bound_ref.is_none() || v.bind_origin_pose.is_some(),
+                bind_origin_pose: v.bind_origin_pose,
                 mod_id: v.owner.mod_id.to_string(),
                 model: v.model,
                 asset: v.spec.asset.clone(),
@@ -685,10 +874,28 @@ impl Phase2dBridge {
         }
     }
 
+    /// Retire a bound vehicle whose world visual entity disappeared (e.g. cell streamed out),
+    /// releasing its Rapier body and reclaiming the handle cleanly.
+    pub fn report_bound_visual_lost(&self, token: HandleToken) {
+        let mut st = self.lock();
+        if let Some(owner) = st
+            .vehicles
+            .get(&token)
+            .filter(|v| v.bound_ref.is_some())
+            .map(|v| v.owner.clone())
+        {
+            st.finished_handles.push((owner, token));
+            st.retire_vehicle(token);
+        }
+    }
+
     pub fn build_save_section(&self, sim: &nvf_play::sim::SimState) -> Option<CodemodVehiclesSection> {
         let st = self.lock();
         let mut vehicles: Vec<SavedCodemodVehicle> = Vec::new();
         for v in st.vehicles.values() {
+            if v.bound_ref.is_some() {
+                continue;
+            }
             if vehicles.len() >= fnv_save::MAX_CODEMOD_SAVED_VEHICLES {
                 break;
             }
@@ -773,14 +980,35 @@ impl Phase2dBridge {
 
     pub fn restore_from_save(&self, section: Option<CodemodVehiclesSection>) {
         let mut st = self.lock();
+        st.world_generation = st.world_generation.wrapping_add(1);
         let active_joints: Vec<HandleToken> = st.joints.keys().copied().collect();
         for jtok in active_joints {
             st.retire_joint(jtok, None);
         }
+        let mut old_bound_phys = std::collections::BTreeSet::new();
+        for v in st.vehicles.values() {
+            if v.bound_ref.is_some() && v.spawned_in_phys {
+                old_bound_phys.insert(v.phys_id);
+            }
+        }
+        old_bound_phys.extend(st.pending_restore_refs.iter().map(|r| r.phys_id));
         let active: Vec<HandleToken> = st.vehicles.keys().copied().collect();
         for tok in active {
             st.retire_vehicle(tok);
         }
+        // Drop all outgoing bound-ref restore & pose writeback entries so poses from the
+        // previous save never contaminate the newly loaded world, while still despawning
+        // every outgoing Rapier vehicle body (including ones already retired into
+        // `pending_restore_refs`) (R2-H01, R3-M03).
+        old_bound_phys.extend(st.pending_restore_refs.iter().map(|r| r.phys_id));
+        st.pending_restore_refs.clear();
+        st.pending_ref_pose_writes.clear();
+        for pid in old_bound_phys {
+            if !st.pending_despawn_phys.contains(&pid) {
+                st.pending_despawn_phys.push(pid);
+            }
+        }
+        st.bound_refs.clear();
         st.model_transforms.clear();
         st.shot_boxes.clear();
         st.defs.clear();
@@ -878,6 +1106,15 @@ impl Phase2dHost for Phase2dBridge {
         let Some(v) = st.vehicles.get(&token).filter(|v| &v.owner == owner) else {
             return Ok(());
         };
+        if let Some(bound_ref) = v.bound_ref {
+            if !v.bound_is_container {
+                return Err(format!(
+                    "bound reference {bound_ref:#x} for vehicle '{}' is not a container (CONT)",
+                    v.vehicle_key
+                ));
+            }
+            return Ok(());
+        }
         if v.trunk_base.is_none() {
             return Err(format!("vehicle '{}' has no trunk configured", v.vehicle_key));
         }
@@ -898,6 +1135,25 @@ impl Phase2dHost for Phase2dBridge {
     fn drain_finished_handles(&self) -> Vec<(OwnerScope, HandleToken)> {
         let mut st = self.lock();
         std::mem::take(&mut st.finished_handles)
+    }
+
+    fn is_ref_bound(&self, target_ref: u32) -> bool {
+        self.lock().bound_refs.contains_key(&target_ref)
+    }
+
+    fn has_definition(&self, owner: &OwnerScope, vehicle_key: &str) -> bool {
+        self.lock()
+            .defs
+            .contains_key(&(owner.mod_id.to_string(), vehicle_key.to_owned()))
+    }
+
+    fn definition_count(&self, owner: &OwnerScope) -> usize {
+        let mod_id = owner.mod_id.as_ref();
+        self.lock()
+            .defs
+            .keys()
+            .filter(|(m, _)| m.as_str() == mod_id)
+            .count()
     }
 }
 
@@ -999,11 +1255,29 @@ fn find_safe_dismount_spot(
     candidates[0]
 }
 
+fn reconcile_bound_ref_suspension(v: &mut LiveVehicle, phys: &mut nvf_play::phys::PhysState) {
+    let Some(bound) = v.bound_ref else {
+        return;
+    };
+    if phys.world.has_active_ref_collision(bound) {
+        let (ref_pos, rot_mat) = phys.ref_built_pose(bound).unwrap_or_else(|| {
+            let ref_rot = ref_quat_from_phys(v.last_state.rot, v.model.as_ref());
+            (v.last_state.pos, ref_rot_row_major_from_quat(ref_rot))
+        });
+        if phys.world.suspend_ref_collision(bound, ref_pos, &rot_mat) {
+            v.suspended_static_ref = Some(bound);
+        }
+    } else if phys.world.is_ref_collision_suspended(bound) {
+        v.suspended_static_ref = Some(bound);
+    }
+}
+
 /// Pre-physics sync: spawn/despawn vehicle bodies in `PhysWorld`, push controls/forces/torques,
 /// and apply pending mount/dismount transitions (updating `PlayerSeat`).
 pub(crate) fn pre_physics_vehicles(
     bridge: Option<Res<Phase2dBridge>>,
     p2c: Option<Res<crate::codemod_p2c::Phase2cBridge>>,
+    sim: Option<Res<nvf_play::sim::SimState>>,
     phys: Option<ResMut<nvf_play::phys::PhysState>>,
     staged: Option<ResMut<nvf_play::phys::StagedPhys>>,
     mut seat: ResMut<nvf_play::furniture::PlayerSeat>,
@@ -1025,14 +1299,38 @@ pub(crate) fn pre_physics_vehicles(
     let here = phys.location();
     st.set_here(here);
 
-    // 1. Remove retired vehicle joints and rigid bodies from PhysWorld, and from the place
-    // beyond a seamless door, which goes on being stepped: the vehicles left there wait.
+    // 1. Remove retired vehicle joints and rigid bodies from PhysWorld, restore bound refs,
+    // and clean up the place beyond a seamless door.
     let (gone_joints, gone) = (std::mem::take(&mut st.pending_despawn_joints), std::mem::take(&mut st.pending_despawn_phys));
     for &jid in &gone_joints {
         phys.world.remove_vehicle_joint(jid);
     }
     for &pid in &gone {
         phys.world.remove_vehicle(pid);
+    }
+    let current_gen = st.world_generation;
+    let restores: Vec<PendingRefRestore> = st.pending_restore_refs.drain(..).collect();
+    for r in restores {
+        phys.world.remove_vehicle(r.phys_id);
+        if r.world_generation != current_gen {
+            continue;
+        }
+        if r.was_suspended {
+            let rot_mat = ref_rot_row_major_from_quat(r.final_rot);
+            phys.world
+                .restore_ref_collision_at(r.target_ref, r.final_pos, &rot_mat);
+        }
+        if r.final_pos.iter().all(|c| c.is_finite())
+            && r.final_rot.iter().all(|c| c.is_finite())
+        {
+            st.pending_ref_pose_writes.push((
+                r.world_generation,
+                r.target_ref,
+                r.final_pos,
+                r.final_rot,
+                true,
+            ));
+        }
     }
     if !(gone_joints.is_empty() && gone.is_empty() && st.vehicles.is_empty()) {
         if let Some(beyond) = staged.and_then(|s| s.into_inner().0.as_deref_mut()) {
@@ -1063,6 +1361,120 @@ pub(crate) fn pre_physics_vehicles(
     let mut new_bodies = BTreeSet::new();
     let tokens: Vec<HandleToken> = st.vehicles.keys().copied().collect();
     for tok in tokens {
+        enum BindCheck {
+            NotBound,
+            Ready {
+                pos: [f32; 3],
+                rot_quat: [f32; 4],
+                is_container: bool,
+            },
+            Retry,
+            Retire(&'static str),
+        }
+        let check = match st.vehicles.get(&tok).and_then(|v| {
+            if !v.spawned_in_phys {
+                v.bound_ref
+            } else {
+                None
+            }
+        }) {
+            None => BindCheck::NotBound,
+            Some(target_ref) => match sim.as_deref() {
+                None => BindCheck::Retry,
+                Some(sim_ref) => {
+                    let fid = FormId(target_ref);
+                    let resolved = if let Some(r) = sim_ref.world.peek(fid) {
+                        if r.deleted() || !sim_ref.world.is_enabled(fid).unwrap_or(r.enabled()) {
+                            Err("bound reference is disabled or deleted")
+                        } else {
+                            Ok((r.base, r.pos, r.rot))
+                        }
+                    } else if let Some(p) = sim_ref.refs.get(fid) {
+                        if !sim_ref
+                            .world
+                            .is_enabled(fid)
+                            .unwrap_or(!p.initially_disabled())
+                        {
+                            Err("bound reference is disabled")
+                        } else {
+                            Ok((p.base, p.pos, p.rot))
+                        }
+                    } else {
+                        Err("bound reference does not exist in world")
+                    };
+                    match resolved {
+                        Err(reason) => BindCheck::Retire(reason),
+                        Ok((base, pos, rot_euler)) => {
+                            if !pos.iter().all(|c| c.is_finite())
+                                || !rot_euler.iter().all(|c| c.is_finite())
+                            {
+                                BindCheck::Retire("bound reference pose is non-finite")
+                            } else {
+                                let is_container = sim_ref
+                                    .forms
+                                    .get(base)
+                                    .is_some_and(|b| &b.sig == b"CONT");
+                                BindCheck::Ready {
+                                    pos,
+                                    rot_quat: ref_quat_from_angles(rot_euler),
+                                    is_container,
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+        };
+        match check {
+            BindCheck::Retry => {
+                let retire_now = if let Some(v) = st.vehicles.get_mut(&tok) {
+                    v.bind_retry_frames = v.bind_retry_frames.saturating_add(1);
+                    if v.bind_retry_frames >= MAX_BIND_RETRY_FRAMES {
+                        Some((v.owner.clone(), v.bound_ref))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some((owner, bound)) = retire_now {
+                    warn!(
+                        "codemod[vehicles]: retiring bound ref {:?} after waiting {MAX_BIND_RETRY_FRAMES} frames without SimState",
+                        bound
+                    );
+                    st.finished_handles.push((owner, tok));
+                    st.retire_vehicle(tok);
+                }
+                continue;
+            }
+            BindCheck::Retire(reason) => {
+                if let Some((owner, bound)) = st
+                    .vehicles
+                    .get(&tok)
+                    .map(|v| (v.owner.clone(), v.bound_ref))
+                {
+                    warn!("codemod[vehicles]: retiring bound ref {:?}: {reason}", bound);
+                    st.finished_handles.push((owner, tok));
+                    st.retire_vehicle(tok);
+                }
+                continue;
+            }
+            BindCheck::Ready {
+                pos,
+                rot_quat,
+                is_container,
+            } => {
+                if let Some(v) = st.vehicles.get_mut(&tok) {
+                    let phys_rot = phys_quat_from_ref(rot_quat, v.model.as_ref());
+                    v.last_state.pos = pos;
+                    v.last_state.rot = phys_rot;
+                    v.bind_origin_pose = Some((pos, phys_rot));
+                    v.bound_is_container = is_container;
+                }
+            }
+            BindCheck::NotBound => {}
+        }
+
         let Some(v) = st.vehicles.get_mut(&tok) else { continue };
         let mut just_spawned = false;
         if !same_place(*v.place.get_or_insert(here), here) {
@@ -1085,6 +1497,10 @@ pub(crate) fn pre_physics_vehicles(
                     v.power_dirty = true;
                     v.pass_through.get_or_insert_with(|| v.kept_pass_through.clone());
                     v.pending_shot_boxes.get_or_insert_with(|| v.kept_shot_boxes.clone());
+                    if let Some(bound) = v.bound_ref {
+                        phys.world.set_vehicle_world_ref(v.phys_id, Some(bound));
+                        phys.world.set_vehicle_own_refs(v.phys_id, [bound]);
+                    }
                 }
                 Err(e) => {
                     warn!("codemod[vehicles]: failed to spawn physics body for {}: {e}", v.vehicle_key);
@@ -1095,12 +1511,22 @@ pub(crate) fn pre_physics_vehicles(
                 }
             }
         }
+        reconcile_bound_ref_suspension(v, &mut phys);
         let exclusions = match p2c.as_deref() {
             Some(bridge) => bridge.take_vehicle_exclusions(&mut v.pass_through),
             None => v.pass_through.take(),
         };
-        if let Some(refs) = exclusions {
+        if let Some(mut refs) = exclusions {
+            if let Some(bound) = v.bound_ref {
+                if !refs.contains(&bound) {
+                    refs.push(bound);
+                }
+            }
             phys.world.set_vehicle_pass_through(v.phys_id, refs);
+        } else if just_spawned {
+            if let Some(bound) = v.bound_ref {
+                phys.world.set_vehicle_pass_through(v.phys_id, [bound]);
+            }
         }
         if v.power_dirty {
             phys.world.set_vehicle_power_limit(v.phys_id, v.power_limit);
@@ -1385,11 +1811,16 @@ pub(crate) fn pre_physics_vehicles(
 /// streaming and its steps, so a door's travel lets nothing fall for a frame.
 pub(crate) fn hold_vehicles(bridge: Option<Res<Phase2dBridge>>, phys: Option<ResMut<nvf_play::phys::PhysState>>) {
     let (Some(bridge), Some(mut phys)) = (bridge, phys) else { return };
-    let st = bridge.lock();
+    let mut st = bridge.lock();
     if st.vehicles.is_empty() {
         return;
     }
     let here = phys.location();
+    for v in st.vehicles.values_mut() {
+        if v.spawned_in_phys && v.place.is_none_or(|p| same_place(p, here)) {
+            reconcile_bound_ref_suspension(v, &mut phys);
+        }
+    }
     let mut held: BTreeSet<HandleToken> = st.vehicles.values().filter(|v| {
         let ground = if v.seats.contains(&Some(PLAYER_REF)) {
             // The cell under the player is always loaded first.
@@ -1435,6 +1866,7 @@ pub(crate) fn post_physics_vehicles(
     mut sim: Option<ResMut<nvf_play::sim::SimState>>,
     mut script: Option<ResMut<nvf_play::script::ScriptState>>,
     mut open_container: MessageWriter<nvf_play::OpenContainer>,
+    mut repose: Option<ResMut<Messages<nvf_play::RefRepose>>>,
     mut active_menu: Option<ResMut<nvf_play::menu::ActiveMenu>>,
     state: Res<State<nvf_play::PlayState>>,
     mut next_state: ResMut<NextState<nvf_play::PlayState>>,
@@ -1451,9 +1883,12 @@ pub(crate) fn post_physics_vehicles(
     let mut npc_seat_updates: Vec<(u32, SeatPose)> = Vec::new();
     let npc_dismount_updates: Vec<(u32, SeatPose)>;
     let have_phys = phys.is_some();
+    let mut ref_pose_writes: Vec<(u64, u32, [f32; 3], [f32; 4], bool)> = Vec::new();
+    let current_gen;
 
     {
         let mut st = bridge.lock();
+        current_gen = st.world_generation;
         // A saved rider the game does not have (its plugin is gone) leaves the seat free.
         if let Some(sim) = sim.as_deref() {
             for (token, seat, actor) in std::mem::take(&mut st.restored_riders) {
@@ -1504,6 +1939,14 @@ pub(crate) fn post_physics_vehicles(
                             })
                             .collect(),
                     };
+                    if let Some(bound) = v.bound_ref {
+                        if tel.pos.iter().all(|c| c.is_finite())
+                            && tel.rot.iter().all(|c| c.is_finite())
+                        {
+                            let ref_rot = ref_quat_from_phys(tel.rot, v.model.as_ref());
+                            ref_pose_writes.push((current_gen, bound, tel.pos, ref_rot, false));
+                        }
+                    }
                 }
                 // Keep mounted player & NPCs locked to authoritative seat pose.
                 for (idx, occ) in v.seats.iter().enumerate() {
@@ -1578,15 +2021,41 @@ pub(crate) fn post_physics_vehicles(
         }
         impacts_to_dispatch.append(&mut st.pending_joint_broken_events);
 
-        // 3. Collect pending trunk opens & cleanups.
+        // 3. Collect pending trunk opens, cleanups, and authoritative bound ref pose writes.
         let pending_trunks = std::mem::take(&mut st.pending_trunk_open);
         trunks_to_open.extend(pending_trunks);
         trunks_to_cleanup = std::mem::take(&mut st.pending_cleanup_trunks);
         npc_dismount_updates = std::mem::take(&mut st.pending_npc_dismount_poses);
+        ref_pose_writes.extend(st.pending_ref_pose_writes.drain(..));
     }
 
-    // 4. Apply NPC seat/dismount positions, trunk creation/opening, and trunk cleanup in SimState.
+    // 4. Apply authoritative bound-ref poses, NPC seat/dismount positions, trunk open/cleanup in SimState.
     if let Some(sim) = sim.as_deref_mut() {
+        for (gen, ref_id, pos, rot_quat, emit_repose) in ref_pose_writes {
+            if gen != current_gen {
+                continue;
+            }
+            let fid = FormId(ref_id);
+            let valid = if let Some(r) = sim.world.peek(fid) {
+                !r.deleted() && sim.world.is_enabled(fid).unwrap_or(r.enabled())
+            } else if let Some(p) = sim.refs.get(fid) {
+                sim.world.is_enabled(fid).unwrap_or(!p.initially_disabled())
+            } else {
+                false
+            };
+            if !valid {
+                continue;
+            }
+            if let Ok(r) = sim.world.get(fid) {
+                r.pos = pos;
+                r.rot = ref_angles_from_quat(rot_quat);
+            }
+            if emit_repose {
+                if let Some(repose) = repose.as_deref_mut() {
+                    repose.write(nvf_play::RefRepose { form_id: ref_id });
+                }
+            }
+        }
         if let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()).filter(|_| have_phys) {
             // The game holds them there: their cell and heading, the AI and the drawing go
             // by it (`fnv_game::vehicle_riders`, #11266).
@@ -1608,6 +2077,26 @@ pub(crate) fn post_physics_vehicles(
                 st.vehicles.get(&token).filter(|v| v.owner == owner).cloned()
             };
             let Some(vehicle) = vehicle else { continue };
+            if let Some(bound_ref) = vehicle.bound_ref {
+                let fid = FormId(bound_ref);
+                let is_cont = sim
+                    .world
+                    .peek(fid)
+                    .map(|r| r.base)
+                    .or_else(|| sim.refs.get(fid).map(|p| p.base))
+                    .and_then(|b| sim.forms.get(b))
+                    .is_some_and(|b| &b.sig == b"CONT");
+                if !is_cont || sim.world.inspect_inventory(fid).is_err() {
+                    warn!(
+                        "codemod[vehicles]: bound ref {bound_ref:#x} is not an accessible CONT; refusing to open synthetic trunk"
+                    );
+                    continue;
+                }
+                if *state.get() == nvf_play::PlayState::Playing {
+                    open_container.write(nvf_play::OpenContainer { container: fid.0 });
+                }
+                continue;
+            }
             let Some(base) = vehicle.trunk_base else { continue };
             let fid = if let Some(tid) = vehicle.trunk_id {
                 let fid = FormId(tid);
@@ -3141,5 +3630,649 @@ mod tests {
         let rt = parsed.codemod_vehicles_v1.expect("valid vehicle preserved");
         assert_eq!(rt.vehicles.len(), 1);
         assert_eq!(rt.vehicles[0].vehicle_key, "good");
+    }
+
+    #[test]
+    fn bind_ref_reads_sim_pose_rejects_duplicates_and_clears_on_unbind_and_release() {
+        use nvf_play::phys::PhysState;
+        use nvf_play::sim::test_world::{item_base, sim};
+
+        let mut world = World::new();
+        world.init_resource::<Time>();
+        world.init_resource::<PhysState>();
+        world.init_resource::<nvf_play::furniture::PlayerSeat>();
+        world.insert_resource(nvf_play::player::Player {
+            heading: 0.0,
+            pitch: 0.0,
+            eye_height: 0.0,
+            feet: [0.0; 3],
+            body_eye: None,
+            body_view: None,
+            placed: None,
+        });
+        let mut sim_state = sim(vec![item_base(0x123)], vec![]);
+        let target = sim_state
+            .world
+            .place(
+                FormId(0x123),
+                None,
+                [100.0, 200.0, 30.0],
+                [0.0, 0.0, std::f32::consts::FRAC_PI_2],
+                1,
+            )
+            .unwrap()
+            .0;
+        world.insert_resource(sim_state);
+        let bridge = Phase2dBridge::new();
+        world.insert_resource(bridge.clone());
+
+        let own = owner("binder");
+        let tok1 = HandleToken::new(1).unwrap();
+        let tok_dup = HandleToken::new(2).unwrap();
+        let tok2 = HandleToken::new(3).unwrap();
+        let apply = |cmd| bridge.lock().apply_command(own.clone(), cmd);
+
+        apply(Phase2dCommand::DefineVehicle {
+            spec: sample_spec(true),
+        });
+        apply(Phase2dCommand::BindRef {
+            token: tok1,
+            vehicle_key: "buggy".into(),
+            target_ref: target,
+        });
+        assert!(bridge.is_ref_bound(target));
+
+        // Duplicate bind on the same ref is rejected and its handle returned as finished.
+        apply(Phase2dCommand::BindRef {
+            token: tok_dup,
+            vehicle_key: "buggy".into(),
+            target_ref: target,
+        });
+        assert_eq!(bridge.drain_finished_handles(), vec![(own.clone(), tok_dup)]);
+        assert_eq!(bridge.render_snapshot().len(), 1);
+        assert_eq!(bridge.render_snapshot()[0].bound_ref, Some(target));
+
+        // Bound vehicles are omitted from the spawned-vehicle save section.
+        assert!(bridge
+            .build_save_section(world.resource::<nvf_play::sim::SimState>())
+            .is_none());
+
+        // Pre-physics reads target_ref's pose from SimState and spawns Rapier body there.
+        world.run_system_once(pre_physics_vehicles).unwrap();
+        let phys_id = bridge.render_snapshot()[0].phys_id;
+        {
+            let phys = world.resource::<PhysState>();
+            let st = phys
+                .world
+                .vehicle_state(phys_id)
+                .expect("bound vehicle in PhysWorld");
+            assert!((st.pos[0] - 100.0).abs() < 1e-2);
+            assert!((st.pos[1] - 200.0).abs() < 1e-2);
+            assert!((st.pos[2] - 30.0).abs() < 1e-2);
+            assert!(phys.world.is_vehicle_ref(target));
+        }
+
+        // UnbindRef clears bound_refs and queues phys despawn without blocking rebind.
+        apply(Phase2dCommand::UnbindRef { token: tok1 });
+        assert!(!bridge.is_ref_bound(target));
+        assert!(bridge.render_snapshot().is_empty());
+        world.run_system_once(pre_physics_vehicles).unwrap();
+        {
+            let phys = world.resource::<PhysState>();
+            assert!(phys.world.vehicle_state(phys_id).is_none());
+            assert!(!phys.world.is_vehicle_ref(target));
+        }
+
+        // Rebind and release via HandlesReleased also frees bound_refs cleanly.
+        apply(Phase2dCommand::BindRef {
+            token: tok2,
+            vehicle_key: "buggy".into(),
+            target_ref: target,
+        });
+        assert!(bridge.is_ref_bound(target));
+        bridge.apply_actions(&[Phase2dAction::Scope(ScopeEvent::HandlesReleased {
+            owner: own.clone(),
+            released: vec![(
+                tok2,
+                fnv_codemod::owned_handles::OwnedResource::new(
+                    fnv_codemod::owned_handles::HandleKind::Vehicle,
+                    u64::from(target),
+                ),
+            )],
+        })]);
+        assert!(!bridge.is_ref_bound(target));
+        assert!(bridge.render_snapshot().is_empty());
+
+        // Missing target ref is retired cleanly without spawning at origin (H01).
+        let tok_missing = HandleToken::new(4).unwrap();
+        apply(Phase2dCommand::BindRef {
+            token: tok_missing,
+            vehicle_key: "buggy".into(),
+            target_ref: 0x0009_9999,
+        });
+        world.run_system_once(pre_physics_vehicles).unwrap();
+        assert_eq!(
+            bridge.drain_finished_handles(),
+            vec![(own.clone(), tok_missing)]
+        );
+        assert!(!bridge.is_ref_bound(0x0009_9999));
+
+        // Disabled target ref is retired cleanly without spawning (H01).
+        let disabled_ref = world
+            .resource_mut::<nvf_play::sim::SimState>()
+            .world
+            .place(FormId(0x123), None, [50.0, 60.0, 70.0], [0.0; 3], 1)
+            .unwrap()
+            .0;
+        world
+            .resource_mut::<nvf_play::sim::SimState>()
+            .world
+            .set_enabled(FormId(disabled_ref), false)
+            .unwrap();
+        let tok_disabled = HandleToken::new(5).unwrap();
+        apply(Phase2dCommand::BindRef {
+            token: tok_disabled,
+            vehicle_key: "buggy".into(),
+            target_ref: disabled_ref,
+        });
+        world.run_system_once(pre_physics_vehicles).unwrap();
+        assert_eq!(
+            bridge.drain_finished_handles(),
+            vec![(own, tok_disabled)]
+        );
+        assert!(!bridge.is_ref_bound(disabled_ref));
+    }
+
+    #[test]
+    fn bind_ref_suspends_static_collider_restores_at_final_pose_and_preserves_cont_trunk() {
+        use nvf_play::phys::PhysState;
+        use nvf_play::sim::test_world::{item_base, sim};
+
+        let mut world = World::new();
+        world.init_resource::<Time>();
+        world.init_resource::<PhysState>();
+        world.init_resource::<nvf_play::furniture::PlayerSeat>();
+        world.init_resource::<Messages<nvf_play::OpenContainer>>();
+        world.init_resource::<Messages<nvf_play::RefRepose>>();
+        world.insert_resource(State::new(nvf_play::PlayState::Playing));
+        world.init_resource::<NextState<nvf_play::PlayState>>();
+        world.insert_resource(nvf_play::script::ScriptState::over_no_plugins());
+        world.insert_resource(nvf_play::player::Player {
+            heading: 0.0,
+            pitch: 0.0,
+            eye_height: 0.0,
+            feet: [0.0; 3],
+            body_eye: None,
+            body_view: None,
+            placed: None,
+        });
+
+        let cont_base = BaseForm {
+            id: FormId(0x200),
+            sig: *b"CONT",
+            edid: Some("TestCont".into()),
+            name: Some("Trunk Box".into()),
+            script: None,
+            prompt: None,
+            voice_filter: false,
+            data: BaseData::Container(fnv_sim::forms::Container {
+                respawns: false,
+                entries: vec![],
+            }),
+        };
+        let mut sim_state = sim(vec![item_base(0x123), cont_base], vec![]);
+        let cont_ref = sim_state
+            .world
+            .place(FormId(0x200), None, [0.0, 0.0, 40.0], [0.0; 3], 1)
+            .unwrap();
+        sim_state
+            .world
+            .add_item(cont_ref, FormId(0x123), 3)
+            .unwrap();
+        let non_cont_ref = sim_state
+            .world
+            .place(FormId(0x123), None, [500.0, 0.0, 40.0], [0.0; 3], 1)
+            .unwrap();
+        world.insert_resource(sim_state);
+
+        // Add static colliders at the initial parked positions.
+        {
+            let mut phys = world.resource_mut::<PhysState>();
+            assert!(phys
+                .world
+                .add_static_box(cont_ref.0, [0.0, 0.0, 40.0], [20.0, 20.0, 20.0]));
+            phys.world.update_queries();
+        }
+
+        let bridge = Phase2dBridge::new();
+        world.insert_resource(bridge.clone());
+        let own = owner("trunk-binder");
+        let tok_cont = HandleToken::new(10).unwrap();
+        let tok_misc = HandleToken::new(11).unwrap();
+        let apply = |cmd| bridge.lock().apply_command(own.clone(), cmd);
+        apply(Phase2dCommand::DefineVehicle {
+            spec: sample_spec(true),
+        });
+        apply(Phase2dCommand::BindRef {
+            token: tok_cont,
+            vehicle_key: "buggy".into(),
+            target_ref: cont_ref.0,
+        });
+        apply(Phase2dCommand::BindRef {
+            token: tok_misc,
+            vehicle_key: "buggy".into(),
+            target_ref: non_cont_ref.0,
+        });
+        world.run_system_once(pre_physics_vehicles).unwrap();
+
+        // H03: static collider is suspended while bound — world raycast misses old parked spot!
+        {
+            let mut phys = world.resource_mut::<PhysState>();
+            assert!(phys.world.is_ref_collision_suspended(cont_ref.0));
+            let hit = phys.world.queries().ray(
+                [0.0, 0.0, 120.0],
+                [0.0, 0.0, -1.0],
+                200.0,
+                &fnv_phys::Filter::default(),
+            );
+            assert!(
+                hit.is_none_or(|h| h.owner.key() != fnv_phys::Key::Ref(cont_ref.0)),
+                "ghost static collider must not be hit while bound"
+            );
+        }
+
+        // H05: CONT opens original ref without allocating synthetic trunk_base; non-CONT rejected.
+        assert!(bridge.validate_open_trunk(&own, tok_cont).is_ok());
+        assert!(bridge.validate_open_trunk(&own, tok_misc).is_err());
+        assert!(bridge.lock().vehicles[&tok_cont].trunk_base.is_none());
+        apply(Phase2dCommand::OpenVehicleTrunk { token: tok_cont });
+        world.run_system_once(post_physics_vehicles).unwrap();
+        assert_eq!(
+            world.resource::<Messages<nvf_play::OpenContainer>>().len(),
+            1
+        );
+
+        // Move bound vehicle to final pose and unbind: collider restored at final pose,
+        // authoritative sim pose updated, RefRepose emitted, and CONT inventory preserved!
+        let final_pos = [250.0, -120.0, 40.0];
+        bridge.test_set_vehicle_pose(tok_cont, final_pos, [0.0, 0.0, 0.0, 1.0]);
+        apply(Phase2dCommand::UnbindRef { token: tok_cont });
+        world.run_system_once(pre_physics_vehicles).unwrap();
+        world.run_system_once(post_physics_vehicles).unwrap();
+
+        {
+            let mut phys = world.resource_mut::<PhysState>();
+            assert!(!phys.world.is_ref_collision_suspended(cont_ref.0));
+            let old_hit = phys.world.queries().ray(
+                [0.0, 0.0, 120.0],
+                [0.0, 0.0, -1.0],
+                200.0,
+                &fnv_phys::Filter::default(),
+            );
+            assert!(
+                old_hit.is_none_or(|h| h.owner.key() != fnv_phys::Key::Ref(cont_ref.0)),
+                "old parked spot must have no static collider after unbind"
+            );
+            let new_hit = phys.world.queries().ray(
+                [250.0, -120.0, 120.0],
+                [0.0, 0.0, -1.0],
+                200.0,
+                &fnv_phys::Filter::default(),
+            );
+            assert_eq!(
+                new_hit.map(|h| h.owner.key()),
+                Some(fnv_phys::Key::Ref(cont_ref.0)),
+                "static collider must be restored at final pose after unbind"
+            );
+        }
+        let sim = world.resource::<nvf_play::sim::SimState>();
+        let st = sim.world.peek(cont_ref).unwrap();
+        assert!((st.pos[0] - final_pos[0]).abs() < 1e-2);
+        assert!((st.pos[1] - final_pos[1]).abs() < 1e-2);
+        assert!((st.pos[2] - final_pos[2]).abs() < 1e-2);
+        assert_eq!(
+            sim.world
+                .inspect_inventory(cont_ref)
+                .unwrap()
+                .iter()
+                .collect::<Vec<_>>(),
+            vec![(FormId(0x123), 3)],
+            "bound CONT inventory must survive unbind intact"
+        );
+        assert_eq!(world.resource::<Messages<nvf_play::RefRepose>>().len(), 1);
+    }
+
+    #[test]
+    fn switching_saves_never_writes_old_bound_vehicle_pose_into_new_save() {
+        use nvf_play::phys::PhysState;
+        use nvf_play::sim::test_world::{item_base, sim};
+
+        let mut world = World::new();
+        world.init_resource::<Time>();
+        world.init_resource::<PhysState>();
+        world.init_resource::<nvf_play::furniture::PlayerSeat>();
+        world.init_resource::<Messages<nvf_play::OpenContainer>>();
+        world.init_resource::<Messages<nvf_play::RefRepose>>();
+        world.insert_resource(State::new(nvf_play::PlayState::Playing));
+        world.init_resource::<NextState<nvf_play::PlayState>>();
+        world.insert_resource(nvf_play::script::ScriptState::over_no_plugins());
+        world.insert_resource(nvf_play::player::Player {
+            heading: 0.0,
+            pitch: 0.0,
+            eye_height: 0.0,
+            feet: [0.0; 3],
+            body_eye: None,
+            body_view: None,
+            placed: None,
+        });
+
+        // Save A has target ref at [10, 20, 30].
+        let mut sim_a = sim(vec![item_base(0x123)], vec![]);
+        let target = sim_a
+            .world
+            .place(FormId(0x123), None, [10.0, 20.0, 30.0], [0.0; 3], 1)
+            .unwrap();
+        world.insert_resource(sim_a);
+
+        let bridge = Phase2dBridge::new();
+        world.insert_resource(bridge.clone());
+        let own = owner("two-save");
+        let tok = HandleToken::new(1).unwrap();
+        let apply = |cmd| bridge.lock().apply_command(own.clone(), cmd);
+        apply(Phase2dCommand::DefineVehicle {
+            spec: sample_spec(false),
+        });
+        apply(Phase2dCommand::BindRef {
+            token: tok,
+            vehicle_key: "buggy".into(),
+            target_ref: target.0,
+        });
+        world.run_system_once(pre_physics_vehicles).unwrap();
+
+        // Verify R2-H02: internal vehicle physics ID maps back to the bound ESM ref.
+        let phys_id = bridge.render_snapshot()[0].phys_id;
+        assert_eq!(
+            world
+                .resource::<PhysState>()
+                .world
+                .resolve_hit_ref_id(phys_id),
+            target.0
+        );
+
+        // Drive Save A's vehicle far away, then switch to Save B where the same ref sits elsewhere.
+        bridge.test_set_vehicle_pose(tok, [900.0, 800.0, 700.0], [0.0, 0.0, 0.0, 1.0]);
+        bridge.restore_from_save(None);
+
+        let mut sim_b = sim(vec![item_base(0x123)], vec![]);
+        let save_b_pos = [111.0, 222.0, 33.0];
+        let target_b = sim_b
+            .world
+            .place(FormId(0x123), None, save_b_pos, [0.0; 3], 1)
+            .unwrap();
+        assert_eq!(target_b, target);
+        world.insert_resource(sim_b);
+        world.run_system_once(pre_physics_vehicles).unwrap();
+        world.run_system_once(post_physics_vehicles).unwrap();
+
+        let sim_b = world.resource::<nvf_play::sim::SimState>();
+        let st_b = sim_b.world.peek(target_b).unwrap();
+        assert_eq!(
+            st_b.pos, save_b_pos,
+            "Save A's driven bound pose must never leak into Save B"
+        );
+        assert_eq!(world.resource::<Messages<nvf_play::RefRepose>>().len(), 0);
+    }
+
+    #[test]
+    fn switching_saves_after_unbind_before_pre_physics_despawns_old_body_without_pose_leak() {
+        use nvf_play::phys::PhysState;
+        use nvf_play::sim::test_world::{item_base, sim};
+
+        let mut world = World::new();
+        world.init_resource::<Time>();
+        world.init_resource::<PhysState>();
+        world.init_resource::<nvf_play::furniture::PlayerSeat>();
+        world.init_resource::<Messages<nvf_play::OpenContainer>>();
+        world.init_resource::<Messages<nvf_play::RefRepose>>();
+        world.insert_resource(State::new(nvf_play::PlayState::Playing));
+        world.init_resource::<NextState<nvf_play::PlayState>>();
+        world.insert_resource(nvf_play::script::ScriptState::over_no_plugins());
+        world.insert_resource(nvf_play::player::Player {
+            heading: 0.0,
+            pitch: 0.0,
+            eye_height: 0.0,
+            feet: [0.0; 3],
+            body_eye: None,
+            body_view: None,
+            placed: None,
+        });
+
+        let mut sim_a = sim(vec![item_base(0x123)], vec![]);
+        let target = sim_a
+            .world
+            .place(FormId(0x123), None, [10.0, 20.0, 30.0], [0.0; 3], 1)
+            .unwrap();
+        world.insert_resource(sim_a);
+
+        let bridge = Phase2dBridge::new();
+        world.insert_resource(bridge.clone());
+        let own = owner("two-save-unbind");
+        let tok = HandleToken::new(1).unwrap();
+        let apply = |cmd| bridge.lock().apply_command(own.clone(), cmd);
+        apply(Phase2dCommand::DefineVehicle {
+            spec: sample_spec(false),
+        });
+        apply(Phase2dCommand::BindRef {
+            token: tok,
+            vehicle_key: "buggy".into(),
+            target_ref: target.0,
+        });
+        world.run_system_once(pre_physics_vehicles).unwrap();
+        let phys_id = bridge.render_snapshot()[0].phys_id;
+        assert!(world
+            .resource::<PhysState>()
+            .world
+            .vehicle_state(phys_id)
+            .is_some());
+
+        // Move and unbind BEFORE the next pre_physics_vehicles, then immediately switch saves (R3-M03).
+        bridge.test_set_vehicle_pose(tok, [900.0, 800.0, 700.0], [0.0, 0.0, 0.0, 1.0]);
+        apply(Phase2dCommand::UnbindRef { token: tok });
+        bridge.restore_from_save(None);
+
+        let mut sim_b = sim(vec![item_base(0x123)], vec![]);
+        let save_b_pos = [44.0, 55.0, 66.0];
+        let target_b = sim_b
+            .world
+            .place(FormId(0x123), None, save_b_pos, [0.0; 3], 1)
+            .unwrap();
+        assert_eq!(target_b, target);
+        world.insert_resource(sim_b);
+        world.run_system_once(pre_physics_vehicles).unwrap();
+        world.run_system_once(post_physics_vehicles).unwrap();
+
+        assert!(
+            world
+                .resource::<PhysState>()
+                .world
+                .vehicle_state(phys_id)
+                .is_none(),
+            "old Rapier vehicle body queued in pending_restore_refs must still be despawned on save switch"
+        );
+        assert_eq!(
+            world
+                .resource::<nvf_play::sim::SimState>()
+                .world
+                .peek(target_b)
+                .unwrap()
+                .pos,
+            save_b_pos,
+            "Save A's unbound pose must never contaminate Save B"
+        );
+    }
+
+    #[test]
+    fn late_loaded_and_rebuilt_bound_ref_static_collision_is_suspended_and_restored_on_unbind() {
+        use nvf_play::phys::PhysState;
+        use nvf_play::sim::test_world::{item_base, sim};
+
+        let mut world = World::new();
+        world.init_resource::<Time>();
+        world.init_resource::<PhysState>();
+        world.init_resource::<nvf_play::furniture::PlayerSeat>();
+        world.init_resource::<Messages<nvf_play::OpenContainer>>();
+        world.init_resource::<Messages<nvf_play::RefRepose>>();
+        world.insert_resource(State::new(nvf_play::PlayState::Playing));
+        world.init_resource::<NextState<nvf_play::PlayState>>();
+        world.insert_resource(nvf_play::script::ScriptState::over_no_plugins());
+        world.insert_resource(nvf_play::player::Player {
+            heading: 0.0,
+            pitch: 0.0,
+            eye_height: 0.0,
+            feet: [0.0; 3],
+            body_eye: None,
+            body_view: None,
+            placed: None,
+        });
+
+        let mut sim_state = sim(vec![item_base(0x123)], vec![]);
+        let target = sim_state
+            .world
+            .place(FormId(0x123), None, [0.0, 0.0, 40.0], [0.0; 3], 1)
+            .unwrap();
+        world.insert_resource(sim_state);
+
+        // Provide a flat ground plane far below the bound ref, but DO NOT insert static
+        // collision for `target` before binding it.
+        {
+            let mut phys = world.resource_mut::<PhysState>();
+            assert!(phys
+                .world
+                .add_static_box(0x9999, [0.0, 0.0, -20.0], [2000.0, 2000.0, 20.0]));
+            phys.world.update_queries();
+        }
+
+        let bridge = Phase2dBridge::new();
+        world.insert_resource(bridge.clone());
+        let own = owner("late-collider-binder");
+        let tok = HandleToken::new(21).unwrap();
+        let apply = |cmd| bridge.lock().apply_command(own.clone(), cmd);
+        apply(Phase2dCommand::DefineVehicle {
+            spec: sample_spec(false),
+        });
+        apply(Phase2dCommand::BindRef {
+            token: tok,
+            vehicle_key: "buggy".into(),
+            target_ref: target.0,
+        });
+        world.run_system_once(pre_physics_vehicles).unwrap();
+
+        let phys_id = bridge.render_snapshot()[0].phys_id;
+        assert!(world
+            .resource::<PhysState>()
+            .world
+            .vehicle_state(phys_id)
+            .is_some());
+        assert!(!world
+            .resource::<PhysState>()
+            .world
+            .is_ref_collision_suspended(target.0));
+        assert!(bridge.lock().vehicles[&tok].suspended_static_ref.is_none());
+
+        // Late-loaded static collision arrives after the vehicle body already spawned.
+        {
+            let mut phys = world.resource_mut::<PhysState>();
+            assert!(phys
+                .world
+                .add_static_box(target.0, [0.0, 0.0, 40.0], [20.0, 20.0, 20.0]));
+            assert!(phys.world.has_active_ref_collision(target.0));
+        }
+
+        // Next pre_physics_vehicles reconciles and suspends the late static collision.
+        world.run_system_once(pre_physics_vehicles).unwrap();
+        {
+            let mut phys = world.resource_mut::<PhysState>();
+            assert!(phys.world.is_ref_collision_suspended(target.0));
+            assert!(!phys.world.has_active_ref_collision(target.0));
+            let hit = phys.world.queries().ray(
+                [0.0, 0.0, 120.0],
+                [0.0, 0.0, -1.0],
+                200.0,
+                &fnv_phys::Filter::default(),
+            );
+            assert!(
+                hit.is_none_or(|h| h.owner.key() != fnv_phys::Key::Ref(target.0)),
+                "late-loaded static collider must be suspended before stepping"
+            );
+        }
+        assert_eq!(
+            bridge.lock().vehicles[&tok].suspended_static_ref,
+            Some(target.0)
+        );
+
+        // Apply forward force and step physics to confirm the vehicle drives freely.
+        for _ in 0..10 {
+            apply(Phase2dCommand::ApplyForce {
+                token: tok,
+                force: [0.0, 120_000.0, 0.0],
+                local_point: [0.0; 3],
+            });
+            world.run_system_once(pre_physics_vehicles).unwrap();
+            world.resource_mut::<PhysState>().world.step();
+            world.run_system_once(post_physics_vehicles).unwrap();
+        }
+        let driven_pos = bridge.render_snapshot()[0].pos;
+        assert!(
+            driven_pos[1] > 10.0,
+            "bound vehicle should drive freely once late static collision is suspended, got {driven_pos:?}"
+        );
+
+        // Simulate PhysSystems rebuilding the reference's static collider mid-drive:
+        // hold_vehicles (which runs after PhysSystems and before StepSet) must re-suspend it.
+        {
+            let mut phys = world.resource_mut::<PhysState>();
+            assert!(phys
+                .world
+                .add_static_box(target.0, driven_pos, [20.0, 20.0, 20.0]));
+            assert!(phys.world.has_active_ref_collision(target.0));
+        }
+        world.run_system_once(hold_vehicles).unwrap();
+        {
+            let phys = world.resource::<PhysState>();
+            assert!(phys.world.is_ref_collision_suspended(target.0));
+            assert!(!phys.world.has_active_ref_collision(target.0));
+        }
+
+        // Unbind at a final parked position and confirm static collision is restored there.
+        let final_pos = [260.0, -90.0, 40.0];
+        bridge.test_set_vehicle_pose(tok, final_pos, [0.0, 0.0, 0.0, 1.0]);
+        apply(Phase2dCommand::UnbindRef { token: tok });
+        world.run_system_once(pre_physics_vehicles).unwrap();
+        world.run_system_once(post_physics_vehicles).unwrap();
+        {
+            let mut phys = world.resource_mut::<PhysState>();
+            assert!(!phys.world.is_ref_collision_suspended(target.0));
+            let old_hit = phys.world.queries().ray(
+                [0.0, 0.0, 120.0],
+                [0.0, 0.0, -1.0],
+                200.0,
+                &fnv_phys::Filter::default(),
+            );
+            assert!(
+                old_hit.is_none_or(|h| h.owner.key() != fnv_phys::Key::Ref(target.0)),
+                "old parked spot must stay clear after unbind"
+            );
+            let new_hit = phys.world.queries().ray(
+                [260.0, -90.0, 120.0],
+                [0.0, 0.0, -1.0],
+                200.0,
+                &fnv_phys::Filter::default(),
+            );
+            assert_eq!(
+                new_hit.map(|h| h.owner.key()),
+                Some(fnv_phys::Key::Ref(target.0)),
+                "late/rebuilt static collider must be restored at final pose on unbind"
+            );
+        }
     }
 }

@@ -348,6 +348,8 @@ pub(crate) struct VehicleBody {
     /// Reference colliders that belong to this vehicle (its VATS box): its own wheel and
     /// height rays pass through them ([`PhysWorld::set_vehicle_own_refs`]).
     own_refs: BTreeSet<u32>,
+    /// Existing world reference bound to this vehicle body via `vehicle-ref-binding`, if any.
+    world_ref: Option<u32>,
     /// Out of the simulation for now ([`PhysWorld::hold_vehicle`]).
     held: bool,
 }
@@ -517,6 +519,7 @@ impl PhysWorld {
                 pending_forces: Vec::new(),
                 pending_torques: Vec::new(),
                 own_refs: BTreeSet::new(),
+                world_ref: None,
                 held: false,
             },
         );
@@ -987,6 +990,25 @@ impl PhysWorld {
         };
         v.own_refs = refs.into_iter().collect();
         true
+    }
+
+    /// Associate a bound world reference FormID with this vehicle body so crosshair
+    /// and activation rays resolve hits on the internal physics ID to the placed ref.
+    pub fn set_vehicle_world_ref(&mut self, vehicle_id: u32, world_ref: Option<u32>) -> bool {
+        let Some(v) = self.vehicles.get_mut(&vehicle_id) else {
+            return false;
+        };
+        v.world_ref = world_ref;
+        true
+    }
+
+    /// Map an internal vehicle physics ID to its bound world reference FormID, if any;
+    /// all other IDs are returned unchanged.
+    pub fn resolve_hit_ref_id(&self, id: u32) -> u32 {
+        self.vehicles
+            .get(&id)
+            .and_then(|v| v.world_ref)
+            .unwrap_or(id)
     }
 
     pub fn set_vehicle_occupants(&mut self, vehicle_id: u32, occupants: impl IntoIterator<Item = u32>) -> bool {

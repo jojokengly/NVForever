@@ -96,6 +96,7 @@ fn follow(
     all: Query<(Entity, &RefVisual), With<ChildOf>>,
     cells: Query<&Transform, CellParents>,
     mut found: Local<Found>,
+    vehicle_hooks: Option<Res<crate::codemod_hooks::CodemodVehicleHooks>>,
 ) {
     let mut ids: BTreeSet<u32> = phys.moved_now.iter().copied().collect();
     ids.extend(script.rt.iter().flat_map(|rt| rt.game.turned.iter().map(|r| r.0)));
@@ -121,6 +122,9 @@ fn follow(
         }
     }
     for id in ids {
+        if vehicle_hooks.as_deref().is_some_and(|h| h.0.is_bound_ref(id)) {
+            continue;
+        }
         let Some(p) = sim.refs.get(FormId(id)).filter(|p| &p.sig != b"ACHR" && &p.sig != b"ACRE") else { continue };
         let want = drawn_affine(&sim, &phys, id, p);
         let placed = ref_affine(p.pos, p.rot, p.scale.unwrap_or(1.0));

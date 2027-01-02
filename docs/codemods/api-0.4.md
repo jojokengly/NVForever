@@ -35,6 +35,57 @@ Use game units from the vehicle origin, with X right, Y forward and Z up.
 Center components must be within ±1000. Half extents must be positive and
 at most 1000. Wasm exposes `vehicle-shot-boxes.set-shot-boxes`.
 
+## Binding an existing world reference as a vehicle
+
+With `vehicles.control` (host-authoritative in co-op), attach a Rapier vehicle
+controller directly to an already-placed world reference instead of spawning a
+duplicate glTF mesh. Wasm exposes `vehicle-ref-binding.bind-ref` and
+`vehicle-ref-binding.unbind-ref`.
+
+```luau
+local car = assert(vehicles.bind_ref("sedan", targetRef))
+-- Drive, seat actors, open trunk (if targetRef is a CONT), or pose named child nodes.
+assert(vehicles.unbind_ref(car))
+```
+
+Semantics:
+- **Synchronous validation:** `bind_ref` fails immediately with `not-loaded` if
+  no vehicle host is attached, `denied` on co-op guests, `invalid-arg` for zero
+  targets or undefined `vehicle-key`s, and `failed` if the target reference is
+  already bound. Missing, deleted, or disabled targets are retired cleanly
+  without spawning at the origin. `define_vehicle` enforces the 32-key per-mod
+  limit synchronously within a callback while permitting redefinition of an
+  existing key.
+- **Single authoritative pose, collision & targeting:** While bound, the target
+  reference's static collision bodies are suspended (no ghost collider at the
+  parked spot), its wheel/chassis rays ignore it, and crosshair/activation rays
+  hitting the vehicle chassis resolve back to `targetRef`. When a bound vehicle
+  with an active seat/trunk prompt is aimed at, its prompt takes exclusive `E`
+  activation (`Source::Mod`) so a single press does not simultaneously open the
+  underlying container. All non-`DrawOnly` top-level `RefVisual` entities move
+  rigidly together (excluding nested descendants under another `RefVisual` for
+  the same ref) alongside named child nodes (`RefNodes` or `Name`), and the
+  committed vehicle pose is written back to world state only while the ref
+  remains live and in the current world generation.
+- **Unbind, save replacement & rebinding:** Calling `vehicles.unbind_ref(car)`
+  (or releasing the handle / unloading the mod) removes the Rapier body,
+  restores child node base transforms, writes the final pose to authoritative
+  world state with `RefRepose` (and aligned `moved::Baked`), and restores the
+  static collider at that final pose without despawning the reference. Loading
+  or replacing a save increments the world generation and drops all pending
+  bound-ref restores and pose writebacks so outgoing poses never contaminate
+  the incoming save. Bound vehicles are omitted from `codemod_vehicles_v1`;
+  mods rebind after cold save/reload from their `game-loaded` handler.
+- **Container trunks:** `bind_ref` never allocates a synthetic transient trunk.
+  Calling `open_vehicle_trunk` on a bound `CONT` reference opens that original
+  persistent container directly so its inventory survives unbind and cold
+  save/reload. Non-`CONT` references reject `open_vehicle_trunk`.
+- **Visual absence & streaming detachment:** If no matching non-`DrawOnly`
+  visual entity appears within the bounded initial retry budget (60 frames),
+  or if all attached visual entities disappear (for example when their cell
+  streams out), the physics body and VATS binding are cleanly retired, static
+  collision is restored, and the handle is reclaimed.
+
 Code Mods `0.4` (`api = "0.4"`) is a superset of API `0.3.1` (including `0.1`,
 `0.2`, `0.3`, and `0.3.1` interfaces) that adds the character motion tier
 (WebAssembly-only, see

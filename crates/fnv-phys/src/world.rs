@@ -449,6 +449,14 @@ pub struct RefreshStats {
     pub repair_islands: u64,
 }
 
+/// Saved state for a suspended reference's bodies: deterministic handle order plus
+/// O(1) handle lookup to `(local_pose_wrt_ref, was_enabled)`.
+#[derive(Clone, Default)]
+struct SuspendedRef {
+    order: Vec<RigidBodyHandle>,
+    by_handle: HashMap<RigidBodyHandle, (Pose, bool)>,
+}
+
 pub struct PhysWorld {
     pub params: PhysParams,
     pub(crate) w: PhysicsWorld,
@@ -485,6 +493,10 @@ pub struct PhysWorld {
     pub(crate) kept_cuts: HashMap<u32, Vec<usize>>,
     /// Reference exclusions keyed by the one vehicle body they affect.
     pub(crate) pass_through: HashMap<RigidBodyHandle, BTreeSet<u32>>,
+    /// Placed reference bodies temporarily disabled while controlled by an external vehicle body.
+    suspended_refs: HashMap<u32, SuspendedRef>,
+    /// References with newly inserted or re-enabled bodies awaiting suspension reconciliation.
+    active_ref_collisions: HashSet<u32>,
     /// References whose bodies pass through one actor's ragdoll, by reference FormID:
     /// that actor's ([`PhysWorld::set_ref_passes_ragdoll`]).
     pub(crate) passes_ragdoll: HashMap<u32, u32>,
@@ -615,6 +627,8 @@ impl PhysWorld {
             ragdoll_of: HashMap::new(),
             kept_cuts: HashMap::new(),
             pass_through: HashMap::new(),
+            suspended_refs: HashMap::new(),
+            active_ref_collisions: HashSet::new(),
             passes_ragdoll: HashMap::new(),
             gore: BTreeMap::new(),
             debris_bodies: BTreeMap::new(),
@@ -735,6 +749,7 @@ impl PhysWorld {
         let shape = SharedShape::cuboid(half_extents[0] * k, half_extents[1] * k, half_extents[2] * k);
         let collider = ColliderBuilder::new(shape).user_data(owner.encode_segment(0));
         self.w.insert_collider(collider, Some(body));
+        self.active_ref_collisions.insert(form_id);
         self.mark_dirty(DirtyBy::Bodies);
         true
     }
@@ -832,6 +847,7 @@ impl PhysWorld {
         self.ref_nodes.entry(form_id).or_default().push(None);
         let collider = ColliderBuilder::new(shape).user_data(owner.encode_segment(0));
         self.w.insert_collider(collider, Some(body));
+        self.active_ref_collisions.insert(form_id);
         self.mark_dirty(DirtyBy::Bodies);
         true
     }
@@ -914,6 +930,7 @@ impl PhysWorld {
             self.zones.events.arrived.insert(p.form_id);
         }
         if !handles.is_empty() {
+            self.active_ref_collisions.insert(p.form_id);
             self.mark_dirty(DirtyBy::Bodies);
         }
         report
@@ -1053,6 +1070,8 @@ impl PhysWorld {
     fn remove_bodies(&mut self, form_id: u32) -> bool {
         self.break_joints_for_world_ref(form_id);
         self.passes_ragdoll.remove(&form_id);
+        self.suspended_refs.remove(&form_id);
+        self.active_ref_collisions.remove(&form_id);
         let Some(bodies) = self.refs.remove(&form_id) else { return false };
         self.ref_nodes.remove(&form_id);
         while let Some(&b) = self.off_traps.range((form_id, 0)..=(form_id, u16::MAX)).next() {
@@ -1065,6 +1084,149 @@ impl PhysWorld {
         }
         self.mark_dirty(DirtyBy::Bodies);
         true
+    }
+
+    /// Mark `form_id` as having active reference collision bodies that need suspension
+    /// reconciliation if a vehicle is currently bound to it.
+    pub(crate) fn mark_ref_collision_active(&mut self, form_id: u32) {
+        self.active_ref_collisions.insert(form_id);
+    }
+
+    /// Whether `form_id` currently has any active (unsuspended, newly added, or re-enabled)
+    /// reference bodies that need suspension via [`PhysWorld::suspend_ref_collision`].
+    pub fn has_active_ref_collision(&self, form_id: u32) -> bool {
+        if self.active_ref_collisions.contains(&form_id) {
+            return true;
+        }
+        let Some(bodies) = self.refs.get(&form_id) else {
+            return false;
+        };
+        if bodies.is_empty() {
+            return false;
+        }
+        let Some(saved) = self.suspended_refs.get(&form_id) else {
+            return true;
+        };
+        bodies.len() != saved.by_handle.len()
+    }
+
+    /// Suspend a placed reference's static/world collision bodies while another rigid body
+    /// drives it, remembering each body's local pose relative to `(ref_pos, ref_rot_mat)`.
+    /// Also suspends and appends any newly added or re-enabled bodies for `form_id` without
+    /// discarding already-suspended entries.
+    /// Returns `true` if the reference has bodies that are now suspended (or were already suspended).
+    pub fn suspend_ref_collision(
+        &mut self,
+        form_id: u32,
+        ref_pos: [f32; 3],
+        ref_rot_mat: &[f32; 9],
+    ) -> bool {
+        let Some(bodies) = self.refs.get(&form_id).cloned() else {
+            self.active_ref_collisions.remove(&form_id);
+            return self.suspended_refs.contains_key(&form_id);
+        };
+        if bodies.is_empty() {
+            self.active_ref_collisions.remove(&form_id);
+            return self.suspended_refs.contains_key(&form_id);
+        }
+        let rot = convert::rotation(ref_rot_mat).unwrap_or(Pose::IDENTITY.rotation);
+        let orig_ref_pose = Pose::from_parts(vec3(ref_pos) * self.k, rot);
+        let inv_ref_pose = orig_ref_pose.inverse();
+        let entry = self.suspended_refs.entry(form_id).or_default();
+        let mut changed = false;
+        for b in bodies {
+            let Some(body) = self.w.bodies.get_mut(b) else {
+                continue;
+            };
+            if entry.by_handle.contains_key(&b) {
+                if body.is_enabled() {
+                    body.set_enabled(false);
+                    self.before.forget(b);
+                    changed = true;
+                }
+                continue;
+            }
+            let was_enabled = body.is_enabled();
+            let local_pose = inv_ref_pose * *body.position();
+            body.set_enabled(false);
+            self.before.forget(b);
+            entry.by_handle.insert(b, (local_pose, was_enabled));
+            entry.order.push(b);
+            changed = true;
+        }
+        let empty = entry.order.is_empty();
+        self.active_ref_collisions.remove(&form_id);
+        if empty {
+            self.suspended_refs.remove(&form_id);
+            return false;
+        }
+        if changed {
+            self.mark_dirty(DirtyBy::Bodies);
+            self.update_queries();
+        }
+        true
+    }
+
+    /// Restore a previously suspended reference's bodies moved cleanly to `(ref_pos, ref_rot_mat)`
+    /// while preserving each body's saved local offset relative to the reference pose.
+    pub fn restore_ref_collision_at(
+        &mut self,
+        form_id: u32,
+        ref_pos: [f32; 3],
+        ref_rot_mat: &[f32; 9],
+    ) -> bool {
+        let Some(mut saved) = self.suspended_refs.remove(&form_id) else {
+            return false;
+        };
+        let rot = convert::rotation(ref_rot_mat).unwrap_or(Pose::IDENTITY.rotation);
+        let final_ref_pose = Pose::from_parts(vec3(ref_pos) * self.k, rot);
+        let mut restored = false;
+        let mut any_enabled = false;
+        for b in saved.order {
+            let Some((local_body_pose, was_enabled)) = saved.by_handle.remove(&b) else {
+                continue;
+            };
+            let Some(body) = self.w.bodies.get_mut(b) else {
+                continue;
+            };
+            let target = final_ref_pose * local_body_pose;
+            if target.translation.is_finite() {
+                body.set_position(target, true);
+                if body.is_dynamic() {
+                    body.set_linvel(Vector::ZERO, false);
+                    body.set_angvel(Vector::ZERO, false);
+                }
+                for c in body.colliders().to_vec() {
+                    if let Some(co) = self.w.colliders.get_mut(c) {
+                        if let Some(rel) = co.position_wrt_parent().copied() {
+                            co.set_position(target * rel);
+                        }
+                    }
+                }
+            }
+            body.set_enabled(was_enabled);
+            self.before.forget(b);
+            restored = true;
+            any_enabled |= was_enabled;
+        }
+        if any_enabled {
+            self.active_ref_collisions.insert(form_id);
+        }
+        if restored {
+            self.mark_dirty(DirtyBy::Bodies);
+            self.update_queries();
+        }
+        restored
+    }
+
+    /// Whether reference `form_id`'s bodies are currently suspended by [`PhysWorld::suspend_ref_collision`].
+    pub fn is_ref_collision_suspended(&self, form_id: u32) -> bool {
+        self.suspended_refs.contains_key(&form_id)
+    }
+
+    /// Whether `form_id` has any registered reference bodies (active or suspended).
+    pub fn has_ref(&self, form_id: u32) -> bool {
+        self.refs.contains_key(&form_id) || self.suspended_refs.contains_key(&form_id)
     }
 
     /// Let reference `form_id`'s bodies pass through actor `actor`'s ragdoll (no contacts
@@ -2212,6 +2374,8 @@ impl PhysWorld {
             terrain: self.terrain.clone(),
             terrain_friction: self.terrain_friction,
             refs: self.refs.clone(),
+            suspended_refs: self.suspended_refs.clone(),
+            active_ref_collisions: self.active_ref_collisions.clone(),
             ref_nodes: self.ref_nodes.clone(),
             script_pins: self.script_pins.clone(),
             off_traps: self.off_traps.clone(),
@@ -2851,4 +3015,60 @@ fn slow_spin_damps_awake_wind_bodies_to_zero() {
     assert!((after - 4.0).abs() < 1e-4, "expected 4.0 rad/s after 0.25 s at 4 rad/s², got {after}");
     assert_eq!(world.slow_spin(1, 100.0, 1.0), 1);
     assert_eq!(world.w.bodies[b1].angvel().length(), 0.0);
+}
+
+#[test]
+fn suspend_ref_collision_tracks_late_and_appended_bodies_and_restores_cleanly() {
+    let mut world = PhysWorld::new(PhysParams::default());
+    let ident = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+    let fid = 0x77;
+
+    assert!(!world.has_active_ref_collision(fid));
+    assert!(!world.suspend_ref_collision(fid, [0.0, 0.0, 40.0], &ident));
+
+    assert!(world.add_static_box(fid, [0.0, 0.0, 40.0], [15.0, 15.0, 15.0]));
+    assert!(world.has_active_ref_collision(fid));
+    assert!(world.suspend_ref_collision(fid, [0.0, 0.0, 40.0], &ident));
+    assert!(world.is_ref_collision_suspended(fid));
+    assert!(!world.has_active_ref_collision(fid));
+
+    // Re-enabling an existing body or appending a new body on the same ref is detected
+    // and suspended without dropping previously saved entries.
+    let first_body = world.refs[&fid][0];
+    world.w.bodies.get_mut(first_body).unwrap().set_enabled(true);
+    world.mark_ref_collision_active(fid);
+    assert!(world.has_active_ref_collision(fid));
+    assert!(world.suspend_ref_collision(fid, [0.0, 0.0, 40.0], &ident));
+    assert!(!world.has_active_ref_collision(fid));
+    assert_eq!(world.suspended_refs[&fid].by_handle.len(), 1);
+    assert_eq!(world.suspended_refs[&fid].order.len(), 1);
+
+    let k = world.k;
+    let owner = Owner::Ref { form_id: fid, object: 1, layer: crate::layers::STATIC };
+    let extra_pose = Pose::from_translation(Vec3::new(10.0 * k, 0.0, 40.0 * k));
+    let extra_body = world.insert_body(RigidBodyBuilder::fixed().pose(extra_pose).user_data(owner.encode()));
+    world.refs.entry(fid).or_default().push(extra_body);
+    world.ref_nodes.entry(fid).or_default().push(None);
+    let extra_shape = SharedShape::cuboid(5.0 * k, 5.0 * k, 5.0 * k);
+    world.w.insert_collider(ColliderBuilder::new(extra_shape).user_data(owner.encode_segment(0)), Some(extra_body));
+    assert!(world.has_active_ref_collision(fid));
+    assert!(world.suspend_ref_collision(fid, [0.0, 0.0, 40.0], &ident));
+    assert!(!world.has_active_ref_collision(fid));
+    assert_eq!(world.suspended_refs[&fid].by_handle.len(), 2);
+    assert_eq!(world.suspended_refs[&fid].order.len(), 2);
+
+    let snap = world.snapshot();
+    assert!(snap.is_ref_collision_suspended(fid));
+    assert!(!snap.has_active_ref_collision(fid));
+
+    assert!(world.restore_ref_collision_at(fid, [200.0, 50.0, 40.0], &ident));
+    assert!(!world.is_ref_collision_suspended(fid));
+    assert!(world.has_active_ref_collision(fid));
+    let inv_k = 1.0 / world.k;
+    let p0 = world.w.bodies[first_body].position().translation * inv_k;
+    let p1 = world.w.bodies[extra_body].position().translation * inv_k;
+    assert!((p0 - Vec3::new(200.0, 50.0, 40.0)).length() < 1e-2, "body 0 at {p0:?}");
+    assert!((p1 - Vec3::new(210.0, 50.0, 40.0)).length() < 1e-2, "body 1 at {p1:?}");
+    assert!(world.w.bodies[first_body].is_enabled());
+    assert!(world.w.bodies[extra_body].is_enabled());
 }

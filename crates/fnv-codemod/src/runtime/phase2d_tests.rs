@@ -55,6 +55,43 @@ impl Phase2dHost for RecordingPhase2dHost {
             ..VehicleState::default()
         })
     }
+
+    fn has_definition(&self, owner: &OwnerScope, vehicle_key: &str) -> bool {
+        self.actions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|a| {
+                matches!(
+                    a,
+                    Phase2dAction::Command {
+                        owner: o,
+                        command: Phase2dCommand::DefineVehicle { spec },
+                    } if o == owner && spec.vehicle_key == vehicle_key
+                )
+            })
+    }
+
+    fn definition_count(&self, owner: &OwnerScope) -> usize {
+        let mut keys = std::collections::BTreeSet::new();
+        for a in self
+            .actions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+        {
+            if let Phase2dAction::Command {
+                owner: o,
+                command: Phase2dCommand::DefineVehicle { spec },
+            } = a
+            {
+                if o == owner {
+                    keys.insert(spec.vehicle_key.clone());
+                }
+            }
+        }
+        keys.len()
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -116,6 +153,10 @@ fn normalize_commands(actions: &[Phase2dAction]) -> Vec<String> {
                 Phase2dCommand::SetPowerLimit { limit, .. } => format!("power:{limit}"),
                 Phase2dCommand::SetPassThrough { refs, .. } => format!("through:{refs:?}"),
                 Phase2dCommand::SetShotBoxes { boxes, .. } => format!("boxes:{}", boxes.len()),
+                Phase2dCommand::BindRef { vehicle_key, target_ref, .. } => {
+                    format!("bind-ref:{vehicle_key}:{target_ref}")
+                }
+                Phase2dCommand::UnbindRef { .. } => "unbind-ref".to_owned(),
                 Phase2dCommand::SpawnVehicle { vehicle_key, pos, .. } => {
                     format!("spawn:{}:{:.0},{:.0},{:.0}", vehicle_key, pos[0], pos[1], pos[2])
                 }
@@ -928,4 +969,301 @@ function-prefix = "P2d1_"
         cmds.iter().any(|c| c == "attach-joint:Winch:120:0:64"),
         "expected omitted winch_speed to default to 64 for luau, got {cmds:?}"
     );
+}
+
+#[test]
+fn vehicle_ref_binding_enforces_host_uniqueness_kind_and_queue_rollback() {
+    use super::tests::{fixture, MANIFEST};
+    use super::v04::vehicle_ref_binding::Host as _;
+
+    let manifest = Manifest::parse(&format!(
+        "{}\npermissions = [\"vehicles.control\"]",
+        MANIFEST.replace("api = \"0.1\"", "api = \"0.4\"")
+    ))
+    .unwrap();
+
+    // Missing phase2d host returns NotLoaded synchronously (M02).
+    {
+        let mut no_host = host();
+        no_host
+            .load(&manifest, &fixture("", "", "", "", ""))
+            .unwrap();
+        let ndata = no_host.mods[0].gameplay.as_mut().unwrap().store.data_mut();
+        assert_eq!(
+            ndata.bind_ref("truck".into(), 0x4242).unwrap_err().code,
+            ErrorCode::NotLoaded
+        );
+    }
+
+    let mut h = host();
+    let rec = Arc::new(RecordingPhase2dHost::default());
+    h.set_phase2d_host(rec.clone()).unwrap();
+    h.load(&manifest, &fixture("", "", "", "", "")).unwrap();
+    let data = h.mods[0].gameplay.as_mut().unwrap().store.data_mut();
+
+    // Zero target rejected.
+    assert_eq!(
+        data.bind_ref("truck".into(), 0).unwrap_err().code,
+        ErrorCode::InvalidArg
+    );
+
+    // Undefined vehicle_key rejected synchronously without minting a handle (M02).
+    assert_eq!(
+        data.bind_ref("undefined-key".into(), 0x4242)
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidArg
+    );
+    assert!(!data.scope.state().is_vehicle_ref_bound(0x4242));
+
+    // Define "truck" inside the current transaction so staged lookup allows bind_ref.
+    let truck_spec = crate::phase2d::VehicleSpec {
+        vehicle_key: "truck".into(),
+        name: "Truck".into(),
+        asset: "procedural:box".into(),
+        drive_kind: crate::phase2d::DriveKind::Wheeled,
+        mass: 1000.0,
+        half_extents: [40.0, 80.0, 20.0],
+        com_offset: [0.0; 3],
+        wheels: vec![],
+        seats: vec![],
+        trunk_capacity: None,
+        tuning: None,
+    };
+
+    // Spawned (non-bound) vehicle handle rejected by unbind_ref.
+    let (_, spawned_car) = data
+        .mint_handle(crate::owned_handles::HandleKind::Vehicle)
+        .unwrap();
+    assert_eq!(
+        data.unbind_ref(spawned_car).unwrap_err().code,
+        ErrorCode::InvalidArg
+    );
+
+    // Valid bind inside a transaction (using staged DefineVehicle) records BindRef and blocks same-turn duplicate.
+    data.scope.begin();
+    assert!(data.scope.state().try_record_phase2d_command(
+        &data.scope.owner,
+        Phase2dCommand::DefineVehicle {
+            spec: truck_spec.clone(),
+        },
+    ).is_ok());
+    let bound = data.bind_ref("truck".into(), 0x4242).unwrap();
+    assert!(data.scope.state().is_vehicle_ref_bound(0x4242));
+    assert_eq!(
+        data.bind_ref("truck".into(), 0x4242).unwrap_err().code,
+        ErrorCode::Failed
+    );
+    data.scope.commit();
+
+    // Unbind emits UnbindRef, releases the handle, and frees the ref for rebinding.
+    data.scope.begin();
+    data.unbind_ref(bound).unwrap();
+    assert!(!data.scope.state().is_vehicle_ref_bound(0x4242));
+    let rebound = data.bind_ref("truck".into(), 0x4242).unwrap();
+    data.scope.commit();
+
+    // Full command queue rolls back the newly minted handle cleanly.
+    data.scope.begin();
+    for _ in 0..4096 {
+        assert!(data
+            .scope
+            .state()
+            .try_record_phase2d_command(
+                &data.scope.owner,
+                Phase2dCommand::ClearAiDrive {
+                    token: HandleToken::new(rebound.token).unwrap(),
+                },
+            )
+            .is_ok());
+    }
+    assert_eq!(
+        data.bind_ref("truck".into(), 0x9999).unwrap_err().code,
+        ErrorCode::Failed
+    );
+    assert!(!data.scope.state().is_vehicle_ref_bound(0x9999));
+    data.scope.rollback();
+
+    let cmds = normalize_commands(&rec.snapshot());
+    assert_eq!(
+        cmds,
+        [
+            "define:truck:procedural:box:Wheeled:0:0",
+            "bind-ref:truck:16962",
+            "unbind-ref",
+            "bind-ref:truck:16962",
+        ]
+    );
+
+    // Co-op guests cannot bind or unbind world references.
+    let mut guest_host = host();
+    guest_host
+        .set_phase3a_host(super::phase3a_tests::RecordingPhase3aHost::client_connected())
+        .unwrap();
+    let guest_rec = Arc::new(RecordingPhase2dHost::default());
+    guest_host.set_phase2d_host(guest_rec.clone()).unwrap();
+    guest_host
+        .load(&manifest, &fixture("", "", "", "", ""))
+        .unwrap();
+    let gdata = guest_host.mods[0].gameplay.as_mut().unwrap().store.data_mut();
+    assert_eq!(
+        gdata.bind_ref("truck".into(), 0x5555).unwrap_err().code,
+        ErrorCode::Denied
+    );
+    assert!(!gdata.scope.state().is_vehicle_ref_bound(0x5555));
+    let (_, g_bound) = gdata
+        .mint_handle(crate::owned_handles::HandleKind::Vehicle)
+        .unwrap();
+    assert_eq!(gdata.unbind_ref(g_bound).unwrap_err().code, ErrorCode::Denied);
+    assert!(guest_rec.snapshot().is_empty());
+}
+
+#[test]
+fn define_vehicle_enforces_32_key_quota_synchronously_in_transaction() {
+    use super::tests::{fixture, MANIFEST};
+    use super::v02::vehicles;
+    use super::v04::vehicle_ref_binding::Host as _;
+
+    let manifest = Manifest::parse(&format!(
+        "{}\npermissions = [\"vehicles.control\"]",
+        MANIFEST.replace("api = \"0.1\"", "api = \"0.4\"")
+    ))
+    .unwrap();
+    let mut h = host();
+    let rec = Arc::new(RecordingPhase2dHost::default());
+    h.set_phase2d_host(rec).unwrap();
+    h.load(&manifest, &fixture("", "", "", "", "")).unwrap();
+    let data = h.mods[0].gameplay.as_mut().unwrap().store.data_mut();
+
+    let make_spec = |key: String| vehicles::VehicleSpec {
+        vehicle_key: key,
+        name: "Car".into(),
+        asset: "procedural:box".into(),
+        drive_kind: vehicles::DriveKind::Wheeled,
+        mass: 900.0,
+        half_extents: types::Vec3 {
+            x: 40.0,
+            y: 80.0,
+            z: 20.0,
+        },
+        com_offset: types::Vec3 {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        },
+        wheels: vec![],
+        seats: vec![vehicles::SeatSpec {
+            role: vehicles::SeatRole::Driver,
+            local_pos: types::Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 10.0,
+            },
+            exit_offset: types::Vec3 {
+                x: -80.0,
+                y: 0.0,
+                z: 20.0,
+            },
+        }],
+        trunk_capacity: None,
+        tuning: None,
+    };
+
+    data.scope.begin();
+    for i in 0..crate::phase2d::MAX_VEHICLE_DEFS_PER_MOD {
+        vehicles::Host::define_vehicle(data, make_spec(format!("car-{i}"))).unwrap();
+    }
+    // Redefining an existing key is allowed at the limit.
+    vehicles::Host::define_vehicle(data, make_spec("car-0".into())).unwrap();
+    // 33rd distinct key fails synchronously in the same transaction.
+    assert_eq!(
+        vehicles::Host::define_vehicle(data, make_spec("car-overflow".into()))
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidArg
+    );
+    // bind_ref for the rejected 33rd key also fails synchronously.
+    assert_eq!(
+        data.bind_ref("car-overflow".into(), 0x7777)
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidArg
+    );
+    data.scope.commit();
+}
+
+#[test]
+fn api_041_vehicle_bridge_manifest_validates_all_15_permissions_and_rejects_unknown_animation_token()
+{
+    use crate::ApiVersion;
+
+    // Exact 15 sorted capability tokens from `capabilities::CAPABILITIES`
+    // (`vfs-config@0.4.0` is gated on `game.read`, not a separate token).
+    const PERMS: [&str; 15] = [
+        "anim.play",
+        "audio.play",
+        "events",
+        "game.read",
+        "game.write",
+        "input.bind",
+        "physics.write",
+        "save",
+        "script.functions",
+        "ui",
+        "ui.menus",
+        "ui.overlay",
+        "vehicles.control",
+        "vfx.draw",
+        "weather.write",
+    ];
+    let perms_toml = |tokens: &[&str]| {
+        tokens
+            .iter()
+            .map(|t| format!("\"{t}\""))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let manifest_toml = |perms_list: &str| {
+        format!(
+            r#"
+id = "vehicle-bridge-test"
+name = "Vehicle Bridge Test"
+version = "0.1.0"
+api = "0.4.1"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["NVForever"]
+license = "MIT"
+description = "Exact-manifest permission validation test"
+function-prefix = "vb_test"
+permissions = [{perms_list}]
+"#
+        )
+    };
+
+    let parsed = Manifest::parse(&manifest_toml(&perms_toml(&PERMS)))
+        .expect("api 0.4.1 vehicle bridge manifest should parse cleanly");
+    assert_eq!(parsed.api_version().unwrap(), ApiVersion::V041);
+    assert_eq!(parsed.permissions.len(), PERMS.len());
+    for token in PERMS {
+        assert!(parsed.permissions.contains(token), "missing {token}");
+        crate::capabilities::validate_permission(ApiVersion::V041, token)
+            .unwrap_or_else(|e| panic!("capability {token} failed validation: {e:#}"));
+    }
+
+    // Substituting an unknown "animation" token in place of "anim.play" must fail.
+    let mut bad_anim = PERMS;
+    bad_anim[0] = "animation";
+    let err = Manifest::parse(&manifest_toml(&perms_toml(&bad_anim)))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("animation"), "unexpected error: {err}");
+
+    // "vfs.config.read" is not a capability token (`vfs-config` uses `game.read`).
+    let mut bad_vfs = PERMS.to_vec();
+    bad_vfs.push("vfs.config.read");
+    let err = Manifest::parse(&manifest_toml(&perms_toml(&bad_vfs)))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("vfs.config.read"), "unexpected error: {err}");
 }

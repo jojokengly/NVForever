@@ -130,6 +130,11 @@ impl PhysWorld {
             } else if remedy == Remedy::Enabled {
                 self.w.bodies[h].set_enabled(true);
             }
+            if matches!(remedy, Remedy::Frozen | Remedy::Enabled) {
+                if let Some(Owner::Ref { form_id, .. }) = owner {
+                    self.mark_ref_collision_active(form_id);
+                }
+            }
             if remedy != Remedy::Disabled {
                 self.mark_dirty_bodies();
             }

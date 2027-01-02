@@ -2434,6 +2434,12 @@ impl PhysState {
         }
     }
 
+    /// The pose `(position, row-major 3×3 rotation)` at which reference `id`'s static
+    /// collision was last built into [`Self::world`], if known.
+    pub fn ref_built_pose(&self, id: u32) -> Option<([f32; 3], [f32; 9])> {
+        self.built_at.get(&id).map(|&(pos, angles)| (pos, ref_rotation(angles)))
+    }
+
     /// The pose reference `id`'s collision stands at: its one dynamic body's (placed or
     /// made), else where it was built.
     fn collision_pose(&self, id: u32) -> Option<([f32; 3], [f32; 9])> {
