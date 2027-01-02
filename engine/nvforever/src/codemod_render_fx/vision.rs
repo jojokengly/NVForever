@@ -471,6 +471,7 @@ mod tests {
                         a,
                         b: a,
                         radius: None,
+                        fitted: false,
                     }],
                 },
             );
