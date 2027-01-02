@@ -337,11 +337,10 @@ impl Picking {
         (self.pin - self.sweet).abs() <= self.half
     }
 
-    /// Move the pin to `angle`: only with a pin in and no torque held; the lock may still
-    /// be springing back [hypothesis: a player's memory of the original, #10562]. Whether
-    /// it moved.
+    /// Move the pin to `angle`: only with a pin in, no torque held and the lock back at
+    /// rest [design: the pin is held by the turned cylinder]. Whether it moved.
     pub fn set_pin(&mut self, angle: f32) -> bool {
-        if self.phase != Phase::Picking || self.torque {
+        if self.phase != Phase::Picking || self.torque || self.turn > 0.0 {
             return false;
         }
         let a = angle.clamp(0.0, PIN_RANGE);
@@ -385,14 +384,6 @@ impl Picking {
             return out;
         }
         let limit = self.max_turn();
-        // Torque again before the lock was back at rest, the pin moved to where it turns
-        // less far: it goes on springing back to there before it strains the pin [design].
-        if self.turn > limit {
-            self.turn = (self.turn - s.return_speed * dt).max(limit);
-            if self.turn > limit {
-                return out;
-            }
-        }
         if self.turn < limit {
             self.turn = (self.turn + s.turn_speed * dt).min(limit);
             if self.turn >= FULL_TURN {
@@ -760,7 +751,7 @@ mod tests {
         assert!(ev.iter().any(|e| matches!(e, Event::Stopped { .. })), "{ev:?}");
         assert!((p.turn - limit).abs() < 1e-3);
         assert!(p.health < PIN_HEALTH && p.health > 0.0, "{}", p.health);
-        // The pin cannot move while torque is held.
+        // The pin cannot move while the lock is turned.
         assert!(!p.set_pin(10.0));
         // Let go: the lock springs back and the pin keeps its wear.
         let worn = p.health;
@@ -782,43 +773,6 @@ mod tests {
         let ev = run(&mut p, 3.0, true);
         assert!(ev.contains(&Event::PinBroke { left: 0 }));
         assert_eq!(p.phase, Phase::OutOfPins);
-    }
-
-    /// Let go of a lock that stopped short: the pin turns at once, while the lock is still
-    /// springing back (#10562).
-    #[test]
-    fn the_pin_turns_as_soon_as_the_torque_is_let_go() {
-        let mut p = Picking::new(Level::Easy, 25.0, 2, 0.0, s());
-        p.set_pin(p.sweet + p.half + 10.0);
-        run_until(&mut p, 2.0, true, |e| matches!(e, Event::Stopped { .. }));
-        let turned = p.turn;
-        p.step(1.0 / 60.0, false);
-        assert!(p.turn > 0.0 && p.turn < turned, "still springing back: {}", p.turn);
-        assert!(p.set_pin(p.sweet));
-        // Torque again at once, now in the sweet spot: the lock turns on from where it is.
-        let from = p.turn;
-        assert_eq!(p.step(1.0 / 60.0, true), vec![Event::Turning]);
-        assert!(p.turn > from);
-        assert!(run(&mut p, 1.0, true).contains(&Event::Opened));
-    }
-
-    /// Torque again with the pin moved to where the lock turns less far than it still is:
-    /// it springs back to there first, and only then strains the pin.
-    #[test]
-    fn a_lock_turned_too_far_for_the_moved_pin_springs_back_before_it_strains() {
-        let mut p = Picking::new(Level::Easy, 25.0, 2, 0.0, s());
-        p.set_pin(p.sweet + p.half + 5.0);
-        run_until(&mut p, 2.0, true, |e| matches!(e, Event::Stopped { .. }));
-        p.step(1.0 / 60.0, false);
-        assert!(p.set_pin(PIN_RANGE));
-        let (worn, limit) = (p.health, p.max_turn());
-        assert!(p.turn > limit + 20.0, "{} {limit}", p.turn);
-        assert_eq!(p.step(1.0 / 60.0, true), vec![Event::Turning]);
-        assert!(p.turn > limit);
-        assert_eq!(p.health, worn, "no strain while it springs back");
-        let ev = run_until(&mut p, 1.0, true, |e| matches!(e, Event::Stopped { .. }));
-        assert_eq!(ev, vec![Event::Stopped { at: limit }]);
-        assert!(p.health < worn);
     }
 
     #[test]

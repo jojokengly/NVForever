@@ -264,3 +264,54 @@ fn diagnostics_keep_only_eight_samples_and_saturate_the_total() {
     assert_eq!(rejected.total, usize::MAX);
     assert_eq!(rejected.first.len(), 8);
 }
+
+/// A skin of two bones whose NiSkinData holds no weights: `own` are the partition's rows of
+/// weights, for shape vertices 2, 0 and 1 in that order, its bones listed as 1, 0.
+fn partition_skin(rows: [[f32; 2]; 3], bones: [i32; 2]) -> (Decoded, Struct) {
+    let bone = || Value::Struct(strukt([("skin_transform", Value::Struct(bind()))]));
+    let data = strukt([("bone_list", Value::List(vec![bone(), bone()]))]);
+    let partition = strukt([
+        ("bones", Value::IntList(vec![1, 0])),
+        ("vertex_map", Value::IntList(vec![2, 0, 1])),
+        ("vertex_weights", Value::List(rows.map(|r| Value::FloatList { dim: 1, data: r.to_vec() }).to_vec())),
+        ("bone_indices", Value::List(vec![Value::IntList(vec![0, 1]); 3])),
+    ]);
+    let instance = strukt([
+        ("bones", Value::RefList(bones.to_vec())),
+        ("data", Value::Ref(1)),
+        ("skin_partition", Value::Ref(2)),
+    ]);
+    let blocks = vec![Ok(instance), Ok(data), Ok(strukt([("partitions", Value::List(vec![Value::Struct(partition)]))]))];
+    let lineage = vec![Vec::new(); blocks.len()];
+    (Decoded { blocks, lineage }, strukt([("skin_instance", Value::Ref(0))]))
+}
+
+#[test]
+fn weights_kept_in_the_partition_alone_are_used() {
+    // #11289. Both paths, mapped to the shape's vertices and the skin's bones.
+    let (dec, shape) = partition_skin([[1.0, 0.0], [0.25, 0.75], [0.0, 1.0]], [5, 6]);
+    let want = (vec![[0, 1, 0, 0], [0, 0, 0, 0], [1, 0, 0, 0]], vec![[0.75, 0.25, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]]);
+    let skin = shape_skin(&dec, &shape, 3).unwrap().unwrap();
+    assert_eq!((&skin.bones, &skin.weights), (&vec![5, 6], &want));
+    #[cfg(not(target_os = "android"))]
+    {
+        let skin = shape_skin_desktop(&dec, &shape, 3).unwrap();
+        assert_eq!((&skin.bones, &skin.weights), (&vec![5, 6], &want));
+    }
+    let (dec, shape) = partition_skin([[1.0, 0.0], [f32::NAN, 0.75], [0.0, 1.0]], [5, 6]);
+    assert_eq!(shape_skin(&dec, &shape, 3).err(), Some(NumericError { stream: NumericStream::Weight, element: 0 }));
+}
+
+#[test]
+fn an_empty_bone_reference_costs_the_skin_only_when_weighted() {
+    let on_first = [[0.0, 1.0]; 3];
+    let bones = |refs| {
+        let (dec, shape) = partition_skin(on_first, refs);
+        let skin = shape_skin(&dec, &shape, 3).unwrap().map(|s| s.bones);
+        #[cfg(not(target_os = "android"))]
+        assert_eq!(shape_skin_desktop(&dec, &shape, 3).map(|s| s.bones), skin);
+        skin
+    };
+    assert_eq!(bones([5, -1]), Some(vec![5, 5]), "no vertex uses the empty one");
+    assert_eq!(bones([-1, 6]), None, "every vertex uses it");
+}
