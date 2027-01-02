@@ -652,7 +652,7 @@ const WAIT_MENU_BLUR: f32 = 3.0;
 /// The blur behind a menu drawn from its tiles, in the same units, on and off at once as the
 /// wait menu's [design: the original's shots show the world blurred behind the tutorial and
 /// container menus (docs/spec-notes/tutorial-menu.md §5), not how strongly or how fast].
-pub(crate) const TILE_MENU_BLUR: f32 = 3.0;
+const TILE_MENU_BLUR: f32 = 3.0;
 /// The blur behind the pause menu: a third of a tile menu's [design: owner 2026-11-15, "the
 /// bluring of the box behind the whole menu is way too strong" at 3].
 const PAUSE_MENU_BLUR: f32 = 1.0;

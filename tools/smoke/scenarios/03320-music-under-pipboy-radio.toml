@@ -1,22 +1,30 @@
 [[scenario]]
 name = "music-under-pipboy-radio"
-source = "#3311 (audio.md §13.2 item 9): the Goodsprings music is turned down to silence while the Pip-Boy radio plays Mojave Music Radio (tuned to it by name at 12 s, as with the add-ons loaded another station comes first) and fades back in, the same track, when it is turned off (26 s)"
+source = "#3311, #11473 (audio.md §13.2 item 9) [observed: own run p320]: with the Pip-Boy radio on Mojave Music Radio (tuned to it by name at 12 s, as with the add-ons loaded another station comes first) neither the Goodsprings music nor a battle's plays, in the Esc menu (16-20 s), where the station goes on, in the fight beside Violet (from 24 s; she and her pack are killed at 34 s) and after it; back in Goodsprings the radio is turned off and the place's track starts anew about 3 s later"
+note = "The radio's times leave out the 4 s in the Esc menu. Violet's fight as in music-battle, whose battle has a loop, an intro and an outro: none here."
 areas = ["audio", "music", "radio"]
 paths = ["engine/nvf-play/src/music.rs", "engine/nvf-play/src/radio.rs"]
-env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_RADIO = "12:tune=vCountryRadio,26:off" }
-args = ["--cell", "Goodsprings", "--play", "--pos=-69000,3500,8900", "--hour", "12"]
-run_seconds = 45
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_RADIO = "12:tune=vCountryRadio,46:off", NVF_PLAY_TEST_PAUSE = "16:20", NVF_PLAY_TEST_GOTO = "24:-46800:65000:4600,44:-69000:3500:8900", NVF_PLAY_TEST_SCRIPT = "34:kill:0x000F570B,34:kill:0x0013E5BB,34:kill:0x000F573B,34:kill:0x000F573C,34:kill:0x000F573D,34:kill:0x000F573F,34:kill:0x000F5741,34:kill:0x0013F85F" }
+args = ["--cell", "Goodsprings", "--play", "--pos=-69000,3500,8900", "--hour", "12", "--no-messages"]
+run_seconds = 70
 expect = [
-  { re = 'music summary: 1 started, .*\b1 held by the Pip-Boy radio; playing musSetLOCDesExplBothABC day', label = "music summary: 1 started (not started again), … 1 held by the Pip-Boy radio; playing musSetLOCDesExplBothABC day" },
-  { text = "musSetLOCDesExplBothABC day fades out", count = 0, label = "the track is not dropped under the radio" },
+  { re = 'music summary: 2 started, .*\b1 battles \(0 battle loops started\), 0 intro and outro sounds, .*\b1 held by the Pip-Boy radio; playing musSetLOCDesExplBothABC day', label = "the place's music started twice (before the radio and after it), no battle loop, intro or outro" },
   { re = "the Pip-Boy tuned to vCountryRadio playing ", label = "the station really plays" },
+]
+forbid = [
+  { re = 'the Pip-Boy tuned to vCountryRadio playing \S+ from [1-9]', label = "a song stopped by the Esc menu and joined again part way" },
 ]
 order = [[
   "music: musSetLOCDesExplBothABC day started, layers outer+middle+inner",
   "pipboy radio: on, tuned to vCountryRadio",
+  "music: musSetLOCDesExplBothABC day fades out",
   "music: the Pip-Boy radio plays: the place's music is held",
   "music: the place's music is silent (Pip-Boy radio)",
+  "pause menu: open",
+  "pipboy radio: vCountryRadio goes on in the pause menu",
+  "music: battle begins",
+  "music: battle over",
   "pipboy radio: off",
   "music: the Pip-Boy radio stopped: the place's music comes back",
-  "music: the place's music is back at full level (Pip-Boy radio)",
+  "music: musSetLOCDesExplBothABC day started",
 ]]
