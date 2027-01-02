@@ -733,3 +733,22 @@ for rejected requests. Malformed Luau arguments can raise a script error.
   - `local text, err = vfs_config.read_text("ExampleMod/settings.ini")`
   - `local files, err = vfs_config.list_files("ExampleMod", true)` (`rel_dir` defaults
     to `""`, `recursive` defaults to `false`).
+
+## Goodbye replies
+
+[design] For mods with `dialogue.write` and API 0.4 or later, choosing a
+`goodbye = true` row calls the owner's `on_dialogue_choice` handler once.
+Tab or Escape chooses the first such row, or closes immediately if none is
+offered. Keep actions that need an explicit choice off goodbye rows.
+
+Return nonempty text and a positive duration for a final line. It has no
+further choices and closes on timeout or another Tab or Escape. Without a
+timed reply the dialogue closes immediately.
+
+```luau
+function on_dialogue_choice(ev)
+    if ev.choice_id == "bye" then
+        return { text = "See you at the ridge.", duration_secs = 1.5 }
+    end
+end
+```

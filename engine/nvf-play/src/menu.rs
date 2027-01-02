@@ -772,7 +772,6 @@ fn center_released_cursor(
     mut commands: Commands,
     state: Res<State<PlayState>>,
     pad: Option<Res<crate::pad::pointer::PadPointer>>,
-    terminal: crate::terminal::PointerWait,
     mut windows: Query<MenuCursorWindow>,
 ) {
     for (entity, pending, mut window, cursor, primary, scripted) in &mut windows {
@@ -780,7 +779,7 @@ fn center_released_cursor(
         // Last to clear the old Win32 clip before sending a position.
         let size = window.resolution.physical_size();
         let valid = primary && !scripted && *state.get() == PlayState::Menu
-            && window.focused && (cursor.visible || terminal.waits()) && cursor.grab_mode == CursorGrabMode::None
+            && window.focused && cursor.visible && cursor.grab_mode == CursorGrabMode::None
             && !crate::pad::pointer::asleep(pad.as_deref()) && size.min_element() > 0
             && window.physical_cursor_position() == pending.0;
         if valid && pending.is_added() {
@@ -2599,27 +2598,6 @@ mod wheel_hold_tests {
                 app.update();
                 assert_eq!(app.world().get::<Window>(id).unwrap().cursor_position(), Some(moved));
             }
-        }
-    }
-
-    /// Hidden while the view goes up to a terminal's own screen, the pointer is put in the
-    /// middle all the same: there it shows once the view has come.
-    #[cfg(target_os = "windows")]
-    #[test]
-    fn a_pointer_that_waits_for_a_terminals_screen_is_centred_unseen() {
-        use crate::terminal::{Page, Session, TerminalScreen, WorldScreen, WorldScreenState};
-        use fnv_sim::FormId;
-        for (there, moved) in [(false, true), (true, false)] {
-            let (mut app, id) = menu_release_app(1920, 1080, 1.0);
-            let page = Page::LockedOut(Default::default());
-            app.insert_resource(TerminalScreen(Some(Session { reference: FormId(1), base: FormId(2), page })))
-                .insert_resource(WorldScreen { enabled: true, state: WorldScreenState::On, there })
-                .add_systems(Update, |mut c: Single<&mut CursorOptions>| c.visible = false);
-            let before = app.world().get::<Window>(id).unwrap().physical_cursor_position();
-            app.update();
-            app.update();
-            let now = app.world().get::<Window>(id).unwrap().physical_cursor_position();
-            assert_eq!(now, if moved { Some(Vec2::new(960.0, 540.0)) } else { before });
         }
     }
 

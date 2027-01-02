@@ -463,7 +463,7 @@ fn snapshot(folder: &Path, owner: &str, source: &str) -> Result<Snapshot, String
         || !m.runtime.is_script()
         || !matches!(
             m.api.as_str(),
-            "0.1" | "0.2" | "0.3" | "0.3.1" | "0.4" | "0.5" | "0.6"
+            "0.1" | "0.2" | "0.3" | "0.3.1" | "0.4" | "0.4.1" | "0.5" | "0.6"
         )
     {
         return Err(tr("Choose the matching Luau package on API 0.1 through 0.6.").into());
@@ -1214,6 +1214,20 @@ after = []
             r#"assert(nvf.equipment.clear ())"#,
         ] {
             grants(&m, code).unwrap();
+        }
+    }
+
+    #[test]
+    fn accepts_api_04_and_041_author_packages() {
+        for api in ["0.4", "0.4.1"] {
+            let t = fixture();
+            let meta = META.replace("api = \"0.3.1\"", &format!("api = \"{api}\""));
+            fs::write(t.path().join(MANIFEST), meta).unwrap();
+            let snap = snapshot(t.path(), "demo", "function on_init() end").unwrap();
+            let parsed =
+                Manifest::parse(std::str::from_utf8(&snap.files[MANIFEST]).unwrap()).unwrap();
+            assert_eq!(parsed.api, api);
+            assert!(snap.files.contains_key(GENERATED));
         }
     }
 }

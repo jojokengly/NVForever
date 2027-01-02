@@ -87,6 +87,15 @@ actor meshes`]:
   `Prn` whose string names the parent bone (`Bip01 Head` for hair, beards and eyes); 19
   headgear models (cowboy hats, fiend helmets, NCR trooper helmets, berets) and the
   child-female mouth parts have none.
+- **A head part is skinned or rigid by its shapes, not by its role** (#11289). The nine
+  base-game head models are skinned to five bones (`Bip01 Spine2`, both clavicles,
+  `Bip01 Neck1`, `Bip01 Head`); the hair, beards, eyes and mouth parts beside them have no
+  skin [observed: `fnvtool nif decode`, `meshes\characters\head` and `hair`]. Every part
+  takes the same path: a shape with a skin is bound to the skeleton's bones by name, and a
+  root `Prn` counts only for its unskinned shapes. So a race that brings its body as its
+  hair or head gets it upright and animated, if its skin can be read (nif.md §6 "Where the
+  weights are"); a skin that cannot be leaves the shape hanging from the head bone in its
+  rest pose.
 - Most surveyed rigid parts on the head have vertices in the **skeleton's axes** with the origin
   at the parent bone: hair spans z −0.7…15.3 and a cowboy hat z 3.8…17.5 above
   `Bip01 Head` (bind position (0, 0.4, 112.8) in `skeleton.nif`), while the head bone's
@@ -294,6 +303,9 @@ actor meshes`]:
   of the head parts (HDPT models: beards such as `beardmustachecurly.nif`) the same way
   [hypothesis: the owner saw Sgt Kilborn's and Joe Cobb's beards white in ours, unlike
   their hair; an untinted beard texture is near grey-white; playtest list 5 item 26].
+  Shapes with the skin shader type in the hair's place (a mod race's body, #11289) are not
+  tinted [hypothesis: the colour belongs to the hair shader]; no base-game hair model has
+  one [observed: 134 hair shapes, all shader type 1].
 - Every hair model has a `NoHat` and a `Hat` shape (58 of 58). Upper bodies and armour
   carry dismemberment caps (`meatneck01`, `meathead01`, `bodycaps`, `limbcaps`,
   `MeatCap*`).
