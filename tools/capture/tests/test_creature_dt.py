@@ -3,6 +3,7 @@ import contextlib
 import importlib.util
 import io
 import re
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -21,6 +22,7 @@ def load(name):
 
 analyze, analyze_wear = load("analyze"), load("analyze_wear")
 make_scripts, run_original = load("make_scripts"), load("run_original")
+make_targets, analyze_targets = run_original.make_targets, run_original.analyze_targets
 
 
 def scripts(kind, first="", cases=None):
@@ -357,7 +359,67 @@ class Runner(unittest.TestCase):
         self.assertEqual(ran, [*((f"guns-jip-defaults-{i + 1}", [c[0]]) for i, c in enumerate(make_scripts.GUNS)), ("short-jip-defaults", [c[0] for c in make_scripts.SHORT])])
 
     def test_its_jobs_exist(self):
-        self.assertLessEqual(set(run_original.JOBS), set(make_scripts.JOBS))
+        self.assertLessEqual(set(run_original.JOBS), {*make_scripts.JOBS, *make_targets.JOBS})
+
+
+
+class Blasts(unittest.TestCase):
+    """make_targets.py's jobs and the reading of their logs."""
+
+    def test_loading_leaves_casino_lucks_modules_alone(self):
+        """casino_luck's plain `import make_scripts` has to find its own, whichever test loads first."""
+        mine = make_targets.ms, analyze_targets.mt
+        self.assertEqual(mine, (run_original.make_scripts, make_targets))
+        self.assertFalse([k for k in ("make_scripts", "make_targets") if sys.modules.get(k) in mine])
+
+    def log(self, order, job="blasts", case=0, damage=125.0, ended=True):
+        name, _, kit, steps, shots = make_targets.CASES[job][case]
+        lines = [f"CASE|1|0|{name}"]
+        for k, (dr, dt) in enumerate(steps):
+            lines.append(f"STEP|1|0|{k}|{dr}|{dt}|{dr}|{dt}")
+            for n in range(shots):
+                lines += [f"SHOT|1|0|{k}|{n}|300|1|1|1", f"HIT|1|0|{k}|{dr}|{dt}|{analyze_targets.orders(name, damage, dr, dt)[order]:.3f}", "MORE|0|1|1|0|0|1"]
+        return "\n".join(lines + (["END|1|0"] if ended else []))
+
+    def read(self, text):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "creaturedt-blasts-1.log"
+            path.write_text(text)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                analyze_targets.main([path])
+            return out.getvalue(), analyze_targets.verdict(path)
+
+    def test_the_orders_are_told_apart(self):
+        for order in ("DR first", "DT first", "DT first, DR cuts the minimum"):
+            out, verdict = self.read(self.log(order))
+            both = next(x for x in out.splitlines() if x.startswith("  DR 50 DT 20:"))
+            least = next(x for x in out.splitlines() if x.startswith("  DR 50 DT 200:"))
+            self.assertEqual("fits: DR first" in both, order == "DR first")
+            self.assertEqual("fits: DR first" in least, "minimum" not in order)
+            self.assertIn("1 cases valid, 0 NOT VALID", verdict)
+
+    def test_a_case_cut_short_is_not_valid(self):
+        self.assertIn("not finished", self.read(self.log("DR first", ended=False))[1])
+
+    def test_every_script_is_whole(self):
+        for job in make_targets.JOBS:
+            for cases in make_targets.parts(job):
+                with tempfile.TemporaryDirectory() as d:
+                    make_targets.main(d, job, cases=cases)
+                    files = {p.name: p.read_text("ascii") for p in Path(d).rglob("*.gek")}
+                self.assertIn("lk_fire.gek", files)
+                for name, text in files.items():
+                    words = [x.split()[0] for x in text.splitlines() if x.split()]
+                    self.assertEqual(words.count("if"), words.count("endif"), name)
+
+    def test_the_saved_runs_show_dr_first_and_the_minimum_whole(self):
+        text = (FOLDER / "counts/original-blasts.txt").read_text()
+        self.assertEqual(text.count("bIgnoreDTDRFix 0"), 3)
+        lost = lambda dr, dt: re.findall(rf"  DR {dr} DT {dt}: 4 shots, lost \[([\d., ]+)\]", text)
+        for (dr, dt), want in {(50, 20): (42.5, 42.5, 30.0), (50, 200): (25.0, 25.0, 20.0)}.items():
+            self.assertEqual(lost(dr, dt), [", ".join([str(x)] * 4) for x in want])
+        self.assertEqual(len(re.findall(r"DR 50 DT 20: .*fits: DR first$", text, re.M)), 3)
 
 
 if __name__ == "__main__":

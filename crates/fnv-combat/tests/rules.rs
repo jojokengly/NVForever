@@ -472,9 +472,9 @@ fn a_blast_passes_the_damage_and_dt_entry_points() {
     let blast = |dt, dr, a: &dyn damage::PerkHooks, d: &dyn damage::PerkHooks| damage::blast_hit(&r, &t, 100.0, dt, dr, a, d);
     let demolition = ops(CALCULATE_WEAPON_DAMAGE, Mul(1.2));
     let deck = ops(MODIFY_DAMAGE_THRESHOLD_DEFENDER, Add(25.0));
-    // Without perks: DT off the damage, then DR (a blast's own order, [`damage::blast_hit`]).
+    // Without perks: DR off the damage, then DT, as for a hit (DT first would be 72).
     let plain = blast(10.0, 20.0, &NoPerks, &NoPerks);
-    assert!(close(plain.modified, 100.0) && close(plain.dt, 10.0) && close(plain.dealt, 72.0), "{plain:?}");
+    assert!(close(plain.modified, 100.0) && close(plain.dt, 10.0) && close(plain.dealt, 70.0), "{plain:?}");
     assert!(close(blast(0.0, 0.0, &NoPerks, &NoPerks).dealt, 100.0));
     // The damage perk comes before the defender's DT: 100 x 1.2 - 25.
     let both = blast(0.0, 0.0, &demolition, &deck);
@@ -483,11 +483,27 @@ fn a_blast_passes_the_damage_and_dt_entry_points() {
     let surgeon = ops(MODIFY_DAMAGE_THRESHOLD_ATTACKER, Set(10.0));
     assert!(close(blast(25.0, 0.0, &surgeon, &NoPerks).dealt, 85.0));
     assert!(close(blast(4.0, 0.0, &surgeon, &NoPerks).dt, 0.0));
-    // The DT floor holds with a perk's DT; DR scales what is left, under its cap.
+    // The DT floor holds with a perk's DT; DR has its cap, and the floor holds against it too.
     let floor = blast(0.0, 0.0, &NoPerks, &ops(MODIFY_DAMAGE_THRESHOLD_DEFENDER, Add(500.0)));
     assert!(close(floor.dealt, 100.0 * t.dt_floor), "{floor:?}");
     let capped = blast(0.0, 500.0, &NoPerks, &NoPerks);
-    assert!(close(capped.dr, r.max_armor_rating) && close(capped.dealt, 100.0 * (1.0 - r.max_armor_rating / 100.0)), "{capped:?}");
+    assert!(close(capped.dr, r.max_armor_rating) && close(capped.dealt, 100.0 * t.dt_floor), "{capped:?}");
+}
+
+/// The blasts measured in the original without JIP LN's patches: a frag grenade's (125 on a
+/// bare target) and a frag mine's (100), at the DR and DT the test set
+/// (docs/spec-notes/damage-armour.md §2, #10893).
+#[test]
+fn a_blast_takes_dr_before_dt_and_dr_spares_the_floor() {
+    let (r, t) = (Rules::defaults(), CombatTuning::default());
+    let measured = [
+        (125.0, 0.0, 0.0, 125.0), (125.0, 50.0, 0.0, 62.5), (125.0, 0.0, 20.0, 105.0), (125.0, 50.0, 20.0, 42.5), (125.0, 0.0, 200.0, 25.0), (125.0, 50.0, 200.0, 25.0),
+        (100.0, 0.0, 0.0, 100.0), (100.0, 50.0, 0.0, 50.0), (100.0, 0.0, 20.0, 80.0), (100.0, 50.0, 20.0, 30.0), (100.0, 0.0, 200.0, 20.0), (100.0, 50.0, 200.0, 20.0),
+    ];
+    for (damage, dr, dt, lost) in measured {
+        let d = damage::blast_hit(&r, &t, damage, dt, dr, &NoPerks, &NoPerks);
+        assert!(close(d.dealt, lost), "{damage} at DR {dr}, DT {dt}: {} of {lost}", d.dealt);
+    }
 }
 
 #[test]

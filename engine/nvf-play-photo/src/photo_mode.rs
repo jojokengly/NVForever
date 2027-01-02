@@ -753,6 +753,21 @@ impl PhotoMode {
         self.shot != Shot::Idle
     }
 
+    /// A screenshot capture is in flight (the UI is hidden for the capture frames).
+    pub fn is_capturing(&self) -> bool {
+        self.capturing()
+    }
+
+    /// Override the screenshot capture state for cross-crate unit tests: `None` sets
+    /// `Shot::Idle`, `Some(false)` sets `Shot::Hiding`, and `Some(true)` sets `Shot::Capturing`.
+    pub fn set_shot_for_test(&mut self, capturing: Option<bool>) {
+        self.shot = match capturing {
+            None => Shot::Idle,
+            Some(false) => Shot::Hiding,
+            Some(true) => Shot::Capturing,
+        };
+    }
+
     fn tab(&self) -> Tab {
         Tab::ALL[self.tab.min(Tab::ALL.len() - 1)]
     }
@@ -1178,11 +1193,16 @@ pub struct PhotoInput<'w, 's> {
 }
 
 impl PhotoInput<'_, '_> {
+    /// A live tool holds the screen (`nvf_play::live_tool`): open, or closed this frame.
+    pub fn live_tool_holds(&self) -> bool {
+        self.holds.0.as_ref().is_some_and(|t| t.holds())
+    }
+
     /// `k` is down (`now`: gone down this frame).
     fn read(&self, k: PhotoKey, now: bool) -> bool {
         if k == PhotoKey::Open {
             // Not read while a live tool holds the controls or a text field has the keys [design, #5831].
-            let held = self.holds.0.as_ref().is_some_and(|t| t.holds()) || self.holds.1.as_ref().is_some_and(|c| c.0);
+            let held = self.live_tool_holds() || self.holds.1.as_ref().is_some_and(|c| c.0);
             return !held && self.bound(Control::PhotoMode, now);
         }
         let key = k.keys().iter().any(|&x| if now { self.keys.just_pressed(x) } else { self.keys.pressed(x) });
@@ -1413,9 +1433,10 @@ fn toggle(
         return;
     }
     if photo.on {
-        // A folder path typed or the folder picker open (the Save tab, #6639): the keys
-        // are theirs, the camera holds and the pointer is free.
-        photo.active = !console.open && !photo.choosing_folder();
+        // A folder path typed, the folder picker open (the Save tab, #6639), or a live
+        // tool over photo mode (the visual preset editor): the keys are theirs, the
+        // camera holds and the pointer is free.
+        photo.active = !console.open && !photo.choosing_folder() && !input.live_tool_holds();
         if !photo.active || photo.capturing() {
             return;
         }
@@ -1584,6 +1605,7 @@ fn place(
     time: nvf_play::pause::AidTime,
     mut aid: Local<Option<Vec<(f32, String)>>>,
     mut path_aid: ResMut<PathAid>,
+    live_tool: Option<Res<nvf_play::live_tool::LiveTool>>,
 ) {
     // The aid's camera moves (orbit, near), on the aids' clock.
     let aid = aid.get_or_insert_with(|| {
@@ -1653,8 +1675,9 @@ fn place(
     });
     // A replay puts the camera on the path (the Camera Free); the camera's own inputs, the
     // lock and the aid's moves stand aside meanwhile. It holds still while photo mode is not
-    // active (the console over it).
-    let step = if f.active { path_aid.clock.unwrap_or_else(|| real.delta_secs_f64()) } else { 0.0 };
+    // active (the console or a live tool over it).
+    let active = f.active && !live_tool.as_deref().is_some_and(nvf_play::live_tool::LiveTool::holds);
+    let step = if active { path_aid.clock.unwrap_or_else(|| real.delta_secs_f64()) } else { 0.0 };
     let replay = follow_path(f, step);
     let replaying = replay.is_some();
     // `path=poke=<s>` (test aid): at that second of the next replay the hands press the
@@ -1709,11 +1732,11 @@ fn place(
     // stands still: `crate::photo_lights::route`).
     let mut camera_inputs = None;
     let lock_pressed = keys.just_pressed(KeyCode::KeyL) || pads.iter().any(|g| g.just_pressed(GamepadButton::RightThumb));
-    if !replaying && f.active && !f.capturing() && (lock_pressed || aid_lock) {
+    if !replaying && active && !f.capturing() && (lock_pressed || aid_lock) {
         f.locked = !f.locked;
         info!("photo mode: the camera is {}", if f.locked { "locked" } else { "free again" });
     }
-    if !replaying && f.active && !f.capturing() {
+    if !replaying && active && !f.capturing() {
         let stick_r = nvf_play::pad::stick(&pads, false);
         let stick_l = nvf_play::pad::stick(&pads, true);
         // Alt (or the left stick's click) is the fine-tune modifier: the fly speed and the look slow down.
@@ -1744,6 +1767,8 @@ fn place(
             // Locked: the camera stays where it is, whatever the mouse and keys do.
             Route::Camera(i) => camera_inputs = (!f.locked).then_some((i, fast)),
         }
+    } else if !active {
+        f.look_eased = Vec2::ZERO;
     }
     if let Some((i, fast)) = camera_inputs {
         let (ahead, side, up) = (i.ahead, i.side, i.up);
@@ -2482,6 +2507,7 @@ fn developed(
 #[allow(clippy::type_complexity)]
 fn hide_interface(
     mut photo: ResMut<PhotoMode>,
+    live_tool: Option<Res<nvf_play::live_tool::LiveTool>>,
     mut roots: Query<(Entity, &mut Visibility, Has<PhotoRoot>, Has<nvf_play::corner_messages::AreaRoot>, Has<GridRoot>, Has<NoticeRoot>), (With<Node>, Without<ChildOf>)>,
 ) {
     let f = &mut *photo;
@@ -2493,9 +2519,12 @@ fn hide_interface(
         }
         return;
     }
-    // A replay is a take: nothing of photo mode's own is over it.
+    // A replay is a take: nothing of photo mode's own is over it. A live tool (the visual
+    // preset editor) sits in the same top-right corner, so photo mode's panel steps aside
+    // while it is open.
     let replaying = f.path_play.is_some();
-    let clean = f.capturing() || f.panel_hidden || replaying;
+    let tool_open = live_tool.as_deref().is_some_and(nvf_play::live_tool::LiveTool::is_open);
+    let clean = f.capturing() || f.panel_hidden || replaying || tool_open;
     for (e, mut vis, panel, corner, grid, notice) in &mut roots {
         if panel {
             vis.set_if_neq(if clean { Visibility::Hidden } else { Visibility::Inherited });
@@ -3800,5 +3829,123 @@ mod tests {
         assert!(!sys.get(app.world()).unwrap().just_pressed(PhotoKey::Open), "not a typed key");
         app.insert_resource(nvf_play::bindings::KeyboardCapture(false));
         assert!(sys.get(app.world()).unwrap().just_pressed(PhotoKey::Open));
+    }
+
+    /// While a live tool (such as the Visual Preset Editor) is open over Photo Mode — and on
+    /// the frame it closes — Photo Mode stays open, drops `active` so camera/panel inputs do
+    /// not fight the tool, and does not close on the same Esc that closes the tool.
+    #[test]
+    fn live_tool_over_photo_mode_holds_camera_panel_and_esc() {
+        #[derive(Resource, Default)]
+        struct CloseToolNow(bool);
+
+        fn close_tool_in_update(mut ask: ResMut<CloseToolNow>, mut live: ResMut<nvf_play::live_tool::LiveTool>) {
+            if std::mem::take(&mut ask.0) {
+                live.close();
+            }
+        }
+
+        let mut app = App::new();
+        app.insert_resource(Time::<Real>::default())
+            .init_resource::<Time>()
+            .init_resource::<nvf_play::pause::PlayClock>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<AccumulatedMouseMotion>()
+            .init_resource::<AccumulatedMouseScroll>()
+            .init_resource::<Bindings>()
+            .init_resource::<PhotoAid>()
+            .init_resource::<PhotoRequest>()
+            .init_resource::<PathAid>()
+            .init_resource::<PlayerControl>()
+            .init_resource::<BodyView>()
+            .init_resource::<PhysState>()
+            .init_resource::<nvf_play::console::Console>()
+            .init_resource::<nvf_play::pause::Paused>()
+            .init_resource::<nvf_play::menu::ActiveMenu>()
+            .init_resource::<nvf_play::loading::Loading>()
+            .init_resource::<nvf_play::live_tool::LiveTool>()
+            .init_resource::<nvf_play::camera_hooks::PhotoModeState>()
+            .init_resource::<CloseToolNow>()
+            .insert_resource(State::new(PlayState::Menu))
+            .init_resource::<NextState<PlayState>>()
+            .insert_resource(Player {
+                heading: 0.0,
+                pitch: 0.0,
+                eye_height: 112.0,
+                feet: [0.0; 3],
+                body_eye: None,
+                body_view: None,
+                placed: None,
+            })
+            .insert_resource(PhotoMode { on: true, active: true, free_at: Some([0.0, -100.0, 120.0]), ..Default::default() })
+            .add_systems(PreUpdate, nvf_play::live_tool::settle)
+            .add_systems(Update, (close_tool_in_update, place, toggle, adjust).chain())
+            .add_systems(PostUpdate, hide_interface);
+        app.world_mut().spawn((PlayerCamera, Transform::default(), Projection::Perspective(PerspectiveProjection::default())));
+        let panel = app.world_mut().spawn((PhotoRoot, Node::default(), Visibility::Inherited)).id();
+
+        app.update();
+        let start_heading = app.world().resource::<PhotoMode>().heading;
+        let start_fov = app.world().resource::<PhotoMode>().settings.fov;
+        let start_pos = app.world().resource::<PhotoMode>().free_at;
+        assert_eq!(*app.world().get::<Visibility>(panel).unwrap(), Visibility::Inherited);
+
+        // Live tool opens over Photo Mode: Photo Mode stays open, drops active, hides its
+        // overlapping panel, and ignores mouse/scroll/WASD/lock/Esc/take-photo inputs.
+        app.world_mut().resource_mut::<nvf_play::live_tool::LiveTool>().open("visual preset editor");
+        app.world_mut().resource_mut::<Time<Real>>().advance_by(std::time::Duration::from_millis(16));
+        app.world_mut().resource_mut::<AccumulatedMouseMotion>().delta = Vec2::new(80.0, -40.0);
+        app.world_mut().resource_mut::<AccumulatedMouseScroll>().delta = Vec2::new(0.0, 3.0);
+        {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.press(KeyCode::KeyW);
+            keys.press(KeyCode::KeyL);
+            keys.press(KeyCode::Enter);
+            keys.press(KeyCode::Escape);
+        }
+        app.world_mut().resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
+        app.update();
+        {
+            let f = app.world().resource::<PhotoMode>();
+            assert!(f.on, "Photo Mode stays open while the live tool is open");
+            assert!(!f.active, "Photo Mode hands input to the live tool");
+            assert!(!f.locked && !f.is_capturing());
+            assert_eq!(f.heading, start_heading);
+            assert_eq!(f.free_at, start_pos);
+            assert_eq!(f.settings.fov, start_fov);
+        }
+        assert!(!app.world().resource::<nvf_play::camera_hooks::PhotoModeState>().active);
+        assert!(app.world().resource::<nvf_play::camera_hooks::PhotoModeState>().on);
+        assert_eq!(*app.world().get::<Visibility>(panel).unwrap(), Visibility::Hidden, "panel steps aside while the tool is open");
+
+        // Closing frame of the live tool: Esc closes the Visual Preset Editor in Update
+        // (after PreUpdate's settle), leaving LiveTool::holds() true for the rest of this
+        // frame so Esc does NOT close Photo Mode on the same frame, while the panel reappears.
+        app.world_mut().resource_mut::<AccumulatedMouseMotion>().delta = Vec2::ZERO;
+        app.world_mut().resource_mut::<AccumulatedMouseScroll>().delta = Vec2::ZERO;
+        app.world_mut().resource_mut::<ButtonInput<MouseButton>>().clear();
+        {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.release_all();
+            keys.clear();
+            keys.press(KeyCode::Escape);
+        }
+        app.world_mut().resource_mut::<CloseToolNow>().0 = true;
+        app.update();
+        assert!(app.world().resource::<PhotoMode>().on, "Esc closing the tool must not close Photo Mode on the same frame");
+        assert!(!app.world().resource::<PhotoMode>().active);
+        assert!(app.world().resource::<nvf_play::live_tool::LiveTool>().holds(), "closing hold outlasts the closing frame");
+        assert_eq!(*app.world().get::<Visibility>(panel).unwrap(), Visibility::Inherited, "panel reappears once the tool closes");
+
+        // Next frame: PreUpdate's live_tool::settle clears the closing hold; a fresh Esc now closes Photo Mode.
+        {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.release_all();
+            keys.clear();
+            keys.press(KeyCode::Escape);
+        }
+        app.update();
+        assert!(!app.world().resource::<PhotoMode>().on, "a subsequent Esc closes Photo Mode normally");
     }
 }
