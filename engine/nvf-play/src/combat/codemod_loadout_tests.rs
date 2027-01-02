@@ -458,6 +458,14 @@ fn codemod_loadout_scales_live_player_shot_damage_without_npc_or_weapon_leakage(
 fn codemod_loadout_scales_player_spread_and_recoil_and_resets_when_cleared() {
     let bridge = TestFxBridge::new();
     let mut a = combat_app(Some(&bridge));
+    // Camera Recoil is off by default on main; enable it without soft-recoil
+    // easing so each shot applies its full view kick on the shot frame.
+    a.init_resource::<crate::inertia::MovementInertia>();
+    {
+        let mut inertia = a.world_mut().resource_mut::<crate::inertia::MovementInertia>();
+        inertia.camera_recoil = true;
+        inertia.recoil = false;
+    }
     a.world_mut().resource_mut::<WeaponAnim>().ready = true;
     equip_player(&mut a, GUN_A, 0);
 
@@ -510,15 +518,32 @@ fn codemod_loadout_scales_player_spread_and_recoil_and_resets_when_cleared() {
 
     // Zero recoil produces zero view kick; clearing restores 1.0x spread/recoil.
     bridge.set("spread-recoil", GUN_A, EquipmentLoadoutView { spread: 0.0, recoil: 0.0, ..base_loadout() });
-    a.world_mut().resource_mut::<Player>().pitch = 0.0;
-    if let Some(cy) = a.world_mut().resource_mut::<Combat>().cycle.as_mut() {
-        cy.phase = Phase::Ready;
+    {
+        let w = a.world_mut();
+        w.resource_mut::<Player>().pitch = 0.0;
+        w.resource_mut::<Player>().heading = 0.0;
+        let mut c = w.resource_mut::<Combat>();
+        c.kick = Kick::default();
+        c.kick_rng = SplitMix(5);
+        c.kick_left = [0.0; 2];
+        c.kick_back_goal = [0.0; 2];
+        c.kick_back = [crate::ease::Spring::default(); 2];
+        if let Some(cy) = c.cycle.as_mut() {
+            cy.phase = Phase::Ready;
+        }
     }
     a.world_mut().resource_mut::<PlayerControl>().trigger = true;
     step(&mut a);
     a.world_mut().resource_mut::<PlayerControl>().trigger = false;
     assert_eq!(a.world().resource::<Player>().pitch, 0.0);
-    assert_eq!(a.world().resource::<Combat>().crosshair_cone, Some(0.0));
+    assert_eq!(a.world().resource::<Player>().heading, 0.0);
+    let zero_recoil = a.world().resource::<Combat>();
+    assert_eq!(zero_recoil.kick.climb_deg, 0.0);
+    assert_eq!(zero_recoil.kick.climb_yaw_deg, 0.0);
+    assert_eq!(zero_recoil.kick_left, [0.0; 2]);
+    assert_eq!(zero_recoil.kick_back_goal, [0.0; 2]);
+    assert_eq!(zero_recoil.kick_back, [crate::ease::Spring::default(); 2]);
+    assert_eq!(zero_recoil.crosshair_cone, Some(0.0));
 
     bridge.clear("spread-recoil");
     step(&mut a);
