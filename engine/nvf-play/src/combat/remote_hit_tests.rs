@@ -340,14 +340,18 @@ fn a_relayed_shot_takes_dr_off_before_dt() {
     near(lost_through_dr_and_dt(player_relay(5.0, 0)), 1.0);
 }
 
-/// A relayed blast keeps a blast's own order (`damage::blast_hit`): DT, then DR.
+/// A relayed blast meets it as a blast of this game's own (`damage::blast_hit`): DR, then
+/// DT, and DR does not cut the floor.
 #[test]
-fn a_relayed_blast_takes_dt_off_before_dr() {
-    let mut hit = player_relay(20.0, 0);
-    hit.more.blast = Some(FormId(0xb62));
-    let lost = lost_through_dr_and_dt(hit);
-    let r = damage::blast_hit(&Rules::defaults(), &CombatTuning::default(), 20.0, 5.0, 30.0, &damage::NoPerks, &damage::NoPerks);
-    assert!((lost - 10.5).abs() < 1e-3 && (lost - f64::from(r.dealt)).abs() < 1e-3, "{lost} of {}", r.dealt);
+fn a_relayed_blast_takes_dr_off_before_dt() {
+    // 20 x 0.7 - 5 (DT first would be 10.5), and the floor's fifth of 5, whole.
+    for (damage, want) in [(20.0, 9.0), (5.0, 1.0)] {
+        let mut hit = player_relay(damage, 0);
+        hit.more.blast = Some(FormId(0xb62));
+        let lost = lost_through_dr_and_dt(hit);
+        let r = damage::blast_hit(&Rules::defaults(), &CombatTuning::default(), damage, 5.0, 30.0, &damage::NoPerks, &damage::NoPerks);
+        assert!((lost - want).abs() < 1e-3 && (lost - f64::from(r.dealt)).abs() < 1e-3, "{lost} of {}", r.dealt);
+    }
 }
 
 /// With localized DT and DR the head has the helmet's (0) and not the vest's (5): all 7
