@@ -106,7 +106,9 @@ range, 3 of them standing still, goes back the way it came to the last place whe
 beeped (#5176). The collar leaves some 20 s with Christine along, 10 alone. What it
 came to use (a terminal, a holotape) it uses there as soon as that is within the crosshair's
 reach with nothing between, not only from 100 units. The way back out is never one across a
-range it has already crossed: a door behind it may have been locked since.
+range it has already crossed: a door behind it may have been locked since. It ends
+at least 16 units outside the range, and when the speaker still counts the player in there,
+the pilot goes on.
 
 [design, #5319] A message box stays open for a button press or dismissal within
 the next 24 actions if only time advances, frame waits, notes, or quest and reference
