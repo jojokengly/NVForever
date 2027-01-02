@@ -2357,6 +2357,29 @@ impl Combat {
         c.melee = false;
         c
     }
+
+    #[cfg(test)]
+    pub(crate) fn for_test_unarmed(fists: FormId) -> Self {
+        let mut forms = CombatForms::default();
+        forms.weapons.insert(fists, WeaponStats::default());
+        let mut c = Self::from_forms(forms);
+        c.fists = Some(fists);
+        c.weapon = Some(fists);
+        c.equipped = Some(None);
+        c.melee = true;
+        c
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test_melee(weapon: FormId) -> Self {
+        let mut forms = CombatForms::default();
+        forms.weapons.insert(weapon, WeaponStats::default());
+        let mut c = Self::from_forms(forms);
+        c.weapon = Some(weapon);
+        c.equipped = Some(Some(weapon));
+        c.melee = true;
+        c
+    }
 }
 
 impl Combat {
@@ -2648,6 +2671,14 @@ impl Combat {
 
     /// Modification mask of the equipped item, from the same combat state as the effective scope.
     pub fn player_weapon_mods(&self) -> u8 { self.mods }
+
+    /// Whether the player currently has a weapon equipped (false when unarmed / bare fists).
+    pub fn has_equipped_weapon(&self) -> bool {
+        match self.equipped {
+            Some(equipped) => equipped.is_some(),
+            None => self.weapon.is_some() && self.weapon != self.fists,
+        }
+    }
 
     /// Whether the equipped weapon's firing cycle will accept a fresh trigger pull.
     pub fn player_attack_ready(&self) -> bool {
