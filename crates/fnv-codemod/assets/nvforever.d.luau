@@ -1835,6 +1835,21 @@ export type TextureCaps = {
     max_texture_dim: number,
 }
 
+export type CameraCaptureSpec = {
+    max_width: number?,
+    max_height: number?,
+    jpeg_quality: number?,
+}
+
+export type RenderCameraFrameEvent = {
+    request_id: number,
+    cam_handle: number,
+    width: number,
+    height: number,
+    jpeg_bytes: string,
+    error: string?,
+}
+
 export type RigProxySpec = {
     part_id: string,
     display_name: string,
@@ -1949,6 +1964,10 @@ declare nvf: {
         spawn_static_batch: (spec: StaticBatchSpec) -> (number?, HostError?),
         register_reflection_probe: (spec: ReflectionProbeSpec) -> (number?, HostError?),
         texture_capabilities: () -> TextureCaps,
+        --- Requires `render.rtt`. Requests an async JPEG readback of an owned RTT camera
+        --- (clamped to <= 640x360, quality 30..=90, <= 15/s, <= 2 in-flight, <= 200 KiB).
+        --- Delivers the completed frame to global `on_render_camera_frame(event)`.
+        capture_render_camera: (cam_handle: RenderFxOwnedHandle | number, spec: CameraCaptureSpec?) -> (number?, HostError?),
     },
 
     anim_ik_v04: {

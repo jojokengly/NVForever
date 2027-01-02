@@ -251,6 +251,7 @@ struct Pending {
     staged_removed_post_shaders: BTreeSet<HandleToken>,
     staged_render_cameras: BTreeMap<HandleToken, String>,
     staged_removed_render_cameras: BTreeSet<HandleToken>,
+    staged_camera_captures: usize,
     staged_material_sets: BTreeSet<String>,
     staged_material_clears: BTreeSet<String>,
     staged_bones: BTreeSet<(u32, String)>,
@@ -304,6 +305,8 @@ pub struct ScopeState {
     committed_reverb_layers: BTreeMap<OwnerScope, BTreeSet<String>>,
     interop: InteropRegistry,
     rate_limiter: ModRateLimiter,
+    next_camera_capture_id: u64,
+    camera_capture_limiter: crate::phase3c::CameraCaptureLimiter,
     open: BTreeMap<OwnerScope, Transaction>,
     // Only stores register owners. Absence denies stale producers and duplicate retirement.
     active: BTreeSet<OwnerScope>,
@@ -349,6 +352,8 @@ impl ScopeState {
             committed_reverb_layers: BTreeMap::new(),
             interop: InteropRegistry::default(),
             rate_limiter: ModRateLimiter::default(),
+            next_camera_capture_id: 1,
+            camera_capture_limiter: crate::phase3c::CameraCaptureLimiter::default(),
             open: BTreeMap::new(),
             active: BTreeSet::new(),
         }
@@ -1146,6 +1151,33 @@ impl ScopeState {
 
     pub(super) fn shader_budget(&self) -> crate::phase3c::ShaderBudget {
         self.phase3c.as_deref().map(|host| host.shader_budget()).unwrap_or_default()
+    }
+
+    pub(super) fn reserve_camera_capture(
+        &mut self,
+        owner: &OwnerScope,
+        now: std::time::Instant,
+    ) -> Result<u64, String> {
+        let committed = self
+            .phase3c
+            .as_deref()
+            .map_or(0, |h| h.in_flight_camera_captures(owner));
+        let staged = self
+            .open
+            .get(owner)
+            .map_or(0, |tx| tx.pending.staged_camera_captures);
+        if committed.saturating_add(staged) >= crate::phase3c::MAX_CAMERA_CAPTURES_IN_FLIGHT_PER_MOD
+        {
+            return Err(format!(
+                "render-camera capture in-flight limit exceeded (max {} per mod)",
+                crate::phase3c::MAX_CAMERA_CAPTURES_IN_FLIGHT_PER_MOD
+            ));
+        }
+        self.camera_capture_limiter
+            .check_and_record(&owner.mod_id, now)?;
+        let id = self.next_camera_capture_id.max(1);
+        self.next_camera_capture_id = id.wrapping_add(1).max(1);
+        Ok(id)
     }
 
     pub(super) fn has_effective_post_shader(
@@ -2448,6 +2480,10 @@ impl ScopeState {
                     Phase3cCommand::DestroyRenderCamera { token } => {
                         transaction.staged_render_cameras.remove(token);
                         transaction.staged_removed_render_cameras.insert(*token);
+                    }
+                    Phase3cCommand::CaptureRenderCamera { .. } => {
+                        transaction.staged_camera_captures =
+                            transaction.staged_camera_captures.saturating_add(1);
                     }
                     Phase3cCommand::SetMaterialOverrideLayer { layer, .. } => {
                         let name = layer.as_str().to_owned();

@@ -26,6 +26,18 @@ pub const MAX_RTT_FOV_DEG: f32 = 120.0;
 pub const MIN_RTT_UPDATE_HZ: f32 = 1.0;
 pub const MAX_RTT_UPDATE_HZ: f32 = 60.0;
 
+/// Bounded asynchronous RTT camera JPEG capture limits (`vfx-render-v04::capture-render-camera`).
+pub const MIN_CAMERA_CAPTURE_DIM: u32 = 16;
+pub const MAX_CAMERA_CAPTURE_WIDTH: u32 = 640;
+pub const MAX_CAMERA_CAPTURE_HEIGHT: u32 = 360;
+pub const MIN_CAMERA_CAPTURE_JPEG_QUALITY: u8 = 30;
+pub const MAX_CAMERA_CAPTURE_JPEG_QUALITY: u8 = 90;
+pub const DEFAULT_CAMERA_CAPTURE_JPEG_QUALITY: u8 = 75;
+/// Hard cap on encoded JPEG frame bytes (fits cleanly inside `external-bridge`'s 256 KiB WS cap).
+pub const MAX_CAMERA_CAPTURE_PAYLOAD_BYTES: usize = 200 * 1024;
+pub const MAX_CAMERA_CAPTURES_PER_SEC_PER_MOD: usize = 15;
+pub const MAX_CAMERA_CAPTURES_IN_FLIGHT_PER_MOD: usize = 2;
+
 pub const MAX_MATERIAL_LAYERS_PER_MOD: usize = 32;
 pub const MAX_RENDER_KEY_BYTES: usize = 64;
 pub const MAX_RENDER_LABEL_BYTES: usize = 64;
@@ -53,6 +65,74 @@ pub struct RenderCameraSpec {
     pub width: u32,
     pub height: u32,
     pub update_hz: f32,
+}
+
+/// Specification for bounded asynchronous JPEG readback of an owned RTT camera
+/// (`vfx-render-v04::capture-render-camera`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CameraCaptureSpec {
+    pub max_width: u32,
+    pub max_height: u32,
+    pub jpeg_quality: u8,
+}
+
+impl Default for CameraCaptureSpec {
+    fn default() -> Self {
+        Self {
+            max_width: MAX_CAMERA_CAPTURE_WIDTH,
+            max_height: MAX_CAMERA_CAPTURE_HEIGHT,
+            jpeg_quality: DEFAULT_CAMERA_CAPTURE_JPEG_QUALITY,
+        }
+    }
+}
+
+/// Completed RTT camera capture frame delivered strictly to the requesting mod
+/// generation via `on-render-camera-frame`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RenderCameraFrameEvent {
+    pub owner_mod_id: String,
+    pub owner_generation: u64,
+    pub request_id: u64,
+    pub cam_handle: u64,
+    pub width: u32,
+    pub height: u32,
+    pub jpeg_bytes: Vec<u8>,
+    pub error: Option<String>,
+}
+
+/// Per-mod sliding 1-second rate limiter for `capture-render-camera`.
+#[derive(Default, Debug)]
+pub struct CameraCaptureLimiter {
+    recent: std::collections::BTreeMap<String, std::collections::VecDeque<std::time::Instant>>,
+}
+
+impl CameraCaptureLimiter {
+    /// Enforce `MAX_CAMERA_CAPTURES_PER_SEC_PER_MOD` over a sliding 1-second window.
+    pub fn check_and_record(
+        &mut self,
+        mod_id: &str,
+        now: std::time::Instant,
+    ) -> Result<(), String> {
+        let window = std::time::Duration::from_secs(1);
+        let q = self.recent.entry(mod_id.to_owned()).or_default();
+        while q
+            .front()
+            .is_some_and(|&ts| now.saturating_duration_since(ts) >= window)
+        {
+            q.pop_front();
+        }
+        if q.len() >= MAX_CAMERA_CAPTURES_PER_SEC_PER_MOD {
+            return Err(format!(
+                "render-camera capture rate limit exceeded (max {MAX_CAMERA_CAPTURES_PER_SEC_PER_MOD}/s per mod)"
+            ));
+        }
+        q.push_back(now);
+        Ok(())
+    }
+
+    pub fn clear_mod(&mut self, mod_id: &str) {
+        self.recent.remove(mod_id);
+    }
 }
 
 /// Specification for displaying an RTT camera inside a 2D HUD PiP frame (`bind-render-camera-to-hud`).
@@ -187,6 +267,11 @@ pub enum Phase3cCommand {
     DestroyRenderCamera {
         token: HandleToken,
     },
+    CaptureRenderCamera {
+        request_id: u64,
+        cam_token: HandleToken,
+        spec: CameraCaptureSpec,
+    },
     SetMaterialOverrideLayer {
         layer: LayerName,
         spec: MaterialOverrideSpec,
@@ -274,6 +359,11 @@ pub trait Phase3cHost: Send + Sync {
     /// Drain handles reported as failed/finished by the engine (e.g., Naga validation failure).
     fn drain_finished_handles(&self) -> Vec<(OwnerScope, HandleToken)> {
         Vec::new()
+    }
+
+    /// Number of currently in-flight RTT camera capture requests owned by `owner`.
+    fn in_flight_camera_captures(&self, _owner: &OwnerScope) -> usize {
+        0
     }
 }
 
@@ -540,4 +630,195 @@ pub fn validate_material_override_spec(
         emissive_pulse_hz,
         hologram_dissolve,
     })
+}
+
+/// Validate and clamp a `CameraCaptureSpec`.
+/// - `max_width` / `max_height`: `0` selects the hard ceiling (`640` / `360`); values in
+///   `1..MIN_CAMERA_CAPTURE_DIM` are rejected; values above the ceiling are clamped down.
+/// - `jpeg_quality`: `0` selects `DEFAULT_CAMERA_CAPTURE_JPEG_QUALITY` (`75`); non-zero
+///   values outside `30..=90` are rejected.
+pub fn validate_camera_capture_spec(spec: &CameraCaptureSpec) -> Result<CameraCaptureSpec, String> {
+    let max_width = if spec.max_width == 0 {
+        MAX_CAMERA_CAPTURE_WIDTH
+    } else if spec.max_width < MIN_CAMERA_CAPTURE_DIM {
+        return Err(format!(
+            "max-width must be 0 or in {MIN_CAMERA_CAPTURE_DIM}..={MAX_CAMERA_CAPTURE_WIDTH}"
+        ));
+    } else {
+        spec.max_width.min(MAX_CAMERA_CAPTURE_WIDTH)
+    };
+    let max_height = if spec.max_height == 0 {
+        MAX_CAMERA_CAPTURE_HEIGHT
+    } else if spec.max_height < MIN_CAMERA_CAPTURE_DIM {
+        return Err(format!(
+            "max-height must be 0 or in {MIN_CAMERA_CAPTURE_DIM}..={MAX_CAMERA_CAPTURE_HEIGHT}"
+        ));
+    } else {
+        spec.max_height.min(MAX_CAMERA_CAPTURE_HEIGHT)
+    };
+    let jpeg_quality = if spec.jpeg_quality == 0 {
+        DEFAULT_CAMERA_CAPTURE_JPEG_QUALITY
+    } else if !(MIN_CAMERA_CAPTURE_JPEG_QUALITY..=MAX_CAMERA_CAPTURE_JPEG_QUALITY)
+        .contains(&spec.jpeg_quality)
+    {
+        return Err(format!(
+            "jpeg-quality must be 0 or in {MIN_CAMERA_CAPTURE_JPEG_QUALITY}..={MAX_CAMERA_CAPTURE_JPEG_QUALITY}"
+        ));
+    } else {
+        spec.jpeg_quality
+    };
+    Ok(CameraCaptureSpec {
+        max_width,
+        max_height,
+        jpeg_quality,
+    })
+}
+
+/// Compute aspect-preserving output dimensions for a captured RTT texture.
+/// Never upscales above `(src_w, src_h)` and always fits within
+/// `(spec.max_width.min(640), spec.max_height.min(360))`.
+pub fn resolve_camera_capture_dims(
+    src_w: u32,
+    src_h: u32,
+    spec: &CameraCaptureSpec,
+) -> Option<(u32, u32)> {
+    if src_w == 0 || src_h == 0 {
+        return None;
+    }
+    let cap_w = if spec.max_width == 0 {
+        MAX_CAMERA_CAPTURE_WIDTH
+    } else {
+        spec.max_width.min(MAX_CAMERA_CAPTURE_WIDTH)
+    }
+    .max(1);
+    let cap_h = if spec.max_height == 0 {
+        MAX_CAMERA_CAPTURE_HEIGHT
+    } else {
+        spec.max_height.min(MAX_CAMERA_CAPTURE_HEIGHT)
+    }
+    .max(1);
+    if src_w <= cap_w && src_h <= cap_h {
+        return Some((src_w, src_h));
+    }
+    let scale = (f64::from(cap_w) / f64::from(src_w)).min(f64::from(cap_h) / f64::from(src_h));
+    let dst_w = ((f64::from(src_w) * scale).round() as u32).clamp(1, cap_w);
+    let dst_h = ((f64::from(src_h) * scale).round() as u32).clamp(1, cap_h);
+    Some((dst_w, dst_h))
+}
+
+#[cfg(test)]
+mod camera_capture_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn validate_camera_capture_spec_bounds_and_clamping() {
+        // Zeros default to hard ceilings and default quality 75.
+        let def = validate_camera_capture_spec(&CameraCaptureSpec {
+            max_width: 0,
+            max_height: 0,
+            jpeg_quality: 0,
+        })
+        .unwrap();
+        assert_eq!(def.max_width, MAX_CAMERA_CAPTURE_WIDTH);
+        assert_eq!(def.max_height, MAX_CAMERA_CAPTURE_HEIGHT);
+        assert_eq!(def.jpeg_quality, DEFAULT_CAMERA_CAPTURE_JPEG_QUALITY);
+
+        // Oversized dimensions clamp cleanly to 640x360.
+        let clamped = validate_camera_capture_spec(&CameraCaptureSpec {
+            max_width: 3840,
+            max_height: 2160,
+            jpeg_quality: 80,
+        })
+        .unwrap();
+        assert_eq!(clamped.max_width, 640);
+        assert_eq!(clamped.max_height, 360);
+        assert_eq!(clamped.jpeg_quality, 80);
+
+        // Below-minimum non-zero dimensions are rejected.
+        assert!(validate_camera_capture_spec(&CameraCaptureSpec {
+            max_width: 8,
+            max_height: 128,
+            jpeg_quality: 75,
+        })
+        .is_err());
+        assert!(validate_camera_capture_spec(&CameraCaptureSpec {
+            max_width: 128,
+            max_height: 15,
+            jpeg_quality: 75,
+        })
+        .is_err());
+
+        // Quality outside 30..=90 (when non-zero) is rejected.
+        assert!(validate_camera_capture_spec(&CameraCaptureSpec {
+            max_width: 320,
+            max_height: 180,
+            jpeg_quality: 29,
+        })
+        .is_err());
+        assert!(validate_camera_capture_spec(&CameraCaptureSpec {
+            max_width: 320,
+            max_height: 180,
+            jpeg_quality: 91,
+        })
+        .is_err());
+        assert!(validate_camera_capture_spec(&CameraCaptureSpec {
+            max_width: 320,
+            max_height: 180,
+            jpeg_quality: 30,
+        })
+        .is_ok());
+        assert!(validate_camera_capture_spec(&CameraCaptureSpec {
+            max_width: 320,
+            max_height: 180,
+            jpeg_quality: 90,
+        })
+        .is_ok());
+    }
+
+    #[test]
+    fn resolve_camera_capture_dims_preserves_aspect_and_never_upscales() {
+        let spec = CameraCaptureSpec {
+            max_width: 640,
+            max_height: 360,
+            jpeg_quality: 75,
+        };
+        assert_eq!(resolve_camera_capture_dims(0, 256, &spec), None);
+        // Never upscales a 256x256 RTT camera.
+        assert_eq!(resolve_camera_capture_dims(256, 256, &spec), Some((256, 256)));
+        // 512x512 RTT camera fits within 640x360 -> 360x360.
+        assert_eq!(resolve_camera_capture_dims(512, 512, &spec), Some((360, 360)));
+        // 512x256 with tight 320x240 cap -> 320x160.
+        let tight = CameraCaptureSpec {
+            max_width: 320,
+            max_height: 240,
+            jpeg_quality: 75,
+        };
+        assert_eq!(resolve_camera_capture_dims(512, 256, &tight), Some((320, 160)));
+    }
+
+    #[test]
+    fn camera_capture_limiter_enforces_per_mod_sliding_window() {
+        let mut limiter = CameraCaptureLimiter::default();
+        let t0 = Instant::now();
+        for i in 0..MAX_CAMERA_CAPTURES_PER_SEC_PER_MOD {
+            assert!(
+                limiter
+                    .check_and_record("mod-a", t0 + Duration::from_millis(i as u64 * 10))
+                    .is_ok(),
+                "request {i} should succeed"
+            );
+        }
+        // 16th capture within 1s is rejected for mod-a, but mod-b has its own quota.
+        assert!(limiter
+            .check_and_record("mod-a", t0 + Duration::from_millis(500))
+            .is_err());
+        assert!(limiter
+            .check_and_record("mod-b", t0 + Duration::from_millis(500))
+            .is_ok());
+        // After 1s has elapsed since the oldest entry, mod-a can capture again.
+        assert!(limiter
+            .check_and_record("mod-a", t0 + Duration::from_millis(1005))
+            .is_ok());
+    }
 }

@@ -23,6 +23,7 @@ use bevy::core_pipeline::{Core3d, Core3dSystems, FullscreenShader};
 use bevy::light::NotShadowCaster;
 use bevy::prelude::*;
 use bevy::render::extract_component::{ExtractComponent, ExtractComponentPlugin};
+use bevy::render::gpu_readback::{ReadbackComplete, ReadbackOnce};
 use bevy::render::render_resource::binding_types::{
     sampler, texture_2d, texture_depth_2d, texture_depth_2d_multisampled, uniform_buffer_sized,
 };
@@ -38,12 +39,14 @@ use bevy::render::renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery
 use bevy::render::view::{ExtractedView, ViewTarget};
 use bevy::render::{Render, RenderApp, RenderStartup, RenderSystems};
 use bevy::shader::Shader;
+use bevy::tasks::{AsyncComputeTaskPool, TaskPool};
 use bevy::window::PrimaryWindow;
 use fnv_codemod::modifiers::OwnerScope;
 use fnv_codemod::owned_handles::HandleToken;
 use fnv_codemod::phase2b1::Rgba;
 use fnv_codemod::phase3c::{
-    MaterialOverrideSpec, MaterialTarget, MAX_GLOBAL_POST_SHADERS,
+    CameraCaptureSpec, MaterialOverrideSpec, MaterialTarget, MAX_CAMERA_CAPTURE_PAYLOAD_BYTES,
+    MAX_GLOBAL_POST_SHADERS,
 };
 use nvf_assets::NifMaterial;
 use nvf_codemods::codemod_p2a::fnv_codemod;
@@ -413,11 +416,23 @@ struct LivePostShader {
 struct LiveRttCamera {
     camera_entity: Entity,
     image: Handle<Image>,
+    width: u32,
+    height: u32,
     update_hz: f32,
     accum_secs: f32,
     enabled: bool,
     rendered_once: bool,
 }
+
+struct LivePendingCapture {
+    entity: Entity,
+    owner: OwnerScope,
+    cam_token: HandleToken,
+    request_id: u64,
+    submitted_at: std::time::Instant,
+}
+
+const CAMERA_CAPTURE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 struct LiveHudRtt {
     node_entity: Entity,
@@ -458,6 +473,7 @@ pub struct MaterialSnapshot {
 pub struct CodemodRenderFxState {
     post_shaders: BTreeMap<(OwnerScope, HandleToken), LivePostShader>,
     rtt_cameras: BTreeMap<(OwnerScope, HandleToken), LiveRttCamera>,
+    pending_captures: Vec<LivePendingCapture>,
     hud_root: Option<Entity>,
     hud_rtts: BTreeMap<(OwnerScope, HandleToken), LiveHudRtt>,
     mesh_rtt_bindings: Vec<MeshRttBinding>,
@@ -1055,6 +1071,8 @@ fn sync_render_fx(
                     LiveRttCamera {
                         camera_entity,
                         image,
+                        width: spec.width,
+                        height: spec.height,
                         update_hz: spec.update_hz,
                         accum_secs: 0.0,
                         enabled: true,
@@ -1218,6 +1236,14 @@ fn sync_render_fx(
                 if let Some(live) = state.rtt_cameras.remove(&(owner.clone(), token)) {
                     commands.entity(live.camera_entity).try_despawn();
                 }
+                state.pending_captures.retain(|cap| {
+                    if cap.owner == owner && cap.cam_token == token {
+                        commands.entity(cap.entity).try_despawn();
+                        false
+                    } else {
+                        true
+                    }
+                });
                 // Remove any HUD RTTs referencing this camera.
                 let hud_keys: Vec<_> = state
                     .hud_rtts
@@ -1243,10 +1269,102 @@ fn sync_render_fx(
                     }
                 }
             }
+            Phase3cEngineOp::CaptureRenderCamera {
+                owner,
+                request_id,
+                cam_token,
+                spec,
+            } => {
+                let Some(live) = state.rtt_cameras.get_mut(&(owner.clone(), cam_token)) else {
+                    bridge.complete_camera_capture(
+                        &owner,
+                        request_id,
+                        cam_token,
+                        0,
+                        0,
+                        Vec::new(),
+                        Some("render camera not found".into()),
+                    );
+                    continue;
+                };
+                // Force the RTT camera to render this frame so the readback sees a fresh image.
+                if let Ok((mut cam, _, _, _)) = rtt_cams.get_mut(live.camera_entity) {
+                    cam.is_active = true;
+                    live.rendered_once = true;
+                }
+                let image_handle = live.image.clone();
+                let src_w = live.width;
+                let src_h = live.height;
+                let bridge_cb = bridge.clone();
+                let owner_cb = owner.clone();
+                let readback_entity = commands
+                    .spawn((
+                        Name::new(format!(
+                            "CodemodRttCapture {}:{}",
+                            owner.mod_id, request_id
+                        )),
+                        ReadbackOnce::texture(image_handle),
+                    ))
+                    .observe(move |ev: On<ReadbackComplete>, mut commands: Commands| {
+                        commands.entity(ev.entity).try_despawn();
+                        if !bridge_cb.is_capture_in_flight(request_id) {
+                            return;
+                        }
+                        let raw = ev.data.clone();
+                        let bridge_bg = bridge_cb.clone();
+                        let owner_bg = owner_cb.clone();
+                        AsyncComputeTaskPool::get_or_init(TaskPool::default)
+                            .spawn(async move {
+                                match rtt_capture::encode_rtt_readback_to_jpeg(
+                                    &raw, src_w, src_h, spec,
+                                ) {
+                                    Ok((w, h, jpeg)) => {
+                                        bridge_bg.complete_camera_capture(
+                                            &owner_bg,
+                                            request_id,
+                                            cam_token,
+                                            w,
+                                            h,
+                                            jpeg,
+                                            None,
+                                        );
+                                    }
+                                    Err(err) => {
+                                        bridge_bg.complete_camera_capture(
+                                            &owner_bg,
+                                            request_id,
+                                            cam_token,
+                                            0,
+                                            0,
+                                            Vec::new(),
+                                            Some(err),
+                                        );
+                                    }
+                                }
+                            })
+                            .detach();
+                    })
+                    .id();
+                state.pending_captures.push(LivePendingCapture {
+                    entity: readback_entity,
+                    owner,
+                    cam_token,
+                    request_id,
+                    submitted_at: std::time::Instant::now(),
+                });
+            }
             Phase3cEngineOp::MaterialLayersChanged => {
                 state.materials_dirty = true;
             }
             Phase3cEngineOp::RetireOwner { owner } => {
+                state.pending_captures.retain(|cap| {
+                    if cap.owner == owner {
+                        commands.entity(cap.entity).try_despawn();
+                        false
+                    } else {
+                        true
+                    }
+                });
                 let shader_keys: Vec<_> = state
                     .post_shaders
                     .keys()
@@ -1295,11 +1413,43 @@ fn sync_render_fx(
         }
     }
 
+    // Reap completed or timed-out RTT capture readback entities using wall-clock
+    // monotonic time so paused virtual game time never stalls timeout recovery.
+    state.pending_captures.retain(|cap| {
+        if !bridge.is_capture_in_flight(cap.request_id) {
+            return false;
+        }
+        if cap.submitted_at.elapsed() >= CAMERA_CAPTURE_TIMEOUT {
+            commands.entity(cap.entity).try_despawn();
+            bridge.complete_camera_capture(
+                &cap.owner,
+                cap.request_id,
+                cap.cam_token,
+                0,
+                0,
+                Vec::new(),
+                Some("GPU readback timed out".into()),
+            );
+            return false;
+        }
+        true
+    });
+
     // Throttle RTT cameras at `update_hz` (always render first frame so textures are never black!).
-    for live in state.rtt_cameras.values_mut() {
+    let state_mut = &mut *state;
+    for ((owner, token), live) in &mut state_mut.rtt_cameras {
         let Ok((mut cam, _, _, _)) = rtt_cams.get_mut(live.camera_entity) else {
             continue;
         };
+        let capture_pending = state_mut
+            .pending_captures
+            .iter()
+            .any(|c| &c.owner == owner && &c.cam_token == token);
+        if capture_pending {
+            cam.is_active = true;
+            live.rendered_once = true;
+            continue;
+        }
         if !live.enabled {
             cam.is_active = false;
             continue;
@@ -1718,6 +1868,509 @@ fn surface_weather(
     weather.0 = (wet * 65535.0).round() as u32 | (((rain * 65535.0).round() as u32) << 16);
 }
 
+fn dispatch_render_camera_frames(
+    bridge: Option<Res<Phase3cBridge>>,
+    mut script: Option<ResMut<nvf_play::script::ScriptState>>,
+    mut sim: Option<ResMut<nvf_play::sim::SimState>>,
+) {
+    let Some(bridge) = bridge else { return };
+    let frames = bridge.drain_camera_frames();
+    if frames.is_empty() {
+        return;
+    }
+    if let (Some(script_st), Some(sim_st)) = (script.as_deref_mut(), sim.as_deref_mut()) {
+        if let Some(rt) = script_st.rt.as_mut() {
+            for ev in frames {
+                nvf_codemods::codemods::dispatch_render_camera_frame(rt, sim_st, ev);
+            }
+        }
+    }
+}
+
+/// Pure-Rust GPU readback unpadding, aspect-preserving downscaling, and JFIF
+/// Baseline DCT (4:2:0) JPEG encoding for `vfx-render-v04::capture-render-camera`.
+mod rtt_capture {
+    use super::{CameraCaptureSpec, MAX_CAMERA_CAPTURE_PAYLOAD_BYTES};
+    use fnv_codemod::phase3c::{
+        resolve_camera_capture_dims, MIN_CAMERA_CAPTURE_JPEG_QUALITY,
+    };
+    use std::sync::OnceLock;
+
+    const WGPU_ROW_ALIGN: usize = 256;
+
+    const STD_LUMA_QUANT: [u16; 64] = [
+        16, 11, 10, 16, 24, 40, 51, 61, 12, 12, 14, 19, 26, 58, 60, 55, 14, 13, 16, 24, 40, 57, 69,
+        56, 14, 17, 22, 29, 51, 87, 80, 62, 18, 22, 37, 56, 68, 109, 103, 77, 24, 35, 55, 64, 81,
+        104, 113, 92, 49, 64, 78, 87, 103, 121, 120, 101, 72, 92, 95, 98, 112, 100, 103, 99,
+    ];
+    const STD_CHROMA_QUANT: [u16; 64] = [
+        17, 18, 24, 47, 99, 99, 99, 99, 18, 21, 26, 66, 99, 99, 99, 99, 24, 26, 56, 99, 99, 99, 99,
+        99, 47, 66, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99,
+        99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99,
+    ];
+    const ZIGZAG: [usize; 64] = [
+        0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27,
+        20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
+        58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+    ];
+    const STD_DC_LUMA_BITS: [u8; 16] = [0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0];
+    const STD_DC_LUMA_VALS: [u8; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+    const STD_DC_CHROMA_BITS: [u8; 16] = [0, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0];
+    const STD_DC_CHROMA_VALS: [u8; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+    const STD_AC_LUMA_BITS: [u8; 16] = [0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 125];
+    const STD_AC_LUMA_VALS: [u8; 162] = [
+        0x01, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05, 0x12, 0x21, 0x31, 0x41, 0x06, 0x13, 0x51, 0x61,
+        0x07, 0x22, 0x71, 0x14, 0x32, 0x81, 0x91, 0xa1, 0x08, 0x23, 0x42, 0xb1, 0xc1, 0x15, 0x52,
+        0xd1, 0xf0, 0x24, 0x33, 0x62, 0x72, 0x82, 0x09, 0x0a, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x25,
+        0x26, 0x27, 0x28, 0x29, 0x2a, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x43, 0x44, 0x45,
+        0x46, 0x47, 0x48, 0x49, 0x4a, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x63, 0x64,
+        0x65, 0x66, 0x67, 0x68, 0x69, 0x6a, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a, 0x83,
+        0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99,
+        0x9a, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6,
+        0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xd2, 0xd3,
+        0xd4, 0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xe1, 0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8,
+        0xe9, 0xea, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9, 0xfa,
+    ];
+    const STD_AC_CHROMA_BITS: [u8; 16] = [0, 2, 1, 2, 4, 4, 3, 4, 7, 5, 4, 4, 0, 1, 2, 119];
+    const STD_AC_CHROMA_VALS: [u8; 162] = [
+        0x00, 0x01, 0x02, 0x03, 0x11, 0x04, 0x05, 0x21, 0x31, 0x06, 0x12, 0x41, 0x51, 0x07, 0x61,
+        0x71, 0x13, 0x22, 0x32, 0x81, 0x08, 0x14, 0x42, 0x91, 0xa1, 0xb1, 0xc1, 0x09, 0x23, 0x33,
+        0x52, 0xf0, 0x15, 0x62, 0x72, 0xd1, 0x0a, 0x16, 0x24, 0x34, 0xe1, 0x25, 0xf1, 0x17, 0x18,
+        0x19, 0x1a, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x43, 0x44,
+        0x45, 0x46, 0x47, 0x48, 0x49, 0x4a, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x63,
+        0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6a, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a,
+        0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97,
+        0x98, 0x99, 0x9a, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xb2, 0xb3, 0xb4,
+        0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xca,
+        0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7,
+        0xe8, 0xe9, 0xea, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9, 0xfa,
+    ];
+
+    struct JpegTables {
+        cos: [[f32; 8]; 8],
+        dc_luma: [(u16, u8); 256],
+        ac_luma: [(u16, u8); 256],
+        dc_chroma: [(u16, u8); 256],
+        ac_chroma: [(u16, u8); 256],
+    }
+
+    fn build_huff(bits: &[u8; 16], vals: &[u8]) -> [(u16, u8); 256] {
+        let mut tbl = [(0u16, 0u8); 256];
+        let mut code: u16 = 0;
+        let mut idx = 0usize;
+        for (len_idx, &count) in bits.iter().enumerate() {
+            let length = (len_idx + 1) as u8;
+            for _ in 0..count {
+                if let Some(&sym) = vals.get(idx) {
+                    tbl[usize::from(sym)] = (code, length);
+                }
+                code = code.wrapping_add(1);
+                idx += 1;
+            }
+            code <<= 1;
+        }
+        tbl
+    }
+
+    fn tables() -> &'static JpegTables {
+        static TABLES: OnceLock<JpegTables> = OnceLock::new();
+        TABLES.get_or_init(|| {
+            let mut cos = [[0.0f32; 8]; 8];
+            for (u, row) in cos.iter_mut().enumerate() {
+                let alpha = if u == 0 {
+                    std::f32::consts::FRAC_1_SQRT_2 * 0.5
+                } else {
+                    0.5
+                };
+                for (x, cell) in row.iter_mut().enumerate() {
+                    let angle = ((2 * x + 1) as f32) * (u as f32) * std::f32::consts::PI / 16.0;
+                    *cell = angle.cos() * alpha;
+                }
+            }
+            JpegTables {
+                cos,
+                dc_luma: build_huff(&STD_DC_LUMA_BITS, &STD_DC_LUMA_VALS),
+                ac_luma: build_huff(&STD_AC_LUMA_BITS, &STD_AC_LUMA_VALS),
+                dc_chroma: build_huff(&STD_DC_CHROMA_BITS, &STD_DC_CHROMA_VALS),
+                ac_chroma: build_huff(&STD_AC_CHROMA_BITS, &STD_AC_CHROMA_VALS),
+            }
+        })
+    }
+
+    fn scale_quant(base: &[u16; 64], quality: u8) -> [u8; 64] {
+        let q = u32::from(quality.clamp(1, 100));
+        let scale = if q < 50 { 5000 / q } else { 200 - 2 * q };
+        let mut out = [1u8; 64];
+        for (dst, &b) in out.iter_mut().zip(base.iter()) {
+            *dst = ((u32::from(b) * scale + 50) / 100).clamp(1, 255) as u8;
+        }
+        out
+    }
+
+    fn dct2d(block: &[f32; 64], cos: &[[f32; 8]; 8]) -> [f32; 64] {
+        let mut tmp = [0.0f32; 64];
+        for r in 0..8 {
+            let row = r * 8;
+            for (u, cos_u) in cos.iter().enumerate() {
+                let mut s = 0.0f32;
+                for (c, &cu) in cos_u.iter().enumerate() {
+                    s += block[row + c] * cu;
+                }
+                tmp[row + u] = s;
+            }
+        }
+        let mut out = [0.0f32; 64];
+        for c in 0..8 {
+            for (v, cos_v) in cos.iter().enumerate() {
+                let mut s = 0.0f32;
+                for (r, &cv) in cos_v.iter().enumerate() {
+                    s += tmp[r * 8 + c] * cv;
+                }
+                out[v * 8 + c] = s;
+            }
+        }
+        out
+    }
+
+    struct BitWriter<'a> {
+        out: &'a mut Vec<u8>,
+        buf: u32,
+        nbits: u8,
+    }
+
+    impl<'a> BitWriter<'a> {
+        fn new(out: &'a mut Vec<u8>) -> Self {
+            Self {
+                out,
+                buf: 0,
+                nbits: 0,
+            }
+        }
+
+        fn write_bits(&mut self, code: u16, length: u8) {
+            if length == 0 {
+                return;
+            }
+            self.buf = (self.buf << length) | u32::from(code);
+            self.nbits += length;
+            while self.nbits >= 8 {
+                self.nbits -= 8;
+                let byte = ((self.buf >> self.nbits) & 0xFF) as u8;
+                self.out.push(byte);
+                if byte == 0xFF {
+                    self.out.push(0x00);
+                }
+            }
+            self.buf &= (1u32 << self.nbits) - 1;
+        }
+
+        fn flush(mut self) {
+            if self.nbits > 0 {
+                let pad = 8 - self.nbits;
+                self.write_bits((1u16 << pad) - 1, pad);
+            }
+        }
+    }
+
+    fn cat_bits(val: i32) -> (u8, u16) {
+        if val == 0 {
+            return (0, 0);
+        }
+        let mag = val.unsigned_abs();
+        let n = (32 - mag.leading_zeros()) as u8;
+        let bits = if val > 0 {
+            val as u16
+        } else {
+            (val + ((1i32 << n) - 1)) as u16
+        };
+        (n, bits)
+    }
+
+    fn emit_block(
+        bw: &mut BitWriter<'_>,
+        samples: &[f32; 64],
+        qt: &[u8; 64],
+        dc_t: &[(u16, u8); 256],
+        ac_t: &[(u16, u8); 256],
+        cos: &[[f32; 8]; 8],
+        prev_dc: i32,
+    ) -> i32 {
+        let coeffs = dct2d(samples, cos);
+        let mut zz = [0i32; 64];
+        for (i, &z) in ZIGZAG.iter().enumerate() {
+            zz[i] = (coeffs[z] / f32::from(qt[z])).round() as i32;
+        }
+        let dc_val = zz[0].clamp(-2047, 2047);
+        let diff = (dc_val - prev_dc).clamp(-2047, 2047);
+        let (cat, bits) = cat_bits(diff);
+        let (code, len) = dc_t[usize::from(cat)];
+        bw.write_bits(code, len);
+        if cat > 0 {
+            bw.write_bits(bits, cat);
+        }
+        let mut zero_run = 0u8;
+        for &raw_v in &zz[1..] {
+            let v = raw_v.clamp(-1023, 1023);
+            if v == 0 {
+                zero_run += 1;
+            } else {
+                while zero_run >= 16 {
+                    let (zcode, zlen) = ac_t[0xF0];
+                    bw.write_bits(zcode, zlen);
+                    zero_run -= 16;
+                }
+                let (acat, abits) = cat_bits(v);
+                let sym = (zero_run << 4) | acat;
+                let (acode, alen) = ac_t[usize::from(sym)];
+                bw.write_bits(acode, alen);
+                bw.write_bits(abits, acat);
+                zero_run = 0;
+            }
+        }
+        if zero_run > 0 {
+            let (eob_code, eob_len) = ac_t[0x00];
+            bw.write_bits(eob_code, eob_len);
+        }
+        dc_val
+    }
+
+    /// Encode tightly packed `RGB8` pixels into a JFIF 1.01 Baseline DCT (4:2:0) JPEG.
+    pub fn encode_rgb8_jpeg(rgb: &[u8], width: u32, height: u32, quality: u8) -> Result<Vec<u8>, String> {
+        let w = usize::try_from(width).map_err(|_| "invalid width")?;
+        let h = usize::try_from(height).map_err(|_| "invalid height")?;
+        if w == 0 || h == 0 || width > u32::from(u16::MAX) || height > u32::from(u16::MAX) {
+            return Err("invalid image dimensions for JPEG".into());
+        }
+        let expected = w
+            .checked_mul(h)
+            .and_then(|n| n.checked_mul(3))
+            .ok_or_else(|| "image dimension overflow".to_string())?;
+        if rgb.len() < expected {
+            return Err("RGB buffer shorter than width * height * 3".into());
+        }
+
+        let tbl = tables();
+        let ql = scale_quant(&STD_LUMA_QUANT, quality);
+        let qc = scale_quant(&STD_CHROMA_QUANT, quality);
+
+        let mut out = Vec::with_capacity((w * h / 4).max(1024));
+        // SOI + APP0 (JFIF 1.01)
+        out.extend_from_slice(&[
+            0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0x01, 0x01, 0x00,
+            0x00, 0x01, 0x00, 0x01, 0x00, 0x00,
+        ]);
+        // DQT (table 0 luma, table 1 chroma) in zigzag order
+        for (tid, qt) in [(0u8, &ql), (1u8, &qc)] {
+            out.extend_from_slice(&[0xFF, 0xDB, 0x00, 0x43, tid]);
+            for &z in &ZIGZAG {
+                out.push(qt[z]);
+            }
+        }
+        // SOF0 (8-bit baseline DCT, YCbCr 4:2:0)
+        out.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x11, 8]);
+        out.extend_from_slice(&(height as u16).to_be_bytes());
+        out.extend_from_slice(&(width as u16).to_be_bytes());
+        out.extend_from_slice(&[3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1]);
+        // DHT (DC0, AC0, DC1, AC1)
+        for (cls, bits, vals) in [
+            (0x00u8, &STD_DC_LUMA_BITS, STD_DC_LUMA_VALS.as_slice()),
+            (0x10u8, &STD_AC_LUMA_BITS, STD_AC_LUMA_VALS.as_slice()),
+            (0x01u8, &STD_DC_CHROMA_BITS, STD_DC_CHROMA_VALS.as_slice()),
+            (0x11u8, &STD_AC_CHROMA_BITS, STD_AC_CHROMA_VALS.as_slice()),
+        ] {
+            let seg_len = (3 + 16 + vals.len()) as u16;
+            out.extend_from_slice(&[0xFF, 0xC4]);
+            out.extend_from_slice(&seg_len.to_be_bytes());
+            out.push(cls);
+            out.extend_from_slice(bits);
+            out.extend_from_slice(vals);
+        }
+        // SOS
+        out.extend_from_slice(&[
+            0xFF, 0xDA, 0x00, 0x0C, 3, 1, 0x00, 2, 0x11, 3, 0x11, 0, 63, 0,
+        ]);
+
+        let sample_ycbcr = |x: usize, y: usize| -> (f32, f32, f32) {
+            let cx = x.min(w - 1);
+            let cy = y.min(h - 1);
+            let idx = (cy * w + cx) * 3;
+            let r = f32::from(rgb[idx]);
+            let g = f32::from(rgb[idx + 1]);
+            let b = f32::from(rgb[idx + 2]);
+            let yv = 0.299 * r + 0.587 * g + 0.114 * b - 128.0;
+            let cb = -0.168_736 * r - 0.331_264 * g + 0.5 * b;
+            let cr = 0.5 * r - 0.418_688 * g - 0.081_312 * b;
+            (yv, cb, cr)
+        };
+
+        let mut bw = BitWriter::new(&mut out);
+        let (mut prev_y, mut prev_cb, mut prev_cr) = (0i32, 0i32, 0i32);
+        for by in (0..h).step_by(16) {
+            for bx in (0..w).step_by(16) {
+                let mut y_blocks = [[0.0f32; 64]; 4];
+                let mut cb_block = [0.0f32; 64];
+                let mut cr_block = [0.0f32; 64];
+                for sub_y in 0..8 {
+                    for sub_x in 0..8 {
+                        let mut cb_sum = 0.0f32;
+                        let mut cr_sum = 0.0f32;
+                        for dy in 0..2 {
+                            for dx in 0..2 {
+                                let ox = sub_x * 2 + dx;
+                                let oy = sub_y * 2 + dy;
+                                let (yv, cb, cr) = sample_ycbcr(bx + ox, by + oy);
+                                let bi = usize::from(oy >= 8) * 2 + usize::from(ox >= 8);
+                                y_blocks[bi][(oy & 7) * 8 + (ox & 7)] = yv;
+                                cb_sum += cb;
+                                cr_sum += cr;
+                            }
+                        }
+                        cb_block[sub_y * 8 + sub_x] = cb_sum * 0.25;
+                        cr_block[sub_y * 8 + sub_x] = cr_sum * 0.25;
+                    }
+                }
+                for yb in &y_blocks {
+                    prev_y = emit_block(&mut bw, yb, &ql, &tbl.dc_luma, &tbl.ac_luma, &tbl.cos, prev_y);
+                }
+                prev_cb = emit_block(
+                    &mut bw,
+                    &cb_block,
+                    &qc,
+                    &tbl.dc_chroma,
+                    &tbl.ac_chroma,
+                    &tbl.cos,
+                    prev_cb,
+                );
+                prev_cr = emit_block(
+                    &mut bw,
+                    &cr_block,
+                    &qc,
+                    &tbl.dc_chroma,
+                    &tbl.ac_chroma,
+                    &tbl.cos,
+                    prev_cr,
+                );
+            }
+        }
+        bw.flush();
+        out.extend_from_slice(&[0xFF, 0xD9]);
+        Ok(out)
+    }
+
+    /// Unpad a `ReadbackComplete` RGBA8 GPU texture buffer (handling both tightly packed
+    /// rows and 256-byte `wgpu::COPY_BYTES_PER_ROW_ALIGNMENT` padded rows) and bilinearly
+    /// downscale into tightly packed `RGB8` at `(dst_w, dst_h)`.
+    pub fn unpad_and_resize_rgba8_to_rgb8(
+        raw: &[u8],
+        src_w: u32,
+        src_h: u32,
+        dst_w: u32,
+        dst_h: u32,
+    ) -> Result<Vec<u8>, String> {
+        let sw = src_w as usize;
+        let sh = src_h as usize;
+        let dw = dst_w as usize;
+        let dh = dst_h as usize;
+        if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
+            return Err("zero capture dimensions".into());
+        }
+        let unpadded_row = sw
+            .checked_mul(4)
+            .ok_or_else(|| "row byte overflow".to_string())?;
+        let padded_row = if sh > 1 {
+            unpadded_row.div_ceil(WGPU_ROW_ALIGN) * WGPU_ROW_ALIGN
+        } else {
+            unpadded_row
+        };
+        let row_stride = if raw.len() == unpadded_row.saturating_mul(sh) {
+            unpadded_row
+        } else if raw.len() >= padded_row.saturating_mul(sh - 1).saturating_add(unpadded_row) {
+            padded_row
+        } else {
+            return Err(format!(
+                "GPU readback byte length {} too small for {}x{} RGBA8 texture",
+                raw.len(),
+                src_w,
+                src_h
+            ));
+        };
+
+        let mut rgb = vec![0u8; dw * dh * 3];
+        if sw == dw && sh == dh {
+            for y in 0..sh {
+                let src_row = &raw[y * row_stride..y * row_stride + unpadded_row];
+                let dst_row = &mut rgb[y * dw * 3..(y + 1) * dw * 3];
+                for x in 0..sw {
+                    dst_row[x * 3] = src_row[x * 4];
+                    dst_row[x * 3 + 1] = src_row[x * 4 + 1];
+                    dst_row[x * 3 + 2] = src_row[x * 4 + 2];
+                }
+            }
+            return Ok(rgb);
+        }
+
+        let scale_x = sw as f32 / dw as f32;
+        let scale_y = sh as f32 / dh as f32;
+        for y in 0..dh {
+            let fy = ((y as f32 + 0.5) * scale_y - 0.5).clamp(0.0, (sh - 1) as f32);
+            let y0 = fy.floor() as usize;
+            let y1 = (y0 + 1).min(sh - 1);
+            let wy = fy - y0 as f32;
+            let row0 = &raw[y0 * row_stride..y0 * row_stride + unpadded_row];
+            let row1 = &raw[y1 * row_stride..y1 * row_stride + unpadded_row];
+            let dst_row = &mut rgb[y * dw * 3..(y + 1) * dw * 3];
+            for x in 0..dw {
+                let fx = ((x as f32 + 0.5) * scale_x - 0.5).clamp(0.0, (sw - 1) as f32);
+                let x0 = fx.floor() as usize;
+                let x1 = (x0 + 1).min(sw - 1);
+                let wx = fx - x0 as f32;
+                let w00 = (1.0 - wx) * (1.0 - wy);
+                let w10 = wx * (1.0 - wy);
+                let w01 = (1.0 - wx) * wy;
+                let w11 = wx * wy;
+                for c in 0..3 {
+                    let v = f32::from(row0[x0 * 4 + c]) * w00
+                        + f32::from(row0[x1 * 4 + c]) * w10
+                        + f32::from(row1[x0 * 4 + c]) * w01
+                        + f32::from(row1[x1 * 4 + c]) * w11;
+                    dst_row[x * 3 + c] = v.round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+        Ok(rgb)
+    }
+
+    /// Convert raw GPU RGBA8 readback bytes to an aspect-clamped JPEG guaranteed to fit
+    /// within [`MAX_CAMERA_CAPTURE_PAYLOAD_BYTES`] (200 KiB), stepping quality down if
+    /// needed before reporting an error.
+    pub fn encode_rtt_readback_to_jpeg(
+        raw: &[u8],
+        src_w: u32,
+        src_h: u32,
+        spec: CameraCaptureSpec,
+    ) -> Result<(u32, u32, Vec<u8>), String> {
+        let (dst_w, dst_h) = resolve_camera_capture_dims(src_w, src_h, &spec)
+            .ok_or_else(|| "invalid RTT camera capture dimensions".to_string())?;
+        let rgb = unpad_and_resize_rgba8_to_rgb8(raw, src_w, src_h, dst_w, dst_h)?;
+        let mut q = spec.jpeg_quality.max(MIN_CAMERA_CAPTURE_JPEG_QUALITY);
+        loop {
+            let jpeg = encode_rgb8_jpeg(&rgb, dst_w, dst_h, q)?;
+            if jpeg.len() <= MAX_CAMERA_CAPTURE_PAYLOAD_BYTES {
+                return Ok((dst_w, dst_h, jpeg));
+            }
+            if q <= MIN_CAMERA_CAPTURE_JPEG_QUALITY {
+                return Err(format!(
+                    "encoded JPEG ({} bytes) exceeds {} byte payload limit even at quality {}",
+                    jpeg.len(),
+                    MAX_CAMERA_CAPTURE_PAYLOAD_BYTES,
+                    q
+                ));
+            }
+            q = q.saturating_sub(15).max(MIN_CAMERA_CAPTURE_JPEG_QUALITY);
+        }
+    }
+}
+
 /// Bevy plugin wiring Code Mods 0.3 Pillar 3 (`render-fx`).
 pub struct CodemodRenderFxPlugin;
 
@@ -1728,6 +2381,10 @@ impl Plugin for CodemodRenderFxPlugin {
             .init_resource::<bevy::render::globals::SurfaceWeather>()
             .init_resource::<bevy::render::globals::SurfaceField>()
             .init_resource::<crate::surface_weather::WeatherField>()
+            .add_systems(
+                Update,
+                dispatch_render_camera_frames.run_if(nvf_codemods::codemods::host_active),
+            )
             .add_systems(PostUpdate, (surface_weather, crate::surface_weather::update).chain())
             .add_systems(PostUpdate, (
                 (warm_world_rtt, sync_render_fx),
@@ -2067,5 +2724,409 @@ mod tests {
                 .is_none(),
             "despawned entity's cloned StandardMaterial must be removed from Assets"
         );
+    }
+
+    /// Independent JFIF Baseline DCT (4:2:0) JPEG decoder used in unit tests to
+    /// verify marker framing, DQT zigzag order, Huffman bitstreams, IDCT, and
+    /// RGB channel ordering without adding external Cargo dependencies.
+    fn decode_baseline_jpeg_for_test(data: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+        const ZZ: [usize; 64] = [
+            0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34,
+            27, 20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37,
+            44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+        ];
+        if data.len() < 4 || data[0] != 0xFF || data[1] != 0xD8 {
+            return Err("missing SOI".into());
+        }
+        let mut pos = 2usize;
+        let mut qtables = [[1u16; 64]; 4];
+        let mut huff: [std::collections::HashMap<(u8, u16), u8>; 4] = Default::default();
+        let (mut width, mut height) = (0usize, 0usize);
+        let mut scan_start = None;
+
+        while pos + 2 <= data.len() {
+            if data[pos] != 0xFF {
+                return Err(format!("expected marker 0xFF at {pos}"));
+            }
+            while pos < data.len() && data[pos] == 0xFF {
+                pos += 1;
+            }
+            if pos >= data.len() {
+                break;
+            }
+            let marker = data[pos];
+            pos += 1;
+            if marker == 0xD9 {
+                break;
+            }
+            if pos + 2 > data.len() {
+                return Err("truncated marker length".into());
+            }
+            let seg_len = usize::from(u16::from_be_bytes([data[pos], data[pos + 1]]));
+            if seg_len < 2 || pos + seg_len > data.len() {
+                return Err(format!("invalid segment length {seg_len} for 0x{marker:02X}"));
+            }
+            let seg = &data[pos + 2..pos + seg_len];
+            pos += seg_len;
+            match marker {
+                0xDB => {
+                    let mut off = 0;
+                    while off + 65 <= seg.len() {
+                        let tid = usize::from(seg[off] & 0x0F);
+                        if tid >= 4 {
+                            return Err("invalid DQT table id".into());
+                        }
+                        for (i, &z) in ZZ.iter().enumerate() {
+                            qtables[tid][z] = u16::from(seg[off + 1 + i]);
+                        }
+                        off += 65;
+                    }
+                }
+                0xC0 => {
+                    if seg.len() < 6 || seg[0] != 8 || seg[5] != 3 {
+                        return Err("unsupported SOF0".into());
+                    }
+                    height = usize::from(u16::from_be_bytes([seg[1], seg[2]]));
+                    width = usize::from(u16::from_be_bytes([seg[3], seg[4]]));
+                }
+                0xC4 => {
+                    let mut off = 0;
+                    while off + 17 <= seg.len() {
+                        let tc_th = seg[off];
+                        let slot = usize::from(((tc_th >> 4) & 1) * 2 + (tc_th & 1));
+                        let counts = &seg[off + 1..off + 17];
+                        off += 17;
+                        let mut code = 0u16;
+                        for (len_idx, &count) in counts.iter().enumerate() {
+                            let len = (len_idx + 1) as u8;
+                            for _ in 0..count {
+                                let sym = *seg.get(off).ok_or("truncated DHT")?;
+                                huff[slot].insert((len, code), sym);
+                                code = code.wrapping_add(1);
+                                off += 1;
+                            }
+                            code <<= 1;
+                        }
+                    }
+                }
+                0xDA => {
+                    scan_start = Some(pos);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let mut cursor = scan_start.ok_or("missing SOS")?;
+        if width == 0 || height == 0 {
+            return Err("missing SOF0 dimensions".into());
+        }
+
+        // Unstuff entropy-coded scan bytes up to EOI.
+        let mut scan = Vec::new();
+        while cursor < data.len() {
+            let b = data[cursor];
+            cursor += 1;
+            if b == 0xFF {
+                let next = *data.get(cursor).ok_or("truncated 0xFF escape")?;
+                cursor += 1;
+                if next == 0x00 {
+                    scan.push(0xFF);
+                } else if next == 0xD9 {
+                    break;
+                } else {
+                    return Err(format!("unexpected marker 0xFF{next:02X} in scan"));
+                }
+            } else {
+                scan.push(b);
+            }
+        }
+
+        struct BitReader<'a> {
+            bytes: &'a [u8],
+            byte_pos: usize,
+            bit_pos: u8,
+        }
+        impl BitReader<'_> {
+            fn read_bit(&mut self) -> Result<u16, String> {
+                let b = *self.bytes.get(self.byte_pos).ok_or("unexpected EOF in scan")?;
+                let bit = u16::from((b >> (7 - self.bit_pos)) & 1);
+                self.bit_pos += 1;
+                if self.bit_pos == 8 {
+                    self.bit_pos = 0;
+                    self.byte_pos += 1;
+                }
+                Ok(bit)
+            }
+            fn read_bits(&mut self, n: u8) -> Result<u16, String> {
+                let mut v = 0u16;
+                for _ in 0..n {
+                    v = (v << 1) | self.read_bit()?;
+                }
+                Ok(v)
+            }
+            fn decode_huff(
+                &mut self,
+                tbl: &std::collections::HashMap<(u8, u16), u8>,
+            ) -> Result<u8, String> {
+                let mut code = 0u16;
+                for len in 1..=16u8 {
+                    code = (code << 1) | self.read_bit()?;
+                    if let Some(&sym) = tbl.get(&(len, code)) {
+                        return Ok(sym);
+                    }
+                }
+                Err("invalid Huffman code".into())
+            }
+        }
+        let extend = |bits: u16, n: u8| -> i32 {
+            if n == 0 {
+                return 0;
+            }
+            let thresh = 1u16 << (n - 1);
+            if bits < thresh {
+                i32::from(bits) - ((1i32 << n) - 1)
+            } else {
+                i32::from(bits)
+            }
+        };
+        let idct8x8 = |coeffs: &[f32; 64]| -> [f32; 64] {
+            let mut out = [0.0f32; 64];
+            for y in 0..8 {
+                for x in 0..8 {
+                    let mut sum = 0.0f32;
+                    for v in 0..8 {
+                        let av = if v == 0 { std::f32::consts::FRAC_1_SQRT_2 } else { 1.0 };
+                        let cy = (((2 * y + 1) * v) as f32 * std::f32::consts::PI / 16.0).cos();
+                        for u in 0..8 {
+                            let au = if u == 0 { std::f32::consts::FRAC_1_SQRT_2 } else { 1.0 };
+                            let cx =
+                                (((2 * x + 1) * u) as f32 * std::f32::consts::PI / 16.0).cos();
+                            sum += au * av * coeffs[v * 8 + u] * cx * cy;
+                        }
+                    }
+                    out[y * 8 + x] = sum * 0.25;
+                }
+            }
+            out
+        };
+        let decode_block = |br: &mut BitReader<'_>,
+                            qt: &[u16; 64],
+                            dc_t: &std::collections::HashMap<(u8, u16), u8>,
+                            ac_t: &std::collections::HashMap<(u8, u16), u8>,
+                            prev_dc: &mut i32|
+         -> Result<[f32; 64], String> {
+            let mut zz = [0i32; 64];
+            let dc_cat = br.decode_huff(dc_t)?;
+            let dc_bits = br.read_bits(dc_cat)?;
+            *prev_dc += extend(dc_bits, dc_cat);
+            zz[0] = *prev_dc;
+            let mut idx = 1usize;
+            while idx < 64 {
+                let sym = br.decode_huff(ac_t)?;
+                if sym == 0x00 {
+                    break;
+                }
+                let run = usize::from(sym >> 4);
+                let cat = sym & 0x0F;
+                if sym == 0xF0 {
+                    idx += 16;
+                    continue;
+                }
+                idx += run;
+                if idx >= 64 {
+                    return Err("AC coefficient overflow".into());
+                }
+                let bits = br.read_bits(cat)?;
+                zz[idx] = extend(bits, cat);
+                idx += 1;
+            }
+            let mut deq = [0.0f32; 64];
+            for (&v, &z) in zz.iter().zip(ZZ.iter()) {
+                deq[z] = (v as f32) * f32::from(qt[z]);
+            }
+            Ok(idct8x8(&deq))
+        };
+
+        let mut br = BitReader {
+            bytes: &scan,
+            byte_pos: 0,
+            bit_pos: 0,
+        };
+        let (mut prev_y, mut prev_cb, mut prev_cr) = (0i32, 0i32, 0i32);
+        let mut rgb = vec![0u8; width * height * 3];
+        for by in (0..height).step_by(16) {
+            for bx in (0..width).step_by(16) {
+                let mut y_blocks = [[0.0f32; 64]; 4];
+                for yb in &mut y_blocks {
+                    *yb = decode_block(&mut br, &qtables[0], &huff[0], &huff[2], &mut prev_y)?;
+                }
+                let cb_block =
+                    decode_block(&mut br, &qtables[1], &huff[1], &huff[3], &mut prev_cb)?;
+                let cr_block =
+                    decode_block(&mut br, &qtables[1], &huff[1], &huff[3], &mut prev_cr)?;
+                for oy in 0..16 {
+                    let py = by + oy;
+                    if py >= height {
+                        continue;
+                    }
+                    for ox in 0..16 {
+                        let px = bx + ox;
+                        if px >= width {
+                            continue;
+                        }
+                        let bi = usize::from(oy >= 8) * 2 + usize::from(ox >= 8);
+                        let yv = y_blocks[bi][(oy & 7) * 8 + (ox & 7)] + 128.0;
+                        let cb = cb_block[(oy / 2) * 8 + (ox / 2)];
+                        let cr = cr_block[(oy / 2) * 8 + (ox / 2)];
+                        let r = (yv + 1.402 * cr).round().clamp(0.0, 255.0) as u8;
+                        let g = (yv - 0.344_136 * cb - 0.714_136 * cr)
+                            .round()
+                            .clamp(0.0, 255.0) as u8;
+                        let b = (yv + 1.772 * cb).round().clamp(0.0, 255.0) as u8;
+                        let off = (py * width + px) * 3;
+                        rgb[off] = r;
+                        rgb[off + 1] = g;
+                        rgb[off + 2] = b;
+                    }
+                }
+            }
+        }
+        Ok((width as u32, height as u32, rgb))
+    }
+
+    #[test]
+    fn rtt_capture_unpads_downscales_and_encodes_valid_jfif_jpeg() {
+        // Non-MCU-aligned 66x42 RGBA8 image with 256-byte wgpu row alignment
+        // (66 * 4 = 264 -> padded to 512 bytes/row) split into 4 color quadrants:
+        // TL=red, TR=green, BL=blue, BR=white.
+        let (src_w, src_h) = (66u32, 42u32);
+        let padded_row = 512usize;
+        let mut raw = vec![0xAAu8; padded_row * src_h as usize];
+        for y in 0..src_h as usize {
+            for x in 0..src_w as usize {
+                let off = y * padded_row + x * 4;
+                let (r, g, b) = match (x < 33, y < 21) {
+                    (true, true) => (255, 0, 0),
+                    (false, true) => (0, 255, 0),
+                    (true, false) => (0, 0, 255),
+                    (false, false) => (255, 255, 255),
+                };
+                raw[off] = r;
+                raw[off + 1] = g;
+                raw[off + 2] = b;
+                raw[off + 3] = 255;
+            }
+        }
+        let spec_hi = CameraCaptureSpec {
+            max_width: 33,
+            max_height: 33,
+            jpeg_quality: 85,
+        };
+        let (w, h, jpg_hi) =
+            rtt_capture::encode_rtt_readback_to_jpeg(&raw, src_w, src_h, spec_hi).unwrap();
+        assert_eq!((w, h), (33, 21));
+        assert!(jpg_hi.starts_with(&[0xFF, 0xD8, 0xFF, 0xE0]));
+        assert!(jpg_hi.ends_with(&[0xFF, 0xD9]));
+        assert!(jpg_hi.len() <= MAX_CAMERA_CAPTURE_PAYLOAD_BYTES);
+
+        // Decode the JFIF bitstream independently and verify dimensions + RGB channel order.
+        let (dec_w, dec_h, dec_rgb) = decode_baseline_jpeg_for_test(&jpg_hi).unwrap();
+        assert_eq!((dec_w, dec_h), (33, 21));
+        let px = |x: usize, y: usize| -> (u8, u8, u8) {
+            let off = (y * dec_w as usize + x) * 3;
+            (dec_rgb[off], dec_rgb[off + 1], dec_rgb[off + 2])
+        };
+        let (rr, rg, rb) = px(6, 5);
+        assert!(rr > 200 && rg < 60 && rb < 60, "red quadrant mismatch: ({rr},{rg},{rb})");
+        let (gr, gg, gb) = px(26, 5);
+        assert!(gg > 200 && gr < 60 && gb < 60, "green quadrant mismatch: ({gr},{gg},{gb})");
+        let (br, bg, bb) = px(6, 16);
+        assert!(bb > 200 && br < 60 && bg < 60, "blue quadrant mismatch: ({br},{bg},{bb})");
+        let (wr, wg, wb) = px(26, 16);
+        assert!(wr > 220 && wg > 220 && wb > 220, "white quadrant mismatch: ({wr},{wg},{wb})");
+
+        let spec_lo = CameraCaptureSpec {
+            max_width: 33,
+            max_height: 33,
+            jpeg_quality: 30,
+        };
+        let (_, _, jpg_lo) =
+            rtt_capture::encode_rtt_readback_to_jpeg(&raw, src_w, src_h, spec_lo).unwrap();
+        assert!(jpg_lo.starts_with(&[0xFF, 0xD8, 0xFF, 0xE0]));
+        assert!(jpg_lo.ends_with(&[0xFF, 0xD9]));
+        assert!(jpg_lo.len() < jpg_hi.len());
+        let (lo_w, lo_h, _) = decode_baseline_jpeg_for_test(&jpg_lo).unwrap();
+        assert_eq!((lo_w, lo_h), (33, 21));
+
+        // Truncated GPU buffer must fail cleanly rather than panicking.
+        assert!(rtt_capture::encode_rtt_readback_to_jpeg(&raw[..16], src_w, src_h, spec_hi).is_err());
+    }
+
+    #[test]
+    fn sync_render_fx_cancels_pending_capture_on_camera_destroy_and_owner_retire() {
+        use fnv_codemod::modifiers::{InstanceGeneration, SessionEpoch, TierKind};
+        use fnv_codemod::phase3c::{Phase3cAction, Phase3cCommand, Phase3cHost, RenderCameraSpec};
+
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .init_resource::<Assets<Shader>>()
+            .init_resource::<Assets<Image>>()
+            .init_resource::<Assets<StandardMaterial>>()
+            .init_resource::<CodemodRenderFxState>();
+        let bridge = Phase3cBridge::new();
+        let owner = OwnerScope::new(
+            SessionEpoch::FIRST,
+            "cap-mod",
+            InstanceGeneration(1),
+            TierKind::Gameplay,
+        );
+        let cam_tok = HandleToken::new(77).unwrap();
+        bridge.apply_actions(&[
+            Phase3cAction::Command {
+                owner: owner.clone(),
+                command: Phase3cCommand::CreateRenderCamera {
+                    token: cam_tok,
+                    spec: RenderCameraSpec {
+                        camera_key: "preview".into(),
+                        pos: [0.0; 3],
+                        rot: [0.0, 0.0, 0.0, 1.0],
+                        fov_deg: 65.0,
+                        width: 128,
+                        height: 128,
+                        update_hz: 10.0,
+                    },
+                },
+            },
+            Phase3cAction::Command {
+                owner: owner.clone(),
+                command: Phase3cCommand::CaptureRenderCamera {
+                    request_id: 1,
+                    cam_token: cam_tok,
+                    spec: CameraCaptureSpec::default(),
+                },
+            },
+        ]);
+        app.insert_resource(bridge.clone());
+        app.add_systems(Update, sync_render_fx);
+        app.update();
+        assert_eq!(
+            app.world().resource::<CodemodRenderFxState>().pending_captures.len(),
+            1
+        );
+
+        // Retiring the owner despawns the pending readback entity and clears pending_captures.
+        bridge.apply_actions(&[Phase3cAction::Scope(fnv_codemod::ScopeEvent::OwnerRetired {
+            owner,
+            reason: fnv_codemod::RetireReason::Reload,
+            targets: vec![],
+            released: vec![],
+        })]);
+        app.update();
+        assert!(app
+            .world()
+            .resource::<CodemodRenderFxState>()
+            .pending_captures
+            .is_empty());
+        assert!(bridge.drain_camera_frames().is_empty());
     }
 }

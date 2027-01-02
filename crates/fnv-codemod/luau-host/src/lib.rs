@@ -601,6 +601,21 @@ impl Guest for GuestHost {
         }
     }
 
+    fn on_render_camera_frame(e: nvforever_codemod::v04::RenderCameraFrameEvent) {
+        if is_v04() {
+            log_error(with_host(|host| {
+                host.callback(
+                    "on_render_camera_frame",
+                    move |lua| {
+                        let t = api_v04::render_camera_frame_to_lua(lua, e)?;
+                        Ok(MultiValue::from_iter([LuaValue::Table(t)]))
+                    },
+                    |_, _| Ok(()),
+                )
+            }));
+        }
+    }
+
     fn eval_repl(source: String) -> Result<String, String> {
         HOST.with_borrow_mut(|slot| {
             if slot.is_none() {

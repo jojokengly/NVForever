@@ -149,6 +149,24 @@ pub fn dispatch_coop_revive_event(
     });
 }
 
+/// Dispatch a completed RTT camera capture frame (`vfx-render-v04::capture-render-camera`)
+/// strictly to its owning API 0.4 mod generation.
+pub fn dispatch_render_camera_frame(
+    rt: &mut nvf_play::script::Runtime,
+    sim: &mut nvf_play::sim::SimState,
+    event: fnv_codemod::phase3c::RenderCameraFrameEvent,
+) {
+    let Some(host) = session_ref(rt).and_then(|s| s.host.clone()) else {
+        return;
+    };
+    let Ok(mut guard) = host.try_lock() else {
+        return;
+    };
+    nvf_play::script::with_world(rt, sim, |rt| {
+        guard.dispatch_render_camera_frame(event, Some(&mut rt.game));
+    });
+}
+
 mod preferences;
 mod ui_xml;
 pub(crate) use preferences::display as config_value_text;

@@ -956,9 +956,10 @@ interface world-builder-v04 {
     current-place: func() -> place-key;
 }
 
-// Gated by `vfx.draw` / `render.material` / `assets.preload` (api = "0.4").
+// Gated by `vfx.draw` / `render.material` / `assets.preload` / `render.rtt` (api = "0.4").
 // Static instanced/merged prop batching, reflection probes wired into
-// `reflection_sky`, and real GPU compressed texture capability queries.
+// `reflection_sky`, real GPU compressed texture capability queries, and
+// bounded asynchronous JPEG readback of owned `render-camera` textures.
 interface vfx-render-v04 {
     use nvforever:api/types@0.1.0.{vec3, error};
     use nvforever:api/weather-sky@0.2.0.{rgb};
@@ -997,9 +998,30 @@ interface vfx-render-v04 {
         max-texture-dim: u32,
     }
 
+    // Bounded asynchronous JPEG capture specification for an owned RTT camera.
+    // `max-width` / `max-height` of 0 defaults to the hard cap (640x360);
+    // `jpeg-quality` of 0 defaults to 75 (valid non-zero range: 30..=90).
+    record camera-capture-spec {
+        max-width: u32,
+        max-height: u32,
+        jpeg-quality: u8,
+    }
+
+    // Completed RTT camera frame delivered to the owning mod's optional
+    // `on-render-camera-frame` export. `jpeg-bytes` is capped at 200 KiB.
+    record render-camera-frame-event {
+        request-id: u64,
+        cam-handle: u64,
+        width: u32,
+        height: u32,
+        jpeg-bytes: list<u8>,
+        error: option<string>,
+    }
+
     spawn-static-batch: func(spec: static-batch-spec) -> result<u64, error>;
     register-reflection-probe: func(spec: reflection-probe-spec) -> result<u64, error>;
     texture-capabilities: func() -> texture-caps;
+    capture-render-camera: func(cam-handle: u64, spec: camera-capture-spec) -> result<u64, error>;
 }
 
 // Gated by `anim.rig` / `combat.vats` (api = "0.4"). Gameplay tier (Wasm & Luau).
@@ -1494,4 +1516,9 @@ world code-mod-v04 {
     // Ready Item was pressed on the reference this mod claimed with
     // `second-action-v04.set-second-action`. Optional, as every export.
     export on-second-action: func(target: u32);
+    use vfx-render-v04.{render-camera-frame-event};
+    // Completed RTT camera capture frames (`vfx-render-v04.capture-render-camera`).
+    // Delivered through a dedicated optional export rather than growing `event-v04`
+    // so previously compiled API 0.4 components remain ABI-compatible.
+    export on-render-camera-frame: func(e: render-camera-frame-event);
 }

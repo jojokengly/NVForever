@@ -1856,6 +1856,10 @@ impl Host {
             .get_func(&mut store, "on-coop-revive-event")
             .map(|f| f.typed(&store))
             .transpose()?;
+        let on_render_camera_frame = instance
+            .get_func(&mut store, "on-render-camera-frame")
+            .map(|f| f.typed(&store))
+            .transpose()?;
         let on_second_action = instance
             .get_func(&mut store, "on-second-action")
             .map(|f| f.typed(&store))
@@ -1976,6 +1980,7 @@ impl Host {
             on_event_v031,
             on_event_v04,
             on_coop_revive_event,
+            on_render_camera_frame,
             on_second_action,
             on_interop_call,
             on_pre_damage,
@@ -2640,6 +2645,35 @@ impl Host {
                 GuestCall::EventV04(v04::to_wit_event_v04(&event)),
             );
         }
+    }
+
+    /// Deliver a completed RTT camera capture frame (`vfx-render-v04::capture-render-camera`)
+    /// strictly to the owning mod generation via its optional `on-render-camera-frame` export.
+    pub fn dispatch_render_camera_frame(
+        &mut self,
+        event: crate::phase3c::RenderCameraFrameEvent,
+        game: Option<&mut Game<'_>>,
+    ) {
+        if !self.call_stack.is_empty() {
+            return;
+        }
+        let Some(index) = self.mods.iter().position(|m| {
+            m.gameplay.as_ref().is_some_and(|tier| {
+                let data = tier.store.data();
+                tier.on_render_camera_frame.is_some()
+                    && data.api >= ApiVersion::V04
+                    && data.permissions.contains("render.rtt")
+                    && data.id == event.owner_mod_id
+                    && data.scope.owner.generation.0 == event.owner_generation
+            })
+        }) else {
+            return;
+        };
+        let _ = self.run_gameplay(
+            index,
+            game,
+            GuestCall::RenderCameraFrame(v04::to_wit_render_camera_frame(&event)),
+        );
     }
 
     /// Ready Item was pressed on the reference `mod_id` claimed a second action on
@@ -3693,6 +3727,7 @@ struct Tier {
     on_event_v031: Option<TypedFunc<(v031::events_v031::ExtensionEvent,), ()>>,
     on_event_v04: Option<v04::EventV04Func>,
     on_coop_revive_event: Option<TypedFunc<(v04::coop_revive_v04::CoopReviveEvent,), ()>>,
+    on_render_camera_frame: Option<v04::RenderCameraFrameFunc>,
     on_second_action: Option<TypedFunc<(u32,), ()>>,
     on_interop_call: Option<InteropCallFunc>,
     on_pre_damage: Option<

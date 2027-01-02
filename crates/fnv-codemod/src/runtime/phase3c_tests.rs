@@ -280,6 +280,9 @@ fn run_p3c_parity(kind: GuestKind) -> Vec<String> {
                     format!("bind_mesh:{part_name:?}")
                 }
                 Phase3cCommand::DestroyRenderCamera { .. } => "destroy_cam".into(),
+                Phase3cCommand::CaptureRenderCamera { request_id, .. } => {
+                    format!("capture_cam:{request_id}")
+                }
                 Phase3cCommand::SetMaterialOverrideLayer { layer, .. } => {
                     format!("mat_set:{}", layer.as_str())
                 }

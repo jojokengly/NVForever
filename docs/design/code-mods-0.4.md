@@ -325,6 +325,19 @@ lapses whenever `allow_hosts` changes.*
   - `texture-capabilities`: allowed with any of `assets.preload`, `vfx.draw`,
     or `render.material`; reports live GPU format support (`bc7`, `astc`,
     `etc2`, `ktx2`, `dds`, `max-texture-dim`).
+  - `capture-render-camera`: gated on the existing `render.rtt` token (no new
+    permission). Captures only caller-owned `HandleKind::RenderCamera` textures
+    via Bevy's pooled `ReadbackOnce::texture(...)`, offloads row-unpadding,
+    aspect-preserving bilinear downscale (`<= 640x360`, never upscaling), and
+    pure-Rust Baseline DCT (4:2:0) JPEG encoding (`jpeg-quality` `30..=90`,
+    default `75`, hard payload cap `<= 200 KiB`) onto `AsyncComputeTaskPool`,
+    and enforces `<= 15` captures/sec and `<= 2` in-flight captures per mod.
+    Completed frames deliver strictly to the requesting `(mod_id, generation)`
+    via the dedicated optional export `on-render-camera-frame` (following the
+    §11b ABI-compatibility pattern rather than growing `events-v04::event-v04`,
+    so previously compiled API 0.4 components continue loading unchanged), and
+    in-flight readbacks/queued frames are cancelled and purged on camera destroy,
+    timeout, or `OwnerRetired`.
 - **glTF texture & DevTools extensions:** `codemod_gltf` adds bounded decoding
   for uncompressed RGBA8 KTX2 (`R8G8B8A8_UNORM` / `R8G8B8A8_SRGB`, rejecting
   supercompressed BasisU cleanly) and DDS images within `CodeModAssetBudget`;

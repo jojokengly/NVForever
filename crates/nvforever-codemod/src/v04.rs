@@ -132,7 +132,10 @@ pub use radio_audio::{
     GameStation, MusicStem, MusicStemsSpec, RadioSource, RadioStationSpec, RadioTrack,
     RadioTransmitter, SourceLine,
 };
-pub use vfx_render_v04::{BatchInstance, ReflectionProbeSpec, StaticBatchSpec, TextureCaps};
+pub use vfx_render_v04::{
+    BatchInstance, CameraCaptureSpec, ReflectionProbeSpec, RenderCameraFrameEvent, StaticBatchSpec,
+    TextureCaps,
+};
 pub use world_builder_v04::{
     CellDefSpec, HeightfieldSpec, LightingVolumeShape, LightingVolumeSpec, PlaceKey,
     StaticChunkSpec, WorldspaceSpec,
@@ -285,6 +288,10 @@ pub trait CodeModV04 {
     /// Ready Item was pressed on the reference this mod claimed a second action on
     /// (`second_action_v04::set_second_action`).
     fn on_second_action(_target: u32) {}
+
+    /// Completed RTT camera capture frame requested via
+    /// `vfx_render_v04::capture_render_camera`.
+    fn on_render_camera_frame(_event: RenderCameraFrameEvent) {}
 }
 
 /// Export one API 0.4 guest entry point from a `cdylib`. Keep the invocation
@@ -393,6 +400,9 @@ macro_rules! export_codemod_v04 {
             }
             fn on_second_action(target: u32) {
                 <$guest as $crate::v04::CodeModV04>::on_second_action(target);
+            }
+            fn on_render_camera_frame(event: $crate::v04::RenderCameraFrameEvent) {
+                <$guest as $crate::v04::CodeModV04>::on_render_camera_frame(event);
             }
         }
 

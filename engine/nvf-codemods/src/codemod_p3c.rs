@@ -15,12 +15,16 @@ use bevy::prelude::Resource;
 use fnv_codemod::modifiers::{LayerName, OwnerScope};
 use fnv_codemod::owned_handles::{HandleKind, HandleToken};
 use fnv_codemod::phase3c::{
-    HudRttSpec, MaterialOverrideSpec, MaterialTarget, Phase3cAction, Phase3cCommand, Phase3cHost,
-    PostShaderSpec, RenderCameraSpec, ShaderBudget, MATERIAL_LAYER_TARGET_PREFIX,
+    CameraCaptureSpec, HudRttSpec, MaterialOverrideSpec, MaterialTarget, Phase3cAction,
+    Phase3cCommand, Phase3cHost, PostShaderSpec, RenderCameraFrameEvent, RenderCameraSpec,
+    ShaderBudget, MATERIAL_LAYER_TARGET_PREFIX, MAX_CAMERA_CAPTURES_IN_FLIGHT_PER_MOD,
+    MAX_CAMERA_CAPTURE_PAYLOAD_BYTES,
 };
 use fnv_codemod::ScopeEvent;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
+
+const MAX_PENDING_CAMERA_FRAMES: usize = 32;
 
 /// Engine-side operation drained each frame by `engine/nvforever/src/codemod_render_fx.rs`.
 #[derive(Clone, Debug, PartialEq)]
@@ -78,6 +82,12 @@ pub enum Phase3cEngineOp {
         owner: OwnerScope,
         token: HandleToken,
     },
+    CaptureRenderCamera {
+        owner: OwnerScope,
+        request_id: u64,
+        cam_token: HandleToken,
+        spec: CameraCaptureSpec,
+    },
     MaterialLayersChanged,
     RetireOwner {
         owner: OwnerScope,
@@ -129,6 +139,8 @@ struct Inner {
     render_cameras: BTreeMap<(OwnerScope, HandleToken), String>,
     hud_rtts: BTreeMap<(OwnerScope, HandleToken), HandleToken>,
     material_layers: BTreeMap<(OwnerScope, LayerName), MaterialOverrideSpec>,
+    in_flight_captures: BTreeMap<u64, (OwnerScope, HandleToken)>,
+    pending_camera_frames: VecDeque<RenderCameraFrameEvent>,
     engine_ops: Vec<Phase3cEngineOp>,
     finished_handles: Vec<(OwnerScope, HandleToken)>,
 }
@@ -209,6 +221,69 @@ impl Phase3cBridge {
     /// Drain pending engine operations for `CodemodRenderFxPlugin`.
     pub fn drain_engine_ops(&self) -> Vec<Phase3cEngineOp> {
         std::mem::take(&mut self.lock().engine_ops)
+    }
+
+    /// Whether `request_id` is still active and owned by a live camera/mod.
+    pub fn is_capture_in_flight(&self, request_id: u64) -> bool {
+        self.lock().in_flight_captures.contains_key(&request_id)
+    }
+
+    /// Complete an in-flight RTT camera capture request and queue an owner-scoped
+    /// [`RenderCameraFrameEvent`] if the request was not cancelled by camera destroy
+    /// or mod retirement while GPU readback / JPEG encoding was running.
+    #[allow(clippy::too_many_arguments)]
+    pub fn complete_camera_capture(
+        &self,
+        owner: &OwnerScope,
+        request_id: u64,
+        cam_token: HandleToken,
+        width: u32,
+        height: u32,
+        jpeg_bytes: Vec<u8>,
+        error: Option<String>,
+    ) {
+        let mut inner = self.lock();
+        let Some((active_owner, active_cam)) = inner.in_flight_captures.get(&request_id) else {
+            return;
+        };
+        if active_owner != owner || *active_cam != cam_token {
+            return;
+        }
+        inner.in_flight_captures.remove(&request_id);
+        let (final_w, final_h, final_bytes, final_err) = if let Some(err) = error {
+            (0, 0, Vec::new(), Some(err))
+        } else if jpeg_bytes.len() > MAX_CAMERA_CAPTURE_PAYLOAD_BYTES {
+            (
+                0,
+                0,
+                Vec::new(),
+                Some(format!(
+                    "encoded JPEG ({} bytes) exceeds {} byte payload limit",
+                    jpeg_bytes.len(),
+                    MAX_CAMERA_CAPTURE_PAYLOAD_BYTES
+                )),
+            )
+        } else {
+            (width, height, jpeg_bytes, None)
+        };
+        while inner.pending_camera_frames.len() >= MAX_PENDING_CAMERA_FRAMES {
+            inner.pending_camera_frames.pop_front();
+        }
+        inner.pending_camera_frames.push_back(RenderCameraFrameEvent {
+            owner_mod_id: owner.mod_id.to_string(),
+            owner_generation: owner.generation.0,
+            request_id,
+            cam_handle: cam_token.get(),
+            width: final_w,
+            height: final_h,
+            jpeg_bytes: final_bytes,
+            error: final_err,
+        });
+    }
+
+    /// Drain completed RTT camera capture frames ready for delivery to owning mods.
+    pub fn drain_camera_frames(&self) -> Vec<RenderCameraFrameEvent> {
+        self.lock().pending_camera_frames.drain(..).collect()
     }
 
     /// Report a handle that failed or finished on the engine side (e.g., Naga WGSL
@@ -391,6 +466,14 @@ impl Phase3cHost for Phase3cBridge {
                     Phase3cCommand::DestroyRenderCamera { token } => {
                         inner.pipboy.retain(|(o, t)| o != owner || t != token);
                         inner.render_cameras.remove(&(owner.clone(), *token));
+                        inner
+                            .in_flight_captures
+                            .retain(|_, (o, c)| o != owner || c != token);
+                        inner.pending_camera_frames.retain(|ev| {
+                            !(ev.owner_mod_id == owner.mod_id.as_ref()
+                                && ev.owner_generation == owner.generation.0
+                                && ev.cam_handle == token.get())
+                        });
                         let dependent_huds: Vec<HandleToken> = inner
                             .hud_rtts
                             .iter()
@@ -408,6 +491,58 @@ impl Phase3cHost for Phase3cBridge {
                             owner: owner.clone(),
                             token: *token,
                         });
+                    }
+                    Phase3cCommand::CaptureRenderCamera {
+                        request_id,
+                        cam_token,
+                        spec,
+                    } => {
+                        let active_for_owner = inner
+                            .in_flight_captures
+                            .values()
+                            .filter(|(o, _)| o == owner)
+                            .count();
+                        if !inner.render_cameras.contains_key(&(owner.clone(), *cam_token)) {
+                            while inner.pending_camera_frames.len() >= MAX_PENDING_CAMERA_FRAMES {
+                                inner.pending_camera_frames.pop_front();
+                            }
+                            inner.pending_camera_frames.push_back(RenderCameraFrameEvent {
+                                owner_mod_id: owner.mod_id.to_string(),
+                                owner_generation: owner.generation.0,
+                                request_id: *request_id,
+                                cam_handle: cam_token.get(),
+                                width: 0,
+                                height: 0,
+                                jpeg_bytes: Vec::new(),
+                                error: Some("render camera not found".into()),
+                            });
+                        } else if active_for_owner >= MAX_CAMERA_CAPTURES_IN_FLIGHT_PER_MOD {
+                            while inner.pending_camera_frames.len() >= MAX_PENDING_CAMERA_FRAMES {
+                                inner.pending_camera_frames.pop_front();
+                            }
+                            inner.pending_camera_frames.push_back(RenderCameraFrameEvent {
+                                owner_mod_id: owner.mod_id.to_string(),
+                                owner_generation: owner.generation.0,
+                                request_id: *request_id,
+                                cam_handle: cam_token.get(),
+                                width: 0,
+                                height: 0,
+                                jpeg_bytes: Vec::new(),
+                                error: Some(format!(
+                                    "render-camera capture in-flight limit exceeded (max {MAX_CAMERA_CAPTURES_IN_FLIGHT_PER_MOD} per mod)"
+                                )),
+                            });
+                        } else {
+                            inner
+                                .in_flight_captures
+                                .insert(*request_id, (owner.clone(), *cam_token));
+                            inner.engine_ops.push(Phase3cEngineOp::CaptureRenderCamera {
+                                owner: owner.clone(),
+                                request_id: *request_id,
+                                cam_token: *cam_token,
+                                spec: *spec,
+                            });
+                        }
                     }
                     Phase3cCommand::SetMaterialOverrideLayer { layer, spec } => {
                         inner
@@ -465,6 +600,14 @@ impl Phase3cHost for Phase3cBridge {
                                 }
                                 HandleKind::RenderCamera => {
                                     inner.pipboy.retain(|(o, t)| o != owner || t != token);
+                                    inner
+                                        .in_flight_captures
+                                        .retain(|_, (o, c)| o != owner || c != token);
+                                    inner.pending_camera_frames.retain(|ev| {
+                                        !(ev.owner_mod_id == owner.mod_id.as_ref()
+                                            && ev.owner_generation == owner.generation.0
+                                            && ev.cam_handle == token.get())
+                                    });
                                     if inner
                                         .render_cameras
                                         .remove(&(owner.clone(), *token))
@@ -516,10 +659,16 @@ impl Phase3cHost for Phase3cBridge {
                         let had_any = inner.post_shaders.keys().any(|(o, _)| o == owner)
                             || inner.render_cameras.keys().any(|(o, _)| o == owner)
                             || inner.hud_rtts.keys().any(|(o, _)| o == owner)
-                            || inner.material_layers.keys().any(|(o, _)| o == owner);
+                            || inner.material_layers.keys().any(|(o, _)| o == owner)
+                            || inner.in_flight_captures.values().any(|(o, _)| o == owner);
                         inner.post_shaders.retain(|(o, _), _| o != owner);
                         inner.render_cameras.retain(|(o, _), _| o != owner);
                         inner.hud_rtts.retain(|(o, _), _| o != owner);
+                        inner.in_flight_captures.retain(|_, (o, _)| o != owner);
+                        inner.pending_camera_frames.retain(|ev| {
+                            !(ev.owner_mod_id == owner.mod_id.as_ref()
+                                && ev.owner_generation == owner.generation.0)
+                        });
                         let mat_before = inner.material_layers.len();
                         inner.material_layers.retain(|(o, _), _| o != owner);
                         if inner.material_layers.len() != mat_before {
@@ -571,6 +720,14 @@ impl Phase3cHost for Phase3cBridge {
 
     fn drain_finished_handles(&self) -> Vec<(OwnerScope, HandleToken)> {
         std::mem::take(&mut self.lock().finished_handles)
+    }
+
+    fn in_flight_camera_captures(&self, owner: &OwnerScope) -> usize {
+        self.lock()
+            .in_flight_captures
+            .values()
+            .filter(|(o, _)| o == owner)
+            .count()
     }
 }
 
@@ -678,5 +835,144 @@ mod tests {
                 mesh_token: mesh_tok,
             }]
         );
+    }
+
+    #[test]
+    fn camera_capture_is_owner_scoped_capped_and_purged_on_retire() {
+        let bridge = Phase3cBridge::new();
+        let owner_a = OwnerScope::new(
+            SessionEpoch::FIRST,
+            "mod-a",
+            InstanceGeneration(1),
+            TierKind::Gameplay,
+        );
+        let owner_b = OwnerScope::new(
+            SessionEpoch::FIRST,
+            "mod-b",
+            InstanceGeneration(1),
+            TierKind::Gameplay,
+        );
+        let cam_a = HandleToken::new(10).unwrap();
+        let cam_b = HandleToken::new(11).unwrap();
+        let cam_spec = |key: &str| RenderCameraSpec {
+            camera_key: key.into(),
+            pos: [0.0; 3],
+            rot: [0.0, 0.0, 0.0, 1.0],
+            fov_deg: 60.0,
+            width: 256,
+            height: 256,
+            update_hz: 15.0,
+        };
+        let cap_spec = CameraCaptureSpec {
+            max_width: 256,
+            max_height: 256,
+            jpeg_quality: 75,
+        };
+
+        bridge.apply_actions(&[
+            Phase3cAction::Command {
+                owner: owner_a.clone(),
+                command: Phase3cCommand::CreateRenderCamera {
+                    token: cam_a,
+                    spec: cam_spec("cam_a"),
+                },
+            },
+            Phase3cAction::Command {
+                owner: owner_b.clone(),
+                command: Phase3cCommand::CreateRenderCamera {
+                    token: cam_b,
+                    spec: cam_spec("cam_b"),
+                },
+            },
+            Phase3cAction::Command {
+                owner: owner_a.clone(),
+                command: Phase3cCommand::CaptureRenderCamera {
+                    request_id: 1,
+                    cam_token: cam_a,
+                    spec: cap_spec,
+                },
+            },
+            Phase3cAction::Command {
+                owner: owner_a.clone(),
+                command: Phase3cCommand::CaptureRenderCamera {
+                    request_id: 2,
+                    cam_token: cam_a,
+                    spec: cap_spec,
+                },
+            },
+            // 3rd simultaneous capture for mod-a exceeds cap (2) and queues an error frame.
+            Phase3cAction::Command {
+                owner: owner_a.clone(),
+                command: Phase3cCommand::CaptureRenderCamera {
+                    request_id: 3,
+                    cam_token: cam_a,
+                    spec: cap_spec,
+                },
+            },
+            Phase3cAction::Command {
+                owner: owner_b.clone(),
+                command: Phase3cCommand::CaptureRenderCamera {
+                    request_id: 4,
+                    cam_token: cam_b,
+                    spec: cap_spec,
+                },
+            },
+        ]);
+
+        assert_eq!(bridge.in_flight_camera_captures(&owner_a), 2);
+        assert_eq!(bridge.in_flight_camera_captures(&owner_b), 1);
+        let err_frames = bridge.drain_camera_frames();
+        assert_eq!(err_frames.len(), 1);
+        assert_eq!(err_frames[0].request_id, 3);
+        assert!(err_frames[0].error.is_some());
+
+        // Oversized JPEG payload (> 200 KiB) turns into an error frame.
+        bridge.complete_camera_capture(
+            &owner_a,
+            1,
+            cam_a,
+            256,
+            256,
+            vec![0xFF; MAX_CAMERA_CAPTURE_PAYLOAD_BYTES + 1],
+            None,
+        );
+        // Valid JPEG payload for mod-b succeeds.
+        bridge.complete_camera_capture(
+            &owner_b,
+            4,
+            cam_b,
+            256,
+            256,
+            vec![0xFF, 0xD8, 0xFF, 0xD9],
+            None,
+        );
+        let frames = bridge.drain_camera_frames();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].owner_mod_id, "mod-a");
+        assert!(frames[0].error.is_some());
+        assert!(frames[0].jpeg_bytes.is_empty());
+        assert_eq!(frames[1].owner_mod_id, "mod-b");
+        assert!(frames[1].error.is_none());
+        assert_eq!(frames[1].jpeg_bytes, vec![0xFF, 0xD8, 0xFF, 0xD9]);
+
+        // Retiring mod-a drops in-flight request 2 so late completion is ignored.
+        bridge.apply_actions(&[Phase3cAction::Scope(ScopeEvent::OwnerRetired {
+            owner: owner_a.clone(),
+            reason: fnv_codemod::RetireReason::Reload,
+            targets: vec![],
+            released: vec![],
+        })]);
+        assert_eq!(bridge.in_flight_camera_captures(&owner_a), 0);
+        assert!(!bridge.is_capture_in_flight(2));
+        bridge.complete_camera_capture(
+            &owner_a,
+            2,
+            cam_a,
+            256,
+            256,
+            vec![0xFF, 0xD8, 0xFF, 0xD9],
+            None,
+        );
+        assert!(bridge.drain_camera_frames().is_empty());
     }
 }

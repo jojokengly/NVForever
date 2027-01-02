@@ -102,7 +102,7 @@ checks.
 | `net.localhost` | `external-bridge` | Opt-in loopback HTTP/1.1, `ws://`, and UDP telemetry (off by default) |
 | `net.http` | `external-bridge` | Opt-in cleartext public HTTP/1.1 and `ws://` to approved `[network].allow_hosts` (off by default) |
 | `world.build` *(0.3+)* | `world-builder-v04` | Streaming worldspaces/cells, static chunks, heightfields, lighting volumes, save-only `PlaceKey` |
-| `vfx.draw` / `render.material` / `assets.preload` *(0.2+/0.3+/0.3.1+)* | `vfx-render-v04` | Static prop batches, local reflection probes, GPU texture capability queries |
+| `vfx.draw` / `render.material` / `assets.preload` / `render.rtt` *(0.2+/0.3+/0.3.1+)* | `vfx-render-v04` | Static prop batches, local reflection probes, GPU texture capability queries, bounded RTT camera JPEG readback |
 | `anim.rig` / `combat.vats` *(0.3+/0.4)* | `anim-ik-v04` | `NavGraph` rig locomotion and joint-bound physics/VATS hit proxies |
 | `dialogue.scene` | `dialogue-v04` | Authored modal dialogue scenes (list/wheel choices, optional voice lip-sync) |
 | `game.read` *(0.1+)* | `forms-v04` | Apparel stats of an ARMO form in one call |
@@ -397,6 +397,19 @@ or return the items before removing it. Rules alone do not provide safe storage.
   (`assets.preload`, `vfx.draw`, or `render.material`); uncompressed RGBA8 KTX2
   and DDS images inside `.glb`/`.gltf` assets decode within
   `CodeModAssetBudget`.
+- Capture an owned secondary RTT camera texture asynchronously as JPEG via
+  `capture-render-camera(cam-handle, spec)` (`render.rtt`; zero new permission):
+  - `max-width` / `max-height` are hard-capped to `<= 640x360` (`0` uses the cap;
+    non-zero values `< 16` are rejected) and preserve aspect ratio without
+    upscaling; `jpeg-quality` defaults to `75` (`0`) and accepts `30..=90`.
+  - Rate-limited to `<= 15` captures/sec and `<= 2` in-flight captures per mod;
+    encoded JPEG payloads are hard-capped at `<= 200 KiB` (fitting cleanly inside
+    `external-bridge`'s `256 KiB` WebSocket message limit).
+  - Completed frames are delivered strictly to the requesting mod generation via
+    the optional `on-render-camera-frame` export (`on_render_camera_frame(event)`
+    in Luau, with `request_id`, `cam_handle`, `width`, `height`, `jpeg_bytes`,
+    and optional `error`), and cancelled/dropped cleanly on camera destroy or mod
+    unload/reload.
 
 ### 9. Rig locomotion & joint hit proxies (`anim-ik-v04`)
 - Navigate skinned `.glb` rigs along `NavGraph` with `move-rig-to-navmesh`

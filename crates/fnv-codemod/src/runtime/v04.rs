@@ -39,6 +39,10 @@ pub(super) use wit_v04::{CodeModHostV04, CodeModHostV04Pre};
 /// `on-event-v04`: `(event) -> ()`.
 pub(super) type EventV04Func = wasmtime::component::TypedFunc<(events_v04::EventV04,), ()>;
 
+/// `on-render-camera-frame`: `(event) -> ()`.
+pub(super) type RenderCameraFrameFunc =
+    wasmtime::component::TypedFunc<(vfx_render_v04::RenderCameraFrameEvent,), ()>;
+
 /// `on-motion-prepare`: `(dt, frames) -> motion-outs`.
 pub(super) type MotionPrepareFunc = wasmtime::component::TypedFunc<
     (f32, Vec<motion_types::ActorFrameIn>),
@@ -2494,6 +2498,42 @@ impl vfx_render_v04::Host for Data {
             max_texture_dim: caps.max_texture_dim,
         }
     }
+
+    fn capture_render_camera(
+        &mut self,
+        cam_handle: u64,
+        spec: vfx_render_v04::CameraCaptureSpec,
+    ) -> Result<u64, types::Error> {
+        self.v04_claim_stage("vfx-render-v04", "render.rtt")?;
+        let token = HandleToken::new(cam_handle)
+            .ok_or_else(|| invalid_arg("cam-handle must be a non-zero render-camera handle"))?;
+        let domain = crate::phase3c::CameraCaptureSpec {
+            max_width: spec.max_width,
+            max_height: spec.max_height,
+            jpeg_quality: spec.jpeg_quality,
+        };
+        let validated =
+            crate::phase3c::validate_camera_capture_spec(&domain).map_err(invalid_arg)?;
+        let owner = self.scope.owner.clone();
+        let mut state = self.scope.state();
+        state.drain_finished_phase2a_handles();
+        state
+            .handles()
+            .get(&owner, token, HandleKind::RenderCamera)
+            .map_err(handle_error)?;
+        let request_id = state
+            .reserve_camera_capture(&owner, std::time::Instant::now())
+            .map_err(failed)?;
+        state.record_phase3c_command(
+            &owner,
+            crate::phase3c::Phase3cCommand::CaptureRenderCamera {
+                request_id,
+                cam_token: token,
+                spec: validated,
+            },
+        );
+        Ok(request_id)
+    }
 }
 
 impl anim_ik_v04::Host for Data {
@@ -3088,6 +3128,19 @@ pub(super) fn to_wit_coop_revive_event(event: crate::phase2c::CoopReviveEvent) -
     }
 }
 
+pub(super) fn to_wit_render_camera_frame(
+    event: &crate::phase3c::RenderCameraFrameEvent,
+) -> vfx_render_v04::RenderCameraFrameEvent {
+    vfx_render_v04::RenderCameraFrameEvent {
+        request_id: event.request_id,
+        cam_handle: event.cam_handle,
+        width: event.width,
+        height: event.height,
+        jpeg_bytes: event.jpeg_bytes.clone(),
+        error: event.error.clone(),
+    }
+}
+
 impl content_v04::Host for Data {
     /// `content.define-perk` with a picture, requirements and "only in co-op" (#6540).
     /// The stage, permission, quota and validation are 0.2's `define-perk`'s.
@@ -3355,6 +3408,189 @@ function-prefix = "VfsCfg_"
         );
         assert_eq!(
             vfs_config::Host::list_files(data, String::new(), false)
+                .unwrap_err()
+                .code,
+            ErrorCode::Denied
+        );
+    }
+
+    #[test]
+    fn capture_render_camera_checks_permission_ownership_bounds_and_limits() {
+        use crate::modifiers::OwnerScope;
+        use crate::phase3c::{Phase3cAction, Phase3cCommand, Phase3cHost};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct CapturePhase3cHost {
+            actions: Mutex<Vec<Phase3cAction>>,
+            in_flight: Mutex<usize>,
+        }
+
+        impl Phase3cHost for CapturePhase3cHost {
+            fn apply_actions(&self, actions: &[Phase3cAction]) {
+                let mut log = self.actions.lock().unwrap();
+                for a in actions {
+                    if let Phase3cAction::Command {
+                        command: Phase3cCommand::CaptureRenderCamera { .. },
+                        ..
+                    } = a
+                    {
+                        *self.in_flight.lock().unwrap() += 1;
+                    }
+                }
+                log.extend_from_slice(actions);
+            }
+
+            fn in_flight_camera_captures(&self, _owner: &OwnerScope) -> usize {
+                *self.in_flight.lock().unwrap()
+            }
+        }
+
+        let manifest = crate::Manifest::parse(
+            r#"
+id = "rtt-cap-test"
+name = "RTT Capture Test"
+version = "1.0.0"
+api = "0.4"
+component = "mod.wasm"
+authors = ["Test"]
+license = "MIT"
+description = "Synthetic test"
+permissions = ["render.rtt"]
+function-prefix = "RttCap_"
+"#,
+        )
+        .unwrap();
+        let component = super::super::tests::fixture("", "", "", "", "");
+        let p3c = Arc::new(CapturePhase3cHost::default());
+        let mut h = super::super::tests::host();
+        h.set_phase3c_host(p3c.clone()).unwrap();
+        h.load(&manifest, &component).unwrap();
+        let mut tier = h.mods[0].gameplay.take().unwrap();
+        let data = tier.store.data_mut();
+
+        // Zero handle or non-owned handle is rejected.
+        let valid_spec = vfx_render_v04::CameraCaptureSpec {
+            max_width: 480,
+            max_height: 270,
+            jpeg_quality: 75,
+        };
+        assert_eq!(
+            vfx_render_v04::Host::capture_render_camera(data, 0, valid_spec)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidArg
+        );
+        assert_eq!(
+            vfx_render_v04::Host::capture_render_camera(data, 9999, valid_spec)
+                .unwrap_err()
+                .code,
+            ErrorCode::NotFound
+        );
+
+        // Allocate an owned RenderCamera handle via the 0.3 render-fx host.
+        let owner = data.scope.owner.clone();
+        let cam_tok = data
+            .scope
+            .state()
+            .insert_handle(
+                &owner,
+                OwnedResource::new(HandleKind::RenderCamera, 0),
+                std::collections::BTreeSet::new(),
+            )
+            .unwrap();
+
+        // Invalid quality and too-small dimensions are rejected.
+        assert_eq!(
+            vfx_render_v04::Host::capture_render_camera(
+                data,
+                cam_tok.get(),
+                vfx_render_v04::CameraCaptureSpec {
+                    max_width: 480,
+                    max_height: 270,
+                    jpeg_quality: 20,
+                }
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::InvalidArg
+        );
+        assert_eq!(
+            vfx_render_v04::Host::capture_render_camera(
+                data,
+                cam_tok.get(),
+                vfx_render_v04::CameraCaptureSpec {
+                    max_width: 8,
+                    max_height: 270,
+                    jpeg_quality: 75,
+                }
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::InvalidArg
+        );
+
+        // Oversized dimensions clamp to 640x360 and emit CaptureRenderCamera.
+        let r1 = vfx_render_v04::Host::capture_render_camera(
+            data,
+            cam_tok.get(),
+            vfx_render_v04::CameraCaptureSpec {
+                max_width: 1920,
+                max_height: 1080,
+                jpeg_quality: 0,
+            },
+        )
+        .unwrap();
+        let r2 = vfx_render_v04::Host::capture_render_camera(data, cam_tok.get(), valid_spec)
+            .unwrap();
+        assert_eq!(r1, 1);
+        assert_eq!(r2, 2);
+
+        // 3rd simultaneous in-flight capture is rejected (cap = 2).
+        assert_eq!(
+            vfx_render_v04::Host::capture_render_camera(data, cam_tok.get(), valid_spec)
+                .unwrap_err()
+                .code,
+            ErrorCode::Failed
+        );
+
+        // Once in-flight drains, requests resume until the 15/sec rate cap trips.
+        *p3c.in_flight.lock().unwrap() = 0;
+        for _ in 2..crate::phase3c::MAX_CAMERA_CAPTURES_PER_SEC_PER_MOD {
+            assert!(
+                vfx_render_v04::Host::capture_render_camera(data, cam_tok.get(), valid_spec)
+                    .is_ok()
+            );
+            *p3c.in_flight.lock().unwrap() = 0;
+        }
+        assert_eq!(
+            vfx_render_v04::Host::capture_render_camera(data, cam_tok.get(), valid_spec)
+                .unwrap_err()
+                .code,
+            ErrorCode::Failed
+        );
+
+        // Verify clamped spec on first recorded action.
+        let actions = p3c.actions.lock().unwrap();
+        assert!(matches!(
+            &actions[0],
+            Phase3cAction::Command {
+                command: Phase3cCommand::CaptureRenderCamera {
+                    request_id: 1,
+                    cam_token,
+                    spec,
+                },
+                ..
+            } if *cam_token == cam_tok
+                && spec.max_width == 640
+                && spec.max_height == 360
+                && spec.jpeg_quality == 75
+        ));
+
+        // Permission check denies without render.rtt.
+        data.permissions.clear();
+        assert_eq!(
+            vfx_render_v04::Host::capture_render_camera(data, cam_tok.get(), valid_spec)
                 .unwrap_err()
                 .code,
             ErrorCode::Denied

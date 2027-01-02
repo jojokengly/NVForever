@@ -11,15 +11,16 @@ use nvforever_codemod::v02::weather_sky::Rgb;
 use nvforever_codemod::v031::BodyVisibility;
 use nvforever_codemod::v04::{
     anim_ik_v04, camera_cinematic, combat_vats, dialogue_v04, events_v04, external_bridge,
-    forms_v04, procedural_gfx, radio_audio, vfx_render_v04, world_builder_v04, world_destruct, ActorCue,
-    BatchInstance, BlitOp, CameraKeyframe, CanvasOp, CellDefSpec, CircleOp, CutsceneSpec,
-    CutsceneState, DebrisSpec, DestructTarget, DestructibleSpec, DialogueChoiceSpec,
-    DialogueCloseReason, DialogueLayout, DialogueSceneSpec, DialogueStageSpec, EventV04,
-    EventV04Kind, FractureStage, HeightfieldSpec, HttpHeader, HttpMethod, HttpRequestSpec,
-    LightingVolumeShape, LightingVolumeSpec, LineOp, MusicStem, MusicStemsSpec, ProceduralMeshSpec,
-    ProxyShape, RadioStationSpec, RadioTrack, RadioTransmitter, RectOp, ReflectionProbeSpec, Rgba8,
-    RigProxySpec, StaticBatchSpec, StaticChunkSpec, SubtitleCue, TextOp, TextureBindTarget,
-    VatsPartSpec, VatsTarget, Vec2, WorldspaceSpec, WsMessage,
+    forms_v04, procedural_gfx, radio_audio, vfx_render_v04, world_builder_v04, world_destruct,
+    ActorCue, BatchInstance, BlitOp, CameraCaptureSpec, CameraKeyframe, CanvasOp, CellDefSpec,
+    CircleOp, CutsceneSpec, CutsceneState, DebrisSpec, DestructTarget, DestructibleSpec,
+    DialogueChoiceSpec, DialogueCloseReason, DialogueLayout, DialogueSceneSpec, DialogueStageSpec,
+    EventV04, EventV04Kind, FractureStage, HeightfieldSpec, HttpHeader, HttpMethod,
+    HttpRequestSpec, LightingVolumeShape, LightingVolumeSpec, LineOp, MusicStem, MusicStemsSpec,
+    ProceduralMeshSpec, ProxyShape, RadioStationSpec, RadioTrack, RadioTransmitter, RectOp,
+    ReflectionProbeSpec, RenderCameraFrameEvent, Rgba8, RigProxySpec, StaticBatchSpec,
+    StaticChunkSpec, SubtitleCue, TextOp, TextureBindTarget, VatsPartSpec, VatsTarget, Vec2,
+    WorldspaceSpec, WsMessage,
 };
 
 fn ok_u64(_lua: &Lua, v: u64) -> Result<MultiValue> {
@@ -1129,6 +1130,52 @@ fn install_vfx_render_v04(lua: &Lua, nvf: &Table) -> Result<()> {
             Ok(t)
         })?,
     )?;
+    m.set(
+        "capture_render_camera",
+        lua.create_function(|lua, (cam_val, spec): (Value, Option<Table>)| {
+            let cam_handle = match cam_val {
+                Value::UserData(_) => {
+                    let h = crate::api_v03::extract_render_fx_handle(&cam_val)?;
+                    if h.kind != nvforever_codemod::v03::render_fx::RenderFxHandleKind::RenderCamera
+                    {
+                        return Err(Error::runtime(
+                            "cam_handle must be a render-camera handle",
+                        ));
+                    }
+                    h.token
+                }
+                Value::Integer(i) => u64::try_from(i128::from(i)).map_err(|_| {
+                    Error::runtime("cam_handle must be a valid non-negative integer handle")
+                })?,
+                Value::Number(n) => parse_u64_arg(n, "cam_handle")?,
+                _ => {
+                    return Err(Error::runtime(
+                        "cam_handle must be a render-camera handle or integer token",
+                    ));
+                }
+            };
+            let s = if let Some(t) = spec {
+                let jpeg_quality = match opt_u32(&t, "jpeg_quality")? {
+                    None => 75u8,
+                    Some(q) => u8::try_from(q).map_err(|_| {
+                        Error::runtime("jpeg_quality must be in 0..=255")
+                    })?,
+                };
+                CameraCaptureSpec {
+                    max_width: opt_u32(&t, "max_width")?.unwrap_or(0),
+                    max_height: opt_u32(&t, "max_height")?.unwrap_or(0),
+                    jpeg_quality,
+                }
+            } else {
+                CameraCaptureSpec {
+                    max_width: 0,
+                    max_height: 0,
+                    jpeg_quality: 75,
+                }
+            };
+            map_u64(lua, vfx_render_v04::capture_render_camera(cam_handle, s))
+        })?,
+    )?;
     nvf.set("vfx_render_v04", m)?;
     Ok(())
 }
@@ -1610,6 +1657,20 @@ pub fn coop_revive_event_to_lua(lua: &Lua, event: nvforever_codemod::v04::CoopRe
             t.set("kind", "revived")?;
             t.set("by_peer", e.by_peer)?;
         }
+    }
+    Ok(t)
+}
+
+/// Completed RTT camera capture frame passed to Luau's `on_render_camera_frame(e)`.
+pub fn render_camera_frame_to_lua(lua: &Lua, e: RenderCameraFrameEvent) -> Result<Table> {
+    let t = lua.create_table()?;
+    t.set("request_id", e.request_id as f64)?;
+    t.set("cam_handle", e.cam_handle as f64)?;
+    t.set("width", e.width)?;
+    t.set("height", e.height)?;
+    t.set("jpeg_bytes", lua.create_string(&e.jpeg_bytes)?)?;
+    if let Some(err) = e.error {
+        t.set("error", err)?;
     }
     Ok(t)
 }

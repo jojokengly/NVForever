@@ -267,6 +267,7 @@ pub(super) enum GuestCall<'a> {
     EventV031(super::v031::events_v031::ExtensionEvent),
     EventV04(super::v04::events_v04::EventV04),
     CoopReviveEvent(super::v04::coop_revive_v04::CoopReviveEvent),
+    RenderCameraFrame(super::v04::vfx_render_v04::RenderCameraFrameEvent),
     SecondAction(u32),
     PreDamage(
         super::v02::combat_pipeline::PreDamageEvent,
@@ -377,6 +378,11 @@ impl GuestCall<'_> {
             }
             Self::CoopReviveEvent(event) => {
                 if let Some(f) = tier.on_coop_revive_event {
+                    f.call_async(&mut tier.store, (event,)).await?;
+                }
+            }
+            Self::RenderCameraFrame(event) => {
+                if let Some(f) = tier.on_render_camera_frame {
                     f.call_async(&mut tier.store, (event,)).await?;
                 }
             }

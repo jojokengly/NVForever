@@ -198,7 +198,7 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     v03(
         "render.rtt",
         "Create render-to-texture cameras and bind their images",
-        &["render-fx", "render-ext"],
+        &["render-fx", "render-ext", "vfx-render-v04"],
     ),
     v03(
         "render.material",
@@ -666,6 +666,7 @@ pub(crate) fn import_any_permissions(
         "vfx-render-v04" => match function {
             Some("register-reflection-probe") => &["render.material"],
             Some("texture-capabilities") => &["assets.preload", "vfx.draw", "render.material"],
+            Some("capture-render-camera") => &["render.rtt"],
             _ => &["vfx.draw"],
         },
         "anim-ik-v04" => match function {
@@ -952,6 +953,14 @@ mod tests {
             import_permission("external-bridge", Some("telemetry-broadcast")),
             Some("net.localhost")
         );
+        assert_eq!(
+            import_permission("vfx-render-v04", Some("capture-render-camera")),
+            Some("render.rtt")
+        );
+        assert!(capability("render.rtt")
+            .unwrap()
+            .interfaces
+            .contains(&"vfx-render-v04"));
         assert_eq!(
             import_rule(ApiVersion::V04, (0, 4, 0), "motion-types").unwrap(),
             ImportRule::Ungated
