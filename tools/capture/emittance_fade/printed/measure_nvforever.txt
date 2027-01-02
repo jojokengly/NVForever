@@ -1,0 +1,5 @@
+nvf-urban-base   lamp head (110, 105, 117)  beam ( 29,  26,  31)  wall ( 55,  49,  53)
+nvf-urban-L2     lamp head ( 24,  23,  26)  beam (  1,   1,   4)  wall ( 45,  41,  45)
+nvf-beam-after   lamp head (100,  94, 103)  beam ( 21,  19,  24)  wall ( 55,  49,  53)
+nvf-beam-after-L2 lamp head ( 91,  84,  92)  beam ( 21,  19,  24)  wall ( 45,  41,  45)
+nvf-beam-after-L5 lamp head ( 48,  56, 101)  beam (  5,   7,  24)  wall ( 47,  44,  53)

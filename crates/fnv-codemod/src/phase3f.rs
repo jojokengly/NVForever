@@ -3,7 +3,7 @@
 
 use crate::modifiers::OwnerScope;
 use crate::owned_handles::HandleToken;
-use crate::phase2a::validate_asset_path;
+use crate::phase2a::{validate_asset_path, validate_model_asset_path};
 use crate::phase2b1::{Rgba, TextAlign};
 use crate::ScopeEvent;
 
@@ -714,7 +714,7 @@ pub fn validate_widget_spec(spec: &UiWidgetSpec) -> Result<UiWidgetSpec, String>
         }
         UiWidgetKind::Preview3d(p) => {
             let (base_path, _framing) = split_preview_asset_path(&p.asset_path)?;
-            validate_asset_path(base_path, &[".glb", ".gltf"], false, "preview-3d.asset-path")?;
+            validate_model_asset_path(base_path, &[".glb", ".gltf"], false, "preview-3d.asset-path")?;
             if !(MIN_PREVIEW_PX..=MAX_PREVIEW_PX).contains(&p.width_px)
                 || !(MIN_PREVIEW_PX..=MAX_PREVIEW_PX).contains(&p.height_px)
             {
@@ -913,5 +913,25 @@ mod preview_framing_tests {
         assert_eq!(p.asset_path, "assets/meshes/x.glb?focus_node=trunk");
         assert!(validate_widget_spec(&mk("../x.glb?focus_node=trunk")).is_err());
         assert!(validate_widget_spec(&mk("assets/meshes/x.glb?nope=1")).is_err());
+
+        // #8779: game:/ .nif allowed on api >= 0.4.1, refused below, package .nif still refused.
+        assert!(crate::phase2a::with_asset_api(crate::ApiVersion::V041, || {
+            validate_widget_spec(&mk("game:/meshes/synthetic_prop.nif"))
+        })
+        .is_ok());
+        assert!(crate::phase2a::with_asset_api(crate::ApiVersion::V041, || {
+            validate_widget_spec(&mk("game:/meshes/synthetic_prop.nif?focus_node=trunk"))
+        })
+        .is_ok());
+        assert!(crate::phase2a::with_asset_api(crate::ApiVersion::V04, || {
+            validate_widget_spec(&mk("game:/meshes/synthetic_prop.nif"))
+        })
+        .unwrap_err()
+        .contains("0.4.1"));
+        assert!(validate_widget_spec(&mk("assets/meshes/synthetic_prop.nif")).is_err());
+        assert!(crate::phase2a::with_asset_api(crate::ApiVersion::V041, || {
+            validate_widget_spec(&mk("game:/../escape.nif"))
+        })
+        .is_err());
     }
 }
