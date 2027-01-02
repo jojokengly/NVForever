@@ -421,12 +421,16 @@ pub type NoteNow = fn(&World) -> Option<String>;
 pub type ChoiceAction = fn(&str) -> bool;
 
 /// How a list shows its choices and which it holds out of reach (module notes); a list
-/// without them shows every choice by its name, every one in reach, none an action.
+/// without them shows every choice by its name, every one in reach, none an action, and
+/// accepts no typed text.
 #[derive(Clone, Copy, Default)]
 pub struct ChoiceLooks {
     pub label: Option<ChoiceLabel>,
     pub unavailable: Option<ChoiceUnavailable>,
     pub action: Option<ChoiceAction>,
+    /// Whether the list row also accepts a typed value directly on the settings page
+    /// ([`set_choice_typed`]).
+    pub typed: bool,
 }
 
 /// The switches in the registry's order: by group, each group in the order its switches
@@ -560,6 +564,12 @@ impl Settings {
     /// holds none out of reach).
     pub fn choice_unavailable(&self, world: &World, i: usize, name: &str) -> Option<String> {
         (self.choice_looks(i)?.unavailable?)(world, name)
+    }
+
+    /// Whether list row `i` accepts a typed value directly on the settings page
+    /// ([`set_choice_typed`]).
+    pub fn choice_typed(&self, i: usize) -> bool {
+        self.choice_looks(i).is_some_and(|l| l.typed)
     }
 
     /// The older INI key list row `i` reads when the INI lacks its own ([`set_older_key`]).
@@ -772,6 +782,14 @@ pub fn set_choice_unavailable(app: &mut App, key: &'static str, unavailable: Cho
 pub fn set_choice_action(app: &mut App, key: &'static str, action: ChoiceAction) {
     app.init_resource::<Settings>();
     choice_looks_mut(&mut app.world_mut().resource_mut::<Settings>(), key).action = Some(action);
+}
+
+/// Let list `key` accept a typed value directly on the settings page in addition to its
+/// dropdown presets [design]: typed text is passed through [`pick`], which parses and applies
+/// it (e.g. an exact numeric FPS limit on `frame-cap`).
+pub fn set_choice_typed(app: &mut App, key: &'static str) {
+    app.init_resource::<Settings>();
+    choice_looks_mut(&mut app.world_mut().resource_mut::<Settings>(), key).typed = true;
 }
 
 fn choice_looks_mut<'a>(settings: &'a mut Settings, key: &'static str) -> &'a mut ChoiceLooks {
