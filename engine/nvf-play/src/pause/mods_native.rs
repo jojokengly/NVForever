@@ -8836,8 +8836,10 @@ mod tests {
         // 1. Truncated focused row in forced 2-col mode shows full untruncated "{title}: {value}" in footer.
         let long_title = "Extraordinarily Long Power Armor Backpack Visibility Setting Name";
         let long_val = "Power Armor Only (Auto)";
-        let mut st = NativeMcmState::default();
-        st.layout_mode = NativeMcmLayout::TwoColumn;
+        let mut st = NativeMcmState {
+            layout_mode: NativeMcmLayout::TwoColumn,
+            ..Default::default()
+        };
         st.legacy_snapshot.columns = 2;
         st.legacy_snapshot.info_text = "Mod footer description.".into();
         st.legacy_snapshot.mods.push(LegacyMcmMod {
