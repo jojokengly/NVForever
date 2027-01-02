@@ -40,7 +40,7 @@ class McpServerTests(unittest.TestCase):
     def test_list_wit_interfaces_parses_live_repo(self) -> None:
         res = mcp_server.tool_list_wit_interfaces({})
         versions = {entry["api_version"] for entry in res["wit_files"]}
-        self.assertEqual(versions, {"0.1", "0.2", "0.3", "0.3.1", "0.4", "0.5"})
+        self.assertEqual(versions, {"0.1", "0.2", "0.3", "0.3.1", "0.4", "0.4.1", "0.5"})
         patch = mcp_server.tool_list_wit_interfaces({"version": "0.3.1"})["wit_files"][0]
         render_fx = next(i for i in patch["interfaces"] if i["name"] == "render-fx")
         self.assertEqual(patch["package"], "nvforever:api@0.3.0")
@@ -193,13 +193,13 @@ class McpServerTests(unittest.TestCase):
                 f'script-permissions = {json.dumps(tokens)}\n'
             )
 
-        for api in ("0.1", "0.2", "0.3", "0.3.1", "0.4", "0.5"):
+        for api in ("0.1", "0.2", "0.3", "0.3.1", "0.4", "0.4.1", "0.5"):
             with self.subTest(api=api):
                 rejected = mcp_server.tool_validate_mod_manifest(
                     {"manifest_toml": manifest(api, ["render.shader"])}
                 )
-                self.assertEqual(rejected["valid"], api in ("0.3.1", "0.4", "0.5"), rejected)
-                if api not in ("0.3.1", "0.4", "0.5"):
+                self.assertEqual(rejected["valid"], api in ("0.3.1", "0.4", "0.4.1", "0.5"), rejected)
+                if api not in ("0.3.1", "0.4", "0.4.1", "0.5"):
                     errors = "\n".join(rejected["errors"])
                     self.assertIn("render.shader", errors)
                     self.assertIn("not available", errors)
@@ -207,7 +207,7 @@ class McpServerTests(unittest.TestCase):
                     result = mcp_server.tool_validate_mod_manifest(
                         {"manifest_toml": manifest(api, [token])}
                     )
-                    self.assertEqual(result["valid"], api in ("0.3", "0.3.1", "0.4", "0.5"), result)
+                    self.assertEqual(result["valid"], api in ("0.3", "0.3.1", "0.4", "0.4.1", "0.5"), result)
 
         self.assertEqual(
             mcp_server.capabilities_for_api("0.3.1"),
@@ -218,6 +218,28 @@ class McpServerTests(unittest.TestCase):
             "params": {"name": "validate_post_wgsl", "arguments": {"wgsl_source": "anything"}},
         })
         self.assertEqual(unavailable["error"]["code"], -32601)
+
+    def test_manifests_for_0_4_0_4_1_and_0_5_are_all_accepted(self) -> None:
+        def manifest(api: str) -> str:
+            return (
+                'id = "compat-mod"\nname = "Compat Mod"\nversion = "1.0.0"\n'
+                f'api = "{api}"\nruntime = "luau"\nscripts = ["main.luau"]\n'
+                'authors = ["Test"]\nlicense = "MIT"\ndescription = "Synthetic"\n'
+                'function-prefix = "Compat_"\n'
+                'permissions = ["anim.pose"]\nscript-permissions = ["anim.pose"]\n'
+            )
+
+        for api in ("0.4", "0.4.1", "0.5"):
+            with self.subTest(api=api):
+                self.assertIn(api, mcp_server.API_VERSIONS)
+                result = mcp_server.tool_validate_mod_manifest({"manifest_toml": manifest(api)})
+                self.assertTrue(result["valid"], result)
+        self.assertEqual(
+            mcp_server.capabilities_for_api("0.4.1"), mcp_server.capabilities_for_api("0.4")
+        )
+        self.assertIn("0.4.1", mcp_server.WIT_V04_APIS)
+        wit = mcp_server.tool_list_wit_interfaces({"version": "0.4.1"})["wit_files"]
+        self.assertTrue(wit and all(e["api_version"] == "0.4.1" for e in wit))
 
     def test_shader_requirement_is_refused_without_a_grant(self) -> None:
         package = mcp_server.tool_scaffold_codemod({"id": "reserved-mod", "api": "0.3.1", "lang": "luau"})
@@ -237,9 +259,10 @@ class McpServerTests(unittest.TestCase):
             "0.3": "use nvforever_codemod::{export_codemod_v03, v03::CodeModV03};",
             "0.3.1": "use nvforever_codemod::{export_codemod_v03, v03::CodeModV03};",
             "0.4": "use nvforever_codemod::{export_codemod_v04, v04::CodeModV04};",
+            "0.4.1": "use nvforever_codemod::{export_codemod_v04, v04::CodeModV04};",
             "0.5": "use nvforever_codemod::{export_codemod_v04, v05::CodeModV04};",
         }
-        for api in ("0.1", "0.2", "0.3", "0.3.1", "0.4", "0.5"):
+        for api in ("0.1", "0.2", "0.3", "0.3.1", "0.4", "0.4.1", "0.5"):
             for lang in ("luau", "rust"):
                 res = mcp_server.tool_scaffold_codemod(
                     {"id": "starter-mod", "name": "Starter Mod", "api": api, "lang": lang}
@@ -251,7 +274,7 @@ class McpServerTests(unittest.TestCase):
                 self.assertTrue(check["valid"], f"failed for {api}/{lang}: {check}")
                 if lang == "rust":
                     self.assertIn(expected_rust_imports[api], res["files"]["src/lib.rs"])
-                    if api == "0.4":
+                    if api in ("0.4", "0.4.1"):
                         self.assertIn('features = ["v04"]', res["files"]["Cargo.toml"])
                     elif api == "0.5":
                         self.assertIn('features = ["v05"]', res["files"]["Cargo.toml"])

@@ -1,0 +1,15 @@
+[[scenario]]
+name = "script-weapon-anims-npc"
+source = "#2272 (docs/spec-notes/weapon-stat-bridge.md §4): an NPC fires and reloads with the clips of the type a script gave its weapon"
+note = "Chet is given a 10mm pistol and set on the player; a script makes the pistol a rifle (type 5) with the ReloadA and AttackRight animations in the fight. He takes it up again and shoots and reloads with the rifle's clips from then on"
+areas = ["combat", "scripts", "actors"]
+paths = ["engine/nvforever/src/weapon_anims.rs", "engine/nvforever/src/attack_anims.rs", "crates/fnv-game/src/weapon_stats.rs", "engine/nvf-play/src/combat/script_weapon_stats.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_CONSOLE = "18:SetWeaponType 5 Weap10mmPistol;18.5:close", NVF_PLAY_TEST_SCRIPT = "7:call:GSChetRef:AddItem:Weap10mmPistol:1,7.5:call:GSChetRef:EquipItem:Weap10mmPistol,8:combat:GSChetRef:player" }
+args = ["--cell", "GSGeneralStore", "--play", "--hour", "12", "--no-voice"]
+run_seconds = 45
+expect = [
+  { re = 'attack anims: 00104C79 plays \S+\\1hpattack', min = 1, label = "the pistol's shots at first" },
+  { re = 'attack anims: 00104C79 takes the 2hr clips a script gave its weapon', min = 1, label = "the clips' times are looked up again" },
+  { re = 'attack anims: 00104C79 plays \S+\\2hrattack', min = 1, label = "the rifle's shots after" },
+  { re = 'attack anims: 00104C79 plays \S+\\2hrreload', min = 1, label = "and its reload" },
+]

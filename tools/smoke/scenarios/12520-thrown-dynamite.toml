@@ -18,3 +18,6 @@ expect = [
   { gap = ["combat: WeapNVDynamite winds up", "player First rig weapon particles: [\"##PCloud01\"] on"], range = [0.5, 1.5], label = "the fuse lights about 1 s into the throw clip (its EmitterActive key)" },
 ]
 order = [["combat: WeapNVDynamite winds up", "starts at the pull", "player First rig weapon particles: [\"##PCloud01\"] on", "player First rig weapon particles: off"]]
+forbid = [
+  { re = 'combat: .*\bNaN\b', label = "no throw, hit or blast at a place that is no number (#10431)" },
+]

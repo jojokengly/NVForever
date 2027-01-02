@@ -20,7 +20,7 @@ use fnv_bsa::{Archive, ArchiveFile, BsaError, FileRecord, FolderRecord, Header, 
 use std::collections::HashMap;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 /// What every [`Vfs`] of the process has read so far (issue #2407): files, stored bytes,
@@ -56,6 +56,29 @@ static QUEUED_NS: AtomicU64 = AtomicU64::new(0);
 /// The process's [`ReadStats`] so far.
 pub fn read_stats() -> ReadStats {
     ReadStats { files: FILES.load(Ordering::Relaxed), bytes: BYTES.load(Ordering::Relaxed), read_ns: READ_NS.load(Ordering::Relaxed), queued_ns: QUEUED_NS.load(Ordering::Relaxed) }
+}
+
+static READING: AtomicU32 = AtomicU32::new(0);
+
+/// Files being read from disk now, by any thread (the stall watch, #9254).
+pub fn reads_under_way() -> u32 {
+    READING.load(Ordering::Relaxed)
+}
+
+/// One of [`reads_under_way`] until it is dropped.
+struct Reading;
+
+impl Reading {
+    fn start() -> Reading {
+        READING.fetch_add(1, Ordering::Relaxed);
+        Reading
+    }
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        READING.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 fn count_read(bytes: usize, queued: std::time::Duration, read: std::time::Duration) {
@@ -265,6 +288,7 @@ impl MountedArchive {
     /// Elsewhere the lock covers only the seek and read of the stored bytes; inflating happens
     /// after it is let go, so readers do not queue behind each other's decompression (#997).
     fn read_stored(&self, record: &FileRecord) -> Result<StoredBlock, BsaError> {
+        let _reading = Reading::start();
         let asked = std::time::Instant::now();
         #[cfg(any(windows, unix))]
         let (got, stored) = (asked, self.file.read_stored_at(&self.header, self.file_len, record));
@@ -281,6 +305,7 @@ impl MountedArchive {
     /// Up to `limit` decoded bytes of `record`, read as [`Self::read_stored`] reads; counted
     /// in [`read_stats`] by the bytes read from the archive when it succeeds.
     fn read_prefix(&self, record: &FileRecord, limit: usize) -> Result<Vec<u8>, BsaError> {
+        let _reading = Reading::start();
         let asked = std::time::Instant::now();
         #[cfg(any(windows, unix))]
         let (got, read) = (asked, self.file.read_prefix_at(&self.header, self.file_len, record, limit));
@@ -299,6 +324,7 @@ impl MountedArchive {
     /// as [`Self::read_stored`] reads; counted in [`read_stats`] by the bytes read from the
     /// archive when it succeeds.
     fn read_range(&self, record: &FileRecord, offset: u64, len: usize) -> Result<fnv_bsa::RangeRead, BsaError> {
+        let _reading = Reading::start();
         let asked = std::time::Instant::now();
         #[cfg(any(windows, unix))]
         let (got, read) = (asked, self.file.read_range_at(&self.header, self.file_len, record, offset, len));
@@ -350,6 +376,8 @@ pub struct Vfs {
     /// broken mod must not stop the game). Kept so a caller whose log is not up yet can
     /// report them later.
     skipped: Vec<(String, String)>,
+    /// What each of `skipped` was, in the same order ([`Vfs::skipped_lines`], #9486).
+    skipped_from: Vec<SkippedFrom>,
     /// Archives that cannot be opened or whose tables are damaged ([`fnv_bsa::check`]),
     /// with why. The game will not start with one (engine `main.rs`); tools go on with
     /// what reads.
@@ -529,15 +557,21 @@ impl Vfs {
             under_loose: HashMap::new(),
             by_hash: HashMap::new(),
             skipped: Vec::new(),
+            skipped_from: Vec::new(),
             broken: Vec::new(),
         };
         for (name, file) in archives {
+            // An empty name is no archive: it is never tried (#9486).
+            if name.trim().is_empty() {
+                continue;
+            }
             // A bad or wrong-version archive is skipped; the others still load.
             let mut a = match Archive::open(file) {
                 Ok(a) => a,
                 Err(e) => {
                     tracing::warn!(archive = %name, path = %file.display(), error = %e, "archive skipped: cannot be read");
                     vfs.skipped.push((name.clone(), e.to_string()));
+                    vfs.skipped_from.push(SkippedFrom::Archive(file.display().to_string()));
                     vfs.broken.push((name.clone(), e.to_string()));
                     continue;
                 }
@@ -620,7 +654,10 @@ impl Vfs {
     /// first. What could not be read is reported (log line and [`Vfs::skipped`]) here too,
     /// in the order the one-at-a-time walk reported it.
     fn index_loose_layers(&mut self, layers: &[(&Path, &[String])]) {
-        let walked = walk_layers(layers);
+        // An empty root is no folder: it is never walked, so it is neither a layer nor a
+        // skipped entry without a name (#9486; `read_dir("")` fails on Windows).
+        let layers: Vec<(&Path, &[String])> = layers.iter().copied().filter(|(root, _)| !root.as_os_str().is_empty()).collect();
+        let walked = walk_layers(&layers);
         for (&(root, _), walked) in layers.iter().zip(walked) {
             if !self.loose_roots.iter().any(|r| r == root) {
                 self.loose_roots.push(root.to_path_buf());
@@ -628,6 +665,7 @@ impl Vfs {
             for (path, why) in walked.skipped {
                 tracing::warn!(path = %path, error = %why, "loose files skipped: cannot be read");
                 self.skipped.push((path, why));
+                self.skipped_from.push(SkippedFrom::Loose(root.display().to_string()));
             }
             for (key, file) in walked.files {
                 // Plugins and archives at the top level are not part of the asset namespace.
@@ -848,6 +886,19 @@ impl Vfs {
         &self.skipped
     }
 
+    /// [`Vfs::skipped`] as lines a log can show: what each was (an archive, with its file,
+    /// or a folder of loose files, with the layer it is in) and why (#9486).
+    pub fn skipped_lines(&self) -> Vec<String> {
+        self.skipped
+            .iter()
+            .zip(&self.skipped_from)
+            .map(|((name, why), from)| match from {
+                SkippedFrom::Archive(file) => format!("archive {name} ({file}) skipped: cannot be read: {why}"),
+                SkippedFrom::Loose(root) => format!("loose files at {name} (in the folder {root}) skipped: cannot be read: {why}"),
+            })
+            .collect()
+    }
+
     /// Archives that cannot be opened or whose header or tables are damaged: (name, why).
     pub fn broken_archives(&self) -> &[(String, String)] {
         &self.broken
@@ -993,6 +1044,7 @@ impl Vfs {
     }
 
     fn read_loose_range(&self, key: &str, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+        let _reading = Reading::start();
         let t = std::time::Instant::now();
         let bytes = read_physical_range(&self.loose[key], offset, len).map_err(|e| io::Error::new(e.kind(), format!("{key}: {e}")))?;
         count_read(bytes.len(), std::time::Duration::ZERO, t.elapsed());
@@ -1068,6 +1120,7 @@ impl Vfs {
     }
 
     fn read_loose(&self, key: &str) -> std::io::Result<Vec<u8>> {
+        let _reading = Reading::start();
         let t = std::time::Instant::now();
         let bytes = std::fs::read(&self.loose[key]);
         count_read(bytes.as_ref().map_or(0, |b| b.len()), std::time::Duration::ZERO, t.elapsed());
@@ -1079,6 +1132,7 @@ impl Vfs {
     }
 
     fn read_physical_at_most(physical: &Path, key: &str, most: usize) -> io::Result<Vec<u8>> {
+        let _reading = Reading::start();
         let t = std::time::Instant::now();
         let file = std::fs::File::open(physical).and_then(|f| {
             let meta = f.metadata()?;
@@ -1133,6 +1187,79 @@ impl Vfs {
         v.sort();
         v
     }
+
+    /// Iterate normalized paths under `prefix` without cloning the whole index, retaining
+    /// at most `limit` lexicographically smallest entries (comparing `\` as `/` to match
+    /// forward-slash display order) accepted by `accept`.
+    ///
+    /// Once `limit` entries are held, keys at or past the current `limit`-th smallest key
+    /// are skipped before calling `accept`, keeping working memory strictly `O(limit)`.
+    pub fn collect_smallest_paths_slash<V, F>(
+        &self,
+        prefix: &str,
+        limit: usize,
+        mut accept: F,
+    ) -> Vec<V>
+    where
+        F: FnMut(&str) -> Option<V>,
+    {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let mut pre = normalize_cow(prefix).into_owned();
+        if !pre.is_empty() && !pre.ends_with('\\') {
+            pre.push('\\');
+        }
+        let mut best: std::collections::BTreeMap<SlashKey, V> = std::collections::BTreeMap::new();
+        for key in self.index.keys() {
+            if !key.starts_with(&pre) {
+                continue;
+            }
+            if best.len() == limit
+                && best
+                    .last_key_value()
+                    .is_some_and(|(worst, _)| cmp_slash(key, &worst.0) != std::cmp::Ordering::Less)
+            {
+                continue;
+            }
+            let Some(value) = accept(key) else {
+                continue;
+            };
+            best.insert(SlashKey(key.clone()), value);
+            if best.len() > limit {
+                best.pop_last();
+            }
+        }
+        best.into_values().collect()
+    }
+}
+
+fn cmp_slash(a: &str, b: &str) -> std::cmp::Ordering {
+    let ia = a.bytes().map(|c| if c == b'\\' { b'/' } else { c });
+    let ib = b.bytes().map(|c| if c == b'\\' { b'/' } else { c });
+    ia.cmp(ib)
+}
+
+struct SlashKey(String);
+
+impl PartialEq for SlashKey {
+    fn eq(&self, other: &Self) -> bool {
+        cmp_slash(&self.0, &other.0) == std::cmp::Ordering::Equal
+    }
+}
+
+impl Eq for SlashKey {}
+
+impl PartialOrd for SlashKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for SlashKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        cmp_slash(&self.0, &other.0)
+    }
 }
 
 /// A read-only view for one worker. Lookups use the mounted index, including loose
@@ -1152,6 +1279,7 @@ impl IndependentReader<'_> {
     }
 
     fn read_archive(&mut self, archive: usize, folder: usize, file: usize) -> std::io::Result<Vec<u8>> {
+        let _reading = Reading::start();
         let mounted = &self.vfs.archives[archive];
         let reader = self.archives.entry(archive).or_insert_with(|| mounted.reopen());
         let reader = reader.as_mut().map_err(|e| std::io::Error::other(e.to_string()))?;
@@ -1208,6 +1336,15 @@ fn top_archives(dir: &Path) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Where a skipped entry came from ([`Vfs::skipped_lines`]).
+#[derive(Debug, Clone)]
+enum SkippedFrom {
+    /// An archive in the load's list, with the file tried.
+    Archive(String),
+    /// A folder or file under this loose layer's root.
+    Loose(String),
 }
 
 /// What a walk of loose folders found, in the order it met them.
@@ -1344,6 +1481,12 @@ fn walk_layers(layers: &[(&Path, &[String])]) -> Vec<Walked> {
     walked
 }
 
+/// Whether a file or folder name ends in `.mohidden` (case-insensitive; MO2 hidden-file
+/// convention, maintainer decision on #7235, 2026-12-29).
+fn is_mo_hidden(name: &str) -> bool {
+    name.len() >= 9 && name.as_bytes()[name.len() - 9..].eq_ignore_ascii_case(b".mohidden")
+}
+
 /// Note the files of `dir`, whose key is `prefix`, in `out`, and return its folders in the
 /// order the listing gave them, each with whether it was reached through a link.
 fn list_dir(dir: &Path, prefix: &str, out: &mut Walked) -> Vec<(PathBuf, bool)> {
@@ -1363,6 +1506,9 @@ fn list_dir(dir: &Path, prefix: &str, out: &mut Walked) -> Vec<(PathBuf, bool)> 
                 continue;
             }
         };
+        if is_mo_hidden(&e.file_name().to_string_lossy()) {
+            continue;
+        }
         let p = e.path();
         match e.file_type() {
             Ok(t) if t.is_dir() => folders.push((p, false)),
@@ -1441,6 +1587,9 @@ fn archives_recursive(dir: &Path) -> Vec<(String, PathBuf)> {
         for e in rd.flatten() {
             let p = e.path();
             let name = e.file_name().to_string_lossy().into_owned();
+            if is_mo_hidden(&name) {
+                continue;
+            }
             let lower = name.to_ascii_lowercase();
             if p.is_dir() {
                 if lower.starts_with('.') || matches!(lower.as_str(), "fomod" | "meta" | "__macosx" | "docs" | "source") {
@@ -1698,6 +1847,25 @@ mod tests {
         let broken: Vec<&str> = vfs.broken_archives().iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(broken, ["Broken.bsa", "Missing.bsa"]);
         assert!(vfs.broken_archives()[0].1.contains("0 bytes"), "{:?}", vfs.broken_archives());
+        assert!(vfs.exists("meshes/a.nif"));
+        // Each line says what was skipped and its file (#9486).
+        let lines = vfs.skipped_lines();
+        assert!(lines[0].starts_with("archive Broken.bsa (") && lines[0].contains("Broken.bsa) skipped: cannot be read: "), "{lines:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// #9486: an empty archive name or an empty loose root is never tried, so no skipped
+    /// entry without a name; a real unreadable folder is named with its layer.
+    #[test]
+    fn an_empty_archive_name_or_loose_root_is_not_tried() {
+        let dir = std::env::temp_dir().join(format!("nvf-vfs-empty-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Meshes")).unwrap();
+        std::fs::write(dir.join("Meshes/A.nif"), b"loose").unwrap();
+        let vfs = Vfs::open(&dir, &[String::new(), " ".to_string()]).unwrap();
+        assert!(vfs.skipped().is_empty(), "{:?}", vfs.skipped());
+        let vfs = Vfs::open_launcher_mods(&dir, Path::new(""), &[PathBuf::new()], &[] as &[&str]).unwrap();
+        assert!(vfs.skipped().is_empty(), "{:?}", vfs.skipped());
+        assert!(!vfs.loose_roots().iter().any(|r| r.as_os_str().is_empty()));
         assert!(vfs.exists("meshes/a.nif"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -2261,6 +2429,55 @@ mod tests {
         drop(archive);
         drop(vfs);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn mohidden_files_directories_and_archives_are_skipped() {
+        use fnv_bsa::{encode_block, flags, write_archive, WriteFile, WriteFolder};
+        let dir = std::env::temp_dir().join(format!("nvf-vfs-mohidden-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let data = dir.join("Data");
+        let mods = dir.join("mods");
+        let mod_a = mods.join("ModA");
+        std::fs::create_dir_all(data.clone()).unwrap();
+        std::fs::create_dir_all(mod_a.join("meshes")).unwrap();
+        std::fs::create_dir_all(mod_a.join("textures/pack.mohidden")).unwrap();
+        std::fs::create_dir_all(mod_a.join("textures/Pack.MOHIDDEN")).unwrap();
+        std::fs::create_dir_all(mod_a.join("hidden.mohidden")).unwrap();
+        std::fs::write(mod_a.join("meshes/visible.nif"), b"ok").unwrap();
+        std::fs::write(mod_a.join("meshes/hidden.nif.mohidden"), b"no").unwrap();
+        std::fs::write(mod_a.join("textures/pack.mohidden/a.dds"), b"no").unwrap();
+        std::fs::write(mod_a.join("textures/Pack.MOHIDDEN/b.dds"), b"no").unwrap();
+
+        let mk_file = |name: &[u8], body: &[u8]| WriteFile { name: name.to_vec(), size_flag_bits: 0, data: encode_block(body, false, None) };
+        let mut bsa_bytes = Vec::new();
+        let folders = [WriteFolder { name: b"meshes".to_vec(), files: vec![mk_file(b"from_hidden_bsa.nif", b"no")] }];
+        write_archive(&mut bsa_bytes, flags::DIR_NAMES | flags::FILE_NAMES, 0x1, 0, &folders).unwrap();
+        std::fs::write(mod_a.join("hidden.mohidden/ModA.bsa"), &bsa_bytes).unwrap();
+
+        let mut vis_bsa = Vec::new();
+        let vis_folders = [WriteFolder { name: b"meshes".to_vec(), files: vec![mk_file(b"from_visible_bsa.nif", b"ok")] }];
+        write_archive(&mut vis_bsa, flags::DIR_NAMES | flags::FILE_NAMES, 0x1, 0, &vis_folders).unwrap();
+        std::fs::write(mod_a.join("Vis.bsa"), &vis_bsa).unwrap();
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.join("does-not-exist"), mod_a.join("meshes/broken.nif.mohidden")).unwrap();
+
+        let plugins = vec!["ModA.esp".to_string(), "Vis.esp".to_string()];
+        for vfs in [
+            Vfs::open_launcher_mods(&data, &mods, std::slice::from_ref(&mod_a), &plugins).unwrap(),
+            Vfs::open_for_plugins_layered(&data, std::slice::from_ref(&mod_a), &plugins).unwrap(),
+        ] {
+            assert!(vfs.exists("meshes/visible.nif"));
+            assert!(vfs.exists("meshes/from_visible_bsa.nif"));
+            assert!(!vfs.exists("meshes/hidden.nif.mohidden"));
+            assert!(!vfs.exists("meshes/hidden.nif"));
+            assert!(!vfs.exists("textures/pack.mohidden/a.dds"));
+            assert!(!vfs.exists("textures/Pack.MOHIDDEN/b.dds"));
+            assert!(!vfs.exists("meshes/from_hidden_bsa.nif"));
+            assert!(vfs.skipped().is_empty(), "broken .mohidden link should not be reported: {:?}", vfs.skipped_lines());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

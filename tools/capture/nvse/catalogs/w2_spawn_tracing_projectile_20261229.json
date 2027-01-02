@@ -1,0 +1,66 @@
+{
+  "schema": "nvf.nvse.probe.catalog/1",
+  "catalog_id": "w2_spawn_tracing_projectile_20261229",
+  "description": "Capture the returned reference for a non-projectile caller and invalid base kind with both optional flags off.",
+  "game_version": "Fallout: New Vegas 1.4.0.525 (040020D0)",
+  "xnvse_version": "6.4.9",
+  "official_masters": [
+    "FalloutNV.esm",
+    "DeadMoney.esm",
+    "HonestHearts.esm",
+    "OldWorldBlues.esm",
+    "LonesomeRoad.esm",
+    "GunRunnersArsenal.esm",
+    "CaravanPack.esm",
+    "ClassicPack.esm",
+    "MercenaryPack.esm",
+    "TribalPack.esm"
+  ],
+  "extender_versions": {
+    "JIP LN NVSE": "57.30",
+    "JohnnyGuitarNVSE": "5.28",
+    "ShowOffNVSE Plugin": "1.84"
+  },
+  "batches": [
+    {
+      "id": "w2_spawn_tracing_projectile_20261229",
+      "title": "SpawnTracingProjectile",
+      "extender": "JIP LN NVSE 57.30, JohnnyGuitarNVSE 5.28, ShowOffNVSE Plugin 1.84",
+      "required_plugins": [
+        "jip_nvse.dll",
+        "johnnyguitar.dll",
+        "ShowOffNVSE.dll"
+      ],
+      "default_wait_ticks": 1,
+      "probes": [
+        {
+          "id": "proj",
+          "bucket": "A",
+          "extender": "JIP LN NVSE 57.30, JohnnyGuitarNVSE 5.28, ShowOffNVSE Plugin 1.84",
+          "required_plugins": [
+            "jip_nvse.dll",
+            "johnnyguitar.dll",
+            "ShowOffNVSE.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": true,
+          "requires_fixture": false,
+          "requires_isolated_staging": true,
+          "spec_file": "docs/spec-notes/w2-spawn-tracing-projectile.md",
+          "spec_line": 10,
+          "functions_tested": [
+            "SpawnTracingProjectile"
+          ],
+          "claim": "Capture the returned reference for a non-projectile caller and invalid base kind with both optional flags off.",
+          "expected": "PROBE|proj|00000000|",
+          "script_lines": [
+            "ref it = GetFormFromMod \"FalloutNV.esm\" \"00000F\"",
+            "ref p = Player.SpawnTracingProjectile it 0 0",
+            "PrintToConsole \"PROBE|proj|%i|\" p"
+          ]
+        }
+      ]
+    }
+  ]
+}

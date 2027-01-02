@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 struct Scratch(PathBuf);
 impl Scratch {
@@ -146,9 +147,9 @@ fn observer_accepts_only_its_pending_event_and_cleanup_retires_only_its_scene() 
     // This exercises event ownership/state/cleanup, not a GPU or rendered result.
     let dir = Scratch::new();
     let mut world = World::new();
-    let frames = RenderFrames::default();
-    frames.0.store(10, Ordering::Release);
-    world.insert_resource(frames);
+    let clock = FieldClock::<Field>::default();
+    clock.set_frames(10);
+    world.insert_resource(clock);
     let owned = world.spawn(FieldOwned).id();
     let neighbor = world.spawn_empty().id();
     let first = world.spawn(FieldOwned).observe(received).id();
@@ -168,7 +169,7 @@ fn observer_accepts_only_its_pending_event_and_cleanup_retires_only_its_scene() 
     assert!(!world.resource::<Field>().done);
     let second = world.spawn(FieldOwned).observe(received).id();
     world.resource_mut::<Field>().pending = Some(second);
-    world.resource::<RenderFrames>().0.store(20, Ordering::Release);
+    world.resource::<FieldClock<Field>>().set_frames(20);
     world.trigger(ReadbackComplete { entity: second, data: pixels() });
     world.flush();
     assert_eq!(world.resource::<Field>().completed, 2);
@@ -188,7 +189,7 @@ fn foreign_layer_entering_after_second_request_prevents_success_and_survives_cle
     // Valid comparator bytes cannot certify a field with a new foreign owner.
     let dir = Scratch::new();
     let mut world = World::new();
-    world.insert_resource(RenderFrames::default());
+    world.insert_resource(FieldClock::<Field>::default());
     let owned = world.spawn(FieldOwned).id();
     let second = world.spawn(FieldOwned).observe(received).id();
     world.insert_resource(Field {
@@ -282,7 +283,7 @@ fn registered_launcher_child_initializes_actual_field() {
     world.init_resource::<Assets<Image>>();
     world.init_resource::<Assets<Mesh>>();
     world.init_resource::<Assets<NifMaterial>>();
-    world.insert_resource(RenderFrames::default());
+    world.insert_resource(FieldClock::<Field>::default());
     let mut field = Field { started: None, output: None, scene: None, pending: None, completed: 0, after_frame: 0, done: false };
     let result = advance(&mut world, &mut field, Duration::ZERO);
     assert!(result.is_ok(), "actual advance initialization failed: {result:?}");
@@ -314,4 +315,26 @@ fn output_reservation_preserves_legacy_files_and_bounds_collisions() {
     create_file(&other.0.join("bc5-field-output"), b"foreign file").unwrap();
     assert!(new_output(&other.0, 1, 2).is_err());
     assert_eq!(fs::read(other.0.join("bc5-field-output")).unwrap(), b"foreign file");
+}
+
+/// #10533: past the 5 s, no readback is asked for until frames were rendered with the
+/// panels' pipelines ready; at the time limit the field fails and says what was not.
+#[test]
+fn the_readback_waits_for_the_panels_pipelines_up_to_the_limit() {
+    let dir = Scratch::new();
+    let mut world = World::new();
+    world.insert_resource(FieldClock::<Field>::default());
+    let mut field = Field {
+        started: None, output: Some(dir.0.clone()), scene: Some(Scene { entities: Vec::new(), target: Handle::default() }),
+        pending: None, completed: 0, after_frame: 0, done: false,
+    };
+    for secs in [5, 12, 29] {
+        advance(&mut world, &mut field, Duration::from_secs(secs)).unwrap();
+        assert!(field.pending.is_none(), "asked for at {secs} s with no frame ready");
+    }
+    let why = advance(&mut world, &mut field, Duration::from_secs(30)).unwrap_err();
+    assert!(why.starts_with("timeout") && why.contains("pipelines ready"), "{why}");
+    world.resource::<FieldClock<Field>>().set_frames(10);
+    advance(&mut world, &mut field, Duration::from_secs(29)).unwrap();
+    assert!(field.pending.is_some());
 }

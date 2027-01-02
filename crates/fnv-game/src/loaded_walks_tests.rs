@@ -234,6 +234,123 @@ fn effects_sync_takes_the_moved_actors_in_the_loaded_cells_alone() {
     assert!(actors.iter().all(|&r| g.effects_loaded(r)));
 }
 
+fn dice(mut state: u32) -> impl FnMut(usize) -> usize {
+    move |n| {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (state >> 16) as usize % n
+    }
+}
+
+/// How long each quest has waited after a frame, 0 for one whose script ran, is what looking
+/// every running quest and its script up in the data gives: quests with a script, with none,
+/// with one that is not there, and quests the data does not have.
+#[test]
+fn a_frame_runs_the_quests_a_lookup_of_each_finds() {
+    use crate::data::Compiled;
+    use crate::quest::{effective_delay, QuestDef};
+    use fnv_script::{ir::Program, ScriptKind, ScriptUnit, UnitOwner};
+    use std::collections::BTreeMap;
+
+    let (mut data, forms, refs) = fixture(0, 0);
+    let mut draw = dice(5);
+    for i in 0..60u32 {
+        let (q, script) = (FormId(0xA000 + 2 * i), FormId(0xB000 + i));
+        let kind = draw(3);
+        let delay = [None, Some(0.0), Some(0.01), Some(1.0)][draw(4)];
+        data.quests.insert(q, QuestDef { form: q, script: (kind != 0).then_some(script), delay, ..Default::default() });
+        if kind == 2 {
+            let unit = ScriptUnit {
+                plugin: "Walks.esm".into(),
+                owner: UnitOwner::Script { form: script.0 },
+                kind: ScriptKind::Quest,
+                header: Default::default(),
+                variables: Vec::new(),
+                refs: Vec::new(),
+                has_scda: false,
+                bytes: Vec::new(),
+                source: None,
+            };
+            data.scripts.insert(script, data.units.len());
+            data.units.push(Compiled::new(unit, Program::default(), 0));
+        }
+    }
+    let mut g = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
+    for i in 0..125 {
+        g.quests.entry(FormId(0xA000 + i)).or_default();
+    }
+    let (mut ran, mut waiting) = (0, 0);
+    for step in 0..300 {
+        let q = FormId(0xA000 + draw(125) as u32);
+        let s = g.quests.entry(q).or_default();
+        match draw(4) {
+            0 | 1 => s.running = true,
+            2 => s.running = false,
+            _ => s.delay = [None, Some(0.0), Some(0.5), Some(2.0)][draw(4)],
+        }
+        let dt = [0.02, 0.3][draw(2)];
+        let want: BTreeMap<FormId, f64> = g
+            .quests
+            .iter()
+            .map(|(q, s)| {
+                let def = data.quests.get(q);
+                let has_script = def.and_then(|d| d.script).is_some_and(|s| data.enabled_script(s).is_some());
+                if !s.running || !has_script {
+                    return (*q, s.since_run);
+                }
+                let waited = s.since_run + dt;
+                let due = waited + 1e-9 >= effective_delay(s.delay, def);
+                (ran, waiting) = (ran + usize::from(due), waiting + usize::from(!due));
+                (*q, if due { 0.0 } else { waited })
+            })
+            .collect();
+        g.run_frame_blocks(false, dt, false, false);
+        let have: BTreeMap<FormId, f64> = g.quests.iter().map(|(q, s)| (*q, s.since_run)).collect();
+        assert_eq!(have, want, "step {step}");
+    }
+    assert!(ran > 100 && waiting > 100, "{ran} ran, {waiting} waited");
+}
+
+/// Whether anything hears an event is what looking through every handler says, whatever was
+/// registered and taken away, and the handlers stay in the order they came.
+#[test]
+fn the_handlers_know_their_events() {
+    use crate::game::{Handler, Handlers};
+    let events = ["onhit", "onload", "itr:onentrypoint", "my event", "other"];
+    let mut draw = dice(9);
+    let mut all = Handlers::default();
+    let mut plain: Vec<(String, u64)> = Vec::new();
+    let mut quiet = 0;
+    for seq in 0..500u64 {
+        let event = events[draw(events.len())];
+        match draw(5) {
+            0..=2 => {
+                let func = fnv_script::vm::XVal::Ref(1);
+                all.push(Handler { event: event.into(), name: event.into(), func, filters: Vec::new(), priority: 1, alt: false, seq });
+                plain.push((event.into(), seq));
+            }
+            3 => {
+                all.retain(|h| h.event != event);
+                plain.retain(|(e, _)| e != event);
+            }
+            _ => {
+                let cut = draw(3) as u64;
+                all.retain(|h| h.seq % 3 != cut);
+                plain.retain(|(_, s)| s % 3 != cut);
+            }
+        }
+        if draw(50) == 0 {
+            all = all.to_vec().into();
+        }
+        assert_eq!(all.iter().map(|h| (h.event.clone(), h.seq)).collect::<Vec<_>>(), plain);
+        for e in events.into_iter().chain(["OnHit", ""]) {
+            let heard = plain.iter().any(|(x, _)| x == e);
+            assert_eq!(all.hears(e), heard, "{e:?} after {seq}");
+            quiet += usize::from(!heard);
+        }
+    }
+    assert!(quiet > 1200 && quiet < 3400, "{quiet} of 3500 asked were not heard");
+}
+
 /// `cargo test --release -p fnv-game --lib loaded_walks -- --ignored --nocapture`:
 /// the cost of one `package_actors` call, the full walk against this one, as the
 /// playthrough's touched actors grow.

@@ -1,0 +1,62 @@
+{
+  "schema": "nvf.nvse.probe.catalog/1",
+  "catalog_id": "w2_update_repair_menu_20261229",
+  "description": "Record the active menu and return value of a refresh with the repair menu closed.",
+  "game_version": "Fallout: New Vegas 1.4.0.525 (040020D0)",
+  "xnvse_version": "6.4.9",
+  "official_masters": [
+    "FalloutNV.esm",
+    "DeadMoney.esm",
+    "HonestHearts.esm",
+    "OldWorldBlues.esm",
+    "LonesomeRoad.esm",
+    "GunRunnersArsenal.esm",
+    "CaravanPack.esm",
+    "ClassicPack.esm",
+    "MercenaryPack.esm",
+    "TribalPack.esm"
+  ],
+  "extender_versions": {
+    "JIP LN NVSE": "57.30",
+    "JohnnyGuitarNVSE": "5.28"
+  },
+  "batches": [
+    {
+      "id": "w2_update_repair_menu_20261229",
+      "title": "UpdateRepairMenu",
+      "extender": "JIP LN NVSE 57.30, JohnnyGuitarNVSE 5.28",
+      "required_plugins": [
+        "jip_nvse.dll",
+        "johnnyguitar.dll"
+      ],
+      "default_wait_ticks": 1,
+      "probes": [
+        {
+          "id": "repair",
+          "bucket": "A",
+          "extender": "JIP LN NVSE 57.30, JohnnyGuitarNVSE 5.28",
+          "required_plugins": [
+            "jip_nvse.dll",
+            "johnnyguitar.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": true,
+          "requires_fixture": false,
+          "requires_isolated_staging": true,
+          "spec_file": "docs/spec-notes/w2-update-repair-menu.md",
+          "spec_line": 10,
+          "functions_tested": [
+            "UpdateRepairMenu",
+            "GetActiveMenuMode"
+          ],
+          "claim": "Record the active menu and return value of a refresh with the repair menu closed.",
+          "expected": "PROBE|repair|0,0|",
+          "script_lines": [
+            "PrintToConsole \"PROBE|repair|%g,%g|\" (GetActiveMenuMode) (UpdateRepairMenu)"
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -7,13 +7,13 @@ use bevy_ecs::{
     lifecycle::RemovedComponents,
     message::MessageWriter,
     prelude::{Changed, Commands, Component},
-    system::{Local, NonSendMarker, Query, SystemParamItem},
+    system::{NonSendMarker, Query, SystemParamItem},
 };
 use bevy_input::keyboard::{Key, KeyCode, KeyboardFocusLost, KeyboardInput};
 use bevy_window::{
     ClosingWindow, CursorOptions, HasWindows, Monitor, OnMonitor, PrimaryMonitor, RawHandleWrapper,
     VideoMode, Window, WindowClosed, WindowClosing, WindowCreated, WindowEvent, WindowFocused,
-    WindowMode, WindowResized, WindowScaleFactorChanged, WindowWrapper,
+    WindowMode, WindowResized, WindowScaleFactorChanged,
 };
 use tracing::{error, info, warn};
 
@@ -257,12 +257,12 @@ pub(crate) fn despawn_windows(
     window_entities: Query<Entity, With<Window>>,
     mut closing_event_writer: MessageWriter<WindowClosing>,
     mut closed_event_writer: MessageWriter<WindowClosed>,
-    mut windows_to_drop: Local<Vec<WindowWrapper<winit::window::Window>>>,
     mut exit_event_reader: MessageReader<AppExit>,
     _non_send_marker: NonSendMarker,
 ) {
     // Drop all the windows that are waiting to be closed
-    windows_to_drop.clear();
+    let to_drop = WINIT_WINDOWS.with_borrow_mut(|ww| core::mem::take(&mut ww.nvf_to_drop));
+    drop(to_drop);
     for window in closing.iter() {
         closing_event_writer.write(WindowClosing { window });
     }
@@ -278,7 +278,7 @@ pub(crate) fn despawn_windows(
                     // Otherwise the last `Arc` of the window could be in the rendering thread, and dropped there
                     // This would hang on macOS
                     // Keeping the wrapper and dropping it next frame in this system ensure its dropped in the main thread
-                    windows_to_drop.push(window);
+                    winit_windows.nvf_to_drop.push(window);
                 }
             });
             closed_event_writer.write(WindowClosed { window });
@@ -287,14 +287,14 @@ pub(crate) fn despawn_windows(
 
     // On macOS, many things need to be dropped on the main thread, or the app will hang:
     // - notify the rendering thread the windows are about to close
-    // - take the `WindowWrapper`s out of `WINIT_WINDOWS` and into the local `windows_to_drop`
+    // - take the `WindowWrapper`s out of `WINIT_WINDOWS` and into `nvf_to_drop`, which `exiting` drops
     if !exit_event_reader.is_empty() {
         exit_event_reader.clear();
         WINIT_WINDOWS.with_borrow_mut(|winit_windows| {
             for window in window_entities.iter() {
                 closing_event_writer.write(WindowClosing { window });
                 if let Some(wrapper) = winit_windows.remove_window(window) {
-                    windows_to_drop.push(wrapper);
+                    winit_windows.nvf_to_drop.push(wrapper);
                 }
             }
         });

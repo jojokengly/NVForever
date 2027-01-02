@@ -35,6 +35,11 @@ pub fn normalize(a: V3) -> V3 {
     }
 }
 
+/// Whether every component is a number a place or a direction can be built from.
+pub fn finite(a: V3) -> bool {
+    a.iter().all(|v| v.is_finite())
+}
+
 /// `a` rotated about the unit `axis` by `angle` radians (Rodrigues).
 pub fn rotate(a: V3, axis: V3, angle: f32) -> V3 {
     let (s, c) = angle.sin_cos();

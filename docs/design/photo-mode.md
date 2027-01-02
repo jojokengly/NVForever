@@ -1,7 +1,7 @@
 # Photo mode
 
 A simple first photo mode, modelled on how Fallout 76's feels and is laid out (none of its
-art) [design]. The code is `engine/nvf-play/src/photo_mode.rs`; its module notes are the full
+art) [design]. The code is `engine/nvf-play-photo/src/photo_mode.rs`; its module notes are the full
 description. This page is the summary.
 
 ## What it does
@@ -79,7 +79,7 @@ description. This page is the summary.
 
 ## The photo folder [design, #6639]
 
-The panel's last tab, **SAVE** (`nvf_play::photo_folder`), shows where photos go and
+The panel's last tab, **SAVE** (`nvf_play_photo::photo_folder`), shows where photos go and
 changes it. Its rows:
 
 - **Folder**: the folder in use, "Default" or "Chosen", its full path on the line below
@@ -160,7 +160,7 @@ any key does.
 ## Lights [design]
 
 The **Lights** tab places up to 4 coloured lights for the shot, as other games' photo mode
-lights do [design: mechanics only; nothing of any game's art or assets is used]. The settings and state are in `nvf-play/src/photo_lights.rs`; nvforever draws them as
+lights do [design: mechanics only; nothing of any game's art or assets is used]. The settings and state are in `nvf-play-photo/src/photo_lights.rs`; nvforever draws them as
 the engine's dynamic point and spot lights, with the game's attenuation
 (`nvforever/src/photo_lights.rs`, `lights.rs`).
 
@@ -182,9 +182,14 @@ the engine's dynamic point and spot lights, with the game's attenuation
 - **Pin to Camera** is an option, off by default. A pinned light rides at the camera, and
   its direction is kept relative to the view. Unpinning sets it down at the camera,
   pointing where it pointed.
-- **Markers**: a ball in the light's colour and an arrow along its beam for every light,
-  and the cone's rim for the chosen spot. They are drawn through walls while the Lights tab
-  is shown or a light is edited, and never in the photo.
+- **Markers** (#7450): a spot shows a small cone in the light's colour, its tip at the light
+  and its open end along the beam, as wide as the beam; a point light shows a small sphere.
+  The chosen light's marker is half as large again, and a light that is off is grey. They
+  are drawn through walls while the Lights tab is shown or a light is edited, and never in
+  the photo. A light at the camera (just added, or pinned) shows no sphere and only the
+  cone's rim, which lies on the beam's edge from there. The markers have a render layer of
+  their own that only the main camera draws, so they show behind a seamless door too and
+  stay out of the water's and the scene cube's reflections.
 - **Shadows** use Bevy's shadow maps (a cube map per point light, one map per spot), and
   carry the sun's render layers so the player's body casts its shadow.
 - The lights exist only while photo mode is open. They are removed when it closes and are
@@ -192,8 +197,8 @@ the engine's dynamic point and spot lights, with the game's attenuation
 
 ## Camera paths [design, #6182]
 
-Built in stages. The file, the replay's maths (`engine/nvf-play/src/photo_path.rs`) and
-the **Path** tab (`engine/nvf-play/src/photo_path_tab.rs`, `photo_mode.rs`) are in; saving
+Built in stages. The file, the replay's maths (`engine/nvf-play-photo/src/photo_path.rs`) and
+the **Path** tab (`engine/nvf-play-photo/src/photo_path_tab.rs`, `photo_mode.rs`) are in; saving
 a path from the tab, loading one and the list of saved paths come in a later stage.
 
 - **The Path tab** (the fifth tab; its rows scroll, six at a time):
@@ -229,7 +234,7 @@ a path from the tab, loading one and the list of saved paths come in a later sta
 - **What a path is**: a few keys flown to in Photo Mode and played back as one camera move,
   so the same move can be filmed once per setting (a visual preset, a graphics row, a mod)
   and the takes laid side by side. The key and the pose between keys are the benchmark's
-  (`engine/nvf-play/src/camera_path.rs`; docs/design/benchmark-mode.md "Camera path schema
+  (`engine/nvf-play-photo/src/camera_path.rs`; docs/design/benchmark-mode.md "Camera path schema
   1"). A path made here moves on one smooth curve through its keys, eased only at the two
   ends, unless its file asks for the benchmark's ease at every key.
 - **The file**: `<NVForever home>\Photos\Paths\<name>.toml` (inside the photos' folder:
@@ -278,12 +283,12 @@ the Path tab, plays the path twice on the aid's fixed clock (0.1 s a frame, so i
 any frame rate), presses the lock, bumps the mouse and flies half a second into the first
 replay, and checks that both replays give the same camera at the same seconds, follow the
 path exactly and end at the last key, then loops and stops it.
-Unit tests in `nvf-play/src/photo_lights.rs`
+Unit tests in `nvf-play-photo/src/photo_lights.rs`
 cover hue/saturation to colour, ranges, the light limit, input routing while editing, the
-camera put back, pinning and clearing. Unit tests in `nvf-play/src/photo_path.rs` cover
+camera put back, pinning and clearing. Unit tests in `nvf-play-photo/src/photo_path.rs` cover
 the path file (read back, written by hand, unknown fields and out-of-range values refused),
 the names, the folder, the refusals, the replay (the same pose every time, once or looping)
-and the lens values. Unit tests in `nvf-play/src/photo_path_tab.rs` cover the keys
+and the lens values. Unit tests in `nvf-play-photo/src/photo_path_tab.rs` cover the keys
 (the view and the lens, the step, full, elsewhere, out of reach), the rows' text, the
 replay's first and last frame, the keys that stop a replay and the rows' scrolling; those in
 `photo_mode.rs` cover a replay standing the lock and the eased look aside, a press that

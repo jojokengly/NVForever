@@ -413,6 +413,49 @@ fn picking_the_weapon_in_hand_while_a_swap_waits_calls_it_off() {
     assert_eq!(scene.equipped(), [FIRST]);
 }
 
+/// `player-weapons.swap-to` (#8671): a code mod's swap waits for the weapon in hand to
+/// be put away, as a hotkey's does, and brings its item out drawn.
+#[test]
+fn a_code_mod_swap_puts_the_weapon_away_then_draws_its_item() {
+    let mut scene = Scene::new(true, true);
+    scene.app.world_mut().resource_mut::<WeaponWheel>().mod_swaps.push(SECOND.0);
+    scene.app.update();
+    assert!(!scene.control().weapon_out, "the weapon in hand goes away first");
+    assert_eq!(scene.equipped(), [FIRST]);
+    scene.animation(WeaponAnim { holstering: true, ..default() });
+    scene.app.update();
+    assert_eq!(scene.equipped(), [FIRST], "not while the holster plays");
+    scene.animation(WeaponAnim::default());
+    scene.app.update();
+    assert_eq!(scene.equipped(), [SECOND]);
+    assert!(scene.control().weapon_out, "drawn before the swap, drawn after");
+    // Hotkey 1 still names its own weapon: the mod's item did not take its slot.
+    let hotkeys = scene.app.world().resource::<Hotkeys>();
+    assert_eq!(hotkeys.0[0].map(|s| s.item), Some(FIRST.0));
+}
+
+/// A code mod's swap asked for during a drink is dropped, as a hotkey's is, and does not
+/// come after the drink [design, #8933].
+#[test]
+fn drinking_drops_a_code_mod_swap() {
+    use crate::control::{FrozenState, IdleHold, Pov};
+
+    let mut scene = Scene::new(true, true);
+    scene.app.insert_resource(IdleHold {
+        added: None,
+        frozen: Some(FrozenState { weapon_out: true, lowered: false, pov: Pov::First, sneak: false, intent_sneak: false }),
+        ..IdleHold::default()
+    });
+    scene.app.world_mut().resource_mut::<WeaponWheel>().mod_swaps.push(SECOND.0);
+    scene.app.update();
+    assert!(!scene.app.world().resource::<WeaponWheel>().swap_pending());
+    assert!(scene.control().weapon_out, "the weapon in hand stays out");
+    *scene.app.world_mut().resource_mut::<IdleHold>() = IdleHold::default();
+    scene.app.update();
+    assert!(!scene.app.world().resource::<WeaponWheel>().swap_pending(), "not kept for the drink's end");
+    assert_eq!(scene.equipped(), [FIRST]);
+}
+
 /// Drinking cancels a pending weapon swap before `SwapWait::step` runs, leaving the old
 /// weapon equipped and `weapon_out` unchanged whether the holster is still running or
 /// finishes on the same frame [design, #8933].
@@ -448,6 +491,7 @@ fn drinking_cancels_pending_weapon_swap_without_equipping_or_drawing() {
                 sneak: false,
                 intent_sneak: false,
             }),
+            ..Default::default()
         });
         scene.app.update();
         // Tests `if drinking && wheel.swap_pending()` cancel guard before `SwapWait::step`:
@@ -515,6 +559,7 @@ fn drinking_closes_open_wheel_without_choosing_slot() {
             sneak: false,
             intent_sneak: false,
         }),
+        ..Default::default()
     });
     scene.app.update();
     // Tests `f.blocked` including `drinking`: without it, `stale.keep` drops `f.down[2]`
@@ -579,6 +624,7 @@ fn hotkey_held_through_drink_stays_stale_until_released() {
             sneak: false,
             intent_sneak: false,
         }),
+        ..Default::default()
     });
     scene.button(Control::AmmoSwap, true);
     scene.app.update();
@@ -652,6 +698,7 @@ fn drinking_blocks_touch_hotkey_when_wheel_is_closed() {
             sneak: false,
             intent_sneak: false,
         }),
+        ..Default::default()
     });
     scene.app.world_mut().write_message(TouchHotkey(AMMO_SWAP));
     scene.app.update();

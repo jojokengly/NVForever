@@ -30,7 +30,7 @@ use nvf_assets::actor::{ActorCtx, ActorParts};
 use nvf_assets::anim_play::Clip;
 use nvf_assets::model::{ModelCtx, PreparedModel};
 use nvf_play::control::{PlayerControl, Pov};
-use nvf_play::minigames::{FPage, FPose, FilletScreen, FilletStage};
+use nvf_minigames::minigames::{FPage, FPose, FilletScreen, FilletStage};
 use nvf_play::player::Player;
 use nvf_play::sim::SimState;
 use nvf_play::space::to_bevy;

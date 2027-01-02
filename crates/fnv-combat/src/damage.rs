@@ -350,6 +350,57 @@ pub fn crit_chance(r: &Rules, w: &WeaponStats, a: &Attacker, attacker: &dyn Perk
     target.enemy_crit_chance(c)
 }
 
+/// A hit's damage while it is worked out, as [`HitSteps`] sees and changes it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Running {
+    /// The damage as far as it is worked out.
+    pub damage: f32,
+    /// What the armour floor is a share of: the damage without the ammunition's Damage Mod.
+    pub floor_base: f32,
+}
+
+/// The places in a hit's calculation where something else may read and change it (One111's
+/// damage events, docs/spec-notes/ext-one111.md §2.1), in the order they come. Each does
+/// nothing by default, and a hit nothing changes is worth to the bit what it is without
+/// them ([`NoSteps`]).
+pub trait HitSteps {
+    /// Before anything else: the damage with skill, condition, perks and sneaking in it.
+    fn begin(&mut self, _run: &mut Running) {}
+    /// The critical chance, percent, before the roll.
+    fn crit_chance(&mut self, _run: &mut Running, chance: f32) -> f32 {
+        chance
+    }
+    /// The critical damage, of a hit that is a critical, before it is added.
+    fn crit_damage(&mut self, _run: &mut Running, bonus: f32) -> f32 {
+        bonus
+    }
+    /// The target's DT, before the ammunition and the perks.
+    fn dt_get(&mut self, _run: &mut Running, dt: f32) -> f32 {
+        dt
+    }
+    /// The DT the hit meets, with the DR (percent) known.
+    fn dt_calc(&mut self, _run: &mut Running, dt: f32, _dr: f32) -> f32 {
+        dt
+    }
+    /// The damage left after the armour, of a hit that got through it.
+    fn after_armour(&mut self, _run: &mut Running) {}
+}
+
+/// What DR and then DT leave of `damage`, and the least that a hit deals: DR (percent)
+/// takes its share first, DT comes off the rest, and DR does not cut the floor, which is
+/// `floor_share` of `floor_base` [observed 2026-12-29, the game without JIP LN's patches,
+/// the player at DR 20, 30, 40 or 70 as the target: a radscorpion's and a deathclaw's
+/// blows, 10mm and laser hits, docs/spec-notes/damage-armour.md §2; hypothesis: every other
+/// weapon, target and DR]. Returns (what is left, the floor); the hit deals the greater.
+/// Explosions keep a rule of their own ([`blast_hit`]).
+pub fn dr_then_dt(damage: f32, floor_base: f32, dt: f32, dr: f32, floor_share: f32) -> (f32, f32) {
+    (damage * (1.0 - dr / 100.0) - dt, floor_base * floor_share)
+}
+
+/// Nothing looks into the hit.
+pub struct NoSteps;
+impl HitSteps for NoSteps {}
+
 /// One hit. `crit_roll` is uniform in [0, 1).
 #[allow(clippy::too_many_arguments)]
 pub fn hit(
@@ -361,6 +412,22 @@ pub fn hit(
     attacker_perks: &dyn PerkHooks,
     target_perks: &dyn PerkHooks,
     crit_roll: f32,
+) -> Damage {
+    hit_with_steps(r, t, h, a, target, attacker_perks, target_perks, crit_roll, &mut NoSteps)
+}
+
+/// [`hit`], with `steps` called on the way.
+#[allow(clippy::too_many_arguments)]
+pub fn hit_with_steps<S: HitSteps>(
+    r: &Rules,
+    t: &CombatTuning,
+    h: &HitInput,
+    a: &Attacker,
+    target: &Target,
+    attacker_perks: &dyn PerkHooks,
+    target_perks: &dyn PerkHooks,
+    crit_roll: f32,
+    steps: &mut S,
 ) -> Damage {
     let w = h.weapon;
     let kind = AttackKind::of(w);
@@ -377,9 +444,8 @@ pub fn hit(
     };
     let base = (base * h.power.max(0.0)).max(0.0);
     let miss = base <= 0.0;
-    // Companion Nerve: "+5% to their damage" per point of the player's Charisma
-    // [documented: Fallout Wiki, Charisma (Fallout: New Vegas)]; after the perks
-    // [hypothesis: where it applies].
+    // Companion Nerve: 5 % more damage per point of the player's Charisma, after the
+    // perks [hypothesis: the amount and the place; observer check 9672-companion-nerve].
     let plain = (attacker_perks.weapon_damage(base) * (1.0 + a.nerve.max(0.0))).max(0.0);
     let modified = apply_effects(plain, h.ammo_effects, "Damage Mod").max(0.0);
     let sneak_mult = match (a.sneaking, kind) {
@@ -388,70 +454,90 @@ pub fn hit(
         (true, _) => r.sneak_mult_melee,
     };
     let part_mult = h.part.damage_mult;
-    let crit_chance = crit_chance(r, w, a, attacker_perks, target_perks);
+    let start = Running { damage: apply_effects(plain * sneak_mult, h.ammo_effects, "Damage Mod").max(0.0), floor_base: plain * sneak_mult };
+    let mut run = start;
+    steps.begin(&mut run);
+    let crit_chance = steps.crit_chance(&mut run, crit_chance(r, w, a, attacker_perks, target_perks));
     let critical = !miss
         && w.crit_mult > 0.0
         && (a.sneaking || (t.headshot_unaware_crit && h.part.head && target.unaware) || crit_roll * 100.0 < crit_chance);
     // Critical damage is added before armour [documented], whole for each projectile:
     // a Hunting Shotgun pellet's critical added the weapon's 10, not a seventh of it
     // [observed 2026-11-21, docs/spec-notes/damage-armour.md §3].
-    let crit_bonus = if critical { attacker_perks.crit_damage(w.crit_damage as f32) * r.crit_damage_scale } else { 0.0 };
+    let crit_bonus = if critical { steps.crit_damage(&mut run, attacker_perks.crit_damage(w.crit_damage as f32) * r.crit_damage_scale) } else { 0.0 };
     // The ammunition's Damage Mod scales the hit with its critical bonus in it: a
     // Hunting Rifle critical dealt (39 + 52) x 1.75 with Hollow Point [observed, §3].
     let before_ammo = plain * sneak_mult + crit_bonus;
-    let raw = apply_effects(before_ammo, h.ammo_effects, "Damage Mod").max(0.0);
+    // What the steps so far changed is kept as a difference, so a hit nothing changed is
+    // worked out as it is without them.
+    run = Running {
+        damage: (apply_effects(before_ammo, h.ammo_effects, "Damage Mod").max(0.0) + (run.damage - start.damage)).max(0.0),
+        floor_base: (before_ammo + (run.floor_base - start.floor_base)).max(0.0),
+    };
 
     let ignores_armour = w.flags.iter().any(|f| f == "Ignores Normal Weapon Resistance");
-    // Companion Nerve: "+5% to their … armor" per point of the player's Charisma
-    // [documented: Fallout Wiki, Charisma (Fallout: New Vegas)]; read as the target's DT
-    // and DR before ammo effects and perks [hypothesis].
+    // Companion Nerve: 5 % more armour per point of the player's Charisma, read as the
+    // target's DT and DR before ammo effects and perks [hypothesis: observer check
+    // 9672-companion-nerve].
     let armour = 1.0 + target.nerve.max(0.0);
+    let own_dt = steps.dt_get(&mut run, if ignores_armour { 0.0 } else { target.dt * armour });
     let dt = if ignores_armour {
-        0.0
+        own_dt
     } else {
         // The target's own DT with its perks, less what the attacker's perks ignore
         // [hypothesis: in this order].
-        (target_perks.dt_defender(apply_effects(target.dt * armour, h.ammo_effects, "DT Mod")) - attacker_perks.dt_attacker(0.0)).max(0.0)
+        (target_perks.dt_defender(apply_effects(own_dt, h.ammo_effects, "DT Mod")) - attacker_perks.dt_attacker(0.0)).max(0.0)
     };
     // DR cuts every weapon's hit, a laser's and a plasma rifle's too [observed, §4].
     let dr = if ignores_armour { 0.0 } else { apply_effects(target.dr * armour, h.ammo_effects, "DR Mod").clamp(0.0, r.max_armor_rating) };
+    let dt = steps.dt_calc(&mut run, dt, dr);
+    let raw = run.damage;
     // A named damage-type resistance other than DR (EMP, Fire, Poison, Energy, Electric):
     // scales post-armour damage up to full immunity (100%), bypassing fMaxArmorRating (85%)
     // and the normal DT/DR 20% floor, and is not bypassed by "Ignores Normal Weapon
     // Resistance" [observed 2026-12-07: tools/capture/nvse/catalogs/wave6d14_named_resist_cap.json,
     // w6d14_named_resist_cap & w6d14_energy_resist_cap; docs/spec-notes/weapon-data-fields.md §3].
     let resist = if resistance_of(w).is_none() { 0.0 } else { target.resist.clamp(0.0, 100.0) };
-    // DT subtracts, DR scales what is left; normal armour (DT + DR) never deals less than
-    // the floor's share of its damage before the ammunition's Damage Mod, and DR does not
-    // cut the floor [observed 2026-11-21, docs/spec-notes/damage-armour.md §1-2; observed:
+    // DR scales the hit, then DT subtracts ([`dr_then_dt`]); normal armour (DR + DT) never
+    // deals less than the floor's share of its damage before the ammunition's Damage Mod,
+    // and DR does not cut the floor [observed 2026-11-21 and 2026-12-29,
+    // docs/spec-notes/damage-armour.md §1-2; observed:
     // w6d6_02_pure_dr_85_floor_and_armour_penetrated]. Named resistance applies after the
     // armour floor so >= 100% resistance deals 0 damage and `armour_penetrated` is false
     // (`ap100=0` at DT=0, DR=0, Resist=100 in unpatched FNV with `bIgnoreDTDRFix=0`)
     // [observed 2026-12-07: w6d14_named_resist_cap, w6d14_energy_resist_cap]. The body
     // part's multiplier comes last.
-    let through_armour = (raw - dt) * (1.0 - dr / 100.0);
-    let floor = before_ammo * t.dt_floor;
+    let (through_armour, floor) = dr_then_dt(raw, run.floor_base, dt, dr, t.dt_floor);
     let armour_penetrated = !target.child && !miss && resist < 100.0 && through_armour > floor;
-    let after_resist = through_armour.max(floor) * (1.0 - resist / 100.0);
+    run.damage = through_armour.max(floor);
+    if armour_penetrated {
+        steps.after_armour(&mut run);
+    }
+    let after_resist = run.damage * (1.0 - resist / 100.0);
     let dealt = if target.child || miss { 0.0 } else { after_resist * part_mult };
     Damage { kind, base, modified, sneak_mult, part_mult, crit_chance, critical, crit_bonus, raw, dt, dr, dealt, armour_penetrated, miss }
 }
 
+/// What a Reach of 0 in the data counts as: the original's player hits somebody up to 98
+/// units away with the Fists and with a knife (Reach 0.5), and with neither at 102
+/// [observed: #11386, 2027-01-02]. For other attackers and V.A.T.S. [hypothesis].
+pub const NO_REACH: f32 = 0.5;
+
 /// Melee reach in game units: `fCombatDistance` × the actor's scale × the weapon's Reach
-/// [documented: GECK wiki Weapons]; a Reach of 0 (the Fists) counts as 1 [hypothesis].
+/// [documented: GECK wiki Weapons]; a Reach of 0 (the Fists) counts as [`NO_REACH`].
 /// It reaches from the attacker's body, not its centre: the original's NPCs began their
 /// swings about the two bodies' radii (45) plus 107 × Reach centre to centre [observed:
 /// o14_reach, 2026-11-01; the body reading is a hypothesis, combat-rules.md §10].
 pub fn melee_reach(r: &Rules, w: &WeaponStats, scale: f32) -> f32 {
-    let reach = if w.reach > 0.0 { w.reach } else { 1.0 };
+    let reach = if w.reach > 0.0 { w.reach } else { NO_REACH };
     r.combat_distance * scale * reach
 }
 
 /// How far a melee or unarmed weapon reaches a target in the original's V.A.T.S., game
 /// units from the attacker's body: [`melee_reach`] × `fVATSMeleeReachMult`, at most
 /// `fVATSMeleeMaxDistance` [documented: GECK wiki "VATS Settings", `Rules`' fields]. With
-/// the defaults (2, 300) and `fCombatDistance` 107: the Fists (Reach 1) 214, a Reach of
-/// 1.4 and above the cap, 300.
+/// the defaults (2, 300) and `fCombatDistance` 107: a knife (Reach 0.5) and the Fists 107,
+/// a Reach of 1.4 and above the cap, 300.
 pub fn vats_melee_reach(r: &Rules, w: &WeaponStats, scale: f32) -> f32 {
     (melee_reach(r, w, scale) * r.vats_melee_reach_mult).min(r.vats_melee_max_distance)
 }
@@ -491,20 +577,17 @@ pub fn from_front(facing: [f32; 2], dir: [f32; 3]) -> bool {
 /// [`CombatTuning::stagger_cooldown`] seconds ago (`since_last`: negative while it
 /// plays; `None`: it has not reacted yet); so does any hit, wherever it lands, while the
 /// torso is crippled [observed: FalloutNV.esm MESG `HelpCrippling`, "Chest: Higher
-/// chance to be staggered when taking damage"; documented: Fallout wiki crippling text,
-/// owner chat 2026-10-18, "the target flinches from hits much more often"; design: every
-/// hit after the cooldown]. Any other hit does not.
+/// chance to be staggered when taking damage"; design: every hit after the cooldown]. Any
+/// other hit does not.
 pub fn staggers(t: &CombatTuning, crippled_now: bool, part_crippled: bool, torso_crippled: bool, since_last: Option<f32>) -> bool {
     crippled_now || ((part_crippled || torso_crippled) && since_last.is_none_or(|s| s >= t.stagger_cooldown))
 }
 
 /// Arm condition as the melee formula takes it ([`Attacker::arm_condition`]), from which
 /// arms are crippled: with a one-handed weapon only the right arm counts (0 crippled, 1
-/// whole); with a two-handed weapon or unarmed each crippled arm takes half [documented:
-/// Fallout wiki crippling text, owner chat 2026-10-18: a crippled right arm with a
-/// one-handed weapon, one or two crippled arms with two-handed weapons and unarmed;
-/// docs/spec-notes/crippled-limbs.md §3 has where its percentages and the formula's
-/// differ].
+/// whole); with a two-handed weapon or unarmed each crippled arm takes half [hypothesis:
+/// which arm counts; docs/spec-notes/crippled-limbs.md §3, observer check
+/// 9672-crippled-limbs-beyond-the-help].
 pub fn arm_condition(w: &WeaponStats, left_crippled: bool, right_crippled: bool) -> f32 {
     if crate::spread::one_handed(w) {
         return if right_crippled { 0.0 } else { 1.0 };
@@ -534,8 +617,11 @@ pub fn knockback_force(r: &Rules, damage: f32, agility: f32) -> f32 {
     f.clamp(0.0, r.knockback_force_max)
 }
 
-/// Explosion damage at `distance` from the centre: full at the centre, falling linearly
-/// to `explosion_edge` of it at the radius, nothing beyond [design].
+/// Explosion damage at `distance` from the centre: `damage` × (1 − (distance / radius)²),
+/// nothing at the radius and beyond [observed, #11176, jobs p391 and p392: a frag grenade's
+/// and a frag mine's blast, 14 distances each and other heights, on a trooper, a deathclaw
+/// and the player; combat-rules.md §11]. With the Explosion Radius Buff tweak
+/// (`explosion_inner`) its own line instead [design].
 pub fn explosion_damage(t: &CombatTuning, damage: f32, radius: f32, distance: f32) -> f32 {
     if radius <= 0.0 || distance > radius {
         return 0.0;
@@ -545,7 +631,7 @@ pub fn explosion_damage(t: &CombatTuning, damage: f32, radius: f32, distance: f3
         let k = ((k - t.explosion_inner) / (1.0 - t.explosion_inner).max(0.01)).clamp(0.0, 1.0);
         return damage * (1.0 - k * (1.0 - t.explosion_inner_edge));
     }
-    damage * (1.0 - k * (1.0 - t.explosion_edge))
+    damage * (1.0 - k * k)
 }
 
 /// The breakdown of one blast on one actor ([`blast_hit`]).
@@ -562,15 +648,31 @@ pub struct BlastHit {
 }
 
 /// What a blast of `damage` (after its falloff) deals through the target's `dt` and `dr`:
-/// the entry points and the armour steps of [`hit`], in its order, and none of the weapon
-/// formula's: an explosion has its own damage, so no skill, condition, critical or body
-/// part (docs/spec-notes/perk-entry-points.md §2) [design; hypothesis: that the original
-/// runs these entries in this order].
+/// the entry points of [`hit`], in its order, and none of the weapon formula's: an
+/// explosion has its own damage, so no skill, condition, critical or body part
+/// (docs/spec-notes/perk-entry-points.md §2) [design; hypothesis: that the original runs
+/// these entries in this order]. Its armour is not a hit's: DT comes off first, and DR cuts
+/// what is left, the floor too [design: no blast on a target with both was measured,
+/// docs/spec-notes/damage-armour.md §5].
 pub fn blast_hit(r: &Rules, t: &CombatTuning, damage: f32, dt: f32, dr: f32, attacker: &dyn PerkHooks, target: &dyn PerkHooks) -> BlastHit {
+    blast_hit_with_steps(r, t, damage, (dt, dr), attacker, target, &mut NoSteps)
+}
+
+/// [`blast_hit`], with `steps` called on the way: none of the critical's, a blast here has
+/// none [design]. `armour` is the target's DT and DR.
+pub fn blast_hit_with_steps<S: HitSteps>(r: &Rules, t: &CombatTuning, damage: f32, armour: (f32, f32), attacker: &dyn PerkHooks, target: &dyn PerkHooks, steps: &mut S) -> BlastHit {
     let modified = attacker.weapon_damage(damage).max(0.0);
+    let mut run = Running { damage: modified, floor_base: modified };
+    steps.begin(&mut run);
+    let dt = steps.dt_get(&mut run, armour.0);
     let dt = (target.dt_defender(dt) - attacker.dt_attacker(0.0)).max(0.0);
-    let dr = dr.clamp(0.0, r.max_armor_rating);
-    let dealt = (modified - dt).max(modified * t.dt_floor) * (1.0 - dr / 100.0);
-    BlastHit { base: damage, modified, dt, dr, dealt }
+    let dr = armour.1.clamp(0.0, r.max_armor_rating);
+    let dt = steps.dt_calc(&mut run, dt, dr);
+    let (through, floor) = (run.damage - dt, run.floor_base * t.dt_floor);
+    run.damage = through.max(floor) * (1.0 - dr / 100.0);
+    if through > floor {
+        steps.after_armour(&mut run);
+    }
+    BlastHit { base: damage, modified, dt, dr, dealt: run.damage }
 }
 

@@ -15,33 +15,7 @@ use crate::phase2c::{self, Phase2cCommand, Phase2cHost};
 use crate::phase2c1::{self, Phase2c1Command};
 use std::collections::BTreeSet;
 
-wasmtime::component::bindgen!({
-    path: "../../schemas/codemod/wit-v02",
-    world: "code-mod-host-v02",
-    exports: { default: async },
-    with: {
-        "nvforever:api/types@0.1.0": crate::runtime::nvforever::api::types,
-        "nvforever:api/log@0.1.0": crate::runtime::nvforever::api::log,
-        "nvforever:api/game-time@0.1.0": crate::runtime::nvforever::api::game_time,
-        "nvforever:api/random@0.1.0": crate::runtime::nvforever::api::random,
-        "nvforever:api/codemod@0.1.0": crate::runtime::nvforever::api::codemod,
-        "nvforever:api/forms@0.1.0": crate::runtime::nvforever::api::forms,
-        "nvforever:api/refs@0.1.0": crate::runtime::nvforever::api::refs,
-        "nvforever:api/actors@0.1.0": crate::runtime::nvforever::api::actors,
-        "nvforever:api/inventory@0.1.0": crate::runtime::nvforever::api::inventory,
-        "nvforever:api/quests@0.1.0": crate::runtime::nvforever::api::quests,
-        "nvforever:api/globals@0.1.0": crate::runtime::nvforever::api::globals,
-        "nvforever:api/script@0.1.0": crate::runtime::nvforever::api::script,
-        "nvforever:api/storage@0.1.0": crate::runtime::nvforever::api::storage,
-        "nvforever:api/events@0.1.0": crate::runtime::nvforever::api::events,
-        "nvforever:api/hooks@0.1.0": crate::runtime::nvforever::api::hooks,
-        "nvforever:api/config@0.1.0": crate::runtime::nvforever::api::config,
-        "nvforever:api/ui@0.1.0": crate::runtime::nvforever::api::ui,
-        "nvforever:api/visual-bones@0.1.0": crate::runtime::nvforever::api::visual_bones,
-        "nvforever:api/nif-data@0.1.0": crate::runtime::nvforever::api::nif_data,
-        "nvforever:api/world-query@0.1.0": crate::runtime::nvforever::api::world_query,
-    },
-});
+pub use fnv_codemod_wit::v02::*;
 
 pub(super) use nvforever::api0_2_0::{
     ai_patrols, animations, audio_3d, combat_pipeline, content, dialogue_audio, events_v02,
@@ -407,6 +381,13 @@ fn invalid_arg(message: String) -> types::Error {
 impl modifier_types::Host for Data {}
 
 impl Data {
+    /// Runs an asset-path validation with this mod's manifest API, so a
+    /// `game:/` path in any spec is refused below `api = "0.4.1"` (#8192).
+    /// Every host boundary that validates a path goes through this.
+    pub(super) fn gate_assets<R>(&self, validate: impl FnOnce() -> R) -> R {
+        phase2a::with_asset_api(self.api, validate)
+    }
+
     fn scope_stage(&self) -> Result<(), types::Error> {
         if self.api < crate::ApiVersion::V02 {
             return Err(gameplay::error(
@@ -526,7 +507,7 @@ impl Data {
         ))
     }
 
-    fn check_handle(
+    pub(super) fn check_handle(
         &self,
         handle: modifier_types::OwnedHandle,
         expected: owned_handles::HandleKind,
@@ -778,7 +759,7 @@ impl vfx_render::Host for Data {
     ) -> Result<modifier_types::OwnedHandle, types::Error> {
         self.v02_stage("vfx-render", "vfx.draw", true)?;
         let spec = from_wit_particle_spec(spec);
-        phase2a::validate_particle_spec(&spec, false).map_err(invalid_arg)?;
+        self.gate_assets(|| phase2a::validate_particle_spec(&spec, false)).map_err(invalid_arg)?;
         let (token, out_handle) = self.mint_handle(owned_handles::HandleKind::ParticleEmitter)?;
         let owner = self.scope.owner.clone();
         self.scope.state().record_command(
@@ -799,7 +780,7 @@ impl vfx_render::Host for Data {
     ) -> Result<(), types::Error> {
         self.v02_stage("vfx-render", "vfx.draw", true)?;
         let spec = from_wit_particle_spec(spec);
-        phase2a::validate_particle_spec(&spec, false).map_err(invalid_arg)?;
+        self.gate_assets(|| phase2a::validate_particle_spec(&spec, false)).map_err(invalid_arg)?;
         let token = self.check_handle(handle, owned_handles::HandleKind::ParticleEmitter)?;
         let owner = self.scope.owner.clone();
         self.scope.state().record_command(
@@ -819,7 +800,7 @@ impl vfx_render::Host for Data {
     ) -> Result<(), types::Error> {
         self.v02_stage("vfx-render", "vfx.draw", true)?;
         let spec = from_wit_particle_spec(spec);
-        phase2a::validate_particle_spec(&spec, true).map_err(invalid_arg)?;
+        self.gate_assets(|| phase2a::validate_particle_spec(&spec, true)).map_err(invalid_arg)?;
         let owner = self.scope.owner.clone();
         self.scope.state().record_command(
             &owner,
@@ -837,7 +818,7 @@ impl vfx_render::Host for Data {
     ) -> Result<modifier_types::OwnedHandle, types::Error> {
         self.v02_stage("vfx-render", "vfx.draw", true)?;
         let spec = from_wit_decal_spec(spec);
-        phase2a::validate_decal_spec(&spec).map_err(invalid_arg)?;
+        self.gate_assets(|| phase2a::validate_decal_spec(&spec)).map_err(invalid_arg)?;
         let (token, out_handle) = self.mint_handle(owned_handles::HandleKind::Decal)?;
         let owner = self.scope.owner.clone();
         self.scope.state().record_command(
@@ -900,7 +881,7 @@ impl vfx_render::Host for Data {
     ) -> Result<modifier_types::OwnedHandle, types::Error> {
         self.v02_stage("vfx-render", "vfx.draw", true)?;
         let spec = from_wit_mesh_spec(spec);
-        phase2a::validate_mesh_instance_spec(&spec).map_err(invalid_arg)?;
+        self.gate_assets(|| phase2a::validate_mesh_instance_spec(&spec)).map_err(invalid_arg)?;
         let (token, out_handle) = self.mint_handle(owned_handles::HandleKind::MeshInstance)?;
         let owner = self.scope.owner.clone();
         self.scope.state().record_command(
@@ -946,7 +927,7 @@ impl Data {
         pitch: f32,
         opts: phase2a::PlaySoundOptions,
     ) -> Result<modifier_types::OwnedHandle, types::Error> {
-        phase2a::validate_sound_source(&source).map_err(invalid_arg)?;
+        self.gate_assets(|| phase2a::validate_sound_source(&source)).map_err(invalid_arg)?;
         phase2a::validate_volume_pitch(volume, pitch).map_err(invalid_arg)?;
         let opts = phase2a::validate_play_sound_options(&opts).map_err(invalid_arg)?;
         self.scope
@@ -981,7 +962,7 @@ impl Data {
         max_dist: f32,
         opts: phase2a::PlaySoundOptions,
     ) -> Result<modifier_types::OwnedHandle, types::Error> {
-        phase2a::validate_sound_source(&source).map_err(invalid_arg)?;
+        self.gate_assets(|| phase2a::validate_sound_source(&source)).map_err(invalid_arg)?;
         phase2a::validate_vec3(pos, "pos").map_err(invalid_arg)?;
         phase2a::validate_volume_pitch(volume, pitch).map_err(invalid_arg)?;
         phase2a::validate_distances(min_dist, max_dist).map_err(invalid_arg)?;
@@ -1022,7 +1003,7 @@ impl Data {
         loop_audio: bool,
         opts: phase2a::PlaySoundOptions,
     ) -> Result<modifier_types::OwnedHandle, types::Error> {
-        phase2a::validate_sound_source(&source).map_err(invalid_arg)?;
+        self.gate_assets(|| phase2a::validate_sound_source(&source)).map_err(invalid_arg)?;
         if target == 0 {
             return Err(invalid_arg("target ref-id must be non-zero".into()));
         }
@@ -1154,7 +1135,7 @@ impl audio_3d::Host for Data {
             loop_audio: spec.loop_audio,
             volume: spec.volume,
         };
-        phase2a::validate_music_layer_spec(&music_spec).map_err(invalid_arg)?;
+        self.gate_assets(|| phase2a::validate_music_layer_spec(&music_spec)).map_err(invalid_arg)?;
         let meta = phase2a::LayerMeta {
             name,
             priority: music_spec.priority,
@@ -1294,9 +1275,38 @@ fn from_wit_event_kind_v02(kind: events_v02::EventKindV02) -> phase2b::EventKind
     }
 }
 
-pub(super) fn to_wit_event_v02(event: &phase2b::EventV02) -> events_v02::EventV02 {
+// Keep the original event variant unchanged for already compiled components.
+#[derive(Clone)]
+pub(super) enum EventCallback {
+    Standard(events_v02::EventV02),
+    Explosion(events_v02::ExplosionInfo),
+    VehicleHit(events_v02::VehicleHitInfo),
+}
+
+pub(super) fn to_wit_event_v02(event: &phase2b::EventV02) -> EventCallback {
     use phase2b::EventV02 as E;
-    match event {
+    EventCallback::Standard(match event {
+        E::VehicleHit {
+            vehicle,
+            point,
+            normal,
+            damage,
+            weapon,
+            projectile,
+            shooter,
+            hitscan,
+        } => {
+            return EventCallback::VehicleHit(events_v02::VehicleHitInfo {
+                vehicle: *vehicle,
+                point: to_wit_vec3(*point),
+                normal: to_wit_vec3(*normal),
+                damage: *damage,
+                weapon: *weapon,
+                projectile: *projectile,
+                shooter: *shooter,
+                hitscan: *hitscan,
+            })
+        }
         E::WeaponFire {
             shooter,
             weapon,
@@ -1312,6 +1322,25 @@ pub(super) fn to_wit_event_v02(event: &phase2b::EventV02) -> events_v02::EventV0
             origin: origin.map(to_wit_vec3),
             dir: dir.map(to_wit_vec3),
         }),
+        E::Explosion {
+            point,
+            radius,
+            damage,
+            force,
+            weapon,
+            explosion,
+            shooter,
+        } => {
+            return EventCallback::Explosion(events_v02::ExplosionInfo {
+                point: to_wit_vec3(*point),
+                radius: *radius,
+                damage: *damage,
+                force: *force,
+                weapon: *weapon,
+                explosion: *explosion,
+                shooter: *shooter,
+            })
+        }
         E::ProjectileHit {
             shooter,
             weapon,
@@ -1523,7 +1552,7 @@ pub(super) fn to_wit_event_v02(event: &phase2b::EventV02) -> events_v02::EventV0
             vehicle_a_token: *vehicle_a_token,
             reason: reason.clone(),
         }),
-    }
+    })
 }
 
 pub(super) fn p2b_host_err(msg: String) -> types::Error {
@@ -2191,7 +2220,8 @@ impl animations::Host for Data {
         loop_anim: bool,
     ) -> Result<modifier_types::OwnedHandle, types::Error> {
         self.v02_stage("animations", "anim.play", true)?;
-        phase2b::validate_play_anim(r, &asset_or_kf, blend_in, speed).map_err(invalid_arg)?;
+        self.gate_assets(|| phase2b::validate_play_anim(r, &asset_or_kf, blend_in, speed))
+            .map_err(invalid_arg)?;
         let (token, out_handle) = self.mint_handle(owned_handles::HandleKind::Animation)?;
         let owner = self.scope.owner.clone();
         self.scope.state().record_phase2b_command(
@@ -2281,6 +2311,38 @@ impl animations::Host for Data {
 }
 
 impl spatial_query::Host for Data {
+    fn find_refs(
+        &mut self,
+        mut bases: Vec<u32>,
+        center: types::Vec3,
+        radius: f32,
+        max: u32,
+    ) -> Result<Vec<spatial_query::PlacedRef>, types::Error> {
+        self.v02_stage("spatial-query", "game.read", false)?;
+        let center = from_wit_vec3(center);
+        phase2b::validate_spatial_radius(center, radius, max).map_err(invalid_arg)?;
+        if bases.is_empty() || bases.len() > 64 || bases.contains(&0) {
+            return Err(invalid_arg("expected 1..64 nonzero base IDs".into()));
+        }
+        bases.sort_unstable();
+        bases.dedup();
+        if self.motion || self.visual_state.is_some() || self.in_audio_decide {
+            return Err(gameplay::error(ErrorCode::WrongStage, "find-refs needs the gameplay stage"));
+        }
+        let host = self.phase2b_host()
+            .ok_or_else(|| gameplay::error(ErrorCode::NotLoaded, "no spatial host"))?;
+        Ok(host
+            .find_refs(&bases, center, radius, max)
+            .map_err(|msg| gameplay::error(ErrorCode::NotLoaded, msg))?
+            .into_iter()
+            .map(|(reference, base, pos)| spatial_query::PlacedRef {
+                reference,
+                base,
+                pos: to_wit_vec3(pos),
+            })
+            .collect())
+    }
+
     fn actors_in_radius(
         &mut self,
         pos: types::Vec3,
@@ -2379,33 +2441,72 @@ impl spatial_query::Host for Data {
 }
 
 impl events_v02::Host for Data {
-    fn subscribe(&mut self, kind: events_v02::EventKindV02) -> Result<(), types::Error> {
-        self.v02_stage("events-v02", "events", true)?;
-        let k = from_wit_event_kind_v02(kind);
-        self.extensions.events_v02_mask |= k.bit();
+    fn subscribe_explosion(&mut self, enabled: bool) -> Result<(), types::Error> {
+        self.set_event_subscription(phase2b::EventKindV02::Explosion, enabled)
+    }
+
+    fn set_vehicle_hit_subscription(&mut self, enabled: bool) -> Result<(), types::Error> {
+        self.v02_stage("events-v02", "events", enabled)?;
+        let kind = phase2b::EventKindV02::VehicleHit;
         let owner = self.scope.owner.clone();
-        self.scope.state().record_phase2b_command(
-            &owner,
+        let command = if enabled {
             Phase2bCommand::SubscribeEventV02 {
                 owner: owner.clone(),
-                kind: k,
-            },
-        );
+                kind,
+            }
+        } else {
+            Phase2bCommand::UnsubscribeEventV02 {
+                owner: owner.clone(),
+                kind,
+            }
+        };
+        if !self.scope.state().record_phase2b_command(&owner, command) {
+            return Err(p2b_host_err("per-call command queue is full".into()));
+        }
+        if enabled {
+            self.extensions.events_v02_mask |= kind.bit();
+        } else {
+            self.extensions.events_v02_mask &= !kind.bit();
+        }
         Ok(())
     }
 
+    fn subscribe(&mut self, kind: events_v02::EventKindV02) -> Result<(), types::Error> {
+        self.set_event_subscription(from_wit_event_kind_v02(kind), true)
+    }
+
     fn unsubscribe(&mut self, kind: events_v02::EventKindV02) -> Result<(), types::Error> {
-        self.v02_stage("events-v02", "events", false)?;
-        let k = from_wit_event_kind_v02(kind);
-        self.extensions.events_v02_mask &= !k.bit();
+        self.set_event_subscription(from_wit_event_kind_v02(kind), false)
+    }
+}
+
+impl Data {
+    fn set_event_subscription(
+        &mut self,
+        kind: phase2b::EventKindV02,
+        enabled: bool,
+    ) -> Result<(), types::Error> {
+        self.v02_stage("events-v02", "events", enabled)?;
+        if enabled && kind == phase2b::EventKindV02::Explosion && !self.has_explosion_callback {
+            return Err(invalid_arg(
+                "explosion subscription requires a compatible on-explosion export".into(),
+            ));
+        }
         let owner = self.scope.owner.clone();
-        self.scope.state().record_phase2b_command(
-            &owner,
+        let command = if enabled {
+            self.extensions.events_v02_mask |= kind.bit();
+            Phase2bCommand::SubscribeEventV02 {
+                owner: owner.clone(),
+                kind,
+            }
+        } else {
+            self.extensions.events_v02_mask &= !kind.bit();
             Phase2bCommand::UnsubscribeEventV02 {
                 owner: owner.clone(),
-                kind: k,
-            },
-        );
+                kind,
+            }
+        };
+        self.scope.state().record_phase2b_command(&owner, command);
         Ok(())
     }
 }
@@ -2533,6 +2634,16 @@ pub(super) fn to_wit_pre_damage_event(
     }
 }
 
+pub(super) fn to_wit_damage_origins(
+    event: &phase2b1::PreDamageEvent,
+) -> combat_pipeline::DamageOrigins {
+    combat_pipeline::DamageOrigins {
+        blast_center: event.blast_center.map(to_wit_vec3),
+        source_pos: event.source_pos.map(to_wit_vec3),
+        victim_pos: event.victim_pos.map(to_wit_vec3),
+    }
+}
+
 pub(super) fn from_wit_damage_decision(
     d: combat_pipeline::DamageDecision,
 ) -> phase2b1::DamageDecision {
@@ -2545,7 +2656,7 @@ pub(super) fn from_wit_damage_decision(
 }
 
 impl Data {
-    fn phase2b1_host(&self) -> Option<std::sync::Arc<dyn Phase2b1Host>> {
+    pub(super) fn phase2b1_host(&self) -> Option<std::sync::Arc<dyn Phase2b1Host>> {
         self.scope.state().phase2b1()
     }
 
@@ -2751,7 +2862,8 @@ impl hud_overlay::Host for Data {
         spec: hud_overlay::HudIconSpec,
     ) -> Result<modifier_types::OwnedHandle, types::Error> {
         self.v02_stage("hud-overlay", "ui.overlay", true)?;
-        let spec = phase2b1::validate_hud_icon_spec(&from_wit_hud_icon(spec))
+        let spec = self
+            .gate_assets(|| phase2b1::validate_hud_icon_spec(&from_wit_hud_icon(spec)))
             .map_err(invalid_arg)?;
         let (token, out_handle) = self.mint_bounded_handle(
             owned_handles::HandleKind::HudElement,
@@ -2776,7 +2888,8 @@ impl hud_overlay::Host for Data {
         spec: hud_overlay::RadialMenuSpec,
     ) -> Result<modifier_types::OwnedHandle, types::Error> {
         self.v02_stage("hud-overlay", "ui.overlay", true)?;
-        let spec = phase2b1::validate_radial_menu_spec(&from_wit_radial_menu(spec))
+        let spec = self
+            .gate_assets(|| phase2b1::validate_radial_menu_spec(&from_wit_radial_menu(spec)))
             .map_err(invalid_arg)?;
         let (token, out_handle) = self.mint_bounded_handle(
             owned_handles::HandleKind::HudElement,
@@ -2798,6 +2911,10 @@ impl hud_overlay::Host for Data {
 }
 
 impl combat_pipeline::Host for Data {
+    fn get_damage_origins(&mut self) -> Option<combat_pipeline::DamageOrigins> {
+        self.extensions.damage_origins
+    }
+
     fn subscribe_pre_damage(&mut self) -> Result<(), types::Error> {
         self.v02_stage("combat-pipeline", "combat.write", true)?;
         self.extensions.pre_damage_subscribed = true;
@@ -2837,7 +2954,9 @@ impl combat_pipeline::Host for Data {
             impact_color: from_wit_rgba(spec.impact_color),
             lifetime_secs: spec.lifetime_secs,
         };
-        let spec = phase2b1::validate_projectile_spec(&domain).map_err(invalid_arg)?;
+        let spec = self
+            .gate_assets(|| phase2b1::validate_projectile_spec(&domain))
+            .map_err(invalid_arg)?;
         let (token, out_handle) = self.mint_bounded_handle(
             owned_handles::HandleKind::Projectile,
             0,
@@ -2907,16 +3026,27 @@ pub(super) fn from_wit_dialogue_response(
 }
 
 impl Data {
-    fn phase2c_host(&self) -> Option<std::sync::Arc<dyn Phase2cHost>> {
+    pub(super) fn phase2c_host(&self) -> Option<std::sync::Arc<dyn Phase2cHost>> {
         self.scope.state().phase2c()
     }
 
-    fn define_runtime_form_inner(
+    // Reject a command that would be dropped before reserving an ID or minting a handle.
+    fn check_content_command_slot(&self) -> Result<(), types::Error> {
+        if self.scope.state().command_queue_full(&self.scope.owner) {
+            return Err(gameplay::error(ErrorCode::Failed, "per-call command queue full"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn define_runtime_form_inner(
         &mut self,
         spec: phase2c::RuntimeFormSpec,
     ) -> Result<content::RuntimeFormResult, types::Error> {
         self.v02_stage("content", "content.define", true)?;
-        phase2c::validate_runtime_form_spec(&spec).map_err(invalid_arg)?;
+        self.gate_assets(|| phase2c::validate_runtime_form_spec(&spec)).map_err(invalid_arg)?;
+        if matches!(&spec, phase2c::RuntimeFormSpec::Npc(npc) if npc.face_from.is_some()) {
+            self.check_content_command_slot()?;
+        }
         self.check_bounded_handle_quota(
             owned_handles::HandleKind::RuntimeForm,
             256,
@@ -3076,6 +3206,7 @@ impl content::Host for Data {
             min_level: spec.min_level,
             ranks: spec.ranks,
             playable: spec.playable,
+            extras: None,
         }))
     }
 
@@ -3107,9 +3238,28 @@ impl content::Host for Data {
         &mut self,
         spec: content::NpcDef,
     ) -> Result<content::RuntimeFormResult, types::Error> {
+        self.define_npc_with_face(content::NpcFaceDef {
+            key: spec.key,
+            clone_from: spec.clone_from,
+            name: spec.name,
+            face_from: None,
+            race: spec.race,
+            female: spec.female,
+            level: spec.level,
+            health: spec.health,
+            factions: spec.factions,
+            inventory: spec.inventory,
+        })
+    }
+
+    fn define_npc_with_face(
+        &mut self,
+        spec: content::NpcFaceDef,
+    ) -> Result<content::RuntimeFormResult, types::Error> {
         self.define_runtime_form_inner(phase2c::RuntimeFormSpec::Npc(phase2c::NpcDef {
             key: spec.key,
             clone_from: spec.clone_from,
+            face_from: spec.face_from,
             name: spec.name,
             race: spec.race,
             female: spec.female,
@@ -3178,11 +3328,15 @@ impl content::Host for Data {
             scale: spec.scale,
         };
         phase2c::validate_spawn_ref_spec(&domain).map_err(invalid_arg)?;
+        self.check_content_command_slot()?;
         self.check_bounded_handle_quota(
             owned_handles::HandleKind::WorldReference,
             256,
             "content world-reference",
         )?;
+        if self.scope.state().command_queue_full(&self.scope.owner) {
+            return Err(p2b_host_err("command queue full".into()));
+        }
         let ref_id = match self.phase2c_host() {
             Some(host) => host
                 .allocate_world_ref(domain.base)
@@ -3304,7 +3458,7 @@ impl content::Host for Data {
             npc_outfit: patch.npc_outfit,
             model: patch.model,
         };
-        phase2c::validate_form_layer_patch(&domain).map_err(invalid_arg)?;
+        self.gate_assets(|| phase2c::validate_form_layer_patch(&domain)).map_err(invalid_arg)?;
         let mode: BlendMode = spec.mode.into();
         if !spec.weight.is_finite() || !(0.0..=1.0).contains(&spec.weight) {
             return Err(invalid_arg("layer weight must be finite in [0.0, 1.0]".to_string()));
@@ -3749,8 +3903,10 @@ impl dialogue_audio::Host for Data {
         duration_secs: f32,
     ) -> Result<(), types::Error> {
         self.v02_stage("dialogue-audio", "dialogue.write", true)?;
-        phase2c::validate_say_line(actor, &text, audio_asset.as_deref(), duration_secs)
-            .map_err(invalid_arg)?;
+        self.gate_assets(|| {
+            phase2c::validate_say_line(actor, &text, audio_asset.as_deref(), duration_secs)
+        })
+        .map_err(invalid_arg)?;
         let owner = self.scope.owner.clone();
         self.scope.state().record_phase2c_command(
             &owner,
@@ -4008,7 +4164,7 @@ impl rpg_economy::Host for Data {
             text: spec.text,
             audio_asset: spec.audio_asset,
         };
-        phase2c1::validate_note_spec(&domain).map_err(invalid_arg)?;
+        self.gate_assets(|| phase2c1::validate_note_spec(&domain)).map_err(invalid_arg)?;
         let (token, out_handle) = self.mint_bounded_handle(
             owned_handles::HandleKind::Note,
             0,
@@ -4125,7 +4281,7 @@ impl status_effects::Host for Data {
                 .collect(),
             tick_interval_secs: spec.tick_interval_secs,
         };
-        phase2c1::validate_status_effect_spec(&domain).map_err(invalid_arg)?;
+        self.gate_assets(|| phase2c1::validate_status_effect_spec(&domain)).map_err(invalid_arg)?;
         let (token, out_handle) = self.mint_bounded_handle(
             owned_handles::HandleKind::StatusEffect,
             0,
@@ -4264,7 +4420,7 @@ impl vehicles::Host for Data {
                 angular_drag: t.angular_drag,
             }),
         };
-        crate::phase2d::validate_vehicle_spec(&domain).map_err(invalid_arg)?;
+        self.gate_assets(|| crate::phase2d::validate_vehicle_spec(&domain)).map_err(invalid_arg)?;
         let owner = self.scope.owner.clone();
         self.scope.state().record_phase2d_command(
             &owner,
@@ -4471,6 +4627,141 @@ impl vehicles::Host for Data {
             crate::phase2d::Phase2dCommand::OpenVehicleTrunk { token },
         );
         Ok(())
+    }
+
+    fn set_model_transform(
+        &mut self,
+        vehicle_key: String,
+        transform: vehicles::ModelTransform,
+    ) -> Result<(), types::Error> {
+        self.v02_stage("vehicles", "vehicles.control", true)?;
+        crate::phase2d::validate_key(&vehicle_key, "vehicle-key").map_err(invalid_arg)?;
+        let transform = crate::phase2d::ModelTransform {
+            scale: transform.model_scale,
+            forward: transform.model_forward.map(|f| match f {
+                vehicles::ModelForward::PosX => crate::phase2d::ModelForward::PosX,
+                vehicles::ModelForward::NegX => crate::phase2d::ModelForward::NegX,
+                vehicles::ModelForward::PosZ => crate::phase2d::ModelForward::PosZ,
+                vehicles::ModelForward::NegZ => crate::phase2d::ModelForward::NegZ,
+            }),
+        };
+        crate::phase2d::validate_model_transform(&transform).map_err(invalid_arg)?;
+        let owner = self.scope.owner.clone();
+        self.scope
+            .state()
+            .try_record_phase2d_command(
+                &owner,
+                crate::phase2d::Phase2dCommand::SetModelTransform {
+                    vehicle_key,
+                    transform,
+                },
+            )
+            .map_err(|msg| gameplay::error(ErrorCode::Failed, msg))
+    }
+
+    fn set_use_prompt(
+        &mut self,
+        handle: modifier_types::OwnedHandle,
+        prompt: vehicles::UsePrompt,
+    ) -> Result<(), types::Error> {
+        self.v02_stage("vehicles", "vehicles.control", true)?;
+        let token = self.check_handle(handle, owned_handles::HandleKind::Vehicle)?;
+        let prompt = match prompt {
+            vehicles::UsePrompt::Default => crate::phase2d::VehicleUsePrompt::Default,
+            vehicles::UsePrompt::None => crate::phase2d::VehicleUsePrompt::None,
+            vehicles::UsePrompt::Label(text) => crate::phase2d::VehicleUsePrompt::Label(text),
+        };
+        crate::phase2d::validate_use_prompt(&prompt).map_err(invalid_arg)?;
+        let owner = self.scope.owner.clone();
+        self.scope
+            .state()
+            .try_record_phase2d_command(
+                &owner,
+                crate::phase2d::Phase2dCommand::SetUsePrompt { token, prompt },
+            )
+            .map_err(|msg| gameplay::error(ErrorCode::Failed, msg))
+    }
+
+    fn set_pass_through(
+        &mut self,
+        handle: modifier_types::OwnedHandle,
+        refs: Vec<u32>,
+    ) -> Result<(), types::Error> {
+        self.v02_stage("vehicles", "vehicles.control", false)?;
+        let token = self.check_handle(handle, owned_handles::HandleKind::Vehicle)?;
+        if refs.len() > 64 {
+            return Err(invalid_arg(
+                "a vehicle drives through at most 64 references".into(),
+            ));
+        }
+        let mut state = self.scope.state();
+        if state.phase3a().is_some_and(|h| !h.is_authoritative_host()) {
+            return Err(gameplay::error(
+                ErrorCode::Denied,
+                "only the host says what a vehicle drives through",
+            ));
+        }
+        state
+            .try_record_phase2d_command(
+                &self.scope.owner,
+                crate::phase2d::Phase2dCommand::SetPassThrough { token, refs },
+            )
+            .map_err(|msg| gameplay::error(ErrorCode::Failed, msg))
+    }
+
+    fn set_power_limit(
+        &mut self,
+        handle: modifier_types::OwnedHandle,
+        limit: f32,
+    ) -> Result<(), types::Error> {
+        self.v02_stage("vehicles", "vehicles.control", false)?;
+        let token = self.check_handle(handle, owned_handles::HandleKind::Vehicle)?;
+        if !(0.0..=1.0).contains(&limit) {
+            return Err(invalid_arg("power limit must be in 0..1".into()));
+        }
+        let mut state = self.scope.state();
+        if state.phase3a().is_some_and(|h| !h.is_authoritative_host()) {
+            return Err(gameplay::error(
+                ErrorCode::Denied,
+                "send a power request to the host",
+            ));
+        }
+        state
+            .try_record_phase2d_command(
+                &self.scope.owner,
+                crate::phase2d::Phase2dCommand::SetPowerLimit { token, limit },
+            )
+            .map_err(|msg| gameplay::error(ErrorCode::Failed, msg))
+    }
+
+    fn get_power_limit(
+        &mut self,
+        handle: modifier_types::OwnedHandle,
+    ) -> Result<f32, types::Error> {
+        self.v02_stage("vehicles", "vehicles.control", false)?;
+        let token = self.check_handle(handle, owned_handles::HandleKind::Vehicle)?;
+        self.scope
+            .state()
+            .phase2d()
+            .ok_or_else(|| invalid_arg("vehicles unavailable".into()))?
+            .power_limit(&self.scope.owner, token)
+            .map_err(p2b_host_err)
+    }
+
+    fn get_vehicle_surfaces(
+        &mut self,
+        handle: modifier_types::OwnedHandle,
+    ) -> Result<(String, Vec<String>), types::Error> {
+        self.v02_stage("vehicles", "vehicles.control", false)?;
+        let token = self.check_handle(handle, owned_handles::HandleKind::Vehicle)?;
+        let owner = self.scope.owner.clone();
+        let state = match self.scope.state().phase2d() {
+            Some(host) => host
+                .get_vehicle_state(&owner, token)
+                .map_err(p2b_host_err)?,
+            None => crate::phase2d::VehicleState::default(),
+        };
+        Ok(state.surfaces())
     }
 
     fn get_vehicle_state(

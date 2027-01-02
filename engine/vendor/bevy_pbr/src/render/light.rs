@@ -183,6 +183,10 @@ bitflags::bitflags! {
         const NVF_OUTDOOR_SUN                   = 1 << 4;
         // NVForever primary key light (#6217): the outdoor sun/moon or interior key light ([`NvfPrimaryKeyLight`]).
         const NVF_PRIMARY_KEY                   = 1 << 5;
+        // NVForever shadow far fade (#8996): the last cascade fades out ([`NvfShadowFarFade`]).
+        const NVF_FAR_FADE                      = 1 << 6;
+        // NVForever first-person arms shade light (#5883; [`NvfArmsShade`]).
+        const NVF_ARMS_SHADE                    = 1 << 7;
         const NONE                              = 0;
         const UNINITIALIZED                     = 0xFFFF;
     }
@@ -204,6 +208,23 @@ pub struct NvfOutdoorSun;
 /// Bevy inserts none; without it the flags are as upstream's.
 #[derive(Component, Clone, Copy, Default, Debug)]
 pub struct NvfPrimaryKeyLight;
+
+/// NVForever shadow far fade (#8996, engine/vendor/README.md). On the render-world entity
+/// of a directional light, its last shadow cascade fades to unshadowed over the outer
+/// `cascades_overlap_proportion` of its far bound instead of ending in a hard edge:
+/// `prepare_lights` sets `DIRECTIONAL_LIGHT_FLAGS_NVF_FAR_FADE_BIT` in its GPU flags and
+/// `shadows.wesl` `fetch_directional_shadow` reads it. Bevy inserts none; without it the
+/// flags and the shadows are as upstream's.
+#[derive(Component, Clone, Copy, Default, Debug)]
+pub struct NvfShadowFarFade;
+
+/// NVForever first-person arms shade light (#5883). On the render-world entity of the
+/// directional light spawned as `player_body::ArmsShade`, marks the tiny sun-synchronous
+/// shadow light as needed only by `SHADE_LIGHT` first-person materials: `prepare_lights`
+/// sets `DIRECTIONAL_LIGHT_FLAGS_NVF_ARMS_SHADE_BIT` in its GPU flags, and the PBR
+/// lighting loop skips that light on every other pixel. Bevy inserts none.
+#[derive(Component, Clone, Copy, Default, Debug)]
+pub struct NvfArmsShade;
 
 #[derive(Copy, Clone, ShaderType, Default, Debug)]
 pub struct GpuRectLight {
@@ -1172,7 +1193,7 @@ pub fn prepare_lights(
     ),
     // NVForever held shadow maps: the hold, and the directional shadow texture of the last
     // frame (see where the texture is taken below).
-    (mut hold_directional, nvf_reuse_directional, mut last_directional_texture, mut nvf_directional_high_water, mut nvf_last_directional_cascades, nvf_outdoor_sun, nvf_primary_key, hold_lights, mut nvf_light_record, mut nvf_last_point_texture, mut nvf_view_cache, mut nvf_parked, mut nvf_was_on): (
+    (mut hold_directional, nvf_reuse_directional, mut last_directional_texture, mut nvf_directional_high_water, mut nvf_last_directional_cascades, nvf_outdoor_sun, nvf_primary_key, nvf_far_fade, nvf_arms_shade, hold_lights, mut nvf_light_record, mut nvf_last_point_texture, mut nvf_view_cache, mut nvf_parked, mut nvf_was_on): (
         Option<ResMut<HoldDirectionalShadowMaps>>,
         // NVForever shared directional shadow maps: donor + skip views.
         Option<Res<NvfReuseDirectionalShadowMaps>>,
@@ -1185,6 +1206,10 @@ pub fn prepare_lights(
         Query<(), With<NvfOutdoorSun>>,
         // NVForever primary key light (#6217): the outdoor sun/moon or interior key light.
         Query<(), With<NvfPrimaryKeyLight>>,
+        // NVForever shadow far fade (#8996): the lights whose last cascade fades out.
+        Query<(), With<NvfShadowFarFade>>,
+        // NVForever first-person arms shade light (#5883).
+        Query<(), With<NvfArmsShade>>,
         // NVForever held light shadow maps: the hold and the slots, and what each layer was
         // last drawn with.
         Option<Res<HoldLightShadowMaps>>,
@@ -2569,6 +2594,14 @@ pub fn prepare_lights(
             // NVForever primary key light (#6217).
             if nvf_primary_key.contains(*light_entity) {
                 flags |= DirectionalLightFlags::NVF_PRIMARY_KEY;
+            }
+            // NVForever shadow far fade (#8996).
+            if nvf_far_fade.contains(*light_entity) {
+                flags |= DirectionalLightFlags::NVF_FAR_FADE;
+            }
+            // NVForever first-person arms shade light (#5883).
+            if nvf_arms_shade.contains(*light_entity) {
+                flags |= DirectionalLightFlags::NVF_ARMS_SHADE;
             }
 
             gpu_directional_lights[index] = GpuDirectionalLight {

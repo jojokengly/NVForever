@@ -7,6 +7,7 @@
 //! in `bevy_pbr::lighting`) with the game's, and [`spawn_light`] sets intensities in
 //! display units.
 
+use fnv_extender::traits::*;
 use bevy::prelude::*;
 use bevy::shader::Shader;
 use fnv_world::lighting::{light_data, light_flags, placed_light_radius, ref_xrds};
@@ -188,9 +189,9 @@ impl Plugin for LightsPlugin {
                     patch_display_sum,
                     dropped_lights,
                     sync_script_lights,
-                    animate_lights.run_if(nvf_play::photo_mode::view_live),
+                    animate_lights.run_if(nvf_play_photo::photo_mode::view_live),
                     bind_model_lights,
-                    animate_model_lights.run_if(nvf_play::photo_mode::view_live),
+                    animate_model_lights.run_if(nvf_play_photo::photo_mode::view_live),
                 )
                     .chain()
                     .after(nvf_play::PlaySet::Sync),
@@ -567,7 +568,7 @@ impl ModelDimmerLight {
     }
 }
 
-/// One cell-owned light instance, including a currently non-emitting one. The
+/// One placed or script-attached light instance, including a currently non-emitting one. The
 /// renderer derives values from canonical session edits only when their revision
 /// changes (docs/spec-notes/light-session-consumers.md).
 #[derive(Component)]
@@ -670,37 +671,69 @@ fn sync_lights_from_game(game: &fnv_game::Game<'_>, commands: &mut Commands, lig
         if let Some(mut e) = emittance {
             e.color = LinearRgba::rgb(v.shown[0], v.shown[1], v.shown[2]);
         }
-        if !v.emitting {
-            commands.entity(entity).remove::<(PointLight, SpotLight, MovingLight)>();
-            continue;
-        }
-        let color = display_color(v.shown);
-        if let Some(angle) = v.spot {
-            if let Some(mut s) = spot {
-                s.color = color;
-                s.intensity = v.intensity;
-                s.range = v.radius;
-                s.outer_angle = angle;
-                s.inner_angle = angle * 0.8;
-            } else {
-                commands.entity(entity).insert(SpotLight { color, intensity: v.intensity, range: v.radius, outer_angle: angle, inner_angle: angle * 0.8, shadow_maps_enabled: false, ..default() });
-            }
-            commands.entity(entity).remove::<PointLight>();
+        apply_light_values(commands, entity, v, point, spot);
+    }
+}
+
+/// AttachLight uses the base light's traits without a placed reference's radius
+/// offset or model dimmer. Keep the node even at radius zero so scripts can relight it.
+pub(crate) fn attach_script_light(
+    commands: &mut Commands,
+    entity: Entity,
+    game: &fnv_game::Game<'_>,
+    light: fnv_sim::FormId,
+    original: fnv_world::lighting::LightData,
+) -> f32 {
+    let mut instance = SessionLight {
+        base: light.0, original, radius_offset: None, scale: 1.0,
+        model_color: None, model_driven: false, seed: 0.0,
+        seen: Some(game.gaps.jip4.light_revision), base_intensity: 0.0, preset_scale: 1.0,
+    };
+    let session = game.session_light_data(light, original);
+    let values = light_values(session, &instance);
+    instance.base_intensity = values.intensity;
+    commands.entity(entity).insert((instance, crate::light_shadows::ShadowSource(crate::light_shadows::SourceKind::Attached)));
+    apply_light_values(commands, entity, values, None, None);
+    session.radius
+}
+
+fn apply_light_values(
+    commands: &mut Commands,
+    entity: Entity,
+    v: LightValues,
+    point: Option<Mut<'_, PointLight>>,
+    spot: Option<Mut<'_, SpotLight>>,
+) {
+    if !v.emitting {
+        commands.entity(entity).remove::<(PointLight, SpotLight, MovingLight)>();
+        return;
+    }
+    let color = display_color(v.shown);
+    if let Some(angle) = v.spot {
+        if let Some(mut s) = spot {
+            s.color = color;
+            s.intensity = v.intensity;
+            s.range = v.radius;
+            s.outer_angle = angle;
+            s.inner_angle = angle * 0.8;
         } else {
-            if let Some(mut p) = point {
-                p.color = color;
-                p.intensity = v.intensity;
-                p.range = v.radius;
-            } else {
-                commands.entity(entity).insert(PointLight { color, intensity: v.intensity, range: v.radius, shadow_maps_enabled: false, ..default() });
-            }
-            commands.entity(entity).remove::<SpotLight>();
+            commands.entity(entity).insert(SpotLight { color, intensity: v.intensity, range: v.radius, outer_angle: angle, inner_angle: angle * 0.8, shadow_maps_enabled: false, ..default() });
         }
-        if let Some(moving) = v.moving {
-            commands.entity(entity).insert(moving);
+        commands.entity(entity).remove::<PointLight>();
+    } else {
+        if let Some(mut p) = point {
+            p.color = color;
+            p.intensity = v.intensity;
+            p.range = v.radius;
         } else {
-            commands.entity(entity).remove::<MovingLight>();
+            commands.entity(entity).insert(PointLight { color, intensity: v.intensity, range: v.radius, shadow_maps_enabled: false, ..default() });
         }
+        commands.entity(entity).remove::<SpotLight>();
+    }
+    if let Some(moving) = v.moving {
+        commands.entity(entity).insert(moving);
+    } else {
+        commands.entity(entity).remove::<MovingLight>();
     }
 }
 
@@ -771,9 +804,9 @@ type PresetPointLights<'w, 's> = Query<
     ),
 >;
 
-/// Rescale placed LIGH `PointLight` and `SpotLight` intensities by the active visual preset's
+/// Rescale placed and script-attached LIGH `PointLight` and `SpotLight` intensities by the active visual preset's
 /// resolved `point_lights` multiplier (`[lighting]` / per-period / interior) without altering
-/// `MovingLight::full`, `ModelDimmerLight::full`, or non-placed lights (flashlight, studio,
+/// `MovingLight::full`, `ModelDimmerLight::full`, or unrelated lights (flashlight, studio,
 /// minigames) [design, #7524]. Runs in `PostUpdate` so newly streamed-in or script-toggled
 /// lights are scaled on the same frame and paused views (Photo Mode, preset editor) update live.
 fn sync_preset_point_lights(
@@ -809,8 +842,8 @@ fn sync_preset_point_lights(
     }
 }
 
-/// On a LIGH reference's light whose model has a sequence driving that light's colour or
-/// dimmer (docs/spec-notes/model-lights.md): the reference, the light in the model, and,
+/// On a LIGH reference's light whose model has a sequence driving that light's colour,
+/// dimmer or place (docs/spec-notes/model-lights.md): the reference, the light in the model, and,
 /// once the model's rig is drawn ([`LightRig`]), the rig root whose [`Playing`] clip it
 /// follows.
 ///
@@ -1477,6 +1510,7 @@ mod tests {
         use crate::emittance::EmittanceState;
         use crate::outfits::tests::{asset_fixture, asset_fixture_with, av_object, floats, nif, words, TestFiles};
         use nvf_play::dropped::{DroppedLight, DroppedRoot};
+        use nvf_play::script_draw::EditedModels;
         use std::time::Duration;
         use crate::world::{spawn_dormant, StreamStats, WorldData};
         use bevy::ecs::system::RunSystemOnce;
@@ -1784,16 +1818,36 @@ mod tests {
         /// The holder and light source of reference `r`, not enabled at the start of a game
         /// (`world.rs` `spawn_dormant`).
         fn spawn_not_enabled(app: &mut App, cell: Entity, r: u32) -> (Entity, Entity) {
+            spawn_not_enabled_with(app, cell, r, EditedModels::default())
+        }
+
+        /// [`spawn_not_enabled`] with the models scripts gave base forms.
+        fn spawn_not_enabled_with(app: &mut App, cell: Entity, r: u32, edits: EditedModels) -> (Entity, Entity) {
             app.world_mut()
                 .run_system_once(move |mut commands: Commands, world: Res<WorldData>, mut models: ModelCtx, mut emittance: ResMut<EmittanceState>| {
                     let p = placement(world.lo, world.schema, r).unwrap();
                     let mut stats = StreamStats::default();
-                    spawn_dormant(&mut commands, cell, &world, &p, r, Affine3A::IDENTITY, &mut models, &mut None, 1.0, &mut emittance, &mut stats, None);
+                    spawn_dormant(&mut commands, cell, &world, &p, r, Affine3A::IDENTITY, &mut models, &mut None, 1.0, &mut emittance, &edits, &mut stats, None);
                     assert_eq!(stats.lights_hidden, 1);
                 })
                 .unwrap();
             let holder = *app.world().get::<Children>(cell).unwrap().last().unwrap();
             (holder, app.world().get::<Children>(holder).unwrap()[0])
+        }
+
+        /// A light that starts disabled takes what its model says (here: the pulse) from the
+        /// model a script gave its form, as one that starts enabled does.
+        #[test]
+        fn a_light_not_enabled_follows_the_model_a_script_set() {
+            let (mut app, _files) = dimmer_app([0.25, 0.5, 0.75], None, true, [200; 4]);
+            for (edits, pulses) in [
+                (EditedModels::default(), true),
+                (EditedModels::new([(POINT, "bare.nif".to_string())].into()), false),
+            ] {
+                let cell = cell(&mut app);
+                let (_, source) = spawn_not_enabled_with(&mut app, cell, POINT_REF, edits);
+                assert_eq!(app.world().get::<ModelDimmerLight>(source).is_some(), pulses);
+            }
         }
 
         /// What Bevy's visibility propagation makes of an entity and its ancestors: the
@@ -1906,7 +1960,7 @@ mod tests {
             let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/script/functions.json");
             let json = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
             let data = Box::leak(Box::new(fnv_game::GameData::build(world.lo, world.schema, fnv_script::FunctionTable::load(&path).unwrap(), &json, sim.refs)));
-            let game = fnv_game::Game::new(data, World::new(sim.forms, sim.refs, SimConfig::default()), Default::default());
+            let game = fnv_extender::new_game(data, World::new(sim.forms, sim.refs, SimConfig::default()), Default::default());
             app.insert_resource(LightGame(game)).init_resource::<Time>();
         }
 
@@ -1927,6 +1981,29 @@ mod tests {
         fn instances(app: &mut App) -> usize {
             let mut query = app.world_mut().query_filtered::<Entity, With<SessionLight>>();
             query.iter(app.world()).count()
+        }
+
+        #[test]
+        fn attached_light_tracks_edits_before_and_after_attachment() {
+            let (mut app, _files) = session_app();
+            source(&mut app, "SetLightTraitNumeric (BuildRef 0 256) 0 410");
+            let entity = app.world_mut().spawn(Transform::from_xyz(2.5, -3.0, 10.0)).id();
+            app.world_mut().run_system_once(move |mut commands: Commands, game: Res<LightGame>, world: Res<WorldData>| {
+                let original = fnv_world::lighting::light_data(world.lo, world.schema, 256).unwrap();
+                attach_script_light(&mut commands, entity, &game.0, FormId(256), original);
+            }).unwrap();
+            assert_eq!(app.world().get::<PointLight>(entity).unwrap().range, 410.0);
+            source(&mut app, "SetLightTraitNumeric (BuildRef 0 256) 0 0");
+            app.update();
+            assert!(app.world().get::<PointLight>(entity).is_none());
+            source(&mut app, "SetLightTraitNumeric (BuildRef 0 256) 0 512\nSetLightTraitNumeric (BuildRef 0 256) 1 32\nSetLightTraitNumeric (BuildRef 0 256) 6 2");
+            app.update();
+            let p = app.world().get::<PointLight>(entity).unwrap();
+            assert_eq!(p.range, 512.0);
+            assert_eq!(p.color, display_color([32.0 / 255.0, 200.0 / 255.0, 100.0 / 255.0]));
+            assert_eq!(p.intensity, lumens(2.0, crate::sky::light_unit()));
+            assert_eq!(app.world().get::<Transform>(entity).unwrap().translation, Vec3::new(2.5, -3.0, 10.0));
+            assert_eq!(instances(&mut app), 1);
         }
 
         #[test]

@@ -1,0 +1,18 @@
+[[scenario]]
+name = "itr-force-reload"
+source = "docs/spec-notes/ext-itr.md §8 (ForceReload), #10685"
+note = "The player draws a 10mm pistol, fires, reloads via Player.ForceReload with a partly used magazine, again with a full magazine, and once more right after a shot during recovery: all three complete and log 'combat: reloaded'"
+areas = ["combat", "scripts"]
+paths = [
+  "crates/fnv-combat/src/attack.rs",
+  "crates/fnv-game/src/ext_state/nvse_itr2.rs",
+  "crates/fnv-extender/src/nvse_itr2.rs",
+  "engine/nvf-play/src/combat.rs",
+]
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_EQUIP = "0000434F", NVF_PLAY_TEST_GIVE = "00004241:100", NVF_PLAY_TEST_CONTROL = "4:weapon,7:fire,7.2:fire,15:fire,15.2:fire", NVF_PLAY_TEST_CONSOLE = "9:Player.ForceReload;9.2:close;12.5:Player.ForceReload;12.7:close;15.05:Player.ForceReload;15.25:close" }
+args = ["--cell", "GSGeneralStore", "--play", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 20
+expect = [
+  { re = 'combat: reloaded [1-9]\d*, magazine 12', min = 2, label = "partly used magazine and post-shot forced reloads refill the magazine" },
+  { re = 'combat: reloaded 0, magazine 12', min = 1, label = "full magazine ForceReload still runs and completes a reload" },
+]

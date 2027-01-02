@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Unified Luau script host for NVForever Code Mods (`api = "0.1"` and `api = "0.2"`).
+//! Unified Luau script host for NVForever Code Mods.
 //!
 //! Built with `mlua` (vendored Luau) targeting `wasm32-wasip2`. At load time it
-//! queries `codemod.api-version()` and exposes `0.2`-only modules (`mod_scope`)
-//! strictly when `api == "0.2"`.
+//! queries `codemod.api-version()` and installs each API supported by the manifest.
 use mlua::{Function, Lua, LuaOptions, MultiValue, RegistryKey, StdLib, Value as LuaValue};
 use std::cell::RefCell;
 
@@ -17,6 +16,11 @@ mod api_v06;
 mod jobs;
 mod payload;
 
+fn lua_integer_to_i32(value: mlua::Integer) -> Result<i32, std::num::TryFromIntError> {
+    // Widen exactly first so the checked conversion works for either Lua integer width.
+    i32::try_from(i128::from(value))
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "the canonical ABI flattens WIT records"
@@ -28,6 +32,7 @@ mod bindings {
         package nvforever:script-host;
 
         world sandbox {
+            import discard-failed-callback: func();
             include nvforever:api/rust-sdk-v04@0.4.0;
             export prepare-scripts: func(files: list<tuple<string, list<u8>>>) -> result<_, string>;
             export eval-repl: func(source: string) -> result<string, string>;
@@ -92,6 +97,12 @@ mod bindings {
             "nvforever:api/events-v031@0.3.1": nvforever_codemod::v031::events_v031,
             "nvforever:api/audio-3d-ext@0.3.1": nvforever_codemod::v031::audio_3d_ext,
             "nvforever:api/spatial-query-ext@0.3.1": nvforever_codemod::v031::spatial_query_ext,
+            "nvforever:api/game-controls@0.3.1": nvforever_codemod::v031::game_controls,
+            "nvforever:api/player-melee@0.3.1": nvforever_codemod::v031::player_melee,
+            "nvforever:api/viewmodel@0.3.1": nvforever_codemod::v031::viewmodel,
+            "nvforever:api/ai-pursuit@0.3.1": nvforever_codemod::v031::ai_pursuit,
+            "nvforever:api/player-barrier@0.3.1": nvforever_codemod::v031::player_barrier,
+            "nvforever:api/player-weapons@0.3.1": nvforever_codemod::v031::player_weapons,
             "nvforever:api/world-sim-ext@0.3.1": nvforever_codemod::v031::world_sim_ext,
             "nvforever:api/actor-query@0.3.1": nvforever_codemod::v031::actor_query,
             "nvforever:api/render-ext@0.3.1": nvforever_codemod::v031::render_ext,
@@ -104,7 +115,11 @@ mod bindings {
             "nvforever:api/anim-events@0.4.0": nvforever_codemod::v04::anim_events,
             "nvforever:api/physical-rig@0.4.0": nvforever_codemod::v04::physical_rig,
             "nvforever:api/motion-debug@0.4.0": nvforever_codemod::v04::motion_debug,
+            "nvforever:api/crosshair@0.4.0": nvforever_codemod::v04::crosshair,
             "nvforever:api/radio-audio@0.4.0": nvforever_codemod::v04::radio_audio,
+            "nvforever:api/vehicle-motion@0.4.0": nvforever_codemod::v04::vehicle_motion,
+            "nvforever:api/vehicle-shot-boxes@0.4.0": nvforever_codemod::v04::vehicle_shot_boxes,
+            "nvforever:api/vfs-config@0.4.0": nvforever_codemod::v04::vfs_config,
             "nvforever:api/combat-vats@0.4.0": nvforever_codemod::v04::combat_vats,
             "nvforever:api/camera-cinematic@0.4.0": nvforever_codemod::v04::camera_cinematic,
             "nvforever:api/world-destruct@0.4.0": nvforever_codemod::v04::world_destruct,
@@ -114,6 +129,18 @@ mod bindings {
             "nvforever:api/vfx-render-v04@0.4.0": nvforever_codemod::v04::vfx_render_v04,
             "nvforever:api/anim-ik-v04@0.4.0": nvforever_codemod::v04::anim_ik_v04,
             "nvforever:api/dialogue-v04@0.4.0": nvforever_codemod::v04::dialogue_v04,
+            "nvforever:api/forms-v04@0.4.0": nvforever_codemod::v04::forms_v04,
+            "nvforever:api/content-v04@0.4.0": nvforever_codemod::v04::content_v04,
+            "nvforever:api/coop-revive-v04@0.4.0": nvforever_codemod::v04::coop_revive_v04,
+            "nvforever:api/second-action-v04@0.4.0": nvforever_codemod::v04::second_action_v04,
+            "nvforever:api/world-read-v04@0.4.0": nvforever_codemod::v04::world_read_v04,
+            "nvforever:api/lang-v04@0.4.0": nvforever_codemod::v04::lang_v04,
+            "nvforever:api/split-premades-v04@0.4.0": nvforever_codemod::v04::split_premades_v04,
+            "nvforever:api/actor-control-v04@0.4.0": nvforever_codemod::v04::actor_control_v04,
+            "nvforever:api/container-rules@0.4.0": nvforever_codemod::v04::container_rules,
+            "nvforever:api/screen-v04@0.4.0": nvforever_codemod::v04::screen_v04,
+            "nvforever:api/water@0.4.0": nvforever_codemod::v04::water,
+            "nvforever:api/coop-players@0.4.0": nvforever_codemod::v04::coop_players,
             "nvforever:api/events-v04@0.4.0": nvforever_codemod::v04::events_v04,
         },
     });
@@ -148,7 +175,7 @@ thread_local! {
 
 /// The manifest's API version as a comparable `(major, minor, patch)` tuple, so a
 /// check is "this version or newer" rather than a list a newer version falls
-/// through (#8471). Spellings are `0.1`, `0.2`, `0.3`, `0.3.1`, `0.4`.
+/// through (#8471). Spellings include `0.3.1`, `0.4` and `0.4.1`.
 fn api_version_tuple() -> (u32, u32, u32) {
     let v = nvforever_codemod::codemod::api_version();
     let mut parts = v.split('.');
@@ -180,7 +207,7 @@ fn is_v06_or_newer() -> bool {
     api_version_tuple() >= (0, 6, 0)
 }
 
-fn is_v04_or_newer() -> bool {
+fn is_v04() -> bool {
     api_version_tuple() >= (0, 4, 0)
 }
 
@@ -198,7 +225,7 @@ impl ScriptHost {
         if is_v031_or_newer() {
             api_v031::install(&lua).map_err(|e| e.to_string())?;
         }
-        if is_v04_or_newer() {
+        if is_v04() {
             api_v04::install(&lua).map_err(|e| e.to_string())?;
         }
         if is_v05_or_newer() {
@@ -257,7 +284,12 @@ impl ScriptHost {
 }
 
 fn with_host<R>(f: impl FnOnce(&mut ScriptHost) -> Result<R, String>) -> Result<R, String> {
-    HOST.with_borrow_mut(|host| f(host.as_mut().ok_or("scripts were not prepared")?))
+    let result =
+        HOST.with_borrow_mut(|host| f(host.as_mut().ok_or("scripts were not prepared")?));
+    if result.is_err() {
+        bindings::discard_failed_callback();
+    }
+    result
 }
 
 fn log_error(result: Result<(), String>) {
@@ -291,6 +323,30 @@ impl Guest for GuestHost {
             if let Some(dt) = tick_dt {
                 log_error(with_host(|host| jobs::on_tick(&host.lua, dt)));
             }
+        }
+    }
+
+    fn on_explosion(blast: nvforever_codemod::v02::ExplosionInfo) {
+        if is_v02_or_newer() {
+            log_error(with_host(|host| {
+                host.callback(
+                    "on_event_v02",
+                    |lua| api_v02::explosion_args(lua, blast),
+                    |_, _| Ok(()),
+                )
+            }));
+        }
+    }
+
+    fn on_vehicle_hit(hit: nvforever_codemod::v02::VehicleHitInfo) {
+        if is_v02_or_newer() {
+            log_error(with_host(|host| {
+                host.callback(
+                    "on_event_v02",
+                    |lua| api_v02::vehicle_hit_args(lua, hit),
+                    |_, _| Ok(()),
+                )
+            }));
         }
     }
 
@@ -532,12 +588,39 @@ impl Guest for GuestHost {
     }
 
     fn on_event_v04(e: nvforever_codemod::v04::EventV04) {
-        if is_v04_or_newer() {
+        if is_v04() {
             log_error(with_host(|host| {
                 host.callback(
                     "on_event_v04",
                     move |lua| {
                         let t = api_v04::event_v04_to_lua(lua, e)?;
+                        Ok(MultiValue::from_iter([LuaValue::Table(t)]))
+                    },
+                    |_, _| Ok(()),
+                )
+            }));
+        }
+    }
+
+    fn on_second_action(target: u32) {
+        if is_v04() {
+            log_error(with_host(|host| {
+                host.callback(
+                    "on_second_action",
+                    move |_| Ok(MultiValue::from_iter([LuaValue::Number(f64::from(target))])),
+                    |_, _| Ok(()),
+                )
+            }));
+        }
+    }
+
+    fn on_coop_revive_event(e: nvforever_codemod::v04::CoopReviveEvent) {
+        if is_v04() {
+            log_error(with_host(|host| {
+                host.callback(
+                    "on_coop_revive_event",
+                    move |lua| {
+                        let t = api_v04::coop_revive_event_to_lua(lua, e)?;
                         Ok(MultiValue::from_iter([LuaValue::Table(t)]))
                     },
                     |_, _| Ok(()),
@@ -649,3 +732,24 @@ fn truncate_repl_str(mut s: String) -> String {
 }
 
 bindings::export!(GuestHost with_types_in bindings);
+
+#[cfg(all(test, target_pointer_width = "64"))]
+#[test]
+fn wide_integer_signed_fields_check_both_limits() {
+    let lua = Lua::new();
+    let fields = lua.create_table().unwrap();
+    let min = i64::from(i32::MIN);
+    let max = i64::from(i32::MAX);
+    for n in [min - 1, max + 1] {
+        let value = LuaValue::Integer(n);
+        fields.set("priority", value.clone()).unwrap();
+        assert!(api_v02::opt_i32(&fields, "priority").is_err(), "accepted {n}");
+        assert!(api_v03::checked_i32(&value, "priority").is_err(), "accepted {n}");
+    }
+    for n in [i32::MIN, i32::MAX] {
+        let value = LuaValue::Integer(i64::from(n));
+        fields.set("priority", value.clone()).unwrap();
+        assert_eq!(api_v02::opt_i32(&fields, "priority").unwrap(), Some(n));
+        assert_eq!(api_v03::checked_i32(&value, "priority").unwrap(), n);
+    }
+}

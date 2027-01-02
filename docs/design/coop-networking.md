@@ -444,6 +444,23 @@ Each phase is its own pull request with an issue first (CLAUDE.md), once this le
    `nvf-relay` for self-hosters (section 9).
 2. ~~Join approval on by default?~~ **Decided 2026-11-24: on** for online codes (players on the
    host's network join at once); the Ask before players join row turns it off.
+   A guest whose load restarts its game is not asked about again (issue #5972): the run the
+   load starts does not go through the matchmaking service. The old run hands it the host's
+   address, the key the host proved and its own local ports (`nvf_coop::stack::Resume`), and the
+   new run shakes hands with that address again from the same port, as guests do after a host's
+   own load; only a host that proves the same key is taken, and the host knows the player by its
+   key and gives it its place back. When nothing answers there within 5 s (a router that forgot
+   the path, or a host reached through another player or a relay, which is no address to go
+   back to) the new run joins by the lobby's code as before, and the host is asked. The host
+   never skips its question on a key that is only claimed. Wire format unchanged.
+   [design] The load after a main-menu join uses the same handoff once welcomed. If the
+   successor fails to start, the surviving run tries the saved direct route before the
+   code. Direct return uses the IPv4 port that reached the host, including a kept NAT
+   punch socket. When a kick or lobby closure is received while the guest waits for the
+   autosave before loading, the autosave completes and the lobby-ended flow takes over.
+   A guest that comes back this way keeps its slot, so the host keeps what it knows of its
+   trades: each trade numbers its buys from a random start, so the new run's first buys are
+   not taken for the old run's.
 3. ~~Where the Worker lives~~ **Decided 2026-11-24:** a repository of its own, like the other
    Cloudflare applications.
 4. ~~Peer relay default~~ **Decided 2026-11-24: on** (the Relay for other players row).
@@ -483,9 +500,14 @@ networking was ported onto that seam [design]:
   `SharedSecret` for real games) lets in only the token of the key the sender's session
   proved (`Admission::admits_from`). Ban is by key (`Admission::ban`, `Session::kick`,
   `Msg::Kicked` kind 40). Protocol version 140 (main's 139 + 1).
+- [design] A kick holds for 60 s in the running lobby because a guest restarting
+  for a load may have missed it. The host refuses that key before checking the
+  password, even on a PasswordReply. Let In clears that key's hold. Split screen's
+  second player keeps its token across local port changes. The same hold applies
+  to that token, with no Let In or lasting ban on the shared secret.
 - The game side is on main's Co-op screens (`engine/nvforever/src/coop/connect.rs`,
   `engine/nvf-play/src/lobby.rs`: Let In / Turn Away, Kick, Ban) and the settings rows of
-  the branch (Gameplay › Co-op, `coop/net_settings.rs`).
+  the branch (the Co-op tab, `coop/net_settings.rs`).
 - Not ported in #4901, then ported in §17: the lobby browser, a host's online code kept
   across a load's restart (`host_again`), the per-guest path and ping line, the join
   password, and the load order hash. Split screen's relay waits for split screen itself
@@ -543,6 +565,14 @@ The follow-ups §16 listed, ported onto main's seam and Co-op screens [design]:
   `Online::host_again`); an address code is kept as it was. The guests' sessions start again
   by themselves: the host started again answers their data with the unknown-session hint
   (`noise.rs`). A new run that fails leaves this run hosting again.
+  **Beside the host** (#9549) [design]: a guest that joins, rejoins, is summoned or is
+  brought to a scene stands one step (72 units) from the host, each guest at its own place
+  (`coop/scene.rs`, `beside_host`). The place is taken only when the host could walk there: a
+  walkable floor and room for the body all the way, tested every 11 units at most
+  (`nvf_play::player::beside`). Otherwise the other guests' places are tried, those a player
+  stands in last, and then the host's own spot. A guest that travels is placed once the
+  destination's collision is loaded. If it still has nothing under it indoors, the safety net
+  (physics.md §6.7) takes the host's spot before the cell's marker.
   **The guests are told** (#5908, optional feature 5908, `features/host-restart.wire`):
   before its link goes, the old run sends each guest that agreed to the feature
   `Msg::Restarting` (an empty body on the kind 32 lane, from the host only, three copies as a

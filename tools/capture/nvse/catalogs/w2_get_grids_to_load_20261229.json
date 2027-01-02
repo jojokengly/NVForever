@@ -1,0 +1,71 @@
+{
+  "schema": "nvf.nvse.probe.catalog/1",
+  "catalog_id": "w2_get_grids_to_load_20261229",
+  "description": "Read the grid count before a session change, record setter success, compare both getters and restore the original count.",
+  "game_version": "Fallout: New Vegas 1.4.0.525 (040020D0)",
+  "xnvse_version": "6.4.9",
+  "official_masters": [
+    "FalloutNV.esm",
+    "DeadMoney.esm",
+    "HonestHearts.esm",
+    "OldWorldBlues.esm",
+    "LonesomeRoad.esm",
+    "GunRunnersArsenal.esm",
+    "CaravanPack.esm",
+    "ClassicPack.esm",
+    "MercenaryPack.esm",
+    "TribalPack.esm"
+  ],
+  "extender_versions": {
+    "JIP LN NVSE": "57.30",
+    "JohnnyGuitarNVSE": "5.28",
+    "ShowOffNVSE Plugin": "1.84"
+  },
+  "batches": [
+    {
+      "id": "w2_get_grids_to_load_20261229",
+      "title": "GetGridsToLoad",
+      "extender": "JIP LN NVSE 57.30, JohnnyGuitarNVSE 5.28, ShowOffNVSE Plugin 1.84",
+      "required_plugins": [
+        "jip_nvse.dll",
+        "johnnyguitar.dll",
+        "ShowOffNVSE.dll"
+      ],
+      "default_wait_ticks": 1,
+      "probes": [
+        {
+          "id": "gridchange",
+          "bucket": "A",
+          "extender": "JIP LN NVSE 57.30, JohnnyGuitarNVSE 5.28, ShowOffNVSE Plugin 1.84",
+          "required_plugins": [
+            "jip_nvse.dll",
+            "johnnyguitar.dll",
+            "ShowOffNVSE.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": true,
+          "requires_fixture": false,
+          "requires_isolated_staging": true,
+          "spec_file": "docs/spec-notes/w2-get-grids-to-load.md",
+          "spec_line": 10,
+          "functions_tested": [
+            "GetGridsToLoad",
+            "SetNumericINISetting",
+            "GetNumericINISetting"
+          ],
+          "claim": "Read the grid count before a session change, record setter success, compare both getters and restore the original count.",
+          "expected": "PROBE|gridchange|5,1,7,7,5|",
+          "script_lines": [
+            "int a = GetGridsToLoad",
+            "int b = SetNumericINISetting \"uGridsToLoad:General\" 7",
+            "int c = GetGridsToLoad",
+            "int d = GetNumericINISetting \"uGridsToLoad:General\"",
+            "SetNumericINISetting \"uGridsToLoad:General\" a",
+            "PrintToConsole \"PROBE|gridchange|%g,%g,%g,%g,%g|\" a b c d (GetGridsToLoad)"
+          ]
+        }
+      ]
+    }
+  ]
+}

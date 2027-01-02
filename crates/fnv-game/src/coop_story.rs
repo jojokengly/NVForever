@@ -23,10 +23,14 @@
 //! - **Undoing it** ([`CoopStory::undo_on`]): the guest's own save is its game as it was
 //!   when it joined with the character as it is now (`GameSnapshot::with_character_of`).
 //!   Before that, the character has the story's changes taken back: items given are
-//!   removed (up to what is still carried), items taken are given back with their
+//!   removed (up to what is still carried, the units most like the given ones first, so
+//!   the guest's own modded or worn copy stays as it is, #9521), items taken are given back with their
 //!   condition and mods, perks go back to the rank they had, spells added are removed and
 //!   spells removed come back. Nothing is undone in the running game: the guest is still
 //!   in the host's world [design].
+//! - **Telling the guest** ([`Undone::items`], [`CoopStory::untold`]): what a save left
+//!   behind is named to the player once per item, not at every autosave (nvf-play `save`)
+//!   [design, #9521].
 //! - Not kept in saves: a guest's game that loads starts with nothing recorded, and the
 //!   save it loaded had none of it [design].
 
@@ -62,6 +66,9 @@ pub struct HandOut {
 pub struct CoopStory {
     /// What the host's quests handed out and this guest took, in order.
     pub hand_outs: Vec<HandOut>,
+    /// Direct grants in a shared terminal stage. Their inventory changes
+    /// are already in `items`, with the exact condition needed for undo.
+    pub terminal_grants: Vec<(HandOut, Extra)>,
     /// Items by base form and extra data (not equipped), net count added (taken: < 0).
     pub items: Vec<(FormId, Extra, i32)>,
     /// Perks changed, with the rank the player had before the first change.
@@ -73,6 +80,29 @@ pub struct CoopStory {
     pub unequip: BTreeSet<FormId>,
     /// Test aid: the console's lines count as the story's.
     pub console_counts: bool,
+    /// The items the guest was told its own save leaves out ([`CoopStory::untold`]).
+    pub told: BTreeSet<FormId>,
+    /// Whether what Doc Mitchell gives was seen to in this run (`crate::coop_opening`):
+    /// given, or found not to be owed.
+    pub opening_kit: bool,
+}
+
+/// What [`CoopStory::undo_on`] took back.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Undone {
+    /// Every change, for the log.
+    pub log: Vec<String>,
+    /// The items, notes and Caravan cards taken from the character, with how many.
+    pub items: Vec<(FormId, i32)>,
+}
+
+impl Undone {
+    fn took(&mut self, item: FormId, n: i32) {
+        match self.items.iter_mut().find(|(i, _)| *i == item) {
+            Some(g) => g.1 += n,
+            None => self.items.push((item, n)),
+        }
+    }
 }
 
 /// The player's items now, by base form and extra data (not equipped).
@@ -99,9 +129,40 @@ impl CoopStory {
         self.items.is_empty() && self.perks.is_empty() && self.spells.is_empty() && self.unequip.is_empty() && self.hand_outs.is_empty()
     }
 
+    /// The items of `taken` ([`Undone::items`]) the guest was not told of yet; they count
+    /// as told from here on.
+    pub fn untold(&mut self, taken: &[(FormId, i32)]) -> Vec<(FormId, i32)> {
+        taken.iter().copied().filter(|&(item, _)| self.told.insert(item)).collect()
+    }
+
     /// Record a hand-out this guest took.
     pub fn record_hand_out(&mut self, h: HandOut) {
         self.hand_outs.push(h);
+    }
+
+    /// `n` of `item` went back while the guest is still here (`crate::coop_loans`): the
+    /// newest hand-outs of it are not to be undone again.
+    pub fn returned(&mut self, item: FormId, mut n: i32) {
+        for h in self.hand_outs.iter_mut().rev().filter(|h| h.kind == HandOutKind::Item && h.item == item) {
+            let c = h.count.min(n);
+            h.count -= c;
+            n -= c;
+        }
+        self.hand_outs.retain(|h| h.kind != HandOutKind::Item || h.count > 0);
+        // A gift matched to a local terminal grant is in the net change
+        // instead. Retire only the positive change, never create a refund.
+        if n > 0 {
+            for (h, extra) in self.terminal_grants.iter_mut().rev().filter(|(h, _)| h.item == item) {
+                if let Some((_, _, net)) = self.items.iter_mut().find(|(i, e, _)| *i == item && *e == *extra) {
+                    let c = n.min(h.count).min((*net).max(0));
+                    *net -= c;
+                    h.count -= c;
+                    n -= c;
+                }
+            }
+            self.terminal_grants.retain(|(h, _)| h.count > 0);
+            self.items.retain(|g| g.2 != 0);
+        }
     }
 
     /// This record with the hand-outs `earned` returns true for left out (they stay in
@@ -111,6 +172,17 @@ impl CoopStory {
     pub fn with_hand_outs_settled(&self, earned: impl Fn(&HandOut) -> bool) -> CoopStory {
         let mut s = self.clone();
         s.hand_outs.clear();
+        // A local AddItem can cover some or all of the host's Gift.
+        // Keep only the claimed part of a positive net change. Never create a refund.
+        for (h, extra) in std::mem::take(&mut s.terminal_grants) {
+            if !earned(&h) {
+                continue;
+            }
+            if let Some((_, _, n)) = s.items.iter_mut().find(|(i, e, _)| *i == h.item && *e == extra) {
+                *n -= h.count.min((*n).max(0));
+            }
+        }
+        s.items.retain(|g| g.2 != 0);
         for h in &self.hand_outs {
             if earned(h) {
                 continue;
@@ -180,12 +252,18 @@ impl CoopStory {
     }
 
     /// Take the story's changes back from the player of `s` (a snapshot of the game as
-    /// it is now; see the module notes). What was undone, for the log.
-    pub fn undo_on(&self, s: &mut crate::game::GameSnapshot) -> Vec<String> {
+    /// it is now; see the module notes). What was undone.
+    pub fn undo_on(&self, s: &mut crate::game::GameSnapshot) -> Undone {
         let p = FormId::PLAYER_REF;
+        let mut undone = Undone::default();
         let mut done = Vec::new();
         if let Some(r) = s.sim.refs.get_mut(&p) {
-            for item in self.unequip.iter().chain(self.items.iter().filter(|g| g.2 > 0).map(|g| &g.0)) {
+            // Story gear, and a given item locked on (only a script locks one), come off.
+            // Another given item's worn units stay worn unless they are taken below: they
+            // may be the guest's own (#9521).
+            let given = self.items.iter().filter(|g| g.2 > 0).map(|g| g.0);
+            let off: BTreeSet<FormId> = given.filter(|i| r.equip_locks.contains_key(i)).chain(self.unequip.iter().copied()).collect();
+            for item in &off {
                 r.equip_locks.remove(item);
                 if let Some(inv) = r.inventory.as_mut() {
                     let n = inv.count(*item);
@@ -202,13 +280,12 @@ impl CoopStory {
             for &(item, extra, n) in &self.items {
                 if n > 0 {
                     // Given: take it back, those units first, then any of the item.
-                    let mut left = n;
-                    let carried = inv.count(item).min(n);
-                    for (_, x) in inv.take(item, carried) {
-                        left -= x;
-                    }
-                    if left < n {
-                        done.push(format!("{} x {item} given by the story taken back", n - left));
+                    let took: i32 = inv.take_like(item, n, extra).iter().map(|g| g.1).sum();
+                    if took > 0 {
+                        // Not lent any more either (`crate::coop_loans`).
+                        crate::coop_loans::settle(&mut s.player.coop_loans.lent, crate::coop_loans::Loan { item, count: took, quest: None }, true);
+                        undone.took(item, took);
+                        done.push(format!("{took} x {item} given by the story taken back"));
                     }
                 } else if n < 0 {
                     inv.add_extra(item, -n, extra);
@@ -219,7 +296,8 @@ impl CoopStory {
         for h in &self.hand_outs {
             match h.kind {
                 HandOutKind::Note => {
-                    if s.player.notes.remove(&h.item) {
+                    if s.player.remove_note(h.item) {
+                        undone.took(h.item, 1);
                         done.push(format!("note {} the story filed taken back", h.item));
                     }
                 }
@@ -227,6 +305,7 @@ impl CoopStory {
                     for _ in 0..h.count.max(1) {
                         if let Some(i) = s.player.caravan.cards.iter().rposition(|c| *c == h.item) {
                             s.player.caravan.cards.remove(i);
+                            undone.took(h.item, 1);
                             done.push(format!("Caravan card {} the story gave taken back", h.item));
                         }
                     }
@@ -269,7 +348,8 @@ impl CoopStory {
             }
             done.push(format!("spell {spell} {}", if added { "the story added removed" } else { "the story removed given back" }));
         }
-        done
+        undone.log = done;
+        undone
     }
 }
 

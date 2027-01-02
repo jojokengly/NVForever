@@ -1,0 +1,16 @@
+[[scenario]]
+name = "hotkey-by-script"
+source = "SetHotkeyItem, GetHotkeyItem and ClearHotkey act on the player's own hotkeys (nvf-play hotkeys.rs, sync_scripts)"
+note = "As hotkey-weapon-holstered, but a script's line in the console puts the rifle on key 3 at 17 s, where the revolver on key 1 is the player's. Key 3 at 19 s equips the rifle. At 21 s a script asks what key 1 holds (the revolver the player put there) and at 22 s it empties key 3, which at 24 s does nothing. Before the two were one, key 3 was empty at 19 s and the script read nothing on key 1"
+areas = ["hotkeys"]
+paths = ["engine/nvf-play/src/hotkeys.rs", "crates/fnv-extender/src/nvse_other.rs", "crates/fnv-extender/src/nvse_lu2.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_GIVE = "0008F216:1,0008ED02:24,0007EA24:1,00004240:40", NVF_PLAY_TEST_HOTKEYS = "16:assign:1:WeapNV357Revolver", NVF_PLAY_TEST_CONSOLE = "17:SetHotkeyItem 3 WeapNVVarmintRifle;17.3:close;21:RunScriptSnippet 0 \"PrintC %qnvf key one is the revolver %%g%q, ((GetHotkeyItem 1) == WeapNV357Revolver)\";21.3:close;22:ClearHotkey 3;22.3:close", NVF_PLAY_TEST_KEYS = "19:3,24:3" }
+args = ["--cell", "GSDocMitchellHouse", "--play", "--hour", "14", "--no-voice", "--no-messages"]
+run_seconds = 32
+expect = [
+  { re = 'hotkeys: slot 3 holds Varmint Rifle \(0x0007EA24.*\) \(script\)', label = "the script's hotkey is the player's" },
+  { re = 'hotkeys: slot 3: Varmint Rifle equipped', label = "key 3 equips it" },
+  { re = 'nvf key one is the revolver 1', label = "a script reads the key the player assigned" },
+  { re = 'hotkeys: slot 3 emptied \(script\)', label = "ClearHotkey empties the key" },
+  { re = 'hotkeys: slot 3: empty', label = "the key then does nothing" },
+]

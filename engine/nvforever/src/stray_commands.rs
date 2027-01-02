@@ -41,19 +41,41 @@ pub fn handler(error: BevyError, ctx: ErrorContext) {
         match_severity(error, ctx);
         return;
     }
-    let n = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
     let first_line = message.lines().next().unwrap_or("").to_string();
-    let what = format!("{} {}: {first_line}", ctx.kind(), ctx.name());
+    record(&format!("{} {}", ctx.kind(), ctx.name()), &first_line);
+}
+
+/// One stray command: `key` names it (the same command again with another entity is the
+/// same fault), `error` says what went wrong.
+fn record(key: &str, error: &str) {
+    let n = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    let what = format!("{key}: {error}");
     if let Ok(mut f) = FIRST.lock() {
-        // The same command again with another entity is the same fault.
-        let key = format!("{} {}", ctx.kind(), ctx.name());
-        if f.len() < KEEP && !f.iter().any(|w| w.starts_with(&key)) {
+        if f.len() < KEEP && !f.iter().any(|w| w.starts_with(key)) {
             f.push(what.clone());
         }
     }
     if n <= WARN_MAX {
         warn!("stray entity command #{n} (ignored; the entity is gone): {what}{}", crate::crash::place_text_suffix());
     }
+}
+
+/// Despawn `e` (with its children) and, when it is gone already, count that here as a
+/// stray command named by `site`, the system that kept the handle (#10440).
+///
+/// `EntityCommands::despawn` reports a gone entity through Bevy's own `warn` handler, not
+/// through [`handler`] [documented: bevy_ecs 0.20.1 `system/commands/mod.rs`,
+/// `EntityCommands::despawn` queues with `warn`; `remove` too], whose line names neither the
+/// system nor its entity: 26 installs logged "Encountered an error in command … despawn"
+/// with nothing to trace it by [observed: the 0.10.2 log audit, #10440]. For a handle that
+/// may outlive its entity (an actor's body, which goes with its cell or a disable), this
+/// says which.
+pub fn despawn(commands: &mut Commands, e: Entity, site: &'static str) {
+    commands.queue(move |world: &mut World| {
+        if let Err(err) = world.try_despawn(e) {
+            record(&format!("despawn {site}"), &format!("{e}: {err}"));
+        }
+    });
 }
 
 /// How many stray commands were ignored so far.
@@ -77,6 +99,25 @@ pub fn report(mut exit: MessageReader<AppExit>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_despawn_of_a_gone_entity_is_counted_with_its_site() {
+        let mut world = World::new();
+        let (kept, gone) = (world.spawn_empty().id(), world.spawn_empty().id());
+        world.despawn(gone);
+        let before = count();
+        let mut queue = bevy::ecs::world::CommandQueue::default();
+        let mut commands = Commands::new(&mut queue, &world);
+        despawn(&mut commands, kept, "test kept");
+        despawn(&mut commands, gone, "test gone");
+        queue.apply(&mut world);
+        assert!(world.get_entity(kept).is_err(), "despawned");
+        assert!(count() > before, "the gone one counted");
+        let first = FIRST.lock().unwrap().join(" | ");
+        // Other tests may have filled the few kept first.
+        assert!(first.contains("despawn test gone: ") || FIRST.lock().unwrap().len() >= KEEP, "{first}");
+        assert!(!first.contains("despawn test kept"), "{first}");
+    }
 
     #[test]
     fn a_despawned_entity_is_a_stray_command_and_other_errors_are_not() {

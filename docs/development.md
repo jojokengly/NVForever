@@ -23,13 +23,46 @@ Details: [design/install-layout.md](design/install-layout.md).
 
 ## Build and test
 
-Install Rust from https://rustup.rs (a stock stable toolchain; tested with 1.99) and
-Python 3.11+.
+Install Rust from https://rustup.rs and Python 3.11+. The Rust version is pinned in
+`rust-toolchain.toml` at the root (#7907): rustup fetches it on the first `cargo` call in
+the repository (the engine workspace follows the same file), and CI, releases and nightlies
+build with it. A newer version is taken in a pull request of its own that fixes its lints
+and changes every workflow's `toolchain:` with it (`tools/release/check_workflows.py`).
+Only CI's `codemod-wasm` job names another version: the one its tracked Wasm bytes were
+built with (`tools/codemod_wasm/README.md`).
+
+What you have to do: nothing if you use rustup, whichever Rust you have installed. The
+first `cargo` call downloads the pinned version beside yours, and your `target/` folders
+compile once more. If rustup's automatic install is switched off, run
+`rustup toolchain install` (no arguments, rustup 1.28 or newer) in the repository. Extra targets
+belong to one toolchain: run `rustup target add <target>` inside the repository, so the
+pinned one gets it, and again after the version moves. A Rust installed without rustup
+ignores the pin; use the same version there, or clippy may disagree with CI.
 
 ```bash
 cargo build --release -p fnvtool            # the command-line tool: target/release/fnvtool(.exe)
 (cd engine && cargo build --release)        # Bevy viewer and game (first build takes a while)
 ```
+
+Nix and NixOS (#6629): `flake.nix` builds the four programs with the pinned Rust
+(`rust-toolchain.toml`, #7907) and lays them out as the Linux release archive does (beside
+`schemas/` and `lang/`), each wrapped with the libraries Bevy and the launcher open at run
+time (Vulkan, X11, Wayland, xkbcommon, ALSA, udev, GL). `nix build` builds them (one
+package); `nix run` starts the launcher, `nix run .#nvforever -- --data ~/FalloutNV` the
+game, `.#nvf-viewer` and `.#fnvtool` the others; `nix develop` opens a shell with the
+toolchain, `pkg-config` and those libraries for the `cargo` commands above. The package runs
+no tests (CI does), and no CI job builds the flake. The build needs much memory and disk:
+`nvf-play` and `nvforever` compile side by side at about 7 GB each, which ran out at 14 GB
+(2026-12-29). With 16 GB or less, use `nix build --max-jobs 1 --cores 1`: one crate at a time
+the engine half took under 11 GB, 25 GB of free disk and just under two hours. If `nix build`
+itself is stopped for memory (it held 4 GB beside the compiler), build the evaluated package
+without it: `nix-store --realise $(nix path-info --derivation .) --max-jobs 1 --cores 1`.
+Outside NixOS the programs find no graphics driver by themselves (the launcher stops with
+`NoGlutinConfigs`): start them through a wrapper that adds the driver, such as nixGL.
+The launcher's own update cannot replace a Nix package (the store is read-only): update the
+flake instead.
+`flake.lock` pins nixpkgs and rust-overlay; `nix flake update` moves them. After a new Rust in
+`rust-toolchain.toml`, run `nix flake update rust-overlay`: an older lock does not know it.
 
 Optional, for several worktrees or a cold `target/`: [kache](https://github.com/kunobi-ninja/kache)
 caches compiled crates (and, where eligible, executables) in one store that every checkout
@@ -50,12 +83,21 @@ owner's machine (2026-12-04) a `cargo clippy -p fnv-phys -p fnv-combat` into an 
 `target/` took 4.8 s from the store instead of 60 s.
 
 The checks, the commands CI runs in its order (`python tools/smoke plan` lists the ones your
-changed files call for; the cargo deny ones need `cargo install cargo-deny`):
+changed files call for; the cargo deny ones need `cargo install cargo-deny`). Local runs
+use `--release`, while `ci.yml` runs the same Cargo test and clippy targets with
+`--profile ci-test` (opt-level 1 for workspace crates, opt-level 3 for third-party
+dependencies) and `.github/workflows/release-tests.yml` runs the full test suite daily at
+`--release`. When adding a new root `crates/` package that appears in `engine/Cargo.lock`
+(directly or transitively), add a matching `[profile.ci-test.package.<name>] opt-level = 1`
+entry in `engine/Cargo.toml` (`tools/smoke/tests/test_check_lists.py` checks the exact set).
+On a pull request CI runs the cargo test and clippy ones once it is marked ready; a draft
+gets the Python suites and cargo deny only (#9641):
 
 ```bash
 cargo test --workspace --release --locked
 cargo clippy --workspace --all-targets --release --locked -- -D warnings
 (cd engine && cargo test --release --locked)
+(cd engine && cargo test --release --locked -p gilrs --lib)
 (cd engine && cargo test --release --locked -p nvforever --lib)
 (cd engine && cargo test --release --locked -p nvf-play --lib --features nvf-play/test-support,nvf-play/report-test-support,nvf-play/test-fixtures,nvf-play/dev-aids,nvf-assets/test-support)
 (cd engine && cargo clippy --release --locked --all-targets -- -D warnings)
@@ -159,13 +201,21 @@ as skips. On a machine with the game, run them all with `NVF_REQUIRE_GAME_DATA=1
 lets a skip fail: the commands are in [game-data-tests.md](game-data-tests.md#running-them)
 (kept there, out of this page's command blocks, which list only the push checks).
 
-**Nothing runs them on a schedule yet.** A scheduled GitHub Actions job cannot: the hosted
-runners have no game data, and the data may not be uploaded to them (the charter). The
-route proposed is the owner's machine: the nightly run on main above (`main_run.py`)
-gets a step that runs the first command of game-data-tests.md, with `NVF_REQUIRE_GAME_DATA=1`, in its worktree
-and reports a failure the way it reports a new smoke failure. A self-hosted runner on a
-machine with the game installed would do the same from a workflow; either is the owner's
-decision.
+**One command runs them all** (#7913): `python tools/smoke data-tests --data <Data>` reads
+the table of game-data-tests.md, runs one `cargo test` per test binary with
+`NVF_REQUIRE_GAME_DATA=1` (a value already set in the environment is kept) and prints one
+line per binary, `PASS` or `FAIL` with the failing tests' names, then exits 1 when one failed
+(2 without a table or a Data folder). It writes no file: cargo's output, which can hold game
+text, stays in memory (`--verbose` prints a failing binary's output to the terminal). The
+machine with the game runs it beside its weekly smoke run, from the same checkout:
+
+```bash
+python tools/smoke data-tests --data "$D"
+```
+
+A scheduled GitHub Actions job cannot run them: the hosted runners have no game data, and
+the data may not be uploaded to them (the charter). Starting the command on a schedule on
+that machine (beside `main_run.py`, or from a self-hosted runner) is the owner's decision.
 
 ## Running
 
@@ -324,6 +374,10 @@ crates/
   fnv-game      game rules: script instances, quests, conditions, events, functions, runner,
                 dialogue, detection, combat rules, crime and karma, aid, lockpicking,
                 hacking, followers
+  fnv-extender  the script extender functions (`nvse*`), over fnv-game: make games with its
+                `new_game` and `restore`, which install them. Its unit tests are built and
+                run with fnv-game's (`cargo test -p fnv-game --lib nvse_jip2`), its
+                integration tests are in crates/fnv-game/tests
   fnv-ai        AI packages carried out: destinations, navmesh travel, sandboxing, alert states
   fnv-nav       navmeshes: nav graph of a load order, paths, path following
   fnv-combat    weapons, ammo, projectiles, explosions, body parts, damage rules
@@ -336,7 +390,17 @@ engine/         Bevy workspace (its own):
   nvf-viewer    asset viewer
   nvforever     the game: world streaming, terrain, LOD, sky, water, trees, actors, AI,
                 combat, enhanced graphics, crash reports
-  nvf-play      --play: player, physics, activation, menus, HUD, dialogue, audio, scripts
+  nvf-base      the state every part of the game reads (play state, location, the simulation,
+                the pause clock, loading), below nvf-play and off wasmtime
+  nvf-minigames  casino, parlor and co-op table minigames, above nvf-play
+  nvf-platform   platform integration: crash reports, handoff, settings, quality, memory
+                 budget, tone presets, Android lifecycle
+  nvf-play      --play: player, physics, activation, menus, HUD, dialogue, audio, scripts (zero wasmtime/fnv-codemod)
+  nvf-play-photo  photo mode, camera paths and kill cameras, above nvf-play
+  nvf-codemods  Code Mods Wasm/Luau bridges sitting above nvf-play (#9334)
+  nvf-shader-types  shared GPU uniform types
+  nvf-tool-kit      shared egui widgets for live tools
+  nvf-touch         Android touch controls, gesture overlays and Pip-Boy model projection
 schemas/fnv/    record layouts as data (fnv.schema/1)
 schemas/nif/    NIF block layouts as data (fnv.nif.schema/1)
 schemas/script/ script function catalogue as data

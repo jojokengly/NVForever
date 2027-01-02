@@ -1,0 +1,18 @@
+[[scenario]]
+name = "ttw-harkness-confronts-zimmer"
+source = "issue #9336 (player report, Tale of Two Wastelands, The Replicated Man): Harkness, told what he is, walked to where Doctor Zimmer had stood when he set off and waited there; Zimmer had gone to the lab, and their confrontation never played. MS08HarknessConfrontZimmerTravel 0x0A063BEA names ZimmerRef himself: a walk to a person goes where that person is now (docs/spec-notes/packages.md, Travel)"
+note = "Needs Tale of Two Wastelands' Data folder in NVF_TTW_DATA. The player is in the lab (RCHangarDeckAft) with MS08 at stage 100 and the variables set that Harkness's answer sets (the scene ttw-harkness-told plays that talk). Harkness is put in the lab while Zimmer is still on his way from his cabin two doors off, and sets off for him; then Zimmer is put in the lab. Who survives the fight that follows is open; the quest goes to stage 200 after it"
+areas = ["ai", "quests", "ttw"]
+paths = ["crates/fnv-ai/src/carry.rs", "crates/fnv-ai/src/goal.rs", "crates/fnv-game/src/ai.rs"]
+requires = ["NVF_TTW_DATA"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_AIDS_FROM_SCRIPTS = "1", NVF_PLAY_TEST_CONSOLE = "4:startquest 0A014E9B;4.1:setstage 0A014E9B 100;4.6:close;6:0A01DB54.moveto MS08ArmitagerHauntLabMarkerRef;6.1:set MS08Fin.harknesstold to 1;6.2:completequest 0A014E9B;6.3:set MS08Fin.endSceneType to 2;6.4:set MS08Fin.endSceneStage to 1;6.7:close;7:0A01DB54.evp;7.3:close;9:0A01E753.moveto MS08ZimmerHauntLabMarkerRef;9.3:close;100:getstage 0A014E9B;100.3:close" }
+args = ["--data", "{env:NVF_TTW_DATA}", "--plugins", "FalloutNV.esm", "DeadMoney.esm", "HonestHearts.esm", "OldWorldBlues.esm", "LonesomeRoad.esm", "GunRunnersArsenal.esm", "ClassicPack.esm", "MercenaryPack.esm", "TribalPack.esm", "CaravanPack.esm", "Fallout3.esm", "Anchorage.esm", "ThePitt.esm", "BrokenSteel.esm", "PointLookout.esm", "Zeta.esm", "TaleOfTwoWastelands.esm", "YUPTTW.esm", "--cell", "RCHangarDeckAft", "--play", "--hour", "12", "--no-voice", "--npc-packages", "all,HarknessRef,ZimmerRef"]
+run_seconds = 104
+timeout = 1200
+order = [[
+  { re = 'HarknessRef: walks to .* in RCUpperDeckMid', label = "Harkness sets off for Zimmer's cabin, where Zimmer is" },
+  { re = 'HarknessRef: walks to .* in RCHangarDeckAft', label = "and goes to him in the lab once he is there" },
+  { re = 'HarknessRef: says line 0x0A063BD7 to ZimmerRef', label = "he confronts him" },
+  { re = 'conversation between HarknessRef and ZimmerRef ended \(goodbye, 7 lines\)', label = "the whole confrontation plays" },
+  { re = 'GetStage >> 200', label = "the quest goes on to its last stage" },
+]]

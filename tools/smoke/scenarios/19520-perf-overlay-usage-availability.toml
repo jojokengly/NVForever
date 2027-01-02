@@ -2,7 +2,7 @@
 name = "perf-overlay-usage-availability"
 source = "[design, #2249] perf_overlay/{usage,readings,mod}.rs: CPU and GPU separately report a percentage or Not available; DRM GPU percentages say game. Existing fps-counter numeric expectations stay unchanged."
 areas = ["renderer", "settings"]
-paths = ["engine/nvforever/src/perf_overlay/*", "engine/nvforever/src/settings.rs"]
+paths = ["engine/nvforever/src/perf_overlay/*", "engine/nvf-platform/src/settings.rs", "engine/nvforever/src/platform_rows.rs"]
 env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_FPS_LOG = "0.5" }
 args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--hour", "12", "--fps"]
 run_seconds = 16

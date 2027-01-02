@@ -2,7 +2,7 @@
 //! player's own body and the opponent's (the Settler, or the other player's puppet) both,
 //! while the camera stands in front of the pair; then the screen fades through black back
 //! to the player's own view. Only the arm-wrestling part of what a minigame end view needs:
-//! the bout's own screen (`nvf_play::armwrestle`) writes [`ArmEnded`] once its player is up.
+//! the bout's own screen (`nvf_minigames::armwrestle`) writes [`ArmEnded`] once its player is up.
 //!
 //! - **Waiting for the pair** ([`Phase::Hold`]): the opponent's getting-off clip runs longer
 //!   than the player's, so the end view starts once no body of the pair is on its chair, at
@@ -19,7 +19,7 @@
 //!   the camera's global transform itself, so it wins over the match's camera.
 //! - **Leaving** [design]: after [`TIMED`] s the screen fades to black over [`FADE_OUT`],
 //!   stays black [`HOLD`] s and comes back over [`FADE_IN`] in the view the player had before
-//!   the match (`nvf_play::armwrestle::ArmEndHold` lets that view go).
+//!   the match (`nvf_minigames::armwrestle::ArmEndHold` lets that view go).
 //!
 //! Left out of this port: an end view for a player who only watched the match, and the
 //! search for a side of the pair no onlooker stands in.
@@ -36,7 +36,7 @@ use fnv_game::armwrestle_table::stool_spot;
 use fnv_game::idles::IdleSource;
 use nvf_assets::actor::{bind_clip, ActorCtx, ActorParts};
 use nvf_assets::model::ModelCtx;
-use nvf_play::armwrestle::{ArmEnded, ArmEndHold};
+use nvf_minigames::armwrestle::{ArmEnded, ArmEndHold};
 use nvf_play::control::{BodyView, Portrait};
 use nvf_play::player::Player;
 use nvf_play::space;

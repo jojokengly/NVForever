@@ -299,13 +299,15 @@ fn assert_fixture(d: &GameData) {
     assert!(d.issues.count("record unreadable") >= 5, "{}", d.issues.count("record unreadable"));
     // Units.
     assert!(!d.patrol_scripts.contains_key(&f(0x840)), "an emptied patrol point has no script");
-    assert!(d.patrol_scripts.contains_key(&f(0x841)) && d.patrol_scripts.contains_key(&f(0x842)));
+    assert!(d.patrol_scripts.contains_key(&f(0x841)));
+    assert!(!d.patrol_scripts.contains_key(&f(0x842)), "a deleted patrol point has no script, whatever its record holds");
     assert!(d.scripts.contains_key(&f(0x850)) && d.scripts.contains_key(&f(0x854)));
     assert!(!d.scripts.contains_key(&f(0x851)) && !d.scripts.contains_key(&f(0x852)));
     assert!(d.quests[&f(0x860)].stages.contains_key(&20) && d.quests[&f(0x860)].stages[&20][0].unit.is_some());
     assert!(!d.quests[&f(0x861)].stages.contains_key(&10));
     let topic = d.topics.get(&f(0x870)).expect("the topic's lines");
-    assert_eq!(topic.len(), 2);
+    assert_eq!(topic, &vec![f(0x871)], "the emptied line stays, the deleted one is gone");
+    assert!(d.infos.contains_key(&f(0x871)) && !d.infos.contains_key(&f(0x872)));
     assert_eq!(d.scripted_by_cell.get(&f(0x880)), Some(&vec![f(0x881)]), "a skipped record counts as scripted through its base");
 }
 

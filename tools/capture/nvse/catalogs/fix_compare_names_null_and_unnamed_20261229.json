@@ -1,0 +1,83 @@
+{
+  "schema": "nvf.nvse.probe.catalog/1",
+  "catalog_id": "fix-compare-names-null-and-unnamed-20261229",
+  "description": "Clean-room live FNV 1.4.0.525 probe for CompareNames sign convention, calling-ref default, null 0, and unnamed forms.",
+  "game_version": "Fallout: New Vegas 1.4.0.525 (040020D0)",
+  "xnvse_version": "6.4.9",
+  "official_masters": [
+    "FalloutNV.esm",
+    "DeadMoney.esm",
+    "HonestHearts.esm",
+    "OldWorldBlues.esm",
+    "LonesomeRoad.esm",
+    "GunRunnersArsenal.esm",
+    "CaravanPack.esm",
+    "ClassicPack.esm",
+    "MercenaryPack.esm",
+    "TribalPack.esm"
+  ],
+  "extender_versions": {
+    "jip_nvse.dll": "57.30"
+  },
+  "batches": [
+    {
+      "id": "fix_compare_names_null_and_unnamed_20261229",
+      "title": "CompareNames null and unnamed controls",
+      "extender": "xNVSE 6.4.9 + JIP LN 57.30",
+      "required_plugins": [
+        "jip_nvse.dll"
+      ],
+      "probes": [
+        {
+          "id": "fix_cmp_01_comparenames",
+          "bucket": "nvse_misc_names",
+          "extender": "xNVSE 6.4.9 + JIP LN 57.30",
+          "required_plugins": [
+            "jip_nvse.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": true,
+          "requires_fixture": null,
+          "requires_isolated_staging": true,
+          "spec_file": "docs/spec-notes/ext-last-core.md",
+          "spec_line": 516,
+          "functions_tested": [
+            "CompareNames"
+          ],
+          "claim": "Verify CompareNames sign convention, calling-ref default, null 0, and unnamed forms.",
+          "expected": "Record exact CompareNames return codes for named, null, unnamed, and calling-ref combinations.",
+          "script_lines": [
+            "ref rCaps = GetFormFromMod \"FalloutNV.esm\" \"F\"",
+            "ref rStim = GetFormFromMod \"FalloutNV.esm\" \"15169\"",
+            "ref rMark = GetFormFromMod \"FalloutNV.esm\" \"34\"",
+            "ref rNull = 0",
+            "ref rM = Player.PlaceAtMe rCaps 1",
+            "ref rUM = Player.PlaceAtMe rMark 1",
+            "int iCS = CompareNames rCaps rStim",
+            "int iSC = CompareNames rStim rCaps",
+            "int iRefS = rM.CompareNames rStim",
+            "int iZ00 = CompareNames rNull rNull",
+            "int iZ1 = CompareNames rNull rCaps",
+            "int iZ2 = CompareNames rCaps rNull",
+            "int iU1 = CompareNames rMark rCaps",
+            "int iU2 = CompareNames rCaps rMark",
+            "int iUU = CompareNames rMark rMark",
+            "int iRZ = rM.CompareNames rNull",
+            "int iRU = rM.CompareNames rMark",
+            "int iUR = rUM.CompareNames rCaps",
+            "rM.Disable",
+            "rM.MarkForDelete",
+            "rUM.Disable",
+            "rUM.MarkForDelete",
+            "string_var sA = sv_Construct \"cs=%.0f,sc=%.0f,rs=%.0f|z(00=%.0f,1=%.0f,2=%.0f)\" iCS iSC iRefS iZ00 iZ1 iZ2",
+            "string_var sB = sv_Construct \"u(1=%.0f,2=%.0f,uu=%.0f)|ref(z=%.0f,u=%.0f,ur=%.0f)\" iU1 iU2 iUU iRZ iRU iUR",
+            "PrintToConsole \"PROBE|fix_cmp_01_comparenames|%z|%z\" sA sB",
+            "sv_Destruct sA",
+            "sv_Destruct sB"
+          ]
+        }
+      ]
+    }
+  ]
+}

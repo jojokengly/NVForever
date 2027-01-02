@@ -97,13 +97,17 @@ original lacks it); **Save?**: *yes* (must be saved), *have* (already in the sna
 | Terminals hacked / locked out | `terminals: Terminals` | not found | **yes: add** |
 | Script-forced weather | `weather: WeatherState` ("not saved yet") | global type 8 (§5.1) | **yes: add** |
 | Pip-Boy radio on/station, NPC radios | `radio: Radios` (`pipboy`, `npc_radios`) | global type 10 holds a song path (§6.3) [hypothesis] | **yes: add** those two fields |
+| Placed radios switched on | `radios_switched` (`Radios::switched_receivers`) | not found | have (#8284). A save without it: the receivers whose OnLoad script switched them on (docs/spec-notes/radio.md §4) [design] |
 | Long-lived provocations | `provocations.grudges/forgiven` | not found | **yes: add** (cheap) |
+| Cells kept after the player leaves, who had OnLoad there | `kept` (`fnv_game::kept_cells`) | the cell buffer | drop: a load starts with nothing kept, so its cells run OnLoad (scripts.md §7.2.1) |
 | Package scan time | `package_scan_due` | none | rebuild (reset on load) |
 | Trespass warnings | `crimes.warnings/trespassing` | not found | drop |
+| Explosions' references (created, `EXPL` base) | `World::refs`, `deleted_created` | not found | drop: a blast that is over leaves nothing in a save, not even its FormID, and a load leaves out those an older save holds (#9550) [design: `World::snapshot`, `GameSnapshot::drop_explosions`] |
 | Request queues, animations, detection values, detection events, Wait/Sleep in progress | marked "Not saved" in `Game` | none | drop |
 | Detection states: each actor's state (Normal/Alert/Combat/Lost), alert and target lists, the target fought; StartCombat's forced pairs | `awareness` (`awareness.actors`, `awareness.forced`) | not found | **saved since 2026-11-01** (#971): a fight goes on after a load, and IsInCombat on the player reads the same before the first detection round; the next round measures again as before. Combat groups' tactics, barks and the engine's engage/aim/crouch hints are rebuilt |
 | Who has had OnStartCombat and not yet OnCombatEnd | `fighting` | not found | **saved** (#1578): a load runs no OnStartCombat for a fight the save holds [documented: spec-notes/ext-save.md §4], a start still due at the save runs once, and the fight's OnCombatEnd runs when it ends. A created reference dropped on a load (§4.1) leaves it with its detection state. Saves from before this field did not record it, and that history cannot be recovered: their actors in Combat or Lost count as started, Alert does not, so a start still due in such a save does not run [design: `Game::restore`] |
 | StartCombat targets not measured since (#3390) | `scripted_combat` | not found | **saved** whenever there are forced pairs, empty too. A save with forced pairs and without it is older: there a target still holding the value StartCombat gave it counts as not measured [design: `Game::restore_scripted_combat`] |
+| Leveled actor list picks pinned per actor (#8384) | `pinned_actor_picks` (by pick seed), saved as `actor_picks` (by reference) | not found | **saved**: a load puts them back before anything reads a template chain, so an actor whose list a script edited since keeps the pick its saved carried items came from for its body, name and stats. A pin stays after its cell unloads; only a cell reset that respawns the actor (dead, with the Respawn flag) or ResurrectActor 0 forgets it, so a living actor keeps its pin for the rest of the game. Saves grow by one small entry per leveled actor ever pinned, bounded by the load order's placed leveled actors plus live created ones [hypothesis: not measured]. A save without the field (older) loads with its loaded actors pinned from the lists as they stand at the load, the session's edits included [design: `Game::restore`, `Game::put_session`] |
 | Config | `cfg: GameConfig` | none | rebuild from settings (seed: see §5) |
 
 ### 3.3 AI (fnv-ai, used by `engine/nvforever`)
@@ -127,10 +131,11 @@ original lacks it); **Save?**: *yes* (must be saved), *have* (already in the sna
 | Sneaking, always-run | `PlayerControl.sneak/always_run` | not found | **yes: add** (weapon out is already in `RefExtra`) |
 | Rounds in the clip | `Combat.cycle.magazine` | player record [hypothesis] | **yes: add** |
 | Flashlight (Pip-Boy light) | `Flashlight.on` | not found | **yes: add** |
-| Active quest in the Pip-Boy | `pipboy/data.rs` `DataState.active_quest` | global type 1 quest ref [hypothesis] | **yes: add** |
+| Active quest in the Pip-Boy | `pipboy/data.rs` `DataState.active_quest`; none by choice: `UiRequests::no_active_quest` (#10773) | global type 1 quest ref [hypothesis] | **yes: add** |
 | Sitting / lying | `PlayerSeat`; NPCs' seats in `Furnishings`/`OnFurniture` (engine/nvforever/src/furniture.rs); the use scripts read in `RefExtra::furniture` | not found | rebuild: a load stands the player and every NPC up (furniture stays free): `Game::restore` clears each actor's saved furniture use (`Game::stand_everyone_up`), so GetSitting and its kin read 0 until the engine seats the body again and reports it (`furniture: … goes to` / `is on`) [design, #1573 for the player, #2797 for NPCs]. The original keeps the seat: Easy Pete saved seated reads GetSitting 3 at his saved spot from the first sample after the load [observed 2026-11-25, observer check 220]; ours differs |
 | Current sky weather and fade | `SkyState` (engine/nvforever) | global type 8: two weather refs (§5.1) | **yes: add** the current and previous weather; the fade restarts |
-| Corpse poses | `Ragdolls.rest` | REFR/ACHR moved data [hypothesis] | optional: the corpse's `RefState.pos` is enough at first |
+| Corpse poses | `Ragdolls.rest` | REFR/ACHR moved data [hypothesis] | **yes** (#10151, 2026-12-27): the engine's part `corpses`, for each dead actor its ragdoll's body poses, whether it was still falling, and where a script had moved it if it had not started there yet (#10272) (engine/nvforever/src/ragdoll/saved.rs); not poses the records have |
+| Moved clutter skeletons | `LooseSkeletons` | the pose is in the save [observed: #11275]; where is not known | **yes** (#11275): the engine's part `loose_skeletons`, each moved one's body poses by reference, in the world or not; one still moving as it last lay (engine/nvforever/src/loose_skeletons.rs) |
 | Music, radio playback position | `Music`, `Radio` | global type 10 [hypothesis] | drop: start a new track |
 | Menus, messages, dialogue screen, hacking/lockpick sessions, Wait menu, physics world, drawn items | Bevy resources | none | drop (see §5 on saving inside menus) |
 | Settings, key bindings, volumes | `Settings`, `Bindings` etc. | the INI files, not the save | **not in the save**: a separate preferences file (`NVForever.ini` in the home folder) |
@@ -257,6 +262,21 @@ masters loads with `--plugins FalloutNV.esm GunRunnersArsenal.esm DeadMoney.esm`
 [observed 2026-10-21: 455 FormIDs remapped, 536 entries of Honest Hearts, Old World Blues
 and Lonesome Road dropped, 36 more by the game layer; the base game's changes back].
 
+[design] `game.aid_ingestions_v1` is an optional native-save field containing
+`[effect ID, historical ingestion ID]` rows, not FormIDs. The load-order walker
+never transforms this field; the same typed decoder sees it on identity and
+remapped loads, so a dropped plugin cannot erase a malformed row and validate
+the remainder. An absent or rejected field does not prevent a legacy load and
+does not infer proof. Check claim and anchor relationships before rewriting
+FormIDs and again before pruning the remapped effects, then discard whole groups
+with lost members. The retired-scene loader still remaps originals, keeps aliases
+and tombstones, and downgrades the retired-scene format when none remain (#7411).
+If cleanup
+removes an applied temporary Health or Endurance modifier, discard saved proof
+for its actor as well. This survives serializing the remapped snapshot again;
+other actors retain eligible groups. This does not reconcile stale modifier totals or
+restore dropped effects. See [timed aid settlement](../spec-notes/aid-endurance-release.md#native-checkpoints).
+
 ## 5. Decisions (owner 2026-10-15: the recommendations below)
 
 1. **When saving is allowed**: in the world, from the pause menu and from the console.
@@ -293,7 +313,7 @@ and Lonesome Road dropped, 36 more by the game layer; the base game's changes ba
    `fnvtool` commands read the optional sibling `.nvse` co-save.
    The `fnvtool save convert <input.fos> --out <output.nvfsave>` (and
    `fnvtool save inspect-fos <input.fos>`) utility converts the decoded `.fos` subset
-   (`crates/fnv-save/src/fos.rs`, `crates/fnv-game/src/fos_convert.rs`) — and, when a
+   (`crates/fnv-save/src/fos.rs`, `crates/fnv-save-convert/src/fos_convert.rs`) — and, when a
    sibling `<input>.nvse` co-save is present, decodes its observed chunks
    (`crates/fnv-save/src/nvse.rs`, `docs/spec-notes/nvse-cosaves.md`, #4747) — into a
    standard `NVFSAVE\0` v1 save and emits a structured JSON report separating `converted`,
@@ -329,7 +349,7 @@ and Lonesome Road dropped, 36 more by the game layer; the base game's changes ba
 - **Engine** (`engine/nvf-play/src/save.rs`): `SaveRequest`, the QuickSave (F5) and
   QuickLoad (F9) keys, autosaves, `EngineSnapshot` (`nvf.engine.state/1`: first/third
   person and distance, sneak, always run, flashlight, the magazine of the weapon in hand,
-  the Pip-Boy's active quest, and parts of other crates through `SaveHook`: nvforever's
+  the Pip-Boy's active quest or that none is by choice, and parts of other crates through `SaveHook`: nvforever's
   sky saves its weather, whether a script holds it and the weather rolls' random state).
   The body is
   `nvf.save.body/1` = game snapshot + engine snapshot.
@@ -370,9 +390,10 @@ and Lonesome Road dropped, 36 more by the game layer; the base game's changes ba
   `--still-sky` its day stays the one it started on, with `--time-scale` its own clock
   counts on from there. Loading while playing (console `load`, F9, the pause and
   main menus) starts NVForever again with the same arguments and `--load` (those the save decides left out),
-  so a save always lands in a world built fresh from the plugins and nothing of the run
-  before carries over.
-- **The change of run is hidden** (`engine/nvforever/src/handoff.rs`) [design, owner
+  so a save always lands in a world built fresh from the plugins. Of the run before only what
+  scripts changed in the plugins' forms carries over, as in the original
+  (`docs/spec-notes/ext-save.md` §5, #11202).
+- **The change of run is hidden** (`engine/nvf-platform/src/handoff.rs`) [design, owner
   2026-10-16: the window closing and another opening was jarring; owner 2026-11-01,
   #1357: the two runs no longer overlap for the whole load]: the old run puts a loading
   screen up (its picture one for the save's place) and holds the game, then starts the
@@ -483,8 +504,8 @@ load and save menus carry a Delete hint (`load_and_save_menus.xml`, `save_delete
 shown with a controller); the key, the question and its place are NVForever's]. Smoke
 `save-delete-console`.
 
-Not built: renaming saves from the menu, in-place loading
-without a new run (by design, see above), AI agent progress, corpse poses beyond their position, the sitting or
+Not built: in-place loading
+without a new run (by design, see above), AI agent progress, the sitting or
 lying pose (the player and every NPC stand up, #1573, #2797), playback positions of music and radio.
 
 ### 6.1.1 Repairs on load (2026-12-05)
@@ -502,6 +523,55 @@ are drawn again). A save the original could have made is never touched [design].
   scripts, `fnvtool script decompile`]. A save with `VStoryEventVisitsLucky38` ≥ 1 and
   the variable not 1 gets both set, as Victor's lines set them. Smoke
   `lucky38-door-repair-write` / `-load`.
+
+### 6.1.2 Renaming a save (2026-12-19, #9049)
+
+On the load page "Rename  R)" (Y with a controller) sits under "Delete  Del)". R, Y or a
+click puts the chosen save's name in a box on its row; "Rename  Enter)" and "Cancel  Esc)"
+take Delete's place, with a line under them saying how the name is edited or why the last
+one was refused. The keyboard types into the box (only letters, digits, spaces, `-` and
+`_`, 64 at most: the characters a save's name may hold, `fnv_save::check_name`), Backspace
+removes the last character and Delete the whole name. A controller has no keys to type
+with: the D-pad's Up and Down step the last character through those characters, Right adds
+one, Left removes one, X clears. Enter (A) or a click renames; Esc (B) or a click on Cancel
+keeps the old name. The pause menu's code is `engine/nvf-play/src/pause.rs` and
+`pause/save_rename.rs` [design: the original has no rename; the keys, the words and the
+place are NVForever's].
+
+`fnv_save::rename` does the work [design]:
+
+- **The file is renamed**, not a shown name changed. A save's name is its file's name (the
+  header holds none), and the save page's overwrite and the slots go by the file, so a
+  second, shown name would let two saves show alike and the name on the list say one thing
+  while the file says another.
+- **A name in use is refused**: another save's in the same folder in any case (a save
+  folder moves between file systems that tell case apart and those that do not), and the
+  rolling slots' names (`check_manual_name`). The same name in another case is a rename of
+  the one file.
+- **A rolling slot's save leaves its slot**: renaming the quick, auto or system save makes
+  its header's kind manual, so the slot's next save starts afresh and never rolls the
+  renamed one over. Everything else in the header, the thumbnail and the body is kept byte
+  for byte (a manual save's file is unchanged).
+- **The `.bak` goes with it**, under the new name.
+- **As safe as a save's write**: the renamed file is written whole beside its place as
+  `.tmp`, flushed, and put under the new name only where none is (a hard link, which a name
+  already there refuses; on a file system without hard links a check and a rename). The
+  `.bak` moves next, the old name goes last: a crash at any step leaves the save whole under
+  its old name or its new one, at worst under both. The same lock as `write` keeps two
+  writers apart. A case-only rename first asks whether the two names are one file (the
+  same device and inode on Unix, the same canonical path on Windows): where they are (a file
+  system that ignores case) the written file replaces it under the new name and nothing is
+  removed after, so the save is never lost whatever case the folder keeps (#9077); where
+  they are not, it is placed and the old name removed as for any other name, and a second
+  save already under the new name in another case is refused [hypothesis: a rename onto the
+  same file in another case keeps the new case on NTFS and APFS; not checked on Windows].
+
+Log `pause menu: rename <name>?`, `pause menu: renamed <old> to <new>`, `pause menu: rename
+refused: <why> (<error>)`, `pause menu: rename cancelled`. Tests: `fnv-save`'s
+`a_renamed_save_lists_under_its_new_name_with_its_body_and_thumbnail` and the three after
+it (temporary folders), nvf-play's `the_load_page_renames_a_save_and_refuses_a_name_in_use`.
+A rename fires the extender's rename events (#9155; ext-events.md §2.2).
+Not seen in a game run yet: the prompt as drawn.
 
 ### 6.2 Import original game saves
 

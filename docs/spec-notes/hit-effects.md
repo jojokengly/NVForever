@@ -28,7 +28,10 @@ aid items' (`crate::aid`, aid-items.md §3); the look is the effect shader's
   variants (`VCrTier4CazadorMed` 0x0014F3FE, `VCrTier1RadscorpionSmall` 0x0014F482) carry
   the same EITM and EAMT themselves, with the template flag "Actor Effect List" set.
 - Ammunition: no AMEF of the masters holds a damage over time; `.50 MG, Incendiary` and
-  `40mm Grenade, Incendiary` carry no effects [observed]; not covered here.
+  `40mm Grenade, Incendiary` carry no AMEF effects [observed]. `.50 MG, Incendiary`
+  instead carries an Impact Script (`AMMO` `SCRI`) that casts a flamer enchantment on the
+  struck actor; impact scripts run in `Game::hit` (combat-rules.md, "Ammo impact scripts
+  (#8295)").
 
 Rules here:
 
@@ -65,7 +68,9 @@ run their blocks. [observed, 2026-10-16:]
 
 The conditions of CazadorPoison are `GetIsReference player` (function 136) and
 `IsHardcore` (586) [observed: the CTDA records; the function numbers from the catalogue];
-they run on the target (the effect's subject), as every effect condition here.
+they run on the target (the effect's subject), as every effect condition here. The lines
+whose conditions fail are listed inactive (aid-items.md) and are no part of what the hit
+did: not logged, no Poisoned line, no paralysis counted (#10601) [design].
 
 `FlamerFireDamage` names the effect shader `Flames01` 0x0005F9B6 with "FX Persist", so the
 burn shows for as long as it lasts (effect-shaders.md §3, §6). `FlamerEffectScript`
@@ -109,7 +114,8 @@ The hit's own damage keeps the weapon's resistance as before (combat-rules.md).
 ## 4. Deaths
 
 - Health drained by an effect is damage as a hit's is: an essential actor keeps 1 and
-  falls unconscious, anyone else dies at 0 with the effect's caster as the killer, and
+  falls unconscious, anyone else dies with less than 1 left (unconscious.md §2.2) with
+  the effect's caster as the killer, and
   the player gets the kill's XP for its own effects (combat.rs `effect_health_damage`)
   [design: as a hit, `Game::hit`].
 - **A death ends the actor's effects** but those whose base effect has the MGEF flag
@@ -120,6 +126,14 @@ The hit's own damage keeps the weapon's resistance as before (combat-rules.md).
   `Poison` has not, so a poison ends with its target.
 - The effects of one hit go on before its damage: a killing hit leaves only those that
   outlast a death.
+- **Their scripts read this hit**, not the one before it: `GetHitAttacker`, `GetHitWeapon`,
+  `GetHitLocation` and the like inside ScriptEffectStart (`Game::hit_to_come`) [hypothesis: it
+  follows from what a script does; nobody has measured it in the original, and `jip-hit-info.md`
+  does not list this place]. The reason: TaleOfTwoWastelands.esm's knockdown effect (SCPT
+  0x0001DEA6: the Ranger Takedown's and a weapon's) has the hit's attacker push the target as it
+  starts [observed: `fnvtool script decompile`]. The damage they read has the target's armour
+  taken off already, but not the difficulty, the damage hooks and the limit of the Health that is
+  left, which `Game::hit` works out [hypothesis].
 - A dead or unharmable (child, Invulnerable) target takes no hit effect; the player in
   god mode takes none.
 

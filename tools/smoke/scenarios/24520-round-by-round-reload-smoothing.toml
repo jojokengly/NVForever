@@ -1,0 +1,16 @@
+[[scenario]]
+name = "round-by-round-reload-smoothing"
+source = "[observed + design, #11174] docs/spec-notes/animation.md §9.8: the reload clips that load round by round run on into themselves but for the weapon's parts; easing between rounds showed the cylinder and the shells sliding back"
+note = "the .357 Magnum Revolver (WeapNV357Revolver) in first person with Animation Smoothing on: three shots, then a reload of three rounds"
+areas = ["combat", "animation", "player-body"]
+paths = ["engine/nvforever/src/player_body.rs", "engine/nvf-assets/src/anim_blend.rs"]
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_SCRIPT = "2:call:player:AddItem:WeapNV357Revolver:1,2:call:player:AddItem:Ammo357Magnum:24,4:call:player:EquipItem:WeapNV357Revolver", NVF_PLAY_TEST_CONTROL = "7:weapon,10:fire,10.2:fire,12:fire,12.2:fire,14:fire,14.2:fire,17:reload" }
+args = ["--cell", "Goodsprings", "--play", "--hour", "12", "--no-voice", "--no-messages", "--animation-smoothing"]
+run_seconds = 25
+order = [[
+  { re = '(?i)player First rig: .*1hpreloadxstart\.kf meets the pose before it: Ease$', label = "the opening clip eases from the held pose" },
+  { re = '(?i)player First rig: .*1hpreloadx\.kf meets the pose before it: EaseArms$', label = "at the first round the arms ease" },
+  { re = '(?i)player First rig: .*1hpreloadx\.kf meets the pose before it: Cut$', label = "the second round eases nothing" },
+  { re = '(?i)player First rig: .*1hpreloadx\.kf meets the pose before it: Cut$', label = "nor the third" },
+  { re = 'combat: reloaded 3, magazine', label = "the reload ends" },
+]]

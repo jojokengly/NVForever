@@ -1,0 +1,14 @@
+[[scenario]]
+name = "raven-off-navmesh"
+source = "#11290: a raven the data places in the air hung there [observed: the original puts it on the centre of the nearest navmesh triangle, docs/spec-notes/actors.md]"
+note = "north of Ivanpah Dry Lake, where the player of the report stood; the raven 0x00161759 is placed 264 units over the ground"
+areas = ["ai"]
+paths = ["crates/fnv-ai/src/arrive.rs", "engine/nvforever/src/residents.rs"]
+env = { NVF_PLAY_TEST_GOD = "1" }
+args = ["--cell", "000E1A2C", "--play", "--pos=-58254,-68982,5600", "--heading", "165", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 15
+expect = [
+  { re = '0x00161759 is placed off the navmesh at \(-58105, -69483, 5672\): it stands at \(-58321, -69348, 5412\)', label = "the raven stands where the original has it" },
+  { re = 'creature pace: \S+ 0x00161759 ', label = "and it is drawn there" },
+  { re = 'ai: 0x00161759 cannot move', label = "and the AI has it" },
+]

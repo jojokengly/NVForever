@@ -25,9 +25,9 @@
 //!
 //! **Moved rows.** `kill-in-conversation`, `extra-coop-games` and `coop-ask` used to be rows
 //! of the Settings page and `[Settings]` lines of `NVForever.ini`. When the lobby file has no
-//! line for a row, the row's old `[Settings]` line is read as its starting value, once (the
-//! first write of the lobby file then holds it); after that the lobby file owns it and
-//! `NVForever.ini` is neither read nor written for these rows (they are not Settings rows).
+//! line for a row, the row starts from its old `[Settings]` line until the first save of lobby
+//! rows. Saving the Join Lobby preference leaves these rows alone. Once a row is in the
+//! lobby file, its old line has no effect. Lobby changes never write `NVForever.ini`.
 //!
 //! **A session.** The host's own values count: a guest's game shows the host's values,
 //! read-only ([`LobbySettings::set_host`], set by nvforever's replication from the host's
@@ -61,8 +61,11 @@
 //!   is a whole number kept within `min..=max` (a value outside is clamped, never refused; the
 //!   file takes any value in range, `10,000` too); a press steps through `steps`. Read it with
 //!   [`LobbySettings::number`] (the host's while a guest).
-//! - `own_switch` is a player's own row (a guest edits it, and the host does not send it).
+//! - `own_switch` is a player's own row (a guest edits it, and the host does not send it)
+//!   that only a guest's game uses: greyed for the host of an open lobby ([`GUEST_ONLY`]).
 //!   Only the progression switch is one: a guest's other rows are the host's.
+//! - `player_switch` is a player's own row every game uses, the host's too (a guest edits
+//!   it, and the host does not send it): Listen to Conversations (#5218).
 //! - Nothing else: the file, the tab, the guests' copy and the migration follow the table.
 //!
 //! Notes keep to the settings notes' budget ([`crate::settings::NOTE_BUDGET`]); a test checks
@@ -77,6 +80,17 @@ use std::path::PathBuf;
 /// The file beside `NVForever.ini`, and its INI section.
 pub const FILE_NAME: &str = "coop-lobby.ini";
 pub const SECTION: &str = "Lobby";
+// [design] Local to Join Lobby, outside ROWS so the host never sends or sets it.
+const LAST_CODE: &str = "last-online-code";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Remember {
+    #[default]
+    Off,
+    On,
+    Last(nvf_coop::online::Code),
+}
+
 /// A row's old place, for the migration.
 const LEGACY_SECTION: &str = crate::settings::SECTION;
 /// What a guest's rows say while the host's values are shown.
@@ -84,11 +98,15 @@ pub const HOST_SETS: &str = "Set by the host.";
 /// What a game's own (personal) rows say while this game hosts a lobby: only a guest uses them.
 pub const GUEST_ONLY: &str = "Only a guest's game uses this.";
 
+const USERNAME_LOCKED: &str = "Username can be changed between sessions.";
+
 /// What a row holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Switch { default: bool },
     Choice { names: &'static [&'static str], default: &'static str },
+    /// Typed text of at most `max` bytes (the co-op username); empty by default.
+    Text { max: usize },
     /// A whole number within `min..=max` (a value outside it is clamped, never refused); a
     /// press steps through `steps`, any value in range can be written in the file.
     Number { min: u32, max: u32, default: u32, steps: &'static [u32] },
@@ -105,8 +123,11 @@ pub struct RowSpec {
     pub requires: &'static [(&'static str, &'static str)],
     pub kind: Kind,
     /// Each player's own, not the host's: a guest edits it and the host does not send it
-    /// (the quest sharing answer).
+    /// (the quest sharing answer, listening in).
     pub personal: bool,
+    /// A player's own row only a guest's game uses: greyed for the host of an open lobby
+    /// ([`GUEST_ONLY`]; the quest sharing answer). Not a personal row the host uses too.
+    pub guest_only: bool,
 }
 
 impl RowSpec {
@@ -115,6 +136,7 @@ impl RowSpec {
         match self.kind {
             Kind::Switch { default } => switch_text(default).to_string(),
             Kind::Choice { default, .. } => default.to_string(),
+            Kind::Text { .. } => String::new(),
             Kind::Number { default, .. } => default.to_string(),
         }
     }
@@ -125,9 +147,21 @@ impl RowSpec {
         match self.kind {
             Kind::Switch { .. } => crate::settings::parse_switch(text).map(|on| switch_text(on).to_string()),
             Kind::Choice { names, .. } => names.iter().find(|n| n.eq_ignore_ascii_case(text.trim())).map(|n| n.to_string()),
+            Kind::Text { max } => Some(fit_text(text, max)),
             Kind::Number { min, max, .. } => parse_number(text).map(|n| n.clamp(min, max).to_string()),
         }
     }
+}
+
+/// Trim text after removing control characters and after cutting to a UTF-8 boundary.
+pub fn fit_text(text: &str, max: usize) -> String {
+    let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+    let clean = clean.trim();
+    let mut end = clean.len().min(max);
+    while !clean.is_char_boundary(end) {
+        end -= 1;
+    }
+    clean[..end].trim_end().to_string()
 }
 
 /// A whole number as a player writes it: digits, with `,` or `_` grouping or spaces allowed
@@ -152,16 +186,22 @@ fn switch_text(on: bool) -> &'static str {
 /// [`register`] (module notes: adding a row).
 macro_rules! lobby_rows {
     (@spec switch $sec:literal $key:literal $label:literal $note:literal default: $d:tt requires: $r:tt) => {
-        RowSpec { key: $key, section: $sec, label: $label, note: $note, requires: &$r, kind: Kind::Switch { default: $d }, personal: false }
+        RowSpec { key: $key, section: $sec, label: $label, note: $note, requires: &$r, kind: Kind::Switch { default: $d }, personal: false, guest_only: false }
     };
     (@spec own_switch $sec:literal $key:literal $label:literal $note:literal default: $d:tt requires: $r:tt) => {
-        RowSpec { key: $key, section: $sec, label: $label, note: $note, requires: &$r, kind: Kind::Switch { default: $d }, personal: true }
+        RowSpec { key: $key, section: $sec, label: $label, note: $note, requires: &$r, kind: Kind::Switch { default: $d }, personal: true, guest_only: true }
+    };
+    (@spec player_switch $sec:literal $key:literal $label:literal $note:literal default: $d:tt requires: $r:tt) => {
+        RowSpec { key: $key, section: $sec, label: $label, note: $note, requires: &$r, kind: Kind::Switch { default: $d }, personal: true, guest_only: false }
+    };
+    (@spec own_text $sec:literal $key:literal $label:literal $note:literal max: $m:tt requires: $r:tt) => {
+        RowSpec { key: $key, section: $sec, label: $label, note: $note, requires: &$r, kind: Kind::Text { max: $m }, personal: true, guest_only: false }
     };
     (@spec number $sec:literal $key:literal $label:literal $note:literal min: $mi:tt max: $ma:tt default: $d:tt steps: $st:tt requires: $r:tt) => {
-        RowSpec { key: $key, section: $sec, label: $label, note: $note, requires: &$r, kind: Kind::Number { min: $mi, max: $ma, default: $d, steps: &$st }, personal: false }
+        RowSpec { key: $key, section: $sec, label: $label, note: $note, requires: &$r, kind: Kind::Number { min: $mi, max: $ma, default: $d, steps: &$st }, personal: false, guest_only: false }
     };
     (@spec choice $sec:literal $key:literal $label:literal $note:literal names: $n:tt default: $d:tt requires: $r:tt) => {
-        RowSpec { key: $key, section: $sec, label: $label, note: $note, requires: &$r, kind: Kind::Choice { names: &$n, default: $d }, personal: false }
+        RowSpec { key: $key, section: $sec, label: $label, note: $note, requires: &$r, kind: Kind::Choice { names: &$n, default: $d }, personal: false, guest_only: false }
     };
     ($( $sec:literal { $( $kind:ident $key:literal { label: $label:literal, note: $note:literal, $($f:ident : $v:tt),* $(,)? } ),* $(,)? } )*) => {
         /// Every row, in page order.
@@ -189,6 +229,13 @@ lobby_rows! {
             label: "Lock difficulty",
             note: "Off: each player keeps their own difficulty. Any other level is applied to every player in the lobby, the host too, and their own Difficulty rows are greyed.",
             names: ["Off", "Very Easy", "Easy", "Normal", "Hard", "Very Hard", "Custom"],
+            default: "Off",
+            requires: []
+        },
+        choice "vats-style-lock" {
+            label: "Lock V.A.T.S. style",
+            note: "Off: each player keeps their own V.A.T.S. style. Any other style is what the V.A.T.S. key starts for every player in the lobby, the host too; their own rows are greyed.",
+            names: ["Off", "Classic", "Mark and Fire", "Real Time"],
             default: "Off",
             requires: []
         },
@@ -236,6 +283,13 @@ lobby_rows! {
         }
     }
     "Social" {
+        own_text "username" {
+            label: "Username",
+            note: "Leave blank to use Courier in join requests and the player list, and your character's name above your head.",
+            // The wire's name limit (nvf_coop::net::NAME_MAX).
+            max: 32,
+            requires: []
+        },
         switch "extra-coop-games" {
             label: "Extra co-op games",
             note: "Not used yet: no extra games are in this build, so nothing reads this. The host's choice will count for all.",
@@ -246,6 +300,18 @@ lobby_rows! {
             label: "Party mode",
             note: "Everyone plays as equals: any player can talk to anyone and move the shared quests on.",
             default: false,
+            requires: []
+        },
+        player_switch "listen" {
+            label: "Listen to Conversations",
+            note: "On: you can listen in to another player's conversation, and they to yours. Off: neither; others see Wait for you.",
+            default: true,
+            requires: []
+        },
+        switch "listen-skills" {
+            label: "Listeners' skills count in conversations",
+            note: "On: a listener's higher skills and S.P.E.C.I.A.L. count in the checks of the conversation it listens to. Off: only the speaker's own count. The host's choice counts for all.",
+            default: true,
             requires: []
         },
         number "chat-limit" {
@@ -264,6 +330,7 @@ lobby_rows! {
 /// guest in its session.
 #[derive(Resource, Default, Clone, Debug, PartialEq, Eq)]
 pub struct LobbySettings {
+    pub(crate) remember: Remember,
     /// Row key -> kept text, for the rows that were set (or read from a file); the others
     /// are at their default.
     own: BTreeMap<String, String>,
@@ -377,7 +444,7 @@ impl LobbySettings {
             .map(|r| {
                 let text = match r.kind {
                     Kind::Switch { .. } => switch_text(self.on_in(rows, r.key, false)).to_string(),
-                    Kind::Choice { .. } | Kind::Number { .. } => self.raw_in(rows, r.key, false),
+                    Kind::Choice { .. } | Kind::Text { .. } | Kind::Number { .. } => self.raw_in(rows, r.key, false),
                 };
                 (r.key.to_string(), text)
             })
@@ -400,6 +467,23 @@ impl LobbySettings {
     /// Say whether this game is in a co-op session (hosting or a guest).
     pub fn set_session(&mut self, session: bool) {
         self.session = session;
+    }
+
+    /// A guest has a session but is still waiting for the host's V.A.T.S. style row.
+    pub(crate) fn waiting_for_vats_style_lock(&self) -> bool {
+        self.session && self.host.as_ref().is_some_and(|rows| !rows.contains_key("vats-style-lock"))
+    }
+
+    /// The host's V.A.T.S. style lock (`vats-style-lock`) in a co-op session: the style the
+    /// V.A.T.S. key starts for every player, the host too; `None` while it is Off or out of
+    /// a session (`crate::vats_classic::in_use`) [design: the fork owner 2026-12-11, "the
+    /// host can also lock it: a lobby setting that forces one mode for every player"].
+    pub fn vats_style_lock(&self) -> Option<crate::vats_classic::VatsStyle> {
+        if !self.session {
+            return None;
+        }
+        let name = self.choice("vats-style-lock");
+        crate::vats_classic::VatsStyle::ALL.into_iter().find(|s| s.name() == name)
     }
 
     /// The difficulty every player plays at while the lock is on, and the Custom
@@ -439,7 +523,12 @@ impl LobbySettings {
     /// there takes its old `[Settings]` line of `legacy` (the settings INI's text, or empty),
     /// else its default. The second value says what was wrong: lines that are not valid.
     pub fn parse_in(rows: &[RowSpec], text: &str, legacy: &str) -> (LobbySettings, Vec<String>) {
-        let mut out = LobbySettings::default();
+        let remember = match ini_get(text, SECTION, LAST_CODE).as_deref() {
+            Some("on") => Remember::On,
+            Some(code) => nvf_coop::online::Code::parse(code).map_or(Remember::Off, Remember::Last),
+            None => Remember::Off,
+        };
+        let mut out = LobbySettings { remember, ..default() };
         let mut bad = Vec::new();
         for r in rows {
             match ini_get(text, SECTION, r.key) {
@@ -472,6 +561,16 @@ impl LobbySettings {
     /// `[Lobby]`, its other lines kept. A row never set has no line, so it follows its default
     /// (and, for the rows that moved, the old settings line) until it is.
     pub fn render_in(&self, rows: &[RowSpec], base: &str) -> String {
+        let text = self.render_rows(rows, base);
+        match self.remember {
+            Remember::Off if ini_get(base, SECTION, LAST_CODE).is_none() => text,
+            Remember::Off => ini_set(&text, SECTION, LAST_CODE, "off"),
+            Remember::On => ini_set(&text, SECTION, LAST_CODE, "on"),
+            Remember::Last(code) => ini_set(&text, SECTION, LAST_CODE, &code.to_string()),
+        }
+    }
+
+    fn render_rows(&self, rows: &[RowSpec], base: &str) -> String {
         rows.iter().filter(|r| self.own.contains_key(r.key)).fold(base.to_string(), |t, r| ini_set(&t, SECTION, r.key, &self.raw_in(rows, r.key, false)))
     }
 }
@@ -485,15 +584,20 @@ pub fn file_for(settings_ini: &std::path::Path) -> PathBuf {
     settings_ini.with_file_name(FILE_NAME)
 }
 
-fn read(path: &std::path::Path) -> String {
+fn read_base(path: &std::path::Path) -> Result<String, String> {
     match std::fs::read_to_string(path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => {
-            warn!("lobby settings: {} not read: {e}", path.display());
-            String::new()
-        }
+        Ok(t) => Ok(t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(format!("{} not read: {e}", path.display())),
     }
+}
+
+// Loading can fall back to defaults. A write needs the actual contents.
+fn read(path: &std::path::Path) -> String {
+    read_base(path).unwrap_or_else(|e| {
+        warn!("lobby settings: {e}");
+        String::new()
+    })
 }
 
 /// Read the lobby settings once at the start (module notes), after the settings INI's rows.
@@ -531,28 +635,89 @@ pub fn load(world: &mut World) {
     world.insert_resource(settings);
 }
 
-/// Write the lobby settings, keeping the file's other lines.
-fn save(world: &World) {
-    let Some(path) = world.get_resource::<LobbySettingsFile>().and_then(|f| f.0.clone()) else { return };
-    let Some(settings) = world.get_resource::<LobbySettings>() else { return };
+/// Apply the choice for this run even if the file cannot be updated. A failed opt-out
+/// must stay off while the Join screen offers to retry it.
+pub(crate) fn set_remember(world: &mut World, remember: Remember) -> bool {
+    let Some(mut settings) = world.get_resource_mut::<LobbySettings>() else { return false };
+    // A welcome can match this run's cache while another run has changed the file.
+    settings.remember = remember;
+    save(world, Change::Preference)
+}
+
+/// [design] Only a host's welcome can replace a remembered online code.
+pub fn welcomed(world: &mut World, code: nvf_coop::online::Code) {
+    if world.get_resource::<LobbySettings>().is_some_and(|s| s.remember != Remember::Off) {
+        set_remember(world, Remember::Last(code));
+    }
+}
+
+enum Change {
+    Rows,
+    Preference,
+}
+
+/// Save only the part that changed, keeping the file's other lines.
+fn save(world: &mut World, change: Change) -> bool {
+    let Some(path) = world.get_resource::<LobbySettingsFile>().and_then(|f| f.0.clone()) else { return true };
+    let Some(mut settings) = world.get_resource_mut::<LobbySettings>() else { return false };
     let written = guard_write(&path, None).map_err(|e| e.to_string()).and_then(|()| {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         }
-        std::fs::write(&path, settings.render_in(ROWS, &read(&path))).map_err(|e| format!("{}: {e}", path.display()))
-    });
-    match written {
-        Ok(()) => {
-            // Read the file back as the next start reads it: it must hold what was written.
-            let (back, _) = LobbySettings::parse_in(ROWS, &read(&path), "");
-            if back.own == settings.own {
-                info!("lobby settings: {} row(s) written to {} and read back", settings.own.len(), path.display());
-            } else {
-                warn!("lobby settings: {} read back differs from what was written", path.display());
+        // Both writers must read, edit and verify under the same OS lock. Keep the
+        // lock file in place so a waiting game and a new arrival lock the same file.
+        let lock_path = path.with_extension("ini.lock");
+        guard_write(&lock_path, None).map_err(|e| e.to_string())?;
+        let lock = std::fs::File::options().read(true).write(true).create(true).truncate(false)
+            .open(&lock_path).map_err(|e| format!("{}: {e}", lock_path.display()))?;
+        lock.lock().map_err(|e| format!("{}: {e}", lock_path.display()))?;
+        let base = read_base(&path)?;
+        let saved = LobbySettings::parse_in(&[], &base, "").0.remember;
+        let text = match change {
+            Change::Rows => {
+                // Respect a newer opt-out without opting this run in on a row edit.
+                if saved == Remember::Off {
+                    settings.remember = Remember::Off;
+                }
+                settings.render_rows(ROWS, &base)
             }
+            Change::Preference => {
+                // A welcome cannot opt back in. Enabling an already enabled preference
+                // must not erase a code saved by another run.
+                let keep_saved = matches!(
+                    (settings.remember, saved),
+                    (Remember::Last(_), Remember::Off) | (Remember::On, Remember::Last(_))
+                );
+                // A retry after a partial write must clear a malformed value too.
+                let unchanged = match settings.remember {
+                    Remember::Off => ini_get(&base, SECTION, LAST_CODE).is_none_or(|v| v == "off"),
+                    choice => choice == saved,
+                };
+                if keep_saved || unchanged {
+                    settings.remember = saved;
+                    return Ok(());
+                }
+                settings.render_in(&[], &base)
+            }
+        };
+        std::fs::write(&path, &text).map_err(|e| format!("{}: {e}", path.display()))?;
+        let back = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        match change {
+            Change::Rows if LobbySettings::parse_in(ROWS, &back, "").0.own == settings.own => {
+                info!("lobby settings: {} row(s) written to {} and read back", settings.own.len(), path.display());
+            }
+            // A truncated or invalid preference would also parse as Off.
+            Change::Preference if back == text => {
+                info!("lobby settings: join preference read back from {}", path.display());
+            }
+            _ => return Err(format!("{} read back differs from what was written", path.display())),
         }
-        Err(e) => warn!("lobby settings: not saved: {e}"),
+        Ok(())
+    });
+    if let Err(e) = &written {
+        warn!("lobby settings: not saved: {e}");
     }
+    written.is_ok()
 }
 
 /// Row `key`'s own text, or the default: what a choice row's list shows.
@@ -569,8 +734,11 @@ pub fn is_on(world: &World, key: &str) -> bool {
 /// player's own row is greyed for the host of an open lobby (`hosting`: it does nothing there),
 /// then the first requirement that is off.
 pub fn status_of(settings: &LobbySettings, hosting: bool, key: &str) -> Option<&'static str> {
+    if key == "username" && (hosting || settings.session() || settings.host.is_some()) {
+        return Some(USERNAME_LOCKED);
+    }
     // The quest sharing answer is a guest's: it does nothing for the host of an open lobby.
-    if hosting && LobbySettings::spec(ROWS, key).is_some_and(|r| r.personal) {
+    if hosting && LobbySettings::spec(ROWS, key).is_some_and(|r| r.guest_only) {
         return Some(GUEST_ONLY);
     }
     settings.status_in(ROWS, key)
@@ -595,7 +763,7 @@ pub fn views(settings: &LobbySettings, hosting: bool) -> Vec<RowView> {
         .map(|(row, r)| {
             let text = match r.kind {
                 Kind::Switch { .. } => switch_text(settings.on(r.key)).to_string(),
-                Kind::Choice { .. } | Kind::Number { .. } => settings.choice(r.key),
+                Kind::Choice { .. } | Kind::Text { .. } | Kind::Number { .. } => settings.choice(r.key),
             };
             RowView { row, text, locked: status_of(settings, hosting, r.key) }
         })
@@ -611,6 +779,8 @@ pub fn pressed(view: &RowView) -> Option<String> {
             let at = names.iter().position(|n| n.eq_ignore_ascii_case(&view.text)).map_or(0, |i| i + 1);
             names[at % names.len()].to_string()
         }
+        // Typed into, not pressed.
+        Kind::Text { .. } => return None,
         Kind::Number { default, steps, .. } => {
             let now = view.text.parse::<u32>().unwrap_or(default);
             steps.iter().copied().find(|&s| s > now).or_else(|| steps.first().copied()).unwrap_or(default).to_string()
@@ -619,9 +789,12 @@ pub fn pressed(view: &RowView) -> Option<String> {
 }
 
 /// Set row `key` to `text` and keep it at once; false: refused (not a value of the row, or
-/// this game is a guest, whose rows are the host's).
+/// this game is a guest, whose rows are the host's, or Username is locked in a session).
 pub fn set_text(world: &mut World, key: &str, text: &str) -> bool {
     let Some(mut settings) = world.get_resource_mut::<LobbySettings>() else { return false };
+    if key == "username" && status_of(&settings, false, key).is_some() {
+        return false;
+    }
     if settings.host.is_some() && !LobbySettings::spec(ROWS, key).is_some_and(|r| r.personal) {
         info!("lobby settings: {key} is the host's to set");
         return false;
@@ -634,7 +807,7 @@ pub fn set_text(world: &mut World, key: &str, text: &str) -> bool {
     if before.as_ref() != settings.own.get(key) {
         info!("lobby settings: {key} {}", settings.own[key]);
     }
-    save(world);
+    save(world, Change::Rows);
     true
 }
 
@@ -673,9 +846,9 @@ mod tests {
     use super::*;
     use bevy::ecs::system::RunSystemOnce;
 
-    const A: RowSpec = RowSpec { key: "a", section: "S", label: "A", note: "n", requires: &[], kind: Kind::Switch { default: false }, personal: false };
-    const B: RowSpec = RowSpec { key: "b", section: "S", label: "B", note: "n", requires: &[("a", "Needs A.")], kind: Kind::Switch { default: true }, personal: false };
-    const C: RowSpec = RowSpec { key: "c", section: "S", label: "C", note: "n", requires: &[("b", "Needs B.")], kind: Kind::Switch { default: true }, personal: false };
+    const A: RowSpec = RowSpec { key: "a", section: "S", label: "A", note: "n", requires: &[], kind: Kind::Switch { default: false }, personal: false, guest_only: false };
+    const B: RowSpec = RowSpec { key: "b", section: "S", label: "B", note: "n", requires: &[("a", "Needs A.")], kind: Kind::Switch { default: true }, personal: false, guest_only: false };
+    const C: RowSpec = RowSpec { key: "c", section: "S", label: "C", note: "n", requires: &[("b", "Needs B.")], kind: Kind::Switch { default: true }, personal: false, guest_only: false };
 
     fn set(rows: &[RowSpec], s: &mut LobbySettings, key: &str, text: &str) {
         let v = LobbySettings::spec(rows, key).and_then(|r| r.normalize(text)).unwrap();
@@ -698,6 +871,136 @@ mod tests {
     }
 
     #[test]
+    fn last_online_code_is_local_opt_in_and_can_be_forgotten() {
+        let dir = temp_dir("last-code");
+        let ini = dir.join("NVForever.ini");
+        let path = file_for(&ini);
+        let mut app = app_with_file(Some(ini.clone()));
+        let code = nvf_coop::online::Code::parse("k7qm2x").unwrap();
+        welcomed(app.world_mut(), code);
+        assert!(!path.exists());
+        set_remember(app.world_mut(), Remember::On);
+        welcomed(app.world_mut(), code);
+        let mut next = app_with_file(Some(ini));
+        let settings = next.world().resource::<LobbySettings>();
+        assert_eq!(settings.remember, Remember::Last(code));
+        assert!(!settings.host_rows().iter().any(|(key, _)| key == LAST_CODE));
+        set_remember(next.world_mut(), Remember::Off);
+        assert!(!read(&path).contains("K7Q-M2X"));
+        assert_eq!(LobbySettings::parse_in(ROWS, &read(&path), "").0.remember, Remember::Off);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn opting_in_does_not_replace_an_unreadable_lobby_file() {
+        let dir = temp_dir("unreadable-code");
+        let ini = dir.join("NVForever.ini");
+        let path = file_for(&ini);
+        let original = b"[Lobby]\nfriendly-fire=1\n;\xff\n";
+        std::fs::write(&path, original).unwrap();
+        let mut app = app_with_file(Some(ini));
+        set_remember(app.world_mut(), Remember::On);
+        assert_eq!(std::fs::read(&path).unwrap().as_slice(), original);
+        assert!(set_text(app.world_mut(), "coop-ask", "0"));
+        assert_eq!(std::fs::read(&path).unwrap().as_slice(), original);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn overlapping_row_save_and_opt_out_wait_for_the_same_lock_and_reread_the_file() {
+        use std::sync::{mpsc, Barrier};
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        let original = "[Lobby]\nlast-online-code=K7Q-M2X\n";
+        std::fs::write(&path, original).unwrap();
+        let ready = Barrier::new(3);
+        let (done, finished) = mpsc::channel();
+        std::thread::scope(|scope| {
+            // Hold both games at the lock, each with the same cached code.
+            let lock = std::fs::File::create(path.with_extension("ini.lock")).unwrap();
+            lock.lock().unwrap();
+            for change in [Change::Rows, Change::Preference] {
+                let mut world = World::new();
+                world.insert_resource(LobbySettingsFile(Some(path.clone())));
+                world.insert_resource(LobbySettings::parse_in(&[], original, "").0);
+                let ready = &ready;
+                let done = done.clone();
+                scope.spawn(move || {
+                    ready.wait();
+                    match change {
+                        Change::Rows => assert!(set_text(&mut world, "friendly-fire", "1")),
+                        Change::Preference => {
+                            set_remember(&mut world, Remember::Off);
+                        }
+                    }
+                    done.send(()).unwrap();
+                });
+            }
+            ready.wait();
+            assert_eq!(finished.recv_timeout(Duration::from_millis(250)), Err(mpsc::RecvTimeoutError::Timeout));
+            // A writer that read before locking would lose this intervening edit.
+            std::fs::write(&path, format!("{original}other=keep\n")).unwrap();
+            drop(lock);
+        });
+        let back = read(&path);
+        assert_eq!(ini_get(&back, SECTION, "other").as_deref(), Some("keep"));
+        assert_eq!(ini_get(&back, SECTION, "friendly-fire").as_deref(), Some("1"));
+        assert_eq!(ini_get(&back, SECTION, LAST_CODE).as_deref(), Some("off"));
+    }
+
+    #[test]
+    fn an_older_run_cannot_restore_a_forgotten_code_or_revert_a_lobby_row() {
+        let dir = temp_dir("shared-home");
+        let ini = dir.join("NVForever.ini");
+        let path = file_for(&ini);
+        let mut first = app_with_file(Some(ini.clone()));
+        set_remember(first.world_mut(), Remember::On);
+        welcomed(first.world_mut(), nvf_coop::online::Code::parse("K7QM2X").unwrap());
+        assert!(set_text(first.world_mut(), "friendly-fire", "0"));
+        let mut guest = app_with_file(Some(ini.clone()));
+        assert!(set_text(first.world_mut(), "friendly-fire", "1"));
+        welcomed(guest.world_mut(), nvf_coop::online::Code::parse("ABC123").unwrap());
+        assert_eq!(ini_get(&read(&path), SECTION, "friendly-fire").as_deref(), Some("1"));
+        assert_eq!(ini_get(&read(&path), SECTION, LAST_CODE).as_deref(), Some("ABC-123"));
+        // The first game's next welcome can match its cache, but differ from the file.
+        welcomed(first.world_mut(), nvf_coop::online::Code::parse("K7QM2X").unwrap());
+        assert_eq!(ini_get(&read(&path), SECTION, LAST_CODE).as_deref(), Some("K7Q-M2X"));
+        let mut other = app_with_file(Some(ini));
+        set_remember(first.world_mut(), Remember::Off);
+        assert!(set_text(other.world_mut(), "coop-ask", "0"));
+        assert_eq!(ini_get(&read(&path), SECTION, LAST_CODE).as_deref(), Some("off"));
+        welcomed(guest.world_mut(), nvf_coop::online::Code::parse("DEF456").unwrap());
+        assert_eq!(ini_get(&read(&path), SECTION, LAST_CODE).as_deref(), Some("off"));
+        assert_eq!(guest.world().resource::<LobbySettings>().remember, Remember::Off);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_unrelated_row_cannot_opt_in_and_enabling_does_not_erase_a_newer_code() {
+        let dir = temp_dir("stale-off");
+        let ini = dir.join("NVForever.ini");
+        let path = file_for(&ini);
+        let mut first = app_with_file(Some(ini.clone()));
+        let mut other = app_with_file(Some(ini.clone()));
+        let mut enabling = app_with_file(Some(ini));
+        let code = nvf_coop::online::Code::parse("K7QM2X").unwrap();
+        set_remember(first.world_mut(), Remember::On);
+        welcomed(first.world_mut(), code);
+
+        set_remember(enabling.world_mut(), Remember::On);
+        assert_eq!(enabling.world().resource::<LobbySettings>().remember, Remember::Last(code));
+        assert_eq!(ini_get(&read(&path), SECTION, LAST_CODE).as_deref(), Some("K7Q-M2X"));
+
+        assert!(set_text(other.world_mut(), "coop-ask", "0"));
+        assert_eq!(other.world().resource::<LobbySettings>().remember, Remember::Off);
+        welcomed(other.world_mut(), nvf_coop::online::Code::parse("ABC123").unwrap());
+        assert_eq!(ini_get(&read(&path), SECTION, LAST_CODE).as_deref(), Some("K7Q-M2X"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn the_table_is_sound() {
         let mut keys: Vec<&str> = ROWS.iter().map(|r| r.key).collect();
         keys.sort_unstable();
@@ -711,6 +1014,9 @@ mod tests {
             }
             if let Kind::Choice { names, default } = r.kind {
                 assert!(names.contains(&default), "{}: the default is one of its names", r.key);
+            }
+            if let Kind::Text { max } = r.kind {
+                assert!(r.personal && max > 0, "{}: a text row is each player's own", r.key);
             }
             if let Kind::Number { min, max, default, steps } = r.kind {
                 assert!(min <= default && default <= max, "{}: the default is in range", r.key);
@@ -836,7 +1142,7 @@ mod tests {
 
     #[test]
     fn a_choice_is_kept_by_its_name() {
-        const D: RowSpec = RowSpec { key: "level", section: "S", label: "Level", note: "n", requires: &[], kind: Kind::Choice { names: &["Off", "Easy", "Normal", "Hard"], default: "Off" }, personal: false };
+        const D: RowSpec = RowSpec { key: "level", section: "S", label: "Level", note: "n", requires: &[], kind: Kind::Choice { names: &["Off", "Easy", "Normal", "Hard"], default: "Off" }, personal: false, guest_only: false };
         assert_eq!(D.normalize(" hard "), Some("Hard".to_string()));
         assert_eq!(D.normalize("Insane"), None);
         let rows = [D];
@@ -892,23 +1198,25 @@ mod tests {
         let heads: Vec<&str> = SECTIONS.iter().map(|(h, _)| *h).collect();
         assert_eq!(heads, ["Gameplay", "Progression", "Social"]);
         let keys = |h: &str| SECTIONS.iter().find(|(s, _)| *s == h).map(|(_, k)| k.to_vec()).unwrap();
-        assert_eq!(keys("Gameplay"), ["friendly-fire", "kill-in-conversation", "difficulty-lock", "coop-ask", "coop-voice-range", "shared-faction-standing", "shared-loot", "respawn-wait"]);
+        assert_eq!(keys("Gameplay"), ["friendly-fire", "kill-in-conversation", "difficulty-lock", "vats-style-lock", "coop-ask", "coop-voice-range", "shared-faction-standing", "shared-loot", "respawn-wait"]);
         assert_eq!(keys("Progression"), ["quest-sync"]);
-        assert_eq!(keys("Social"), ["extra-coop-games", "party-mode", "chat-limit"]);
+        assert_eq!(keys("Social"), ["username", "extra-coop-games", "party-mode", "listen", "listen-skills", "chat-limit"]);
         for r in ROWS {
             assert!(SECTIONS.iter().any(|(h, k)| *h == r.section && k.contains(&r.key)), "{} is under its own section", r.key);
         }
     }
 
     #[test]
-    fn a_guest_changes_only_its_progression_switch() {
+    fn a_guest_changes_only_its_own_switches() {
         let mut app = app_with_file(None);
         let host: Vec<(String, String)> = ROWS.iter().filter(|r| !r.personal).map(|r| (r.key.to_string(), "1".to_string())).collect();
         app.world_mut().resource_mut::<LobbySettings>().set_host(Some(host));
         let s = app.world().resource::<LobbySettings>();
         for v in views(s, false) {
             let r = &ROWS[v.row];
-            if r.personal {
+            if r.key == "username" {
+                assert_eq!(v.locked, Some(USERNAME_LOCKED));
+            } else if r.personal {
                 assert_eq!(v.locked, None, "{}: the guest's own", r.key);
             } else {
                 assert_eq!(v.locked, Some(HOST_SETS), "{}: read-only for a guest, with the host's note", r.key);
@@ -921,6 +1229,10 @@ mod tests {
         }
         assert!(set_text(app.world_mut(), "quest-sync", "1"));
         assert!(is_on(app.world(), "quest-sync"));
+        // Listening in is each player's own too (#5218): on by default, a guest turns it off.
+        assert!(is_on(app.world(), "listen"));
+        assert!(set_text(app.world_mut(), "listen", "0"));
+        assert!(!is_on(app.world(), "listen"));
     }
 
     #[test]
@@ -928,9 +1240,17 @@ mod tests {
         let s = LobbySettings::default();
         for v in views(&s, true) {
             let r = &ROWS[v.row];
-            assert_eq!(v.locked, if r.personal { Some(GUEST_ONLY) } else { None }, "{}", r.key);
+            let lock = match r.key {
+                "username" => Some(USERNAME_LOCKED),
+                _ if r.guest_only => Some(GUEST_ONLY),
+                _ => None,
+            };
+            assert_eq!(v.locked, lock, "{}", r.key);
         }
         assert!(views(&s, false).iter().all(|v| v.locked.is_none()), "before a lobby is open every row is editable");
+        // A player's own row the host uses too is the host's to change (#5218).
+        let listen = views(&s, true).into_iter().find(|v| ROWS[v.row].key == "listen").expect("the listen row");
+        assert_eq!(listen.locked, None);
     }
 
     #[test]
@@ -940,13 +1260,66 @@ mod tests {
         assert_eq!(pressed(&v("1")).as_deref(), Some("0"));
     }
 
-    /// A value other than the row's default: a switch's opposite, a choice's last name.
+    /// A value other than the row's default: a switch's opposite, a choice's last name, a
+    /// typed name.
     fn changed(r: &RowSpec) -> String {
         match r.kind {
             Kind::Switch { default } => switch_text(!default).to_string(),
             Kind::Choice { names, default } => names.iter().find(|n| **n != default).map(|n| n.to_string()).unwrap_or_default(),
+            Kind::Text { .. } => "Courier Six".to_string(),
             Kind::Number { min, max, default, .. } => (if default == max { min } else { max }).to_string(),
         }
+    }
+
+    #[test]
+    fn the_username_row_is_typed_text_kept_per_player() {
+        let r = ROWS.iter().find(|r| r.key == "username").unwrap();
+        assert_eq!(r.kind, Kind::Text { max: 32 });
+        assert_eq!(r.default_text(), "");
+        assert_eq!(r.normalize(" Six\u{7} "), Some("Six".into()), "control characters dropped, trimmed");
+        let cut = r.normalize(&"\u{e9}".repeat(40)).unwrap();
+        assert_eq!(cut.len(), 32);
+        let mut s = LobbySettings::default();
+        assert!(s.set_own("username", "Brock"));
+        assert!(!s.host_rows().iter().any(|(k, _)| k == "username"), "the host does not send it");
+        s.set_host(Some(vec![("username".into(), "Host".into())]));
+        assert_eq!(s.choice("username"), "Brock", "a guest keeps its own");
+        assert_eq!(status_of(&s, false, "username"), Some(USERNAME_LOCKED));
+        s.set_host(None);
+        assert_eq!(status_of(&s, true, "username"), Some(USERNAME_LOCKED));
+        assert_eq!(status_of(&s, false, "username"), None);
+        let v = views(&s, false).into_iter().find(|v| ROWS[v.row].key == "username").unwrap();
+        assert_eq!(v.text, "Brock");
+        assert_eq!(pressed(&v), None, "typed into, not pressed");
+    }
+
+    #[test]
+    fn a_username_is_the_same_before_and_after_reading_the_ini() {
+        for (raw, expected) in [
+            ("\u{7}  Guest  \u{7}".to_string(), "Guest"),
+            (format!("{} \u{e9}", "x".repeat(30)), "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"),
+        ] {
+            let mut settings = LobbySettings::default();
+            assert!(settings.set_own("username", &raw));
+            let (back, bad) = LobbySettings::parse_in(ROWS, &settings.render_in(ROWS, ""), "");
+            assert!(bad.is_empty());
+            assert_eq!(settings.own_choice("username"), expected);
+            assert_eq!(back.own_choice("username"), expected);
+        }
+    }
+
+    #[test]
+    fn a_local_session_locks_username_and_refuses_queued_edits() {
+        let mut app = app_with_file(None);
+        assert!(set_text(app.world_mut(), "username", "Before"));
+        // A split-screen host has a session but no online host settings.
+        app.world_mut().resource_mut::<LobbySettings>().set_session(true);
+        let settings = app.world().resource::<LobbySettings>();
+        assert_eq!(status_of(settings, false, "username"), Some(USERNAME_LOCKED));
+        assert!(!set_text(app.world_mut(), "username", "During"));
+        assert_eq!(app.world().resource::<LobbySettings>().own_choice("username"), "Before");
+        app.world_mut().resource_mut::<LobbySettings>().set_session(false);
+        assert!(set_text(app.world_mut(), "username", "After"));
     }
 
     #[test]
@@ -997,8 +1370,8 @@ mod tests {
 
     #[test]
     fn party_mode_does_not_need_shared_progression() {
-        const SHARED: RowSpec = RowSpec { key: "shared", section: "Progression", label: "Shared", note: "n", requires: &[], kind: Kind::Switch { default: false }, personal: true };
-        const PARTY: RowSpec = RowSpec { key: "party", section: "Progression", label: "Party", note: "n", requires: &[], kind: Kind::Switch { default: false }, personal: false };
+        const SHARED: RowSpec = RowSpec { key: "shared", section: "Progression", label: "Shared", note: "n", requires: &[], kind: Kind::Switch { default: false }, personal: true, guest_only: true };
+        const PARTY: RowSpec = RowSpec { key: "party", section: "Progression", label: "Party", note: "n", requires: &[], kind: Kind::Switch { default: false }, personal: false, guest_only: false };
         let rows = [SHARED, PARTY];
         let mut s = LobbySettings::default();
         set(&rows, &mut s, "party", "1");

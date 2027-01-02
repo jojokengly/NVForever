@@ -9,6 +9,13 @@
 //!   [hypothesis: "Depth: How far from the point of impact the decal renders",
 //!   documented: GECK wiki ImpactData]. Only the main camera draws it ([`DECAL_LAYER`]):
 //!   it needs the camera's depth prepass.
+//! - **Cut to the surface** (#10155): the shader carries what the depth prepass holds onto the
+//!   square along its normal and shows the mark only inside the square, and a decal on the
+//!   world only where the surface is not turned too far from it (forward.wesl
+//!   `FACING_NONE`): nothing past an edge, nothing down the side of a box. It works on the
+//!   drawn surface, so a collision shape larger than the model does no harm, and it costs no
+//!   geometry here. How much of the first marks hangs over an edge is measured on the
+//!   collision for the log ([`points_on`]); it changes nothing drawn.
 //! - **Its look**: one quarter of the texture set's base image, picked at random (the
 //!   decal textures hold four marks in a 2 × 2 grid) [hypothesis, impact-decals.md §2];
 //!   times the decal colour; the texture set's normal map; specular exponent the decal's
@@ -51,8 +58,10 @@
 
 use bevy::camera::visibility::RenderLayers;
 use bevy::math::{Affine2, Affine3A};
+use bevy::camera::visibility::NoFrustumCulling;
 use bevy::pbr::decal::{ForwardDecal, ForwardDecalMaterial, ForwardDecalMaterialExt};
 use bevy::prelude::*;
+use fnv_combat::fx::{DecalData, TextureSet};
 use fnv_combat::rng::SplitMix;
 use fnv_sim::FormId;
 use nvf_assets::model::ModelCtx;
@@ -270,6 +279,30 @@ pub fn front_fade(on_actor: bool) -> Option<f32> {
     (!on_actor).then_some(WORLD_FRONT_FADE)
 }
 
+/// The points a side of a decal's square measured for the log ([`points_on`]), the most decals
+/// a run measures and the most it names one by one [design, #10155]: a few dozen rays each,
+/// never a cost for a whole fight.
+const POINTS: usize = 5;
+const MEASURED: u32 = 64;
+const CUTS_LOGGED: u32 = 8;
+
+/// How many of the [`POINTS`]² points spread over a decal's square have a surface that would
+/// show it: within the depth behind the plane, or [`WORLD_FRONT_FADE`] before it, and not
+/// turned away (the shader's `FACING_NONE`). `ray` gives the normal of the first surface from a
+/// point along a unit direction within a reach. `place`: the square's, in game space.
+fn points_on(place: &Transform, depth: f32, mut ray: impl FnMut(Vec3, Vec3, f32) -> Option<Vec3>) -> usize {
+    /// forward.wesl `FACING_NONE`.
+    const FACING_NONE: f32 = 0.25;
+    let normal = place.rotation * Vec3::Y;
+    let step = |i: usize| (i as f32 + 0.5) / POINTS as f32 - 0.5;
+    (0..POINTS * POINTS)
+        .filter(|i| {
+            let on_plane = place.transform_point(Vec3::new(step(i % POINTS), 0.0, step(i / POINTS)));
+            ray(on_plane + normal * WORLD_FRONT_FADE, -normal, WORLD_FRONT_FADE + depth).is_some_and(|n| n.dot(normal) > FACING_NONE)
+        })
+        .count()
+}
+
 /// On actors (module notes) [design]: the most decals alive on one actor, the least time
 /// between two on it (seconds), the deepest a decal shows within (units), the widest one
 /// is (units), and how far back along the shot and past the hit the line is cast against
@@ -335,6 +368,11 @@ struct Decals {
     /// placed.
     splatters: u32,
     splatters_placed: u32,
+    /// World decals measured ([`points_on`]), those with a part past an edge, and the fewest
+    /// points on a surface among them.
+    measured: u32,
+    cut: u32,
+    fewest: usize,
 }
 
 impl Default for Decals {
@@ -360,6 +398,9 @@ impl Default for Decals {
             actor_limit: 0,
             splatters: 0,
             splatters_placed: 0,
+            measured: 0,
+            cut: 0,
+            fewest: POINTS * POINTS,
         }
     }
 }
@@ -397,7 +438,7 @@ type DrawnShape = (&'static RefVisual, &'static LimbShape, &'static Mesh3d, Opti
 fn place(
     mut commands: Commands,
     mut landed: MessageReader<ImpactFx>,
-    phys: Option<Res<PhysState>>,
+    mut phys: Option<ResMut<PhysState>>,
     sfx: Option<Res<Sfx>>,
     cfg: Option<Res<DecalConfig>>,
     mut models: ModelCtx,
@@ -462,7 +503,14 @@ fn place(
                     None => Some(vec![g.to_matrix()]),
                 };
                 let Some(mats) = mats else { continue };
-                let mesh = drawn.filter(|m| m.attribute(Mesh::ATTRIBUTE_POSITION).is_some()).unwrap_or(&shape.cpu);
+                let own;
+                let mesh = match drawn.filter(|m| m.attribute(Mesh::ATTRIBUTE_POSITION).is_some()) {
+                    Some(m) => m,
+                    None => {
+                        own = shape.mesh();
+                        own.as_ref()
+                    }
+                };
                 tried += 1;
                 if st.off_body < MISSES_LOGGED {
                     nearest = nearest.min(nearest_vertex(mesh, skin.is_some(), &mats, at).unwrap_or(f32::INFINITY));
@@ -535,53 +583,39 @@ fn place(
             (None, None) => None,
         };
         let Some(diffuse) = set.diffuse.as_deref() else { continue };
-        let a = &mut models;
-        let Some(base) = a.textures.get(&texture_path(diffuse), true, &a.data, &mut a.images, a.formats.as_deref()) else {
+        let uv = quarter((st.rng.next_f32() * 4.0) as u32);
+        // A placed pool can have a thin physics volume above its bed. Its visible surface
+        // still refracts marks deeper than the volume [design].
+        let under_water = hit.actor.is_none() && phys.as_ref().and_then(|p| p.world.water_surface_at(point.x, point.y)).is_some_and(|height| point.z < height);
+        let Some(material) = mark_material(&mut models, set, data, hit.actor.is_some(), uv, under_water) else {
             if st.reported.insert(hit.impact) {
                 warn!("decals: {}: texture {diffuse} not found", impact.edid.as_deref().unwrap_or("?"));
             }
             continue;
         };
-        let normal = set.normal.as_deref().and_then(|n| a.textures.normal(&texture_path(n), &a.data, &mut a.images, a.formats.as_deref()));
-        let (normal, unmasked) = normal.map_or((None, false), |(h, no_alpha)| (Some(h), no_alpha));
-        // Specular as a NIF shape's: masked by the normal map's alpha unless it has none
-        // (nvf_assets::nif_spawn::specular); none with "No Specular Map".
-        let (reflectance, masked) = match (&normal, set.no_specular) {
-            (Some(_), false) if unmasked => (nvf_assets::nif_spawn::UNMASKED_SPECULAR, false),
-            (Some(_), false) => (2.0, true),
-            _ => (0.0, false),
-        };
-        let (reflectance, masked) = if grey_blood(diffuse, hit.actor.is_none()).is_some() && reflectance > 0.0 { (WORLD_BLOOD_REFLECTANCE, false) } else { (reflectance, masked) };
-        let material = materials.add(ForwardDecalMaterial {
-            base: StandardMaterial {
-                base_color: decal_tint(data.color, diffuse, hit.actor.is_none()),
-                base_color_texture: Some(base),
-                specular_texture: normal.clone().filter(|_| masked),
-                normal_map_texture: normal,
-                // As the NIF shapes' normal maps (nif_spawn::shape_material).
-                flip_normal_map_y: true,
-                perceptual_roughness: nvf_assets::nif_spawn::gloss_roughness(data.shininess),
-                metallic: 0.0,
-                reflectance,
-                uv_transform: quarter((st.rng.next_f32() * 4.0) as u32),
-                alpha_mode: AlphaMode::Blend,
-                ..default()
-            },
-            extension: ForwardDecalMaterialExt {
-                depth_fade_factor: if hit.actor.is_some() { data.depth.clamp(1.0, ACTOR_DEPTH) } else { data.depth.max(MIN_DEPTH) },
-                front_fade_factor: front_fade(hit.actor.is_some()),
-                // A placed pool can have a thin physics volume above its bed. Its
-                // visible surface still refracts marks deeper than the volume [design].
-                before_transmission: hit.actor.is_none()
-                    && phys.as_ref().and_then(|p| p.world.water_surface_at(point.x, point.y)).is_some_and(|height| point.z < height),
-            },
-        });
+        let material = materials.add(material);
         let side = data.side(st.rng.next_f32());
         let side = if hit.actor.is_some() { side.min(ACTOR_MAX_SIDE) } else { side };
         let normal_dir = normal_game.normalize_or(Vec3::Z);
         let spin = st.rng.next_f32() * std::f32::consts::TAU;
         // The decal's quad lies in its xz plane, facing +y.
         let game_place = Transform { translation: point, rotation: Quat::from_rotation_arc(Vec3::Y, normal_dir) * Quat::from_rotation_y(spin), scale: Vec3::new(side, 1.0, side) };
+        if let Some(phys) = phys.as_deref_mut().filter(|_| hit.actor.is_none() && st.measured < MEASURED) {
+            let of = POINTS * POINTS;
+            let on = points_on(&game_place, data.depth.max(MIN_DEPTH), |from, dir, reach| nvf_play::combat::world_surface(phys, from.to_array(), dir.to_array(), reach).map(|(_, n)| Vec3::from_array(n)));
+            st.measured += 1;
+            st.cut += u32::from(on < of);
+            st.fewest = st.fewest.min(on);
+            if on < of && st.cut <= CUTS_LOGGED {
+                info!(
+                    "decals: {} at ({:.0}, {:.0}, {:.0}), side {side:.0}, reaches past its surface: {on} of {of} points of it lie on the collision, the rest is cut",
+                    impact.edid.as_deref().unwrap_or("?"),
+                    point.x,
+                    point.y,
+                    point.z
+                );
+            }
+        }
         let (parent, place) = match bone {
             None => match cell {
                 Some((e, origin)) => (e, Transform { translation: point - origin, ..game_place }),
@@ -671,6 +705,54 @@ fn place(
     }
 }
 
+/// The material of the mark `set` leaves; `None`: its base texture is not there. `uv`: the
+/// quarter of the texture it shows.
+fn mark_material(a: &mut ModelCtx, set: &TextureSet, data: DecalData, on_actor: bool, uv: Affine2, under_water: bool) -> Option<ForwardDecalMaterial<StandardMaterial>> {
+    let diffuse = set.diffuse.as_deref()?;
+    let base = a.textures.get(&texture_path(diffuse), true, &a.data, &mut a.images, a.formats.as_deref())?;
+    let normal = set.normal.as_deref().and_then(|n| a.textures.normal(&texture_path(n), &a.data, &mut a.images, a.formats.as_deref()));
+    let (normal, unmasked) = normal.map_or((None, false), |(h, no_alpha)| (Some(h), no_alpha));
+    // Specular as a NIF shape's: masked by the normal map's alpha unless it has none
+    // (nvf_assets::nif_spawn::specular); none with "No Specular Map".
+    let (reflectance, masked) = match (&normal, set.no_specular) {
+        (Some(_), false) if unmasked => (nvf_assets::nif_spawn::UNMASKED_SPECULAR, false),
+        (Some(_), false) => (2.0, true),
+        _ => (0.0, false),
+    };
+    let (reflectance, masked) = if grey_blood(diffuse, !on_actor).is_some() && reflectance > 0.0 { (WORLD_BLOOD_REFLECTANCE, false) } else { (reflectance, masked) };
+    Some(ForwardDecalMaterial {
+        base: StandardMaterial {
+            base_color: decal_tint(data.color, diffuse, !on_actor),
+            base_color_texture: Some(base),
+            specular_texture: normal.clone().filter(|_| masked),
+            normal_map_texture: normal,
+            // As the NIF shapes' normal maps (nif_spawn::shape_material).
+            flip_normal_map_y: true,
+            perceptual_roughness: nvf_assets::nif_spawn::gloss_roughness(data.shininess),
+            metallic: 0.0,
+            reflectance,
+            uv_transform: uv,
+            alpha_mode: AlphaMode::Blend,
+            ..default()
+        },
+        extension: ForwardDecalMaterialExt {
+            depth_fade_factor: if on_actor { data.depth.clamp(1.0, ACTOR_DEPTH) } else { data.depth.max(MIN_DEPTH) },
+            front_fade_factor: front_fade(on_actor),
+            // A body's marks are thin already and bend round a limb (module notes).
+            facing_limit: !on_actor,
+            before_transmission: under_water,
+        },
+    })
+}
+
+/// The mark `set` leaves on the world, put at `place` under `parent` for its textures and
+/// its pipeline to be ready before the first real one (`shot_fx`, "Ready before the first
+/// shot"); whoever asks takes it away again.
+pub fn unseen_mark(commands: &mut Commands, models: &mut ModelCtx, materials: &mut Assets<ForwardDecalMaterial<StandardMaterial>>, (set, data): (&TextureSet, DecalData), parent: Entity, place: Transform) -> Option<Entity> {
+    let material = materials.add(mark_material(models, set, data, false, quarter(0), false)?);
+    Some(commands.spawn((ForwardDecal, MeshMaterial3d(material), place, Visibility::default(), RenderLayers::layer(DECAL_LAYER), NoFrustumCulling, ChildOf(parent))).id())
+}
+
 /// Age the fading decals: fade them out over their last [`DECAL_FADE`] seconds, then remove
 /// them (their material goes with its last handle). World decals under the limit do not age;
 /// a decal whose cell unloaded or whose actor went is forgotten.
@@ -727,6 +809,15 @@ fn report(mut exit: MessageReader<AppExit>, st: Res<Decals>, cfg: Option<Res<Dec
     }
     if exit_seen && st.splatters > 0 {
         info!("decals: blood on the world behind shot actors: {} splatters sent, {} placed", st.splatters, st.splatters_placed);
+    }
+    if exit_seen && st.measured > 0 {
+        info!(
+            "decals: cut to the surface: of the first {} on the world, {} reach past an edge, the fewest points on the collision {} of {}; none refused",
+            st.measured,
+            st.cut,
+            st.fewest,
+            POINTS * POINTS
+        );
     }
     if exit_seen && st.no_decal > 0 {
         info!("decals: {} hits on actors flagged No Blood Decal left none", st.no_decal);
@@ -890,7 +981,7 @@ mod tests {
         let before = world.resource::<Decals>().placed;
         let mut hits = world.resource_mut::<Messages<ImpactFx>>();
         hits.clear();
-        hits.write(ImpactFx { impact, shooter: FormId(0), point: [5.0, 6.0, 7.0], normal: [0.0, 0.0, 1.0], dir: [0.0, 0.0, -1.0], actor: None, no_spray: splatter, no_decal: false, splatter, shot: None });
+        hits.write(ImpactFx { impact, shooter: FormId(0), point: [5.0, 6.0, 7.0], normal: [0.0, 0.0, 1.0], dir: [0.0, 0.0, -1.0], actor: None, no_spray: splatter, no_decal: false, splatter, shot: None, stump: None });
         world.run_system_once(place).unwrap();
         assert_eq!(world.resource::<Decals>().placed, before + 1, "actual impact producer must create the recipient");
         let entity = world.resource::<Decals>().live.back().unwrap().entity;
@@ -903,6 +994,7 @@ mod tests {
         // the ground) shows it only within a few units, not over its whole depth.
         assert_eq!(material.extension.front_fade_factor, Some(WORLD_FRONT_FADE));
         assert!(WORLD_FRONT_FADE < material.extension.depth_fade_factor);
+        assert!(material.extension.facing_limit, "#10155: a world decal does not run down a side face");
         material.base.clone()
     }
 
@@ -1020,6 +1112,40 @@ mod tests {
         }
     }
 
+    /// #10155: a decal's share on a surface, on real collision: a wide floor, a box's edge, a
+    /// thin ledge over a floor out of reach, and a box larger than the rock drawn in it.
+    #[test]
+    fn a_decal_past_an_edge_is_measured() {
+        use fnv_collide::{CollisionObject, Iso, Motion, Shape};
+        use fnv_phys::RefPose;
+        let on = |half: [f32; 3], centre: [f32; 3], at: Vec3, normal: Vec3, depth: f32| {
+            let mut world = World::new();
+            world.init_resource::<PhysState>();
+            let mut phys = world.resource_mut::<PhysState>();
+            let object = CollisionObject {
+                node: None, node_block: 0, node_transform: Iso::IDENTITY, body_transform: Iso::IDENTITY,
+                motion: Motion::Static, layer: fnv_phys::layers::STATIC, mass: 0.0, friction: 0.0, restitution: 0.0,
+                shape: Shape::Box { half_extents: half }.into(), shell: 0.0, material: None, wind: false,
+            };
+            let pose = RefPose { form_id: 0x11, position: centre, rotation: Iso::IDENTITY.rotation, scale: 1.0 };
+            phys.world.add_ref(&pose, std::slice::from_ref(&object));
+            let place = Transform { translation: at, rotation: Quat::from_rotation_arc(Vec3::Y, normal), scale: Vec3::new(40.0, 1.0, 40.0) };
+            points_on(&place, depth, |from, dir, reach| nvf_play::combat::world_surface(&mut phys, from.to_array(), dir.to_array(), reach).map(|(_, n)| Vec3::from_array(n)))
+        };
+        let all = POINTS * POINTS;
+        // In the middle of a wide top.
+        assert_eq!(on([100.0, 100.0, 50.0], [0.0, 0.0, -50.0], Vec3::ZERO, Vec3::Z, 24.0), all);
+        // Its middle on the top's edge: two of its five columns lie past it (the middle one,
+        // on the edge itself, may go either way).
+        let edge = on([100.0, 100.0, 50.0], [0.0, 0.0, -50.0], Vec3::new(100.0, 0.0, 0.0), Vec3::Z, 24.0);
+        assert!((10..=15).contains(&edge), "{edge}");
+        // A ledge 4 thick and 16 wide, nothing below it within the depth.
+        assert_eq!(on([100.0, 8.0, 2.0], [0.0, 0.0, -2.0], Vec3::ZERO, Vec3::Z, 24.0), 15);
+        // The plane 10 before the surface: seen within a blood's 24, not within a hole's 4.
+        assert_eq!(on([100.0, 100.0, 50.0], [0.0, 0.0, -60.0], Vec3::ZERO, Vec3::Z, 24.0), all);
+        assert_eq!(on([100.0, 100.0, 50.0], [0.0, 0.0, -60.0], Vec3::ZERO, Vec3::Z, 4.0), 0);
+    }
+
     fn decal_world(limit: usize) -> (bc5_fixture::Inputs, World) {
         let (inputs, mut world) = bc5_fixture::inputs();
         world.insert_resource(owned_sfx());
@@ -1053,7 +1179,7 @@ mod tests {
         let handle = world.resource_mut::<Assets<Mesh>>().add(mesh);
         world.spawn((
             RefVisual(actor_id),
-            LimbShape { cap: false, partitions: Arc::new(Vec::new()), cpu, bones: Vec::new(), binds: None },
+            LimbShape { cap: false, partitions: Arc::new(Vec::new()), cpu, shaped: None, bones: Vec::new(), binds: None },
             Mesh3d(handle),
             GlobalTransform::IDENTITY,
             InheritedVisibility::VISIBLE,
@@ -1089,11 +1215,11 @@ mod tests {
     }
 
     fn hit_world(x: f32) -> ImpactFx {
-        ImpactFx { impact: FormId(0x202), shooter: FormId(0), point: [x, 0.0, 0.0], normal: [0.0, 0.0, 1.0], dir: [0.0, 0.0, -1.0], actor: None, no_spray: false, no_decal: false, splatter: false, shot: None }
+        ImpactFx { impact: FormId(0x202), shooter: FormId(0), point: [x, 0.0, 0.0], normal: [0.0, 0.0, 1.0], dir: [0.0, 0.0, -1.0], actor: None, no_spray: false, no_decal: false, splatter: false, shot: None, stump: None }
     }
 
     fn hit_actor(actor: u32) -> ImpactFx {
-        ImpactFx { impact: FormId(0x202), shooter: FormId(0), point: [0.0, 0.0, 0.0], normal: [0.0, 0.0, 1.0], dir: [0.0, 0.0, -1.0], actor: Some(actor), no_spray: false, no_decal: false, splatter: false, shot: None }
+        ImpactFx { impact: FormId(0x202), shooter: FormId(0), point: [0.0, 0.0, 0.0], normal: [0.0, 0.0, 1.0], dir: [0.0, 0.0, -1.0], actor: Some(actor), no_spray: false, no_decal: false, splatter: false, shot: None, stump: None }
     }
 
     /// #3776: A world decal under the limit stays indefinitely (well past `DECAL_LIFETIME`),
@@ -1115,6 +1241,8 @@ mod tests {
             world.resource::<Assets<ForwardDecalMaterial<StandardMaterial>>>().get(&m).unwrap().extension.front_fade_factor
         });
         assert_eq!(fronts, [Some(WORLD_FRONT_FADE), None]);
+        // No physics world here: nothing is measured, and both are placed all the same.
+        assert_eq!(world.resource::<Decals>().measured, 0);
 
         // At 9.5 s: body decal is halfway through its 1 s fade; world decal is untouched.
         tick_fade(&mut world, 9.5);

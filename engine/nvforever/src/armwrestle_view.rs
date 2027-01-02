@@ -1,4 +1,4 @@
-//! The arm-wrestling match's camera (the bout is `nvf_play::armwrestle`):
+//! The arm-wrestling match's camera (the bout is `nvf_minigames::armwrestle`):
 //! once the player sits down to a match, the game's camera looks at the clasped hands from
 //! behind the player's side of the table, three-quarters round, the opponent across them
 //! [design; the original game has no arm wrestling].
@@ -70,7 +70,7 @@
 
 use bevy::prelude::*;
 use fnv_sim::FormId;
-use nvf_play::armwrestle::ArmScreen;
+use nvf_minigames::armwrestle::ArmScreen;
 use nvf_play::control::PlayerControl;
 use nvf_play::furniture::PlayerSeat;
 use nvf_play::phys::PhysState;

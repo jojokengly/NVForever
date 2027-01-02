@@ -14,22 +14,51 @@
 //! **What the layer is.** Every Bevy UI pipeline blends with `BlendState::ALPHA_BLENDING`
 //! (colour `src.rgb * src.a + dst.rgb * (1 - src.a)`, alpha `src.a + dst.a * (1 - src.a)`)
 //! [documented: bevy_ui_render 0.20.1 `pipeline.rs`, `box_shadow.rs`, `gradient.rs`,
-//! `ui_material_pipeline.rs`, `ui_texture_slice_pipeline.rs`; NVForever's two `UiMaterial`s keep
-//! the default]. Drawn over transparent black, that leaves the UI premultiplied by its
+//! `ui_material_pipeline.rs`, `ui_texture_slice_pipeline.rs`; NVForever's `UiMaterial`s keep
+//! the default, but for the blood splats' (nvf-play `screen_splatter`), see below]. Drawn over transparent black, that leaves the UI premultiplied by its
 //! coverage: `frame = layer.rgb + (1 - layer.a) * frame_without_ui`, the same frame `ui_pass`
 //! draws (up to rounding), which is DLSS-G's UI colour-and-alpha contract [documented:
-//! `ProgrammingGuideDLSS_G.md` §5.1, "UI Alpha OR UI Color and Alpha"] and what [`Composite`]
-//! draws over a generated frame for FSR's.
+//! `ProgrammingGuideDLSS_G.md` §5.1, "UI Alpha OR UI Color and Alpha"].
+//!
+//! **A draw that reads what is under it.** A blood splat multiplies the picture under it, its red
+//! less than the rest. Over transparent black only its alpha is left, so the layer has the
+//! splats dark without their red, which was then on the real frames only and flickered
+//! [observed: a capture of 2027-01-01, a splat's core 123 of 255 red on the real frame and 0 on the
+//! generated one]. So what goes over a generated frame takes the layer's alpha only, and its colour
+//! is what the real frame has over its HUD-less copy, `frame - (1 - layer.a) * frame_without_ui`:
+//! the layer's own colour for every other draw, and a splat's red as the real frame shows it.
+//! [`OverGenerated`] does it for FSR's; DLSS's colour was made that way already
+//! (`crate::dlss::frame_gen`, in encoded values).
+//!
+//! **A tool's panel** (#8789). The live tools (the visual preset editor, the Code Mod DevTools:
+//! `crate::tool_panel`) are drawn by egui in a pass of its own after `ui_pass`, not in Bevy's UI
+//! phase [documented: bevy_egui 0.43.1 `src/lib.rs`, `src/render/render_pass.rs`]. A layer of
+//! the UI phase alone therefore had no panel, and nor had the generated frame: it showed on
+//! every real frame only, and flashed. [`draw_tools`] draws egui's pass a second time, alone,
+//! and [`draw`] puts that over the layer. egui's pass draws only into the camera's main texture,
+//! so the camera's second main texture (the post passes' scratch, free once they are done) stands
+//! in for it, cleared first. egui blends with `PREMULTIPLIED_ALPHA_BLENDING` [documented: the
+//! same crate, `src/render/mod.rs`], which over transparent black leaves its colour premultiplied
+//! too. It runs only on a frame that may get a generated one, with a panel open.
 //!
 //! **Switch.** `NVF_FG_UI_LAYER=0` keeps the comparison of the two frames (as before), for
 //! side-by-side checks.
 
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Mutex,
+};
+
+use bevy::core_pipeline::upscaling::upscaling;
+use bevy::ecs::schedule::ScheduleConfigs;
+use bevy::ecs::system::ScheduleSystem;
 use bevy::prelude::*;
 use bevy::render::camera::ExtractedCamera;
 use bevy::render::render_phase::ViewSortedRenderPhases;
-use bevy::render::renderer::RenderContext;
-use bevy::render::view::ExtractedView;
-use bevy::ui_render::{TransparentUi, UiCameraView};
+use bevy::render::renderer::{RenderContext, ViewQuery};
+use bevy::render::view::{ExtractedView, ViewTarget};
+use bevy::ui_render::{ui_pass, TransparentUi, UiCameraView};
+use bevy_egui::render::{egui_pass, EguiCameraView, EguiViewTarget};
 
 /// `NVF_FG_UI_LAYER=0`: no UI layer; the HUD is found by comparing the frame with its HUD-less
 /// copy, as before.
@@ -53,10 +82,95 @@ pub(crate) fn layer_texture(device: &wgpu::Device, size: wgpu::Extent3d, format:
     })
 }
 
-/// Draws the camera's UI phase into `target` (cleared to transparent black first; a camera with
-/// no UI, or no UI this frame, leaves it transparent). `ui` is the camera's [`UiCameraView`].
-/// An error names what failed; the layer is then not to be used this frame.
-pub(crate) fn draw(world: &World, ui: Option<&UiCameraView>, camera: &ExtractedCamera, ctx: &mut RenderContext, target: &wgpu::TextureView) -> Result<(), String> {
+/// An open tool's panel, drawn alone ([`draw_tools`]) for this frame's layer.
+#[derive(Resource, Default)]
+pub(crate) struct ToolLayer {
+    /// The texture it is in: the camera's second main texture, until this frame's [`draw`].
+    drawn: Mutex<Option<wgpu::TextureView>>,
+    /// The pass that puts it over the UI layer, and the format it was made for.
+    composite: Mutex<Option<(wgpu::TextureFormat, Composite)>>,
+    said: AtomicBool,
+}
+
+/// The systems that draw an open tool's panel alone, after the panel is on the real frame.
+/// Whatever reads the layer or compares the real frame with its HUD-less copy runs after
+/// [`draw_tools`].
+pub(crate) fn tool_systems() -> ScheduleConfigs<ScheduleSystem> {
+    (forget_tools, draw_tools).chain().after(ui_pass).after(egui_pass).before(upscaling)
+}
+
+/// A panel drawn for a frame that then had no layer is not this frame's.
+fn forget_tools(tools: Res<ToolLayer>) {
+    *tools.drawn.lock().unwrap() = None;
+}
+
+/// The camera's egui pass a second time, alone, into its second main texture (module notes).
+pub(crate) fn draw_tools(
+    world: &World,
+    view: ViewQuery<(&EguiCameraView, Option<&crate::frame_gen::PreparedFrameGen>)>,
+    camera: ViewQuery<&EguiCameraView>,
+    ui_views: Query<(&ExtractedView, &EguiViewTarget)>,
+    targets: Query<(&ViewTarget, &ExtractedCamera)>,
+    tools: Res<ToolLayer>,
+    mut ctx: RenderContext,
+) {
+    let entity = view.entity();
+    let (_, prepared) = view.into_inner();
+    let wanted = *ENABLED && (prepared.is_some_and(|p| p.wants_ui_layer()) || crate::dlss::frame_generation_wants_ui());
+    let Some(target) = world.get::<ViewTarget>(entity).filter(|_| wanted) else { return };
+    // The second main texture stands in for the first while egui's pass is recorded.
+    let scratch = target.post_process_write().destination;
+    drop(ctx.begin_tracked_render_pass(wgpu::RenderPassDescriptor {
+        label: Some("fg_tool_layer_clear"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: scratch,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    }));
+    egui_pass(world, camera, ui_views, targets, ctx);
+    // Back to the real frame, which nothing has drawn over.
+    target.post_process_write();
+    *tools.drawn.lock().unwrap() = Some((**scratch).clone());
+}
+
+/// Puts the panel [`draw_tools`] drew this frame, if any, over the UI layer `layer`.
+fn compose_tools(world: &World, of: &ViewTarget, ctx: &mut RenderContext, layer: &wgpu::TextureView) {
+    let Some(tools) = world.get_resource::<ToolLayer>() else { return };
+    let other: &wgpu::TextureView = of.main_texture_other_view();
+    let Some(panel) = tools.drawn.lock().unwrap().take().filter(|panel| panel == other) else { return };
+    let device = ctx.render_device().wgpu_device().clone();
+    let format = of.main_texture().format();
+    let mut composite = tools.composite.lock().unwrap();
+    if composite.as_ref().is_none_or(|(made_for, _)| *made_for != format) {
+        *composite = Some((format, Composite::new(&device, format)));
+    }
+    let Some((_, composite)) = composite.as_mut() else { return };
+    composite.draw(&device, ctx.command_encoder(), &panel, layer);
+    // Holds no main texture past the frame (they go with a resize or the closed panel's camera).
+    composite.groups.clear();
+    if !tools.said.swap(true, Ordering::Relaxed) {
+        info!("frame generation: an open tool's panel goes over the generated frames with the UI");
+    }
+}
+
+/// Draws the camera's UI into `target` (cleared to transparent black first; a camera with no
+/// UI, or no UI this frame, leaves it transparent): its UI phase, then an open tool's panel
+/// ([`draw_tools`]). `ui` is the camera's [`UiCameraView`], `of` its main textures, whose format
+/// `target` has. An error names what failed; the layer is then not to be used this frame.
+pub(crate) fn draw(world: &World, ui: Option<&UiCameraView>, camera: &ExtractedCamera, of: &ViewTarget, ctx: &mut RenderContext, target: &wgpu::TextureView) -> Result<(), String> {
+    draw_ui_phase(world, ui, camera, ctx, target)?;
+    compose_tools(world, of, ctx, target);
+    Ok(())
+}
+
+/// The camera's UI phase alone.
+fn draw_ui_phase(world: &World, ui: Option<&UiCameraView>, camera: &ExtractedCamera, ctx: &mut RenderContext, target: &wgpu::TextureView) -> Result<(), String> {
     let phase = ui.and_then(|ui| {
         let view = world.get::<ExtractedView>(ui.0)?;
         let phase = world.get_resource::<ViewSortedRenderPhases<TransparentUi>>()?.get(&view.retained_view_entity)?;
@@ -110,33 +224,7 @@ pub(crate) struct Composite {
 impl Composite {
     /// The pass for frames in `format`.
     pub(crate) fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("fg_ui_composite"), source: wgpu::ShaderSource::Wgsl(COMPOSITE_WGSL.into()) });
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("fg_ui_composite"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
-                count: None,
-            }],
-        });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("fg_ui_composite"), bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("fg_ui_composite"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState { module: &shader, entry_point: Some("vertex"), compilation_options: default(), buffers: &[] },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fragment"),
-                compilation_options: default(),
-                targets: &[Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })],
-            }),
-            primitive: default(),
-            depth_stencil: None,
-            multisample: default(),
-            multiview_mask: None,
-            cache: None,
-        });
+        let (pipeline, layout) = pipeline(device, "fg_ui_composite", COMPOSITE_WGSL, 1, format);
         Self { pipeline, layout, groups: Vec::new() }
     }
 
@@ -157,23 +245,108 @@ impl Composite {
                 group
             }
         };
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("fg_ui_composite"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: frame,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &group, &[]);
-        pass.draw(0..3, 0..1);
+        over(encoder, "fg_ui_composite", &self.pipeline, &group, frame);
     }
+}
+
+const OVER_GENERATED_WGSL: &str = "
+@group(0) @binding(0) var layer: texture_2d<f32>;
+@group(0) @binding(1) var real: texture_2d<f32>;
+@group(0) @binding(2) var hudless: texture_2d<f32>;
+
+@vertex
+fn vertex(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
+    let uv = vec2<f32>(f32((index << 1u) & 2u), f32(index & 2u));
+    return vec4<f32>(uv * 2.0 - 1.0, 0.0, 1.0);
+}
+
+@fragment
+fn fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+    let p = vec2<i32>(position.xy);
+    let a = clamp(textureLoad(layer, p, 0).a, 0.0, 1.0);
+    if a <= 0.0 {
+        return vec4<f32>(0.0);
+    }
+    let ui = textureLoad(real, p, 0).rgb - (1.0 - a) * textureLoad(hudless, p, 0).rgb;
+    return vec4<f32>(max(ui, vec3<f32>(0.0)), a);
+}
+";
+
+/// Draws the UI over a generated frame (module notes): the layer's alpha, and as colour what the
+/// real frame has over its HUD-less copy. Blended as [`Composite`] is (premultiplied "over").
+pub(crate) struct OverGenerated {
+    pipeline: wgpu::RenderPipeline,
+    layout: wgpu::BindGroupLayout,
+}
+
+impl OverGenerated {
+    /// The pass for frames in `format`.
+    pub(crate) fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+        let (pipeline, layout) = pipeline(device, "fg_ui_over_generated", OVER_GENERATED_WGSL, 3, format);
+        Self { pipeline, layout }
+    }
+
+    /// The UI over `generated`: `layer` the UI alone, `real` the frame with it, `hudless` the same
+    /// frame without it, all of one size. The bind group is made each frame: `real` and `hudless`
+    /// take turns, and no main texture is held past the frame.
+    pub(crate) fn draw(&self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, layer: &wgpu::TextureView, real: &wgpu::TextureView, hudless: &wgpu::TextureView, generated: &wgpu::TextureView) {
+        let entry = |binding, view| wgpu::BindGroupEntry { binding, resource: wgpu::BindingResource::TextureView(view) };
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("fg_ui_over_generated"), layout: &self.layout, entries: &[entry(0, layer), entry(1, real), entry(2, hudless)] });
+        over(encoder, "fg_ui_over_generated", &self.pipeline, &group, generated);
+    }
+}
+
+/// A full-screen pass's pipeline in `format` that reads `inputs` textures and blends
+/// premultiplied "over", and its bind group layout.
+fn pipeline(device: &wgpu::Device, label: &str, wgsl: &str, inputs: u32, format: wgpu::TextureFormat) -> (wgpu::RenderPipeline, wgpu::BindGroupLayout) {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(wgsl.into()) });
+    let entries: Vec<_> = (0..inputs)
+        .map(|binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+            count: None,
+        })
+        .collect();
+    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some(label), entries: &entries });
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some(label), bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(&pipeline_layout),
+        vertex: wgpu::VertexState { module: &shader, entry_point: Some("vertex"), compilation_options: default(), buffers: &[] },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fragment"),
+            compilation_options: default(),
+            targets: &[Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })],
+        }),
+        primitive: default(),
+        depth_stencil: None,
+        multisample: default(),
+        multiview_mask: None,
+        cache: None,
+    });
+    (pipeline, layout)
+}
+
+/// One full-screen triangle of `pipeline` blended into `frame`.
+fn over(encoder: &mut wgpu::CommandEncoder, label: &str, pipeline: &wgpu::RenderPipeline, group: &wgpu::BindGroup, frame: &wgpu::TextureView) {
+    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some(label),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: frame,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, group, &[]);
+    pass.draw(0..3, 0..1);
 }
 
 #[cfg(test)]
@@ -183,8 +356,100 @@ mod tests {
     #[test]
     fn the_composite_shader_is_valid_wgsl() {
         use wgpu::naga;
-        let module = naga::front::wgsl::parse_str(COMPOSITE_WGSL).unwrap_or_else(|e| panic!("{}", e.emit_to_string(COMPOSITE_WGSL)));
-        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty()).validate(&module).unwrap_or_else(|e| panic!("{e:?}"));
+        for source in [COMPOSITE_WGSL, OVER_GENERATED_WGSL] {
+            let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|e| panic!("{}", e.emit_to_string(source)));
+            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty()).validate(&module).unwrap_or_else(|e| panic!("{e:?}"));
+        }
+    }
+
+    /// What `OVER_GENERATED_WGSL` returns for one pixel.
+    fn over_generated(layer: [f32; 4], real: [f32; 4], hudless: [f32; 4]) -> [f32; 4] {
+        let a = layer[3].clamp(0.0, 1.0);
+        if a <= 0.0 {
+            return [0.0; 4];
+        }
+        let c = |i: usize| (real[i] - (1.0 - a) * hudless[i]).max(0.0);
+        [c(0), c(1), c(2), a]
+    }
+
+    /// A blood splat (nvf-play `screen_splatter`: its colour times the picture under it, and that
+    /// picture times `1 - alpha`), with HUD under and over it: over a generated frame that shows the real
+    /// frame's scene it is the real frame, red included, where the layer alone has no red; over
+    /// another scene the HUD's own colour is as before.
+    #[test]
+    fn a_splats_red_goes_over_a_generated_frame() {
+        let (ui, premultiplied) = (wgpu::BlendState::ALPHA_BLENDING, wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
+        let splat = |src: [f32; 4], dst: [f32; 4]| {
+            let c = |i: usize| src[i] * dst[i] + dst[i] * (1.0 - src[3]);
+            [c(0), c(1), c(2), src[3] + dst[3] * (1.0 - src[3])]
+        };
+        let (blood, hud) = ([0.6, 0.0, 0.0, 0.9], [0.9, 0.8, 0.3, 0.2]);
+        for scene in [[0.0, 0.0, 0.0, 1.0], [0.35, 0.3, 0.2, 1.0], [1.0, 0.9, 0.8, 1.0]] {
+            for (under, top) in [(false, false), (true, false), (false, true)] {
+                let all = |mut dst: [f32; 4]| {
+                    if under {
+                        dst = draw(ui, hud, dst);
+                    }
+                    dst = splat(blood, dst);
+                    if top {
+                        dst = draw(ui, hud, dst);
+                    }
+                    dst
+                };
+                let (real, layer) = (all(scene), all([0.0; 4]));
+                let generated = draw(premultiplied, over_generated(layer, real, scene), scene);
+                for c in 0..3 {
+                    assert!((real[c] - generated[c]).abs() < 1e-5, "scene {scene:?}, channel {c}: {real:?} vs {generated:?}");
+                }
+                if scene[0] > 0.0 && !under && !top {
+                    assert!(real[0] > 0.2 && draw(premultiplied, layer, scene)[0] < real[0] - 0.2, "the layer alone loses the red");
+                }
+            }
+            // A plain HUD draw: the layer's own colour, whatever the generated frame shows.
+            let (real, layer) = (draw(ui, hud, scene), draw(ui, hud, [0.0; 4]));
+            let from_frames = over_generated(layer, real, scene);
+            assert!((0..4).all(|c| (from_frames[c] - layer[c]).abs() < 1e-5), "{from_frames:?} vs {layer:?}");
+            assert_eq!(over_generated([0.0; 4], scene, scene), [0.0; 4], "no UI, nothing");
+        }
+    }
+
+    /// The panel is on the real frame, then drawn alone, before either frame generation reads
+    /// the layer or the frame, whatever order the systems are added in (#8789).
+    #[test]
+    fn a_tools_panel_is_drawn_before_a_generated_frame_is_made() {
+        fn reads_the_layer() {}
+        let mut world = World::new();
+        let mut schedule = Schedule::default();
+        schedule.add_systems(reads_the_layer.after(draw_tools).before(upscaling));
+        schedule.add_systems(tool_systems());
+        schedule.add_systems((upscaling, egui_pass.after(ui_pass).before(upscaling), ui_pass));
+        schedule.initialize(&mut world).unwrap();
+        let order: Vec<String> = schedule.systems().unwrap().map(|(_, s)| s.name().to_string()).collect();
+        let at = |name: &str| order.iter().position(|s| s.ends_with(name)).unwrap_or_else(|| panic!("{name} not in {order:?}"));
+        let wanted = ["::ui_pass", "::egui_pass", "::forget_tools", "::draw_tools", "::reads_the_layer", "::upscaling"].map(at);
+        assert!(wanted.is_sorted(), "{order:?}");
+    }
+
+    /// The UI phase's layer with egui's drawn alone put over it is both drawn onto the frame:
+    /// see-through panels over see-through HUD parts, on made-up colours.
+    #[test]
+    fn a_tools_panel_over_the_ui_layer_is_the_panel_drawn_onto_the_frame() {
+        let (ui, over) = (wgpu::BlendState::ALPHA_BLENDING, wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
+        let hud: [[f32; 4]; 2] = [[0.9, 0.8, 0.3, 0.05], [0.2, 0.9, 0.4, 0.5]];
+        // egui's colours are premultiplied: a see-through window, a faint edge, solid text.
+        let panel: [[f32; 4]; 3] = [[0.04, 0.05, 0.06, 0.8], [0.03, 0.03, 0.02, 0.04], [0.9, 0.7, 0.2, 1.0]];
+        for scene in [[0.0, 0.0, 0.0, 1.0], [0.35, 0.3, 0.2, 1.0], [1.0, 0.9, 0.8, 1.0]] {
+            for count in 0..=panel.len() {
+                let onto = |state, draws: &[[f32; 4]], dst| draws.iter().fold(dst, |dst, &src| draw(state, src, dst));
+                let direct = onto(over, &panel[..count], onto(ui, &hud, scene));
+                let tools = onto(over, &panel[..count], [0.0; 4]);
+                let layer = draw(over, tools, onto(ui, &hud, [0.0; 4]));
+                let generated = draw(over, layer, scene);
+                for c in 0..3 {
+                    assert!((direct[c] - generated[c]).abs() < 1e-5, "scene {scene:?}, {count} draws, channel {c}: {direct:?} vs {generated:?}");
+                }
+            }
+        }
     }
 
     /// One channel of a blend, `src * src_factor (op) dst * dst_factor`, for the factors the two

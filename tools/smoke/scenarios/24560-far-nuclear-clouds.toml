@@ -1,0 +1,17 @@
+[[scenario]]
+name = "far-nuclear-clouds"
+source = "#11287 (player report: no nuclear explosions after Lonesome Road); docs/spec-notes/world.md section 2: LonesomeRoad.esm's region vMapCanSupportPCHere lists the two clouds, which are persistent and do not carry the Imposter flag, and the original draws them 68,000 and 151,000 units from the Canyon Wreckage [observed 2027-01-01]"
+note = "The player stands where the add-on's last script leaves them (NVDLC04CompletionTriggerREF); each cloud is told to play by the console, as the script does, without its image space effect. For the eye: cloud_long15_before.png shows a bare horizon, then a fireball and a mushroom cloud over the hills at 3 and 8 s, nothing at 20 s; the same for cloud_legion_*. In the original the near hills cover their feet and the fog does not fade them"
+areas = ["renderer", "object-anims", "dlc"]
+paths = ["engine/nvforever/src/imposters.rs", "crates/fnv-world/src/imposter.rs", "engine/nvforever/src/object_anims.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_UNSEEN = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_LOOK = "3:197:6,34:127:4", NVF_PLAY_TEST_CONSOLE = "8:NVDLC04Long15NukeExplosionREF.playgroup forward 1;8.2:close;38:NVDLC04LegionNukeExplosionREF.playgroup forward 1;38.2:close", NVF_PLAY_TEST_SHOTS = "7:cloud_long15_before.png,11.2:cloud_long15_3s.png,16.2:cloud_long15_8s.png,28.2:cloud_long15_20s.png,37:cloud_legion_before.png,41.2:cloud_legion_3s.png,46.2:cloud_legion_8s.png,58.2:cloud_legion_20s.png" }
+args = ["--play", "--pos=-73042,-48064,7743", "--heading", "197", "--hour", "12", "--weather", "NVDLC04WastelandClear", "--no-voice", "--no-messages"]
+run_seconds = 64
+expect = [
+  { re = 'imposters: 2 drawn \(2 added, 0 removed\) for regions \[vMapCanSupportPCHere\]', label = "both clouds are drawn from the region's list" },
+  { re = 'playgroup: NVDLC04Long15NukeExplosionREF plays .*, flag 1$', label = "the Long 15's cloud plays" },
+  { re = 'playgroup: NVDLC04LegionNukeExplosionREF plays .*, flag 1$', label = "the Legion's cloud plays" },
+]
+forbid = [
+  { re = 'playgroup: NVDLC04\w+NukeExplosionREF plays Forward .*not drawn', label = "a cloud has no model to play on" },
+]

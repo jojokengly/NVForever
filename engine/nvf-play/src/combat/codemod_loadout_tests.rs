@@ -1,15 +1,14 @@
 use super::*;
 use crate::PlayerCamera;
-use crate::aim_zoom::{AimZoom, LENS_MAIN_SHARE, Scope, Scope3d, ZOOM_SECONDS, zoom};
-use crate::codemod_p3c::Phase3cBridge;
+use crate::aim_zoom::{AimZoom, LENS_MAIN_SHARE, Scope, ZOOM_SECONDS, zoom};
+use crate::codemod_hooks::{CodemodFxHooks, EquipmentLoadoutView, OwnerScopeKey, RenderFxHooks};
 use bevy::ecs::system::RunSystemOnce;
-use fnv_codemod::modifiers::{InstanceGeneration, OwnerScope, SessionEpoch, TierKind};
-use fnv_codemod::phase3c::{Phase3cAction, Phase3cCommand, Phase3cHost};
-use fnv_codemod::phase5::{Attachment, Command, Loadout};
 use fnv_esm::raw::{Subrecord, write_subrecords};
 use fnv_game::game::RunCtx;
 use fnv_script::vm::XVal;
 use fnv_sim::{SimConfig, World};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const GUN_A: FormId = FormId(0xa40);
@@ -137,30 +136,91 @@ fn plugin() -> fnv_esm::Plugin {
     .unwrap()
 }
 
-fn owner(name: &str) -> OwnerScope {
-    OwnerScope::new(SessionEpoch(1), name, InstanceGeneration(1), TierKind::Gameplay)
+#[derive(Clone, Copy, Debug)]
+struct TestEntry {
+    weapon: u32,
+    mods: u8,
+    instance: [u8; 16],
+    view: EquipmentLoadoutView,
 }
 
-fn sample_attachment() -> Attachment {
-    Attachment {
-        pos: [0.0, 10.0, 0.0],
-        forward: [1.0, 0.0, 0.0],
-        up: [0.0, 1.0, 0.0],
-        radius: 1.0,
+#[derive(Default)]
+struct TestFxState {
+    entries: BTreeMap<String, TestEntry>,
+    suppress_vanilla_scope: bool,
+}
+
+#[derive(Clone, Default)]
+struct TestFxBridge(Arc<Mutex<TestFxState>>);
+
+impl TestFxBridge {
+    fn new() -> Self {
+        Self::default()
+    }
+    fn hooks(&self) -> CodemodFxHooks {
+        CodemodFxHooks(Arc::new(self.clone()))
+    }
+    fn set(&self, owner: &str, weapon: FormId, view: EquipmentLoadoutView) {
+        let mut s = self.0.lock().unwrap();
+        s.entries.retain(|_, old| (old.weapon, old.mods, old.instance) == (weapon.0, 0, [1; 16]));
+        s.entries.insert(owner.to_owned(), TestEntry { weapon: weapon.0, mods: 0, instance: [1; 16], view });
+    }
+    fn clear(&self, owner: &str) {
+        self.0.lock().unwrap().entries.remove(owner);
+    }
+    fn set_suppress_vanilla_scope(&self, on: bool) {
+        self.0.lock().unwrap().suppress_vanilla_scope = on;
     }
 }
 
-fn base_loadout(weapon: FormId) -> Loadout {
-    Loadout {
-        weapon: weapon.0,
-        instance: [1; 16],
-        open_sight: false,
-        mods: 0,
+impl RenderFxHooks for TestFxBridge {
+    fn suppress_vanilla_scope(&self) -> bool {
+        self.0.lock().unwrap().suppress_vanilla_scope
+    }
+    fn hud_hidden(&self, _part: &str) -> bool {
+        false
+    }
+    fn captured_owner(&self, _app_open: bool) -> Option<OwnerScopeKey> {
+        None
+    }
+    fn equipment_loadout(&self, weapon: u32, mods: u8) -> Option<EquipmentLoadoutView> {
+        let s = self.0.lock().unwrap();
+        let mut it = s.entries.values().filter(|e| e.weapon == weapon && e.mods == mods);
+        let first = *it.next()?;
+        let mut out = first.view;
+        for e in it {
+            if e.instance != first.instance {
+                continue;
+            }
+            out.damage = (out.damage * e.view.damage).min(10.0);
+            out.recoil = (out.recoil * e.view.recoil).min(10.0);
+            out.spread = (out.spread * e.view.spread).min(10.0);
+            if e.view.custom_optic {
+                out.custom_optic = true;
+                out.open_sight = e.view.open_sight;
+                out.sight_fov = e.view.sight_fov;
+            }
+        }
+        Some(out)
+    }
+    fn refresh_equipment(&self, inv: Option<&fnv_sim::inventory::Inventory>) {
+        let mut s = self.0.lock().unwrap();
+        s.entries.retain(|_, e| {
+            inv.is_some_and(|i| {
+                let item = FormId(e.weapon);
+                i.equipment_id(item) == Some(e.instance) && i.equipped_mods(item) == e.mods
+            })
+        });
+    }
+}
+
+fn base_loadout() -> EquipmentLoadoutView {
+    EquipmentLoadoutView {
         damage: 1.0,
         recoil: 1.0,
         spread: 1.0,
-        optic: None,
-        grip: None,
+        custom_optic: false,
+        open_sight: false,
         sight_fov: 55.0,
     }
 }
@@ -174,7 +234,7 @@ fn query(a: &mut App, body: &str) -> XVal {
     })
 }
 
-fn combat_app(bridge: Option<Phase3cBridge>) -> App {
+fn combat_app(bridge: Option<&TestFxBridge>) -> App {
     let plugins = Box::leak(vec![plugin()].into_boxed_slice());
     let script = ScriptState::over_plugins(plugins);
     let game = &script.rt.as_ref().unwrap().game;
@@ -185,7 +245,7 @@ fn combat_app(bridge: Option<Phase3cBridge>) -> App {
     ));
     let mut a = App::new();
     if let Some(b) = bridge {
-        a.insert_resource(b);
+        a.insert_resource(b.hooks());
     }
     a.insert_resource(script)
         .insert_resource(SimState { forms, refs, world: World::new(forms, refs, SimConfig::default()) })
@@ -291,29 +351,28 @@ fn step(a: &mut App) -> Vec<ActorHit> {
 
 #[test]
 fn combat_syncs_scene_from_phase3c_bridge_and_clears_on_retire() {
-    let bridge = Phase3cBridge::new();
-    let a = combat_app(Some(bridge.clone()));
+    let bridge = TestFxBridge::new();
+    let a = combat_app(Some(&bridge));
     assert!(a.world().resource::<Combat>().scene.is_some());
-    assert!(bridge.scene().loadout(GUN_A.0, 0).is_none());
+    assert!(bridge.equipment_loadout(GUN_A.0, 0).is_none());
 
-    let mod_owner = owner("sync-test");
-    bridge.scene().apply(&mod_owner, &Command::Equip(Some(Loadout { damage: 2.0, ..base_loadout(GUN_A) })));
-    assert_eq!(bridge.scene().loadout(GUN_A.0, 0).unwrap().damage, 2.0);
-    bridge.scene().retire(&mod_owner);
-    assert!(bridge.scene().loadout(GUN_A.0, 0).is_none());
+    bridge.set("sync-test", GUN_A, EquipmentLoadoutView { damage: 2.0, ..base_loadout() });
+    assert_eq!(bridge.equipment_loadout(GUN_A.0, 0).unwrap().damage, 2.0);
+    bridge.clear("sync-test");
+    assert!(bridge.equipment_loadout(GUN_A.0, 0).is_none());
 
-    // Late-inserted Phase3cBridge also syncs onto Combat via sync_codemod_scene.
+    // Late-inserted CodemodFxHooks also syncs onto Combat via sync_codemod_scene.
     let mut b = combat_app(None);
     assert!(b.world().resource::<Combat>().scene.is_none());
-    b.insert_resource(Phase3cBridge::new());
+    b.insert_resource(TestFxBridge::new().hooks());
     step(&mut b);
     assert!(b.world().resource::<Combat>().scene.is_some());
 }
 
 #[test]
 fn codemod_loadout_scales_live_player_shot_damage_without_npc_or_weapon_leakage() {
-    let bridge = Phase3cBridge::new();
-    let mut a = combat_app(Some(bridge.clone()));
+    let bridge = TestFxBridge::new();
+    let mut a = combat_app(Some(&bridge));
     a.world_mut().resource_mut::<Combat>().no_spread = true;
     a.world_mut().resource_mut::<WeaponAnim>().ready = true;
     equip_player(&mut a, GUN_A, 0);
@@ -329,9 +388,8 @@ fn codemod_loadout_scales_live_player_shot_damage_without_npc_or_weapon_leakage(
     let baseline_loss = h0 - target_health(&mut a);
     assert!(baseline_loss > 0.0);
 
-    // Apply 1.5x player damage loadout on GUN_A (mods=0) via real Scene::apply. Global form stays 20.
-    let mod_a = owner("loadout-a");
-    bridge.scene().apply(&mod_a, &Command::Equip(Some(Loadout { damage: 1.5, ..base_loadout(GUN_A) })));
+    // Apply 1.5x player damage loadout on GUN_A (mods=0). Global form stays 20.
+    bridge.set("loadout-a", GUN_A, EquipmentLoadoutView { damage: 1.5, ..base_loadout() });
     assert_eq!(a.world().resource::<Combat>().forms.weapons[&GUN_A].base_damage, 20);
 
     // Fire GUN_A while 1.5x loadout is active, then swap mid-flight to GUN_B (0.5x loadout).
@@ -343,8 +401,7 @@ fn codemod_loadout_scales_live_player_shot_damage_without_npc_or_weapon_leakage(
     step(&mut a);
     a.world_mut().resource_mut::<PlayerControl>().trigger = false;
     assert_eq!(a.world().resource::<Combat>().in_flight(), 1);
-    let mod_b = owner("loadout-b");
-    bridge.scene().apply(&mod_b, &Command::Equip(Some(Loadout { damage: 0.5, ..base_loadout(GUN_B) })));
+    bridge.set("loadout-b", GUN_B, EquipmentLoadoutView { damage: 0.5, ..base_loadout() });
     equip_player(&mut a, GUN_B, 0);
     for _ in 0..10 {
         step(&mut a);
@@ -382,7 +439,7 @@ fn codemod_loadout_scales_live_player_shot_damage_without_npc_or_weapon_leakage(
     assert!((npc_loss - baseline_loss).abs() < 1e-3, "NPC must deal baseline {baseline_loss}, got {npc_loss}");
 
     // Retiring mod_b immediately restores GUN_B to baseline 1.0x player shot damage.
-    bridge.scene().retire(&mod_b);
+    bridge.clear("loadout-b");
     let h4 = target_health(&mut a);
     if let Some(cy) = a.world_mut().resource_mut::<Combat>().cycle.as_mut() {
         cy.phase = Phase::Ready;
@@ -399,8 +456,8 @@ fn codemod_loadout_scales_live_player_shot_damage_without_npc_or_weapon_leakage(
 
 #[test]
 fn codemod_loadout_scales_player_spread_and_recoil_and_resets_when_cleared() {
-    let bridge = Phase3cBridge::new();
-    let mut a = combat_app(Some(bridge.clone()));
+    let bridge = TestFxBridge::new();
+    let mut a = combat_app(Some(&bridge));
     a.world_mut().resource_mut::<WeaponAnim>().ready = true;
     equip_player(&mut a, GUN_A, 0);
 
@@ -420,7 +477,6 @@ fn codemod_loadout_scales_player_spread_and_recoil_and_resets_when_cleared() {
     assert!(base_pitch > 0.0 && base_climb > 0.0);
 
     // Reset player kick & cooldown, apply 0.25x spread and 0.5x recoil on GUN_A (mods=0).
-    let mod_owner = owner("spread-recoil");
     {
         let w = a.world_mut();
         w.resource_mut::<Player>().pitch = 0.0;
@@ -435,7 +491,7 @@ fn codemod_loadout_scales_player_spread_and_recoil_and_resets_when_cleared() {
             cy.phase = Phase::Ready;
         }
     }
-    bridge.scene().apply(&mod_owner, &Command::Equip(Some(Loadout { spread: 0.25, recoil: 0.5, ..base_loadout(GUN_A) })));
+    bridge.set("spread-recoil", GUN_A, EquipmentLoadoutView { spread: 0.25, recoil: 0.5, ..base_loadout() });
     step(&mut a);
     let scaled_cone = a.world().resource::<Combat>().crosshair_cone.unwrap();
     let scaled_spread = a.world().resource::<Combat>().player_spread.unwrap();
@@ -452,8 +508,8 @@ fn codemod_loadout_scales_player_spread_and_recoil_and_resets_when_cleared() {
     assert!((scaled_pitch - base_pitch * 0.5).abs() < 1e-5, "{scaled_pitch} vs {}", base_pitch * 0.5);
     assert!((scaled_climb - base_climb * 0.5).abs() < 1e-4, "{scaled_climb} vs {}", base_climb * 0.5);
 
-    // Zero recoil produces zero view kick; Command::Equip(None) restores 1.0x spread/recoil.
-    bridge.scene().apply(&mod_owner, &Command::Equip(Some(Loadout { spread: 0.0, recoil: 0.0, ..base_loadout(GUN_A) })));
+    // Zero recoil produces zero view kick; clearing restores 1.0x spread/recoil.
+    bridge.set("spread-recoil", GUN_A, EquipmentLoadoutView { spread: 0.0, recoil: 0.0, ..base_loadout() });
     a.world_mut().resource_mut::<Player>().pitch = 0.0;
     if let Some(cy) = a.world_mut().resource_mut::<Combat>().cycle.as_mut() {
         cy.phase = Phase::Ready;
@@ -464,7 +520,7 @@ fn codemod_loadout_scales_player_spread_and_recoil_and_resets_when_cleared() {
     assert_eq!(a.world().resource::<Player>().pitch, 0.0);
     assert_eq!(a.world().resource::<Combat>().crosshair_cone, Some(0.0));
 
-    bridge.scene().apply(&mod_owner, &Command::Equip(None));
+    bridge.clear("spread-recoil");
     step(&mut a);
     // The attachment multiplier clears immediately. The last shot still
     // contributes bloom to the crosshair until the weapon settles.
@@ -484,47 +540,32 @@ fn codemod_loadout_scales_player_spread_and_recoil_and_resets_when_cleared() {
 
 #[test]
 fn custom_optic_enables_ads_and_dual_scope_scoped_without_fake_overlay_and_grip_preserves_vanilla_fov() {
-    let bridge = Phase3cBridge::new();
+    let bridge = TestFxBridge::new();
     let mut combat = Combat::for_test_sighted_gun(GUN_A, 55.0);
     combat.forms.weapons.insert(GUN_B, WeaponStats { sight_fov: 45.0, ..Default::default() });
-    combat.scene = Some(bridge.scene().clone());
+    combat.scene = Some(bridge.hooks());
     assert!(!combat.player_weapon_scoped(None));
     assert_eq!(combat.sight_fov_with(None), Some((GUN_A, 55.0)));
 
-    // Grip-only loadout (optic: None, valid sight_fov = 20.0) must preserve vanilla Sight FOV (55.0) and unscoped state.
-    let mod_owner = owner("optic-test");
-    bridge.scene().apply(
-        &mod_owner,
-        &Command::Equip(Some(Loadout {
-            grip: Some(sample_attachment()),
-            sight_fov: 20.0,
-            ..base_loadout(GUN_A)
-        })),
-    );
+    // Grip-only loadout (custom_optic: false, valid sight_fov = 20.0) must preserve vanilla Sight FOV (55.0) and unscoped state.
+    bridge.set("optic-test", GUN_A, EquipmentLoadoutView { sight_fov: 20.0, ..base_loadout() });
     assert!(!combat.player_weapon_scoped(None));
     assert_eq!(combat.sight_fov_with(None), Some((GUN_A, 55.0)));
 
     // An open-window sight changes the aim point and FOV without activating the dual-render scope.
-    bridge.scene().apply(
-        &mod_owner,
-        &Command::Equip(Some(Loadout {
-            optic: Some(sample_attachment()),
-            open_sight: true,
-            sight_fov: 52.0,
-            ..base_loadout(GUN_A)
-        })),
+    bridge.set(
+        "optic-test",
+        GUN_A,
+        EquipmentLoadoutView { custom_optic: true, open_sight: true, sight_fov: 52.0, ..base_loadout() },
     );
     assert!(!combat.player_weapon_scoped(None));
     assert_eq!(combat.sight_fov_with(None), Some((GUN_A, 52.0)));
 
     // Attach custom optic on normally unscoped GUN_A (no Has Scope, no scope_nif).
-    bridge.scene().apply(
-        &mod_owner,
-        &Command::Equip(Some(Loadout {
-            optic: Some(sample_attachment()),
-            sight_fov: 22.0,
-            ..base_loadout(GUN_A)
-        })),
+    bridge.set(
+        "optic-test",
+        GUN_A,
+        EquipmentLoadoutView { custom_optic: true, sight_fov: 22.0, ..base_loadout() },
     );
     assert!(combat.player_weapon_scoped(None), "Dual-render scope consumers must see custom optic weapon as scoped");
     assert_eq!(combat.sight_fov_with(None), Some((GUN_A, 22.0)));
@@ -544,8 +585,7 @@ fn custom_optic_enables_ads_and_dual_scope_scoped_without_fake_overlay_and_grip_
         .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(Duration::from_secs_f32(ZOOM_SECONDS)))
         .init_resource::<AimZoom>()
         .init_resource::<Scope>()
-        .init_resource::<Scope3d>()
-        .insert_resource(bridge.clone())
+        .insert_resource(bridge.hooks())
         .insert_resource(combat)
         .insert_resource(WeaponAnim { ready: true, ..default() })
         .insert_resource(PlayerControl { weapon_out: true, aiming: true, ..default() })
@@ -564,16 +604,12 @@ fn custom_optic_enables_ads_and_dual_scope_scoped_without_fake_overlay_and_grip_
     assert_eq!(scope.model, None);
 
     // When the dual-render scope suppresses vanilla scope, AimZoom uses LENS_MAIN_SHARE for the main camera.
-    let dual_scope_owner = owner("dual-scope-test");
-    bridge.apply_actions(&[Phase3cAction::Command {
-        owner: dual_scope_owner.clone(),
-        command: Phase3cCommand::SuppressVanillaScope(true),
-    }]);
+    bridge.set_suppress_vanilla_scope(true);
     app.update();
     assert!((app.world().resource::<AimZoom>().main_share_for_test() - LENS_MAIN_SHARE).abs() < 1e-6);
 
     // Retiring custom optic on GUN_A restores unscoped 1.0 main zoom even if the dual-render scope suppression flag lingers.
-    bridge.scene().retire(&mod_owner);
+    bridge.clear("optic-test");
     app.update();
     assert!(!app.world().resource::<Combat>().player_weapon_scoped(None));
     assert_eq!(app.world().resource::<Combat>().sight_fov_with(None), Some((GUN_A, 55.0)));

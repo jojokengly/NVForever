@@ -19,10 +19,12 @@
 //!   hold switches the flashlight, `crate::flashlight`), and with it the Pip-Boy
 //!   (`crate::pipboy`): equip/unequip (aid items are used), drop.
 //! - Keys of the container menu: Up/Down (or W/S) select, Left/Right (or A/D) switch
-//!   list, Enter/Space take or store one, Shift+Enter/Space the whole stack, R take all, E,
-//!   Esc or Tab close [observed: the screenshot's "Take All R)" and "Exit E)"]. Barter:
+//!   list, Enter/Space take or store one, Shift+Enter/Space the whole stack, R take all, E
+//!   or Tab close [observed: the screenshot's "Take All R)" and "Exit E)"]. Barter:
 //!   the same, but Left/Right only, A accepts and X exits [observed: "Accept A)", "Exit
-//!   X)"]; Esc and Tab exit too. In both, `[` and `]` change the focused list's category
+//!   X)"]; Tab exits too. In both, Esc (a controller's Start) opens the pause menu over the
+//!   menu, which waits under it as it was, and a controller's B closes it ([`esc_pauses`],
+//!   #8995) [design]. In both, `[` and `]` change the focused list's category
 //!   [design]; with a controller LT and RT pick the list (the arrow keys) and the D-pad's
 //!   left and right change its category (`[` and `]`), the hints "LT)" and "RT)" under
 //!   the lists [observed: the original, #1827; `crate::pad::menu_buttons`], the pointer selects the row it is on and a click acts on it, Shift+click
@@ -41,7 +43,9 @@
 //!   no `RefChanged`.
 //! - "How many?" (`model::Quantity`, drawn by `look::spawn_quantity` over any of these
 //!   menus, the Pip-Boy's inventory included): Left/Right (and the wheel) change the
-//!   amount by one, Page Up/Page Down by ten, Home/End go to 1 and the whole stack; A,
+//!   amount by one, Page Up/Page Down by ten, a controller's triggers by a quarter of the
+//!   most and its bumpers by a tenth, right up and left down ([`quantity_jump`]) [observed:
+//!   #10070], Home/End go to 1 and the whole stack; A,
 //!   Enter or Space is Ok, E or Esc Cancel [documented: the interface file's "A)" and
 //!   "E)"; the other keys are ours]. The meter takes a press and a drag, its arrows and
 //!   the two buttons a click. While it is open no other key of the menus or the Pip-Boy
@@ -69,6 +73,9 @@ pub(crate) mod look;
 pub mod model;
 mod test_aid;
 
+use crate::codemod_hooks::CodemodDialogueHooks;
+use crate::sim::RefNames as _;
+use fnv_extender::traits::*;
 use crate::sim::SimState;
 use crate::{space, ItemUsed, Location, OpenContainer, PlaySet, PlayState, PlayerCamera, RefChanged};
 use bevy::image::CompressedImageFormatSupport;
@@ -79,12 +86,12 @@ use crate::ui_pointer::PointerState;
 use bevy::ui::{RelativeCursorPosition,UiGlobalTransform};
 use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
 use fnv_sim::FormId;
-pub(crate) use model::Mode;
+pub use model::Mode;
 use model::{Command, MenuModel, Side};
 use nvf_assets::GameData;
 
-/// The open menu, if any: `Some` while in `PlayState::Menu`, and while a barter menu is
-/// open over a conversation (`PlayState::Dialogue`).
+/// The open menu, if any: `Some` while in `PlayState::Menu`, and while a barter menu or a
+/// companion's inventory is open over a conversation (`PlayState::Dialogue`).
 #[derive(Resource, Default)]
 pub struct ActiveMenu(pub Option<MenuModel>);
 
@@ -106,14 +113,15 @@ pub struct OpenBarter {
 }
 
 /// The teammates' inventories scripts asked for (OpenTeammateContainer,
-/// `fnv_game::followers`), as [`OpenContainer`] once no conversation holds the game: the
-/// calls are in result scripts of companions' lines [design: the container menu opens
-/// only while playing, so it waits for the conversation to end].
+/// `fnv_game::followers`), as [`OpenContainer`]: while playing, or over the conversation whose
+/// line asked for it, once that line is over (`Game::open_held_container` has the container
+/// menu open for scripts then; #10060). Any other waits for the conversation to end.
 fn scripts_open_teammate_containers(state: Res<State<PlayState>>, script: Option<ResMut<crate::script::ScriptState>>, mut out: MessageWriter<OpenContainer>) {
-    if *state.get() != PlayState::Playing {
+    let Some(rt) = script.and_then(|s| s.into_inner().rt.as_mut()) else { return };
+    let over_talk = *state.get() == PlayState::Dialogue && rt.game.menu_open(crate::script::MENU_CONTAINER);
+    if *state.get() != PlayState::Playing && !over_talk {
         return;
     }
-    let Some(rt) = script.and_then(|s| s.into_inner().rt.as_mut()) else { return };
     for r in std::mem::take(&mut rt.game.teammate_containers) {
         info!("menu: a script opens {}'s inventory (OpenTeammateContainer)", rt.game.data.name(r));
         out.write(OpenContainer { container: r.0 });
@@ -152,7 +160,7 @@ pub struct MenuSystems;
 pub struct OpenNearestContainer;
 
 #[derive(Component)]
-struct MenuRoot;
+pub(crate) struct MenuRoot;
 
 /// A clickable row.
 #[derive(Component, Clone, Copy)]
@@ -200,9 +208,14 @@ pub struct WheelHoldSet;
 pub struct QuantitySelectShortKeys(pub bool);
 
 /// Keep the active menu's `qtt_select_short_keys` flag aligned with the live Gameplay
-/// setting (so toggling it from the pause menu takes effect immediately).
-pub(crate) fn sync_quantity_select_short_keys(setting: Option<Res<QuantitySelectShortKeys>>, mut active: ResMut<ActiveMenu>) {
-    let want = setting.as_deref().is_some_and(|s| s.0);
+/// setting and any `SetOptionalPatch "bQttSelectShortKeys"` script override.
+pub(crate) fn sync_quantity_select_short_keys(
+    setting: Option<Res<QuantitySelectShortKeys>>,
+    mut script: Option<ResMut<crate::script::ScriptState>>,
+    mut active: ResMut<ActiveMenu>,
+) {
+    let setting_on = setting.as_deref().is_some_and(|s| s.0);
+    let want = crate::script::optional_patch_setting(&mut script, "bQttSelectShortKeys", setting_on);
     if let Some(m) = active.bypass_change_detection().0.as_mut() {
         if m.qtt_select_short_keys != want {
             m.qtt_select_short_keys = want;
@@ -210,7 +223,7 @@ pub(crate) fn sync_quantity_select_short_keys(setting: Option<Res<QuantitySelect
     }
 }
 
-/// The Command Extender's menu switches (`fnv_game::nvse_small`'s
+/// The Command Extender's menu switches (`fnv_extender::nvse_small`'s
 /// ToggleItemQuantitySuffix and ToggleContainerMenuItemTransfer) onto the open menu's
 /// model, every frame: a script may flip them while the menu is open [hypothesis: 1 means
 /// off; docs/spec-notes/ext-small.md, #9207]. Without scripts both stay at their defaults.
@@ -265,7 +278,7 @@ impl Plugin for MenuPlugin {
                     sync_refresh_items_list,
                     publish_menu_picks,
                     sync_jip_barter_overrides,
-                    (sync_script_item_filter_steps, quantity_keys, menu_keys, menu_mouse, quantity_mouse, apply_input).chain().run_if(menu_open),
+                    (sync_script_item_filter_steps, quantity_keys, menu_keys, menu_mouse, quantity_mouse, apply_input.in_set(MenuCommands)).chain().run_if(menu_open),
                     publish_jip_menus,
                     draw,
                 )
@@ -373,13 +386,16 @@ fn scripts_open_barter(script: Option<ResMut<crate::script::ScriptState>>, termi
 }
 
 /// The container of a merchant's goods: a script's SetMerchantContainer, else its
-/// reference's (`fnv_game::Game::merchant_container`); the merchant itself without one.
+/// reference's (`fnv_game::Game::merchant_container`), else the respawning container it owns
+/// beside it ([`model::owned_shop`], #9777), unless a script took its merchant container
+/// away; the merchant itself without any.
 fn merchant_stock(script: Option<&mut crate::script::ScriptState>, sim: &mut SimState, merchant: FormId) -> FormId {
     let placed = sim.refs.get(merchant).and_then(|p| p.merchant_container);
-    match script.and_then(|s| s.rt.as_mut()) {
-        Some(rt) => crate::script::with_world(rt, sim, |rt| rt.game.merchant_container(merchant)).unwrap_or(merchant),
-        None => placed.unwrap_or(merchant),
-    }
+    let (stock, cleared) = match script.and_then(|s| s.rt.as_mut()) {
+        Some(rt) => crate::script::with_world(rt, sim, |rt| (rt.game.merchant_container(merchant), rt.game.extra.get(&merchant).is_some_and(|e| e.merchant_container_cleared))),
+        None => (placed, false),
+    };
+    stock.or_else(|| if cleared { None } else { model::owned_shop(&sim.world, merchant) }).unwrap_or(merchant)
 }
 
 #[cfg(test)]
@@ -416,6 +432,10 @@ mod merchant_clear_tests {
 #[cfg(test)]
 #[path = "menu/merchant_source_tests.rs"]
 mod merchant_source_tests;
+
+#[cfg(test)]
+#[path = "menu/vendor_added_stock_tests.rs"]
+mod vendor_added_stock_tests;
 
 #[cfg(test)]
 #[path = "menu/container_respawn_tests.rs"]
@@ -457,9 +477,9 @@ type CombatGate<'w> = (Option<Res<'w, crate::after_combat::AfterCombat>>, Option
 /// Open a menu on request while playing. The inventory stays shut while a script has
 /// turned the Pip-Boy off [documented: GECK wiki DisablePlayerControls, PipboyFlag]; a
 /// container still opens (a script's own `Activate` asks for it). The barter menu also
-/// opens over a conversation.
+/// opens over a conversation, and so does the companion's inventory its line asked for.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn open_menus(
+pub fn open_menus(
     (mut containers, mut steals): (MessageReader<OpenContainer>, MessageReader<crate::pickpocket::OpenPickpocket>),
     mut inventory: MessageReader<OpenInventory>,
     mut barters: MessageReader<OpenBarter>,
@@ -467,7 +487,10 @@ pub(crate) fn open_menus(
     mut next: ResMut<NextState<PlayState>>,
     mut active: ResMut<ActiveMenu>,
     mut sim: ResMut<SimState>,
-    script: Option<ResMut<crate::script::ScriptState>>,
+    (script, codemods): (
+        Option<ResMut<crate::script::ScriptState>>,
+        Option<Res<CodemodDialogueHooks>>,
+    ),
     (locks, crossing, idle_hold): crate::seamless::fade::LockSources,
     stats: Option<ResMut<crate::control::LockStats>>,
     wait: Option<Res<crate::wait::WaitMenu>>,
@@ -508,12 +531,17 @@ pub(crate) fn open_menus(
         active.0 = None;
     }
     let talking = *state.get() == PlayState::Dialogue;
-    let allowed = *state.get() == PlayState::Playing || (barter.is_some() && talking);
+    // The container menu is open for scripts already: a companion's trade line opened it
+    // (`Game::open_held_container`), and the conversation waits for it.
+    let held = container.is_some() && steal.is_none() && active.0.is_none() && script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.menu_open(crate::script::MENU_CONTAINER));
+    let allowed = *state.get() == PlayState::Playing || ((barter.is_some() || held) && talking);
     if !allowed || active.0.is_some() || wait.is_some_and(|w| w.is_open()) {
         info!("menu request ignored: a menu is already open");
         if let Some(b) = barter {
             // Not left open for the scripts either.
             crate::script::engine_menu_closed_in_world(script.as_deref_mut(), Some(&mut sim), Mode::Barter(FormId(b.merchant)));
+        } else if let Some(c) = container.filter(|_| held) {
+            crate::script::engine_menu_closed_in_world(script.as_deref_mut(), Some(&mut sim), Mode::Container(FormId(c.container)));
         }
         return;
     }
@@ -533,12 +561,25 @@ pub(crate) fn open_menus(
             let sells = vendor_sells(script.as_deref_mut(), &mut sim, merchant);
             let barter_hidden = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| rt.game.barter_hidden_for(merchant)).unwrap_or_default();
             // One111's value vectors (ext-one111.md §3.1): the weapons' value at their condition.
-            let value_vectors = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| rt.game.one111_vectors(fnv_game::nvse_one111::vector::VALUE)).unwrap_or_default();
+            let value_vectors = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| rt.game.one111_vectors(fnv_extender::nvse_one111::vector::VALUE)).unwrap_or_default();
             // Containers in its cell its Allow Sell factions own, or it owns and a script moved
-            // there (#6167); not its own still where they were placed.
+            // there (#6167); its own still where they were placed only when its merchant
+            // container is authored empty (#9608).
             let factions = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| rt.game.allow_sell_factions(merchant)).unwrap_or_default();
             let also_from = model::owned_stock(&sim.world, merchant, stock, &factions);
-            MenuModel::open_barter(&mut sim.world, merchant, stock, model::CAPS, skill, b.discount).and_then(|mut m| {
+            let guest = script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.coop_guest);
+            MenuModel::barter_screen(&mut sim.world, merchant, stock, model::CAPS, skill, b.discount).and_then(|mut m| {
+                if guest {
+                    m.wait_for_vendor();
+                    if let Some(t) = &mut m.trade {
+                        t.hidden = barter_hidden;
+                        t.value_vectors = value_vectors;
+                        t.sells = sells;
+                    }
+                    m.refresh(&mut sim.world)?;
+                    return Ok(m);
+                }
+                m.refresh(&mut sim.world)?;
                 if !barter_hidden.is_empty() {
                     m.set_barter_hidden(&mut sim.world, barter_hidden)?;
                 }
@@ -556,6 +597,11 @@ pub(crate) fn open_menus(
                     let held = m.trade.as_ref().map_or(&[][..], |t| &t.withheld[..]);
                     let list: Vec<String> = held.iter().map(|(i, c)| format!("{} ({c})", model::display_name(&sim.world, *i))).collect();
                     info!("barter: {merchant} holds back {} item(s) outside its services: {}", held.len(), if list.is_empty() { "none".into() } else { list.join(", ") });
+                }
+                let unlisted = m.unlisted_stock(&mut sim.world);
+                if !unlisted.is_empty() {
+                    let list: Vec<String> = unlisted.iter().map(|i| model::display_name(&sim.world, *i)).collect();
+                    info!("barter: {merchant} has {} key(s) in stock, which barter never lists: {}", list.len(), list.join(", "));
                 }
                 // Its own items lying loose in its cell, offered too (`model::owned_loose`, #3350).
                 let loose = model::owned_loose(&sim.world, merchant);
@@ -592,7 +638,17 @@ pub(crate) fn open_menus(
             let game = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game);
             let guest = game.is_some_and(|g| g.coop_guest);
             MenuModel::open_container(&mut sim.world, FormId(c.container)).and_then(|mut m| {
-                m.respawn_warning = container_respawn_warning(&sim.world, FormId(c.container), game.map(|g| &g.mod_files));
+                refresh_container_rules(
+                    &mut m,
+                    &sim.world,
+                    FormId(c.container),
+                    codemods.as_deref(),
+                );
+                m.respawn_warning = container_respawn_warning(
+                    &sim.world,
+                    FormId(c.container),
+                    game.map(|g| &g.mod_files),
+                );
                 m.teammate_capacity = capacity;
                 if guest {
                     m.guest = true;
@@ -620,10 +676,17 @@ pub(crate) fn open_menus(
             if let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) {
                 sync_ysi_model(&mut m, &mut rt.game);
             }
+            if m.trade.is_some() {
+                if let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) {
+                    price_barter_with_hook(&mut m, rt, &mut sim);
+                }
+            }
             // Scripts run MenuMode 1008 / 1002 / 1053 from now on (layer5-play.md).
             // ShowBarterMenu already dispatched its open callback, which can open
             // a tutorial over Barter before this request reaches the engine.
-            if !barter.is_some_and(|request| request.opened_in_game) {
+            if held {
+                crate::script::container_opened(script, m.mode);
+            } else if !barter.is_some_and(|request| request.opened_in_game) {
                 crate::script::engine_menu_opened_in_world(script, Some(&mut sim), m.mode);
             }
             // The player's tweak: the world (and the player) runs on while the Pip-Boy comes
@@ -645,6 +708,8 @@ pub(crate) fn open_menus(
             warn!("menu: cannot open: {e}");
             if let Some(b) = barter {
                 crate::script::engine_menu_closed_in_world(script, Some(&mut sim), Mode::Barter(FormId(b.merchant)));
+            } else if let Some(c) = container.filter(|_| held) {
+                crate::script::engine_menu_closed_in_world(script, Some(&mut sim), Mode::Container(FormId(c.container)));
             }
         }
     }
@@ -707,6 +772,7 @@ fn center_released_cursor(
     mut commands: Commands,
     state: Res<State<PlayState>>,
     pad: Option<Res<crate::pad::pointer::PadPointer>>,
+    terminal: crate::terminal::PointerWait,
     mut windows: Query<MenuCursorWindow>,
 ) {
     for (entity, pending, mut window, cursor, primary, scripted) in &mut windows {
@@ -714,7 +780,7 @@ fn center_released_cursor(
         // Last to clear the old Win32 clip before sending a position.
         let size = window.resolution.physical_size();
         let valid = primary && !scripted && *state.get() == PlayState::Menu
-            && window.focused && cursor.visible && cursor.grab_mode == CursorGrabMode::None
+            && window.focused && (cursor.visible || terminal.waits()) && cursor.grab_mode == CursorGrabMode::None
             && !crate::pad::pointer::asleep(pad.as_deref()) && size.min_element() > 0
             && window.physical_cursor_position() == pending.0;
         if valid && pending.is_added() {
@@ -751,6 +817,72 @@ fn release_cursor(
     }
 }
 
+/// A cleared rule permits transfers again. A retired target under an open
+/// prompt must close instead of accepting items into an inaccessible inventory.
+fn refresh_container_rules(
+    m: &mut MenuModel,
+    world: &fnv_sim::World<'_>,
+    c: FormId,
+    hooks: Option<&CodemodDialogueHooks>,
+) -> bool {
+    let Some(hooks) = hooks else {
+        return m.ruled_container.is_none();
+    };
+    let target = world.peek(c);
+    let view = target.and_then(|r| hooks.0.container_view(c.0, r.base.0));
+    if let Some((r, v)) = target.zip(view.as_ref().filter(|v| v.rules.is_some())) {
+        m.ruled_container.get_or_insert((r.base, v.definition));
+    }
+    if let Some((base, definition)) = m.ruled_container {
+        if target.is_none_or(|r| r.deleted() || r.base != base)
+            || view.as_ref().is_none_or(|v| v.definition != definition)
+            // A clone keeps its source's signature even when declared as a container.
+            || world.forms.sig(base).is_some_and(|sig| sig != *b"CONT")
+            || (world.is_transient_reference(c) && hooks.0.resolve_bridge_ref(c.0) == c.0)
+        {
+            return false;
+        }
+    }
+    m.container_rules = view.and_then(|v| v.rules);
+    true
+}
+
+/// Drive menu commands through the real input system in model and bridge tests.
+#[cfg(any(test, feature = "test-support"))]
+pub fn test_input_app(world: fnv_sim::World<'static>, model: MenuModel) -> App {
+    let mut app = App::new();
+    app.add_plugins(bevy::state::app::StatesPlugin)
+        .insert_state(PlayState::Menu)
+        .insert_resource(SimState { forms: world.forms, refs: world.placed, world })
+        .insert_resource(ActiveMenu(Some(model)))
+        .init_resource::<PromptKeys>()
+        .add_message::<MenuInput>()
+        .add_message::<RefChanged>()
+        .add_message::<ItemUsed>()
+        .add_message::<crate::ui_sounds::UiSound>()
+        .add_message::<crate::crime::ItemsTaken>()
+        .add_message::<crate::pickpocket::Pickpocketed>()
+        .add_systems(Update, apply_input);
+    app
+}
+
+#[cfg(feature = "test-support")]
+impl MenuModel {
+    /// Exercise the same refresh as the menu systems with a downstream bridge.
+    pub fn test_refresh_container_rules(
+        &mut self,
+        world: &fnv_sim::World<'_>,
+        hooks: Option<&CodemodDialogueHooks>,
+    ) -> bool {
+        let Mode::Container(c) = self.mode else { panic!("expected a container menu") };
+        refresh_container_rules(self, world, c, hooks)
+    }
+
+    pub fn test_has_container_rules(&self) -> bool {
+        self.container_rules.is_some()
+    }
+}
+
 /// Whether `cmd`, about to be applied to `m`, moves items between the lists (or uses or
 /// drops them), so a companion whose inventory changed reviews his equipment when the
 /// menu closes (#6092). A click on the row already selected acts on it as `One` does
@@ -773,20 +905,36 @@ fn command_moves_items(m: &MenuModel, cmd: Command) -> bool {
     }
 }
 
-fn close_menu(
+/// A companion whose outfit was taken or who was given armour puts on the best he carries as
+/// his inventory closes (#6092).
+fn review_companion(m: &MenuModel, script: Option<&mut crate::script::ScriptState>, sim: &mut SimState) {
+    if let (Mode::Container(c), true, Some(rt)) = (m.mode, m.moved_items, script.and_then(|s| s.rt.as_mut())) {
+        crate::script::with_world(rt, sim, |rt| fnv_game::functions::review_after_trade(&mut rt.game, c));
+    }
+}
+
+pub(crate) fn close_menu(
     mut commands: Commands,
     mut active: ResMut<ActiveMenu>,
     roots: Query<Entity, With<MenuRoot>>,
     script: Option<ResMut<crate::script::ScriptState>>,
     sim: Option<ResMut<crate::sim::SimState>>,
+    (over, live): (Option<Res<crate::pause::OverMenu>>, Option<Res<LiveMenu>>),
 ) {
-    if let Some(m) = active.0.take() {
+    // The pause menu's Continue back to the live Pip-Boy, which was up under it: it stays up
+    // (`crate::pause::OverMenu`, #8986); so does a barter or container menu going back to the conversation
+    // it is open over (#8995).
+    match over.as_deref() {
+        Some(crate::pause::OverMenu::BackToLive) if live.is_some_and(|l| l.0) => return,
+        Some(crate::pause::OverMenu::BackToTalk) => return,
+        _ => {}
+    }
+    if let Some(mut m) = active.0.take() {
         let mut script = script.map(|s| s.into_inner());
         let mut sim = sim.map(|s| s.into_inner());
-        // A companion whose outfit was taken or who was given armour puts on the best he
-        // carries (#6092).
-        if let (Mode::Container(c), true, Some(rt), Some(sim)) = (m.mode, m.moved_items, script.as_mut().and_then(|s| s.rt.as_mut()), sim.as_deref_mut()) {
-            crate::script::with_world(rt, sim, |rt| fnv_game::functions::review_after_trade(&mut rt.game, c));
+        if let Some(sim) = sim.as_deref_mut() {
+            m.cancel_vendor(&mut sim.world);
+            review_companion(&m, script.as_deref_mut(), sim);
         }
         crate::script::engine_menu_closed_in_world(script, sim, m.mode);
     }
@@ -795,21 +943,43 @@ fn close_menu(
     }
 }
 
-fn menu_keys(
+/// The player's own Activate key as the container and pickpocket menus' close, besides Tab
+/// and E [design, #10963]: with Activate moved off E, a press more on the key that opened
+/// the menu (Quick Loot's next press on an emptied container is one) otherwise left it open.
+/// None while a controller is the input device (its B closes) and for a key the menu has a
+/// use of its own for ([`menu_keys`]), which keeps that use.
+fn activate_closes(b: &crate::bindings::Bindings) -> Option<KeyCode> {
+    use KeyCode::*;
+    if b.device != crate::bindings::InputDevice::KeyboardMouse {
+        return None;
+    }
+    let own = [
+        KeyW, KeyA, KeyS, KeyD, KeyR, ArrowUp, ArrowDown, ArrowLeft, ArrowRight, PageUp, PageDown, BracketLeft, BracketRight,
+        Enter, NumpadEnter, Space, ShiftLeft, ShiftRight, ControlLeft, ControlRight, Escape,
+    ];
+    b.get(crate::bindings::Control::Activate).key.filter(|k| !own.contains(k))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn menu_keys(
     keys: crate::pad::ActionButtons<KeyCode>,
     active: Res<ActiveMenu>,
     mut fresh: ResMut<FreshMenu>,
     tweaks: Option<Res<crate::tweaks::TweakSettings>>,
     tutorial: Option<Res<crate::tutorial_menu::TutorialView>>,
     book: Option<Res<crate::book_menu::BookView>>,
+    under: PauseOver,
+    bindings: Option<Res<crate::bindings::Bindings>>,
     mut out: MessageWriter<MenuInput>,
 ) {
     let keys = keys.snapshot();
     use KeyCode::*;
-    // The press that opened the menu is not one of its keys (see [`FreshMenu`]).
+    // The press that opened the menu is not one of its keys (see [`FreshMenu`]); nor is any
+    // under the pause menu, or the one that went back from it ([`PauseOver`]).
     if std::mem::take(&mut fresh.0)
         || tutorial.is_some_and(|view| view.owns_input)
         || book.is_some_and(|view| view.owns_input)
+        || under.holds()
     {
         return;
     }
@@ -825,8 +995,12 @@ fn menu_keys(
     // for column focus and maps Space to Accept while Enter/NumpadEnter keep picking items
     // [design].
     let barter = matches!(m.mode, Mode::Barter(_));
-    let close: &[KeyCode] = if barter { &[Escape, Tab, KeyX] } else { &[Escape, Tab, KeyE] };
-    if keys.any_just_pressed(close.iter().copied()) {
+    let close: &[KeyCode] = if barter { &[Tab, KeyX] } else { &[Tab, KeyE] };
+    // The key that opens the container closes it, as E does where E is Activate's (#10963).
+    let activate = bindings.as_deref().filter(|_| !barter).and_then(activate_closes);
+    // Esc (a controller's Start) opens the pause menu over the menu ([`esc_pauses`], #8995);
+    // a controller's B, which presses Esc in menus, still closes it [design].
+    if keys.any_just_pressed(close.iter().copied().chain(activate)) || (keys.just_pressed(Escape) && under.esc_is_back()) {
         send(Command::Close);
         return;
     }
@@ -909,7 +1083,7 @@ fn wheel_hold(
 
 /// [`menu_mouse`]'s view of the item menus drawn from their files.
 type MouseTiles<'w> = (Option<Res<'w, crate::tiles::container_menu::ContainerTiles>>, Option<Res<'w, crate::tiles::barter_menu::BarterTiles>>, Option<Res<'w, crate::tiles::container_menu::TileWheelTitle>>);
-type MouseCover<'w> = (Option<Res<'w, crate::tutorial_menu::TutorialView>>, Option<Res<'w, crate::book_menu::BookView>>, Option<Res<'w, crate::script::ScriptState>>);
+type MouseCover<'w> = (Option<Res<'w, crate::tutorial_menu::TutorialView>>, Option<Res<'w, crate::book_menu::BookView>>, Option<Res<'w, crate::script::ScriptState>>, PauseOver<'w>);
 
 /// The pointer selects the row it comes onto (the list's highlight follows it
 /// [documented: list_box.xml, the template's rows take the pointer]), unless the wheel
@@ -930,11 +1104,12 @@ fn menu_mouse(
     (tile_menu, barter_tiles, tile_title): MouseTiles,
     tweaks: Option<Res<crate::tweaks::TweakSettings>>,
     mouse: Res<ButtonInput<MouseButton>>,
-    (tutorial, book, script): MouseCover,
+    (tutorial, book, script, under): MouseCover,
 ) {
     if tutorial.is_some_and(|view| view.owns_input)
         || book.is_some_and(|view| view.owns_input)
         || tutorial_on_top(script.as_deref())
+        || under.holds()
     {
         wheel.clear();
         moved.clear();
@@ -1012,6 +1187,64 @@ pub(crate) struct QuantityInput<'w> {
     script: Option<Res<'w, crate::script::ScriptState>>,
     taken: Option<Res<'w, crate::pipboy::KeysTaken>>,
     tutorial: Option<Res<'w, crate::tutorial_menu::TutorialView>>,
+    under: PauseOver<'w>,
+}
+
+/// The pause menu over the container and barter menus (#8995, `crate::pause::OverMenu`):
+/// while it is open their keys and pointer take nothing, nor does the press that goes back
+/// to them (`crate::pipboy::KeysTaken`, taken by the pause menu's resume); and whether this
+/// frame's Esc is a controller's B, which closes them, rather than Start or the keyboard's,
+/// which pauses ([`esc_pauses`]).
+#[derive(SystemParam)]
+pub(crate) struct PauseOver<'w> {
+    paused: Option<Res<'w, crate::pause::Paused>>,
+    resumed: Option<Res<'w, crate::pipboy::KeysTaken>>,
+    pad: Option<Res<'w, crate::pad::MenuKeys>>,
+}
+
+impl PauseOver<'_> {
+    /// The pause menu is open, or this frame's press went back from it.
+    fn holds(&self) -> bool {
+        self.paused.as_ref().is_some_and(|p| p.0) || self.resumed.as_ref().is_some_and(|t| t.taken())
+    }
+
+    /// What the frame's keys and buttons jump the prompt by ([`quantity_jump`]).
+    fn quantity_jump(&self, keys: &ButtonInput<KeyCode>, most: i32) -> i32 {
+        quantity_jump(keys, self.pad.as_deref(), most)
+    }
+
+    fn esc_is_back(&self) -> bool {
+        self.pad.as_ref().is_some_and(|p| p.esc_is_back())
+    }
+}
+
+/// What [`esc_pauses`] reads besides [`PauseOver`].
+#[derive(SystemParam)]
+pub(crate) struct EscPauses<'w> {
+    active: Option<Res<'w, ActiveMenu>>,
+    fresh: Option<Res<'w, FreshMenu>>,
+    input: QuantityInput<'w>,
+    book: Option<Res<'w, crate::book_menu::BookView>>,
+}
+
+/// Whether Esc (a controller's Start) opens the pause menu over the container or barter
+/// menu, over a conversation too, which stays open under it, its list, selected row,
+/// scroll and "How many?" as they were, and is back as it was on Continue (`crate::pause`,
+/// #8995: an owner request; what the original does is not checked [hypothesis],
+/// docs/handoff/observer-checks/8995-menu-esc-pause.md). Not on the frame the menu opened
+/// ([`FreshMenu`]), nor while the tutorial, a book or a message box has the keys, nor for a
+/// controller's B, which closes the menu ([`menu_keys`]; "How many?" it cancels,
+/// [`quantity_keys`]).
+pub(crate) fn esc_pauses(input: EscPauses) -> bool {
+    let Some(m) = input.active.as_deref().and_then(|a| a.0.as_ref()) else { return false };
+    matches!(m.mode, Mode::Container(_) | Mode::Barter(_))
+        && !input.fresh.is_some_and(|f| f.0)
+        && !input.input.under.holds()
+        && !input.input.under.esc_is_back()
+        && !input.input.tutorial_owns_input()
+        && !tutorial_on_top(input.input.script.as_deref())
+        && !input.book.is_some_and(|b| b.owns_input)
+        && !input.input.held_for_message()
 }
 
 impl QuantityInput<'_> {
@@ -1026,6 +1259,19 @@ impl QuantityInput<'_> {
     }
 }
 
+/// What this frame's keys and buttons jump an open "How many?" of up to `most` by, in every
+/// menu that asks it: Page Up and Page Down ten [design: `model::QUANTITY_JUMP`], and a
+/// controller's triggers and bumpers their share of the most (`model::quantity_share`), not
+/// the ten of the Page Up or Page Down they hold down in a menu [observed: #10070, the shares
+/// and which side raises]. A button held on jumps once [hypothesis: observer check
+/// 10070-how-many-on-a-controller].
+pub(crate) fn quantity_jump(keys: &ButtonInput<KeyCode>, pad: Option<&crate::pad::MenuKeys>, most: i32) -> i32 {
+    let typed = |k: KeyCode| keys.just_pressed(k) && !pad.is_some_and(|p| p.holds(k));
+    let ten = |k: KeyCode| if typed(k) { model::QUANTITY_JUMP } else { 0 };
+    let share = pad.map(|p| p.amount_percent()).filter(|&p| p != 0).map_or(0, |p| model::quantity_share(most, p));
+    share.saturating_add(ten(KeyCode::PageUp) - ten(KeyCode::PageDown))
+}
+
 /// The "How many?" prompt's keys, while it is open (see the module's notes).
 pub(crate) fn quantity_keys(
     keys: crate::pad::PageKeys,
@@ -1037,21 +1283,24 @@ pub(crate) fn quantity_keys(
 ) {
     use KeyCode::*;
     held.0 = !input.tutorial_owns_input() && active.0.as_ref().is_some_and(|m| m.quantity.is_some());
-    if !held.0 || input.held_for_message() {
+    if !held.0 || input.held_for_message() || input.under.holds() {
         return;
     }
     let keys = keys.snapshot();
     let wasd = tweaks.as_ref().is_some_and(|t| t.game.wasd_as_arrow_keys);
     let ok: &[KeyCode] = if wasd { &[Enter, NumpadEnter, Space] } else { &[KeyA, Enter, NumpadEnter, Space] };
+    // Over the container and barter menus Esc (Start) opens the pause menu over the prompt,
+    // which waits under it (#8995, [`esc_pauses`]); E and a controller's B cancel it. In the
+    // Pip-Boy Esc cancels it, as it did.
+    let item_menu = active.0.as_ref().is_some_and(|m| matches!(m.mode, Mode::Container(_) | Mode::Barter(_)));
+    let cancel: &[KeyCode] = if item_menu && !input.under.esc_is_back() { &[KeyE] } else { &[KeyE, Escape] };
     let left: &[KeyCode] = if wasd { &[ArrowLeft, KeyA] } else { &[ArrowLeft] };
     let right: &[KeyCode] = if wasd { &[ArrowRight, KeyD] } else { &[ArrowRight] };
     let map = [
         (ok, Command::AmountOk),
-        (&[KeyE, Escape][..], Command::AmountCancel),
+        (cancel, Command::AmountCancel),
         (left, Command::AmountStep(-1)),
         (right, Command::AmountStep(1)),
-        (&[PageDown][..], Command::AmountStep(-model::QUANTITY_JUMP)),
-        (&[PageUp][..], Command::AmountStep(model::QUANTITY_JUMP)),
         (&[Home][..], Command::Amount(1)),
         (&[End][..], Command::Amount(i32::MAX)),
     ];
@@ -1059,6 +1308,11 @@ pub(crate) fn quantity_keys(
         if keys.any_just_pressed(k.iter().copied()) {
             out.write(MenuInput(c));
         }
+    }
+    let most = active.0.as_ref().and_then(|m| m.quantity.as_ref()).map_or(1, |q| q.max);
+    match input.under.quantity_jump(&keys, most) {
+        0 => {}
+        by => _ = out.write(MenuInput(Command::AmountStep(by))),
     }
 }
 
@@ -1170,7 +1424,7 @@ fn quantity_mouse(
     mut out: MessageWriter<MenuInput>,
     (environment, input): (PhysicalMeterEnvironment, QuantityInput),
 ) {
-    if input.tutorial_owns_input() || tutorial_on_top(input.script.as_deref()) || input.held_for_message() {
+    if input.tutorial_owns_input() || tutorial_on_top(input.script.as_deref()) || input.held_for_message() || input.under.holds() {
         wheel.clear();
         *lines = 0.0;
         return;
@@ -1262,7 +1516,7 @@ pub(crate) fn sync_ysi_model(m: &mut MenuModel, game: &mut fnv_game::Game<'_>) {
     }
 }
 
-/// Consume a pending script `RefreshItemsList` request (`fnv_game::nvse_jip3`) and rebuild
+/// Consume a pending script `RefreshItemsList` request (`fnv_extender::nvse_jip3`) and rebuild
 /// any open item/recipe menu's rows without closing the menu or losing valid selection
 /// [documented: GECK wiki RefreshItemsList; design: docs/spec-notes/ext-menus.md].
 pub(crate) fn sync_refresh_items_list(
@@ -1280,6 +1534,9 @@ pub(crate) fn sync_refresh_items_list(
             warn!("menu: RefreshItemsList could not refresh active item list: {e}");
         } else {
             sync_ysi_model(m, &mut rt.game);
+            if m.trade.is_some() {
+                price_barter_with_hook(m, rt, &mut sim);
+            }
         }
     }
     if let Some(open) = recipe.as_deref_mut().and_then(|r| r.0.as_mut()) {
@@ -1337,7 +1594,8 @@ fn pipboy_sub_menu_picks(
     let item_mod = modding
         .and_then(|r| r.0.as_ref())
         .map(|s| {
-            let chosen = s.selected.checked_sub(1).and_then(|i| s.offer.choices.get(i)).map_or(s.offer.item, |c| c.item);
+            // The weapon with no mod to list [design: as when it had a row of its own].
+            let chosen = crate::pipboy::item_mod::chosen(s).map_or(s.offer.item, |c| c.item);
             MenuPicks { target: item(s.offer.item), selected: item(chosen) }
         })
         .unwrap_or_default();
@@ -1393,6 +1651,29 @@ fn publish_menu_picks(
     publish_pipboy_sub_menu_picks(&mut rt.game, repairing.as_deref(), modding.as_deref(), true);
 }
 
+/// Price the open barter menu's rows through the Code Mods `barter-price` hook
+/// (`fnv_game::code_mod::Hook::BarterPrice`, #9697): the shown prices, the trade's balance
+/// and what Accept settles all carry the same quote. `Game::barter_quote` reads the game's
+/// world, so the played world is swapped in for the hook's call; with no code-mod host
+/// the quote is the value it was given.
+///
+/// Pricing lists the rows again, without their ySI icons and order, so these are put back
+/// after it: every row of the trade showed the mod's question mark, its icon for an item
+/// it does not know.
+fn price_barter_with_hook(m: &mut MenuModel, rt: &mut crate::script::Runtime, sim: &mut SimState) {
+    let mut quote = |world: &mut fnv_sim::World<'static>, vendor: FormId, item: FormId, buying: bool, caps: f32| {
+        std::mem::swap(&mut rt.game.world, world);
+        let quoted = rt.game.barter_quote(vendor, item, buying, f64::from(caps)) as f32;
+        std::mem::swap(&mut rt.game.world, world);
+        quoted
+    };
+    if let Err(e) = m.refresh_with_quote(&mut sim.world, &mut quote) {
+        warn!("barter: the trade cannot be listed again: {e}");
+    } else {
+        sync_ysi_model(m, &mut rt.game);
+    }
+}
+
 /// Pull script-set barter price multipliers and hidden-item lists into the open barter
 /// menu before [`apply_input`] runs, so an Accept on the same frame honors them.
 fn apply_jip_barter_overrides(
@@ -1400,8 +1681,10 @@ fn apply_jip_barter_overrides(
     rt: &mut crate::script::Runtime,
     sim: &mut SimState,
 ) {
-    let Some(t) = active.0.as_ref().and_then(|m| m.trade.as_ref()) else { return };
-    let set = rt.game.barter_price_mults();
+    let Some(m) = active.0.as_ref() else { return };
+    let Some(t) = m.trade.as_ref() else { return };
+    // A co-op guest trades at the host's (#6396).
+    let set = m.vendor_terms().map_or_else(|| rt.game.barter_price_mults(), |v| v.script_mults);
     let hidden = rt.game.barter_hidden_for(t.merchant);
     let mult_changed = t.mult_set != set;
     let hidden_changed = t.hidden != hidden;
@@ -1418,6 +1701,7 @@ fn apply_jip_barter_overrides(
             warn!("barter: the trade cannot be listed again: {e}");
         } else {
             sync_ysi_model(m, &mut rt.game);
+            price_barter_with_hook(m, rt, sim);
         }
     }
 }
@@ -1457,13 +1741,13 @@ fn sync_script_item_filter_steps(
 }
 
 /// Tell the scripts' game the open item menu's filters, lists and trade, and take back a
-/// script's barter price multipliers (`fnv_game::nvse_jip12`: GetMenuItemFilter,
+/// script's barter price multipliers (`fnv_extender::nvse_jip12`: GetMenuItemFilter,
 /// GetMenuItemListRefs, GetBarterGoldAlt, GetBarterItems, Get/SetBarterPriceMult). The
 /// lists are the rows shown: NVForever's lists hold only the rows the category lets
 /// through, keyed by their place among them [decision: the original's keys count the
 /// filtered rows too].
 fn publish_jip_menus(mut active: ResMut<ActiveMenu>, script: Option<ResMut<crate::script::ScriptState>>, mut sim: ResMut<SimState>, mut was: Local<Option<u16>>) {
-    use fnv_game::nvse_jip12::{BarterView, ItemMenuView, MenuList};
+    use fnv_extender::nvse_jip12::{BarterView, ItemMenuView, MenuList};
     let Some(rt) = script.and_then(|s| s.into_inner().rt.as_mut()) else { return };
     let code = active.0.as_ref().map(|m| crate::script::menu_code(m.mode));
     if let Some(old) = was.filter(|&w| Some(w) != code) {
@@ -1488,7 +1772,7 @@ fn publish_jip_menus(mut active: ResMut<ActiveMenu>, script: Option<ResMut<crate
     rt.game.set_item_menu_view(code, Some(view));
     let Some(t) = m.trade.as_ref() else { return };
     let units = |side: Side| t.offered[side as usize].keys().map(|u| u.0).collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>();
-    rt.game.set_barter_view(Some(BarterView { merchant_caps: t.purse[Side::Container as usize], stock: t.stock, bought: units(Side::Container), sold: units(Side::Player), mult: t.mults() }));
+    rt.game.set_barter_view(Some(BarterView { merchant_caps: t.purse[Side::Container as usize], stock: t.stock, bought: units(Side::Container), sold: units(Side::Player), mult: t.mults(), plain_mult: t.plain_mults() }));
     apply_jip_barter_overrides(&mut active, rt, &mut sim);
 }
 
@@ -1517,6 +1801,23 @@ fn drop_takes_rounds(cmd: Command, asked: Option<Command>, coop: bool) -> bool {
     coop && (drop(cmd) || (cmd == Command::AmountOk && asked.is_some_and(drop)))
 }
 
+/// What [`apply_input`] asks of the rest of the game: the weapon in hand (a drop's loaded
+/// rounds, ammo chosen for it) and whether it is out, the players present and the Keep
+/// Chosen Ammo tweak.
+type InputGame<'w> = (
+    Option<ResMut<'w, crate::combat::Combat>>,
+    Option<Res<'w, crate::lobby::LobbyState>>,
+    Option<Res<'w, crate::tweaks::TweakSettings>>,
+    Option<Res<'w, crate::control::PlayerControl>>,
+    Option<Res<'w, CodemodDialogueHooks>>,
+);
+
+/// [`apply_input`]: the menus' commands, applied. The Pip-Boy's Ammo tab writes
+/// [`crate::combat::Combat`] there, so what draws from it in `PlaySet::Ui` runs after this
+/// and shows the ammo chosen in the same frame (tests/play_schedule.rs holds the order).
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct MenuCommands;
+
 #[allow(clippy::too_many_arguments)]
 fn apply_input(
     mut input: MessageReader<MenuInput>,
@@ -1531,7 +1832,7 @@ fn apply_input(
     (mut taken, mut stolen): (MessageWriter<crate::crime::ItemsTaken>, MessageWriter<crate::pickpocket::Pickpocketed>),
     mut held: ResMut<PromptKeys>,
     after: Option<Res<crate::after_combat::AfterCombat>>,
-    (combat, coop): (Option<Res<crate::combat::Combat>>, Option<Res<crate::lobby::LobbyState>>),
+    (mut combat, coop, tweaks, control, codemods): InputGame,
     (mut mobile_barter, mut normal_barter): (barter_touch::Commits, normal_touch::Commits),
     mut physical_meter:Query<&mut PhysicalMeterPaint>,
     tutorial: Option<Res<crate::tutorial_menu::TutorialView>>,
@@ -1579,14 +1880,16 @@ fn apply_input(
             continue;
         }
         let normal_token=if let Command::CommitNormalBarter(token)=cmd {Some(token)} else {None};
+        // #9718: pass &mut ScriptState so resolve can price through the Code Mod hook
+        // while still checking menu_allows internally.
         let commands = if let Command::CommitBarter(token) = cmd {
-            let Some(commands) = mobile_barter.resolve(token, m, &mut sim.world, script.as_deref()) else { continue };
+            let Some(commands) = mobile_barter.resolve(token, m, &mut sim.world, script.as_deref_mut()) else { continue };
             commands
         } else if let Command::CommitNormalBarter(token) = cmd {
-            let Some(commands) = normal_barter.resolve(token, m, &mut sim.world, script.as_deref()) else { continue };
+            let Some(commands) = normal_barter.resolve(token, m, &mut sim.world, script.as_deref_mut()) else { continue };
             commands
         } else { [Some(cmd), None] };
-        for cmd in commands.into_iter().flatten() {
+        for mut cmd in commands.into_iter().flatten() {
             let Some(m) = active.0.as_mut() else { return };
             // The player's tweak: the quantity to store with a companion stops at what it can
             // carry [design: docs/design/tweaks.md].
@@ -1596,6 +1899,11 @@ fn apply_input(
             // A teammate's Carry Weight, before every command that moves items: what the
             // player gives it stops there, tweak or not (#7067).
             if let (true, Mode::Container(c)) = (moves_items, m.mode) {
+                // Read again on AmountOk. A mod can change the rules under an open prompt.
+                if !refresh_container_rules(m, &sim.world, c, codemods.as_deref()) {
+                    m.quantity = None;
+                    cmd = Command::Close;
+                }
                 let cap = teammate_capacity(script.as_deref_mut(), &mut sim, c);
                 m.teammate_capacity = cap;
                 if matches!(cmd, Command::One | Command::Select(..)) {
@@ -1682,6 +1990,11 @@ fn apply_input(
             if let Some((w, prev)) = stashed {
                 crate::combat::unstash_magazine(&mut sim.world, w, prev);
             }
+            if let (Some(ammo), Some(c)) = (a.load_ammo, combat.as_deref_mut()) {
+                let keep = tweaks.as_deref().is_some_and(|t| t.keep_chosen_ammo);
+                let out = control.as_deref().is_some_and(|c| c.weapon_out);
+                c.load_chosen(ammo, out, keep, crate::combat::god_mode(), |a| crate::combat::player_count(&sim, Some(a)) > 0);
+            }
             let refreshed_rows = a.changed
                 || m.folder != folder_before
                 || matches!(
@@ -1704,6 +2017,9 @@ fn apply_input(
             if refreshed_rows {
                 if let Some(rt) = script.as_mut().and_then(|s| s.rt.as_mut()) {
                     sync_ysi_model(m, &mut rt.game);
+                    if m.trade.is_some() {
+                        price_barter_with_hook(m, rt, &mut sim);
+                    }
                 }
             }
             for mut paint in &mut physical_meter {paint.applied(cmd,quantity_before,m);}
@@ -1805,6 +2121,7 @@ fn apply_input(
                     next.set(PlayState::Playing);
                 } else if let Some(m) = active.0.take() {
                     // Over a conversation: it goes on (the drawing goes with the model).
+                    review_companion(&m, script.as_deref_mut(), &mut sim);
                     crate::script::engine_menu_closed_in_world(script.as_deref_mut(), Some(&mut sim), m.mode);
                 }
                 return;
@@ -1852,6 +2169,9 @@ pub(crate) fn note(m: &MenuModel) -> Option<String> {
     // A co-op trade: the line its module keeps (where the selected item's trade stands).
     if m.coop {
         return m.status.clone();
+    }
+    if m.refusal.is_some() {
+        return m.refusal.clone();
     }
     let refused = m.status.as_deref().filter(|s| s.ends_with("enough caps.") || s.starts_with("Cannot"));
     if let Some(s) = refused {
@@ -2208,6 +2528,8 @@ mod wheel_hold_tests {
         assert_eq!(run_qty_key(false, KeyCode::ArrowLeft), vec![Command::AmountStep(-1)]);
         assert_eq!(run_qty_key(false, KeyCode::ArrowRight), vec![Command::AmountStep(1)]);
         assert_eq!(run_qty_key(false, KeyCode::KeyA), vec![Command::AmountOk]);
+        assert_eq!(run_qty_key(false, KeyCode::PageUp), vec![Command::AmountStep(model::QUANTITY_JUMP)]);
+        assert_eq!(run_qty_key(false, KeyCode::PageDown), vec![Command::AmountStep(-model::QUANTITY_JUMP)]);
         assert!(run_qty_key(false, KeyCode::KeyD).is_empty());
 
         // Enabled (bUseWASDAsArrowKeys): arrows still step -1/+1, KeyA/KeyD also step -1/+1, and Enter/Space confirm.
@@ -2277,6 +2599,27 @@ mod wheel_hold_tests {
                 app.update();
                 assert_eq!(app.world().get::<Window>(id).unwrap().cursor_position(), Some(moved));
             }
+        }
+    }
+
+    /// Hidden while the view goes up to a terminal's own screen, the pointer is put in the
+    /// middle all the same: there it shows once the view has come.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_pointer_that_waits_for_a_terminals_screen_is_centred_unseen() {
+        use crate::terminal::{Page, Session, TerminalScreen, WorldScreen, WorldScreenState};
+        use fnv_sim::FormId;
+        for (there, moved) in [(false, true), (true, false)] {
+            let (mut app, id) = menu_release_app(1920, 1080, 1.0);
+            let page = Page::LockedOut(Default::default());
+            app.insert_resource(TerminalScreen(Some(Session { reference: FormId(1), base: FormId(2), page })))
+                .insert_resource(WorldScreen { enabled: true, state: WorldScreenState::On, there })
+                .add_systems(Update, |mut c: Single<&mut CursorOptions>| c.visible = false);
+            let before = app.world().get::<Window>(id).unwrap().physical_cursor_position();
+            app.update();
+            app.update();
+            let now = app.world().get::<Window>(id).unwrap().physical_cursor_position();
+            assert_eq!(now, if moved { Some(Vec2::new(960.0, 540.0)) } else { before });
         }
     }
 

@@ -2,8 +2,8 @@
 
 Clean-room description in plain language. Tags: **[documented]** cites a public source,
 **[observed]** was read from the owner's install (FNV 1.4.0.525) with `fnvtool`,
-**[hypothesis]** needs verification. Only §4's layout was captured in the running game
-(2026-11-06, marked there).
+**[hypothesis]** needs verification. §4's layout (2026-11-06) and §4b's times (2027-01-01)
+were captured in the running game, marked there.
 
 Code: `fnv_world::loadscreen` (records, choice), `nvf_play::loading` (the screen in the
 game), `nvf_play::loading_look` (its tip and emblem). Design: docs/design/loading-screen.md.
@@ -112,6 +112,20 @@ plugins`).
 To settle these: enter Goodsprings and the Prospector Saloon's neighbours many times in
 the original and count the screens (docs/spec-notes/layer4-captures.md style).
 
+### 3.1 A picture a script sets
+
+- `SetLoadScreenTexture screen path` changes an LSCR's picture, its ICON [documented: GECK
+  wiki, SetLoadScreenTexture]. Which screen is shown does not change [design].
+- NVForever reads the path as a screen comes up, so the last one set counts
+  (`nvf_play::loading`, `picture_path`) [design]. When the original reads it is not captured.
+- An empty path counts as none set: the record's picture [design]. A path with no file gives
+  a black screen with the tip and the emblem, as a record's missing picture does [design].
+- Loading a save starts a new run of the engine (docs/design/save-load.md). That run's screen
+  comes up before its scripts exist, so it shows the record's picture [design: a limit]; the
+  old run's screen, up until the new one takes over, shows the script's. The
+  main menu's and the credits' pictures are the records' too [design].
+- SetLoadScreenTypeTextRGB, the tip's colour, does not reach the screen [not built].
+
 ## 4. The layout
 
 [observed: frames of the original at 1280x720 and 1280x1024, 2026-11-06, private and not
@@ -172,15 +186,21 @@ Not built, though the original has them:
 
 - The picture stage: `meshes\interface\loading\loadinganim01.nif` (Background, Slide01/02,
   strips, Glare, brighten; sequences Forward, Backward, Left; the sounds
-  `UILoadScreenInitial` and `UILoadScreenMicroFiche01` in its text keys). Its motion is not
-  measured. So no picture comes in over about 0.6 s and there is no black screen with only
-  the emblem for a short load or the start of one: NVForever shows picture and emblem from
-  the screen's first frame.
-- Several tips for one load (`tile_slide`, `tip_text_01/02` in the file); not timed.
+  `UILoadScreenInitial` and `UILoadScreenMicroFiche01` in its text keys). No such motion was
+  seen: the picture stands still and is there at full brightness in one frame, with no
+  coming in over time (§4b) [observed 2027-01-01]. What plays the file's sequences is not
+  known. The Loading screen fade-in row (off by default) brings the screen up out of black
+  over 0.6 s instead [design, `docs/design/loading-screen.md`].
+- `tile_slide` and `tip_text_01/02` in the menu file; the one change of tip there is, is a
+  hard cut (§4b).
 - The objective, stats and level bar, and with them LSCT's other types, its font 2 and
   stats field. Orientation is read by no one (0 in the one LSCT).
 
 ## 4a. Not known
+
+- How a screen comes up for a load from the main menu or the pause menu's own list, and for
+  fast travel from the map (§4b measured none of them). NVForever treats them alike
+  [hypothesis].
 
 - LSCT types other than "tip" (no LSCR of the base game uses another).
 - The tile values while a screen is up: the capture's samples read -999, taken before or
@@ -193,9 +213,56 @@ Not built, though the original has them:
   (`nvf_play::script` `script_move`, #9289) [hypothesis: the Dunwich Building's vision of
   the past under Tale of Two Wastelands moves the player twice a few thousand units within
   one cell, one second apart, under an image-space flash, which suggests no screen;
-  observer check 9289-same-cell-moveto]. A move to another cell or worldspace, and a far
-  move outdoors, stays a travel behind the loading screen [design]. Moves of a step or
-  less have their own rule (#8915).
+  observer check 9289-same-cell-moveto]. As on a travel, furniture holding the player lets
+  go and the target is checked for a floor like any arrival (#9791) [design]. A move to
+  another cell or worldspace, and a far move outdoors, stays a travel behind the loading
+  screen [design]. Moves of a step or less have their own rule (#8915).
+
+## 4b. How a screen comes and goes
+
+[observed 2027-01-01: the original on Windows, 1280x720, 60 pictures a second, 28 loads in
+two runs and the single loads named below, #11297 and its pull request. Saving on travel and on doors was off; other work ran on the PC, so how long
+whole loads took is no reference.]
+
+| Load | Screen comes up | Screen goes | Black after it | The world comes back |
+|---|---|---|---|---|
+| Outside to outside (`cow`), 6 loads | the last view stands for 0.02-0.43 s, then picture, tip and emblem at full brightness in one frame; after 0.22-0.40 s a hard cut to a second picture and tip | in one frame | 0.03-0.05 s (once 0.43) | fades up evenly over 0.20-0.28 s, HUD included |
+| A save loaded from inside the game (`con_LoadGame`), 2 loads | the same; the second picture after 0.10 and 0.68 s | in one frame | 0.03 and 0.18 s | the same fade |
+| A save made in Doc Mitchell's house (GSDocMitchellHouse, no screen of its own), loaded there with `con_LoadGame`, 1 load | picture, tip and emblem, for about 0.3 s | - | black | the same fade |
+| A save loaded at start-up, before the main menu showed, 2 loads | no screen | - | not noted | the same fade |
+| Door into an interior, 9 loads, and 2 more: into Doc Mitchell's house and into the casino 0x000D7845, which a screen's location names | the emblem alone on black, no picture or tip, in a load of 32 s too; no emblem either in two short ones | in one frame | 0.82-1.03 s | at full brightness in one frame |
+| Door to the outside, its cell still loaded, 9 loads | no screen | - | 0.02-0.05 s | fades up over 0.25-0.28 s |
+
+The picture does not move or zoom; only the emblem turns. The screen itself does not fade.
+
+What NVForever does:
+
+- **Travelling into an interior** the emblem alone on black, whether the interior has a screen
+  of its own or not [observed for doors; hypothesis for a script's move and the console].
+  Two cases keep a picture [design]: a travel after a script's EnableLoadingMenu (a screen for
+  anywhere, §3); and, with the player's Location-specific loading screens on, an interior that
+  has screens of its own.
+- **A save, wherever it was made,** loads with picture and tip, and so does a start in the
+  world. §4's frames, from a save at Doc Mitchell's house, agree. Open: a save made in a cell
+  with a screen of its own, and a load from the main menu (observer check
+  11297-save-made-inside).
+- **A travel that ends outside and a save**: the second picture and tip take over once, 0.3 s
+  after the first came up [design: one number within the measured times; hypothesis for a save
+  made inside, whose one measured load was over by then]. It is another record with another
+  picture [design: how the original picks it is not known]. A load over sooner shows one
+  picture. While a save loads, two runs of the program follow each other
+  (docs/design/save-load.md); the new one goes on with the picture the old one came to, so there
+  is still one change. The screen over the way back to the main menu and the wait after New
+  Game's film keep their one picture [design].
+- **The world fades up** over 0.25 s after the same loads, out of black, HUD included; after a
+  travel into an interior it is there in one frame. The game goes on under the fade [design:
+  whether the original's does is not known].
+- **Not copied** [design]: the 0.8-1.0 s of black after a load into an interior, which looks
+  like the original's own loading, the last view standing still before a screen, and
+  a start-up load with no screen: ours shows one while it loads.
+- **Not built**: a door to the outside with no screen because its cells are still loaded.
+  NVForever drops them inside, so that door shows a screen (the Seamless doors row is the way
+  without one).
 
 ## 5. Behind the main menu
 

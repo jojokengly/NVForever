@@ -98,6 +98,12 @@ pub(crate) struct WinitAppRunnerState {
     >,
     /// time at which next tick is scheduled to run when `update_mode` is [`UpdateMode::Reactive`]
     scheduled_tick_start: Option<Instant>,
+    /// NVForever: see `lost_redraw`.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    lost_redraws: crate::lost_redraw::LostRedraws,
+    /// NVForever: when the redraw asked for in the continuous mode counts as lost.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    redraw_due: Option<Instant>,
 }
 
 impl WinitAppRunnerState {
@@ -125,6 +131,8 @@ impl WinitAppRunnerState {
             pending_modifiers: Vec::new(),
             windows_system_state,
             scheduled_tick_start: None,
+            lost_redraws: Default::default(),
+            redraw_due: None,
         }
     }
 
@@ -438,6 +446,8 @@ impl ApplicationHandler<WinitUserEvent> for WinitAppRunnerState {
                     }
                     WindowEvent::RedrawRequested => {
                         self.ran_update_since_last_redraw = false;
+                        self.lost_redraws.came();
+                        self.redraw_due = None;
 
                         // https://github.com/bevyengine/bevy/issues/17488
                         #[cfg(target_os = "windows")]
@@ -511,8 +521,23 @@ impl ApplicationHandler<WinitUserEvent> for WinitAppRunnerState {
                 })
             }
 
+            // NVForever: the redraw asked for did not come in time (`lost_redraw`).
+            let overdue = self.app_exit.is_none() && self.redraw_due.is_some_and(|due| due <= Instant::now());
+            if overdue {
+                self.redraw_due = None;
+                let (rescue, log) = self.lost_redraws.missed();
+                if let Some(count) = log {
+                    warn!("window: a redraw did not come within {} ms ({count} so far); going on without it", crate::lost_redraw::REDRAW_WAIT.as_millis());
+                }
+                self.wait_elapsed = true;
+                if rescue == crate::lost_redraw::Rescue::Update {
+                    self.ran_update_since_last_redraw = false;
+                }
+            }
+
             if self.app_exit.is_none()
                 && (self.startup_forced_updates > 0
+                    || overdue
                     || matches!(self.update_mode, UpdateMode::Reactive { .. })
                     || self.window_event_received
                     || headless_or_all_invisible())
@@ -529,13 +554,34 @@ impl ApplicationHandler<WinitUserEvent> for WinitAppRunnerState {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
-        // Drop windows while event loop is still active, before TLS destruction.
-        // Prevents panic on macOS when exiting from exclusive fullscreen.
-        WINIT_WINDOWS.with(|ww| ww.borrow_mut().windows.clear());
+        // NVForever: hold the windows until the render world is gone. `clear_all` waits for the
+        // render thread, and a window whose last reference goes there waits for this thread
+        // (winit drops it on the main queue on macOS): neither would end.
+        let windows = WINIT_WINDOWS.with_borrow_mut(|ww| {
+            (
+                core::mem::take(&mut ww.windows),
+                core::mem::take(&mut ww.nvf_to_drop),
+            )
+        });
 
         let world = self.world_mut();
         world.clear_all();
+
+        // Drop windows while event loop is still active, before TLS destruction.
+        // Prevents panic on macOS when exiting from exclusive fullscreen.
+        drop(windows);
     }
+}
+
+/// NVForever: whether every visible window is minimized (`lost_redraw`).
+fn all_minimized() -> bool {
+    WINIT_WINDOWS.with_borrow(|winit_windows| {
+        winit_windows
+            .windows
+            .iter()
+            .filter(|(_, w)| w.is_visible().unwrap_or(false))
+            .all(|(_, w)| w.is_minimized().unwrap_or(false))
+    })
 }
 
 impl WinitAppRunnerState {
@@ -715,10 +761,15 @@ impl WinitAppRunnerState {
                                 .any(|(_, w)| w.is_visible().unwrap_or(false))
                         });
 
-                        event_loop.set_control_flow(if visible {
-                            ControlFlow::Wait
-                        } else {
-                            ControlFlow::Poll
+                        // NVForever: on Windows the wait for the redraw has an end, but for a
+                        // minimized window, which gets none (`lost_redraw`).
+                        let due = (cfg!(target_os = "windows") && visible && !all_minimized())
+                            .then(|| Instant::now() + crate::lost_redraw::REDRAW_WAIT);
+                        self.redraw_due = due;
+                        event_loop.set_control_flow(match due {
+                            Some(due) => ControlFlow::WaitUntil(due),
+                            None if visible => ControlFlow::Wait,
+                            None => ControlFlow::Poll,
                         });
                     }
                     _ => {
@@ -727,11 +778,12 @@ impl WinitAppRunnerState {
                 }
 
                 // Trigger the next redraw to refresh the screen immediately if waiting
-                if let ControlFlow::Wait = event_loop.control_flow() {
+                if let ControlFlow::Wait | ControlFlow::WaitUntil(_) = event_loop.control_flow() {
                     self.redraw_requested = true;
                 }
             }
             UpdateMode::Reactive { wait, .. } => {
+                self.redraw_due = None;
                 // Set the next timeout, starting from the instant we were scheduled to begin
                 if self.wait_elapsed {
                     self.redraw_requested = true;
@@ -759,11 +811,14 @@ impl WinitAppRunnerState {
         }
 
         if self.redraw_requested && self.lifecycle != AppLifecycle::Suspended {
-            WINIT_WINDOWS.with_borrow(|winit_windows| {
-                for window in winit_windows.windows.values() {
-                    window.request_redraw();
-                }
-            });
+            // NVForever: `lost_redraw::lose_redraws` drops some requests, for tests.
+            if !crate::lost_redraw::take_lost() {
+                WINIT_WINDOWS.with_borrow(|winit_windows| {
+                    for window in winit_windows.windows.values() {
+                        window.request_redraw();
+                    }
+                });
+            }
             self.redraw_requested = false;
         }
 

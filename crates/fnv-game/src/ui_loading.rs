@@ -53,6 +53,7 @@ fn headless_hud(game: &mut Game<'_>) {
         sneak: None, sneak_warning: false,
         prompt_key: None,
         prompt_verb: None,
+        target_crime: false,
         frame: Default::default(),
     };
     let shown = Shown { root: true, corners: true, reticle: true, ..Default::default() };
@@ -143,6 +144,76 @@ pub fn sync(game: &mut Game<'_>, paused: bool, main_menu: bool) -> LifetimeRepor
         open.insert(menus::VATS);
     }
     sync_open(game, open, true)
+}
+
+/// `screen()`'s size and `resolutionconverter` for one way of drawing the tree.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ScreenView {
+    pub width: f64,
+    pub height: f64,
+    pub converter: f64,
+}
+
+impl ScreenView {
+    /// Write the three traits; whether one changed.
+    pub fn write(&self, ui: &mut Ui) -> bool {
+        let screen = ui.screen();
+        let mut changed = false;
+        for (name, v) in [("width", self.width), ("height", self.height), ("resolutionconverter", self.converter)] {
+            changed |= ui.tile(screen).get(name).map(Value::num) != Some(v);
+            ui.set_trait(screen, name, Value::Num(v));
+        }
+        changed
+    }
+}
+
+/// `screen()`'s two views, kept by the engine at each of its writes: the menus' interface units,
+/// for the menus it draws from their files (`nvf_play::tiles::interface_menu_up`), and the HUD's,
+/// while none of them is up. They differ at a HUD scale other than 100 % [design: menu-xml.md §4.2].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MenuScreen {
+    pub menu: ScreenView,
+    pub hud: ScreenView,
+    /// The codes of the menus `menu` is for.
+    pub menus: Vec<u16>,
+    /// The menus' view was written since this frame's HUD writes, which showed the HUD: it is
+    /// still on screen, laid out for its own view.
+    pub over_hud: bool,
+}
+
+/// The menu `code` opens in the middle of a frame: `screen()` in the menus' units now, not from
+/// the engine's next frame on, so what its open callbacks read and its first drawing are
+/// laid out as the frames after it are [design, #9909]. Nothing for a menu the engine draws by
+/// hand, while the VATS screen holds `screen()`, and headless.
+pub fn raise_menu_screen(game: &mut Game<'_>, code: u16) {
+    if game.ui_vats {
+        return;
+    }
+    let Some(screen) = game.ui_extra.menu_screen.as_mut().filter(|s| s.menus.contains(&code)) else { return };
+    if screen.menu.write(&mut game.ui_tree) {
+        screen.over_hud = true;
+        game.ui_tree.update_values();
+    }
+}
+
+/// A menu or conversation closed: when it opened in this same frame and no other menu of the
+/// kind is up, the HUD never went, so `screen()` is the HUD's again ([`raise_menu_screen`]
+/// taken back) [design, #9909]. A menu that was up when the frame began keeps its units
+/// until the engine's next write, for its last drawing.
+pub(crate) fn lower_menu_screen(game: &mut Game<'_>) {
+    if game.ui_vats || game.ui_lifetime.start_open {
+        return;
+    }
+    let dialogue = game.dialogue.as_ref().map(|_| menus::DIALOGUE);
+    let up = [game.menu, game.menu_under, game.ui_prompt, dialogue];
+    let Some(screen) = game.ui_extra.menu_screen.as_mut().filter(|s| s.over_hud) else { return };
+    if up.into_iter().flatten().any(|code| screen.menus.contains(&code)) {
+        return;
+    }
+    screen.over_hud = false;
+    if screen.hud.write(&mut game.ui_tree) {
+        game.ui_tree.update_values();
+    }
 }
 
 /// [design] Load an item menu before its synchronous open callbacks inspect the tree.
@@ -312,11 +383,11 @@ impl Source for UiFiles {
 
 /// The text of the game setting `name` for the engine's own menus that stand in for menu
 /// files (the tutorial menu, the lockpick menu): what `&-name;` reads in the tree, the load
-/// order's string setting over NVForever's labels (`fnv_ui::strings::BUILT_IN`), or the
-/// label alone before the menu files are read; empty for a name in neither
+/// order's string setting over NVForever's labels (`fnv_ui::strings::BUILT_IN`, in the
+/// language chosen), or the label alone before the menu files are read; empty for a name in neither
 /// (menu-xml.md §2.4, task T10).
 pub fn game_string(game: &Game<'_>, name: &str) -> String {
-    game.ui_files.as_deref().and_then(|f| f.game_string(name)).or_else(|| fnv_ui::strings::built_in(name).map(str::to_owned)).unwrap_or_default()
+    game.ui_files.as_deref().and_then(|f| f.game_string(name)).or_else(|| fnv_ui::strings::shown(name).map(str::to_owned)).unwrap_or_default()
 }
 
 #[derive(Default)]
@@ -337,51 +408,11 @@ impl LoadReport {
     }
 }
 
-/// Temporary NVForever [design] compatibility exception while Depth Resolve is
-/// unavailable. Keep the HUD prefab's layout by skipping the exact override
-/// (menu-xml.md §11).
-fn keep_modern_minimap_on_hud(ui: &mut Ui) {
-    if fnv_script::vm::plugin_version("Depth Resolve").is_some() {
-        return;
-    }
-
-    for decision in &mut ui.uio.decisions {
-        if decision.enabled && is_realtime_minimap_override(&decision.entry) {
-            decision.enabled = false;
-            decision.reason = REALTIME_WITHHELD.into();
-        }
-    }
-}
-
-/// Why [`keep_modern_minimap_on_hud`] withheld Realtime Pip-Boy Map's override.
-const REALTIME_WITHHELD: &str = "Depth Resolve unavailable for Realtime Pip-Boy Map";
-
-/// Realtime Pip-Boy Map's UIO entry over Modern Minimap's HUD window.
-fn is_realtime_minimap_override(entry: &fnv_ui::uio::Entry) -> bool {
-    entry.include == r"stentorious\realtimepipboymap\modernminimap.xml"
-        && matches!(&entry.target, fnv_ui::uio::Target::Prefab(path) if path == r"menus\prefabs\stentorious\modernminimap\main.xml")
-        && entry.tile.as_deref() == Some("modernminimap")
-}
-
-/// Whether this tree withheld Realtime Pip-Boy Map's override of Modern Minimap's window
-/// ([`keep_modern_minimap_on_hud`]). The mod's Script Runner file then stays unrun
-/// (`crate::script_runner`): it is written for that override, which moves the window off
-/// screen as the Pip-Boy's render source, and without it its HUD writes break the minimap
-/// itself: `_ToggleUpdate` 0 hides both map pictures, and `_BackgroundPad` 192 grows the
-/// window's background into a large dark box [documented: Realtime Pip-Boy Map,
-/// `NVSE\plugins\scripts\ln_RealtimePipBoyMap.txt` lines 8 and 116-118; Modern Minimap -
-/// ESPless `main.xml` `MapRender`/`WorldMap` `visible` and `Background`; no DLL or source
-/// code consulted] [design].
-pub fn realtime_pip_boy_map_withheld(ui: &Ui) -> bool {
-    ui.uio.decisions.iter().any(|d| !d.enabled && d.reason == REALTIME_WITHHELD && is_realtime_minimap_override(&d.entry))
-}
-
 pub fn load(game: &mut Game<'_>, files: Box<dyn Source + Send + Sync>, paths: impl IntoIterator<Item = String>) -> LoadReport {
     let mut ui = Ui::new();
     let texts = game.ui_player_text();
     ui.set_player_text(texts.each_ref().map(String::as_str));
     ui.configure_uio(files.as_ref(), |name| game.data.load_order.iter().any(|p| p.eq_ignore_ascii_case(name)));
-    keep_modern_minimap_on_hud(&mut ui);
     if !ui.load_globals(files.as_ref()) {
         ui.warnings.push("menus\\globals.xml: not found".into());
     }

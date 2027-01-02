@@ -1,0 +1,88 @@
+{
+  "schema": "nvf.nvse.probe.catalog/1",
+  "catalog_id": "fix-base-copy-facegen-from-20261229",
+  "description": "Clean-room live FNV 1.4.0.525 probe for BaseCopyFaceGenFrom validation, return values, and copied traits.",
+  "game_version": "Fallout: New Vegas 1.4.0.525 (040020D0)",
+  "xnvse_version": "6.4.9",
+  "official_masters": [
+    "FalloutNV.esm",
+    "DeadMoney.esm",
+    "HonestHearts.esm",
+    "OldWorldBlues.esm",
+    "LonesomeRoad.esm",
+    "GunRunnersArsenal.esm",
+    "CaravanPack.esm",
+    "ClassicPack.esm",
+    "MercenaryPack.esm",
+    "TribalPack.esm"
+  ],
+  "extender_versions": {
+    "jip_nvse.dll": "57.30",
+    "ShowOffNVSE.dll": "184"
+  },
+  "batches": [
+    {
+      "id": "fix_base_copy_facegen_from_20261229",
+      "title": "BaseCopyFaceGenFrom validation and copied traits",
+      "extender": "xNVSE 6.4.9 + JIP LN 57.30 + ShowOffNVSE 184",
+      "required_plugins": [
+        "jip_nvse.dll",
+        "ShowOffNVSE.dll"
+      ],
+      "probes": [
+        {
+          "id": "fix_bcfg_01_basecopyfacegenfrom",
+          "bucket": "unlisted_facegen",
+          "extender": "xNVSE 6.4.9 + JIP LN 57.30 + ShowOffNVSE 184",
+          "required_plugins": [
+            "jip_nvse.dll",
+            "ShowOffNVSE.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": true,
+          "requires_fixture": null,
+          "requires_isolated_staging": true,
+          "spec_file": "docs/spec-notes/ext-unlisted-rest.md",
+          "spec_line": 634,
+          "functions_tested": [
+            "BaseCopyFaceGenFrom"
+          ],
+          "claim": "Verify BaseCopyFaceGenFrom return values (valid, same, non-NPC, null) and copied traits (race, hair, eyes vs unchanged sex and inventory).",
+          "expected": "Returns 1 for NPC/NPC and same-NPC, 0 for non-NPC or null; copies race/hair/eyes without changing GetIsSex or inventory.",
+          "script_lines": [
+            "ref rDocB = GetFormFromMod \"FalloutNV.esm\" \"104C0C\"",
+            "ref rSunB = GetFormFromMod \"FalloutNV.esm\" \"104E84\"",
+            "ref rCaps = GetFormFromMod \"FalloutNV.esm\" \"F\"",
+            "ref rNull = 0",
+            "ref cDoc = TempCloneForm rDocB",
+            "ref rRef = Player.PlaceAtMe cDoc 1 150 0",
+            "rRef.SetRestrained 1",
+            "int iSex0 = rRef.GetIsSex Female",
+            "int iRaceEq0 = ((GetRace cDoc) == (GetRace rSunB))",
+            "int iHairEq0 = ((GetHair cDoc) == (GetHair rSunB))",
+            "int iEyesEq0 = ((GetEyes cDoc) == (GetEyes rSunB))",
+            "int iItems0 = rRef.GetNumItems",
+            "int iRes = BaseCopyFaceGenFrom cDoc rSunB",
+            "int iSex1 = rRef.GetIsSex Female",
+            "int iRaceEq1 = ((GetRace cDoc) == (GetRace rSunB))",
+            "int iHairEq1 = ((GetHair cDoc) == (GetHair rSunB))",
+            "int iEyesEq1 = ((GetEyes cDoc) == (GetEyes rSunB))",
+            "int iItems1 = rRef.GetNumItems",
+            "int iSame = BaseCopyFaceGenFrom cDoc cDoc",
+            "int iBad1 = BaseCopyFaceGenFrom rCaps rSunB",
+            "int iBad2 = BaseCopyFaceGenFrom cDoc rCaps",
+            "int iBadZ = BaseCopyFaceGenFrom rNull rSunB",
+            "rRef.Disable",
+            "rRef.MarkForDelete",
+            "string_var sA = sv_Construct \"r=%.0f,s=%.0f,b=%.0f/%.0f/%.0f\" iRes iSame iBad1 iBad2 iBadZ",
+            "string_var sB = sv_Construct \"sex=%.0f->%.0f|rc=%.0f->%.0f|hr=%.0f->%.0f|ey=%.0f->%.0f|it=%.0f->%.0f\" iSex0 iSex1 iRaceEq0 iRaceEq1 iHairEq0 iHairEq1 iEyesEq0 iEyesEq1 iItems0 iItems1",
+            "PrintToConsole \"PROBE|fix_bcfg_01_basecopyfacegenfrom|%z|%z\" sA sB",
+            "sv_Destruct sA",
+            "sv_Destruct sB"
+          ]
+        }
+      ]
+    }
+  ]
+}

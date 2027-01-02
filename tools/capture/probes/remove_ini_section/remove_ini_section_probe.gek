@@ -1,0 +1,11 @@
+Begin Function {}
+if Player.AuxVarGetFlt "*remsec_done"
+  return
+endif
+Player.AuxVarSetFlt "*remsec_done" 1
+int iAbs = RemoveINISection "AbsentSec" "nvf_remsec_probe.ini"
+int iNoF = RemoveINISection "TargetSec" "nvf_remsec_absent_file.ini"
+int iHit = RemoveINISection "targetsec" "nvf_remsec_probe.ini"
+PrintToConsole "PROBE|remove_ini_section|abs=%.0f,nof=%.0f,hit=%.0f" iAbs iNoF iHit
+PrintToConsole "REMSEC_DONE"
+End

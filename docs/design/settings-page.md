@@ -2,7 +2,7 @@
 
 The pause menu's settings page (`engine/nvf-play/src/pause.rs`) shows every registered
 setting (`engine/nvf-play/src/settings.rs`) and the controls of
-`engine/nvf-play/src/bindings.rs`. Since #1953 it shows them in eight tabs (seven until NVF Features, 2026-11-15) with headings,
+`engine/nvf-play/src/bindings.rs`. Since #1953 it shows them in nine tabs (seven until NVF Features, 2026-11-15; Co-op, 2026-12-23) with headings,
 from a table that only says where each row is drawn. This note is the page's model; the
 code's module notes say the same at their own level.
 
@@ -25,7 +25,19 @@ one is broken. Read §1–§4 for how the page works.
    category (heading) and its position. A row the table does not name falls to its group's
    tab with no heading (and a Tweaks row to the group Other); the layout tests list every
    row there is (`KNOWN`), so a new row fails them until it is placed.
-2. **Tabs**: Gameplay, Display, Audio, Controls, Graphics, NVF Features, Tweaks, Debug.
+   **Then write the launcher's defaults again** (#9903), also after changing a row's words,
+   choices, steps or default: the launcher shows a fresh install's page from
+   `crates/nvf-settings-layout/default-menu.json`, generated from the registry. In `engine/`,
+   with the environment variable `NVF_WRITE_DEFAULT_MENU=1`:
+   `cargo test --release --locked -p nvforever --lib default_menu`. The same test without the
+   variable fails while the file is not the registry's. A default the game takes from the PC,
+   its files or the player's answer is named in `defaults::LEFT_OUT` with the reason the
+   launcher shows.
+2. **Tabs**: Gameplay, Display, Audio, Controls, Graphics, Co-op, NVF Features, Tweaks, Debug.
+   Which one [design: owner 2026-12-23, #9746]: a row a player would change for looks, comfort
+   or speed stands on the tab of what it changes. A row that only makes the game look broken
+   when it is off (lip sync, head tracking) stands on Debug, which the launcher does not show.
+   What only a co-op game uses is on Co-op.
    [design, #7445] When Code Mod packages are discovered, Code Mods appears after Debug.
    It lists player-wide asset limits, Legacy glTF import and shader limits before the package rows.
    Its package-driven rows use `config.toml` and `codemods.ini` (§5 and §8.9 of
@@ -35,7 +47,9 @@ one is broken. Read §1–§4 for how the page works.
    detail and distance). No Graphics row or preset touches a Display row.
 3. **NVF Features** holds only what the owner named (`NVF_FEATURES_KEYS`: Advanced Movement,
    Grass Fires, Quick Loot, Light Campfires: owner 2026-11-28, #4885; Poker tables and Pip-Boy glance:
-   owner 2026-11-27; Third-person body motion: owner 2026-12-07, #6536). A bigger gameplay
+   owner 2026-11-27, the glance's two sizes and NPC diagonal movement: owner 2026-12-23, #9746;
+   Third-person body motion: owner 2026-12-07, #6536, and Sprint AP cost in combat only
+   (`sprint-ap-combat-only`, maintainer approval 2026-12-28, #10465)). A bigger gameplay
    change is *offered* to the owner for that tab; never put a row there without the
    owner's word (`settings_layout::check` refuses another key).
 4. **Within a category**: the main switch first; a row that only matters with another right
@@ -113,7 +127,8 @@ from the INI once through `nvf_play::settings::setup_rows_only` and lets the fil
 never writes it. Its switches given on the command line win as in any measured run. Which
 rows it leaves out and why: `BENCHMARK_ABSENT` and docs/design/benchmark-mode.md, "Stored
 settings". A row added to the Graphics or Display tab is read by such a run unless it is
-added to that list; the test that keeps the list says which. The Frame rate counter rows are
+added to that list; the test that keeps the list says which. (One row of another tab is read
+too, Debug's Deferred present: `BENCHMARK_ELSEWHERE`.) The Frame rate counter rows are
 on it: every benchmark draws its own overlay, the frame rate row and graph, whatever they
 say [design: #5086] (benchmark-mode.md, "Overlay").
 
@@ -121,10 +136,12 @@ say [design: #5086] (benchmark-mode.md, "Overlay").
 
 **Since the menu overhaul (2026-11-15)** the table is `SECTIONS` (`crates/nvf-settings-layout`
 since 2026-11-16, shared with the launcher) and the
-tables below are its earlier state, kept for #1953's history. Eight tabs: **Gameplay,
-Display, Audio, Controls, Graphics, NVF Features, Tweaks, Debug**, each a run of categories
+tables below are its earlier state, kept for #1953's history. Nine tabs: **Gameplay,
+Display, Audio, Controls, Graphics, Co-op, NVF Features, Tweaks, Debug**, each a run of categories
 in the owner's order (`dev` plan of 2026-11-15; `docs/settings-reference.md` lists every row
-in it). What a category is on the page:
+in it). What a category is on the page
+(the tidy-up of 2026-12-23, #9746, moved rows between tabs and made Co-op and Gameplay's Rules;
+it changed no key, default or saved value):
 
 - its heading takes a line and the keys can choose it ([`settings_view::RowId::Heading`]):
   Enter, A or a click open or close it, Left closes, Right opens; Page Up/Down go from
@@ -187,7 +204,7 @@ Audio and Controls, observed in the original's pause menu, 2026-11-09].
 | Gameplay | Combat | `localized-dt-dr` (#3843) |
 | Gameplay | Menus | `quantity-select-short-keys` (#3799), `restart-prompt` (#5091) |
 | Gameplay | Dialogue | `menu-pause`, `dialogue-goodbye-hint`, `dialogue-look`, `dialogue-recentre`, `dialogue-zoom`, `dialogue-free-camera`, `lip-sync` |
-| Gameplay | Camera | `detached-camera`, `detached-camera-sneak`, `detached-camera-weapon-out`, `detached-camera-idles`, `detached-camera-lean`, `detached-camera-turn`, `detached-camera-face-turn`, `holstered-camera`, `holstered-camera-x`, `holstered-camera-z`, `aim-shoulder-camera`, `aim-shoulder-camera-x`, `aim-shoulder-camera-z`, `aim-shoulder-camera-distance`, `vanity-camera-key`, `vanity-camera-swing-x`, `vanity-camera-swing-y`, `vanity-camera-distance`, `true-iron-sights`, `first-person-body`, `weapon-lower`, `gore-shake`, `field-of-view`, `viewmodel-field-of-view` |
+| Gameplay | Camera | `detached-camera`, `detached-camera-sneak`, `detached-camera-weapon-out`, `detached-camera-idles`, `detached-camera-lean`, `detached-camera-turn`, `detached-camera-face-turn`, `holstered-camera`, `holstered-camera-x`, `holstered-camera-z`, `aim-shoulder-camera`, `aim-shoulder-camera-x`, `aim-shoulder-camera-z`, `aim-shoulder-camera-distance`, `vanity-camera-key`, `vanity-camera-swing-x`, `vanity-camera-swing-y`, `vanity-camera-distance`, `true-iron-sights`, `first-person-body`, `weapon-lower`, `camera-recoil` (off by default; `advanced-recoil` is greyed while it is off), `gore-shake`, `field-of-view`, `viewmodel-field-of-view` |
 | Gameplay | World | `grass-fire` (#2662), `sound-cover` (#2688) |
 | Display | Screen | `resolution`, `borderless`, `monitor`, `display-sync`, `frame-cap`, `physics-rate`, `ui-scale`, `menu-scale` |
 | Display | Interface | `hud-colour`, `hud-red`, `hud-green`, `hud-blue`, `pipboy-colour`, `pipboy-red`, `pipboy-green`, `pipboy-blue`, `language`, `dynamic-crosshair`, `crosshair-style`, `sneak-gauges`, `location-load-screens` (#3844) |
@@ -195,7 +212,7 @@ Audio and Controls, observed in the original's pause menu, 2026-11-09].
 | Audio | (none) | `volume-master`, `volume-music`, `volume-footstep`, `volume-voice`, `volume-effects`, `volume-radio`, `music`, `voice`, `reverb`, `voice-reverb`, `sound-occlusion` |
 | Controls | (none) | the Controls tab's own rows (§4), then `button-style`, `aim-assist`, `aim-slowdown`, `aim-lock` |
 | NVF Features | Advanced Movement | `advanced-movement` (the Global Toggle), `movement-weight` (a dropdown, 25-100 %) |
-| NVF Features | Gameplay (after an empty line) | `movement-inertia`, `weapon-handling`, `advanced-recoil`, `sprint` (#3000; not greyed under the Global Toggle, as its neighbours; its binding at the end of Controls › Movement, unbound by default and greyed while off; Run keeps Left Shift, the maintainer's decision on #3002), `poker-tables`, `PipBoyGlance` (the owner's word, 2026-11-27) |
+| NVF Features | Gameplay (after an empty line) | `movement-inertia`, `weapon-handling`, `advanced-recoil`, `sprint` (#3000; not greyed under the Global Toggle, as its neighbours; its binding at the end of Controls › Movement, unbound by default and greyed while off; Run keeps Left Shift, the maintainer's decision on #3002), `sprint-ap-combat-only` (off by default, #10465), `poker-tables`, `PipBoyGlance` (the owner's word, 2026-11-27), `real-terminals` (#10281; moved here from Gameplay › Camera, the owner 2026-12-28, #10519) |
 | NVF Features | Visual Only (after an empty line) | `weapon-inertia`, `animation-smoothing`, `camera-motion` (player-body.md §1.4a.3), then Third-person body motion (owner 2026-12-07, #6536, off by default): `third-person-motion` (its main switch), `third-person-head-look` (a list Off, Always, While moving), `third-person-diagonal`, `third-person-lean`, `third-person-lag`, `third-person-turn-sway`, `third-person-head-bob`, `third-person-interior-drop` (each greyed while the main switch is off) |
 | Graphics | Quality | `quality` (#1966; only when the install has its preset files: docs/spec-notes/quality-presets.md) |
 | Graphics | Picture | `enhanced` (#1966; removed by the overhaul), `grade`, `sun-shadows`, `upscaler`, `upscaler-quality`, `dlss-model`, `fsr-library`, `frame-generation`, `frame-generation-frames`, `anti-aliasing`, `latency-reduction`, `shadow-filter`, `ambient-occlusion`, `fine-shadows`, `cloud-shadows` (#2670), `terrain-shadows` (#2671), `light-shadows`, `bloom`, `glow`, `eye-adaptation`, `neon-glow`, `sharpen`, `anisotropic`, `terrain-height-blend` (#2550), `terrain-anti-tiling` (#2551), `terrain-parallax` (#3322; under Detail and Distance after `terrain-anti-tiling`, greyed while `authored-materials` is off), `terrain-parallax-depth` (#7342; right after it), `terrain-parallax-contrast` (#7403; right after the depth, greyed as it is), `light-shafts`, `heat-haze`, `desert-haze` (#2675; under Lighting and Effects since the overhaul), `aerial-perspective` (#2993, after `desert-haze`), `night-sky-detail` (#2995, after `aerial-perspective`), `water-reflections`, `water-mirror`, `smooth-terrain` (#2149) |
@@ -217,8 +234,10 @@ matching `KNOWN` in `engine/nvf-play/src/settings_layout.rs` and the per-row ent
 `docs/settings-reference.md` (checked without building the engine by
 `tools/smoke/tests/test_settings_count.py`, and against `SECTIONS` by
 `settings_layout.rs::the_table_names_each_key_once_in_one_of_the_tabs`). The default-off
-`child-world-door-handoff` switch follows `sneak-bounding-box` in Gameplay › Game (#4286).
+`child-world-door-handoff` switch (#4286) is on Debug since #9746.
 The default-off `menu-list-virtualization` row is included in `KNOWN` and shown under Tweaks › Menus › Pip-Boy Items.
+The default-100% `sprint-speed-scale` slider is included in `KNOWN`, shown under Tweaks › Gameplay › Movement and Jumping, and greyed while Sprint or the Global Toggle is off.
+The default-off `native-mcm` row is included in `KNOWN`, shown under Display › Interface in both the pause menu and the launcher, persisted as `[UI] NativeMCM` (preserving existing INI files), and takes effect at the next start.
 Beyond the #1953
 table above, added rows include #1966's `quality`, the overhaul's `menu-font` (#1966's `enhanced` is gone),
 #2014's nine `fps-counter-*` rows, #2242's `fps-counter-upscaling`, #5092's `fps-counter-version` (after it, not greyed: the text overlay follows it too), #2317's
@@ -234,11 +253,12 @@ row), #3569's `difficulty-player-damage`, `difficulty-npc-damage` and `difficult
 rows (Tweaks › Quality of Life › Flashlight), #3348's `hdr-output` (Display › Screen,
 after `resolution`: a list, so before the switch `borderless`), #3783's `occlusion-culling`
 (Detail and Distance, after `mesh-terrain-blend`; read at the next start), #3776's
-`decal-limit` (Graphics › Detail and Distance, after `smooth-terrain`), #3780's
+`decal-limit` (Graphics › Detail and Distance, after `smooth-terrain`), #9463's `near-dust`
+(Lighting and Effects, after `cloud-height`; a list, High by default), #3780's
 `texture-size` (Detail and Distance, before `anisotropic`; read at the next start),
 `texture-streaming` (right after `texture-size`; a switch, read at the next start, on by
 default since #8266; not a benchmark's), #3843's
-`localized-dt-dr` (Gameplay › Combat), `physical-pbr` (Lighting and Effects, after
+`localized-dt-dr` (Gameplay › Rules since #9746), `physical-pbr` (Lighting and Effects, after
 `night-sky-detail`; read at the next start), `subsurface-scattering` (after
 `physical-pbr`; read at the next start), `ssgi` (after `subsurface-scattering`), #3009's ray-traced rows
 `rt-bounce-light`, `rt-bounce-light-outdoors`, `rt-bounce-look` and `rt-lamp-shadows`
@@ -274,7 +294,7 @@ each other (a rebind swaps them, whatever the Duplicate Binds tweak says) [desig
 1. Each section takes the rows of its keys that are registered; a missing optional row
    (lip sync without lip data, the draw distances without `DrawDistances`, …) is left
    out, a section left with none is dropped.
-2. The eight standard tabs are always present, including empty tabs. Code Mods appears
+2. The nine standard tabs are always present, including empty tabs. Code Mods appears
    after Debug when packages are discovered.
 3. **A row the table does not name** keeps the group it registered with as its tab, with
    no heading, after the tab's named rows, in registry order. A group that is none of the
@@ -296,7 +316,7 @@ registrations nor `resolve_layout`'s interface change for it.
 ### Android mobile organization
 
 [design] Android uses the same dynamic settings page, adding **Mobile** after Controls.
-Desktop keeps its eight tabs and existing placements. This changes presentation only:
+Desktop keeps its nine tabs and existing placements. This changes presentation only:
 the settings retain their registration order, keys, callbacks, saved values and defaults.
 Missing optional rows and empty headings stay omitted. Search, Changed,
 keyboard/controller navigation and row identity use the existing page implementation.
@@ -491,7 +511,7 @@ does not write that over the stored choice (`KeptRows`); the log says `settings:
 Download DLSS... (an action; nothing kept)`, or `... not taken` where it is not offered. The
 test aids name it `upscaler=Download DLSS...`. The dialog and its test aid
 `NVF_PLAY_TEST_DLSS_DOWNLOAD` are described in docs/dlss.md and
-`engine/nvforever/src/dlss_download/`.
+`engine/nvf-platform/src/dlss_download/`.
 
 **A list that took over from an older row** [design: #2198's play-test]: the Upscaler and
 Upscaling mode rows replaced the one `fsr-upscaling` row. `set_older_key` lets a list read
@@ -519,6 +539,14 @@ its values are none of the named colours (an INI's, a test aid's). `hud-colour=C
 the INI keeps the choice; the six channel keys keep the values; there is no new key.
 Defaults loads the start's text (`Amber`) and so leaves Custom. A hidden slider keeps its
 key: the INI and a test aid (`pipboy-red=0.2`) set it as before.
+
+The pause screen's picture follows the HUD's colour too (#7674, `pause::screen_tint`). It is
+not pure amber: its mean colour in linear light is 1 : 0.62 : 0.30, where amber (255, 182, 66)
+is 1 : 0.47 : 0.05 [observed: `textures\interface\pause\pausescreen01.dds` of the
+installed game, 2026-12-31, all texels of the largest level decoded and averaged by a Python
+script of our own]. Read as amber over grey that is 71 % amber by its green and 74 % by its
+blue, so the tint takes it as 72 % and swaps only that part for the HUD's colour [design]:
+a strong HUD colour leaves some of the grey, a pale one gives a pale picture, not a purple one.
 
 ## 6. The search (#1953 point 5; always shown, #6625)
 
@@ -679,7 +707,7 @@ pointer onto the middle of what was drawn for `search` or `search-field` (both t
 Wait menu's aid). The existing aids keep their grammar and their log lines. The new lines:
 
 ```text
-settings layout: tabs Gameplay, Display, Audio, Controls, Graphics, Tweaks, Debug
+settings layout: tabs Gameplay, Display, Audio, Controls, Graphics, Co-op, NVF Features, Tweaks, Debug
 settings layout: menu-pause -> Gameplay > Dialogue
 settings layout: 87 row(s) in 7 tab(s), 0 not in the table
 pause menu: tab Display; selected resolution
@@ -692,7 +720,7 @@ pause menu: inspect: window 12 lines, 12 drawn
 pause menu: settings window of 12 lines
 pause menu: settings list 1101 wide from 90 in a view 1707 wide, band 60-1257
 settings: 103 notes checked, 0 over the budget (200 characters)
-settings: 103 notes checked, 0 over the budget (200 characters, two lines)
+settings: 103 notes checked, 0 over the budget (200 characters, two lines; language en)
 settings: 103 rows laid out, 0 cut to fit (a list 1036 units wide in a 16:9 view)
 pause menu: the keys in the search box
 pause menu: search open
@@ -745,7 +773,7 @@ units wide and a two-line note at 16:9 may take three or four).
 
 [design: #5091] A row read once when the game starts (`settings::set_applies_at_start`;
 its note says "next start" or "restart") changes nothing in the running game. With the
-Gameplay › Menus row **Offer a restart after changes** on (`restart-prompt`, off by
+Display › Interface row **Offer a restart after changes** on (`restart-prompt`, off by
 default), leaving the page after changing such a row asks once, over the pause menu's
 column or the main menu, in a form over the menu (`FormOver`):
 
@@ -768,7 +796,7 @@ never the game folder. Code and tests: `engine/nvf-play/src/pause/restart_prompt
 ## Performance usage availability (#2249)
 
 [design, #2249: `engine/nvforever/src/perf_overlay/{usage,readings,mod}.rs`,
-`engine/nvforever/src/settings.rs`] The existing switches and defaults stay the same.
+`engine/nvf-platform/src/settings.rs`] The existing switches and defaults stay the same.
 CPU and GPU rows each say **Not available** when their reading is missing, including
 while an initial rate awaits its second sample. A CPU row can still show the game's
 cores when the machine reading is missing. These are NVForever's own words; the new

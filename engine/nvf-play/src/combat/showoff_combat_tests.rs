@@ -498,3 +498,191 @@ fn showoff_on_fire_weapon_engine_dispatch_and_same_frame_force_jam() {
     assert!(!app.world().resource::<Combat>().cycle.as_ref().unwrap().jammed());
     assert_eq!(app.world().resource::<WeaponAnim>().jams, 1);
 }
+
+/// The body's own put-away reaches `ShowOff:OnWeaponHolster` with the weapon equipped, so
+/// the handlers run with the world in place (#10037).
+#[test]
+fn the_bodys_holster_gives_the_equipped_weapon() {
+    let mut app = bridge_app();
+    run_nvse(
+        &mut app,
+        "SetEventHandler \"ShowOff:OnWeaponHolster\" (Begin Function {ref rW}\n\
+           PlayerREF.AuxVarSetFlt \"*holster\" (rW == ShowOffPistol) -1\n\
+           PlayerREF.AuxVarSetFlt \"*rounds\" (PlayerREF.GetItemCount TestAmmo10mm) -1\n\
+         End)",
+    );
+    step_app(&mut app, 0.05);
+    assert_eq!(nvse_num(&mut app, "PlayerREF.AuxVarSize \"*holster\""), 0.0);
+    app.world_mut().resource_mut::<WeaponAnim>().ready = false;
+    step_app(&mut app, 0.05);
+    step_app(&mut app, 0.05);
+    assert_eq!(nvse_num(&mut app, "PlayerREF.AuxVarSize \"*holster\""), 1.0);
+    assert_eq!(nvse_num(&mut app, "PlayerREF.AuxVarGetFlt \"*holster\" 0"), 1.0, "the pistol");
+    assert_eq!(nvse_num(&mut app, "PlayerREF.AuxVarGetFlt \"*rounds\" 0"), 40.0, "the inventory reads");
+}
+
+/// A scripted holster runs one handler while the body still has the weapon out; when the
+/// controls drop the ask, the body's word counts again (#10037).
+#[test]
+fn a_scripted_holster_waits_for_the_body() {
+    let mut app = bridge_app();
+    run_nvse(
+        &mut app,
+        "SetEventHandler \"ShowOff:OnWeaponHolster\" (Begin Function {ref rW}\n PlayerREF.AuxVarSetFlt \"*ev\" 0 -1\n End)\n\
+         SetEventHandler \"ShowOff:OnWeaponUnholster\" (Begin Function {ref rW}\n PlayerREF.AuxVarSetFlt \"*ev\" 1 -1\n End)",
+    );
+    step_app(&mut app, 0.05);
+    let holster = |app: &mut App| {
+        run_nvse(app, "PlayerREF.HolsterWeapon");
+        // The body is posed before the controls take the ask, then lags behind it.
+        step_app(app, 0.05);
+        app.world_mut().resource_mut::<ScriptState>().rt.as_mut().unwrap().game.hud.weapon_asks.clear();
+        app.world_mut().resource_mut::<PlayerControl>().weapon_out = false;
+        for _ in 0..5 {
+            step_app(app, 0.05);
+            assert_eq!(nvse_num(app, "PlayerREF.IsWeaponOut"), 0.0);
+        }
+    };
+    holster(&mut app);
+    app.world_mut().resource_mut::<WeaponAnim>().ready = false;
+    step_app(&mut app, 0.05);
+    assert_eq!(nvse_num(&mut app, "PlayerREF.AuxVarSize \"*ev\""), 1.0, "one holster, no draw");
+
+    app.world_mut().resource_mut::<PlayerControl>().weapon_out = true;
+    app.world_mut().resource_mut::<WeaponAnim>().ready = true;
+    step_app(&mut app, 0.05);
+    holster(&mut app);
+    assert_eq!(nvse_num(&mut app, "PlayerREF.AuxVarSize \"*ev\""), 3.0);
+    // The player asks for it again before it went away.
+    app.world_mut().resource_mut::<PlayerControl>().weapon_out = true;
+    step_app(&mut app, 0.05);
+    assert_eq!(nvse_num(&mut app, "PlayerREF.IsWeaponOut"), 1.0);
+    assert_eq!(nvse_num(&mut app, "PlayerREF.AuxVarSize \"*ev\""), 4.0);
+}
+
+#[test]
+fn itr_force_reload_drives_player_reload_and_leaves_npcs_unapplied() {
+    let mut app = bridge_app();
+    // 1. Partial magazine: ForceReload starts a real player reload cycle.
+    assert_eq!(nvse_num(&mut app, "PlayerREF.ForceReload"), 1.0);
+    step_app(&mut app, 0.05);
+    assert!(app.world().resource::<Combat>().cycle.as_ref().unwrap().reloading());
+    assert!(app.world().resource::<WeaponAnim>().reloads >= 1);
+    assert!(app.world().resource::<ScriptState>().rt.as_ref().unwrap().game.other.itr2.reloads.is_empty());
+
+    // 2. Let reload finish (magazine full), then ForceReload still triggers reload animation.
+    step_app(&mut app, 2.0);
+    assert!(!app.world().resource::<Combat>().cycle.as_ref().unwrap().reloading());
+    let reloads_before = app.world().resource::<WeaponAnim>().reloads;
+    assert_eq!(nvse_num(&mut app, "PlayerREF.ForceReload"), 1.0);
+    step_app(&mut app, 0.05);
+    assert!(app.world().resource::<Combat>().cycle.as_ref().unwrap().reloading(), "ForceReload starts reload even with full mag");
+    assert_eq!(app.world().resource::<WeaponAnim>().reloads, reloads_before + 1);
+    step_app(&mut app, 2.0);
+    assert!(!app.world().resource::<Combat>().cycle.as_ref().unwrap().reloading());
+
+    // 3. NPC requests are left unapplied (no fake AnimAction::Reload snapshot).
+    let npc = FormId(0x9100);
+    app.world_mut().resource_mut::<ScriptState>().rt.as_mut().unwrap().game.other.itr2.reloads.push(npc);
+    step_app(&mut app, 0.05);
+    let rt = app.world().resource::<ScriptState>().rt.as_ref().unwrap();
+    assert_eq!(rt.game.anim_state(npc), None, "NPC ForceReload must not fake AnimState");
+    assert!(rt.game.other.itr2.reloads.is_empty());
+}
+
+#[test]
+fn itr_force_reload_survives_shot_recovery_and_draw_and_drops_on_weapon_change() {
+    let mut app = bridge_app();
+    app.add_systems(Update, equip_sync.before(fire));
+    // Finish initial setup and fire a shot so the cycle enters Cooldown.
+    step_app(&mut app, 0.05);
+    let mag_before_shot = app.world().resource::<Combat>().cycle.as_ref().unwrap().magazine;
+    app.world_mut().resource_mut::<PlayerControl>().trigger = true;
+    step_app(&mut app, 0.02);
+    app.world_mut().resource_mut::<PlayerControl>().trigger = false;
+    {
+        let cycle = app.world().resource::<Combat>().cycle.as_ref().unwrap();
+        assert_eq!(cycle.magazine, mag_before_shot - 1, "shot fired");
+        assert!(matches!(cycle.phase, Phase::Cooldown { .. }), "cycle is in shot recovery");
+    }
+
+    // Call ForceReload during shot recovery: must not be lost.
+    assert_eq!(nvse_num(&mut app, "PlayerREF.ForceReload"), 1.0);
+    step_app(&mut app, 0.05);
+    assert!(matches!(app.world().resource::<Combat>().cycle.as_ref().unwrap().phase, Phase::Cooldown { .. }), "waits for recovery");
+    // Advance past recovery: pending ForceReload starts the reload.
+    step_app(&mut app, 0.5);
+    step_app(&mut app, 0.05);
+    assert!(app.world().resource::<Combat>().cycle.as_ref().unwrap().reloading(), "pending ForceReload starts once recovery ends");
+    step_app(&mut app, 2.0);
+    assert!(!app.world().resource::<Combat>().cycle.as_ref().unwrap().reloading());
+
+    // Call ForceReload while the weapon is still being drawn (!anim.ready): kept until ready.
+    app.world_mut().resource_mut::<WeaponAnim>().ready = false;
+    assert_eq!(nvse_num(&mut app, "PlayerREF.ForceReload"), 1.0);
+    step_app(&mut app, 0.05);
+    assert!(!app.world().resource::<Combat>().cycle.as_ref().unwrap().reloading(), "cannot reload while drawing");
+    app.world_mut().resource_mut::<WeaponAnim>().ready = true;
+    step_app(&mut app, 0.05);
+    assert!(app.world().resource::<Combat>().cycle.as_ref().unwrap().reloading(), "starts once weapon is drawn");
+    step_app(&mut app, 2.0);
+    assert!(!app.world().resource::<Combat>().cycle.as_ref().unwrap().reloading());
+
+    // Pending ForceReload while drawing is dropped if the player switches/unequips weapon.
+    app.world_mut().resource_mut::<WeaponAnim>().ready = false;
+    assert_eq!(nvse_num(&mut app, "PlayerREF.ForceReload"), 1.0);
+    step_app(&mut app, 0.05);
+    {
+        let mut sim = app.world_mut().resource_mut::<SimState>();
+        let _ = sim.world.unequip(FormId::PLAYER_REF, WEAP_PISTOL);
+    }
+    step_app(&mut app, 0.05);
+    {
+        let mut sim = app.world_mut().resource_mut::<SimState>();
+        let _ = sim.world.equip(FormId::PLAYER_REF, WEAP_PISTOL);
+    }
+    app.world_mut().resource_mut::<WeaponAnim>().ready = true;
+    step_app(&mut app, 0.05);
+    assert!(!app.world().resource::<Combat>().cycle.as_ref().unwrap().reloading(), "weapon change drops stale ForceReload");
+}
+
+#[test]
+fn itr_force_reload_uses_round_by_round_phases_on_full_magazine() {
+    let mut app = bridge_app();
+    // Configure round-by-round clip timing (open, hit, len) on the player's weapon.
+    {
+        let mut anim = app.world_mut().resource_mut::<WeaponAnim>();
+        anim.timing.reload_open_len = Some(0.25);
+        anim.timing.reload_hit = Some(0.30);
+        anim.timing.reload_len = Some(0.65);
+    }
+    // Fill magazine to full.
+    step_app(&mut app, 0.05);
+    {
+        let mut combat = app.world_mut().resource_mut::<Combat>();
+        let cycle = combat.cycle.as_mut().unwrap();
+        cycle.magazine = cycle.clip_size;
+    }
+    let clip_size = app.world().resource::<Combat>().cycle.as_ref().unwrap().clip_size;
+    assert_eq!(nvse_num(&mut app, "PlayerREF.ForceReload"), 1.0);
+    step_app(&mut app, 0.05);
+    assert!(
+        matches!(app.world().resource::<Combat>().cycle.as_ref().unwrap().phase, Phase::ReloadOpen { .. }),
+        "full-mag round-by-round ForceReload must enter ReloadOpen"
+    );
+    // Advance into ReloadRound, then ReloadClose, then Ready, without overfilling magazine.
+    step_app(&mut app, 0.30);
+    assert!(
+        matches!(app.world().resource::<Combat>().cycle.as_ref().unwrap().phase, Phase::ReloadRound { .. }),
+        "transitions to ReloadRound"
+    );
+    step_app(&mut app, 0.35);
+    assert!(
+        matches!(app.world().resource::<Combat>().cycle.as_ref().unwrap().phase, Phase::ReloadClose { .. }),
+        "transitions to ReloadClose"
+    );
+    step_app(&mut app, 0.50);
+    let cycle = app.world().resource::<Combat>().cycle.as_ref().unwrap();
+    assert_eq!(cycle.phase, Phase::Ready);
+    assert_eq!(cycle.magazine, clip_size, "full-mag round-by-round reload must not overfill magazine");
+}

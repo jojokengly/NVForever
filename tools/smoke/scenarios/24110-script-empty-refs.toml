@@ -1,0 +1,13 @@
+[[scenario]]
+name = "script-empty-refs"
+kind = "tool"
+source = "issue #10586: the ten masters' quest scripts with a call on a variable of their own on a line of its own (fnvtool script empty-refs), where the original stops the script if the variable is empty"
+areas = ["scripts", "quests"]
+paths = ["crates/fnvtool/src/script_empty_refs.rs"]
+commands = [["script", "empty-refs", "{data}", "{masters}", "--schema", "schemas/fnv"]]
+expect = [
+  # The counts on the owner's masters, 2026-12-29 (pull request #10642): a change says why.
+  { json = "summary.quest_scripts", schema = "fnv.script.empty-refs/1", equals = 464, label = "464 quest scripts read" },
+  { json = "summary.with_such_a_call", schema = "fnv.script.empty-refs/1", equals = 19, label = "19 of them call a function on a variable of their own on a line of its own" },
+  { json = "summary.with_a_bare_call", schema = "fnv.script.empty-refs/1", equals = 11, label = "11 of them with a variable they neither set before nor test" },
+]

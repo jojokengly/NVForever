@@ -130,10 +130,12 @@ pub(super) struct Sources<'w, 's> {
     parts: Option<Res<'w, ActorParts>>,
     script: Option<Res<'w, ScriptState>>,
     fires: Option<Res<'w, GrassFires>>,
+    particles: Option<Res<'w, crate::particles::Particles>>,
     emitters: Query<
         'w,
         's,
         (
+            bevy::prelude::Entity,
             &'static GlobalTransform,
             &'static crate::particles::ModelEmitter,
             &'static InheritedVisibility,
@@ -159,25 +161,6 @@ pub(super) struct Sources<'w, 's> {
     >,
 }
 
-// [design] Mods can flag synthetic actor bases with an editor ID prefix.
-fn synthetic(id: &str) -> bool {
-    ["synth", "android", "robot"].iter().any(|prefix| {
-        id.get(..prefix.len())
-            .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
-    })
-}
-
-fn fire_model(path: &str) -> bool {
-    let name = path
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    (name.contains("campfire") || name.contains("flame") || name.starts_with("fire"))
-        && !name.contains("unlit")
-        && !name.contains("extinguished")
-}
-
 // Between script turns only SimState owns the live inventory and spawned refs.
 // Keep the script game's extra state, pick seed and runtime list overrides.
 fn actor_heat(
@@ -195,13 +178,9 @@ fn actor_heat(
         };
         let (seed, at) = sim.pick(game, actor);
         // [documented: crates/fnv-game/src/companion_wheel.rs, ROBOT]
+        // Only the resolved creature-type trait counts, never names or EditorIDs.
         game.runtime_template_source(base, seed, at, |d| d.template_traits)
             .is_some_and(|(_, def)| def.creature_type == Some(6))
-            || game
-                .data
-                .edid_of
-                .get(&base)
-                .is_some_and(|name| synthetic(name))
     });
     classify(true, dead, insulated, false)
 }
@@ -228,13 +207,24 @@ fn nearest_bodies(
         .map(|(_, id, body)| (id, body))
 }
 
-fn fire_positions<'a>(
-    models: impl Iterator<Item = (Vec3, &'a str, bool)> + 'a,
+/// Live emission only: a visible model emitter is a heat source while the particle pass
+/// reports that some system of it is actually giving birth (on, rate above zero, under
+/// its emitter limit). Asset paths, names and the emitter's kind never take part.
+fn emits(
+    particles: Option<&crate::particles::Particles>,
+    emitter: bevy::prelude::Entity,
+    visible: bool,
+) -> bool {
+    visible && particles.is_some_and(|p| p.is_emitting(emitter))
+}
+
+fn emitter_positions<'a>(
+    emitters: impl Iterator<Item = (Vec3, bool)> + 'a,
 ) -> impl Iterator<Item = Vec3> + 'a {
-    models
-        .filter(|(_, path, visible)| *visible && fire_model(path))
+    emitters
+        .filter(|(_, active)| *active)
         .take(SOURCE_LIMIT)
-        .map(|(pos, _, _)| pos)
+        .map(|(pos, _)| pos)
 }
 
 fn active_lights(
@@ -301,12 +291,13 @@ impl Sources<'_, '_> {
                 mask.sphere(game(fire.origin), 32., focal, Heat::Warm);
             }
         }
-        // [design] Recognize fire model emitters by their asset basename.
+        // [design] A visible, actually emitting model emitter is a warm source.
+        let particles = self.particles.as_deref();
         let models = self
             .emitters
             .iter()
-            .map(|(t, e, v)| (t.translation(), e.path.as_str(), v.get()));
-        for pos in fire_positions(models) {
+            .map(|(entity, t, _, v)| (t.translation(), emits(particles, entity, v.get())));
+        for pos in emitter_positions(models) {
             mask.sphere(view(pos), 32., focal, Heat::Warm);
         }
         let points = self
@@ -335,6 +326,7 @@ mod tests {
         let mut forms = FormStore::default();
         let robot = FormId(0x801);
         let suit = FormId(0x802);
+        let plain = FormId(0x803);
         let mut armor = Item::minimal(ItemKind::Armor, None, None);
         armor.power_armor = true;
         armor.slots = Some(fnv_game::detection::UPPER_BODY);
@@ -347,6 +339,7 @@ mod tests {
         for (id, sig, data) in [
             (FormId::PLAYER_BASE, *b"NPC_", actor()),
             (robot, *b"CREA", actor()),
+            (plain, *b"CREA", actor()),
             (suit, *b"ARMO", BaseData::Item(armor)),
         ] {
             forms.sigs.insert(id, sig);
@@ -388,11 +381,25 @@ mod tests {
                 ..default()
             },
         );
+        data.actors.insert(
+            plain,
+            fnv_game::data::ActorDef {
+                sig: *b"CREA",
+                creature_type: Some(1),
+                ..default()
+            },
+        );
+        // Renaming controls: a robot with an ordinary EditorID stays insulated, and a
+        // non-robot with a robot-sounding EditorID stays hot.
+        data.edid_of.insert(robot, "OrdinaryName".into());
+        data.edid_of.insert(plain, "SynthRobotAndroid".into());
         let mut game = fnv_game::Game::new(&data, SimWorld::new(forms, refs, default()), default());
         let spawned = sim.world.place(robot, None, [0.; 3], [0.; 3], 1).unwrap();
         assert_eq!(spawned.0 >> 24, 0xff);
         assert!(game.world.peek(spawned).is_none());
         assert_eq!(actor_heat(Some(&sim), Some(&game), spawned), Heat::Warm);
+        let decoy = sim.world.place(plain, None, [0.; 3], [0.; 3], 1).unwrap();
+        assert_eq!(actor_heat(Some(&sim), Some(&game), decoy), Heat::Hot);
         let player = FormId::PLAYER_REF;
         sim.world.set_power_armor_training(true);
         sim.world.add_item(player, suit, 1).unwrap();
@@ -406,6 +413,45 @@ mod tests {
         assert!(game.wears_power_armor(player));
         assert!(sim.world.unequip(player, suit).unwrap());
         assert_eq!(actor_heat(Some(&sim), Some(&game), player), Heat::Hot);
+    }
+
+    #[test]
+    fn emitter_heat_follows_production_emission_state_not_asset_names() {
+        use crate::particles::{system_emits, ModelEmitter, Particles};
+        // Production predicate: on for part of the frame, rate above zero, under limit.
+        assert!(system_emits(0.5, 10., 0, 0));
+        assert!(system_emits(0.5, 10., 2, 1));
+        // Inactive placed emitter: outside its active interval (nothing on this frame).
+        assert!(!system_emits(0., 10., 0, 0));
+        // Disabled sequence: a sequence that is not playing keys no time on.
+        assert!(!system_emits(-1., 10., 0, 0));
+        // Zero-rate (or invalid-rate) system.
+        assert!(!system_emits(0.5, 0., 0, 0));
+        assert!(!system_emits(0.5, f32::NAN, 0, 0));
+        // Exhausted emitter limit.
+        assert!(!system_emits(0.5, 10., 2, 2));
+        assert!(!system_emits(0.5, 10., 2, 3));
+
+        // Vision reads the recorded emission state of each emitter entity.
+        let mut world = bevy::ecs::world::World::new();
+        let active = world.spawn_empty().id();
+        let inactive = world.spawn_empty().id();
+        let mut particles = Particles::default();
+        particles.emitting.insert(active);
+        // Renamed/neutral asset paths do not change the result: the state is the entity's.
+        for path in ["a.nif", "Campfire01.nif", "CampfireUnlit.nif", "zzz/qq.nif"] {
+            let _ = ModelEmitter::placed(path, 1);
+            assert!(emits(Some(&particles), active, true));
+            assert!(!emits(Some(&particles), inactive, true));
+        }
+        // Invisible, or no particle state at all: never warm.
+        assert!(!emits(Some(&particles), active, false));
+        assert!(!emits(None, active, true));
+        let states = [(Vec3::X, true), (Vec3::Y, false)];
+        assert_eq!(
+            emitter_positions(states.into_iter()).collect::<Vec<_>>(),
+            vec![Vec3::X]
+        );
     }
 
     #[test]
@@ -437,16 +483,13 @@ mod tests {
 
     #[test]
     fn inactive_sources_do_not_spend_the_fire_or_light_budget() {
-        let models = [
-            (Vec3::ZERO, "fire.nif", false),
-            (Vec3::ZERO, "smoke.nif", true),
-        ]
-        .into_iter()
-        .cycle()
-        .take(512)
-        .chain(std::iter::repeat_n((Vec3::X, "campfire.nif", true), 257));
+        let models = [(Vec3::ZERO, false), (Vec3::ZERO, false)]
+            .into_iter()
+            .cycle()
+            .take(512)
+            .chain(std::iter::repeat_n((Vec3::X, true), 257));
         assert_eq!(
-            fire_positions(models).collect::<Vec<_>>(),
+            emitter_positions(models).collect::<Vec<_>>(),
             vec![Vec3::X; 256]
         );
         let lights = [
@@ -471,10 +514,6 @@ mod tests {
         assert_eq!(classify(true, false, true, false), Heat::Warm);
         assert_eq!(classify(false, false, false, true), Heat::Warm);
         assert_eq!(classify(false, false, false, false), Heat::Cold);
-        assert!(synthetic("SynthWorker"));
-        assert!(!synthetic("Worker"));
-        assert!(fire_model("FX/Campfire01.nif"));
-        assert!(!fire_model("FX/CampfireUnlit.nif"));
         let mut mask = Mask::new(UVec2::splat(64));
         mask.sphere(Vec3::Z * 100., 10., 32., Heat::Hot);
         mask.sphere(Vec3::Z * 200., 10., 32., Heat::Warm);

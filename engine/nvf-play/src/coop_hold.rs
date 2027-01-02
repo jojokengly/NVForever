@@ -10,6 +10,9 @@
 //! writes [`CoopHold`] from what the others sent; this module holds what the engine does
 //! with it: the clock ([`crate::pause`]), the game clock ([`crate::sim`]), the scripts and
 //! the actors' AI keep going, and the symbol is drawn.
+//!
+//! A hit that another game sends into such a pause waits and lands when the world runs again
+//! (`crate::combat`, #11281) [design].
 
 use crate::interface::{amber, at};
 use crate::PlaySet;

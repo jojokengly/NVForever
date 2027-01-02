@@ -1,0 +1,13 @@
+[[scenario]]
+name = "loading-screen-start-inside"
+source = "issue #11297, docs/spec-notes/loading-screens.md §4b: a save made in an interior loads with a picture and a tip, unlike a door into one, and so does a start there. By eye: the world fades up out of black in 0.25 s"
+areas = ["loading"]
+paths = ["engine/nvf-play/src/loading.rs", "engine/nvf-base/src/loading.rs"]
+args = ["--cell", "GSProspectorSaloonInterior", "--play", "--no-voice", "--no-messages", "--hour", "12"]
+run_seconds = 3
+order = [[
+  "loading screen: the start is held until the world can be played",
+  { re = 'loading screen up: .*\.dds\) for interior', label = "a picture, though inside" },
+  "loading screen down after",
+]]
+forbid = [{ text = "loading screen up: the emblem alone", label = "the emblem alone is for travels" }]

@@ -80,7 +80,7 @@ fn fixture() -> Fixture {
 
 fn game(f: &Fixture) -> Game<'_> {
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig { strict: true, ..GameConfig::default() });
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig { strict: true, ..GameConfig::default() });
     g.player_entered(Some(FormId(CELL)));
     g
 }
@@ -100,6 +100,7 @@ fn a_stage_block_runs_for_its_stage_only() {
     let wreck = FormId(WRECK);
     let c = g.damage_object(wreck, 1000.0).unwrap();
     assert_eq!((c.before, c.after, c.destroyed), (-1, 1, true));
+    assert!(!g.disabled_by_damage(wreck), "destroyed, still standing");
     assert_eq!(counts(&g), (1.0, 1.0, 0.0));
     // 375 left at 4 a second: not there after 90 s, there after 94.
     let mut changes = Vec::new();
@@ -113,6 +114,7 @@ fn a_stage_block_runs_for_its_stage_only() {
     }
     assert_eq!(changes.len(), 1);
     assert_eq!((changes[0].1.before, changes[0].1.after, changes[0].1.disabled), (1, 2, true));
+    assert!(g.disabled_by_damage(wreck));
     assert_eq!(counts(&g), (2.0, 1.0, 1.0));
     // Nothing more: it no longer burns.
     for _ in 0..10 {
@@ -133,17 +135,18 @@ fn damage_object_runs_the_stage_block() {
 
 /// A destroyed object that still has post-destruction `self_damage_per_second` (like
 /// vanilla cars at stage 4 `CAP_DAMAGE | DESTROY` with `self_dps = 1`, or this wreck at
-/// stage 1 with `self_dps = 4`) rejects external `damage_object` hits while still letting
-/// `destruction_tick` burn it down to its final stage.
+/// stage 1 with `self_dps = 4`) rejects hits and blasts (`Game::damage_object`) while still
+/// letting `destruction_tick` burn it down to its final stage [observed: original game,
+/// 2026-12-24, #9850].
 #[test]
-fn destroyed_burning_object_rejects_external_damage_but_burns_to_final_stage() {
+fn destroyed_burning_object_rejects_hits_but_burns_to_final_stage() {
     let f = fixture();
     let mut g = game(&f);
     let wreck = FormId(WRECK);
     let c = g.damage_object(wreck, 1000.0).unwrap();
     assert_eq!((c.before, c.after, c.destroyed), (-1, 1, true));
     assert_eq!(g.extra[&wreck].burning, Some(4.0));
-    // External hits cannot push a destroyed burning object to its final stage.
+    // Hits and blasts cannot push a destroyed burning object to its final stage.
     assert!(g.damage_object(wreck, 1000.0).is_none());
     assert_eq!(counts(&g), (1.0, 1.0, 0.0));
     // Its own self-damage still advances stage 1 -> stage 2.
@@ -153,6 +156,40 @@ fn destroyed_burning_object_rejects_external_damage_but_burns_to_final_stage() {
     }
     assert_eq!(changes.len(), 1);
     assert_eq!((changes[0].1.before, changes[0].1.after, changes[0].1.disabled), (1, 2, true));
+    assert_eq!(counts(&g), (2.0, 1.0, 1.0));
+}
+
+/// A script's DamageObject still counts on a destroyed object, in full, on top of its fire
+/// [observed: original game, 2026-12-24, #9850]: it brings the wreck's last stage at once,
+/// with that stage's block and its Disable, queued for the engine; then nothing is left to
+/// damage.
+#[test]
+fn damage_object_from_a_script_counts_on_a_destroyed_object() {
+    let f = fixture();
+    let mut g = game(&f);
+    let wreck = FormId(WRECK);
+    let damage = |g: &mut Game, n: u32| {
+        g.run_query(&format!("Begin Function {{ }}\nTestWreckRef.DamageObject {n}\nEnd\n"), Default::default()).unwrap();
+        std::mem::take(&mut g.destruction_changes)
+    };
+    // A hit destroys it: 375 of its 750 left.
+    assert!(g.damage_object(wreck, 1000.0).unwrap().destroyed);
+    // Short of the last stage: counted, no stage reached; the fire goes on from there.
+    assert!(damage(&mut g, 300).is_empty());
+    assert_eq!(g.extra[&wreck].damage, Some(675.0));
+    assert!(g.destruction_tick(1.0).is_empty());
+    assert_eq!(g.extra[&wreck].damage, Some(679.0));
+    // A hit is still refused.
+    assert!(g.damage_object(wreck, 1000.0).is_none());
+    assert_eq!(g.extra[&wreck].damage, Some(679.0));
+    let q = damage(&mut g, 1000);
+    assert_eq!(q.len(), 1);
+    assert_eq!((q[0].0, q[0].1.before, q[0].1.after, q[0].1.disabled), (wreck, 1, 2, true));
+    assert_eq!(counts(&g), (2.0, 1.0, 1.0));
+    assert!(!g.world.is_enabled(wreck).unwrap());
+    // At its last stage: no more changes and no fire.
+    assert!(damage(&mut g, 1000).is_empty());
+    assert!(g.destruction_tick(100.0).is_empty());
     assert_eq!(counts(&g), (2.0, 1.0, 1.0));
 }
 
@@ -178,4 +215,86 @@ fn a_disable_stage_disables_a_reference_with_an_enable_parent() {
     assert!(g.world.is_enabled(parent).unwrap());
     let disabled = g.run_query("Begin Function { }\nSetFunctionValue (TestChildRef.GetDisabled)\nEnd\n", Default::default()).unwrap();
     assert_eq!(disabled, fnv_script::vm::XVal::Num(1.0));
+}
+
+/// Co-op (#5574): a guest that follows the host holds the host's stage at every step, runs
+/// no stage block, and neither damages nor burns down its own copy.
+#[test]
+fn a_guest_holds_the_hosts_stage_and_never_makes_its_own() {
+    let mut f = fixture();
+    let debris = FormId(0x777);
+    {
+        let first = &mut f.data.destructibles.get_mut(&FormId(ACTI)).unwrap().stages[0];
+        (first.debris, first.debris_count) = (Some(debris), 3);
+    }
+    let wreck = FormId(WRECK);
+    let (mut host, mut guest) = (game(&f), game(&f));
+    guest.coop_host_destruction = true;
+    // Its own hits, its scripts and its own clock do nothing.
+    assert!(guest.damage_object(wreck, 1000.0).is_none());
+    assert!(guest.script_damage_object(wreck, 1000.0).is_none());
+    assert!(guest.destruction_stages().is_empty() && host.destruction_stages().is_empty());
+
+    let mut follow = |host: &mut Game, fresh: bool| {
+        let stage = host.destruction_stages().get(&wreck).copied().unwrap_or(-1);
+        let changed = guest.follow_destruction_stage(wreck, stage, fresh);
+        assert_eq!(guest.destruction_stages().get(&wreck).copied().unwrap_or(-1), stage);
+        assert_eq!(guest.model_damage_stage(wreck), host.model_damage_stage(wreck), "stage {stage}");
+        assert!(guest.destruction_tick(1000.0).is_empty(), "the guest's copy does not burn down by itself");
+        assert_eq!(counts(&guest), (0.0, 0.0, 0.0), "the host's world runs the blocks");
+        (stage, changed, std::mem::take(&mut guest.destruction_changes))
+    };
+    // A scratch above every stage, then 80 %, then the Destroy stage, then the last.
+    host.damage_object(wreck, 10.0).unwrap();
+    assert_eq!(follow(&mut host, true).0, 0);
+    host.damage_object(wreck, 200.0).unwrap();
+    assert_eq!(follow(&mut host, true).0, 1);
+    host.damage_object(wreck, 1000.0).unwrap();
+    let (stage, changed, _) = follow(&mut host, true);
+    assert_eq!((stage, changed), (2, true));
+    assert!(!follow(&mut host, true).1, "told again: nothing changes");
+    for _ in 0..100 {
+        host.destruction_tick(1.0);
+    }
+    assert_eq!(follow(&mut host, true).0, 3);
+    // Whole again (ClearDestruction on the host).
+    host.run_query("Begin Function { }\nTestWreckRef.ClearDestruction\nEnd\n", Default::default()).unwrap();
+    assert_eq!(follow(&mut host, true).0, -1);
+
+    // The debris flies for what happens now, not for a guest that comes by afterwards, and
+    // the explosion is not set off here (the host sends its blast).
+    host.damage_object(wreck, 200.0).unwrap();
+    let (_, _, late) = follow(&mut host, false);
+    assert!(late.is_empty());
+    host.run_query("Begin Function { }\nTestWreckRef.ClearDestruction\nEnd\n", Default::default()).unwrap();
+    follow(&mut host, true);
+    host.damage_object(wreck, 200.0).unwrap();
+    let (_, _, now) = follow(&mut host, true);
+    assert_eq!(now.len(), 1);
+    assert_eq!((now[0].0, now[0].1.debris.clone()), (wreck, vec![(debris, 3)]));
+    assert!(now[0].1.explosions.is_empty());
+
+    // A stage the records do not have is left alone; a host that starts again tells all,
+    // the destroyed flag too.
+    assert!(!guest.follow_destruction_stage(wreck, 9, true));
+    let door = FormId(0x0013_3881);
+    assert!(guest.follow_host_destroyed(wreck, true) && guest.follow_host_destroyed(door, true));
+    let own = FormId(0xFF80_0000);
+    guest.world.place_as(own, FormId(ACTI), Some(FormId(CELL)), [0.0; 3], [0.0; 3]).unwrap();
+    assert!(guest.follow_destruction_stage(own, 1, false));
+    assert!(guest.follow_host_destroyed(own, true));
+    assert_eq!(guest.forget_destruction(own), vec![wreck, door]);
+    assert_eq!(guest.destruction_stages().into_iter().collect::<Vec<_>>(), [(own, 1)]);
+    assert_eq!(guest.destroyed_refs().into_iter().collect::<Vec<_>>(), [own]);
+    assert!(guest.forget_destruction(own).is_empty());
+}
+
+/// Out of co-op nothing changes: the flag is off and the object is damaged here.
+#[test]
+fn a_game_of_its_own_still_damages_its_objects() {
+    let f = fixture();
+    let mut g = game(&f);
+    assert!(!g.coop_host_destruction);
+    assert_eq!(g.damage_object(FormId(WRECK), 1000.0).unwrap().after, 1);
+    assert_eq!(g.destruction_stages().get(&FormId(WRECK)), Some(&2));
 }

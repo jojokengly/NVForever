@@ -18,7 +18,7 @@
 //!
 //! Combination [hypothesis, actors.md §4]: vertex = base + Σ coefficient × scale × delta
 //! over the symmetric (FGGS) then asymmetric (FGGA) modes; texture offset = Σ FGTS ×
-//! scale × image, added to the base texture. The EGM's first vertices are the mesh's, in
+//! scale × image over the first [`TEXTURE_MODES`] modes, added to the base texture. The EGM's first vertices are the mesh's, in
 //! order [observed: `headhuman.egm` has V 1,449 = the TRI's 1,211 vertices + 238
 //! statistical-morph vertices, and `headhuman.nif` has those 1,211 vertices in the TRI's
 //! order].
@@ -120,6 +120,12 @@ impl Egm {
     }
 }
 
+/// How many of an `.egt`'s symmetric modes the game adds, of the 50 the files hold and
+/// FGTS has values for [observed on the files: the colour maps the game ships per NPC hold
+/// the first 30 and none of the rest, docs/spec-notes/actors.md §4.5; hypothesis: the
+/// same where it computes a face itself, the player's].
+pub const TEXTURE_MODES: usize = 30;
+
 /// Texture morphs.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Egt {
@@ -157,12 +163,12 @@ impl Egt {
     }
 
     /// The colour offset (0–255 units) per texel, rows × columns, top row first:
-    /// Σ coefficient × scale × image over the symmetric modes (`sym`, FGTS) and the
-    /// asymmetric ones (`asym`).
+    /// Σ coefficient × scale × image over the first [`TEXTURE_MODES`] symmetric modes
+    /// (`sym`, FGTS) and the asymmetric ones (`asym`).
     pub fn offset(&self, sym: &[f64], asym: &[f64]) -> Vec<[f32; 3]> {
         let mut out = vec![[0.0f32; 3]; self.rows * self.columns];
         for (m, (scale, img)) in self.modes.iter().enumerate() {
-            let c = if m < self.symmetric { sym.get(m) } else { asym.get(m - self.symmetric) };
+            let c = if m < self.symmetric { sym.get(m).filter(|_| m < TEXTURE_MODES) } else { asym.get(m - self.symmetric) };
             let w = c.copied().unwrap_or(0.0) as f32 * scale;
             if w == 0.0 {
                 continue;
@@ -387,6 +393,20 @@ mod tests {
         assert_eq!(p, [[1.0, 0.0, 4.0], [3.0, 3.0, 1.0], [9.0; 3]]);
         assert!(matches!(Egm::parse(&b[..70]), Err(FaceGenError::Truncated { .. })));
         assert!(matches!(Egm::parse(b"FREGT003xxxx"), Err(FaceGenError::Magic(_))));
+    }
+
+    /// Only the first 30 symmetric texture modes are added (#10718); asymmetric ones all.
+    #[test]
+    fn texture_modes_past_the_thirtieth_are_not_added() {
+        let modes = (0..52).map(|m| (1.0, [vec![1i8], vec![if m < 30 { 0 } else { 5 }], vec![if m < 50 { 0 } else { 3 }]])).collect();
+        let e = Egt { rows: 1, columns: 1, symmetric: 50, asymmetric: 2, basis_version: 0, modes };
+        assert_eq!(e.offset(&[2.0; 50], &[]), vec![[60.0, 0.0, 0.0]]);
+        let mut late = [0.0; 50];
+        late[29] = 1.0;
+        late[30] = -11.0;
+        late[49] = 7.0;
+        assert_eq!(e.offset(&late, &[]), vec![[1.0, 0.0, 0.0]]);
+        assert_eq!(e.offset(&[], &[1.0, 1.0]), vec![[2.0, 10.0, 6.0]]);
     }
 
     #[test]

@@ -33,7 +33,9 @@
 //!   an automatic weapon fires Fire Rate times a second while the button is held;
 //!   hypothesis: that a melee weapon's blows follow that rate]; let go, it plays the
 //!   rest of the clip (the pull back) and strikes no more (issue #5805). A clip without
-//!   that loop swings again each time the swing before allows (#5684).
+//!   that loop swings again each time the swing before allows (#5684). Between the blows
+//!   the blade hurts what it touches by the time it touches it ([`MeleeEvent::Contact`],
+//!   [`HeldBlow`]; #10479).
 
 use serde::Serialize;
 
@@ -228,9 +230,11 @@ pub struct MeleeInput<'a> {
     /// Random rolls in 0..1 for the variant and a blank `a:` key.
     pub rolls: [f32; 2],
     /// The weapon's power attack override (WEAP DNAM, `attackcustom3power`;
-    /// `fnv_combat::data::WeaponStats::power_attack_override`): the standing power
-    /// attack plays it instead of `attackpower` [hypothesis: which power attacks it
-    /// replaces is not documented; the directional ones keep their own clips].
+    /// `fnv_combat::data::WeaponStats::power_attack_override`): the forward power attack
+    /// plays it instead of `attackforwardpower`, and the standing one stays the plain
+    /// `attackpower` [observed: #11367, the group that played,
+    /// docs/spec-notes/weapon-data-fields.md §7]; the other directions keep their own clips
+    /// [hypothesis].
     pub power_override: Option<&'a str>,
     /// Block is held: new swings do not start while blocking unless `instant_power` is
     /// also set [observed: player report in #3753; design: pending an original-game
@@ -256,8 +260,48 @@ pub enum MeleeEvent {
     Started { stem: String, power: Option<PowerDir>, chained: bool },
     /// The swing reached its `Hit` key: deal the blow.
     Strike { power: Option<PowerDir> },
+    /// An automatic weapon is held out: its blade has been in the clip's loop for `secs`,
+    /// from the first blow on. What it touches takes damage for that time ([`HeldBlow`]);
+    /// the blows ([`MeleeEvent::Strike`]) still come at the weapon's rate.
+    Contact { secs: f32 },
     /// The swing ended with no other following it.
     Ended,
+}
+
+/// How many hits a second a held blade's contact counts as, for its criticals and its push
+/// [design]. The original hits once a frame, rolls for a critical each time and adds its
+/// whole damage, so its criticals come faster the higher the frame rate [observed: p207];
+/// this is its pace at about 60 frames a second, at every frame rate.
+pub const HELD_HITS: f32 = 60.0;
+
+/// What an automatic weapon held against a target does to it. The original hits on every
+/// frame, each hit with the frame's share of a second's damage, so the damage a second is
+/// the same at any frame rate [observed: p205, p207, the Ripper and the Chainsaw; the
+/// Thermic Lance one hit a frame, p205, its damage by the frame's time hypothesis].
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct HeldBlow {
+    /// Damage a second, without criticals.
+    pub per_second: f32,
+    /// What one critical adds, whole.
+    pub critical: f32,
+    /// The chance of a critical at each roll, percent.
+    pub chance: f32,
+}
+
+impl HeldBlow {
+    /// The damage of `secs` of contact, criticals with it. `owed` keeps the
+    /// part of a critical's roll left over for the next step; `roll` gives 0..1.
+    pub fn part(&self, secs: f32, owed: &mut f32, mut roll: impl FnMut() -> f32) -> f32 {
+        let secs = if secs.is_finite() { secs.clamp(0.0, 1.0) } else { 0.0 };
+        *owed += secs * HELD_HITS;
+        let mut criticals = 0u32;
+        // A hair under 1, so that sixty steps of a sixtieth are sixty rolls.
+        while *owed >= 0.999 {
+            *owed -= 1.0;
+            criticals += u32::from(roll() * 100.0 < self.chance);
+        }
+        self.per_second * secs + self.critical * criticals as f32
+    }
 }
 
 /// The swing state of one wielder.
@@ -346,7 +390,11 @@ impl Melee {
                 s.struck = true;
                 s.since_blow = 0.0;
                 events.push(MeleeEvent::Strike { power: s.power });
+                if s.held && s.timing.hold.is_some() {
+                    events.push(MeleeEvent::Contact { secs: input.dt });
+                }
             } else if s.struck && s.held && s.timing.hold.is_some() {
+                events.push(MeleeEvent::Contact { secs: input.dt });
                 // Held in the loop: a blow each 1 ÷ Fire Rate.
                 s.since_blow += input.dt;
                 if let Some(every) = input.automatic.filter(|e| *e > 0.0 && s.since_blow >= *e) {
@@ -371,7 +419,7 @@ impl Melee {
             let power = self.power.then(|| PowerDir::of(input.forward, input.right));
             let next = next.filter(|_| self.chained && power.is_none());
             let stem = match (power, input.power_override) {
-                (Some(PowerDir::Stand), Some(o)) => o.to_string(),
+                (Some(PowerDir::Forward), Some(o)) => o.to_string(),
                 (Some(d), _) => d.stem().to_string(),
                 (None, _) => swing_stem(&next.map_or_else(|| input.first.to_string(), |n| n.stem(input.rolls[1])), input.rolls[0]),
             };
@@ -599,15 +647,18 @@ mod tests {
     }
 
     #[test]
-    fn a_power_attack_override_replaces_the_standing_one() {
-        // The Machete Gladius's AttackCustom3Power: standing, the override plays; moving,
-        // the direction's own.
+    fn a_power_attack_override_replaces_the_forward_one() {
+        // The Knife's AttackCustom3Power, which runs 281 units forward (#11367): standing
+        // and backwards the direction's own clip plays; forwards, the override.
         let mut m = Melee::default();
         let s = started(&run_with(&mut m, 2.5, 0.0, Some("attackcustom3power"), |t| t < 1.0));
-        assert_eq!(s, [("attackcustom3power".to_string(), false)]);
+        assert_eq!(s, [("attackpower".to_string(), false)]);
+        let mut m = Melee::default();
+        let s = started(&run_with(&mut m, 2.5, -1.0, Some("attackcustom3power"), |t| t < 1.0));
+        assert_eq!(s, [("attackbackpower".to_string(), false)]);
         let mut m = Melee::default();
         let ev = run_with(&mut m, 2.5, 1.0, Some("attackcustom3power"), |t| t < 1.0);
-        assert!(ev.iter().any(|e| matches!(e, MeleeEvent::Started { stem, power: Some(PowerDir::Forward), .. } if stem == "attackforwardpower")));
+        assert!(ev.iter().any(|e| matches!(e, MeleeEvent::Started { stem, power: Some(PowerDir::Forward), .. } if stem == "attackcustom3power")));
         assert!(ev.contains(&MeleeEvent::Strike { power: Some(PowerDir::Forward) }));
     }
 
@@ -682,6 +733,7 @@ mod tests {
         let t = CombatTuning::default();
         let mut m = Melee::default();
         let (mut starts, mut strikes, mut ended) = (Vec::new(), Vec::new(), None);
+        let mut touching = 0.0f32;
         let mut holding = Vec::new();
         let mut now = 0.0f32;
         while now < 5.0 {
@@ -691,6 +743,7 @@ mod tests {
                 match e {
                     MeleeEvent::Started { power, .. } => starts.push((now, power)),
                     MeleeEvent::Strike { power } => strikes.push((now, power)),
+                    MeleeEvent::Contact { secs } => touching += secs,
                     MeleeEvent::Ended => ended = ended.or(Some(now)),
                 }
             }
@@ -711,6 +764,8 @@ mod tests {
             assert!((got - want).abs() < 2.0 * DT, "{at:?}");
         }
         assert!(strikes.iter().all(|s| s.1.is_none()));
+        // The blade is out from Fire to the release.
+        assert!((touching - (3.5 - 0.433)).abs() < 3.0 * DT, "{touching}");
         // Let go at 3.5, inside the loop: the rest of the clip from there, at most
         // Fire → end (0.433 s), at least Loop → end (0.267 s).
         let end = ended.expect("the swing ends after the release");
@@ -718,6 +773,33 @@ mod tests {
         // The body loops the clip while combat holds, and not after the release.
         assert!(holding.iter().any(|(at, h)| *h && *at > 3.0));
         assert!(holding.iter().all(|(at, h)| !*h || *at < 3.5));
+    }
+
+    /// #10479: a held blade's damage a second, criticals with it, is the same at every
+    /// frame rate, and the first step owes only its own time.
+    #[test]
+    fn a_held_blade_does_the_same_damage_at_every_frame_rate() {
+        let blow = HeldBlow { per_second: 30.0, critical: 4.0, chance: 25.0 };
+        let run = |fps: u32| {
+            // Every fourth roll is a critical.
+            let (mut n, mut owed, mut sum) = (0u32, 0.0, 0.0);
+            for _ in 0..fps * 10 {
+                sum += blow.part(1.0 / fps as f32, &mut owed, || {
+                    n += 1;
+                    if n % 4 == 0 { 0.1 } else { 0.9 }
+                });
+            }
+            sum / 10.0
+        };
+        let want = 30.0 + 4.0 * HELD_HITS / 4.0;
+        for fps in [13, 21, 60, 144, 240] {
+            let a_second = run(fps);
+            assert!((a_second - want).abs() < want * 0.02, "{fps} fps: {a_second}, not {want}");
+        }
+        let mut owed = 0.0;
+        let first = HeldBlow { chance: 0.0, ..blow }.part(0.01, &mut owed, || 0.0);
+        assert!((first - 0.3).abs() < 1e-5, "{first}");
+        assert_eq!(blow.part(f32::NAN, &mut owed, || 0.0), 0.0, "a broken clock deals nothing");
     }
 
     /// A tap of the Ripper: one blow at Fire, the clip plays through, no loop.
@@ -729,7 +811,9 @@ mod tests {
         let mut now = 0.0f32;
         while now < 2.0 {
             let input = MeleeInput { trigger: now < 0.1, dt: DT, forward: 0.0, right: 0.0, first: "attackspin", rolls: [0.0, 0.0], power_override: None, blocking: false, instant_power: false, automatic: Some(1.0) };
-            strikes += m.tick(input, &t, SwingTiming::of(None, None, None, 1.0, 1.0)).iter().filter(|e| matches!(e, MeleeEvent::Strike { .. })).count();
+            let events = m.tick(input, &t, SwingTiming::of(None, None, None, 1.0, 1.0));
+            assert!(!events.iter().any(|e| matches!(e, MeleeEvent::Contact { .. })), "a tap does not hold");
+            strikes += events.iter().filter(|e| matches!(e, MeleeEvent::Strike { .. })).count();
             if let Some(s) = m.swing.clone() {
                 m.set_timing(&s.stem, spin());
             }

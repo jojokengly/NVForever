@@ -7,6 +7,7 @@
 //! - [`load`]: every navmesh record of a load order, last definition winning
 //! - [`graph`]: the nav graph: triangles joined across cells and doors, point lookup
 //! - [`path`]: A* over the graph and the funnel algorithm
+//! - `ground`: the ground one kind of actor can cross, before a costly search
 //! - `reach`: whether any drop or door joins two walkable areas, before a costly search
 //! - [`doors`]: doors that open in place (no XTEL) standing on the navmesh
 //! - [`obstacles`]: objects flagged Obstacle that come and go, cutting the navmesh while
@@ -17,9 +18,11 @@
 //! Format facts and confidence tags: `docs/spec-notes/navmesh.md`; design:
 //! `docs/design/navmesh.md`. Units and axes are the game's (game units, Z up).
 
+pub mod detour;
 pub mod doors;
 pub mod follow;
 pub mod graph;
+mod ground;
 pub mod jump;
 pub mod load;
 pub mod obstacles;
@@ -29,6 +32,7 @@ pub mod record;
 pub mod runtime_patch;
 
 pub use follow::{Follower, SkipCandidate, Steer, WalkEvent, Walker};
+pub use detour::DirectWay;
 pub use doors::InPlaceDoor;
 pub use graph::{CoverEdge, NavGraph, Space};
 pub use load::NavRecords;

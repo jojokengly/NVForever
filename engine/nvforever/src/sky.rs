@@ -36,15 +36,16 @@
 //! (far not beyond near) takes the other one, and a weather with neither has no fog
 //! [hypothesis, world.md §6].
 
+use fnv_extender::traits::*;
 use crate::fly::FlyCam;
 use crate::world::{game_to_bevy, WorldData};
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::visibility::RenderLayers;
 use bevy::light::{CascadeShadowConfig, CascadeShadowConfigBuilder, NotShadowCaster, NotShadowReceiver};
 use bevy::math::Affine2;
-use bevy::mesh::{Indices, PrimitiveTopology, VertexAttributeValues};
-use bevy::pbr::{DistanceFog, ExtendedMaterial, FogFalloff, MaterialExtension};
-use bevy::render::render_resource::{AsBindGroup, ShaderType};
+use bevy::mesh::{Indices, MeshVertexBufferLayoutRef, PrimitiveTopology, VertexAttributeValues};
+use bevy::pbr::{DistanceFog, ExtendedMaterial, FogFalloff, MaterialExtension, MaterialExtensionKey, MaterialExtensionPipeline};
+use bevy::render::render_resource::{AsBindGroup, RenderPipelineDescriptor, ShaderType, SpecializedMeshPipelineError};
 use bevy::render::storage::ShaderBuffer;
 use bevy::shader::ShaderRef;
 use bevy::prelude::*;
@@ -320,21 +321,28 @@ fn fade_length_words(length: f32, time_scale: f32) -> String {
 /// by view-space z plus depth bias, ascending, and that value grows towards the camera
 /// [documented: bevy_core_pipeline 0.19 Transparent3d], so a large negative bias draws the
 /// sky (centred on the camera) first; blended world meshes write no depth and would
-/// otherwise be painted over. Within the sky, lower biases are drawn first.
+/// otherwise be painted over. Within the sky, lower biases are drawn first. Sort only: the
+/// pipeline's depth bias, which `StandardMaterial` sets from the same number, is taken out
+/// again (`SkyDisplay::specialize`, #8371).
 pub(crate) const SKY_SORT_BIAS: f32 = -1.0e6;
 /// The cloud shapes' size against the atmosphere dome's. The dome is opaque and writes
-/// depth, and the blended sky parts carry [`SKY_SORT_BIAS`], which Bevy also applies as the
-/// pipeline's depth bias: with reversed depth that moves a part about 14 % farther off
-/// (10^6 steps of a 2^-23 mantissa, a factor 0.88 on its depth) [hypothesis from the
-/// figures below]. `clouds.nif`'s low shape (100 to 320 units from the centre) and its
-/// horizon shapes (411 to 445) are well inside the dome (250 to 490) and passed; its first
-/// shape, `CloudDome`, is 0 to 6 % *outside* the dome (461 to 446 units at 10 degrees up,
-/// 300 to 284 at 50, 250 to 250 at the top) [observed: `fnvtool nif decode`] and was never
-/// drawn, at 0.97 and 0.9 of its size either. So the urban weathers' clouds (NVUrbanClear,
-/// NVTheStripWeather: cloud layer 0, `NV_WastelandUpperSky2.dds`) were missing, while the
-/// same texture on layer 3 (NVWastelandHazy) showed [observed 2026-11-16/17 against the
-/// original in Freeside]. At 0.75 every cloud shape is under 0.8 of the dome's distance.
-/// The sky is centred on the camera, so the size changes nothing else.
+/// depth, and the clouds pass the depth test in front of it by their place alone: they have
+/// no depth bias (`SkyDisplay::specialize`). `clouds.nif`'s low shape (100 to 320 units from
+/// the centre) and its horizon shapes (411 to 445) are well inside the dome (250 to 490); its
+/// first shape, `CloudDome`, is 0 to 6 % *outside* the dome (461 to 446 units at 10 degrees
+/// up, 300 to 284 at 50, 250 to 250 at the top) [observed: `fnvtool nif decode`], so at its
+/// own size it would be behind it. At 0.75 every cloud shape is under 0.8 of the dome's
+/// distance. The sky is centred on the camera, so the size changes nothing else on the sky.
+///
+/// The figure was chosen while [`SKY_SORT_BIAS`] was also the pipeline's depth bias: with
+/// reversed depth that moved a part 6 to 14 % farther off where its triangles' corners are
+/// about equally deep (10^6 steps of a 2^-23 mantissa), and `CloudDome` was not drawn at 0.97
+/// or 0.9 either, so the urban weathers' clouds (NVUrbanClear, NVTheStripWeather: cloud layer
+/// 0, `NV_WastelandUpperSky2.dds`) were missing [observed 2026-11-16/17 against the original
+/// in Freeside]. The step's size comes from the largest depth in the triangle [documented:
+/// Vulkan specification, Depth Bias], so no size was enough for the triangles that reach from
+/// overhead, almost beside the camera's plane, to far in front of it: they went behind the
+/// dome at a high field of view (#8371) [hypothesis: from the models and the bias rule].
 const CLOUD_INSET: f32 = 0.75;
 
 /// Whether a transparent item's sort key (view distance plus depth bias, as Bevy sorts
@@ -757,23 +765,46 @@ pub struct SkyDisplay {
     pub light: SkyLight,
     /// The climate's sun texture (drawn on the dome only, so clouds pass in front).
     #[texture(101)]
-    #[sampler(102)]
     pub sun_texture: Option<Handle<Image>>,
-    /// The climate's sun glare texture (dome and clouds). No sampler of its own: sky.wesl reads
-    /// it with the sun texture's (102), so the material keeps within 16 fragment samplers with
-    /// the view's (Metal's and WebGPU's limit) [design]. On the dome that is the same descriptor
-    /// (`TextureCache::get` with clamp: linear, clamp-to-edge). The cloud layers carry no sun
-    /// texture, so theirs is the fallback image's (linear, repeat); `sun_texel` reads at level 0
-    /// inside [0, 1], so only the bilinear taps at the outermost texels differ [observed].
+    /// The climate's sun glare texture (dome and clouds). None of the sky's textures has a sampler
+    /// of its own: sky.wesl reads all three at level 0 with the view's directional shadow linear
+    /// sampler (view binding 7: linear, clamp to edge), so the material keeps within 16 fragment
+    /// samplers (Metal's and WebGPU's limit) with the view's, also when the reflection cube's joins
+    /// (a PBR pack with Reflections on authored materials, #7096) [design].
     #[texture(103)]
     pub glare_texture: Option<Handle<Image>>,
     /// Packed 256×96 Rgba16Float Hillaire 2020 transmittance + multi-scattering LUT (atmo_luts.rs).
     #[texture(105)]
-    #[sampler(106)]
     pub atmo_lut: Option<Handle<Image>>,
     /// Live per-frame sun direction (`xyz`, `w > 0.5` when active; [`SmoothSkySun`]).
     #[storage(107, read_only, visibility(fragment))]
     pub smooth_sun: Handle<ShaderBuffer>,
+    /// Draw this part before the water copies the scene, so that the surface seen from below
+    /// shows it (#2916): the clouds, stars and moon while the camera is under water
+    /// ([`sky_behind_the_surface`]). Off, a blended part is drawn after the water and loses
+    /// the depth test to it. Not in the bind group.
+    pub before_water: bool,
+}
+
+/// The sky's blended and additive parts.
+type OverTheDome = Or<(With<CloudLayer>, With<Stars>, With<MoonDisc>)>;
+
+/// Set [`SkyDisplay::before_water`] on the sky's blended and additive parts (the clouds, stars
+/// and moon) while the camera is under water, and clear it again above. A material is touched only when its value changes.
+pub(crate) fn sky_behind_the_surface(
+    submerged: Option<Res<crate::underwater::CameraSubmerged>>,
+    parts: Query<&MeshMaterial3d<SkyMaterial>, OverTheDome>,
+    materials: Option<ResMut<Assets<SkyMaterial>>>,
+) {
+    let Some(mut materials) = materials else { return };
+    let under = submerged.is_some_and(|s| s.0);
+    for part in &parts {
+        if materials.get(&part.0).is_some_and(|m| m.extension.before_water != under) {
+            if let Some(mut m) = materials.get_mut(&part.0) {
+                m.extension.before_water = under;
+            }
+        }
+    }
 }
 
 /// What the sky's parts take besides their own colour (sky.wesl): the sky level, linear
@@ -852,6 +883,28 @@ impl MaterialExtension for SkyDisplay {
     fn fragment_shader() -> ShaderRef {
         "embedded://nvforever/sky.wesl".into()
     }
+
+    fn render_before_transmission(&self) -> bool {
+        self.before_water
+    }
+
+    /// [`SKY_SORT_BIAS`] orders the draws only: `StandardMaterial`, whose `specialize` runs
+    /// first, has made the material's depth bias the rasteriser's too, and that is taken out
+    /// here (as `nif_material::raster_bias` does for the terrain layers). Every sky part stands
+    /// in front of the dome without it: the clouds by [`CLOUD_INSET`], the stars at 0.9 and the
+    /// moon at 0.8 ([`SUN_DISTANCE`]) of [`SKY_INNER`], the dome's height overhead, where it is
+    /// nearest. The dome itself has no bias.
+    fn specialize(
+        _: &MaterialExtensionPipeline,
+        descriptor: &mut RenderPipelineDescriptor,
+        _: &MeshVertexBufferLayoutRef,
+        _: MaterialExtensionKey<Self>,
+    ) -> Result<(), SpecializedMeshPipelineError> {
+        if let Some(depth_stencil) = descriptor.depth_stencil.as_mut() {
+            depth_stencil.bias.constant = 0;
+        }
+        Ok(())
+    }
 }
 
 /// Daylight (`SkyLight`) applies to every part but the additive ones; `sun` is the
@@ -899,7 +952,7 @@ pub fn sync_smooth_sun(
     sky: Option<Res<SkyState>>,
     smooth: Option<Res<SmoothSkySun>>,
     buffers: Option<ResMut<Assets<ShaderBuffer>>>,
-    photo: Option<Res<nvf_play::photo_mode::PhotoMode>>,
+    photo: Option<Res<nvf_play_photo::photo_mode::PhotoMode>>,
     mut last: Local<Option<[f32; 4]>>,
 ) {
     if photo.as_deref().is_some_and(|p| p.holds_view()) {
@@ -1131,6 +1184,11 @@ pub struct SkyState {
     /// The picture is graded by the image space (`--no-grade` and the settings page turn
     /// it off).
     pub grade: bool,
+    /// The settings page's No sun shadows indoors row ([`NO_INTERIOR_SUN_SHADOWS_KEY`],
+    /// #5246): in an interior with lighting of its own the sun (the cell's directional
+    /// light) casts no shadow maps. Off by default, the look before #5246 [design:
+    /// maintainer 2026-12-13, until observer check #101 says what the original does].
+    pub no_interior_sun_shadows: bool,
     /// Test aid: game hours per real second (0: time stands still).
     pub time_scale: f32,
     /// The time-lapse clock runs (set once the cells around the start are loaded).
@@ -1152,6 +1210,14 @@ pub struct SkyState {
     /// The climate's weathers with their gates, when the weather follows the climate
     /// (no --weather).
     choices: Vec<Choice>,
+    /// Last `RefreshCurrentClimate` generation applied to this `SkyState` (`None` on any
+    /// freshly constructed authored sky so worldspace travel/return reapplies session
+    /// climate overrides).
+    pub applied_climate_refresh_gen: Option<u64>,
+    /// Last `(climate_id, refresh_gen)` whose rebuild failed on this `SkyState`, so a
+    /// failed rebuild is not retried every frame until a new refresh request or a fresh
+    /// `SkyState` (e.g. worldspace travel).
+    pub failed_climate_refresh: Option<(u32, u64)>,
     /// The worldspace's base image space (WRLD INAM); without one there is no grade.
     pub image_space: Option<Cinematic>,
     /// The FormID of the worldspace's base image space (WRLD INAM or parent's), so live
@@ -1226,6 +1292,10 @@ pub struct SkyState {
     /// clock's source ([`Self::clock_source`]): hours of two sources are not compared
     /// [design, #7924].
     hour_index: Option<(Option<u64>, i64)>,
+    /// One-shot flag armed on the first indoor New Game frame (`begin_new_game_clock`) and
+    /// consumed by the opening quest's first indoor clock jump, or cleared on leaving the
+    /// interior [design, #9389].
+    new_game_clock_jump: bool,
     /// `--play`: GameDaysPassed as it stood when [`Self::follow_game_clock`] last moved the
     /// sky's hour, for the whole-day wait. It runs on with the hours, so the turn of its whole
     /// part (`days_passed`, at the hour the game began) is no day passing [design, #7924].
@@ -1238,7 +1308,7 @@ pub struct SkyState {
     /// A lightning flash's light now (linear RGB, added to the ambient light and the
     /// sky's glow; `crate::weather_fx`).
     pub(crate) flash: [f32; 3],
-    /// The scripts' wind (SetWindDirection, `fnv_game::nvse_jip12`): degrees from the
+    /// The scripts' wind (SetWindDirection, `fnv_extender::nvse_jip12`): degrees from the
     /// game's +x toward +y; `None` leaves `crate::tree`'s fixed direction.
     pub script_wind: Option<f32>,
     /// The scripts' moon textures by phase (SetMoonTexture), under `textures\`; `None`
@@ -1341,8 +1411,8 @@ impl Choice {
 pub fn indoors(streamer: Option<&crate::world::Streamer>, sky: Option<&SkyState>) -> bool {
     let streamer_vanilla_interior = streamer.is_some_and(|s| {
         s.interior.is_some_and(|id| {
-            !(nvf_play::codemods::host_api::phase3b::CODEMOD_INTERIOR_CELL_FORM_BASE
-                ..nvf_play::codemods::host_api::phase3b::CODEMOD_INTERIOR_CELL_FORM_END)
+            !(nvf_codemods::codemods::host_api::phase3b::CODEMOD_INTERIOR_CELL_FORM_BASE
+                ..nvf_codemods::codemods::host_api::phase3b::CODEMOD_INTERIOR_CELL_FORM_END)
                 .contains(&id)
         })
     });
@@ -1415,6 +1485,12 @@ impl SkyState {
     /// [`SkyState::new`] with climate `clim_id`.
     pub fn with_climate(world: &WorldData, clim_id: u32, pinned: Option<&str>, start: Option<&str>, hour: f32, seed: u64) -> Result<SkyState, String> {
         let clim = climate(world.lo, world.schema, clim_id).ok_or("climate unreadable")?;
+        Self::with_climate_data(world, clim, pinned, start, hour, seed)
+    }
+
+    /// [`SkyState::new`] with an already-resolved [`Climate`] (allowing runtime session
+    /// overrides from `SetClimateTraitNumeric`, `SetClimateSunTexture`, etc.).
+    pub fn with_climate_data(world: &WorldData, clim: Climate, pinned: Option<&str>, start: Option<&str>, hour: f32, seed: u64) -> Result<SkyState, String> {
         let most_likely = || default_weather(&clim, |g| global_value(world.lo, world.schema, g)).ok_or("climate lists no weather");
         let wid = match (pinned, start) {
             (Some(n), _) => find_weather(world, n).ok_or_else(|| format!("no weather {n}"))?,
@@ -1475,6 +1551,7 @@ impl SkyState {
             shadow_distance: DEFAULT_SHADOW_DISTANCE,
             shadow_reach: 1.0,
             shadow_layout: CascadeLayout::Quality,
+            no_interior_sun_shadows: false,
             grade: true,
             time_scale: 0.0,
             clock_running: false,
@@ -1484,6 +1561,8 @@ impl SkyState {
             fade: 1.0,
             look: Look::default(),
             choices,
+            applied_climate_refresh_gen: None,
+            failed_climate_refresh: None,
             image_space,
             world_image_space_id,
             weather_fog_overrides: HashMap::new(),
@@ -1509,6 +1588,7 @@ impl SkyState {
             rolls: 0,
             rng: seed,
             hour_index: None,
+            new_game_clock_jump: false,
             days_at_step: None,
             live_globals: HashMap::new(),
             resume: start.map(|_| wid),
@@ -1710,9 +1790,28 @@ impl SkyState {
         }
     }
 
+    /// A gating global's value as last read from the simulation.
+    pub fn live_global(&self, id: u32) -> Option<f32> {
+        self.live_globals.get(&id).copied()
+    }
+
+    /// Several gating globals as one frame of the simulation has them; the lists are
+    /// looked at once after all of them. Desert Natural Weathers zeroes some fifty
+    /// globals and sets its own back in one handler, and one roll per global showed
+    /// forty weathers in a frame [hypothesis].
+    pub fn set_live_globals(&mut self, values: impl IntoIterator<Item = (u32, f32)>) {
+        let mut changed = false;
+        for (id, v) in values {
+            changed |= self.live_globals.insert(id, v) != Some(v);
+        }
+        if changed {
+            self.follow_climate(!self.clock_seen);
+        }
+    }
+
     /// The list followed now: the region's or the climate's, and its name.
     fn list(&self) -> (&[Choice], String) {
-        match self.source {
+        match self.followed_source() {
             Some(i) => {
                 let r = &self.regions[i].region;
                 (&self.regions[i].choices, format!("region {} (priority {})", r.edid.as_deref().unwrap_or("?"), r.priority))
@@ -1721,9 +1820,25 @@ impl SkyState {
         }
     }
 
+    /// The region whose list is followed: the overriding region here, unless none of its
+    /// weathers is open now (each gated by a global that is 0), when the climate's list is
+    /// followed instead [design]. [hypothesis: Desert Natural Weathers' `WeatherMegaton` in
+    /// the Forever-Sunset author's modlist; exact mod version and reader tool not recorded
+    /// here] lists only `MegatonFalloutDecay`, gated by `MegatonDestroyedWeatherChance` (0
+    /// until Megaton is destroyed); followed regardless, nothing could be rolled and the
+    /// weather the save held stayed for good.
+    fn followed_source(&self) -> Option<usize> {
+        let i = self.source?;
+        (!self.eligible_in(&self.regions[i].choices).is_empty()).then_some(i)
+    }
+
     /// The entries of the list followed that a roll draws from now.
     fn eligible_now(&self) -> Vec<WeatherChoice> {
-        let (list, _) = self.list();
+        self.eligible_in(self.list().0)
+    }
+
+    /// The entries of `list` a roll draws from now ([`eligible`]).
+    fn eligible_in(&self, list: &[Choice]) -> Vec<WeatherChoice> {
         let h = self.real_hour();
         let entries: Vec<WeatherChoice> = list.iter().map(Choice::entry).collect();
         eligible(&entries, |g| {
@@ -1741,7 +1856,7 @@ impl SkyState {
             return;
         }
         let real_hour = self.real_hour();
-        let src = self.source.map(|i| self.regions[i].region.form_id);
+        let src = self.followed_source().map(|i| self.regions[i].region.form_id);
         let el = self.eligible_now();
         let key = (src, el.iter().map(|w| w.weather).collect::<Vec<u32>>());
         // The player's Improved Weather tweak: after a short fast travel nothing rolls,
@@ -1771,12 +1886,20 @@ impl SkyState {
             }
         }
         let (source, idx) = self.hour_index_now();
+        if self.interior.is_none() {
+            self.new_game_clock_jump = false;
+        }
         if why.is_none() && self.climate.volatility > 0 {
             if let Some((_, prev)) = self.hour_index.filter(|&(s, p)| s == source && idx > p) {
-                for _ in prev..idx.min(prev + 24) {
-                    if roll_due(self.climate.volatility, next_unit(&mut self.rng)) {
-                        why = Some("by the climate's volatility");
-                        break;
+                if idx - prev > 1 && self.interior.is_some() && std::mem::take(&mut self.new_game_clock_jump) {
+                    // The opening quest's first indoor clock jump sets the starting hour
+                    // without rolling climate volatility [design, #9389].
+                } else {
+                    for _ in prev..idx.min(prev + 24) {
+                        if roll_due(self.climate.volatility, next_unit(&mut self.rng)) {
+                            why = Some("by the climate's volatility");
+                            break;
+                        }
                     }
                 }
             }
@@ -2118,6 +2241,18 @@ impl SkyState {
         (self.clock_source(), self.clock_hours().floor() as i64)
     }
 
+    /// [design, #9389] Arm a one-shot skip for the opening quest's first indoor New Game
+    /// clock jump. Anchors `hour_index` to the initial calendar hour and sets
+    /// `new_game_clock_jump` so the opening quest's jump consumes it without rolling
+    /// climate volatility (or leaving the interior clears it), while later indoor waits and
+    /// sleeps, including ones on day zero, roll normally.
+    pub(crate) fn begin_new_game_clock(&mut self) {
+        if self.interior.is_some() {
+            self.hour_index = Some(self.hour_index_now());
+            self.new_game_clock_jump = true;
+        }
+    }
+
     /// Temporarily preview `hour` outdoors without rolling weather, advancing `days_passed`,
     /// or mutating the game simulation clock (`sky_follows_game` skips syncing while active)
     /// [design, #7524]. Returns `false` indoors or on non-finite input.
@@ -2390,7 +2525,7 @@ impl SkyState {
     }
 
     /// Every colour type now as stored (0..255), for GetCurrentSkyColor
-    /// (`fnv_game::nvse_jg9`).
+    /// (`fnv_extender::nvse_jg9`).
     pub fn all_color_bytes(&self) -> [[f32; 3]; 10] {
         use fnv_world::sky::ColorType::*;
         [SkyUpper, Fog, Unused, Ambient, Sunlight, Sun, Stars, SkyLower, Horizon, EffectLighting].map(|t| self.color_bytes(t))
@@ -2661,6 +2796,8 @@ impl SkyState {
     pub fn set_interior(&mut self, lighting: Option<fnv_world::lighting::CellLighting>) {
         if lighting.is_some() {
             self.clear_preview_hour();
+        } else {
+            self.new_game_clock_jump = false;
         }
         self.interior = lighting;
         // Every Travel calls this, including same-cell exterior moves [design, #2531;
@@ -3577,12 +3714,16 @@ pub fn setup_sky(
             NotShadowReceiver,
         ));
     }
+    // Spawned indoors with the No sun shadows indoors row on (a load into an interior), the
+    // sun starts without maps or cascades rather than waiting for graphics.rs
+    // `sun_shadow_quality` to take them off (#5246).
+    let casts = sky.shadows && !interior_sun_unshadowed(&sky);
     let mut sun = commands.spawn((
         Name::new("Sun"),
         Sun,
         DirectionalLight {
             illuminance: PI * light_unit(),
-            shadow_maps_enabled: sky.shadows,
+            shadow_maps_enabled: casts,
             shadow_depth_bias: SUN_DEPTH_BIAS,
             ..default()
         },
@@ -3593,7 +3734,7 @@ pub fn setup_sky(
         // On the current seamless doors place's slot (place_layers.rs).
         crate::place_layers::SlotAware,
     ));
-    if sky.shadows {
+    if casts {
         sun.insert(shadow_cascades(sky.shadow_distance, sky.shadow_reach, sky.shadow_layout, map_side(map.as_deref())));
     }
 }
@@ -3913,6 +4054,18 @@ pub(crate) fn casts_sun_shadows(on: bool, distance: f32) -> bool {
     on && distance > 0.0
 }
 
+/// The settings page's No sun shadows indoors row (#5246; [`SkyState::no_interior_sun_shadows`]).
+pub const NO_INTERIOR_SUN_SHADOWS_KEY: &str = "no-interior-sun-shadows";
+
+/// Whether the sun (here the cell's directional light) casts no shadow maps because this is
+/// an interior with lighting of its own and the No sun shadows indoors row is on (#5246).
+/// With the row off (the default) the sun casts the day's shadows indoors, as before. The
+/// one test for [`set_shadows`], the sun spawned in [`setup_sky`] and graphics.rs
+/// `shadow_key_of`.
+pub(crate) fn interior_sun_unshadowed(sky: &SkyState) -> bool {
+    sky.no_interior_sun_shadows && sky.interior.is_some()
+}
+
 /// The sun's shadow cascades, in game units ([`shadow_cascade_layout`]), for shadow maps
 /// `map` texels on a side.
 pub(crate) fn shadow_cascades(distance: f32, reach: f32, layout: CascadeLayout, map: usize) -> CascadeShadowConfig {
@@ -4086,14 +4239,16 @@ pub fn set_shadows(world: &mut World, on: bool) {
     if let Some(mut work) = world.get_resource_mut::<crate::quality_probe::Work>() {
         work.shadow_updates += 1;
     }
-    let distance = {
+    let (distance, indoors) = {
         let mut sky = world.resource_mut::<SkyState>();
         sky.shadows = on;
-        (sky.shadow_distance, sky.shadow_reach, sky.shadow_layout)
+        ((sky.shadow_distance, sky.shadow_reach, sky.shadow_layout), interior_sun_unshadowed(&sky))
     };
     let map = map_side(world.get_resource::<bevy::light::DirectionalLightShadowMap>());
-    // A shadow distance of 0% (the menu overhaul) casts none.
-    let on = casts_sun_shadows(on, distance.0);
+    // A shadow distance of 0% (the menu overhaul) casts none, and indoors with the No sun
+    // shadows indoors row on the sun (the cell's directional light) casts none either
+    // (#5246, graphics.rs `SunShadows::at`): the row's change waits for the way out.
+    let on = casts_sun_shadows(on, distance.0) && !indoors;
     let mut suns = world.query_filtered::<(Entity, &mut DirectionalLight), With<Sun>>();
     let lit: Vec<Entity> = suns
         .iter_mut(world)
@@ -4115,6 +4270,7 @@ pub fn set_shadows(world: &mut World, on: bool) {
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn update_clouds(
     sky: Res<SkyState>,
+    mut script: Option<ResMut<nvf_play::script::ScriptState>>,
     time: Res<Time>,
     data: Res<GameData>,
     mut textures: ResMut<TextureCache>,
@@ -4123,22 +4279,32 @@ pub fn update_clouds(
     cam: Query<&Transform, (With<FlyCam>, Without<CloudLayer>)>,
     mut clouds: Query<(&mut CloudLayer, &MeshMaterial3d<SkyMaterial>, &mut Transform, &mut Visibility), Without<FlyCam>>,
     mut logged: Local<Option<u32>>,
-    photo: Option<Res<nvf_play::photo_mode::PhotoMode>>,
+    photo: Option<Res<nvf_play_photo::photo_mode::PhotoMode>>,
 ) {
     let Ok(cam_t) = cam.single() else { return };
     // Photo mode holding the view (co-op): the clouds follow the camera and stand still.
     if photo.is_some_and(|p| p.holds_view()) {
         for (_, _, mut t, _) in &mut clouds {
-            t.translation = cam_t.translation;
+            if t.translation != cam_t.translation {
+                t.translation = cam_t.translation;
+            }
         }
         return;
     }
+    // ResetClouds refreshes both sets without disturbing the shared shadow clock.
+    let refresh = script.as_deref_mut().and_then(|s| s.rt.as_mut()).is_some_and(|rt| rt.game.take_cloud_resets());
     // Elapsed seconds, or the frozen phase of NVF_PLAY_DEBUG_CLOUD_PHASE (cloud_shadows.rs).
     let secs = crate::cloud_shadows::cloud_seconds(&time);
     // Set 0 shows the current weather while no fade runs; during a fade the set whose
     // texture already shows the new weather keeps it.
     for (mut cl, m, mut t, mut vis) in &mut clouds {
-        t.translation = cam_t.translation;
+        if refresh {
+            // Hidden layers refresh when they next appear.
+            cl.shows = None;
+        }
+        if t.translation != cam_t.translation {
+            t.translation = cam_t.translation;
+        }
         let (w, alpha) = match (&sky.look.prev, cl.set) {
             _ if sky.interior.is_some() => (None, 0.0),
             (None, 0) => (Some(&sky.weather), 1.0),
@@ -4147,7 +4313,7 @@ pub fn update_clouds(
             (Some(p), _) => (Some(p), 1.0 - sky.look.fade),
         };
         let Some(w) = w else {
-            *vis = Visibility::Hidden;
+            vis.set_if_neq(Visibility::Hidden);
             continue;
         };
         let new_texture = cl.shows != Some(w.form_id);
@@ -4195,7 +4361,7 @@ pub fn update_clouds(
             mat.base.uv_transform = Affine2::from_translation(Vec2::new(offset, 0.0));
             textured = mat.base.base_color_texture.is_some();
         }
-        *vis = if textured && alpha > 0.0 { Visibility::Inherited } else { Visibility::Hidden };
+        vis.set_if_neq(if textured && alpha > 0.0 { Visibility::Inherited } else { Visibility::Hidden });
         if cl.set == 0 && cl.layer == 0 && *logged != Some(w.form_id) {
             *logged = Some(w.form_id);
             let rates = [0, 1, 2, 3].map(|i| format!("{:.5}", sky.cloud_scroll(w, i)));
@@ -4219,7 +4385,7 @@ pub fn update_night_sky(
     mut moon: Query<(&mut Transform, &MeshMaterial3d<SkyMaterial>, &mut MoonDisc), (Without<FlyCam>, Without<Stars>)>,
     mut materials: ResMut<Assets<SkyMaterial>>,
     mut last: Local<Option<(f32, f32)>>,
-    (photo, mut last_cam): (Option<Res<nvf_play::photo_mode::PhotoMode>>, Local<Option<Vec3>>),
+    (photo, mut last_cam): (Option<Res<nvf_play_photo::photo_mode::PhotoMode>>, Local<Option<Vec3>>),
 ) {
     let Ok(cam_t) = cam.single() else { return };
     let cam_pos = cam_t.translation;
@@ -4229,10 +4395,14 @@ pub fn update_night_sky(
     // they stood; the hour's changes show when the view goes live again.
     if photo.is_some_and(|p| p.holds_view()) {
         for (mut t, _, _) in &mut stars {
-            t.translation = cam_pos;
+            if t.translation != cam_pos {
+                t.translation = cam_pos;
+            }
         }
-        for (mut t, _, _) in &mut moon {
-            t.translation += moved;
+        if moved != Vec3::ZERO {
+            for (mut t, _, _) in &mut moon {
+                t.translation += moved;
+            }
         }
         return;
     }
@@ -4244,8 +4414,10 @@ pub fn update_night_sky(
     let refresh = *last != Some((sky.hour, sky.days_passed));
     *last = Some((sky.hour, sky.days_passed));
     for (mut t, m, mut vis) in &mut stars {
-        t.translation = cam_pos;
-        *vis = if star_vis > 0.0 { Visibility::Inherited } else { Visibility::Hidden };
+        if t.translation != cam_pos {
+            t.translation = cam_pos;
+        }
+        vis.set_if_neq(if star_vis > 0.0 { Visibility::Inherited } else { Visibility::Hidden });
         if refresh {
             let c = sky.color(ColorType::Stars);
             let v = star_vis * STAR_STRENGTH;
@@ -4262,12 +4434,12 @@ pub fn update_night_sky(
     for (mut t, m, mut disc) in &mut moon {
         let moon_dir = -sun_dir;
         if indoors || moon_vis <= 0.0 || moon_dir.y < MOON_HIDDEN_Y {
-            t.scale = Vec3::ZERO;
+            if t.scale != Vec3::ZERO {
+                t.scale = Vec3::ZERO;
+            }
             continue;
         }
-        t.scale = Vec3::ONE;
-        t.translation = cam_pos + moon_dir * SUN_DISTANCE;
-        t.look_at(cam_pos, Vec3::Y);
+        t.set_if_neq(Transform::from_translation(cam_pos + moon_dir * SUN_DISTANCE).looking_at(cam_pos, Vec3::Y));
         let phase = sky.moon_phase();
         if refresh || disc.shown != Some(phase) {
             let color = Color::LinearRgba(LinearRgba::new(1.0, 1.0, 1.0, moon_vis));
@@ -4370,7 +4542,7 @@ pub fn tell_grade_sources(world: Option<Res<WorldData>>, sky: Option<Res<SkyStat
     info!("sky: sources: {}", fnv_world::imagespace::grade_sources(world.lo, world.schema, climate, now.1, now.2));
 }
 
-/// The sky's colours now, for GetCurrentSkyColor (`fnv_game::nvse_jg9`); populated in
+/// The sky's colours now, for GetCurrentSkyColor (`fnv_extender::nvse_jg9`); populated in
 /// interiors as well as exteriors [observed: `w6_t1_09_jg_sky_color_interior`,
 /// `docs/spec-notes/ext-jg9.md` §6].
 pub fn tell_sky_colors(sky: Res<SkyState>, mut script: Option<ResMut<nvf_play::script::ScriptState>>) {
@@ -4564,7 +4736,7 @@ pub fn update_sky(
         Option<Res<crate::cloud_shadows::CloudCoverPublished>>,
         Option<Res<crate::tone_presets::TonePresets>>,
         Option<Res<nvf_play::creator::CreatorMenu>>,
-        Option<Res<nvf_play::photo_mode::PhotoMode>>,
+        Option<Res<nvf_play_photo::photo_mode::PhotoMode>>,
     ),
     mut last_fair_sun: Local<([f32; 2], Option<[f32; 6]>)>,
 ) {
@@ -4587,7 +4759,7 @@ pub fn update_sky(
     // live again (`changed` is left set).
     if volume.4.as_deref().is_some_and(|p| p.holds_view()) {
         if let Ok((_, _, mut t)) = dome.single_mut() {
-            if t.scale != Vec3::ZERO {
+            if t.scale != Vec3::ZERO && t.translation != cam_pos {
                 t.translation = cam_pos;
             }
         }
@@ -4618,7 +4790,9 @@ pub fn update_sky(
         }
         let c = |v: [u8; 3]| to_color(v.map(fnv_world::sky::srgb_to_linear));
         if let Ok((_, _, mut t)) = dome.single_mut() {
-            t.scale = Vec3::ZERO;
+            if t.scale != Vec3::ZERO {
+                t.scale = Vec3::ZERO;
+            }
         }
         clear.0 = c(l.fog_color);
         let shown = |v: [u8; 3]| v.map(|b| b as f32 / 255.0);
@@ -4627,7 +4801,7 @@ pub fn update_sky(
         (sky.display_lights.ambient_color, sky.display_lights.ambient_brightness) = (ambient.color, ambient.brightness);
         if let Ok((mut light, mut t)) = sun.single_mut() {
             let from = game_to_bevy().rotation * interior_light_from(l.directional_rotation_xy, l.directional_rotation_z);
-            *t = Transform::IDENTITY.looking_to(-from, Vec3::Y);
+            t.set_if_neq(Transform::IDENTITY.looking_to(-from, Vec3::Y));
             let physical = nvf_assets::authored::physical_pbr();
             let display_color = crate::lights::display_color(shown(l.directional));
             light.color = if physical { to_color(l.directional.map(fnv_world::sky::srgb_to_linear)) } else { display_color };
@@ -4659,11 +4833,16 @@ pub fn update_sky(
     // drawn on it, so after the first interior, e.g. a new game's Doc Mitchell's house,
     // neither showed again).
     if let Ok((_, _, mut t)) = dome.single_mut() {
-        t.translation = cam_pos;
         if t.scale == Vec3::ZERO {
             info!("sky: outdoors again, the sky dome (with the sun disc and glare) shown");
         }
-        t.scale = sky_transform(cam_pos).scale;
+        let want_scale = sky_transform(cam_pos).scale;
+        if t.translation != cam_pos {
+            t.translation = cam_pos;
+        }
+        if t.scale != want_scale {
+            t.scale = want_scale;
+        }
     }
     // The sun light turns with the game clock every frame, not with the sky's half-minute
     // steps (`SkyState::sun_light_hour`); its colour still changes with the sky below.
@@ -4983,6 +5162,71 @@ mod tests {
         assert!(ring.positions.iter().all(|p| Vec3::from_array(*p).abs().cmple(Vec3::from(aabb.half_extents) + 1e-3).all()));
     }
 
+    /// Issue #8371: the sky's sort bias orders the draws and stays out of the depth buffer. The
+    /// pipelines are the ones the renderer builds (the mesh pipeline, then the whole sky
+    /// material's `specialize`), on wgpu's no-op device.
+    #[test]
+    fn the_sky_sort_bias_is_not_a_depth_bias() {
+        use bevy::mesh::MeshVertexBufferLayouts;
+        use bevy::pbr::{MaterialPipeline, MaterialPipelineKey, MeshLayouts, MeshPipeline, MeshPipelineKey, MeshPipelineViewLayouts};
+        use bevy::render::render_resource::{BufferBindingType, CompareFunction, SpecializedMeshPipeline};
+        use bevy::render::renderer::{RenderAdapter, RenderDevice};
+        use bevy::tasks::block_on;
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::NOOP,
+            flags: wgpu::InstanceFlags::default(),
+            memory_budget_thresholds: default(),
+            display: None,
+            backend_options: wgpu::BackendOptions { noop: wgpu::NoopBackendOptions { enable: true, ..default() }, ..default() },
+        });
+        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).expect("the no-op adapter");
+        let (device, _queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor { required_limits: adapter.limits(), ..default() })).expect("the no-op device");
+        let mut world = World::new();
+        world.insert_resource(RenderDevice::from(device));
+        world.insert_resource(RenderAdapter::new(adapter));
+        world.run_system_cached(bevy::pbr::init_mesh_pipeline_view_layouts).expect("the layouts");
+        let mesh_pipeline = MeshPipeline {
+            view_layouts: world.resource::<MeshPipelineViewLayouts>().clone(),
+            clustered_forward_buffer_binding_type: BufferBindingType::Storage { read_only: true },
+            mesh_layouts: MeshLayouts::new(world.resource::<RenderDevice>(), world.resource::<RenderAdapter>()),
+            shader: Handle::default(),
+            per_object_buffer_batch_size: None,
+            binding_arrays_are_usable: false,
+            clustered_decals_are_usable: false,
+            skins_use_uniform_buffers: false,
+            metadata_use_uniform_buffers: false,
+        };
+        let quad = Mesh::from(Rectangle::new(1.0, 1.0));
+        let layout = quad.get_mesh_vertex_buffer_layout(&mut MeshVertexBufferLayouts::default());
+        let mesh_key = MeshPipelineKey::BLEND_ALPHA | MeshPipelineKey::from_primitive_topology_and_strip_index(PrimitiveTopology::TriangleList, None);
+        let pipeline = MaterialPipeline { mesh_pipeline };
+        let new = || pipeline.mesh_pipeline.specialize(mesh_key, &layout).expect("the mesh pipeline");
+
+        let part = |alpha_mode, bias: f32| sky_material(StandardMaterial { alpha_mode, depth_bias: SKY_SORT_BIAS + bias, ..default() }, 0.0);
+        // The stars, the moon, then the cloud layers in both sets.
+        let mut parts = vec![(part(AlphaMode::Add, -30.0), -30.0), (moon_material(), -20.0)];
+        parts.extend((0..8).map(|i| (part(AlphaMode::Blend, i as f32), i as f32)));
+        for (m, bias) in parts {
+            // What the plain material would give: the sort bias as the depth bias.
+            let mut plain = new();
+            let key = MaterialPipelineKey { mesh_key, bind_group_data: m.base.bind_group_data() };
+            <StandardMaterial as Material>::specialize(&pipeline, &mut plain, &layout, key).expect("the plain material");
+            assert_eq!(plain.depth_stencil.expect("a depth state").bias.constant, (SKY_SORT_BIAS + bias) as i32);
+
+            let mut sky = new();
+            let key = MaterialPipelineKey { mesh_key, bind_group_data: m.bind_group_data() };
+            <SkyMaterial as Material>::specialize(&pipeline, &mut sky, &layout, key).expect("the sky material");
+            let depth = sky.depth_stencil.expect("a depth state");
+            assert_eq!(depth.bias, default(), "sky part at {bias}");
+            assert_eq!(depth.depth_compare, Some(CompareFunction::GreaterEqual), "nearer than the dome still passes");
+            assert_eq!(depth.depth_write_enabled, Some(false));
+
+            // The sort key keeps it, and with it the sky's place before the world.
+            assert_eq!(Material::depth_bias(&m), SKY_SORT_BIAS + bias);
+            assert!(sorts_with_sky(Material::depth_bias(&m)));
+        }
+    }
+
     /// Issue #2408: the base game's and its add-ons' weathers may name a cloud texture
     /// no archive has without a warning; a mod's weather, or one of no known file, may not.
     #[test]
@@ -5081,6 +5325,7 @@ mod tests {
             shadow_distance: DEFAULT_SHADOW_DISTANCE,
             shadow_reach: 1.0,
             shadow_layout: CascadeLayout::Quality,
+            no_interior_sun_shadows: false,
             grade: true,
             time_scale: 0.0,
             clock_running: false,
@@ -5090,6 +5335,8 @@ mod tests {
             fade: 1.0,
             look: Look::default(),
             choices: vec![choice(SAVED), choice(2)],
+            applied_climate_refresh_gen: None,
+            failed_climate_refresh: None,
             image_space: None,
             world_image_space_id: None,
             weather_fog_overrides: HashMap::new(),
@@ -5115,6 +5362,7 @@ mod tests {
             rolls: 0,
             rng: DEFAULT_WEATHER_SEED,
             hour_index: None,
+            new_game_clock_jump: false,
             days_at_step: None,
             live_globals: HashMap::new(),
             resume: Some(SAVED),
@@ -5165,6 +5413,7 @@ mod tests {
             shadow_distance: DEFAULT_SHADOW_DISTANCE,
             shadow_reach: 1.0,
             shadow_layout: CascadeLayout::Quality,
+            no_interior_sun_shadows: false,
             grade: true,
             time_scale: 0.0,
             clock_running: false,
@@ -5174,6 +5423,8 @@ mod tests {
             fade: 1.0,
             look: Look::default(),
             choices: vec![Choice { weather: weather(LISTED), chance: 100, global: None }, Choice { weather: weather(GATED), chance: 100, global: Some(gate) }],
+            applied_climate_refresh_gen: None,
+            failed_climate_refresh: None,
             image_space: None,
             world_image_space_id: None,
             weather_fog_overrides: HashMap::new(),
@@ -5199,6 +5450,7 @@ mod tests {
             rolls: 0,
             rng: DEFAULT_WEATHER_SEED,
             hour_index: None,
+            new_game_clock_jump: false,
             days_at_step: None,
             live_globals: HashMap::new(),
             resume: Some(HELD),
@@ -5212,6 +5464,60 @@ mod tests {
             codemod_override: None,
             preview_clock: None,
         }
+    }
+
+    #[test]
+    fn only_new_game_indoor_clock_jump_skips_weather_rolls() {
+        let (mut sky, regions) = region_test_sky();
+        sky.place_outdoors(&regions, 11, 150.0, 150.0);
+        sky.climate.volatility = 255;
+        sky.set_interior(Some(Default::default()));
+        sky.days_passed = 0.0;
+        let world = 42;
+        let cal = |hour: f32, days_passed: f32| fnv_sim::clock::Calendar {
+            year: 2281.0,
+            month: 10.0,
+            day: 19.0,
+            hour,
+            days_passed,
+        };
+
+        // Frame 1 (sky_follows_game order): note_calendar -> begin_new_game_clock -> follow_game_clock_with.
+        // Source changes from None to Some(world), so frame 1 sets hour_index without rolling
+        // and leaves the one-shot flag armed for the opening quest's jump on a later frame.
+        let c0 = cal(0.0, 0.0);
+        sky.note_calendar(&c0, world);
+        sky.begin_new_game_clock();
+        sky.follow_game_clock_with(c0.hour, c0.days_passed, None);
+        let before_tick = sky.rng;
+        let tick = cal(1.0, 0.0);
+        sky.note_calendar(&tick, world);
+        sky.follow_game_clock_with(tick.hour, tick.days_passed, None);
+        assert_ne!(sky.rng, before_tick, "a normal hour still rolls");
+        assert!(sky.new_game_clock_jump);
+        let rng_after_start = sky.rng;
+
+        // Opening quest jumps the clock indoors from 01:00 to 09:00.
+        let c1 = cal(9.0, 0.0);
+        sky.note_calendar(&c1, world);
+        sky.follow_game_clock_with(c1.hour, c1.days_passed, None);
+        assert_eq!(sky.rng, rng_after_start, "opening quest indoor clock jump skips volatility roll");
+
+        // A later indoor wait/sleep on day zero rolls normally.
+        let c2 = cal(15.0, 0.25);
+        sky.note_calendar(&c2, world);
+        sky.follow_game_clock_with(c2.hour, c2.days_passed, None);
+        assert_ne!(sky.rng, rng_after_start, "later day-0 indoor wait/sleep still rolls");
+
+        // Stepping outdoors clears an unspent flag so returning indoors still rolls.
+        sky.begin_new_game_clock();
+        sky.set_interior(None);
+        sky.set_interior(Some(Default::default()));
+        let rng = sky.rng;
+        let c3 = cal(21.0, 0.5);
+        sky.note_calendar(&c3, world);
+        sky.follow_game_clock_with(c3.hour, c3.days_passed, None);
+        assert_ne!(sky.rng, rng, "leaving interior clears any unspent new-game jump flag");
     }
 
     // Synthetic region and weather fixtures [design, #2531; no game data].
@@ -5231,6 +5537,19 @@ mod tests {
             choices: vec![Choice { weather: Weather { form_id: 4, ..Default::default() }, chance: 100, global: None }],
         }];
         (sky, vec![region])
+    }
+
+    /// A region whose only weather waits for a global that is 0 (e.g. Desert Natural
+    /// Weathers' `WeatherMegaton`) gives way to the climate: the save's held weather is
+    /// rolled away, not kept for good (`SkyState::followed_source`).
+    #[test]
+    fn weather_region_with_every_weather_closed_follows_the_climate() {
+        let (mut sky, mut regions) = region_test_sky();
+        let gate = Gate { id: GATE, edid: None, stored: Some(0.0) };
+        sky.regions[0].choices = vec![Choice { weather: Weather { form_id: 4, ..Default::default() }, chance: 0, global: Some(gate) }];
+        regions[0].weathers.clear();
+        sky.place_outdoors(&regions, 11, 150.0, 150.0);
+        assert_eq!(sky.weather.form_id, LISTED, "the climate's weather, not the held one");
     }
 
     #[test]
@@ -7515,7 +7834,8 @@ mod tests {
     /// and every spot call site passes `true`, every cascade call site `false`.
     #[test]
     fn the_temporal_filter_takes_the_light_kind_from_its_caller() {
-        let sampling = include_str!("../../vendor/bevy_pbr/src/render/shadow_sampling.wesl");
+        // A Windows checkout may have CRLF line endings.
+        let sampling = include_str!("../../vendor/bevy_pbr/src/render/shadow_sampling.wesl").replace("\r\n", "\n");
         let start = sampling.find("fn calculate_uv_offset_scale_jimenez_fourteen(").expect("the function");
         let body = &sampling[start..];
         let body = &body[..body.find("\nfn ").unwrap_or(body.len())];
@@ -7523,9 +7843,9 @@ mod tests {
         assert!(body.contains("&& !is_spot;"), "{body}");
         assert!(!body.contains("abs(texel_size - SPOT_SHADOW_TEXEL_SIZE)"), "{body}");
 
-        let shadows = include_str!("../../vendor/bevy_pbr/src/render/shadows.wesl");
-        let fog = include_str!("../../vendor/bevy_pbr/src/volumetric_fog/volumetric_fog.wesl");
-        let nif = include_str!("../../nvf-assets/src/nif_material.wesl");
+        let shadows = include_str!("../../vendor/bevy_pbr/src/render/shadows.wesl").replace("\r\n", "\n");
+        let fog = include_str!("../../vendor/bevy_pbr/src/volumetric_fog/volumetric_fog.wesl").replace("\r\n", "\n");
+        let nif = include_str!("../../nvf-assets/src/nif_material.wesl").replace("\r\n", "\n");
         // Spot lights: both of `shadows.wesl`'s spot calls and the volumetric fog's.
         assert_eq!(shadows.matches("SPOT_SHADOW_TEXEL_SIZE,\n            (*light).soft_shadow_size,\n            true,").count(), 1);
         assert_eq!(shadows.matches("SPOT_SHADOW_TEXEL_SIZE,\n        true,\n    );").count(), 1);
@@ -7551,7 +7871,7 @@ mod tests {
         ));
         app.insert_resource(sky)
             .insert_resource(SmoothSkySun(handle.clone()))
-            .insert_resource(nvf_play::photo_mode::PhotoMode::default())
+            .insert_resource(nvf_play_photo::photo_mode::PhotoMode::default())
             .add_systems(Update, sync_smooth_sun);
 
         app.update();
@@ -7572,7 +7892,7 @@ mod tests {
 
         // Holding the view in photo mode freezes the smooth sun buffer until released.
         {
-            let mut photo = app.world_mut().resource_mut::<nvf_play::photo_mode::PhotoMode>();
+            let mut photo = app.world_mut().resource_mut::<nvf_play_photo::photo_mode::PhotoMode>();
             photo.on = true;
             photo.coop = true;
         }
@@ -7583,7 +7903,7 @@ mod tests {
         assert_eq!(while_held, expected);
 
         // Releasing photo mode catches up to the live clock immediately.
-        app.world_mut().resource_mut::<nvf_play::photo_mode::PhotoMode>().on = false;
+        app.world_mut().resource_mut::<nvf_play_photo::photo_mode::PhotoMode>().on = false;
         let expected_released = smooth_sun_value(app.world().resource::<SkyState>().sun_light_dir());
         assert_ne!(expected_released, expected);
         app.update();
@@ -7604,7 +7924,7 @@ mod tests {
         assert!(dir0.y > MOON_HIDDEN_Y);
         let moon_mat = app.world_mut().resource_mut::<Assets<SkyMaterial>>().add(moon_material());
         app.insert_resource(sky)
-            .insert_resource(nvf_play::photo_mode::PhotoMode::default())
+            .insert_resource(nvf_play_photo::photo_mode::PhotoMode::default())
             .add_systems(Update, update_night_sky);
         app.world_mut().spawn((FlyCam { yaw: 0.0, pitch: 0.0, speed: 0.0 }, Transform::IDENTITY));
         let moon = app
@@ -8461,5 +8781,38 @@ mod tests {
         assert_eq!(lit.real_sun_dir_game(), day_sun_dir, "real_sun_dir_game stays at real hour");
         assert_ne!(lit.sun_dir_game(), day_sun_dir, "visual sun_dir_game moves to preview hour");
         assert_eq!(lit.color_bytes(ColorType::Fog), day_fog, "color_bytes stays at real hour");
+    }
+
+    #[test]
+    fn set_live_globals_applies_batch_before_rolling_weather() {
+        const G1: u32 = 101;
+        const G2: u32 = 102;
+        const G3: u32 = 103;
+        let mut sky = SkyState {
+            climate: Climate { volatility: 0, ..Default::default() },
+            weather: Weather { form_id: 1, ..Default::default() },
+            hour: 12.0,
+            days_passed: 1.0,
+            choices: vec![
+                Choice { weather: Weather { form_id: 1, ..Default::default() }, chance: 50, global: Some(Gate { id: G1, edid: None, stored: Some(1.0) }) },
+                Choice { weather: Weather { form_id: 2, ..Default::default() }, chance: 50, global: Some(Gate { id: G2, edid: None, stored: Some(0.0) }) },
+                Choice { weather: Weather { form_id: 3, ..Default::default() }, chance: 50, global: Some(Gate { id: G3, edid: None, stored: Some(0.0) }) },
+            ],
+            pick: 1,
+            rng: DEFAULT_WEATHER_SEED,
+            ..Default::default()
+        };
+        sky.place(Some(None), true);
+        let rolls_before = sky.rolls;
+        // Updating G1/G2/G3 together triggers at most one roll, even though intermediate
+        // single-global states would each differ from the previous eligible set.
+        sky.set_live_globals([(G1, 0.0), (G2, 1.0), (G3, 1.0)]);
+        assert_eq!(sky.live_global(G1), Some(0.0));
+        assert_eq!(sky.live_global(G2), Some(1.0));
+        assert_eq!(sky.live_global(G3), Some(1.0));
+        assert_eq!(sky.rolls, rolls_before + 1);
+        // Repeating the same values does not roll again.
+        sky.set_live_globals([(G1, 0.0), (G2, 1.0), (G3, 1.0)]);
+        assert_eq!(sky.rolls, rolls_before + 1);
     }
 }

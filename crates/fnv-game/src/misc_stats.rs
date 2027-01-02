@@ -201,8 +201,33 @@ impl Game<'_> {
     /// The player's statistic `code` goes up by `n`.
     pub fn count_stat(&mut self, code: u16, n: f64) {
         if n != 0.0 {
-            *self.player.misc_stats.entry(code).or_default() += n;
+            self.add_misc_stat(code, n);
             self.challenge_stat(code, n);
+        }
+    }
+
+    // Script changes share the counter but do not advance gameplay challenges.
+    pub(crate) fn add_misc_stat(&mut self, code: u16, n: f64) {
+        if n != 0.0 {
+            let before = self.misc_stat(code);
+            *self.player.misc_stats.entry(code).or_default() += n;
+            self.notify_misc_stat(code, before);
+        }
+    }
+
+    pub(crate) fn notify_misc_stat(&mut self, code: u16, before: f64) {
+        use fnv_script::vm::XVal;
+        if usize::from(code) >= NAMES.len() || !self.handled("showoff:onpcmiscstatchange") {
+            return;
+        }
+        let total = self.misc_stat(code).trunc();
+        let delta = total - before.trunc();
+        if delta != 0.0 {
+            self.dispatch_event(
+                "ShowOff:OnPCMiscStatChange",
+                vec![XVal::Num(f64::from(code)), XVal::Num(delta), XVal::Num(total)],
+                Some(FormId::PLAYER_REF),
+            );
         }
     }
 
@@ -229,18 +254,32 @@ impl Game<'_> {
         // JohnnyGuitar's sleep/wait handlers: 1 wait, 2 sleep [documented:
         // SetJohnnyOnSleepWaitEventHandler] (`crate::nvse_jg8`).
         let mode = fnv_script::vm::XVal::Num(if sleep { 2.0 } else { 1.0 });
-        self.jg8_fire(crate::nvse_jg8::Ev::SleepWait, std::slice::from_ref(&mode), vec![mode.clone()]);
+        (crate::ext_calls::EXTENDER.jg8_fire)(self, crate::ext_state::nvse_jg8::Ev::SleepWait, std::slice::from_ref(&mode), vec![mode.clone()]);
     }
 
     /// A quest was completed (CompleteQuest, a Complete Quest stage): every quest counts,
     /// shown in the Pip-Boy or not [hypothesis: the original's Save 3, in Doc Mitchell's
     /// house before VCG01 can finish, already reads 1].
     pub(crate) fn quest_completed(&mut self, quest: FormId) {
-        self.count_stat(QUESTS_COMPLETED, 1.0);
+        let temporary = self.scripted_teardown(quest);
+        if !temporary {
+            self.count_stat(QUESTS_COMPLETED, 1.0);
+        }
         self.cover_completed(quest);
-        self.emit(crate::trace::EventKind::QuestCompleted { quest });
-        self.coop_rewards.completed(self.frame, quest);
-        self.jg_event(crate::nvse_jip3::JgEvent::CompleteQuest, Some(quest));
+        let silent = self.ui.suppress_quest_messages;
+        self.emit(crate::trace::EventKind::QuestCompleted { quest, silent });
+        // Keep the host's quest log in sync, but a replay must not collect nearby
+        // live gains into a new reward for an already paid quest (#8804).
+        if self.coop_replaying {
+            if self.coop_rewards.on && !temporary {
+                self.coop_rewards.ended.push((quest, false));
+            }
+        } else if temporary {
+            self.coop_rewards.completion_gains(self.frame, quest);
+        } else {
+            self.coop_rewards.completed(self.frame, quest);
+        }
+        (crate::ext_calls::EXTENDER.jg_event)(self, crate::ext_state::nvse_jip3::JgEvent::CompleteQuest, Some(quest));
     }
 
     /// The player killed `victim` (called while it still lives): an NPC is a person, a

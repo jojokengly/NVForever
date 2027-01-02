@@ -55,6 +55,8 @@ fn skilled_starts(g: &mut Game, id: u32) {
         usage: 0.0,
         worn: None,
         inactive: false,
+        scripted: false,
+        flags: 0,
         aid_state: Default::default(),
     });
     crate::functions::actor::add_modifier(g, P, BARTER, 5.0).unwrap();
@@ -75,7 +77,7 @@ fn data_with_skilled() -> (GameData, FormStore, RefTable) {
     data.perks.insert(
         SKILLED,
         PerkDef {
-            name: "Skilled".into(),
+            name: "Many Trades".into(),
             description: String::new(),
             icon: None,
             is_trait: true,
@@ -96,7 +98,7 @@ fn data_with_traits() -> (GameData, FormStore, RefTable) {
     data.perks.insert(
         BASE_TRAIT,
         PerkDef {
-            name: "Trigger Discipline".into(),
+            name: "Steady Thumbs".into(),
             description: String::new(),
             icon: None,
             is_trait: true,

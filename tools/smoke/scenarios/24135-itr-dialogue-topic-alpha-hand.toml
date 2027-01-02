@@ -1,0 +1,19 @@
+[[scenario]]
+name = "itr-dialogue-topic-alpha-hand"
+source = "docs/spec-notes/ext-itr.md §8 (SetDialogueTopicEntryAlpha), #10691"
+note = "Registers an ITR:OnDialogueMenuBuild handler that dims row 0 to alpha 64 via SetDialogueTopicEntryAlpha, talks to Sunny Smiles with the hand-built dialogue menu, and captures itr_alpha_hand.png"
+areas = ["ui", "dialogue", "scripts"]
+paths = [
+  "crates/fnv-extender/src/nvse_itr2.rs",
+  "crates/fnv-game/src/ext_state/nvse_itr2.rs",
+  "engine/nvf-play/src/dialogue.rs",
+  "engine/nvf-play/src/dialogue_menu.rs",
+]
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_CONSOLE = "5:SetEventHandler \"ITR:OnDialogueMenuBuild\" ({ref rS} => SetDialogueTopicEntryAlpha 0 64);5.2:close", NVF_PLAY_TEST_TALK = "8:SunnyRef=leave", NVF_PLAY_TEST_TALK_DELAY = "15", NVF_PLAY_TEST_SHOTS = "20:itr_alpha_hand.png" }
+args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--hour", "12", "--size", "1280x720"]
+run_seconds = 55
+expect = [
+  { text = "dialogue menu: [Tab] Goodbye shown at the left of the choices", min = 1, label = "the hand-built dialogue menu draws the choices" },
+  { text = "test aid: screenshot itr_alpha_hand.png", label = "screenshot captured while choices are visible" },
+  { re = 'tiles: DialogMenu', count = 0, label = "nothing of the tile view" },
+]

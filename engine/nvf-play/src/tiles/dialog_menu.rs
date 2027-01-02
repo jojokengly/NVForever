@@ -23,9 +23,9 @@
 //!   the same before its scripts, for what the model changes outside a transition. Each trait is
 //!   written only when the model's value for it changed: a script's change to a label, an alpha
 //!   or a flag stands until the model changes that very thing, and a new selection changes none
-//!   of them. [`write_system`], after the scripts, measures, places and decides readiness, and
-//!   `super::update` works the tree out to be drawn. A conversation that starts this frame
-//!   builds the menu there at the latest, so its first frame is the tiles' too. Placement
+//!   of them. [`write_system`] measures and places after the scripts. Once `super::update`
+//!   steps gradients and evaluates the tree, [`finish_frame`] checks what will actually
+//!   be drawn and reports a new placement only if that check succeeds. Placement
 //!   ([`place`]) reads the file's evaluated numbers, so they are part of what makes it run
 //!   again ([`Placement`]).
 //! - **The scroll** ([`place`]) goes by whole rows, as the hand-built menu's [owner choice
@@ -89,8 +89,8 @@ const FILL: &str = "DialogMenu/NOGLOW_BRANCH/DM_TopicList/lb_highlight_box/NVF_S
 const HINT: &str = "DialogMenu/NOGLOW_BRANCH/NVF_GoodbyeHint";
 const HINT_BOX: &str = "DialogMenu/NOGLOW_BRANCH/NVF_GoodbyeHint/NVF_GoodbyeHintBox";
 const HINT_TEXT: &str = "DialogMenu/NOGLOW_BRANCH/NVF_GoodbyeHint/NVF_GoodbyeHintText";
-const OWN_TEMPLATES: &str = r#"<template name="NVF_SelectionFillTemplate"><rect name="NVF_SelectionFill">
-  <red>0</red><green>0</green><blue>0</blue></rect></template>
+const OWN_TEMPLATES: &str = r#"<template name="NVF_SelectionFillTemplate"><hotrect name="NVF_SelectionFill">
+  <red>0</red><green>0</green><blue>0</blue></hotrect></template>
 <template name="NVF_GoodbyeHintTemplate"><rect name="NVF_GoodbyeHint"><depth>3</depth><visible>0</visible>
   <image name="NVF_GoodbyeHintBox"><filename>Interface\Shared\Background\solid_black.dds</filename><zoom>-1</zoom></image>
   <text name="NVF_GoodbyeHintText"><font>6</font><depth>1</depth></text></rect></template>"#;
@@ -252,8 +252,9 @@ fn check_measured(ui: &Ui, view: &MenuView) -> Result<(), String> {
 /// [design] What the view is not whole without, once laid out: what the renderer would paint
 /// and what the pointer could reach, each read from the renderer's and the input's own
 /// selection, so a tile of a kind or with content they do not take counts as missing. The name,
-/// and the band and the line while there is a line; the band, brackets, frame, a text and a
-/// reachable region for each row shown, and the scroll bar's pieces when it is called for.
+/// and the line while there is one, on the band unless its own `visible` is off then; the band,
+/// brackets, frame, a text and a reachable region for each row shown, and the scroll bar's
+/// pieces when it is called for.
 fn check_drawn(ui: &Ui, view: &MenuView, menu: TileId) -> Result<(), String> {
     use super::draw::{pieces, Select};
     let drawn = pieces(ui, menu, &|_: f64, _: &str, _: Option<f64>| (0.0, 0.0), Select::Whole { kept: &[], strip: None }, true).0;
@@ -287,7 +288,12 @@ fn check_drawn(ui: &Ui, view: &MenuView, menu: TileId) -> Result<(), String> {
     }
     if view.choices.is_empty() {
         if !view.line.as_deref().map_or("", str::trim).is_empty() {
-            need(BAND)?;
+            // A file may keep the band for the choices and show a line on none [observed: read in
+            // Vanilla UI Plus 9.48's dialog_menu.xml, whose band takes the topic list's `visible`,
+            // off while a line is up].
+            if ui.find_tile(BAND).is_none_or(|t| ui.tile(t).get("visible").is_none_or(Value::truthy)) {
+                need(BAND)?;
+            }
             need(LINE)?;
         }
         if !ui.find_tile(CLICK_AREA).is_some_and(reached) {
@@ -434,9 +440,25 @@ impl SharedWritten {
     }
 }
 
+/// [design] How many tries one view gets to lay out before it is left to the hand-built menu
+/// until it changes. A mod's menu can fail every time (a tile it hides counts as missing), and
+/// each try lays the whole tree out again: 23 ms a frame for as long as a line was said
+/// [observed: Forever-Sunset author's Nuclear Sunset list, DM_TextBackground draws nothing,
+/// 2026-12-11; measurement log/tool not recorded here].
+const FAILED_DRAWS: u32 = 3;
+
+/// A view that did not lay out, and how often.
+struct Failed {
+    view: MenuView,
+    list: ListId,
+    times: u32,
+}
+
 /// What the steps of a frame keep between them and between frames.
 #[derive(Default)]
 pub struct Written {
+    /// The view that last failed to lay out ([`FAILED_DRAWS`]).
+    failed: Option<Failed>,
     /// The speaker's name as last worked out with the world at hand, for a transition with
     /// none ([`boundary`]).
     speaker: Option<(fnv_sim::FormId, String)>,
@@ -455,6 +477,8 @@ pub struct Written {
     crop: Option<CropKept>,
     /// The menu whose row template was tried.
     probed: Option<TileId>,
+    /// This conversation's menu was drawn whole at least once ([`set_aside`]).
+    whole: bool,
     /// The reasons warned already: once each, as long as the run lasts.
     warned: std::collections::HashSet<String>,
     /// Tests stand in for the real file's expressions ([`evaluate`]).
@@ -475,6 +499,19 @@ impl Written {
         }
     }
 
+    /// Count a try at laying `view` out that failed.
+    fn draw_failed(&mut self, view: &MenuView, list: &ListId) {
+        match self.failed.as_mut().filter(|f| f.list == *list && f.view == *view) {
+            Some(f) => f.times = f.times.saturating_add(1),
+            None => self.failed = Some(Failed { view: view.clone(), list: list.clone(), times: 1 }),
+        }
+    }
+
+    /// Whether this view failed [`FAILED_DRAWS`] times, so it is not tried again.
+    fn gave_up(&self, view: &MenuView, list: &ListId) -> bool {
+        self.failed.as_ref().is_some_and(|f| f.times >= FAILED_DRAWS && f.list == *list && f.view == *view)
+    }
+
     /// The menu stays hand-built for now: nothing of the preparation is left behind, and the
     /// next frame prepares it afresh.
     fn fall_back(&mut self, ui: &mut Ui) {
@@ -482,17 +519,21 @@ impl Written {
         release_crop(ui, self);
         self.published = None;
         self.placed = None;
+        self.whole = false;
+        self.moved = false;
         self.sizes.clear();
         self.scroll = RowScroll::default();
     }
 
     /// No conversation any more (no tree at all when `ui` is `None`).
     fn forget(&mut self, ui: Option<&mut Ui>) {
+        self.failed = None;
         match ui {
             Some(ui) => self.fall_back(ui),
             None => {
                 self.published = None;
                 self.placed = None;
+                self.whole = false;
                 self.crop = None;
             }
         }
@@ -603,8 +644,9 @@ pub fn publish(ui: &mut Ui, view: &MenuView, list: &ListId, written: &mut Writte
         if old.is_none_or(|c| c.label != choice.label) {
             set(ui, row, "string", Value::Str(choice.label.trim().to_string()));
         }
-        if old.is_none_or(|c| c.darkened != choice.darkened) {
-            set(ui, row, "_line_alpha", Value::Num(if choice.darkened { DIM_ALPHA } else { 255.0 }));
+        if old.is_none_or(|c| c.darkened != choice.darkened || c.alpha != choice.alpha) {
+            let alpha = choice.alpha.map_or(if choice.darkened { DIM_ALPHA } else { 255.0 }, f64::from);
+            set(ui, row, "_line_alpha", Value::Num(alpha));
         }
     }
     written.published = Some(Published { menu, list: list.clone(), view: view.clone(), visible: true });
@@ -759,9 +801,8 @@ fn place_hint(ui: &mut Ui, view: &MenuView, setting: bool) {
 /// row, so it changes as the list scrolls [design].
 fn write_scroll(ui: &mut Ui, scroll: &RowScroll) {
     let Some(bar) = ui.find_tile(BAR) else { return };
-    set(ui, bar, "_current_value", Value::Num(scroll.value));
+    super::list::write_bar_value(ui, bar, scroll.value);
     set(ui, bar, "_jump_size", Value::Num(scroll.jump.max(1.0)));
-    set(ui, bar, "_SetInCode", Value::Num(1.0));
 }
 
 /// Work the tree out, what a test's stand-in does for the real file's expressions too.
@@ -807,7 +848,6 @@ fn settle(ui: &mut Ui, now: &Shown, written: &mut Written, round: &mut dyn FnMut
     fnv_ui::input::mark_clip_windows(ui, now.menu);
     if written.moved {
         evaluate(ui, written);
-        check_drawn(ui, &now.view, now.menu)?;
     }
     Ok(())
 }
@@ -815,6 +855,14 @@ fn settle(ui: &mut Ui, now: &Shown, written: &mut Written, round: &mut dyn FnMut
 /// A frame of the menu shown, with what the first step does (a conversation that started in
 /// the scripts has had none), then [`settle`].
 pub fn write(ui: &mut Ui, now: &Shown, written: &mut Written, round: &mut dyn FnMut(&mut Ui, &[TileId], &mut SizesWritten) -> usize) -> Result<(), String> {
+    write_layout(ui, now, written, round)?;
+    if written.moved {
+        check_drawn(ui, &now.view, now.menu)?;
+    }
+    Ok(())
+}
+
+fn write_layout(ui: &mut Ui, now: &Shown, written: &mut Written, round: &mut dyn FnMut(&mut Ui, &[TileId], &mut SizesWritten) -> usize) -> Result<(), String> {
     if let Tiled::No(reason) = prepare(ui, written) {
         return Err(reason);
     }
@@ -1039,19 +1087,58 @@ impl DialogTiles {
     }
 }
 
+/// Whether a main part of the menu, or a tile above it, is hidden (`visible` 0 or `alpha` 0)
+/// though the model has something for it to show. The menu's own tile does not count.
+///
+/// [design, #9606] In a menu already drawn whole in this conversation ([`Written::whole`]) only a
+/// script does that: Dialogue History puts the menu's parts away while its own list, which
+/// lives in the same tree, is up [hypothesis: read from a player's log, where the speaker's name
+/// drew nothing]. The tree is then drawn as the script left it. A menu never drawn whole
+/// is a broken file's as before, and so is a picture lost from a part that is not hidden.
+fn set_aside(ui: &Ui, view: &MenuView, menu: TileId) -> bool {
+    let hidden = |path: &str| {
+        let mut at = ui.find_tile(path);
+        while let Some(t) = at.filter(|&t| t != menu) {
+            let tile = ui.tile(t);
+            if tile.get("visible").is_some_and(|v| !v.truthy()) || (tile.get("alpha").is_some() && num(ui, t, "alpha") <= 0.0) {
+                return true;
+            }
+            at = tile.parent;
+        }
+        false
+    };
+    let line = !view.line.as_deref().map_or("", str::trim).is_empty();
+    (!view.speaker.trim().is_empty() && hidden(NAME))
+        || if view.choices.is_empty() { line && (hidden(BAND) || hidden(LINE)) } else { hidden(BAND) || hidden(LIST) }
+}
+
 /// The tree as it is to be drawn: still whole ([`check_drawn`], whatever changed it since it was
-/// placed: a script, a gradient), and then what can be hit, for the next frame's input. Otherwise
-/// the whole hand-built menu, from this very frame's drawing.
+/// placed: a script, a gradient) or put aside by a script ([`set_aside`]), and then what can be
+/// hit, for the next frame's input. Otherwise the whole hand-built menu, from this very frame's
+/// drawing.
 fn finish_frame(ui: &mut Ui, state: &mut DialogTiles, written: &mut Written) {
     if !state.drawn() {
         return;
     }
+    let moved = std::mem::take(&mut written.moved);
     let checked = match (state.menu, written.published.as_ref()) {
-        (Some(menu), Some(p)) => check_drawn(ui, &p.view, menu),
+        (Some(menu), Some(p)) => match check_drawn(ui, &p.view, menu) {
+            Ok(()) => {
+                written.whole = true;
+                Ok(())
+            }
+            Err(_) if written.whole && set_aside(ui, &p.view, menu) => Ok(()),
+            broken => broken,
+        },
         _ => Ok(()),
     };
     match checked {
-        Ok(()) => state.take_hits(ui),
+        Ok(()) => {
+            if let Some(placed) = written.placed.as_ref().filter(|_| moved) {
+                info!("{}", describe(ui, &placed.shown));
+            }
+            state.take_hits(ui);
+        }
         Err(reason) => {
             written.warn(&Tiled::No(reason));
             written.fall_back(ui);
@@ -1106,10 +1193,12 @@ fn ask_for_menu(game: &mut fnv_game::Game<'_>, files: &super::MenuFiles, written
 /// runtime's, which the frame's own steps put right before anything is drawn. The menu is built
 /// here for a conversation just started. Nothing is decided here.
 pub(crate) fn boundary(game: &mut fnv_game::Game<'_>, written: &mut Written) {
-    let Some(who) = game.dialogue.as_ref().map(crate::dialogue::speaker_form) else { return };
+    let Some(who) = crate::dialogue::speaker_form(game) else { return };
     if game.ui_files.is_none() {
         return;
     }
+    // `screen()` in the menus' units from the first line on: this frame's was written for the HUD (#9909).
+    fnv_game::ui_loading::raise_menu_screen(game, fnv_game::game::menus::DIALOGUE);
     if game.ui_tree.menu(DIALOG_MENU).is_none() && !written.build_asked {
         written.build_asked = true;
         // Scripts run: the pause and main menus are not up.
@@ -1150,8 +1239,7 @@ pub(crate) fn install_hook(mut script: ResMut<crate::script::ScriptState>, switc
 
 /// Remember the speaker's name, worked out with the world at hand, for [`boundary`].
 fn keep_speaker(game: &fnv_game::Game<'_>, view: Option<&MenuView>, written: &mut Written) {
-    if let (Some(view), Some(c)) = (view, game.dialogue.as_ref()) {
-        let who = crate::dialogue::speaker_form(c);
+    if let (Some(view), Some(who)) = (view, crate::dialogue::speaker_form(game)) {
         if written.speaker.as_ref().is_none_or(|(form, name)| *form != who || *name != view.speaker) {
             written.speaker = Some((who, view.speaker.clone()));
         }
@@ -1178,13 +1266,17 @@ pub(crate) fn publish_system(mut script: ResMut<crate::script::ScriptState>, swi
     }
     let Ok(mut written) = shared.0.lock() else { return };
     ask_for_menu(game, &files, &mut written);
+    let creating = creator.is_some_and(|c| c.is_open());
+    let view = crate::dialogue::view(game, &sim).filter(|_| !creating);
+    let list = crate::dialogue::list_id(game);
+    keep_speaker(game, view.as_ref(), &mut written);
+    if switch.dialog && view.as_ref().zip(list.as_ref()).is_some_and(|(v, l)| written.gave_up(v, l)) {
+        return;
+    }
     if !prepare(&mut game.ui_tree, &mut written).yes() {
         return;
     }
-    let creating = creator.is_some_and(|c| c.is_open());
-    let view = crate::dialogue::view(game, &sim).filter(|_| !creating);
-    keep_speaker(game, view.as_ref(), &mut written);
-    match (view, crate::dialogue::list_id(game)) {
+    match (view, list) {
         (Some(view), Some(list)) => {
             if publish(&mut game.ui_tree, &view, &list, &mut written).is_err() {
                 written.published = None;
@@ -1209,6 +1301,7 @@ pub(crate) fn write_system(
     shared: Res<SharedWritten>,
     hint: Res<GoodbyeHint>,
     touch: Option<Res<crate::dialogue_touch::TouchDialogue>>,
+    listen: Option<Res<crate::coop_listen::Listen>>,
 ) {
     if !switch.dialog {
         return;
@@ -1221,7 +1314,9 @@ pub(crate) fn write_system(
         return;
     };
     let game = &mut rt.game;
-    if touch.is_some_and(|t| t.enabled) {
+    // The file's rows have no voter pictures or names. Keep one presenter
+    // throughout the vote, including when the last vote is withdrawn.
+    if touch.is_some_and(|t| t.enabled) || listen.is_some_and(|l| l.listeners().next().is_some()) {
         written.fall_back(&mut game.ui_tree);
         state.set_if_neq(DialogTiles::default());
         return;
@@ -1232,6 +1327,13 @@ pub(crate) fn write_system(
         return;
     }
     ask_for_menu(game, &files, written);
+    let creating = creator.is_some_and(|c| c.is_open());
+    let (view, list) = (crate::dialogue::view(game, &sim).filter(|_| !creating), crate::dialogue::list_id(game));
+    keep_speaker(game, view.as_ref(), written);
+    if view.as_ref().zip(list.as_ref()).is_some_and(|(v, l)| written.gave_up(v, l)) {
+        state.set_if_neq(DialogTiles::default());
+        return;
+    }
     // One reason for the whole menu to stay hand-built, or none.
     let status = prepare(&mut game.ui_tree, written);
     let menu = game.ui_tree.menu(DIALOG_MENU);
@@ -1241,9 +1343,6 @@ pub(crate) fn write_system(
         state.set_if_neq(DialogTiles::default());
         return;
     };
-    let creating = creator.is_some_and(|c| c.is_open());
-    let (view, list) = (crate::dialogue::view(game, &sim).filter(|_| !creating), crate::dialogue::list_id(game));
-    keep_speaker(game, view.as_ref(), written);
     let (Some(view), Some(list)) = (view, list) else {
         hide(&mut game.ui_tree, written);
         state.set_if_neq(DialogTiles { menu: Some(menu), shown: false, list: None, ..DialogTiles::default() });
@@ -1264,19 +1363,26 @@ pub(crate) fn write_system(
         let size = fonts.menu_measure(&menus::fonts_of(ui, texts));
         menus::write_text_sizes_of(ui, texts, sizes, &size)
     };
-    match write(ui, &now, written, &mut round) {
+    let next = stage_frame(ui, &now, written, &mut state, &mut round);
+    state.set_if_neq(next);
+}
+
+// [design] The frame's gradients step between placement and finish_frame. Only the
+// latter sees whether an opening fade actually paints in time for drawing.
+fn stage_frame(ui: &mut Ui, now: &Shown, written: &mut Written, state: &mut DialogTiles, round: &mut dyn FnMut(&mut Ui, &[TileId], &mut SizesWritten) -> usize) -> DialogTiles {
+    match write_layout(ui, now, written, round) {
         Ok(()) => {
             if written.moved {
                 ui.update();
-                info!("{}", describe(ui, &now));
             }
             let (hits, hit_screen) = (std::mem::take(&mut state.hits), state.hit_screen);
-            state.set_if_neq(DialogTiles { menu: Some(menu), shown: true, list: Some(list), hits, hit_screen });
+            DialogTiles { menu: Some(now.menu), shown: true, list: Some(now.list.clone()), hits, hit_screen }
         }
         Err(reason) => {
+            written.draw_failed(&now.view, &now.list);
             written.warn(&Tiled::No(reason));
             written.fall_back(ui);
-            state.set_if_neq(DialogTiles::default());
+            DialogTiles::default()
         }
     }
 }
@@ -1285,7 +1391,26 @@ pub(crate) fn write_system(
 mod tests {
     use super::*;
     use crate::dialogue_menu::ChoiceRow;
+
     use fnv_ui::input::{no_measure, Input, Pointer};
+
+    #[test]
+    fn a_view_that_keeps_failing_is_not_tried_again() {
+        let view = |line: &str| MenuView { speaker: "A".into(), line: Some(line.into()), ..MenuView::default() };
+        let list = ListId::for_test(1, &[]);
+        let mut written = Written::default();
+        for _ in 1..FAILED_DRAWS {
+            written.draw_failed(&view("one"), &list);
+            assert!(!written.gave_up(&view("one"), &list));
+        }
+        written.draw_failed(&view("one"), &list);
+        assert!(written.gave_up(&view("one"), &list));
+        // The next line is tried.
+        assert!(!written.gave_up(&view("two"), &list));
+        assert!(!written.gave_up(&view("one"), &ListId::for_test(2, &[])));
+        written.forget(None);
+        assert!(!written.gave_up(&view("one"), &list));
+    }
 
     /// [design] The tree these tests stand on, tile by tile from the paths the code itself looks
     /// up ([`built`]'s list), each with only the plain numbers some test reads; no expressions,
@@ -2071,6 +2196,83 @@ mod tests {
     }
 
     #[test]
+    fn opening_band_is_checked_after_the_first_gradient_step() {
+        use fnv_game::ui_gradients::{Gradient, Gradients, Kind, Owner};
+        for fade in [true, false] {
+            let mut ui = tree(&[BAND], ROW_XML);
+            ui.inject_text(&MemSource::default(), "DialogMenu/NOGLOW_BRANCH", r#"<image name="DM_TextBackground">
+                <filename>p.dds</filename><width>800</width><_fade>0</_fade>
+                <visible><copy src="me()" trait="_fade"/></visible></image>"#);
+            assert!(own_tiles(&mut ui));
+            let mut gradients = Gradients::default();
+            let tile = ui.find_tile(BAND).unwrap();
+            if fade {
+                gradients.start(&mut ui, Gradient {
+                    owner: Owner::Jip, tile, name: "_fade".into(), kind: Kind::Float { start: Some(0.0), end: 1.0, mode: 0 },
+                    duration: 1.0, elapsed: 0.0, delay: 0.0, lock: false, watch: None, yields: false,
+                });
+            }
+            let now = shown(&ui, choosing(vec![row("A.")]), 1, 0);
+            let mut written = fresh();
+            let mut state = stage_frame(&mut ui, &now, &mut written, &mut DialogTiles::default(), &mut round);
+            assert_eq!(check_drawn(&ui, &now.view, now.menu), Err(format!("{BAND} draws nothing")));
+            assert!(written.moved);
+            gradients.step(&mut ui, 0.016);
+            ui.update();
+            finish_frame(&mut ui, &mut state, &mut written);
+            assert!(!written.moved, "placement consumed on success or fallback");
+            assert_eq!(state.drawn(), fade);
+            assert_eq!(state.by_tiles(), fade);
+            assert_eq!(written.warned.contains(&format!("{BAND} draws nothing")), !fade);
+        }
+    }
+
+    /// A file whose band stands behind the choices alone: the lines before the first choices are
+    /// drawn from it too, though the menu was never drawn with its band before.
+    #[test]
+    fn a_band_kept_for_the_choices_leaves_the_first_line_to_the_tiles() {
+        let line = MenuView { speaker: "Nora".into(), line: Some("Well.".into()), choices: Vec::new(), goodbye: false };
+        let mut ui = tree(&[BAND], ROW_XML);
+        set_at(&mut ui, DIALOG_MENU, "_ShowingText", Value::Num(1.0));
+        ui.inject_text(&MemSource::default(), ROOT, r#"<image name="DM_TextBackground">
+            <filename>p.dds</filename><width>800</width>
+            <visible><not src="io()" trait="_ShowingText"/></visible></image>"#);
+        assert!(own_tiles(&mut ui));
+        let mut written = fresh();
+        let mut state = DialogTiles::default();
+        for (view, lines, bands) in [(line.clone(), 1, 0), (choosing(vec![row("A.")]), 2, 1), (line.clone(), 3, 0)] {
+            let now = shown(&ui, view, lines, 0);
+            state = stage_frame(&mut ui, &now, &mut written, &mut state, &mut round);
+            ui.update();
+            finish_frame(&mut ui, &mut state, &mut written);
+            assert!(state.by_tiles() && state.drawn(), "{lines}: {:?}", written.warned);
+            assert_eq!(pictures_drawn(&ui, "p.dds"), bands, "{lines}");
+        }
+        assert!(written.warned.is_empty());
+        // A band that is not hidden and has lost its picture is still a broken file.
+        let mut ui = menu();
+        ui.set_trait(ui.find_tile(BAND).unwrap(), "filename", Value::Str(String::new()));
+        let now = shown(&ui, line, 1, 0);
+        assert_eq!(write(&mut ui, &now, &mut fresh(), &mut round), Err(format!("{BAND} draws nothing")));
+    }
+
+    #[test]
+    fn plain_band_keeps_its_layout_from_the_first_frame() {
+        let mut ui = menu();
+        let now = shown(&ui, choosing(vec![row("A.")]), 1, 0);
+        let mut written = fresh();
+        let mut state = DialogTiles::default();
+        for _ in 0..2 {
+            state = stage_frame(&mut ui, &now, &mut written, &mut state, &mut round);
+            ui.update();
+            finish_frame(&mut ui, &mut state, &mut written);
+            assert!(state.by_tiles() && state.drawn());
+            assert_eq!((f(&ui, BAND, "x"), f(&ui, BAND, "width"), f(&ui, BAND, "alpha")), (40.0, 800.0, 193.8));
+            assert_eq!(num(&ui, rows(&ui)[0], "y"), 0.0);
+        }
+    }
+
+    #[test]
     fn what_changes_after_placing_is_checked_as_the_frame_is_drawn() {
         let mut ui = menu();
         let mut written = fresh();
@@ -2088,6 +2290,51 @@ mod tests {
         assert!(rows(&ui).is_empty(), "nothing left behind");
         assert_eq!(num(&ui, ui.screen(), "cropy"), 0.0, "the safe zone given back");
         assert!(written.warned.contains(&format!("{TOP_BRACKET} draws nothing")));
+    }
+
+    /// #9606: Dialogue History hides the menu's own parts while its list is up.
+    #[test]
+    fn a_script_hiding_parts_of_a_menu_drawn_whole_keeps_it() {
+        let state_of = |ui: &Ui, now: &Shown| DialogTiles { menu: ui.menu(DIALOG_MENU), shown: true, list: Some(now.list.clone()), ..DialogTiles::default() };
+        for (part, name) in [(NAME, "visible"), (NAME, "alpha"), (BAND, "visible"), (LIST, "visible")] {
+            let mut ui = menu();
+            let mut written = fresh();
+            let now = shown(&ui, choosing(vec![row("A."), row("B.")]), 1, 0);
+            frame(&mut ui, &mut written, &now);
+            let mut state = state_of(&ui, &now);
+            finish_frame(&mut ui, &mut state, &mut written);
+            assert!(state.by_tiles(), "{part} {name}: whole");
+            let tile = ui.find_tile(part).unwrap();
+            let before = ui.tile(tile).get(name).cloned().unwrap_or(Value::Num(if name == "alpha" { 255.0 } else { 1.0 }));
+            ui.set_trait(tile, name, Value::Num(0.0));
+            ui.update();
+            assert!(check_drawn(&ui, &now.view, now.menu).is_err(), "{part} {name}: missed by the check");
+            for _ in 0..2 {
+                finish_frame(&mut ui, &mut state, &mut written);
+                assert!(state.by_tiles() && state.drawn(), "{part} {name}: still from the tiles");
+            }
+            assert!(written.warned.is_empty() && rows(&ui).len() == 2, "{part} {name}");
+            // The history closes: whole again.
+            ui.set_trait(tile, name, before);
+            ui.update();
+            assert_eq!(check_drawn(&ui, &now.view, now.menu), Ok(()), "{part} {name}");
+            finish_frame(&mut ui, &mut state, &mut written);
+            assert!(state.by_tiles(), "{part} {name}: open again");
+            // The next conversation is judged afresh: hidden from its start, it is not whole.
+            written.forget(Some(&mut ui));
+            assert!(!written.whole);
+        }
+        // Never drawn whole: a file whose name is hidden still gives the hand-built menu.
+        let mut ui = menu();
+        let mut written = fresh();
+        let now = shown(&ui, choosing(vec![row("A."), row("B.")]), 1, 0);
+        write_layout(&mut ui, &now, &mut written, &mut round).unwrap();
+        ui.set_trait(ui.find_tile(NAME).unwrap(), "visible", Value::Num(0.0));
+        ui.update();
+        let mut state = state_of(&ui, &now);
+        finish_frame(&mut ui, &mut state, &mut written);
+        assert!(!state.by_tiles());
+        assert!(written.warned.contains(&format!("{NAME} draws nothing")));
     }
 
     #[test]
@@ -2159,6 +2406,32 @@ mod tests {
     }
 
     #[test]
+    fn itr_choice_alpha_writes_line_alpha_and_wins_over_darkened() {
+        let mut ui = menu();
+        let mut written = fresh();
+        let mut r0 = row("Native.");
+        r0.darkened = true;
+        r0.alpha = Some(64);
+        let mut r1 = row("Other.");
+        r1.darkened = true;
+        let view = choosing(vec![r0, r1]);
+        frame_on(&mut ui, &mut written, view.clone(), 1, 0);
+        assert_eq!(num(&ui, rows(&ui)[0], "_line_alpha"), 64.0, "explicit alpha wins over darkened");
+        assert_eq!(num(&ui, rows(&ui)[1], "_line_alpha"), DIM_ALPHA, "without explicit alpha, darkened uses DIM_ALPHA");
+
+        // Changing choice.alpha updates _line_alpha; clearing it restores darkened DIM_ALPHA.
+        let mut updated = view.clone();
+        updated.choices[0].alpha = Some(200);
+        frame_on(&mut ui, &mut written, updated, 1, 0);
+        assert_eq!(num(&ui, rows(&ui)[0], "_line_alpha"), 200.0);
+
+        let mut cleared = view;
+        cleared.choices[0].alpha = None;
+        frame_on(&mut ui, &mut written, cleared, 1, 0);
+        assert_eq!(num(&ui, rows(&ui)[0], "_line_alpha"), DIM_ALPHA);
+    }
+
+    #[test]
     fn a_transition_publishes_through_the_runtimes_hook_and_a_scripts_writes_stand_after_it() {
         use fnv_game::dialogue::Conversation;
         let mut state = crate::script::ScriptState::over_no_plugins();
@@ -2186,6 +2459,30 @@ mod tests {
         game.menu = Some(fnv_game::game::menus::MESSAGE);
         game.dialogue_transition();
         assert_eq!(f(&game.ui_tree, DIALOG_MENU, "_DialogVisible"), 0.0);
+    }
+
+    /// #9909: the conversation starts after the frame's write for the HUD: `screen()` is in the
+    /// menus' units as the menu is built and published, and the HUD's again when it ends at once.
+    #[test]
+    fn a_conversation_starting_in_mid_frame_has_screen_in_the_menus_units() {
+        use fnv_game::ui_loading::{MenuScreen, ScreenView};
+        let mut state = crate::script::ScriptState::over_no_plugins();
+        let game = &mut state.rt.as_mut().unwrap().game;
+        game.ui_files = Some(Box::new(MemSource::default()));
+        game.ui_tree = menu();
+        let hud = ScreenView { width: 2400.0, height: 1350.0, converter: 1.875 };
+        let menu = ScreenView { width: 1706.0, height: 960.0, converter: 1.5 };
+        hud.write(&mut game.ui_tree);
+        game.ui_extra.menu_screen = Some(MenuScreen { menu, hud, menus: vec![fnv_game::game::menus::DIALOGUE], over_hud: false });
+        let mut written = fresh();
+        let height = |game: &fnv_game::Game<'_>| num(&game.ui_tree, game.ui_tree.screen(), "height");
+        boundary(game, &mut written);
+        assert_eq!(height(game), 1350.0, "no conversation: nothing to do");
+        game.dialogue = Some(fnv_game::dialogue::Conversation { actor: fnv_sim::FormId(0x14), through: None, line: None, choices: Vec::new(), topic_list: false, lines: 1, then: None, ending: false });
+        boundary(game, &mut written);
+        assert_eq!(height(game), 960.0);
+        assert!(game.end_dialogue());
+        assert_eq!(height(game), 1350.0);
     }
 
     #[test]

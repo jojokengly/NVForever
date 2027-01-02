@@ -60,7 +60,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bevy::asset::RenderAssetUsages;
@@ -69,14 +69,11 @@ use bevy::core_pipeline::tonemapping::{DebandDither, Tonemapping};
 use bevy::image::{CompressedImageFormatSupport, CompressedImageFormats};
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
-use bevy::render::{Render, RenderApp, RenderSystems};
-use bevy::render::camera::ExtractedCamera;
-use bevy::render::extract_component::{ExtractComponent, ExtractComponentPlugin};
 use bevy::render::gpu_readback::{ReadbackComplete, ReadbackOnce};
 use bevy::render::render_resource::{TextureFormat, TextureUsages};
-use bevy::render::view::ViewTarget;
 
 use crate::{GameData, NifMaterial, TextureCache};
+use crate::field_clock::{FieldClock, TARGET_FORMAT};
 use crate::nif_material::TransmissionAnchor;
 use crate::nif_spawn::{Props, shape_material};
 use crate::texture::{worker_texture_exact, TextureSnapshot, TextureUsage};
@@ -197,13 +194,6 @@ const CLIP: u8 = 254;
 #[derive(Component)]
 struct FieldOwned;
 
-#[derive(Component, Clone, ExtractComponent)]
-#[extract_app(RenderApp)]
-struct FieldCamera;
-
-#[derive(Resource, Clone, Default)]
-struct RenderFrames(Arc<AtomicU64>);
-
 #[derive(Resource)]
 struct Field {
     started: Option<Instant>,
@@ -232,24 +222,12 @@ pub(crate) fn install(app: &mut App) {
         error!("pbr field: FAIL expected NVF_PLAY_TEST_PBR_FIELD=1");
         return;
     }
-    let frames = RenderFrames::default();
-    let Some(render) = app.get_sub_app_mut(RenderApp) else {
+    if !FieldClock::<Field>::install(app) {
         error!("pbr field: FAIL missing normal RenderApp");
         return;
-    };
-    render.insert_resource(frames.clone()).add_systems(Render, count_rendered.in_set(RenderSystems::Cleanup));
-    app.add_plugins(ExtractComponentPlugin::<FieldCamera>::default())
-        .insert_resource(frames)
-        .insert_resource(Field { started: None, output: None, scene: None, on: false, pending: None, completed: 0, after_frame: 0, done: false, height_passes: 0 })
-        .add_systems(Update, tick);
-}
-
-fn count_rendered(views: Query<(&ExtractedCamera, &ViewTarget), With<FieldCamera>>, frames: Res<RenderFrames>) {
-    if let Ok((camera, _)) = views.single() {
-        if camera.physical_target_size == Some(UVec2::new(WIDTH as u32, HEIGHT as u32)) {
-            frames.0.fetch_add(1, Ordering::AcqRel);
-        }
     }
+    app.insert_resource(Field { started: None, output: None, scene: None, on: false, pending: None, completed: 0, after_frame: 0, done: false, height_passes: 0 })
+        .add_systems(Update, tick);
 }
 
 fn tick(world: &mut World) {
@@ -276,7 +254,7 @@ fn tick(world: &mut World) {
 
 fn advance(world: &mut World, field: &mut Field, elapsed: Duration) -> Result<(), String> {
     if elapsed >= Duration::from_secs(30) {
-        return Err("timeout before two completed rendered comparisons".into());
+        return Err(format!("timeout before two completed rendered comparisons; {}", world.resource::<FieldClock<Field>>().waited_for()));
     }
     check_layer(world)?;
     if field.scene.is_none() {
@@ -288,11 +266,16 @@ fn advance(world: &mut World, field: &mut Field, elapsed: Duration) -> Result<()
         let local = owned_data(&output, data.schema.clone())?;
         field.on = crate::authored::enabled();
         info!("pbr field: evidence directory {}", output.display());
-        field.scene = Some(make_scene(world, &local, field.on)?);
+        let scene = make_scene(world, &local, field.on)?;
+        world.resource::<FieldClock<Field>>().watch(&scene.entities[TOTAL + 1..], &scene.entities[..TOTAL], UVec2::new(WIDTH as u32, HEIGHT as u32));
+        field.scene = Some(scene);
         field.output = Some(output);
     }
-    let frame = world.resource::<RenderFrames>().0.load(Ordering::Acquire);
+    let frame = world.resource::<FieldClock<Field>>().frames();
     if field.pending.is_none() && elapsed >= Duration::from_secs(5) && frame >= field.after_frame + 10 {
+        if field.completed == 0 {
+            info!("pbr field: picture asked for {:.1} s after the start, every panel's pipeline ready", elapsed.as_secs_f32());
+        }
         let target = field.scene.as_ref().ok_or("missing owned scene")?.target.clone();
         let entity = world.spawn((FieldOwned, ReadbackOnce::texture(target))).observe(received).id();
         field.pending = Some(entity);
@@ -454,7 +437,7 @@ fn make_scene(world: &mut World, data: &GameData, on: bool) -> Result<Scene, Str
     })?;
     let (prepared, height_ok) = prepared;
     info!("pbr field: actual NIF material source, {PANELS} panels ({}), setting {}, BC {}", NAMES.join(", "), if on { "on" } else { "off" }, if bc { "yes" } else { "no" });
-    let mut image = Image::new_target_texture(WIDTH as u32, HEIGHT as u32, TextureFormat::Rgba8Unorm, None);
+    let mut image = Image::new_target_texture(WIDTH as u32, HEIGHT as u32, TARGET_FORMAT, None);
     image.texture_descriptor.usage |= TextureUsages::COPY_SRC;
     let target = world.resource_mut::<Assets<Image>>().add(image);
     let mut entities = Vec::with_capacity(TOTAL + 2);
@@ -476,7 +459,7 @@ fn make_scene(world: &mut World, data: &GameData, on: bool) -> Result<Scene, Str
     entities.push(world.spawn((FieldOwned, Name::new("PBR field light"),
         DirectionalLight { illuminance: 4.0, shadow_maps_enabled: false, contact_shadows_enabled: false, ..default() },
         Transform::from_translation(LIGHT_FROM.normalize()).looking_at(Vec3::ZERO, Vec3::Z), RenderLayers::layer(LAYER))).id());
-    entities.push(world.spawn((FieldOwned, FieldCamera, Name::new("PBR field camera"), Camera3d::default(),
+    entities.push(world.spawn((FieldOwned, Name::new("PBR field camera"), Camera3d::default(),
         Camera { order: -101, clear_color: ClearColorConfig::Custom(Color::BLACK), ..default() },
         RenderTarget::Image(target.clone().into()),
         Projection::Orthographic(OrthographicProjection { scaling_mode: ScalingMode::Fixed { width: (2 * TOTAL) as f32, height: 2.0 }, near: 0.1, far: 10.0, ..OrthographicProjection::default_3d() }),
@@ -532,7 +515,7 @@ fn check_height_panels(height: &NifMaterial, control: &NifMaterial, on: bool, si
 }
 
 fn received(
-    event: On<ReadbackComplete>, mut field: ResMut<Field>, frames: Res<RenderFrames>,
+    event: On<ReadbackComplete>, mut field: ResMut<Field>, clock: Res<FieldClock<Field>>,
     layers: Query<(&RenderLayers, Option<&TransmissionAnchor>), Without<FieldOwned>>, mut commands: Commands,
 ) {
     if field.done || field.pending != Some(event.entity) {
@@ -541,7 +524,7 @@ fn received(
     field.pending = None;
     commands.entity(event.entity).despawn();
     let ordinal = field.completed + 1;
-    let frame = frames.0.load(Ordering::Acquire);
+    let frame = clock.frames();
     let measured = measure(&event.data);
     // The height panels' verdict, on their own lines (module notes): it never decides the
     // five panels' verdict below.

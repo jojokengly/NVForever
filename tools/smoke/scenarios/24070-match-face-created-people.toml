@@ -1,0 +1,17 @@
+[[scenario]]
+name = "match-face-created-people"
+source = "#10501 (docs/spec-notes/appearance-changes.md §5): MatchFaceGeometry between two people a script created changes the caller's face, as in the original [observed: capture p159d_face_light_sun_8594, 2026-12-28]"
+note = "two people made with PlaceAtMe from the issue's bases, 0x00104C78 (0xFF000000) and 0x0010FD30 (0xFF000001); the first takes the second's face at 100. Before the fix the source was dropped without a word, and the log gave the created person no base and no race. It starts at a quiet place: among the Fiends at -45600,65000 a bullet was the first thing created and took 0xFF000000. Both are held in place, near the player and turned to them, or the first walks out of the pictures. Passed on the Windows machine on 2026-12-28 with this staging, on a shared test build holding 0fc32ad11e"
+areas = ["scripts", "actors"]
+paths = ["crates/fnv-game/src/appearance.rs", "crates/fnv-game/src/functions/fo3.rs", "engine/nvforever/src/appearance.rs", "engine/nvforever/src/actors.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "1", NVF_PLAY_TEST_SCRIPT = "4:call:player:PlaceAtMe:0x00104C78:1,4.5:call:player:PlaceAtMe:0x0010FD30:1,5:moveto:0xFF000000:player:-60:200:0,5.1:moveto:0xFF000001:player:60:200:0,5.4:call:0xFF000000:SetRestrained:1,5.5:call:0xFF000001:SetRestrained:1,5.8:moveto:0xFF000000:player:-40:110:0,5.9:moveto:0xFF000001:player:40:110:0,6.5:call:0xFF000000:SetAngle:z:180,6.6:call:0xFF000001:SetAngle:z:180,12:call:0xFF000000:MatchFaceGeometry:0xFF000001:100", NVF_PLAY_TEST_SHOTS = "11:match_face_before.png,16:match_face_after.png" }
+args = ["--cell", "Goodsprings", "--pos=-68375,4800,8700", "--heading", "0", "--play", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 18
+expect = [
+  { re = 'appearance: 0xFF000000 \((?!0x)[^)]+\) has its face moved: 100% of 0xFF000001 \((?!0x|no base)[^)]+\)', label = "the created source's face is lent, both named by their bases" },
+  { re = 'appearance: 0xFF000000 \((?!0x)[^)]+\) is now (?!none)\S.* (?:male|female): drawn anew', label = "the created person is drawn anew, its race known" },
+]
+forbid = [
+  { re = 'MatchFaceGeometry source \S+ has no face to match', label = "the source's face was not found" },
+]
+manual = "match_face_before.png and match_face_after.png: the left person's face takes the shape of the right one's"

@@ -32,7 +32,7 @@ fn fixture(ini: Option<&str>) -> Fixture {
 }
 
 fn game(f: &Fixture) -> Game<'_> {
-    Game::new(&f.data, World::new(&f.forms, &f.refs, Default::default()), GameConfig { strict: true, ..Default::default() })
+    fnv_extender::new_game(&f.data, World::new(&f.forms, &f.refs, Default::default()), GameConfig { strict: true, ..Default::default() })
 }
 
 fn value(g: &mut Game, expression: &str) -> Result<XVal, String> {
@@ -88,4 +88,25 @@ fn the_live_window_answers_above_an_ini_with_another_size() {
     // A window the engine reports as empty (minimised) is not a size: the INI answers.
     g.other.jip9.window = Some((0.0, 0.0));
     assert_eq!(number(&mut g, "iSize W:Display"), 1280.0);
+}
+
+#[test]
+fn grids_to_load_uses_loaded_general_setting() {
+    for (ini, expected) in [(None, 5.0), (Some("[Other]\nuGridsToLoad=9"), 5.0), (Some("[General]\nuGridsToLoad=7"), 7.0)] {
+        let f = fixture(ini);
+        let mut g = game(&f);
+        assert_eq!(value(&mut g, "GetGridsToLoad").unwrap(), XVal::Num(expected));
+    }
+}
+
+#[test]
+fn grids_to_load_tracks_session_changes_and_reload() {
+    let mut f = fixture(Some("[General]\nuGridsToLoad=5"));
+    f.data.ini_texts.push("[general]\nUGRIDSTOLOAD=9".into());
+    let mut g = game(&f);
+    assert_eq!(value(&mut g, "GetGridsToLoad").unwrap(), XVal::Num(9.0));
+    assert_eq!(value(&mut g, "SetNumericINISetting \"uGridsToLoad:General\" 7").unwrap(), XVal::Num(1.0));
+    assert_eq!(value(&mut g, "GetGridsToLoad").unwrap(), XVal::Num(7.0));
+    g.ini.reload();
+    assert_eq!(value(&mut g, "GetGridsToLoad").unwrap(), XVal::Num(9.0));
 }

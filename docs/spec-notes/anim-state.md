@@ -77,6 +77,20 @@ reads the larger of the two axes, forward and back on a tie [hypothesis]. 0 at r
 
 ## 3. IsAnimPlaying and IsIdlePlaying
 
+The getters read the weapon clip playing beside the body's own (`AnimState::weapon_clip`:
+file, group and time, told for the attack, reload, jam and block-reaction clips of the
+player and NPCs, and the player's draw and holster): IsAnimPlaying, IsAnimPlayingAlt,
+IsAnimSequencePlaying, IsNiSequenceActive, GetAnimCurrentTime, GetActiveAnims,
+GetPlayingAnimSequencePaths, GetAnimationsByAnimGroup, GetAnimationAttributes, the two
+by sequence type (Weapon, 4) and GetSequenceAnimGroup 4. A jump counts as playing too.
+IsAnimPlayingEx answers its attack sub-types and iron-sights flag from the clip's group, and
+category 5 for a weapon jam [documented: GECK wiki IsAnimPlayingEx]. Choices: the body's
+Idle or movement group still reads 1 meanwhile [hypothesis: each slot plays its own group,
+GetSequenceAnimGroup's page]; every power attack is sub-type 23 [hypothesis]; the up and
+down flags never answer, as those forms are blended into the level one [gap left].
+SetAnimCurrentTime, SetAnimWeight, SetAnimSequenceFrequency and the text-key functions reach
+these clips (docs/design/knvse-anim.md §4.1).
+
 - Sunny Smiles standing read `IsAnimPlaying Idle` 1 [observed: function probes
   2026-10-17]: an actor's own movement group counts. NVForever tells the group of the
   actor's locomotion clip (`Idle`, `Forward`, `FastForward`, `Left` …, the clips' names
@@ -114,7 +128,7 @@ the player in god mode, one weapon each, every game loop; private outputs
 Its argument is an ActionIndex, 1 to 10; the list is a wiki template the export lacks
 [documented: page IsPlayerActionActive, "{{:ActionIndex}}"; GetLastPlayerAction includes
 the same missing template]. No other source in the private references lists it
-(searched 2026-10-18: the GECK wiki export, the Fallout wiki pages). The captures above answer 2 (a throw) and confirm 9; the rest read 0. Known from the page's text:
+(searched 2026-10-18: the GECK wiki export). The captures above answer 2 (a throw) and confirm 9; the rest read 0. Known from the page's text:
 9 is PLAYER_ACTION_IRON_SIGHTS and does not return true while the player is in combat; 8
 returns 1 while the player stands on a table or chair (the page's example); firing a weapon
 is an action that stays active about two game minutes, its index not given. Both shipped
