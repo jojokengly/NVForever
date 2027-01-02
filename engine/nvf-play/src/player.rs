@@ -619,9 +619,7 @@ impl Plugin for PlayerPlugin {
                 Update,
                 (place_initial, interior_net, crate::phys::piles_pass_their_corpses, sync_sneak_bounding_box, sync_swim_jump, step.in_set(StepSet), crate::phys::settle_created, sync_sim, log_status)
                     .chain()
-                    .in_set(PlaySet::Physics)
-                    .in_set(ActivePhysStepSet)
-                    .after(crate::phys::PhysSystems),
+                    .in_set(ActivePhysStepSet),
             )
             .add_systems(
                 Update,
