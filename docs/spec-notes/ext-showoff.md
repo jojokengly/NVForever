@@ -580,9 +580,32 @@ RemoveAllItemsShowOff.
   and no capture of the original was made]: a handler gets, in this order, the message's
   text, its icon path, its sound path and its seconds [hypothesis: the parameters Smooth
   Notifications' handler declares].
-- Sent for every corner message, NVForever's own too (challenges, "Game saved"), inside the
-  queueing call (§7), its text with the codes replaced (ext-format.md §6) [design, #11134].
-  A message without an icon gives the default one's
+- Sent once for every corner message, NVForever's own too (challenges, "Game saved"), when
+  the message actually begins showing on screen — paced one at a time by `CornerMessages`
+  in `nvf-play` (paused while held behind a menu, dropped if cleared before showing by
+  `ClearMessageQueue`) and by `HudState`'s headless timer in `fnv-game` — rather than
+  bursting at queue time alongside `SetShowOffOnCornerMessageEventHandler` and
+  `ITR:OnCornerMessage` [observed: Fallout: New Vegas 1.4.0.525 with xNVSE, JIP LN and
+  ShowOffNVSE, 2027-01-02; four messages queued in one frame, both handlers noting the game
+  clock. Queue-time handlers fired at `0, 0, 0, 0` for every case; `ShowOff:OnShowCornerMessage`
+  fired as each message appeared:
+
+  | Four of | `SetDefaultMessageTime` | queue-time handler | `ShowOff:OnShowCornerMessage` |
+  |---|---|---|---|
+  | `MessageEx` | not set | 0, 0, 0, 0 | 0, 2.55, 4.62, 6.66 |
+  | `MessageEx` | 1 | 0, 0, 0, 0 | 0, 2.54, 4.58, 6.61 |
+  | `MessageEx` | 5 | 0, 0, 0, 0 | 0, 2.55, 4.58, 6.61 |
+  | `MessageExAlt 1` | 2 | 0, 0, 0, 0 | 0, 1.52, 2.53, 3.55 |
+  | `MessageExAlt 5` | 2 | 0, 0, 0, 0 | 0, 5.61, 10.68, 15.77 |
+  | item notices (`AddItem`) | 1 | 0, 0, 0, 0 | 0, 1.57, 2.58, 3.60 |
+  | item notices (`AddItem`) | 5 | 0, 0, 0, 0 | 0, 5.50, 10.57, 15.66 |
+
+  Note that `SetDefaultMessageTime` acts on item notices, not on `MessageEx` (which always
+  uses 2 s; see `ext-lutana.md` §7). `MessageExAlt` without a time, `ShowMessage`, and quest
+  notices were not measured. Bursting at queue time previously caused notification replacers
+  such as Smooth Notifications 1.3.0 to overwrite hidden slots and overlap boxes at identical
+  Y coordinates (#11364)]. Its text has codes replaced
+  (ext-format.md §6) [design, #11134]. A message without an icon gives the default one's
   path, the sound path is empty [hypothesis, both].
 - Such a mod draws the messages itself and moves the original's `HUDMainMenu/Messages` off the
   screen once, when the game loads [hypothesis: the same script], so its `x` and `y` are written

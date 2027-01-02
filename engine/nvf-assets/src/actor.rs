@@ -1395,6 +1395,11 @@ pub(crate) fn prepare_part_into(sink: &mut impl ModelSink, path: &str, nif: Nif,
             let binds = skin.insert_into(&mut mesh);
             Some((sink.bindposes(binds.into()), names))
         });
+        // Drawn as a rigid piece from here on: a body in the head's place then lies askew at
+        // the neck in its rest pose (#11289), so say which shape it is.
+        if skin.is_none() && shape.block_ref("skin_instance").is_some_and(|r| r >= 0) {
+            info!("actor parts: {path}: shape {:?} names a skin that cannot be used (no weights, or a bone missing in the file): drawn rigid", o.name.as_deref().unwrap_or(""));
+        }
         let mesh = if skin.is_some() {
             mesh.with_generated_skinned_mesh_bounds()
                 .unwrap_or_else(|_| Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD))

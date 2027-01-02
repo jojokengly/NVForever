@@ -32,13 +32,8 @@
 //!   sits a little above the middle], with lights of its own on a render layer of their
 //!   own [design: the files' two point lights and ambient light stand in, not read]. The
 //!   picture is clear where nothing is drawn: the room shows dimly behind the lock
-//!   [observed: the owner's screenshots], dimmed by the menu's own shade
-//!   (`nvf_play::lockpick::screen`).
-//! - The room is blurred while the menu is up ([`room`], #10563), as behind the menus drawn
-//!   from their tiles, and gets sharp again as the menu fades out [hypothesis: a player's
-//!   memory of the original; design: how strongly, and the fade].
+//!   [observed: the owner's screenshots].
 
-use crate::imagespace::{ImageSpaceGrade, TILE_MENU_BLUR};
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::visibility::RenderLayers;
 use bevy::camera::{ImageRenderTarget, RenderTarget};
@@ -78,27 +73,7 @@ pub struct LockpickViewPlugin;
 
 impl Plugin for LockpickViewPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Update, show.after(nvf_play::PlaySet::Ui).before(nvf_play::PlaySet::Sync)).add_systems(PostUpdate, room);
-    }
-}
-
-/// The blur of the room with `shown` of the menu drawn (1 up, down to 0 as it leaves): the
-/// blur already on the screen, `own`, stays if it is the stronger.
-fn room_blur(own: f32, shown: f32) -> f32 {
-    own.max(TILE_MENU_BLUR * shown.clamp(0.0, 1.0))
-}
-
-/// The room behind the lock, blurred. After `Update`: `update_grade` writes every grade
-/// afresh there, so nothing stays when the menu goes.
-fn room(screen: Res<LockpickScreen>, time: AidTime, mut grades: Query<&mut ImageSpaceGrade>, mut on: Local<bool>) {
-    let shown = screen.0.as_ref().map(|s| s.fade(time.elapsed_secs()));
-    if shown.is_some() != *on {
-        *on = shown.is_some();
-        info!("lockpick view: the room behind the lock {}", if *on { format!("blurred, radius {TILE_MENU_BLUR}") } else { "sharp again".to_string() });
-    }
-    let Some(shown) = shown else { return };
-    for mut grade in &mut grades {
-        grade.blur = room_blur(grade.blur, shown);
+        app.add_systems(Update, show.after(nvf_play::PlaySet::Ui).before(nvf_play::PlaySet::Sync));
     }
 }
 
@@ -387,21 +362,5 @@ fn show(
     if let Some(v) = p.pin_long.and_then(|e| visibility.get_mut(e).ok()) {
         let mut v = v;
         v.set_if_neq(if long { Visibility::Inherited } else { Visibility::Hidden });
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The room is blurred with the menu up, sharpens as it fades out, and a stronger blur
-    /// of something else (a drug's, a hit's) stays (#10563).
-    #[test]
-    fn the_room_blur_follows_the_menu_and_keeps_a_stronger_one() {
-        assert_eq!(room_blur(0.0, 1.0), TILE_MENU_BLUR);
-        assert_eq!(room_blur(0.0, 0.5), TILE_MENU_BLUR / 2.0);
-        assert_eq!(room_blur(0.0, 0.0), 0.0);
-        assert_eq!(room_blur(TILE_MENU_BLUR + 1.0, 1.0), TILE_MENU_BLUR + 1.0);
-        assert_eq!(room_blur(1.0, 0.0), 1.0);
     }
 }

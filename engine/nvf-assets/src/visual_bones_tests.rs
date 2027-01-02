@@ -99,14 +99,16 @@ fn with_children(mut block: Vec<u8>, children: &[u32]) -> Vec<u8> {
 }
 
 fn cape_geometry() -> Vec<u8> {
+    strip_geometry(&[0., 0., 0., 1., 0., 0., 0., 1., 0., 1., 1., 0.])
+}
+
+/// NiTriStripsData: four vertices, one strip.
+fn strip_geometry(positions: &[f32; 12]) -> Vec<u8> {
     let mut block = Vec::new();
     words(&mut block, &[0]); // group ID
     block.extend(4u16.to_le_bytes());
     block.extend([0, 0, 1]); // keep, compress, has vertices
-    floats(
-        &mut block,
-        &[0., 0., 0., 1., 0., 0., 0., 1., 0., 1., 1., 0.],
-    );
+    floats(&mut block, positions);
     block.extend(0u16.to_le_bytes()); // data flags
     block.push(0); // normals
     floats(&mut block, &[0.5, 0.5, 0., 1.]); // bounds
@@ -1061,4 +1063,225 @@ fn part_without_own_controllers_carries_no_tracks() {
     let mut world = World::new();
     let actor = draw(&mut world, &skeleton(), &[part]);
     assert!(actor.drawn.iter().all(|&e| world.get::<crate::actor::OwnMaterialTracks>(e).is_none()));
+}
+
+/// Where a file keeps the weights of a skinned head part.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Weights {
+    /// In NiSkinData, as the base game's files do (and no partition).
+    SkinData,
+    /// In NiSkinPartition alone.
+    Partition,
+    /// Nowhere: the skin cannot be used.
+    Nowhere,
+}
+
+/// The made-up race body's vertices: on the head, the chest, the left arm, and between
+/// chest and head (half each), in the skeleton's axes.
+const BODY: [Vec3; 4] = [Vec3::new(0., 0., 115.), Vec3::new(0., 5., 90.), Vec3::new(-30., 0., 95.), Vec3::new(0., 0., 105.)];
+
+/// A made-up skeleton whose head bone's own x axis points up, as the game's does.
+fn body_skeleton() -> PreparedSkeleton {
+    let names = ["Skeleton", "Bip01 Spine2", "Bip01 Head", "Bip01 L UpperArm"];
+    let parents = vec![None, Some(0), Some(1), Some(1)];
+    let locals = vec![
+        Transform::IDENTITY,
+        Transform::from_xyz(0., 0., 90.),
+        Transform::from_xyz(0., 0., 22.).with_rotation(Quat::from_rotation_y(-std::f32::consts::FRAC_PI_2)),
+        Transform::from_xyz(-15., 0., 5.),
+    ];
+    let mut bind_world = Vec::new();
+    for (local, parent) in locals.iter().zip(&parents) {
+        let above = parent.map_or(bevy::math::Affine3A::IDENTITY, |p: usize| bind_world[p]);
+        bind_world.push(above * local.compute_affine());
+    }
+    PreparedSkeleton {
+        names: names.map(|n| Some(n.to_owned())).to_vec(),
+        parents,
+        locals,
+        bind_world,
+        by_name: names.iter().enumerate().map(|(i, n)| ((*n).to_owned(), i)).collect(),
+        ..default()
+    }
+}
+
+/// A race's body brought as its hair (#11289): one shape skinned to the chest, the head and
+/// the left arm, its root naming the head as the bone to hang from. The skin also lists an
+/// empty bone reference no vertex uses. Authored from nif.xml's field lists
+/// (`schemas/nif`); no game or mod file copied.
+fn body_as_hair_nif(weights: Weights) -> Vec<u8> {
+    let skel = body_skeleton();
+    // Skin order: the empty one, head, arm, chest.
+    let bones = [None, Some(2), Some(3), Some(1)];
+    let of_vertex: [&[(u8, f32)]; 4] = [&[(1, 1.)], &[(3, 1.)], &[(2, 1.)], &[(3, 0.5), (1, 0.5)]];
+    let mut shape = object(4, 0., 1., &ROTATION, &[]);
+    words(&mut shape, &[5, 6, 0, NONE]); // data, skin, materials, active material
+    shape.push(0);
+    let mut skin = Vec::new();
+    words(&mut skin, &[7, if weights == Weights::Partition { 8 } else { NONE }, 0, 4, NONE, 1, 2, 3]);
+    let mut data = Vec::new();
+    floats(&mut data, &ROTATION);
+    floats(&mut data, &[0., 0., 0., 1.]);
+    words(&mut data, &[4]);
+    data.push(u8::from(weights == Weights::SkinData));
+    for (b, bone) in bones.iter().enumerate() {
+        let bind = bone.map_or(bevy::math::Affine3A::IDENTITY, |i: usize| skel.bind_world[i].inverse());
+        floats(&mut data, &bind.matrix3.transpose().to_cols_array());
+        floats(&mut data, &bind.translation.to_array());
+        floats(&mut data, &[1., 0., 0., 0., 1.]); // scale, bounds
+        let own: Vec<(u16, f32)> = (0u16..).zip(of_vertex).flat_map(|(v, w)| w.iter().filter(|x| usize::from(x.0) == b).map(move |x| (v, x.1))).collect();
+        block_u16(&mut data, own.len() as u16);
+        if weights == Weights::SkinData {
+            for (v, w) in own {
+                block_u16(&mut data, v);
+                floats(&mut data, &[w]);
+            }
+        }
+    }
+    // The partition lists its bones and its vertices in orders of its own.
+    let mut partition = Vec::new();
+    words(&mut partition, &[1]);
+    for v in [4u16, 2, 3, 1, 2] {
+        block_u16(&mut partition, v); // vertices, triangles, bones, strips, weights per vertex
+    }
+    let own: [u16; 3] = [3, 1, 2];
+    let map: [u16; 4] = [2, 0, 3, 1];
+    own.iter().for_each(|&b| block_u16(&mut partition, b));
+    partition.push(1);
+    map.iter().for_each(|&v| block_u16(&mut partition, v));
+    partition.push(1);
+    let pairs = map.map(|v| {
+        let w = of_vertex[usize::from(v)];
+        [w[0], w.get(1).copied().unwrap_or((w[0].0, 0.))]
+    });
+    pairs.iter().flatten().for_each(|x| floats(&mut partition, &[x.1]));
+    block_u16(&mut partition, 4); // strip length
+    partition.push(1);
+    [1u16, 3, 0, 2].iter().for_each(|&i| block_u16(&mut partition, i));
+    partition.push(1);
+    pairs.iter().flatten().for_each(|x| partition.push(own.iter().position(|&b| b == u16::from(x.0)).unwrap() as u8));
+
+    let positions: Vec<f32> = BODY.iter().flat_map(|v| v.to_array()).collect();
+    let mut prn = Vec::new();
+    words(&mut prn, &[5, 2]);
+    nif(
+        &[
+            ("NiNode", node(0, 0., 1., &[9], &[1, 2, 3, 4])),
+            ("NiNode", node(2, 0., 1., &[], &[])),
+            ("NiNode", node(3, 0., 1., &[], &[])),
+            ("NiNode", node(1, 0., 1., &[], &[])),
+            ("NiTriStrips", shape),
+            ("NiTriStripsData", strip_geometry(positions.as_slice().try_into().unwrap())),
+            ("NiSkinInstance", skin),
+            ("NiSkinData", data),
+            ("NiSkinPartition", partition),
+            ("NiStringExtraData", prn),
+        ],
+        &["Body Root", "Bip01 Spine2", "Bip01 Head", "Bip01 L UpperArm", "Body", "Prn"],
+    )
+}
+
+fn body_as_hair(weights: Weights) -> (FixtureAssets, PartUse) {
+    let schema = Schema::load_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/nif")).unwrap();
+    let bytes = body_as_hair_nif(weights);
+    let file = NifFile::parse(&bytes, Some(&schema)).unwrap();
+    let decoded = Decoded::new(&file, &bytes, &schema);
+    for (block, value) in file.blocks.iter().zip(&decoded.blocks) {
+        assert!(value.is_ok(), "{}: {value:?}", block.type_name);
+    }
+    let mut sink = FixtureAssets::default();
+    let part = prepare_part_into(&mut sink, "body.nif", Ok((file, bytes, decoded)), &mut Vec::new()).unwrap();
+    assert_eq!(part.attach_bone(), "Bip01 Head");
+    let usage = PartUse {
+        part: Arc::new(part),
+        materials: Vec::new(),
+        layers: Vec::new(),
+        meshes: Vec::new(),
+        shaped: Vec::new(),
+        hidden_shapes: Vec::new(),
+        hidden_indices: Vec::new(),
+        allow_partial_skin: false,
+        by_ancestor: false,
+        no_shadow: false,
+    };
+    (sink, usage)
+}
+
+/// The place of `e` in the space of `root`.
+fn place(world: &World, root: Entity, e: Entity) -> Mat4 {
+    let mut at = Mat4::IDENTITY;
+    let mut next = e;
+    while next != root {
+        at = world.get::<Transform>(next).unwrap().to_matrix() * at;
+        next = world.get::<ChildOf>(next).unwrap().parent();
+    }
+    at
+}
+
+/// Where the vertices of the drawn shape `e` are, in the actor's space: by its skin if it
+/// has one.
+fn drawn_vertices(world: &World, sink: &FixtureAssets, usage: &PartUse, root: Entity, e: Entity) -> [Vec3; 4] {
+    let Some(skin) = world.get::<SkinnedMesh>(e) else {
+        let at = place(world, root, e);
+        return BODY.map(|v| at.transform_point3(v));
+    };
+    let binds = sink.binds.get(&skin.inverse_bindposes).unwrap();
+    let (joints, weights) = crate::actor::skin_weights(&usage.part.shapes[0].cpu).unwrap();
+    std::array::from_fn(|i| {
+        (0..4)
+            .filter(|&k| weights[i][k] != 0.)
+            .map(|k| {
+                let j = usize::from(joints[i][k]);
+                weights[i][k] * (place(world, root, skin.joints[j]) * binds[j]).transform_point3(BODY[i])
+            })
+            .sum()
+    })
+}
+
+fn assert_near(got: [Vec3; 4], want: [Vec3; 4], what: &str) {
+    for (g, w) in got.iter().zip(want) {
+        assert!(g.distance(w) < 1e-3, "{what}: {got:?}, wanted {want:?}");
+    }
+}
+
+/// A race that brings its body as its hair (#11289): the shape is skinned to the chest, the
+/// arm and the head, so it stands upright on the actor's skeleton and each vertex follows
+/// its own bones, wherever the file keeps the weights, though the root names the head.
+#[test]
+fn a_head_part_skinned_to_the_body_follows_the_skeleton() {
+    for weights in [Weights::SkinData, Weights::Partition] {
+        let (sink, usage) = body_as_hair(weights);
+        let mut world = World::new();
+        let skel = body_skeleton();
+        let actor = draw(&mut world, &skel, std::slice::from_ref(&usage));
+        assert_eq!((actor.unbound, actor.drawn.len()), (0, 1), "{weights:?}");
+        let e = actor.drawn[0];
+        let joints = &world.get::<SkinnedMesh>(e).expect("skinned").joints;
+        assert_eq!(joints[1..], [actor.nodes[2], actor.nodes[3], actor.nodes[1]], "{weights:?}: the skeleton's own bones");
+        assert_near(drawn_vertices(&world, &sink, &usage, actor.root, e), BODY, "bind pose");
+
+        // The arm turned down by a right angle at its joint (-15, 0, 95): only its vertex moves.
+        world.get_mut::<Transform>(actor.nodes[3]).unwrap().rotation = Quat::from_rotation_y(-std::f32::consts::FRAC_PI_2);
+        let arm_down = [BODY[0], BODY[1], Vec3::new(-15., 0., 80.), BODY[3]];
+        assert_near(drawn_vertices(&world, &sink, &usage, actor.root, e), arm_down, "the arm down");
+
+        // The head 10 higher: its vertex with it, the one between chest and head half as far.
+        world.get_mut::<Transform>(actor.nodes[2]).unwrap().translation.z += 10.;
+        let head_up = [BODY[0] + 10. * Vec3::Z, BODY[1], arm_down[2], BODY[3] + 5. * Vec3::Z];
+        assert_near(drawn_vertices(&world, &sink, &usage, actor.root, e), head_up, "the head up");
+    }
+}
+
+/// A skin without weights anywhere cannot be drawn on the bones: the shape hangs from the
+/// head as a rigid part, as before #11289.
+#[test]
+fn a_head_part_whose_skin_has_no_weights_stays_rigid() {
+    let (_, usage) = body_as_hair(Weights::Nowhere);
+    assert!(usage.part.shapes[0].skin.is_none());
+    let mut world = World::new();
+    let actor = draw(&mut world, &body_skeleton(), &[usage]);
+    let e = actor.drawn[0];
+    assert!(world.get::<SkinnedMesh>(e).is_none());
+    let mut above = std::iter::successors(Some(e), |&e| world.get::<ChildOf>(e).map(ChildOf::parent));
+    assert!(above.any(|e| e == actor.nodes[2]), "under the head bone");
 }
