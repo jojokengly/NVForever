@@ -4539,11 +4539,13 @@ impl vehicles::Host for Data {
     ) -> Result<(), types::Error> {
         self.v02_stage("vehicles", "vehicles.control", true)?;
         let token = self.check_handle(handle, owned_handles::HandleKind::Vehicle)?;
+        let validated_scale =
+            crate::phase2d::validate_part_scale(from_wit_vec3(local_scale)).map_err(invalid_arg)?;
         let (pos, rot, scale) = crate::phase2d::validate_part_transform(
             &part_name,
             from_wit_vec3(local_pos),
             from_wit_quat(local_rot),
-            from_wit_vec3(local_scale),
+            validated_scale,
         )
         .map_err(invalid_arg)?;
         let owner = self.scope.owner.clone();
@@ -4947,5 +4949,109 @@ impl vehicles::Host for Data {
             crate::phase2d::Phase2dCommand::SetWinchLength { token, rest_length },
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::modifiers::OwnerScope;
+    use crate::phase2d::{Phase2dAction, Phase2dCommand, Phase2dHost, VehicleState};
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    #[derive(Default)]
+    struct CapturePhase2dHost {
+        actions: Mutex<Vec<Phase2dAction>>,
+    }
+
+    impl Phase2dHost for CapturePhase2dHost {
+        fn apply_actions(&self, actions: &[Phase2dAction]) {
+            self.actions
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend(actions.iter().cloned());
+        }
+
+        fn get_vehicle_state(
+            &self,
+            _owner: &OwnerScope,
+            _token: HandleToken,
+        ) -> Result<VehicleState, String> {
+            Ok(VehicleState::default())
+        }
+    }
+
+    #[test]
+    fn set_part_transform_allows_all_zero_hide_and_rejects_partial_or_submin_scale() {
+        let manifest = crate::Manifest::parse(
+            r#"
+id = "part-scale-test"
+name = "Part Scale Test"
+version = "1.0.0"
+api = "0.2"
+component = "mod.wasm"
+authors = ["Test"]
+license = "MIT"
+description = "Synthetic test"
+permissions = ["vehicles.control"]
+function-prefix = "PartScale_"
+"#,
+        )
+        .unwrap();
+        let component = super::super::tests::fixture("", "", "", "", "");
+        let recorder = Arc::new(CapturePhase2dHost::default());
+
+        let mut h = super::super::tests::host();
+        h.set_phase2d_host(recorder.clone()).unwrap();
+        h.load(&manifest, &component).unwrap();
+        let mut tier = h.mods[0].gameplay.take().unwrap();
+        let data = tier.store.data_mut();
+
+        let veh = vehicles::Host::spawn_vehicle(
+            data,
+            "veh_a".into(),
+            to_wit_vec3([0.0, 0.0, 0.0]),
+            to_wit_quat([0.0, 0.0, 0.0, 1.0]),
+        )
+        .unwrap();
+
+        // Exact all-zero hide sentinel (-0.0 normalized to +0.0) succeeds and records [0.0; 3].
+        vehicles::Host::set_part_transform(
+            data,
+            veh,
+            "part_a".into(),
+            to_wit_vec3([0.0, 0.0, 0.0]),
+            to_wit_quat([0.0, 0.0, 0.0, 1.0]),
+            to_wit_vec3([-0.0, 0.0, 0.0]),
+        )
+        .unwrap();
+
+        // Mixed-zero and sub-threshold non-zero scales stay strictly rejected.
+        for bad in [[0.0, 1.0, 1.0], [0.0005, 0.0005, 0.0005]] {
+            let err = vehicles::Host::set_part_transform(
+                data,
+                veh,
+                "part_a".into(),
+                to_wit_vec3([0.0, 0.0, 0.0]),
+                to_wit_quat([0.0, 0.0, 0.0, 1.0]),
+                to_wit_vec3(bad),
+            )
+            .unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidArg, "bad={bad:?}");
+        }
+
+        let actions = recorder.actions.lock().unwrap();
+        let transforms: Vec<[f32; 3]> = actions
+            .iter()
+            .filter_map(|a| match a {
+                Phase2dAction::Command {
+                    command: Phase2dCommand::SetPartTransform { local_scale, .. },
+                    ..
+                } => Some(*local_scale),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(transforms, vec![[0.0, 0.0, 0.0]]);
+        assert!(transforms[0].iter().all(|s| s.is_sign_positive()));
     }
 }

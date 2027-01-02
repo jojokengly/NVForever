@@ -197,9 +197,10 @@ pub(crate) fn is_game_nif_asset_path(path: &str) -> bool {
 
 /// Spawn an already-prepared [`PreparedModel`] under a Bevy Y-up `root_transform`,
 /// inserting a `game_to_bevy()` (`Rx(-90°)`) frame child so Z-up NIF geometry
-/// stands upright, preserving the `NiNode` hierarchy and `hidden_at_rest` shapes
-/// (`Visibility::Hidden`), optionally applying `render_layer` to every spawned
-/// entity, and returning `(root, parts_with_vis)`.
+/// stands upright, preserving the `NiNode` hierarchy, `hidden_at_rest` shapes, and
+/// `APP_CULLED` (`hidden_shapes` / `hidden_nodes`) parts with `Visibility::Hidden`,
+/// optionally applying `render_layer` to every spawned entity, and returning
+/// `(root, parts_with_vis)`.
 pub(crate) fn spawn_prepared_nif_with_vis(
     commands: &mut Commands,
     root_transform: Transform,
@@ -224,7 +225,7 @@ pub(crate) fn spawn_prepared_nif_with_vis(
     let nif_frame = frame_cmd.id();
 
     let mut needed = vec![false; model.nodes.len()];
-    for s in &model.shapes {
+    for s in model.shapes.iter().chain(model.hidden_shapes.iter()) {
         let mut cur = s.node;
         while let Some(idx) = cur {
             if needed[idx] {
@@ -253,7 +254,11 @@ pub(crate) fn spawn_prepared_nif_with_vis(
                 },
             };
             let local_tf = Transform::from_matrix(Mat4::from(n.local));
-            let node_vis = Visibility::Inherited;
+            let node_vis = if model.is_node_hidden(idx) {
+                Visibility::Hidden
+            } else {
+                Visibility::Inherited
+            };
             let mut node_cmd = commands.spawn((local_tf, node_vis, ChildOf(parent_e)));
             if let Some(layer) = render_layer {
                 node_cmd.insert(layer.clone());
@@ -311,6 +316,46 @@ pub(crate) fn spawn_prepared_nif_with_vis(
             None => (nif_frame, s.transform),
         };
         let vis = Visibility::Hidden;
+        let local_tf = Transform::from_matrix(Mat4::from(local_aff));
+        let mut shape_cmd = commands.spawn((
+            Mesh3d(s.mesh.clone()),
+            MeshMaterial3d(s.material.clone()),
+            local_tf,
+            vis,
+            ChildOf(parent_e),
+        ));
+        if let Some(layer) = render_layer {
+            shape_cmd.insert(layer.clone());
+        }
+        if let Some(name) = &s.name {
+            shape_cmd.insert(Name::new(name.clone()));
+        }
+        let shape_e = shape_cmd.id();
+        if let Some(name) = &s.name {
+            parts.entry(name.clone()).or_insert((shape_e, local_tf, vis));
+        }
+    }
+
+    for (i, s) in model.hidden_shapes.iter().enumerate() {
+        let (parent_e, local_aff) = match s.node.and_then(|idx| node_entities[idx]) {
+            Some(pe) => (pe, s.own),
+            None => (nif_frame, s.transform),
+        };
+        let mut ancestor_hides = false;
+        let mut cur = s.node;
+        while let Some(idx) = cur {
+            if node_entities[idx].is_some() && model.is_node_hidden(idx) {
+                ancestor_hides = true;
+                break;
+            }
+            cur = model.nodes[idx].parent;
+        }
+        let self_hidden = model.hidden_shape_self.get(i).copied().unwrap_or(true);
+        let vis = if self_hidden || !ancestor_hides {
+            Visibility::Hidden
+        } else {
+            Visibility::Inherited
+        };
         let local_tf = Transform::from_matrix(Mat4::from(local_aff));
         let mut shape_cmd = commands.spawn((
             Mesh3d(s.mesh.clone()),
@@ -1081,6 +1126,122 @@ mod tests {
         assert_eq!(app.world().get::<Mesh3d>(hidden_e).unwrap().0.id(), hid_mesh.id());
         assert_eq!(app.world().get::<Visibility>(hidden_e), Some(&Visibility::Hidden));
         assert_eq!(app.world().get::<RenderLayers>(hidden_e), Some(&layer));
+    }
+
+    #[test]
+    fn spawn_prepared_nif_with_vis_preserves_app_culled_nodes_and_shapes_hidden() {
+        use bevy::asset::RenderAssetUsages;
+        use bevy::math::Affine3A;
+        use bevy::mesh::PrimitiveTopology;
+        use nvf_assets::model::{ModelNode, PreparedShape};
+
+        let mut app = App::new();
+        app.init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<NifMaterial>>();
+
+        let make_tri = |offset_z: f32| {
+            let mut m = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default());
+            m.insert_attribute(
+                Mesh::ATTRIBUTE_POSITION,
+                vec![
+                    [0.0, 0.0, offset_z],
+                    [10.0, 0.0, offset_z],
+                    [0.0, 10.0, offset_z],
+                ],
+            );
+            m
+        };
+        let body_mesh = app.world_mut().resource_mut::<Assets<Mesh>>().add(make_tri(0.0));
+        let lamp_mesh = app.world_mut().resource_mut::<Assets<Mesh>>().add(make_tri(4.0));
+        let spoiler_mesh = app.world_mut().resource_mut::<Assets<Mesh>>().add(make_tri(8.0));
+        let mat = app.world_mut().resource_mut::<Assets<NifMaterial>>().add(NifMaterial::default());
+
+        let blank_shape = |mesh, name: &str, node| PreparedShape {
+            mesh,
+            material: mat.clone(),
+            transform: Affine3A::IDENTITY,
+            name: Some(name.to_owned()),
+            ancestors: vec![],
+            node,
+            own: Affine3A::IDENTITY,
+            cpu: None,
+            segments: vec![],
+            external_emittance: false,
+            look: nvf_assets::material_anim::Look::stored([0.0; 3], 1.0, 1.0),
+            missing_diffuse: None,
+            block: 1,
+            skin: None,
+            hidden_at_rest: false,
+        };
+
+        let prepared = PreparedModel {
+            nodes: vec![
+                ModelNode {
+                    name: Some("ChassisNode".into()),
+                    parent: None,
+                    local: Affine3A::IDENTITY,
+                    billboard: None,
+                    addon: None,
+                    damage_stages: None,
+                },
+                ModelNode {
+                    name: Some("CulledLampGroup".into()),
+                    parent: Some(0),
+                    local: Affine3A::from_translation(Vec3::new(0.0, 20.0, 6.0)),
+                    billboard: None,
+                    addon: None,
+                    damage_stages: None,
+                },
+            ],
+            shapes: vec![blank_shape(body_mesh, "ChassisMesh", Some(0))],
+            hidden_shapes: vec![
+                blank_shape(lamp_mesh.clone(), "LampBulb", Some(1)),
+                blank_shape(spoiler_mesh.clone(), "CulledSpoiler", Some(0)),
+            ],
+            hidden_shape_self: vec![false, true],
+            hidden_nodes: vec![false, true],
+            ..Default::default()
+        };
+
+        let layer = RenderLayers::layer(35);
+        let (_root, parts) = {
+            let mut commands = app.world_mut().commands();
+            let out = spawn_prepared_nif_with_vis(
+                &mut commands,
+                Transform::IDENTITY,
+                Visibility::Visible,
+                Some(&layer),
+                &prepared,
+            );
+            app.world_mut().flush();
+            out
+        };
+
+        let (chassis_e, _, chassis_vis) = parts["ChassisNode"];
+        assert_eq!(chassis_vis, Visibility::Inherited);
+        assert_eq!(app.world().get::<Visibility>(chassis_e), Some(&Visibility::Inherited));
+
+        let (lamp_group_e, lamp_group_tf, lamp_group_vis) = parts["CulledLampGroup"];
+        assert_eq!(lamp_group_vis, Visibility::Hidden);
+        assert_eq!(app.world().get::<Visibility>(lamp_group_e), Some(&Visibility::Hidden));
+        assert!((lamp_group_tf.translation - Vec3::new(0.0, 20.0, 6.0)).length() < 1e-4);
+        assert_eq!(app.world().get::<RenderLayers>(lamp_group_e), Some(&layer));
+
+        // Child of a hidden ancestor inherits visibility so unhiding the group reveals it.
+        let (bulb_e, _, bulb_vis) = parts["LampBulb"];
+        assert_eq!(bulb_vis, Visibility::Inherited);
+        assert_eq!(app.world().get::<Visibility>(bulb_e), Some(&Visibility::Inherited));
+        assert_eq!(app.world().get::<ChildOf>(bulb_e).unwrap().parent(), lamp_group_e);
+        assert_eq!(app.world().get::<Mesh3d>(bulb_e).unwrap().0.id(), lamp_mesh.id());
+        assert_eq!(app.world().get::<RenderLayers>(bulb_e), Some(&layer));
+
+        // Self-hidden shape under a visible ancestor starts Visibility::Hidden.
+        let (spoiler_e, _, spoiler_vis) = parts["CulledSpoiler"];
+        assert_eq!(spoiler_vis, Visibility::Hidden);
+        assert_eq!(app.world().get::<Visibility>(spoiler_e), Some(&Visibility::Hidden));
+        assert_eq!(app.world().get::<ChildOf>(spoiler_e).unwrap().parent(), chassis_e);
+        assert_eq!(app.world().get::<Mesh3d>(spoiler_e).unwrap().0.id(), spoiler_mesh.id());
+        assert_eq!(app.world().get::<RenderLayers>(spoiler_e), Some(&layer));
     }
 
     #[test]

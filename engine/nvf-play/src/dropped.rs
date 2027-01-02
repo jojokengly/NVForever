@@ -514,65 +514,25 @@ fn sync_drawn(
         // (nvforever world.rs), nor for a rig that only plays the model as an effect
         // (`Rig::effect`, a mine's light controller): the flat shapes keep a mine's light
         // parts (`crate::mines::MineLight`).
-        let shapes = match &model.rig {
+        let spawned = match &model.rig {
             Some(rig) if rig.door.is_some() || rig.idle.as_ref().map_or(!rig.groups.is_empty(), |c| !c.only_free_motion()) => {
-                let (r, drawn_shapes, by_name) = rig.spawn_nodes(&mut commands, root, Transform::IDENTITY, &path, 0.0);
-                commands.entity(r).insert(RefVisual(id));
-                // Named sequences: the groups scripts ask for play on it as on a reference a
-                // script enabled (`crate::script_draw::ScriptDrawnRig`) [#8293: Mothership
-                // Zeta's abduction places `DLC05FXBeamMeUp` with PlaceAtMe and plays its
-                // `Forward` and `Backward`, which move its 78 rock shapes; the created
-                // reference was drawn but had no rig the groups play on, so they waited,
-                // "not drawn", and the rocks never rose].
-                if !rig.groups.is_empty() {
-                    commands.entity(r).insert(crate::script_draw::ScriptDrawnRig { reference: id, path: path.clone(), nodes: by_name.clone() });
+                SpawnedShapes {
+                    visible: spawn_rigged_dropped_model(&mut commands, root, id, &path, &model.nodes, rig),
+                    hidden: 0,
                 }
-                for e in &drawn_shapes {
-                    commands.entity(*e).insert(RefVisual(id));
-                }
-                // Its add-on nodes emit from its own nodes, as a placed reference's do
-                // (nvforever world.rs).
-                for n in &model.nodes {
-                    let Some(&e) = n.name.as_ref().and_then(|k| by_name.get(k)) else { continue };
-                    if let Some(index) = n.addon {
-                        commands.entity(e).insert(AddonNode { reference: id, index });
-                    }
-                }
-                drawn_shapes.len()
             }
-            _ => {
-                let mut shapes = 0;
-                for (_, s) in model.shapes_at_rest() {
-                    shapes += 1;
-                    let e = commands.spawn((Mesh3d(s.mesh.clone()), MeshMaterial3d(s.material.clone()), Transform::from_matrix(Mat4::from(s.transform)), RefVisual(id), ChildOf(root))).id();
-                    if let Some(l) = crate::mines::MineLight::of(s.name.as_deref(), &s.ancestors) {
-                        commands.entity(e).insert(l);
-                    }
-                }
-                // Its add-on nodes: an entity at each, where the model places it.
-                for n in &model.nodes {
-                    let Some(index) = n.addon else { continue };
-                    let mut at = n.local;
-                    let mut up = n.parent;
-                    while let Some(p) = up {
-                        at = model.nodes[p].local * at;
-                        up = model.nodes[p].parent;
-                    }
-                    commands.spawn((Transform::from_matrix(Mat4::from(at)), Visibility::Inherited, AddonNode { reference: id, index }, ChildOf(root)));
-                }
-                shapes
-            }
+            _ => spawn_static_dropped_model(&mut commands, root, id, &model),
         };
         if let (Some(old), Some(batch)) = (old, refresh.as_deref_mut()) {
-            if shapes == 0 {
+            if !has_spawned_shapes(spawned) {
                 commands.entity(root).try_despawn();
                 continue;
             }
             batch.replace(&mut commands, id, old);
         }
         info!(
-            "dropped reference 0x{id:08X} drawn: {path}, {shapes} shapes, in {:?} at ({:.1}, {:.1}, {:.1})",
-            w.cell, w.pos[0], w.pos[1], w.pos[2]
+            "dropped reference 0x{id:08X} drawn: {path}, {} shapes, in {:?} at ({:.1}, {:.1}, {:.1})",
+            spawned.visible, w.cell, w.pos[0], w.pos[1], w.pos[2]
         );
         drawn.0.insert(id, DrawnRef { root, cell_entity: cell_e, at: w, base });
     }
@@ -588,5 +548,401 @@ fn sync_drawn(
     );
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SpawnedShapes {
+    visible: usize,
+    hidden: usize,
+}
+
+fn has_spawned_shapes(spawned: SpawnedShapes) -> bool {
+    spawned.visible + spawned.hidden > 0
+}
+
+fn spawn_static_dropped_model(
+    commands: &mut Commands,
+    root: Entity,
+    id: u32,
+    model: &nvf_assets::model::PreparedModel,
+) -> SpawnedShapes {
+    // Preserve the NIF `NiNode` hierarchy for ancestors of drawn and preserved hidden
+    // shapes so sub-node pivots and originally-hidden lamp/layer groups remain
+    // individually addressable via `RefNodes` and `Name` while keeping identical resting
+    // transforms (`node_chain * s.own == s.transform`).
+    let mut needed = vec![false; model.nodes.len()];
+    for s in model
+        .shapes_at_rest()
+        .map(|(_, s)| s)
+        .chain(model.hidden_shapes.iter())
+    {
+        let mut cur = s.node;
+        while let Some(idx) = cur {
+            if needed[idx] {
+                break;
+            }
+            needed[idx] = true;
+            cur = model.nodes[idx].parent;
+        }
+    }
+    let mut node_entities: Vec<Option<Entity>> = vec![None; model.nodes.len()];
+    let mut by_name: HashMap<String, Entity> = HashMap::new();
+    // Repeated passes guarantee parents are spawned before children regardless
+    // of block order inside the NIF.
+    let mut remaining = needed.iter().filter(|&&b| b).count();
+    while remaining > 0 {
+        let mut progressed = false;
+        for idx in 0..model.nodes.len() {
+            if !needed[idx] || node_entities[idx].is_some() {
+                continue;
+            }
+            let n = &model.nodes[idx];
+            let parent_e = match n.parent {
+                None => root,
+                Some(p) => match node_entities[p] {
+                    Some(pe) => pe,
+                    None => continue,
+                },
+            };
+            let node_vis = if model.is_node_hidden(idx) {
+                Visibility::Hidden
+            } else {
+                Visibility::Inherited
+            };
+            let node_e = commands
+                .spawn((
+                    Transform::from_matrix(Mat4::from(n.local)),
+                    node_vis,
+                    ChildOf(parent_e),
+                ))
+                .id();
+            if let Some(name) = &n.name {
+                commands.entity(node_e).insert(Name::new(name.clone()));
+                by_name.entry(name.clone()).or_insert(node_e);
+            }
+            if let Some(mode) = n.billboard {
+                let (_, bind, _) = n.local.to_scale_rotation_translation();
+                commands
+                    .entity(node_e)
+                    .insert(nvf_assets::model::Billboard { mode, bind });
+            }
+            node_entities[idx] = Some(node_e);
+            remaining -= 1;
+            progressed = true;
+        }
+        if !progressed {
+            break;
+        }
+    }
+    let mut shapes = 0;
+    for (_, s) in model.shapes_at_rest() {
+        shapes += 1;
+        let (parent_e, local_aff) = match s.node.and_then(|idx| node_entities[idx]) {
+            Some(pe) => (pe, s.own),
+            None => (root, s.transform),
+        };
+        let e = commands
+            .spawn((
+                Mesh3d(s.mesh.clone()),
+                MeshMaterial3d(s.material.clone()),
+                Transform::from_matrix(Mat4::from(local_aff)),
+                RefVisual(id),
+                ChildOf(parent_e),
+            ))
+            .id();
+        if let Some(name) = &s.name {
+            commands.entity(e).insert(Name::new(name.clone()));
+            by_name.entry(name.clone()).or_insert(e);
+        }
+        if let Some(l) = crate::mines::MineLight::of(s.name.as_deref(), &s.ancestors) {
+            commands.entity(e).insert(l);
+        }
+    }
+    for (i, s) in model.hidden_shapes.iter().enumerate() {
+        let (parent_e, local_aff) = match s.node.and_then(|idx| node_entities[idx]) {
+            Some(pe) => (pe, s.own),
+            None => (root, s.transform),
+        };
+        let mut ancestor_hides = false;
+        let mut cur = s.node;
+        while let Some(idx) = cur {
+            if node_entities[idx].is_some() && model.is_node_hidden(idx) {
+                ancestor_hides = true;
+                break;
+            }
+            cur = model.nodes[idx].parent;
+        }
+        let self_hidden = model.hidden_shape_self.get(i).copied().unwrap_or(true);
+        let vis = if self_hidden || !ancestor_hides {
+            Visibility::Hidden
+        } else {
+            Visibility::Inherited
+        };
+        let e = commands
+            .spawn((
+                Mesh3d(s.mesh.clone()),
+                MeshMaterial3d(s.material.clone()),
+                Transform::from_matrix(Mat4::from(local_aff)),
+                vis,
+                RefVisual(id),
+                ChildOf(parent_e),
+            ))
+            .id();
+        if let Some(name) = &s.name {
+            commands.entity(e).insert(Name::new(name.clone()));
+            by_name.entry(name.clone()).or_insert(e);
+        }
+    }
+    if !by_name.is_empty() {
+        commands
+            .entity(root)
+            .insert(crate::RefNodes { reference: id, nodes: by_name });
+    }
+    // Its add-on nodes: an entity at each, where the model places it.
+    for n in &model.nodes {
+        let Some(index) = n.addon else { continue };
+        let mut at = n.local;
+        let mut up = n.parent;
+        while let Some(p) = up {
+            at = model.nodes[p].local * at;
+            up = model.nodes[p].parent;
+        }
+        commands.spawn((
+            Transform::from_matrix(Mat4::from(at)),
+            Visibility::Inherited,
+            AddonNode { reference: id, index },
+            ChildOf(root),
+        ));
+    }
+    SpawnedShapes { visible: shapes, hidden: model.hidden_shapes.len() }
+}
+
+fn spawn_rigged_dropped_model(
+    commands: &mut Commands,
+    root: Entity,
+    id: u32,
+    path: &str,
+    model_nodes: &[nvf_assets::model::ModelNode],
+    rig: &nvf_assets::model::Rig,
+) -> usize {
+    let (r, drawn_shapes, by_name) = rig.spawn_nodes(commands, root, Transform::IDENTITY, path, 0.0);
+    commands.entity(r).insert(RefVisual(id));
+    // Named sequences: the groups scripts ask for play on it as on a reference a
+    // script enabled (`crate::script_draw::ScriptDrawnRig`) [#8293: Mothership
+    // Zeta's abduction places `DLC05FXBeamMeUp` with PlaceAtMe and plays its
+    // `Forward` and `Backward`, which move its 78 rock shapes; the created
+    // reference was drawn but had no rig the groups play on, so they waited,
+    // "not drawn", and the rocks never rose].
+    if !rig.groups.is_empty() {
+        commands.entity(r).insert(crate::script_draw::ScriptDrawnRig {
+            reference: id,
+            path: path.to_owned(),
+            nodes: by_name.clone(),
+        });
+    }
+    // Expose named rig nodes on the DroppedRoot so external controllers (e.g. vehicle
+    // part articulation and visibility toggling) can resolve sub-nodes uniformly on
+    // animated/rigged NIFs just as on static hierarchical NIFs.
+    if !by_name.is_empty() {
+        commands.entity(root).insert(crate::RefNodes {
+            reference: id,
+            nodes: by_name.clone(),
+        });
+    }
+    for e in &drawn_shapes {
+        commands.entity(*e).insert(RefVisual(id));
+    }
+    // Its add-on nodes emit from its own nodes, as a placed reference's do
+    // (nvforever world.rs).
+    for n in model_nodes {
+        let Some(&e) = n.name.as_ref().and_then(|k| by_name.get(k)) else { continue };
+        if let Some(index) = n.addon {
+            commands.entity(e).insert(AddonNode { reference: id, index });
+        }
+    }
+    drawn_shapes.len()
+}
+
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod dropped_nif_parts_tests {
+    use super::*;
+
+    #[test]
+    fn rigged_dropped_root_exposes_ref_nodes_and_keeps_script_drawn_rig() {
+        use nvf_assets::anim_play::Clip;
+        use nvf_assets::model::{Rig, RigNode};
+
+        let ref_id = 0xFF00_0123u32;
+        let path = "meshes/test/rigged.nif";
+        let clip = Clip::from_controllers(Vec::new(), Vec::new(), Vec::new());
+        let rig = Rig {
+            nodes: vec![
+                RigNode {
+                    name: Some("SceneRoot".into()),
+                    parent: None,
+                    local: Transform::IDENTITY,
+                    hidden: false,
+                    billboard: None,
+                },
+                RigNode {
+                    name: Some("WheelPivot".into()),
+                    parent: Some(0),
+                    local: Transform::from_xyz(12.0, 24.0, 6.0),
+                    hidden: false,
+                    billboard: None,
+                },
+            ],
+            shapes: Vec::new(),
+            idle: Some(clip.clone()),
+            door: None,
+            groups: vec![clip],
+            effect: None,
+        };
+
+        let mut world = World::new();
+        let root = world
+            .spawn((DroppedRoot(ref_id), Transform::IDENTITY, Visibility::Inherited))
+            .id();
+        {
+            let mut commands = world.commands();
+            let count = spawn_rigged_dropped_model(&mut commands, root, ref_id, path, &[], &rig);
+            assert_eq!(count, 0);
+        }
+        world.flush();
+
+        let ref_nodes = world
+            .get::<crate::RefNodes>(root)
+            .expect("rigged DroppedRoot must carry RefNodes for named sub-nodes");
+        assert_eq!(ref_nodes.reference, ref_id);
+        assert!(ref_nodes.nodes.contains_key("SceneRoot"));
+        assert!(ref_nodes.nodes.contains_key("WheelPivot"));
+
+        let rig_root = ref_nodes.nodes["SceneRoot"];
+        assert!(
+            world.get::<crate::script_draw::ScriptDrawnRig>(rig_root).is_some(),
+            "ScriptDrawnRig must remain intact on the spawned rig root"
+        );
+        assert_eq!(world.get::<RefVisual>(rig_root).map(|r| r.0), Some(ref_id));
+    }
+
+    #[test]
+    fn static_dropped_root_spawns_hidden_shapes_and_registers_ref_nodes() {
+        use nvf_assets::model::{ModelNode, PreparedModel, PreparedShape};
+
+        let ref_id = 0xFF00_0124u32;
+        let mut meshes = Assets::<Mesh>::default();
+        let mut materials = Assets::<nvf_assets::nif_material::NifMaterial>::default();
+        let mesh = meshes.add(Mesh::from(Cuboid::default()));
+        let mat = materials.add(nvf_assets::nif_material::nif_material(StandardMaterial::default()));
+        let shape = |name: &str, node: Option<usize>| PreparedShape {
+            mesh: mesh.clone(),
+            material: mat.clone(),
+            transform: Affine3A::IDENTITY,
+            name: Some(name.into()),
+            ancestors: Vec::new(),
+            node,
+            own: Affine3A::IDENTITY,
+            cpu: None,
+            segments: Vec::new(),
+            external_emittance: false,
+            look: nvf_assets::material_anim::Look::stored([0.0; 3], 1.0, 1.0),
+            missing_diffuse: None,
+            block: 0,
+            skin: None,
+            hidden_at_rest: false,
+        };
+        let model = PreparedModel {
+            nodes: vec![ModelNode {
+                name: Some("LampGroup".into()),
+                parent: None,
+                local: Affine3A::from_translation(Vec3::new(0.0, 10.0, 5.0)),
+                billboard: None,
+                addon: None,
+                damage_stages: None,
+            }],
+            hidden_nodes: vec![true],
+            shapes: vec![shape("Body", None)],
+            hidden_shapes: vec![shape("LampGlow", Some(0)), shape("ConeMesh", None)],
+            hidden_shape_self: vec![false, true],
+            ..Default::default()
+        };
+
+        let mut world = World::new();
+        let root = world
+            .spawn((DroppedRoot(ref_id), Transform::IDENTITY, Visibility::Inherited))
+            .id();
+        {
+            let mut commands = world.commands();
+            let spawned = spawn_static_dropped_model(&mut commands, root, ref_id, &model);
+            assert_eq!(spawned, SpawnedShapes { visible: 1, hidden: 2 });
+        }
+        world.flush();
+
+        let ref_nodes = world
+            .get::<crate::RefNodes>(root)
+            .expect("static DroppedRoot must carry RefNodes");
+        let lamp_group = ref_nodes.nodes["LampGroup"];
+        let lamp_glow = ref_nodes.nodes["LampGlow"];
+        let cone_mesh = ref_nodes.nodes["ConeMesh"];
+        assert!(ref_nodes.nodes.contains_key("Body"));
+        assert_eq!(*world.get::<Visibility>(lamp_group).unwrap(), Visibility::Hidden);
+        assert_eq!(*world.get::<Visibility>(lamp_glow).unwrap(), Visibility::Inherited);
+        assert_eq!(world.get::<ChildOf>(lamp_glow).unwrap().parent(), lamp_group);
+        assert_eq!(*world.get::<Visibility>(cone_mesh).unwrap(), Visibility::Hidden);
+        assert_eq!(world.get::<ChildOf>(cone_mesh).unwrap().parent(), root);
+        assert_eq!(world.get::<RefVisual>(lamp_glow).map(|r| r.0), Some(ref_id));
+        assert_eq!(world.get::<RefVisual>(cone_mesh).map(|r| r.0), Some(ref_id));
+    }
+
+    #[test]
+    fn hidden_only_static_dropped_model_is_retained_with_ref_nodes() {
+        use nvf_assets::model::{PreparedModel, PreparedShape};
+
+        let ref_id = 0xFF00_0125u32;
+        let mut meshes = Assets::<Mesh>::default();
+        let mut materials = Assets::<nvf_assets::nif_material::NifMaterial>::default();
+        let mesh = meshes.add(Mesh::from(Cuboid::default()));
+        let mat = materials.add(nvf_assets::nif_material::nif_material(StandardMaterial::default()));
+        let model = PreparedModel {
+            hidden_shapes: vec![PreparedShape {
+                mesh,
+                material: mat,
+                transform: Affine3A::IDENTITY,
+                name: Some("HiddenOnlyMesh".into()),
+                ancestors: Vec::new(),
+                node: None,
+                own: Affine3A::IDENTITY,
+                cpu: None,
+                segments: Vec::new(),
+                external_emittance: false,
+                look: nvf_assets::material_anim::Look::stored([0.0; 3], 1.0, 1.0),
+                missing_diffuse: None,
+                block: 0,
+                skin: None,
+                hidden_at_rest: false,
+            }],
+            hidden_shape_self: vec![true],
+            ..Default::default()
+        };
+
+        let mut world = World::new();
+        let root = world
+            .spawn((DroppedRoot(ref_id), Transform::IDENTITY, Visibility::Inherited))
+            .id();
+        let spawned = {
+            let mut commands = world.commands();
+            spawn_static_dropped_model(&mut commands, root, ref_id, &model)
+        };
+        world.flush();
+
+        assert_eq!(spawned, SpawnedShapes { visible: 0, hidden: 1 });
+        assert!(has_spawned_shapes(spawned));
+        let ref_nodes = world
+            .get::<crate::RefNodes>(root)
+            .expect("hidden-only static DroppedRoot must retain RefNodes");
+        let hidden_e = ref_nodes.nodes["HiddenOnlyMesh"];
+        assert_eq!(*world.get::<Visibility>(hidden_e).unwrap(), Visibility::Hidden);
+        assert_eq!(world.get::<RefVisual>(hidden_e).map(|r| r.0), Some(ref_id));
+    }
+}

@@ -522,6 +522,25 @@ pub trait VehicleHooks: Send + Sync {
 #[derive(Resource, Clone)]
 pub struct CodemodVehicleHooks(pub Arc<dyn VehicleHooks>);
 
+/// Shared interpolated presentation pose for the vehicle currently carrying the player.
+/// Written by `codemod_vehicles::sync_vehicle_presentation` at `PhysState::draw_alpha()` before
+/// `player_body::drive_body` and `control::place_camera` consume it in the same frame.
+#[derive(Resource, Default, Clone, Copy, Debug)]
+pub struct MountedVehiclePresentation {
+    pub active: bool,
+    pub phys_id: u32,
+    pub query_ref_id: Option<u32>,
+    pub vehicle_token: u64,
+    pub world_generation: u64,
+    pub bound_ref: Option<u32>,
+    pub chassis_pos: [f32; 3],
+    pub chassis_rot: [f32; 4],
+    pub speed_kmh: f32,
+    pub half_extents: [f32; 3],
+    pub seat_world_pos: [f32; 3],
+    pub seat_heading: f32,
+}
+
 // ---------------------------------------------------------------------------
 // Combat / VATS / Adaptive Music / Radio Hooks (Phase 2B.1 & 4B)
 // ---------------------------------------------------------------------------

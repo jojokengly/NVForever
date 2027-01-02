@@ -1042,6 +1042,10 @@ pub fn read_controls(
     vats: Option<Res<crate::vats_mode::VatsMode>>,
     modals: Option<Res<crate::codemod_hooks::CodemodModalHooks>>,
     aim: AimContext<'_, '_>,
+    (mounted_veh, mut veh_cam_state): (
+        Option<Res<crate::codemod_hooks::MountedVehiclePresentation>>,
+        Option<ResMut<VehicleCameraState>>,
+    ),
 ) {
     control.holstered_by_input = false;
     if let Some(held) = held_sneak.as_deref_mut() {
@@ -1294,13 +1298,24 @@ pub fn read_controls(
     }
     // Not while a script turned the vanity wheel off (ToggleVanityWheel,
     // `crate::script_switches`).
-    let wheel = switches.is_none_or(|s| s.vanity_wheel);
+    let wheel = switches.as_ref().is_none_or(|s| s.vanity_wheel);
     // The player's tweak: the wheel moves the camera only with Toggle View held [design: docs/design/tweaks.md].
     let wheel = wheel && !(tweaks.as_ref().is_some_and(|t| t.camera_wheel_needs_pov) && !input.pressed(Control::TogglePov));
     // Nor while the player is knocked down: every control is held.
     let wheel = wheel && !c.knockdown_cam;
+    let in_vehicle_chase = mounted_veh.as_deref().is_some_and(|m| m.active)
+        && c.third_person_view()
+        && c.portrait.is_none()
+        && !c.cinematic;
     if wheel && !input.wheel_consumed(scroll.delta.y) && c.third_person_view() && scroll.delta.y != 0.0 && !input.suppressed() && !input.hold.as_deref().is_some_and(|h| h.glance) && !crate::quick_loot::holds_input() && !vats.as_deref().is_some_and(|v| v.holds_view()) {
-        c.distance = zoom(c.distance, scroll.delta.y);
+        if in_vehicle_chase {
+            if let Some(vcs) = veh_cam_state.as_deref_mut() {
+                let cur = if vcs.zoom_scale > 0.0 && vcs.zoom_scale.is_finite() { vcs.zoom_scale } else { 1.0 };
+                vcs.zoom_scale = (cur * 0.91f32.powf(scroll.delta.y)).clamp(0.72, 1.55);
+            }
+        } else {
+            c.distance = zoom(c.distance, scroll.delta.y);
+        }
     }
     // The player's tweak: drawing goes to first person, holstering to third [design: docs/design/tweaks.md].
     // Another accepted action can draw the weapon again on the same input frame.
@@ -1920,6 +1935,128 @@ pub(crate) fn add_detached_camera(app: &mut App) {
 /// head. High enough to clear uneven ground, low enough to keep the lying body in the picture.
 pub const KNOCKDOWN_HEAD: f32 = 55.0;
 
+/// Per-frame smoothed chase-camera state while the player is mounted in a vehicle.
+/// Shared mounted-vehicle camera state updated by [`sync_vehicle_pov`] (before `BodySet`)
+/// and read/damped by [`place_camera`] (after `BodySet`).
+#[derive(Resource, Debug)]
+pub struct VehicleCameraState {
+    pub active_vehicle_token: u64,
+    pub active_world_generation: u64,
+    pub was_mounted: bool,
+    pub was_first_person: bool,
+    pub saved_pov: Pov,
+    pub smoothed_pos: Option<Vec3>,
+    pub smoothed_look: Option<Vec3>,
+    pub smoothed_yaw: f32,
+    pub orbit_yaw: f32,
+    pub orbit_pitch: f32,
+    pub orbit_idle_secs: f32,
+    pub zoom_scale: f32,
+    pub smoothed_speed_gap: f32,
+    pub cab_yaw_offset: f32,
+    pub prev_chassis_yaw: Option<f32>,
+}
+
+impl Default for VehicleCameraState {
+    fn default() -> Self {
+        Self {
+            active_vehicle_token: 0,
+            active_world_generation: 0,
+            was_mounted: false,
+            was_first_person: false,
+            saved_pov: Pov::First,
+            smoothed_pos: None,
+            smoothed_look: None,
+            smoothed_yaw: 0.0,
+            orbit_yaw: 0.0,
+            orbit_pitch: 0.0,
+            orbit_idle_secs: 0.0,
+            zoom_scale: 1.0,
+            smoothed_speed_gap: 0.0,
+            cab_yaw_offset: 0.0,
+            prev_chassis_yaw: None,
+        }
+    }
+}
+
+/// Synchronize `PlayerControl::pov` with vehicle mount/dismount transitions **before**
+/// `BodySet` so `player_body::drive_body` sees the exact new view on frame 0 (no flicker).
+/// Also resets smoothing/cab tracking on vehicle transfer and avoids restoring a stale
+/// old-world `saved_pov` across save/world-generation changes.
+pub fn sync_vehicle_pov(
+    mut control: ResMut<PlayerControl>,
+    mut cam_state: ResMut<VehicleCameraState>,
+    mounted_veh: Option<Res<crate::codemod_hooks::MountedVehiclePresentation>>,
+) {
+    let pres = mounted_veh.as_deref().copied().unwrap_or_default();
+    if pres.world_generation != cam_state.active_world_generation {
+        cam_state.active_world_generation = pres.world_generation;
+        cam_state.active_vehicle_token = 0;
+        cam_state.was_first_person = false;
+        cam_state.smoothed_pos = None;
+        cam_state.smoothed_look = None;
+        cam_state.orbit_yaw = 0.0;
+        cam_state.orbit_pitch = 0.0;
+        cam_state.orbit_idle_secs = 0.0;
+        cam_state.zoom_scale = 1.0;
+        cam_state.smoothed_speed_gap = 0.0;
+        cam_state.cab_yaw_offset = 0.0;
+        cam_state.prev_chassis_yaw = None;
+        if !pres.active {
+            cam_state.was_mounted = false;
+            cam_state.saved_pov = control.pov;
+            return;
+        }
+        cam_state.was_mounted = false;
+    }
+    if pres.active && !cam_state.was_mounted {
+        cam_state.saved_pov = control.pov;
+        control.pov = Pov::Third;
+        control.orbit.yaw = 0.0;
+        control.orbit.pitch = 0.0;
+        cam_state.was_mounted = true;
+        cam_state.was_first_person = false;
+        cam_state.active_vehicle_token = pres.vehicle_token;
+        cam_state.smoothed_pos = None;
+        cam_state.smoothed_look = None;
+        cam_state.smoothed_yaw = pres.seat_heading;
+        cam_state.orbit_yaw = 0.0;
+        cam_state.orbit_pitch = 0.0;
+        cam_state.orbit_idle_secs = 0.0;
+        cam_state.zoom_scale = 1.0;
+        cam_state.smoothed_speed_gap = 0.0;
+        cam_state.cab_yaw_offset = 0.0;
+        cam_state.prev_chassis_yaw = Some(pres.seat_heading);
+    } else if pres.active && cam_state.was_mounted && pres.vehicle_token != cam_state.active_vehicle_token {
+        cam_state.active_vehicle_token = pres.vehicle_token;
+        cam_state.was_first_person = false;
+        cam_state.smoothed_pos = None;
+        cam_state.smoothed_look = None;
+        cam_state.smoothed_yaw = pres.seat_heading;
+        cam_state.orbit_yaw = 0.0;
+        cam_state.orbit_pitch = 0.0;
+        cam_state.orbit_idle_secs = 0.0;
+        cam_state.zoom_scale = 1.0;
+        cam_state.smoothed_speed_gap = 0.0;
+        cam_state.cab_yaw_offset = 0.0;
+        cam_state.prev_chassis_yaw = Some(pres.seat_heading);
+    } else if !pres.active && cam_state.was_mounted {
+        control.pov = cam_state.saved_pov;
+        cam_state.was_mounted = false;
+        cam_state.was_first_person = false;
+        cam_state.active_vehicle_token = 0;
+        cam_state.smoothed_pos = None;
+        cam_state.smoothed_look = None;
+        cam_state.orbit_yaw = 0.0;
+        cam_state.orbit_pitch = 0.0;
+        cam_state.orbit_idle_secs = 0.0;
+        cam_state.zoom_scale = 1.0;
+        cam_state.smoothed_speed_gap = 0.0;
+        cam_state.cab_yaw_offset = 0.0;
+        cam_state.prev_chassis_yaw = None;
+    }
+}
+
 /// The camera: at the eye in first person; behind the shoulder in third person (turned by
 /// the orbit while circling), in front of whatever collision lies between the pivot and
 /// that spot. The shoulder and the distance are the aiming spot's with a gun aimed, the
@@ -1928,7 +2065,7 @@ pub const KNOCKDOWN_HEAD: f32 = 55.0;
 #[allow(clippy::too_many_arguments)]
 pub fn place_camera(
     time: Res<Time>,
-    player: Option<Res<Player>>,
+    player: Option<ResMut<Player>>,
     mut control: ResMut<PlayerControl>,
     settings: Option<Res<ControlSettings>>,
     (holstered, aiming): (Option<Res<HolsteredCamera>>, Option<Res<AimCamera>>),
@@ -1940,7 +2077,11 @@ pub fn place_camera(
     mut eased: Local<(Option<[f32; 3]>, Option<CameraSpot>)>,
     switches: Option<Res<crate::script_switches::ScriptSwitches>>,
     vanity: Option<Res<crate::vanity::Vanity>>,
-    cam_layers: Option<Res<crate::codemod_hooks::CameraLayerState>>,
+    (cam_layers, mounted_veh, veh_cam_state): (
+        Option<Res<crate::codemod_hooks::CameraLayerState>>,
+        Option<Res<crate::codemod_hooks::MountedVehiclePresentation>>,
+        Option<ResMut<VehicleCameraState>>,
+    ),
 ) {
     // Say which line the crosshair follows when it changes (smoke tests read it).
     let third = control.crosshair.is_some();
@@ -1977,7 +2118,7 @@ pub fn place_camera(
     }
     *at = Some(now);
     let (shoulder, distance) = ([now[0], now[1]], now[2]);
-    let (Some(p), Ok(mut t)) = (player, cams.single_mut()) else { return };
+    let (Some(mut p), Ok(mut t)) = (player, cams.single_mut()) else { return };
     let eye = p.eye();
     control.crosshair = None;
     if let Some(portrait) = control.portrait {
@@ -2004,6 +2145,166 @@ pub fn place_camera(
                 t.rotation = space::look_rotation(look[0].atan2(look[1]), look[2].atan2(hlen));
             }
         } else {
+            t.rotation = space::look_rotation(p.heading, p.pitch);
+        }
+        control.crosshair = None;
+        return;
+    }
+    if let (Some(m), Some(mut veh_cam_state)) = (
+        mounted_veh.as_deref().filter(|m| m.active),
+        veh_cam_state,
+    ) {
+        let raw_q = Quat::from_xyzw(m.chassis_rot[0], m.chassis_rot[1], m.chassis_rot[2], m.chassis_rot[3]);
+        let chassis_q = if raw_q.length_squared() > 1e-8 { raw_q.normalize() } else { Quat::IDENTITY };
+        let fwd3 = chassis_q * Vec3::Y;
+        let chassis_yaw = fwd3.x.atan2(fwd3.y);
+        if control.third_person_view() {
+            veh_cam_state.was_first_person = false;
+            let dt = time.delta_secs().clamp(0.0, 0.25);
+            // Smooth chase yaw tracks chassis heading (ignores bumpy suspension pitch/roll).
+            if veh_cam_state.smoothed_pos.is_none() {
+                veh_cam_state.smoothed_yaw = chassis_yaw;
+            } else {
+                let dyaw = (chassis_yaw - veh_cam_state.smoothed_yaw + std::f32::consts::PI)
+                    .rem_euclid(std::f32::consts::TAU)
+                    - std::f32::consts::PI;
+                let yaw_k = 1.0 - (-7.5 * dt).exp();
+                veh_cam_state.smoothed_yaw += dyaw * yaw_k;
+            }
+            veh_cam_state.prev_chassis_yaw = Some(chassis_yaw);
+
+            // Gentle auto-recenter while driving; stays put when parked so the player can orbit
+            // freely and inspect their vehicle.
+            veh_cam_state.orbit_idle_secs += dt;
+            if veh_cam_state.orbit_idle_secs >= 1.8 && m.speed_kmh.abs() > 3.5 {
+                let speed_share = ((m.speed_kmh.abs() - 3.5) / 22.0).clamp(0.0, 1.0);
+                let rate = 1.6 * speed_share + 0.35;
+                let k = 1.0 - (-rate * dt).exp();
+                let dy_orb = wrap_angle(-veh_cam_state.orbit_yaw);
+                veh_cam_state.orbit_yaw = wrap_angle(veh_cam_state.orbit_yaw + dy_orb * k);
+                veh_cam_state.orbit_pitch += (0.0 - veh_cam_state.orbit_pitch) * k;
+                if veh_cam_state.orbit_yaw.abs() < 1e-3 {
+                    veh_cam_state.orbit_yaw = 0.0;
+                }
+                if veh_cam_state.orbit_pitch.abs() < 1e-3 {
+                    veh_cam_state.orbit_pitch = 0.0;
+                }
+            }
+
+            let orbit_heading = veh_cam_state.smoothed_yaw + veh_cam_state.orbit_yaw + control.orbit.yaw;
+            let (sy, cy) = orbit_heading.sin_cos();
+            let orbit_fwd = Vec3::new(sy, cy, 0.0);
+
+            let zoom_raw = if veh_cam_state.zoom_scale > 0.0 && veh_cam_state.zoom_scale.is_finite() {
+                veh_cam_state.zoom_scale
+            } else {
+                1.0
+            };
+            let zoom_scale = zoom_raw.clamp(0.72, 1.55);
+            let base_dist = (m.half_extents[1] * 2.55 + 155.0).clamp(245.0, 460.0) * zoom_scale;
+            let target_speed_gap = (m.speed_kmh.abs() / 110.0).clamp(0.0, 1.0) * 75.0;
+            let gap_k = if veh_cam_state.smoothed_pos.is_none() {
+                1.0
+            } else {
+                1.0 - (-4.5 * dt).exp()
+            };
+            veh_cam_state.smoothed_speed_gap += (target_speed_gap - veh_cam_state.smoothed_speed_gap) * gap_k;
+            let back_dist = base_dist + veh_cam_state.smoothed_speed_gap;
+
+            let rest_pitch = 0.11_f32;
+            let elev = (rest_pitch + veh_cam_state.orbit_pitch + control.orbit.pitch).clamp(-0.18, 1.05);
+
+            let chassis_v = Vec3::from_array(m.chassis_pos);
+            let pivot_v = chassis_v + Vec3::Z * (m.half_extents[2] * 1.15 + 42.0);
+            let mut desired_pos = pivot_v - orbit_fwd * (back_dist * elev.cos()) + Vec3::Z * (back_dist * elev.sin() + 18.0);
+            desired_pos.z = desired_pos.z.max(chassis_v.z + 24.0);
+            if let Some(pm) = pose_mod {
+                if pm.local_offset != [0.0; 3] {
+                    let right = Vec3::new(cy, -sy, 0.0);
+                    desired_pos += right * pm.local_offset[0] + orbit_fwd * pm.local_offset[1] + Vec3::Z * pm.local_offset[2];
+                    desired_pos.z = desired_pos.z.max(chassis_v.z + 24.0);
+                }
+            }
+            if let Some(cl) = cam_layers.as_deref().filter(|cl| !cl.trauma.is_empty()) {
+                let total_sq: f32 = cl.trauma.iter().map(|t| t.trauma * t.trauma).sum();
+                let amp = total_sq.clamp(0.0, 1.5);
+                if amp > 1e-5 {
+                    let t_sec = time.elapsed_secs();
+                    let right = Vec3::new(cy, -sy, 0.0);
+                    desired_pos += right * ((std::f32::consts::TAU * 19.0 * t_sec).sin() * amp * 4.5)
+                        + Vec3::Z * ((std::f32::consts::TAU * 23.0 * t_sec + 1.1).sin() * amp * 3.0);
+                    desired_pos.z = desired_pos.z.max(chassis_v.z + 24.0);
+                }
+            }
+            let desired_look = chassis_v
+                + orbit_fwd * (85.0 + veh_cam_state.smoothed_speed_gap * 0.6)
+                + Vec3::Z * (m.half_extents[2] * 0.85 + 32.0);
+            let pos_k = 1.0 - (-14.0 * dt).exp();
+            let sm_pos = match veh_cam_state.smoothed_pos {
+                Some(prev) => prev.lerp(desired_pos, pos_k),
+                None => desired_pos,
+            };
+            let sm_look = match veh_cam_state.smoothed_look {
+                Some(prev) => prev.lerp(desired_look, pos_k),
+                None => desired_look,
+            };
+            veh_cam_state.smoothed_pos = Some(sm_pos);
+            veh_cam_state.smoothed_look = Some(sm_look);
+            let pivot = pivot_v.to_array();
+            let mut cam_pos = sm_pos.to_array();
+            let d = [cam_pos[0] - pivot[0], cam_pos[1] - pivot[1], cam_pos[2] - pivot[2]];
+            let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+            let collides = switches.as_deref().is_none_or(|s| s.camera_collision);
+            if len > 1e-3 && collides {
+                let mut filter = Filter {
+                    exclude_layers: fnv_phys::layers::object_ignores().union(fnv_phys::layers::actor_volumes()),
+                    ..Default::default()
+                };
+                if m.phys_id != 0 {
+                    filter.exclude.push(fnv_phys::Key::Ref(m.phys_id));
+                }
+                if let Some(bound_ref) = m.bound_ref {
+                    filter.exclude.push(fnv_phys::Key::Ref(bound_ref));
+                }
+                if let Some(qref) = m.query_ref_id {
+                    filter.exclude.push(fnv_phys::Key::Ref(qref));
+                }
+                filter.exclude.push(fnv_phys::Key::Character(fnv_sim::FormId::PLAYER_REF.0));
+                if let Some(h) = phys.ray(pivot, d, len + WALL_MARGIN, filter) {
+                    let reach = (h.distance - WALL_MARGIN).max(0.0).min(len);
+                    cam_pos = [
+                        pivot[0] + d[0] / len * reach,
+                        pivot[1] + d[1] / len * reach,
+                        pivot[2] + d[2] / len * reach,
+                    ];
+                }
+            }
+            let look = [sm_look.x - cam_pos[0], sm_look.y - cam_pos[1], sm_look.z - cam_pos[2]];
+            let hlen = look[0].hypot(look[1]);
+            t.translation = space::to_bevy(cam_pos);
+            if hlen > 1e-3 || look[2].abs() > 1e-3 {
+                t.rotation = space::look_rotation(look[0].atan2(look[1]), look[2].atan2(hlen));
+            }
+        } else {
+            // First-person cab view: align immediately to current chassis heading upon
+            // entering cab view, then inherit wrapped vehicle yaw deltas while keeping
+            // independent mouse look, anchored in chassis space.
+            if !veh_cam_state.was_first_person {
+                p.heading = m.seat_heading;
+                p.pitch = 0.0;
+                veh_cam_state.prev_chassis_yaw = Some(chassis_yaw);
+                veh_cam_state.was_first_person = true;
+            } else {
+                if let Some(prev_yaw) = veh_cam_state.prev_chassis_yaw {
+                    let delta_yaw = (chassis_yaw - prev_yaw + std::f32::consts::PI)
+                        .rem_euclid(std::f32::consts::TAU)
+                        - std::f32::consts::PI;
+                    p.heading = (p.heading + delta_yaw).rem_euclid(std::f32::consts::TAU);
+                }
+                veh_cam_state.prev_chassis_yaw = Some(chassis_yaw);
+            }
+            let eye_pos = Vec3::from_array(m.seat_world_pos) + chassis_q * Vec3::new(0.0, 6.0, 52.0);
+            t.translation = space::to_bevy(eye_pos.to_array());
             t.rotation = space::look_rotation(p.heading, p.pitch);
         }
         control.crosshair = None;
@@ -3402,5 +3703,479 @@ mod tests {
         a.world_mut().resource_mut::<AccumulatedMouseScroll>().delta.y = -2.0;
         a.update();
         assert!(a.world().resource::<PlayerControl>().distance > start, "Dead Eye leaves third-person wheel zoom active");
+    }
+
+    fn box_trimesh(center: [f32; 3], half: [f32; 3]) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+        let [cx, cy, cz] = center;
+        let [hx, hy, hz] = half;
+        let verts = vec![
+            [cx - hx, cy - hy, cz - hz],
+            [cx + hx, cy - hy, cz - hz],
+            [cx + hx, cy + hy, cz - hz],
+            [cx - hx, cy + hy, cz - hz],
+            [cx - hx, cy - hy, cz + hz],
+            [cx + hx, cy - hy, cz + hz],
+            [cx + hx, cy + hy, cz + hz],
+            [cx - hx, cy + hy, cz + hz],
+        ];
+        let indices = vec![
+            [0, 1, 2], [0, 2, 3], [4, 6, 5], [4, 7, 6],
+            [0, 5, 1], [0, 4, 5], [2, 7, 3], [2, 6, 7],
+            [0, 3, 7], [0, 7, 4], [1, 5, 6], [1, 6, 2],
+        ];
+        (verts, indices)
+    }
+
+    #[test]
+    fn chase_camera_excludes_vehicle_colliders_and_pulls_in_for_wall() {
+        use crate::codemod_hooks::MountedVehiclePresentation;
+
+        for (label, bound_ref, query_ref_id) in [
+            ("bound", Some(0xFF00_0055u32), None),
+            ("synthetic", None, Some(0xEE00_0042u32)),
+        ] {
+            let phys_id = 0x7000_0011u32;
+            let mut phys = PhysState::default();
+            // Tall collider covering the vehicle body & camera pivot region (must be excluded).
+            let (v_verts, v_idx) = box_trimesh([0.0, -40.0, 60.0], [60.0, 90.0, 120.0]);
+            phys.world.add_query_trimesh(phys_id, &v_verts, &v_idx);
+            if let Some(bref) = bound_ref {
+                let (b_verts, b_idx) = box_trimesh([0.0, -55.0, 60.0], [60.0, 90.0, 120.0]);
+                phys.world.add_query_trimesh(bref, &b_verts, &b_idx);
+            }
+            if let Some(qref) = query_ref_id {
+                let (q_verts, q_idx) = box_trimesh([0.0, -70.0, 60.0], [60.0, 90.0, 120.0]);
+                phys.world.add_query_trimesh(qref, &q_verts, &q_idx);
+            }
+            // Real obstacle wall behind the vehicle at y = -180 (front face at y = -170).
+            let (w_verts, w_idx) = box_trimesh([0.0, -180.0, 100.0], [300.0, 10.0, 200.0]);
+            phys.world.add_query_trimesh(0x0000_9001, &w_verts, &w_idx);
+            phys.world.update_queries();
+
+            let mut app = App::new();
+            app.init_resource::<Time>()
+                .insert_resource(phys)
+                .init_resource::<BodyView>()
+                .init_resource::<VehicleCameraState>()
+                .insert_resource(PlayerControl { pov: Pov::First, ..Default::default() })
+                .insert_resource(Player {
+                    heading: 0.0,
+                    pitch: 0.0,
+                    eye_height: 112.0,
+                    feet: [0.0; 3],
+                    body_eye: None,
+                    body_view: None,
+                    placed: None,
+                })
+                .insert_resource(MountedVehiclePresentation {
+                    active: true,
+                    phys_id,
+                    query_ref_id,
+                    vehicle_token: 1,
+                    world_generation: 0,
+                    bound_ref,
+                    chassis_pos: [0.0, 0.0, 0.0],
+                    chassis_rot: Quat::from_rotation_x(0.2).mul_quat(Quat::from_rotation_y(0.15)).to_array(),
+                    speed_kmh: 0.0,
+                    half_extents: [42.0, 90.0, 28.0],
+                    seat_world_pos: [0.0, 0.0, 18.0],
+                    seat_heading: 0.0,
+                })
+                .add_systems(Update, (sync_vehicle_pov, place_camera).chain());
+            let cam = app.world_mut().spawn((PlayerCamera, Transform::default())).id();
+            app.update();
+
+            let cam_game = space::to_game(app.world().get::<Transform>(cam).unwrap().translation);
+            assert!(
+                cam_game[1] > -170.0 && cam_game[1] < -145.0,
+                "{label}: camera must ignore vehicle collider(s) and pull in cleanly for wall at -170, got y={}",
+                cam_game[1]
+            );
+        }
+    }
+
+    #[test]
+    fn sync_vehicle_pov_transitions_before_body_transfers_and_respects_world_gen() {
+        use crate::codemod_hooks::MountedVehiclePresentation;
+
+        #[derive(Resource, Default)]
+        struct SeenPov(Option<Pov>);
+
+        fn mock_body(ctrl: Res<PlayerControl>, mut seen: ResMut<SeenPov>) {
+            seen.0 = Some(ctrl.pov);
+        }
+
+        let mut app = App::new();
+        app.init_resource::<VehicleCameraState>()
+            .init_resource::<SeenPov>()
+            .insert_resource(PlayerControl { pov: Pov::First, ..Default::default() })
+            .insert_resource(MountedVehiclePresentation::default())
+            .add_systems(Update, (sync_vehicle_pov, mock_body).chain());
+
+        // Mount: POV switches to Third BEFORE mock_body runs on frame 0.
+        *app.world_mut().resource_mut::<MountedVehiclePresentation>() = MountedVehiclePresentation {
+            active: true,
+            phys_id: 1,
+            vehicle_token: 10,
+            world_generation: 0,
+            seat_heading: 0.25,
+            ..Default::default()
+        };
+        app.update();
+        assert_eq!(app.world().resource::<SeenPov>().0, Some(Pov::Third));
+        assert_eq!(app.world().resource::<VehicleCameraState>().saved_pov, Pov::First);
+
+        // Direct vehicle-to-vehicle transfer: resets smoothing while keeping saved_pov.
+        app.world_mut().resource_mut::<VehicleCameraState>().smoothed_pos = Some(Vec3::ONE);
+        app.world_mut().resource_mut::<MountedVehiclePresentation>().vehicle_token = 20;
+        app.update();
+        assert!(app.world().resource::<VehicleCameraState>().smoothed_pos.is_none());
+        assert_eq!(app.world().resource::<VehicleCameraState>().saved_pov, Pov::First);
+
+        // Clean dismount in same world generation: restores saved_pov BEFORE mock_body.
+        *app.world_mut().resource_mut::<MountedVehiclePresentation>() = MountedVehiclePresentation::default();
+        app.update();
+        assert_eq!(app.world().resource::<SeenPov>().0, Some(Pov::First));
+
+        // Mount again, then switch world generation (save load) with new save already in Pov::Third:
+        // must NOT restore stale old-world Pov::First!
+        *app.world_mut().resource_mut::<MountedVehiclePresentation>() = MountedVehiclePresentation {
+            active: true,
+            phys_id: 2,
+            vehicle_token: 30,
+            world_generation: 0,
+            ..Default::default()
+        };
+        app.update();
+        app.world_mut().resource_mut::<PlayerControl>().pov = Pov::Third;
+        *app.world_mut().resource_mut::<MountedVehiclePresentation>() = MountedVehiclePresentation {
+            active: false,
+            world_generation: 1,
+            ..Default::default()
+        };
+        app.update();
+        assert_eq!(
+            app.world().resource::<SeenPov>().0,
+            Some(Pov::Third),
+            "save/world-generation change must not restore stale old-world saved_pov"
+        );
+    }
+
+    #[test]
+    fn first_person_cab_view_rotates_with_vehicle_yaw() {
+        use crate::codemod_hooks::MountedVehiclePresentation;
+
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .init_resource::<PhysState>()
+            .init_resource::<BodyView>()
+            .init_resource::<VehicleCameraState>()
+            .insert_resource(PlayerControl { pov: Pov::First, ..Default::default() })
+            .insert_resource(Player {
+                heading: 0.0,
+                pitch: 0.0,
+                eye_height: 112.0,
+                feet: [0.0; 3],
+                body_eye: None,
+                body_view: None,
+                placed: None,
+            })
+            .insert_resource(MountedVehiclePresentation {
+                active: true,
+                phys_id: 1,
+                vehicle_token: 7,
+                world_generation: 0,
+                chassis_pos: [0.0; 3],
+                chassis_rot: Quat::IDENTITY.to_array(),
+                seat_world_pos: [0.0; 3],
+                seat_heading: 0.0,
+                ..Default::default()
+            })
+            .add_systems(Update, (sync_vehicle_pov, place_camera).chain());
+        let cam = app.world_mut().spawn((PlayerCamera, Transform::default())).id();
+
+        // (a) Mount starts in Pov::Third chase view.
+        app.update();
+        assert_eq!(app.world().resource::<PlayerControl>().pov, Pov::Third);
+
+        // (b) Rotate vehicle +90° while in chase view.
+        let yaw_90 = std::f32::consts::FRAC_PI_2;
+        {
+            let mut pres = app.world_mut().resource_mut::<MountedVehiclePresentation>();
+            pres.chassis_rot = Quat::from_rotation_z(-yaw_90).to_array();
+            pres.seat_heading = yaw_90;
+        }
+        app.update();
+
+        // (c) Toggle into First-person cab view: forward must immediately align to +90° chassis heading.
+        app.world_mut().resource_mut::<PlayerControl>().pov = Pov::First;
+        app.update();
+        let fwd_90 = app.world().get::<Transform>(cam).unwrap().forward().as_vec3();
+        let expected_90 = Quat::from_rotation_y(-yaw_90) * Vec3::NEG_Z;
+        assert!(
+            fwd_90.angle_between(expected_90) < 1e-3,
+            "entering cab view must immediately align to +90° chassis heading: got {fwd_90:?}, expected {expected_90:?}"
+        );
+
+        // (d) Toggle back to chase, rotate another +45° (total +135°), toggle back to cab and verify alignment.
+        app.world_mut().resource_mut::<PlayerControl>().pov = Pov::Third;
+        app.update();
+        let yaw_135 = yaw_90 + std::f32::consts::FRAC_PI_4;
+        {
+            let mut pres = app.world_mut().resource_mut::<MountedVehiclePresentation>();
+            pres.chassis_rot = Quat::from_rotation_z(-yaw_135).to_array();
+            pres.seat_heading = yaw_135;
+        }
+        app.update();
+        app.world_mut().resource_mut::<PlayerControl>().pov = Pov::First;
+        app.update();
+        let fwd_135 = app.world().get::<Transform>(cam).unwrap().forward().as_vec3();
+        let expected_135 = Quat::from_rotation_y(-yaw_135) * Vec3::NEG_Z;
+        assert!(
+            fwd_135.angle_between(expected_135) < 1e-3,
+            "re-entering cab view must immediately align to +135° chassis heading: got {fwd_135:?}, expected {expected_135:?}"
+        );
+
+        // Subsequent cab frame tracks continuous yaw delta cleanly.
+        let yaw_180 = yaw_135 + std::f32::consts::FRAC_PI_4;
+        {
+            let mut pres = app.world_mut().resource_mut::<MountedVehiclePresentation>();
+            pres.chassis_rot = Quat::from_rotation_z(-yaw_180).to_array();
+            pres.seat_heading = yaw_180;
+        }
+        app.update();
+        let fwd_180 = app.world().get::<Transform>(cam).unwrap().forward().as_vec3();
+        let expected_180 = Quat::from_rotation_y(-yaw_180) * Vec3::NEG_Z;
+        assert!(
+            fwd_180.angle_between(expected_180) < 1e-3,
+            "first-person cab forward must track +45° yaw delta: got {fwd_180:?}, expected {expected_180:?}"
+        );
+    }
+
+    #[test]
+    fn chase_camera_orbit_holds_when_parked_and_recenters_when_driving() {
+        use crate::codemod_hooks::MountedVehiclePresentation;
+
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .init_resource::<PhysState>()
+            .init_resource::<BodyView>()
+            .init_resource::<VehicleCameraState>()
+            .insert_resource(PlayerControl { pov: Pov::Third, ..Default::default() })
+            .insert_resource(Player {
+                heading: 0.0,
+                pitch: 0.0,
+                eye_height: 112.0,
+                feet: [0.0; 3],
+                body_eye: None,
+                body_view: None,
+                placed: None,
+            })
+            .insert_resource(MountedVehiclePresentation {
+                active: true,
+                phys_id: 1,
+                vehicle_token: 42,
+                world_generation: 0,
+                chassis_pos: [0.0; 3],
+                chassis_rot: Quat::IDENTITY.to_array(),
+                speed_kmh: 0.0,
+                half_extents: [42.0, 90.0, 28.0],
+                seat_world_pos: [0.0; 3],
+                seat_heading: 0.0,
+                ..Default::default()
+            })
+            .add_systems(Update, (sync_vehicle_pov, place_camera).chain());
+        app.world_mut().spawn((PlayerCamera, Transform::default()));
+
+        // Mount and seed free orbit offset while parked.
+        app.update();
+        {
+            let mut vcs = app.world_mut().resource_mut::<VehicleCameraState>();
+            vcs.orbit_yaw = 1.1;
+            vcs.orbit_pitch = 0.35;
+            vcs.orbit_idle_secs = 5.0;
+        }
+        // Parked (speed_kmh == 0): orbit must NOT snap or recenter.
+        for _ in 0..30 {
+            app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
+            app.update();
+        }
+        {
+            let vcs = app.world().resource::<VehicleCameraState>();
+            assert!((vcs.orbit_yaw - 1.1).abs() < 1e-4, "parked chase orbit_yaw must stay put, got {}", vcs.orbit_yaw);
+            assert!((vcs.orbit_pitch - 0.35).abs() < 1e-4, "parked chase orbit_pitch must stay put, got {}", vcs.orbit_pitch);
+        }
+
+        // Start driving (speed_kmh > 10) with orbit_idle_secs already past 1.8: must smoothly recenter.
+        app.world_mut().resource_mut::<MountedVehiclePresentation>().speed_kmh = 40.0;
+        for _ in 0..60 {
+            app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
+            app.update();
+        }
+        let vcs = app.world().resource::<VehicleCameraState>();
+        assert!(
+            vcs.orbit_yaw.abs() < 0.35 && vcs.orbit_pitch.abs() < 0.12,
+            "driving chase orbit must smoothly recenter after idle delay, got yaw={} pitch={}",
+            vcs.orbit_yaw,
+            vcs.orbit_pitch
+        );
+    }
+
+    #[test]
+    fn chase_camera_uses_sleek_low_angle_framing_and_zoom_scale() {
+        use crate::codemod_hooks::MountedVehiclePresentation;
+
+        let make_app = |zoom_scale: f32| {
+            let mut app = App::new();
+            app.init_resource::<Time>()
+                .init_resource::<PhysState>()
+                .init_resource::<BodyView>()
+                .insert_resource(VehicleCameraState {
+                    zoom_scale,
+                    ..Default::default()
+                })
+                .insert_resource(PlayerControl { pov: Pov::Third, ..Default::default() })
+                .insert_resource(Player {
+                    heading: 0.0,
+                    pitch: 0.0,
+                    eye_height: 112.0,
+                    feet: [0.0; 3],
+                    body_eye: None,
+                    body_view: None,
+                    placed: None,
+                })
+                .insert_resource(MountedVehiclePresentation {
+                    active: true,
+                    phys_id: 1,
+                    vehicle_token: 43,
+                    world_generation: 0,
+                    chassis_pos: [0.0; 3],
+                    chassis_rot: Quat::IDENTITY.to_array(),
+                    speed_kmh: 0.0,
+                    half_extents: [42.0, 90.0, 28.0],
+                    seat_world_pos: [0.0; 3],
+                    seat_heading: 0.0,
+                    ..Default::default()
+                })
+                .add_systems(Update, place_camera);
+            let cam = app.world_mut().spawn((PlayerCamera, Transform::default())).id();
+            app.update();
+            space::to_game(app.world().get::<Transform>(cam).unwrap().translation)
+        };
+
+        let near = make_app(0.75);
+        let mid = make_app(1.0);
+        let far = make_app(1.45);
+        // Sleek low angle (~6.3 deg rest pitch): boom sits low relative to horizontal pullback.
+        let base_dist = (90.0f32 * 2.55 + 155.0).clamp(245.0, 460.0);
+        let pivot_z = 28.0f32 * 1.15 + 42.0;
+        let expected_mid_y = -base_dist * 0.11f32.cos();
+        let expected_mid_z = pivot_z + base_dist * 0.11f32.sin() + 18.0;
+        assert!((mid[1] - expected_mid_y).abs() < 1e-2, "mid y={}", mid[1]);
+        assert!((mid[2] - expected_mid_z).abs() < 1e-2, "mid z={}", mid[2]);
+        assert!(mid[2] / mid[1].abs() < 0.4, "chase angle should be sleek and low, got {mid:?}");
+
+        // zoom_scale scales boom distance cleanly.
+        assert!(near[1] > mid[1] && mid[1] > far[1], "near={near:?} mid={mid:?} far={far:?}");
+        let ratio_far = far[1].abs() / mid[1].abs();
+        assert!((ratio_far - 1.45).abs() < 1e-2, "expected 1.45x boom ratio, got {ratio_far}");
+        let ratio_near = near[1].abs() / mid[1].abs();
+        assert!((ratio_near - 0.75).abs() < 1e-2, "expected 0.75x boom ratio, got {ratio_near}");
+    }
+
+    #[test]
+    fn mouse_look_owns_mounted_chase_orbit_honors_lock_and_cab_entry_is_level() {
+        use crate::codemod_hooks::MountedVehiclePresentation;
+        use bevy::input::mouse::AccumulatedMouseMotion;
+        use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
+
+        let make_app = |looking_disabled: bool| {
+            let mut app = App::new();
+            app.insert_resource(State::new(PlayState::Playing))
+                .init_resource::<Time>()
+                .init_resource::<PhysState>()
+                .init_resource::<BodyView>()
+                .init_resource::<Bindings>()
+                .init_resource::<crate::furniture::PlayerSeat>()
+                .init_resource::<VehicleCameraState>()
+                .insert_resource(ControlLocks::from_flags([
+                    false, false, false, false, looking_disabled, false, false,
+                ]))
+                .insert_resource(AccumulatedMouseMotion { delta: Vec2::new(40.0, 20.0) })
+                .insert_resource(PlayerControl { pov: Pov::Third, ..Default::default() })
+                .insert_resource(Player {
+                    heading: 0.75,
+                    pitch: 0.42,
+                    eye_height: 112.0,
+                    feet: [0.0; 3],
+                    body_eye: None,
+                    body_view: None,
+                    placed: None,
+                })
+                .insert_resource(MountedVehiclePresentation {
+                    active: true,
+                    phys_id: 1,
+                    vehicle_token: 99,
+                    world_generation: 0,
+                    chassis_pos: [0.0; 3],
+                    chassis_rot: Quat::IDENTITY.to_array(),
+                    speed_kmh: 0.0,
+                    half_extents: [42.0, 90.0, 28.0],
+                    seat_world_pos: [0.0; 3],
+                    seat_heading: 0.5,
+                    ..Default::default()
+                })
+                .add_systems(Update, (crate::player::mouse_look, place_camera).chain());
+            app.world_mut().resource_mut::<Bindings>().mouse_sensitivity = 0.01;
+            app.world_mut().spawn((
+                PrimaryWindow,
+                CursorOptions { grab_mode: CursorGrabMode::Confined, ..default() },
+            ));
+            let cam = app.world_mut().spawn((PlayerCamera, Transform::default())).id();
+            (app, cam)
+        };
+
+        // (a) Unlocked mounted chase: mouse_look writes orbit_yaw/pitch and leaves player
+        // heading, pitch, and vanilla control.orbit completely untouched.
+        let (mut app, cam) = make_app(false);
+        app.world_mut().resource_mut::<VehicleCameraState>().orbit_idle_secs = 4.0;
+        app.update();
+        {
+            let vcs = app.world().resource::<VehicleCameraState>();
+            assert!((vcs.orbit_yaw - 0.4).abs() < 1e-5, "got yaw={}", vcs.orbit_yaw);
+            assert!((vcs.orbit_pitch - 0.2).abs() < 1e-5, "got pitch={}", vcs.orbit_pitch);
+            assert!(vcs.orbit_idle_secs < 1e-3, "orbit_idle_secs must reset on look input");
+            let p = app.world().resource::<Player>();
+            assert!((p.heading - 0.75).abs() < 1e-6, "player.heading must stay untouched");
+            assert!((p.pitch - 0.42).abs() < 1e-6, "player.pitch must stay untouched");
+            let c = app.world().resource::<PlayerControl>();
+            assert_eq!(c.orbit, Orbit::default(), "vanilla control.orbit must stay untouched");
+        }
+
+        // (c) Entering first-person cab resets heading to seat_heading and pitch to level (0.0).
+        app.world_mut().resource_mut::<AccumulatedMouseMotion>().delta = Vec2::ZERO;
+        app.world_mut().resource_mut::<PlayerControl>().pov = Pov::First;
+        app.update();
+        {
+            let p = app.world().resource::<Player>();
+            assert!((p.heading - 0.5).abs() < 1e-6, "cab entry must align heading to seat_heading");
+            assert_eq!(p.pitch, 0.0, "cab entry must reset pitch to level");
+            let fwd = app.world().get::<Transform>(cam).unwrap().forward().as_vec3();
+            let expected = Quat::from_rotation_y(-0.5) * Vec3::NEG_Z;
+            assert!(
+                fwd.angle_between(expected) < 1e-3,
+                "cab forward must be level at seat_heading, got {fwd:?} vs {expected:?}"
+            );
+        }
+
+        // (b) Script look lock blocks mounted chase orbit just like on-foot look.
+        let (mut locked_app, _) = make_app(true);
+        locked_app.update();
+        let vcs = locked_app.world().resource::<VehicleCameraState>();
+        assert_eq!(vcs.orbit_yaw, 0.0, "script look lock must block chase orbit_yaw");
+        assert_eq!(vcs.orbit_pitch, 0.0, "script look lock must block chase orbit_pitch");
+        let p = locked_app.world().resource::<Player>();
+        assert!((p.heading - 0.75).abs() < 1e-6);
+        assert!((p.pitch - 0.42).abs() < 1e-6);
     }
 }

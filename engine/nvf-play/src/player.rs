@@ -423,6 +423,16 @@ impl Status {
     }
 }
 
+/// Within `PlaySet::Physics`, after `PhysSystems`: where the player character steps and
+/// updates simulation state (`step`, `settle_created`, `sync_sim`, `log_status`).
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ActivePhysStepSet;
+
+/// Within `PlaySet::Physics`, after [`ActivePhysStepSet`] and before [`BodySet`]: where
+/// interpolated vehicle presentation poses and `MountedVehiclePresentation` are published.
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct VehiclePresentationSet;
+
 /// Within `PlaySet::Physics`, after the character has moved and before the camera is
 /// placed: where a player body poses itself and writes [`Player::body_eye`].
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -550,6 +560,7 @@ impl Plugin for PlayerPlugin {
             .init_resource::<crate::control::LockStats>()
             .init_resource::<Bindings>()
             .init_resource::<crate::control::BodyView>()
+            .init_resource::<crate::control::VehicleCameraState>()
             .init_resource::<crate::control::HolsteredCamera>()
             .init_resource::<crate::control::AimCamera>()
             .init_resource::<ViewDriven>()
@@ -582,7 +593,26 @@ impl Plugin for PlayerPlugin {
             )
             .add_systems(Update, crate::control::tell_scripts.after(MoveStep::Scripts).before(PlaySet::Scripts))
             .add_systems(Last, crate::control::report_locks)
-            .configure_sets(Update, BodySet.in_set(PlaySet::Physics).after(log_status).before(crate::control::place_camera))
+            .configure_sets(
+                Update,
+                ActivePhysStepSet
+                    .in_set(PlaySet::Physics)
+                    .after(crate::phys::PhysSystems),
+            )
+            .configure_sets(
+                Update,
+                VehiclePresentationSet
+                    .in_set(PlaySet::Physics)
+                    .after(ActivePhysStepSet)
+                    .before(BodySet),
+            )
+            .configure_sets(
+                Update,
+                BodySet
+                    .in_set(PlaySet::Physics)
+                    .after(VehiclePresentationSet)
+                    .before(crate::control::place_camera),
+            )
             // `interior_net` reads a seamless crossing (#5771), also in apps without its plugin.
             .add_message::<crate::seamless::PlaceSwap>()
             .add_systems(
@@ -590,9 +620,17 @@ impl Plugin for PlayerPlugin {
                 (place_initial, interior_net, crate::phys::piles_pass_their_corpses, sync_sneak_bounding_box, sync_swim_jump, step.in_set(StepSet), crate::phys::settle_created, sync_sim, log_status)
                     .chain()
                     .in_set(PlaySet::Physics)
+                    .in_set(ActivePhysStepSet)
                     .after(crate::phys::PhysSystems),
             )
-            .add_systems(Update, crate::control::place_camera.in_set(PlaySet::Physics).after(log_status));
+            .add_systems(
+                Update,
+                crate::control::sync_vehicle_pov
+                    .in_set(PlaySet::Physics)
+                    .after(VehiclePresentationSet)
+                    .before(BodySet),
+            )
+            .add_systems(Update, crate::control::place_camera.in_set(PlaySet::Physics).after(BodySet));
         crate::save::add_save_hook(app, PUT_THERE_HOOK);
         app.init_resource::<crate::inertia::MovementInertia>().add_systems(Update, (crate::inertia::follow_weapon.after(PlaySet::Sync).after(crate::combat::draw_marks), crate::inertia::log_switches));
         // Sprint's shared state and the bindings kept on its switch.
@@ -1473,7 +1511,15 @@ pub fn mouse_look(
     kill_cam: Option<Res<crate::camera_hooks::KillCamState>>,
     assist: Option<Res<crate::aim_assist::AimAssistState>>,
     (talk, switches, mut mouse_guard, gyro, platform, touch_switch, controller_aim, ads): LookContext<'_, '_>,
-    (tweaks, mut smooth, without_focus, vanity, mut turned): (Option<Res<crate::tweaks::TweakSettings>>, Local<Vec2>, Option<Res<crate::split_screen::PlayerTwo>>, Option<Res<crate::vanity::Vanity>>, Option<ResMut<LookTurn>>),
+    (tweaks, mut smooth, without_focus, vanity, mut turned, mounted_veh, mut veh_cam_state): (
+        Option<Res<crate::tweaks::TweakSettings>>,
+        Local<Vec2>,
+        Option<Res<crate::split_screen::PlayerTwo>>,
+        Option<Res<crate::vanity::Vanity>>,
+        Option<ResMut<LookTurn>>,
+        Option<Res<crate::codemod_hooks::MountedVehiclePresentation>>,
+        Option<ResMut<crate::control::VehicleCameraState>>,
+    ),
 ) {
     // Nothing turned the view until the look below does (every early return included).
     if let Some(t) = turned.as_deref_mut() {
@@ -1625,6 +1671,21 @@ pub fn mouse_look(
     // #8014): the stick neither circles the camera nor turns the view.
     if control.orbit.held && control.orbit.zooming && bindings.device == crate::bindings::InputDevice::Controller && !mouse_too {
         return;
+    }
+    // Single owner for mounted vehicle chase-camera free mouse-look: runs after all
+    // cursor/UI/lock/device/sensitivity gates and leaves player heading, pitch, and
+    // vanilla orbit untouched so cab entry and script look locks stay exact.
+    if mounted_veh.as_deref().is_some_and(|m| m.active)
+        && control.third_person_view()
+        && !control.orbit.held
+    {
+        if let Some(vcs) = veh_cam_state.as_deref_mut() {
+            let dy = if inv { -delta.y } else { delta.y };
+            vcs.orbit_yaw = crate::control::wrap_angle(vcs.orbit_yaw + delta.x * s);
+            vcs.orbit_pitch = (vcs.orbit_pitch + dy * s).clamp(-0.28, 0.95);
+            vcs.orbit_idle_secs = 0.0;
+            return;
+        }
     }
     if control.orbit.looks_around_player() {
         // The player's tweak: a controller turns the circling camera twice as fast [design: docs/design/tweaks.md].

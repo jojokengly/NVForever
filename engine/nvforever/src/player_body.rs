@@ -7541,7 +7541,7 @@ fn drive_body(
         (Option<Res<nvf_play::aim_zoom::AimZoom>>, Option<Res<nvf_play::combat::Combat>>, Option<Res<ScriptState>>, Option<ResMut<nvf_play::aim_zoom::TrueSights>>, Option<Res<nvf_play::aim_zoom::Scope>>, (Option<Res<crate::scope_view::ScopeCompositeTargets>>, Option<Res<nvf_codemods::codemod_p3c::Phase3cBridge>>), Option<Res<nvf_play::aim_zoom::LensSway>>),
         (Res<crate::weapon_lower::Ahead>, ResMut<nvf_play::player::Lunge>, Option<Res<nvf_play::console::ShowFirstPerson>>, Option<Res<nvf_play::vats_mode::VatsMode>>, Option<Res<nvf_play::inertia::MovementInertia>>, Option<ResMut<PlayerBlows>>, Option<Res<nvf_play_photo::photo_mode::PhotoMode>>),
     ),
-    (mut driven, parents, sighting_nodes, sighting_changed, mut toddler, script_nodes, script_edited, location, free_turn, (posed_by_mod, root_by_mod, view_motions)): (ResMut<nvf_play::player::ViewDriven>, Query<&ChildOf>, Query<(Option<&Name>, Option<&Children>)>, SightingChangedQuery, Option<ResMut<nvf_play::player::PlayerToddler>>, ScriptNodes, ScriptEditedQuery, Option<Res<nvf_play::Location>>, Option<Res<nvf_play::control::FreeTurn>>, (Option<Res<nvf_codemods::codemod_p4a::PlayerPosedByMod>>, Option<Res<nvf_codemods::codemod_p4a::RootMotionOverride>>, Option<Res<crate::codemod_viewmodel::CodemodViewMotions>>)),
+    (mut driven, parents, sighting_nodes, sighting_changed, mut toddler, script_nodes, script_edited, location, free_turn, (posed_by_mod, root_by_mod, view_motions, mounted_veh, codemod_anim)): (ResMut<nvf_play::player::ViewDriven>, Query<&ChildOf>, Query<(Option<&Name>, Option<&Children>)>, SightingChangedQuery, Option<ResMut<nvf_play::player::PlayerToddler>>, ScriptNodes, ScriptEditedQuery, Option<Res<nvf_play::Location>>, Option<Res<nvf_play::control::FreeTurn>>, (Option<Res<nvf_codemods::codemod_p4a::PlayerPosedByMod>>, Option<Res<nvf_codemods::codemod_p4a::RootMotionOverride>>, Option<Res<crate::codemod_viewmodel::CodemodViewMotions>>, Option<Res<nvf_play::codemod_hooks::MountedVehiclePresentation>>, Option<Res<crate::codemod_anim::CodemodAnimState>>)),
 ) {
     let state = &mut *state;
     // Third-person body motion's main switch, said at the start and when it changes.
@@ -7716,8 +7716,135 @@ fn drive_body(
     // (`PlayerKnockdown::camera_outside`): no first-person arms at the eye.
     let third_view = knock.third_person_view(&control);
     if seat.seated && furniture.0.is_none() {
-        // Vehicle-mounted seat without a furniture animation clip: suppress the headless
-        // first-person own-body rig so it never stands awkwardly on the vehicle chassis.
+        if let Some(mv) = mounted_veh.as_deref().filter(|mv| mv.active) {
+            // Visible seated driver in a physics-driven vehicle (open-cab chase view).
+            const VEHICLE_SEAT_SERIAL: u32 = u32::MAX - 1;
+            let raw_q = Quat::from_xyzw(
+                mv.chassis_rot[0],
+                mv.chassis_rot[1],
+                mv.chassis_rot[2],
+                mv.chassis_rot[3],
+            );
+            let chassis_q = if raw_q.length_squared() > 1e-8 {
+                raw_q.normalize()
+            } else {
+                Quat::IDENTITY
+            };
+            let yaw_q = Quat::from_rotation_z(-mv.seat_heading);
+            let rel_q = yaw_q.conjugate() * chassis_q;
+            let (rel_pitch, rel_roll, _) = rel_q.to_euler(EulerRot::XYZ);
+            let clamped_rel = Quat::from_euler(
+                EulerRot::XYZ,
+                rel_pitch.clamp(-0.65, 0.65),
+                rel_roll.clamp(-0.75, 0.75),
+                0.0,
+            );
+            let seat_rot = (yaw_q * clamped_rel).normalize();
+            let root = Transform {
+                translation: Vec3::from_array(mv.seat_world_pos),
+                rotation: seat_rot,
+                scale: Vec3::splat(body.scale * script_scale),
+            };
+            let codemod_clip = codemod_anim
+                .as_deref()
+                .and_then(crate::codemod_anim::CodemodAnimState::active_player_third_clip);
+            // Play the seated chair clip as the fallback base layer; if neither it nor
+            // an active codemod player clip is available, suppress the driver body
+            // rather than showing a standing idle clipping through the vehicle roof.
+            let chair_sit_path = format!("{}idleanims\\dynamicidle_chairsit.kf", body.third.folder);
+            let sit_clip = if ctx.models.data.vfs.exists(&chair_sit_path) {
+                ctx.clip(&chair_sit_path)
+            } else {
+                None
+            };
+            if sit_clip.is_none() && codemod_clip.is_none() {
+                if body.third.furniture != Some(VEHICLE_SEAT_SERIAL) {
+                    warn!(
+                        "player body: vehicle seat clip '{chair_sit_path}' unavailable; hiding seated driver to avoid standing clip"
+                    );
+                    body.third.furniture = Some(VEHICLE_SEAT_SERIAL);
+                }
+                player.body_eye = None;
+                view.pivot = None;
+                m.head.pivot_reset();
+                anim.ready = false;
+                anim.muzzle = None;
+                anim.casing = None;
+                state.muzzle_entity = None;
+                state.casing_entity = None;
+                state.weapon_aim = None;
+                show_rigs(
+                    body,
+                    &mut commands,
+                    &mut visibility,
+                    Seen { body: false, head: false, arms: false, left_arm: false, weapon: false },
+                    false,
+                    hidden,
+                );
+                return;
+            }
+            let rig = &mut body.third;
+            let a = &mut rig.animator;
+            if rig.furniture != Some(VEHICLE_SEAT_SERIAL) {
+                a.layers.retain(|l| l.tag >= TAG_SPECIAL);
+                if let Some(ref sit_clip) = sit_clip {
+                    a.restart(sit_clip, TAG_FURNITURE, 1.0, Mode::Loop, 0.0);
+                }
+                rig.furniture = Some(VEHICLE_SEAT_SERIAL);
+            }
+            if let Some(n) = rig.weapon_node {
+                a.set_rest(n, rig.holstered_weapon);
+            }
+            a.begin();
+            if let Some(ref sit_clip) = sit_clip {
+                a.want(sit_clip, TAG_FURNITURE, 1.0, Mode::Loop, 0.0);
+            }
+            if let Some((ref cm_clip, cm_time, cm_weight, cm_looping)) = codemod_clip {
+                let cm_mode = if cm_looping { Mode::Loop } else { Mode::Once };
+                let fade_in = if sit_clip.is_some() { 0.12 } else { 0.0 };
+                let idx = a.want(cm_clip, TAG_FURNITURE + 1, cm_weight, cm_mode, fade_in);
+                let l = &mut a.layers[idx];
+                l.sequence_priority = 1;
+                l.weight_as_blend = true;
+                l.fade_out = 0.12;
+                l.weight = cm_weight;
+                l.time = cm_time;
+                l.rate = 0.0;
+            }
+            a.end();
+            a.advance(dt, 1.0);
+            a.pose();
+            a.apply(&mut transforms);
+            if let Ok(mut t) = transforms.get_mut(rig.root) {
+                *t = root;
+            }
+            player.body_eye = None;
+            view.pivot = None;
+            m.head.pivot_reset();
+            anim.ready = false;
+            anim.muzzle = None;
+            anim.casing = None;
+            state.muzzle_entity = None;
+            state.casing_entity = None;
+            state.weapon_aim = None;
+            show_weapon_parts(&mut body.third, false, &mut visibility);
+            show_rigs(
+                body,
+                &mut commands,
+                &mut visibility,
+                Seen {
+                    body: third_view,
+                    head: third_view,
+                    arms: third_view,
+                    left_arm: third_view,
+                    weapon: false,
+                },
+                false,
+                hidden,
+            );
+            return;
+        }
+        // Non-vehicle seated state without a furniture animation clip: preserve suppression.
         player.body_eye = None;
         view.pivot = None;
         m.head.pivot_reset();

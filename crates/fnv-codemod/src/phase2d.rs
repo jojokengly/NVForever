@@ -649,6 +649,25 @@ pub fn validate_torque(torque: [f32; 3]) -> Result<[f32; 3], String> {
 
 pub type ValidatedPartTransform = ([f32; 3], [f32; 4], [f32; 3]);
 
+/// Validate a vehicle part scale vector.
+///
+/// The exact all-zero vector `[0.0, 0.0, 0.0]` is accepted as an explicit hide
+/// sentinel (normalizing `-0.0` to `+0.0`). Every other value must have all
+/// three components finite and within `0.001..=100.0`.
+pub fn validate_part_scale(scale: [f32; 3]) -> Result<[f32; 3], String> {
+    validate_vec3(scale, "local_scale")?;
+    if scale.iter().all(|&s| s == 0.0) {
+        return Ok([0.0, 0.0, 0.0]);
+    }
+    if scale.iter().any(|&s| !(0.001..=100.0).contains(&s)) {
+        return Err(
+            "local_scale must be [0.0, 0.0, 0.0] (hide) or have all components in 0.001..=100.0"
+                .into(),
+        );
+    }
+    Ok(scale)
+}
+
 pub fn validate_part_transform(
     part_name: &str,
     local_pos: [f32; 3],
@@ -663,11 +682,8 @@ pub fn validate_part_transform(
     }
     validate_vec3(local_pos, "local_pos")?;
     let rot = validate_quat(local_rot, "local_rot")?;
-    validate_vec3(local_scale, "local_scale")?;
-    if local_scale.iter().any(|&s| !(0.001..=100.0).contains(&s)) {
-        return Err("local_scale components must be in 0.001..=100.0".into());
-    }
-    Ok((local_pos, rot, local_scale))
+    let scale = validate_part_scale(local_scale)?;
+    Ok((local_pos, rot, scale))
 }
 
 pub fn validate_ai_drive_spec(spec: &AiDriveSpec) -> Result<(), String> {
@@ -844,5 +860,37 @@ mod tests {
 
         let t = validate_torque([1e20, 0.0, 0.0]).expect("huge finite torque");
         assert!((t[0] - MAX_VEHICLE_TORQUE_NM).abs() < 1.0 && t[1] == 0.0 && t[2] == 0.0, "got {t:?}");
+    }
+
+    #[test]
+    fn part_scale_allows_all_zero_hide_sentinel_and_rejects_invalid_scales() {
+        assert_eq!(validate_part_scale([0.0, 0.0, 0.0]).unwrap(), [0.0, 0.0, 0.0]);
+        let neg_zero = validate_part_scale([-0.0, 0.0, -0.0]).unwrap();
+        assert_eq!(neg_zero, [0.0, 0.0, 0.0]);
+        assert!(neg_zero.iter().all(|s| s.is_sign_positive()));
+        assert_eq!(validate_part_scale([1.0, 2.0, 0.5]).unwrap(), [1.0, 2.0, 0.5]);
+        assert_eq!(validate_part_scale([0.001, 100.0, 1.0]).unwrap(), [0.001, 100.0, 1.0]);
+
+        for bad in [
+            [0.0, 1.0, 1.0],
+            [1.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0],
+            [0.0005, 0.0005, 0.0005],
+            [-1.0, 1.0, 1.0],
+            [100.1, 1.0, 1.0],
+            [f32::NAN, 1.0, 1.0],
+            [f32::INFINITY, 1.0, 1.0],
+            [f32::NEG_INFINITY, 0.0, 0.0],
+        ] {
+            assert!(validate_part_scale(bad).is_err(), "expected rejection for {bad:?}");
+            assert!(
+                validate_part_transform("part_a", [0.0; 3], [0.0, 0.0, 0.0, 1.0], bad).is_err(),
+                "expected validate_part_transform rejection for {bad:?}"
+            );
+        }
+        let (_, _, hidden) =
+            validate_part_transform("part_a", [0.0; 3], [0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0])
+                .unwrap();
+        assert_eq!(hidden, [0.0, 0.0, 0.0]);
     }
 }

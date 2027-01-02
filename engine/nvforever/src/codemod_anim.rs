@@ -363,6 +363,26 @@ impl CodemodAnimState {
         self.prop_meshes.retain(|(o, _), _| o != owner);
         removed
     }
+
+    /// Return the winning active clip targeting the player's third-person rig
+    /// (`FormId::PLAYER_REF`) as `(clip, time, weight, looping)` for consumers such as
+    /// `PlayerBody` that drive an `Animator` rather than a `BlendPlayer`.
+    /// Highest `layer` wins, breaking ties by highest `handle`.
+    pub fn active_player_third_clip(&self) -> Option<(Arc<Clip>, f32, f32, bool)> {
+        self.anims
+            .values()
+            .filter(|a| {
+                a.target_ref == FormId::PLAYER_REF
+                    && a.loaded_clip.is_some()
+                    && a.weight > 1e-4
+            })
+            .max_by_key(|a| (a.layer, a.handle))
+            .and_then(|a| {
+                a.loaded_clip
+                    .as_ref()
+                    .map(|clip| (Arc::clone(clip), a.time, a.weight, a.looping))
+            })
+    }
 }
 
 /// Resolve a live `(rig_entity, ActorRig, is_player_third)` for `target_ref`.
@@ -465,23 +485,23 @@ pub fn apply_codemod_anim_layers(
         let Some(clip) = anim.loaded_clip.as_ref() else {
             continue;
         };
-        let Some((rig_entity, rig, _)) = resolve_live_rig(anim.target_ref, rigs, player_body) else {
+        let Some((rig_entity, rig, is_player_third)) = resolve_live_rig(anim.target_ref, rigs, player_body) else {
             anim.bound = None;
             continue;
         };
-        let bound = match anim.bound.as_ref() {
-            Some((cached_entity, b)) if *cached_entity == rig_entity => {
-                crate::codemod_probe::add(crate::codemod_probe::K::AnimReuse, 1);
-                b.clone()
-            }
-            _ => {
-                crate::codemod_probe::add(crate::codemod_probe::K::AnimBinds, 1);
-                let b = Arc::new(bind_clip(&rig.skel, Arc::clone(clip)));
-                anim.bound = Some((rig_entity, Arc::clone(&b)));
-                b
-            }
-        };
         if let Ok(mut bp) = players.get_mut(rig_entity) {
+            let bound = match anim.bound.as_ref() {
+                Some((cached_entity, b)) if *cached_entity == rig_entity => {
+                    crate::codemod_probe::add(crate::codemod_probe::K::AnimReuse, 1);
+                    b.clone()
+                }
+                _ => {
+                    crate::codemod_probe::add(crate::codemod_probe::K::AnimBinds, 1);
+                    let b = Arc::new(bind_clip(&rig.skel, Arc::clone(clip)));
+                    anim.bound = Some((rig_entity, Arc::clone(&b)));
+                    b
+                }
+            };
             bp.script_layers.push(ScriptLayer {
                 clip: Arc::clone(&bound),
                 time: anim.time,
@@ -490,6 +510,10 @@ pub fn apply_codemod_anim_layers(
                 additive: None,
             });
             newly_touched.entry(rig_entity).or_default().push(bound);
+        } else if is_player_third {
+            // PlayerBody drives `body.third.animator: Animator` instead of `BlendPlayer`;
+            // keep `loaded_clip` and playback state live for `active_player_third_clip()`.
+            anim.bound = None;
         }
     }
 
@@ -1801,5 +1825,202 @@ pub(crate) mod tests {
         let anim = anims.values().next().unwrap();
         let stopping = anim.stopping.as_ref().expect("blend-out state must be active");
         assert!((stopping.duration - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn player_ref_clip_advances_and_exposes_active_player_third_clip_without_blend_player() {
+        use bevy::math::Affine3A;
+
+        #[derive(Resource, Default)]
+        struct TestClips(HashMap<String, Arc<Clip>>);
+
+        fn drive_headless(
+            mut state: ResMut<CodemodAnimState>,
+            clips: Res<TestClips>,
+            rigs: Query<(Entity, &ActorRig)>,
+            mut players: Query<&mut BlendPlayer>,
+            mut transforms: Query<&mut Transform>,
+            mut scratch: Local<Vec<(usize, Transform)>>,
+        ) {
+            apply_codemod_anim_layers(
+                0.1,
+                &mut state,
+                None,
+                &rigs,
+                &mut players,
+                &mut transforms,
+                &mut scratch,
+                |path| clips.0.get(clip_vfs_path(path)).cloned(),
+            );
+        }
+
+        let make_clip = |name: &str, stop: f32| {
+            Arc::new(Clip {
+                name: name.to_string(),
+                start: 0.0,
+                stop,
+                frequency: 1.0,
+                cycle_type: 0,
+                tracks: Vec::new(),
+                priorities: Vec::new(),
+                skipped: 0,
+                accum_root: None,
+                text_keys: Vec::new(),
+                visibility: Vec::new(),
+                emitters: Vec::new(),
+                materials: Vec::new(),
+                free: Vec::new(),
+                free_visibility: Vec::new(),
+                head_track: None,
+                lights: Vec::new(),
+            })
+        };
+
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins);
+        app.init_resource::<CodemodAnimState>();
+        app.init_resource::<TestClips>();
+        app.add_systems(Update, drive_headless);
+
+        // Spawn a PLAYER_REF ActorRig WITHOUT BlendPlayer, matching PlayerBody.
+        let root_bone = app.world_mut().spawn(Transform::IDENTITY).id();
+        let mut by_name = HashMap::new();
+        by_name.insert("Root".to_string(), 0usize);
+        let skel = Arc::new(PreparedSkeleton {
+            names: vec![Some("Root".to_string())],
+            parents: vec![None],
+            locals: vec![Transform::IDENTITY],
+            bind_world: vec![Affine3A::IDENTITY],
+            by_name,
+            bbx_half_width: None,
+        });
+        app.world_mut().spawn(ActorRig {
+            reference: FormId::PLAYER_REF.0,
+            base: 0x07,
+            body: 0x07,
+            skeleton: "skeleton.nif".into(),
+            skel,
+            nodes: vec![root_bone],
+            base_scale: 1.0,
+        });
+
+        let clip_low = make_clip("low", 2.0);
+        let clip_high_a = make_clip("high_a", 2.0);
+        let clip_high_b = make_clip("high_b", 2.0);
+        let clip_npc = make_clip("npc", 2.0);
+        {
+            let mut bank = app.world_mut().resource_mut::<TestClips>();
+            bank.0.insert("meshes/low.kf".into(), Arc::clone(&clip_low));
+            bank.0.insert("meshes/high_a.kf".into(), Arc::clone(&clip_high_a));
+            bank.0.insert("meshes/high_b.kf".into(), Arc::clone(&clip_high_b));
+            bank.0.insert("meshes/npc.kf".into(), Arc::clone(&clip_npc));
+        }
+
+        let (h_low, h_npc) = {
+            let mut st = app.world_mut().resource_mut::<CodemodAnimState>();
+            let h_low = st
+                .play_anim(PlayAnimRequest {
+                    owner: "mod_a".into(),
+                    target_ref: FormId::PLAYER_REF,
+                    asset_path: "game:/meshes/low.kf".into(),
+                    layer: 5,
+                    blend_in: 0.2,
+                    speed: 2.0,
+                    looping: true,
+                })
+                .unwrap();
+            let h_npc = st
+                .play_anim(PlayAnimRequest {
+                    owner: "mod_a".into(),
+                    target_ref: FormId(0x1234),
+                    asset_path: "meshes/npc.kf".into(),
+                    layer: 99,
+                    blend_in: 0.0,
+                    speed: 1.0,
+                    looping: true,
+                })
+                .unwrap();
+            (h_low, h_npc)
+        };
+
+        app.update();
+
+        // Low player clip loads, advances without BlendPlayer, and beats higher-layer NPC clip.
+        let (got, t, w, looping) = app
+            .world()
+            .resource::<CodemodAnimState>()
+            .active_player_third_clip()
+            .expect("PLAYER_REF clip must remain active without BlendPlayer");
+        assert!(Arc::ptr_eq(&got, &clip_low));
+        assert!((t - 0.2).abs() < 1e-4, "expected time 0.2, got {t}");
+        assert!((w - 0.5).abs() < 1e-4, "expected weight 0.5, got {w}");
+        assert!(looping);
+        assert!(app.world().resource::<CodemodAnimState>().anims.contains_key(&h_npc));
+
+        // Higher-layer clip wins; equal-layer tie breaks by highest handle.
+        let (h_high_a, _h_high_b) = {
+            let mut st = app.world_mut().resource_mut::<CodemodAnimState>();
+            let a = st
+                .play_anim(PlayAnimRequest {
+                    owner: "mod_a".into(),
+                    target_ref: FormId::PLAYER_REF,
+                    asset_path: "meshes/high_a.kf".into(),
+                    layer: 10,
+                    blend_in: 0.0,
+                    speed: 1.0,
+                    looping: false,
+                })
+                .unwrap();
+            let b = st
+                .play_anim(PlayAnimRequest {
+                    owner: "mod_b".into(),
+                    target_ref: FormId::PLAYER_REF,
+                    asset_path: "meshes/high_b.kf".into(),
+                    layer: 10,
+                    blend_in: 0.0,
+                    speed: 1.5,
+                    looping: true,
+                })
+                .unwrap();
+            (a, b)
+        };
+        app.update();
+
+        let (got, t, w, looping) = app
+            .world()
+            .resource::<CodemodAnimState>()
+            .active_player_third_clip()
+            .unwrap();
+        assert!(Arc::ptr_eq(&got, &clip_high_b), "highest handle must break layer tie");
+        assert!((t - 0.15).abs() < 1e-4);
+        assert!((w - 1.0).abs() < 1e-4);
+        assert!(looping);
+
+        // Retiring mod_b falls back to mod_a's layer-10 clip (h_high_a).
+        assert_eq!(app.world_mut().resource_mut::<CodemodAnimState>().retire_owner("mod_b"), 1);
+        let (got, _, _, looping) = app
+            .world()
+            .resource::<CodemodAnimState>()
+            .active_player_third_clip()
+            .unwrap();
+        assert!(Arc::ptr_eq(&got, &clip_high_a));
+        assert!(!looping);
+
+        // Stopping h_high_a falls back to h_low, and stopping h_low clears active_player_third_clip().
+        assert!(app.world_mut().resource_mut::<CodemodAnimState>().stop_anim("mod_a", h_high_a, 0.0));
+        let (got, _, _, _) = app
+            .world()
+            .resource::<CodemodAnimState>()
+            .active_player_third_clip()
+            .unwrap();
+        assert!(Arc::ptr_eq(&got, &clip_low));
+
+        assert!(app.world_mut().resource_mut::<CodemodAnimState>().stop_anim("mod_a", h_low, 0.0));
+        assert!(
+            app.world()
+                .resource::<CodemodAnimState>()
+                .active_player_third_clip()
+                .is_none()
+        );
     }
 }

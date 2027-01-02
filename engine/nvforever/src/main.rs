@@ -779,6 +779,16 @@ fn register_codemod_asset_consumers(app: &mut App) {
     .add_systems(
         Update,
         (
+            codemod_vehicles::sync_vehicle_presentation
+                .run_if(nvf_codemods::codemods::host_active_or_ending),
+            codemod_vehicles::clear_stale_vehicle_presentation
+                .run_if(not(nvf_codemods::codemods::host_active_or_ending)),
+        )
+            .in_set(nvf_play::player::VehiclePresentationSet),
+    )
+    .add_systems(
+        Update,
+        (
             codemod_viewmodel::drive_codemod_view_motions.before(nvf_play::player::BodySet),
             codemod_content::apply_codemod_approaches
                 .after(nvf_play::PlaySet::Scripts)
@@ -2156,6 +2166,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     .init_resource::<codemod_weather::CodemodWeather>()
     .init_resource::<codemod_vfx::CodemodVfxState>()
     .init_resource::<codemod_vehicles::CodemodVehiclesRenderState>()
+    .init_resource::<nvf_play::codemod_hooks::MountedVehiclePresentation>()
     .init_resource::<codemod_hud::CodemodHudState>()
     .init_resource::<codemod_viewmodel::CodemodViewMotions>()
     .init_resource::<codemod_projectiles::CodemodProjectileState>()

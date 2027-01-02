@@ -70,8 +70,14 @@ pub struct VehicleRenderItem {
     pub phys_id: u32,
     pub mod_id: String,
     pub asset: String,
+    pub prev_pos: [f32; 3],
+    pub prev_rot: [f32; 4],
     pub pos: [f32; 3],
     pub rot: [f32; 4],
+    pub mounted_by_player: bool,
+    pub player_seat_local: [f32; 3],
+    pub half_extents: [f32; 3],
+    pub speed_kmh: f32,
     pub model: Option<ModelTransform>,
     pub part_transforms: BTreeMap<String, PartTransform>,
     /// It waits in a place the player is not in: neither drawn nor hit.
@@ -107,6 +113,8 @@ struct LiveVehicle {
     pending_torques: Vec<[f32; 3]>,
     seats: Vec<Option<u32>>,
     part_transforms: BTreeMap<String, PartTransform>,
+    prev_pos: [f32; 3],
+    prev_rot: [f32; 4],
     last_state: VehicleState,
     /// Where it stands: the player's place when it was spawned, or the save's.
     place: Option<Location>,
@@ -144,6 +152,7 @@ struct PendingDismount {
 
 #[derive(Default)]
 struct Phase2dState {
+    world_generation: u64,
     defs: BTreeMap<(String, String), VehicleSpec>,
     model_transforms: BTreeMap<(String, String), ModelTransform>,
     shot_boxes: BTreeMap<(String, String), Vec<fnv_phys::vehicles::ShotBox>>,
@@ -410,6 +419,8 @@ impl Phase2dState {
                         pending_torques: Vec::new(),
                         seats,
                         part_transforms: BTreeMap::new(),
+                        prev_pos: spawn_pos,
+                        prev_rot: spawn_rot,
                         last_state: VehicleState {
                             pos: spawn_pos,
                             rot: spawn_rot,
@@ -614,6 +625,36 @@ impl Phase2dBridge {
         }
     }
 
+    #[doc(hidden)]
+    pub fn test_set_vehicle_interp_pose(
+        &self,
+        token: HandleToken,
+        prev_pos: [f32; 3],
+        prev_rot: [f32; 4],
+        pos: [f32; 3],
+        rot: [f32; 4],
+    ) {
+        if let Some(v) = self.lock().vehicles.get_mut(&token) {
+            v.prev_pos = prev_pos;
+            v.prev_rot = prev_rot;
+            v.last_state.pos = pos;
+            v.last_state.rot = rot;
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn test_mount_player(&self, token: HandleToken, seat_index: usize) {
+        if let Some(v) = self.lock().vehicles.get_mut(&token) {
+            if let Some(slot) = v.seats.get_mut(seat_index) {
+                *slot = Some(PLAYER_REF);
+            }
+        }
+    }
+
+    pub fn world_generation(&self) -> u64 {
+        self.lock().world_generation
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -626,16 +667,31 @@ impl Phase2dBridge {
         let st = self.lock();
         st.vehicles
             .values()
-            .map(|v| VehicleRenderItem {
-                token: v.token,
-                phys_id: v.phys_id,
-                mod_id: v.owner.mod_id.to_string(),
-                model: v.model,
-                asset: v.spec.asset.clone(),
-                pos: v.last_state.pos,
-                rot: v.last_state.rot,
-                part_transforms: v.part_transforms.clone(),
-                away: st.is_away(v),
+            .map(|v| {
+                let player_seat = v
+                    .spec
+                    .seats
+                    .iter()
+                    .zip(&v.seats)
+                    .find(|(_, occ)| **occ == Some(PLAYER_REF))
+                    .map(|(seat, _)| seat.local_pos);
+                VehicleRenderItem {
+                    token: v.token,
+                    phys_id: v.phys_id,
+                    mod_id: v.owner.mod_id.to_string(),
+                    model: v.model,
+                    asset: v.spec.asset.clone(),
+                    prev_pos: v.prev_pos,
+                    prev_rot: v.prev_rot,
+                    pos: v.last_state.pos,
+                    rot: v.last_state.rot,
+                    mounted_by_player: player_seat.is_some(),
+                    player_seat_local: player_seat.unwrap_or([0.0; 3]),
+                    half_extents: v.spec.half_extents,
+                    speed_kmh: v.last_state.speed_kmh,
+                    part_transforms: v.part_transforms.clone(),
+                    away: st.is_away(v),
+                }
             })
             .collect()
     }
@@ -773,6 +829,7 @@ impl Phase2dBridge {
 
     pub fn restore_from_save(&self, section: Option<CodemodVehiclesSection>) {
         let mut st = self.lock();
+        st.world_generation = st.world_generation.wrapping_add(1);
         let active_joints: Vec<HandleToken> = st.joints.keys().copied().collect();
         for jtok in active_joints {
             st.retire_joint(jtok, None);
@@ -1475,6 +1532,8 @@ pub(crate) fn post_physics_vehicles(
                 if away || phys.world.vehicle_held(v.phys_id) {
                     (v.last_state.linear_vel, v.last_state.angular_vel, v.last_state.speed_kmh) = ([0.0; 3], [0.0; 3], 0.0);
                 } else if let Some(tel) = phys.world.vehicle_state(v.phys_id) {
+                    v.prev_pos = v.last_state.pos;
+                    v.prev_rot = v.last_state.rot;
                     v.last_state = VehicleState {
                         pos: tel.pos,
                         rot: tel.rot,

@@ -99,6 +99,18 @@ pub struct PreparedModel {
     /// Ordinary/streamed models leave this empty.
     pub objects: Vec<ModelObject>,
     pub shapes: Vec<PreparedShape>,
+    /// Shapes hidden by NIF `APP_CULLED` (flag bit 0) or a visibility track on non-LOD,
+    /// non-attachment models. Kept out of [`Self::shapes`] and [`Self::shapes_at_rest`]
+    /// so static world callers, bounds, and triangle counts stay unchanged while dynamic
+    /// consumers (e.g. `DroppedRoot`) can spawn them as `Visibility::Hidden`.
+    pub hidden_shapes: Vec<PreparedShape>,
+    /// Parallel flags for [`Self::hidden_shapes`]: `true` when the shape itself carries
+    /// `APP_CULLED` (flag bit 0), `false` when it is hidden solely by an ancestor node.
+    /// Empty when synthesized without per-shape flags (treated as self-hidden).
+    pub hidden_shape_self: Vec<bool>,
+    /// Parallel flags for [`Self::nodes`]: `true` when the node itself carries
+    /// `APP_CULLED` (flag bit 0) or is a helper node. Empty when no node is hidden.
+    pub hidden_nodes: Vec<bool>,
     /// The root node's own transform. A placed reference's transform replaces it, so
     /// world references draw shapes at `reference ∘ shape.transform`; geometry drawn
     /// without a reference (LOD blocks) uses `root ∘ shape.transform` [observed:
@@ -196,6 +208,11 @@ impl PreparedModel {
     /// them all, for its clips to show.
     pub fn shapes_at_rest(&self) -> impl Iterator<Item = (usize, &PreparedShape)> {
         self.shapes.iter().enumerate().filter(|(_, s)| !s.hidden_at_rest)
+    }
+
+    /// Whether node `idx` of [`Self::nodes`] carries a hidden/culled flag in the NIF.
+    pub fn is_node_hidden(&self, idx: usize) -> bool {
+        self.hidden_nodes.get(idx).copied().unwrap_or(false)
     }
 }
 
@@ -1231,7 +1248,8 @@ impl ModelCache {
             self.forget_geometry(k);
             if let Some(Some(m)) = self.map.remove(k) {
                 let rig = m.rig.iter().flat_map(|r| &r.shapes).map(|s| &s.material);
-                for h in m.shapes.iter().map(|s| &s.material).chain(rig) {
+                let hidden = m.hidden_shapes.iter().map(|s| &s.material);
+                for h in m.shapes.iter().map(|s| &s.material).chain(hidden).chain(rig) {
                     hints.note(materials, h, *since, now);
                 }
             }
@@ -1300,7 +1318,8 @@ fn model_in_use(m: &Arc<PreparedModel>, mesh_copies: &HashMap<usize, usize>) -> 
         return true;
     }
     let rig = m.rig.iter().flat_map(|r| &r.shapes).map(|s| &s.mesh);
-    for mesh in m.shapes.iter().map(|s| &s.mesh).chain(rig) {
+    let hidden = m.hidden_shapes.iter().map(|s| &s.mesh);
+    for mesh in m.shapes.iter().map(|s| &s.mesh).chain(hidden).chain(rig) {
         if let Handle::Strong(a) = mesh {
             if Arc::strong_count(a) > mesh_copies.get(&(Arc::as_ptr(a) as usize)).copied().unwrap_or(0) {
                 return true;
@@ -1308,7 +1327,7 @@ fn model_in_use(m: &Arc<PreparedModel>, mesh_copies: &HashMap<usize, usize>) -> 
         }
     }
     let mut h = crate::release::Holders::default();
-    for s in &m.shapes {
+    for s in m.shapes.iter().chain(&m.hidden_shapes) {
         h.add(&s.material);
     }
     for s in m.rig.iter().flat_map(|r| &r.shapes) {
@@ -1438,7 +1457,8 @@ impl ModelCache {
                     continue;
                 }
                 let rig = m.rig.iter().flat_map(|r| &r.shapes).map(|s| &s.mesh);
-                if let Some(h) = m.shapes.iter().map(|s| &s.mesh).chain(rig).find(|h| h.id() == *id) {
+                let hidden = m.hidden_shapes.iter().map(|s| &s.mesh);
+                if let Some(h) = m.shapes.iter().map(|s| &s.mesh).chain(hidden).chain(rig).find(|h| h.id() == *id) {
                     offered.insert(*k, h.clone());
                 }
             }
@@ -1463,7 +1483,8 @@ impl ModelCache {
         let mut out = HashMap::new();
         for m in self.map.values().flatten() {
             let rig = m.rig.iter().flat_map(|r| &r.shapes).map(|s| &s.mesh);
-            for h in m.shapes.iter().map(|s| &s.mesh).chain(rig) {
+            let hidden = m.hidden_shapes.iter().map(|s| &s.mesh);
+            for h in m.shapes.iter().map(|s| &s.mesh).chain(hidden).chain(rig) {
                 if let Handle::Strong(a) = h {
                     *out.entry(Arc::as_ptr(a) as usize).or_insert(0) += 1;
                 }
@@ -2435,7 +2456,11 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, asked: Asked<'_>, sh
     };
     let mut shape_objects = HashMap::new();
     let (mut nodes, node_index) = model_nodes(&objects);
+    let mut hidden_nodes = vec![false; nodes.len()];
     for (block, i) in &node_index {
+        if hidden_self(*block) {
+            hidden_nodes[*i] = true;
+        }
         if nodes[*i].billboard.is_some() {
             nodes[*i].billboard = Some(dec.blocks[*block].as_ref().ok().and_then(|s| s.int("billboard_mode")).unwrap_or(0) as u16);
         }
@@ -2450,6 +2475,9 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, asked: Asked<'_>, sh
     }
     out.light_dimmer = model_light_dimmer(&file, &dec).map(Arc::new);
     out.nodes = nodes;
+    if hidden_nodes.iter().any(|&h| h) {
+        out.hidden_nodes = hidden_nodes;
+    }
     out.particles = file.blocks.iter().any(|b| matches!(b.type_name.as_str(), "NiParticleSystem" | "BSStripParticleSystem"));
     let root = objects.iter().find(|o| o.parent.is_none()).map(|r| r.block);
     // Only a model with Havok bodies can be posed from a reference's `XRGD`
@@ -2730,6 +2758,7 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, asked: Asked<'_>, sh
     // for models small enough to be a door.
     let mut handle_points: Vec<Vec3> = Vec::new();
     let mut drawn_over: Vec<String> = Vec::new();
+    let preserve_hidden_shapes = !attachments && !is_lod_model(path);
     for o in objects.iter().filter(|o| !o.is_node) {
         // Walk to the root: accumulate the transform below the root's own and look
         // for hidden ancestors.
@@ -2738,7 +2767,9 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, asked: Asked<'_>, sh
         // any node later, even without a visibility track (nif-attachments.md).
         let shown_by_track = |b: usize| rig.is_some() && by_block.get(&b).and_then(|x| x.name.as_deref()).is_some_and(|n| vis_nodes.contains(n));
         let skip = |b| if attachments { helper(b) } else { hidden_self(b) };
-        let mut hidden = skip(o.block);
+        let self_hidden = skip(o.block);
+        let mut is_helper = helper(o.block);
+        let mut hidden = self_hidden;
         let mut hidden_at_rest = at_rest.contains_key(&o.block);
         let mut for_good = hidden && (attachments || !shown_by_track(o.block));
         let mut ancestors = Vec::new();
@@ -2758,6 +2789,7 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, asked: Asked<'_>, sh
                 billboard |= node_index.get(&p).is_some_and(|&i| out.nodes[i].billboard.is_some());
             }
             scaled |= scale_animated(po);
+            is_helper |= helper(p);
             let skip_parent = skip(p);
             hidden |= skip_parent;
             hidden_at_rest |= at_rest.contains_key(&p);
@@ -2768,7 +2800,7 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, asked: Asked<'_>, sh
                 break;
             }
         }
-        if for_good {
+        if for_good && (!preserve_hidden_shapes || is_helper) {
             continue;
         }
         let Ok(shape) = &dec.blocks[o.block] else { continue };
@@ -2842,8 +2874,9 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, asked: Asked<'_>, sh
             continue;
         }
         // Not on object LOD, which nvforever's lod.rs pushes back with a bias of its own
-        // (and whose large blocks would only cost time here).
-        if !props.no_authored && !props.unseen {
+        // (and whose large blocks would only cost time here). Hidden shapes are skipped so
+        // static world coplanar checks, logs, bounds, and counts stay identical.
+        if !props.no_authored && !props.unseen && !hidden {
             let planar = plane_triangles(&mesh, t);
             let repeated = planar.iter().filter(|tri| earlier_triangles.overlaps(tri)).count();
             if repeated > 0 && draw_over_earlier(&mut material) {
@@ -2851,35 +2884,37 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, asked: Asked<'_>, sh
             }
             earlier_triangles.extend(planar);
         }
-        if material.extension.env.x > 0.0 && material.extension.env_how.z > 0.5 {
-            let over = if matches!(material.base.alpha_mode, AlphaMode::Premultiplied) { "over the blend" } else { "added" };
-            // Every window shape is scaled by the scene light by default, glass (#8583) and
-            // opaque ones (#6255); `NVF_PLAY_DEBUG_ENV_LIGHT_WINDOW=off` leaves glass
-            // unscaled, #2462's line (env_map.rs `EnvAids::light_for`).
-            let light = match material.extension.env_how.y {
-                y if y > 1.5 => ", by scene light",
-                y if y > 0.5 => ", by received light",
-                _ => "",
-            };
-            env_how = format!("{}, scale {:.2}, {over}{light}", props.textures.get(4).map_or("-", String::as_str), material.extension.env.x);
-            env_shapes.push(shape_name.clone());
-        } else if material.extension.env.x > 0.0 {
-            other_env.push(format!("{shape_name} ({})", crate::env_map::describe(props.textures.get(4).map_or("-", String::as_str), &material)));
-        }
-        if let Some(VertexAttributeValues::Float32x3(p)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION) {
-            for v in p {
-                let q = (out.root * t).transform_point3(Vec3::from_array(*v));
-                out.bounds = Some(match out.bounds {
-                    None => (q, q),
-                    Some((lo, hi)) => (lo.min(q), hi.max(q)),
-                });
-                if handle_points.len() < HANDLE_POINTS_MAX {
-                    handle_points.push(t.transform_point3(Vec3::from_array(*v)));
+        if !hidden {
+            if material.extension.env.x > 0.0 && material.extension.env_how.z > 0.5 {
+                let over = if matches!(material.base.alpha_mode, AlphaMode::Premultiplied) { "over the blend" } else { "added" };
+                // Every window shape is scaled by the scene light by default, glass (#8583) and
+                // opaque ones (#6255); `NVF_PLAY_DEBUG_ENV_LIGHT_WINDOW=off` leaves glass
+                // unscaled, #2462's line (env_map.rs `EnvAids::light_for`).
+                let light = match material.extension.env_how.y {
+                    y if y > 1.5 => ", by scene light",
+                    y if y > 0.5 => ", by received light",
+                    _ => "",
+                };
+                env_how = format!("{}, scale {:.2}, {over}{light}", props.textures.get(4).map_or("-", String::as_str), material.extension.env.x);
+                env_shapes.push(shape_name.clone());
+            } else if material.extension.env.x > 0.0 {
+                other_env.push(format!("{shape_name} ({})", crate::env_map::describe(props.textures.get(4).map_or("-", String::as_str), &material)));
+            }
+            if let Some(VertexAttributeValues::Float32x3(p)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION) {
+                for v in p {
+                    let q = (out.root * t).transform_point3(Vec3::from_array(*v));
+                    out.bounds = Some(match out.bounds {
+                        None => (q, q),
+                        Some((lo, hi)) => (lo.min(q), hi.max(q)),
+                    });
+                    if handle_points.len() < HANDLE_POINTS_MAX {
+                        handle_points.push(t.transform_point3(Vec3::from_array(*v)));
+                    }
                 }
             }
-        }
-        if skin.is_some() {
-            out.skinned += 1;
+            if skin.is_some() {
+                out.skinned += 1;
+            }
         }
         let material = sink.material(material);
         let cpu = keep_cpu.then(|| Arc::new(mesh.clone()));
@@ -2925,12 +2960,7 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, asked: Asked<'_>, sh
                 r.shapes.push(RigShape { node, mesh, material: material.clone(), skin, look, refraction: props.refraction_part(), external_emittance: props.external_emittance(), animated, morph: managed_morph, block: o.block as u32 });
             }
         }
-        // A shape only a visibility track shows is the rig's alone.
-        if hidden {
-            continue;
-        }
-        if attachments { shape_objects.insert(o.block, out.shapes.len()); }
-        out.shapes.push(PreparedShape {
+        let prepared = PreparedShape {
             hidden_at_rest,
             cpu,
             segments,
@@ -2949,7 +2979,17 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, asked: Asked<'_>, sh
             missing_diffuse,
             block: o.block as u32,
             skin: posable_skin,
-        });
+        };
+        // A shape hidden by APP_CULLED (or only a visibility track) stays out of
+        // `out.shapes` so static world/clutter callers remain unchanged; dynamic
+        // consumers (e.g. `DroppedRoot`) can spawn `hidden_shapes` as `Visibility::Hidden`.
+        if hidden {
+            out.hidden_shapes.push(prepared);
+            out.hidden_shape_self.push(self_hidden);
+            continue;
+        }
+        if attachments { shape_objects.insert(o.block, out.shapes.len()); }
+        out.shapes.push(prepared);
         out.triangles += tris;
     }
     if first_person {
@@ -3735,5 +3775,264 @@ mod bc5_model_tests {
         assert_eq!(deferred.pbr_set(&aligned), Some(expected));
         assert!(deferred.pbr_set(&off_grid).is_none(), "the cached size still rejects off-grid BC4");
         assert_eq!(deferred.workers.entries_len(), 0, "snapshot hits decode nothing");
+    }
+
+    #[test]
+    fn app_culled_shapes_are_preserved_without_affecting_rest_model() {
+        use fnv_nif::header::{BsHeader, Footer, RawString, V20_2_0_7};
+        use fnv_nif::{Header, Schema};
+
+        const NONE: u32 = u32::MAX;
+        const ROT: [f32; 9] = [1., 0., 0., 0., 1., 0., 0., 0., 1.];
+        let words = |out: &mut Vec<u8>, vals: &[u32]| {
+            out.extend(vals.iter().flat_map(|v| v.to_le_bytes()));
+        };
+        let floats = |out: &mut Vec<u8>, vals: &[f32]| {
+            out.extend(vals.iter().flat_map(|v| v.to_le_bytes()));
+        };
+        let obj = |name: u32, x: f32, flags: u32, props: &[u32]| {
+            let mut b = Vec::new();
+            words(&mut b, &[name, 0, NONE, flags]);
+            floats(&mut b, &[x, 0., 0.]);
+            floats(&mut b, &ROT);
+            floats(&mut b, &[1.]);
+            words(&mut b, &[props.len() as u32]);
+            words(&mut b, props);
+            words(&mut b, &[NONE]);
+            b
+        };
+        let node = |name: u32, flags: u32, children: &[u32]| {
+            let mut b = obj(name, 0., flags, &[]);
+            words(&mut b, &[children.len() as u32]);
+            words(&mut b, children);
+            words(&mut b, &[0]);
+            b
+        };
+        let shape = |name: u32, x: f32, flags: u32, props: &[u32], data: u32| {
+            let mut b = obj(name, x, flags, props);
+            words(&mut b, &[data, NONE, 0, NONE]);
+            b.push(0);
+            b
+        };
+        let tri_data = || {
+            let mut b = Vec::new();
+            words(&mut b, &[0]);
+            b.extend(4u16.to_le_bytes());
+            b.extend([0, 0, 1]);
+            floats(&mut b, &[0., 0., 0., 1., 0., 0., 0., 1., 0., 1., 1., 0.]);
+            b.extend(0u16.to_le_bytes());
+            b.push(0);
+            floats(&mut b, &[0.5, 0.5, 0., 1.]);
+            b.push(0);
+            b.extend(0u16.to_le_bytes());
+            words(&mut b, &[NONE]);
+            for v in [2u16, 1, 4] {
+                b.extend(v.to_le_bytes());
+            }
+            b.push(1);
+            for v in [0u16, 1, 2, 3] {
+                b.extend(v.to_le_bytes());
+            }
+            b
+        };
+        let build_nif = |rigged: bool| {
+            let strings = [
+                "SceneRoot",
+                "Body",
+                "LampGroup",
+                "LampGlow",
+                "ConeMesh",
+                "EditorMarker",
+                "dummy.dds",
+            ];
+            let shape_props: &[u32] = if rigged { &[7] } else { &[] };
+            let body_props: &[u32] = if rigged { &[7, 8] } else { &[] };
+            let mut blocks = vec![
+                ("NiNode", node(0, 14, &[1, 2, 4, 5])),
+                ("NiTriStrips", shape(1, 0., 14, body_props, 6)),
+                ("NiNode", node(2, 15, &[3])),
+                ("NiTriStrips", shape(3, 100., 14, shape_props, 6)),
+                ("NiTriStrips", shape(4, 200., 15, shape_props, 6)),
+                ("NiTriStrips", shape(5, 300., 15, shape_props, 6)),
+                ("NiTriStripsData", tri_data()),
+            ];
+            if rigged {
+                let net = |controller: u32| {
+                    let mut b = Vec::new();
+                    words(&mut b, &[NONE, 0, controller]);
+                    b
+                };
+                let mut texturing = net(NONE);
+                texturing.extend(0u16.to_le_bytes());
+                words(&mut texturing, &[1]);
+                texturing.push(1);
+                words(&mut texturing, &[12]);
+                texturing.extend(0u16.to_le_bytes());
+                texturing.push(0);
+                texturing.extend([0; 4]);
+                words(&mut texturing, &[0]);
+
+                let mut material = net(9);
+                floats(&mut material, &[0., 0., 0., 0., 0., 0., 10., 1., 1.]);
+
+                let mut alpha_ctrl = Vec::new();
+                words(&mut alpha_ctrl, &[NONE]);
+                alpha_ctrl.extend(72u16.to_le_bytes());
+                floats(&mut alpha_ctrl, &[1., 0., 0., 1.]);
+                words(&mut alpha_ctrl, &[8, 10]);
+
+                let mut interp = Vec::new();
+                floats(&mut interp, &[f32::MAX]);
+                words(&mut interp, &[11]);
+
+                let mut fdata = Vec::new();
+                words(&mut fdata, &[2, 1]);
+                floats(&mut fdata, &[0., 1., 1., 0.]);
+
+                let mut source = net(NONE);
+                source.push(1);
+                words(&mut source, &[6, NONE, 0, 0, 0]);
+                source.extend([1, 1, 0]);
+
+                blocks.extend([
+                    ("NiTexturingProperty", texturing),
+                    ("NiMaterialProperty", material),
+                    ("NiAlphaController", alpha_ctrl),
+                    ("NiFloatInterpolator", interp),
+                    ("NiFloatData", fdata),
+                    ("NiSourceTexture", source),
+                ]);
+            }
+            let mut types: Vec<&str> = blocks.iter().map(|(k, _)| *k).collect();
+            types.sort_unstable();
+            types.dedup();
+            let raw = |v: &str| RawString(v.as_bytes().to_vec());
+            let header = Header {
+                header_string: b"Gamebryo File Format, Version 20.2.0.7".to_vec(),
+                version: V20_2_0_7,
+                endian: 1,
+                user_version: 11,
+                num_blocks: blocks.len() as u32,
+                bs: Some(BsHeader {
+                    bs_version: 34,
+                    author: vec![1, 0],
+                    unknown_int: None,
+                    process_script: Some(vec![1, 0]),
+                    export_script: vec![1, 0],
+                    max_filepath: None,
+                }),
+                block_types: types.iter().map(|k| raw(k)).collect(),
+                block_type_index: blocks
+                    .iter()
+                    .map(|(k, _)| types.binary_search(k).unwrap() as u16)
+                    .collect(),
+                block_sizes: Some(blocks.iter().map(|(_, d)| d.len() as u32).collect()),
+                max_string_length: strings.iter().map(|s| s.len() as u32).max(),
+                strings: Some(strings.iter().map(|v| raw(v)).collect()),
+                groups: Vec::new(),
+            };
+            let mut bytes = Vec::new();
+            header.write(&mut bytes);
+            for (_, b) in &blocks {
+                bytes.extend_from_slice(b);
+            }
+            Footer { roots: vec![0] }.write(&mut bytes);
+            bytes
+        };
+
+        let schema = Schema::load_dir(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/nif"),
+        )
+        .unwrap();
+        let owned = OwnedData::new();
+        let data = crate::data::GameData::new(owned.data.vfs.clone(), Arc::new(schema));
+        let mut cache = TextureCache::default();
+        let mut images = Assets::default();
+        let mut meshes = Assets::<Mesh>::default();
+        let mut materials = Assets::<NifMaterial>::default();
+        let mut bindposes = Assets::<SkinnedMeshInverseBindposes>::default();
+        let mut morphs = crate::morph::MorphMeshes::default();
+        let mut load = |path: &str, bytes: &[u8]| {
+            let mut stores = Stores {
+                textures: StoreTextures {
+                    textures: &mut cache,
+                    data: &data,
+                    images: &mut images,
+                    formats: None,
+                },
+                meshes: &mut meshes,
+                materials: &mut materials,
+                bindposes: &mut bindposes,
+                morphs: &mut morphs,
+            };
+            prepare_unguarded(
+                &mut stores,
+                path,
+                Asked { bytes: Some(bytes), ..default() },
+                &mut SharedGeometry::default(),
+            )
+            .unwrap()
+        };
+
+        // Static non-LOD model: APP_CULLED shapes preserved in hidden_shapes only.
+        let static_bytes = build_nif(false);
+        let static_model = load("meshes\\props\\sample.nif", &static_bytes);
+        assert_eq!(static_model.shapes.len(), 1);
+        assert_eq!(static_model.shapes_at_rest().count(), 1);
+        assert_eq!(static_model.triangles, 2);
+        let (lo, hi) = static_model.bounds.expect("visible bounds");
+        assert!((lo - Vec3::ZERO).length() < 1e-4 && (hi - Vec3::new(1., 1., 0.)).length() < 1e-4);
+        assert_eq!(static_model.hidden_shapes.len(), 2);
+        let lamp_group_idx = static_model
+            .nodes
+            .iter()
+            .position(|n| n.name.as_deref() == Some("LampGroup"))
+            .unwrap();
+        assert!(static_model.is_node_hidden(lamp_group_idx));
+        let lamp_pos = static_model
+            .hidden_shapes
+            .iter()
+            .position(|s| s.name.as_deref() == Some("LampGlow"))
+            .unwrap();
+        let cone_pos = static_model
+            .hidden_shapes
+            .iter()
+            .position(|s| s.name.as_deref() == Some("ConeMesh"))
+            .unwrap();
+        assert!(!static_model.hidden_shape_self[lamp_pos]);
+        assert!(static_model.hidden_shape_self[cone_pos]);
+        assert!(static_model
+            .hidden_shapes
+            .iter()
+            .all(|s| s.name.as_deref() != Some("EditorMarker")));
+
+        // LOD model: APP_CULLED shapes are still discarded.
+        let lod_model = load("meshes\\landscape\\lod\\sample.nif", &static_bytes);
+        assert_eq!(lod_model.shapes.len(), 1);
+        assert!(lod_model.hidden_shapes.is_empty());
+
+        // Rigged model: APP_CULLED shapes are also present in rig.shapes with hidden RigNodes.
+        let rigged_bytes = build_nif(true);
+        let rigged_model = load("meshes\\props\\rigged.nif", &rigged_bytes);
+        let rig = rigged_model.rig.as_ref().expect("model must be rigged");
+        assert_eq!(rig.shapes.len(), 3);
+        let lamp_node = rig
+            .nodes
+            .iter()
+            .find(|n| n.name.as_deref() == Some("LampGroup"))
+            .unwrap();
+        let glow_node = rig
+            .nodes
+            .iter()
+            .find(|n| n.name.as_deref() == Some("LampGlow"))
+            .unwrap();
+        let cone_node = rig
+            .nodes
+            .iter()
+            .find(|n| n.name.as_deref() == Some("ConeMesh"))
+            .unwrap();
+        assert!(lamp_node.hidden);
+        assert!(!glow_node.hidden);
+        assert!(cone_node.hidden);
     }
 }
