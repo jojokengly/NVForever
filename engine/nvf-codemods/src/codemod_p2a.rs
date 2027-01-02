@@ -2345,10 +2345,11 @@ mod tests {
         let tok_while_paused = HandleToken::new(2).unwrap();
         let tok_retiring = HandleToken::new(3).unwrap();
         let path = "assets/audio/silence.wav";
+        // A minute: the sounds play by the real clock, and a busy machine takes over a second here.
         let pcm = app
             .world_mut()
             .resource_mut::<Assets<PcmSound>>()
-            .add(PcmSound::from_samples(vec![0.0; 8000], 1, 8000));
+            .add(PcmSound::from_samples(vec![0.0; 60 * 8000], 1, 8000));
         app.world_mut()
             .resource_mut::<CodemodAudioState>()
             .cached_pcm
