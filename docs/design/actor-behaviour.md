@@ -383,10 +383,10 @@ plays the run clip faster to match (up to its 2.5 rate limit), so the feet do no
   walks the eleven points without stopping (§7, note 6).
 - **`fnvtool ai reach`** asks, for every placed actor and every package of its list,
   whether the place can be reached from where the actor stands in the editor. On main of
-  2026-12-29 (FalloutNV.esm; the smoke scene `ai-packages` checks these figures): 16,935
-  pairs; 10,481 reachable and 31 with a key the actor carries; 61 only past a locked door
+  2027-01-02 (FalloutNV.esm; the smoke scene `ai-packages` checks these figures): 16,935
+  pairs; 10,490 reachable and 31 with a key the actor carries; 61 only past a locked door
   that opens in place (shut only while a player is there, #10219); 122 reached from where a
-  script moves the actor (MoveTo); 1,923 stay where they are; 3,134 are never chosen (a
+  script moves the actor (MoveTo); 1,914 stay where they are; 3,134 are never chosen (a
   linked reference the actor lacks); 182 are located at the player; 127 are Dialogue
   packages that go up to their target from where the actor is; no package type is left
   not carried out (§5.10). The pairs that cannot be reached, and how many doors a
@@ -401,7 +401,9 @@ plays the run clip faster to match (up to its 2.5 rate limit), so the feet do no
   (185143dfbb, 2026-12-14) a Follow package aimed at a linked reference the actor lacks is
   chosen and the actor stays: 51 pairs from never chosen to staying (3,134 and 1,923);
   since fb272f4518 (#10219) a locked door that opens in place is judged too: 10,481
-  reachable, 31 with a key, 61 past such a door.
+  reachable, 31 with a key, 61 past such a door; since ac40f2b3a2 (#11278) a Guard package
+  without a location goes to its linked reference: 9 pairs from staying to reachable
+  (1,914 and 10,490).
 
 ### 5.4 In the engine (step 4b)
 

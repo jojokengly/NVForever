@@ -1,0 +1,39 @@
+== creaturedt-blasts-1.log
+RUN 1.359 creaturedt guns 6.48 57.3
+JIP bIgnoreDTDRFix 0 bProjImpactDmgFix 0 bLocalizedDTDR 0
+CHECK 11.281 0 1 37000.0 -117160.0 1 241.8 0 0 20000 2 50000
+DONE 191.937 1
+
+Trooper, frag grenade blast
+  DR 0 DT 0: 4 shots, lost [125.0, 125.0, 125.0, 125.0]
+  DR 50 DT 0: 4 shots, lost [62.5, 62.5, 62.5, 62.5] | DR first 59.38 to 65.62, DT first 59.38 to 65.62, DT first, DR cuts the minimum 59.38 to 65.62 | fits: DR first, DT first, DT first, DR cuts the minimum
+  DR 0 DT 20: 4 shots, lost [105.0, 105.0, 105.0, 105.0] | DR first 98.75 to 111.25, DT first 98.75 to 111.25, DT first, DR cuts the minimum 98.75 to 111.25 | fits: DR first, DT first, DT first, DR cuts the minimum
+  DR 50 DT 20: 4 shots, lost [42.5, 42.5, 42.5, 42.5] | DR first 39.38 to 45.62, DT first 49.38 to 55.62, DT first, DR cuts the minimum 49.38 to 55.62 | fits: DR first
+  DR 0 DT 200: 4 shots, lost [25.0, 25.0, 25.0, 25.0] | DR first 23.75 to 26.25, DT first 23.75 to 26.25, DT first, DR cuts the minimum 23.75 to 26.25 | fits: DR first, DT first, DT first, DR cuts the minimum
+  DR 50 DT 200: 4 shots, lost [25.0, 25.0, 25.0, 25.0] | DR first 23.75 to 26.25, DT first 23.75 to 26.25, DT first, DR cuts the minimum 11.88 to 13.12 | fits: DR first, DT first
+== creaturedt-blasts-2.log
+RUN 1.297 creaturedt guns 6.48 57.3
+JIP bIgnoreDTDRFix 0 bProjImpactDmgFix 0 bLocalizedDTDR 0
+CHECK 11.157 0 1 37000.0 -117160.0 1 0.0 0 0 50000 2 50000
+DONE 191.797 1
+
+Player, frag grenade blast
+  DR 0 DT 0: 4 shots, lost [125.0, 125.0, 125.0, 125.0]
+  DR 50 DT 0: 4 shots, lost [62.5, 62.5, 62.5, 62.5] | DR first 59.38 to 65.62, DT first 59.38 to 65.62, DT first, DR cuts the minimum 59.38 to 65.62 | fits: DR first, DT first, DT first, DR cuts the minimum
+  DR 0 DT 20: 4 shots, lost [105.0, 105.0, 105.0, 105.0] | DR first 98.75 to 111.25, DT first 98.75 to 111.25, DT first, DR cuts the minimum 98.75 to 111.25 | fits: DR first, DT first, DT first, DR cuts the minimum
+  DR 50 DT 20: 4 shots, lost [42.5, 42.5, 42.5, 42.5] | DR first 39.38 to 45.62, DT first 49.38 to 55.62, DT first, DR cuts the minimum 49.38 to 55.62 | fits: DR first
+  DR 0 DT 200: 4 shots, lost [25.0, 25.0, 25.0, 25.0] | DR first 23.75 to 26.25, DT first 23.75 to 26.25, DT first, DR cuts the minimum 23.75 to 26.25 | fits: DR first, DT first, DT first, DR cuts the minimum
+  DR 50 DT 200: 4 shots, lost [25.0, 25.0, 25.0, 25.0] | DR first 23.75 to 26.25, DT first 23.75 to 26.25, DT first, DR cuts the minimum 11.88 to 13.12 | fits: DR first, DT first
+== creaturedt-blasts-3.log
+RUN 1.360 creaturedt guns 6.48 57.3
+JIP bIgnoreDTDRFix 0 bProjImpactDmgFix 0 bLocalizedDTDR 0
+CHECK 11.235 0 1 37000.0 -117160.0 1 0.0 0 0 50000 2 50000
+DONE 191.860 1
+
+Player, frag mine blast
+  DR 0 DT 0: 4 shots, lost [100.0, 100.0, 100.0, 100.0]
+  DR 50 DT 0: 4 shots, lost [50.0, 50.0, 50.0, 50.0] | DR first 47.50 to 52.50, DT first 47.50 to 52.50, DT first, DR cuts the minimum 47.50 to 52.50 | fits: DR first, DT first, DT first, DR cuts the minimum
+  DR 0 DT 20: 4 shots, lost [80.0, 80.0, 80.0, 80.0] | DR first 75.00 to 85.00, DT first 75.00 to 85.00, DT first, DR cuts the minimum 75.00 to 85.00 | fits: DR first, DT first, DT first, DR cuts the minimum
+  DR 50 DT 20: 4 shots, lost [30.0, 30.0, 30.0, 30.0] | DR first 27.50 to 32.50, DT first 37.50 to 42.50, DT first, DR cuts the minimum 37.50 to 42.50 | fits: DR first
+  DR 0 DT 200: 4 shots, lost [20.0, 20.0, 20.0, 20.0] | DR first 19.00 to 21.00, DT first 19.00 to 21.00, DT first, DR cuts the minimum 19.00 to 21.00 | fits: DR first, DT first, DT first, DR cuts the minimum
+  DR 50 DT 200: 4 shots, lost [20.0, 20.0, 20.0, 20.0] | DR first 19.00 to 21.00, DT first 19.00 to 21.00, DT first, DR cuts the minimum 9.50 to 10.50 | fits: DR first, DT first
