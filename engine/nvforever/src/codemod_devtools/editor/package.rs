@@ -400,9 +400,12 @@ fn snapshot(folder: &Path, owner: &str, source: &str) -> Result<Snapshot, String
     if m.id != owner
         || !leaf(owner)
         || !m.runtime.is_script()
-        || !matches!(m.api.as_str(), "0.1" | "0.2" | "0.3" | "0.3.1")
+        || !matches!(
+            m.api.as_str(),
+            "0.1" | "0.2" | "0.3" | "0.3.1" | "0.4" | "0.4.1"
+        )
     {
-        return Err(tr("Choose the matching Luau package on API 0.1 through 0.3.1.").into());
+        return Err(tr("Choose the matching Luau package on API 0.1 through 0.4.1.").into());
     }
     if source.trim().is_empty() || source.len() > cm::MAX_SCRIPT_BYTES || source.contains('\0') {
         return Err(tr("Expected a nonempty Forge script of at most 128 KiB.").into());
@@ -1077,6 +1080,20 @@ after = []
         .unwrap_err();
         for token in ["events", "interop.call", "game.write"] {
             assert!(e.contains(token), "{token}");
+        }
+    }
+
+    #[test]
+    fn accepts_api_04_and_041_author_packages() {
+        for api in ["0.4", "0.4.1"] {
+            let t = fixture();
+            let meta = META.replace("api = \"0.3.1\"", &format!("api = \"{api}\""));
+            fs::write(t.path().join(MANIFEST), meta).unwrap();
+            let snap = snapshot(t.path(), "demo", "function on_init() end").unwrap();
+            let parsed =
+                Manifest::parse(std::str::from_utf8(&snap.files[MANIFEST]).unwrap()).unwrap();
+            assert_eq!(parsed.api, api);
+            assert!(snap.files.contains_key(GENERATED));
         }
     }
 }

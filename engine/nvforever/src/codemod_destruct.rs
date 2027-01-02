@@ -178,6 +178,13 @@ impl CodemodDestructAssets {
         None
     }
 
+    /// Whether `entity` is currently hidden by an active destructible stage replacement.
+    pub(crate) fn is_hidden_original(&self, entity: Entity) -> bool {
+        self.hidden_originals
+            .values()
+            .any(|entities| entities.contains(&entity))
+    }
+
     #[cfg(test)]
     pub fn resolve_nav_region_id(&self, target: DestructTarget) -> Option<u32> {
         self.resolve_nav_region_id_at(target, None, None)
@@ -479,7 +486,7 @@ fn static_prop_box_trimesh(center: [f32; 3], half: [f32; 3]) -> (Vec<[f32; 3]>, 
 }
 
 #[allow(clippy::too_many_arguments)]
-fn spawn_and_sync_destructibles(
+pub(crate) fn spawn_and_sync_destructibles(
     mut commands: Commands,
     bridge: Option<Res<Phase4bBridge>>,
     p2a: Option<Res<Phase2aBridge>>,
