@@ -101,6 +101,41 @@ pub const PIVOT_SECONDS: f32 = 0.25;
 /// A change of the head's height above the feet over this (units) in one frame is not a
 /// stride: the pivot goes there at once [design: a teleport, a load, a ragdoll getting up].
 const PIVOT_SNAP: f32 = 40.0;
+/// Maximum multiplier for the walking and sprinting head bob sliders (200%) [design].
+pub const MAX_BOB_SCALE: f32 = 2.0;
+
+/// First-person head bob strength multipliers [design]: `1.0` (100%) is the default,
+/// `0.0` turns that gait's stride bob off, up to [`MAX_BOB_SCALE`] (200%).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HeadBobStrength {
+    /// Multiplier for walking and running head bob (`0.0..=2.0`, default `1.0`).
+    pub walk: f32,
+    /// Multiplier for sprinting head bob and sprint camera roll (`0.0..=2.0`, default `1.0`).
+    pub sprint: f32,
+}
+
+impl Default for HeadBobStrength {
+    fn default() -> Self {
+        Self { walk: 1.0, sprint: 1.0 }
+    }
+}
+
+impl HeadBobStrength {
+    /// Clamp a raw multiplier to `0.0..=MAX_BOB_SCALE` (non-finite falls back to `1.0`).
+    pub fn clamp_scale(scale: f32) -> f32 {
+        if scale.is_finite() { scale.clamp(0.0, MAX_BOB_SCALE) } else { 1.0 }
+    }
+
+    /// Convert a multiplier (`0.0..=MAX_BOB_SCALE`) to its slider part (`0.0..=1.0`).
+    pub fn part(scale: f32) -> f32 {
+        (Self::clamp_scale(scale) / MAX_BOB_SCALE).clamp(0.0, 1.0)
+    }
+
+    /// Convert a slider part (`0.0..=1.0`) to a multiplier (`0.0..=MAX_BOB_SCALE`).
+    pub fn from_part(part: f32) -> f32 {
+        if part.is_finite() { (part * MAX_BOB_SCALE).clamp(0.0, MAX_BOB_SCALE) } else { 1.0 }
+    }
+}
 
 /// What one frame's first-person bob depends on.
 #[derive(Debug, Clone, Copy)]
@@ -142,6 +177,10 @@ pub struct BobInput {
     /// out-of-breath breathing below shows.
     pub sprint: f32,
     pub winded: f32,
+    /// Walking/running and sprinting head bob strength multipliers (`0.0..=2.0`, default
+    /// `1.0`) [design].
+    pub walk_scale: f32,
+    pub sprint_scale: f32,
 }
 
 /// The bob's state across frames.
@@ -210,10 +249,16 @@ impl HeadBob {
         // dip [design: the owner, 2026-11-17, "when holding W - moving forward and jumping,
         // the landing animation has a lag/hitch"; the trace `movement-inertia-trace-run-jump`].
         let running = (i.speed / FULL_SPEED).min(1.0);
-        // A sprint bobs more (`crate::sprint_view`).
-        let target = if i.airborne { 0.0 } else { running * crate::sprint_view::head_bob_gain(i.sprint) };
+        let walk_scale = HeadBobStrength::clamp_scale(i.walk_scale);
+        let sprint_scale = HeadBobStrength::clamp_scale(i.sprint_scale);
+        let sprint = i.sprint.clamp(0.0, 1.0);
+        // A sprint bobs more (`crate::sprint_view`), scaled by the walking and sprinting
+        // head bob sliders [design].
+        let bob_gain = crate::sprint_view::head_bob_gain(sprint, walk_scale, sprint_scale);
+        let carry_scale = walk_scale + (sprint_scale - walk_scale) * sprint;
+        let target = if i.airborne { 0.0 } else { running * bob_gain };
         self.amount.step(target, omega_for(AMOUNT_SETTLE_SECONDS), dt);
-        self.carry.step(running, omega_for(AMOUNT_SETTLE_SECONDS), dt);
+        self.carry.step(running * carry_scale, omega_for(AMOUNT_SETTLE_SECONDS), dt);
         // The calmer shares down the sights and sneaking come and go on springs.
         let stance = omega_for(crate::view_sway::STANCE_SHARE_SECONDS);
         self.sighted.step(f32::from(u8::from(i.sights)), stance, dt);
@@ -355,7 +400,7 @@ mod tests {
     const DT: f32 = 1.0 / 60.0;
 
     fn input(speed: f32, phase: f32) -> BobInput {
-        BobInput { dt: DT, speed, phase, heading: 0.0, sights: false, sneaking: false, airborne: false, velocity: Vec2::ZERO, vertical: 0.0, out_of_breath: true, hard_landings: true, landing: true, on: true, breathing: false, kick: 0.0, punch: Vec3::ZERO, sprint: 0.0, winded: 0.0 }
+        BobInput { dt: DT, speed, phase, heading: 0.0, sights: false, sneaking: false, airborne: false, velocity: Vec2::ZERO, vertical: 0.0, out_of_breath: true, hard_landings: true, landing: true, on: true, breathing: false, kick: 0.0, punch: Vec3::ZERO, sprint: 0.0, winded: 0.0, walk_scale: 1.0, sprint_scale: 1.0 }
     }
 
     #[test]
@@ -655,5 +700,99 @@ mod tests {
         let mut b = HeadBob::default();
         b.pivot_height(120.0, DT);
         assert_eq!(b.pivot_height(30.0, DT), 30.0);
+    }
+
+    #[test]
+    fn default_head_bob_scales_match_prior_gain_and_round_trip_slider_parts() {
+        let s = HeadBobStrength::default();
+        assert_eq!((s.walk, s.sprint), (1.0, 1.0));
+        assert_eq!(HeadBobStrength::part(1.0), 0.5);
+        assert_eq!(HeadBobStrength::from_part(0.5), 1.0);
+        assert_eq!(HeadBobStrength::part(0.0), 0.0);
+        assert_eq!(HeadBobStrength::from_part(0.0), 0.0);
+        assert_eq!(HeadBobStrength::part(2.0), 1.0);
+        assert_eq!(HeadBobStrength::from_part(1.0), 2.0);
+        for sprint in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            let expected = 1.0 + (crate::sprint_view::HEAD_BOB - 1.0) * sprint;
+            assert_eq!(crate::sprint_view::head_bob_gain(sprint, 1.0, 1.0), expected);
+        }
+    }
+
+    #[test]
+    fn sprint_bob_zero_keeps_walking_bob_and_silences_sprinting_bob() {
+        let mut b = HeadBob::default();
+        let mut walk_zs = Vec::new();
+        for f in 0..240 {
+            let p = (f as f32 * DT / 0.8).fract();
+            walk_zs.push(b.first_person(BobInput { sprint: 0.0, walk_scale: 1.0, sprint_scale: 0.0, ..input(300.0, p) }).z);
+        }
+        let walk_late = &walk_zs[120..];
+        let walk_span = walk_late.iter().cloned().fold(f32::MIN, f32::max) - walk_late.iter().cloned().fold(f32::MAX, f32::min);
+        assert!(walk_span > 0.8 * DIP, "walking keeps full bob: {walk_span}");
+
+        // Smooth ramp into full sprint: stride bob fades smoothly to zero with no per-frame snap.
+        let mut prev = *walk_zs.last().unwrap();
+        let mut max_step = 0.0f32;
+        let mut sprint_zs = Vec::new();
+        for f in 0..240 {
+            let p = (f as f32 * DT / 0.6).fract();
+            let sprint = (f as f32 / 15.0).min(1.0);
+            let o = b.first_person(BobInput { sprint, walk_scale: 1.0, sprint_scale: 0.0, ..input(344.0, p) });
+            max_step = max_step.max((o.z - prev).abs());
+            prev = o.z;
+            sprint_zs.push(o);
+        }
+        assert!(max_step < 1.0, "smooth transition into sprint: {max_step}");
+        for o in &sprint_zs[150..] {
+            assert!(o.length() < 1e-3, "sprinting bob settled to zero: {o}");
+        }
+    }
+
+    #[test]
+    fn walk_and_sprint_scales_adjust_bob_amplitudes_linearly() {
+        let measure = |sprint: f32, walk_scale: f32, sprint_scale: f32| {
+            let mut b = HeadBob::default();
+            let zs: Vec<f32> = (0..300)
+                .map(|f| {
+                    let p = (f as f32 * DT / 0.8).fract();
+                    b.first_person(BobInput { sprint, walk_scale, sprint_scale, ..input(300.0, p) }).z
+                })
+                .collect();
+            let late = &zs[150..];
+            late.iter().cloned().fold(f32::MIN, f32::max) - late.iter().cloned().fold(f32::MAX, f32::min)
+        };
+        let walk_default = measure(0.0, 1.0, 1.0);
+        let walk_half = measure(0.0, 0.5, 1.5);
+        let sprint_default = measure(1.0, 1.0, 1.0);
+        let sprint_more = measure(1.0, 0.5, 1.5);
+        assert!((walk_half / walk_default - 0.5).abs() < 0.02, "{walk_half} vs {walk_default}");
+        assert!((sprint_more / sprint_default - 1.5).abs() < 0.02, "{sprint_more} vs {sprint_default}");
+    }
+
+    #[test]
+    fn out_of_range_and_non_finite_bob_scales_clamp_safely() {
+        assert_eq!(HeadBobStrength::clamp_scale(-0.5), 0.0);
+        assert_eq!(HeadBobStrength::clamp_scale(5.0), MAX_BOB_SCALE);
+        assert_eq!(HeadBobStrength::clamp_scale(f32::NAN), 1.0);
+        assert_eq!(HeadBobStrength::clamp_scale(f32::INFINITY), 1.0);
+        assert_eq!(HeadBobStrength::from_part(-1.0), 0.0);
+        assert_eq!(HeadBobStrength::from_part(3.0), MAX_BOB_SCALE);
+        assert_eq!(HeadBobStrength::from_part(f32::NAN), 1.0);
+
+        // Negative walk_scale clamps to 0.0: zero stride dip and zero swing.
+        let mut b = HeadBob::default();
+        for f in 0..180 {
+            let o = b.first_person(BobInput { walk_scale: -2.0, sprint_scale: -2.0, ..input(300.0, (f as f32 * DT).fract()) });
+            assert_eq!(o, Vec3::ZERO, "frame {f}: {o}");
+        }
+        // Extreme walk_scale clamps to MAX_BOB_SCALE (2.0), matching explicit 2.0 exactly.
+        let mut clamped = HeadBob::default();
+        let mut explicit = HeadBob::default();
+        for f in 0..180 {
+            let p = (f as f32 * DT / 0.8).fract();
+            let a = clamped.first_person(BobInput { walk_scale: 99.0, sprint_scale: 99.0, ..input(300.0, p) });
+            let e = explicit.first_person(BobInput { walk_scale: MAX_BOB_SCALE, sprint_scale: MAX_BOB_SCALE, ..input(300.0, p) });
+            assert_eq!(a, e, "frame {f}");
+        }
     }
 }

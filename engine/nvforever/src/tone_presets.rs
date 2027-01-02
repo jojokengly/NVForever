@@ -2,6 +2,7 @@
 pub use nvf_platform::tone_presets::*;
 use crate::fly::FlyCam;
 use bevy::core_pipeline::tonemapping::Tonemapping;
+use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use bevy::render::view::ColorGrading;
 use nvf_play::bindings::{Bindings, Control, ControlInput};
@@ -223,17 +224,54 @@ fn explicit_home(value: Option<std::ffi::OsString>) -> bool {
     value.is_some_and(|v| !v.is_empty())
 }
 
+/// Gates checked by [`toggle_visual_preset`] before firing an A/B toggle.
+#[derive(SystemParam)]
+struct ToggleGates<'w> {
+    play_state: Option<Res<'w, State<nvf_play::PlayState>>>,
+    console: Option<Res<'w, nvf_play::console::Console>>,
+    paused: Option<Res<'w, nvf_play::pause::Paused>>,
+    menu: Option<Res<'w, nvf_play::menu::ActiveMenu>>,
+    loading: Option<Res<'w, nvf_play::loading::Loading>>,
+    egui_input: Option<Res<'w, bevy_egui::input::EguiWantsInput>>,
+    editor: Option<Res<'w, crate::preset_editor::PresetEditor>>,
+}
+
 /// Handle the optional rebindable **Toggle Visual Preset** binding (A/B comparison against
 /// Default). Unbound by default; reads keyboard, mouse, and controller bindings through
-/// [`ControlInput`] during active play (`PlayState::Playing`).
+/// [`ControlInput`] during active play (`PlayState::Playing`) or inside Photo Mode
+/// (`photo.on`, including solo Photo Mode's `PlayState::Menu` and while the Visual Preset
+/// Editor is open over Photo Mode, unless typing into a text field) [design].
 fn toggle_visual_preset(
     input: ControlInput,
-    play_state: Option<Res<State<nvf_play::PlayState>>>,
+    gates: ToggleGates,
+    photo: Option<ResMut<nvf_play_photo::photo_mode::PhotoMode>>,
     mut state: ResMut<TonePresets>,
     mut messages: Option<ResMut<nvf_play::corner_messages::CornerMessages>>,
 ) {
-    if play_state.as_deref().is_some_and(|s| *s.get() != nvf_play::PlayState::Playing) {
+    let photo_on = photo.as_deref().is_some_and(|p| p.on);
+    let state_ok = gates.play_state.as_deref().is_none_or(|s| {
+        *s.get() == nvf_play::PlayState::Playing || (photo_on && *s.get() == nvf_play::PlayState::Menu)
+    });
+    if !state_ok {
         return;
+    }
+    if gates.console.as_deref().is_some_and(|c| c.open)
+        || gates.paused.as_deref().is_some_and(|p| p.0)
+        || gates.menu.as_deref().is_some_and(|m| m.0.is_some())
+        || gates.loading.as_deref().is_some_and(|l| l.active())
+        || gates.egui_input.as_deref().is_some_and(|e| e.wants_keyboard_input())
+        || gates.editor.as_deref().is_some_and(|e| e.open && e.modal == crate::preset_editor::Modal::Name)
+        || photo.as_deref().is_some_and(|p| p.on && (p.choosing_folder() || p.is_capturing()))
+    {
+        return;
+    }
+    // If egui owns the pointer (hovering or clicking the preset editor panel), ignore a
+    // mouse-button trigger for ToggleVisualPreset while still allowing keyboard/controller.
+    if gates.egui_input.as_deref().is_some_and(bevy_egui::input::EguiWantsInput::wants_any_pointer_input) {
+        let b = input.bindings.get(Control::ToggleVisualPreset);
+        if b.mouse.is_some_and(|m| input.mouse.just_pressed(m)) && !b.key.is_some_and(|k| input.keys.just_pressed(k)) {
+            return;
+        }
     }
     if !input.just_pressed(Control::ToggleVisualPreset) {
         return;
@@ -250,7 +288,17 @@ fn toggle_visual_preset(
         info!("tonemapping presets: {name} restored");
         format!("Visual preset: {name}")
     };
-    if let Some(m) = messages.as_mut() {
+    if photo_on {
+        // CornerMessages are held while Photo Mode is open (pushing there would queue
+        // hidden toasts that replay on exit). Show Photo Mode's own notice only when its
+        // panel is visible and the preset editor is closed, keeping hidden-HUD before/after
+        // screenshots completely clean [design].
+        let show_notice = !gates.editor.as_deref().is_some_and(|e| e.open)
+            && photo.as_deref().is_some_and(|p| !p.panel_hidden && !p.is_capturing());
+        if let Some(mut photo) = photo.filter(|_| show_notice) {
+            photo.notice = Some((text, 2.5));
+        }
+    } else if let Some(m) = messages.as_mut() {
         m.push(nvf_play::script_events::Note { text, seconds: Some(2.5), ..Default::default() });
     }
 }
@@ -1264,5 +1312,144 @@ fog_density = 0.6
         assert!(clarity.post.sharpening > 1.0 && clarity.atmosphere.haze < 1.0);
         assert!(noir.post_saturation < 1.0 && noir.post.vignette > 0.0 && noir.post.film_grain > 0.0);
         assert_ne!(clarity.grading(), noir.grading());
+    }
+
+    #[test]
+    fn toggle_visual_preset_works_in_photo_mode_and_respects_hud_hide_and_text_input() {
+        use bevy::ecs::system::RunSystemOnce;
+        use bevy_egui::input::{write_egui_wants_input_system, EguiWantsInput};
+        use nvf_play::bindings::{Binding, KeyboardCapture};
+
+        let mut app = App::new();
+        let mut b = Bindings::game_defaults();
+        b.set(Control::ToggleVisualPreset, Binding { key: Some(KeyCode::F11), mouse: None });
+        let mut presets = TonePresets::default();
+        assert!(presets.pick(MOJAVE_FILMIC_NAME));
+        let mut photo = nvf_play_photo::photo_mode::PhotoMode::default();
+        photo.on = true;
+        photo.active = true;
+        app.insert_resource(b)
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<KeyboardCapture>()
+            .init_resource::<nvf_play::live_tool::LiveTool>()
+            .init_resource::<nvf_play::console::Console>()
+            .init_resource::<nvf_play::pause::Paused>()
+            .init_resource::<nvf_play::menu::ActiveMenu>()
+            .init_resource::<nvf_play::loading::Loading>()
+            .init_resource::<nvf_play::corner_messages::CornerMessages>()
+            .init_resource::<crate::preset_editor::PresetEditor>()
+            .init_resource::<EguiWantsInput>()
+            .insert_resource(presets)
+            .insert_resource(State::new(nvf_play::PlayState::Menu))
+            .insert_resource(photo)
+            .insert_resource(nvf_play::camera_hooks::PhotoModeState { on: true, active: true, coop: false })
+            .add_systems(Update, toggle_visual_preset);
+
+        let press_f11 = |app: &mut App| {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.release_all();
+            keys.clear();
+            keys.press(KeyCode::F11);
+            app.update();
+            app.world_mut().resource_mut::<ButtonInput<KeyCode>>().clear();
+        };
+
+        // Solo Photo Mode (PlayState::Menu) with panel visible: toggles bypass, shows Photo
+        // Mode's own notice, and does NOT queue stale CornerMessages.
+        press_f11(&mut app);
+        assert!(app.world().resource::<TonePresets>().bypassed);
+        assert_eq!(app.world().resource::<nvf_play::corner_messages::CornerMessages>().total(), 0);
+        assert!(app.world().resource::<nvf_play_photo::photo_mode::PhotoMode>().notice.is_some());
+
+        // Hidden Photo Mode HUD (`panel_hidden = true`): toggles bypass cleanly for spotless
+        // before/after shots without setting a notice or corner toast.
+        {
+            let mut photo = app.world_mut().resource_mut::<nvf_play_photo::photo_mode::PhotoMode>();
+            photo.panel_hidden = true;
+            photo.notice = None;
+        }
+        press_f11(&mut app);
+        assert!(!app.world().resource::<TonePresets>().bypassed);
+        assert!(app.world().resource::<nvf_play_photo::photo_mode::PhotoMode>().notice.is_none());
+        assert_eq!(app.world().resource::<nvf_play::corner_messages::CornerMessages>().total(), 0);
+
+        // Visual Preset Editor open over Photo Mode (not typing): toggles bypass without
+        // showing Photo Mode's notice (the editor panel shows "Showing Default").
+        app.world_mut().resource_mut::<nvf_play_photo::photo_mode::PhotoMode>().panel_hidden = false;
+        app.world_mut().resource_mut::<crate::preset_editor::PresetEditor>().open = true;
+        app.world_mut().resource_mut::<nvf_play::live_tool::LiveTool>().open("visual preset editor");
+        press_f11(&mut app);
+        assert!(app.world().resource::<TonePresets>().bypassed);
+        assert!(app.world().resource::<nvf_play_photo::photo_mode::PhotoMode>().notice.is_none());
+
+        // Duplicate Name modal or egui keyboard focus blocks the toggle while typing.
+        app.world_mut().resource_mut::<crate::preset_editor::PresetEditor>().modal = crate::preset_editor::Modal::Name;
+        press_f11(&mut app);
+        assert!(app.world().resource::<TonePresets>().bypassed, "blocked in Name modal");
+        app.world_mut().resource_mut::<crate::preset_editor::PresetEditor>().modal = crate::preset_editor::Modal::None;
+
+        let mut context = bevy_egui::EguiContext::default();
+        let ctx = context.get_mut().clone();
+        let mut text = String::new();
+        for _ in 0..2 {
+            ctx.run_ui(Default::default(), |ui| {
+                ui.text_edit_singleline(&mut text).request_focus();
+            })
+            .drop_without_applying_deltas();
+        }
+        let egui_ent = app.world_mut().spawn(context).id();
+        app.world_mut().run_system_once(write_egui_wants_input_system).unwrap();
+        assert!(app.world().resource::<EguiWantsInput>().wants_keyboard_input());
+        press_f11(&mut app);
+        assert!(app.world().resource::<TonePresets>().bypassed, "blocked while egui wants keyboard input");
+        app.world_mut().despawn(egui_ent);
+        app.world_mut().run_system_once(write_egui_wants_input_system).unwrap();
+
+        // Pause menu or console over Photo Mode blocks toggle.
+        app.world_mut().resource_mut::<crate::preset_editor::PresetEditor>().open = false;
+        app.insert_resource(nvf_play::live_tool::LiveTool::default());
+        app.world_mut().resource_mut::<nvf_play::pause::Paused>().0 = true;
+        press_f11(&mut app);
+        assert!(app.world().resource::<TonePresets>().bypassed, "blocked by pause menu");
+        app.world_mut().resource_mut::<nvf_play::pause::Paused>().0 = false;
+
+        // Mid-screenshot capture (`Shot::Hiding` / `Shot::Capturing`) blocks the toggle so
+        // the rendered preset cannot flip between hiding the UI and capturing the frame.
+        for waiting_for_picture in [false, true] {
+            {
+                let mut photo = app.world_mut().resource_mut::<nvf_play_photo::photo_mode::PhotoMode>();
+                photo.set_shot_for_test(Some(waiting_for_picture));
+                assert!(photo.is_capturing());
+            }
+            press_f11(&mut app);
+            assert!(
+                app.world().resource::<TonePresets>().bypassed,
+                "blocked while PhotoMode::is_capturing() (waiting_for_picture={waiting_for_picture})"
+            );
+        }
+        // Returning to idle restores toggling inside Photo Mode.
+        app.world_mut().resource_mut::<nvf_play_photo::photo_mode::PhotoMode>().set_shot_for_test(None);
+        press_f11(&mut app);
+        assert!(!app.world().resource::<TonePresets>().bypassed, "allowed again once capture finishes");
+        press_f11(&mut app);
+        assert!(app.world().resource::<TonePresets>().bypassed);
+
+        // Outside Photo Mode: PlayState::Menu is blocked; LiveTool open in PlayState::Playing
+        // stays blocked; normal PlayState::Playing toggles and queues a CornerMessage.
+        app.world_mut().resource_mut::<nvf_play_photo::photo_mode::PhotoMode>().on = false;
+        app.world_mut().resource_mut::<nvf_play::camera_hooks::PhotoModeState>().on = false;
+        press_f11(&mut app);
+        assert!(app.world().resource::<TonePresets>().bypassed, "blocked in PlayState::Menu outside Photo Mode");
+
+        app.insert_resource(State::new(nvf_play::PlayState::Playing));
+        app.world_mut().resource_mut::<nvf_play::live_tool::LiveTool>().open("visual preset editor");
+        press_f11(&mut app);
+        assert!(app.world().resource::<TonePresets>().bypassed, "blocked while LiveTool holds outside Photo Mode");
+
+        app.insert_resource(nvf_play::live_tool::LiveTool::default());
+        press_f11(&mut app);
+        assert!(!app.world().resource::<TonePresets>().bypassed, "restores in normal play");
+        assert_eq!(app.world().resource::<nvf_play::corner_messages::CornerMessages>().total(), 1);
     }
 }

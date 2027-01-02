@@ -762,6 +762,9 @@ pub fn keep_step_speed(target_pace: f32, away: f32, keep: f32, walk: f32, run: f
 /// for again, and not more often than every [`REPLAN_SECONDS`] [our choice].
 const REPLAN_DISTANCE: f32 = 64.0;
 const REPLAN_SECONDS: f64 = 0.5;
+/// How far someone a Travel package leads to may shift and still count as standing still
+/// ([`Ai::travel_after`]), units [design].
+const TRAVEL_STRAYED: f32 = 1.0;
 /// How far off one in another cell counts as in [`Ai::travel_after`], units [design].
 const FAR_OFF: f32 = 4096.0;
 /// How long a greeter stands with its line to the player blocked before it closes in
@@ -927,6 +930,8 @@ pub struct Agent {
     /// What it does in a combat state (`crate::alert`): its package's own doings wait
     /// meanwhile.
     pub search: Option<crate::alert::Search>,
+    /// Whether the target it fights keeps moving away from it (creatures, `alert.rs`).
+    pub(crate) leaving: Option<crate::alert::Leaving>,
     /// A target a combat chase or door pursuit found no way to (`Ai::close_in`,
     /// `Ai::door_pursuit_step`), when it may look for one again and how long it waited this
     /// time: until then it holds its ground without a new search (#3785). Cleared when
@@ -935,6 +940,9 @@ pub struct Agent {
     /// A moving non-combat package target that a walk found no way after
     /// ([`Ai::follow_no_way`], [`FOLLOW_NO_WAY_GIVE_UP`]).
     pub(crate) follow_no_way: Option<FollowNoWay>,
+    /// Where the one a Travel package led to was seen out of its radius, and since when it
+    /// stands there ([`Ai::travel_after`]).
+    travel_seen: Option<(Place, f64)>,
     /// An Escort package's place without a complete way yet ([`Ai::escort_no_way`]).
     pub escort_no_way: Option<crate::errand::EscortNoWay>,
     /// A target its chase found out of its reach on its last tries in a row, and how many
@@ -2053,7 +2061,7 @@ impl Ai {
         }
         walker.pace = self.paces.get(&actor).copied().unwrap_or(1.0);
         let was_in_combat = game.awareness.state(actor).in_combat();
-        self.agents.insert(actor, Agent { first_low: false, unstarted: true, walker, activity: Activity::None, package: None, goal: None, route_at: 0, route_back: false, trip_started: 0.0, trip_from: 0.0, waiting_at: None, using: None, held_seat: None, sandbox: None, short_of: None, wait_until: None, talk: None, pushed_at: None, chat: None, search: None, no_way_to: None, follow_no_way: None, escort_no_way: None, reach_fails: None, was_in_combat, face_to: None, faced: None, following: None, rooted: false, fixed: false, ride: None, asked_door: None, weapon_order: None, errand: None, backing: None, walk_up: None, walk_pace: None, restarts: 0, calm_at: None, held: false, seat: None, linger: None, follow_doors: FollowDoors::default() });
+        self.agents.insert(actor, Agent { first_low: false, unstarted: true, walker, activity: Activity::None, package: None, goal: None, route_at: 0, route_back: false, trip_started: 0.0, trip_from: 0.0, waiting_at: None, using: None, held_seat: None, sandbox: None, short_of: None, wait_until: None, talk: None, pushed_at: None, chat: None, search: None, no_way_to: None, follow_no_way: None, travel_seen: None, escort_no_way: None, reach_fails: None, was_in_combat, face_to: None, faced: None, following: None, rooted: false, fixed: false, ride: None, asked_door: None, weapon_order: None, errand: None, backing: None, walk_up: None, walk_pace: None, restarts: 0, calm_at: None, held: false, seat: None, linger: None, follow_doors: FollowDoors::default(), leaving: None });
         Ok(())
     }
 
@@ -3239,7 +3247,11 @@ impl Ai {
     /// design: the way is planned again when that one has moved [`REPLAN_DISTANCE`] or a
     /// tenth of the distance between them, if that is more, at most every
     /// [`REPLAN_SECONDS`]; one that has arrived sets off again, while the package is still
-    /// its own, when that one is [`REPLAN_DISTANCE`] out of the radius]. Where there is no
+    /// its own, when that one is [`REPLAN_DISTANCE`] out of the radius, or stands still at
+    /// any distance out of a radius the package names, or the packages that take over there
+    /// would never have their
+    /// distance: Sheriff Simms stood 258 units from Burke, who had sat down, with 256 asked
+    /// for]. Where there is no
     /// way to them just now it stands and tries again ([`Ai::no_way`]).
     fn travel_after(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId) {
         let Some((who, package, now, radius)) = self.travel_target(game, actor) else { return };
@@ -3258,13 +3270,25 @@ impl Ai {
             return;
         }
         let Some(Goal::Near { place, .. }) = &a.goal else { return };
-        let moved = place.space != now.space || goal::dist(place.pos, now.pos) > (far / 10.0).max(REPLAN_DISTANCE);
+        let gone = if place.space == now.space { goal::dist(place.pos, now.pos) } else { FAR_OFF };
+        let moved = gone > (far / 10.0).max(REPLAN_DISTANCE);
+        // A little way on since this one came to it, and out of the radius by it: it goes up
+        // again once the other has stood still for a moment.
+        let strayed = a.activity == Activity::There && !moved && gone > TRAVEL_STRAYED && radius > self.cfg.arrive && far > reach;
+        let still = a.travel_seen.filter(|(at, _)| at.space == now.space && goal::dist(at.pos, now.pos) <= TRAVEL_STRAYED);
+        let settled = strayed && still.is_some_and(|(_, since)| game.time >= since + REPLAN_SECONDS);
         let again = match a.activity {
             Activity::Travelling if feet.space == now.space && far <= reach => return self.arrived(game, nav, actor),
             Activity::Travelling => moved,
-            Activity::There => moved && (feet.space != now.space || far > reach + REPLAN_DISTANCE),
+            Activity::There => settled || moved && (feet.space != now.space || far > reach + REPLAN_DISTANCE),
             _ => false,
         };
+        if !strayed {
+            self.agents.get_mut(&actor).expect("listed").travel_seen = None;
+        } else if still.is_none() {
+            self.agents.get_mut(&actor).expect("listed").travel_seen = Some((now, game.time));
+        }
+        let a = &self.agents[&actor];
         if again && game.time >= a.trip_started + REPLAN_SECONDS {
             self.travel_on(game, nav, actor, package, now);
         }
@@ -6940,6 +6964,7 @@ mod tests {
             let mut ai = Ai::new(AiConfig::default());
             let walker = Walker::new(Space::Interior(0x1), [0.0; 3], 0.0, 100.0);
             ai.agents.insert(ACTOR, Agent {
+                travel_seen: None,
                 first_low: false, unstarted: false,
                 walker,
                 activity: Activity::None,
@@ -6959,6 +6984,7 @@ mod tests {
                 pushed_at: None,
                 chat: None,
                 search: Some(crate::alert::Search::Holding { target: ENEMY }),
+                leaving: None,
                 no_way_to: Some((ENEMY, 12.0, crate::alert::NO_WAY_RETRY_SECONDS)),
                 follow_no_way: Some(FollowNoWay { package: FOLLOW_PKG, target: LEADER, until: 20.0, wait: 8.0, since: 2.0, short: false }),
                 escort_no_way: None,
@@ -7029,8 +7055,10 @@ mod tests {
                 pushed_at: None,
                 chat: None,
                 search: None,
+                leaving: None,
                 no_way_to: Some((ENEMY, 25.0, crate::alert::NO_WAY_RETRY_SECONDS)),
                 follow_no_way: None,
+                travel_seen: None,
                 escort_no_way: None,
                 reach_fails: Some((ENEMY, 1)),
                 was_in_combat: false,
@@ -7071,6 +7099,7 @@ mod tests {
         let seed = |ai: &mut Ai, game: &mut Game, rooted: bool| {
             let walker = Walker::new(Space::Interior(0x1), [0.0; 3], 0.0, 100.0);
             ai.agents.insert(ACTOR, Agent {
+                travel_seen: None,
                 first_low: false, unstarted: false,
                 walker,
                 activity: Activity::None,
@@ -7090,6 +7119,7 @@ mod tests {
                 pushed_at: None,
                 chat: None,
                 search: None,
+                leaving: None,
                 no_way_to: Some((ENEMY, 12.0, crate::alert::NO_WAY_RETRY_SECONDS)),
                 follow_no_way: Some(follow),
                 escort_no_way: None,
